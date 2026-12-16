@@ -9,7 +9,7 @@ use silver_gui.{
     LogicalInsets,
     SilverApp,
     Theme,
-    UiChildren,
+    repeat,
     UiNode,
     VirtualWindow,
     button,
@@ -150,103 +150,91 @@ impl Editor {
         }
     }
 
+    fn heading(*self, j: usize) -> #[theme_ctx] UiNode {
+        let col = column_name(self.sheet.viewport.left() + j);
+        label {
+            col.as_str(),
+            binding: HEAD + j.as(u32),
+            width: 0px,
+            flex_grow: 1.0f32,
+            height: 32px,
+            font_px: 12u16,
+            color: linear_rgb(MUTED),
+            single_line: true,
+            text_align: 0.5f32,
+        }#
+    }
+
+    fn cell_view(*self, slot: usize) -> #[theme_ctx] UiNode {
+        let cell = self.sheet.viewport.cell(slot).unwrap();
+        let id = CELL + slot.as(u32);
+        let value = preview(self.sheet.table.get(cell.row, cell.column).unwrap_or(""), 18usize);
+        label {
+            value.as_str(),
+            binding: id,
+            tag: id,
+            motion_slot: id,
+            visual: self.sample(id),
+            width: 0px,
+            height: 31px,
+            flex_grow: 1.0f32,
+            font_px: 13u16,
+            single_line: true,
+            text_align: 0.5f32,
+            color: linear_rgb(NIGHT),
+            bg: linear_rgb(stripe(cell.row)),
+        }#
+    }
+
+    fn row_view(*self, i: usize) -> #[theme_ctx] UiNode {
+        let r = self.sheet.viewport.top() + i;
+        let number = if r < self.sheet.table.row_count() { std.fmt.format("{}", r + 1usize) } else { String.new() }
+        hbox {
+            width: 100pct,
+            height: 32px,
+            gap: 1.0f32,
+            bg: linear_rgb(LINE),
+            label {
+                number.as_str(),
+                binding: ROW + i.as(u32),
+                width: 61px,
+                height: 31px,
+                font_px: 12u16,
+                bg: linear_rgb(PAPER),
+                color: linear_rgb(MUTED),
+                single_line: true,
+                text_align: 0.5f32,
+            }#,
+            repeat(COLS, |j| self.cell_view(i * COLS + j)#)#,
+        }
+    }
+
     fn table_rows(*self) -> #[theme_ctx] UiNode {
-        var rows = UiChildren.with_capacity(ROWS + 1usize);
-        var headings = UiChildren.with_capacity(COLS);
-        for j in 0usize..COLS {
-            let col = column_name(self.sheet.viewport.left() + j);
-            headings
-                .push(
-                    label {
-                        col.as_str(),
-                        binding: HEAD + j.as(u32),
-                        width: 0px,
-                        flex_grow: 1.0f32,
-                        height: 32px,
-                        font_px: 12u16,
-                        color: linear_rgb(MUTED),
-                        single_line: true,
-                        text_align: 0.5f32,
-                    }#,
-                );
+        vbox {
+            width: 0px, flex_grow: 1.0f32, height: 544px,
+            hbox {
+                width: 100pct, height: 32px, bg: linear_rgb(0xe0e8ebu32),
+                label { "#", width: 62px, height: 32px, single_line: true, text_align: 0.5f32, color: linear_rgb(MUTED) }#,
+                repeat(COLS, |j| self.heading(j)#)#,
+            },
+            repeat(ROWS, |i| self.row_view(i)#)#,
         }
-        rows
-            .push(
-                hbox {
-                    width: 100pct,
-                    height: 32px,
-                    bg: linear_rgb(0xe0e8ebu32),
-                    label { "#", width: 62px, height: 32px, single_line: true, text_align: 0.5f32, color: linear_rgb(MUTED) }#,
-                    headings,
-                },
-            );
-        for i in 0usize..ROWS {
-            let r = self.sheet.viewport.top() + i;
-            let number = if r < self.sheet.table.row_count() { std.fmt.format("{}", r + 1usize) } else { String.new() }
-            var cells = UiChildren.with_capacity(COLS);
-            for j in 0usize..COLS {
-                let id = CELL + (i * COLS + j).as(u32);
-                let value = preview(self.sheet.table.get(r, self.sheet.viewport.left() + j).unwrap_or(""), 18usize);
-                cells
-                    .push(
-                        label {
-                            value.as_str(),
-                            binding: id,
-                            tag: id,
-                            motion_slot: id,
-                            visual: self.sample(id),
-                            width: 0px,
-                            height: 31px,
-                            flex_grow: 1.0f32,
-                            font_px: 13u16,
-                            single_line: true,
-                            text_align: 0.5f32,
-                            color: linear_rgb(NIGHT),
-                            bg: linear_rgb(stripe(r)),
-                        }#,
-                    );
-            }
-            rows
-                .push(
-                    hbox {
-                        width: 100pct,
-                        height: 32px,
-                        gap: 1.0f32,
-                        bg: linear_rgb(LINE),
-                        label {
-                            number.as_str(),
-                            binding: ROW + i.as(u32),
-                            width: 61px,
-                            height: 31px,
-                            font_px: 12u16,
-                            bg: linear_rgb(PAPER),
-                            color: linear_rgb(MUTED),
-                            single_line: true,
-                            text_align: 0.5f32,
-                        }#,
-                        cells,
-                    },
-                );
+    }
+
+    fn detail(*self, j: usize) -> #[theme_ctx] UiNode {
+        let column = self.sheet.viewport.left() + j;
+        let key = column_name(column);
+        let value = preview(self.sheet.table.get(self.sheet.row.*, column).unwrap_or(""), 24usize);
+        vbox {
+            width: 204px,
+            height: 67px,
+            line(key.as_str(), CAPTION + j.as(u32), 204.0f32, 23.0f32, 12u16, TEAL)#,
+            line(value.as_str(), DETAIL + j.as(u32), 204.0f32, 30.0f32, 16u16, NIGHT)#,
+            hbox { width: 204px, height: 1px, bg: linear_rgb(LINE) },
         }
-        vbox { width: 0px, flex_grow: 1.0f32, height: 544px, rows }
     }
 
     fn inspector(*self) -> #[theme_ctx] UiNode {
-        var fields = UiChildren.with_capacity(COLS);
-        for j in 0usize..COLS {
-            let key = column_name(self.sheet.viewport.left() + j);
-            let value = preview(self.sheet.table.get(self.sheet.row.*, self.sheet.viewport.left() + j).unwrap_or(""), 24usize);
-            fields
-                .push(
-                    vbox {
-                        width: 204px,
-                        height: 67px,
-                        line(key.as_str(), CAPTION + j.as(u32), 204.0f32, 23.0f32, 12u16, TEAL)#,
-                        line(value.as_str(), DETAIL + j.as(u32), 204.0f32, 30.0f32, 16u16, NIGHT)#,
-                        hbox { width: 204px, height: 1px, bg: linear_rgb(LINE) },
-                    },
-                );
-        }
         let position = std.fmt.format("Row  {}   /   {}", self.sheet.row.* + 1usize, self.sheet.table.row_count());
         vbox {
             width: 248px,
@@ -266,7 +254,7 @@ impl Editor {
                     label { "ROW INSPECTOR", width: 204px, height: 28px, font_px: 12u16, color: linear_rgb(MUTED), single_line: true }#,
                     line(position.as_str(), POSITION, 204.0f32, 44.0f32, 19u16, NIGHT)#,
                     hbox { height: 9px },
-                    fields,
+                    repeat(COLS, |j| self.detail(j)#)#,
                     label { "Ctrl G   Jump to a row", width: 204px, height: 26px, font_px: 12u16, color: linear_rgb(MUTED), single_line: true }#,
                 },
             },
