@@ -490,6 +490,12 @@ const N: i32 = read(.args = Pack { n: 42 });
 fn main() -> i32 { N }
 """
 
+CT_ENUM = """enum Mode { small, large }
+pure comptime fn select(.mode: Mode = .large) -> Mode { mode }
+const chosen: Mode = select();
+fn main() -> i32 { chosen match { .small => 1, .large => 42 } }
+"""
+
 CT_RECORD = """struct Config { n: i32 }
 impl Config {
     pure comptime fn value(self) -> i32 { self.n }
@@ -1272,6 +1278,11 @@ fn main() -> i32 { let k = Key {} k.get() }
     "ct_variadic_conflict": (CT_VARIADIC.replace("read(.args", "read(1, .args"), None),
     "ct_variadic_duplicate": (CT_VARIADIC.replace("read(.args", "read(.args = Pack { n: 2 }, .args"), None),
     "ct_variadic_wrong": (CT_VARIADIC.replace(".args = Pack { n: 42 }", ".args = false"), None),
+    "ct_enum_default": (CT_ENUM, 42),
+    "ct_enum_named": (CT_ENUM.replace("= select();", "= select(.mode = .small);"), 1),
+    "ct_enum_qualified": (CT_ENUM.replace("= .large", "= Mode.large"), 42),
+    "ct_enum_missing": (CT_ENUM.replace("= .large", "= .other"), None),
+    "ct_enum_wrong": (CT_ENUM.replace("= select();", "= select(.mode = true);"), None),
     "ct_method": (CT_RECORD, 42),
     "ct_method_two": (CT_RECORD.replace("n: i32", "n: i32, m: i32").replace("self.n", "self.m").replace("n: 42", "m: 42, n: 2"), 42),
     "ct_method_nested": (CT_RECORD.replace("struct Config { n: i32 }", "struct Inner { m: i32 } struct Config { n: Inner }").replace("self.n", "self.n.m").replace("n: 42", "n: Inner { m: 42 }"), 42),

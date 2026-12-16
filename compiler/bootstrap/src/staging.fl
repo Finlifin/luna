@@ -7,6 +7,7 @@ use std.prelude.*;
 -- Keep locations in the defining module. Evaluation can then resolve
 -- references after all declarations and imports have been collected.
 enum Kind {
+    enumeration(usize),
     record(usize),
     object,
     symbol,
@@ -23,6 +24,7 @@ derive Clone, Copy, Eq for Kind;
 impl Kind {
     fn runtime_type(self) -> ?ValueType {
         self match {
+            .enumeration(id) => ValueType.nominal(id),
             .record(id) => ValueType.nominal(id),
             .boolean => ValueType.boolean,
             .integer(k) => ValueType.integer(k),
@@ -180,6 +182,9 @@ pub fn scan(s: Input, p: *usize) {
         return;
     }
     let head = next(s, p);
+    if head == "." {
+        let _ = identifier(s, p);
+    }
     while take(s, p, ".") {
         let _ = identifier(s, p);
     }
@@ -325,6 +330,36 @@ struct Eval {
 derive Clone, Copy for Eval;
 
 impl Eval {
+    fn nominal_domain(self, s: Input, pos: usize, id: usize) -> Kind {
+        let decl = self.scope.declaration(id);
+        return .record(id) while decl.record.*;
+        for i in 0usize..decl.arities.len() {
+            if decl.arities[i].* != 0usize {
+                s.reject(pos, "unsupported comptime enum payload");
+            }
+        }
+        .enumeration(id)
+    }
+
+    fn convert(self, s: Input, pos: usize, value: Value, kind: Kind, optional: bool) -> Value {
+        if value.kind == Kind.symbol {
+            kind match {
+                .enumeration(id) => {
+                    let source = self.files[value.owner].input();
+                    var p = value.pos;
+                    if take(source, p.ref, ".") {
+                        let key = path(source, p.ref);
+                        let tag = self.scope.declaration(id).variant(source, value.pos, key.as_str());
+                        let result = Value.new(kind, value.owner, value.pos, .bits = tag.as(u64));
+                        return result.coerce(s, pos, kind, optional);
+                    }
+                },
+                _ => {},
+            }
+        }
+        value.coerce(s, pos, kind, optional)
+    }
+
     fn domain(self, owner: usize, offset: usize) -> Tuple<Kind, bool> {
         let s = self.files[owner].input();
         var pos = offset;
@@ -338,10 +373,7 @@ impl Eval {
             pos = start;
             let expression = TypeUse.parse(s, pos.ref);
             let .nominal(id) = expression.resolve(self.scope, self.files, owner) else { s.reject(offset, "expected nominal type"); }
-            if not self.scope.declaration(id).record.* {
-                s.reject(offset, "expected record type");
-            }
-            return (Kind.record(id), optional);
+            return (self.nominal_domain(s, offset, id), optional);
         }
         let resolved = self.scope.find(self.files, owner, name.as_str(), offset) match {
             .binding(file, start)? => {
@@ -350,10 +382,7 @@ impl Eval {
             },
             .type_head(_)? => {
                 let id = self.scope.nominal(self.files, owner, name.as_str(), offset);
-                if not self.scope.declaration(id).record.* {
-                    s.reject(offset, "expected record type");
-                }
-                return (Kind.record(id), optional);
+                return (self.nominal_domain(s, offset, id), optional);
             },
             null => name,
             _ => s.reject(offset, "expected a comptime domain"),
@@ -507,7 +536,7 @@ impl Eval {
                 param.fallback match {
                     start? => {
                         let (value, _) = self.expression(records, owner, start, locals.as_slice(), open, depth + 1usize);
-                        supplied = value.coerce(s, start, kind, optional);
+                        supplied = self.convert(s, start, value, kind, optional);
                     },
                     null => {},
                 }
@@ -525,7 +554,7 @@ impl Eval {
                 let arg? = supplied else { s.reject(param.name, "missing comptime argument"); }
                 arg
             }
-            locals.push(Local { pos: param.name, value: value.coerce(s, param.name, kind, optional) });
+            locals.push(Local { pos: param.name, value: self.convert(s, param.name, value, kind, optional) });
         }
         var p = def.body.*;
         while take(s, p.ref, "let") {
@@ -561,7 +590,7 @@ impl Eval {
         def.result.* match {
             offset? => {
                 let (kind, optional) = self.domain(owner, offset);
-                result.coerce(s, offset, kind, optional)
+                self.convert(s, offset, result, kind, optional)
             },
             null => result,
         }
@@ -599,6 +628,10 @@ impl Eval {
                 _ => IntegerKind.unsigned_size,
             }
             let (value, end) = self.expression(records, owner, p, locals, open, depth + 1usize, .hint = hint);
+            let value = ty match {
+                .nominal(id) => self.convert(s, pos, value, self.nominal_domain(s, pos, id), false),
+                _ => value,
+            }
             if value.optional or value.kind.runtime_type() != ty {
                 s.reject(pos, "constant field type mismatch");
             }
@@ -655,7 +688,7 @@ impl Eval {
             return (Value.new(.object, owner, start, .bits = index.as(u64)), cursor);
         }
         if take(s, p, ".") {
-            let _ = identifier(s, p);
+            let _ = path(s, p);
             return (Value.new(.symbol, owner, start), cursor);
         }
         var probe = p.*;
@@ -731,7 +764,7 @@ impl Eval {
                 let kind = self.scope.definitions[record].fields[index].* match {
                     .integer(k) => Kind.integer(k),
                     .boolean => Kind.boolean,
-                    .nominal(id) => Kind.record(id),
+                    .nominal(id) => self.nominal_domain(s, field, id),
                     _ => s.reject(field, "unsupported comptime field"),
                 }
                 let bits = if open { 0u64 } else { records.initializers[value.bits.as(usize)][index].* }
@@ -808,6 +841,13 @@ impl Eval {
         }
         return (Value.type_input(owner, start, .boolean), cursor) while name.as_str() == "bool";
         return (Value.type_input(owner, start, .text), cursor) while name.as_str() == "str";
+        self.scope.variant_path(self.files, owner, name.as_str(), start, null) match {
+            (id, tag)? => {
+                let kind = self.nominal_domain(s, start, id);
+                return (Value.new(kind, owner, start, .bits = tag.as(u64)), cursor);
+            },
+            null => {},
+        }
         let id = self.scope.target(self.files, owner, name.as_str(), start) match {
             .type_head(_) => {
                 let id = self.scope.nominal(self.files, owner, name.as_str(), start);

@@ -84,6 +84,12 @@ impl Layouts {
 fn initializer(f: Function, program: *Program, layout: *Layouts, ty: ValueType, bits: u64) -> &f !LlvmErr Value {
     ty match {
         .nominal(id) => {
+            if not program.scope.declaration(id).record.* {
+                if program.scope.definitions[id].fields.len() == 1usize {
+                    return f.zero(layout.resolve(id))!;
+                }
+                return f.constant_of(layout.resolve(id), bits)!;
+            }
             let operands = program.scope.initializers[bits.as(usize)];
             let fields = Vec<Value>.new();
             for i in 0usize..operands.len() {
