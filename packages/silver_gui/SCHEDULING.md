@@ -69,6 +69,7 @@ let changed = app.retarget_spring(slot, 0.0f32);
 - Track 1 支持 `offset_x`、`offset_y`、`opacity`、`scale`、`rotation`、`clip_width`、`clip_height`。位移与裁剪用逻辑像素，旋转用弧度。旋转和等比缩放以组件中心为原点。可以嵌套组件组合不同属性，子树内的字形与阴影参与变换。
 - 合成线程保留速度和位置，按实际时间差分步积分，弹簧收敛后休眠。展示态原子回读返回最后一次成功提交呈现时的 `value`、`velocity` 和 `frame_number`。该帧号不代表显示器已扫描到这一帧。命中测试逆向应用合成变换，逻辑布局保持原位。
 - Track 2 组件可在 next_frame 恢复后直接用 set_visual 更新 binding。兼容路径让 DesktopController.tick 在独立的组件栈中等待帧，停止后等待输入唤醒。Animator.sample 按缓存索引访问可见的 motion_slot。组件自定义代码无法自动迁移到合成线程。CSV Inspector 的宽度过渡属于这一类。
+- GUI 组件在布局、命中测试和绘制阶段保留小数边界，停稳后也沿用这一规则。直接使用 LayoutScene 时仍可通过 NodeFlags.snap_pixels 对齐像素。宽度弹簧接近目标且降至低速后，在最后四分之一物理像素内以连续的速度切入匀减速，抵达目标时速度为零。中途反向会从当前宽度和速度接续。
 - CPU 回退和无窗口像素测试保留原有软件绘制与手动步进路径。独立层采样、双槽交换与 GPU 层缓冲仅在 Vulkan 桌面路径启用。
 
 ## 构建与验证

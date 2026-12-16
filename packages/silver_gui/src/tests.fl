@@ -1529,3 +1529,46 @@ test watch_task_cancellation {
     check(driver.owner(3u8) matches null);
     check(result == 2u64);
 }
+
+fn split_view() -> #[theme_ctx] UiNode {
+    hbox {
+        width: 192px, height: 32px,
+        label { "4", width: 0px, height: 32px, flex_grow: 1.0f32, tag: 1u32, single_line: true, text_align: 0.5f32 }#,
+        hbox { binding: 2u32, width: 0px, height: 32px },
+    }
+}
+
+test layout_text_tracks_fractional_width_through_settle {
+    let theme = Theme.silver_light();
+    let cfg = window_config { title: "Fractional layout", width: 192u32, height: 32u32 }
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! { _ => builtin.control.runtime_abort(), }
+    app.fit_surface(240u32, 40u32)! { _ => builtin.control.runtime_abort(), }
+    let root = split_view()# { theme_ctx() => theme, }
+    let _ = app.render_tree(root, null)! { _ => builtin.control.runtime_abort(), }
+    var motion = TestMotion { y: 0.0f32 }
+    let batch = app.backend.last_sdf_batch();
+    let index = batch.instance_count() - 1usize;
+    let start = batch.instance_at(index).bounds_x();
+    for target in [48.5f32, 0.0f32] {
+        app.transition_width(2u32, target)! { _ => builtin.control.runtime_abort(), }
+        var prior = app.backend.last_sdf_batch().instance_at(index).bounds_x();
+        var settled = false;
+        for _ in 0usize..240usize {
+            let moving = app.step_layout(0.01f32)! { _ => builtin.control.runtime_abort(), }
+            let _ = app.animate(motion.ref)! { _ => builtin.control.runtime_abort(), }
+            let x = app.backend.last_sdf_batch().instance_at(index).bounds_x();
+            let width = app.rect_of_tag(1u32).unwrap().width;
+            check_near(x, start - (192.0f32 - width) * 0.625f32, 0.0001f32);
+            if not moving {
+                check_near(width, 192.0f32 - target, 0.0001f32);
+                check_near(x, prior, 0.001f32);
+                settled = true;
+                break;
+            }
+            let distance = f32_abs(width - (192.0f32 - target));
+            if distance < 0.5f32 { check(f32_abs(x - prior) < 0.1f32); }
+            prior = x;
+        }
+        check(settled);
+    }
+}

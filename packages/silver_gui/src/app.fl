@@ -267,6 +267,35 @@ struct WidthTrack {
     node: NodeId,
     spring: SpringState,
     target: f32,
+    settle_secs: f32,
+    deceleration: f32,
+}
+
+impl WidthTrack {
+    fn advance(*self, dt: f32, scale: f32) -> bool {
+        let target = self.target.*;
+        if self.settle_secs.* > 0.0f32 {
+            let left = f32_max(0.0f32, self.settle_secs.* - f32_clamp(dt, 0.0f32, 0.125f32));
+            self.settle_secs.* = left;
+            let velocity = self.deceleration.* * left;
+            self.spring.* = SpringState.new(target - 0.5f32 * velocity * left, velocity);
+            return left > 0.0f32;
+        }
+        return false while not self.spring.advance(target, 310.0f32, 35.0f32, dt);
+        let distance = target - self.spring.pos();
+        let velocity = self.spring.vel();
+        -- Match the spring's position and velocity at the start of a short
+        -- constant-deceleration segment. Its integral is exactly the remaining
+        -- distance. Leave fast crossings and motion away from the goal alone.
+        if distance * velocity > 0.0f32 and f32_abs(distance) * scale <= 0.25f32 and f32_abs(velocity) * scale <= 4.0f32 {
+            let duration = 2.0f32 * distance / velocity;
+            if duration <= 0.2f32 {
+                self.settle_secs.* = duration;
+                self.deceleration.* = velocity / duration;
+            }
+        }
+        true
+    }
 }
 
 pub struct SilverApp {
@@ -800,12 +829,18 @@ impl SilverApp {
         return error GuiErr.InvalidBinding(binding) while not target.is_finite() or target < 0.0f32;
         for i in 0usize..self.widths.len() {
             if self.widths[i].binding.* == binding and self.widths[i].node.* == id {
-                self.widths[i].target.* = target;
+                if self.widths[i].target.* != target {
+                    self.widths[i].settle_secs.* = 0.0f32;
+                    self.widths[i].target.* = target;
+                }
                 return;
             }
         }
         if width != target {
-            self.widths.push(WidthTrack { binding: binding, node: id, spring: SpringState.at_rest(width), target: target });
+            self.widths.push(WidthTrack {
+                binding: binding, node: id, spring: SpringState.at_rest(width), target: target,
+                settle_secs: 0.0f32, deceleration: 0.0f32,
+            });
         }
     }
 
@@ -823,14 +858,8 @@ impl SilverApp {
                 continue;
             }
             let target = self.widths[i].target.*;
-            let moving = self.widths[i].spring.advance(target, 310.0f32, 35.0f32, dt);
-            let spring = self.widths[i].spring.*;
-
-            -- Finish at the exact target once the remaining movement is
-            -- subpixel. Preserve fast crossings when the user reverses direction.
-            let scale = self.surface_scale.*;
-            let active = moving and (f32_abs(spring.pos() - target) * scale > 0.125f32 or f32_abs(spring.vel()) * scale > 2.0f32);
-            let width = if active { f32_max(0.0f32, spring.pos()) } else { target }
+            let active = self.widths[i].advance(dt, self.surface_scale.*);
+            let width = if active { f32_max(0.0f32, self.widths[i].spring.pos()) } else { target }
             var style = self.mounted[id.index()].props.*.style;
             style.width = Dimension.px(width);
             self.scene.set_style(id, style)! {
@@ -1178,17 +1207,14 @@ impl SilverApp {
                 e => return error GuiErr.LayoutFailed(e),
             };
         }
-        if node.props.clip_children {
-            self.scene.flags(nid) match {
-                f? => {
-                    var nf = f;
-                    nf.clip_children = true;
-                    self.scene.set_flags(nid, nf)! {
-                        e => return error GuiErr.LayoutFailed(e),
-                    };
-                },
-                null => {},
-            };
+        -- Both new and recycled nodes keep fractional geometry through
+        -- layout, hit testing and paint, including the resting frame.
+        let flags? = self.scene.flags(nid) else { return error GuiErr.LayoutFailed(LayoutErr.NodeNotFound(nid.raw_id())); }
+        var nf = flags;
+        nf.snap_pixels = false;
+        nf.clip_children = node.props.clip_children;
+        self.scene.set_flags(nid, nf)! {
+            e => return error GuiErr.LayoutFailed(e),
         }
 
         if node.props.binding is name? do {
