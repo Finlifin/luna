@@ -1919,6 +1919,25 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         edges
     }
 
+    fn may_store_in(&self, storage: TermId, destination: TermId, value: TermId) -> bool {
+        let fcu = self.pt.fcu;
+        storage == TermId::ANY_TYPE
+            || is_opaque_type_param(fcu, storage)
+            || is_opaque_type_param(fcu, destination)
+            || container_can_contain_value_type(fcu, storage, value, &self.view_protocol_traits)
+            || container_can_contain_value_type_inner(
+                fcu,
+                storage,
+                destination,
+                0,
+                &mut ContainmentSearch {
+                    path: SmallVec::new(),
+                    exclusion_budget: Some(4096),
+                },
+                None,
+            )
+    }
+
     /// Issue 0050: expand the transitive closure of target resource nodes reachable from `seeds`
     /// through `state.local_deps` (with cycle protection via `visited`), stopping at non-view
     /// locals so `Connect(src, dst)` relocation updates every transitively reachable local slot
@@ -4661,6 +4680,31 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     ) && (self.provider.needs_drop_type(self.pt, ptr_pointee_ty)
                         || type_may_own_drop_resource(self.pt.fcu, ptr_pointee_ty, 0)));
                 let write_span = self.expr_span(expr);
+                // A pointer into an owned element buffer also carries the
+                // views of existing elements. Preserve them for validity
+                // checks, but distinguish them from possible store targets.
+                let mut element_owners = SmallVec::<[ResourceNodeId; 4]>::new();
+                if ptr_deps.len() > 1 && !val_deps.is_empty() {
+                    for dest in &ptr_deps {
+                        if let ResourceOrigin::Local(loc) = state.nodes[dest.node.0 as usize].origin
+                            && let Some(meta) = self.body.locals.get(loc.index())
+                            && has_owned_storage(self.pt.fcu, meta.ty.core, 0)
+                            && container_owns_buffer_of_elem(
+                                self.pt.fcu,
+                                meta.ty.core,
+                                ptr_pointee_ty,
+                                &[],
+                                0,
+                            )
+                        {
+                            for carried in &state.local_deps[loc.index()] {
+                                if !element_owners.contains(&carried.node) {
+                                    element_owners.push(carried.node);
+                                }
+                            }
+                        }
+                    }
+                }
                 for dep in &ptr_deps {
                     self.check_dep_valid(state, dep, expr);
                     // Safe overwrite lowers to DropCallPtr on the old pointee before
@@ -4868,6 +4912,16 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                         // storage (`Param(d_idx)` with `s_idx != d_idx`, `GlobalStatic`,
                                         // or `RootRegion`) creates a cross-boundary `connect(src, dst)`
                                         // dependency edge and captures `Param(s_idx)` (Issue 0022).
+                                        if let ResourceOrigin::Param(dst) = origin
+                                            && element_owners.contains(&dep.node)
+                                            && !self.may_store_in(
+                                                self.body.locals[dst as usize].ty.core,
+                                                ptr_pointee_ty,
+                                                val_ty,
+                                            )
+                                        {
+                                            continue;
+                                        }
                                         let connect_target = match origin {
                                             ResourceOrigin::Param(d_idx) if d_idx != s_idx => {
                                                 Some(Projection::ConnectTarget(d_idx))
@@ -9101,7 +9155,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         dst_arg_pointee_ty,
                         other_arg_ty,
                         0,
-                        &mut SmallVec::new(),
+                        &mut ContainmentSearch::default(),
                         None,
                     )
                     && container_can_contain_value_type_inner(
@@ -9109,7 +9163,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         dst_arg_pointee_ty,
                         inner,
                         0,
-                        &mut SmallVec::new(),
+                        &mut ContainmentSearch::default(),
                         None,
                     ) {
                     for d in other_deps {
@@ -9136,6 +9190,23 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     else {
                         continue;
                     };
+                    // A receiver and the owners of its existing views can
+                    // both appear in the destination closure (including in
+                    // the seeds for a borrowed temporary). Only infer a
+                    // concrete store into a typed target that could itself
+                    // contain the value or the destination. Explicit Connect
+                    // edges above still follow all reachable storage.
+                    let storage = match dnode_origin {
+                        ResourceOrigin::Local(loc) => self.body.locals.get(loc.index()),
+                        ResourceOrigin::Param(i) => self.body.locals.get(i as usize),
+                        _ => None,
+                    };
+                    if store_kind == ContainerStoreKind::ConcreteView
+                        && let Some(meta) = storage
+                        && !self.may_store_in(meta.ty.core, dst_arg_pointee_ty, other_arg_ty)
+                    {
+                        continue;
+                    }
                     match dnode_origin {
                         ResourceOrigin::Local(loc) => {
                             let loc_ty = self
@@ -13868,26 +13939,41 @@ fn match_tparam_subst(
     }
 }
 
+#[derive(Default)]
+struct ContainmentSearch {
+    path: SmallVec<[TermId; 16]>,
+    exclusion_budget: Option<usize>,
+}
+
+// Capture inference looks for a positive structural match. Excluding a
+// possible destination instead requires a negative proof, so unresolved
+// storage and recursion limits must keep that destination in the graph.
 fn container_can_contain_value_type_inner(
     fcu: &fcu::Fcu,
     container_ty: TermId,
     value_ty: TermId,
     depth: u32,
-    visited: &mut SmallVec<[TermId; 16]>,
+    visited: &mut ContainmentSearch,
     env_args: Option<&[TermId]>,
 ) -> bool {
     use semantic_pool::TermData;
-    if depth > 10 {
+    let keep_unknown = visited.exclusion_budget.is_some();
+    if let Some(remaining) = &mut visited.exclusion_budget {
+        if depth > 24 || *remaining == 0 {
+            return true;
+        }
+        *remaining -= 1;
+    } else if depth > 10 {
         return false;
     }
-    if container_ty == value_ty {
+    if container_ty == value_ty || (keep_unknown && container_ty == TermId::ANY_TYPE) {
         return true;
     }
     if env_args.is_none() {
-        if visited.contains(&container_ty) {
+        if visited.path.contains(&container_ty) {
             return false;
         }
-        visited.push(container_ty);
+        visited.path.push(container_ty);
     }
     let res = match fcu.pool.view(container_ty) {
         TermData::TraitObject { .. } => true,
@@ -13947,6 +14033,9 @@ fn container_can_contain_value_type_inner(
             let mut found = resolved_args.iter().any(|&a| {
                 container_can_contain_value_type_inner(fcu, a, value_ty, depth + 1, visited, None)
             });
+            if keep_unknown && fcu.decls.nominals.get(decl.0).is_none() {
+                found = true;
+            }
             if !found && let Some(hdr) = fcu.decls.nominals.get(decl.0) {
                 if !hdr.fields.is_empty() {
                     let words = fcu.pool.extra_slice(hdr.fields);
@@ -14009,13 +14098,14 @@ fn container_can_contain_value_type_inner(
                     None,
                 )
             } else {
-                false
+                keep_unknown
             }
         }
+        TermData::Rigid { .. } | TermData::DeferredErrorResult { .. } => keep_unknown,
         _ => false,
     };
     if env_args.is_none() {
-        visited.pop();
+        visited.path.pop();
     }
     res
 }
@@ -14026,7 +14116,7 @@ fn container_can_contain_value_type(
     value_ty: TermId,
     view_traits: &[DeclId],
 ) -> bool {
-    let mut visited = SmallVec::<[TermId; 16]>::new();
+    let mut visited = ContainmentSearch::default();
     if container_can_contain_value_type_inner(fcu, container_ty, value_ty, 0, &mut visited, None) {
         return true;
     }
@@ -14036,7 +14126,7 @@ fn container_can_contain_value_type(
         semantic_pool::TermData::Optional(inner) | semantic_pool::TermData::Pointer(inner)
             if type_can_hold_concrete_pointer_or_view(fcu, inner, 0, view_traits) =>
         {
-            visited.clear();
+            visited.path.clear();
             container_can_contain_value_type_inner(fcu, container_ty, inner, 0, &mut visited, None)
         }
         _ => false,
@@ -14125,6 +14215,16 @@ fn classify_container_store(
                 }
             }
         }
+    }
+    // Specialization can replace the shared type parameter in both
+    // positions with the actual element type. Preserve the same possible
+    // transfer when a complete input value is an element of the applied
+    // destination type, even if no Bound terms remain in the signature.
+    if let TermData::Nominal { args, .. } = fcu.pool.view(dst_pointee_ty)
+        && args.contains(&other_arg_ty)
+        && type_can_hold_concrete_pointer_or_view(fcu, other_arg_ty, 0, view_traits)
+    {
+        return ContainerStoreKind::ConcreteView;
     }
     // Concrete stores across a checked interface require a connect
     // clause. That edge has already been relocated above. A declared
