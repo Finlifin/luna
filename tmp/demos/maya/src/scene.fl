@@ -1,0 +1,151 @@
+use mesh_kit.{Face, Mesh, V, View, v}
+use std.collections.Vec;
+use std.prelude.*;
+
+struct Key {
+    frame: i32,
+    id: usize,
+    pos: V,
+    rot: V,
+    scale: V,
+}
+
+derive Clone, Copy for Key;
+
+struct Scene {
+    items: Vec<Mesh>,
+    active: ?usize,
+    keys: Vec<Key>,
+}
+
+impl Scene {
+    fn copy_scene(*self) -> Self {
+        var items = Vec<Mesh>.new();
+        for i in 0usize..self.items.len() {
+            items.push(self.items[i].copy_mesh());
+        }
+        Scene { keys: Vec<Key>.clone(self.keys), items: items, active: self.active.* }
+    }
+}
+
+fn sample() -> Scene {
+    var items = Vec<Mesh>.new();
+    let metal = 0xc3ccd1u32;
+    let rubber = 0x232932u32;
+    let black = 0x111620u32;
+    let amber = 0xf18c32u32;
+    items.push(Mesh.block("Body", rubber, v(0.0, 1.48, 0.0), v(5.6, 2.92, 1.54), 0.24));
+    items.push(Mesh.block("TopPlate", metal, v(0.0, 2.96, 0.0), v(5.64, 0.89, 1.58), 0.14));
+    items.push(Mesh.block("BasePlate", metal, v(0.0, 0.14, 0.0), v(5.64, 0.28, 1.58), 0.12));
+    items.push(Mesh.block("LeatherGrip", 0xa75229, v(2.12, 1.4, 0.76), v(1.14, 2.08, 0.61), 0.24));
+    items.push(Mesh.cylinder("LensMount", metal, v(-0.18, 1.54, 0.85), 1.41, 0.28, 64));
+    items.push(Mesh.cylinder("LensBarrel", rubber, v(-0.18, 1.54, 1.24), 1.31, 0.59, 64));
+    items.push(Mesh.cylinder("ApertureRing", amber, v(-0.18, 1.54, 1.54), 1.32, 0.09, 64));
+    items.push(Mesh.cylinder("FocusBarrel", 0x373f47, v(-0.18, 1.54, 1.89), 1.3, 0.66, 64));
+    items.push(Mesh.cylinder("FilterRing", black, v(-0.18, 1.54, 2.26), 1.27, 0.15, 64));
+    items.push(Mesh.round("LensRim", 0x6c727b, v(-0.18, 1.54, 2.342), 1.19, 0.036));
+    items.push(Mesh.cylinder("LensInset", 0x303643, v(-0.18, 1.54, 2.345), 0.98, 0.055, 64));
+    items.push(Mesh.cylinder("LensGlass", 0x132739, v(-0.18, 1.54, 2.383), 0.87, 0.04, 64));
+    items.push(Mesh.round("Coating", 0x397687, v(-0.18, 1.54, 2.405), 0.66, 0.018));
+    items.push(Mesh.cylinder("Iris", 0x0a1221, v(-0.18, 1.54, 2.41), 0.51, 0.03, 48));
+    items.push(Mesh.cylinder("Reflection", 0x82cce1, v(-0.54, 1.93, 2.44), 0.14, 0.03, 20));
+    items.push(Mesh.cylinder("Glint", 0xe3f8ff, v(-0.26, 2.05, 2.44), 0.06, 0.03, 20));
+    items.push(Mesh.block("Viewfinder", rubber, v(1.97, 2.97, 0.8), v(1.24, 0.63, 0.22), 0.09));
+    items.push(Mesh.block("Prism", 0x27516a, v(1.97, 2.97, 0.91), v(0.96, 0.44, 0.04), 0.019));
+    items.push(Mesh.block("Flash", 0xffedc6, v(-1.9, 2.94, 0.81), v(1.17, 0.48, 0.12), 0.05));
+    items.push(Mesh.cylinder("StatusLED", 0xe13a20, v(0.98, 3.0, 0.8), 0.14, 0.09, 24));
+    items.push(Mesh.block("HotShoe", rubber, v(-0.2, 3.48, 0.0), v(1.06, 0.18, 0.95), 0.05));
+    for i in 0..3 {
+        let x = if i == 0 { -1.95f32 } else { 1.86f32 }
+        let r = if i == 2 { 0.31f32 } else { 0.59f32 }
+        let y = if i == 2 { 3.72f32 } else { 3.51f32 }
+        var dial = Mesh.cylinder("Dial", if i == 2 { amber } else { rubber }, v(x, y, 0.0), r, 0.24, 48);
+        dial.rot.x = -1.5708;
+        items.push(dial);
+    }
+    for i in 0..48 {
+        let a = i.as(f32) * 0.1308997f32;
+        var rib = Mesh.block("FocusRib", 0x181e24, v(-0.18 + 1.3 * a.cos(), 1.54 + 1.3 * a.sin(), 1.89), v(0.055, 0.064, 0.5), 0.0);
+        rib.rot.z = a;
+        items.push(rib);
+    }
+    for i in 0..7 {
+        items.push(Mesh.block("GripGroove", 0x74341a, v(1.83 + 0.1 * i.as(f32), 1.4, 1.066), v(0.031, 1.65, 0.025), 0.0));
+    }
+    Scene { keys: Vec<Key>.new(), items: items, active: 9usize }
+}
+
+impl Scene {
+    fn export_obj(*self, path: str) -> bool {
+        var out = String.new();
+        var base = 1usize;
+        for i in 0usize..self.items.len() {
+            let m = self.items[i];
+            let header = std.fmt.format("o {}_{}\n", m.name.as_str(), i);
+            out.push_str(header.as_str());
+            for j in 0usize..m.pts.len() {
+                let p = m.world(m.pts[j].*);
+                let line = std.fmt.format("v {} {} {}\n", p.x, p.y, p.z);
+                out.push_str(line.as_str());
+            }
+            for j in 0usize..m.faces.len() {
+                let f = m.faces[j].*;
+                out.push_str("f");
+                for k in 0usize..f.count() {
+                    let corner = std.fmt.format(" {}", base + f.corner(k));
+                    out.push_str(corner.as_str());
+                }
+                out.push_str("\n");
+            }
+            base += m.pts.len();
+        }
+        std.fs.write_str(path, out.as_str()) match {
+            _! => true,
+            error _ => false,
+        }
+    }
+
+    fn key_at(*self, id: usize, frame: i32) {
+        let m = self.items[id];
+        let key = Key { id: id, frame: frame, pos: m.pos.*, rot: m.rot.*, scale: m.scale.* }
+        for i in 0usize..self.keys.len() {
+            let k = self.keys[i].*;
+            if k.frame == frame and k.id == id {
+                self.keys[i].* = key;
+                return;
+            }
+        }
+        self.keys.push(key);
+    }
+
+    fn seek(*self, frame: i32) {
+        for id in 0usize..self.items.len() {
+            var left: ?Key = null;
+            var right: ?Key = null;
+            for j in 0usize..self.keys.len() {
+                let k = self.keys[j].*;
+                if k.id == id {
+                    if k.frame <= frame and k.frame >= left.unwrap_or(k).frame {
+                        left = k;
+                    }
+                    if k.frame >= frame and k.frame <= right.unwrap_or(k).frame {
+                        right = k;
+                    }
+                }
+            }
+            let near? = left else {
+                let b? = right else { continue; }
+                self.items[id].pos.* = b.pos;
+                self.items[id].rot.* = b.rot;
+                self.items[id].scale.* = b.scale;
+                continue;
+            }
+            let b = right.unwrap_or(near);
+            let t = (frame - near.frame).as(f32) / (b.frame - near.frame).max(1).as(f32);
+            let m = self.items[id];
+            m.pos.* = near.pos.add(b.pos.sub(near.pos).mul(t));
+            m.rot.* = near.rot.add(b.rot.sub(near.rot).mul(t));
+            m.scale.* = near.scale.add(b.scale.sub(near.scale).mul(t));
+        }
+    }
+}

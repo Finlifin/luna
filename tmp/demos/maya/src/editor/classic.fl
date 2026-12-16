@@ -1,0 +1,179 @@
+use canvas.*;
+use editor.*;
+use mesh_kit.{Face, Mesh, V, View, v}
+use std.collections.Vec;
+use std.prelude.*;
+
+impl Editor {
+    fn panels(*self, c: *Canvas) {
+        c.rect(0, 0, W, TOP, 0x404040);
+        c.rect(0, 0, W, 25, 0x292929);
+        c.text(9, 18, "M", 0x51dbd8);
+        for i in 1..11 {
+            c.text(32 + (i - 1) * 75, 18, menu_title(i), TXT);
+        }
+        c.text(976, 18, "Workspace:", DIM);
+        c.rect(1063, 3, 286, 19, 0x484848);
+        c.text(1074, 18, "Modeling - Standard", TXT);
+        c.text(1329, 18, "v", TXT);
+        c.rect(8, 30, 124, 22, 0x282828);
+        c.text(16, 46, "Modeling       v", TXT);
+        c.text(149, 46, "|", DIM);
+        for i in 0..4 {
+            let x = 166 + i * 85;
+            if self.mode.* == mode_at(i) {
+                c.rect(x, 30, 80, 22, BLUE);
+            }
+            c.text(x + 10, 46, mode_name(mode_at(i)), TXT);
+        }
+        c.text(530, 46, "|    Q  Select     W  Move     E  Rotate     R  Scale", TXT);
+        c.text(1063, 46, "Flurry     /     Polygon Modeling", DIM);
+        c.rect(0, 56, W, 22, 0x2c2c2c);
+        c.rect(9, 57, 117, 22, 0x4a4a4a);
+        c.rect(9, 57, 117, 2, 0x60bbd1);
+        c.text(18, 73, "Poly Modeling", TXT);
+        c.text(149, 73, "Primitives", DIM);
+        c.text(471, 73, "Mesh Tools", DIM);
+        c.text(835, 73, "History", DIM);
+        c.text(1013, 73, "Viewport", DIM);
+        c.rect(0, 78, W, 53, 0x484848);
+        for i in 0..20 {
+            let x = 10 + i * 67;
+            if i == 6 or i == 12 or i == 14 or i == 19 {
+                c.rect(x - 6, 81, 1, 46, DARK);
+            }
+            c.icon(x + 27, 95, i);
+            c.text(x + 28 - action(i).len().as(i32) * 7 / 2, 123, action(i), TXT);
+        }
+        c.rect(0, 131, LEFT, BOTTOM - 131, 0x343434);
+        c.rect(0, 131, 43, BOTTOM - 131, DARK);
+        for i in 0..4 {
+            let y = 139 + 42 * i;
+            c.rect(4, y, 35, 36, if self.tool.* == tool_at(i) { BLUE } else { 0x434343u32 });
+            c.icon(21, y + 18, 30 + i);
+        }
+        for i in 0..4 {
+            c.rect(4, 331 + i * 39, 35, 31, 0x424242);
+            c
+                .text(
+                    11,
+                    352 + i * 39,
+                    if i == 0 {
+                        "3D"
+                    } else {
+                        if i == 1 {
+                            "XY"
+                        } else {
+                            if i == 2 { "YZ" } else { "XZ" }
+                        }
+                    },
+                    TXT,
+                );
+        }
+        c.rect(LEFT, 131, RIGHT - LEFT, 26, DARK);
+        c.text(229, 149, "View", TXT);
+        c.text(293, 149, "Shading", TXT);
+        c.text(379, 149, "Grid", if self.grid.* { MINT } else { DIM });
+        c.text(443, 149, "Wireframe", if self.wire.* { MINT } else { DIM });
+        c.text(548, 149, "Wireframe on Shaded", if self.overlay.* { MINT } else { DIM });
+        c.text(978, 149, "Renderer: CPU", DIM);
+        self.docks(c);
+    }
+
+    fn footer(*self, c: *Canvas) {
+        c.rect(0, BOTTOM, W, H - BOTTOM, 0x414141);
+        c.rect(9, 711, 1100, 40, 0x2e2e2e);
+        for i in 1..121 {
+            let x = 10 + (i - 1) * 9;
+            c.rect(x, 712, 1, if i % 5 == 0 { 16 } else { 7 }, 0x737373);
+            if i % 5 == 0 {
+                c.num(x - 7, 744, i, DIM);
+            }
+        }
+        for i in 0usize..self.scene.keys.len() {
+            let k = self.scene.keys[i].*;
+            if k.id == self.scene.active.unwrap_or(usize.MAX) {
+                c.rect(10 + (k.frame - 1) * 9, 712, 3, 37, 0xe75146);
+            }
+        }
+        let x = 10 + (self.frame.* - 1) * 9;
+        c.rect(x, 711, 10, 40, 0x659ac0);
+        c.num(x, 742, self.frame.*, 0xffffff);
+        c.rect(1116, 717, 55, 26, DARK);
+        c.num(1126, 735, self.frame.*, TXT);
+        c.text(1188, 735, "|<       <       >       >|", TXT);
+        c.rect(12, 758, 112, 22, DARK);
+        c.text(24, 774, "1.00", TXT);
+        c.rect(131, 758, 824, 22, 0x252525);
+        c.rect(136, 762, 814, 14, 0x747474);
+        c.text(973, 774, "120.00", TXT);
+        c.text(1117, 774, "24 fps", DIM);
+        c.rect(1192, 757, 149, 24, 0x565656);
+        c.text(1206, 774, "Set Key     S", TXT);
+        c.rect(0, 788, W, 31, 0x303030);
+        c.text(11, 809, "OBJ", DIM);
+        c.rect(54, 792, 621, 22, 0x212121);
+        c.text(65, 808, self.status.*, TXT);
+        c.text(694, 808, "RMB: marking menu    |    Shift + drag: pull edge    |    Alt + drag: navigate", DIM);
+        c.text(12, 840, tool_name(self.tool.*), TXT);
+        c.text(143, 840, mode_name(self.mode.*), MINT);
+        c
+            .text(
+                238,
+                840,
+                "F8 Object     F9 Vertex     F10 Edge     F11 Face     Ctrl+E Extrude     Ctrl+D Duplicate     Z Undo     Shift+Z Redo",
+                TXT,
+            );
+    }
+
+    fn draw(*self, c: *Canvas) {
+        self.render(c);
+        self.draw_axes(c);
+        if self.studio.* {
+            self.studio_view(c);
+            if self.radial.* {
+                self.marking_menu(c);
+            }
+            return;
+        }
+        self.panels(c);
+        self.footer(c);
+        if self.radial.* {
+            self.marking_menu(c);
+        }
+        c.text(233, 181, mode_name(self.mode.*), TXT);
+        c.text(637, 693, if self.cam.perspective.* { "persp" } else { "ortho" }, 0xffffff);
+        c.cube(1052, 204, 26, 0xd6dce0);
+        c.text(1036, 219, "F", DARK);
+        c.text(1061, 219, "R", DARK);
+        c.text(1049, 196, "T", DARK);
+        for i in 0..3 {
+            let p = self.cam.project(self.cam.eye.*.add(vector(i))).sub(self.cam.center.*).mul(33.0 / self.cam.zoom.*);
+            let x = 267 + p.x.as(i32);
+            let y = 655 + p.y.as(i32);
+            c.line(267, 655, x, y, axis_color(i));
+            c
+                .text(
+                    x - 4,
+                    y - 3,
+                    if i == 0 {
+                        "X"
+                    } else {
+                        if i == 1 { "Y" } else { "Z" }
+                    },
+                    axis_color(i),
+                );
+        }
+        if self.menu.* > 0 {
+            let x = 27 + (self.menu.* - 1) * 75;
+            c.rect(x, 0, 75, 25, BLUE);
+            c.text(x + 5, 18, menu_title(self.menu.*), TXT);
+            for j in 0..6 {
+                let k = menu_item(self.menu.*, j);
+                break while k < 0;
+                c.rect(x, 25 + j * 27, 152, 27, DARK);
+                c.text(x + 12, 44 + j * 27, action(k), TXT);
+            }
+        }
+    }
+}

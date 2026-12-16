@@ -1,0 +1,389 @@
+use canvas.*;
+use editor.*;
+use mesh_kit.{Face, Mesh, V, View, v}
+use std.collections.Vec;
+use std.prelude.*;
+
+fn studio_camera() -> View =
+    View { center: v(576.0, 385.0, 0.0), eye: v(0.0, 1.68, 0.52), angles: v(0.31, -0.53, 0.0), zoom: 65.0, perspective: true }
+fn mono(t: i32) -> u32 = t.max(0).min(255).as(u32) * 65793u32;
+fn gray(c: u32) -> u32 = mono(((c / 65536u32 * 3u32 + c / 256u32 % 256u32 * 6u32 + c % 256u32) / 10u32).as(i32));
+
+fn glow(x: f32, y: f32) -> f32 {
+    let f = 1.0f32 + x * x + y * y;
+    1.0 / (f * f)
+}
+
+-- Cache the matte surface and the fine curved strokes outside the workspace.
+fn backdrop() -> Vec<u32> {
+    var pixels = Vec<u32>.with_capacity((W * H).as(usize));
+    for y in 0..H {
+        let t = y.as(f32);
+        for x in 0..W {
+            let s = x.as(f32);
+            let grain = ((x * 379 + y * 173 + x * y * 7) % 19).as(f32) * 0.15;
+            var value = 0.0f32;
+            if x >= 300 and x < 1060 and y >= 92 and y < 750 {
+                value = 24.0 + grain + 16.0 * glow((s - 827.0) / 210.0, (t - 109.0) / 170.0) + 23.0 * glow((s - 1060.0) / 110.0, (t - 335.0) / 240.0);
+                if x < 852 and y >= 174 {
+                    let u = (s - 484.0 + (t - 245.0) * 0.08) / 197.0;
+                    let w = (t - 233.0) / 325.0;
+                    value =
+                        19.0
+                            + grain
+                            + 98.0 * glow(u, w)
+                            + 68.0 * glow((s - 808.0 - (t - 405.0) * 0.11) / 82.0, (t - 385.0) / 241.0)
+                            + 16.0 * glow((s - 601.0) / 157.0, (t - 683.0) / 260.0)
+                            - 8.0 * glow((s - 849.0) / 25.0, (t - 229.0) / 360.0);
+                }
+                if x >= 852 and y >= 695 {
+                    value = 27.0 + grain;
+                }
+            } else if x >= 928 and x < 1060 and y >= 750 and y < 806 {
+                value = 32.0 + grain;
+            } else if x < 780 and y > 343 {
+                let u = s / 815.0;
+                let beam = (874.0 - t - 150.0 * u) / (18.0 + 498.0 * u * u);
+                if beam > 0.15 and beam < 1.95 {
+                    value = (14.0 + grain + 4.0 * (beam * 217.0).sin() + 4.0 * (beam * 84.0).sin()) * (1.0 - u);
+                }
+            } else {
+                let curve = t + s * 0.47 - 0.00013 * s * s;
+                value = 6.0 * glow((curve - 226.0) / 2.0, 0.0) + 9.0 * glow((curve - 514.0) / 4.0, 0.0);
+            }
+            pixels.push(mono(value.as(i32)));
+        }
+    }
+    pixels
+}
+
+fn studio_tab(i: i32) -> str =
+    i match {
+        0 => "SELECT",
+        1 => "MODEL",
+        2 => "DISPLAY",
+        _ => "VIEW",
+    }
+fn studio_menu(i: i32) -> i32 =
+    i match {
+        0 => 4,
+        1 => 9,
+        2 => 6,
+        _ => 7,
+    }
+
+impl Editor {
+    fn toggle_workspace(*self) {
+        self.studio.* = not self.studio.*;
+        self.drawer.* = 0;
+        self.menu.* = 0;
+        self.grid.* = not self.studio.*;
+        let target = if self.studio.* { studio_camera() } else { camera() }
+        self.cam.center.* = target.center;
+        self.cam.zoom.* = target.zoom;
+    }
+
+    fn studio_view(*self, c: *Canvas) {
+        for y in 0..H {
+            for x in 0..W {
+                if x < 300 or x >= 852 or y < 174 or y >= BOTTOM {
+                    let k = idx(x, y);
+                    c.rgb[k].* = c.paper[k].*;
+                }
+            }
+        }
+        for i in 0..2 {
+            let x = 316 + 40 * i;
+            let s = if i == 0 { 1i32 } else { -1i32 }
+            c.line(x - 5, 61 - 3 * s, x, 61 + 2 * s, TXT);
+            c.line(x, 61 + 2 * s, x + 5, 61 - 3 * s, TXT);
+        }
+        c.small(830, 61, "3D", if self.cam.perspective.* { 0xffffffu32 } else { 0x848484u32 });
+        c.small(956, 61, "2D", if self.cam.perspective.* { 0x848484u32 } else { 0xffffffu32 });
+        for i in 0..3 {
+            c.rect(1021, 51 + i * 5, 20, 1, TXT);
+        }
+        c.ellipse(345, 128, 5, 5, TXT);
+        c.line(349, 132, 354, 137, TXT);
+        if self.menu.* == 11 {
+            c.small(385, 134, self.query.as_str(), TXT);
+            c.rect(384, 141, 101, 1, DIM);
+        } else {
+            c.small(385, 134, "Search here", TXT);
+        }
+        for i in 0..4 {
+            let x = 497 + i * 94;
+            if self.menu.* == studio_menu(i) or (self.menu.* == 0 and i == 1) {
+                c.bracket(x, 112, 81, 39);
+            }
+            c.small(x + 40 - studio_tab(i).len().as(i32) * 3, 135, studio_tab(i), 0xf0f0f0);
+        }
+        c.small(265, 444, "A D D   M E S H", TXT);
+        c.rect(265, 453, 70, 68, 0x191919);
+        c.rect(290, 486, 20, 4, 0xf6f6f6);
+        c.rect(298, 478, 4, 20, 0xf6f6f6);
+        c.dial();
+        c.small(886, 303, "Main menu    v", 0x949494);
+        let pixels = c.nav.pixels();
+        for j in 0..106 {
+            for i in 0..168 {
+                let k = ((j * 168 + i) * 4).as(usize);
+                let pos = idx(874 + i, 317 + j);
+                let ink = mono(pixels[k].*.as(i32));
+                c.rgb[pos].* = if j >= 37 and j < 69 { ink } else { ink.max(c.paper[pos].*) }
+            }
+        }
+        for i in 0..3 {
+            let y = 333 + i * 37;
+            if i == 0 {
+                c.ellipse(896, y - 4, 6, 3, TXT);
+                c.line(890, y - 4, 890, y + 4, TXT);
+                c.line(902, y - 4, 902, y + 4, TXT);
+                c.ellipse(896, y + 4, 6, 3, TXT);
+            } else if i == 1 {
+                c.ellipse(896, y, 3, 3, TXT);
+                c.ellipse(896, y, 6, 6, TXT);
+                c.rect(895, y - 8, 3, 3, TXT);
+                c.rect(895, y + 6, 3, 3, TXT);
+                c.rect(888, y - 1, 3, 3, TXT);
+                c.rect(902, y - 1, 3, 3, TXT);
+            } else {
+                c.line(890, y + 4, 896, y - 6, TXT);
+                c.line(896, y - 6, 902, y + 4, TXT);
+                c.line(890, y + 4, 902, y + 4, TXT);
+                c.rect(889, y + 3, 3, 3, TXT);
+                c.rect(901, y + 3, 3, 3, TXT);
+                c.rect(895, y - 7, 3, 3, TXT);
+            }
+        }
+        c.rect(897, 444, 122, 1, 0x393939);
+        for i in 0..2 {
+            let y = 493 + i * 37;
+            c.ellipse(893, y, 3, 3, DIM);
+            c.ellipse(897, y - 4, 3, 3, DIM);
+            c.line(893, y, 897, y - 4, TXT);
+        }
+        c.small(940, 563, "Export OBJ...", 0x939393);
+        c.rect(881, 599, 137, 1, 0x343434);
+        c.disc(899, 654, 7, 0xffffff);
+        c.disc(903, 650, 7, 0x191919);
+        c.small(923, 649, "SELECT OPTION:", DIM);
+        c.small(923, 664, if self.mono.* { "MONO MODE ON" } else { "COLOR MODE ON" }, 0xffffff);
+        for i in 0..5 {
+            c.rect(1020 + i, 651 + i, 10 - i * 2, 1, TXT);
+        }
+        c.disc(935, 710, 12, 0x505050);
+        c.disc(982, 710, 12, 0x2b2b2b);
+        c.line(931, 710, 934, 713, TXT);
+        c.line(934, 713, 939, 706, TXT);
+        c.line(979, 707, 985, 713, TXT);
+        c.line(979, 713, 985, 707, TXT);
+        let id = self.scene.active.unwrap_or(usize.MAX);
+        if id < self.scene.items.len() {
+            c.text(395, 576, self.scene.items[id].name.as_str(), TXT);
+        } else {
+            c.text(395, 576, "Scene", TXT);
+        }
+        c.rect(395, 598, 143, 1, 0x909090);
+        if self.status.* != "Select Tool" {
+            c.small(395, 621, self.status.*, DIM);
+        }
+        for i in 0..2 {
+            let x = 391 + i * 76;
+            if self.wire.* == (i == 1) {
+                c.bracket(x, 681, 68, 25);
+            } else {
+                c.rect(x, 681, 68, 25, 0x2e2e2e);
+            }
+            c.small(x + 13, 698, if i == 0 { "SHADED" } else { "WIRE" }, TXT);
+        }
+        let selected = if self.wire.* {
+            0i32
+        } else {
+            if self.overlay.* { 2i32 } else { 1i32 }
+        }
+        for i in 0..3 {
+            let y = 630 + i * 37;
+            let label = i match {
+                0 => "01",
+                1 => "02",
+                _ => "03",
+            }
+            if selected == i {
+                c.rect(737, y - 18, 15, 2, 0xffffff);
+                c.text(742, y, label, 0xffffff);
+            } else {
+                c.small(744, y, label, 0x898989);
+            }
+        }
+        for i in 0..6 {
+            c.rect(774, 627 + i * 16, 4, 1, DIM);
+        }
+        c.small(320, 780, "PREV", TXT);
+        c.small(411, 780, "NEXT", TXT);
+        for i in 0..7 {
+            c.rect(304 + i, 776 - i / 2, 1, i + 1, TXT);
+            c.rect(447 - i, 776 - i / 2, 1, i + 1, TXT);
+        }
+        if self.drawer.* != 0 {
+            self.docks(c);
+        }
+        if self.menu.* > 0 {
+            let x = self.popup_x();
+            let y = if self.menu.* == 3 { 453i32 } else { 161i32 }
+            for j in 0..6 {
+                let k = self.result_at(j);
+                break while k < 0;
+                c.rect(x, y + j * 31, 149, 31, 0x202020);
+                c.small(x + 14, y + j * 31 + 20, action(k), TXT);
+                c.rect(x + 13, y + j * 31 + 30, 122, 1, 0x333333);
+            }
+        }
+    }
+
+    fn result_at(*self, row: i32) -> i32 {
+        return -1 while row < 0 or row >= 6;
+        return menu_item(self.menu.*, row) while self.menu.* != 11;
+        return menu_item(1, row) while self.query.len() == 0usize;
+        var count = 0;
+        for i in 0..38 {
+            if contains_query(action(i), self.query.as_str()) {
+                return i while row == count;
+                count += 1;
+            }
+        }
+        -1
+    }
+
+    fn popup_x(*self) -> i32 =
+        self.menu.* match {
+            1 or 11 => 330,
+            3 => 335,
+            4 => 497,
+            9 => 591,
+            6 => 685,
+            _ => 779,
+        }
+}
+
+impl Editor {
+    fn studio_press(*self, c: *Canvas, x: i32, y: i32) -> bool {
+        if self.drawer.* != 0 {
+            let left = if self.drawer.* == 1 { 871i32 } else { 800i32 }
+            if x >= left and x < 1060 and y >= 131 and y < 705 {
+                let gx = if self.drawer.* == 1 { x - 871 } else { x - 625 }
+                if gx >= 0 and gx < 435 {
+                    self.dock_hit(c, gx, y);
+                    if self.pending.* != 0 or self.drawer.* == 1 or self.mode.* == Mode.face {
+                        self.drawer.* = 0;
+                    }
+                }
+                return true;
+            }
+            self.drawer.* = 0;
+            return true;
+        }
+        if self.menu.* > 0 {
+            let u = self.popup_x();
+            let t = if self.menu.* == 3 { 453i32 } else { 161i32 }
+            if x >= u and x < u + 149 and y >= t {
+                self.run_action(self.result_at((y - t) / 31));
+            } else {
+                self.menu.* = 0;
+            }
+            return true;
+        }
+        if y >= 33 and y < 82 {
+            if x >= 1000 and x < 1060 {
+                self.toggle_workspace();
+            }
+            if x >= 803 and x < 875 {
+                self.run_action(22);
+            }
+            if x >= 922 and x < 994 {
+                self.run_action(23);
+            }
+            if x >= 294 and x < 336 {
+                self.run_action(12);
+            }
+            if x >= 336 and x < 386 {
+                self.run_action(13);
+            }
+            return true;
+        }
+        if x >= 265 and x <= 335 and y >= 453 and y <= 521 {
+            self.menu.* = 3;
+            return true;
+        }
+        if x >= 300 and x < 852 and y >= 92 and y < 174 {
+            self.query.clear();
+            self.menu.* = if x < 497 { 11 } else { studio_menu((x - 497) / 94) }
+            return true;
+        }
+        if x >= 852 and x < 1060 {
+            if y >= 137 and y < 247 {
+                self.drag.* = 1;
+            }
+            if y >= 317 and y < 423 {
+                self.drawer.* = c.nav.hit(x, y);
+            }
+            if y >= 473 and y < 511 {
+                self.run_action(36);
+            }
+            if y >= 511 and y < 549 {
+                self.run_action(37);
+            }
+            if y >= 549 and y < 586 {
+                self.run_action(19);
+            }
+            if y >= 620 and y < 685 {
+                self.mono.* = not self.mono.*;
+            }
+            if y >= 692 and y < 734 {
+                if x < 958 {
+                    self.run_action(34);
+                } else {
+                    self.run_action(12);
+                }
+            }
+            return true;
+        }
+        if x >= 391 and x < 535 and y >= 680 and y <= 708 {
+            self.run_action(if x < 465 { 17 } else { 16 });
+            self.overlay.* = false;
+            return true;
+        }
+        if x >= 720 and x < 800 and y >= 608 and y < 724 {
+            self.wire.* = y < 644;
+            self.overlay.* = y >= 681;
+            return true;
+        }
+        if y >= 754 and y < 800 and x >= 300 and x < 460 {
+            let n = self.scene.items.len();
+            if n > 0usize {
+                let i = self.scene.active.unwrap_or(0usize);
+                self.scene.active.* = if x < 380 { (i + n - 1usize) % n } else { (i + 1usize) % n }
+                self.reset_selection();
+            }
+            return true;
+        }
+        x < 300 or x >= 852 or y < 174 or y >= BOTTOM
+    }
+}
+
+fn lower(b: u8) -> u8 = if b >= 65u8 and b <= 90u8 { b + 32u8 } else { b }
+
+fn contains_query(label: str, query: str) -> bool {
+    return false while query.len() > label.len();
+    for i in 0usize..(label.len() - query.len() + 1usize) {
+        var found = true;
+        for j in 0usize..query.len() {
+            if lower(label.byte((i + j).as(u64)).unwrap_or(0u8)) != lower(query.byte(j.as(u64)).unwrap_or(0u8)) {
+                found = false;
+                break;
+            }
+        }
+        return true while found;
+    }
+    false
+}

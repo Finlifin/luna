@@ -1,0 +1,58 @@
+use silver_gui.style.linear_rgb;
+use silver_gui.{SilverApp, Theme, UiChildren, UiNode, Vec2, hbox, theme_ctx, vbox, window_config}
+use silver_widgets.Palette;
+use std.prelude.*;
+
+struct Navigation {
+    ui: SilverApp,
+}
+
+impl Navigation {
+    fn new() -> Self {
+        let cfg = window_config { title: "Tools", width: 168u32, height: 106u32, scale_factor: 1.0f32, target_hz: 60u32 }
+        let ui = SilverApp.new_wgpu_fallback(cfg, Theme.silver_dark())! {
+            _ => builtin.control.runtime_abort(),
+        }
+        var nav = Navigation { ui: ui }
+        let tree = Self.rows()# {
+            theme_ctx() => Theme.silver_dark(),
+        }
+        let _ = nav.ui.render_tree(tree, null)! {
+            _ => builtin.control.runtime_abort(),
+        }
+        nav
+    }
+
+    fn rows() -> #[theme_ctx] UiNode {
+        let p = Palette.dark();
+        var rows = UiChildren.new();
+        for i in 0u32..3u32 {
+            let name = i match {
+                0 => "OUTLINER",
+                1 => "SETTINGS",
+                _ => "MESH TOOLS",
+            }
+            let bg = if i == 1u32 { 0x393939u32 } else { 0x1c1c1cu32 }
+            rows
+                .push(
+                    hbox {
+                        width: 168px,
+                        height: 32px,
+                        tag: i + 1u32,
+                        bg: linear_rgb(bg),
+                        hbox { width: 5px, height: 32px, bg: linear_rgb(if i == 1u32 { 0xffffffu32 } else { bg }) },
+                        hbox { width: 39px, height: 32px },
+                        p.text(name, 97.0, 32.0, .size = 10u16, .ink = 0xe1e1e1u32)#,
+                        p.text(if i == 2u32 { "08" } else { "+" }, 25.0, 32.0, .size = 10u16, .ink = 0xe1e1e1u32)#,
+                    },
+                );
+        }
+        vbox { width: 168px, height: 106px, bg: linear_rgb(0x1c1c1c), gap: 5.0f32, rows }
+    }
+
+    fn hit(*self, x: i32, y: i32) -> i32 {
+        self.ui.surface_hit(Vec2.new((x - 874).as(f32), (y - 317).as(f32))).unwrap_or(0u32).as(i32)
+    }
+
+    fn pixels(*self) -> &self Slice<u8> = self.ui.rgba_bytes();
+}

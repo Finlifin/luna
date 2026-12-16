@@ -1,0 +1,540 @@
+mod controls;
+mod panels;
+mod classic;
+mod studio;
+
+use canvas.*;
+use editor.studio.{gray, studio_camera}
+use mesh_kit.{Face, Mesh, V, View, v}
+use scene.{Key, Scene, sample}
+use std.collections.Vec;
+use std.prelude.*;
+
+fn camera() -> View = View { center: v(652.0, 431.0, 0.0), eye: v(0.0, 1.68, 0.52), angles: v(0.31, -0.53, 0.0), zoom: 91.0, perspective: true }
+
+enum Mode {
+    object,
+    vertex,
+    edge,
+    face,
+}
+
+enum Tool {
+    select,
+    move,
+    rotate,
+    scale,
+}
+
+derive Clone, Copy, Eq for Mode;
+derive Clone, Copy, Eq for Tool;
+
+struct Editor {
+    query: String,
+    studio: bool,
+    drawer: i32,
+    mono: bool,
+    scene: Scene,
+    past: Vec<Scene>,
+    future: Vec<Scene>,
+    cam: View,
+    mode: Mode,
+    tool: Tool,
+    face: ?usize,
+    corner: usize,
+    grid: bool,
+    wire: bool,
+    overlay: bool,
+    scroll: usize,
+    constraint: i32,
+    radial: bool,
+    rx: i32,
+    ry: i32,
+    pending: i32,
+    drag: i32,
+    x: i32,
+    y: i32,
+    menu: i32,
+    frame: i32,
+    status: str,
+}
+
+impl Editor {
+    fn new() -> Self =
+        Editor {
+            query: String.new(),
+            studio: true,
+            drawer: 0,
+            mono: true,
+            scene: sample(),
+            past: Vec<Scene>.new(),
+            future: Vec<Scene>.new(),
+            cam: studio_camera(),
+            mode: .object,
+            tool: .select,
+            face: null,
+            corner: 0,
+            grid: false,
+            wire: false,
+            overlay: false,
+            scroll: 0,
+            constraint: -1,
+            radial: false,
+            rx: 0,
+            ry: 0,
+            pending: 0,
+            drag: 0,
+            x: 0,
+            y: 0,
+            menu: 0,
+            frame: 1,
+            status: "Select Tool",
+        }
+
+    fn render(*self, c: *Canvas) {
+        let cam = self.cam.*;
+        c.clear(cam, self.grid.*, self.studio.*);
+        for pass in 0..2 {
+            for i in 0usize..self.scene.items.len() {
+                let m = self.scene.items[i];
+                let selected = self.scene.active.unwrap_or(usize.MAX) == i;
+                if pass == 0 or selected or self.overlay.* or self.wire.* {
+                    var projected = Vec<V>.with_capacity(m.pts.len());
+                    for j in 0usize..m.pts.len() {
+                        projected.push(cam.project(m.world(m.pts[j].*)));
+                    }
+                    for j in 0usize..m.faces.len() {
+                        let f = m.faces[j].*;
+                        let a = projected[f.a].*;
+                        let b = projected[f.b].*;
+                        let p = projected[f.c].*;
+                        let q = projected[f.d].*;
+                        let chosen = selected and self.face.unwrap_or(usize.MAX) == j;
+                        if pass == 0 {
+                            let o = m.world(m.pts[f.a].*);
+                            let normal = m.world(m.pts[f.b].*).sub(o).cross(m.world(m.pts[f.c].*).sub(o)).unit();
+                            let diffuse = (normal.y * 0.76 + normal.z * 0.49 - normal.x * 0.43).max(0.0);
+                            let shine = (normal.y * 0.55 + normal.z * 0.83 + normal.x * 0.05).max(0.0);
+                            let s = shine * shine * shine * shine;
+                            let lit =
+                                tint(
+                                    if self.studio.* and self.mono.* { gray(m.color.*) } else { m.color.* },
+                                    0.56 + diffuse * 0.56 + s * s * s * s * 0.64,
+                                );
+                            let col = if chosen and self.mode.* == Mode.face { mix(lit, GOLD, 170) } else { lit }
+                            let hit = Hit { mesh: i, face: j }
+                            c.triangle(a, b, p, col, hit, self.wire.*);
+                            if f.c != f.d {
+                                c.triangle(a, p, q, col, hit, self.wire.*);
+                            }
+                        } else {
+                            let color = if self.studio.* {
+                                if selected { 0xd8d8d8u32 } else { 0x747474u32 }
+                            } else {
+                                if selected { MINT } else { 0x23323eu32 }
+                            }
+                            for k in 0usize..f.count() {
+                                let u = projected[f.corner(k)].*;
+                                let w = projected[f.corner((k + 1usize) % f.count())].*;
+                                let marked = chosen and self.corner.* == k;
+                                c.stroke(u, w, if marked and self.mode.* == Mode.edge { GOLD } else { color }, true);
+                                if selected and self.mode.* == Mode.vertex and inside(u.x.as(i32), u.y.as(i32)) {
+                                    if u.z >= c.depth[idx(u.x.as(i32), u.y.as(i32))].* - 0.04 {
+                                        c.rect(u.x.as(i32) - 2, u.y.as(i32) - 2, 5, 5, if marked { GOLD } else { 0xeb82ffu32 });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn tool_name(t: Tool) -> str =
+    t match {
+        .select => "Select Tool",
+        .move => "Move Tool",
+        .rotate => "Rotate Tool",
+        .scale => "Scale Tool",
+    }
+fn mode_name(t: Mode) -> str =
+    t match {
+        .object => "Object",
+        .vertex => "Vertex",
+        .edge => "Edge",
+        .face => "Face",
+    }
+fn tool_at(i: i32) -> Tool =
+    i match {
+        1 => .move,
+        2 => .rotate,
+        3 => .scale,
+        _ => .select,
+    }
+fn mode_at(i: i32) -> Mode =
+    i match {
+        1 => .vertex,
+        2 => .edge,
+        3 => .face,
+        _ => .object,
+    }
+fn action(i: i32) -> str =
+    i match {
+        0 => "Cube",
+        1 => "Sphere",
+        2 => "Cylinder",
+        3 => "Torus",
+        4 => "Plane",
+        5 => "Rounded",
+        6 => "Extrude",
+        7 => "Inset",
+        8 => "Subdivide",
+        9 => "Duplicate",
+        10 => "Delete",
+        11 => "Mirror X",
+        12 => "Undo",
+        13 => "Redo",
+        14 => "Frame",
+        15 => "Grid",
+        16 => "Wire",
+        17 => "Shaded",
+        18 => "Edges",
+        19 => "Export OBJ",
+        20 => "New Scene",
+        21 => "Sample",
+        22 => "Home",
+        23 => "Front",
+        24 => "Side",
+        25 => "Top",
+        26 => "Object",
+        27 => "Vertex",
+        28 => "Edge",
+        29 => "Face",
+        30 => "Select",
+        31 => "Move",
+        32 => "Rotate",
+        33 => "Scale",
+        34 => "Set Key",
+        35 => "Clear Keys",
+        36 => "Loop Cut",
+        37 => "Pull Edge",
+        _ => "",
+    }
+fn menu_title(i: i32) -> str =
+    i match {
+        1 => "File",
+        2 => "Edit",
+        3 => "Create",
+        4 => "Select",
+        5 => "Modify",
+        6 => "Display",
+        7 => "View",
+        8 => "Mesh",
+        9 => "Edit Mesh",
+        10 => "Key",
+        _ => "",
+    }
+fn menu_item(i: i32, j: i32) -> i32 =
+    i match {
+        1 =>
+            j match {
+                0 => 20,
+                1 => 21,
+                2 => 19,
+                _ => -1,
+            },
+        2 =>
+            j match {
+                0 => 12,
+                1 => 13,
+                2 => 9,
+                3 => 10,
+                _ => -1,
+            },
+        3 => if j < 6 { j } else { -1 },
+        4 => if j < 4 { 26 + j } else { -1 },
+        5 => if j < 4 { 30 + j } else { -1 },
+        6 => if j < 4 { 15 + j } else { -1 },
+        7 => if j < 4 { 22 + j } else { -1 },
+        8 =>
+            j match {
+                0 => 8,
+                1 => 11,
+                _ => -1,
+            },
+        9 =>
+            j match {
+                0 => 6,
+                1 => 7,
+                2 => 36,
+                3 => 37,
+                _ => -1,
+            },
+        10 => if j < 2 { j + 34 } else { -1 },
+        _ => -1,
+    }
+fn palette(i: i32) -> u32 =
+    i match {
+        0 => 0xe4e9ec,
+        1 => 0x8b989f,
+        2 => 0x333943,
+        3 => 0xdb5651,
+        4 => 0xf39832,
+        5 => 0xe4c558,
+        6 => 0x70bd98,
+        7 => 0x39a6c3,
+        8 => 0x507ac6,
+        _ => 0xa474b9,
+    }
+
+fn channel(i: i32) -> str =
+    i match {
+        0 => "Translate X",
+        1 => "Translate Y",
+        2 => "Translate Z",
+        3 => "Rotate X",
+        4 => "Rotate Y",
+        5 => "Rotate Z",
+        6 => "Scale X",
+        7 => "Scale Y",
+        _ => "Scale Z",
+    }
+fn axis(a: V, i: i32) -> f32 =
+    (i % 3) match {
+        0 => a.x,
+        1 => a.y,
+        _ => a.z,
+    }
+fn vector(i: i32) -> V =
+    (i % 3) match {
+        0 => v(1.0, 0.0, 0.0),
+        1 => v(0.0, 1.0, 0.0),
+        _ => v(0.0, 0.0, 1.0),
+    }
+fn axis_color(i: i32) -> u32 =
+    i match {
+        0 => 0xff6860,
+        1 => 0x72ec73,
+        _ => 0x629fff,
+    }
+
+impl Editor {
+    fn remember(*self) {
+        if self.past.len() >= 24usize {
+            let _ = self.past.remove(0usize);
+        }
+        self.past.push(self.scene.copy_scene());
+        self.future.clear();
+    }
+
+    fn reset_selection(*self) {
+        self.face.* = null;
+        self.corner.* = 0usize;
+        self.scroll.* = self.scroll.*.min(self.scene.items.len().max(22usize) - 22usize);
+        let id? = self.scene.active.* else { return; }
+        if id < self.scroll.* {
+            self.scroll.* = id;
+        }
+        if id >= self.scroll.* + 22usize {
+            self.scroll.* = id - 21usize;
+        }
+    }
+
+    fn run_action(*self, k: i32) {
+        self.menu.* = 0;
+        return while k < 0;
+        self.pending.* = 0;
+        self.status.* = action(k);
+        if k < 6 {
+            self.remember();
+            let p = self.cam.eye.*;
+            let col = 0xacb4bcu32;
+            let m = k match {
+                1 => Mesh.round("pSphere", col, p, 1.0, 0.0),
+                2 => Mesh.cylinder("pCylinder", col, p, 0.9, 1.9, 24),
+                3 => Mesh.round("pTorus", col, p, 0.95, 0.31),
+                4 =>
+                    do {
+                        var plane = Mesh.new("pPlane", col, p);
+                        plane.pts.push(v(-1.0, 0.0, -1.0));
+                        plane.pts.push(v(-1.0, 0.0, 1.0));
+                        plane.pts.push(v(1.0, 0.0, 1.0));
+                        plane.pts.push(v(1.0, 0.0, -1.0));
+                        plane.faces.push(Face { a: 0, b: 1, c: 2, d: 3 });
+                        plane
+                    },
+                _ => Mesh.block(action(k), col, p, v(1.8, 1.8, 1.8), if k == 5 { 0.2f32 } else { 0.0f32 }),
+            }
+            self.scene.active.* = self.scene.items.len();
+            self.scene.items.push(m);
+            self.mode.* = Mode.object;
+            self.tool.* = Tool.move;
+            self.reset_selection();
+            return;
+        }
+        if k == 12 or k == 13 {
+            if k == 12 {
+                let prev? = self.past.pop() else { return; }
+                self.future.push(self.scene.copy_scene());
+                self.scene.* = prev;
+            } else {
+                let next? = self.future.pop() else { return; }
+                self.past.push(self.scene.copy_scene());
+                self.scene.* = next;
+            }
+            self.reset_selection();
+            return;
+        }
+        if k == 15 {
+            self.grid.* = not self.grid.*;
+            return;
+        }
+        if k == 16 or k == 17 {
+            self.wire.* = k == 16;
+            return;
+        }
+        if k == 18 {
+            self.overlay.* = not self.overlay.*;
+            return;
+        }
+        if k == 19 {
+            self
+                .status
+                .* = if self.scene.export_obj("tmp/demos/maya/target/scene.obj") { "Saved tmp/demos/maya/target/scene.obj" } else { "Export failed" }
+            return;
+        }
+        if k == 20 or k == 21 {
+            self.remember();
+            self.scene.* = if k == 20 { Scene { items: Vec<Mesh>.new(), active: null, keys: Vec<Key>.new() } } else { sample() }
+            self.cam.* = if self.studio.* { studio_camera() } else { camera() }
+            self.frame.* = 1;
+            self.mode.* = Mode.object;
+            self.reset_selection();
+            return;
+        }
+        if k >= 22 and k <= 25 {
+            self.cam.* = if self.studio.* { studio_camera() } else { camera() }
+            if k != 22 {
+                self.cam.perspective.* = false;
+                self.cam.angles.* = v(if k == 25 { 1.5707963f32 } else { 0.0f32 }, if k == 24 { -1.5707963f32 } else { 0.0f32 }, 0.0);
+            }
+            return;
+        }
+        if k >= 26 and k <= 29 {
+            self.mode.* = mode_at(k - 26);
+            self.reset_selection();
+            return;
+        }
+        if k >= 30 and k <= 33 {
+            self.tool.* = tool_at(k - 30);
+            return;
+        }
+        let id? = self.scene.active.* else {
+            self.status.* = "Select an object first";
+            return;
+        }
+        if k == 14 {
+            let m = self.scene.items[id];
+            self.cam.eye.* = m.pos.*;
+            var radius = 0.1f32;
+            for j in 0usize..m.pts.len() {
+                let p = m.world(m.pts[j].*).sub(m.pos.*);
+                radius = radius.max(p.x.abs()).max(p.y.abs()).max(p.z.abs());
+            }
+            self.cam.zoom.* = (170.0 / radius).max(8.0).min(750.0);
+            return;
+        }
+        if k == 36 or k == 37 {
+            if self.mode.* != Mode.edge {
+                self.reset_selection();
+            }
+            self.mode.* = Mode.edge;
+            self.pending.* = k;
+            self.status.* = if k == 36 { "Click an edge to cut its quad strip" } else { "Drag an edge to extend it" }
+            return;
+        }
+        if k == 6 or k == 7 {
+            let j? = self.face.* else {
+                self.mode.* = Mode.face;
+                self.status.* = "Pick a face, then use Extrude or Inset";
+                return;
+            }
+            self.remember();
+            if self.scene.items[id].extrude(j, if k == 6 { 0.32f32 } else { 0.0f32 }, if k == 7 { 0.25f32 } else { 0.0f32 }) {
+                self.mode.* = Mode.face;
+            }
+            return;
+        }
+        if k == 8 and self.scene.items[id].faces.len() > 4096usize {
+            self.status.* = "Subdivision limit: 4096 input faces";
+            return;
+        }
+        self.remember();
+        if k == 8 {
+            self.scene.items[id].subdivide();
+        }
+        if k == 9 {
+            var m = self.scene.items[id].copy_mesh();
+            m.pos.x += 0.5;
+            m.name.push_str("Copy");
+            self.scene.active.* = self.scene.items.len();
+            self.scene.items.push(m);
+        }
+        if k == 10 {
+            if self.mode.* == Mode.object {
+                let _ = self.scene.items.remove(id);
+                self.scene.active.* = null;
+                var j = self.scene.keys.len();
+                while j > 0usize {
+                    j -= 1usize;
+                    let owner = self.scene.keys[j].id.*;
+                    if owner == id {
+                        let _ = self.scene.keys.remove(j);
+                    } else if owner > id {
+                        self.scene.keys[j].id.* = owner - 1usize;
+                    }
+                }
+            } else {
+                let j? = self.face.* else {
+                    self.status.* = "Select a component";
+                    return;
+                }
+                let m = self.scene.items[id];
+                let f = m.faces[j].*;
+                let a = f.corner(self.corner.*);
+                let b = f.corner((self.corner.* + 1usize) % f.count());
+                var t = m.faces.len();
+                while t > 0usize {
+                    t -= 1usize;
+                    let q = self.scene.items[id].faces[t].*;
+                    var remove = t == j;
+                    for l in 0usize..q.count() {
+                        let u = q.corner(l);
+                        let w = q.corner((l + 1usize) % q.count());
+                        if self.mode.* == Mode.vertex and u == a {
+                            remove = true;
+                        }
+                        if self.mode.* == Mode.edge and ((u == a and w == b) or (u == b and w == a)) {
+                            remove = true;
+                        }
+                    }
+                    if remove {
+                        let _ = self.scene.items[id].faces.remove(t);
+                    }
+                }
+            }
+        }
+        if k == 11 {
+            self.scene.items[id].scale.x.* = -self.scene.items[id].scale.x.*;
+        }
+        if k == 34 {
+            self.scene.key_at(id, self.frame.*);
+        }
+        if k == 35 {
+            self.scene.keys.clear();
+        }
+        self.reset_selection();
+    }
+}

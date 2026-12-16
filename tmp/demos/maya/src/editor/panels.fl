@@ -1,0 +1,183 @@
+use canvas.*;
+use editor.*;
+use mesh_kit.{Face, Mesh, V, View, v}
+use silver_gui.style.linear_rgb;
+use silver_gui.{SilverApp, Theme, UiChildren, UiNode, Vec2, hbox, theme_ctx, vbox, window_config}
+use silver_widgets.{Metrics, Palette}
+use std.collections.Vec;
+use std.prelude.*;
+
+fn make_gui() -> SilverApp {
+    let cfg = window_config { title: "Modeling", width: 435u32, height: 574u32, scale_factor: 1.0f32, target_hz: 60u32 }
+    SilverApp.new_wgpu_fallback(cfg, Theme.silver_dark())! {
+        _ => builtin.control.runtime_abort(),
+    }
+}
+
+impl Editor {
+    fn tree(*self) -> #[theme_ctx] UiNode {
+        var p = Palette.dark();
+        p.surface = if self.studio.* { 0x191919u32 } else { 0x353535u32 }
+        p.tint = if self.studio.* { 0x333333u32 } else { 0x505050u32 }
+        p.on_tint = TXT;
+        p.ink = TXT;
+        p.metrics = Metrics { height: 28.0, radius: 2.0, font: 13u16 }
+        let id = self.scene.active.unwrap_or(usize.MAX);
+        var rows = UiChildren.new();
+        for j in 0usize..22usize {
+            let i = j + self.scroll.*;
+            break while i >= self.scene.items.len();
+            let m = self.scene.items[i];
+            rows
+                .push(
+                    hbox {
+                        width: 163px,
+                        height: 22px,
+                        tag: 1000u32 + i.as(u32),
+                        bg: linear_rgb(
+                            if i == id {
+                                if self.studio.* { 0x454545u32 } else { 0x426c89u32 }
+                            } else {
+                                p.surface
+                            },
+                        ),
+                        p.text("  +", 27.0, 22.0, .ink = 0xddddddu32)#,
+                        p.text(m.name.as_str(), 134.0, 22.0, .size = 13u16)#,
+                    },
+                );
+        }
+        let count = std.fmt.format("Scene   ({})", self.scene.items.len());
+        var fields = UiChildren.new();
+        if id < self.scene.items.len() {
+            let m = self.scene.items[id];
+            fields.push(p.text(m.name.as_str(), 230.0, 28.0)#);
+            for i in 0..9 {
+                let value = if i < 3 {
+                    m.pos.*
+                } else {
+                    if i < 6 { m.rot.*.mul(57.29578) } else { m.scale.* }
+                }
+                let s = std.fmt.format("{}", (axis(value, i) * 1000.0).round() / 1000.0);
+                fields
+                    .push(
+                        hbox {
+                            width: 237px,
+                            height: 23px,
+                            gap: 12.0f32,
+                            p.text(channel(i), 116.0, 21.0, .size = 13u16, .align = 1.0f32)#,
+                            hbox {
+                                width: 109px,
+                                height: 21px,
+                                bg: linear_rgb(DARK),
+                                tag: 100u32 + i.as(u32),
+                                p.text(s.as_str(), 106.0, 21.0, .size = 13u16, .align = 0.5f32)#,
+                            },
+                        },
+                    );
+            }
+            let stats = std.fmt.format("{} vertices    {} faces", m.pts.len(), m.faces.len());
+            fields.push(p.caption("SHAPES", 231.0)#);
+            fields.push(p.text(stats.as_str(), 231.0, 25.0, .size = 13u16)#);
+            fields
+                .push(
+                    hbox { width: 232px, height: 30px, p.caption("MATERIAL", 150.0)#, hbox { width: 82px, height: 19px, bg: linear_rgb(m.color.*) } },
+                );
+            var chips = UiChildren.new();
+            for i in 0..10 {
+                chips.push(hbox { width: 21px, height: 22px, bg: linear_rgb(palette(i)), tag: 200u32 + i.as(u32) });
+            }
+            fields.push(hbox { width: 232px, height: 23px, gap: 2.0f32, chips });
+        }
+        var tools = UiChildren.new();
+        for i in 0..4 {
+            let a = if i == 3 { 36i32 } else { 6 + i * 2 }
+            tools
+                .push(
+                    hbox {
+                        width: 240px,
+                        height: 30px,
+                        gap: 6.0f32,
+                        p.action(action(a), .secondary, 115.0, .tag = a.as(u32))#,
+                        p.action(action(a + 1), .secondary, 115.0, .tag = (a + 1).as(u32))#,
+                    },
+                );
+        }
+        hbox {
+            width: 435px,
+            height: 574px,
+            vbox {
+                width: 175px,
+                height: 574px,
+                padding: 6.0f32,
+                bg: linear_rgb(p.surface),
+                hbox { width: 163px, height: 26px, bg: linear_rgb(p.tint), p.text("  Outliner", 160.0, 26.0)# },
+                p.caption("Display     Show", 160.0)#,
+                hbox { width: 163px, height: 22px, bg: linear_rgb(DARK), p.text(count.as_str(), 160.0, 22.0, .size = 13u16)# },
+                rows,
+            },
+            vbox {
+                width: 260px,
+                height: 574px,
+                padding: 10.0f32,
+                bg: linear_rgb(0x393939),
+                hbox { width: 240px, height: 24px, bg: linear_rgb(p.tint), p.text("  Channel Box / Layer Editor", 239.0, 24.0, .size = 13u16)# },
+                p.caption("Channels    Edit    Object    Show", 240.0)#,
+                vbox { width: 240px, height: 358px, fields },
+                hbox { width: 240px, height: 26px, bg: linear_rgb(p.tint), p.text("  Modeling Toolkit", 230.0, 26.0)# },
+                vbox { width: 240px, height: 126px, padding: 2.0f32, tools },
+            },
+        }
+    }
+
+    fn docks(*self, c: *Canvas) {
+        let root = self.tree()# {
+            theme_ctx() => Theme.silver_dark(),
+        }
+        let _ = c.gui.render_tree(root, null)! {
+            _ => builtin.control.runtime_abort(),
+        }
+        let rgba = c.gui.rgba_bytes();
+        for y in 0..574 {
+            for x in 0..435 {
+                let i = ((435 * y + x) * 4).as(usize);
+                if self.studio.* and (self.drawer.* == 1 != (x < 175)) {
+                    continue;
+                }
+                let dest = if self.studio.* {
+                    if x < 175 { x + 871 } else { x + 625 }
+                } else {
+                    if x < 175 { x + 43 } else { x + RIGHT - 175 }
+                }
+                c.rgb[idx(dest, y + 131)].* = rgba[i].*.as(u32) * 65536u32 + rgba[i + 1usize].*.as(u32) * 256u32 + rgba[i + 2usize].*.as(u32);
+            }
+        }
+        return while self.studio.*;
+        let len = self.scene.items.len().max(22usize).as(i32);
+        c.rect(212, 207 + 484 * self.scroll.*.as(i32) / len, 4, 484 * 22 / len, 0x737373);
+    }
+}
+
+impl Editor {
+    fn dock_hit(*self, c: *Canvas, gx: i32, y: i32) {
+        let tag? = c.gui.surface_hit(Vec2.new(gx.as(f32), (y - 131).as(f32))) else { return; }
+        let k = tag.as(i32);
+        return while k == 0;
+        if k >= 1000 {
+            let id = (k - 1000).as(usize);
+            if id < self.scene.items.len() {
+                self.scene.active.* = id;
+                self.mode.* = Mode.object;
+                self.reset_selection();
+            }
+        } else if k >= 200 {
+            let id? = self.scene.active.* else { return; }
+            self.remember();
+            self.scene.items[id].color.* = palette(k - 200);
+        } else if k >= 100 {
+            self.remember();
+            self.drag.* = k;
+        } else {
+            self.run_action(k);
+        }
+    }
+}

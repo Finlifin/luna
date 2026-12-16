@@ -1,0 +1,15 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.demos",
+    name: "maya",
+    version: "0.1.0",
+    entry: "src/main.fl",
+    implicit_prelude: false,
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        mesh_kit: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/mesh_kit" },
+        silver_window: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_window" },
+        silver_text: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_text" },
+        silver_gui: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_gui" },
+        silver_widgets: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_widgets" },
+    },
+}

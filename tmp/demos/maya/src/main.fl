@@ -1,0 +1,133 @@
+use mesh_kit.{Face, Mesh, V, View, v}
+use std.collections.Vec;
+use std.prelude.*;
+
+mod navigation;
+mod scene;
+mod canvas;
+mod editor;
+mod checks;
+
+use canvas.{Canvas, H, W, idx}
+use checks.exercise;
+use editor.Editor;
+use silver_text.GlyphAtlas;
+use silver_window.native.{DesktopEvent, DesktopKey, DesktopWindow}
+
+fn window(app: *Editor, c: *Canvas, smoke: bool) -> i32 {
+    var win = DesktopWindow.open("Flurry  |  Polygon Modeling", W.as(u32), H.as(u32))! {
+        _ => return 3,
+    }
+    var scaled = Vec<u32>.new();
+    var dirty = true;
+    while true {
+        let (pw, ph) = win.physical_size();
+        let w = pw.max(1u32);
+        let h = ph.max(1u32);
+        let scale = (w.as(f32) / W.as(f32)).min(h.as(f32) / H.as(f32));
+        let dw = (W.as(f32) * scale).round().as(i32).max(1);
+        let dh = (H.as(f32) * scale).round().as(i32).max(1);
+        let ox = (w.as(i32) - dw) / 2;
+        let oy = (h.as(i32) - dh) / 2;
+        if dirty {
+            app.draw(c);
+            var shown = false;
+            if w == W.as(u32) and h == H.as(u32) {
+                shown = win.present_xrgb(c.rgb, w, h);
+            } else {
+                scaled.clear();
+                for y in 0u32..h {
+                    for x in 0u32..w {
+                        let u = x.as(i32) - ox;
+                        let v = y.as(i32) - oy;
+                        if u >= 0 and v >= 0 and u < dw and v < dh {
+                            scaled.push(c.rgb[idx(u * W / dw, v * H / dh)].*);
+                        } else {
+                            scaled.push(0u32);
+                        }
+                    }
+                }
+                shown = win.present_xrgb(scaled.ref, w, h);
+            }
+            if shown and smoke {
+                return 0;
+            }
+            dirty = not shown;
+        }
+        if dirty {
+            win.delay_ms(8u32);
+        } else {
+            win.wait_event();
+        }
+        while true {
+            let ev? = win.poll_event() else { break; }
+            ev match {
+                .quit => return 0,
+                .backend_failed => return 4,
+                .resized(_, _) or .exposed => dirty = true,
+                .mouse_move(x, y) => {
+                    app.motion((x - ox) * W / dw, (y - oy) * H / dh);
+                    if app.drag.* != 0 or app.radial.* {
+                        dirty = true;
+                    }
+                },
+                .mouse_down(x, y, b) => {
+                    let mods = win.button_modifiers();
+                    app.press(c, (x - ox) * W / dw, (y - oy) * H / dh, b, mods.alt, mods.shift);
+                    dirty = true;
+                },
+                .mouse_up(x, y, _) => {
+                    app.release((x - ox) * W / dw, (y - oy) * H / dh);
+                    dirty = true;
+                },
+                .mouse_wheel(n) => {
+                    app.wheel(n);
+                    dirty = true;
+                },
+                .key_down(k, mods) => {
+                    app.key(k, mods.ctrl, mods.shift);
+                    dirty = true;
+                },
+                .focus_lost => {
+                    app.key(DesktopKey.escape, false, false);
+                    dirty = true;
+                },
+                _ => {},
+            }
+        }
+    }
+    0
+}
+
+pub fn main() -> i32 {
+    let args = std.env.args()! {
+        _ => return 1,
+    }
+    let font = GlyphAtlas.new(512u32, 512u32, 64u32, 64u32)! {
+        _ => return 1,
+    }
+    var c = Canvas.new(font);
+    var app = Editor.new();
+    if args.len() > 1usize {
+        let arg = args[1usize].as_str();
+        if arg == "--test" {
+            return exercise(app.ref, c.ref);
+        }
+        if arg == "--smoke" {
+            return window(app.ref, c.ref, true);
+        }
+        if arg == "--preview" or arg == "--radial" or arg == "--classic" {
+            if arg == "--classic" {
+                app.toggle_workspace();
+            }
+            if arg == "--radial" {
+                app.press(c.ref, 583, 398, 3u8, false, false);
+                app.motion(583, 328);
+            }
+            app.draw(c.ref);
+            return if c.save() { 0 } else { 2 }
+        }
+        return 5;
+    }
+    window(app.ref, c.ref, false)
+}

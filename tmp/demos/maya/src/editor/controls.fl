@@ -1,0 +1,471 @@
+use canvas.*;
+use editor.*;
+use mesh_kit.{Face, Mesh, V, View, v}
+use silver_window.native.DesktopKey;
+use std.collections.Vec;
+use std.prelude.*;
+
+fn radial_action(dx: i32, dy: i32) -> i32 {
+    let x = dx.abs();
+    let y = dy.abs();
+    return -1 while x < 14 and y < 14;
+    if x > 2 * y {
+        return if dx < 0 { 27 } else { 26 }
+    }
+    if y > 2 * x {
+        return if dy < 0 { 28 } else { 29 }
+    }
+    if dy < 0 {
+        if dx < 0 { 36 } else { 37 }
+    } else {
+        if dx < 0 { 7 } else { 6 }
+    }
+}
+
+fn nearest(a: V, b: V, p: V) -> f32 {
+    let u = b.sub(a);
+    let q = p.sub(a);
+    let t = ((q.x * u.x + q.y * u.y) / (u.x * u.x + u.y * u.y).max(0.001)).max(0.0).min(1.0);
+    let d = q.sub(u.mul(t));
+    d.x * d.x + d.y * d.y
+}
+
+fn local_delta(m: *Mesh, delta: V) -> V {
+    let r = m.rot.*;
+    let p = delta.turn(v(0.0, 0.0, -r.z)).turn(v(0.0, -r.y, 0.0)).turn(v(-r.x, 0.0, 0.0));
+    let s = m.scale.*;
+    v(p.x / s.x, p.y / s.y, p.z / s.z)
+}
+
+impl Editor {
+    fn marking_menu(*self, c: *Canvas) {
+        let x = self.rx.*;
+        let y = self.ry.*;
+        let active = radial_action(self.x.* - x, self.y.* - y);
+        for i in 0..8 {
+            let angle = i.as(f32) * 0.78539816f32;
+            let dx = (angle.cos() * 131.0).as(i32);
+            let dy = (angle.sin() * 96.0).as(i32);
+            let k = radial_action(dx, dy);
+            let u = x + dx;
+            let w = y + dy;
+            c.line(x, y, u, w, if active == k { 0xffffffu32 } else { 0x999999u32 });
+            c.rect(u - 44, w - 14, 91, 32, 0x16191b);
+            c.rect(u - 43, w - 13, 88, 28, if active == k { 0x666666u32 } else { 0x232323u32 });
+            c.text(u - action(k).len().as(i32) * 7 / 2, w + 6, action(k), TXT);
+        }
+        c.ellipse(x, y, 9, 9, TXT);
+        c.line(x, y, self.x.*, self.y.*, TXT);
+    }
+
+    fn pick(*self, c: *Canvas, x: i32, y: i32) -> bool {
+        let h? = c.hits[idx(x, y)].* else { return false; }
+        return false while h.mesh >= self.scene.items.len();
+        self.scene.active.* = h.mesh;
+        self.reset_selection();
+        return true while self.mode.* == Mode.object;
+        let m = self.scene.items[h.mesh];
+        return false while h.face >= m.faces.len();
+        let f = m.faces[h.face].*;
+        self.face.* = h.face;
+        var best = 1.0e20f32;
+        let p = v(x.as(f32), y.as(f32), 0.0);
+        for k in 0usize..f.count() {
+            let a = self.cam.project(m.world(m.pts[f.corner(k)].*));
+            let b = self.cam.project(m.world(m.pts[f.corner((k + 1usize) % f.count())].*));
+            let dist = nearest(a, if self.mode.* == Mode.vertex { a } else { b }, p);
+            if dist < best {
+                best = dist;
+                self.corner.* = k;
+            }
+        }
+        true
+    }
+
+    fn scrub(*self, t: i32) {
+        self.frame.* = t.max(1).min(120);
+        self.scene.seek(self.frame.*);
+    }
+
+    fn press(*self, c: *Canvas, x: i32, y: i32, button: u8, alt: bool, shift: bool) {
+        self.x.* = x;
+        self.y.* = y;
+        self.constraint.* = -1;
+        self.drag.* = 0;
+        if self.studio.* {
+            if self.studio_press(c, x, y) {
+                return;
+            }
+        } else {
+            if x < 27 and y < 25 {
+                self.toggle_workspace();
+                return;
+            }
+            if self.menu.* > 0 {
+                let start = 27 + (self.menu.* - 1) * 75;
+                if x >= start and x < start + 152 and y >= 25 {
+                    self.run_action(menu_item(self.menu.*, (y - 25) / 27));
+                    return;
+                }
+                self.menu.* = 0;
+            }
+            if y < 25 and x >= 27 and x < 777 {
+                self.menu.* = 1 + (x - 27) / 75;
+                return;
+            }
+            if y >= 30 and y < 53 and x >= 166 and x < 506 {
+                self.run_action(26 + (x - 166) / 85);
+                return;
+            }
+            if y >= 78 and y < 131 and x >= 10 and x < 1350 {
+                self.run_action((x - 10) / 67);
+                return;
+            }
+            if y >= 131 and y < BOTTOM and ((x >= 43 and x < LEFT) or x >= RIGHT) {
+                let gx = if x < LEFT { x - 43 } else { x - RIGHT + 175 }
+                self.dock_hit(c, gx, y);
+                return;
+            }
+            if x < 43 and y >= 139 and y < 307 {
+                self.run_action(30 + (y - 139) / 42);
+                return;
+            }
+            if x < 43 and y >= 331 and y < 487 {
+                self.run_action(22 + (y - 331) / 39);
+                return;
+            }
+            if y >= 131 and y < TOP and x >= LEFT and x < 725 {
+                let k = when {
+                    x < 285 => 22,
+                    x < 367 => 17,
+                    x < 428 => 15,
+                    x < 538 => 16,
+                    else => 18,
+                }
+                self.run_action(k);
+                return;
+            }
+            if y >= 710 and y < 752 {
+                if x < 1110 {
+                    self.drag.* = 5;
+                    self.scrub(1 + (x - 10) / 9);
+                } else if x > 1175 {
+                    self
+                        .scrub(
+                            when {
+                                x < 1214 => 1,
+                                x < 1255 => self.frame.* - 1,
+                                x < 1298 => self.frame.* + 1,
+                                else => 120,
+                            },
+                        );
+                }
+                return;
+            }
+            if y >= 757 and y < 783 and x >= 1192 {
+                self.run_action(34);
+                return;
+            }
+            return while not inside(x, y);
+        }
+        if alt or button == 2u8 {
+            self.drag.* = button.as(i32);
+            return;
+        }
+        if button == 3u8 {
+            self.radial.* = true;
+            self.rx.* = x;
+            self.ry.* = y;
+            return;
+        }
+        if x >= 1024 and x <= 1080 and y >= 177 and y < 232 {
+            self
+                .run_action(
+                    if y < 199 {
+                        25
+                    } else {
+                        if x < 1052 { 23 } else { 24 }
+                    },
+                );
+            return;
+        }
+        if not shift and self.grab(x, y) {
+            return;
+        }
+        if not self.pick(c, x, y) {
+            self.drag.* = 1;
+            return;
+        }
+        if self.pending.* == 36 {
+            let id? = self.scene.active.* else { return; }
+            let j? = self.face.* else { return; }
+            self.remember();
+            let n = self.scene.items[id].loop_cut(j, self.corner.*);
+            self.status.* = if n > 0usize { "Loop cut inserted" } else { "Cannot cut this edge" }
+            self.reset_selection();
+            self.pending.* = 0;
+            return;
+        }
+        if (shift or self.pending.* == 37) and self.mode.* == Mode.edge {
+            self.drag.* = 6;
+            self.pending.* = 0;
+        } else if self.tool.* != Tool.select {
+            self.drag.* = 7;
+        }
+    }
+
+    fn release(*self, x: i32, y: i32) {
+        if self.radial.* {
+            self.radial.* = false;
+            self.run_action(radial_action(x - self.rx.*, y - self.ry.*));
+        }
+        self.constraint.* = -1;
+        self.drag.* = 0;
+    }
+
+    fn motion(*self, x: i32, y: i32) {
+        let dx = (x - self.x.*).as(f32);
+        let dy = (y - self.y.*).as(f32);
+        self.x.* = x;
+        self.y.* = y;
+        let d = self.drag.*;
+        return while d == 0 or (dx == 0.0 and dy == 0.0);
+        var delta = self.cam.delta(dx, dy);
+        if d == 1 {
+            self.cam.angles.y.* += dx * 0.009;
+            self.cam.angles.x.* = (self.cam.angles.x.* - dy * 0.009).max(-1.57).min(1.57);
+            return;
+        }
+        if d == 2 {
+            self.cam.eye.* = self.cam.eye.*.sub(delta);
+            return;
+        }
+        if d == 3 {
+            self.cam.zoom.* = (self.cam.zoom.* + dx - dy).max(8.0).min(750.0);
+            return;
+        }
+        if d == 5 {
+            self.scrub(1 + (x - 10) / 9);
+            return;
+        }
+        let id? = self.scene.active.* else { return; }
+        if d == 6 or d == 7 {
+            self.remember();
+            self.drag.* = 4;
+        }
+        let m = self.scene.items[id];
+        let factor = (1.0f32 + (dx - dy) * 0.009).max(0.05).min(5.0);
+        if d >= 100 {
+            let a = vector(d - 100);
+            if d < 103 {
+                m.pos.* = m.pos.*.add(a.mul(dx * 0.01));
+            } else if d < 106 {
+                m.rot.* = m.rot.*.add(a.mul(dx * 0.01));
+            } else {
+                m.scale.* = m.scale.*.add(a.mul(axis(m.scale.*, d - 100) * (factor - 1.0)));
+            }
+            return;
+        }
+        var rotation = v(dy * 0.01, dx * 0.01, 0.0);
+        let constraint = self.constraint.*;
+        var stretch = v(factor, factor, factor);
+        if constraint >= 0 {
+            let dir = self.direction(constraint);
+            let amount = dx * dir.x + dy * dir.y;
+            let axis_dir = vector(constraint);
+            delta = axis_dir.mul(amount / self.cam.zoom.*);
+            rotation = axis_dir.mul(amount * 0.01);
+            stretch = v(1.0, 1.0, 1.0).add(axis_dir.mul((amount * 0.01).max(-0.95)));
+        }
+        if self.mode.* == Mode.object {
+            if self.tool.* == Tool.move {
+                m.pos.* = m.pos.*.add(delta);
+            }
+            if self.tool.* == Tool.rotate {
+                m.rot.* = m.rot.*.add(rotation);
+            }
+            if self.tool.* == Tool.scale {
+                m.scale.* = stretch_by(m.scale.*, stretch);
+            }
+            return;
+        }
+        let j? = self.face.* else { return; }
+        let local = local_delta(m, delta);
+        if d == 6 {
+            self.face.* = m.pull_edge(j, self.corner.*, local);
+            self.corner.* = 2usize;
+            self.tool.* = Tool.move;
+            self.status.* = "Edge extruded";
+            return;
+        }
+        let f = m.faces[j].*;
+        let n = if self.mode.* == Mode.vertex {
+            1usize
+        } else {
+            if self.mode.* == Mode.edge { 2usize } else { f.count() }
+        }
+        var center = v(0.0, 0.0, 0.0);
+        for i in 0usize..n {
+            center = center.add(m.pts[f.corner((i + self.corner.*) % f.count())].*);
+        }
+        center = center.mul(1.0 / n.as(f32));
+        for i in 0usize..n {
+            let k = f.corner((i + self.corner.*) % f.count());
+            let p = m.pts[k].*;
+            m.pts[k].* = self.tool.* match {
+                .rotate => center.add(p.sub(center).turn(rotation)),
+                .scale => center.add(stretch_by(p.sub(center), stretch)),
+                _ => p.add(local),
+            }
+        }
+    }
+}
+
+impl Editor {
+    fn key(*self, key: DesktopKey, ctrl: bool, shift: bool) {
+        if key == DesktopKey.escape {
+            self.drawer.* = 0;
+            self.menu.* = 0;
+            self.pending.* = 0;
+            self.radial.* = false;
+            self.constraint.* = -1;
+            self.drag.* = 0;
+            return;
+        }
+        return while self.drag.* != 0;
+        if self.menu.* == 11 {
+            key match {
+                .enter => self.run_action(self.result_at(0)),
+                .backspace => {
+                    let _ = self.query.pop_char();
+                },
+                .char(code) => {
+                    if self.query.len() < 13usize {
+                        self.query.push_char(char.from_u32(code.as(u32)).unwrap());
+                    }
+                },
+                _ => {},
+            }
+            return;
+        }
+        let command = key match {
+            .delete or .backspace => 10,
+            .fn_key(n) => if n >= 8u8 and n <= 11u8 { 18 + n.as(i32) } else { -1 },
+            .char(
+                ch,
+            ) =>
+                do {
+                    let k = if ch >= 65u8 and ch <= 90u8 { ch + 32u8 } else { ch }
+                    when {
+                        k == 122u8 and shift => 13,
+                        k == 122u8 => 12,
+                        ctrl and k == 121u8 => 13,
+                        ctrl and k == 100u8 => 9,
+                        ctrl and k == 101u8 => 6,
+                        ctrl and k == 114u8 => 36,
+                        ctrl and k == 110u8 => 20,
+                        ctrl and k == 115u8 => 19,
+                        k == 113u8 => 30,
+                        k == 119u8 => 31,
+                        k == 101u8 => 32,
+                        k == 114u8 => 33,
+                        k == 102u8 => 14,
+                        k == 97u8 => 22,
+                        k == 115u8 => 34,
+                        k == 52u8 => 16,
+                        k == 53u8 => 17,
+                        k == 54u8 => 18,
+                        else => -1,
+                    }
+                },
+            _ => -1,
+        }
+        self.run_action(command);
+    }
+
+    fn wheel(*self, steps: i32) {
+        if (self.studio.* and self.drawer.* == 1) or (not self.studio.* and self.x.* >= 43 and self.x.* < LEFT) {
+            self.scroll.* = (self.scroll.*.as(i32) - steps * 3).max(0).as(usize).min(self.scene.items.len().max(22usize) - 22usize);
+        } else {
+            self.cam.zoom.* = (self.cam.zoom.* * (1.0 + steps.as(f32) * 0.1)).max(8.0).min(750.0);
+        }
+    }
+}
+
+fn stretch_by(a: V, s: V) -> V = v(a.x * s.x, a.y * s.y, a.z * s.z);
+
+impl Editor {
+    fn pivot(*self) -> ?V {
+        return null while self.tool.* == Tool.select or self.pending.* != 0;
+        let id? = self.scene.active.* else { return null; }
+        let m = self.scene.items[id];
+        var origin = m.pos.*;
+        if self.mode.* != Mode.object {
+            let j? = self.face.* else { return null; }
+            let f = m.faces[j].*;
+            let n = if self.mode.* == Mode.vertex {
+                1usize
+            } else {
+                if self.mode.* == Mode.edge { 2usize } else { f.count() }
+            }
+            var center = v(0.0, 0.0, 0.0);
+            for i in 0usize..n {
+                center = center.add(m.pts[f.corner((self.corner.* + i) % f.count())].*);
+            }
+            origin = m.world(center.mul(1.0 / n.as(f32)));
+        }
+        let p = self.cam.project(origin);
+        return null while not inside(p.x.as(i32), p.y.as(i32));
+        p
+    }
+
+    fn direction(*self, i: i32) -> V {
+        let q = self.cam.project(self.cam.eye.*.add(vector(i))).sub(self.cam.center.*);
+        v(q.x, q.y, 0.0).unit()
+    }
+
+    fn draw_axes(*self, c: *Canvas) {
+        let p? = self.pivot() else { return; }
+        let x = p.x.as(i32);
+        let y = p.y.as(i32);
+        for i in 0..3 {
+            let u = self.direction(i);
+            let q = p.add(u.mul(78.0));
+            let col = if self.constraint.* == i { GOLD } else { axis_color(i) }
+            let a = q.x.as(i32);
+            let b = q.y.as(i32);
+            c.line(x, y, a, b, col);
+            c.line(x + 1, y + 1, a + 1, b + 1, col);
+            if self.tool.* == Tool.rotate {
+                c.ellipse(a, b, 6, 6, col);
+            } else if self.tool.* == Tool.scale {
+                c.rect(a - 4, b - 4, 9, 9, col);
+            } else {
+                for j in 0..10 {
+                    let t = q.sub(u.mul(j.as(f32)));
+                    let k = j.as(f32) * 0.46;
+                    c.line((t.x - k * u.y).as(i32), (t.y + k * u.x).as(i32), (t.x + k * u.y).as(i32), (t.y - k * u.x).as(i32), col);
+                }
+            }
+        }
+        c.rect(x - 4, y - 4, 9, 9, GOLD);
+    }
+
+    fn grab(*self, x: i32, y: i32) -> bool {
+        let p? = self.pivot() else { return false; }
+        let q = v(x.as(f32), y.as(f32), 0.0);
+        if nearest(p, p, q) < 64.0 {
+            self.drag.* = 7;
+            return true;
+        }
+        for i in 0..3 {
+            let end = p.add(self.direction(i).mul(78.0));
+            if nearest(p, end, q) < 42.0 {
+                self.constraint.* = i;
+                self.drag.* = 7;
+                return true;
+            }
+        }
+        false
+    }
+}

@@ -1,0 +1,350 @@
+use editor.panels.make_gui;
+use editor.studio.backdrop;
+use mesh_kit.{Face, Mesh, V, View, v}
+use navigation.Navigation;
+use silver_gui.SilverApp;
+use std.collections.Vec;
+use std.fs.write_slice;
+use std.prelude.*;
+
+const W: i32 = 1360;
+const H: i32 = 850;
+const LEFT: i32 = 218;
+const RIGHT: i32 = 1100;
+const TOP: i32 = 157;
+const BOTTOM: i32 = 705;
+fn idx(x: i32, y: i32) -> usize = (y * W + x).as(usize);
+fn inside(x: i32, y: i32) -> bool = x >= LEFT and x < RIGHT and y >= TOP and y < BOTTOM;
+
+fn mix(a: u32, b: u32, t: u32) -> u32 {
+    let s = 255u32 - t;
+    let r = (a / 65536u32 * s + b / 65536u32 * t) / 255u32;
+    let g = (a / 256u32 % 256u32 * s + b / 256u32 % 256u32 * t) / 255u32;
+    r * 65536u32 + g * 256u32 + (a % 256u32 * s + b % 256u32 * t) / 255u32
+}
+
+struct Hit {
+    mesh: usize,
+    face: usize,
+}
+
+derive Clone, Copy for Hit;
+
+struct Canvas {
+    nav: Navigation,
+    gui: SilverApp,
+    paper: Vec<u32>,
+    rgb: Vec<u32>,
+    depth: Vec<f32>,
+    hits: Vec<?Hit>,
+    font: GlyphAtlas,
+}
+
+impl Canvas {
+    fn new(font: GlyphAtlas) -> Self {
+        let n = (W * H).as(usize);
+        var rgb = Vec<u32>.with_capacity(n);
+        var depth = Vec<f32>.with_capacity(n);
+        var hits = Vec<?Hit>.with_capacity(n);
+        for i in 0usize..n {
+            rgb.push(0u32);
+            depth.push(-10000.0);
+            hits.push(null);
+        }
+        Canvas { nav: Navigation.new(), gui: make_gui(), paper: backdrop(), rgb: rgb, depth: depth, hits: hits, font: font }
+    }
+
+    fn rect(*self, x: i32, y: i32, w: i32, h: i32, col: u32) {
+        for j in y.max(0)..(y + h).min(H) {
+            for i in x.max(0)..(x + w).min(W) {
+                self.rgb[idx(i, j)].* = col;
+            }
+        }
+    }
+
+    fn text(*self, x: i32, y: i32, s: str, col: u32) {
+        self.type_at(x, y, s, col, 13u16);
+    }
+
+    fn small(*self, x: i32, y: i32, s: str, col: u32) {
+        self.type_at(x, y, s, col, 10u16);
+    }
+
+    fn type_at(*self, x: i32, y: i32, s: str, col: u32, size: u16) {
+        var pen = x.as(f32);
+        for i in 0usize..s.len() {
+            let cp = s.byte(i.as(u64)).unwrap_or(0u8).as(u32);
+            let g = self.font.get_or_rasterize(cp, size, 0u8)! {
+                _ => return,
+            }
+            for j in 0u32..g.height {
+                for k in 0u32..g.width {
+                    let px = pen.round().as(i32) + g.bearing_x.as(i32) + k.as(i32);
+                    let py = y - g.bearing_y.as(i32) + j.as(i32);
+                    if px >= 0 and py >= 0 and px < W and py < H {
+                        let a = self.font.sample_r8(g.atlas_x + k, g.atlas_y + j);
+                        let n = idx(px, py);
+                        self.rgb[n].* = mix(self.rgb[n].*, col, a.as(u32));
+                    }
+                }
+            }
+            pen += g.advance;
+        }
+    }
+
+    fn save(*self) -> bool {
+        var bytes = Vec<u8>.with_capacity(self.rgb.len() * 3usize + 32usize);
+        let header = "P6\n1360 850\n255\n";
+        for i in 0usize..header.len() {
+            bytes.push(header.byte(i.as(u64)).unwrap_or(0u8));
+        }
+        for i in 0usize..self.rgb.len() {
+            let p = self.rgb[i].*;
+            bytes.push((p / 65536u32).as(u8));
+            bytes.push((p / 256u32 % 256u32).as(u8));
+            bytes.push((p % 256u32).as(u8));
+        }
+        write_slice("tmp/demos/maya/target/preview.ppm", bytes.as_slice()) match {
+            _! => true,
+            error _ => false,
+        }
+    }
+}
+
+const MINT: u32 = 0x56ffbe;
+const TXT: u32 = 0xd7d7d7;
+const DIM: u32 = 0xa7acb1;
+const BLUE: u32 = 0x5285aa;
+const DARK: u32 = 0x292929;
+const GOLD: u32 = 0xf4af53;
+fn cross2(a: V, b: V) -> f32 = a.x * b.y - a.y * b.x;
+
+fn tint(c: u32, t: f32) -> u32 {
+    if t > 1.0 { mix(c, 0xffffff, ((t - 1.0) * 155.0).min(255.0).as(u32)) } else { mix(0, c, (t.max(0.0) * 255.0).as(u32)) }
+}
+
+impl Canvas {
+    fn line(*self, x: i32, y: i32, x2: i32, y2: i32, col: u32) {
+        self.stroke(v(x.as(f32), y.as(f32), 0.0), v(x2.as(f32), y2.as(f32), 0.0), col, false);
+    }
+
+    fn stroke(*self, a: V, b: V, col: u32, clip: bool) {
+        let delta = b.sub(a);
+        let n = delta.x.abs().max(delta.y.abs()).ceil().max(1.0).min(8000.0).as(i32);
+        for i in 0..(n + 1) {
+            let p = a.add(delta.mul(i.as(f32) / n.as(f32)));
+            let x = p.x.round().as(i32);
+            let y = p.y.round().as(i32);
+            if x >= 0 and x < W and y >= 0 and y < H {
+                let k = idx(x, y);
+                if not clip or (inside(x, y) and p.z >= self.depth[k].* - 0.025) {
+                    self.rgb[k].* = col;
+                }
+            }
+        }
+    }
+
+    fn triangle(*self, a: V, b: V, c: V, color: u32, hit: Hit, wire: bool) {
+        let u = b.sub(a);
+        let w = c.sub(a);
+        let area = cross2(u, w);
+        return while area.abs() < 0.001;
+        let x0 = a.x.min(b.x).min(c.x).floor().as(i32).max(LEFT);
+        let x1 = (a.x.max(b.x).max(c.x).ceil().as(i32) + 1).min(RIGHT);
+        let y0 = a.y.min(b.y).min(c.y).floor().as(i32).max(TOP);
+        let y1 = (a.y.max(b.y).max(c.y).ceil().as(i32) + 1).min(BOTTOM);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = v(x.as(f32) - a.x, y.as(f32) - a.y, 0.0);
+                let s = cross2(p, w) / area;
+                let t = cross2(u, p) / area;
+                if s >= -0.0001 and t >= -0.0001 and s + t <= 1.0001 {
+                    let z = a.z + s * u.z + t * w.z;
+                    let k = idx(x, y);
+                    if z > self.depth[k].* {
+                        self.depth[k].* = z;
+                        self.hits[k].* = hit;
+                        if not wire {
+                            self.rgb[k].* = color;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn clear(*self, cam: View, grid: bool, studio: bool) {
+        for y in TOP..BOTTOM {
+            let c = mix(0x495263, 0xa8b4c0, ((y - TOP) * 255 / (BOTTOM - TOP)).as(u32));
+            for x in LEFT..RIGHT {
+                let k = idx(x, y);
+                self.depth[k].* = -10000.0;
+                self.hits[k].* = null;
+                self.rgb[k].* = if studio { self.paper[k].* } else { c }
+            }
+        }
+        if grid {
+            for i in -16i32..17i32 {
+                let col = if studio {
+                    0x393939u32
+                } else {
+                    if i == 0 { 0x424955u32 } else { 0x697583u32 }
+                }
+                let t = i.as(f32);
+                self.stroke(cam.project(v(t, 0.0, -16.0)), cam.project(v(t, 0.0, 16.0)), col, true);
+                self.stroke(cam.project(v(-16.0, 0.0, t)), cam.project(v(16.0, 0.0, t)), col, true);
+            }
+        }
+    }
+}
+
+impl Canvas {
+    fn num(*self, x: i32, y: i32, n: i32, col: u32) {
+        let s = std.fmt.format("{}", n);
+        self.text(x, y, s.as_str(), col);
+    }
+
+    fn ellipse(*self, x: i32, y: i32, r: i32, h: i32, col: u32) {
+        var a = x + r;
+        var b = y;
+        for i in 1..33 {
+            let t = i.as(f32) * 0.19634954f32;
+            let u = x + (t.cos() * r.as(f32)).round().as(i32);
+            let w = y + (t.sin() * h.as(f32)).round().as(i32);
+            self.line(a, b, u, w, col);
+            a = u;
+            b = w;
+        }
+    }
+
+    fn cube(*self, x: i32, y: i32, r: i32, col: u32) {
+        let h = r / 2;
+        for i in 0..r {
+            let d = i * h / r;
+            self.rect(x - i, y - r + d, 1, r, col);
+            self.rect(x + i, y - r + d, 1, r, col);
+            self.rect(x - i, y - d, 1, r, tint(col, 0.77));
+            self.rect(x + i, y - d, 1, r, tint(col, 0.53));
+        }
+        self.line(x, y, x, y + r, TXT);
+        self.line(x - r, y - h, x, y, TXT);
+        self.line(x + r, y - h, x, y, TXT);
+    }
+
+    fn icon(*self, x: i32, y: i32, i: i32) {
+        let col = if i < 6 { GOLD } else { 0x85c2e5u32 }
+        if i == 0 or i == 5 or i == 6 or i == 9 or i == 17 {
+            if i == 9 {
+                self.cube(x - 6, y - 4, 9, DIM);
+            }
+            self.cube(x, y, 11, col);
+            if i == 6 {
+                self.cube(x, y - 6, 6, GOLD);
+            }
+            if i == 5 {
+                self.line(x - 9, y - 3, x, y + 2, DARK);
+                self.line(x, y + 2, x + 9, y - 3, DARK);
+            }
+        } else if i == 1 or i == 3 or i == 32 {
+            for j in 0..4 {
+                self.ellipse(x, y, 12 - j, if i == 3 { 9 - j } else { 12 - j }, col);
+            }
+            if i == 1 {
+                self.ellipse(x, y, 5, 11, col);
+                self.ellipse(x, y, 11, 4, col);
+            }
+            if i == 32 {
+                self.rect(x + 7, y - 9, 6, 6, GOLD);
+            }
+        } else if i == 2 {
+            self.rect(x - 10, y - 7, 20, 15, 0xbc7839);
+            for j in 0..4 {
+                self.ellipse(x, y - 7, 10 - j, 4 - j, GOLD);
+            }
+            self.ellipse(x, y + 7, 10, 4, col);
+        } else if i == 10 {
+            self.line(x - 9, y - 9, x + 9, y + 9, 0xff7962);
+            self.line(x - 9, y + 9, x + 9, y - 9, 0xff7962);
+        } else if i == 12 or i == 13 {
+            let s = if i == 12 { 1i32 } else { -1i32 }
+            self.line(x - s * 10, y - 4, x + s * 7, y - 4, TXT);
+            self.line(x + s * 7, y - 4, x + s * 7, y + 7, TXT);
+            self.line(x - s * 10, y - 4, x - s * 3, y - 10, GOLD);
+            self.line(x - s * 10, y - 4, x - s * 3, y + 2, GOLD);
+        } else if i == 14 {
+            self.ellipse(x - 2, y - 2, 8, 8, TXT);
+            self.line(x + 4, y + 4, x + 11, y + 11, GOLD);
+        } else if i == 30 {
+            for k in 0..12 {
+                self.rect(x - 7 + k, y - 11 + k, 1, 16 - k, TXT);
+            }
+            self.line(x - 4, y, x + 3, y + 10, TXT);
+            self.line(x - 3, y, x + 4, y + 10, TXT);
+        } else if i == 31 or i == 33 {
+            self.line(x, y, x + 12, y, 0xff6868);
+            self.line(x, y, x, y - 12, 0x75e780);
+            self.line(x, y, x - 9, y + 9, 0x62aaff);
+            let r = if i == 31 { 4i32 } else { 7i32 }
+            self.rect(x + 10, y - 2, r, r, 0xff6868);
+            self.rect(x - 2, y - 14, r, r, 0x75e780);
+            self.rect(x - 11, y + 6, r, r, 0x62aaff);
+            self.rect(x - 2, y - 2, 5, 5, GOLD);
+        } else if i == 19 {
+            self.rect(x - 10, y - 9, 20, 19, BLUE);
+            self.rect(x - 7, y - 9, 13, 7, TXT);
+            self.rect(x - 6, y + 2, 12, 8, DARK);
+        } else {
+            let n = if i == 7 or i == 11 { 1i32 } else { 3i32 }
+            for j in 0..(n + 1) {
+                let k = j * 20 / n - 10;
+                self.line(x + k, y - 9, x + k, y + 9, col);
+                self.line(x - 10, y + k * 9 / 10, x + 10, y + k * 9 / 10, col);
+            }
+            if i == 7 {
+                self.rect(x - 6, y - 5, 12, 10, GOLD);
+            }
+            if i == 11 {
+                self.rect(x - 1, y - 13, 2, 26, GOLD);
+            }
+            if i == 16 or i == 18 {
+                self.line(x - 10, y - 9, x + 10, y + 9, GOLD);
+            }
+        }
+    }
+}
+
+use editor.studio.mono;
+
+impl Canvas {
+    fn bracket(*self, x: i32, y: i32, w: i32, h: i32) {
+        self.rect(x, y, w, h, 0x313131);
+        for i in 0..4 {
+            let u = if i % 2 == 0 { x } else { x + w - 1 }
+            let t = if i < 2 { y } else { y + h - 1 }
+            let dx = if i % 2 == 0 { 8i32 } else { -8i32 }
+            let dy = if i < 2 { 8i32 } else { -8i32 }
+            self.line(u, t, u + dx, t, 0x989898);
+            self.line(u, t, u, t + dy, 0x989898);
+        }
+    }
+
+    fn disc(*self, x: i32, y: i32, r: i32, col: u32) {
+        for j in -r..(r + 1) {
+            let a = ((r * r - j * j).as(f32)).sqrt().as(i32);
+            self.rect(x - a, y + j, 2 * a + 1, 1, col);
+        }
+    }
+
+    fn dial(*self) {
+        for j in -76i32..77i32 {
+            for i in -76i32..77i32 {
+                let r = ((i * i + j * j).as(f32)).sqrt();
+                let k = idx(961 + i, 191 + j);
+                let base = self.rgb[k].* % 256u32;
+                let dark = if r < 52.0 { 11.0f32 + (r * 0.08) } else { base.as(f32) * (0.45 + 0.55 * ((r - 52.0) / 24.0).min(1.0)) }
+                let edge = 78.0f32 * (1.0 - (r - 42.0).abs() * 0.78).max(0.0) + 42.0 * (1.0 - (r - 52.5).abs()).max(0.0);
+                self.rgb[k].* = mono((dark + edge).as(i32));
+            }
+        }
+    }
+}
