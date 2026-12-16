@@ -253,7 +253,7 @@ test thin_vec_arena_allocator_and_fixed_buffer_oom {
         null => fail(),
     }
     let block = unsafe { RawBlock.from_ptr(backing.ref.as_ptr(), raw_layout) }
-    var fixed = FixedBufferAllocator.from_raw_block(block);
+    var fixed = unsafe { FixedBufferAllocator.from_raw_block(block) }
     var fv = ThinVec<u64, .A = FixedBufferAllocator, .allocator = fixed.ref>.new();
     let oom_res = fv.ref.push(1u64);
     expect(oom_res.contains_err(AllocErr.OutOfMemory));

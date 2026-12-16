@@ -127,6 +127,8 @@ where
         self.raw_cap.*
     }
 
+    pub spec fn buffer(*self) -> MemoryView = self.as_ptr()'refcell;
+
     pub fn as_ptr(*self) -> &self *T {
         if builtin.mem.size_of(T) == 0usize {
             return dangling_ptr(T);
@@ -483,14 +485,24 @@ where
         }
     }
 
-    pub fn with_ref(*self, index: usize, f: %c fn(*T) -> R) -> ?R where R, c: Type.vars.Closure {
+    pub fn with_ref(*self, index: usize, f: %c fn(*T) -> R) -> ?R
+    where
+        R, c: Type.vars.Closure,
+        outcomes modify(self) and read(.external) and write(.external)
+            and kill(self.buffer()) and kill(.external) and system(),
+    {
         if index >= self.raw_len.* {
             return null;
         }
         f(slot_ptr(self.as_ptr(), index))
     }
 
-    pub fn for_each_ref(*self, f: %c fn(*T)) where c: Type.vars.Closure {
+    pub fn for_each_ref(*self, f: %c fn(*T))
+    where
+        c: Type.vars.Closure,
+        outcomes modify(self) and read(.external) and write(.external)
+            and kill(self.buffer()) and kill(.external) and system(),
+    {
         let len = self.raw_len.*;
         var i: usize = 0usize;
         while i < len {
@@ -499,7 +511,12 @@ where
         }
     }
 
-    pub fn try_for_each_ref(*self, f: %c fn(*T) -> !E void) -> !E void where E, c: Type.vars.Closure {
+    pub fn try_for_each_ref(*self, f: %c fn(*T) -> !E void) -> !E void
+    where
+        E, c: Type.vars.Closure,
+        outcomes modify(self) and read(.external) and write(.external)
+            and kill(self.buffer()) and kill(.external) and system(),
+    {
         let len = self.raw_len.*;
         var i: usize = 0usize;
         while i < len {

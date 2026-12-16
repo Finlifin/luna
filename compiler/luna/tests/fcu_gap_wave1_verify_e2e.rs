@@ -697,3 +697,33 @@ pub fn main() -> i32 { 0 }
         "write through a different runtime dependency",
     );
 }
+
+#[test]
+fn copied_views_keep_their_source_but_not_the_temporary_holder() {
+    let source = r#"
+use std.prelude.*;
+
+fn copy_first(v: *Vec<str>) -> ?str {
+    v.get(0usize)
+}
+
+fn take_text(input: str) -> ?str {
+    var values = Vec<str>.new();
+    values.push(input);
+    copy_first(values.ref)
+}
+
+pub fn main() -> i32 {
+    let text = take_text("stable");
+    if text.unwrap_or("") == "stable" { 0 } else { 1 }
+}
+"#;
+    let ok = check_source("copied_text", source);
+    assert_eq!(ok.error_count, 0, "{:?}", ok.diagnostics);
+    let dangling = source.replace(
+        "values.push(input);",
+        "let s = String<>.from_str(input); values.push(s.as_str());",
+    );
+    let bad = check_source("copied_local_text", &dangling);
+    assert_has_error_code(&bad, 7306, "copied view still refers to local storage");
+}

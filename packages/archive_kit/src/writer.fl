@@ -55,7 +55,10 @@ fn header(out: *Cursor, label: str, size: usize) -> !BinaryErr void {
     out.write_str("`\n")
 }
 
-fn encode(out: *Cursor, entries: Slice<Entry>, count: usize, length: usize) -> !BinaryErr void {
+fn encode(out: *Cursor, entries: Slice<Entry>, count: usize, length: usize) -> !BinaryErr void
+where
+    outcomes modify(out, out.*'cell) and read(entries'cell) and system(),
+{
     out.write_str(MAGIC)!;
     if count > 0usize {
         header(out, "/", length)!;

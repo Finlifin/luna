@@ -8970,6 +8970,46 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 if store_kind == ContainerStoreKind::None {
                     continue;
                 }
+                // When a destination can contain the pointee but not the
+                // pointer itself, transfer the views inside the value rather
+                // than connecting the address of its stack slot.
+                let mut carried = DepSet::new();
+                let other_deps = if let semantic_pool::TermData::Pointer(inner) =
+                    self.pt.fcu.pool.view(other_arg_ty)
+                    && !container_can_contain_value_type_inner(
+                        self.pt.fcu,
+                        dst_arg_pointee_ty,
+                        other_arg_ty,
+                        0,
+                        &mut SmallVec::new(),
+                        None,
+                    )
+                    && container_can_contain_value_type_inner(
+                        self.pt.fcu,
+                        dst_arg_pointee_ty,
+                        inner,
+                        0,
+                        &mut SmallVec::new(),
+                        None,
+                    ) {
+                    for d in other_deps {
+                        if let Some(ResourceOrigin::Local(l)) =
+                            state.nodes.get(d.node.0 as usize).map(|n| n.origin)
+                            && !d.indirect_deref
+                            && !d.loaded_ptr
+                            && d.interior_generation.is_none()
+                        {
+                            for dep in &state.local_deps[l.index()] {
+                                insert_dep(&mut carried, dep.clone());
+                            }
+                        } else {
+                            insert_dep(&mut carried, d.clone());
+                        }
+                    }
+                    &carried
+                } else {
+                    other_deps
+                };
                 let emit_param_connect = store_kind == ContainerStoreKind::ConcreteView;
                 for &dst_nid in &expanded_targets {
                     let Some(dnode_origin) = state.nodes.get(dst_nid.0 as usize).map(|n| n.origin)
@@ -9371,6 +9411,30 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 && edge.field_index != PARAMETRIC_VALUE_PROVENANCE_FIELD
                             {
                                 propagated.field = adep.field.project(&edge.field_index);
+                            }
+                            // Preserve value provenance across inferred helper contracts.
+                            // A copied element can carry borrowed data without borrowing
+                            // the caller's stack slot. Do not change an existing reborrow.
+                            if is_deref_elem
+                                && arg_is_ptr
+                                && adep.interior_generation.is_none()
+                                && !adep.loaded_ptr
+                                && !adep.indirect_deref
+                                && let Some(ResourceOrigin::Param(slot)) =
+                                    state.nodes.get(adep.node.0 as usize).map(|n| n.origin)
+                                && type_is_pointer(
+                                    self.pt.fcu,
+                                    self.body.locals[slot as usize].ty.core,
+                                )
+                                && let Some(path) = propagated.field.indices()
+                            {
+                                propagated.field = if path.is_empty()
+                                    && edge.field_index == PARAMETRIC_ELEM_PROVENANCE_FIELD
+                                {
+                                    PARAMETRIC_ELEM_PROVENANCE_FIELD
+                                } else {
+                                    Projection::deref_fields(path)
+                                };
                             }
                             if edge.strength == DepStrength::LayoutStable {
                                 propagated.strength = DepStrength::LayoutStable;
@@ -13803,6 +13867,17 @@ fn classify_container_store(
                 }
             }
         }
+    }
+    // Concrete stores across a checked interface require a connect
+    // clause. That edge has already been relocated above. A declared
+    // write alone (for example, copying bytes into an existing slice)
+    // does not attach the source view to the destination. Keep Rule A
+    // for polymorphic value transfer and Rule B for opaque signatures.
+    if let Some(sig) = fcu.decls.sigs.get(callee_decl.0)
+        && SignatureGuarantee::decode(fcu.pool.extra_slice(sig.result_guarantees))
+            .any(|g| matches!(g, SignatureGuarantee::Write(slot,_) if slot==dst_slot))
+    {
+        return ContainerStoreKind::None;
     }
     // Rule B: Monomorphic/concrete container store (e.g. `fn push_second(s: Slice<i32>, out: *Vec<Slice<i32>>)`
     // or `fn store_ptr(dst: *Holder, p: *i32)` where `Holder { p: *i32 }`).
