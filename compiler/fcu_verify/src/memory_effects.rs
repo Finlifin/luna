@@ -2685,17 +2685,25 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
     }
 
     fn callee_param_name(&self, callee: DeclId, param_idx: u16) -> String {
-        if let Some(sig) = self.pt.fcu.decls.sigs.get(callee.0) {
-            let words = self.pt.fcu.pool.extra_slice(sig.normal_params);
-            let offset = (param_idx as usize) * 4;
-            if offset + 3 < words.len() {
-                let opt = semantic_pool::OptSymId(words[offset + 3]);
-                if let Some(sym) = opt.get() {
-                    let s = self.pt.fcu.pool.sym_str(sym);
-                    if !s.is_empty() {
-                        return s.to_string();
-                    }
-                }
+        if callee == self.body.header.decl {
+            return self.param_name(u32::from(param_idx));
+        }
+        // Only code generators encode ParamDecl records in normal_params.
+        // Ordinary signatures store one domain TermId per parameter, with
+        // no names. A domain is never a symbol, even for long signatures.
+        let fcu = self.pt.fcu;
+        if fcu
+            .decls
+            .meta(callee)
+            .is_some_and(|m| m.kind == fcu::DeclKind::CodeGenerator)
+            && let Some(sig) = fcu.decls.sigs.get(callee.0)
+            && let Some(sym) = fcu_tyres::decode_param_decls(&fcu.pool, sig.normal_params)
+                .get(usize::from(param_idx))
+                .and_then(|param| param.name.get())
+        {
+            let name = fcu.pool.sym_str(sym);
+            if !name.is_empty() {
+                return name.to_string();
             }
         }
         format!("param #{}", param_idx)
