@@ -14,7 +14,7 @@ derive Clone, Copy, Eq for Access;
 pub enum Target {
     strategy(usize),
     interface(usize),
-    nominal(usize),
+    type_head(usize),
     module(usize),
     function(usize),
 }
@@ -165,7 +165,7 @@ impl TypeNode {
         let count = self.arity.*;
         parent match {
             id? => {
-                let params = scope.templates[id].params;
+                let params = scope.headers[id].params;
                 for j in 0usize..params.len() {
                     if params[j].name.as_str() == path {
                         if count != 0usize {
@@ -186,7 +186,7 @@ impl TypeNode {
             return .primitive(.text) while path == "str";
         }
         let head = scope.head(files, owner, path, self.pos.*);
-        let order = scope.templates[head].order(files[owner].input(), self.pos.*, self.labels.as_slice());
+        let order = scope.headers[head].order(files[owner].input(), self.pos.*, self.labels.as_slice());
         .declaration(head, order)
     }
 }
@@ -329,7 +329,8 @@ impl TypeUse {
 
     fn resolve(*self, scope: *Namespace, files: Slice<Source>, owner: usize, .subject: ?usize = null) -> ValueType {
         let empty = Vec<Argument>.new();
-        self.evaluate(scope, files, owner, null, empty.as_slice(), 0usize, subject).as_type(files[owner].input(), self.nodes[0usize].pos.*)
+        let start = self.nodes[0usize].pos.*;
+        self.evaluate(scope, files, owner, null, empty.as_slice(), 0usize, subject).as_type(files[owner].input(), start)
     }
 
     fn evaluate(
@@ -342,10 +343,23 @@ impl TypeUse {
         depth: usize,
         subject: ?usize,
     ) -> Argument {
+        TypeUse.evaluate_nodes(self.nodes.as_slice(), scope, files, owner, parent, args, depth, subject)
+    }
+
+    fn evaluate_nodes(
+        nodes: Slice<TypeNode>,
+        scope: *Namespace,
+        files: Slice<Source>,
+        owner: usize,
+        parent: ?usize,
+        args: Slice<Argument>,
+        depth: usize,
+        subject: ?usize,
+    ) -> Argument {
         let stack = Vec<Argument>.new();
         let s = files[owner].input();
-        for i in 0usize..self.nodes.len() {
-            let node = self.nodes[i];
+        for i in 0usize..nodes.len() {
+            let node = nodes[i];
             if node.path.as_str() == "Self" and node.arity.* == 0usize {
                 let id? = subject else { files[owner].input().reject(node.pos.*, "Self outside implementation"); }
                 stack.push(.type_value(.nominal(id)));
@@ -391,8 +405,7 @@ impl TypeUse {
                 .declaration(head, order) => {
                     let items = stack.as_slice();
                     let actual? = items.slice(base, stack.len()) else { std.process.abort(); }
-                    let id = scope.apply(files, head, s, node.pos.*, order.as_slice(), actual, depth);
-                    Argument.type_value(.nominal(id))
+                    Argument.type_value(scope.apply(files, head, s, node.pos.*, order.as_slice(), actual, depth))
                 },
             }
             stack.truncate(base);
@@ -412,7 +425,7 @@ pub struct Template {
     arities: Vec<usize>,
     record: bool,
     pos: usize,
-    params: Vec<Parameter>,
+    header: usize,
     pending: Vec<TypeUse>,
     owner: usize,
     name: String,
@@ -441,7 +454,20 @@ pub struct Definition {
     fields: Vec<ValueType>,
 }
 
-impl Template {
+enum TypeBody {
+    alias(usize),
+    nominal(usize),
+}
+
+derive Clone, Copy for TypeBody;
+
+struct Header {
+    owner: usize,
+    params: Vec<Parameter>,
+    body: TypeBody,
+}
+
+impl Header {
     -- Result indices refer to the explicit values in source order.
     -- Unfilled slots are supplied by the declaration after evaluation.
     fn order(*self, s: Input, pos: usize, labels: Slice<?usize>) -> Vec<?usize> {
@@ -486,7 +512,9 @@ impl Template {
         }
         slots
     }
+}
 
+impl Template {
     pub fn width(*self) -> u32 {
         return 8u32 while self.members.len() <= 256usize;
         return 16u32 while self.members.len() <= 65536usize;
@@ -538,6 +566,8 @@ pub struct Namespace {
     interfaces: Vec<Interface>,
     methods: Vec<Method>,
     templates: Vec<Template>,
+    headers: Vec<Header>,
+    aliases: Vec<TypeUse>,
     definitions: Vec<Definition>,
     globs: Vec<Glob>,
     entries: Vec<Entry>,
@@ -550,45 +580,71 @@ impl Namespace {
             interfaces: Vec<Interface>.new(),
             methods: Vec<Method>.new(),
             templates: Vec<Template>.new(),
+            headers: Vec<Header>.new(),
+            aliases: Vec<TypeUse>.new(),
             definitions: Vec<Definition>.new(),
             globs: Vec<Glob>.new(),
             entries: Vec<Entry>.new(),
             imports: Vec<Import>.new(),
         }
 
+    fn parameters(s: Input, p: *usize) -> Vec<Parameter> {
+        let params = Vec<Parameter>.new();
+        while true {
+            let optional = take(s, p, ".");
+            let param = identifier(s, p);
+            for j in 0usize..params.len() {
+                if params[j].name.as_str() == param {
+                    s.reject(p.*, "duplicate type parameter");
+                }
+            }
+            let domain = if not take(s, p, ":") or take(s, p, "Type") {
+                Domain.type_value
+            } else if take(s, p, "bool") {
+                Domain.boolean
+            } else {
+                let kind? = IntegerKind.parse(identifier(s, p)) else { s.reject(p.*, "unsupported parameter domain"); }
+                Domain.integer(kind)
+            }
+            var fallback: ?TypeUse = null;
+            if optional {
+                expect(s, p, "=");
+                fallback = TypeUse.parse(s, p);
+            }
+            params.push(Parameter { name: String.from_str(param), domain: domain, fallback: fallback });
+            break while not take(s, p, ",");
+        }
+        params
+    }
+
+    fn type_alias(*self, s: Input, offset: usize, owner: usize, access: Access) -> usize {
+        var p = offset;
+        let name = identifier(s, p.ref);
+        self.insert(owner, name, Target.type_head(self.headers.len()), access, offset);
+        let params = if take(s, p.ref, "<") {
+            let inputs = Namespace.parameters(s, p.ref);
+            expect(s, p.ref, ">");
+            inputs
+        } else {
+            Vec<Parameter>.new()
+        }
+        expect(s, p.ref, "=");
+        let target = TypeUse.parse(s, p.ref);
+        expect(s, p.ref, ";");
+        self.headers.push(Header { owner: owner, params: params, body: TypeBody.alias(self.aliases.len()) });
+        self.aliases.push(target);
+        p
+    }
+
     fn definition(*self, s: Input, offset: usize, owner: usize, access: Access, record: bool) -> usize {
         var cursor = offset;
         let p = cursor.ref;
         let start = p.*;
         let name = identifier(s, p);
-        self.insert(owner, name, Target.nominal(self.templates.len()), access, start);
-        let params = Vec<Parameter>.new();
-        if take(s, p, "where") {
-            while true {
-                let optional = take(s, p, ".");
-                let param = identifier(s, p);
-                for j in 0usize..params.len() {
-                    if params[j].name.as_str() == param {
-                        s.reject(p.*, "duplicate type parameter");
-                    }
-                }
-                let domain = if not take(s, p, ":") or take(s, p, "Type") {
-                    Domain.type_value
-                } else if take(s, p, "bool") {
-                    Domain.boolean
-                } else {
-                    let kind? = IntegerKind.parse(identifier(s, p)) else { s.reject(p.*, "unsupported parameter domain"); }
-                    Domain.integer(kind)
-                }
-                var fallback: ?TypeUse = null;
-                if optional {
-                    expect(s, p, "=");
-                    fallback = TypeUse.parse(s, p);
-                }
-                params.push(Parameter { name: String.from_str(param), domain: domain, fallback: fallback });
-                break while not take(s, p, ",");
-            }
-        }
+        let header = self.headers.len();
+        self.insert(owner, name, Target.type_head(header), access, start);
+        let params = if take(s, p, "where") { Namespace.parameters(s, p) } else { Vec<Parameter>.new() }
+        self.headers.push(Header { owner: owner, params: params, body: TypeBody.nominal(self.templates.len()) });
         expect(s, p, "{");
         let members = Vec<String>.new();
         let types = Vec<TypeUse>.new();
@@ -628,7 +684,7 @@ impl Namespace {
                     pos: start,
                     record: record,
                     pending: types,
-                    params: params,
+                    header: header,
                     owner: owner,
                     name: String.from_str(name),
                     members: members,
@@ -637,12 +693,41 @@ impl Namespace {
         cursor
     }
 
+    -- Alias expansion introduces no identity. Check cycles in the
+    -- dependency graph even when an alias is never instantiated.
+    fn check_alias(*self, files: Slice<Source>, id: usize, marks: Slice<u8>, depth: usize) {
+        return while marks[id].* == 2u8;
+        let owner = self.headers[id].owner.*;
+        self.headers[id].body.* match {
+            .nominal(_) => return,
+            .alias(index) => {
+                let target = self.aliases[index];
+                if marks[id].* == 1u8 or depth > 128usize {
+                    files[owner].input().reject(target.nodes[0usize].pos.*, "cyclic or excessively nested alias");
+                }
+                marks[id].* = 1u8;
+                for k in 0usize..target.nodes.len() {
+                    target.nodes[k].bind(self, files, owner, id) match {
+                        .declaration(other, _) => self.check_alias(files, other, marks, depth + 1usize),
+                        _ => {},
+                    }
+                }
+                marks[id].* = 2u8;
+            },
+        }
+    }
+
     fn resolve_fields(*self, files: Slice<Source>) {
         let empty = Vec<Argument>.new();
-        for i in 0usize..self.templates.len() {
-            let owner = self.templates[i].owner.*;
-            for j in 0usize..self.templates[i].params.len() {
-                let fallback? = self.templates[i].params[j].fallback else { continue; }
+        let marks = Vec<u8>.new();
+        for i in 0usize..self.headers.len() {
+            marks.push(0u8);
+        }
+        for i in 0usize..self.headers.len() {
+            let owner = self.headers[i].owner.*;
+            self.check_alias(files, i, marks.as_slice(), 0usize);
+            for j in 0usize..self.headers[i].params.len() {
+                let fallback? = self.headers[i].params[j].fallback else { continue; }
                 for k in 0usize..fallback.nodes.len() {
                     let node = fallback.nodes[k];
                     node.bind(self, files, owner, i) match {
@@ -655,26 +740,39 @@ impl Namespace {
                     }
                 }
             }
+        }
+        for i in 0usize..self.templates.len() {
+            let owner = self.templates[i].owner.*;
+            let header = self.templates[i].header.*;
             for j in 0usize..self.templates[i].pending.len() {
                 let nodes = self.templates[i].pending[j].nodes;
                 for k in 0usize..nodes.len() {
-                    let head = nodes[k].bind(self, files, owner, i);
+                    let head = nodes[k].bind(self, files, owner, header);
                 }
             }
-            if self.templates[i].params.is_empty() {
+            if self.headers[header].params.is_empty() {
                 let id = self.instantiate(files, i, empty.as_slice(), 0usize);
             }
         }
     }
 
-    fn apply(*self, files: Slice<Source>, head: usize, s: Input, pos: usize, order: Slice<?usize>, actual: Slice<Argument>, depth: usize) -> usize {
+    fn apply(
+        *self,
+        files: Slice<Source>,
+        head: usize,
+        s: Input,
+        pos: usize,
+        order: Slice<?usize>,
+        actual: Slice<Argument>,
+        depth: usize,
+    ) -> ValueType {
         if depth > 128usize {
-            s.reject(pos, "recursive nominal application");
+            s.reject(pos, "recursive type application");
         }
-        let owner = self.templates[head].owner.*;
+        let owner = self.headers[head].owner.*;
         let values = Vec<Argument>.new();
         for j in 0usize..order.len() {
-            let param = self.templates[head].params[j];
+            let param = self.headers[head].params[j];
             let domain = param.domain.*;
             let value = order[j].* match {
                 i? => actual[i].*,
@@ -686,13 +784,20 @@ impl Namespace {
             value.check(s, pos, domain);
             values.push(value);
         }
-        self.instantiate(files, head, values.as_slice(), depth)
+        self.headers[head].body.* match {
+            .nominal(index) => ValueType.nominal(self.instantiate(files, index, values.as_slice(), depth)),
+            .alias(index) => {
+                let start = self.aliases[index].nodes[0usize].pos.*;
+                self.aliases[index].evaluate(self, files, owner, head, values.as_slice(), depth + 1usize, null).as_type(files[owner].input(), start)
+            },
+        }
     }
 
     fn instantiate(*self, files: Slice<Source>, head: usize, args: Slice<Argument>, depth: usize) -> usize {
         let owner = self.templates[head].owner.*;
         let pos = self.templates[head].pos.*;
-        if self.templates[head].params.len() != args.len() {
+        let header = self.templates[head].header.*;
+        if self.headers[header].params.len() != args.len() {
             files[owner].input().reject(pos, "wrong number of type arguments");
         }
         if depth > 128usize {
@@ -717,7 +822,11 @@ impl Namespace {
             let parts = Vec<ValueType>.new();
             for j in first..first + arity {
                 let field =
-                    self.templates[head].pending[j].evaluate(self, files, owner, head, args, depth + 1usize, null).as_type(files[owner].input(), pos);
+                    self
+                        .templates[head]
+                        .pending[j]
+                        .evaluate(self, files, owner, header, args, depth + 1usize, null)
+                        .as_type(files[owner].input(), pos);
                 if field == ValueType.unit {
                     files[owner].input().reject(pos, "void field is not supported");
                 }
@@ -835,8 +944,11 @@ impl Namespace {
         let empty = Vec<Argument>.new();
         let labels = Vec<?usize>.new();
         let s = files[owner].input();
-        let order = self.templates[id].order(s, pos, labels.as_slice());
-        self.apply(files, id, s, pos, order.as_slice(), empty.as_slice(), 0usize)
+        let order = self.headers[id].order(s, pos, labels.as_slice());
+        self.apply(files, id, s, pos, order.as_slice(), empty.as_slice(), 0usize) match {
+            .nominal(index) => index,
+            _ => s.reject(pos, "expected nominal type"),
+        }
     }
 
     fn declaration(*self, id: usize) -> &self *Template {
@@ -853,7 +965,7 @@ impl Namespace {
             files[owner].input().reject(pos, message.as_str())
         }
         self.entries[index].target.* match {
-            .nominal(id) => id,
+            .type_head(id) => id,
             _ => files[owner].input().reject(pos, "expected type"),
         }
     }
@@ -1110,7 +1222,7 @@ impl Namespace {
         } else {
             let index? = self.lookup(files, owner, prefix, pos) else { return null; }
             self.entries[index].target.* match {
-                .nominal(_) => self.nominal(files, owner, prefix, pos),
+                .type_head(_) => self.nominal(files, owner, prefix, pos),
                 _ => return null,
             }
         }
@@ -1131,7 +1243,7 @@ impl Namespace {
                 }
                 let index? = self.lookup(files, owner, prefix, pos) else { files[owner].input().reject(pos, "unknown call path"); }
                 self.entries[index].target.* match {
-                    .nominal(_) => {
+                    .type_head(_) => {
                         let id = self.nominal(files, owner, prefix, pos);
                         return self.method(files, owner, id, name, pos, false);
                     },

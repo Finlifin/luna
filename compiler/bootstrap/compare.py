@@ -85,6 +85,29 @@ def optional_call(actual, fallback="2"):
 
 
 CASES = {
+    "alias_scalar": (
+        "typealias Number = i32; typealias Alias = Number; "
+        "fn read(n: Alias) -> Number = n; fn main() -> i32 = read(42);", 42),
+    "alias_optional": (
+        "typealias Maybe<T: Type> = ?T; fn read(n: Maybe<i32>) -> i32 { "
+        "n match { v? => v, null => 0 } } fn main() -> i32 = read(42);", 42),
+    "alias_generic": (
+        "typealias Indexed<N: usize, T: Type> = Key<T, N>; struct Key where T, N: usize { n: T } "
+        "fn read(x: Indexed<4, i32>) -> i32 = x.n; fn main() -> i32 = read(Key<i32, 4> { n: 42 });", 42),
+    "alias_module": ({
+        "defs.fl": "pub struct Item { n: i32 } pub typealias Alias = Item;",
+        "main.fl": "use defs.Alias; struct Item { n: bool } fn read(x: Alias) -> i32 = x.n; "
+                   "fn main() -> i32 = read(defs.Item { n: 42 });",
+    }, 42),
+    "alias_enum": (
+        "enum Flag { ok, no } typealias State = Flag; "
+        "fn read(x: State) -> i32 { x match { .ok => 42, .no => 0 } } fn main() -> i32 = read(State.ok);", 42),
+    "alias_cycle": ("typealias A = B; typealias B = A; fn main() -> i32 = 0;", None),
+    "alias_open_cycle": ("typealias Loop<T: Type> = Loop<T>; fn main() -> i32 = 0;", None),
+    "alias_order": (
+        "typealias First<A: Type, B: Type> = A; "
+        "fn read(x: First<.B = bool, .A = i32>) -> i32 = x; fn main() -> i32 = read(42);", 42),
+    "alias_arity": ("typealias Id<T: Type> = T; fn f(x: Id<bool, i32>) -> bool = x; fn main() -> i32 = 0;", None),
     "static_override": (
         "fn add(a: i32, comptime .b: i32 = 2) -> i32 = a + b; "
         "fn main() -> i32 = add(20) + add(17, .b = 3);", 42),

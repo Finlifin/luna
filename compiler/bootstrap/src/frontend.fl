@@ -385,6 +385,10 @@ pub fn check(project: *Project) -> Program {
                 let separated = take(s, p.ref, ";");
                 continue;
             }
+            if not nested and take(s, p.ref, "typealias") {
+                p = scope.type_alias(s, p, owner, access);
+                continue;
+            }
             let record = not nested and take(s, p.ref, "struct");
             if record or (not nested and take(s, p.ref, "enum")) {
                 p = scope.definition(s, p, owner, access, record);

@@ -18,8 +18,8 @@ The comparison checks frontend acceptance and global names with llvm-nm,
 links each object with clang and checks process results and rejection
 behavior. It does not require identical diagnostic text.
 
-Use a Rust Luna build from this branch at 114324a5 or later for
-integer argument validation and comptime default checks.
+Use a Rust Luna build from this branch at 8969672d or later for
+integer argument validation, alias binding and comptime default checks.
 
 This frontend accepts signed and unsigned integers of 8, 16, 32 and 64
 bits, isize, usize, bool and str in signatures. Nonnegative integer
@@ -87,6 +87,12 @@ Inspecting a tag leaves its place available. Binding an affine payload
 consumes the subject. Checking follows moves through branches, loops and
 reassignment. Named payloads, custom encodings, derived Copy, general
 patterns and full resource analysis remain open.
+
+Transparent type aliases can name primitive, wrapped and nominal types.
+Alias applications resolve in their declaration module and share the
+positional and named parameter binder with structures and enums. The
+underlying type determines the layout and FL3 identity. Alias dependency
+cycles are diagnosed even for unused generic aliases.
 
 Ordinary structures support named initializers evaluated in declaration
 order, nested by-value layouts, field projections and partial moves.
