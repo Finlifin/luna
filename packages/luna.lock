@@ -338,6 +338,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ecs_path"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "ecs_path"
+entry = "src/lib.fl"
+checksum = "sha256:1b26d1d8f04f7321059069b08be66b23fe1f38250683f83da64b1d2270ec69fd"
+dependencies = [
+  "ecs_grid = ecs_grid 0.1.0 (ecs_grid)",
+  "std = std (sysroot)",
+]
+
+[[package]]
 name = "ecs_schedule"
 namespace = "lang.flurry.packages"
 version = "0.1.0"

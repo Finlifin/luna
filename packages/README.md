@@ -117,6 +117,7 @@ explains how to compare the output with Ariadne 0.5.1.
 | [`ecs_core`](ecs_core/README.md) | `slot_map`, `std` | Generational entities, typed component stores and live joins |
 | `ecs_grid` | `std` | Checked 3D cell indexing, face neighbors and open terrain movement |
 | `ecs_time` | `std` | Fixed simulation ticks with bounded catch-up and retained backlog |
+| `ecs_path` | `ecs_grid`, `std` | Reusable reverse BFS for unit-cost terrain and directed stairs, with O(1) next-step queries |
 | `ecs_events` | `std` | Single-consumer FIFO with explicit publication and retained unread events |
 | `ecs_schedule` | `ecs_events`, `std` | Serial systems grouped by 64-bit access masks, with a deferred command barrier |
 | `btree` | `std` | Configurable-order cache-friendly `BTreeMap` & `BTreeSet` with split/borrow/merge & invariant checker |

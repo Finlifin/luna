@@ -1,0 +1,87 @@
+use ecs_grid.{Cell, Grid}
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+
+pub struct Route {
+    pub next: Cell,
+    pub distance: usize,
+}
+
+derive Copy, Clone for Route;
+
+-- One reverse breadth-first search serves every agent heading to this goal.
+pub struct FlowField
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    grid: Grid,
+    routes: Vec<?Route, .A = A, .allocator = allocator>,
+    queue: Vec<usize, .A = A, .allocator = allocator>,
+}
+
+impl FlowField<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn try_new(grid: Grid) -> !AllocErr Self {
+        var routes = Vec<?Route, .A = A, .allocator = alloc>.try_with_capacity(grid.len())!;
+        var queue = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(grid.len())!;
+        for i in 0usize..grid.len() {
+            routes.try_push(null)!;
+            queue.try_push(0usize)!;
+        }
+        Self { grid: grid, routes: routes, queue: queue }
+    }
+
+    pub fn new(grid: Grid) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_new(grid))
+    }
+
+    pub fn route(*self, origin: Cell) -> ?Route {
+        let i? = self.grid.*.index_of(origin) else { return null; }
+        self.routes[i].*
+    }
+
+    {- Rebuild without allocation. The edge predicate receives the direction
+       of travel, including for one-way stairs. Invalid or blocked goals
+       clear the previous field. The result counts reachable cells. -}
+    pub fn rebuild(
+        *self,
+        goal: Cell,
+        open: %c fn(Cell) -> bool,
+        allows: %d fn(Cell, Cell) -> bool,
+    ) -> usize where c: Type.vars.Closure, d: Type.vars.Closure {
+        let grid = self.grid.*;
+        for i in 0usize..grid.len() {
+            self.routes[i].* = null;
+        }
+        let root? = grid.index_of(goal) else { return 0usize; }
+        return 0usize while not open(goal);
+        self.routes[root].* = Route { next: goal, distance: 0usize }
+        self.queue[0usize].* = root;
+        var head = 0usize;
+        var tail = 1usize;
+        let end = tail.ref;
+        let passable = open.ref;
+        let edge = allows.ref;
+        while head < tail {
+            let current = self.queue[head].*;
+            head += 1usize;
+            let cell = grid.cell_at(current).unwrap();
+            let distance = self.routes[current].*.unwrap().distance;
+            grid
+                .neighbors(
+                    cell,
+                    |from| {
+                        let i = grid.index_of(from).unwrap();
+                        return while self.routes[i].*.is_some();
+                        return while not passable.*(from) or not edge.*(from, cell);
+                        self.routes[i].* = Route { next: cell, distance: distance + 1usize }
+                        self.queue[end.*].* = i;
+                        end.* += 1usize;
+                    },
+                );
+        }
+        tail
+    }
+}
