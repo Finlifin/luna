@@ -1,3 +1,4 @@
+use associated.Table as AssociatedTable;
 use body.{IntegerKind, ValueType}
 use lexer.{Input, expect, fail, identifier, next, number, take}
 use sources.{Source, qualify}
@@ -162,6 +163,7 @@ impl Argument {
 }
 
 pub enum Prefix {
+    associated(usize),
     invocation,
     captured(Argument),
     function(bool, bool),
@@ -177,6 +179,7 @@ pub enum Prefix {
 derive Clone, Copy, Eq for Prefix;
 
 enum TypeHead {
+    associated(?usize, usize),
     invocation(usize),
     function(bool, bool),
     literal(Argument),
@@ -198,6 +201,7 @@ impl TypeNode {
             return .literal(.integer(value, value != 0u64 and self.prefix.* == Prefix.negative));
         }
         self.prefix.* match {
+            .associated(id) => return .associated(null, id),
             .captured(value) => return .literal(value),
             .function(is_pure, is_unsafe) => return .function(is_pure, is_unsafe),
             _ => {},
@@ -218,6 +222,15 @@ impl TypeNode {
             id? => {
                 let params = scope.headers[id].params;
                 for j in 0usize..params.len() {
+                    path.split_once(".") match {
+                        (prefix, member)? => {
+                            if count == 0usize and params[j].name.as_str() == prefix {
+                                let index = scope.associated_member(files, id, j, self.pos.*, member);
+                                return .associated(j, index);
+                            }
+                        },
+                        null => {},
+                    }
                     if params[j].name.as_str() == path {
                         if count != 0usize {
                             files[owner].input().reject(self.pos.*, "type parameter is not a constructor");
@@ -522,6 +535,21 @@ impl TypeUse {
                 .pointer => Argument.type_value(.pointer(scope.wrapper(Origin.pointer, stack[base].*.as_type(s, node.pos.*)))),
                 .primitive(value) => Argument.type_value(value),
                 .literal(value) => value,
+                .associated(slot, member) => {
+                    let receiver = slot match {
+                        j? => {
+                            if j >= args.len() {
+                                s.reject(node.pos.*, "unavailable associated receiver");
+                            }
+                            args[j].*.as_type(s, node.pos.*)
+                        },
+                        null => {
+                            let value? = subject else { s.reject(node.pos.*, "missing associated receiver"); }
+                            value
+                        },
+                    }
+                    Argument.type_value(scope.items.project(scope, files, receiver, member))
+                },
                 .parameter(j) => {
                     if j >= args.len() {
                         s.reject(node.pos.*, "default refers to unavailable parameter");
@@ -923,6 +951,7 @@ pub struct Constant {
 derive Clone, Copy for Constant;
 
 pub struct Namespace {
+    items: AssociatedTable,
     staged: Vec<staging.Definition>,
     evaluating: Vec<bool>,
     initializers: Vec<Vec<u64>>,
@@ -944,6 +973,7 @@ pub struct Namespace {
 impl Namespace {
     fn new() -> Self =
         Namespace {
+            items: AssociatedTable.new(),
             staged: Vec<staging.Definition>.new(),
             evaluating: Vec<bool>.new(),
             initializers: Vec<Vec<u64>>.new(),
@@ -1115,6 +1145,24 @@ impl Namespace {
                 s.reject(pos, "trait bound not satisfied");
             }
         }
+    }
+
+    fn associated_member(*self, files: Slice<Source>, header: usize, slot: usize, pos: usize, name: str) -> usize {
+        let owner = self.headers[header].owner.*;
+        let s = files[owner].input();
+        var selected: ?usize = null;
+        for i in 0usize..self.requirements.len() {
+            let item = self.requirements[i];
+            continue while item.slot.* != slot or (item.header.* != header and self.headers[header].parent.* != item.header.*);
+            let api = item.contract.interface(self, files, owner);
+            let member? = self.items.find(api, name) else { continue; }
+            if selected.is_some() and selected != member {
+                s.reject(pos, "ambiguous associated type");
+            }
+            selected = member;
+        }
+        let id? = selected else { s.reject(pos, "no bound supplies associated type"); }
+        id
     }
 
     fn required(*self, files: Slice<Source>, header: usize, slot: usize, pos: usize, name: str, view: ?usize) -> usize {
@@ -1622,6 +1670,7 @@ impl Namespace {
 
     fn open_type(*self, ty: ValueType) -> bool {
         ty match {
+            .associated(_, _, _) => true,
             .variable(_, _) => true,
             .nominal(id) => self.open_definition(id),
             .optional(id) => self.open_definition(id),
@@ -1752,6 +1801,10 @@ impl Namespace {
     fn substitute(*self, files: Slice<Source>, ty: ValueType, bindings: Slice<?Argument>) -> ?ValueType {
         return ty while not self.open_type(ty);
         ty match {
+            .associated(_, slot, member) => {
+                let .type_value(receiver)? = bindings[slot].* else { return null; }
+                self.items.project(self, files, receiver, member)
+            },
             .variable(
                 _,
                 index,
@@ -2129,6 +2182,7 @@ impl Namespace {
         let closed = 4294967295usize;
         return closed while not self.open_type(ty);
         let id = ty match {
+            .associated(_, _, _) => return 0usize,
             .variable(_, _) => return 0usize,
             .nominal(i) => i,
             .function(i) => i,

@@ -309,6 +309,7 @@ fn verify_contracts(
                 }
             }
             for i in req.first.*..req.first.* + req.count.* {
+                scope.items.qualify(s, id, types[i]);
                 types[i].check_contract(scope, files, owner, req.clause.*);
                 if req.effect_bound.*.is_some() {
                     let head = names[i].effects.*;
@@ -347,7 +348,10 @@ fn verify_contracts(
                 }
             }
             req.result match {
-                ty? => ty.check_contract(scope, files, owner, req.clause.*),
+                ty? => {
+                    scope.items.qualify(s, id, ty);
+                    ty.check_contract(scope, files, owner, req.clause.*);
+                },
                 null => {},
             }
         }
@@ -586,6 +590,13 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
             let record = not nested and take(s, p.ref, "struct");
             if record or (not nested and take(s, p.ref, "enum")) {
                 p = scope.definition(stage.ref, s, p, owner, access, record);
+                continue;
+            }
+            if nested and take(s, p.ref, "assoc") {
+                if contract.is_none() and implementation.is_none() {
+                    s.reject(p, "expected associated item owner");
+                }
+                p = scope.items.declare(s, p, owner, contract, implementation);
                 continue;
             }
             if take(s, p.ref, "spec") {
@@ -876,6 +887,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
         let _ = paths.projections[i].check(scope.ref, files);
     }
     derivations.expand(scope.ref, files, instances.ref, functions.ref);
+    scope.items.bind(scope.ref, files, instances.as_slice());
     for i in 0usize..paths.specs.len() {
         let v = paths.specs[i].*;
         let j? = v.implementation else { continue; }
@@ -990,6 +1002,18 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 let name = identifier(s, start.ref);
                 let id = instances[index].subject.*;
                 interface = instances[index].interface.*;
+                interface match {
+                    api? => {
+                        for j in sig.first.*..sig.first.* + sig.count.* {
+                            scope.items.qualify(s, api, types[j]);
+                        }
+                        sig.result match {
+                            output? => scope.items.qualify(s, api, output),
+                            null => {},
+                        }
+                    },
+                    null => {},
+                }
                 strategy = instances[index].strategy.*;
                 let header = instances[index].clause.*;
                 scope.register_method(header, interface, files, sig.owner.*, id, name, sig.access.*, sig.receiver.*, i, sig.start.*);
@@ -2992,6 +3016,7 @@ fn contains_pointer(scope: *Namespace, ty: ValueType) -> bool {
 
 fn affine(scope: *Namespace, ty: ValueType) -> bool {
     ty match {
+        .associated(_, _, _) => true,
         .variable(_, _) => true,
         .fallible(_) => true,
         .optional(id) => affine(scope, scope.definitions[id].args[0usize].*),

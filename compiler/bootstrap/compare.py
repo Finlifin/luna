@@ -217,6 +217,36 @@ fn main() -> i32 { let a = Leaf { n: 42, m: 3 } a.get() }
 """
 
 
+ASSOC = """trait Source {
+    assoc Item: Type;
+    fn get(*self) -> Self.Item;
+}
+struct Data { n: i32 }
+impl Source for Data {
+    assoc Item: Type = i32;
+    fn get(*self) -> i32 { self.n.* }
+}
+fn fetch(p: *A) -> A.Item
+where A :- Source
+{ p.get() }
+fn main() -> i32 { let d = Data { n: 42 } fetch(d.ref) }
+"""
+ASSOC_DEFAULT = ASSOC.replace("    assoc Item: Type = i32;", "").replace("assoc Item: Type;", "assoc Item: Type = i32;")
+ASSOC_GENERIC = """trait Source {
+    assoc Item: Type;
+    fn get(self) -> Self.Item;
+}
+struct Data where T { n: T }
+impl Source for Data<T> where T {
+    assoc Item: Type = T;
+    fn get(self) -> T { self.n }
+}
+fn fetch(p: A) -> A.Item
+where A :- Source
+{ p.get() }
+fn main() -> i32 { let d = Data<i32> { n: 42 } fetch(d) }
+"""
+
 SPEC_POINTER = """struct Data { n: i32, m: i32 }
 spec fn project(p: *Data) -> &p *i32 { p.n }
 impl Data {
@@ -293,6 +323,17 @@ def quote_effect(bound, body="b.* = 17;", helper=""):
 
 
 CASES = {
+    "assoc_type_basic": (ASSOC, 42),
+    "assoc_type_generic": (ASSOC_GENERIC, 42),
+    "assoc_type_default": (ASSOC_DEFAULT, 42),
+    "assoc_type_override": (ASSOC.replace("Item: Type;", "Item: Type = bool;"), 42),
+    "assoc_type_impl_self": (ASSOC.replace("get(*self) -> i32", "get(*self) -> Self.Item"), 42),
+    "assoc_type_missing": (ASSOC.replace("assoc Item: Type = i32;", ""), None),
+    "assoc_type_cycle": (ASSOC.replace("Item: Type = i32", "Item: Type = Self.Item"), None),
+    "assoc_type_invalid": (ASSOC.replace("Item: Type = i32", "Item: Type = bool"), None),
+    "assoc_type_no_member": (ASSOC.replace("A.Item", "A.Other"), None),
+    "assoc_type_ambiguous": (ASSOC.replace("A :- Source", "A :- Source + Other") + "trait Other { assoc Item: Type; } impl Other for Data { assoc Item: Type = bool; }", None),
+    "assoc_type_two_traits": (ASSOC + "trait Other { assoc Item: Type; } impl Other for Data { assoc Item: Type = bool; }", 42),
     "spec_pointer_read": (SPEC_POINTER, 42),
     "spec_pointer_sibling": (SPEC_POINTER.replace("self.n.*", "self.m.*"), None),
     "spec_pointer_result": (SPEC_POINTER.replace("&p *i32", "&p *bool"), None),

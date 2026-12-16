@@ -107,6 +107,7 @@ impl IntegerKind {
 }
 
 pub enum ValueType {
+    associated(usize, usize, usize),
     variable(usize, usize),
     function(usize),
     product(usize),

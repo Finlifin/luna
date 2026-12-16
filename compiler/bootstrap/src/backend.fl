@@ -53,6 +53,7 @@ impl Layouts {
 
     fn get(*self, ty: ValueType) -> &self llvm_kit.Type {
         ty match {
+            .associated(_, _, _) => std.process.abort(),
             .variable(_, _) => std.process.abort(),
             .product(id) => self.resolve(id),
             .fallible(id) => self.resolve(id),

@@ -295,6 +295,7 @@ pub fn argument(scope: *Namespace, files: Slice<Source>, packages: Slice<Package
 
 fn type_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, ty: ValueType) {
     ty match {
+        .associated(_, _, _) => std.process.abort(),
         .variable(_, slot) => bound(h, slot, 0u32),
         .product(child) => nominal_term(h, scope, files, packages, child),
         .fallible(child) => nominal_term(h, scope, files, packages, child),
@@ -398,6 +399,7 @@ pub fn structure(fields: Slice<ValueType>, layouts: Slice<?Digest>) -> Digest {
 
 pub fn physical(ty: ValueType, layouts: Slice<?Digest>) -> Digest {
     ty match {
+        .associated(_, _, _) => std.process.abort(),
         .variable(_, _) => std.process.abort(),
         .product(id) => layouts[id].*.unwrap(),
         .fallible(id) => layouts[id].*.unwrap(),
@@ -414,6 +416,7 @@ pub fn physical(ty: ValueType, layouts: Slice<?Digest>) -> Digest {
 
 fn direct(ty: ValueType, nominal: Slice<?Digest>) -> Digest {
     let repr = ty match {
+        .associated(_, _, _) => std.process.abort(),
         .variable(_, _) => std.process.abort(),
         .product(id) => nominal[id].*.unwrap(),
         .fallible(id) => nominal[id].*.unwrap(),

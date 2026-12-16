@@ -243,7 +243,13 @@ open body checks receiver calls against the required signature and
 records the selected interface. Specialization keeps that source even
 when the concrete type has an inherent method of the same name. Calls
 must establish every bound, including markers and forwarded bounds.
-Default methods, supertraits and parameterized traits remain open.
+
+Associated types support required declarations, defaults and explicit
+equations in nominal implementations. The compiler checks missing and
+cyclic equations and resolves `Self.Item` relative to the declaring trait.
+A bounded `T.Item` retains the selected member until substitution.
+Associated values, higher-kinded members, default methods, supertraits
+and parameterized traits remain open.
 
 The bootstrap CLI loads the attrs package from the selected sysroot,
 including its bindings, constructors, exports and prelude. Its prelude is

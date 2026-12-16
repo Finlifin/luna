@@ -1,0 +1,184 @@
+use body.ValueType;
+use derivation.Instance;
+use lexer.{Input, expect, identifier, take}
+use namespace.{Argument, Namespace, Prefix, TypeUse}
+use sources.Source;
+use std.prelude.*;
+
+struct Item {
+    name: String,
+    owner: usize,
+    pos: usize,
+    interface: ?usize,
+    implementation: ?usize,
+    equation: ?TypeUse,
+}
+
+struct Witness {
+    member: usize,
+    equation: usize,
+    pattern: usize,
+    clause: ?usize,
+}
+
+derive Clone, Copy for Witness;
+
+pub struct Table {
+    items: Vec<Item>,
+    witnesses: Vec<Witness>,
+    active: Vec<Tuple<usize, usize>>,
+}
+
+impl Table {
+    fn new() -> Self = Table { items: Vec<Item>.new(), witnesses: Vec<Witness>.new(), active: Vec<Tuple<usize, usize>>.new() }
+
+    fn declare(*self, s: Input, offset: usize, owner: usize, api: ?usize, instance: ?usize) -> usize {
+        var p = offset;
+        let name = identifier(s, p.ref);
+        expect(s, p.ref, ":");
+        expect(s, p.ref, "Type");
+        let equation = if take(s, p.ref, "=") { TypeUse.parse(s, p.ref) } else { null }
+        expect(s, p.ref, ";");
+        for j in 0usize..self.items.len() {
+            let item = self.items[j];
+            if item.interface.* == api and item.implementation.* == instance and item.name.as_str() == name {
+                s.reject(offset, "duplicate associated item");
+            }
+        }
+        self
+            .items
+            .push(Item { name: String.from_str(name), owner: owner, pos: offset, interface: api, implementation: instance, equation: equation });
+        p
+    }
+
+    fn find(*self, api: usize, name: str) -> ?usize {
+        for j in 0usize..self.items.len() {
+            let item = self.items[j];
+            return j while item.interface.* == api and item.name.as_str() == name;
+        }
+        null
+    }
+
+    -- Resolve Self relative to the declaring interface even if the
+    -- eventual receiver implements another trait with the same member.
+    fn qualify(*self, s: Input, api: usize, ty: *TypeUse) {
+        for j in 0usize..ty.nodes.len() {
+            let node = ty.nodes[j];
+            continue while node.prefix.* != Prefix.plain or node.arity.* != 0usize;
+            let name = node.path.as_str();
+            let member = name.split_once(".") match {
+                (prefix, suffix)? => {
+                    continue while prefix != "Self";
+                    let id? = self.find(api, suffix) else { s.reject(node.pos.*, "unknown associated type"); }
+                    id
+                },
+                null => {
+                    let id? = self.find(api, name) else { continue; }
+                    id
+                },
+            }
+            node.prefix.* = .associated(member);
+        }
+    }
+
+    fn bind(*self, scope: *Namespace, files: Slice<Source>, instances: Slice<Instance>) {
+        for j in 0usize..self.items.len() {
+            let item = self.items[j];
+            let s = files[item.owner.*].input();
+            let api = item.interface.* match {
+                id? => id,
+                null => {
+                    let instance = instances[item.implementation.*.unwrap()].*;
+                    let id? = instance.interface else { s.reject(item.pos.*, "expected trait implementation"); }
+                    if self.find(id, item.name.as_str()).is_none() {
+                        s.reject(item.pos.*, "unknown associated item");
+                    }
+                    id
+                },
+            }
+            let ty? = item.equation else {
+                if item.implementation.*.is_some() {
+                    s.reject(item.pos.*, "expected associated type definition");
+                }
+                continue;
+            }
+            self.qualify(s, api, ty);
+        }
+        for i in 0usize..instances.len() {
+            let instance = instances[i].*;
+            let api? = instance.interface else { continue; }
+            for j in 0usize..self.items.len() {
+                let item = self.items[j];
+                continue while item.interface.* != api;
+                var selected = j;
+                for k in 0usize..self.items.len() {
+                    let candidate = self.items[k];
+                    if candidate.implementation.* == i and candidate.name.as_str() == item.name.as_str() {
+                        selected = k;
+                    }
+                }
+                let _? = self.items[selected].equation else { files[item.owner.*].input().reject(item.pos.*, "missing associated type"); }
+                self.witnesses.push(Witness { member: j, equation: selected, pattern: instance.subject, clause: instance.clause });
+            }
+        }
+        for i in 0usize..self.witnesses.len() {
+            let w = self.witnesses[i].*;
+            let _ = self.evaluate(scope, files, w, w.pattern);
+        }
+    }
+
+    fn evaluate(*self, scope: *Namespace, files: Slice<Source>, w: Witness, id: usize) -> ValueType {
+        let item = self.items[w.equation];
+        let s = files[item.owner.*].input();
+        for i in 0usize..self.active.len() {
+            let (head, subject) = self.active[i].*;
+            if head == w.member and subject == id {
+                s.reject(item.pos.*, "cyclic associated type");
+            }
+        }
+        if self.active.len() >= 128usize {
+            s.reject(item.pos.*, "associated type expansion limit");
+        }
+        self.active.push((w.member, id));
+        let item = self.items[w.equation];
+        let bindings? = scope.match_subject(w.pattern, id, w.clause) else { s.reject(item.pos.*, "inconsistent implementation"); }
+        let values = Vec<Argument>.new();
+        for i in 0usize..bindings.len() {
+            values.push(bindings[i].*.unwrap());
+        }
+        let clause = if item.implementation.*.is_some() { w.clause } else { null }
+        let equation? = item.equation else { std.process.abort(); }
+        let result = equation.resolve_in(scope, files, item.owner.*, clause, values.as_slice(), id);
+        let _ = self.active.pop();
+        result
+    }
+
+    fn project(*self, scope: *Namespace, files: Slice<Source>, subject: ValueType, member: usize) -> ValueType {
+        let item = self.items[member];
+        let s = files[item.owner.*].input();
+        let id = subject match {
+            .variable(header, slot) => {
+                if not scope.satisfies(files, subject, item.interface.*.unwrap()) {
+                    s.reject(item.pos.*, "unproven associated item");
+                }
+                return .associated(header, slot, member);
+            },
+            .nominal(index) => index,
+            _ => s.reject(item.pos.*, "expected associated type receiver"),
+        }
+        var selected: ?Witness = null;
+        for j in 0usize..self.witnesses.len() {
+            let w = self.witnesses[j].*;
+            continue while w.member != member or not scope.applicable(files, w.pattern, id, w.clause);
+            selected match {
+                old? => {
+                    continue while scope.precision(.nominal(old.pattern)) >= scope.precision(.nominal(w.pattern));
+                },
+                null => {},
+            }
+            selected = w;
+        }
+        let witness? = selected else { s.reject(item.pos.*, "missing associated type implementation"); }
+        self.evaluate(scope, files, witness, id)
+    }
+}
