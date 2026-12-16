@@ -283,6 +283,19 @@ impl Choice {
 fn main() -> i32 { let x = 42; let c = Choice.left(Part { value: x.ref }); c.get().* }
 """
 
+SELECTED_VIEW = """trait State { spec fn region(*self) -> MemoryView; }
+struct Data { n: i32, m: i32 }
+impl State for Data {
+    spec fn region(*self) -> MemoryView { self.n'refcell }
+}
+struct Boxed where T { inner: T }
+impl Boxed<T> where T :- State {
+    spec fn part(*self) -> MemoryView { T.as(State).region(self.inner) }
+}
+fn get(p: *Boxed<Data>) -> i32 where outcomes read(p.part()) { p.inner.n.* }
+fn main() -> i32 { let d = Boxed<Data> { inner: Data { n: 42, m: 1 } } get(d.ref) }
+"""
+
 ENUM_SPEC = """struct Data { n: i32 }
 impl Data { spec fn field(*self) -> MemoryView { self.n'refcell } }
 enum Choice { left(Data), right(i32, Data) }
@@ -422,6 +435,10 @@ CASES = {
     "context_shared": (CONTEXT_CALL.replace("f: %c", "g: %c fn(i32) -> i32, f: %c").replace("f(x)", "f(g(x))").replace("add, 41", "add, add, 40"), 42),
     "context_wrong_signature": (CONTEXT_CALL.replace("%c fn(i32)", "%c fn(bool)"), None),
     "context_forward": (CONTEXT_CALL.replace("fn main", "fn relay(g: %d fn(i32) -> i32, x: i32) -> i32 where d: Type.vars.Closure { apply(g, x) }\nfn main").replace("apply(add,", "relay(add,"), 42),
+    "selected_view": (SELECTED_VIEW, 42),
+    "selected_view_unknown": (SELECTED_VIEW.replace(".region(self.inner)", ".other(self.inner)"), None),
+    "selected_view_wrong_input": (SELECTED_VIEW.replace("region(self.inner)", "region(self)"), None),
+    "selected_view_no_bound": (SELECTED_VIEW.replace("T :- State", "T"), None),
     "enum_spec": (ENUM_SPEC, 42),
     "enum_spec_missing": (ENUM_SPEC.replace(".right(_, b) => b.field(),", ""), None),
     "enum_spec_field": (ENUM_SPEC.replace("b.field()", "b.unknown()"), None),

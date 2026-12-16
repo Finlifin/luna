@@ -125,6 +125,9 @@ such a method or default to the receiver. Qualified outcomes such as
 `read(A.as(State).region(p))` check the receiver and trait bound. Open
 and cross-module selections retain a symbolic view. Specialization
 resolves local implementations again before checking field accesses.
+A local specification may also select a qualified trait view on a
+receiver field, for example `T.as(State).region(self.inner)`. The field
+path prefixes every path returned by the selected implementation.
 Trait methods can declare bounds on whole pointer parameters, heap
 and system effects. Implementations must satisfy those bounds even
 when they rename parameters. Calls through a type variable use the

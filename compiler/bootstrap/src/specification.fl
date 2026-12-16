@@ -30,6 +30,12 @@ fn fields(s: Input, p: *usize) -> bool {
     false
 }
 
+pub fn project_fields(scope: *Namespace, s: Input, start: usize, input: ValueType) -> Tuple<ValueType, Vec<usize>> {
+    let indices = Vec<usize>.new();
+    let ty = project(scope, s, start, input, indices.ref);
+    (ty, indices)
+}
+
 fn project(scope: *Namespace, s: Input, start: usize, input: ValueType, indices: *Vec<usize>) -> ValueType {
     let .pointer(id) = input else { s.reject(start, "expected pointer projection"); }
     var current = scope.definitions[id].args[0usize].*;

@@ -4,7 +4,7 @@ use lexer.{Input, expect, fail, identifier, next, number, skip, string_literal, 
 use namespace.{Access, Argument, Identity, Interface, Namespace, Origin, Prefix, Target, TypeUse}
 use sources.Project;
 use sources.{Source, qualify}
-use specification.{Application, Projection}
+use specification.{Application, Projection, project_fields}
 use staging;
 use std.prelude.*;
 
@@ -649,6 +649,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                     .specs
                     .push(
                         SpecView {
+                            pattern: null,
                             pointer_receiver: pointer_receiver,
                             clause: clause,
                             owner: owner,
@@ -898,6 +899,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
         let v = paths.specs[i].*;
         let j? = v.implementation else { continue; }
         let instance = instances[j];
+        paths.specs[i].pattern.* = instance.subject.*;
         let s = files[v.owner].input();
         var p = v.pos;
         let name = identifier(s, p.ref);
@@ -3182,6 +3184,21 @@ struct QualifiedView {
     member: usize,
 }
 
+impl QualifiedView {
+    fn parse(s: Input, p: *usize, root: str, start: usize) -> Self {
+        expect(s, p, ".");
+        expect(s, p, "as");
+        expect(s, p, "(");
+        let contract = TypeUse.parse(s, p);
+        expect(s, p, ")");
+        expect(s, p, ".");
+        let member = p.*;
+        let _ = identifier(s, p);
+        expect(s, p, "(");
+        QualifiedView { receiver: TypeUse.simple(root, start), contract: contract, member: member }
+    }
+}
+
 struct PendingAccess {
     self_view: ?usize,
     start: usize,
@@ -3208,6 +3225,7 @@ struct TraitView {
 derive Clone, Copy for TraitView;
 
 struct SpecView {
+    pattern: ?usize,
     pointer_receiver: bool,
     clause: ?usize,
     owner: usize,
@@ -3249,6 +3267,7 @@ struct ViewArm {
 derive Clone, Copy for ViewArm;
 
 enum ViewPart {
+    selected(usize, usize),
     arm(ViewArm),
     receiver(usize),
     call(usize),
@@ -3272,6 +3291,7 @@ struct ReturnPath {
 derive Clone, Copy for ReturnPath;
 
 struct Paths {
+    selections: Vec<QualifiedView>,
     returns: Vec<ReturnPath>,
     projections: Vec<Projection>,
     calls: Vec<Application>,
@@ -3288,6 +3308,7 @@ struct Paths {
 impl Paths {
     fn new() -> Self =
         Paths {
+            selections: Vec<QualifiedView>.new(),
             returns: Vec<ReturnPath>.new(),
             projections: Vec<Projection>.new(),
             calls: Vec<Application>.new(),
@@ -3447,14 +3468,53 @@ impl Paths {
             if abstract_receiver {
                 s.reject(p.*, "abstract receiver projection");
             }
-            self.parts.push(.call(self.calls.len()));
-            self.calls.push(Application.parse(s, p));
+            let name = identifier(s, p);
+            if qualified_view(s, p.*) {
+                let selected = QualifiedView.parse(s, p, name, start);
+                expect(s, p, "self");
+                let argument = p.*;
+                while take(s, p, ".") {
+                    let _ = identifier(s, p);
+                }
+                expect(s, p, ")");
+                self.parts.push(.selected(self.selections.len(), argument));
+                self.selections.push(selected);
+            } else {
+                p.* = start;
+                self.parts.push(.call(self.calls.len()));
+                self.calls.push(Application.parse(s, p));
+            }
         }
         cursor
     }
 
     fn part(*self, scope: *Namespace, files: Slice<Source>, v: SpecView, index: usize, ty: ValueType, depth: usize) -> Vec<usize> {
         self.parts[index].* match {
+            .selected(selection, argument) => {
+                let s = files[v.owner].input();
+                let item = self.selections[selection];
+                let .pointer(ptr) = ty else { s.reject(v.pos, "expected specification receiver"); }
+                let .nominal(id) = scope.definitions[ptr].args[0usize].* else { s.reject(v.pos, "expected nominal receiver"); }
+                let bindings? = scope.match_subject(v.pattern.unwrap(), id, v.clause) else { s.reject(v.pos, "invalid specification subject"); }
+                let env = Vec<Argument>.new();
+                for j in 0usize..bindings.len() {
+                    let input? = bindings[j].* else { s.reject(v.pos, "unknown specification input"); }
+                    env.push(input);
+                }
+                let receiver = item.receiver.resolve_in(scope, files, v.owner, v.clause, env.as_slice(), id);
+                let api = item.contract.interface(scope, files, v.owner);
+                var at = item.member.*;
+                let name = identifier(s, at.ref);
+                let (actual, fields) = project_fields(scope, s, argument, ty);
+                let items = self.trait_paths(scope, files, v.owner, argument, api, name, receiver, actual, depth);
+                while not fields.is_empty() {
+                    let field? = fields.pop() else { break; }
+                    for j in 0usize..items.len() {
+                        items[j].* = self.prepend(field, items[j].*);
+                    }
+                }
+                items
+            },
             .arm(arm) => {
                 let slot? = arm.selected else { return Vec<usize>.new(); }
                 let s = files[v.owner].input();
@@ -3531,6 +3591,29 @@ impl Paths {
         head: usize,
         mask: u8,
     ) -> usize {
+        let items = self.trait_paths(scope, files, owner, pos, api, name, receiver, ty, 0usize);
+        var result = head;
+        for j in 0usize..items.len() {
+            result = self.add_access(result, items[j].*, mask);
+        }
+        result
+    }
+
+    fn trait_paths(
+        *self,
+        scope: *Namespace,
+        files: Slice<Source>,
+        owner: usize,
+        pos: usize,
+        api: usize,
+        name: str,
+        receiver: ValueType,
+        ty: ValueType,
+        depth: usize,
+    ) -> Vec<usize> {
+        if depth >= 128usize {
+            files[owner].input().reject(pos, "recursive trait view");
+        }
         let s = files[owner].input();
         let .pointer(ptr) = ty else { s.reject(pos, "expected pointer view"); }
         if scope.definitions[ptr].args[0usize].* != receiver or not scope.satisfies(files, receiver, api) {
@@ -3545,11 +3628,11 @@ impl Paths {
                 let index = scope.method(files, owner, id, name, pos, true, .view = api, .is_spec = true);
                 let v = self.specs[index].*;
                 if v.owner == owner {
-                    var result = head;
+                    let result = Vec<usize>.new();
                     for k in v.first..v.first + v.count {
-                        let items = self.part(scope, files, v, k, ty, 0usize);
+                        let items = self.part(scope, files, v, k, ty, depth + 1usize);
                         for j in 0usize..items.len() {
-                            result = self.add_access(result, items[j].*, mask);
+                            result.push(items[j].*);
                         }
                     }
                     return result;
@@ -3559,7 +3642,9 @@ impl Paths {
         }
 
         let path = self.abstract_path(scope, files, owner, pos, api, name);
-        self.add_access(head, path, mask)
+        let result = Vec<usize>.new();
+        result.push(path);
+        result
     }
 
     fn abstract_path(*self, scope: *Namespace, files: Slice<Source>, owner: usize, pos: usize, api: usize, name: str) -> usize {
@@ -4179,15 +4264,7 @@ fn parse_outcomes(
                         expect(s, p, ")");
                         arg
                     } else if qualified_view(s, p.*) {
-                        expect(s, p, ".");
-                        expect(s, p, "as");
-                        expect(s, p, "(");
-                        let contract = TypeUse.parse(s, p);
-                        expect(s, p, ")");
-                        expect(s, p, ".");
-                        selection = QualifiedView { receiver: TypeUse.simple(root, start), contract: contract, member: p.* }
-                        let _ = identifier(s, p);
-                        expect(s, p, "(");
+                        selection = QualifiedView.parse(s, p, root, start);
                         let arg = identifier(s, p);
                         expect(s, p, ")");
                         arg
