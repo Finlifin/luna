@@ -484,6 +484,12 @@ fn main() -> i32 {
 }
 """
 
+CT_VARIADIC = """struct Pack { n: i32 }
+pure comptime fn read(...args: Pack) -> i32 { args.n }
+const N: i32 = read(.args = Pack { n: 42 });
+fn main() -> i32 { N }
+"""
+
 CT_RECORD = """struct Config { n: i32 }
 impl Config {
     pure comptime fn value(self) -> i32 { self.n }
@@ -1261,6 +1267,11 @@ fn main() -> i32 { let k = Key {} k.get() }
     "null_join_second": (NULL_JOIN.replace("false, false", "false, true"), 1),
     "null_join_reverse": (NULL_JOIN.replace("null } else if b { null } else { make()", "make() } else { null").replace("false, false", "true, false"), 42),
     "null_join_incompatible": (NULL_JOIN.replace("-> ?Entry", "-> ?i32"), None),
+    "ct_variadic_named": (CT_VARIADIC, 42),
+    "ct_variadic_fixed": (CT_VARIADIC.replace("...args: Pack", "first: bool, ...args: Pack, .other: bool = false").replace("read(.args", "read(true, .other = true, .args"), 42),
+    "ct_variadic_conflict": (CT_VARIADIC.replace("read(.args", "read(1, .args"), None),
+    "ct_variadic_duplicate": (CT_VARIADIC.replace("read(.args", "read(.args = Pack { n: 2 }, .args"), None),
+    "ct_variadic_wrong": (CT_VARIADIC.replace(".args = Pack { n: 42 }", ".args = false"), None),
     "ct_method": (CT_RECORD, 42),
     "ct_method_two": (CT_RECORD.replace("n: i32", "n: i32, m: i32").replace("self.n", "self.m").replace("n: 42", "m: 42, n: 2"), 42),
     "ct_method_nested": (CT_RECORD.replace("struct Config { n: i32 }", "struct Inner { m: i32 } struct Config { n: Inner }").replace("self.n", "self.n.m").replace("n: 42", "n: Inner { m: 42 }"), 42),

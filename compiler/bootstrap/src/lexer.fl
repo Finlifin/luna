@@ -91,6 +91,9 @@ fn token_end(s: Input, start: usize) -> usize {
     if c == 256 {
         return start;
     }
+    if c == 46 and at(s.text, end) == 46 and at(s.text, end + 1usize) == 46 {
+        return end + 2usize;
+    }
     if c == 34 {
         while at(s.text, end) != 34 {
             if at(s.text, end) == 92 {

@@ -90,6 +90,7 @@ struct Property {
 }
 
 struct Formal {
+    variadic: bool,
     receiver: bool,
     name: usize,
     domain: usize,
@@ -224,7 +225,8 @@ impl Table {
         if callable {
             expect(s, p, "(");
             while not take(s, p, ")") {
-                let optional = take(s, p, ".");
+                let variadic = take(s, p, "...");
+                let optional = not variadic and take(s, p, ".");
                 let pos = p.*;
                 let label = identifier(s, p);
                 for k in 0usize..params.len() {
@@ -234,10 +236,10 @@ impl Table {
                     }
                 }
                 if method and label == "self" {
-                    if optional or not params.is_empty() {
+                    if variadic or optional or not params.is_empty() {
                         s.reject(pos, "expected leading self parameter");
                     }
-                    params.push(Formal { receiver: true, name: pos, domain: pos, fallback: null });
+                    params.push(Formal { variadic: false, receiver: true, name: pos, domain: pos, fallback: null });
                     break while take(s, p, ")");
                     expect(s, p, ",");
                     continue;
@@ -250,7 +252,7 @@ impl Table {
                     fallback = p.*;
                     scan(s, p);
                 }
-                params.push(Formal { receiver: false, name: pos, domain: domain, fallback: fallback });
+                params.push(Formal { variadic: variadic, receiver: false, name: pos, domain: domain, fallback: fallback });
                 break while take(s, p, ")");
                 expect(s, p, ",");
             }
@@ -453,6 +455,7 @@ impl Eval {
         for j in 0usize..def.params.len() {
             slots.push(null);
         }
+        let tail = Vec<Value>.new();
         var next_pos = 0usize;
         for i in 0usize..inputs.len() {
             let slot_index = inputs[i].label match {
@@ -466,8 +469,13 @@ impl Eval {
                     slot
                 },
                 null => {
-                    while next_pos < slots.len() and slots[next_pos].*.is_some() {
+                    while next_pos < slots.len() {
+                        break while def.params[next_pos].variadic.* or slots[next_pos].*.is_none();
                         next_pos += 1usize;
+                    }
+                    if next_pos < slots.len() and def.params[next_pos].variadic.* {
+                        tail.push(inputs[i].value.*);
+                        continue;
                     }
                     next_pos
                 },
@@ -487,6 +495,14 @@ impl Eval {
                 self.domain(owner, param.domain)
             }
             var supplied = slots[i].*;
+            if param.variadic and not (open and depth == 0usize) {
+                if supplied.is_some() and not tail.is_empty() {
+                    s.reject(param.name, "conflicting variadic inputs");
+                }
+                if supplied.is_none() {
+                    s.reject(param.name, "missing comptime variadic collector");
+                }
+            }
             if supplied.is_none() {
                 param.fallback match {
                     start? => {
