@@ -1015,7 +1015,42 @@ impl<'a> UnitLowerer<'a> {
         Ok(self.unit.clone())
     }
 
+    // A constant address is encoded in the specialization key. Forwarding
+    // a global quote through a local must preserve this zero-slot delivery.
+    fn is_const_address_input(&self, expr: ExprId) -> bool {
+        let gid = match self.body.expr_view(expr) {
+            ExprView::ComptimeValue(tr) | ExprView::StagedValue(tr) => {
+                let TermData::RuntimeGlobal(gid) =
+                    self.fcu.pool.view(self.subst_term_concrete(tr.core))
+                else {
+                    return false;
+                };
+                gid
+            }
+            ExprView::Local(l) => {
+                let Some(ep) = self.body.env_params.iter().find(|p| p.local == l) else {
+                    return false;
+                };
+                let Some(entry) = self.unit.env_delivery_plan.find_by_hole(ep.hole_id) else {
+                    return false;
+                };
+                let EnvDeliverySource::GlobalSingleton(gid) = entry.source else {
+                    return false;
+                };
+                gid
+            }
+            _ => return false,
+        };
+        matches!(
+            self.fcu.runtime_origins.origin(gid),
+            Some(fcu::GlobalRuntimeOrigin::ConstAddr { .. })
+        )
+    }
+
     fn is_zero_size_static_env_expr(&self, expr: ExprId) -> bool {
+        if self.is_const_address_input(expr) {
+            return true;
+        }
         if let ExprView::Local(l) = self.body.expr_view(expr)
             && let Some(ep) = self.body.env_params.iter().find(|e| e.local == l)
             && let Some(slot) = self.shape.slots.iter().find(|s| s.hole_id == ep.hole_id)
@@ -4559,6 +4594,9 @@ impl<'a> UnitLowerer<'a> {
         let mut slots = SmallVec::with_capacity(env_args.len());
         let mut saw_default_alloc = false;
         for &ea in env_args {
+            if self.is_const_address_input(ea) {
+                continue;
+            }
             if let ExprView::Local(l) = self.body.expr_view(ea)
                 && let Some(ep) = self.body.env_params.iter().find(|e| e.local == l)
                 && let Some(slot) = self.shape.slots.iter().find(|s| s.hole_id == ep.hole_id)
@@ -4814,17 +4852,8 @@ impl<'a> UnitLowerer<'a> {
                 {
                     match entry.source {
                         EnvDeliverySource::GlobalSingleton(gid) => {
-                            if let Some(fcu::GlobalRuntimeOrigin::StaticAddr(static_decl)) =
-                                self.fcu.runtime_origins.origin(gid)
-                            {
-                                self.register_static(static_decl);
-                                return Ok(self.unit.push_inst(
-                                    IirOp::StaticAddr,
-                                    static_decl.0 as u64,
-                                    ty,
-                                    span,
-                                ));
-                            }
+                            let term = self.fcu.pool.intern_term(self.tid, &TermKey::RuntimeGlobal(gid));
+                            return self.lower_const_term_value(term, ty, span);
                         }
                         // Issue 0125 Part 3: aliased duplicate `quote` parameter shares the
                         // physical `IirEnvParam` local of the first witness.

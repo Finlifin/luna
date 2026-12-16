@@ -923,3 +923,30 @@ pub fn main() -> i32 = Values.ptr.*;
     .expect("build address of associated storage");
     assert_eq!(Command::new(&exe).status().unwrap().code(), Some(42));
 }
+
+#[test]
+fn global_address_quote_uses_the_declared_storage() {
+    let work = fresh_temp_dir("constant_quote");
+    let exe = work.join("app");
+    let entry = work.join("main.fl");
+    fs::write(
+        &entry,
+        r#"
+const N: i32 = 21;
+const P: *i32 = N.ref;
+fn get() -> i32 where quote p: lift *i32 = p.*;
+fn relay() -> i32 where quote q: lift *i32 = get<q>();
+pub fn main() -> i32 = get<P>() + relay<P>();
+"#,
+    )
+    .unwrap();
+    build_path_fcu(
+        &entry,
+        &sysroot_dir(),
+        &work.join("cache"),
+        &exe,
+        FcuBuildOptions::default(),
+    )
+    .expect("build global quote");
+    assert_eq!(Command::new(&exe).status().unwrap().code(), Some(42));
+}
