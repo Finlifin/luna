@@ -28,7 +28,10 @@ impl Nfa<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A 
 
     pub fn state_count(*self) -> usize = self.final_states.len();
 
-    pub fn add_state(*self, .accepting: bool = false) -> !DecideAllocErr(alloc) State {
+    pub fn add_state(*self, .accepting: bool = false) -> !DecideAllocErr(alloc) State
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and kill(self.final_states.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    {
         let id = self.state_count();
         deliver_alloc<alloc>(self.final_states.try_push(accepting))!;
         State { index: id }
@@ -38,13 +41,19 @@ impl Nfa<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A 
         return error AutomatonErr.InvalidState while state.index >= self.state_count();
     }
 
-    pub fn epsilon(*self, source: State, target: State) -> !DecideAllocErr(alloc) !AutomatonErr void {
+    pub fn epsilon(*self, source: State, target: State) -> !DecideAllocErr(alloc) !AutomatonErr void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and kill(self.edges.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    {
         self.check(source)!;
         self.check(target)!;
         deliver_alloc<alloc>(self.edges.try_push(Edge { source: source.index, target: target.index, range: null }))!
     }
 
-    pub fn on_char(*self, source: State, ch: char, target: State) -> !DecideAllocErr(alloc) !AutomatonErr void {
+    pub fn on_char(*self, source: State, ch: char, target: State) -> !DecideAllocErr(alloc) !AutomatonErr void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and kill(self.edges.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    {
         self.check(source)!;
         self.check(target)!;
         let span = Span { lo: rank(ch), hi: rank(ch) + 1u32 }
@@ -56,12 +65,16 @@ impl Nfa<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A 
         source: State,
         set: *CharSet<.A = B, .allocator = other>,
         target: State,
-    ) -> !DecideAllocErr(alloc) !AutomatonErr void where B :- Allocator, quote other: lift *B {
+    ) -> !DecideAllocErr(alloc) !AutomatonErr void
+    where
+        B :- Allocator, quote other: lift *B,
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(set) and kill(self.edges.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    {
         self.check(source)!;
         self.check(target)!;
         deliver_alloc<alloc>(self.edges.try_reserve(set.range_count()))!;
         for i in 0usize..set.range_count() {
-            let edge = Edge { source: source.index, target: target.index, range: set.ranges[i].* }
+            let edge = Edge { source: source.index, target: target.index, range: set.ranges.get_ref(i).unwrap().* }
             deliver_alloc<alloc>(self.edges.try_push(edge))!;
         }
     }

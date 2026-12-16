@@ -29,7 +29,7 @@ test equivalent_automata {
         _ => fail(),
     }
     let m = d.minimize();
-    assumes d.state_count() == 4usize and m.state_count() == 3usize;
+    std.panic.assert(d.state_count() == 4usize and m.state_count() == 3usize);
     let samples = ["", "a", "x", "xa", "xxx水", "x水a", "😀", "水"];
     let expected = [false, true, false, true, true, false, false, true];
     for i in 0usize..samples.len() {
@@ -37,11 +37,11 @@ test equivalent_automata {
         let ok = n.accepts(s, input)! {
             _ => fail(),
         }
-        assumes ok == expected[i].* and ok == d.accepts(input) and ok == m.accepts(input);
+        std.panic.assert(ok == expected[i].* and ok == d.accepts(input) and ok == m.accepts(input));
     }
-    assumes n.determinize(s, .max_states = 1usize) matches error AutomatonErr.StateLimit;
-    assumes n.determinize(s, .max_cells = 1usize) matches error AutomatonErr.TableLimit;
-    assumes n.epsilon(s, State { index: 9usize }) matches error AutomatonErr.InvalidState;
+    std.panic.assert(n.determinize(s, .max_states = 1usize) matches error AutomatonErr.StateLimit);
+    std.panic.assert(n.determinize(s, .max_cells = 1usize) matches error AutomatonErr.TableLimit);
+    std.panic.assert(n.epsilon(s, State { index: 9usize }) matches error AutomatonErr.InvalidState);
 }
 
 test merged_ranges_and_unicode_columns {
@@ -61,8 +61,8 @@ test merged_ranges_and_unicode_columns {
     set.add_range('😀', '\x{10ffff}')! {
         _ => fail(),
     }
-    assumes set.range_count() == 3usize and set.contains('g') and not set.contains('i');
-    assumes set.add_range('z', 'a') matches error AutomatonErr.InvalidRange;
+    std.panic.assert(set.range_count() == 3usize and set.contains('g') and not set.contains('i'));
+    std.panic.assert(set.add_range('z', 'a') matches error AutomatonErr.InvalidRange);
     var n = Nfa<>.new();
     let start = n.add_state();
     let end = n.add_state(.accepting = true);
@@ -75,11 +75,11 @@ test merged_ranges_and_unicode_columns {
     let d = n.determinize(start)! {
         _ => fail(),
     }
-    assumes d.accepts("aaa😀") and d.accepts("ac") and not d.accepts("ca");
-    assumes d.accepts("\x{10ffff}") and d.accepts("\x{e000}") and d.accepts("\x{d7ff}");
+    std.panic.assert(d.accepts("aaa😀") and d.accepts("ac") and not d.accepts("ca"));
+    std.panic.assert(d.accepts("\x{10ffff}") and d.accepts("\x{e000}") and d.accepts("\x{d7ff}"));
     let col? = d.transition(d.start(), d.column_count() - 1usize) else { fail() }
-    assumes col.last == '\x{10ffff}' and d.accepting(col.target).contains(true);
-    assumes d.transition(d.start(), d.column_count()) == null;
+    std.panic.assert(col.last == '\x{10ffff}' and d.accepting(col.target).contains(true));
+    std.panic.assert(d.transition(d.start(), d.column_count()) == null);
 }
 
 test epsilon_only {
@@ -97,8 +97,8 @@ test epsilon_only {
         _ => fail(),
     }
     let m = d.minimize();
-    assumes m.accepts("") and not m.accepts("a");
-    assumes m.state_count() == 2usize and m.column_count() == 1usize;
+    std.panic.assert(m.accepts("") and not m.accepts("a"));
+    std.panic.assert(m.state_count() == 2usize and m.column_count() == 1usize);
 }
 
 use std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock}
@@ -108,8 +108,10 @@ test subset_alloc {
     let layout? = Layout.new(256u64, 8u64) else { std.process.abort() }
 
     -- Aligned backing storage stays live and is used exclusively by this allocator.
-    let block = RawBlock.from_raw_parts(unsafe { bytes.as_ptr().addr() }, layout);
-    var fba = FixedBufferAllocator.from_raw_block(block);
+    var fba = (unsafe {
+        let block = RawBlock.from_raw_parts(bytes.as_ptr().addr(), layout);
+        FixedBufferAllocator.from_raw_block(block)
+    });
     do {
         var n = Nfa<.A = FixedBufferAllocator, .allocator = fba.ref>.new();
         let start = n.add_state()! {
@@ -120,7 +122,7 @@ test subset_alloc {
                 _ => fail(),
             }
         }
-        assumes n.determinize(start) matches error AllocErr.OutOfMemory;
+        std.panic.assert(n.determinize(start) matches error AllocErr.OutOfMemory);
     }
-    assumes fba.live_allocations() == 0usize;
+    std.panic.assert(fba.live_allocations() == 0usize);
 }

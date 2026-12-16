@@ -57,13 +57,24 @@ where
 
 impl CharSet<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
     pub fn new() -> Self = Self { ranges: Vec<Span, .A = A, .allocator = alloc>.new() }
-    pub fn range_count(*self) -> usize = self.ranges.len();
+    pub fn range_count(*self) -> usize
+    where
+        outcomes read(self),
+    {
+        self.ranges.len()
+    }
 
-    pub fn add_range(*self, first: char, last: char) -> !DecideAllocErr(alloc) !AutomatonErr void {
+    pub fn add_range(*self, first: char, last: char) -> !DecideAllocErr(alloc) !AutomatonErr void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and kill(self.ranges.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    {
         deliver<alloc>(self.try_add_range(first, last))
     }
 
-    pub fn try_add_range(*self, first: char, last: char) -> ![AllocErr, AutomatonErr] void {
+    pub fn try_add_range(*self, first: char, last: char) -> ![AllocErr, AutomatonErr] void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and kill(self.ranges.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    {
         var lo = rank(first);
         var hi = rank(last) + 1u32;
         return error AutomatonErr.InvalidRange while lo >= hi;

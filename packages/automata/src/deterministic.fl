@@ -102,7 +102,9 @@ impl Dfa<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A 
             groups = next;
             break while not changed;
         }
-        var result = Self.empty(self.bounds.try_clone()!);
+        var bounds = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(self.bounds.len())!;
+        bounds.try_extend_from_slice(self.bounds.as_slice())!;
+        var result = Self.empty(bounds);
         for g in 0usize..reps.len() {
             let row = reps[g].*;
             result.final_states.try_push(self.final_states[row].*)!;

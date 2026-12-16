@@ -38,7 +38,7 @@ impl IndexSlice<Tag, T> where Tag, T {
         self.values.get(offset)
     }
 
-    pub fn slice(self, range: IndexRange<Tag>) -> &self ?Self {
+    pub fn slice(self, range: IndexRange<Tag>) -> &(self, range) ?Self {
         let base = self.range.start();
         return null while range.start() < base or range.end() > self.range.end();
         let values? = self.values.slice(range.start() - base, range.end() - base) else { return null; }
@@ -172,14 +172,19 @@ impl IndexVec<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Allocator, 
         self.values.get(id.index())
     }
 
-    pub fn replace(*self, id: Idx<Tag>, value: T) -> ?T = self.values.replace(id.index(), value);
+    pub fn replace(*self, id: Idx<Tag>, value: T) -> ?T
+    where
+        outcomes modify(self) and kill(self.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    {
+        self.values.replace(id.index(), value)
+    }
     pub fn indices(*self) -> IndexRange<Tag> = IndexRange<Tag>.new(0usize, self.len()).unwrap();
 
     pub fn as_slice(*self) -> &self.buffer() IndexSlice<Tag, T> {
         IndexSlice<Tag, T> { values: self.values.as_slice(), range: self.indices() }
     }
 
-    pub fn slice(*self, range: IndexRange<Tag>) -> &self.buffer() ?IndexSlice<Tag, T> {
+    pub fn slice(*self, range: IndexRange<Tag>) -> &(self.buffer(), range) ?IndexSlice<Tag, T> {
         self.as_slice().slice(range)
     }
 
