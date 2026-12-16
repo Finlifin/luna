@@ -107,6 +107,7 @@ impl IntegerKind {
 }
 
 pub enum ValueType {
+    deferred(usize),
     unresolved_null,
     contextual(usize),
     associated(usize, usize, usize),

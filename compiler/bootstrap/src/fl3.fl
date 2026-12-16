@@ -312,6 +312,7 @@ pub fn argument(scope: *Namespace, files: Slice<Source>, packages: Slice<Package
 fn type_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, ty: ValueType) {
     ty match {
         .contextual(_) => std.process.abort(),
+        .deferred(_) => std.process.abort(),
         .associated(_, _, _) => std.process.abort(),
         .unresolved_null => std.process.abort(),
         .variable(_, slot) => bound(h, slot, 0u32),
@@ -418,6 +419,7 @@ pub fn structure(fields: Slice<ValueType>, layouts: Slice<?Digest>) -> Digest {
 pub fn physical(ty: ValueType, layouts: Slice<?Digest>) -> Digest {
     ty match {
         .contextual(_) => std.process.abort(),
+        .deferred(_) => std.process.abort(),
         .associated(_, _, _) => std.process.abort(),
         .unresolved_null => std.process.abort(),
         .variable(_, _) => std.process.abort(),
@@ -437,6 +439,7 @@ pub fn physical(ty: ValueType, layouts: Slice<?Digest>) -> Digest {
 fn direct(ty: ValueType, nominal: Slice<?Digest>) -> Digest {
     let repr = ty match {
         .contextual(_) => std.process.abort(),
+        .deferred(_) => std.process.abort(),
         .associated(_, _, _) => std.process.abort(),
         .unresolved_null => std.process.abort(),
         .variable(_, _) => std.process.abort(),

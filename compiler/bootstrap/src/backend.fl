@@ -56,6 +56,7 @@ impl Layouts {
     fn get(*self, ty: ValueType) -> &self llvm_kit.Type {
         ty match {
             .contextual(_) => std.process.abort(),
+            .deferred(_) => std.process.abort(),
             .associated(_, _, _) => std.process.abort(),
             .variable(_, _) => std.process.abort(),
             .product(id) => self.resolve(id),
@@ -650,9 +651,21 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
 
         -- A strategy specializes on Self, which already includes the
         -- derivation's generic inputs in its nominal identity.
+        var ordinary = instance.operands.len() - types.len();
+        let original = if instance.function.* >= base and not d.handler {
+            program.decls[program.requests[instance.function.* - base].source.*].*
+        } else {
+            d
+        }
+        for k in 0usize..original.count {
+            let .deferred(_) = program.params[original.first + k].* else { continue; }
+            if not program.parameters[original.first + k].early.* {
+                ordinary += 1usize;
+            }
+        }
         if instance.function.* >= base and d.strategy.is_none() {
             let clauses = program.requests[instance.function.* - base].inputs;
-            arguments = std.fmt.format("G{}_", clauses.len() + instance.operands.len() - types.len());
+            arguments = std.fmt.format("G{}_", clauses.len() + ordinary);
             for k in 0usize..clauses.len() {
                 let input = clauses[k].*;
                 specialization.push(fl3.argument(program.scope, files, packages, input));
@@ -669,14 +682,21 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
                     _ => arguments.push_str("k"),
                 }
             }
-        } else if instance.operands.len() != types.len() {
-            arguments = std.fmt.format("G{}_", instance.operands.len() - types.len());
+        } else if ordinary != 0usize {
+            arguments = std.fmt.format("G{}_", ordinary);
         }
-        if instance.operands.len() != types.len() {
+        if ordinary != 0usize {
             for k in 0usize..instance.operands.len() {
                 let value = instance.operands[k].*;
                 value match {
-                    .runtime(_) => continue,
+                    .runtime(_) => {
+                        continue while k >= original.count;
+                        let .deferred(_) = program.params[original.first + k].* else { continue; }
+                        let ty = program.params[d.first + k].*;
+                        arguments.push_str("t");
+                        arguments.push_str(fl3.preview(program.scope, files, packages, ty).as_str());
+                        specialization.push(fl3.argument(program.scope, files, packages, .type_value(ty)));
+                    },
                     _ => {
                         arguments.push_str("k");
                         specialization.push(fl3.constant(value, plan.strings.as_slice(), program.params[d.first + k].*));

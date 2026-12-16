@@ -495,6 +495,15 @@ PICK_TYPE = """pure comptime fn Pick(flag: bool) -> Type {
 }
 """
 
+DEFER_CLAUSE = PICK_TYPE + """
+fn keep(value: defer Pick(flag)) -> defer Pick(flag)
+where flag: bool
+{
+    value
+}
+fn main() -> i32 { if keep<true>(true) { keep<false>(42) } else { 0 } }
+"""
+
 RUNTIME_PACK = """struct Pack { n: i32 }
 fn read(...args: Pack) -> i32 { args.n }
 fn main() -> i32 { read(.args = Pack { n: 42 }) }
@@ -1331,6 +1340,10 @@ fn main() -> i32 { let k = Key {} k.get() }
     "null_join_incompatible": (NULL_JOIN.replace("-> ?Entry", "-> ?i32"), None),
     "ct_variadic_named": (CT_VARIADIC, 42),
     "ct_variadic_fixed": (CT_VARIADIC.replace("...args: Pack", "first: bool, ...args: Pack, .other: bool = false").replace("read(.args", "read(true, .other = true, .args"), 42),
+    "defer_clause": (DEFER_CLAUSE, 42),
+    "defer_clause_wrong": (DEFER_CLAUSE.replace("keep<true>(true)", "keep<true>(42)"), None),
+    "defer_clause_domain": (DEFER_CLAUSE.replace("where flag: bool", "where flag: i32").split("fn main")[0] + "fn main() -> i32 = 42;", None),
+    "defer_clause_closed": (PICK_TYPE + "fn take(x: defer Pick(false)) -> i32 = x; fn main() -> i32 = take(42);", 42),
     "ct_if_type": (PICK_TYPE + "fn take(n: Pick(false)) -> i32 { n } fn main() -> i32 { take(42) }", 42),
     "ct_if_type_wrong": (PICK_TYPE + "fn take(n: Pick(true)) -> i32 { n } fn main() -> i32 { take(42) }", None),
     "ct_if_nested": (

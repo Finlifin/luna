@@ -3809,6 +3809,7 @@ fn contains_pointer(scope: *Namespace, ty: ValueType) -> bool {
 fn affine(scope: *Namespace, ty: ValueType) -> bool {
     ty match {
         .contextual(_) => true,
+        .deferred(_) => true,
         .associated(_, _, _) => true,
         .variable(_, _) => true,
         .fallible(_) => true,

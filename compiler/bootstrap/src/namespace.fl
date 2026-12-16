@@ -319,6 +319,7 @@ impl TypeNode {
 }
 
 pub struct TypeUse {
+    delayed: bool,
     nodes: Vec<TypeNode>,
 }
 
@@ -326,7 +327,7 @@ impl TypeUse {
     fn simple(name: str, pos: usize) -> Self {
         let nodes = Vec<TypeNode>.new();
         nodes.push(TypeNode { labels: Vec<?usize>.new(), pos: pos, path: String.from_str(name), arity: 0usize, prefix: Prefix.plain });
-        TypeUse { nodes: nodes }
+        TypeUse { delayed: false, nodes: nodes }
     }
 
     fn interface(*self, scope: *Namespace, files: Slice<Source>, owner: usize) -> usize {
@@ -355,7 +356,7 @@ impl TypeUse {
     }
 
     fn parse(s: Input, p: *usize, .callee: bool = false) -> Self {
-        let ty = TypeUse { nodes: Vec<TypeNode>.new() }
+        let ty = TypeUse { delayed: not callee and take(s, p, "defer"), nodes: Vec<TypeNode>.new() }
         p.* = ty.expression(s, p.*, 0usize, .callee = callee);
         ty
     }
@@ -513,7 +514,7 @@ impl TypeUse {
         if address {
             nodes.push(TypeNode { labels: Vec<?usize>.new(), pos: pos, arity: 1usize, prefix: .pointer, path: String.new() });
         }
-        TypeUse { nodes: nodes }
+        TypeUse { delayed: false, nodes: nodes }
     }
 
     fn resolve(*self, scope: *Namespace, files: Slice<Source>, owner: usize, .subject: ?usize = null) -> ValueType {
@@ -532,7 +533,19 @@ impl TypeUse {
         depth: usize,
         subject: ?usize,
     ) -> Argument {
-        let values = TypeUse.evaluate_nodes(self.nodes.as_slice(), scope, files, owner, parent, args, depth, TypeUse.self_type(subject));
+        let values =
+            TypeUse
+                .evaluate_nodes(
+                    self.nodes.as_slice(),
+                    scope,
+                    files,
+                    owner,
+                    parent,
+                    args,
+                    depth,
+                    TypeUse.self_type(subject),
+                    .delayed = self.delayed.*,
+                );
         values[0usize].*
     }
 
@@ -566,6 +579,7 @@ impl TypeUse {
         args: Slice<Argument>,
         depth: usize,
         subject: ?ValueType,
+        .delayed: bool = false,
     ) -> Vec<Argument> {
         let stack = Vec<Argument>.new();
         let s = files[owner].input();
@@ -680,7 +694,7 @@ impl TypeUse {
                 .invocation(index, count) => {
                     let items = stack.as_slice();
                     let actual? = items.slice(base, stack.len()) else { std.process.abort(); }
-                    staging.call(scope, files, owner, node.pos.*, index, count, node.labels.as_slice(), actual)
+                    staging.call(scope, files, owner, node.pos.*, index, count, node.labels.as_slice(), actual, .delayed = delayed)
                 },
                 .declaration(head, order) => {
                     let items = stack.as_slice();
@@ -1104,6 +1118,7 @@ pub struct Constant {
 derive Clone, Copy for Constant;
 
 pub struct Namespace {
+    delayed: Vec<staging.Deferred>,
     metadata: staging.Metadata,
     symbols: Vec<Tuple<usize, usize>>,
     operations: Vec<Operation>,
@@ -1146,6 +1161,7 @@ impl Namespace {
 
     fn new() -> Self =
         Namespace {
+            delayed: Vec<staging.Deferred>.new(),
             metadata: staging.Metadata.new(),
             symbols: Vec<Tuple<usize, usize>>.new(),
             operations: Vec<Operation>.new(),
@@ -2009,6 +2025,7 @@ impl Namespace {
     fn open_type(*self, ty: ValueType) -> bool {
         ty match {
             .contextual(_) => true,
+            .deferred(_) => true,
             .associated(_, _, _) => true,
             .variable(_, _) => true,
             .nominal(id) => self.open_definition(id),
@@ -2176,6 +2193,7 @@ impl Namespace {
                 let inner? = self.substitute(files, self.definitions[id].args[0usize].*, bindings) else { return null; }
                 self.contextual(context, inner)
             },
+            .deferred(id) => self.delayed[id].resolve(self, files, bindings),
             .associated(_, slot, member) => {
                 let .type_value(receiver)? = bindings[slot].* else { return null; }
                 self.items.project(self, files, receiver, member)
@@ -2578,6 +2596,7 @@ impl Namespace {
         return closed while not self.open_type(ty);
         let id = ty match {
             .contextual(_) => return 0usize,
+            .deferred(_) => return 0usize,
             .associated(_, _, _) => return 0usize,
             .variable(_, _) => return 0usize,
             .nominal(i) => i,

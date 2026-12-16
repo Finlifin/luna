@@ -463,7 +463,16 @@ impl Eval {
         Constant { parent: def.parent.*, owner: owner, name: def.name.*, ty: ty, bits: index.as(u64) }
     }
 
-    fn invoke(self, records: *Store, id: usize, inputs: Slice<Actual>, open: bool, depth: usize, .applied: ?Slice<Argument> = null) -> Value {
+    fn invoke(
+        self,
+        records: *Store,
+        id: usize,
+        inputs: Slice<Actual>,
+        open: bool,
+        depth: usize,
+        .applied: ?Slice<Argument> = null,
+        .signature_only: bool = false,
+    ) -> Value {
         let def = self.definitions[id];
         let owner = def.owner.*;
         let s = self.files[owner].input();
@@ -578,6 +587,15 @@ impl Eval {
                 arg
             }
             locals.push(Local { pos: param.name, value: self.convert(s, param.name, value, kind, optional) });
+        }
+        if signature_only {
+            let pos? = def.result.* else { s.reject(def.name.*, "expected type result"); }
+            let (kind, optional) = self.domain(owner, pos);
+            if kind != Kind.type_value or optional {
+                s.reject(pos, "expected type result");
+            }
+            self.active[id].* = false;
+            return Value.new(kind, owner, pos);
         }
         var p = def.body.*;
         while take(s, p.ref, "let") {
@@ -1060,7 +1078,105 @@ impl Table {
 
 -- Parentheses invoke a comptime body. Angle brackets retain the
 -- declaration identity of a normal form or nominal application.
-pub fn call(
+-- A suspended call keeps declaration and binder identities. No sample
+-- value is evaluated to choose a result while a required input is open.
+pub struct Deferred {
+    owner: usize,
+    pos: usize,
+    index: usize,
+    clauses: Vec<Argument>,
+    labels: Vec<?usize>,
+    values: Vec<Argument>,
+}
+
+impl Deferred {
+    fn intern(
+        scope: *Namespace,
+        files: Slice<Source>,
+        owner: usize,
+        pos: usize,
+        index: usize,
+        clauses: Slice<Argument>,
+        labels: Slice<?usize>,
+        values: Slice<Argument>,
+    ) -> ValueType {
+        let s = files[owner].input();
+        for i in 0usize..scope.delayed.len() {
+            let item = scope.delayed[i];
+            continue while item.index.* != index or item.values.len() != values.len() or item.clauses.len() != clauses.len();
+            var same = true;
+            for j in 0usize..clauses.len() {
+                if item.clauses[j].* != clauses[j].* {
+                    same = false;
+                    break;
+                }
+            }
+            for j in 0usize..values.len() {
+                if item.values[j].* != values[j].* or labels[j].*.is_some() != item.labels[j].*.is_some() {
+                    same = false;
+                    break;
+                }
+                let at? = labels[j].* else { continue; }
+                var a = at;
+                var b = item.labels[j].*.unwrap();
+                if identifier(s, a.ref) != identifier(files[item.owner.*].input(), b.ref) {
+                    same = false;
+                    break;
+                }
+            }
+            return .deferred(i) while same;
+        }
+        let item = Deferred {
+            owner: owner,
+            pos: pos,
+            index: index,
+            clauses: Vec<Argument>.new(),
+            labels: Vec<?usize>.new(),
+            values: Vec<Argument>.new(),
+        }
+        for i in 0usize..clauses.len() {
+            item.clauses.push(clauses[i].*);
+        }
+        for i in 0usize..values.len() {
+            item.labels.push(labels[i].*);
+            item.values.push(values[i].*);
+        }
+        let id = scope.delayed.len();
+        scope.delayed.push(item);
+        .deferred(id)
+    }
+
+    fn resolve(*self, scope: *Namespace, files: Slice<Source>, bindings: Slice<?Argument>) -> ?ValueType {
+        let values = Vec<Argument>.new();
+        for j in 0usize..self.values.len() {
+            let argument = self.values[j].*;
+            argument match {
+                .variable(_, slot, _) => {
+                    let value? = bindings[slot].* else { return null; }
+                    values.push(value);
+                },
+                _ => values.push(argument),
+            }
+        }
+        let owner = self.owner.*;
+        let pos = self.pos.*;
+        let result =
+            apply(
+                scope,
+                files,
+                self.owner.*,
+                self.pos.*,
+                self.index.*,
+                self.clauses.as_slice(),
+                self.labels.as_slice(),
+                values.as_slice(),
+                .delayed = true,
+            );
+        result.as_type(files[owner].input(), pos)
+    }
+}
+
+fn call(
     scope: *Namespace,
     files: Slice<Source>,
     owner: usize,
@@ -1069,6 +1185,7 @@ pub fn call(
     count: usize,
     labels: Slice<?usize>,
     values: Slice<Argument>,
+    .delayed: bool = false,
 ) -> Argument {
     let s = files[owner].input();
     if not scope.staged[index].callable.* {
@@ -1096,10 +1213,20 @@ pub fn call(
             }
         },
     }
-    apply(scope, files, owner, pos, index, clauses.as_slice(), labels.slice(count, labels.len()).unwrap(), values.slice(count, values.len()).unwrap())
+    apply(
+        scope,
+        files,
+        owner,
+        pos,
+        index,
+        clauses.as_slice(),
+        labels.slice(count, labels.len()).unwrap(),
+        values.slice(count, values.len()).unwrap(),
+        .delayed = delayed,
+    )
 }
 
-pub fn apply(
+fn apply(
     scope: *Namespace,
     files: Slice<Source>,
     owner: usize,
@@ -1108,8 +1235,10 @@ pub fn apply(
     clauses: Slice<Argument>,
     labels: Slice<?usize>,
     values: Slice<Argument>,
+    .delayed: bool = false,
 ) -> Argument {
     let s = files[owner].input();
+    var pending = false;
     let args = Vec<Actual>.new();
     for i in 0usize..values.len() {
         let label: ?String = labels[i].* match {
@@ -1120,6 +1249,18 @@ pub fn apply(
             null => null,
         }
         let value = values[i].* match {
+            .variable(_, _, ty) => {
+                if not delayed {
+                    s.reject(pos, "unavailable comptime input");
+                }
+                pending = true;
+                let kind = ty match {
+                    .boolean => Kind.boolean,
+                    .integer(k) => Kind.integer(k),
+                    _ => s.reject(pos, "unsupported deferred input"),
+                }
+                Value.new(kind, owner, pos)
+            },
             .symbol(file, start) => Value.new(.symbol, file, start),
             .type_value(t) => Value.type_input(owner, pos, t),
             .boolean(b) => Value.new(.boolean, owner, pos, .bits = b.as(u64)),
@@ -1130,7 +1271,10 @@ pub fn apply(
     }
     let eval = Eval { files: files, scope: scope, definitions: scope.staged.as_slice(), active: scope.evaluating.as_slice() }
     let store = Store { objects: Vec<Vec<Property>>.new(), initializers: Vec<Vec<u64>>.new() }
-    let result = eval.invoke(store.ref, index, args.as_slice(), false, 0usize, .applied = clauses);
+    let result = eval.invoke(store.ref, index, args.as_slice(), false, 0usize, .applied = clauses, .signature_only = pending);
+    if pending {
+        return .type_value(Deferred.intern(scope, files, owner, pos, index, clauses, labels, values));
+    }
     if result.optional {
         s.reject(pos, "unexpected optional comptime result");
     }
