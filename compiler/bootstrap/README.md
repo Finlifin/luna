@@ -22,6 +22,12 @@ Use a Rust Luna build from this branch at bca00be6 or later for
 global constant storage, quote forwarding and trait view verification.
 
 Parenthesized calls in type expressions use the comptime evaluator.
+A free function can bind type clauses separately from its ordinary
+parameters. Explicit, named and defaulted type inputs use the existing
+clause binder. The evaluator checks each generic body with rigid inputs,
+then substitutes the supplied types at the call. Value clauses in these
+comptime functions remain open.
+
 A function can forward a Type parameter, construct a nominal type from
 it or return an integer or boolean argument. Integer literals are
 checked against the parameter domain. Angle brackets retain the

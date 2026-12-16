@@ -171,7 +171,7 @@ impl Argument {
 pub enum Prefix {
     contextual,
     associated(usize),
-    invocation,
+    invocation(usize),
     captured(Argument),
     function(bool, bool),
     negative,
@@ -188,7 +188,7 @@ derive Clone, Copy, Eq for Prefix;
 enum TypeHead {
     contextual(usize),
     associated(?usize, usize),
-    invocation(usize),
+    invocation(usize, usize),
     function(bool, bool),
     literal(Argument),
     fallible,
@@ -233,11 +233,14 @@ impl TypeNode {
             }
             s.reject(self.pos.*, "unknown closure environment");
         }
-        if self.prefix.* == Prefix.invocation {
-            let .staged(index) = scope.target(files, owner, path, self.pos.*) else {
-                files[owner].input().reject(self.pos.*, "expected comptime function");
-            }
-            return .invocation(index);
+        self.prefix.* match {
+            .invocation(count) => {
+                let .staged(index) = scope.target(files, owner, path, self.pos.*) else {
+                    files[owner].input().reject(self.pos.*, "expected comptime function");
+                }
+                return .invocation(index, count);
+            },
+            _ => {},
         }
         parent match {
             id? => {
@@ -325,13 +328,13 @@ impl TypeUse {
         }
     }
 
-    fn parse(s: Input, p: *usize) -> Self {
+    fn parse(s: Input, p: *usize, .callee: bool = false) -> Self {
         let ty = TypeUse { nodes: Vec<TypeNode>.new() }
-        p.* = ty.expression(s, p.*, 0usize);
+        p.* = ty.expression(s, p.*, 0usize, .callee = callee);
         ty
     }
 
-    fn expression(*self, s: Input, offset: usize, depth: usize) -> usize {
+    fn expression(*self, s: Input, offset: usize, depth: usize, .callee: bool = false) -> usize {
         if depth > 128usize {
             s.reject(offset, "type nesting limit");
         }
@@ -437,10 +440,20 @@ impl TypeUse {
             path.push_str(identifier(s, p.ref));
         }
         let labels = Vec<?usize>.new();
-        let invoke = take(s, p.ref, "(");
-        if invoke or take(s, p.ref, "<") {
-            let close = if invoke { ")" } else { ">" }
-            while not (invoke and take(s, p.ref, close)) {
+
+        -- Keep the angle application distinct from the ordinary call.
+        -- Each group starts its own positional and named binding sequence.
+        var prefix = Prefix.plain;
+        for group in 0usize..2usize {
+            break while callee and group == 1usize;
+            if not take(s, p.ref, if group == 0usize { "<" } else { "(" }) {
+                continue;
+            }
+            let close = if group == 0usize { ">" } else { ")" }
+            if group == 1usize {
+                prefix = .invocation(labels.len());
+            }
+            while not (group == 1usize and take(s, p.ref, close)) {
                 var label: ?usize = null;
                 if take(s, p.ref, ".") {
                     label = p;
@@ -454,7 +467,6 @@ impl TypeUse {
             }
         }
         let arity = labels.len();
-        let prefix = if invoke { Prefix.invocation } else { Prefix.plain }
         self.nodes.push(TypeNode { pos: pos, path: path, arity: arity, labels: labels, prefix: prefix });
         p
     }
@@ -598,10 +610,10 @@ impl TypeUse {
                     }
                     args[j].*
                 },
-                .invocation(index) => {
+                .invocation(index, count) => {
                     let items = stack.as_slice();
                     let actual? = items.slice(base, stack.len()) else { std.process.abort(); }
-                    staging.call(scope, files, owner, node.pos.*, index, node.labels.as_slice(), actual)
+                    staging.call(scope, files, owner, node.pos.*, index, count, node.labels.as_slice(), actual)
                 },
                 .declaration(head, order) => {
                     let items = stack.as_slice();

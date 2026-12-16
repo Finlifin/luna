@@ -20,6 +20,10 @@ def dependency(body, version="^1.0.0"):
     }
 
 
+def staged_clause(decl, application):
+    return decl + f" fn read(x: {application}) -> i32 {{ x }} fn main() -> i32 {{ read(42) }}"
+
+
 def affine(body):
     return (
         "enum Tag { a, b } "
@@ -450,6 +454,19 @@ CASES = {
     "enum_spec_return": (ENUM_RETURN, 42),
     "enum_spec_right": (ENUM_RETURN.replace("Choice.left", "Choice.right"), 42),
     "context_empty_literal": (CONTEXT_CALL.replace("%c fn", "%{} fn").replace("where c: Type.vars.Closure", ""), 42),
+    "staged_clause": (staged_clause("pure comptime fn Choose() -> Type where V: Type { V }", "Choose<i32>()"), 42),
+    "staged_clause_named": (staged_clause("pure comptime fn Choose() -> Type where V: Type { V }", "Choose<.V = i32>()"), 42),
+    "staged_clause_two": (staged_clause("pure comptime fn Choose(t: Type) -> Type where V: Type { V }", "Choose<i32>(bool)"), 42),
+    "staged_clause_default": (staged_clause("pure comptime fn Choose() -> Type where .V: Type = i32 { V }", "Choose()"), 42),
+    "staged_clause_missing": (staged_clause("pure comptime fn Choose() -> Type where V: Type { V }", "Choose()"), None),
+    "staged_clause_bad": (staged_clause("pure comptime fn Choose() -> Type where V: Type { V }", "Choose<2>()"), None),
+    "staged_clause_override": (staged_clause("pure comptime fn Choose() -> Type where .V: Type = bool { V }", "Choose<.V = i32>()"), 42),
+    "staged_clause_nested": (staged_clause("pure comptime fn Choose() -> Type where V: Type { V } pure comptime fn Outer(t: Type) -> Type { Choose<t>() }", "Outer(i32)"), 42),
+    "staged_clause_bound": (staged_clause("trait Flag {} struct A {} pure comptime fn Choose() -> Type where V :- Flag { i32 }", "Choose<A>()"), None),
+    "staged_clause_arity": (staged_clause("pure comptime fn Choose(t: Type) -> Type where V: Type { V }", "Choose<i32>()"), None),
+    "staged_clause_wrong_name": (staged_clause("pure comptime fn Choose() -> Type where V: Type { V }", "Choose<.Missing = i32>()"), None),
+    "staged_clause_domain": (staged_clause("pure comptime fn Choose(t: Type) -> Type where V: Type { V }", "Choose<i32>(1)"), None),
+    "staged_clause_reorder": (staged_clause("pure comptime fn Choose() -> Type where K, V { V }", "Choose<.V = i32, .K = bool>()"), 42),
     "direct_effect": (DIRECT_EFFECT, 42),
     "direct_effect_return": (RETURN_EFFECT, 42),
     "direct_effect_return_forward": (RETURN_EFFECT.replace("fn main", "fn relay(x: i32) -> #ask i32 { produce(x)# + 1 } fn main").replace("produce(21)", "relay(21)"), 42),

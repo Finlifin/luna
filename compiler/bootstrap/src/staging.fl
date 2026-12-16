@@ -98,6 +98,7 @@ struct Formal {
 derive Clone, Copy for Formal;
 
 pub struct Definition {
+    clause: ?usize,
     parent: ?usize,
     name: usize,
     owner: usize,
@@ -226,6 +227,21 @@ impl Table {
         } else if take(s, p, ":") {
             result = annotation(s, p);
         }
+        var clause: ?usize = null;
+        if callable and take(s, p, "where") {
+            let (header, after) = scope.clauses(s, p.*, owner, .function = true, .defaults = true);
+            clause = header;
+            p.* = after;
+            for i in 0usize..scope.generic_count(header) {
+                let item = scope.headers[header].params[i];
+                for j in 0usize..params.len() {
+                    var at = params[j].name.*;
+                    if identifier(s, at.ref) == item.name.as_str() {
+                        s.reject(item.pos.*, "duplicate comptime parameter");
+                    }
+                }
+            }
+        }
         var body = p.*;
         var end = body;
         if callable and take(s, p, "{") {
@@ -243,7 +259,19 @@ impl Table {
         }
         scope
             .staged
-            .push(Definition { parent: parent, name: start, owner: owner, callable: callable, params: params, result: result, body: body, end: end });
+            .push(
+                Definition {
+                    clause: clause,
+                    parent: parent,
+                    name: start,
+                    owner: owner,
+                    callable: callable,
+                    params: params,
+                    result: result,
+                    body: body,
+                    end: end,
+                },
+            );
         cursor
     }
 }
@@ -339,7 +367,7 @@ impl Eval {
         Constant { parent: def.parent.*, owner: owner, name: def.name.*, ty: ty, bits: index.as(u64) }
     }
 
-    fn invoke(self, records: *Store, id: usize, inputs: Slice<Actual>, open: bool, depth: usize) -> Value {
+    fn invoke(self, records: *Store, id: usize, inputs: Slice<Actual>, open: bool, depth: usize, .applied: ?Slice<Argument> = null) -> Value {
         let def = self.definitions[id];
         let owner = def.owner.*;
         let s = self.files[owner].input();
@@ -348,6 +376,37 @@ impl Eval {
         }
         self.active[id].* = true;
         let locals = Vec<Local>.new();
+        def.clause.* match {
+            header? => {
+                let args = Vec<Argument>.new();
+                if open {
+                    let vars = self.scope.variables(header);
+                    for j in 0usize..vars.len() {
+                        args.push(vars[j].*);
+                    }
+                } else {
+                    for j in 0usize..self.scope.generic_count(header) {
+                        let input = applied match {
+                            values? => values[j].*,
+                            null => {
+                                let value? = self.scope.default_input(self.files, header, j, args.as_slice()) else {
+                                    s.reject(def.name.*, "missing comptime clause input");
+                                }
+                                value
+                            },
+                        }
+                        args.push(input);
+                    }
+                    self.scope.check_bounds(self.files, s, def.name.*, header, args.as_slice());
+                }
+                for j in 0usize..args.len() {
+                    let pos = self.scope.headers[header].params[j].pos.*;
+                    let ty = args[j].*.as_type(s, pos);
+                    locals.push(Local { pos: pos, value: Value.type_input(owner, pos, ty) });
+                }
+            },
+            null => {},
+        }
         let slots = Vec<?Value>.new();
         for j in 0usize..def.params.len() {
             slots.push(null);
@@ -759,6 +818,7 @@ pub fn call(
     owner: usize,
     pos: usize,
     index: usize,
+    count: usize,
     labels: Slice<?usize>,
     values: Slice<Argument>,
 ) -> Argument {
@@ -766,8 +826,30 @@ pub fn call(
     if not scope.staged[index].callable.* {
         s.reject(pos, "constant is not callable");
     }
+    let clauses = Vec<Argument>.new();
+    scope.staged[index].clause.* match {
+        header? => {
+            let names? = labels.slice(0usize, count) else { std.process.abort(); }
+            let order = scope.headers[header].order(s, pos, names);
+            for i in 0usize..order.len() {
+                let value = order[i].* match {
+                    j? => values[j].*,
+                    null => {
+                        let arg? = scope.default_input(files, header, i, clauses.as_slice()) else { s.reject(pos, "missing comptime clause input"); }
+                        arg
+                    },
+                }
+                clauses.push(value);
+            }
+        },
+        null => {
+            if count != 0usize {
+                s.reject(pos, "unexpected comptime clause input");
+            }
+        },
+    }
     let args = Vec<Actual>.new();
-    for i in 0usize..values.len() {
+    for i in count..values.len() {
         let label: ?String = labels[i].* match {
             at? => {
                 var p = at;
@@ -785,7 +867,7 @@ pub fn call(
     }
     let eval = Eval { files: files, scope: scope, definitions: scope.staged.as_slice(), active: scope.evaluating.as_slice() }
     let store = Store { objects: Vec<Vec<Property>>.new(), initializers: Vec<Vec<u64>>.new() }
-    let result = eval.invoke(store.ref, index, args.as_slice(), false, 0usize);
+    let result = eval.invoke(store.ref, index, args.as_slice(), false, 0usize, .applied = clauses.as_slice());
     if result.optional {
         s.reject(pos, "unexpected optional comptime result");
     }

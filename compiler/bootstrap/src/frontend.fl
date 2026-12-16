@@ -1420,8 +1420,8 @@ impl Resolver {
         self.loans.push(Loan { value: value, pos: self.p.*, owner: owner, end: self.body.ops.len() });
     }
 
-    fn local_type(*self, s: Input) -> TypeUse {
-        let ty = TypeUse.parse(s, self.p);
+    fn local_type(*self, s: Input, .callee: bool = false) -> TypeUse {
+        let ty = TypeUse.parse(s, self.p, .callee = callee);
         for i in 0usize..ty.nodes.len() {
             let node = ty.nodes[i];
             continue while node.prefix.* != Prefix.plain or node.arity.* != 0usize;
@@ -2718,7 +2718,7 @@ impl Resolver {
                                 }
                             } else if take(s, self.p, "<") {
                                 self.p.* = start;
-                                let ty = self.local_type(s);
+                                let ty = self.local_type(s, .callee = true);
                                 self.scope.*.function_path(self.files.*, self.owner.*, path.as_str(), start) match {
                                     callee? => {
                                         let header? = decls[callee].clause.* else { s.reject(start, "unexpected function clause arguments"); }

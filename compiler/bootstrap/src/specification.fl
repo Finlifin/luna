@@ -108,7 +108,7 @@ impl Application {
         var peek = p.*;
         let callee = if take(s, peek.ref, "<") {
             p.* = start;
-            TypeUse.parse(s, p)
+            TypeUse.parse(s, p, .callee = true)
         } else {
             TypeUse.simple(name, start)
         }
