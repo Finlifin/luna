@@ -708,3 +708,46 @@ fn main() -> i32 {
         );
     }
 }
+
+#[test]
+fn issue_0215_nested_and_compound_places() {
+    let src = r#"
+struct Toggle { mask: BitVec<4> }
+
+impl Add<.Rhs = Toggle> for BitVec<4> {
+    assoc Output: Type = BitVec<4>;
+    fn add(self, rhs: Toggle) -> BitVec<4> {
+        (self or rhs.mask) and (not (self and rhs.mask))
+    }
+}
+
+fn mark(calls: *u32) -> usize {
+    calls.* = calls.* + 1u32;
+    4usize
+}
+
+fn change(p: *BitVec<16>) -> Toggle {
+    p.* = 0x1234u16'bitvec;
+    Toggle { mask: 0xFu8'bitvec[0..4] }
+}
+
+fn main() -> i32 {
+    var bits = 0xABCDu16'bitvec;
+    var calls = 0u32;
+    bits[4..12][2..6] = 0u8'bitvec[0..4];
+    if bits.as(u16) != 0xA80Du16 { return 1i32; }
+    let p = bits.ref;
+    p.*[4..12][mark(calls.ref)..8] += change(p);
+    if calls != 1u32 { return 2i32; }
+    if bits.as(u16) != 0x1734u16 { return 3i32; }
+    0i32
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(
+            build_and_run_exit_code("compound_places", src, opt, BitVecOptConfig::default()),
+            0,
+            "{opt:?}"
+        );
+    }
+}

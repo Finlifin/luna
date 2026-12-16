@@ -6500,3 +6500,57 @@ fn main() -> i32 { if OK { 0i32 } else { 1i32 } }
         &["expected 2 bits"],
     );
 }
+
+#[test]
+fn issue_0215_nested_compound_diagnostics() {
+    with_reject_batch("compound bit assignment", || {
+        assert_rejects_semantic(
+            "relative_bound",
+            "fn patch(p: *BitVec<16>) { p.*[4..8][4] = 1u8'bitvec[0..1]; }\nfn main() -> i32 { 0i32 }",
+            &["E2238"],
+        );
+        assert_rejects_semantic(
+            "missing_bit_add",
+            "fn patch(p: *BitVec<16>) { p.*[4..8] += 1u8'bitvec[0..4]; }\nfn main() -> i32 { 0i32 }",
+            &["E2269"],
+        );
+        assert_rejects_semantic(
+            "wrong_bit_output",
+            r#"
+struct Change { value: u8 }
+impl Add<.Rhs = Change> for BitVec<4> {
+    assoc Output: Type = u8;
+    fn add(self, rhs: Change) -> u8 { rhs.value }
+}
+fn patch(p: *BitVec<16>) { p.*[4..8] += Change { value: 1u8 }; }
+fn main() -> i32 { 0i32 }
+"#,
+            &["E2202"],
+        );
+    });
+}
+
+#[test]
+fn issue_0215_nested_comptime_protocol() {
+    build_and_run_ok(
+        "ct_nested_add",
+        r#"
+enum Edit { flip, keep }
+
+comptime impl ComptimeAdd<.Rhs = Edit> for BitVec<2> {
+    assoc Output: Type = BitVec<2>;
+    pure comptime fn add(self, rhs: Edit) -> BitVec<2> {
+        rhs match { .flip => not self, .keep => self }
+    }
+}
+
+comptime fn patch(lo: usize, hi: usize) -> bool {
+    var bits: BitVec<8> = 0xA5;
+    bits[2..6][lo..hi] += if lo == 1usize { .flip } else { .keep };
+    bits == 0xBD
+}
+const OK: bool = patch(1usize, 3usize);
+fn main() -> i32 { if OK { 0i32 } else { 1i32 } }
+"#,
+    );
+}
