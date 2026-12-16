@@ -1,0 +1,77 @@
+use std.prelude.*;
+use silver_gui.{AlignItems, UiChildren, UiNode, hbox, vbox, label, theme_ctx}
+use silver_gui.style.linear_rgb;
+use widgets.{Palette, px}
+
+pub struct Viewport {
+    first: usize,
+    rows: usize,
+    count: usize,
+}
+
+impl Viewport {
+    pub fn new(count: usize, rows: usize) -> Self {
+        Viewport { first: 0usize, rows: rows.max(1usize), count: count }
+    }
+    pub fn start(*self) -> usize = self.first.*;
+    pub fn end(*self) -> usize = self.first.*.saturating_add(self.rows.*).min(self.count.*);
+    pub fn scroll(*self, delta: i32) {
+        let pos = if delta < 0i32 {
+            self.first.*.saturating_sub((0i64 - delta.as(i64)).as(usize))
+        } else { self.first.*.saturating_add(delta.as(usize)) }
+        self.first.* = pos.min(self.count.*.saturating_sub(self.rows.*));
+    }
+    pub fn reveal(*self, index: usize) {
+        let row = index.min(self.count.*.saturating_sub(1usize));
+        if row < self.first.* { self.first.* = row; }
+        else if row >= self.end() { self.first.* = row.saturating_sub(self.rows.* - 1usize); }
+    }
+    pub fn items(*self, build: %c fn(usize) -> #[theme_ctx] UiNode) -> #[theme_ctx] UiChildren
+    where c: Type.vars.Closure,
+    {
+        let start = self.first.*;
+        let end = self.end();
+        var children = UiChildren.with_capacity(end - start);
+        for i in start..end { children.push(build(i)#); }
+        children
+    }
+}
+
+pub struct Bars {
+    pub width: f32,
+    pub height: f32,
+    pub gap: f32 = 6.0f32,
+}
+
+impl Bars {
+    pub fn plot(self, p: Palette, values: Slice<f32>, selected: ?usize,
+        .first_tag: ?u32 = null) -> UiNode {
+        let n = values.len();
+        let width = self.width.max(0.0f32);
+        let height = self.height.max(0.0f32);
+        let gap = self.gap.max(0.0f32).min(width / n.max(1usize).as(f32));
+        let w = (width + gap) / n.max(1usize).as(f32) - gap;
+        var peak = 0.0f32;
+        for i in 0usize..n { peak = peak.max(values[i].*); }
+        var bars = UiChildren.with_capacity(n);
+        for i in 0usize..n {
+            let h = if peak > 0.0f32 { height * (values[i].*.max(0.0f32) / peak) } else { 0.0f32 }
+            let ink = if selected.contains(i) { p.accent } else { p.tint }
+            let id: ?u32 = first_tag match { base? => base + i.as(u32), null => null, }
+            bars.push(vbox { width: px(w), height: px(height), tag: id, justify_content: silver_gui.JustifyContent.end,
+                vbox { width: px(w), height: px(h), radius: w.min(h).min(12.0f32) * 0.5f32, bg: linear_rgb(ink) } });
+        }
+        hbox { width: px(width), height: px(height), gap: gap, bars }
+    }
+}
+
+test bounded_viewport {
+    var page = Viewport.new(1000000usize, 8usize);
+    page.reveal(999999usize);
+    assert(page.start() == 999992usize and page.end() == 1000000usize);
+    page.scroll(-1000000i32);
+    assert(page.start() == 0usize and page.end() == 8usize);
+    var empty = Viewport.new(0usize, 0usize);
+    empty.reveal(123usize);
+    assert(empty.end() == 0usize);
+}

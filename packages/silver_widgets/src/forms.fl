@@ -1,0 +1,170 @@
+use std.prelude.*;
+use silver_gui.{UiNode, label, theme_ctx}
+use silver_gui.style.linear_rgb;
+use widgets.{Palette, px}
+
+pub enum FieldKind { text, search, password, digits }
+pub enum Edit { insert(char), backspace, delete, home, end, left, right, select_all, undo, redo }
+derive Clone, Copy, Eq for FieldKind;
+derive Clone, Copy for Edit;
+
+struct Snapshot {
+    text: String,
+    cursor: usize,
+    anchor: usize,
+}
+
+pub struct EditBuffer {
+    now: Snapshot,
+    past: Vec<Snapshot>,
+    future: Vec<Snapshot>,
+    kind: FieldKind,
+    limit: usize,
+}
+
+impl EditBuffer {
+    pub fn new(kind: FieldKind, .limit: usize = 256usize) -> Self {
+        EditBuffer {
+            now: Snapshot { text: String.new(), cursor: 0usize, anchor: 0usize },
+            past: Vec<Snapshot>.new(), future: Vec<Snapshot>.new(), kind: kind, limit: limit,
+        }
+    }
+
+    pub fn text(*self) -> &self str = self.now.text.as_str();
+
+    pub fn selected(*self) -> String {
+        let lo = self.now.anchor.*.min(self.now.cursor.*);
+        let hi = self.now.anchor.*.max(self.now.cursor.*);
+        String.from_str(self.text().slice(lo.as(u64), hi.as(u64)).unwrap())
+    }
+
+    fn previous(*self, i: usize) -> usize {
+        var pos = i.saturating_sub(1usize);
+        while pos > 0usize and not self.now.text.is_char_boundary(pos) { pos -= 1usize; }
+        pos
+    }
+
+    fn next(*self, i: usize) -> usize {
+        let n = self.now.text.len();
+        var pos = (i + 1usize).min(n);
+        while pos < n and not self.now.text.is_char_boundary(pos) { pos += 1usize; }
+        pos
+    }
+
+    fn change(*self, lo: usize, hi: usize, replacement: str) -> bool {
+        let n = self.now.text.len();
+        let mut_text = self.text();
+        var joined = String.from_str(mut_text.slice(0u64, lo.as(u64)).unwrap());
+        joined.push_str(replacement);
+        let cursor = joined.len();
+        joined.push_str(mut_text.slice(hi.as(u64), n.as(u64)).unwrap());
+        return false while joined.len() > self.limit.* or joined.equals_str(mut_text);
+        if self.past.len() >= 64usize { let _ = self.past.remove(0usize); }
+        self.past.push(self.snapshot());
+        self.future.clear();
+        self.now.* = Snapshot { text: joined, cursor: cursor, anchor: cursor }
+        true
+    }
+
+    fn snapshot(*self) -> Snapshot {
+        Snapshot { text: String.from_str(self.text()), cursor: self.now.cursor.*, anchor: self.now.anchor.* }
+    }
+
+    pub fn paste(*self, text: str) -> bool
+    where outcomes modify(self) and read(text) and read(.heap) and write(.heap) and kill(.heap) and system()
+        and kill(self.past.buffer()) and kill(self.future.buffer()) and kill(self.now.text.buffer()),
+    {
+        for ch in text.chars() {
+            return false while ch < ' ' or (self.kind.* == FieldKind.digits and (ch < '0' or ch > '9'));
+        }
+        self.change(self.now.anchor.*.min(self.now.cursor.*), self.now.anchor.*.max(self.now.cursor.*), text)
+    }
+
+    pub fn apply(*self, edit: Edit, .selecting: bool = false) -> bool
+    where outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and system()
+        and kill(self.past.buffer()) and kill(self.future.buffer()) and kill(self.now.text.buffer()),
+    {
+        let cursor = self.now.cursor.*;
+        let lo = cursor.min(self.now.anchor.*);
+        let hi = cursor.max(self.now.anchor.*);
+        let target = edit match {
+            .insert(ch) => {
+                var s = String.new();
+                s.push_char(ch);
+                return self.paste(s.as_str());
+            },
+            .undo => {
+                let prior? = self.past.pop() else { return false; }
+                self.future.push(self.snapshot());
+                self.now.* = prior;
+                return true;
+            },
+            .redo => {
+                let next? = self.future.pop() else { return false; }
+                self.past.push(self.snapshot());
+                self.now.* = next;
+                return true;
+            },
+            .backspace => return self.change(if lo == hi { self.previous(lo) } else { lo }, hi, ""),
+            .delete => return self.change(lo, if lo == hi { self.next(hi) } else { hi }, ""),
+            .left => if lo != hi and not selecting { lo } else { self.previous(cursor) },
+            .right => if lo != hi and not selecting { hi } else { self.next(cursor) },
+            .home => 0usize,
+            .end => self.now.text.len(),
+            .select_all => {
+                self.now.anchor.* = 0usize;
+                self.now.cursor.* = self.now.text.len();
+                return true;
+            },
+        }
+        self.now.cursor.* = target;
+        if not selecting { self.now.anchor.* = target; }
+        true
+    }
+
+    pub fn display(*self, focused: bool) -> String {
+        var out = String.new();
+        var i = 0usize;
+        let start = self.now.anchor.*.min(self.now.cursor.*);
+        let end = self.now.anchor.*.max(self.now.cursor.*);
+        if self.kind.* == FieldKind.search { out.push_str("⌕   "); }
+        while true {
+            if focused {
+                if start != end and i == start { out.push_str("["); }
+                if start != end and i == end { out.push_str("]"); }
+                if i == self.now.cursor.* { out.push_str("│"); }
+            }
+            if i == self.now.text.len() { break; }
+            let next = self.next(i);
+            if self.kind.* == FieldKind.password { out.push_str("•"); }
+            else { out.push_str(self.text().slice(i.as(u64), next.as(u64)).unwrap()); }
+            i = next;
+        }
+        out
+    }
+
+    pub fn field(*self, p: Palette, placeholder: str, focused: bool, width: f32) -> #[theme_ctx] UiNode {
+        let value = self.display(focused);
+        let empty = self.now.text.len() == 0usize and not focused;
+        let body = if empty { placeholder } else { value.as_str() }
+        let line = std.fmt.format("   {}", body);
+        label { line.as_str(), width: px(width), height: 42px, radius: p.metrics.radius,
+            bg: linear_rgb(p.surface), color: linear_rgb(if empty { p.muted } else { p.ink }),
+            border_color: linear_rgb(if focused { p.accent } else { p.edge }),
+            border_width: if focused { 2.0f32 } else { 1.0f32 }, single_line: true, font_px: p.metrics.font }#
+    }
+}
+
+test unicode_selection_history {
+    var edit = EditBuffer.new(.text);
+    assert(edit.paste("a你b"));
+    assert(edit.apply(.left));
+    assert(edit.apply(.left, .selecting = true));
+    assert(edit.selected().equals_str("你"));
+    assert(edit.apply(.insert('ç')));
+    assert(edit.text() == "açb");
+    assert(edit.apply(.undo) and edit.text() == "a你b");
+    assert(edit.apply(.redo) and edit.text() == "açb");
+    var pin = EditBuffer.new(.digits, .limit = 4usize);
+    assert(pin.paste("1234") and not pin.paste("5") and not pin.paste("x"));
+}

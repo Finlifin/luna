@@ -1,0 +1,313 @@
+use silver_gui.{AlignItems, Appearance, JustifyContent, LogicalInsets, Motion, Pose, UiNode, UiChildren, button, hbox, label, vbox, theme_ctx}
+use silver_gui.style.linear_rgb;
+use silver_layout.Dimension;
+use std.prelude.*;
+
+pub enum Tone { neutral, accent, positive, caution, negative }
+pub enum Mark { off, mixed, on }
+pub enum ActionStyle { primary, secondary, outline, plain, danger, link }
+pub enum SegmentStyle { pill, tabs, compact }
+derive Clone, Copy, Eq for Tone;
+derive Clone, Copy, Eq for Mark;
+derive Clone, Copy, Eq for ActionStyle;
+derive Clone, Copy, Eq for SegmentStyle;
+
+pub struct Metrics {
+    pub height: f32 = 36.0f32,
+    pub radius: f32 = 9.0f32,
+    pub font: u16 = 14u16,
+}
+derive Clone, Copy for Metrics;
+
+-- Contrast pairs travel together when switching schemes.
+pub struct Palette {
+    pub canvas: u32,
+    pub surface: u32,
+    pub subtle: u32,
+    pub edge: u32,
+    pub ink: u32,
+    pub muted: u32,
+    pub accent: u32,
+    pub tint: u32,
+    pub on_accent: u32,
+    pub positive: u32,
+    pub negative: u32,
+    pub caution: u32,
+    pub metrics: Metrics,
+}
+derive Clone, Copy for Palette;
+
+pub pure fn px(n: f32) -> Dimension = Dimension.px(n.max(0.0f32));
+
+impl Palette {
+    pub pure fn light() -> Self {
+        Palette {
+            canvas: 0xF5F6FAu32, surface: 0xFFFFFFu32, subtle: 0xF0F1F6u32, edge: 0xDFE2ECu32,
+            ink: 0x202337u32, muted: 0x666C83u32, accent: 0x6050DBu32, tint: 0xEEEBFFu32,
+            on_accent: 0xFFFFFFu32, positive: 0x087C63u32, negative: 0xC23C54u32, caution: 0x976000u32,
+            metrics: Metrics {},
+        }
+    }
+
+    pub pure fn dark() -> Self {
+        Palette {
+            canvas: 0x13151Eu32, surface: 0x1D202Cu32, subtle: 0x282C3Du32, edge: 0x383C50u32,
+            ink: 0xF4F4FFu32, muted: 0xADB3CCu32, accent: 0xB5A8FFu32, tint: 0x353053u32,
+            on_accent: 0x191633u32, positive: 0x59D8B0u32, negative: 0xFF8596u32, caution: 0xF8BD6Au32,
+            metrics: Metrics {},
+        }
+    }
+
+    pub pure fn color(self, tone: Tone) -> u32 = tone match {
+        .neutral => self.muted, .accent => self.accent, .positive => self.positive,
+        .negative => self.negative, .caution => self.caution,
+    }
+
+    pub fn text(self, value: str, width: f32, height: f32, .size: u16 = 14u16,
+        .ink: ?u32 = null, .align: f32 = 0.0f32) -> #[theme_ctx] UiNode {
+        label { value, width: px(width), height: px(height), single_line: true,
+            font_px: size, color: linear_rgb(ink.unwrap_or(self.ink)), text_align: align }#
+    }
+
+    pub fn heading(self, value: str, width: f32) -> #[theme_ctx] UiNode {
+        self.text(value, width, 38.0f32, .size = 26u16)#
+    }
+
+    pub fn caption(self, value: str, width: f32) -> #[theme_ctx] UiNode {
+        self.text(value, width, 22.0f32, .size = 13u16, .ink = self.muted)#
+    }
+
+    pub fn divider(self, width: f32) -> UiNode {
+        hbox { width: px(width), height: 1px, bg: linear_rgb(self.edge) }
+    }
+
+    pub fn action(self, title: str, style: ActionStyle, width: f32, .tag: ?u32 = null) -> #[theme_ctx] UiNode {
+        let m = self.metrics;
+        let base = Appearance.empty().rounded(m.radius).type_size(m.font);
+        let look = style match {
+            .primary => base.fill(self.accent).ink(self.on_accent),
+            .secondary => base.fill(self.tint).ink(self.accent),
+            .outline => base.fill(self.surface).ink(self.ink).border(self.edge, 1.0f32),
+            .plain => base.fill(self.surface).ink(self.ink),
+            .danger => base.fill(self.negative).ink(self.on_accent),
+            .link => base.fill(self.surface).ink(self.accent),
+        }
+        button { title, tag: tag, width: px(width), height: px(m.height), appearance: look,
+            single_line: true, text_align: 0.5f32, squircle: false, padding: 2.0f32 }#
+    }
+
+    pub fn badge(self, title: str, tone: Tone, width: f32) -> #[theme_ctx] UiNode {
+        let bg = if tone == Tone.accent { self.tint } else { self.subtle }
+        label { title, width: px(width), height: 24px, font_px: 12u16, text_align: 0.5f32,
+            single_line: true, bg: linear_rgb(bg), color: linear_rgb(self.color(tone)), radius: 12.0f32 }#
+    }
+
+    pub fn avatar(self, initials: str, size: f32, .color: ?u32 = null) -> #[theme_ctx] UiNode {
+        label { initials, width: px(size), height: px(size), text_align: 0.5f32, single_line: true,
+            font_px: (size * 0.39f32).as(u16), radius: size * 0.5f32,
+            bg: linear_rgb(color.unwrap_or(self.accent)), color: linear_rgb(self.on_accent) }#
+    }
+
+    pub fn dot(self, tone: Tone, .size: f32 = 8.0f32) -> UiNode {
+        hbox { width: px(size), height: px(size), radius: size * 0.5f32, bg: linear_rgb(self.color(tone)) }
+    }
+
+    pub fn status(self, title: str, tone: Tone, width: f32) -> #[theme_ctx] UiNode {
+        hbox { width: px(width), height: 24px, gap: 8.0f32, align_items: AlignItems.center,
+            self.dot(tone), self.text(title, width - 16.0f32, 24.0f32, .ink = self.color(tone), .size = 13u16)# }
+    }
+
+    pub fn check(self, state: Mark) -> #[theme_ctx] UiNode {
+        let mark = state match { .on => "✓", .mixed => "−", .off => "", }
+        let fill = if state == Mark.off { self.surface } else { self.accent }
+        let edge = if state == Mark.off { self.muted } else { fill }
+        label { mark, width: 20px, height: 20px, radius: 5.0f32, font_px: 15u16,
+            single_line: true, text_align: 0.5f32, bg: linear_rgb(fill), color: linear_rgb(self.on_accent),
+            border_color: linear_rgb(edge), border_width: 1.5f32 }#
+    }
+
+    pub fn checkbox(self, title: str, state: Mark, width: f32) -> #[theme_ctx] UiNode {
+        hbox { width: px(width), height: 32px, gap: 10.0f32, align_items: AlignItems.center,
+            self.check(state)#, self.text(title, width - 30.0f32, 32.0f32)# }
+    }
+
+    pub fn radio(self, title: str, selected: bool, width: f32) -> #[theme_ctx] UiNode {
+        let edge = if selected { self.accent } else { self.muted }
+        let fill = if selected { self.accent } else { self.surface }
+        hbox { width: px(width), height: 32px, gap: 10.0f32, align_items: AlignItems.center,
+            hbox { width: 20px, height: 20px, radius: 10.0f32, border_color: linear_rgb(edge),
+                border_width: 1.8f32, bg: linear_rgb(self.surface), padding: 5.0f32,
+                hbox { width: 10px, height: 10px, radius: 5.0f32, bg: linear_rgb(fill) },
+            },
+            self.text(title, width - 30.0f32, 32.0f32)# }
+    }
+
+    pub fn toggle(self, on: bool) -> UiNode {
+        let track = if on { self.accent } else { self.muted }
+        let side = if on { JustifyContent.end } else { JustifyContent.start }
+        hbox { width: 44px, height: 24px, radius: 12.0f32, padding: 3.0f32,
+            bg: linear_rgb(track), justify_content: side,
+            hbox { width: 18px, height: 18px, radius: 9.0f32, bg: linear_rgb(self.on_accent) },
+        }
+    }
+
+    pub fn switch_row(self, title: str, on: bool, width: f32) -> #[theme_ctx] UiNode {
+        hbox { width: px(width), height: 36px, gap: 12.0f32, align_items: AlignItems.center,
+            self.text(title, width - 56.0f32, 36.0f32)#, self.toggle(on) }
+    }
+
+    pub fn chip(self, title: str, selected: bool, width: f32) -> #[theme_ctx] UiNode {
+        let fill = if selected { self.tint } else { self.surface }
+        let edge = if selected { self.accent } else { self.edge }
+        let ink = if selected { self.accent } else { self.ink }
+        button { title, width: px(width), height: 32px, single_line: true, text_align: 0.5f32,
+            padding: 3.0f32, font_px: 13u16, squircle: false, radius: 16.0f32,
+            border_width: 1.0f32, border_color: linear_rgb(edge), bg: linear_rgb(fill), color: linear_rgb(ink) }#
+    }
+
+    pub fn segment(self, title: str, selected: bool, width: f32, style: SegmentStyle) -> #[theme_ctx] UiNode {
+        if style == SegmentStyle.pill { return self.chip(title, selected, width)#; }
+        let ink = if selected { self.accent } else { self.muted }
+        if style == SegmentStyle.tabs {
+            return vbox { width: px(width), height: 36px,
+                self.text(title, width, 34.0f32, .ink = ink, .align = 0.5f32)#,
+                hbox { width: px(width), height: 2px, bg: linear_rgb(if selected { ink } else { self.edge }) },
+            };
+        }
+        let fill = if selected { self.surface } else { self.subtle }
+        label { title, width: px(width), height: 32px, bg: linear_rgb(fill), color: linear_rgb(ink),
+            single_line: true, text_align: 0.5f32, radius: 7.0f32, font_px: 13u16 }#
+    }
+
+    pub fn rating(self, value: usize, count: usize, first_tag: u32) -> #[theme_ctx] UiNode {
+        var stars = UiChildren.with_capacity(count);
+        for i in 0usize..count {
+            let color = if i < value { self.accent } else { self.edge }
+            stars.push(label { "★", width: 32px, height: 34px, font_px: 24u16,
+                color: linear_rgb(color), single_line: true, text_align: 0.5f32, tag: first_tag + i.as(u32) }#);
+        }
+        hbox { width: px(count.as(f32) * 32.0f32), height: 34px, stars }
+    }
+
+    pub fn notice(self, title: str, detail: str, tone: Tone, width: f32) -> #[theme_ctx] UiNode {
+        hbox { width: px(width), height: 72px, radius: 10.0f32, bg: linear_rgb(self.subtle),
+            padding: 12.0f32, gap: 12.0f32,
+            vbox { width: 4px, height: 48px, radius: 2.0f32, bg: linear_rgb(self.color(tone)) },
+            vbox { width: px(width - 40.0f32), height: 48px,
+                self.text(title, width - 40.0f32, 25.0f32, .ink = self.color(tone))#,
+                self.caption(detail, width - 40.0f32)#,
+            },
+        }
+    }
+
+    pub fn statistic(self, title: str, value: str, delta: str, tone: Tone, width: f32) -> #[theme_ctx] UiNode {
+        vbox { width: px(width), height: 88px, self.caption(title, width)#,
+            self.heading(value, width)#, self.status(delta, tone, width)# }
+    }
+
+    pub fn key_value(self, key: str, value: str, width: f32) -> #[theme_ctx] UiNode {
+        hbox { width: px(width), height: 32px,
+            self.text(key, width * 0.55f32, 32.0f32, .ink = self.muted)#,
+            self.text(value, width * 0.45f32, 32.0f32, .align = 1.0f32)# }
+    }
+
+    pub fn skeleton(self, width: f32, height: f32) -> UiNode {
+        hbox { width: px(width), height: px(height), bg: linear_rgb(self.subtle), radius: 6.0f32 }
+    }
+
+    pub fn accordion(self, title: str, open: bool, width: f32, body: UiNode, tag: u32) -> #[theme_ctx] &body UiNode {
+        let symbol = if open { "−" } else { "+" }
+        vbox { width: px(width),
+            hbox { width: px(width), height: 40px, tag: tag, self.text(title, width - 32.0f32, 40.0f32)#,
+                self.text(symbol, 32.0f32, 40.0f32, .ink = self.accent, .size = 20u16)# },
+            silver_gui.show_if(open, body),
+        }
+    }
+}
+
+pub pure fn press_motion() -> Motion {
+    Motion.new(.hover = Pose.new(.scale = 1.035f32), .press = Pose.new(.scale = 0.94f32))
+}
+
+impl Palette {
+    pub fn segments(self, items: Slice<str>, selected: usize, width: f32, style: SegmentStyle,
+        first_tag: u32) -> #[theme_ctx] UiNode {
+        let count = items.len();
+        let compact = style == SegmentStyle.compact;
+        let gap = if style == SegmentStyle.pill { 6.0f32 } else { 0.0f32 }
+        let pad = if compact { 4.0f32 } else { 0.0f32 }
+        let bg = if compact { self.subtle } else { self.surface }
+        let w = (width - pad * 2.0f32 - gap * count.saturating_sub(1usize).as(f32)) / count.max(1usize).as(f32);
+        var group = UiChildren.with_capacity(count);
+        for i in 0usize..count {
+            group.push(hbox { width: px(w), height: 36px, tag: first_tag + i.as(u32),
+                self.segment(items[i].*, i == selected, w, style)# });
+        }
+        hbox { width: px(width), height: 40px, radius: 10.0f32, bg: linear_rgb(bg),
+            gap: gap, padding: pad, group }
+    }
+
+    pub fn pager(self, page: usize, count: usize, first_tag: u32) -> #[theme_ctx] UiNode {
+        let size = count.min(5usize);
+        let start = page.saturating_sub(2usize).min(count - size);
+        var pages = UiChildren.with_capacity(size);
+        for i in start..start + size {
+            let n = std.fmt.format("{}", i + 1usize);
+            let style = if page == i { ActionStyle.primary } else { ActionStyle.outline }
+            pages.push(self.action(n.as_str(), style, self.metrics.height, .tag = first_tag + i.as(u32))#);
+        }
+        hbox { width: px((self.metrics.height + 6.0f32) * size.as(f32)), height: px(self.metrics.height),
+            gap: 6.0f32, pages }
+    }
+
+    pub fn stepper(self, value: str, width: f32, minus: u32, plus: u32) -> #[theme_ctx] UiNode {
+        let h = self.metrics.height;
+        hbox { width: px(width), height: px(h),
+            self.action("−", .outline, h, .tag = minus)#,
+            self.text(value, width - 2.0f32 * h, h, .align = 0.5f32)#,
+            self.action("+", .outline, h, .tag = plus)# }
+    }
+
+    pub fn nav_item(self, title: str, selected: bool, width: f32) -> #[theme_ctx] UiNode {
+        let bg = if selected { self.tint } else { self.surface }
+        let ink = if selected { self.accent } else { self.muted }
+        hbox { width: px(width), height: 38px, radius: self.metrics.radius, bg: linear_rgb(bg),
+            align_items: AlignItems.center, padding: LogicalInsets.symmetric(14.0f32, 0.0f32), gap: 12.0f32,
+            hbox { width: 7px, height: 7px, radius: 3.5f32, bg: linear_rgb(if selected { ink } else { self.edge }) },
+            self.text(title, width - 47.0f32, 38.0f32, .ink = ink)# }
+    }
+
+    pub fn swatch(self, color: u32, selected: bool) -> UiNode {
+        let edge = if selected { color } else { self.surface }
+        hbox { width: 32px, height: 32px, padding: 4.0f32, radius: 16.0f32,
+            bg: linear_rgb(self.surface), border_color: linear_rgb(edge), border_width: 1.5f32,
+            hbox { width: 24px, height: 24px, radius: 12.0f32, bg: linear_rgb(color) } }
+    }
+
+    pub fn empty_state(self, title: str, body: str, width: f32) -> #[theme_ctx] UiNode {
+        vbox { width: px(width), height: 108px, align_items: AlignItems.center, gap: 6.0f32,
+            self.avatar("?", 40.0f32)#,
+            self.text(title, width, 28.0f32, .size = 18u16, .align = 0.5f32)#,
+            self.text(body, width, 22.0f32, .size = 13u16, .ink = self.muted, .align = 0.5f32)# }
+    }
+
+    pub fn list_item(self, initials: str, title: str, detail: str, width: f32) -> #[theme_ctx] UiNode {
+        hbox { width: px(width), height: 50px, gap: 12.0f32, align_items: AlignItems.center,
+            self.avatar(initials, 38.0f32)#,
+            vbox { width: px(width - 50.0f32), height: 46px,
+                self.text(title, width - 50.0f32, 24.0f32)#,
+                self.caption(detail, width - 50.0f32)# } }
+    }
+}
+
+test theme_controls_and_bounds {
+    let p = Palette.light();
+    let theme = silver_gui.Theme.silver_light();
+    let tree = p.checkbox("Receive updates", .mixed, 180.0f32)# { theme_ctx() => theme, }
+    assert(tree.child_count() == 2usize);
+    let items = ["A", "B", "C"];
+    let tabs = p.segments(items.as_slice(), 1usize, 270.0f32, .tabs, 30u32)# { theme_ctx() => theme, }
+    assert(tabs.child_count() == 3usize);
+    let pages = p.pager(998usize, 1000usize, 40u32)# { theme_ctx() => theme, }
+    assert(pages.child_count() == 5usize);
+}
