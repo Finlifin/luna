@@ -9,6 +9,8 @@
       unwinding the live stack frame so every local guard's `Drop` IS Unmount.
 -}
 use builtin.mem.{MaybeUninit, ptr_addr, raw_ptr};
+use dsl.DirtyMask;
+use control_chain.FrameTick;
 use silver_layout.Vec2;
 use silver_window.KeyCode;
 use std.prelude.*;
@@ -89,18 +91,49 @@ pub enum WidgetEvent {
     key_press(KeyCode),
     search_input(u32),
     frame_tick(f32),
+    vsync(FrameTick),
+    external_event(u64),
+    pointer_sample(Vec2, Vec2),
     state_changed,
+    state_update(DirtyMask),
+    idle,
+    action(u32),
+    hover_tag(?u32),
+    press_tag(?u32),
+    desktop_key(silver_window.native.DesktopKey, silver_window.native.KeyMod),
+    text_char(char),
+    close_requested,
+    wheel(i32),
     unmount,
 }
 
 derive Clone, Copy, Debug for WidgetEvent;
 
+pub enum Wake { event, frame, idle, completion }
+derive Clone, Copy, Eq, Debug for Wake;
+
 ^attrs.effects.stack_strategy(.bounded_pool)
-pub effect pull_event(catch k: builtin.Continuation) -> WidgetEvent;
+pub effect widget_wait(wake: Wake, catch k: builtin.Continuation) -> WidgetEvent;
+
+pub fn pull_event() -> #widget_wait WidgetEvent = widget_wait(Wake.event)#;
+
+pub fn next_frame() -> #widget_wait FrameTick {
+    let .vsync(tick) = widget_wait(Wake.frame)# else { builtin.control.runtime_abort(); }
+    tick
+}
+
+pub fn await_completion() -> #widget_wait u64 {
+    let .external_event(token) = widget_wait(Wake.completion)# else { builtin.control.runtime_abort(); }
+    token
+}
+
+pub fn frame_yield() -> #widget_wait void {
+    let _ = widget_wait(Wake.idle)#;
+}
 
 pub enum CoroutineStep {
+    parked(Wake, TypedContinuation<WidgetEvent, CoroutineStep>),
     done,
-    waiting(TypedContinuation<WidgetEvent, CoroutineStep>),
 }
 
 {-
@@ -116,48 +149,35 @@ pub struct StackInstance {
     resume_fn: fn(usize, TypedContinuation<WidgetEvent, CoroutineStep>, WidgetEvent, *MaybeUninit<CoroutineStep>) -> void,
 }
 
-fn resume_pull_step(
-    k: TypedContinuation<WidgetEvent, CoroutineStep>,
-    ev: WidgetEvent,
-) -> #pull_event CoroutineStep {
+fn resume_pull_step(k: TypedContinuation<WidgetEvent, CoroutineStep>, ev: WidgetEvent) -> #widget_wait CoroutineStep {
     var input = ev;
     var output = unsafe { MaybeUninit<CoroutineStep>.uninit() }
     let raw = k.into_linear_raw();
     let status = unsafe { raw.resume_raw(ptr_addr(input.ref), ptr_addr(output.as_mut_ptr())) }
-    if status != 0usize { builtin.control.runtime_abort(); }
+    if status != 0usize {
+        builtin.control.runtime_abort();
+    }
     unsafe { output.assume_init_read() }
 }
 
-fn resume_unpooled(
-    _pool_ctx: usize,
-    k: TypedContinuation<WidgetEvent, CoroutineStep>,
-    ev: WidgetEvent,
-    output: *MaybeUninit<CoroutineStep>,
-) {
+fn resume_unpooled(_pool_ctx: usize, k: TypedContinuation<WidgetEvent, CoroutineStep>, ev: WidgetEvent, output: *MaybeUninit<CoroutineStep>) {
     let next = resume_pull_step(k, ev)# {
-        pull_event(k2) => CoroutineStep.waiting(
-            unsafe { TypedContinuation<WidgetEvent, CoroutineStep>.from_raw(k2) },
-        ),
-    };
+        widget_wait(wake, k2) => CoroutineStep.parked(wake, unsafe { TypedContinuation<WidgetEvent, CoroutineStep>.from_raw(k2) }),
+    }
     unsafe { output.write_linear(next) };
 }
 
-fn resume_pooled(
-    pool_ctx: usize,
-    k: TypedContinuation<WidgetEvent, CoroutineStep>,
-    ev: WidgetEvent,
-    output: *MaybeUninit<CoroutineStep>,
-)
+fn resume_pooled(pool_ctx: usize, k: TypedContinuation<WidgetEvent, CoroutineStep>, ev: WidgetEvent, output: *MaybeUninit<CoroutineStep>)
 where
     P: Type,
     requires P :- StackPool,
 {
-    let pool = unsafe { raw_ptr(P, pool_ctx) };
-    let next = (resume_pull_step(k, ev)# {
-        pull_event(k2) => CoroutineStep.waiting(
-            unsafe { TypedContinuation<WidgetEvent, CoroutineStep>.from_raw(k2) },
-        ),
-    }).use(pool);
+    let pool = unsafe { raw_ptr(P, pool_ctx) }
+    let next =
+        (resume_pull_step(k, ev)# {
+            widget_wait(wake, k2) => CoroutineStep.parked(wake, unsafe { TypedContinuation<WidgetEvent, CoroutineStep>.from_raw(k2) }),
+        })
+            .use(pool);
     unsafe { output.write_linear(next) };
 }
 
@@ -165,46 +185,34 @@ where
 -- step with done before invoking user code, including during unmount.
 fn store_step(step: CoroutineStep) -> &step MaybeUninit<CoroutineStep> {
     var slot = unsafe { MaybeUninit<CoroutineStep>.uninit() }
-    unsafe { slot.write_linear(step) };
+    unsafe { slot.write_linear(step) }
     slot
 }
 
 impl StackInstance {
+    pub fn wake(*self) -> Wake {
+        let step = unsafe { self.state.as_ptr() }
+        step match {
+            .parked(reason, _) => reason.*,
+            _ => Wake.event,
+        }
+    }
+
     fn take_step(*self) -> CoroutineStep {
         let prev = unsafe { self.state.assume_init_read() }
-        unsafe { self.state.write_linear(CoroutineStep.done) };
+        unsafe { self.state.write_linear(CoroutineStep.done) }
         prev
     }
 
     pub fn from_step(id: WidgetId, initial: CoroutineStep) -> &initial Self {
-        StackInstance {
-            id: id,
-            state: store_step(initial),
-            events_delivered: 0u64,
-            pool_ctx: 0usize,
-            resume_fn: resume_unpooled,
-        }
+        StackInstance { id: id, state: store_step(initial), events_delivered: 0u64, pool_ctx: 0usize, resume_fn: resume_unpooled }
     }
 
-    pub fn spawn(
-        id: WidgetId,
-        entry: %c fn() -> #pull_event CoroutineStep,
-    ) -> &entry Self
-    where
-        c: Type.vars.Closure,
-    {
+    pub fn spawn(id: WidgetId, entry: %c fn() -> #widget_wait CoroutineStep) -> &entry Self where c: Type.vars.Closure {
         let initial = entry()# {
-            pull_event(k) => CoroutineStep.waiting(
-                unsafe { TypedContinuation<WidgetEvent, CoroutineStep>.from_raw(k) },
-            ),
-        };
-        StackInstance {
-            id: id,
-            state: store_step(initial),
-            events_delivered: 0u64,
-            pool_ctx: 0usize,
-            resume_fn: resume_unpooled,
+            widget_wait(wake, k) => CoroutineStep.parked(wake, unsafe { TypedContinuation<WidgetEvent, CoroutineStep>.from_raw(k) }),
         }
+        StackInstance { id: id, state: store_step(initial), events_delivered: 0u64, pool_ctx: 0usize, resume_fn: resume_unpooled }
     }
 
     {-
@@ -212,21 +220,17 @@ impl StackInstance {
         `StackPool` (e.g. `BoundedStackPool<slot_bytes>`) via `.use(pool)`.
         The pool must outlive this `StackInstance` (verified by `BoundedStackPool.drop`).
     -}
-    pub fn spawn_on_pool(
-        id: WidgetId,
-        pool: *P,
-        entry: %c fn() -> #pull_event CoroutineStep,
-    ) -> &pool &entry Self
+    pub fn spawn_on_pool(id: WidgetId, pool: *P, entry: %c fn() -> #widget_wait CoroutineStep) -> &pool &entry Self
     where
         P: Type,
         requires P :- StackPool,
         c: Type.vars.Closure,
     {
-        let initial = (entry()# {
-            pull_event(k) => CoroutineStep.waiting(
-                unsafe { TypedContinuation<WidgetEvent, CoroutineStep>.from_raw(k) },
-            ),
-        }).use(pool);
+        let initial =
+            (entry()# {
+                widget_wait(wake, k) => CoroutineStep.parked(wake, unsafe { TypedContinuation<WidgetEvent, CoroutineStep>.from_raw(k) }),
+            })
+                .use(pool);
         StackInstance {
             id: id,
             state: store_step(initial),
@@ -236,14 +240,19 @@ impl StackInstance {
         }
     }
 
-    pub fn id(*self) -> WidgetId { self.id.* }
-    pub fn events_delivered(*self) -> u64 { self.events_delivered.* }
+    pub fn id(*self) -> WidgetId {
+        self.id.*
+    }
+
+    pub fn events_delivered(*self) -> u64 {
+        self.events_delivered.*
+    }
 
     pub fn is_alive(*self) -> bool {
         let step = unsafe { self.state.as_ptr() }
         step match {
-            .waiting(_) => true,
             .done => false,
+            _ => true,
         }
     }
 
@@ -252,12 +261,20 @@ impl StackInstance {
         stack frame until its next `pull_event()#` suspension or completion.
     -}
     pub fn send(*self, ev: WidgetEvent) -> bool {
+        self.wake() match {
+            .frame => assert(ev matches .vsync(_)),
+            .idle => assert(ev matches .idle),
+            .completion => assert(ev matches .external_event(_)),
+            .event => {},
+        }
         let prev = self.take_step();
         prev match {
-            .waiting(k) => {
-                self.events_delivered.* = self.events_delivered.* + 1u64;
+            .parked(_, k) => {
+                self.events_delivered.* += 1u64;
                 let rf = self.resume_fn.*;
-                rf(self.pool_ctx.*, k, ev, self.state);
+                var output = unsafe { MaybeUninit<CoroutineStep>.uninit() }
+                rf(self.pool_ctx.*, k, ev, output.ref);
+                unsafe { self.state.write_linear(output.assume_init_read()) }
                 self.is_alive()
             },
             .done => false,
@@ -267,13 +284,17 @@ impl StackInstance {
     pub fn unmount(*self) {
         let prev = self.take_step();
         prev match {
-            .waiting(k) => {
-                let rf = self.resume_fn.*;
-                rf(self.pool_ctx.*, k, WidgetEvent.unmount, self.state);
-                let next = self.take_step();
-                next match {
-                    .waiting(rem) => unsafe { rem.into_linear_raw().abort_raw() },
-                    .done => {},
+            .parked(reason, k) => {
+                if reason == Wake.event {
+                    let rf = self.resume_fn.*;
+                    rf(self.pool_ctx.*, k, WidgetEvent.unmount, self.state);
+                    let next = self.take_step();
+                    next match {
+                        .parked(_, rem) => unsafe { rem.into_linear_raw().abort_raw() },
+                        .done => {},
+                    }
+                } else {
+                    unsafe { k.into_linear_raw().abort_raw() }
                 }
             },
             .done => {},
@@ -291,7 +312,6 @@ impl Drop for StackInstance {
 --
 -- Notice zero state-machine enums or heap closures: `origin` and `total_delta`
 -- live directly on the coroutine's bounded stack frame across frames!
-
 pub struct DragSummary {
     pub drag_count: u32,
     pub last_delta: Vec2,
@@ -300,7 +320,7 @@ pub struct DragSummary {
 
 derive Clone, Copy, Debug for DragSummary;
 
-pub fn drag_controller(summary: *DragSummary) -> #pull_event CoroutineStep {
+pub fn drag_controller(summary: *DragSummary) -> #widget_wait CoroutineStep {
     while true {
         let ev = pull_event()#;
         ev match {

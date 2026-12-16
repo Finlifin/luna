@@ -1,0 +1,491 @@
+-- Desktop owns input, layout and Track 2. Vulkan presentation runs on the compositor.
+-- A component resumes on the UI thread only, including its final unmount.
+use app.{GuiErr, SilverApp}
+use builtin.AsyncRuntimeOps;
+use control_chain.{SilverLoopDriver, SilverLoopOps, render_dirty}
+use silver_window.{FramePacer, InputResampler, PointerSample}
+use dsl.{Animator, Component, DirtyMask}
+use runtime.{CoroutineStep, StackInstance, WidgetEvent, WidgetId, pull_event, widget_wait}
+use scheduler.{FrameScheduler, ListId, SlotId}
+use silver_draw.RenderErr;
+use silver_layout.Vec2;
+use silver_text.FontErr;
+use silver_window.native.DesktopWindow;
+use std.collections.HashMap;
+use std.prelude.*;
+use std.thread;
+
+fn report(stage: str, err: GuiErr) -> i32 {
+    let reason = err match {
+        .MissingBinding(_) => "binding is not mounted",
+        .InvalidBinding(_) => "invalid label binding",
+        .NotMounted => "scene is not mounted",
+        .WindowFailed(_) => "window metrics unavailable",
+        .LayoutFailed(_) => "layout failed",
+        .RenderFailed(RenderErr.WgpuInitFailed(_)) => "render graph compilation failed",
+        .RenderFailed(RenderErr.RasterFailed(_)) => "raster surface failed",
+        .RenderFailed(_) => "frame submission failed",
+        .FontFailed(FontErr.AtlasFull) => "glyph atlas full",
+        .FontFailed(FontErr.InvalidUtf8) => "invalid UTF-8 during text layout",
+        .FontFailed(_) => "text layout failed",
+    }
+    std.fmt.eprintln("Silver {} failed ({})", stage, reason)! {
+        _ => return 4i32,
+    }
+    4i32
+}
+
+pub trait DesktopController {
+    fn input(*self, event: WidgetEvent, win: *DesktopWindow, pending: *DirtyMask) -> bool;
+    fn tick(*self, dt: f32) -> bool;
+    fn apply_dirty(*self, app: *SilverApp, mask: DirtyMask) -> !GuiErr void;
+}
+
+struct DriverState {
+    pending: DirtyMask,
+    sampled: bool,
+    exiting: bool,
+    failure: ?GuiErr,
+}
+
+fn controller(view: *T, app: *SilverApp, win: *DesktopWindow, state: *DriverState) -> #widget_wait CoroutineStep
+where
+    T: Type,
+    requires T :- DesktopController,
+{
+    while true {
+        let ev = pull_event()#;
+        ev match {
+            .unmount => return CoroutineStep.done,
+            .state_update(mask) => {
+                view.apply_dirty(app, mask)! {
+                    err => {
+                        state.failure.* = err;
+                        return CoroutineStep.done;
+                    },
+                }
+            },
+            _ => {
+                if not view.input(ev, win, state.pending) {
+                    state.exiting.* = true;
+                    return CoroutineStep.done;
+                }
+            },
+        }
+    }
+    CoroutineStep.done
+}
+
+-- Compatibility adapter for existing model-level animations. New
+-- component stacks wait directly on next_frame without ticking the root.
+fn model_motion(view: *T, state: *DriverState) -> #widget_wait CoroutineStep
+where T: Type, requires T :- DesktopController,
+{
+    while true {
+        let tick = runtime.next_frame()#;
+        state.sampled.* = true;
+        if not view.tick(tick.dt_secs()) {
+            let ev = pull_event()#;
+            return CoroutineStep.done while ev matches .unmount;
+        }
+    }
+    CoroutineStep.done
+}
+
+struct WindowPoll {
+    win: *DesktopWindow,
+    driver: *SilverLoopDriver,
+}
+
+-- LocalRuntime calls this only when its runnable queue is empty. The window,
+-- timer wheel and frame deadline share one interruptible wait.
+fn poll_window(ctx: usize, max_wait: u64) -> bool {
+    let io = unsafe { builtin.mem.raw_ptr(WindowPoll, ctx) }
+    let win = io.win.*;
+    let driver = io.driver.*;
+    let limit = win.now_ns().saturating_add(max_wait);
+    let due = driver.deadline.*;
+    let stop = if due == 0u64 { limit } else { due.min(limit) }
+    if stop == 0xffffffffffffffffu64 { win.wait_event(); } else { win.wait_until(stop); }
+    driver.signal();
+    true
+}
+
+async effect launch_control(driver: *SilverLoopDriver);
+
+-- A watch bit names a child update scope. The root handles unclaimed signals.
+-- A scope may own multiple tagged leaves, but has just one suspended stack.
+struct Routes {
+    root: SlotId,
+    children: ListId,
+    bits: Vec<u64>,
+    targets: HashMap<u32, u64>,
+}
+
+impl Routes {
+    fn target(*self, queue: *FrameScheduler, tag: ?u32) -> SlotId {
+        let key? = tag else { return self.root.*; }
+        let bit? = self.targets.get(key) else { return self.root.*; }
+        queue.list(self.children.*).slot(bit).unwrap_or(self.root.*)
+    }
+
+    fn schedule(*self, queue: *FrameScheduler, pending: DirtyMask) {
+        let list = self.children.*;
+        let root = self.root.*;
+        var mask = pending;
+        return while not mask.any_dirty();
+        for i in 0u8..64u8 {
+            continue while not mask.is_dirty(i);
+            let owner = queue.list(list).slot(i.as(u64)).unwrap_or(root);
+            queue.invalidate(owner, i);
+        }
+    }
+}
+
+pub struct DesktopSession where T: Type {
+    win: DesktopWindow,
+    app: SilverApp,
+    view: T,
+    state: DriverState,
+    confirm_close: bool,
+    factories: HashMap<u64, fn(*T, *SilverApp) -> #widget_wait CoroutineStep>,
+}
+
+impl DesktopSession<T>
+where
+    T: Type,
+    requires T :- DesktopController + Component + Animator,
+{
+    pub fn new(window: DesktopWindow, scene: SilverApp, model: T) -> &window &scene &model Self {
+        DesktopSession<T> {
+            confirm_close: false,
+            factories: HashMap<u64, fn(*T, *SilverApp) -> #widget_wait CoroutineStep>.new(),
+            win: window,
+            app: scene,
+            view: model,
+            state: DriverState { pending: DirtyMask.empty(), sampled: false, exiting: false, failure: null },
+        }
+    }
+
+    pub fn watch_widget(*self, bit: u8, factory: fn(*T, *SilverApp) -> #widget_wait CoroutineStep)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.factories.buffer()) and kill(.heap) and system(),
+    {
+        assert(bit < 64u8);
+        let _ = self.factories.insert(bit.as(u64), factory);
+    }
+
+    pub fn handle_close_requests(*self) {
+        self.confirm_close.* = true;
+    }
+
+    pub fn run(*self) -> i32
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.app) and kill(.heap) and system(),
+    {
+        self.run_with(null)
+    }
+
+    pub fn run_with(*self, control: ?(fn(*SilverLoopDriver) -> #[AsyncRuntimeOps, SilverLoopOps, render_dirty] void)) -> i32
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.app) and kill(.heap) and system(),
+    {
+        var device = self.win.gpu_queue();
+        let wake = self.win.wake_fd();
+        let port = self.app.raster;
+        let backend = self.app.backend;
+        let stream = self.app.stream;
+        let atlas = self.app.atlas;
+        port.stopping.* = false;
+        port.gpu.* = device.available();
+        if not port.gpu.* {
+            std.fmt.eprintln("Silver Vulkan unavailable, falling back to CPU rasterization")! {
+                _ => return 5i32,
+            }
+        }
+        let target: ?*silver_window.native.GpuQueue = if port.gpu.* { device.ref } else { null }
+
+        -- SAFETY: the session pins these fields until join, including every
+        -- error exit. The GPU path reads only the published arena and
+        -- dispatches its own callback queue. Widget stacks stay on the UI.
+        let worker = unsafe { thread.spawn_unchecked(|| -> i32 { port.serve(backend, stream, atlas, wake, target) }) }! {
+            _ => return 5i32,
+        }
+        port.enabled.* = true;
+        var events = SilverLoopDriver.new(512usize);
+        let driver = events.ref;
+        var io = WindowPoll { win: self.win, driver: driver }
+        var rt = async_rt.LocalRuntime.new();
+        rt.set_io_poller(unsafe { builtin.mem.ptr_addr(io.ref) }, poll_window);
+        let result = rt.block_on<i32>(|| {
+            if control is start? do {
+                driver.listening.* = true;
+                return driver.run_component<i32>(|| {
+                    do {
+                        var task = launch_control(driver)#;
+                        driver.supervisor.* = task.task_id();
+                        let code = self.drive(driver)#;
+                        let _ = task.await_checked()#;
+                        code
+                    }# {
+                        async launch_control(events) => { start(events)#; },
+                    }
+                })#;
+            }
+            self.drive(driver)#
+        });
+
+        port.stop();
+        if port.gpu.* {
+            var queue = self.win.gpu_queue();
+            queue.interrupt();
+        }
+        let status = worker.join()! {
+            _ => return 5i32,
+        }
+        port.enabled.* = false;
+        port.gpu.* = false;
+        if status != 0i32 { status } else { result }
+    }
+
+    fn drive(*self, driver: *SilverLoopDriver) -> #AsyncRuntimeOps i32 {
+        let win = self.win;
+        let app = self.app;
+        let view = self.view;
+        let state = self.state;
+        let (w, h) = win.physical_size();
+        app.fit_surface(w, h)! {
+            _ => return driver.finish_session(3i32)#,
+        }
+        let _ = app.render_component(view)! {
+            err => return driver.finish_session(report("initial mount", err))#,
+        }
+
+        var queue = FrameScheduler.new();
+        let factories = self.factories;
+        let root = queue.mount(StackInstance.spawn(WidgetId.from_index(0usize), || controller(view, app, win, state)#), null);
+        let motion = queue.mount(StackInstance.spawn(WidgetId.from_index(65usize), || model_motion(view, state)#), root);
+        var routes = Routes { root: root, children: queue.keyed_list(root), bits: Vec<u64>.new(), targets: HashMap<u32, u64>.new() }
+        var capture: ?u32 = null;
+        var present = true;
+        var clock = FramePacer.new((1000000u64 / app.frame_budget.*.max(1u64)).as(u32));
+        var samples = InputResampler.new();
+        var changed = 0u64;
+        var last = 0u64;
+        while true {
+            driver.reap_finished(queue.ref)#;
+            clock.observe(win.last_present_ns(), win.refresh_ns());
+            if app.subscriptions_changed.* {
+                app.collect_subscriptions(routes.bits.ref, routes.targets.ref);
+                for i in 0usize..64usize {
+                    if not (driver.owners[i].* matches null) and not routes.bits.contains(i.as(u64)) {
+                        driver.retire_watch(i)#;
+                    }
+                }
+                let synced =
+                    queue
+                        .reconcile(
+                            routes.children,
+                            routes.bits.as_slice(),
+                            |bit| {
+                                let id = WidgetId.from_index(bit.as(usize) + 1usize);
+                                if factories.get(bit) is build? do {
+                                    StackInstance.spawn(id, || build(view, app)#)
+                                } else {
+                                    StackInstance.spawn(id, || controller(view, app, win, state)#)
+                                }
+                            },
+                        );
+                if not synced {
+                    std.fmt.eprintln("Silver could not reconcile component subscriptions")! {
+                        _ => return driver.finish_session(4i32)#,
+                    }
+                    return driver.finish_session(4i32)#;
+                }
+            }
+
+            if app.visibility_dirty.* {
+                var visible = app.visible_watches();
+                for i in 0usize..routes.bits.len() {
+                    let bit = routes.bits[i].*;
+                    let id? = queue.list(routes.children).slot(bit) else { continue; }
+                    continue while not queue.active(id);
+                    driver.owners[bit.as(usize)].* = id;
+                    queue.set_visible(id, visible.is_dirty(bit.as(u8)));
+                }
+            }
+            if driver.listening.* {
+                async_rt.yield_now()#;
+                if changed != driver.dirty_count() {
+                    changed = driver.dirty_count();
+                    present = true;
+                }
+            }
+
+            if driver.close_pending.* {
+                driver.close_pending.* = false;
+                return driver.finish_session(0i32)# while not self.confirm_close.*;
+                queue.post(root, WidgetEvent.close_requested);
+            }
+
+            -- Bound each batch so a continuous event stream cannot starve delivery.
+            for _ in 0usize..256usize {
+                let ev? = win.poll_event() else { break; }
+
+                -- Borrow the payload. The event owns its text until this iteration ends.
+                ev.ref match {
+                    .quit => {
+                        return driver.finish_session(0i32)# while not self.confirm_close.*;
+                        queue.post(root, WidgetEvent.close_requested);
+                        break;
+                    },
+                    .backend_failed => {
+                        std.fmt.eprintln("Silver window backend failed")! {
+                            _ => return driver.finish_session(3i32)#,
+                        }
+                        return driver.finish_session(3i32)#;
+                    },
+                    .focus_lost => {
+                        samples.clear();
+                        capture = null;
+                        queue.post(root, WidgetEvent.press_tag(null));
+                        queue.post(root, WidgetEvent.hover_tag(null));
+                    },
+                    .resized(width, height) => {
+                        app.raster.staged.* = false;
+                        if app.raster.busy.* and not app.raster.gpu.* {
+                            let _ = app.finish_raster()! {
+                                err => return driver.finish_session(report("resize", err))#,
+                            }
+                        }
+                        app.fit_surface(width.*, height.*)! {
+                            _ => return driver.finish_session(3i32)#,
+                        }
+                        present = true;
+                    },
+                    .exposed => {
+                        present = true;
+                    },
+                    .mouse_move(x, y) => {
+                        let raw = Vec2.new(x.*.as(f32), y.*.as(f32));
+                        samples.push_sample(PointerSample { pos: raw, timestamp_ns: win.motion_ns(), pressure: 1.0f32 });
+                        let (pos, velocity)? = samples.predict(clock.target(win.now_ns()), clock.interval_ns()) else { continue; }
+                        let tag = app.surface_hit(pos);
+                        if capture is down? do {
+                            queue.post(routes.target(queue.ref, down), WidgetEvent.pointer_sample(pos, velocity));
+                        }
+                        queue.post(routes.target(queue.ref, tag), WidgetEvent.hover_tag(tag));
+                    },
+                    .mouse_down(x, y, b) => {
+                        if b.* == 1u8 {
+                            capture = app.surface_hit(Vec2.new(x.*.as(f32), y.*.as(f32)));
+                            queue.post(routes.target(queue.ref, capture), WidgetEvent.press_tag(capture));
+                        }
+                    },
+                    .mouse_up(x, y, b) => {
+                        if b.* == 1u8 {
+                            let over = app.surface_hit(Vec2.new(x.*.as(f32), y.*.as(f32)));
+                            if capture is tag? do {
+                                if over.contains(tag) {
+                                    queue.post(routes.target(queue.ref, tag), WidgetEvent.action(tag));
+                                }
+                            }
+                            capture = null;
+                            queue.post(root, WidgetEvent.press_tag(null));
+                        }
+                    },
+                    .mouse_wheel(amount) => queue.post(root, WidgetEvent.wheel(amount.*)),
+                    .key_down(key, mods) => queue.post(root, WidgetEvent.desktop_key(key.*, mods.*)),
+                    .text_input(s) => {
+                        for ch in s.as_str().chars() {
+                            queue.post(root, WidgetEvent.text_char(ch));
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            queue.import_completions(driver);
+            if queue.ready() {
+                queue.mirror_input(driver);
+                queue.drain_input();
+                queue.activate(motion);
+                return driver.finish_session(0i32)# while state.exiting.*;
+                routes.schedule(queue.ref, state.pending.*);
+                state.pending.clear();
+                present = true;
+            }
+
+            return driver.finish_session(4i32)# while app.raster.broken();
+            -- Input may prepare the spare arena before this submission
+            -- completes. Advance Track 2 only on the presentation clock.
+            if app.raster.busy.* {
+                if app.raster.done.available_permits() == 0usize {
+                    if present and app.raster.gpu.* and not app.raster.staged.* and app.raster.spare_available() {
+                        queue.flush_updates();
+                        if state.failure.* is err? do { return driver.finish_session(report("binding update", err))#; }
+                        app.queue_animation(view)! {
+                            err => return driver.finish_session(report("staging", err))#,
+                        }
+                    }
+                    driver.park(0u64)#;
+                    continue;
+                }
+                let _ = app.finish_raster()! {
+                    err => return driver.finish_session(report("raster", err))#,
+                }
+                if app.raster.staged.* {
+                    app.raster.publish(null);
+                    continue;
+                }
+                if not app.raster.gpu.* {
+                    let shown = win.present_bytes(app.rgba_bytes());
+                    present = present or not shown;
+                }
+            }
+            let now = win.now_ns();
+            if not present and app.widths.len() == 0usize and not queue.needs_frame() and driver.vsync_waiter_count() == 0usize and not queue.ready() and not queue.has_idle() {
+                last = 0u64;
+                driver.park(0u64)#;
+                continue;
+            }
+            if not win.frame_ready() {
+                driver.park(0u64)#;
+                continue;
+            }
+            if not present and now < clock.wake_ns() {
+                driver.park(clock.wake_ns())#;
+                continue;
+            }
+            let elapsed = if last == 0u64 { clock.interval_ns() } else { now.saturating_sub(last) }
+            let dt = elapsed.min(32000000u64).as(f32) * 0.000000001f32;
+            last = now;
+            queue.pulse(driver.tick_vsync(dt, now));
+            queue.drain_input();
+            if driver.listening.* { async_rt.yield_now()#; }
+            queue.import_completions(driver);
+            queue.flush_updates();
+            if state.failure.* is err? do {
+                return driver.finish_session(report("binding update", err))#;
+            }
+            return driver.finish_session(0i32)# while state.exiting.*;
+            let _ = app.step_layout(dt)! {
+                err => return driver.finish_session(report("layout transition", err))#,
+            }
+            app.queue_frame(view, present or state.sampled.* or driver.listening.*)! {
+                err => return driver.finish_session(report("presentation", err))#,
+            }
+            state.sampled.* = false;
+            present = false;
+            if not app.raster.busy.* and not app.raster.gpu.* {
+                present = not win.present_bytes(app.rgba_bytes());
+            }
+            let end = win.now_ns();
+            clock.schedule(end, end.saturating_sub(now));
+            if queue.has_idle() {
+                queue.run_idle(clock.wake_ns().saturating_sub(win.now_ns()) / 1000u64);
+                present = present or not (app.pending_damage.* matches null) or app.pending_layout.* or app.theme_dirty.* or app.springs_dirty.*;
+            }
+        }
+        driver.finish_session(0i32)#
+    }
+}

@@ -1,0 +1,182 @@
+use silver_draw.{Compositor, DualRenderBackend, FrameArena, FrameSubmission, PresentationState, PrimitiveStream, RenderErr}
+use silver_layout.Rect;
+use silver_text.GlyphAtlas;
+use silver_window.native.GpuQueue;
+use std.prelude.*;
+use std.sync.{AtomicOrdering, AtomicU64, Semaphore}
+
+-- The UI writes the spare slot. The compositor may replay the current
+-- slot indefinitely. Release/acquire publishes ownership in each direction.
+-- Semaphores park idle threads and acknowledge synchronous callers.
+struct RasterPort {
+    even: FrameArena,
+    odd: FrameArena,
+    published: AtomicU64,
+    taken: AtomicU64,
+    failed: AtomicU64,
+    closing: AtomicU64,
+    ready: Semaphore,
+    done: Semaphore,
+    damage: ?Rect,
+    submission: ?FrameSubmission,
+    failure: ?RenderErr,
+    gpu: bool,
+    width: u32,
+    height: u32,
+    enabled: bool,
+    busy: bool,
+    staged: bool,
+    stopping: bool,
+}
+
+impl RasterPort {
+    fn new() -> Self {
+        RasterPort {
+            even: FrameArena.new(), odd: FrameArena.new(),
+            published: AtomicU64.new(0u64), taken: AtomicU64.new(0u64),
+            failed: AtomicU64.new(0u64), closing: AtomicU64.new(0u64),
+            ready: Semaphore.new(0usize), done: Semaphore.new(0usize),
+            damage: null, submission: null, failure: null,
+            gpu: false, width: 0u32, height: 0u32,
+            enabled: false, busy: false, staged: false, stopping: false,
+        }
+    }
+
+    fn slot(*self, seq: u64) -> &self *FrameArena {
+        if seq % 2u64 == 0u64 { self.even } else { self.odd }
+    }
+
+    fn presentation(*self, slot: u32) -> ?PresentationState {
+        let seq = self.taken.load(AtomicOrdering.acquire);
+        return null while seq == 0u64;
+        self.slot(seq).presentation(slot)
+    }
+
+    fn spare_available(*self) -> bool {
+        self.taken.load(AtomicOrdering.acquire) == self.published.load(AtomicOrdering.relaxed)
+    }
+
+    fn capture(*self, stream: *PrimitiveStream, atlas: *GlyphAtlas, scale: f32) {
+        assert(self.spare_available());
+        let seq = self.published.load(AtomicOrdering.relaxed) + 1u64;
+        if seq % 2u64 == 0u64 {
+            self.even.capture(stream, atlas, self.width.*, self.height.*, scale);
+        } else {
+            self.odd.capture(stream, atlas, self.width.*, self.height.*, scale);
+        }
+        self.staged.* = true;
+    }
+
+    fn publish(*self, damage: ?Rect) {
+        assert(not self.busy.*);
+        self.damage.* = damage;
+        self.busy.* = true;
+        if self.gpu.* {
+            assert(self.staged.*);
+            self.staged.* = false;
+            let _ = self.published.fetch_add(1u64, AtomicOrdering.release);
+        }
+        self.ready.add_permits(1usize);
+    }
+
+    fn collect(*self) -> !RenderErr FrameSubmission {
+        assert(self.busy.*);
+        self.done.acquire().forget();
+        self.busy.* = false;
+        return error RenderErr.BackendUnavailable while self.broken();
+        if self.failure.* is err? do { return error err; }
+        let frame? = self.submission.* else { builtin.control.runtime_abort(); }
+        frame
+    }
+
+    fn stop(*self) {
+        if self.busy.* and not self.gpu.* { self.done.acquire().forget(); }
+        self.busy.* = false;
+        self.stopping.* = true;
+        self.closing.store(1u64, AtomicOrdering.release);
+        self.ready.add_permits(1usize);
+    }
+
+    fn broken(*self) -> bool = self.failed.load(AtomicOrdering.acquire) != 0u64;
+
+    fn compose(*self, backend: *DualRenderBackend, wake: i32, gpu: *GpuQueue) -> !RenderErr void {
+        var animator = Compositor.new();
+        var prev = std.time.Instant.now();
+        var seq = 0u64;
+        while true {
+            let running = animator.running();
+            if not running {
+                self.ready.acquire().forget();
+                -- A producer can be preempted between release-publishing
+                -- the slot and issuing the wake. Ignore that late wake.
+                if self.published.load(AtomicOrdering.acquire) == seq {
+                    return while self.closing.load(AtomicOrdering.acquire) != 0u64;
+                    continue;
+                }
+            }
+            return while self.closing.load(AtomicOrdering.acquire) != 0u64;
+            let ready = unsafe { gpu.wait_frame() }
+            return while self.closing.load(AtomicOrdering.acquire) != 0u64;
+            return error RenderErr.BackendUnavailable while not ready;
+            let next = self.published.load(AtomicOrdering.acquire);
+            let fresh = next != seq;
+            if fresh and running {
+                if self.ready.try_acquire() is permit? do { permit.forget(); }
+            }
+            let arena = self.slot(next);
+            let now = std.time.Instant.now();
+            let dt = if running { prev.elapsed().as_micros().as(u64).as(f32) * 0.000001f32 } else { 0.0f32 }
+            prev = now;
+            if fresh and seq != 0u64 { animator.presented(arena, backend.frame_count()); }
+            animator.sample(arena, dt);
+            if fresh {
+                seq = next;
+                self.taken.store(seq, AtomicOrdering.release);
+            }
+            let frame = backend.submit_arena(arena, animator.ref, seq, |addr| unsafe { gpu.submit(addr) })!;
+            let shown = unsafe { gpu.present() }
+            return error RenderErr.BackendUnavailable while not shown;
+            animator.presented(arena, frame.frame_number);
+            if fresh {
+                self.submission.* = frame;
+                self.done.add_permits(1usize);
+                notify_window(wake);
+            }
+        }
+    }
+
+    fn serve(*self, backend: *DualRenderBackend, stream: *PrimitiveStream, atlas: *GlyphAtlas, wake: i32, queue: ?*GpuQueue) -> i32 {
+        if queue is gpu? do {
+            self.compose(backend, wake, gpu)! {
+                err => {
+                    self.failed.store(1u64, AtomicOrdering.release);
+                    self.done.add_permits(1usize);
+                    notify_window(wake);
+                    return 4i32;
+                },
+            }
+            return 0i32;
+        }
+        while true {
+            self.ready.acquire().forget();
+            return 0i32 while self.stopping.*;
+            self.failure.* = null;
+            backend.submit_frame(stream, atlas, self.damage.*) match {
+                frame! => self.submission.* = frame,
+                error err => self.failure.* = err,
+            }
+            self.done.add_permits(1usize);
+            notify_window(wake);
+        }
+        0i32
+    }
+}
+
+fn notify_window(wake: i32) {
+    return while wake < 0i32;
+    var one = 1u64;
+    while true {
+        let status = unsafe { std.os.linux.write_raw(wake, builtin.mem.ptr_addr(one.ref), 8u64) }
+        break while status != -4i64;
+    }
+}

@@ -1,4 +1,4 @@
-use app.SilverApp;
+use app.{SilverApp, GuiErr}
 use async_rt.{LocalRuntime, sleep_ns, yield_now}
 use control_chain.{
     DebouncedSearchState,
@@ -13,7 +13,7 @@ use control_chain.{
     nested_panel_controller,
 }
 use dsl.{Component, DirtyMask, State, UiChildren, UiNode, button, card, components, grid, hbox, label, panel, progress, repeat, show_if, spacer, vbox}
-use runtime.{CoroutineStep, DragSummary, StackInstance, WidgetEvent, WidgetFlags, WidgetId, drag_controller, pull_event}
+use runtime.{CoroutineStep, DragSummary, StackInstance, WidgetEvent, WidgetFlags, WidgetId, drag_controller, pull_event, widget_wait}
 use silver_draw.{BackendKind, SpringTrack}
 use silver_i18n.{Direction, LocaleCtx, LocaleTag, MessageCatalog, locale_ctx, translate_plain}
 use silver_layout.{AlignItems, JustifyContent, Vec2, f32_abs}
@@ -45,7 +45,7 @@ impl Drop for UnmountProbe {
     }
 }
 
-fn widget_with_raii_guard(dropped_flag: *bool, clicks: *u32) -> #pull_event CoroutineStep {
+fn widget_with_raii_guard(dropped_flag: *bool, clicks: *u32) -> #widget_wait CoroutineStep {
     let _guard = UnmountProbe { dropped_flag: dropped_flag }
     while true {
         let ev = pull_event()#;
@@ -66,7 +66,7 @@ test silver_gui_layer1_drag_coroutine {
 
     var summary = DragSummary { drag_count: 0u32, last_delta: Vec2.zero(), active: false }
     let step0 = drag_controller(summary.ref)# {
-        pull_event(k) => CoroutineStep.waiting(unsafe { std.runtime.TypedContinuation<WidgetEvent, CoroutineStep>.from_raw(k) }),
+        widget_wait(wake, k) => CoroutineStep.parked(wake, unsafe { std.runtime.TypedContinuation<WidgetEvent, CoroutineStep>.from_raw(k) }),
     }
     var drag_inst = StackInstance.from_step(WidgetId.from_index(0usize), step0);
     check(drag_inst.is_alive());
@@ -89,7 +89,7 @@ test silver_gui_layer1_raii_unmount {
     var clicks: u32 = 0u32;
     do {
         let step0 = widget_with_raii_guard(dropped.ref, clicks.ref)# {
-            pull_event(k) => CoroutineStep.waiting(unsafe { std.runtime.TypedContinuation<WidgetEvent, CoroutineStep>.from_raw(k) }),
+            widget_wait(wake, k) => CoroutineStep.parked(wake, unsafe { std.runtime.TypedContinuation<WidgetEvent, CoroutineStep>.from_raw(k) }),
         }
         var inst = StackInstance.from_step(WidgetId.from_index(1usize), step0);
         check(inst.send(WidgetEvent.click));
@@ -691,7 +691,7 @@ test silver_gui_proposal0006_dual_isolated_drivers_ancestor_snapshot {
     check(rt.active_tasks() == 0usize);
 }
 
-fn counter_widget(total_clicks: *u64) -> #pull_event CoroutineStep {
+fn counter_widget(total_clicks: *u64) -> #widget_wait CoroutineStep {
     while true {
         let ev = pull_event()#;
         ev match {
@@ -866,8 +866,10 @@ test silver_gui_proposal0006_retained_layout_scene_differential_patch {
         },
     }
     check(sub6.frame_number == 4u64);
-    check(app.full_rebuilds() == 2u64);
-    check(app.layout_passes() == 1u64);
+    check(app.full_rebuilds() == 1u64);
+    check(app.layout_passes() == 3u64);
+    check(app.rect_of_tag(11u32) matches null);
+    check(app.rect_of_tag(12u32) matches _?);
 }
 
 test silver_gui_proposal0006_flagship_10k_control_chain_dashboard {
@@ -1097,8 +1099,8 @@ test silver_dynamic_component_children {
     var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
         _ => builtin.control.runtime_abort(),
     }
-    let lengths = [0usize, 4usize, 1usize, 0usize];
-    for i in 0usize..4usize {
+    let lengths = [0usize, 4usize, 1usize, 0usize, 4usize];
+    for i in 0usize..5usize {
         let n = lengths[i].*;
         var root = dynamic_view(n)# {
             theme_ctx() => theme,
@@ -1108,6 +1110,9 @@ test silver_dynamic_component_children {
         let _ = app.render_tree(root, null)! {
             _ => builtin.control.runtime_abort(),
         }
+        check(app.full_rebuilds() == 1u64);
+        check(app.mounted_count() == n + 3usize + (n > 0usize).select(1usize, 0usize));
+        check(app.allocated_slots() <= 8usize);
         check(app.rect_of_tag(n.as(u32) + 1u32) matches null);
         check((app.rect_of_tag(90u32) matches _?) == (n > 0usize));
         for k in 1u32..(n.as(u32) + 1u32) {
@@ -1115,4 +1120,412 @@ test silver_dynamic_component_children {
             check(app.hit_test_tag(r.center()).unwrap_or(0u32) == k);
         }
     }
+}
+
+fn scheduled_probe(log: *u64, id: u64) -> #widget_wait CoroutineStep {
+    while true {
+        let ev = pull_event()#;
+        let digit = ev match {
+            .click => 1u64,
+            .state_update(mask) => {
+                assert(mask.is_dirty(1u8) and mask.is_dirty(3u8));
+                id
+            },
+            .idle => 4u64,
+            .unmount => return CoroutineStep.done,
+            _ => 0u64,
+        }
+        log.* = log.* * 10u64 + digit;
+    }
+    CoroutineStep.done
+}
+
+test scheduled_component_lanes {
+    var log = 0u64;
+    let trace = log.ref;
+    var queue = scheduler.FrameScheduler.new();
+    let root = queue.mount(StackInstance.spawn(WidgetId.from_index(0usize), || scheduled_probe(trace, 2u64)#), null);
+    let child = queue.mount(StackInstance.spawn(WidgetId.from_index(1usize), || scheduled_probe(trace, 3u64)#), root);
+    queue.defer_idle(child);
+    queue.defer_idle(child);
+    for id in [child, root] {
+        queue.invalidate(id, 1u8);
+        queue.invalidate(id, 3u8);
+    }
+    queue.post(child, WidgetEvent.click);
+    queue.drain_input();
+    queue.flush_updates();
+    queue.run_idle(0u64);
+    assert(log == 123u64 and queue.has_idle());
+    queue.run_idle(100000u64);
+    assert(log == 1234u64);
+    queue.post(child, WidgetEvent.click);
+    queue.unmount(root);
+    assert(not queue.active(child));
+    let fresh = queue.mount(StackInstance.spawn(WidgetId.from_index(2usize), || scheduled_probe(trace, 2u64)#), null);
+    queue.post(fresh, WidgetEvent.click);
+    queue.drain_input();
+    assert(log == 12341u64);
+}
+
+fn row_entry() -> #widget_wait CoroutineStep {
+    var clicks = 0u32;
+    while true {
+        let ev = pull_event()#;
+        ev match {
+            .click => {
+                clicks += 1u32;
+            },
+            .action(expected) => check(clicks == expected),
+            .unmount => return CoroutineStep.done,
+            _ => {},
+        }
+    }
+    CoroutineStep.done
+}
+
+fn row_stack(key: u64) -> StackInstance {
+    StackInstance.spawn(WidgetId.from_index(key.as(usize)), || row_entry()#)
+}
+
+test keyed_virtual_window_reuses_stacks {
+    var queue = scheduler.FrameScheduler.new();
+    let list = queue.keyed_list(null);
+    var keys = [1u64, 2u64, 3u64];
+    check(queue.reconcile(list, keys.as_slice(), row_stack));
+    let second? = queue.list(list).at(1usize) else { builtin.control.runtime_abort(); }
+    queue.post(second, WidgetEvent.click);
+    queue.drain_input();
+    var swapped = [2u64, 3u64, 1u64];
+    check(queue.reconcile(list, swapped.as_slice(), row_stack));
+    check(queue.list(list).at(0usize).contains(second));
+    queue.post(second, WidgetEvent.action(1u32));
+    queue.drain_input();
+    var duplicate = [2u64, 2u64];
+    check(not queue.reconcile(list, duplicate.as_slice(), row_stack));
+    check(queue.list(list).len() == 3usize);
+    for first in [0usize, 50usize, 51usize, 25000usize, 49999usize, 0usize] {
+        let window = scheduler.VirtualWindow.fit(50000usize, first, 20usize, 3usize);
+        check(queue.virtual_list(list, window, row_stack));
+        check(queue.list(list).len() == window.end - window.start);
+        check(queue.allocated_slots() <= 26usize);
+    }
+    check(not queue.active(second));
+    let hidden = scheduler.VirtualWindow.fit(50000usize, 50usize, 0usize, 3usize);
+    check(queue.virtual_list(list, hidden, row_stack));
+    check(queue.list(list).len() == 0usize);
+    queue.clear_list(list);
+    check(queue.list(list).len() == 0usize);
+}
+
+test scheduler_discards_retired_work_on_reuse {
+    var log = 0u64;
+    let trace = log.ref;
+    var queue = scheduler.FrameScheduler.new();
+    let first = queue.mount(StackInstance.spawn(WidgetId.from_index(0usize), || scheduled_probe(trace, 2u64)#), null);
+    queue.invalidate(first, 1u8);
+    queue.post(first, WidgetEvent.click);
+    queue.defer_idle(first);
+    queue.unmount(first);
+    let second = queue.mount(StackInstance.spawn(WidgetId.from_index(1usize), || scheduled_probe(trace, 3u64)#), null);
+    check(queue.allocated_slots() == 1usize);
+    check(first != second);
+    queue.drain_input();
+    queue.flush_updates();
+    queue.run_idle(100000u64);
+    check(log == 0u64);
+    queue.post(second, WidgetEvent.click);
+    queue.drain_input();
+    check(log == 1u64);
+}
+
+struct TestMotion {
+    y: f32,
+}
+
+impl dsl.Animator for TestMotion {
+    fn sample(*self, slot: u32) -> dsl.Visual = dsl.Visual.offset(0.0f32, self.y.*);
+}
+
+test desktop_raster_exchange {
+    let theme = Theme.silver_light();
+    let cfg = window_config { title: "Thread handoff", width: 320u32, height: 72u32, target_hz: 240u32 }
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let port = app.raster.ref;
+    let backend = app.backend.ref;
+    let stream = app.stream.ref;
+    let atlas = app.atlas.ref;
+
+    -- The stack remains alive until the worker has consumed the final frame.
+    let worker = unsafe { std.thread.spawn_unchecked(|| -> i32 { port.serve(backend, stream, atlas, -1i32, null) }) }! {
+        _ => builtin.control.runtime_abort(),
+    }
+    port.enabled.* = true;
+    var root = dynamic_view(2usize)# {
+        theme_ctx() => theme,
+    }
+    let initial = app.render_tree(root, null)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var last = initial.frame_number;
+    var motion = TestMotion { y: 0.0f32 }
+    app.queue_animation(motion.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check(not port.busy.*);
+    for i in 0usize..240usize {
+        app.set_theme(theme);
+        app.queue_animation(motion.ref)! {
+            _ => builtin.control.runtime_abort(),
+        }
+        check(port.busy.*);
+        if i == 239usize {
+            break;
+        }
+        let frame = app.finish_raster()! {
+            _ => builtin.control.runtime_abort(),
+        }
+        check(frame.frame_number == last + 1u64);
+        last = frame.frame_number;
+    }
+    port.stop();
+    let status = worker.join()! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check(status == 0i32 and not port.busy.*);
+    check(app.backend.frame_count() == initial.frame_number + 240u64);
+}
+
+-- Requires a real Wayland surface, the native library and Vulkan 1.3.
+-- Deliberately sleep the UI without dispatching a single frame callback.
+test desktop_autonomous_compositor {
+    let enabled = std.env.env_var("SILVER_VULKAN_TEST") match {
+        value! => value.equals_str("1"),
+        error _ => false,
+    }
+    return while not enabled;
+    var win = silver_window.native.DesktopWindow.open("Track 1", 320u32, 100u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let cfg = window_config { title: "Track 1", width: 320u32, height: 100u32 }
+    let theme = Theme.silver_light();
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let spring = app.add_spring(SpringTrack.new(0.0f32, 140.0f32, 150.0f32, 22.0f32));
+    var gpu = win.gpu_queue();
+    check(gpu.available());
+    let port = app.raster.ref;
+    port.enabled.* = true;
+    port.gpu.* = true;
+    let (w, h) = win.physical_size();
+    app.fit_surface(w, h)! { _ => builtin.control.runtime_abort(), }
+    let renderer = app.backend.ref;
+    let commands = app.stream.ref;
+    let atlas = app.atlas.ref;
+    let device = gpu.ref;
+    let worker = unsafe { std.thread.spawn_unchecked(|| -> i32 {
+        port.serve(renderer, commands, atlas, -1i32, device)
+    }) }! { _ => builtin.control.runtime_abort(), }
+    let view = moving_button(spring)# { theme_ctx() => theme, }
+    let first = app.render_tree(view, null)! { _ => builtin.control.runtime_abort(), }
+    let layouts = app.layout_passes();
+    std.thread.sleep(std.time.Duration.from_millis(125u64));
+    let moving = app.presentation(spring);
+    check(moving.frame_number > first.frame_number and moving.velocity > 0.0f32);
+    check(moving.offset_x > 0.0f32 and moving.offset_x < 140.0f32);
+    check(app.retarget_spring(spring, 24.0f32));
+    var motion = TestMotion { y: 0.0f32 }
+    app.queue_animation(motion.ref)! { _ => builtin.control.runtime_abort(), }
+    let second = app.finish_raster()! { _ => builtin.control.runtime_abort(), }
+    let continued = app.presentation(spring);
+    check(continued.frame_number >= second.frame_number and continued.offset_x > 0.0f32);
+    std.thread.sleep(std.time.Duration.from_millis(1550u64));
+    let settled = app.presentation(spring);
+    check(settled.offset_x == 24.0f32 and settled.velocity == 0.0f32);
+    check(settled.frame_number > continued.frame_number);
+    std.thread.sleep(std.time.Duration.from_millis(60u64));
+    check(app.presentation(spring).frame_number == settled.frame_number);
+    check(app.layout_passes() == layouts);
+    let bounds? = app.rect_of_tag(23u32) else { builtin.control.runtime_abort(); }
+    check(app.hit_test_tag(Vec2.new(bounds.x + 2.0f32, bounds.y + 8.0f32)) matches null);
+    let hit? = app.hit_test_tag(Vec2.new(bounds.x + 26.0f32, bounds.y + 8.0f32)) else { builtin.control.runtime_abort(); }
+    check(hit == 23u32);
+    port.stop();
+    device.interrupt();
+    let status = worker.join()! { _ => builtin.control.runtime_abort(), }
+    check(status == 0i32);
+}
+
+fn moving_button(spring: u32) -> #[theme_ctx] UiNode {
+    hbox { button { "Move", spring_slot: spring, tag: 23u32, width: 85px, height: 44px }# }
+}
+
+fn phase_probe(log: *u64) -> #widget_wait CoroutineStep {
+    let tick = runtime.next_frame()#;
+    check(tick.timestamp_ns() == 20u64);
+    log.* = 1u64;
+    runtime.frame_yield()#;
+    log.* = 2u64;
+    runtime.frame_yield()#;
+    log.* = 3u64;
+    let .external_event(code) = pull_event()# else { builtin.control.runtime_abort(); }
+    log.* = code;
+    let _ = runtime.next_frame()#;
+    log.* = 5u64;
+    CoroutineStep.done
+}
+
+test scoped_frame_and_idle_waiters {
+    var log = 0u64;
+    let trace = log.ref;
+    var queue = scheduler.FrameScheduler.new();
+    let id = queue.mount(StackInstance.spawn(WidgetId.from_index(0usize), || phase_probe(trace)#), null);
+    check(queue.needs_frame());
+    queue.set_visible(id, false);
+    queue.pulse(control_chain.FrameTick.new(0.01f32, 1u64, 10u64));
+    queue.drain_input();
+    check(log == 0u64 and not queue.needs_frame());
+    queue.set_visible(id, true);
+    queue.pulse(control_chain.FrameTick.new(0.01f32, 2u64, 20u64));
+    queue.drain_input();
+    check(log == 1u64 and queue.has_idle());
+    queue.complete(id, 4u64);
+    queue.flush_updates();
+    queue.run_idle(50000u64);
+    check(log == 2u64 and queue.has_idle());
+    queue.run_idle(50000u64);
+    check(log == 4u64 and queue.needs_frame());
+    queue.pulse(control_chain.FrameTick.new(0.01f32, 3u64, 30u64));
+    queue.drain_input();
+    check(log == 5u64 and not queue.active(id));
+    queue.complete(id, 6u64);
+    queue.flush_updates();
+    check(log == 5u64);
+}
+
+struct ClockProbe {
+    frames: u32,
+    result: u64,
+    idles: u32,
+    ended: bool,
+}
+
+impl Component for ClockProbe {
+    fn view(*self) -> #[theme_ctx] UiNode {
+        hbox { button { "Clock", watch: 3u8, tag: 93u32, width: 110px, height: 40px }# }
+    }
+}
+
+impl dsl.Animator for ClockProbe {
+    fn sample(*self, slot: u32) -> dsl.Visual = dsl.Visual.offset(0.0f32, 0.0f32);
+}
+
+impl desktop.DesktopController for ClockProbe {
+    fn input(*self, event: WidgetEvent, win: *silver_window.native.DesktopWindow, pending: *DirtyMask) -> bool {
+        not (event matches .close_requested)
+    }
+    fn tick(*self, dt: f32) -> bool = false;
+    fn apply_dirty(*self, app: *SilverApp, mask: DirtyMask) -> !GuiErr void {}
+}
+
+fn clock_widget(model: *ClockProbe, app: *SilverApp) -> #widget_wait CoroutineStep {
+    var last = 0u64;
+    for _ in 0usize..3usize {
+        let tick = runtime.next_frame()#;
+        check(tick.timestamp_ns() > last);
+        last = tick.timestamp_ns();
+        model.frames.* += 1u32;
+    }
+    runtime.frame_yield()#;
+    model.idles.* += 1u32;
+    model.result.* = runtime.await_completion()#;
+    while true {
+        let ev = pull_event()#;
+        ev match {
+            .unmount => { model.ended.* = true; return CoroutineStep.done; },
+            _ => {},
+        }
+    }
+    CoroutineStep.done
+}
+
+fn clock_async(driver: *SilverLoopDriver) -> #[builtin.AsyncRuntimeOps, control_chain.SilverLoopOps, control_chain.render_dirty] void {
+    let tick = control_chain.SilverLoopOps.next_vsync()#.await;
+    check(tick.frame_index() > 0u64);
+    let id? = driver.owner(3u8) else { builtin.control.runtime_abort(); }
+    sleep_ns(80000000u64)#;
+    check(driver.post_completion(id, 73u64));
+    sleep_ns(40000000u64)#;
+    driver.request_close();
+}
+
+test desktop_shared_clock {
+    let enabled = std.env.env_var("SILVER_VULKAN_TEST") match {
+        value! => value.equals_str("1"),
+        error _ => false,
+    }
+    return while not enabled;
+    let win = silver_window.native.DesktopWindow.open("Silver clock", 320u32, 100u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let cfg = window_config { title: "Silver clock", width: 320u32, height: 100u32 }
+    let app = SilverApp.new_wgpu_fallback(cfg, Theme.silver_light())! { _ => builtin.control.runtime_abort(), }
+    let probe = ClockProbe { frames: 0u32, idles: 0u32, result: 0u64, ended: false }
+    var session = desktop.DesktopSession<ClockProbe>.new(win, app, probe);
+    session.watch_widget(3u8, clock_widget);
+    session.handle_close_requests();
+    let status = session.run_with(clock_async);
+    check(status == 0i32);
+    check(session.view.frames == 3u32 and session.view.idles == 1u32);
+    check(session.view.result == 73u64 and session.view.ended);
+}
+
+async effect delayed_widget();
+
+fn result_probe(log: *u64) -> #widget_wait CoroutineStep {
+    log.* = runtime.await_completion()#;
+    CoroutineStep.done
+}
+
+test watch_task_cancellation {
+    var result = 0u64;
+    var queue = scheduler.FrameScheduler.new();
+    let old = queue.mount(row_stack(1u64), null);
+    var events = SilverLoopDriver.new(8usize);
+    let driver = events.ref;
+    driver.owners[3usize].* = old;
+    var rt = LocalRuntime.new_virtual();
+    var dropped = false;
+    let flag = dropped.ref;
+    rt.block_on<void>(|| {
+        let _ = do {
+            var task = delayed_widget()#;
+            check(driver.bind_task(3u8, task.task_id())#);
+            yield_rounds(3usize)#;
+            driver.retire_watch(3usize)#;
+            check(flag.*);
+            let _ = task.await_checked()#;
+        }# {
+            async delayed_widget() => {
+                let _guard = UnmountProbe { dropped_flag: flag }
+                sleep_ns(5000000000u64)#;
+                builtin.control.runtime_abort();
+            },
+        }
+    });
+    check(rt.active_tasks() == 0usize and rt.snapshot().timers_active() == 0usize);
+    queue.unmount(old);
+    let log = result.ref;
+    let fresh = queue.mount(StackInstance.spawn(WidgetId.from_index(2usize), || result_probe(log)#), null);
+    driver.owners[3usize].* = fresh;
+    check(driver.post_completion(old, 1u64));
+    check(driver.post_completion(fresh, 2u64));
+    queue.import_completions(driver);
+    queue.flush_updates();
+    rt.block_on<void>(|| { driver.reap_finished(queue.ref)#; });
+    check(driver.owner(3u8) matches null);
+    check(result == 2u64);
 }

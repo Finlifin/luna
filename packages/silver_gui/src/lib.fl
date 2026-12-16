@@ -17,6 +17,13 @@ pub mod app;
 pub mod control_chain;
 pub mod dsl;
 pub mod runtime;
+pub mod scheduler;
+mod raster_port;
+pub mod desktop;
+
+pub use desktop.{DesktopController, DesktopSession}
+pub use scheduler.{FrameScheduler, KeyedList, ListId, SlotId, VirtualWindow}
+
 pub mod theme;
 pub mod style;
 
@@ -46,6 +53,7 @@ pub use control_chain.{
     run_spring_2d,
 }
 pub use dsl.{
+    Animator,
     Component,
     DirtyMask,
     State,
@@ -53,6 +61,7 @@ pub use dsl.{
     UiNode,
     UiNodeKind,
     UiProps,
+    Visual,
     button,
     card,
     components,
@@ -66,11 +75,11 @@ pub use dsl.{
     spacer,
     vbox,
 }
-pub use runtime.{CoroutineStep, DragSummary, StackInstance, WidgetEvent, WidgetFlags, WidgetId, drag_controller, pull_event}
+pub use runtime.{CoroutineStep, DragSummary, StackInstance, WidgetEvent, WidgetFlags, WidgetId, await_completion, drag_controller, frame_yield, next_frame, pull_event, widget_wait}
 pub use theme.{Theme, theme_ctx}
 
 -- Convenient top-level re-exports from independent Silver packages
-pub use silver_draw.{BackendKind, DualRenderBackend, FrameSubmission, SpringTrack}
+pub use silver_draw.{BackendKind, DualRenderBackend, FrameSubmission, PresentationState, SpringProperty, SpringTrack}
 pub use silver_i18n.{Direction, LocaleCtx, LocaleTag, MessageCatalog, locale_ctx}
 pub use silver_layout.{
     AlignItems,

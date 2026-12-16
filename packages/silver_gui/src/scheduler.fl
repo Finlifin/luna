@@ -1,0 +1,586 @@
+-- UI-thread owner of suspended widget stacks. Queue entries carry a generation
+-- so an old event can never resume a different widget in a recycled slot.
+use dsl.DirtyMask;
+use runtime.{StackInstance, Wake, WidgetEvent}
+use control_chain.{FrameTick, SilverLoopDriver}
+use std.collections.HashMap;
+use std.prelude.*;
+
+pub struct SlotId {
+    index: usize,
+    generation: u64,
+}
+
+derive Clone, Copy, Eq, Debug for SlotId;
+
+struct WidgetSlot {
+    stack: StackInstance,
+    generation: u64,
+    parent: ?SlotId,
+    depth: usize,
+    child: ?SlotId,
+    prev: ?SlotId,
+    next: ?SlotId,
+    pending: DirtyMask,
+    idle: bool,
+    visible: bool,
+    requested: bool,
+    linked: bool,
+    inbox: Vec<WidgetEvent>,
+    completions: Vec<u64>,
+    mounted: bool,
+}
+
+struct Delivery {
+    target: SlotId,
+    event: WidgetEvent,
+}
+
+derive Clone, Copy for Delivery;
+
+pub struct FrameScheduler {
+    lists: Vec<KeyedList>,
+    slots: Vec<WidgetSlot>,
+    spare: Vec<usize>,
+    urgent: Vec<Delivery>,
+    normal: Vec<SlotId>,
+    idle: Vec<SlotId>,
+    idle_head: usize,
+    frames: Vec<SlotId>,
+
+    retired: bool,
+    serial: u64,
+}
+
+impl FrameScheduler {
+    pub fn new() -> Self {
+        FrameScheduler {
+            lists: Vec<KeyedList>.new(),
+            slots: Vec<WidgetSlot>.new(),
+            spare: Vec<usize>.new(),
+            urgent: Vec<Delivery>.new(),
+            normal: Vec<SlotId>.new(),
+            idle: Vec<SlotId>.new(),
+            idle_head: 0usize,
+            frames: Vec<SlotId>.new(),
+
+            retired: false,
+            serial: 0u64,
+        }
+    }
+
+    pub fn allocated_slots(*self) -> usize = self.slots.len();
+
+    pub fn active(*self, id: SlotId) -> bool {
+        id.index < self.slots.len() and self.slots[id.index].mounted.* and self.slots[id.index].generation.* == id.generation
+    }
+
+    pub fn mount(*self, stack: StackInstance, parent: ?SlotId) -> SlotId
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.frames.buffer()) and kill(self.idle.buffer()) and kill(self.slots.buffer())
+                and kill(self.spare.buffer())
+                and connect(stack'cell, self)
+                and kill(.heap)
+                and system(),
+    {
+        var depth = 0usize;
+        if parent is owner? do {
+            if not self.active(owner) {
+                builtin.control.runtime_abort();
+            }
+            depth = self.slots[owner.index].depth.* + 1usize;
+        }
+        self.serial.* += 1u64;
+        let index = self.spare.pop().unwrap_or(self.slots.len());
+        let id = SlotId { index: index, generation: self.serial.* }
+        var sibling: ?SlotId = null;
+        if parent is owner? do {
+            sibling = self.slots[owner.index].child.*;
+            if sibling is other? do {
+                self.slots[other.index].prev.* = id;
+            }
+            self.slots[owner.index].child.* = id;
+        }
+        let slot = WidgetSlot {
+            child: null,
+            prev: null,
+            next: sibling,
+            stack: stack,
+            generation: id.generation,
+            parent: parent,
+            depth: depth,
+            pending: DirtyMask.empty(),
+            idle: false,
+            visible: true,
+            requested: false,
+            linked: false,
+            inbox: Vec<WidgetEvent>.new(),
+            completions: Vec<u64>.new(),
+            mounted: true,
+        }
+        if index == self.slots.len() {
+            self.slots.push(slot);
+        } else {
+            let _ = self.slots.replace(index, slot);
+        }
+        self.arm(id);
+        id
+    }
+
+    pub fn unmount(*self, id: SlotId)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.spare.buffer()) and kill(.heap) and system(),
+    {
+        return while not self.active(id);
+        self.slots[id.index].mounted.* = false;
+        while self.slots[id.index].child.* is child? do {
+            self.unmount(child);
+        }
+        let next = self.slots[id.index].next.*;
+        let prev = self.slots[id.index].prev.*;
+        if next is right? do {
+            self.slots[right.index].prev.* = prev;
+        }
+        prev match {
+            left? => {
+                self.slots[left.index].next.* = next;
+            },
+            null => {
+                if self.slots[id.index].parent.* is parent? do {
+                    self.slots[parent.index].child.* = next;
+                }
+            },
+        }
+        self.slots[id.index].stack.unmount();
+        self.retired.* = true;
+        self.spare.push(id.index);
+    }
+
+    fn import_completions(*self, driver: *SilverLoopDriver) {
+        var batch = Vec<control_chain.Completion>.new();
+        while driver.completions.* > 0usize {
+            let item = driver.completion_rx.try_recv()! { _ => break, }
+            driver.completions.* -= 1usize;
+            batch.push(item);
+        }
+        for i in 0usize..batch.len() {
+            let item = batch[i].*;
+            self.complete(item.owner, item.token);
+        }
+    }
+
+    pub fn post(*self, target: SlotId, event: WidgetEvent)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.urgent.buffer()) and kill(.heap) and system(),
+    {
+        return while not self.active(target);
+        self.urgent.push(Delivery { target: target, event: event });
+    }
+
+    pub fn invalidate(*self, id: SlotId, bit: u8)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.normal.buffer()) and kill(.heap) and system(),
+    {
+        var mask = DirtyMask.empty();
+        mask.mark(bit);
+        self.enqueue(id, mask);
+    }
+
+    pub fn enqueue(*self, id: SlotId, mask: DirtyMask)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.normal.buffer()) and kill(.heap) and system(),
+    {
+        return while not self.active(id) or not mask.any_dirty();
+        let queued = self.slots[id.index].pending.any_dirty() or self.slots[id.index].completions.len() > 0usize;
+        self.slots[id.index].pending.merge(mask);
+        return while queued;
+
+        self.queue_normal(id);
+    }
+
+    -- A completion carries the generation captured when its task started.
+    pub fn complete(*self, id: SlotId, token: u64)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.normal.buffer()) and kill(.heap) and system(),
+    {
+        return while not self.active(id);
+        let slot = self.slots[id.index];
+        let first = not slot.pending.any_dirty() and slot.completions.len() == 0usize;
+        slot.completions.push(token);
+        if first { self.queue_normal(id); }
+    }
+
+    fn queue_normal(*self, id: SlotId) {
+        -- Stable breadth order. Siblings take the append path.
+        let depth = self.slots[id.index].depth.*;
+        var pos = self.normal.len();
+        while pos > 0usize {
+            let prev = self.normal[pos - 1usize].*;
+            break while self.active(prev) and self.slots[prev.index].depth.* <= depth;
+            pos -= 1usize;
+        }
+        let _ = self.normal.insert(pos, id);
+    }
+
+    pub fn defer_idle(*self, id: SlotId)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.idle.buffer()) and kill(.heap) and system(),
+    {
+        return while not self.active(id) or self.slots[id.index].idle.*;
+        self.slots[id.index].idle.* = true;
+        self.idle.push(id);
+    }
+
+    pub fn ready(*self) -> bool = self.urgent.len() > 0usize or self.normal.len() > 0usize;
+    pub fn has_idle(*self) -> bool = self.idle_head.* < self.idle.len();
+
+    fn arm(*self, id: SlotId) {
+        let slot = self.slots[id.index];
+        let wake = slot.stack.wake();
+        if wake == Wake.idle {
+            self.defer_idle(id);
+        } else if wake == Wake.frame or slot.requested.* {
+            if not slot.linked.* and slot.visible.* {
+                slot.linked.* = true;
+                self.frames.push(id);
+            }
+        }
+    }
+
+    pub fn request_frame(*self, id: SlotId)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.frames.buffer()) and kill(self.idle.buffer()) and kill(.heap) and system(),
+    {
+        return while not self.active(id);
+        self.slots[id.index].requested.* = true;
+        self.arm(id);
+    }
+
+    pub fn set_visible(*self, id: SlotId, visible: bool)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.frames.buffer()) and kill(self.idle.buffer()) and kill(.heap) and system(),
+    {
+        return while not self.active(id) or self.slots[id.index].visible.* == visible;
+        self.slots[id.index].visible.* = visible;
+        if visible { self.arm(id); }
+    }
+
+    fn activate(*self, id: SlotId) {
+        if self.active(id) and self.slots[id.index].stack.wake() == Wake.event {
+            self.deliver(id, WidgetEvent.state_changed);
+        }
+    }
+
+    pub fn needs_frame(*self) -> bool = self.frames.len() != 0usize;
+
+    -- Detach the current batch before dispatch. Re-armed slots are eligible
+    -- only for the next pulse. Hidden slots rejoin through set_visible.
+    pub fn pulse(*self, tick: FrameTick)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.frames.buffer()) and kill(self.urgent.buffer()) and kill(.heap) and system(),
+    {
+
+        for i in 0usize..self.frames.len() {
+            let id = self.frames[i].*;
+            continue while not self.active(id);
+            let slot = self.slots[id.index];
+            slot.linked.* = false;
+            continue while not slot.visible.*;
+            slot.requested.* = false;
+            let event = if slot.stack.wake() == Wake.frame { WidgetEvent.vsync(tick) } else { WidgetEvent.frame_tick(tick.dt_secs()) }
+            self.post(id, event);
+        }
+        self.frames.clear();
+    }
+
+    fn accepts(wake: Wake, event: WidgetEvent) -> bool {
+        wake match {
+            .frame => event matches .vsync(_),
+            .idle => event matches .idle,
+            .completion => event matches .external_event(_),
+            .event => true,
+        }
+    }
+
+    fn deliver(*self, id: SlotId, event: WidgetEvent) {
+        return while not self.active(id);
+        let slot = self.slots[id.index];
+        let wake = slot.stack.wake();
+        if not Self.accepts(wake, event) {
+            -- A sleeping component keeps discrete input in order. Collapse
+            -- continuous samples and combine invalidations while it sleeps.
+            let count = slot.inbox.len();
+            if count != 0usize {
+                let tail = slot.inbox[count - 1usize];
+                event match {
+                    .pointer_sample(_, _) => {
+                        if tail.* matches .pointer_sample(_, _) { tail.* = event; return; }
+                    },
+                    .hover_tag(_) => {
+                        if tail.* matches .hover_tag(_) { tail.* = event; return; }
+                    },
+                    .state_update(mask) => {
+                        if tail.* is .state_update(old) do {
+                            var merged = old;
+                            merged.merge(mask);
+                            tail.* = WidgetEvent.state_update(merged);
+                            return;
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            slot.inbox.push(event);
+            return;
+        }
+        if not slot.stack.send(event) {
+            self.unmount(id);
+            return;
+        }
+        while self.slots[id.index].inbox.len() > 0usize {
+            let reason = self.slots[id.index].stack.wake();
+            break while reason == Wake.frame or reason == Wake.idle;
+            var cursor = 0usize;
+            while cursor < self.slots[id.index].inbox.len() {
+                if Self.accepts(reason, self.slots[id.index].inbox[cursor].*) { break; }
+                cursor += 1usize;
+            }
+            break while cursor == self.slots[id.index].inbox.len();
+            let next? = self.slots[id.index].inbox.remove(cursor) else { break; }
+            if not self.slots[id.index].stack.send(next) {
+                self.unmount(id);
+                return;
+            }
+        }
+        self.arm(id);
+    }
+
+    fn mirror_input(*self, driver: *SilverLoopDriver) {
+        return while not driver.listening.*;
+        for i in 0usize..self.urgent.len() {
+            let entry = self.urgent[i].*;
+            if self.active(entry.target) {
+                entry.event match {
+                    .vsync(_) => {},
+                    .frame_tick(_) => {},
+                    _ => { let _ = driver.push_event(entry.event); },
+                }
+            }
+        }
+    }
+
+    pub fn drain_input(*self)
+    where
+        outcomes
+            modify(self) and read(.heap) and write(.heap) and kill(self.urgent.buffer()) and kill(self.frames.buffer()) and kill(self.idle.buffer()) and kill(self.spare.buffer()) and kill(.heap) and system(),
+    {
+        for i in 0usize..self.urgent.len() {
+            let entry = self.urgent[i].*;
+            self.deliver(entry.target, entry.event);
+        }
+        self.urgent.clear();
+    }
+
+    pub fn flush_updates(*self)
+    where
+        outcomes
+            modify(self) and read(.heap) and write(.heap) and kill(self.normal.buffer()) and kill(self.frames.buffer()) and kill(self.idle.buffer()) and kill(self.spare.buffer()) and kill(.heap) and system(),
+    {
+
+        for i in 0usize..self.normal.len() {
+            let id = self.normal[i].*;
+            continue while not self.active(id);
+            let mask = self.slots[id.index].pending.*;
+            self.slots[id.index].pending.clear();
+            let count = self.slots[id.index].completions.len();
+            for j in 0usize..count {
+                break while not self.active(id);
+                let token = self.slots[id.index].completions[j].*;
+                self.deliver(id, WidgetEvent.external_event(token));
+            }
+            self.slots[id.index].completions.clear();
+            if mask.any_dirty() { self.deliver(id, WidgetEvent.state_update(mask)); }
+        }
+        self.normal.clear();
+    }
+
+    pub fn run_idle(*self, budget_us: u64)
+    where
+        outcomes
+            modify(self) and read(.heap) and write(.heap) and kill(self.idle.buffer()) and kill(self.frames.buffer()) and kill(self.spare.buffer()) and kill(.heap) and system(),
+    {
+        let start = std.time.Instant.now();
+        let end = self.idle.len();
+        while self.idle_head.* < end and not self.ready() and start.elapsed().as_micros().as(u64) < budget_us {
+            let id = self.idle[self.idle_head.*].*;
+            self.idle_head.* += 1usize;
+            continue while not self.active(id);
+            self.slots[id.index].idle.* = false;
+            self.deliver(id, WidgetEvent.idle);
+        }
+        if self.idle_head.* > 0usize {
+            let remaining = self.idle.len() - self.idle_head.*;
+            for i in 0usize..remaining {
+                self.idle[i].* = self.idle[i + self.idle_head.*].*;
+            }
+            self.idle.truncate(remaining);
+            self.idle_head.* = 0usize;
+        }
+    }
+}
+
+impl FrameScheduler {
+    fn shutdown(*self) {
+        for i in 0usize..self.slots.len() {
+            if self.slots[i].mounted.* and (self.slots[i].parent.* matches null) {
+                self.unmount(SlotId { index: i, generation: self.slots[i].generation.* });
+            }
+        }
+    }
+}
+
+impl Drop for FrameScheduler {
+    fn drop(*self) { self.shutdown(); }
+}
+
+-- Key identity belongs to the suspended instance, not to the order of its row.
+pub struct KeyedList {
+    order: Vec<u64>,
+    instances: HashMap<u64, SlotId>,
+    seen: HashMap<u64, bool>,
+    parent: ?SlotId,
+}
+
+impl KeyedList {
+    pub fn new(parent: ?SlotId) -> Self {
+        KeyedList { order: Vec<u64>.new(), instances: HashMap<u64, SlotId>.new(), seen: HashMap<u64, bool>.new(), parent: parent }
+    }
+
+    pub fn len(*self) -> usize = self.order.len();
+    pub fn slot(*self, key: u64) -> ?SlotId = self.instances.get(key);
+
+    pub fn at(*self, i: usize) -> ?SlotId {
+        return null while i >= self.order.len();
+        self.instances.get(self.order[i].*)
+    }
+}
+
+pub struct ListId {
+    index: usize,
+}
+
+derive Clone, Copy, Eq for ListId;
+
+impl FrameScheduler {
+    pub fn keyed_list(*self, parent: ?SlotId) -> ListId
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.lists.buffer()) and kill(.heap) and system(),
+    {
+        let id = ListId { index: self.lists.len() }
+        self.lists.push(KeyedList.new(parent));
+        id
+    }
+
+    pub fn list(*self, id: ListId) -> &self.lists.buffer() *KeyedList = self.lists[id.index];
+
+    -- Reject duplicate keys before touching live stacks. Retire outgoing rows
+    -- before mounting replacements to keep even a disjoint jump within capacity.
+    pub fn reconcile(*self, list: ListId, keys: Slice<u64>, build: %c fn(u64) -> StackInstance) -> bool
+    where
+        c: Type.vars.Closure,
+        outcomes
+            modify(self)
+                and read(keys'cell)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.lists.buffer())
+                and kill(self.spare.buffer())
+                and kill(self.frames.buffer()) and kill(self.idle.buffer()) and kill(self.slots.buffer())
+                and connect(build'cell, self)
+                and kill(.heap)
+                and system(),
+    {
+        if self.lists[list.index].parent.* is owner? do {
+            return false while not self.active(owner);
+        }
+        self.lists[list.index].seen.clear();
+        for i in 0usize..keys.len() {
+            let key = keys[i].*;
+            return false while self.lists[list.index].seen.contains_key(key);
+            let _ = self.lists[list.index].seen.insert(key, true);
+        }
+        for i in 0usize..self.lists[list.index].order.len() {
+            let key = self.lists[list.index].order[i].*;
+            continue while self.lists[list.index].seen.contains_key(key);
+            let id? = self.lists[list.index].instances.remove(key) else { continue; }
+            self.unmount(id);
+        }
+        self.lists[list.index].order.clear();
+        for i in 0usize..keys.len() {
+            let key = keys[i].*;
+            self.lists[list.index].order.push(key);
+            if self.lists[list.index].instances.get(key) is old? do {
+                continue while self.active(old);
+            }
+            let id = self.mount(build(key), self.lists[list.index].parent.*);
+            let _ = self.lists[list.index].instances.insert(key, id);
+        }
+        true
+    }
+
+    -- Index keys are suitable for a stable backing order. Sortable datasets
+    -- should pass persistent record IDs for the same range to reconcile.
+    pub fn virtual_list(*self, list: ListId, window: VirtualWindow, build: %c fn(u64) -> StackInstance) -> bool
+    where
+        c: Type.vars.Closure,
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.lists.buffer())
+                and kill(self.spare.buffer())
+                and kill(self.frames.buffer()) and kill(self.idle.buffer()) and kill(self.slots.buffer())
+                and connect(build'cell, self)
+                and kill(.heap)
+                and system(),
+    {
+        return false while window.start > window.end;
+        var keys = Vec<u64>.with_capacity(window.end - window.start);
+        for i in window.start..window.end {
+            keys.push(i.as(u64));
+        }
+        self.reconcile(list, keys.as_slice(), build)
+    }
+
+    pub fn clear_list(*self, list: ListId)
+    where
+        outcomes
+            modify(self) and read(.heap) and write(.heap) and kill(self.lists.buffer()) and kill(self.spare.buffer()) and kill(.heap) and system(),
+    {
+        for i in 0usize..self.lists[list.index].order.len() {
+            let id? = self.lists[list.index].at(i) else { continue; }
+            self.unmount(id);
+        }
+        self.lists[list.index].order.clear();
+        self.lists[list.index].instances.clear();
+    }
+}
+
+pub struct VirtualWindow {
+    pub start: usize,
+    pub end: usize,
+}
+
+derive Clone, Copy, Eq for VirtualWindow;
+
+impl VirtualWindow {
+    pub pure fn fit(total: usize, first: usize, visible: usize, overscan: usize) -> Self {
+        return VirtualWindow { start: 0usize, end: 0usize } while visible == 0usize;
+        let top = first.min(total.saturating_sub(visible));
+        VirtualWindow { start: top.saturating_sub(overscan), end: top.saturating_add(visible).saturating_add(overscan).min(total) }
+    }
+}

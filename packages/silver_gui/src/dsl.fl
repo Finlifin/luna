@@ -33,14 +33,24 @@ impl DirtyMask {
         DirtyMask { bits: 0u64 }
     }
 
+    pub fn merge(*self, other: DirtyMask) {
+        self.bits.* = builtin.math.bit_or(self.bits.*, other.bits);
+    }
+
     pub fn mark(*self, slot: u8) {
-        let shift = (slot % 64u8).as(u32);
+        if slot >= 64u8 {
+            builtin.control.runtime_abort();
+        }
+        let shift = slot.as(u32);
         let bit = (1u64).wrapping_shl(shift);
         self.bits.* = builtin.math.bit_or(self.bits.*, bit);
     }
 
     pub fn is_dirty(*self, slot: u8) -> bool {
-        let shift = (slot % 64u8).as(u32);
+        if slot >= 64u8 {
+            builtin.control.runtime_abort();
+        }
+        let shift = slot.as(u32);
         let bit = (1u64).wrapping_shl(shift);
         builtin.math.bit_and(self.bits.*, bit) != 0u64
     }
@@ -111,7 +121,29 @@ pub enum UiNodeKind {
 
 derive Clone, Copy, Eq, Debug for UiNodeKind;
 
+-- Motion slots are independent of event tags. Only paint is affected.
+pub struct Visual {
+    pub x: f32,
+    pub y: f32,
+    pub inset: f32,
+    pub tint: ?LinearColor,
+}
+
+derive Clone, Copy, Debug for Visual;
+
+impl Visual {
+    pub pure fn offset(x: f32, y: f32) -> Self = Visual { x: x, y: y, inset: 0.0f32, tint: null }
+}
+
+pub trait Animator {
+    fn sample(*self, slot: u32) -> Visual;
+}
+
 pub struct UiProps {
+    watch: ?u8,
+    binding: ?u32,
+    motion_slot: ?u32,
+    visual: Visual,
     style: LayoutStyle,
     fill: ?FillStyle,
     text_color: ?LinearColor,
@@ -120,6 +152,8 @@ pub struct UiProps {
     radius: ?f32,
     squircle: ?bool,
     elevated: bool,
+    single_line: bool,
+    text_align: f32,
     font_px: u16,
     tag: ?u32,
     progress_value: f32,
@@ -133,6 +167,10 @@ impl UiProps {
     pub pure fn default() -> Self {
         UiProps {
             style: LayoutStyle.default(),
+            watch: null,
+            binding: null,
+            motion_slot: null,
+            visual: Visual.offset(0.0f32, 0.0f32),
             fill: null,
             text_color: null,
             border_color: null,
@@ -140,6 +178,8 @@ impl UiProps {
             radius: null,
             squircle: null,
             elevated: false,
+            single_line: false,
+            text_align: 0.0f32,
             font_px: 14u16,
             tag: null,
             progress_value: 0.0f32,
@@ -234,6 +274,42 @@ impl ExtendedVariadicCollector for UiProps {
             inline if F == u16 {
                 s.grid_col_span = read_prop(u16, meta.structs.field_ptr(base_ptr, .grid_col_span));
             }
+        }
+        inline if Type.predicates.has_field(Ps, .watch) {
+            inline if meta.structs.FieldType(Ps, .watch) != u8 {
+                meta.compilation.err("watch expects a DirtyMask bit (u8)");
+            }
+            p.watch = read_prop(u8, meta.structs.field_ptr(base_ptr, .watch));
+        }
+        inline if Type.predicates.has_field(Ps, .binding) {
+            inline if meta.structs.FieldType(Ps, .binding) != u32 {
+                meta.compilation.err("binding expects u32");
+            }
+            p.binding = read_prop(u32, meta.structs.field_ptr(base_ptr, .binding));
+        }
+        inline if Type.predicates.has_field(Ps, .motion_slot) {
+            inline if meta.structs.FieldType(Ps, .motion_slot) != u32 {
+                meta.compilation.err("motion_slot expects u32");
+            }
+            p.motion_slot = read_prop(u32, meta.structs.field_ptr(base_ptr, .motion_slot));
+        }
+        inline if Type.predicates.has_field(Ps, .visual) {
+            inline if meta.structs.FieldType(Ps, .visual) != Visual {
+                meta.compilation.err("visual expects Visual");
+            }
+            p.visual = read_prop(Visual, meta.structs.field_ptr(base_ptr, .visual));
+        }
+        inline if Type.predicates.has_field(Ps, .single_line) {
+            inline if meta.structs.FieldType(Ps, .single_line) != bool {
+                meta.compilation.err("single_line expects bool");
+            }
+            p.single_line = read_prop(bool, meta.structs.field_ptr(base_ptr, .single_line));
+        }
+        inline if Type.predicates.has_field(Ps, .text_align) {
+            inline if meta.structs.FieldType(Ps, .text_align) != f32 {
+                meta.compilation.err("text_align expects f32");
+            }
+            p.text_align = read_prop(f32, meta.structs.field_ptr(base_ptr, .text_align));
         }
         p.style = s;
 
@@ -468,7 +544,8 @@ impl VariadicCollector for UiChildren {
                         children.push(elem);
                     } else {
                         inline if elem'type == ?UiNode {
-                            elem match {
+                            let child: ?UiNode = elem;
+                            child match {
                                 node? => children.push(node),
                                 null => {},
                             }
@@ -484,10 +561,7 @@ impl VariadicCollector for UiChildren {
 }
 
 fn owned_text(s: str) -> String {
-    String.from_str(s) match {
-        v! => v,
-        error _ => String.new(),
-    }
+    String.from_str(s)
 }
 
 -- ── Zero-Macro Declarative Widget Builders ───────────────────────────────────

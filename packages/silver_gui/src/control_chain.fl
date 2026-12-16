@@ -357,7 +357,24 @@ impl VsyncHub {
 
 -- ── SilverLoopDriver (Unified Event + VSync Bridge) ──────────────────────────
 
+struct Completion {
+    owner: scheduler.SlotId,
+    token: u64,
+}
+
+derive Clone, Copy for Completion;
+
 pub struct SilverLoopDriver {
+    completion_tx: Sender<Completion>,
+    completion_rx: Receiver<Completion>,
+    completions: usize,
+    owners: Array<?scheduler.SlotId, 64>,
+    tasks: Array<u64, 64>,
+    waiting: usize,
+    deadline: u64,
+    listening: bool,
+    close_pending: bool,
+    supervisor: u64,
     vsync: VsyncHub,
     tx: Sender<WidgetEvent>,
     rx: Receiver<WidgetEvent>,
@@ -369,13 +386,104 @@ impl SilverLoopDriver {
     pub fn new(event_capacity: usize) -> Self {
         let cap = if event_capacity == 0usize { 64usize } else { event_capacity };
         let (tx, rx) = channel<WidgetEvent>(cap);
+        let (completion_tx, completion_rx) = channel<Completion>(cap);
         SilverLoopDriver {
+            completion_tx: completion_tx, completion_rx: completion_rx, completions: 0usize,
+            owners: Array<?scheduler.SlotId, 64>.from_repeat(null),
+            tasks: Array<u64, 64>.from_repeat(0u64),
+            waiting: 0usize, deadline: 0u64, listening: false, close_pending: false, supervisor: 0u64,
             vsync: VsyncHub.new(),
             tx: tx,
             rx: rx,
             dirty_count: 0u64,
             active_anims: 0u32,
         }
+    }
+
+    -- UI-local async tasks capture the generational owner before awaiting.
+    -- A recycled watch bit can never receive its predecessor's completion.
+    pub fn owner(*self, watch: u8) -> ?scheduler.SlotId {
+        return null while watch >= 64u8;
+        self.owners[watch.as(usize)].*
+    }
+
+    pub fn post_completion(*self, owner: scheduler.SlotId, token: u64) -> bool {
+        self.completion_tx.try_send(Completion { owner: owner, token: token })! {
+            _ => return false,
+        }
+        self.completions.* += 1usize;
+        self.signal();
+        true
+    }
+
+    -- Each watch owns a task subtree. Cancel its previous generation before
+    -- replacement, including children parked on timers or frame waiters.
+    pub fn bind_task(*self, watch: u8, task_id: u64) -> #AsyncRuntimeOps bool {
+        let i = watch.as(usize);
+        if self.owner(watch) matches null { return false; }
+        let previous = self.tasks[i].*;
+        self.tasks[i].* = task_id;
+        if previous != 0u64 and previous != task_id { async_rt.cancel_task(previous)#; }
+        true
+    }
+
+    pub fn finish_task(*self, watch: u8, task_id: u64) {
+        if watch < 64u8 and self.tasks[watch.as(usize)].* == task_id {
+            self.tasks[watch.as(usize)].* = 0u64;
+        }
+    }
+
+    -- A coroutine can also exit on its own, with the DSL still mounted.
+    fn reap_finished(*self, queue: *scheduler.FrameScheduler) -> #builtin.AsyncRuntimeOps void {
+        return while not queue.retired.*;
+        queue.retired.* = false;
+        for i in 0usize..64usize {
+            if self.owners[i].* is owner? do {
+                if not queue.active(owner) { self.retire_watch(i)#; }
+            }
+        }
+    }
+
+    fn retire_watch(*self, bit: usize) -> #builtin.AsyncRuntimeOps void {
+        let task = self.tasks[bit].*;
+        self.tasks[bit].* = 0u64;
+        self.owners[bit].* = null;
+        if task != 0u64 { async_rt.cancel_task(task)#; }
+    }
+
+    fn finish_session(*self, status: i32) -> #AsyncRuntimeOps i32 {
+        let parent = self.supervisor.*;
+        self.supervisor.* = 0u64;
+        if parent != 0u64 { async_rt.cancel_task(parent)#; }
+        for i in 0usize..64usize {
+            if self.tasks[i].* != 0u64 { self.retire_watch(i)#; }
+            self.owners[i].* = null;
+        }
+        status
+    }
+
+    pub fn request_close(*self) {
+        self.close_pending.* = true;
+        self.signal();
+    }
+
+    fn signal(*self) {
+        let addr = self.waiting.*;
+        return while addr == 0usize;
+        self.waiting.* = 0usize;
+        let node = unsafe { raw_ptr(SyncWaitNode, addr) }
+        let _ = node.wake();
+    }
+
+    fn park(*self, deadline_ns: u64) -> #AsyncRuntimeOps void {
+        var node = SyncWaitNode.new(0usize);
+        let addr = unsafe { ptr_addr(node.ref) }
+        self.waiting.* = addr;
+        self.deadline.* = deadline_ns;
+        while not node.is_woken() {
+            AsyncRuntimeOps.suspend(builtin.TaskSuspension.waiter(addr))#;
+        }
+        self.waiting.* = 0usize;
     }
 
     pub fn push_event(*self, ev: WidgetEvent) -> bool {
@@ -403,6 +511,7 @@ impl SilverLoopDriver {
 
     pub fn mark_dirty(*self) {
         self.dirty_count.* = self.dirty_count.* + 1u64;
+        self.signal();
     }
 
     pub fn active_anims(*self) -> u32 {
@@ -414,6 +523,7 @@ impl SilverLoopDriver {
     }
 
     pub fn next_vsync_now(*self) -> #AsyncRuntimeOps FrameTick {
+        self.signal();
         self.vsync.wait_next_vsync()#
     }
 
