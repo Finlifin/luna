@@ -753,6 +753,7 @@ struct VariantGroup {
 pub struct Template {
     intrinsic: bool,
     groups: Vec<VariantGroup>,
+    labels: Vec<Vec<String>>,
     arities: Vec<usize>,
     record: bool,
     pos: usize,
@@ -908,6 +909,7 @@ impl Template {
             } else {
                 self.members.push(path);
                 let first = self.pending.len();
+                let labels = Vec<String>.new();
                 if self.record.* {
                     expect(s, p, ":");
                     self.pending.push(TypeUse.parse(s, p));
@@ -918,7 +920,23 @@ impl Template {
                         expect(s, p, ",");
                         break while take(s, p, ")");
                     }
+                } else if take(s, p, "{") {
+                    while true {
+                        let name = identifier(s, p);
+                        for j in 0usize..labels.len() {
+                            if labels[j].as_str() == name {
+                                s.reject(p.*, "duplicate variant field");
+                            }
+                        }
+                        labels.push(String.from_str(name));
+                        expect(s, p, ":");
+                        self.pending.push(TypeUse.parse(s, p));
+                        break while take(s, p, "}");
+                        expect(s, p, ",");
+                        break while take(s, p, "}");
+                    }
                 }
+                self.labels.push(labels);
                 self.arities.push(self.pending.len() - first);
             }
             break while take(s, p, "}");
@@ -1660,6 +1678,7 @@ impl Namespace {
         let decl = Template {
             intrinsic: false,
             groups: Vec<VariantGroup>.new(),
+            labels: Vec<Vec<String>>.new(),
             arities: Vec<usize>.new(),
             pos: start,
             record: record,

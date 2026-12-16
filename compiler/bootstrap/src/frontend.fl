@@ -1692,6 +1692,35 @@ struct Span {
 
 derive Clone, Copy for Span;
 
+fn field_index(names: Slice<String>, s: Input, pos: usize, name: str) -> usize {
+    for i in 0usize..names.len() {
+        return i while names[i].as_str() == name;
+    }
+    s.reject(pos, "unknown field")
+}
+
+fn field_spans(names: Slice<String>, s: Input, p: *usize) -> Vec<?Span> {
+    let spans = Vec<?Span>.new();
+    for i in 0usize..names.len() {
+        spans.push(null);
+    }
+    while not take(s, p, "}") {
+        let pos = p.*;
+        let name = identifier(s, p);
+        let index = field_index(names, s, pos, name);
+        if spans[index].*.is_some() {
+            s.reject(pos, "duplicate field initializer");
+        }
+        expect(s, p, ":");
+        let span = initializer(s, p.*);
+        spans[index].* = span;
+        p.* = span.end;
+        break while take(s, p, "}");
+        expect(s, p, ",");
+    }
+    spans
+}
+
 -- Find a field boundary without evaluating any initializer. The expression
 -- parser will validate each span in declaration order.
 fn initializer(s: Input, start: usize) -> Span {
@@ -1855,24 +1884,7 @@ impl Resolver {
         if not decl.record.* {
             s.reject(self.p.*, "expected struct");
         }
-        let spans = Vec<?Span>.new();
-        for i in 0usize..decl.members.len() {
-            spans.push(null);
-        }
-        while not take(s, self.p, "}") {
-            let pos = self.p.*;
-            let name = identifier(s, self.p);
-            let index = decl.index(s, pos, name);
-            if spans[index].*.is_some() {
-                s.reject(pos, "duplicate field initializer");
-            }
-            expect(s, self.p, ":");
-            let span = initializer(s, self.p.*);
-            spans[index].* = span;
-            self.p.* = span.end;
-            break while take(s, self.p, "}");
-            expect(s, self.p, ",");
-        }
+        let spans = field_spans(decl.members.as_slice(), s, self.p);
         let end = self.p.*;
         let values = Vec<usize>.new();
         for i in 0usize..spans.len() {
@@ -2109,10 +2121,22 @@ impl Resolver {
         let value = if count == 0usize {
             self.body.emit(.unit)
         } else {
-            expect(s, self.p, "(");
+            let named = take(s, self.p, "{");
+            let spans = if named {
+                field_spans(self.scope.*.declaration(id).labels[tag].as_slice(), s, self.p)
+            } else {
+                expect(s, self.p, "(");
+                Vec<?Span>.new()
+            }
+            let end = self.p.*;
             let parts = Vec<usize>.new();
             for i in 0usize..count {
-                if i > 0usize {
+                if named {
+                    if i >= spans.len() or spans[i].*.is_none() {
+                        s.reject(end, "missing variant field");
+                    }
+                    self.p.* = spans[i].*.unwrap().start;
+                } else if i > 0usize {
                     expect(s, self.p, ",");
                 }
                 let field = ty match {
@@ -2120,13 +2144,18 @@ impl Resolver {
                     _ => ty,
                 }
                 let v = self.expression(s, decls, 1usize, depth + 1usize, .expected = field);
-                if self.body.types[v].* != field {
+                skip(s, self.p);
+                if self.body.types[v].* != field or named and self.p.* != spans[i].*.unwrap().end {
                     s.reject(self.p.*, "variant argument type mismatch");
                 }
                 parts.push(v);
             }
-            let comma = take(s, self.p, ",");
-            expect(s, self.p, ")");
+            if named {
+                self.p.* = end;
+            } else {
+                let comma = take(s, self.p, ",");
+                expect(s, self.p, ")");
+            }
             ty match {
                 .product(index) => {
                     let first = self.body.args.len();
@@ -2156,12 +2185,40 @@ impl Resolver {
             } else {
                 self.payload(subject, ty, .tag = tag)
             }
-            expect(s, self.p, "(");
-            for i in 0usize..count {
-                if i > 0usize {
+            let named = take(s, self.p, "{");
+            let close = if named { "}" } else { ")" }
+            let seen = Vec<bool>.new();
+            if named {
+                for j in 0usize..count {
+                    seen.push(false);
+                }
+            } else {
+                expect(s, self.p, "(");
+            }
+            for ordinal in 0usize..count {
+                if ordinal > 0usize {
+                    if named {
+                        var at = self.p.*;
+                        let _ = take(s, at.ref, ",");
+                        break while take(s, at.ref, "}");
+                    }
                     expect(s, self.p, ",");
                 }
-                let pos = self.p.*;
+                var i = ordinal;
+                var pos = self.p.*;
+                if named {
+                    let label = identifier(s, self.p);
+                    i = field_index(self.scope.*.declaration(id).labels[tag].as_slice(), s, pos, label);
+                    if seen[i].* {
+                        s.reject(pos, "duplicate variant field pattern");
+                    }
+                    seen[i].* = true;
+                    if take(s, self.p, ":") {
+                        pos = self.p.*;
+                    } else {
+                        self.p.* = pos;
+                    }
+                }
                 let name = identifier(s, self.p);
                 continue while name == "_";
                 for j in mark..self.locals.len() {
@@ -2185,7 +2242,7 @@ impl Resolver {
                 self.locals.push(Local { start: pos, binding: binding });
             }
             let comma = take(s, self.p, ",");
-            expect(s, self.p, ")");
+            expect(s, self.p, close);
         }
         let result = self.match_arm(s, decls, depth, expected);
         self.leave(mark);
@@ -3068,19 +3125,21 @@ impl Resolver {
                                         }
                                     },
                                 }
-                            } else if take(s, self.p, "{") {
-                                let id = self.nominal(s, path.as_str(), start);
-                                self.construct(s, decls, id, depth + 1usize)
                             } else {
                                 let variant = self.scope.*.variant_path(self.files.*, self.owner.*, path.as_str(), start, self.subject.*);
                                 variant match {
                                     (id, tag)? => self.variant_value(s, decls, id, tag, depth),
                                     null => {
-                                        let callee = self.scope.*.callable(self.files.*, self.owner.*, path.as_str(), start, self.subject.*);
-                                        if take(s, self.p, "(") {
-                                            self.invoke(s, decls, callee, null, depth, Vec<?Argument>.new())
+                                        if take(s, self.p, "{") {
+                                            let id = self.nominal(s, path.as_str(), start);
+                                            self.construct(s, decls, id, depth + 1usize)
                                         } else {
-                                            self.function_value(s, decls, callee)
+                                            let callee = self.scope.*.callable(self.files.*, self.owner.*, path.as_str(), start, self.subject.*);
+                                            if take(s, self.p, "(") {
+                                                self.invoke(s, decls, callee, null, depth, Vec<?Argument>.new())
+                                            } else {
+                                                self.function_value(s, decls, callee)
+                                            }
                                         }
                                     },
                                 }

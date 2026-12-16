@@ -490,6 +490,16 @@ const N: i32 = read(.args = Pack { n: 42 });
 fn main() -> i32 { N }
 """
 
+NAMED_VARIANT = """enum Shape { dot, rect { w: i32, h: i32 } }
+fn measure(v: Shape) -> i32 {
+    v match {
+        .dot => 0,
+        .rect { h, w: x } => x * 10 + h,
+    }
+}
+fn main() -> i32 { measure(Shape.rect { h: 2, w: 4 }) }
+"""
+
 C_IMPORT = """^attrs.abi(.c)
 unsafe fn abs(n: i32) -> i32;
 fn main() -> i32 { unsafe { abs(-42) } }
@@ -1076,6 +1086,15 @@ fn main() -> i32 { let k = Key {} k.get() }
     "enum_group": (EVENTS + "fn read(e: Event) -> i32 = e match { .a => 42, .ab => 0, .off => 1 } fn main() -> i32 = read(Event.a.inner.data(2));",42),
     "enum_prefix": (EVENTS + "fn read(e: Event) -> i32 = e match { .a => 1, .ab => 42, .off => 0 } fn main() -> i32 = read(.ab.on);",42),
     "enum_leaf": (EVENTS + "fn read(e: Event) -> i32 = e match { .a.inner.data(n) => n, _ => 1 } fn main() -> i32 = read(.a.inner.data(42));",42),
+    "named_variant_reorder": (NAMED_VARIANT, 42),
+    "named_variant_single": (
+        "enum CodeErr { Invalid { pos: i32 } } fn read(c: CodeErr) -> i32 = c match { "
+        ".Invalid { pos } => pos, } fn main() -> i32 = read(CodeErr.Invalid { pos: 42 });", 42),
+    "named_variant_partial": (NAMED_VARIANT.replace("{ h, w: x }", "{ w: x }").replace("+ h", "+ 2"), 42),
+    "named_variant_missing": (NAMED_VARIANT.replace("h: 2, ", ""), None),
+    "named_variant_type": (NAMED_VARIANT.replace("h: 2", "h: false"), None),
+    "named_variant_unknown": (NAMED_VARIANT.replace("h: 2", "z: 2"), None),
+    "named_variant_positional": (NAMED_VARIANT.replace("{ h: 2, w: 4 }", "(4, 2)"), 42),
     "enum_group_unit": ("enum Flag { x, g.{ a, b }, y } fn get(f: Flag) -> i32 = f match { .g => 42, _ => 0 } fn main() -> i32 = get(Flag.g.b);",42),
     "enum_group_construct": (EVENTS + "fn main() -> i32 { let e: Event = .a; 42 }",None),
     "enum_group_missing": (EVENTS + "fn read(e: Event) -> i32 = e match { .a => 42, .off => 0 } fn main() -> i32 = read(.off);",None),
