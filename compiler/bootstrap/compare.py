@@ -112,7 +112,22 @@ G_SPEC = "impl Read for Cell<i32> { fn get(self) -> i32 = self.value; } "
 G_MAIN = "fn main() -> i32 { let c = Cell<i32> { value: 42 } c.get() }"
 
 PAIR_HEAD = "trait Kind {} struct Pair where A, B { a: A, b: B } "
+PICK = "trait Pick { fn pick(self, x: A) -> A where A; } "
+PICK_CELL = PICK + CELL + "impl Pick for Cell<T> where T { fn pick(self, x: U) -> U where U = x; } "
+PICK_MAIN = "fn main() -> i32 { let c = Cell<bool> { value: true } c.pick(42) }"
+
 CASES = {
+    "nested_stricter": ("trait Read {} " + PICK + "struct Tag {} impl Pick for Tag { fn pick(self, x: T) -> T where T :- Read = x; } fn main() -> i32 = 42;", None),
+    "nested_weaker": ("trait Read {} " + PICK.replace("where A;", "where A :- Read;") + "struct Tag {} impl Pick for Tag { fn pick(self, x: T) -> T where T = x; } fn main() -> i32 = 42;", 42),
+    "nested_same_bound": ("trait Read {} " + PICK.replace("where A;", "where A :- Read;") + "struct Tag {} impl Pick for Tag { fn pick(self, x: T) -> T where T :- Read = x; } fn main() -> i32 = 42;", 42),
+    "nested_inherent": (CELL + "impl Cell<T> where T { fn pick(self, x: U) -> U where U = x; } " + PICK_MAIN, 42),
+    "nested_trait": (PICK_CELL + PICK_MAIN, 42),
+    "nested_concrete": (PICK + "struct Tag {} impl Pick for Tag { fn pick(self, x: T) -> T where T = x; } fn main() -> i32 { let t = Tag {} t.pick(42) }", 42),
+    "nested_forward": (PICK_CELL + "fn apply(c: T) -> i32 where T :- Pick = c.pick(42); fn main() -> i32 = apply(Cell<bool> { value: true });", 42),
+    "nested_bound": (G_READ + G_LEAF + "impl Cell<T> where T { fn pick(self, x: U) -> i32 where U :- Read = x.get(); } fn main() -> i32 { let t = Cell<bool> { value: true } t.pick(Leaf { x: 42 }) }", 42),
+    "nested_outer": (G_READ + G_LEAF + "impl Cell<T> where T :- Read { fn pick(self, x: U) -> i32 where U = self.value.get(); } fn main() -> i32 { let c = Cell<Leaf> { value: Leaf { x: 42 } } c.pick(true) }", 42),
+    "nested_bad": (PICK + CELL + "impl Pick for Cell<T> where T { fn pick(self, x: U) -> T where U = self.value; } fn main() -> i32 = 42;", None),
+    "nested_mismatch": (PICK + "struct Tag {} impl Pick for Tag { fn pick(self, x: i32) -> i32 = x; } fn main() -> i32 = 42;", None),
     "generic_trait_cross": (PAIR_HEAD + "impl Kind for Pair<T, i32> where T {} impl Kind for Pair<bool, U> where U {} fn main() -> i32 = 42;", None),
     "generic_trait_disjoint": (PAIR_HEAD + "impl Kind for Pair<T, i32> where T {} impl Kind for Pair<U, bool> where U {} fn main() -> i32 = 42;", 42),
     "generic_trait_shared": (PAIR_HEAD + "impl Kind for Pair<T, T> where T {} impl Kind for Pair<A, B> where A, B {} fn main() -> i32 = 42;", None),

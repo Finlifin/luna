@@ -464,7 +464,15 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
                         }
                         let original = program.decls[source].*;
                         let pattern = original.subject.unwrap();
-                        let header: ?usize = if program.scope.open_definition(pattern) { original.clause } else { null }
+                        let header: ?usize = if program.scope.open_definition(pattern) {
+                            let inner = original.clause.unwrap();
+                            program.scope.headers[inner].parent.* match {
+                                parent? => parent,
+                                null => inner,
+                            }
+                        } else {
+                            null
+                        }
                         method = fl3.implementation(program.scope, files, packages, pattern, d.interface, header);
                         subject.push_str(program.scope.declaration(id).name.as_str());
                     },

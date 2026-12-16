@@ -270,10 +270,10 @@ fn verify_contracts(
         for j in 0usize..requirements.len() {
             let req = requirements[j];
             for i in req.first.*..req.first.* + req.count.* {
-                types[i].check_contract(scope, files, owner);
+                types[i].check_contract(scope, files, owner, req.clause.*);
             }
             req.result match {
-                ty? => ty.check_contract(scope, files, owner),
+                ty? => ty.check_contract(scope, files, owner, req.clause.*),
                 null => {},
             }
         }
@@ -295,15 +295,16 @@ fn verify_contracts(
                 if req.is_pure.* and not actual.is_pure {
                     source.reject(actual.start, "trait requires a pure method");
                 }
+                let inputs = scope.member_inputs(files, source, actual.start, req.clause.*, instance.clause, actual.clause);
                 let result = req.result match {
-                    ty? => ty.resolve(scope, files, owner, .subject = instance.subject),
+                    ty? => ty.resolve_in(scope, files, owner, req.clause.*, inputs.as_slice(), instance.subject),
                     null => ValueType.unit,
                 }
                 if actual.count != req.count.* or actual.result != result or actual.view != req.view.* or sig.receiver.* != req.receiver.* {
                     source.reject(actual.start, "incompatible trait method");
                 }
                 for n in 0usize..actual.count {
-                    let formal = types[req.first.* + n].resolve(scope, files, owner, .subject = instance.subject);
+                    let formal = types[req.first.* + n].resolve_in(scope, files, owner, req.clause.*, inputs.as_slice(), instance.subject);
                     if params[actual.first + n].* != formal {
                         source.reject(actual.start, "incompatible trait parameter");
                     }
@@ -582,13 +583,10 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 null => null,
             }
             if not is_test and take(s, p.ref, "where") {
-                if clause.is_some() {
-                    s.reject(p, "nested generic method clauses are unsupported");
+                if strategy.is_some() {
+                    s.reject(p, "generic generated methods are unsupported");
                 }
-                if contract.is_some() or strategy.is_some() {
-                    s.reject(p, "generic trait method clauses are unsupported");
-                }
-                let (head, end) = scope.clauses(s, p, owner);
+                let (head, end) = scope.clauses(s, p, owner, .parent = clause);
                 clause = head;
                 p = end;
             }
@@ -703,9 +701,6 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 subject = id;
             },
             null => {},
-        }
-        if interface.is_some() and sig.clause.*.is_some() and not scope.open_definition(subject.unwrap()) {
-            files[sig.owner.*].input().reject(sig.start.*, "generic trait method clauses are unsupported");
         }
         let variables = scope.variables(sig.clause.*);
         let first = params.len();
@@ -1410,13 +1405,15 @@ impl Resolver {
         let first = signature.first.*;
         let count = signature.count.*;
         let view = signature.view.*;
-        let result = signature.result match {
-            ty? => ty.contract_type(self.scope.*, self.files.*, owner, subject),
-            null => ValueType.unit,
+        let clause = signature.clause.*;
+        let inputs = self.scope.*.variables(clause);
+        let bindings = Vec<?Argument>.new();
+        for j in 0usize..inputs.len() {
+            bindings.push(null);
         }
         let args = Vec<usize>.new();
         for j in 0usize..count {
-            let formal = self.patterns[first + j].contract_type(self.scope.*, self.files.*, owner, subject);
+            let formal = self.patterns[first + j].contract_type(self.scope.*, self.files.*, owner, subject, clause, inputs.as_slice());
             let value = if j == 0usize {
                 if self.body.types[receiver].* == subject and formal != subject { self.reference(s, receiver) } else { receiver }
             } else {
@@ -1425,8 +1422,12 @@ impl Resolver {
                 }
                 self.expression(s, decls, 1usize, depth + 1usize, .expected = formal)
             }
-            if self.body.types[value].* != formal {
-                s.reject(self.p.*, "trait argument type mismatch");
+            let actual = self.body.types[value].*;
+            if actual != formal {
+                let header? = clause else { s.reject(self.p.*, "trait argument type mismatch"); }
+                if not self.scope.*.unify(formal, actual, bindings.as_slice(), .focus = header) {
+                    s.reject(self.p.*, "trait argument type mismatch");
+                }
             }
             self.retain(value, null);
             args.push(value);
@@ -1435,6 +1436,18 @@ impl Resolver {
             let _ = take(s, self.p, ",");
         }
         expect(s, self.p, ")");
+        for j in 0usize..bindings.len() {
+            let input? = bindings[j].* else { s.reject(self.p.*, "unresolved method parameter"); }
+            inputs[j].* = input;
+        }
+        clause match {
+            header? => self.scope.*.check_bounds(self.files.*, s, self.p.*, header, inputs.as_slice()),
+            null => {},
+        }
+        let result = self.contracts[interface][member].result match {
+            ty? => ty.contract_type(self.scope.*, self.files.*, owner, subject, clause, inputs.as_slice()),
+            null => ValueType.unit,
+        }
         let start = self.body.args.len();
         for j in 0usize..count {
             self.body.args.push(args[j].*);

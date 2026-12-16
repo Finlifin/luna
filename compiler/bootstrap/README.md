@@ -53,7 +53,7 @@ Value inputs can be inferred from nominal arguments and forwarded into
 other clauses or comptime parameters. Their declared domains determine
 the runtime literal types. FL3 symbols use the mathematical values.
 Only closed layouts reach LLVM. Clause defaults, general constraints,
-generic trait methods and result-directed inference remain open.
+generic generated methods and result-directed inference remain open.
 
 Runtime function values support positional inputs, including generic
 callback signatures, and value or void results. Taking a function address
@@ -152,8 +152,12 @@ evaluation and local binding scopes. Pointer results propagate parameter depende
 through calls and recursive groups. A single named return view can name
 a parameter or self. Returning a local address is rejected. Storage and
 aggregate dependencies are conservative. Full view expressions, pointer
-writes and methods with a second set
-of generic parameters inside a generic implementation remain open.
+writes and general dependent views remain open.
+
+Generic methods introduce a second set of inputs after those of the
+implementation. Trait checks compare rebased method parameters, including
+their domains and requirements. Receiver calls infer method inputs in
+concrete bodies and through generic trait bounds.
 
 Runtime traits support required methods on concrete and generic nominal
 subjects. Evidence lookup checks bounds recursively on matched arguments.
