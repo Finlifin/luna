@@ -25666,7 +25666,7 @@ fn local_requires_runtime(elab: &UnitElab<'_, '_, '_>, loc: LocalIdx) -> bool {
 
 /// Returns `true` if `expr_id` reads a runtime (non-comptime, non-env) local/parameter value
 /// in a value position (i.e. not inside `x'type` or a type-level normal form application).
-fn expr_uses_runtime_local(
+pub(crate) fn expr_uses_runtime_local(
     elab: &UnitElab<'_, '_, '_>,
     file: &OwnedFileHir,
     expr_id: OwnedExprId,

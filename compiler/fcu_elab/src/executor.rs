@@ -1299,6 +1299,17 @@ impl FcuElabExecutor {
             for (idx, fp) in fn_sig.params.iter().enumerate() {
                 if let crate::hir_repr::OwnedTyParamKind::Optional(_, _, def_expr) = &fp.ty.kind {
                     if !def_expr.is_none() {
+                        // Omitted arguments must obey the same stage boundary as
+                        // explicit arguments, even when all local calls override them.
+                        if fp.ty.is_comptime()
+                            && crate::exprs::expr_uses_runtime_local(&elab, &file, *def_expr)
+                        {
+                            return Err(ElabError::Failed(elab.emit_error(
+                                file.expr(*def_expr).span,
+                                Some(2268),
+                                "comptime parameter default reads a runtime value",
+                            )));
+                        }
                         let raw_pty = param_tys.get(idx).copied().unwrap_or(TermId::ANY_TYPE);
                         let pty = if rigid_terms.is_empty() {
                             raw_pty
