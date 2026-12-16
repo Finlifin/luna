@@ -752,6 +752,10 @@ impl Namespace {
         let p = cursor.ref;
         let params = Vec<Parameter>.new();
         while true {
+            if not params.is_empty() {
+                var look = p.*;
+                break while take(s, look.ref, "{") or take(s, look.ref, "=") or take(s, look.ref, ">");
+            }
             if take(s, p, "requires") {
                 let name = identifier(s, p);
                 var slot = 0usize;

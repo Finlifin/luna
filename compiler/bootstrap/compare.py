@@ -100,6 +100,14 @@ OTHER = "trait Other { fn get(*self) -> i32; } impl Other for Count { fn get(*se
 EVENTS = "enum Event { off, a.{ on, inner.{ data(i32), done }, }, ab.{ on }, } "
 
 CASES = {
+    "trailing_type": ("fn id(x: T) -> T where T: Type, { x } fn main() -> i32 = id(42);",42),
+    "trailing_record": ("struct Boxed where T: Type, { x: T } fn main() -> i32 { let a = Boxed<i32> { x: 42 } a.x }",42),
+    "trailing_bound": (bounded(clause="T: Type, requires T :- Read,").replace(", = x.get();",", { x.get() }"),42),
+    "implicit_named": ("fn add(x: i32, implicit y: i32) -> i32 = x + y; fn main() -> i32 = add(40, .y = 2);",42),
+    "implicit_early": ("fn add(x: i32, implicit comptime y: i32) -> i32 = x + y; fn main() -> i32 = add(40, .y = 2);",42),
+    "implicit_missing": ("fn add(x: i32, implicit y: i32) -> i32 = x + y; fn main() -> i32 = add(40);",None),
+    "implicit_extra": ("fn add(x: i32, implicit y: i32) -> i32 = x + y; fn main() -> i32 = add(40, 2);",None),
+    "implicit_stage": ("fn add(x: i32, implicit comptime y: i32) -> i32 = x + y; fn use_arg(z: i32) -> i32 = add(40, .y = z); fn main() -> i32 = use_arg(2);",None),
     "attribute_alias": ("use attrs.compilation.intrinsic_enum as op; ^op enum Op { a, b } fn main() -> i32 = 42;",42),
     "attribute_const": ("const marker = attrs.compilation.intrinsic_enum; ^marker enum Op { a, b } fn main() -> i32 = 42;",42),
     "attribute_call": ("pure comptime fn tag(b: bool) -> Object = { __flurry_intrinsic_enum: b } ^tag(true) enum Op { a,b } fn main() -> i32 = 42;",42),

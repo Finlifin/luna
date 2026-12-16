@@ -113,6 +113,7 @@ impl Program {
 }
 
 struct ParameterSource {
+    contextual: bool,
     early: bool,
     name: usize,
     fallback: ?usize,
@@ -123,6 +124,7 @@ derive Clone, Copy for ParameterSource;
 -- Default values are prepared in declaration scope even if every call
 -- supplies an override. A reference reads a previously prepared argument.
 enum DefaultValue {
+    contextual,
     previous(usize),
     absent,
     integer(u64, IntegerKind),
@@ -490,9 +492,10 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
             let first = names.len();
             if not is_test and not take(s, p.ref, ")") {
                 while true {
+                    let contextual = take(s, p.ref, "implicit");
                     let early = take(s, p.ref, "comptime");
-                    let optional = take(s, p.ref, ".");
-                    if (optional or early) and (contract.is_some() or strategy.is_some()) {
+                    let optional = not contextual and take(s, p.ref, ".");
+                    if (contextual or optional or early) and (contract.is_some() or strategy.is_some()) {
                         s.reject(p, "trait defaults are unsupported");
                     }
                     let address = take(s, p.ref, "*");
@@ -506,7 +509,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                     }
                     var fallback: ?usize = null;
                     if param == "self" {
-                        if early or optional or not nested or first != names.len() {
+                        if contextual or early or optional or not nested or first != names.len() {
                             s.reject(param_start, "invalid receiver");
                         }
                         receiver = true;
@@ -523,7 +526,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                             let _ = next(s, p.ref);
                         }
                     }
-                    names.push(ParameterSource { early: early, name: param_start, fallback: fallback });
+                    names.push(ParameterSource { contextual: contextual, early: early, name: param_start, fallback: fallback });
                     break while take(s, p.ref, ")");
                     expect(s, p.ref, ",");
                     break while take(s, p.ref, ")");
@@ -678,12 +681,12 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
             if early and ty != ValueType.boolean and ty != ValueType.text and ty.integer_kind().is_none() {
                 files[sig.owner.*].input().reject(names[j].name.*, "unsupported comptime domain");
             }
-            if interface.is_some() and (early or names[j].fallback.*.is_some()) {
+            if interface.is_some() and (early or names[j].contextual.* or names[j].fallback.*.is_some()) {
                 files[sig.owner.*].input().reject(names[j].name.*, "trait defaults are unsupported");
             }
             let fallback: ?DefaultValue = names[j].fallback.* match {
                 pos? => prepare_default(files[sig.owner.*].input(), pos, ty, scope.ref, parameters.as_slice(), params.as_slice(), first),
-                null => null,
+                null => if names[j].contextual.* { DefaultValue.contextual } else { null },
             }
             fallback match {
                 .previous(k)? => {
@@ -1477,6 +1480,7 @@ impl Resolver {
                 null => {
                     let fallback? = self.parameters[signature.first + i].fallback.* else { s.reject(self.p.*, "missing argument"); }
                     fallback match {
+                        .contextual => s.reject(self.p.*, "no implicit argument provider"),
                         .previous(index) => args[index].*,
                         .absent => {
                             let formal = self.params[signature.first + i].*;

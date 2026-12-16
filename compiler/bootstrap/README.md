@@ -18,8 +18,8 @@ The comparison checks frontend acceptance and global names with llvm-nm,
 links each object with clang and checks process results and rejection
 behavior. It does not require identical diagnostic text.
 
-Use a Rust Luna build from this branch at f8008de5 or later for
-contextual enum paths and evaluated intrinsic marker validation.
+Use a Rust Luna build from this branch at 86fafe4b or later for
+named comptime argument checks and evaluated intrinsic markers.
 
 This frontend accepts signed and unsigned integers of 8, 16, 32 and 64
 bits, isize, usize, bool and str in signatures. Nonnegative integer
@@ -34,7 +34,8 @@ supply overrides by name. Explicit inputs are evaluated in source order
 before missing defaults are supplied in declaration order. Supported
 defaults are integer, boolean and string literals, null and references to
 earlier copyable scalar inputs. General default expressions and trait
-defaults remain open.
+defaults remain open. Explicit named arguments can supply implicit
+parameters, including comptime inputs. Implicit provider lookup is pending.
 
 A runtime function or inherent method can receive integer, bool and str
 comptime parameters from literals or earlier comptime inputs. Each reachable
