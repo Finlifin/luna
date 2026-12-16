@@ -1,0 +1,33 @@
+#!/bin/sh
+set -eu
+start=$PWD
+cd "$(dirname "$0")/../../.."
+demo=tmp/demos/csv_editor
+out=$demo/target/luna
+binary="$PWD/$out/csv_editor"
+backend=$out/libsilver_window.so
+compiler=target/cargo/debug/luna
+
+# Reuse the local build on ordinary launches. Force a clean check after
+# deleting sources or changing build flags with LEDGER_REBUILD=1.
+needs_build() {
+    [ "${LEDGER_REBUILD:-0}" = 1 ] || [ ! -x "$binary" ] || [ ! -f "$backend" ] ||
+    [ "$compiler" -nt "$binary" ] ||
+    [ -n "$(find packages library ecosystem "$demo" -name target -prune -o \
+        -name '*.fl' -newer "$binary" -print -quit)" ] ||
+    [ -n "$(find packages/silver_window/native -type f -newer "$backend" -print -quit)" ]
+}
+
+if needs_build; then
+    echo 'Ledger: building the Wayland backend...' >&2
+    packages/silver_window/native/build.sh
+    mkdir -p "$out"
+    lib=$(mktemp "$out/.libsilver_window.XXXXXX")
+    trap 'rm -f "$lib"' EXIT
+    install -m 755 packages/silver_window/target/native/libsilver_window.so "$lib"
+    echo 'Ledger: building the csv_editor...' >&2
+    "$compiler" build "$demo" --release
+    mv -f "$lib" "$backend"
+fi
+cd "$start"
+exec "$binary" "$@"

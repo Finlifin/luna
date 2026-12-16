@@ -1,0 +1,29 @@
+use silver_gui.SpringState;
+use std.prelude.*;
+
+struct Motion {
+    pulse: SpringState,
+    status: SpringState,
+    hover: ?u32,
+    pressed: ?u32,
+}
+
+impl Motion {
+    fn new() -> Self {
+        Motion { pulse: SpringState.at_rest(0.0f32), status: SpringState.at_rest(0.0f32), hover: null, pressed: null }
+    }
+
+    fn flash(*self) {
+        self.pulse.* = SpringState.at_rest(1.0f32);
+    }
+
+    fn notify(*self) {
+        self.status.* = SpringState.at_rest(1.0f32);
+    }
+
+    fn tick(*self, dt: f32) -> bool {
+        let a = self.pulse.advance(0.0f32, 215.0f32, 22.0f32, dt);
+        let b = self.status.advance(0.0f32, 125.0f32, 18.0f32, dt);
+        a or b
+    }
+}

@@ -1,0 +1,72 @@
+use editor.bindings.{CONTENT, SELECTION, row_signal}
+use data.{Sheet, sample}
+use editor.Editor;
+use editor.layout.{H, INSPECT, W, mount}
+use silver_gui.{DesktopController, DirtyMask, GuiErr}
+use std.prelude.*;
+
+fn run() -> !GuiErr void {
+    let text = sample(50000usize);
+    let sheet? = Sheet.open(text.as_str()) else { builtin.control.runtime_abort(); }
+    var model = Editor.new(sheet, String.from_str("Orders"));
+    var app = mount();
+    app.fit_surface(W, H)!;
+    let _ = app.render_component(model.ref)!;
+    var mask = DirtyMask.empty();
+
+    let slots = app.allocated_slots();
+    let builds = app.full_rebuilds();
+    let layouts = app.layout_passes();
+    for pass in 0usize..2usize {
+        mask.clear();
+        if pass == 0usize {
+            mask.mark(CONTENT);
+        } else {
+            mask.mark(SELECTION);
+            mask.mark(row_signal(model.sheet.row - model.sheet.top));
+        }
+        for i in 0usize..120usize {
+            let start = std.time.Instant.now();
+            if pass == 0usize {
+                model.scroll(397i32);
+            } else {
+                assert(model.sheet.replace(if i % 2usize == 0usize { "Alpha" } else { "Beta" }));
+            }
+            model.apply_dirty(app.ref, mask)!;
+            let _ = app.animate(model.ref)!;
+            let us = start.elapsed().as_micros().as(u64);
+            std.fmt.println("frame {} {}", pass, us)! {
+                _ => return,
+            }
+        }
+    }
+    std.fmt.println("rows {} slots {} rebuilds {} layouts {}", model.sheet.table.row_count(), slots, app.full_rebuilds(), app.layout_passes())! {
+        _ => return,
+    }
+    assert(slots == app.allocated_slots());
+    assert(builds == app.full_rebuilds());
+    assert(layouts == app.layout_passes());
+    for pass in 2usize..4usize {
+        for i in 0usize..120usize {
+            let start = std.time.Instant.now();
+            if pass == 2usize {
+                if i % 30usize == 0usize {
+                    app.transition_width(INSPECT, (i % 60usize == 0usize).select(0.0f32, 248.0f32))!;
+                }
+                let _ = app.step_layout(0.016f32)!;
+            } else {
+                if i % 15usize == 0usize {
+                    model.motion.flash();
+                }
+                let _ = model.tick(0.016f32);
+            }
+            let _ = app.animate(model.ref)!;
+            let us = start.elapsed().as_micros().as(u64);
+            std.fmt.println("frame {} {}", pass, us)! {
+                _ => return,
+            }
+        }
+    }
+    assert(slots == app.allocated_slots());
+    assert(builds == app.full_rebuilds());
+}

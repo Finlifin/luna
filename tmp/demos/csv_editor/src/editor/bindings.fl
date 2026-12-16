@@ -1,0 +1,74 @@
+use data.{COLS, ROWS, column_name, preview}
+use editor.{Editor, Mode}
+use editor.layout.{ADDRESS, CAPTION, CELL, DETAIL, DIRTY, EDIT, FIELD, HEAD, INSPECT, POSITION, RANGE, ROW, STATUS}
+use silver_gui.style.linear_rgb;
+use silver_gui.{DirtyMask, GuiErr, SilverApp}
+use std.prelude.*;
+use styles.{MINT, MUTED, NIGHT, TEAL, WHITE}
+
+-- Row signals are coalesced across all events arriving before presentation.
+fn row_signal(index: usize) -> u8 = 4u8 + index.as(u8);
+
+const CONTENT: u8 = 0u8;
+const SELECTION: u8 = 1u8;
+const REFLOW: u8 = 2u8;
+
+impl Editor {
+    fn update_table(*self, app: *SilverApp, mask: DirtyMask) -> !GuiErr void {
+        for i in 0usize..ROWS {
+            continue while not mask.is_dirty(CONTENT) and not mask.is_dirty(row_signal(i));
+            let r = self.sheet.top.* + i;
+            let number = if r < self.sheet.table.row_count() { std.fmt.format("{}", r + 1usize) } else { String.new() }
+            app.set_label(ROW + i.as(u32), number.as_str(), linear_rgb(MUTED))!;
+            for j in 0usize..COLS {
+                let value = preview(self.sheet.table.get(r, self.sheet.left.* + j).unwrap_or(""), 18usize);
+                app.set_label(CELL + (i * COLS + j).as(u32), value.as_str(), linear_rgb(NIGHT))!;
+            }
+        }
+        return while not mask.is_dirty(CONTENT);
+        let range = self.range_label();
+        app.set_label(RANGE, range.as_str(), linear_rgb(MUTED))!;
+    }
+
+    fn refresh(*self, app: *SilverApp, mask: DirtyMask) -> !GuiErr void {
+        if mask.is_dirty(REFLOW) {
+            app.transition_width(INSPECT, self.panel.*.select(248.0f32, 0.0f32))!;
+        }
+        if mask.is_dirty(CONTENT) or mask.is_dirty(SELECTION) {
+            self.update_table(app, mask)!;
+        }
+        if mask.is_dirty(SELECTION) or mask.is_dirty(CONTENT) {
+            let position = std.fmt.format("Row  {}   /   {}", self.sheet.row.* + 1usize, self.sheet.table.row_count());
+            app.set_label(POSITION, position.as_str(), linear_rgb(NIGHT))!;
+            for j in 0usize..COLS {
+                let key = column_name(self.sheet.left.* + j);
+                let value = preview(self.sheet.table.get(self.sheet.row.*, self.sheet.left.* + j).unwrap_or(""), 24usize);
+                app.set_label(HEAD + j.as(u32), key.as_str(), linear_rgb(MUTED))!;
+                app.set_label(CAPTION + j.as(u32), key.as_str(), linear_rgb(TEAL))!;
+                app.set_label(DETAIL + j.as(u32), value.as_str(), linear_rgb(NIGHT))!;
+            }
+        }
+        let coord = if self.mode.* == Mode.jump { String.from_str("Go to row") } else { self.address() }
+        let browsing = self.mode.* == Mode.browse;
+        let value = if browsing { preview(self.sheet.current(), 92usize) } else { self.draft.visible() }
+        app.set_label(ADDRESS, coord.as_str(), linear_rgb(WHITE))!;
+        app.set_label(FIELD, value.as_str(), linear_rgb(NIGHT))!;
+        app.set_label(EDIT, if browsing { "Edit   F2" } else { "Apply" }, linear_rgb(TEAL))!;
+        let state = if self.sheet.edited() {
+            "Edited"
+        } else if self.sheet.saved.* == 0u64 {
+            "Original"
+        } else {
+            "Saved"
+        }
+        app.set_label(DIRTY, state, linear_rgb(MINT))!;
+        let hint = if self.notice.len() > 0usize {
+            self.notice.as_str()
+        } else if browsing {
+            "Type to replace    ·    Enter to edit    ·    Ctrl S to save a copy"
+        } else {
+            "Enter to apply    ·    Esc to cancel"
+        }
+        app.set_label(STATUS, hint, linear_rgb(MUTED))!;
+    }
+}

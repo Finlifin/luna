@@ -1,0 +1,207 @@
+mod bindings;
+mod controller;
+mod effects;
+mod layout;
+
+use data.{COLS, ROWS, Sheet, preview}
+use motion.Motion;
+use std.prelude.*;
+
+enum Mode {
+    browse,
+    edit,
+    jump,
+}
+
+derive Clone, Copy, Eq for Mode;
+
+struct Buffer {
+    left: String,
+    right: Vec<char>,
+}
+
+impl Buffer {
+    fn new() -> Self = Buffer { left: String.new(), right: Vec<char>.new() }
+
+    fn reset(*self, value: str) {
+        self.left.clear();
+        self.right.clear();
+        self.left.push_str(value);
+    }
+
+    fn insert(*self, ch: char) {
+        self.left.push_char(ch);
+    }
+
+    fn backward(*self) {
+        let ch? = self.left.pop_char() else { return; }
+        self.right.push(ch);
+    }
+
+    fn forward(*self) {
+        let ch? = self.right.pop() else { return; }
+        self.left.push_char(ch);
+    }
+
+    -- Keep the caret on screen even when a pasted field spans many lines.
+    fn visible(*self) -> String {
+        let end = self.left.len();
+        var start = end.saturating_sub(48usize);
+        var out = String.new();
+        if start > 0usize {
+            out.push_str("…");
+        }
+        while start < end {
+            let b = self.left.as_bytes()[start].*;
+            if b >= 128u8 and b < 192u8 {
+                start += 1usize;
+                continue;
+            }
+            if self.left.as_str().slice(start.as(u64), end.as(u64)) is part? do {
+                out.push_str(part);
+                break;
+            }
+            start += 1usize;
+        }
+        out.push_str("│");
+        var i = self.right.len();
+        let stop = i.saturating_sub(24usize);
+        while i > stop {
+            i -= 1usize;
+            out.push_char(self.right[i].*);
+        }
+        if stop > 0usize {
+            out.push_str("…");
+        }
+        preview(out.as_str(), 80usize)
+    }
+
+    fn contents(*self) -> String {
+        var result = String.from_str(self.left.as_str());
+        var i = self.right.len();
+        while i > 0usize {
+            i -= 1usize;
+            result.push_char(self.right[i].*);
+        }
+        result
+    }
+}
+
+struct Editor {
+    sheet: Sheet,
+    name: String,
+    draft: Buffer,
+    mode: Mode,
+    panel: bool,
+    closing: bool,
+    notice: String,
+    motion: Motion,
+}
+
+impl Editor {
+    fn new(sheet: Sheet, name: String) -> Self {
+        Editor {
+            sheet: sheet,
+            name: name,
+            draft: Buffer.new(),
+            mode: Mode.browse,
+            panel: true,
+            closing: false,
+            notice: String.new(),
+            motion: Motion.new(),
+        }
+    }
+
+    fn begin(*self, keep: bool) {
+        if keep {
+            self.draft.reset(self.sheet.current());
+        } else {
+            self.draft.reset("");
+        }
+        self.mode.* = Mode.edit;
+    }
+
+    fn jump(*self) {
+        self.draft.reset("");
+        self.mode.* = Mode.jump;
+    }
+
+    fn finish(*self) -> bool {
+        return true while self.mode.* == Mode.browse;
+        let value = self.draft.contents();
+        if self.mode.* == Mode.jump {
+            var row = 0usize;
+            for ch in value.as_str().chars() {
+                if ch < '0' or ch > '9' {
+                    row = 0usize;
+                    break;
+                }
+                row = row.saturating_mul(10usize).saturating_add(ch.as(usize) - 48usize);
+            }
+            if row == 0usize or row > self.sheet.table.row_count() {
+                self.note("Enter a valid row number");
+                return false;
+            }
+            self.sheet.select(row - 1usize, self.sheet.col.*);
+        } else if not self.sheet.replace(value.as_str()) {
+            self.note("Unable to edit this field");
+            return false;
+        }
+        self.mode.* = Mode.browse;
+        self.motion.flash();
+        true
+    }
+
+    fn note(*self, message: str) {
+        self.notice.clear();
+        self.notice.push_str(message);
+        self.motion.notify();
+    }
+
+    fn save(*self) {
+        return while not self.finish();
+        let path? = self.sheet.save_copy(self.name.as_str()) else {
+            self.note("Save failed · check folder permissions");
+            return;
+        }
+        let status = std.fmt.format("Saved   {}", path.as_str());
+        self.note(status.as_str());
+        self.closing.* = false;
+    }
+
+    fn move_by(*self, dr: i32, dc: i32) {
+        return while not self.finish();
+        let r = (self.sheet.row.*.as(i64) + dr.as(i64)).max(0i64).as(usize);
+        let c = (self.sheet.col.*.as(i64) + dc.as(i64)).max(0i64).as(usize);
+        self.sheet.select(r, c);
+        self.motion.flash();
+    }
+
+    fn scroll(*self, amount: i32) {
+        return while not self.finish();
+        let next = (self.sheet.top.*.as(i64) + amount.as(i64)).max(0i64);
+        self.sheet.scroll(next.as(usize));
+        self.motion.flash();
+    }
+
+    fn select_slot(*self, index: usize) {
+        return while index >= ROWS * COLS;
+        let row = self.sheet.top.* + index / COLS;
+        let col = self.sheet.left.* + index % COLS;
+        return while self.sheet.table.get(row, col) matches null;
+        if row == self.sheet.row.* and col == self.sheet.col.* and self.mode.* == Mode.browse {
+            self.begin(true);
+        } else {
+            return while not self.finish();
+            self.sheet.select(row, col);
+        }
+        self.motion.flash();
+    }
+
+    fn request_close(*self) -> bool {
+        return false while self.closing.* or (not self.sheet.edited() and self.mode.* != Mode.edit);
+        self.closing.* = true;
+        self.note("Unsaved edits    ·    Ctrl S to save a copy    /    Close again to discard");
+        true
+    }
+}

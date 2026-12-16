@@ -1,0 +1,131 @@
+use data.{Sheet, sample}
+use editor.Editor;
+use editor.layout.{CELL, INSPECT, mount}
+use std.prelude.*;
+
+test ledger_layout {
+    let text = sample(100usize);
+    let sheet? = Sheet.open(text.as_str()) else { builtin.control.runtime_abort(); }
+    var model = Editor.new(sheet, String.from_str("Test"));
+    var app = mount();
+    app.fit_surface(1120u32, 736u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let _ = app.render_component(model.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let r? = app.rect_of_tag(CELL) else { builtin.control.runtime_abort(); }
+    assert(r.width > 110.0f32);
+    assert(app.hit_test_tag(r.center()).contains(CELL));
+    app.transition_width(INSPECT, 0.0f32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let _ = app.step_layout(0.05f32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let _ = app.animate(model.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let mid? = app.rect_of_tag(CELL) else { builtin.control.runtime_abort(); }
+    assert(mid.width > r.width);
+    assert(app.hit_test_tag(mid.center()).contains(CELL));
+    app.transition_width(INSPECT, 248.0f32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var settled = false;
+    for i in 0usize..50usize {
+        let more = app.step_layout(0.016f32)! {
+            _ => builtin.control.runtime_abort(),
+        }
+        if not more {
+            settled = true;
+            break;
+        }
+    }
+    let _ = app.animate(model.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(settled);
+    let restored? = app.rect_of_tag(CELL) else { builtin.control.runtime_abort(); }
+    assert(restored.width == r.width);
+    assert(app.full_rebuilds() == 1u64);
+}
+
+test history_and_csv {
+    var sheet? = Sheet.open("one,two\nx\n") else { builtin.control.runtime_abort(); }
+    sheet.select(0usize, 1usize);
+    assert(sheet.replace("中,文\n\"ok\""));
+    let encoded = sheet.table.to_csv_string();
+    var loaded? = Sheet.open(encoded.as_str()) else { builtin.control.runtime_abort(); }
+    loaded.select(0usize, 1usize);
+    assert(String.from_str(loaded.current()).equals_str("中,文\n\"ok\""));
+    sheet.select(1usize, 1usize);
+    assert(sheet.col == 0usize);
+    assert(sheet.revert(false));
+    assert(not sheet.edited());
+    assert(sheet.col == 1usize);
+    assert(sheet.revert(true));
+    assert(sheet.edited());
+    assert(sheet.revert(false));
+    assert(sheet.replace("new branch"));
+    assert(not sheet.revert(true));
+}
+
+test cursor_and_jump {
+    let text = sample(100usize);
+    let sheet? = Sheet.open(text.as_str()) else { builtin.control.runtime_abort(); }
+    var model = Editor.new(sheet, String.from_str("test"));
+    model.jump();
+    model.draft.reset("101");
+    assert(not model.finish());
+    model.draft.reset("100");
+    assert(model.finish());
+    assert(model.sheet.top == 84usize);
+    model.begin(false);
+    model.draft.reset("甲乙");
+    model.draft.backward();
+    model.draft.insert('丙');
+    model.draft.forward();
+    assert(model.finish());
+    assert(String.from_str(model.sheet.current()).equals_str("甲丙乙"));
+    assert(model.request_close());
+    assert(not model.request_close());
+}
+
+test exclusive_export {
+    var sheet? = Sheet.open("a,b\nc,d") else { builtin.control.runtime_abort(); }
+    assert(sheet.replace("new, value"));
+    let first? = sheet.save_copy("/tmp/ledger-export-test") else { builtin.control.runtime_abort(); }
+    assert(not sheet.edited());
+    assert(sheet.replace("second"));
+    let second? = sheet.save_copy("/tmp/ledger-export-test") else { builtin.control.runtime_abort(); }
+    assert(not first.equals_str(second.as_str()));
+    let text = std.fs.read_to_string(first.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    std.fs.remove_file(first.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    std.fs.remove_file(second.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var loaded? = Sheet.open(text.as_str()) else { builtin.control.runtime_abort(); }
+    assert(String.from_str(loaded.current()).equals_str("new, value"));
+}
+
+test wide_and_long {
+    let sheet? = Sheet.open("1,2,3,4,5,6,7,8\n9,10") else { builtin.control.runtime_abort(); }
+    var model = Editor.new(sheet, String.from_str("Wide"));
+    model.move_by(0i32, 7i32);
+    assert(model.address().equals_str("H1"));
+    assert(model.sheet.left == 2usize);
+    model.begin(false);
+    model.draft.reset("甲乙丙丁甲乙丙丁甲乙丙丁甲乙丙丁甲乙丙丁x");
+    let view = model.draft.visible();
+    assert(view.equals_str("…乙丙丁甲乙丙丁甲乙丙丁甲乙丙丁x│"));
+    model.move_by(1i32, 0i32);
+    assert(model.address().equals_str("B2"));
+    assert(model.sheet.left == 1usize);
+    model.history(false);
+    assert(model.address().equals_str("H1"));
+}

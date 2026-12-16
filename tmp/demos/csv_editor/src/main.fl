@@ -1,0 +1,52 @@
+use std.prelude.*;
+
+mod data;
+mod editor;
+mod motion;
+mod styles;
+mod tests;
+
+use data.{Sheet, sample}
+use editor.Editor;
+use editor.layout.mount;
+
+mod bench;
+
+use editor.layout.{H, W}
+use silver_desktop.DesktopWindow;
+use silver_gui.DesktopSession;
+
+fn fail(message: str) -> i32 {
+    std.fmt.println("Ledger  {}", message)! {
+        _ => return 1i32,
+    }
+    1i32
+}
+
+pub fn main() -> i32 {
+    let args = std.env.args()! {
+        _ => return fail("Cannot read arguments"),
+    }
+    let custom = args.len() > 1usize;
+    let name = if custom { String.from_str(args[1usize].as_str()) } else { String.from_str("Orders") }
+    if name.equals_str("--bench") {
+        bench.run()! {
+            _ => return fail("Benchmark failed"),
+        }
+        return 0i32;
+    }
+    let text = if custom {
+        std.fs.read_to_string(name.as_str())! {
+            _ => return fail("Cannot read UTF-8 file"),
+        }
+    } else {
+        sample(50000usize)
+    }
+    let sheet? = Sheet.open(text.as_str()) else { return fail("Empty or invalid CSV"); }
+    let win = DesktopWindow.open("Ledger  /  CSV", W, H)! {
+        _ => return fail("Cannot open Wayland window. Start with run.sh in a Wayland session."),
+    }
+    var session = DesktopSession<Editor>.new(win, mount(), Editor.new(sheet, name));
+    session.handle_close_requests();
+    session.run()
+}

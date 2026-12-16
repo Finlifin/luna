@@ -1,0 +1,198 @@
+use editor.bindings.{CONTENT, REFLOW, SELECTION, row_signal}
+use data.ROWS;
+use editor.{Editor, Mode}
+use editor.layout.{BACK, CELL, EDIT, FIELD, JUMP, NEXT, PANEL, REDO, SAVE, UNDO}
+use silver_desktop.{DesktopKey, DesktopWindow, KeyMod}
+use silver_gui.{DesktopController, DirtyMask, GuiErr, SilverApp, WidgetEvent}
+use std.prelude.*;
+
+const BAR_UPDATE: u8 = 3u8;
+
+impl Editor {
+    fn history(*self, forward: bool) {
+        return while not self.finish();
+        if self.sheet.revert(forward) {
+            self.motion.flash();
+        } else {
+            self.note("No more changes");
+        }
+    }
+
+    fn toggle_edit(*self) {
+        if self.mode.* == Mode.browse {
+            self.begin(true);
+        } else {
+            let _ = self.finish();
+        }
+    }
+
+    fn activate(*self, tag: u32) {
+        if tag >= CELL {
+            self.select_slot((tag - CELL).as(usize));
+        } else if tag == PANEL {
+            self.panel.* = not self.panel.*;
+        } else if tag == SAVE {
+            self.save();
+        } else if tag == JUMP {
+            if self.finish() {
+                self.jump();
+            }
+        } else if tag == UNDO or tag == REDO {
+            self.history(tag == REDO);
+        } else if tag == BACK or tag == NEXT {
+            self.scroll((tag == BACK).select(-ROWS.as(i32), ROWS.as(i32)));
+        } else if tag == EDIT {
+            self.toggle_edit();
+        } else if tag == FIELD and self.mode.* == Mode.browse {
+            self.begin(true);
+        }
+    }
+
+    fn shortcut(*self, code: u8, win: *DesktopWindow) {
+        code.as(char) match {
+            's' => self.save(),
+            'g' => self.activate(JUMP),
+            'z' => self.history(false),
+            'y' => self.history(true),
+            'c' => {
+                let ok = win.set_clipboard(self.sheet.current());
+                self.note(if ok { "Copied cell" } else { "Clipboard unavailable" });
+            },
+            'v' => {
+                let value = win.get_clipboard();
+                return while value.is_empty();
+                if self.mode.* == Mode.browse {
+                    self.begin(false);
+                }
+                self.draft.left.push_str(value.as_str());
+            },
+            _ => {},
+        }
+    }
+
+    fn key(*self, key: DesktopKey, mods: KeyMod, win: *DesktopWindow) {
+        let browse = self.mode.* == Mode.browse;
+        key match {
+            .char(code) => {
+                if mods.ctrl {
+                    self.shortcut(code, win);
+                }
+            },
+            .enter => self.toggle_edit(),
+            .escape => self.mode.* = Mode.browse,
+            .fn_key(2u8) => {
+                if browse {
+                    self.begin(true);
+                }
+            },
+            .tab => self.move_by(0i32, mods.shift.select(-1i32, 1i32)),
+            .up => self.move_by(-1i32, 0i32),
+            .down => self.move_by(1i32, 0i32),
+            .page_up => self.move_by(-ROWS.as(i32), 0i32),
+            .page_down => self.move_by(ROWS.as(i32), 0i32),
+            .home => {
+                if self.finish() {
+                    self.sheet.select(0usize, self.sheet.col.*);
+                    self.motion.flash();
+                }
+            },
+            .end => {
+                if self.finish() {
+                    self.sheet.select(self.sheet.table.row_count(), self.sheet.col.*);
+                    self.motion.flash();
+                }
+            },
+            .left => {
+                if browse {
+                    self.move_by(0i32, -1i32);
+                } else {
+                    self.draft.backward();
+                }
+            },
+            .right => {
+                if browse {
+                    self.move_by(0i32, 1i32);
+                } else {
+                    self.draft.forward();
+                }
+            },
+            .backspace => {
+                if browse {
+                    self.begin(true);
+                }
+                let _ = self.draft.left.pop_char();
+            },
+            .delete => {
+                if browse {
+                    self.begin(false);
+                    let _ = self.finish();
+                } else {
+                    let _ = self.draft.right.pop();
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+impl DesktopController for Editor {
+    fn input(*self, event: WidgetEvent, win: *DesktopWindow, pending: *DirtyMask) -> bool {
+        event match {
+            .hover_tag(tag) => {
+                self.motion.hover.* = tag;
+                return true;
+            },
+            .press_tag(tag) => {
+                self.motion.pressed.* = tag;
+                return true;
+            },
+            .close_requested => {
+                pending.mark(BAR_UPDATE);
+                return self.request_close();
+            },
+            _ => {},
+        }
+        let top = self.sheet.top.*;
+        let left = self.sheet.left.*;
+        let revision = self.sheet.revision.*;
+        let row = self.sheet.row.*;
+        let col = self.sheet.col.*;
+        let panel = self.panel.*;
+        self.notice.clear();
+        self.closing.* = false;
+        event match {
+            .desktop_key(k, m) => self.key(k, m, win),
+            .action(tag) => self.activate(tag),
+            .wheel(n) => self.scroll(-n * 3i32),
+            .text_char(ch) => {
+                if self.mode.* == Mode.browse {
+                    self.begin(false);
+                }
+                self.draft.insert(ch);
+            },
+            _ => return true,
+        }
+        if top != self.sheet.top.* or left != self.sheet.left.* {
+            pending.mark(CONTENT);
+        } else if revision != self.sheet.revision.* {
+            -- Applying a draft may move away. Undo/redo may move to another row.
+            pending.mark(row_signal(row - top));
+            pending.mark(row_signal(self.sheet.row.* - top));
+            pending.mark(SELECTION);
+        }
+        if row != self.sheet.row.* or col != self.sheet.col.* {
+            pending.mark(SELECTION);
+        }
+        if panel != self.panel.* {
+            pending.mark(REFLOW);
+        }
+        pending.mark(BAR_UPDATE);
+        true
+    }
+
+    fn tick(*self, dt: f32) -> bool = self.motion.tick(dt);
+
+    fn apply_dirty(*self, app: *SilverApp, mask: DirtyMask) -> !GuiErr void {
+        self.refresh(app, mask)!;
+    }
+}

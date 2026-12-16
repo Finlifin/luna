@@ -1,0 +1,333 @@
+use data.{COLS, ROWS, column_name, preview}
+use editor.Editor;
+use silver_gui.style.linear_rgb;
+use silver_gui.{
+    Animator,
+    Component,
+    Dimension,
+    GuiErr,
+    LogicalInsets,
+    SilverApp,
+    Theme,
+    UiChildren,
+    UiNode,
+    VirtualWindow,
+    button,
+    hbox,
+    label,
+    theme_ctx,
+    vbox,
+    window_config,
+}
+use std.prelude.*;
+use styles.{BAR, DIM, LINE, MINT, MUTED, NIGHT, PAPER, TEAL, WHITE, chip, stripe}
+
+const W: u32 = 1120u32;
+const H: u32 = 736u32;
+const SAVE: u32 = 1u32;
+const PANEL: u32 = 2u32;
+const UNDO: u32 = 3u32;
+const REDO: u32 = 4u32;
+const JUMP: u32 = 5u32;
+const BACK: u32 = 6u32;
+const NEXT: u32 = 7u32;
+const EDIT: u32 = 8u32;
+const FIELD: u32 = 9u32;
+const STATUS: u32 = 10u32;
+const ADDRESS: u32 = 11u32;
+const RANGE: u32 = 12u32;
+const DIRTY: u32 = 13u32;
+const INSPECT: u32 = 14u32;
+const POSITION: u32 = 15u32;
+const ROW: u32 = 20u32;
+const HEAD: u32 = 40u32;
+const DETAIL: u32 = 60u32;
+const CAPTION: u32 = 70u32;
+const CELL: u32 = 100u32;
+
+fn mount() -> SilverApp {
+    let cfg = window_config { title: "Ledger", width: W, height: H, scale_factor: 1.0f32, target_hz: 60u32 }
+    var theme = Theme.silver_light();
+    theme.surface = linear_rgb(PAPER);
+    theme.use_squircle = false;
+    SilverApp.new_wgpu_fallback(cfg, theme)! {
+        _ => builtin.control.runtime_abort(),
+    }
+}
+
+fn line(value: str, id: u32, width: f32, height: f32, size: u16, color: u32) -> #[theme_ctx] UiNode =
+    label {
+        value,
+        binding: id,
+        width: Dimension.px(width),
+        height: Dimension.px(height),
+        color: linear_rgb(color),
+        font_px: size,
+        single_line: true,
+    }#;
+
+impl Editor {
+    fn tool(*self, title: str, id: u32, width: f32) -> #[theme_ctx] UiNode {
+        let light = id == BACK or id == NEXT or id == EDIT;
+        let style = if id == SAVE {
+            chip(MINT, NIGHT)
+        } else if light {
+            chip(WHITE, TEAL)
+        } else {
+            chip(BAR, WHITE)
+        }
+        button {
+            title,
+            binding: id,
+            tag: id,
+            motion_slot: id,
+            visual: self.sample(id),
+            appearance: style,
+            width: Dimension.px(width),
+            height: 34px,
+            single_line: true,
+            text_align: 0.5f32,
+        }#
+    }
+
+    fn toolbar(*self) -> #[theme_ctx] UiNode {
+        let name = preview(self.name.as_str(), 32usize);
+        hbox {
+            height: 68px,
+            width: 1120px,
+            padding: LogicalInsets.symmetric(20.0f32, 17.0f32),
+            bg: linear_rgb(NIGHT),
+            gap: 8.0f32,
+            label { "▦", width: 34px, height: 34px, appearance: chip(MINT, NIGHT), font_px: 20u16, single_line: true, text_align: 0.5f32 }#,
+            label { "Ledger", width: 88px, height: 34px, color: linear_rgb(WHITE), font_px: 23u16, single_line: true }#,
+            label { name.as_str(), width: 224px, height: 34px, color: linear_rgb(DIM), font_px: 14u16, single_line: true }#,
+            line("Original", DIRTY, 92.0f32, 34.0f32, 12u16, MINT)#,
+            hbox { width: 0px, flex_grow: 1.0f32 },
+            self.tool("↶  Undo", UNDO, 86.0f32)#,
+            self.tool("↷  Redo", REDO, 86.0f32)#,
+            self.tool("Go to row", JUMP, 98.0f32)#,
+            self.tool("Inspector", PANEL, 106.0f32)#,
+            self.tool("Save copy  ↗", SAVE, 132.0f32)#,
+        }
+    }
+
+    fn address(*self) -> String {
+        let col = column_name(self.sheet.col.*);
+        std.fmt.format("{}{}", col.as_str(), self.sheet.row.* + 1usize)
+    }
+
+    fn formula(*self) -> #[theme_ctx] UiNode {
+        let coord = self.address();
+        let value = preview(self.sheet.current(), 92usize);
+        hbox {
+            width: 1080px,
+            height: 64px,
+            padding: LogicalInsets.symmetric(0.0f32, 15.0f32),
+            gap: 8.0f32,
+            label {
+                coord.as_str(),
+                binding: ADDRESS,
+                width: 90px,
+                height: 34px,
+                appearance: chip(NIGHT, WHITE),
+                single_line: true,
+                text_align: 0.5f32,
+            }#,
+            label {
+                value.as_str(),
+                binding: FIELD,
+                tag: FIELD,
+                motion_slot: FIELD,
+                visual: self.sample(FIELD),
+                width: 882px,
+                height: 34px,
+                appearance: chip(WHITE, NIGHT),
+                font_px: 15u16,
+                single_line: true,
+                text_align: 0.02f32,
+            }#,
+            self.tool("Edit   F2", EDIT, 92.0f32)#,
+        }
+    }
+
+    fn table_rows(*self) -> #[theme_ctx] UiNode {
+        var rows = UiChildren.with_capacity(ROWS + 1usize);
+        var headings = UiChildren.with_capacity(COLS);
+        for j in 0usize..COLS {
+            let col = column_name(self.sheet.left.* + j);
+            headings
+                .push(
+                    label {
+                        col.as_str(),
+                        binding: HEAD + j.as(u32),
+                        width: 0px,
+                        flex_grow: 1.0f32,
+                        height: 32px,
+                        font_px: 12u16,
+                        color: linear_rgb(MUTED),
+                        single_line: true,
+                        text_align: 0.5f32,
+                    }#,
+                );
+        }
+        rows
+            .push(
+                hbox {
+                    width: 100pct,
+                    height: 32px,
+                    bg: linear_rgb(0xe0e8ebu32),
+                    label { "#", width: 62px, height: 32px, single_line: true, text_align: 0.5f32, color: linear_rgb(MUTED) }#,
+                    headings,
+                },
+            );
+        for i in 0usize..ROWS {
+            let r = self.sheet.top.* + i;
+            let number = if r < self.sheet.table.row_count() { std.fmt.format("{}", r + 1usize) } else { String.new() }
+            var cells = UiChildren.with_capacity(COLS);
+            for j in 0usize..COLS {
+                let id = CELL + (i * COLS + j).as(u32);
+                let value = preview(self.sheet.table.get(r, self.sheet.left.* + j).unwrap_or(""), 18usize);
+                cells
+                    .push(
+                        label {
+                            value.as_str(),
+                            binding: id,
+                            tag: id,
+                            motion_slot: id,
+                            visual: self.sample(id),
+                            width: 0px,
+                            height: 31px,
+                            flex_grow: 1.0f32,
+                            font_px: 13u16,
+                            single_line: true,
+                            text_align: 0.5f32,
+                            color: linear_rgb(NIGHT),
+                            bg: linear_rgb(stripe(r)),
+                        }#,
+                    );
+            }
+            rows
+                .push(
+                    hbox {
+                        width: 100pct,
+                        height: 32px,
+                        gap: 1.0f32,
+                        bg: linear_rgb(LINE),
+                        label {
+                            number.as_str(),
+                            binding: ROW + i.as(u32),
+                            width: 61px,
+                            height: 31px,
+                            font_px: 12u16,
+                            bg: linear_rgb(PAPER),
+                            color: linear_rgb(MUTED),
+                            single_line: true,
+                            text_align: 0.5f32,
+                        }#,
+                        cells,
+                    },
+                );
+        }
+        vbox { width: 0px, flex_grow: 1.0f32, height: 544px, rows }
+    }
+
+    fn inspector(*self) -> #[theme_ctx] UiNode {
+        var fields = UiChildren.with_capacity(COLS);
+        for j in 0usize..COLS {
+            let key = column_name(self.sheet.left.* + j);
+            let value = preview(self.sheet.table.get(self.sheet.row.*, self.sheet.left.* + j).unwrap_or(""), 24usize);
+            fields
+                .push(
+                    vbox {
+                        width: 204px,
+                        height: 67px,
+                        line(key.as_str(), CAPTION + j.as(u32), 204.0f32, 23.0f32, 12u16, TEAL)#,
+                        line(value.as_str(), DETAIL + j.as(u32), 204.0f32, 30.0f32, 16u16, NIGHT)#,
+                        hbox { width: 204px, height: 1px, bg: linear_rgb(LINE) },
+                    },
+                );
+        }
+        let position = std.fmt.format("Row  {}   /   {}", self.sheet.row.* + 1usize, self.sheet.table.row_count());
+        vbox {
+            width: 248px,
+            binding: INSPECT,
+            height: 544px,
+            clip: true,
+            hbox {
+                width: 248px,
+                height: 544px,
+                hbox { width: 12px, height: 544px },
+                vbox {
+                    width: 236px,
+                    height: 544px,
+                    padding: 16.0f32,
+                    bg: linear_rgb(WHITE),
+                    radius: 12.0f32,
+                    label { "ROW INSPECTOR", width: 204px, height: 28px, font_px: 12u16, color: linear_rgb(MUTED), single_line: true }#,
+                    line(position.as_str(), POSITION, 204.0f32, 44.0f32, 19u16, NIGHT)#,
+                    hbox { height: 9px },
+                    fields,
+                    label { "Ctrl G   Jump to a row", width: 204px, height: 26px, font_px: 12u16, color: linear_rgb(MUTED), single_line: true }#,
+                },
+            },
+        }
+    }
+
+    fn range_label(*self) -> String {
+        let window = VirtualWindow.fit(self.sheet.table.row_count(), self.sheet.top.*, ROWS, 0usize);
+        std
+            .fmt
+            .format("{} – {}   /   {} rows    ·    {} columns", window.start + 1usize, window.end, self.sheet.table.row_count(), self.sheet.columns.*)
+    }
+
+    fn footer(*self) -> #[theme_ctx] UiNode {
+        let range = self.range_label();
+        hbox {
+            width: 1080px,
+            height: 60px,
+            padding: LogicalInsets.symmetric(0.0f32, 13.0f32),
+            gap: 8.0f32,
+            label {
+                "Type to replace    ·    Enter to edit    ·    Ctrl S to save a copy",
+                width: 638px,
+                height: 34px,
+                binding: STATUS,
+                motion_slot: STATUS,
+                font_px: 13u16,
+                color: linear_rgb(MUTED),
+                single_line: true,
+            }#,
+            label {
+                range.as_str(),
+                width: 310px,
+                height: 34px,
+                binding: RANGE,
+                font_px: 13u16,
+                color: linear_rgb(MUTED),
+                single_line: true,
+                text_align: 1.0f32,
+            }#,
+            self.tool("↑", BACK, 54.0f32)#,
+            self.tool("↓", NEXT, 54.0f32)#,
+        }
+    }
+}
+
+impl Component for Editor {
+    fn view(*self) -> #[theme_ctx] UiNode {
+        vbox {
+            width: 1120px,
+            height: 736px,
+            bg: linear_rgb(PAPER),
+            self.toolbar()#,
+            vbox {
+                width: 1120px,
+                height: 668px,
+                padding: LogicalInsets.symmetric(20.0f32, 0.0f32),
+                self.formula()#,
+                hbox { width: 1080px, height: 544px, self.table_rows()#, self.inspector()# },
+                self.footer()#,
+            },
+        }
+    }
+}

@@ -1,0 +1,187 @@
+use csv_kit.{CsvTable, parse_csv}
+use std.prelude.*;
+
+const ROWS: usize = 16usize;
+const COLS: usize = 6usize;
+
+struct Change {
+    row: usize,
+    col: usize,
+    value: String,
+    revision: u64,
+}
+
+struct Sheet {
+    table: CsvTable,
+    row: usize,
+    col: usize,
+    top: usize,
+    left: usize,
+    columns: usize,
+    undo: Vec<Change>,
+    redo: Vec<Change>,
+    revision: u64,
+    serial: u64,
+    saved: u64,
+}
+
+impl Sheet {
+    fn open(input: str) -> ?Self {
+        var table = parse_csv(input, .has_header = false)! {
+            _ => return null,
+        }
+        return null while table.row_count() == 0usize;
+        var width = 0usize;
+        for r in 0usize..table.row_count() {
+            width = width.max(table.row_len(r).unwrap_or(0usize));
+        }
+        return null while width == 0usize;
+        Sheet {
+            table: table,
+            row: 0usize,
+            col: 0usize,
+            top: 0usize,
+            left: 0usize,
+            columns: width,
+            undo: Vec<Change>.new(),
+            redo: Vec<Change>.new(),
+            revision: 0u64,
+            serial: 0u64,
+            saved: 0u64,
+        }
+    }
+
+    fn current(*self) -> &self str {
+        self.table.get(self.row.*, self.col.*).unwrap_or("")
+    }
+
+    fn edited(*self) -> bool = self.revision.* != self.saved.*;
+
+    fn select(*self, row: usize, col: usize) {
+        let r = row.min(self.table.row_count() - 1usize);
+        let len = self.table.row_len(r).unwrap_or(0usize);
+        let c = col.min(len.saturating_sub(1usize));
+        self.row.* = r;
+        self.col.* = c;
+        self.top.* = self.top.*.min(r).max((r + 1usize).saturating_sub(ROWS));
+        self.left.* = self.left.*.min(c).max((c + 1usize).saturating_sub(COLS));
+    }
+
+    fn scroll(*self, first: usize) {
+        let top = first.min(self.table.row_count().saturating_sub(ROWS));
+        self.top.* = top;
+        self.select(self.row.*.max(top).min(top + ROWS - 1usize), self.col.*);
+    }
+
+    fn replace(*self, value: str) -> bool {
+        let old = String.from_str(self.current());
+        return true while old.equals_str(value);
+        let ok = self.table.replace_cell(self.row.*, self.col.*, value)! {
+            _ => return false,
+        }
+        return false while not ok;
+        self.undo.push(Change { row: self.row.*, col: self.col.*, value: old, revision: self.revision.* });
+        self.redo.clear();
+        self.serial.* += 1u64;
+        self.revision.* = self.serial.*;
+        true
+    }
+
+    fn revert(*self, forward: bool) -> bool {
+        let source = if forward { self.redo } else { self.undo }
+        let dest = if forward { self.undo } else { self.redo }
+        return false while source.len() == 0usize;
+        let i = source.len() - 1usize;
+        let r = source[i].row.*;
+        let c = source[i].col.*;
+        let old = String.from_str(self.table.get(r, c).unwrap_or(""));
+        let ok = self.table.replace_cell(r, c, source[i].value.as_str())! {
+            _ => return false,
+        }
+        return false while not ok;
+        dest.push(Change { row: r, col: c, value: old, revision: self.revision.* });
+        self.revision.* = source[i].revision.*;
+        let _ = source.pop();
+        self.select(r, c);
+        true
+    }
+
+    fn save_copy(*self, source: str) -> ?String {
+        let contents = self.table.to_csv_string();
+        var options = std.fs.OpenOptions.new();
+        options.write(true);
+        options.create_new(true);
+        options.mode(384u32);
+        for i in 1usize..10001usize {
+            let name = std.fmt.format("{}.edit-{}.csv", source, i);
+            continue while std.fs.path_exists(name.as_str());
+            var file = options.open(name.as_str())! {
+                _ => return null,
+            }
+            file.write_string(contents.ref)! {
+                _ => return null,
+            }
+            file.close()! {
+                _ => return null,
+            }
+            self.saved.* = self.revision.*;
+            return name;
+        }
+        null
+    }
+}
+
+fn sample(rows: usize) -> String {
+    var text = String.with_capacity(rows * 64usize);
+    text.push_str("Order,Studio,City,Edition,Units,Status\n");
+    let studios = ["Northlight", "Fold Press", "Forma", "Studio Juno", "Index Works", "Soft Type", "Linea", "Hearth"];
+    let cities = ["Kyoto", "Oslo", "Seoul", "Lisbon", "Shanghai", "Berlin", "Taipei"];
+    let books = ["Field notes", "Monograph", "Atlas", "Yearbook", "Print set"];
+    let status = ["Shipped", "Pending", "In print", "Delivered"];
+    for i in 1usize..rows {
+        let row = std.fmt.format("LD-{},{}", i + 10000usize, studios[i % 8usize].*);
+        text.push_str(row.as_str());
+        text.push_char(',');
+        text.push_str(cities[i % 7usize].*);
+        text.push_char(',');
+        text.push_str(books[i % 5usize].*);
+        let tail = std.fmt.format(",{},{}\n", 10usize + i * 37usize % 480usize, status[i % 4usize].*);
+        text.push_str(tail.as_str());
+    }
+    text
+}
+
+fn column_name(index: usize) -> String {
+    let alphabet = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z'];
+    var n = index + 1usize;
+    var letters = Vec<char>.new();
+    while n > 0usize {
+        n -= 1usize;
+        letters.push(alphabet[n % 26usize].*);
+        n /= 26usize;
+    }
+    var result = String.new();
+    while true {
+        let ch? = letters.pop() else { break; }
+        result.push_char(ch);
+    }
+    result
+}
+
+fn preview(text: str, limit: usize) -> String {
+    var out = String.new();
+    var count = 0usize;
+    for ch in text.chars() {
+        if count == limit {
+            out.push_str("…");
+            break;
+        }
+        if ch == '\n' or ch == '\r' or ch == '\t' {
+            out.push_char(' ');
+        } else {
+            out.push_char(ch);
+        }
+        count += 1usize;
+    }
+    out
+}
