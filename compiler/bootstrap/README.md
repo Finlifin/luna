@@ -108,7 +108,10 @@ Nullary specification methods distinguish value and pointer receivers,
 including in trait contracts. A value receiver can expose a field's
 storage with `self.field'cell`. A nested specification can use a pointer
 field as the receiver of another view. Slot access does not prove the
-origin of a loaded pointer.
+origin of a loaded pointer. A specification can match an enum receiver
+with exhaustive positional patterns and select a projected payload view
+or an empty view. Each branch contributes its own path, including the
+variant and any payload field. A match is checked even if unused.
 Nullary inherent spec methods returning MemoryView may project fields
 of a pointer receiver in the same module. They are checked separately
 from runtime code and contribute no LLVM functions. Traits can require

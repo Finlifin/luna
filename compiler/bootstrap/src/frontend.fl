@@ -966,6 +966,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
         let v = paths.specs[i].*;
         let j? = v.implementation else { continue; }
         let ty = scope.wrapper(.pointer, .nominal(instances[j].subject.*));
+        paths.check_match(scope.ref, files[v.owner].input(), v, instances[j].subject.*);
         for k in v.first..v.first + v.count {
             paths.parts[k].* match {
                 .call(index) => {
@@ -1088,8 +1089,10 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
         for j in 0usize..sig.returns.len() {
             let input = sig.returns[j].*;
             let pos? = input.suffix else { continue; }
-            let path = paths.resolve(scope.ref, files, sig.owner.*, pos, params[first + input.slot].*);
-            view = paths.include_return(view, input.slot, path);
+            let items = paths.resolve(scope.ref, files, sig.owner.*, pos, params[first + input.slot].*);
+            for k in 0usize..items.len() {
+                view = paths.include_return(view, input.slot, items[k].*);
+            }
         }
         decls
             .push(
@@ -1757,7 +1760,7 @@ impl Resolver {
             let payload = if self.scope.*.declaration(id).members.len() == 1usize {
                 self.body.emit(.retype(subject, ty))
             } else {
-                self.payload(subject, ty)
+                self.payload(subject, ty, .tag = tag)
             }
             expect(s, self.p, "(");
             for i in 0usize..count {
@@ -2251,11 +2254,11 @@ impl Resolver {
         self.body.emit(.pack(id, index, value, slot))
     }
 
-    fn payload(*self, value: usize, ty: ValueType) -> usize {
+    fn payload(*self, value: usize, ty: ValueType, .tag: ?usize = null) -> usize {
         return self.body.emit(.unit) while ty == ValueType.unit;
         let slot = self.body.slots.len();
         self.body.slots.push(self.body.types[value].*);
-        self.body.emit(.payload(value, ty, slot))
+        self.body.emit(.payload(value, ty, slot, tag))
     }
 
     fn eliminate(*self, s: Input, decls: Slice<Declaration>, value: usize, depth: usize) -> usize {
@@ -3163,6 +3166,7 @@ fn check_moves(s: Input, body: *Body) {
 -- A path is an interned list of field indices, with zero for the whole
 -- object. Prefix joins keep the analysis finite at control-flow merges.
 struct Segment {
+    storage: bool,
     abstract_view: bool,
     field: usize,
     tail: usize,
@@ -3233,7 +3237,17 @@ fn view_suffix(s: Input, p: *usize) -> bool {
     projected
 }
 
+struct ViewArm {
+    start: usize,
+    count: usize,
+    selected: ?usize,
+    suffix: usize,
+}
+
+derive Clone, Copy for ViewArm;
+
 enum ViewPart {
+    arm(ViewArm),
     receiver(usize),
     call(usize),
 }
@@ -3322,6 +3336,87 @@ impl Paths {
         false
     }
 
+    -- Specification matches do not move the payload. Keep each
+    -- alternative separate until the enclosing view is applied.
+    fn read_match(*self, s: Input, offset: usize) -> usize {
+        var cursor = offset;
+        let p = cursor.ref;
+        expect(s, p, "{");
+        if take(s, p, "}") {
+            s.reject(p.*, "empty specification match");
+        }
+        while true {
+            expect(s, p, ".");
+            let start = p.*;
+            let _ = identifier(s, p);
+            while take(s, p, ".") {
+                let _ = identifier(s, p);
+            }
+            let bindings = Vec<usize>.new();
+            if take(s, p, "(") {
+                while not take(s, p, ")") {
+                    let pos = p.*;
+                    let name = identifier(s, p);
+                    for j in 0usize..bindings.len() {
+                        var at = bindings[j].*;
+                        if name != "_" and identifier(s, at.ref) == name {
+                            s.reject(pos, "duplicate pattern binding");
+                        }
+                    }
+                    bindings.push(pos);
+                    break while take(s, p, ")");
+                    expect(s, p, ",");
+                }
+            }
+            expect(s, p, "=>");
+            let name = identifier(s, p);
+            var selected: ?usize = null;
+            for j in 0usize..bindings.len() {
+                var at = bindings[j].*;
+                if name != "_" and identifier(s, at.ref) == name {
+                    selected = j;
+                }
+            }
+            let suffix = p.*;
+            if selected.is_some() {
+                let _ = view_suffix(s, p);
+            } else if name == "empty_view" {
+                expect(s, p, "(");
+                expect(s, p, ")");
+            } else {
+                s.reject(p.*, "expected a pattern binding");
+            }
+            self.parts.push(.arm(ViewArm { start: start, count: bindings.len(), selected: selected, suffix: suffix }));
+            break while take(s, p, "}");
+            expect(s, p, ",");
+            break while take(s, p, "}");
+        }
+        cursor
+    }
+
+    fn check_match(*self, scope: *Namespace, s: Input, v: SpecView, id: usize) {
+        return while v.count == 0usize;
+        let .arm(_) = self.parts[v.first].* else { return; }
+        let decl = scope.declaration(id);
+        let covered = Vec<bool>.new();
+        for j in 0usize..decl.members.len() {
+            covered.push(false);
+        }
+        for k in v.first..v.first + v.count {
+            let .arm(arm) = self.parts[k].* else { s.reject(v.pos, "expected match arm"); }
+            var p = arm.start;
+            let name = decl.member_path(s, p.ref);
+            let tag = decl.variant(s, p, name.as_str());
+            if covered[tag].* or decl.arities[tag].* != arm.count {
+                s.reject(arm.start, "repeated or incompatible variant pattern");
+            }
+            covered[tag].* = true;
+        }
+        if v.count != covered.len() {
+            s.reject(v.pos, "non-exhaustive specification match");
+        }
+    }
+
     fn read_parts(*self, s: Input, start: usize, abstract_receiver: bool, depth: usize) -> usize {
         var cursor = start;
         let p = cursor.ref;
@@ -3339,6 +3434,9 @@ impl Paths {
                 expect(s, p, ",");
             }
         } else if take(s, p, "self") {
+            if depth == 0usize and not abstract_receiver and take(s, p, "match") {
+                return self.read_match(s, cursor);
+            }
             self.parts.push(.receiver(p.*));
             if view_suffix(s, p) and abstract_receiver {
                 s.reject(p.*, "abstract receiver has no fields");
@@ -3353,8 +3451,33 @@ impl Paths {
         cursor
     }
 
-    fn part(*self, scope: *Namespace, files: Slice<Source>, v: SpecView, index: usize, ty: ValueType, depth: usize) -> usize {
+    fn part(*self, scope: *Namespace, files: Slice<Source>, v: SpecView, index: usize, ty: ValueType, depth: usize) -> Vec<usize> {
         self.parts[index].* match {
+            .arm(arm) => {
+                let slot? = arm.selected else { return Vec<usize>.new(); }
+                let s = files[v.owner].input();
+                let .pointer(ptr) = ty else { s.reject(v.pos, "expected receiver"); }
+                let .nominal(id) = scope.definitions[ptr].args[0usize].* else { s.reject(v.pos, "expected enum"); }
+                let decl = scope.declaration(id);
+                var p = arm.start;
+                let name = decl.member_path(s, p.ref);
+                let tag = decl.variant(s, p, name.as_str());
+                let payload = scope.definitions[id].fields[tag].*;
+                let field = payload match {
+                    .product(product) => scope.definitions[product].fields[slot].*,
+                    _ => payload,
+                }
+                let root = scope.wrapper(.pointer, field);
+                let paths = self.resolve(scope, files, v.owner, arm.suffix, .pointer(root), .depth = depth, .by_value = true);
+                for j in 0usize..paths.len() {
+                    var path = paths[j].*;
+                    if arm.count > 1usize {
+                        path = self.prepend(slot, path);
+                    }
+                    paths[j].* = if decl.members.len() == 1usize { path } else { self.prepend(tag, path) }
+                }
+                paths
+            },
             .receiver(pos) => self.resolve(scope, files, v.owner, pos, ty, .depth = depth, .by_value = not v.pointer_receiver),
             .call(id) => {
                 let fields = self.calls[id].apply(scope, files, v.owner, self.projections.as_slice(), ty, v.clause);
@@ -3362,7 +3485,9 @@ impl Paths {
                 while not fields.is_empty() {
                     path = self.prepend(fields.pop().unwrap(), path);
                 }
-                path
+                let result = Vec<usize>.new();
+                result.push(path);
+                result
             },
         }
     }
@@ -3420,8 +3545,10 @@ impl Paths {
                 if v.owner == owner {
                     var result = head;
                     for k in v.first..v.first + v.count {
-                        let path = self.part(scope, files, v, k, ty, 0usize);
-                        result = self.add_access(result, path, mask);
+                        let items = self.part(scope, files, v, k, ty, 0usize);
+                        for j in 0usize..items.len() {
+                            result = self.add_access(result, items[j].*, mask);
+                        }
                     }
                     return result;
                 }
@@ -3498,8 +3625,11 @@ impl Paths {
                     self.trait_effects(scope, files, owner, item.start.*, api, member, receiver, ty, effects, item.mask.*)
                 },
                 null => {
-                    let path = self.resolve(scope, files, owner, item.start.*, ty);
-                    self.add_access(effects, path, item.mask.*)
+                    let items = self.resolve(scope, files, owner, item.start.*, ty);
+                    for j in 0usize..items.len() {
+                        effects = self.add_access(effects, items[j].*, item.mask.*);
+                    }
+                    effects
                 },
             }
             source = item.next_node.*;
@@ -3513,12 +3643,12 @@ impl Paths {
         self.accesses.len()
     }
 
-    fn prepend(*self, field: usize, tail: usize, .abstract_view: bool = false) -> usize {
+    fn prepend(*self, field: usize, tail: usize, .abstract_view: bool = false, .storage: bool = false) -> usize {
         for i in 0usize..self.nodes.len() {
             let item = self.nodes[i].*;
-            return i + 1usize while item.field == field and item.tail == tail and item.abstract_view == abstract_view;
+            return i + 1usize while item.field == field and item.tail == tail and item.abstract_view == abstract_view and item.storage == storage;
         }
-        self.nodes.push(Segment { abstract_view: abstract_view, field: field, tail: tail });
+        self.nodes.push(Segment { storage: storage, abstract_view: abstract_view, field: field, tail: tail });
         self.nodes.len()
     }
 
@@ -3526,7 +3656,7 @@ impl Paths {
         return tail while prefix == 0usize;
         let step = self.nodes[prefix - 1usize].*;
         let rest = self.append(step.tail, tail);
-        self.prepend(step.field, rest, .abstract_view = step.abstract_view)
+        self.prepend(step.field, rest, .abstract_view = step.abstract_view, .storage = step.storage)
     }
 
     fn common(*self, left: usize, right: usize) -> usize {
@@ -3534,9 +3664,9 @@ impl Paths {
         return 0usize while left == 0usize or right == 0usize;
         let a = self.nodes[left - 1usize].*;
         let b = self.nodes[right - 1usize].*;
-        return 0usize while a.field != b.field or a.abstract_view != b.abstract_view;
+        return 0usize while a.field != b.field or a.abstract_view != b.abstract_view or a.storage != b.storage;
         let rest = self.common(a.tail, b.tail);
-        self.prepend(a.field, rest, .abstract_view = a.abstract_view)
+        self.prepend(a.field, rest, .abstract_view = a.abstract_view, .storage = a.storage)
     }
 
     fn resolve(
@@ -3548,15 +3678,19 @@ impl Paths {
         ty: ValueType,
         .depth: usize = 0usize,
         .by_value: bool = false,
-    ) -> usize {
+    ) -> Vec<usize> {
         let s = files[owner].input();
         if depth >= 128usize {
             s.reject(start, "recursive specification view");
         }
-        var result = 0usize;
+        let result = Vec<usize>.new();
+        var nested = false;
         var p = start;
-        let .pointer(ptr) = ty else { s.reject(start, "expected pointer view"); }
-        var current = scope.definitions[ptr].args[0usize].*;
+        var current = ty match {
+            .pointer(ptr) => scope.definitions[ptr].args[0usize].*,
+            .nominal(_) => ty,
+            _ => s.reject(start, "expected view receiver"),
+        }
         let fields = Vec<usize>.new();
         var value = by_value;
         while take(s, p.ref, ".") {
@@ -3580,10 +3714,13 @@ impl Paths {
                     s.reject(pos, "abstract view needs a public contract");
                 }
                 let ptr = scope.wrapper(.pointer, current);
-                if v.count != 1usize {
-                    s.reject(pos, "expected a single projected view");
+                nested = true;
+                for k in v.first..v.first + v.count {
+                    let items = self.part(scope, files, v, k, .pointer(ptr), depth + 1usize);
+                    for j in 0usize..items.len() {
+                        result.push(items[j].*);
+                    }
                 }
-                result = self.part(scope, files, v, v.first, .pointer(ptr), depth + 1usize);
                 break;
             }
             let decl = scope.declaration(id);
@@ -3594,8 +3731,13 @@ impl Paths {
             fields.push(field);
             current = scope.definitions[id].fields[field].*;
         }
+        var slot = false;
         if take(s, p.ref, "'") {
             if take(s, p.ref, "cell") {
+                current match {
+                    .pointer(_) => slot = true,
+                    _ => {},
+                }
                 if not value {
                     s.reject(start, "pointer slot views are unsupported");
                 }
@@ -3603,13 +3745,18 @@ impl Paths {
                 expect(s, p.ref, "refcell");
                 if value {
                     let .pointer(_) = current else { s.reject(start, "refcell requires a pointer"); }
-                    s.reject(start, "indirect view requires a storage origin");
                 }
             }
         }
+        if not nested {
+            let .pointer(_) = ty else { s.reject(start, "expected explicit specification view"); }
+            result.push(if slot { self.prepend(0usize, 0usize, .storage = true) } else { 0usize });
+        }
         while not fields.is_empty() {
             let field? = fields.pop() else { break; }
-            result = self.prepend(field, result);
+            for i in 0usize..result.len() {
+                result[i].* = self.prepend(field, result[i].*);
+            }
         }
         result
     }
@@ -3651,7 +3798,15 @@ fn roots(scope: *Namespace, body: *Body, paths: *Paths, value: usize, .access: b
             -- Mutable loads can lead back to themselves through stores.
             -- Widen only there, retaining sibling projections at a phi.
             body.ops[id].* match {
-                .load(_, _, _) => path = paths.common(earlier, path),
+                .load(slot, _, _) => {
+                    for j in id..body.ops.len() {
+                        let .store(place, _) = body.ops[j].* else { continue; }
+                        if place == slot {
+                            path = paths.common(earlier, path);
+                            break;
+                        }
+                    }
+                },
                 _ => {},
             }
         }
@@ -3662,7 +3817,14 @@ fn roots(scope: *Namespace, body: *Body, paths: *Paths, value: usize, .access: b
             .address(_, _, _) => origins.push(Root { source: id, path: path }),
             .param(_, _) => origins.push(Root { source: id, path: path }),
             .field_address(base, field, _, _) => work.push(Root { source: base, path: paths.prepend(field, path) }),
-            .field(base, _, _) => work.push(Root { source: base, path: path }),
+            .field(base, index, _) => {
+                let projected = body.types[base].* match {
+                    .nominal(_) => paths.prepend(index, path),
+                    .product(_) => paths.prepend(index, path),
+                    _ => path,
+                }
+                work.push(Root { source: base, path: projected });
+            },
             .deref(base, _) => {
                 if access {
                     origins.push(Root { source: id, path: path });
@@ -3685,7 +3847,13 @@ fn roots(scope: *Namespace, body: *Body, paths: *Paths, value: usize, .access: b
                 }
             },
             .pack(_, _, base, _) => work.push(Root { source: base, path: path }),
-            .payload(base, _, _) => work.push(Root { source: base, path: path }),
+            .payload(base, _, _, tag) => {
+                let projected = tag match {
+                    n? => paths.prepend(n, path),
+                    null => path,
+                }
+                work.push(Root { source: base, path: projected });
+            },
             .present(_, base) => work.push(Root { source: base, path: path }),
             .aggregate(_, first, count) => {
                 for i in first..first + count {

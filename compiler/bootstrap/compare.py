@@ -257,6 +257,39 @@ fn main() -> i32 {
 }
 """
 
+ENUM_RETURN = """struct Part { value: *i32 }
+enum Choice { left(Part), right(Part) }
+impl Choice {
+    spec fn region(self) -> MemoryView {
+        self match {
+            .left(a) => a.value'refcell,
+            .right(b) => b.value'refcell,
+        }
+    }
+    pub fn get(self) -> &self.region() *i32 {
+        self match {
+            .left(a) => a.value,
+            .right(b) => b.value,
+        }
+    }
+}
+fn main() -> i32 { let x = 42; let c = Choice.left(Part { value: x.ref }); c.get().* }
+"""
+
+ENUM_SPEC = """struct Data { n: i32 }
+impl Data { spec fn field(*self) -> MemoryView { self.n'refcell } }
+enum Choice { left(Data), right(i32, Data) }
+impl Choice {
+    spec fn region(self) -> MemoryView {
+        self match {
+            .left(a) => a.field(),
+            .right(_, b) => b.field(),
+        }
+    }
+}
+fn main() -> i32 { 42 }
+"""
+
 VALUE_SPEC = """trait Region { spec fn region(self) -> MemoryView; }
 struct Data { n: i32, m: i32 }
 impl Data { spec fn field(*self) -> MemoryView { self.n'refcell } }
@@ -373,6 +406,14 @@ def quote_effect(bound, body="b.* = 17;", helper=""):
 CASES = {
     "value_spec_read": (SPEC_VIEW.replace("value_view(*self)", "value_view(self)").replace("self.n'refcell", "self.n'cell"), 42),
     "value_spec_sibling": (SPEC_VIEW.replace("value_view(*self)", "value_view(self)").replace("self.n'refcell", "self.n'cell").replace("self.n.*", "self.m.*"), None),
+    "enum_spec_return": (ENUM_RETURN, 42),
+    "enum_spec_right": (ENUM_RETURN.replace("Choice.left", "Choice.right"), 42),
+    "enum_spec": (ENUM_SPEC, 42),
+    "enum_spec_missing": (ENUM_SPEC.replace(".right(_, b) => b.field(),", ""), None),
+    "enum_spec_field": (ENUM_SPEC.replace("b.field()", "b.unknown()"), None),
+    "enum_spec_binding": (ENUM_SPEC.replace("b.field()", "a.field()"), None),
+    "enum_spec_arity": (ENUM_SPEC.replace("right(_, b)", "right(b)"), None),
+    "enum_spec_empty": (ENUM_SPEC.replace("b.field()", "empty_view()"), 42),
     "value_spec": (VALUE_SPEC, 42),
     "value_spec_mismatch": (VALUE_SPEC.replace("region(self) -> MemoryView;", "region(*self) -> MemoryView;"), None),
     "value_spec_unknown": (VALUE_SPEC.replace("self.inner.field()", "self.inner.wrong()"), None),

@@ -178,7 +178,7 @@ fn lower(
                     }
                     builder.load(slot)!
                 },
-                .payload(base, ty, storage) => {
+                .payload(base, ty, storage, _) => {
                     let slot = slots[storage].*;
                     builder.store(slot, values[base].*.unwrap())!;
                     let data = builder.field_address(slot, 1u32)!;
