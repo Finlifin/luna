@@ -721,6 +721,26 @@ fn main() -> i32 = read(Count { n: 42 });
             report.diagnostics
         );
     }
+    let inherited = src.replace("T :- Read + Other", "T :- Both");
+    for bounds in ["Read + Other", "Other + Read"] {
+        let code = format!("{inherited} trait Both :- {bounds} {{}} impl Both for Count {{}}");
+        let report = check_source("inherited_collision", &code);
+        assert!(
+            report
+                .diagnostics
+                .join("\n")
+                .contains("ambiguous trait member `get` from Other, Read"),
+            "{:?}",
+            report.diagnostics
+        );
+    }
+    let diamond = format!(
+        "{inherited} trait Left :- Read {{}} trait Right :- Read {{}} trait Both :- Left + Right {{}} impl Left for Count {{}} impl Right for Count {{}} impl Both for Count {{}}"
+    );
+    assert_eq!(
+        build_and_run_exit_code("diamond", &diamond, OptimizationLevel::O0),
+        42
+    );
     let explicit = src.replace("x.get()", "x.as(Read).get()");
     assert_eq!(
         build_and_run_exit_code("bound_explicit", &explicit, OptimizationLevel::O0),

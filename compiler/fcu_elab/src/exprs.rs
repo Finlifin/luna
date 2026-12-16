@@ -12600,9 +12600,8 @@ fn elaborate_call_expr(
                                 span,
                             )?;
                         }
-                        target_method = find_member_in_trait_hierarchy(
-                            exec, elab.pt, trait_decl, method_sym, 0,
-                        );
+                        target_method =
+                            find_member_in_trait_hierarchy(exec, elab.pt, trait_decl, method_sym);
                     }
                     if let Some(method_decl) = target_method {
                         let (adapted_e, adapted_ty) = adapt_method_receiver_for_subject(
@@ -12703,12 +12702,11 @@ fn elaborate_call_expr(
             } else {
                 QueryPhase::Runtime
             };
-            let caps = build_lexical_capability_env(exec, elab, phase);
+            let caps = build_lexical_capability_env(exec, elab, phase).expand_super_traits(elab.pt);
             for _ in 0..4 {
-                if let Some(goal) = caps
-                    .assumptions()
+                if let Some((_, goal, _)) = caps
                     .iter()
-                    .find(|g| g.trait_id == interface && g.subject.core == search_ty)
+                    .find(|(_, g, _)| g.trait_id == interface && g.subject.core == search_ty)
                 {
                     let receiver = elab.inf.frozen(TypeRef::from_closed(search_ty));
                     let inputs: SmallVec<[_; 4]> = goal
@@ -12755,7 +12753,7 @@ fn elaborate_call_expr(
                     .is_some_and(|m| m.kind == DeclKind::Trait)
                 {
                     if let Some(m) =
-                        find_member_in_trait_hierarchy(exec, elab.pt, trait_decl, method_sym, 0)
+                        find_member_in_trait_hierarchy(exec, elab.pt, trait_decl, method_sym)
                     {
                         target_method = Some(m);
                         break;
@@ -12827,7 +12825,7 @@ fn elaborate_call_expr(
             };
             if let Some(interface) = dyn_iface_opt {
                 if let Some(m) =
-                    find_member_in_trait_hierarchy(exec, elab.pt, interface, method_sym, 0)
+                    find_member_in_trait_hierarchy(exec, elab.pt, interface, method_sym)
                 {
                     target_method = Some(m);
                     break;
@@ -24170,7 +24168,7 @@ fn check_binary_op_types(
                 let expanded = elab.capabilities.expand_super_traits(elab.pt);
                 let has_cap = expanded.iter().any(|(_, goal, _)| {
                     goal.subject.core == ty
-                        && (find_member_in_trait_hierarchy(exec, elab.pt, goal.trait_id, op_sym, 0)
+                        && (find_member_in_trait_hierarchy(exec, elab.pt, goal.trait_id, op_sym)
                             .is_some()
                             || elab.pt.fcu.decls.meta(goal.trait_id).is_some_and(|m| {
                                 matches!(
@@ -24743,7 +24741,7 @@ fn elaborate_binary_expr(
                                 })
                         })
                         .or_else(|| {
-                            find_member_in_trait_hierarchy(exec, elab.pt, ord_trait, m_sym, 0)
+                            find_member_in_trait_hierarchy(exec, elab.pt, ord_trait, m_sym)
                         });
                     if let Some(method_decl) = m_decl {
                         let (l_recv, l_recv_ty) = adapt_method_receiver_for_subject(
@@ -25135,7 +25133,7 @@ fn try_elaborate_binary_op_via_protocol(
         };
         if !matches!(outcome, fcu_tyres::CapabilityOutcome::Unsatisfied) {
             if let Some(method_decl) =
-                find_member_in_trait_hierarchy(exec, elab.pt, trait_decl, method_sym, 0)
+                find_member_in_trait_hierarchy(exec, elab.pt, trait_decl, method_sym)
             {
                 let (adapted_l, adapted_l_ty) =
                     adapt_method_receiver(exec, elab, method_decl, l_e, l_ty, range)?;
@@ -27290,7 +27288,7 @@ fn iteration_method(
             return Ok(Some(member));
         }
     }
-    find_member_in_trait_hierarchy(exec, elab.pt, trait_id, sym, 0)
+    find_member_in_trait_hierarchy(exec, elab.pt, trait_id, sym)
         .map(Some)
         .ok_or_else(|| {
             iteration_error(
@@ -30096,13 +30094,14 @@ fn lexical_trait_member(
         } else {
             subst_term(elab.pool(), elab.tid(), subject, 0, &rigids)
         };
-        if ty == receiver
-            && let Some(member) =
-                find_member_in_trait_hierarchy(exec, elab.pt, trait_id, method_sym, 0)
-            && !members.contains(&member)
-        {
-            members.push(member);
-            sources.push(trait_id);
+        if ty != receiver {
+            continue;
+        }
+        for (source, member) in trait_member_sources(exec, elab.pt, trait_id, method_sym) {
+            if !members.contains(&member) {
+                members.push(member);
+                sources.push(source);
+            }
         }
     }
     if members.len() > 1 {
@@ -32352,39 +32351,54 @@ pub(crate) fn is_closed_concrete_term_rec(
     }
 }
 
+// Supertraits are a conjunction. A diamond reaching the same declaration
+// is one source, but a different declaration is never a fallback by order.
+fn trait_member_sources(
+    exec: &FcuElabExecutor,
+    pt: &mut fcu::PerThread<'_>,
+    root: DeclId,
+    method_sym: fcu::SymId,
+) -> SmallVec<[(DeclId, DeclId); 2]> {
+    let mut result = SmallVec::new();
+    let mut pending: SmallVec<[DeclId; 8]> = smallvec::smallvec![root];
+    let mut seen = SmallVec::<[DeclId; 8]>::new();
+    while let Some(id) = pending.pop() {
+        if seen.contains(&id) {
+            continue;
+        }
+        seen.push(id);
+        let Ok(header) = pt.ensure_trait_header(id, exec).copied() else {
+            continue;
+        };
+        for decl in decode_decl_slice(&pt.fcu.pool, header.members) {
+            if pt
+                .fcu
+                .decls
+                .meta(decl)
+                .is_some_and(|m| m.name == method_sym)
+            {
+                result.push((id, decl));
+            }
+        }
+        for cap in fcu_tyres::decode_clauses(&pt.fcu.pool, header.super_capabilities) {
+            if let fcu_tyres::ClauseItem::TraitBound { trait_id, .. } = cap {
+                pending.push(trait_id);
+            }
+        }
+    }
+    result
+}
+
 fn find_member_in_trait_hierarchy(
     exec: &FcuElabExecutor,
     pt: &mut fcu::PerThread<'_>,
     trait_decl: DeclId,
     method_sym: fcu::SymId,
-    depth: u32,
 ) -> Option<DeclId> {
-    if depth > 8 {
-        return None;
+    match trait_member_sources(exec, pt, trait_decl, method_sym).as_slice() {
+        [(_, member)] => Some(*member),
+        _ => None,
     }
-    let hdr = *pt.ensure_trait_header(trait_decl, exec).ok()?;
-    let members = decode_decl_slice(&pt.fcu.pool, hdr.members);
-    for m_decl in members {
-        if pt
-            .fcu
-            .decls
-            .meta(m_decl)
-            .is_some_and(|m| m.name == method_sym)
-        {
-            return Some(m_decl);
-        }
-    }
-    let supers = fcu_tyres::decode_clauses(&pt.fcu.pool, hdr.super_capabilities);
-    for cap in supers {
-        if let fcu_tyres::ClauseItem::TraitBound { trait_id, .. } = cap {
-            if let Some(m) =
-                find_member_in_trait_hierarchy(exec, pt, trait_id, method_sym, depth + 1)
-            {
-                return Some(m);
-            }
-        }
-    }
-    None
 }
 
 /// Infer the concrete return type of a specialized gradual `Any`-returning open instance body,
