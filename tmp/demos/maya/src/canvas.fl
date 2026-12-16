@@ -226,6 +226,41 @@ const BLUE: u32 = 0x535353;
 const DARK: u32 = 0x131313;
 const GOLD: u32 = 0xf4af53;
 
+-- Negative samples fall outside the projected solid.
+fn icon_light(kind: i32, x: f32, y: f32, r: f32) -> f32 {
+    if kind == 1 {
+        let d = (x * x + y * y).sqrt();
+        return -1.0 while d > r;
+        let z = (r * r - d * d).max(0.0).sqrt();
+        return 1.0 while d > r - 1.0 or (x - z * 0.44).abs() < 0.55 or (y - z * 0.31).abs() < 0.55;
+        return 0.43f32 + (z * 0.26 - x * 0.22 - y * 0.24) / r;
+    }
+    if kind == 2 {
+        return -1.0 while x.abs() > 10.0;
+        let h = (100.0f32 - x * x).max(0.0).sqrt() * 0.42;
+        return -1.0 while y.abs() > 7.0 + h;
+        return 1.0 while y < h - 7.0;
+        return 0.96 while y < h - 6.2 or y > h + 6.15;
+        return 0.57f32 + h * 0.054 - x * 0.022;
+    }
+    if kind == 3 {
+        let d = (x * x + y * y * 1.78).sqrt();
+        let s = (d - 9.25) / 2.75;
+        return -1.0 while s.abs() > 1.0;
+        return 0.51f32 + (1.0f32 - s * s).sqrt() * 0.36 - (x + y) * s * 0.015;
+    }
+    if kind == 4 {
+        let u = x + y * (3.0f32 / 7.0);
+        return -1.0 while y.abs() > 7.5 or u.abs() > 9.55;
+        return 1.0 while (y.abs() - 7.0).abs() < 0.5 or (u.abs() - 9.0).abs() < 0.55 or y.abs() < 0.5 or u.abs() < 0.55;
+        return -1.0;
+    }
+    let slope = x.abs() * 0.5;
+    return -1.0 while x.abs() > r or y.abs() + slope > r;
+    return 1.0 while y + slope < 0.48 or x.abs() < 0.42;
+    if x < 0.0 { 0.77 } else { 0.53 }
+}
+
 fn tint(c: u32, t: f32) -> u32 {
     if t > 1.0 { mix(c, 0xffffff, ((t - 1.0) * 155.0).min(255.0).as(u32)) } else { mix(0, c, (t.max(0.0) * 255.0).as(u32)) }
 }
@@ -450,18 +485,36 @@ impl Canvas {
         }
     }
 
-    fn cube(*self, x: i32, y: i32, r: i32, col: u32) {
-        let h = r / 2;
-        for i in 0..r {
-            let d = i * h / r;
-            self.rect(x - i, y - r + d, 1, r, col);
-            self.rect(x + i, y - r + d, 1, r, col);
-            self.rect(x - i, y - d, 1, r, tint(col, 0.77));
-            self.rect(x + i, y - d, 1, r, tint(col, 0.53));
+    -- Evaluate all visible faces at each subpixel before compositing. This
+    -- avoids pinholes at shared edges and works at fractional scale factors.
+    fn solid_icon(*self, x: i32, y: i32, r: i32, kind: i32, col: u32) {
+        let scale = self.dpi.*;
+        let radius = r.as(f32);
+        for py in px(y - r - 1, scale).max(0)..px(y + r + 1, scale).min(self.height.*) {
+            for ix in px(x - r - 1, scale).max(0)..px(x + r + 1, scale).min(self.width.*) {
+                var sum = 0.0f32;
+                var n = 0u32;
+                for j in 0..4 {
+                    let t = (py.as(f32) + (j.as(f32) + 0.5) * 0.25) / scale - y.as(f32);
+                    for i in 0..4 {
+                        let u = (ix.as(f32) + (i.as(f32) + 0.5) * 0.25) / scale - x.as(f32);
+                        let light = icon_light(kind, u, t, radius);
+                        if light > 0.0 {
+                            sum += light;
+                            n += 1u32;
+                        }
+                    }
+                }
+                continue while n == 0u32;
+                let k = self.index(ix, py);
+                let ink = tint(col, sum / n.as(f32));
+                self.rgb[k].* = mix(self.rgb[k].*, ink, (n * 255u32 + 8u32) / 16u32);
+            }
         }
-        self.line(x, y, x, y + r, TXT);
-        self.line(x - r, y - h, x, y, TXT);
-        self.line(x + r, y - h, x, y, TXT);
+    }
+
+    fn cube(*self, x: i32, y: i32, r: i32, col: u32) {
+        self.solid_icon(x, y, r, 0, col);
     }
 
     fn icon(*self, x: i32, y: i32, i: i32) {
@@ -482,11 +535,8 @@ impl Canvas {
             self.line(x, y - 4, x, y - 12, TXT);
             self.line(x - 4, y - 8, x, y - 12, TXT);
             self.line(x + 4, y - 8, x, y - 12, TXT);
-        } else if i == 4 {
-            for j in 0..3 {
-                self.line(x - 12 + j * 3, y + 7 - j * 7, x + 6 + j * 3, y + 7 - j * 7, TXT);
-                self.line(x - 12 + j * 9, y + 7, x - 6 + j * 9, y - 7, TXT);
-            }
+        } else if i >= 1 and i <= 4 {
+            self.solid_icon(x, y, 12, i, col);
         } else if i == 11 {
             self.line(x, y - 12, x, y + 12, DIM);
             for side in 0..2 {
@@ -507,23 +557,11 @@ impl Canvas {
                 self.line(x - 9, y - 3, x, y + 2, DARK);
                 self.line(x, y + 2, x + 9, y - 3, DARK);
             }
-        } else if i == 1 or i == 3 or i == 32 {
+        } else if i == 32 {
             for j in 0..4 {
-                self.ellipse(x, y, 12 - j, if i == 3 { 9 - j } else { 12 - j }, col);
+                self.ellipse(x, y, 12 - j, 12 - j, col);
             }
-            if i == 1 {
-                self.ellipse(x, y, 5, 11, col);
-                self.ellipse(x, y, 11, 4, col);
-            }
-            if i == 32 {
-                self.rect(x + 7, y - 9, 6, 6, TXT);
-            }
-        } else if i == 2 {
-            self.rect(x - 10, y - 7, 20, 15, 0x777777);
-            for j in 0..4 {
-                self.ellipse(x, y - 7, 10 - j, 4 - j, TXT);
-            }
-            self.ellipse(x, y + 7, 10, 4, col);
+            self.rect(x + 7, y - 9, 6, 6, TXT);
         } else if i == 10 {
             self.line(x - 9, y - 9, x + 9, y + 9, TXT);
             self.line(x - 9, y + 9, x + 9, y - 9, TXT);

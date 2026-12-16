@@ -5,6 +5,25 @@ use silver_window.native.DesktopKey;
 use std.prelude.*;
 
 fn exercise(app: *Editor, c: *Canvas) -> i32 {
+    -- A fractional-scale silhouette must contain partial-coverage pixels,
+    -- including where it is composited over the transparent GPU overlay.
+    c.resize(280, 140, 1.4);
+    for i in 0..5 {
+        let x = 20 + 40 * i;
+        c.rect(x - 18, 2, 36, 36, 0xff000000);
+        c.icon(x, 20, i);
+        var partial = 0;
+        for y in 5..51 {
+            for u in (x * 14 / 10 - 21)..(x * 14 / 10 + 21) {
+                let alpha = c.rgb[c.index(u, y)].* / 0x1000000u32;
+                if alpha > 0u32 and alpha < 255u32 {
+                    partial += 1;
+                }
+            }
+        }
+        return 54 while partial < 20;
+    }
+
     -- Enter the same object through a compact drawer and a docked panel.
     app.resize(c, 640, 560, 1.0);
 
