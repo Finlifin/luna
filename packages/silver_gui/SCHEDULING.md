@@ -30,6 +30,10 @@
 
 `run()` 和 `run_with(control)` 共用 UI 线程的 LocalRuntime。后者启动可使用 `.await` 的异步控制链。窗口、帧截止时间和异步计时器共享一次可中断的 ppoll 等待。控制链使用 SilverLoopOps.next_vsync 与组件读取同一帧时钟，通过 request_close 请求退出。
 
+外部生产者可在发布数据后向 `DesktopWindow.wake_fd()` 写入一个非零的 u64。该 eventfd 由窗口持有，与合成回执共享，跨窗口生命周期使用时须先复制描述符。通知可能合并，生产者应保留最新值。桌面循环回收在途帧后、休眠前检查 `DesktopController.inputs_ready()`。就绪时激活模型栈并请求呈现，仍遵守窗口帧许可和在途限制。默认返回 false。
+
+挂载模型实现 `MountableView.inputs_ready()` 时，应按未消费的版本判断就绪，直到 `sample_inputs` 读取新值。检查可能重复执行，不能在其中消费通知。只依赖外部时钟的模型可在采样后返回 false，等下一次发布再唤醒。
+
 在异步操作开始前保存 `driver.owner(bit)` 返回的 SlotId。使用 `bind_task(bit, task.task_id())#` 登记任务子树，每个 watch 同时只拥有一棵。替换、移除订阅、组件自行结束或会话退出都会清理已登记的任务。正常结束用 finish_task 清除对应登记。使用保存的 SlotId 调用 `post_completion(id, token)`，通道满时返回 false，调用者决定重试或丢弃。过期代次会被调度器丢弃。driver 仅在 UI 线程使用。
 
 ## 帧阶段

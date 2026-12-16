@@ -38,6 +38,8 @@ pub trait MountableView where S :- Copy + Eq, A :- Copy, .H: Type = void {
 
     fn receive(*self, event: WidgetEvent, win: *DesktopWindow, scope: *BindingSet<Self, S, A>) -> bool;
     fn tick(*self, dt: f32) -> bool;
+    -- Keep this true until sample_inputs consumes the latest publication.
+    fn inputs_ready(*self) -> bool = false;
     fn sample_inputs(*self, dt: f32, scope: *BindingSet<Self, S, A>) -> bool = self.tick(dt);
 }
 
@@ -455,6 +457,7 @@ where M, S, A, H, requires M :- MountableView<S, A, .H = H>, requires S :- Copy 
         keep
     }
     fn tick(*self, dt: f32) -> bool = self.model.tick(dt);
+    fn inputs_ready(*self) -> bool = self.model.inputs_ready();
     fn advance(*self, dt: f32, app: *SilverApp) -> !GuiErr bool {
         let running = self.model.sample_inputs(dt, self.scope);
         if self.scope.pending.* or self.scope.rebuild.* { self.flush(app)!; }

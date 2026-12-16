@@ -11,7 +11,8 @@ const Decoder: Type = DynamicLink {
     player_source: fn(usize) -> usize,
     player_position: fn(usize) -> u64,
     player_length: fn(usize) -> u64,
-    player_waiting: fn(usize) -> i32,
+    player_subscribe: fn(usize, i32) -> i32,
+    player_pending: fn(usize, u64, i32) -> i32,
     player_state: fn(usize) -> i32,
     player_serial: fn(usize) -> u64,
     player_seek: fn(usize, u64) -> void,
@@ -175,10 +176,13 @@ impl MountableView<Change, Command> for Player {
 
     fn tick(*self, dt: f32) -> bool = false;
 
+    fn inputs_ready(*self) -> bool {
+        unsafe { self.api.*.player_pending(self.handle.*, self.serial.*, self.state.*) } != 0i32
+    }
+
     fn sample_inputs(*self, dt: f32, scope: *Scope) -> bool {
         let h = self.handle.*;
         let state = unsafe { self.api.*.player_state(h) }
-        let waiting = unsafe { self.api.*.player_waiting(h) } != 0i32;
         let serial = unsafe { self.api.*.player_serial(h) }
         let pos = unsafe { self.api.*.player_position(h) }
         if serial != self.serial.* or state < 0i32 {
@@ -193,7 +197,7 @@ impl MountableView<Change, Command> for Player {
             self.position.* = pos;
             scope.publish(Change.clock);
         }
-        state == 0i32 or waiting
+        false
     }
 }
 
@@ -207,6 +211,8 @@ fn play(api: *Decoder, handle: usize, path: str) -> i32 {
     -- The caller owns the decoder until this session and its GPU flights drop.
     let linked = unsafe { win.attach_dma_source(api.player_source(handle)) }
     return fail("Vulkan DMA-BUF import unavailable") while not linked;
+    let subscribed = unsafe { api.player_subscribe(handle, win.wake_fd()) }
+    return fail("Cannot subscribe to decoder") while subscribed == 0i32;
     let cfg = window_config { title: "Silver Player", width: W, height: H, target_hz: 120u32 }
     let app = SilverApp.new_wgpu_fallback(cfg, Theme.silver_dark())! { _ => return fail("Cannot create scene"), }
     let name = std.path.Path.new(path).file_name().unwrap_or(path);
