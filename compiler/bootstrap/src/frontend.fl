@@ -503,7 +503,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 continue;
             }
             var attribute: ?usize = null;
-            if not nested and take(s, p.ref, "^") {
+            if take(s, p.ref, "^") {
                 attribute = p;
                 staging.scan(s, p.ref);
             }
@@ -583,10 +583,18 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
             }
             attribute match {
                 pos? => {
-                    expect(s, p.ref, "enum");
-                    stage.attach(owner, pos, .enumeration(scope.templates.len()));
-                    p = scope.definition(stage.ref, s, p, owner, access, false);
-                    continue;
+                    if not nested and take(s, p.ref, "enum") {
+                        stage.attach(owner, pos, .enumeration(scope.templates.len()));
+                        p = scope.definition(stage.ref, s, p, owner, access, false);
+                        continue;
+                    }
+                    var head = p;
+                    let _ = take(s, head.ref, "pure");
+                    let _ = take(s, head.ref, "inline");
+                    let _ = take(s, head.ref, "unsafe");
+                    let _ = take(s, head.ref, "spec");
+                    expect(s, head.ref, "fn");
+                    stage.attach(owner, pos, .function(head));
                 },
                 null => {},
             }

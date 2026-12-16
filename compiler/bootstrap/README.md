@@ -306,6 +306,10 @@ declaration count once. Distinct inherited methods require disambiguation.
 Associated values, higher-kinded members, default methods
 and parameterized traits remain open.
 
+Function and method declarations retain their evaluated attribute objects
+by defining module and source position. Boolean experimental and stable
+markers are metadata and do not change the native calling convention.
+
 The bootstrap CLI loads the attrs package from the selected sysroot,
 including its bindings, constructors, exports and prelude. Its prelude is
 omitted for the provider itself and packages with implicit_prelude disabled.

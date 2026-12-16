@@ -117,6 +117,7 @@ struct Local {
 derive Clone, Copy for Local;
 
 pub enum Site {
+    function(usize),
     strategy(usize),
     enumeration(usize),
 }
@@ -127,6 +128,17 @@ struct Attachment {
     owner: usize,
     pos: usize,
     site: Site,
+}
+
+-- Attribute objects remain attached to the original lexical declaration.
+-- Multiple specializations share its source position and metadata.
+pub struct Metadata {
+    objects: Vec<Vec<Property>>,
+    functions: Vec<Tuple<usize, usize, usize>>,
+}
+
+impl Metadata {
+    fn new() -> Self = Metadata { objects: Vec<Vec<Property>>.new(), functions: Vec<Tuple<usize, usize, usize>>.new() }
 }
 
 pub struct Table {
@@ -769,6 +781,7 @@ impl Table {
             scope.constants[i].* = entry;
         }
         let defaults = Vec<usize>.new();
+        let functions = Vec<Tuple<usize, usize, usize>>.new();
         for i in 0usize..self.attachments.len() {
             let attachment = self.attachments[i];
             let owner = attachment.owner.*;
@@ -779,6 +792,10 @@ impl Table {
                 s.reject(pos, "expected attribute object");
             }
             let fields = records.objects[obj.bits.as(usize)];
+            attachment.site.* match {
+                .function(start) => functions.push((owner, start, obj.bits.as(usize))),
+                _ => {},
+            }
             for j in 0usize..fields.len() {
                 let key = fields[j].name.as_str();
                 let value = fields[j].value.*;
@@ -788,6 +805,11 @@ impl Table {
                 }
                 let enabled = value.bits != 0u64;
                 attachment.site.* match {
+                    .function(_) => {
+                        if key != "__flurry_experimental" and key != "__flurry_stable" {
+                            s.reject(pos, "unsupported function attribute");
+                        }
+                    },
                     .strategy(index) => {
                         if key != "__flurry_derivation_default" {
                             s.reject(pos, "unsupported strategy attribute");
@@ -805,6 +827,7 @@ impl Table {
                 }
             }
         }
+        scope.metadata.* = Metadata { functions: functions, objects: records.objects }
         scope.initializers.* = records.initializers;
         defaults
     }

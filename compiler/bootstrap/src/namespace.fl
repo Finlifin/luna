@@ -1060,6 +1060,7 @@ pub struct Constant {
 derive Clone, Copy for Constant;
 
 pub struct Namespace {
+    metadata: staging.Metadata,
     symbols: Vec<Tuple<usize, usize>>,
     operations: Vec<Operation>,
     effect_slots: Vec<EffectSlot>,
@@ -1101,6 +1102,7 @@ impl Namespace {
 
     fn new() -> Self =
         Namespace {
+            metadata: staging.Metadata.new(),
             symbols: Vec<Tuple<usize, usize>>.new(),
             operations: Vec<Operation>.new(),
             effect_slots: Vec<EffectSlot>.new(),
