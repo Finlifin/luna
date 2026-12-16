@@ -27,6 +27,8 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes modify(out, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap)
+        and builtin.write(.heap) and kill(out.buffer()) and kill(.heap) and system(),
 {
     if cp > 1114111u32 or (cp >= 55296u32 and cp <= 57343u32) {
         return error TomlErr.InvalidEscape;
@@ -193,6 +195,8 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes modify(buf, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(input, .heap)
+        and builtin.write(.heap) and kill(buf.buffer()) and kill(.heap) and system(),
 {
     let len = input.len();
     var p = if multiline {
@@ -265,6 +269,8 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes modify(buf, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(input, .heap)
+        and builtin.write(.heap) and kill(buf.buffer()) and kill(.heap) and system(),
 {
     let len = input.len();
     var p = unsafe { trim_leading_newline(input.ptr(), start_pos, len) }

@@ -184,7 +184,7 @@ impl TomlView {
             let entry = self.table_entries.get(cur?)?;
             if entry.key.len() == key.len() {
                 let bytes = entry.key.bytes_from(self.raw_bytes)?;
-                return entry.value while bytes.as(Eq).eq(key.ref);
+                return entry.value while std.simd.bytes.eq_bytes(bytes, key);
             }
             cur = entry.next;
         }
