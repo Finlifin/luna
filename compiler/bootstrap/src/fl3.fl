@@ -97,6 +97,15 @@ pub fn representation(scope: *Namespace, files: Slice<Source>, packages: Slice<P
 
 fn nominal_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, id: usize) {
     let args = scope.definitions[id].args;
+    if scope.definitions[id].origin.* == Origin.fallible {
+        byte(h, 16u8);
+        let count = 1u32.to_le_bytes();
+        h.update(count.as_slice());
+        let member = error_member(scope, files, packages, id);
+        h.update(member.as_slice());
+        type_term(h, scope, files, packages, args[1usize].*);
+        return;
+    }
     if scope.definitions[id].origin.* == Origin.pointer {
         byte(h, 13u8);
         type_term(h, scope, files, packages, args[0usize].*);
@@ -145,14 +154,26 @@ fn nominal_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: S
 
 fn type_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, ty: ValueType) {
     ty match {
+        .fallible(child) => nominal_term(h, scope, files, packages, child),
         .pointer(child) => nominal_term(h, scope, files, packages, child),
         .optional(child) => nominal_term(h, scope, files, packages, child),
         .nominal(child) => nominal_term(h, scope, files, packages, child),
-        .unit => std.process.abort(),
+        .unit => primitive(h, 0u8, 9u32),
         .signed32 => primitive(h, 0u8, 16u32),
         .boolean => primitive(h, 0u8, 2u32),
         .text => primitive(h, 0u8, 4u32),
     }
+}
+
+pub fn error_member(scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, id: usize) -> Digest {
+    let h = Sha256.new();
+    type_term(h.ref, scope, files, packages, scope.definitions[id].args[0usize].*);
+    h.finalize()
+}
+
+pub fn error_layout(width: u32, count: u64) -> Digest {
+    let length = std.fmt.format("{}", count);
+    node("struct", [tag_layout(8u32), node("array", [atom(length.as_str()), tag_layout(width)])])
 }
 
 pub fn pointer_layout() -> Digest = unit("ptr");
@@ -171,6 +192,7 @@ pub fn structure(fields: Slice<ValueType>, layouts: Slice<?Digest>) -> Digest {
     let h = header("struct", fields.len());
     for i in 0usize..fields.len() {
         let field = fields[i].* match {
+            .fallible(id) => layouts[id].*.unwrap(),
             .pointer(_) => unit("ptr"),
             .optional(id) => layouts[id].*.unwrap(),
             .nominal(id) => layouts[id].*.unwrap(),
@@ -186,6 +208,7 @@ pub fn structure(fields: Slice<ValueType>, layouts: Slice<?Digest>) -> Digest {
 
 fn direct(ty: ValueType, nominal: Slice<?Digest>) -> Digest {
     let repr = ty match {
+        .fallible(id) => nominal[id].*.unwrap(),
         .pointer(id) => nominal[id].*.unwrap(),
         .optional(id) => nominal[id].*.unwrap(),
         .nominal(id) => nominal[id].*.unwrap(),
@@ -213,6 +236,7 @@ fn contract(
     inputs: Slice<ValueType>,
     result: ValueType,
     nominal: Slice<?Digest>,
+    errors: ?Digest,
     method: ?Digest,
 ) -> Digest {
     let endian = inline if build.target.is_little_endian() { "le" } else { "be" }
@@ -253,7 +277,10 @@ fn contract(
                 params.finalize(),
                 node("result", [direct(result, nominal)]),
                 unit("env"),
-                unit("errors"),
+                errors match {
+                    member? => node("errors", [member]),
+                    null => unit("errors"),
+                },
                 unit("effects"),
                 unit("hidden"),
             ],
@@ -304,10 +331,11 @@ pub fn function(
     inputs: Slice<ValueType>,
     result: ValueType,
     nominal: Slice<?Digest>,
+    errors: ?Digest,
     method: ?Digest,
     subject: str,
 ) -> String {
-    let digest = contract(pkg, version, sysroot, path, name, inputs, result, nominal, method);
+    let digest = contract(pkg, version, sysroot, path, name, inputs, result, nominal, errors, method);
     let package_part = segment("P", pkg);
     if not path.is_empty() {
         for part in path.split(".") {

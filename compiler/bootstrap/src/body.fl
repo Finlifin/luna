@@ -28,6 +28,7 @@ impl Predicate {
 }
 
 pub enum ValueType {
+    fallible(usize),
     unit,
     pointer(usize),
     optional(usize),
@@ -40,6 +41,9 @@ pub enum ValueType {
 derive Clone, Copy, Eq for ValueType;
 
 pub enum Op {
+    pack(usize, bool, usize, usize),
+    failed(usize),
+    payload(usize, ValueType, usize),
     unit,
     address(usize, usize, ?usize),
     field_address(usize, usize, ValueType, usize),
@@ -115,6 +119,9 @@ impl Body {
     fn emit(*self, op: Op) -> usize {
         let index = self.ops.len();
         let ty: ValueType = op match {
+            .pack(id, _, _, _) => .fallible(id),
+            .failed(_) => .boolean,
+            .payload(_, ty, _) => ty,
             .unit => .unit,
             .address(_, id, _) => .pointer(id),
             .field_address(_, _, _, id) => .pointer(id),
@@ -158,6 +165,9 @@ impl Display for Body {
             for i in block.first..end {
                 output.write_str(std.fmt.format(" (value {} ", i).as_str())!;
                 let text = self.ops[i].* match {
+                    .pack(id, err, v, slot) => std.fmt.format("(pack {} (error {}) {} (slot {}))", id, err, v, slot),
+                    .failed(v) => std.fmt.format("(failed {})", v),
+                    .payload(v, _, slot) => std.fmt.format("(payload {} (slot {}))", v, slot),
                     .unit => String.from_str("(unit)"),
                     .address(slot, _, _) => std.fmt.format("(address {})", slot),
                     .field_address(base, index, _, _) => std.fmt.format("(field-address {} {})", base, index),

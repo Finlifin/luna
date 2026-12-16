@@ -21,6 +21,8 @@ fn signed(pred: Predicate) -> IntPredicate {
 }
 
 struct Layouts {
+    unions: Vec<?fl3.Digest>,
+    tag: llvm_kit.Type,
     types: Vec<?llvm_kit.Type>,
     word: llvm_kit.Type,
     flag: llvm_kit.Type,
@@ -31,6 +33,7 @@ struct Layouts {
 impl Layouts {
     fn get(*self, ty: ValueType) -> &self llvm_kit.Type {
         ty match {
+            .fallible(id) => self.types[id].*.unwrap(),
             .pointer(id) => self.types[id].*.unwrap(),
             .optional(id) => self.types[id].*.unwrap(),
             .nominal(id) => self.types[id].*.unwrap(),
@@ -61,6 +64,36 @@ fn lower(functions: Slice<?Function>, index: usize, body: *Body, layout: *Layout
         let end = if id + 1usize == blocks.len() { body.ops.len() } else { body.blocks[id + 1usize].first.* }
         for i in block.first..end {
             let value = body.ops[i].* match {
+                .failed(base) => {
+                    let tag = builder.extract(values[base].*.unwrap(), 0u32)!;
+                    builder.compare(.ne, tag, f.zero(layout.tag.*)!)!
+                },
+                .pack(index, failed, value, storage) => {
+                    let slot = slots[storage].*;
+                    builder.store(slot, f.zero(layout.types[index].*.unwrap())!)!;
+                    if failed {
+                        builder.store(builder.field_address(slot, 0u32)!, f.constant_of(layout.tag.*, 1u64)!)!;
+                    }
+
+                    -- The aligned union field can hold either payload. Initialize
+                    -- all bytes before writing the active member.
+                    if body.types[value].* != ValueType.unit {
+                        let data = builder.field_address(slot, 1u32)!;
+                        let ty = layout.get(body.types[value].*);
+                        let dest = unsafe { builder.indirect(data.address(), ty) }!;
+                        builder.store(dest, values[value].*.unwrap())!;
+                    }
+                    builder.load(slot)!
+                },
+                .payload(base, ty, storage) => {
+                    let slot = slots[storage].*;
+                    builder.store(slot, values[base].*.unwrap())!;
+                    let data = builder.field_address(slot, 1u32)!;
+
+                    -- The branch on the error tag dominates this projection.
+                    let source = unsafe { builder.indirect(data.address(), layout.get(ty)) }!;
+                    builder.load(source)!
+                },
                 .unit => {
                     values.push(null);
                     continue;
@@ -151,14 +184,46 @@ pub fn compile(
     let size = ctx.integer(width)!;
     let fields = [ctx.pointer(), size];
     let types = Vec<?llvm_kit.Type>.new();
+    let unions = Vec<?fl3.Digest>.new();
     for i in 0usize..program.scope.definitions.len() {
         types.push(null);
+        unions.push(null);
     }
-    let layout = Layouts { types: types, word: ctx.integer(32u32)!, flag: ctx.integer(1u32)!, size: size, text: ctx.structure(fields.as_slice())! }
+    let machine = TargetMachine.host(api.ref)!;
+    let layout = Layouts {
+        unions: unions,
+        tag: ctx.integer(8u32)!,
+        types: types,
+        word: ctx.integer(32u32)!,
+        flag: ctx.integer(1u32)!,
+        size: size,
+        text: ctx.structure(fields.as_slice())!,
+    }
     for id in 0usize..program.scope.definitions.len() {
         let width = program.scope.tag_width(id);
         let instance = program.scope.definitions[id];
-        let ty = if instance.origin.* == Origin.pointer {
+        let ty = if instance.origin.* == Origin.fallible {
+            var bytes = 0u64;
+            var alignment = 1u32;
+            for j in 0usize..instance.args.len() {
+                let member = instance.args[j].*;
+                continue while member == ValueType.unit;
+                let abi = machine.layout(layout.get(member))!;
+                if abi.size > bytes {
+                    bytes = abi.size;
+                }
+                if abi.alignment > alignment {
+                    alignment = abi.alignment;
+                }
+            }
+            return error LlvmErr.Unsupported while alignment > 8u32 or bytes == 0u64;
+            let count = (bytes - 1u64) / alignment.as(u64) + 1u64;
+            let bits = alignment * 8u32;
+            let storage = ctx.array(ctx.integer(bits)!, count)!;
+            let pair = [layout.tag, storage];
+            layout.unions[id].* = fl3.error_layout(bits, count);
+            ctx.structure(pair.as_slice())!
+        } else if instance.origin.* == Origin.pointer {
             ctx.pointer()
         } else if width.is_none() {
             let members = Vec<llvm_kit.Type>.new();
@@ -174,7 +239,6 @@ pub fn compile(
     let module = ctx.module("luna")!;
     emit(files, program, packages, module.ref, layout.ref)!;
     module.verify()!;
-    let machine = TargetMachine.host(api.ref)!;
     let object = machine.emit(module.ref)!;
     native.deliver(object.ref, output)!
 }
@@ -190,7 +254,9 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
     for id in 0usize..program.scope.definitions.len() {
         let width = program.scope.tag_width(id);
         let instance = program.scope.definitions[id];
-        let shape = if instance.origin.* == Origin.pointer {
+        let shape = if instance.origin.* == Origin.fallible {
+            layout.unions[id].*.unwrap()
+        } else if instance.origin.* == Origin.pointer {
             fl3.pointer_layout()
         } else if width.is_none() {
             fl3.structure(instance.fields.as_slice(), physical.as_slice())
@@ -229,6 +295,11 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
             },
             null => {},
         }
+        var errors: ?fl3.Digest = null;
+        d.result match {
+            .fallible(id) => errors = fl3.error_member(program.scope, files, packages, id),
+            _ => {},
+        }
         let symbol =
             fl3
                 .function(
@@ -240,6 +311,7 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
                     types,
                     d.result,
                     nominal.as_slice(),
+                    errors,
                     method,
                     subject.as_str(),
                 );

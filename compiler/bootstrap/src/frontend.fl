@@ -265,7 +265,13 @@ pub fn check(project: *Project) -> Program {
                         var look = p;
                         break while take(s, look.ref, "");
                         let op = next(s, look.ref);
-                        break while precedence(op) == 0usize and op != "." and op != "?" and op != "match" and op != "else" and op != ";";
+                        break while precedence(op) == 0usize
+                            and op != "."
+                            and op != "?"
+                            and op != "!"
+                            and op != "match"
+                            and op != "else"
+                            and op != ";";
                     }
                 }
             }
@@ -758,13 +764,83 @@ impl Resolver {
         self.scope.*.nominal(self.files.*, self.owner.*, path, start)
     }
 
+    fn pack(*self, id: usize, failed: bool, value: usize) -> usize {
+        let slot = self.body.slots.len();
+        self.body.slots.push(.fallible(id));
+        self.body.emit(.pack(id, failed, value, slot))
+    }
+
+    fn payload(*self, value: usize, ty: ValueType) -> usize {
+        return self.body.emit(.unit) while ty == ValueType.unit;
+        let slot = self.body.slots.len();
+        self.body.slots.push(self.body.types[value].*);
+        self.body.emit(.payload(value, ty, slot))
+    }
+
+    fn eliminate(*self, s: Input, decls: Slice<Declaration>, value: usize, depth: usize) -> usize {
+        let id = self.body.types[value].* match {
+            .fallible(index) => index,
+            _ => s.reject(self.p.*, "expected error result"),
+        }
+        let err = self.scope.*.definitions[id].args[0usize].*;
+        let ok = self.scope.*.definitions[id].args[1usize].*;
+        let failed = self.body.emit(.failed(value));
+        let origin = self.body.current();
+        let failure = self.body.begin();
+        var alt: ?usize = null;
+        if take(s, self.p, "{") {
+            expect(s, self.p, "_");
+            expect(s, self.p, "=>");
+            if take(s, self.p, "return") {
+                if not self.transfer(s, decls, depth, "return", .arm = true) {
+                    s.reject(self.p.*, "expected unconditional return");
+                }
+            } else if take(s, self.p, "{") {
+                alt = self.arm(s, decls, depth, ok);
+            } else {
+                alt = self.expression(s, decls, 1usize, depth, .expected = ok);
+            }
+            let comma = take(s, self.p, ",");
+            expect(s, self.p, "}");
+        } else {
+            let dest = self.result.* match {
+                .fallible(index) => index,
+                _ => s.reject(self.p.*, "cannot propagate error from this function"),
+            }
+            if self.scope.*.definitions[dest].args[0usize].* != err {
+                s.reject(self.p.*, "error outside function error row");
+            }
+            let error_value = self.payload(value, err);
+            let propagated = self.pack(dest, true, error_value);
+            self.body.finish(failure, .ret(propagated));
+        }
+        let fail_exit = self.body.current();
+        let success = self.body.begin();
+        self.body.finish(origin, .branch(failed, failure, success));
+        let result = self.payload(value, ok);
+        return result while alt.is_none();
+        self.merge(s, fail_exit, alt, success, result)
+    }
+
     fn expression(*self, s: Input, decls: Slice<Declaration>, min_prec: usize, depth: usize, .expected: ?ValueType = null) -> usize {
         if depth > 256usize {
             s.reject(self.p.*, "expression nesting limit");
         }
         let start = self.p.*;
         let token = next(s, self.p);
-        var lhs = if token == "null" {
+        var lhs = if token == "error" {
+            let target? = expected else { s.reject(start, "missing expected error result"); }
+            let dest = target match {
+                .fallible(id) => id,
+                _ => s.reject(start, "unexpected error value"),
+            }
+            let err = self.scope.*.definitions[dest].args[0usize].*;
+            let detail = self.expression(s, decls, 90usize, depth + 1usize, .expected = err);
+            if self.body.types[detail].* != err {
+                s.reject(start, "unexpected error type");
+            }
+            self.pack(dest, true, detail)
+        } else if token == "null" {
             let ty? = expected else { s.reject(start, "null requires an optional type"); }
             ty match {
                 .optional(id) => self.body.emit(.absent(id)),
@@ -902,6 +978,11 @@ impl Resolver {
                 }
                 continue;
             }
+            if op == "!" {
+                self.p.* = look;
+                lhs = self.eliminate(s, decls, lhs, depth + 1usize);
+                continue;
+            }
             if op == "?" {
                 self.p.* = look;
                 lhs = self.unwrap_flow(s, decls, lhs, depth, true);
@@ -962,6 +1043,12 @@ impl Resolver {
     fn inject(*self, target: ValueType, value: usize) -> usize {
         return value while self.body.types[value].* == target;
         target match {
+            .fallible(id) => {
+                let inner = self.scope.*.definitions[id].args[1usize].*;
+                let converted = self.inject(inner, value);
+                return value while self.body.types[converted].* != inner;
+                self.pack(id, false, converted)
+            },
             .optional(id) => {
                 let inner = self.scope.*.definitions[id].args[0usize].*;
                 let converted = self.inject(inner, value);
@@ -1002,7 +1089,7 @@ impl Resolver {
 
     -- The optional guard follows the result in source order but executes
     -- first. Keep the transfer in its own block until the guard is known.
-    fn transfer(*self, s: Input, decls: Slice<Declaration>, depth: usize, kind: str) -> bool {
+    fn transfer(*self, s: Input, decls: Slice<Declaration>, depth: usize, kind: str, .arm: bool = false) -> bool {
         let origin = self.body.current();
         let start = self.p.*;
         let action = self.body.begin();
@@ -1013,10 +1100,11 @@ impl Resolver {
             } else {
                 self.expression(s, decls, 1usize, depth, .expected = self.result.*)
             }
-            if self.body.types[value].* != self.result.* {
+            let delivered = self.inject(self.result.*, value);
+            if self.body.types[delivered].* != self.result.* {
                 s.reject(self.p.*, "return type mismatch");
             }
-            self.body.finish(self.body.current(), .ret(value));
+            self.body.finish(self.body.current(), .ret(delivered));
         } else {
             let header? = self.header.* else { s.reject(self.p.*, "control transfer outside loop"); }
             if kind == "continue" {
@@ -1025,8 +1113,10 @@ impl Resolver {
                 self.breaks.push(action);
             }
         }
-        if not take(s, self.p, "while") {
-            separator(s, start, self.p);
+        if arm or not take(s, self.p, "while") {
+            if not arm {
+                separator(s, start, self.p);
+            }
             self.body.finish(origin, .jump(action));
             return true;
         }
@@ -1198,10 +1288,11 @@ fn resolve(
     }
     tail match {
         result? => {
-            if resolver.body.types[result].* != d.result {
+            let delivered = resolver.inject(d.result, result);
+            if resolver.body.types[delivered].* != d.result {
                 s.reject(resolver.p, "return type mismatch");
             }
-            resolver.body.finish(resolver.body.current(), .ret(result));
+            resolver.body.finish(resolver.body.current(), .ret(delivered));
         },
         null => {},
     }
@@ -1211,6 +1302,9 @@ fn resolve(
 
 fn contains_pointer(scope: *Namespace, ty: ValueType) -> bool {
     ty match {
+        .fallible(
+            id,
+        ) => contains_pointer(scope, scope.definitions[id].args[0usize].*) or contains_pointer(scope, scope.definitions[id].args[1usize].*),
         .pointer(_) => true,
         .optional(id) => contains_pointer(scope, scope.definitions[id].args[0usize].*),
         .nominal(id) => {
@@ -1226,6 +1320,7 @@ fn contains_pointer(scope: *Namespace, ty: ValueType) -> bool {
 
 fn affine(scope: *Namespace, ty: ValueType) -> bool {
     ty match {
+        .fallible(_) => true,
         .optional(id) => affine(scope, scope.definitions[id].args[0usize].*),
         .nominal(_) => true,
         _ => false,
@@ -1373,6 +1468,8 @@ fn roots(scope: *Namespace, body: *Body, decls: Slice<Declaration>, dependencies
             .field_address(base, _, _, _) => work.push(base),
             .field(base, _, _) => work.push(base),
             .deref(base, _) => work.push(base),
+            .pack(_, _, base, _) => work.push(base),
+            .payload(base, _, _) => work.push(base),
             .present(_, base) => work.push(base),
             .aggregate(_, first, count) => {
                 for i in first..first + count {

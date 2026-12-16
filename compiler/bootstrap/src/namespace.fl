@@ -65,6 +65,8 @@ struct TypeNode {
 }
 
 enum Prefix {
+    fallible,
+    unit,
     plain,
     pointer,
     optional,
@@ -73,6 +75,7 @@ enum Prefix {
 derive Clone, Copy, Eq for Prefix;
 
 enum TypeHead {
+    fallible,
     pointer,
     optional,
     primitive(ValueType),
@@ -82,6 +85,8 @@ enum TypeHead {
 
 impl TypeNode {
     fn bind(*self, scope: *Namespace, files: Slice<Source>, owner: usize, parent: ?usize) -> TypeHead {
+        return .fallible while self.prefix.* == Prefix.fallible;
+        return .primitive(.unit) while self.prefix.* == Prefix.unit;
         return .optional while self.prefix.* == Prefix.optional;
         return .pointer while self.prefix.* == Prefix.pointer;
         let path = self.path.as_str();
@@ -129,6 +134,20 @@ impl TypeUse {
             s.reject(offset, "type nesting limit");
         }
         var p = offset;
+        if take(s, p.ref, "!") {
+            let row = take(s, p.ref, "[");
+            p = self.expression(s, p, depth + 1usize);
+            if row {
+                expect(s, p.ref, "]");
+            }
+            if take(s, p.ref, "void") {
+                self.nodes.push(TypeNode { pos: p, path: String.new(), arity: 0usize, prefix: .unit });
+            } else {
+                p = self.expression(s, p, depth + 1usize);
+            }
+            self.nodes.push(TypeNode { pos: offset, path: String.new(), arity: 2usize, prefix: .fallible });
+            return p;
+        }
         let address = take(s, p.ref, "*");
         if address or take(s, p.ref, "?") {
             p = self.expression(s, p, depth + 1usize);
@@ -191,6 +210,31 @@ impl TypeUse {
             }
             let base = stack.len() - node.arity.*;
             let ty = node.bind(scope, files, owner, parent) match {
+                .fallible => {
+                    let err = stack[base].*;
+                    let ok = stack[base + 1usize].*;
+                    let index = err match {
+                        .nominal(id) => id,
+                        _ => files[owner].input().reject(node.pos.*, "expected error type"),
+                    }
+                    let decl = scope.declaration(index);
+                    let name = decl.name.as_str();
+                    if not name.ends_with("Err") or not pascal(name) {
+                        files[owner].input().reject(node.pos.*, "invalid error type name");
+                    }
+                    if not decl.record.* {
+                        for i in 0usize..decl.members.len() {
+                            if not pascal(decl.members[i].as_str()) {
+                                files[owner].input().reject(node.pos.*, "invalid error variant");
+                            }
+                        }
+                    }
+                    ok match {
+                        .fallible(_) => files[owner].input().reject(node.pos.*, "multiple error types not supported"),
+                        _ => {},
+                    }
+                    ValueType.fallible(scope.fallible(err, ok))
+                },
                 .optional => ValueType.optional(scope.wrapper(Origin.optional, stack[base].*)),
                 .pointer => ValueType.pointer(scope.wrapper(Origin.pointer, stack[base].*)),
                 .primitive(value) => value,
@@ -218,7 +262,13 @@ pub struct Template {
     members: Vec<String>,
 }
 
+fn pascal(name: str) -> bool {
+    let first? = name.byte(0u64) else { return false; }
+    first >= 65u8 and first <= 90u8 and not name.contains("_")
+}
+
 pub enum Origin {
+    fallible,
     pointer,
     declared(usize),
     optional,
@@ -385,6 +435,19 @@ impl Namespace {
         id
     }
 
+    fn fallible(*self, err: ValueType, ok: ValueType) -> usize {
+        for i in 0usize..self.definitions.len() {
+            let d = self.definitions[i];
+            return i while d.origin.* == Origin.fallible and d.args[0usize].* == err and d.args[1usize].* == ok;
+        }
+        let args = Vec<ValueType>.new();
+        args.push(err);
+        args.push(ok);
+        let id = self.definitions.len();
+        self.definitions.push(Definition { origin: .fallible, args: args, fields: Vec<ValueType>.new() });
+        id
+    }
+
     fn wrapper(*self, kind: Origin, inner: ValueType) -> usize {
         for i in 0usize..self.definitions.len() {
             let d = self.definitions[i];
@@ -403,7 +466,10 @@ impl Namespace {
     }
 
     fn tag_width(*self, id: usize) -> ?u32 {
-        return null while self.definitions[id].origin.* == Origin.optional or self.definitions[id].origin.* == Origin.pointer;
+        self.definitions[id].origin.* match {
+            .declared(_) => {},
+            _ => return null,
+        }
         let decl = self.declaration(id);
         if decl.record.* { null } else { decl.width() }
     }

@@ -85,3 +85,9 @@ through calls and recursive groups. A single named return view can name
 a parameter or self. Returning a local address is rejected. Storage and
 aggregate dependencies are conservative. Full view expressions, pointer
 writes, trait selection and generic impls remain open.
+
+Single-member closed error rows support success injection, explicit error
+construction, postfix propagation and wildcard recovery. The native result
+holds an error tag and an aligned union of the possible payloads. Target
+ABI queries determine storage size and alignment. Multiple error types,
+typed recovery arms, catch and open rows remain open.

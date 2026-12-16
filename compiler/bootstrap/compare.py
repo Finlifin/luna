@@ -38,6 +38,26 @@ def nested(expr):
 
 
 CASES = {
+    "error_success": (
+        "enum ReadErr { Empty, Invalid } "
+        "fn get(c: bool) -> !ReadErr i32 { return error ReadErr.Empty while c; 41 } "
+        "fn bump(c: bool) -> !ReadErr i32 { get(c)! + 1 } "
+        "fn main() -> i32 { bump(false)! { _ => 2, } }", 42),
+    "error_propagation": (
+        "enum ReadErr { Empty, Invalid } "
+        "fn get(c: bool) -> !ReadErr i32 { return error ReadErr.Invalid while c; 7 } "
+        "fn verify() -> !ReadErr void { let _ = get(true)!; } "
+        "fn main() -> i32 { verify()! { _ => return 42, } 0 }", 42),
+    "error_record": (
+        "enum ReadErr { Empty, Invalid } struct Pair { a: i32, b: i32 } "
+        "fn get() -> !ReadErr Pair { Pair { a: 40, b: 2 } } "
+        "fn main() -> i32 { let p = get()! { _ => return 1, } p.a + p.b }", 42),
+    "wrong_error": (
+        "enum ReadErr { Empty, Invalid } enum WriteErr { Full, Bad } "
+        "fn get() -> !ReadErr i32 { return error WriteErr.Full; } fn main() -> i32 = 0;", None),
+    "propagate_unhandled": (
+        "enum ReadErr { Empty, Invalid } fn get() -> !ReadErr i32 = 42; "
+        "fn main() -> i32 = get()!;", None),
     "void_entry": ("fn main() {}", 0),
     "procedure": (
         "fn sink(n: i32) -> void { return while n == 42; } fn call() { sink(42); } "
