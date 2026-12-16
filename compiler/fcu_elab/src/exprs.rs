@@ -17330,7 +17330,12 @@ fn finish_decl_call_with_positionals(
     // Enforce callee `where T :- Trait`, `requires T == U`, `requires T != U`, and
     // `requires not (T :- Trait)` clauses against instantiated arguments (covering both
     // `where` clause arguments and regular `comptime` parameters).
-    if !sig_data.capabilities.is_empty() && !elab.undo.in_speculative_probe() {
+    if (!sig_data.capabilities.is_empty()
+        || sig_data
+            .attrs
+            .contains(fcu::DeclAttrBits::DEFERRED_PREDICATE))
+        && !elab.undo.in_speculative_probe()
+    {
         let mut cap_args = frozen_decl_inputs.clone();
         // Mirror the constraint binder order in sigs. Keep the environment
         // until all arguments participating in an equality share a hole map.
@@ -17339,6 +17344,63 @@ fn finish_decl_call_with_positionals(
                 cap_args.push(TypeRef::from_closed(
                     dep_param_vals.get(i).copied().unwrap_or(TermId::ANY_TYPE),
                 ));
+            }
+        }
+        // Revisit symbolic value expressions in the declaration's own
+        // lexical scope. In particular, an arithmetic expression over
+        // abstract operands has no concrete value at signature time.
+        if sig_data
+            .attrs
+            .contains(fcu::DeclAttrBits::DEFERRED_PREDICATE)
+            && let Some(source) = exec.load_decl_file_hir(elab.pt.fcu, decl)
+            && let Some(item) = source.item_for_decl(decl)
+            && let crate::hir_repr::OwnedItemKind::Fn(signature, _)
+            | crate::hir_repr::OwnedItemKind::FnDeclaration(signature)
+            | crate::hir_repr::OwnedItemKind::Case(signature, _) = &item.kind
+        {
+            let mut scope = crate::sigs::TypeEvalScope::new();
+            scope.self_ty = self_override;
+            for (param, input) in type_param_decls.iter().zip(&cap_args) {
+                if let Some(name) = param.name.get() {
+                    scope.params.push((
+                        elab.pool().sym_str(name).to_owned(),
+                        None,
+                        input.core,
+                        param.domain,
+                        param.sort,
+                    ));
+                }
+            }
+            for ((param, &sort), arg) in signature
+                .params
+                .iter()
+                .zip(&callee_param_sorts)
+                .filter(|(_, sort)| **sort != Sort::Runtime)
+                .zip(cap_args.iter().skip(type_param_decls.len()))
+            {
+                scope
+                    .params
+                    .push((param.name.clone(), None, arg.core, TermId::ANY_TYPE, sort));
+            }
+            for c in &signature.clause_constraints {
+                let crate::hir_repr::OwnedClauseConstraintKind::Requires(root) = c.kind else {
+                    continue;
+                };
+                for expr in crate::sigs::requires_conjuncts(&source, root) {
+                    if matches!(source.expr(expr).kind, OwnedExprKind::Binary(..))
+                        && crate::sigs::eval_type_expr(exec, elab.pt, &source, expr, &scope)?
+                            == TermId::VAL_FALSE
+                    {
+                        return Err(ElabError::Failed(
+                        elab.emit_error(
+                            span,
+                            Some(2237),
+                            "requires clause violated: instantiated predicate evaluates to false"
+                                .to_owned(),
+                        ),
+                    ));
+                    }
+                }
             }
         }
         let runtime_args = callee_param_sorts

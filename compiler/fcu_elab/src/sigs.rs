@@ -970,14 +970,22 @@ fn elaborate_fn_sig_data(
         }
         for c in &fn_sig.clause_constraints {
             if let OwnedClauseConstraintKind::Requires(expr_id) = c.kind {
-                extract_type_clauses(
-                    exec,
-                    pt,
-                    file,
-                    expr_id,
-                    &mut constraint_scope,
-                    &mut capabilities,
-                )?;
+                for expr_id in requires_conjuncts(file, expr_id) {
+                    let before = capabilities.len();
+                    extract_type_clauses(
+                        exec,
+                        pt,
+                        file,
+                        expr_id,
+                        &mut constraint_scope,
+                        &mut capabilities,
+                    )?;
+                    if capabilities.len() == before
+                        && matches!(file.expr(expr_id).kind, OwnedExprKind::Binary(..))
+                    {
+                        attrs |= DeclAttrBits::DEFERRED_PREDICATE;
+                    }
+                }
             }
         }
     }
@@ -1491,6 +1499,30 @@ pub fn elaborate_clauses(
     }
 
     Ok((param_decls, clauses))
+}
+
+/// Split conjunctions before encoding capability facts. A solved trait
+/// bound must not hide a still-symbolic value predicate in the other arm.
+pub(crate) fn requires_conjuncts(
+    file: &OwnedFileHir,
+    root: OwnedExprId,
+) -> SmallVec<[OwnedExprId; 4]> {
+    let mut pending = SmallVec::<[OwnedExprId; 4]>::new();
+    let mut result = SmallVec::new();
+    pending.push(root);
+    while let Some(expr) = pending.pop() {
+        if expr.is_none() {
+            continue;
+        }
+        if let OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::And, l, r) = file.expr(expr).kind
+        {
+            pending.push(r);
+            pending.push(l);
+        } else {
+            result.push(expr);
+        }
+    }
+    result
 }
 
 fn extract_type_clauses(

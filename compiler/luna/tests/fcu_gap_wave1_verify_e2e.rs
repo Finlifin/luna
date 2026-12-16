@@ -727,3 +727,22 @@ pub fn main() -> i32 {
     let bad = check_source("copied_local_text", &dangling);
     assert_has_error_code(&bad, 7306, "copied view still refers to local storage");
 }
+
+#[test]
+fn arithmetic_requirements_are_checked_after_comptime_substitution() {
+    let source = r#"
+pure comptime fn width(n: usize) -> usize { n + 1usize }
+
+fn sized(comptime n: usize, comptime m: usize) -> i32
+where requires n != 0usize and width(n) * 2usize == m
+{
+    1
+}
+
+pub fn main() -> i32 { sized(3usize, 8usize) }
+"#;
+    let ok = check_source("sized", source);
+    assert_eq!(ok.error_count, 0, "{:?}", ok.diagnostics);
+    let bad = check_source("wrong_size", &source.replace("8usize", "7usize"));
+    assert_has_error_code(&bad, 2237, "deferred arithmetic requirement");
+}

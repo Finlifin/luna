@@ -492,6 +492,9 @@ bitflags! {
         const HAS_SIG_SHAPE_BITS = 1 << 25;
         /// The direct pointee of runtime parameter zero is a read-only value input.
         const VALUE_RECEIVER  = 1 << 26;
+        /// The declared preconditions include value expressions which
+        /// require concrete comptime arguments before they can be folded.
+        const DEFERRED_PREDICATE = 1 << 27;
     }
 }
 
