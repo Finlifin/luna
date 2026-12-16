@@ -1,0 +1,105 @@
+use std.prelude.*;
+
+pub fn fail(pos: usize, reason: str) -> NoReturn {
+    let message = std.fmt.format("byte {}: {}\n", pos, reason);
+    std.io.write_all_str(2i32, message.as_str())! {
+        _ => std.process.exit(2i32),
+    }
+    std.process.exit(1i32)
+}
+
+fn at(text: str, index: usize) -> usize {
+    let byte? = text.byte(index.as(u64)) else { return 256usize; }
+    byte.as(usize)
+}
+
+fn digit(c: usize) -> bool {
+    return c >= 48 and c <= 57;
+}
+
+fn letter(c: usize) -> bool {
+    return c == 95 or (c >= 65 and c <= 90) or (c >= 97 and c <= 122);
+}
+
+fn skip(s: str, p: *usize) -> void {
+    while true {
+        let c: usize = at(s, p.*);
+        if c == 32 or c == 9 or c == 10 or c == 13 {
+            p.* = p.* + 1;
+        } else if c == 45 and at(s, p.* + 1) == 45 {
+            while at(s, p.*) != 10 and at(s, p.*) != 256 {
+                p.* = p.* + 1;
+            }
+        } else {
+            return;
+        }
+    }
+}
+
+-- All spans are half-open. EOF is outside the byte domain.
+fn token_end(s: str, start: usize) -> usize {
+    let c: usize = at(s, start);
+    var end: usize = start + 1;
+    if c == 256 {
+        return start;
+    }
+    if letter(c) {
+        while letter(at(s, end)) or digit(at(s, end)) {
+            end = end + 1;
+        }
+    } else if digit(c) {
+        while digit(at(s, end)) {
+            end = end + 1;
+        }
+    } else if (c == 61 or c == 33 or c == 60 or c == 62) and at(s, end) == 61 {
+        end = end + 1;
+    } else if c == 45 and at(s, end) == 62 {
+        end = end + 1;
+    }
+    return end;
+}
+
+pub fn take(s: str, p: *usize, spelling: str) -> bool {
+    skip(s, p);
+    let end = token_end(s, p.*);
+    let token? = s.slice(p.*.as(u64), end.as(u64)) else { fail(p.*, "invalid token"); }
+    return false while token != spelling;
+    p.* = end;
+    true
+}
+
+pub fn expect(s: str, p: *usize, spelling: str) {
+    if not take(s, p, spelling) {
+        fail(p.*, spelling);
+    }
+}
+
+pub fn next(s: str, p: *usize) -> &s str {
+    skip(s, p);
+    let start = p.*;
+    let end = token_end(s, start);
+    return fail(start, "unexpected end of input") while start == end;
+    let token? = s.slice(start.as(u64), end.as(u64)) else { fail(start, "invalid token"); }
+    p.* = end;
+    token
+}
+
+pub fn identifier(s: str, p: *usize) -> &s str {
+    let token = next(s, p);
+    if not letter(at(token, 0)) {
+        fail(p.*, "expected identifier");
+    }
+    token
+}
+
+pub fn number(token: str, pos: usize) -> ?u64 {
+    return null while not digit(at(token, 0));
+    var value = 0u64;
+    for i in 0usize..token.len() {
+        value = value * 10u64 + (at(token, i) - 48usize).as(u64);
+        if value > 2147483647u64 {
+            fail(pos, "integer outside i32 range");
+        }
+    }
+    value
+}

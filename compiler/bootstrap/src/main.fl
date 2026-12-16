@@ -1,0 +1,29 @@
+use frontend;
+use lexer;
+use std.prelude.*;
+
+fn report(message: str) -> i32 {
+    std.io.write_all_str(2i32, message)! {
+        _ => return 2i32,
+    }
+    1i32
+}
+
+pub fn main() -> i32 {
+    let args = std.env.args()! {
+        _ => return report("cannot read arguments\n"),
+    }
+    if args.len() != 7usize or args[1usize].as_str() != "build" {
+        return report("usage: luna build INPUT --emit object -o OUTPUT\n");
+    }
+    if args[3usize].as_str() != "--emit" or args[4usize].as_str() != "object" or args[5usize].as_str() != "-o" {
+        return report("expected --emit object -o OUTPUT\n");
+    }
+    let source = std.fs.read_to_string(args[2usize].as_str())! {
+        _ => return report("cannot read source\n"),
+    }
+    frontend.compile(source.as_str(), args[6usize].as_str())! {
+        _ => return report("object generation failed\n"),
+    }
+    0i32
+}

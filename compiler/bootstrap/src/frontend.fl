@@ -1,0 +1,155 @@
+use lexer.{expect, fail, identifier, next, number, take}
+use llvm_kit.{Builder, Context, Function, Llvm, LlvmErr, TargetMachine, Value}
+use std.prelude.*;
+
+struct Declaration {
+    start: usize,
+    function: Function,
+    first: usize,
+    count: usize,
+    body: usize,
+}
+
+derive Clone, Copy for Declaration;
+
+fn find_function(s: str, decls: Slice<Declaration>, name: str, pos: usize) -> &decls Declaration {
+    for i in 0usize..decls.len() {
+        let d = decls[i].*;
+        var pos = d.start;
+        return d while identifier(s, pos.ref) == name;
+    }
+    fail(pos, "unknown function")
+}
+
+fn precedence(token: str) -> usize {
+    return 2usize while token == "*";
+    return 1usize while token == "+" or token == "-";
+    0usize
+}
+
+fn expression(s: str, p: *usize, decls: Slice<Declaration>, names: Slice<str>, d: Declaration, b: *Builder, min_prec: usize, depth: usize) -> &(decls, d) !LlvmErr Value {
+    if depth > 256usize {
+        fail(p.*, "expression nesting limit");
+    }
+    let token = next(s, p);
+    let literal = number(token, p.*);
+    var lhs = if token == "(" {
+        let nested = expression(s, p, decls, names, d, b, 1usize, depth + 1usize)!;
+        expect(s, p, ")");
+        nested
+    } else if literal.is_some() {
+        let bits? = literal else { fail(p.*, "invalid number"); }
+        d.function.constant(bits)
+    } else if take(s, p, "(") {
+        let callee = find_function(s, decls, token, p.*);
+        let args = Vec<Value>.new();
+        if not take(s, p, ")") {
+            while true {
+                args.push(expression(s, p, decls, names, d, b, 1usize, depth + 1usize)!);
+                break while take(s, p, ")");
+                expect(s, p, ",");
+            }
+        }
+        if args.len() != callee.count {
+            fail(p.*, "incorrect argument count");
+        }
+        b.call(callee.function, args.as_slice())!
+    } else {
+        var index = 0usize;
+        while index < d.count and names[d.first + index].* != token {
+            index += 1usize;
+        }
+        if index == d.count {
+            fail(p.*, "unknown value");
+        }
+        d.function.parameter(index.as(u32))!
+    }
+    while true {
+        var look = p.*;
+        let op = next(s, look.ref);
+        let prec = precedence(op);
+        break while prec < min_prec;
+        p.* = look;
+        let rhs = expression(s, p, decls, names, d, b, prec + 1usize, depth + 1usize)!;
+        lhs = if op == "+" { b.add(lhs, rhs)! } else if op == "-" { b.sub(lhs, rhs)! } else { b.mul(lhs, rhs)! }
+    }
+    lhs
+}
+
+pub fn compile(s: str, output: str) -> ![LlvmErr, std.io.IoErr] void {
+    let lib = Llvm.system_library()!;
+    let api = unsafe { Llvm.load(lib.ref) }!;
+    let ctx = Context.new(api.ref);
+    let module = ctx.module("luna")!;
+    let word = ctx.integer(32u32)!;
+    lower(s, module.ref, word)!;
+    module.verify()!;
+    let machine = TargetMachine.host(api.ref)!;
+    let object = machine.emit(module.ref)!;
+    object.write(output)!;
+}
+
+fn lower(s: str, module: *llvm_kit.Module, word: llvm_kit.Type) -> !LlvmErr void {
+    let decls = Vec<Declaration>.new();
+    let names = Vec<str>.new();
+    var p = 0usize;
+    while not take(s, p.ref, "") {
+        let exported = take(s, p.ref, "pub");
+        expect(s, p.ref, "fn");
+        let start = p;
+        let name = identifier(s, p.ref);
+        expect(s, p.ref, "(");
+        let first = names.len();
+        if not take(s, p.ref, ")") {
+            while true {
+                let param = identifier(s, p.ref);
+                for j in first..names.len() {
+                    if names[j].* == param {
+                        fail(p, "duplicate parameter");
+                    }
+                }
+                names.push(param);
+                expect(s, p.ref, ":");
+                expect(s, p.ref, "i32");
+                break while take(s, p.ref, ")");
+                expect(s, p.ref, ",");
+            }
+        }
+        expect(s, p.ref, "->");
+        expect(s, p.ref, "i32");
+        expect(s, p.ref, "{");
+        let count = names.len() - first;
+        if count > 32usize {
+            fail(p, "too many parameters");
+        }
+        let symbol = std.fmt.format("flurry.{}", name);
+        let f = module.function(symbol.as_str(), word, count.as(u32), .convention = .fast)!;
+        decls.push(Declaration { start: start, function: f, first: first, count: count, body: p });
+        while next(s, p.ref) != "}" {}
+    }
+    bodies(s, decls.as_slice(), names.as_slice())!;
+    let entry = find_function(s, decls.as_slice(), "main", p);
+    if entry.count != 0usize {
+        fail(p, "expected main without parameters");
+    }
+    let wrapper = module.function("main", word, 0u32)!;
+    let builder = wrapper.entry().builder();
+    let args = Vec<Value>.new();
+    let status = builder.call(entry.function, args.as_slice())!;
+    builder.ret(status)!;
+}
+
+fn bodies(s: str, decls: Slice<Declaration>, names: Slice<str>) -> !LlvmErr void {
+    for i in 0usize..decls.len() {
+        let d = decls[i].*;
+        let b = d.function.entry().builder();
+        var p = d.body;
+        let explicit = take(s, p.ref, "return");
+        let result = expression(s, p.ref, decls, names, d, b.ref, 1usize, 0usize)!;
+        if explicit {
+            expect(s, p.ref, ";");
+        }
+        expect(s, p.ref, "}");
+        b.ret(result)!;
+    }
+}

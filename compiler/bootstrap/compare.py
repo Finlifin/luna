@@ -1,0 +1,63 @@
+"""Compare native object behavior with Rust Luna on the shared language subset."""
+
+import argparse
+from pathlib import Path
+import subprocess
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[2]
+CASES = {
+    "precedence": ("fn main() -> i32 { 23 - 3 * 4 - 2 }", 9),
+    "forward": ("""
+        pub fn main() -> i32 { return combine(double(8), 13); }
+        fn combine(x: i32, y: i32) -> i32 { x + 2 * y }
+        fn double(x: i32) -> i32 { x * 2 }
+    """, 42),
+    "nested": ("""
+        fn zero() -> i32 { 0 }
+        -- Exercise zero-argument calls and a repeated parameter.
+        fn square(x: i32) -> i32 { x * x }
+        fn main() -> i32 { square((5 - zero()) * 2) }
+    """, 100),
+    "unknown": ("fn main() -> i32 { missing(1) }", None),
+    "arity": ("fn f(x: i32) -> i32 { x } fn main() -> i32 { f() }", None),
+    "operand": ("fn main() -> i32 { 1 + }", None),
+    "duplicate": ("fn main() -> i32 { 1 } fn main() -> i32 { 2 }", None),
+}
+
+
+def run(*args):
+    return subprocess.run(args, cwd=ROOT, timeout=90, capture_output=True)
+
+
+def compare(reference, candidate, work):
+    for name, (source, expected) in CASES.items():
+        path = work / f"{name}.fl"
+        path.write_text(source)
+        for label, compiler, flags in (
+            ("rust", reference, ["--sysroot", "library", "--cache-dir", work / "cache"]),
+            ("flurry", candidate, []),
+        ):
+            obj = work / f"{name}-{label}.o"
+            built = run(compiler, "build", path, "--emit", "object", "-o", obj, *flags)
+            if expected is None:
+                if built.returncode != 1 or obj.exists() or not built.stderr:
+                    raise RuntimeError(f"{name}: expected rejection, got {built}")
+                continue
+            built.check_returncode()
+            exe = obj.with_suffix(".exe")
+            run("clang", obj, "-o", exe).check_returncode()
+            result = run(exe)
+            if (result.returncode, result.stdout, result.stderr) != (expected, b"", b""):
+                raise RuntimeError(f"{name}: unexpected behavior: {result}")
+        print(f"{name}: {'rejected' if expected is None else expected}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("reference", type=Path)
+    parser.add_argument("candidate", type=Path)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as directory:
+        compare(args.reference.resolve(), args.candidate.resolve(), Path(directory))
