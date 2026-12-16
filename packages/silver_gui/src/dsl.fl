@@ -1,7 +1,7 @@
 {-
     Layer 2 Silver Declarative DSL & Reactivity Bridge:
     - Zero-macro `VariadicCollector` (`UiChildren`) + `ExtendedVariadicCollector`
-      (`UiProps`) enabling idiomatic nested Flurry UI trees:
+      (`WidgetProps`) enabling idiomatic nested Flurry UI trees:
         vbox {
             gap: 12.0f32,
             padding: 16.0f32,
@@ -191,11 +191,43 @@ impl UiProps {
     }
 }
 
-fn read_prop(comptime T: Type, fp: *F) -> T where F: Type {
-    unsafe { builtin.mem.raw_read(T, builtin.mem.ptr_addr(fp)) }
+-- Resolve the theme before explicit properties regardless of argument order.
+fn apply_appearance(p: *UiProps, a: Appearance) {
+    if a.background is v? do { p.fill.* = FillStyle.solid(linear_rgb(v)); }
+    if a.foreground is v? do { p.text_color.* = linear_rgb(v); }
+    if a.outline is v? do { p.border_color.* = linear_rgb(v); }
+    if a.stroke is v? do { p.border_width.* = v; }
+    if a.font_px is v? do { p.font_px.* = v; }
+    p.radius.* = a.radius;
 }
 
-impl ExtendedVariadicCollector for UiProps {
+fn assign_prop(target: *D, value: *F) where F :- Copy, D {
+    inline if D == F or D == ?F {
+        target.* = value.*;
+    } else {
+        inline if F == f32 and D == LogicalInsets {
+            target.* = LogicalInsets.uniform(value.*);
+        } else {
+            inline if D == ?FillStyle and F == LinearColor {
+                target.* = FillStyle.solid(value.*);
+            } else {
+                inline if D == ?FillStyle and F == OklchColor {
+                    target.* = FillStyle.solid(value.*.to_linear());
+                } else {
+                    meta.compilation.err("incompatible Silver property type")
+                }
+            }
+        }
+    }
+}
+
+pub struct WidgetProps where kind: Symbol {
+    props: UiProps,
+}
+
+impl ExtendedVariadicCollector for WidgetProps<kind>
+where kind: Symbol,
+{
     assoc Tmp: for<Ps: Type> Type = |_ps: Type| -> Type { void }
 
     fn extended_variadic_init() -> Tmp<Ps> where Ps {
@@ -204,236 +236,47 @@ impl ExtendedVariadicCollector for UiProps {
 
     fn extended_variadic_collect(_tmp: *Tmp<Ps>, properties: Ps) -> Self where Ps {
         var p = UiProps.default();
-        var s = p.style;
-        let base_ptr = properties.ref;
-
-        inline if Type.predicates.has_field(Ps, .align_items) {
-            const F = meta.structs.FieldType(Ps, .align_items);
-            inline if F == AlignItems {
-                s.align_items = read_prop(AlignItems, meta.structs.field_ptr(base_ptr, .align_items));
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .justify_content) {
-            const F = meta.structs.FieldType(Ps, .justify_content);
-            inline if F == JustifyContent {
-                s.justify_content = read_prop(JustifyContent, meta.structs.field_ptr(base_ptr, .justify_content));
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .width) {
-            const F = meta.structs.FieldType(Ps, .width);
-            inline if F == Dimension {
-                s.width = read_prop(Dimension, meta.structs.field_ptr(base_ptr, .width));
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .height) {
-            const F = meta.structs.FieldType(Ps, .height);
-            inline if F == Dimension {
-                s.height = read_prop(Dimension, meta.structs.field_ptr(base_ptr, .height));
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .padding) {
-            const F = meta.structs.FieldType(Ps, .padding);
-            inline if F == LogicalInsets {
-                s.padding = read_prop(LogicalInsets, meta.structs.field_ptr(base_ptr, .padding));
-            }
-            inline if F == f32 {
-                s.padding = LogicalInsets.uniform(read_prop(f32, meta.structs.field_ptr(base_ptr, .padding)));
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .margin) {
-            const F = meta.structs.FieldType(Ps, .margin);
-            inline if F == LogicalInsets {
-                s.margin = read_prop(LogicalInsets, meta.structs.field_ptr(base_ptr, .margin));
-            }
-            inline if F == f32 {
-                s.margin = LogicalInsets.uniform(read_prop(f32, meta.structs.field_ptr(base_ptr, .margin)));
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .gap) {
-            const F = meta.structs.FieldType(Ps, .gap);
-            inline if F == f32 {
-                let g = read_prop(f32, meta.structs.field_ptr(base_ptr, .gap));
-                s.gap = g;
-                s.row_gap = g;
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .flex_grow) {
-            const F = meta.structs.FieldType(Ps, .flex_grow);
-            inline if F == f32 {
-                s.flex_grow = read_prop(f32, meta.structs.field_ptr(base_ptr, .flex_grow));
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .grid_cols) {
-            const F = meta.structs.FieldType(Ps, .grid_cols);
-            inline if F == u16 {
-                let cols = read_prop(u16, meta.structs.field_ptr(base_ptr, .grid_cols));
-                s.mode = LayoutMode.grid;
-                s.grid_cols = if cols == 0u16 { 1u16 } else { cols }
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .grid_col_span) {
-            const F = meta.structs.FieldType(Ps, .grid_col_span);
-            inline if F == u16 {
-                s.grid_col_span = read_prop(u16, meta.structs.field_ptr(base_ptr, .grid_col_span));
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .watch) {
-            inline if meta.structs.FieldType(Ps, .watch) != u8 {
-                meta.compilation.err("watch expects a DirtyMask bit (u8)");
-            }
-            p.watch = read_prop(u8, meta.structs.field_ptr(base_ptr, .watch));
-        }
-        inline if Type.predicates.has_field(Ps, .binding) {
-            inline if meta.structs.FieldType(Ps, .binding) != u32 {
-                meta.compilation.err("binding expects u32");
-            }
-            p.binding = read_prop(u32, meta.structs.field_ptr(base_ptr, .binding));
-        }
-        inline if Type.predicates.has_field(Ps, .motion_slot) {
-            inline if meta.structs.FieldType(Ps, .motion_slot) != u32 {
-                meta.compilation.err("motion_slot expects u32");
-            }
-            p.motion_slot = read_prop(u32, meta.structs.field_ptr(base_ptr, .motion_slot));
-        }
-        inline if Type.predicates.has_field(Ps, .visual) {
-            inline if meta.structs.FieldType(Ps, .visual) != Visual {
-                meta.compilation.err("visual expects Visual");
-            }
-            p.visual = read_prop(Visual, meta.structs.field_ptr(base_ptr, .visual));
-        }
-        inline if Type.predicates.has_field(Ps, .single_line) {
-            inline if meta.structs.FieldType(Ps, .single_line) != bool {
-                meta.compilation.err("single_line expects bool");
-            }
-            p.single_line = read_prop(bool, meta.structs.field_ptr(base_ptr, .single_line));
-        }
-        inline if Type.predicates.has_field(Ps, .text_align) {
-            inline if meta.structs.FieldType(Ps, .text_align) != f32 {
-                meta.compilation.err("text_align expects f32");
-            }
-            p.text_align = read_prop(f32, meta.structs.field_ptr(base_ptr, .text_align));
-        }
-        p.style = s;
-
-        -- Resolved appearance precedes explicit inline overrides.
         inline if Type.predicates.has_field(Ps, .appearance) {
-            const F = meta.structs.FieldType(Ps, .appearance);
-            inline if F == Appearance {
-                let a = read_prop(Appearance, meta.structs.field_ptr(base_ptr, .appearance));
-                a.background match {
-                    v? => {
-                        p.fill = FillStyle.solid(linear_rgb(v));
-                    },
-                    null => {},
+            apply_appearance(p.ref, meta.structs.field_ptr(properties.ref, .appearance).*);
+        }
+        const names = meta.reflection.record_field_names(Ps);
+        inline for i in 0..names.len() {
+            const key: Symbol = names[i];
+            inline if Type.predicates.has_field(Ps, key) {
+                inline if key == .grid_cols and kind != .grid {
+                    meta.compilation.err("grid_cols requires a grid")
                 }
-                a.foreground match {
-                    v? => {
-                        p.text_color = linear_rgb(v);
-                    },
-                    null => {},
+                inline if (key == .single_line or key == .text_align or key == .font_px or key == .color)
+                    and kind != .label and kind != .button {
+                    meta.compilation.err("text properties require a label or button")
                 }
-                a.outline match {
-                    v? => {
-                        p.border_color = linear_rgb(v);
-                    },
-                    null => {},
+                inline if key == .value or key == .progress_value {
+                    meta.compilation.err("pass the progress ratio as the first argument")
                 }
-                a.stroke match {
-                    v? => {
-                        p.border_width = v;
-                    },
-                    null => {},
+                let value = meta.structs.field_ptr(properties.ref, key);
+                inline if key == .bg { assign_prop(p.fill.ref, value); }
+                inline if key == .color { assign_prop(p.text_color.ref, value); }
+                inline if key == .clip { assign_prop(p.clip_children.ref, value); }
+                inline if Type.predicates.has_field(UiProps, key) and key != .style and key != .fill
+                    and key != .text_color and key != .clip_children {
+                    assign_prop(meta.structs.field_ptr(p.ref, key), value);
+                } else {
+                    inline if Type.predicates.has_field(LayoutStyle, key) {
+                        assign_prop(meta.structs.field_ptr(p.style.ref, key), value);
+                    } else {
+                        inline if key != .appearance and key != .bg and key != .color and key != .clip {
+                            meta.compilation.err("unknown Silver property")
+                        }
+                    }
                 }
-                a.font_px match {
-                    v? => {
-                        p.font_px = v;
-                    },
-                    null => {},
-                }
-                p.radius = a.radius;
-            } else {
-                meta.compilation.err("appearance expects silver_gui.Appearance");
             }
         }
-        inline if Type.predicates.has_field(Ps, .bg) {
-            const F = meta.structs.FieldType(Ps, .bg);
-            inline if F == LinearColor {
-                p.fill = FillStyle.solid(read_prop(LinearColor, meta.structs.field_ptr(base_ptr, .bg)));
-            }
-            inline if F == FillStyle {
-                p.fill = read_prop(FillStyle, meta.structs.field_ptr(base_ptr, .bg));
-            }
-            inline if F == OklchColor {
-                p.fill = FillStyle.solid(read_prop(OklchColor, meta.structs.field_ptr(base_ptr, .bg)).to_linear());
-            }
+        inline if not Type.predicates.has_field(Ps, .row_gap) { p.style.row_gap = p.style.gap; }
+        inline if Type.predicates.has_field(Ps, .grid_cols) {
+            p.style.mode = LayoutMode.grid;
+            p.style.grid_cols = p.style.grid_cols.max(1u16);
         }
-        inline if Type.predicates.has_field(Ps, .color) {
-            const F = meta.structs.FieldType(Ps, .color);
-            inline if F == LinearColor {
-                p.text_color = read_prop(LinearColor, meta.structs.field_ptr(base_ptr, .color));
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .border_color) {
-            const F = meta.structs.FieldType(Ps, .border_color);
-            inline if F == LinearColor {
-                p.border_color = read_prop(LinearColor, meta.structs.field_ptr(base_ptr, .border_color));
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .border_width) {
-            const F = meta.structs.FieldType(Ps, .border_width);
-            inline if F == f32 {
-                p.border_width = read_prop(f32, meta.structs.field_ptr(base_ptr, .border_width));
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .radius) {
-            const F = meta.structs.FieldType(Ps, .radius);
-            inline if F == f32 {
-                p.radius = read_prop(f32, meta.structs.field_ptr(base_ptr, .radius));
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .squircle) {
-            const F = meta.structs.FieldType(Ps, .squircle);
-            inline if F == bool {
-                p.squircle = read_prop(bool, meta.structs.field_ptr(base_ptr, .squircle));
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .elevated) {
-            const F = meta.structs.FieldType(Ps, .elevated);
-            inline if F == bool {
-                p.elevated = read_prop(bool, meta.structs.field_ptr(base_ptr, .elevated));
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .font_px) {
-            const F = meta.structs.FieldType(Ps, .font_px);
-            inline if F == u16 {
-                p.font_px = read_prop(u16, meta.structs.field_ptr(base_ptr, .font_px));
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .tag) {
-            const F = meta.structs.FieldType(Ps, .tag);
-            inline if F == u32 {
-                p.tag = read_prop(u32, meta.structs.field_ptr(base_ptr, .tag));
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .value) {
-            const F = meta.structs.FieldType(Ps, .value);
-            inline if F == f32 {
-                p.progress_value = f32_clamp(read_prop(f32, meta.structs.field_ptr(base_ptr, .value)), 0.0f32, 1.0f32);
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .spring_slot) {
-            const F = meta.structs.FieldType(Ps, .spring_slot);
-            inline if F == u32 {
-                p.spring_slot = read_prop(u32, meta.structs.field_ptr(base_ptr, .spring_slot));
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .clip) {
-            const F = meta.structs.FieldType(Ps, .clip);
-            inline if F == bool {
-                p.clip_children = read_prop(bool, meta.structs.field_ptr(base_ptr, .clip));
-            }
-        }
-        p
+        WidgetProps<kind> { props: p }
     }
 }
 
@@ -624,8 +467,8 @@ fn owned_text(s: str) -> String {
 }
 
 -- ── Zero-Macro Declarative Widget Builders ───────────────────────────────────
-pub fn vbox(...children: UiChildren, ...props: UiProps) -> &children UiNode {
-    var p = props;
+pub fn vbox(...children: UiChildren, ...props: WidgetProps<.vbox>) -> &children UiNode {
+    var p = props.props;
     var s = p.style;
     s.mode = LayoutMode.flex;
     s.direction = FlexDirection.column;
@@ -633,8 +476,8 @@ pub fn vbox(...children: UiChildren, ...props: UiProps) -> &children UiNode {
     UiNode { projection: null, decoration: null, kind: UiNodeKind.container, props: p, text: String.new(), children: children.items }
 }
 
-pub fn hbox(...children: UiChildren, ...props: UiProps) -> &children UiNode {
-    var p = props;
+pub fn hbox(...children: UiChildren, ...props: WidgetProps<.hbox>) -> &children UiNode {
+    var p = props.props;
     var s = p.style;
     s.mode = LayoutMode.flex;
     s.direction = FlexDirection.row;
@@ -642,8 +485,8 @@ pub fn hbox(...children: UiChildren, ...props: UiProps) -> &children UiNode {
     UiNode { projection: null, decoration: null, kind: UiNodeKind.container, props: p, text: String.new(), children: children.items }
 }
 
-pub fn grid(...children: UiChildren, ...props: UiProps) -> &children UiNode {
-    var p = props;
+pub fn grid(...children: UiChildren, ...props: WidgetProps<.grid>) -> &children UiNode {
+    var p = props.props;
     var s = p.style;
     s.mode = LayoutMode.grid;
     if s.grid_cols == 0u16 {
@@ -653,9 +496,9 @@ pub fn grid(...children: UiChildren, ...props: UiProps) -> &children UiNode {
     UiNode { projection: null, decoration: null, kind: UiNodeKind.container, props: p, text: String.new(), children: children.items }
 }
 
-pub fn panel(...children: UiChildren, ...props: UiProps) -> #[theme_ctx] &children UiNode {
+pub fn panel(...children: UiChildren, ...props: WidgetProps<.panel>) -> #[theme_ctx] &children UiNode {
     let t = theme_ctx()#;
-    var p = props;
+    var p = props.props;
     var s = p.style;
     s.mode = LayoutMode.flex;
     s.direction = FlexDirection.column;
@@ -672,9 +515,9 @@ pub fn panel(...children: UiChildren, ...props: UiProps) -> #[theme_ctx] &childr
     UiNode { projection: null, decoration: null, kind: UiNodeKind.card, props: p, text: String.new(), children: children.items }
 }
 
-pub fn card(...children: UiChildren, ...props: UiProps) -> #[theme_ctx] &children UiNode {
+pub fn card(...children: UiChildren, ...props: WidgetProps<.card>) -> #[theme_ctx] &children UiNode {
     let t = theme_ctx()#;
-    var p = props;
+    var p = props.props;
     var s = p.style;
     s.mode = LayoutMode.flex;
     s.direction = FlexDirection.column;
@@ -698,18 +541,18 @@ pub fn card(...children: UiChildren, ...props: UiProps) -> #[theme_ctx] &childre
     UiNode { projection: null, decoration: null, kind: UiNodeKind.card, props: p, text: String.new(), children: children.items }
 }
 
-pub fn label(content: str, ...props: UiProps) -> #[theme_ctx] UiNode {
+pub fn label(content: str, ...props: WidgetProps<.label>) -> #[theme_ctx] UiNode {
     let t = theme_ctx()#;
-    var p = props;
+    var p = props.props;
     if p.text_color matches null {
         p.text_color = t.text_primary;
     }
     UiNode { projection: null, decoration: null, kind: UiNodeKind.label, props: p, text: owned_text(content), children: Vec<UiNode>.new() }
 }
 
-pub fn button(title: str, ...props: UiProps) -> #[theme_ctx] UiNode {
+pub fn button(title: str, ...props: WidgetProps<.button>) -> #[theme_ctx] UiNode {
     let t = theme_ctx()#;
-    var p = props;
+    var p = props.props;
     if p.fill matches null {
         p.fill = FillStyle.solid(t.accent.to_linear());
     }
@@ -733,9 +576,9 @@ pub fn button(title: str, ...props: UiProps) -> #[theme_ctx] UiNode {
     UiNode { projection: null, decoration: null, kind: UiNodeKind.button, props: p, text: owned_text(title), children: Vec<UiNode>.new() }
 }
 
-pub fn progress(ratio: f32, ...props: UiProps) -> #[theme_ctx] UiNode {
+pub fn progress(ratio: f32, ...props: WidgetProps<.progress>) -> #[theme_ctx] UiNode {
     let t = theme_ctx()#;
-    var p = props;
+    var p = props.props;
     p.progress_value = f32_clamp(ratio, 0.0f32, 1.0f32);
     if p.fill matches null {
         p.fill = FillStyle.solid(t.accent.to_linear());
