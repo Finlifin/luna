@@ -1,6 +1,6 @@
 # llvm_kit
 
-An LLVM-C backend for single-block integer functions. `Llvm.system_library()`
+An LLVM-C backend for integer functions with control flow. `Llvm.system_library()`
 uses the trusted Linux loader search path for `libLLVM.so`. This package was
 exercised on x86-64 Linux with LLVM 23.1.5. A caller can also open a trusted
 versioned library with `dynlib.Library.open` and pass it to `Llvm.load`.
@@ -58,3 +58,12 @@ once for an instruction escaping a local module despite a live context.
 
 - Dynamically binds to the **LLVM-C API** (`libLLVM`) from **The LLVM Project** (<https://llvm.org/>). LLVM is licensed under **`Apache-2.0 WITH LLVM-exception`**; `llvm_kit` itself is a clean-room Flurry wrapper under this repository's MPL-2.0 license and loads the user's system `libLLVM` at runtime.
 - See [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md) for repository-wide attributions and license notices.
+
+## Control flow
+
+`Function.block()` appends a successor, reserving the entry block first.
+Use `Builder.compare` with an `IntPredicate` to produce an i1 for
+`cond_branch`. Both branch destinations must belong to the current function.
+A branch closes its source block for all builders. Place `phi_pair` before
+non-PHI instructions at a two-way join. The builder checks operand types and
+owners. Module verification checks predecessor coverage and dominance.

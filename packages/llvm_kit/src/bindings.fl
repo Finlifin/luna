@@ -80,6 +80,24 @@ typealias LLVMSetFunctionCallConvFn =
 typealias LLVMSetInstructionCallConvFn =
     ^attrs.abi(.c)
     unsafe fn(Handle, u32) -> void;
+typealias LLVMBuildICmpFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, i32, Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildCondBrFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, Handle) -> Handle;
+typealias LLVMBuildBrFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle) -> Handle;
+typealias LLVMBuildPhiFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, *u8) -> Handle;
+typealias LLVMAddIncomingFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, *Handle, *Handle, u32) -> void;
+typealias LLVMGetIntTypeWidthFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> u32;
 typealias LLVMBuildRetFn =
     ^attrs.abi(.c)
     unsafe fn(Handle, Handle) -> Handle;
@@ -169,6 +187,12 @@ pub struct Llvm {
     LLVMBuildCall2: Binding<LLVMBuildCall2Fn>,
     LLVMSetFunctionCallConv: Binding<LLVMSetFunctionCallConvFn>,
     LLVMSetInstructionCallConv: Binding<LLVMSetInstructionCallConvFn>,
+    LLVMBuildICmp: Binding<LLVMBuildICmpFn>,
+    LLVMBuildCondBr: Binding<LLVMBuildCondBrFn>,
+    LLVMBuildBr: Binding<LLVMBuildBrFn>,
+    LLVMBuildPhi: Binding<LLVMBuildPhiFn>,
+    LLVMAddIncoming: Binding<LLVMAddIncomingFn>,
+    LLVMGetIntTypeWidth: Binding<LLVMGetIntTypeWidthFn>,
     LLVMBuildRet: Binding<LLVMBuildRetFn>,
     LLVMVerifyModule: Binding<LLVMVerifyModuleFn>,
     LLVMPrintModuleToString: Binding<LLVMPrintModuleToStringFn>,
@@ -284,6 +308,24 @@ impl Llvm {
                 _ => return error LlvmErr.Symbol,
             },
             LLVMSetInstructionCallConv: lib.require("LLVMSetInstructionCallConv", LLVMSetInstructionCallConvFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildICmp: lib.require("LLVMBuildICmp", LLVMBuildICmpFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildCondBr: lib.require("LLVMBuildCondBr", LLVMBuildCondBrFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildBr: lib.require("LLVMBuildBr", LLVMBuildBrFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildPhi: lib.require("LLVMBuildPhi", LLVMBuildPhiFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMAddIncoming: lib.require("LLVMAddIncoming", LLVMAddIncomingFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetIntTypeWidth: lib.require("LLVMGetIntTypeWidth", LLVMGetIntTypeWidthFn)! {
                 _ => return error LlvmErr.Symbol,
             },
             LLVMBuildRet: lib.require("LLVMBuildRet", LLVMBuildRetFn)! {

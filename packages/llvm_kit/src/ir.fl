@@ -195,8 +195,17 @@ impl Function {
         Value { module: self.module, function: self.raw, raw: raw }
     }
 
+    pub fn block(self) -> &self BasicBlock {
+        -- A successor created before entry() must never become the entry block.
+        let entry_block = self.entry();
+        let raw = unsafe {
+            self.module.context.*.api.*.LLVMAppendBasicBlockInContext.get()(self.module.context.*.raw.*, self.raw, "\0".ptr())
+        }
+        BasicBlock { module: self.module, function: self.raw, result: self.ty, raw: raw }
+    }
+
     pub fn entry(self) -> &self BasicBlock {
-        -- Reuse the sole entry block if the caller has already opened it.
+        -- Reuse the entry block if the caller has already opened it.
         let raw = unsafe {
             self.module.context.*.api.*.LLVMGetFirstBasicBlock.get()(self.raw) match {
                 existing? => existing,
@@ -276,7 +285,7 @@ impl Builder {
         Value { module: callee.module, function: caller.function, raw: raw }
     }
 
-    fn binary(*self, op: Op, lhs: Value, rhs: Value) -> &lhs !LlvmErr Value {
+    fn check_pair(*self, lhs: Value, rhs: Value) -> !LlvmErr void {
         self.check(lhs)!;
         self.check(rhs)!;
 
@@ -284,6 +293,10 @@ impl Builder {
         let api = lhs.module.context.*.api.*;
         let same = unsafe { api.LLVMTypeOf.get()(lhs.raw) == api.LLVMTypeOf.get()(rhs.raw) }
         return error LlvmErr.Width while not same;
+    }
+
+    fn binary(*self, op: Op, lhs: Value, rhs: Value) -> &lhs !LlvmErr Value {
+        self.check_pair(lhs, rhs)!;
         let raw = unsafe {
             op match {
                 .add => self.block.*.module.context.*.api.*.LLVMBuildAdd.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
@@ -307,5 +320,83 @@ impl Builder {
         let ty = unsafe { value.module.context.*.api.*.LLVMTypeOf.get()(value.raw) }
         return error LlvmErr.Width while ty != self.block.*.result;
         let _ = unsafe { self.block.*.module.context.*.api.*.LLVMBuildRet.get()(self.raw.*, value.raw) }
+    }
+}
+
+pub enum IntPredicate {
+    eq,
+    ne,
+    ugt,
+    uge,
+    ult,
+    ule,
+    sgt,
+    sge,
+    slt,
+    sle,
+}
+
+derive Clone, Copy for IntPredicate;
+
+impl IntPredicate {
+    fn code(self) -> i32 {
+        self match {
+            .eq => 32i32,
+            .ne => 33i32,
+            .ugt => 34i32,
+            .uge => 35i32,
+            .ult => 36i32,
+            .ule => 37i32,
+            .sgt => 38i32,
+            .sge => 39i32,
+            .slt => 40i32,
+            .sle => 41i32,
+        }
+    }
+}
+
+impl Builder {
+    fn check_block(*self, block: BasicBlock) -> !LlvmErr void {
+        return error LlvmErr.FunctionMismatch while self.block.*.module != block.module or self.block.*.function != block.function;
+        self.check_open()
+    }
+
+    pub fn compare(*self, pred: IntPredicate, lhs: Value, rhs: Value) -> &lhs !LlvmErr Value {
+        self.check_pair(lhs, rhs)!;
+        let raw = unsafe {
+            lhs.module.context.*.api.*.LLVMBuildICmp.get()(self.raw.*, pred.code(), lhs.raw, rhs.raw, "\0".ptr())
+        }
+        Value { module: lhs.module, function: lhs.function, raw: raw }
+    }
+
+    pub fn branch(*self, target: BasicBlock) -> !LlvmErr void {
+        self.check_block(target)!;
+        let _ = unsafe { target.module.context.*.api.*.LLVMBuildBr.get()(self.raw.*, target.raw) }
+    }
+
+    pub fn cond_branch(*self, condition: Value, yes: BasicBlock, no: BasicBlock) -> !LlvmErr void {
+        self.check(condition)!;
+        self.check_block(yes)!;
+        self.check_block(no)!;
+        let api = condition.module.context.*.api.*;
+        let width = unsafe { api.LLVMGetIntTypeWidth.get()(api.LLVMTypeOf.get()(condition.raw)) }
+        return error LlvmErr.Width while width != 1u32;
+        let _ = unsafe { api.LLVMBuildCondBr.get()(self.raw.*, condition.raw, yes.raw, no.raw) }
+    }
+
+    -- Both incoming blocks must be predecessors at verification time.
+    pub fn phi_pair(*self, left: BasicBlock, a: Value, right: BasicBlock, b: Value) -> &a !LlvmErr Value {
+        self.check_pair(a, b)!;
+        self.check_block(left)!;
+        self.check_block(right)!;
+        let api = a.module.context.*.api.*;
+        let values: Array<Handle, 2> = [a.raw, b.raw];
+        let blocks: Array<Handle, 2> = [left.raw, right.raw];
+        let raw = unsafe {
+            let phi = api.LLVMBuildPhi.get()(self.raw.*, api.LLVMTypeOf.get()(a.raw), "\0".ptr());
+            api.LLVMAddIncoming.get()(phi, values.as_mut_ptr(), blocks.as_mut_ptr(), 2u32);
+            phi
+        }
+        Value { module: a.module, function: a.function, raw: raw }
     }
 }
