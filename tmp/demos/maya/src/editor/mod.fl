@@ -1,16 +1,17 @@
 mod controls;
 mod panels;
 mod classic;
-mod studio;
+mod search;
 
 use canvas.*;
-use editor.studio.{gray, studio_camera}
+use layout.Layout;
+
 use mesh_kit.{Face, Mesh, V, View, v}
 use scene.{Key, Scene, sample}
 use std.collections.Vec;
 use std.prelude.*;
 
-fn camera() -> View = View { center: v(652.0, 431.0, 0.0), eye: v(0.0, 1.68, 0.52), angles: v(0.31, -0.53, 0.0), zoom: 91.0, perspective: true }
+fn camera() -> View = View { center: v(0.0, 0.0, 0.0), eye: v(0.0, 1.68, 0.52), angles: v(0.31, -0.53, 0.0), zoom: 91.0, perspective: true }
 
 enum Mode {
     object,
@@ -31,9 +32,10 @@ derive Clone, Copy, Eq for Tool;
 
 struct Editor {
     query: String,
-    studio: bool,
+    layout: Layout,
+    dock_scroll: i32,
     drawer: i32,
-    mono: bool,
+
     scene: Scene,
     past: Vec<Scene>,
     future: Vec<Scene>,
@@ -63,18 +65,19 @@ impl Editor {
     fn new() -> Self =
         Editor {
             query: String.new(),
-            studio: true,
+            layout: Layout.new(1, 1),
+            dock_scroll: 0,
             drawer: 0,
-            mono: true,
+
             scene: sample(),
             past: Vec<Scene>.new(),
             future: Vec<Scene>.new(),
-            cam: studio_camera(),
+            cam: camera(),
             mode: .object,
             tool: .select,
             face: null,
             corner: 0,
-            grid: false,
+            grid: true,
             wire: false,
             overlay: false,
             scroll: 0,
@@ -91,9 +94,25 @@ impl Editor {
             status: "Select Tool",
         }
 
+    fn resize(*self, c: *Canvas, w: i32, h: i32, dpi: f32) {
+        c.resize(w, h, dpi);
+        let l = c.layout.*;
+        return while l == self.layout.*;
+        let ratio = if self.layout.w.* == 1 { 1.0f32 } else { self.cam.zoom.* / self.layout.fit() }
+        self.layout.* = l;
+        self.drawer.* = 0;
+        self.dock_scroll.* = 0;
+        self.scroll.* = self.scroll.*.min(self.scene.items.len().saturating_sub(l.rows()));
+        self.cam.center.* = l.center();
+        self.cam.zoom.* = (l.fit() * ratio).max(1.0);
+        self.drag.* = 0;
+        self.radial.* = false;
+        self.constraint.* = -1;
+    }
+
     fn render(*self, c: *Canvas) {
         let cam = self.cam.*;
-        c.clear(cam, self.grid.*, self.studio.*);
+        c.clear(cam, self.grid.*);
         for pass in 0..2 {
             for i in 0usize..self.scene.items.len() {
                 let m = self.scene.items[i];
@@ -116,11 +135,7 @@ impl Editor {
                             let diffuse = (normal.y * 0.76 + normal.z * 0.49 - normal.x * 0.43).max(0.0);
                             let shine = (normal.y * 0.55 + normal.z * 0.83 + normal.x * 0.05).max(0.0);
                             let s = shine * shine * shine * shine;
-                            let lit =
-                                tint(
-                                    if self.studio.* and self.mono.* { gray(m.color.*) } else { m.color.* },
-                                    0.56 + diffuse * 0.56 + s * s * s * s * 0.64,
-                                );
+                            let lit = tint(m.color.*, 0.56 + diffuse * 0.56 + s * s * s * s * 0.64);
                             let col = if chosen and self.mode.* == Mode.face { mix(lit, GOLD, 170) } else { lit }
                             let hit = Hit { mesh: i, face: j }
                             c.triangle(a, b, p, col, hit, self.wire.*);
@@ -128,18 +143,14 @@ impl Editor {
                                 c.triangle(a, p, q, col, hit, self.wire.*);
                             }
                         } else {
-                            let color = if self.studio.* {
-                                if selected { 0xd8d8d8u32 } else { 0x747474u32 }
-                            } else {
-                                if selected { MINT } else { 0x23323eu32 }
-                            }
+                            let color = if selected { MINT } else { 0x161616u32 }
                             for k in 0usize..f.count() {
                                 let u = projected[f.corner(k)].*;
                                 let w = projected[f.corner((k + 1usize) % f.count())].*;
                                 let marked = chosen and self.corner.* == k;
                                 c.stroke(u, w, if marked and self.mode.* == Mode.edge { GOLD } else { color }, true);
-                                if selected and self.mode.* == Mode.vertex and inside(u.x.as(i32), u.y.as(i32)) {
-                                    if u.z >= c.depth[idx(u.x.as(i32), u.y.as(i32))].* - 0.04 {
+                                if selected and self.mode.* == Mode.vertex and self.layout.inside(u.x.as(i32), u.y.as(i32)) {
+                                    if u.z >= c.depth[c.at(u.x.as(i32), u.y.as(i32))].* - 0.04 {
                                         c.rect(u.x.as(i32) - 2, u.y.as(i32) - 2, 5, 5, if marked { GOLD } else { 0xeb82ffu32 });
                                     }
                                 }
@@ -332,13 +343,13 @@ impl Editor {
     fn reset_selection(*self) {
         self.face.* = null;
         self.corner.* = 0usize;
-        self.scroll.* = self.scroll.*.min(self.scene.items.len().max(22usize) - 22usize);
+        self.scroll.* = self.scroll.*.min(self.scene.items.len().max(self.layout.rows()) - self.layout.rows());
         let id? = self.scene.active.* else { return; }
         if id < self.scroll.* {
             self.scroll.* = id;
         }
-        if id >= self.scroll.* + 22usize {
-            self.scroll.* = id - 21usize;
+        if id >= self.scroll.* + self.layout.rows() {
+            self.scroll.* = id - (self.layout.rows() - 1usize);
         }
     }
 
@@ -408,14 +419,18 @@ impl Editor {
         if k == 20 or k == 21 {
             self.remember();
             self.scene.* = if k == 20 { Scene { items: Vec<Mesh>.new(), active: null, keys: Vec<Key>.new() } } else { sample() }
-            self.cam.* = if self.studio.* { studio_camera() } else { camera() }
+            self.cam.* = camera();
+            self.cam.center.* = self.layout.center();
+            self.cam.zoom.* = self.layout.fit();
             self.frame.* = 1;
             self.mode.* = Mode.object;
             self.reset_selection();
             return;
         }
         if k >= 22 and k <= 25 {
-            self.cam.* = if self.studio.* { studio_camera() } else { camera() }
+            self.cam.* = camera();
+            self.cam.center.* = self.layout.center();
+            self.cam.zoom.* = self.layout.fit();
             if k != 22 {
                 self.cam.perspective.* = false;
                 self.cam.angles.* = v(if k == 25 { 1.5707963f32 } else { 0.0f32 }, if k == 24 { -1.5707963f32 } else { 0.0f32 }, 0.0);
@@ -443,7 +458,7 @@ impl Editor {
                 let p = m.world(m.pts[j].*).sub(m.pos.*);
                 radius = radius.max(p.x.abs()).max(p.y.abs()).max(p.z.abs());
             }
-            self.cam.zoom.* = (170.0 / radius).max(8.0).min(750.0);
+            self.cam.zoom.* = (self.layout.fit() * 1.9 / radius).max(8.0).min(750.0);
             return;
         }
         if k == 36 or k == 37 {

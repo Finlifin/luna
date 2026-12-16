@@ -1,20 +1,13 @@
 use editor.panels.make_gui;
-use editor.studio.backdrop;
+
 use mesh_kit.{Face, Mesh, V, View, v}
-use navigation.Navigation;
+
 use silver_gui.SilverApp;
 use std.collections.Vec;
 use std.fs.write_slice;
 use std.prelude.*;
 
-const W: i32 = 1360;
-const H: i32 = 850;
-const LEFT: i32 = 218;
-const RIGHT: i32 = 1100;
-const TOP: i32 = 157;
-const BOTTOM: i32 = 705;
-fn idx(x: i32, y: i32) -> usize = (y * W + x).as(usize);
-fn inside(x: i32, y: i32) -> bool = x >= LEFT and x < RIGHT and y >= TOP and y < BOTTOM;
+use layout.{Layout, logical, px}
 
 fn mix(a: u32, b: u32, t: u32) -> u32 {
     let s = 255u32 - t;
@@ -31,9 +24,13 @@ struct Hit {
 derive Clone, Copy for Hit;
 
 struct Canvas {
-    nav: Navigation,
+    width: i32,
+    height: i32,
+    dpi: f32,
+    layout: Layout,
+
     gui: SilverApp,
-    paper: Vec<u32>,
+
     rgb: Vec<u32>,
     depth: Vec<f32>,
     hits: Vec<?Hit>,
@@ -41,23 +38,62 @@ struct Canvas {
 }
 
 impl Canvas {
-    fn new(font: GlyphAtlas) -> Self {
-        let n = (W * H).as(usize);
-        var rgb = Vec<u32>.with_capacity(n);
-        var depth = Vec<f32>.with_capacity(n);
-        var hits = Vec<?Hit>.with_capacity(n);
-        for i in 0usize..n {
-            rgb.push(0u32);
-            depth.push(-10000.0);
-            hits.push(null);
+    fn new(font: GlyphAtlas) -> Self =
+        Canvas {
+            width: 0,
+            height: 0,
+            dpi: 1.0,
+            layout: Layout.new(1, 1),
+            gui: make_gui(574),
+            rgb: Vec<u32>.new(),
+            depth: Vec<f32>.new(),
+            hits: Vec<?Hit>.new(),
+            font: font,
         }
-        Canvas { nav: Navigation.new(), gui: make_gui(), paper: backdrop(), rgb: rgb, depth: depth, hits: hits, font: font }
+
+    fn resize(*self, width: i32, height: i32, dpi: f32) {
+        return while self.width.* == width and self.height.* == height and self.dpi.* == dpi;
+        let l = Layout.new(logical(width, dpi), logical(height, dpi));
+        if self.dpi.* != dpi {
+            self.font.reset();
+        }
+        if self.layout.dock_height() != l.dock_height() or self.dpi.* != dpi {
+            self.gui.* = make_gui(l.dock_height());
+            self.gui.fit_surface(px(435, dpi).as(u32), px(l.dock_height(), dpi).as(u32))! {
+                _ => builtin.control.runtime_abort(),
+            }
+        }
+        self.layout.* = l;
+        self.width.* = width;
+        self.height.* = height;
+        self.dpi.* = dpi;
+        let n = width.as(usize) * height.as(usize);
+        let old = self.rgb.len();
+        if n < old {
+            self.rgb.truncate(n);
+            self.depth.truncate(n);
+            self.hits.truncate(n);
+        } else if n > old {
+            self.rgb.reserve(n - old);
+            self.depth.reserve(n - old);
+            self.hits.reserve(n - old);
+            for i in old..n {
+                self.rgb.push(0u32);
+                self.depth.push(-10000.0);
+                self.hits.push(null);
+            }
+        }
     }
 
+    fn index(*self, x: i32, y: i32) -> usize = (y * self.width.* + x).as(usize);
+    fn at(*self, x: i32, y: i32) -> usize = self.index(px(x, self.dpi.*), px(y, self.dpi.*));
+    fn screen(*self, p: V) -> V = v(p.x * self.dpi.*, p.y * self.dpi.*, p.z);
+
     fn rect(*self, x: i32, y: i32, w: i32, h: i32, col: u32) {
-        for j in y.max(0)..(y + h).min(H) {
-            for i in x.max(0)..(x + w).min(W) {
-                self.rgb[idx(i, j)].* = col;
+        let scale = self.dpi.*;
+        for j in px(y, scale).max(0)..px(y + h, scale).min(self.height.*) {
+            for i in px(x, scale).max(0)..px(x + w, scale).min(self.width.*) {
+                self.rgb[self.index(i, j)].* = col;
             }
         }
     }
@@ -66,24 +102,34 @@ impl Canvas {
         self.type_at(x, y, s, col, 13u16);
     }
 
-    fn small(*self, x: i32, y: i32, s: str, col: u32) {
-        self.type_at(x, y, s, col, 10u16);
+    fn centered(*self, x: i32, y: i32, s: str, size: u16) {
+        var width = 0.0f32;
+        for i in 0usize..s.len() {
+            let cp = s.byte(i.as(u64)).unwrap_or(0u8).as(u32);
+            let g = self.font.get_or_rasterize(cp, px(size.as(i32), self.dpi.*).as(u16), 0u8)! {
+                _ => return,
+            }
+            width += g.advance;
+        }
+        self.type_at(x - (width * 0.5 / self.dpi.*).round().as(i32), y, s, TXT, size);
     }
 
     fn type_at(*self, x: i32, y: i32, s: str, col: u32, size: u16) {
-        var pen = x.as(f32);
+        var pen = x.as(f32) * self.dpi.*;
+        let baseline = px(y, self.dpi.*);
+        let font_px = px(size.as(i32), self.dpi.*).max(1).as(u16);
         for i in 0usize..s.len() {
             let cp = s.byte(i.as(u64)).unwrap_or(0u8).as(u32);
-            let g = self.font.get_or_rasterize(cp, size, 0u8)! {
+            let g = self.font.get_or_rasterize(cp, font_px, 0u8)! {
                 _ => return,
             }
             for j in 0u32..g.height {
                 for k in 0u32..g.width {
                     let px = pen.round().as(i32) + g.bearing_x.as(i32) + k.as(i32);
-                    let py = y - g.bearing_y.as(i32) + j.as(i32);
-                    if px >= 0 and py >= 0 and px < W and py < H {
+                    let py = baseline - g.bearing_y.as(i32) + j.as(i32);
+                    if px >= 0 and py >= 0 and px < self.width.* and py < self.height.* {
                         let a = self.font.sample_r8(g.atlas_x + k, g.atlas_y + j);
-                        let n = idx(px, py);
+                        let n = self.index(px, py);
                         self.rgb[n].* = mix(self.rgb[n].*, col, a.as(u32));
                     }
                 }
@@ -94,7 +140,8 @@ impl Canvas {
 
     fn save(*self) -> bool {
         var bytes = Vec<u8>.with_capacity(self.rgb.len() * 3usize + 32usize);
-        let header = "P6\n1360 850\n255\n";
+        let label = std.fmt.format("P6\n{} {}\n255\n", self.width.*, self.height.*);
+        let header = label.as_str();
         for i in 0usize..header.len() {
             bytes.push(header.byte(i.as(u64)).unwrap_or(0u8));
         }
@@ -112,10 +159,10 @@ impl Canvas {
 }
 
 const MINT: u32 = 0x56ffbe;
-const TXT: u32 = 0xd7d7d7;
-const DIM: u32 = 0xa7acb1;
-const BLUE: u32 = 0x5285aa;
-const DARK: u32 = 0x292929;
+const TXT: u32 = 0xeeeeee;
+const DIM: u32 = 0xbababa;
+const BLUE: u32 = 0x535353;
+const DARK: u32 = 0x131313;
 const GOLD: u32 = 0xf4af53;
 fn cross2(a: V, b: V) -> f32 = a.x * b.y - a.y * b.x;
 
@@ -128,31 +175,48 @@ impl Canvas {
         self.stroke(v(x.as(f32), y.as(f32), 0.0), v(x2.as(f32), y2.as(f32), 0.0), col, false);
     }
 
-    fn stroke(*self, a: V, b: V, col: u32, clip: bool) {
+    fn stroke(*self, start: V, end: V, col: u32, clip: bool) {
+        let a = self.screen(start);
+        let b = self.screen(end);
         let delta = b.sub(a);
-        let n = delta.x.abs().max(delta.y.abs()).ceil().max(1.0).min(8000.0).as(i32);
+        let n = delta.x.abs().max(delta.y.abs()).ceil().max(1.0).min((self.width.* + self.height.*).as(f32) * 4.0).as(i32);
+        let horizontal = delta.x.abs() >= delta.y.abs();
+        let weight = if clip { 1 } else { self.dpi.*.round().as(i32) }
         for i in 0..(n + 1) {
             let p = a.add(delta.mul(i.as(f32) / n.as(f32)));
-            let x = p.x.round().as(i32);
-            let y = p.y.round().as(i32);
-            if x >= 0 and x < W and y >= 0 and y < H {
-                let k = idx(x, y);
-                if not clip or (inside(x, y) and p.z >= self.depth[k].* - 0.025) {
-                    self.rgb[k].* = col;
+            let u = if horizontal { p.y } else { p.x }
+            let base = u.floor().as(i32);
+            let fraction = ((u - base.as(f32)) * 255.0).as(u32);
+            for j in 0..(weight + 1) {
+                let alpha = if j == 0 {
+                    255u32 - fraction
+                } else {
+                    if j == weight { fraction } else { 255u32 }
+                }
+                continue while alpha == 0u32;
+                let x = if horizontal { p.x.round().as(i32) } else { base + j }
+                let y = if horizontal { base + j } else { p.y.round().as(i32) }
+                continue while x < 0 or x >= self.width.* or y < 0 or y >= self.height.*;
+                let k = self.index(x, y);
+                if not clip or (self.layout.inside(logical(x, self.dpi.*), logical(y, self.dpi.*)) and p.z >= self.depth[k].* - 0.025) {
+                    self.rgb[k].* = mix(self.rgb[k].*, col, alpha);
                 }
             }
         }
     }
 
-    fn triangle(*self, a: V, b: V, c: V, color: u32, hit: Hit, wire: bool) {
+    fn triangle(*self, p0: V, p1: V, p2: V, color: u32, hit: Hit, wire: bool) {
+        let a = self.screen(p0);
+        let b = self.screen(p1);
+        let c = self.screen(p2);
         let u = b.sub(a);
         let w = c.sub(a);
         let area = cross2(u, w);
         return while area.abs() < 0.001;
-        let x0 = a.x.min(b.x).min(c.x).floor().as(i32).max(LEFT);
-        let x1 = (a.x.max(b.x).max(c.x).ceil().as(i32) + 1).min(RIGHT);
-        let y0 = a.y.min(b.y).min(c.y).floor().as(i32).max(TOP);
-        let y1 = (a.y.max(b.y).max(c.y).ceil().as(i32) + 1).min(BOTTOM);
+        let x0 = a.x.min(b.x).min(c.x).floor().as(i32).max(px(self.layout.left.*, self.dpi.*));
+        let x1 = (a.x.max(b.x).max(c.x).ceil().as(i32) + 1).min(px(self.layout.right.*, self.dpi.*));
+        let y0 = a.y.min(b.y).min(c.y).floor().as(i32).max(px(self.layout.top.*, self.dpi.*));
+        let y1 = (a.y.max(b.y).max(c.y).ceil().as(i32) + 1).min(px(self.layout.bottom.*, self.dpi.*));
         for y in y0..y1 {
             for x in x0..x1 {
                 let p = v(x.as(f32) - a.x, y.as(f32) - a.y, 0.0);
@@ -160,7 +224,7 @@ impl Canvas {
                 let t = cross2(u, p) / area;
                 if s >= -0.0001 and t >= -0.0001 and s + t <= 1.0001 {
                     let z = a.z + s * u.z + t * w.z;
-                    let k = idx(x, y);
+                    let k = self.index(x, y);
                     if z > self.depth[k].* {
                         self.depth[k].* = z;
                         self.hits[k].* = hit;
@@ -173,23 +237,22 @@ impl Canvas {
         }
     }
 
-    fn clear(*self, cam: View, grid: bool, studio: bool) {
-        for y in TOP..BOTTOM {
-            let c = mix(0x495263, 0xa8b4c0, ((y - TOP) * 255 / (BOTTOM - TOP)).as(u32));
-            for x in LEFT..RIGHT {
-                let k = idx(x, y);
+    fn clear(*self, cam: View, grid: bool) {
+        let top = px(self.layout.top.*, self.dpi.*);
+        let bottom = px(self.layout.bottom.*, self.dpi.*);
+        for y in 0..self.height.* {
+            let t = ((y - top) * 255 / (bottom - top).max(1)).max(0).min(255);
+            let col = if y < top or y >= bottom { DARK } else { mix(0x28292b, 0x616265, t.as(u32)) }
+            for x in 0..self.width.* {
+                let k = self.index(x, y);
                 self.depth[k].* = -10000.0;
                 self.hits[k].* = null;
-                self.rgb[k].* = if studio { self.paper[k].* } else { c }
+                self.rgb[k].* = col;
             }
         }
         if grid {
             for i in -16i32..17i32 {
-                let col = if studio {
-                    0x393939u32
-                } else {
-                    if i == 0 { 0x424955u32 } else { 0x697583u32 }
-                }
+                let col = if i == 0 { 0x242527u32 } else { 0x3a3b3du32 }
                 let t = i.as(f32);
                 self.stroke(cam.project(v(t, 0.0, -16.0)), cam.project(v(t, 0.0, 16.0)), col, true);
                 self.stroke(cam.project(v(-16.0, 0.0, t)), cam.project(v(16.0, 0.0, t)), col, true);
@@ -232,14 +295,43 @@ impl Canvas {
     }
 
     fn icon(*self, x: i32, y: i32, i: i32) {
-        let col = if i < 6 { GOLD } else { 0x85c2e5u32 }
-        if i == 0 or i == 5 or i == 6 or i == 9 or i == 17 {
+        let col = if i < 6 { TXT } else { 0xddddddu32 }
+        if i == 36 {
+            self.line(x - 11, y - 7, x + 11, y - 7, DIM);
+            self.line(x - 11, y + 7, x + 11, y + 7, DIM);
+            for j in 0..3 {
+                self.line(x - 11 + j * 11, y - 7, x - 11 + j * 11, y + 7, DIM);
+            }
+            self.rect(x - 13, y - 1, 26, 2, TXT);
+            self.rect(x - 2, y - 2, 4, 4, TXT);
+        } else if i == 37 {
+            self.line(x - 10, y + 10, x + 10, y + 10, DIM);
+            self.line(x - 10, y + 10, x - 7, y - 1, DIM);
+            self.line(x + 10, y + 10, x + 7, y - 1, DIM);
+            self.rect(x - 8, y - 2, 16, 2, TXT);
+            self.line(x, y - 4, x, y - 12, TXT);
+            self.line(x - 4, y - 8, x, y - 12, TXT);
+            self.line(x + 4, y - 8, x, y - 12, TXT);
+        } else if i == 4 {
+            for j in 0..3 {
+                self.line(x - 12 + j * 3, y + 7 - j * 7, x + 6 + j * 3, y + 7 - j * 7, TXT);
+                self.line(x - 12 + j * 9, y + 7, x - 6 + j * 9, y - 7, TXT);
+            }
+        } else if i == 11 {
+            self.line(x, y - 12, x, y + 12, DIM);
+            for side in 0..2 {
+                let d = if side == 0 { -1i32 } else { 1i32 }
+                self.line(x + d * 3, y - 8, x + d * 11, y + 8, TXT);
+                self.line(x + d * 3, y - 8, x + d * 3, y + 8, TXT);
+                self.line(x + d * 3, y + 8, x + d * 11, y + 8, TXT);
+            }
+        } else if i == 0 or i == 5 or i == 6 or i == 9 or i == 17 {
             if i == 9 {
                 self.cube(x - 6, y - 4, 9, DIM);
             }
             self.cube(x, y, 11, col);
             if i == 6 {
-                self.cube(x, y - 6, 6, GOLD);
+                self.cube(x, y - 6, 6, TXT);
             }
             if i == 5 {
                 self.line(x - 9, y - 3, x, y + 2, DARK);
@@ -254,26 +346,26 @@ impl Canvas {
                 self.ellipse(x, y, 11, 4, col);
             }
             if i == 32 {
-                self.rect(x + 7, y - 9, 6, 6, GOLD);
+                self.rect(x + 7, y - 9, 6, 6, TXT);
             }
         } else if i == 2 {
-            self.rect(x - 10, y - 7, 20, 15, 0xbc7839);
+            self.rect(x - 10, y - 7, 20, 15, 0x777777);
             for j in 0..4 {
-                self.ellipse(x, y - 7, 10 - j, 4 - j, GOLD);
+                self.ellipse(x, y - 7, 10 - j, 4 - j, TXT);
             }
             self.ellipse(x, y + 7, 10, 4, col);
         } else if i == 10 {
-            self.line(x - 9, y - 9, x + 9, y + 9, 0xff7962);
-            self.line(x - 9, y + 9, x + 9, y - 9, 0xff7962);
+            self.line(x - 9, y - 9, x + 9, y + 9, TXT);
+            self.line(x - 9, y + 9, x + 9, y - 9, TXT);
         } else if i == 12 or i == 13 {
             let s = if i == 12 { 1i32 } else { -1i32 }
             self.line(x - s * 10, y - 4, x + s * 7, y - 4, TXT);
             self.line(x + s * 7, y - 4, x + s * 7, y + 7, TXT);
-            self.line(x - s * 10, y - 4, x - s * 3, y - 10, GOLD);
-            self.line(x - s * 10, y - 4, x - s * 3, y + 2, GOLD);
+            self.line(x - s * 10, y - 4, x - s * 3, y - 10, TXT);
+            self.line(x - s * 10, y - 4, x - s * 3, y + 2, TXT);
         } else if i == 14 {
             self.ellipse(x - 2, y - 2, 8, 8, TXT);
-            self.line(x + 4, y + 4, x + 11, y + 11, GOLD);
+            self.line(x + 4, y + 4, x + 11, y + 11, TXT);
         } else if i == 30 {
             for k in 0..12 {
                 self.rect(x - 7 + k, y - 11 + k, 1, 16 - k, TXT);
@@ -288,63 +380,41 @@ impl Canvas {
             self.rect(x + 10, y - 2, r, r, 0xff6868);
             self.rect(x - 2, y - 14, r, r, 0x75e780);
             self.rect(x - 11, y + 6, r, r, 0x62aaff);
-            self.rect(x - 2, y - 2, 5, 5, GOLD);
+            self.rect(x - 2, y - 2, 5, 5, TXT);
         } else if i == 19 {
             self.rect(x - 10, y - 9, 20, 19, BLUE);
             self.rect(x - 7, y - 9, 13, 7, TXT);
             self.rect(x - 6, y + 2, 12, 8, DARK);
         } else {
-            let n = if i == 7 or i == 11 { 1i32 } else { 3i32 }
+            let n = if i == 7 { 1i32 } else { 3i32 }
             for j in 0..(n + 1) {
                 let k = j * 20 / n - 10;
                 self.line(x + k, y - 9, x + k, y + 9, col);
                 self.line(x - 10, y + k * 9 / 10, x + 10, y + k * 9 / 10, col);
             }
             if i == 7 {
-                self.rect(x - 6, y - 5, 12, 10, GOLD);
+                self.rect(x - 6, y - 5, 12, 10, TXT);
             }
-            if i == 11 {
-                self.rect(x - 1, y - 13, 2, 26, GOLD);
-            }
+
             if i == 16 or i == 18 {
-                self.line(x - 10, y - 9, x + 10, y + 9, GOLD);
+                self.line(x - 10, y - 9, x + 10, y + 9, TXT);
             }
         }
     }
 }
 
-use editor.studio.mono;
-
 impl Canvas {
     fn bracket(*self, x: i32, y: i32, w: i32, h: i32) {
-        self.rect(x, y, w, h, 0x313131);
+        for j in 0..h {
+            self.rect(x, y + j, w, 1, mix(0x484848, 0x292929, (j * 255 / h).as(u32)));
+        }
         for i in 0..4 {
             let u = if i % 2 == 0 { x } else { x + w - 1 }
             let t = if i < 2 { y } else { y + h - 1 }
             let dx = if i % 2 == 0 { 8i32 } else { -8i32 }
             let dy = if i < 2 { 8i32 } else { -8i32 }
-            self.line(u, t, u + dx, t, 0x989898);
-            self.line(u, t, u, t + dy, 0x989898);
-        }
-    }
-
-    fn disc(*self, x: i32, y: i32, r: i32, col: u32) {
-        for j in -r..(r + 1) {
-            let a = ((r * r - j * j).as(f32)).sqrt().as(i32);
-            self.rect(x - a, y + j, 2 * a + 1, 1, col);
-        }
-    }
-
-    fn dial(*self) {
-        for j in -76i32..77i32 {
-            for i in -76i32..77i32 {
-                let r = ((i * i + j * j).as(f32)).sqrt();
-                let k = idx(961 + i, 191 + j);
-                let base = self.rgb[k].* % 256u32;
-                let dark = if r < 52.0 { 11.0f32 + (r * 0.08) } else { base.as(f32) * (0.45 + 0.55 * ((r - 52.0) / 24.0).min(1.0)) }
-                let edge = 78.0f32 * (1.0 - (r - 42.0).abs() * 0.78).max(0.0) + 42.0 * (1.0 - (r - 52.5).abs()).max(0.0);
-                self.rgb[k].* = mono((dark + edge).as(i32));
-            }
+            self.line(u, t, u + dx, t, 0xc9c9c9);
+            self.line(u, t, u, t + dy, 0xc9c9c9);
         }
     }
 }

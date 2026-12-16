@@ -1,0 +1,36 @@
+use editor.Editor;
+use editor.{action, menu_item}
+use std.prelude.*;
+
+impl Editor {
+    fn result_at(*self, row: i32) -> i32 {
+        return -1 while row < 0 or row >= 6;
+        return menu_item(self.menu.*, row) while self.menu.* != 11;
+        return menu_item(1, row) while self.query.len() == 0usize;
+        var count = 0;
+        for i in 0..38 {
+            if contains_query(action(i), self.query.as_str()) {
+                return i while row == count;
+                count += 1;
+            }
+        }
+        -1
+    }
+}
+
+fn lower(b: u8) -> u8 = if b >= 65u8 and b <= 90u8 { b + 32u8 } else { b }
+
+fn contains_query(label: str, query: str) -> bool {
+    return false while query.len() > label.len();
+    for i in 0usize..(label.len() - query.len() + 1usize) {
+        var found = true;
+        for j in 0usize..query.len() {
+            if lower(label.byte((i + j).as(u64)).unwrap_or(0u8)) != lower(query.byte(j.as(u64)).unwrap_or(0u8)) {
+                found = false;
+                break;
+            }
+        }
+        return true while found;
+    }
+    false
+}

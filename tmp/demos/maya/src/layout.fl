@@ -1,0 +1,61 @@
+use mesh_kit.{V, v}
+use std.prelude.*;
+
+-- The editor works in logical units. The renderer and Wayland use pixels.
+struct Layout {
+    w: i32,
+    h: i32,
+    left: i32,
+    right: i32,
+    top: i32,
+    bottom: i32,
+    compact: bool,
+    cols: i32,
+    bar: i32,
+}
+
+derive Clone, Copy, Eq for Layout;
+
+impl Layout {
+    fn new(w: i32, h: i32) -> Self {
+        let compact = w < 1024 or h < 720;
+        let cols = if w >= 760 { 20i32 } else { 10i32 }
+        let bar = if cols == 20 { 98i32 } else { 114i32 }
+        Layout {
+            w: w,
+            h: h,
+            left: if compact { 48 } else { 223 },
+            right: if compact { w } else { w - 260 },
+            top: bar + 36,
+            bottom: h - (if h < 580 or (not compact and h < 756) { 48 } else { 84 }),
+            compact: compact,
+            cols: cols,
+            bar: bar,
+        }
+    }
+
+    fn inside(self, x: i32, y: i32) -> bool = x >= self.left and x < self.right and y >= self.top and y < self.bottom;
+    fn center(self) -> V = v((self.left + self.right).as(f32) * 0.5, (self.top + self.bottom).as(f32) * 0.5, 0.0);
+    fn fit(self) -> f32 = ((self.right - self.left).as(f32) / 7.55).min((self.bottom - self.top - 34).as(f32) / 5.3).max(1.0);
+    fn dock_x(self, drawer: i32) -> i32 = if drawer == 1 { 48 } else { self.w - 260 }
+    fn dock_y(self) -> i32 = if self.compact { self.top.min(self.h - 574).max(34) } else { self.bar }
+    fn dock_height(self) -> i32 = if self.compact { 574 } else { (self.bottom - self.bar).max(574) }
+    fn rows(self) -> usize = ((self.dock_height() - 88) / 22).min((self.h - self.dock_y() - 76) / 22).max(1).as(usize);
+    fn track(self) -> i32 = (self.w - 190).max(50);
+    fn frame_at(self, x: i32) -> i32 = 1 + ((x - 10) * 119 + self.track() / 2) / self.track();
+    fn menu_step(self) -> i32 = if self.w >= 976 { 80 } else { 64 }
+    fn menu_count(self) -> i32 = ((self.w - 176) / self.menu_step()).max(1).min(10);
+    fn menu_x(self, id: i32) -> i32 = if id == 11 { (self.w - 186).max(0) } else { (44 + (id - 1) * self.menu_step()).min(self.w - 186) }
+    fn search_x(self) -> i32 = (self.w - 204).max(44 + self.menu_count() * self.menu_step());
+
+    fn shelf_at(self, x: i32, y: i32) -> i32 {
+        return -1 while x < 0 or x >= self.w or y < 34 or y >= self.bar;
+        ((x + 1) * self.cols - 1) / self.w + (y - 34) / self.shelf_h() * self.cols
+    }
+
+    fn shelf_h(self) -> i32 = if self.cols == 20 { 64 } else { 40 }
+    fn mode_step(self) -> i32 = ((self.right - self.left - (if self.compact { 154 } else { 200 })) / 4).max(28).min(86);
+}
+
+fn px(n: i32, scale: f32) -> i32 = (n.as(f32) * scale).round().as(i32);
+fn logical(n: i32, scale: f32) -> i32 = (n.as(f32) / scale).floor().as(i32);

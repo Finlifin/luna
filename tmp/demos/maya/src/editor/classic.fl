@@ -1,179 +1,316 @@
 use canvas.*;
 use editor.*;
-use mesh_kit.{Face, Mesh, V, View, v}
-use std.collections.Vec;
 use std.prelude.*;
+
+fn shelf(i: i32) -> i32 =
+    i match {
+        9 => 36,
+        10 => 37,
+        11 => 9,
+        12 => 10,
+        13 => 11,
+        14 => 12,
+        15 => 13,
+        16 => 14,
+        17 => 15,
+        18 => 18,
+        _ => i,
+    }
 
 impl Editor {
     fn panels(*self, c: *Canvas) {
-        c.rect(0, 0, W, TOP, 0x404040);
-        c.rect(0, 0, W, 25, 0x292929);
-        c.text(9, 18, "M", 0x51dbd8);
-        for i in 1..11 {
-            c.text(32 + (i - 1) * 75, 18, menu_title(i), TXT);
+        let l = self.layout.*;
+        c.rect(0, 0, l.w, 34, 0x101010);
+        for j in 0..3 {
+            c.line(12 + j * 6, 23, 18 + j * 6, 10, TXT);
+            c.line(13 + j * 6, 23, 19 + j * 6, 10, TXT);
         }
-        c.text(976, 18, "Workspace:", DIM);
-        c.rect(1063, 3, 286, 19, 0x484848);
-        c.text(1074, 18, "Modeling - Standard", TXT);
-        c.text(1329, 18, "v", TXT);
-        c.rect(8, 30, 124, 22, 0x282828);
-        c.text(16, 46, "Modeling       v", TXT);
-        c.text(149, 46, "|", DIM);
-        for i in 0..4 {
-            let x = 166 + i * 85;
-            if self.mode.* == mode_at(i) {
-                c.rect(x, 30, 80, 22, BLUE);
+        for i in 1..(l.menu_count() + 1) {
+            let x = 44 + (i - 1) * l.menu_step();
+            if self.menu.* == i {
+                c.bracket(x, 4, l.menu_step(), 26);
             }
-            c.text(x + 10, 46, mode_name(mode_at(i)), TXT);
+            c.text(x + 6, 22, menu_title(i), TXT);
         }
-        c.text(530, 46, "|    Q  Select     W  Move     E  Rotate     R  Scale", TXT);
-        c.text(1063, 46, "Flurry     /     Polygon Modeling", DIM);
-        c.rect(0, 56, W, 22, 0x2c2c2c);
-        c.rect(9, 57, 117, 22, 0x4a4a4a);
-        c.rect(9, 57, 117, 2, 0x60bbd1);
-        c.text(18, 73, "Poly Modeling", TXT);
-        c.text(149, 73, "Primitives", DIM);
-        c.text(471, 73, "Mesh Tools", DIM);
-        c.text(835, 73, "History", DIM);
-        c.text(1013, 73, "Viewport", DIM);
-        c.rect(0, 78, W, 53, 0x484848);
+        let search = l.search_x();
+        c.rect(search, 5, l.w - search - 9, 24, 0x262626);
+        c.ellipse(search + 13, 15, 5, 5, TXT);
+        c.line(search + 17, 19, search + 21, 23, TXT);
+        c.text(search + 30, 22, if self.menu.* == 11 { self.query.as_str() } else { "Search" }, DIM);
+        c.rect(0, 34, l.w, l.bar - 34, 0x1e1e1e);
         for i in 0..20 {
-            let x = 10 + i * 67;
-            if i == 6 or i == 12 or i == 14 or i == 19 {
-                c.rect(x - 6, 81, 1, 46, DARK);
+            let k = shelf(i);
+            let col = i % l.cols;
+            let x = col * l.w / l.cols;
+            let w = (col + 1) * l.w / l.cols - x;
+            let y = 34 + i / l.cols * l.shelf_h();
+            let named = l.w >= 1200;
+            if l.shelf_at(self.x.*, self.y.*) == i {
+                c.rect(x + 2, y + 3, w - 4, l.shelf_h() - 6, 0x393939);
             }
-            c.icon(x + 27, 95, i);
-            c.text(x + 28 - action(i).len().as(i32) * 7 / 2, 123, action(i), TXT);
+            if i == 6 or i == 11 or i == 14 or i == 16 or i == 19 {
+                c.rect(x, y + 6, 1, l.shelf_h() - 12, 0x434343);
+            }
+            if self.pending.* == k and k != 0 or (k == 15 and self.grid.*) or (k == 18 and self.overlay.*) {
+                c.bracket(x + 2, y + 3, w - 4, l.shelf_h() - 6);
+            }
+            c.icon(x + w / 2, y + (if named { 22 } else { l.shelf_h() / 2 }), k);
+            if named {
+                let title = k match {
+                    19 => "Export",
+                    36 => "Cut",
+                    37 => "Pull",
+                    8 => "Divide",
+                    _ => action(k),
+                }
+                c.centered(x + w / 2, y + 53, if w >= 85 { action(k) } else { title }, 12u16);
+            }
         }
-        c.rect(0, 131, LEFT, BOTTOM - 131, 0x343434);
-        c.rect(0, 131, 43, BOTTOM - 131, DARK);
+        c.rect(0, l.bar, 48, l.bottom - l.bar, 0x151515);
         for i in 0..4 {
-            let y = 139 + 42 * i;
-            c.rect(4, y, 35, 36, if self.tool.* == tool_at(i) { BLUE } else { 0x434343u32 });
-            c.icon(21, y + 18, 30 + i);
+            let y = l.bar + 6 + 45 * i;
+            if self.tool.* == tool_at(i) {
+                c.bracket(4, y, 40, 40);
+            }
+            c.icon(22, y + 19, 30 + i);
+            c
+                .type_at(
+                    34,
+                    y + 36,
+                    i match {
+                        0 => "Q",
+                        1 => "W",
+                        2 => "E",
+                        _ => "R",
+                    },
+                    DIM,
+                    10u16,
+                );
         }
         for i in 0..4 {
-            c.rect(4, 331 + i * 39, 35, 31, 0x424242);
+            let y = l.bar + 204 + 38 * i;
+            break while y + 32 >= l.bottom;
+            c.rect(6, y, 36, 30, 0x252525);
             c
                 .text(
-                    11,
-                    352 + i * 39,
-                    if i == 0 {
-                        "3D"
-                    } else {
-                        if i == 1 {
-                            "XY"
-                        } else {
-                            if i == 2 { "YZ" } else { "XZ" }
-                        }
+                    15,
+                    y + 20,
+                    i match {
+                        0 => "3D",
+                        1 => "XY",
+                        2 => "YZ",
+                        _ => "XZ",
                     },
                     TXT,
                 );
         }
-        c.rect(LEFT, 131, RIGHT - LEFT, 26, DARK);
-        c.text(229, 149, "View", TXT);
-        c.text(293, 149, "Shading", TXT);
-        c.text(379, 149, "Grid", if self.grid.* { MINT } else { DIM });
-        c.text(443, 149, "Wireframe", if self.wire.* { MINT } else { DIM });
-        c.text(548, 149, "Wireframe on Shaded", if self.overlay.* { MINT } else { DIM });
-        c.text(978, 149, "Renderer: CPU", DIM);
-        self.docks(c);
+        c.rect(l.left, l.bar, l.right - l.left, 36, 0x141414);
+        let step = l.mode_step();
+        for i in 0..4 {
+            let x = l.left + step * i;
+            if self.mode.* == mode_at(i) {
+                c.bracket(x + 3, l.bar + 4, step - 6, 28);
+            }
+            let name = if step < 62 {
+                i match {
+                    0 => "Obj",
+                    1 => "Vtx",
+                    2 => "Ed",
+                    _ => "Fc",
+                }
+            } else {
+                mode_name(mode_at(i))
+            }
+            c.centered(x + step / 2, l.bar + 23, name, if step < 40 { 11u16 } else { 13u16 });
+        }
+        if l.compact {
+            c.text(l.right - 148, l.bar + 23, "Outliner", TXT);
+            c.text(l.right - 74, l.bar + 23, "Channels", TXT);
+        } else {
+            c.text(l.right - 193, l.bar + 23, "Wire   4", if self.wire.* { TXT } else { DIM });
+            c.text(l.right - 110, l.bar + 23, "Shaded   5", if self.wire.* { DIM } else { TXT });
+        }
     }
 
     fn footer(*self, c: *Canvas) {
-        c.rect(0, BOTTOM, W, H - BOTTOM, 0x414141);
-        c.rect(9, 711, 1100, 40, 0x2e2e2e);
+        let l = self.layout.*;
+        let y = l.bottom;
+        c.rect(0, y, l.w, l.h - y, 0x191919);
+        c.rect(6, y + 5, l.track() + 14, 38, 0x282828);
+        let step = if l.track() < 540 {
+            20i32
+        } else {
+            if l.track() < 930 { 10i32 } else { 5i32 }
+        }
         for i in 1..121 {
-            let x = 10 + (i - 1) * 9;
-            c.rect(x, 712, 1, if i % 5 == 0 { 16 } else { 7 }, 0x737373);
-            if i % 5 == 0 {
-                c.num(x - 7, 744, i, DIM);
+            let x = 10 + (i - 1) * l.track() / 119;
+            c.rect(x, y + 6, 1, if i % step == 0 { 14 } else { 6 }, 0x777777);
+            if i % step == 0 {
+                c.num(x - 10, y + 36, i, DIM);
             }
         }
         for i in 0usize..self.scene.keys.len() {
             let k = self.scene.keys[i].*;
             if k.id == self.scene.active.unwrap_or(usize.MAX) {
-                c.rect(10 + (k.frame - 1) * 9, 712, 3, 37, 0xe75146);
+                c.rect(10 + (k.frame - 1) * l.track() / 119, y + 7, 2, 34, 0xe75146);
             }
         }
-        let x = 10 + (self.frame.* - 1) * 9;
-        c.rect(x, 711, 10, 40, 0x659ac0);
-        c.num(x, 742, self.frame.*, 0xffffff);
-        c.rect(1116, 717, 55, 26, DARK);
-        c.num(1126, 735, self.frame.*, TXT);
-        c.text(1188, 735, "|<       <       >       >|", TXT);
-        c.rect(12, 758, 112, 22, DARK);
-        c.text(24, 774, "1.00", TXT);
-        c.rect(131, 758, 824, 22, 0x252525);
-        c.rect(136, 762, 814, 14, 0x747474);
-        c.text(973, 774, "120.00", TXT);
-        c.text(1117, 774, "24 fps", DIM);
-        c.rect(1192, 757, 149, 24, 0x565656);
-        c.text(1206, 774, "Set Key     S", TXT);
-        c.rect(0, 788, W, 31, 0x303030);
-        c.text(11, 809, "OBJ", DIM);
-        c.rect(54, 792, 621, 22, 0x212121);
-        c.text(65, 808, self.status.*, TXT);
-        c.text(694, 808, "RMB: marking menu    |    Shift + drag: pull edge    |    Alt + drag: navigate", DIM);
-        c.text(12, 840, tool_name(self.tool.*), TXT);
-        c.text(143, 840, mode_name(self.mode.*), MINT);
-        c
-            .text(
-                238,
-                840,
-                "F8 Object     F9 Vertex     F10 Edge     F11 Face     Ctrl+E Extrude     Ctrl+D Duplicate     Z Undo     Shift+Z Redo",
-                TXT,
-            );
+        let x = 10 + (self.frame.* - 1) * l.track() / 119;
+        c.rect(x - 1, y + 5, 3, 38, 0xffffff);
+        c.num(l.w - 155, y + 29, self.frame.*, TXT);
+        c.text(l.w - 110, y + 29, "<", TXT);
+        c.text(l.w - 84, y + 29, ">", TXT);
+        c.bracket(l.w - 64, y + 10, 56, 28);
+        c.text(l.w - 54, y + 29, "Key S", TXT);
+        if l.h - y >= 80 {
+            c.rect(0, y + 48, l.w, 1, 0x353535);
+            c.text(14, y + 70, tool_name(self.tool.*), TXT);
+            if self.status.* != tool_name(self.tool.*) {
+                c.text(130, y + 70, self.status.*, DIM);
+            }
+            if l.w > 1050 {
+                c.text(l.w - 491, y + 70, "RMB  Marking menu     Shift + drag  Pull edge     Alt + drag  Navigate", DIM);
+            }
+        }
     }
 
     fn draw(*self, c: *Canvas) {
+        let l = self.layout.*;
         self.render(c);
         self.draw_axes(c);
-        if self.studio.* {
-            self.studio_view(c);
-            if self.radial.* {
-                self.marking_menu(c);
-            }
-            return;
-        }
         self.panels(c);
         self.footer(c);
-        if self.radial.* {
-            self.marking_menu(c);
-        }
-        c.text(233, 181, mode_name(self.mode.*), TXT);
-        c.text(637, 693, if self.cam.perspective.* { "persp" } else { "ortho" }, 0xffffff);
-        c.cube(1052, 204, 26, 0xd6dce0);
-        c.text(1036, 219, "F", DARK);
-        c.text(1061, 219, "R", DARK);
-        c.text(1049, 196, "T", DARK);
+        let cx = l.right - 44;
+        c.cube(cx, l.top + 43, 24, 0xd6d6d6);
+        c.text(cx - 15, l.top + 56, "F", DARK);
+        c.text(cx + 7, l.top + 56, "R", DARK);
+        c.text(cx - 4, l.top + 35, "T", DARK);
+        c.text(l.left + 14, l.top + 24, if self.cam.perspective.* { "persp" } else { "ortho" }, TXT);
         for i in 0..3 {
-            let p = self.cam.project(self.cam.eye.*.add(vector(i))).sub(self.cam.center.*).mul(33.0 / self.cam.zoom.*);
-            let x = 267 + p.x.as(i32);
-            let y = 655 + p.y.as(i32);
-            c.line(267, 655, x, y, axis_color(i));
+            let p = self.cam.project(self.cam.eye.*.add(vector(i))).sub(self.cam.center.*).mul(31.0 / self.cam.zoom.*);
+            let x = l.left + 46;
+            let y = l.bottom - 44;
+            c.line(x, y, x + p.x.as(i32), y + p.y.as(i32), axis_color(i));
             c
                 .text(
-                    x - 4,
-                    y - 3,
-                    if i == 0 {
-                        "X"
-                    } else {
-                        if i == 1 { "Y" } else { "Z" }
+                    x + p.x.as(i32) - 4,
+                    y + p.y.as(i32) - 3,
+                    i match {
+                        0 => "X",
+                        1 => "Y",
+                        _ => "Z",
                     },
                     axis_color(i),
                 );
         }
+        if not l.compact or self.drawer.* != 0 {
+            self.docks(c);
+        }
         if self.menu.* > 0 {
-            let x = 27 + (self.menu.* - 1) * 75;
-            c.rect(x, 0, 75, 25, BLUE);
-            c.text(x + 5, 18, menu_title(self.menu.*), TXT);
+            let x = l.menu_x(self.menu.*);
             for j in 0..6 {
-                let k = menu_item(self.menu.*, j);
+                let k = self.result_at(j);
                 break while k < 0;
-                c.rect(x, 25 + j * 27, 152, 27, DARK);
-                c.text(x + 12, 44 + j * 27, action(k), TXT);
+                c.rect(x, 34 + j * 31, 183, 31, 0x212121);
+                c.text(x + 14, 54 + j * 31, action(k), TXT);
             }
         }
+        let hover = l.shelf_at(self.x.*, self.y.*);
+        if hover >= 0 and self.menu.* == 0 and self.drawer.* == 0 and not self.radial.* and self.drag.* == 0 {
+            let x = (self.x.* - 60).max(0).min(l.w - 120);
+            let y = 34 + (hover / l.cols + 1) * l.shelf_h();
+            c.rect(x, y, 120, 28, 0x080808);
+            c.centered(x + 60, y + 19, action(shelf(hover)), 13u16);
+        }
+        if self.radial.* {
+            self.marking_menu(c);
+        }
+    }
+
+    fn classic_press(*self, c: *Canvas, x: i32, y: i32) -> bool {
+        let l = self.layout.*;
+        if self.menu.* > 0 {
+            let start = l.menu_x(self.menu.*);
+            if x >= start and x < start + 183 and y >= 34 {
+                self.run_action(self.result_at((y - 34) / 31));
+                return true;
+            }
+            self.menu.* = 0;
+            return true while y >= 34;
+        }
+        if self.drawer.* != 0 {
+            let start = l.dock_x(self.drawer.*);
+            let w = if self.drawer.* == 1 { 175i32 } else { 260i32 }
+            if x >= start and x < start + w and y >= l.dock_y() and y < l.dock_y() + 574 {
+                self.dock_hit(c, x - start + (if self.drawer.* == 1 { 0 } else { 175 }), y);
+            } else {
+                self.drawer.* = 0;
+                self.dock_scroll.* = 0;
+            }
+            return true;
+        }
+        if y < 34 {
+            if x >= l.search_x() {
+                self.query.clear();
+                self.menu.* = 11;
+            } else if x >= 44 and x < 44 + l.menu_count() * l.menu_step() {
+                self.menu.* = 1 + (x - 44) / l.menu_step();
+            }
+            return true;
+        }
+        if y < l.bar {
+            let i = l.shelf_at(x, y);
+            return true while i < 0;
+            self.run_action(shelf(i));
+            return true;
+        }
+        if y >= l.bottom {
+            if y < l.bottom + 48 {
+                if x <= l.track() + 20 {
+                    self.drag.* = 5;
+                    self.scrub(l.frame_at(x));
+                } else if x >= l.w - 64 {
+                    self.run_action(34);
+                } else if x >= l.w - 120 {
+                    self.scrub(self.frame.* + (if x < l.w - 92 { -1 } else { 1 }));
+                }
+            }
+            return true;
+        }
+        if x < 48 {
+            if y >= l.bar + 6 and y < l.bar + 186 {
+                self.run_action(30 + (y - l.bar - 6) / 45);
+            }
+            if y >= l.bar + 204 and y < l.bar + 356 {
+                self.run_action(22 + (y - l.bar - 204) / 38);
+            }
+            return true;
+        }
+        if x < l.left or x >= l.right {
+            self.dock_hit(c, if x < l.left { x - 48 } else { x - l.right + 175 }, y);
+            return true;
+        }
+        if y < l.top {
+            if x < l.left + 4 * l.mode_step() {
+                self.run_action(26 + (x - l.left) / l.mode_step());
+            } else if l.compact and x >= l.right - 154 {
+                self.drawer.* = if x < l.right - 80 { 1 } else { 2 }
+            } else if not l.compact and x >= l.right - 200 {
+                self.run_action(if x < l.right - 120 { 16 } else { 17 });
+            }
+            return true;
+        }
+        if (x - l.right + 44).abs() < 26 and (y - l.top - 43).abs() < 26 {
+            self
+                .run_action(
+                    if y < l.top + 39 {
+                        25
+                    } else {
+                        if x < l.right - 44 { 23 } else { 24 }
+                    },
+                );
+            return true;
+        }
+        false
     }
 }

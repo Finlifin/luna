@@ -59,7 +59,7 @@ impl Editor {
     }
 
     fn pick(*self, c: *Canvas, x: i32, y: i32) -> bool {
-        let h? = c.hits[idx(x, y)].* else { return false; }
+        let h? = c.hits[c.at(x, y)].* else { return false; }
         return false while h.mesh >= self.scene.items.len();
         self.scene.active.* = h.mesh;
         self.reset_selection();
@@ -92,82 +92,8 @@ impl Editor {
         self.y.* = y;
         self.constraint.* = -1;
         self.drag.* = 0;
-        if self.studio.* {
-            if self.studio_press(c, x, y) {
-                return;
-            }
-        } else {
-            if x < 27 and y < 25 {
-                self.toggle_workspace();
-                return;
-            }
-            if self.menu.* > 0 {
-                let start = 27 + (self.menu.* - 1) * 75;
-                if x >= start and x < start + 152 and y >= 25 {
-                    self.run_action(menu_item(self.menu.*, (y - 25) / 27));
-                    return;
-                }
-                self.menu.* = 0;
-            }
-            if y < 25 and x >= 27 and x < 777 {
-                self.menu.* = 1 + (x - 27) / 75;
-                return;
-            }
-            if y >= 30 and y < 53 and x >= 166 and x < 506 {
-                self.run_action(26 + (x - 166) / 85);
-                return;
-            }
-            if y >= 78 and y < 131 and x >= 10 and x < 1350 {
-                self.run_action((x - 10) / 67);
-                return;
-            }
-            if y >= 131 and y < BOTTOM and ((x >= 43 and x < LEFT) or x >= RIGHT) {
-                let gx = if x < LEFT { x - 43 } else { x - RIGHT + 175 }
-                self.dock_hit(c, gx, y);
-                return;
-            }
-            if x < 43 and y >= 139 and y < 307 {
-                self.run_action(30 + (y - 139) / 42);
-                return;
-            }
-            if x < 43 and y >= 331 and y < 487 {
-                self.run_action(22 + (y - 331) / 39);
-                return;
-            }
-            if y >= 131 and y < TOP and x >= LEFT and x < 725 {
-                let k = when {
-                    x < 285 => 22,
-                    x < 367 => 17,
-                    x < 428 => 15,
-                    x < 538 => 16,
-                    else => 18,
-                }
-                self.run_action(k);
-                return;
-            }
-            if y >= 710 and y < 752 {
-                if x < 1110 {
-                    self.drag.* = 5;
-                    self.scrub(1 + (x - 10) / 9);
-                } else if x > 1175 {
-                    self
-                        .scrub(
-                            when {
-                                x < 1214 => 1,
-                                x < 1255 => self.frame.* - 1,
-                                x < 1298 => self.frame.* + 1,
-                                else => 120,
-                            },
-                        );
-                }
-                return;
-            }
-            if y >= 757 and y < 783 and x >= 1192 {
-                self.run_action(34);
-                return;
-            }
-            return while not inside(x, y);
-        }
+        return while self.classic_press(c, x, y);
+        return while not self.layout.inside(x, y);
         if alt or button == 2u8 {
             self.drag.* = button.as(i32);
             return;
@@ -176,17 +102,6 @@ impl Editor {
             self.radial.* = true;
             self.rx.* = x;
             self.ry.* = y;
-            return;
-        }
-        if x >= 1024 and x <= 1080 and y >= 177 and y < 232 {
-            self
-                .run_action(
-                    if y < 199 {
-                        25
-                    } else {
-                        if x < 1052 { 23 } else { 24 }
-                    },
-                );
             return;
         }
         if not shift and self.grab(x, y) {
@@ -245,7 +160,7 @@ impl Editor {
             return;
         }
         if d == 5 {
-            self.scrub(1 + (x - 10) / 9);
+            self.scrub(self.layout.frame_at(x));
             return;
         }
         let id? = self.scene.active.* else { return; }
@@ -384,8 +299,11 @@ impl Editor {
     }
 
     fn wheel(*self, steps: i32) {
-        if (self.studio.* and self.drawer.* == 1) or (not self.studio.* and self.x.* >= 43 and self.x.* < LEFT) {
-            self.scroll.* = (self.scroll.*.as(i32) - steps * 3).max(0).as(usize).min(self.scene.items.len().max(22usize) - 22usize);
+        if self.drawer.* == 2 {
+            self.dock_scroll.* = (self.dock_scroll.* - steps * 32).max(0).min((self.layout.dock_y() + 574 - self.layout.h.*).max(0));
+        } else if self.drawer.* == 1 or (self.x.* >= 48 and self.x.* < self.layout.left.*) {
+            self.scroll.* =
+                (self.scroll.*.as(i32) - steps * 3).max(0).as(usize).min(self.scene.items.len().max(self.layout.rows()) - self.layout.rows());
         } else {
             self.cam.zoom.* = (self.cam.zoom.* * (1.0 + steps.as(f32) * 0.1)).max(8.0).min(750.0);
         }
@@ -415,7 +333,7 @@ impl Editor {
             origin = m.world(center.mul(1.0 / n.as(f32)));
         }
         let p = self.cam.project(origin);
-        return null while not inside(p.x.as(i32), p.y.as(i32));
+        return null while not self.layout.inside(p.x.as(i32), p.y.as(i32));
         p
     }
 
