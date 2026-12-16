@@ -104,6 +104,11 @@ roots until recursive summaries stabilize. Each open quote has a distinct
 logical input even when a concrete global needs no ABI slot. Public calls use signature
 bounds. Private calls use inferred effects. Unproven external reads and
 unknown callback effects fail explicit bounds. Pointer stores check the selected field and require write access.
+Nullary specification methods distinguish value and pointer receivers,
+including in trait contracts. A value receiver can expose a field's
+storage with `self.field'cell`. A nested specification can use a pointer
+field as the receiver of another view. Slot access does not prove the
+origin of a loaded pointer.
 Nullary inherent spec methods returning MemoryView may project fields
 of a pointer receiver in the same module. They are checked separately
 from runtime code and contribute no LLVM functions. Traits can require

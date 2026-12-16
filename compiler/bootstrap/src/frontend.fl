@@ -604,7 +604,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 let pos = p;
                 let name = identifier(s, p.ref);
                 expect(s, p.ref, "(");
-                expect(s, p.ref, "*");
+                let pointer_receiver = take(s, p.ref, "*");
                 expect(s, p.ref, "self");
                 expect(s, p.ref, ")");
                 expect(s, p.ref, "->");
@@ -617,7 +617,16 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                     }
                     api.views.push(String.from_str(name));
                     let required = take(s, p.ref, ";");
-                    paths.traits.push(TraitView { interface: id, pos: pos, fallback: if required { null } else { paths.specs.len() } });
+                    paths
+                        .traits
+                        .push(
+                            TraitView {
+                                pointer_receiver: pointer_receiver,
+                                interface: id,
+                                pos: pos,
+                                fallback: if required { null } else { paths.specs.len() },
+                            },
+                        );
                     continue while required;
                 }
                 let shorthand = take(s, p.ref, "=");
@@ -640,6 +649,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                     .specs
                     .push(
                         SpecView {
+                            pointer_receiver: pointer_receiver,
                             clause: clause,
                             owner: owner,
                             implementation: implementation,
@@ -928,6 +938,9 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 continue while v.implementation != j;
                 var q = v.pos;
                 if identifier(files[v.owner].input(), q.ref) == name {
+                    if member.pointer_receiver != v.pointer_receiver {
+                        files[v.owner].input().reject(v.pos, "incompatible specification receiver");
+                    }
                     provided = true;
                 }
             }
@@ -3180,6 +3193,7 @@ struct AccessNode {
 derive Clone, Copy for AccessNode;
 
 struct TraitView {
+    pointer_receiver: bool,
     interface: usize,
     pos: usize,
     fallback: ?usize,
@@ -3188,6 +3202,7 @@ struct TraitView {
 derive Clone, Copy for TraitView;
 
 struct SpecView {
+    pointer_receiver: bool,
     clause: ?usize,
     owner: usize,
     implementation: ?usize,
@@ -3210,7 +3225,9 @@ fn view_suffix(s: Input, p: *usize) -> bool {
         }
     }
     if take(s, p, "'") {
-        expect(s, p, "refcell");
+        if not take(s, p, "cell") {
+            expect(s, p, "refcell");
+        }
         return true;
     }
     projected
@@ -3338,7 +3355,7 @@ impl Paths {
 
     fn part(*self, scope: *Namespace, files: Slice<Source>, v: SpecView, index: usize, ty: ValueType, depth: usize) -> usize {
         self.parts[index].* match {
-            .receiver(pos) => self.resolve(scope, files, v.owner, pos, ty, .depth = depth),
+            .receiver(pos) => self.resolve(scope, files, v.owner, pos, ty, .depth = depth, .by_value = not v.pointer_receiver),
             .call(id) => {
                 let fields = self.calls[id].apply(scope, files, v.owner, self.projections.as_slice(), ty, v.clause);
                 var path = 0usize;
@@ -3522,7 +3539,16 @@ impl Paths {
         self.prepend(a.field, rest, .abstract_view = a.abstract_view)
     }
 
-    fn resolve(*self, scope: *Namespace, files: Slice<Source>, owner: usize, start: usize, ty: ValueType, .depth: usize = 0usize) -> usize {
+    fn resolve(
+        *self,
+        scope: *Namespace,
+        files: Slice<Source>,
+        owner: usize,
+        start: usize,
+        ty: ValueType,
+        .depth: usize = 0usize,
+        .by_value: bool = false,
+    ) -> usize {
         let s = files[owner].input();
         if depth >= 128usize {
             s.reject(start, "recursive specification view");
@@ -3532,7 +3558,17 @@ impl Paths {
         let .pointer(ptr) = ty else { s.reject(start, "expected pointer view"); }
         var current = scope.definitions[ptr].args[0usize].*;
         let fields = Vec<usize>.new();
+        var value = by_value;
         while take(s, p.ref, ".") {
+            -- A pointer-valued field supplies its pointee as the
+            -- receiver of a nested view, retaining the field dependency.
+            current match {
+                .pointer(id) => {
+                    current = scope.definitions[id].args[0usize].*;
+                    value = false;
+                },
+                _ => {},
+            }
             let .nominal(id) = current else { s.reject(p, "expected record view"); }
             let pos = p;
             let name = identifier(s, p.ref);
@@ -3557,6 +3593,19 @@ impl Paths {
             let field = decl.index(s, pos, name);
             fields.push(field);
             current = scope.definitions[id].fields[field].*;
+        }
+        if take(s, p.ref, "'") {
+            if take(s, p.ref, "cell") {
+                if not value {
+                    s.reject(start, "pointer slot views are unsupported");
+                }
+            } else {
+                expect(s, p.ref, "refcell");
+                if value {
+                    let .pointer(_) = current else { s.reject(start, "refcell requires a pointer"); }
+                    s.reject(start, "indirect view requires a storage origin");
+                }
+            }
         }
         while not fields.is_empty() {
             let field? = fields.pop() else { break; }

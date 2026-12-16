@@ -257,6 +257,16 @@ fn main() -> i32 {
 }
 """
 
+VALUE_SPEC = """trait Region { spec fn region(self) -> MemoryView; }
+struct Data { n: i32, m: i32 }
+impl Data { spec fn field(*self) -> MemoryView { self.n'refcell } }
+struct Wrapper { inner: *Data }
+impl Region for Wrapper {
+    spec fn region(self) -> MemoryView { self.inner.field() }
+}
+fn main() -> i32 { let d = Data { n: 42, m: 1 } let w = Wrapper { inner: d.ref } w.inner.n.* }
+"""
+
 MULTI_VIEW = """pub fn choose(a: *i32, b: *i32, first: bool) -> &a &b *i32 {
     if first { a } else { b }
 }
@@ -361,6 +371,12 @@ def quote_effect(bound, body="b.* = 17;", helper=""):
 
 
 CASES = {
+    "value_spec_read": (SPEC_VIEW.replace("value_view(*self)", "value_view(self)").replace("self.n'refcell", "self.n'cell"), 42),
+    "value_spec_sibling": (SPEC_VIEW.replace("value_view(*self)", "value_view(self)").replace("self.n'refcell", "self.n'cell").replace("self.n.*", "self.m.*"), None),
+    "value_spec": (VALUE_SPEC, 42),
+    "value_spec_mismatch": (VALUE_SPEC.replace("region(self) -> MemoryView;", "region(*self) -> MemoryView;"), None),
+    "value_spec_unknown": (VALUE_SPEC.replace("self.inner.field()", "self.inner.wrong()"), None),
+    "value_spec_field": (VALUE_SPEC.replace("self.inner.field()", "self.inner'cell"), 42),
     "multi_view": (MULTI_VIEW, 42),
     "multi_view_siblings": (SIBLING_VIEWS, 42),
     "multi_view_bad_field": (SIBLING_VIEWS.replace("else { p.b }", "else { p.c }"), None),
