@@ -784,3 +784,35 @@ pub fn get(r: *Record) -> i32 { r.answer.* }
         }
     }
 }
+
+#[test]
+fn native_char_conversion_checks_scalar_boundaries() {
+    let work = fresh_temp_dir("char_conversion");
+    let exe = work.join("app");
+    let entry = work.join("main.fl");
+    fs::write(
+        &entry,
+        r#"
+fn valid(code: u32) -> bool {
+    let ch? = char.from_u32(code) else { return false; }
+    ch.as_u32() == code
+}
+pub fn main() -> i32 {
+    if not valid(0) or not valid(55295) or valid(55296) or valid(57343) { return 1; }
+    if not valid(57344) or not valid(1114111) or valid(1114112) { return 2; }
+    if valid(4294967295u32) { return 3; }
+    0
+}
+"#,
+    )
+    .unwrap();
+    build_path_fcu(
+        &entry,
+        &sysroot_dir(),
+        &work.join("cache"),
+        &exe,
+        FcuBuildOptions::default(),
+    )
+    .expect("build checked char conversion");
+    assert_eq!(Command::new(&exe).status().unwrap().code(), Some(0));
+}

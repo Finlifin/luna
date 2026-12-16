@@ -7112,14 +7112,15 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     arg_unsigned.push(is_unsigned_term(self.fcu, ctx.unit.tys[inp.index()].core));
                 }
                 let op_id = binding.map_or(0, |b| b.operation_id);
-                let ret_unsigned = match self
+                let payload_ty = match self
                     .fcu
                     .pool
                     .view(unwrap_value_term(self.fcu, inst_ty_term))
                 {
-                    TermData::Optional(inner) => is_unsigned_term(self.fcu, inner),
-                    _ => is_unsigned_term(self.fcu, inst_ty_term),
+                    TermData::Optional(inner) => inner,
+                    _ => inst_ty_term,
                 };
+                let ret_unsigned = is_unsigned_term(self.fcu, payload_ty);
                 // Issue 0067: guard integer `simd_div` / `simd_rem` against any zero-divisor lane
                 // (and signed `INT_MIN / -1` or `INT_MIN % -1` lane) by branching to `llvm.trap`
                 // BEFORE emitting LLVM `sdiv`/`udiv`/`srem`/`urem`, keeping `ctx.current_bb` exact.
@@ -7161,7 +7162,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     self.sink.position_at_end(ok_bb);
                     ctx.current_bb = ok_bb;
                 }
-                Ok(self.sink.build_intrinsic_named(
+                let result = self.sink.build_intrinsic_named(
                     family,
                     variant,
                     op_id,
@@ -7171,7 +7172,32 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     inst_ty,
                     ret_unsigned,
                     "intr",
-                ))
+                );
+                // A char and a u32 have identical physical storage. Refine the
+                // range test before losing the semantic destination type.
+                if op_short_name == "try_integer_convert"
+                    && matches!(
+                        self.fcu.pool.view(unwrap_value_term(self.fcu, payload_ty)),
+                        TermData::Primitive(Primitive::Char)
+                    )
+                {
+                    let fits = self.sink.build_extract_value(result, 0, "fits");
+                    let code = self.sink.build_extract_value(result, 1, "code");
+                    let i32_ty = self.sink.define_type(LlvmTypeDesc::Int(32));
+                    let max = self.sink.const_int(i32_ty, char::MAX as u64, false);
+                    let start = self.sink.const_int(i32_ty, 0xd800, false);
+                    let end = self.sink.const_int(i32_ty, 0xdfff, false);
+                    let in_range = self
+                        .sink
+                        .build_icmp(LlvmCmpPred::Ule, code, max, "in_range");
+                    let low = self.sink.build_icmp(LlvmCmpPred::Ult, code, start, "low");
+                    let high = self.sink.build_icmp(LlvmCmpPred::Ugt, code, end, "high");
+                    let outside = self.sink.build_or(low, high, "not_surrogate");
+                    let scalar = self.sink.build_and(in_range, outside, "scalar");
+                    let valid = self.sink.build_and(fits, scalar, "valid");
+                    return Ok(self.sink.build_insert_value(result, valid, 0, "try_char"));
+                }
+                Ok(result)
             }
             IirInstView::DynCast {
                 value,
