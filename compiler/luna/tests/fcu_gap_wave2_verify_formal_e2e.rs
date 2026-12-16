@@ -1318,8 +1318,8 @@ impl Change for Editor {
     fn change(*self, w: *Wrap) { replace(w); }
     fn count(*self, n: *i32) { set_count(n); }
 }
-fn dispatch_count(c: dyn Change, w: *Wrap) { c.count(w.count); }
-fn dispatch(c: dyn Change, w: *Wrap) { c.change(w); }
+fn dispatch_count(c: *dyn Change, w: *Wrap) { c.count(w.count); }
+fn dispatch(c: *dyn Change, w: *Wrap) { c.change(w); }
 
 fn main() -> i32 {
     var w = Wrap { inner: Inner { value: Value.num(2i32) }, count: 0i32 };
@@ -1335,7 +1335,10 @@ fn main() -> i32 {
         ("whole", "replace(w.ref);"),
         ("parent", "replace_inner(w.inner.ref);"),
         ("indirect", "indirect(replace, w.ref);"),
-        ("dyn", "let e = Editor {}; dispatch(e.dyn(Change), w.ref);"),
+        (
+            "dyn",
+            "let e = Editor {}; dispatch(e.ref.dyn(Change), w.ref);",
+        ),
         ("local", "w.inner = Inner { value: Value.num(5i32) };"),
         (
             "pointer",
@@ -1352,7 +1355,7 @@ fn main() -> i32 {
         ("indirect_field", "indirect_count(set_count, w.count.ref);"),
         (
             "dyn_field",
-            "let e = Editor {}; dispatch_count(e.dyn(Change), w.ref);",
+            "let e = Editor {}; dispatch_count(e.ref.dyn(Change), w.ref);",
         ),
         ("local_field", "w.count = 3i32;"),
     ] {
