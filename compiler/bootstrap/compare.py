@@ -1181,6 +1181,16 @@ fn main() -> i32 { let k = Key {} k.get() }
     "alias_order": (
         "typealias First<A: Type, B: Type> = A; "
         "fn read(x: First<.B = bool, .A = i32>) -> i32 = x; fn main() -> i32 = read(42);", 42),
+    "empty_angles_default": (
+        "struct Key where .N: usize = 4 { n: i32 } "
+        "fn read(k: Key<>) -> i32 = k.n; fn main() -> i32 = read(Key<.N = 4> { n: 42 });", 42),
+    "empty_angles_construct": (
+        "struct Key where .T: Type = i32 { n: T } "
+        "fn main() -> i32 { let k = Key<> { n: 42 }; k.n }", 42),
+    "empty_angles_required": (
+        "struct Key where T { n: T } fn read(k: Key<>) -> i32 = 42; fn main() -> i32 = 42;", None),
+    "empty_angles_alias": (
+        "typealias Id<T: Type> = T; fn read(x: Id<>) -> i32 = 42; fn main() -> i32 = 42;", None),
     "alias_arity": ("typealias Id<T: Type> = T; fn f(x: Id<bool, i32>) -> bool = x; fn main() -> i32 = 0;", None),
     "static_override": (
         "fn add(a: i32, comptime .b: i32 = 2) -> i32 = a + b; "

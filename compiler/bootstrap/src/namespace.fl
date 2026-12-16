@@ -485,7 +485,7 @@ impl TypeUse {
             if group == 1usize {
                 prefix = .invocation(labels.len());
             }
-            while not (group == 1usize and take(s, p.ref, close)) {
+            while not take(s, p.ref, close) {
                 var label: ?usize = null;
                 var peek = p;
                 if take(s, peek.ref, ".") {

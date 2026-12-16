@@ -678,7 +678,13 @@ pub fn main() -> i32 { Type.size_of(BAD).as(i32) }
 
 #[test]
 fn nominal_application_checks_direct_signature_and_constructor_slots() {
+    assert_check_rejects(
+        "missing_trailing",
+        "struct Pair where A, B { a: A, b: B } fn ignore(x: Pair<i32>) {}",
+        &["E2267"],
+    );
     for (name, args, code) in [
+        ("empty", "", "E2267"),
         ("many", "i32, bool", "E2267"),
         ("duplicate", "i32, .T = bool", "E2266"),
         ("unknown", ".Other = i32", "E2266"),

@@ -4577,7 +4577,6 @@ fn bind_type_inputs(
         DeclKind::Function => "comptime function",
         _ => "nominal",
     };
-    let allow_trailing = kind == "nominal";
     // Bind in source order. A named input reserves its formal
     // slot before the next positional input is considered.
     let mut slots: SmallVec<[Option<TermId>; 8]> = smallvec::smallvec![None; tparams.len()];
@@ -4634,10 +4633,8 @@ fn bind_type_inputs(
                 0,
                 &full_args,
             ));
-        } else if !allow_trailing || slots[idx + 1..].iter().any(Option::is_some) {
-            return Err(reject(app_span, 2267, "missing required argument".into()));
         } else {
-            break;
+            return Err(reject(app_span, 2267, "missing required argument".into()));
         }
     }
     Ok(full_args)
@@ -4925,7 +4922,9 @@ pub(crate) fn resolve_decl_as_type_with_raw_args(
             if !sig_in_progress {
                 if let Ok(sig_data) = pt.ensure_decl_sig(decl, exec).copied() {
                     let tparams = fcu_tyres::decode_param_decls(pool, sig_data.type_params);
-                    if !raw_args.is_empty() {
+                    // An explicit application (including <>) must bind every
+                    // required input. A bare head can still await inference.
+                    if has_explicit_app {
                         full_args = bind_type_inputs(
                             pt,
                             &tparams,
