@@ -60,6 +60,7 @@ fn visible(files: Slice<Source>, access: Access, owner: usize, caller: usize) ->
 -- Type expressions are stored in postfix order. Every application consumes
 -- exactly its own arguments, independent of the nesting of other heads.
 struct TypeNode {
+    labels: Vec<?usize>,
     pos: usize,
     path: String,
     arity: usize,
@@ -144,7 +145,7 @@ enum TypeHead {
     optional,
     primitive(ValueType),
     parameter(usize),
-    declaration(usize),
+    declaration(usize, Vec<?usize>),
 }
 
 impl TypeNode {
@@ -166,7 +167,7 @@ impl TypeNode {
             id? => {
                 let params = scope.templates[id].params;
                 for j in 0usize..params.len() {
-                    if params[j].as_str() == path {
+                    if params[j].name.as_str() == path {
                         if count != 0usize {
                             files[owner].input().reject(self.pos.*, "type parameter is not a constructor");
                         }
@@ -185,10 +186,8 @@ impl TypeNode {
             return .primitive(.text) while path == "str";
         }
         let head = scope.head(files, owner, path, self.pos.*);
-        if scope.templates[head].params.len() != count {
-            files[owner].input().reject(self.pos.*, "wrong number of type arguments");
-        }
-        .declaration(head)
+        let order = scope.templates[head].order(files[owner].input(), self.pos.*, self.labels.as_slice());
+        .declaration(head, order)
     }
 }
 
@@ -247,11 +246,11 @@ impl TypeUse {
                 arity += 1usize;
             }
             if take(s, p.ref, "void") {
-                self.nodes.push(TypeNode { pos: p, path: String.new(), arity: 0usize, prefix: .unit });
+                self.nodes.push(TypeNode { labels: Vec<?usize>.new(), pos: p, path: String.new(), arity: 0usize, prefix: .unit });
             } else {
                 p = self.expression(s, p, depth + 1usize);
             }
-            self.nodes.push(TypeNode { pos: offset, path: String.new(), arity: arity, prefix: .fallible });
+            self.nodes.push(TypeNode { labels: Vec<?usize>.new(), pos: offset, path: String.new(), arity: arity, prefix: .fallible });
             return p;
         }
         let address = take(s, p.ref, "*");
@@ -259,7 +258,15 @@ impl TypeUse {
             p = self.expression(s, p, depth + 1usize);
             self
                 .nodes
-                .push(TypeNode { pos: offset, path: String.new(), arity: 1usize, prefix: if address { Prefix.pointer } else { Prefix.optional } });
+                .push(
+                    TypeNode {
+                        labels: Vec<?usize>.new(),
+                        pos: offset,
+                        path: String.new(),
+                        arity: 1usize,
+                        prefix: if address { Prefix.pointer } else { Prefix.optional },
+                    },
+                );
             return p;
         }
         let negative = take(s, p.ref, "-");
@@ -275,6 +282,7 @@ impl TypeUse {
                 .nodes
                 .push(
                     TypeNode {
+                        labels: Vec<?usize>.new(),
                         pos: end - token.len(),
                         path: String.from_str(token),
                         arity: 0usize,
@@ -290,31 +298,38 @@ impl TypeUse {
             path.push_str(".");
             path.push_str(identifier(s, p.ref));
         }
-        var arity = 0usize;
+        let labels = Vec<?usize>.new();
         if take(s, p.ref, "<") {
             while true {
+                var label: ?usize = null;
+                if take(s, p.ref, ".") {
+                    label = p;
+                    let _ = identifier(s, p.ref);
+                    expect(s, p.ref, "=");
+                }
+                labels.push(label);
                 p = self.expression(s, p, depth + 1usize);
-                arity += 1usize;
                 break while take(s, p.ref, ">");
                 expect(s, p.ref, ",");
             }
         }
-        self.nodes.push(TypeNode { pos: pos, path: path, arity: arity, prefix: .plain });
+        let arity = labels.len();
+        self.nodes.push(TypeNode { pos: pos, path: path, arity: arity, labels: labels, prefix: .plain });
         p
     }
 
     fn receiver(pos: usize, address: bool) -> Self {
         let nodes = Vec<TypeNode>.new();
-        nodes.push(TypeNode { pos: pos, arity: 0usize, prefix: .plain, path: String.from_str("Self") });
+        nodes.push(TypeNode { labels: Vec<?usize>.new(), pos: pos, arity: 0usize, prefix: .plain, path: String.from_str("Self") });
         if address {
-            nodes.push(TypeNode { pos: pos, arity: 1usize, prefix: .pointer, path: String.new() });
+            nodes.push(TypeNode { labels: Vec<?usize>.new(), pos: pos, arity: 1usize, prefix: .pointer, path: String.new() });
         }
         TypeUse { nodes: nodes }
     }
 
     fn resolve(*self, scope: *Namespace, files: Slice<Source>, owner: usize, .subject: ?usize = null) -> ValueType {
         let empty = Vec<Argument>.new();
-        self.evaluate(scope, files, owner, null, empty.as_slice(), 0usize, subject)
+        self.evaluate(scope, files, owner, null, empty.as_slice(), 0usize, subject).as_type(files[owner].input(), self.nodes[0usize].pos.*)
     }
 
     fn evaluate(
@@ -326,7 +341,7 @@ impl TypeUse {
         args: Slice<Argument>,
         depth: usize,
         subject: ?usize,
-    ) -> ValueType {
+    ) -> Argument {
         let stack = Vec<Argument>.new();
         let s = files[owner].input();
         for i in 0usize..self.nodes.len() {
@@ -367,29 +382,37 @@ impl TypeUse {
                 .pointer => Argument.type_value(.pointer(scope.wrapper(Origin.pointer, stack[base].*.as_type(s, node.pos.*)))),
                 .primitive(value) => Argument.type_value(value),
                 .literal(value) => value,
-                .parameter(j) => args[j].*,
-                .declaration(head) => {
+                .parameter(j) => {
+                    if j >= args.len() {
+                        s.reject(node.pos.*, "default refers to unavailable parameter");
+                    }
+                    args[j].*
+                },
+                .declaration(head, order) => {
                     let items = stack.as_slice();
                     let actual? = items.slice(base, stack.len()) else { std.process.abort(); }
-                    for k in 0usize..actual.len() {
-                        actual[k].*.check(s, node.pos.*, scope.templates[head].domains[k].*);
-                    }
-                    Argument.type_value(.nominal(scope.instantiate(files, head, actual, depth)))
+                    let id = scope.apply(files, head, s, node.pos.*, order.as_slice(), actual, depth);
+                    Argument.type_value(.nominal(id))
                 },
             }
             stack.truncate(base);
             stack.push(ty);
         }
-        stack[0usize].*.as_type(s, self.nodes[0usize].pos.*)
+        stack[0usize].*
     }
+}
+
+struct Parameter {
+    name: String,
+    domain: Domain,
+    fallback: ?TypeUse,
 }
 
 pub struct Template {
     arities: Vec<usize>,
     record: bool,
     pos: usize,
-    params: Vec<String>,
-    domains: Vec<Domain>,
+    params: Vec<Parameter>,
     pending: Vec<TypeUse>,
     owner: usize,
     name: String,
@@ -419,6 +442,51 @@ pub struct Definition {
 }
 
 impl Template {
+    -- Result indices refer to the explicit values in source order.
+    -- Unfilled slots are supplied by the declaration after evaluation.
+    fn order(*self, s: Input, pos: usize, labels: Slice<?usize>) -> Vec<?usize> {
+        let slots = Vec<?usize>.new();
+        for j in 0usize..self.params.len() {
+            slots.push(null);
+        }
+        var next_slot = 0usize;
+        for i in 0usize..labels.len() {
+            var slot = 0usize;
+            labels[i].* match {
+                at? => {
+                    var cursor = at;
+                    let name = identifier(s, cursor.ref);
+                    while slot < slots.len() and self.params[slot].name.as_str() != name {
+                        slot += 1usize;
+                    }
+                    if slot == slots.len() {
+                        s.reject(at, "unknown named argument");
+                    }
+                    if slots[slot].*.is_some() {
+                        s.reject(at, "duplicate argument");
+                    }
+                },
+                null => {
+                    while next_slot < slots.len() and slots[next_slot].*.is_some() {
+                        next_slot += 1usize;
+                    }
+                    if next_slot == slots.len() {
+                        s.reject(pos, "too many arguments");
+                    }
+                    slot = next_slot;
+                    next_slot += 1usize;
+                },
+            }
+            slots[slot].* = i;
+        }
+        for j in 0usize..slots.len() {
+            if slots[j].*.is_none() {
+                let _? = self.params[j].fallback else { s.reject(pos, "missing argument"); }
+            }
+        }
+        slots
+    }
+
     pub fn width(*self) -> u32 {
         return 8u32 while self.members.len() <= 256usize;
         return 16u32 while self.members.len() <= 65536usize;
@@ -494,25 +562,30 @@ impl Namespace {
         let start = p.*;
         let name = identifier(s, p);
         self.insert(owner, name, Target.nominal(self.templates.len()), access, start);
-        let params = Vec<String>.new();
-        let domains = Vec<Domain>.new();
+        let params = Vec<Parameter>.new();
         if take(s, p, "where") {
             while true {
+                let optional = take(s, p, ".");
                 let param = identifier(s, p);
                 for j in 0usize..params.len() {
-                    if params[j].as_str() == param {
+                    if params[j].name.as_str() == param {
                         s.reject(p.*, "duplicate type parameter");
                     }
                 }
-                params.push(String.from_str(param));
-                if not take(s, p, ":") or take(s, p, "Type") {
-                    domains.push(.type_value);
+                let domain = if not take(s, p, ":") or take(s, p, "Type") {
+                    Domain.type_value
                 } else if take(s, p, "bool") {
-                    domains.push(.boolean);
+                    Domain.boolean
                 } else {
-                    let domain? = IntegerKind.parse(identifier(s, p)) else { s.reject(p.*, "unsupported parameter domain"); }
-                    domains.push(.integer(domain));
+                    let kind? = IntegerKind.parse(identifier(s, p)) else { s.reject(p.*, "unsupported parameter domain"); }
+                    Domain.integer(kind)
                 }
+                var fallback: ?TypeUse = null;
+                if optional {
+                    expect(s, p, "=");
+                    fallback = TypeUse.parse(s, p);
+                }
+                params.push(Parameter { name: String.from_str(param), domain: domain, fallback: fallback });
                 break while not take(s, p, ",");
             }
         }
@@ -556,7 +629,6 @@ impl Namespace {
                     record: record,
                     pending: types,
                     params: params,
-                    domains: domains,
                     owner: owner,
                     name: String.from_str(name),
                     members: members,
@@ -569,6 +641,20 @@ impl Namespace {
         let empty = Vec<Argument>.new();
         for i in 0usize..self.templates.len() {
             let owner = self.templates[i].owner.*;
+            for j in 0usize..self.templates[i].params.len() {
+                let fallback? = self.templates[i].params[j].fallback else { continue; }
+                for k in 0usize..fallback.nodes.len() {
+                    let node = fallback.nodes[k];
+                    node.bind(self, files, owner, i) match {
+                        .parameter(index) => {
+                            if index >= j {
+                                files[owner].input().reject(node.pos.*, "default refers to unavailable parameter");
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
             for j in 0usize..self.templates[i].pending.len() {
                 let nodes = self.templates[i].pending[j].nodes;
                 for k in 0usize..nodes.len() {
@@ -579,6 +665,28 @@ impl Namespace {
                 let id = self.instantiate(files, i, empty.as_slice(), 0usize);
             }
         }
+    }
+
+    fn apply(*self, files: Slice<Source>, head: usize, s: Input, pos: usize, order: Slice<?usize>, actual: Slice<Argument>, depth: usize) -> usize {
+        if depth > 128usize {
+            s.reject(pos, "recursive nominal application");
+        }
+        let owner = self.templates[head].owner.*;
+        let values = Vec<Argument>.new();
+        for j in 0usize..order.len() {
+            let param = self.templates[head].params[j];
+            let domain = param.domain.*;
+            let value = order[j].* match {
+                i? => actual[i].*,
+                null => {
+                    let fallback? = param.fallback else { s.reject(pos, "missing argument"); }
+                    fallback.evaluate(self, files, owner, head, values.as_slice(), depth + 1usize, null)
+                },
+            }
+            value.check(s, pos, domain);
+            values.push(value);
+        }
+        self.instantiate(files, head, values.as_slice(), depth)
     }
 
     fn instantiate(*self, files: Slice<Source>, head: usize, args: Slice<Argument>, depth: usize) -> usize {
@@ -608,7 +716,8 @@ impl Namespace {
             let arity = self.templates[head].arities[i].*;
             let parts = Vec<ValueType>.new();
             for j in first..first + arity {
-                let field = self.templates[head].pending[j].evaluate(self, files, owner, head, args, depth + 1usize, null);
+                let field =
+                    self.templates[head].pending[j].evaluate(self, files, owner, head, args, depth + 1usize, null).as_type(files[owner].input(), pos);
                 if field == ValueType.unit {
                     files[owner].input().reject(pos, "void field is not supported");
                 }
@@ -724,7 +833,10 @@ impl Namespace {
     fn nominal(*self, files: Slice<Source>, owner: usize, path: str, pos: usize) -> usize {
         let id = self.head(files, owner, path, pos);
         let empty = Vec<Argument>.new();
-        self.instantiate(files, id, empty.as_slice(), 0usize)
+        let labels = Vec<?usize>.new();
+        let s = files[owner].input();
+        let order = self.templates[id].order(s, pos, labels.as_slice());
+        self.apply(files, id, s, pos, order.as_slice(), empty.as_slice(), 0usize)
     }
 
     fn declaration(*self, id: usize) -> &self *Template {

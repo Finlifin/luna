@@ -68,7 +68,35 @@ def indexed(domain, formal, actual):
     )
 
 
+def named_pair(actual):
+    return (
+        "struct Pair where A, B { a: A, b: B } "
+        "fn read(x: Pair<bool, i32>) -> i32 = x.b; "
+        f"fn main() -> i32 = read(Pair<{actual}> {{ a: true, b: 42 }});"
+    )
+
+
 CASES = {
+    "named_reverse": (named_pair(".B = i32, .A = bool"), 42),
+    "named_first": (named_pair(".A = bool, i32"), 42),
+    "named_last": (named_pair(".B = i32, bool"), 42),
+    "named_missing": (named_pair(".A = bool"), None),
+    "named_duplicate": (named_pair("bool, .A = i32"), None),
+    "named_unknown": (named_pair(".C = bool, i32"), None),
+    "named_nested": (
+        "struct Key where T, .N: usize = 4 { n: T } "
+        "struct Boxed where A, .B: Type = Key<A> { key: B } "
+        "fn read(x: Boxed<i32>) -> i32 = x.key.n; "
+        "fn main() -> i32 = read(Boxed<i32> { key: Key<.N = 4, .T = i32> { n: 42 } });", 42),
+    "named_override": (
+        "struct Key where T, .N: usize = 4 { n: T } "
+        "fn read(x: Key<i32>) -> i32 = x.n; "
+        "fn main() -> i32 = read(Key<i32, .N = 5> { n: 42 });", None),
+    "named_scope": ({
+        "defs.fl": "pub struct Item { n: i32 } pub struct Pair where T, .U: Type = Item { a: T, b: U }",
+        "main.fl": "struct Item { n: bool } fn read(x: defs.Pair<bool>) -> i32 = x.b.n; "
+                   "fn main() -> i32 = read(defs.Pair<bool, .U = defs.Item> { a: true, b: defs.Item { n: 42 } });",
+    }, 42),
     "index_radix": (indexed("usize", "4", "0x04"), 42),
     "index_boolean": (indexed("bool", "false", "false"), 42),
     "index_high_bit": (indexed("u32", "2147483648", "0x80000000"), 42),

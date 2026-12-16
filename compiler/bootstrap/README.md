@@ -78,10 +78,11 @@ Ordinary structures support named initializers evaluated in declaration
 order, nested by-value layouts, field projections and partial moves.
 Layout dependencies are resolved after imports. Defaults, field assignment,
 and custom layouts remain open. Generic structures and enums accept
-positional types, booleans and integer literals in declared domains through
-64 bits. Nested applications substitute these values into field types.
+positional and named types, booleans and integer literals in declared
+domains through 64 bits. Defaults resolve in the declaration module and
+can reference earlier parameters. Nested applications substitute these values into field types.
 The normal-form identity and FL3 symbols include the values even when the
-physical layout is unchanged. Named and inferred arguments, dependent
+physical layout is unchanged. Inferred arguments, dependent
 domains and general comptime expressions remain open.
 
 Optional values retain each layer of presence and absence in their types,
