@@ -40,12 +40,14 @@ int main(void) {
   assert(sw_poll(w, &e) == 0);
   sw_close(w);
 
-  // Opt in for environments with a Vulkan-capable Wayland compositor.
-  if (getenv("SILVER_VULKAN_TEST")) {
+  // Opt in on a hardware-capable Wayland compositor.
+  if (getenv("SILVER_VULKAN_TEST") || getenv("SILVER_WEBGPU_TEST")) {
     w = sw_open("Silver GPU test", 320, 180);
     assert(w);
-    Gpu *gpu = sw_gpu_open(w);
-    assert(gpu);
+    bool web = getenv("SILVER_WEBGPU_TEST") != NULL;
+    Gpu *gpu = web ? sw_webgpu_open(w) : sw_gpu_open(w);
+    assert(gpu && sw_gpu_active(w) == !web);
+    assert((web ? sw_gpu_open(w) : sw_webgpu_open(w)) == NULL);
     uint32_t data[36] = {0}, texel = 0xffffffff;
     float quad[24] = {8, 8, 100, 60, 0, 0, 0, 0, 0.3f, 0.6f, 0.9f, 1,
                       0, 0, 0,   0,  0, 0, 0, 0, 0,    0,    320,  180};

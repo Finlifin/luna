@@ -505,7 +505,9 @@ impl SilverApp {
     }
 
     pub fn backend_kind(*self) -> BackendKind {
-        if self.raster.gpu.* { BackendKind.vulkan_native } else { self.backend.backend_kind() }
+        if self.raster.webgpu.* { BackendKind.wgpu_native }
+        else if self.raster.gpu.* { BackendKind.vulkan_native }
+        else { self.backend.backend_kind() }
     }
 
     pub fn window_id(*self) -> WindowId {

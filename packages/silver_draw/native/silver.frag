@@ -15,7 +15,12 @@ vec2 transformPoint(vec4 m, vec2 p) {
 layout(std430,binding=0) readonly buffer Items { Item items[]; };
 layout(std430,binding=1) readonly buffer Mask { uint masks[]; };
 layout(std430,binding=2) readonly buffer Color { uint colors[]; };
-layout(push_constant) uniform Push { vec2 surface; uint maskWidth; uint colorWidth;
+#ifdef SILVER_WEBGPU
+layout(std140,binding=4)
+#else
+layout(push_constant)
+#endif
+uniform Push { vec2 surface; uint maskWidth; uint colorWidth;
 #ifdef SILVER_VIDEO
  vec4 video;
 #endif

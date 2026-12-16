@@ -9,7 +9,15 @@
 3. 有重绘需求且 frame_ready 返回 true 时，按 physical_size 绘制。present_bytes 接收连续 RGBA8，present_xrgb 接收 XRGB8888。窗口不缩放输入。尺寸不匹配、帧回调未到或缓冲区忙时返回 false，保留脏标记。
 4. 空闲时调用 wait_event。合成器通知、键盘重复和缓冲区释放均能唤醒。平台层仅在 wl_buffer.release 后重用缓冲区。
 
-当前仅实现 Linux Wayland 共享内存呈现。触控映射第一个触点，输入法提供 text-input-v3 事件。剪贴板复制限 4096 字节，接收最多 65535 字节。尚未支持拖放、完整的输入法上下文同步或客户端标题栏。验证入口见 tmp/demos/calculator。
+当前原生窗口支持 Linux Wayland，呈现路径包括原生 Vulkan、可选 WebGPU 和共享内存。触控映射第一个触点，输入法提供 text-input-v3 事件。剪贴板复制限 4096 字节，接收最多 65535 字节。尚未支持拖放、完整的输入法上下文同步或客户端标题栏。验证入口见 tmp/demos/calculator。
+
+### WebGPU
+
+使用 `SILVER_WEBGPU=1 packages/silver_window/native/build.sh` 构建原生模块。需要 Vulkan 开发文件和 glslc。将生成的 libsilver_window.so、libsilver_webgpu.so 和 libwgpu_native-release.so 放在应用程序旁。Vulkan 和共享内存路径可单独部署 libsilver_window.so。更改窗口 ABI 后重新构建并同步运行库。
+
+默认在 Linux x86_64 上用 pip 下载 SHA-256 锁定的 wgpu 0.33.0 wheel，仅取 webgpu.h、wgpu.h 和 wgpu-native 动态库供编译部署。运行时无 Python 依赖。离线构建可把 SILVER_WGPU_DIR 指向含这三个文件的绝对路径。设置 SILVER_WINDOW_TEST=1 和 SILVER_WEBGPU_TEST=1 可在 Wayland 上检查提交、回调、呈现和中断。
+
+Silver 复用自己的实例、字形图集、图层和 GLSL 片元着色器。WebGPU 通过标准着色器模块加载片元 SPIR-V，用 uniform 代替 Vulkan push constant。WGSL 顶点着色器处理裁剪空间 Y 坐标和实例变换。只接受集显或独显。DMA 导入仍限原生 Vulkan。
 
 ### 外部视频帧
 

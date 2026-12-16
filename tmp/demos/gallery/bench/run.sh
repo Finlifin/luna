@@ -4,6 +4,10 @@ set -euo pipefail
 cd "$(dirname "$0")"
 gallery=$PWD/../target/luna/gallery
 test -x "$gallery"
+test -f "$(dirname "$gallery")/libsilver_webgpu.so" || {
+    echo "Build Gallery with --wgpu first" >&2
+    exit 1
+}
 work=$(mktemp -d /tmp/silver-gallery-XXXXXXXX)
 echo "Traces in $work"
 cc -O2 pointer.c -lwayland-client -o "$work/pointer"
@@ -31,6 +35,15 @@ for backend in vulkan wgpu; do
     SILVER_TRACE=1 timeout 65 "$gallery" --"$backend" --profile >"$backend.log" 2>&1 &
     pid=$!
     sleep 1
+    if ! kill -0 "$pid" 2>/dev/null; then
+        cat "$backend.log" >&2
+        exit 1
+    fi
+    if [[ ${GALLERY_COMPARE:-0} == 1 ]]; then
+        grim "$backend.png"
+        # Ignore only the device label at bottom left.
+        magick "$backend.png" -fill black -draw 'rectangle 18,730 211,770' "$backend-check.png"
+    fi
     {
         for ((i=1;i<=44;i++)); do click 598 230; done
         for ((i=1;i<=44;i++)); do click 96 $((176+i%2*43)); done
@@ -45,3 +58,6 @@ for backend in vulkan wgpu; do
     wait "$pid"
     python3 report.py "$backend.log"
 done
+if [[ ${GALLERY_COMPARE:-0} == 1 ]]; then
+    magick compare -metric AE vulkan-check.png wgpu-check.png difference.png
+fi

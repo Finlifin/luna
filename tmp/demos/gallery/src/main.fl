@@ -14,7 +14,8 @@ pub fn main() -> i32 {
     var trace = false;
     for i in 1usize..args.len() {
         let arg = args[i].as_str();
-        if arg == "--wgpu" { backend = BackendKind.wgpu_fallback; }
+        if arg == "--wgpu" { backend = BackendKind.wgpu_native; }
+        else if arg == "--cpu" { backend = BackendKind.wgpu_fallback; }
         else if arg == "--vulkan" { backend = BackendKind.vulkan_native; }
         else if arg == "--profile" { trace = true; }
         else { return 2i32; }
@@ -23,7 +24,9 @@ pub fn main() -> i32 {
     let cfg = window_config { title: "Silver Gallery", width: 1200u32, height: 800u32, target_hz: 240u32 }
     let app = SilverApp.new_wgpu_fallback(cfg, Theme.silver_light())! { _ => return 4i32, }
     let name = backend match {
-        kind? => if kind == BackendKind.vulkan_native { "Vulkan" } else { "WGPU / CPU" },
+        .vulkan_native? => "Vulkan",
+        .wgpu_native? => "WebGPU",
+        .wgpu_fallback? => "CPU",
         null => "Auto",
     }
     var ui = DesktopSession<Mounted>.new(win, app, Mounted.new(Gallery.new(name)));

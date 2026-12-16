@@ -1,16 +1,5 @@
-{-
-    Vulkan-first -> WGPU-fallback Dual Render Backend (`DualRenderBackend`).
-
-    Strategy:
-    1. Always attempt native Vulkan 1.3+ first (`vk_kit.VkLoader.open_default()`,
-       instance API version check >= 1.3, RAII `VkInstanceGuard`, Dynamic Rendering
-       & Synchronization2 barrier synthesis).
-    2. Only fall back to WGPU (`wgpu_kit.RenderGraph` + `CommandEncoder` +
-       `silver_raster.RasterCanvas`) when Vulkan is unavailable on the host
-       (e.g. macOS/iOS, non-Vulkan Windows, WASM, or CI without Vulkan ICD).
-    3. Preserve clean architectural seams (`WaylandAccelCaps`) for future
-       custom Wayland compositor acceleration protocols.
--}
+-- Live desktop queues share the arena path. wgpu_fallback retains the
+-- CPU reference implementation for offscreen rendering and explicit tests.
 use primitives.{DrawCmd, PresentationState, PrimitiveStream, SpringTrack}
 use std.sync.{AtomicOrdering, AtomicU64}
 use sdf_pipeline.SdfInstanceBatch;
@@ -34,6 +23,7 @@ derive Clone, Copy, Eq, Debug for RenderErr;
 
 pub enum BackendKind {
     vulkan_native,
+    wgpu_native,
     wgpu_fallback,
 }
 
@@ -378,6 +368,7 @@ impl DualRenderBackend {
         compositor: *Compositor,
         commit: u64,
         draw: %c fn(usize) -> bool,
+        .webgpu: bool = false,
     ) -> !RenderErr FrameSubmission
     where
         c: Type.vars.Closure,
@@ -416,10 +407,10 @@ impl DualRenderBackend {
         return error RenderErr.BackendUnavailable while not draw(address);
         self.frame_counter.* = next;
         FrameSubmission {
-            backend_kind: BackendKind.vulkan_native,
+            backend_kind: if webgpu { BackendKind.wgpu_native } else { BackendKind.vulkan_native },
             frame_number: next,
             pass_count: 1usize,
-            sync2_barrier_count: 2usize,
+            sync2_barrier_count: if webgpu { 0usize } else { 2usize },
             draw_commands_executed: arena.commands.*,
             instanced_sdf_count: plan.instance_count().as(usize),
             instanced_draw_calls: plan.draw_call_count(),

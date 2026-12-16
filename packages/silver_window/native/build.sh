@@ -22,6 +22,9 @@ cc -std=c11 -O2 -fPIC -shared -Wall -Wextra -Werror -Wno-unused-parameter -I"$ou
   $(pkg-config --cflags --libs wayland-client xkbcommon wayland-cursor vulkan) -Wl,-z,defs -o "$out/libsilver_window.so.tmp"
 mv "$out/libsilver_window.so.tmp" "$out/libsilver_window.so"
 
+if [ "${SILVER_WEBGPU_TEST:-0}" = 1 ] || [ "${SILVER_WEBGPU:-0}" = 1 ]; then
+  ./webgpu.sh "$out"
+fi
 if [ "${SILVER_WINDOW_TEST:-0}" = 1 ]; then
   cc -std=c11 -g -fsanitize=address,undefined -I"$out" test.c "$@" \
     $(pkg-config --cflags --libs wayland-client xkbcommon wayland-cursor vulkan) -o "$out/smoke"

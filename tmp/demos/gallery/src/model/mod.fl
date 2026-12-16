@@ -203,7 +203,9 @@ test every_page_mounts_and_routes_navigation {
     let cfg = window_config { title: "Gallery", width: 1200u32, height: 800u32 }
     let theme = Theme.silver_light();
     var app = SilverApp.new_wgpu_fallback(cfg, theme)! { _ => builtin.control.runtime_abort(), }
-    var gallery = Gallery.new("Test");
+    -- No DesktopSession has attached a hardware queue to this offscreen view.
+    assert(app.backend_kind() == BackendKind.wgpu_fallback);
+    var gallery = Gallery.new("CPU");
     for i in 0usize..12usize {
         gallery.visit(PAGES[i].*);
         assert(gallery.index() == i);

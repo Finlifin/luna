@@ -107,6 +107,6 @@ VirtualWindow.fit 按总长度、首行、可见数和预留量生成半开区�
 
 ## 后端选择与测量
 
-默认先尝试 Vulkan。启动前可调用 `session.use_renderer(BackendKind.vulkan_native)` 强制使用原生队列，初始化失败返回 4。选择 `BackendKind.wgpu_fallback` 跳过 Vulkan 初始化，使用 wgpu_kit 的渲染图、命令编码和 Silver CPU 参考光栅器，经共享内存呈现。已经绑定 DMA 源的窗口需要 Vulkan。
+默认依次尝试原生 Vulkan、硬件 WebGPU 和 CPU。启动前可用 `session.use_renderer(BackendKind.vulkan_native)` 或 `session.use_renderer(BackendKind.wgpu_native)` 强制选择队列，初始化失败返回 4。WebGPU 模块构建方法见 [silver_window](../silver_window/README.md)。选择 `BackendKind.wgpu_fallback` 跳过 Vulkan 初始化，使用 wgpu_kit 的渲染图、命令编码和 Silver CPU 参考光栅器，经共享内存呈现。已经绑定 DMA 源的窗口需要 Vulkan。
 
-`session.profile_renderer(true)` 向 stderr 输出每帧的 `silver render_us`。Vulkan 记录合成采样到提交的主机耗时，包含驱动可能发生的等待。参考路径记录 submit_frame 的 CPU 耗时。两者都不包括呈现等待。设置环境变量 `SILVER_TRACE=1` 可另外记录 Wayland 指针按钮回调和支持单调时钟的 wp_presentation 呈现时间，单位为纳秒。测试时隔离输入和动画，避免把独立合成帧当成操作结果。
+`session.profile_renderer(true)` 向 stderr 输出每帧的 `silver render_us`。两条 GPU 路径记录合成采样到提交的主机耗时，包含驱动可能发生的等待。参考路径记录 submit_frame 的 CPU 耗时。两者都不包括呈现等待。设置环境变量 `SILVER_TRACE=1` 可另外记录 Wayland 指针按钮回调和支持单调时钟的 wp_presentation 呈现时间，单位为纳秒。测试时隔离输入和动画，避免把独立合成帧当成操作结果。

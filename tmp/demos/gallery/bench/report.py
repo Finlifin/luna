@@ -16,7 +16,15 @@ def stats(label, values):
 def report(path):
     sent = list(map(int, path.with_suffix(".sent").read_text().splitlines()))
     presses, releases, frames, renders = [], [], [], []
-    for line in path.read_text().splitlines():
+    lines = path.read_text().splitlines()
+    if any("Validation Error" in line for line in lines):
+        raise ValueError(f"GPU validation failed in {path}")
+    expected = {"vulkan": "Silver Vulkan ", "wgpu": "Silver WebGPU "}[path.stem]
+    adapter = next((line for line in lines if line.startswith(expected)), None)
+    if not adapter or "rejected" in adapter:
+        raise ValueError(f"Missing hardware adapter in {path}")
+    print(adapter)
+    for line in lines:
         if not line.startswith("silver "):
             continue
         _, name, number = line.split()
@@ -53,6 +61,8 @@ def report(path):
         stats(name + " inject-present", total)
         if name == "layout":
             stats("layout present interval", gaps)
+            for limit in (1000 / 240, 1000 / 160):
+                print(f"Intervals > {limit:.3f} ms: {sum(x > limit for x in gaps)}/{len(gaps)}")
 
 
 for arg in sys.argv[1:]:

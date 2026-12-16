@@ -96,6 +96,7 @@ pub enum DesktopEvent {
 
 const Native: Type =
     DynamicLink {
+        sw_webgpu_open: fn(usize) -> usize,
         sw_gpu_open: fn(usize) -> usize,
         sw_attach_feed: fn(usize, usize) -> i32,
         sw_take_feed: fn(usize) -> i32,
@@ -146,11 +147,15 @@ struct NativeEvent {
     text: usize,
 }
 
+pub enum QueueChoice { automatic, vulkan, webgpu, disabled }
+derive Clone, Copy, Eq for QueueChoice;
+
 -- The queue borrows the native library and device for the desktop session.
 -- One compositor owns submission, frame callbacks and presentation.
 pub struct GpuQueue {
     api: *Native,
     device: usize,
+    pub webgpu: bool,
 }
 
 impl GpuQueue {
@@ -190,9 +195,14 @@ impl DesktopWindow {
         DesktopWindow { lib: lib, handle: handle, frame: SoftwareFrame.new() }
     }
 
-    pub fn gpu_queue(*self, .enable: bool = true) -> &self GpuQueue {
-        let device = if enable { unsafe { self.lib.sw_gpu_open(self.handle.*) } } else { 0usize }
-        GpuQueue { api: self.lib, device: device }
+    pub fn gpu_queue(*self, .choice: QueueChoice = .vulkan) -> &self GpuQueue {
+        let direct = choice match {
+            .automatic or .vulkan => unsafe { self.lib.sw_gpu_open(self.handle.*) },
+            _ => 0usize,
+        }
+        let web = choice == .webgpu or (choice == .automatic and direct == 0usize);
+        let device = if web { unsafe { self.lib.sw_webgpu_open(self.handle.*) } } else { direct }
+        GpuQueue { api: self.lib, device: device, webgpu: web and device != 0usize }
     }
 
     -- Register before starting the compositor. The source and its callbacks

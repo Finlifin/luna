@@ -1,6 +1,7 @@
--- Desktop owns input, layout and Track 2. Vulkan presentation runs on the compositor.
+-- Desktop owns input, layout and Track 2. GPU presentation runs on the compositor.
 -- A component resumes on the UI thread only, including its final unmount.
 use app.{GuiErr, SilverApp}
+use silver_window.native.QueueChoice;
 use builtin.AsyncRuntimeOps;
 use control_chain.{SilverLoopDriver, SilverLoopOps, render_dirty}
 use silver_window.{FramePacer, InputResampler, PointerSample}
@@ -187,7 +188,7 @@ where
         let _ = self.factories.insert(bit.as(u64), factory);
     }
 
-    -- Without an explicit choice, Vulkan falls back to the portable renderer.
+    -- Without an explicit choice, try Vulkan, then hardware WebGPU, then CPU.
     pub fn use_renderer(*self, kind: silver_draw.BackendKind) {
         self.renderer.* = kind;
     }
@@ -211,9 +212,14 @@ where
     where
         outcomes modify(self) and read(.heap) and write(.heap) and kill(self.app) and kill(.heap) and system(),
     {
-        let portable = self.renderer.*.contains(silver_draw.BackendKind.wgpu_fallback);
-        return 4i32 while portable and self.win.is_vulkan();
-        var device = self.win.gpu_queue(.enable = not portable);
+        let choice = self.renderer.* match {
+            .vulkan_native? => QueueChoice.vulkan,
+            .wgpu_native? => QueueChoice.webgpu,
+            .wgpu_fallback? => QueueChoice.disabled,
+            null => QueueChoice.automatic,
+        }
+        return 4i32 while choice == .disabled and self.win.is_vulkan();
+        var device = self.win.gpu_queue(.choice = choice);
         let wake = self.win.wake_fd();
         let port = self.app.raster;
         let backend = self.app.backend;
@@ -221,8 +227,9 @@ where
         let atlas = self.app.atlas;
         port.stopping.* = false;
         port.gpu.* = device.available();
+        port.webgpu.* = device.webgpu;
         if not port.gpu.* {
-            return 4i32 while self.renderer.*.contains(silver_draw.BackendKind.vulkan_native);
+            return 4i32 while choice == .webgpu or choice == .vulkan;
             std.fmt.eprintln("Silver wgpu_kit / CPU reference rasterizer")! {
                 _ => return 5i32,
             }
@@ -261,7 +268,7 @@ where
 
         port.stop();
         if port.gpu.* {
-            var queue = self.win.gpu_queue();
+            var queue = self.win.gpu_queue(.choice = choice);
             queue.interrupt();
         }
         let status = worker.join()! {
@@ -269,6 +276,7 @@ where
         }
         port.enabled.* = false;
         port.gpu.* = false;
+        port.webgpu.* = false;
         if status != 0i32 { status } else { result }
     }
 

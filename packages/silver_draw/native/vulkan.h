@@ -19,15 +19,8 @@ static const uint32_t vertex_code[] =
 static const uint32_t fragment_code[] =
 #include "silver.frag.inc"
     ;
-typedef struct {
-  const void *instances, *mask, *color;
-  uint32_t count, width, height, mask_w, mask_h, color_w, color_h;
-  float clear[4];
-  uint32_t generation, entries, layer_count;
-  const void *layers;
-  uint64_t commit;
-} GpuFrame;
-_Static_assert(sizeof(GpuFrame) == 96, "GPU frame ABI");
+#include "gpu_frame.h"
+#include <dlfcn.h>
 typedef struct {
   VkBuffer buffer;
   VkDeviceMemory memory;
@@ -73,6 +66,8 @@ typedef struct {
   Target *targets;
   uint32_t n, image, slot;
   Flight flights[2];
+  void *module, *web;
+  const SilverWebGPU *api;
   bool pending, rebuild;
   struct wl_display *display;
   struct wl_event_queue *events;
@@ -116,6 +111,10 @@ static void drop_swap(Gpu *g) {
 static void gpu_drop(Gpu *g) {
   if (!g)
     return;
+  if (g->web)
+    g->api->close(g->web);
+  if (g->module)
+    dlclose(g->module);
   if (g->device) {
     vkDeviceWaitIdle(g->device);
     drop_swap(g);
@@ -525,6 +524,10 @@ int sw_gpu_wait(Gpu *g);
 int sw_gpu_draw(Gpu *g, const GpuFrame *frame) {
   if (!g || !frame || g->pending)
     return 0;
+  if (g->web) {
+    g->pending = g->api->draw(g->web, frame);
+    return g->pending;
+  }
   Flight *f = &g->flights[g->slot];
   CHECK(vkWaitForFences(g->device, 1, &f->fence, VK_TRUE, 2000000000ull));
   if (g->rebuild || !g->swap || g->size.width != frame->width ||
@@ -668,6 +671,11 @@ int sw_gpu_draw(Gpu *g, const GpuFrame *frame) {
   return 1;
 }
 static bool gpu_present(Gpu *g) {
+  if (g->web) {
+    g->pending = false;
+    g->frames++;
+    return g->api->present(g->web);
+  }
   VkPresentInfoKHR info = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
                            .waitSemaphoreCount = 1,
                            .pWaitSemaphores = &g->targets[g->image].finished,

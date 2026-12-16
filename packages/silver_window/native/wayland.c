@@ -328,10 +328,43 @@ static void submit(Window *w, Buffer *b) {
   wl_surface_commit(w->surface);
   wl_display_flush(w->display);
 }
-int sw_gpu_active(Window *w) { return w->gpu != NULL; }
+int sw_gpu_active(Window *w) { return w->gpu && !w->gpu->web; }
+static Gpu *attach_queue(Window *w, Gpu *g);
+Gpu *sw_webgpu_open(Window *w) {
+  if (w->gpu)
+    return w->gpu->web ? w->gpu : NULL;
+  Gpu *g = calloc(1, sizeof *g);
+  if (!g)
+    return NULL;
+  Dl_info owner;
+  char *path = NULL;
+  if (dladdr((void *)sw_webgpu_open, &owner) && owner.dli_fname) {
+    const char *end = strrchr(owner.dli_fname, '/');
+    if (end && asprintf(&path, "%.*s/libsilver_webgpu.so",
+                        (int)(end - owner.dli_fname), owner.dli_fname) >= 0) {
+      g->module = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+      free(path);
+    }
+  }
+  if (!g->module)
+    g->module = dlopen("libsilver_webgpu.so", RTLD_NOW | RTLD_LOCAL);
+  if (g->module)
+    g->api = dlsym(g->module, "silver_webgpu_v1");
+  if (!g->api) {
+    fprintf(stderr, "Silver WebGPU module unavailable: %s\n", dlerror());
+    gpu_drop(g);
+    return NULL;
+  }
+  g->web = g->api->open(w->display, w->surface);
+  if (!g->web) {
+    gpu_drop(g);
+    return NULL;
+  }
+  return attach_queue(w, g);
+}
 Gpu *sw_gpu_open(Window *w) {
   if (w->gpu)
-    return w->gpu;
+    return w->gpu->web ? NULL : w->gpu;
   Gpu *g = calloc(1, sizeof *g);
   if (!g || !gpu_init(g, w->display, w->surface)) {
     gpu_drop(g);
@@ -340,6 +373,9 @@ Gpu *sw_gpu_open(Window *w) {
   VkPhysicalDeviceProperties props;
   vkGetPhysicalDeviceProperties(g->physical, &props);
   fprintf(stderr, "Silver Vulkan 1.3 / %s\n", props.deviceName);
+  return attach_queue(w, g);
+}
+static Gpu *attach_queue(Window *w, Gpu *g) {
   g->clock = &w->clock;
   g->display = w->display;
   g->interrupt_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
