@@ -1,3 +1,4 @@
+use fl3;
 use lexer.{expect, fail, identifier, next, number, take}
 use llvm_kit.{Builder, Context, Function, Llvm, LlvmErr, TargetMachine, Value}
 use std.prelude.*;
@@ -76,20 +77,20 @@ fn expression(s: str, p: *usize, decls: Slice<Declaration>, names: Slice<str>, d
     lhs
 }
 
-pub fn compile(s: str, output: str) -> ![LlvmErr, std.io.IoErr] void {
+pub fn compile(s: str, package_name: str, output: str) -> ![LlvmErr, std.io.IoErr] void {
     let lib = Llvm.system_library()!;
     let api = unsafe { Llvm.load(lib.ref) }!;
     let ctx = Context.new(api.ref);
     let module = ctx.module("luna")!;
     let word = ctx.integer(32u32)!;
-    lower(s, module.ref, word)!;
+    lower(s, package_name, module.ref, word)!;
     module.verify()!;
     let machine = TargetMachine.host(api.ref)!;
     let object = machine.emit(module.ref)!;
     object.write(output)!;
 }
 
-fn lower(s: str, module: *llvm_kit.Module, word: llvm_kit.Type) -> !LlvmErr void {
+fn lower(s: str, package_name: str, module: *llvm_kit.Module, word: llvm_kit.Type) -> !LlvmErr void {
     let decls = Vec<Declaration>.new();
     let names = Vec<str>.new();
     var p = 0usize;
@@ -122,7 +123,7 @@ fn lower(s: str, module: *llvm_kit.Module, word: llvm_kit.Type) -> !LlvmErr void
         if count > 32usize {
             fail(p, "too many parameters");
         }
-        let symbol = std.fmt.format("flurry.{}", name);
+        let symbol = fl3.function(package_name, name, count);
         let f = module.function(symbol.as_str(), word, count.as(u32), .convention = .fast)!;
         decls.push(Declaration { start: start, function: f, first: first, count: count, body: p });
         while next(s, p.ref) != "}" {}

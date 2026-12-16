@@ -1,0 +1,123 @@
+use crypto_hash.Sha256;
+use std.prelude.*;
+
+typealias Digest = Array<u8, 32>;
+
+fn byte(h: *Sha256, value: u8) {
+    let buf: Array<u8, 1> = [value];
+    h.update(buf.as_slice());
+}
+
+fn length(h: *Sha256, size: usize) {
+    var n = size;
+    while n >= 128usize {
+        byte(h, (n % 128usize).as(u8) + 128u8);
+        n = n / 128usize;
+    }
+    byte(h, n.as(u8));
+}
+
+fn atom(text: str) -> Digest {
+    let h = Sha256.new();
+    byte(h.ref, 0u8);
+    length(h.ref, text.len());
+    h.update_str(text);
+    h.finalize()
+}
+
+fn header(tag: str, count: usize) -> Sha256 {
+    let h = Sha256.new();
+    byte(h.ref, 1u8);
+    length(h.ref, tag.len());
+    h.update_str(tag);
+    length(h.ref, count);
+    h
+}
+
+fn unit(tag: str) -> Digest = header(tag, 0usize).finalize();
+
+fn node(tag: str, children: Array<Digest, N>) -> Digest
+where N: usize
+{
+    let h = header(tag, N);
+    for i in 0usize..N {
+        h.update(children[i].as_slice());
+    }
+    h.finalize()
+}
+
+-- The physical contract for fixed, homogeneous integer signatures.
+fn contract(pkg: str, name: str, count: usize, ty: Digest) -> Digest {
+    let endian = inline if build.target.is_little_endian() { "le" } else { "be" }
+    let pointer_bits = inline if build.target.is_64_bit() { "64" } else { "32" }
+    let target = node("target", [atom(build.target.triple()), atom(endian), atom(pointer_bits), atom("flurry-1")]);
+    let owner_pkg = node("package", [atom(pkg), unit("unversioned"), unit("root"), unit("config")]);
+    let owner = node("owner", [owner_pkg, node("function", [atom(name)])]);
+    let params = header("params", count);
+    for i in 0usize..count {
+        params.update(ty.as_slice());
+    }
+    let call = node("call", [
+        unit("fast"), unit("fixed"), params.finalize(), node("result", [ty]),
+        unit("env"), unit("errors"), unit("effects"), unit("hidden"),
+    ]);
+    let root = node("link", [target, unit("fn"), owner, unit("args"), call, unit("choices")]);
+    let h = Sha256.new();
+    h.update_str("flurry.link.v3\0");
+    h.update(root.as_slice());
+    h.finalize()
+}
+
+fn plain(text: str) -> bool {
+    for b in text.bytes() {
+        if b != 95u8 and not (b >= 48u8 and b <= 57u8) and not (b >= 65u8 and b <= 90u8) and not (b >= 97u8 and b <= 122u8) {
+            return false;
+        }
+    }
+    true
+}
+
+fn segment(tag: str, text: str) -> String {
+    if plain(text) {
+        return std.fmt.format("{}{}_{}", tag, text.len(), text);
+    }
+    let bytes = Vec<u8>.new();
+    for b in text.bytes() {
+        bytes.push(b);
+    }
+    let hex = crypto_hash.to_hex(bytes.as_slice());
+    std.fmt.format("{}x{}_{}", tag, text.len(), hex.as_str())
+}
+
+fn suffix(out: *String, digest: Digest) {
+    let bytes = digest.as_slice();
+    let prefix? = bytes.slice(0usize, 20usize) else { std.process.abort(); }
+    let encoded = codec_base.encode_base32(prefix);
+    for ch in encoded.as_str().chars() {
+        out.push_char(ch.to_ascii_lowercase());
+    }
+}
+
+pub fn function(pkg: str, name: str, count: usize) -> String {
+    let ty = node("direct", [node("i", [atom("32")])]);
+    let digest = contract(pkg, name, count, ty);
+    let package_part = segment("P", pkg);
+    let leaf = segment("N", name);
+    let out = String.new();
+    out.push_str("_FL3F");
+    let size = package_part.len() + leaf.len();
+    if size >= 202usize {
+        out.push_str("Z");
+        if leaf.len() + 1usize < 202usize {
+            out.push_str(leaf.as_str());
+        }
+        out.push_str("X");
+    } else {
+        out.push_str(package_part.as_str());
+        out.push_str(leaf.as_str());
+        out.push_str(if size + 3usize > 202usize { "X" } else { "G0_" });
+    }
+    out.push_str("H");
+    suffix(out.ref, digest);
+    out
+}

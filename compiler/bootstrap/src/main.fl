@@ -1,3 +1,4 @@
+use fl3;
 use frontend;
 use lexer;
 use std.prelude.*;
@@ -22,7 +23,8 @@ pub fn main() -> i32 {
     let source = std.fs.read_to_string(args[2usize].as_str())! {
         _ => return report("cannot read source\n"),
     }
-    frontend.compile(source.as_str(), args[6usize].as_str())! {
+    let package_name? = std.path.Path.new(args[2usize].as_str()).file_stem() else { return report("invalid source name\n"); }
+    frontend.compile(source.as_str(), package_name, args[6usize].as_str())! {
         _ => return report("object generation failed\n"),
     }
     0i32

@@ -6,6 +6,8 @@ pub const PACKAGE = {
     implicit_prelude: false,
     dependencies: {
         std: { namespace: "lang.flurry" },
+        codec_base: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../packages/codec_base" },
+        crypto_hash: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../packages/crypto_hash" },
         llvm_kit: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../packages/llvm_kit" },
     },
 }

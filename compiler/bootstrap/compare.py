@@ -8,6 +8,11 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 CASES = {
+    "escaped-name": ("fn main() -> i32 { 7 }", 7),
+    "long_identifier": (
+        "fn main() -> i32 { " + "f" * 220 + "() } fn " + "f" * 220 + "() -> i32 { 1 }",
+        1,
+    ),
     "precedence": ("fn main() -> i32 { 23 - 3 * 4 - 2 }", 9),
     "forward": ("""
         pub fn main() -> i32 { return combine(double(8), 13); }
@@ -35,6 +40,7 @@ def compare(reference, candidate, work):
     for name, (source, expected) in CASES.items():
         path = work / f"{name}.fl"
         path.write_text(source)
+        symbols = {}
         for label, compiler, flags in (
             ("rust", reference, ["--sysroot", "library", "--cache-dir", work / "cache"]),
             ("flurry", candidate, []),
@@ -46,11 +52,16 @@ def compare(reference, candidate, work):
                     raise RuntimeError(f"{name}: expected rejection, got {built}")
                 continue
             built.check_returncode()
+            names = run("llvm-nm", "--defined-only", "--extern-only", "--just-symbol-name", obj)
+            names.check_returncode()
+            symbols[label] = sorted(names.stdout.splitlines())
             exe = obj.with_suffix(".exe")
             run("clang", obj, "-o", exe).check_returncode()
             result = run(exe)
             if (result.returncode, result.stdout, result.stderr) != (expected, b"", b""):
                 raise RuntimeError(f"{name}: unexpected behavior: {result}")
+        if expected is not None and symbols["rust"] != symbols["flurry"]:
+            raise RuntimeError(f"{name}: different symbols: {symbols}")
         print(f"{name}: {'rejected' if expected is None else expected}")
 
 
