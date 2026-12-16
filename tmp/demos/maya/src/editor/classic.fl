@@ -44,9 +44,9 @@ impl Editor {
             let x = col * l.w / l.cols;
             let w = (col + 1) * l.w / l.cols - x;
             let y = 34 + i / l.cols * l.shelf_h();
-            let named = l.w >= 1200;
+            let named = w >= 96;
             if l.shelf_at(self.x.*, self.y.*) == i {
-                c.rect(x + 2, y + 3, w - 4, l.shelf_h() - 6, 0x393939);
+                c.rect(x + 2, y + 3, w - 4, l.shelf_h() - 6, 0x2b2b2b);
             }
             if i == 6 or i == 11 or i == 14 or i == 16 or i == 19 {
                 c.rect(x, y + 6, 1, l.shelf_h() - 12, 0x434343);
@@ -54,7 +54,7 @@ impl Editor {
             if self.pending.* == k and k != 0 or (k == 15 and self.grid.*) or (k == 18 and self.overlay.*) {
                 c.bracket(x + 2, y + 3, w - 4, l.shelf_h() - 6);
             }
-            c.icon(x + w / 2, y + (if named { 22 } else { l.shelf_h() / 2 }), k);
+            c.icon(x + (if named { 19 } else { w / 2 }), y + l.shelf_h() / 2, k);
             if named {
                 let title = k match {
                     19 => "Export",
@@ -63,7 +63,7 @@ impl Editor {
                     8 => "Divide",
                     _ => action(k),
                 }
-                c.centered(x + w / 2, y + 53, if w >= 85 { action(k) } else { title }, 12u16);
+                c.type_at(x + 37, y + 22, title, TXT, 12u16);
             }
         }
         c.rect(0, l.bar, 48, l.bottom - l.bar, 0x151515);
@@ -104,12 +104,12 @@ impl Editor {
                     TXT,
                 );
         }
-        c.rect(l.left, l.bar, l.right - l.left, 36, 0x141414);
+        c.rect(l.left, l.bar, l.right - l.left, l.top - l.bar, 0x141414);
         let step = l.mode_step();
         for i in 0..4 {
             let x = l.left + step * i;
             if self.mode.* == mode_at(i) {
-                c.bracket(x + 3, l.bar + 4, step - 6, 28);
+                c.bracket(x + 3, l.bar + 3, step - 6, 22);
             }
             let name = if step < 62 {
                 i match {
@@ -121,14 +121,14 @@ impl Editor {
             } else {
                 mode_name(mode_at(i))
             }
-            c.centered(x + step / 2, l.bar + 23, name, if step < 40 { 11u16 } else { 13u16 });
+            c.centered(x + step / 2, l.bar + 19, name, if step < 40 { 11u16 } else { 13u16 });
         }
         if l.compact {
-            c.text(l.right - 148, l.bar + 23, "Outliner", TXT);
-            c.text(l.right - 74, l.bar + 23, "Channels", TXT);
+            c.text(l.right - 148, l.bar + 19, "Outliner", TXT);
+            c.text(l.right - 74, l.bar + 19, "Channels", TXT);
         } else {
-            c.text(l.right - 193, l.bar + 23, "Wire   4", if self.wire.* { TXT } else { DIM });
-            c.text(l.right - 110, l.bar + 23, "Shaded   5", if self.wire.* { DIM } else { TXT });
+            c.text(l.right - 193, l.bar + 19, "Wire   4", if self.wire.* { TXT } else { DIM });
+            c.text(l.right - 110, l.bar + 19, "Shaded   5", if self.wire.* { DIM } else { TXT });
         }
     }
 
@@ -136,40 +136,41 @@ impl Editor {
         let l = self.layout.*;
         let y = l.bottom;
         c.rect(0, y, l.w, l.h - y, 0x191919);
-        c.rect(6, y + 5, l.track() + 14, 38, 0x282828);
-        let step = if l.track() < 540 {
-            20i32
-        } else {
-            if l.track() < 930 { 10i32 } else { 5i32 }
-        }
+        let cursor = l.frame_x(self.frame.*);
+        c.rect(5, y + 3, l.track() + 11, 26, 0x232323);
+        c.rect(6, y + 4, cursor - 6, 24, 0x303030);
+        let step = if l.track() < 540 { 20i32 } else { 10i32 }
         for i in 1..121 {
-            let x = 10 + (i - 1) * l.track() / 119;
-            c.rect(x, y + 6, 1, if i % step == 0 { 14 } else { 6 }, 0x777777);
-            if i % step == 0 {
-                c.num(x - 10, y + 36, i, DIM);
+            let x = l.frame_x(i);
+            let major = i % step == 0;
+            c.rect(x, y + 4, 1, if major { 7 } else { 3 }, 0x757575);
+            if major {
+                let label = std.fmt.format("{}", i);
+                c.type_at(x - 9, y + 24, label.as_str(), DIM, 11u16);
             }
         }
         for i in 0usize..self.scene.keys.len() {
             let k = self.scene.keys[i].*;
             if k.id == self.scene.active.unwrap_or(usize.MAX) {
-                c.rect(10 + (k.frame - 1) * l.track() / 119, y + 7, 2, 34, 0xe75146);
+                c.rect(l.frame_x(k.frame), y + 22, 2, 6, 0xe75146);
             }
         }
-        let x = 10 + (self.frame.* - 1) * l.track() / 119;
-        c.rect(x - 1, y + 5, 3, 38, 0xffffff);
-        c.num(l.w - 155, y + 29, self.frame.*, TXT);
-        c.text(l.w - 110, y + 29, "<", TXT);
-        c.text(l.w - 84, y + 29, ">", TXT);
-        c.bracket(l.w - 64, y + 10, 56, 28);
-        c.text(l.w - 54, y + 29, "Key S", TXT);
-        if l.h - y >= 80 {
-            c.rect(0, y + 48, l.w, 1, 0x353535);
-            c.text(14, y + 70, tool_name(self.tool.*), TXT);
+        c.rect(cursor - 1, y + 3, 2, 26, TXT);
+        c.rect(cursor - 4, y + 3, 8, 5, TXT);
+        c.rect(l.w - 164, y + 5, 41, 22, 0x101010);
+        c.num(l.w - 155, y + 21, self.frame.*, TXT);
+        c.text(l.w - 110, y + 21, "<", TXT);
+        c.text(l.w - 84, y + 21, ">", TXT);
+        c.bracket(l.w - 64, y + 5, 56, 22);
+        c.text(l.w - 54, y + 21, "Key S", TXT);
+        if l.h - y >= 54 {
+            c.rect(0, y + 32, l.w, 1, 0x353535);
+            c.text(14, y + 48, tool_name(self.tool.*), TXT);
             if self.status.* != tool_name(self.tool.*) {
-                c.text(130, y + 70, self.status.*, DIM);
+                c.text(130, y + 48, self.status.*, DIM);
             }
             if l.w > 1050 {
-                c.text(l.w - 491, y + 70, "RMB  Marking menu     Shift + drag  Pull edge     Alt + drag  Navigate", DIM);
+                c.text(l.w - 491, y + 48, "RMB  Marking menu     Shift + drag  Pull edge     Alt + drag  Navigate", DIM);
             }
         }
     }
@@ -266,7 +267,7 @@ impl Editor {
             return true;
         }
         if y >= l.bottom {
-            if y < l.bottom + 48 {
+            if y < l.bottom + 32 {
                 if x <= l.track() + 20 {
                     self.drag.* = 5;
                     self.scrub(l.frame_at(x));

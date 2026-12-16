@@ -29,12 +29,12 @@ fn exercise(app: *Editor, c: *Canvas) -> i32 {
     return 43 while c.rgb[k].* != 0x800080u32 or hit.mesh != 2usize or hit.face != 4usize or c.depth[front].* != 2.0;
     app.draw(c);
     return 28 while c.rgb.len() != 358400usize or not app.layout.compact.*;
-    app.press(c, 515, 130, 1, false, false);
+    app.press(c, 515, app.layout.bar.* + 14, 1, false, false);
     return 29 while app.drawer.* != 1;
     app.draw(c);
     app.press(c, 104, 145, 1, false, false);
     return 30 while app.scene.active.unwrap_or(99usize) != 1usize or app.drawer.* != 0;
-    app.press(c, 600, 130, 1, false, false);
+    app.press(c, 600, app.layout.bar.* + 14, 1, false, false);
     app.wheel(-3);
     app.draw(c);
     app.press(c, 435, 530, 1, false, false);
@@ -42,7 +42,7 @@ fn exercise(app: *Editor, c: *Canvas) -> i32 {
     app.key(DesktopKey.escape, false, false);
     app.resize(c, 1360, 850, 1.0);
     app.draw(c);
-    app.press(c, 100, 187, 1, false, false);
+    app.press(c, 100, app.layout.bar.* + 89, 1, false, false);
     return 10 while app.scene.active.unwrap_or(99usize) != 0usize;
     app.press(c, 1284, 15, 1, false, false);
     app.key(DesktopKey.char(108u8), false, false);
@@ -58,9 +58,9 @@ fn exercise(app: *Editor, c: *Canvas) -> i32 {
     app.draw(c);
     return 32 while app.cam.zoom.* != before_zoom or c.rgb.len() != 4624000usize;
     return 33 while c.depth.len() != c.rgb.len() or c.hits.len() != c.rgb.len();
-    app.press(c, 100, 210, 1, false, false);
+    app.press(c, 100, app.layout.bar.* + 112, 1, false, false);
     return 34 while app.scene.active.unwrap_or(99usize) != 1usize;
-    app.press(c, 1160, 643, 1, false, false);
+    app.press(c, 1160, app.layout.bar.* + 545, 1, false, false);
     return 35 while app.pending.* != 36;
     app.key(DesktopKey.escape, false, false);
     app.resize(c, 1700, 1063, 1.25);
@@ -69,7 +69,7 @@ fn exercise(app: *Editor, c: *Canvas) -> i32 {
     app.resize(c, 1280, 720, 1.0);
     app.draw(c);
     return 37 while app.layout.compact.* or app.layout.right.* != 1020;
-    app.press(c, 1100, 642, 1, false, false);
+    app.press(c, 1100, app.layout.bar.* + 544, 1, false, false);
     return 38 while app.pending.* != 36;
     app.resize(c, 1360, 850, 1.0);
     app.run_action(20);
@@ -90,7 +90,7 @@ fn exercise(app: *Editor, c: *Canvas) -> i32 {
     return 14 while app.scene.items[0usize].pts.len() != 10usize;
     app.run_action(12);
     app.draw(c);
-    app.press(c, 1160, 643, 1, false, false);
+    app.press(c, 1160, app.layout.bar.* + 545, 1, false, false);
     return 15 while app.pending.* != 36;
     app.press(c, 650, 430, 1, false, false);
     return 16 while app.scene.items[0usize].faces.len() != 10usize;
@@ -105,7 +105,19 @@ fn exercise(app: *Editor, c: *Canvas) -> i32 {
     app.scrub(21);
     app.scene.items[0usize].pos.x.* = 2.0;
     app.run_action(34);
-    app.scrub(11);
+    let bar = app.layout.*;
+    app.press(c, bar.frame_x(21), bar.bottom + 4, 1, false, false);
+    app.resize(c, 1360, 850, 1.0);
+    app.draw(c);
+    app.motion(bar.frame_x(11), bar.bottom - 30);
+    return 44 while app.frame.* != 11 or app.drag.* != 5;
+    app.motion(1550, bar.bottom);
+    return 45 while app.frame.* != 120;
+    app.motion(-15, bar.bottom);
+    return 46 while app.frame.* != 1;
+    app.release(bar.frame_x(11), bar.bottom);
+    app.motion(100, 300);
+    return 47 while app.drag.* != 0 or app.frame.* != 11;
     return 18 while app.scene.items[0usize].pos.x.* != 1.0;
     app.run_action(9);
     return 19 while app.scene.items.len() != 2usize;
@@ -132,7 +144,13 @@ fn exercise(app: *Editor, c: *Canvas) -> i32 {
     return 39 while app.cam.angles.x.* <= start.x or app.cam.angles.y.* != start.y;
     app.motion(550, 260);
     return 40 while app.cam.angles.x.* >= start.x or app.cam.angles.y.* != start.y;
+    return 48 while start.x - app.cam.angles.x.* > 0.17;
     app.release(550, 260);
+    let zoom = app.cam.zoom.*;
+    app.wheel(1);
+    return 49 while app.cam.zoom.* <= zoom or app.cam.zoom.* > zoom * 1.05;
+    c.bracket(10, 10, 40, 32);
+    return 50 while c.rgb[c.at(30, 13)].* != 0x303030u32 or c.rgb[c.at(30, 38)].* != 0x303030u32;
     app.draw(c);
     0
 }

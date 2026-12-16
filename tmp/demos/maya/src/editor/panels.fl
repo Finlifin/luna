@@ -35,7 +35,7 @@ impl Editor {
                         width: 163px,
                         height: 22px,
                         tag: 1000u32 + i.as(u32),
-                        bg: linear_rgb(if i == id { 0x424242u32 } else { p.surface }),
+                        bg: linear_rgb(if i == id { 0x303030u32 } else { p.surface }),
                         hbox { width: 3px, height: 22px, bg: linear_rgb(if i == id { 0xffffffu32 } else { p.surface }) },
                         p.text("   +", 24.0, 22.0, .ink = 0xddddddu32)#,
                         p.text(m.name.as_str(), 134.0, 22.0, .size = 13u16)#,

@@ -20,14 +20,14 @@ impl Layout {
     fn new(w: i32, h: i32) -> Self {
         let compact = w < 1024 or h < 720;
         let cols = if w >= 760 { 20i32 } else { 10i32 }
-        let bar = if cols == 20 { 98i32 } else { 114i32 }
+        let bar = 34 + 36 * (20 / cols);
         Layout {
             w: w,
             h: h,
             left: if compact { 48 } else { 223 },
             right: if compact { w } else { w - 260 },
-            top: bar + 36,
-            bottom: h - (if h < 580 or (not compact and h < 756) { 48 } else { 84 }),
+            top: bar + 28,
+            bottom: h - (if h < 580 { 32 } else { 54 }),
             compact: compact,
             cols: cols,
             bar: bar,
@@ -42,7 +42,8 @@ impl Layout {
     fn dock_height(self) -> i32 = if self.compact { 574 } else { (self.bottom - self.bar).max(574) }
     fn rows(self) -> usize = ((self.dock_height() - 88) / 22).min((self.h - self.dock_y() - 76) / 22).max(1).as(usize);
     fn track(self) -> i32 = (self.w - 190).max(50);
-    fn frame_at(self, x: i32) -> i32 = 1 + ((x - 10) * 119 + self.track() / 2) / self.track();
+    fn frame_x(self, frame: i32) -> i32 = 10 + ((frame - 1) * self.track() + 59) / 119;
+    fn frame_at(self, x: i32) -> i32 = 1 + ((x - 10).max(0).min(self.track()) * 119 + self.track() / 2) / self.track();
     fn menu_step(self) -> i32 = if self.w >= 976 { 80 } else { 64 }
     fn menu_count(self) -> i32 = ((self.w - 176) / self.menu_step()).max(1).min(10);
     fn menu_x(self, id: i32) -> i32 = if id == 11 { (self.w - 186).max(0) } else { (44 + (id - 1) * self.menu_step()).min(self.w - 186) }
@@ -53,7 +54,7 @@ impl Layout {
         ((x + 1) * self.cols - 1) / self.w + (y - 34) / self.shelf_h() * self.cols
     }
 
-    fn shelf_h(self) -> i32 = if self.cols == 20 { 64 } else { 40 }
+    fn shelf_h(self) -> i32 = (self.bar - 34) / (20 / self.cols);
     fn mode_step(self) -> i32 = ((self.right - self.left - (if self.compact { 154 } else { 200 })) / 4).max(28).min(86);
 }
 

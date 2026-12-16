@@ -51,7 +51,7 @@ impl Editor {
             let w = y + dy;
             c.line(x, y, u, w, if active == k { 0xffffffu32 } else { 0x999999u32 });
             c.rect(u - 44, w - 14, 91, 32, 0x16191b);
-            c.rect(u - 43, w - 13, 88, 28, if active == k { 0x666666u32 } else { 0x232323u32 });
+            c.rect(u - 43, w - 13, 88, 28, if active == k { 0x303030u32 } else { 0x232323u32 });
             c.text(u - action(k).len().as(i32) * 7 / 2, w + 6, action(k), TXT);
         }
         c.ellipse(x, y, 9, 9, TXT);
@@ -130,6 +130,9 @@ impl Editor {
     }
 
     fn release(*self, x: i32, y: i32) {
+        if self.drag.* == 5 {
+            self.scrub(self.layout.frame_at(x));
+        }
         if self.radial.* {
             self.radial.* = false;
             self.run_action(radial_action(x - self.rx.*, y - self.ry.*));
@@ -147,16 +150,16 @@ impl Editor {
         return while d == 0 or (dx == 0.0 and dy == 0.0);
         var delta = self.cam.delta(dx, dy);
         if d == 1 {
-            self.cam.angles.y.* += dx * 0.009;
-            self.cam.angles.x.* = (self.cam.angles.x.* + dy * 0.009).max(-1.57).min(1.57);
+            self.cam.angles.y.* += dx * 0.004;
+            self.cam.angles.x.* = (self.cam.angles.x.* + dy * 0.004).max(-1.57).min(1.57);
             return;
         }
         if d == 2 {
-            self.cam.eye.* = self.cam.eye.*.sub(delta);
+            self.cam.eye.* = self.cam.eye.*.sub(delta.mul(0.6));
             return;
         }
         if d == 3 {
-            self.cam.zoom.* = (self.cam.zoom.* + dx - dy).max(8.0).min(750.0);
+            self.cam.zoom.* = (self.cam.zoom.* + (dx - dy) * 0.35).max(8.0).min(750.0);
             return;
         }
         if d == 5 {
@@ -169,7 +172,7 @@ impl Editor {
             self.drag.* = 4;
         }
         let m = self.scene.items[id];
-        let factor = (1.0f32 + (dx - dy) * 0.009).max(0.05).min(5.0);
+        let factor = (1.0f32 + (dx - dy) * 0.004).max(0.05).min(5.0);
         if d >= 100 {
             let a = vector(d - 100);
             if d < 103 {
@@ -305,7 +308,7 @@ impl Editor {
             self.scroll.* =
                 (self.scroll.*.as(i32) - steps * 3).max(0).as(usize).min(self.scene.items.len().max(self.layout.rows()) - self.layout.rows());
         } else {
-            self.cam.zoom.* = (self.cam.zoom.* * (1.0 + steps.as(f32) * 0.1)).max(8.0).min(750.0);
+            self.cam.zoom.* = (self.cam.zoom.* * (1.0 + steps.max(-10).min(10).as(f32) * 0.045)).max(8.0).min(750.0);
         }
     }
 }

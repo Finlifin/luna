@@ -280,15 +280,27 @@ impl Canvas {
     }
 
     fn ellipse(*self, x: i32, y: i32, r: i32, h: i32, col: u32) {
-        var a = x + r;
-        var b = y;
-        for i in 1..33 {
-            let t = i.as(f32) * 0.19634954f32;
-            let u = x + (t.cos() * r.as(f32)).round().as(i32);
-            let w = y + (t.sin() * h.as(f32)).round().as(i32);
-            self.line(a, b, u, w, col);
-            a = u;
-            b = w;
+        let scale = self.dpi.*;
+        let cx = x.as(f32) * scale;
+        let cy = y.as(f32) * scale;
+        let rx = r.as(f32) * scale;
+        let ry = h.as(f32) * scale;
+        return while rx <= 0.0 or ry <= 0.0;
+
+        -- Distance to the ellipse in physical pixels, normalized by the
+        -- implicit curve gradient to preserve the stroke at shallow angles.
+        for py in px(y - h - 2, scale).max(0)..px(y + h + 2, scale).min(self.height.*) {
+            for pxl in px(x - r - 2, scale).max(0)..px(x + r + 2, scale).min(self.width.*) {
+                let u = (pxl.as(f32) - cx) / rx;
+                let t = (py.as(f32) - cy) / ry;
+                let g = (u * u / (rx * rx) + t * t / (ry * ry)).sqrt();
+                continue while g < 0.00001;
+                let distance = (u * u + t * t - 1.0).abs() / (2.0 * g);
+                let coverage = ((scale + 1.0) * 0.5 - distance).min(1.0);
+                continue while coverage <= 0.0;
+                let k = self.index(pxl, py);
+                self.rgb[k].* = mix(self.rgb[k].*, col, (coverage * 255.0).as(u32));
+            }
         }
     }
 
@@ -417,16 +429,14 @@ impl Canvas {
 
 impl Canvas {
     fn bracket(*self, x: i32, y: i32, w: i32, h: i32) {
-        for j in 0..h {
-            self.rect(x, y + j, w, 1, mix(0x484848, 0x292929, (j * 255 / h).as(u32)));
-        }
+        self.rect(x, y, w, h, 0x303030);
         for i in 0..4 {
             let u = if i % 2 == 0 { x } else { x + w - 1 }
             let t = if i < 2 { y } else { y + h - 1 }
             let dx = if i % 2 == 0 { 8i32 } else { -8i32 }
             let dy = if i < 2 { 8i32 } else { -8i32 }
-            self.line(u, t, u + dx, t, 0xc9c9c9);
-            self.line(u, t, u, t + dy, 0xc9c9c9);
+            self.line(u, t, u + dx, t, 0x979797);
+            self.line(u, t, u, t + dy, 0x979797);
         }
     }
 }
