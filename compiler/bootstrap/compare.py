@@ -299,6 +299,15 @@ where A :- Source
 fn main() -> i32 { let d = Data<i32> { n: 42 } fetch(d) }
 """
 
+LOADED_VIEWS = """struct Pair { a: *i32, b: *i32 }
+pub fn choose(p: *Pair, flag: bool) -> &(p.a.*, p.b.*) *i32 { if flag { p.a.* } else { p.b.* } }
+fn main() -> i32 {
+    let n = 42;
+    let p = Pair { a: n.ref, b: n.ref }
+    choose(p.ref, false).*
+}
+"""
+
 SIBLING_VIEWS = """struct Pair { a: i32, b: i32, c: i32 }
 pub fn choose(p: *Pair, first: bool) -> &p.a &p.b *i32 {
     if first { p.a } else { p.b }
@@ -708,6 +717,12 @@ CASES = {
     "value_spec_mismatch": (VALUE_SPEC.replace("region(self) -> MemoryView;", "region(*self) -> MemoryView;"), None),
     "value_spec_unknown": (VALUE_SPEC.replace("self.inner.field()", "self.inner.wrong()"), None),
     "value_spec_field": (VALUE_SPEC.replace("self.inner.field()", "self.inner'cell"), 42),
+    "grouped_view": (MULTI_VIEW.replace("&a &b", "&(a, b)"), 42),
+    "grouped_view_fields": (SIBLING_VIEWS.replace("&p.a &p.b", "&(p.a, p.b)"), 42),
+    "grouped_view_bad": (SIBLING_VIEWS.replace("&p.a &p.b", "&(p.a, p.c)"), None),
+    "grouped_view_unknown": (MULTI_VIEW.replace("&a &b", "&(a, c)"), None),
+    "grouped_view_union": (LOADED_VIEWS.replace("pub fn choose", "impl Pair { spec fn region(*self) -> MemoryView { union_view(self.a.*, self.b.*) } } pub fn choose").replace("&(p.a.*, p.b.*)", "&p.region()"), 42),
+    "grouped_view_loaded": (LOADED_VIEWS, 42),
     "multi_view": (MULTI_VIEW, 42),
     "multi_view_siblings": (SIBLING_VIEWS, 42),
     "multi_view_bad_field": (SIBLING_VIEWS.replace("else { p.b }", "else { p.c }"), None),
