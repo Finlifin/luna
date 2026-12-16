@@ -739,3 +739,21 @@ fn nominal_value_arguments_respect_integer_domains() {
         assert_check_rejects("index_invalid", &source(invalid), &["E2202", domain]);
     }
 }
+
+#[test]
+fn alias_application_binds_before_substitution() {
+    let decl = "typealias First<A: Type, B: Type> = A;";
+    for (args, code) in [
+        ("bool, i32, u8", "E2267"),
+        ("bool", "E2267"),
+        ("bool, .A = i32", "E2266"),
+        (".C = i32, bool", "E2266"),
+        ("bool, 1", "E2202"),
+    ] {
+        let source = format!("{decl} fn read(x: First<{args}>) -> bool = x;");
+        assert_check_rejects("invalid_alias", &source, &[code]);
+    }
+    let source = format!("{decl} fn read(x: First<.B = i32, .A = bool>) -> bool = x;");
+    let (errors, diagnostics) = check_source("named_alias", &source);
+    assert_eq!(errors, 0, "{diagnostics}");
+}

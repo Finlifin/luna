@@ -4256,6 +4256,84 @@ pub fn resolve_decl_as_type_with_named_in_scope(
     )
 }
 
+fn bind_type_inputs(
+    pt: &PerThread<'_>,
+    tparams: &[ParamDecl],
+    raw_args: &[RawTypeArg],
+    file: fcu::FileId,
+    app_span: SourceSpan,
+    name: &str,
+    kind: DeclKind,
+) -> ElabResult<SmallVec<[TermId; 8]>> {
+    let pool = &pt.fcu.pool;
+    let tid = pt.tid;
+    let allow_trailing = kind != DeclKind::TypeAlias;
+    let kind = if allow_trailing { "nominal" } else { "alias" };
+    // Bind in source order. A named input reserves its formal
+    // slot before the next positional input is considered.
+    let mut slots: SmallVec<[Option<TermId>; 8]> = smallvec::smallvec![None; tparams.len()];
+    let mut cursor = 0usize;
+
+    let reject = |span, code, reason: String| {
+        ElabError::Failed(pt.fcu.diags.emit(
+            pt.active_unit,
+            file,
+            span,
+            Severity::Error,
+            Some(code),
+            format!("{reason} in {kind} application `{name}`"),
+        ))
+    };
+    for &arg in raw_args {
+        let (idx, value, span) = match arg {
+            RawTypeArg::Named(sym, value, span) => {
+                let idx = tparams
+                    .iter()
+                    .position(|pd| pd.name.get() == Some(sym))
+                    .ok_or_else(|| {
+                        reject(
+                            span,
+                            2266,
+                            format!("unknown named parameter `.{}`", pool.sym_str(sym)),
+                        )
+                    })?;
+                (idx, value, span)
+            }
+            RawTypeArg::Positional(value, span) | RawTypeArg::Expand(value, span) => {
+                while cursor < slots.len() && slots[cursor].is_some() {
+                    cursor += 1;
+                }
+                if cursor == slots.len() {
+                    return Err(reject(span, 2267, "too many positional arguments".into()));
+                }
+                (cursor, value, span)
+            }
+        };
+        if slots[idx].replace(value).is_some() {
+            return Err(reject(span, 2266, "duplicate argument".into()));
+        }
+    }
+    let mut full_args = SmallVec::<[TermId; 8]>::new();
+    for (idx, pd) in tparams.iter().enumerate() {
+        if let Some(v) = slots[idx] {
+            full_args.push(v);
+        } else if pd.default_val != TermId::ANY_TYPE {
+            full_args.push(semantic_pool::subst_term(
+                pool,
+                tid,
+                pd.default_val,
+                0,
+                &full_args,
+            ));
+        } else if !allow_trailing || slots[idx + 1..].iter().any(Option::is_some) {
+            return Err(reject(app_span, 2267, "missing required argument".into()));
+        } else {
+            break;
+        }
+    }
+    Ok(full_args)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_decl_as_type_with_raw_args(
     exec: &FcuElabExecutor,
@@ -4333,10 +4411,35 @@ pub(crate) fn resolve_decl_as_type_with_raw_args(
     match meta.kind {
         DeclKind::TypeAlias => {
             let alias = pt.ensure_alias_def(decl, exec)?;
-            let substituted = if args.is_empty() {
+            let substituted = if !has_explicit_app && raw_args.is_empty() {
                 alias.target_ty
             } else {
-                semantic_pool::subst_term(pool, tid, alias.target_ty, 0, args)
+                let sig = pt.ensure_decl_sig(decl, exec)?;
+                let params = fcu_tyres::decode_param_decls(pool, sig.type_params);
+                let bound = bind_type_inputs(
+                    pt,
+                    &params,
+                    raw_args,
+                    file,
+                    app_span,
+                    pool.sym_str(meta.name),
+                    meta.kind,
+                )?;
+                for (i, param) in params.iter().enumerate() {
+                    if param.sort != Sort::Runtime {
+                        let domain =
+                            semantic_pool::subst_term(pool, tid, param.domain, 0, &bound[..i]);
+                        validate_term_matches_domain(
+                            pt,
+                            file,
+                            app_span,
+                            pt.active_unit,
+                            bound[i],
+                            domain,
+                        )?;
+                    }
+                }
+                semantic_pool::subst_term(pool, tid, alias.target_ty, 0, &bound)
             };
             Ok(normalize_deferred_error_result(exec, pt, substituted))
         }
@@ -4373,81 +4476,15 @@ pub(crate) fn resolve_decl_as_type_with_raw_args(
                 if let Ok(sig_data) = pt.ensure_decl_sig(decl, exec) {
                     let tparams = fcu_tyres::decode_param_decls(pool, sig_data.type_params);
                     if !raw_args.is_empty() {
-                        // Bind in source order. A named input reserves its formal
-                        // slot before the next positional input is considered.
-                        let mut slots: SmallVec<[Option<TermId>; 8]> =
-                            smallvec::smallvec![None; tparams.len()];
-                        let mut cursor = 0usize;
-                        let name = pool.sym_str(meta.name);
-                        let reject = |span, code, reason: String| {
-                            ElabError::Failed(pt.fcu.diags.emit(
-                                pt.active_unit,
-                                file,
-                                span,
-                                Severity::Error,
-                                Some(code),
-                                format!("{reason} in nominal application `{name}`"),
-                            ))
-                        };
-                        for &arg in raw_args {
-                            let (idx, value, span) = match arg {
-                                RawTypeArg::Named(sym, value, span) => {
-                                    let idx = tparams
-                                        .iter()
-                                        .position(|pd| pd.name.get() == Some(sym))
-                                        .ok_or_else(|| {
-                                            reject(
-                                                span,
-                                                2266,
-                                                format!(
-                                                    "unknown named parameter `.{}`",
-                                                    pool.sym_str(sym)
-                                                ),
-                                            )
-                                        })?;
-                                    (idx, value, span)
-                                }
-                                RawTypeArg::Positional(value, span)
-                                | RawTypeArg::Expand(value, span) => {
-                                    while cursor < slots.len() && slots[cursor].is_some() {
-                                        cursor += 1;
-                                    }
-                                    if cursor == slots.len() {
-                                        return Err(reject(
-                                            span,
-                                            2267,
-                                            "too many positional arguments".into(),
-                                        ));
-                                    }
-                                    (cursor, value, span)
-                                }
-                            };
-                            if slots[idx].replace(value).is_some() {
-                                return Err(reject(span, 2266, "duplicate argument".into()));
-                            }
-                        }
-                        full_args.clear();
-                        for (idx, pd) in tparams.iter().enumerate() {
-                            if let Some(v) = slots[idx] {
-                                full_args.push(v);
-                            } else if pd.default_val != TermId::ANY_TYPE {
-                                full_args.push(semantic_pool::subst_term(
-                                    pool,
-                                    tid,
-                                    pd.default_val,
-                                    0,
-                                    &full_args,
-                                ));
-                            } else if slots[idx + 1..].iter().any(Option::is_some) {
-                                return Err(reject(
-                                    app_span,
-                                    2267,
-                                    "missing required argument".into(),
-                                ));
-                            } else {
-                                break;
-                            }
-                        }
+                        full_args = bind_type_inputs(
+                            pt,
+                            &tparams,
+                            raw_args,
+                            file,
+                            app_span,
+                            pool.sym_str(meta.name),
+                            meta.kind,
+                        )?;
                     }
                     let active_file = pt
                         .fcu
