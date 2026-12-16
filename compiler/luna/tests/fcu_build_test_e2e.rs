@@ -848,3 +848,78 @@ pub fn main() -> i32 {
     .expect("build optional equality");
     assert_eq!(Command::new(&exe).status().unwrap().code(), Some(0));
 }
+
+#[test]
+fn cached_global_address_preserves_its_referent() {
+    let work = fresh_temp_dir("global_address");
+    let exe = work.join("app");
+    let entry = work.join("main.fl");
+    for kind in ["const", "static"] {
+        for n in [42, 17, 42] {
+            fs::write(
+                &entry,
+                format!(
+                    r#"
+{kind} N: i32 = {n};
+const P: *i32 = N.ref;
+fn read() -> *i32 = P;
+pub fn main() -> i32 = read().*;
+"#
+                ),
+            )
+            .unwrap();
+            build_path_fcu(
+                &entry,
+                &sysroot_dir(),
+                &work.join("cache"),
+                &exe,
+                FcuBuildOptions::default(),
+            )
+            .expect("build global address");
+            assert_eq!(
+                Command::new(&exe).status().unwrap().code(),
+                Some(n),
+                "{kind}"
+            );
+        }
+    }
+}
+
+#[test]
+fn global_address_checks_type_and_resolves_associated_storage() {
+    let work = fresh_temp_dir("associated_global_address");
+    let exe = work.join("app");
+    let entry = work.join("main.fl");
+    let cache = work.join("cache");
+    fs::write(
+        &entry,
+        r#"
+const N: i32 = 42;
+const P: *u32 = N.ref;
+pub fn main() -> i32 = P.*.as(i32);
+"#,
+    )
+    .unwrap();
+    let report = luna::fcu_driver::check_path_fcu(&entry, &sysroot_dir(), &cache, 2).unwrap();
+    assert!(report.error_count > 0, "{:?}", report.diagnostics);
+    fs::write(
+        &entry,
+        r#"
+struct Values {
+    const N: i32 = 42;
+    pub const ptr: *i32 = N.ref;
+}
+pub fn main() -> i32 = Values.ptr.*;
+"#,
+    )
+    .unwrap();
+    build_path_fcu(
+        &entry,
+        &sysroot_dir(),
+        &cache,
+        &exe,
+        FcuBuildOptions::default(),
+    )
+    .expect("build address of associated storage");
+    assert_eq!(Command::new(&exe).status().unwrap().code(), Some(42));
+}

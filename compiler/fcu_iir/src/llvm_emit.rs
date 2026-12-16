@@ -5267,6 +5267,31 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let gname = crate::symbol::static_symbol(self.fcu, decl, pointee_term).ok_or_else(
                     || EmitError::MalformedUnit("missing static symbol origin".into()),
                 )?;
+                if let Some(cv) = self.fcu.decls.consts.get(decl.0) {
+                    if cv.ty != pointee_term {
+                        return Err(EmitError::MalformedUnit(
+                            "constant address type mismatch".into(),
+                        ));
+                    }
+                    let phys = lower_term_with_subst(self.fcu, pointee_term, &[], 0);
+                    let init =
+                        self.emit_const_term_for_phys(cv.val, &phys, 0)
+                            .ok_or_else(|| {
+                                EmitError::MalformedUnit(
+                                    "unsupported global constant initializer".into(),
+                                )
+                            })?;
+                    return Ok(self
+                        .sink
+                        .define_global_with_init(&gname, pointee_ty, init, true));
+                }
+                if self.fcu.decls.meta(decl).is_some_and(|m| {
+                    matches!(m.kind, fcu::DeclKind::Const | fcu::DeclKind::AssocConst)
+                }) {
+                    return Err(EmitError::MalformedUnit(
+                        "missing global constant initializer".into(),
+                    ));
+                }
                 if let Some(st) = self.fcu.decls.statics.get(decl.0) {
                     if st.init != TermId::VAL_UNIT && st.init != TermId::ANY_TYPE {
                         let phys = lower_term_with_subst(self.fcu, pointee_term, &[], 0);

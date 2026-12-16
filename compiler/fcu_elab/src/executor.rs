@@ -646,10 +646,7 @@ impl FcuElabExecutor {
         // Fast path for runtime global singleton pointer constants (`pub const default: *Alloc = GLOBAL.ref;`).
         if matches!(item.kind, OwnedItemKind::Const { .. })
             && matches!(pt.fcu.pool.view(declared_ty), TermData::Pointer(_))
-            && matches!(
-                file.expr(*init).kind,
-                crate::hir_repr::OwnedExprKind::Ref(_)
-            )
+            && let OwnedExprKind::Ref(place) = file.expr(*init).kind
         {
             let is_default_alloc = item.name == "default"
                 && pt
@@ -665,10 +662,57 @@ impl FcuElabExecutor {
             let origin = if is_default_alloc {
                 fcu::GlobalRuntimeOrigin::DefaultAllocator
             } else {
-                fcu::GlobalRuntimeOrigin::ConstAddr {
-                    decl,
-                    ty: declared_ty,
+                // A pointer binding names its referent, not an extra object
+                // containing a pointer. Aliases of one object must agree.
+                let span = file.expr(place).span;
+                let invalid = "expected an addressable constant or static";
+                let target = crate::sigs::resolve_expr_to_decl(pt, &file, place)
+                    .or_else(|| {
+                        let OwnedExprKind::UnresolvedIdent(name) = &file.expr(place).kind else {
+                            return None;
+                        };
+                        file.items
+                            .iter()
+                            .find(|member| {
+                                member.parent_decl == item.parent_decl && &member.name == name
+                            })
+                            .map(|member| member.decl_id)
+                    })
+                    .ok_or_else(|| {
+                        crate::sigs::sig_error(pt.fcu, unit, file.file_id, span, invalid)
+                    })?;
+                let (origin, ty) = match pt.fcu.decls.meta(target).map(|m| m.kind) {
+                    Some(fcu::DeclKind::Static) => (
+                        GlobalRuntimeOrigin::StaticAddr(target),
+                        pt.ensure_static_decl(target, self)?.ty,
+                    ),
+                    Some(fcu::DeclKind::Const | fcu::DeclKind::AssocConst) => (
+                        GlobalRuntimeOrigin::ConstAddr {
+                            decl: target,
+                            ty: declared_ty,
+                        },
+                        pt.ensure_const_val(target, self)?.ty,
+                    ),
+                    _ => {
+                        return Err(crate::sigs::sig_error(
+                            pt.fcu,
+                            unit,
+                            file.file_id,
+                            span,
+                            invalid,
+                        ));
+                    }
+                };
+                if pt.fcu.pool.intern_term(pt.tid, &TermKey::Pointer(ty)) != declared_ty {
+                    return Err(crate::sigs::sig_error(
+                        pt.fcu,
+                        unit,
+                        file.file_id,
+                        span,
+                        "global address does not match the declared pointer type",
+                    ));
                 }
+                origin
             };
             let gid = pt.fcu.runtime_origins.get_or_intern(origin);
             let val = pt

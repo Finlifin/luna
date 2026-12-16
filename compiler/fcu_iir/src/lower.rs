@@ -9821,8 +9821,12 @@ impl<'a> UnitLowerer<'a> {
                     .push_inst(IirOp::VariantUnit, pack2(decl.0, vidx), ty, span))
             }
             TermData::RuntimeGlobal(gid) => {
-                if let Some(fcu::GlobalRuntimeOrigin::StaticAddr(static_decl)) =
-                    self.fcu.runtime_origins.origin(gid)
+                if let Some(
+                    fcu::GlobalRuntimeOrigin::StaticAddr(static_decl)
+                    | fcu::GlobalRuntimeOrigin::ConstAddr {
+                        decl: static_decl, ..
+                    },
+                ) = self.fcu.runtime_origins.origin(gid)
                 {
                     self.register_static(static_decl);
                     Ok(self

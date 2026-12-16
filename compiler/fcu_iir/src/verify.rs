@@ -459,7 +459,10 @@ impl<'a> VerifyCtx<'a> {
                 });
                 continue;
             };
-            if !matches!(meta.kind, DeclKind::Static | DeclKind::Const) {
+            if !matches!(
+                meta.kind,
+                DeclKind::Static | DeclKind::Const | DeclKind::AssocConst
+            ) {
                 self.errors.push(IirVerifyError::InvalidTableIndex {
                     inst: IirId::NONE,
                     table: "statics",
@@ -467,6 +470,10 @@ impl<'a> VerifyCtx<'a> {
                     len: decl_count,
                 });
                 continue;
+            }
+            if let Some(cv) = self.fcu.decls.consts.get(decl.0) {
+                self.check_term(&format!("constant[{i}].ty"), cv.ty, 0);
+                self.check_term(&format!("constant[{i}].init"), cv.val, 0);
             }
             if let Some(st) = self.fcu.decls.statics.get(decl.0) {
                 self.check_term(&format!("static[{i}].ty"), st.ty, 0);
@@ -1933,12 +1940,12 @@ impl<'a> VerifyCtx<'a> {
             }
             IirInstView::DropTraitObject { local, .. } => self.check_local(id, *local),
             IirInstView::StaticAddr(decl) => {
-                if !self
-                    .fcu
-                    .decls
-                    .meta(*decl)
-                    .is_some_and(|m| matches!(m.kind, DeclKind::Static | DeclKind::Const))
-                {
+                if !self.fcu.decls.meta(*decl).is_some_and(|m| {
+                    matches!(
+                        m.kind,
+                        DeclKind::Static | DeclKind::Const | DeclKind::AssocConst
+                    )
+                }) {
                     self.errors.push(IirVerifyError::InvalidTableIndex {
                         inst: id,
                         table: "statics",
