@@ -236,6 +236,12 @@ impl Function {
         Value { module: self.module, function: self.raw, raw: raw }
     }
 
+    pub fn zero(self, ty: LlvmType) -> &self !LlvmErr Value {
+        return error LlvmErr.ContextMismatch while ty.context.raw.* != self.module.context.*.raw.*;
+        let raw = unsafe { self.module.context.*.api.*.LLVMConstNull.get()(ty.raw) }
+        Value { module: self.module, function: self.raw, raw: raw }
+    }
+
     pub fn constant_of(self, ty: LlvmType, bits: u64) -> &self !LlvmErr Value {
         return error LlvmErr.ContextMismatch while ty.context.raw.* != self.module.context.*.raw.*;
         require_integer(self.module.context.*.api.*, ty.raw)!;

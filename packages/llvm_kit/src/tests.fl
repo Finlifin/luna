@@ -326,8 +326,11 @@ fn aggregates() -> !LlvmErr void {
     expect(builder.aggregate(g, pair, nonconstant.as_slice()) matches error LlvmErr.Parameter);
     expect(builder.aggregate(g, pair, wrong.as_slice()) matches error LlvmErr.Width);
     expect(builder.aggregate(g, pair, parts.as_slice()) matches error LlvmErr.FunctionMismatch);
+    expect(g.zero(other.pointer()) matches error LlvmErr.ContextMismatch);
+    let empty = g.zero(pair)!;
+    let empty_size = builder.extract(empty, 1u32)!;
     let rebuilt = builder.aggregate(g, pair, values.as_slice())!;
-    builder.ret(builder.extract(rebuilt, 1u32)!)!;
+    builder.ret(builder.add(builder.extract(rebuilt, 1u32)!, empty_size)!)!;
     expect(builder.aggregate(g, pair, values.as_slice()) matches error LlvmErr.Terminated);
     m.verify()!;
     let ir = m.ir();

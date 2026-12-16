@@ -155,6 +155,9 @@ typealias LLVMStructGetTypeAtIndexFn =
 typealias LLVMBuildInsertValueFn =
     ^attrs.abi(.c)
     unsafe fn(Handle, Handle, Handle, u32, *u8) -> Handle;
+typealias LLVMConstNullFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> Handle;
 typealias LLVMBuildRetFn =
     ^attrs.abi(.c)
     unsafe fn(Handle, Handle) -> Handle;
@@ -269,6 +272,7 @@ pub struct Llvm {
     LLVMGetUndef: Binding<LLVMGetUndefFn>,
     LLVMStructGetTypeAtIndex: Binding<LLVMStructGetTypeAtIndexFn>,
     LLVMBuildInsertValue: Binding<LLVMBuildInsertValueFn>,
+    LLVMConstNull: Binding<LLVMConstNullFn>,
     LLVMBuildRet: Binding<LLVMBuildRetFn>,
     LLVMVerifyModule: Binding<LLVMVerifyModuleFn>,
     LLVMPrintModuleToString: Binding<LLVMPrintModuleToStringFn>,
@@ -459,6 +463,9 @@ impl Llvm {
                 _ => return error LlvmErr.Symbol,
             },
             LLVMBuildInsertValue: lib.require("LLVMBuildInsertValue", LLVMBuildInsertValueFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMConstNull: lib.require("LLVMConstNull", LLVMConstNullFn)! {
                 _ => return error LlvmErr.Symbol,
             },
             LLVMBuildRet: lib.require("LLVMBuildRet", LLVMBuildRetFn)! {
