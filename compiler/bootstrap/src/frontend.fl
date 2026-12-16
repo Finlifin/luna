@@ -118,7 +118,7 @@ impl Program {
 }
 
 struct ParameterSource {
-    effects: u8,
+    effects: usize,
     contextual: bool,
     early: bool,
     name: usize,
@@ -142,7 +142,7 @@ enum DefaultValue {
 derive Clone, Copy for DefaultValue;
 
 pub struct Parameter {
-    effects: u8,
+    effects: usize,
     early: bool,
     name: usize,
     fallback: ?DefaultValue,
@@ -357,6 +357,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
     let contracts = Vec<Vec<Signature>>.new();
     let signatures = Vec<Signature>.new();
     let types = Vec<TypeUse>.new();
+    let pending = Vec<AccessNode>.new();
     let names = Vec<ParameterSource>.new();
     let params = Vec<ValueType>.new();
     let scope = Namespace.new();
@@ -590,7 +591,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                             }
                         }
                     }
-                    names.push(ParameterSource { effects: 0u8, contextual: contextual, early: early, name: param_start, fallback: fallback });
+                    names.push(ParameterSource { effects: 0usize, contextual: contextual, early: early, name: param_start, fallback: fallback });
                     break while take(s, p.ref, ")");
                     expect(s, p.ref, ",");
                     break while take(s, p.ref, ")");
@@ -643,7 +644,9 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                     if contract.is_some() or is_pure {
                         s.reject(p, "unsupported outcomes on trait or pure function");
                     }
-                    effect_bound = parse_outcomes(s, p.ref, names.as_slice(), first);
+                    let (mask, after) = parse_outcomes(s, p, names.as_slice(), first, pending.ref);
+                    p = after;
+                    effect_bound = mask;
                     let _ = take(s, p.ref, ",");
                 }
             }
@@ -767,8 +770,13 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
         let first = params.len();
         for j in sig.first.*..sig.first.* + sig.count.* {
             let ty = types[j].resolve_in(scope.ref, files, sig.owner.*, sig.clause.*, variables.as_slice(), subject);
-            if names[j].effects.* != 0u8 {
-                let .pointer(_) = ty else { files[sig.owner.*].input().reject(names[j].name.*, "expected pointer view"); }
+            var source = names[j].effects.*;
+            var effects = 0usize;
+            while source != 0usize {
+                let item = pending[source - 1usize].*;
+                let path = paths.resolve(scope.ref, files[sig.owner.*].input(), item.path, ty);
+                effects = paths.add_access(effects, path, item.mask);
+                source = item.next_node;
             }
             let early = names[j].early.*;
             if early and ty != ValueType.boolean and ty != ValueType.text and ty.integer_kind().is_none() {
@@ -789,7 +797,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 },
                 _ => {},
             }
-            parameters.push(Parameter { effects: names[j].effects.*, early: early, name: names[j].name.*, fallback: fallback });
+            parameters.push(Parameter { effects: effects, early: early, name: names[j].name.*, fallback: fallback });
             params.push(ty);
         }
         let result = sig.result match {
@@ -879,7 +887,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 let .runtime(_, ty) = env[j].* else { continue; }
                 let (pos, _) = scope.value_slot(original.clause.unwrap(), j).unwrap();
                 params.push(ty);
-                parameters.push(Parameter { effects: 0u8, early: false, name: pos, fallback: null });
+                parameters.push(Parameter { effects: 0usize, early: false, name: pos, fallback: null });
                 concrete.count += 1usize;
             }
             let result? = scope.substitute(files, original.result, bindings.as_slice()) else { s.reject(original.start, "unresolved result"); }
@@ -2794,13 +2802,42 @@ struct Segment {
 
 derive Clone, Copy for Segment;
 
+struct AccessNode {
+    path: usize,
+    mask: u8,
+    next_node: usize,
+}
+
+derive Clone, Copy for AccessNode;
+
 struct Paths {
+    accesses: Vec<AccessNode>,
     nodes: Vec<Segment>,
     dependencies: Vec<?usize>,
 }
 
 impl Paths {
-    fn new() -> Self = Paths { nodes: Vec<Segment>.new(), dependencies: Vec<?usize>.new() }
+    fn new() -> Self = Paths { accesses: Vec<AccessNode>.new(), nodes: Vec<Segment>.new(), dependencies: Vec<?usize>.new() }
+
+    -- Only a bound on an ancestor of the accessed field contributes.
+    fn covers(*self, head: usize, path: usize, mask: u8) -> bool {
+        var cursor = head;
+        var allowed = 0u8;
+        while cursor != 0usize {
+            let item = self.accesses[cursor - 1usize].*;
+            if self.common(item.path, path) == item.path {
+                allowed = builtin.math.bit_or(allowed, item.mask);
+            }
+            cursor = item.next_node;
+        }
+        builtin.math.bit_or(allowed, mask) == allowed
+    }
+
+    fn add_access(*self, head: usize, path: usize, mask: u8) -> usize {
+        return head while self.covers(head, path, mask);
+        self.accesses.push(AccessNode { path: path, mask: mask, next_node: head });
+        self.accesses.len()
+    }
 
     fn prepend(*self, field: usize, tail: usize) -> usize {
         for i in 0usize..self.nodes.len() {
@@ -3136,7 +3173,9 @@ const KILL: u8 = 4;
 const SYSTEM: u8 = 8;
 const UNKNOWN: u8 = 16;
 
-fn parse_outcomes(s: Input, p: *usize, params: Slice<ParameterSource>, first: usize) -> u8 {
+fn parse_outcomes(s: Input, offset: usize, params: Slice<ParameterSource>, first: usize, pending: *Vec<AccessNode>) -> Tuple<u8, usize> {
+    var cursor = offset;
+    let p = cursor.ref;
     var effects = 0u8;
     while true {
         let pos = p.*;
@@ -3174,7 +3213,12 @@ fn parse_outcomes(s: Input, p: *usize, params: Slice<ParameterSource>, first: us
                     if i == params.len() {
                         s.reject(pos, "unknown memory view");
                     }
-                    params[i].effects.* = builtin.math.bit_or(params[i].effects.*, mask);
+                    let start = p.*;
+                    while take(s, p, ".") {
+                        let _ = identifier(s, p);
+                    }
+                    pending.push(AccessNode { path: start, mask: mask, next_node: params[i].effects.* });
+                    params[i].effects.* = pending.len();
                 }
                 break while take(s, p, ")");
                 expect(s, p, ",");
@@ -3182,7 +3226,7 @@ fn parse_outcomes(s: Input, p: *usize, params: Slice<ParameterSource>, first: us
         }
         break while not take(s, p, "and");
     }
-    effects
+    (effects, cursor)
 }
 
 fn merge_effects(slot: *u8, mask: u8) -> bool {
@@ -3201,13 +3245,15 @@ fn check_outcomes(
     contracts: Slice<Vec<Signature>>,
 ) {
     let ambient = Vec<u8>.new();
-    let inputs = Vec<u8>.new();
+    let read_access = paths.add_access(0usize, 0usize, READ);
+    let modify_access = paths.add_access(0usize, 0usize, builtin.math.bit_or(READ, WRITE));
+    let inputs = Vec<usize>.new();
     var bounded = false;
     for i in 0usize..decls.len() {
         ambient.push(0u8);
         bounded = bounded or decls[i].effect_bound.*.is_some();
         for k in 0usize..decls[i].count.* {
-            inputs.push(0u8);
+            inputs.push(0usize);
         }
     }
     return while not bounded;
@@ -3259,39 +3305,53 @@ fn check_outcomes(
                     _ => continue,
                 }
                 for k in 0usize..count {
-                    var mask = READ;
+                    var cursor = read_access;
                     var value = direct;
                     target match {
                         index? => {
                             value = body.args[first + k].*;
                             let callee = decls[index].*;
                             let slot = callee.first + k;
-                            mask = inputs[slot].*;
+                            cursor = inputs[slot].*;
                             if callee.boundary and not callee.is_pure {
                                 if callee.effect_bound.is_some() {
-                                    mask = parameters[slot].effects.*;
+                                    cursor = parameters[slot].effects.*;
                                 } else if contains_pointer(scope, body.types[value].*) {
-                                    mask = builtin.math.bit_or(READ, WRITE);
+                                    cursor = modify_access;
                                 }
                             }
                         },
                         null => {},
                     }
-                    continue while mask == 0u8;
+                    continue while cursor == 0usize;
                     let origins = roots(scope, body, decls, paths, value, .access = true);
                     if origins.is_empty() {
                         changed = merge_effects(ambient[i], UNKNOWN) or changed;
                     }
-                    for m in 0usize..origins.len() {
-                        body.ops[origins[m].source.*].* match {
-                            .param(index, _) => changed = merge_effects(inputs[d.first + index], mask) or changed,
-                            .address(_, _, _) => {},
-                            .global(_, _) => {
-                                if mask != READ {
-                                    changed = merge_effects(ambient[i], UNKNOWN) or changed;
-                                }
-                            },
-                            _ => changed = merge_effects(ambient[i], UNKNOWN) or changed,
+                    while cursor != 0usize {
+                        let item = paths.accesses[cursor - 1usize].*;
+                        cursor = item.next_node;
+                        let mask = item.mask;
+                        for m in 0usize..origins.len() {
+                            body.ops[origins[m].source.*].* match {
+                                .param(index, _) => {
+                                    let path = paths.append(origins[m].path.*, item.path);
+                                    let slot = d.first + index;
+                                    let old = inputs[slot].*;
+                                    let updated = paths.add_access(old, path, mask);
+                                    if old != updated {
+                                        inputs[slot].* = updated;
+                                        changed = true;
+                                    }
+                                },
+                                .address(_, _, _) => {},
+                                .global(_, _) => {
+                                    if mask != READ {
+                                        changed = merge_effects(ambient[i], UNKNOWN) or changed;
+                                    }
+                                },
+                                _ => changed = merge_effects(ambient[i], UNKNOWN) or changed,
+                            }
                         }
                     }
                 }
@@ -3307,8 +3367,13 @@ fn check_outcomes(
         }
         for k in d.first..d.first + d.count {
             let allowed = parameters[k].effects.*;
-            if builtin.math.bit_or(allowed, inputs[k].*) != allowed {
-                s.reject(parameters[k].name.*, "parameter access exceeds outcomes");
+            var cursor = inputs[k].*;
+            while cursor != 0usize {
+                let item = paths.accesses[cursor - 1usize].*;
+                if not paths.covers(allowed, item.path, item.mask) {
+                    s.reject(parameters[k].name.*, "parameter access exceeds outcomes");
+                }
+                cursor = item.next_node;
             }
         }
     }

@@ -175,7 +175,26 @@ def projected(view, body, helper=""):
     return PAIR_VIEW + helper + f"pub fn select(p: *Pair) -> &{view} *i32 = {body}; " + PAIR_MAIN
 
 
+def field_read(view, body="p.b.n.*", helper=""):
+    return (
+        PAIR_VIEW + helper + "pub fn select(p: *Pair) -> i32\n"
+        f"where outcomes {view}\n"
+        "{ " + body + " } " + PAIR_MAIN.replace(").*", ")")
+    )
+
+
+GET_N = "pub fn get_n(x: *Leaf) -> i32\nwhere outcomes read(x.n)\n{ x.n.* } "
+
+
 CASES = {
+    "field_read_direct": (field_read("read(p.b.n)"), 42),
+    "field_read_parent": (field_read("read(p.b)"), 42),
+    "field_read_peer": (field_read("read(p.a.n)"), None),
+    "field_read_wrong": (field_read("write(p.b) and read(p.b.m)"), None),
+    "field_read_both": (field_read("read(p.a.n, p.b.n)", "p.b.n.* + p.a.n.*"), 43),
+    "field_read_public": (field_read("read(p.b.n)", "get_n(p.b)", GET_N), 42),
+    "field_read_public_wrong": (field_read("read(p.a.n)", "get_n(p.b)", GET_N), None),
+    "field_read_private": (field_read("read(p.b.n)", "get_n(p.b)", "fn get_n(x: *Leaf) -> i32 = x.n.*; "), 42),
     "return_root_wrong": ("pub fn pick(p: *i32, q: *i32) -> &p *i32 = q; fn main() -> i32 = 0;", None),
     "return_root_missing": ("pub fn pick(p: *i32) -> *i32 = p; fn main() -> i32 = 0;", None),
     "return_path_direct": (projected("p.b.n", "p.b.n"), 42),

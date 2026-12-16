@@ -95,13 +95,13 @@ Safe functions can supply unsafe callbacks. Block exit restores the outer
 safety context. The bootstrap still applies its ordinary move and view
 checks inside unsafe blocks.
 
-Explicit outcomes can bound access to pointer parameters and the heap
+Explicit outcomes can bound access to pointer parameters, nested fields and the heap
 with read, write, modify and kill, combined with system or empty_effect.
 The checker tracks dereferences and propagates call effects to argument
 roots until recursive summaries stabilize. Public calls use signature
 bounds. Private calls use inferred effects. Unproven external reads and
 unknown callback effects fail explicit bounds. The current IR stores only
-to private slots. Projected views, spec functions, external stores,
+to private slots. Spec functions, external stores,
 cleanup and trait outcome contracts remain open.
 
 Runtime pure functions check direct callees transitively, including
