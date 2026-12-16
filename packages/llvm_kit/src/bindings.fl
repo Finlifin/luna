@@ -176,6 +176,9 @@ typealias LLVMABISizeOfTypeFn =
 typealias LLVMABIAlignmentOfTypeFn =
     ^attrs.abi(.c)
     unsafe fn(Handle, Handle) -> u32;
+typealias LLVMBuildIntCast2Fn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, i32, *u8) -> Handle;
 typealias LLVMBuildRetFn =
     ^attrs.abi(.c)
     unsafe fn(Handle, Handle) -> Handle;
@@ -297,6 +300,7 @@ pub struct Llvm {
     LLVMArrayType2: Binding<LLVMArrayType2Fn>,
     LLVMABISizeOfType: Binding<LLVMABISizeOfTypeFn>,
     LLVMABIAlignmentOfType: Binding<LLVMABIAlignmentOfTypeFn>,
+    LLVMBuildIntCast2: Binding<LLVMBuildIntCast2Fn>,
     LLVMBuildRet: Binding<LLVMBuildRetFn>,
     LLVMVerifyModule: Binding<LLVMVerifyModuleFn>,
     LLVMPrintModuleToString: Binding<LLVMPrintModuleToStringFn>,
@@ -508,6 +512,9 @@ impl Llvm {
                 _ => return error LlvmErr.Symbol,
             },
             LLVMABIAlignmentOfType: lib.require("LLVMABIAlignmentOfType", LLVMABIAlignmentOfTypeFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildIntCast2: lib.require("LLVMBuildIntCast2", LLVMBuildIntCast2Fn)! {
                 _ => return error LlvmErr.Symbol,
             },
             LLVMBuildRet: lib.require("LLVMBuildRet", LLVMBuildRetFn)! {

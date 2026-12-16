@@ -483,6 +483,18 @@ impl Builder {
         self.check_open()
     }
 
+    -- Widen according to the source signedness. Narrowing keeps the low bits.
+    pub fn integer_cast(*self, value: Value, target: LlvmType, signed: bool) -> &value !LlvmErr Value {
+        self.check(value)!;
+        return error LlvmErr.ContextMismatch while target.context.raw.* != value.module.context.*.raw.*;
+        let api = value.module.context.*.api.*;
+        require_integer(api, unsafe { api.LLVMTypeOf.get()(value.raw) })!;
+        require_integer(api, target.raw)!;
+        let flag = if signed { 1i32 } else { 0i32 }
+        let raw = unsafe { api.LLVMBuildIntCast2.get()(self.raw.*, value.raw, target.raw, flag, "\0".ptr()) }
+        Value { module: value.module, function: value.function, raw: raw }
+    }
+
     pub fn compare(*self, pred: IntPredicate, lhs: Value, rhs: Value) -> &lhs !LlvmErr Value {
         self.check_pair(lhs, rhs)!;
         let api = lhs.module.context.*.api.*;

@@ -31,6 +31,10 @@ the same module as the left operand. It survives dropping the builder, so the
 caller can resume the function with a new builder as in the example. A return
 closes the block for all builders.
 
+`Builder.integer_cast(value, target, signed)` checks both integer types and
+their owners. The source signedness selects sign or zero extension. Narrowing
+preserves the low bits. Equal widths preserve the bit pattern.
+
 The API supports integer constants, addition, subtraction,
 multiplication, direct calls and return. `Builder.call` accepts a function
 from the same module and a slice of caller values matching the callee's

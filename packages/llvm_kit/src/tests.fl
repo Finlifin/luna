@@ -425,3 +425,36 @@ test native_aggregate_layout {
         _ => fail(),
     };
 }
+
+fn integer_casts() -> !LlvmErr void {
+    let lib = Llvm.system_library()!;
+    let api = unsafe { Llvm.load(lib.ref) }!;
+    let ctx = Context.new(api.ref);
+    let other = Context.new(api.ref);
+    let module = ctx.module("casts")!;
+    let byte = ctx.integer(8u32)!;
+    let word = ctx.integer(32u32)!;
+    let f = module.function("cast", byte, 1u32)!;
+    let b = f.entry().builder();
+    let x = f.parameter(0u32)!;
+    expect(b.integer_cast(x, other.integer(32u32)!, false) matches error LlvmErr.ContextMismatch);
+    expect(b.integer_cast(x, ctx.pointer(), true) matches error LlvmErr.Width);
+    expect(b.integer_cast(f.global_bytes("x"), word, true) matches error LlvmErr.Width);
+    let a = b.integer_cast(x, word, true)!;
+    let c = b.integer_cast(x, word, false)!;
+    let y = b.integer_cast(b.add(a, c)!, byte, false)!;
+    b.ret(b.integer_cast(y, byte, true)!)!;
+    expect(b.integer_cast(x, word, false) matches error LlvmErr.Terminated);
+    module.verify()!;
+    let message = module.ir();
+    let ir = message.as_str()!;
+    expect(ir.contains("sext i8"));
+    expect(ir.contains("zext i8"));
+    expect(ir.contains("trunc i32"));
+}
+
+test checked_integer_casts {
+    integer_casts()! {
+        _ => fail(),
+    };
+}
