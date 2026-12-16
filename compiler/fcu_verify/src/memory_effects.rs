@@ -809,6 +809,12 @@ fn reanchor_valid_deps(
     deps
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PathFact {
+    Local(LocalIdx),
+    Entry(ExprId),
+}
+
 #[derive(Clone, Debug)]
 struct TwoGraphState {
     env_param_nodes: Vec<ResourceNodeId>,
@@ -841,7 +847,7 @@ struct TwoGraphState {
     constant_node: ResourceNodeId,
     /// Path-sensitive boolean facts established by dominating `if` conditions (and surviving
     /// early-return guards), invalidated on reassignment of the tracked local.
-    path_facts: SmallVec<[(LocalIdx, bool); 4]>,
+    path_facts: SmallVec<[(PathFact, bool); 4]>,
     diverged: bool,
 }
 
@@ -1337,7 +1343,7 @@ impl TwoGraphState {
         self.path_facts.retain(|f| other.path_facts.contains(f));
     }
 
-    fn set_path_fact(&mut self, local: LocalIdx, value: bool) {
+    fn set_path_fact(&mut self, local: PathFact, value: bool) {
         if let Some(slot) = self.path_facts.iter_mut().find(|(l, _)| *l == local) {
             slot.1 = value;
         } else {
@@ -1346,7 +1352,8 @@ impl TwoGraphState {
     }
 
     fn clear_path_fact(&mut self, local: LocalIdx) {
-        self.path_facts.retain(|(l, _)| *l != local);
+        self.path_facts
+            .retain(|(l, _)| *l != PathFact::Local(local));
     }
 }
 
@@ -1425,8 +1432,9 @@ struct MemoryVerifier<'a, 'fcu> {
     view_protocol_traits: SmallVec<[DeclId; 4]>,
     /// Footprints paired with the active boolean `path_facts` at the point they occurred,
     /// used to verify conditional `outcomes case <cond> => ...` contracts path-sensitively.
-    guarded_footprints: Vec<(FootprintEntry, SmallVec<[(LocalIdx, bool); 4]>)>,
+    guarded_footprints: Vec<(FootprintEntry, SmallVec<[(PathFact, bool); 4]>)>,
     /// First source expression / drop / callee provenance for each recorded `FootprintEntry`.
+    matched_conditions: FxHashSet<ExprId>,
     footprint_sites: FxHashMap<FootprintEntry, FootprintSite>,
     /// First `(return_expr, dep_origin_expr)` recorded for each `ReachabilityEdge`.
     reach_sites: FxHashMap<ReachabilityEdge, (ExprId, ExprId)>,
@@ -1530,7 +1538,7 @@ struct LoopFixpointSnapshot {
         )>,
     >,
     initialized_statics: Vec<DeclId>,
-    path_facts: Vec<(LocalIdx, bool)>,
+    path_facts: Vec<(PathFact, bool)>,
 }
 
 impl LoopFixpointSnapshot {
@@ -1587,7 +1595,7 @@ impl LoopFixpointSnapshot {
         let mut initialized_statics: Vec<DeclId> =
             state.initialized_statics.iter().copied().collect();
         initialized_statics.sort();
-        let mut path_facts: Vec<(LocalIdx, bool)> = state.path_facts.iter().copied().collect();
+        let mut path_facts: Vec<(PathFact, bool)> = state.path_facts.iter().copied().collect();
         path_facts.sort();
 
         Self {
@@ -2921,17 +2929,17 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         });
     }
 
-    fn extract_bool_fact(&self, expr: ExprId) -> Option<(LocalIdx, bool)> {
+    fn extract_bool_fact(&self, expr: ExprId) -> Option<(PathFact, bool)> {
         if expr.is_none() || expr.index() >= self.body.node_count() {
             return None;
         }
         match self.body.expr_view(expr) {
-            ExprView::Local(l) => Some((l, true)),
+            ExprView::Local(l) => Some((PathFact::Local(l), true)),
             ExprView::Not(inner) => self.extract_bool_fact(inner).map(|(l, v)| (l, !v)),
             ExprView::ScalarEq(lhs, rhs) => {
                 match (self.body.expr_view(lhs), self.body.expr_view(rhs)) {
                     (ExprView::Local(l), ExprView::LitBool(b))
-                    | (ExprView::LitBool(b), ExprView::Local(l)) => Some((l, b)),
+                    | (ExprView::LitBool(b), ExprView::Local(l)) => Some((PathFact::Local(l), b)),
                     _ => None,
                 }
             }
@@ -2942,10 +2950,147 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
     }
 
+    // Resolve a local scalar observation only when it returns the value
+    // of a structural field directly. A pointer obtained by following
+    // another allocation cannot serve as evidence about this receiver.
+    fn observation(&mut self, callee: ExprId, receiver: ExprId) -> Option<(usize, Projection)> {
+        let decl = extract_direct_callee_decl(self.body, callee)?;
+        let meta = self.pt.fcu.decls.meta(decl)?;
+        if meta.module != self.caller_module
+            || !meta.flags.contains(DeclFlags::IS_SPEC)
+            || decl == self.body.header.decl
+        {
+            return None;
+        }
+        let spec = self
+            .provider
+            .body_for(self.pt, VerifyKey::Decl(decl))
+            .ok()??;
+        let body = spec.as_ref().as_ref();
+        let mut root = spec.root;
+        while root.is_some() {
+            match body.expr_view(root) {
+                ExprView::Return(e) => root = e,
+                ExprView::Block { statements, result } if statements.is_empty() => root = result,
+                ExprView::ReadPtr(pointer) => {
+                    let (0, path) =
+                        self.input_projection(body, pointer, &mut FxHashMap::default())?
+                    else {
+                        return None;
+                    };
+                    let (slot, base) =
+                        self.input_projection(self.body, receiver, &mut FxHashMap::default())?;
+                    return Some((slot, base.project(&path)));
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn matches_entry(
+        &mut self,
+        state: &TwoGraphState,
+        actual: ExprId,
+        expected: ExprId,
+        fuel: &mut usize,
+    ) -> bool {
+        if actual.is_none()
+            || expected.is_none()
+            || *fuel == 0
+            || self.body.ty(actual) != self.body.ty(expected)
+        {
+            return false;
+        }
+        *fuel -= 1;
+        let operands = match (self.body.expr_view(actual), self.body.expr_view(expected)) {
+            (ExprView::Local(local), _)
+                if local.index() >= self.body.header.param_count as usize =>
+            {
+                if self.body.locals[local.index()]
+                    .flags
+                    .contains(body_ir::LocalFlags::MUTABLE)
+                {
+                    return false;
+                }
+                let decl = state.nodes[state.local_nodes[local.index()].0 as usize].decl_expr;
+                if decl.is_none() {
+                    return false;
+                }
+                let ExprView::Let { binding, value } = self.body.expr_view(decl) else {
+                    return false;
+                };
+                return binding == local && self.matches_entry(state, value, expected, fuel);
+            }
+            (ExprView::Local(a), ExprView::Local(b)) => return a == b,
+            (ExprView::LitI64(a), ExprView::LitI64(b)) => return a == b,
+            (ExprView::LitU64(a), ExprView::LitU64(b)) => return a == b,
+            (ExprView::ReadPtr(ptr), call) => {
+                let Some(origin) = self.input_projection(self.body, ptr, &mut FxHashMap::default())
+                else {
+                    return false;
+                };
+                let observed = match call {
+                    ExprView::CallSimple { callee, arguments } if arguments.iter().count() == 1 => {
+                        self.observation(callee, arguments.iter().next().unwrap())
+                    }
+                    ExprView::Call {
+                        callee, arguments, ..
+                    } if arguments.iter().count() == 1 => {
+                        self.observation(callee, arguments.iter().next().unwrap().value)
+                    }
+                    _ => None,
+                };
+                return observed == Some(origin);
+            }
+            (ExprView::ScalarLe(a, b), ExprView::ScalarLe(x, y))
+            | (ExprView::ScalarLt(a, b), ExprView::ScalarLt(x, y))
+            | (ExprView::ScalarGe(a, b), ExprView::ScalarGe(x, y))
+            | (ExprView::ScalarGt(a, b), ExprView::ScalarGt(x, y))
+            | (ExprView::ScalarEq(a, b), ExprView::ScalarEq(x, y)) => (a, b, x, y),
+            (
+                ExprView::IntBinary { op, left, right },
+                ExprView::IntBinary {
+                    op: rhs_op,
+                    left: x,
+                    right: y,
+                },
+            ) if op == rhs_op => (left, right, x, y),
+            _ => return false,
+        };
+        let (a, b, x, y) = operands;
+        self.matches_entry(state, a, x, fuel) && self.matches_entry(state, b, y, fuel)
+    }
+
+    fn branch_fact(&mut self, state: &TwoGraphState, expr: ExprId) -> Option<(PathFact, bool)> {
+        if let Some(fact) = self.extract_bool_fact(expr) {
+            return Some(fact);
+        }
+        let CompactOutcomesRef::Conditional { cases, .. } = self.body.contracts.outcomes? else {
+            return None;
+        };
+        if self.suppress_loop_diags
+            || self
+                .output
+                .footprint
+                .iter()
+                .any(|fp| fp.kind != FootprintKind::Read)
+        {
+            return None;
+        }
+        for case in cases {
+            if self.matches_entry(state, expr, case.condition, &mut 128) {
+                self.matched_conditions.insert(case.condition);
+                return Some((PathFact::Entry(case.condition), true));
+            }
+        }
+        None
+    }
+
     fn record_footprint_guarded(
         &mut self,
         entry: FootprintEntry,
-        facts: &[(LocalIdx, bool)],
+        facts: &[(PathFact, bool)],
         site: FootprintSite,
     ) {
         self.record_footprint(entry.clone());
@@ -4169,7 +4314,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 }
                 let mut then_state = state.clone();
                 let mut else_state = state.clone();
-                if let Some((cond_local, cond_val)) = self.extract_bool_fact(condition) {
+                if let Some((cond_local, cond_val)) = self.branch_fact(state, condition) {
                     then_state.set_path_fact(cond_local, cond_val);
                     else_state.set_path_fact(cond_local, !cond_val);
                 }
@@ -11754,7 +11899,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 CompactOutcomesRef::Conditional { cases, source } => {
                     let mut case_entries: SmallVec<
                         [(
-                            Option<(LocalIdx, bool)>,
+                            Option<(PathFact, bool)>,
                             bool,
                             Vec<FootprintEntry>,
                             Option<String>,
@@ -11767,7 +11912,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         let cond_fact = if is_else {
                             None
                         } else {
-                            self.extract_bool_fact(c.condition)
+                            self.extract_bool_fact(c.condition).or_else(|| {
+                                self.matched_conditions
+                                    .contains(&c.condition)
+                                    .then_some((PathFact::Entry(c.condition), true))
+                            })
                         };
                         if cond_fact.is_some() {
                             has_tracked_bool_cond = true;
@@ -12352,6 +12501,7 @@ pub fn verify_memory_effects(
         proven_copy_rigids: affine.proven_copy_rigids.clone(),
         view_protocol_traits,
         guarded_footprints: Vec::new(),
+        matched_conditions: FxHashSet::default(),
         footprint_sites: FxHashMap::default(),
         reach_sites: FxHashMap::default(),
         impure_call_site: None,

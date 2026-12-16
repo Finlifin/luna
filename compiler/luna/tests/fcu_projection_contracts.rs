@@ -27,6 +27,41 @@ fn projection_contracts_preserve_the_root_and_every_field() {
         }
     };
 
+    let capacity = r#"
+struct Buffer { len: usize, cap: usize }
+impl Buffer {
+    spec fn length(*self) -> usize = self.len.*;
+    spec fn capacity(*self) -> usize = self.cap.*;
+    pub fn grow(*self, additional: usize) -> i32
+    where outcomes
+        case:fits self.length() + additional <= self.capacity() => read(self),
+        case:grow else => modify(self),
+    {
+        let size = self.len.*;
+        if size + additional <= self.cap.* { self.cap.* = 0usize; 41 } else { self.cap.* = size + additional; 42 }
+    }
+}
+fn main() -> i32 { var buf = Buffer { len: 1usize, cap: 2usize } buf.grow(2usize) }
+"#;
+    check("write_in_read_case", capacity, 1, &["[E7301]", "case:fits"]);
+    check(
+        "write_in_else",
+        &capacity.replace("self.cap.* = 0usize; ", ""),
+        0,
+        &[],
+    );
+
+    let after_join = capacity.replace(
+        "if size + additional <= self.cap.* { self.cap.* = 0usize; 41 } else { self.cap.* = size + additional; 42 }",
+        "let result = if size + additional <= self.cap.* { 41 } else { 42 } self.cap.* = size; result",
+    );
+    check(
+        "write_after_join",
+        &after_join,
+        1,
+        &["[E7301]", "case:fits"],
+    );
+
     let indexed = r#"
 struct Buffer { data: *i32 }
 impl Buffer {
