@@ -139,6 +139,7 @@ impl Program {
 }
 
 struct ParameterSource {
+    variadic: bool,
     effects: usize,
     contextual: bool,
     early: bool,
@@ -163,6 +164,7 @@ enum DefaultValue {
 derive Clone, Copy for DefaultValue;
 
 pub struct Parameter {
+    variadic: bool,
     pending: usize,
     effects: usize,
     early: bool,
@@ -797,8 +799,9 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 while true {
                     let contextual = take(s, p.ref, "implicit");
                     let early = take(s, p.ref, "comptime");
-                    let optional = not contextual and take(s, p.ref, ".");
-                    if (contextual or optional or early) and (contract.is_some() or strategy.is_some()) {
+                    let variadic = not contextual and take(s, p.ref, "...");
+                    let optional = not contextual and not variadic and take(s, p.ref, ".");
+                    if (contextual or optional or early or variadic) and (contract.is_some() or strategy.is_some()) {
                         s.reject(p, "trait defaults are unsupported");
                     }
                     let address = take(s, p.ref, "*");
@@ -812,7 +815,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                     }
                     var fallback: ?usize = null;
                     if param == "self" {
-                        if contextual or early or optional or not nested or first != names.len() {
+                        if contextual or early or optional or variadic or not nested or first != names.len() {
                             s.reject(param_start, "invalid receiver");
                         }
                         receiver = true;
@@ -836,7 +839,17 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                             }
                         }
                     }
-                    names.push(ParameterSource { effects: 0usize, contextual: contextual, early: early, name: param_start, fallback: fallback });
+                    names
+                        .push(
+                            ParameterSource {
+                                variadic: variadic,
+                                effects: 0usize,
+                                contextual: contextual,
+                                early: early,
+                                name: param_start,
+                                fallback: fallback,
+                            },
+                        );
                     break while take(s, p.ref, ")");
                     expect(s, p.ref, ",");
                     break while take(s, p.ref, ")");
@@ -1311,7 +1324,17 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 },
                 _ => {},
             }
-            parameters.push(Parameter { pending: names[j].effects.*, effects: effects, early: early, name: names[j].name.*, fallback: fallback });
+            parameters
+                .push(
+                    Parameter {
+                        variadic: names[j].variadic.*,
+                        pending: names[j].effects.*,
+                        effects: effects,
+                        early: early,
+                        name: names[j].name.*,
+                        fallback: fallback,
+                    },
+                );
             params.push(ty);
         }
         var logical = 0usize;
@@ -1334,7 +1357,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                         indices.as_slice(),
                     );
             params.push(ty);
-            parameters.push(Parameter { pending: head, effects: effects, early: false, name: pos, fallback: null });
+            parameters.push(Parameter { variadic: false, pending: head, effects: effects, early: false, name: pos, fallback: null });
             logical += 1usize;
         }
         let result = sig.result match {
@@ -1356,7 +1379,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 s.reject(sig.start.*, "expected monomorphic C function");
             }
             for k in first..params.len() {
-                if parameters[k].early.* or not c_scalar(params[k].*) {
+                if parameters[k].early.* or parameters[k].variadic.* or not c_scalar(params[k].*) {
                     s.reject(sig.start.*, "unsupported C parameter");
                 }
             }
@@ -1448,7 +1471,8 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 callback.body = arm.body.*;
                 callback.result = slot.result.*;
                 for j in 0usize..arm.names.len() {
-                    parameters.push(Parameter { pending: 0usize, effects: 0usize, early: false, name: arm.names[j].*, fallback: null });
+                    parameters
+                        .push(Parameter { variadic: false, pending: 0usize, effects: 0usize, early: false, name: arm.names[j].*, fallback: null });
                     params.push(slot.params[j].*);
                 }
                 decls.push(callback);
@@ -2491,7 +2515,7 @@ impl Resolver {
         let types = Vec<ValueType>.new();
         for j in 0usize..d.count {
             let param = self.parameters[d.first + j].*;
-            if param.early or param.fallback.is_some() {
+            if param.early or param.variadic or param.fallback.is_some() {
                 s.reject(self.p.*, "expected positional runtime parameters");
             }
             types.push(self.params[d.first + j].*);
@@ -2742,7 +2766,7 @@ impl Resolver {
                     for i in 0usize..signature.count {
                         let param = self.parameters[signature.first + i].*;
                         var at = param.name;
-                        if param.fallback.is_some() and identifier(self.files[signature.owner].input(), at.ref) == name {
+                        if (param.variadic or param.fallback.is_some()) and identifier(self.files[signature.owner].input(), at.ref) == name {
                             named = i;
                             break;
                         }
@@ -2761,6 +2785,9 @@ impl Resolver {
                     }
                     if positional == signature.count {
                         s.reject(self.p.*, "too many positional arguments");
+                    }
+                    if self.parameters[signature.first + positional].variadic.* {
+                        s.reject(self.p.*, "positional variadic collection requires a collector");
                     }
                     positional += 1usize;
                     positional - 1usize

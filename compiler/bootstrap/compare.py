@@ -490,6 +490,11 @@ fn main() -> i32 {
 }
 """
 
+RUNTIME_PACK = """struct Pack { n: i32 }
+fn read(...args: Pack) -> i32 { args.n }
+fn main() -> i32 { read(.args = Pack { n: 42 }) }
+"""
+
 CT_VARIADIC = """struct Pack { n: i32 }
 pure comptime fn read(...args: Pack) -> i32 { args.n }
 const N: i32 = read(.args = Pack { n: 42 });
@@ -1321,6 +1326,15 @@ fn main() -> i32 { let k = Key {} k.get() }
     "null_join_incompatible": (NULL_JOIN.replace("-> ?Entry", "-> ?i32"), None),
     "ct_variadic_named": (CT_VARIADIC, 42),
     "ct_variadic_fixed": (CT_VARIADIC.replace("...args: Pack", "first: bool, ...args: Pack, .other: bool = false").replace("read(.args", "read(true, .other = true, .args"), 42),
+    "runtime_pack_explicit": (RUNTIME_PACK, 42),
+    "runtime_pack_generic": (
+        "fn keep(...items: T) -> T where T { items } fn main() -> i32 { keep(.items = 42) }", 42),
+    "runtime_pack_mixed": (
+        "struct Pack { n: i32 } fn read(n: i32, ...args: Pack, .inc: i32 = 1) -> i32 { n + args.n + inc } "
+        "fn main() -> i32 { read(.args = Pack { n: 40 }, 1) }", 42),
+    "runtime_pack_wrong": (RUNTIME_PACK.replace("Pack { n: 42 }", "true"), None),
+    "runtime_pack_duplicate": (RUNTIME_PACK.replace("read(.args", "read(.args = Pack { n: 2 }, .args"), None),
+    "runtime_pack_conflict": (RUNTIME_PACK.replace("read(.args", "read(1, .args"), None),
     "ct_variadic_conflict": (CT_VARIADIC.replace("read(.args", "read(1, .args"), None),
     "ct_variadic_duplicate": (CT_VARIADIC.replace("read(.args", "read(.args = Pack { n: 2 }, .args"), None),
     "ct_variadic_wrong": (CT_VARIADIC.replace(".args = Pack { n: 42 }", ".args = false"), None),
