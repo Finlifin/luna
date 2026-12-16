@@ -10273,6 +10273,28 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
                 Ok(self.sink.const_int(expected_ty, vidx as u64, false))
             }
+            TermData::ValListConcat { parts, .. }
+                if matches!(expected_phys, Some(PhysicalLlvmType::Array { .. })) =>
+            {
+                let Some(PhysicalLlvmType::Array { elem, len }) = expected_phys else {
+                    unreachable!()
+                };
+                let parts: Vec<_> = parts.into_iter().collect();
+                if parts.len() as u64 != *len {
+                    return Err(EmitError::MalformedUnit(
+                        "array constant length differs from its physical layout".into(),
+                    ));
+                }
+                let element_type = self.intern_physical_type(elem);
+                let mut value = self.sink.const_undef(expected_ty);
+                for (index, part) in parts.into_iter().enumerate() {
+                    let item = self.emit_const_term_val(part, element_type, Some(elem))?;
+                    value = self
+                        .sink
+                        .build_insert_value(value, item, index as u32, "array_item");
+                }
+                Ok(value)
+            }
             TermData::ValTuple(elems) => {
                 let mut agg = self.sink.const_undef(expected_ty);
                 let field_physes = match expected_phys {

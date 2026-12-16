@@ -400,3 +400,26 @@ pub fn main() -> i32 {
         "LLVM IR output must be byte-for-byte deterministic across independent runs"
     );
 }
+
+#[test]
+fn indexed_constant_arrays_preserve_elements_and_enum_tags() {
+    let source = r#"
+use std.prelude.*;
+enum Mode { first, second, third }
+derive Clone, Copy, Eq for Mode;
+const MODES: Array<Mode, 3> = [Mode.third, Mode.second, Mode.first];
+const VALUES: Array<u32, 3> = [1u32, 4u32, 7u32];
+pub fn main() -> i32 {
+    for i in 0usize..3usize {
+        return 1i32 while VALUES[i].* != 1u32 + i.as(u32) * 3u32;
+        let mode = MODES[i].*;
+        let code = mode match { .first => 2usize, .second => 1usize, .third => 0usize, }
+        return 2i32 while i != code;
+    }
+    0i32
+}
+"#;
+    for level in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_exit_code("constant-array", source, level), 0);
+    }
+}
