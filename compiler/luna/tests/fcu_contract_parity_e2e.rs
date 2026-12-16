@@ -6429,3 +6429,32 @@ fn main() -> i32 {
         build_and_run_at("simd_swap", source, opt);
     }
 }
+
+#[test]
+fn issue_0215_bit_assignment_diagnostics() {
+    with_reject_batch("bit assignment", || {
+        for (tag, idx) in [
+            ("bit_negative", "-1i32"),
+            ("bit_end", "32usize"),
+            ("bit_bool", "true"),
+        ] {
+            let source = format!(
+                "fn patch(p: *BitVec<32>) {{ p.*[{idx}] = 1u8'bitvec[0..1]; }}\nfn main() -> i32 {{ 0i32 }}"
+            );
+            assert_rejects_semantic(tag, &source, &["E2238"]);
+        }
+        assert_rejects_semantic(
+            "bit_index_impure",
+            r#"
+fn next(p: *usize) -> usize { p.* }
+pure fn patch(v: BitVec<32>, p: *usize) -> BitVec<32> {
+    var bits = v;
+    bits[next(p)] = 1u8'bitvec[0..1];
+    bits
+}
+fn main() -> i32 { 0i32 }
+"#,
+            &["E7501"],
+        );
+    });
+}

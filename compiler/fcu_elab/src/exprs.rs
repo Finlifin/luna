@@ -21216,14 +21216,10 @@ enum AssignPlace {
         ptr_e: ExprId,
         elem_ty: Option<TypeRef>,
     },
-    /// BitVec bit or slice inside a writable local place (`b[1] = 1`, `b[0..2] = 0b10`).
+    /// Relative selection on a writable local or pointer-backed bit vector.
     BitVecPlace {
-        root: LocalIdx,
-        root_name: String,
-        fields: SmallVec<[body_ir::PlaceField; 4]>,
-        storage_ty: TypeRef,
-        start: u32,
-        end: u32,
+        base: Box<AssignPlace>,
+        selection: body_ir::BitSelection,
         elem_ty: TypeRef,
     },
 }
@@ -21233,9 +21229,8 @@ impl AssignPlace {
     /// or passing it to an indexing operation needs a live binding first.
     fn check_read(&self, elab: &mut UnitElab<'_, '_, '_>, span: SourceSpan) -> ElabResult<()> {
         match self {
-            Self::LocalPlace { root, .. } | Self::BitVecPlace { root, .. } => {
-                elab.check_local_initialized(*root, span)
-            }
+            Self::BitVecPlace { base, .. } => base.check_read(elab, span),
+            Self::LocalPlace { root, .. } => elab.check_local_initialized(*root, span),
             // Pointer construction already checked the source binding.
             Self::PtrPlace { .. } => Ok(()),
         }
@@ -22149,12 +22144,9 @@ fn resolve_assign_place_inner(
             }
 
             // Handle `BitVec<W>` bit / slice place assignment (`b[1] = 1`, `b[0..2] = 0b10`).
-            if let Some(AssignPlace::LocalPlace {
-                root,
-                root_name,
-                fields,
-                target_ty,
-            }) = &base_place_opt
+            if let Some(base @ (AssignPlace::LocalPlace { .. } | AssignPlace::PtrPlace { .. })) =
+                &base_place_opt
+                && let Some(target_ty) = base.expected_rhs_ty()
                 && let TermData::Primitive(Primitive::BitVec(w)) = elab.pool().view(target_ty.core)
             {
                 if idx_args.len() != 1 {
@@ -22176,7 +22168,7 @@ fn resolve_assign_place_inner(
                     | OwnedArg::Expand(e)
                     | OwnedArg::PostLambda(e) => *e,
                 };
-                let (sv, ev) = if let OwnedExprKind::Range {
+                let selection = if let OwnedExprKind::Range {
                     start,
                     end,
                     inclusive,
@@ -22221,7 +22213,10 @@ fn resolve_assign_place_inner(
                         );
                         return Err(ElabError::Failed(diag));
                     }
-                    (sv as u32, ev as u32)
+                    body_ir::BitSelection::Static {
+                        start: sv as u32,
+                        end: ev as u32,
+                    }
                 } else {
                     if w == 0 {
                         let diag = elab.emit_error(
@@ -22231,39 +22226,43 @@ fn resolve_assign_place_inner(
                         );
                         return Err(ElabError::Failed(diag));
                     }
-                    let (idx_ir, _) = elaborate_expr(exec, elab, file, ae0, None)?;
-                    let Some(iv) = extract_const_i128(elab, idx_ir) else {
+                    let (idx_ir, idx_ty) = elaborate_expr(exec, elab, file, ae0, None)?;
+                    if !is_integer_type(elab.pool(), idx_ty.core) {
                         let diag = elab.emit_error(
                             lhs_span,
                             Some(2238),
-                            "`BitVec` bit assignment requires a compile-time constant index",
-                        );
-                        return Err(ElabError::Failed(diag));
-                    };
-                    if iv < 0 || iv >= w as i128 {
-                        let diag = elab.emit_error(
-                            lhs_span,
-                            Some(2238),
-                            format!(
-                                "`BitVec<{w}>` index {iv} is out of bounds (valid range: 0..{w})"
-                            ),
+                            "bit assignment index must be an integer",
                         );
                         return Err(ElabError::Failed(diag));
                     }
-                    (iv as u32, (iv + 1) as u32)
+                    if let Some(iv) = extract_const_i128(elab, idx_ir) {
+                        if iv < 0 || iv >= w as i128 {
+                            let diag = elab.emit_error(
+                                lhs_span, Some(2238),
+                                format!("`BitVec<{w}>` index {iv} is out of bounds (valid range: 0..{w})"),
+                            );
+                            return Err(ElabError::Failed(diag));
+                        }
+                        body_ir::BitSelection::Static {
+                            start: iv as u32,
+                            end: iv as u32 + 1,
+                        }
+                    } else {
+                        body_ir::BitSelection::Index(idx_ir)
+                    }
                 };
-                let slice_w = ev - sv;
+                let slice_w = match selection {
+                    body_ir::BitSelection::Static { start, end } => end - start,
+                    body_ir::BitSelection::Index(_) => 1,
+                    body_ir::BitSelection::Window { width, .. } => width,
+                };
                 let elem_ty = TypeRef::from_closed(
                     elab.pool()
                         .intern_term(elab.tid(), &TermKey::Primitive(Primitive::BitVec(slice_w))),
                 );
                 return Ok(AssignPlace::BitVecPlace {
-                    root: *root,
-                    root_name: root_name.clone(),
-                    fields: fields.clone(),
-                    storage_ty: *target_ty,
-                    start: sv,
-                    end: ev,
+                    base: Box::new(base_place_opt.unwrap()),
+                    selection,
                     elem_ty,
                 });
             }
@@ -22453,14 +22452,32 @@ fn commit_assign_place(
             Ok((e, void_ty))
         }
         AssignPlace::BitVecPlace {
-            root,
-            root_name,
-            fields,
-            storage_ty,
-            start,
-            end,
+            base,
+            selection,
             elem_ty,
         } => {
+            let (coerced_rhs, _) =
+                coerce_to_expected_wrapper(elab, rhs_e, rhs_ty, Some(elem_ty), range);
+            let (root, root_name, fields, storage_ty) = match *base {
+                AssignPlace::PtrPlace { ptr_e, .. } => {
+                    let e = elab.body.emit_bit_write_ptr(
+                        ptr_e,
+                        &[selection],
+                        coerced_rhs,
+                        void_ty,
+                        range,
+                    );
+                    elab.invalidate_address_taken_locals();
+                    return Ok((e, void_ty));
+                }
+                AssignPlace::LocalPlace {
+                    root,
+                    root_name,
+                    fields,
+                    target_ty,
+                } => (root, root_name, fields, target_ty),
+                AssignPlace::BitVecPlace { .. } => unreachable!("nested bit selection"),
+            };
             check_local_mutable(elab, root, &root_name, lhs_span)?;
             if elab
                 .captures
@@ -22474,18 +22491,27 @@ fn commit_assign_place(
             } else {
                 elab.mark_local_written(root);
             }
-            let (coerced_rhs, _) =
-                coerce_to_expected_wrapper(elab, rhs_e, rhs_ty, Some(elem_ty), range);
-            let e = elab.body.emit_bit_assign(
-                root,
-                &fields,
-                storage_ty,
-                start,
-                end,
-                coerced_rhs,
-                void_ty,
-                range,
-            );
+            let e = match selection {
+                body_ir::BitSelection::Static { start, end } => elab.body.emit_bit_assign(
+                    root,
+                    &fields,
+                    storage_ty,
+                    start,
+                    end,
+                    coerced_rhs,
+                    void_ty,
+                    range,
+                ),
+                _ => elab.body.emit_bit_update(
+                    root,
+                    &fields,
+                    storage_ty,
+                    &[selection],
+                    coerced_rhs,
+                    void_ty,
+                    range,
+                ),
+            };
             Ok((e, void_ty))
         }
     }
@@ -24473,14 +24499,27 @@ fn elaborate_assign_op_expr(
             *target_ty,
         ),
         AssignPlace::BitVecPlace {
-            root,
-            fields,
-            storage_ty,
-            start,
-            end,
+            base,
+            selection,
             elem_ty,
-            ..
         } => {
+            let (
+                AssignPlace::LocalPlace {
+                    root,
+                    fields,
+                    target_ty: storage_ty,
+                    ..
+                },
+                body_ir::BitSelection::Static { start, end },
+            ) = (&**base, selection)
+            else {
+                let diag = elab.emit_error(
+                    lhs_span,
+                    Some(2262),
+                    "compound bit assignment requires a static local selection",
+                );
+                return Err(ElabError::Failed(diag));
+            };
             let base_v = emit_local_place_value(exec, elab, *root, fields, *storage_ty, range);
             let slice_e = elab
                 .body

@@ -7415,17 +7415,33 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 DepSet::new()
             }
 
-            ExprView::BitUpdate { place, value, .. } => {
+            ExprView::BitUpdate {
+                place,
+                value,
+                selections,
+                ..
+            } => {
                 self.eval_expr(state, value);
+                for operand in selections.operands() {
+                    self.eval_expr(state, operand);
+                }
                 self.record_comp_local_node(state, place.root, expr);
                 DepSet::new()
             }
 
-            ExprView::BitWritePtr { pointer, value, .. } => {
+            ExprView::BitWritePtr {
+                pointer,
+                value,
+                selections,
+            } => {
                 let ptr_deps = self.eval_expr(state, pointer);
                 self.eval_expr(state, value);
+                for operand in selections.operands() {
+                    self.eval_expr(state, operand);
+                }
                 for dep in &ptr_deps {
                     self.check_dep_valid(state, dep, expr);
+                    self.record_access_for_dep(state, dep, FootprintKind::Read, expr);
                     self.record_access_for_dep(state, dep, FootprintKind::Write, expr);
                     // Issue 0087: reject unsynchronized pointer writes to captured outer storage
                     // inside an `async effect` handler arm (`async-algebraic-effect.md:45`).

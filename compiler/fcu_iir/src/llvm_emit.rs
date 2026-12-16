@@ -5262,6 +5262,171 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         self.store_place_value(place, updated);
     }
 
+    fn trap_bad_selection(&mut self, ctx: &mut FnEmitCtx<'_>, bad: LlvmValId) {
+        let trap_label = self.fresh_label("bit_write_trap");
+        let ok_label = self.fresh_label("bit_write_ok");
+        let trap = self.sink.append_block(ctx.func, &trap_label);
+        let ok = self.sink.append_block(ctx.func, &ok_label);
+        self.sink.build_cond_br(bad, trap, ok);
+        self.sink.position_at_end(trap);
+        self.sink.build_trap();
+        self.sink.build_unreachable();
+        self.sink.position_at_end(ok);
+        ctx.current_bb = ok;
+    }
+
+    // Compare in at least the source width. Only a checked offset can be
+    // narrowed to the shift operand type.
+    fn checked_bit_offset(
+        &mut self,
+        ctx: &mut FnEmitCtx<'_>,
+        id: IirId,
+        limit: u32,
+    ) -> Result<LlvmValId, EmitError> {
+        let v = self.emit_inst(ctx, id)?;
+        let ty = unwrap_value_term(self.fcu, ctx.unit.tys[id.index()].core);
+        let PhysicalLlvmType::Int(bits) = lower_term_with_subst(self.fcu, ty, &[], 0) else {
+            return Err(EmitError::MalformedUnit("non-integer bit offset".into()));
+        };
+        let wide = self.sink.define_type(LlvmTypeDesc::Int(bits.max(64)));
+        let cmp = if bits < 64 {
+            self.sink.build_conv_signedness(
+                UnaryConvOp::PrimitiveConvert,
+                v,
+                is_unsigned_term(self.fcu, ty),
+                wide,
+                true,
+                "bit_offset",
+            )
+        } else {
+            v
+        };
+        let max = self.sink.const_int(wide, limit as u64, false);
+        let bad = self.sink.build_icmp(LlvmCmpPred::Ugt, cmp, max, "bit_oob");
+        self.trap_bad_selection(ctx, bad);
+        let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
+        Ok(if bits > 64 {
+            self.sink.build_conv_signedness(
+                UnaryConvOp::PrimitiveConvert,
+                cmp,
+                true,
+                i64_ty,
+                true,
+                "bit_offset64",
+            )
+        } else {
+            cmp
+        })
+    }
+
+    fn store_bit_selection(
+        &mut self,
+        ctx: &mut FnEmitCtx<'_>,
+        place: StorePlace,
+        term: TermId,
+        selections: &[crate::unit::IirBitSelection],
+        value: LlvmValId,
+    ) -> Result<(), EmitError> {
+        use crate::unit::IirBitSelection as Sel;
+        let TermData::Primitive(Primitive::BitVec(mut width)) =
+            self.fcu.pool.view(unwrap_value_term(self.fcu, term))
+        else {
+            return Err(EmitError::MalformedUnit(
+                "bit selection requires BitVec storage".into(),
+            ));
+        };
+        let (storage, mut offset) = match place.packed {
+            Some((outer, base, _)) => (outer, base),
+            None => (self.lower_type(term), 0),
+        };
+        let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
+        let mut dynamic = None;
+        for &sel in selections {
+            let delta = match sel {
+                Sel::Static { start, end } if start <= end && end <= width => {
+                    offset += start;
+                    width = end - start;
+                    continue;
+                }
+                Sel::Index(idx) if width > 0 => {
+                    let start = self.checked_bit_offset(ctx, idx, width - 1)?;
+                    width = 1;
+                    start
+                }
+                Sel::Window {
+                    start,
+                    end,
+                    width: len,
+                } if len <= width => {
+                    let start = self.checked_bit_offset(ctx, start, width - len)?;
+                    let end = self.checked_bit_offset(ctx, end, width)?;
+                    let size = self.sink.const_int(i64_ty, len as u64, false);
+                    let expected =
+                        self.sink
+                            .build_int_binop(IntegerOp::Add, start, size, "bit_end");
+                    let bad =
+                        self.sink
+                            .build_icmp(LlvmCmpPred::Ne, end, expected, "bit_width_mismatch");
+                    self.trap_bad_selection(ctx, bad);
+                    width = len;
+                    start
+                }
+                _ => {
+                    return Err(EmitError::MalformedUnit(
+                        "invalid relative bit selection".into(),
+                    ));
+                }
+            };
+            dynamic = Some(match dynamic {
+                None => delta,
+                Some(prev) => {
+                    self.sink
+                        .build_int_binop(IntegerOp::Add, prev, delta, "bit_relative")
+                }
+            });
+        }
+        let Some(delta) = dynamic else {
+            self.store_bit_range(place, storage, offset, width, value);
+            return Ok(());
+        };
+        if width == 0 {
+            return Ok(());
+        }
+        let base = self.sink.const_int(i64_ty, offset as u64, false);
+        let pos = self
+            .sink
+            .build_int_binop(IntegerOp::Add, base, delta, "bit_pos");
+        let shift = self.sink.build_conv_signedness(
+            UnaryConvOp::PrimitiveConvert,
+            pos,
+            true,
+            storage,
+            true,
+            "bit_shift",
+        );
+        let zero = self.sink.const_int(storage, 0, false);
+        let ones = self.sink.build_not(zero, "bit_ones");
+        let mask = self
+            .sink
+            .build_bit_update(zero, 0, width, ones, "bit_low_mask");
+        let mask = self.sink.build_shl(mask, shift, "bit_mask");
+        let keep = self.sink.build_not(mask, "bit_keep");
+        let payload = self
+            .sink
+            .build_bit_update(zero, 0, width, value, "bit_payload");
+        let payload = self.sink.build_shl(payload, shift, "bit_aligned");
+        let old = if place.volatile {
+            self.sink
+                .build_load_volatile(storage, place.ptr, "bit_base")
+        } else {
+            self.sink.build_load(storage, place.ptr, "bit_base")
+        };
+        let retained = self.sink.build_and(old, keep, "bit_retained");
+        let updated = self.sink.build_or(retained, payload, "bit_updated");
+        self.store_place_value(place, updated);
+        Ok(())
+    }
+
     fn emit_inst(&mut self, ctx: &mut FnEmitCtx<'_>, id: IirId) -> Result<LlvmValId, EmitError> {
         let prev = self.sink.debug_location(ctx.unit.span(id).start);
         let block = ctx.unit.op(id) == Some(crate::IirOp::Block);
@@ -8359,34 +8524,14 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             }
             IirInstView::BitUpdate {
                 root,
+                fields,
+                storage_type,
                 selections,
                 value,
-                ..
             } => {
                 let new_bits = self.emit_inst(ctx, value)?;
-                let slot = ctx.local_slots[root.index()];
-                let root_ty = self.lower_type(ctx.unit.locals[root.index()].ty.core);
-                let mut cur = self.sink.build_load(root_ty, slot, "bit_base");
-                for sel in selections {
-                    let (start, width) = match sel {
-                        crate::unit::IirBitSelection::Static { start, end } => {
-                            (start, end.saturating_sub(start))
-                        }
-                        crate::unit::IirBitSelection::Index(idx) => {
-                            let _ = self.emit_inst(ctx, idx)?;
-                            (0, 1)
-                        }
-                        crate::unit::IirBitSelection::Window { start, end, width } => {
-                            let _ = self.emit_inst(ctx, start)?;
-                            let _ = self.emit_inst(ctx, end)?;
-                            (0, width)
-                        }
-                    };
-                    cur = self
-                        .sink
-                        .build_bit_update(cur, start, width, new_bits, "bit_upd");
-                }
-                self.sink.build_store(cur, slot);
+                let place = self.project_store_place(ctx, root, &fields);
+                self.store_bit_selection(ctx, place, storage_type.core, &selections, new_bits)?;
                 Ok(self.sink.const_undef(inst_ty))
             }
             IirInstView::BitWritePtr {
@@ -8396,29 +8541,18 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             } => {
                 let ptr = self.emit_inst(ctx, pointer)?;
                 let new_bits = self.emit_inst(ctx, value)?;
-                let val_ty = self.lower_type(ctx.unit.tys[value.index()].core);
-                let base = self.sink.build_load(val_ty, ptr, "ptr_bit_base");
-                let mut cur = base;
-                for sel in selections {
-                    let (start, width) = match sel {
-                        crate::unit::IirBitSelection::Static { start, end } => {
-                            (start, end.saturating_sub(start))
-                        }
-                        crate::unit::IirBitSelection::Index(idx) => {
-                            let _ = self.emit_inst(ctx, idx)?;
-                            (0, 1)
-                        }
-                        crate::unit::IirBitSelection::Window { start, end, width } => {
-                            let _ = self.emit_inst(ctx, start)?;
-                            let _ = self.emit_inst(ctx, end)?;
-                            (0, width)
-                        }
-                    };
-                    cur = self
-                        .sink
-                        .build_bit_update(cur, start, width, new_bits, "ptr_bit_upd");
-                }
-                self.sink.build_store(cur, ptr);
+                let ty = unwrap_value_term(self.fcu, ctx.unit.tys[pointer.index()].core);
+                let TermData::Pointer(pointee) = self.fcu.pool.view(ty) else {
+                    return Err(EmitError::MalformedUnit(
+                        "bit write requires a pointer".into(),
+                    ));
+                };
+                let place = StorePlace {
+                    ptr,
+                    volatile: self.is_volatile_ptr(ctx.unit, pointer),
+                    packed: None,
+                };
+                self.store_bit_selection(ctx, place, pointee, &selections, new_bits)?;
                 Ok(self.sink.const_undef(inst_ty))
             }
             IirInstView::AddressOf(e) => {
@@ -13344,6 +13478,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             let Some(view) = unit.inst_view(id) else {
                 continue;
             };
+            stack.extend(view.bit_selection_operands());
             match view {
                 IirInstView::EffectRequest { .. }
                 | IirInstView::EffectHandle { .. }
@@ -13609,6 +13744,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         let Some(view) = unit.inst_view(root) else {
             return;
         };
+        for operand in view.bit_selection_operands() {
+            self.collect_raw_osdc_drops(unit, operand, seen_insts, seen_keys, out);
+        }
         match view {
             IirInstView::CleanupScope { body, drops, .. } => {
                 if self.inst_may_unwind_or_suspend(unit, body) {
@@ -14839,6 +14977,7 @@ fn collect_bound_locals_in_inst(unit: &IirUnit, root: IirId, out: &mut FxHashSet
         let Some(view) = unit.inst_view(id) else {
             continue;
         };
+        stack.extend(view.bit_selection_operands());
         match view {
             IirInstView::Let { binding, value } => {
                 out.insert(binding);
@@ -15065,6 +15204,7 @@ fn inst_contains_nonlocal_exit(unit: &IirUnit, root: IirId, enclosing_loops: &[L
         let Some(view) = unit.inst_view(id) else {
             continue;
         };
+        stack.extend(view.bit_selection_operands());
         match view {
             IirInstView::Return(_) => return true,
             IirInstView::Break(lbl) | IirInstView::Continue(lbl) => {

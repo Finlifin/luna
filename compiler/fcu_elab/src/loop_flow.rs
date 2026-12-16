@@ -32,10 +32,12 @@ const NEXT: Flow = Flow {
     exits: false,
     falls_through: true,
 };
+
 const STOP: Flow = Flow {
     exits: false,
     falls_through: false,
 };
+
 const UNKNOWN: Flow = Flow {
     exits: true,
     falls_through: true,
@@ -240,6 +242,14 @@ impl Scan<'_> {
             | E::EffectRequest {
                 arguments: fields, ..
             } => self.sequence(fields.iter(), d),
+            E::BitUpdate {
+                value, selections, ..
+            } => self.sequence([value].into_iter().chain(selections.operands()), d),
+            E::BitWritePtr {
+                pointer,
+                value,
+                selections,
+            } => self.sequence([pointer, value].into_iter().chain(selections.operands()), d),
             E::WritePtr { pointer, value } => Flow {
                 exits: self.flow(pointer, d).exits || self.flow(value, d).exits,
                 falls_through: true,

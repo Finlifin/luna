@@ -1154,6 +1154,23 @@ pub enum IirBitSelection {
     },
 }
 
+impl IirInstView {
+    pub(crate) fn bit_selection_operands(&self) -> impl Iterator<Item = IirId> + '_ {
+        let selections: &[IirBitSelection] = match self {
+            Self::BitUpdate { selections, .. } | Self::BitWritePtr { selections, .. } => selections,
+            _ => &[],
+        };
+        selections
+            .iter()
+            .flat_map(|&selection| match selection {
+                IirBitSelection::Static { .. } => [None, None],
+                IirBitSelection::Index(index) => [Some(index), None],
+                IirBitSelection::Window { start, end, .. } => [Some(start), Some(end)],
+            })
+            .flatten()
+    }
+}
+
 pub fn encode_iir_bit_selections(extra: &mut Vec<u32>, sels: &[IirBitSelection]) {
     for sel in sels {
         match *sel {

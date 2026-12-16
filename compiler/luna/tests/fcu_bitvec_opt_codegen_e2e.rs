@@ -622,3 +622,58 @@ fn main() -> i32 {
         );
     }
 }
+
+#[test]
+fn issue_0215_bit_selection_storage() {
+    let src = r#"
+struct Reg { prefix: u8, bits: BitVec<32> }
+
+^attrs.compilation.inline_never
+fn patch(p: *BitVec<32>, i: usize) {
+    p.*[12..20] = 0xA5u8'bitvec;
+    p.*[i] = 1u8'bitvec[0..1];
+}
+
+^attrs.compilation.inline_never
+fn update(i: usize) -> u32 {
+    var r = Reg { prefix: 0x42u8, bits: 0x12345678u32'bitvec };
+    r.bits[i] = 0u8'bitvec[0..1];
+    patch(r.bits.ref, 31usize);
+    if r.prefix != 0x42u8 { return 0u32; }
+    r.bits.as(u32)
+}
+
+fn main() -> i32 {
+    if update(3usize) != 0x923A5670u32 { return 1i32; }
+    if update(30usize) != 0x923A5678u32 { return 2i32; }
+    0i32
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(
+            build_and_run_exit_code("bit_storage", src, opt, BitVecOptConfig::default()),
+            0,
+            "{opt:?}"
+        );
+    }
+}
+
+#[test]
+fn issue_0215_bit_selection_checks_before_narrowing() {
+    let src = r#"
+^attrs.compilation.inline_never
+fn patch(i: u128) -> u8 {
+    var bits = 0u8'bitvec;
+    bits[i] = 1u8'bitvec[0..1];
+    bits.as(u8)
+}
+fn main() -> i32 { patch(0x10000000000000001u128).as(i32) }
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(
+            build_and_run_exit_code("bit_offset", src, opt, BitVecOptConfig::default()),
+            -1,
+            "{opt:?}"
+        );
+    }
+}
