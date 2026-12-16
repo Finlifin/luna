@@ -315,3 +315,12 @@ test silver_glyph_phase_and_bearings {
     }
     check(not large.flags.stem_darkened);
 }
+
+test silver_text_monochrome_symbols_keep_their_outline_phase {
+    var atlas = GlyphAtlas.new(128u32, 128u32, 64u32, 64u32)! { _ => builtin.control.runtime_abort(), }
+    for cp in [0x2605u32, 0x2713u32] {
+        let glyph = atlas.get_or_rasterize(cp, 16u16, 1u8)! { _ => builtin.control.runtime_abort(), }
+        check(not glyph.flags.is_color and glyph.flags.subpixel_phase() == 1u8);
+        check(glyph.width > 0u32 and glyph.height > 0u32);
+    }
+}

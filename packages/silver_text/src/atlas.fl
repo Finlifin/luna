@@ -251,7 +251,9 @@ pure fn analytic_glyph_dist(cp: u32, u: f32, v: f32) -> f32 {
 }
 
 pub pure fn is_color_emoji(cp: u32) -> bool {
-    (cp >= 0x1F300u32 and cp <= 0x1FAFFu32) or (cp >= 0x2600u32 and cp <= 0x27BFu32)
+    -- Miscellaneous Symbols and Dingbats include monochrome UI glyphs.
+    -- Leave them on the outline path unless color presentation is requested.
+    cp >= 0x1F300u32 and cp <= 0x1FAFFu32
 }
 
 pub pure fn is_wide_codepoint(cp: u32) -> bool {
