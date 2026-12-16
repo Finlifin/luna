@@ -879,3 +879,29 @@ fn main() -> i32 { fetch(Data { value: Entry { n: 42 } }) }
         42
     );
 }
+
+#[test]
+fn closure_qualifier_checks_parameter_domain() {
+    let src = r#"
+fn add(x: i32) -> i32 { x + 1 }
+fn apply(f: %c fn(i32) -> i32, x: i32) -> i32
+where c: Type.vars.Closure
+{ f(x) }
+fn main() -> i32 { apply(add, 41) }
+"#;
+    let valid = check_source("closure_domain", src);
+    assert_eq!(valid.error_count, 0, "{:?}", valid.diagnostics);
+    for domain in ["Type", "bool", "usize"] {
+        let bad = check_source(
+            "bad_closure_domain",
+            &src.replace("Type.vars.Closure", domain),
+        );
+        assert!(
+            bad.diagnostics
+                .join("\n")
+                .contains("expected a closure environment parameter"),
+            "{:?}",
+            bad.diagnostics
+        );
+    }
+}

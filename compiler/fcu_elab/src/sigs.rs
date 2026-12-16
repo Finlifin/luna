@@ -2217,6 +2217,21 @@ pub fn eval_type_expr(
         }
         OwnedExprKind::TyClosure(ctx_e, sig_e) => {
             let context = eval_type_expr(exec, pt, file, *ctx_e, scope)?;
+            if matches!(
+                pool.view(context),
+                TermData::Bound { .. } | TermData::Rigid { .. }
+            ) && let Some((_, _, _, domain, sort)) =
+                scope.params.iter().rev().find(|p| p.2 == context)
+                && (*sort != Sort::ComptimeValue || !is_closure_domain(pool, *domain))
+            {
+                return Err(sig_error(
+                    pt.fcu,
+                    pt.active_unit,
+                    file.file_id,
+                    file.expr(*ctx_e).span,
+                    "expected a closure environment parameter of domain `Type.vars.Closure`",
+                ));
+            }
             let signature = eval_type_expr(exec, pt, file, *sig_e, scope)?;
             Ok(pool.intern_term(tid, &TermKey::ContextualClosure { context, signature }))
         }
@@ -4915,9 +4930,9 @@ pub(crate) fn resolve_decl_as_type_with_raw_args(
     }
 }
 
-/// `Type.vars.Any` can survive signature substitution as a nested field
-/// projection. Only the projection rooted at Type denotes this domain.
-pub(crate) fn is_any_domain(pool: &semantic_pool::SemanticPool, term: TermId) -> bool {
+// A domain may survive substitution as an unnormalized projection.
+// Only a projection rooted at Type denotes the corresponding marker.
+fn is_type_var(pool: &semantic_pool::SemanticPool, term: TermId, name: &str) -> bool {
     fn base(pool: &semantic_pool::SemanticPool, term: TermId, name: &str) -> Option<TermId> {
         let TermData::FieldType { subject, field } = pool.view(term) else {
             return None;
@@ -4927,8 +4942,15 @@ pub(crate) fn is_any_domain(pool: &semantic_pool::SemanticPool, term: TermId) ->
         };
         (pool.sym_str(sym) == name).then_some(subject)
     }
-    term == TermId::ANY_TYPE
-        || base(pool, term, "Any").and_then(|t| base(pool, t, "vars")) == Some(TermId::TYPE)
+    base(pool, term, name).and_then(|t| base(pool, t, "vars")) == Some(TermId::TYPE)
+}
+
+fn is_closure_domain(pool: &semantic_pool::SemanticPool, term: TermId) -> bool {
+    term == TermId::CLOSURE_CONTEXT_TYPE || is_type_var(pool, term, "Closure")
+}
+
+pub(crate) fn is_any_domain(pool: &semantic_pool::SemanticPool, term: TermId) -> bool {
+    term == TermId::ANY_TYPE || is_type_var(pool, term, "Any")
 }
 
 /// Finish a nominal application only after the VM has evaluated every explicit
