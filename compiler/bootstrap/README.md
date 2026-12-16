@@ -21,7 +21,8 @@ behavior. It does not require identical diagnostic text.
 This frontend currently handles i32 functions, parameters, forward calls,
 decimal literals, parentheses, addition, subtraction, multiplication,
 expression bodies, sequential let and var bindings, reassignment, boolean
-locals, comparisons, short-circuit logic, conditional expressions and a
+locals, comparisons, short-circuit logic, while loops, conditional expressions
+with scoped bindings and a
 tail expression or explicit return. The check command resolves bodies
 without loading LLVM. Object emission requires a zero-argument main.
 Internal functions use fastcc and FL3 symbols for unversioned root

@@ -35,6 +35,8 @@ pub enum Scalar {
 derive Clone, Copy, Eq for Scalar;
 
 pub enum Op {
+    load(usize),
+    store(usize, usize),
     boolean(bool),
     compare(Predicate, usize, usize),
     phi(usize, usize, usize, usize),
@@ -68,10 +70,12 @@ pub struct Body {
     ops: Vec<Op>,
     args: Vec<usize>,
     types: Vec<Scalar>,
+    slots: Vec<Scalar>,
 }
 
 impl Body {
-    pub fn new() -> Self = Body { types: Vec<Scalar>.new(), ops: Vec<Op>.new(), args: Vec<usize>.new(), blocks: Vec<Block>.new() }
+    pub fn new() -> Self =
+        Body { slots: Vec<Scalar>.new(), types: Vec<Scalar>.new(), ops: Vec<Op>.new(), args: Vec<usize>.new(), blocks: Vec<Block>.new() }
 
     fn begin(*self) -> usize {
         let id = self.blocks.len();
@@ -88,6 +92,8 @@ impl Body {
     fn emit(*self, op: Op) -> usize {
         let index = self.ops.len();
         let ty: Scalar = op match {
+            .load(slot) => self.slots[slot].*,
+            .store(slot, _) => self.slots[slot].*,
             .compare(_, _, _) => .boolean,
             .boolean(_) => .boolean,
             .phi(_, a, _, _) => self.types[a].*,
@@ -117,6 +123,8 @@ impl Display for Body {
             for i in block.first..end {
                 output.write_str(std.fmt.format(" (value {} ", i).as_str())!;
                 let text = self.ops[i].* match {
+                    .load(slot) => std.fmt.format("(load {})", slot),
+                    .store(slot, value) => std.fmt.format("(store {} {})", slot, value),
                     .boolean(flag) => std.fmt.format("(boolean {})", flag),
                     .compare(pred, a, b) => std.fmt.format("(compare {} {} {})", pred.name(), a, b),
                     .phi(l, a, r, b) => std.fmt.format("(phi ({} {}) ({} {}))", l, a, r, b),

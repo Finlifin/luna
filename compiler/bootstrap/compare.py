@@ -59,6 +59,31 @@ CASES = {
         }
     """, 42),
     "skipped_type": ("fn main() -> i32 { if false and 1 { 2 } else { 3 } }", None),
+    "loop": ("""
+        fn sum(limit: i32) -> i32 {
+            var n: i32 = 0;
+            var total: i32 = 0;
+            var active = true;
+            while active and n < limit {
+                let step = n + 1;
+                total = total + step;
+                n = step;
+                active = n < 6;
+            }
+            total
+        }
+        fn main() -> i32 { sum(0) + sum(10) + sum(6) }
+    """, 42),
+    "branch_store": ("""
+        fn choose(n: i32) -> i32 {
+            var x: i32 = 1;
+            let y = if n == 0 { x = 7; let x = 3; x } else { x = 11; 21 };
+            x + y
+        }
+        fn main() -> i32 { choose(0) + choose(1) }
+    """, 42),
+    "loop_scope": ("fn main() -> i32 { while false { let x: i32 = 3; } x }", None),
+    "loop_type": ("fn main() -> i32 { while 1 {} 0 }", None),
     "condition": ("fn main() -> i32 { if 3 { 1 } else { 2 } }", None),
     "locals": ("""
         fn square(n: i32) -> i32 = n * n;

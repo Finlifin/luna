@@ -30,10 +30,16 @@ fn precedence(token: str) -> usize {
     0usize
 }
 
+enum Binding {
+    immutable(usize),
+    slot(usize),
+}
+
+derive Clone, Copy for Binding;
+
 struct Local {
     start: usize,
-    mutable: bool,
-    value: usize,
+    binding: Binding,
 }
 
 derive Clone, Copy for Local;
@@ -56,125 +62,6 @@ fn parse_predicate(op: str, pos: usize) -> Predicate {
     return .gt while op == ">";
     return .ge while op == ">=";
     fail(pos, "expected comparison")
-}
-
-fn expression(s: str, p: *usize, decls: Slice<Declaration>, locals: Slice<Local>, body: *Body, min_prec: usize, depth: usize) -> usize {
-    if depth > 256usize {
-        fail(p.*, "expression nesting limit");
-    }
-    let token = next(s, p);
-    var lhs = if token == "not" {
-        let arg = expression(s, p, decls, locals, body, 90usize, depth + 1usize);
-        if body.types[arg].* != Scalar.boolean {
-            fail(p.*, "expected boolean operand");
-        }
-        let zero = body.emit(.boolean(false));
-        body.emit(.compare(.eq, arg, zero))
-    } else if token == "if" {
-        let cond = expression(s, p, decls, locals, body, 1usize, depth + 1usize);
-        if body.types[cond].* != Scalar.boolean {
-            fail(p.*, "expected bool condition");
-        }
-        let origin = body.current();
-        expect(s, p, "{");
-        let yes = body.begin();
-        let left = expression(s, p, decls, locals, body, 1usize, depth + 1usize);
-        let left_exit = body.current();
-        expect(s, p, "}");
-        expect(s, p, "else");
-        expect(s, p, "{");
-        let no = body.begin();
-        let right = expression(s, p, decls, locals, body, 1usize, depth + 1usize);
-        let right_exit = body.current();
-        expect(s, p, "}");
-        if body.types[left].* != body.types[right].* {
-            fail(p.*, "incompatible branch types");
-        }
-        let join = body.begin();
-        body.finish(origin, .branch(cond, yes, no));
-        body.finish(left_exit, .jump(join));
-        body.finish(right_exit, .jump(join));
-        body.emit(.phi(left_exit, left, right_exit, right))
-    } else if token == "true" or token == "false" {
-        body.emit(.boolean(token == "true"))
-    } else if token == "(" {
-        let nested = expression(s, p, decls, locals, body, 1usize, depth + 1usize);
-        expect(s, p, ")");
-        nested
-    } else {
-        number(token, p.*) match {
-            bits? => body.emit(.integer(bits)),
-            null =>
-                lookup(s, locals, token) match {
-                    index? => locals[index].value.*,
-                    null => {
-                        if not take(s, p, "(") {
-                            fail(p.*, "unknown value");
-                        }
-                        let callee = find_function(s, decls, token, p.*);
-                        let args = Vec<usize>.new();
-                        if not take(s, p, ")") {
-                            while true {
-                                let arg = expression(s, p, decls, locals, body, 1usize, depth + 1usize);
-                                if body.types[arg].* != Scalar.signed32 {
-                                    fail(p.*, "expected i32 argument");
-                                }
-                                args.push(arg);
-                                break while take(s, p, ")");
-                                expect(s, p, ",");
-                            }
-                        }
-                        if args.len() != decls[callee].count.* {
-                            fail(p.*, "incorrect argument count");
-                        }
-                        body.call(callee, args.as_slice())
-                    },
-                },
-        }
-    }
-    while true {
-        var look = p.*;
-        let op = next(s, look.ref);
-        let prec = precedence(op);
-        break while prec < min_prec;
-        p.* = look;
-        if op == "and" or op == "or" {
-            if body.types[lhs].* != Scalar.boolean {
-                fail(p.*, "expected boolean operand");
-            }
-            let origin = body.current();
-            let evaluate = body.begin();
-            let rhs = expression(s, p, decls, locals, body, prec + 1usize, depth + 1usize);
-            if body.types[rhs].* != Scalar.boolean {
-                fail(p.*, "expected boolean operand");
-            }
-            let end = body.current();
-            let join = body.begin();
-            if op == "and" {
-                body.finish(origin, .branch(lhs, evaluate, join));
-            } else {
-                body.finish(origin, .branch(lhs, join, evaluate));
-            }
-            body.finish(end, .jump(join));
-            lhs = body.emit(.phi(origin, lhs, end, rhs));
-            continue;
-        }
-        let rhs = expression(s, p, decls, locals, body, prec + 1usize, depth + 1usize);
-        let ty = body.types[lhs].*;
-        if ty != body.types[rhs].* or (ty == Scalar.boolean and op != "==" and op != "!=") {
-            fail(p.*, "incompatible operands");
-        }
-        lhs = if op == "+" {
-            body.emit(.add(lhs, rhs))
-        } else if op == "-" {
-            body.emit(.sub(lhs, rhs))
-        } else if op == "*" {
-            body.emit(.mul(lhs, rhs))
-        } else {
-            body.emit(.compare(parse_predicate(op, p.*), lhs, rhs))
-        }
-    }
-    lhs
 }
 
 pub struct Program {
@@ -259,6 +146,224 @@ pub fn check(s: str) -> Program {
     Program { decls: decls, bodies: bodies }
 }
 
+struct Resolver {
+    p: usize,
+    locals: Vec<Local>,
+    body: Body,
+}
+
+impl Resolver {
+    fn expression(*self, s: str, decls: Slice<Declaration>, min_prec: usize, depth: usize) -> usize {
+        if depth > 256usize {
+            fail(self.p.*, "expression nesting limit");
+        }
+        let token = next(s, self.p);
+        var lhs = if token == "not" {
+            let arg = self.expression(s, decls, 90usize, depth + 1usize);
+            if self.body.types[arg].* != Scalar.boolean {
+                fail(self.p.*, "expected boolean operand");
+            }
+            let zero = self.body.emit(.boolean(false));
+            self.body.emit(.compare(.eq, arg, zero))
+        } else if token == "if" {
+            let cond = self.expression(s, decls, 1usize, depth + 1usize);
+            if self.body.types[cond].* != Scalar.boolean {
+                fail(self.p.*, "expected bool condition");
+            }
+            let origin = self.body.current();
+            expect(s, self.p, "{");
+            let yes = self.body.begin();
+            let saved_left = self.locals.len();
+            self.statements(s, decls, depth + 1usize);
+            let left = self.expression(s, decls, 1usize, depth + 1usize);
+            self.locals.truncate(saved_left);
+            let left_exit = self.body.current();
+            expect(s, self.p, "}");
+            expect(s, self.p, "else");
+            expect(s, self.p, "{");
+            let no = self.body.begin();
+            let saved_right = self.locals.len();
+            self.statements(s, decls, depth + 1usize);
+            let right = self.expression(s, decls, 1usize, depth + 1usize);
+            self.locals.truncate(saved_right);
+            let right_exit = self.body.current();
+            expect(s, self.p, "}");
+            if self.body.types[left].* != self.body.types[right].* {
+                fail(self.p.*, "incompatible branch types");
+            }
+            let join = self.body.begin();
+            self.body.finish(origin, .branch(cond, yes, no));
+            self.body.finish(left_exit, .jump(join));
+            self.body.finish(right_exit, .jump(join));
+            self.body.emit(.phi(left_exit, left, right_exit, right))
+        } else if token == "true" or token == "false" {
+            self.body.emit(.boolean(token == "true"))
+        } else if token == "(" {
+            let nested = self.expression(s, decls, 1usize, depth + 1usize);
+            expect(s, self.p, ")");
+            nested
+        } else {
+            number(token, self.p.*) match {
+                bits? => self.body.emit(.integer(bits)),
+                null =>
+                    lookup(s, self.locals.as_slice(), token) match {
+                        index? =>
+                            self.locals[index].binding.* match {
+                                .immutable(value) => value,
+                                .slot(id) => self.body.emit(.load(id)),
+                            },
+                        null => {
+                            if not take(s, self.p, "(") {
+                                fail(self.p.*, "unknown value");
+                            }
+                            let callee = find_function(s, decls, token, self.p.*);
+                            let args = Vec<usize>.new();
+                            if not take(s, self.p, ")") {
+                                while true {
+                                    let arg = self.expression(s, decls, 1usize, depth + 1usize);
+                                    if self.body.types[arg].* != Scalar.signed32 {
+                                        fail(self.p.*, "expected i32 argument");
+                                    }
+                                    args.push(arg);
+                                    break while take(s, self.p, ")");
+                                    expect(s, self.p, ",");
+                                }
+                            }
+                            if args.len() != decls[callee].count.* {
+                                fail(self.p.*, "incorrect argument count");
+                            }
+                            self.body.call(callee, args.as_slice())
+                        },
+                    },
+            }
+        }
+        while true {
+            var look = self.p.*;
+            let op = next(s, look.ref);
+            let prec = precedence(op);
+            break while prec < min_prec;
+            self.p.* = look;
+            if op == "and" or op == "or" {
+                if self.body.types[lhs].* != Scalar.boolean {
+                    fail(self.p.*, "expected boolean operand");
+                }
+                let origin = self.body.current();
+                let evaluate = self.body.begin();
+                let rhs = self.expression(s, decls, prec + 1usize, depth + 1usize);
+                if self.body.types[rhs].* != Scalar.boolean {
+                    fail(self.p.*, "expected boolean operand");
+                }
+                let end = self.body.current();
+                let join = self.body.begin();
+                if op == "and" {
+                    self.body.finish(origin, .branch(lhs, evaluate, join));
+                } else {
+                    self.body.finish(origin, .branch(lhs, join, evaluate));
+                }
+                self.body.finish(end, .jump(join));
+                lhs = self.body.emit(.phi(origin, lhs, end, rhs));
+                continue;
+            }
+            let rhs = self.expression(s, decls, prec + 1usize, depth + 1usize);
+            let ty = self.body.types[lhs].*;
+            if ty != self.body.types[rhs].* or (ty == Scalar.boolean and op != "==" and op != "!=") {
+                fail(self.p.*, "incompatible operands");
+            }
+            lhs = if op == "+" {
+                self.body.emit(.add(lhs, rhs))
+            } else if op == "-" {
+                self.body.emit(.sub(lhs, rhs))
+            } else if op == "*" {
+                self.body.emit(.mul(lhs, rhs))
+            } else {
+                self.body.emit(.compare(parse_predicate(op, self.p.*), lhs, rhs))
+            }
+        }
+        lhs
+    }
+
+    fn statements(*self, s: str, decls: Slice<Declaration>, depth: usize) {
+        if depth > 256usize {
+            fail(self.p.*, "block nesting limit");
+        }
+        while true {
+            if take(s, self.p, "while") {
+                let before = self.body.current();
+                let header = self.body.begin();
+                self.body.finish(before, .jump(header));
+                let condition = self.expression(s, decls, 1usize, depth + 1usize);
+                if self.body.types[condition].* != Scalar.boolean {
+                    fail(self.p.*, "expected bool condition");
+                }
+                let test_exit = self.body.current();
+                expect(s, self.p, "{");
+                let loop_start = self.body.begin();
+                let mark = self.locals.len();
+                self.statements(s, decls, depth + 1usize);
+                expect(s, self.p, "}");
+                self.locals.truncate(mark);
+                self.body.finish(self.body.current(), .jump(header));
+                let after = self.body.begin();
+                self.body.finish(test_exit, .branch(condition, loop_start, after));
+                continue;
+            }
+            let mutable = take(s, self.p, "var");
+            if mutable or take(s, self.p, "let") {
+                let start = self.p.*;
+                let name = identifier(s, self.p);
+                var annotation: ?Scalar = null;
+                if take(s, self.p, ":") {
+                    if take(s, self.p, "bool") {
+                        annotation = Scalar.boolean;
+                    } else {
+                        expect(s, self.p, "i32");
+                        annotation = Scalar.signed32;
+                    }
+                }
+                expect(s, self.p, "=");
+
+                -- Install the new binding only after checking its initializer.
+                let value = self.expression(s, decls, 1usize, depth);
+                expect(s, self.p, ";");
+                annotation match {
+                    ty? =>
+                        if ty != self.body.types[value].* {
+                            fail(self.p.*, "initializer type mismatch");
+                        },
+                    null => {},
+                }
+                if name != "_" {
+                    let binding: Binding = if mutable {
+                        let slot = self.body.slots.len();
+                        self.body.slots.push(self.body.types[value].*);
+                        let stored = self.body.emit(.store(slot, value));
+                        Binding.slot(slot)
+                    } else {
+                        Binding.immutable(value)
+                    }
+                    self.locals.push(Local { start: start, binding: binding });
+                }
+                continue;
+            }
+            var look = self.p.*;
+            let name = next(s, look.ref);
+            break while not take(s, look.ref, "=");
+            let index? = lookup(s, self.locals.as_slice(), name) else { fail(self.p.*, "unknown assignment target"); }
+            let slot = self.locals[index].binding.* match {
+                .immutable(_) => fail(self.p.*, "cannot reassign immutable binding"),
+                .slot(id) => id,
+            }
+            self.p.* = look;
+            let value = self.expression(s, decls, 1usize, depth);
+            expect(s, self.p, ";");
+            if self.body.slots[slot].* != self.body.types[value].* {
+                fail(self.p.*, "assignment type mismatch");
+            }
+            let stored = self.body.emit(.store(slot, value));
+        }
+    }
+}
+
 fn resolve(s: str, decls: Slice<Declaration>, names: Slice<usize>, i: usize) -> Body {
     var body = Body.new();
     let entry = body.begin();
@@ -267,67 +372,23 @@ fn resolve(s: str, decls: Slice<Declaration>, names: Slice<usize>, i: usize) -> 
     let locals = Vec<Local>.new();
     for j in 0usize..d.count {
         let arg = body.emit(.param(j));
-        locals.push(Local { start: names[d.first + j].*, mutable: false, value: arg });
+        locals.push(Local { start: names[d.first + j].*, binding: .immutable(arg) });
     }
+    var resolver = Resolver { p: p, locals: locals, body: body }
     if not d.shorthand {
-        while true {
-            let mutable = take(s, p.ref, "var");
-            if mutable or take(s, p.ref, "let") {
-                let start = p;
-                let name = identifier(s, p.ref);
-                var annotation: ?Scalar = null;
-                if take(s, p.ref, ":") {
-                    if take(s, p.ref, "bool") {
-                        annotation = Scalar.boolean;
-                    } else {
-                        expect(s, p.ref, "i32");
-                        annotation = Scalar.signed32;
-                    }
-                }
-                expect(s, p.ref, "=");
-
-                -- Install the new binding only after checking its initializer.
-                let value = expression(s, p.ref, decls, locals.as_slice(), body.ref, 1usize, 0usize);
-                expect(s, p.ref, ";");
-                annotation match {
-                    ty? =>
-                        if ty != body.types[value].* {
-                            fail(p, "initializer type mismatch");
-                        },
-                    null => {},
-                }
-                if name != "_" {
-                    locals.push(Local { start: start, mutable: mutable, value: value });
-                }
-                continue;
-            }
-            var look = p;
-            let name = next(s, look.ref);
-            break while not take(s, look.ref, "=");
-            let slot? = lookup(s, locals.as_slice(), name) else { fail(p, "unknown assignment target"); }
-            if not locals[slot].mutable.* {
-                fail(p, "cannot reassign immutable binding");
-            }
-            p = look;
-            let value = expression(s, p.ref, decls, locals.as_slice(), body.ref, 1usize, 0usize);
-            expect(s, p.ref, ";");
-            if body.types[locals[slot].value.*].* != body.types[value].* {
-                fail(p, "assignment type mismatch");
-            }
-            locals[slot].value.* = value;
-        }
+        resolver.statements(s, decls, 0usize);
     }
-    let explicit = not d.shorthand and take(s, p.ref, "return");
-    let result = expression(s, p.ref, decls, locals.as_slice(), body.ref, 1usize, 0usize);
+    let explicit = not d.shorthand and take(s, resolver.p.ref, "return");
+    let result = resolver.expression(s, decls, 1usize, 0usize);
     if explicit or d.shorthand {
-        expect(s, p.ref, ";");
+        expect(s, resolver.p.ref, ";");
     }
     if not d.shorthand {
-        expect(s, p.ref, "}");
+        expect(s, resolver.p.ref, "}");
     }
-    if body.types[result].* != Scalar.signed32 {
-        fail(p, "expected i32 result");
+    if resolver.body.types[result].* != Scalar.signed32 {
+        fail(resolver.p, "expected i32 result");
     }
-    body.finish(body.current(), .ret(result));
-    body
+    resolver.body.finish(resolver.body.current(), .ret(result));
+    resolver.body
 }

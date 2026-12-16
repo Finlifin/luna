@@ -1,8 +1,8 @@
-use body.{Body, Predicate}
+use body.{Body, Predicate, Scalar}
 use fl3;
 use frontend.Program;
 use lexer.identifier;
-use llvm_kit.{BasicBlock, Context, Function, IntPredicate, Llvm, LlvmErr, TargetMachine, Value}
+use llvm_kit.{BasicBlock, Context, Function, IntPredicate, Llvm, LlvmErr, StackSlot, TargetMachine, Value}
 use native;
 use std.prelude.*;
 
@@ -17,12 +17,17 @@ fn signed(pred: Predicate) -> IntPredicate {
     }
 }
 
-fn lower(functions: Slice<Function>, index: usize, body: *Body) -> !LlvmErr void {
+fn lower(functions: Slice<Function>, index: usize, body: *Body, word: llvm_kit.Type, flag: llvm_kit.Type) -> !LlvmErr void {
     let f = functions[index].*;
     let blocks = Vec<BasicBlock>.new();
     blocks.push(f.entry());
     for i in 1usize..body.blocks.len() {
         blocks.push(f.block());
+    }
+    let slots = Vec<StackSlot>.new();
+    for i in 0usize..body.slots.len() {
+        let ty = if body.slots[i].* == Scalar.boolean { flag } else { word }
+        slots.push(f.stack_slot(ty)!);
     }
     let values = Vec<Value>.new();
     for id in 0usize..blocks.len() {
@@ -31,7 +36,12 @@ fn lower(functions: Slice<Function>, index: usize, body: *Body) -> !LlvmErr void
         let end = if id + 1usize == blocks.len() { body.ops.len() } else { body.blocks[id + 1usize].first.* }
         for i in block.first..end {
             let value = body.ops[i].* match {
-                .boolean(flag) => f.boolean(flag),
+                .boolean(bit) => f.boolean(bit),
+                .load(slot) => builder.load(slots[slot].*)!,
+                .store(slot, value) => {
+                    builder.store(slots[slot].*, values[value].*)!;
+                    values[value].*
+                },
                 .compare(pred, a, b) => builder.compare(signed(pred), values[a].*, values[b].*)!,
                 .phi(l, a, r, b) => builder.phi_pair(blocks[l].*, values[a].*, blocks[r].*, values[b].*)!,
                 .param(j) => f.parameter(j.as(u32))!,
@@ -65,14 +75,14 @@ pub fn compile(s: str, program: *Program, package_name: str, output: native.Outp
     let ctx = Context.new(api.ref);
     let module = ctx.module("luna")!;
     let word = ctx.integer(32u32)!;
-    emit(s, program, package_name, module.ref, word)!;
+    emit(s, program, package_name, module.ref, word, ctx.integer(1u32)!)!;
     module.verify()!;
     let machine = TargetMachine.host(api.ref)!;
     let object = machine.emit(module.ref)!;
     native.deliver(object.ref, output)!
 }
 
-fn emit(s: str, program: *Program, package_name: str, module: *llvm_kit.Module, word: llvm_kit.Type) -> !LlvmErr void {
+fn emit(s: str, program: *Program, package_name: str, module: *llvm_kit.Module, word: llvm_kit.Type, flag: llvm_kit.Type) -> !LlvmErr void {
     let functions = Vec<Function>.new();
     for i in 0usize..program.decls.len() {
         let d = program.decls[i].*;
@@ -84,7 +94,7 @@ fn emit(s: str, program: *Program, package_name: str, module: *llvm_kit.Module, 
         functions.push(f);
     }
     for i in 0usize..program.bodies.len() {
-        lower(functions.as_slice(), i, program.bodies[i])!;
+        lower(functions.as_slice(), i, program.bodies[i], word, flag)!;
     }
     let entry = program.entry(s);
     let wrapper = module.function("main", word, 0u32)!;
