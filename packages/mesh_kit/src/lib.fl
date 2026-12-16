@@ -311,3 +311,86 @@ test triangular_cap_and_projection {
     let p = cam.project(cam.delta(25.0, 10.0));
     assumes (p.x - 28.0).abs() < 0.001 and (p.y - 15.0).abs() < 0.001;
 }
+
+impl Mesh {
+    -- The new face runs opposite to the source along their shared edge.
+    pub fn pull_edge(*self, index: usize, corner: usize, delta: V) -> ?usize
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and system() and kill(self.pts.buffer()) and kill(self.faces.buffer()),
+    {
+        return null while index >= self.faces.len();
+        let f = self.faces[index].*;
+        return null while corner >= f.count();
+        let a = f.corner(corner);
+        let b = f.corner((corner + 1usize) % f.count());
+        let u = self.pts[a].*.add(delta);
+        let w = self.pts[b].*.add(delta);
+        let start = self.pts.len();
+        let face = self.faces.len();
+        self.pts.push(u);
+        self.pts.push(w);
+        self.quad(b, a, start, start + 1usize);
+        face
+    }
+
+    -- Walk both sides of the seed edge. Each original polygon is visited
+    -- once. A triangular end cap terminates a strip at its opposite vertex.
+    pub fn loop_cut(*self, index: usize, corner: usize) -> usize
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and system() and kill(self.pts.buffer()) and kill(self.faces.buffer()),
+    {
+        let count = self.faces.len();
+        return 0usize while index >= count;
+        let seed = self.faces[index].*;
+        return 0usize while corner >= seed.count();
+        var queue = Vec<Split>.new();
+        let _ = self.midpoint(queue.ref, seed.corner(corner), seed.corner((corner + 1usize) % seed.count()));
+        var done = Vec<bool>.with_capacity(count);
+        for j in 0usize..count {
+            done.push(false);
+        }
+        var cursor = 0usize;
+        while cursor < queue.len() {
+            let e = queue[cursor].*;
+            cursor += 1usize;
+            for j in 0usize..count {
+                continue while done[j].*;
+                let f = self.faces[j].*;
+                let n = f.count();
+                for k in 0usize..n {
+                    let a = f.corner(k);
+                    let b = f.corner((k + 1usize) % n);
+                    continue while a.min(b) != e.a or a.max(b) != e.b;
+                    done[j].* = true;
+                    let c = f.corner((k + 2usize) % n);
+                    if n == 3usize {
+                        self.faces[j].* = Face { a: a, b: e.mid, c: c, d: c }
+                        self.quad(e.mid, b, c, c);
+                    } else {
+                        let d = f.corner((k + 3usize) % n);
+                        let mid = self.midpoint(queue.ref, c, d);
+                        self.faces[j].* = Face { a: a, b: e.mid, c: mid, d: d }
+                        self.quad(e.mid, b, c, mid);
+                    }
+                    break;
+                }
+            }
+        }
+        self.faces.len() - count
+    }
+}
+
+test closed_ring_and_edge_pull {
+    var mesh = Mesh.block("box", 0, v(0.0, 0.0, 0.0), v(2.0, 2.0, 2.0), 0.0);
+    let cuts = mesh.loop_cut(0, 0);
+    assumes cuts == 4usize and mesh.pts.len() == 12usize and mesh.faces.len() == 10usize;
+    let face = mesh.pull_edge(0, 1, v(0.0, 1.0, 0.0));
+    let id = face.unwrap_or(0usize);
+    assumes id == 10usize and mesh.pts.len() == 14usize;
+    let f = mesh.faces[10usize].*;
+    let p = mesh.pts[f.c].*;
+    let base = mesh.pts[f.b].*;
+    assumes p.y == base.y + 1.0 and f.d == 13usize;
+    let invalid = mesh.loop_cut(0, 4);
+    assumes invalid == 0usize and mesh.pts.len() == 14usize;
+}

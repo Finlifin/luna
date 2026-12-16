@@ -619,7 +619,7 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "mesh_kit"
 entry = "src/lib.fl"
-checksum = "sha256:912885f8534bde0378c5d9fd782fc42027ad4fa1f60bfa6e22930b40c04678e6"
+checksum = "sha256:af6e8f5cf161d35cc129ff59aa8695a585b15fa3288a0c022ff1b184194b3051"
 dependencies = [
   "std = std (sysroot)",
 ]
