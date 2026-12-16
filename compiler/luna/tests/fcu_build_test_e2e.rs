@@ -986,3 +986,56 @@ fn main() -> i32 {
     .expect("resolve the associated constant after alias expansion");
     assert_eq!(Command::new(&exe).status().unwrap().code(), Some(42));
 }
+
+#[test]
+fn global_address_checks_constant_writes_through_aliases() {
+    let work = fresh_temp_dir("global_address_write");
+    let entry = work.join("main.fl");
+    let cache = work.join("cache");
+    for (helper, write) in [
+        ("", "P.* = 17;"),
+        ("", "unsafe { P.* = 17; }"),
+        ("fn set(p: *i32) { p.* = 17; }", "let f = set; f(P);"),
+        ("", "let p = P; p.* = 17;"),
+        ("fn set(p: *i32) { p.* = 17; }", "set(P);"),
+        ("fn ptr() -> *i32 = P;", "ptr().* = 17;"),
+        (
+            "fn set() where quote p: lift *i32 { p.* = 17; }",
+            "set<P>();",
+        ),
+        (
+            "fn set() where quote p: lift *i32 { p.* = 17; }
+             fn relay() where quote a: lift *i32, quote b: lift *i32 { set<b>(); }",
+            "let x = 0; relay<x.ref, P>();",
+        ),
+    ] {
+        let src = format!(
+            "const N: i32 = 42; const P: *i32 = N.ref; {helper} pub fn main() -> i32 {{ {write} P.* }}"
+        );
+        fs::write(&entry, &src).unwrap();
+        let report = luna::fcu_driver::check_path_fcu(&entry, &sysroot_dir(), &cache, 2).unwrap();
+        assert!(
+            report
+                .diagnostics
+                .join("\n")
+                .contains("cannot mutate read-only constant storage"),
+            "{src}: {:?}",
+            report.diagnostics
+        );
+    }
+    fs::write(
+        &entry,
+        "static N: i32 = 42; const P: *i32 = N.ref; pub fn main() -> i32 { P.* = 17; P.* }",
+    )
+    .unwrap();
+    let exe = work.join("app");
+    build_path_fcu(
+        &entry,
+        &sysroot_dir(),
+        &cache,
+        &exe,
+        FcuBuildOptions::default(),
+    )
+    .expect("write static");
+    assert_eq!(Command::new(&exe).status().unwrap().code(), Some(17));
+}

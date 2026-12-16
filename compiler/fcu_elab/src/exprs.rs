@@ -18208,7 +18208,7 @@ fn finish_decl_call_with_positionals(
             // A nested element can depend on the very same allocator
             // as its container. Bind at most one direct clause to each carried slot
             // (matching `executor.rs` where a carried slot is claimed at most once).
-            let mut claimed_carried: SmallVec<[u32; 4]> = SmallVec::new();
+            let mut claimed_carried: SmallVec<[(u32, ExprId); 4]> = SmallVec::new();
             for &(ci, _, _, expr) in &explicit_runtime_deps {
                 if let Some(&arg) = mono_args.get(ci)
                     && let TermData::Hole {
@@ -18216,9 +18216,9 @@ fn finish_decl_call_with_positionals(
                         sort: Sort::Runtime,
                     } = elab.pool().view(arg)
                     && holes.iter().any(|&(h, _)| h == u32::from(index))
-                    && !claimed_carried.contains(&u32::from(index))
+                    && !claimed_carried.iter().any(|&(h, _)| h == u32::from(index))
                 {
-                    claimed_carried.push(u32::from(index));
+                    claimed_carried.push((u32::from(index), expr));
                     if let Some(pos) = env_arg_exprs.iter().position(|&e| e == expr) {
                         env_arg_exprs.remove(pos);
                     }
@@ -18233,6 +18233,15 @@ fn finish_decl_call_with_positionals(
                         .iter()
                         .find_map(|&(_, ty)| elab.pool().env_atoms(ty.env).get(idx).copied())
                 });
+                // A rigid quote in the open body need not have a physical
+                // local. Preserve the actual expression in canonical slot
+                // order so effect relocation sees the caller's parameter.
+                if let Some(semantic_pool::RuntimeAtomKind::Rigid(_)) = atom.map(|a| a.as_entry())
+                    && let Some(&(_, expr)) = claimed_carried.iter().find(|&&(h, _)| h == hole)
+                {
+                    carried_exprs.push(expr);
+                    continue;
+                }
                 let loc = match atom.map(|a| a.as_entry()) {
                     Some(semantic_pool::RuntimeAtomKind::Local { owner, slot })
                         if owner == elab.owner_decl.0

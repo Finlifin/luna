@@ -800,6 +800,7 @@ fn reanchor_valid_deps(
 
 #[derive(Clone, Debug)]
 struct TwoGraphState {
+    env_param_nodes: Vec<ResourceNodeId>,
     nodes: Vec<ResourceNode>,
     /// Per-local dependency sets in $G_D$ carried by the local's value.
     local_deps: Vec<DepSet>,
@@ -906,8 +907,21 @@ impl TwoGraphState {
             ));
         }
 
-        let mut env_param_nodes = Vec::with_capacity(env_count);
-        for i in 0..env_count {
+        // Open quote parameters may have rigid terms but no physical
+        // locals. Keep their resource identities across branch snapshots.
+        let logical_count = fcu
+            .decls
+            .sigs
+            .get(body.header.decl.0)
+            .map(|sig| {
+                fcu_tyres::decode_param_decls(&fcu.pool, sig.type_params)
+                    .iter()
+                    .filter(|p| p.sort == fcu::Sort::Runtime)
+                    .count()
+            })
+            .unwrap_or(0);
+        let mut env_param_nodes = Vec::with_capacity(env_count.max(logical_count));
+        for i in 0..env_count.max(logical_count) {
             env_param_nodes.push(alloc_node(
                 &mut nodes,
                 ResourceOrigin::EnvParam(i as u32),
@@ -974,6 +988,7 @@ impl TwoGraphState {
 
         Self {
             nodes,
+            env_param_nodes,
             local_deps,
             local_slot_layout_deps,
             local_callable_borrows: vec![SmallVec::new(); body.locals.len()],
@@ -3111,6 +3126,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         let Some(node) = state.nodes.get(dep.node.0 as usize) else {
             return;
         };
+        if node.origin == ResourceOrigin::Constant {
+            self.check_constant_access(kind, site_expr);
+        }
         if matches!(
             kind,
             FootprintKind::Write | FootprintKind::Kill | FootprintKind::Move
@@ -3671,32 +3689,96 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
     }
 
+    // Materialized comptime addresses must retain the same provenance as
+    // direct address expressions, including through calls and return summaries.
+    fn storage_address(
+        &mut self,
+        state: &mut TwoGraphState,
+        expr: ExprId,
+        writable_static: Option<DeclId>,
+    ) -> DepSet {
+        let nid = if let Some(decl) = writable_static {
+            if self.classify_static_read(decl) == StaticReadKind::Volatile {
+                self.output.clears_no_sync = true;
+                self.output.memory_effect = MemoryEffect::Unknown;
+                self.output.purity_tier = PurityTier::P0;
+            }
+            state.get_or_alloc_static(decl)
+        } else {
+            state.constant_node
+        };
+        Self::address_dependency(state, expr, nid)
+    }
+
+    fn address_dependency(state: &TwoGraphState, expr: ExprId, nid: ResourceNodeId) -> DepSet {
+        let node = &state.nodes[nid.0 as usize];
+        let mut out = DepSet::new();
+        insert_dep(
+            &mut out,
+            ViewDep {
+                node: nid,
+                generation: node.generation,
+                interior_generation: None,
+                nested: false,
+                rebind_generation: None,
+                layout_epoch: node.layout_epoch,
+                field: FootprintEntry::WHOLE_SLOT,
+                strength: DepStrength::Alive,
+                origin_expr: expr,
+                indirect_deref: false,
+                from_connect: false,
+                loaded_ptr: false,
+            },
+        );
+        out
+    }
+
+    fn check_constant_access(&mut self, kind: FootprintKind, expr: ExprId) {
+        if matches!(
+            kind,
+            FootprintKind::Write | FootprintKind::Kill | FootprintKind::Move
+        ) && self.try_mark_reported(diag_code::LOCAL_REACHABILITY_VIOLATION, expr, u32::MAX)
+        {
+            self.emit_error_with_notes(
+                expr,
+                None,
+                diag_code::LOCAL_REACHABILITY_VIOLATION,
+                "cannot mutate read-only constant storage",
+                Vec::new(),
+            );
+        }
+    }
+
     fn eval_expr(&mut self, state: &mut TwoGraphState, expr: ExprId) -> DepSet {
         if expr.is_none() || expr.index() >= self.body.node_count() || state.diverged {
             return DepSet::new();
         }
         let out = match self.body.expr_view(expr) {
             // ── Literals & Constants ────────────────────────────────────────
-            ExprView::LitStr(_) => {
-                let mut deps = DepSet::new();
-                insert_dep(
-                    &mut deps,
-                    ViewDep {
-                        node: state.constant_node,
-                        generation: 0,
-                        interior_generation: None,
-                        nested: false,
-                        rebind_generation: None,
-                        layout_epoch: 0,
-                        field: FootprintEntry::WHOLE_SLOT,
-                        strength: DepStrength::Alive,
-                        origin_expr: expr,
-                        indirect_deref: false,
-                        from_connect: false,
-                        loaded_ptr: false,
-                    },
-                );
-                deps
+            ExprView::LitStr(_) => self.storage_address(state, expr, None),
+            ExprView::ComptimeValue(tr) | ExprView::StagedValue(tr) => {
+                match self.pt.fcu.pool.view(tr.core) {
+                    semantic_pool::TermData::RuntimeGlobal(gid) => {
+                        match self.pt.fcu.runtime_origins.origin(gid) {
+                            Some(fcu::GlobalRuntimeOrigin::ConstAddr { .. }) => {
+                                self.storage_address(state, expr, None)
+                            }
+                            Some(fcu::GlobalRuntimeOrigin::StaticAddr(decl)) => {
+                                self.storage_address(state, expr, Some(decl))
+                            }
+                            _ => DepSet::new(),
+                        }
+                    }
+                    semantic_pool::TermData::Rigid {
+                        decl,
+                        sort: fcu::Sort::Runtime,
+                    } => self
+                        .rigid_env_slot(decl)
+                        .and_then(|slot| state.env_param_nodes.get(slot as usize))
+                        .map(|&nid| Self::address_dependency(state, expr, nid))
+                        .unwrap_or_default(),
+                    _ => DepSet::new(),
+                }
             }
             ExprView::Unit
             | ExprView::LitBool(_)
@@ -3711,8 +3793,6 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             | ExprView::LitTerm(_)
             | ExprView::LitPendingNum { .. }
             | ExprView::TypeValue(_)
-            | ExprView::ComptimeValue(_)
-            | ExprView::StagedValue(_)
             | ExprView::OptionalAbsent
             | ExprView::VariantUnit { .. }
             | ExprView::AssociatedValue { .. }
@@ -4478,55 +4558,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
 
             ExprView::ConstAddress { value, .. } => {
                 self.eval_expr(state, value);
-                let mut out = DepSet::new();
-                insert_dep(
-                    &mut out,
-                    ViewDep {
-                        node: state.constant_node,
-                        generation: 0,
-                        interior_generation: None,
-                        nested: false,
-                        rebind_generation: None,
-                        layout_epoch: 0,
-                        field: FootprintEntry::WHOLE_SLOT,
-                        strength: DepStrength::Alive,
-                        origin_expr: expr,
-                        indirect_deref: false,
-                        from_connect: false,
-                        loaded_ptr: false,
-                    },
-                );
-                out
+                self.storage_address(state, expr, None)
             }
 
-            ExprView::StaticAddress(decl) => {
-                if self.classify_static_read(decl) == StaticReadKind::Volatile {
-                    self.output.clears_no_sync = true;
-                    self.output.memory_effect = MemoryEffect::Unknown;
-                    self.output.purity_tier = PurityTier::P0;
-                }
-                let nid = state.get_or_alloc_static(decl);
-                let node = &state.nodes[nid.0 as usize];
-                let mut out = DepSet::new();
-                insert_dep(
-                    &mut out,
-                    ViewDep {
-                        node: nid,
-                        generation: node.generation,
-                        interior_generation: None,
-                        nested: false,
-                        rebind_generation: None,
-                        layout_epoch: node.layout_epoch,
-                        field: FootprintEntry::WHOLE_SLOT,
-                        strength: DepStrength::Alive,
-                        origin_expr: expr,
-                        indirect_deref: false,
-                        from_connect: false,
-                        loaded_ptr: false,
-                    },
-                );
-                out
-            }
+            ExprView::StaticAddress(decl) => self.storage_address(state, expr, Some(decl)),
 
             ExprView::ReadPtr(pointer) => {
                 let ptr_deps = self.eval_expr(state, pointer);
@@ -7893,6 +7928,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     };
                     for adep in deps {
                         writes.opaque_arg(adep);
+                        // An opaque call's conservative clobber set is not
+                        // evidence of an actual store. The contract of an
+                        // unsafe function pointer may specify a read-only
+                        // input. Keep the clobber for flow analysis.
+                        if state.nodes[adep.node.0 as usize].origin == ResourceOrigin::Constant
+                            && crate::provider::inspect_fn_signature(self.pt.fcu, callee_ty).4
+                        {
+                            continue;
+                        }
                         // Issue 0128: passing a mutable pointer/view parameter (`Param(p)`) whose
                         // pointee may own a `Drop` resource or `enum` (`*Vec<i32>`, `*Box<T>`,
                         // generic `*T`) to an impure opaque closure parameter (`fn run(v: *Vec<i32>,
@@ -8908,6 +8952,24 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         && let Some(&term) = pool.term_slice(arguments).get(index)
                     {
                         match pool.view(term) {
+                            semantic_pool::TermData::Rigid {
+                                decl,
+                                sort: fcu::Sort::Runtime,
+                            } => {
+                                if let Some(slot) = self.rigid_env_slot(decl) {
+                                    relocated.slot = slot;
+                                    self.record_footprint_guarded(
+                                        relocated,
+                                        &state.path_facts,
+                                        FootprintSite {
+                                            expr: call_expr,
+                                            callee: Some(callee_decl),
+                                            ..Default::default()
+                                        },
+                                    );
+                                    continue;
+                                }
+                            }
                             semantic_pool::TermData::Hole {
                                 index: hole,
                                 sort: fcu::Sort::Runtime,
@@ -8934,10 +8996,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 // A stateless singleton has no mutable environment storage.
                                 match self.pt.fcu.runtime_origins.origin(gid) {
                                     Some(fcu::GlobalRuntimeOrigin::DefaultAllocator) => continue,
-                                    Some(
-                                        fcu::GlobalRuntimeOrigin::StaticAddr(decl)
-                                        | fcu::GlobalRuntimeOrigin::ConstAddr { decl, .. },
-                                    ) => {
+                                    Some(fcu::GlobalRuntimeOrigin::ConstAddr { .. }) => {
+                                        self.check_constant_access(fp.kind, call_expr);
+                                        continue;
+                                    }
+                                    Some(fcu::GlobalRuntimeOrigin::StaticAddr(decl)) => {
                                         relocated.root_kind = FootprintRootKind::GlobalStatic;
                                         relocated.slot = decl.0;
                                     }
