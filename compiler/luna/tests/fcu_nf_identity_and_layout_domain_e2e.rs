@@ -700,6 +700,21 @@ fn nominal_application_checks_direct_signature_and_constructor_slots() {
 }
 
 #[test]
+fn named_variadic_packs_use_instantiated_parameter_types() {
+    for (case, args) in [
+        ("wrong_pack", ".args = true"),
+        ("wrong_following", ".args = Pack { n: 42 }, .extra = true"),
+    ] {
+        let src = format!(
+            "struct Pack {{ n: i32 }}\n\
+             fn read(...args: Pack, .extra: i32 = 0) -> i32 {{ args.n + extra }}\n\
+             fn main() -> i32 {{ read({args}) }}"
+        );
+        assert_check_rejects(case, &src, &["E2202"]);
+    }
+}
+
+#[test]
 fn enum_payloads_require_instantiated_field_types_and_exact_arity() {
     for (case, value) in [
         ("context", ".some(false)"),

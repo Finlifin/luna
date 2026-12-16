@@ -15751,6 +15751,9 @@ fn finish_decl_call_with_positionals(
             .function_flags(m.flags)
             .contains(DeclFlags::C_VARIADIC)
     });
+    // Only implicitly collected packs need collector-specific validation.
+    // Named whole packs and fixed inputs after them are ordinary arguments.
+    let mut collected_slots = SmallVec::<[usize; 2]>::new();
     let mut handled_positional_interleave = false;
     struct FallibleVariadicBinding {
         collect_expr: ExprId,
@@ -16547,6 +16550,11 @@ fn finish_decl_call_with_positionals(
                             .find(|&&(n, _, _)| n == csig.params[idx].name.as_str())
                             .map(|&(_, e, t)| (e, t))
                     };
+                    for &idx in &variadic_indices {
+                        if supplied(idx).is_none() {
+                            collected_slots.push(idx);
+                        }
+                    }
                     let first = supplied(first_v_idx);
                     let last = supplied(*variadic_indices.last().unwrap());
                     if (first.is_some() && !tail.is_empty())
@@ -17054,9 +17062,11 @@ fn finish_decl_call_with_positionals(
     if !elab.undo.in_speculative_probe() {
         let arg_start = if has_method_receiver { 1 } else { 0 };
         for arg_idx in arg_start..pre_args.len() {
-            if variadic_param_idx.is_some_and(|v_idx| arg_idx >= v_idx) {
-                if variadic_param_idx == Some(arg_idx)
-                    && let Some(&v_pt) = param_tys.get(arg_idx)
+            if is_c_variadic_callee && variadic_param_idx.is_some_and(|idx| arg_idx >= idx) {
+                break;
+            }
+            if collected_slots.contains(&arg_idx) {
+                if let Some(&v_pt) = param_tys.get(arg_idx)
                     && v_pt != TermId::ANY_TYPE
                 {
                     let mut inst_vpt = if frozen_core_inputs.is_empty() {
@@ -17083,7 +17093,7 @@ fn finish_decl_call_with_positionals(
                         span,
                     )?;
                 }
-                break;
+                continue;
             }
             let Some(&pt) = param_tys.get(arg_idx) else {
                 continue;
