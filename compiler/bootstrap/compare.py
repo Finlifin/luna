@@ -9,6 +9,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 CASES = {
+    "comments": ("{- a {- b -} c -} fn main() -> i32 { 40 {- -- -} + 2 }", 42),
+    "open_comment": ("fn main() -> i32 = 0; {- a {- b -}", None),
     "wildcard": ({
         "main.fl": "use a.*; use b.*; fn main() -> i32 { answer() }",
         "a.fl": "pub fn answer() -> i32 = 42; pub fn unused() -> i32 = 0;",
