@@ -648,3 +648,37 @@ pub fn main() -> i32 = 0;
         );
     }
 }
+
+#[test]
+fn generated_signatures_are_checked_even_without_a_call() {
+    let source = r#"
+trait Read { fn get(*self, n: i32) -> i32; }
+struct Count { n: i32 }
+derive fn by_field for Read { fn get(*self, n: i32) -> i32 = self.n.* + n; }
+derive Read.use(by_field) for Count;
+pub fn main() -> i32 = 0;
+"#;
+    let valid = check_source("valid_generated", source);
+    assert_eq!(valid.error_count, 0, "{:?}", valid.diagnostics);
+    for (label, method, message) in [
+        (
+            "return",
+            "fn get(*self, n: i32) -> bool = false;",
+            "return type",
+        ),
+        (
+            "argument",
+            "fn get(*self, n: bool) -> i32 = 0;",
+            "parameter 2",
+        ),
+        ("arity", "fn get(*self) -> i32 = 0;", "parameter(s)"),
+    ] {
+        let src = source.replace("fn get(*self, n: i32) -> i32 = self.n.* + n;", method);
+        let report = check_source(label, &src);
+        assert!(
+            report.diagnostics.join("\n").contains(message),
+            "{label}: {:?}",
+            report.diagnostics
+        );
+    }
+}

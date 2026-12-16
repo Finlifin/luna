@@ -3996,10 +3996,22 @@ fn main() {}
 "#,
         &["unsafe fn` boundary"],
     );
+    assert_rejects_semantic(
+        "unsafe_marker_without_strategy",
+        r#"
+unsafe trait Valid {}
+struct Id { raw: u32 }
+unsafe derive Clone, Copy, Valid for Id;
+fn main() {}
+"#,
+        &["no default derivation strategy"],
+    );
     assert_check_ok(
         "unsafe_derived_marker",
         r#"
 unsafe trait Valid {}
+^attrs.derivation.default
+derive fn valid_marker for Valid {}
 struct Id { raw: u32 }
 unsafe derive Clone, Copy, Valid for Id;
 fn main() {}
