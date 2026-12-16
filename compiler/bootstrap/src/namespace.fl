@@ -1,5 +1,6 @@
 use associated.Table as AssociatedTable;
 use body.{IntegerKind, ValueType}
+use effects.Operation;
 use lexer.{Input, expect, fail, identifier, next, number, take}
 use sources.{Source, qualify}
 use staging;
@@ -14,6 +15,7 @@ pub enum Access {
 derive Clone, Copy, Eq for Access;
 
 pub enum Target {
+    operation(usize),
     projection(usize),
     binding(usize, usize),
     staged(usize),
@@ -995,6 +997,7 @@ pub struct Constant {
 derive Clone, Copy for Constant;
 
 pub struct Namespace {
+    operations: Vec<Operation>,
     items: AssociatedTable,
     staged: Vec<staging.Definition>,
     evaluating: Vec<bool>,
@@ -1018,6 +1021,7 @@ pub struct Namespace {
 impl Namespace {
     fn new() -> Self =
         Namespace {
+            operations: Vec<Operation>.new(),
             items: AssociatedTable.new(),
             staged: Vec<staging.Definition>.new(),
             evaluating: Vec<bool>.new(),

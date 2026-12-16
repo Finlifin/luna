@@ -300,3 +300,9 @@ the success type. Typed recovery arms, catch and open rows remain open.
 Named and anonymous test bodies are checked in their defining module.
 Labels do not introduce callable names. Ordinary builds omit test roots.
 A test runner for the bootstrap CLI remains open.
+
+An operation request may supply an immediate total handler. Payloads
+are evaluated once before binding the arm. The operation declaration
+determines the payload and response types, including inferred type
+arguments. Propagation across functions, continuation capture and
+nonlocal handler exits remain open.

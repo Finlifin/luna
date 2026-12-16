@@ -1,5 +1,6 @@
 use body.{Body, IntegerKind, Op, Predicate, ValueType}
 use derivation.{Derivations, FunctionSource, Instance, register}
+use effects.Operation;
 use lexer.{Input, expect, fail, identifier, next, number, skip, string_literal, take}
 use namespace.{Access, Argument, Identity, Interface, Namespace, Origin, Prefix, Target, TypeUse}
 use sources.Project;
@@ -10,6 +11,7 @@ use std.prelude.*;
 
 pub struct Declaration {
     is_inline: bool,
+
     -- Open bodies use one analysis slot per logical quote. Concrete
     -- instances include only actual runtime deliveries in count.
     member: ?usize,
@@ -666,9 +668,14 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
             }
             let is_test = not nested and take(s, p.ref, "test");
             let is_pure = not is_test and take(s, p.ref, "pure");
+
             -- Ordinary inline functions retain their callable identity,
             -- including when recursive or taken as a function value.
             let is_inline = not is_test and take(s, p.ref, "inline");
+            if not nested and not is_test and not is_pure and take(s, p.ref, "effect") {
+                p = Operation.declare(scope.ref, s, p, owner, access, is_inline);
+                continue;
+            }
             let is_unsafe = not is_test and take(s, p.ref, "unsafe");
             if not is_test {
                 expect(s, p.ref, "fn");
@@ -901,6 +908,9 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
     }
     derivations.expand(scope.ref, files, instances.ref, functions.ref);
     scope.items.bind(scope.ref, files, instances.as_slice());
+    for i in 0usize..scope.operations.len() {
+        scope.operations[i].bind(scope.ref, files);
+    }
     for i in 0usize..paths.specs.len() {
         let v = paths.specs[i].*;
         let j? = v.implementation else { continue; }
@@ -2096,6 +2106,92 @@ impl Resolver {
         self.body.emit(.indirect(value, first, count, self.scope.*.definitions[id].args[count].*))
     }
 
+    -- A request immediately enclosed by a total direct handler needs
+    -- no escaping evidence. Evaluate its inputs in the outer scope
+    -- before installing any arm bindings.
+    fn perform(*self, s: Input, decls: Slice<Declaration>, id: usize, depth: usize) -> usize {
+        let clause = self.scope.*.operations[id].clause.*;
+        let bindings = Vec<?Argument>.new();
+        for j in 0usize..self.scope.*.arity(clause) {
+            bindings.push(null);
+        }
+        expect(s, self.p, "(");
+        let args = Vec<usize>.new();
+        for j in 0usize..self.scope.*.operations[id].params.len() {
+            if j != 0usize {
+                expect(s, self.p, ",");
+            }
+            let formal = self.scope.*.operations[id].params[j].*;
+            let ty = self.scope.*.substitute(self.files.*, formal, bindings.as_slice());
+            let arg = self.expression(s, decls, 1usize, depth + 1usize, .expected = ty);
+            let actual = self.body.types[arg].*;
+            if not self.scope.*.unify(formal, actual, bindings.as_slice()) {
+                s.reject(self.p.*, "operation argument type mismatch");
+            }
+            args.push(arg);
+            self.retain(arg, null);
+        }
+        if args.len() != 0usize {
+            let _ = take(s, self.p, ",");
+        }
+        expect(s, self.p, ")");
+        let inputs = Vec<Argument>.new();
+        for j in 0usize..bindings.len() {
+            let input? = bindings[j].* else { s.reject(self.p.*, "cannot infer operation argument"); }
+            inputs.push(input);
+        }
+        clause match {
+            header? => self.scope.*.check_bounds(self.files.*, s, self.p.*, header, inputs.as_slice()),
+            null => {},
+        }
+        let result? = self.scope.*.substitute(self.files.*, self.scope.*.operations[id].result.*, bindings.as_slice()) else {
+            s.reject(self.p.*, "unresolved operation result");
+        }
+        expect(s, self.p, "#");
+        expect(s, self.p, "{");
+        let start = self.p.*;
+        let name = String.from_str(identifier(s, self.p));
+        while take(s, self.p, ".") {
+            name.push_str(".");
+            name.push_str(identifier(s, self.p));
+        }
+        if self.scope.*.target(self.files.*, self.owner.*, name.as_str(), start) != Target.operation(id) {
+            s.reject(start, "handler does not cover operation");
+        }
+        expect(s, self.p, "(");
+        let mark = self.locals.len();
+        for j in 0usize..args.len() {
+            if j != 0usize {
+                expect(s, self.p, ",");
+            }
+            let pos = self.p.*;
+            let key = identifier(s, self.p);
+            continue while key == "_";
+            for k in mark..self.locals.len() {
+                var at = self.locals[k].start.*;
+                if identifier(s, at.ref) == key {
+                    s.reject(pos, "duplicate handler binding");
+                }
+            }
+            let value = args[j].*;
+            self.retain(value, self.locals.len());
+            let binding = bind_local(self.body, value, false);
+            self.locals.push(Local { start: pos, binding: binding });
+        }
+        if args.len() != 0usize {
+            let _ = take(s, self.p, ",");
+        }
+        expect(s, self.p, ")");
+        let answer? = self.match_arm(s, decls, depth + 1usize, result) else { s.reject(start, "expected direct response"); }
+        if self.body.types[answer].* != result {
+            s.reject(start, "incorrect operation response");
+        }
+        self.leave(mark);
+        let _ = take(s, self.p, ",");
+        expect(s, self.p, "}");
+        answer
+    }
+
     fn invoke(*self, s: Input, decls: Slice<Declaration>, callee: usize, receiver: ?usize, depth: usize, bindings: Vec<?Argument>) -> usize {
         let signature = decls[callee].*;
         self.check_safety(s, signature.is_unsafe);
@@ -2448,8 +2544,13 @@ impl Resolver {
                         null => {
                             let path = String.from_str(token);
                             var constant: ?usize = null;
+                            var operation: ?usize = null;
                             while true {
                                 self.scope.*.find(self.files.*, self.owner.*, path.as_str(), start) match {
+                                    .operation(index)? => {
+                                        operation = index;
+                                        break;
+                                    },
                                     .staged(index)? => {
                                         constant = index;
                                         break;
@@ -2468,7 +2569,9 @@ impl Resolver {
                                 path.push_str(".");
                                 path.push_str(identifier(s, self.p));
                             }
-                            if constant.is_some() {
+                            if operation.is_some() {
+                                self.perform(s, decls, operation.unwrap(), depth)
+                            } else if constant.is_some() {
                                 let item? = self.scope.*.constants[constant.unwrap()].* else { s.reject(start, "expected runtime constant"); }
                                 item.ty match {
                                     .nominal(id) => self.body.emit(.constant(item.bits.as(usize), id)),

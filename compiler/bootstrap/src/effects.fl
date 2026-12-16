@@ -1,0 +1,80 @@
+use body.ValueType;
+use lexer.{Input, expect, identifier, take}
+use namespace.{Access, Namespace, Target, TypeUse}
+use sources.Source;
+use std.prelude.*;
+
+-- Operations have a typed payload and response, but no ordinary body
+-- or function address. A direct handler supplies the response.
+pub struct Operation {
+    owner: usize,
+    start: usize,
+    is_inline: bool,
+    clause: ?usize,
+    inputs: Vec<TypeUse>,
+    output: ?TypeUse,
+    params: Vec<ValueType>,
+    result: ValueType,
+}
+
+impl Operation {
+    fn declare(scope: *Namespace, s: Input, offset: usize, owner: usize, access: Access, is_inline: bool) -> usize {
+        var p = offset;
+        let name = identifier(s, p.ref);
+        scope.insert(owner, name, Target.operation(scope.operations.len()), access, offset);
+        expect(s, p.ref, "(");
+        let names = Vec<usize>.new();
+        let inputs = Vec<TypeUse>.new();
+        while not take(s, p.ref, ")") {
+            let pos = p;
+            let param = identifier(s, p.ref);
+            for j in 0usize..names.len() {
+                var at = names[j].*;
+                if identifier(s, at.ref) == param {
+                    s.reject(pos, "duplicate operation parameter");
+                }
+            }
+            names.push(pos);
+            expect(s, p.ref, ":");
+            inputs.push(TypeUse.parse(s, p.ref));
+            break while take(s, p.ref, ")");
+            expect(s, p.ref, ",");
+        }
+        var output: ?TypeUse = null;
+        if take(s, p.ref, "->") and not take(s, p.ref, "void") {
+            output = TypeUse.parse(s, p.ref);
+        }
+        var clause: ?usize = null;
+        if take(s, p.ref, "where") {
+            let (id, end) = scope.clauses(s, p, owner, .function = true);
+            clause = id;
+            p = end;
+        }
+        expect(s, p.ref, ";");
+        scope
+            .operations
+            .push(
+                Operation {
+                    owner: owner,
+                    start: offset,
+                    is_inline: is_inline,
+                    clause: clause,
+                    inputs: inputs,
+                    output: output,
+                    params: Vec<ValueType>.new(),
+                    result: .unit,
+                },
+            );
+        p
+    }
+
+    fn bind(*self, scope: *Namespace, files: Slice<Source>) {
+        let vars = scope.variables(self.clause.*);
+        for j in 0usize..self.inputs.len() {
+            let ty = self.inputs[j].resolve_in(scope, files, self.owner.*, self.clause.*, vars.as_slice(), null);
+            self.params.push(ty);
+        }
+        let output? = self.output else { return; }
+        self.result.* = output.resolve_in(scope, files, self.owner.*, self.clause.*, vars.as_slice(), null);
+    }
+}

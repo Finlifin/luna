@@ -257,6 +257,14 @@ fn main() -> i32 {
 }
 """
 
+LOCAL_EFFECT = """inline effect ask(value: i32) -> i32;
+fn main() -> i32 {
+    ask(21)# {
+        ask(x) => x + x,
+    }
+}
+"""
+
 CONTEXT_CALL = """fn add(x: i32) -> i32 { x + 1 }
 fn apply(f: %c fn(i32) -> i32, x: i32) -> i32
 where c: Type.vars.Closure
@@ -429,6 +437,12 @@ CASES = {
     "enum_spec_return": (ENUM_RETURN, 42),
     "enum_spec_right": (ENUM_RETURN.replace("Choice.left", "Choice.right"), 42),
     "context_empty_literal": (CONTEXT_CALL.replace("%c fn", "%{} fn").replace("where c: Type.vars.Closure", ""), 42),
+    "local_effect": (LOCAL_EFFECT, 42),
+    "local_effect_generic": (LOCAL_EFFECT.replace("value: i32) -> i32;", "value: T) -> T where T;"), 42),
+    "local_effect_response": (LOCAL_EFFECT.replace("x + x", "false"), None),
+    "local_effect_input": (LOCAL_EFFECT.replace("ask(21)", "ask(true)"), None),
+    "local_effect_wrong": ("effect other(x: i32) -> i32; " + LOCAL_EFFECT.replace("ask(x)", "other(x)"), None),
+    "local_effect_once": ("fn step(p: *i32) -> i32 { p.* = p.* + 1; p.* } " + LOCAL_EFFECT.replace("ask(21)", "let n = 20; ask(step(n.ref))"), 42),
     "inline_function": ("inline fn twice(n: i32) -> i32 { n + n } fn main() -> i32 { twice(21) }", 42),
     "inline_recursive": ("inline fn count(n: i32) -> i32 { if n == 0 { 42 } else { count(n - 1) } } fn main() -> i32 { count(5) }", 42),
     "inline_pointer": ("pure inline fn twice(n: i32) -> i32 { n + n } fn main() -> i32 { let f = twice; f(21) }", 42),
