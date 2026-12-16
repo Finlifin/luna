@@ -148,6 +148,7 @@ fn type_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: Slic
         .pointer(child) => nominal_term(h, scope, files, packages, child),
         .optional(child) => nominal_term(h, scope, files, packages, child),
         .nominal(child) => nominal_term(h, scope, files, packages, child),
+        .unit => std.process.abort(),
         .signed32 => primitive(h, 0u8, 16u32),
         .boolean => primitive(h, 0u8, 2u32),
         .text => primitive(h, 0u8, 4u32),
@@ -174,6 +175,7 @@ pub fn structure(fields: Slice<ValueType>, layouts: Slice<?Digest>) -> Digest {
             .optional(id) => layouts[id].*.unwrap(),
             .nominal(id) => layouts[id].*.unwrap(),
             .boolean => tag_layout(1u32),
+            .unit => std.process.abort(),
             .signed32 => tag_layout(32u32),
             .text => text_layout(),
         }
@@ -188,6 +190,7 @@ fn direct(ty: ValueType, nominal: Slice<?Digest>) -> Digest {
         .optional(id) => nominal[id].*.unwrap(),
         .nominal(id) => nominal[id].*.unwrap(),
         .text => node("repr", [inline_term(0u8, 4u32), text_layout()]),
+        .unit => unit("void"),
         .signed32 => node("i", [atom("32")]),
         -- RawTag.PRIMITIVE and Primitive.Bool's canonical fixed id.
         .boolean => node("repr", [inline_term(0u8, 2u32), node("int", [atom("1")])]),

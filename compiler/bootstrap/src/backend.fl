@@ -35,6 +35,7 @@ impl Layouts {
             .optional(id) => self.types[id].*.unwrap(),
             .nominal(id) => self.types[id].*.unwrap(),
             .boolean => self.flag.*,
+            .unit => std.process.abort(),
             .signed32 => self.word.*,
             .text => self.text.*,
         }
@@ -53,22 +54,26 @@ fn lower(functions: Slice<?Function>, index: usize, body: *Body, layout: *Layout
         let ty = layout.get(body.slots[i].*);
         slots.push(f.stack_slot(ty)!);
     }
-    let values = Vec<Value>.new();
+    let values = Vec<?Value>.new();
     for id in 0usize..blocks.len() {
         let builder = blocks[id].builder();
         let block = body.blocks[id].*;
         let end = if id + 1usize == blocks.len() { body.ops.len() } else { body.blocks[id + 1usize].first.* }
         for i in block.first..end {
             let value = body.ops[i].* match {
+                .unit => {
+                    values.push(null);
+                    continue;
+                },
                 .tag(id, tag) => f.constant_of(layout.types[id].*.unwrap(), tag.as(u64))!,
                 .boolean(bit) => f.boolean(bit),
                 .load(slot, _, _) => builder.load(slots[slot].*)!,
                 .store(slot, value) => {
-                    builder.store(slots[slot].*, values[value].*)!;
-                    values[value].*
+                    builder.store(slots[slot].*, values[value].*.unwrap())!;
+                    values[value].*.unwrap()
                 },
-                .compare(pred, a, b) => builder.compare(signed(pred), values[a].*, values[b].*)!,
-                .phi(l, a, r, b) => builder.phi_pair(blocks[l].*, values[a].*, blocks[r].*, values[b].*)!,
+                .compare(pred, a, b) => builder.compare(signed(pred), values[a].*.unwrap(), values[b].*.unwrap())!,
+                .phi(l, a, r, b) => builder.phi_pair(blocks[l].*, values[a].*.unwrap(), blocks[r].*, values[b].*.unwrap())!,
                 .param(j, _) => f.parameter(j.as(u32))!,
                 .integer(bits) => f.constant_of(layout.word.*, bits)!,
                 .literal(id) => {
@@ -76,39 +81,44 @@ fn lower(functions: Slice<?Function>, index: usize, body: *Body, layout: *Layout
                     let fields = [f.global_bytes(text), f.constant_of(layout.size.*, text.len().as(u64))!];
                     f.constant_struct(fields.as_slice())!
                 },
-                .add(a, b) => builder.add(values[a].*, values[b].*)!,
-                .sub(a, b) => builder.sub(values[a].*, values[b].*)!,
-                .mul(a, b) => builder.mul(values[a].*, values[b].*)!,
-                .field(base, index, _) => builder.extract(values[base].*, index.as(u32))!,
+                .add(a, b) => builder.add(values[a].*.unwrap(), values[b].*.unwrap())!,
+                .sub(a, b) => builder.sub(values[a].*.unwrap(), values[b].*.unwrap())!,
+                .mul(a, b) => builder.mul(values[a].*.unwrap(), values[b].*.unwrap())!,
+                .field(base, index, _) => builder.extract(values[base].*.unwrap(), index.as(u32))!,
                 .address(slot, _, _) => slots[slot].address(),
                 .field_address(base, index, ty, _) => {
                     -- The checked place records its concrete enclosing layout.
-                    let slot = unsafe { builder.indirect(values[base].*, layout.get(ty)) }!;
+                    let slot = unsafe { builder.indirect(values[base].*.unwrap(), layout.get(ty)) }!;
                     builder.field_address(slot, index.as(u32))!.address()
                 },
                 .deref(base, ty) => {
-                    let slot = unsafe { builder.indirect(values[base].*, layout.get(ty)) }!;
+                    let slot = unsafe { builder.indirect(values[base].*.unwrap(), layout.get(ty)) }!;
                     builder.load(slot)!
                 },
                 .absent(id) => f.zero(layout.types[id].*.unwrap())!,
                 .present(id, value) => {
-                    let parts = [f.boolean(true), values[value].*];
+                    let parts = [f.boolean(true), values[value].*.unwrap()];
                     builder.aggregate(f, layout.types[id].*.unwrap(), parts.as_slice())!
                 },
                 .aggregate(id, first, count) => {
                     let members = Vec<Value>.new();
                     for j in 0usize..count {
-                        members.push(values[body.args[first + j].*].*);
+                        members.push(values[body.args[first + j].*].*.unwrap());
                     }
                     builder.aggregate(f, layout.types[id].*.unwrap(), members.as_slice())!
                 },
-                .call(target, first, count, _) => {
+                .call(target, first, count, result) => {
                     let args = Vec<Value>.new();
                     for j in 0usize..count {
                         let arg = body.args[first + j].*;
-                        args.push(values[arg].*);
+                        args.push(values[arg].*.unwrap());
                     }
                     let callee? = functions[target].* else { return error LlvmErr.Malformed; }
+                    if result == ValueType.unit {
+                        builder.call_void(callee, args.as_slice())!;
+                        values.push(null);
+                        continue;
+                    }
                     builder.call(callee, args.as_slice())!
                 },
             }
@@ -116,9 +126,14 @@ fn lower(functions: Slice<?Function>, index: usize, body: *Body, layout: *Layout
         }
         let exit? = block.exit else { return error LlvmErr.Malformed; }
         exit match {
-            .branch(c, a, b) => builder.cond_branch(values[c].*, blocks[a].*, blocks[b].*)!,
+            .branch(c, a, b) => builder.cond_branch(values[c].*.unwrap(), blocks[a].*, blocks[b].*)!,
             .jump(dest) => builder.branch(blocks[dest].*)!,
-            .ret(value) => builder.ret(values[value].*)!,
+            .ret(value) => {
+                values[value].* match {
+                    result? => builder.ret(result)!,
+                    null => builder.ret_void()!,
+                }
+            },
         }
     }
 }
@@ -203,7 +218,7 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
         for j in 0usize..types.len() {
             inputs.push(layout.get(types[j].*));
         }
-        let result = layout.get(d.result);
+
         let pkg = packages[files[d.owner].unit.*];
         var method: ?fl3.Digest = null;
         let subject = String.new();
@@ -228,7 +243,11 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
                     method,
                     subject.as_str(),
                 );
-        let f = module.declare(symbol.as_str(), result, inputs.as_slice(), .convention = .fast)!;
+        let f = if d.result == ValueType.unit {
+            module.procedure(symbol.as_str(), inputs.as_slice(), .convention = .fast)!
+        } else {
+            module.declare(symbol.as_str(), layout.get(d.result), inputs.as_slice(), .convention = .fast)!
+        }
         functions[i].* = f;
         let body = program.bodies[i];
         for j in 0usize..body.ops.len() {
@@ -246,6 +265,11 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
     let wrapper = module.function("main", layout.word.*, 0u32)!;
     let builder = wrapper.entry().builder();
     let args = Vec<Value>.new();
-    let status = builder.call(main, args.as_slice())!;
+    let status = if program.decls[entry].result.* == ValueType.unit {
+        builder.call_void(main, args.as_slice())!;
+        wrapper.constant(0u64)!
+    } else {
+        builder.call(main, args.as_slice())!
+    }
     builder.ret(status)!;
 }

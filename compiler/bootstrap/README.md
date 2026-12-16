@@ -27,7 +27,10 @@ expression bodies, sequential let and var bindings, reassignment, boolean
 locals, comparisons, short-circuit logic, while loops, conditional expressions
 with scoped bindings, guarded return, break and continue statements, and a
 tail expression or explicit return. The check command resolves bodies
-without loading LLVM. Object emission requires a zero-argument main.
+without loading LLVM. Object emission requires a zero-argument main returning i32 or void.
+Void functions can omit the result annotation. Calls can be statements,
+and conditional statements can omit else. The C wrapper returns zero
+when main returns void.
 Internal functions use fastcc and FL3 symbols for versioned and unversioned root
 packages with fixed scalar signatures. Source diagnostics include filenames, lines, Unicode columns and byte offsets. The full type and resource system, other CLI modes and compiling
 this package with its own output remain open.

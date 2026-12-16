@@ -91,8 +91,8 @@ impl Program {
         if self.decls[index].count.* != 0usize {
             files[self.decls[index].owner.*].input().reject(self.decls[index].start.*, "expected main without parameters");
         }
-        if self.decls[index].result.* != ValueType.signed32 {
-            files[self.decls[index].owner.*].input().reject(self.decls[index].start.*, "expected i32 entry result");
+        if self.decls[index].result.* != ValueType.signed32 and self.decls[index].result.* != ValueType.unit {
+            files[self.decls[index].owner.*].input().reject(self.decls[index].start.*, "expected i32 or void entry result");
         }
         index
     }
@@ -107,7 +107,7 @@ struct Signature {
     first: usize,
     count: usize,
     view: ?usize,
-    result: TypeUse,
+    result: ?TypeUse,
     body: usize,
     shorthand: bool,
 }
@@ -206,9 +206,9 @@ pub fn check(project: *Project) -> Program {
                     expect(s, p.ref, ",");
                 }
             }
-            expect(s, p.ref, "->");
+            let explicit = take(s, p.ref, "->");
             var view: ?usize = null;
-            if take(s, p.ref, "&") {
+            if explicit and take(s, p.ref, "&") {
                 let pos = p;
                 let root = identifier(s, p.ref);
                 for i in first..names.len() {
@@ -221,7 +221,10 @@ pub fn check(project: *Project) -> Program {
                     s.reject(pos, "unknown return view parameter");
                 }
             }
-            let result = TypeUse.parse(s, p.ref);
+            var result: ?TypeUse = null;
+            if explicit and not take(s, p.ref, "void") {
+                result = TypeUse.parse(s, p.ref);
+            }
             let shorthand = take(s, p.ref, "=");
             if not shorthand {
                 expect(s, p.ref, "{");
@@ -294,7 +297,10 @@ pub fn check(project: *Project) -> Program {
         for j in sig.first.*..sig.first.* + sig.count.* {
             params.push(types[j].resolve(scope.ref, files, sig.owner.*, .subject = subject));
         }
-        let result = sig.result.resolve(scope.ref, files, sig.owner.*, .subject = subject);
+        let result = sig.result match {
+            ty? => ty.resolve(scope.ref, files, sig.owner.*, .subject = subject),
+            null => ValueType.unit,
+        }
         decls
             .push(
                 Declaration {
@@ -454,6 +460,9 @@ impl Resolver {
 
     fn reference(*self, s: Input, value: usize) -> usize {
         let ty = self.body.types[value].*;
+        if ty == ValueType.unit {
+            s.reject(self.p.*, "void has no address");
+        }
         let pointer = self.scope.*.wrapper(Origin.pointer, ty);
         self.set_consumption(value, false);
         self.body.ops[value].* match {
@@ -546,7 +555,7 @@ impl Resolver {
             expect(s, self.p, "else");
             expect(s, self.p, "{");
             let mark = self.locals.len();
-            if not self.statements(s, decls, depth + 1usize) {
+            if self.statements(s, decls, depth + 1usize, null).is_some() {
                 s.reject(self.p.*, "let else must exit");
             }
             expect(s, self.p, "}");
@@ -793,10 +802,14 @@ impl Resolver {
             let yes = self.body.begin();
             let left = self.arm(s, decls, depth + 1usize, expected);
             let left_exit = self.body.current();
-            expect(s, self.p, "else");
-            expect(s, self.p, "{");
             let no = self.body.begin();
-            let right = self.arm(s, decls, depth + 1usize, expected);
+            var right: ?usize = null;
+            if take(s, self.p, "else") {
+                expect(s, self.p, "{");
+                right = self.arm(s, decls, depth + 1usize, expected);
+            } else {
+                right = self.body.emit(.unit);
+            }
             let right_exit = self.body.current();
             self.body.finish(origin, .branch(cond, yes, no));
             self.merge(s, left_exit, left, right_exit, right)
@@ -961,11 +974,7 @@ impl Resolver {
 
     fn arm(*self, s: Input, decls: Slice<Declaration>, depth: usize, expected: ?ValueType) -> ?usize {
         let mark = self.locals.len();
-        let terminated = self.statements(s, decls, depth);
-        var result: ?usize = null;
-        if not terminated {
-            result = self.expression(s, decls, 1usize, depth, .expected = expected);
-        }
+        let result = self.statements(s, decls, depth, expected);
         self.leave(mark);
         expect(s, self.p, "}");
         result
@@ -987,6 +996,7 @@ impl Resolver {
         let join = self.body.begin();
         self.body.finish(l, .jump(join));
         self.body.finish(r, .jump(join));
+        return self.body.emit(.unit) while self.body.types[a].* == ValueType.unit;
         self.body.emit(.phi(l, a, r, b))
     }
 
@@ -997,7 +1007,12 @@ impl Resolver {
         let start = self.p.*;
         let action = self.body.begin();
         if kind == "return" {
-            let value = self.expression(s, decls, 1usize, depth, .expected = self.result.*);
+            var look = self.p.*;
+            let value = if take(s, look.ref, ";") or take(s, look.ref, "while") {
+                self.body.emit(.unit)
+            } else {
+                self.expression(s, decls, 1usize, depth, .expected = self.result.*)
+            }
             if self.body.types[value].* != self.result.* {
                 s.reject(self.p.*, "return type mismatch");
             }
@@ -1028,17 +1043,18 @@ impl Resolver {
         false
     }
 
-    fn statements(*self, s: Input, decls: Slice<Declaration>, depth: usize) -> bool {
+    fn statements(*self, s: Input, decls: Slice<Declaration>, depth: usize, expected: ?ValueType) -> ?usize {
         if depth > 256usize {
             s.reject(self.p.*, "block nesting limit");
         }
         while true {
             var probe = self.p.*;
             let kind = next(s, probe.ref);
+            return self.body.emit(.unit) while kind == "}";
             if kind == "return" or kind == "continue" or kind == "break" {
                 self.p.* = probe;
                 if self.transfer(s, decls, depth, kind) {
-                    return true;
+                    return null;
                 }
                 continue;
             }
@@ -1057,7 +1073,7 @@ impl Resolver {
                 let outer = self.header.*;
                 let first = self.breaks.len();
                 self.header.* = header;
-                let terminated = self.statements(s, decls, depth + 1usize);
+                let terminated = self.statements(s, decls, depth + 1usize, ValueType.unit).is_none();
                 self.header.* = outer;
                 expect(s, self.p, "}");
                 self.leave(mark);
@@ -1109,7 +1125,14 @@ impl Resolver {
             let start = self.p.*;
             var look = start;
             let name = next(s, look.ref);
-            break while not take(s, look.ref, "=");
+            if not take(s, look.ref, "=") {
+                let expr = self.expression(s, decls, 1usize, depth, .expected = expected);
+                continue while take(s, self.p, ";");
+                var after = self.p.*;
+                return expr while take(s, after.ref, "}");
+                separator(s, start, self.p);
+                continue;
+            }
             let index? = lookup(s, self.locals.as_slice(), name) else { s.reject(self.p.*, "unknown assignment target"); }
             let slot = self.locals[index].binding.* match {
                 .immutable(_) => s.reject(self.p.*, "cannot reassign immutable binding"),
@@ -1129,7 +1152,7 @@ impl Resolver {
             self.retain(value, index);
             let stored = self.body.emit(.store(slot, value));
         }
-        false
+        null
     }
 }
 
@@ -1165,22 +1188,23 @@ fn resolve(
         header: null,
         breaks: Vec<usize>.new(),
     }
-    if not d.shorthand and resolver.statements(s, decls, 0usize) {
-        expect(s, resolver.p.ref, "}");
-        resolver.leave(0usize);
-        return (resolver.body, resolver.loans);
-    }
-    let result = resolver.expression(s, decls, 1usize, 0usize, .expected = d.result);
+    var tail: ?usize = null;
     if d.shorthand {
+        tail = resolver.expression(s, decls, 1usize, 0usize, .expected = d.result);
         separator(s, d.body, resolver.p.ref);
-    }
-    if not d.shorthand {
+    } else {
+        tail = resolver.statements(s, decls, 0usize, d.result);
         expect(s, resolver.p.ref, "}");
     }
-    if resolver.body.types[result].* != d.result {
-        s.reject(resolver.p, "return type mismatch");
+    tail match {
+        result? => {
+            if resolver.body.types[result].* != d.result {
+                s.reject(resolver.p, "return type mismatch");
+            }
+            resolver.body.finish(resolver.body.current(), .ret(result));
+        },
+        null => {},
     }
-    resolver.body.finish(resolver.body.current(), .ret(result));
     resolver.leave(0usize);
     (resolver.body, resolver.loans)
 }
@@ -1210,6 +1234,7 @@ fn affine(scope: *Namespace, ty: ValueType) -> bool {
 
 fn bind_local(body: *Body, value: usize, mutable: bool) -> Binding {
     let ty = body.types[value].*;
+    return .immutable(value) while ty == ValueType.unit;
     ty match {
         .pointer(
             _,

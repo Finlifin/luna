@@ -38,6 +38,15 @@ def nested(expr):
 
 
 CASES = {
+    "void_entry": ("fn main() {}", 0),
+    "procedure": (
+        "fn sink(n: i32) -> void { return while n == 42; } fn call() { sink(42); } "
+        "fn main() -> i32 { call(); 42 }", 42),
+    "void_branch": (
+        "fn main() -> i32 { var x = 1; if x == 1 { x = 42; } x }", 42),
+    "void_exit": ("fn main() -> i32 { if true { return 42; } 0 }", 42),
+    "void_mismatch": ("fn sink() {} fn main() -> i32 { sink() }", None),
+    "discard_tail": ("fn main() -> i32 { 42; }", None),
     "receiver_view": (
         "struct S { n: i32 } impl S { fn address(*self) -> &self *i32 = self.n; } "
         "fn main() -> i32 { let x = S { n: 42 } x.address().* }", 42),
