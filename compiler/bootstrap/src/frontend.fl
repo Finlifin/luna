@@ -5,7 +5,7 @@ use lexer.{Input, expect, fail, identifier, next, number, skip, string_literal, 
 use namespace.{Access, Argument, Identity, Interface, Namespace, Origin, Prefix, Target, TypeUse}
 use sources.Project;
 use sources.{Source, qualify}
-use specification.{Application, Projection, project_fields}
+use specification.{Application, Observation, Projection, project_fields}
 use staging;
 use std.prelude.*;
 
@@ -651,7 +651,13 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 expect(s, p.ref, "self");
                 expect(s, p.ref, ")");
                 expect(s, p.ref, "->");
-                expect(s, p.ref, "MemoryView");
+                var result: ?TypeUse = null;
+                if not take(s, p.ref, "MemoryView") {
+                    if contract.is_some() or not pointer_receiver {
+                        s.reject(pos, "expected pointer receiver for specification read");
+                    }
+                    result = TypeUse.parse(s, p.ref);
+                }
                 if contract.is_some() {
                     let id = contract.unwrap();
                     let api = scope.interfaces[id];
@@ -677,7 +683,14 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                     expect(s, p.ref, "{");
                 }
                 let first = paths.parts.len();
-                p = paths.read_parts(s, p, contract.is_some(), 0usize);
+                var observation: ?usize = null;
+                result match {
+                    output? => {
+                        observation = paths.observations.len();
+                        paths.observations.push(Observation.parse(s, p.ref, output));
+                    },
+                    null => p = paths.read_parts(s, p, contract.is_some(), 0usize),
+                }
                 let count = paths.parts.len() - first;
                 if shorthand {
                     expect(s, p.ref, ";");
@@ -692,6 +705,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                     .specs
                     .push(
                         SpecView {
+                            observation: observation,
                             pattern: null,
                             pointer_receiver: pointer_receiver,
                             clause: clause,
@@ -977,7 +991,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
         let name = identifier(s, p.ref);
         if instance.interface.*.is_some() {
             let id = instance.interface.*.unwrap();
-            if scope.interfaces[id].view(name).is_none() {
+            if v.observation.is_some() or scope.interfaces[id].view(name).is_none() {
                 s.reject(v.pos, "unknown trait specification");
             }
         }
@@ -1040,6 +1054,13 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
         let v = paths.specs[i].*;
         let j? = v.implementation else { continue; }
         let ty = scope.wrapper(.pointer, .nominal(instances[j].subject.*));
+        v.observation match {
+            index? => {
+                paths.observations[index].check(scope.ref, files, v.owner, v.clause, instances[j].subject.*);
+                continue;
+            },
+            null => {},
+        }
         paths.check_match(scope.ref, files[v.owner].input(), v, instances[j].subject.*);
         for k in v.first..v.first + v.count {
             paths.parts[k].* match {
@@ -3526,6 +3547,7 @@ struct TraitView {
 derive Clone, Copy for TraitView;
 
 struct SpecView {
+    observation: ?usize,
     pattern: ?usize,
     pointer_receiver: bool,
     clause: ?usize,
@@ -3592,6 +3614,7 @@ struct ReturnPath {
 derive Clone, Copy for ReturnPath;
 
 struct Paths {
+    observations: Vec<Observation>,
     selections: Vec<QualifiedView>,
     returns: Vec<ReturnPath>,
     projections: Vec<Projection>,
@@ -3609,6 +3632,7 @@ struct Paths {
 impl Paths {
     fn new() -> Self =
         Paths {
+            observations: Vec<Observation>.new(),
             selections: Vec<QualifiedView>.new(),
             returns: Vec<ReturnPath>.new(),
             projections: Vec<Projection>.new(),
@@ -4098,6 +4122,9 @@ impl Paths {
                 expect(s, p.ref, ")");
                 let index = scope.method(files, owner, id, name, pos, true, .is_spec = true);
                 let v = self.specs[index].*;
+                if v.observation.is_some() {
+                    s.reject(pos, "expected MemoryView result");
+                }
                 if v.owner != owner {
                     s.reject(pos, "abstract view needs a public contract");
                 }

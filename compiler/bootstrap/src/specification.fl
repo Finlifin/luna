@@ -15,6 +15,35 @@ pub struct Projection {
     start: usize,
 }
 
+-- A specification read observes a field without moving it or
+-- introducing a runtime call. Keep the type in the impl's scope.
+pub struct Observation {
+    result: TypeUse,
+    start: usize,
+}
+
+impl Observation {
+    fn parse(s: Input, p: *usize, result: TypeUse) -> Self {
+        expect(s, p, "self");
+        let start = p.*;
+        if not fields(s, p) {
+            s.reject(start, "expected field load");
+        }
+        Observation { result: result, start: start }
+    }
+
+    fn check(*self, scope: *Namespace, files: Slice<Source>, owner: usize, clause: ?usize, subject: usize) {
+        let s = files[owner].input();
+        let args = scope.variables(clause);
+        let expected = self.result.resolve_in(scope, files, owner, clause, args.as_slice(), subject);
+        let ptr = scope.wrapper(.pointer, .nominal(subject));
+        let (actual, _) = project_fields(scope, s, self.start.*, .pointer(ptr));
+        if actual != expected {
+            s.reject(self.start.*, "incorrect specification result");
+        }
+    }
+}
+
 pub struct Application {
     runtime: ?ValueType,
     callee: TypeUse,

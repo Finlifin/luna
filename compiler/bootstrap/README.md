@@ -132,6 +132,11 @@ origin of a loaded pointer. A specification can match an enum receiver
 with exhaustive positional patterns and select a projected payload view
 or an empty view. Each branch contributes its own path, including the
 variant and any payload field. A match is checked even if unused.
+Inherent specification methods with pointer receivers can read fields
+with a declared result type, including an implementation parameter.
+These observations cannot be invoked at runtime. Using them in case
+predicates and adapting their results through AsCell remain open.
+
 Nullary inherent spec methods returning MemoryView may project fields
 of a pointer receiver in the same module. They are checked separately
 from runtime code and contribute no LLVM functions. Traits can require

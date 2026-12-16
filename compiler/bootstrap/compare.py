@@ -208,6 +208,13 @@ SET_QUOTE = "fn set() where quote p: lift *i32 { p.* = 17; } "
 RELAY_SET = SET_QUOTE + "fn relay() where quote a: lift *i32, quote b: lift *i32 { set<b>(); } "
 
 
+OBSERVE = """struct Data { n: usize }
+impl Data {
+    pub spec fn length(*self) -> usize { self.n.* }
+}
+fn main() -> i32 { let a = Data { n: 42usize } a.n.as(i32) }
+"""
+
 SPEC_VIEW = """struct Leaf { n: i32, m: i32 }
 impl Leaf {
     pub fn get(*self) -> i32
@@ -484,6 +491,12 @@ CASES = {
     "enum_spec_return": (ENUM_RETURN, 42),
     "enum_spec_right": (ENUM_RETURN.replace("Choice.left", "Choice.right"), 42),
     "context_empty_literal": (CONTEXT_CALL.replace("%c fn", "%{} fn").replace("where c: Type.vars.Closure", ""), 42),
+    "observe_field": (OBSERVE, 42),
+    "observe_missing": (OBSERVE.replace("self.n", "self.unknown"), None),
+    "observe_type": (OBSERVE.replace("-> usize", "-> bool"), None),
+    "observe_runtime": (OBSERVE.replace("a.n.as", "a.length().as"), None),
+    "observe_as_view": (SPEC_VIEW.replace("MemoryView { self.n'refcell", "i32 { self.n.*"), None),
+    "observe_generic": ("struct Box where T { n: T } impl Box<T> where T { spec fn read(*self) -> T = self.n.*; } fn main() -> i32 { 42 }", 42),
     "supertrait": (PARENT, 42),
     "supertrait_missing": (PARENT.replace("impl Read for Id { fn get(self) -> i32 = self.n; }", "").replace("x.get()", "42"), None),
     "supertrait_diamond": (RIVAL + PARENT.replace("unsafe trait Valid :- Read", "trait A :- Read {} trait B :- Read {} unsafe trait Valid :- A + B").replace("unsafe impl", "impl A for Id {} impl B for Id {} unsafe impl"), 42),
