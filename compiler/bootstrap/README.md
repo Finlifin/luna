@@ -141,8 +141,8 @@ or an empty view. Each branch contributes its own path, including the
 variant and any payload field. A match is checked even if unused.
 Inherent specification methods with pointer receivers can read fields
 with a declared result type, including an implementation parameter.
-These observations cannot be invoked at runtime. Using them in case
-predicates and adapting their results through AsCell remain open.
+These observations are available to case predicates and index expressions.
+Runtime calls are rejected. General AsCell adaptation remains open.
 
 Pointer-receiver views can bind usize parameters in a refcell index
 or half-open range. A caller can supply literals and usize parameters.

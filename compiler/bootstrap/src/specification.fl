@@ -1,5 +1,5 @@
 use body.{Body, ValueType}
-use lexer.{Input, expect, identifier, next, number, take}
+use lexer.{Input, expect, identifier, take}
 use namespace.{Access, Argument, Namespace, Target, TypeUse}
 use sources.Source;
 use std.prelude.*;
@@ -55,10 +55,11 @@ derive Clone, Copy for Selector;
 
 pub struct IndexInput {
     name: usize,
-    slot: usize,
+    ty: ValueType,
 }
 
 pub enum Index {
+    observed(usize, usize),
     fixed(u64),
     parameter(usize),
 }
@@ -92,8 +93,34 @@ pub fn stable_source(body: *Body, value: usize) -> ?usize {
     source
 }
 
+-- Field loads can witness entry values only before any possible
+-- mutation, including calls and paths returning through a loop.
+pub fn entry_load(body: *Body, id: usize) -> bool {
+    return false while body.blocks.len() > 1usize and body.blocks[1usize].first.* <= id;
+    for i in 0usize..id {
+        body.ops[i].* match {
+            .write_pointer(_, _) => return false,
+            .call(_, _, _, _, _) => return false,
+            .indirect(_, _, _, _) => return false,
+            .requirement(_, _, _, _, _, _) => return false,
+            .perform(_, _, _, _) => return false,
+            _ => {},
+        }
+    }
+    true
+}
+
 impl Index {
-    fn substitute(self, body: *Body, first: usize, count: usize) -> ?Self {
+    fn substitute(self, body: *Body, first: usize, count: usize, site: usize) -> ?Self {
+        self match {
+            .observed(slot, method) => {
+                return null while slot >= count or not entry_load(body, site);
+                let value? = stable_source(body, body.args[first + slot].*) else { return null; }
+                let .param(actual, _) = body.ops[value].* else { return null; }
+                return Index.observed(actual, method);
+            },
+            _ => {},
+        }
         let .parameter(slot) = self else { return self; }
         return null while slot >= count;
         let source? = stable_source(body, body.args[first + slot].*) else { return null; }
@@ -126,10 +153,10 @@ impl Extent {
         }
     }
 
-    pub fn substitute(self, body: *Body, first: usize, count: usize) -> ?Self {
-        let start? = self.first.substitute(body, first, count) else { return null; }
+    pub fn substitute(self, body: *Body, first: usize, count: usize, site: usize) -> ?Self {
+        let start? = self.first.substitute(body, first, count, site) else { return null; }
         let limit? = self.end else { return Extent { first: start, end: null } }
-        let end? = limit.substitute(body, first, count) else { return null; }
+        let end? = limit.substitute(body, first, count, site) else { return null; }
         Extent { first: start, end: end }
     }
 }
@@ -179,45 +206,6 @@ impl Indices {
         expect(s, p, ")");
         Selector { first: first, end: end }
     }
-}
-
-fn argument(s: Input, p: *usize, inputs: ?Slice<IndexInput>) -> Index {
-    let pos = p.*;
-    number(s, next(s, p), pos, .unsigned_size) match {
-        (value, kind)? => {
-            if kind != .unsigned_size {
-                s.reject(pos, "expected usize index");
-            }
-            return .fixed(value);
-        },
-        null => {},
-    }
-    p.* = pos;
-    let name = identifier(s, p);
-    inputs match {
-        params? => {
-            for i in 0usize..params.len() {
-                var at = params[i].name.*;
-                return .parameter(params[i].slot.*) while identifier(s, at.ref) == name;
-            }
-        },
-        null => {},
-    }
-    s.reject(pos, "expected usize parameter")
-}
-
-pub fn arguments(s: Input, p: *usize, inputs: ?Slice<IndexInput>, .scan: bool = false) -> Vec<Index> {
-    let values = Vec<Index>.new();
-    while not take(s, p, ")") {
-        if scan {
-            let _ = next(s, p);
-        } else {
-            values.push(argument(s, p, inputs));
-        }
-        break while take(s, p, ")");
-        expect(s, p, ",");
-    }
-    values
 }
 
 pub struct Application {

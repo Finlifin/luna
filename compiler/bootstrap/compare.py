@@ -243,6 +243,8 @@ impl Buffer {
 fn main() -> i32 { let n = 42; let buf = Buffer { data: n.ref } buf.get() }
 """
 
+OBSERVED_INDEX = INDEX_VIEW.replace("data: *i32", "data: *i32, len: usize").replace("data: n.ref", "data: n.ref, len: 1usize").replace("impl Buffer {", "impl Buffer { spec fn length(*self) -> usize = self.len.*;").replace("at(0usize)", "at(self.length())")
+
 DYNAMIC_VIEW = INDEX_VIEW.replace("get(*self)", "get(*self, i: usize)").replace("at(0usize)", "at(i)").replace("buf.get()", "buf.get(1usize)")
 
 INDEX_FORWARD = DYNAMIC_VIEW.replace("fn main", "pub fn relay(i: usize, b: *Buffer) -> i32 where outcomes read(b.at(i), b.sub(0usize, 2usize)) { b.get(i) } fn main").replace("buf.get(1usize)", "relay(1usize, buf.ref)")
@@ -544,6 +546,10 @@ CASES = {
     "conditional_type": (COND.replace("readonly flag", "readonly p"), None),
     "conditional_nested": ("fn set(p: *i32) { p.* = 42; } " + COND.replace("p.* = p.* + 1;", "set(p);"), 42),
     "conditional_nested_wrong": ("fn set(p: *i32) { p.* = 42; } " + COND.replace("if flag { p.* }", "if flag { set(p); p.* }"), None),
+    "indexed_observed": (OBSERVED_INDEX, 42),
+    "indexed_observed_range": (OBSERVED_INDEX.replace("sub(0usize, 2usize)", "sub(0usize, self.length())"), 42),
+    "indexed_observed_wrong": (OBSERVED_INDEX.replace("self.length()", "self.unknown()"), None),
+    "indexed_observed_type": (OBSERVED_INDEX.replace("len: usize", "len: bool").replace("len: 1usize", "len: true").replace("-> usize", "-> bool"), None),
     "indexed_dynamic": (DYNAMIC_VIEW, 42),
     "indexed_dynamic_range": (DYNAMIC_VIEW.replace("sub(0usize, 2usize)", "sub(i, 2usize)"), 42),
     "indexed_dynamic_unknown": (DYNAMIC_VIEW.replace("at(i)", "at(z)"), None),

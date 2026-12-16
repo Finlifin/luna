@@ -1,5 +1,5 @@
 use body.Body;
-use specification.stable_source;
+use specification.{entry_load, stable_source}
 use std.prelude.*;
 
 pub struct Case {
@@ -16,23 +16,6 @@ pub struct Limit {
     branch: Case,
     active: Vec<bool>,
     accesses: Vec<usize>,
-}
-
--- Field loads can witness entry values only before any possible
--- mutation, including calls and paths returning through a loop.
-fn entry_load(body: *Body, id: usize) -> bool {
-    return false while body.blocks.len() > 1usize and body.blocks[1usize].first.* <= id;
-    for i in 0usize..id {
-        body.ops[i].* match {
-            .write_pointer(_, _) => return false,
-            .call(_, _, _, _, _) => return false,
-            .indirect(_, _, _, _) => return false,
-            .requirement(_, _, _, _, _, _) => return false,
-            .perform(_, _, _, _) => return false,
-            _ => {},
-        }
-    }
-    true
 }
 
 fn same(body: *Body, value: usize, guard: *Body, index: usize) -> bool {
