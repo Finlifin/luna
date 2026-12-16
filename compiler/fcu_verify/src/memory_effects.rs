@@ -1931,8 +1931,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 destination,
                 0,
                 &mut ContainmentSearch {
-                    path: SmallVec::new(),
                     exclusion_budget: Some(4096),
+                    ..Default::default()
                 },
                 None,
             )
@@ -13943,6 +13943,7 @@ fn match_tparam_subst(
 struct ContainmentSearch {
     path: SmallVec<[TermId; 16]>,
     exclusion_budget: Option<usize>,
+    examined: FxHashSet<TermId>,
 }
 
 // Capture inference looks for a positive structural match. Excluding a
@@ -13959,6 +13960,13 @@ fn container_can_contain_value_type_inner(
     use semantic_pool::TermData;
     let keep_unknown = visited.exclusion_budget.is_some();
     if let Some(remaining) = &mut visited.exclusion_budget {
+        // A single exclusion query has a fixed destination. Repeated fields
+        // can reach the same closed type along exponentially many paths.
+        // Explore it once, including when a back edge reaches an active node.
+        // Open fields must still be checked under each substitution.
+        if env_args.is_none() && !visited.examined.insert(container_ty) {
+            return false;
+        }
         if depth > 24 || *remaining == 0 {
             return true;
         }
@@ -13969,7 +13977,7 @@ fn container_can_contain_value_type_inner(
     if container_ty == value_ty || (keep_unknown && container_ty == TermId::ANY_TYPE) {
         return true;
     }
-    if env_args.is_none() {
+    if !keep_unknown && env_args.is_none() {
         if visited.path.contains(&container_ty) {
             return false;
         }
@@ -14104,7 +14112,7 @@ fn container_can_contain_value_type_inner(
         TermData::Rigid { .. } | TermData::DeferredErrorResult { .. } => keep_unknown,
         _ => false,
     };
-    if env_args.is_none() {
+    if !keep_unknown && env_args.is_none() {
         visited.path.pop();
     }
     res
