@@ -67,8 +67,10 @@ test oom_keeps_old_version {
     var backing = Array<u64, 512>.from_repeat(0u64);
 
     -- The aligned stack array outlives the arena and all its clients.
-    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
-    var arena = FixedBufferAllocator.from_raw_block(block);
+    var arena = (unsafe {
+        let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
+        FixedBufferAllocator.from_raw_block(block)
+    });
     do {
         let empty = PersistentVector<usize, .A = FixedBufferAllocator, .allocator = arena.ref>.new();
         let one = empty.push(13usize)! {

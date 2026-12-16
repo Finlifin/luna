@@ -23,6 +23,7 @@ use crate::provider::{CalleeOracle, VerifyBodyProvider, type_is_pointer};
 /// Output produced by Sub-Verifier 1 (`affine_cleanup`).
 #[derive(Clone, Debug)]
 pub struct AffineCleanupOutput {
+    pub(crate) proven_copy_rigids: SmallVec<[TermId; 4]>,
     pub cleanup_sites: Vec<CleanupSite>,
     pub drop_glue_roots: Vec<TermId>,
     /// Retain receiver effects from this iteration of the cleanup graph.
@@ -64,6 +65,7 @@ pub struct AffineCleanupOutput {
 impl Default for AffineCleanupOutput {
     fn default() -> Self {
         Self {
+            proven_copy_rigids: SmallVec::new(),
             cleanup_sites: Vec::new(),
             drop_glue_roots: Vec::new(),
             drop_receivers: Default::default(),
@@ -5795,6 +5797,7 @@ pub fn verify_affine_and_cleanup(
 
     // Resolve `DropGlue(TermId)` summaries for all required drop roots and fold their effects.
     let mut out = AffineCleanupOutput {
+        proven_copy_rigids: checker.proven_copy_rigids,
         cleanup_sites: checker.cleanup_sites,
         drop_glue_roots: checker.drop_glue_roots,
         has_drop_across_unwind_point: checker.has_drop_across_unwind_point,
@@ -6348,10 +6351,16 @@ fn trait_implies_copy(fcu: &fcu::Fcu, trait_id: fcu::DeclId, depth: u32) -> bool
     false
 }
 
-fn is_linear_with_proven_rigids(fcu: &fcu::Fcu, ty: TermId, proven: &[TermId], _depth: u32) -> bool {
+fn is_linear_with_proven_rigids(
+    fcu: &fcu::Fcu,
+    ty: TermId,
+    proven: &[TermId],
+    _depth: u32,
+) -> bool {
     fcu.requires_exact_use(ty, proven)
 }
-fn is_copy_with_proven_rigids(
+
+pub(crate) fn is_copy_with_proven_rigids(
     pt: &mut PerThread<'_>,
     ty: TermId,
     provider: &dyn VerifyBodyProvider,

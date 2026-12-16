@@ -1370,6 +1370,7 @@ struct MemoryVerifier<'a, 'fcu> {
     scheduled_drops: FxHashMap<(ExprId, LocalIdx), SmallVec<[PointerParamAttrs; 2]>>,
     scheduled_drops_by_expr: FxHashMap<ExprId, SmallVec<[LocalIdx; 4]>>,
     /// Canonical memory-view protocol traits (`AsCell`, `MemoryView`, `AsRange`) cached for this pass.
+    proven_copy_rigids: SmallVec<[TermId; 4]>,
     view_protocol_traits: SmallVec<[DeclId; 4]>,
     /// Footprints paired with the active boolean `path_facts` at the point they occurred,
     /// used to verify conditional `outcomes case <cond> => ...` contracts path-sensitively.
@@ -4602,12 +4603,22 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     } else {
                         val_ty
                     };
-                let write_owns_drop = (!self.provider.is_copy_type(self.pt, val_ty)
-                    && (self.provider.needs_drop_type(self.pt, val_ty)
-                        || type_may_own_drop_resource(self.pt.fcu, val_ty, 0)))
-                    || (!self.provider.is_copy_type(self.pt, ptr_pointee_ty)
-                        && (self.provider.needs_drop_type(self.pt, ptr_pointee_ty)
-                            || type_may_own_drop_resource(self.pt.fcu, ptr_pointee_ty, 0)));
+                let write_owns_drop = (!crate::affine_cleanup::is_copy_with_proven_rigids(
+                    self.pt,
+                    val_ty,
+                    self.provider,
+                    &self.proven_copy_rigids,
+                    0,
+                ) && (self.provider.needs_drop_type(self.pt, val_ty)
+                    || type_may_own_drop_resource(self.pt.fcu, val_ty, 0)))
+                    || (!crate::affine_cleanup::is_copy_with_proven_rigids(
+                        self.pt,
+                        ptr_pointee_ty,
+                        self.provider,
+                        &self.proven_copy_rigids,
+                        0,
+                    ) && (self.provider.needs_drop_type(self.pt, ptr_pointee_ty)
+                        || type_may_own_drop_resource(self.pt.fcu, ptr_pointee_ty, 0)));
                 let write_span = self.expr_span(expr);
                 for dep in &ptr_deps {
                     self.check_dep_valid(state, dep, expr);
@@ -5336,9 +5347,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 .map_or(TermId::ANY_TYPE, |m| m.ty.core);
                             let may_own_interior = match self.pt.fcu.pool.view(p_ty) {
                                 semantic_pool::TermData::Pointer(pointee) => {
-                                    (!self.provider.is_copy_type(self.pt, pointee)
-                                        && (self.provider.needs_drop_type(self.pt, pointee)
-                                            || type_may_own_drop_resource(self.pt.fcu, pointee, 0)))
+                                    (!crate::affine_cleanup::is_copy_with_proven_rigids(
+                                        self.pt,
+                                        pointee,
+                                        self.provider,
+                                        &self.proven_copy_rigids,
+                                        0,
+                                    ) && (self.provider.needs_drop_type(self.pt, pointee)
+                                        || type_may_own_drop_resource(self.pt.fcu, pointee, 0)))
                                         || type_is_enum(self.pt.fcu, pointee)
                                 }
                                 _ => true,
@@ -7744,15 +7760,25 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     }
                     let arg_may_own_interior_buffer = match self.pt.fcu.pool.view(arg_ty) {
                         semantic_pool::TermData::Pointer(pointee) => {
-                            (!self.provider.is_copy_type(self.pt, pointee)
-                                && (self.provider.needs_drop_type(self.pt, pointee)
-                                    || type_may_own_drop_resource(self.pt.fcu, pointee, 0)))
+                            (!crate::affine_cleanup::is_copy_with_proven_rigids(
+                                self.pt,
+                                pointee,
+                                self.provider,
+                                &self.proven_copy_rigids,
+                                0,
+                            ) && (self.provider.needs_drop_type(self.pt, pointee)
+                                || type_may_own_drop_resource(self.pt.fcu, pointee, 0)))
                                 || type_is_enum(self.pt.fcu, pointee)
                         }
                         _ => {
-                            (!self.provider.is_copy_type(self.pt, arg_ty)
-                                && (self.provider.needs_drop_type(self.pt, arg_ty)
-                                    || type_may_own_drop_resource(self.pt.fcu, arg_ty, 0)))
+                            (!crate::affine_cleanup::is_copy_with_proven_rigids(
+                                self.pt,
+                                arg_ty,
+                                self.provider,
+                                &self.proven_copy_rigids,
+                                0,
+                            ) && (self.provider.needs_drop_type(self.pt, arg_ty)
+                                || type_may_own_drop_resource(self.pt.fcu, arg_ty, 0)))
                                 || type_is_enum(self.pt.fcu, arg_ty)
                         }
                     };
@@ -11760,6 +11786,7 @@ pub fn verify_memory_effects(
         param_captured: vec![false; param_count],
         scheduled_drops,
         scheduled_drops_by_expr,
+        proven_copy_rigids: affine.proven_copy_rigids.clone(),
         view_protocol_traits,
         guarded_footprints: Vec::new(),
         footprint_sites: FxHashMap::default(),
