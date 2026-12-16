@@ -107,6 +107,7 @@ impl IntegerKind {
 }
 
 pub enum ValueType {
+    unresolved_null,
     contextual(usize),
     associated(usize, usize, usize),
     variable(usize, usize),
@@ -145,6 +146,7 @@ pub enum Op {
     field_address(usize, usize, ValueType, usize),
     write_pointer(usize, usize),
     deref(usize, ValueType),
+    unresolved_null,
     absent(usize),
     present(usize, usize),
     depend(usize, usize),
@@ -249,6 +251,7 @@ impl Body {
             .field_address(_, _, _, id) => .pointer(id),
             .write_pointer(_, _) => .unit,
             .deref(_, ty) => ty,
+            .unresolved_null => .unresolved_null,
             .absent(id) => .optional(id),
             .present(id, _) => .optional(id),
             .depend(base, _) => self.types[base].*,
@@ -347,6 +350,7 @@ impl Display for Body {
                     .add(a, b) => std.fmt.format("(add {} {})", a, b),
                     .sub(a, b) => std.fmt.format("(sub {} {})", a, b),
                     .mul(a, b) => std.fmt.format("(mul {} {})", a, b),
+                    .unresolved_null => String.from_str("(null unresolved)"),
                     .absent(id) => std.fmt.format("(null {})", id),
                     .present(id, value) => std.fmt.format("(some {} {})", id, value),
                     .field(base, index, _) => std.fmt.format("(field {} {})", base, index),

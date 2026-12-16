@@ -472,6 +472,18 @@ SPEC_GENERIC = SPEC_POINTER.replace("p: *Data) -> &p *i32 { p.n }", "p: *T) -> &
     "project(self)", "project<i32>(self.n)"
 )
 
+NULL_JOIN = """struct Entry { a: i32, b: i32, c: i32 }
+fn make() -> Entry { Entry { a: 40, b: 1, c: 1 } }
+fn value(a: bool, b: bool) -> ?Entry {
+    let x = if a { null } else if b { null } else { make() }
+    x
+}
+fn main() -> i32 {
+    let x? = value(false, false) else { return 1; }
+    x.a + x.b + x.c
+}
+"""
+
 CT_RECORD = """struct Config { n: i32 }
 impl Config {
     pure comptime fn value(self) -> i32 { self.n }
@@ -1243,6 +1255,12 @@ fn main() -> i32 { let k = Key {} k.get() }
     "index_type": (indexed("usize", "i32", "i32"), None),
     "index_overflow": (indexed("u8", "256", "256"), None),
     "index_expected_type": (indexed("Type", "4", "4"), None),
+    "null_join_bound": (NULL_JOIN.replace("let x = if a { null }", "let n = null; let x = if a { n }"), 42),
+    "null_join_nested": (NULL_JOIN, 42),
+    "null_join_first": (NULL_JOIN.replace("false, false", "true, false"), 1),
+    "null_join_second": (NULL_JOIN.replace("false, false", "false, true"), 1),
+    "null_join_reverse": (NULL_JOIN.replace("null } else if b { null } else { make()", "make() } else { null").replace("false, false", "true, false"), 42),
+    "null_join_incompatible": (NULL_JOIN.replace("-> ?Entry", "-> ?i32"), None),
     "ct_method": (CT_RECORD, 42),
     "ct_method_two": (CT_RECORD.replace("n: i32", "n: i32, m: i32").replace("self.n", "self.m").replace("n: 42", "m: 42, n: 2"), 42),
     "ct_method_nested": (CT_RECORD.replace("struct Config { n: i32 }", "struct Inner { m: i32 } struct Config { n: Inner }").replace("self.n", "self.n.m").replace("n: 42", "n: Inner { m: 42 }"), 42),

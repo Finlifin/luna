@@ -65,6 +65,7 @@ impl Layouts {
             .optional(id) => self.resolve(id),
             .nominal(id) => self.resolve(id),
             .boolean => self.flag.*,
+            .unresolved_null => std.process.abort(),
             .unit => std.process.abort(),
             .integer(
                 kind,
@@ -274,6 +275,7 @@ fn lower(
                     let slot = unsafe { builder.indirect(values[base].*.unwrap(), layout.get(ty)) }!;
                     builder.load(slot)!
                 },
+                .unresolved_null => std.process.abort(),
                 .absent(id) => f.zero(layout.resolve(id))!,
                 .present(id, value) => {
                     let parts = [f.boolean(true), values[value].*.unwrap()];

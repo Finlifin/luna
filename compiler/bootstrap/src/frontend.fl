@@ -2897,9 +2897,9 @@ impl Resolver {
             let index? = self.scope.*.error_index(dest, self.body.types[detail].*) else { s.reject(start, "unexpected error type"); }
             self.pack(dest, index, detail)
         } else if token == "null" {
-            let ty? = expected else { s.reject(start, "null requires an optional type"); }
-            ty match {
-                .optional(id) => self.body.emit(.absent(id)),
+            expected match {
+                null => self.body.emit(.unresolved_null),
+                .optional(id)? => self.body.emit(.absent(id)),
                 _ => s.reject(start, "expected optional type"),
             }
         } else if token == "." {
@@ -2926,26 +2926,7 @@ impl Resolver {
             let zero = self.body.emit(.boolean(false));
             self.body.emit(.compare(.eq, arg, zero))
         } else if token == "if" {
-            let cond = self.expression(s, decls, 1usize, depth + 1usize);
-            if self.body.types[cond].* != ValueType.boolean {
-                s.reject(self.p.*, "expected bool condition");
-            }
-            let origin = self.body.current();
-            expect(s, self.p, "{");
-            let yes = self.body.begin();
-            let left = self.arm(s, decls, depth + 1usize, expected);
-            let left_exit = self.body.current();
-            let no = self.body.begin();
-            var right: ?usize = null;
-            if take(s, self.p, "else") {
-                expect(s, self.p, "{");
-                right = self.arm(s, decls, depth + 1usize, expected);
-            } else {
-                right = self.body.emit(.unit);
-            }
-            let right_exit = self.body.current();
-            self.body.finish(origin, .branch(cond, yes, no));
-            self.merge(s, left_exit, left, right_exit, right)
+            self.conditional(s, decls, depth, expected)
         } else if token == "true" or token == "false" {
             self.body.emit(.boolean(token == "true"))
         } else if token == "(" {
@@ -3214,6 +3195,12 @@ impl Resolver {
     }
 
     fn inject(*self, target: ValueType, value: usize) -> usize {
+        if self.body.types[value].* == ValueType.unresolved_null {
+            target match {
+                .optional(id) => self.resolve_null(self.files.*[self.owner.*].input(), value, id),
+                _ => {},
+            }
+        }
         return value while self.body.types[value].* == target;
         target match {
             .function(id) => {
@@ -3251,6 +3238,69 @@ impl Resolver {
         result
     }
 
+    fn conditional(*self, s: Input, decls: Slice<Declaration>, depth: usize, expected: ?ValueType) -> usize {
+        if depth > 256usize {
+            s.reject(self.p.*, "conditional nesting limit");
+        }
+        let cond = self.expression(s, decls, 1usize, depth + 1usize);
+        if self.body.types[cond].* != ValueType.boolean {
+            s.reject(self.p.*, "expected bool condition");
+        }
+        let origin = self.body.current();
+        expect(s, self.p, "{");
+        let yes = self.body.begin();
+        let left = self.arm(s, decls, depth + 1usize, expected);
+        let left_exit = self.body.current();
+        let no = self.body.begin();
+        var right: ?usize = null;
+        if take(s, self.p, "else") {
+            if take(s, self.p, "if") {
+                right = self.conditional(s, decls, depth + 1usize, expected);
+            } else {
+                expect(s, self.p, "{");
+                right = self.arm(s, decls, depth + 1usize, expected);
+            }
+        } else {
+            right = self.body.emit(.unit);
+        }
+        let right_exit = self.body.current();
+        self.body.finish(origin, .branch(cond, yes, no));
+        self.merge(s, left_exit, left, right_exit, right)
+    }
+
+    fn resolve_null(*self, s: Input, value: usize, id: usize) {
+        return while self.body.types[value].* == ValueType.optional(id);
+        if self.body.types[value].* != ValueType.unresolved_null {
+            s.reject(self.p.*, "inconsistent null payload");
+        }
+        self.body.ops[value].* match {
+            .unresolved_null => self.body.ops[value].* = .absent(id),
+            .phi(_, a, _, b) => {
+                self.resolve_null(s, a, id);
+                self.resolve_null(s, b, id);
+            },
+            _ => s.reject(self.p.*, "expected null literal"),
+        }
+        self.body.types[value].* = .optional(id);
+    }
+
+    -- Conversion must execute on the incoming edge. The other arm
+    -- may have already appended its instructions to the body.
+    fn join_input(*self, s: Input, block: usize, value: usize, id: usize) -> Tuple<usize, usize> {
+        let ty = self.body.types[value].*;
+        if ty == ValueType.unresolved_null {
+            self.resolve_null(s, value, id);
+        }
+        return (block, value) while self.body.types[value].* == ValueType.optional(id);
+        let edge = self.body.begin();
+        self.body.finish(block, .jump(edge));
+        let result = self.inject(.optional(id), value);
+        if self.body.types[result].* != ValueType.optional(id) {
+            s.reject(self.p.*, "incompatible optional branches");
+        }
+        (edge, result)
+    }
+
     fn merge(*self, s: Input, l: usize, left: ?usize, r: usize, right: ?usize) -> usize {
         let a? = left else {
             let b? = right else { s.reject(self.p.*, "expected a value-producing branch"); }
@@ -3262,7 +3312,31 @@ impl Resolver {
             return a;
         }
         if self.body.types[a].* != self.body.types[b].* {
-            s.reject(self.p.*, "incompatible branch types");
+            let x = self.body.types[a].*;
+            let y = self.body.types[b].*;
+            let id = x match {
+                .optional(n) => n,
+                _ =>
+                    y match {
+                        .optional(n) => n,
+                        _ => {
+                            if x != ValueType.unresolved_null and y != ValueType.unresolved_null {
+                                s.reject(self.p.*, "incompatible branch types");
+                            }
+                            let inner = if x == ValueType.unresolved_null { y } else { x }
+                            if inner == ValueType.unit {
+                                s.reject(self.p.*, "expected optional payload");
+                            }
+                            self.scope.*.wrapper(.optional, inner)
+                        },
+                    },
+            }
+            let (lb, av) = self.join_input(s, l, a, id);
+            let (rb, bv) = self.join_input(s, r, b, id);
+            let join = self.body.begin();
+            self.body.finish(lb, .jump(join));
+            self.body.finish(rb, .jump(join));
+            return self.body.emit(.phi(lb, av, rb, bv));
         }
         let join = self.body.begin();
         self.body.finish(l, .jump(join));
@@ -3546,6 +3620,11 @@ fn resolve(
         },
         null => {},
     }
+    for i in 0usize..resolver.body.types.len() {
+        if resolver.body.types[i].* == ValueType.unresolved_null {
+            s.reject(d.start, "cannot infer null payload");
+        }
+    }
     resolver.leave(0usize);
     (resolver.body, resolver.loans)
 }
@@ -3601,7 +3680,7 @@ fn affine(scope: *Namespace, ty: ValueType) -> bool {
 
 fn bind_local(body: *Body, value: usize, mutable: bool) -> Binding {
     let ty = body.types[value].*;
-    return .immutable(value) while ty == ValueType.unit;
+    return .immutable(value) while ty == ValueType.unit or (not mutable and ty == ValueType.unresolved_null);
     ty match {
         .pointer(
             _,
