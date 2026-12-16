@@ -239,7 +239,10 @@ impl RadixRouter {
         new_id
     }
 
-    pub fn add_route(*self, method: Method, pattern: str, handler_id: usize) {
+    pub fn add_route(*self, method: Method, pattern: str, handler_id: usize)
+    where
+        outcomes modify(self) and read(pattern) and kill(self.nodes.buffer()) and kill(self.seg_buf.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    {
         let base = pattern.ptr();
         let end = strip_query_end(pattern);
         var node: usize = 0usize;

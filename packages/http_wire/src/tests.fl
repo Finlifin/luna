@@ -634,7 +634,7 @@ test http1_streaming_split_packets_keepalive_pipelining_and_writev_iovec {
             return;
         },
     }
-    let iov = write_fast_response_iovec(st200, "application/json", true, body.ptr(), body.len(), head_buf.ref)! {
+    let iov = write_fast_response_iovec(st200, "application/json", true, std.io.IoSlice.from_str(body), head_buf.ref)! {
         _ => {
             assumes false;
             return;
@@ -653,7 +653,7 @@ test http1_streaming_split_packets_keepalive_pipelining_and_writev_iovec {
         _ => assumes false,
     }
     var head_buf2 = Vec<u8>.new();
-    let iov2 = write_response_iovec(st201, hdrs.ref, body.ptr(), body.len(), head_buf2.ref)! {
+    let iov2 = write_response_iovec(st201, hdrs.ref, std.io.IoSlice.from_str(body), head_buf2.ref)! {
         _ => {
             assumes false;
             return;
@@ -661,4 +661,13 @@ test http1_streaming_split_packets_keepalive_pipelining_and_writev_iovec {
     }
     assert_true(iov2.ref.count() == 2usize);
     assert_true(iov2.ref.total_bytes() == head_buf2.ref.len() + body.len());
+
+    -- Reuse a non-empty header buffer without transmitting its old prefix.
+    let prefix = head_buf2.len();
+    let empty = write_fast_response_iovec(st200, "text/plain", false, std.io.IoSlice.from_str(""), head_buf2.ref)! {
+        _ => std.process.abort(),
+    }
+    assert_true(empty.count() == 1usize);
+    assert_true(empty.total_bytes() == head_buf2.len() - prefix);
+    assert_true(empty.as_slices()[0].*.as_addr() == head_buf2.as_addr() + prefix);
 }

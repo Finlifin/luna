@@ -433,6 +433,14 @@ impl ResponseIovec {
     }
 }
 
+fn response_slices(head: IoSlice, body: IoSlice) -> &(head, body) ResponseIovec {
+    ResponseIovec {
+        slices: [head, body],
+        count: if body.len() == 0usize { 1usize } else { 2usize },
+        total_bytes: head.len() + body.len(),
+    }
+}
+
 fn write_usize_decimal(val: usize, out: *W) -> !W.Err void where W :- ByteWriter {
     if val == 0usize {
         return out.write_byte(48u8);
@@ -454,17 +462,16 @@ fn write_usize_decimal(val: usize, out: *W) -> !W.Err void where W :- ByteWriter
 {-
     Serializes an HTTP/1.1 response head into `head_buf` (typically backed by a
     per-request `ScratchArena`) and assembles a scatter-gather `ResponseIovec`
-    combining `head_buf` and the zero-copy `body[0..body_len]` payload.
+    combining the newly appended header bytes and a borrowed body.
 -}
 pub fn write_response_iovec(
     status: StatusCode,
     headers: *HeaderList<.A = HA, .allocator = halloc>,
-    body: ?*u8,
-    body_len: usize,
+    body: IoSlice,
     head_buf: *Vec<u8, .A = BA, .allocator = balloc>,
     .version: HttpVersion = HttpVersion.http11,
     .reason: ?str = null,
-) -> ![WireErr, AllocErr] ResponseIovec
+) -> &(head_buf.buffer(), body) ![WireErr, AllocErr] ResponseIovec
 where
     HA: Type,
     requires HA :- Allocator,
@@ -475,19 +482,9 @@ where
 {
     let start_len = head_buf.len();
     write_response_head(status, headers, head_buf, .version = version, .reason = reason)!;
-    let head_len = head_buf.len() - start_len;
-    let head_ptr = unsafe { head_buf.as_ptr().padding_add(start_len) }
-    let s0 = IoSlice.from_raw_parts(unsafe { head_ptr.addr() }, head_len);
-    body match {
-        bp? if body_len > 0usize => {
-            let s1 = IoSlice.from_raw_parts(unsafe { bp.addr() }, body_len);
-            ResponseIovec { slices: [s0, s1], count: 2usize, total_bytes: head_len + body_len }
-        },
-        _ => {
-            let empty = IoSlice.from_raw_parts(0usize, 0usize);
-            ResponseIovec { slices: [s0, empty], count: 1usize, total_bytes: head_len }
-        },
-    }
+    let bytes = head_buf.as_slice();
+    let head? = bytes.subslice_from(start_len) else { return error WireErr.MalformedFrame; }
+    response_slices(IoSlice.from_slice(head), body)
 }
 
 {-
@@ -499,10 +496,9 @@ pub fn write_fast_response_iovec(
     status: StatusCode,
     content_type: str,
     keep_alive: bool,
-    body: ?*u8,
-    body_len: usize,
+    body: IoSlice,
     head_buf: *Vec<u8, .A = BA, .allocator = balloc>,
-) -> ![WireErr, AllocErr] ResponseIovec
+) -> &(head_buf.buffer(), body) ![WireErr, AllocErr] ResponseIovec
 where
     BA: Type,
     requires BA :- Allocator,
@@ -517,23 +513,13 @@ where
     head_buf.write_str("\r\nContent-Type: ")!;
     head_buf.write_str(content_type)!;
     head_buf.write_str("\r\nContent-Length: ")!;
-    write_usize_decimal(body_len, head_buf)!;
+    write_usize_decimal(body.len(), head_buf)!;
     if keep_alive {
         head_buf.write_str("\r\nConnection: keep-alive\r\n\r\n")!;
     } else {
         head_buf.write_str("\r\nConnection: close\r\n\r\n")!;
     }
-    let head_len = head_buf.len() - start_len;
-    let head_ptr = unsafe { head_buf.as_ptr().padding_add(start_len) }
-    let s0 = IoSlice.from_raw_parts(unsafe { head_ptr.addr() }, head_len);
-    body match {
-        bp? if body_len > 0usize => {
-            let s1 = IoSlice.from_raw_parts(unsafe { bp.addr() }, body_len);
-            ResponseIovec { slices: [s0, s1], count: 2usize, total_bytes: head_len + body_len }
-        },
-        _ => {
-            let empty = IoSlice.from_raw_parts(0usize, 0usize);
-            ResponseIovec { slices: [s0, empty], count: 1usize, total_bytes: head_len }
-        },
-    }
+    let bytes = head_buf.as_slice();
+    let head? = bytes.subslice_from(start_len) else { return error WireErr.MalformedFrame; }
+    response_slices(IoSlice.from_slice(head), body)
 }

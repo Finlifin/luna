@@ -463,7 +463,10 @@ where
         self.spans.is_empty()
     }
 
-    pub fn append(*self, name: str, value: str) -> !AllocErr void {
+    pub fn append(*self, name: str, value: str) -> !AllocErr void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(name) and read(value) and kill(self.storage.buffer()) and kill(self.spans.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    {
         let ns: u64 = self.storage.len().as(u64);
         self.storage.push_str(name)!;
         let ne: u64 = self.storage.len().as(u64);

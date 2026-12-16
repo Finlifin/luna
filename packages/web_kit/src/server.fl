@@ -58,25 +58,25 @@ impl RequestCtx {
         self.keep_alive.*
     }
 
-    pub fn raw_str(*self) -> str {
+    pub fn raw_str(*self) -> &self.raw_ptr str {
         unsafe { str_from_ptr(self.raw_ptr.*, self.raw_len.*) }
     }
 
-    pub fn path(*self) -> str {
+    pub fn path(*self) -> &self.raw_ptr str {
         let len = self.target_end.* - self.target_start.*;
         let base? = self.raw_ptr.* else { return ""; }
         let sub = unsafe { NonNull<u8>.new(base.as_ptr().padding_add(self.target_start.*)) }
         unsafe { str_from_ptr(sub, len) }
     }
 
-    pub fn body(*self) -> str {
+    pub fn body(*self) -> &self.raw_ptr str {
         let len = self.body_end.* - self.body_start.*;
         let base? = self.raw_ptr.* else { return ""; }
         let sub = unsafe { NonNull<u8>.new(base.as_ptr().padding_add(self.body_start.*)) }
         unsafe { str_from_ptr(sub, len) }
     }
 
-    pub fn param(*self, idx: usize) -> str {
+    pub fn param(*self, idx: usize) -> &self.raw_ptr str {
         self.route.param_str(self.path(), idx)
     }
 }
@@ -95,7 +95,7 @@ impl SseWriter {
         let stream = unsafe { self.stream.*.as_ptr() }
 
         -- Format: "event: <name>\ndata: <data>\n\n"
-        var wire = Vec<u8>.with_capacity(event_name.len() + data.len() + 24usize) match {
+        var wire = Vec<u8>.try_with_capacity(event_name.len() + data.len() + 24usize) match {
             v! => v,
             error _ => return error UringErr.RingFull,
         }
@@ -146,7 +146,7 @@ impl ResponseWriter {
         self.status_sent.*
     }
 
-    pub fn send_raw(*self, status_code: u16, content_type: str, body: ?*u8, body_len: usize) -> #AsyncRuntimeOps !WebErr void {
+    pub fn send_raw(*self, status_code: u16, content_type: str, body: std.io.IoSlice) -> #AsyncRuntimeOps !WebErr void {
         let st = StatusCode.new(status_code) match {
             s! => s,
             error _ => return error WebErr.BadRequest,
@@ -156,7 +156,7 @@ impl ResponseWriter {
             v! => v,
             error _ => return error WebErr.OutOfMemory,
         }
-        let iov = write_fast_response_iovec(st, content_type, self.keep_alive.*, body, body_len, head_buf.ref) match {
+        let iov = write_fast_response_iovec(st, content_type, self.keep_alive.*, body, head_buf.ref) match {
             v! => v,
             error _ => return error WebErr.BadRequest,
         }
@@ -175,26 +175,12 @@ impl ResponseWriter {
                     _! => {},
                     error e => return error WebErr.Io(e),
                 }
-                body match {
-                    bp? if body_len > 0usize => {
-                        let _ = stream.write_all_on(self.reactor_ctx.*, unsafe { bp.addr() }, body_len)# match {
-                            _! => {},
-                            error e => return error WebErr.Io(e),
-                        }
-                    },
-                    _ => {},
-                }
-            } else {
-                let body_off = written - head_len;
-                let rem_b = body_len - body_off;
-                body match {
-                    bp? if rem_b > 0usize => {
-                        let _ = stream.write_all_on(self.reactor_ctx.*, unsafe { bp.padding_add(body_off).addr() }, rem_b)# match {
-                            _! => {},
-                            error e => return error WebErr.Io(e),
-                        }
-                    },
-                    _ => {},
+            }
+            let body_off = if written > head_len { written - head_len } else { 0usize }
+            if body_off < body.len() {
+                let _ = stream.write_all_on(self.reactor_ctx.*, body.as_addr() + body_off, body.len() - body_off)# match {
+                    _! => {},
+                    error e => return error WebErr.Io(e),
                 }
             }
         }
@@ -203,7 +189,7 @@ impl ResponseWriter {
     }
 
     pub fn send_text(*self, status_code: u16, text: str) -> #AsyncRuntimeOps !WebErr void {
-        self.send_raw(status_code, "text/plain; charset=utf-8", text.ptr(), text.len())#
+        self.send_raw(status_code, "text/plain; charset=utf-8", std.io.IoSlice.from_str(text))#
     }
 
     pub fn send_json(*self, status_code: u16, value: *T) -> #AsyncRuntimeOps !WebErr void
@@ -220,10 +206,10 @@ impl ResponseWriter {
             _! => {},
             error _ => return error WebErr.JsonFailed,
         }
-        self.send_raw(status_code, "application/json", body_buf.as_ptr(), body_buf.len())#
+        self.send_raw(status_code, "application/json", std.io.IoSlice.from_slice(body_buf.as_slice()))#
     }
 
-    pub fn begin_sse(*self) -> #AsyncRuntimeOps !WebErr SseWriter {
+    pub fn begin_sse(*self) -> &self.stream #AsyncRuntimeOps !WebErr SseWriter {
         let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
         let stream = unsafe { self.stream.*.as_ptr() }
         stream.write_all_on(self.reactor_ctx.*, unsafe { head.ptr().addr() }, head.len())# match {
@@ -288,14 +274,13 @@ pub fn serve_http1_connection(
     router: *RadixRouter,
     dispatch: %c fn(*RequestCtx, *ResponseWriter) -> #AsyncRuntimeOps bool,
 ) -> #AsyncRuntimeOps u64 where c: Type.vars.Closure {
-    var rx_buf = Vec<u8>.with_capacity(4096usize) match {
+    var rx_buf = Vec<u8>.try_with_capacity(4096usize) match {
         v! => v,
         error _ => return 0u64,
     }
     var tmp_chunk = unsafe { builtin.mem.zeroed(Array<u8, 4096>) }
     var scratch = ArenaAllocator.new();
     let scratch_nn = unsafe { NonNull<ArenaAllocator>.new_unchecked(scratch.ref) }
-    let stream_nn = unsafe { NonNull<AsyncTcpStream>.new_unchecked(stream) }
 
     var served: u64 = 0u64;
     while true {
@@ -313,7 +298,7 @@ pub fn serve_http1_connection(
                     -- Send 400 Bad Request and close connection.
                     var rw = ResponseWriter {
                         reactor_ctx: reactor_ctx,
-                        stream: stream_nn,
+                        stream: unsafe { NonNull<AsyncTcpStream>.new_unchecked(stream) },
                         arena: scratch_nn,
                         keep_alive: false,
                         bytes_sent: 0usize,
@@ -350,7 +335,7 @@ pub fn serve_http1_connection(
                             }
                             var rw = ResponseWriter {
                                 reactor_ctx: reactor_ctx,
-                                stream: stream_nn,
+                                stream: unsafe { NonNull<AsyncTcpStream>.new_unchecked(stream) },
                                 arena: scratch_nn,
                                 keep_alive: want_ka,
                                 bytes_sent: 0usize,
@@ -365,7 +350,7 @@ pub fn serve_http1_connection(
                         null => {
                             var rw = ResponseWriter {
                                 reactor_ctx: reactor_ctx,
-                                stream: stream_nn,
+                                stream: unsafe { NonNull<AsyncTcpStream>.new_unchecked(stream) },
                                 arena: scratch_nn,
                                 keep_alive: want_ka,
                                 bytes_sent: 0usize,
@@ -403,7 +388,7 @@ pub fn serve_http1_connection(
             break;
         }
         let chunk_sl = unsafe { builtin.Slice<u8>.from_raw_parts(chunk_ptr.addr(), n) }
-        rx_buf.extend_from_slice(chunk_sl) match {
+        rx_buf.try_extend_from_slice(chunk_sl) match {
             _! => {},
             error _ => break,
         };
