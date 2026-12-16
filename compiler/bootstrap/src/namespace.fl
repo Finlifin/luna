@@ -144,15 +144,35 @@ impl TypeUse {
         p
     }
 
-    fn resolve(*self, scope: *Namespace, files: Slice<Source>, owner: usize) -> ValueType {
-        let empty = Vec<ValueType>.new();
-        self.evaluate(scope, files, owner, null, empty.as_slice(), 0usize)
+    fn receiver(pos: usize) -> Self {
+        let nodes = Vec<TypeNode>.new();
+        nodes.push(TypeNode { pos: pos, arity: 0usize, optional: false, path: String.from_str("Self") });
+        TypeUse { nodes: nodes }
     }
 
-    fn evaluate(*self, scope: *Namespace, files: Slice<Source>, owner: usize, parent: ?usize, args: Slice<ValueType>, depth: usize) -> ValueType {
+    fn resolve(*self, scope: *Namespace, files: Slice<Source>, owner: usize, .subject: ?usize = null) -> ValueType {
+        let empty = Vec<ValueType>.new();
+        self.evaluate(scope, files, owner, null, empty.as_slice(), 0usize, subject)
+    }
+
+    fn evaluate(
+        *self,
+        scope: *Namespace,
+        files: Slice<Source>,
+        owner: usize,
+        parent: ?usize,
+        args: Slice<ValueType>,
+        depth: usize,
+        subject: ?usize,
+    ) -> ValueType {
         let stack = Vec<ValueType>.new();
         for i in 0usize..self.nodes.len() {
             let node = self.nodes[i];
+            if node.path.as_str() == "Self" and node.arity.* == 0usize {
+                let id? = subject else { files[owner].input().reject(node.pos.*, "Self outside implementation"); }
+                stack.push(.nominal(id));
+                continue;
+            }
             let base = stack.len() - node.arity.*;
             let ty = node.bind(scope, files, owner, parent) match {
                 .optional => ValueType.optional(scope.optional_type(stack[base].*)),
@@ -216,7 +236,17 @@ impl Template {
     }
 }
 
+struct Method {
+    owner: usize,
+    access: Access,
+    subject: usize,
+    name: String,
+    receiver: bool,
+    target: usize,
+}
+
 pub struct Namespace {
+    methods: Vec<Method>,
     templates: Vec<Template>,
     definitions: Vec<Definition>,
     globs: Vec<Glob>,
@@ -227,6 +257,7 @@ pub struct Namespace {
 impl Namespace {
     fn new() -> Self =
         Namespace {
+            methods: Vec<Method>.new(),
             templates: Vec<Template>.new(),
             definitions: Vec<Definition>.new(),
             globs: Vec<Glob>.new(),
@@ -324,7 +355,7 @@ impl Namespace {
         }
         let fields = Vec<ValueType>.new();
         for j in 0usize..self.templates[head].pending.len() {
-            let field = self.templates[head].pending[j].evaluate(self, files, owner, head, args, depth + 1usize);
+            let field = self.templates[head].pending[j].evaluate(self, files, owner, head, args, depth + 1usize, null);
             fields.push(field);
         }
         let values = Vec<ValueType>.new();
@@ -551,6 +582,65 @@ impl Namespace {
                 files[owner].input().reject(pos, "unresolved import");
             }
         }
+    }
+
+    fn register_method(
+        *self,
+        files: Slice<Source>,
+        owner: usize,
+        subject: usize,
+        name: str,
+        access: Access,
+        receiver: bool,
+        target: usize,
+        pos: usize,
+    ) {
+        if files[self.declaration(subject).owner.*].unit.* != files[owner].unit.* {
+            files[owner].input().reject(pos, "foreign inherent implementation");
+        }
+        for i in 0usize..self.methods.len() {
+            let m = self.methods[i];
+            if m.subject.* == subject and m.name.as_str() == name {
+                files[owner].input().reject(pos, "duplicate inherent method");
+            }
+        }
+        self.methods.push(Method { owner: owner, subject: subject, access: access, name: String.from_str(name), receiver: receiver, target: target });
+    }
+
+    fn method(*self, files: Slice<Source>, owner: usize, subject: usize, name: str, pos: usize, receiver: bool) -> usize {
+        for i in 0usize..self.methods.len() {
+            let m = self.methods[i];
+            continue while m.subject.* != subject or m.name.as_str() != name;
+            if not visible(files, m.access.*, m.owner.*, owner) {
+                files[owner].input().reject(pos, "private method");
+            }
+            if receiver and not m.receiver.* {
+                files[owner].input().reject(pos, "method has no receiver");
+            }
+            return m.target.*;
+        }
+        files[owner].input().reject(pos, "unknown method")
+    }
+
+    fn callable(*self, files: Slice<Source>, owner: usize, path: str, pos: usize, subject: ?usize) -> usize {
+        path.rsplit_once(".") match {
+            (prefix, name)? => {
+                if prefix == "Self" {
+                    let id? = subject else { files[owner].input().reject(pos, "Self outside implementation"); }
+                    return self.method(files, owner, id, name, pos, false);
+                }
+                let index? = self.lookup(files, owner, prefix, pos) else { files[owner].input().reject(pos, "unknown call path"); }
+                self.entries[index].target.* match {
+                    .nominal(_) => {
+                        let id = self.nominal(files, owner, prefix, pos);
+                        return self.method(files, owner, id, name, pos, false);
+                    },
+                    _ => {},
+                }
+            },
+            null => {},
+        }
+        self.function(files, owner, path, pos)
     }
 
     fn function(*self, files: Slice<Source>, owner: usize, path: str, pos: usize) -> usize {

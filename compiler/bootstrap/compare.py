@@ -38,6 +38,21 @@ def nested(expr):
 
 
 CASES = {
+    "methods": ({
+        "main.fl": "use model.Pair; fn main() -> i32 = Pair.new(14).scale(3);",
+        "model.fl": "impl Pair { pub fn new(x: i32) -> Self { Self { x: x } } "
+                    "pub fn scale(self, k: i32) -> i32 = self.x * k; } pub struct Pair { x: i32 }",
+    }, 42),
+    "distinct_methods": (
+        "struct A { n: i32 } struct B { n: i32 } "
+        "impl A { fn read(self) -> i32 = self.n; } impl B { fn read(self) -> i32 = self.n * 2; } "
+        "fn main() -> i32 { let a = A { n: 2 }; let b = B { n: 20 }; a.read() + b.read() }", 42),
+    "method_move": (
+        "struct A { n: i32 } impl A { fn read(self) -> i32 = self.n; } "
+        "fn main() -> i32 { let a = A { n: 21 }; a.read() + a.read() }", None),
+    "method_argument": (
+        "struct A { n: i32 } impl A { fn add(self, x: i32) -> i32 = self.n + x; } "
+        "fn main() -> i32 { let a = A { n: 21 }; a.add(false) }", None),
     "nested_optional": (
         "fn wrap(x: ?i32) -> ??i32 = x; "
         "fn inspect(x: ??i32) -> i32 { x match { null => 1, inner? => inner match { null => 2, n? => n, }, } } "

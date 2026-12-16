@@ -71,3 +71,8 @@ Optional values retain each layer of presence and absence in their types,
 FL3 terms and layout. Supported operations include contextual injection,
 null, payload and null match arms, let-else binding and propagation to
 optional function results. Pointer niches and full patterns are still open.
+
+Inherent implementations on concrete nominal types support Self,
+associated functions, value receivers and method calls. Method symbols
+encode the declaring implementation. Trait selection, generic impls and
+pointer receivers remain open.

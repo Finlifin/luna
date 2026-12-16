@@ -6,6 +6,7 @@ use sources.Source;
 use std.prelude.*;
 
 pub struct Declaration {
+    subject: ?usize,
     owner: usize,
     start: usize,
     first: usize,
@@ -81,6 +82,9 @@ impl Program {
 }
 
 struct Signature {
+    implementation: ?usize,
+    receiver: bool,
+    access: Access,
     owner: usize,
     start: usize,
     first: usize,
@@ -92,6 +96,7 @@ struct Signature {
 
 pub fn check(project: *Project) -> Program {
     let files = project.files.as_slice();
+    let implementations = Vec<TypeUse>.new();
     let signatures = Vec<Signature>.new();
     let types = Vec<TypeUse>.new();
     let names = Vec<usize>.new();
@@ -116,7 +121,18 @@ pub fn check(project: *Project) -> Program {
             scope.insert(parent, name, Target.module(owner), Access.package_scope, 0usize);
         }
         var p = 0usize;
+        var implementation: ?usize = null;
         while not take(s, p.ref, "") {
+            if implementation.is_some() and take(s, p.ref, "}") {
+                implementation = null;
+                continue;
+            }
+            if implementation.is_none() and take(s, p.ref, "impl") {
+                implementation = implementations.len();
+                implementations.push(TypeUse.parse(s, p.ref));
+                expect(s, p.ref, "{");
+                continue;
+            }
             let access: Access = if take(s, p.ref, "pub") {
                 Access.public
             } else if take(s, p.ref, "private") {
@@ -124,20 +140,23 @@ pub fn check(project: *Project) -> Program {
             } else {
                 Access.package_scope
             }
-            if take(s, p.ref, "use") {
+            if implementation.is_none() and take(s, p.ref, "use") {
                 p = scope.import_path(s, p, owner, "", access, 0usize);
                 let separated = take(s, p.ref, ";");
                 continue;
             }
-            let record = take(s, p.ref, "struct");
-            if record or take(s, p.ref, "enum") {
+            let record = implementation.is_none() and take(s, p.ref, "struct");
+            if record or (implementation.is_none() and take(s, p.ref, "enum")) {
                 p = scope.definition(s, p, owner, access, record);
                 continue;
             }
             expect(s, p.ref, "fn");
             let start = p;
             let name = identifier(s, p.ref);
-            scope.insert(owner, name, Target.function(signatures.len()), access, start);
+            if implementation.is_none() {
+                scope.insert(owner, name, Target.function(signatures.len()), access, start);
+            }
+            var receiver = false;
             expect(s, p.ref, "(");
             let first = names.len();
             if not take(s, p.ref, ")") {
@@ -151,8 +170,16 @@ pub fn check(project: *Project) -> Program {
                         }
                     }
                     names.push(param_start);
-                    expect(s, p.ref, ":");
-                    types.push(TypeUse.parse(s, p.ref));
+                    if param == "self" {
+                        if implementation.is_none() or first + 1usize != names.len() {
+                            s.reject(param_start, "invalid receiver");
+                        }
+                        receiver = true;
+                        types.push(TypeUse.receiver(param_start));
+                    } else {
+                        expect(s, p.ref, ":");
+                        types.push(TypeUse.parse(s, p.ref));
+                    }
                     break while take(s, p.ref, ")");
                     expect(s, p.ref, ",");
                 }
@@ -167,7 +194,21 @@ pub fn check(project: *Project) -> Program {
             if count > 4294967295usize {
                 s.reject(p, "too many parameters");
             }
-            signatures.push(Signature { owner: owner, start: start, first: first, count: count, result: result, body: p, shorthand: shorthand });
+            signatures
+                .push(
+                    Signature {
+                        implementation: implementation,
+                        access: access,
+                        receiver: receiver,
+                        owner: owner,
+                        start: start,
+                        first: first,
+                        count: count,
+                        result: result,
+                        body: p,
+                        shorthand: shorthand,
+                    },
+                );
             let end = if shorthand { ";" } else { "}" }
             var depth = 0usize;
             while true {
@@ -183,19 +224,38 @@ pub fn check(project: *Project) -> Program {
                 }
             }
         }
+        if implementation.is_some() {
+            s.reject(p, "unclosed implementation");
+        }
     }
     scope.bind(files);
     scope.resolve_fields(files);
     let decls = Vec<Declaration>.new();
     for i in 0usize..signatures.len() {
         let sig = signatures[i];
-        for j in sig.first.*..sig.first.* + sig.count.* {
-            params.push(types[j].resolve(scope.ref, files, sig.owner.*));
+        var subject: ?usize = null;
+        sig.implementation.* match {
+            index? => {
+                let s = files[sig.owner.*].input();
+                var start = sig.start.*;
+                let name = identifier(s, start.ref);
+                let id = implementations[index].resolve(scope.ref, files, sig.owner.*) match {
+                    .nominal(id) => id,
+                    _ => s.reject(start, "expected nominal implementation subject"),
+                }
+                scope.register_method(files, sig.owner.*, id, name, sig.access.*, sig.receiver.*, i, sig.start.*);
+                subject = id;
+            },
+            null => {},
         }
-        let result = sig.result.resolve(scope.ref, files, sig.owner.*);
+        for j in sig.first.*..sig.first.* + sig.count.* {
+            params.push(types[j].resolve(scope.ref, files, sig.owner.*, .subject = subject));
+        }
+        let result = sig.result.resolve(scope.ref, files, sig.owner.*, .subject = subject);
         decls
             .push(
                 Declaration {
+                    subject: subject,
                     owner: sig.owner.*,
                     start: sig.start.*,
                     first: sig.first.*,
@@ -216,6 +276,7 @@ pub fn check(project: *Project) -> Program {
 }
 
 struct Resolver {
+    subject: ?usize,
     files: Slice<Source>,
     scope: *Namespace,
     owner: usize,
@@ -529,6 +590,42 @@ impl Resolver {
         self.expression(s, decls, 1usize, depth, .expected = expected)
     }
 
+    fn invoke(*self, s: Input, decls: Slice<Declaration>, callee: usize, receiver: ?usize, depth: usize) -> usize {
+        let args = Vec<usize>.new();
+        receiver match {
+            value? => args.push(value),
+            null => {},
+        }
+        if not take(s, self.p, ")") {
+            while true {
+                let signature = decls[callee].*;
+                if args.len() >= signature.count {
+                    s.reject(self.p.*, "too many arguments");
+                }
+                let ty = self.params[signature.first + args.len()].*;
+                let arg = self.expression(s, decls, 1usize, depth + 1usize, .expected = ty);
+                if self.body.types[arg].* != ty {
+                    s.reject(self.p.*, "argument type or arity mismatch");
+                }
+                args.push(arg);
+                break while take(s, self.p, ")");
+                expect(s, self.p, ",");
+            }
+        }
+        if args.len() != decls[callee].count.* {
+            s.reject(self.p.*, "incorrect argument count");
+        }
+        self.body.call(callee, args.as_slice(), decls[callee].result.*)
+    }
+
+    fn nominal(*self, s: Input, path: str, start: usize) -> usize {
+        if path == "Self" {
+            let id? = self.subject.* else { s.reject(start, "Self outside implementation"); }
+            return id;
+        }
+        self.scope.*.nominal(self.files.*, self.owner.*, path, start)
+    }
+
     fn expression(*self, s: Input, decls: Slice<Declaration>, min_prec: usize, depth: usize, .expected: ?ValueType = null) -> usize {
         if depth > 256usize {
             s.reject(self.p.*, "expression nesting limit");
@@ -608,43 +705,23 @@ impl Resolver {
                             if take(s, self.p, "<") {
                                 self.p.* = start;
                                 let ty = TypeUse.parse(s, self.p);
-                                let id = ty.resolve(self.scope.*, self.files.*, self.owner.*) match {
+                                let id = ty.resolve(self.scope.*, self.files.*, self.owner.*, .subject = self.subject.*) match {
                                     .nominal(index) => index,
                                     _ => s.reject(start, "expected nominal type"),
                                 }
                                 expect(s, self.p, "{");
                                 self.construct(s, decls, id, depth + 1usize)
                             } else if take(s, self.p, "{") {
-                                let id = self.scope.*.nominal(self.files.*, self.owner.*, path.as_str(), start);
+                                let id = self.nominal(s, path.as_str(), start);
                                 self.construct(s, decls, id, depth + 1usize)
                             } else if not take(s, self.p, "(") {
                                 let (prefix, variant)? = path.as_str().rsplit_once(".") else { s.reject(start, "unknown value"); }
-                                let id = self.scope.*.nominal(self.files.*, self.owner.*, prefix, start);
+                                let id = self.nominal(s, prefix, start);
                                 let tag = self.scope.*.declaration(id).variant(s, start, variant);
                                 self.body.emit(.tag(id, tag))
                             } else {
-                                let callee = self.scope.*.function(self.files.*, self.owner.*, path.as_str(), self.p.*);
-                                let args = Vec<usize>.new();
-                                if not take(s, self.p, ")") {
-                                    while true {
-                                        let signature = decls[callee].*;
-                                        if args.len() >= signature.count {
-                                            s.reject(self.p.*, "too many arguments");
-                                        }
-                                        let ty = self.params[signature.first + args.len()].*;
-                                        let arg = self.expression(s, decls, 1usize, depth + 1usize, .expected = ty);
-                                        if self.body.types[arg].* != ty {
-                                            s.reject(self.p.*, "argument type or arity mismatch");
-                                        }
-                                        args.push(arg);
-                                        break while take(s, self.p, ")");
-                                        expect(s, self.p, ",");
-                                    }
-                                }
-                                if args.len() != decls[callee].count.* {
-                                    s.reject(self.p.*, "incorrect argument count");
-                                }
-                                self.body.call(callee, args.as_slice(), decls[callee].result.*)
+                                let callee = self.scope.*.callable(self.files.*, self.owner.*, path.as_str(), start, self.subject.*);
+                                self.invoke(s, decls, callee, null, depth)
                             }
                         },
                     },
@@ -655,7 +732,18 @@ impl Resolver {
             let op = next(s, look.ref);
             if op == "." {
                 self.p.* = look;
-                lhs = self.project(s, lhs);
+                let name = identifier(s, look.ref);
+                if take(s, look.ref, "(") {
+                    let id = self.body.types[lhs].* match {
+                        .nominal(id) => id,
+                        _ => s.reject(self.p.*, "expected method receiver"),
+                    }
+                    let target = self.scope.*.method(self.files.*, self.owner.*, id, name, self.p.*, true);
+                    self.p.* = look;
+                    lhs = self.invoke(s, decls, target, lhs, depth);
+                } else {
+                    lhs = self.project(s, lhs);
+                }
                 continue;
             }
             if op == "?" {
@@ -848,7 +936,7 @@ impl Resolver {
                 var annotation: ?ValueType = null;
                 if take(s, self.p, ":") {
                     let ty = TypeUse.parse(s, self.p);
-                    annotation = ty.resolve(self.scope.*, self.files.*, self.owner.*);
+                    annotation = ty.resolve(self.scope.*, self.files.*, self.owner.*, .subject = self.subject.*);
                 }
                 expect(s, self.p, "=");
 
@@ -910,6 +998,7 @@ fn resolve(files: Slice<Source>, scope: *Namespace, decls: Slice<Declaration>, n
         locals.push(Local { start: names[d.first + j].*, binding: bind_local(scope, body.ref, arg, false) });
     }
     var resolver = Resolver {
+        subject: d.subject,
         files: files,
         scope: scope,
         owner: d.owner,

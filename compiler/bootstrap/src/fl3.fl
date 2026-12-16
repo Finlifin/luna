@@ -185,6 +185,12 @@ fn direct(ty: ValueType, nominal: Slice<?Digest>) -> Digest {
     node("direct", [repr])
 }
 
+pub fn inherent(scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, id: usize) -> Digest {
+    let h = Sha256.new();
+    nominal_term(h.ref, scope, files, packages, id);
+    node("impl", [atom("<impl>"), h.finalize(), unit("inherent"), atom("\0"), unit("anonymous"), unit("params"), unit("clauses")])
+}
+
 fn contract(
     pkg: str,
     version: str,
@@ -194,6 +200,7 @@ fn contract(
     inputs: Slice<ValueType>,
     result: ValueType,
     nominal: Slice<?Digest>,
+    method: ?Digest,
 ) -> Digest {
     let endian = inline if build.target.is_little_endian() { "le" } else { "be" }
     let pointer_bits = inline if build.target.is_64_bit() { "64" } else { "32" }
@@ -207,7 +214,13 @@ fn contract(
             parts.push(node("module", [atom(part)]));
         }
     }
-    parts.push(node("function", [atom(name)]));
+    method match {
+        parent? => {
+            parts.push(parent);
+            parts.push(node("method", [atom(name)]));
+        },
+        null => parts.push(node("function", [atom(name)])),
+    }
     let owner_hash = header("owner", parts.len());
     for i in 0usize..parts.len() {
         owner_hash.update(parts[i].as_slice());
@@ -232,7 +245,7 @@ fn contract(
                 unit("hidden"),
             ],
         );
-    let root = node("link", [target, unit("fn"), owner, unit("args"), call, unit("choices")]);
+    let root = node("link", [target, if method.is_some() { unit("method") } else { unit("fn") }, owner, unit("args"), call, unit("choices")]);
     let h = Sha256.new();
     h.update_str("flurry.link.v3\0");
     h.update(root.as_slice());
@@ -278,17 +291,22 @@ pub fn function(
     inputs: Slice<ValueType>,
     result: ValueType,
     nominal: Slice<?Digest>,
+    method: ?Digest,
+    subject: str,
 ) -> String {
-    let digest = contract(pkg, version, sysroot, path, name, inputs, result, nominal);
+    let digest = contract(pkg, version, sysroot, path, name, inputs, result, nominal, method);
     let package_part = segment("P", pkg);
     if not path.is_empty() {
         for part in path.split(".") {
             package_part.push_str(segment("M", part).as_str());
         }
     }
+    if method.is_some() {
+        package_part.push_str(segment("I", subject).as_str());
+    }
     let leaf = segment("N", name);
     let out = String.new();
-    out.push_str("_FL3F");
+    out.push_str(if method.is_some() { "_FL3M" } else { "_FL3F" });
     let size = package_part.len() + leaf.len();
     if size >= 202usize {
         out.push_str("Z");

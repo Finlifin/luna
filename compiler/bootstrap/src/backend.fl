@@ -185,6 +185,15 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
         }
         let result = layout.get(d.result);
         let pkg = packages[files[d.owner].unit.*];
+        var method: ?fl3.Digest = null;
+        let subject = String.new();
+        d.subject match {
+            id? => {
+                method = fl3.inherent(program.scope, files, packages, id);
+                subject.push_str(program.scope.declaration(id).name.as_str());
+            },
+            null => {},
+        }
         let symbol =
             fl3
                 .function(
@@ -196,6 +205,8 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
                     types,
                     d.result,
                     nominal.as_slice(),
+                    method,
+                    subject.as_str(),
                 );
         let f = module.declare(symbol.as_str(), result, inputs.as_slice(), .convention = .fast)!;
         functions[i].* = f;
