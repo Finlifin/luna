@@ -83,6 +83,7 @@ pub const UMBRELLA = {
         "chrono_kit",
         "cli_kit",
         "math_linalg",
+        "mesh_kit",
         "observability",
         "async_rt",
         "uring_rt",

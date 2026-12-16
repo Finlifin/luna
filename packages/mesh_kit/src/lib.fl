@@ -1,0 +1,313 @@
+use std.collections.Vec;
+use std.prelude.*;
+
+pub struct V {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+derive Clone, Copy for V;
+pub fn v(x: f32, y: f32, z: f32) -> V = V { x: x, y: y, z: z }
+
+impl V {
+    pub fn add(self, b: V) -> V = v(self.x + b.x, self.y + b.y, self.z + b.z);
+    pub fn sub(self, b: V) -> V = v(self.x - b.x, self.y - b.y, self.z - b.z);
+    pub fn mul(self, k: f32) -> V = v(self.x * k, self.y * k, self.z * k);
+    pub fn cross(self, b: V) -> V = v(self.y * b.z - self.z * b.y, self.z * b.x - self.x * b.z, self.x * b.y - self.y * b.x);
+
+    pub fn unit(self) -> V {
+        let len = (self.x * self.x + self.y * self.y + self.z * self.z).sqrt();
+        if len < 0.00001 { self } else { self.mul(1.0 / len) }
+    }
+
+    pub fn turn(self, a: V) -> V {
+        let y = self.y * a.x.cos() - self.z * a.x.sin();
+        let z = self.z * a.x.cos() + self.y * a.x.sin();
+        let x = self.x * a.y.cos() + z * a.y.sin();
+        v(x * a.z.cos() - y * a.z.sin(), y * a.z.cos() + x * a.z.sin(), z * a.y.cos() - self.x * a.y.sin())
+    }
+}
+
+pub struct Face {
+    pub a: usize,
+    pub b: usize,
+    pub c: usize,
+    pub d: usize,
+}
+
+derive Clone, Copy for Face;
+
+pub struct Mesh {
+    pub name: String,
+    pub color: u32,
+    pub pos: V,
+    pub rot: V,
+    pub scale: V,
+    pub pts: Vec<V>,
+    pub faces: Vec<Face>,
+}
+
+impl Mesh {
+    pub fn copy_mesh(*self) -> Self =
+        Mesh {
+            name: String.from_str(self.name.as_str()),
+            color: self.color.*,
+            pos: self.pos.*,
+            rot: self.rot.*,
+            scale: self.scale.*,
+            pts: Vec<V>.clone(self.pts),
+            faces: Vec<Face>.clone(self.faces),
+        }
+    pub fn new(name: str, color: u32, pos: V) -> Self =
+        Mesh {
+            name: String.from_str(name),
+            color: color,
+            pos: pos,
+            rot: v(0.0, 0.0, 0.0),
+            scale: v(1.0, 1.0, 1.0),
+            pts: Vec<V>.new(),
+            faces: Vec<Face>.new(),
+        }
+
+    fn quad(*self, a: usize, b: usize, c: usize, d: usize) {
+        self.faces.push(Face { a: a, b: b, c: c, d: d });
+    }
+
+    pub fn world(*self, p: V) -> V {
+        let s = self.scale.*;
+        v(p.x * s.x, p.y * s.y, p.z * s.z).turn(self.rot.*).add(self.pos.*)
+    }
+}
+
+pub struct View {
+    pub center: V,
+    pub eye: V,
+    pub angles: V,
+    pub zoom: f32,
+    pub perspective: bool,
+}
+
+derive Clone, Copy for View;
+
+impl View {
+    pub fn project(self, p: V) -> V {
+        let q = p.sub(self.eye).turn(v(0.0, self.angles.y, 0.0)).turn(v(self.angles.x, 0.0, 0.0));
+        let k = if self.perspective { self.zoom * 18.0 / (18.0 - q.z).max(1.0) } else { self.zoom }
+        v(self.center.x + k * q.x, self.center.y - k * q.y, q.z)
+    }
+
+    pub fn delta(self, dx: f32, dy: f32) -> V {
+        v(dx, -dy, 0.0).mul(1.0 / self.zoom).turn(v(-self.angles.x, 0.0, 0.0)).turn(v(0.0, -self.angles.y, 0.0))
+    }
+}
+
+impl Face {
+    pub fn corner(self, i: usize) -> usize =
+        (i % 4usize) match {
+            0 => self.a,
+            1 => self.b,
+            2 => self.c,
+            _ => self.d,
+        }
+    pub fn count(self) -> usize = if self.d == self.c { 3usize } else { 4usize }
+}
+
+impl Mesh {
+    -- Join successive counterclockwise rings around the local Z axis.
+    fn bridge(*self, a: usize, b: usize, n: usize) {
+        for i in 0usize..n {
+            let j = (i + 1usize) % n;
+            self.quad(a + i, a + j, b + j, b + i);
+        }
+    }
+
+    fn cap(*self, start: usize, n: usize, front: bool, z: f32) {
+        let center = self.pts.len();
+        self.pts.push(v(0.0, 0.0, z));
+        for i in 0usize..n {
+            let a = start + i;
+            let b = start + (i + 1usize) % n;
+            if front {
+                self.quad(a, b, center, center);
+            } else {
+                self.quad(b, a, center, center);
+            }
+        }
+    }
+
+    pub fn block(name: str, col: u32, pos: V, size: V, bevel: f32) -> Self {
+        var m = Self.new(name, col, pos);
+        let h = size.mul(0.5);
+        let r = bevel.max(0.0).min(h.x.min(h.y).min(h.z) * 0.95);
+        let steps = if r == 0.0 { 1usize } else { 5usize }
+        let n = steps * 4usize;
+        let rings = if r == 0.0 { 2usize } else { 6usize }
+        for k in 0usize..rings {
+            let sign = if k < rings / 2usize { -1.0f32 } else { 1.0f32 }
+            let t = k.min(rings - 1usize - k).as(f32) * 0.785398f32;
+            let z = sign * (h.z - r + r * t.cos());
+            let rad = r * (0.18 + 0.82 * t.sin());
+            for i in 0usize..n {
+                let q = i / steps;
+                let a = (q.as(f32) + (i % steps).as(f32) * 0.25) * 1.5707963;
+                let x = if q == 0usize or q == 3usize { h.x - r } else { r - h.x }
+                let y = if q < 2usize { h.y - r } else { r - h.y }
+                m.pts.push(v(x + rad * a.cos(), y + rad * a.sin(), z));
+            }
+            if k > 0usize {
+                m.bridge((k - 1usize) * n, k * n, n);
+            }
+        }
+        if steps == 1usize {
+            m.quad(3, 2, 1, 0);
+            m.quad(4, 5, 6, 7);
+        } else {
+            m.cap(0, n, false, -h.z);
+            m.cap((rings - 1usize) * n, n, true, h.z);
+        }
+        m
+    }
+
+    pub fn cylinder(name: str, col: u32, pos: V, r: f32, h: f32, sides: usize) -> Self {
+        var m = Self.new(name, col, pos);
+        let n = sides.max(3usize);
+        let b = (h * 0.16).min(r * 0.055);
+        for k in 0usize..4usize {
+            let rim = k == 0usize or k == 3usize;
+            let z = (if k < 2usize { -0.5f32 } else { 0.5f32 }) * (if rim { h } else { h - 2.0 * b });
+            let radius = if rim { r - b } else { r }
+            for i in 0usize..n {
+                let a = 6.2831853f32 * i.as(f32) / n.as(f32);
+                m.pts.push(v(a.cos() * radius, a.sin() * radius, z));
+            }
+            if k > 0usize {
+                m.bridge((k - 1usize) * n, k * n, n);
+            }
+        }
+        m.cap(0, n, false, -h * 0.5);
+        m.cap(3usize * n, n, true, h * 0.5);
+        m
+    }
+
+    pub fn round(name: str, col: u32, pos: V, r: f32, tube: f32) -> Self {
+        var m = Self.new(name, col, pos);
+        let torus = tube > 0.0;
+        let rings = if torus { 16usize } else { 15usize }
+        for k in 0usize..rings {
+            let a = (k + 1usize).as(f32) * (if torus { 0.3926991f32 } else { 0.19634954f32 });
+            let radius = if torus { r + tube * a.cos() } else { r * a.sin() }
+            let z = if torus { tube * a.sin() } else { -r * a.cos() }
+            for i in 0usize..32usize {
+                let t = i.as(f32) * 0.19634954f32;
+                m.pts.push(v(radius * t.cos(), radius * t.sin(), z));
+            }
+            if k > 0usize {
+                m.bridge((k - 1usize) * 32usize, k * 32usize, 32);
+            }
+        }
+        if torus {
+            m.bridge(480, 0, 32);
+        } else {
+            m.cap(0, 32, false, -r);
+            m.cap(448, 32, true, r);
+        }
+        m
+    }
+
+    pub fn extrude(*self, index: usize, distance: f32, inset: f32) -> bool
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and system() and kill(self.pts.buffer()) and kill(self.faces.buffer()),
+    {
+        return false while index >= self.faces.len() or inset >= 1.0;
+        let f = self.faces[index].*;
+        let a = self.pts[f.a].*;
+        let normal = self.pts[f.b].*.sub(a).cross(self.pts[f.c].*.sub(a)).unit();
+        let n = f.count();
+        let start = self.pts.len();
+        var center = v(0.0, 0.0, 0.0);
+        for i in 0usize..n {
+            center = center.add(self.pts[f.corner(i)].*);
+        }
+        center = center.mul(1.0 / n.as(f32));
+        for i in 0usize..n {
+            let p = self.pts[f.corner(i)].*;
+            self.pts.push(p.add(center.sub(p).mul(inset)).add(normal.mul(distance)));
+            let j = (i + 1usize) % n;
+            self.quad(f.corner(i), f.corner(j), start + j, start + i);
+        }
+        self.faces[index].* = Face { a: start, b: start + 1usize, c: start + 2usize, d: start + n - 1usize }
+        true
+    }
+}
+
+struct Split {
+    a: usize,
+    b: usize,
+    mid: usize,
+}
+
+derive Clone, Copy for Split;
+
+impl Mesh {
+    fn midpoint(*self, edges: *Vec<Split>, a: usize, b: usize) -> usize {
+        for i in 0usize..edges.len() {
+            let e = edges[i].*;
+            return e.mid while e.a == a.min(b) and e.b == a.max(b);
+        }
+        let id = self.pts.len();
+        let p = self.pts[a].*.add(self.pts[b].*).mul(0.5);
+        self.pts.push(p);
+        edges.push(Split { a: a.min(b), b: a.max(b), mid: id });
+        id
+    }
+
+    -- Linear subdivision preserves shared edges and the original surface.
+    pub fn subdivide(*self)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and system() and kill(self.pts.buffer()) and kill(self.faces.buffer()),
+    {
+        var edges = Vec<Split>.new();
+        let old = Vec<Face>.clone(self.faces);
+        self.faces.clear();
+        for k in 0usize..old.len() {
+            let f = old[k].*;
+            let n = f.count();
+            var p = v(0.0, 0.0, 0.0);
+            for i in 0usize..n {
+                p = p.add(self.pts[f.corner(i)].*);
+            }
+            let center = self.pts.len();
+            self.pts.push(p.mul(1.0 / n.as(f32)));
+            for i in 0usize..n {
+                let a = f.corner(i);
+                let b = self.midpoint(edges.ref, a, f.corner((i + 1usize) % n));
+                let d = self.midpoint(edges.ref, a, f.corner((i + n - 1usize) % n));
+                self.quad(a, b, center, d);
+            }
+        }
+    }
+}
+
+test shared_edges_and_extrusion {
+    var m = Mesh.block("box", 0, v(0.0, 0.0, 0.0), v(2.0, 2.0, 2.0), 0.0);
+    var other = m.copy_mesh();
+    other.subdivide();
+    assumes other.faces.len() == 24usize and other.pts.len() == 26usize;
+    assumes m.faces.len() == 6usize and m.pts.len() == 8usize;
+    let ok = m.extrude(5, 1.0, 0.25);
+    assumes ok and m.pts.len() == 12usize and m.faces.len() == 10usize;
+    let tip = m.pts[8usize].*;
+    assumes tip.z == 2.0 and tip.x == 0.75;
+    let invalid = m.extrude(10, 1.0, 0.0);
+    assumes not invalid and m.faces.len() == 10usize;
+}
+
+test triangular_cap_and_projection {
+    var m = Mesh.cylinder("disc", 0, v(0.0, 0.0, 0.0), 1.0, 1.0, 8);
+    let ok = m.extrude(39, 0.5, 0.0);
+    assumes ok and m.faces.len() == 43usize and m.pts.len() == 37usize;
+    let cam = View { eye: v(0.0, 0.0, 0.0), center: v(3.0, 5.0, 0.0), angles: v(0.35, 0.65, 0.0), zoom: 50.0, perspective: false }
+    let p = cam.project(cam.delta(25.0, 10.0));
+    assumes (p.x - 28.0).abs() < 0.001 and (p.y - 15.0).abs() < 0.001;
+}
