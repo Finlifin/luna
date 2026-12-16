@@ -85,6 +85,34 @@ def optional_call(actual, fallback="2"):
 
 
 CASES = {
+    "static_override": (
+        "fn add(a: i32, comptime .b: i32 = 2) -> i32 = a + b; "
+        "fn main() -> i32 = add(20) + add(17, .b = 3);", 42),
+    "static_forward": (
+        "fn add(comptime k: i32, n: i32) -> i32 = n + k; "
+        "fn pass(a: i32, comptime n: i32) -> i32 = add(n, a); "
+        "fn main() -> i32 = pass(20, 1) + add(1, 20);", 42),
+    "static_bool": (
+        "fn flip(comptime flag: bool, n: i32) -> i32 { if flag { n } else { 0 } } "
+        "fn main() -> i32 = flip(false, 9) + flip(true, 42);", 42),
+    "static_multiple": (
+        "fn f(comptime k: i32, n: i32, comptime ok: bool, b: i32) -> i32 { if ok { n + k + b } else { 0 } } "
+        "fn main() -> i32 = f(10, 20, true, 12);", 42),
+    "static_text": (
+        'fn ignore(t: str) -> i32 = 21; fn send(comptime .text: str = "") -> i32 = ignore(text); '
+        'fn main() -> i32 = send() + send(.text = "abc");', 42),
+    "static_recursion": (
+        "fn sum(n: i32, comptime k: i32) -> i32 { if n == 0 { 0 } else { k + sum(n - 1, k) } } "
+        "fn main() -> i32 = sum(6, 7);", 42),
+    "static_method": (
+        "struct Item { n: i32 } impl Item { fn add(self, comptime .k: i32 = 2) -> i32 = self.n + k; } "
+        "fn main() -> i32 = Item { n: 40 }.add();", 42),
+    "static_runtime": (
+        "fn f(comptime k: i32) -> i32 = k; fn pass(n: i32) -> i32 = f(n); fn main() -> i32 = pass(1);", None),
+    "static_previous": (
+        "fn f(comptime k: i32, comptime .other: i32 = k) -> i32 = other; fn main() -> i32 = f(42);", 42),
+    "static_invalid_default": (
+        "fn f(k: i32, comptime .other: i32 = k) -> i32 = other; fn main() -> i32 = f(42);", None),
     "default_scalar": (optional_call("40"), 42),
     "default_override": (optional_call("44, .neg = true"), 42),
     "default_reverse": (optional_call(".neg = true, 50, .b = 8"), 42),

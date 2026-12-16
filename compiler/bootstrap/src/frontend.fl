@@ -82,6 +82,7 @@ fn parse_predicate(s: Input, op: str, pos: usize) -> Predicate {
 }
 
 pub struct Program {
+    parameters: Vec<Parameter>,
     scope: Namespace,
     decls: Vec<Declaration>,
     params: Vec<ValueType>,
@@ -102,6 +103,7 @@ impl Program {
 }
 
 struct ParameterSource {
+    early: bool,
     name: usize,
     fallback: ?usize,
 }
@@ -120,7 +122,8 @@ enum DefaultValue {
 
 derive Clone, Copy for DefaultValue;
 
-struct Parameter {
+pub struct Parameter {
+    early: bool,
     name: usize,
     fallback: ?DefaultValue,
 }
@@ -398,8 +401,9 @@ pub fn check(project: *Project) -> Program {
             let first = names.len();
             if not take(s, p.ref, ")") {
                 while true {
+                    let early = take(s, p.ref, "comptime");
                     let optional = take(s, p.ref, ".");
-                    if optional and (contract.is_some() or strategy.is_some()) {
+                    if (optional or early) and (contract.is_some() or strategy.is_some()) {
                         s.reject(p, "trait defaults are unsupported");
                     }
                     let address = take(s, p.ref, "*");
@@ -413,7 +417,7 @@ pub fn check(project: *Project) -> Program {
                     }
                     var fallback: ?usize = null;
                     if param == "self" {
-                        if optional or not nested or first != names.len() {
+                        if early or optional or not nested or first != names.len() {
                             s.reject(param_start, "invalid receiver");
                         }
                         receiver = true;
@@ -430,7 +434,7 @@ pub fn check(project: *Project) -> Program {
                             let _ = next(s, p.ref);
                         }
                     }
-                    names.push(ParameterSource { name: param_start, fallback: fallback });
+                    names.push(ParameterSource { early: early, name: param_start, fallback: fallback });
                     break while take(s, p.ref, ")");
                     expect(s, p.ref, ",");
                     break while take(s, p.ref, ")");
@@ -553,14 +557,26 @@ pub fn check(project: *Project) -> Program {
         let first = params.len();
         for j in sig.first.*..sig.first.* + sig.count.* {
             let ty = types[j].resolve(scope.ref, files, sig.owner.*, .subject = subject);
-            if interface.is_some() and names[j].fallback.*.is_some() {
+            let early = names[j].early.*;
+            if early and ty != ValueType.boolean and ty != ValueType.text and ty.integer_kind().is_none() {
+                files[sig.owner.*].input().reject(names[j].name.*, "unsupported comptime domain");
+            }
+            if interface.is_some() and (early or names[j].fallback.*.is_some()) {
                 files[sig.owner.*].input().reject(names[j].name.*, "trait defaults are unsupported");
             }
             let fallback: ?DefaultValue = names[j].fallback.* match {
                 pos? => prepare_default(files[sig.owner.*].input(), pos, ty, scope.ref, parameters.as_slice(), params.as_slice(), first),
                 null => null,
             }
-            parameters.push(Parameter { name: names[j].name.*, fallback: fallback });
+            fallback match {
+                .previous(k)? => {
+                    if early and not parameters[first + k].early.* {
+                        files[sig.owner.*].input().reject(names[j].name.*, "runtime input in comptime default");
+                    }
+                },
+                _ => {},
+            }
+            parameters.push(Parameter { early: early, name: names[j].name.*, fallback: fallback });
             params.push(ty);
         }
         let result = sig.result match {
@@ -604,7 +620,7 @@ pub fn check(project: *Project) -> Program {
         bodies.push(body);
     }
     check_views(files, scope.ref, decls.as_slice(), bodies.as_slice(), uses.as_slice());
-    Program { scope: scope, params: params, decls: decls, bodies: bodies }
+    Program { parameters: parameters, scope: scope, params: params, decls: decls, bodies: bodies }
 }
 
 -- An address initially lasts for the expression that creates it. A
@@ -619,6 +635,7 @@ struct Loan {
 derive Clone, Copy for Loan;
 
 struct Resolver {
+    first: usize,
     parameters: Slice<Parameter>,
     loans: Vec<Loan>,
     subject: ?usize,
@@ -1184,6 +1201,18 @@ impl Resolver {
                     }
                 },
             }
+            if self.parameters[signature.first + i].early.* {
+                let known = self.body.ops[value].* match {
+                    .param(index, _) => self.parameters[self.first.* + index].early.*,
+                    .integer(_, _) => true,
+                    .literal(_) => true,
+                    .boolean(_) => true,
+                    _ => false,
+                }
+                if not known {
+                    s.reject(self.p.*, "expected comptime argument");
+                }
+            }
             self.retain(value, null);
             args.push(value);
         }
@@ -1747,9 +1776,11 @@ fn resolve(
     let locals = Vec<Local>.new();
     for j in 0usize..d.count {
         let arg = body.emit(.param(j, params[d.first + j].*));
-        locals.push(Local { start: parameters[d.first + j].name.*, binding: bind_local(body.ref, arg, false) });
+        let binding = if parameters[d.first + j].early.* { Binding.immutable(arg) } else { bind_local(body.ref, arg, false) }
+        locals.push(Local { start: parameters[d.first + j].name.*, binding: binding });
     }
     var resolver = Resolver {
+        first: d.first,
         parameters: parameters,
         loans: Vec<Loan>.new(),
         subject: d.subject,

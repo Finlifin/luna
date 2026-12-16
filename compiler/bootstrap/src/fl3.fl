@@ -1,6 +1,7 @@
 use body.{IntegerKind, ValueType}
 use crypto_hash.Sha256;
 use manifest.Package;
+use mono;
 use namespace.{Namespace, Origin}
 use sources.Source;
 use std.prelude.*;
@@ -172,20 +173,36 @@ fn nominal_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: S
         actual[i].* match {
             .type_value(ty) => type_term(h, scope, files, packages, ty),
             .boolean(value) => primitive(h, 46u8, value.as(u32)),
-            .integer(value, negative) => {
-                let sign = if negative { 2147483648u32 } else { 0u32 }
-                let lo = value.as(u32);
-                let hi = value.wrapping_shr(32u32).as(u32);
-                if hi != 0u32 {
-                    pool_term(h, 53u8, [sign + 2u32, lo, hi]);
-                } else if lo > 2147483647u32 + negative.as(u32) {
-                    pool_term(h, 53u8, [sign + 1u32, lo]);
-                } else {
-                    primitive(h, 52u8, if negative { 0u32.wrapping_sub(lo) } else { lo });
-                }
-            },
+            .integer(value, negative) => integer_term(h, value, negative),
         }
     }
+}
+
+fn integer_term(h: *Sha256, value: u64, negative: bool) {
+    let sign = if negative { 2147483648u32 } else { 0u32 }
+    let lo = value.as(u32);
+    let hi = value.wrapping_shr(32u32).as(u32);
+    if hi != 0u32 {
+        pool_term(h, 53u8, [sign + 2u32, lo, hi]);
+    } else if lo > 2147483647u32 + negative.as(u32) {
+        pool_term(h, 53u8, [sign + 1u32, lo]);
+    } else {
+        primitive(h, 52u8, if negative { 0u32.wrapping_sub(lo) } else { lo });
+    }
+}
+
+pub fn constant(value: mono.Operand, strings: Slice<String>) -> Digest {
+    let h = Sha256.new();
+    value match {
+        .runtime(_) => std.process.abort(),
+        .boolean(b) => primitive(h.ref, 46u8, b.as(u32)),
+        .integer(n) => integer_term(h.ref, n, false),
+        .text(index) => {
+            byte(h.ref, 21u8);
+            canonical_text(h.ref, strings[index].as_str());
+        },
+    }
+    h.finalize()
 }
 
 -- Fixed primitive IDs from semantic_pool::Primitive.
@@ -441,7 +458,7 @@ fn contract(
     nominal: Slice<?Digest>,
     errors: ?Digest,
     method: ?Digest,
-    specialization: ?Digest,
+    specialization: Slice<Digest>,
 ) -> Digest {
     let endian = inline if build.target.is_little_endian() { "le" } else { "be" }
     let pointer_bits = inline if build.target.is_64_bit() { "64" } else { "32" }
@@ -489,10 +506,11 @@ fn contract(
                 unit("hidden"),
             ],
         );
-    let args = specialization match {
-        digest? => node("args", [digest]),
-        null => unit("args"),
+    let hash = header("args", specialization.len());
+    for i in 0usize..specialization.len() {
+        hash.update(specialization[i].as_slice());
     }
+    let args = hash.finalize();
     let root = node("link", [target, if method.is_some() { unit("method") } else { unit("fn") }, owner, args, call, unit("choices")]);
     let h = Sha256.new();
     h.update_str("flurry.link.v3\0");
@@ -542,13 +560,14 @@ pub fn function(
     errors: ?Digest,
     method: ?Digest,
     subject: str,
-    specialization: ?Digest,
+    generated: bool,
+    specialization: Slice<Digest>,
     arguments: str,
 ) -> String {
     let digest = contract(pkg, version, sysroot, path, name, inputs, result, nominal, errors, method, specialization);
     let package_part = owner_path(pkg, path);
     if method.is_some() {
-        package_part.push_str(segment(if specialization.is_some() { "T" } else { "I" }, subject).as_str());
+        package_part.push_str(segment(if generated { "T" } else { "I" }, subject).as_str());
     }
     let leaf = segment("N", name);
     let out = String.new();

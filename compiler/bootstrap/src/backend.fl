@@ -4,6 +4,7 @@ use frontend.Program;
 use lexer.identifier;
 use llvm_kit.{BasicBlock, Context, Function, IntPredicate, Llvm, LlvmErr, StackSlot, TargetMachine, Value}
 use manifest.Package;
+use mono.{Operand, Plan}
 use namespace.Origin;
 use native;
 use sources.Source;
@@ -73,8 +74,10 @@ impl Layouts {
     }
 }
 
-fn lower(functions: Slice<?Function>, index: usize, body: *Body, layout: *Layouts) -> !LlvmErr void {
-    let f? = functions[index].* else { return error LlvmErr.Malformed; }
+fn lower(functions: Slice<Function>, index: usize, body: *Body, layout: *Layouts, plan: *Plan) -> !LlvmErr void {
+    let instance = plan.instances[index];
+    var call_index = 0usize;
+    let f = functions[index].*;
     let blocks = Vec<BasicBlock>.new();
     blocks.push(f.entry());
     for i in 1usize..body.blocks.len() {
@@ -155,7 +158,20 @@ fn lower(functions: Slice<?Function>, index: usize, body: *Body, layout: *Layout
                 },
                 .compare(pred, a, b) => builder.compare(comparison(pred, body.types[a].*), values[a].*.unwrap(), values[b].*.unwrap())!,
                 .phi(l, a, r, b) => builder.phi_pair(blocks[l].*, values[a].*.unwrap(), blocks[r].*, values[b].*.unwrap())!,
-                .param(j, _) => f.parameter(j.as(u32))!,
+                .param(
+                    j,
+                    ty,
+                ) =>
+                    instance.operands[j].* match {
+                        .runtime(position) => f.parameter(position.as(u32))!,
+                        .integer(bits) => f.constant_of(layout.get(ty), bits)!,
+                        .boolean(b) => f.boolean(b),
+                        .text(id) => {
+                            let text = plan.strings[id].as_str();
+                            let fields = [f.global_bytes(text), f.constant_of(layout.size.*, text.len().as(u64))!];
+                            f.constant_struct(fields.as_slice())!
+                        },
+                    },
                 .integer_cast(value, kind) => {
                     let signed = body.types[value].* match {
                         .integer(source) => source.signed(),
@@ -196,13 +212,19 @@ fn lower(functions: Slice<?Function>, index: usize, body: *Body, layout: *Layout
                     }
                     builder.aggregate(f, layout.resolve(id), members.as_slice())!
                 },
-                .call(target, first, count, result) => {
+                .call(_, first, count, result) => {
+                    let target = instance.calls[call_index].*;
+                    call_index += 1usize;
                     let args = Vec<Value>.new();
                     for j in 0usize..count {
+                        plan.instances[target].operands[j].* match {
+                            .runtime(_) => {},
+                            _ => continue,
+                        }
                         let arg = body.args[first + j].*;
                         args.push(values[arg].*.unwrap());
                     }
-                    let callee? = functions[target].* else { return error LlvmErr.Malformed; }
+                    let callee = functions[target].*;
                     if result == ValueType.unit {
                         builder.call_void(callee, args.as_slice())!;
                         values.push(null);
@@ -359,20 +381,14 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
         physical[id].* = shape;
         nominal[id].* = fl3.representation(program.scope, files, packages, id, shape);
     }
-    let functions = Vec<?Function>.new();
-    let pending = Vec<usize>.new();
-    for i in 0usize..program.decls.len() {
-        functions.push(null);
-    }
-    pending.push(entry);
-    while not pending.is_empty() {
-        let i? = pending.pop() else { return error LlvmErr.Malformed; }
-        continue while functions[i].*.is_some();
-        let d = program.decls[i].*;
+    let functions = Vec<Function>.new();
+    let plan = Plan.build(program, entry);
+    for i in 0usize..plan.instances.len() {
+        let instance = plan.instances[i];
+        let d = program.decls[instance.function.*].*;
         var pos = d.start;
         let name = identifier(files[d.owner].input(), pos.ref);
-        let params = program.params.as_slice();
-        let types? = params.slice(d.first, d.first + d.count) else { return error LlvmErr.Parameter; }
+        let types = instance.inputs.as_slice();
         let inputs = Vec<llvm_kit.Type>.new();
         for j in 0usize..types.len() {
             inputs.push(layout.get(types[j].*));
@@ -381,7 +397,7 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
         let pkg = packages[files[d.owner].unit.*];
         var method: ?fl3.Digest = null;
         let subject = String.new();
-        var specialization: ?fl3.Digest = null;
+        let specialization = Vec<fl3.Digest>.new();
         var arguments = String.from_str("G0_");
         d.subject match {
             id? => {
@@ -391,7 +407,7 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
                         let strategy = identifier(files[d.owner].input(), at.ref);
                         subject.push_str(strategy);
                         method = fl3.generator(strategy);
-                        specialization = fl3.specialization(program.scope, files, packages, id);
+                        specialization.push(fl3.specialization(program.scope, files, packages, id));
                         arguments = fl3.arguments(program.scope, files, packages, id);
                     },
                     null => {
@@ -401,6 +417,19 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
                 }
             },
             null => {},
+        }
+        if instance.operands.len() != types.len() {
+            arguments = std.fmt.format("G{}_", instance.operands.len() - types.len());
+            for k in 0usize..instance.operands.len() {
+                let value = instance.operands[k].*;
+                value match {
+                    .runtime(_) => continue,
+                    _ => {
+                        arguments.push_str("k");
+                        specialization.push(fl3.constant(value, plan.strings.as_slice()));
+                    },
+                }
+            }
         }
         var errors: ?fl3.Digest = null;
         d.result match {
@@ -421,7 +450,8 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
                     errors,
                     method,
                     subject.as_str(),
-                    specialization,
+                    d.strategy.is_some(),
+                    specialization.as_slice(),
                     arguments.as_str(),
                 );
         let f = if d.result == ValueType.unit {
@@ -429,20 +459,13 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
         } else {
             module.declare(symbol.as_str(), layout.get(d.result), inputs.as_slice(), .convention = .fast)!
         }
-        functions[i].* = f;
-        let body = program.bodies[i];
-        for j in 0usize..body.ops.len() {
-            body.ops[j].* match {
-                .call(target, _, _, _) => pending.push(target),
-                _ => {},
-            }
-        }
+        functions.push(f);
     }
-    for i in 0usize..program.bodies.len() {
-        continue while functions[i].*.is_none();
-        lower(functions.as_slice(), i, program.bodies[i], layout)!;
+    for i in 0usize..plan.instances.len() {
+        let body = program.bodies[plan.instances[i].function.*];
+        lower(functions.as_slice(), i, body, layout, plan.ref)!;
     }
-    let main? = functions[entry].* else { return error LlvmErr.Malformed; }
+    let main = functions[0usize].*;
     let wrapper = module.function("main", layout.get(.integer(.signed32)), 0u32)!;
     let builder = wrapper.entry().builder();
     let args = Vec<Value>.new();

@@ -1,0 +1,103 @@
+use body.ValueType;
+use frontend.Program;
+use std.prelude.*;
+
+-- The operand vector keeps source parameter indices stable. Only runtime
+-- entries have ABI positions. Text indices refer to the plan's string pool.
+pub enum Operand {
+    runtime(usize),
+    integer(u64),
+    boolean(bool),
+    text(usize),
+}
+
+derive Clone, Copy, Eq for Operand;
+
+pub struct Instance {
+    function: usize,
+    operands: Vec<Operand>,
+    inputs: Vec<ValueType>,
+    calls: Vec<usize>,
+}
+
+pub struct Plan {
+    strings: Vec<String>,
+    instances: Vec<Instance>,
+}
+
+impl Plan {
+    fn text(*self, value: str) -> Operand {
+        for i in 0usize..self.strings.len() {
+            return .text(i) while self.strings[i].as_str() == value;
+        }
+        let index = self.strings.len();
+        self.strings.push(String.from_str(value));
+        .text(index)
+    }
+
+    fn intern(*self, program: *Program, target: usize, operands: Vec<Operand>) -> usize {
+        for i in 0usize..self.instances.len() {
+            let item = self.instances[i];
+            continue while item.function.* != target;
+            var same = true;
+            for j in 0usize..operands.len() {
+                if item.operands[j].* != operands[j].* {
+                    same = false;
+                    break;
+                }
+            }
+            return i while same;
+        }
+        let inputs = Vec<ValueType>.new();
+        for i in 0usize..operands.len() {
+            let index = program.decls[target].first.* + i;
+            if not program.parameters[index].early.* {
+                inputs.push(program.params[index].*);
+            }
+        }
+        let id = self.instances.len();
+        self.instances.push(Instance { function: target, operands: operands, inputs: inputs, calls: Vec<usize>.new() });
+        id
+    }
+
+    -- Register an instance before visiting callees so recursive calls can
+    -- reuse it. The checked subset only forwards values or supplies literals.
+    pub fn build(program: *Program, entry: usize) -> Self {
+        let plan = Plan { strings: Vec<String>.new(), instances: Vec<Instance>.new() }
+        let _ = plan.intern(program, entry, Vec<Operand>.new());
+        var current = 0usize;
+        while current < plan.instances.len() {
+            let body = program.bodies[plan.instances[current].function.*];
+            for i in 0usize..body.ops.len() {
+                body.ops[i].* match {
+                    .call(target, first, count, _) => {
+                        let operands = Vec<Operand>.new();
+                        var runtime = 0usize;
+                        for j in 0usize..count {
+                            let index = program.decls[target].first.* + j;
+                            if not program.parameters[index].early.* {
+                                operands.push(.runtime(runtime));
+                                runtime += 1usize;
+                                continue;
+                            }
+                            let value = body.args[first + j].*;
+                            let operand = body.ops[value].* match {
+                                .param(k, _) => plan.instances[current].operands[k].*,
+                                .integer(n, _) => Operand.integer(n),
+                                .boolean(b) => Operand.boolean(b),
+                                .literal(id) => plan.text(body.strings[id].as_str()),
+                                _ => std.process.abort(),
+                            }
+                            operands.push(operand);
+                        }
+                        let target_id = plan.intern(program, target, operands);
+                        plan.instances[current].calls.push(target_id);
+                    },
+                    _ => {},
+                }
+            }
+            current += 1usize;
+        }
+        plan
+    }
+}
