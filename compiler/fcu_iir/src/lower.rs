@@ -1035,8 +1035,12 @@ impl<'a> UnitLowerer<'a> {
                 .chunks_exact(4)
                 .enumerate()
             {
-                if chunk[0] == Sort::Runtime as u32 {
-                    quote_tp_indices.push((tp_i, chunk[2]));
+                // Parameter declarations are encoded as sort, domain, default, name.
+                // A default value is a term and cannot identify a retained quote.
+                if let &[sort, _, _, name] = chunk
+                    && sort == Sort::Runtime as u32
+                {
+                    quote_tp_indices.push((tp_i, name));
                 }
             }
         }
@@ -1071,25 +1075,18 @@ impl<'a> UnitLowerer<'a> {
                     loc.ty = ty;
                 }
             }
-            let matched_tp_i = if self.body.env_params.len() == quote_tp_indices.len() {
+            // A carried identity from a generic input has no matching quote.
+            // In particular, it can be the only physical argument when the
+            // declaration's own quote was specialized to a static singleton.
+            // Equal counts (or a common suffix) do not establish identity.
+            let ep_name = self.body.locals[ep.local.index()].name;
+            let matched_tp_i = if ep_name.is_none() {
                 quote_tp_indices.get(i).map(|&(tp_i, _)| tp_i)
             } else {
-                let ep_name = self
-                    .body
-                    .locals
-                    .get(ep.local.0 as usize)
-                    .map(|l| l.name.0)
-                    .unwrap_or(u32::MAX);
                 quote_tp_indices
                     .iter()
-                    .find(|&&(_, name)| ep_name != u32::MAX && name == ep_name)
+                    .find(|&&(_, name)| name == ep_name.0)
                     .map(|&(tp_i, _)| tp_i)
-                    .or_else(|| {
-                        let tail = quote_tp_indices
-                            .len()
-                            .saturating_sub(self.body.env_params.len());
-                        quote_tp_indices.get(tail + i).map(|&(tp_i, _)| tp_i)
-                    })
             };
             let target = match matched_tp_i
                 .and_then(|tp_i| self.type_args.get(self.clause_arg_offset + tp_i).copied())
@@ -8039,16 +8036,16 @@ impl<'a> UnitLowerer<'a> {
             let arg_atoms = self.fcu.pool.env_atoms(arg_env);
             let mut shape = RuntimeEnvShape::empty();
             for &(hole, carried_ty_opt) in &forwarded {
-                if let Some(ep) = self
-                    .unit
-                    .env_params
-                    .iter()
-                    .find(|ep| ep.hole_id == hole)
-                    .copied()
+                // Open bodies number logical holes independently of the ABI.
+                // Several holes can share a witness, and static arguments have
+                // no physical parameter. Use the same binding as the body.
+                let delivery = self.unit.env_delivery_plan.find_by_hole(hole);
+                if let Some(EnvDeliverySource::EnvParam(index)) = delivery.map(|d| d.source)
+                    && let Some(ep) = self.unit.env_params.get(usize::from(index)).copied()
                 {
                     shape.slots.push(crate::mono::RuntimeEnvSlotSpec::physical(
                         &self.fcu.pool,
-                        env_args.len() as u32,
+                        hole,
                         ep.ty.core,
                     ));
                     env_args.push(self.unit.push_inst(

@@ -582,3 +582,34 @@ pub fn main() -> i32 {
         "expected compile-time rejections in main.fl for all Wave 7 cases, but these passed or lacked main.fl errors:\n{missed:#?}"
     );
 }
+
+#[test]
+fn slice_index_forwards_nested_allocator_by_logical_hole() {
+    let cache = TempCase::new("slice_nested_env");
+    let source = r#"
+use std.mem.{Allocator, ArenaAllocator, Box};
+use std.collections.Vec;
+
+fn head(values: Slice<Box<i32, .A = A, .allocator = alloc>>) -> i32
+where A: Type, requires A :- Allocator, quote alloc: lift *A
+{
+    values[0usize].get()
+}
+
+pub fn main() -> i32 {
+    var arena = ArenaAllocator.new();
+    var values = Vec<Box<i32, .A = ArenaAllocator, .allocator = arena.ref>>.new();
+    let value = Box<i32, .A = ArenaAllocator, .allocator = arena.ref>.new(42i32)! {
+        _ => return 1i32,
+    };
+    values.push(value);
+    head(values.as_slice())
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(
+            build_and_run_exit_code("slice_nested_env", source, opt, &cache.cache_dir()),
+            42
+        );
+    }
+}

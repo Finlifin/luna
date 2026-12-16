@@ -67,11 +67,26 @@ where
         deliver_alloc<alloc>(Self.with_word_capacity_raw(word_cap))
     }
 
-    pub fn bit_len(*self) -> usize = self.bit_len.*;
+    pub fn bit_len(*self) -> usize
+    where
+        outcomes read(self),
+    {
+        self.bit_len.*
+    }
 
-    pub fn word_len(*self) -> usize = self.words.len();
+    pub fn word_len(*self) -> usize
+    where
+        outcomes read(self),
+    {
+        self.words.len()
+    }
 
-    pub fn as_words(*self) -> &self.buffer() Slice<u64> = self.words.as_slice();
+    pub fn as_words(*self) -> &self.buffer() Slice<u64>
+    where
+        outcomes read(self) and system(),
+    {
+        self.words.as_slice()
+    }
 
     pub fn as_words_addr(*self) -> usize = self.words.as_addr();
 
@@ -85,7 +100,8 @@ where
     -- words both admit a byte fill regardless of target byte order.
     fn append_words(*self, count: usize, fill: bool) {
         return while count == 0usize;
-        assumes count <= self.words.spare_capacity_len();
+        let spare = self.words.spare_capacity_len();
+        assumes count <= spare;
         let byte = fill.select(u8.MAX, 0u8);
         let new_len = self.words.len() + count;
 
@@ -123,7 +139,10 @@ where
     }
 
     -- Sets `bit` to 1, dynamically growing word storage if needed. Returns previous state.
-    pub fn set(*self, bit: usize) -> !DecideAllocErr(alloc) bool {
+    pub fn set(*self, bit: usize) -> !DecideAllocErr(alloc) bool
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+    {
         deliver_alloc<alloc>(self.set_raw(bit))
     }
 
@@ -146,7 +165,10 @@ where
     }
 
     -- Flips `bit`, growing if needed. Returns the new state of `bit`.
-    pub fn toggle(*self, bit: usize) -> !DecideAllocErr(alloc) bool {
+    pub fn toggle(*self, bit: usize) -> !DecideAllocErr(alloc) bool
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+    {
         deliver_alloc<alloc>(self.toggle_raw(bit))
     }
 
@@ -172,7 +194,12 @@ where
         range.fill(value.select(u64.MAX, 0u64));
     }
 
-    pub fn clear_all(*self) = self.fill_words(0usize, self.word_len(), false);
+    pub fn clear_all(*self)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+    {
+        self.fill_words(0usize, self.word_len(), false);
+    }
 
     pub fn for_each_set(*self, f: %c fn(usize)) where c: Type.vars.Closure {
         for i in 0usize..self.word_len() {
@@ -184,7 +211,10 @@ where
         }
     }
 
-    pub fn trim_trailing_zeros(*self) {
+    pub fn trim_trailing_zeros(*self)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+    {
         let last? = self.last_set() else {
             self.words.clear();
             self.bit_len.* = 0usize;
@@ -247,17 +277,26 @@ where
         self.write_masked(last, tail, bits);
     }
 
-    pub fn try_set_range(*self, start: usize, end: usize) -> !AllocErr void {
+    pub fn try_set_range(*self, start: usize, end: usize) -> !AllocErr void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+    {
         return while start >= end;
         self.grow_to(end)!;
         self.fill_range(start, end, true);
     }
 
-    pub fn set_range(*self, start: usize, end: usize) -> !DecideAllocErr(alloc) void {
+    pub fn set_range(*self, start: usize, end: usize) -> !DecideAllocErr(alloc) void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+    {
         deliver_alloc<alloc>(self.try_set_range(start, end))
     }
 
-    pub fn clear_range(*self, start: usize, end: usize) {
+    pub fn clear_range(*self, start: usize, end: usize)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+    {
         let limit = end.min(self.bit_len.*);
         return while start >= limit;
         self.fill_range(start, limit, false);
@@ -272,7 +311,10 @@ where
         self.words[word_idx].* = bits.to_uint();
     }
 
-    pub fn set_word_from_bitvec(*self, word_idx: usize, bits: BitVec<64>) -> !DecideAllocErr(alloc) void {
+    pub fn set_word_from_bitvec(*self, word_idx: usize, bits: BitVec<64>) -> !DecideAllocErr(alloc) void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+    {
         deliver_alloc<alloc>(self.set_word_from_bitvec_raw(word_idx, bits))
     }
 
@@ -295,7 +337,10 @@ where
     }
 
     -- Writes `width` (1..=64) low bits of `value` starting at `start`, across word boundaries.
-    pub fn write_bits_u64(*self, start: usize, width: u32, value: u64) -> !DecideAllocErr(alloc) !BitSetErr void {
+    pub fn write_bits_u64(*self, start: usize, width: u32, value: u64) -> !DecideAllocErr(alloc) !BitSetErr void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+    {
         return error BitSetErr.WidthOutOfRange while width == 0u32 or width > 64u32;
         return error BitSetErr.IndexOutOfRange while start > usize.MAX - width.as(usize);
         deliver_alloc<alloc>(self.write_bits_u64_raw(start, width, value))
@@ -311,7 +356,10 @@ where
     }
 
     -- Writes an unaligned 64-bit `BitVec<64>` starting at arbitrary bit offset `start`.
-    pub fn write_bitvec64(*self, start: usize, bits: BitVec<64>) -> !DecideAllocErr(alloc) void {
+    pub fn write_bitvec64(*self, start: usize, bits: BitVec<64>) -> !DecideAllocErr(alloc) void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+    {
         deliver_alloc<alloc>(self.write_bits_u64_raw(start, 64u32, bits.as(u64)))
     }
 
@@ -326,6 +374,7 @@ where
         B: Type,
         requires B :- Allocator,
         quote b: lift *B,
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(other, .heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
     {
         deliver_alloc<alloc>(self.try_combine<.merge>(other.as_words(), other.bit_len()))
     }
@@ -348,6 +397,7 @@ where
         B: Type,
         requires B :- Allocator,
         quote b: lift *B,
+        outcomes modify(self) and read(other, .heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
     {
         let common = self.word_len().min(other.word_len());
         apply_words<.keep>(self.as_words(), other.as_words());
@@ -368,6 +418,7 @@ where
         B: Type,
         requires B :- Allocator,
         quote b: lift *B,
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(other, .heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
     {
         deliver_alloc<alloc>(self.try_combine<.toggle>(other.as_words(), other.bit_len()))
     }

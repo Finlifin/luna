@@ -212,14 +212,14 @@ test semver_solver_partial_and_equal_precedence {
     versions.ref.push(Version.parse("2.0.0+first").unwrap());
     versions.ref.push(Version.parse("2.0.0+second").unwrap());
     let unrestricted = ConflictReport.diagnose(versions.ref.as_slice(), reqs.ref.as_slice());
-    assumes unrestricted.ref.resolved_index().unwrap() == 1usize;
+    std.panic.assert(unrestricted.ref.resolved_index().unwrap() == 1usize);
     reqs.ref.push(VersionReq.parse("^3.0.0").unwrap());
     let missing = ConflictReport.diagnose(versions.ref.as_slice(), reqs.ref.as_slice());
-    assumes missing.ref.best_partial_index().is_none();
-    assumes missing.ref.unsatisfiable_reqs().len() == 1usize;
+    std.panic.assert(missing.ref.best_partial_index().is_none());
+    std.panic.assert(missing.ref.unsatisfiable_reqs().len() == 1usize);
     reqs.ref.push(VersionReq.parse("^1.0.0").unwrap());
     reqs.ref.push(VersionReq.parse("^2.0.0").unwrap());
     let partial = ConflictReport.diagnose(versions.ref.as_slice(), reqs.ref.as_slice());
-    assumes partial.ref.best_partial_index().unwrap() == 1usize;
-    assumes partial.ref.best_partial_satisfied() == 1usize;
+    std.panic.assert(partial.ref.best_partial_index().unwrap() == 1usize);
+    std.panic.assert(partial.ref.best_partial_satisfied() == 1usize);
 }

@@ -313,8 +313,10 @@ test bitset_checked_growth_preserves_existing_words {
     var backing = Array<u64, 8>.from_repeat(0u64);
 
     -- The aligned backing array outlives the allocator and all packed words.
-    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
-    var fba = FixedBufferAllocator.from_raw_block(block);
+    var fba = (unsafe {
+        let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
+        FixedBufferAllocator.from_raw_block(block)
+    });
     do {
         var bs = BitSet<.A = FixedBufferAllocator, .allocator = fba.ref>.new();
         check(bs.set(10).contains(false));
@@ -412,8 +414,10 @@ test run_bitmap_failed_split_and_union_preserve_runs {
     var backing = Array<u64, 8>.from_repeat(0u64);
 
     -- The aligned backing array outlives the allocator and its interval vector.
-    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
-    var fixed = FixedBufferAllocator.from_raw_block(block);
+    var fixed = (unsafe {
+        let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
+        FixedBufferAllocator.from_raw_block(block)
+    });
     do {
         var runs = RunBitmap<.A = FixedBufferAllocator, .allocator = fixed.ref>.new();
         for i in 0usize..4usize {
@@ -501,8 +505,10 @@ test run_bitmap_cross_allocator_releases_replaced_buffers {
     var backing = Array<u64, 128>.from_repeat(0u64);
 
     -- All of the runs and their replacement buffers borrow this array.
-    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
-    var fixed = FixedBufferAllocator.from_raw_block(block);
+    var fixed = (unsafe {
+        let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
+        FixedBufferAllocator.from_raw_block(block)
+    });
     do {
         var bits = BitSet.with_bits(123usize, .fill = true);
         var runs = RunBitmap<.A = FixedBufferAllocator, .allocator = fixed.ref>.from_bitset(bits.ref).unwrap();

@@ -297,15 +297,15 @@ test semver_partial_bounds_and_suffixes {
     let same_prefix = Comparator.parse("=1.2").unwrap();
     let higher = Comparator.parse(">1.2").unwrap();
     let through = Comparator.parse("<=V1.2").unwrap();
-    assumes same_prefix.ref.matches_version_raw(patch);
-    assumes not same_prefix.ref.matches_version_raw(later);
-    assumes not higher.ref.matches_version_raw(patch);
-    assumes higher.ref.matches_version_raw(later);
-    assumes through.ref.matches_version_raw(patch);
-    assumes not through.ref.matches_version_raw(later);
+    std.panic.assert(same_prefix.ref.matches_version_raw(patch));
+    std.panic.assert(not same_prefix.ref.matches_version_raw(later));
+    std.panic.assert(not higher.ref.matches_version_raw(patch));
+    std.panic.assert(higher.ref.matches_version_raw(later));
+    std.panic.assert(through.ref.matches_version_raw(patch));
+    std.panic.assert(not through.ref.matches_version_raw(later));
     let pre = Comparator.parse(">=v1.2.3-rc.1+build").unwrap();
-    assumes pre.ref.matches_version_raw(VersionRef.parse("1.2.3-rc.2").unwrap());
-    assumes Comparator.parse("1.2.3+meta.") matches error .InvalidBuildMetadata;
-    assumes Comparator.parse("1.2.3.4") matches error .InvalidComparator;
+    std.panic.assert(pre.ref.matches_version_raw(VersionRef.parse("1.2.3-rc.2").unwrap()));
+    std.panic.assert(Comparator.parse("1.2.3+meta.") matches error .InvalidBuildMetadata);
+    std.panic.assert(Comparator.parse("1.2.3.4") matches error .InvalidComparator);
     assumes VersionRef.parse("1.2.3.4") matches error .InvalidNumber;
 }
