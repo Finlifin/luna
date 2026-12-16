@@ -9413,6 +9413,24 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 }
                             }
                             let mut propagated = adep.clone();
+                            // An element transferred out of a parameter slot carries its
+                            // contents, not the address of that slot. Only discharge a
+                            // generation retired by this call. Indexing can reach
+                            // the slot indirectly.
+                            // Already connected views retain their backing dependencies.
+                            if edge.field_index == PARAMETRIC_ELEM_PROVENANCE_FIELD
+                                && !adep.from_connect
+                                && let Some(node) = state.nodes.get(adep.node.0 as usize)
+                                && matches!(node.origin, ResourceOrigin::Param(_))
+                                && node.interior_gen_bump_expr == call_expr
+                                && SignatureGuarantee::decode(guarantees).any(|g| {
+                                    matches!(g, SignatureGuarantee::KillInterior(slot) | SignatureGuarantee::KillAllocation(slot) if slot == edge.param_slot)
+                                })
+                            {
+                                propagated.interior_generation = None;
+                                propagated.nested = false;
+                                propagated.field = PARAMETRIC_ELEM_PROVENANCE_FIELD;
+                            }
                             let actual = arg_exprs
                                 .get(edge.param_slot as usize)
                                 .copied()

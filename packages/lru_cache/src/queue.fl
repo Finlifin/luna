@@ -32,10 +32,6 @@ impl Node<K, V, M> where K, V, M {
         Node<K, V, M> { payload: Payload<K, V> { key: key, value: value }, meta: meta, prev: null, next: null }
     }
 
-    fn with_payload(*self, f: %c fn(*Payload<K, V>) -> R) -> ?R where R, c: Type.vars.Closure {
-        let p? = self.payload else { return null; }
-        f(p)
-    }
 
     fn replace_value(*self, key: K, value: V) -> ?V {
         let old? = self.payload.replace(Payload<K, V> { key: key, value: value }) else { return null; }
@@ -68,8 +64,10 @@ impl Queue {
 
     fn detach(*self, nodes: Slice<Node<K, V, M>>, id: NodeId) where K, V, M {
         let node = nodes[id.index];
-        let prev = node.prev.take();
-        let next = node.next.take();
+        let prev = node.prev.*;
+        let next = node.next.*;
+        node.prev.* = null;
+        node.next.* = null;
         if prev is left? do {
             nodes[left.index].next.* = next;
         } else {

@@ -795,3 +795,36 @@ pub fn main() -> i32 {
     );
     assert_has_error_code(&bad, 7302, "directory borrow does not survive growth");
 }
+
+#[test]
+fn moved_element_carries_its_own_borrows_across_slot_reuse() {
+    let source = r#"
+use std.prelude.*;
+
+fn extract(slots: *Vec<?T>) -> ?T where T {
+    let value = slots[0usize].take();
+    slots.clear();
+    value
+}
+
+fn read(input: str) -> ?str {
+    var slots = Vec<?str>.new();
+    slots.push(input);
+    extract(slots.ref)
+}
+
+pub fn main() -> i32 {
+    if read("abc").unwrap() == "abc" { 0 } else { 1 }
+}
+"#;
+    let good = check_source("transferred_element", source);
+    assert_eq!(good.error_count, 0, "{:?}", good.diagnostics);
+    let bad = check_source(
+        "transferred_local",
+        &source.replace(
+            "slots.push(input);",
+            "let local = String<>.from_str(input); slots.push(local.as_str());",
+        ),
+    );
+    assert_has_error_code(&bad, 7306, "stored borrow survives the move");
+}

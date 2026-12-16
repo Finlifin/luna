@@ -8,8 +8,8 @@ use std.string.String;
 test cache_affine_updates_and_slot_reuse {
     var lru = LruCache<u64, String>.new(2usize).unwrap();
     let key = 1u64;
-    assumes lru.put(key, String.from_str("one")).is_none();
-    assumes lru.put(2u64, String.from_str("two")).is_none();
+    std.panic.assert(lru.put(key, String.from_str("one")).is_none());
+    std.panic.assert(lru.put(2u64, String.from_str("two")).is_none());
     let changed =
         lru
             .get_with(
@@ -19,39 +19,39 @@ test cache_affine_updates_and_slot_reuse {
                     s.len()
                 },
             );
-    assumes changed.contains(4usize);
-    assumes lru.put(3u64, String.from_str("three")).is_none();
+    std.panic.assert(changed.contains(4usize));
+    std.panic.assert(lru.put(3u64, String.from_str("three")).is_none());
     let old = lru.put(key, String.from_str("new")).unwrap();
-    assumes old.equals_str("one!");
+    std.panic.assert(old.equals_str("one!"));
     let removed = lru.remove(key.ref).unwrap();
-    assumes removed.equals_str("new");
-    assumes lru.put(4u64, String.from_str("four")).is_none();
-    assumes lru.len() == 2usize;
+    std.panic.assert(removed.equals_str("new"));
+    std.panic.assert(lru.put(4u64, String.from_str("four")).is_none());
+    std.panic.assert(lru.len() == 2usize);
 }
 
 test cache_bounded_ghost_readmission {
     let huge = S3FifoCache<u64, u64>.new(usize.MAX, .small_percent = 50usize).unwrap();
-    assumes huge.small_capacity() == usize.MAX / 2usize;
+    std.panic.assert(huge.small_capacity() == usize.MAX / 2usize);
     var cache = S3FifoCache<u64, u64>.new(2usize).unwrap();
     let a = 1u64;
     let b = 2u64;
     let c = 3u64;
     for round in 0usize..100usize {
-        assumes cache.put(a, 10u64).is_none();
-        assumes cache.put(b, 20u64).is_none();
-        assumes cache.ghost_contains(a.ref);
-        assumes cache.put(a, 11u64).is_none();
-        assumes cache.ghost_len() == 0usize;
-        assumes cache.main_len() == 1usize;
-        assumes cache.put(c, 30u64).is_none();
-        assumes cache.ghost_contains(b.ref);
-        assumes cache.peek(a.ref).contains(11u64);
-        assumes cache.remove(a.ref).contains(11u64);
-        assumes cache.remove(c.ref).contains(30u64);
-        assumes cache.put(b, 21u64).is_none();
-        assumes cache.remove(b.ref).contains(21u64);
-        assumes cache.is_empty();
-        assumes cache.ghost_len() == 0usize;
+        std.panic.assert(cache.put(a, 10u64).is_none());
+        std.panic.assert(cache.put(b, 20u64).is_none());
+        std.panic.assert(cache.ghost_contains(a.ref));
+        std.panic.assert(cache.put(a, 11u64).is_none());
+        std.panic.assert(cache.ghost_len() == 0usize);
+        std.panic.assert(cache.main_len() == 1usize);
+        std.panic.assert(cache.put(c, 30u64).is_none());
+        std.panic.assert(cache.ghost_contains(b.ref));
+        std.panic.assert(cache.peek(a.ref).contains(11u64));
+        std.panic.assert(cache.remove(a.ref).contains(11u64));
+        std.panic.assert(cache.remove(c.ref).contains(30u64));
+        std.panic.assert(cache.put(b, 21u64).is_none());
+        std.panic.assert(cache.remove(b.ref).contains(21u64));
+        std.panic.assert(cache.is_empty());
+        std.panic.assert(cache.ghost_len() == 0usize);
     }
 }
 
@@ -60,8 +60,10 @@ test cache_failed_growth_preserves_recency {
     var backing = Array<u64, 512>.from_repeat(0u64);
 
     -- The aligned array encloses the lifetime of every cache allocation.
-    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
-    var fba = FixedBufferAllocator.from_raw_block(block);
+    var fba = (unsafe {
+        let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
+        FixedBufferAllocator.from_raw_block(block)
+    });
     do {
         var lru = LruCache<u64, u64, .A = FixedBufferAllocator, .allocator = fba.ref>.new(128).unwrap();
         var failed = false;
@@ -70,13 +72,13 @@ test cache_failed_growth_preserves_recency {
                 _! => continue,
                 error err => {
                     assumes err matches AllocErr.OutOfMemory;
-                    assumes key > 0u64 and lru.len() == key.as(usize);
-                    assumes not lru.contains(key.ref);
+                    std.panic.assert(key > 0u64 and lru.len() == key.as(usize));
+                    std.panic.assert(not lru.contains(key.ref));
                     let (head, _) = lru.peek_mru().unwrap();
                     let (tail, _) = lru.peek_lru().unwrap();
                     assumes head == key - 1u64;
                     assumes tail == 0u64;
-                    assumes lru.peek(tail.ref).contains(tail);
+                    std.panic.assert(lru.peek(tail.ref).contains(tail));
                     failed = true;
                     break;
                 },
@@ -84,7 +86,7 @@ test cache_failed_growth_preserves_recency {
         }
         assumes failed;
     }
-    assumes fba.live_allocations() == 0usize;
+    std.panic.assert(fba.live_allocations() == 0usize);
 }
 
 test cache_promotions_and_second_chances {
@@ -92,49 +94,49 @@ test cache_promotions_and_second_chances {
     let a = 1u64;
     let b = 2u64;
     let c = 3u64;
-    assumes cache.put(a, 10u64).is_none();
-    assumes cache.put(b, 20u64).is_none();
-    assumes cache.get(a.ref).contains(10u64);
-    assumes cache.put(c, 30u64).is_none();
-    assumes cache.main_len() == 1usize;
-    assumes cache.small_len() == 2usize;
-    assumes cache.contains(b.ref);
-    assumes cache.get(b.ref).contains(20u64);
-    assumes cache.put(4u64, 40u64).is_none();
-    assumes cache.main_len() == 2usize;
-    assumes cache.get(a.ref).contains(10u64);
-    assumes cache.get(c.ref).contains(30u64);
-    assumes cache.put(5u64, 50u64).is_none();
-    assumes cache.len() == 4usize;
-    assumes not cache.contains(b.ref);
-    assumes cache.contains(a.ref) and cache.contains(c.ref);
+    std.panic.assert(cache.put(a, 10u64).is_none());
+    std.panic.assert(cache.put(b, 20u64).is_none());
+    std.panic.assert(cache.get(a.ref).contains(10u64));
+    std.panic.assert(cache.put(c, 30u64).is_none());
+    std.panic.assert(cache.main_len() == 1usize);
+    std.panic.assert(cache.small_len() == 2usize);
+    std.panic.assert(cache.contains(b.ref));
+    std.panic.assert(cache.get(b.ref).contains(20u64));
+    std.panic.assert(cache.put(4u64, 40u64).is_none());
+    std.panic.assert(cache.main_len() == 2usize);
+    std.panic.assert(cache.get(a.ref).contains(10u64));
+    std.panic.assert(cache.get(c.ref).contains(30u64));
+    std.panic.assert(cache.put(5u64, 50u64).is_none());
+    std.panic.assert(cache.len() == 4usize);
+    std.panic.assert(not cache.contains(b.ref));
+    std.panic.assert(cache.contains(a.ref) and cache.contains(c.ref));
 }
 
 test cache_single_slot_turnover {
     var cache = S3FifoCache<u64, u64>.new(1usize).unwrap();
     for key in 0u64..16u64 {
-        assumes cache.put(key, key).is_none();
-        assumes cache.get(key.ref).contains(key);
-        assumes cache.main_len() == 1usize;
-        assumes cache.small_len() == 0usize;
-        assumes cache.ghost_len() == 0usize;
+        std.panic.assert(cache.put(key, key).is_none());
+        std.panic.assert(cache.get(key.ref).contains(key));
+        std.panic.assert(cache.main_len() == 1usize);
+        std.panic.assert(cache.small_len() == 0usize);
+        std.panic.assert(cache.ghost_len() == 0usize);
     }
 }
 
 test cache_fallible_effect_reports_owned_value {
     var lru = LruCache<u64, String>.new(1usize).unwrap();
-    assumes lru.try_put(1u64, String.from_str("first")).unwrap().is_none();
+    std.panic.assert(lru.try_put(1u64, String.from_str("first")).unwrap().is_none());
     var deliveries = 0usize;
     let calls = deliveries.ref;
     let added = (lru.try_put_with_evict(2u64, String.from_str("second")))# {
         on_evict<u64, String>(key, value, reason) => {
             assumes key == 1u64;
-            assumes value.equals_str("first");
+            std.panic.assert(value.equals_str("first"));
             assumes reason matches EvictionReason.lru_capacity;
             calls.* += 1usize;
         },
     }
-    assumes added.unwrap().is_none();
+    std.panic.assert(added.unwrap().is_none());
     assumes deliveries == 1usize;
 }
 
@@ -143,7 +145,7 @@ test cache_s3_effect_reports_each_committed_eviction {
     var calls = 0usize;
     let count = calls.ref;
 
-    assumes cache.put(1u64, 10u64).is_none();
+    std.panic.assert(cache.put(1u64, 10u64).is_none());
     let second = (cache.try_put_with_evict(2u64, 20u64))# {
         on_evict<u64, u64>(key, value, reason) => {
             assumes key == 1u64 and value == 10u64;
@@ -151,7 +153,7 @@ test cache_s3_effect_reports_each_committed_eviction {
             count.* += 1usize;
         },
     }
-    assumes second.unwrap().is_none();
+    std.panic.assert(second.unwrap().is_none());
     assumes calls == 1usize;
 
     let readmitted = (cache.try_put_with_evict(1u64, 11u64))# {
@@ -159,13 +161,13 @@ test cache_s3_effect_reports_each_committed_eviction {
             count.* += 1usize;
         },
     }
-    assumes readmitted.unwrap().is_none();
+    std.panic.assert(readmitted.unwrap().is_none());
     let updated = (cache.try_put_with_evict(2u64, 22u64))# {
         on_evict<u64, u64>(_key, _value, _reason) => {
             count.* += 1usize;
         },
     }
-    assumes updated.unwrap().contains(20u64);
+    std.panic.assert(updated.unwrap().contains(20u64));
     assumes calls == 1usize;
 
     -- The updated small admission gets promoted and displaces main's oldest key.
@@ -176,9 +178,9 @@ test cache_s3_effect_reports_each_committed_eviction {
             count.* += 1usize;
         },
     }
-    assumes third.unwrap().is_none();
+    std.panic.assert(third.unwrap().is_none());
     assumes calls == 2usize;
-    assumes cache.len() == 2usize;
+    std.panic.assert(cache.len() == 2usize);
 }
 
 test cache_failed_admission_never_emits {
@@ -186,8 +188,10 @@ test cache_failed_admission_never_emits {
     var backing = Array<u64, 1>.from_repeat(0u64);
 
     -- The backing store remains live through both failed admissions.
-    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
-    var fixed = FixedBufferAllocator.from_raw_block(block);
+    var fixed = (unsafe {
+        let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
+        FixedBufferAllocator.from_raw_block(block)
+    });
     var calls = 0usize;
     let count = calls.ref;
     do {
@@ -198,18 +202,18 @@ test cache_failed_admission_never_emits {
                 count.* += 1usize;
             },
         }
-        assumes first.contains_err(AllocErr.OutOfMemory);
+        std.panic.assert(first.contains_err(AllocErr.OutOfMemory));
         let second = (s3.try_put_with_evict(2u64, 20u64))# {
             on_evict<u64, u64>(_key, _value, _reason) => {
                 count.* += 1usize;
             },
         }
-        assumes second.contains_err(AllocErr.OutOfMemory);
-        assumes lru.is_empty() and s3.is_empty();
-        assumes s3.ghost_len() == 0usize;
+        std.panic.assert(second.contains_err(AllocErr.OutOfMemory));
+        std.panic.assert(lru.is_empty() and s3.is_empty());
+        std.panic.assert(s3.ghost_len() == 0usize);
         assumes calls == 0usize;
     }
-    assumes fixed.live_allocations() == 0usize;
+    std.panic.assert(fixed.live_allocations() == 0usize);
 }
 
 struct CountedValue {
@@ -241,7 +245,7 @@ test cache_owned_evictions_and_replacements_drop_once {
                 assumes previous.drops.* == 2usize;
             },
         }
-        assumes admission.unwrap().is_none();
+        std.panic.assert(admission.unwrap().is_none());
         assumes drops == 3usize;
     }
     assumes drops == 4usize;

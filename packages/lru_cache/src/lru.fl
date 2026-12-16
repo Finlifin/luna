@@ -56,15 +56,27 @@ where
         self.recency.push_front(self.nodes.as_slice(), id);
     }
 
-    pub fn get_with(*self, key: *K, f: %c fn(*V) -> R) -> ?R where R, c: Type.vars.Closure {
+    pub fn get_with(*self, key: *K, f: %c fn(*V) -> R) -> ?R
+    where
+        R, c: Type.vars.Closure,
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), key, f'cell) and builtin.read(.external) and builtin.write(.external)
+            and kill(self.nodes.buffer()) and kill(.external) and system(),
+    {
         let id? = self.index.get_ref(key) else { return null; }
         self.touch(id);
-        self.nodes[id.index].with_payload(|p| f(p.value))
+        let p? = self.nodes[id.index].payload else { return null; }
+        f(p.value)
     }
 
-    pub fn peek_with(*self, key: *K, f: %c fn(*V) -> R) -> ?R where R, c: Type.vars.Closure {
+    pub fn peek_with(*self, key: *K, f: %c fn(*V) -> R) -> ?R
+    where
+        R, c: Type.vars.Closure,
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), key, f'cell) and builtin.read(.external) and builtin.write(.external)
+            and kill(self.nodes.buffer()) and kill(.external) and system(),
+    {
         let id? = self.index.get_ref(key) else { return null; }
-        self.nodes[id.index].with_payload(|p| f(p.value))
+        let p? = self.nodes[id.index].payload else { return null; }
+        f(p.value)
     }
 
     fn put_internal_raw(*self, key: K, value: V) -> !AllocErr Tuple<?V, ?Eviction<K, V>> {
@@ -98,12 +110,22 @@ where
         (null, evicted)
     }
 
-    pub fn try_put(*self, key: K, value: V) -> !AllocErr ?V {
+    pub fn try_put(*self, key: K, value: V) -> !AllocErr ?V
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell) and builtin.read(.heap) and builtin.write(.heap)
+            and connect(key'cell, self) and connect(value'cell, self)
+            and kill(self.nodes.buffer()) and kill(self.index.buffer()) and kill(.heap) and system(),
+    {
         let (old, _evicted) = self.put_internal_raw(key, value)!;
         old
     }
 
-    pub fn try_put_with_evict(*self, key: K, value: V) -> #on_evict<K, V> !AllocErr ?V {
+    pub fn try_put_with_evict(*self, key: K, value: V) -> #on_evict<K, V> !AllocErr ?V
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell) and builtin.read(.heap) and builtin.write(.heap)
+            and connect(key'cell, self) and connect(value'cell, self)
+            and kill(self.nodes.buffer()) and kill(self.index.buffer()) and kill(.heap) and system(),
+    {
         let (old, evicted) = self.put_internal_raw(key, value)!;
         if evicted is ev? do {
             ev.emit()#;
@@ -111,15 +133,29 @@ where
         old
     }
 
-    pub fn put_with_evict(*self, key: K, value: V) -> #on_evict<K, V> !DecideAllocErr(alloc) ?V {
+    pub fn put_with_evict(*self, key: K, value: V) -> #on_evict<K, V> !DecideAllocErr(alloc) ?V
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell) and builtin.read(.heap) and builtin.write(.heap)
+            and connect(key'cell, self) and connect(value'cell, self)
+            and kill(self.nodes.buffer()) and kill(self.index.buffer()) and kill(.heap) and system(),
+    {
         deliver_alloc<alloc>(self.try_put_with_evict(key, value)#)
     }
 
-    pub fn put(*self, key: K, value: V) -> !DecideAllocErr(alloc) ?V {
+    pub fn put(*self, key: K, value: V) -> !DecideAllocErr(alloc) ?V
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell) and builtin.read(.heap) and builtin.write(.heap)
+            and connect(key'cell, self) and connect(value'cell, self)
+            and kill(self.nodes.buffer()) and kill(self.index.buffer()) and kill(.heap) and system(),
+    {
         deliver_alloc<alloc>(self.try_put(key, value))
     }
 
-    pub fn remove(*self, key: *K) -> ?V {
+    pub fn remove(*self, key: *K) -> ?V
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), key) and builtin.read(.heap) and builtin.write(.heap)
+            and kill(self.nodes.buffer()) and kill(self.index.buffer()) and kill(.heap) and system(),
+    {
         let id? = self.index.remove_ref(key) else { return null; }
         self.recency.detach(self.nodes.as_slice(), id);
         let slot = self.nodes[id.index];
@@ -129,7 +165,11 @@ where
         old.value
     }
 
-    pub fn clear(*self) {
+    pub fn clear(*self)
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
+            and kill(self.nodes.buffer()) and kill(self.index.buffer()) and kill(.heap) and system(),
+    {
         self.nodes.clear();
         self.index.clear();
         self.recency.* = Queue.empty();
@@ -140,14 +180,19 @@ where
     where
         requires V :- Copy,
     {
-        self.get_with(key, |vp| vp.*)
+        let id = self.index.get_ref(key)?;
+        self.touch(id);
+        let p? = self.nodes[id.index].payload else { return null; }
+        p.value.*
     }
 
     pub fn peek(*self, key: *K) -> ?V
     where
         requires V :- Copy,
     {
-        self.peek_with(key, |vp| vp.*)
+        let id = self.index.get_ref(key)?;
+        let p? = self.nodes[id.index].payload else { return null; }
+        p.value.*
     }
 }
 
@@ -161,7 +206,8 @@ where
 {
     fn peek_entry_at(*self, slot: ?NodeId) -> ?Tuple<K, V> {
         let id? = slot else { return null; }
-        self.nodes[id.index].with_payload(|p| (p.key.*, p.value.*))
+        let p? = self.nodes[id.index].payload else { return null; }
+        (p.key.*, p.value.*)
     }
 
     pub fn peek_mru(*self) -> ?Tuple<K, V> = self.peek_entry_at(self.recency.head.*);
