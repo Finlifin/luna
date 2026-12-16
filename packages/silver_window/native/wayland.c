@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "cursor-shape-v1.h"
 #include "fractional-scale-v1.h"
 #include "presentation-time.h"
 #include "text-input-unstable-v3.h"
@@ -57,6 +58,12 @@ typedef struct Window {
   struct wl_shm *shm;
   struct wl_surface *surface, *cursor;
   struct wl_cursor_theme *theme;
+  struct wp_cursor_shape_manager_v1 *shapes;
+  struct wp_cursor_shape_device_v1 *shape;
+  struct wp_viewport *cursor_view;
+  uint32_t enter_serial;
+  int theme_size;
+  bool pointer_inside;
   struct wl_callback *frame;
   struct xdg_wm_base *shell;
   struct xdg_surface *xdg;
@@ -173,11 +180,13 @@ static void decoration(void *d, struct zxdg_toplevel_decoration_v1 *t,
                        uint32_t mode) {}
 static const struct zxdg_toplevel_decoration_v1_listener deco_listener = {
     decoration};
+static void apply_cursor(Window *w);
 static void preferred(void *d, struct wp_fractional_scale_v1 *f,
                       uint32_t scale) {
   Window *w = d;
   if (scale >= 30 && scale <= 960) {
     w->scale = scale;
+    apply_cursor(w);
     resize(w);
   }
 }
@@ -187,6 +196,7 @@ static void integer_scale(void *d, struct wl_surface *s, int32_t scale) {
   Window *w = d;
   if (!w->fractional && scale >= 1 && scale <= 8) {
     w->scale = scale * 120;
+    apply_cursor(w);
     resize(w);
   }
 }
@@ -536,27 +546,92 @@ static void motion(void *d, struct wl_pointer *p, uint32_t time, wl_fixed_t x,
   w->y = wl_fixed_to_int(y);
   mouse(w, 6, (int32_t)time);
 }
+static int cursor_size(const char *value) {
+  if (!value || !*value)
+    return 24;
+  char *end;
+  long size = strtol(value, &end, 10);
+  return !*end && size > 0 && size <= 512 ? (int)size : 24;
+}
+
+static struct wl_cursor_image *cursor_image(Window *w, const char *name,
+                                            int size) {
+  if (!w->theme || w->theme_size != size) {
+    struct wl_cursor_theme *next = wl_cursor_theme_load(name, size, w->shm);
+    if (!next)
+      return NULL;
+    if (w->theme)
+      wl_cursor_theme_destroy(w->theme);
+    w->theme = next;
+    w->theme_size = size;
+  }
+  struct wl_cursor *c = wl_cursor_theme_get_cursor(w->theme, "default");
+  if (!c)
+    c = wl_cursor_theme_get_cursor(w->theme, "left_ptr");
+  return c && c->image_count ? c->images[0] : NULL;
+}
+
+static void apply_cursor(Window *w) {
+  if (!w->pointer || !w->pointer_inside)
+    return;
+  const char *theme = getenv("XCURSOR_THEME");
+  const char *size = getenv("XCURSOR_SIZE");
+  // A compositor-managed cursor tracks desktop preference changes.
+  if (w->shape && (!theme || !*theme) && (!size || !*size)) {
+    wp_cursor_shape_device_v1_set_shape(w->shape, w->enter_serial,
+                                        WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
+    return;
+  }
+  int logical = cursor_size(size);
+  int physical = pixels(logical, w->scale);
+  struct wl_cursor_image *i = cursor_image(
+      w, theme && *theme ? theme : NULL, physical > 0 ? physical : 1);
+  struct wl_buffer *b = i ? wl_cursor_image_get_buffer(i) : NULL;
+  if (!b || !i->width || !i->height) {
+    if (w->shape)
+      wp_cursor_shape_device_v1_set_shape(w->shape, w->enter_serial,
+                                          WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
+    return;
+  }
+  // Cursor hotspots use surface coordinates. Scale the selected theme
+  // image and hotspot together, including non-integer output scales.
+  int width = i->width, height = i->height;
+  if (w->cursor_view) {
+    // Theme files provide discrete sizes. Keep the logical cursor size
+    // stable when the closest available bitmap changes between outputs.
+    uint32_t extent = i->width > i->height ? i->width : i->height;
+    width = (i->width * logical + extent / 2) / extent;
+    height = (i->height * logical + extent / 2) / extent;
+    if (!width) width = 1;
+    if (!height) height = 1;
+    wp_viewport_set_destination(w->cursor_view, width, height);
+  } else {
+    int scale = w->scale / 120;
+    if (scale < 1 || i->width % scale || i->height % scale)
+      scale = 1;
+    wl_surface_set_buffer_scale(w->cursor, scale);
+    width /= scale;
+    height /= scale;
+  }
+  int hx = (i->hotspot_x * width + i->width / 2) / i->width;
+  int hy = (i->hotspot_y * height + i->height / 2) / i->height;
+  wl_pointer_set_cursor(w->pointer, w->enter_serial, w->cursor, hx, hy);
+  wl_surface_attach(w->cursor, b, 0, 0);
+  wl_surface_damage_buffer(w->cursor, 0, 0, i->width, i->height);
+  wl_surface_commit(w->cursor);
+}
+
 static void enter(void *d, struct wl_pointer *p, uint32_t serial,
                   struct wl_surface *s, wl_fixed_t x, wl_fixed_t y) {
   Window *w = d;
   motion(d, p, 0, x, y);
-  if (!w->theme)
-    w->theme = wl_cursor_theme_load(NULL, 24, w->shm);
-  struct wl_cursor *c =
-      w->theme ? wl_cursor_theme_get_cursor(w->theme, "left_ptr") : NULL;
-  if (c && c->image_count) {
-    struct wl_cursor_image *i = c->images[0];
-    struct wl_buffer *b = wl_cursor_image_get_buffer(i);
-    if (!b)
-      return;
-    wl_pointer_set_cursor(p, serial, w->cursor, i->hotspot_x, i->hotspot_y);
-    wl_surface_attach(w->cursor, b, 0, 0);
-    wl_surface_damage(w->cursor, 0, 0, i->width, i->height);
-    wl_surface_commit(w->cursor);
-  }
+  w->pointer_inside = true;
+  w->enter_serial = serial;
+  apply_cursor(w);
 }
 static void leave(void *d, struct wl_pointer *p, uint32_t serial,
                   struct wl_surface *s) {
+  ((Window *)d)->pointer_inside = false;
   emit(d, 6, -1, -1, 0, NULL);
 }
 static int key_modifiers(struct xkb_state *s) {
@@ -705,9 +780,16 @@ static void capabilities(void *d, struct wl_seat *s, uint32_t caps) {
   if (caps & WL_SEAT_CAPABILITY_POINTER) {
     if (!w->pointer) {
       w->pointer = wl_seat_get_pointer(s);
+      if (w->shapes)
+        w->shape = wp_cursor_shape_manager_v1_get_pointer(w->shapes, w->pointer);
       wl_pointer_add_listener(w->pointer, &pointer_listener, w);
     }
   } else if (w->pointer) {
+    w->pointer_inside = false;
+    if (w->shape) {
+      wp_cursor_shape_device_v1_destroy(w->shape);
+      w->shape = NULL;
+    }
     wl_pointer_release(w->pointer);
     w->pointer = NULL;
   }
@@ -900,6 +982,7 @@ static void global(void *d, struct wl_registry *r, uint32_t name,
     wl_shm_add_listener(w->shm, &shm_listener, w);
     return;
   }
+  BIND(shapes, wp_cursor_shape_manager_v1, 1, 1)
   BIND(seat, wl_seat, 4, 4)
   BIND(shell, xdg_wm_base, 1, 1)
   BIND(decorations, zxdg_decoration_manager_v1, 1, 1)
@@ -951,12 +1034,15 @@ void sw_close(Window *w) {
   DROP(manager, wl_data_device_manager);
   DROP(touch, wl_touch);
   DROP(keyboard, wl_keyboard);
+  DROP(shape, wp_cursor_shape_device_v1);
+  DROP(shapes, wp_cursor_shape_manager_v1);
   DROP(pointer, wl_pointer);
   DROP(seat, wl_seat);
   DROP(deco, zxdg_toplevel_decoration_v1);
   DROP(decorations, zxdg_decoration_manager_v1);
   DROP(fractional, wp_fractional_scale_v1);
   DROP(scales, wp_fractional_scale_manager_v1);
+  DROP(cursor_view, wp_viewport);
   DROP(viewport, wp_viewport);
   DROP(viewporter, wp_viewporter);
   DROP(top, xdg_toplevel);
@@ -1001,6 +1087,8 @@ Window *sw_open(const char *title, int width, int height) {
   xdg_wm_base_add_listener(w->shell, &shell_listener, w);
   w->surface = wl_compositor_create_surface(w->compositor);
   w->cursor = wl_compositor_create_surface(w->compositor);
+  if (w->viewporter)
+    w->cursor_view = wp_viewporter_get_viewport(w->viewporter, w->cursor);
   wl_surface_add_listener(w->surface, &surface_listener, w);
   w->xdg = xdg_wm_base_get_xdg_surface(w->shell, w->surface);
   xdg_surface_add_listener(w->xdg, &configure_listener, w);

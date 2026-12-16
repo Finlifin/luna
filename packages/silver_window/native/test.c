@@ -4,6 +4,22 @@
 int main(void) {
   Window *w = sw_open("Silver native test", 484, 728);
   assert(w);
+  assert(cursor_size(NULL) == 24 && cursor_size("") == 24);
+  assert(cursor_size("48") == 48 && cursor_size("0") == 24);
+  assert(cursor_size("42px") == 24 && cursor_size("-1") == 24);
+  assert(cursor_size("999999999999999999999") == 24);
+  int size = cursor_size(getenv("XCURSOR_SIZE"));
+  struct wl_cursor_image *arrow =
+      cursor_image(w, getenv("XCURSOR_THEME"), size);
+  assert(arrow && wl_cursor_image_get_buffer(arrow));
+  assert(arrow->hotspot_x < arrow->width && arrow->hotspot_y < arrow->height);
+  assert(cursor_image(w, getenv("XCURSOR_THEME"), size) == arrow);
+  int scaled = pixels(size, 168);
+  arrow = cursor_image(w, getenv("XCURSOR_THEME"), scaled);
+  assert(arrow && wl_cursor_image_get_buffer(arrow) && w->theme_size == scaled);
+  printf("cursor %s: request %d, image %ux%u, hotspot %u,%u\n",
+         getenv("XCURSOR_THEME") ? getenv("XCURSOR_THEME") : "default",
+         scaled, arrow->width, arrow->height, arrow->hotspot_x, arrow->hotspot_y);
   for (int i = 0; i < 4; i++) {
     Event e;
     while (sw_poll(w, &e))

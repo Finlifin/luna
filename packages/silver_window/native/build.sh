@@ -11,6 +11,7 @@ glslc --target-env=vulkan1.3 --target-spv=spv1.5 -O -mfmt=c -DSILVER_VIDEO ../..
 protocols=$(pkg-config --variable=pkgdatadir wayland-protocols)
 set --
 for path in stable/presentation-time/presentation-time stable/xdg-shell/xdg-shell stable/viewporter/viewporter \
+            staging/cursor-shape/cursor-shape-v1 unstable/tablet/tablet-unstable-v2 \
             staging/fractional-scale/fractional-scale-v1 \
             unstable/xdg-decoration/xdg-decoration-unstable-v1 \
             unstable/text-input/text-input-unstable-v3; do

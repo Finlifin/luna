@@ -11,6 +11,10 @@
 
 当前原生窗口支持 Linux Wayland，呈现路径包括原生 Vulkan、可选 WebGPU 和共享内存。触控映射第一个触点，输入法提供 text-input-v3 事件。剪贴板复制限 4096 字节，接收最多 65535 字节。尚未支持拖放、完整的输入法上下文同步或客户端标题栏。验证入口见 tmp/demos/calculator。
 
+### 光标主题
+
+未指定光标环境变量时，支持 cursor-shape-v1 的合成器负责显示系统默认指针。指定 `XCURSOR_THEME` 或 `XCURSOR_SIZE` 时，窗口使用 Wayland 光标库加载主题，尺寸按逻辑像素解释，默认 24。跨屏时重新选择位图，并随缩放同步调整光标热点。合成器不支持 cursor-shape-v1 时也使用本地主题。构建脚本从现有的 wayland-protocols 生成 cursor-shape-v1 和它引用的 tablet-v2 协议代码。
+
 ### WebGPU
 
 使用 `SILVER_WEBGPU=1 packages/silver_window/native/build.sh` 构建原生模块。需要 Vulkan 开发文件和 glslc。将生成的 libsilver_window.so、libsilver_webgpu.so 和 libwgpu_native-release.so 放在应用程序旁。Vulkan 和共享内存路径可单独部署 libsilver_window.so。更改窗口 ABI 后重新构建并同步运行库。
