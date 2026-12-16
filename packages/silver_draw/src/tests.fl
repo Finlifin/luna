@@ -343,3 +343,26 @@ test motion_stagger_interrupt_and_reuse {
     let fresh? = arena.presentation(next) else { builtin.control.runtime_abort(); }
     check(fresh.offset_x == -12.0f32 and fresh.velocity == 0.0f32 and not worker.running());
 }
+
+test dma_surface_retains_clip_and_draw_order {
+    var stream = PrimitiveStream.new();
+    var atlas = GlyphAtlas.new(64u32, 64u32, 16u32, 16u32)! { _ => builtin.control.runtime_abort(), }
+    let r = Rect.new(0.0f32, 0.0f32, 64.0f32, 32.0f32);
+    stream.emit_push_clip(Rect.new(2.0f32, 3.0f32, 30.0f32, 20.0f32));
+    for i in 0usize..3usize {
+        var flags = LayerFlags.standard();
+        flags.dma_surface = i == 1usize;
+        stream.emit_quad(QuadPrimitive {
+            bounds: r, radii: CornerRadii.uniform(4.0f32), fill: FillStyle.solid(LinearColor.transparent()),
+            border_width: 0.0f32, border_color: LinearColor.transparent(), flags: flags, spring_slot: null,
+        });
+    }
+    stream.emit_pop_clip();
+    var arena = FrameArena.new();
+    arena.capture(stream.ref, atlas.ref, 64u32, 32u32, 1.0f32);
+    check(arena.batch.instance_at(0usize).kind() == sdf_pipeline.SDF_KIND_QUAD);
+    let image = arena.batch.instance_at(1usize);
+    check(image.kind() == sdf_pipeline.SDF_KIND_DMA);
+    check(image.clip_rect[0usize].* == 2.0f32 and image.clip_rect[3usize].* == 23.0f32);
+    check(arena.batch.instance_at(2usize).kind() == sdf_pipeline.SDF_KIND_QUAD);
+}

@@ -1,8 +1,18 @@
 // Silver's Vulkan 1.3 Wayland device. Frames contain only Flurry-owned
 // immutable spans. Each submission copies them before returning to the UI.
 #define VK_USE_PLATFORM_WAYLAND_KHR
+#include "dmabuf.h"
 #include <stdio.h>
 #include <vulkan/vulkan.h>
+static const uint32_t video_code[] =
+#include "silver.video.inc"
+    ;
+typedef struct {
+  SilverDmaFrame frame;
+  VkImage image[2];
+  VkImageView view[2];
+  VkDeviceMemory memory[2];
+} DmaImage;
 static const uint32_t vertex_code[] =
 #include "silver.vert.inc"
     ;
@@ -30,6 +40,7 @@ typedef struct {
   VkSemaphore available;
   VkDescriptorSet set;
   Upload data[4];
+  DmaImage dma;
   uint64_t commit;
   uint32_t generation, entries;
 } Flight;
@@ -53,7 +64,11 @@ typedef struct {
   VkDescriptorSetLayout bindings;
   VkDescriptorPool descriptors;
   VkPipelineLayout layout;
-  VkPipeline pipeline;
+  VkPipeline pipeline, video;
+  VkSampler sampler;
+  SilverDmaSource *source;
+  PFN_vkGetMemoryFdPropertiesKHR fd_props;
+  uint64_t imported;
   VkShaderModule shaders[2];
   Target *targets;
   uint32_t n, image, slot;
@@ -78,6 +93,8 @@ typedef struct {
       return false;                                                            \
     }                                                                          \
   } while (0)
+
+#include "dma_import.h"
 
 static void release_upload(Gpu *g, Upload *b) {
   if (b->map)
@@ -105,6 +122,7 @@ static void gpu_drop(Gpu *g) {
     drop_swap(g);
     for (int i = 0; i < 2; i++) {
       Flight *f = &g->flights[i];
+      dma_clear(g, &f->dma);
       for (int j = 0; j < 4; j++)
         release_upload(g, &f->data[j]);
       vkDestroySemaphore(g->device, f->available, NULL);
@@ -113,6 +131,8 @@ static void gpu_drop(Gpu *g) {
     }
     vkDestroyCommandPool(g->device, g->pool, NULL);
     vkDestroyPipeline(g->device, g->pipeline, NULL);
+    vkDestroyPipeline(g->device, g->video, NULL);
+    vkDestroySampler(g->device, g->sampler, NULL);
     vkDestroyPipelineLayout(g->device, g->layout, NULL);
     vkDestroyDescriptorPool(g->device, g->descriptors, NULL);
     vkDestroyDescriptorSetLayout(g->device, g->bindings, NULL);
@@ -211,13 +231,30 @@ static bool gpu_init(Gpu *g, struct wl_display *display,
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
       .dynamicRendering = 1,
       .synchronization2 = 1};
-  const char *swap = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+  const char *extensions[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME,
+                              VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
+                              VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+                              VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
+                              VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME};
+  uint32_t count = 0;
+  CHECK(vkEnumerateDeviceExtensionProperties(g->physical, NULL, &count, NULL));
+  VkExtensionProperties available[count ? count : 1];
+  CHECK(vkEnumerateDeviceExtensionProperties(g->physical, NULL, &count,
+                                             available));
+  bool dma = true;
+  for (unsigned i = 1; i < 5; i++) {
+    bool found = false;
+    for (unsigned j = 0; j < count; j++)
+      if (!strcmp(available[j].extensionName, extensions[i]))
+        found = true;
+    dma &= found;
+  }
   VkDeviceCreateInfo device = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
                                .pNext = &v13,
                                .queueCreateInfoCount = 1,
                                .pQueueCreateInfos = &queue,
-                               .enabledExtensionCount = 1,
-                               .ppEnabledExtensionNames = &swap};
+                               .enabledExtensionCount = dma ? 5 : 1,
+                               .ppEnabledExtensionNames = extensions};
   CHECK(vkCreateDevice(g->physical, &device, NULL, &g->device));
   vkGetDeviceQueue(g->device, g->family, 0, &g->queue);
   VkCommandPoolCreateInfo pool = {
@@ -225,26 +262,35 @@ static bool gpu_init(Gpu *g, struct wl_display *display,
       .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
       .queueFamilyIndex = g->family};
   CHECK(vkCreateCommandPool(g->device, &pool, NULL, &g->pool));
-  VkDescriptorSetLayoutBinding binds[4];
+  if (dma)
+    g->fd_props = (PFN_vkGetMemoryFdPropertiesKHR)vkGetDeviceProcAddr(
+        g->device, "vkGetMemoryFdPropertiesKHR");
+  VkDescriptorSetLayoutBinding binds[6];
   for (int i = 0; i < 4; i++)
     binds[i] = (VkDescriptorSetLayoutBinding){
         i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
         VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
+  for (int i = 4; i < 6; i++)
+    binds[i] = (VkDescriptorSetLayoutBinding){
+        i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+        VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
   VkDescriptorSetLayoutCreateInfo descriptor = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-      .bindingCount = 4,
+      .bindingCount = dma ? 6 : 4,
       .pBindings = binds};
   CHECK(
       vkCreateDescriptorSetLayout(g->device, &descriptor, NULL, &g->bindings));
-  VkDescriptorPoolSize capacity = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8};
+  VkDescriptorPoolSize capacity[] = {
+      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8},
+      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4}};
   VkDescriptorPoolCreateInfo dp = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
       .maxSets = 2,
-      .poolSizeCount = 1,
-      .pPoolSizes = &capacity};
+      .poolSizeCount = dma ? 2 : 1,
+      .pPoolSizes = capacity};
   CHECK(vkCreateDescriptorPool(g->device, &dp, NULL, &g->descriptors));
   VkPushConstantRange range = {
-      VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16};
+      VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32};
   VkPipelineLayoutCreateInfo layout = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
       .setLayoutCount = 1,
@@ -334,6 +380,24 @@ static bool gpu_init(Gpu *g, struct wl_display *display,
       .layout = g->layout};
   CHECK(vkCreateGraphicsPipelines(g->device, VK_NULL_HANDLE, 1, &pipeline, NULL,
                                   &g->pipeline));
+  if (dma) {
+    VkSamplerCreateInfo sampler = {
+        .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = VK_FILTER_LINEAR,
+        .minFilter = VK_FILTER_LINEAR,
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
+    CHECK(vkCreateSampler(g->device, &sampler, NULL, &g->sampler));
+    VkShaderModuleCreateInfo module = {
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = sizeof video_code,
+        .pCode = video_code};
+    CHECK(vkCreateShaderModule(g->device, &module, NULL, &stages[1].module));
+    VkResult result = vkCreateGraphicsPipelines(g->device, VK_NULL_HANDLE, 1,
+                                                &pipeline, NULL, &g->video);
+    vkDestroyShaderModule(g->device, stages[1].module, NULL);
+    CHECK(result);
+  }
   return true;
 }
 
@@ -487,15 +551,19 @@ int sw_gpu_draw(Gpu *g, const GpuFrame *frame) {
     f->generation = frame->generation;
     f->entries = frame->entries;
   }
+  if (g->source && !dma_update(g, f))
+    return 0;
+  bool video = f->dma.frame.serial != 0;
   // Pre-render only into an immediately available image. When occluded,
   // stay in the interruptible callback wait instead of blocking in WSI.
-  VkResult r = vkAcquireNextImageKHR(g->device, g->swap, g->tick ? 0 : 2000000000ull,
-                                     f->available, VK_NULL_HANDLE, &g->image);
+  VkResult r =
+      vkAcquireNextImageKHR(g->device, g->swap, g->tick ? 0 : 2000000000ull,
+                            f->available, VK_NULL_HANDLE, &g->image);
   if (g->tick && (r == VK_NOT_READY || r == VK_TIMEOUT)) {
     if (!sw_gpu_wait(g))
       return 0;
-    r = vkAcquireNextImageKHR(g->device, g->swap, 2000000000ull,
-                              f->available, VK_NULL_HANDLE, &g->image);
+    r = vkAcquireNextImageKHR(g->device, g->swap, 2000000000ull, f->available,
+                              VK_NULL_HANDLE, &g->image);
   }
   if (r == VK_ERROR_OUT_OF_DATE_KHR) {
     if (!create_swap(g, frame->width, frame->height))
@@ -512,6 +580,8 @@ int sw_gpu_draw(Gpu *g, const GpuFrame *frame) {
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
   CHECK(vkBeginCommandBuffer(cmd, &begin));
+  if (video)
+    dma_barrier(g, f, true);
   barrier(cmd, t->image, false);
   VkRenderingAttachmentInfo att = {
       .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
@@ -540,9 +610,36 @@ int sw_gpu_draw(Gpu *g, const GpuFrame *frame) {
   vkCmdPushConstants(cmd, g->layout,
                      VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                      0, sizeof push, &push);
-  if (frame->count)
-    vkCmdDraw(cmd, 6, frame->count, 0, 0);
+  uint32_t first = 0;
+  if (video) {
+    SilverDmaFrame *v = &f->dma.frame;
+    float params[4] = {(float)v->visible_w / v->width,
+                       (float)v->visible_h / v->height, v->aspect,
+                       (float)((v->bt709 ? 1 : 0) | (v->full_range ? 2 : 0) |
+                               (v->bits == 10 ? 4 : 0))};
+    vkCmdPushConstants(cmd, g->layout,
+                       VK_SHADER_STAGE_VERTEX_BIT |
+                           VK_SHADER_STAGE_FRAGMENT_BIT,
+                       16, sizeof params, params);
+    for (uint32_t i = 0; i < frame->count; i++) {
+      uint32_t kind;
+      memcpy(&kind, (const char *)frame->instances + 144ull * i + 128,
+             sizeof kind);
+      if (kind != 5)
+        continue;
+      if (i > first)
+        vkCmdDraw(cmd, 6, i - first, 0, first);
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g->video);
+      vkCmdDraw(cmd, 6, 1, 0, i);
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g->pipeline);
+      first = i + 1;
+    }
+  }
+  if (first < frame->count)
+    vkCmdDraw(cmd, 6, frame->count - first, 0, first);
   vkCmdEndRendering(cmd);
+  if (video)
+    dma_barrier(g, f, false);
   barrier(cmd, t->image, true);
   CHECK(vkEndCommandBuffer(cmd));
   VkSemaphoreSubmitInfo wait = {

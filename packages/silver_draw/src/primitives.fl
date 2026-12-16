@@ -14,6 +14,7 @@ use wgpu_kit.LinearColor;
 
 ^attrs.packed.bit
 pub struct LayerFlags {
+    pub dma_surface: bool,
     pub use_squircle: bool,
     pub has_border: bool,
     has_shadow: bool,
@@ -26,7 +27,7 @@ derive Clone, Copy, Eq for LayerFlags;
 
 impl LayerFlags {
     pub pure fn standard() -> Self {
-        LayerFlags { use_squircle: false, has_border: false, has_shadow: false, compositor_track1: false, occluded: false, hdr_bloom: false }
+        LayerFlags { dma_surface: false, use_squircle: false, has_border: false, has_shadow: false, compositor_track1: false, occluded: false, hdr_bloom: false }
     }
 }
 

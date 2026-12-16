@@ -1790,3 +1790,25 @@ test fixed_handle_tuple {
     let _ = app.render_tree(vbox {}, null)! { _ => builtin.control.runtime_abort(), }
     check(slots.elem_ptr(0usize).current(app.ref) matches null);
 }
+
+test external_surface_invalidates_only_paint {
+    let cfg = window_config { title: "Surface", width: 160u32, height: 90u32 }
+    let theme = Theme.silver_dark();
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! { _ => builtin.control.runtime_abort(), }
+    var model = false;
+    var scope = mounting.BindingSet<bool, bool, bool>.new();
+    let video = scope.surface(true, dsl.framebuffer { width: 160px, height: 90px, tag: 9u32 });
+    let root = scope.mount(model.ref, vbox { video })# { theme_ctx() => theme, }
+    let initial = app.render_tree(root, null)! { _ => builtin.control.runtime_abort(), }
+    let slots = app.allocated_slots();
+    let layouts = app.layout_passes();
+    var motion = TestMotion { y: 0.0f32 }
+    scope.publish(true);
+    scope.publish(true);
+    scope.flush(model.ref, app.ref)! { _ => builtin.control.runtime_abort(), }
+    let frame = app.animate(motion.ref)! { _ => builtin.control.runtime_abort(), }
+    check(frame.frame_number == initial.frame_number + 1u64);
+    check(app.layout_passes() == layouts and app.allocated_slots() == slots);
+    let idle = app.animate(motion.ref)! { _ => builtin.control.runtime_abort(), }
+    check(idle.frame_number == frame.frame_number);
+}

@@ -15,7 +15,28 @@ vec2 transformPoint(vec4 m, vec2 p) {
 layout(std430,binding=0) readonly buffer Items { Item items[]; };
 layout(std430,binding=1) readonly buffer Mask { uint masks[]; };
 layout(std430,binding=2) readonly buffer Color { uint colors[]; };
-layout(push_constant) uniform Push { vec2 surface; uint maskWidth; uint colorWidth; } pc;
+layout(push_constant) uniform Push { vec2 surface; uint maskWidth; uint colorWidth;
+#ifdef SILVER_VIDEO
+ vec4 video;
+#endif
+} pc;
+#ifdef SILVER_VIDEO
+layout(binding=4) uniform sampler2D luma;
+layout(binding=5) uniform sampler2D chroma;
+vec3 sampleVideo(vec2 uv){
+ vec2 end=pc.video.xy, halfTexel=0.5/vec2(textureSize(luma,0));
+ vec2 coord=clamp(uv*end,halfTexel,end-halfTexel);
+ vec3 yuv=vec3(texture(luma,coord).r,texture(chroma,clamp(coord,2*halfTexel,end-2*halfTexel)).rg);
+ uint flags=uint(pc.video.w);
+ yuv*=(flags&4u)!=0u?65535.0/256.0:255.0;
+ yuv.yz-=128.0;
+ yuv=(flags&2u)!=0u?yuv/((flags&4u)!=0u?255.75:255.0):(yuv-vec3(16,0,0))/vec3(219,224,224);
+ vec3 rgb=(flags&1u)!=0u?
+   vec3(1.5748*yuv.z,-0.187324*yuv.y-0.468124*yuv.z,1.8556*yuv.y):
+   vec3(1.402*yuv.z,-0.344136*yuv.y-0.714136*yuv.z,1.772*yuv.y);
+ return clamp(yuv.x+rgb,0,1);
+}
+#endif
 layout(location=0) flat in uint index;
 layout(location=1) in vec2 local;
 layout(location=0) out vec4 pixel;
@@ -59,6 +80,13 @@ void main(){
  if((s.meta.y>>8)!=0u)p=local;
  uint kind=s.meta.x, flags=s.meta.y&255u;
  vec4 ink=s.ink;
+#ifdef SILVER_VIDEO
+ vec2 uv=(p-s.box.xy)/s.box.zw-0.5;
+ float ratio=(s.box.z/s.box.w)/pc.video.z;
+ uv=uv*max(vec2(ratio,1.0/ratio),vec2(1))+0.5;
+ if(all(greaterThanEqual(uv,vec2(0)))&&all(lessThanEqual(uv,vec2(1))))
+   ink=vec4(linearize(sampleVideo(uv)),1);
+#endif
  if(kind==3u){
    ivec2 at=ivec2(s.meta.z>>16,s.meta.z&65535u), size=ivec2(s.meta.w>>16,s.meta.w&65535u);
    vec2 delta=p-s.box.xy-0.5;

@@ -10,3 +10,11 @@
 4. 空闲时调用 wait_event。合成器通知、键盘重复和缓冲区释放均能唤醒。平台层仅在 wl_buffer.release 后重用缓冲区。
 
 当前仅实现 Linux Wayland 共享内存呈现。触控映射第一个触点，输入法提供 text-input-v3 事件。剪贴板复制限 4096 字节，接收最多 65535 字节。尚未支持拖放、完整的输入法上下文同步或客户端标题栏。验证入口见 tmp/demos/calculator。
+
+### 外部视频帧
+
+在启动 DesktopSession 之前调用一次 `unsafe { win.attach_dma_source(source) }`。每个窗口接受一个符合 [SilverDmaSource](../silver_draw/native/dmabuf.h) ABI 的生产者。它及回调所在的动态库必须存活到窗口析构完成。新窗口库增加了 `sw_gpu_dma_source`，重新构建应用时需同步更新其可执行文件旁边的库。
+
+生产者完成写入后发布递增的非零序号。合成线程按在途槽获取只读帧。两个平面分别描述 Y、交错 UV，可共享同一 fd，需提供有效的 DRM modifier、字节偏移与行跨度。支持 NV12 和高位对齐的 P010，每个平面各自对应一个单平面 Vulkan image。可见区域从左上角开始，aspect 为包含像素长宽比的显示宽高比。导入会复制 fd，原 fd 及底层存储归生产者。每个槽在 GPU 栅栏完成后才能换帧和释放引用。关闭时等待设备空闲后释放剩余帧。生产者需允许同一帧存在多个引用。
+
+[Silver GUI](../silver_gui/MOUNTING.md) 的 `scope.surface(change, framebuffer { width: 960px, height: 540px })` 只登记绘制失效。模型在 `sample_inputs` 观察到新序号时发布 change，暂停时可返回 false 停止请求帧。布局、裁剪、圆角和动画跟随普通节点。未挂接来源时保留背景色。导入不支持时返回失败，框架不读回视频像素。

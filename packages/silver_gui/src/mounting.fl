@@ -38,6 +38,7 @@ pub trait MountableView where S :- Copy + Eq, A :- Copy, .H: Type = void {
 
     fn receive(*self, event: WidgetEvent, win: *DesktopWindow, scope: *BindingSet<Self, S, A>) -> bool;
     fn tick(*self, dt: f32) -> bool;
+    fn sample_inputs(*self, dt: f32, scope: *BindingSet<Self, S, A>) -> bool = self.tick(dt);
 }
 
 -- Handles retain only the generation of their scene binding. K identifies
@@ -85,6 +86,7 @@ pub struct CellEffect {
 }
 
 enum Projection where M {
+    surface,
     text(fn(*M) -> String, ?(fn(*M) -> LinearColor)),
     cell(fn(*M, usize) -> String, fn(*M, usize) -> CellEffect),
     view(fn(*M, usize) -> #[theme_ctx] UiNode),
@@ -155,6 +157,16 @@ where M, S :- Copy + Eq, A :- Copy,
         mounted
     }
 
+    pub fn surface(*self, input: S, node: UiNode) -> &node UiNode
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and system()
+            and modify(next_projection) and kill(self.inputs.buffer()) and kill(self.entries.buffer()) and kill(self.dirty.buffer()),
+    {
+        self.inputs.push(Subscription<S> { input: input, output: self.entries.len() });
+        assert(node.kind() == dsl.UiNodeKind.framebuffer);
+        self.attach(node, 0usize, Projection<M>.surface)
+    }
+
     pub fn bind(*self, input: S, project: fn(*M, usize) -> #[theme_ctx] UiNode, .index: usize = 0usize) -> UiNode
     where
         outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and system()
@@ -214,6 +226,7 @@ where M, S :- Copy + Eq, A :- Copy,
             let identity = node.identity();
             let index = entry.index.*;
             entry.projection match {
+                .surface => {},
                 .text(content, color) => {
                     let paint = color.*;
                     node.text.* = content.*(model);
@@ -342,6 +355,7 @@ where M, S :- Copy + Eq, A :- Copy,
                 let id = entry.id.*;
                 let target_node? = app.bindings.get(id) else { continue; }
                 entry.projection match {
+                    .surface => app.invalidate_surface(target_node),
                     .text(content, color) => {
                         let paint = color.*;
                         let text = content.*(model);
@@ -441,5 +455,11 @@ where M, S, A, H, requires M :- MountableView<S, A, .H = H>, requires S :- Copy 
         keep
     }
     fn tick(*self, dt: f32) -> bool = self.model.tick(dt);
+    fn advance(*self, dt: f32, app: *SilverApp) -> !GuiErr bool {
+        let running = self.model.sample_inputs(dt, self.scope);
+        if self.scope.pending.* or self.scope.rebuild.* { self.flush(app)!; }
+        running
+    }
+
     fn apply_dirty(*self, app: *SilverApp, mask: DirtyMask) -> !GuiErr void = self.flush(app);
 }

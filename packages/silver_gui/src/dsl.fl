@@ -113,6 +113,7 @@ where
 
 -- ── Declarative UI Tree & Zero-Macro Variadic Collectors ─────────────────────
 pub enum UiNodeKind {
+    framebuffer,
     container,
     card,
     label,
@@ -607,6 +608,14 @@ fn make_progress(ratio: f32, props: WidgetProps<.progress>) -> #[theme_ctx] UiNo
     }
     p.style = s;
     UiNode { projection: null, decoration: null, kind: UiNodeKind.progress, props: p, text: String.new(), children: Vec<UiNode>.new() }
+}
+
+-- The platform source supplies the pixels. Only layout, clipping and the
+-- placeholder background are part of the component declaration.
+pub fn framebuffer(...props: WidgetProps<.framebuffer>) -> UiNode {
+    var p = props.props;
+    if p.fill matches null { p.fill = FillStyle.solid(linear_rgb(0u32)); }
+    UiNode { projection: null, decoration: null, kind: UiNodeKind.framebuffer, props: p, text: String.new(), children: Vec<UiNode>.new() }
 }
 
 pub fn spacer() -> UiNode {

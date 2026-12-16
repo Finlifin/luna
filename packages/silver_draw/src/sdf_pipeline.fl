@@ -42,6 +42,7 @@ pub const SDF_KIND_QUAD: u32 = 0u32;
 pub const SDF_KIND_SQUIRCLE: u32 = 1u32;
 pub const SDF_KIND_SHADOW: u32 = 2u32;
 pub const SDF_KIND_GLYPH: u32 = 3u32;
+pub const SDF_KIND_DMA: u32 = 5u32;
 pub const SDF_KIND_BEZIER: u32 = 4u32;
 
 pub const SDF_FLAG_HAS_BORDER: u32 = 1u32;
@@ -370,7 +371,7 @@ impl SdfInstanceBatch {
                         if layer == 0u32 and not rects_overlap(moved, cur_clip) {
                             culled = culled + 1usize;
                         } else {
-                            let kind = if qf.use_squircle { SDF_KIND_SQUIRCLE } else { SDF_KIND_QUAD }
+                            let kind = if qf.dma_surface { SDF_KIND_DMA } else if qf.use_squircle { SDF_KIND_SQUIRCLE } else { SDF_KIND_QUAD }
                             var flags: u32 = 0u32;
                             if qf.has_border {
                                 flags = bit_or(flags, SDF_FLAG_HAS_BORDER);

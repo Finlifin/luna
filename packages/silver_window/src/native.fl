@@ -97,6 +97,7 @@ pub enum DesktopEvent {
 const Native: Type =
     DynamicLink {
         sw_gpu_open: fn(usize) -> usize,
+        sw_gpu_dma_source: fn(usize, usize) -> i32,
         sw_gpu_active: fn(usize) -> i32,
         sw_gpu_draw: fn(usize, usize) -> i32,
         sw_gpu_interrupt: fn(usize) -> void,
@@ -190,6 +191,13 @@ impl DesktopWindow {
     pub fn gpu_queue(*self) -> &self GpuQueue {
         let device = unsafe { self.lib.sw_gpu_open(self.handle.*) }
         GpuQueue { api: self.lib, device: device }
+    }
+
+    -- Register before starting the compositor. The source and its callbacks
+    -- must stay alive until the window has released both in-flight frames.
+    pub unsafe fn attach_dma_source(*self, source: usize) -> bool {
+        let device = self.lib.sw_gpu_open(self.handle.*);
+        self.lib.sw_gpu_dma_source(device, source) != 0i32
     }
 
     pub fn is_vulkan(*self) -> bool = unsafe { self.lib.sw_gpu_active(self.handle.*) } != 0i32;

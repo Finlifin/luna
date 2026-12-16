@@ -40,6 +40,7 @@ fn report(stage: str, err: GuiErr) -> i32 {
 pub trait DesktopController {
     fn input(*self, event: WidgetEvent, win: *DesktopWindow, pending: *DirtyMask) -> bool;
     fn tick(*self, dt: f32) -> bool;
+    fn advance(*self, dt: f32, app: *SilverApp) -> !GuiErr bool = self.tick(dt);
     fn apply_dirty(*self, app: *SilverApp, mask: DirtyMask) -> !GuiErr void;
 }
 
@@ -80,13 +81,19 @@ where
 
 -- Compatibility adapter for existing model-level animations. New
 -- component stacks wait directly on next_frame without ticking the root.
-fn model_motion(view: *T, state: *DriverState) -> #widget_wait CoroutineStep
+fn model_motion(view: *T, app: *SilverApp, state: *DriverState) -> #widget_wait CoroutineStep
 where T: Type, requires T :- DesktopController,
 {
     while true {
         let tick = runtime.next_frame()#;
         state.sampled.* = true;
-        if not view.tick(tick.dt_secs()) {
+        let running = view.advance(tick.dt_secs(), app)! {
+            err => {
+                state.failure.* = err;
+                return CoroutineStep.done;
+            },
+        }
+        if not running {
             let ev = pull_event()#;
             return CoroutineStep.done while ev matches .unmount;
         }
@@ -266,7 +273,7 @@ where
         var queue = FrameScheduler.new();
         let factories = self.factories;
         let root = queue.mount(StackInstance.spawn(WidgetId.from_index(0usize), || controller(view, app, win, state)#), null);
-        let motion = queue.mount(StackInstance.spawn(WidgetId.from_index(65usize), || model_motion(view, state)#), root);
+        let motion = queue.mount(StackInstance.spawn(WidgetId.from_index(65usize), || model_motion(view, app, state)#), root);
         var routes = Routes { root: root, children: queue.keyed_list(root), bits: Vec<u64>.new(), targets: HashMap<u32, u64>.new() }
         var capture: ?u32 = null;
         var hover: ?u32 = null;
@@ -381,6 +388,7 @@ where
                         let tag = app.surface_hit(pos);
                         hover = tag;
                         if capture is down? do {
+                            queue.post(routes.target(queue.ref, down), WidgetEvent.pointer_move(app.surface_point(pos)));
                             queue.post(routes.target(queue.ref, down), WidgetEvent.pointer_sample(pos, velocity));
                         }
                         queue.post(routes.target(queue.ref, tag), WidgetEvent.hover_tag(tag));
@@ -391,6 +399,7 @@ where
                             app.focus_tag(capture);
                             hover = capture;
                             queue.post(routes.target(queue.ref, capture), WidgetEvent.press_tag(capture));
+                            queue.post(routes.target(queue.ref, capture), WidgetEvent.pointer_down(app.surface_point(Vec2.new(x.*.as(f32), y.*.as(f32)))));
                         }
                     },
                     .mouse_up(x, y, b) => {
@@ -398,6 +407,7 @@ where
                             let over = app.surface_hit(Vec2.new(x.*.as(f32), y.*.as(f32)));
                             hover = over;
                             if capture is tag? do {
+                                queue.post(routes.target(queue.ref, tag), WidgetEvent.pointer_up(app.surface_point(Vec2.new(x.*.as(f32), y.*.as(f32)))));
                                 if over.contains(tag) {
                                     queue.post(routes.target(queue.ref, tag), WidgetEvent.action(tag));
                                 }

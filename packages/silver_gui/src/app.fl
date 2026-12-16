@@ -464,10 +464,14 @@ impl SilverApp {
         self.theme_dirty.* = true;
     }
 
-    pub fn surface_hit(*self, point: Vec2) -> ?u32 {
+    pub fn surface_point(*self, point: Vec2) -> Vec2 {
         let origin = self.surface_origin.*;
         let scale = self.surface_scale.*;
-        self.hit_test_tag(Vec2.new((point.x - origin.x) / scale, (point.y - origin.y) / scale))
+        Vec2.new((point.x - origin.x) / scale, (point.y - origin.y) / scale)
+    }
+
+    pub fn surface_hit(*self, point: Vec2) -> ?u32 {
+        self.hit_test_tag(self.surface_point(point))
     }
 
     pub fn rgba_bytes(*self) -> &self Slice<u8> = self.backend.canvas().framebuffer().rgba_bytes();
@@ -992,6 +996,11 @@ impl SilverApp {
         } else {
             self.theme_dirty.* = true;
         }
+    }
+
+    fn invalidate_surface(*self, id: NodeId) {
+        let props = self.mounted[id.index()].props.*;
+        self.pending_damage.* = self.damage_for(id, props, props.visual, self.pending_damage.*);
     }
 
     fn update_cell_effect(*self, id: NodeId, fx: mounting.CellEffect) {
@@ -1663,6 +1672,7 @@ impl SilverApp {
             props.fill match {
                 fill? => {
                     var lf = LayerFlags.standard();
+                    lf.dma_surface = kind == UiNodeKind.framebuffer;
                     lf.use_squircle = squircle;
                     lf.has_border = props.border_width > 0.0f32;
                     lf.compositor_track1 = props.spring_slot match {
