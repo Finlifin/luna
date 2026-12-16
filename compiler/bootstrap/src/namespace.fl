@@ -43,6 +43,7 @@ struct Glob {
 derive Clone, Copy for Glob;
 
 fn visible(files: Slice<Source>, access: Access, owner: usize, caller: usize) -> bool {
+    return access == Access.public while files[owner].unit.* != files[caller].unit.*;
     return true while access != Access.local;
     var current = caller;
     while current != owner {

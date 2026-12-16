@@ -72,20 +72,32 @@ fn lower(functions: Slice<?Function>, index: usize, body: *Body, word: llvm_kit.
     }
 }
 
-pub fn compile(files: Slice<Source>, program: *Program, pkg: *Package, output: native.Output) -> ![LlvmErr, std.io.IoErr, native.LinkErr] i32 {
+pub fn compile(
+    files: Slice<Source>,
+    program: *Program,
+    packages: Slice<Package>,
+    output: native.Output,
+) -> ![LlvmErr, std.io.IoErr, native.LinkErr] i32 {
     let lib = Llvm.system_library()!;
     let api = unsafe { Llvm.load(lib.ref) }!;
     let ctx = Context.new(api.ref);
     let module = ctx.module("luna")!;
     let word = ctx.integer(32u32)!;
-    emit(files, program, pkg, module.ref, word, ctx.integer(1u32)!)!;
+    emit(files, program, packages, module.ref, word, ctx.integer(1u32)!)!;
     module.verify()!;
     let machine = TargetMachine.host(api.ref)!;
     let object = machine.emit(module.ref)!;
     native.deliver(object.ref, output)!
 }
 
-fn emit(files: Slice<Source>, program: *Program, pkg: *Package, module: *llvm_kit.Module, word: llvm_kit.Type, flag: llvm_kit.Type) -> !LlvmErr void {
+fn emit(
+    files: Slice<Source>,
+    program: *Program,
+    packages: Slice<Package>,
+    module: *llvm_kit.Module,
+    word: llvm_kit.Type,
+    flag: llvm_kit.Type,
+) -> !LlvmErr void {
     let entry = program.entry(files);
     let functions = Vec<?Function>.new();
     let pending = Vec<usize>.new();
@@ -106,7 +118,8 @@ fn emit(files: Slice<Source>, program: *Program, pkg: *Package, module: *llvm_ki
             inputs.push(if types[j].* == Scalar.boolean { flag } else { word });
         }
         let result = if d.result == Scalar.boolean { flag } else { word }
-        let symbol = fl3.function(pkg.name.as_str(), pkg.version.as_str(), files[d.owner].path.as_str(), name, types, d.result);
+        let pkg = packages[files[d.owner].unit.*];
+        let symbol = fl3.function(pkg.name.as_str(), pkg.version.as_str(), pkg.sysroot.*, files[d.owner].path.as_str(), name, types, d.result);
         let f = module.declare(symbol.as_str(), result, inputs.as_slice(), .convention = .fast)!;
         functions[i].* = f;
         let body = program.bodies[i];

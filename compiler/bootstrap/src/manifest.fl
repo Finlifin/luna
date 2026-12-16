@@ -1,10 +1,23 @@
 use lexer.{expect, fail, identifier, next, string_literal, take}
-use semver_kit.VersionRef;
+use semver_kit.{VersionRef, VersionReq}
 use std.io.IoErr;
 use std.path.Path;
 use std.prelude.*;
 
+pub struct Dependency {
+    alias: String,
+    name: String,
+    domain: String,
+    requirement: String,
+    path: String,
+    target: ?usize,
+}
+
 pub struct Package {
+    origin: String,
+    deps: Vec<Dependency>,
+    domain: String,
+    sysroot: bool,
     name: String,
     version: String,
     entry: String,
@@ -127,6 +140,81 @@ fn relative(root: Path, raw: str) -> !IoErr String {
     path.into_string()
 }
 
+fn is_implicit(name: str) -> bool {
+    name == "builtin" or name == "meta" or name == "build" or name == "attrs" or name == "verification"
+}
+
+fn dependencies(table: *Table, root: Path, obj: usize) -> Vec<Dependency> {
+    let out = Vec<Dependency>.new();
+    let field? = table.find(obj, "dependencies") else { return out; }
+    let deps = table.resolve(field, Kind.object);
+    for i in 0usize..table.fields.len() {
+        let f = table.fields[i];
+        continue while f.parent.* != deps;
+        let alias = f.name.as_str();
+        let config = table.resolve(i + 1usize, Kind.object);
+        for j in 0usize..table.fields.len() {
+            let child = table.fields[j];
+            continue while child.parent.* != config;
+            let key = child.name.as_str();
+            if key != "package" and key != "namespace" and key != "version" and key != "path" {
+                fail(child.pos.*, "unknown or unsupported dependency field");
+            }
+        }
+        let name = table.text(config, "package", alias);
+        if is_implicit(alias) or is_implicit(name.as_str()) {
+            fail(f.pos.*, "implicit dependency");
+        }
+        let path = if table.find(config, "path").is_some() {
+            let raw = table.text(config, "path", "");
+            root.join(raw.as_str()).into_string()
+        } else {
+            if name.as_str() != "std" {
+                fail(f.pos.*, "dependency requires a path");
+            }
+            String.new()
+        }
+        let requirement = table.text(config, "version", "");
+        if table.find(config, "version").is_some() {
+            let req = VersionReq.parse(requirement.as_str())! {
+                _ => fail(f.pos.*, "invalid version requirement"),
+            }
+        }
+        out
+            .push(
+                Dependency {
+                    alias: String.from_str(alias),
+                    name: name,
+                    domain: table.text(config, "namespace", ""),
+                    requirement: requirement,
+                    path: path,
+                    target: null,
+                },
+            );
+    }
+    out
+}
+
+pub fn validate(dep: *Dependency, pkg: *Package) {
+    if dep.name.as_str() != pkg.name.as_str() {
+        fail(0usize, "wrong dependency package");
+    }
+    if not dep.domain.is_empty() and dep.domain.as_str() != pkg.domain.as_str() {
+        fail(0usize, "dependency namespace mismatch");
+    }
+    if not dep.requirement.is_empty() and not pkg.sysroot.* {
+        let req = VersionReq.parse(dep.requirement.as_str())! {
+            _ => fail(0usize, "invalid version requirement"),
+        }
+        let version = VersionRef.parse(pkg.version.as_str())! {
+            _ => fail(0usize, "missing dependency version"),
+        }
+        if not req.matches_ref(version) {
+            fail(0usize, "dependency version mismatch");
+        }
+    }
+}
+
 fn decode(root: Path, s: str) -> !IoErr Package {
     let table = Table { fields: Vec<Field>.new() }
     var p = 0usize;
@@ -145,12 +233,7 @@ fn decode(root: Path, s: str) -> !IoErr Package {
         if key == "implicit_prelude" {
             let flag = table.resolve(i + 1usize, Kind.boolean);
         } else if key == "dependencies" {
-            let deps = table.resolve(i + 1usize, Kind.object);
-            for j in 0usize..table.fields.len() {
-                if table.fields[j].parent.* == deps {
-                    fail(table.fields[j].pos.*, "dependency resolution required");
-                }
-            }
+            continue;
         } else if
             key == "namespace" or key == "description" or key == "license" or key == "name" or key == "version" or key == "entry" or key == "bin"
         {
@@ -181,7 +264,15 @@ fn decode(root: Path, s: str) -> !IoErr Package {
     } else {
         binary
     }
-    Package { name: name, version: version, entry: entry }
+    Package {
+        origin: String.from_str(root.as_str()),
+        name: name,
+        version: version,
+        entry: entry,
+        deps: dependencies(table.ref, root, obj),
+        domain: table.text(obj, "namespace", ""),
+        sysroot: false,
+    }
 }
 
 pub fn load(input: str, object: bool) -> ![IoErr, std.mem.AllocErr, std.string.Utf8Err] Package {
@@ -196,5 +287,13 @@ pub fn load(input: str, object: bool) -> ![IoErr, std.mem.AllocErr, std.string.U
         return decode(root, s.as_str())!;
     }
     let name? = root.file_stem() else { fail(0usize, "invalid source name"); }
-    Package { name: String.from_str(name), version: String.new(), entry: String.from_str(input) }
+    Package {
+        origin: String.from_str(input),
+        name: String.from_str(name),
+        version: String.new(),
+        entry: String.from_str(input),
+        deps: Vec<Dependency>.new(),
+        domain: String.new(),
+        sysroot: false,
+    }
 }

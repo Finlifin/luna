@@ -37,13 +37,16 @@ these files on success and on linker failure.
 
 Package directories accept a package.fl constant object with string and
 boolean fields, constant references and an explicit entry or src defaults.
-Package builds emit executables. Symlink entries, nonempty dependency
-tables and advanced manifest fields are currently rejected.
+Package builds emit executables. Path dependencies accept package aliases,
+namespaces and version requirements. Package directory identities deduplicate
+shared dependencies and cycles are rejected. Explicit std resolves against
+--sysroot, LUNA_SYSROOT or library in the current directory. Compiling std
+still requires additional language support. Symlink entries, workspace
+inheritance and feature selection remain unsupported.
 
 For manifest-free source trees pass the root main.fl or lib.fl. Discovery
 includes siblings, directory modules and their mod.fl bodies. Explicit use
 paths, groups, aliases and re-exports resolve to their original declaration.
 All modules are checked, then native emission follows calls from main.
 Wildcard imports deduplicate declaration identities and defer ambiguity to
-use sites. Leading dots select parent scopes. Inline modules and external
-package dependencies remain open.
+use sites. Leading dots select parent scopes. Inline modules remain open.

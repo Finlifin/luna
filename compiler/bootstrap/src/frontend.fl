@@ -1,6 +1,7 @@
 use body.{Body, Predicate, Scalar}
 use lexer.{expect, fail, identifier, next, number, take}
 use namespace.{Access, Namespace, Target}
+use sources.Project;
 use sources.Source;
 use std.prelude.*;
 
@@ -85,11 +86,19 @@ fn scalar(s: str, p: *usize) -> Scalar {
     .signed32
 }
 
-pub fn check(files: Slice<Source>) -> Program {
+pub fn check(project: *Project) -> Program {
+    let files = project.files.as_slice();
     let decls = Vec<Declaration>.new();
     let names = Vec<usize>.new();
     let params = Vec<Scalar>.new();
     let scope = Namespace.new();
+    for i in 0usize..project.packages.len() {
+        let deps = project.packages[i].deps;
+        for j in 0usize..deps.len() {
+            let id? = deps[j].target.* else { fail(0usize, "missing dependency"); }
+            scope.insert(project.roots[i].*, deps[j].alias.as_str(), Target.module(project.roots[id].*), Access.package_scope, 0usize);
+        }
+    }
     for owner in 0usize..files.len() {
         let s = files[owner].text.as_str();
         if files[owner].parent.*.is_some() {

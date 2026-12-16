@@ -8,7 +8,35 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[2]
+def dependency(body, version="^1.0.0"):
+    return {
+        "package.fl": 'pub const PACKAGE = { name: "app", dependencies: { calc: { package: "arith", version: "' + version + '", path: "math" } } }',
+        "src/main.fl": "use calc.answer; fn main() -> i32 = answer();",
+        "math/package.fl": 'pub const PACKAGE = { name: "arith", version: "1.2.3" }',
+        "math/src/lib.fl": body,
+    }
+
+
 CASES = {
+    "diamond": ({
+        "package.fl": 'pub const PACKAGE = { dependencies: { left: { path: "left" }, right: { path: "right" } } }',
+        "src/main.fl": "fn main() -> i32 = left.a() + right.b();",
+        "left/package.fl": 'pub const PACKAGE = { dependencies: { common: { path: "../common" } } }',
+        "left/src/lib.fl": "pub fn a() -> i32 = common.value();",
+        "right/package.fl": 'pub const PACKAGE = { dependencies: { common: { path: ".././common" } } }',
+        "right/src/lib.fl": "pub fn b() -> i32 = common.value();",
+        "common/package.fl": 'pub const PACKAGE = { name: "common" }',
+        "common/src/lib.fl": "pub fn value() -> i32 = 21;",
+    }, 42),
+    "dep_cycle": ({
+        "package.fl": 'pub const PACKAGE = { name: "app", dependencies: { child: { path: "child" } } }',
+        "src/main.fl": "fn main() -> i32 = 1;",
+        "child/package.fl": 'pub const PACKAGE = { dependencies: { app: { path: ".." } } }',
+        "child/src/lib.fl": "pub fn answer() -> i32 = 1;",
+    }, None),
+    "path_dep": (dependency("pub fn answer() -> i32 = 42;"), 42),
+    "hidden_dep": (dependency("fn answer() -> i32 = 42;"), None),
+    "incompatible_dep": (dependency("pub fn answer() -> i32 = 42;", "^2.0.0"), None),
     "versioned": ({
         "package.fl": 'const START = "src/main.fl"; pub const PACKAGE = { namespace: "example", name: "demo", version: "1.2.3", entry: START, }',
         "src/main.fl": "use sub.answer; fn main() -> i32 = answer();",
