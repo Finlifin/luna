@@ -150,7 +150,35 @@ IDENTITY = "pure comptime fn Identity(t: Type) -> Type { t } "
 SIZE = "struct Mark where N: i8 { x: i32 } pure comptime fn size(n: i8) -> i8 { n } "
 
 
+def effect_case(bound, body="p.*", helpers=""):
+    return (
+        helpers + "fn get(p: *i32, q: *i32) -> i32\n"
+        f"where outcomes {bound}\n"
+        "{ " + body + " } "
+        "fn main() -> i32 { let a = 42; let b = 0; get(a.ref, b.ref) }"
+    )
+
+
+SWAP_READ = "fn second(a: *i32, b: *i32) -> i32 = b.*; "
+REC_READ = "fn walk(p: *i32, n: i32) -> i32 { if n == 0 { p.* } else { walk(p, n - 1) } } "
+PUBLIC_READ = "pub fn inspect(a: *i32) -> i32\nwhere outcomes read(a)\n{ a.* } "
+
+
 CASES = {
+    "outcome_public_modify": (effect_case("read(p)", "inspect(p)", PUBLIC_READ.replace("read(a)", "modify(a)")), None),
+    "outcome_private_modify": (effect_case("read(p)", "inspect(p)", PUBLIC_READ.replace("pub ", "").replace("read(a)", "modify(a)")), 42),
+    "outcome_constant": (effect_case("write(q)", "P.*", "const N: i32 = 42; const P: *i32 = N.ref; "), 42),
+    "outcome_read": (effect_case("read(p)"), 42),
+    "outcome_modify": (effect_case("modify(p) and write(q) and system()"), 42),
+    "outcome_peer": (effect_case("read(q)"), None),
+    "outcome_write": (effect_case("write(p)"), None),
+    "outcome_heap": (effect_case("read(.heap)"), None),
+    "outcome_missing": (effect_case("read(z)"), None),
+    "outcome_swap": (effect_case("read(p)", "second(q, p)", SWAP_READ), 42),
+    "outcome_swap_wrong": (effect_case("read(q)", "second(q, p)", SWAP_READ), None),
+    "outcome_cycle": (effect_case("read(p)", "walk(p, 3)", REC_READ), 42),
+    "outcome_boundary": (effect_case("read(p)", "inspect(p)", PUBLIC_READ), 42),
+    "outcome_boundary_wrong": (effect_case("read(p)", "inspect(q)", PUBLIC_READ), None),
     "ctcall_signed": (SIZE + "fn read(x: Mark<size(-128)>) -> i32 = x.x; fn main() -> i32 = read(Mark<-128> { x: 42 });", 42),
     "ctcall_range": (SIZE + "fn read(x: Mark<size(128)>) -> i32 = x.x; fn main() -> i32 = 42;", None),
     "ctcall_nested": (IDENTITY + "fn read(x: Identity(Identity(i32))) -> Identity(i32) = x; fn main() -> i32 = read(42);", 42),

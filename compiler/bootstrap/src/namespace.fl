@@ -946,7 +946,14 @@ impl Namespace {
             imports: Vec<Import>.new(),
         }
 
-    fn parameters(*self, s: Input, start: usize, .header: ?usize = null, .parent: ?usize = null) -> Tuple<Vec<Parameter>, usize> {
+    fn parameters(
+        *self,
+        s: Input,
+        start: usize,
+        .function: bool = false,
+        .header: ?usize = null,
+        .parent: ?usize = null,
+    ) -> Tuple<Vec<Parameter>, usize> {
         var cursor = start;
         let p = cursor.ref;
         let params = Vec<Parameter>.new();
@@ -972,6 +979,7 @@ impl Namespace {
         while true {
             if not params.is_empty() {
                 var look = p.*;
+                break while function and take(s, look.ref, "outcomes");
                 break while take(s, look.ref, "{") or take(s, look.ref, "=") or take(s, look.ref, ">");
             }
             if take(s, p, "requires") {
@@ -1132,9 +1140,17 @@ impl Namespace {
         .variable(id, 0usize)
     }
 
-    fn clauses(*self, s: Input, start: usize, owner: usize, .parent: ?usize = null, .defaults: bool = false) -> Tuple<usize, usize> {
+    fn clauses(
+        *self,
+        s: Input,
+        start: usize,
+        owner: usize,
+        .function: bool = false,
+        .parent: ?usize = null,
+        .defaults: bool = false,
+    ) -> Tuple<usize, usize> {
         let id = self.headers.len();
-        let (params, end) = self.parameters(s, start, .header = id, .parent = parent);
+        let (params, end) = self.parameters(s, start, .header = id, .parent = parent, .function = function);
         for i in 0usize..params.len() {
             continue while defaults;
             params[i].fallback match {

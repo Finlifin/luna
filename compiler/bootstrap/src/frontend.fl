@@ -8,6 +8,8 @@ use staging;
 use std.prelude.*;
 
 pub struct Declaration {
+    boundary: bool,
+    effect_bound: ?u8,
     is_unsafe: bool,
     is_pure: bool,
     is_test: bool,
@@ -115,6 +117,7 @@ impl Program {
 }
 
 struct ParameterSource {
+    effects: u8,
     contextual: bool,
     early: bool,
     name: usize,
@@ -138,6 +141,7 @@ enum DefaultValue {
 derive Clone, Copy for DefaultValue;
 
 pub struct Parameter {
+    effects: u8,
     early: bool,
     name: usize,
     fallback: ?DefaultValue,
@@ -212,6 +216,7 @@ fn prepare_default(
 }
 
 struct Signature {
+    effect_bound: ?u8,
     is_unsafe: bool,
     is_pure: bool,
     is_test: bool,
@@ -577,7 +582,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                             }
                         }
                     }
-                    names.push(ParameterSource { contextual: contextual, early: early, name: param_start, fallback: fallback });
+                    names.push(ParameterSource { effects: 0u8, contextual: contextual, early: early, name: param_start, fallback: fallback });
                     break while take(s, p.ref, ")");
                     expect(s, p.ref, ",");
                     break while take(s, p.ref, ")");
@@ -606,13 +611,24 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 index? => implementations[index].clause.*,
                 null => null,
             }
+            var effect_bound: ?u8 = null;
             if not is_test and take(s, p.ref, "where") {
                 if strategy.is_some() {
                     s.reject(p, "generic generated methods are unsupported");
                 }
-                let (head, end) = scope.clauses(s, p, owner, .parent = clause, .defaults = not nested);
-                clause = head;
-                p = end;
+                var peek = p;
+                if not take(s, peek.ref, "outcomes") {
+                    let (head, end) = scope.clauses(s, p, owner, .parent = clause, .defaults = not nested, .function = true);
+                    clause = head;
+                    p = end;
+                }
+                if take(s, p.ref, "outcomes") {
+                    if contract.is_some() or is_pure {
+                        s.reject(p, "unsupported outcomes on trait or pure function");
+                    }
+                    effect_bound = parse_outcomes(s, p.ref, names.as_slice(), first);
+                    let _ = take(s, p.ref, ",");
+                }
             }
             let shorthand = not is_test and contract.is_none() and take(s, p.ref, "=");
             if contract.is_some() {
@@ -625,6 +641,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 s.reject(p, "too many parameters");
             }
             let signature = Signature {
+                effect_bound: effect_bound,
                 is_unsafe: is_unsafe,
                 is_pure: is_pure,
                 is_test: is_test,
@@ -731,6 +748,9 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
         let first = params.len();
         for j in sig.first.*..sig.first.* + sig.count.* {
             let ty = types[j].resolve_in(scope.ref, files, sig.owner.*, sig.clause.*, variables.as_slice(), subject);
+            if names[j].effects.* != 0u8 {
+                let .pointer(_) = ty else { files[sig.owner.*].input().reject(names[j].name.*, "expected pointer view"); }
+            }
             let early = names[j].early.*;
             if early and ty != ValueType.boolean and ty != ValueType.text and ty.integer_kind().is_none() {
                 files[sig.owner.*].input().reject(names[j].name.*, "unsupported comptime domain");
@@ -750,7 +770,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 },
                 _ => {},
             }
-            parameters.push(Parameter { early: early, name: names[j].name.*, fallback: fallback });
+            parameters.push(Parameter { effects: names[j].effects.*, early: early, name: names[j].name.*, fallback: fallback });
             params.push(ty);
         }
         let result = sig.result match {
@@ -760,6 +780,8 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
         decls
             .push(
                 Declaration {
+                    boundary: sig.access.* == Access.public,
+                    effect_bound: sig.effect_bound.*,
                     is_unsafe: sig.is_unsafe.*,
                     is_pure: sig.is_pure.*,
                     is_test: sig.is_test.*,
@@ -830,7 +852,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 let .runtime(_, ty) = env[j].* else { continue; }
                 let (pos, _) = scope.value_slot(original.clause.unwrap(), j).unwrap();
                 params.push(ty);
-                parameters.push(Parameter { early: false, name: pos, fallback: null });
+                parameters.push(Parameter { effects: 0u8, early: false, name: pos, fallback: null });
                 concrete.count += 1usize;
             }
             let result? = scope.substitute(files, original.result, bindings.as_slice()) else { s.reject(original.start, "unresolved result"); }
@@ -863,7 +885,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
         i += 1usize;
     }
     scope.check_formations(files);
-    check_views(files, scope.ref, decls.as_slice(), bodies.as_slice(), uses.as_slice(), contracts.as_slice());
+    check_views(files, scope.ref, parameters.as_slice(), decls.as_slice(), bodies.as_slice(), uses.as_slice(), contracts.as_slice());
     (modules, Program { requests: requests, parameters: parameters, scope: scope, params: params, decls: decls, bodies: bodies })
 }
 
@@ -2738,7 +2760,7 @@ fn check_moves(s: Input, body: *Body) {
 
 -- Follow the value graph backwards. Callee parameter dependencies map
 -- back to the corresponding arguments, never to the callee's own slots.
-fn roots(scope: *Namespace, body: *Body, decls: Slice<Declaration>, dependencies: Slice<bool>, value: usize) -> Vec<usize> {
+fn roots(scope: *Namespace, body: *Body, decls: Slice<Declaration>, dependencies: Slice<bool>, value: usize, .access: bool = false) -> Vec<usize> {
     let origins = Vec<usize>.new();
     let seen = Vec<bool>.new();
     for i in 0usize..body.ops.len() {
@@ -2755,7 +2777,18 @@ fn roots(scope: *Namespace, body: *Body, decls: Slice<Declaration>, dependencies
             .param(_, _) => origins.push(id),
             .field_address(base, _, _, _) => work.push(base),
             .field(base, _, _) => work.push(base),
-            .deref(base, _) => work.push(base),
+            .deref(base, _) => {
+                if access {
+                    origins.push(id);
+                } else {
+                    work.push(base);
+                }
+            },
+            .global(_, _) => {
+                if access {
+                    origins.push(id);
+                }
+            },
             .depend(base, dep) => {
                 work.push(base);
                 work.push(dep);
@@ -2886,6 +2919,7 @@ fn check_purity(
 fn check_views(
     files: Slice<Source>,
     scope: *Namespace,
+    parameters: Slice<Parameter>,
     decls: Slice<Declaration>,
     bodies: Slice<Body>,
     uses: Slice<Vec<Loan>>,
@@ -2935,6 +2969,7 @@ fn check_views(
             }
         }
     }
+    check_outcomes(files, scope, parameters, decls, bodies, dependencies.as_slice(), contracts);
     check_purity(files, scope, decls, bodies, dependencies.as_slice(), contracts);
     for i in 0usize..decls.len() {
         let s = files[decls[i].owner.*].input();
@@ -2965,6 +3000,192 @@ fn check_views(
                         _ => {},
                     }
                 }
+            }
+        }
+    }
+}
+
+-- Per-parameter and heap masks share the three access bits. System and
+-- unknown effects belong to the function as a whole.
+const READ: u8 = 1;
+const WRITE: u8 = 2;
+const KILL: u8 = 4;
+const SYSTEM: u8 = 8;
+const UNKNOWN: u8 = 16;
+
+fn parse_outcomes(s: Input, p: *usize, params: Slice<ParameterSource>, first: usize) -> u8 {
+    var effects = 0u8;
+    while true {
+        let pos = p.*;
+        let op = identifier(s, p);
+        expect(s, p, "(");
+        if op == "system" or op == "empty_effect" {
+            if op == "system" {
+                effects = builtin.math.bit_or(effects, SYSTEM);
+            }
+            expect(s, p, ")");
+        } else {
+            let mask = if op == "read" {
+                READ
+            } else if op == "write" {
+                WRITE
+            } else if op == "modify" {
+                builtin.math.bit_or(READ, WRITE)
+            } else if op == "kill" {
+                KILL
+            } else {
+                s.reject(pos, "unsupported memory effect")
+            }
+            while true {
+                if take(s, p, ".") {
+                    expect(s, p, "heap");
+                    effects = builtin.math.bit_or(effects, mask);
+                } else {
+                    let key = identifier(s, p);
+                    var i = first;
+                    while i < params.len() {
+                        var at = params[i].name.*;
+                        break while identifier(s, at.ref) == key;
+                        i += 1usize;
+                    }
+                    if i == params.len() {
+                        s.reject(pos, "unknown memory view");
+                    }
+                    params[i].effects.* = builtin.math.bit_or(params[i].effects.*, mask);
+                }
+                break while take(s, p, ")");
+                expect(s, p, ",");
+            }
+        }
+        break while not take(s, p, "and");
+    }
+    effects
+}
+
+fn merge_effects(slot: *u8, mask: u8) -> bool {
+    let old = slot.*;
+    slot.* = builtin.math.bit_or(old, mask);
+    slot.* != old
+}
+
+fn check_outcomes(
+    files: Slice<Source>,
+    scope: *Namespace,
+    parameters: Slice<Parameter>,
+    decls: Slice<Declaration>,
+    bodies: Slice<Body>,
+    dependencies: Slice<bool>,
+    contracts: Slice<Vec<Signature>>,
+) {
+    let ambient = Vec<u8>.new();
+    let inputs = Vec<u8>.new();
+    var bounded = false;
+    for i in 0usize..decls.len() {
+        ambient.push(0u8);
+        bounded = bounded or decls[i].effect_bound.*.is_some();
+        for k in 0usize..decls[i].count.* {
+            inputs.push(0u8);
+        }
+    }
+    return while not bounded;
+
+    -- Calls carry effects backwards to the actual argument roots. Every
+    -- pass can only add bits, including across recursive call cycles.
+    var changed = true;
+    while changed {
+        changed = false;
+        for i in 0usize..decls.len() {
+            let body = bodies[i];
+            let d = decls[i].*;
+            for j in 0usize..body.ops.len() {
+                var first = 0usize;
+                var count = 1usize;
+                var target: ?usize = null;
+                var direct = 0usize;
+                body.ops[j].* match {
+                    .deref(ptr, _) => direct = ptr,
+                    .call(index, start, n, _) => {
+                        target = index;
+                        first = start;
+                        count = n;
+                        let callee = decls[index].*;
+                        let mask = if callee.boundary and not callee.is_pure {
+                            callee.effect_bound match {
+                                explicit? => explicit,
+                                null => SYSTEM,
+                            }
+                        } else {
+                            ambient[index].*
+                        }
+                        changed = merge_effects(ambient[i], mask) or changed;
+                    },
+                    .indirect(value, _, _, _) => {
+                        let .function(id) = body.types[value].* else { std.process.abort(); }
+                        let .function(clean, _) = scope.definitions[id].origin.* else { std.process.abort(); }
+                        if not clean {
+                            changed = merge_effects(ambient[i], UNKNOWN) or changed;
+                        }
+                        continue;
+                    },
+                    .requirement(interface, member, _, _, _, _) => {
+                        if not contracts[interface][member].is_pure.* {
+                            changed = merge_effects(ambient[i], UNKNOWN) or changed;
+                        }
+                        continue;
+                    },
+                    _ => continue,
+                }
+                for k in 0usize..count {
+                    var mask = READ;
+                    var value = direct;
+                    target match {
+                        index? => {
+                            value = body.args[first + k].*;
+                            let callee = decls[index].*;
+                            let slot = callee.first + k;
+                            mask = inputs[slot].*;
+                            if callee.boundary and not callee.is_pure {
+                                if callee.effect_bound.is_some() {
+                                    mask = parameters[slot].effects.*;
+                                } else if contains_pointer(scope, body.types[value].*) {
+                                    mask = builtin.math.bit_or(READ, WRITE);
+                                }
+                            }
+                        },
+                        null => {},
+                    }
+                    continue while mask == 0u8;
+                    let origins = roots(scope, body, decls, dependencies, value, .access = true);
+                    if origins.is_empty() {
+                        changed = merge_effects(ambient[i], UNKNOWN) or changed;
+                    }
+                    for m in 0usize..origins.len() {
+                        body.ops[origins[m].*].* match {
+                            .param(index, _) => changed = merge_effects(inputs[d.first + index], mask) or changed,
+                            .address(_, _, _) => {},
+                            .global(_, _) => {
+                                if mask != READ {
+                                    changed = merge_effects(ambient[i], UNKNOWN) or changed;
+                                }
+                            },
+                            _ => changed = merge_effects(ambient[i], UNKNOWN) or changed,
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for i in 0usize..decls.len() {
+        let d = decls[i].*;
+        let bound? = d.effect_bound else { continue; }
+        let s = files[d.owner].input();
+        if builtin.math.bit_or(bound, ambient[i].*) != bound {
+            s.reject(d.start, "external effects exceed outcomes");
+        }
+        for k in d.first..d.first + d.count {
+            let allowed = parameters[k].effects.*;
+            if builtin.math.bit_or(allowed, inputs[k].*) != allowed {
+                s.reject(parameters[k].name.*, "parameter access exceeds outcomes");
             }
         }
     }
