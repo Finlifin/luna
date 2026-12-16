@@ -24690,6 +24690,13 @@ fn elaborate_binary_expr(
     }
 
     check_binary_op_types(exec, elab, op, l_ty, r_ty, span)?;
+    // Equality checks the right operand against the left type. Materialize
+    // any accepted wrapper injection before comparing their representations.
+    let r_e = if matches!(op, OwnedBinOp::Eq | OwnedBinOp::Ne) {
+        coerce_to_expected_wrapper(elab, r_e, r_ty, Some(l_ty), range).0
+    } else {
+        r_e
+    };
     let res_ty = if l_ty.core == TermId::MEMORY_EFFECT || r_ty.core == TermId::MEMORY_EFFECT {
         TypeRef::from_closed(TermId::MEMORY_EFFECT)
     } else if is_cmp || (is_logical && !lhs_is_bitvec) {

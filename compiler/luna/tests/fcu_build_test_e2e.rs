@@ -816,3 +816,35 @@ pub fn main() -> i32 {
     .expect("build checked char conversion");
     assert_eq!(Command::new(&exe).status().unwrap().code(), Some(0));
 }
+
+#[test]
+fn native_equality_injects_the_complete_optional_operand() {
+    let work = fresh_temp_dir("optional_equality");
+    let exe = work.join("app");
+    let entry = work.join("main.fl");
+    fs::write(
+        &entry,
+        r#"
+fn same(x: ?i32, y: i32) -> bool = x == y;
+fn different(x: ?usize, y: usize) -> bool = x != y;
+fn nested(x: ??i32, y: ?i32) -> bool = x == y;
+pub fn main() -> i32 {
+    if not same(42, 42) or same(null, 0) or same(1, 2) { return 1; }
+    if different(2, 2) or not different(null, 0) { return 2; }
+    let missing: ?i32 = null;
+    if nested(null, missing) or not nested(missing, missing) { return 3; }
+    0
+}
+"#,
+    )
+    .unwrap();
+    build_path_fcu(
+        &entry,
+        &sysroot_dir(),
+        &work.join("cache"),
+        &exe,
+        FcuBuildOptions::default(),
+    )
+    .expect("build optional equality");
+    assert_eq!(Command::new(&exe).status().unwrap().code(), Some(0));
+}
