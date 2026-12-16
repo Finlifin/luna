@@ -12,7 +12,7 @@ pub enum Predicate {
     ge,
 }
 
-derive Clone, Copy for Predicate;
+derive Clone, Copy, Eq for Predicate;
 
 impl Predicate {
     fn name(self) -> str {

@@ -883,7 +883,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                     let conditional = take(s, p.ref, "case");
                     var mask = 0u32;
                     while true {
-                        var parameter: ?usize = null;
+                        var condition: ?usize = null;
                         let pos = p;
                         if conditional {
                             if contract.is_some() {
@@ -893,15 +893,14 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                                 let _ = identifier(s, p.ref);
                             }
                             if not take(s, p.ref, "else") {
-                                let key = identifier(s, p.ref);
-                                for j in first..names.len() {
-                                    var at = names[j].name.*;
-                                    if identifier(s, at.ref) == key {
-                                        parameter = j - first;
-                                    }
-                                }
-                                if parameter.is_none() {
-                                    s.reject(pos, "unknown outcome condition");
+                                condition = p;
+
+                                -- Resolve the expression once the implementation's
+                                -- observation methods and parameter types are bound.
+                                var scan = p;
+                                while not take(s, scan.ref, "=>") {
+                                    let _ = next(s, p.ref);
+                                    scan = p;
                                 }
                             }
                             expect(s, p.ref, "=>");
@@ -922,10 +921,10 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                         mask = builtin.math.bit_or(mask, ambient);
                         p = after;
                         if conditional {
-                            paths.cases.push(Case { pos: pos, parameter: parameter, first: from, end: pending.len(), ambient: ambient });
+                            paths.cases.push(Case { pos: pos, condition: condition, first: from, end: pending.len(), ambient: ambient });
                         }
                         break while not take(s, p.ref, ",") or not conditional or not take(s, p.ref, "case");
-                        if parameter.is_none() {
+                        if condition.is_none() {
                             s.reject(pos, "else must be the last outcome");
                         }
                     }
@@ -1470,17 +1469,36 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                         indices.push(IndexInput { name: parameters[d.first + slot].name.*, slot: slot });
                     }
                 }
+                let guards = Vec<Body>.new();
                 for k in start..end {
                     let arm = paths.cases[k].*;
-                    arm.parameter match {
-                        slot? => {
-                            if params[d.first + slot].* != ValueType.boolean {
+                    let guard = Body.new();
+                    arm.condition match {
+                        pos? => {
+                            var cursor = pos;
+                            let result =
+                                paths
+                                    .guard_expr(
+                                        scope.ref,
+                                        files,
+                                        d,
+                                        parameters.as_slice(),
+                                        params.as_slice(),
+                                        guard.ref,
+                                        cursor.ref,
+                                        1usize,
+                                        0usize,
+                                        .signed32,
+                                    );
+                            expect(s, cursor.ref, "=>");
+                            if guard.types[result].* != ValueType.boolean {
                                 s.reject(arm.pos, "expected boolean outcome condition");
                             }
                         },
                         null => {},
                     }
-                    let limit = Limit.new(body.ref, paths.cases.as_slice(), start, k);
+                    guards.push(guard);
+                    let limit = Limit.new(body.ref, arm, guards.as_slice());
                     for slot in d.first..d.first + d.count + d.logical {
                         let bound =
                             paths
@@ -4210,6 +4228,99 @@ impl Paths {
             result = self.trait_effects(scope, files, d.owner, d.start, member.interface, name, receiver, ty, result, item.mask);
         }
         result
+    }
+
+    -- Use the same typed operations as the runtime body for comparing
+    -- branch facts. This expression never becomes executable code.
+    fn guard_expr(
+        *self,
+        scope: *Namespace,
+        files: Slice<Source>,
+        d: Declaration,
+        parameters: Slice<Parameter>,
+        params: Slice<ValueType>,
+        guard: *Body,
+        p: *usize,
+        minimum: usize,
+        depth: usize,
+        hint: IntegerKind,
+    ) -> usize {
+        let s = files[d.owner].input();
+        let pos = p.*;
+        if depth >= 128usize {
+            s.reject(pos, "outcome expression nesting limit");
+        }
+        let token = next(s, p);
+        var lhs = 0usize;
+        if token == "(" {
+            lhs = self.guard_expr(scope, files, d, parameters, params, guard, p, 1usize, depth + 1usize, hint);
+            expect(s, p, ")");
+        } else {
+            number(s, token, pos, hint) match {
+                (value, kind)? => {
+                    lhs = guard.emit(.integer(value, kind));
+                },
+                null => {
+                    var slot = 0usize;
+                    while slot < d.count {
+                        var at = parameters[d.first + slot].name.*;
+                        break while identifier(s, at.ref) == token;
+                        slot += 1usize;
+                    }
+                    if slot == d.count {
+                        s.reject(pos, "unknown condition parameter");
+                    }
+                    let ty = params[d.first + slot].*;
+                    lhs = guard.emit(.param(slot, ty));
+                    if take(s, p, ".") {
+                        let .pointer(ptr) = ty else { s.reject(pos, "expected specification receiver"); }
+                        let .nominal(id) = scope.definitions[ptr].args[0usize].* else { s.reject(pos, "expected nominal receiver"); }
+                        let name = identifier(s, p);
+                        expect(s, p, "(");
+                        expect(s, p, ")");
+                        let index = scope.method(files, d.owner, id, name, pos, true, .is_spec = true);
+                        let view = self.specs[index].*;
+                        let observation? = view.observation else { s.reject(pos, "expected specification value"); }
+                        if view.owner != d.owner {
+                            s.reject(pos, "abstract specification value");
+                        }
+                        let (result, fields) = project_fields(scope, s, self.observations[observation].start.*, ty);
+                        var current = ValueType.nominal(id);
+                        for i in 0usize..fields.len() {
+                            let .nominal(record) = current else { s.reject(pos, "expected record"); }
+                            let field = fields[i].*;
+                            let item = scope.definitions[record].fields[field].*;
+                            lhs = guard.emit(.field_address(lhs, field, current, scope.wrapper(.pointer, item)));
+                            current = item;
+                        }
+                        lhs = guard.emit(.deref(lhs, result));
+                    }
+                },
+            }
+        }
+        while true {
+            var at = p.*;
+            let op = next(s, at.ref);
+            let priority = precedence(op);
+            break while priority < minimum;
+            let ty = guard.types[lhs].*;
+            let kind? = ty.integer_kind() else { s.reject(pos, "expected integer operand"); }
+            p.* = at;
+            let rhs = self.guard_expr(scope, files, d, parameters, params, guard, p, priority + 1usize, depth + 1usize, kind);
+            if guard.types[rhs].* != ty {
+                s.reject(pos, "incompatible condition operands");
+            }
+            lhs = if op == "+" {
+                guard.emit(.add(lhs, rhs))
+            } else if op == "-" {
+                guard.emit(.sub(lhs, rhs))
+            } else if op == "*" {
+                guard.emit(.mul(lhs, rhs))
+            } else {
+                guard.emit(.compare(parse_predicate(s, op, pos), lhs, rhs))
+            }
+        }
+        lhs
     }
 
     fn bind_effects(

@@ -208,6 +208,22 @@ SET_QUOTE = "fn set() where quote p: lift *i32 { p.* = 17; } "
 RELAY_SET = SET_QUOTE + "fn relay() where quote a: lift *i32, quote b: lift *i32 { set<b>(); } "
 
 
+CAPACITY = """struct Buffer { len: usize, cap: usize }
+impl Buffer {
+    spec fn length(*self) -> usize = self.len.*;
+    spec fn capacity(*self) -> usize = self.cap.*;
+    pub fn grow(*self, additional: usize) -> i32
+    where outcomes
+        case:fits self.length() + additional <= self.capacity() => read(self),
+        case:grow else => modify(self),
+    {
+        let size = self.len.*;
+        if size + additional <= self.cap.* { 41 } else { self.cap.* = size + additional; 42 }
+    }
+}
+fn main() -> i32 { var buf = Buffer { len: 1usize, cap: 2usize } buf.grow(2usize) }
+"""
+
 COND = """pub fn change(p: *i32, flag: bool) -> i32
 where outcomes
     case:readonly flag => read(p),
@@ -514,6 +530,12 @@ CASES = {
     "enum_spec_return": (ENUM_RETURN, 42),
     "enum_spec_right": (ENUM_RETURN.replace("Choice.left", "Choice.right"), 42),
     "context_empty_literal": (CONTEXT_CALL.replace("%c fn", "%{} fn").replace("where c: Type.vars.Closure", ""), 42),
+    "conditional_wrong_capacity": (CAPACITY.replace("{ 41 }", "{ self.cap.* = 0usize; 41 }"), None),
+    "conditional_join": (CAPACITY.replace("if size + additional <= self.cap.* { 41 } else { self.cap.* = size + additional; 42 }", "let result = if size + additional <= self.cap.* { 41 } else { 42 } self.cap.* = size; result"), None),
+    "conditional_capacity": (CAPACITY, 42),
+    "conditional_fits": (CAPACITY.replace("grow(2usize)", "grow(1usize)"), 41),
+    "conditional_missing_method": (CAPACITY.replace("self.length()", "self.unknown()"), None),
+    "conditional_wrong_argument": (CAPACITY.replace("self.length() + additional", "self.length() + false"), None),
     "conditional": (COND, 42),
     "conditional_true": (COND.replace("n.ref, false", "n.ref, true"), 41),
     "conditional_wrong": (COND.replace("if flag { p.* }", "if flag { p.* = 0; p.* }"), None),
