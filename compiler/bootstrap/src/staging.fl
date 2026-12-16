@@ -1,5 +1,5 @@
 use body.{IntegerKind, ValueType}
-use lexer.{Input, expect, identifier, next, number, skip, string_literal, take}
+use lexer.{Input, expect, identifier, integer_token, next, skip, string_literal, take}
 use namespace.{Access, Argument, Constant, Namespace, Prefix, Target, TypeUse}
 use sources.Source;
 use std.prelude.*;
@@ -205,6 +205,10 @@ pub fn scan(s: Input, p: *usize, .depth: usize = 0usize, .guard: bool = false) {
         return;
     }
     let head = next(s, p);
+    if head == "-" {
+        let _ = next(s, p);
+        return;
+    }
     if head == "." {
         let _ = identifier(s, p);
     }
@@ -253,6 +257,9 @@ impl Table {
         if callable {
             expect(s, p, "(");
             while not take(s, p, ")") {
+                -- Ordinary inputs of a comptime definition are already
+                -- evaluated in this stage, including explicitly marked ones.
+                let _ = take(s, p, "comptime");
                 let variadic = take(s, p, "...");
                 let optional = not variadic and take(s, p, ".");
                 let pos = p.*;
@@ -699,7 +706,7 @@ impl Eval {
         locals: Slice<Local>,
         open: bool,
         depth: usize,
-        .hint: IntegerKind = .unsigned_size,
+        .hint: ?IntegerKind = null,
     ) -> Tuple<Value, usize> {
         var cursor = offset;
         let p = cursor.ref;
@@ -786,12 +793,20 @@ impl Eval {
             return (Value.new(.absent, owner, start), cursor) while token == "null";
             return (Value.new(.boolean, owner, start, .bits = (token == "true").as(u64)), cursor);
         }
-        number(s, token, start, hint) match {
-            (n, kind)? => {
+        let negative = token == "-";
+        let digits = if negative { next(s, probe.ref) } else { token }
+        integer_token(s, digits, start) match {
+            (n, explicit)? => {
                 p.* = probe;
-                return (Value.new(.integer(kind), owner, start, .bits = n), cursor);
+                let literal = Value.new(.literal(negative), owner, start, .bits = n);
+                let domain = if explicit.is_some() { explicit } else { hint }
+                let kind? = domain else { return (literal, cursor); }
+                return (literal.coerce(s, start, .integer(kind), false), cursor);
             },
-            null => {},
+            null =>
+                if negative {
+                    s.reject(start, "expected integer literal");
+                },
         }
         var look = start;
         if token != "?" and token != "*" {

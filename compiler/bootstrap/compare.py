@@ -1370,6 +1370,15 @@ fn main() -> i32 { take(42, .flag = false) }
     "defer_clause_wrong": (DEFER_CLAUSE.replace("keep<true>(true)", "keep<true>(42)"), None),
     "defer_clause_domain": (DEFER_CLAUSE.replace("where flag: bool", "where flag: i32").split("fn main")[0] + "fn main() -> i32 = 42;", None),
     "defer_clause_closed": (PICK_TYPE + "fn take(x: defer Pick(false)) -> i32 = x; fn main() -> i32 = take(42);", 42),
+    "ct_ordinary": (DEFER_INPUT.replace("pure comptime fn", "comptime fn"), 42),
+    "ct_ordinary_marked": (
+        "comptime fn f(comptime x: i32) -> i32 { x } const N: i32 = f(42); fn main() -> i32 { N }", 42),
+    "ct_ordinary_negative": (
+        "comptime fn f(x: i32) -> i32 { x } const N: i32 = f(-42); fn main() -> i32 { -N }", 42),
+    "ct_ordinary_overflow": (
+        "comptime fn f(x: i8) -> i8 { x } const N: i8 = f(-129); fn main() -> i32 { N.as(i32) }", None),
+    "ct_ordinary_wrong": (
+        "comptime fn f(comptime x: i32) -> i32 { x } const N: i32 = f(false); fn main() -> i32 { N }", None),
     "ct_if_type": (PICK_TYPE + "fn take(n: Pick(false)) -> i32 { n } fn main() -> i32 { take(42) }", 42),
     "ct_if_type_wrong": (PICK_TYPE + "fn take(n: Pick(true)) -> i32 { n } fn main() -> i32 { take(42) }", None),
     "ct_if_nested": (

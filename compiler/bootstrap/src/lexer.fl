@@ -152,7 +152,7 @@ pub fn identifier(s: Input, p: *usize) -> &s str {
     token
 }
 
-pub fn number(s: Input, token: str, pos: usize, hint: IntegerKind, .negative: bool = false) -> ?Tuple<u64, IntegerKind> {
+pub fn integer_token(s: Input, token: str, pos: usize) -> ?Tuple<u64, ?IntegerKind> {
     return null while not digit(at(token, 0));
     let base = if token.starts_with("0x") {
         16u64
@@ -192,11 +192,20 @@ pub fn number(s: Input, token: str, pos: usize, hint: IntegerKind, .negative: bo
     if not seen {
         s.reject(pos, "missing integer digits");
     }
-    var kind = hint;
+    var kind: ?IntegerKind = null;
     if i < token.len() {
         let suffix? = token.slice(i.as(u64), token.len().as(u64)) else { s.reject(pos, "invalid suffix"); }
         let explicit? = IntegerKind.parse(suffix) else { s.reject(pos, "unknown integer suffix"); }
         kind = explicit;
+    }
+    (value, kind)
+}
+
+pub fn number(s: Input, token: str, pos: usize, hint: IntegerKind, .negative: bool = false) -> ?Tuple<u64, IntegerKind> {
+    let (value, explicit)? = integer_token(s, token, pos) else { return null; }
+    let kind = explicit match {
+        k? => k,
+        null => hint,
     }
     let shift = 64u32 - kind.width() + if kind.signed() { 1u32 } else { 0u32 }
     if negative and not kind.signed() {

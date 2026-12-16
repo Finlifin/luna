@@ -586,7 +586,8 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 continue;
             }
             var probe = p;
-            if (not nested or implementation.is_some()) and attribute.is_none() and take(s, probe.ref, "pure") and take(s, probe.ref, "comptime") {
+            let _ = take(s, probe.ref, "pure");
+            if (not nested or implementation.is_some()) and attribute.is_none() and take(s, probe.ref, "comptime") {
                 expect(s, probe.ref, "fn");
                 implementation match {
                     i? => static_methods.push((i, scope.staged.len(), access)),
