@@ -1,10 +1,10 @@
 use animation.Motion;
 use interaction.{Interaction, Target}
-use layout.mount;
+use layout.{Orbit, hit, mount}
 use model.{Action, Binary, Calc, Memory, Unary, number}
-use paint.{Ink, draw}
+use silver_gui.{DesktopController, DirtyMask}
+
 use std.prelude.*;
-use styles.Palette;
 
 test calculator_session {
     var c = Calc.new();
@@ -40,10 +40,14 @@ test calculator_session {
 }
 
 test keypad_geometry_and_motion {
-    var pad = mount();
+    var app = mount();
+    var orbit = Orbit.new();
+    let _ = app.render_component(orbit.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
     for i in 1u32..34u32 {
-        let r? = pad.app.rect_of_tag(i) else { builtin.control.runtime_abort(); }
-        let tag? = pad.app.hit_test_tag(r.center()) else { builtin.control.runtime_abort(); }
+        let r? = app.rect_of_tag(i) else { builtin.control.runtime_abort(); }
+        let tag? = app.hit_test_tag(r.center()) else { builtin.control.runtime_abort(); }
         let slot = i - 1u32;
         let col = if slot == 31u32 {
             2u32
@@ -52,11 +56,11 @@ test keypad_geometry_and_motion {
         } else {
             slot % 5u32
         }
-        assert(r.x == col.as(f32) * 90.0f32);
-        assert(r.y == (slot / 5u32).as(f32) * 68.0f32);
+        assert(r.x == 22.0f32 + col.as(f32) * 90.0f32);
+        assert(r.y == 238.0f32 + (slot / 5u32).as(f32) * 68.0f32);
         assert(r.height == 58.0f32);
         assert(r.width == (slot == 30u32 or slot == 32u32).select(170.0f32, 80.0f32));
-        if tag != i or r.right() > 440.0f32 or r.bottom() > 466.0f32 {
+        if tag != i or r.right() > 462.0f32 or r.bottom() > 704.0f32 {
             builtin.control.runtime_abort();
         }
     }
@@ -151,43 +155,108 @@ test calculator_entry {
 }
 
 test orbit_render {
-    var pad = mount();
-    var calc = Calc.new();
-    calc.press(Action.digit('4'));
-    calc.press(Action.digit('2'));
-    var motion = Motion.new();
-    motion.intro = silver_gui.SpringState.at_rest(0.0f32);
-    var ink = Ink.new(605u32, 910u32)! {
+    var app = mount();
+    var orbit = Orbit.new();
+    orbit.calc.press(Action.digit('4'));
+    orbit.calc.press(Action.digit('2'));
+    orbit.motion.intro = silver_gui.SpringState.at_rest(0.0f32);
+    app.fit_surface(605u32, 910u32)! {
         _ => builtin.control.runtime_abort(),
     }
-    let palette = Palette.new(false);
-    var sheet = palette.keys();
-    draw(ink.ref, pad.ref, calc.ref, motion.ref, Interaction.default(), palette, sheet.ref)! {
+    let _ = app.render_component(orbit.ref)! {
         _ => builtin.control.runtime_abort(),
     }
-    assert(ink.view.hit(pad.ref, 78i32, 333i32) matches Target.key(0usize)?);
-    let dark = ink.canvas.pixel_srgb(0u32, 0u32);
+    assert(hit(app.ref, 78i32, 333i32) matches Target.key(0usize)?);
+    assert(hit(app.ref, 490i32, 150i32) matches Target.copy?);
+    assert(hit(app.ref, 90i32, 230i32) matches null);
+    let dark = app.pixel_srgb(0u32, 0u32);
     assert_eq(dark[0usize].*, 19u8);
-    let passes = pad.app.layout_passes();
-    let light = Palette.new(true);
-    var alternate = light.keys();
-    draw(ink.ref, pad.ref, calc.ref, motion.ref, Interaction.default(), light, alternate.ref)! {
+    let passes = app.layout_passes();
+    orbit.set_light(true);
+    let _ = app.render_component(orbit.ref)! {
         _ => builtin.control.runtime_abort(),
     }
-    let bright = ink.canvas.pixel_srgb(0u32, 0u32);
+    let bright = app.pixel_srgb(0u32, 0u32);
     assert_eq(bright[0usize].*, 245u8);
-    assert_eq(pad.app.layout_passes(), passes);
-    assert(ink.view.hit(pad.ref, 210i32, 230i32) matches null);
-    motion.reduced = true;
-    motion.impulse(Target.key(32usize));
-    assert(not motion.tick(0.016f32, Interaction.default()));
-    assert(motion.keys[32usize].*.pos() == 0.0f32);
-    ink.resize(726u32, 1092u32)! {
+    assert_eq(app.layout_passes(), passes);
+    let patches = app.incremental_patches();
+    orbit.motion.impulse(Target.key(32usize));
+    let _ = app.animate(orbit.ref)! {
         _ => builtin.control.runtime_abort(),
     }
-    assert_eq(ink.atlas.entry_count(), 0usize);
-    draw(ink.ref, pad.ref, calc.ref, motion.ref, Interaction.default(), light, alternate.ref)! {
+    assert_eq(app.incremental_patches(), patches);
+    assert_eq(app.layout_passes(), passes);
+    orbit.calc.press(Action.binary(Binary.add));
+    orbit.calc.press(Action.digit('1'));
+    orbit.calc.press(Action.equals);
+    let _ = app.render_component(orbit.ref)! {
         _ => builtin.control.runtime_abort(),
     }
-    assert(ink.atlas.entry_count() > 0usize);
+    assert_eq(app.full_rebuilds(), 1u64);
+    assert(hit(app.ref, 90i32, 230i32) matches Target.history(0usize)?);
+    orbit.motion.reduced = true;
+    orbit.motion.impulse(Target.key(32usize));
+    assert(not orbit.motion.tick(0.016f32, Interaction.default()));
+    assert(orbit.motion.keys[32usize].*.pos() == 0.0f32);
+    app.fit_surface(726u32, 1092u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let _ = app.render_component(orbit.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(hit(app.ref, 94i32, 401i32) matches Target.key(0usize)?);
+}
+
+test bound_display_keeps_the_keypad_mounted {
+    var app = mount();
+    var orbit = Orbit.new();
+    app.fit_surface(605u32, 910u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    orbit.motion.intro = silver_gui.SpringState.at_rest(0.0f32);
+    let _ = app.render_component(orbit.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let passes = app.layout_passes();
+    let slots = app.allocated_slots();
+    var changed = DirtyMask.empty();
+    changed.mark(layout.DISPLAY);
+    orbit.calc.press(Action.digit('5'));
+    orbit.apply_dirty(app.ref, changed)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let _ = app.animate(orbit.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert_eq(app.incremental_patches(), 1u64);
+    assert_eq(app.layout_passes(), passes);
+    assert_eq(app.allocated_slots(), slots);
+    let partial = app.encode_ppm_rgb();
+    var fresh = mount();
+    fresh.fit_surface(605u32, 910u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let _ = fresh.render_component(orbit.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let full = fresh.encode_ppm_rgb();
+    assert_eq(partial.len(), full.len());
+    for i in 0usize..full.len() {
+        if partial[i].* != full[i].* {
+            builtin.control.runtime_abort();
+        }
+    }
+    orbit.calc.press(Action.binary(Binary.add));
+    orbit.calc.press(Action.digit('1'));
+    orbit.calc.press(Action.equals);
+    changed.mark(layout.HISTORY);
+    orbit.apply_dirty(app.ref, changed)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let _ = app.animate(orbit.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert_eq(app.full_rebuilds(), 1u64);
+    assert_eq(app.layout_passes(), passes + 1u64);
+    assert(hit(app.ref, 90i32, 230i32) matches Target.history(0usize)?);
 }

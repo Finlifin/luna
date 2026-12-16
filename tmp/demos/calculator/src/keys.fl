@@ -1,5 +1,6 @@
 use interaction.{Interaction, Target}
 use model.{Action, Binary, Memory, Unary}
+use silver_gui.Visual;
 use silver_gui.style.{HOVER, PRESSED, SELECTED}
 use silver_gui.{Appearance, Component, UiNode, button, theme_ctx}
 use std.prelude.*;
@@ -7,16 +8,16 @@ use styles.{KeyRole, KeyStyles}
 
 const KEY_COUNT: usize = 33usize;
 
-struct KeyButton {
+struct KeySpec {
     slot: usize,
     label: str,
     action: Action,
 }
 
-derive Clone, Copy for KeyButton;
+derive Clone, Copy for KeySpec;
 
-impl KeyButton {
-    fn all() -> Array<KeyButton, KEY_COUNT> {
+impl KeySpec {
+    fn all() -> Array<KeySpec, KEY_COUNT> {
         let specs =
             [
                 ("MC", Action.memory(Memory.clear)),
@@ -53,11 +54,11 @@ impl KeyButton {
                 (".", Action.decimal),
                 ("=", Action.equals),
             ];
-        Array<KeyButton, KEY_COUNT>
+        Array<KeySpec, KEY_COUNT>
             .from_fn(
                 |i| {
                     let (label, action) = specs[i].*;
-                    KeyButton { slot: i, label: label, action: action }
+                    KeySpec { slot: i, label: label, action: action }
                 },
             )
     }
@@ -95,9 +96,30 @@ impl KeyButton {
     }
 }
 
+struct KeyButton {
+    key: KeySpec,
+    style: Appearance,
+    fx: Visual,
+    degrees: bool,
+}
+
 impl Component for KeyButton {
     fn view(*self) -> #[theme_ctx] UiNode {
-        let key = self.*;
-        button { key.label, tag: key.tag(), height: 58px, grid_col_span: key.span() }#
+        let key = self.key.*;
+        let fx = self.fx.*;
+        let title = if key.action == Action.angle and not self.degrees.* { "RAD" } else { key.label }
+        button {
+            title,
+            tag: key.tag(),
+            binding: key.tag(),
+            watch: key.slot.as(u8),
+            height: 58px,
+            grid_col_span: key.span(),
+            appearance: self.style.*,
+            motion_slot: key.tag(),
+            visual: fx,
+            single_line: true,
+            text_align: 0.5f32,
+        }#
     }
 }

@@ -127,6 +127,7 @@ struct Calc {
     fault: bool,
     history: Array<f64, 3>,
     count: usize,
+    history_version: u64,
 }
 
 impl Calc {
@@ -143,6 +144,7 @@ impl Calc {
             fault: false,
             history: [0.0f64, 0.0f64, 0.0f64],
             count: 0usize,
+            history_version: 0u64,
         }
     }
 
@@ -177,6 +179,7 @@ impl Calc {
     }
 
     fn save(*self) {
+        self.history_version.* += 1u64;
         self.history[2].* = self.history[1].*;
         self.history[1].* = self.history[0].*;
         self.history[0].* = self.value.*;

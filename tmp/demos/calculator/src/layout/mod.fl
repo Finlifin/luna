@@ -1,0 +1,274 @@
+mod effects;
+mod controller;
+
+use animation.Motion;
+use layout.effects.{RESULT, SATELLITE}
+use interaction.{Interaction, Target}
+use keys.{KEY_COUNT, KeyButton, KeySpec}
+use model.{Action, Calc, number}
+use silver_gui.Animator;
+use silver_gui.style.linear_rgb;
+use silver_gui.{Appearance, Component, LogicalInsets, SilverApp, Theme, UiChildren, UiNode, Vec2, grid, hbox, label, theme_ctx, vbox, window_config}
+use std.prelude.*;
+use styles.{KeyStyles, Palette}
+
+const W: u32 = 484u32;
+const H: u32 = 728u32;
+const COLUMNS: usize = 5usize;
+const DISPLAY: u8 = KEY_COUNT.as(u8) + 1u8;
+const HISTORY: u8 = DISPLAY + 1u8;
+const THEME: u8 = HISTORY + 1u8;
+const MEMORY_TEXT: u32 = THEME.as(u32) + 1u32;
+const EXPRESSION_TEXT: u32 = MEMORY_TEXT + 1u32;
+const COPY_TEXT: u32 = EXPRESSION_TEXT + 1u32;
+const COPY_TAG: u32 = KEY_COUNT.as(u32) + 1u32;
+const HISTORY_START: u32 = COPY_TAG + 1u32;
+
+fn mount() -> SilverApp {
+    let cfg = window_config { title: "Orbit", width: W, height: H, scale_factor: 1.0f32, target_hz: 60u32 }
+    var theme = Theme.silver_dark();
+    theme.use_squircle = false;
+    SilverApp.new_wgpu_fallback(cfg, theme)! {
+        _ => builtin.control.runtime_abort(),
+    }
+}
+
+fn hit(app: *SilverApp, x: i32, y: i32) -> ?Target {
+    let tag? = app.surface_hit(Vec2.new(x.as(f32), y.as(f32))) else { return null; }
+    target_of(tag)
+}
+
+fn target_of(tag: u32) -> ?Target {
+    return null while tag == 0u32;
+    return Target.copy while tag == COPY_TAG;
+    return Target.history((tag - HISTORY_START).as(usize)) while tag >= HISTORY_START;
+    Target.key(tag.as(usize) - 1usize)
+}
+
+struct Orbit {
+    light: bool,
+    calc: Calc,
+    input: Interaction,
+    motion: Motion,
+    keys: Array<KeySpec, KEY_COUNT>,
+    palette: Palette,
+    sheet: KeyStyles,
+}
+
+impl Orbit {
+    fn new() -> Self {
+        let palette = Palette.new(false);
+        Orbit {
+            light: false,
+            calc: Calc.new(),
+            input: Interaction.default(),
+            motion: Motion.new(),
+            keys: KeySpec.all(),
+            palette: palette,
+            sheet: palette.keys(),
+        }
+    }
+
+    fn set_light(*self, light: bool) {
+        self.light.* = light;
+        let palette = Palette.new(light);
+        self.palette.* = palette;
+        self.sheet.* = palette.keys();
+    }
+
+    fn target(*self, action: Action) -> ?Target {
+        for i in 0usize..KEY_COUNT {
+            return Target.key(i) while self.keys[i].*.action == action;
+        }
+        null
+    }
+
+    fn key_view(*self, i: usize) -> #[theme_ctx] UiNode {
+        let key = self.keys[i].*;
+        let style = key.appearance(self.sheet, self.input.*, self.calc.op.*);
+        var control = KeyButton { key: key, style: style, fx: self.key_effect(i, style), degrees: self.calc.degrees.* }
+        control.view()#
+    }
+
+    fn keypad(*self) -> #[theme_ctx] UiNode {
+        var buttons = UiChildren.with_capacity(KEY_COUNT);
+        for i in 0usize..KEY_COUNT {
+            buttons.push(self.key_view(i)#);
+        }
+        grid { width: 440px, height: 466px, grid_cols: COLUMNS.as(u16), gap: 10.0f32, buttons }
+    }
+
+    fn history(*self) -> #[theme_ctx] UiNode {
+        let p = self.palette.*;
+        var items = UiChildren.with_capacity(self.calc.count.*);
+        for i in 0usize..self.calc.count.* {
+            let value = number(self.calc.history[i].*);
+            let over = self.input.hovered(Target.history(i));
+            let style = Appearance.empty().rounded(14.0f32).fill(if over { p.raised } else { p.panel });
+            items
+                .push(
+                    hbox {
+                        width: 144px,
+                        height: 38px,
+                        appearance: style,
+                        tag: HISTORY_START + i.as(u32),
+                        watch: HISTORY,
+                        label { "↶", width: 34px, height: 38px, font_px: 16u16, color: linear_rgb(p.muted), single_line: true, text_align: 0.5f32 }#,
+                        label {
+                            value.as_str(),
+                            width: 94px,
+                            height: 38px,
+                            font_px: 16u16,
+                            color: linear_rgb(p.muted),
+                            single_line: true,
+                            text_align: 1.0f32,
+                        }#,
+                    },
+                );
+        }
+        hbox { binding: HISTORY.as(u32), watch: HISTORY, width: 440px, height: 38px, gap: 4.0f32, items }
+    }
+
+    fn header(*self) -> #[theme_ctx] UiNode {
+        let p = self.palette.*;
+        let copy = self.copy_label();
+        hbox {
+            width: 440px,
+            height: 24px,
+            hbox {
+                width: 34px,
+                height: 24px,
+                padding: 2.0f32,
+                hbox {
+                    width: 20px,
+                    height: 20px,
+                    padding: 6.0f32,
+                    appearance: Appearance.empty().fill(p.surface).rounded(10.0f32).border(p.accent, 4.0f32),
+                    hbox {
+                        width: 8px,
+                        height: 8px,
+                        bg: linear_rgb(p.secondary),
+                        radius: 4.0f32,
+                        motion_slot: SATELLITE,
+                        visual: self.sample(SATELLITE),
+                    },
+                },
+            },
+            label { "O R B I T", width: 322px, height: 24px, font_px: 15u16, color: linear_rgb(p.text), single_line: true }#,
+            label {
+                copy,
+                binding: COPY_TEXT,
+                width: 80px,
+                height: 24px,
+                font_px: 12u16,
+                color: linear_rgb(p.muted),
+                single_line: true,
+                text_align: 1.0f32,
+            }#,
+        }
+    }
+
+    fn copy_label(*self) -> str = if self.input.*.copied { "COPIED" } else { "COPY  ↗" }
+
+    fn memory_label(*self) -> String {
+        if self.calc.memory.* == 0.0f64 {
+            String.new()
+        } else {
+            let m = number(self.calc.memory.*);
+            std.fmt.format("M   {}", m.as_str())
+        }
+    }
+
+    fn expression_label(*self) -> String {
+        self.calc.op.* match {
+            op? => {
+                let a = number(self.calc.lhs.*);
+                std.fmt.format("{}  {}", a.as_str(), op.symbol())
+            },
+            null => std.fmt.format("{}", self.calc.previous.as_str()),
+        }
+    }
+
+    fn refresh_display(*self, app: *SilverApp) -> !silver_gui.GuiErr void {
+        let p = self.palette.*;
+        let memory = self.memory_label();
+        let expression = self.expression_label();
+        let result = self.calc.display();
+        app.set_label(COPY_TEXT, self.copy_label(), linear_rgb(p.muted))!;
+        app.set_label(MEMORY_TEXT, memory.as_str(), linear_rgb(p.accent))!;
+        app.set_label(EXPRESSION_TEXT, expression.as_str(), linear_rgb(p.secondary))!;
+        app.set_label(DISPLAY.as(u32), result.as_str(), linear_rgb(if self.calc.fault.* { p.warning } else { p.text }))!;
+    }
+
+    fn display(*self) -> #[theme_ctx] UiNode {
+        let p = self.palette.*;
+        let memory = self.memory_label();
+        let expression = self.expression_label();
+        let display = self.calc.display();
+        let ink = if self.calc.fault.* { p.warning } else { p.text }
+        vbox {
+            width: 440px,
+            height: 147px,
+            tag: COPY_TAG,
+            watch: DISPLAY,
+            self.header()#,
+            hbox { height: 14px },
+            hbox {
+                width: 440px,
+                height: 28px,
+                gap: 40.0f32,
+                label {
+                    memory.as_str(),
+                    binding: MEMORY_TEXT,
+                    width: 150px,
+                    height: 28px,
+                    font_px: 15u16,
+                    color: linear_rgb(p.accent),
+                    single_line: true,
+                }#,
+                label {
+                    expression.as_str(),
+                    binding: EXPRESSION_TEXT,
+                    width: 246px,
+                    height: 28px,
+                    font_px: 19u16,
+                    color: linear_rgb(p.secondary),
+                    single_line: true,
+                    text_align: 1.0f32,
+                }#,
+            },
+            label {
+                display.as_str(),
+                binding: DISPLAY.as(u32),
+                width: 436px,
+                height: 70px,
+                font_px: 63u16,
+                color: linear_rgb(ink),
+                single_line: true,
+                text_align: 1.0f32,
+                motion_slot: RESULT,
+                visual: self.sample(RESULT),
+            }#,
+        }
+    }
+}
+
+impl Component for Orbit {
+    fn view(*self) -> #[theme_ctx] UiNode {
+        let p = self.palette.*;
+        vbox {
+            binding: THEME.as(u32),
+            padding: 22.0f32,
+            bg: linear_rgb(p.surface),
+            self.display()#,
+            self.history()#,
+            vbox {
+                width: 440px,
+                height: 31px,
+                padding: LogicalInsets.symmetric(0.0f32, 15.0f32),
+                hbox { width: 440px, height: 1px, bg: linear_rgb(p.line) },
+            },
+            self.keypad()#,
+        }
+    }
+}

@@ -28,10 +28,10 @@ tmp/demos/calculator/run.sh
 ## 实现和验证
 
 - model.fl 按 Action 分派计算和快捷键。interaction.fl 保存交互状态。keys.fl 定义 KeyButton 组件和按键表，布局、绘制与输入共享同一份数据。
-- layout.fl 挂载 33 键，按窗口等比居中，用相同变换做命中测试。
+- layout.fl 的 Orbit 组件包含显示区、动态历史行和按键网格。Silver 负责布局、缩放与命中。
 - styles.fl 定义色板和分层选择器。animation.fl 管理弹簧时间，effects.fl 把采样值映射为颜色与几何效果。
-- paint.fl 使用 Silver 的 TrueType 图集和 RasterCanvas，按实际像素绘制。字号不随按压变化。
-- main.fl 通过 silver_desktop 使用 silver_window 的 Wayland 帧回调。帧空闲时阻塞等待事件。
+- SilverApp.render_component 完成首次挂载。数字、记忆、表达式与复制状态通过 set_label 更新。历史条目和按键通过 patch_binding 更新对应的子树。纯动画帧通过 animate 采样已挂载的视觉属性，按受影响的区域重绘。
+- main.fl 实现 DesktopController。Silver 的 DesktopSession 按 watch 分派交互和状态更新，等待 Wayland 帧回调，空闲时阻塞。详见 [Silver 调度说明](../../../packages/silver_gui/SCHEDULING.md)。
 
 ```bash
 target/cargo/debug/luna test tmp/demos/calculator

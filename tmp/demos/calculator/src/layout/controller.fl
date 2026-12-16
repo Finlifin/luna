@@ -1,0 +1,131 @@
+use std.prelude.*;
+use interaction.Target;
+use layout.{DISPLAY, HISTORY, Orbit, THEME, target_of}
+use model.Action;
+
+use keys.KEY_COUNT;
+use silver_desktop.{DesktopWindow}
+use silver_gui.{Component, DesktopController, DirtyMask, GuiErr, SilverApp, WidgetEvent, theme_ctx}
+
+fn mark_target(pending: *DirtyMask, target: ?Target) {
+    target match {
+        .key(i)? => pending.mark(i.as(u8)),
+        .history(_)? => pending.mark(HISTORY),
+        _ => {},
+    }
+}
+
+impl Orbit {
+    fn activate(*self, target: Target, win: *DesktopWindow, pending: *DirtyMask) {
+        self.input.copied.* = false;
+        let before = self.calc.op.*;
+        let degrees = self.calc.degrees.*;
+        let history = self.calc.history_version.*;
+        target match {
+            .copy => {
+                let text = self.calc.display();
+                self.input.copied.* = win.set_clipboard(text.as_str());
+            },
+            .key(slot) => self.calc.press(self.keys[slot].*.action),
+            .history(index) => self.calc.press(Action.history(index)),
+        }
+        pending.mark(DISPLAY);
+        if history != self.calc.history_version.* {
+            pending.mark(HISTORY);
+        }
+        if before is op? do {
+            mark_target(pending, self.target(Action.binary(op)));
+        }
+        if self.calc.op.* is op? do {
+            mark_target(pending, self.target(Action.binary(op)));
+        }
+        if degrees != self.calc.degrees.* {
+            mark_target(pending, self.target(Action.angle));
+        }
+        self.motion.impulse(target);
+    }
+}
+
+impl DesktopController for Orbit {
+    fn input(*self, event: WidgetEvent, win: *DesktopWindow, pending: *DirtyMask) -> bool {
+        event match {
+            .hover_tag(tag) => {
+                mark_target(pending, self.input.hover.*);
+                self.input.hover.* = tag match {
+                    t? => target_of(t),
+                    null => null,
+                }
+                mark_target(pending, self.input.hover.*);
+            },
+            .press_tag(tag) => {
+                mark_target(pending, self.input.held.*);
+                self.input.held.* = tag match {
+                    t? => target_of(t),
+                    null => null,
+                }
+                mark_target(pending, self.input.held.*);
+            },
+            .action(tag) => {
+                let target? = target_of(tag) else { return true; }
+                self.activate(target, win, pending);
+            },
+            .desktop_key(key, _) => {
+                let action = key match {
+                    .enter => Action.equals,
+                    .backspace => Action.erase,
+                    .escape or .delete => Action.clear,
+                    _ => return true,
+                }
+                let target? = self.target(action) else { return true; }
+                self.activate(target, win, pending);
+            },
+            .text_char(ch) => {
+                if ch == 't' {
+                    self.set_light(not self.light.*);
+                    pending.mark(THEME);
+                } else if ch == 'm' {
+                    self.motion.reduced.* = not self.motion.reduced.*;
+                } else if ch == 'q' {
+                    return false;
+                } else if ch == 'x' {
+                    self.activate(Target.copy, win, pending);
+                } else {
+                    let action? = Action.shortcut(ch) else { return true; }
+                    let target? = self.target(action) else { return true; }
+                    self.activate(target, win, pending);
+                }
+            },
+            _ => {},
+        }
+        true
+    }
+
+    fn tick(*self, dt: f32) -> bool = self.motion.tick(dt, self.input.*);
+
+    fn apply_dirty(*self, app: *SilverApp, mask: DirtyMask) -> !GuiErr void {
+        let theme = app.theme();
+        if mask.is_dirty(THEME) {
+            let root = self.view()# {
+                theme_ctx() => theme,
+            }
+            app.patch_binding(THEME.as(u32), root)!;
+            return;
+        }
+        if mask.is_dirty(DISPLAY) {
+            self.refresh_display(app)!;
+        }
+        if mask.is_dirty(HISTORY) {
+            let history = self.history()# {
+                theme_ctx() => theme,
+            }
+            app.patch_binding(HISTORY.as(u32), history)!;
+        }
+        for i in 0usize..KEY_COUNT {
+            continue while not mask.is_dirty(i.as(u8));
+            let button = self.key_view(i)# {
+                theme_ctx() => theme,
+            }
+            app.patch_binding(self.keys[i].*.tag(), button)!;
+        }
+    }
+}

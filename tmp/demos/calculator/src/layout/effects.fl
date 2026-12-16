@@ -1,0 +1,41 @@
+use keys.KEY_COUNT;
+use layout.{COLUMNS, Orbit}
+use model.PI;
+use silver_gui.style.linear_rgb;
+use silver_gui.{Animator, Appearance, Visual}
+use std.prelude.*;
+
+const RESULT: u32 = KEY_COUNT.as(u32) + 1u32;
+const SATELLITE: u32 = RESULT + 1u32;
+
+impl Orbit {
+    fn key_effect(*self, i: usize, style: Appearance) -> Visual {
+        let pressure = self.motion.keys[i].*.pos();
+        let intro = self.motion.intro.*.pos();
+        let tint = self.palette.*.text;
+        let color = linear_rgb(style.background.unwrap_or(tint));
+        Visual {
+            x: 0.0f32,
+            y: intro * (11.0f32 + (i / COLUMNS).as(f32) * 1.7f32),
+            inset: pressure * 3.0f32,
+            tint: color.lerp_oklab(linear_rgb(tint), pressure * 0.15f32),
+        }
+    }
+}
+
+impl Animator for Orbit {
+    fn sample(*self, slot: u32) -> Visual {
+        let roll = self.motion.roll.*.pos();
+        return Visual.offset(0.0f32, -9.0f32 * roll) while slot == RESULT;
+        if slot == SATELLITE {
+            let phase = roll * PI.as(f32) * 2.0f32 - PI.as(f32) * 0.25f32;
+            return Visual.offset(phase.cos() * 11.5f32, phase.sin() * 11.5f32);
+        }
+        if slot == 0u32 or slot > KEY_COUNT.as(u32) {
+            builtin.control.runtime_abort();
+        }
+        let i = slot.as(usize) - 1usize;
+        let style = self.keys[i].*.appearance(self.sheet, self.input.*, self.calc.op.*);
+        self.key_effect(i, style)
+    }
+}

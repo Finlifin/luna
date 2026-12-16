@@ -5,10 +5,6 @@ pub const PACKAGE = {
     entry: "src/main.fl",
     implicit_prelude: false,
     dependencies: {
-        silver_text: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_text" },
-        silver_raster: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_raster" },
-        wgpu_kit: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/wgpu_kit" },
-
         std: { namespace: "lang.flurry" },
         silver_gui: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_gui" },
         silver_desktop: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_desktop" },
