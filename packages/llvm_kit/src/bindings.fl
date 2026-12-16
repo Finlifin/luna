@@ -146,6 +146,15 @@ typealias LLVMCountStructElementTypesFn =
 typealias LLVMBuildExtractValueFn =
     ^attrs.abi(.c)
     unsafe fn(Handle, Handle, u32, *u8) -> Handle;
+typealias LLVMGetUndefFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> Handle;
+typealias LLVMStructGetTypeAtIndexFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, u32) -> Handle;
+typealias LLVMBuildInsertValueFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, u32, *u8) -> Handle;
 typealias LLVMBuildRetFn =
     ^attrs.abi(.c)
     unsafe fn(Handle, Handle) -> Handle;
@@ -257,6 +266,9 @@ pub struct Llvm {
     LLVMConstStructInContext: Binding<LLVMConstStructInContextFn>,
     LLVMCountStructElementTypes: Binding<LLVMCountStructElementTypesFn>,
     LLVMBuildExtractValue: Binding<LLVMBuildExtractValueFn>,
+    LLVMGetUndef: Binding<LLVMGetUndefFn>,
+    LLVMStructGetTypeAtIndex: Binding<LLVMStructGetTypeAtIndexFn>,
+    LLVMBuildInsertValue: Binding<LLVMBuildInsertValueFn>,
     LLVMBuildRet: Binding<LLVMBuildRetFn>,
     LLVMVerifyModule: Binding<LLVMVerifyModuleFn>,
     LLVMPrintModuleToString: Binding<LLVMPrintModuleToStringFn>,
@@ -438,6 +450,15 @@ impl Llvm {
                 _ => return error LlvmErr.Symbol,
             },
             LLVMBuildExtractValue: lib.require("LLVMBuildExtractValue", LLVMBuildExtractValueFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetUndef: lib.require("LLVMGetUndef", LLVMGetUndefFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMStructGetTypeAtIndex: lib.require("LLVMStructGetTypeAtIndex", LLVMStructGetTypeAtIndexFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildInsertValue: lib.require("LLVMBuildInsertValue", LLVMBuildInsertValueFn)! {
                 _ => return error LlvmErr.Symbol,
             },
             LLVMBuildRet: lib.require("LLVMBuildRet", LLVMBuildRetFn)! {

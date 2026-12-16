@@ -19,7 +19,8 @@ handles or mutate the module through foreign calls while using safe wrappers.
 `Context.structure` create opaque pointers and unpacked literal structures.
 `Function.global_bytes` copies UTF-8 bytes including embedded zeros into a
 private constant and appends a terminator. `Function.constant_struct` groups
-constants. `Builder.extract` checks the structure and field index.
+constants. `Builder.aggregate` validates all runtime fields before emitting
+insertions in layout order. `Builder.extract` checks the structure and field index.
 `Function.constant` now returns `!LlvmErr Value` because the function result
 can be noninteger. `Module.function` accepts
 parameters with a common result and argument type. `Module.declare` accepts

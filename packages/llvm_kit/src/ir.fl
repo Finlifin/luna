@@ -453,6 +453,31 @@ impl Builder {
         Value { module: lhs.module, function: lhs.function, raw: raw }
     }
 
+    pub fn aggregate(*self, owner: Function, ty: LlvmType, fields: Slice<Value>) -> &owner !LlvmErr Value {
+        self.check_open()!;
+        let block = self.block.*;
+        return error LlvmErr.FunctionMismatch while block.module != owner.module or block.function != owner.raw;
+        return error LlvmErr.ContextMismatch while ty.context.raw.* != owner.module.context.*.raw.*;
+        let api = owner.module.context.*.api.*;
+        let kind = unsafe { api.LLVMGetTypeKind.get()(ty.raw) }
+        return error LlvmErr.Parameter while kind != 10i32;
+        let count = unsafe { api.LLVMCountStructElementTypes.get()(ty.raw) }
+        return error LlvmErr.Parameter while fields.len() != count.as(usize);
+
+        -- Validate every operand before changing the instruction stream.
+        for i in 0usize..fields.len() {
+            let field = fields[i].*;
+            self.check(field)!;
+            let valid = unsafe { api.LLVMTypeOf.get()(field.raw) == api.LLVMStructGetTypeAtIndex.get()(ty.raw, i.as(u32)) }
+            return error LlvmErr.Width while not valid;
+        }
+        var raw = unsafe { api.LLVMGetUndef.get()(ty.raw) }
+        for i in 0usize..fields.len() {
+            raw = unsafe { api.LLVMBuildInsertValue.get()(self.raw.*, raw, fields[i].raw.*, i.as(u32), "\0".ptr()) }
+        }
+        Value { module: owner.module, function: owner.raw, raw: raw }
+    }
+
     pub fn extract(*self, value: Value, index: u32) -> &value !LlvmErr Value {
         self.check(value)!;
         let api = value.module.context.*.api.*;

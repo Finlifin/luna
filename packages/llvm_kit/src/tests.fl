@@ -318,7 +318,17 @@ fn aggregates() -> !LlvmErr void {
     let nonconstant = [arg];
     expect(g.constant_struct(nonconstant.as_slice()) matches error LlvmErr.Parameter);
     let builder = g.entry().builder();
-    builder.ret(builder.extract(arg, 1u32)!)!;
+    let address = builder.extract(arg, 0u32)!;
+    let size = builder.extract(arg, 1u32)!;
+    let values = [address, size];
+    let wrong = [address, address];
+    expect(builder.aggregate(g, word, values.as_slice()) matches error LlvmErr.Parameter);
+    expect(builder.aggregate(g, pair, nonconstant.as_slice()) matches error LlvmErr.Parameter);
+    expect(builder.aggregate(g, pair, wrong.as_slice()) matches error LlvmErr.Width);
+    expect(builder.aggregate(g, pair, parts.as_slice()) matches error LlvmErr.FunctionMismatch);
+    let rebuilt = builder.aggregate(g, pair, values.as_slice())!;
+    builder.ret(builder.extract(rebuilt, 1u32)!)!;
+    expect(builder.aggregate(g, pair, values.as_slice()) matches error LlvmErr.Terminated);
     m.verify()!;
     let ir = m.ir();
     expect(ir.as_str()!.contains("private unnamed_addr constant [5 x i8]"));
