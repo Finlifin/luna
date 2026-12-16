@@ -28,6 +28,7 @@ impl Predicate {
 }
 
 pub enum ValueType {
+    pointer(usize),
     optional(usize),
     nominal(usize),
     text,
@@ -38,6 +39,9 @@ pub enum ValueType {
 derive Clone, Copy, Eq for ValueType;
 
 pub enum Op {
+    address(usize, usize),
+    field_address(usize, usize, ValueType, usize),
+    deref(usize, ValueType),
     absent(usize),
     present(usize, usize),
     aggregate(usize, usize, usize),
@@ -109,6 +113,9 @@ impl Body {
     fn emit(*self, op: Op) -> usize {
         let index = self.ops.len();
         let ty: ValueType = op match {
+            .address(_, id) => .pointer(id),
+            .field_address(_, _, _, id) => .pointer(id),
+            .deref(_, ty) => ty,
             .absent(id) => .optional(id),
             .present(id, _) => .optional(id),
             .aggregate(id, _, _) => .nominal(id),
@@ -148,6 +155,9 @@ impl Display for Body {
             for i in block.first..end {
                 output.write_str(std.fmt.format(" (value {} ", i).as_str())!;
                 let text = self.ops[i].* match {
+                    .address(slot, _) => std.fmt.format("(address {})", slot),
+                    .field_address(base, index, _, _) => std.fmt.format("(field-address {} {})", base, index),
+                    .deref(base, _) => std.fmt.format("(deref {})", base),
                     .load(slot, _, consume) => if consume { std.fmt.format("(move {})", slot) } else { std.fmt.format("(load {})", slot) },
                     .store(slot, value) => std.fmt.format("(store {} {})", slot, value),
                     .tag(id, value) => std.fmt.format("(tag {} {})", id, value),

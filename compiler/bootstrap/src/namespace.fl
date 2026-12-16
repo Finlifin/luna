@@ -61,10 +61,19 @@ struct TypeNode {
     pos: usize,
     path: String,
     arity: usize,
-    optional: bool,
+    prefix: Prefix,
 }
 
+enum Prefix {
+    plain,
+    pointer,
+    optional,
+}
+
+derive Clone, Copy, Eq for Prefix;
+
 enum TypeHead {
+    pointer,
     optional,
     primitive(ValueType),
     parameter(usize),
@@ -73,7 +82,8 @@ enum TypeHead {
 
 impl TypeNode {
     fn bind(*self, scope: *Namespace, files: Slice<Source>, owner: usize, parent: ?usize) -> TypeHead {
-        return .optional while self.optional.*;
+        return .optional while self.prefix.* == Prefix.optional;
+        return .pointer while self.prefix.* == Prefix.pointer;
         let path = self.path.as_str();
         let count = self.arity.*;
         parent match {
@@ -119,9 +129,12 @@ impl TypeUse {
             s.reject(offset, "type nesting limit");
         }
         var p = offset;
-        if take(s, p.ref, "?") {
+        let address = take(s, p.ref, "*");
+        if address or take(s, p.ref, "?") {
             p = self.expression(s, p, depth + 1usize);
-            self.nodes.push(TypeNode { pos: offset, path: String.new(), arity: 1usize, optional: true });
+            self
+                .nodes
+                .push(TypeNode { pos: offset, path: String.new(), arity: 1usize, prefix: if address { Prefix.pointer } else { Prefix.optional } });
             return p;
         }
         let name = identifier(s, p.ref);
@@ -140,13 +153,16 @@ impl TypeUse {
                 expect(s, p.ref, ",");
             }
         }
-        self.nodes.push(TypeNode { pos: pos, path: path, arity: arity, optional: false });
+        self.nodes.push(TypeNode { pos: pos, path: path, arity: arity, prefix: .plain });
         p
     }
 
-    fn receiver(pos: usize) -> Self {
+    fn receiver(pos: usize, address: bool) -> Self {
         let nodes = Vec<TypeNode>.new();
-        nodes.push(TypeNode { pos: pos, arity: 0usize, optional: false, path: String.from_str("Self") });
+        nodes.push(TypeNode { pos: pos, arity: 0usize, prefix: .plain, path: String.from_str("Self") });
+        if address {
+            nodes.push(TypeNode { pos: pos, arity: 1usize, prefix: .pointer, path: String.new() });
+        }
         TypeUse { nodes: nodes }
     }
 
@@ -175,7 +191,8 @@ impl TypeUse {
             }
             let base = stack.len() - node.arity.*;
             let ty = node.bind(scope, files, owner, parent) match {
-                .optional => ValueType.optional(scope.optional_type(stack[base].*)),
+                .optional => ValueType.optional(scope.wrapper(Origin.optional, stack[base].*)),
+                .pointer => ValueType.pointer(scope.wrapper(Origin.pointer, stack[base].*)),
                 .primitive(value) => value,
                 .parameter(j) => args[j].*,
                 .declaration(head) => {
@@ -202,6 +219,7 @@ pub struct Template {
 }
 
 pub enum Origin {
+    pointer,
     declared(usize),
     optional,
 }
@@ -367,23 +385,25 @@ impl Namespace {
         id
     }
 
-    fn optional_type(*self, inner: ValueType) -> usize {
+    fn wrapper(*self, kind: Origin, inner: ValueType) -> usize {
         for i in 0usize..self.definitions.len() {
             let d = self.definitions[i];
-            return i while d.origin.* == Origin.optional and d.args[0usize].* == inner;
+            return i while d.origin.* == kind and d.args[0usize].* == inner;
         }
         let args = Vec<ValueType>.new();
         args.push(inner);
         let fields = Vec<ValueType>.new();
-        fields.push(.boolean);
-        fields.push(inner);
+        if kind == Origin.optional {
+            fields.push(.boolean);
+            fields.push(inner);
+        }
         let id = self.definitions.len();
-        self.definitions.push(Definition { origin: .optional, args: args, fields: fields });
+        self.definitions.push(Definition { origin: kind, args: args, fields: fields });
         id
     }
 
     fn tag_width(*self, id: usize) -> ?u32 {
-        return null while self.definitions[id].origin.* == Origin.optional;
+        return null while self.definitions[id].origin.* == Origin.optional or self.definitions[id].origin.* == Origin.pointer;
         let decl = self.declaration(id);
         if decl.record.* { null } else { decl.width() }
     }
@@ -397,7 +417,7 @@ impl Namespace {
     fn declaration(*self, id: usize) -> &self *Template {
         let head = self.definitions[id].origin.* match {
             .declared(index) => index,
-            .optional => std.process.abort(),
+            _ => std.process.abort(),
         }
         self.templates[head]
     }

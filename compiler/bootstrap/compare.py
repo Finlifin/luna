@@ -38,6 +38,44 @@ def nested(expr):
 
 
 CASES = {
+    "brace_separator": (
+        "struct S { n: i32 } fn make() -> S = S { n: 42 } "
+        "fn main() -> i32 { let x = make(); x.n }", 42),
+    "pointer_field": (
+        "struct S { n: i32 } "
+        "fn get(p: *S) -> i32 = p.n.*; "
+        "fn main() -> i32 { let x = S { n: 42 }; get(x.ref) }", 42),
+    "pointer_receiver": (
+        "struct Pair { x: i32 } "
+        "impl Pair { "
+        "    fn new(x: i32) -> Self { Pair { x: x } } "
+        "    fn twice(self) -> i32 { self.x + self.x } "
+        "    fn read(*self) -> i32 = self.x.*; "
+        "} "
+        "fn main() -> i32 { let p = Pair.new(14); p.read() + p.twice() }", 42),
+    "optional_pointer": (
+        "fn f(p: ?*i32) -> i32 { p match { x? => x.*, null => 0 } } "
+        "fn main() -> i32 { let n = 42; f(n.ref) }", 42),
+    "borrow_scope": (
+        "struct S { n: i32 } fn f(x: S) -> i32 = x.n; fn main() -> i32 { let x = S { n: 21 }; let n = if true { let p = x.ref; p.n.* } else { 0 } n + f(x) }", 42),
+    "borrow_move": (
+        "struct S { n: i32 } "
+        "fn consume(x: S) -> i32 = x.n; "
+        "fn main() -> i32 { let x = S { n: 21 }; let p = x.ref; let n = consume(x); p.n.* + n }", None),
+    "borrow_unused": (
+        "struct S { n: i32 } "
+        "fn consume(x: S) -> i32 = x.n; "
+        "fn main() -> i32 { let x = S { n: 21 }; let p = x.ref; let n = p.n.*; consume(x) + n }", None),
+    "borrow_argument": (
+        "struct S { n: i32 } "
+        "fn f(p: *S, v: S) -> i32 = p.n.* + v.n; "
+        "fn main() -> i32 { let x = S { n: 21 }; f(x.ref, x) }", None),
+    "borrow_overwrite": (
+        "struct S { n: i32 } "
+        "fn consume(x: S) -> i32 = x.n; "
+        "fn main() -> i32 { var x = S { n: 21 }; let p = x.ref; x = S { n: 42 }; p.n.* }", None),
+    "local_escape": (
+        "fn bad() -> *i32 { let n = 42; n.ref } fn main() -> i32 = bad().*;", None),
     "methods": ({
         "main.fl": "use model.Pair; fn main() -> i32 = Pair.new(14).scale(3);",
         "model.fl": "impl Pair { pub fn new(x: i32) -> Self { Self { x: x } } "

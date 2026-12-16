@@ -97,6 +97,11 @@ pub fn representation(scope: *Namespace, files: Slice<Source>, packages: Slice<P
 
 fn nominal_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, id: usize) {
     let args = scope.definitions[id].args;
+    if scope.definitions[id].origin.* == Origin.pointer {
+        byte(h, 13u8);
+        type_term(h, scope, files, packages, args[0usize].*);
+        return;
+    }
     if scope.definitions[id].origin.* == Origin.optional {
         byte(h, 14u8);
         type_term(h, scope, files, packages, args[0usize].*);
@@ -140,6 +145,7 @@ fn nominal_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: S
 
 fn type_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, ty: ValueType) {
     ty match {
+        .pointer(child) => nominal_term(h, scope, files, packages, child),
         .optional(child) => nominal_term(h, scope, files, packages, child),
         .nominal(child) => nominal_term(h, scope, files, packages, child),
         .signed32 => primitive(h, 0u8, 16u32),
@@ -147,6 +153,8 @@ fn type_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: Slic
         .text => primitive(h, 0u8, 4u32),
     }
 }
+
+pub fn pointer_layout() -> Digest = unit("ptr");
 
 pub fn tag_layout(width: u32) -> Digest {
     let bits = std.fmt.format("{}", width);
@@ -162,6 +170,7 @@ pub fn structure(fields: Slice<ValueType>, layouts: Slice<?Digest>) -> Digest {
     let h = header("struct", fields.len());
     for i in 0usize..fields.len() {
         let field = fields[i].* match {
+            .pointer(_) => unit("ptr"),
             .optional(id) => layouts[id].*.unwrap(),
             .nominal(id) => layouts[id].*.unwrap(),
             .boolean => tag_layout(1u32),
@@ -175,6 +184,7 @@ pub fn structure(fields: Slice<ValueType>, layouts: Slice<?Digest>) -> Digest {
 
 fn direct(ty: ValueType, nominal: Slice<?Digest>) -> Digest {
     let repr = ty match {
+        .pointer(id) => nominal[id].*.unwrap(),
         .optional(id) => nominal[id].*.unwrap(),
         .nominal(id) => nominal[id].*.unwrap(),
         .text => node("repr", [inline_term(0u8, 4u32), text_layout()]),

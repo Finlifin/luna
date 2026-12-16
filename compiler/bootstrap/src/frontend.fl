@@ -1,6 +1,6 @@
 use body.{Body, Op, Predicate, ValueType}
 use lexer.{Input, expect, fail, identifier, next, number, skip, string_literal, take}
-use namespace.{Access, Namespace, Target, TypeUse}
+use namespace.{Access, Namespace, Origin, Target, TypeUse}
 use sources.Project;
 use sources.Source;
 use std.prelude.*;
@@ -25,6 +25,22 @@ fn precedence(token: str) -> usize {
     return 60usize while token == "+" or token == "-";
     return 40usize while token == "==" or token == "!=" or token == "<" or token == "<=" or token == ">" or token == ">=";
     0usize
+}
+
+-- Only a closing brace token can replace a statement separator. Skip
+-- comments with the lexer so braces in trivia cannot terminate expressions.
+fn separator(s: Input, start: usize, p: *usize) {
+    return while take(s, p, ";");
+    var cursor = start;
+    var closed = false;
+    skip(s, cursor.ref);
+    while cursor < p.* {
+        closed = next(s, cursor.ref) == "}";
+        skip(s, cursor.ref);
+    }
+    if not closed {
+        s.reject(p.*, "expected ';'");
+    }
 }
 
 enum Binding {
@@ -161,6 +177,7 @@ pub fn check(project: *Project) -> Program {
             let first = names.len();
             if not take(s, p.ref, ")") {
                 while true {
+                    let address = take(s, p.ref, "*");
                     let param_start = p;
                     let param = identifier(s, p.ref);
                     for j in first..names.len() {
@@ -175,8 +192,11 @@ pub fn check(project: *Project) -> Program {
                             s.reject(param_start, "invalid receiver");
                         }
                         receiver = true;
-                        types.push(TypeUse.receiver(param_start));
+                        types.push(TypeUse.receiver(param_start, address));
                     } else {
+                        if address {
+                            s.reject(param_start, "expected pointer receiver");
+                        }
                         expect(s, p.ref, ":");
                         types.push(TypeUse.parse(s, p.ref));
                     }
@@ -214,13 +234,19 @@ pub fn check(project: *Project) -> Program {
             while true {
                 let token = next(s, p.ref);
                 break while depth == 0usize and token == end;
-                if token == "{" {
+                if token == "{" or token == "(" or token == "[" {
                     depth += 1usize;
-                } else if token == "}" {
+                } else if token == "}" or token == ")" or token == "]" {
                     if depth == 0usize {
-                        s.reject(p, "unexpected closing brace");
+                        s.reject(p, "unexpected closing delimiter");
                     }
                     depth -= 1usize;
+                    if token == "}" and shorthand and depth == 0usize {
+                        var look = p;
+                        break while take(s, look.ref, "");
+                        let op = next(s, look.ref);
+                        break while precedence(op) == 0usize and op != "." and op != "?" and op != "match" and op != "else" and op != ";";
+                    }
                 }
             }
         }
@@ -252,6 +278,9 @@ pub fn check(project: *Project) -> Program {
             params.push(types[j].resolve(scope.ref, files, sig.owner.*, .subject = subject));
         }
         let result = sig.result.resolve(scope.ref, files, sig.owner.*, .subject = subject);
+        if contains_pointer(scope.ref, result) {
+            files[sig.owner.*].input().reject(sig.start.*, "pointer result requires a checked lifetime");
+        }
         decls
             .push(
                 Declaration {
@@ -275,7 +304,19 @@ pub fn check(project: *Project) -> Program {
     Program { scope: scope, params: params, decls: decls, bodies: bodies }
 }
 
+-- An address initially lasts for the expression that creates it. A
+-- binding extends its lifetime to scope exit, a call through its last argument.
+struct Loan {
+    address: usize,
+    source: usize,
+    owner: ?usize,
+    end: usize,
+}
+
+derive Clone, Copy for Loan;
+
 struct Resolver {
+    loans: Vec<Loan>,
     subject: ?usize,
     files: Slice<Source>,
     scope: *Namespace,
@@ -331,6 +372,81 @@ fn initializer(s: Input, start: usize) -> Span {
 }
 
 impl Resolver {
+    fn leave(*self, mark: usize) {
+        for i in 0usize..self.loans.len() {
+            let owner? = self.loans[i].owner.* else { continue; }
+            if owner >= mark {
+                self.loans[i].owner.* = null;
+                self.loans[i].end.* = self.body.ops.len();
+            }
+        }
+        self.locals.truncate(mark);
+    }
+
+    fn retain(*self, value: usize, owner: ?usize) {
+        if not contains_pointer(self.scope.*, self.body.types[value].*) {
+            return;
+        }
+        self.body.ops[value].* match {
+            .address(_, _) => {
+                for i in 0usize..self.loans.len() {
+                    continue while self.loans[i].address.* != value;
+                    owner match {
+                        index? => {
+                            let old = self.loans[i].owner.*;
+                            old match {
+                                prior? => self.loans[i].owner.* = if prior < index { prior } else { index },
+                                null => self.loans[i].owner.* = index,
+                            }
+                        },
+                        null => self.loans[i].end.* = self.body.ops.len(),
+                    }
+                    return;
+                }
+            },
+            .field_address(base, _, _, _) => self.retain(base, owner),
+            .field(base, _, _) => self.retain(base, owner),
+            .present(_, base) => self.retain(base, owner),
+            .aggregate(_, first, count) => {
+                for i in first..first + count {
+                    self.retain(self.body.args[i].*, owner);
+                }
+            },
+            .phi(_, left, _, right) => {
+                self.retain(left, owner);
+                self.retain(right, owner);
+            },
+            _ => {},
+        }
+    }
+
+    fn check_loans(*self, s: Input) {
+        self.leave(0usize);
+        let projection = projections(self.body);
+        for i in 0usize..self.loans.len() {
+            let loan = self.loans[i].*;
+            let slot = self.body.ops[loan.source].* match {
+                .load(id, _, _) => id,
+                _ => std.process.abort(),
+            }
+            for j in loan.address..loan.end {
+                self.body.ops[j].* match {
+                    .load(id, pos, consume) => {
+                        if consume and id == slot and overlaps(self.body, projection.as_slice(), loan.source, j) {
+                            s.reject(pos, "cannot move a borrowed local");
+                        }
+                    },
+                    .store(id, _) => {
+                        if id == slot {
+                            s.reject(self.p.*, "cannot overwrite a borrowed local");
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+
     fn construct(*self, s: Input, decls: Slice<Declaration>, id: usize, depth: usize) -> usize {
         let decl = self.scope.*.declaration(id);
         if not decl.record.* {
@@ -375,9 +491,51 @@ impl Resolver {
         self.body.emit(.aggregate(id, first, values.len()))
     }
 
+    fn reference(*self, s: Input, value: usize) -> usize {
+        let ty = self.body.types[value].*;
+        let pointer = self.scope.*.wrapper(Origin.pointer, ty);
+        self.set_consumption(value, false);
+        self.body.ops[value].* match {
+            .load(slot, _, _) => {
+                let index = self.body.emit(.address(slot, pointer));
+                self.loans.push(Loan { address: index, source: value, owner: null, end: index });
+                index
+            },
+            .deref(base, _) => base,
+            .field(base, index, _) => {
+                let parent = self.body.types[base].*;
+                let address = self.reference(s, base);
+                self.body.emit(.field_address(address, index, parent, pointer))
+            },
+            _ => {
+                let slot = self.body.slots.len();
+                self.body.slots.push(ty);
+                let init = self.body.emit(.store(slot, value));
+                self.body.emit(.address(slot, pointer))
+            },
+        }
+    }
+
+    fn read_pointer(*self, s: Input, value: usize) -> usize {
+        let id = self.body.types[value].* match {
+            .pointer(id) => id,
+            _ => s.reject(self.p.*, "expected pointer"),
+        }
+        let ty = self.scope.*.definitions[id].args[0usize].*;
+        if affine(self.scope.*, ty) {
+            s.reject(self.p.*, "dereference requires Copy");
+        }
+        self.body.emit(.deref(value, ty))
+    }
+
     fn project(*self, s: Input, base: usize) -> usize {
         let pos = self.p.*;
-        let id = self.body.types[base].* match {
+        let base_type = self.body.types[base].*;
+        let subject = base_type match {
+            .pointer(id) => self.scope.*.definitions[id].args[0usize].*,
+            _ => base_type,
+        }
+        let id = subject match {
             .nominal(id) => id,
             _ => s.reject(pos, "expected struct"),
         }
@@ -388,6 +546,10 @@ impl Resolver {
         let name = identifier(s, self.p);
         let index = decl.index(s, pos, name);
         let ty = self.scope.*.definitions[id].fields[index].*;
+        if subject != base_type {
+            let pointer = self.scope.*.wrapper(Origin.pointer, ty);
+            return self.body.emit(.field_address(base, index, subject, pointer));
+        }
         self.set_consumption(base, affine(self.scope.*, ty));
         self.body.emit(.field(base, index, ty))
     }
@@ -431,7 +593,7 @@ impl Resolver {
                 s.reject(self.p.*, "let else must exit");
             }
             expect(s, self.p, "}");
-            self.locals.truncate(mark);
+            self.leave(mark);
         }
         let present = self.body.begin();
         self.body.finish(origin, .branch(tag, present, absent));
@@ -452,13 +614,14 @@ impl Resolver {
         binding match {
             start? => {
                 let value = self.body.emit(.field(subject, 1usize, inner));
-                let local = bind_local(self.scope.*, self.body, value, false);
+                self.retain(value, self.locals.len());
+                let local = bind_local(self.body, value, false);
                 self.locals.push(Local { start: start, binding: local });
             },
             null => {},
         }
         let result = self.match_arm(s, decls, depth, expected);
-        self.locals.truncate(mark);
+        self.leave(mark);
         result
     }
 
@@ -615,6 +778,9 @@ impl Resolver {
         if args.len() != decls[callee].count.* {
             s.reject(self.p.*, "incorrect argument count");
         }
+        for i in 0usize..args.len() {
+            self.retain(args[i].*, null);
+        }
         self.body.call(callee, args.as_slice(), decls[callee].result.*)
     }
 
@@ -732,14 +898,34 @@ impl Resolver {
             let op = next(s, look.ref);
             if op == "." {
                 self.p.* = look;
+                if take(s, self.p, "*") {
+                    lhs = self.read_pointer(s, lhs);
+                    continue;
+                }
+                if take(s, self.p, "ref") {
+                    lhs = self.reference(s, lhs);
+                    continue;
+                }
                 let name = identifier(s, look.ref);
                 if take(s, look.ref, "(") {
-                    let id = self.body.types[lhs].* match {
+                    let actual = self.body.types[lhs].*;
+                    let subject = actual match {
+                        .pointer(id) => self.scope.*.definitions[id].args[0usize].*,
+                        _ => actual,
+                    }
+                    let id = subject match {
                         .nominal(id) => id,
                         _ => s.reject(self.p.*, "expected method receiver"),
                     }
                     let target = self.scope.*.method(self.files.*, self.owner.*, id, name, self.p.*, true);
                     self.p.* = look;
+                    let formal = self.params[decls[target].first.*].*;
+                    if actual != formal and actual == subject {
+                        lhs = self.reference(s, lhs);
+                    }
+                    if self.body.types[lhs].* != formal {
+                        s.reject(self.p.*, "receiver type mismatch");
+                    }
                     lhs = self.invoke(s, decls, target, lhs, depth);
                 } else {
                     lhs = self.project(s, lhs);
@@ -823,7 +1009,7 @@ impl Resolver {
         if not terminated {
             result = self.expression(s, decls, 1usize, depth, .expected = expected);
         }
-        self.locals.truncate(mark);
+        self.leave(mark);
         expect(s, self.p, "}");
         result
     }
@@ -851,6 +1037,7 @@ impl Resolver {
     -- first. Keep the transfer in its own block until the guard is known.
     fn transfer(*self, s: Input, decls: Slice<Declaration>, depth: usize, kind: str) -> bool {
         let origin = self.body.current();
+        let start = self.p.*;
         let action = self.body.begin();
         if kind == "return" {
             let value = self.expression(s, decls, 1usize, depth, .expected = self.result.*);
@@ -867,7 +1054,7 @@ impl Resolver {
             }
         }
         if not take(s, self.p, "while") {
-            expect(s, self.p, ";");
+            separator(s, start, self.p);
             self.body.finish(origin, .jump(action));
             return true;
         }
@@ -877,7 +1064,7 @@ impl Resolver {
         if self.body.types[condition].* != ValueType.boolean {
             s.reject(self.p.*, "expected bool guard");
         }
-        expect(s, self.p, ";");
+        separator(s, start, self.p);
         let end = self.body.current();
         let next_block = self.body.begin();
         self.body.finish(end, .branch(condition, action, next_block));
@@ -916,7 +1103,7 @@ impl Resolver {
                 let terminated = self.statements(s, decls, depth + 1usize);
                 self.header.* = outer;
                 expect(s, self.p, "}");
-                self.locals.truncate(mark);
+                self.leave(mark);
                 if not terminated {
                     self.body.finish(self.body.current(), .jump(header));
                 }
@@ -945,7 +1132,7 @@ impl Resolver {
                 let value = if some {
                     self.unwrap_flow(s, decls, init, depth, false)
                 } else {
-                    expect(s, self.p, ";");
+                    separator(s, start, self.p);
                     init
                 }
                 annotation match {
@@ -956,12 +1143,14 @@ impl Resolver {
                     null => {},
                 }
                 if name != "_" {
-                    let binding = bind_local(self.scope.*, self.body, value, mutable);
+                    self.retain(value, self.locals.len());
+                    let binding = bind_local(self.body, value, mutable);
                     self.locals.push(Local { start: start, binding: binding });
                 }
                 continue;
             }
-            var look = self.p.*;
+            let start = self.p.*;
+            var look = start;
             let name = next(s, look.ref);
             break while not take(s, look.ref, "=");
             let index? = lookup(s, self.locals.as_slice(), name) else { s.reject(self.p.*, "unknown assignment target"); }
@@ -976,10 +1165,11 @@ impl Resolver {
             }
             self.p.* = look;
             let value = self.expression(s, decls, 1usize, depth, .expected = self.body.slots[slot].*);
-            expect(s, self.p, ";");
+            separator(s, start, self.p);
             if self.body.slots[slot].* != self.body.types[value].* {
                 s.reject(self.p.*, "assignment type mismatch");
             }
+            self.retain(value, index);
             let stored = self.body.emit(.store(slot, value));
         }
         false
@@ -995,9 +1185,10 @@ fn resolve(files: Slice<Source>, scope: *Namespace, decls: Slice<Declaration>, n
     let locals = Vec<Local>.new();
     for j in 0usize..d.count {
         let arg = body.emit(.param(j, params[d.first + j].*));
-        locals.push(Local { start: names[d.first + j].*, binding: bind_local(scope, body.ref, arg, false) });
+        locals.push(Local { start: names[d.first + j].*, binding: bind_local(body.ref, arg, false) });
     }
     var resolver = Resolver {
+        loans: Vec<Loan>.new(),
         subject: d.subject,
         files: files,
         scope: scope,
@@ -1012,11 +1203,12 @@ fn resolve(files: Slice<Source>, scope: *Namespace, decls: Slice<Declaration>, n
     }
     if not d.shorthand and resolver.statements(s, decls, 0usize) {
         expect(s, resolver.p.ref, "}");
+        resolver.check_loans(s);
         return resolver.body;
     }
     let result = resolver.expression(s, decls, 1usize, 0usize, .expected = d.result);
     if d.shorthand {
-        expect(s, resolver.p.ref, ";");
+        separator(s, d.body, resolver.p.ref);
     }
     if not d.shorthand {
         expect(s, resolver.p.ref, "}");
@@ -1025,7 +1217,23 @@ fn resolve(files: Slice<Source>, scope: *Namespace, decls: Slice<Declaration>, n
         s.reject(resolver.p, "return type mismatch");
     }
     resolver.body.finish(resolver.body.current(), .ret(result));
+    resolver.check_loans(s);
     resolver.body
+}
+
+fn contains_pointer(scope: *Namespace, ty: ValueType) -> bool {
+    ty match {
+        .pointer(_) => true,
+        .optional(id) => contains_pointer(scope, scope.definitions[id].args[0usize].*),
+        .nominal(id) => {
+            let fields = scope.definitions[id].fields;
+            for i in 0usize..fields.len() {
+                return true while contains_pointer(scope, fields[i].*);
+            }
+            false
+        },
+        _ => false,
+    }
 }
 
 fn affine(scope: *Namespace, ty: ValueType) -> bool {
@@ -1036,9 +1244,17 @@ fn affine(scope: *Namespace, ty: ValueType) -> bool {
     }
 }
 
-fn bind_local(scope: *Namespace, body: *Body, value: usize, mutable: bool) -> Binding {
+fn bind_local(body: *Body, value: usize, mutable: bool) -> Binding {
     let ty = body.types[value].*;
-    return .immutable(value) while not mutable and not affine(scope, ty);
+    ty match {
+        .pointer(
+            _,
+        ) =>
+            if not mutable {
+                return .immutable(value);
+            },
+        _ => {},
+    }
     let slot = body.slots.len();
     body.slots.push(ty);
     let init = body.emit(.store(slot, value));
@@ -1075,9 +1291,7 @@ fn overlaps(body: *Body, projection: Slice<?usize>, left: usize, right: usize) -
     true
 }
 
--- Propagate each move independently until reinitialization, checking
--- both paths through joins and loop backedges.
-fn check_moves(s: Input, body: *Body) {
+fn projections(body: *Body) -> Vec<?usize> {
     let projection = Vec<?usize>.new();
     for i in 0usize..body.ops.len() {
         projection.push(null);
@@ -1086,6 +1300,13 @@ fn check_moves(s: Input, body: *Body) {
             _ => {},
         }
     }
+    projection
+}
+
+-- Propagate each move independently until reinitialization, checking
+-- both paths through joins and loop backedges.
+fn check_moves(s: Input, body: *Body) {
+    let projection = projections(body);
     for source in 0usize..body.ops.len() {
         let slot = body.ops[source].* match {
             .load(id, _, consume) => {

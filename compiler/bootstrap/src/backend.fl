@@ -4,6 +4,7 @@ use frontend.Program;
 use lexer.identifier;
 use llvm_kit.{BasicBlock, Context, Function, IntPredicate, Llvm, LlvmErr, StackSlot, TargetMachine, Value}
 use manifest.Package;
+use namespace.Origin;
 use native;
 use sources.Source;
 use std.prelude.*;
@@ -30,6 +31,7 @@ struct Layouts {
 impl Layouts {
     fn get(*self, ty: ValueType) -> &self llvm_kit.Type {
         ty match {
+            .pointer(id) => self.types[id].*.unwrap(),
             .optional(id) => self.types[id].*.unwrap(),
             .nominal(id) => self.types[id].*.unwrap(),
             .boolean => self.flag.*,
@@ -78,6 +80,16 @@ fn lower(functions: Slice<?Function>, index: usize, body: *Body, layout: *Layout
                 .sub(a, b) => builder.sub(values[a].*, values[b].*)!,
                 .mul(a, b) => builder.mul(values[a].*, values[b].*)!,
                 .field(base, index, _) => builder.extract(values[base].*, index.as(u32))!,
+                .address(slot, _) => slots[slot].address(),
+                .field_address(base, index, ty, _) => {
+                    -- The checked place records its concrete enclosing layout.
+                    let slot = unsafe { builder.indirect(values[base].*, layout.get(ty)) }!;
+                    builder.field_address(slot, index.as(u32))!.address()
+                },
+                .deref(base, ty) => {
+                    let slot = unsafe { builder.indirect(values[base].*, layout.get(ty)) }!;
+                    builder.load(slot)!
+                },
                 .absent(id) => f.zero(layout.types[id].*.unwrap())!,
                 .present(id, value) => {
                     let parts = [f.boolean(true), values[value].*];
@@ -131,7 +143,9 @@ pub fn compile(
     for id in 0usize..program.scope.definitions.len() {
         let width = program.scope.tag_width(id);
         let instance = program.scope.definitions[id];
-        let ty = if width.is_none() {
+        let ty = if instance.origin.* == Origin.pointer {
+            ctx.pointer()
+        } else if width.is_none() {
             let members = Vec<llvm_kit.Type>.new();
             for j in 0usize..instance.fields.len() {
                 members.push(layout.get(instance.fields[j].*));
@@ -161,7 +175,13 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
     for id in 0usize..program.scope.definitions.len() {
         let width = program.scope.tag_width(id);
         let instance = program.scope.definitions[id];
-        let shape = if width.is_none() { fl3.structure(instance.fields.as_slice(), physical.as_slice()) } else { fl3.tag_layout(width.unwrap()) }
+        let shape = if instance.origin.* == Origin.pointer {
+            fl3.pointer_layout()
+        } else if width.is_none() {
+            fl3.structure(instance.fields.as_slice(), physical.as_slice())
+        } else {
+            fl3.tag_layout(width.unwrap())
+        }
         physical[id].* = shape;
         nominal[id].* = fl3.representation(program.scope, files, packages, id, shape);
     }

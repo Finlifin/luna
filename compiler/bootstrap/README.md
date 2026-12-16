@@ -73,6 +73,9 @@ null, payload and null match arms, let-else binding and propagation to
 optional function results. Pointer niches and full patterns are still open.
 
 Inherent implementations on concrete nominal types support Self,
-associated functions, value receivers and method calls. Method symbols
-encode the declaring implementation. Trait selection, generic impls and
-pointer receivers remain open.
+associated functions, value and pointer receivers and method calls.
+Method symbols encode the declaring implementation. Runtime pointers
+support address formation, field addresses and explicit Copy reads.
+Direct loans prevent conflicting moves and overwrites through argument
+evaluation and local binding scopes. Full alias tracking, pointer writes,
+pointer results, trait selection and generic impls remain open.
