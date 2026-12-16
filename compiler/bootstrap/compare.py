@@ -116,7 +116,22 @@ PICK = "trait Pick { fn pick(self, x: A) -> A where A; } "
 PICK_CELL = PICK + CELL + "impl Pick for Cell<T> where T { fn pick(self, x: U) -> U where U = x; } "
 PICK_MAIN = "fn main() -> i32 { let c = Cell<bool> { value: true } c.pick(42) }"
 
+RAW = "unsafe fn raw(x: i32) -> i32 = x + 2; "
+HAZARD = "trait Read { unsafe fn get(self) -> i32; } struct Count { x: i32 } "
+
 CASES = {
+    "unsafe_block": (RAW + "fn main() -> i32 { unsafe { raw(40) } }", 42),
+    "unsafe_direct": (RAW + "fn main() -> i32 = raw(40);", None),
+    "unsafe_nested": (RAW + "unsafe fn pass() -> i32 = raw(40); fn main() -> i32 = unsafe { pass() };", 42),
+    "unsafe_scope": (RAW + "fn main() -> i32 { let a = unsafe { raw(38) } raw(a) }", None),
+    "unsafe_indirect": (RAW + "fn apply(f: unsafe fn(i32) -> i32) -> i32 = unsafe { f(40) }; fn main() -> i32 = apply(raw);", 42),
+    "unsafe_indirect_call": (RAW + "fn main() -> i32 { let f = raw; f(40) }", None),
+    "unsafe_signature": (RAW + "fn apply(f: fn(i32) -> i32) -> i32 = f(40); fn main() -> i32 = apply(raw);", None),
+    "safe_to_unsafe": (PLUS + "fn apply(f: unsafe fn(i32) -> i32) -> i32 = unsafe { f(40) }; fn main() -> i32 = apply(plus);", 42),
+    "unsafe_trait": (HAZARD + "impl Read for Count { unsafe fn get(self) -> i32 = self.x; } fn main() -> i32 { let c = Count { x: 42 } unsafe { c.get() } }", 42),
+    "unsafe_trait_mismatch": (HAZARD + "impl Read for Count { fn get(self) -> i32 = self.x; } fn main() -> i32 = 42;", None),
+    "unsafe_bound": (HAZARD + "fn read(x: T) -> i32 where T :- Read = x.get(); fn main() -> i32 = 42;", None),
+    "unsafe_type_error": (RAW + "fn main() -> i32 = unsafe { raw(false) };", None),
     "nested_stricter": ("trait Read {} " + PICK + "struct Tag {} impl Pick for Tag { fn pick(self, x: T) -> T where T :- Read = x; } fn main() -> i32 = 42;", None),
     "nested_weaker": ("trait Read {} " + PICK.replace("where A;", "where A :- Read;") + "struct Tag {} impl Pick for Tag { fn pick(self, x: T) -> T where T = x; } fn main() -> i32 = 42;", 42),
     "nested_same_bound": ("trait Read {} " + PICK.replace("where A;", "where A :- Read;") + "struct Tag {} impl Pick for Tag { fn pick(self, x: T) -> T where T :- Read = x; } fn main() -> i32 = 42;", 42),

@@ -8,6 +8,7 @@ use staging;
 use std.prelude.*;
 
 pub struct Declaration {
+    is_unsafe: bool,
     is_pure: bool,
     is_test: bool,
     clause: ?usize,
@@ -200,6 +201,7 @@ fn prepare_default(
 }
 
 struct Signature {
+    is_unsafe: bool,
     is_pure: bool,
     is_test: bool,
     clause: ?usize,
@@ -292,6 +294,9 @@ fn verify_contracts(
                 -- Extra definitions have bodies to check but supply no trait member.
                 let index? = scope.interfaces[id].member(name) else { continue; }
                 let req = requirements[index];
+                if req.is_unsafe.* != actual.is_unsafe {
+                    source.reject(actual.start, "trait method safety mismatch");
+                }
                 if req.is_pure.* and not actual.is_pure {
                     source.reject(actual.start, "trait requires a pure method");
                 }
@@ -500,6 +505,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
             }
             let is_test = not nested and take(s, p.ref, "test");
             let is_pure = not is_test and take(s, p.ref, "pure");
+            let is_unsafe = not is_test and take(s, p.ref, "unsafe");
             if not is_test {
                 expect(s, p.ref, "fn");
             }
@@ -601,6 +607,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 s.reject(p, "too many parameters");
             }
             let signature = Signature {
+                is_unsafe: is_unsafe,
                 is_pure: is_pure,
                 is_test: is_test,
                 clause: clause,
@@ -735,6 +742,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
         decls
             .push(
                 Declaration {
+                    is_unsafe: sig.is_unsafe.*,
                     is_pure: sig.is_pure.*,
                     is_test: sig.is_test.*,
                     clause: sig.clause.*,
@@ -845,6 +853,7 @@ struct Loan {
 derive Clone, Copy for Loan;
 
 struct Resolver {
+    unsafe_context: bool,
     contracts: Slice<Vec<Signature>>,
     patterns: Slice<TypeUse>,
     base: usize,
@@ -1399,6 +1408,7 @@ impl Resolver {
         let owner = contract.owner.*;
         let member? = contract.member(name) else { s.reject(self.p.*, "missing trait member"); }
         let signature = self.contracts[interface][member];
+        self.check_safety(s, signature.is_unsafe.*);
         if not signature.receiver.* {
             s.reject(self.p.*, "expected method receiver");
         }
@@ -1475,13 +1485,21 @@ impl Resolver {
             types.push(self.params[d.first + j].*);
         }
         types.push(d.result);
-        let ty = self.scope.*.function_type(types, d.is_pure);
+        let ty = self.scope.*.function_type(types, d.is_pure, d.is_unsafe);
         let .function(id) = ty else { std.process.abort(); }
         self.body.emit(.function(target, id))
     }
 
+    fn check_safety(*self, s: Input, dangerous: bool) {
+        if dangerous and not self.unsafe_context.* {
+            s.reject(self.p.*, "unsafe call requires an unsafe context");
+        }
+    }
+
     fn indirect(*self, s: Input, decls: Slice<Declaration>, value: usize, depth: usize) -> usize {
         let .function(id) = self.body.types[value].* else { s.reject(self.p.*, "expected a function value"); }
+        let .function(_, dangerous) = self.scope.*.definitions[id].origin.* else { std.process.abort(); }
+        self.check_safety(s, dangerous);
         let count = self.scope.*.definitions[id].args.len() - 1usize;
         let args = Vec<usize>.new();
         while not take(s, self.p, ")") {
@@ -1510,6 +1528,7 @@ impl Resolver {
 
     fn invoke(*self, s: Input, decls: Slice<Declaration>, callee: usize, receiver: ?usize, depth: usize, bindings: Vec<?Argument>) -> usize {
         let signature = decls[callee].*;
+        self.check_safety(s, signature.is_unsafe);
         signature.clause match {
             header? => {
                 let count = self.scope.*.generic_count(header);
@@ -1736,7 +1755,15 @@ impl Resolver {
         }
         let start = self.p.*;
         let token = next(s, self.p);
-        var lhs = if token == "error" {
+        var lhs = if token == "unsafe" {
+            expect(s, self.p, "{");
+            let previous = self.unsafe_context.*;
+            self.unsafe_context.* = true;
+            let value = self.arm(s, decls, depth + 1usize, expected);
+            self.unsafe_context.* = previous;
+            let result? = value else { s.reject(start, "expected block value"); }
+            result
+        } else if token == "error" {
             let target? = expected else { s.reject(start, "missing expected error result"); }
             let dest = target match {
                 .fallible(id) => id,
@@ -2021,7 +2048,7 @@ impl Resolver {
                 let .function(actual) = self.body.types[value].* else { return value; }
                 let expected = self.scope.*.definitions[id];
                 let source = self.scope.*.definitions[actual];
-                return value while expected.origin.* != Origin.function or source.origin.* != Origin.pure_function;
+                return value while not expected.origin.*.accepts(source.origin.*);
                 return value while expected.args.len() != source.args.len();
                 for j in 0usize..expected.args.len() {
                     return value while expected.args[j].* != source.args[j].*;
@@ -2275,6 +2302,7 @@ fn resolve(
         locals.push(Local { start: parameters[d.first + j].name.*, binding: binding });
     }
     var resolver = Resolver {
+        unsafe_context: d.is_unsafe,
         contracts: contracts,
         patterns: patterns,
         base: base,
@@ -2608,7 +2636,8 @@ fn check_purity(
                 .call(target, _, _, _) => work.push(target),
                 .indirect(value, _, _, _) => {
                     let .function(id) = body.types[value].* else { std.process.abort(); }
-                    if scope.definitions[id].origin.* != Origin.pure_function {
+                    let .function(is_pure, _) = scope.definitions[id].origin.* else { std.process.abort(); }
+                    if not is_pure {
                         s.reject(d.start, "indirect call lacks purity guarantee");
                     }
                 },

@@ -369,7 +369,7 @@ pub fn compile(
             let pair = [tag_type, storage];
             layout.unions[id].* = fl3.union_layout(tag_width, bits, count);
             ctx.structure(pair.as_slice())!
-        } else if instance.origin.* == Origin.pointer or instance.origin.* == Origin.function or instance.origin.* == Origin.pure_function {
+        } else if instance.origin.* == Origin.pointer or instance.origin.*.callable() {
             ctx.pointer()
         } else if width.is_none() {
             let members = Vec<llvm_kit.Type>.new();
@@ -414,7 +414,7 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
             layout.unions[id].*.unwrap()
         } else if instance.origin.* == Origin.pointer {
             fl3.pointer_layout()
-        } else if instance.origin.* == Origin.function or instance.origin.* == Origin.pure_function {
+        } else if instance.origin.*.callable() {
             fl3.physical(ValueType.function(id), physical.as_slice())
         } else if width.is_none() {
             fl3.structure(instance.fields.as_slice(), physical.as_slice())

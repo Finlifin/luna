@@ -133,8 +133,12 @@ fn declaration(h: *Sha256, files: Slice<Source>, packages: Slice<Package>, owner
 fn nominal_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, id: usize) {
     let args = scope.definitions[id].args;
     let kind = scope.definitions[id].origin.*;
-    if kind == Origin.function or kind == Origin.pure_function {
-        if kind == Origin.pure_function {
+    if kind.callable() {
+        let .function(is_pure, is_unsafe) = kind else { std.process.abort(); }
+        if is_unsafe {
+            byte(h, 54u8);
+        }
+        if is_pure {
             byte(h, 29u8);
         }
         byte(h, 28u8);

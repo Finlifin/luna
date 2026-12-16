@@ -61,6 +61,12 @@ keeps its definition reachable. Indirect calls use LLVM fastcc after
 checking arity and types. Closures and taking addresses of functions
 with open clauses, defaults or explicit return views remain open.
 
+Unsafe calls require an unsafe function or a lexical unsafe block. Function
+types preserve this requirement through indirect calls and trait matching.
+Safe functions can supply unsafe callbacks. Block exit restores the outer
+safety context. The bootstrap still applies its ordinary move and view
+checks inside unsafe blocks.
+
 Runtime pure functions check direct callees transitively, including
 recursive calls, and distinguish local addresses from external reads.
 Indirect calls in pure bodies require a pure function type. A pure

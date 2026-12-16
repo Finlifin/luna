@@ -141,8 +141,7 @@ impl Argument {
 }
 
 enum Prefix {
-    pure_function,
-    function,
+    function(bool, bool),
     negative,
     literal,
     fallible,
@@ -155,7 +154,7 @@ enum Prefix {
 derive Clone, Copy, Eq for Prefix;
 
 enum TypeHead {
-    function(bool),
+    function(bool, bool),
     literal(Argument),
     fallible,
     pointer,
@@ -174,8 +173,10 @@ impl TypeNode {
             let (value, _) = pair;
             return .literal(.integer(value, value != 0u64 and self.prefix.* == Prefix.negative));
         }
-        return .function(false) while self.prefix.* == Prefix.function;
-        return .function(true) while self.prefix.* == Prefix.pure_function;
+        self.prefix.* match {
+            .function(is_pure, is_unsafe) => return .function(is_pure, is_unsafe),
+            _ => {},
+        }
         return .fallible while self.prefix.* == Prefix.fallible;
         return .primitive(.unit) while self.prefix.* == Prefix.unit;
         return .optional while self.prefix.* == Prefix.optional;
@@ -252,8 +253,9 @@ impl TypeUse {
         }
         var p = offset;
         let is_pure = take(s, p.ref, "pure");
-        if is_pure or take(s, p.ref, "fn") {
-            if is_pure {
+        let is_unsafe = take(s, p.ref, "unsafe");
+        if is_pure or is_unsafe or take(s, p.ref, "fn") {
+            if is_pure or is_unsafe {
                 expect(s, p.ref, "fn");
             }
             expect(s, p.ref, "(");
@@ -271,15 +273,7 @@ impl TypeUse {
             }
             self
                 .nodes
-                .push(
-                    TypeNode {
-                        labels: Vec<?usize>.new(),
-                        pos: offset,
-                        path: String.new(),
-                        arity: arity,
-                        prefix: if is_pure { Prefix.pure_function } else { Prefix.function },
-                    },
-                );
+                .push(TypeNode { labels: Vec<?usize>.new(), pos: offset, path: String.new(), arity: arity, prefix: .function(is_pure, is_unsafe) });
             return p;
         }
         if take(s, p.ref, "!") {
@@ -464,12 +458,12 @@ impl TypeUse {
                     }
                     Argument.type_value(scope.fallible(members.as_slice(), stack[last].*.as_type(s, node.pos.*)))
                 },
-                .function(is_pure) => {
+                .function(is_pure, is_unsafe) => {
                     let signature = Vec<ValueType>.new();
                     for j in base..stack.len() {
                         signature.push(stack[j].*.as_type(s, node.pos.*));
                     }
-                    Argument.type_value(scope.function_type(signature, is_pure))
+                    Argument.type_value(scope.function_type(signature, is_pure, is_unsafe))
                 },
                 .optional => Argument.type_value(.optional(scope.wrapper(Origin.optional, stack[base].*.as_type(s, node.pos.*)))),
                 .pointer => Argument.type_value(.pointer(scope.wrapper(Origin.pointer, stack[base].*.as_type(s, node.pos.*)))),
@@ -559,8 +553,7 @@ fn pascal(name: str) -> bool {
 }
 
 pub enum Origin {
-    pure_function,
-    function,
+    function(bool, bool),
     product,
     fallible,
     pointer,
@@ -569,6 +562,21 @@ pub enum Origin {
 }
 
 derive Clone, Copy, Eq for Origin;
+
+impl Origin {
+    fn callable(self) -> bool {
+        self match {
+            .function(_, _) => true,
+            _ => false,
+        }
+    }
+
+    fn accepts(self, source: Origin) -> bool {
+        let .function(required, guarded) = self else { return false; }
+        let .function(provided, dangerous) = source else { return false; }
+        (not required or provided) and (guarded or not dangerous)
+    }
+}
 
 pub struct Definition {
     origin: Origin,
@@ -1353,8 +1361,8 @@ impl Namespace {
     }
 
     -- Store inputs in order followed by the single result, including void.
-    fn function_type(*self, args: Vec<ValueType>, is_pure: bool) -> ValueType {
-        let kind = if is_pure { Origin.pure_function } else { Origin.function }
+    fn function_type(*self, args: Vec<ValueType>, is_pure: bool, is_unsafe: bool) -> ValueType {
+        let kind = Origin.function(is_pure, is_unsafe);
         for i in 0usize..self.definitions.len() {
             let d = self.definitions[i];
             continue while d.origin.* != kind or d.args.len() != args.len();
@@ -1477,7 +1485,7 @@ impl Namespace {
                 }
                 let count = self.definitions[id].args.len();
                 return false while count != self.definitions[other].args.len();
-                return false while self.definitions[id].origin.* == Origin.pure_function and self.definitions[other].origin.* != Origin.pure_function;
+                return false while not self.definitions[id].origin.*.accepts(self.definitions[other].origin.*);
                 for j in 0usize..count {
                     return false while not self.unify(self.definitions[id].args[j].*, self.definitions[other].args[j].*, bindings, .focus = focus);
                 }
@@ -1540,7 +1548,8 @@ impl Namespace {
                     let ty? = self.substitute(files, self.definitions[id].args[j].*, bindings) else { return null; }
                     args.push(ty);
                 }
-                self.function_type(args, self.definitions[id].origin.* == Origin.pure_function)
+                let .function(is_pure, is_unsafe) = self.definitions[id].origin.* else { std.process.abort(); }
+                self.function_type(args, is_pure, is_unsafe)
             },
             .pointer(id) => {
                 let inner? = self.substitute(files, self.definitions[id].args[0usize].*, bindings) else { return null; }
