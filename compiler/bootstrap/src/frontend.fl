@@ -10,6 +10,7 @@ use std.prelude.*;
 pub struct Declaration {
     -- Open bodies use one analysis slot per logical quote. Concrete
     -- instances include only actual runtime deliveries in count.
+    member: ?usize,
     logical: usize,
     projection: usize,
     boundary: bool,
@@ -282,6 +283,9 @@ fn verify_contracts(
     scope: *Namespace,
     files: Slice<Source>,
     contracts: Slice<Vec<Signature>>,
+    paths: *Paths,
+    names: Slice<ParameterSource>,
+    pending: Slice<PendingAccess>,
     types: Slice<TypeUse>,
     instances: Slice<Instance>,
     signatures: Slice<Signature>,
@@ -289,14 +293,45 @@ fn verify_contracts(
     decls: Slice<Declaration>,
     params: Slice<ValueType>,
 ) {
+    for i in 0usize..names.len() {
+        paths.bounds.push(0usize);
+    }
     for id in 0usize..contracts.len() {
         let requirements = contracts[id];
         let owner = scope.interfaces[id].owner.*;
         let s = files[owner].input();
         for j in 0usize..requirements.len() {
             let req = requirements[j];
+            for k in 0usize..req.quote_effects.len() {
+                if req.quote_effects[k].* != 0usize {
+                    s.reject(req.start.*, "quoted trait outcomes are unsupported");
+                }
+            }
             for i in req.first.*..req.first.* + req.count.* {
                 types[i].check_contract(scope, files, owner, req.clause.*);
+                if req.effect_bound.*.is_some() {
+                    let head = names[i].effects.*;
+                    let nodes = types[i].nodes;
+                    if head != 0usize and nodes[nodes.len() - 1usize].prefix.* != Prefix.pointer {
+                        s.reject(names[i].name.*, "expected pointer in trait outcomes");
+                    }
+                    var cursor = head;
+                    var effects = 0usize;
+                    while cursor != 0usize {
+                        let item = pending[cursor - 1usize];
+                        var p = item.start.*;
+                        item.selection match {
+                            _? => s.reject(p, "unsupported trait selector"),
+                            null => {},
+                        }
+                        if take(s, p.ref, ".") {
+                            s.reject(p, "unsupported trait view projection");
+                        }
+                        effects = paths.add_access(effects, 0usize, item.mask.*);
+                        cursor = item.next_node.*;
+                    }
+                    paths.bounds[i].* = effects;
+                }
             }
             req.result match {
                 ty? => ty.check_contract(scope, files, owner, req.clause.*),
@@ -317,6 +352,7 @@ fn verify_contracts(
 
                 -- Extra definitions have bodies to check but supply no trait member.
                 let index? = scope.interfaces[id].member(name) else { continue; }
+                decls[k].member.* = index;
                 let req = requirements[index];
                 if req.is_unsafe.* != actual.is_unsafe {
                     source.reject(actual.start, "trait method safety mismatch");
@@ -694,8 +730,8 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                     p = end;
                 }
                 if take(s, p.ref, "outcomes") {
-                    if contract.is_some() or is_pure {
-                        s.reject(p, "unsupported outcomes on trait or pure function");
+                    if is_pure {
+                        s.reject(p, "unsupported outcomes on pure function");
                     }
                     clause match {
                         id? => {
@@ -962,6 +998,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
         decls
             .push(
                 Declaration {
+                    member: null,
                     logical: logical,
                     projection: projection,
                     boundary: sig.access.* == Access.public,
@@ -988,6 +1025,9 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
         scope.ref,
         files,
         contracts.as_slice(),
+        paths.ref,
+        names.as_slice(),
+        pending.as_slice(),
         types.as_slice(),
         instances.as_slice(),
         signatures.as_slice(),
@@ -3088,6 +3128,7 @@ struct Paths {
     traits: Vec<TraitView>,
     specs: Vec<SpecView>,
     constant_result: Vec<bool>,
+    bounds: Vec<usize>,
     accesses: Vec<AccessNode>,
     nodes: Vec<Segment>,
     dependencies: Vec<?usize>,
@@ -3099,10 +3140,21 @@ impl Paths {
             traits: Vec<TraitView>.new(),
             specs: Vec<SpecView>.new(),
             constant_result: Vec<bool>.new(),
+            bounds: Vec<usize>.new(),
             accesses: Vec<AccessNode>.new(),
             nodes: Vec<Segment>.new(),
             dependencies: Vec<?usize>.new(),
         }
+
+    fn includes(*self, allowed: usize, actual: usize) -> bool {
+        var cursor = actual;
+        while cursor != 0usize {
+            let item = self.accesses[cursor - 1usize].*;
+            return false while not self.covers(allowed, item.path, item.mask);
+            cursor = item.next_node;
+        }
+        true
+    }
 
     -- Only a bound on an ancestor of the accessed field contributes.
     fn covers(*self, head: usize, path: usize, mask: u8) -> bool {
@@ -3687,6 +3739,7 @@ fn check_outcomes(
             for j in 0usize..body.ops.len() {
                 var first = 0usize;
                 var count = 1usize;
+                var requirement: ?Tuple<usize, usize> = null;
                 var target: ?usize = null;
                 var direct = 0usize;
                 var direct_access = read_access;
@@ -3723,11 +3776,17 @@ fn check_outcomes(
                         count = n;
                         direct_access = modify_access;
                     },
-                    .requirement(interface, member, _, _, _, _) => {
-                        if not contracts[interface][member].is_pure.* {
+                    .requirement(interface, member, start, n, _, _) => {
+                        let req = contracts[interface][member];
+                        continue while req.is_pure.*;
+                        let bound? = req.effect_bound.* else {
                             changed = merge_effects(ambient[i], UNKNOWN) or changed;
+                            continue;
                         }
-                        continue;
+                        changed = merge_effects(ambient[i], bound) or changed;
+                        first = start;
+                        count = n;
+                        requirement = (interface, member);
                     },
                     _ => continue,
                 }
@@ -3737,6 +3796,13 @@ fn check_outcomes(
                     if direct_access == modify_access {
                         value = body.args[first + k].*;
                         continue while not contains_pointer(scope, body.types[value].*);
+                    }
+                    requirement match {
+                        (api, member)? => {
+                            value = body.args[first + k].*;
+                            cursor = paths.bounds[contracts[api][member].first.* + k].*;
+                        },
+                        null => {},
                     }
                     target match {
                         index? => {
@@ -3808,20 +3874,29 @@ fn check_outcomes(
     }
     for i in 0usize..decls.len() {
         let d = decls[i].*;
-        let bound? = d.effect_bound else { continue; }
         let s = files[d.owner].input();
+        if d.member.is_some() {
+            let req = contracts[d.interface.unwrap()][d.member.unwrap()];
+            if req.effect_bound.*.is_some() {
+                let limit = req.effect_bound.*.unwrap();
+                if builtin.math.bit_or(limit, ambient[i].*) != limit {
+                    s.reject(d.start, "external effects exceed trait outcomes");
+                }
+                for j in 0usize..req.count.* {
+                    if not paths.includes(paths.bounds[req.first.* + j].*, inputs[d.first + j].*) {
+                        s.reject(d.start, "parameter access exceeds trait outcomes");
+                    }
+                }
+            }
+        }
+        let bound? = d.effect_bound else { continue; }
         if builtin.math.bit_or(bound, ambient[i].*) != bound {
             s.reject(d.start, "external effects exceed outcomes");
         }
         for k in d.first..d.first + d.count + d.logical {
             let allowed = parameters[k].effects.*;
-            var cursor = inputs[k].*;
-            while cursor != 0usize {
-                let item = paths.accesses[cursor - 1usize].*;
-                if not paths.covers(allowed, item.path, item.mask) {
-                    s.reject(parameters[k].name.*, "parameter access exceeds outcomes");
-                }
-                cursor = item.next_node;
+            if not paths.includes(allowed, inputs[k].*) {
+                s.reject(parameters[k].name.*, "parameter access exceeds outcomes");
             }
         }
     }

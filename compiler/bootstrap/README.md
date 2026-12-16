@@ -97,8 +97,8 @@ safety context. The bootstrap still applies its ordinary move and view
 checks inside unsafe blocks.
 
 Explicit outcomes can bound access to pointer parameters, quoted pointers,
-nested fields and the heap
-with read, write, modify and kill, combined with system or empty_effect.
+nested fields and the heap with read, write, modify and kill, combined
+with system or empty_effect.
 The checker tracks dereferences and propagates call effects to argument
 roots until recursive summaries stabilize. Each open quote has a distinct
 logical input even when a concrete global needs no ABI slot. Public calls use signature
@@ -111,7 +111,11 @@ such a method or default to the receiver. Qualified outcomes such as
 `read(A.as(State).region(p))` check the receiver and trait bound. Open
 and cross-module selections retain a symbolic view. Specialization
 resolves local implementations again before checking field accesses.
-Indexed regions, cleanup and outcomes on trait methods remain open.
+Trait methods can declare bounds on whole pointer parameters, heap
+and system effects. Implementations must satisfy those bounds even
+when they rename parameters. Calls through a type variable use the
+trait declaration. Indexed regions, cleanup and projected or quoted
+inputs in trait method outcomes remain open.
 
 Runtime pure functions check direct callees transitively, including
 recursive calls, and distinguish local addresses from external reads.

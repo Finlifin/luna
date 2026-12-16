@@ -217,6 +217,32 @@ fn main() -> i32 { let a = Leaf { n: 42, m: 3 } a.get() }
 """
 
 
+TRAIT_ACCESS = """trait State {
+    spec fn region(*self) -> MemoryView { self }
+    fn get(*self) -> i32 where outcomes read(self);
+}
+struct Data { n: i32, m: i32 }
+impl State for Data {
+    spec fn region(*self) -> MemoryView { self.n'refcell }
+    fn get(*self) -> i32 { self.n.* }
+}
+fn fetch(p: *A) -> i32
+where A: Type, requires A :- State, outcomes read(p)
+{ p.get() }
+fn main() -> i32 { let d = Data { n: 42, m: 0 } fetch(d.ref) }
+"""
+TRAIT_RENAME = """
+trait Inspect {
+    fn inspect(*self, other: *i32) -> i32 where outcomes read(self) and write(other);
+}
+struct Data { n: i32 }
+impl Inspect for Data {
+    fn inspect(*self, dst: *i32) -> i32 { dst.* = 1; self.n.* }
+}
+fn main() -> i32 { let d = Data { n: 42 } let x = 0; d.inspect(x.ref) }
+"""
+
+
 TRAIT_VIEW = """trait State {
     spec fn region(*self) -> MemoryView { self }
 }
@@ -249,6 +275,14 @@ def quote_effect(bound, body="b.* = 17;", helper=""):
 
 
 CASES = {
+    "trait_access_rename": (TRAIT_RENAME, 42),
+    "trait_access_rename_read": (TRAIT_RENAME.replace("self.n.*", "dst.*"), None),
+    "trait_access_rename_write": (TRAIT_RENAME.replace("dst.* = 1", "self.n.* = 1"), None),
+    "trait_access_rename_empty": (TRAIT_RENAME.replace("read(self) and write(other)", "empty_effect()").replace("dst.* = 1; ", ""), None),
+    "trait_access_generic": (TRAIT_ACCESS, 42),
+    "trait_access_write": (TRAIT_ACCESS.replace("{ self.n.* }", "{ self.n.* = 2; self.n.* }"), None),
+    "trait_access_caller": (TRAIT_ACCESS.replace("read(p)", "write(p)"), None),
+    "trait_access_empty": (TRAIT_ACCESS.replace("read(self)", "empty_effect()"), None),
     "trait_view_explicit": (TRAIT_VIEW, 42),
     "trait_view_extra": (TRAIT_VIEW.replace("p.n.*", "p.m.*"), None),
     "trait_view_required": (TRAIT_VIEW.replace("MemoryView { self }", "MemoryView;"), 42),
