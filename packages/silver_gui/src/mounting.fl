@@ -1,0 +1,241 @@
+use std.collections.HashMap;
+use std.sync.atomics.static_atomic_u64;
+use std.sync.{AtomicOrdering, AtomicU64}
+
+-- The low 32 bits of the name space belong to explicit legacy bindings.
+static next_projection: AtomicU64 = static_atomic_u64(4294967296u64);
+
+fn fresh_token() -> u64 {
+    next_projection.fetch_update(AtomicOrdering.relaxed, AtomicOrdering.relaxed,
+        |id| id.checked_add(1u64)).expect("projection identity space exhausted")
+}
+
+-- Owned projections never retain the address of a model, scene or collector.
+use app.{SilverApp, GuiErr}
+use desktop.DesktopController;
+use dsl.{Animator, Component, DirtyMask, UiNode, Visual}
+use runtime.WidgetEvent;
+use silver_window.native.DesktopWindow;
+use std.prelude.*;
+use theme.theme_ctx;
+use virtual_grid.VirtualGrid;
+
+pub trait MountableView where S, A {
+    fn compose(*self, scope: *BindingSet<Self, S, A>) -> #[theme_ctx] UiNode;
+    fn receive(*self, event: WidgetEvent, win: *DesktopWindow, scope: *BindingSet<Self, S, A>) -> bool;
+    fn tick(*self, dt: f32) -> bool;
+}
+
+enum Projection where M {
+    view(fn(*M, usize) -> #[theme_ctx] UiNode),
+    width(fn(*M) -> f32),
+}
+
+struct Entry where M {
+    projection: Projection<M>,
+    index: usize,
+    id: u64,
+}
+
+struct Subscription where S {
+    input: S,
+    output: usize,
+}
+
+pub struct BindingSet where M, S, A {
+    entries: Vec<Entry<M>>,
+    inputs: Vec<Subscription<S>>,
+    actions: HashMap<u32, A>,
+    dirty: Vec<DirtyMask>,
+    cells: Vec<usize>,
+    root: u64,
+    rebuild: bool,
+    pending: bool,
+}
+
+impl BindingSet<M, S, A>
+where M, S :- Copy + Eq, A :- Copy,
+{
+    pub fn new() -> Self {
+        BindingSet<M, S, A> {
+            entries: Vec<Entry<M>>.new(), inputs: Vec<Subscription<S>>.new(),
+            actions: HashMap<u32, A>.new(), dirty: Vec<DirtyMask>.new(),
+            cells: Vec<usize>.new(), root: fresh_token(), rebuild: false, pending: false,
+        }
+    }
+
+    pub fn action(*self, tag: u32, message: A) -> u32
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and system() and kill(self.actions.buffer()),
+    {
+        let _ = self.actions.insert(tag, message);
+        tag
+    }
+
+    pub fn message(*self, tag: u32) -> ?A = self.actions.get(tag);
+
+    fn attach(*self, node: UiNode, index: usize, projection: Projection<M>) -> &node UiNode {
+        let output = self.entries.len();
+        if output % 64usize == 0usize { self.dirty.push(DirtyMask.empty()); }
+        var mounted = node;
+        let id = fresh_token();
+        mounted.projection = output.as(u64);
+        self.entries.push(Entry<M> { projection: projection, id: id, index: index });
+        mounted
+    }
+
+    pub fn bind(*self, input: S, project: fn(*M, usize) -> #[theme_ctx] UiNode, .index: usize = 0usize) -> UiNode
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and system() and modify(next_projection) and kill(self.inputs.buffer()) and kill(self.entries.buffer()) and kill(self.dirty.buffer()),
+    {
+        self.inputs.push(Subscription<S> { input: input, output: self.entries.len() });
+        self.attach(dsl.spacer(), index, Projection<M>.view(project))
+    }
+
+    pub fn also(*self, input: S)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and system() and kill(self.inputs.buffer()),
+    {
+        self.inputs.push(Subscription<S> { input: input, output: self.entries.len() - 1usize });
+    }
+
+    pub fn width(*self, input: S, node: UiNode, project: fn(*M) -> f32) -> &node UiNode
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and system() and modify(next_projection) and kill(self.inputs.buffer()) and kill(self.entries.buffer()) and kill(self.dirty.buffer()),
+    {
+        self.inputs.push(Subscription<S> { input: input, output: self.entries.len() });
+        var panel = node;
+        self.attach(panel, 0usize, Projection<M>.width(project))
+    }
+
+    pub fn cell(*self, slot: usize, project: fn(*M, usize) -> #[theme_ctx] UiNode) -> UiNode
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and system() and modify(next_projection) and kill(self.cells.buffer()) and kill(self.entries.buffer()) and kill(self.dirty.buffer()),
+    {
+        assert(slot == self.cells.len());
+        self.cells.push(self.entries.len());
+        self.attach(dsl.spacer(), slot, Projection<M>.view(project))
+    }
+
+    fn resolve(*self, model: *M, node: *UiNode) -> #[theme_ctx] void {
+        if node.projection.* is i? do {
+            let entry = self.entries[i.as(usize)];
+            let id = entry.id.*;
+            entry.projection match {
+                .view(build) => node.* = build.*(model, entry.index.*)#,
+                .width(target) => node.props.style.width.* = silver_layout.Dimension.px(target.*(model)),
+            }
+            node.projection.* = id;
+        }
+        for j in 0usize..node.children.len() { self.resolve(model, node.children[j])#; }
+    }
+
+    pub fn mount(*self, model: *M, tree: UiNode) -> #[theme_ctx] &tree UiNode
+    where
+        outcomes modify(self) and modify(model) and kill(model) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    {
+        var root = tree;
+        self.resolve(model, root.ref)#;
+        if root.projection is token? do { self.root.* = token; }
+        root.projection = self.root.*;
+        root
+    }
+
+    fn invalidate(*self, i: usize) {
+        self.dirty[i / 64usize].mark((i % 64usize).as(u8));
+        self.pending.* = true;
+    }
+
+    pub fn virtual_grid(*self, viewport: *VirtualGrid) {
+        while viewport.next_dirty() is cell? do {
+            self.invalidate(self.cells[cell.slot].*);
+        }
+    }
+
+    pub fn publish(*self, signal: S) {
+        for i in 0usize..self.inputs.len() {
+            if self.inputs[i].input.* == signal { self.invalidate(self.inputs[i].output.*); }
+        }
+    }
+
+    pub fn refresh(*self) { self.rebuild.* = true; }
+
+    fn flush(*self, model: *M, app: *SilverApp) -> !GuiErr void
+    {
+        let theme = app.theme();
+        for block in 0usize..self.dirty.len() {
+            continue while not self.dirty[block].any_dirty();
+            for bit in 0u8..64u8 {
+                continue while not self.dirty[block].is_dirty(bit);
+                let entry = self.entries[block * 64usize + bit.as(usize)];
+                let id = entry.id.*;
+                let target_node? = app.bindings.get(id) else { continue; }
+                entry.projection match {
+                    .view(build) => {
+                        var node = build.*(model, entry.index.*)# { theme_ctx() => theme, }
+                        node.projection = id;
+                        app.patch_node(target_node, node)!;
+                    },
+                    .width(target) => app.transition_node(target_node, id, target.*(model))!,
+                }
+            }
+            self.dirty[block].clear();
+        }
+        self.pending.* = false;
+    }
+}
+
+pub struct MountedState where M, S, A {
+    pub model: M,
+    pub scope: BindingSet<M, S, A>,
+}
+
+impl MountedState<M, S, A>
+where M, S, A, requires M :- MountableView<S, A>, requires S :- Copy + Eq, requires A :- Copy,
+{
+    pub fn new(model: M) -> &model Self {
+        MountedState<M, S, A> { model: model, scope: BindingSet<M, S, A>.new() }
+    }
+
+    pub fn flush(*self, app: *SilverApp) -> !GuiErr void
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and system() and modify(app) and kill(app) and kill(self.model),
+    {
+        if self.scope.rebuild.* {
+            let target? = app.bindings.get(self.scope.root.*) else { return error GuiErr.NotMounted; }
+            let theme = app.theme();
+            let root = self.view()# { theme_ctx() => theme, }
+            app.patch_node(target, root)!;
+        } else {
+            self.scope.flush(self.model, app)!;
+        }
+    }
+}
+
+impl Component for MountedState<M, S, A>
+where M, S, A, requires M :- MountableView<S, A>, requires S :- Copy + Eq, requires A :- Copy,
+{
+    fn view(*self) -> #[theme_ctx] UiNode {
+        self.scope.* = BindingSet<M, S, A>.new();
+        let tree = self.model.compose(self.scope)#;
+        self.scope.mount(self.model, tree)#
+    }
+}
+
+impl Animator for MountedState<M, S, A>
+where M :- Animator, S, A
+{
+    fn sample(*self, slot: u32) -> Visual = self.model.sample(slot);
+}
+
+impl DesktopController for MountedState<M, S, A>
+where M, S, A, requires M :- MountableView<S, A>, requires S :- Copy + Eq, requires A :- Copy,
+{
+    fn input(*self, event: WidgetEvent, win: *DesktopWindow, pending: *DirtyMask) -> bool {
+        let keep = self.model.receive(event, win, self.scope);
+        if self.scope.pending.* or self.scope.rebuild.* { pending.mark(0u8); }
+        keep
+    }
+    fn tick(*self, dt: f32) -> bool = self.model.tick(dt);
+    fn apply_dirty(*self, app: *SilverApp, mask: DirtyMask) -> !GuiErr void = self.flush(app);
+}

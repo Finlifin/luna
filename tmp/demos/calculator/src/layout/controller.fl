@@ -1,22 +1,21 @@
 use std.prelude.*;
 use interaction.Target;
-use layout.{DISPLAY, HISTORY, Orbit, THEME, target_of}
+use layout.{Change, Orbit, Scope}
 use model.Action;
 
-use keys.KEY_COUNT;
 use silver_desktop.{DesktopWindow}
-use silver_gui.{Component, DesktopController, DirtyMask, GuiErr, SilverApp, WidgetEvent, theme_ctx}
+use silver_gui.{MountableView, UiNode, WidgetEvent, theme_ctx}
 
-fn mark_target(pending: *DirtyMask, target: ?Target) {
+fn mark_target(pending: *Scope, target: ?Target) {
     target match {
-        .key(i)? => pending.mark(i.as(u8)),
-        .history(_)? => pending.mark(HISTORY),
+        .key(i)? => pending.publish(Change.key(i)),
+        .history(_)? => pending.publish(Change.history),
         _ => {},
     }
 }
 
 impl Orbit {
-    fn activate(*self, target: Target, win: *DesktopWindow, pending: *DirtyMask) {
+    fn activate(*self, target: Target, win: *DesktopWindow, pending: *Scope) {
         self.input.copied.* = false;
         let before = self.calc.op.*;
         let degrees = self.calc.degrees.*;
@@ -29,9 +28,9 @@ impl Orbit {
             .key(slot) => self.calc.press(self.keys[slot].*.action),
             .history(index) => self.calc.press(Action.history(index)),
         }
-        pending.mark(DISPLAY);
+        pending.publish(Change.display);
         if history != self.calc.history_version.* {
-            pending.mark(HISTORY);
+            pending.publish(Change.history);
         }
         if before is op? do {
             mark_target(pending, self.target(Action.binary(op)));
@@ -46,13 +45,15 @@ impl Orbit {
     }
 }
 
-impl DesktopController for Orbit {
-    fn input(*self, event: WidgetEvent, win: *DesktopWindow, pending: *DirtyMask) -> bool {
+impl MountableView<Change, Target> for Orbit {
+    fn compose(*self, scope: *Scope) -> #[theme_ctx] UiNode = self.tree(scope)#;
+
+    fn receive(*self, event: WidgetEvent, win: *DesktopWindow, pending: *Scope) -> bool {
         event match {
             .hover_tag(tag) => {
                 mark_target(pending, self.input.hover.*);
                 self.input.hover.* = tag match {
-                    t? => target_of(t),
+                    t? => pending.message(t),
                     null => null,
                 }
                 mark_target(pending, self.input.hover.*);
@@ -60,13 +61,13 @@ impl DesktopController for Orbit {
             .press_tag(tag) => {
                 mark_target(pending, self.input.held.*);
                 self.input.held.* = tag match {
-                    t? => target_of(t),
+                    t? => pending.message(t),
                     null => null,
                 }
                 mark_target(pending, self.input.held.*);
             },
             .action(tag) => {
-                let target? = target_of(tag) else { return true; }
+                let target? = pending.message(tag) else { return true; }
                 self.activate(target, win, pending);
             },
             .desktop_key(key, _) => {
@@ -82,7 +83,7 @@ impl DesktopController for Orbit {
             .text_char(ch) => {
                 if ch == 't' {
                     self.set_light(not self.light.*);
-                    pending.mark(THEME);
+                    pending.refresh();
                 } else if ch == 'm' {
                     self.motion.reduced.* = not self.motion.reduced.*;
                 } else if ch == 'q' {
@@ -101,31 +102,4 @@ impl DesktopController for Orbit {
     }
 
     fn tick(*self, dt: f32) -> bool = self.motion.tick(dt, self.input.*);
-
-    fn apply_dirty(*self, app: *SilverApp, mask: DirtyMask) -> !GuiErr void {
-        let theme = app.theme();
-        if mask.is_dirty(THEME) {
-            let root = self.view()# {
-                theme_ctx() => theme,
-            }
-            app.patch_binding(THEME.as(u32), root)!;
-            return;
-        }
-        if mask.is_dirty(DISPLAY) {
-            self.refresh_display(app)!;
-        }
-        if mask.is_dirty(HISTORY) {
-            let history = self.history()# {
-                theme_ctx() => theme,
-            }
-            app.patch_binding(HISTORY.as(u32), history)!;
-        }
-        for i in 0usize..KEY_COUNT {
-            continue while not mask.is_dirty(i.as(u8));
-            let button = self.key_view(i)# {
-                theme_ctx() => theme,
-            }
-            app.patch_binding(self.keys[i].*.tag(), button)!;
-        }
-    }
 }

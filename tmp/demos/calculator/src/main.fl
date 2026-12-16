@@ -11,7 +11,7 @@ mod layout;
 
 mod tests;
 
-use layout.{H, Orbit, W, mount}
+use layout.{H, Mounted, Orbit, W, mount}
 use silver_desktop.{DesktopErr, DesktopWindow}
 use silver_gui.DesktopSession;
 
@@ -30,6 +30,6 @@ pub fn main() -> i32 {
             return launch_error("Cannot open a Wayland window. Check WAYLAND_DISPLAY and XDG_RUNTIME_DIR in your desktop session."),
         _ => return launch_error("Window initialization failed."),
     }
-    var session = DesktopSession<Orbit>.new(win, mount(), Orbit.new());
+    var session = DesktopSession<Mounted>.new(win, mount(), Mounted.new(Orbit.new()));
     session.run()
 }

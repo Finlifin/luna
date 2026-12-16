@@ -438,6 +438,7 @@ impl ExtendedVariadicCollector for UiProps {
 }
 
 pub struct UiNode {
+    projection: ?u64,
     animation: ?Box<Motion>,
     kind: UiNodeKind,
     props: UiProps,
@@ -581,7 +582,7 @@ pub fn vbox(...children: UiChildren, ...props: UiProps) -> &children UiNode {
     s.mode = LayoutMode.flex;
     s.direction = FlexDirection.column;
     p.style = s;
-    UiNode { animation: null, kind: UiNodeKind.container, props: p, text: String.new(), children: children.items }
+    UiNode { projection: null, animation: null, kind: UiNodeKind.container, props: p, text: String.new(), children: children.items }
 }
 
 pub fn hbox(...children: UiChildren, ...props: UiProps) -> &children UiNode {
@@ -590,7 +591,7 @@ pub fn hbox(...children: UiChildren, ...props: UiProps) -> &children UiNode {
     s.mode = LayoutMode.flex;
     s.direction = FlexDirection.row;
     p.style = s;
-    UiNode { animation: null, kind: UiNodeKind.container, props: p, text: String.new(), children: children.items }
+    UiNode { projection: null, animation: null, kind: UiNodeKind.container, props: p, text: String.new(), children: children.items }
 }
 
 pub fn grid(...children: UiChildren, ...props: UiProps) -> &children UiNode {
@@ -601,7 +602,7 @@ pub fn grid(...children: UiChildren, ...props: UiProps) -> &children UiNode {
         s.grid_cols = 2u16;
     }
     p.style = s;
-    UiNode { animation: null, kind: UiNodeKind.container, props: p, text: String.new(), children: children.items }
+    UiNode { projection: null, animation: null, kind: UiNodeKind.container, props: p, text: String.new(), children: children.items }
 }
 
 pub fn panel(...children: UiChildren, ...props: UiProps) -> #[theme_ctx] &children UiNode {
@@ -620,7 +621,7 @@ pub fn panel(...children: UiChildren, ...props: UiProps) -> #[theme_ctx] &childr
     if p.squircle matches null {
         p.squircle = t.use_squircle;
     }
-    UiNode { animation: null, kind: UiNodeKind.card, props: p, text: String.new(), children: children.items }
+    UiNode { projection: null, animation: null, kind: UiNodeKind.card, props: p, text: String.new(), children: children.items }
 }
 
 pub fn card(...children: UiChildren, ...props: UiProps) -> #[theme_ctx] &children UiNode {
@@ -646,7 +647,7 @@ pub fn card(...children: UiChildren, ...props: UiProps) -> #[theme_ctx] &childre
     if p.squircle matches null {
         p.squircle = t.use_squircle;
     }
-    UiNode { animation: null, kind: UiNodeKind.card, props: p, text: String.new(), children: children.items }
+    UiNode { projection: null, animation: null, kind: UiNodeKind.card, props: p, text: String.new(), children: children.items }
 }
 
 pub fn label(content: str, ...props: UiProps) -> #[theme_ctx] UiNode {
@@ -655,7 +656,7 @@ pub fn label(content: str, ...props: UiProps) -> #[theme_ctx] UiNode {
     if p.text_color matches null {
         p.text_color = t.text_primary;
     }
-    UiNode { animation: null, kind: UiNodeKind.label, props: p, text: owned_text(content), children: Vec<UiNode>.new() }
+    UiNode { projection: null, animation: null, kind: UiNodeKind.label, props: p, text: owned_text(content), children: Vec<UiNode>.new() }
 }
 
 pub fn button(title: str, ...props: UiProps) -> #[theme_ctx] UiNode {
@@ -681,7 +682,7 @@ pub fn button(title: str, ...props: UiProps) -> #[theme_ctx] UiNode {
         s.padding = LogicalInsets.symmetric(14.0f32, 8.0f32);
     }
     p.style = s;
-    UiNode { animation: null, kind: UiNodeKind.button, props: p, text: owned_text(title), children: Vec<UiNode>.new() }
+    UiNode { projection: null, animation: null, kind: UiNodeKind.button, props: p, text: owned_text(title), children: Vec<UiNode>.new() }
 }
 
 pub fn progress(ratio: f32, ...props: UiProps) -> #[theme_ctx] UiNode {
@@ -696,7 +697,7 @@ pub fn progress(ratio: f32, ...props: UiProps) -> #[theme_ctx] UiNode {
         s.height = 10px;
     }
     p.style = s;
-    UiNode { animation: null, kind: UiNodeKind.progress, props: p, text: String.new(), children: Vec<UiNode>.new() }
+    UiNode { projection: null, animation: null, kind: UiNodeKind.progress, props: p, text: String.new(), children: Vec<UiNode>.new() }
 }
 
 pub fn spacer() -> UiNode {
@@ -704,7 +705,7 @@ pub fn spacer() -> UiNode {
     var s = p.style;
     s.flex_grow = 1.0f32;
     p.style = s;
-    UiNode { animation: null, kind: UiNodeKind.spacer, props: p, text: String.new(), children: Vec<UiNode>.new() }
+    UiNode { projection: null, animation: null, kind: UiNodeKind.spacer, props: p, text: String.new(), children: Vec<UiNode>.new() }
 }
 
 pub fn show_if(cond: bool, node: UiNode) -> &node ?UiNode {

@@ -6,7 +6,7 @@ use layout.effects.{RESULT, SATELLITE}
 use interaction.{Interaction, Target}
 use keys.{KEY_COUNT, KeyButton, KeySpec}
 use model.{Action, Calc, number}
-use silver_gui.Animator;
+use silver_gui.{Animator, BindingSet, MountedState, MountableView}
 use silver_gui.style.linear_rgb;
 use silver_gui.{Appearance, Component, LogicalInsets, SilverApp, Theme, repeat, UiNode, Vec2, grid, hbox, label, theme_ctx, vbox, window_config}
 use std.prelude.*;
@@ -15,12 +15,11 @@ use styles.{KeyStyles, Palette}
 const W: u32 = 484u32;
 const H: u32 = 728u32;
 const COLUMNS: usize = 5usize;
-const DISPLAY: u8 = KEY_COUNT.as(u8) + 1u8;
-const HISTORY: u8 = DISPLAY + 1u8;
-const THEME: u8 = HISTORY + 1u8;
-const MEMORY_TEXT: u32 = THEME.as(u32) + 1u32;
-const EXPRESSION_TEXT: u32 = MEMORY_TEXT + 1u32;
-const COPY_TEXT: u32 = EXPRESSION_TEXT + 1u32;
+enum Change { display, history, key(usize) }
+derive Clone, Copy, Eq for Change;
+typealias Scope = BindingSet<Orbit, Change, Target>;
+typealias Mounted = MountedState<Orbit, Change, Target>;
+
 const COPY_TAG: u32 = KEY_COUNT.as(u32) + 1u32;
 const HISTORY_START: u32 = COPY_TAG + 1u32;
 
@@ -90,10 +89,10 @@ impl Orbit {
         control.view()#
     }
 
-    fn keypad(*self) -> #[theme_ctx] UiNode {
+    fn keypad(*self, scope: *Scope) -> #[theme_ctx] UiNode {
         grid {
             width: 440px, height: 466px, grid_cols: COLUMNS.as(u16), gap: 10.0f32,
-            repeat(KEY_COUNT, |i| self.key_view(i)#)#,
+            repeat(KEY_COUNT, |i| scope.bind(Change.key(i), Orbit.key_view, .index = i))#,
         }
     }
 
@@ -107,7 +106,6 @@ impl Orbit {
             height: 38px,
             appearance: style,
             tag: HISTORY_START + i.as(u32),
-            watch: HISTORY,
             label { "↶", width: 34px, height: 38px, font_px: 16u16, color: linear_rgb(p.muted), single_line: true, text_align: 0.5f32 }#,
             label {
                 value.as_str(),
@@ -121,9 +119,9 @@ impl Orbit {
         }
     }
 
-    fn history(*self) -> #[theme_ctx] UiNode {
+    fn history(*self, index: usize) -> #[theme_ctx] UiNode {
         hbox {
-            binding: HISTORY.as(u32), watch: HISTORY, width: 440px, height: 38px, gap: 4.0f32,
+            width: 440px, height: 38px, gap: 4.0f32,
             repeat(self.calc.count.*, |i| self.history_item(i)#)#,
         }
     }
@@ -156,7 +154,6 @@ impl Orbit {
             label { "O R B I T", width: 322px, height: 24px, font_px: 15u16, color: linear_rgb(p.text), single_line: true }#,
             label {
                 copy,
-                binding: COPY_TEXT,
                 width: 80px,
                 height: 24px,
                 font_px: 12u16,
@@ -188,18 +185,7 @@ impl Orbit {
         }
     }
 
-    fn refresh_display(*self, app: *SilverApp) -> !silver_gui.GuiErr void {
-        let p = self.palette.*;
-        let memory = self.memory_label();
-        let expression = self.expression_label();
-        let result = self.calc.display();
-        app.set_label(COPY_TEXT, self.copy_label(), linear_rgb(p.muted))!;
-        app.set_label(MEMORY_TEXT, memory.as_str(), linear_rgb(p.accent))!;
-        app.set_label(EXPRESSION_TEXT, expression.as_str(), linear_rgb(p.secondary))!;
-        app.set_label(DISPLAY.as(u32), result.as_str(), linear_rgb(if self.calc.fault.* { p.warning } else { p.text }))!;
-    }
-
-    fn display(*self) -> #[theme_ctx] UiNode {
+    fn display(*self, index: usize) -> #[theme_ctx] UiNode {
         let p = self.palette.*;
         let memory = self.memory_label();
         let expression = self.expression_label();
@@ -209,7 +195,6 @@ impl Orbit {
             width: 440px,
             height: 147px,
             tag: COPY_TAG,
-            watch: DISPLAY,
             self.header()#,
             hbox { height: 14px },
             hbox {
@@ -218,7 +203,6 @@ impl Orbit {
                 gap: 40.0f32,
                 label {
                     memory.as_str(),
-                    binding: MEMORY_TEXT,
                     width: 150px,
                     height: 28px,
                     font_px: 15u16,
@@ -227,7 +211,6 @@ impl Orbit {
                 }#,
                 label {
                     expression.as_str(),
-                    binding: EXPRESSION_TEXT,
                     width: 246px,
                     height: 28px,
                     font_px: 19u16,
@@ -238,7 +221,6 @@ impl Orbit {
             },
             label {
                 display.as_str(),
-                binding: DISPLAY.as(u32),
                 width: 436px,
                 height: 70px,
                 font_px: 63u16,
@@ -252,22 +234,35 @@ impl Orbit {
     }
 }
 
-impl Component for Orbit {
-    fn view(*self) -> #[theme_ctx] UiNode {
+impl Orbit {
+    fn tree(*self, scope: *Scope) -> #[theme_ctx] UiNode {
+        var local = Scope.new();
+        let _ = local.action(COPY_TAG, Target.copy);
+        for i in 0usize..KEY_COUNT { let _ = local.action(self.keys[i].*.tag(), Target.key(i)); }
+        for i in 0usize..3usize { let _ = local.action(HISTORY_START + i.as(u32), Target.history(i)); }
         let p = self.palette.*;
-        vbox {
-            binding: THEME.as(u32),
+        let tree = vbox {
             padding: 22.0f32,
             bg: linear_rgb(p.surface),
-            self.display()#,
-            self.history()#,
+            local.bind(Change.display, Orbit.display),
+            local.bind(Change.history, Orbit.history),
             vbox {
                 width: 440px,
                 height: 31px,
                 padding: LogicalInsets.symmetric(0.0f32, 15.0f32),
                 hbox { width: 440px, height: 1px, bg: linear_rgb(p.line) },
             },
-            self.keypad()#,
+            self.keypad(local.ref)#,
         }
+        scope.* = local;
+        tree
+    }
+}
+
+impl Component for Orbit {
+    fn view(*self) -> #[theme_ctx] UiNode {
+        var scope = Scope.new();
+        let tree = self.tree(scope.ref)#;
+        scope.mount(self, tree)#
     }
 }

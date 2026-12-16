@@ -2,7 +2,7 @@ use animation.Motion;
 use interaction.{Interaction, Target}
 use layout.{Orbit, hit, mount}
 use model.{Action, Binary, Calc, Memory, Unary, number}
-use silver_gui.{DesktopController, DirtyMask}
+use layout.{Change, Mounted}
 
 use std.prelude.*;
 
@@ -209,20 +209,19 @@ test orbit_render {
 
 test bound_display_keeps_the_keypad_mounted {
     var app = mount();
-    var orbit = Orbit.new();
+    var orbit = Mounted.new(Orbit.new());
     app.fit_surface(605u32, 910u32)! {
         _ => builtin.control.runtime_abort(),
     }
-    orbit.motion.intro = silver_gui.SpringState.at_rest(0.0f32);
+    orbit.model.motion.intro = silver_gui.SpringState.at_rest(0.0f32);
     let _ = app.render_component(orbit.ref)! {
         _ => builtin.control.runtime_abort(),
     }
     let passes = app.layout_passes();
     let slots = app.allocated_slots();
-    var changed = DirtyMask.empty();
-    changed.mark(layout.DISPLAY);
-    orbit.calc.press(Action.digit('5'));
-    orbit.apply_dirty(app.ref, changed)! {
+    orbit.scope.publish(Change.display);
+    orbit.model.calc.press(Action.digit('5'));
+    orbit.flush(app.ref)! {
         _ => builtin.control.runtime_abort(),
     }
     let _ = app.animate(orbit.ref)! {
@@ -236,7 +235,7 @@ test bound_display_keeps_the_keypad_mounted {
     fresh.fit_surface(605u32, 910u32)! {
         _ => builtin.control.runtime_abort(),
     }
-    let _ = fresh.render_component(orbit.ref)! {
+    let _ = fresh.render_component(orbit.model.ref)! {
         _ => builtin.control.runtime_abort(),
     }
     let full = fresh.encode_ppm_rgb();
@@ -246,11 +245,12 @@ test bound_display_keeps_the_keypad_mounted {
             builtin.control.runtime_abort();
         }
     }
-    orbit.calc.press(Action.binary(Binary.add));
-    orbit.calc.press(Action.digit('1'));
-    orbit.calc.press(Action.equals);
-    changed.mark(layout.HISTORY);
-    orbit.apply_dirty(app.ref, changed)! {
+    orbit.model.calc.press(Action.binary(Binary.add));
+    orbit.model.calc.press(Action.digit('1'));
+    orbit.model.calc.press(Action.equals);
+    orbit.scope.publish(Change.display);
+    orbit.scope.publish(Change.history);
+    orbit.flush(app.ref)! {
         _ => builtin.control.runtime_abort(),
     }
     let _ = app.animate(orbit.ref)! {

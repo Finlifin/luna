@@ -111,8 +111,6 @@ impl Component for KeyButton {
         button {
             title,
             tag: key.tag(),
-            binding: key.tag(),
-            watch: key.slot.as(u8),
             height: 58px,
             grid_col_span: key.span(),
             appearance: self.style.*,

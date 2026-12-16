@@ -1640,3 +1640,33 @@ test interaction_springs_sleep_while_held_and_retarget {
     check(not springs.advance(0.01f32, 3usize, null, .reduced = true));
     check(springs.value(990usize) == 0.0f32 and springs.value(3usize) == 0.0f32 and springs.value(1usize) == 0.0f32);
 }
+
+fn counted_label(counts: *Array<u32, 130>, i: usize) -> #[theme_ctx] UiNode {
+    counts[i].* += 1u32;
+    label { "item", width: 24px, height: 8px, single_line: true }#
+}
+
+test mounted_projection_lifetime_and_coalescing {
+    let cfg = window_config { title: "Subscriptions", width: 240u32, height: 240u32 }
+    let theme = Theme.silver_light();
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! { _ => builtin.control.runtime_abort(), }
+    var counts = Array<u32, 130>.from_repeat(0u32);
+    var bindings = mounting.BindingSet<Array<u32, 130>, usize, bool>.new();
+    var children = UiChildren.new();
+    for i in 0usize..130usize {
+        children.push(bindings.bind(i, counted_label, .index = i));
+    }
+    bindings.also(200usize);
+    let root = bindings.mount(counts.ref, vbox { children })# { theme_ctx() => theme, }
+    let _ = app.render_tree(root, null)! { _ => builtin.control.runtime_abort(), }
+    for i in 0usize..130usize { check(counts[i].* == 1u32); }
+    bindings.publish(129usize);
+    bindings.publish(200usize);
+    bindings.publish(129usize);
+    bindings.flush(counts.ref, app.ref)! { _ => builtin.control.runtime_abort(), }
+    check(counts[129usize].* == 2u32 and counts[1usize].* == 1u32);
+    let _ = app.render_tree(vbox { spacer() }, null)! { _ => builtin.control.runtime_abort(), }
+    bindings.publish(129usize);
+    bindings.flush(counts.ref, app.ref)! { _ => builtin.control.runtime_abort(), }
+    check(counts[129usize].* == 2u32);
+}

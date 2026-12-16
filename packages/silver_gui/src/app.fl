@@ -251,6 +251,7 @@ pure fn props_visual_eq(a: UiProps, b: UiProps) -> bool {
 
 -- ── Retained Node Metadata & SilverApp ───────────────────────────────────────
 struct MountedNodeMeta {
+    projection: ?u64,
     group: ?u32,
     animation: ?silver_draw.Motion,
     layout_id: NodeId,
@@ -265,7 +266,7 @@ enum FramePlan {
 }
 
 struct WidthTrack {
-    binding: u32,
+    binding: u64,
     node: NodeId,
     spring: SpringState,
     target: f32,
@@ -308,7 +309,7 @@ pub struct SilverApp {
     motion_dirty: bool,
     visibility_dirty: bool,
     motion_nodes: Vec<usize>,
-    bindings: HashMap<u32, NodeId>,
+    bindings: HashMap<u64, NodeId>,
     pending_damage: ?Rect,
     pending_layout: bool,
     surface_scale: f32,
@@ -378,7 +379,7 @@ impl SilverApp {
             frame_budget: 1000000u64 / cfg.target_hz.max(1u32).as(u64),
             subscriptions_changed: true,
             motion_dirty: true, visibility_dirty: true, motion_nodes: Vec<usize>.new(),
-            bindings: HashMap<u32, NodeId>.new(),
+            bindings: HashMap<u64, NodeId>.new(),
             pending_damage: null,
             widths: Vec<WidthTrack>.new(),
             pending_layout: false,
@@ -807,7 +808,10 @@ impl SilverApp {
     -- Address a local binding independently of interactive tags. A state update
     -- can touch several bindings before the frame performs its one layout pass.
     fn forget_binding(*self, id: NodeId) {
-        let name? = self.mounted[id.index()].props.*.binding else { return; }
+        if self.mounted[id.index()].projection.* is token? do {
+            if self.bindings.get(token).contains(id) { let _ = self.bindings.remove(token); }
+            self.mounted[id.index()].projection.* = null;
+        }
         var i = self.widths.len();
         while i > 0usize {
             i -= 1usize;
@@ -815,13 +819,14 @@ impl SilverApp {
                 let _ = self.widths.swap_remove(i);
             }
         }
-        if self.bindings.get(name).contains(id) {
-            let _ = self.bindings.remove(name);
+        let name? = self.mounted[id.index()].props.*.binding else { return; }
+        if self.bindings.get(name.as(u64)).contains(id) {
+            let _ = self.bindings.remove(name.as(u64));
         }
     }
 
     fn bound_node(*self, binding: u32) -> !GuiErr NodeId {
-        let id? = self.bindings.get(binding) else { return error GuiErr.MissingBinding(binding); }
+        let id? = self.bindings.get(binding.as(u64)) else { return error GuiErr.MissingBinding(binding); }
         id
     }
 
@@ -843,8 +848,12 @@ impl SilverApp {
         outcomes modify(self) and read(.heap) and write(.heap) and kill(self.widths.buffer()) and kill(.heap) and system(),
     {
         let id = self.bound_node(binding)!;
-        let .px(width) = self.mounted[id.index()].props.*.style.width else { return error GuiErr.InvalidBinding(binding); }
-        return error GuiErr.InvalidBinding(binding) while not target.is_finite() or target < 0.0f32;
+        self.transition_node(id, binding.as(u64), target)
+    }
+
+    fn transition_node(*self, id: NodeId, binding: u64, target: f32) -> !GuiErr void {
+        let .px(width) = self.mounted[id.index()].props.*.style.width else { return error GuiErr.InvalidBinding(binding.as(u32)); }
+        return error GuiErr.InvalidBinding(binding.as(u32)) while not target.is_finite() or target < 0.0f32;
         for i in 0usize..self.widths.len() {
             if self.widths[i].binding.* == binding and self.widths[i].node.* == id {
                 if self.widths[i].target.* != target {
@@ -935,6 +944,11 @@ impl SilverApp {
         let id = self.bound_node(binding)!;
         var patch = node;
         patch.props.binding = binding;
+        patch.projection = self.mounted[id.index()].projection.*;
+        self.patch_node(id, patch)
+    }
+
+    fn patch_node(*self, id: NodeId, patch: UiNode) -> !GuiErr void {
         let (layout, paint) = self.patch_ui_node(patch, id)!;
         if layout {
             self.pending_layout.* = true;
@@ -1142,10 +1156,12 @@ impl SilverApp {
             self.subscriptions_changed.* = true;
             self.motion_dirty.* = true;
         }
-        if not opt_u32_eq(old_props.binding, node.props.binding) {
+        if not opt_u32_eq(old_props.binding, node.props.binding) or self.mounted[idx].projection.* != node.projection {
             self.forget_binding(nid);
+            self.mounted[idx].projection.* = node.projection;
+            if node.projection is token? do { let _ = self.bindings.insert(token, nid); }
             if node.props.binding is name? do {
-                let _ = self.bindings.insert(name, nid);
+                let _ = self.bindings.insert(name.as(u64), nid);
             }
         }
 
@@ -1278,15 +1294,16 @@ impl SilverApp {
         }
 
         if node.props.binding is name? do {
-            let _ = self.bindings.insert(name, nid);
+            let _ = self.bindings.insert(name.as(u64), nid);
         }
         let animation: ?silver_draw.Motion = node.animation match {
             config? => config.into_inner(),
             null => null,
         }
-        let meta_node = MountedNodeMeta { animation: animation, group: null, layout_id: nid, kind: node.kind, props: node.props, text: node.text }
+        if node.projection is token? do { let _ = self.bindings.insert(token, nid); }
+        let meta_node = MountedNodeMeta { projection: node.projection, animation: animation, group: null, layout_id: nid, kind: node.kind, props: node.props, text: node.text }
         if nid.index() == self.mounted.len() {
-            self.mounted.push(MountedNodeMeta { animation: null, group: null, layout_id: nid, kind: node.kind, props: UiProps.default(), text: String.new() });
+            self.mounted.push(MountedNodeMeta { projection: null, animation: null, group: null, layout_id: nid, kind: node.kind, props: UiProps.default(), text: String.new() });
         }
         self.mounted[nid.index()].* = meta_node;
 
