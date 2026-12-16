@@ -4350,7 +4350,7 @@ impl Paths {
                 let s = files[v.owner].input();
                 let (actual, fields) = project_fields(scope, s, pos, ty);
                 let .pointer(_) = actual else { s.reject(pos, "refcell requires a pointer"); }
-                self.region(fields, selector, values)
+                self.region(scope, files, v, ty, fields, selector, values)
             },
             .selected(selection, argument) => {
                 let s = files[v.owner].input();
@@ -4406,22 +4406,45 @@ impl Paths {
             .call(
                 id,
                 selector,
-            ) => self.region(self.calls[id].apply(scope, files, v.owner, self.projections.as_slice(), ty, v.clause), selector, values),
+            ) =>
+                self
+                    .region(
+                        scope,
+                        files,
+                        v,
+                        ty,
+                        self.calls[id].apply(scope, files, v.owner, self.projections.as_slice(), ty, v.clause),
+                        selector,
+                        values,
+                    ),
         }
     }
 
-    fn region(*self, fields: Vec<usize>, selector: ?Selector, values: ?Slice<Index>) -> Vec<usize> {
+    fn region(
+        *self,
+        scope: *Namespace,
+        files: Slice<Source>,
+        v: SpecView,
+        ty: ValueType,
+        fields: Vec<usize>,
+        selector: ?Selector,
+        values: ?Slice<Index>,
+    ) -> Vec<usize> {
         let result = Vec<usize>.new();
         var path = 0usize;
         selector match {
             range? => {
-                -- At definition time only validate the projection.
-                let args? = values else { return result; }
+                let s = files[v.owner].input();
+                let start = range.first.bind(scope, s, ty, v.pointer_receiver, values);
                 let end: ?Index = range.end match {
-                    i? => args[i].*,
+                    i? => i.bind(scope, s, ty, v.pointer_receiver, values),
                     null => null,
                 }
-                path = self.prepend(0usize, path, .extent = Extent { first: args[range.first].*, end: end });
+
+                -- Validate both endpoints before deferring any unbound slots.
+                let first? = start else { return result; }
+                return result while range.end.is_some() and end.is_none();
+                path = self.prepend(0usize, path, .extent = Extent { first: first, end: end });
             },
             null => {},
         }

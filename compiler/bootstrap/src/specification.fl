@@ -1,5 +1,5 @@
 use body.{Body, ValueType}
-use lexer.{Input, expect, identifier, take}
+use lexer.{Input, expect, identifier, next, number, take}
 use namespace.{Access, Argument, Namespace, Target, TypeUse}
 use sources.Source;
 use std.prelude.*;
@@ -46,9 +46,40 @@ impl Observation {
 
 -- Parameter ordinals belong to the declaring specification. Substitute
 -- them at the use site before interning a region in the caller.
+pub enum Endpoint {
+    slot(usize),
+    literal(u64),
+    field(usize, bool, u64),
+}
+
+derive Clone, Copy for Endpoint;
+
+impl Endpoint {
+    fn bind(self, scope: *Namespace, s: Input, receiver: ValueType, by_pointer: bool, values: ?Slice<Index>) -> ?Index {
+        self match {
+            .literal(n) => Index.fixed(n),
+            .slot(i) => {
+                let args? = values else { return null; }
+                args[i].*
+            },
+            .field(pos, load, offset) => {
+                let .pointer(ptr) = receiver else { s.reject(pos, "expected view receiver"); }
+                let .nominal(id) = scope.definitions[ptr].args[0usize].* else { s.reject(pos, "expected record"); }
+                let record = scope.declaration(id);
+                var at = pos;
+                let member = record.index(s, pos, identifier(s, at.ref));
+                if not record.record.* or load != by_pointer or scope.definitions[id].fields[member].* != ValueType.integer(.unsigned_size) {
+                    s.reject(pos, "expected usize field value");
+                }
+                Index.receiver_field(id, member, offset)
+            },
+        }
+    }
+}
+
 pub struct Selector {
-    first: usize,
-    end: ?usize,
+    first: Endpoint,
+    end: ?Endpoint,
 }
 
 derive Clone, Copy for Selector;
@@ -59,6 +90,7 @@ pub struct IndexInput {
 }
 
 pub enum Index {
+    receiver_field(usize, usize, u64),
     observed(usize, usize),
     fixed(u64),
     parameter(usize),
@@ -113,6 +145,9 @@ pub fn entry_load(body: *Body, id: usize) -> bool {
 impl Index {
     fn substitute(self, body: *Body, first: usize, count: usize, site: usize) -> ?Self {
         self match {
+            -- A relative field is only comparable inside its receiver path.
+            -- Do not assume a callee observed the same memory as its caller.
+            .receiver_field(_, _, _) => return null,
             .observed(slot, method) => {
                 return null while slot >= count or not entry_load(body, site);
                 let value? = stable_source(body, body.args[first + slot].*) else { return null; }
@@ -186,22 +221,54 @@ impl Indices {
         Indices { names: names }
     }
 
-    fn slot(*self, s: Input, p: *usize) -> usize {
+    fn literal(s: Input, p: *usize) -> ?u64 {
         let pos = p.*;
+        let (n, kind)? = number(s, next(s, p), pos, .unsigned_size) else {
+            p.* = pos;
+            return null;
+        }
+        if kind != .unsigned_size {
+            s.reject(pos, "expected usize index");
+        }
+        n
+    }
+
+    fn endpoint(*self, s: Input, p: *usize) -> Endpoint {
+        let pos = p.*;
+        Self.literal(s, p) match {
+            n? => return .literal(n),
+            null => {},
+        }
         let name = identifier(s, p);
+        if name == "self" {
+            expect(s, p, ".");
+            let field = p.*;
+            let _ = identifier(s, p);
+            var look = p.*;
+            let load = take(s, look.ref, ".") and take(s, look.ref, "*");
+            if load {
+                p.* = look;
+            }
+            var offset = 0u64;
+            if take(s, p, "+") {
+                let n? = Self.literal(s, p) else { s.reject(p.*, "expected constant offset"); }
+                offset = n;
+            }
+            return .field(field, load, offset);
+        }
         for i in 0usize..self.names.len() {
-            return i while self.names[i].as_str() == name;
+            return .slot(i) while self.names[i].as_str() == name;
         }
         s.reject(pos, "unknown view index")
     }
 
     fn selector(*self, s: Input, p: *usize) -> ?Selector {
         return null while not take(s, p, "(");
-        let first = self.slot(s, p);
-        var end: ?usize = null;
+        let first = self.endpoint(s, p);
+        var end: ?Endpoint = null;
         if take(s, p, ".") {
             expect(s, p, ".");
-            end = self.slot(s, p);
+            end = self.endpoint(s, p);
         }
         expect(s, p, ")");
         Selector { first: first, end: end }
