@@ -414,3 +414,17 @@ test silver_layout_property_shorthands_and_tree_reparenting {
     check(scene.first_child(a) matches null);
     check(scene.next_sibling(c).unwrap_or(c) == d);
 }
+
+test percentage_measure_keeps_subpixel_constraints {
+    var scene = LayoutScene.new();
+    var style = LayoutStyle.default();
+    style.width = 100pct;
+    style.height = 50pct;
+    let node = scene.add_node(style);
+    for i in 0usize..9usize {
+        let delta = i.as(f32) / 256.0f32;
+        let measured = scene.measure(node, 120.0f32 + delta, 80.0f32 - delta);
+        check_near(measured.width, 120.0f32 + delta, 0.0001f32);
+        check_near(measured.height, 40.0f32 - delta * 0.5f32, 0.0001f32);
+    }
+}
