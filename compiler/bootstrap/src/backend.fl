@@ -76,7 +76,7 @@ impl Layouts {
     }
 }
 
-fn lower(functions: Slice<Function>, index: usize, body: *Body, layout: *Layouts, plan: *Plan) -> !LlvmErr void {
+fn lower(globals: Slice<?llvm_kit.Global>, functions: Slice<Function>, index: usize, body: *Body, layout: *Layouts, plan: *Plan) -> !LlvmErr void {
     let instance = plan.instances[index];
     var call_index = 0usize;
     let f = functions[index].*;
@@ -200,6 +200,7 @@ fn lower(functions: Slice<Function>, index: usize, body: *Body, layout: *Layouts
                     builder.integer_cast(values[value].*.unwrap(), layout.get(.integer(kind)), signed)!
                 },
                 .integer(bits, kind) => f.constant_of(layout.get(.integer(kind)), bits)!,
+                .global(id, _) => f.global_address(globals[id].*.unwrap())!,
                 .literal(id) => {
                     let text = body.strings[id].as_str();
                     let fields = [f.global_bytes(text), f.constant_of(layout.size.*, text.len().as(u64))!];
@@ -546,11 +547,27 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
         }
         functions.push(f);
     }
+    let main = functions[0usize].*;
+    let globals = Vec<?llvm_kit.Global>.new();
+    for i in 0usize..program.scope.constants.len() {
+        globals.push(null);
+    }
     for i in 0usize..plan.instances.len() {
         let body = program.bodies[plan.instances[i].function.*];
-        lower(functions.as_slice(), i, body, layout, plan.ref)!;
+        for j in 0usize..body.ops.len() {
+            let .global(id, _) = body.ops[j].* else { continue; }
+            continue while globals[id].*.is_some();
+            let item? = program.scope.constants[id].* else { return error LlvmErr.Malformed; }
+            let file = files[item.owner];
+            let pkg = packages[file.unit.*];
+            var cursor = item.name;
+            let name = identifier(file.input(), cursor.ref);
+            let symbol = fl3.storage(pkg.name.as_str(), pkg.version.as_str(), pkg.sysroot.*, file.path.as_str(), name, item.ty, nominal.as_slice());
+            let initializer = main.constant_of(layout.get(item.ty), item.bits)!;
+            globals[id].* = module.global_constant(initializer, .symbol = symbol.as_str())!;
+        }
+        lower(globals.as_slice(), functions.as_slice(), i, body, layout, plan.ref)!;
     }
-    let main = functions[0usize].*;
     let wrapper = module.function("main", layout.get(.integer(.signed32)), 0u32)!;
     let builder = wrapper.entry().builder();
     let args = Vec<Value>.new();

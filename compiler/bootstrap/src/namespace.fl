@@ -839,7 +839,17 @@ struct Selection {
 
 derive Clone, Copy for Selection;
 
+pub struct Constant {
+    owner: usize,
+    name: usize,
+    ty: ValueType,
+    bits: u64,
+}
+
+derive Clone, Copy for Constant;
+
 pub struct Namespace {
+    constants: Vec<?Constant>,
     requirements: Vec<Requirement>,
     evidence: Vec<Evidence>,
     selections: Vec<Selection>,
@@ -857,6 +867,7 @@ pub struct Namespace {
 impl Namespace {
     fn new() -> Self =
         Namespace {
+            constants: Vec<?Constant>.new(),
             requirements: Vec<Requirement>.new(),
             evidence: Vec<Evidence>.new(),
             selections: Vec<Selection>.new(),

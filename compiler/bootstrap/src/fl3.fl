@@ -565,6 +565,42 @@ fn arguments(scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, 
     out
 }
 
+fn link_target() -> Digest {
+    let endian = inline if build.target.is_little_endian() { "le" } else { "be" }
+    let pointer_bits = inline if build.target.is_64_bit() { "64" } else { "32" }
+    let target = node("target", [atom(build.target.triple()), atom(endian), atom(pointer_bits), atom("flurry-1")]);
+    target
+}
+
+fn owner_parts(pkg: str, version: str, sysroot: bool, path: str) -> Vec<Digest> {
+    let release = if version.is_empty() { unit("unversioned") } else { node("version", [atom(version)]) }
+    let owner_pkg = node("package", [atom(pkg), release, if sysroot { unit("sysroot") } else { unit("root") }, unit("config")]);
+    let parts = Vec<Digest>.new();
+    parts.push(owner_pkg);
+    if not path.is_empty() {
+        for part in path.split(".") {
+            parts.push(node("module", [atom(part)]));
+        }
+    }
+    parts
+}
+
+fn hash_owner(parts: Slice<Digest>) -> Digest {
+    let owner_hash = header("owner", parts.len());
+    for i in 0usize..parts.len() {
+        owner_hash.update(parts[i].as_slice());
+    }
+    let owner = owner_hash.finalize();
+    owner
+}
+
+fn link_digest(root: Digest) -> Digest {
+    let h = Sha256.new();
+    h.update_str("flurry.link.v3\0");
+    h.update(root.as_slice());
+    h.finalize()
+}
+
 fn contract(
     env: Digest,
     hidden: Digest,
@@ -581,18 +617,8 @@ fn contract(
     method: ?Digest,
     specialization: Slice<Digest>,
 ) -> Digest {
-    let endian = inline if build.target.is_little_endian() { "le" } else { "be" }
-    let pointer_bits = inline if build.target.is_64_bit() { "64" } else { "32" }
-    let target = node("target", [atom(build.target.triple()), atom(endian), atom(pointer_bits), atom("flurry-1")]);
-    let release = if version.is_empty() { unit("unversioned") } else { node("version", [atom(version)]) }
-    let owner_pkg = node("package", [atom(pkg), release, if sysroot { unit("sysroot") } else { unit("root") }, unit("config")]);
-    let parts = Vec<Digest>.new();
-    parts.push(owner_pkg);
-    if not path.is_empty() {
-        for part in path.split(".") {
-            parts.push(node("module", [atom(part)]));
-        }
-    }
+    let target = link_target();
+    let parts = owner_parts(pkg, version, sysroot, path);
     method match {
         parent? => {
             parts.push(parent);
@@ -600,11 +626,7 @@ fn contract(
         },
         null => parts.push(node("function", [atom(name)])),
     }
-    let owner_hash = header("owner", parts.len());
-    for i in 0usize..parts.len() {
-        owner_hash.update(parts[i].as_slice());
-    }
-    let owner = owner_hash.finalize();
+    let owner = hash_owner(parts.as_slice());
     let visible = inputs.len() - deliveries;
     let params = header("params", visible);
     for i in 0usize..visible {
@@ -634,10 +656,14 @@ fn contract(
     }
     let args = hash.finalize();
     let root = node("link", [target, if method.is_some() { unit("method") } else { unit("fn") }, owner, args, call, unit("choices")]);
-    let h = Sha256.new();
-    h.update_str("flurry.link.v3\0");
-    h.update(root.as_slice());
-    h.finalize()
+    link_digest(root)
+}
+
+pub fn storage(pkg: str, version: str, sysroot: bool, path: str, name: str, ty: ValueType, nominal: Slice<?Digest>) -> String {
+    let parts = owner_parts(pkg, version, sysroot, path);
+    parts.push(node("static", [atom(name)]));
+    let root = node("link", [link_target(), hash_owner(parts.as_slice()), direct(ty, nominal), atom(" ")]);
+    finish("_FL3S", owner_path(pkg, path).as_str(), name, "G0_", link_digest(root))
 }
 
 fn plain(text: str) -> bool {
@@ -726,9 +752,12 @@ pub fn function(
     if method.is_some() {
         package_part.push_str(segment(if generated { "T" } else { "I" }, subject).as_str());
     }
+    finish(if method.is_some() { "_FL3M" } else { "_FL3F" }, package_part.as_str(), name, arguments, digest)
+}
+
+fn finish(prefix: str, package_part: str, name: str, arguments: str, digest: Digest) -> String {
     let leaf = segment("N", name);
-    let out = String.new();
-    out.push_str(if method.is_some() { "_FL3M" } else { "_FL3F" });
+    let out = String.from_str(prefix);
     let size = package_part.len() + leaf.len();
     if size >= 202usize {
         out.push_str("Z");
@@ -737,7 +766,7 @@ pub fn function(
         }
         out.push_str("X");
     } else {
-        out.push_str(package_part.as_str());
+        out.push_str(package_part);
         out.push_str(leaf.as_str());
         out.push_str(if size + arguments.len() > 202usize { "X" } else { arguments });
     }

@@ -129,6 +129,11 @@ impl Ticket<p> where quote p: lift *Owner {
 
 
 CASES = {
+    "global_pointer": ("const N: i32 = 42; const P: *i32 = N.ref; fn read() -> *i32 = P; fn main() -> i32 = read().*;", 42),
+    "global_forward": ("const P: *i32 = N.ref; const N: i32 = 21; fn read() -> i32 = P.*; fn main() -> i32 = read() + P.*;", 42),
+    "global_unreferenced": ("const N: i32 = 21; const P: *i32 = N.ref; fn main() -> i32 = N + N;", 42),
+    "global_typed": ("const B: bool = true; const P: *bool = B.ref; const V: u16 = 42u16; fn main() -> i32 = if P.* { V.as(i32) } else { 0 };", 42),
+    "global_mismatch": ("const N: i32 = 42; const P: *u32 = N.ref; fn main() -> i32 = P.*.as(i32);", None),
     "default_variant": ("enum Mode { read, write } fn pick(.mode: Mode = .read) -> i32 { mode match { .read => 40, .write => 2 } } fn main() -> i32 = pick() + pick(.mode = .write);", 42),
     "default_variant_invalid": ("enum Mode { read, write } fn pick(.mode: Mode = .invalid) -> i32 = 42; fn main() -> i32 = pick(.mode = .read);", None),
     "quote_record": (TICKET + "fn main() -> i32 { let a = Owner { n: 40 } let b = Ticket<a.ref> { bias: 2 } b.get() }", 42),

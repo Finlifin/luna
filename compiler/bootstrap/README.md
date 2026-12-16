@@ -18,8 +18,15 @@ The comparison checks frontend acceptance and global names with llvm-nm,
 links each object with clang and checks process results and rejection
 behavior. It does not require identical diagnostic text.
 
-Use a Rust Luna build from this branch at 29d3cddc or later for
-local quote carrier checks and closed nominal formation checks.
+Use a Rust Luna build from this branch at f38e5c8d or later for
+global constant storage and local quote carrier checks.
+
+Typed module constants with integer and boolean initializers are available
+to runtime expressions. A pointer constant can refer to one of these
+declarations via `N.ref`. The compiler keeps this binding outside the
+comptime value domain. Reachable address uses share a read-only LLVM
+global named after the referent. Associated storage, aggregate initializers
+and mutable statics are still pending in this frontend.
 
 A `quote p: lift *T` clause can bind a local address or immutable
 pointer. The caller tracks identity in nominal type arguments and loans.

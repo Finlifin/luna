@@ -2029,11 +2029,35 @@ impl Resolver {
                             },
                         null => {
                             let path = String.from_str(token);
-                            while take(s, self.p, ".") {
+                            var constant: ?usize = null;
+                            while true {
+                                self.scope.*.find(self.files.*, self.owner.*, path.as_str(), start) match {
+                                    .staged(index)? => {
+                                        constant = index;
+                                        break;
+                                    },
+                                    .module(_)? => {},
+                                    _ => {
+                                        while take(s, self.p, ".") {
+                                            path.push_str(".");
+                                            path.push_str(identifier(s, self.p));
+                                        }
+                                        break;
+                                    },
+                                }
+                                break while not take(s, self.p, ".");
                                 path.push_str(".");
                                 path.push_str(identifier(s, self.p));
                             }
-                            if take(s, self.p, "<") {
+                            if constant.is_some() {
+                                let item? = self.scope.*.constants[constant.unwrap()].* else { s.reject(start, "expected runtime constant"); }
+                                item.ty match {
+                                    .pointer(id) => self.body.emit(.global(item.bits.as(usize), id)),
+                                    .integer(kind) => self.body.emit(.integer(item.bits, kind)),
+                                    .boolean => self.body.emit(.boolean(item.bits != 0u64)),
+                                    _ => s.reject(start, "unsupported constant"),
+                                }
+                            } else if take(s, self.p, "<") {
                                 self.p.* = start;
                                 let ty = self.local_type(s);
                                 self.scope.*.function_path(self.files.*, self.owner.*, path.as_str(), start) match {
