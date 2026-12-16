@@ -25,9 +25,8 @@ locals, comparisons, short-circuit logic, while loops, conditional expressions
 with scoped bindings, guarded return, break and continue statements, and a
 tail expression or explicit return. The check command resolves bodies
 without loading LLVM. Object emission requires a zero-argument main.
-Internal functions use fastcc and FL3 symbols for unversioned root
-packages with fixed scalar signatures. Diagnostics report byte offsets. Package
-manifest evaluation, the full type and resource system, other CLI modes and compiling
+Internal functions use fastcc and FL3 symbols for versioned and unversioned root
+packages with fixed scalar signatures. Diagnostics report byte offsets. The full type and resource system, other CLI modes and compiling
 this package with its own output remain open.
 
 Executable builds and runs pass the native object to `LUNA_CC` (default
@@ -35,6 +34,11 @@ Executable builds and runs pass the native object to `LUNA_CC` (default
 holds the intermediate object and the executable for `run`. Its owner removes
 these files on success and on linker failure.
 
+
+Package directories accept a package.fl constant object with string and
+boolean fields, constant references and an explicit entry or src defaults.
+Package builds emit executables. Symlink entries, nonempty dependency
+tables and advanced manifest fields are currently rejected.
 
 For manifest-free source trees pass the root main.fl or lib.fl. Discovery
 includes siblings, directory modules and their mod.fl bodies. Explicit use

@@ -83,11 +83,12 @@ fn direct(ty: Scalar) -> Digest {
     node("direct", [repr])
 }
 
-fn contract(pkg: str, path: str, name: str, inputs: Slice<Scalar>, result: Scalar) -> Digest {
+fn contract(pkg: str, version: str, path: str, name: str, inputs: Slice<Scalar>, result: Scalar) -> Digest {
     let endian = inline if build.target.is_little_endian() { "le" } else { "be" }
     let pointer_bits = inline if build.target.is_64_bit() { "64" } else { "32" }
     let target = node("target", [atom(build.target.triple()), atom(endian), atom(pointer_bits), atom("flurry-1")]);
-    let owner_pkg = node("package", [atom(pkg), unit("unversioned"), unit("root"), unit("config")]);
+    let release = if version.is_empty() { unit("unversioned") } else { node("version", [atom(version)]) }
+    let owner_pkg = node("package", [atom(pkg), release, unit("root"), unit("config")]);
     let parts = Vec<Digest>.new();
     parts.push(owner_pkg);
     if not path.is_empty() {
@@ -157,8 +158,8 @@ fn suffix(out: *String, digest: Digest) {
     }
 }
 
-pub fn function(pkg: str, path: str, name: str, inputs: Slice<Scalar>, result: Scalar) -> String {
-    let digest = contract(pkg, path, name, inputs, result);
+pub fn function(pkg: str, version: str, path: str, name: str, inputs: Slice<Scalar>, result: Scalar) -> String {
+    let digest = contract(pkg, version, path, name, inputs, result);
     let package_part = segment("P", pkg);
     if not path.is_empty() {
         for part in path.split(".") {

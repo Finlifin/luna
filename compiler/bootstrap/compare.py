@@ -9,6 +9,27 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 CASES = {
+    "versioned": ({
+        "package.fl": 'const START = "src/main.fl"; pub const PACKAGE = { namespace: "example", name: "demo", version: "1.2.3", entry: START, }',
+        "src/main.fl": "use sub.answer; fn main() -> i32 = answer();",
+        "src/sub.fl": "pub fn answer() -> i32 = 42;",
+    }, 42),
+    "default_entry": ({
+        "package.fl": 'pub const PACKAGE = { description: "example" }',
+        "src/main.fl": "fn main() -> i32 = 7;",
+    }, 7),
+    "manifest_cycle": ({
+        "package.fl": 'const A = B; const B = A; pub const PACKAGE = { entry: A }',
+        "src/main.fl": "fn main() -> i32 = 7;",
+    }, None),
+    "bad_version": ({
+        "package.fl": 'pub const PACKAGE = { version: "1.x" }',
+        "src/main.fl": "fn main() -> i32 = 7;",
+    }, None),
+    "bad_entry": ({
+        "package.fl": 'pub const PACKAGE = { entry: "../main.fl" }',
+        "src/main.fl": "fn main() -> i32 = 7;",
+    }, None),
     "comments": ("{- a {- b -} c -} fn main() -> i32 { 40 {- -- -} + 2 }", 42),
     "open_comment": ("fn main() -> i32 = 0; {- a {- b -}", None),
     "wildcard": ({
@@ -212,6 +233,8 @@ def compare(reference, candidate, work):
                 file = path.parent / relative
                 file.parent.mkdir(exist_ok=True, parents=True)
                 file.write_text(text)
+            if "package.fl" in source:
+                path = path.parent
         else:
             path = work / f"{name}.fl"
             path.write_text(source)
@@ -226,18 +249,27 @@ def compare(reference, candidate, work):
             obj = work / f"{name}-{label}.o"
             built = run(compiler, "build", path, "--emit", "object", "-o", obj, *flags)
             if expected is None:
+                if path.is_dir():
+                    built = run(compiler, "build", path, "-o", obj, *flags)
                 if built.returncode != 1 or obj.exists() or not built.stderr:
                     raise RuntimeError(f"{name}: expected rejection, got {built}")
                 continue
+            exe = obj.with_suffix(".exe")
+            if path.is_dir():
+                if built.returncode != 1 or obj.exists() or not built.stderr:
+                    raise RuntimeError(f"{name}: expected package object rejection: {built}")
+                built = run(compiler, "build", path, "-o", exe, *flags)
             built.check_returncode()
             direct = run(compiler, "run", path, *flags)
             if (direct.returncode, direct.stdout, direct.stderr) != (expected, b"", b""):
                 raise RuntimeError(f"{name}: unexpected run result: {direct}")
-            names = run("llvm-nm", "--defined-only", "--extern-only", "--just-symbol-name", obj)
+            names = run("llvm-nm", "--defined-only", "--extern-only", "--just-symbol-name", exe if path.is_dir() else obj)
             names.check_returncode()
             symbols[label] = sorted(names.stdout.splitlines())
-            exe = obj.with_suffix(".exe")
-            run("clang", obj, "-o", exe).check_returncode()
+            if path.is_dir():
+                symbols[label] = [s for s in symbols[label] if s.startswith(b"_FL3") or s == b"main"]
+            else:
+                run("clang", obj, "-o", exe).check_returncode()
             result = run(exe)
             if (result.returncode, result.stdout, result.stderr) != (expected, b"", b""):
                 raise RuntimeError(f"{name}: unexpected behavior: {result}")
