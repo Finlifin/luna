@@ -1,4 +1,4 @@
-use body.ValueType;
+use body.{Body, ValueType}
 use lexer.{Input, expect, identifier, next, number, take}
 use namespace.{Access, Argument, Namespace, Target, TypeUse}
 use sources.Source;
@@ -53,9 +53,56 @@ pub struct Selector {
 
 derive Clone, Copy for Selector;
 
+pub struct IndexInput {
+    name: usize,
+    slot: usize,
+}
+
+pub enum Index {
+    fixed(u64),
+    parameter(usize),
+}
+
+derive Clone, Copy, Eq for Index;
+
+impl Index {
+    fn substitute(self, body: *Body, first: usize, count: usize) -> ?Self {
+        let .parameter(slot) = self else { return self; }
+        return null while slot >= count;
+        var source = body.args[first + slot].*;
+
+        -- Immutable scalar parameters are materialized in stack slots.
+        -- A second store or escaped address invalidates this identity.
+        while true {
+            let .load(place, _, _) = body.ops[source].* else { break; }
+            var origin: ?usize = null;
+            for j in 0usize..body.ops.len() {
+                body.ops[j].* match {
+                    .address(id, _, _) => {
+                        return null while id == place;
+                    },
+                    .store(id, value) => {
+                        continue while id != place;
+                        return null while origin.is_some() or j >= source;
+                        origin = value;
+                    },
+                    _ => {},
+                }
+            }
+            let value? = origin else { return null; }
+            source = value;
+        }
+        body.ops[source].* match {
+            .param(i, _) => Index.parameter(i),
+            .integer(n, _) => Index.fixed(n),
+            _ => null,
+        }
+    }
+}
+
 pub struct Extent {
-    first: u64,
-    end: ?u64,
+    first: Index,
+    end: ?Index,
 }
 
 derive Clone, Copy, Eq for Extent;
@@ -63,12 +110,22 @@ derive Clone, Copy, Eq for Extent;
 impl Extent {
     fn contains(self, other: Self) -> bool {
         return true while self == other;
-        let limit? = self.end else { return false; }
-        return false while other.first < self.first;
+        let .fixed(start) = self.first else { return false; }
+        let .fixed(limit)? = self.end else { return false; }
+        let .fixed(candidate) = other.first else { return false; }
+        return false while candidate < start;
         other.end match {
-            end? => other.first <= end and end <= limit,
-            null => other.first < limit,
+            .fixed(end)? => candidate <= end and end <= limit,
+            null => candidate < limit,
+            _ => false,
         }
+    }
+
+    pub fn substitute(self, body: *Body, first: usize, count: usize) -> ?Self {
+        let start? = self.first.substitute(body, first, count) else { return null; }
+        let limit? = self.end else { return Extent { first: start, end: null } }
+        let end? = limit.substitute(body, first, count) else { return null; }
+        Extent { first: start, end: end }
     }
 }
 
@@ -119,16 +176,39 @@ impl Indices {
     }
 }
 
-pub fn arguments(s: Input, p: *usize) -> Vec<u64> {
-    let values = Vec<u64>.new();
+fn argument(s: Input, p: *usize, inputs: ?Slice<IndexInput>) -> Index {
+    let pos = p.*;
+    number(s, next(s, p), pos, .unsigned_size) match {
+        (value, kind)? => {
+            if kind != .unsigned_size {
+                s.reject(pos, "expected usize index");
+            }
+            return .fixed(value);
+        },
+        null => {},
+    }
+    p.* = pos;
+    let name = identifier(s, p);
+    inputs match {
+        params? => {
+            for i in 0usize..params.len() {
+                var at = params[i].name.*;
+                return .parameter(params[i].slot.*) while identifier(s, at.ref) == name;
+            }
+        },
+        null => {},
+    }
+    s.reject(pos, "expected usize parameter")
+}
+
+pub fn arguments(s: Input, p: *usize, inputs: ?Slice<IndexInput>, .scan: bool = false) -> Vec<Index> {
+    let values = Vec<Index>.new();
     while not take(s, p, ")") {
-        let pos = p.*;
-        let n? = number(s, next(s, p), pos, .unsigned_size) else { s.reject(pos, "expected constant index"); }
-        let (value, kind) = n;
-        if kind != .unsigned_size {
-            s.reject(pos, "expected usize index");
+        if scan {
+            let _ = next(s, p);
+        } else {
+            values.push(argument(s, p, inputs));
         }
-        values.push(value);
         break while take(s, p, ")");
         expect(s, p, ",");
     }

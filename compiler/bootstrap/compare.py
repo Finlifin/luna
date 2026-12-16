@@ -217,6 +217,10 @@ impl Buffer {
 fn main() -> i32 { let n = 42; let buf = Buffer { data: n.ref } buf.get() }
 """
 
+DYNAMIC_VIEW = INDEX_VIEW.replace("get(*self)", "get(*self, i: usize)").replace("at(0usize)", "at(i)").replace("buf.get()", "buf.get(1usize)")
+
+INDEX_FORWARD = DYNAMIC_VIEW.replace("fn main", "pub fn relay(i: usize, b: *Buffer) -> i32 where outcomes read(b.at(i), b.sub(0usize, 2usize)) { b.get(i) } fn main").replace("buf.get(1usize)", "relay(1usize, buf.ref)")
+
 OBSERVE = """struct Data { n: usize }
 impl Data {
     pub spec fn length(*self) -> usize { self.n.* }
@@ -500,6 +504,12 @@ CASES = {
     "enum_spec_return": (ENUM_RETURN, 42),
     "enum_spec_right": (ENUM_RETURN.replace("Choice.left", "Choice.right"), 42),
     "context_empty_literal": (CONTEXT_CALL.replace("%c fn", "%{} fn").replace("where c: Type.vars.Closure", ""), 42),
+    "indexed_dynamic": (DYNAMIC_VIEW, 42),
+    "indexed_dynamic_range": (DYNAMIC_VIEW.replace("sub(0usize, 2usize)", "sub(i, 2usize)"), 42),
+    "indexed_dynamic_unknown": (DYNAMIC_VIEW.replace("at(i)", "at(z)"), None),
+    "indexed_dynamic_forward": (INDEX_FORWARD, 42),
+    "indexed_dynamic_write": (INDEX_FORWARD.replace("read(self.at", "write(self.at"), None),
+    "indexed_constant_forward": (INDEX_FORWARD.replace("b.at(i)", "b.at(3usize)").replace("b.get(i)", "b.get(3usize)"), 42),
     "indexed_region": (INDEX_VIEW, 42),
     "indexed_unknown": (INDEX_VIEW.replace("refcell(index)", "refcell(other)"), None),
     "indexed_extra": (INDEX_VIEW.replace("at(0usize)", "at(0usize, 1usize)"), None),

@@ -138,8 +138,10 @@ These observations cannot be invoked at runtime. Using them in case
 predicates and adapting their results through AsCell remain open.
 
 Pointer-receiver views can bind usize parameters in a refcell index
-or half-open range. Constant calls preserve these bounds in the field
-path so a range can cover an element without granting the whole field.
+or half-open range. A caller can supply literals and usize parameters.
+The compiler remaps indices through calls, including reordered arguments.
+Unresolved actuals widen the inferred path to the enclosing allocation.
+Only constant intervals and identical symbolic bounds prove coverage.
 
 Nullary inherent spec methods returning MemoryView may project fields
 of a pointer receiver in the same module. They are checked separately

@@ -5,7 +5,7 @@ use lexer.{Input, expect, fail, identifier, next, number, skip, string_literal, 
 use namespace.{Access, Argument, Identity, Interface, Namespace, Origin, Prefix, Target, TypeUse}
 use sources.Project;
 use sources.{Source, qualify}
-use specification.{Application, Extent, Indices, Observation, Projection, Selector, arguments, project_fields}
+use specification.{Application, Extent, Index, IndexInput, Indices, Observation, Projection, Selector, arguments, project_fields}
 use staging;
 use std.prelude.*;
 
@@ -1135,8 +1135,17 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
         }
         let variables = scope.variables(sig.clause.*);
         let first = params.len();
+        let indices = Vec<IndexInput>.new();
+        let resolved = Vec<ValueType>.new();
         for j in sig.first.*..sig.first.* + sig.count.* {
             let ty = types[j].resolve_in(scope.ref, files, sig.owner.*, sig.clause.*, variables.as_slice(), subject);
+            if ty == ValueType.integer(.unsigned_size) {
+                indices.push(IndexInput { name: names[j].name.*, slot: j - sig.first.* });
+            }
+            resolved.push(ty);
+        }
+        for j in sig.first.*..sig.first.* + sig.count.* {
+            let ty = resolved[j - sig.first.*].*;
             let effects =
                 paths
                     .bind_effects(
@@ -1149,6 +1158,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                         sig.clause.*,
                         variables.as_slice(),
                         subject,
+                        indices.as_slice(),
                     );
             let early = names[j].early.*;
             if early and ty != ValueType.boolean and ty != ValueType.text and ty.integer_kind().is_none() {
@@ -1178,7 +1188,19 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
             let (pos, ty) = scope.value_slot(sig.clause.*.unwrap(), j).unwrap();
             let head = if sig.quote_effects.is_empty() { 0usize } else { sig.quote_effects[j].* }
             let effects =
-                paths.bind_effects(scope.ref, files, sig.owner.*, ty, pending.as_slice(), head, sig.clause.*, variables.as_slice(), subject);
+                paths
+                    .bind_effects(
+                        scope.ref,
+                        files,
+                        sig.owner.*,
+                        ty,
+                        pending.as_slice(),
+                        head,
+                        sig.clause.*,
+                        variables.as_slice(),
+                        subject,
+                        indices.as_slice(),
+                    );
             params.push(ty);
             parameters.push(Parameter { pending: head, effects: effects, early: false, name: pos, fallback: null });
             logical += 1usize;
@@ -1191,7 +1213,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
         for j in 0usize..sig.returns.len() {
             let input = sig.returns[j].*;
             let pos? = input.suffix else { continue; }
-            let items = paths.resolve(scope.ref, files, sig.owner.*, pos, params[first + input.slot].*);
+            let items = paths.resolve(scope.ref, files, sig.owner.*, pos, params[first + input.slot].*, .inputs = indices.as_slice());
             for k in 0usize..items.len() {
                 view = paths.include_return(view, input.slot, items[k].*);
             }
@@ -1297,6 +1319,12 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                     },
                     null => {},
                 }
+                let indices = Vec<IndexInput>.new();
+                for j in 0usize..original.count {
+                    if params[original.first + j].* == ValueType.integer(.unsigned_size) {
+                        indices.push(IndexInput { name: parameters[original.first + j].name.*, slot: j });
+                    }
+                }
                 for j in 0usize..original.count {
                     let t = params[original.first + j].*;
                     let ty? = scope.substitute(files, t, bindings.as_slice()) else { s.reject(original.start, "unresolved parameter"); }
@@ -1314,6 +1342,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                                 original.clause,
                                 env.as_slice(),
                                 concrete.subject,
+                                indices.as_slice(),
                             );
                     parameters.push(param);
                 }
@@ -1341,6 +1370,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                                 original.clause,
                                 env.as_slice(),
                                 concrete.subject,
+                                indices.as_slice(),
                             );
                     parameters.push(param);
                     concrete.count += 1usize;
@@ -3576,7 +3606,7 @@ fn view_suffix(s: Input, p: *usize) -> bool {
         projected = true;
         let _ = identifier(s, p);
         if take(s, p, "(") {
-            let _ = arguments(s, p);
+            let _ = arguments(s, p, null, .scan = true);
             return true;
         }
     }
@@ -3845,7 +3875,7 @@ impl Paths {
         index: usize,
         ty: ValueType,
         depth: usize,
-        .values: ?Slice<u64> = null,
+        .values: ?Slice<Index> = null,
     ) -> Vec<usize> {
         self.parts[index].* match {
             .indirect(pos, selector) => {
@@ -3912,14 +3942,14 @@ impl Paths {
         }
     }
 
-    fn region(*self, fields: Vec<usize>, selector: ?Selector, values: ?Slice<u64>) -> Vec<usize> {
+    fn region(*self, fields: Vec<usize>, selector: ?Selector, values: ?Slice<Index>) -> Vec<usize> {
         let result = Vec<usize>.new();
         var path = 0usize;
         selector match {
             range? => {
                 -- At definition time only validate the projection.
                 let args? = values else { return result; }
-                let end: ?u64 = range.end match {
+                let end: ?Index = range.end match {
                     i? => args[i].*,
                     null => null,
                 }
@@ -4078,6 +4108,7 @@ impl Paths {
         clause: ?usize,
         env: Slice<Argument>,
         subject: ?usize,
+        inputs: Slice<IndexInput>,
     ) -> usize {
         var source = head;
         var effects = 0usize;
@@ -4092,7 +4123,7 @@ impl Paths {
                     self.trait_effects(scope, files, owner, item.start.*, api, member, receiver, ty, effects, item.mask.*)
                 },
                 null => {
-                    let items = self.resolve(scope, files, owner, item.start.*, ty);
+                    let items = self.resolve(scope, files, owner, item.start.*, ty, .inputs = inputs);
                     for j in 0usize..items.len() {
                         effects = self.add_access(effects, items[j].*, item.mask.*);
                     }
@@ -4122,6 +4153,24 @@ impl Paths {
         }
         self.nodes.push(Segment { extent: extent, storage: storage, abstract_view: abstract_view, field: field, tail: tail });
         self.nodes.len()
+    }
+
+    -- Translate formal slots into the caller's frame. If an actual
+    -- cannot be expressed there, widen to the enclosing allocation.
+    fn instantiate(*self, path: usize, body: *Body, first: usize, count: usize) -> usize {
+        return 0usize while path == 0usize;
+        let item = self.nodes[path - 1usize].*;
+        var extent: ?Extent = null;
+        item.extent match {
+            range? => {
+                let translated? = range.substitute(body, first, count) else { return 0usize; }
+                extent = translated;
+            },
+            null => {},
+        }
+        let rest = self.instantiate(item.tail, body, first, count);
+        return path while rest == item.tail and extent == item.extent;
+        self.prepend(item.field, rest, .abstract_view = item.abstract_view, .storage = item.storage, .extent = extent)
     }
 
     fn append(*self, prefix: usize, tail: usize) -> usize {
@@ -4164,6 +4213,7 @@ impl Paths {
         ty: ValueType,
         .depth: usize = 0usize,
         .by_value: bool = false,
+        .inputs: ?Slice<IndexInput> = null,
     ) -> Vec<usize> {
         let s = files[owner].input();
         if depth >= 128usize {
@@ -4193,7 +4243,7 @@ impl Paths {
             let pos = p;
             let name = identifier(s, p.ref);
             if take(s, p.ref, "(") {
-                let args = arguments(s, p.ref);
+                let args = arguments(s, p.ref, inputs);
                 let index = scope.method(files, owner, id, name, pos, true, .is_spec = true);
                 let v = self.specs[index].*;
                 if args.len() != self.indices[v.inputs].names.len() {
@@ -4359,12 +4409,18 @@ fn roots(scope: *Namespace, body: *Body, paths: *Paths, value: usize, .access: b
                 work.push(Root { source: left, path: path });
                 work.push(Root { source: right, path: path });
             },
-            .requirement(_, _, first, _, view, _) => {
+            .requirement(_, _, first, count, view, _) => {
                 var cursor = view;
                 while true {
                     let index? = cursor else { break; }
                     let item = paths.returns[index].*;
-                    work.push(Root { source: body.args[first + item.slot].*, path: paths.append(item.path, path) });
+                    work
+                        .push(
+                            Root {
+                                source: body.args[first + item.slot].*,
+                                path: paths.append(paths.instantiate(item.path, body, first, count), path),
+                            },
+                        );
                     cursor = item.rest;
                 }
             },
@@ -4382,7 +4438,13 @@ fn roots(scope: *Namespace, body: *Body, paths: *Paths, value: usize, .access: b
                     let index? = cursor else { break; }
                     let item = paths.returns[index].*;
                     if item.slot < count {
-                        work.push(Root { source: body.args[first + item.slot].*, path: paths.append(item.path, path) });
+                        work
+                            .push(
+                                Root {
+                                    source: body.args[first + item.slot].*,
+                                    path: paths.append(paths.instantiate(item.path, body, first, count), path),
+                                },
+                            );
                     }
                     cursor = item.rest;
                 }
@@ -4851,7 +4913,7 @@ fn check_outcomes(
                         for m in 0usize..origins.len() {
                             body.ops[origins[m].source.*].* match {
                                 .param(index, _) => {
-                                    let path = paths.append(origins[m].path.*, item.path);
+                                    let path = paths.append(origins[m].path.*, paths.instantiate(item.path, body, first, count));
                                     let slot = d.first + index;
                                     let old = inputs[slot].*;
                                     let updated = paths.add_access(old, path, mask);
@@ -4921,10 +4983,10 @@ fn check_outcomes(
 
 test indexed_view_bounds {
     let paths = Paths.new();
-    let interval = paths.prepend(0usize, 0usize, .extent = Extent { first: 2u64, end: 4u64 });
+    let interval = paths.prepend(0usize, 0usize, .extent = Extent { first: .fixed(2u64), end: Index.fixed(4u64) });
     let access = paths.add_access(0usize, interval, READ);
     for i in 0usize..6usize {
-        let element = paths.prepend(0usize, 0usize, .extent = Extent { first: i.as(u64), end: null });
+        let element = paths.prepend(0usize, 0usize, .extent = Extent { first: .fixed(i.as(u64)), end: null });
         if paths.covers(access, element, READ) != (i >= 2usize and i < 4usize) {
             std.process.abort();
         }
