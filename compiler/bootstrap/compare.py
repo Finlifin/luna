@@ -119,7 +119,14 @@ PICK_MAIN = "fn main() -> i32 { let c = Cell<bool> { value: true } c.pick(42) }"
 RAW = "unsafe fn raw(x: i32) -> i32 = x + 2; "
 HAZARD = "trait Read { unsafe fn get(self) -> i32; } struct Count { x: i32 } "
 
+TAGGED_CELL = "trait Tag {} struct Leaf { n: i32 } struct Cell where T, requires T :- Tag { x: T } "
 CASES = {
+    "formation_forward": (TAGGED_CELL + "fn read(c: Cell<U>) -> U where U :- Tag = c.x; fn main() -> i32 = read(Cell<Leaf> { x: Leaf { n: 42 } }).n; impl Tag for Leaf {}", 42),
+    "formation_default": (TAGGED_CELL.replace("where T,", "where .T: Type = Leaf,") + "impl Tag for Leaf {} fn main() -> i32 { let c = Cell { x: Leaf { n: 42 } } c.x.n }", 42),
+    "formation_invalid": (TAGGED_CELL + "fn main() -> i32 { let c = Cell<i32> { x: 42 } c.x }", None),
+    "formation_signature": (TAGGED_CELL + "fn read(c: Cell<i32>) -> i32 = c.x; fn main() -> i32 = 42;", None),
+    "formation_alias": (TAGGED_CELL + "typealias Bad = Cell<i32>; fn main() -> i32 = 42;", None),
+    "formation_field": (TAGGED_CELL + "struct Bad { c: Cell<i32> } fn main() -> i32 = 42;", None),
     "unsafe_block": (RAW + "fn main() -> i32 { unsafe { raw(40) } }", 42),
     "unsafe_direct": (RAW + "fn main() -> i32 = raw(40);", None),
     "unsafe_nested": (RAW + "unsafe fn pass() -> i32 = raw(40); fn main() -> i32 = unsafe { pass() };", 42),

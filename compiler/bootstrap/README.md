@@ -18,8 +18,8 @@ The comparison checks frontend acceptance and global names with llvm-nm,
 links each object with clang and checks process results and rejection
 behavior. It does not require identical diagnostic text.
 
-Use a Rust Luna build from this branch at 86fafe4b or later for
-named comptime argument checks and evaluated intrinsic markers.
+Use a Rust Luna build from this branch at cf1ebd97 or later for
+closed nominal formation checks and evaluated intrinsic markers.
 
 This frontend accepts signed and unsigned integers of 8, 16, 32 and 64
 bits, isize, usize, bool and str in signatures. Nonnegative integer
@@ -134,7 +134,8 @@ order, nested by-value layouts, field projections and partial moves.
 Layout dependencies are resolved after imports. Defaults, field assignment,
 and custom layouts remain open. Generic structures and enums accept
 positional and named types, booleans and integer literals in declared
-domains through 64 bits. Defaults resolve in the declaration module and
+domains through 64 bits. Closed instances check trait bounds after
+implementation registration, including fields and aliases. Defaults resolve in the declaration module and
 can reference earlier parameters. Nested applications substitute these values into field types.
 The normal-form identity and FL3 symbols include the values even when the
 physical layout is unchanged. Inferred arguments, dependent

@@ -837,6 +837,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
         bodies.push(body);
         i += 1usize;
     }
+    scope.check_formations(files);
     check_views(files, scope.ref, decls.as_slice(), bodies.as_slice(), uses.as_slice(), contracts.as_slice());
     (modules, Program { requests: requests, parameters: parameters, scope: scope, params: params, decls: decls, bodies: bodies })
 }

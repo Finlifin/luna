@@ -1116,7 +1116,7 @@ impl Namespace {
         let header = self.headers.len();
         self.insert(owner, name, Target.type_head(header), access, start);
         let params = if take(s, p, "where") {
-            let (inputs, end) = self.parameters(s, p.*);
+            let (inputs, end) = self.parameters(s, p.*, .header = header);
             p.* = end;
             inputs
         } else {
@@ -1208,6 +1208,26 @@ impl Namespace {
             if self.headers[header].params.is_empty() {
                 let id = self.instantiate(files, i, empty.as_slice(), 0usize);
             }
+        }
+    }
+
+    -- Declarations and their evidence can appear in either order. Check
+    -- completed instances only once all implementation headers are bound,
+    -- including types reached from signatures, fields and substitutions.
+    fn check_formations(*self, files: Slice<Source>) {
+        for i in 0usize..self.headers.len() {
+            let header = self.headers[i];
+            let .alias(index) = header.body.* else { continue; }
+            continue while not header.params.is_empty();
+            let _ = self.aliases[index].resolve(self, files, header.owner.*);
+        }
+        for i in 0usize..self.definitions.len() {
+            let instance = self.definitions[i];
+            let .declared(head) = instance.origin.* else { continue; }
+            continue while self.open_definition(i);
+            let decl = self.templates[head];
+            let s = files[decl.owner.*].input();
+            self.check_bounds(files, s, decl.pos.*, decl.header.*, instance.arguments.as_slice());
         }
     }
 
