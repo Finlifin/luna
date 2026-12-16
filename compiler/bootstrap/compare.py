@@ -84,7 +84,36 @@ def optional_call(actual, fallback="2"):
     )
 
 
+def bounded(body="x.get()", clause="T :- Read", *, implementation=True, extra=""):
+    return (
+        "trait Read { fn get(*self) -> i32; } struct Count { n: i32 } "
+        + ("impl Read for Count { fn get(*self) -> i32 = self.n.*; } " if implementation else "")
+        + extra + f" fn read(x: T) -> i32 where {clause} = {body}; "
+        "fn main() -> i32 = read(Count { n: 42 });"
+    )
+
+
+OTHER = "trait Other { fn get(*self) -> i32; } impl Other for Count { fn get(*self) -> i32 = 0; }"
+
+
 CASES = {
+    "bound_basic": (bounded(), 42),
+    "bound_requires": (bounded(clause="T, requires T :- Read"), 42),
+    "bound_shadow": (bounded(extra="impl Count { fn get(*self) -> i32 = 0; }"), 42),
+    "bound_forward": (bounded("take(x)", extra="fn take(a: A) -> i32 where A :- Read = a.get();"), 42),
+    "bound_missing": (bounded("42", implementation=False), None),
+    "bound_extra": (bounded("x.get(42)"), None),
+    "bound_qualified": (bounded("x.as(Read).get()", "T :- Read + Other", extra=OTHER), 42),
+    "bound_ambiguous": (bounded(clause="T :- Read + Other", extra=OTHER), None),
+    "bound_reversed": (bounded(clause="T :- Other + Read", extra=OTHER), None),
+    "bound_incomplete": (bounded("42", "T :- Read + Other", extra="trait Other {}"), None),
+    "bound_marker": (
+        "trait Mark {} struct Item { n: i32 } impl Mark for Item {} "
+        "fn id(x: T) -> T where T :- Mark = x; fn main() -> i32 = id(Item { n: 42 }).n;", 42),
+    "bound_arg": (
+        "trait Read { fn get(self, k: i32) -> i32; } struct Count { n: i32 } "
+        "impl Read for Count { fn get(self, k: i32) -> i32 = self.n + k; } "
+        "fn read(x: T) -> i32 where T :- Read = x.get(2); fn main() -> i32 = read(Count { n: 40 });", 42),
     "generic_identity": (
         "fn id(x: T) -> T where T = x; "
         "fn main() -> i32 = if id(true) { id<i32>(42) } else { 0 };", 42),

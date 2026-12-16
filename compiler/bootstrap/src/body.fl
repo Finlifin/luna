@@ -157,6 +157,7 @@ pub enum Op {
     add(usize, usize),
     sub(usize, usize),
     mul(usize, usize),
+    requirement(usize, usize, usize, usize, ?usize, ValueType),
     call(usize, usize, usize, ValueType),
 }
 
@@ -237,6 +238,7 @@ impl Body {
             .tag(id, _) => .nominal(id),
             .literal(_) => .text,
             .param(_, t) => t,
+            .requirement(_, _, _, _, _, t) => t,
             .call(_, _, _, t) => t,
             .load(slot, _, _) => self.slots[slot].*,
             .store(slot, _) => self.slots[slot].*,
@@ -306,6 +308,14 @@ impl Display for Body {
                     .present(id, value) => std.fmt.format("(some {} {})", id, value),
                     .field(base, index, _) => std.fmt.format("(field {} {})", base, index),
                     .aggregate(id, first, count) => self.operands("aggregate", id, first, count),
+                    .requirement(
+                        interface,
+                        member,
+                        first,
+                        count,
+                        _,
+                        _,
+                    ) => self.operands(std.fmt.format("requirement {}", interface).as_str(), member, first, count),
                     .call(target, first, count, _) => self.operands("call", target, first, count),
                 }
                 output.write_str(text.as_str())!;

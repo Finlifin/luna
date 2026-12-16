@@ -477,7 +477,9 @@ pub fn check(project: *Project) -> Program {
                 if contract.is_some() or strategy.is_some() {
                     s.reject(p, "generic trait method clauses are unsupported");
                 }
-                clause = scope.clauses(s, p.ref, owner);
+                let (head, end) = scope.clauses(s, p, owner);
+                clause = head;
+                p = end;
             }
             let shorthand = contract.is_none() and take(s, p.ref, "=");
             if contract.is_some() {
@@ -675,7 +677,20 @@ pub fn check(project: *Project) -> Program {
             }
         }
         let (body, loans) =
-            resolve(files, scope.ref, decls.as_slice(), parameters.as_slice(), params.as_slice(), i, base, requests.ref, env.as_slice(), level);
+            resolve(
+                files,
+                scope.ref,
+                decls.as_slice(),
+                parameters.as_slice(),
+                params.as_slice(),
+                i,
+                base,
+                requests.ref,
+                env.as_slice(),
+                level,
+                contracts.as_slice(),
+                types.as_slice(),
+            );
         check_moves(files[decls[i].owner.*].input(), body.ref);
         uses.push(loans);
         bodies.push(body);
@@ -697,6 +712,8 @@ struct Loan {
 derive Clone, Copy for Loan;
 
 struct Resolver {
+    contracts: Slice<Vec<Signature>>,
+    patterns: Slice<TypeUse>,
     base: usize,
     requests: *Vec<Request>,
     clause: ?usize,
@@ -1189,7 +1206,7 @@ impl Resolver {
         self.expression(s, decls, 1usize, depth, .expected = expected)
     }
 
-    fn request(*self, s: Input, callee: usize, bindings: Slice<?ValueType>) -> usize {
+    fn request(*self, s: Input, callee: usize, header: usize, bindings: Slice<?ValueType>) -> usize {
         let types = Vec<ValueType>.new();
         for i in 0usize..bindings.len() {
             let ty? = bindings[i].* else { s.reject(self.p.*, "cannot infer clause input"); }
@@ -1198,6 +1215,7 @@ impl Resolver {
 
         -- An open body is checked but never lowered. Its calls are
         -- resolved again when a concrete use instantiates the body.
+        self.scope.*.check_bounds(self.files.*, s, self.p.*, header, types.as_slice());
         return callee while self.symbolic.*;
         for i in 0usize..self.requests.*.len() {
             let request = self.requests.*[i];
@@ -1217,6 +1235,60 @@ impl Resolver {
         let index = self.base.* + self.requests.*.len();
         self.requests.*.push(Request { source: callee, types: types, depth: self.level.* + 1usize });
         index
+    }
+
+    -- Check an open projection against its required signature. The
+    -- concrete body resolves the same interface to its implementation.
+    fn obligation(
+        *self,
+        s: Input,
+        decls: Slice<Declaration>,
+        receiver: usize,
+        subject: ValueType,
+        interface: usize,
+        name: str,
+        depth: usize,
+    ) -> usize {
+        let contract = self.scope.*.interfaces[interface];
+        let owner = contract.owner.*;
+        let member? = contract.member(name) else { s.reject(self.p.*, "missing trait member"); }
+        let signature = self.contracts[interface][member];
+        if not signature.receiver.* {
+            s.reject(self.p.*, "expected method receiver");
+        }
+        let first = signature.first.*;
+        let count = signature.count.*;
+        let view = signature.view.*;
+        let result = signature.result match {
+            ty? => ty.contract_type(self.scope.*, self.files.*, owner, subject),
+            null => ValueType.unit,
+        }
+        let args = Vec<usize>.new();
+        for j in 0usize..count {
+            let formal = self.patterns[first + j].contract_type(self.scope.*, self.files.*, owner, subject);
+            let value = if j == 0usize {
+                if self.body.types[receiver].* == subject and formal != subject { self.reference(s, receiver) } else { receiver }
+            } else {
+                if j != 1usize {
+                    expect(s, self.p, ",");
+                }
+                self.expression(s, decls, 1usize, depth + 1usize, .expected = formal)
+            }
+            if self.body.types[value].* != formal {
+                s.reject(self.p.*, "trait argument type mismatch");
+            }
+            self.retain(value, null);
+            args.push(value);
+        }
+        if count > 1usize {
+            let _ = take(s, self.p, ",");
+        }
+        expect(s, self.p, ")");
+        let start = self.body.args.len();
+        for j in 0usize..count {
+            self.body.args.push(args[j].*);
+        }
+        self.body.emit(.requirement(interface, member, start, count, view, result))
     }
 
     fn invoke(*self, s: Input, decls: Slice<Declaration>, callee: usize, receiver: ?usize, depth: usize, bindings: Vec<?ValueType>) -> usize {
@@ -1341,7 +1413,7 @@ impl Resolver {
         if signature.clause.is_none() {
             return self.body.call(callee, args.as_slice(), signature.result);
         }
-        let target = self.request(s, callee, bindings.as_slice());
+        let target = self.request(s, callee, signature.clause.unwrap(), bindings.as_slice());
         let result? = self.scope.*.substitute(self.files.*, signature.result, bindings.as_slice()) else {
             s.reject(self.p.*, "unresolved call result");
         }
@@ -1613,8 +1685,17 @@ impl Resolver {
                         _ => actual,
                     }
                     let id = subject match {
+                        .variable(header, slot) => {
+                            let interface = self.scope.*.required(self.files.*, header, slot, look, name, view);
+                            self.p.* = look;
+                            lhs = self.obligation(s, decls, lhs, subject, interface, name, depth);
+                            continue;
+                        },
                         .nominal(id) => id,
                         _ => s.reject(self.p.*, "expected method receiver"),
+                    }
+                    if view.is_none() {
+                        view = self.scope.*.selected(self.clause.*, look);
                     }
                     let target = self.scope.*.method(self.files.*, self.owner.*, id, name, self.p.*, true, .view = view);
                     self.p.* = look;
@@ -1912,6 +1993,8 @@ fn resolve(
     requests: *Vec<Request>,
     env: Slice<Argument>,
     level: usize,
+    contracts: Slice<Vec<Signature>>,
+    patterns: Slice<TypeUse>,
 ) -> Tuple<Body, Vec<Loan>> {
     var body = Body.new();
     let entry = body.begin();
@@ -1925,6 +2008,8 @@ fn resolve(
         locals.push(Local { start: parameters[d.first + j].name.*, binding: binding });
     }
     var resolver = Resolver {
+        contracts: contracts,
+        patterns: patterns,
         base: base,
         requests: requests,
         clause: d.clause,
@@ -2171,6 +2256,12 @@ fn roots(scope: *Namespace, body: *Body, decls: Slice<Declaration>, dependencies
             .phi(_, left, _, right) => {
                 work.push(left);
                 work.push(right);
+            },
+            .requirement(_, _, first, _, view, _) => {
+                view match {
+                    index? => work.push(body.args[first + index].*),
+                    null => {},
+                }
             },
             .call(callee, first, count, _) => {
                 for i in 0usize..count {

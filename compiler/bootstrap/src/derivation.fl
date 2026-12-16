@@ -35,6 +35,7 @@ fn register(
     let s = files[owner].input();
     interface match {
         id? => {
+            scope.witness(subject, id);
             if not local and files[scope.interfaces[id].owner.*].unit.* != unit {
                 s.reject(pos, "foreign trait and subject");
             }

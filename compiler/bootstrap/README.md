@@ -18,8 +18,9 @@ The comparison checks frontend acceptance and global names with llvm-nm,
 links each object with clang and checks process results and rejection
 behavior. It does not require identical diagnostic text.
 
-Use a Rust Luna build from this branch at 8969672d or later for
-integer argument validation, alias binding and comptime default checks.
+Use a Rust Luna build from this branch at 39895575 or later to
+retain the selected trait during specialization and reject ambiguous
+projections through lexical bounds.
 
 This frontend accepts signed and unsigned integers of 8, 16, 32 and 64
 bits, isize, usize, bool and str in signatures. Nonnegative integer
@@ -134,8 +135,13 @@ The compiler checks ownership, overlap, receiver, parameters, result and
 return view before checking bodies. Trait identity contributes to the
 method symbol. Same-priority trait candidates are ambiguous under
 [member projection](../../docs/type/member-projection.md). Use
-`value.as(Trait).method()` to select a particular source. Default method
-bodies and generic requirements remain open.
+`value.as(Trait).method()` to select a particular source. Function bounds support
+`where T :- First + Second` and `where T, requires T :- First`. The
+open body checks receiver calls against the required signature and
+records the selected interface. Specialization keeps that source even
+when the concrete type has an inherent method of the same name. Calls
+must establish every bound, including markers and forwarded bounds.
+Default methods, supertraits and parameterized traits remain open.
 
 Concrete runtime traits can use parameterless method-generating strategies.
 An explicit `.use(strategy)` selects the strategy by declaration identity.

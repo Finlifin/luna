@@ -343,8 +343,22 @@ impl TypeUse {
         depth: usize,
         subject: ?usize,
     ) -> Argument {
-        let values = TypeUse.evaluate_nodes(self.nodes.as_slice(), scope, files, owner, parent, args, depth, subject);
+        let values = TypeUse.evaluate_nodes(self.nodes.as_slice(), scope, files, owner, parent, args, depth, TypeUse.self_type(subject));
         values[0usize].*
+    }
+
+    fn contract_type(*self, scope: *Namespace, files: Slice<Source>, owner: usize, subject: ValueType) -> ValueType {
+        let empty = Vec<Argument>.new();
+        let start = self.nodes[0usize].pos.*;
+        let values = TypeUse.evaluate_nodes(self.nodes.as_slice(), scope, files, owner, null, empty.as_slice(), 0usize, subject);
+        values[0usize].*.as_type(files[owner].input(), start)
+    }
+
+    fn self_type(subject: ?usize) -> ?ValueType {
+        subject match {
+            id? => ValueType.nominal(id),
+            null => null,
+        }
     }
 
     fn evaluate_nodes(
@@ -355,7 +369,7 @@ impl TypeUse {
         parent: ?usize,
         args: Slice<Argument>,
         depth: usize,
-        subject: ?usize,
+        subject: ?ValueType,
     ) -> Vec<Argument> {
         let stack = Vec<Argument>.new();
         let s = files[owner].input();
@@ -363,7 +377,7 @@ impl TypeUse {
             let node = nodes[i];
             if node.path.as_str() == "Self" and node.arity.* == 0usize {
                 let id? = subject else { files[owner].input().reject(node.pos.*, "Self outside implementation"); }
-                stack.push(.type_value(.nominal(id)));
+                stack.push(.type_value(id));
                 continue;
             }
             let base = stack.len() - node.arity.*;
@@ -437,7 +451,7 @@ impl TypeUse {
         let order = scope.headers[callee].order(s, pos, root.labels.as_slice());
         let nodes = self.nodes.as_slice();
         let children? = nodes.slice(0usize, last) else { std.process.abort(); }
-        let actual = TypeUse.evaluate_nodes(children, scope, files, owner, parent, args, 0usize, subject);
+        let actual = TypeUse.evaluate_nodes(children, scope, files, owner, parent, args, 0usize, TypeUse.self_type(subject));
         let values = Vec<?ValueType>.new();
         for i in 0usize..order.len() {
             let j? = order[i].* else { s.reject(pos, "missing type input"); }
@@ -595,7 +609,29 @@ struct Method {
     target: usize,
 }
 
+struct Requirement {
+    header: usize,
+    slot: usize,
+    contract: TypeUse,
+}
+
+struct Evidence {
+    subject: usize,
+    interface: usize,
+}
+
+struct Selection {
+    header: usize,
+    pos: usize,
+    interface: usize,
+}
+
+derive Clone, Copy for Selection;
+
 pub struct Namespace {
+    requirements: Vec<Requirement>,
+    evidence: Vec<Evidence>,
+    selections: Vec<Selection>,
     interfaces: Vec<Interface>,
     methods: Vec<Method>,
     templates: Vec<Template>,
@@ -610,6 +646,9 @@ pub struct Namespace {
 impl Namespace {
     fn new() -> Self =
         Namespace {
+            requirements: Vec<Requirement>.new(),
+            evidence: Vec<Evidence>.new(),
+            selections: Vec<Selection>.new(),
             interfaces: Vec<Interface>.new(),
             methods: Vec<Method>.new(),
             templates: Vec<Template>.new(),
@@ -621,9 +660,26 @@ impl Namespace {
             imports: Vec<Import>.new(),
         }
 
-    fn parameters(s: Input, p: *usize) -> Vec<Parameter> {
+    fn parameters(*self, s: Input, start: usize, .header: ?usize = null) -> Tuple<Vec<Parameter>, usize> {
+        var cursor = start;
+        let p = cursor.ref;
         let params = Vec<Parameter>.new();
         while true {
+            if take(s, p, "requires") {
+                let name = identifier(s, p);
+                var slot = 0usize;
+                while slot < params.len() and params[slot].name.as_str() != name {
+                    slot += 1usize;
+                }
+                if slot == params.len() {
+                    s.reject(p.*, "unknown requirement subject");
+                }
+                expect(s, p, ":");
+                expect(s, p, "-");
+                p.* = self.bounds(s, p.*, header, slot);
+                break while not take(s, p, ",");
+                continue;
+            }
             let optional = take(s, p, ".");
             let param = identifier(s, p);
             for j in 0usize..params.len() {
@@ -632,6 +688,9 @@ impl Namespace {
                 }
             }
             let domain = if not take(s, p, ":") or take(s, p, "Type") {
+                Domain.type_value
+            } else if take(s, p, "-") {
+                p.* = self.bounds(s, p.*, header, params.len());
                 Domain.type_value
             } else if take(s, p, "bool") {
                 Domain.boolean
@@ -647,24 +706,100 @@ impl Namespace {
             params.push(Parameter { name: String.from_str(param), domain: domain, fallback: fallback });
             break while not take(s, p, ",");
         }
-        params
+        (params, cursor)
     }
 
-    fn clauses(*self, s: Input, p: *usize, owner: usize) -> usize {
+    fn bounds(*self, s: Input, start: usize, header: ?usize, slot: usize) -> usize {
+        var cursor = start;
+        let p = cursor.ref;
+        let id? = header else { s.reject(p.*, "expected function clause"); }
+        while true {
+            let contract = TypeUse.parse(s, p);
+            self.requirements.push(Requirement { header: id, slot: slot, contract: contract });
+            break while not take(s, p, "+");
+        }
+        cursor
+    }
+
+    fn witness(*self, subject: usize, interface: usize) {
+        self.evidence.push(Evidence { subject: subject, interface: interface });
+    }
+
+    fn satisfies(*self, files: Slice<Source>, ty: ValueType, interface: usize) -> bool {
+        ty match {
+            .nominal(id) => {
+                for i in 0usize..self.evidence.len() {
+                    let item = self.evidence[i];
+                    return true while item.subject.* == id and item.interface.* == interface;
+                }
+            },
+            .variable(header, slot) => {
+                for i in 0usize..self.requirements.len() {
+                    let item = self.requirements[i];
+                    continue while item.header.* != header or item.slot.* != slot;
+                    return true while item.contract.interface(self, files, self.headers[header].owner.*) == interface;
+                }
+            },
+            _ => {},
+        }
+        false
+    }
+
+    fn check_bounds(*self, files: Slice<Source>, s: Input, pos: usize, header: usize, types: Slice<ValueType>) {
+        for i in 0usize..self.requirements.len() {
+            let item = self.requirements[i];
+            continue while item.header.* != header;
+            let interface = item.contract.interface(self, files, self.headers[header].owner.*);
+            if not self.satisfies(files, types[item.slot.*].*, interface) {
+                s.reject(pos, "trait bound not satisfied");
+            }
+        }
+    }
+
+    fn required(*self, files: Slice<Source>, header: usize, slot: usize, pos: usize, name: str, view: ?usize) -> usize {
+        let owner = self.headers[header].owner.*;
+        let s = files[owner].input();
+        var chosen: ?usize = null;
+        for i in 0usize..self.requirements.len() {
+            let item = self.requirements[i];
+            continue while item.header.* != header or item.slot.* != slot;
+            let id = item.contract.interface(self, files, owner);
+            continue while view.is_some() and view != id;
+            continue while self.interfaces[id].member(name).is_none();
+            if chosen.is_some() and chosen != id {
+                s.reject(pos, "ambiguous trait member");
+            }
+            chosen = id;
+        }
+        let id? = chosen else { s.reject(pos, "no bound supplies this member"); }
+        self.selections.push(Selection { header: header, pos: pos, interface: id });
+        id
+    }
+
+    fn selected(*self, clause: ?usize, pos: usize) -> ?usize {
+        let header? = clause else { return null; }
+        for i in 0usize..self.selections.len() {
+            let chosen = self.selections[i].*;
+            return chosen.interface while chosen.header == header and chosen.pos == pos;
+        }
+        null
+    }
+
+    fn clauses(*self, s: Input, start: usize, owner: usize) -> Tuple<usize, usize> {
         let id = self.headers.len();
-        let params = Namespace.parameters(s, p);
+        let (params, end) = self.parameters(s, start, .header = id);
         for i in 0usize..params.len() {
             params[i].domain.* match {
                 .type_value => {},
-                _ => s.reject(p.*, "unsupported function parameter domain"),
+                _ => s.reject(start, "unsupported function parameter domain"),
             }
             params[i].fallback match {
-                _? => s.reject(p.*, "function clause defaults are unsupported"),
+                _? => s.reject(start, "function clause defaults are unsupported"),
                 null => {},
             }
         }
         self.headers.push(Header { owner: owner, params: params, body: .callable });
-        id
+        (id, end)
     }
 
     fn variables(*self, clause: ?usize) -> Vec<Argument> {
@@ -691,7 +826,8 @@ impl Namespace {
         let name = identifier(s, p.ref);
         self.insert(owner, name, Target.type_head(self.headers.len()), access, offset);
         let params = if take(s, p.ref, "<") {
-            let inputs = Namespace.parameters(s, p.ref);
+            let (inputs, end) = self.parameters(s, p);
+            p = end;
             expect(s, p.ref, ">");
             inputs
         } else {
@@ -712,7 +848,13 @@ impl Namespace {
         let name = identifier(s, p);
         let header = self.headers.len();
         self.insert(owner, name, Target.type_head(header), access, start);
-        let params = if take(s, p, "where") { Namespace.parameters(s, p) } else { Vec<Parameter>.new() }
+        let params = if take(s, p, "where") {
+            let (inputs, end) = self.parameters(s, p.*);
+            p.* = end;
+            inputs
+        } else {
+            Vec<Parameter>.new()
+        }
         self.headers.push(Header { owner: owner, params: params, body: TypeBody.nominal(self.templates.len()) });
         expect(s, p, "{");
         let members = Vec<String>.new();
@@ -788,6 +930,10 @@ impl Namespace {
     }
 
     fn resolve_fields(*self, files: Slice<Source>) {
+        for i in 0usize..self.requirements.len() {
+            let item = self.requirements[i];
+            let _ = item.contract.interface(self, files, self.headers[item.header.*].owner.*);
+        }
         let empty = Vec<Argument>.new();
         let marks = Vec<u8>.new();
         for i in 0usize..self.headers.len() {

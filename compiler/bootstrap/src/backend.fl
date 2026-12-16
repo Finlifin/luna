@@ -213,6 +213,7 @@ fn lower(functions: Slice<Function>, index: usize, body: *Body, layout: *Layouts
                     }
                     builder.aggregate(f, layout.resolve(id), members.as_slice())!
                 },
+                .requirement(_, _, _, _, _, _) => return error LlvmErr.Malformed,
                 .call(_, first, count, result) => {
                     let target = instance.calls[call_index].*;
                     call_index += 1usize;
