@@ -18,8 +18,11 @@ The comparison checks frontend acceptance and global names with llvm-nm,
 links each object with clang and checks process results and rejection
 behavior. It does not require identical diagnostic text.
 
-This frontend currently handles i32 and bool signatures, forward calls,
-decimal literals, parentheses, addition, subtraction, multiplication,
+Use a Rust Luna build containing the checked char conversion fix (db39cbbb)
+for Unicode escape validation.
+
+This frontend currently handles i32, bool and str signatures, forward calls,
+UTF-8 string literals, decimal literals, parentheses, addition, subtraction, multiplication,
 expression bodies, sequential let and var bindings, reassignment, boolean
 locals, comparisons, short-circuit logic, while loops, conditional expressions
 with scoped bindings, guarded return, break and continue statements, and a

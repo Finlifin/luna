@@ -76,6 +76,10 @@ fn inline_term(tag: u8, data: u32) -> Digest {
 
 fn direct(ty: Scalar) -> Digest {
     let repr = ty match {
+        .text => {
+            let width = inline if build.target.is_64_bit() { "64" } else { "32" }
+            node("repr", [inline_term(0u8, 4u32), node("struct", [unit("ptr"), node("int", [atom(width)])])])
+        },
         .signed32 => node("i", [atom("32")]),
         -- RawTag.PRIMITIVE and Primitive.Bool's canonical fixed id.
         .boolean => node("repr", [inline_term(0u8, 2u32), node("int", [atom("1")])]),

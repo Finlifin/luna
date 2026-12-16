@@ -8,6 +8,8 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
 def dependency(body, version="^1.0.0"):
     return {
         "package.fl": 'pub const PACKAGE = { name: "app", dependencies: { calc: { package: "arith", version: "' + version + '", path: "math" } } }',
@@ -18,6 +20,15 @@ def dependency(body, version="^1.0.0"):
 
 
 CASES = {
+    "string_call": (
+        'fn identity(s: str) -> str = s; fn consume(s: str) -> i32 = 42; '
+        'fn main() -> i32 = consume(identity("é\\0🌲"));', 42),
+    "string_phi": (
+        'fn choose(p: bool) -> str { if p { "x" } else { "y" } } '
+        'fn consume(s: str) -> i32 = 7; '
+        'fn main() -> i32 { var t: str = ""; t = choose(true); consume(t) }', 7),
+    "wrong_string": ('fn main() -> i32 = "x";', None),
+    "bad_escape": ('fn main() -> i32 { let s = "\\x{D800}"; 0 }', None),
     "diamond": ({
         "package.fl": 'pub const PACKAGE = { dependencies: { left: { path: "left" }, right: { path: "right" } } }',
         "src/main.fl": "fn main() -> i32 = left.a() + right.b();",

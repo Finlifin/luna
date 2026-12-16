@@ -1,5 +1,5 @@
 use body.{Body, Predicate, Scalar}
-use lexer.{expect, fail, identifier, next, number, take}
+use lexer.{expect, fail, identifier, next, number, string_literal, take}
 use namespace.{Access, Namespace, Target}
 use sources.Project;
 use sources.Source;
@@ -81,6 +81,7 @@ impl Program {
 }
 
 fn scalar(s: str, p: *usize) -> Scalar {
+    return .text while take(s, p, "str");
     return .boolean while take(s, p, "bool");
     expect(s, p, "i32");
     .signed32
@@ -200,8 +201,15 @@ impl Resolver {
         if depth > 256usize {
             fail(self.p.*, "expression nesting limit");
         }
+        let start = self.p.*;
         let token = next(s, self.p);
-        var lhs = if token == "not" {
+        var lhs = if token.starts_with("\"") {
+            self.p.* = start;
+            let literal = string_literal(s, self.p);
+            let index = self.body.strings.len();
+            self.body.strings.push(literal);
+            self.body.emit(.literal(index))
+        } else if token == "not" {
             let arg = self.expression(s, decls, 90usize, depth + 1usize);
             if self.body.types[arg].* != Scalar.boolean {
                 fail(self.p.*, "expected boolean operand");
@@ -301,7 +309,7 @@ impl Resolver {
             }
             let rhs = self.expression(s, decls, prec + 1usize, depth + 1usize);
             let ty = self.body.types[lhs].*;
-            if ty != self.body.types[rhs].* or (ty == Scalar.boolean and op != "==" and op != "!=") {
+            if ty == Scalar.text or ty != self.body.types[rhs].* or (ty == Scalar.boolean and op != "==" and op != "!=") {
                 fail(self.p.*, "incompatible operands");
             }
             lhs = if op == "+" {
@@ -435,12 +443,7 @@ impl Resolver {
                 let name = identifier(s, self.p);
                 var annotation: ?Scalar = null;
                 if take(s, self.p, ":") {
-                    if take(s, self.p, "bool") {
-                        annotation = Scalar.boolean;
-                    } else {
-                        expect(s, self.p, "i32");
-                        annotation = Scalar.signed32;
-                    }
+                    annotation = scalar(s, self.p);
                 }
                 expect(s, self.p, "=");
 

@@ -71,8 +71,8 @@ impl TargetMachine {
         return error LlvmErr.Target while status != 0i32;
         let backend? = target else { return error LlvmErr.Target; }
 
-        -- LLVMCodeGenLevelDefault, LLVMRelocDefault and LLVMCodeModelDefault.
-        let machine = unsafe { api.LLVMCreateTargetMachine.get()(backend, triple.c_str(), "generic\0".ptr(), "\0".ptr(), 2i32, 0i32, 0i32) }
+        -- LLVMCodeGenLevelDefault, LLVMRelocPIC and LLVMCodeModelDefault.
+        let machine = unsafe { api.LLVMCreateTargetMachine.get()(backend, triple.c_str(), "generic\0".ptr(), "\0".ptr(), 2i32, 2i32, 0i32) }
         let raw? = machine else { return error LlvmErr.Target; }
         raw
     }

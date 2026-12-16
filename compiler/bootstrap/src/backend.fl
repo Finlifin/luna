@@ -19,7 +19,26 @@ fn signed(pred: Predicate) -> IntPredicate {
     }
 }
 
-fn lower(functions: Slice<?Function>, index: usize, body: *Body, word: llvm_kit.Type, flag: llvm_kit.Type) -> !LlvmErr void {
+struct Layouts {
+    word: llvm_kit.Type,
+    flag: llvm_kit.Type,
+    size: llvm_kit.Type,
+    text: llvm_kit.Type,
+}
+
+derive Clone, Copy for Layouts;
+
+impl Layouts {
+    fn get(self, ty: Scalar) -> &self llvm_kit.Type {
+        ty match {
+            .boolean => self.flag,
+            .signed32 => self.word,
+            .text => self.text,
+        }
+    }
+}
+
+fn lower(functions: Slice<?Function>, index: usize, body: *Body, layout: Layouts) -> !LlvmErr void {
     let f? = functions[index].* else { return error LlvmErr.Malformed; }
     let blocks = Vec<BasicBlock>.new();
     blocks.push(f.entry());
@@ -28,7 +47,7 @@ fn lower(functions: Slice<?Function>, index: usize, body: *Body, word: llvm_kit.
     }
     let slots = Vec<StackSlot>.new();
     for i in 0usize..body.slots.len() {
-        let ty = if body.slots[i].* == Scalar.boolean { flag } else { word }
+        let ty = layout.get(body.slots[i].*);
         slots.push(f.stack_slot(ty)!);
     }
     let values = Vec<Value>.new();
@@ -47,7 +66,12 @@ fn lower(functions: Slice<?Function>, index: usize, body: *Body, word: llvm_kit.
                 .compare(pred, a, b) => builder.compare(signed(pred), values[a].*, values[b].*)!,
                 .phi(l, a, r, b) => builder.phi_pair(blocks[l].*, values[a].*, blocks[r].*, values[b].*)!,
                 .param(j, _) => f.parameter(j.as(u32))!,
-                .integer(bits) => f.constant_of(word, bits)!,
+                .integer(bits) => f.constant_of(layout.word, bits)!,
+                .literal(id) => {
+                    let text = body.strings[id].as_str();
+                    let fields = [f.global_bytes(text), f.constant_of(layout.size, text.len().as(u64))!];
+                    f.constant_struct(fields.as_slice())!
+                },
                 .add(a, b) => builder.add(values[a].*, values[b].*)!,
                 .sub(a, b) => builder.sub(values[a].*, values[b].*)!,
                 .mul(a, b) => builder.mul(values[a].*, values[b].*)!,
@@ -82,22 +106,18 @@ pub fn compile(
     let api = unsafe { Llvm.load(lib.ref) }!;
     let ctx = Context.new(api.ref);
     let module = ctx.module("luna")!;
-    let word = ctx.integer(32u32)!;
-    emit(files, program, packages, module.ref, word, ctx.integer(1u32)!)!;
+    let width = inline if build.target.is_64_bit() { 64u32 } else { 32u32 }
+    let size = ctx.integer(width)!;
+    let fields = [ctx.pointer(), size];
+    let layout = Layouts { word: ctx.integer(32u32)!, flag: ctx.integer(1u32)!, size: size, text: ctx.structure(fields.as_slice())! }
+    emit(files, program, packages, module.ref, layout)!;
     module.verify()!;
     let machine = TargetMachine.host(api.ref)!;
     let object = machine.emit(module.ref)!;
     native.deliver(object.ref, output)!
 }
 
-fn emit(
-    files: Slice<Source>,
-    program: *Program,
-    packages: Slice<Package>,
-    module: *llvm_kit.Module,
-    word: llvm_kit.Type,
-    flag: llvm_kit.Type,
-) -> !LlvmErr void {
+fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, module: *llvm_kit.Module, layout: Layouts) -> !LlvmErr void {
     let entry = program.entry(files);
     let functions = Vec<?Function>.new();
     let pending = Vec<usize>.new();
@@ -115,9 +135,9 @@ fn emit(
         let types? = params.slice(d.first, d.first + d.count) else { return error LlvmErr.Parameter; }
         let inputs = Vec<llvm_kit.Type>.new();
         for j in 0usize..types.len() {
-            inputs.push(if types[j].* == Scalar.boolean { flag } else { word });
+            inputs.push(layout.get(types[j].*));
         }
-        let result = if d.result == Scalar.boolean { flag } else { word }
+        let result = layout.get(d.result);
         let pkg = packages[files[d.owner].unit.*];
         let symbol = fl3.function(pkg.name.as_str(), pkg.version.as_str(), pkg.sysroot.*, files[d.owner].path.as_str(), name, types, d.result);
         let f = module.declare(symbol.as_str(), result, inputs.as_slice(), .convention = .fast)!;
@@ -132,10 +152,10 @@ fn emit(
     }
     for i in 0usize..program.bodies.len() {
         continue while functions[i].*.is_none();
-        lower(functions.as_slice(), i, program.bodies[i], word, flag)!;
+        lower(functions.as_slice(), i, program.bodies[i], layout)!;
     }
     let main? = functions[entry].* else { return error LlvmErr.Malformed; }
-    let wrapper = module.function("main", word, 0u32)!;
+    let wrapper = module.function("main", layout.word, 0u32)!;
     let builder = wrapper.entry().builder();
     let args = Vec<Value>.new();
     let status = builder.call(main, args.as_slice())!;
