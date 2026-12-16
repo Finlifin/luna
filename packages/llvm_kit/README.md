@@ -15,8 +15,9 @@ Builders, printed messages, target machines and output buffers have their own
 disposers. Keep operations on the same context serialized. Do not alter raw
 handles or mutate the module through foreign calls while using safe wrappers.
 
-`Context.integer` supports widths 1–64. `Module.function` accepts up to 32
-parameters with a common result and argument type. `Function.entry` reopens
+`Context.integer` supports widths 1–64. `Module.function` accepts
+parameters with a common result and argument type. `Module.declare` accepts
+a slice of individual parameter types and a separate result type. `Function.entry` reopens
 the same block. `Builder` checks both operands against the current module and
 function before issuing an arithmetic instruction. The returned `Value` borrows
 the same module as the left operand. It survives dropping the builder, so the
@@ -26,7 +27,7 @@ closes the block for all builders.
 The API supports integer constants, addition, subtraction,
 multiplication, direct calls and return. `Builder.call` accepts a function
 from the same module and a slice of caller values matching the callee's
-arity and integer width. The result belongs to the caller and retains
+arity and per-parameter integer widths. The result belongs to the caller and retains
 the callee's return width. Arithmetic and returns check widths separately.
 `Module.function` defaults to the C calling convention. Pass `.convention = .fast`
 to select LLVM fastcc for the declaration and every direct call.

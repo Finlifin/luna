@@ -115,10 +115,24 @@ impl Module {
 
     -- The integer signature uses the same type for each parameter and result.
     pub fn function(*self, name: str, ty: LlvmType, arity: u32, .convention: CallingConvention = .c) -> &(self, ty) !LlvmErr Function {
+        let inputs = Vec<LlvmType>.with_capacity(arity.as(usize));
+        for i in 0u32..arity {
+            inputs.push(ty);
+        }
+        self.declare(name, ty, inputs.as_slice(), .convention = convention)
+    }
+
+    pub fn declare(*self, name: str, ty: LlvmType, inputs: Slice<LlvmType>, .convention: CallingConvention = .c) -> &(self, ty) !LlvmErr Function {
         return error LlvmErr.ContextMismatch while ty.context.raw.* != self.context.*.raw.*;
         return error LlvmErr.InvalidName while name.is_empty();
-        return error LlvmErr.Parameter while arity > 32u32;
-        let params = Array<Handle, 32>.from_repeat(ty.raw);
+        return error LlvmErr.Parameter while inputs.len() > 4294967295usize;
+        let arity = inputs.len().as(u32);
+        let params = Vec<Handle>.with_capacity(inputs.len());
+        for i in 0usize..inputs.len() {
+            let param = inputs[i].*;
+            return error LlvmErr.ContextMismatch while param.context.raw.* != self.context.*.raw.*;
+            params.push(param.raw);
+        }
         let raw = with_cstr(
             name,
             |p| {
@@ -128,7 +142,7 @@ impl Module {
                         let duplicate: ?Handle = null;
                         return duplicate;
                     }
-                    let sig = self.context.*.api.*.LLVMFunctionType.get()(ty.raw, params.as_mut_ptr(), arity, 0i32);
+                    let sig = self.context.*.api.*.LLVMFunctionType.get()(ty.raw, params.as_ptr(), arity, 0i32);
                     let added: ?Handle = self.context.*.api.*.LLVMAddFunction.get()(self.raw.*, p, sig);
                     added
                 }
@@ -277,18 +291,18 @@ impl Builder {
         -- Function creation bounds the arity. Check every argument before
         -- LLVM sees the call, including the integer width across functions.
         let api = caller.module.context.*.api.*;
-        let params = Array<Handle, 32>.from_repeat(callee.raw);
+        let params = Vec<Handle>.with_capacity(args.len());
         for i in 0usize..args.len() {
             let arg? = args.get(i) else { return error LlvmErr.Parameter; }
             self.check(arg)!;
-            let ty = unsafe { api.LLVMTypeOf.get()(arg.raw) }
-            return error LlvmErr.Width while ty != callee.ty;
-            let slot? = params.get_ref(i) else { return error LlvmErr.Parameter; }
-            slot.* = arg.raw;
+            let expected = callee.parameter(i.as(u32))!;
+            let same = unsafe { api.LLVMTypeOf.get()(arg.raw) == api.LLVMTypeOf.get()(expected.raw) }
+            return error LlvmErr.Width while not same;
+            params.push(arg.raw);
         }
         let raw = unsafe {
             let sig = api.LLVMGlobalGetValueType.get()(callee.raw);
-            let call = api.LLVMBuildCall2.get()(self.raw.*, sig, callee.raw, params.as_mut_ptr(), callee.arity, "\0".ptr());
+            let call = api.LLVMBuildCall2.get()(self.raw.*, sig, callee.raw, params.as_ptr(), callee.arity, "\0".ptr());
             api.LLVMSetInstructionCallConv.get()(call, callee.convention.code());
             call
         }

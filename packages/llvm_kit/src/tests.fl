@@ -249,3 +249,33 @@ test checked_stack_slots {
         _ => fail(),
     };
 }
+
+fn mixed_signature() -> !LlvmErr void {
+    let lib = Llvm.system_library()!;
+    let api = unsafe { Llvm.load(lib.ref) }!;
+    let ctx = Context.new(api.ref);
+    let other = Context.new(api.ref);
+    let m = ctx.module("signature")!;
+    let word = ctx.integer(32u32)!;
+    let flag = ctx.integer(1u32)!;
+    let types = [flag, word];
+    let foreign = [other.integer(32u32)!];
+    expect(m.declare("test", word, foreign.as_slice()) matches error LlvmErr.ContextMismatch);
+    let callee = m.declare("test", word, types.as_slice())!;
+    let f = m.function("caller", word, 0u32)!;
+    let b = f.entry().builder();
+    let wrong = [f.constant(9u64), f.boolean(true)];
+    expect(b.call(callee, wrong.as_slice()) matches error LlvmErr.Width);
+    let args = [f.boolean(true), f.constant(9u64)];
+    let result = b.call(callee, args.as_slice())!;
+    let wide = m.function("many", word, 33u32)!;
+    let many = Array<Value, 33>.from_repeat(result);
+    b.ret(b.call(wide, many.as_slice())!)!;
+    m.verify()!;
+}
+
+test mixed_signature_and_large_arity {
+    mixed_signature()! {
+        _ => fail(),
+    };
+}
