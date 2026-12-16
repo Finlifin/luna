@@ -29,7 +29,7 @@ use crate::mono::MonoKey;
 use crate::unit::IirUnit;
 
 /// Default compiler codegen ABI version bumped on LLVM lowering ABI changes.
-pub const COMPILER_CODEGEN_ABI_VERSION: u32 = 16;
+pub const COMPILER_CODEGEN_ABI_VERSION: u32 = 17;
 
 /// Optimization tier for CGU codegen & artifact selection.
 #[repr(u8)]
@@ -412,6 +412,7 @@ pub fn plan_cgus(fcu: &Fcu, units: &[IirUnit], cfg: &CguPlannerConfig) -> CguPla
         }
     }
 
+    let volatile = crate::volatile::VolatileBodies::collect(fcu, units);
     let mut layouts = FxHashMap::default();
     let mut cgus = Vec::with_capacity(raw_cgus.len());
     for (i, (kind, canonical_kind, name, artifact_kind, unit_indices)) in
@@ -484,7 +485,10 @@ pub fn plan_cgus(fcu: &Fcu, units: &[IirUnit], cfg: &CguPlannerConfig) -> CguPla
         owned_vtables.dedup();
 
         let mut gh = Sha256::new();
-        gh.update(b"FLURRY_CGU_GLOBALS_V3");
+        gh.update(b"FLURRY_CGU_GLOBALS_V4");
+        for &idx in &unit_indices {
+            gh.update_u8(volatile.any_callee(&units[idx]) as u8);
+        }
         hash_layout_dependencies(fcu, &unit_indices, units, &mut layouts, &mut gh);
         gh.update_u32(owned_statics.len() as u32);
         for st in &owned_statics {

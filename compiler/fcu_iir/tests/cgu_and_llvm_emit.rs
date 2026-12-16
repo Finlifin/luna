@@ -119,6 +119,113 @@ fn publish_pure_summary(fcu: &Fcu) -> FnVerificationSummary {
 }
 
 #[test]
+fn volatile_access_crosses_recursive_calls_and_invalidates_callers() {
+    let fcu = Fcu::new(1);
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+    let decls: Vec<_> = (0..14)
+        .map(|i| {
+            let name = format!("hop_{i}");
+            reg_decl(
+                &fcu,
+                PackageId(0),
+                ModuleId(0),
+                &name,
+                &name,
+                DeclKind::Function,
+                DeclAttrBits::empty(),
+            )
+        })
+        .collect();
+    let publish = |d: DeclId, body: BodyIr| {
+        fcu.decls
+            .bodies
+            .set(d.0, fcu.body_store.insert(Arc::new(body)));
+    };
+    for i in 1..13 {
+        publish(
+            decls[i],
+            make_add_const_body(decls[i], 1, Some(decls[i + 1])),
+        );
+    }
+    // The callee ABI and its optimistic summary stay unchanged. Only
+    // the transitive storage access can disqualify nosync here.
+    let summary = fcu.summaries.publish(&SummaryInput {
+        flags: VerifyFlags::EMPTY.with(VerifyFlags::NO_SYNC),
+        ..SummaryInput::default()
+    });
+    fcu.decls.verify_summaries.publish(decls[1].0, summary);
+    let root = make_add_const_body(decls[0], 0, Some(decls[1]));
+    let unit = lower_mono_unit(
+        &mut pt,
+        MonoKey::monomorphic(decls[0]),
+        root.as_ref(),
+        &publish_pure_summary(&fcu),
+    )
+    .unwrap();
+    let cfg = CguPlannerConfig::fast_test(TargetConfig::default());
+    let key = || plan_cgus(&fcu, std::slice::from_ref(&unit), &cfg).cgus[0].cache_key;
+    let attrs = || {
+        let mut sink = RecordingLlvmSink::new();
+        IirToLlvmEmitter::new(&fcu, &mut sink)
+            .emit_unit(&unit, "x86_64-unknown-linux-gnu")
+            .unwrap();
+        sink.functions
+            .into_iter()
+            .find(|f| f.symbol == unit.symbol)
+            .unwrap()
+            .fn_attrs
+    };
+    let leaf = decls[13];
+    publish(leaf, make_add_const_body(leaf, 0, Some(decls[1])));
+    let clean = key();
+    assert!(attrs().contains(&LlvmFnAttr::NoSync));
+
+    let mut b = BodyIrBuilder::new(
+        AnalUnitId::ZERO,
+        leaf,
+        FunctionPhase::Runtime,
+        BodySafety::Unsafe,
+        BodyBoundary::Public,
+        span(0, 40),
+    );
+    let ty = TypeRef::from_closed(TermId::U64);
+    let x = b.push_param(ty, OptSymId::NONE, false);
+    let x = b.emit_local(x, ty, span(1, 2));
+    let callee = b.emit_function(decls[1], ty, span(3, 5));
+    let value = b.emit_call_simple(callee, &[x], ty, span(3, 8));
+    let reg = reg_decl(
+        &fcu,
+        PackageId(0),
+        ModuleId(0),
+        "reg",
+        "reg",
+        DeclKind::Static,
+        DeclAttrBits::empty(),
+    );
+    fcu.decls.statics.publish(
+        reg.0,
+        fcu::StaticData {
+            ty: TermId::U64,
+            init: TermId::VAL_UNIT,
+            is_mut: false,
+            volatile: true,
+        },
+    );
+    let ptr_ty = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &semantic_pool::TermKey::Pointer(TermId::U64),
+    );
+    let ptr = b.emit_static_address(reg, TypeRef::from_closed(ptr_ty), span(9, 12));
+    let read = b.emit_read_ptr(ptr, ty, span(9, 12));
+    let result = b.emit_int_binary(IntegerOp::Add, value, read, ty, span(3, 12));
+    publish(leaf, b.finish(result));
+    assert_ne!(clean, key());
+    assert!(!attrs().contains(&LlvmFnAttr::NoSync));
+    publish(leaf, make_add_const_body(leaf, 2, Some(decls[1])));
+    assert_eq!(clean, key());
+}
+
+#[test]
 fn cgu_partitioning_is_bit_identical_between_1_thread_and_8_threads() {
     let fcu = Arc::new(Fcu::new(8));
     let mut specs = Vec::new();

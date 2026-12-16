@@ -20,6 +20,7 @@ pub mod mono;
 pub mod symbol;
 pub mod unit;
 pub mod verify;
+mod volatile;
 
 // ── Top-Level Canonical Re-Exports ───────────────────────────────────────────
 
