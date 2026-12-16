@@ -351,6 +351,7 @@ fn verify_contracts(
 pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
     let modules = project.modules();
     let files = project.files.as_slice();
+    let paths = Paths.new();
     let implementations = Vec<Implementation>.new();
     let functions = Vec<FunctionSource>.new();
     let derivations = Derivations.new();
@@ -529,6 +530,32 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 p = scope.definition(stage.ref, s, p, owner, access, record);
                 continue;
             }
+            if take(s, p.ref, "spec") {
+                let id? = implementation else { s.reject(p, "expected specification method"); }
+                expect(s, p.ref, "fn");
+                let pos = p;
+                let _ = identifier(s, p.ref);
+                expect(s, p.ref, "(");
+                expect(s, p.ref, "*");
+                expect(s, p.ref, "self");
+                expect(s, p.ref, ")");
+                expect(s, p.ref, "->");
+                expect(s, p.ref, "MemoryView");
+                let shorthand = take(s, p.ref, "=");
+                if not shorthand {
+                    expect(s, p.ref, "{");
+                }
+                expect(s, p.ref, "self");
+                let start = p;
+                view_suffix(s, p.ref);
+                if shorthand {
+                    expect(s, p.ref, ";");
+                } else {
+                    expect(s, p.ref, "}");
+                }
+                paths.specs.push(SpecView { owner: owner, implementation: id, pos: pos, start: start, access: access });
+                continue;
+            }
             let is_test = not nested and take(s, p.ref, "test");
             let is_pure = not is_test and take(s, p.ref, "pure");
             let is_unsafe = not is_test and take(s, p.ref, "unsafe");
@@ -610,13 +637,12 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                         view = i - first;
                     }
                 }
-                var at = p;
-                while take(s, p.ref, ".") {
+                let at = p;
+                if view_suffix(s, p.ref) {
                     if contract.is_some() {
                         s.reject(p, "projected trait views are unsupported");
                     }
                     projection = at;
-                    let _ = identifier(s, p.ref);
                 }
                 if view.is_none() {
                     s.reject(pos, "unknown return view parameter");
@@ -745,7 +771,34 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
     scope.resolve_fields(files);
     let instances = bind_implementations(scope.ref, files, implementations.as_slice());
     derivations.expand(scope.ref, files, instances.ref, functions.ref);
-    let paths = Paths.new();
+    for i in 0usize..paths.specs.len() {
+        let v = paths.specs[i].*;
+        let instance = instances[v.implementation];
+        let s = files[v.owner].input();
+        if instance.interface.*.is_some() {
+            s.reject(v.pos, "unsupported trait specification");
+        }
+        var p = v.pos;
+        scope
+            .register_method(
+                instance.clause.*,
+                null,
+                files,
+                v.owner,
+                instance.subject.*,
+                identifier(s, p.ref),
+                v.access,
+                true,
+                i,
+                v.pos,
+                .is_spec = true,
+            );
+    }
+    for i in 0usize..paths.specs.len() {
+        let v = paths.specs[i].*;
+        let ty = scope.wrapper(.pointer, .nominal(instances[v.implementation].subject.*));
+        let _ = paths.resolve(scope.ref, files, v.owner, v.start, .pointer(ty));
+    }
     let parameters = Vec<Parameter>.new();
     let decls = Vec<Declaration>.new();
     for i in 0usize..functions.len() {
@@ -775,7 +828,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
             var effects = 0usize;
             while source != 0usize {
                 let item = pending[source - 1usize].*;
-                let path = paths.resolve(scope.ref, files[sig.owner.*].input(), item.path, ty);
+                let path = paths.resolve(scope.ref, files, sig.owner.*, item.path, ty);
                 effects = paths.add_access(effects, path, item.mask);
                 source = item.next_node;
             }
@@ -808,7 +861,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
         let projection = sig.projection.* match {
             pos? => {
                 let ty = params[first + sig.view.*.unwrap()].*;
-                paths.resolve(scope.ref, files[sig.owner.*].input(), pos, ty)
+                paths.resolve(scope.ref, files, sig.owner.*, pos, ty)
             },
             null => 0usize,
         }
@@ -2843,7 +2896,35 @@ struct AccessNode {
 
 derive Clone, Copy for AccessNode;
 
+struct SpecView {
+    owner: usize,
+    implementation: usize,
+    pos: usize,
+    start: usize,
+    access: Access,
+}
+
+derive Clone, Copy for SpecView;
+
+fn view_suffix(s: Input, p: *usize) -> bool {
+    var projected = false;
+    while take(s, p, ".") {
+        projected = true;
+        let _ = identifier(s, p);
+        if take(s, p, "(") {
+            expect(s, p, ")");
+            return true;
+        }
+    }
+    if take(s, p, "'") {
+        expect(s, p, "refcell");
+        return true;
+    }
+    projected
+}
+
 struct Paths {
+    specs: Vec<SpecView>,
     constant_result: Vec<bool>,
     accesses: Vec<AccessNode>,
     nodes: Vec<Segment>,
@@ -2852,7 +2933,13 @@ struct Paths {
 
 impl Paths {
     fn new() -> Self =
-        Paths { constant_result: Vec<bool>.new(), accesses: Vec<AccessNode>.new(), nodes: Vec<Segment>.new(), dependencies: Vec<?usize>.new() }
+        Paths {
+            specs: Vec<SpecView>.new(),
+            constant_result: Vec<bool>.new(),
+            accesses: Vec<AccessNode>.new(),
+            nodes: Vec<Segment>.new(),
+            dependencies: Vec<?usize>.new(),
+        }
 
     -- Only a bound on an ancestor of the accessed field contributes.
     fn covers(*self, head: usize, path: usize, mask: u8) -> bool {
@@ -2900,23 +2987,39 @@ impl Paths {
         self.prepend(a.field, rest)
     }
 
-    fn resolve(*self, scope: *Namespace, s: Input, start: usize, ty: ValueType) -> usize {
+    fn resolve(*self, scope: *Namespace, files: Slice<Source>, owner: usize, start: usize, ty: ValueType, .depth: usize = 0usize) -> usize {
+        let s = files[owner].input();
+        if depth >= 128usize {
+            s.reject(start, "recursive specification view");
+        }
+        var result = 0usize;
         var p = start;
         let .pointer(ptr) = ty else { s.reject(start, "expected pointer view"); }
         var current = scope.definitions[ptr].args[0usize].*;
         let fields = Vec<usize>.new();
         while take(s, p.ref, ".") {
             let .nominal(id) = current else { s.reject(p, "expected record view"); }
+            let pos = p;
+            let name = identifier(s, p.ref);
+            if take(s, p.ref, "(") {
+                expect(s, p.ref, ")");
+                let index = scope.method(files, owner, id, name, pos, true, .is_spec = true);
+                let v = self.specs[index].*;
+                if v.owner != owner {
+                    s.reject(pos, "abstract view needs a public contract");
+                }
+                let ptr = scope.wrapper(.pointer, current);
+                result = self.resolve(scope, files, v.owner, v.start, .pointer(ptr), .depth = depth + 1usize);
+                break;
+            }
             let decl = scope.declaration(id);
             if not decl.record.* {
                 s.reject(p, "expected record view");
             }
-            let pos = p;
-            let field = decl.index(s, pos, identifier(s, p.ref));
+            let field = decl.index(s, pos, name);
             fields.push(field);
             current = scope.definitions[id].fields[field].*;
         }
-        var result = 0usize;
         while not fields.is_empty() {
             let field? = fields.pop() else { break; }
             result = self.prepend(field, result);
@@ -3268,9 +3371,7 @@ fn parse_outcomes(s: Input, offset: usize, params: Slice<ParameterSource>, first
                         s.reject(pos, "unknown memory view");
                     }
                     let start = p.*;
-                    while take(s, p, ".") {
-                        let _ = identifier(s, p);
-                    }
+                    let _ = view_suffix(s, p);
                     pending.push(AccessNode { path: start, mask: mask, next_node: params[i].effects.* });
                     params[i].effects.* = pending.len();
                 }

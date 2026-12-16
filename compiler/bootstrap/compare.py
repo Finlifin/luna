@@ -204,7 +204,26 @@ SET_QUOTE = "fn set() where quote p: lift *i32 { p.* = 17; } "
 RELAY_SET = SET_QUOTE + "fn relay() where quote a: lift *i32, quote b: lift *i32 { set<b>(); } "
 
 
+SPEC_VIEW = """struct Leaf { n: i32, m: i32 }
+impl Leaf {
+    pub fn get(*self) -> i32
+    where outcomes read(self.value_view())
+    {
+        self.n.*
+    }
+    pub spec fn value_view(*self) -> MemoryView { self.n'refcell }
+}
+fn main() -> i32 { let a = Leaf { n: 42, m: 3 } a.get() }
+"""
+
+
 CASES = {
+    "spec_view_read": (SPEC_VIEW, 42),
+    "spec_view_sibling": (SPEC_VIEW.replace("self.n.*", "self.m.*"), None),
+    "spec_view_bad_field": (SPEC_VIEW.replace("self.n'refcell", "self.z'refcell"), None),
+    "spec_view_runtime": (SPEC_VIEW.replace("a.get()", "let _ = a.value_view(); a.get()"), None),
+    "spec_view_direct": (SPEC_VIEW.replace("read(self.value_view())", "read(self.n'refcell)"), 42),
+    "spec_view_nested": (field_read("read(p.b.value_view())", helper="impl Leaf { pub spec fn value_view(*self) -> MemoryView { self.n'refcell } } "), 42),
     "write_const_callback": (CONST_POINTER + "fn set(p: *i32) { p.* = 17; } fn main() -> i32 { let f = set; f(P); P.* }", None),
     "write_const_unsafe_read": (CONST_POINTER + "unsafe fn get(p: *i32) -> i32 = p.*; fn main() -> i32 { let f = get; unsafe { f(P) } }", 42),
     "write_const_direct": (CONST_POINTER + "fn main() -> i32 { P.* = 17; P.* }", None),

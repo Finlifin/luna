@@ -18,8 +18,8 @@ The comparison checks frontend acceptance and global names with llvm-nm,
 links each object with clang and checks process results and rejection
 behavior. It does not require identical diagnostic text.
 
-Use a Rust Luna build from this branch at 8fd0b785 or later for
-global constant storage, write checks and quote forwarding.
+Use a Rust Luna build from this branch at 4ab62dcb or later for
+global constant storage, quote forwarding and local spec views.
 
 Parenthesized calls in type expressions use the comptime evaluator.
 A function can forward a Type parameter, construct a nominal type from
@@ -102,8 +102,10 @@ The checker tracks dereferences and propagates call effects to argument
 roots until recursive summaries stabilize. Public calls use signature
 bounds. Private calls use inferred effects. Unproven external reads and
 unknown callback effects fail explicit bounds. Pointer stores check the selected field and require write access.
-Spec functions,
-cleanup and trait outcome contracts remain open.
+Nullary inherent spec methods returning MemoryView may project fields
+of a pointer receiver in the same module. They are checked separately
+from runtime code and contribute no LLVM functions. Indexed regions,
+abstract views, cleanup and trait outcome contracts remain open.
 
 Runtime pure functions check direct callees transitively, including
 recursive calls, and distinguish local addresses from external reads.

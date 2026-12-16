@@ -866,6 +866,7 @@ impl Argument {
 }
 
 struct Method {
+    is_spec: bool,
     clause: ?usize,
     interface: ?usize,
     owner: usize,
@@ -2191,6 +2192,7 @@ impl Namespace {
         receiver: bool,
         target: usize,
         pos: usize,
+        .is_spec: bool = false,
     ) {
         for i in 0usize..self.methods.len() {
             let m = self.methods[i];
@@ -2203,6 +2205,7 @@ impl Namespace {
             .methods
             .push(
                 Method {
+                    is_spec: is_spec,
                     clause: clause,
                     interface: interface,
                     owner: owner,
@@ -2215,7 +2218,17 @@ impl Namespace {
             );
     }
 
-    fn method(*self, files: Slice<Source>, owner: usize, subject: usize, name: str, pos: usize, receiver: bool, .view: ?usize = null) -> usize {
+    fn method(
+        *self,
+        files: Slice<Source>,
+        owner: usize,
+        subject: usize,
+        name: str,
+        pos: usize,
+        receiver: bool,
+        .view: ?usize = null,
+        .is_spec: bool = false,
+    ) -> usize {
         var chosen: ?usize = null;
         var ambiguous = false;
         for i in 0usize..self.methods.len() {
@@ -2274,6 +2287,9 @@ impl Namespace {
             files[owner].input().reject(pos, "ambiguous method");
         }
         let method = self.methods[index];
+        if method.is_spec.* != is_spec {
+            files[owner].input().reject(pos, "method called in the wrong phase");
+        }
         if receiver and not method.receiver.* {
             files[owner].input().reject(pos, "method has no receiver");
         }
