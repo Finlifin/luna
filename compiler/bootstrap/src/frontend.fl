@@ -9,6 +9,7 @@ use staging;
 use std.prelude.*;
 
 pub struct Declaration {
+    is_inline: bool,
     -- Open bodies use one analysis slot per logical quote. Concrete
     -- instances include only actual runtime deliveries in count.
     member: ?usize,
@@ -223,6 +224,7 @@ fn prepare_default(
 }
 
 struct Signature {
+    is_inline: bool,
     quote_effects: Vec<usize>,
     returns: Vec<ReturnInput>,
     effect_bound: ?u32,
@@ -664,6 +666,9 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
             }
             let is_test = not nested and take(s, p.ref, "test");
             let is_pure = not is_test and take(s, p.ref, "pure");
+            -- Ordinary inline functions retain their callable identity,
+            -- including when recursive or taken as a function value.
+            let is_inline = not is_test and take(s, p.ref, "inline");
             let is_unsafe = not is_test and take(s, p.ref, "unsafe");
             if not is_test {
                 expect(s, p.ref, "fn");
@@ -807,6 +812,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 s.reject(p, "too many parameters");
             }
             let signature = Signature {
+                is_inline: is_inline,
                 quote_effects: quote_effects,
                 returns: returns,
                 effect_bound: effect_bound,
@@ -1099,6 +1105,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
         decls
             .push(
                 Declaration {
+                    is_inline: sig.is_inline.*,
                     member: null,
                     logical: logical,
                     boundary: sig.access.* == Access.public,
