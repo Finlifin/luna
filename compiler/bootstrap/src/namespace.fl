@@ -887,6 +887,7 @@ pub struct Constant {
 derive Clone, Copy for Constant;
 
 pub struct Namespace {
+    initializers: Vec<Vec<u64>>,
     constants: Vec<?Constant>,
     requirements: Vec<Requirement>,
     evidence: Vec<Evidence>,
@@ -905,6 +906,7 @@ pub struct Namespace {
 impl Namespace {
     fn new() -> Self =
         Namespace {
+            initializers: Vec<Vec<u64>>.new(),
             constants: Vec<?Constant>.new(),
             requirements: Vec<Requirement>.new(),
             evidence: Vec<Evidence>.new(),

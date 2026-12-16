@@ -21,13 +21,13 @@ behavior. It does not require identical diagnostic text.
 Use a Rust Luna build from this branch at 0b9b9053 or later for
 global constant storage and local quote carrier checks.
 
-Typed module constants with integer and boolean initializers are available
+Typed module constants with integer, boolean and nested record values are available
 to runtime expressions. A pointer constant can refer to one of these
 declarations via `N.ref`. The compiler keeps this binding outside the
 comptime value domain. Reachable address uses share a read-only LLVM
 global named after the referent. Constants can also belong to a
 non-generic record or enum, including
-through a transparent alias. Aggregate initializers
+through a transparent alias. Array initializers
 and mutable statics are still pending in this frontend.
 
 A `quote p: lift *T` clause can bind a local address or immutable

@@ -148,6 +148,7 @@ pub enum Op {
     aggregate(usize, usize, usize),
     field(usize, usize, ValueType),
     tag(usize, usize),
+    constant(usize, usize),
     global(usize, usize),
     literal(usize),
     load(usize, usize, bool),
@@ -245,6 +246,7 @@ impl Body {
             .aggregate(id, _, _) => .nominal(id),
             .field(_, _, ty) => ty,
             .tag(id, _) => .nominal(id),
+            .constant(_, id) => .nominal(id),
             .global(_, id) => .pointer(id),
             .literal(_) => .text,
             .clause(_, t) => t,
@@ -301,6 +303,7 @@ impl Display for Body {
                     .load(slot, _, consume) => if consume { std.fmt.format("(move {})", slot) } else { std.fmt.format("(load {})", slot) },
                     .store(slot, value) => std.fmt.format("(store {} {})", slot, value),
                     .tag(id, value) => std.fmt.format("(tag {} {})", id, value),
+                    .constant(index, _) => std.fmt.format("(constant {})", index),
                     .global(index, _) => std.fmt.format("(global {})", index),
                     .literal(index) => {
                         let bytes = String.from_str("(utf8");

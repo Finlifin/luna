@@ -145,6 +145,19 @@ STORAGE = """struct Values {
 
 
 CASES = {
+    "record_storage": ("""struct Values {
+    const N: Values = Values { n: 42 }
+    pub const ptr: *Values = N.ref;
+    n: i32,
+}
+fn main() -> i32 = Values.ptr.n.*;
+""", 42),
+    "record_zero": ("struct Z { const G: Z = Z {} pub const ptr: *Z = G.ref; } fn read(z: *Z) -> i32 = 42; fn main() -> i32 = read(Z.ptr);", 42),
+    "record_order": ("struct Pair { a: i32, b: i32 } const N: Pair = Pair { b: 2, a: 44 } const P: *Pair = N.ref; fn main() -> i32 = P.a.* - P.b.*;", 42),
+    "record_nested": ("struct Count { n: i32 } struct Boxed { x: Count } const N: Boxed = Boxed { x: Count { n: 42 } } const P: *Boxed = N.ref; fn main() -> i32 = P.x.n.*;", 42),
+    "record_value": ("struct Count { n: i32 } const N: Count = Count { n: 42 } fn main() -> i32 = N.n;", 42),
+    "record_wrong": ("struct Count { n: i32 } const N: Count = Count { n: true } fn main() -> i32 = N.n;", None),
+    "record_missing": ("struct Count { n: i32 } const N: Count = Count {} fn main() -> i32 = N.n;", None),
     "associated_read": (STORAGE + "fn main() -> i32 = Values.ptr.*;", 42),
     "associated_alias": (STORAGE + "typealias Other = Values; fn main() -> i32 = Other.ptr.*;", 42),
     "associated_default": (STORAGE + """struct Key where quote .p: lift *i32 = Values.ptr {}

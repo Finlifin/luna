@@ -2060,6 +2060,7 @@ impl Resolver {
                             if constant.is_some() {
                                 let item? = self.scope.*.constants[constant.unwrap()].* else { s.reject(start, "expected runtime constant"); }
                                 item.ty match {
+                                    .nominal(id) => self.body.emit(.constant(item.bits.as(usize), id)),
                                     .pointer(id) => self.body.emit(.global(item.bits.as(usize), id)),
                                     .integer(kind) => self.body.emit(.integer(item.bits, kind)),
                                     .boolean => self.body.emit(.boolean(item.bits != 0u64)),

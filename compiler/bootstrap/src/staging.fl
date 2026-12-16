@@ -8,6 +8,7 @@ use std.prelude.*;
 -- Keep locations in the defining module. Evaluation can then resolve
 -- references after all declarations and imports have been collected.
 enum Kind {
+    record(usize),
     object,
     symbol,
     boolean,
@@ -20,8 +21,9 @@ enum Kind {
 derive Clone, Copy, Eq for Kind;
 
 impl Kind {
-    fn scalar(self) -> ?ValueType {
+    fn runtime_type(self) -> ?ValueType {
         self match {
+            .record(id) => ValueType.nominal(id),
             .boolean => ValueType.boolean,
             .integer(k) => ValueType.integer(k),
             _ => null,
@@ -54,6 +56,11 @@ impl Value {
         result.optional = optional;
         result
     }
+}
+
+struct Store {
+    objects: Vec<Vec<Property>>,
+    initializers: Vec<Vec<u64>>,
 }
 
 struct Property {
@@ -143,6 +150,8 @@ pub fn scan(s: Input, p: *usize) {
     }
     if take(s, p, "(") {
         balanced(s, p, ")");
+    } else if take(s, p, "{") {
+        balanced(s, p, "}");
     }
 }
 
@@ -247,6 +256,13 @@ impl Eval {
                 var at = start;
                 String.from_str(identifier(self.files[file].input(), at.ref))
             },
+            .type_head(_)? => {
+                let id = self.scope.nominal(self.files, owner, name.as_str(), offset);
+                if not self.scope.declaration(id).record.* {
+                    s.reject(offset, "expected record type");
+                }
+                return (Kind.record(id), optional);
+            },
             null => name,
             _ => s.reject(offset, "expected a comptime domain"),
         }
@@ -280,7 +296,7 @@ impl Eval {
         var p = offset;
         return null while not take(s, p.ref, "*");
         let (domain, optional) = self.domain(owner, p);
-        let scalar? = domain.scalar() else { s.reject(offset, "unsupported global pointer type"); }
+        let pointee? = domain.runtime_type() else { s.reject(offset, "unsupported global pointer type"); }
         p = def.body.*;
         let name = path(s, p.ref);
         let path_name? = name.as_str().strip_suffix(".ref") else { s.reject(p, "expected address initializer"); }
@@ -299,11 +315,11 @@ impl Eval {
         if optional or nullable or p != def.end.* or target.callable.* or actual != domain {
             s.reject(p, "incompatible address initializer");
         }
-        let ty = ValueType.pointer(self.scope.wrapper(.pointer, scalar));
+        let ty = ValueType.pointer(self.scope.wrapper(.pointer, pointee));
         Constant { parent: def.parent.*, owner: owner, name: def.name.*, ty: ty, bits: index.as(u64) }
     }
 
-    fn invoke(self, records: *Vec<Vec<Property>>, id: usize, inputs: Slice<Actual>, open: bool, depth: usize) -> Value {
+    fn invoke(self, records: *Store, id: usize, inputs: Slice<Actual>, open: bool, depth: usize) -> Value {
         let def = self.definitions[id];
         let owner = def.owner.*;
         let s = self.files[owner].input();
@@ -401,9 +417,59 @@ impl Eval {
         }
     }
 
+    -- Evaluate in source order, then store the operands in layout order.
+    fn record_value(
+        self,
+        records: *Store,
+        owner: usize,
+        offset: usize,
+        locals: Slice<Local>,
+        open: bool,
+        depth: usize,
+        id: usize,
+    ) -> Tuple<Value, usize> {
+        let s = self.files[owner].input();
+        let count = self.scope.definitions[id].fields.len();
+        let fields = Vec<?u64>.new();
+        for j in 0usize..count {
+            fields.push(null);
+        }
+        var p = offset;
+        while not take(s, p.ref, "}") {
+            let pos = p;
+            let label = identifier(s, p.ref);
+            let index = self.scope.declaration(id).index(s, pos, label);
+            if fields[index].*.is_some() {
+                s.reject(pos, "duplicate constant field");
+            }
+            expect(s, p.ref, ":");
+            let ty = self.scope.definitions[id].fields[index].*;
+            let hint = ty match {
+                .integer(k) => k,
+                _ => IntegerKind.unsigned_size,
+            }
+            let (value, end) = self.expression(records, owner, p, locals, open, depth + 1usize, .hint = hint);
+            if value.optional or value.kind.runtime_type() != ty {
+                s.reject(pos, "constant field type mismatch");
+            }
+            fields[index].* = value.bits;
+            p = end;
+            break while take(s, p.ref, "}");
+            expect(s, p.ref, ",");
+        }
+        let values = Vec<u64>.new();
+        for i in 0usize..count {
+            let bits? = fields[i].* else { s.reject(offset, "missing constant field"); }
+            values.push(bits);
+        }
+        let key = records.initializers.len();
+        records.initializers.push(values);
+        (Value.new(.record(id), owner, offset, .bits = key.as(u64)), p)
+    }
+
     fn expression(
         self,
-        records: *Vec<Vec<Property>>,
+        records: *Store,
         owner: usize,
         offset: usize,
         locals: Slice<Local>,
@@ -434,8 +500,8 @@ impl Eval {
                 break while take(s, p, "}");
                 expect(s, p, ",");
             }
-            let index = records.len();
-            records.push(fields);
+            let index = records.objects.len();
+            records.objects.push(fields);
             return (Value.new(.object, owner, start, .bits = index.as(u64)), cursor);
         }
         if take(s, p, ".") {
@@ -523,6 +589,13 @@ impl Eval {
             let result? = selected else { s.reject(start, "missing match arm"); }
             return (result, cursor);
         }
+        if take(s, p, "{") {
+            let id = self.scope.nominal(self.files, owner, name.as_str(), start);
+            if not self.scope.declaration(id).record.* {
+                s.reject(start, "expected a record constructor");
+            }
+            return self.record_value(records, owner, p.*, locals, open, depth, id);
+        }
         let id = self.scope.target(self.files, owner, name.as_str(), start) match {
             .staged(id) => id,
             .binding(_, _) => return (Value.new(.type_value, owner, start), cursor),
@@ -557,8 +630,9 @@ impl Table {
         let active = Vec<bool>.new();
         for i in 0usize..self.definitions.len() {
             active.push(false);
+            scope.constants.push(null);
         }
-        let records = Vec<Vec<Property>>.new();
+        let records = Store { objects: Vec<Vec<Property>>.new(), initializers: Vec<Vec<u64>>.new() }
         let evaluator = Eval { files: files, scope: scope, definitions: self.definitions.as_slice(), active: active.as_slice() }
         let args = Vec<Actual>.new();
         let locals = Vec<Local>.new();
@@ -568,13 +642,13 @@ impl Table {
             if entry.is_none() {
                 let value = evaluator.invoke(records.ref, i, args.as_slice(), def.callable.*, 0usize);
                 if not def.callable.* and not value.optional and def.result.*.is_some() {
-                    value.kind.scalar() match {
+                    value.kind.runtime_type() match {
                         t? => entry = Constant { parent: def.parent.*, owner: def.owner.*, name: def.name.*, ty: t, bits: value.bits },
                         null => {},
                     }
                 }
             }
-            scope.constants.push(entry);
+            scope.constants[i].* = entry;
         }
         let defaults = Vec<usize>.new();
         for i in 0usize..self.attachments.len() {
@@ -586,7 +660,7 @@ impl Table {
             if obj.kind != Kind.object or obj.optional {
                 s.reject(pos, "expected attribute object");
             }
-            let fields = records[obj.bits.as(usize)];
+            let fields = records.objects[obj.bits.as(usize)];
             for j in 0usize..fields.len() {
                 let key = fields[j].name.as_str();
                 let value = fields[j].value.*;
@@ -613,6 +687,7 @@ impl Table {
                 }
             }
         }
+        scope.initializers.* = records.initializers;
         defaults
     }
 }
