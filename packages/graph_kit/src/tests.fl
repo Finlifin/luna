@@ -147,8 +147,10 @@ test oom {
     var backing = Array<u64, 32>.from_repeat(0u64);
 
     -- The aligned stack array outlives the arena and all its clients.
-    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
-    var arena = FixedBufferAllocator.from_raw_block(block);
+    var arena = (unsafe {
+        let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
+        FixedBufferAllocator.from_raw_block(block)
+    });
     do {
         var g = Graph<usize, usize, .A = FixedBufferAllocator, .allocator = arena.ref>.new();
         var i = 0usize;
@@ -169,8 +171,10 @@ test analysis_allocator {
     var backing = Array<u64, 1024>.from_repeat(0u64);
 
     -- The aligned backing store covers graph, snapshot and analysis lifetimes.
-    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
-    var arena = FixedBufferAllocator.from_raw_block(block);
+    var arena = (unsafe {
+        let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
+        FixedBufferAllocator.from_raw_block(block)
+    });
     do {
         var g = Graph<u32, u32, .A = FixedBufferAllocator, .allocator = arena.ref>.new();
         let a = g.add_node(4u32)! {

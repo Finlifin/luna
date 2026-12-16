@@ -8547,7 +8547,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             join_purity_tier(self.output.purity_tier, PurityTier::P3);
                     }
                     if let Some(actuals) = arg_deps.get(fp.slot as usize) {
-                        for adep in actuals {
+                        let targets = self.address_origins(
+                            state,
+                            actuals,
+                            arg_exprs.get(fp.slot as usize).copied(),
+                        );
+                        for adep in &targets {
                             if self.value_receiver
                                 && fp.kind == FootprintKind::Read
                                 && !(receiver_callee && fp.slot == 0)
@@ -9754,6 +9759,33 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
     }
 
+    // A direct address designates the local slot. Environment
+    // dependencies additionally attached to its TypeRef keep the
+    // witnesses alive but are not alternative pointee addresses.
+    fn address_origins(
+        &self,
+        state: &TwoGraphState,
+        deps: &[ViewDep],
+        arg: Option<ExprId>,
+    ) -> DepSet {
+        let root = arg
+            .filter(|id| id.is_some() && id.index() < self.body.node_count())
+            .and_then(|id| match self.body.expr_view(id) {
+                ExprView::AddressOf(inner) => self
+                    .resolve_root_local(inner)
+                    .map(|(l, _)| state.local_nodes[l.index()]),
+                _ => None,
+            });
+        let direct = root.filter(|nid| {
+            deps.iter()
+                .any(|d| d.node == *nid && d.rebind_generation.is_none())
+        });
+        deps.iter()
+            .filter(|d| direct.is_none() || d.rebind_generation.is_none() || Some(d.node) == direct)
+            .cloned()
+            .collect()
+    }
+
     fn verify_separated(
         &mut self,
         state: &TwoGraphState,
@@ -9775,31 +9807,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             )
         });
 
-        // A direct address designates the local slot. Environment
-        // dependencies additionally attached to its TypeRef keep the
-        // witnesses alive but are not alternative pointee addresses.
-        let address_origins = |deps: &[ViewDep], arg: Option<ExprId>| -> DepSet {
-            let root = arg
-                .filter(|id| id.is_some() && id.index() < self.body.node_count())
-                .and_then(|id| match self.body.expr_view(id) {
-                    ExprView::AddressOf(inner) => self
-                        .resolve_root_local(inner)
-                        .map(|(l, _)| state.local_nodes[l.index()]),
-                    _ => None,
-                });
-            let direct = root.filter(|nid| {
-                deps.iter()
-                    .any(|d| d.node == *nid && d.rebind_generation.is_none())
-            });
-            deps.iter()
-                .filter(|d| {
-                    direct.is_none() || d.rebind_generation.is_none() || Some(d.node) == direct
-                })
-                .cloned()
-                .collect()
-        };
-        let left = address_origins(left, arg_pair.map(|(l, _)| l));
-        let right = address_origins(right, arg_pair.map(|(_, r)| r));
+        let left = self.address_origins(state, left, arg_pair.map(|(l, _)| l));
+        let right = self.address_origins(state, right, arg_pair.map(|(_, r)| r));
         let (left, right) = (left.as_slice(), right.as_slice());
 
         // Issue 0178: `requires separated(a, b)` is a positive must-prove obligation (relied upon

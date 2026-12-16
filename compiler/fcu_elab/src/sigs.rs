@@ -5204,6 +5204,17 @@ pub(crate) fn normalize_error_result_rec(
                 },
             )
         }
+        // Comptime aggregates can contain associated types, including
+        // when carried as arguments of normal forms in effect rows.
+        TermData::ValTuple(_)
+        | TermData::ValRecord(_)
+        | TermData::ValNominal { .. }
+        | TermData::ValListConcat { .. } => {
+            let pool = &pt.fcu.pool;
+            semantic_pool::runtime_env::map_term_children(pool, pt.tid, ty, |child, _| {
+                normalize_error_result_rec(exec, pt, child, depth + 1)
+            })
+        }
         TermData::Computation { effects, result } => {
             let norm_res = normalize_error_result_rec(exec, pt, result, depth + 1);
             let mut mapped = effects.clone();

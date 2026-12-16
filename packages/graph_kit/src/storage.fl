@@ -41,7 +41,12 @@ impl Graph<N, E, .A = A, .allocator = alloc> where N, E, A :- Allocator, quote a
     pub fn edges_len(*self) -> usize = self.edges.len();
     pub fn is_directed(*self) -> bool = self.directed.*;
 
-    pub fn try_add_node(*self, value: N) -> !AllocErr usize {
+    pub fn try_add_node(*self, value: N) -> !AllocErr usize
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell) and builtin.read(.heap) and builtin.write(.heap)
+            and connect(value'cell, self)
+            and kill(self.vertices.buffer()) and kill(.heap) and system(),
+    {
         let id = self.len();
         self
             .vertices
@@ -58,7 +63,12 @@ impl Graph<N, E, .A = A, .allocator = alloc> where N, E, A :- Allocator, quote a
         id
     }
 
-    pub fn add_node(*self, value: N) -> !DecideAllocErr(alloc) usize {
+    pub fn add_node(*self, value: N) -> !DecideAllocErr(alloc) usize
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell) and builtin.read(.heap) and builtin.write(.heap)
+            and connect(value'cell, self)
+            and kill(self.vertices.buffer()) and kill(.heap) and system(),
+    {
         deliver_alloc<alloc>(self.try_add_node(value))
     }
 
@@ -83,12 +93,35 @@ impl Graph<N, E, .A = A, .allocator = alloc> where N, E, A :- Allocator, quote a
         id
     }
 
-    pub fn try_add_edge(*self, a: usize, b: usize, value: E) -> ![AllocErr, GraphErr] usize {
+    spec fn adjacency(*self, a: usize, b: usize) -> MemoryView {
+        if a >= self.vertices.length() or b >= self.vertices.length() {
+            empty_view()
+        } else if self.directed.* or a == b {
+            union_view(self.vertices[a].out.buffer(), self.vertices[b].incoming.buffer())
+        } else {
+            union_view(
+                self.vertices[a].out.buffer(), self.vertices[b].incoming.buffer(),
+                self.vertices[b].out.buffer(), self.vertices[a].incoming.buffer(),
+            )
+        }
+    }
+
+    pub fn try_add_edge(*self, a: usize, b: usize, value: E) -> ![AllocErr, GraphErr] usize
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell) and builtin.read(.heap) and builtin.write(.heap)
+            and connect(value'cell, self)
+            and kill(self.edges.buffer()) and kill(self.adjacency(a, b)) and kill(.heap) and system(),
+    {
         return error GraphErr.NodeNotFound while a >= self.len() or b >= self.len();
         self.insert(a, b, value)
     }
 
-    pub fn add_edge(*self, a: usize, b: usize, value: E) -> !DecideAllocErr(alloc) !GraphErr usize {
+    pub fn add_edge(*self, a: usize, b: usize, value: E) -> !DecideAllocErr(alloc) !GraphErr usize
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell) and builtin.read(.heap) and builtin.write(.heap)
+            and connect(value'cell, self)
+            and kill(self.edges.buffer()) and kill(self.adjacency(a, b)) and kill(.heap) and system(),
+    {
         return error GraphErr.NodeNotFound while a >= self.len() or b >= self.len();
         deliver_alloc<alloc>(self.insert(a, b, value))
     }
