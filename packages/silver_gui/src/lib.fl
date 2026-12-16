@@ -13,6 +13,7 @@
       `button`, `progress`, `show_if`), reactive `State<T>` + `DirtyMask` coalescing,
       and direct-passing `#theme_ctx`.
 -}
+pub use silver_draw.{Ease, Motion, Pose, Transition}
 pub mod app;
 pub mod control_chain;
 pub mod motion;

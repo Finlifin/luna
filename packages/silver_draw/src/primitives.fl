@@ -3,6 +3,7 @@
     and Track-1 damped-spring compositor animations with `PresentationState`
     read-back for accurate hit-testing of moving UI layers.
 -}
+use motion.{Motion, Pose, Transition}
 use silver_layout.{CornerRadii, Rect, Vec2, f32_abs, f32_clamp}
 use silver_raster.FillStyle;
 use silver_text.TextLayout;
@@ -94,8 +95,12 @@ pub struct SpringTrack {
     position: f32,
     velocity: f32,
     target: f32,
-    stiffness: f32,
-    damping: f32,
+    transition: Transition,
+    from_value: f32,
+    elapsed: f32,
+    generation: u64,
+    grouped: bool,
+    next_free: ?u32,
     settled: bool,
 }
 
@@ -108,9 +113,10 @@ impl SpringTrack {
             position: initial,
             velocity: 0.0f32,
             target: target,
-            stiffness: stiffness,
-            damping: damping,
-            settled: f32_abs(target - initial) < 0.001f32,
+            transition: Transition.spring(stiffness, damping),
+            from_value: initial, elapsed: 0.0f32,
+            generation: 0u64, grouped: false, next_free: null,
+            settled: target == initial,
         }
     }
 
@@ -134,8 +140,33 @@ impl SpringTrack {
 
     pub fn set_target(*self, target: f32) {
         return while self.target.* == target;
+        self.restart(target, self.transition.*);
+    }
+
+    fn restart(*self, target: f32, transition: Transition) {
+        self.from_value.* = self.position.*;
+        self.elapsed.* = 0.0f32;
+        self.transition.* = transition;
         self.target.* = target;
+        if (transition matches .instant) or (self.position.* == target and self.velocity.* == 0.0f32) {
+            self.finish();
+            return;
+        }
         self.settled.* = false;
+    }
+
+    fn finish(*self) {
+        self.position.* = self.target.*;
+        self.velocity.* = 0.0f32;
+        self.settled.* = true;
+    }
+
+    fn sync(*self, command: Self) {
+        if self.generation.* != command.generation {
+            self.* = command;
+        } else if self.target.* != command.target or self.transition.* != command.transition {
+            self.restart(command.target, command.transition);
+        }
     }
 
     pub fn value(*self) -> f32 {
@@ -154,15 +185,45 @@ impl SpringTrack {
         if self.settled.* {
             return false;
         }
-        let dt = f32_clamp(dt_sec, 0.0001f32, 0.0333f32);
+        return true while dt_sec <= 0.0f32;
+        var dt = dt_sec;
+        if self.elapsed.* < 0.0f32 {
+            self.elapsed.* += dt;
+            return true while self.elapsed.* <= 0.0f32;
+            dt = self.elapsed.*;
+            self.elapsed.* = 0.0f32;
+        }
+        var accel = 0.0f32;
         let disp = self.position.* - self.target.*;
-        let accel = 0.0f32 - self.stiffness.* * disp - (self.damping.* * self.velocity.*);
+        self.transition.* match {
+            .instant => { self.finish(); return false; },
+            .tween(duration, ease) => {
+                self.elapsed.* += dt;
+                if not duration.is_finite() or self.elapsed.* >= duration {
+                    self.finish();
+                    return false;
+                }
+                let t = ease.sample(self.elapsed.* / duration);
+                let next = self.from_value.* + (self.target.* - self.from_value.*) * t;
+                self.velocity.* = (next - self.position.*) / dt;
+                self.position.* = next;
+                return true;
+            },
+            .spring(k, damping) => {
+                if not k.is_finite() or not damping.is_finite() or k <= 0.0f32 or damping <= 0.0f32 {
+                    self.finish();
+                    return false;
+                }
+                dt = dt.min(0.0333f32);
+                accel = 0.0f32 - k * disp - damping * self.velocity.*;
+            },
+        }
         let new_v = self.velocity.* + accel * dt;
         let new_p = self.position.* + new_v * dt;
-        if f32_abs(new_p - self.target.*) < 0.05f32 and f32_abs(new_v) < 0.05f32 {
-            self.position.* = self.target.*;
-            self.velocity.* = 0.0f32;
-            self.settled.* = true;
+        let tolerance = if self.generation.* == 0u64 { 0.05f32 } else { 0.0001f32 }
+        if not new_p.is_finite() or not new_v.is_finite()
+            or (f32_abs(new_p - self.target.*) < tolerance and f32_abs(new_v) < tolerance) {
+            self.finish();
             false
         } else {
             self.position.* = new_p;
@@ -258,6 +319,8 @@ where
     commands: Vec<DrawCmd, .A = A, .allocator = allocator>,
     text_runs: Vec<PositionedRun>,
     springs: Vec<SpringTrack>,
+    free_motion: ?u32,
+    serial: u64,
     quad_count: usize,
     shadow_count: usize,
     text_count: usize,
@@ -274,6 +337,7 @@ where
             commands: Vec<DrawCmd, .A = A, .allocator = alloc>.new(),
             text_runs: Vec<PositionedRun>.new(),
             springs: Vec<SpringTrack>.new(),
+            free_motion: null, serial: 0u64,
             quad_count: 0usize,
             shadow_count: 0usize,
             text_count: 0usize,
@@ -359,6 +423,58 @@ where
         id
     }
 
+    -- A single layer owns five contiguous channels. Reuse only whole groups.
+    pub fn mount_motion(*self, config: Motion) -> u32
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.springs.buffer()) and kill(.heap) and system(),
+    {
+        var base = self.springs.len().as(u32);
+        if self.free_motion.* is free? do {
+            base = free;
+            self.free_motion.* = self.springs[free.as(usize)].next_free.*;
+        }
+        self.serial.* += 1u64;
+        let pose = config.initial.unwrap_or(config.animate);
+        let values = [pose.x, pose.y, pose.scale, pose.rotation, pose.opacity];
+        let props = [SpringProperty.offset_x, SpringProperty.offset_y, SpringProperty.scale,
+            SpringProperty.rotation, SpringProperty.opacity];
+        for j in 0usize..5usize {
+            let i = base.as(usize) + j;
+            var track = SpringTrack.new(values[j].*, values[j].*, 0.0f32, 0.0f32).for_property(props[j].*);
+            track.generation = self.serial.*;
+            track.grouped = j == 0usize;
+            if i == self.springs.len() { self.springs.push(track); } else { self.springs[i].* = track; }
+        }
+        self.update_motion(base, config.animate, config.transition, config.delay);
+        base
+    }
+
+    pub fn release_motion(*self, base: u32) {
+        let i = base.as(usize);
+        return while i >= self.springs.len() or not self.springs[i].grouped.*;
+        for j in i..i + 5usize {
+            self.springs[j].* = SpringTrack.new(0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        }
+        self.springs[i].next_free.* = self.free_motion.*;
+        self.free_motion.* = base;
+    }
+
+    pub fn update_motion(*self, base: u32, pose: Pose, transition: Transition, delay: f32) {
+        let i = base.as(usize);
+        return while i >= self.springs.len() or not self.springs[i].grouped.*;
+        let values = [pose.x, pose.y, pose.scale, pose.rotation, pose.opacity];
+        for j in 0usize..5usize {
+            let track = self.springs[i + j];
+            track.restart(values[j].*, transition);
+            if delay.is_finite() and delay > 0.0f32 { track.elapsed.* = 0.0f32 - delay; }
+        }
+    }
+
+    pub fn generation(*self, slot: u32) -> u64 {
+        let i = slot.as(usize);
+        if i < self.springs.len() { self.springs[i].generation.* } else { 0u64 }
+    }
+
     pub fn spring_count(*self) -> usize = self.springs.len();
     pub fn spring_at(*self, i: usize) -> SpringTrack = self.springs[i].*;
 
@@ -406,7 +522,14 @@ where
             let i = id.as(usize);
             if i < self.springs.len() {
                 let track = self.springs[i];
-                return PresentationState.sample(track.channel(), track.value(), track.speed(), frame);
+                var state = PresentationState.sample(track.channel(), track.value(), track.speed(), frame);
+                if track.grouped.* {
+                    state.offset_y = self.springs[i + 1usize].value();
+                    state.scale = self.springs[i + 2usize].value().max(0.0f32);
+                    state.rotation = self.springs[i + 3usize].value();
+                    state.opacity = f32_clamp(self.springs[i + 4usize].value(), 0.0f32, 1.0f32);
+                }
+                return state;
             }
         }
         PresentationState.identity()

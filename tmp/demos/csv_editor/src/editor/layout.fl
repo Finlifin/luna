@@ -3,6 +3,8 @@ use editor.Editor;
 use silver_gui.style.linear_rgb;
 use silver_gui.{
     Animator,
+    Motion,
+    Pose,
     Component,
     Dimension,
     GuiErr,
@@ -67,7 +69,7 @@ fn line(value: str, id: u32, width: f32, height: f32, size: u16, color: u32) -> 
     }#;
 
 impl Editor {
-    fn tool(*self, title: str, id: u32, width: f32) -> #[theme_ctx] UiNode {
+    fn tool(*self, title: str, id: u32, width: f32, order: usize) -> #[theme_ctx] UiNode {
         let light = id == BACK or id == NEXT or id == EDIT;
         let style = if id == SAVE {
             chip(MINT, NIGHT)
@@ -87,7 +89,11 @@ impl Editor {
             height: 34px,
             single_line: true,
             text_align: 0.5f32,
-        }#
+        }#.motion(Motion.new(
+            .initial = Pose.new(.y = 6.0f32, .opacity = 0.0f32),
+            .hover = Pose.new(.y = -1.5f32, .scale = 1.025f32),
+            .press = Pose.new(.scale = 0.95f32),
+        ).stagger(order, 0.028f32))
     }
 
     fn toolbar(*self) -> #[theme_ctx] UiNode {
@@ -103,11 +109,11 @@ impl Editor {
             label { name.as_str(), width: 224px, height: 34px, color: linear_rgb(DIM), font_px: 14u16, single_line: true }#,
             line("Original", DIRTY, 92.0f32, 34.0f32, 12u16, MINT)#,
             hbox { width: 0px, flex_grow: 1.0f32 },
-            self.tool("↶  Undo", UNDO, 86.0f32)#,
-            self.tool("↷  Redo", REDO, 86.0f32)#,
-            self.tool("Go to row", JUMP, 98.0f32)#,
-            self.tool("Inspector", PANEL, 106.0f32)#,
-            self.tool("Save copy  ↗", SAVE, 132.0f32)#,
+            self.tool("↶  Undo", UNDO, 86.0f32, 0usize)#,
+            self.tool("↷  Redo", REDO, 86.0f32, 1usize)#,
+            self.tool("Go to row", JUMP, 98.0f32, 2usize)#,
+            self.tool("Inspector", PANEL, 106.0f32, 3usize)#,
+            self.tool("Save copy  ↗", SAVE, 132.0f32, 4usize)#,
         }
     }
 
@@ -146,7 +152,7 @@ impl Editor {
                 single_line: true,
                 text_align: 0.02f32,
             }#,
-            self.tool("Edit   F2", EDIT, 92.0f32)#,
+            self.tool("Edit   F2", EDIT, 92.0f32, 0usize)#,
         }
     }
 
@@ -295,8 +301,8 @@ impl Editor {
                 single_line: true,
                 text_align: 1.0f32,
             }#,
-            self.tool("↑", BACK, 54.0f32)#,
-            self.tool("↓", NEXT, 54.0f32)#,
+            self.tool("↑", BACK, 54.0f32, 1usize)#,
+            self.tool("↓", NEXT, 54.0f32, 2usize)#,
         }
     }
 }

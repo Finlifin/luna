@@ -46,10 +46,10 @@ impl RasterPort {
         if seq % 2u64 == 0u64 { self.even } else { self.odd }
     }
 
-    fn presentation(*self, slot: u32) -> ?PresentationState {
+    fn presentation(*self, slot: u32, generation: u64) -> ?PresentationState {
         let seq = self.taken.load(AtomicOrdering.acquire);
         return null while seq == 0u64;
-        self.slot(seq).presentation(slot)
+        self.slot(seq).presentation(slot, .generation = generation)
     }
 
     fn spare_available(*self) -> bool {

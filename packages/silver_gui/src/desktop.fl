@@ -267,6 +267,7 @@ where
         let motion = queue.mount(StackInstance.spawn(WidgetId.from_index(65usize), || model_motion(view, state)#), root);
         var routes = Routes { root: root, children: queue.keyed_list(root), bits: Vec<u64>.new(), targets: HashMap<u32, u64>.new() }
         var capture: ?u32 = null;
+        var hover: ?u32 = null;
         var present = true;
         var clock = FramePacer.new((1000000u64 / app.frame_budget.*.max(1u64)).as(u32));
         var samples = InputResampler.new();
@@ -347,6 +348,7 @@ where
                     },
                     .focus_lost => {
                         samples.clear();
+                        hover = null;
                         capture = null;
                         queue.post(root, WidgetEvent.press_tag(null));
                         queue.post(root, WidgetEvent.hover_tag(null));
@@ -371,6 +373,7 @@ where
                         samples.push_sample(PointerSample { pos: raw, timestamp_ns: win.motion_ns(), pressure: 1.0f32 });
                         let (pos, velocity)? = samples.predict(clock.target(win.now_ns()), clock.interval_ns()) else { continue; }
                         let tag = app.surface_hit(pos);
+                        hover = tag;
                         if capture is down? do {
                             queue.post(routes.target(queue.ref, down), WidgetEvent.pointer_sample(pos, velocity));
                         }
@@ -379,12 +382,14 @@ where
                     .mouse_down(x, y, b) => {
                         if b.* == 1u8 {
                             capture = app.surface_hit(Vec2.new(x.*.as(f32), y.*.as(f32)));
+                            hover = capture;
                             queue.post(routes.target(queue.ref, capture), WidgetEvent.press_tag(capture));
                         }
                     },
                     .mouse_up(x, y, b) => {
                         if b.* == 1u8 {
                             let over = app.surface_hit(Vec2.new(x.*.as(f32), y.*.as(f32)));
+                            hover = over;
                             if capture is tag? do {
                                 if over.contains(tag) {
                                     queue.post(routes.target(queue.ref, tag), WidgetEvent.action(tag));
@@ -404,6 +409,7 @@ where
                     _ => {},
                 }
             }
+            app.set_motion_input(hover, capture);
             queue.import_completions(driver);
             if queue.ready() {
                 queue.mirror_input(driver);

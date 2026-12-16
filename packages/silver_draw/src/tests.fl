@@ -1,3 +1,4 @@
+use motion.{Motion, Pose, Transition, Ease}
 use backend.{Compositor, FrameArena, BackendFeatures, BackendKind, DualRenderBackend, WaylandAccelFlags}
 use primitives.{PresentationState, SpringProperty, LayerFlags, PrimitiveStream, QuadPrimitive, ShadowPrimitive, SpringTrack}
 use sdf_pipeline.{
@@ -284,4 +285,61 @@ test centered_glyphs_follow_fractional_cell_width {
         check_near(frame.batch.instance_at(0usize).bounds_x(), first + delta, 0.0001f32);
         check_near(frame.batch.instance_at(1usize).bounds_x(), second + delta, 0.0001f32);
     }
+}
+
+test motion_stagger_interrupt_and_reuse {
+    var stream = PrimitiveStream.new();
+    var atlas = GlyphAtlas.new(64u32, 64u32, 16u32, 16u32)! { _ => builtin.control.runtime_abort(), }
+    var arena = FrameArena.new();
+    var worker = Compositor.new();
+    let config = Motion.new(
+        .initial = Pose.new(.y = 20.0f32, .scale = 0.5f32, .opacity = 0.0f32),
+        .animate = Pose.new(.rotation = 0.4f32),
+        .hover = Pose.new(.x = 100.0f32),
+        .press = Pose.new(.scale = 0.8f32),
+        .transition = Transition.tween(0.2f32, Ease.linear),
+    ).stagger(2usize, 0.025f32);
+    check(config.target(true, true).scale == 0.8f32);
+    let slot = stream.mount_motion(config);
+    stream.begin_layer(slot, Rect.new(0.0f32, 0.0f32, 80.0f32, 40.0f32));
+    stream.end_layer();
+    arena.capture(stream.ref, atlas.ref, 180u32, 120u32, 1.0f32);
+    worker.sample(arena.ref, 0.04f32);
+    worker.presented(arena.ref, 1u64);
+    let start? = arena.presentation(slot) else { builtin.control.runtime_abort(); }
+    check(worker.running() and start.opacity == 0.0f32 and start.offset_y == 20.0f32);
+    arena.capture(stream.ref, atlas.ref, 180u32, 120u32, 1.0f32);
+    worker.sample(arena.ref, 0.11f32);
+    worker.presented(arena.ref, 2u64);
+    let mid? = arena.presentation(slot) else { builtin.control.runtime_abort(); }
+    check_near(mid.offset_y, 10.0f32, 0.001f32);
+    check_near(mid.scale, 0.75f32, 0.001f32);
+    check_near(mid.rotation, 0.2f32, 0.001f32);
+    check_near(mid.opacity, 0.5f32, 0.001f32);
+    check_near(worker.layers[0usize].a.*, mid.scale * mid.rotation.cos(), 0.001f32);
+    worker.sample(arena.ref, 0.15f32);
+    check(not worker.running());
+    let spring = Transition.spring(320.0f32, 28.0f32);
+    stream.update_motion(slot, config.target(true, false), spring, 0.0f32);
+    arena.capture(stream.ref, atlas.ref, 180u32, 120u32, 1.0f32);
+    worker.sample(arena.ref, 0.04f32);
+    worker.presented(arena.ref, 3u64);
+    let before? = arena.presentation(slot) else { builtin.control.runtime_abort(); }
+    check(before.offset_x > 0.0f32 and before.velocity > 0.0f32);
+    stream.update_motion(slot, config.animate, spring, 0.0f32);
+    arena.capture(stream.ref, atlas.ref, 180u32, 120u32, 1.0f32);
+    worker.sample(arena.ref, 0.0f32);
+    worker.presented(arena.ref, 4u64);
+    let after? = arena.presentation(slot) else { builtin.control.runtime_abort(); }
+    check(after.offset_x == before.offset_x and after.velocity == before.velocity);
+    stream.release_motion(slot);
+    let next = stream.mount_motion(Motion.new(.animate = Pose.new(.x = -12.0f32)));
+    check(next == slot and stream.spring_count() == 5usize);
+    arena.capture(stream.ref, atlas.ref, 180u32, 120u32, 1.0f32);
+    worker.presented(arena.ref, 4u64);
+    check(arena.presentation(next) matches null);
+    worker.sample(arena.ref, 0.0f32);
+    worker.presented(arena.ref, 5u64);
+    let fresh? = arena.presentation(next) else { builtin.control.runtime_abort(); }
+    check(fresh.offset_x == -12.0f32 and fresh.velocity == 0.0f32 and not worker.running());
 }

@@ -40,3 +40,6 @@ pub use sdf_pipeline.{
     SdfInstanceBatch,
     SdfPassPlan,
 }
+
+pub mod motion;
+pub use motion.{Ease, Motion, Pose, Transition}

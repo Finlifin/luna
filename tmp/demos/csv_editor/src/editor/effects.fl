@@ -30,7 +30,7 @@ impl Animator for Editor {
             return Visual { x: 0.0f32, y: 0.0f32, inset: pressed.select(2.0f32, 0.0f32), tint: linear_rgb(base).lerp_oklab(linear_rgb(MINT), amount) }
         }
         var fx = Visual.offset(0.0f32, 0.0f32);
-        fx.inset = pressed.select(2.0f32, 0.0f32);
+        if slot == FIELD { fx.inset = pressed.select(2.0f32, 0.0f32); }
         if slot == SAVE {
             fx.y = -3.0f32 * status;
             fx.tint = linear_rgb(MINT).lerp_oklab(linear_rgb(WHITE), status * 0.5f32 + over.select(0.15f32, 0.0f32));

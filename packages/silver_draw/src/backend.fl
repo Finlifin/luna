@@ -257,11 +257,29 @@ impl FrameArena {
         }
     }
 
-    pub fn presentation(*self, slot: u32) -> ?PresentationState {
+    pub fn presentation(*self, slot: u32, .generation: ?u64 = null) -> ?PresentationState {
         let i = slot.as(usize);
         return null while i >= self.tracks.len();
-        let state = self.samples[i].read(self.tracks[i].channel());
-        if state.frame_number == 0u64 { null } else { state }
+        if generation is expected? do {
+            return null while self.tracks[i].generation.* != expected;
+        }
+        var state = self.samples[i].read(self.tracks[i].channel());
+        return null while state.frame_number == 0u64;
+        if self.tracks[i].grouped.* {
+            -- The writer publishes channels in order. Retry across a frame boundary.
+            while true {
+                state = self.samples[i].read(self.tracks[i].channel());
+                state.offset_y = self.samples[i + 1usize].read(primitives.SpringProperty.offset_y).offset_y;
+                state.scale = self.samples[i + 2usize].read(primitives.SpringProperty.scale).scale;
+                state.rotation = self.samples[i + 3usize].read(primitives.SpringProperty.rotation).rotation;
+                let last = self.samples[i + 4usize].read(primitives.SpringProperty.opacity);
+                if last.frame_number == state.frame_number and self.samples[i].read(self.tracks[i].channel()).frame_number == state.frame_number {
+                    state.opacity = last.opacity;
+                    break;
+                }
+            }
+        }
+        state
     }
 }
 
@@ -292,7 +310,7 @@ impl Compositor {
             if i == self.tracks.len() {
                 self.tracks.push(arena.tracks[i].*);
             } else {
-                self.tracks[i].set_target(arena.tracks[i].destination());
+                self.tracks[i].sync(arena.tracks[i].*);
             }
             var left = silver_layout.f32_min(dt, 0.25f32);
             while left > 0.0f32 and not self.tracks[i].is_settled() {
@@ -315,6 +333,16 @@ impl Compositor {
                 if slot.as(usize) < arena.tracks.len() {
                     let t = self.tracks[slot.as(usize)];
                     state = PresentationState.sample(t.channel(), t.value(), t.speed(), 0u64);
+                    if t.grouped.* {
+                        let base = slot.as(usize);
+                        state.offset_y = self.tracks[base + 1usize].value();
+                        state.scale = self.tracks[base + 2usize].value().max(0.0f32);
+                        state.rotation = self.tracks[base + 3usize].value();
+                        state.opacity = self.tracks[base + 4usize].value().max(0.0f32).min(1.0f32);
+                        for j in 1usize..5usize {
+                            if not self.tracks[base + j].is_settled() { self.active.* = true; }
+                        }
+                    }
                     if not t.is_settled() { self.active.* = true; }
                 }
             }
@@ -338,6 +366,7 @@ impl Compositor {
 
     pub fn presented(*self, arena: *FrameArena, frame: u64) {
         for i in 0usize..arena.tracks.len().min(self.tracks.len()) {
+            continue while self.tracks[i].generation.* != arena.tracks[i].generation.*;
             arena.samples[i].write(frame, self.tracks[i]);
         }
     }

@@ -1,3 +1,4 @@
+use silver_draw.{Motion, Pose, Transition, Ease}
 use app.{SilverApp, GuiErr}
 use async_rt.{LocalRuntime, sleep_ns, yield_now}
 use control_chain.{
@@ -1353,6 +1354,27 @@ test desktop_autonomous_compositor {
     check(app.hit_test_tag(Vec2.new(bounds.x + 2.0f32, bounds.y + 8.0f32)) matches null);
     let hit? = app.hit_test_tag(Vec2.new(bounds.x + 26.0f32, bounds.y + 8.0f32)) else { builtin.control.runtime_abort(); }
     check(hit == 23u32);
+    let button_rect? = app.rect_of_tag(24u32) else { builtin.control.runtime_abort(); }
+    let center = Vec2.new(button_rect.x + 30.0f32, button_rect.y + 22.0f32);
+    check(app.hit_test_tag(center).contains(24u32));
+    app.set_motion_input(24u32, null);
+    app.queue_animation(motion.ref)! { _ => builtin.control.runtime_abort(), }
+    let _ = app.finish_raster()! { _ => builtin.control.runtime_abort(), }
+    std.thread.sleep(std.time.Duration.from_millis(250u64));
+    check(not app.hit_test_tag(center).contains(24u32));
+    check(app.hit_test_tag(Vec2.new(center.x + 80.0f32, center.y)).contains(24u32));
+    app.set_reduced_motion(true);
+    app.set_motion_input(24u32, 24u32);
+    app.queue_animation(motion.ref)! { _ => builtin.control.runtime_abort(), }
+    let _ = app.finish_raster()! { _ => builtin.control.runtime_abort(), }
+    check(app.hit_test_tag(center).contains(24u32));
+    check(not app.hit_test_tag(Vec2.new(center.x + 22.0f32, center.y)).contains(24u32));
+    app.animate_to(24u32, Pose.new(.x = 100.0f32))! { _ => builtin.control.runtime_abort(), }
+    app.set_motion_input(null, null);
+    app.queue_animation(motion.ref)! { _ => builtin.control.runtime_abort(), }
+    let _ = app.finish_raster()! { _ => builtin.control.runtime_abort(), }
+    check(app.hit_test_tag(Vec2.new(center.x + 100.0f32, center.y)).contains(24u32));
+    check(app.layout_passes() == layouts);
     port.stop();
     device.interrupt();
     let status = worker.join()! { _ => builtin.control.runtime_abort(), }
@@ -1360,7 +1382,15 @@ test desktop_autonomous_compositor {
 }
 
 fn moving_button(spring: u32) -> #[theme_ctx] UiNode {
-    hbox { button { "Move", spring_slot: spring, tag: 23u32, width: 85px, height: 44px }# }
+    hbox {
+        button { "Move", spring_slot: spring, tag: 23u32, width: 85px, height: 44px }#,
+        button { "Pose", binding: 24u32, tag: 24u32, width: 60px, height: 44px }#.motion(Motion.new(
+            .initial = Pose.new(.opacity = 0.0f32),
+            .hover = Pose.new(.x = 80.0f32),
+            .press = Pose.new(.scale = 0.5f32),
+            .transition = Transition.tween(0.1f32, Ease.ease_out),
+        )),
+    }
 }
 
 fn phase_probe(log: *u64) -> #widget_wait CoroutineStep {

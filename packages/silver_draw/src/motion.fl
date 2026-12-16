@@ -1,0 +1,76 @@
+-- Offsets in logical pixels, center-relative rotation in radians.
+pub struct Pose {
+    pub x: f32,
+    pub y: f32,
+    pub scale: f32,
+    pub rotation: f32,
+    pub opacity: f32,
+}
+
+derive Clone, Copy, Debug, Eq for Pose;
+
+impl Pose {
+    pub pure fn new(.x: f32 = 0.0f32, .y: f32 = 0.0f32, .scale: f32 = 1.0f32,
+        .rotation: f32 = 0.0f32, .opacity: f32 = 1.0f32) -> Self {
+        Pose { x: x, y: y, scale: scale, rotation: rotation, opacity: opacity }
+    }
+}
+
+pub enum Ease { linear, ease_in, ease_out, ease_in_out }
+derive Clone, Copy, Debug, Eq for Ease;
+
+impl Ease {
+    pub pure fn sample(self, t: f32) -> f32 {
+        let u = 1.0f32 - t;
+        self match {
+            .linear => t,
+            .ease_in => t * t * t,
+            .ease_out => 1.0f32 - u * u * u,
+            .ease_in_out => if t < 0.5f32 { 4.0f32 * t * t * t } else { 1.0f32 - 4.0f32 * u * u * u },
+        }
+    }
+}
+
+pub enum Transition {
+    spring(f32, f32),
+    tween(f32, Ease),
+    instant,
+}
+derive Clone, Copy, Debug, Eq for Transition;
+
+-- Each gesture supplies a complete pose. Delay applies only to initial mount.
+pub struct Motion {
+    pub initial: ?Pose,
+    pub animate: Pose,
+    pub hover: ?Pose,
+    pub press: ?Pose,
+    pub transition: Transition,
+    pub delay: f32,
+}
+
+derive Clone, Copy, Debug, Eq for Motion;
+
+impl Motion {
+    pub pure fn new(.initial: ?Pose = null, .animate: Pose = Pose.new(),
+        .hover: ?Pose = null, .press: ?Pose = null,
+        .transition: Transition = Transition.spring(320.0f32, 28.0f32), .delay: f32 = 0.0f32) -> Self {
+        Motion { initial: initial, animate: animate, hover: hover, press: press,
+            transition: transition, delay: delay }
+    }
+
+    pub pure fn stagger(self, index: usize, interval: f32) -> Self {
+        var config = self;
+        config.delay += index.as(f32) * interval;
+        config
+    }
+
+    pub pure fn target(self, hovered: bool, held: bool) -> Pose {
+        if held {
+            if self.press is p? do { return p; }
+        }
+        if hovered {
+            if self.hover is p? do { return p; }
+        }
+        self.animate
+    }
+}

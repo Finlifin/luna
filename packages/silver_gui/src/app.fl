@@ -251,6 +251,8 @@ pure fn props_visual_eq(a: UiProps, b: UiProps) -> bool {
 
 -- ── Retained Node Metadata & SilverApp ───────────────────────────────────────
 struct MountedNodeMeta {
+    group: ?u32,
+    animation: ?silver_draw.Motion,
     layout_id: NodeId,
     kind: UiNodeKind,
     props: UiProps,
@@ -329,6 +331,9 @@ pub struct SilverApp {
     last_direction: Direction,
     theme_dirty: bool,
     springs_dirty: bool,
+    motion_hover: ?u32,
+    motion_held: ?u32,
+    reduced_motion: bool,
     last_submission: ?FrameSubmission,
     full_rebuilds: u64,
     incremental_patches: u64,
@@ -397,6 +402,7 @@ impl SilverApp {
             last_direction: Direction.ltr,
             theme_dirty: true,
             springs_dirty: false,
+            motion_hover: null, motion_held: null, reduced_motion: false,
             last_submission: null,
             full_rebuilds: 0u64,
             incremental_patches: 0u64,
@@ -521,7 +527,7 @@ impl SilverApp {
 
     pub fn presentation(*self, slot: u32) -> PresentationState {
         if self.raster.gpu.* {
-            if self.raster.presentation(slot) is state? do { return state; }
+            if self.raster.presentation(slot, self.stream.generation(slot)) is state? do { return state; }
         }
         self.stream.presentation_for_slot(slot, 0u64)
     }
@@ -711,6 +717,7 @@ impl SilverApp {
         self.scene.set_direction(self.direction.*);
         self.scene.set_scale_factor(metrics.scale_factor);
         self.widths.clear();
+        for i in 0usize..self.mounted.len() { self.release_motion(i); }
         self.mounted.clear();
         self.free_nodes.clear();
         self.bindings.clear();
@@ -816,6 +823,17 @@ impl SilverApp {
     fn bound_node(*self, binding: u32) -> !GuiErr NodeId {
         let id? = self.bindings.get(binding) else { return error GuiErr.MissingBinding(binding); }
         id
+    }
+
+    -- Change the resting pose. An active gesture still owns its override.
+    pub fn animate_to(*self, binding: u32, pose: silver_draw.Pose) -> !GuiErr void {
+        let id = self.bound_node(binding)!;
+        let current? = self.mounted[id.index()].animation.* else { return error GuiErr.InvalidBinding(binding); }
+        return while current.animate == pose;
+        var config = current;
+        config.animate = pose;
+        self.mounted[id.index()].animation.* = config;
+        self.springs_dirty.* = true;
     }
 
     -- Animate a fixed width through the layout solver. Siblings and hit testing
@@ -1055,7 +1073,38 @@ impl SilverApp {
         FramePlan.draw(root, region)
     }
 
+    pub fn set_reduced_motion(*self, reduced: bool) {
+        return while self.reduced_motion.* == reduced;
+        self.reduced_motion.* = reduced;
+        self.springs_dirty.* = true;
+    }
+
+    fn set_motion_input(*self, hover: ?u32, held: ?u32) {
+        return while opt_u32_eq(self.motion_hover.*, hover) and opt_u32_eq(self.motion_held.*, held);
+        let old_hover = self.motion_hover.*;
+        let old_held = self.motion_held.*;
+        self.motion_hover.* = hover;
+        self.motion_held.* = held;
+        return while self.stream.spring_count() == 0usize;
+        for i in 0usize..self.mounted.len() {
+            continue while self.mounted[i].group.* matches null;
+            let tag? = self.mounted[i].props.tag.* else { continue; }
+            if old_hover.contains(tag) or old_held.contains(tag) or hover.contains(tag) or held.contains(tag) {
+                self.springs_dirty.* = true;
+                return;
+            }
+        }
+    }
+
+    fn release_motion(*self, i: usize) {
+        if self.mounted[i].group.* is base? do {
+            self.stream.release_motion(base);
+            self.mounted[i].group.* = null;
+        }
+    }
+
     fn unmount(*self, id: NodeId) {
+        self.release_motion(id.index());
         while self.scene.first_child(id) is child? do {
             self.unmount(child);
         }
@@ -1065,6 +1114,7 @@ impl SilverApp {
         self.subscriptions_changed.* = true;
         self.motion_dirty.* = true;
         self.forget_binding(id);
+        self.mounted[id.index()].animation.* = null;
         self.mounted[id.index()].text.* = String.new();
         self.mounted[id.index()].props.* = UiProps.default();
         self.free_nodes.push(id);
@@ -1077,6 +1127,16 @@ impl SilverApp {
         var needs_layout = kind_changed;
         var needs_paint = kind_changed;
         let old_props = self.mounted[idx].props.*;
+        let animation: ?silver_draw.Motion = node.animation match {
+            config? => config.into_inner(),
+            null => null,
+        }
+        if self.mounted[idx].animation.* != animation { needs_paint = true; }
+        self.mounted[idx].animation.* = animation;
+        if kind_changed or (animation matches null) or not opt_u32_eq(old_props.binding, node.props.binding)
+            or not opt_u32_eq(old_props.tag, node.props.tag) {
+            self.release_motion(idx);
+        }
         if not opt_u32_eq(old_props.motion_slot, node.props.motion_slot) { self.motion_dirty.* = true; }
         if old_props.watch.unwrap_or(255u8) != node.props.watch.unwrap_or(255u8) or not opt_u32_eq(old_props.tag, node.props.tag) {
             self.subscriptions_changed.* = true;
@@ -1220,9 +1280,13 @@ impl SilverApp {
         if node.props.binding is name? do {
             let _ = self.bindings.insert(name, nid);
         }
-        let meta_node = MountedNodeMeta { layout_id: nid, kind: node.kind, props: node.props, text: node.text }
+        let animation: ?silver_draw.Motion = node.animation match {
+            config? => config.into_inner(),
+            null => null,
+        }
+        let meta_node = MountedNodeMeta { animation: animation, group: null, layout_id: nid, kind: node.kind, props: node.props, text: node.text }
         if nid.index() == self.mounted.len() {
-            self.mounted.push(MountedNodeMeta { layout_id: nid, kind: node.kind, props: UiProps.default(), text: String.new() });
+            self.mounted.push(MountedNodeMeta { animation: null, group: null, layout_id: nid, kind: node.kind, props: UiProps.default(), text: String.new() });
         }
         self.mounted[nid.index()].* = meta_node;
 
@@ -1282,6 +1346,23 @@ impl SilverApp {
         }
         let local: ?u32 = if self.raster.gpu.* { null } else { props.spring_slot }
         if self.raster.gpu.* {
+            if self.mounted[idx].animation.* is config? do {
+                let base = self.mounted[idx].group.* match {
+                    existing? => existing,
+                    null => {
+                        let fresh = self.stream.mount_motion(config);
+                        self.mounted[idx].group.* = fresh;
+                        fresh
+                    },
+                }
+                var target = config.animate;
+                if props.tag is tag? do {
+                    target = config.target(self.motion_hover.*.contains(tag), self.motion_held.*.contains(tag));
+                }
+                let transition = if self.reduced_motion.* { silver_draw.Transition.instant } else { config.transition }
+                self.stream.update_motion(base, target, transition, config.delay);
+                self.stream.begin_layer(base, rect);
+            }
             if props.spring_slot is slot? do { self.stream.begin_layer(slot, rect); }
         }
         let radii = CornerRadii.uniform(radius * scale);
@@ -1442,6 +1523,7 @@ impl SilverApp {
         }
         if self.raster.gpu.* {
             if not (props.spring_slot matches null) { self.stream.end_layer(); }
+            if not (self.mounted[idx].animation.* matches null) { self.stream.end_layer(); }
         }
     }
 
@@ -1463,11 +1545,18 @@ impl SilverApp {
     fn hit_presented(*self, id: NodeId, point: Vec2) -> ?NodeId {
         let flags? = self.scene.flags(id) else { return null; }
         return null while not flags.visible or flags.occluded;
-        let rect? = self.scene.computed_rect(id) else { return null; }
+        let bounds? = self.scene.computed_rect(id) else { return null; }
         let props = self.mounted[id.index()].props.*;
+        let inset = props.visual.inset;
+        let rect = Rect.new(bounds.x + inset + props.visual.x, bounds.y + inset + props.visual.y,
+            f32_max(0.0f32, bounds.width - inset * 2.0f32), f32_max(0.0f32, bounds.height - inset * 2.0f32));
         var local = point;
+        if self.mounted[id.index()].group.* is base? do {
+            let p? = self.presentation(base).unproject(rect, local) else { return null; }
+            local = p;
+        }
         if props.spring_slot is slot? do {
-            let p? = self.presentation(slot).unproject(rect, point) else { return null; }
+            let p? = self.presentation(slot).unproject(rect, local) else { return null; }
             local = p;
         }
         return null while props.clip_children and not rect.contains(local);
