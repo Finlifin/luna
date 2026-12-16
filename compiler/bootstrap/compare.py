@@ -120,7 +120,27 @@ RAW = "unsafe fn raw(x: i32) -> i32 = x + 2; "
 HAZARD = "trait Read { unsafe fn get(self) -> i32; } struct Count { x: i32 } "
 
 TAGGED_CELL = "trait Tag {} struct Leaf { n: i32 } struct Cell where T, requires T :- Tag { x: T } "
+TICKET = """struct Owner { n: i32 }
+struct Ticket where quote owner: lift *Owner { bias: i32 }
+impl Ticket<p> where quote p: lift *Owner {
+    fn get(self) -> i32 = p.n.* + self.bias;
+}
+"""
+
+
 CASES = {
+    "quote_record": (TICKET + "fn main() -> i32 { let a = Owner { n: 40 } let b = Ticket<a.ref> { bias: 2 } b.get() }", 42),
+    "quote_distinct": (TICKET + "fn main() -> i32 { let a = Owner { n: 30 } let b = Owner { n: 9 } let x = Ticket<a.ref> { bias: 1 } let y = Ticket<b.ref> { bias: 2 } x.get() + y.get() }", 42),
+    "quote_wrong_owner": (TICKET + "fn main() -> i32 { let a = Owner { n: 30 } let b = Owner { n: 9 } let x: Ticket<a.ref> = Ticket<b.ref> { bias: 1 } x.get() }", None),
+    "quote_wrong_carrier": (TICKET + "fn main() -> i32 { let a = 42; let x = Ticket<a.ref> { bias: 1 } x.get() }", None),
+    "quote_forward": ("fn get() -> i32 where quote p: lift *i32 = p.*; fn read() -> i32 where quote q: lift *i32 = get<q>(); fn main() -> i32 { let a = 42; read<a.ref>() }", 42),
+    "quote_snapshot": ("fn get() -> i32 where quote p: lift *i32 = p.*; fn main() -> i32 { let x = 42; let y = x.ref; get<y>() }", 42),
+    "quote_unstable": ("fn get() -> i32 where quote p: lift *i32 = p.*; fn main() -> i32 { let x = 42; var y = x.ref; get<y>() }", None),
+    "quote_address": ('fn get() -> i32 where quote p: lift *i32 = p.*; fn main() -> i32 { let x = 42; get<x.ref>() }', 42),
+    "quote_dependent": ('struct Owner { n: i32 } fn get() -> i32 where A, quote p: lift *A = 42; fn main() -> i32 { let x = Owner { n: 2 }; get<Owner, x.ref>() }', 42),
+    "quote_shared": ('fn get() -> i32 where quote p: lift *i32, quote q: lift *i32 = p.* + q.*; fn main() -> i32 { let x = 21; get<x.ref, x.ref>() }', 42),
+    "quote_separate": ('fn get() -> i32 where quote p: lift *i32, quote q: lift *i32 = p.* + q.*; fn main() -> i32 { let x = 21; let y = 21; get<x.ref, y.ref>() }', 42),
+
     "formation_forward": (TAGGED_CELL + "fn read(c: Cell<U>) -> U where U :- Tag = c.x; fn main() -> i32 = read(Cell<Leaf> { x: Leaf { n: 42 } }).n; impl Tag for Leaf {}", 42),
     "formation_default": (TAGGED_CELL.replace("where T,", "where .T: Type = Leaf,") + "impl Tag for Leaf {} fn main() -> i32 { let c = Cell { x: Leaf { n: 42 } } c.x.n }", 42),
     "formation_invalid": (TAGGED_CELL + "fn main() -> i32 { let c = Cell<i32> { x: 42 } c.x }", None),

@@ -1,7 +1,7 @@
 use body.{Body, IntegerKind, Op, Predicate, ValueType}
 use derivation.{Derivations, FunctionSource, Instance, register}
 use lexer.{Input, expect, fail, identifier, next, number, skip, string_literal, take}
-use namespace.{Access, Argument, Interface, Namespace, Origin, Target, TypeUse}
+use namespace.{Access, Argument, Identity, Interface, Namespace, Origin, Prefix, Target, TypeUse}
 use sources.Project;
 use sources.{Source, qualify}
 use staging;
@@ -808,6 +808,13 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 let param = parameters[original.first + j].*;
                 parameters.push(param);
             }
+            for j in 0usize..env.len() {
+                let .runtime(_, ty) = env[j].* else { continue; }
+                let (pos, _) = scope.value_slot(original.clause.unwrap(), j).unwrap();
+                params.push(ty);
+                parameters.push(Parameter { early: false, name: pos, fallback: null });
+                concrete.count += 1usize;
+            }
             let result? = scope.substitute(files, original.result, bindings.as_slice()) else { s.reject(original.start, "unresolved result"); }
             concrete.result = result;
             decls.push(concrete);
@@ -854,6 +861,7 @@ struct Loan {
 derive Clone, Copy for Loan;
 
 struct Resolver {
+    function_index: usize,
     unsafe_context: bool,
     contracts: Slice<Vec<Signature>>,
     patterns: Slice<TypeUse>,
@@ -945,6 +953,99 @@ impl Resolver {
         self.loans.push(Loan { value: value, pos: self.p.*, owner: owner, end: self.body.ops.len() });
     }
 
+    fn local_type(*self, s: Input) -> TypeUse {
+        let ty = TypeUse.parse(s, self.p);
+        for i in 0usize..ty.nodes.len() {
+            let node = ty.nodes[i];
+            continue while node.prefix.* != Prefix.plain or node.arity.* != 0usize;
+            let name = node.path.as_str();
+            let address = name.strip_suffix(".ref");
+            let key = address match {
+                text? => text,
+                null => name,
+            }
+            let index? = lookup(s, self.locals.as_slice(), key) else { continue; }
+            let local = self.locals[index];
+            let a = local.binding.* match {
+                .slot(id, _) => {
+                    if address.is_none() {
+                        s.reject(node.pos.*, "expected stable pointer");
+                    }
+                    let ptr = self.scope.*.wrapper(Origin.pointer, self.body.slots[id].*);
+                    Argument.runtime(.place(self.function_index.*, id), .pointer(ptr))
+                },
+                .immutable(value) => {
+                    if address.is_some() {
+                        s.reject(node.pos.*, "expected addressable place");
+                    }
+                    let t = self.body.types[value].*;
+                    let .pointer(_) = t else { continue; }
+                    let identity = self.body.ops[value].* match {
+                        .address(slot, _, _) => Identity.place(self.function_index.*, slot),
+                        .clause(j, _) => {
+                            node.prefix.* = .captured(self.env[j].*);
+                            continue;
+                        },
+                        .param(j, _) => {
+                            let header? = self.clause.* else {
+                                node.prefix.* = .captured(.runtime(.value(self.function_index.*, value), t));
+                                continue;
+                            }
+                            for k in 0usize..self.env.*.len() {
+                                let .runtime(origin, _) = self.env[k].* else { continue; }
+                                let (pos, _) = self.scope.*.value_slot(header, k).unwrap();
+                                if pos == self.parameters[self.first.* + j].name.* {
+                                    node.prefix.* = .captured(.runtime(origin, t));
+                                }
+                            }
+                            continue while node.prefix.* != Prefix.plain;
+                            Identity.value(self.function_index.*, value)
+                        },
+                        _ => Identity.value(self.function_index.*, value),
+                    }
+                    Argument.runtime(identity, t)
+                },
+            }
+            node.prefix.* = .captured(a);
+        }
+        ty
+    }
+
+    fn deliver(*self, s: Input, identity: Identity, ty: ValueType) -> usize {
+        identity match {
+            .place(f, slot) => {
+                if f != self.function_index.* {
+                    s.reject(self.p.*, "foreign runtime place");
+                }
+                let .pointer(ptr) = ty else { std.process.abort(); }
+                let load = self.body.emit(.load(slot, self.p.*, false));
+                self.body.emit(.address(slot, ptr, load))
+            },
+            .value(f, value) => {
+                if f != self.function_index.* {
+                    s.reject(self.p.*, "foreign runtime value");
+                }
+                value
+            },
+            .hole(index) => {
+                let header = self.clause.*.unwrap();
+                var slot = 0usize;
+                while slot < self.env.*.len() and self.env[slot].* != Argument.runtime(identity, ty) {
+                    slot += 1usize;
+                }
+                if slot == self.env.*.len() {
+                    s.reject(self.p.*, "unknown runtime slot");
+                }
+                let (pos, _) = self.scope.*.value_slot(header, slot).unwrap();
+                for j in 0usize..self.body.ops.len() {
+                    let .param(k, _) = self.body.ops[j].* else { continue; }
+                    return j while self.parameters[self.first.* + k].name.* == pos;
+                }
+                s.reject(self.p.*, "missing runtime delivery")
+            },
+        }
+    }
+
     fn construct(*self, s: Input, decls: Slice<Declaration>, id: usize, depth: usize) -> usize {
         let decl = self.scope.*.declaration(id);
         if not decl.record.* {
@@ -986,7 +1087,19 @@ impl Resolver {
         for i in 0usize..values.len() {
             self.body.args.push(values[i].*);
         }
-        self.body.emit(.aggregate(id, first, values.len()))
+        let result = self.body.emit(.aggregate(id, first, values.len()));
+        self.attach(s, id, result)
+    }
+
+    fn attach(*self, s: Input, id: usize, value: usize) -> usize {
+        var result = value;
+        let inputs = self.scope.*.definitions[id].arguments;
+        for j in 0usize..inputs.len() {
+            let .runtime(origin, ty) = inputs[j].* else { continue; }
+            let pointer = self.deliver(s, origin, ty);
+            result = self.body.emit(.depend(result, pointer));
+        }
+        result
     }
 
     fn reference(*self, s: Input, value: usize) -> usize {
@@ -1178,6 +1291,11 @@ impl Resolver {
     }
 
     fn variant_value(*self, s: Input, decls: Slice<Declaration>, id: usize, tag: usize, depth: usize) -> usize {
+        let value = self.variant_payload(s, decls, id, tag, depth);
+        self.attach(s, id, value)
+    }
+
+    fn variant_payload(*self, s: Input, decls: Slice<Declaration>, id: usize, tag: usize, depth: usize) -> usize {
         let count = self.scope.*.declaration(id).arities[tag].*;
         let ty = self.scope.*.definitions[id].fields[tag].*;
         let single = self.scope.*.declaration(id).members.len() == 1usize;
@@ -1373,6 +1491,35 @@ impl Resolver {
         -- resolved again when a concrete use instantiates the body.
         self.scope.*.check_bounds(self.files.*, s, self.p.*, header, types.as_slice());
         return callee while self.symbolic.*;
+
+        -- Hole indices count runtime slots only. Repeated identities share
+        -- the same type term while each parameter keeps a delivery slot.
+        var next_slot = 0usize;
+        for i in 0usize..types.len() {
+            types[i].* match {
+                .type_value(t) => {
+                    if self.scope.*.carries_environment(t) {
+                        s.reject(self.p.*, "nested runtime delivery is unsupported");
+                    }
+                },
+                _ => {},
+            }
+            let .runtime(origin, ty) = types[i].* else { continue; }
+            if self.scope.*.carries_environment(ty) {
+                s.reject(self.p.*, "nested pointer carrier is unsupported");
+            }
+            var hole = next_slot;
+            for j in 0usize..i {
+                let .runtime(previous, _)? = bindings[j].* else { continue; }
+                if previous == origin {
+                    let .runtime(.hole(first), _) = types[j].* else { std.process.abort(); }
+                    hole = first;
+                    break;
+                }
+            }
+            types[i].* = .runtime(.hole(hole), ty);
+            next_slot += 1usize;
+        }
         for i in 0usize..self.requests.*.len() {
             let request = self.requests.*[i];
             continue while request.source.* != callee;
@@ -1635,6 +1782,7 @@ impl Resolver {
             }
             if self.parameters[signature.first + i].early.* {
                 let known = self.body.ops[value].* match {
+                    .clause(_, .pointer(_)) => false,
                     .clause(_, _) => true,
                     .param(index, _) => self.parameters[self.first.* + index].early.*,
                     .integer(_, _) => true,
@@ -1655,6 +1803,14 @@ impl Resolver {
         let target = self.request(s, callee, signature.clause.unwrap(), bindings.as_slice());
         let result? = self.scope.*.substitute(self.files.*, signature.result, bindings.as_slice()) else {
             s.reject(self.p.*, "unresolved call result");
+        }
+        if not self.symbolic.* {
+            for j in 0usize..bindings.len() {
+                let .runtime(identity, ty)? = bindings[j].* else { continue; }
+                let delivery = self.deliver(s, identity, ty);
+                self.retain(delivery, null);
+                args.push(delivery);
+            }
         }
         self.body.call(target, args.as_slice(), result)
     }
@@ -1854,7 +2010,7 @@ impl Resolver {
                             }
                             if take(s, self.p, "<") {
                                 self.p.* = start;
-                                let ty = TypeUse.parse(s, self.p);
+                                let ty = self.local_type(s);
                                 self.scope.*.function_path(self.files.*, self.owner.*, path.as_str(), start) match {
                                     callee? => {
                                         let header? = decls[callee].clause.* else { s.reject(start, "unexpected function clause arguments"); }
@@ -1924,7 +2080,7 @@ impl Resolver {
                 var view: ?usize = null;
                 if take(s, self.p, "as") {
                     expect(s, self.p, "(");
-                    let ty = TypeUse.parse(s, self.p);
+                    let ty = self.local_type(s);
                     expect(s, self.p, ")");
                     view = ty.as_interface(self.scope.*, self.files.*, self.owner.*);
                     if view.is_none() {
@@ -2198,7 +2354,7 @@ impl Resolver {
                 let some = take(s, self.p, "?");
                 var annotation: ?ValueType = null;
                 if take(s, self.p, ":") {
-                    let ty = TypeUse.parse(s, self.p);
+                    let ty = self.local_type(s);
                     annotation = ty.resolve_in(self.scope.*, self.files.*, self.owner.*, self.clause.*, self.env.*, self.subject.*);
                 }
                 expect(s, self.p, "=");
@@ -2284,6 +2440,7 @@ fn resolve(
             for j in 0usize..env.len() {
                 let (pos, ty)? = scope.value_slot(header, j) else { continue; }
                 let value = env[j].* match {
+                    .runtime(_, _) => continue,
                     .variable(_, _, _) => body.emit(.clause(j, ty)),
                     .integer(n, negative) => {
                         let kind? = ty.integer_kind() else { s.reject(pos, "expected integer clause"); }
@@ -2303,6 +2460,7 @@ fn resolve(
         locals.push(Local { start: parameters[d.first + j].name.*, binding: binding });
     }
     var resolver = Resolver {
+        function_index: i,
         unsafe_context: d.is_unsafe,
         contracts: contracts,
         patterns: patterns,
@@ -2369,6 +2527,14 @@ fn contains_pointer(scope: *Namespace, ty: ValueType) -> bool {
         .pointer(_) => true,
         .optional(id) => contains_pointer(scope, scope.definitions[id].args[0usize].*),
         .nominal(id) => {
+            let inputs = scope.definitions[id].arguments;
+            for j in 0usize..inputs.len() {
+                inputs[j].* match {
+                    .runtime(_, _) => return true,
+                    .variable(_, _, .pointer(_)) => return true,
+                    _ => {},
+                }
+            }
             let fields = scope.definitions[id].fields;
             for i in 0usize..fields.len() {
                 return true while contains_pointer(scope, fields[i].*);
@@ -2530,6 +2696,10 @@ fn roots(scope: *Namespace, body: *Body, decls: Slice<Declaration>, dependencies
             .field_address(base, _, _, _) => work.push(base),
             .field(base, _, _) => work.push(base),
             .deref(base, _) => work.push(base),
+            .depend(base, dep) => {
+                work.push(base);
+                work.push(dep);
+            },
             .retype(base, _) => work.push(base),
             .product(_, first, count) => {
                 for i in first..first + count {

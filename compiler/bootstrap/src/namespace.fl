@@ -69,7 +69,16 @@ struct TypeNode {
     prefix: Prefix,
 }
 
+pub enum Identity {
+    place(usize, usize),
+    value(usize, usize),
+    hole(usize),
+}
+
+derive Clone, Copy, Eq for Identity;
+
 pub enum Argument {
+    runtime(Identity, ValueType),
     variable(usize, usize, ValueType),
     type_value(ValueType),
     integer(u64, bool),
@@ -79,6 +88,7 @@ pub enum Argument {
 derive Clone, Copy, Eq for Argument;
 
 enum Domain {
+    runtime(ValueType),
     type_value,
     integer(IntegerKind),
     boolean,
@@ -89,6 +99,7 @@ derive Clone, Copy for Domain;
 impl Domain {
     fn value_type(self) -> ?ValueType {
         self match {
+            .runtime(ty) => ty,
             .type_value => null,
             .integer(k) => ValueType.integer(k),
             .boolean => ValueType.boolean,
@@ -106,6 +117,7 @@ impl Argument {
 
     fn check(self, s: Input, pos: usize, domain: Domain) {
         let valid = self match {
+            .runtime(_, ty) => domain.value_type() == ty,
             .variable(_, _, ty) => domain.value_type() == ty,
             .type_value(
                 _,
@@ -140,7 +152,8 @@ impl Argument {
     }
 }
 
-enum Prefix {
+pub enum Prefix {
+    captured(Argument),
     function(bool, bool),
     negative,
     literal,
@@ -174,6 +187,7 @@ impl TypeNode {
             return .literal(.integer(value, value != 0u64 and self.prefix.* == Prefix.negative));
         }
         self.prefix.* match {
+            .captured(value) => return .literal(value),
             .function(is_pure, is_unsafe) => return .function(is_pure, is_unsafe),
             _ => {},
         }
@@ -514,7 +528,12 @@ impl TypeUse {
         for i in 0usize..order.len() {
             let j? = order[i].* else { s.reject(pos, "missing type input"); }
             let value = actual[j].*;
-            value.check(s, pos, scope.headers[callee].params[i].domain.*);
+
+            let domain = scope.headers[callee].params[i].domain.*;
+            domain match {
+                .runtime(_) => {}, -- Checked after inference and substitution.
+                _ => value.check(s, pos, domain),
+            }
             values.push(value);
         }
         values
@@ -522,6 +541,7 @@ impl TypeUse {
 }
 
 struct Parameter {
+    carrier: ?TypeUse,
     pos: usize,
     name: String,
     domain: Domain,
@@ -860,7 +880,16 @@ impl Namespace {
                 let outer = self.headers[index].params;
                 for j in 0usize..outer.len() {
                     let item = outer[j];
-                    params.push(Parameter { name: String.from_str(item.name.as_str()), pos: item.pos.*, domain: item.domain.*, fallback: null });
+                    params
+                        .push(
+                            Parameter {
+                                carrier: null,
+                                name: String.from_str(item.name.as_str()),
+                                pos: item.pos.*,
+                                domain: item.domain.*,
+                                fallback: null,
+                            },
+                        );
                 }
             },
             null => {},
@@ -885,6 +914,7 @@ impl Namespace {
                 break while not take(s, p, ",");
                 continue;
             }
+            let quoted = take(s, p, "quote");
             let optional = take(s, p, ".");
             let pos = p.*;
             let param = identifier(s, p);
@@ -893,7 +923,13 @@ impl Namespace {
                     s.reject(p.*, "duplicate type parameter");
                 }
             }
-            let domain = if not take(s, p, ":") or take(s, p, "Type") {
+            var carrier: ?TypeUse = null;
+            let domain = if quoted {
+                expect(s, p, ":");
+                expect(s, p, "lift");
+                carrier = TypeUse.parse(s, p);
+                Domain.runtime(.unit)
+            } else if not take(s, p, ":") or take(s, p, "Type") {
                 Domain.type_value
             } else if take(s, p, "-") {
                 p.* = self.bounds(s, p.*, header, params.len());
@@ -909,7 +945,7 @@ impl Namespace {
                 expect(s, p, "=");
                 fallback = TypeUse.parse(s, p);
             }
-            params.push(Parameter { pos: pos, name: String.from_str(param), domain: domain, fallback: fallback });
+            params.push(Parameter { carrier: carrier, pos: pos, name: String.from_str(param), domain: domain, fallback: fallback });
             break while not take(s, p, ",");
         }
         (params, cursor)
@@ -952,9 +988,25 @@ impl Namespace {
         false
     }
 
+    fn check_input(*self, files: Slice<Source>, s: Input, pos: usize, header: usize, slot: usize, value: Argument, previous: Slice<Argument>) {
+        var domain = self.headers[header].params[slot].domain.*;
+        domain match {
+            .runtime(ty) => {
+                let bindings = Vec<?Argument>.new();
+                for i in 0usize..self.generic_count(header) {
+                    bindings.push(if i < slot { previous[i].* } else { null });
+                }
+                let t? = self.substitute(files, ty, bindings.as_slice()) else { s.reject(pos, "unresolved carrier"); }
+                domain = .runtime(t);
+            },
+            _ => {},
+        }
+        value.check(s, pos, domain);
+    }
+
     fn check_bounds(*self, files: Slice<Source>, s: Input, pos: usize, header: usize, types: Slice<Argument>) {
         for i in 0usize..types.len() {
-            types[i].*.check(s, pos, self.headers[header].params[i].domain.*);
+            self.check_input(files, s, pos, header, i, types[i].*, types);
         }
         for i in 0usize..self.requirements.len() {
             let item = self.requirements[i];
@@ -1169,6 +1221,25 @@ impl Namespace {
     }
 
     fn resolve_fields(*self, files: Slice<Source>) {
+        for i in 0usize..self.headers.len() {
+            let owner = self.headers[i].owner.*;
+            for j in 0usize..self.headers[i].params.len() {
+                self.headers[i].parent.* match {
+                    parent? => {
+                        if j < self.headers[parent].params.len() {
+                            self.headers[i].params[j].domain.* = self.headers[parent].params[j].domain.*;
+                            continue;
+                        }
+                    },
+                    null => {},
+                }
+                let carrier? = self.headers[i].params[j].carrier else { continue; }
+                let vars = self.variables(i);
+                let ty = carrier.resolve_in(self, files, owner, i, vars.as_slice(), null);
+                let .pointer(_) = ty else { files[owner].input().reject(self.headers[i].params[j].pos.*, "expected pointer carrier"); }
+                self.headers[i].params[j].domain.* = .runtime(ty);
+            }
+        }
         for i in 0usize..self.requirements.len() {
             let item = self.requirements[i];
             let _ = item.contract.interface(self, files, self.headers[item.header.*].owner.*);
@@ -1248,7 +1319,6 @@ impl Namespace {
         let values = Vec<Argument>.new();
         for j in 0usize..order.len() {
             let param = self.headers[head].params[j];
-            let domain = param.domain.*;
             let value = order[j].* match {
                 i? => actual[i].*,
                 null => {
@@ -1256,7 +1326,7 @@ impl Namespace {
                     fallback.evaluate(self, files, owner, head, values.as_slice(), depth + 1usize, null)
                 },
             }
-            value.check(s, pos, domain);
+            self.check_input(files, s, pos, head, j, value, values.as_slice());
             values.push(value);
         }
         self.headers[head].body.* match {
@@ -1425,6 +1495,26 @@ impl Namespace {
             .product(id) => self.open_definition(id),
             _ => false,
         }
+    }
+
+    -- A type argument can carry an environment through another generic
+    -- parameter. Such inputs need a recursive delivery plan of their own.
+    fn carries_environment(*self, ty: ValueType) -> bool {
+        let id? = Argument.type_value(ty).compound() else { return false; }
+        let d = self.definitions[id];
+        for i in 0usize..d.arguments.len() {
+            d.arguments[i].* match {
+                .runtime(_, _) => return true,
+                .type_value(t) => {
+                    return true while self.carries_environment(t);
+                },
+                _ => {},
+            }
+        }
+        for i in 0usize..d.args.len() {
+            return true while self.carries_environment(d.args[i].*);
+        }
+        false
     }
 
     fn open_definition(*self, id: usize) -> bool {

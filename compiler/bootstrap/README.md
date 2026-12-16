@@ -18,8 +18,17 @@ The comparison checks frontend acceptance and global names with llvm-nm,
 links each object with clang and checks process results and rejection
 behavior. It does not require identical diagnostic text.
 
-Use a Rust Luna build from this branch at cf1ebd97 or later for
-closed nominal formation checks and evaluated intrinsic markers.
+Use a Rust Luna build from this branch at 29d3cddc or later for
+local quote carrier checks and closed nominal formation checks.
+
+A `quote p: lift *T` clause can bind a local address or immutable
+pointer. The caller tracks identity in nominal type arguments and loans.
+Specializations use numbered holes and receive pointers after the ordinary
+runtime arguments. This preserves record layout and shares code across
+different local owners. The FL3 environment uses erased pointer slots and
+the delivery signature retains the concrete pointee. Global defaults,
+by-value quotes and runtime environments nested in generic type arguments
+still need delivery support.
 
 This frontend accepts signed and unsigned integers of 8, 16, 32 and 64
 bits, isize, usize, bool and str in signatures. Nonnegative integer

@@ -190,13 +190,20 @@ fn nominal_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: S
     let count = actual.len().as(u32).to_le_bytes();
     h.update(count.as_slice());
     for i in 0usize..actual.len() {
-        argument_term(h, scope, files, packages, actual[i].*);
+        actual[i].* match {
+            .runtime(.hole(index), _) => primitive(h, 36u8, 131072u32 + index.as(u32)),
+            .runtime(_, _) => primitive(h, 36u8, 131072u32 + i.as(u32)),
+            value => argument_term(h, scope, files, packages, value),
+        }
     }
 }
 
 fn argument_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, value: Argument) {
     value match {
-        .variable(_, slot, _) => bound(h, slot, true),
+        .runtime(.hole(index), _) => primitive(h, 36u8, 131072u32 + index.as(u32)),
+        .runtime(_, _) => std.process.abort(),
+        .variable(_, slot, .pointer(_)) => bound(h, slot, 2u32),
+        .variable(_, slot, _) => bound(h, slot, 1u32),
         .type_value(ty) => type_term(h, scope, files, packages, ty),
         .boolean(b) => primitive(h, 46u8, b.as(u32)),
         .integer(n, negative) => integer_term(h, n, negative),
@@ -260,7 +267,7 @@ pub fn argument(scope: *Namespace, files: Slice<Source>, packages: Slice<Package
 
 fn type_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, ty: ValueType) {
     ty match {
-        .variable(_, slot) => bound(h, slot, false),
+        .variable(_, slot) => bound(h, slot, 0u32),
         .product(child) => nominal_term(h, scope, files, packages, child),
         .fallible(child) => nominal_term(h, scope, files, packages, child),
         .function(child) => nominal_term(h, scope, files, packages, child),
@@ -403,11 +410,11 @@ fn direct(ty: ValueType, nominal: Slice<?Digest>) -> Digest {
 }
 
 -- Canonical depth-zero bound terms have a 14-bit index and a two-bit sort.
-fn bound(h: *Sha256, slot: usize, value: bool) {
+fn bound(h: *Sha256, slot: usize, sort: u32) {
     if slot < 16384usize {
-        primitive(h, 37u8, slot.as(u32) + if value { 1073741824u32 } else { 0u32 });
+        primitive(h, 37u8, slot.as(u32) + sort * 1073741824u32);
     } else {
-        pool_term(h, 38u8, [0u32, slot.as(u32), value.as(u32)]);
+        pool_term(h, 38u8, [0u32, slot.as(u32), sort]);
     }
 }
 
@@ -417,10 +424,26 @@ fn impl_header(scope: *Namespace, files: Slice<Source>, packages: Slice<Package>
     for i in 0usize..params.len() {
         let name = node("name", [atom(params[i].name.as_str())]);
         let ty = scope.value_slot(index, i);
-        let sort = atom(if ty.is_some() { "\x{1}" } else { "\0" });
+        let runtime = ty match {
+            (_, .pointer(_))? => true,
+            _ => false,
+        }
+        let sort =
+            atom(
+                if runtime {
+                    "\x{2}"
+                } else if ty.is_some() {
+                    "\x{1}"
+                } else {
+                    "\0"
+                },
+            );
         let domain = ty match {
             (_, t)? => {
                 let key = Sha256.new();
+                if runtime {
+                    byte(key.ref, 15u8);
+                }
                 type_term(key.ref, scope, files, packages, t);
                 key.finalize()
             },
@@ -440,7 +463,7 @@ fn impl_header(scope: *Namespace, files: Slice<Source>, packages: Slice<Package>
         let key = Sha256.new();
         declaration(key.ref, files, packages, t.owner.*, t.name.as_str(), 7u8);
         let subject = Sha256.new();
-        bound(subject.ref, req.slot.*, false);
+        bound(subject.ref, req.slot.*, 0u32);
         clauses.push(node("trait-bound", [subject.finalize(), key.finalize(), unit("args")]));
     }
     let c = header("clauses", clauses.len());
@@ -543,6 +566,9 @@ fn arguments(scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, 
 }
 
 fn contract(
+    env: Digest,
+    hidden: Digest,
+    deliveries: usize,
     pkg: str,
     version: str,
     sysroot: bool,
@@ -579,8 +605,9 @@ fn contract(
         owner_hash.update(parts[i].as_slice());
     }
     let owner = owner_hash.finalize();
-    let params = header("params", inputs.len());
-    for i in 0usize..inputs.len() {
+    let visible = inputs.len() - deliveries;
+    let params = header("params", visible);
+    for i in 0usize..visible {
         let ty = direct(inputs[i].*, nominal);
         params.update(ty.as_slice());
     }
@@ -592,13 +619,13 @@ fn contract(
                 unit("fixed"),
                 params.finalize(),
                 node("result", [direct(result, nominal)]),
-                unit("env"),
+                env,
                 errors match {
                     member? => node("errors", [member]),
                     null => unit("errors"),
                 },
                 unit("effects"),
-                unit("hidden"),
+                hidden,
             ],
         );
     let hash = header("args", specialization.len());
@@ -644,6 +671,7 @@ fn suffix(out: *String, digest: Digest) {
 }
 
 pub fn function(
+    carriers: Slice<Argument>,
     pkg: str,
     version: str,
     sysroot: bool,
@@ -659,7 +687,41 @@ pub fn function(
     specialization: Slice<Digest>,
     arguments: str,
 ) -> String {
-    let digest = contract(pkg, version, sysroot, path, name, inputs, result, nominal, errors, method, specialization);
+    let env = header("env", carriers.len());
+    let hidden = header("hidden", carriers.len());
+    for i in 0usize..carriers.len() {
+        let .runtime(.hole(id), ty) = carriers[i].* else { std.process.abort(); }
+        let index = atom(std.fmt.format("{}", i).as_str());
+
+        -- The physical environment erases pointer carriers to *void.
+        -- Hidden parameters retain the declared pointer representation.
+        let carrier = Sha256.new();
+        byte(carrier.ref, 13u8);
+        primitive(carrier.ref, 0u8, 9u32);
+        let key = carrier.finalize();
+        let slot = node("runtime-pointer", [index, key, index]);
+        env.update(slot.as_slice());
+        let delivered = if i == id { direct(ty, nominal) } else { node("direct", [node("repr", [key, pointer_layout()])]) }
+        let delivery = node("delivery", [index, delivered]);
+        hidden.update(delivery.as_slice());
+    }
+    let digest =
+        contract(
+            env.finalize(),
+            hidden.finalize(),
+            carriers.len(),
+            pkg,
+            version,
+            sysroot,
+            path,
+            name,
+            inputs,
+            result,
+            nominal,
+            errors,
+            method,
+            specialization,
+        );
     let package_part = owner_path(pkg, path);
     if method.is_some() {
         package_part.push_str(segment(if generated { "T" } else { "I" }, subject).as_str());

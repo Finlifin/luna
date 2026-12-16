@@ -144,6 +144,7 @@ pub enum Op {
     deref(usize, ValueType),
     absent(usize),
     present(usize, usize),
+    depend(usize, usize),
     aggregate(usize, usize, usize),
     field(usize, usize, ValueType),
     tag(usize, usize),
@@ -239,6 +240,7 @@ impl Body {
             .deref(_, ty) => ty,
             .absent(id) => .optional(id),
             .present(id, _) => .optional(id),
+            .depend(base, _) => self.types[base].*,
             .aggregate(id, _, _) => .nominal(id),
             .field(_, _, ty) => ty,
             .tag(id, _) => .nominal(id),
@@ -318,6 +320,7 @@ impl Display for Body {
                     .absent(id) => std.fmt.format("(null {})", id),
                     .present(id, value) => std.fmt.format("(some {} {})", id, value),
                     .field(base, index, _) => std.fmt.format("(field {} {})", base, index),
+                    .depend(base, dep) => std.fmt.format("(depend {} {})", base, dep),
                     .aggregate(id, first, count) => self.operands("aggregate", id, first, count),
                     .requirement(
                         interface,

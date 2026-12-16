@@ -209,6 +209,7 @@ fn lower(functions: Slice<Function>, index: usize, body: *Body, layout: *Layouts
                 .sub(a, b) => builder.sub(values[a].*.unwrap(), values[b].*.unwrap())!,
                 .mul(a, b) => builder.mul(values[a].*.unwrap(), values[b].*.unwrap())!,
                 .field(base, index, _) => builder.extract(values[base].*.unwrap(), index.as(u32))!,
+                .depend(base, _) => values[base].*.unwrap(),
                 .address(slot, _, _) => slots[slot].address(),
                 .field_address(base, index, ty, _) => {
                     -- The checked place records its concrete enclosing layout.
@@ -442,6 +443,7 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
         let pkg = packages[files[d.owner].unit.*];
         var method: ?fl3.Digest = null;
         let subject = String.new();
+        let carriers = Vec<namespace.Argument>.new();
         let specialization = Vec<fl3.Digest>.new();
         var arguments = String.from_str("G0_");
         let base = program.decls.len() - program.requests.len();
@@ -487,6 +489,10 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
                 let input = clauses[k].*;
                 specialization.push(fl3.argument(program.scope, files, packages, input));
                 input match {
+                    .runtime(_, _) => {
+                        carriers.push(input);
+                        arguments.push_str("e");
+                    },
                     .type_value(ty) => {
                         arguments.push_str("t");
                         arguments.push_str(fl3.preview(program.scope, files, packages, ty).as_str());
@@ -517,6 +523,7 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
         let symbol =
             fl3
                 .function(
+                    carriers.as_slice(),
                     pkg.name.as_str(),
                     pkg.version.as_str(),
                     pkg.sysroot.*,
