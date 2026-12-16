@@ -288,6 +288,11 @@ fn require_integer(api: *Llvm, ty: Handle) -> !LlvmErr void {
 }
 
 impl Function {
+    -- LLVMPrivateLinkage keeps a generated definition local to its module.
+    pub fn make_private(self) {
+        unsafe { self.module.context.*.api.*.LLVMSetLinkage.get()(self.raw, 9i32) }
+    }
+
     pub fn global_address(self, global: Global) -> &self !LlvmErr Value {
         return error LlvmErr.FunctionMismatch while self.module != global.module;
         Value { module: self.module, function: self.raw, raw: global.raw }

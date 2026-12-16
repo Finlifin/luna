@@ -429,6 +429,7 @@ fn procedures() -> !LlvmErr void {
     let m = ctx.module("procedures")!;
     let word = ctx.integer(32u32)!;
     let p = m.procedure("sink", [word].as_slice(), .convention = .fast)!;
+    p.make_private();
     let b = p.entry().builder();
     expect(b.ret(p.parameter(0u32)!) matches error LlvmErr.Width);
     b.ret_void()!;
@@ -449,6 +450,7 @@ fn procedures() -> !LlvmErr void {
     caller.ret(arg)!;
     m.verify()!;
     let ir = m.ir();
+    expect(ir.as_str()!.contains("define private fastcc void @sink"));
     expect(ir.as_str()!.contains("call fastcc void @sink"));
 }
 
