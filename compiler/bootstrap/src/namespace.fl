@@ -84,6 +84,7 @@ pub enum Identity {
 derive Clone, Copy, Eq for Identity;
 
 pub enum Argument {
+    symbol(usize, usize),
     environment(?Tuple<usize, usize>),
     global(usize, ValueType),
     runtime(Identity, ValueType),
@@ -131,6 +132,7 @@ impl Argument {
 
     fn check(self, s: Input, pos: usize, domain: Domain) {
         let valid = self match {
+            .symbol(_, _) => false,
             .environment(_) => domain == Domain.environment,
             .global(_, ty) => domain.value_type() == ty,
             .runtime(_, ty) => domain.value_type() == ty,
@@ -169,6 +171,8 @@ impl Argument {
 }
 
 pub enum Prefix {
+    symbol,
+    projected_call(usize),
     contextual,
     associated(usize),
     invocation(usize),
@@ -186,6 +190,8 @@ pub enum Prefix {
 derive Clone, Copy, Eq for Prefix;
 
 enum TypeHead {
+    symbol,
+    projected_call(?usize),
     contextual(usize),
     associated(?usize, usize),
     invocation(usize, usize),
@@ -209,6 +215,8 @@ impl TypeNode {
             return .literal(.integer(value, value != 0u64 and self.prefix.* == Prefix.negative));
         }
         self.prefix.* match {
+            .symbol => return .symbol,
+            .projected_call(id) => return .projected_call(id),
             .associated(id) => return .associated(null, id),
             .captured(value) => return .literal(value),
             .function(is_pure, is_unsafe) => return .function(is_pure, is_unsafe),
@@ -235,10 +243,16 @@ impl TypeNode {
         }
         self.prefix.* match {
             .invocation(count) => {
-                let .staged(index) = scope.target(files, owner, path, self.pos.*) else {
-                    files[owner].input().reject(self.pos.*, "expected comptime function");
+                scope.find(files, owner, path, self.pos.*) match {
+                    .staged(index)? => return .invocation(index, count),
+                    _ => {},
                 }
-                return .invocation(index, count);
+                if count == 0usize {
+                    let (root, _)? = path.rsplit_once(".") else { files[owner].input().reject(self.pos.*, "expected comptime function"); }
+                    let _ = scope.head(files, owner, root, self.pos.*);
+                    return .projected_call(null);
+                }
+                files[owner].input().reject(self.pos.*, "expected comptime function");
             },
             _ => {},
         }
@@ -323,7 +337,7 @@ impl TypeUse {
     fn check_contract(*self, scope: *Namespace, files: Slice<Source>, owner: usize, clause: ?usize) {
         for i in 0usize..self.nodes.len() {
             let node = self.nodes[i];
-            continue while node.path.as_str() == "Self" and node.arity.* == 0usize;
+            continue while node.prefix.* == Prefix.plain and node.path.as_str() == "Self" and node.arity.* == 0usize;
             let _ = node.bind(scope, files, owner, clause);
         }
     }
@@ -410,6 +424,12 @@ impl TypeUse {
                 );
             return p;
         }
+        if take(s, p.ref, ".") {
+            let symbol_start = p;
+            let key = identifier(s, p.ref);
+            self.nodes.push(TypeNode { labels: Vec<?usize>.new(), pos: symbol_start, path: String.from_str(key), arity: 0usize, prefix: .symbol });
+            return p;
+        }
         let negative = take(s, p.ref, "-");
         var end = p;
         let token = next(s, end.ref);
@@ -455,10 +475,14 @@ impl TypeUse {
             }
             while not (group == 1usize and take(s, p.ref, close)) {
                 var label: ?usize = null;
-                if take(s, p.ref, ".") {
-                    label = p;
-                    let _ = identifier(s, p.ref);
-                    expect(s, p.ref, "=");
+                var peek = p;
+                if take(s, peek.ref, ".") {
+                    let at = peek;
+                    let _ = identifier(s, peek.ref);
+                    if take(s, peek.ref, "=") {
+                        label = at;
+                        p = peek;
+                    }
                 }
                 labels.push(label);
                 p = self.expression(s, p, depth + 1usize);
@@ -535,7 +559,7 @@ impl TypeUse {
         let s = files[owner].input();
         for i in 0usize..nodes.len() {
             let node = nodes[i];
-            if node.path.as_str() == "Self" and node.arity.* == 0usize {
+            if node.prefix.* == Prefix.plain and node.path.as_str() == "Self" and node.arity.* == 0usize {
                 let id? = subject else { files[owner].input().reject(node.pos.*, "Self outside implementation"); }
                 stack.push(.type_value(id));
                 continue;
@@ -609,6 +633,23 @@ impl TypeUse {
                         s.reject(node.pos.*, "default refers to unavailable parameter");
                     }
                     args[j].*
+                },
+                .symbol => scope.symbol(files, owner, node.pos.*),
+                .projected_call(qualified) => {
+                    let (id, member) = qualified match {
+                        item? => {
+                            let .nominal(id)? = subject else { s.reject(node.pos.*, "missing associated receiver"); }
+                            (id, item)
+                        },
+                        null => {
+                            let (root, name)? = node.path.as_str().rsplit_once(".") else { std.process.abort(); }
+                            let id = scope.nominal(files, owner, root, node.pos.*);
+                            (id, scope.items.callable_member(scope, files, owner, node.pos.*, id, name))
+                        },
+                    }
+                    let items = stack.as_slice();
+                    let actual? = items.slice(base, stack.len()) else { std.process.abort(); }
+                    scope.items.invoke(scope, files, owner, node.pos.*, id, member, node.labels.as_slice(), actual)
                 },
                 .invocation(index, count) => {
                     let items = stack.as_slice();
@@ -1009,6 +1050,7 @@ pub struct Constant {
 derive Clone, Copy for Constant;
 
 pub struct Namespace {
+    symbols: Vec<Tuple<usize, usize>>,
     operations: Vec<Operation>,
     effect_slots: Vec<EffectSlot>,
     handlers: Vec<Handler>,
@@ -1033,8 +1075,23 @@ pub struct Namespace {
 }
 
 impl Namespace {
+    -- Keep one representative spelling so equal symbol arguments have
+    -- equal identities even when they originate in different modules.
+    fn symbol(*self, files: Slice<Source>, owner: usize, pos: usize) -> Argument {
+        var p = pos;
+        let key = identifier(files[owner].input(), p.ref);
+        for i in 0usize..self.symbols.len() {
+            let (file, start) = self.symbols[i].*;
+            var at = start;
+            return .symbol(file, start) while identifier(files[file].input(), at.ref) == key;
+        }
+        self.symbols.push((owner, pos));
+        .symbol(owner, pos)
+    }
+
     fn new() -> Self =
         Namespace {
+            symbols: Vec<Tuple<usize, usize>>.new(),
             operations: Vec<Operation>.new(),
             effect_slots: Vec<EffectSlot>.new(),
             handlers: Vec<Handler>.new(),

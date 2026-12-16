@@ -261,6 +261,24 @@ fn main() -> i32 {
 }
 """
 
+ASSOCIATED_CALL = """
+trait Mapper {
+    assoc Output: pure comptime fn(Symbol) -> Type;
+}
+struct Number {}
+struct Flag {}
+pure comptime fn Choose(key: Symbol) -> Type where V: Type { V }
+impl Mapper for Number {
+    assoc Output: pure comptime fn(Symbol) -> Type = Choose<i32>;
+}
+impl Mapper for Flag {
+    assoc Output: pure comptime fn(Symbol) -> Type = Choose<bool>;
+}
+fn read(x: Number.Output(.value)) -> i32 { x }
+fn flag(x: Flag.Output(.value)) -> bool { x }
+fn main() -> i32 { if flag(true) { read(42) } else { 0 } }
+"""
+
 DIRECT_EFFECT = """inline effect ask(value: i32) -> i32;
 fn produce(value: i32) -> #ask i32 { ask(value)# }
 fn main() -> i32 {
@@ -454,6 +472,13 @@ CASES = {
     "enum_spec_return": (ENUM_RETURN, 42),
     "enum_spec_right": (ENUM_RETURN.replace("Choice.left", "Choice.right"), 42),
     "context_empty_literal": (CONTEXT_CALL.replace("%c fn", "%{} fn").replace("where c: Type.vars.Closure", ""), 42),
+    "assoc_call": (ASSOCIATED_CALL, 42),
+    "assoc_call_type": (ASSOCIATED_CALL.replace("Symbol", "Type").replace(".value", "bool"), 42),
+    "assoc_call_missing": (ASSOCIATED_CALL.replace("Number.Output(.value)", "Number.Output()"), None),
+    "assoc_call_extra": (ASSOCIATED_CALL.replace("Number.Output(.value)", "Number.Output(.a, .b)"), None),
+    "assoc_call_receiver": (ASSOCIATED_CALL.replace("Number.Output", "Flag.Output"), None),
+    "assoc_call_domain": (ASSOCIATED_CALL.replace("Number.Output(.value)", "Number.Output(12)"), None),
+    "assoc_call_wrong_type": (ASSOCIATED_CALL.replace("Choose<i32>", "Choose<true>"), None),
     "staged_clause": (staged_clause("pure comptime fn Choose() -> Type where V: Type { V }", "Choose<i32>()"), 42),
     "staged_clause_named": (staged_clause("pure comptime fn Choose() -> Type where V: Type { V }", "Choose<.V = i32>()"), 42),
     "staged_clause_two": (staged_clause("pure comptime fn Choose(t: Type) -> Type where V: Type { V }", "Choose<i32>(bool)"), 42),

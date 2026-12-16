@@ -34,6 +34,11 @@ checked against the parameter domain. Angle brackets retain the
 application head. Quoted comptime inputs and type list results for
 conditional error rows remain open.
 
+Associated pure comptime functions can bind a named function with type
+clauses. A call on a concrete nominal receiver selects its implementation
+before evaluating the ordinary arguments, including symbol literals.
+Calls through open trait bounds and anonymous associated closures remain open.
+
 Typed module constants with integer, boolean and nested record values are available
 to runtime expressions. A pointer constant can refer to one of these
 declarations via `N.ref`. The compiler keeps this binding outside the

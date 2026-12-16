@@ -3194,6 +3194,7 @@ fn resolve(
                         body.emit(.integer(if negative { 0u64.wrapping_sub(n) } else { n }, kind))
                     },
                     .boolean(b) => body.emit(.boolean(b)),
+                    .symbol(_, _) => s.reject(pos, "expected runtime clause"),
                     .environment(_) => s.reject(pos, "expected value clause"),
                     .type_value(_) => s.reject(pos, "expected value clause"),
                 }

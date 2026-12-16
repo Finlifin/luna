@@ -848,8 +848,22 @@ pub fn call(
             }
         },
     }
+    apply(scope, files, owner, pos, index, clauses.as_slice(), labels.slice(count, labels.len()).unwrap(), values.slice(count, values.len()).unwrap())
+}
+
+pub fn apply(
+    scope: *Namespace,
+    files: Slice<Source>,
+    owner: usize,
+    pos: usize,
+    index: usize,
+    clauses: Slice<Argument>,
+    labels: Slice<?usize>,
+    values: Slice<Argument>,
+) -> Argument {
+    let s = files[owner].input();
     let args = Vec<Actual>.new();
-    for i in count..values.len() {
+    for i in 0usize..values.len() {
         let label: ?String = labels[i].* match {
             at? => {
                 var p = at;
@@ -858,6 +872,7 @@ pub fn call(
             null => null,
         }
         let value = values[i].* match {
+            .symbol(file, start) => Value.new(.symbol, file, start),
             .type_value(t) => Value.type_input(owner, pos, t),
             .boolean(b) => Value.new(.boolean, owner, pos, .bits = b.as(u64)),
             .integer(n, negative) => Value.new(.literal(negative), owner, pos, .bits = n),
@@ -867,7 +882,7 @@ pub fn call(
     }
     let eval = Eval { files: files, scope: scope, definitions: scope.staged.as_slice(), active: scope.evaluating.as_slice() }
     let store = Store { objects: Vec<Vec<Property>>.new(), initializers: Vec<Vec<u64>>.new() }
-    let result = eval.invoke(store.ref, index, args.as_slice(), false, 0usize, .applied = clauses.as_slice());
+    let result = eval.invoke(store.ref, index, args.as_slice(), false, 0usize, .applied = clauses);
     if result.optional {
         s.reject(pos, "unexpected optional comptime result");
     }
@@ -882,5 +897,51 @@ pub fn call(
             Argument.integer(if negative { 0u64.wrapping_sub(result.bits) } else { result.bits }, negative)
         },
         _ => s.reject(pos, "expected a type-level argument"),
+    }
+}
+
+-- A function-valued associated item separates the callable's ordinary
+-- domains from the clause inputs captured by its defining expression.
+pub struct Callable {
+    owner: usize,
+    params: Vec<usize>,
+    result: usize,
+}
+
+impl Callable {
+    fn parse(s: Input, p: *usize, owner: usize) -> Self {
+        expect(s, p, "pure");
+        expect(s, p, "comptime");
+        expect(s, p, "fn");
+        expect(s, p, "(");
+        let params = Vec<usize>.new();
+        while not take(s, p, ")") {
+            params.push(annotation(s, p));
+            break while take(s, p, ")");
+            expect(s, p, ",");
+        }
+        expect(s, p, "->");
+        let result = annotation(s, p);
+        Callable { owner: owner, params: params, result: result }
+    }
+
+    fn check(*self, scope: *Namespace, files: Slice<Source>, other: *Callable, index: usize) {
+        let eval = Eval { files: files, scope: scope, definitions: scope.staged.as_slice(), active: scope.evaluating.as_slice() }
+        let source = files[other.owner.*].input();
+        let def = scope.staged[index];
+        let output? = def.result.* else { source.reject(other.result.*, "missing comptime result"); }
+        if not def.callable.* or def.params.len() != self.params.len() or other.params.len() != self.params.len() {
+            source.reject(other.result.*, "incompatible associated function arity");
+        }
+        let expected = eval.domain(self.owner.*, self.result.*);
+        if expected != eval.domain(other.owner.*, other.result.*) or expected != eval.domain(def.owner.*, output) {
+            source.reject(other.result.*, "incompatible associated function result");
+        }
+        for i in 0usize..self.params.len() {
+            let input = eval.domain(self.owner.*, self.params[i].*);
+            if input != eval.domain(other.owner.*, other.params[i].*) or input != eval.domain(def.owner.*, def.params[i].domain.*) {
+                source.reject(other.params[i].*, "incompatible associated function input");
+            }
+        }
     }
 }
