@@ -82,6 +82,7 @@ pub enum Identity {
 derive Clone, Copy, Eq for Identity;
 
 pub enum Argument {
+    environment(?Tuple<usize, usize>),
     global(usize, ValueType),
     runtime(Identity, ValueType),
     variable(usize, usize, ValueType),
@@ -93,18 +94,20 @@ pub enum Argument {
 derive Clone, Copy, Eq for Argument;
 
 enum Domain {
+    environment,
     runtime(ValueType),
     type_value,
     integer(IntegerKind),
     boolean,
 }
 
-derive Clone, Copy for Domain;
+derive Clone, Copy, Eq for Domain;
 
 impl Domain {
     fn value_type(self) -> ?ValueType {
         self match {
             .runtime(ty) => ty,
+            .environment => null,
             .type_value => null,
             .integer(k) => ValueType.integer(k),
             .boolean => ValueType.boolean,
@@ -126,6 +129,7 @@ impl Argument {
 
     fn check(self, s: Input, pos: usize, domain: Domain) {
         let valid = self match {
+            .environment(_) => domain == Domain.environment,
             .global(_, ty) => domain.value_type() == ty,
             .runtime(_, ty) => domain.value_type() == ty,
             .variable(_, _, ty) => domain.value_type() == ty,
@@ -163,6 +167,7 @@ impl Argument {
 }
 
 pub enum Prefix {
+    contextual,
     associated(usize),
     invocation,
     captured(Argument),
@@ -179,6 +184,7 @@ pub enum Prefix {
 derive Clone, Copy, Eq for Prefix;
 
 enum TypeHead {
+    contextual(usize),
     associated(?usize, usize),
     invocation(usize),
     function(bool, bool),
@@ -212,6 +218,19 @@ impl TypeNode {
         return .pointer while self.prefix.* == Prefix.pointer;
         let path = self.path.as_str();
         let count = self.arity.*;
+        if self.prefix.* == Prefix.contextual {
+            let s = files[owner].input();
+            let header? = parent else { s.reject(self.pos.*, "unknown closure environment"); }
+            for i in 0usize..scope.headers[header].params.len() {
+                let param = scope.headers[header].params[i];
+                continue while param.name.as_str() != path;
+                if param.domain.* != Domain.environment {
+                    s.reject(self.pos.*, "expected closure environment");
+                }
+                return .contextual(i);
+            }
+            s.reject(self.pos.*, "unknown closure environment");
+        }
         if self.prefix.* == Prefix.invocation {
             let .staged(index) = scope.target(files, owner, path, self.pos.*) else {
                 files[owner].input().reject(self.pos.*, "expected comptime function");
@@ -315,6 +334,16 @@ impl TypeUse {
             s.reject(offset, "type nesting limit");
         }
         var p = offset;
+        if take(s, p.ref, "%") {
+            if take(s, p.ref, "{") {
+                expect(s, p.ref, "}");
+                return self.expression(s, p, depth + 1usize);
+            }
+            let name = identifier(s, p.ref);
+            p = self.expression(s, p, depth + 1usize);
+            self.nodes.push(TypeNode { labels: Vec<?usize>.new(), pos: offset, path: String.from_str(name), arity: 1usize, prefix: .contextual });
+            return p;
+        }
         let is_pure = take(s, p.ref, "pure");
         let is_unsafe = take(s, p.ref, "unsafe");
         if is_pure or is_unsafe or take(s, p.ref, "fn") {
@@ -524,6 +553,17 @@ impl TypeUse {
                     }
                     Argument.type_value(scope.fallible(members.as_slice(), stack[last].*.as_type(s, node.pos.*)))
                 },
+                .contextual(index) => {
+                    if index >= args.len() {
+                        s.reject(node.pos.*, "unavailable closure environment");
+                    }
+                    let inner = stack[base].*.as_type(s, node.pos.*);
+                    let .environment(context) = args[index].* else { s.reject(node.pos.*, "invalid closure environment"); }
+                    inner match {
+                        .contextual(_) => s.reject(node.pos.*, "duplicate closure environment"),
+                        _ => Argument.type_value(scope.contextual(context, inner)),
+                    }
+                },
                 .function(is_pure, is_unsafe) => {
                     let signature = Vec<ValueType>.new();
                     for j in base..stack.len() {
@@ -648,6 +688,7 @@ fn pascal(name: str) -> bool {
 }
 
 pub enum Origin {
+    contextual(usize, usize),
     function(bool, bool),
     product,
     fallible,
@@ -879,6 +920,7 @@ derive Clone, Copy for Equation;
 impl Argument {
     fn flexible(self) -> bool {
         self match {
+            .environment(_?) => true,
             .variable(_, _, _) => true,
             .type_value(.variable(_, _)) => true,
             _ => false,
@@ -1067,8 +1109,17 @@ impl Namespace {
                 expect(s, p, "lift");
                 carrier = TypeUse.parse(s, p);
                 Domain.runtime(.unit)
-            } else if not take(s, p, ":") or take(s, p, "Type") {
+            } else if not take(s, p, ":") {
                 Domain.type_value
+            } else if take(s, p, "Type") {
+                if take(s, p, ".") {
+                    expect(s, p, "vars");
+                    expect(s, p, ".");
+                    expect(s, p, "Closure");
+                    Domain.environment
+                } else {
+                    Domain.type_value
+                }
             } else if take(s, p, "-") {
                 p.* = self.bounds(s, p.*, header, params.len(), null);
                 Domain.type_value
@@ -1262,6 +1313,10 @@ impl Namespace {
                 id? => if i < self.generic_count(id) { id } else { header },
                 null => header,
             }
+            if self.headers[header].params[i].domain.* == Domain.environment {
+                values.push(.environment((source, i)));
+                continue;
+            }
             self.headers[header].params[i].domain.*.value_type() match {
                 ty? => values.push(.variable(source, i, ty)),
                 null => values.push(.type_value(.variable(source, i))),
@@ -1291,7 +1346,7 @@ impl Namespace {
         let vars = self.variables(method);
         for j in 0usize..count {
             let interface = required.unwrap();
-            if self.headers[interface].params[j].domain.*.value_type() != self.headers[header].params[offset + j].domain.*.value_type() {
+            if self.headers[interface].params[j].domain.* != self.headers[header].params[offset + j].domain.* {
                 s.reject(pos, "incompatible method parameter domain");
             }
             inputs.push(vars[offset + j].*);
@@ -1693,8 +1748,25 @@ impl Namespace {
         id
     }
 
+    -- Empty environments are definitionally equal to the subject.
+    -- An open environment is a comptime input, not a runtime parameter.
+    fn contextual(*self, context: ?Tuple<usize, usize>, inner: ValueType) -> ValueType {
+        let (header, slot)? = context else { return inner; }
+        .contextual(self.wrapper(.contextual(header, slot), inner))
+    }
+
+    fn callable_signature(*self, ty: ValueType) -> ?usize {
+        let inner = ty match {
+            .contextual(id) => self.definitions[id].args[0usize].*,
+            _ => ty,
+        }
+        let .function(id) = inner else { return null; }
+        id
+    }
+
     fn open_type(*self, ty: ValueType) -> bool {
         ty match {
+            .contextual(_) => true,
             .associated(_, _, _) => true,
             .variable(_, _) => true,
             .nominal(id) => self.open_definition(id),
@@ -1729,8 +1801,13 @@ impl Namespace {
 
     fn open_definition(*self, id: usize) -> bool {
         let d = self.definitions[id];
+        d.origin.* match {
+            .contextual(_, _) => return true,
+            _ => {},
+        }
         for i in 0usize..d.arguments.len() {
             d.arguments[i].* match {
+                .environment(_?) => return true,
                 .variable(_, _, _) => return true,
                 .type_value(ty) => {
                     return true while self.open_type(ty);
@@ -1755,6 +1832,24 @@ impl Namespace {
 
     fn unify(*self, formal: ValueType, actual: ValueType, bindings: Slice<?Argument>, .focus: ?usize = null) -> bool {
         formal match {
+            .contextual(id) => {
+                let .contextual(header, slot) = self.definitions[id].origin.* else { std.process.abort(); }
+                var context: ?Tuple<usize, usize> = null;
+                let inner = actual match {
+                    .contextual(other) => {
+                        let .contextual(h, j) = self.definitions[other].origin.* else { std.process.abort(); }
+                        context = (h, j);
+                        self.definitions[other].args[0usize].*
+                    },
+                    _ => actual,
+                }
+                if focus.is_some() and focus != header {
+                    return false while context != (header, slot);
+                } else if not Namespace.bind_input(bindings, slot, .environment(context)) {
+                    return false;
+                }
+                self.unify(self.definitions[id].args[0usize].*, inner, bindings, .focus = focus)
+            },
             .variable(header, index) => {
                 return formal == actual while focus.is_some() and focus != header;
                 return Namespace.bind_input(bindings, index, Argument.type_value(actual));
@@ -1770,6 +1865,13 @@ impl Namespace {
                 for j in 0usize..left.arguments.len() {
                     let value = right.arguments[j].*;
                     left.arguments[j].* match {
+                        .environment((header, index)?) => {
+                            if focus.is_some() and focus != header {
+                                return false while left.arguments[j].* != value;
+                                continue;
+                            }
+                            return false while not Namespace.bind_input(bindings, index, value);
+                        },
                         .variable(header, index, _) => {
                             if focus.is_some() and focus != header {
                                 return false while left.arguments[j].* != value;
@@ -1826,6 +1928,12 @@ impl Namespace {
     fn substitute(*self, files: Slice<Source>, ty: ValueType, bindings: Slice<?Argument>) -> ?ValueType {
         return ty while not self.open_type(ty);
         ty match {
+            .contextual(id) => {
+                let .contextual(_, slot) = self.definitions[id].origin.* else { std.process.abort(); }
+                let .environment(context)? = bindings[slot].* else { return null; }
+                let inner? = self.substitute(files, self.definitions[id].args[0usize].*, bindings) else { return null; }
+                self.contextual(context, inner)
+            },
             .associated(_, slot, member) => {
                 let .type_value(receiver)? = bindings[slot].* else { return null; }
                 self.items.project(self, files, receiver, member)
@@ -1848,6 +1956,10 @@ impl Namespace {
                 for j in 0usize..count {
                     let arg = self.definitions[id].arguments[j].*;
                     arg match {
+                        .environment((_, index)?) => {
+                            let value? = bindings[index].* else { return null; }
+                            values.push(value);
+                        },
                         .variable(_, index, _) => {
                             let value? = bindings[index].* else { return null; }
                             values.push(value);
@@ -2223,6 +2335,7 @@ impl Namespace {
         let closed = 4294967295usize;
         return closed while not self.open_type(ty);
         let id = ty match {
+            .contextual(_) => return 0usize,
             .associated(_, _, _) => return 0usize,
             .variable(_, _) => return 0usize,
             .nominal(i) => i,
@@ -2236,6 +2349,7 @@ impl Namespace {
         var depth = closed;
         for i in 0usize..d.arguments.len() {
             let next = d.arguments[i].* match {
+                .environment(_?) => return 1usize,
                 .variable(_, _, _) => return 1usize,
                 .type_value(inner) => self.precision(inner),
                 _ => continue,

@@ -257,6 +257,13 @@ fn main() -> i32 {
 }
 """
 
+CONTEXT_CALL = """fn add(x: i32) -> i32 { x + 1 }
+fn apply(f: %c fn(i32) -> i32, x: i32) -> i32
+where c: Type.vars.Closure
+{ f(x) }
+fn main() -> i32 { apply(add, 41) }
+"""
+
 ENUM_RETURN = """struct Part { value: *i32 }
 enum Choice { left(Part), right(Part) }
 impl Choice {
@@ -408,6 +415,13 @@ CASES = {
     "value_spec_sibling": (SPEC_VIEW.replace("value_view(*self)", "value_view(self)").replace("self.n'refcell", "self.n'cell").replace("self.n.*", "self.m.*"), None),
     "enum_spec_return": (ENUM_RETURN, 42),
     "enum_spec_right": (ENUM_RETURN.replace("Choice.left", "Choice.right"), 42),
+    "context_empty_literal": (CONTEXT_CALL.replace("%c fn", "%{} fn").replace("where c: Type.vars.Closure", ""), 42),
+    "context_call": (CONTEXT_CALL, 42),
+    "context_unbound": (CONTEXT_CALL.replace("%c fn", "%missing fn"), None),
+    "context_domain": (CONTEXT_CALL.replace("Type.vars.Closure", "Type"), None),
+    "context_shared": (CONTEXT_CALL.replace("f: %c", "g: %c fn(i32) -> i32, f: %c").replace("f(x)", "f(g(x))").replace("add, 41", "add, add, 40"), 42),
+    "context_wrong_signature": (CONTEXT_CALL.replace("%c fn(i32)", "%c fn(bool)"), None),
+    "context_forward": (CONTEXT_CALL.replace("fn main", "fn relay(g: %d fn(i32) -> i32, x: i32) -> i32 where d: Type.vars.Closure { apply(g, x) }\nfn main").replace("apply(add,", "relay(add,"), 42),
     "enum_spec": (ENUM_SPEC, 42),
     "enum_spec_missing": (ENUM_SPEC.replace(".right(_, b) => b.field(),", ""), None),
     "enum_spec_field": (ENUM_SPEC.replace("b.field()", "b.unknown()"), None),

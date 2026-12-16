@@ -230,6 +230,17 @@ fn argument_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: 
         },
         .runtime(.hole(index), _) => primitive(h, 36u8, 131072u32 + index.as(u32)),
         .runtime(_, _) => std.process.abort(),
+        .environment(
+            context,
+        ) =>
+            context match {
+                (header, slot)? => bound(h, slot, 1u32),
+                null => {
+                    byte(h, 36u8);
+                    let size = 0u32.to_le_bytes();
+                    h.update(size.as_slice());
+                },
+            },
         .variable(_, slot, .pointer(_)) => bound(h, slot, 2u32),
         .variable(_, slot, _) => bound(h, slot, 1u32),
         .type_value(ty) => type_term(h, scope, files, packages, ty),
@@ -295,6 +306,7 @@ pub fn argument(scope: *Namespace, files: Slice<Source>, packages: Slice<Package
 
 fn type_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, ty: ValueType) {
     ty match {
+        .contextual(_) => std.process.abort(),
         .associated(_, _, _) => std.process.abort(),
         .variable(_, slot) => bound(h, slot, 0u32),
         .product(child) => nominal_term(h, scope, files, packages, child),
@@ -399,6 +411,7 @@ pub fn structure(fields: Slice<ValueType>, layouts: Slice<?Digest>) -> Digest {
 
 pub fn physical(ty: ValueType, layouts: Slice<?Digest>) -> Digest {
     ty match {
+        .contextual(_) => std.process.abort(),
         .associated(_, _, _) => std.process.abort(),
         .variable(_, _) => std.process.abort(),
         .product(id) => layouts[id].*.unwrap(),
@@ -416,6 +429,7 @@ pub fn physical(ty: ValueType, layouts: Slice<?Digest>) -> Digest {
 
 fn direct(ty: ValueType, nominal: Slice<?Digest>) -> Digest {
     let repr = ty match {
+        .contextual(_) => std.process.abort(),
         .associated(_, _, _) => std.process.abort(),
         .variable(_, _) => std.process.abort(),
         .product(id) => nominal[id].*.unwrap(),

@@ -87,7 +87,11 @@ generic generated methods and result-directed inference remain open.
 Runtime function values support positional inputs, including generic
 callback signatures, and value or void results. Taking a function address
 keeps its definition reachable. Indirect calls use LLVM fastcc after
-checking arity and types. Closures and taking addresses of functions
+checking arity and types. An open `%c fn` qualifier retains its
+`c: Type.vars.Closure` parameter through inference and forwarding.
+Ordinary functions supply the empty environment, which disappears
+from the runtime signature but remains a comptime specialization input.
+Nonempty captures and taking addresses of functions
 with open clauses, defaults or explicit return views remain open.
 
 Unsafe calls require an unsafe function or a lexical unsafe block. Function

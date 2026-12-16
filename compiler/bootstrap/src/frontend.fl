@@ -2058,7 +2058,7 @@ impl Resolver {
     }
 
     fn indirect(*self, s: Input, decls: Slice<Declaration>, value: usize, depth: usize) -> usize {
-        let .function(id) = self.body.types[value].* else { s.reject(self.p.*, "expected a function value"); }
+        let id? = self.scope.*.callable_signature(self.body.types[value].*) else { s.reject(self.p.*, "expected a function value"); }
         let .function(_, dangerous) = self.scope.*.definitions[id].origin.* else { std.process.abort(); }
         self.check_safety(s, dangerous);
         let count = self.scope.*.definitions[id].args.len() - 1usize;
@@ -2933,6 +2933,7 @@ fn resolve(
                         body.emit(.integer(if negative { 0u64.wrapping_sub(n) } else { n }, kind))
                     },
                     .boolean(b) => body.emit(.boolean(b)),
+                    .environment(_) => s.reject(pos, "expected value clause"),
                     .type_value(_) => s.reject(pos, "expected value clause"),
                 }
                 locals.push(Local { start: pos, binding: Binding.immutable(value) });
@@ -3033,6 +3034,7 @@ fn contains_pointer(scope: *Namespace, ty: ValueType) -> bool {
 
 fn affine(scope: *Namespace, ty: ValueType) -> bool {
     ty match {
+        .contextual(_) => true,
         .associated(_, _, _) => true,
         .variable(_, _) => true,
         .fallible(_) => true,
@@ -3968,7 +3970,7 @@ fn check_purity(
                 },
                 .call(target, _, _, _) => work.push(target),
                 .indirect(value, _, _, _) => {
-                    let .function(id) = body.types[value].* else { std.process.abort(); }
+                    let id? = scope.callable_signature(body.types[value].*) else { std.process.abort(); }
                     let .function(is_pure, _) = scope.definitions[id].origin.* else { std.process.abort(); }
                     if not is_pure {
                         s.reject(d.start, "indirect call lacks purity guarantee");
@@ -4252,7 +4254,7 @@ fn check_outcomes(
                         changed = merge_effects(ambient[i], mask) or changed;
                     },
                     .indirect(value, start, n, _) => {
-                        let .function(id) = body.types[value].* else { std.process.abort(); }
+                        let id? = scope.callable_signature(body.types[value].*) else { std.process.abort(); }
                         let .function(clean, dangerous) = scope.definitions[id].origin.* else { std.process.abort(); }
                         continue while clean;
                         changed = merge_effects(ambient[i], UNKNOWN) or changed;
