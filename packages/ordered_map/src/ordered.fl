@@ -59,11 +59,19 @@ where
         slot.*
     }
 
-    pub fn try_insert(*self, key: K, value: V) -> !AllocErr ?V {
-        let row = Row<K, V> { key: key, value: value }
+    pub fn try_insert(*self, key: K, value: V) -> !AllocErr ?V
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell) and builtin.read(.heap) and builtin.write(.heap)
+            and connect(key'cell, self) and connect(value'cell, self)
+            and kill(self.buffer()) and kill(self.positions.buffer()) and kill(.heap) and system(),
+    {
         if self.index_of(key) is i? do {
-            return self.rows.replace(i, row).unwrap().value;
+            self.rows[i].key.* = key;
+            -- The index is live and no allocation intervenes. Transfer the
+            -- previous value to the caller without running its destructor.
+            return unsafe { builtin.mem.replace(self.rows[i].value, value) };
         }
+        let row = Row<K, V> { key: key, value: value }
 
         -- Reserve the row before publishing the hash entry.
         self.rows.try_reserve(1usize)!;
@@ -72,11 +80,20 @@ where
         null
     }
 
-    pub fn insert(*self, key: K, value: V) -> !DecideAllocErr(alloc) ?V {
+    pub fn insert(*self, key: K, value: V) -> !DecideAllocErr(alloc) ?V
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell) and builtin.read(.heap) and builtin.write(.heap)
+            and connect(key'cell, self) and connect(value'cell, self)
+            and kill(self.buffer()) and kill(self.positions.buffer()) and kill(.heap) and system(),
+    {
         deliver_alloc<alloc>(self.try_insert(key, value))
     }
 
-    pub fn remove(*self, key: K) -> ?V {
+    pub fn remove(*self, key: K) -> ?V
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(key'cell, .heap) and builtin.write(.heap)
+            and kill(self.buffer()) and kill(self.positions.buffer()) and kill(.heap) and system(),
+    {
         let i? = self.positions.remove(key) else { return null; }
         let old = self.rows.remove(i).unwrap();
         for j in i..self.len() {
@@ -86,7 +103,11 @@ where
         old.value
     }
 
-    pub fn clear(*self) {
+    pub fn clear(*self)
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
+            and kill(self.buffer()) and kill(self.positions.buffer()) and kill(.heap) and system(),
+    {
         self.positions.clear();
         self.rows.clear();
     }
@@ -114,15 +135,37 @@ where
     pub fn index_of(*self, key: K) -> ?usize = self.entries.index_of(key);
     pub fn at(*self, i: usize) -> ?K = self.entries.key_at(i);
     pub fn contains(*self, key: K) -> bool = self.entries.contains(key);
-    pub fn remove(*self, key: K) -> bool = self.entries.remove(key).is_some();
-    pub fn clear(*self) = self.entries.clear();
+    pub fn remove(*self, key: K) -> bool
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(key'cell, .heap) and builtin.write(.heap)
+            and kill(self.entries.buffer()) and kill(.heap) and system(),
+    {
+        self.entries.remove(key).is_some()
+    }
+    pub fn clear(*self)
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
+            and kill(self.entries.buffer()) and kill(.heap) and system(),
+    {
+        self.entries.clear();
+    }
 
-    pub fn try_insert(*self, key: K) -> !AllocErr bool {
+    pub fn try_insert(*self, key: K) -> !AllocErr bool
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell) and builtin.read(.heap) and builtin.write(.heap)
+            and connect(key'cell, self)
+            and kill(self.entries.buffer()) and kill(.heap) and system(),
+    {
         let old = self.entries.try_insert(key, true)!;
         old.is_none()
     }
 
-    pub fn insert(*self, key: K) -> !DecideAllocErr(alloc) bool {
+    pub fn insert(*self, key: K) -> !DecideAllocErr(alloc) bool
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell) and builtin.read(.heap) and builtin.write(.heap)
+            and connect(key'cell, self)
+            and kill(self.entries.buffer()) and kill(.heap) and system(),
+    {
         deliver_alloc<alloc>(self.try_insert(key))
     }
 }
