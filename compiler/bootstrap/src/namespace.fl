@@ -940,6 +940,8 @@ impl Template {
 }
 
 pub struct Interface {
+    parents: Vec<TypeUse>,
+    sources: Vec<usize>,
     is_unsafe: bool,
     views: Vec<String>,
     members: Vec<String>,
@@ -949,6 +951,13 @@ pub struct Interface {
 }
 
 impl Interface {
+    fn includes(*self, id: usize) -> bool {
+        for i in 0usize..self.sources.len() {
+            return true while self.sources[i].* == id;
+        }
+        false
+    }
+
     fn view(*self, name: str) -> ?usize {
         for i in 0usize..self.views.len() {
             return i while self.views[i].as_str() == name;
@@ -1234,11 +1243,60 @@ impl Namespace {
         self.evidence.push(Evidence { clause: clause, subject: subject, interface: interface });
     }
 
+    -- Keep declaring interfaces distinct, but visit a diamond's common
+    -- parent once. Walk from every root so any cycle reaches its own root.
+    fn bind_parents(*self, files: Slice<Source>) {
+        for root in 0usize..self.interfaces.len() {
+            let sources = Vec<usize>.new();
+            sources.push(root);
+            var cursor = 0usize;
+            while cursor < sources.len() {
+                let current = self.interfaces[sources[cursor].*];
+                cursor += 1usize;
+                for j in 0usize..current.parents.len() {
+                    let parent = current.parents[j];
+                    let id = parent.interface(self, files, current.owner.*);
+                    if id == root {
+                        files[current.owner.*].input().reject(parent.nodes[0usize].pos.*, "cyclic supertrait");
+                    }
+                    var seen = false;
+                    for k in 0usize..sources.len() {
+                        if sources[k].* == id {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if not seen {
+                        sources.push(id);
+                    }
+                }
+            }
+            self.interfaces[root].sources.* = sources;
+        }
+    }
+
+    -- Inheritance grants assumptions in open code. A concrete implementation
+    -- still owes independent evidence for every required parent.
+    fn check_parents(*self, files: Slice<Source>) {
+        for i in 0usize..self.evidence.len() {
+            let subject = self.evidence[i].subject.*;
+            let api = self.evidence[i].interface.*;
+            for j in 1usize..self.interfaces[api].sources.len() {
+                let parent = self.interfaces[api].sources[j].*;
+                if not self.satisfies(files, .nominal(subject), parent) {
+                    let decl = self.declaration(subject);
+                    files[decl.owner.*].input().reject(decl.pos.*, "missing supertrait implementation");
+                }
+            }
+        }
+    }
+
     fn has_requirement(*self, files: Slice<Source>, header: usize, slot: usize, member: ?usize, interface: usize) -> bool {
         for i in 0usize..self.requirements.len() {
             let item = self.requirements[i];
             continue while item.header.* != header or item.slot.* != slot or item.member.* != member;
-            return true while item.contract.interface(self, files, self.headers[header].owner.*) == interface;
+            let id = item.contract.interface(self, files, self.headers[header].owner.*);
+            return true while self.interfaces[id].includes(interface);
         }
         false
     }
@@ -1304,11 +1362,14 @@ impl Namespace {
                 or item.slot.* != slot
                 or (item.header.* != header and self.headers[header].parent.* != item.header.*);
             let api = item.contract.interface(self, files, owner);
-            let member? = self.items.find(api, name) else { continue; }
-            if selected.is_some() and selected != member {
-                s.reject(pos, "ambiguous associated type");
+            let sources = self.interfaces[api].sources;
+            for j in 0usize..sources.len() {
+                let member? = self.items.find(sources[j].*, name) else { continue; }
+                if selected.is_some() and selected != member {
+                    s.reject(pos, "ambiguous associated type");
+                }
+                selected = member;
             }
-            selected = member;
         }
         let id? = selected else { s.reject(pos, "no bound supplies associated type"); }
         id
@@ -1321,13 +1382,17 @@ impl Namespace {
         for i in 0usize..self.requirements.len() {
             let item = self.requirements[i];
             continue while item.header.* != header or item.slot.* != slot or item.member.* != member;
-            let id = item.contract.interface(self, files, owner);
-            continue while view.is_some() and view != id;
-            continue while self.interfaces[id].member(name).is_none();
-            if chosen.is_some() and chosen != id {
-                s.reject(pos, "ambiguous trait member");
+            let api = item.contract.interface(self, files, owner);
+            let sources = self.interfaces[api].sources;
+            for j in 0usize..sources.len() {
+                let id = sources[j].*;
+                continue while view.is_some() and view != id;
+                continue while self.interfaces[id].member(name).is_none();
+                if chosen.is_some() and chosen != id {
+                    s.reject(pos, "ambiguous trait member");
+                }
+                chosen = id;
             }
-            chosen = id;
         }
         let id? = chosen else { s.reject(pos, "no bound supplies this member"); }
         self.selections.push(Selection { header: header, pos: pos, interface: id });

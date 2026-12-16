@@ -261,6 +261,18 @@ fn main() -> i32 {
 }
 """
 
+PARENT = """trait Read { fn get(self) -> i32; }
+unsafe trait Valid :- Read {}
+struct Id { n: i32 }
+impl Read for Id { fn get(self) -> i32 = self.n; }
+unsafe impl Valid for Id {}
+fn apply(x: T) -> i32 where T :- Valid { x.get() }
+fn main() -> i32 { apply(Id { n: 42 }) }
+"""
+
+RIVAL = "trait Other { fn get(self) -> i32; } impl Other for Id { fn get(self) -> i32 = 0; } "
+COLLISION = RIVAL + PARENT.replace("Valid :- Read", "Valid :- Read + Other")
+
 ASSOCIATED_CALL = """
 trait Mapper {
     assoc Output: pure comptime fn(Symbol) -> Type;
@@ -472,6 +484,15 @@ CASES = {
     "enum_spec_return": (ENUM_RETURN, 42),
     "enum_spec_right": (ENUM_RETURN.replace("Choice.left", "Choice.right"), 42),
     "context_empty_literal": (CONTEXT_CALL.replace("%c fn", "%{} fn").replace("where c: Type.vars.Closure", ""), 42),
+    "supertrait": (PARENT, 42),
+    "supertrait_missing": (PARENT.replace("impl Read for Id { fn get(self) -> i32 = self.n; }", "").replace("x.get()", "42"), None),
+    "supertrait_diamond": (RIVAL + PARENT.replace("unsafe trait Valid :- Read", "trait A :- Read {} trait B :- Read {} unsafe trait Valid :- A + B").replace("unsafe impl", "impl A for Id {} impl B for Id {} unsafe impl"), 42),
+    "supertrait_repeated": (PARENT.replace("T :- Valid", "T :- Valid + Read"), 42),
+    "supertrait_forward": (PARENT.replace("fn apply", "fn read(v: T) -> i32 where T :- Read { v.get() } fn apply").replace("x.get()", "read(x)"), 42),
+    "supertrait_cycle": ("trait A :- B {} trait B :- A {} fn main() -> i32 { 42 }", None),
+    "supertrait_ambiguous": (COLLISION, None),
+    "supertrait_reverse": (COLLISION.replace("Read + Other", "Other + Read"), None),
+    "supertrait_explicit": (COLLISION.replace("x.get()", "x.as(Read).get()"), 42),
     "assoc_call": (ASSOCIATED_CALL, 42),
     "assoc_call_type": (ASSOCIATED_CALL.replace("Symbol", "Type").replace(".value", "bool"), 42),
     "assoc_call_missing": (ASSOCIATED_CALL.replace("Number.Output(.value)", "Number.Output()"), None),

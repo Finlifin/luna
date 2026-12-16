@@ -282,7 +282,10 @@ cyclic equations and resolves `Self.Item` relative to the declaring trait.
 A bounded `T.Item` retains the selected member until substitution.
 A constraint such as `requires T.Item :- Read` supplies methods on that
 projection only. Forwarding and concrete calls must prove the constraint.
-Associated values, higher-kinded members, default methods, supertraits
+Supertrait bounds expose transitive members and require independent
+implementation evidence for each parent. Multiple paths to the same
+declaration count once. Distinct inherited methods require disambiguation.
+Associated values, higher-kinded members, default methods
 and parameterized traits remain open.
 
 The bootstrap CLI loads the attrs package from the selected sysroot,

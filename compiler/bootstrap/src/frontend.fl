@@ -530,12 +530,22 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 p = item_start;
                 let pos = p;
                 let name = identifier(s, p.ref);
+                let parents = Vec<TypeUse>.new();
+                if take(s, p.ref, ":") {
+                    expect(s, p.ref, "-");
+                    while true {
+                        parents.push(TypeUse.parse(s, p.ref));
+                        break while not take(s, p.ref, "+");
+                    }
+                }
                 contract = contracts.len();
                 scope.insert(owner, name, Target.interface(contracts.len()), access, pos);
                 scope
                     .interfaces
                     .push(
                         Interface {
+                            parents: parents,
+                            sources: Vec<usize>.new(),
                             is_unsafe: marked,
                             views: Vec<String>.new(),
                             owner: owner,
@@ -941,6 +951,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
         }
     }
     scope.bind(files);
+    scope.bind_parents(files);
     let defaults = stage.check(scope.ref, files);
     for j in 0usize..defaults.len() {
         derivations.strategies[defaults[j].*].automatic.* = true;
@@ -952,6 +963,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
     }
     derivations.expand(scope.ref, files, instances.ref, functions.ref);
     scope.items.bind(scope.ref, files, instances.as_slice());
+    scope.check_parents(files);
     for i in 0usize..scope.operations.len() {
         scope.operations[i].bind(scope.ref, files);
     }
