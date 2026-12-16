@@ -1555,7 +1555,22 @@ struct FlimgDeclPathRange {
     pkg_name: String,
 }
 
+/// Navigation evidence for a suffixed literal. Primitive conversions bypass
+/// protocol dispatch, so retain their signature for a source lookup in the IDE.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LiteralTarget {
+    Selected(DeclId),
+    Primitive {
+        subject: TermId,
+        suffix: SymId,
+        result: TermId,
+        comptime: bool,
+    },
+}
+
 pub struct ColdMetaStore {
+    /// Optional editor metadata. Keep resolved conversions even when folded away.
+    pub literal_impls: Option<RwLock<FxHashMap<SourceSpan, LiteralTarget>>>,
     pub package_versions: RwLock<FxHashMap<PackageId, String>>,
     pub link_target: Option<String>,
     decl_paths: RwLock<FxHashMap<DeclId, String>>,
@@ -1568,6 +1583,7 @@ pub struct ColdMetaStore {
 impl ColdMetaStore {
     pub fn new() -> Self {
         Self {
+            literal_impls: None,
             package_versions: RwLock::default(),
             link_target: None,
             decl_paths: RwLock::new(FxHashMap::default()),

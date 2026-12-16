@@ -1209,6 +1209,22 @@ fn elaborate_expr_guarded(
                     let t = elab
                         .pool()
                         .intern_term(elab.tid(), &TermKey::Primitive(prim));
+                    if let Some(sites) = &elab.pt.fcu.cold_meta.literal_impls
+                        && !elab.undo.in_speculative_probe()
+                        && span.start < span.end
+                    {
+                        let target = fcu::tables::LiteralTarget::Primitive {
+                            subject: if lit_kind_is_int {
+                                TermId::INTEGER
+                            } else {
+                                TermId::FLOAT
+                            },
+                            suffix: elab.intern_sym(suffix),
+                            result: t,
+                            comptime: elab.modal.contains(UnitModalFlags::IN_COMPTIME),
+                        };
+                        sites.write().insert(span, target);
+                    }
                     let suffix_ty = TypeRef::from_closed(t);
                     if lit_kind_is_int && prim_is_float {
                         if let OwnedExprKind::Lit(OwnedLit::Integer(raw)) =
@@ -1334,6 +1350,14 @@ fn elaborate_expr_guarded(
                         }),
                         span,
                     )?;
+                    if let Some(sites) = &elab.pt.fcu.cold_meta.literal_impls
+                        && !elab.undo.in_speculative_probe()
+                        && span.start < span.end
+                    {
+                        sites
+                            .write()
+                            .insert(span, fcu::tables::LiteralTarget::Selected(impl_decl));
+                    }
                     return Ok((call_e, call_ty));
                 }
             }

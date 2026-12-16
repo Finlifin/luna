@@ -280,6 +280,9 @@ fn populate_fcu_symbol_semantics(
     mat: &MaterializedOverlay,
     out: &mut FcuPackageSemantics,
 ) {
+    use anar::analysis::LiteralImpl;
+    use anar::index::LiteralSignature;
+    use fcu::tables::LiteralTarget;
     let mut impl_owner_for_method: BTreeMap<DeclId, String> = BTreeMap::new();
     for raw in 0..fcu.decls.decl_count() {
         let decl = DeclId(raw);
@@ -347,6 +350,43 @@ fn populate_fcu_symbol_semantics(
                 .entry(subject_simple)
                 .or_default()
                 .push(loc);
+        }
+    }
+
+    if let Some(sites) = &fcu.cold_meta.literal_impls {
+        let mut files = fcu.cold_meta.source_files();
+        files.sort_unstable_by_key(|f| f.start_pos);
+        let mut paths = HashMap::new();
+        let mut targets = HashMap::new();
+        for (&span, &target) in sites.read().iter() {
+            let Some(loc) = targets.entry(target).or_insert_with(|| match target {
+                LiteralTarget::Selected(decl) => decl_file_and_line(fcu, decl, mat)
+                    .map(|(path, line)| Arc::new(LiteralImpl::Selected(path, line))),
+                LiteralTarget::Primitive {
+                    subject,
+                    suffix,
+                    result,
+                    comptime,
+                } => Some(Arc::new(LiteralImpl::Primitive(LiteralSignature {
+                    subject: format_term(fcu, subject),
+                    suffix: fcu.pool.sym_str(suffix).to_owned(),
+                    result: format_term(fcu, result),
+                    comptime,
+                }))),
+            }) else {
+                continue;
+            };
+            let idx = files.partition_point(|f| f.start_pos <= span.start);
+            let Some(file) = files[..idx].last().filter(|f| span.end <= f.end_pos) else {
+                continue;
+            };
+            let path = paths
+                .entry(idx)
+                .or_insert_with(|| normalize_path(&mat.map_back_path(Path::new(&file.file_path))));
+            out.literal_impls.entry(path.clone()).or_default().insert(
+                (span.start - file.start_pos) as usize,
+                ((span.end - file.start_pos) as usize, loc.clone()),
+            );
         }
     }
 

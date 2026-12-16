@@ -134,6 +134,12 @@ pub struct FcuImplLocation {
     pub methods: Vec<(String, u32)>,
 }
 
+#[derive(Debug, Clone)]
+pub enum LiteralImpl {
+    Selected(PathBuf, u32),
+    Primitive(crate::index::LiteralSignature),
+}
+
 /// Authoritative FCU semantic analysis result (`fcu_elab` + `fcu_verify`) for a package.
 #[derive(Debug, Clone, Default)]
 pub struct FcuPackageSemantics {
@@ -151,6 +157,8 @@ pub struct FcuPackageSemantics {
     pub impl_locations_by_trait: BTreeMap<String, Vec<FcuImplLocation>>,
     /// Elaborated inherent and trait `impl` locations grouped by simple subject type name.
     pub impl_locations_by_type: BTreeMap<String, Vec<FcuImplLocation>>,
+    /// File-local literal byte start -> (exclusive end, conversion target).
+    pub literal_impls: BTreeMap<PathBuf, BTreeMap<usize, (usize, Arc<LiteralImpl>)>>,
     /// Elaborated local binding types keyed by `(normalized_file, 0-based line, local_name)`.
     pub inferred_locals: BTreeMap<(PathBuf, u32, String), String>,
     /// True when the full `fcu_elab` + `fcu_verify` pipeline ran (not stopped at an earlier stage).
@@ -225,6 +233,34 @@ pub struct PackageSnapshot {
     pub diagnostics: BTreeMap<PathBuf, Vec<LspDiagnostic>>,
     pub parsed_cleanly: BTreeSet<PathBuf>,
     pub fcu_semantics: Option<FcuPackageSemantics>,
+}
+
+impl PackageSnapshot {
+    fn literal_impl_at(
+        &self,
+        analyzer: &WorkspaceAnalyzer,
+        file: &Path,
+        offset: usize,
+    ) -> Option<JsonValue> {
+        let sites = self.fcu_semantics.as_ref()?.literal_impls.get(file)?;
+        let (_, (end, target)) = sites.range(..=offset).next_back()?;
+        if offset >= *end {
+            return None;
+        }
+        let (target, line) = match target.as_ref() {
+            LiteralImpl::Selected(file, line) => (file, *line),
+            LiteralImpl::Primitive(sig) => {
+                let index = self.index.base.as_deref().unwrap_or(&self.index);
+                let key = index.literal_impls.get(sig)?;
+                return analyzer.symbol_location_json(index.symbol(*key)?);
+            }
+        };
+        let start = LspPosition::new(line, 0);
+        Some(JsonValue::object([
+            ("uri", JsonValue::from(path_to_uri(target))),
+            ("range", LspRange::new(start, start).to_json()),
+        ]))
+    }
 }
 
 /// Central stateful analyzer managing open buffers, package roots, sysroot, and snapshots.
@@ -1844,6 +1880,9 @@ impl WorkspaceAnalyzer {
         };
         let offset = line_idx.position_to_offset(&text, pos);
         let snap = self.ensure_snapshot(&norm).clone();
+        if let Some(loc) = snap.literal_impl_at(self, &norm, offset) {
+            return vec![loc];
+        }
 
         if let Some(occ) = snap.index.occurrence_at(&norm, offset)
             && let Some(sym) = snap.index.symbol(occ.target)
@@ -2728,6 +2767,9 @@ impl WorkspaceAnalyzer {
         };
         let offset = line_idx.position_to_offset(&text, pos);
         let snap = self.ensure_snapshot(&norm).clone();
+        if let Some(loc) = snap.literal_impl_at(self, &norm, offset) {
+            return vec![loc];
+        }
 
         let target_sym = snap
             .index
@@ -3788,7 +3830,8 @@ fn is_impl_symbol_for_trait(sym: &SymbolInfo, trait_name: &str) -> bool {
         sym.name.as_str()
     };
     let Some(after_impl) = text
-        .strip_prefix("comptime impl ")
+        .strip_prefix("pure comptime impl ")
+        .or_else(|| text.strip_prefix("comptime impl "))
         .or_else(|| text.strip_prefix("impl "))
     else {
         return false;
@@ -3806,7 +3849,8 @@ fn is_impl_symbol_for_type(sym: &SymbolInfo, type_name: &str) -> bool {
         sym.name.as_str()
     };
     let Some(after_impl) = text
-        .strip_prefix("comptime impl ")
+        .strip_prefix("pure comptime impl ")
+        .or_else(|| text.strip_prefix("comptime impl "))
         .or_else(|| text.strip_prefix("impl "))
     else {
         return false;

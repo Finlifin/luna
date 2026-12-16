@@ -500,3 +500,103 @@ fn luna_lsp_cli_check_accepts_cache_dir_and_jobs() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn literal_suffix_navigation_uses_the_selected_impl() {
+    use anar::analysis::WorkspaceAnalyzer;
+    use anar::position::LspPosition;
+
+    let tmp = TempDir::new("literal_navigation");
+    let path = tmp.join("main.fl");
+    fs::write(&path, "").unwrap();
+    let src = "pub struct Size { n: i32 }
+impl LiteralInto<.px, Size> for Integer {
+    pure fn literal_into(comptime value: Integer) -> Size { Size { n: 1i32 } }
+}
+impl LiteralInto<.px, Size> for Float {
+    pure fn literal_into(comptime value: Float) -> Size { Size { n: 2i32 } }
+}
+pub fn demo() -> Size { let a = 12px; 1.5px }
+pure comptime fn initial() -> i32 { 3i32 }
+";
+    let mut analyzer = WorkspaceAnalyzer::new(Some(repo_library_dir()));
+    analyzer.set_semantic_provider(Some(Arc::new(
+        LunaFcuSemanticProvider::new().with_cache_dir(shared_cache_dir().to_path_buf()),
+    )));
+    analyzer.open_document(&path_to_uri(&path), 1, src.to_owned());
+    let diagnostics = analyzer.diagnostics_for(&path);
+    let line = src.lines().nth(7).unwrap();
+    let literals = repo_library_dir().join("builtin/numeric/literals.fl");
+    let builtin_src = fs::read_to_string(&literals).unwrap();
+    for (row, header) in [
+        (2, "impl LiteralInto<.i32, i32> for Integer {"),
+        (8, "comptime impl LiteralInto<.i32, i32> for Integer {"),
+    ] {
+        let column = src.lines().nth(row).unwrap().rfind("i32").unwrap();
+        let pos = LspPosition::new(row as u32, column as u32);
+        let builtin = analyzer.goto_definition(&path, pos);
+        assert_eq!(builtin.len(), 1, "{builtin:?} {diagnostics:?}");
+        assert_eq!(
+            builtin[0].get_str("uri"),
+            Some(path_to_uri(&literals).as_str())
+        );
+        let target = builtin[0]
+            .get("range")
+            .unwrap()
+            .get("start")
+            .unwrap()
+            .get_i64("line")
+            .unwrap();
+        assert_eq!(builtin_src.lines().nth(target as usize), Some(header));
+    }
+    let impls = analyzer.implementations(&path, LspPosition::new(1, 8));
+    for header in ["impl LiteralInto<.i32", "comptime impl LiteralInto<.i32"] {
+        let row = builtin_src
+            .lines()
+            .position(|l| l.starts_with(header))
+            .unwrap();
+        assert!(
+            impls.iter().any(
+                |loc| loc.get_str("uri") == Some(path_to_uri(&literals).as_str())
+                    && loc
+                        .get("range")
+                        .unwrap()
+                        .get("start")
+                        .unwrap()
+                        .get_i64("line")
+                        == Some(row as i64)
+            ),
+            "missing {header}"
+        );
+    }
+    for (column, expected) in [
+        (line.find("px").unwrap(), 1),
+        (line.rfind("px").unwrap(), 4),
+    ] {
+        let pos = LspPosition::new(7, column as u32 + 1);
+        for locations in [
+            analyzer.goto_definition(&path, pos),
+            analyzer.implementations(&path, pos),
+        ] {
+            assert_eq!(locations.len(), 1, "{locations:?} {diagnostics:?}");
+            assert_eq!(
+                locations[0].get_str("uri"),
+                Some(path_to_uri(&path).as_str())
+            );
+            assert_eq!(
+                locations[0]
+                    .get("range")
+                    .unwrap()
+                    .get("start")
+                    .unwrap()
+                    .get_i64("line"),
+                Some(expected)
+            );
+        }
+    }
+    assert!(
+        analyzer
+            .implementations(&path, LspPosition::new(7, line.find(";").unwrap() as u32))
+            .is_empty()
+    );
+}

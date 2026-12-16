@@ -235,6 +235,14 @@ pub struct MemberEntry {
     pub has_self_receiver: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LiteralSignature {
+    pub subject: String,
+    pub suffix: String,
+    pub result: String,
+    pub comptime: bool,
+}
+
 /// Indexed semantic snapshot across a user package and any loaded sysroot packages.
 ///
 /// When analyzing a user package against a cached sysroot, `base` holds a shared
@@ -242,6 +250,7 @@ pub struct MemberEntry {
 /// or re-index sysroot symbols.
 #[derive(Debug, Clone, Default)]
 pub struct SymbolIndex {
+    pub literal_impls: BTreeMap<LiteralSignature, SymbolKey>,
     pub symbols: BTreeMap<SymbolKey, SymbolInfo>,
     /// Per-file top-level outline roots in source order.
     pub file_roots: BTreeMap<PathBuf, Vec<SymbolKey>>,
@@ -918,6 +927,27 @@ impl<'a> IndexBuilder<'a> {
             );
 
             self.register_def_name(&display_name, def_id, pkg.is_user_pkg);
+
+            // Mounted sysroot images may omit declaration spans. Keep a source
+            // index for primitive conversions that bypass trait dispatch.
+            if let ItemKind::Impl(imp) = &item.kind
+                && let Some(tr) = imp.trait_ref
+                && let ExprKind::NFApplication(head, args) = &tr.kind
+                && format_expr_compact(head, self.source_map) == "LiteralInto"
+                && let [Arg::Positional(tag), Arg::Positional(result)] = *args
+                && let ExprKind::Lit(lit) = &tag.kind
+                && let hir::common::LitKind::Symbol(suffix) = lit.kind
+            {
+                self.index.literal_impls.insert(
+                    LiteralSignature {
+                        subject: format_expr_compact(imp.self_ty, self.source_map),
+                        suffix: suffix.as_str().to_owned(),
+                        result: format_expr_compact(result, self.source_map),
+                        comptime: matches!(imp.phase, ImplementationPhase::Comptime),
+                    },
+                    key,
+                );
+            }
 
             if !is_synthetic_file_mod
                 && !matches!(item.kind, ItemKind::Impl(..) | ItemKind::Derive(..))

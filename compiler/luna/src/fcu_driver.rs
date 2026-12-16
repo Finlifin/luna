@@ -1454,6 +1454,9 @@ fn prepare_fcu_session_once(
         target_features: target.features.clone(),
         ..FcuConfig::default()
     });
+    if silent_diagnostics {
+        fcu.cold_meta.literal_impls = Some(Default::default());
+    }
     let mut ingest_report = IngestReport::default();
     let mut pkg_idx_to_fcu_id: Vec<Option<PackageId>> = vec![None; graph.packages.len()];
     let mut mounted_flimg_packages = Vec::new();
