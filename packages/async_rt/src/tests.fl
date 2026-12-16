@@ -746,3 +746,25 @@ impl EventLog {
         EventLog { len: 0usize, values: Array<u32, 9>.from_repeat(0u32) }
     }
 }
+
+fn early_empty_poll(ctx: usize, timeout_ns: u64) -> bool {
+    let count = unsafe { builtin.mem.raw_ptr(usize, ctx) }
+    count.* += 1usize;
+    if count.* > 1usize {
+        std.thread.sleep(std.time.Duration.from_nanos(timeout_ns));
+    }
+    false
+}
+
+test empty_io_poll_preserves_pending_timer {
+    var count = 0usize;
+    var rt = LocalRuntime.new();
+    rt.set_io_poller(unsafe { count.ref.addr() }, early_empty_poll);
+    let result = rt.block_on<u32>(|| {
+        sleep_ns(10_000_000u64)#;
+        42u32
+    });
+    check_eq_u32(result, 42u32);
+    check(count >= 2usize);
+    check(rt.active_tasks() == 0usize);
+}

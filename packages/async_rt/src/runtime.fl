@@ -1824,7 +1824,10 @@ fn step_scheduler_once(state: *RuntimeState) -> #AsyncRuntimeOps bool {
             state.now_ns.* = monotonic_clock_ns();
         }
         let timer_progressed = drain_expired_timers_now(state);
-        return io_progressed or timer_progressed or state.ready_head.* != 0u64;
+        -- A poll can return before the deadline without waking a task.
+        -- Keep driving the real clock while a timer still owns a suspension.
+        return io_progressed or timer_progressed or state.ready_head.* != 0u64
+            or (not state.virtual_clock.* and state.timers_active.* > 0);
     }
     fire_due_timers(state)
 }

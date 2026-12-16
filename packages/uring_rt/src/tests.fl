@@ -437,7 +437,7 @@ test multi_core_reuseport_thread_per_core_server {
 
     -- Let both worker cores bind their SO_REUSEPORT listeners, then close the probe listener.
     thread.sleep(Duration.from_millis(25u64));
-    let _ = probe;
+    builtin.mem.drop(probe);
 
     -- Send 24 real TCP PING/PONG requests distributed by the kernel across both cores.
     var ok_count: u64 = 0u64;

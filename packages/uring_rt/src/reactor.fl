@@ -974,13 +974,11 @@ impl IoReactor {
     -}
     pub fn cancel_op(*self, node: *IoWaitNode)
     where
-        outcomes modify(self) and modify(node) and read(.heap) and write(.heap) and kill(self.epoll.fd_interests.buffer()) and system(),
+        outcomes modify(self) and modify(node) and read(.heap) and write(.heap) and kill(self.epoll.fd_interests.buffer()) and kill(.heap) and system(),
     {
         let token = node.token.*;
         return while token == 0u64 or node.completed.*;
-        node.token.* = 0u64;
         node.cancelled.* = true;
-        let _? = self.release_waiter_slot(token) else { return; }
         self.total_cancelled.* += 1u64;
         self.backend.* match {
             IoBackendKind.io_uring => {
@@ -988,10 +986,20 @@ impl IoReactor {
                 csqe.set_opcode(IoUringOp.async_cancel);
                 csqe.set_addr(token);
                 csqe.set_user_data(CANCEL_OP_USER_DATA);
-                let _ = self.uring.push_sqe(csqe);
-                let _ = self.uring.flush_sq_tail();
+                -- A cancellation completion only acknowledges the request.
+                -- The original completion releases the kernel's access to the
+                -- stack buffer. Keep this waiter registered until then.
+                if not self.uring.push_sqe(csqe) {
+                    builtin.control.runtime_abort();
+                }
+                while not node.completed.* {
+                    self.uring.submit_and_wait(1u32, u64.MAX);
+                    let _ = self.drain_uring_cqes();
+                }
             },
             IoBackendKind.epoll => {
+                let _? = self.release_waiter_slot(token) else { return; }
+                node.token.* = 0u64;
                 self.epoll.clear_interest(node.fd.*, node.op_kind.*.is_write(), token);
             },
         }
@@ -1017,6 +1025,17 @@ impl IoReactor {
         node.result.* = res;
         node.cqe_flags.* = flags;
         node.completed.* = true;
+        if node.cancelled.* {
+            -- A successful accept can race the cancellation. No task will
+            -- receive the descriptor or a selected receive buffer.
+            if res >= 0 and (node.op_kind.* matches .accept) {
+                let _ = linux.close(res.as(i32));
+            }
+            if flags.buffer_id() is bid? do {
+                self.uring.pbuf.recycle(bid);
+            }
+            return false;
+        }
         self.total_completed.* += 1u64;
         let _ = node.wnode.wake();
         true
@@ -1134,7 +1153,7 @@ impl IoReactor {
 
     pub fn poll_once(*self, max_wait_ns: u64) -> bool
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.epoll.fd_interests.buffer()) and system(),
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.epoll.fd_interests.buffer()) and kill(.heap) and system(),
     {
         self.backend.* match {
             IoBackendKind.io_uring => self.poll_uring(max_wait_ns),
