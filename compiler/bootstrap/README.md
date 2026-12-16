@@ -26,7 +26,8 @@ bits, isize, usize, bool and str in signatures. Nonnegative integer
 literals accept binary, octal, decimal and hexadecimal notation,
 separators and integer suffixes. Without a suffix, a known target type
 or the left operand supplies the width, falling back to i32. General
-integer inference, unary minus and casts remain open.
+integer inference and unary minus remain open. The .as(T) suffix accepts
+integer and boolean inputs for conversion to an integer type.
 
 It supports forward calls, UTF-8 string literals, parentheses,
 addition, subtraction, multiplication,

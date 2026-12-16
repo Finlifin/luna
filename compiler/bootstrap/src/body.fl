@@ -57,6 +57,21 @@ impl IntegerKind {
         null
     }
 
+    pub fn name(self) -> str {
+        self match {
+            .signed8 => "i8",
+            .signed16 => "i16",
+            .signed32 => "i32",
+            .signed64 => "i64",
+            .unsigned8 => "u8",
+            .unsigned16 => "u16",
+            .unsigned32 => "u32",
+            .unsigned64 => "u64",
+            .signed_size => "isize",
+            .unsigned_size => "usize",
+        }
+    }
+
     pub fn width(self) -> u32 {
         let native = inline if build.target.is_64_bit() { 64u32 } else { 32u32 }
         self match {
@@ -137,6 +152,7 @@ pub enum Op {
     phi(usize, usize, usize, usize),
     param(usize, ValueType),
     integer(u64, IntegerKind),
+    integer_cast(usize, IntegerKind),
     add(usize, usize),
     sub(usize, usize),
     mul(usize, usize),
@@ -227,6 +243,7 @@ impl Body {
             .boolean(_) => .boolean,
             .phi(_, a, _, _) => self.types[a].*,
             .integer(_, kind) => .integer(kind),
+            .integer_cast(_, kind) => .integer(kind),
             .add(lhs, _) => self.types[lhs].*,
             .sub(lhs, _) => self.types[lhs].*,
             .mul(lhs, _) => self.types[lhs].*,
@@ -279,7 +296,8 @@ impl Display for Body {
                     .compare(pred, a, b) => std.fmt.format("(compare {} {} {})", pred.name(), a, b),
                     .phi(l, a, r, b) => std.fmt.format("(phi ({} {}) ({} {}))", l, a, r, b),
                     .param(index, _) => std.fmt.format("(param {})", index),
-                    .integer(bits, kind) => std.fmt.format("(integer {}{} {})", if kind.signed() { "i" } else { "u" }, kind.width(), bits),
+                    .integer(bits, kind) => std.fmt.format("(integer {} {})", kind.name(), bits),
+                    .integer_cast(value, kind) => std.fmt.format("(integer-cast {} {})", kind.name(), value),
                     .add(a, b) => std.fmt.format("(add {} {})", a, b),
                     .sub(a, b) => std.fmt.format("(sub {} {})", a, b),
                     .mul(a, b) => std.fmt.format("(mul {} {})", a, b),

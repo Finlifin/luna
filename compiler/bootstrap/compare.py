@@ -38,6 +38,14 @@ def nested(expr):
 
 
 CASES = {
+    "cast_signed": (
+        "fn conv(x: i8) -> i32 = x.as(i32); fn main() -> i32 = conv(255u8.as(i8)) + 43;", 42),
+    "cast_unsigned": (
+        "fn conv(x: u8) -> i32 = x.as(i32); fn main() -> i32 = conv(511u64.as(u8)) - 213;", 42),
+    "cast_bool": (
+        "fn conv(x: bool) -> i32 = x.as(usize).as(i32); fn main() -> i32 = conv(true) + 41;", 42),
+    "cast_bad_target": ("fn bad(x: i32) -> bool = x.as(bool); fn main() -> i32 = 0;", None),
+    "cast_bad_source": ('fn main() -> i32 = "x".as(i32);', None),
     "unsigned_compare": (
         "fn higher(x: u8, y: u8) -> bool = x > y; "
         "fn main() -> i32 { if higher(0xffu8, 127) { 42 } else { 1 } }", 42),

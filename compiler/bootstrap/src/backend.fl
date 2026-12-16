@@ -156,6 +156,14 @@ fn lower(functions: Slice<?Function>, index: usize, body: *Body, layout: *Layout
                 .compare(pred, a, b) => builder.compare(comparison(pred, body.types[a].*), values[a].*.unwrap(), values[b].*.unwrap())!,
                 .phi(l, a, r, b) => builder.phi_pair(blocks[l].*, values[a].*.unwrap(), blocks[r].*, values[b].*.unwrap())!,
                 .param(j, _) => f.parameter(j.as(u32))!,
+                .integer_cast(value, kind) => {
+                    let signed = body.types[value].* match {
+                        .integer(source) => source.signed(),
+                        .boolean => false,
+                        _ => return error LlvmErr.Malformed,
+                    }
+                    builder.integer_cast(values[value].*.unwrap(), layout.get(.integer(kind)), signed)!
+                },
                 .integer(bits, kind) => f.constant_of(layout.get(.integer(kind)), bits)!,
                 .literal(id) => {
                     let text = body.strings[id].as_str();

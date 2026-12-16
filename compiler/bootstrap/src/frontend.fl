@@ -1082,6 +1082,20 @@ impl Resolver {
                     lhs = self.reference(s, lhs);
                     continue;
                 }
+                if take(s, self.p, "as") {
+                    expect(s, self.p, "(");
+                    let ty = TypeUse.parse(s, self.p);
+                    let target = ty.resolve(self.scope.*, self.files.*, self.owner.*, .subject = self.subject.*);
+                    expect(s, self.p, ")");
+                    let source = self.body.types[lhs].*;
+                    continue while source == target;
+                    let kind? = target.integer_kind() else { s.reject(look, "unsupported conversion target"); }
+                    if source.integer_kind() == null and source != ValueType.boolean {
+                        s.reject(look, "invalid integer conversion");
+                    }
+                    lhs = self.body.emit(.integer_cast(lhs, kind));
+                    continue;
+                }
                 let name = identifier(s, look.ref);
                 if take(s, look.ref, "(") {
                     let actual = self.body.types[lhs].*;
