@@ -16,20 +16,20 @@ test expression_short_circuit_folding_and_nested_args {
     assumes before.as_int() matches 4i64?;
     let folded = tree.ref.fold_constants();
     assumes folded > 0;
-    assumes tree.ref.node(tree.ref.root()) matches .int_lit(4, _)?;
-    assumes tree.ref.fold_constants() == 0;
+    std.panic.assert(tree.ref.node(tree.ref.root()) matches .int_lit(4, _)?);
+    std.panic.assert(tree.ref.fold_constants() == 0);
     let invalid = parse_expr("max(unknown, 1 / 0)")! {
         _ => std.process.abort(),
     }
-    assumes invalid.ref.eval(env.ref) matches error .UndefinedVariable;
+    std.panic.assert(invalid.ref.eval(env.ref) matches error .UndefinedVariable);
 }
 
 test expression_fixity_is_part_of_the_rule_key {
     var table = PrattTable.default_expr_table();
     let size = table.ref.len();
     table.ref.register_infix(OP_SUB, 3, Assoc.right);
-    assumes table.ref.len() == size;
-    assumes table.ref.prefix_bp(OP_SUB) matches 19u16?;
+    std.panic.assert(table.ref.len() == size);
+    std.panic.assert(table.ref.prefix_bp(OP_SUB) matches 19u16?);
     let (left, right)? = table.ref.infix_bp(OP_SUB) else { std.process.abort() }
     assumes left == 7 and right == 6;
 }
@@ -52,17 +52,17 @@ test expression_long_left_spine {
         _ => std.process.abort(),
     }
     assumes value.as_int() matches 4097i64?;
-    assumes tree.ref.fold_constants() == 4096;
-    assumes tree.ref.node(tree.ref.root()) matches .int_lit(4097, _)?;
+    std.panic.assert(tree.ref.fold_constants() == 4096);
+    std.panic.assert(tree.ref.node(tree.ref.root()) matches .int_lit(4097, _)?);
 }
 
 test borrowed_operator_table_has_independent_storage {
     let arena = ArenaAllocator.new();
     let table = PrattTable<.A = ArenaAllocator, .allocator = arena.ref>.default_expr_table().unwrap();
     let tree = parse_expr_with_table("2 + 3 * 4", table.ref).unwrap();
-    assumes tree.ref.node_count() == 5usize;
-    assumes arena.ref.total_allocated() > 0usize;
-    assumes parse_expr_with_table("1 + (2 * 3", table.ref) matches error .UnclosedParen;
+    std.panic.assert(tree.ref.node_count() == 5usize);
+    std.panic.assert(arena.ref.total_allocated() > 0usize);
+    std.panic.assert(parse_expr_with_table("1 + (2 * 3", table.ref) matches error .UnclosedParen);
 }
 
 test recovering_parser_preserves_diagnostic_order {
@@ -82,8 +82,8 @@ test recovering_parser_preserves_diagnostic_order {
         },
     }
     let tree = parsed.unwrap();
-    assumes tree.ref.node_count() > 0usize;
+    std.panic.assert(tree.ref.node_count() > 0usize);
     assumes count >= 2usize;
-    assumes first.unwrap() == ParseErr.ExpectedExpression;
-    assumes parse_expr("1 + ) 2") matches error .ExpectedExpression;
+    std.panic.assert(first.unwrap() == ParseErr.ExpectedExpression);
+    std.panic.assert(parse_expr("1 + ) 2") matches error .ExpectedExpression);
 }

@@ -247,60 +247,62 @@ pub derive fn deserialize_yaml(
 
                 -- SAFETY: `out` is only accessed field-by-field via `out_ptr` after initialization,
                 -- guarded by `PartialStructGuard` until all fields are initialized before `assume_init`.
-                var out = unsafe { MaybeUninit<Self>.uninit() }
-                let out_ptr = unsafe { out.as_mut_ptr() }
-                var guard = PartialStructGuard<Self> {
-                    -- SAFETY: `out_ptr` is a valid stack address for the duration of this scope.
-                    addr: unsafe { out_ptr.addr() },
-                    init_mask: 0u64,
-                    active: true,
-                }
+                var out = unsafe { MaybeUninit<Self>.uninit() };
+                do {
+                    let out_ptr = unsafe { out.as_mut_ptr() }
+                    var guard = PartialStructGuard<Self> {
+                        -- SAFETY: `out_ptr` is a valid stack address for the duration of this scope.
+                        addr: unsafe { out_ptr.addr() },
+                        init_mask: 0u64,
+                        active: true,
+                    }
 
-                for idx in 0usize..entry_count {
-                    let (key_str, val_id)? = doc_ptr.map_entry(root, idx) else { return error DeserializeErr.SyntaxError; }
-                    var matched = false;
-                    inline for i in 0..field_count {
-                        const sym: Symbol = field_names[i];
-                        const fa: meta.Object = field_attr_obj(field_attrs, i);
-                        const bit: u64 = field_bit_u64(i);
-                        inline if not field_is_skipped(fa) {
-                            inline if Type.predicates.has_field(Self, sym) {
-                                if not matched {
-                                    const wire_key: str = field_wire_name(fa, sym);
-                                    if key_str == wire_key {
-                                        let fptr = meta.structs.field_ptr(out_ptr, sym);
-                                        init_field_from_yaml(doc_ptr, val_id, fptr, guard.ref.init_mask, bit)!;
-                                        matched = true;
+                    for idx in 0usize..entry_count {
+                        let (key_str, val_id)? = doc_ptr.map_entry(root, idx) else { return error DeserializeErr.SyntaxError; }
+                        var matched = false;
+                        inline for i in 0..field_count {
+                            const sym: Symbol = field_names[i];
+                            const fa: meta.Object = field_attr_obj(field_attrs, i);
+                            const bit: u64 = field_bit_u64(i);
+                            inline if not field_is_skipped(fa) {
+                                inline if Type.predicates.has_field(Self, sym) {
+                                    if not matched {
+                                        const wire_key: str = field_wire_name(fa, sym);
+                                        if key_str == wire_key {
+                                            let fptr = meta.structs.field_ptr(out_ptr, sym);
+                                            init_field_from_yaml(doc_ptr, val_id, fptr, guard.ref.init_mask, bit)!;
+                                            matched = true;
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                    if not matched {
-                        inline if deny_unknown_fields {
-                            return error DeserializeErr.UnknownField;
-                        }
-                    }
-                }
-
-                -- Populate skipped fields via `Default` and missing fields via `default_when_missing`
-                inline for i in 0..field_count {
-                    const sym: Symbol = field_names[i];
-                    const fa: meta.Object = field_attr_obj(field_attrs, i);
-                    const bit: u64 = field_bit_u64(i);
-                    inline if Type.predicates.has_field(Self, sym) {
-                        if builtin.math.bit_and(guard.init_mask, bit) == 0u64 {
-                            let fptr = meta.structs.field_ptr(out_ptr, sym);
-                            inline if field_is_skipped(fa) {
-                                init_field_default(fptr, guard.ref.init_mask, bit);
-                            } else {
-                                init_field_missing(fptr, guard.ref.init_mask, bit)!;
+                        if not matched {
+                            inline if deny_unknown_fields {
+                                return error DeserializeErr.UnknownField;
                             }
                         }
                     }
-                }
 
-                guard.active = false;
+                    -- Populate skipped fields via `Default` and missing fields via `default_when_missing`
+                    inline for i in 0..field_count {
+                        const sym: Symbol = field_names[i];
+                        const fa: meta.Object = field_attr_obj(field_attrs, i);
+                        const bit: u64 = field_bit_u64(i);
+                        inline if Type.predicates.has_field(Self, sym) {
+                            if builtin.math.bit_and(guard.init_mask, bit) == 0u64 {
+                                let fptr = meta.structs.field_ptr(out_ptr, sym);
+                                inline if field_is_skipped(fa) {
+                                    init_field_default(fptr, guard.ref.init_mask, bit);
+                                } else {
+                                    init_field_missing(fptr, guard.ref.init_mask, bit)!;
+                                }
+                            }
+                        }
+                    }
+
+                    guard.active = false;
+                }
 
                 -- SAFETY: Every field `0..field_count` has been initialized above and `guard` is disarmed.
                 unsafe { out.assume_init() }
@@ -364,7 +366,9 @@ pub const deserialize_err_to_config_err: DeserializeErrToConfigErrAdaptor = Dese
     Named Tier 2 `config.ConfigLoad<.yaml>` derivation strategy bridging any
     type implementing `Deserialize<.yaml>`.
 -}
-pub derive fn config_load_yaml for ConfigLoad<.yaml> {
+pub derive fn config_load_yaml for ConfigLoad<.yaml>
+where requires Self :- Deserialize<.yaml>
+{
     fn load_config(bytes: Slice<u8>) -> !DecideAllocErr(allocator) !ConfigErr Self
     where
         .A: Type = DefaultAllocator,

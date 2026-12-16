@@ -219,15 +219,15 @@ impl SourceCursor {
 
 test cursor_rejects_wrapped_lookahead_and_preserves_failed_matches {
     let cur = SourceCursor.new("a\n中文");
-    assumes cur.ref.eat_byte(97u8);
-    assumes cur.ref.peek_at(usize.MAX) matches null;
+    std.panic.assert(cur.ref.eat_byte(97u8));
+    std.panic.assert(cur.ref.peek_at(usize.MAX) matches null);
     let before = cur.ref.checkpoint();
-    assumes not cur.ref.eat_str("\n中x");
-    assumes cur.ref.checkpoint() == before;
-    assumes cur.ref.eat_str("\n中文");
-    assumes cur.ref.is_eof();
-    assumes cur.ref.line() == 2usize;
-    assumes cur.ref.col() == 7usize;
+    std.panic.assert(not cur.ref.eat_str("\n中x"));
+    std.panic.assert(cur.ref.checkpoint() == before);
+    std.panic.assert(cur.ref.eat_str("\n中文"));
+    std.panic.assert(cur.ref.is_eof());
+    std.panic.assert(cur.ref.line() == 2usize);
+    std.panic.assert(cur.ref.col() == 7usize);
     cur.ref.restore(before);
-    assumes cur.ref.peek().unwrap() == 10u8;
+    std.panic.assert(cur.ref.peek().unwrap() == 10u8);
 }

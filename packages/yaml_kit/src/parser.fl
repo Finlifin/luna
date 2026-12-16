@@ -511,7 +511,9 @@ where
         }
     }
 
-    fn entries_find_key(*self, list: *Vec<YamlEntry, .A = A, .allocator = alloc>, key_text: str) -> ?usize {
+    fn entries_find_key(*self, list: *Vec<YamlEntry, .A = A, .allocator = alloc>, key_text: str) -> ?usize
+    where outcomes read(self, list, key_text) and system()
+    {
         let count = list.len();
         for i in 0usize..count {
             let entry? = list.get(i) else { break; }

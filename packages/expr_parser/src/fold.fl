@@ -61,6 +61,8 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes modify(tree, A.as(Allocator).alloc_state_view(alloc)) and read(.heap)
+        and write(.heap) and kill(tree.nodes.buffer()) and kill(.heap) and system(),
 {
     var work = Frames<Fold, .A = A, .allocator = alloc>.new();
     var args = Vec<Value, .A = A, .allocator = alloc>.new();

@@ -226,19 +226,35 @@ where
         self.values.push(val)!;
     }
 
-    pub fn set(*self, name: str, val: Value) -> !DecideAllocErr(alloc) void {
+    pub fn set(*self, name: str, val: Value) -> !DecideAllocErr(alloc) void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(name, .heap) and builtin.write(.heap)
+            and kill(self.names.buffer()) and kill(self.values.buffer()) and kill(.heap) and system(),
+    {
         deliver_alloc<alloc>(self.set_raw(name, val))
     }
 
-    pub fn set_int(*self, name: str, val: i64) -> !DecideAllocErr(alloc) void {
+    pub fn set_int(*self, name: str, val: i64) -> !DecideAllocErr(alloc) void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(name, .heap) and builtin.write(.heap)
+            and kill(self.names.buffer()) and kill(self.values.buffer()) and kill(.heap) and system(),
+    {
         self.set(name, Value.int_val(val))
     }
 
-    pub fn set_float(*self, name: str, val: f64) -> !DecideAllocErr(alloc) void {
+    pub fn set_float(*self, name: str, val: f64) -> !DecideAllocErr(alloc) void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(name, .heap) and builtin.write(.heap)
+            and kill(self.names.buffer()) and kill(self.values.buffer()) and kill(.heap) and system(),
+    {
         self.set(name, Value.float_val(val))
     }
 
-    pub fn set_bool(*self, name: str, val: bool) -> !DecideAllocErr(alloc) void {
+    pub fn set_bool(*self, name: str, val: bool) -> !DecideAllocErr(alloc) void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(name, .heap) and builtin.write(.heap)
+            and kill(self.names.buffer()) and kill(self.values.buffer()) and kill(.heap) and system(),
+    {
         self.set(name, Value.bool_val(val))
     }
 }
@@ -281,7 +297,11 @@ where
         self.nodes.get(id)
     }
 
-    pub fn set_node(*self, id: usize, node: ExprNode) {
+    pub fn set_node(*self, id: usize, node: ExprNode)
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
+            and kill(self.nodes.buffer()) and kill(.heap) and system(),
+    {
         let _ = self.nodes.set(id, node);
     }
 
@@ -315,7 +335,11 @@ where
         }
     }
 
-    pub fn fold_constants(*self) -> !DecideAllocErr(alloc) usize {
+    pub fn fold_constants(*self) -> !DecideAllocErr(alloc) usize
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
+            and kill(self.nodes.buffer()) and kill(.heap) and system(),
+    {
         deliver_alloc<alloc>(fold_node<A, alloc>(self, self.root_id.*))
     }
 

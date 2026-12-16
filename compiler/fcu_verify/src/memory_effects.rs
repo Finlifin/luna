@@ -8633,6 +8633,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                         state.nodes.get(adep.node.0 as usize).map(|n| n.origin)
                                         && let Some(loc_ty) =
                                             self.body.locals.get(loc.index()).map(|m| m.ty.core)
+                                        // A generic aggregate can own nested storage even before
+                                        // its concrete drop glue has been selected.
+                                        && !has_owned_storage(self.pt.fcu, loc_ty, 0)
                                         && !self.provider.needs_drop_type(self.pt, loc_ty)
                                         && type_may_carry_view(
                                             self.pt.fcu,
@@ -13274,6 +13277,36 @@ fn callable_may_have_closure_env(fcu: &fcu::Fcu, ty: TermId) -> bool {
         | TermData::Bound { .. }
         | TermData::Rigid { .. } => true,
         TermData::Lift(inner) => callable_may_have_closure_env(fcu, inner),
+        _ => false,
+    }
+}
+
+// Only follow stored fields here. A view of a dropping element (e.g.
+// Slice<Box<T>>) does not own the element merely by naming its type.
+fn has_owned_storage(fcu: &fcu::Fcu, ty: TermId, depth: usize) -> bool {
+    use semantic_pool::TermData;
+    if depth > 12 {
+        return false;
+    }
+    match fcu.pool.view(ty) {
+        TermData::Nominal { decl, .. } => {
+            fcu.protocols.drop_trait.is_some_and(|tr| {
+                !fcu.impl_index
+                    .lookup_bucket(tr, fcu::TypeHeadKey::nominal(decl))
+                    .is_empty()
+            }) || fcu.decls.nominals.get(decl.0).is_some_and(|hdr| {
+                !hdr.fields.is_empty()
+                    && fcu
+                        .pool
+                        .extra_slice(hdr.fields)
+                        .chunks_exact(2)
+                        .any(|pair| has_owned_storage(fcu, TermId(pair[1]), depth + 1))
+            })
+        }
+        TermData::Optional(t) | TermData::TypeCore { body: t, .. } => {
+            has_owned_storage(fcu, t, depth + 1)
+        }
+        TermData::Tuple(ts) => ts.iter().any(|&t| has_owned_storage(fcu, t, depth + 1)),
         _ => false,
     }
 }
