@@ -145,17 +145,20 @@ Generic implementations match the receiver or explicit nominal type
 against the declared pattern. Type and value parameters substitute into
 the subject, method signatures and bodies. FL3 records the open
 implementation header separately from the concrete arguments.
-Runtime pointers
-support address formation, field addresses and explicit Copy reads.
+
+Runtime pointers support address formation, field addresses and explicit Copy reads.
 Direct loans prevent conflicting moves and overwrites through argument
 evaluation and local binding scopes. Pointer results propagate parameter dependencies
 through calls and recursive groups. A single named return view can name
 a parameter or self. Returning a local address is rejected. Storage and
 aggregate dependencies are conservative. Full view expressions, pointer
-writes, generic trait implementations and methods with a second set
+writes and methods with a second set
 of generic parameters inside a generic implementation remain open.
 
-Runtime traits support required methods on concrete nominal subjects.
+Runtime traits support required methods on concrete and generic nominal
+subjects. Evidence lookup checks bounds recursively on matched arguments.
+Within an interface the most structurally precise applicable implementation
+wins. Equal-depth overlapping heads conflict, including repeated variables.
 The compiler checks ownership, overlap, receiver, parameters, result and
 return view before checking bodies. Trait identity contributes to the
 method symbol. Same-priority trait candidates are ambiguous under

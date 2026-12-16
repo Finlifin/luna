@@ -239,9 +239,6 @@ fn bind_implementations(scope: *Namespace, files: Slice<Source>, pending: Slice<
             null => null,
         }
         if item.clause.*.is_some() {
-            if interface.is_some() {
-                s.reject(item.pos.*, "generic trait implementations are unsupported");
-            }
             let bindings = scope.match_subject(subject, subject, item.clause.*);
             let inferred? = bindings else { s.reject(item.pos.*, "invalid implementation subject"); }
             for j in 0usize..inferred.len() {
@@ -250,7 +247,7 @@ fn bind_implementations(scope: *Namespace, files: Slice<Source>, pending: Slice<
                 }
             }
         }
-        register(scope, files, instances.ref, owner, item.pos.*, subject, interface, null);
+        register(scope, files, instances.ref, owner, item.pos.*, subject, interface, null, item.clause.*);
     }
     instances
 }
@@ -701,13 +698,13 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 let id = instances[index].subject.*;
                 interface = instances[index].interface.*;
                 strategy = instances[index].strategy.*;
-                let header: ?usize = if index < implementations.len() { implementations[index].clause.* } else { null }
+                let header = instances[index].clause.*;
                 scope.register_method(header, interface, files, sig.owner.*, id, name, sig.access.*, sig.receiver.*, i, sig.start.*);
                 subject = id;
             },
             null => {},
         }
-        if interface.is_some() and sig.clause.*.is_some() {
+        if interface.is_some() and sig.clause.*.is_some() and not scope.open_definition(subject.unwrap()) {
             files[sig.owner.*].input().reject(sig.start.*, "generic trait method clauses are unsupported");
         }
         let variables = scope.variables(sig.clause.*);

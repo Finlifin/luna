@@ -6,6 +6,7 @@ use std.prelude.*;
 -- A strategy supplies method templates. Each application reuses their
 -- lexical source and gets its own implementation and concrete Self.
 pub struct Instance {
+    clause: ?usize,
     subject: usize,
     interface: ?usize,
     strategy: ?usize,
@@ -29,18 +30,20 @@ fn register(
     subject: usize,
     interface: ?usize,
     strategy: ?usize,
+    clause: ?usize,
 ) {
     let unit = files[owner].unit.*;
     let local = files[scope.declaration(subject).owner.*].unit.* == unit;
     let s = files[owner].input();
     interface match {
         id? => {
-            scope.witness(subject, id);
+            scope.witness(subject, id, clause);
             if not local and files[scope.interfaces[id].owner.*].unit.* != unit {
                 s.reject(pos, "foreign trait and subject");
             }
             for i in 0usize..instances.len() {
-                if instances[i].subject.* == subject and instances[i].interface.* == id {
+                let other = instances[i].*;
+                if other.interface == id and scope.conflicts(other.subject, subject) {
                     s.reject(pos, "overlapping implementations");
                 }
             }
@@ -51,7 +54,7 @@ fn register(
             }
         },
     }
-    instances.push(Instance { subject: subject, interface: interface, strategy: strategy });
+    instances.push(Instance { clause: clause, subject: subject, interface: interface, strategy: strategy });
 }
 
 struct Strategy {
@@ -186,7 +189,7 @@ impl Derivations {
                 let index? = chosen else { s.reject(pos, "missing default strategy"); }
                 let strategy = self.strategies[index];
                 let instance = instances.len();
-                register(scope, files, instances, owner, pos, subject, id, strategy.start.*);
+                register(scope, files, instances, owner, pos, subject, id, strategy.start.*, null);
                 for k in 0usize..strategy.methods.len() {
                     functions.push(FunctionSource { signature: strategy.methods[k].*, implementation: instance });
                 }

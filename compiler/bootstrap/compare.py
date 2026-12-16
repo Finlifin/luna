@@ -104,7 +104,28 @@ PLUS = "fn plus(n: i32) -> i32 = n + 2; "
 CELL = "struct Cell where T { value: T } "
 CELL_GET = CELL + "impl Cell<T> where T { fn get(self) -> T = self.value; } "
 
+G_READ = "trait Read { fn get(self) -> i32; } " + CELL
+G_LEAF = "struct Leaf { x: i32 } impl Read for Leaf { fn get(self) -> i32 = self.x; } "
+G_RECUR = "impl Read for Cell<T> where T :- Read { fn get(self) -> i32 = self.value.get(); } "
+G_BASE = "impl Read for Cell<T> where T { fn get(self) -> i32 = 3; } "
+G_SPEC = "impl Read for Cell<i32> { fn get(self) -> i32 = self.value; } "
+G_MAIN = "fn main() -> i32 { let c = Cell<i32> { value: 42 } c.get() }"
+
+PAIR_HEAD = "trait Kind {} struct Pair where A, B { a: A, b: B } "
 CASES = {
+    "generic_trait_cross": (PAIR_HEAD + "impl Kind for Pair<T, i32> where T {} impl Kind for Pair<bool, U> where U {} fn main() -> i32 = 42;", None),
+    "generic_trait_disjoint": (PAIR_HEAD + "impl Kind for Pair<T, i32> where T {} impl Kind for Pair<U, bool> where U {} fn main() -> i32 = 42;", 42),
+    "generic_trait_shared": (PAIR_HEAD + "impl Kind for Pair<T, T> where T {} impl Kind for Pair<A, B> where A, B {} fn main() -> i32 = 42;", None),
+    "generic_trait_deeper": (G_READ + G_BASE + "impl Read for Cell<Cell<T>> where T { fn get(self) -> i32 = 42; } fn main() -> i32 { let c = Cell<Cell<i32>> { value: Cell<i32> { value: 0 } } c.get() }", 42),
+    "generic_trait": (G_READ + G_BASE + G_MAIN, 3),
+    "generic_trait_specific": (G_READ + G_BASE + G_SPEC + G_MAIN, 42),
+    "generic_trait_reversed": (G_READ + G_SPEC + G_BASE + G_MAIN, 42),
+    "generic_trait_overlap": (G_READ + G_BASE + G_BASE.replace("<T> where T", "<U> where U") + G_MAIN, None),
+    "generic_trait_bound": (G_READ + G_LEAF + G_RECUR + "fn read(x: U) -> i32 where U :- Read = x.get(); fn main() -> i32 = read(Cell<Cell<Leaf>> { value: Cell<Leaf> { value: Leaf { x: 42 } } });", 42),
+    "generic_trait_missing": (G_READ + G_RECUR + G_MAIN, None),
+    "generic_trait_bad": (G_READ + "impl Read for Cell<T> where T { fn get(self) -> bool = false; } fn main() -> i32 = 42;", None),
+    "generic_trait_empty": (G_READ + "impl Read for Cell<T> where T {} fn main() -> i32 = 42;", None),
+    "generic_trait_marker": (CELL + "trait Tag {} impl Tag for Cell<T> where T {} fn number(x: U) -> i32 where U :- Tag = 42; fn main() -> i32 = number(Cell<i32> { value: 0 });", 42),
     "pure_fn_unqualified": (PLUS + "pure fn main() -> i32 { let f = plus; f(40) }", None),
     "pure_fn_input": ("pure " + PLUS + "pure fn go(f: pure fn(i32) -> i32) -> i32 = f(40); fn main() -> i32 = go(plus);", 42),
     "pure_fn_weaken": ("pure " + PLUS + "fn go(f: fn(i32) -> i32) -> i32 = f(40); fn main() -> i32 = go(plus);", 42),

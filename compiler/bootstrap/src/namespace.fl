@@ -731,6 +731,47 @@ impl Interface {
     }
 }
 
+-- Bind variables from both implementation headers. The header index
+-- distinguishes equally named variables from separate declarations.
+struct Equation {
+    input: Argument,
+    value: Argument,
+}
+
+derive Clone, Copy for Equation;
+
+impl Argument {
+    fn flexible(self) -> bool {
+        self match {
+            .variable(_, _, _) => true,
+            .type_value(.variable(_, _)) => true,
+            _ => false,
+        }
+    }
+
+    fn resolve_binding(self, equations: Slice<Equation>) -> Self {
+        var result = self;
+        for i in 0usize..equations.len() {
+            if result == equations[i].input.* {
+                result = equations[i].value.*;
+            }
+        }
+        result
+    }
+
+    fn compound(self) -> ?usize {
+        let .type_value(ty) = self else { return null; }
+        ty match {
+            .nominal(id) => id,
+            .pointer(id) => id,
+            .optional(id) => id,
+            .fallible(id) => id,
+            .function(id) => id,
+            _ => null,
+        }
+    }
+}
+
 struct Method {
     clause: ?usize,
     interface: ?usize,
@@ -749,6 +790,7 @@ struct Requirement {
 }
 
 struct Evidence {
+    clause: ?usize,
     subject: usize,
     interface: usize,
 }
@@ -859,8 +901,8 @@ impl Namespace {
         cursor
     }
 
-    fn witness(*self, subject: usize, interface: usize) {
-        self.evidence.push(Evidence { subject: subject, interface: interface });
+    fn witness(*self, subject: usize, interface: usize, clause: ?usize) {
+        self.evidence.push(Evidence { clause: clause, subject: subject, interface: interface });
     }
 
     fn satisfies(*self, files: Slice<Source>, ty: ValueType, interface: usize) -> bool {
@@ -868,7 +910,8 @@ impl Namespace {
             .nominal(id) => {
                 for i in 0usize..self.evidence.len() {
                     let item = self.evidence[i];
-                    return true while item.subject.* == id and item.interface.* == interface;
+                    continue while item.interface.* != interface;
+                    return true while self.applicable(files, item.subject.*, id, item.clause.*);
                 }
             },
             .variable(header, slot) => {
@@ -1703,6 +1746,103 @@ impl Namespace {
         bindings
     }
 
+    -- Every constrained variable occurs in the nominal subject. Recursive
+    -- evidence queries therefore descend into strict subterms.
+    fn applicable(*self, files: Slice<Source>, pattern: usize, actual: usize, clause: ?usize) -> bool {
+        let bindings? = self.match_subject(pattern, actual, clause) else { return false; }
+        let header? = clause else { return true; }
+        for j in 0usize..self.requirements.len() {
+            let requirement = self.requirements[j];
+            continue while requirement.header.* != header;
+            let interface = requirement.contract.interface(self, files, self.headers[header].owner.*);
+            let .type_value(ty)? = bindings[requirement.slot.*].* else { return false; }
+            return false while not self.satisfies(files, ty, interface);
+        }
+        true
+    }
+
+    -- Uniform depth stops at the nearest open slot across all branches.
+    -- Closed leaves never limit how far a sibling can be examined.
+    fn precision(*self, ty: ValueType) -> usize {
+        let closed = 4294967295usize;
+        return closed while not self.open_type(ty);
+        let id = ty match {
+            .variable(_, _) => return 0usize,
+            .nominal(i) => i,
+            .function(i) => i,
+            .pointer(i) => i,
+            .optional(i) => i,
+            .fallible(i) => i,
+            _ => std.process.abort(),
+        }
+        let d = self.definitions[id];
+        var depth = closed;
+        for i in 0usize..d.arguments.len() {
+            let next = d.arguments[i].* match {
+                .variable(_, _, _) => return 1usize,
+                .type_value(inner) => self.precision(inner),
+                _ => continue,
+            }
+            if next < depth {
+                depth = next;
+            }
+        }
+        for i in 0usize..d.args.len() {
+            let next = self.precision(d.args[i].*);
+            if next < depth {
+                depth = next;
+            }
+        }
+        depth + 1usize
+    }
+
+    fn occurs(*self, variable: Argument, value: Argument, equations: Slice<Equation>) -> bool {
+        let term = value.resolve_binding(equations);
+        return true while term == variable;
+        let id? = term.compound() else { return false; }
+        let d = self.definitions[id];
+        for i in 0usize..d.arguments.len() {
+            return true while self.occurs(variable, d.arguments[i].*, equations);
+        }
+        for i in 0usize..d.args.len() {
+            return true while self.occurs(variable, .type_value(d.args[i].*), equations);
+        }
+        false
+    }
+
+    fn overlap(*self, left: Argument, right: Argument, equations: *Vec<Equation>) -> bool {
+        let a = left.resolve_binding(equations.as_slice());
+        let b = right.resolve_binding(equations.as_slice());
+        return true while a == b;
+        if a.flexible() {
+            return false while self.occurs(a, b, equations.as_slice());
+            equations.push(Equation { input: a, value: b });
+            return true;
+        }
+        return self.overlap(b, a, equations) while b.flexible();
+        let x? = a.compound() else { return false; }
+        let y? = b.compound() else { return false; }
+        let first = self.definitions[x];
+        let second = self.definitions[y];
+        return false while first.origin.* != second.origin.*
+            or first.arguments.len() != second.arguments.len()
+            or first.args.len() != second.args.len();
+        for j in 0usize..first.arguments.len() {
+            return false while not self.overlap(first.arguments[j].*, second.arguments[j].*, equations);
+        }
+        for j in 0usize..first.args.len() {
+            return false while not self.overlap(.type_value(first.args[j].*), .type_value(second.args[j].*), equations);
+        }
+        true
+    }
+
+    fn conflicts(*self, left: usize, right: usize) -> bool {
+        return false while self.definitions[left].origin.* != self.definitions[right].origin.*;
+        return false while self.precision(.nominal(left)) != self.precision(.nominal(right));
+        let equations = Vec<Equation>.new();
+        self.overlap(.type_value(.nominal(left)), .type_value(.nominal(right)), equations.ref)
+    }
+
     fn register_method(
         *self,
         clause: ?usize,
@@ -1719,7 +1859,7 @@ impl Namespace {
         for i in 0usize..self.methods.len() {
             let m = self.methods[i];
             continue while m.interface.* != interface or m.name.as_str() != name;
-            if self.match_subject(m.subject.*, subject, m.clause.*).is_some() or self.match_subject(subject, m.subject.*, clause).is_some() {
+            if self.conflicts(m.subject.*, subject) {
                 files[owner].input().reject(pos, "duplicate method");
             }
         }
@@ -1745,22 +1885,51 @@ impl Namespace {
         for i in 0usize..self.methods.len() {
             let m = self.methods[i];
             continue while m.name.as_str() != name;
-            continue while self.match_subject(m.subject.*, subject, m.clause.*).is_none();
+            continue while not self.applicable(files, m.subject.*, subject, m.clause.*);
             continue while view.is_some() and m.interface.* != view;
             m.interface.* match {
                 id? => {
                     let contract = self.interfaces[id];
                     continue while not visible(files, contract.access.*, contract.owner.*, owner) or contract.member(name).is_none();
-                    ambiguous = chosen.is_some();
+                    chosen match {
+                        previous? => {
+                            let prior = self.methods[previous];
+                            continue while prior.interface.*.is_none();
+                            if prior.interface.* != id {
+                                ambiguous = true;
+                                continue;
+                            }
+                            let rank = self.precision(.nominal(m.subject.*));
+                            let best = self.precision(.nominal(prior.subject.*));
+                            if rank == best {
+                                ambiguous = true;
+                            }
+                            continue while rank <= best;
+                        },
+                        null => {},
+                    }
                     chosen = i;
                 },
                 null => {
                     if not visible(files, m.access.*, m.owner.*, owner) {
                         files[owner].input().reject(pos, "private method");
                     }
+                    chosen match {
+                        previous? => {
+                            let prior = self.methods[previous];
+                            if prior.interface.*.is_none() {
+                                let rank = self.precision(.nominal(m.subject.*));
+                                let best = self.precision(.nominal(prior.subject.*));
+                                if rank == best {
+                                    ambiguous = true;
+                                }
+                                continue while rank <= best;
+                            }
+                        },
+                        null => {},
+                    }
                     chosen = i;
                     ambiguous = false;
-                    break;
                 },
             }
         }
