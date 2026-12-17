@@ -663,6 +663,16 @@ def quote_effect(bound, body="b.* = 17;", helper=""):
     )
 
 
+CT_QUOTE = """const N: i32 = 42;
+const P: *i32 = N.ref;
+struct Key where quote p: lift Type.vars.Any {}
+pure comptime fn Choose(quote value: lift Type.vars.Any) -> Type {
+    if Key<value> == Key<P> { i32 } else { bool }
+}
+fn get(v: Choose(P)) -> i32 { v }
+fn main() -> i32 { get(42) }
+"""
+
 TRAIT_DEFAULT = """trait Read {
     fn get(*self) -> i32;
     fn twice(*self) -> i32 { self.get() + self.get() }
@@ -1421,6 +1431,14 @@ fn main() -> i32 { take(42, .flag = false) }
     "trait_default_unused": (TRAIT_DEFAULT.split("struct A")[0].replace("self.get() + self.get()", "self.missing()"), None),
     "trait_default_short": (TRAIT_DEFAULT.replace("{ self.get() + self.get() }", "= self.get() + self.get();"), 42),
     "trait_default_bound": (TRAIT_DEFAULT.replace("fn main()", "fn read(r: T) -> i32 where T :- Read { r.twice() } fn main()").replace("a.twice()", "read(a)"), 42),
+    "ct_quote_generic": (CT_QUOTE.replace("value: lift Type.vars.Any) -> Type", "value: lift *T) -> Type where T").replace("Choose(P)", "Choose<i32>(P)"), 42),
+    "ct_quote_generic_wrong": (CT_QUOTE.replace("value: lift Type.vars.Any) -> Type", "value: lift *T) -> Type where T").replace("Choose(P)", "Choose<bool>(P)"), None),
+    "ct_quote_identity": (CT_QUOTE, 42),
+    "ct_quote_typed": (CT_QUOTE.replace("Type.vars.Any", "*i32"), 42),
+    "ct_quote_wrong": (CT_QUOTE.replace("value: lift Type.vars.Any", "value: lift *bool"), None),
+    "ct_quote_distinct": (CT_QUOTE.replace("struct Key", "const M: i32 = 42; const Q: *i32 = M.ref; struct Key").replace("Choose(P)", "Choose(Q)").replace(" == ", " != "), 42),
+    "ct_quote_mismatch": (CT_QUOTE.replace(" == ", " != "), None),
+    "ct_quote_nested": (CT_QUOTE.replace("pure comptime fn Choose", "pure comptime fn same(quote v: lift Type.vars.Any) -> bool { Key<v> == Key<P> } pure comptime fn Choose").replace("if Key<value> == Key<P>", "if same(value)"), 42),
     "ct_text_clause": ('fn key() -> str where k: str { k } fn main() -> i32 { let s = key<"é">(); 42 }', 42),
     "ct_text_default": ('fn get() -> i32 where .k: str = "a" { 21 } fn main() -> i32 { get() + get<.k = "b">() }', 42),
     "ct_text_wrong": ('fn get() -> i32 where k: str { 42 } fn main() -> i32 { get<false>() }', None),

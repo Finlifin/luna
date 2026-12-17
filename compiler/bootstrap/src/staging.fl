@@ -7,6 +7,7 @@ use std.prelude.*;
 -- Keep locations in the defining module. Evaluation can then resolve
 -- references after all declarations and imports have been collected.
 enum Kind {
+    quoted(?ValueType),
     enumeration(usize),
     record(usize),
     object,
@@ -34,6 +35,7 @@ impl Kind {
 }
 
 struct Value {
+    identity: ?Argument,
     represented: ?ValueType,
     kind: Kind,
     optional: bool,
@@ -54,8 +56,25 @@ fn scalar_kind(s: Input, pos: usize, ty: ValueType) -> Kind {
 }
 
 impl Value {
+    fn quoted(owner: usize, pos: usize, input: Argument) -> Self {
+        let carrier: ?ValueType = input match {
+            .variable(_, _, ty) => ty,
+            .runtime(_, ty) => ty,
+            .global(_, ty) => ty,
+            .abstract_quote(_, _) => null,
+            _ => std.process.abort(),
+        }
+        var result = Value.new(.quoted(carrier), owner, pos);
+        result.identity = input;
+        result
+    }
+
     fn from_argument(s: Input, owner: usize, pos: usize, input: Argument) -> Self {
+        if input.is_pointer_input() {
+            return Value.quoted(owner, pos, input);
+        }
         input match {
+            .abstract_quote(_, _) => Value.quoted(owner, pos, input),
             .variable(_, _, ty) => Value.new(scalar_kind(s, pos, ty), owner, pos),
             .text(id) => Value.new(.text, owner, pos, .bits = id.as(u64)),
             .symbol(file, start) => Value.new(.symbol, file, start),
@@ -67,7 +86,7 @@ impl Value {
     }
 
     fn new(kind: Kind, owner: usize, pos: usize, .bits: u64 = 0u64) -> Self =
-        Value { represented: null, kind: kind, optional: false, owner: owner, pos: pos, bits: bits }
+        Value { identity: null, represented: null, kind: kind, optional: false, owner: owner, pos: pos, bits: bits }
 
     fn type_input(owner: usize, pos: usize, ty: ValueType) -> Self {
         var result = Value.new(.type_value, owner, pos);
@@ -80,6 +99,9 @@ impl Value {
             return self;
         }
         self.kind match {
+            .quoted(_) => {
+                return self while kind == Kind.quoted(null) and not optional;
+            },
             .literal(negative) => {
                 let .integer(k) = kind else { s.reject(pos, "expected integer domain"); }
                 Argument.integer(self.bits, negative).check_integer(s, pos, k);
@@ -113,6 +135,7 @@ struct Property {
 }
 
 struct Formal {
+    quoted: bool,
     variadic: bool,
     receiver: bool,
     name: usize,
@@ -284,7 +307,10 @@ impl Table {
             while not take(s, p, ")") {
                 -- Ordinary inputs of a comptime definition are already
                 -- evaluated in this stage, including explicitly marked ones.
-                let _ = take(s, p, "comptime");
+                let quoted = take(s, p, "quote");
+                if not quoted {
+                    let _ = take(s, p, "comptime");
+                }
                 let variadic = take(s, p, "...");
                 let optional = not variadic and take(s, p, ".");
                 let pos = p.*;
@@ -296,15 +322,18 @@ impl Table {
                     }
                 }
                 if method and label == "self" {
-                    if variadic or optional or not params.is_empty() {
+                    if quoted or variadic or optional or not params.is_empty() {
                         s.reject(pos, "expected leading self parameter");
                     }
-                    params.push(Formal { variadic: false, receiver: true, name: pos, domain: pos, fallback: null });
+                    params.push(Formal { quoted: false, variadic: false, receiver: true, name: pos, domain: pos, fallback: null });
                     break while take(s, p, ")");
                     expect(s, p, ",");
                     continue;
                 }
                 expect(s, p, ":");
+                if quoted {
+                    expect(s, p, "lift");
+                }
                 let domain = annotation(s, p);
                 var fallback: ?usize = null;
                 if optional {
@@ -312,7 +341,7 @@ impl Table {
                     fallback = p.*;
                     scan(s, p);
                 }
-                params.push(Formal { variadic: variadic, receiver: false, name: pos, domain: domain, fallback: fallback });
+                params.push(Formal { quoted: quoted, variadic: variadic, receiver: false, name: pos, domain: domain, fallback: fallback });
                 break while take(s, p, ")");
                 expect(s, p, ",");
             }
@@ -559,9 +588,9 @@ impl Eval {
         }
         self.active[id].* = true;
         let locals = Vec<Local>.new();
+        let args = Vec<Argument>.new();
         def.clause.* match {
             header? => {
-                let args = Vec<Argument>.new();
                 if open {
                     let vars = self.scope.variables(header);
                     for j in 0usize..vars.len() {
@@ -586,6 +615,7 @@ impl Eval {
                     let pos = self.scope.headers[header].params[j].pos.*;
                     var value = Value.from_argument(s, owner, pos, args[j].*);
                     self.scope.value_slot(header, j) match {
+                        (_, .pointer(_))? => {},
                         (_, ty)? => value = value.coerce(s, pos, scalar_kind(s, pos, ty), false),
                         null => {},
                     }
@@ -630,7 +660,17 @@ impl Eval {
         }
         for i in 0usize..def.params.len() {
             let param = def.params[i].*;
-            let (kind, optional) = if param.receiver {
+            let (kind, optional) = if param.quoted {
+                var at = param.domain;
+                let ty = TypeUse.parse(s, at.ref);
+                if ty.any_carrier() {
+                    (Kind.quoted(null), false)
+                } else {
+                    let carrier = ty.resolve_in(self.scope, self.files, owner, def.clause.*, args.as_slice(), null);
+                    let .pointer(_) = carrier else { s.reject(at, "unsupported quote carrier"); }
+                    (Kind.quoted(carrier), false)
+                }
+            } else if param.receiver {
                 let empty = Vec<Argument>.new();
                 let record = self.scope.instantiate(self.files, def.parent.*.unwrap(), empty.as_slice(), 0usize);
                 (Kind.record(record), false)
@@ -659,10 +699,17 @@ impl Eval {
             -- Only a definition check synthesizes formal values. Calls
             -- inside it still bind and check the supplied operands.
             let value = if open and depth == 0usize {
-                if kind == Kind.type_value {
-                    Value.type_input(owner, param.name, self.scope.rigid_type(s, owner, param.name))
-                } else {
-                    Value.new(kind, owner, param.name)
+                kind match {
+                    .type_value => Value.type_input(owner, param.name, self.scope.rigid_type(s, owner, param.name)),
+                    .quoted(carrier) => {
+                        let header = self.scope.callable_binder(owner);
+                        let arg = carrier match {
+                            ty? => Argument.variable(header, 0usize, ty),
+                            null => Argument.abstract_quote(header, 0usize),
+                        }
+                        Value.quoted(owner, param.name, arg)
+                    },
+                    _ => Value.new(kind, owner, param.name),
                 }
             } else {
                 let arg? = supplied else { s.reject(param.name, "missing comptime argument"); }
@@ -802,6 +849,32 @@ impl Eval {
         depth: usize,
         .hint: ?IntegerKind = null,
     ) -> Tuple<Value, usize> {
+        let (left, end) = self.primary(records, owner, offset, locals, open, depth, .hint = hint);
+        let s = self.files[owner].input();
+        var p = end;
+        let equal = take(s, p.ref, "==");
+        if not equal and not take(s, p.ref, "!=") {
+            return (left, end);
+        }
+        let (right, after) = self.primary(records, owner, p, locals, open, depth + 1usize);
+        let a? = left.represented else { s.reject(end, "expected type equality operands"); }
+        let b? = right.represented else { s.reject(end, "expected type equality operands"); }
+        if left.optional or right.optional or (not open and (self.scope.open_type(a) or self.scope.open_type(b))) {
+            s.reject(end, "unresolved type equality");
+        }
+        (Value.new(.boolean, owner, offset, .bits = (a == b == equal).as(u64)), after)
+    }
+
+    fn primary(
+        self,
+        records: *Store,
+        owner: usize,
+        offset: usize,
+        locals: Slice<Local>,
+        open: bool,
+        depth: usize,
+        .hint: ?IntegerKind = null,
+    ) -> Tuple<Value, usize> {
         var cursor = offset;
         let p = cursor.ref;
         let s = self.files[owner].input();
@@ -918,6 +991,13 @@ impl Eval {
                     var at = locals[k].pos.*;
                     continue while identifier(s, at.ref) != node.path.as_str();
                     let input = locals[k].value.*;
+                    input.identity match {
+                        arg? => {
+                            node.prefix.* = .captured(arg);
+                            break;
+                        },
+                        null => {},
+                    }
                     let t? = input.represented else { s.reject(node.pos.*, "expected type argument"); }
                     if input.optional {
                         s.reject(node.pos.*, "expected non-optional type");
@@ -1068,6 +1148,13 @@ impl Eval {
             .staged(id) => id,
             .binding(_, _) => return (Value.new(.type_value, owner, start), cursor),
             _ => s.reject(start, "expected comptime value"),
+        }
+        self.scope.constants[id].* match {
+            item? => {
+                let .pointer(_) = item.ty else { return self.invoke_at(records, owner, p.*, locals, open, depth, id, null); }
+                return (Value.quoted(owner, start, .global(item.bits.as(usize), item.ty)), cursor);
+            },
+            null => {},
         }
         self.invoke_at(records, owner, p.*, locals, open, depth, id, null)
     }
@@ -1279,6 +1366,10 @@ impl Deferred {
         for j in 0usize..self.values.len() {
             let argument = self.values[j].*;
             argument match {
+                .abstract_quote(_, slot) => {
+                    let value? = bindings[slot].* else { return null; }
+                    values.push(value);
+                },
                 .variable(_, slot, _) => {
                     let value? = bindings[slot].* else { return null; }
                     values.push(value);
@@ -1378,6 +1469,7 @@ fn apply(
         }
         let input = values[i].*;
         input match {
+            .abstract_quote(_, _) => pending = true,
             .variable(_, _, _) => {
                 if not delayed {
                     s.reject(pos, "unavailable comptime input");

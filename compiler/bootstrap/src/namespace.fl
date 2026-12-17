@@ -84,6 +84,7 @@ pub enum Identity {
 derive Clone, Copy, Eq for Identity;
 
 pub enum Argument {
+    abstract_quote(usize, usize),
     text(usize),
     symbol(usize, usize),
     environment(?Tuple<usize, usize>),
@@ -98,6 +99,8 @@ pub enum Argument {
 derive Clone, Copy, Eq for Argument;
 
 enum Domain {
+    resolving,
+    identity,
     text,
     environment,
     runtime(ValueType),
@@ -111,6 +114,8 @@ derive Clone, Copy, Eq for Domain;
 impl Domain {
     fn value_type(self) -> ?ValueType {
         self match {
+            .resolving => null,
+            .identity => null,
             .runtime(ty) => ty,
             .environment => null,
             .type_value => null,
@@ -129,6 +134,15 @@ impl Argument {
         }
     }
 
+    fn is_pointer_input(self) -> bool {
+        self match {
+            .variable(_, _, .pointer(_)) => true,
+            .global(_, .pointer(_)) => true,
+            .runtime(_, .pointer(_)) => true,
+            _ => false,
+        }
+    }
+
     fn check_integer(self, s: Input, pos: usize, kind: IntegerKind) {
         self.check(s, pos, .integer(kind));
     }
@@ -138,9 +152,10 @@ impl Argument {
             .text(_) => domain == Domain.text,
             .symbol(_, _) => false,
             .environment(_) => domain == Domain.environment,
-            .global(_, ty) => domain.value_type() == ty,
-            .runtime(_, ty) => domain.value_type() == ty,
-            .variable(_, _, ty) => domain.value_type() == ty,
+            .abstract_quote(_, _) => domain == Domain.identity,
+            .global(_, ty) => domain == Domain.identity or domain.value_type() == ty,
+            .runtime(_, ty) => domain == Domain.identity or domain.value_type() == ty,
+            .variable(_, _, ty) => domain.value_type() == ty or (domain == Domain.identity and self.is_pointer_input()),
             .type_value(
                 _,
             ) =>
@@ -331,6 +346,9 @@ pub struct TypeUse {
 }
 
 impl TypeUse {
+    fn any_carrier(*self) -> bool =
+        self.nodes.len() == 1usize and self.nodes[0usize].prefix.* == Prefix.plain and self.nodes[0usize].path.as_str() == "Type.vars.Any";
+
     fn simple(name: str, pos: usize) -> Self {
         let nodes = Vec<TypeNode>.new();
         nodes.push(TypeNode { labels: Vec<?usize>.new(), pos: pos, path: String.from_str(name), arity: 0usize, prefix: Prefix.plain });
@@ -1057,6 +1075,7 @@ impl Argument {
     fn flexible(self) -> bool {
         self match {
             .environment(_?) => true,
+            .abstract_quote(_, _) => true,
             .variable(_, _, _) => true,
             .type_value(.variable(_, _)) => true,
             _ => false,
@@ -1280,8 +1299,13 @@ impl Namespace {
             let domain = if quoted {
                 expect(s, p, ":");
                 expect(s, p, "lift");
-                carrier = TypeUse.parse(s, p);
-                Domain.runtime(.unit)
+                let ty = TypeUse.parse(s, p);
+                if ty.any_carrier() {
+                    Domain.identity
+                } else {
+                    carrier = ty;
+                    Domain.runtime(.unit)
+                }
             } else if not take(s, p, ":") {
                 Domain.type_value
             } else if take(s, p, "Type") {
@@ -1406,6 +1430,12 @@ impl Namespace {
     }
 
     fn check_input(*self, files: Slice<Source>, s: Input, pos: usize, header: usize, slot: usize, value: Argument, previous: Slice<Argument>) {
+        if self.headers[header].params[slot].domain.* == Domain.resolving {
+            s.reject(pos, "cyclic quote carrier");
+        }
+        if self.headers[header].params[slot].domain.* == Domain.runtime(.unit) {
+            self.resolve_carrier(files, header, slot);
+        }
         var domain = self.headers[header].params[slot].domain.*;
         domain match {
             .runtime(ty) => {
@@ -1613,6 +1643,10 @@ impl Namespace {
                 id? => if i < self.generic_count(id) { id } else { header },
                 null => header,
             }
+            if self.headers[header].params[i].domain.* == Domain.identity {
+                values.push(.abstract_quote(source, i));
+                continue;
+            }
             if self.headers[header].params[i].domain.* == Domain.environment {
                 values.push(.environment((source, i)));
                 continue;
@@ -1780,9 +1814,21 @@ impl Namespace {
         }
     }
 
+    fn resolve_carrier(*self, files: Slice<Source>, i: usize, j: usize) {
+        let carrier? = self.headers[i].params[j].carrier else { return; }
+        if self.headers[i].params[j].domain.* != Domain.runtime(.unit) {
+            return;
+        }
+        self.headers[i].params[j].domain.* = .resolving;
+        let owner = self.headers[i].owner.*;
+        let vars = self.variables(i);
+        let ty = carrier.resolve_in(self, files, owner, i, vars.as_slice(), null);
+        let .pointer(_) = ty else { files[owner].input().reject(self.headers[i].params[j].pos.*, "expected pointer carrier"); }
+        self.headers[i].params[j].domain.* = .runtime(ty);
+    }
+
     fn resolve_fields(*self, files: Slice<Source>) {
         for i in 0usize..self.headers.len() {
-            let owner = self.headers[i].owner.*;
             for j in 0usize..self.headers[i].params.len() {
                 self.headers[i].parent.* match {
                     parent? => {
@@ -1793,11 +1839,7 @@ impl Namespace {
                     },
                     null => {},
                 }
-                let carrier? = self.headers[i].params[j].carrier else { continue; }
-                let vars = self.variables(i);
-                let ty = carrier.resolve_in(self, files, owner, i, vars.as_slice(), null);
-                let .pointer(_) = ty else { files[owner].input().reject(self.headers[i].params[j].pos.*, "expected pointer carrier"); }
-                self.headers[i].params[j].domain.* = .runtime(ty);
+                self.resolve_carrier(files, i, j);
             }
         }
         for i in 0usize..self.requirements.len() {
@@ -2110,6 +2152,7 @@ impl Namespace {
         for i in 0usize..d.arguments.len() {
             d.arguments[i].* match {
                 .environment(_?) => return true,
+                .abstract_quote(_, _) => return true,
                 .variable(_, _, _) => return true,
                 .type_value(ty) => {
                     return true while self.open_type(ty);
@@ -2168,6 +2211,13 @@ impl Namespace {
                     let value = right.arguments[j].*;
                     left.arguments[j].* match {
                         .environment((header, index)?) => {
+                            if focus.is_some() and focus != header {
+                                return false while left.arguments[j].* != value;
+                                continue;
+                            }
+                            return false while not Namespace.bind_input(bindings, index, value);
+                        },
+                        .abstract_quote(header, index) => {
                             if focus.is_some() and focus != header {
                                 return false while left.arguments[j].* != value;
                                 continue;
@@ -2260,6 +2310,10 @@ impl Namespace {
                     let arg = self.definitions[id].arguments[j].*;
                     arg match {
                         .environment((_, index)?) => {
+                            let value? = bindings[index].* else { return null; }
+                            values.push(value);
+                        },
+                        .abstract_quote(_, index) => {
                             let value? = bindings[index].* else { return null; }
                             values.push(value);
                         },
@@ -2654,6 +2708,7 @@ impl Namespace {
         for i in 0usize..d.arguments.len() {
             let next = d.arguments[i].* match {
                 .environment(_?) => return 1usize,
+                .abstract_quote(_, _) => return 1usize,
                 .variable(_, _, _) => return 1usize,
                 .type_value(inner) => self.precision(inner),
                 _ => continue,

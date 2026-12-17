@@ -3896,6 +3896,7 @@ fn resolve(
                     },
                     .global(_, _) => s.reject(pos, "invalid global carrier"),
                     .runtime(_, _) => continue,
+                    .abstract_quote(_, _) => continue,
                     .variable(_, _, .pointer(_)) => continue,
                     .variable(_, _, _) => body.emit(.clause(j, ty)),
                     .integer(n, negative) => {
