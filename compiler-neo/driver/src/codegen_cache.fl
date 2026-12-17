@@ -1,0 +1,107 @@
+{-
+    Native artifact files contain exactly the linker input. A separate
+    BLAKE3 seal binds those bytes to the requested CGU digest. Concurrent
+    renames or interrupted writes can only cause a miss. Linkers consume
+    the verified bytes, never reopen a cache path after checking it.
+-}
+use luna_base.{Blake3Hasher, Digest256}
+use luna_fcu.publish_artifact;
+use luna_iir.ArtifactKind;
+use requests.DriverErr;
+use std.prelude.*;
+
+fn directory(requested: str, disabled: bool) -> !DriverErr String<> {
+    return String<>.new() while disabled;
+    let root = if requested.is_empty() {
+        std.env.env_var("XDG_CACHE_HOME")! {
+            _ => {
+                let home = std.env.env_var("HOME")! {
+                    _ => return String<>.new(),
+                }
+                std.fmt.format("{}/.cache", home.as_str())
+            },
+        }
+    } else {
+        String<>.from_str(requested)
+    }
+    return String<>.new() while root.is_empty();
+    let path = if requested.is_empty() { std.fmt.format("{}/luna/objects", root.as_str()) } else { root }
+    std.fs.create_dir_all(path.as_str())! {
+        _ => return error DriverErr.IoFailed,
+    }
+    path
+}
+
+fn location(dir: str, key: Digest256, kind: ArtifactKind) -> String<> {
+    return String<>.new() while dir.is_empty();
+    let suffix = kind match {
+        .native_object => "flobj",
+        .thinlto_bitcode => "flbc",
+        _ => return String<>.new(),
+    }
+    let bytes = key.bytes;
+    let hex = crypto_hash.to_hex(bytes.as_slice());
+    std.fmt.format("{}/{}.{}", dir, hex.as_str(), suffix)
+}
+
+fn seal(key: Digest256, data: Slice<u8>) -> Digest256 {
+    var hash = Blake3Hasher.new();
+    let bytes = key.bytes;
+    hash.write_str("luna.cgu.artifact.v1");
+    hash.write_bytes(bytes.as_slice());
+    hash.write_bytes(data);
+    hash.finish_256()
+}
+
+fn read(path: str, key: Digest256) -> ?Vec<u8> {
+    return null while path.is_empty();
+    let seal_path = std.fmt.format("{}.sum", path);
+    let stored = std.fs.read_str(seal_path.as_str())! {
+        _ => return null,
+    }
+    return null while stored.len() != 32usize;
+    let payload = std.fs.read_str(path)! {
+        _ => return null,
+    }
+    return null while payload.is_empty();
+    let expected = seal(key, payload.as_slice()).bytes;
+    for i in 0usize..32usize {
+        return null while expected[i].* != stored[i].*;
+    }
+    payload
+}
+
+fn publish(path: str, key: Digest256, data: *Vec<u8>) -> !DriverErr void {
+    return while path.is_empty();
+    let sum = seal(key, data.as_slice()).bytes;
+    let seal_path = std.fmt.format("{}.sum", path);
+    var bytes = Vec<u8>.new();
+    bytes.extend_from_slice(sum.as_slice());
+    publish_artifact(path, data)! {
+        _ => return error DriverErr.IoFailed,
+    }
+    publish_artifact(seal_path.as_str(), bytes.ref)! {
+        _ => return error DriverErr.IoFailed,
+    }
+}
+
+test native_entries_require_a_matching_key_and_intact_payload {
+    let name = std.fmt.format("/tmp/luna-sealed-{}", std.process.id());
+    let dir = directory(name.as_str(), false).unwrap();
+    let key = Digest256.ZERO;
+    let path = location(dir.as_str(), key, .native_object);
+    let other = location(dir.as_str(), key, .thinlto_bitcode);
+    std.panic.assert(path.as_str() != other.as_str());
+    var data = Vec<u8>.new();
+    data.push(42u8);
+    publish(path.as_str(), key, data.ref).unwrap();
+    std.panic.assert_eq(read(path.as_str(), key).unwrap().get(0usize), 42u8);
+    std.panic.assert(read(path.as_str(), seal(key, data.as_slice())).is_none());
+    std.fs.write_str(path.as_str(), "damaged").unwrap();
+    std.panic.assert(read(path.as_str(), key).is_none());
+    publish(path.as_str(), key, data.ref).unwrap();
+    std.panic.assert_eq(read(path.as_str(), key).unwrap().len(), 1usize);
+    std.fs.remove_file(path.as_str()).unwrap();
+    std.fs.remove_file(std.fmt.format("{}.sum", path.as_str()).as_str()).unwrap();
+    std.fs.remove_dir(dir.as_str()).unwrap();
+}
