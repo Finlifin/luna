@@ -1,0 +1,119 @@
+use bindings.{Handle, Llvm}
+use ir.{LlvmErr, Module}
+use std.ffi.c;
+
+-- LLVM defaults to terminating the process for a linker error. Keep that
+-- diagnostic local to this operation. LLVMLinkModules2 reports its status.
+struct LinkStatus {
+    api: *Llvm,
+    failed: bool,
+}
+
+typealias DiagnosticHandler =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, *LinkStatus) -> void;
+
+^attrs.abi(.c)
+unsafe fn link_diagnostic(info: Handle, state: *LinkStatus) {
+    if state.api.*.LLVMGetDiagInfoSeverity.get()(info) == 0i32 {
+        state.failed.* = true;
+    }
+}
+
+-- These strings are borrowed from live modules and NUL-terminated by LLVM.
+unsafe fn same(left: c.ConstPtr<u8>, right: c.ConstPtr<u8>) -> bool {
+    var i = 0usize;
+    while true {
+        let byte = left.add(i).read();
+        return false while byte != right.add(i).read();
+        return true while byte == 0u8;
+        i += 1usize;
+    }
+}
+
+unsafe fn align_target(api: *Llvm, dst: Handle, src: Handle) -> !LlvmErr void {
+    let triple = api.LLVMGetTarget.get()(dst);
+    let incoming = api.LLVMGetTarget.get()(src);
+    if triple.read() == 0u8 {
+        api.LLVMSetTarget.get()(dst, incoming);
+    } else if incoming.read() == 0u8 {
+        api.LLVMSetTarget.get()(src, triple);
+    } else {
+        return error LlvmErr.Target while not same(triple, incoming);
+    }
+    let layout = api.LLVMGetDataLayoutStr.get()(dst);
+    let incoming_layout = api.LLVMGetDataLayoutStr.get()(src);
+    if layout.read() == 0u8 {
+        api.LLVMSetDataLayout.get()(dst, incoming_layout);
+    } else if incoming_layout.read() == 0u8 {
+        api.LLVMSetDataLayout.get()(src, layout);
+    } else {
+        return error LlvmErr.Target while not same(layout, incoming_layout);
+    }
+}
+
+impl:linker Module {
+    pub fn link_ir(*self, text: str) -> !LlvmErr void
+    where
+        outcomes modify(self) and kill(self) and read(text, .heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+    {
+        let ctx = self.context.*;
+        let api = ctx.api.*;
+        let context = unsafe { api.LLVMGetModuleContext.get()(self.raw.*) }
+        return error LlvmErr.ContextMismatch while context != ctx.raw.*;
+        self.verify()!;
+        let src = ctx.parse_ir(text)!;
+        src.verify()!;
+
+        -- The linker can leave its destination invalid after an error. Only
+        -- publish a verified replacement. Drop cleans up the other module.
+        let dst = Module { context: ctx, raw: unsafe { api.LLVMCloneModule.get()(self.raw.*) } }
+        unsafe { align_target(api, dst.raw, src.raw) }!;
+        let report = LinkStatus { api: api, failed: false }
+        let status = unsafe {
+            let handler = api.LLVMContextGetDiagnosticHandler.get()(context);
+            let data = api.LLVMContextGetDiagnosticContext.get()(context);
+
+            -- Nullable C function pointers occupy one machine word.
+            -- LLVM invokes this callback synchronously before restoration.
+            let callback: DiagnosticHandler = link_diagnostic;
+            let address = builtin.mem.transmute(callback, usize);
+            let state = c.Ptr<LinkStatus>.from_flurry_ptr(report.ref).cast(c.void);
+            api.LLVMContextSetDiagnosticHandler.get()(context, address, state);
+
+            -- LLVM consumes the source on both success and failure.
+            let raw = src.raw;
+            builtin.mem.forget(src);
+            let failed = api.LLVMLinkModules2.get()(dst.raw, raw);
+            api.LLVMContextSetDiagnosticHandler.get()(context, handler, data);
+            failed
+        }
+        return error LlvmErr.Malformed while status != 0i32 or report.failed;
+        dst.verify()!;
+        unsafe { builtin.mem.swap(self.raw, dst.raw.ref) }
+    }
+}
+
+test link_runtime_into_module {
+    let lib = Llvm.system_library().unwrap();
+    let api = unsafe { Llvm.load(lib.ref) }.unwrap();
+    let ctx = ir.Context.new(api.ref);
+    let m = ctx.parse_ir("declare i32 @resume()\ndefine i32 @entry() { %x = call i32 @resume()\n ret i32 %x }").unwrap();
+    let machine = target.TargetMachine.host(api.ref).unwrap();
+    machine.configure(m.ref).unwrap();
+    let initial = m.ir();
+    std.panic.assert(m.link_ir("define void @oops") matches error LlvmErr.Malformed);
+    std.panic.assert(m.link_ir("target triple = \"invalid-unknown-none\"") matches error LlvmErr.Target);
+    std.panic.assert(m.link_ir("target datalayout = \"E-p:32:32\"") matches error LlvmErr.Target);
+    std.panic.assert(m.link_ir("define i32 @entry() { ret i32 0 }") matches error LlvmErr.Malformed);
+    let retained = m.ir();
+    std.panic.assert_eq(retained.as_str().unwrap(), initial.as_str().unwrap());
+    m.link_ir("define i32 @resume() { ret i32 42 }").unwrap();
+    m.verify().unwrap();
+    let linked = m.ir();
+    std.panic.assert(linked.as_str().unwrap().contains("define i32 @resume()"));
+    machine.optimize(m.ref, "default<O2>").unwrap();
+    let optimized = m.ir();
+    std.panic.assert(not optimized.as_str().unwrap().contains("call i32 @resume()"));
+    std.panic.assert(machine.emit(m.ref).unwrap().bytes().len() > 32usize);
+}

@@ -560,9 +560,47 @@ typealias LLVMGetInlineAsmFn =
     ^attrs.abi(.c)
     unsafe fn(Handle, c.ConstPtr<u8>, usize, c.ConstPtr<u8>, usize, i32, i32, i32, i32) -> Handle;
 
+typealias LLVMLinkModules2Fn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle) -> i32;
+typealias LLVMGetModuleContextFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> Handle;
+typealias LLVMGetTargetFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> c.ConstPtr<u8>;
+typealias LLVMGetDataLayoutStrFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> c.ConstPtr<u8>;
+typealias LLVMSetDataLayoutFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, c.ConstPtr<u8>) -> void;
+typealias LLVMContextGetDiagnosticHandlerFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> usize;
+typealias LLVMContextGetDiagnosticContextFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> ?Handle;
+typealias LLVMContextSetDiagnosticHandlerFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, usize, ?Handle) -> void;
+
+typealias LLVMGetDiagInfoSeverityFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> i32;
+
 -- Raw LLVM-C functions borrow the same dynamic library throughout.
 pub struct Llvm {
     owner: *Library,
+    LLVMGetDiagInfoSeverity: Binding<LLVMGetDiagInfoSeverityFn>,
+    LLVMLinkModules2: Binding<LLVMLinkModules2Fn>,
+    LLVMGetModuleContext: Binding<LLVMGetModuleContextFn>,
+    LLVMGetTarget: Binding<LLVMGetTargetFn>,
+    LLVMGetDataLayoutStr: Binding<LLVMGetDataLayoutStrFn>,
+    LLVMSetDataLayout: Binding<LLVMSetDataLayoutFn>,
+    LLVMContextGetDiagnosticHandler: Binding<LLVMContextGetDiagnosticHandlerFn>,
+    LLVMContextGetDiagnosticContext: Binding<LLVMContextGetDiagnosticContextFn>,
+    LLVMContextSetDiagnosticHandler: Binding<LLVMContextSetDiagnosticHandlerFn>,
     LLVMGetEnumAttributeKindForName: Binding<LLVMGetEnumAttributeKindForNameFn>,
     LLVMCreateEnumAttribute: Binding<LLVMCreateEnumAttributeFn>,
     LLVMCreateTypeAttribute: Binding<LLVMCreateTypeAttributeFn>,
@@ -776,6 +814,33 @@ impl Llvm {
     pub unsafe fn load(lib: *Library) -> &lib !LlvmErr Self {
         Llvm {
             owner: lib,
+            LLVMGetDiagInfoSeverity: lib.require("LLVMGetDiagInfoSeverity", LLVMGetDiagInfoSeverityFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMLinkModules2: lib.require("LLVMLinkModules2", LLVMLinkModules2Fn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetModuleContext: lib.require("LLVMGetModuleContext", LLVMGetModuleContextFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetTarget: lib.require("LLVMGetTarget", LLVMGetTargetFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetDataLayoutStr: lib.require("LLVMGetDataLayoutStr", LLVMGetDataLayoutStrFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMSetDataLayout: lib.require("LLVMSetDataLayout", LLVMSetDataLayoutFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMContextGetDiagnosticHandler: lib.require("LLVMContextGetDiagnosticHandler", LLVMContextGetDiagnosticHandlerFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMContextGetDiagnosticContext: lib.require("LLVMContextGetDiagnosticContext", LLVMContextGetDiagnosticContextFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMContextSetDiagnosticHandler: lib.require("LLVMContextSetDiagnosticHandler", LLVMContextSetDiagnosticHandlerFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
             LLVMGetEnumAttributeKindForName: lib.require("LLVMGetEnumAttributeKindForName", LLVMGetEnumAttributeKindForNameFn)! {
                 _ => return error LlvmErr.Symbol,
             },

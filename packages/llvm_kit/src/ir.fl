@@ -126,6 +126,7 @@ impl Context {
 }
 
 pub struct Module {
+    impl use @linker.linker;
     impl use @target.bitstream;
     impl use @thin.thin;
     impl use @intrinsics.intrinsics;

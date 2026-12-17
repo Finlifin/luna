@@ -65,6 +65,13 @@ earlier views of the module's functions, blocks, instructions and globals.
 `Module.bitcode` and `TargetMachine.assembly` return independently owned
 buffers with the same interface as object output.
 
+`Module.link_ir(text)` merges a second trusted IR module in the same context.
+Call it after target configuration and before creating debug metadata or
+running passes. An omitted triple or layout inherits its counterpart's value.
+Explicit target conflicts return `LlvmErr.Target`. Parsing, verification or
+link failures return `LlvmErr.Malformed` and preserve the original module.
+Linking invalidates earlier views of the module, just like optimization.
+
 For ThinLTO, run the requested `thinlto-pre-link` pipeline, then call
 `Module.thin_bitcode`. The ordinary LLVM-C bitcode writer omits the global
 summary index. This method pipes the bitcode through `opt -module-summary
