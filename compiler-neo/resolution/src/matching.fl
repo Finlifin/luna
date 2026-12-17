@@ -1,0 +1,151 @@
+{-
+    Structural patterns bind only the candidate's free de Bruijn slots.
+    A captured parameter is a full TypeRef. Child substitutions project
+    the parent's runtime environment to the child's actual holes.
+-}
+use luna_base.ItemRelSpan;
+use luna_pool.{MetaId, RawTermTag, TermId, TypeRef, data_is_term}
+use overlay.Candidate;
+use precision.Shape;
+use ptc.PtcProp;
+use search.{Query, Search, TrialErr}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+impl:matching Search<OA, oa, IA, ia, PA, pa>
+where
+    OA :- Allocator,
+    quote oa: lift *OA,
+    IA :- Allocator,
+    quote ia: lift *IA,
+    PA :- Allocator,
+    quote pa: lift *PA,
+{
+    fn capture(*self, slots: *Vec<?MetaId>, i: u32, value: TypeRef) -> !TrialErr void {
+        let index = i.as(usize);
+        return error TrialErr.Budget while index > self.fuel.*.as(usize) and index >= slots.len();
+        while slots.len() <= index {
+            slots.push(null);
+        }
+        let arena = self.inf.*;
+        let pool = self.unit.*.pool;
+        let empty = Vec<TypeRef>.new();
+        let ty = if value.has_runtime_env() {
+            pool.try_instantiate(value, empty.as_slice())! {
+                _ => return error TrialErr.Allocation,
+            }
+        } else {
+            value
+        }
+        if slots.get(index).unwrap() is meta? do {
+            let old = self.bound_value(meta)!;
+            return self.equivalent(old, ty);
+        }
+        let meta = arena.try_fresh_meta(pool.sort(ty.core), ItemRelSpan.SYNTHETIC)! {
+            _ => return error TrialErr.Allocation,
+        }
+        let lhs = arena.try_intern_term(.meta(meta))! {
+            _ => return error TrialErr.Allocation,
+        }
+        let rhs = arena.try_intern_term(.frozen(ty))! {
+            _ => return error TrialErr.Allocation,
+        }
+        let solved = arena.try_unify(lhs, rhs)! {
+            AllocErr.OutOfMemory => return error TrialErr.Allocation,
+            _ => return error TrialErr.Rejected,
+        }
+        return error TrialErr.Rejected while not solved;
+        slots.set(index, meta);
+    }
+
+    fn bound_value(*self, meta: MetaId) -> !TrialErr TypeRef {
+        let arena = self.inf.*;
+        let id? = arena.solution(meta) else { return error TrialErr.Rejected; }
+        let .frozen(ty)? = arena.term(id) else { return error TrialErr.Rejected; }
+        ty
+    }
+
+    fn equivalent(*self, pattern: TypeRef, value: TypeRef) -> !TrialErr void {
+        return while pattern == value;
+        return error TrialErr.Rejected while pattern.env != value.env;
+        let prop: PtcProp = self.unit.*.pool.sort(pattern.core) match {
+            .ty => .ty_eq(pattern.core, value.core),
+            .comptime_val => .val_eq(pattern.core, value.core),
+            .runtime_val => return error TrialErr.Rejected,
+        }
+        self.discharge(prop)
+    }
+
+    fn visit(*self, slots: *Vec<?MetaId>, pattern: TypeRef, value: TypeRef, binders: u32, depth: u32) -> !TrialErr void {
+        self.spend()!;
+        return error TrialErr.Budget while depth >= 128u32;
+        let pool = self.unit.*.pool;
+        let a = pattern.core;
+        let b = value.core;
+        let tag = pool.tag_of(a);
+        if tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE {
+            let (level, index, _) = pool.bound_parts(a);
+            return error TrialErr.Rejected while pool.sort(a) != pool.sort(b);
+            return self.capture(slots, index, value) while level == binders;
+        }
+        return self.equivalent(pattern, value) while tag != pool.tag_of(b);
+        let next = depth + 1u32;
+        if data_is_term(tag) {
+            let x = TermId.from_raw(pool.data_of(a)).unwrap();
+            let y = TermId.from_raw(pool.data_of(b)).unwrap();
+            return self.visit(slots, TypeRef.with_env(x, pattern.env), TypeRef.with_env(y, value.env), binders, next);
+        }
+        let n = pool.extra_slice(a).len_usize();
+        if n == 0usize {
+            if tag == RawTermTag.HOLE {
+                let empty = Vec<TypeRef>.new();
+                let x = pool.try_instantiate(pattern, empty.as_slice())! {
+                    _ => return error TrialErr.Allocation,
+                }
+                let y = pool.try_instantiate(value, empty.as_slice())! {
+                    _ => return error TrialErr.Allocation,
+                }
+                return self.equivalent(x, y);
+            }
+            return self.equivalent(TypeRef.pure_core(a), TypeRef.pure_core(b));
+        }
+        return error TrialErr.Rejected while n != pool.extra_slice(b).len_usize();
+        let inner = binders + (tag == RawTermTag.FUNCTION).select(1u32, 0u32);
+        for i in 0usize..n {
+            let x = pool.extra_word(a, i).unwrap();
+            let y = pool.extra_word(b, i).unwrap();
+            if not pool.extra_is_term(a, i) {
+                return error TrialErr.Rejected while x != y;
+                continue;
+            }
+            let left = TypeRef.with_env(TermId.from_raw(x).unwrap(), pattern.env);
+            let right = TypeRef.with_env(TermId.from_raw(y).unwrap(), value.env);
+            self.visit(slots, left, right, inner, next)!;
+        }
+    }
+
+    fn try_match(*self, q: Query, cand: Candidate, shape: Shape, depth: u32) -> !TrialErr Vec<TypeRef> {
+        let e = cand.entry;
+        var slots = Vec<?MetaId>.new();
+        self.visit(slots.ref, TypeRef.with_env(e.subject, cand.env), q.subject, 0u32, 0u32)!;
+        for i in 0usize..q.args.len() {
+            let a = self.unit.*.impl_term(e.lane, e.args.start_usize() + i)! {
+                err => return error TrialErr.InvalidImage(err),
+            }
+            self.visit(slots.ref, TypeRef.with_env(a, cand.env), q.args[i].*, 0u32, 0u32)!;
+        }
+        var inputs = Vec<TypeRef>.new();
+        for i in 0usize..slots.len().max(shape.slots.as(usize)) {
+            let meta? = slots.get(i).unwrap_or(null) else { return error TrialErr.Pending(.candidate_set(e.impl_decl.raw_u32()), 0u64); }
+            inputs.push(self.bound_value(meta)!);
+        }
+        for i in 0usize..shape.constraints.as(usize) {
+            self.spend()!;
+            let clause = self.unit.*.impl_requirement(e.lane, e.constraints.start_usize() + i)! {
+                err => return error TrialErr.InvalidImage(err),
+            }
+            self.requirement(clause, inputs.as_slice(), q.phase, depth)!;
+        }
+        inputs
+    }
+}

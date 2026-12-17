@@ -1,0 +1,287 @@
+{-
+    Build a bounded local congruence closure over the terms reachable
+    from the query and its active assumptions. TermId is never a dense
+    array index. Only typed children participate in congruence, so a
+    declaration or a numeric payload cannot alias a type. Neither normal
+    form bodies nor memory and program state predicates are evaluated.
+-}
+use luna_base.ExtraSlice;
+use luna_pool.{RawTermTag, SemanticPool, Sort, TermId, TypeRef, data_is_term}
+use ptc.{Assertion, PtcOutcome, PtcProp, PtcUnknownReason}
+use rollback_kit.RollbackVec;
+use std.collections.HashMap;
+use std.prelude.*;
+use union_find.RollbackUnionFind;
+
+struct Graph {
+    pool: ?*SemanticPool<>,
+    terms: Vec<TermId>,
+    ids: HashMap<TermId, usize>,
+    fuel: u32,
+    reason: PtcUnknownReason = .budget_exhausted,
+}
+
+impl Graph {
+    fn tick(*self) -> bool {
+        return false while self.fuel.* == 0u32;
+        self.fuel.* -= 1u32;
+        true
+    }
+
+    fn unsupported(*self) -> bool {
+        self.reason.* = .unsupported_fragment;
+        false
+    }
+
+    fn add(*self, term: TermId) -> bool {
+        return true while self.ids.get(term) matches _?;
+        return false while not self.tick();
+        let idx = self.terms.len();
+        let _ = self.ids.insert(term, idx);
+        self.terms.push(term);
+        true
+    }
+
+    fn add_args(*self, args: Slice<TypeRef>, range: ExtraSlice) -> bool {
+        return self.unsupported() while range.end_usize() > args.len();
+        for i in range.start_usize()..range.end_usize() {
+            return false while not self.add(args[i].core.*);
+        }
+        true
+    }
+
+    fn include(*self, args: Slice<TypeRef>, prop: PtcProp) -> bool {
+        if self.pool.* is pool? do {
+            prop match {
+                .ty_eq(a, b) or .ty_neq(a, b) or .val_eq(a, b) => {
+                    return self.unsupported() while not pool.contains(a) or not pool.contains(b);
+                    let required = if prop matches .val_eq(_, _) { Sort.comptime_val } else { Sort.ty }
+                    return self.unsupported() while pool.sort(a) != required or pool.sort(b) != required;
+                },
+                _ => {},
+            }
+        }
+        prop match {
+            .ty_eq(a, b) or .ty_neq(a, b) or .val_eq(a, b) => self.add(a) and self.add(b),
+            .trait_sat { subject, args: r, trait_decl: _, phase: _ } => self.add(subject.core) and self.add_args(args, r),
+            .predicate_app(_, r) => self.add_args(args, r),
+            .unsupported_fragment => self.unsupported(),
+        }
+    }
+
+    fn expand(*self) -> bool {
+        let pool? = self.pool.* else { return true; }
+        var i = 0usize;
+        while i < self.terms.len() {
+            let id = self.terms.get(i).unwrap();
+            i += 1usize;
+            return self.unsupported() while not pool.contains(id);
+            let tag = pool.tag_of(id);
+            let n = pool.extra_slice(id).len_usize();
+            return self.unsupported() while tag == RawTermTag.REACHABILITY_QUALIFIED and n == 3usize;
+            if data_is_term(tag) {
+                return false while not self.add(TermId.from_raw(pool.data_of(id)).unwrap());
+            }
+            for j in 0usize..n {
+                return false while not self.tick();
+                continue while not pool.extra_is_term(id, j);
+                return false while not self.add(TermId.from_raw(pool.extra_word(id, j).unwrap()).unwrap());
+            }
+        }
+        true
+    }
+
+    fn index(*self, term: TermId) -> usize = self.ids.get(term).unwrap();
+
+    fn same(*self, uf: *RollbackUnionFind<>, a: TermId, b: TermId) -> bool {
+        uf.connected(self.index(a), self.index(b)).unwrap()
+    }
+
+    fn congruent(*self, uf: *RollbackUnionFind<>, a: TermId, b: TermId) -> bool {
+        let p? = self.pool.* else { return false; }
+        let tag = p.tag_of(a);
+        return false while tag != p.tag_of(b);
+        let n = p.extra_slice(a).len_usize();
+        return false while n != p.extra_slice(b).len_usize();
+        if n == 0usize {
+            return p.data_of(a) == p.data_of(b) while not data_is_term(tag);
+            return self.same(uf, TermId.from_raw(p.data_of(a)).unwrap(), TermId.from_raw(p.data_of(b)).unwrap());
+        }
+        for j in 0usize..n {
+            let x = p.extra_word(a, j).unwrap();
+            let y = p.extra_word(b, j).unwrap();
+            continue while x == y;
+            return false while not p.extra_is_term(a, j) or not p.extra_is_term(b, j);
+            return false while not self.same(uf, TermId.from_raw(x).unwrap(), TermId.from_raw(y).unwrap());
+        }
+        true
+    }
+
+    fn saturate(*self, uf: *RollbackUnionFind<>) -> bool {
+        return true while self.pool.* matches null;
+        var changed = true;
+        while changed {
+            changed = false;
+            for i in 0usize..self.terms.len() {
+                for j in 0usize..i {
+                    return false while not self.tick();
+                    continue while uf.connected(i, j).unwrap();
+                    continue while not self.congruent(uf, self.terms.get(i).unwrap(), self.terms.get(j).unwrap());
+                    changed = uf.merge(i, j).unwrap() or changed;
+                }
+            }
+        }
+        true
+    }
+
+    fn same_args(*self, uf: *RollbackUnionFind<>, args: Slice<TypeRef>, x: ExtraSlice, y: ExtraSlice) -> bool {
+        return false while x.len != y.len;
+        for i in 0usize..x.len_usize() {
+            let a = args[x.start_usize() + i].*;
+            let b = args[y.start_usize() + i].*;
+            return false while a.env != b.env or not self.same(uf, a.core, b.core);
+        }
+        true
+    }
+
+    fn equivalent(*self, uf: *RollbackUnionFind<>, args: Slice<TypeRef>, a: PtcProp, b: PtcProp) -> bool {
+        (a, b) match {
+            (
+                .trait_sat { subject: x, trait_decl: t, args: u, phase: p },
+                .trait_sat { subject: y, trait_decl: s, args: v, phase: q },
+            ) => t == s and p == q and x.env == y.env and self.same(uf, x.core, y.core) and self.same_args(uf, args, u, v),
+            (.predicate_app(t, u), .predicate_app(s, v)) => t == s and self.same_args(uf, args, u, v),
+            _ => a == b,
+        }
+    }
+
+    -- Only disjoint canonical constructors refute equality. An unresolved
+    -- rigid parameter or associated projection can still acquire a proof.
+    fn disjoint(*self, a: TermId, b: TermId) -> bool {
+        let pool? = self.pool.* else { return a.is_preinterned() and b.is_preinterned() and a != b; }
+        let x = pool.tag_of(a);
+        let y = pool.tag_of(b);
+        return false while not constructor(x) or not constructor(y);
+        return true while x != y;
+        if x.is_application() {
+            return pool.extra_word(a, 0usize) != pool.extra_word(b, 0usize);
+        }
+        not data_is_term(x) and pool.extra_slice(a).len == 0u32 and pool.extra_slice(b).len == 0u32 and pool.data_of(a) != pool.data_of(b)
+    }
+}
+
+fn constructor(tag: RawTermTag) -> bool {
+    tag.raw match {
+        0u8..=17u8 or 42u8 or 45u8..=57u8 => true,
+        _ => false,
+    }
+}
+
+struct Active {
+    graph: Graph,
+    uf: RollbackUnionFind<>,
+    facts: RollbackVec<usize>,
+}
+
+impl Active {
+    fn activate(*self, facts: Slice<Assertion>, depth: u32) {
+        for i in 0usize..facts.len() {
+            let assertion = facts[i].*;
+            continue while assertion.depth > depth or assertion.prop matches .unsupported_fragment;
+            self.facts.push(i);
+            continue while assertion.wait matches _?;
+            assertion.prop match {
+                .ty_eq(a, b) or .val_eq(a, b) => {
+                    let _ = self.uf.merge(self.graph.index(a), self.graph.index(b)).unwrap();
+                },
+                _ => {},
+            }
+        }
+    }
+
+    fn distinct(*self, facts: Slice<Assertion>, a: TermId, b: TermId) -> bool {
+        for i in 0usize..self.facts.len() {
+            let assertion = facts[self.facts.get(i).unwrap()].*;
+            continue while assertion.wait matches _?;
+            let .ty_neq(x, y) = assertion.prop else { continue; }
+            return true while self.graph.same(self.uf, a, x) and self.graph.same(self.uf, b, y);
+            return true while self.graph.same(self.uf, a, y) and self.graph.same(self.uf, b, x);
+        }
+        self.graph.disjoint(a, b)
+    }
+
+    -- Test a hypothetical equality against every active disequality.
+    -- For example, F(x) != F(y) refutes x == y even though no inequality
+    -- between x and y occurs syntactically. Undo before consulting waits.
+    fn conflict(*self, facts: Slice<Assertion>, a: TermId, b: TermId) -> ?bool {
+        let left = self.graph.index(a);
+        let right = self.graph.index(b);
+        self.uf.checkpoint();
+        let _ = self.uf.merge(left, right).unwrap();
+        let answer = self.conflict_after_merge(facts);
+        self.uf.rollback().unwrap();
+        answer
+    }
+
+    fn conflict_after_merge(*self, facts: Slice<Assertion>) -> ?bool {
+        return null while not self.graph.saturate(self.uf);
+        for i in 0usize..self.facts.len() {
+            let fact = facts[self.facts.get(i).unwrap()].*;
+            continue while fact.wait.is_some();
+            let .ty_neq(x, y) = fact.prop else { continue; }
+            return true while self.graph.same(self.uf, x, y);
+        }
+        false
+    }
+
+    fn answer(*self, facts: Slice<Assertion>, args: Slice<TypeRef>, prop: PtcProp) -> PtcOutcome {
+        return .unknown(self.graph.reason.*) while not self.graph.saturate(self.uf);
+        prop match {
+            .ty_eq(a, b) or .ty_neq(a, b) or .val_eq(a, b) => {
+                let negative = prop matches .ty_neq(_, _);
+                if self.graph.same(self.uf, a, b) {
+                    return if negative { .refuted(0u32) } else { .proved(0u32) }
+                }
+                if self.distinct(facts, a, b) {
+                    return if negative { .proved(0u32) } else { .refuted(0u32) }
+                }
+                if self.facts.len() > 0usize {
+                    let contradiction? = self.conflict(facts, a, b) else { return .unknown(.budget_exhausted); }
+                    if contradiction {
+                        return if negative { .proved(0u32) } else { .refuted(0u32) }
+                    }
+                }
+            },
+            _ => {},
+        }
+        var result = PtcOutcome.unknown(.unprovable);
+        for i in 0usize..self.facts.len() {
+            let n = self.facts.get(i).unwrap();
+            let assertion = facts[n].*;
+            continue while not self.graph.equivalent(self.uf, args, assertion.prop, prop);
+            let key? = assertion.wait else { return .proved(n.as(u32)); }
+            result = .blocked { wait_key: key, observed_gen: assertion.generation }
+        }
+        result
+    }
+}
+
+fn prove_guarded(facts: Slice<Assertion>, args: Slice<TypeRef>, depth: u32, prop: PtcProp, pool: ?*SemanticPool<>, fuel: u32) -> PtcOutcome {
+    var graph = Graph { pool: pool, terms: Vec<TermId>.new(), ids: HashMap<TermId, usize>.new(), fuel: fuel }
+    return .unknown(graph.reason) while not graph.include(args, prop);
+    for i in 0usize..facts.len() {
+        let assertion = facts[i].*;
+        continue while assertion.depth > depth or assertion.prop matches .unsupported_fragment;
+        return .unknown(graph.reason) while not graph.include(args, assertion.prop);
+    }
+    return .unknown(graph.reason) while not graph.expand();
+    let count = graph.terms.len();
+    var active = Active { graph: graph, uf: RollbackUnionFind<>.new(count), facts: RollbackVec<usize>.new() }
+    active.ref.uf.checkpoint();
+    active.ref.facts.checkpoint();
+    active.activate(facts, depth);
+    let result = active.answer(facts, args, prop);
+    active.ref.facts.rollback().unwrap();
+    active.ref.uf.rollback().unwrap();
+    result
+}

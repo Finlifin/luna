@@ -10,10 +10,15 @@ pub use solver.{
     PatternViewWitness,
     ResourceTraits,
     SelectOutcome,
-    classify_resource_traits,
-    normalize_assoc_type,
-    resolve_pattern_view,
+    select_infer_impl,
     select_trait_impl,
 }
 
+use ptc_tests;
 use tests;
+
+pub use associated.normalize_assoc_type;
+pub use precision.structural_precision;
+pub use protocols.{PatternOutcome, Protocol, ResourceKind, observe_pattern_view, resolve_capability, resolve_pattern_view}
+pub use resources.{ResourceErr, classify_resource_traits}
+use protocol_tests;

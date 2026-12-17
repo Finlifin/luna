@@ -7,9 +7,13 @@
       顺序构建候选世界，绝不允许任何下游 pass 绕过 overlay 直接查全局桶。
 -}
 use luna_base.{DeclId, StagePhase}
-use luna_pool.{MetaId, TypeRef}
+use luna_body_ir.WitnessKind;
+use luna_fcu.{BLANKET, Fcu, FlimgErr, ImplEntry, ImplPhase, NAMED}
+use luna_pool.{MetaId, RuntimeEnvId, TypeRef}
+use protocols.{Protocol, Registration}
 use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
+use two_phase.phase_of;
 
 pub enum WaitKey {
     meta_var(MetaId),
@@ -25,6 +29,7 @@ pub struct LocalImplEntry {
     pub trait_decl: DeclId,
     pub subject: TypeRef,
     pub phase: StagePhase,
+    pub header: ?ImplEntry = null,
 }
 
 derive Clone, Copy, Eq, Debug for LocalImplEntry;
@@ -34,6 +39,7 @@ pub struct CallerAssumption {
     pub trait_decl: DeclId,
     pub subject: TypeRef,
     pub phase: StagePhase,
+    pub header: ?ImplEntry = null,
 }
 
 derive Clone, Copy, Eq, Debug for CallerAssumption;
@@ -42,6 +48,7 @@ pub struct OverlayMark {
     pub local_len: usize,
     pub mounted_len: usize,
     pub assumption_len: usize,
+    pub binding_len: usize,
 }
 
 derive Clone, Copy, Eq, Debug for OverlayMark;
@@ -52,6 +59,7 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
+    bindings: Vec<Registration, .A = A, .allocator = allocator>,
     local_impls: Vec<LocalImplEntry, .A = A, .allocator = allocator>,
     mounted_named: Vec<DeclId, .A = A, .allocator = allocator>,
     assumptions: Vec<CallerAssumption, .A = A, .allocator = allocator>,
@@ -65,6 +73,7 @@ where
 {
     pub fn new() -> Self {
         Self {
+            bindings: Vec<Registration, .A = A, .allocator = alloc>.new(),
             local_impls: Vec<LocalImplEntry, .A = A, .allocator = alloc>.new(),
             mounted_named: Vec<DeclId, .A = A, .allocator = alloc>.new(),
             assumptions: Vec<CallerAssumption, .A = A, .allocator = alloc>.new(),
@@ -72,17 +81,23 @@ where
     }
 
     pub fn checkpoint(*self) -> OverlayMark {
-        OverlayMark { local_len: self.local_impls.len(), mounted_len: self.mounted_named.len(), assumption_len: self.assumptions.len() }
+        OverlayMark {
+            local_len: self.local_impls.len(),
+            mounted_len: self.mounted_named.len(),
+            assumption_len: self.assumptions.len(),
+            binding_len: self.bindings.len(),
+        }
     }
 
     pub spec fn state_view(*self) -> MemoryView {
-        union_view(self.local_impls.buffer(), self.mounted_named.buffer(), self.assumptions.buffer())
+        union_view(self.bindings.buffer(), self.local_impls.buffer(), self.mounted_named.buffer(), self.assumptions.buffer())
     }
 
     pub fn rollback(*self, mark: OverlayMark)
     where
         outcomes modify(self) and kill(self.state_view()) and read(.heap) and write(.heap) and kill(.heap) and system(),
     {
+        self.bindings.truncate(mark.binding_len);
         self.local_impls.truncate(mark.local_len);
         self.mounted_named.truncate(mark.mounted_len);
         self.assumptions.truncate(mark.assumption_len);
@@ -91,4 +106,103 @@ where
     pub fn local_count(*self) -> usize = self.local_impls.len();
     pub fn mounted_count(*self) -> usize = self.mounted_named.len();
     pub fn assumption_count(*self) -> usize = self.assumptions.len();
+
+    pub fn push_local_impl(*self, value: LocalImplEntry) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.state_view(), .heap) and system(),
+    {
+        self.local_impls.push(value)
+    }
+
+    pub fn mount_named_impl(*self, value: DeclId) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.state_view(), .heap) and system(),
+    {
+        self.mounted_named.push(value)
+    }
+
+    pub fn push_assumption(*self, value: CallerAssumption) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.state_view(), .heap) and system(),
+    {
+        self.assumptions.push(value)
+    }
+
+    pub fn register(*self, key: Protocol, decl: DeclId) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.state_view(), .heap) and system(),
+    {
+        self.bindings.push(Registration { key: key, decl: decl })
+    }
+
+    fn lookup(*self, key: Protocol) -> ?DeclId {
+        let n = self.bindings.len();
+        for i in 0usize..n {
+            let binding = self.bindings.get(n - 1usize - i).unwrap();
+            return binding.decl while binding.key == key;
+        }
+        null
+    }
+
+    fn collect(*self, fcu: *Fcu<>, id: DeclId, head: ?u32) -> !FlimgErr Vec<Candidate> {
+        var output = Vec<Candidate>.new();
+        for i in 0usize..self.local_count() {
+            let e = self.local_impls.get(self.local_count() - i - 1usize).unwrap();
+            continue while e.trait_decl != id;
+            let decl? = DeclId.new(e.local_id) else { return error FlimgErr.InvalidHandle; }
+            let header = e.header.unwrap_or(ImplEntry { impl_decl: decl, trait_decl: id, subject: e.subject.core, phase: phase_of(e.phase) });
+            output.push(Candidate { entry: header, kind: .local_impl(e.local_id), env: e.subject.env, layer: 0u8 });
+        }
+        for i in 0usize..self.mounted_count() {
+            let name = self.mounted_named.get(i).unwrap();
+            for j in 0usize..=fcu.mounted_image_count() {
+                add_bucket(output.ref, fcu, lane(j), id, name, NAMED)!;
+            }
+        }
+        for i in 0usize..self.assumption_count() {
+            let a = self.assumptions.get(i).unwrap();
+            continue while a.trait_decl != id;
+            let decl? = DeclId.new(a.assumption_id) else { return error FlimgErr.InvalidHandle; }
+            let header = a.header.unwrap_or(ImplEntry { impl_decl: decl, trait_decl: id, subject: a.subject.core, phase: phase_of(a.phase) });
+            output.push(Candidate { entry: header, kind: .caller_assumption(a.assumption_id), env: a.subject.env, layer: 2u8 });
+        }
+        for j in 0usize..=fcu.mounted_image_count() {
+            if head is tag? do {
+                add_bucket(output.ref, fcu, lane(j), id, id, tag)!;
+            } else {
+                for tag in 0u32..72u32 {
+                    add_bucket(output.ref, fcu, lane(j), id, id, tag)!;
+                }
+            }
+            add_bucket(output.ref, fcu, lane(j), id, id, BLANKET)!;
+        }
+        output
+    }
+}
+
+struct Candidate {
+    entry: ImplEntry,
+    kind: WitnessKind,
+    env: RuntimeEnvId,
+    layer: u8,
+}
+
+derive Clone, Copy for Candidate;
+
+fn lane(i: usize) -> u8 = if i == 0usize { 0u8 } else { (127usize + i).as(u8) }
+
+fn add_bucket(out: *Vec<Candidate>, fcu: *Fcu<>, source: u8, trait_decl: DeclId, key: DeclId, head: u32) -> !FlimgErr void {
+    let range = fcu.impl_bucket(source, key, head)!;
+    for i in range.start_usize()..range.end_usize() {
+        let entry = fcu.impl_entry(source, i)!;
+        continue while entry.trait_decl != trait_decl or entry.inherent;
+        let named = head == NAMED;
+        continue while named != entry.name.is_some() or (named and key != entry.impl_decl);
+        let kind: WitnessKind = if named { .mounted_named_impl(key) } else { .frozen_impl(entry.impl_decl) }
+        out.push(Candidate { entry: entry, kind: kind, env: RuntimeEnvId.EMPTY, layer: named.select(1u8, 3u8) });
+    }
 }

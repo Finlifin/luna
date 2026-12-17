@@ -11,11 +11,16 @@
       供 `elab`、`comptime`、`verify`、`iir` 共用，彻底根除 `fcu_verify` 双份分类器。
 -}
 use luna_base.{DeclId, ExtraSlice, StagePhase}
+use luna_body_ir.{BodyErr, BodyIrBuilder, RuntimeDelivery}
 use luna_body_ir.{BodyWitnessRecord, WitnessKind}
+use luna_fcu.FlimgErr;
 use luna_fcu.{Fcu, PerThread}
+use luna_pool.{FreezeErr, InferTermId}
 use luna_pool.{InferenceArena, TermId, TypeRef}
 use overlay.{ImplOverlay, WaitKey}
 use ptc.PtcSolver;
+use search.{Query, Search}
+use std.mem.AllocErr;
 use std.mem.Allocator;
 use std.prelude.*;
 
@@ -72,6 +77,9 @@ pub enum SelectOutcome {
     ambiguous { candidate_count: u16 },
     missing_phase { impl_decl: DeclId, expected: StagePhase },
     no_matching_impl,
+    invalid_image(FlimgErr),
+    invalid_witness(BodyErr),
+    allocation_failed,
     budget_exceeded,
 }
 
@@ -82,6 +90,9 @@ pub enum AssocOutcome {
     rigid_projection(TypeRef),
     blocked { wait_key: WaitKey, observed_gen: u64 },
     not_found,
+    cycle,
+    budget_exceeded,
+    selection_failed(SelectOutcome),
 }
 
 derive Clone, Copy, Eq, Debug for AssocOutcome;
@@ -93,106 +104,66 @@ pub struct PatternViewWitness {
 
 derive Clone, Copy, Eq, Debug for PatternViewWitness;
 
--- TODO(luna-impl): 统一实现结构精度检索、候选试探、requires 放电、两相匹配与 witness 构造
+-- Passing a builder commits one witness. Omitting it is an observation
+-- only and does not allocate offsets in a second witness table.
 pub fn select_trait_impl(
     pt: *PerThread<fcu>,
     subject: TypeRef,
     trait_decl: DeclId,
     trait_args: Slice<TypeRef>,
     phase: StagePhase,
-    overlay: *ImplOverlay<.A = OA, .allocator = oalloc>,
-    inf: *InferenceArena<.A = IA, .allocator = ialloc>,
-    ptc: *PtcSolver<.A = PA, .allocator = palloc>,
+    overlay: *ImplOverlay<.A = OA, .allocator = oa>,
+    inf: *InferenceArena<.A = IA, .allocator = ia>,
+    ptc: *PtcSolver<.A = PA, .allocator = pa>,
+    .builder: ?*BodyIrBuilder<> = null,
+    .delivery: ?Slice<RuntimeDelivery> = null,
+    .fuel: u32 = 65536u32,
 ) -> SelectOutcome
 where
     quote fcu: *Fcu,
-    OA: Type,
-    requires OA :- Allocator,
-    quote oalloc: lift *OA,
-    IA: Type,
-    requires IA :- Allocator,
-    quote ialloc: lift *IA,
-    PA: Type,
-    requires PA :- Allocator,
-    quote palloc: lift *PA,
+    OA :- Allocator,
+    quote oa: lift *OA,
+    IA :- Allocator,
+    quote ia: lift *IA,
+    PA :- Allocator,
+    quote pa: lift *PA,
 {
-    let _ = pt;
-    let _ = subject;
-    let _ = trait_decl;
-    let _ = trait_args;
-    let _ = phase;
-    let _ = overlay;
-    let _ = inf;
-    let _ = ptc;
-    builtin.control.runtime_abort()
+    var search = Search<OA, oa, IA, ia, PA, pa> { unit: fcu, world: overlay, inf: inf, ptc: ptc, fuel: fuel }
+
+    let query = Query { subject: subject, trait_decl: trait_decl, args: trait_args, phase: phase }
+    search.select(query, builder, delivery)
 }
 
--- TODO(luna-impl): 关联类型归一（统一复用 select_trait_impl，绝不绕过 ImplOverlay）
-pub fn normalize_assoc_type(
+pub fn select_infer_impl(
     pt: *PerThread<fcu>,
-    subject: TypeRef,
+    subject: InferTermId,
     trait_decl: DeclId,
-    assoc_idx: u16,
+    trait_args: Slice<TypeRef>,
     phase: StagePhase,
-    overlay: *ImplOverlay<.A = OA, .allocator = oalloc>,
-    inf: *InferenceArena<.A = IA, .allocator = ialloc>,
-    ptc: *PtcSolver<.A = PA, .allocator = palloc>,
-) -> AssocOutcome
+    overlay: *ImplOverlay<.A = OA, .allocator = oa>,
+    inf: *InferenceArena<.A = IA, .allocator = ia>,
+    ptc: *PtcSolver<.A = PA, .allocator = pa>,
+    .builder: ?*BodyIrBuilder<> = null,
+    .delivery: ?Slice<RuntimeDelivery> = null,
+    .fuel: u32 = 65536u32,
+) -> SelectOutcome
 where
     quote fcu: *Fcu,
-    OA: Type,
-    requires OA :- Allocator,
-    quote oalloc: lift *OA,
-    IA: Type,
-    requires IA :- Allocator,
-    quote ialloc: lift *IA,
-    PA: Type,
-    requires PA :- Allocator,
-    quote palloc: lift *PA,
+    OA :- Allocator,
+    quote oa: lift *OA,
+    IA :- Allocator,
+    quote ia: lift *IA,
+    PA :- Allocator,
+    quote pa: lift *PA,
 {
-    let _ = pt;
-    let _ = subject;
-    let _ = trait_decl;
-    let _ = assoc_idx;
-    let _ = phase;
-    let _ = overlay;
-    let _ = inf;
-    let _ = ptc;
-    builtin.control.runtime_abort()
-}
+    var search = Search<OA, oa, IA, ia, PA, pa> { unit: fcu, world: overlay, inf: inf, ptc: ptc, fuel: fuel }
 
--- TODO(luna-impl): 统一模式视图协议与 Stable* 标记解析
-pub fn resolve_pattern_view(
-    pt: *PerThread<fcu>,
-    scrutinee: TypeRef,
-    proto: PatternProtoKind,
-    phase: StagePhase,
-    overlay: *ImplOverlay<.A = OA, .allocator = oalloc>,
-) -> ?PatternViewWitness
-where
-    quote fcu: *Fcu,
-    OA: Type,
-    requires OA :- Allocator,
-    quote oalloc: lift *OA,
-{
-    let _ = pt;
-    let _ = scrutinee;
-    let _ = proto;
-    let _ = phase;
-    let _ = overlay;
-    builtin.control.runtime_abort()
-}
-
--- TODO(luna-impl): 全编译器唯一资源属性分类器（Copy/Clone/Linear/Once/Drop/Send/Sync）
-pub fn classify_resource_traits(pt: *PerThread<fcu>, ty: TypeRef, overlay: *ImplOverlay<.A = OA, .allocator = oalloc>) -> ResourceTraits
-where
-    quote fcu: *Fcu,
-    OA: Type,
-    requires OA :- Allocator,
-    quote oalloc: lift *OA,
-{
-    let _ = pt;
-    let _ = ty;
-    let _ = overlay;
-    builtin.control.runtime_abort()
+    return .budget_exceeded while fuel == 0u32;
+    let ty = inf.try_freeze_to_type_ref(fcu.pool, subject, u32.MAX)! {
+        FreezeErr.UnresolvedMeta(id) => return search.inspect_open(subject, trait_decl, trait_args, id),
+        AllocErr.OutOfMemory => return .allocation_failed,
+        _ => return .no_matching_impl,
+    }
+    let query = Query { subject: ty, trait_decl: trait_decl, args: trait_args, phase: phase }
+    search.select(query, builder, delivery)
 }

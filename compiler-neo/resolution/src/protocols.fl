@@ -1,0 +1,124 @@
+{-
+    Protocol names are bound to declaration identities by the session.
+    Resolving a protocol never derives a trait ID from spelling, tag
+    number, or a fixed sysroot insertion order.
+-}
+use luna_base.DeclId;
+use solver.{CapabilityKind, PatternProtoKind}
+use std.prelude.*;
+
+pub enum ResourceKind {
+    copy,
+    clone,
+    linear,
+    once,
+    drop,
+    send,
+    sync,
+}
+
+derive Clone, Copy, Eq, Debug for ResourceKind;
+
+pub enum Protocol {
+    pattern(PatternProtoKind),
+    stable(PatternProtoKind),
+    capability(CapabilityKind),
+    resource(ResourceKind),
+}
+
+derive Clone, Copy, Eq, Debug for Protocol;
+
+struct Registration {
+    key: Protocol,
+    decl: DeclId,
+}
+
+derive Clone, Copy for Registration;
+
+use luna_base.StagePhase;
+use luna_body_ir.{BodyIrBuilder, RuntimeDelivery}
+use luna_fcu.{Fcu, PerThread}
+use luna_pool.{InferenceArena, TypeRef}
+use overlay.ImplOverlay;
+use ptc.PtcSolver;
+use solver.{PatternViewWitness, SelectOutcome, select_trait_impl}
+use std.mem.Allocator;
+
+pub enum PatternOutcome {
+    resolved(PatternViewWitness),
+    rejected(SelectOutcome),
+}
+
+derive Clone, Copy, Eq, Debug for PatternOutcome;
+
+pub fn observe_pattern_view(
+    pt: *PerThread<fcu>,
+    scrutinee: TypeRef,
+    proto: PatternProtoKind,
+    phase: StagePhase,
+    overlay: *ImplOverlay<.A = OA, .allocator = oa>,
+    .args: ?Slice<TypeRef> = null,
+    .builder: ?*BodyIrBuilder<> = null,
+    .delivery: ?Slice<RuntimeDelivery> = null,
+) -> PatternOutcome where quote fcu: *Fcu, OA :- Allocator, quote oa: lift *OA {
+    let iface? = overlay.lookup(.pattern(proto)) else { return .rejected(.no_matching_impl); }
+    var inf = InferenceArena<>.new();
+    var ptc = PtcSolver<>.new();
+    let empty = Vec<TypeRef>.new();
+    let inputs = args.unwrap_or(empty.as_slice());
+    var stable = false;
+    if overlay.lookup(.stable(proto)) is marker? do {
+        let status = select_trait_impl(pt, scrutinee, marker, inputs, phase, overlay, inf.ref, ptc.ref);
+        status match {
+            .selected(_) => stable = true,
+            .no_matching_impl => {},
+            _ => return .rejected(status),
+        }
+    }
+    let hit = select_trait_impl(pt, scrutinee, iface, inputs, phase, overlay, inf.ref, ptc.ref, .builder = builder, .delivery = delivery);
+    let .selected(w) = hit else { return .rejected(hit); }
+    PatternOutcome.resolved(PatternViewWitness { witness: w, is_stable: stable })
+}
+
+pub fn resolve_pattern_view(
+    pt: *PerThread<fcu>,
+    scrutinee: TypeRef,
+    proto: PatternProtoKind,
+    phase: StagePhase,
+    overlay: *ImplOverlay<.A = OA, .allocator = oa>,
+    .args: ?Slice<TypeRef> = null,
+    .builder: ?*BodyIrBuilder<> = null,
+    .delivery: ?Slice<RuntimeDelivery> = null,
+) -> ?PatternViewWitness where quote fcu: *Fcu, OA :- Allocator, quote oa: lift *OA {
+    let result = observe_pattern_view(pt, scrutinee, proto, phase, overlay, .args = args, .builder = builder, .delivery = delivery);
+    let .resolved(w) = result else { return null; }
+    w
+}
+
+pub fn resolve_capability(
+    pt: *PerThread<fcu>,
+    subject: TypeRef,
+    cap: CapabilityKind,
+    phase: StagePhase,
+    overlay: *ImplOverlay<.A = OA, .allocator = oa>,
+    .args: ?Slice<TypeRef> = null,
+    .builder: ?*BodyIrBuilder<> = null,
+    .delivery: ?Slice<RuntimeDelivery> = null,
+) -> SelectOutcome where quote fcu: *Fcu, OA :- Allocator, quote oa: lift *OA {
+    let iface? = overlay.lookup(.capability(cap)) else { return .no_matching_impl; }
+    let empty = Vec<TypeRef>.new();
+    var inf = InferenceArena<>.new();
+    var ptc = PtcSolver<>.new();
+    select_trait_impl(
+        pt,
+        subject,
+        iface,
+        args.unwrap_or(empty.as_slice()),
+        phase,
+        overlay,
+        inf.ref,
+        ptc.ref,
+        .builder = builder,
+        .delivery = delivery,
+    )
+}

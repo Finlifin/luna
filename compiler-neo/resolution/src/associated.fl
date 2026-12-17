@@ -1,0 +1,119 @@
+{-
+    Member position selects a published associated slot. Chained projections
+    contain the actual interface and member declarations, so every step
+    re-enters the same ordered candidate search. Rigid projections retain
+    their structural term, with no dependency on a selected impl identity.
+-}
+use luna_base.{DeclId, StagePhase}
+use luna_fcu.{Fcu, PerThread}
+use luna_pool.{InferenceArena, RawTermTag, SemanticPool, TermId, TypeRef}
+use overlay.ImplOverlay;
+use ptc.PtcSolver;
+use search.{Query, Search}
+use solver.{AssocOutcome, SelectOutcome}
+use std.mem.Allocator;
+use std.prelude.*;
+
+struct Projection {
+    subject: TypeRef,
+    iface: DeclId,
+    index: usize,
+    args: Vec<TypeRef>,
+    original: ?TypeRef = null,
+}
+
+fn project(pool: *SemanticPool<>, source: TypeRef, index: usize) -> ?TypeRef {
+    let raw? = pool.extra_word(source.core, index) else { return null; }
+    let id? = TermId.from_raw(raw) else { return null; }
+    let empty = Vec<TypeRef>.new();
+    pool.try_instantiate(TypeRef.with_env(id, source.env), empty.as_slice()).unwrap()
+}
+
+fn decode(unit: *Fcu<>, source: TypeRef) -> ?Projection {
+    let pool = unit.pool;
+    let id = source.core;
+    let iface? = DeclId.new(pool.extra_word(id, 0usize).unwrap()) else { return null; }
+    let member? = DeclId.new(pool.extra_word(id, 1usize).unwrap()) else { return null; }
+    let meta = unit.metadata(iface)! {
+        _ => return null,
+    }
+    for i in 0usize..meta.associated.len_usize() {
+        let item = unit.associated(iface, i)! {
+            _ => return null,
+        }
+        continue while member != item;
+        var args = Vec<TypeRef>.new();
+        for j in 4usize..pool.extra_slice(id).len_usize() {
+            let arg? = project(pool, source, j) else { return null; }
+            args.push(arg);
+        }
+        let sub? = project(pool, source, 2usize) else { return null; }
+        return Projection { subject: sub, iface: iface, index: i, args: args, original: source }
+    }
+    null
+}
+
+fn preserve(unit: *Fcu<>, projection: *Projection) -> AssocOutcome {
+    let tag = unit.pool.tag_of(projection.subject.core.*);
+    return .not_found while tag != RawTermTag.RIGID_TYPE and tag != RawTermTag.BOUND and tag != RawTermTag.BOUND_LARGE;
+    if projection.original.* is value? do {
+        return .rigid_projection(value);
+    }
+    let member = unit.associated(projection.iface.*, projection.index.*)! {
+        _ => return .not_found,
+    }
+    let raw = [projection.iface.*.raw_u32(), member.raw_u32(), projection.subject.core.*.raw_u32(), 0u32];
+    let id = unit.pool.intern(RawTermTag.ASSOCIATED_TYPE, 0u32, raw.as_slice());
+    AssocOutcome.rigid_projection(TypeRef.with_env(id, projection.subject.env.*))
+}
+
+pub fn normalize_assoc_type(
+    pt: *PerThread<fcu>,
+    subject: TypeRef,
+    trait_decl: DeclId,
+    assoc_idx: u16,
+    phase: StagePhase,
+    overlay: *ImplOverlay<.A = OA, .allocator = oa>,
+    inf: *InferenceArena<.A = IA, .allocator = ia>,
+    ptc: *PtcSolver<.A = PA, .allocator = pa>,
+    .fuel: u32 = 65536u32,
+) -> AssocOutcome
+where
+    quote fcu: *Fcu,
+    OA :- Allocator,
+    quote oa: lift *OA,
+    IA :- Allocator,
+    quote ia: lift *IA,
+    PA :- Allocator,
+    quote pa: lift *PA,
+{
+    var search = Search<OA, oa, IA, ia, PA, pa> { unit: fcu, world: overlay, inf: inf, ptc: ptc, fuel: fuel }
+    var path = Vec<TypeRef>.new();
+    var current = Projection { subject: subject, iface: trait_decl, index: assoc_idx.as(usize), args: Vec<TypeRef>.new() }
+    for _ in 0usize..64usize {
+        let query = Query { subject: current.subject, trait_decl: current.iface, args: current.args.as_slice(), phase: phase }
+        let pick = search.choose(query, 0u32);
+        pick.outcome match {
+            .selected(_) => {},
+            .blocked { wait_key, observed_gen, ... } => return .blocked { wait_key: wait_key, observed_gen: observed_gen },
+            .no_matching_impl => return preserve(fcu, current.ref),
+            .budget_exceeded => return .budget_exceeded,
+            _ => return .selection_failed(pick.outcome),
+        }
+        let e? = pick.entry else { return .not_found; }
+        return preserve(fcu, current.ref) while current.index >= e.assoc_types.len_usize();
+        let slot = e.assoc_types.start_usize() + current.index;
+        let term = fcu.impl_term(e.lane, slot)! {
+            err => return .selection_failed(.invalid_image(err)),
+        }
+        let result = fcu.pool.subst_term(term, pick.inputs.as_slice());
+        return .normalized(result) while fcu.pool.tag_of(result.core) != RawTermTag.ASSOCIATED_TYPE;
+        for i in 0usize..path.len() {
+            return .cycle while path.get(i) == result;
+        }
+        path.push(result);
+        let next? = decode(fcu, result) else { return .not_found; }
+        current = next;
+    }
+    AssocOutcome.budget_exceeded
+}

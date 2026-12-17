@@ -1,4 +1,4 @@
-use overlay.ImplOverlay;
+use overlay.{CallerAssumption, ImplOverlay, LocalImplEntry}
 use ptc.PtcSolver;
 use solver.ResourceTraits;
 use std.prelude.*;
@@ -13,4 +13,163 @@ test resolution_layouts_and_checkpoints {
     var ptc = PtcSolver<>.new();
     let pm = ptc.checkpoint();
     ptc.rollback(pm);
+}
+
+use luna_base.{DeclId, ItemRelSpan, SymId, TargetSpec}
+use luna_body_ir.{BodyIrBuilder, WitnessIdx}
+use luna_fcu.{BLANKET, Fcu, ImplEntry, ImplIndexBuilder, ImplRequirement, PerThread}
+use luna_pool.{InferenceArena, RawTermTag, RuntimeEnvId, SemanticPool, TermId, TypeRef}
+use precision.structural_precision;
+use solver.{SelectOutcome, select_infer_impl, select_trait_impl}
+
+fn id(n: u32) -> DeclId = DeclId.new(n).unwrap();
+fn ty(term: TermId) -> TypeRef = TypeRef.pure_core(term);
+
+fn app(pool: *SemanticPool<>, arg: TermId) -> TermId {
+    let args = [arg];
+    pool.application(RawTermTag.NOMINAL, id(1u32), args.as_slice())
+}
+
+fn witness(answer: SelectOutcome) -> DeclId {
+    let .selected(w) = answer else { std.panic.panic("expected successful selection"); }
+    w.kind match {
+        .frozen_impl(d) or .mounted_named_impl(d) => d,
+        _ => std.panic.panic("expected indexed candidate"),
+    }
+}
+
+test deferred_specialization_and_committed_substitution {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let pool = unit.ref.pool;
+    let iface = id(2u32);
+    let mut_t = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let generic = app(pool, mut_t);
+    let concrete = app(pool, TermId.TY_I32);
+    let mut_head = RawTermTag.NOMINAL.raw.as(u32);
+    var index = ImplIndexBuilder.new();
+    let wide = ImplEntry { impl_decl: id(10u32), trait_decl: iface, subject: generic, phase: .two_phase, params: 1u32 }
+    let exact = ImplEntry { impl_decl: id(11u32), trait_decl: iface, subject: concrete, phase: .runtime }
+    std.panic.assert(index.add(mut_head, wide));
+    std.panic.assert(index.add(mut_head, exact));
+    unit.ref.impl_index.* = index.freeze();
+    var inf = InferenceArena<>.new();
+    let unknown = inf.fresh_meta(.ty, ItemRelSpan.SYNTHETIC);
+    let pending = inf.try_intern_term(.meta(unknown)).unwrap();
+    let inputs = [pending];
+    let root = inf.try_instantiate(generic, RuntimeEnvId.EMPTY, inputs.as_slice()).unwrap();
+    let mark = inf.checkpoint();
+    var overlay = ImplOverlay<>.new();
+    var ptc = PtcSolver<>.new();
+    let empty = Vec<TypeRef>.new();
+    var pt = PerThread<unit.ref>.new(0u8);
+    let wait = select_infer_impl(pt.ref, root, iface, empty.as_slice(), .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+    let .blocked { wait_key: .meta_var(meta), observed_gen: g, higher_precision_pending: true } = wait else { std.panic.panic("required wait"); }
+    std.panic.assert_eq(meta, unknown);
+    std.panic.assert_eq(g, inf.generation(meta).as(u64));
+    let i = inf.try_intern_term(.frozen(ty(TermId.TY_I32))).unwrap();
+    inf.try_assign(unknown, i).unwrap();
+    let hit = select_infer_impl(pt.ref, root, iface, empty.as_slice(), .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+    std.panic.assert_eq(witness(hit), exact.impl_decl);
+    let phase = select_trait_impl(pt.ref, ty(concrete), iface, empty.as_slice(), .comptime_phase, overlay.ref, inf.ref, ptc.ref);
+    std.panic.assert_eq(phase, SelectOutcome.missing_phase { impl_decl: exact.impl_decl, expected: .comptime_phase });
+    inf.rollback(mark);
+    let u = inf.try_intern_term(.frozen(ty(TermId.TY_U64))).unwrap();
+    inf.try_assign(unknown, u).unwrap();
+    var builder = BodyIrBuilder<>.new(id(7u32));
+    let before = inf.checkpoint();
+    let fallback = select_infer_impl(pt.ref, root, iface, empty.as_slice(), .runtime_phase, overlay.ref, inf.ref, ptc.ref, .builder = builder.ref);
+    std.panic.assert_eq(witness(fallback), wide.impl_decl);
+    std.panic.assert_eq(inf.checkpoint(), before);
+    std.panic.assert_eq(ptc.scope_depth(), 0u32);
+    let slot = builder.ref.body.witness_of(WitnessIdx.new(0u32).unwrap()).unwrap();
+    std.panic.assert_eq(slot.impl_subst.len, 2u32);
+    std.panic.assert_eq(builder.ref.body.extra_slice()[slot.impl_subst.start_usize()].*, TermId.TY_U64.raw_u32());
+    std.panic.assert_eq(fallback, SelectOutcome.selected(slot));
+}
+
+test uniform_precision_and_equal_rank_ambiguity {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let pool = unit.ref.pool;
+    let t = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let nested = app(pool, t);
+    let mixed = [nested, t];
+    let deeper = [nested, TermId.TY_U8];
+    let shallow_pair = pool.application(RawTermTag.NOMINAL, id(3u32), mixed.as_slice());
+    let deep_pair = pool.application(RawTermTag.NOMINAL, id(3u32), deeper.as_slice());
+    std.panic.assert_eq(structural_precision(pool, t), 0u32);
+    std.panic.assert_eq(structural_precision(pool, shallow_pair), 1u32);
+    std.panic.assert_eq(structural_precision(pool, deep_pair), 2u32);
+    let iface = id(4u32);
+    var index = ImplIndexBuilder.new();
+    let requirements = [ImplRequirement.equal(t, TermId.TY_U8)];
+    let clauses = index.requirements(requirements.as_slice());
+    let wide = ImplEntry { impl_decl: id(10u32), trait_decl: iface, subject: t, phase: .two_phase, params: 1u32 }
+    let also = ImplEntry { impl_decl: id(11u32), trait_decl: iface, subject: t, phase: .two_phase, params: 1u32, constraints: clauses }
+    std.panic.assert(index.add(BLANKET, wide));
+    std.panic.assert(index.add(BLANKET, also));
+    unit.ref.impl_index.* = index.freeze();
+    var pt = PerThread<unit.ref>.new(0u8);
+    var inf = InferenceArena<>.new();
+    var overlay = ImplOverlay<>.new();
+    var ptc = PtcSolver<>.new();
+    let empty = Vec<TypeRef>.new();
+    let conflict = select_trait_impl(pt.ref, ty(TermId.TY_U8), iface, empty.as_slice(), .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+    std.panic.assert_eq(conflict, SelectOutcome.ambiguous { candidate_count: 2u16 });
+    let hit = select_trait_impl(pt.ref, ty(TermId.TY_I32), iface, empty.as_slice(), .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+    std.panic.assert_eq(witness(hit), wide.impl_decl);
+    std.panic.assert_eq(ptc.checkpoint().prop_len, 0usize);
+}
+
+test overlay_precedence_mount_and_rollback {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let iface = id(9u32);
+    let sub = ty(TermId.TY_BOOL);
+    var index = ImplIndexBuilder.new();
+    let global = ImplEntry { impl_decl: id(30u32), trait_decl: iface, subject: sub.core, phase: .runtime }
+    let named = ImplEntry { impl_decl: id(31u32), trait_decl: iface, subject: sub.core, phase: .runtime, name: SymId.new(3u32).unwrap() }
+    let head = unit.ref.pool.tag_of(sub.core).raw.as(u32);
+    std.panic.assert(index.add(head, global));
+    std.panic.assert(index.add(head, named));
+    unit.ref.impl_index.* = index.freeze();
+    var pt = PerThread<unit.ref>.new(0u8);
+    var inf = InferenceArena<>.new();
+    var overlay = ImplOverlay<>.new();
+    var ptc = PtcSolver<>.new();
+    let empty = Vec<TypeRef>.new();
+    let begin = overlay.checkpoint();
+    overlay.push_assumption(CallerAssumption { assumption_id: 4u32, trait_decl: iface, subject: sub, phase: .runtime_phase });
+    let assumption = select_trait_impl(pt.ref, sub, iface, empty.as_slice(), .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+    let .selected(a) = assumption else { std.panic.panic("assumption"); }
+    std.panic.assert(a.kind matches .caller_assumption(4u32));
+    overlay.mount_named_impl(named.impl_decl);
+    let mid = overlay.checkpoint();
+    overlay.push_local_impl(LocalImplEntry { local_id: 2u32, trait_decl: iface, subject: sub, phase: .runtime_phase });
+    let trial = select_trait_impl(pt.ref, sub, iface, empty.as_slice(), .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+    let .selected(w) = trial else { std.panic.panic("local"); }
+    std.panic.assert(w.kind matches .local_impl(2u32));
+    overlay.rollback(mid);
+    let chosen = select_trait_impl(pt.ref, sub, iface, empty.as_slice(), .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+    std.panic.assert_eq(witness(chosen), named.impl_decl);
+    overlay.rollback(begin);
+    let final_choice = select_trait_impl(pt.ref, sub, iface, empty.as_slice(), .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+    std.panic.assert_eq(witness(final_choice), global.impl_decl);
+}
+
+test complementary_phases_are_one_relation {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let iface = id(12u32);
+    let scalar = TermId.TY_U8;
+    var index = ImplIndexBuilder.new();
+    std.panic.assert(index.add(0u32, ImplEntry { impl_decl: id(8u32), trait_decl: iface, subject: scalar, phase: .runtime }));
+    std.panic.assert(index.add(0u32, ImplEntry { impl_decl: id(9u32), trait_decl: iface, subject: scalar, phase: .compile_time }));
+    unit.ref.impl_index.* = index.freeze();
+    var pt = PerThread<unit.ref>.new(0u8);
+    var overlay = ImplOverlay<>.new();
+    var inf = InferenceArena<>.new();
+    var ptc = PtcSolver<>.new();
+    let empty = Vec<TypeRef>.new();
+    let r = select_trait_impl(pt.ref, ty(scalar), iface, empty.as_slice(), .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+    let c = select_trait_impl(pt.ref, ty(scalar), iface, empty.as_slice(), .comptime_phase, overlay.ref, inf.ref, ptc.ref);
+    std.panic.assert_eq(witness(r), id(8u32));
+    std.panic.assert_eq(witness(c), id(9u32));
 }

@@ -1,0 +1,42 @@
+{-
+    Check phase only after structural competition. Complementary halves
+    require the same normalized subject, interface instance and conditions.
+    Shared associated declarations must agree before pairing.
+-}
+use luna_base.StagePhase;
+use luna_fcu.{Fcu, FlimgErr, ImplEntry, ImplPhase}
+use overlay.Candidate;
+use std.prelude.*;
+
+fn phase_of(stage: StagePhase) -> ImplPhase {
+    stage match {
+        .runtime_phase => .runtime,
+        .comptime_phase => .compile_time,
+    }
+}
+
+fn available(phase: ImplPhase, stage: StagePhase) -> bool = phase == ImplPhase.two_phase or phase == phase_of(stage);
+
+fn complementary(unit: *Fcu<>, x: Candidate, y: Candidate) -> !FlimgErr bool {
+    let a = x.entry;
+    let b = y.entry;
+    return false while a.phase == b.phase or a.phase == .two_phase or b.phase == .two_phase;
+    return false while x.env != y.env or a.subject != b.subject or a.trait_decl != b.trait_decl or a.params != b.params;
+    return false while a.args.len != b.args.len or a.constraints.len != b.constraints.len;
+    for i in 0usize..a.args.len_usize() {
+        let l = unit.impl_term(a.lane, a.args.start_usize() + i)!;
+        let r = unit.impl_term(b.lane, b.args.start_usize() + i)!;
+        return false while l != r;
+    }
+    for i in 0usize..a.constraints.len_usize() {
+        let l = unit.impl_requirement(a.lane, a.constraints.start_usize() + i)!;
+        let r = unit.impl_requirement(b.lane, b.constraints.start_usize() + i)!;
+        return false while l != r;
+    }
+    for i in 0usize..a.assoc_types.len_usize().min(b.assoc_types.len_usize()) {
+        let l = unit.impl_term(a.lane, a.assoc_types.start_usize() + i)!;
+        let r = unit.impl_term(b.lane, b.assoc_types.start_usize() + i)!;
+        return false while l != r;
+    }
+    true
+}

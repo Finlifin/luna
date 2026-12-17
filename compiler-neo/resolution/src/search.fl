@@ -1,0 +1,223 @@
+{-
+    A search borrows one observation context. Every candidate transaction
+    restores both the inference arena and the scoped proof assumptions,
+    even on success. Only the winning frozen substitution is retained.
+-}
+use luna_base.{DeclId, ExtraSlice, StagePhase}
+use luna_body_ir.{BodyErr, BodyIrBuilder, BodyWitnessRecord, RuntimeDelivery}
+use luna_fcu.{Fcu, FlimgErr, ImplEntry}
+use luna_pool.{InferenceArena, TypeRef}
+use overlay.{Candidate, ImplOverlay, WaitKey}
+use precision.Shape;
+use ptc.PtcSolver;
+use solver.SelectOutcome;
+use std.mem.Allocator;
+use std.prelude.*;
+use two_phase.{available, complementary}
+
+struct Query {
+    subject: TypeRef,
+    trait_decl: DeclId,
+    args: Slice<TypeRef>,
+    phase: StagePhase,
+}
+
+derive Clone, Copy for Query;
+
+struct Search
+where
+    OA :- Allocator,
+    quote oa: lift *OA,
+    IA :- Allocator,
+    quote ia: lift *IA,
+    PA :- Allocator,
+    quote pa: lift *PA,
+{
+    unit: *Fcu<>,
+    world: *ImplOverlay<.A = OA, .allocator = oa>,
+    inf: *InferenceArena<.A = IA, .allocator = ia>,
+    ptc: *PtcSolver<.A = PA, .allocator = pa>,
+    fuel: u32,
+
+    impl use @matching.matching;
+    impl use @pending.pending;
+    impl use @requirements.requirements;
+}
+
+enum TrialErr {
+    Rejected,
+    Pending(WaitKey, u64),
+    Budget,
+    InvalidImage(FlimgErr),
+    Allocation,
+}
+
+derive Clone, Copy, Eq, Debug for TrialErr;
+
+struct Choice {
+    outcome: SelectOutcome,
+    entry: ?ImplEntry = null,
+    inputs: Vec<TypeRef>,
+}
+
+impl Choice {
+    fn failure(outcome: SelectOutcome) -> Self = Self { outcome: outcome, inputs: Vec<TypeRef>.new() }
+
+    fn install(*self, body: *BodyIrBuilder<>, sources: ?Slice<RuntimeDelivery>, required: usize) -> SelectOutcome {
+        let .selected(record) = self.outcome.* else { return self.outcome.*; }
+        let none = Vec<RuntimeDelivery>.new();
+        let plans = sources.unwrap_or(none.as_slice());
+        return .invalid_witness(.InvalidDelivery) while plans.len() != required;
+        for i in 0usize..plans.len() {
+            return .invalid_witness(.InvalidDelivery) while plans[i].target_hole.*.as(usize) >= required;
+        }
+        let slot = body.install_witness(record, self.inputs.as_slice(), plans)! {
+            e => return .invalid_witness(e),
+        }
+        SelectOutcome.selected(body.body.witness_of(slot).unwrap())
+    }
+}
+
+struct Ranking {
+    best: ?Candidate = null,
+    depth: u32 = 0u32,
+    count: u16 = 0u16,
+    paired: bool = false,
+    inputs: Vec<TypeRef>,
+    pending: ?WaitKey = null,
+    generation: u64 = 0u64,
+    pending_depth: u32 = 0u32,
+}
+
+impl Ranking {
+    fn ready(*self, unit: *Fcu<>, choice: Candidate, depth: u32, args: Vec<TypeRef>, phase: StagePhase) -> !TrialErr void {
+        let current = self.best.*;
+        if current is old? do {
+            return while depth < self.depth.*;
+            if depth == self.depth.* {
+                let pair =
+                    not self.paired.*
+                        and (complementary(unit, old, choice)! {
+                            err => return error TrialErr.InvalidImage(err),
+                        });
+                if pair {
+                    self.paired.* = true;
+                }
+                if not pair and old.kind != choice.kind {
+                    self.count.* = self.count.*.saturating_add(1u16);
+                    return;
+                }
+                return while available(old.entry.phase, phase);
+            }
+        }
+        if self.depth.* < depth or current matches null {
+            self.count.* = 1u16;
+            self.paired.* = false;
+        }
+        self.best.* = choice;
+        self.depth.* = depth;
+        self.inputs.* = args;
+    }
+
+    fn suspend(*self, wait: WaitKey, generation: u64, depth: u32) {
+        return while self.pending.*.is_some() and self.pending_depth.* >= depth;
+        self.pending.* = wait;
+        self.generation.* = generation;
+        self.pending_depth.* = depth;
+    }
+
+    fn finish(self, q: Query) -> Choice {
+        if self.pending is wait? do {
+            if self.best.is_none() or self.pending_depth >= self.depth {
+                let blocked = SelectOutcome.blocked {
+                    wait_key: wait,
+                    observed_gen: self.generation,
+                    higher_precision_pending: self.pending_depth > self.depth,
+                }
+                return Choice.failure(blocked);
+            }
+        }
+        let best? = self.best else { return Choice.failure(.no_matching_impl); }
+        return Choice.failure(.ambiguous { candidate_count: self.count }) while self.count > 1u16;
+        if not available(best.entry.phase, q.phase) {
+            return Choice.failure(.missing_phase { impl_decl: best.entry.impl_decl, expected: q.phase });
+        }
+        let record = BodyWitnessRecord {
+            kind: best.kind,
+            trait_decl: q.trait_decl,
+            phase: q.phase,
+            subject: q.subject,
+            impl_subst: ExtraSlice.EMPTY,
+            env_deliveries: ExtraSlice.EMPTY,
+        }
+        Choice { outcome: .selected(record), entry: best.entry, inputs: self.inputs }
+    }
+}
+
+impl Search<OA, oa, IA, ia, PA, pa>
+where
+    OA :- Allocator,
+    quote oa: lift *OA,
+    IA :- Allocator,
+    quote ia: lift *IA,
+    PA :- Allocator,
+    quote pa: lift *PA,
+{
+    fn spend(*self) -> !TrialErr void {
+        return error TrialErr.Budget while self.fuel.* == 0u32;
+        self.fuel.* -= 1u32;
+    }
+
+    fn observe(*self, query: Query, cand: Candidate, rank: *Ranking, depth: u32) -> !TrialErr void {
+        let entry = cand.entry;
+        return while entry.args.len_usize() != query.args.len();
+        let pool = self.unit.*.pool;
+        var shape = Shape { slots: entry.params, constraints: entry.constraints.len }
+        return error TrialErr.Budget while not shape.count(pool, entry.subject, 0u32, 0u32, self.fuel);
+        return error TrialErr.Budget while shape.slots > self.fuel.*;
+        let mark = self.inf.*.checkpoint();
+        let scope = self.ptc.*.checkpoint();
+        let result = self.try_match(query, cand, shape, depth);
+        self.ptc.*.rollback(scope);
+        self.inf.*.rollback(mark);
+        let args = result! {
+            .Rejected => return,
+            .Pending(wait, generation) => {
+                rank.suspend(wait, generation, shape.depth());
+                return;
+            },
+            .Budget => return error TrialErr.Budget,
+            .InvalidImage(e) => return error TrialErr.InvalidImage(e),
+            .Allocation => return error TrialErr.Allocation,
+        }
+        rank.ready(self.unit.*, cand, shape.depth(), args, query.phase)
+    }
+
+    fn choose(*self, query: Query, depth: u32) -> Choice {
+        return Choice.failure(.budget_exceeded) while depth >= 64u32 or self.fuel.* == 0u32;
+        let head = self.unit.*.pool.tag_of(query.subject.core).raw.as(u32);
+        let choices = self.world.*.collect(self.unit.*, query.trait_decl, head)! {
+            e => return Choice.failure(.invalid_image(e)),
+        }
+        var rank = Ranking { inputs: Vec<TypeRef>.new() }
+        var layer = 0u8;
+        for i in 0usize..choices.len() {
+            let c = choices.get(i).unwrap();
+            break while layer != c.layer and (rank.best.is_some() or rank.pending.is_some());
+            layer = c.layer;
+            self.observe(query, c, rank.ref, depth)! {
+                .InvalidImage(e) => return Choice.failure(.invalid_image(e)),
+                .Allocation => return Choice.failure(.allocation_failed),
+                _ => return Choice.failure(.budget_exceeded),
+            }
+        }
+        rank.finish(query)
+    }
+
+    fn select(*self, query: Query, body: ?*BodyIrBuilder<>, sources: ?Slice<RuntimeDelivery>) -> SelectOutcome {
+        var choice = self.choose(query, 0u32);
+        let sink? = body else { return choice.outcome; }
+        let n = self.unit.*.pool.env_len(query.subject.env);
+        choice.install(sink, sources, n)
+    }
+}

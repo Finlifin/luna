@@ -1,0 +1,58 @@
+{-
+    Precision is uniform depth. A concrete leaf can be retained at any
+    deeper frontier, but the shallowest free parameter limits the entire
+    head. Repeated variables and constraints are checked for applicability,
+    never used to break a tie (traits/implementation-resolution.md).
+-}
+use luna_fcu.ImplEntry;
+use luna_pool.{RawTermTag, SemanticPool, TermId, data_is_term}
+use std.prelude.*;
+
+struct Shape {
+    variable: ?u32 = null,
+    concrete: u32 = 0u32,
+    slots: u32 = 0u32,
+    constraints: u32 = 0u32,
+}
+
+derive Clone, Copy for Shape;
+
+impl Shape {
+    fn depth(self) -> u32 = self.variable.unwrap_or(self.concrete);
+
+    fn count(*self, pool: *SemanticPool<>, id: TermId, level: u32, binders: u32, fuel: *u32) -> bool {
+        return false while fuel.* == 0u32 or level >= 128u32 or not pool.contains(id);
+        fuel.* -= 1u32;
+        let tag = pool.tag_of(id);
+        if tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE {
+            let (d, i, _) = pool.bound_parts(id);
+            if d == binders {
+                self.variable.* = level.min(self.variable.*.unwrap_or(level));
+                self.slots.* = self.slots.*.max(i.saturating_add(1u32));
+                return true;
+            }
+        }
+        let refine = tag == RawTermTag.REFINED and pool.extra_slice(id).len == 2u32;
+        let next = level + refine.select(0u32, 1u32);
+        self.concrete.* = self.concrete.*.max(next);
+        if data_is_term(tag) {
+            let sub = TermId.from_raw(pool.data_of(id)).unwrap();
+            return self.count(pool, sub, next, binders, fuel);
+        }
+        let inner = binders + (tag == RawTermTag.FUNCTION).select(1u32, 0u32);
+        let n = if refine { 1usize } else { pool.extra_slice(id).len_usize() }
+        for i in 0usize..n {
+            continue while not pool.extra_is_term(id, i);
+            let child = TermId.from_raw(pool.extra_word(id, i).unwrap()).unwrap();
+            return false while not self.count(pool, child, next, inner, fuel);
+        }
+        true
+    }
+}
+
+pub fn structural_precision(pool: *SemanticPool<>, id: TermId, .fuel: u32 = 65536u32) -> ?u32 {
+    var shape = Shape {}
+    var remaining = fuel;
+    return null while not shape.count(pool, id, 0u32, 0u32, remaining.ref);
+    shape.depth()
+}

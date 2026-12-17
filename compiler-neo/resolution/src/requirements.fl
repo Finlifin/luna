@@ -1,0 +1,83 @@
+{-
+    Requirements execute inside their candidate's checkpoint. Proven
+    facts are visible to later clauses in this trial only. A requirement
+    waiting for evidence cannot silently eliminate the specialization.
+-}
+use luna_base.{ExtraSlice, StagePhase}
+use luna_fcu.ImplRequirement;
+use luna_pool.{TermId, TypeRef}
+use ptc.PtcProp;
+use search.{Query, Search, TrialErr}
+use std.mem.Allocator;
+use std.prelude.*;
+
+impl:requirements Search<OA, oa, IA, ia, PA, pa>
+where
+    OA :- Allocator,
+    quote oa: lift *OA,
+    IA :- Allocator,
+    quote ia: lift *IA,
+    PA :- Allocator,
+    quote pa: lift *PA,
+{
+    fn discharge(*self, prop: PtcProp) -> !TrialErr void {
+        self.spend()!;
+        let verdict = self.ptc.*.prove(prop, .pool = self.unit.*.pool, .fuel = self.fuel.*);
+        verdict match {
+            .proved(_) => {},
+            .refuted(_) => return error TrialErr.Rejected,
+            .blocked { wait_key, observed_gen } => return error TrialErr.Pending(wait_key, observed_gen),
+            .unknown(.budget_exhausted) => return error TrialErr.Budget,
+            .unknown(_) => return error TrialErr.Rejected,
+        }
+    }
+
+    fn requirement(*self, clause: ImplRequirement, inputs: Slice<TypeRef>, phase: StagePhase, depth: u32) -> !TrialErr void {
+        let pool = self.unit.*.pool;
+        let fact: PtcProp = clause match {
+            .equal(a, b) or .unequal(a, b) => {
+                let x = pool.subst_term(a, inputs);
+                let y = pool.subst_term(b, inputs);
+                let unequal = clause matches .unequal(_, _);
+                if x.env != y.env {
+                    return while unequal;
+                    return error TrialErr.Rejected;
+                }
+                let check: PtcProp = when {
+                    unequal => .ty_neq(x.core, y.core),
+                    pool.sort(x.core) == .comptime_val => .val_eq(x.core, y.core),
+                    else => .ty_eq(x.core, y.core),
+                }
+                self.discharge(check)!;
+                check
+            },
+            .satisfies(a, id) => {
+                let subject = pool.subst_term(a, inputs);
+                let empty = Vec<TypeRef>.new();
+                let query = Query { subject: subject, trait_decl: id, args: empty.as_slice(), phase: phase }
+                let proof = PtcProp.trait_sat { subject: subject, trait_decl: id, args: ExtraSlice.EMPTY, phase: phase }
+                let oracle = self.ptc.*.prove(proof, .pool = pool, .fuel = self.fuel.*);
+                oracle match {
+                    .proved(_) => return,
+                    .blocked { wait_key, observed_gen } => return error TrialErr.Pending(wait_key, observed_gen),
+                    .unknown(.budget_exhausted) => return error TrialErr.Budget,
+                    .unknown(.unprovable) => {},
+                    _ => return error TrialErr.Rejected,
+                }
+                let result = self.choose(query, depth + 1u32);
+                result.outcome match {
+                    .selected(_) => {},
+                    .budget_exceeded => return error TrialErr.Budget,
+                    .blocked { wait_key, observed_gen, ... } => return error TrialErr.Pending(wait_key, observed_gen),
+                    .invalid_image(err) => return error TrialErr.InvalidImage(err),
+                    .allocation_failed => return error TrialErr.Allocation,
+                    _ => return error TrialErr.Rejected,
+                }
+                proof
+            },
+        }
+        self.ptc.*.assume(fact)! {
+            _ => return error TrialErr.Allocation,
+        }
+    }
+}

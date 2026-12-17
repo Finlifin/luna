@@ -1,0 +1,64 @@
+{-
+    The caller owns all assumptions and tokens. Re-using a proof scratch
+    space cannot turn a discarded equality into a fact.
+-}
+use luna_base.{DeclId, ExtraSlice}
+use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef}
+use ptc.{PtcOutcome, PtcSolver}
+use std.prelude.*;
+
+test ptc_congruence_and_guards {
+    var pool = SemanticPool<>.new();
+    var solver = PtcSolver<>.new();
+    let x = pool.alloc_term(RawTermTag.RIGID_TYPE, 1u32);
+    let y = pool.alloc_term(RawTermTag.RIGID_TYPE, 2u32);
+    let px = pool.alloc_term(RawTermTag.POINTER, x.raw_u32());
+    let py = pool.alloc_term(RawTermTag.POINTER, y.raw_u32());
+    let actor = DeclId.new(9u32).unwrap();
+    let outer = solver.checkpoint();
+    solver.assume(.ty_eq(x, y));
+    std.panic.assert(solver.prove(.ty_eq(px, py), .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.ty_neq(px, py), .pool = pool.ref) matches .refuted(_));
+    let inner = solver.checkpoint();
+    let a = [TypeRef.pure_core(px)];
+    let b = [TypeRef.pure_core(py)];
+    let ax = solver.arguments(a.as_slice());
+    let ay = solver.arguments(b.as_slice());
+    solver.assume(.predicate_app(actor, ax));
+    solver.assume(.trait_sat { subject: TypeRef.pure_core(px), trait_decl: actor, args: ax, phase: .runtime_phase });
+    std
+        .panic
+        .assert(
+            solver.prove(.trait_sat { subject: TypeRef.pure_core(py), trait_decl: actor, args: ay, phase: .runtime_phase }, .pool = pool.ref)
+                matches .proved(_),
+        );
+    std.panic.assert(solver.prove(.predicate_app(actor, ay), .pool = pool.ref) matches .proved(_));
+    solver.rollback(inner);
+    std.panic.assert_eq(solver.scope_depth(), 1u32);
+    solver.rollback(outer);
+    std.panic.assert(solver.prove(.ty_eq(px, py), .pool = pool.ref) matches .unknown(.unprovable));
+    let guarded = solver.checkpoint();
+    solver.assume(.ty_neq(px, py));
+    std.panic.assert(solver.prove(.ty_eq(x, y), .pool = pool.ref) matches .refuted(_));
+    solver.rollback(guarded);
+    std.panic.assert(solver.prove(.ty_eq(x, y), .pool = pool.ref) matches .unknown(.unprovable));
+    solver.assume(.ty_neq(y, x));
+    std.panic.assert(solver.prove(.ty_eq(x, y), .pool = pool.ref) matches .refuted(_));
+    std.panic.assert(solver.prove(.ty_eq(x, y), .fuel = 0u32) matches .unknown(.budget_exhausted));
+    std.panic.assert(solver.prove(.unsupported_fragment) matches .unknown(.unsupported_fragment));
+    solver.assume(.predicate_app(actor, ExtraSlice.EMPTY), .wait = .candidate_set(3u32), .generation = 5u64);
+    std.panic.assert(solver.prove(.predicate_app(actor, ExtraSlice.EMPTY)) matches .blocked { wait_key: .candidate_set(3u32), observed_gen: 5u64 });
+}
+
+test ptc_normal_form_head_is_opaque {
+    var pool = SemanticPool<>.new();
+    var solver = PtcSolver<>.new();
+    let body = TermId.TY_I32;
+    let words = [2u32, 1u32, body.raw_u32()];
+    let nf = pool.intern(RawTermTag.NORMAL_FORM_TYPE, 0u32, words.as_slice());
+    std.panic.assert(solver.prove(.ty_eq(nf, body), .pool = pool.ref) matches .refuted(_));
+    std.panic.assert(solver.prove(.val_eq(TermId.VAL_UNIT, TermId.VAL_UNIT), .pool = pool.ref) matches .proved(_));
+    let region = [body.raw_u32(), TermId.TY_REACHABILITY.raw_u32(), body.raw_u32()];
+    let reachable = pool.intern(RawTermTag.REACHABILITY_QUALIFIED, 0u32, region.as_slice());
+    std.panic.assert(solver.prove(.ty_eq(reachable, reachable), .pool = pool.ref) matches .unknown(.unsupported_fragment));
+}

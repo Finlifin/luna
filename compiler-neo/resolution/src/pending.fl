@@ -1,0 +1,163 @@
+{-
+    Inspect only known syntax of an unresolved inference term. A wildcard
+    can match without inspecting a meta, but cannot be frozen as a witness
+    yet. Concrete observations at a meta are deferred. Incompatible heads
+    and already-known sibling arguments eliminate a candidate immediately.
+-}
+use luna_base.{DeclId, ExtraSlice}
+use luna_pool.{InferTermId, MetaId, RawTermTag, TermId, TypeRef, data_is_term}
+use precision.Shape;
+use search.{Search, TrialErr}
+use solver.SelectOutcome;
+use std.mem.Allocator;
+use std.prelude.*;
+
+struct Open {
+    core: TermId,
+    args: ?ExtraSlice = null,
+}
+
+derive Clone, Copy for Open;
+
+enum Fit {
+    rejected,
+    wildcard,
+    requires_input,
+}
+
+derive Clone, Copy, Eq for Fit;
+
+impl:pending Search<OA, oa, IA, ia, PA, pa>
+where
+    OA :- Allocator,
+    quote oa: lift *OA,
+    IA :- Allocator,
+    quote ia: lift *IA,
+    PA :- Allocator,
+    quote pa: lift *PA,
+{
+    fn inspect(*self, term: InferTermId) -> !TrialErr ?Open {
+        let arena = self.inf.*;
+        let id = arena.resolve_shallow(term)! {
+            _ => return error TrialErr.Rejected,
+        }
+        let t? = arena.term(id) else { return error TrialErr.Rejected; }
+        t match {
+            .meta(_) => null,
+            .frozen(ty) => Open { core: ty.core },
+            .instantiate { core_template, args, ... } => Open { core: core_template, args: args },
+        }
+    }
+
+    fn expand(*self, value: ?Open, binders: u32) -> !TrialErr ?Open {
+        let pool = self.unit.*.pool;
+        var current = value;
+        while current is node? do {
+            let args? = node.args else { break; }
+            let tag = pool.tag_of(node.core);
+            break while tag != RawTermTag.BOUND and tag != RawTermTag.BOUND_LARGE;
+            let (level, index, _) = pool.bound_parts(node.core);
+            break while level != binders;
+            self.spend()!;
+            let child? = self.inf.*.arg(args, index.as(usize)) else { return error TrialErr.Rejected; }
+            current = self.inspect(child)!;
+        }
+        current
+    }
+
+    fn fits(*self, pattern: TermId, value: ?Open, binders: u32, depth: u32) -> !TrialErr Fit {
+        self.spend()!;
+        return error TrialErr.Budget while depth >= 128u32;
+        let pool = self.unit.*.pool;
+        let tag = pool.tag_of(pattern);
+        if tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE {
+            let (level, _, _) = pool.bound_parts(pattern);
+            return .wildcard while level == binders;
+        }
+        let node? = self.expand(value, binders)! else { return .requires_input; }
+        let actual = node.core;
+        return .rejected while tag != pool.tag_of(actual);
+        if data_is_term(tag) {
+            let next = TermId.from_raw(pool.data_of(pattern)).unwrap();
+            let child = TermId.from_raw(pool.data_of(actual)).unwrap();
+            return self.fits(next, Open { core: child, args: node.args }, binders, depth + 1u32);
+        }
+        let n = pool.extra_slice(pattern).len_usize();
+        return .rejected while n != pool.extra_slice(actual).len_usize();
+        return .rejected while n == 0usize and pool.data_of(pattern) != pool.data_of(actual);
+        let inner = binders + (tag == RawTermTag.FUNCTION).select(1u32, 0u32);
+        var result = Fit.wildcard;
+        for i in 0usize..n {
+            let x = pool.extra_word(pattern, i).unwrap();
+            let y = pool.extra_word(actual, i).unwrap();
+            if not pool.extra_is_term(pattern, i) {
+                return .rejected while x != y;
+                continue;
+            }
+            let sub = Open { core: TermId.from_raw(y).unwrap(), args: node.args }
+            let fit = self.fits(TermId.from_raw(x).unwrap(), sub, inner, depth + 1u32)!;
+            return .rejected while fit == .rejected;
+            if fit == .requires_input {
+                result = .requires_input;
+            }
+        }
+        result
+    }
+
+    fn pending_choice(*self, subject: InferTermId, iface: DeclId, args: Slice<TypeRef>, pending_meta: MetaId) -> !TrialErr SelectOutcome {
+        let raw = self.inspect(subject)!;
+        let root = self.expand(raw, 0u32)!;
+        let pool = self.unit.*.pool;
+        let head: ?u32 = root match {
+            x? => pool.tag_of(x.core).raw.as(u32),
+            null => null,
+        }
+        let choices = self.world.*.collect(self.unit.*, iface, head)! {
+            e => return error TrialErr.InvalidImage(e),
+        }
+        var pending_depth = 0u32;
+        var certain_depth = 0u32;
+        var matched = false;
+        var layer = 0u8;
+        for i in 0usize..choices.len() {
+            let candidate = choices.get(i).unwrap();
+            break while matched and candidate.layer != layer;
+            layer = candidate.layer;
+            let entry = candidate.entry;
+            continue while entry.args.len_usize() != args.len();
+            let fit = self.fits(entry.subject, root, 0u32, 0u32)!;
+            continue while fit == .rejected;
+            var excluded = false;
+            for j in 0usize..args.len() {
+                let param = self.unit.*.impl_term(entry.lane, entry.args.start_usize() + j)! {
+                    e => return error TrialErr.InvalidImage(e),
+                }
+                let actual = Open { core: args[j].core.* }
+                excluded = excluded or self.fits(param, actual, 0u32, 0u32)! == .rejected;
+            }
+            continue while excluded;
+            var shape = Shape {}
+            return error TrialErr.Budget while not shape.count(pool, entry.subject, 0u32, 0u32, self.fuel);
+            matched = true;
+            if fit == .requires_input {
+                pending_depth = pending_depth.max(shape.depth());
+            } else {
+                certain_depth = certain_depth.max(shape.depth());
+            }
+        }
+        return .no_matching_impl while not matched;
+        SelectOutcome.blocked {
+            wait_key: .meta_var(pending_meta),
+            observed_gen: self.inf.*.generation(pending_meta).as(u64),
+            higher_precision_pending: pending_depth > certain_depth,
+        }
+    }
+
+    fn inspect_open(*self, subject: InferTermId, iface: DeclId, args: Slice<TypeRef>, pending_meta: MetaId) -> SelectOutcome {
+        self.pending_choice(subject, iface, args, pending_meta)! {
+            .Rejected => .no_matching_impl,
+            .InvalidImage(e) => .invalid_image(e),
+            _ => .budget_exceeded,
+        }
+    }
+}
