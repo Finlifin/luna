@@ -83,9 +83,10 @@ fn dispatch(cmd: DriverCommand, args: *Vec<String<>>) -> i32 {
     let result = engine.execute_file(request.cmd, request.path, request.mode)! {
         err => return failure(request.path, err),
     }
+    var stderr = std.io.stderr();
     for i in 0usize..result.diagnostics.len() {
         let diag = result.diagnostics.get_ref(i).unwrap();
-        eprintln("{}:{}: E{}: {}", request.path, diag.primary.start.*, diag.code.number.*, diag.message.as_str())! {
+        luna_base.render_diag_to_writer(diag, result.ref.sources, stderr.ref)! {
             _ => return EXIT_FAIL,
         }
     }

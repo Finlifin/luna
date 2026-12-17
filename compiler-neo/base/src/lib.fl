@@ -1,7 +1,7 @@
 {-
     `luna_base` — Layer-0 公共底座显式导出入口（严禁 `pub use m.*;`）。
 -}
-pub use diag.{CompilerDiag, DiagCode, DiagLabel, Severity, default_byte_diagnostic_config, render_diag_to_writer}
+pub use diag.{CompilerDiag, DiagCode, DiagLabel, Severity, default_byte_diagnostic_config, render_diag_to_writer, sort_diagnostics}
 pub use effects.{AmbientBuild, BuildMode, TargetSpec, emit_diag, spend_fuel}
 pub use errors.{BaseErr, BudgetErr, deliver_domain_alloc}
 pub use hash.{Blake3Hasher, Digest128, Digest256, STABLE_HASH_SEED, Sha256Hasher, StableHasher, stable_hash64_bytes, stable_hash64_str}

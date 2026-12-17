@@ -61,6 +61,7 @@ where
     pub message: String<.A = A, .allocator = allocator>,
     pub labels: Vec<DiagLabel<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
     pub notes: Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    pub helps: Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
 }
 
 impl CompilerDiag<.A = A, .allocator = alloc>
@@ -78,6 +79,7 @@ where
             message: msg,
             labels: Vec<DiagLabel<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
             notes: Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
+            helps: Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
         }
     }
 
@@ -101,6 +103,15 @@ where
     {
         let text = String<.A = A, .allocator = alloc>.try_from_str(note)!;
         self.notes.try_push(text)
+    }
+
+    pub fn try_add_help(*self, help: str) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.helps.buffer(), .heap) and system(),
+    {
+        let text = String<.A = A, .allocator = alloc>.try_from_str(help)!;
+        self.helps.try_push(text)
     }
 }
 
@@ -129,39 +140,91 @@ impl Severity {
 }
 
 -- Ignore unavailable locations, retaining the header even for stale file IDs.
-private fn report_label(sources: *SourceMap<>, span: DiagSpan, message: ?str, color: Color, primary: bool) -> &message ?Label {
+private fn report_label(
+    sources: *SourceMap<.A = A, .allocator = alloc>,
+    span: DiagSpan,
+    message: ?str,
+    color: Color,
+    primary: bool,
+) -> &message ?Label where A :- Allocator, quote alloc: lift *A {
     let end = span.start.checked_add(span.len)?;
-    let global = sources.span<sources>(span.file, span.start.as(usize), end.as(usize))?;
-    Label.from_span(sources, global, .message = message, .color = color, .priority = primary.select(1i32, 0i32))
+    let label =
+        Label.half_open(span.file, span.start.as(usize), end.as(usize), .message = message, .color = color, .priority = primary.select(1i32, 0i32))?;
+    return null while not label.is_valid(sources, .byte);
+    label
 }
 
-pub fn render_diag_to_writer(diag: *CompilerDiag<>, sources: *SourceMap<>, out: *W, .color: ColorMode = .auto) -> !W.as(ByteWriter).Err void
+-- SourceMap assigns disjoint increasing ranges even to empty files.
+-- This orders opaque file identities without reading their representation.
+fn file_order(sources: *SourceMap<.A = A, .allocator = alloc>, span: DiagSpan) -> u64 where A :- Allocator, quote alloc: lift *A {
+    let (start, _)? = sources.global_range_for(span.file, 0usize, 0usize) else { return u64.MAX; }
+    start
+}
+
+pub fn sort_diagnostics(items: Slice<CompilerDiag<.A = D, .allocator = diag_alloc>>, sources: *SourceMap<.A = A, .allocator = alloc>)
 where
-    W: Type,
-    requires W :- ByteWriter,
+    A :- Allocator,
+    quote alloc: lift *A,
+    D :- Allocator,
+    quote diag_alloc: lift *D,
+{
+    items
+        .sort_by(
+            |left, right|
+                do {
+                    let l = left.primary.*;
+                    let r = right.primary.*;
+                    let file = file_order(sources, l);
+                    let other = file_order(sources, r);
+                    when {
+                        file != other => file.cmp(other.ref),
+                        l.start != r.start => l.start.cmp(r.start.ref),
+                        l.len != r.len => l.len.cmp(r.len.ref),
+                        else => left.code.number.cmp(right.code.number),
+                    }
+                },
+        );
+}
+
+pub fn render_diag_to_writer(
+    diag: *CompilerDiag<.A = D, .allocator = diag_alloc>,
+    sources: *SourceMap<.A = A, .allocator = alloc>,
+    out: *W,
+    .color: ColorMode = .auto,
+) -> !DecideAllocErr(alloc) !W.Err void
+where
+    W :- ByteWriter,
+    A :- Allocator,
+    quote alloc: lift *A,
+    D :- Allocator,
+    quote diag_alloc: lift *D,
 {
     let severity = diag.severity.*;
     let primary = diag.primary.*;
-    var labels = Vec<Label>.new();
-    var notes = Vec<str>.new();
+    var labels = Vec<Label, .A = A, .allocator = alloc>.new();
+    var notes = Vec<str, .A = A, .allocator = alloc>.new();
+    var helps = Vec<str, .A = A, .allocator = alloc>.new();
     var has_primary = false;
     for i in 0usize..diag.labels.len() {
         let item = diag.labels.get_ref(i).unwrap();
         let ink = item.is_primary.*.select(severity.primary_color(), Color.cyan);
         if report_label(sources, item.span.*, item.message.as_str(), ink, item.is_primary.*) is label? do {
-            labels.push(label);
-            has_primary = has_primary or item.span.* == primary;
+            labels.push(label)!;
+            has_primary = has_primary or (item.is_primary.* and item.span.* == primary);
         }
     }
     if not has_primary {
         if report_label(sources, primary, null, severity.primary_color(), true) is label? do {
-            labels.push(label);
+            labels.push(label)!;
         }
     }
     for i in 0usize..diag.notes.len() {
-        notes.push(diag.notes.get_ref(i).unwrap().as_str());
+        notes.push(diag.notes.get_ref(i).unwrap().as_str())!;
     }
-    let code = std.fmt.format("E{}", diag.code.number.*);
+    for i in 0usize..diag.helps.len() {
+        helps.push(diag.helps.get_ref(i).unwrap().as_str())!;
+    }
+    let code = std.fmt.format<.A = A, .allocator = alloc>("E{}", diag.code.number.*)!;
     let report = Report {
         kind: severity.report_kind(),
         code: Code.text(code.as_str()),
@@ -169,6 +232,7 @@ where
         primary: Location { file: primary.file, offset: primary.start.as(usize) },
         labels: labels.as_slice(),
         notes: notes.as_slice(),
+        help: helps.as_slice(),
         config: default_byte_diagnostic_config(.color = color),
     }
     report.write(sources, out)
@@ -202,4 +266,42 @@ test render_multifile_byte_diagnostic {
     std.panic.assert(text.contains("first.fl:1:3") and text.contains("second.fl:1:3"));
     std.panic.assert(text.contains("new name") and text.contains("previous name"));
     std.panic.assert(text.contains("choose another name") and not text.contains("\x{1b}["));
+}
+
+test arena_diagnostics_and_order {
+    use std.mem.ArenaAllocator;
+    var arena = ArenaAllocator<>.new();
+    var sources = SourceMap<.A = ArenaAllocator<>, .allocator = arena.ref>.new();
+    let first = sources.add("a.fl", "αβ")! {
+        _ => std.panic.panic("first"),
+    }
+    let last = sources.add("b.fl", "later")! {
+        _ => std.panic.panic("last"),
+    }
+    let primary = DiagSpan.new(first, 2u32, 2u32);
+    var diag = CompilerDiag<.A = ArenaAllocator<>, .allocator = arena.ref>.new(DiagCode.new(2002u16), .error_sev, primary, "primary")! {
+        _ => std.panic.panic("diagnostic"),
+    }
+    diag.try_add_label(primary, "secondary")! {
+        _ => std.panic.panic("label"),
+    }
+    diag.try_add_help("use a binding")! {
+        _ => std.panic.panic("help"),
+    }
+    var output = String<>.new();
+    render_diag_to_writer(diag.ref, sources.ref, output.ref, .color = .never)! {
+        _ => std.panic.panic("render"),
+    }
+    std.panic.assert(output.contains("a.fl:1:2") and output.contains("secondary") and output.contains("use a binding"));
+    var items = Vec<CompilerDiag<>>.new();
+    items.push(CompilerDiag<>.new(DiagCode.new(1000u16), .note, DiagSpan.new(last, 0u32, 0u32), "last"));
+    items.push(CompilerDiag<>.new(DiagCode.new(1004u16), .note, primary, "fourth"));
+    items.push(CompilerDiag<>.new(DiagCode.new(1003u16), .note, primary, "third"));
+    items.push(CompilerDiag<>.new(DiagCode.new(1002u16), .note, DiagSpan.new(first, 2u32, 0u32), "second"));
+    items.push(CompilerDiag<>.new(DiagCode.new(1001u16), .note, DiagSpan.new(first, 0u32, 4u32), "first"));
+    sort_diagnostics(items.as_slice(), sources.ref);
+    for i in 0usize..4usize {
+        std.panic.assert_eq(items[i].code.number.*, 1001u16 + i.as(u16));
+    }
+    std.panic.assert_eq(items[4usize].primary.file.*, last);
 }

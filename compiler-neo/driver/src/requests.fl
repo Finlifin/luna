@@ -9,6 +9,7 @@
 -}
 use luna_base.{BuildMode, CompilerDiag, TargetSpec}
 use luna_iir.{ArtifactKind, DebugLevel}
+use source_map.SourceMap;
 use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
 
@@ -146,5 +147,6 @@ where
 {
     pub exit_code: i32,
     pub payload: String<.A = A, .allocator = allocator>,
+    pub sources: SourceMap<>,
     pub diagnostics: Vec<CompilerDiag<>, .A = A, .allocator = allocator>,
 }

@@ -2,7 +2,7 @@
     Single-file front-end requests share a snapshot and collect diagnostics
     across both recovery passes. A dump of a recovered tree still exits 1.
 -}
-use luna_base.{CompilerDiag, StringPool, emit_diag}
+use luna_base.{CompilerDiag, StringPool, emit_diag, sort_diagnostics}
 use luna_lex.{LexErr, TokenStream, tokenize_file}
 use luna_syntax.{AstTree, dump_ast_sexpr, parse_file}
 use requests.{DriverCommand, DriverErr, DriverResponse, DumpStage}
@@ -71,8 +71,9 @@ fn dump(path: str, source: str, stage: DumpStage) -> !DriverErr DriverResponse<>
     if not out.is_empty() and not out.as_str().ends_with("\n") {
         out.push_str("\n");
     }
+    sort_diagnostics(diagnostics.as_slice(), map.ref);
     let code = has_errors(diagnostics.ref).select(1i32, 0i32);
-    DriverResponse<> { exit_code: code, payload: out, diagnostics: diagnostics }
+    DriverResponse<> { exit_code: code, payload: out, sources: map, diagnostics: diagnostics }
 }
 
 fn process_file(cmd: DriverCommand, path: str, mode: FormatMode) -> !DriverErr DriverResponse<> {

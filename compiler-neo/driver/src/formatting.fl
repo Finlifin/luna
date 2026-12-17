@@ -30,7 +30,7 @@ fn configuration(path: str) -> !DriverErr ?FormatConfig {
 }
 
 fn response(text: String<>, code: i32) -> DriverResponse<> {
-    DriverResponse<> { exit_code: code, payload: text, diagnostics: Vec<CompilerDiag<>>.new() }
+    DriverResponse<> { exit_code: code, payload: text, sources: source_map.SourceMap<>.new(), diagnostics: Vec<CompilerDiag<>>.new() }
 }
 
 fn format_file(path: str, source: str, mode: FormatMode) -> !DriverErr DriverResponse<> {

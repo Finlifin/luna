@@ -61,8 +61,8 @@ where
         deliver_domain_alloc<alloc>(DriverErr, self.try_execute_file(cmd, input_path, mode))
     }
 
-    -- Snapshot storage is request-local. Copy out only the durable response
-    -- using the caller's allocator before releasing syntax and token columns.
+    -- Keep the source map for rendering byte spans after the request. Copy
+    -- the payload and diagnostic list into the caller’s allocator.
     fn try_execute_file(
         *self,
         cmd: DriverCommand,
@@ -72,11 +72,10 @@ where
         var result = process_file(cmd, input_path, mode)!;
         var diags = Vec<CompilerDiag<>, .A = A, .allocator = alloc>.new();
         diags.try_append(result.ref.diagnostics)!;
-        DriverResponse<
-            .A = A,
-            .allocator = alloc> {
+        DriverResponse<.A = A, .allocator = alloc> {
             exit_code: result.exit_code,
             payload: String<.A = A, .allocator = alloc>.try_from_str(result.payload.as_str())!,
+            sources: result.sources,
             diagnostics: diags,
         }
     }
