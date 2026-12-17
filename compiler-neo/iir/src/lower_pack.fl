@@ -1,0 +1,79 @@
+{-
+    Preserve nominal identity, evaluation edges, and the original
+    conversion. A constant packet adds only its width and limbs. Nested
+    packed records contribute their exact logical width, before rounding.
+-}
+use lower.{Lower, Packet}
+use opt_eval.{KnownBits, evaluate}
+use payloads.PackedBits;
+use std.prelude.*;
+use unit.IirInstId;
+use views.IirInstView;
+
+struct Bits {
+    width: u32 = 0u32,
+    limbs: Vec<u32> = Vec<u32>.new(),
+}
+
+impl Bits {
+    fn push(*self, limb: u32, count: u32) -> bool {
+        return false while count > 32u32 or count > u32.MAX - self.width.*;
+        return true while count == 0u32;
+        let at = self.width.*.as(usize) / 32usize;
+        let shift = self.width.* % 32u32;
+        if shift == 0u32 {
+            self.limbs.push(limb);
+        } else {
+            let previous = self.limbs.get(at).unwrap();
+            self.limbs.set(at, builtin.math.bit_or(previous, limb.wrapping_shl(shift)));
+            if shift + count > 32u32 {
+                self.limbs.push(limb.wrapping_shr(32u32 - shift));
+            }
+        }
+        self.width.* += count;
+        true
+    }
+
+    fn append(*self, value: KnownBits) -> bool {
+        let bits = value.value;
+        return self.push(bits'bitvec[0..32].as(u32), value.width) while value.width <= 32u32;
+        self.push(bits'bitvec[0..32].as(u32), 32u32) and self.push(bits'bitvec[32..64].as(u32), value.width - 32u32)
+    }
+}
+
+impl:packing Lower {
+    fn pack_one(*self, bits: *Bits, id: IirInstId) -> bool {
+        let unit = self.out.*;
+        let view = IirInstView<.unit = unit> { id: id }
+        let part = view match {
+            .record_value(c) => c.packed,
+            .unary_conv(c) => c.packed,
+            .lit_f16(x) or .lit_bf16(x) => return bits.append(KnownBits { value: x, width: 16u32 }) and x <= 65535u64,
+            .lit_f32(x) => return bits.append(KnownBits { value: x, width: 32u32 }) and x <= u32.MAX.as(u64),
+            .lit_f64(x) => return bits.append(KnownBits { value: x, width: 64u32 }),
+            .lit_char(x) => return bits.push(x, 32u32),
+            _ => {
+                let known? = evaluate(unit, self.fc.*.pool, id) else { return false; }
+                return bits.append(known);
+            },
+        }
+        let packed? = part else { return false; }
+        for i in 0usize..packed.limbs.len_usize() {
+            let left = packed.width - i.as(u32) * 32u32;
+            let word = packed.word(unit.extra_slice(), i).unwrap();
+            return false while not bits.push(word, if left >= 32u32 { 32u32 } else { left });
+        }
+        true
+    }
+
+    fn pack_fields(*self, p: *Packet) {
+        var bits = Bits {}
+        for i in 0usize..p.inputs.len() {
+            return while not self.pack_one(bits.ref, p.inputs.get(i).unwrap());
+        }
+        p.word(bits.width);
+        for i in 0usize..bits.limbs.len() {
+            p.word(bits.limbs.get(i).unwrap());
+        }
+    }
+}

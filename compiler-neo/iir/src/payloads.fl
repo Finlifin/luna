@@ -123,7 +123,24 @@ pub struct Indirect {
 
 derive Clone, Copy, Eq, Debug for Indirect;
 
+-- Optional constant storage representation. Limbs are little-endian
+-- in significance, independent of the machine's byte order.
+pub struct PackedBits {
+    pub width: u32,
+    pub limbs: ExtraSlice,
+}
+
+derive Clone, Copy, Eq, Debug for PackedBits;
+
+impl PackedBits {
+    pub fn word(self, words: Slice<u32>, index: usize) -> ?u32 {
+        return null while index >= self.limbs.len_usize();
+        words.get(self.limbs.start_usize() + index)
+    }
+}
+
 pub struct Construct {
+    pub packed: ?PackedBits = null,
     pub decl: DeclId,
     pub fields: InstList,
     pub shape: ExtraSlice,
@@ -156,6 +173,7 @@ pub struct Binary {
 derive Clone, Copy, Eq, Debug for Binary;
 
 pub struct Convert {
+    pub packed: ?PackedBits = null,
     pub source: IirInstId,
     pub kind: u32,
 }

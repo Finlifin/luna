@@ -155,3 +155,52 @@ test explicit_match_edges_and_guards {
     std.panic.assert(ir.decision(dispatch, arm.target).unwrap().action matches .leaf(_));
     std.panic.assert(ir.tag_target(targets, 2usize).is_none());
 }
+
+use luna_body_ir.{BodyOperand, pack_sub}
+
+test nested_packed_newtype_crosses_word_boundaries {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let owner = fc.decls.add();
+    let inner = fc.decls.add();
+    let wrap = fc.decls.add();
+    let outer = fc.decls.add();
+    let tiny = fc.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, inner.raw_u32());
+    let newtype_ty = fc.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, wrap.raw_u32());
+    let result_ty = fc.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, outer.raw_u32());
+    let nested = [TermId.TY_BOOL, TermId.TY_U64];
+    let repr = [tiny];
+    let combo = [newtype_ty, TermId.TY_BOOL];
+    std.panic.assert(fc.decls.set_fields(inner, nested.as_slice(), .kind = .packed_bit));
+    std.panic.assert(fc.decls.set_fields(wrap, repr.as_slice()));
+    std.panic.assert(fc.decls.set_fields(outer, combo.as_slice(), .kind = .packed_bit));
+    var b = BodyIrBuilder<>.new(owner);
+    let flag = b.push_expr(RawOp.LIT_BOOL, 1u64, TypeRef.pure_core(TermId.TY_BOOL));
+    let full = b.push_expr(RawOp.LIT_U64, u64.MAX, TypeRef.pure_core(TermId.TY_U64));
+    let args = [BodyOperand.word(2u32), BodyOperand.expr(flag), BodyOperand.expr(full)];
+    let child = b.packet_expr(RawOp.RECORD, .decl(inner), args.as_slice(), TypeRef.pure_core(tiny)).unwrap();
+    let converted = b.push_expr(RawOp.UNARY_CONV, pack_sub(1u8, child.raw_u32()), TypeRef.pure_core(newtype_ty), .span = origin());
+    let items = [BodyOperand.word(2u32), BodyOperand.expr(converted), BodyOperand.expr(flag)];
+    let result = b.packet_expr(RawOp.RECORD, .decl(outer), items.as_slice(), TypeRef.pure_core(result_ty)).unwrap();
+    let body = b.finish(result).unwrap();
+    let summary = certificate();
+    let ir = lower_body(fc.ref, body.ref, summary.ref, Slice<u32>.empty(), logical(owner), physical(owner), Slice<TypeRef>.empty()).unwrap();
+    let root = IirInstView<.unit = ir.ref> { id: ir.root.unwrap() }
+    let .record_value(record) = root else {
+        std.panic.assert(false);
+        return;
+    }
+    let bits = record.packed.unwrap();
+    std.panic.assert_eq(bits.width, 66u32);
+    std.panic.assert_eq(bits.word(ir.extra_slice(), 0usize), u32.MAX);
+    std.panic.assert_eq(bits.word(ir.extra_slice(), 1usize), u32.MAX);
+    std.panic.assert_eq(bits.word(ir.extra_slice(), 2usize), 3u32);
+    std.panic.assert(bits.word(ir.extra_slice(), 3usize).is_none());
+    let operand = ir.input(record.fields, 0usize).unwrap();
+    let view = IirInstView<.unit = ir.ref> { id: operand }
+    let .unary_conv(node) = view else {
+        std.panic.assert(false);
+        return;
+    }
+    std.panic.assert_eq(node.packed.unwrap().width, 65u32);
+    std.panic.assert_eq(ir.ty_of(operand).unwrap().term(), newtype_ty);
+}

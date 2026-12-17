@@ -37,6 +37,7 @@ pub use payloads.{
     Leave,
     Loop,
     Operands,
+    PackedBits,
     PatternBind,
     Project,
     Store,

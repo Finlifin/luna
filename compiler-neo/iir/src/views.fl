@@ -33,6 +33,7 @@ use payloads.{
     Leave,
     Loop,
     Operands,
+    PackedBits,
     PatternBind,
     Project,
     Store,
@@ -296,6 +297,17 @@ impl Reader {
         }
     }
 
+    fn packed(self) -> ?PackedBits {
+        let fields = self.parts.aux;
+        return null while fields.len < 2u32;
+        let width = self.aux(1usize);
+        let count = (width.as(usize) + 31usize) / 32usize;
+        return null while fields.len_usize() != 2usize + count;
+        let tail = width % 32u32;
+        return null while tail != 0u32 and self.aux(count + 1usize).wrapping_shr(tail) != 0u32;
+        PackedBits { width: width, limbs: ExtraSlice.new(fields.start + 2u32, count.as(u32))? }
+    }
+
     fn valid(self) -> bool {
         let n = self.parts.inputs.len();
         let m = self.parts.aux.len_usize();
@@ -309,7 +321,7 @@ impl Reader {
             2u8 or 9u8 or 10u8 or 12u8..=14u8 => self.data < u32.MAX.as(u64),
             3u8..=8u8 => true,
             11u8 => self.data <= u32.MAX.as(u64) and TermId.from_raw(self.data.as(u32)).is_some(),
-            15u8 or 17u8 or 19u8 or 40u8 or 41u8 or 52u8 or 57u8 or 63u8 or 64u8 or 77u8 => n == 1usize and index,
+            15u8 or 17u8 or 19u8 or 40u8 or 41u8 or 57u8 or 63u8 or 64u8 or 77u8 => n == 1usize and index,
             16u8 => m >= 1usize and self.aux(0usize) <= 1u32 and n >= self.aux(0usize).as(usize),
             18u8 or 22u8 => n >= 1usize and index,
             21u8 => n == 2usize or n == 3usize,
@@ -318,10 +330,12 @@ impl Reader {
             25u8 => n == 0usize and index,
             26u8 => n <= 1usize,
             27u8 or 28u8 or 43u8 or 45u8 or 49u8 or 60u8 or 61u8 or 65u8 or 73u8 => n == 1usize,
-            29u8 or 31u8..=33u8 or 36u8 or 38u8 or 39u8 or 81u8 => index,
+            29u8 or 31u8..=33u8 or 38u8 or 39u8 or 81u8 => index,
             30u8 or 42u8 or 68u8..=70u8 or 72u8 => n >= 1usize,
             74u8 => n >= 2usize and m < n,
             34u8 or 35u8 or 37u8 => true,
+            36u8 => index and (m == 1usize or self.packed().is_some()),
+            52u8 => n == 1usize and index and (m == 1usize or (self.aux(0usize) == 1u32 and self.packed().is_some())),
             44u8 or 46u8..=48u8 or 50u8 or 51u8 or 53u8 or 54u8 or 62u8 or 80u8 => n == 2usize and m >= 2usize,
             55u8 => n == 1usize and m == 2usize and self.aux(0usize) < self.aux(1usize),
             56u8 => n == 3usize,
@@ -468,8 +482,8 @@ fn payload(r: Reader, comptime tag: Symbol) -> IirInstViewPayload(tag) {
             or tag == .dyn_call => Call { target: r.decl(), arguments: r.parts.inputs, bindings: r.parts.aux },
         tag == .call_indirect => Indirect { callee: r.first(), arguments: r.parts.inputs.tail(), bindings: r.parts.aux },
         tag == .tuple_value or tag == .array_value => r.parts.inputs,
-        tag == .record_value
-            or tag == .variant_unit
+        tag == .record_value => Construct { decl: r.decl(), fields: r.parts.inputs, shape: r.parts.aux, packed: r.packed() },
+        tag == .variant_unit
             or tag == .variant_value
             or tag == .union_init => Construct { decl: r.decl(), fields: r.parts.inputs, shape: r.parts.aux },
         tag == .anon_record => r.parts,
@@ -486,7 +500,7 @@ fn payload(r: Reader, comptime tag: Symbol) -> IirInstViewPayload(tag) {
             or tag == .write_ptr
             or tag
                 == .ptr_elem => Binary { left: r.first(), right: r.child(1usize).unwrap(), code: r.aux(0usize), check_elided: r.aux(1usize) != 0u32 },
-        tag == .unary_conv => Convert { source: r.first(), kind: r.aux(0usize) },
+        tag == .unary_conv => Convert { source: r.first(), kind: r.aux(0usize), packed: r.packed() },
         tag == .bit_slice => BitSlice { source: r.first(), start: r.aux(0usize), end: r.aux(1usize) },
         tag == .bit_window => BitWindow { source: r.first(), start: r.child(1usize).unwrap(), end: r.child(2usize).unwrap() },
         tag == .bit_assign or tag == .bit_update => BitStore { local: r.local(), source: r.last(), selections: r.parts.aux },
