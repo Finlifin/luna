@@ -111,3 +111,40 @@ test document_index_serves_multiple_views_without_confusing_checks_with_syntax {
     std.panic.assert(updated.payload.as_str().contains("other") and not updated.payload.as_str().contains("fetch"));
     std.panic.assert(engine.check_stats().invalidations > 0usize);
 }
+
+test signature_evaluation_can_observe_a_later_trait_impl {
+    let path = std.fmt.format("/tmp/luna-qualified-{}.fl", std.process.id());
+    let req = SemanticRequest { path: path.as_str() }
+    let source =
+        "typealias Chosen = Choose(); struct Token {} pure comptime trait Domain { pure comptime fn Item(self) -> Type; } pure comptime fn Choose() -> Type { let x = Token {}; x.as(Domain).Item() } comptime impl Domain for Token { pure comptime fn Item(self) -> Type { u32 } } pub fn answer() -> Chosen { 42u32 }";
+    let jobs = [1u16, 4u16];
+    for i in 0usize..2usize {
+        var opts = SessionOptions.default_options();
+        opts.jobs = jobs[i].*;
+        var engine = DriverEngine<>.new(opts);
+        engine.set_overlay(req.path, source).unwrap();
+        let checked = engine.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(checked.exit_code, 0i32);
+        std.panic.assert(checked.diagnostics.is_empty());
+    }
+}
+
+test invalid_impl_preserves_independent_signature_diagnostics {
+    let path = std.fmt.format("/tmp/luna-invalid-index-{}.fl", std.process.id());
+    let req = SemanticRequest { path: path.as_str() }
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let source = "trait A { assoc E: Type; } struct B {} impl A for B { typealias E = Missing; } fn f() -> Other;";
+    engine.set_overlay(req.path, source).unwrap();
+    let checked = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(checked.exit_code, 1i32);
+    var impl_error = false;
+    var sig_error = false;
+    for i in 0usize..checked.diagnostics.len() {
+        let d = checked.diagnostics[i];
+        let span = d.primary.*;
+        let text = source.slice(span.start.as(u64), span.end().as(u64)).unwrap();
+        impl_error = impl_error or (d.code.number.* == 5201u16 and text == "Missing");
+        sig_error = sig_error or (d.code.number.* == 5200u16 and text == "Other");
+    }
+    std.panic.assert(impl_error and sig_error);
+}

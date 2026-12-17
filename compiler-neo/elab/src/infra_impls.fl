@@ -137,9 +137,17 @@ where
             }
         }
         var binder = Binder.open(fc, input, input.decl(i).unwrap())!;
+        var failure: ?sigs.TypeFailure = null;
+        binder.failure = failure.ref;
         let candidate = entry_for(binder.ref, builder)! {
             err => {
-                diagnostic(input, owner.node, 5201u16, "invalid implementation head or constraint")#;
+                if failure is at? do {
+                    let file = input.for_decl(at.decl).unwrap();
+                    let detail = std.fmt.format("cannot resolve {} in implementation header", file.hir.kind_name(at.node));
+                    diagnostic(file, at.node, 5201u16, detail.as_str())#;
+                } else {
+                    diagnostic(input, owner.node, 5201u16, "invalid implementation head or constraint")#;
+                }
                 return error err;
             },
         }

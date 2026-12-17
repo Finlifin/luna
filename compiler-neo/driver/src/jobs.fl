@@ -101,8 +101,13 @@ fn analyze(fc: *Fcu<>, inputs: Slice<UnitInput>, jobs: u16, fuel: u64, discard: 
         _ => return error DriverErr.CompilationFailed,
     }
 
+    -- A signature may invoke a comptime method. Freeze the index after
+    -- demanding its implementation heads and before submitting consumers.
+    -- Even when an index fails, visit independent declarations for their
+    -- diagnostics. No partially built index or body is published.
+    let indexed = index_impls(fc, inputs);
     signatures(fc, inputs, threads.ref)!;
-    index_impls(fc, inputs)!;
+    indexed!;
     constants.initializers(fc, inputs, fuel)!;
     var pt = PerThread<fc>.new(0u8);
     var local = Vec<Pending>.new();

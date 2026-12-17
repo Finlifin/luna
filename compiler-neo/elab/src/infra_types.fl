@@ -90,7 +90,7 @@ impl:types Binder {
                 let child = self.child(id, 0usize)!;
                 let .expr(deferred) = input.hir.element(child).unwrap() else { return error ElabErr.InvalidType; }
                 return error ElabErr.InvalidType while input.hir.expr_tag(deferred) != .call;
-                let recipe = self.recipe(child, false)!;
+                let recipe = self.recipe(child, false, .deferred = true)!;
                 return error ElabErr.InvalidType while pool.sort(recipe) != .ty;
                 recipe
             },

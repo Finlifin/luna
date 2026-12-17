@@ -7,10 +7,56 @@
 use infra_binders.has;
 use luna_base.{DeclId, SymId}
 use luna_hir.{HirNode, HirNodeId}
-use luna_pool.{RawTermTag, TermId, TypeRef}
+use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef, data_is_term}
 use sigs.{Binder, reference}
+use std.collections.HashSet;
 use std.prelude.*;
 use unit_elab.ElabErr;
+
+struct ArgumentScope {
+    pool: *SemanticPool<>,
+    seen: HashSet<u64>,
+}
+
+impl ArgumentScope {
+    -- A nested function's own parameters are closed at the call site.
+    -- An occurrence outside those binders must wait for substitution.
+    fn closed(*self, id: TermId, frames: u32, depth: u32) -> bool {
+        let pool = self.pool.*;
+        return false while depth >= 128u32;
+        let key = luna_body_ir.pack2(id.raw_u32(), frames);
+        return true while self.seen.contains(key);
+        let tag = pool.tag_of(id);
+        if tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE {
+            let (level, _, _) = pool.bound_parts(id);
+            return level < frames;
+        }
+        return false while tag == RawTermTag.HOLE or tag == RawTermTag.RIGID_RUNTIME or tag == RawTermTag.RIGID_TYPE or tag == RawTermTag.RIGID_VALUE;
+        return false while tag == RawTermTag.COMPTIME_CALL
+            or tag == RawTermTag.ASSOCIATED_TYPE
+            or tag == RawTermTag.ASSOCIATED_VALUE
+            or tag == RawTermTag.ASSOCIATED_TYPE_CALL;
+        if data_is_term(tag) {
+            return false while not self.closed(TermId.from_raw(pool.data_of(id)).unwrap(), frames, depth + 1u32);
+        }
+        let inner = frames + (tag == RawTermTag.FUNCTION).select(1u32, 0u32);
+        for i in 0usize..pool.extra_slice(id).len_usize() {
+            continue while not pool.extra_is_term(id, i);
+            let term = TermId.from_raw(pool.extra_word(id, i).unwrap()).unwrap();
+            return false while not self.closed(term, inner, depth + 1u32);
+        }
+        let _ = self.seen.insert(key);
+        true
+    }
+}
+
+fn all_closed(pool: *SemanticPool<>, terms: Slice<TermId>) -> bool {
+    var scope = ArgumentScope { pool: pool, seen: HashSet<u64>.new() }
+    for i in 0usize..terms.len() {
+        return false while pool.sort(terms[i].*) == .runtime_val or not scope.ref.closed(terms[i].*, 0u32, 0u32);
+    }
+    true
+}
 
 impl:rows Binder {
     fn domain_sort(*self, id: HirNodeId, n: HirNode) -> u32 {
@@ -82,7 +128,7 @@ impl:rows Binder {
         pool.error_result(term, known.as_slice())
     }
 
-    fn recipe(*self, id: HirNodeId, is_view: bool) -> !ElabErr TermId {
+    fn recipe(*self, id: HirNodeId, is_view: bool, .deferred: bool = false) -> !ElabErr TermId {
         let input = self.input.*;
         let fc = self.fc.*;
         let hir = input.hir;
@@ -165,7 +211,7 @@ impl:rows Binder {
             return error ElabErr.InvalidCall while not row.modifiers.is_comptime;
         }
         var substitutions = Vec<TypeRef>.new();
-        let invoke = not is_view and not row.modifiers.is_pure;
+        var invoke = not is_view and not deferred and not row.modifiers.is_pure;
         if applied or invoke {
             var positional = Vec<TermId>.new();
             var names = Vec<SymId>.new();
@@ -188,6 +234,9 @@ impl:rows Binder {
             for i in 0usize..values.len() {
                 types.push(values.get(i).unwrap().core);
             }
+        }
+        if row.modifiers.is_pure and not is_view and not deferred and row.body.is_some() and self.invocations.*.is_some() {
+            invoke = all_closed(fc.pool, types.as_slice()) and all_closed(fc.pool, args.as_slice());
         }
         let scope = binder.input.hir;
         var count = 0usize;

@@ -674,3 +674,22 @@ test collection_binding_rejects_mismatched_domain {
             );
     std.panic.assert(failed matches error unit_elab.ElabErr.TypeMismatch);
 }
+
+test pure_calls_require_concrete_arguments_and_respect_explicit_defer {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "pure comptime fn Which(flag: bool) -> Type { if flag { u64 } else { bool } } typealias Yes = Which(true); typealias No = Which(false); typealias Later = defer Which(true); fn open(comptime flag: bool) -> Which(flag);",
+            fc.ref.strings,
+        );
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    literals.prepare_literals(fc.ref, input);
+    std.panic.assert_eq(registered_signature(fc.ref, input, "Yes"), TermId.TY_U64);
+    std.panic.assert_eq(registered_signature(fc.ref, input, "No"), TermId.TY_BOOL);
+    let later = registered_signature(fc.ref, input, "Later");
+    let pending = registered_signature(fc.ref, input, "open");
+    let pool = fc.ref.pool;
+    std.panic.assert_eq(pool.tag_of(later), RawTermTag.COMPTIME_CALL);
+    let result = TermId.from_raw(pool.extra_word(pending, 0usize).unwrap()).unwrap();
+    std.panic.assert_eq(pool.tag_of(result), RawTermTag.COMPTIME_CALL);
+}
