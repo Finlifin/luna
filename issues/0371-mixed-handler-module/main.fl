@@ -1,0 +1,37 @@
+use std.prelude.*;
+
+effect trace(n: u32);
+effect query(catch k: builtin.Continuation) -> u32;
+
+fn inner() -> #query u32 {
+    query()#
+}
+
+fn run() -> u32 {
+    inner()# {
+        query(k) => {
+            resume 42u32;
+        },
+    }
+}
+
+fn log_value(x: u32) -> #trace void {
+    trace(x)#;
+}
+
+fn evaluate() -> #trace u32 {
+    let x = run();
+    log_value(x)#;
+    x
+}
+
+test handler {
+    var last = 0u32;
+    let x = evaluate()# {
+        trace(n) => {
+            last = n;
+        },
+    }
+    std.panic.assert_eq(last, 42u32);
+    std.panic.assert_eq(x, 42u32);
+}
