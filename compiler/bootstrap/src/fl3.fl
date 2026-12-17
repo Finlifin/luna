@@ -172,7 +172,12 @@ fn nominal_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: S
     let args = scope.definitions[id].args;
     let kind = scope.definitions[id].origin.*;
     if kind.callable() {
-        let .function(is_pure, is_unsafe, row) = kind else { std.process.abort(); }
+        let .function(is_pure, is_unsafe, row, foreign) = kind else { std.process.abort(); }
+        if foreign {
+            byte(h, 55u8);
+            byte(h, 0u8);
+            byte(h, 0u8);
+        }
         if is_unsafe {
             byte(h, 54u8);
         }

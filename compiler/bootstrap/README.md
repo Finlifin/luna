@@ -229,7 +229,11 @@ Internal functions use fastcc and FL3 symbols for versioned and unversioned root
 packages with fixed scalar signatures. Source diagnostics include filenames, lines, Unicode columns and byte offsets. The full type and resource system, other CLI modes and compiling
 this package with its own output remain open.
 
-The evaluated `^attrs.abi(.c)` attribute selects C imports and exports.
+The evaluated `^attrs.abi(.c)` attribute selects C imports, exports
+and callback conventions. Function pointer types retain the convention
+and safety qualifier. Indirect calls use the same scalar and record ABI
+as direct calls. The comparison suite exchanges pointers with C in both
+directions, including a callback that takes and returns a padded record.
 On Linux x86-64, a marked record of integers, pointers and nested marked
 records can cross by value when its size is 1, 2, 4 or 8 bytes. The backend
 checks field-based size and alignment against LLVM target data, then packs
