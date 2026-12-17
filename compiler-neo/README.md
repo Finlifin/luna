@@ -69,6 +69,58 @@ Layer 4 — 统一请求引擎与单二进制入口
   `stage_zero_repository_formatting` 列出跨代对照样本。两代编译器的树表示不同，AST 对照顶层项的种类、
   可用名称与顺序，HIR 对照源声明的种类、名称与顺序，跳过 Stage-0 的合成根。格式化对照完整输出字节。
 
+## 工程、查询和编辑器
+
+在仓库根目录运行以下示例。`new` 创建新目录，`init` 初始化现有目录。
+包命令读取磁盘上的清单，支持本地路径、工作区成员和 sysroot 依赖。
+`add` 修改可直接编辑的清单对象。`lock --check` 和 `--locked` 在依赖漂移时报告差异并返回失败。
+
+```sh
+tool=/tmp/luna-neo
+dir=$(mktemp -d)
+"$tool" new "$dir/my-lib" --lib
+mkdir "$dir/app"
+"$tool" init "$dir/app" --bin
+"$tool" add "$dir/my-lib" --manifest-path "$dir/app/package.fl" --alias bytes
+"$tool" tree "$dir/app"
+"$tool" lock "$dir/app"
+"$tool" lock "$dir/app" --check
+"$tool" metadata "$dir/app" --locked --format json
+"$tool" clean --cache-dir "$dir/cache"
+```
+
+查询位置使用从 1 开始的行列号。重命名输出跨文件补丁，源文件保持原样。
+`--overlay` 从另一个文件读入替代内容，`--overlay-json` 接收路径到源码字符串的 JSON 对象文件。
+`explain` 对未单独收录的诊断码给出所属阶段的概述。
+
+```sh
+src=compiler-neo/driver/fixtures/wave6_query
+"$tool" outline "$src" --format json
+"$tool" query def "$src/src/lib.fl:6:6" --format concise
+"$tool" query refs load "$src" --format jsonl
+"$tool" query type "$src/src/lib.fl:6:6"
+"$tool" refactor rename load fetch "$src"
+"$tool" expand "$dir/virtual.fl" --overlay "$dir/virtual.fl=$src/overlay.fl" --format json
+"$tool" explain E1001
+"$tool" symbolize --object "$tool" --lookup main --format json
+```
+
+每个常驻进程持有一个 `DriverEngine`。`luna lsp` 使用带 `Content-Length` 的 stdio 帧，
+支持本地文件 URI 和 UTF-16 增量编辑。`luna mcp` 和 `luna serve rpc` 按行收发 JSON-RPC。
+单条消息体上限为 16 MiB。MCP 的请求覆盖只对本次调用生效，格式化返回内容，LSP 重命名返回工作区编辑。
+引擎最多保留四份已检查或已索引的工程快照。输入未变时可以复用 FCU、诊断、符号索引及映射的镜像。
+源码变化会使相关快照失效，目前可能重新分析整个工程。
+
+以下两个进程测试从仓库根目录运行，参数为待测编译器的路径。
+
+```sh
+cache=$(mktemp -d)
+./target/release/luna build "$src/cli.fl" --sysroot library --cache-dir "$cache" -o "$dir/query-test"
+./target/release/luna build compiler-neo/driver/fixtures/wave6_rpc/stdio.fl --sysroot library --cache-dir "$cache" -o "$dir/rpc-test"
+"$dir/query-test" "$tool"
+"$dir/rpc-test" "$tool"
+```
+
 ## 验证摘要与高阶 IIR
 
 在仓库根目录构建下方的 `/tmp/luna-neo` 后，可以用同一份源码查看泛型函数的验证摘要与具体实例。
@@ -90,8 +142,9 @@ cache=$(mktemp -d)
 - `dump iir` 显示优化前后两份 IIR 和 CGU 缓存键。`--entry` 限定可达实例，省略时从默认根集合出发。
   `relay` 展示实际交付的运行时环境槽。对 `handler.fl` 使用 `--opt-level 0` 保留处理器，
   级别 1 至 3 会将单次转发的结果直接连到原实参。原生后端消费同一份经过校验的 IIR。
-- 上述示例以独立源码模式运行。自举 CLI 显式传入 `--sysroot library` 时，
-  部分内置包声明的签名仍会触发 E5200，包括 `builtin.mem.array` 中的高阶关联项应用。
+- 上述示例以独立源码模式运行。完整自举需要显式传入 `--sysroot library`。
+  目前实现索引还不能处理 `builtin.mem.array` 中的高阶关联项定义，
+  且 [WinPollFd 的布局属性](../issues/0378-system-layout-abi/README.md) 不满足结构体 ABI 要求。
   下方构建和测试使用 Stage-0 加载完整 sysroot。
 
 ## 原生产物和测试
@@ -157,3 +210,6 @@ examples=compiler-neo/driver/fixtures/wave5
 - 冷缓存首次检查 `source_map` 依赖可能触发 [issues/0356-source-map-cold-cache-view-diagnostics.md](../issues/0356-source-map-cold-cache-view-diagnostics.md)（同缓存二次运行或先 build `compiler-neo/luna` 可绕过）。
 - 当前 `packages/fast_num` 与 `packages/cli_kit` 在本机 Stage-0 基线上有既有检查失败，`driver` 与 `luna` 暂未在 `package.fl` 中挂接 `json_kit_neo` 与 `cli_kit`，待上游修复后再接入。
 - [0376](../issues/0376-raw-string-const/README.md) 记录 Stage-0 格式化原始字符串常量时丢失分号的问题。
+- [0377](../issues/0377-consuming-loop-exit/README.md) 记录嵌套向量消费循环提前退出时的清理崩溃。
+- [0379](../issues/0379-cold-release-effect.md) 记录冷缓存 release 构建中随缓存状态变化的 E7301。
+- [0380](../issues/0380-summary-extra-capacity/README.md) 记录大函数验证摘要超过固定块容量时的崩溃。
