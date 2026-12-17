@@ -26,6 +26,7 @@ struct Vm {
     spent: u64 = 0u64,
 
     impl use @arithmetic.arithmetic;
+    impl use @matching.tests;
     impl use @aggregate.aggregate;
 }
 
@@ -149,6 +150,7 @@ impl Vm {
         let bits = (y'bitvec ++ x'bitvec).as(u64);
         let op = i.op;
         return self.get(f, x) while op == COPY;
+        return self.pattern(f, i, tail) while op == bytecode.MATCH_TEST or op == bytecode.MATCH_BIND;
         return error ComptimeErr.PhaseMismatch while op == PHASE;
         return error ComptimeErr.NonExhaustiveMatch while op == FAIL;
         return self.slots.borrow(f.base + x.as(usize)) while op == REF_ARG;

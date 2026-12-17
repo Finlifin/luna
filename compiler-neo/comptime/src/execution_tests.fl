@@ -166,3 +166,36 @@ fn run_bytecode(pool: *SemanticPool<>, body: *engine.ComptimeBc<>, input: Slice<
         comptime_side_effect(_op) => error ComptimeErr.HostFailed,
     }
 }
+
+test compact_plan_checks_guards_and_binds_projected_fields {
+    var b = builder();
+    let t = ty(TermId.TY_U32);
+    let flag = ty(TermId.TY_BOOL);
+    let local =
+        b.push_local(LocalMeta { name: SymId.EMPTY, ty: t, is_mutable: false, is_comptime: true, is_param: false, is_env_param: false }).unwrap();
+    let owner = DeclId.new(7u32).unwrap();
+    let num = b.push_expr(RawOp.LIT_U64, 37u64, t);
+    let args = [BodyOperand.word(1u32), BodyOperand.word(1u32), BodyOperand.expr(num)];
+    let variant = b.packet_expr(RawOp.VARIANT, .decl(owner), args.as_slice(), t).unwrap();
+    let cond = b.push_expr(RawOp.LIT_BOOL, 0u64, flag);
+    let no = b.push_expr(RawOp.LIT_U64, 0u64, t);
+    let bound = b.local_read(local).unwrap();
+    let wild = b.push_pattern(luna_body_ir.RawPatOp.WILD, 0u64);
+    let fields = [b.bind_pattern(local, wild).unwrap()];
+    let pat = b.variant_pattern(owner, 1u32, fields.as_slice()).unwrap();
+    let arms =
+        [
+            luna_body_ir.MatchArm { pattern: pat, body: no, guard: cond },
+            luna_body_ir.MatchArm { pattern: pat, body: bound },
+            luna_body_ir.MatchArm { pattern: wild, body: no },
+        ];
+    let domain = [luna_body_ir.VariantDomain { decl: owner, tag_count: 2u32 }];
+    let plan = b.compile_match(t, arms.as_slice(), .domains = domain.as_slice()).unwrap();
+    let root = b.match_expr(variant, plan, t).unwrap();
+    let body = b.finish(root).unwrap();
+    var pool = SemanticPool<>.new();
+    let budget = VmBudget.default_budget();
+    let out = eval(pool.ref, body.ref, false, budget).unwrap();
+    std.panic.assert_eq(out, eval(pool.ref, body.ref, true, budget).unwrap());
+    std.panic.assert_eq(pool.data_of(out), 37u32);
+}

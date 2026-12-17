@@ -35,6 +35,7 @@ struct Walk where A :- Allocator, quote a: lift *A {
     returns: Vec<u32>,
     depth: u32 = 0u32,
 
+    impl use @matching.decisions;
     impl use @control.control;
     impl use @decode.operands;
 }
@@ -191,6 +192,7 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
         }
         let i = Inst { op: op.raw, dst: reg, x: x, y: y, ty: ty }
         op.raw match {
+            33u8 => self.dispatch(i)#!,
             26u8 or 27u8 or 32u8 or 34u8..=37u8 or 89u8 or 90u8 => self.control_op(i)#!,
             _ => self.operands(i)#!,
         }
