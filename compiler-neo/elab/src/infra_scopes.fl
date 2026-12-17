@@ -1,0 +1,164 @@
+{-
+    Resolve lexical members against their declared parent. A value with
+    static storage keeps the identity of its storage declaration across
+    aliases, even after its pointer signature has been published.
+-}
+use infra_impls.trait_head;
+use input.UnitInput;
+use luna_base.{DeclId, SymId, str_as_bytes}
+use luna_hir.HirNodeId;
+use luna_pool.{RawTermTag, TermId}
+use sigs.{Binder, primitive, reference}
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+fn child_named(scope: UnitInput, decl: DeclId, name: SymId) -> ?DeclId {
+    let owner = scope.owner(decl)?;
+    let h = scope.hir;
+    for i in 0usize..h.node(owner.node)?.children.len_usize() {
+        let .item(item) = h.element(h.child(owner.node, i)?)? else { continue; }
+        return scope.decl(item.index()) while h.owner(item)?.name == name;
+    }
+    null
+}
+
+impl:scopes Binder {
+    fn intrinsic(*self, sym: SymId) -> !ElabErr TermId {
+        let fc = self.fc.*;
+        let text? = fc.strings.get(sym) else { return error ElabErr.InvalidType; }
+        if primitive(text) is id? do {
+            return id;
+        }
+        let bytes = str_as_bytes(text);
+        return error ElabErr.UnknownName while bytes.len() < 2usize or bytes.len() > 4usize;
+        let first = bytes[0usize].*;
+        return error ElabErr.UnknownName while first != 105u8 and first != 117u8;
+        var width = 0u16;
+        for i in 1usize..bytes.len() {
+            let c = bytes[i].*;
+            return error ElabErr.InvalidType while c < 48u8 or c > 57u8;
+            width = width * 10u16 + (c - 48u8).as(u16);
+        }
+        fc.pool.integer_type(width, first == 105u8).ok_or(ElabErr.InvalidType)
+    }
+
+    fn member(*self, d: DeclId, name: SymId) -> ?DeclId {
+        let fc = self.fc.*;
+        if self.input.*.for_decl(d) is file? do {
+            return child_named(file, d, name);
+        }
+        let md = fc.metadata(d)! {
+            _ => return null,
+        }
+        for i in 0usize..md.associated.len_usize() {
+            let entry = fc.associated(d, i)! {
+                _ => return null,
+            }
+            let child = fc.metadata(entry)! {
+                _ => return null,
+            }
+            return entry while child.name == name;
+        }
+        null
+    }
+
+    fn address(*self, node: HirNodeId) -> !ElabErr TermId {
+        let file = self.input.*;
+        let fc = self.fc.*;
+        let sym? = file.hir.node(node).unwrap().name else { return error ElabErr.InvalidType; }
+        var source = file.resolved(node);
+        if source.is_none() {
+            if self.parent() is parent? do {
+                source = self.member(parent, sym);
+            }
+        }
+        if source.is_none() {
+            source = reference(fc, file, node, sym);
+        }
+        let id? = source else { return error ElabErr.UnknownName; }
+        let item? = fc.decls.source(id) else { return error ElabErr.InvalidType; }
+        return error ElabErr.InvalidType while not (item.owner.item_tag matches .const_def or .static_def);
+        fc.pool.alloc_term(RawTermTag.RUNTIME_GLOBAL, id.raw_u32())
+    }
+
+    fn associated(*self, base: TermId, name: SymId) -> !ElabErr TermId {
+        let input = self.input.*;
+        let h = input.hir;
+        let item = self.owner.node.*;
+        var found: ?TermId = null;
+        for i in 0usize..h.node(item).unwrap().children.len_usize() {
+            let child = self.child(item, i)!;
+            let row = h.node(child).unwrap();
+            continue while not (row.element matches .clause(.clause_parameter)) or not infra_binders.has(row.flags, 1024u16);
+            let param? = self.binding(row.name.ok_or(ElabErr.InvalidType)!)! else { continue; }
+            continue while param != base;
+            var args = Vec<TermId>.new();
+            let iface = trait_head(self, self.child(child, 0usize)!, args.ref)!;
+            let member? = self.member(iface, name) else { continue; }
+            return error ElabErr.Ambiguous while found.is_some();
+            var words = Vec<u32>.new();
+            words.push(iface.raw_u32());
+            words.push(member.raw_u32());
+            words.push(base.raw_u32());
+            words.push(args.len().as(u32));
+            for j in 0usize..args.len() {
+                words.push(args.get(j).unwrap().raw_u32());
+            }
+            found = self.fc.*.pool.intern(RawTermTag.ASSOCIATED_TYPE, 0u32, words.as_slice());
+        }
+        if found is term? do {
+            return term;
+        }
+        if self.parent() is parent? do {
+            var outer = self.nested(parent)!;
+            return outer.associated(base, name);
+        }
+        error ElabErr.UnknownName
+    }
+
+    fn project(*self, id: HirNodeId, name: SymId) -> !ElabErr TermId {
+        let file = self.input.*;
+        let root = self.child(id, 0usize)!;
+        let .expr(expr) = file.hir.element(root).unwrap() else { return error ElabErr.InvalidType; }
+        if file.hir.expr_tag(expr) == .resolved_module {
+            let target? = reference(self.fc.*, file, id, name) else { return error ElabErr.UnknownName; }
+            return self.named(target);
+        }
+        let base = self.resolve(root)!;
+        if infra_reflect.head(self.fc.*, base) is owner? do {
+            let target? = self.member(owner, name) else { return error ElabErr.UnknownName; }
+            return self.named(target);
+        }
+        self.associated(base, name)
+    }
+
+    fn reach(*self, id: HirNodeId) -> !ElabErr TermId {
+        let file = self.input.*;
+        let h = file.hir;
+        let row = h.node(id).unwrap();
+        let .expr(e) = row.element else { return error ElabErr.InvalidType; }
+        let kind = h.expr_tag(e).unwrap();
+        let fc = self.fc.*;
+        if kind == .projection {
+            let base = self.reach(self.child(id, 0usize)!)!;
+            let field = row.name.ok_or(ElabErr.InvalidType)!;
+            let pair = [base.raw_u32(), field.raw_u32()];
+            return fc.pool.intern(RawTermTag.RUNTIME_FIELD, 0u32, pair.as_slice());
+        }
+        if kind == .resolved_param or kind == .self_value or kind == .path {
+            let item = self.owner.node.*;
+            var index = 0u32;
+            for i in 0usize..h.node(item).unwrap().children.len_usize() {
+                let param = h.node(self.child(item, i)!).unwrap();
+                continue while not (param.element matches .clause(.parameter));
+                if (row.name.is_some() and param.name == row.name) or (kind == .self_value and param.name.is_none()) {
+                    return fc.pool.try_bound(self.frames.*, index, 2u32)! {
+                        _ => return error ElabErr.BudgetExhausted,
+                    }
+                }
+                index += 1u32;
+            }
+        }
+        self.resolve(id)
+    }
+}

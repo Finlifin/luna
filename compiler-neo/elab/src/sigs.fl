@@ -22,7 +22,7 @@ fn primitive(name: str) -> ?TermId {
         "Float" => TermId.TY_FLOAT,
         "unit" => TermId.TY_UNIT,
         "void" => TermId.TY_VOID,
-        "noreturn" => TermId.TY_NORETURN,
+        "NoReturn" or "noreturn" => TermId.TY_NORETURN,
         "Continuation" => TermId.TY_CONTINUATION,
         "MemoryView" => TermId.TY_MEMORY_VIEW,
         "MemoryEffect" => TermId.TY_MEMORY_EFFECT,
@@ -98,6 +98,7 @@ struct Binder {
 
     impl use @infra_types.types;
     impl use @infra_binders.binders;
+    impl use @infra_scopes.scopes;
 }
 
 impl Binder {
@@ -113,7 +114,8 @@ impl Binder {
     fn parent(*self) -> ?DeclId = self.input.*.relocate(self.owner.lexical_parent.*?);
 
     fn nested(*self, decl: DeclId) -> !ElabErr Self {
-        var child = Self.open(self.fc.*, self.input.*, decl)!;
+        let input? = self.input.*.for_decl(decl) else { return error ElabErr.InvalidDeclaration; }
+        var child = Self.open(self.fc.*, input, decl)!;
         child.depth = self.depth.* + 1u32;
         return error ElabErr.BudgetExhausted while child.depth >= 128u32;
         child

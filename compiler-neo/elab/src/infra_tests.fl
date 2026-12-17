@@ -86,3 +86,48 @@ test runtime_clause_bindings_and_nested_binder_depth {
     std.panic.assert_eq(index, 0u32);
     std.panic.assert_eq(sort, 0u32);
 }
+
+test caller_defaults_preserve_referenced_global_storage_across_aliases {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let text =
+        "pub struct Device { const SINGLE: Device = Device {} pub const shared: *Device = SINGLE.ref; } pub typealias Provider = Device; pub struct Bag where T, .A: Type = Provider, quote .runner: lift *A = Provider.shared, { pub value: T, } pub fn transfer(x: Bag<u8>) -> Bag<u8, .A = Device, .runner = Device.shared> { x }";
+    let hir = frontend(text, fc.ref.strings);
+    let input = UnitInput.new(hir.ref, ingest_file(fc.ref, hir.ref)).unwrap();
+    var pt = PerThread<fc.ref>.new(0u8);
+    register(input, pt.ref);
+    let transfer = find(fc.ref, input, "transfer");
+    var unit = UnitElab<>.new(transfer);
+    sigs.bind_parameters<fc.ref>(input, unit.ref).unwrap();
+    let result = unit.result.unwrap();
+    std.panic.assert_eq(result, unit.ref.body.body.locals_slice()[0usize].ty.*);
+    std.panic.assert(not result.has_runtime_env());
+    let origin = TermId.from_raw(fc.ref.pool.extra_word(result.core, 4usize).unwrap()).unwrap();
+    std.panic.assert_eq(fc.ref.pool.tag_of(origin), RawTermTag.RUNTIME_GLOBAL);
+    let owner = DeclId.new(fc.ref.pool.data_of(origin)).unwrap();
+    std.panic.assert_eq(fc.ref.strings.get(input.owner(owner).unwrap().name).unwrap(), "SINGLE");
+}
+
+test variadic_collector_keeps_ordinary_value_and_head {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let hir =
+        frontend(
+            "pub struct Group where T {} pub pure comptime fn Product<...Parts: Group<Type>> -> Type; pub typealias Pair = Product<i32,u64>;",
+            fc.ref.strings,
+        );
+    let input = UnitInput.new(hir.ref, ingest_file(fc.ref, hir.ref)).unwrap();
+    var pt = PerThread<fc.ref>.new(0u8);
+    register(input, pt.ref);
+    let decl = find(fc.ref, input, "Product");
+    let sig = fc.ref.decls.signature(decl).unwrap();
+    std.panic.assert_eq(fc.ref.pool.tag_of(sig), RawTermTag.NF_FUNCTION_COLLECTED);
+    std.panic.assert_eq(fc.ref.pool.extra_word(sig, 1usize), 0u32);
+    let pair = fc.ref.decls.signature(find(fc.ref, input, "Pair")).unwrap();
+    std.panic.assert_eq(fc.ref.pool.tag_of(pair), RawTermTag.NORMAL_FORM_TYPE);
+    std.panic.assert_eq(fc.ref.pool.extra_word(pair, 0usize), decl.raw_u32());
+    std.panic.assert_eq(fc.ref.pool.extra_word(pair, 1usize), 1u32);
+    let list = TermId.from_raw(fc.ref.pool.extra_word(pair, 2usize).unwrap()).unwrap();
+    std.panic.assert_eq(fc.ref.pool.tag_of(list), RawTermTag.VAL_NOMINAL);
+    std.panic.assert_eq(fc.ref.pool.extra_word(list, 2usize), 2u32);
+    std.panic.assert_eq(fc.ref.pool.extra_word(list, 3usize), TermId.TY_I32.raw_u32());
+    std.panic.assert_eq(fc.ref.pool.extra_word(list, 4usize), TermId.TY_U64.raw_u32());
+}

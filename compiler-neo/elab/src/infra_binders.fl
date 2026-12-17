@@ -24,6 +24,7 @@ impl:binders Binder {
         let pool = self.fc.*.pool;
         var words = Vec<u32>.new();
         var sorts = Vec<u32>.new();
+        var collector: ?u32 = null;
         words.push(TermId.TY_VOID.raw_u32());
         words.push(0u32);
         for i in 0usize..hir.node(id).unwrap().children.len_usize() {
@@ -31,6 +32,10 @@ impl:binders Binder {
             let node = hir.node(child).unwrap();
             continue while not (node.element matches .clause(.parameter));
             let index = words.len() - 2usize;
+            if has(node.flags, 256u16) {
+                return error ElabErr.InvalidDeclaration while collector.is_some();
+                collector = index.as(u32);
+            }
             let term = self.parameter(child)!;
             let sort = when {
                 term == TermId.TY_TYPE => 0u32,
@@ -61,6 +66,10 @@ impl:binders Binder {
             sig = pool.alloc_term(RawTermTag.PURE_FUNCTION, sig.raw_u32());
         }
         if nf {
+            if collector is slot? do {
+                let wrapper = [sig.raw_u32(), slot];
+                return pool.intern(RawTermTag.NF_FUNCTION_COLLECTED, 0u32, wrapper.as_slice());
+            }
             sig = pool.alloc_term(RawTermTag.NF_FUNCTION, sig.raw_u32());
         }
         sig
@@ -102,8 +111,10 @@ impl:binders Binder {
             }
         }
         var values = Vec<TypeRef>.new();
+        var substitutions = Vec<TypeRef>.new();
         var tag = RawTermTag.NORMAL_FORM_TYPE;
-        if input.owner(decl) is entry? do {
+        if input.for_decl(decl) is scope? do {
+            let entry = scope.owner(decl).unwrap();
             var binder = self.nested(decl)!;
             let nominal = entry.item_tag matches .struct_def or .enum_def or .union_def or .newtype_def;
             if nominal {
@@ -111,10 +122,20 @@ impl:binders Binder {
             }
             var at = 0usize;
             var used = 0usize;
-            let member = input.hir.node(entry.node).unwrap();
+
+            -- A const binding can supply a typed callable declaration
+            -- without having parameters directly on the enclosing item.
+            var formal_owner = entry.node;
+            if entry.item_tag == .const_def {
+                let ty = binder.expression(entry.node, 0usize).ok_or(ElabErr.InvalidCall)!;
+                let .expr(e) = scope.hir.element(ty).unwrap() else { return error ElabErr.InvalidCall; }
+                return error ElabErr.InvalidCall while scope.hir.expr_tag(e) != .ty_nf_fn;
+                formal_owner = ty;
+            }
+            let member = scope.hir.node(formal_owner).unwrap();
             for i in 0usize..member.children.len_usize() {
-                let edge = input.hir.child(entry.node, i).unwrap();
-                let parameter = input.hir.node(edge).unwrap();
+                let edge = scope.hir.child(formal_owner, i).unwrap();
+                let parameter = scope.hir.node(edge).unwrap();
                 let relevant = parameter.element match {
                     .clause(.clause_parameter) => true,
                     .clause(.parameter) => not nominal,
@@ -131,7 +152,8 @@ impl:binders Binder {
                 if chosen.is_none() {
                     chosen = when {
                         has(parameter.flags, 256u16) => {
-                            let result = binder.parameter(edge)!;
+                            let collection = binder.parameter(edge)!;
+                            let result = fc.pool.subst_term(collection, substitutions.as_slice()).core;
                             var words = Vec<u32>.new();
                             words.push(result.raw_u32());
                             words.push(u32.MAX);
@@ -147,19 +169,25 @@ impl:binders Binder {
                             args.get(at - 1usize).unwrap()
                         },
                         has(parameter.flags, 128u16) and parameter.children.len >= 2u32 => {
-                            let default_node = input.hir.child(edge, 1usize).unwrap();
+                            let default_node = scope.hir.child(edge, 1usize).unwrap();
                             let value = binder.resolve(default_node)!;
-                            fc.pool.subst_term(value, values.as_slice()).core
+                            fc.pool.subst_term(value, substitutions.as_slice()).core
                         },
                         else => return error ElabErr.InvalidCall,
                     }
                 }
-                values.push(TypeRef.pure_core(chosen.unwrap()));
+                let actual = chosen.unwrap();
+                if has(parameter.flags, 1u16) {
+                    return error ElabErr.InvalidType while fc.pool.sort(actual) != .runtime_val;
+                } else {
+                    substitutions.push(TypeRef.pure_core(actual));
+                }
+                values.push(TypeRef.pure_core(actual));
             }
             return error ElabErr.InvalidCall while used != names.len() or at != args.len();
             if entry.item_tag == .typealias_def {
                 let alias_core = binder.resolve(entry.body.ok_or(ElabErr.InvalidType)!)!;
-                return fc.pool.subst_term(alias_core, values.as_slice()).core;
+                return fc.pool.subst_term(alias_core, substitutions.as_slice()).core;
             }
         } else {
             return error ElabErr.InvalidCall while not names.is_empty();

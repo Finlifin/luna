@@ -38,10 +38,28 @@ impl:types Binder {
                 if primitive(text) is prim? do {
                     return prim;
                 }
+                if ty == .symbol {
+                    return self.intrinsic(name);
+                }
+                if ty == .projection {
+                    return self.project(id, name);
+                }
                 let decl? = reference(fc, input, id, name) else { return error ElabErr.UnknownName; }
                 self.named(decl)
             },
             .ty_self => self.receiver(),
+            .ty_reach => {
+                let base = self.resolve(self.child(id, 1usize)!)!;
+                let path = self.reach(self.child(id, 0usize)!)!;
+                let words = [base.raw_u32(), TermId.TY_REACHABILITY.raw_u32(), path.raw_u32()];
+                pool.intern(RawTermTag.REACHABILITY_QUALIFIED, 0u32, words.as_slice())
+            },
+            .ty_closure => {
+                let ctx = self.resolve(self.child(id, 0usize)!)!;
+                let sig = self.resolve(self.child(id, 1usize)!)!;
+                let words = [ctx.raw_u32(), sig.raw_u32()];
+                pool.intern(RawTermTag.CONTEXTUAL_CLOSURE, 0u32, words.as_slice())
+            },
             .ctx_expr_ty or .ctx_pat_ty => cmtt.contextual_type(self, id, ty),
             .ty_ptr or .ty_opt or .ty_lift => {
                 let inner = self.resolve(self.child(id, 0usize)!)!;
@@ -171,6 +189,22 @@ impl:types Binder {
         {
             return val;
         }
+        if self.input.*.for_decl(id) is scope? do {
+            let owner = scope.owner(id).unwrap();
+            if owner.item_tag == .static_def {
+                return fc.pool.alloc_term(RawTermTag.RUNTIME_GLOBAL, id.raw_u32());
+            }
+            if owner.item_tag == .const_def {
+                if owner.body is value? do {
+                    if scope.hir.element(value).unwrap() is .expr(e) do {
+                        if scope.hir.expr_tag(e) == .refer {
+                            var target = self.nested(id)!;
+                            return target.address(target.child(value, 0usize)!)!;
+                        }
+                    }
+                }
+            }
+        }
         let saved = fc.signature(id)! {
             _ => return error ElabErr.InvalidDeclaration,
         }
@@ -207,7 +241,14 @@ impl:types Binder {
                 let .expr(value) = entry.element else { return error ElabErr.InvalidType; }
                 let applied = input.hir.expr_tag(value).unwrap() == .nf_call;
                 let leaf = if applied { input.hir.node(self.child(current, 0usize)!).unwrap() } else { entry }
-                let decl? = lookup(fc, input, leaf.name.unwrap_or(SymId.EMPTY)) else { return error ElabErr.UnknownName; }
+                let decl? = reference(
+                    fc,
+                    input,
+                    if applied { self.child(current, 0usize)! } else { current },
+                    leaf.name.unwrap_or(SymId.EMPTY),
+                ) else {
+                    return error ElabErr.UnknownName;
+                }
                 words.push(decl.raw_u32());
                 let n = if applied { entry.children.len - 1u32 } else { 0u32 }
                 words.push(n);
