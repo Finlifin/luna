@@ -53,12 +53,8 @@ impl:types Lower {
     }
 
     fn specialize(*self, t: TypeRef) -> !IirVerifyErr TypeRef {
-        let pool = self.fc.*.pool;
-        return error IirVerifyErr.MalformedTypeRef while not pool.contains(t.core);
-        let env = self.renamed(t.env)!;
-        return t while env.is_empty() and self.args.*.is_empty();
-        let ty = pool.try_instantiate(TypeRef.with_env(t.core, env), self.args.*).unwrap();
-        ty
+        let ready = self.resolve_type(t)!;
+        ready.ty
     }
 
     fn result(*self, summary: FnVerificationSummary) -> !IirVerifyErr void {
@@ -66,6 +62,12 @@ impl:types Lower {
         let body = self.body.*;
         let root = body.root.*.ok_or(IirVerifyErr.InvalidControlTarget)!;
         var ty = body.ty_of(root).ok_or(IirVerifyErr.MalformedTypeRef)!;
+        let inputs = body.env_params_slice();
+        var atoms = Vec<RuntimeAtom>.new();
+        for i in 0usize..inputs.len() {
+            atoms.push(RuntimeAtom { kind: .rigid_param, payload_a: body.owner.*.raw_u32(), payload_b: i.as(u32) });
+        }
+        let formal = fc.pool.intern_env(atoms.as_slice());
         let saved = fc.signature(body.owner.*)! {
             _ => return error IirVerifyErr.MalformedTypeRef,
         }
@@ -74,12 +76,7 @@ impl:types Lower {
             for _ in 0usize..128usize {
                 let tag = fc.pool.tag_of(t);
                 if tag == RawTermTag.FUNCTION {
-                    let inputs = body.env_params_slice();
-                    var atoms = Vec<RuntimeAtom>.new();
-                    for i in 0usize..inputs.len() {
-                        atoms.push(RuntimeAtom { kind: .rigid_param, payload_a: body.owner.*.raw_u32(), payload_b: i.as(u32) });
-                    }
-                    ty = TypeRef.with_env(first(fc.pool, t)!, fc.pool.intern_env(atoms.as_slice()));
+                    ty = TypeRef.with_env(first(fc.pool, t)!, formal);
                     break;
                 }
                 if tag == RawTermTag.NF_FUNCTION_COLLECTED {
@@ -98,10 +95,15 @@ impl:types Lower {
             break while tag != RawTermTag.ERROR_QUALIFIED and tag != RawTermTag.EFFECT_QUALIFIED and tag != RawTermTag.REACHABILITY_QUALIFIED;
             ty = TypeRef.with_env(first(fc.pool, ty.core)!, ty.env);
         }
-        let ret = self.specialize(ty)!;
+        let selected = self.specialize(ty)!;
+        var base = selected.core;
+        while fc.pool.tag_of(base) == RawTermTag.ERROR_QUALIFIED {
+            base = first(fc.pool, base)!;
+        }
+        let ret = fc.pool.try_instantiate(TypeRef.with_env(base, selected.env), Slice<TypeRef>.empty()).unwrap();
         self.out.*.return_ty.* = TypeId.from_term(fc.pool, ret.core).ok_or(IirVerifyErr.MalformedTypeRef)!;
         self.out.*.return_env.* = ret.env;
-        let errors = self.specialize(TypeRef.pure_core(summary.error_row.term()))!;
+        let errors = self.specialize(TypeRef.with_env(summary.error_row.term(), formal))!;
         let effects = self.specialize(TypeRef.pure_core(summary.effect_row.term()))!;
         self.out.*.error_row.* = ErrorRowId.from_term(fc.pool, errors.core).ok_or(IirVerifyErr.ErrorEffectAbiMismatch)!;
         self.out.*.effect_row.* = EffectRowId.from_term(fc.pool, effects.core).ok_or(IirVerifyErr.ErrorEffectAbiMismatch)!;

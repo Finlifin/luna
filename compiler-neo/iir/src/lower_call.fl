@@ -206,12 +206,33 @@ impl:calls Lower {
         var p = Packet.new();
         let kind = op match {
             .convert { conversion, value } => {
-                p.push(self.visit(value)!);
+                let source = self.visit(value)!;
+                let ty = self.out.*.ty_of(source).unwrap();
+                if f.abort_oom {
+                    let contract = self.allocation.*.ok_or(IirVerifyErr.ErrorEffectAbiMismatch)!;
+                    if conversion == 1u8 and ty == contract.allocation_error {
+                        -- Evaluate the payload first, including side effects.
+                        let never = TypeId.from_term(self.fc.*.pool, TermId.TY_NORETURN).unwrap();
+                        let abort = self.out.*.append(RawIirOp.ABORT_OOM, 0u64, never, RuntimeEnvId.EMPTY, f.span);
+                        p.push(source);
+                        p.push(abort);
+                        p.word(1u32);
+                        return self.emit(f, RawIirOp.BLOCK, p.ref);
+                    }
+                    return source while conversion != 1u8 and f.ty == ty and f.env == self.out.*.env_of(source).unwrap();
+                }
+                p.push(source);
                 p.word((conversion == 1u8).select(0u32, 3u32));
                 p.word(conversion.as(u32));
                 RawIirOp.ERROR_WRAP
             },
             .propagate(source) => {
+                let value = self.visit(source)!;
+                if self.allocation.*.is_some() and self.out.*.ty_of(value) == f.ty and self.out.*.env_of(value) == f.env {
+                    let original = self.body.*.ty_of(source).ok_or(IirVerifyErr.MalformedTypeRef)!;
+                    let resolved = self.resolve_type(original)!;
+                    return value while resolved.abort_oom;
+                }
                 self.error_edges(f, p.ref, source)!;
                 p.word(0u32);
                 RawIirOp.ERROR_ELIM

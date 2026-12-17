@@ -304,3 +304,103 @@ test one_shot_handler_preserves_local_observation {
     std.panic.assert_eq(scope.statements.len(), 1usize);
     std.panic.assert_eq(ir.input(scope.statements, 0usize), target);
 }
+
+use lower_rows.AllocationContract;
+use luna_body_ir.pack2;
+
+test allocator_decision_uses_decl_and_singleton_identities {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let owner = fc.decls.add();
+    let decider = fc.decls.add();
+    let allocation = fc.decls.add();
+    let domain = fc.decls.add();
+    let alloc_error = fc.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, allocation.raw_u32());
+    let domain_error = fc.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, domain.raw_u32());
+    let policy = AllocationContract {
+        decider: decider,
+        default_allocator: GlobalRuntimeId.new(802u32).unwrap(),
+        allocation_error: TypeId.from_term(fc.pool.ref, alloc_error).unwrap(),
+    }
+    let actual = [RuntimeAtom.global(policy.default_allocator)];
+    let default_env = fc.pool.intern_env(actual.as_slice());
+    let custom = [RuntimeAtom.global(GlobalRuntimeId.new(803u32).unwrap())];
+    let custom_env = fc.pool.intern_env(custom.as_slice());
+    let params = [RuntimeAtom { kind: .rigid_param, payload_a: owner.raw_u32(), payload_b: 0u32 }];
+    let env = fc.pool.intern_env(params.as_slice());
+    let quote_hole = fc.pool.runtime_hole(0u16);
+    let recipe = [decider.raw_u32(), TermId.TY_ERROR_ROW.raw_u32(), 0u32, 1u32, quote_hole.raw_u32()];
+    let delayed = fc.pool.intern(RawTermTag.COMPTIME_CALL, 0u32, recipe.as_slice());
+    let pair = [delayed.raw_u32(), TermId.TY_U32.raw_u32()];
+    let deferred = fc.pool.intern(RawTermTag.DEFERRED_ERROR_RESULT, 0u32, pair.as_slice());
+    let member = [domain_error];
+    let domain_result = fc.pool.error_result(deferred, member.as_slice());
+    let known = [2u32, delayed.raw_u32(), domain_error.raw_u32()];
+    let unknown = [1u32, delayed.raw_u32()];
+    let with_domain = fc.pool.intern(RawTermTag.ERROR_ROW, 0u32, known.as_slice());
+    let plain = fc.pool.intern(RawTermTag.ERROR_ROW, 0u32, unknown.as_slice());
+
+    for i in 0usize..2usize {
+        let call_result = if i == 0usize { deferred } else { domain_result }
+        let row = if i == 0usize { plain } else { with_domain }
+        let unrelated_decider = if i == 0usize { allocation } else { domain }
+        var b = BodyIrBuilder<>.new(owner);
+        let slot =
+            b
+                .push_local(
+                    LocalMeta {
+                        name: SymId.EMPTY,
+                        ty: TypeRef.pure_core(TermId.TY_PTR_U8),
+                        is_mutable: false,
+                        is_env_param: true,
+                        is_comptime: false,
+                        is_param: false,
+                    },
+                )
+                .unwrap();
+        b.push_env_param(RuntimeEnvParam { local: slot, hole_index: 0u16, by_pointer: true, ty: TermId.TY_PTR_U8 }).unwrap();
+        let err = b.push_expr(RawOp.VARIANT_UNIT, pack2(allocation.raw_u32(), 0u32), TypeRef.pure_core(alloc_error), .span = origin());
+        let failure = b.push_expr(RawOp.ERROR_CONVERT, pack_sub(1u8, err.raw_u32()), TypeRef.with_env(call_result, env), .span = origin());
+        let body = b.finish(failure).unwrap();
+        var summary = certificate();
+        summary.error_row = ErrorRowId.from_term(fc.pool.ref, row).unwrap();
+        let args = Slice<TypeRef>.empty();
+        let words = Slice<u32>.empty();
+        let global =
+            lower_body(fc.ref, body.ref, summary.ref, words, logical(owner), physical(owner), args, .runtime = default_env, .allocation = policy)
+                .unwrap();
+        std.panic.assert(global.env_params.is_empty());
+        std.panic.assert_eq(global.return_ty.term(), TermId.TY_U32);
+        if i == 0usize {
+            std.panic.assert_eq(global.error_row, ErrorRowId.EMPTY);
+        } else {
+            std.panic.assert_eq(fc.pool.extra_word(global.error_row.term(), 0usize), 1u32);
+            std.panic.assert_eq(fc.pool.extra_word(global.error_row.term(), 1usize), domain_error.raw_u32());
+        }
+        let root = IirInstView<.unit = global.ref> { id: global.root.unwrap() }
+        let .block(scope) = root else {
+            std.panic.assert(false);
+            return;
+        }
+        let source = global.input(scope.statements, 0usize).unwrap();
+        let stop = global.input(scope.statements, 1usize).unwrap();
+        std.panic.assert_eq(global.op_of(source), RawIirOp.VARIANT_UNIT);
+        std.panic.assert_eq(global.op_of(stop), RawIirOp.ABORT_OOM);
+
+        let other =
+            lower_body(fc.ref, body.ref, summary.ref, words, logical(owner), physical(owner), args, .runtime = custom_env, .allocation = policy)
+                .unwrap();
+        std.panic.assert_eq(other.op_of(other.root.unwrap()), RawIirOp.ERROR_WRAP);
+        std.panic.assert_eq(fc.pool.extra_word(other.error_row.term(), 0usize), i.as(u32) + 1u32);
+
+        let dynamic = lower_body(fc.ref, body.ref, summary.ref, words, logical(owner), physical(owner), args, .allocation = policy).unwrap();
+        std.panic.assert_eq(dynamic.env_params.len(), 1usize);
+        std.panic.assert_eq(dynamic.op_of(dynamic.root.unwrap()), RawIirOp.ERROR_WRAP);
+        std.panic.assert_eq(fc.pool.extra_word(dynamic.error_row.term(), 0usize), i.as(u32) + 1u32);
+
+        var unrelated = policy;
+        unrelated.decider = unrelated_decider;
+        let blocked =
+            lower_body(fc.ref, body.ref, summary.ref, words, logical(owner), physical(owner), args, .runtime = default_env, .allocation = unrelated);
+        std.panic.assert(blocked matches error IirVerifyErr.PendingComptimeType);
+    }
+}

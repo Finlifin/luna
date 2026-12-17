@@ -4,6 +4,7 @@
     edge as a checked IirInstId. The caller owns scheduling and CGU policy.
 -}
 use keys.{MonoKey, PhysicalCodegenKey}
+use lower_rows.AllocationContract;
 use luna_base.{DeclId, ExtraSlice, ItemRelSpan, ModuleId}
 use luna_body_ir.{BodyExprView, BodyIr, ExprId, LocalIdx, PatHotRow, RawOp, RuntimeEnvParam}
 use luna_fcu.{Fcu, FnVerificationSummary}
@@ -20,6 +21,7 @@ struct Frame {
     ty: TypeId,
     env: RuntimeEnvId,
     elided: bool,
+    abort_oom: bool,
 }
 
 derive Clone, Copy for Frame;
@@ -48,6 +50,7 @@ struct Lower {
     args: Slice<TypeRef>,
     runtime: RuntimeEnvId,
     carried: ?Slice<TermId>,
+    allocation: ?AllocationContract,
     remap: Vec<RuntimeAtom>,
     flow: Slice<u32>,
     emitted: Vec<?IirInstId>,
@@ -58,6 +61,7 @@ struct Lower {
     depth: usize = 0usize,
 
     impl use @lower_types.types;
+    impl use @lower_rows.rows;
     impl use @lower_pack.packing;
     impl use @lower_data.values;
     impl use @lower_call.calls;
@@ -117,10 +121,12 @@ impl Lower {
             return known;
         }
         let original = body.ty_of(id).ok_or(IirVerifyErr.MalformedTypeRef)!;
-        let t = self.specialize(original)!;
+        let ready = self.resolve_type(original)!;
+        let t = ready.ty;
         let proof = self.flow.*.get(id.index() / 32usize).unwrap_or(0u32);
         let frame = Frame {
             source: id,
+            abort_oom: ready.abort_oom,
             span: body.spans_slice()[id.index()].*,
             ty: TypeId.from_term(self.fc.*.pool, t.core).ok_or(IirVerifyErr.MalformedTypeRef)!,
             env: t.env,
@@ -235,6 +241,7 @@ pub fn lower_body(
     type_args: Slice<TypeRef>,
     .runtime: RuntimeEnvId = RuntimeEnvId.EMPTY,
     .carried: ?Slice<TermId> = null,
+    .allocation: ?AllocationContract = null,
 ) -> !IirVerifyErr IirUnit<>
 where
     outcomes
@@ -249,7 +256,7 @@ where
     let root = body.root.*.ok_or(IirVerifyErr.InvalidControlTarget)!;
     let ty = TypeId.from_term(fc.pool, TermId.TY_UNIT).unwrap();
     var ir = IirUnit<>.new(key, physical, ty);
-    ir.root = materialize(ir.ref, fc, body, summary, words, type_args, runtime, carried, root)!;
+    ir.root = materialize(ir.ref, fc, body, summary, words, type_args, runtime, carried, allocation, root)!;
     verify_iir_unit(ir.ref, fc.pool)!;
     ir.refresh_hash(fc.pool);
     ir
@@ -264,6 +271,7 @@ fn materialize(
     type_args: Slice<TypeRef>,
     runtime: RuntimeEnvId,
     carried: ?Slice<TermId>,
+    allocation: ?AllocationContract,
     root: ExprId,
 ) -> !IirVerifyErr IirInstId {
     var ctx = Lower {
@@ -274,6 +282,7 @@ fn materialize(
         args: type_args,
         runtime: runtime,
         carried: carried,
+        allocation: allocation,
         remap: Vec<RuntimeAtom>.new(),
         emitted: Vec<?IirInstId>.new(),
         flow: summary.*.words(words, 4usize).ok_or(IirVerifyErr.InvalidControlTarget)!,
