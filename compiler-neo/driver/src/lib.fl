@@ -19,6 +19,7 @@ pub use requests.{
     SemanticRequest,
     SessionOptions,
 }
+pub use rpc.serve_stdio;
 pub use rpc_json.Json;
 
 use hir_units;

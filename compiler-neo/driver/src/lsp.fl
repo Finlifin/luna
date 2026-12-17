@@ -1,0 +1,250 @@
+{-
+    Versions and notification routing belong to LSP. The overlay text,
+    source identities and semantic caches all belong to DriverEngine.
+-}
+use engine.DriverEngine;
+use json_output.json_quote;
+use requests.{DriverCommand, SemanticRequest}
+use rpc.Session;
+use rpc_json.{Json, Kind}
+use rpc_status.RpcErr;
+use rpc_text.{Position, byte_to_utf16, diagnostics, edits, offset, origin, path, position, project_root, range, uri}
+use source_map.SourceMap;
+use std.prelude.*;
+
+struct Document {
+    file: String<>,
+    version: i64,
+}
+
+fn initialize() -> String<> {
+    String<>
+        .from_str(
+            "{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":{\"openClose\":true,\"change\":2},\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"documentSymbolProvider\":true,\"documentFormattingProvider\":true,\"renameProvider\":true},\"serverInfo\":{\"name\":\"luna\",\"version\":\"0.1.0\"}}",
+        )
+}
+
+fn find(session: *Session, file: str) -> ?usize {
+    for i in 0usize..session.documents.len() {
+        return i while session.documents[i].file.as_str() == file;
+    }
+    null
+}
+
+fn publish(uri: str, version: ?i64, items: str) -> String<> {
+    var out = String<>.from_str("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":");
+    json_quote(out.ref, uri);
+    if version is v? do {
+        std.fmt.format_into(out.ref, ",\"version\":{}", v);
+    }
+    out.push_str(",\"diagnostics\":");
+    out.push_str(items);
+    out.push_str("}}");
+    out
+}
+
+fn update(session: *Session, engine: *DriverEngine<>, json: *Json, method: str, p: usize, doc: usize, file: str) -> !RpcErr String<> {
+    let requested = String<>.from_str(json.text(doc, "uri").unwrap());
+    let name = requested.as_str();
+    let existing = find(session, file);
+    if method == "textDocument/didClose" {
+        let index = existing.ok_or(RpcErr.InvalidParams)!;
+        let _ = session.documents.swap_remove(index);
+        let _ = engine.clear_overlay(file);
+        return publish(name, null, "[]");
+    }
+    let raw = json.number(json.field(doc, "version").ok_or(RpcErr.InvalidParams)!).ok_or(RpcErr.InvalidParams)!;
+    let version = i64.from_str(raw).ok().ok_or(RpcErr.InvalidParams)!;
+    let text = if method == "textDocument/didOpen" {
+        return error RpcErr.InvalidParams while existing.is_some();
+        String<>.from_str(json.text(doc, "text").ok_or(RpcErr.InvalidParams)!)
+    } else {
+        let index = existing.ok_or(RpcErr.InvalidParams)!;
+        return error RpcErr.ContentModified while session.documents[index].version.* >= version;
+        let changes = json.field(p, "contentChanges").ok_or(RpcErr.InvalidParams)!;
+        let original = engine.read_text(file)! {
+            _ => return error RpcErr.RequestFailed,
+        }
+        edits(json, changes, original)!
+    }
+
+    -- Apply all changes in a private buffer before advancing the version.
+    engine.set_overlay(file, text.as_str())! {
+        _ => return error RpcErr.RequestFailed,
+    }
+    if existing is index? do {
+        session.documents[index].version.* = version;
+    } else {
+        session.documents.push(Document { file: String<>.from_str(file), version: version });
+    }
+    let req = SemanticRequest { path: project_root(file), cache_dir: session.cache_dir.as_str(), sysroot: session.sysroot.as_str() }
+    let checked = engine.execute_semantic(.check_cmd, req)! {
+        _ =>
+            return publish(
+                name,
+                version,
+                "[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}},\"severity\":1,\"source\":\"luna\",\"message\":\"Cannot analyze document or project\"}]",
+            ),
+    }
+    let items = diagnostics(checked.ref, file, usize.MAX);
+    publish(name, version, items.as_str())
+}
+
+fn item_range(items: *Json, i: usize, out: *String<>) -> !RpcErr void {
+    let start = Position { line: items.natural(i, "line").ok_or(RpcErr.Internal)!, column: items.natural(i, "character").ok_or(RpcErr.Internal)! }
+    let end = Position { line: items.natural(i, "endLine").ok_or(RpcErr.Internal)!, column: items.natural(i, "endCharacter").ok_or(RpcErr.Internal)! }
+    range(out, start, end);
+}
+
+fn symbol_kind(kind: str) -> u32 {
+    kind match {
+        "fn" or "fn_def" or "fn_decl" or "function" => 12u32,
+        "struct" or "struct_def" => 23u32,
+        "trait" or "trait_def" => 11u32,
+        "const" or "const_def" => 14u32,
+        "enum" or "enum_def" => 10u32,
+        "mod" or "module" => 2u32,
+        _ => 13u32,
+    }
+}
+
+fn workspace_edit(items: *Json, list: usize, new_name: str) -> !RpcErr String<> {
+    var out = String<>.from_str("{\"changes\":{");
+    var files = Vec<String<>>.new();
+    var item = items.first(list);
+    while item is i? do {
+        item = items.next(list, i);
+        let file = items.text(i, "file").ok_or(RpcErr.Internal)!;
+        var seen = false;
+        for j in 0usize..files.len() {
+            seen = seen or files[j].as_str() == file;
+        }
+        continue while seen;
+        if not files.is_empty() {
+            out.push_str(",");
+        }
+        files.push(String<>.from_str(file));
+        json_quote(out.ref, uri(file).as_str());
+        out.push_str(":[");
+        var more = items.first(list);
+        var first = true;
+        while more is j? do {
+            more = items.next(list, j);
+            continue while items.text(j, "file") != file;
+            if not first {
+                out.push_str(",");
+            }
+            first = false;
+            out.push_str("{\"range\":");
+            item_range(items, j, out.ref)!;
+            out.push_str(",\"newText\":");
+            json_quote(out.ref, new_name);
+            out.push_str("}");
+        }
+        out.push_str("]");
+    }
+    out.push_str("}}");
+    out
+}
+
+fn render(cmd: DriverCommand, file: str, payload: str, replacement: str, include: bool) -> !RpcErr String<> {
+    let json = Json.parse(payload).ok_or(RpcErr.Internal)!;
+    let list = json.field(0usize, "items").ok_or(RpcErr.Internal)!;
+    return error RpcErr.Internal while json.kind(list) != .array;
+    if cmd == .rename_cmd {
+        return workspace_edit(json.ref, list, replacement);
+    }
+    if cmd == .query_cmd(.type_q) {
+        let i? = json.first(list) else { return String<>.from_str("null"); }
+        var result = String<>.from_str("{\"contents\":{\"kind\":\"plaintext\",\"value\":");
+        let detail = json.text(i, "detail").unwrap_or("");
+        json_quote(result.ref, if detail.is_empty() { json.text(i, "name").unwrap_or("") } else { detail });
+        result.push_str("}}");
+        return result;
+    }
+    var out = String<>.from_str("[");
+    var item = json.first(list);
+    var first = true;
+    while item is i? do {
+        item = json.next(list, i);
+        let target = json.text(i, "file").ok_or(RpcErr.Internal)!;
+        continue while cmd == .outline_cmd and target != file;
+        continue while cmd == .query_cmd(.refs_q) and not include and json.boolean(i, "definition") == true;
+        if not first {
+            out.push_str(",");
+        }
+        first = false;
+        if cmd == .outline_cmd {
+            out.push_str("{\"name\":");
+            json_quote(out.ref, json.text(i, "name").unwrap_or(""));
+            std.fmt.format_into(out.ref, ",\"kind\":{},\"selectionRange\":", symbol_kind(json.text(i, "kind").unwrap_or("")));
+            item_range(json.ref, i, out.ref)!;
+        } else {
+            out.push_str("{\"uri\":");
+            json_quote(out.ref, uri(target).as_str());
+        }
+        out.push_str(",\"range\":");
+        item_range(json.ref, i, out.ref)!;
+        out.push_str("}");
+    }
+    out.push_str("]");
+    out
+}
+
+fn format_edits(before: str, after: str) -> !RpcErr String<> {
+    return String<>.from_str("[]") while before == after;
+    var map = SourceMap<>.new(.line_breaks = .editor);
+    let file = map.add("editor", before);
+    let end = byte_to_utf16(map.ref, file, before.len()).ok_or(RpcErr.Internal)!;
+    var out = String<>.from_str("[{\"range\":");
+    range(out.ref, origin(), end);
+    out.push_str(",\"newText\":");
+    json_quote(out.ref, after);
+    out.push_str("}]");
+    out
+}
+
+fn route(session: *Session, engine: *DriverEngine<>, json: *Json, method: str, params: ?usize, notification: bool) -> !RpcErr String<> {
+    let sync = method matches "textDocument/didOpen" or "textDocument/didChange" or "textDocument/didClose";
+    return String<>.new() while notification and not sync;
+    return error RpcErr.InvalidRequest while sync and not notification;
+    let cmd: DriverCommand = method match {
+        "textDocument/definition" => .query_cmd(.def_q),
+        "textDocument/references" => .query_cmd(.refs_q),
+        "textDocument/hover" => .query_cmd(.type_q),
+        "textDocument/documentSymbol" => .outline_cmd,
+        "textDocument/rename" => .rename_cmd,
+        "textDocument/formatting" => .format_cmd,
+        _ if sync => .check_cmd,
+        _ => return error RpcErr.MethodNotFound,
+    }
+    let p = params.ok_or(RpcErr.InvalidParams)!;
+    let doc = json.field(p, "textDocument").ok_or(RpcErr.InvalidParams)!;
+    let file = path(json.text(doc, "uri").ok_or(RpcErr.InvalidParams)!).ok_or(RpcErr.InvalidParams)!;
+    return update(session, engine, json, method, p, doc, file.as_str()) while sync;
+    let current = engine.read_text(file.as_str())! {
+        _ => return error RpcErr.RequestFailed,
+    }
+    let root = if cmd == .format_cmd { file.as_str() } else { project_root(file.as_str()) }
+    var req = SemanticRequest { path: root, file: file.as_str(), cache_dir: session.cache_dir.as_str(), sysroot: session.sysroot.as_str() }
+    if cmd != .outline_cmd and cmd != .format_cmd {
+        let pos = position(json, json.field(p, "position").ok_or(RpcErr.InvalidParams)!).ok_or(RpcErr.InvalidParams)!;
+        req.offset = offset(current.as_str(), pos).ok_or(RpcErr.InvalidParams)!;
+    }
+    if cmd == .rename_cmd {
+        req.replacement = json.text(p, "newName").ok_or(RpcErr.InvalidParams)!;
+        return error RpcErr.InvalidParams while req.replacement.is_empty();
+    }
+    let reply = engine.execute_semantic(cmd, req)! {
+        _ => return error RpcErr.RequestFailed,
+    }
+    return error RpcErr.RequestFailed while reply.exit_code != 0i32;
+    if cmd == .format_cmd {
+        return format_edits(current.as_str(), reply.payload.as_str());
+    }
+    var include = true;
+    if json.field(p, "context") is ctx? do {
+        include = json.boolean(ctx, "includeDeclaration").unwrap_or(true);
+    }
+    render(cmd, file.as_str(), reply.payload.as_str(), req.replacement, include)
+}

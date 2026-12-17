@@ -1,0 +1,266 @@
+-- CLI coordinates start at one. Resident protocols pass byte offsets
+-- after converting their negotiated position encoding independently.
+use cli.{EXIT_FAIL, EXIT_OK, EXIT_USAGE}
+use luna_base.str_as_bytes;
+use luna_driver.{DriverCommand, DriverEngine, SemanticRequest, SessionOptions}
+use source_map.SourceMap;
+use std.io.Reader;
+use std.prelude.*;
+
+struct Location {
+    file: str,
+    line: usize,
+    column: usize,
+}
+
+derive Clone, Copy for Location;
+
+fn position(text: str) -> &text ?Location {
+    let b = str_as_bytes(text);
+    var last = 0usize;
+    var before = 0usize;
+    var i = b.len();
+    while i > 0usize {
+        i -= 1usize;
+        continue while b[i].* != 58u8;
+        if last != 0usize {
+            before = i;
+            break;
+        }
+        last = i;
+    }
+    return null while before == 0usize or last <= before + 1usize;
+    let file = text.slice(0u64, before.as(u64))?;
+    let line = usize.from_str(text.slice((before + 1usize).as(u64), last.as(u64))?)! {
+        _ => return null,
+    }
+    let col = usize.from_str(text.slice((last + 1usize).as(u64), text.byte_length())?)! {
+        _ => return null,
+    }
+    return null while line == 0usize or col == 0usize;
+    Location { file: file, line: line - 1usize, column: col - 1usize }
+}
+
+fn location(engine: *DriverEngine<>, pos: Location) -> ?usize {
+    let text = engine.read_text(pos.file)! {
+        _ => return null,
+    }
+    var map = SourceMap<>.new();
+    let file = map.add(pos.file, text.as_str());
+    let line = map.line(file, pos.line)?;
+    return null while pos.column > line.char_end - line.char_start;
+    map.char_to_byte(file, line.char_start + pos.column)
+}
+
+struct Command {
+    kind: DriverCommand,
+    req: SemanticRequest,
+    opts: SessionOptions,
+    args: Vec<str>,
+}
+
+fn parse(cmd: DriverCommand, args: *Vec<String<>>, shared: SessionOptions) -> &args ?Command {
+    var req = SemanticRequest { path: "." }
+    var opts = shared;
+    if cmd == .outline_cmd {
+        req.filter = "public";
+    }
+    var names = Vec<str>.new();
+    var kind = cmd;
+    var i = 2usize;
+    if cmd matches .query_cmd(_) {
+        kind = args.get_ref(i)?.as_str() match {
+            "symbol" => .query_cmd(.symbol_q),
+            "def" => .query_cmd(.def_q),
+            "refs" => .query_cmd(.refs_q),
+            "impls" or "impl" => .query_cmd(.impls_q),
+            "type" => .query_cmd(.type_q),
+            _ => return null,
+        }
+        i += 1usize;
+    } else if cmd == .rename_cmd {
+        return null while args.get_ref(i)?.as_str() != "rename";
+        i += 1usize;
+    }
+    var literal = false;
+    while i < args.len() {
+        let arg = args.get_ref(i)?.as_str();
+        i += 1usize;
+        if literal or not arg.starts_with("-") {
+            names.push(arg);
+            continue;
+        }
+        arg match {
+            "--" => literal = true,
+            "--dry-run" if cmd == .rename_cmd => req.write = false,
+            "--no-cache" => opts.no_cache = true,
+            "--workspace" => opts.workspace_all = true,
+            "--no-sysroot" => opts.no_sysroot = true,
+            "--list" if cmd == .explain_cmd => names.push("--list"),
+            "-v" or "--verbose" if cmd == .demangle_cmd => req.filter = "verbose",
+            "--private" if cmd == .outline_cmd => req.filter = "private",
+            "--max-results"
+            or "--max-items"
+            or "--sysroot"
+            or "--cache-dir"
+            or "--item"
+            or "--stage"
+            or "--object"
+            or "--lookup"
+            or "--address"
+            or "-p"
+            or "--package" => {
+                let value = args.get_ref(i)?.as_str();
+                i += 1usize;
+                arg match {
+                    "--max-items"
+                    or "--max-results" =>
+                        req.limit = usize.from_str(value)! {
+                            _ => return null,
+                        },
+                    "--sysroot" => req.sysroot = value,
+                    "--cache-dir" => req.cache_dir = value,
+                    "-p" or "--package" => req.member = value,
+                    "--item" if cmd == .expand_cmd => req.entry = value,
+                    "--stage" if cmd == .explain_cmd => req.filter = value,
+                    "--object" if cmd == .symbolize_cmd => req.path = value,
+                    "--lookup" or "--address" if cmd == .symbolize_cmd => {
+                        return null while not req.entry.is_empty();
+                        req.filter = arg;
+                        req.entry = value;
+                    },
+                    _ => return null,
+                }
+            },
+            _ => return null,
+        }
+    }
+    kind match {
+        .demangle_cmd => {},
+        .explain_cmd => {
+            return null while names.len() != 1usize;
+            req.entry = names.get(0usize)?;
+        },
+        .query_cmd(_) or .rename_cmd => {
+            let rename = kind == .rename_cmd;
+            let need = if rename { 2usize } else { 1usize }
+            return null while names.len() < need or names.len() > need + 1usize;
+            let target = names.get(0usize)?;
+            if position(target) is pos? do {
+                req.path = pos.file;
+                req.file = pos.file;
+            } else {
+                return null while kind matches .query_cmd(.def_q) or .query_cmd(.type_q);
+                req.entry = target;
+            }
+            if rename {
+                req.replacement = names.get(1usize)?;
+            }
+            if names.len() > need {
+                req.path = names.get(need)?;
+            }
+        },
+        .symbolize_cmd => {
+            if names.len() == 2usize and req.path == "." and req.entry.is_empty() {
+                req.path = names.get(0usize)?;
+                req.entry = names.get(1usize)?;
+                req.filter = "--address";
+            } else {
+                return null while not names.is_empty() or req.path == "." or req.entry.is_empty();
+            }
+        },
+        _ => {
+            return null while names.len() > 1usize;
+            if not names.is_empty() {
+                req.path = names.get(0usize)?;
+            }
+        },
+    }
+    Command { kind: kind, req: req, opts: opts, args: names }
+}
+
+fn decode(engine: *DriverEngine<>, c: *Command) -> i32 {
+    var names = Vec<String<>>.new();
+    var input = String<>.new();
+    if c.args.is_empty() {
+        var stdin = std.io.stdin();
+        let _ = stdin.read_to_string(input.ref)! {
+            _ => return EXIT_FAIL,
+        }
+        for line in input.as_str().split("\n") {
+            if not line.is_empty() {
+                names.push(String<>.from_str(line));
+            }
+        }
+    } else {
+        for k in 0usize..c.args.len() {
+            names.push(String<>.from_str(c.args.get(k).unwrap()));
+        }
+    }
+    var out = String<>.new();
+    let json = c.opts.format.* == .json and names.len() != 1usize;
+    if json {
+        out.push_str("[");
+    }
+    for i in 0usize..names.len() {
+        var req = c.req.*;
+        req.entry = names.get_ref(i).unwrap().as_str();
+        let result = engine.execute_semantic(.demangle_cmd, req)! {
+            _ => return EXIT_FAIL,
+        }
+        if json and i != 0usize {
+            out.push_str(",");
+        }
+        out.push_str(result.payload.as_str());
+    }
+    if json {
+        out.push_str("]\n");
+    }
+    print("{}", out.as_str())! {
+        _ => return EXIT_FAIL,
+    }
+    EXIT_OK
+}
+
+fn dispatch(cmd: DriverCommand, args: *Vec<String<>>) -> i32 {
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let shared? = common.shared(args, engine.ref) else { return EXIT_USAGE; }
+    let c? = parse(cmd, shared.ref.args, shared.options) else {
+        eprintln("luna: invalid arguments for {}", args.get_ref(1usize).unwrap().as_str())! {
+            _ => return EXIT_USAGE,
+        }
+        return EXIT_USAGE;
+    }
+    engine.options = c.opts;
+    if cmd == .demangle_cmd {
+        return decode(engine.ref, c.ref);
+    }
+    var req = c.req;
+    if not req.file.is_empty() {
+        let pos = position(c.args.get(0usize).unwrap()).unwrap();
+        req.offset = location(engine.ref, pos);
+        if req.offset.is_none() {
+            eprintln("luna: file unavailable or position out of range: {}", pos.file)! {
+                _ => return EXIT_FAIL,
+            }
+            return EXIT_FAIL;
+        }
+    }
+    let result = engine.execute_semantic(c.kind, req)! {
+        e => {
+            eprintln("luna: {} failed ({})", args.get_ref(1usize).unwrap().as_str(), e'tag_name)! {
+                _ => return EXIT_FAIL,
+            }
+            return EXIT_FAIL;
+        },
+    }
+    common.show(result, c.opts)
+}
+
+test rightmost_line_and_column {
+    let p = position("part:name.fl:2:7").unwrap();
+    std.panic.assert_eq(p.file, "part:name.fl");
+    std.panic.assert_eq(p.line, 1usize);
+    std.panic.assert_eq(p.column, 6usize);
+    std.panic.assert(position("x.fl:2:0").is_none());
+}

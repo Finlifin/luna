@@ -1,0 +1,238 @@
+{-
+    FL3 is a length-delimited, bounded display grammar. Link identity
+    always includes the original digest, including abbreviated views.
+-}
+use json_output.json_quote;
+use luna_base.str_as_bytes;
+use requests.{DriverErr, OutputFormat, SemanticRequest}
+use std.prelude.*;
+
+struct Cursor {
+    bytes: Slice<u8>,
+    at: usize = 0usize,
+}
+
+fn direct(b: u8) -> bool = (b >= 48u8 and b <= 57u8) or (b >= 65u8 and b <= 90u8) or (b >= 97u8 and b <= 122u8) or b == 95u8;
+
+fn hex(b: u8) -> ?u8 {
+    return b - 48u8 while b >= 48u8 and b <= 57u8;
+    return b - 87u8 while b >= 97u8 and b <= 102u8;
+    null
+}
+
+impl Cursor {
+    fn take(*self) -> ?u8 {
+        let b = self.bytes.*.get(self.at.*)?;
+        self.at.* += 1usize;
+        b
+    }
+
+    fn eat(*self, b: u8) -> bool {
+        return false while self.bytes.*.get(self.at.*) != b;
+        self.at.* += 1usize;
+        true
+    }
+
+    fn number(*self, positive: bool) -> ?usize {
+        if self.eat(48u8) {
+            return null while positive or not self.eat(95u8);
+            return 0usize;
+        }
+        var n = 0usize;
+        while not self.eat(95u8) {
+            let b = self.take()?;
+            return null while b < 48u8 or b > 57u8;
+            n = n.checked_mul(10usize)?.checked_add((b - 48u8).as(usize))?;
+        }
+        return null while n == 0usize;
+        n
+    }
+
+    fn identifier(*self, out: *String<>) -> bool {
+        let escaped = self.eat(120u8);
+        let n? = self.number(true) else { return false; }
+        return false while n > self.bytes.*.len() - self.at.*;
+        var data = Vec<u8>.new();
+        var plain = true;
+        for _ in 0usize..n {
+            let first? = self.take() else { return false; }
+            let b = if escaped {
+                let a? = hex(first) else { return false; }
+                let next? = self.take() else { return false; }
+                let c? = hex(next) else { return false; }
+                a * 16u8 + c
+            } else {
+                first
+            }
+            return false while b == 0u8;
+            plain = plain and direct(b);
+            data.push(b);
+        }
+        return false while escaped == plain;
+        let text = String<>.from_utf8(data.as_slice())! {
+            _ => return false,
+        }
+        out.push_str(text.as_str());
+        true
+    }
+
+    fn path(*self, out: *String<>) -> bool {
+        return false while not self.eat(80u8) or not self.identifier(out);
+        while not self.eat(78u8) {
+            let kind? = self.take() else { return false; }
+            return false while not (kind matches 77u8 or 84u8 or 73u8 or 76u8);
+            out.push_str(".");
+            return false while not self.identifier(out);
+        }
+        out.push_str(".");
+        self.identifier(out)
+    }
+
+    fn args(*self, out: *String<>, depth: usize) -> bool {
+        return false while depth > 64usize or not self.eat(71u8);
+        let n? = self.number(false) else { return false; }
+        return false while n > self.bytes.*.len() - self.at.*;
+        return true while n == 0usize;
+        out.push_str("<");
+        for i in 0usize..n {
+            if i != 0usize {
+                out.push_str(", ");
+            }
+            let arg? = self.take() else { return false; }
+            arg match {
+                107u8 => out.push_str("‹value›"),
+                101u8 => out.push_str("‹runtime›"),
+                116u8 => {
+                    while true {
+                        let k? = self.take() else { return false; }
+                        if k == 112u8 or k == 113u8 {
+                            out.push_str(if k == 112u8 { "*" } else { "?" });
+                            continue;
+                        }
+                        k match {
+                            117u8 or 105u8 or 102u8 => {
+                                let n? = self.number(true) else { return false; }
+                                let prefix = if k == 117u8 {
+                                    "u"
+                                } else if k == 105u8 {
+                                    "i"
+                                } else {
+                                    "f"
+                                }
+                                std.fmt.format_into(out, "{}{}", prefix, n);
+                            },
+                            98u8 => out.push_str("bool"),
+                            118u8 => out.push_str("void"),
+                            119u8 => out.push_str("usize"),
+                            106u8 => out.push_str("isize"),
+                            115u8 => out.push_str("str"),
+                            120u8 => out.push_str("‹type›"),
+                            100u8 => {
+                                return false while not self.path(out) or not self.args(out, depth + 1usize);
+                            },
+                            _ => return false,
+                        }
+                        break;
+                    }
+                },
+                _ => return false,
+            }
+        }
+        out.push_str(">");
+        true
+    }
+
+    fn read_view(*self, out: *String<>) -> bool {
+        if self.eat(90u8) {
+            out.push_str("‹…›");
+            if self.eat(78u8) {
+                out.push_str(".");
+                return false while not self.identifier(out);
+            }
+            return false while not self.eat(88u8);
+        } else {
+            return false while not self.path(out);
+            if not self.eat(88u8) {
+                return self.args(out, 0usize);
+            }
+        }
+        out.push_str("<‹…›>");
+        true
+    }
+}
+
+struct Symbol {
+    display: String<>,
+    kind: str,
+    digest: String<>,
+}
+
+fn decode(name: str) -> ?Symbol {
+    return null while not name.starts_with("_FL3") or name.len() > 240usize or name.len() < 40usize;
+    let bytes = str_as_bytes(name);
+    let end = bytes.len() - 33usize;
+    return null while bytes[end].* != 72u8;
+    let kind = bytes[4usize].* match {
+        70u8 => "fn",
+        77u8 => "method",
+        83u8 => "static",
+        68u8 => "drop",
+        86u8 => "vtable",
+        84u8 => "thunk",
+        67u8 => "closure",
+        69u8 => "effect",
+        87u8 => "wrapper",
+        _ => return null,
+    }
+    for i in end + 1usize..bytes.len() {
+        let b = bytes[i].*;
+        return null while not ((b >= 97u8 and b <= 122u8) or (b >= 50u8 and b <= 55u8));
+    }
+    var cursor = Cursor { bytes: bytes.slice(5usize, end)? }
+    var display = String<>.new();
+    return null while not cursor.read_view(display.ref) or cursor.at != end - 5usize;
+    Symbol { display: display, kind: kind, digest: String<>.from_str(name.slice((end + 1usize).as(u64), bytes.len().as(u64))?) }
+}
+
+fn demangle(name: str, verbose: bool, format: OutputFormat) -> String<> {
+    let fallback = when {
+        name.starts_with("_FL3") => "Malformed",
+        name.starts_with("_FL") => "UnknownVersion",
+        else => "Foreign",
+    }
+    let symbol = decode(name).unwrap_or(Symbol { display: String<>.from_str(name), kind: fallback, digest: String<>.new() });
+    var out = String<>.new();
+    if format matches .json or .jsonl {
+        out.push_str("{\"symbol\":");
+        json_quote(out.ref, name);
+        out.push_str(",\"display\":");
+        json_quote(out.ref, symbol.display.as_str());
+        out.push_str(",\"kind\":");
+        json_quote(out.ref, symbol.kind);
+        out.push_str(",\"digest\":");
+        json_quote(out.ref, symbol.digest.as_str());
+        out.push_str("}");
+    } else {
+        out.push_str(symbol.display.as_str());
+        if verbose {
+            std.fmt.format_into(out.ref, " [{}", symbol.kind);
+            if not symbol.digest.is_empty() {
+                std.fmt.format_into(out.ref, ", {}", symbol.digest.as_str());
+            }
+            out.push_str("]");
+        }
+    }
+    out.push_str("\n");
+    out
+}
+
+test fl3_exact_views_and_passthrough {
+    let name = "_FL3FP4_demoM4_mathN4_bumpG0_Hu2lg3vc4ejhe5isyhjcos5aap6ocasxb";
+    std.panic.assert_eq(demangle(name, false, .text).as_str(), "demo.math.bump\n");
+    let view = "_FL3FP4_demoN3_funG3_tu32_tpqbkHu2lg3vc4ejhe5isyhjcos5aap6ocasxb";
+    std.panic.assert_eq(demangle(view, false, .text).as_str(), "demo.fun<u32, *?bool, ‹value›>\n");
+    std.panic.assert_eq(demangle("_FL3F", true, .text).as_str(), "_FL3F [Malformed]\n");
+    std.panic.assert_eq(demangle("main", false, .text).as_str(), "main\n");
+    std.panic.assert(decode("_FL3FP4_demoN4_bumpG000_Hu2lg3vc4ejhe5isyhjcos5aap6ocasxb").is_none());
+    std.panic.assert(decode("_FL3FP4_demoN4_bumpG18446744073709551616_Hu2lg3vc4ejhe5isyhjcos5aap6ocasxb").is_none());
+}

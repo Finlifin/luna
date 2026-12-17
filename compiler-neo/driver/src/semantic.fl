@@ -42,6 +42,24 @@ fn compile(
 ) -> !DriverErr ?DeclId {
     let scope = resolve_inputs(project, sources, fc.strings, diags)!;
     let files = lower_inputs(project, scope.ref, sources, fc.strings, diags)!;
+    compile_resolved(fc, project, sources, diags, jobs, fuel, entry, discard, bindings, scope.ref, files)
+}
+
+fn compile_resolved(
+    fc: *Fcu<>,
+    project: *Project,
+    sources: *SourceMap<>,
+    diags: *Vec<CompilerDiag<>>,
+    jobs: u16,
+    fuel: u64,
+    entry: str,
+    discard: bool,
+    bindings: ?*codegen.Bindings,
+    scope: *luna_resolve.ResolvedPackageSet<>,
+    lowered: Vec<luna_hir.FileHir<>>,
+) -> !DriverErr ?DeclId {
+    var files = Vec<luna_hir.FileHir<>>.new();
+    files.append(lowered.ref);
     var attrs_root: ?ModuleId = null;
     var builtin_root: ?ModuleId = null;
     var standard: ?luna_base.PackageId = null;
@@ -60,7 +78,7 @@ fn compile(
     for i in 0usize..project.packages.len() {
         names.push(project.packages[i].name.*);
     }
-    let paths = module_paths<scope.ref>(fc)!;
+    let paths = module_paths<scope>(fc)!;
     var selected: ?DeclId = null;
     var links = Vec<?DeclId>.new();
     var ranges = Vec<luna_base.ExtraSlice>.new();

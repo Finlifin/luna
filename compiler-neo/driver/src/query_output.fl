@@ -1,0 +1,51 @@
+use json_output.json_quote;
+use luna_base.{DiagSpan, StringPool}
+use outline.Hit;
+use requests.{DriverErr, OutputFormat}
+use source_map.{FileId, SourceMap}
+use std.prelude.*;
+
+fn coordinate(map: *SourceMap<>, file: FileId, offset: usize) -> !DriverErr Tuple<usize, usize> {
+    let line = map.byte_line_index(file, offset).ok_or(DriverErr.InvalidRequest)!;
+    let start = map.line(file, line).ok_or(DriverErr.InvalidRequest)!.byte_start;
+    let prefix = map.slice_bytes(file, start, offset).ok_or(DriverErr.InvalidRequest)!;
+    var column = 0usize;
+    for c in prefix.chars() {
+        column += if c'bitvec.as(u32) > 65535u32 { 2usize } else { 1usize }
+    }
+    (line, column)
+}
+
+fn text(map: *SourceMap<>, span: DiagSpan) -> &map.buffer() str {
+    map.slice_bytes(span.file, span.start.as(usize), (span.start + span.len).as(usize)).unwrap_or("")
+}
+
+fn show(map: *SourceMap<>, strings: *StringPool<>, row: Hit, detail: str, format: OutputFormat, out: *String<>) -> !DriverErr void {
+    let span = row.span;
+    let file = span.file;
+    let name = strings.get(row.spelling).unwrap_or("");
+    let path = String<>.from_str(map.name(file).ok_or(DriverErr.InvalidRequest)!);
+    let (line, column) = coordinate(map, file, span.start.as(usize))!;
+    let (end_line, end_column) = coordinate(map, file, (span.start + span.len).as(usize))!;
+    if format matches .json or .jsonl {
+        out.push_str("{\"file\":");
+        json_quote(out, path.as_str());
+        out.push_str(",\"path\":");
+        json_quote(out, path.as_str());
+        out.push_str(",\"name\":");
+        json_quote(out, name);
+        out.push_str(",\"kind\":");
+        json_quote(out, row.kind);
+        out.push_str(",\"detail\":");
+        json_quote(out, detail);
+        std.fmt.format_into(out, ",\"start\":{},\"len\":{},\"end\":{}", span.start, span.len, span.start + span.len);
+        std.fmt.format_into(out, ",\"line\":{},\"character\":{},\"endLine\":{},\"endCharacter\":{}", line, column, end_line, end_column);
+        std.fmt.format_into(out, ",\"definition\":{},\"generated\":{}", row.definition, row.generated);
+        out.push_str("}");
+    } else {
+        std.fmt.format_into(out, "{}:{}:{} {} {}", path, line + 1usize, column + 1usize, row.kind, name);
+        if format == .text and not detail.is_empty() {
+            std.fmt.format_into(out, "  {}", detail);
+        }
+    }
+}

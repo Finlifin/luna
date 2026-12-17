@@ -1,0 +1,113 @@
+{-
+    One buffered descriptor handles both headers and payload bytes. A bad
+    body with a known length never consumes bytes from the next request.
+-}
+use std.io.{BufReader, IoErr, Reader, Stdin}
+use std.prelude.*;
+
+const MAX_BODY: usize = 16777216usize;
+const MAX_HEADERS: usize = 8192usize;
+
+enum Input {
+    message(String<>),
+    malformed,
+    truncated,
+    eof,
+}
+
+fn line(stream: *BufReader<Stdin>, remaining: usize) -> !IoErr Input {
+    var raw = Vec<u8>.new();
+    while true {
+        let b? = stream.read_byte()! else {
+            return .eof while raw.is_empty();
+            break;
+        }
+        break while b == 10u8;
+        return .truncated while raw.len() == remaining;
+        raw.push(b);
+    }
+    let text = String<>.from_utf8_vec(raw)! {
+        _ => return .malformed,
+    }
+    Input.message(text)
+}
+
+fn length(s: str) -> ?usize {
+    return null while s.is_empty();
+    var n = 0usize;
+    for ch in s.chars() {
+        return null while ch < '0' or ch > '9';
+        n = n * 10usize + (ch.as_u32() - 48u32).as(usize);
+        return null while n > MAX_BODY;
+    }
+    n
+}
+
+fn read(stream: *BufReader<Stdin>, lsp: bool) -> !IoErr Input {
+    var remaining = MAX_HEADERS;
+    var size: ?usize = null;
+    var invalid = false;
+    while true {
+        let packet = line(stream, if lsp { remaining } else { MAX_BODY })!;
+        let header = packet match {
+            .truncated => return .truncated,
+            .eof => {
+                return .truncated while lsp and remaining != MAX_HEADERS;
+                return .eof;
+            },
+            .malformed => return .malformed,
+            .message(v) => v,
+        }
+        let s = header.as_str();
+        if not lsp {
+            continue while s.trim().is_empty();
+            return .message(header);
+        }
+        return .truncated while s.len() >= remaining;
+        remaining -= s.len() + 1usize;
+        invalid = invalid or not s.ends_with("\r");
+        break while s.trim().is_empty();
+        let (key, value)? = s.split_once(":") else {
+            invalid = true;
+            continue;
+        }
+        continue while not key.eq_ignore_ascii_case("Content-Length");
+        if size.is_some() {
+            invalid = true;
+            continue;
+        }
+        size = length(value.trim());
+        invalid = invalid or size.is_none();
+    }
+    let count? = size else { return .malformed; }
+    var raw = Vec<u8>.new();
+    stream.read_exact(raw.ref, count)! {
+        _ => return .truncated,
+    }
+    return .malformed while invalid;
+    let text = String<>.from_utf8_vec(raw)! {
+        _ => return .malformed,
+    }
+    Input.message(text)
+}
+
+fn send(body: *String<>, lsp: bool) -> !IoErr void {
+    return while body.is_empty();
+    let stdout = std.io.stdout();
+    if lsp {
+        let headers = std.fmt.format("Content-Length: {}\r\n\r\n", body.len());
+        stdout.write_string(headers.ref)!;
+    }
+    stdout.write_string(body)!;
+    if not lsp {
+        stdout.write_string(String<>.from_str("\n").ref)!;
+    }
+}
+
+test rpc_headers_are_decimal_bounded_and_byte_counted {
+    std.panic.assert_eq(length("123"), 123usize);
+    std.panic.assert_eq(length(std.fmt.format("{}", "😃".len()).as_str()), 4usize);
+    std.panic.assert(length("-1").is_none());
+    std.panic.assert(length("1 9").is_none());
+    std.panic.assert(length("12345678901234567890123456").is_none());
+}

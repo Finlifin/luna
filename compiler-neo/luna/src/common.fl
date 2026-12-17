@@ -63,7 +63,7 @@ fn output_format(name: str) -> ?OutputFormat {
     name match {
         "json" => .json,
         "jsonl" => .jsonl,
-        "text" => .text,
+        "text" or "flurry" => .text,
         "concise" => .concise,
         _ => null,
     }

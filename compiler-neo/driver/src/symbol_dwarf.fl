@@ -1,0 +1,281 @@
+{-
+    DWARF line program reader. Each cursor is confined to its unit (or
+    prologue) so an unterminated name cannot consume the next unit. Rows
+    cover half-open address ranges, terminated by DW_LNE_end_sequence.
+-}
+use binary_kit.Cursor;
+use codec_base.{decode_sleb128_i64, decode_varint_u64}
+use dwarf_kit.Line;
+use std.path.Path;
+use std.prelude.*;
+
+struct Site {
+    file: String<>,
+    row: Line,
+}
+
+struct Sections {
+    lines: Slice<u8>,
+    paths: Slice<u8>,
+    strings: Slice<u8>,
+}
+
+derive Clone, Copy for Sections;
+
+struct Reader {
+    data: Slice<u8>,
+    at: usize = 0usize,
+}
+
+impl Reader {
+    fn word(*self, n: usize) -> ?u64 {
+        let value = Cursor.new(self.data.*).read_at(self.at.*, n)! {
+            _ => return null,
+        }
+        self.at.* += n;
+        value
+    }
+
+    fn size(*self, n: usize) -> ?usize {
+        let value = self.word(n)?;
+        return null while value > usize.MAX.as(u64);
+        value.as(usize)
+    }
+
+    fn rest(*self) -> &self.* ?Slice<u8> = self.data.*.slice(self.at.*, self.data.*.len());
+
+    fn take(*self, n: usize) -> &self.* ?Slice<u8> {
+        let start = self.at.*;
+        self.at.* = start.checked_add(n)?;
+        self.data.*.slice(start, self.at.*)
+    }
+
+    fn uleb(*self) -> ?u64 {
+        let (v, n) = decode_varint_u64(self.rest()?)! {
+            _ => return null,
+        }
+        self.at.* += n;
+        v
+    }
+
+    fn sleb(*self) -> ?i64 {
+        let (v, n) = decode_sleb128_i64(self.rest()?)! {
+            _ => return null,
+        }
+        self.at.* += n;
+        v
+    }
+
+    fn name(*self) -> ?String<> {
+        let start = self.at.*;
+        while self.data.*.get(self.at.*)? != 0u8 {
+            self.at.* += 1usize;
+        }
+        let s = String<>.from_utf8(self.data.*.slice(start, self.at.*)?)! {
+            _ => return null,
+        }
+        self.at.* += 1usize;
+        s
+    }
+}
+
+fn cstring(data: Slice<u8>, pos: usize) -> ?String<> {
+    var r = Reader { data: data, at: pos }
+    r.name()
+}
+
+struct Form {
+    content: u64,
+    form: u64,
+}
+
+derive Clone, Copy for Form;
+
+struct File {
+    path: String<>,
+    directory: ?usize,
+}
+
+fn v5_table(r: *Reader, sections: Sections, width: usize) -> ?Vec<File> {
+    var fields = Vec<Form>.new();
+    let field_count = r.size(1usize)?;
+    for _ in 0usize..field_count {
+        fields.push(Form { content: r.uleb()?, form: r.uleb()? });
+    }
+    var entries = Vec<File>.new();
+    let count = r.uleb()?;
+    return null while count > r.rest()?.len().as(u64);
+    for _ in 0usize..count.as(usize) {
+        var path = String<>.new();
+        var dir: ?usize = null;
+        for i in 0usize..fields.len() {
+            let field = fields.get(i).unwrap();
+            var text = String<>.new();
+            var number = 0u64;
+            field.form match {
+                8u64 => text = r.name()?,
+                14u64 => text = cstring(sections.strings, r.size(width)?)?,
+                31u64 => text = cstring(sections.paths, r.size(width)?)?,
+                15u64 => number = r.uleb()?,
+                11u64 => number = r.word(1usize)?,
+                5u64 => number = r.word(2usize)?,
+                6u64 => number = r.word(4usize)?,
+                7u64 => number = r.word(8usize)?,
+                30u64 => {
+                    let _ = r.take(16usize)?;
+                },
+                _ => return null,
+            }
+            if field.content == 1u64 {
+                path = text;
+            }
+            if field.content == 2u64 {
+                dir = number.as(usize);
+            }
+        }
+        return null while path.is_empty();
+        entries.push(File { path: path, directory: dir });
+    }
+    entries
+}
+
+fn legacy_table(r: *Reader, files: bool) -> ?Vec<File> {
+    var entries = Vec<File>.new();
+    entries.push(File { path: String<>.new(), directory: null });
+    while true {
+        let path = r.name()?;
+        break while path.is_empty();
+        var dir: ?usize = null;
+        if files {
+            dir = r.uleb()?.as(usize);
+            let _ = r.uleb()?;
+            let _ = r.uleb()?;
+        }
+        entries.push(File { path: path, directory: dir });
+    }
+    entries
+}
+
+struct State {
+    pc: u64 = 0u64,
+    line: i64 = 1i64,
+    column: u32 = 0u32,
+    file: usize = 1usize,
+}
+
+fn execute(unit: Slice<u8>, sections: Sections, width: usize, address: u64) -> ?Site {
+    var r = Reader { data: unit }
+    let version = r.word(2usize)?;
+    return null while version < 2u64 or version > 5u64;
+    if version == 5u64 {
+        let addr_size = r.size(1usize)?;
+        return null while (addr_size != 8usize and addr_size != 4usize) or r.size(1usize)? != 0usize;
+    }
+    let size = r.size(width)?;
+    var h = Reader { data: r.take(size)? }
+    let step = h.word(1usize)?;
+    return null while step == 0u64;
+    return null while version >= 4u64 and h.size(1usize)? != 1usize;
+    let _ = h.word(1usize)?;
+    let encoded = h.word(1usize)?.as(i64);
+    let base_line = if encoded > 127i64 { encoded - 256i64 } else { encoded }
+    let range = h.word(1usize)?;
+    let base_op = h.word(1usize)?;
+    return null while range == 0u64 or base_op == 0u64;
+    let lengths = h.take((base_op - 1u64).as(usize))?;
+    let dirs = if version == 5u64 { v5_table(h.ref, sections, width)? } else { legacy_table(h.ref, false)? }
+    let files = if version == 5u64 { v5_table(h.ref, sections, width)? } else { legacy_table(h.ref, true)? }
+
+    var s = State {}
+    var best: ?Line = null;
+    var index = 0usize;
+    while r.at < unit.len() {
+        let op = r.word(1usize)?;
+        var emit = false;
+        if op >= base_op {
+            let value = op - base_op;
+            s.pc = s.pc.checked_add(value / range * step)?;
+            s.line = s.line.checked_add(base_line + (value % range).as(i64))?;
+            emit = true;
+        } else {
+            op match {
+                0u64 => {
+                    let n = r.uleb()?.as(usize);
+                    var ext = Reader { data: r.take(n)? }
+                    let code = ext.word(1usize)?;
+                    if code == 1u64 {
+                        break while best.is_some() and address < s.pc;
+                        best = null;
+                        s = State {}
+                    }
+                    if code == 2u64 {
+                        s.pc = ext.word(n - 1usize)?;
+                    }
+                },
+                1u64 => emit = true,
+                2u64 => s.pc = s.pc.checked_add(r.uleb()?.checked_mul(step)?)?,
+                3u64 => s.line = s.line.checked_add(r.sleb()?)?,
+                4u64 => s.file = r.uleb()?.as(usize),
+                5u64 => s.column = r.uleb()?.as(u32),
+                8u64 => s.pc = s.pc.checked_add((255u64 - base_op) / range * step)?,
+                9u64 => s.pc = s.pc.checked_add(r.word(2usize)?)?,
+                _ => {
+                    let count = lengths.get(op.as(usize) - 1usize)?.as(usize);
+                    for _ in 0usize..count {
+                        let _ = r.uleb()?;
+                    }
+                },
+            }
+        }
+        continue while not emit;
+        break while best.is_some() and address < s.pc;
+        if s.pc <= address and s.line > 0i64 and s.line <= u32.MAX.as(i64) {
+            best = Line { address: s.pc, number: s.line.as(u32), column: s.column }
+            index = s.file;
+        }
+    }
+    let row = best?;
+    let item = files.get_ref(index)?;
+    let file = item.path.as_str();
+    if item.directory.* is dir? do {
+        let parent = dirs.get_ref(dir)?.path.as_str();
+        if not file.starts_with("/") and not parent.is_empty() {
+            return Site { file: String<>.from_str(Path.new(parent).join(file).as_str()), row: row }
+        }
+    }
+    Site { file: String<>.from_str(file), row: row }
+}
+
+fn find(sections: Sections, address: u64) -> ?Site {
+    var r = Reader { data: sections.lines }
+    while r.at < sections.lines.len() {
+        let length = r.size(4usize)?;
+        let width = if length == 0xffffffffusize { 8usize } else { 4usize }
+        let n = if width == 8usize { r.size(8usize)? } else { length }
+        let unit = r.take(n)?;
+        if execute(unit, sections, width, address) is site? do {
+            return site;
+        }
+    }
+    null
+}
+
+test dwarf_kit_lines_respect_end_sequence {
+    let rows = [Line { address: 4096u64, number: 211u32, column: 3u32 }, Line { address: 4352u64, number: 2u32, column: 2u32 }];
+    let ty = dwarf_kit.BaseType { name: "i32", encoding: .signed, bytes: 4u8 }
+    let routines = [dwarf_kit.Routine { name: "sum", start: 4096u64, end: 4380u64, result: ty, rows: rows.as_slice() }];
+    let unit = dwarf_kit.DebugUnit { source: "sum.fl", routines: routines.as_slice() }
+    let buf = Array<u8, 256>.from_repeat(0u8);
+    let n = unit.write_lines(buf.as_slice())! {
+        _ => std.panic.panic("line writer failed"),
+    }
+    let bytes = buf.as_slice();
+    let lines = bytes.slice(0usize, n).unwrap();
+    let empty = Slice<u8>.empty();
+    let sections = Sections { lines: lines, paths: empty, strings: empty }
+    let site = find(sections, 4353u64).unwrap();
+    std.panic.assert_eq(site.file.as_str(), "sum.fl");
+    std.panic.assert_eq(site.row.number, 2u32);
+    std.panic.assert_eq(find(sections, 4096u64).unwrap().row.number, 211u32);
+    std.panic.assert(find(sections, 4380u64).is_none());
+}

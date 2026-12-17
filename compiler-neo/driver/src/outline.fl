@@ -1,0 +1,228 @@
+{-
+    Bindings are keyed by resolver declaration or lexical definition
+    location. Token intervals keep the name separate from its enclosing
+    declaration, including a qualified path with the same terminal name.
+-}
+use luna_base.{CompilerDiag, DeclId, DiagSpan, ModuleId, StringPool, SymId}
+use luna_hir.{FileHir, HirNodeId}
+use luna_lex.TokenId;
+use luna_resolve.ResolvedPackageSet;
+use requests.DriverErr;
+use source_map.{FileId, SourceMap}
+use std.prelude.*;
+
+enum Target {
+    declared(DeclId),
+    lexical(FileId, u32),
+}
+
+derive Clone, Copy, Eq, Debug for Target;
+
+struct Hit {
+    target: Target,
+    spelling: SymId,
+    span: DiagSpan,
+    body: DiagSpan,
+    kind: str,
+    definition: bool,
+    generated: bool,
+    implementation: bool = false,
+    exported: bool = false,
+    primary: bool = false,
+    begin: u32 = 0u32,
+    end: u32 = 0u32,
+}
+
+derive Clone, Copy for Hit;
+
+impl AsCell for Hit {
+    spec fn as_cell(self) -> builtin.MemoryView = self.kind;
+}
+
+struct Word {
+    spelling: SymId,
+    start: u32,
+    size: u32,
+}
+
+derive Clone, Copy for Word;
+
+fn identifiers(pool: *StringPool<>) -> !DriverErr Vec<Word> where quote map: *SourceMap, quote file: FileId {
+    var diagnostics = Vec<CompilerDiag<>>.new();
+    let tokens = frontend.scan<map, file>(pool, diagnostics.ref)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    var words = Vec<Word>.new();
+    for i in 0usize..tokens.len() {
+        let id = TokenId.new(i.as(u32)).unwrap();
+        let sym? = tokens.sym(id) else { continue; }
+        let span = tokens.span(id).unwrap();
+        let width = pool.get(sym).unwrap().len().as(u32);
+        let end = span.end_offset().as(u32);
+        continue while width > end;
+        words.push(Word { spelling: sym, start: end - width, size: width });
+    }
+    words
+}
+
+fn name_span(words: *Vec<Word>, full: DiagSpan, name: SymId, last: bool) -> ?DiagSpan {
+    var lo = 0usize;
+    var hi = words.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2usize;
+        if words[mid].start.* < full.start {
+            lo = mid + 1usize;
+        } else {
+            hi = mid;
+        }
+    }
+    var result: ?DiagSpan = null;
+    for i in lo..words.len() {
+        let w = words.get(i).unwrap();
+        break while w.start >= full.start + full.len;
+        continue while name != w.spelling;
+        result = DiagSpan.new(full.file, w.start, w.size);
+        break while not last;
+    }
+    result
+}
+
+fn parents(h: *FileHir<>) -> Vec<?HirNodeId> {
+    var result = Vec<?HirNodeId>.new();
+    for i in 0usize..h.node_count() {
+        let id = HirNodeId.new(i).unwrap();
+        result.push(null);
+        let node = h.node(id).unwrap();
+        for j in 0usize..node.children.len_usize() {
+            let child = h.edge(node.children, j).unwrap();
+            result[child.index()].* = id;
+        }
+    }
+    result
+}
+
+fn scope_of(h: *FileHir<>, links: *Vec<?HirNodeId>, id: HirNodeId, hit: *Hit) {
+    var current = id;
+    while links.get(current.index()).unwrap() is parent? do {
+        let span = h.diag_span(parent).unwrap();
+        let kind = h.kind_name(parent);
+        if kind matches "let_stmt" or "var_stmt" or "const_stmt" {
+            hit.begin.* = span.start + span.len;
+        }
+        if (h.element(parent) matches .item(_)?) or (kind matches "block_expr" or "match_arm" or "catch_arm" or "lambda") {
+            hit.end.* = span.start + span.len;
+            return;
+        }
+        current = parent;
+    }
+}
+
+fn lookup_local(hits: *Vec<Hit>, name: SymId, here: DiagSpan) -> ?Target {
+    var i = hits.len();
+    while i != 0usize {
+        i -= 1usize;
+        let row = hits.get(i).unwrap();
+        break while row.span.file != here.file;
+        continue while not row.definition or row.spelling != name or not (row.target matches .lexical(_, _));
+        return row.target while row.begin <= here.start and here.start < row.end;
+    }
+    null
+}
+
+fn import_target(scope: *ResolvedPackageSet<>, module: ModuleId, name: SymId) -> ?Target {
+    let target = scope.tree.local(module, name)?.target;
+    target match {
+        .decl(d) or .named_impl(d) or .named_derive(d) or .macro_def(d) => .declared(d),
+        _ => null,
+    }
+}
+
+fn impl_head(h: *FileHir<>, links: *Vec<?HirNodeId>, node: HirNodeId) -> bool {
+    var id = node;
+    while links.get(id.index()).unwrap() is p? do {
+        let kind = h.kind_name(p);
+        return true while kind == "impl_def" or kind == "impl_trait_def";
+        return false while kind != "nf_call" or h.child(p, 0usize) != id;
+        id = p;
+    }
+    false
+}
+
+fn collect(h: *FileHir<>, scope: *ResolvedPackageSet<>, hits: *Vec<Hit>, words: *Vec<Word>, generated: bool, primary: bool) {
+    let links = parents(h);
+    for i in 0usize..h.node_count() {
+        let id = HirNodeId.new(i).unwrap();
+        let node = h.node(id).unwrap();
+        let name? = node.name else { continue; }
+        let full? = h.diag_span(id) else { continue; }
+        let kind = h.kind_name(id);
+        let span? = name_span(words, full, name, kind == "resolved_def") else { continue; }
+        var hit = Hit {
+            target: .lexical(full.file, span.start),
+            spelling: name,
+            span: span,
+            body: full,
+            kind: kind,
+            definition: false,
+            generated: generated,
+            primary: primary,
+        }
+        node.element match {
+            .item(index) => {
+                let item = h.owner(index).unwrap();
+                continue while kind == "use_stmt";
+                hit.definition = true;
+                hit.target = .declared(item.decl_id);
+                hit.exported = item.visibility == .public;
+                if item.body is expr? do {
+                    let start = h.diag_span(expr).unwrap().start;
+                    if span.start + span.len <= start {
+                        hit.body.len = start - full.start;
+                    }
+                }
+            },
+            .expr(e) if kind == "resolved_def" => {
+                let d? = DeclId.new(h.expr_raw_data(e).unwrap().as(u32)) else { continue; }
+                hit.target = .declared(d);
+                hit.implementation = impl_head(h, links.ref, id);
+            },
+            .expr(_) if kind == "path" => {
+                let parent? = links.get(i).unwrap() else { continue; }
+                continue while h.kind_name(parent) != "import_path";
+                let key? = import_target(scope, h.module.*, name) else { continue; }
+                hit.target = key;
+            },
+            .clause(.parameter) or .clause(.clause_parameter) or .pattern(_)
+                if kind matches "parameter" or "clause_parameter" or "binding" or "as_bind" => {
+                hit.definition = true;
+                hit.begin = span.start + span.len;
+                hit.end = u32.MAX;
+                scope_of(h, links.ref, id, hit.ref);
+            },
+            .expr(_) if kind matches "resolved_local" or "resolved_param" or "resolved_clause_param" => {
+                let key? = lookup_local(hits, name, span) else { continue; }
+                hit.target = key;
+            },
+            _ => continue,
+        }
+        hits.push(hit);
+    }
+}
+
+fn index(
+    files: *Vec<FileHir<>>,
+    scope: *ResolvedPackageSet<>,
+    map: *SourceMap<>,
+    strings: *StringPool<>,
+    original: usize,
+    primary: luna_base.PackageId,
+) -> !DriverErr Vec<Hit> {
+    var hits = Vec<Hit>.new();
+    for i in 0usize..files.len() {
+        let h = files[i];
+        let id = h.file.*;
+        let words = identifiers<map, id>(strings)!;
+        collect(h, scope, hits.ref, words.ref, i >= original or FileId.from_raw(i.as(u32)) != id, h.pkg.* == primary);
+    }
+    hits
+}

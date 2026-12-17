@@ -1,0 +1,61 @@
+{-
+    Stdio must carry protocol bytes exclusively. Parse startup options
+    before constructing the one shared driver for the connection.
+-}
+use cli.{EXIT_USAGE, ServeProtocol}
+use luna_driver.{DriverEngine, SessionOptions, serve_stdio}
+use std.prelude.*;
+
+fn usage() -> i32 {
+    eprintln("usage: luna lsp | luna mcp | luna serve rpc [--sysroot DIR] [--cache-dir DIR] [-j N]")! {
+        _ => return EXIT_USAGE,
+    }
+    EXIT_USAGE
+}
+
+fn dispatch(protocol: ServeProtocol, args: *Vec<String<>>) -> i32 {
+    var index = 2usize;
+    let mode = protocol match {
+        .lsp_stdio => "lsp",
+        .mcp_stdio => "mcp",
+        .rpc_json => {
+            let name? = args.get_ref(index) else { return usage(); }
+            return usage() while name.as_str() != "rpc";
+            index += 1usize;
+            "rpc"
+        },
+        .packages_v1 => return usage(),
+    }
+    var cache = "";
+    var sysroot = "";
+    var opts = SessionOptions.default_options();
+    opts.format = .json;
+    while index < args.len() {
+        let key = args.get_ref(index).unwrap().as_str();
+        index += 1usize;
+        key match {
+            "--stdio" or "--no-ansi" => {},
+            "--no-cache" => opts.no_cache = true,
+            "--no-sysroot" => opts.no_sysroot = true,
+            "--locked" => opts.locked = true,
+            "--sysroot" or "--cache-dir" or "-j" or "--jobs" or "--threads" => {
+                let value? = args.get_ref(index) else { return usage(); }
+                index += 1usize;
+                let s = value.as_str();
+                key match {
+                    "--cache-dir" => cache = s,
+                    "--sysroot" => sysroot = s,
+                    _ => {
+                        opts.jobs = u16.from_str(s)! {
+                            _ => return usage(),
+                        }
+                        return usage() while opts.jobs == 0u16;
+                    },
+                }
+            },
+            _ => return usage(),
+        }
+    }
+    var engine = DriverEngine<>.new(opts);
+    serve_stdio(engine.ref, mode, .cache_dir = cache, .sysroot = sysroot)
+}

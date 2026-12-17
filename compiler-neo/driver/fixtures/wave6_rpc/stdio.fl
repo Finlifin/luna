@@ -1,0 +1,141 @@
+{-
+    Build this file with luna build, then run it with the Stage-1 executable
+    path as argv[1]. Every request goes through real stdio pipes. All buffers
+    in the test are virtual, including the one with no backing file.
+-}
+use std.prelude.*;
+use std.process.Command;
+
+fn run(program: str, protocol: str, input: *String<>) -> Vec<String<>> {
+    var cmd = Command<>.new(program);
+    let _ = cmd.arg(protocol);
+    if protocol == "serve" {
+        let _ = cmd.arg("rpc");
+    }
+    let _ = cmd.arg("--no-cache").stdin(.piped).stdout(.piped).stderr(.piped);
+    var child = cmd.spawn().unwrap();
+    var writer = child.take_stdin().unwrap();
+    writer.write_str(input.as_str()).unwrap();
+    writer.close().unwrap();
+    let result = child.wait_with_output().unwrap();
+    std.panic.assert(result.status.success());
+    std.panic.assert(result.stderr_str().unwrap().is_empty());
+    var rest = result.stdout_str().unwrap();
+    var messages = Vec<String<>>.new();
+    while not rest.is_empty() {
+        let (packet, next) = if protocol == "lsp" {
+            let (header, payload) = rest.split_once("\r\n\r\n").unwrap();
+            let n = u64.from_str(header.strip_prefix("Content-Length: ").unwrap()).unwrap();
+            payload.split_at_checked(n).unwrap()
+        } else {
+            rest.split_once("\n").unwrap()
+        }
+        std.panic.assert(packet.starts_with("{\"jsonrpc\":\"2.0\",") and packet.ends_with("}"));
+        messages.push(String<>.from_str(packet));
+        rest = next;
+    }
+    messages
+}
+
+fn frame(out: *String<>, body: str) {
+    std.fmt.format_into(out, "Content-Length: {}\r\n\r\n", body.len());
+    out.push_str(body);
+}
+
+fn editor(program: str) {
+    var stream = String<>.new();
+    frame(stream.ref, "{");
+    frame(stream.ref, "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\"}");
+    frame(stream.ref, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}");
+    frame(
+        stream.ref,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/luna-stdio-virtual.fl\",\"version\":1,\"languageId\":\"flurry\",\"text\":\"pub fn f(\"}}}",
+    );
+    frame(
+        stream.ref,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/luna-stdio-virtual.fl\",\"version\":2},\"contentChanges\":[{\"range\":{\"start\":{\"line\":0,\"character\":9},\"end\":{\"line\":0,\"character\":9}},\"text\":\") -> u32 { 42u32 }\"}]}}",
+    );
+
+    -- Stale updates must neither publish new diagnostics nor replace version 2.
+    frame(
+        stream.ref,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/luna-stdio-virtual.fl\",\"version\":2},\"contentChanges\":[{\"text\":\"broken\"}]}}",
+    );
+    frame(
+        stream.ref,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/luna-stdio-virtual.fl\"}}}",
+    );
+    frame(
+        stream.ref,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/luna-stdio-virtual.fl\"}}}",
+    );
+    frame(
+        stream.ref,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/luna-stdio-virtual.fl\"}}}",
+    );
+    frame(stream.ref, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\"}");
+    frame(stream.ref, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
+    let messages = run(program, "lsp", stream.ref);
+    std.panic.assert_eq(messages.len(), 8usize);
+    std.panic.assert(messages[0usize].contains("-32700"));
+    std.panic.assert(messages[1usize].contains("\"change\":2"));
+    std.panic.assert(messages[2usize].contains("\"version\":1") and messages[2usize].contains("E2003"));
+    std.panic.assert(messages[3usize].contains("\"version\":2,\"diagnostics\":[]"));
+    std.panic.assert(messages[4usize].contains("\"name\":\"f\""));
+    std.panic.assert(messages[5usize].contains("\"newText\":\"pub fn f() -> u32 {\\n    42u32"));
+    std.panic.assert(messages[6usize].contains("\"diagnostics\":[]"));
+    std.panic.assert(messages[7usize].contains("\"id\":3,\"result\":null"));
+}
+
+fn tools(program: str) {
+    var stream = String<>.from_str("bad json\n");
+    stream.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n");
+    stream.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n");
+    stream.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n");
+    stream
+        .push_str(
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"flurry_check\",\"arguments\":{\"path\":\"/tmp/luna-stdio-virtual.fl\",\"overlays\":{\"/tmp/luna-stdio-virtual.fl\":\"pub fn f(\"}}}}\n",
+        );
+    stream
+        .push_str(
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"flurry_check\",\"arguments\":{\"path\":\"/tmp/luna-stdio-virtual.fl\"}}}\n",
+        );
+    stream
+        .push_str(
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"flurry_eval\",\"arguments\":{\"expr\":\"3u32 + 4u32\"}}}\n",
+        );
+    stream
+        .push_str(
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"flurry_explain\",\"arguments\":{\"code\":\"E1001\"}}}\n",
+        );
+    stream.push_str("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"absent\"}}\n");
+    stream.push_str("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"shutdown\"}\n");
+    let messages = run(program, "mcp", stream.ref);
+    std.panic.assert_eq(messages.len(), 9usize);
+    std.panic.assert(messages[0usize].contains("-32700"));
+    std.panic.assert(messages[1usize].contains("protocolVersion"));
+    std.panic.assert(messages[2usize].contains("flurry_query") and messages[2usize].contains("flurry_check"));
+    std.panic.assert(messages[3usize].contains("E2003") and messages[3usize].contains("\"isError\":true"));
+    std.panic.assert(messages[4usize].contains("\"isError\":true") and not messages[4usize].contains("E2003"));
+    std.panic.assert(messages[5usize].contains("\"text\":\"7\\n\""));
+    std.panic.assert(messages[6usize].contains("\"code\":\"E1001\""));
+    std.panic.assert(messages[7usize].contains("-32602"));
+    std.panic.assert(messages[8usize].contains("\"id\":8,\"result\":{}"));
+}
+
+fn direct(program: str) {
+    var input = String<>.from_str("{\"jsonrpc\":\"2.0\",\"id\":\"🍐\",\"method\":\"compiler/eval\",\"params\":{\"expr\":\"3u32 + 4u32\"}}\n");
+    input.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}\n");
+    let messages = run(program, "serve", input.ref);
+    std.panic.assert_eq(messages.len(), 2usize);
+    std.panic.assert(messages[0usize].contains("\"id\":\"🍐\"") and messages[0usize].contains("\"text\":\"7\\n\""));
+}
+
+pub fn main() -> i32 {
+    let args = std.env.args().unwrap();
+    let program = args.get_ref(1usize).unwrap().as_str();
+    editor(program);
+    tools(program);
+    direct(program);
+    0i32
+}

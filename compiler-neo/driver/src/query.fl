@@ -1,0 +1,327 @@
+{-
+    All clients share the same project reader, resolver, source snapshots
+    and HIR declaration identities. A type query additionally asks the
+    semantic pipeline for the post-inference body at the requested byte.
+-}
+use luna_base.{CompilerDiag, DiagSpan, StringPool, SymId}
+use luna_fcu.Fcu;
+use outline.{Hit, Target}
+use requests.{DriverCommand, DriverErr, DriverResponse, OutputFormat, SemanticRequest, SessionOptions}
+use source_map.{FileId, SourceMap}
+use std.path.Path;
+use std.prelude.*;
+use vfs_kit.Vfs;
+
+fn root(fs: *Vfs<>, input: str) -> !DriverErr String<> {
+    let absolute = project.absolute(input)!;
+    return absolute while not input.ends_with(".fl");
+    var path = Path.new(absolute.as_str());
+    while path.parent() is dir? do {
+        let manifest = dir.join("package.fl");
+        if std.fs.path_exists(manifest.as_str()) {
+            let source = fs.read_text(manifest.as_str())! {
+                _ => return error DriverErr.IoFailed,
+            }
+            let package = luna_resolve.parse_package_manifest(source.as_str(), manifest.as_str())! {
+                _ => return error DriverErr.ManifestError,
+            }
+            let entry = dir.join(package.entry.as_str()).normalize();
+            let parent = entry.parent().ok_or(DriverErr.ManifestError)!;
+            let prefix = std.fmt.format("{}/", parent.as_str());
+            return absolute while not absolute.as_str().starts_with(prefix.as_str());
+            return String<>.from_str(dir.as_str());
+        }
+        break while dir.as_str() == path.as_str();
+        path = dir;
+    }
+    absolute
+}
+
+fn file_id(map: *SourceMap<>, path: str) -> ?FileId {
+    if map.latest(path) is f? do {
+        return f;
+    }
+    let abs = project.absolute(path)! {
+        _ => return null,
+    }
+    for i in 0usize..map.len() {
+        let file = FileId.from_raw(i.as(u32)).unwrap();
+        let candidate = project.absolute(map.name(file)?)! {
+            _ => continue,
+        }
+        return file while abs.as_str() == candidate.as_str();
+    }
+    null
+}
+
+fn locate(hits: *Vec<Hit>, pool: *StringPool<>, req: SemanticRequest, file: ?FileId) -> !DriverErr ?Hit {
+    var found: ?Hit = null;
+    for i in 0usize..hits.len() {
+        let h = hits.get(i).unwrap();
+        if req.offset is pos? do {
+            continue while file != h.span.file;
+            let start = h.span.start.as(usize);
+            return h while start <= pos and pos < start + h.span.len.as(usize);
+            if pos == start + h.span.len.as(usize) {
+                found = h;
+            }
+        } else {
+            continue while not h.definition or pool.get(h.spelling) != req.entry;
+            return error DriverErr.InvalidRequest while found.is_some();
+            found = h;
+        }
+    }
+    found
+}
+
+fn declaration(hits: *Vec<Hit>, target: Target) -> ?Hit {
+    for i in 0usize..hits.len() {
+        let h = hits.get(i).unwrap();
+        return h while h.definition and h.target == target;
+    }
+    null
+}
+
+fn matches_request(cmd: DriverCommand, req: SemanticRequest, item: Hit, pool: *StringPool<>, file: ?FileId, selected: ?Hit) -> bool {
+    if cmd == .outline_cmd {
+        return item.definition
+            and item.primary
+            and (item.target matches .declared(_))
+            and (file.is_none() or file == item.span.file)
+            and (req.filter != "public" or item.exported);
+    }
+    if cmd == .query_cmd(.symbol_q) and req.offset.is_none() {
+        return item.definition and item.primary and (item.target matches .declared(_)) and pool.get(item.spelling).unwrap_or("").contains(req.entry);
+    }
+    let hit? = selected else { return false; }
+    return false while item.target != hit.target;
+    cmd match {
+        .query_cmd(.refs_q) => true,
+        .query_cmd(.impls_q) => item.implementation,
+        .query_cmd(.type_q) => item.span == hit.span,
+        _ => item.definition,
+    }
+}
+
+fn select(cmd: DriverCommand, req: SemanticRequest, hits: *Vec<Hit>, pool: *StringPool<>, file: ?FileId, selected: ?Hit) -> !DriverErr Vec<Hit> {
+    if cmd == .rename_cmd {
+        let h = selected.ok_or(DriverErr.InvalidRequest)!;
+        return refactor.edits(hits, h.target, pool, req.replacement);
+    }
+    var rows = Vec<Hit>.new();
+    for i in 0usize..hits.len() {
+        break while rows.len() >= req.limit;
+        let row = hits.get(i).unwrap();
+        if matches_request(cmd, req, row, pool, file, selected) {
+            rows.push(row);
+        }
+    }
+    rows
+}
+
+fn semantic_query(
+    cmd: DriverCommand,
+    req: SemanticRequest,
+    opts: SessionOptions,
+    fs: *Vfs<>,
+    map: *SourceMap<>,
+    diags: *Vec<CompilerDiag<>>,
+) -> !DriverErr String<> {
+    var fc = Fcu<>.new(opts.target);
+    let pool = fc.ref.strings;
+    let path = root(fs, req.path)!;
+    var settings = req;
+    settings.path = path.as_str();
+    let proj = project.read_project(settings, opts, map, pool, .vfs = fs)!;
+    let scope = project.resolve_inputs(proj.ref, map, pool, diags)!;
+    let files = project.lower_inputs(proj.ref, scope.ref, map, pool, diags)!;
+
+    let path_hint = if not req.file.is_empty() {
+        req.file
+    } else if req.path.ends_with(".fl") {
+        req.path
+    } else {
+        ""
+    }
+    var file: ?FileId = null;
+    if not path_hint.is_empty() {
+        let input = file_id(map, path_hint).ok_or(DriverErr.InvalidRequest)!;
+        file = scope.ref.tree.expanded_file(input);
+    }
+    let hits = if cmd == .expand_cmd { Vec<Hit>.new() } else { outline.index(files.ref, scope.ref, map, pool, proj.original_files, proj.primary)! }
+    let items = if cmd == .expand_cmd { expand.items(files.ref, proj.primary) } else { Vec<expand.Item>.new() }
+    if cmd == .query_cmd(.type_q) or cmd == .expand_cmd {
+        let _ = semantic.compile_resolved(fc.ref, proj.ref, map, diags, opts.jobs, req.fuel, "", false, null, scope.ref, files)!;
+        var diagnostics = fc.take_diagnostics().sorted(map);
+        diags.append(diagnostics.ref);
+    }
+    if cmd == .expand_cmd {
+        return expand.render(scope.ref, map, fc.ref, req, opts.format, items.ref, file, proj.original_files, proj.primary);
+    }
+
+    var selected: ?Hit = null;
+    if req.offset.is_some() or (cmd != .outline_cmd and cmd != .query_cmd(.symbol_q)) {
+        selected = locate(hits.ref, pool, req, file)!;
+    }
+    var rows = select(cmd, req, hits.ref, pool, file, selected)!;
+    if cmd == .rename_cmd and (opts.format matches .text or .concise) {
+        return refactor.patch(map, rows.ref, req.replacement);
+    }
+    var ty = String<>.new();
+    if cmd == .query_cmd(.type_q) {
+        let fid = file.ok_or(DriverErr.InvalidRequest)!;
+        let pos = req.offset.ok_or(DriverErr.InvalidRequest)!;
+        var binding: ?SymId = null;
+        if selected is item? do {
+            if item.definition and (item.target matches .lexical(_, _)) {
+                binding = item.spelling;
+            }
+        }
+        let inferred = query_type.infer(fc.ref, fid, pos, binding)!;
+        ty = inferred.unwrap_or(String<>.new());
+        if rows.is_empty() and not ty.is_empty() {
+            let span = DiagSpan.new(fid, pos.as(u32), 0u32);
+            rows
+                .push(
+                    Hit {
+                        target: .lexical(fid, pos.as(u32)),
+                        spelling: SymId.EMPTY,
+                        span: span,
+                        body: span,
+                        kind: "expression",
+                        definition: false,
+                        generated: false,
+                    },
+                );
+        }
+    }
+    var out = String<>.new();
+    if opts.format == .json {
+        out.push_str("{\"items\":[");
+    }
+    for i in 0usize..rows.len() {
+        let row = rows.get(i).unwrap();
+        if i > 0usize {
+            out.push_str(if opts.format == .json { "," } else { "\n" });
+        }
+        let def = if row.definition or cmd == .query_cmd(.impls_q) { row } else { declaration(hits.ref, row.target).unwrap_or(row) }
+        var detail = String<>.from_str(query_output.text(map, def.body));
+        if not ty.is_empty() {
+            detail = String<>.from_str(ty.as_str());
+        }
+        if cmd == .rename_cmd {
+            detail = String<>.from_str(req.replacement);
+        }
+        query_output.show(map, pool, row, detail.as_str(), opts.format, out.ref)!;
+    }
+    if opts.format == .json {
+        out.push_str("]}");
+    }
+    if not out.is_empty() {
+        out.push_str("\n");
+    }
+    out
+}
+
+fn process(cmd: DriverCommand, req: SemanticRequest, opts: SessionOptions, fs: *Vfs<>) -> !DriverErr DriverResponse<> {
+    var map = SourceMap<>.new();
+    var diags = Vec<CompilerDiag<>>.new();
+    let output = cmd match {
+        .demangle_cmd => symbols.demangle(req.entry, req.filter == "verbose", opts.format),
+        .symbolize_cmd => symbol_elf.render(req, opts.format, fs)!,
+        .explain_cmd => explain.render(req, opts.format)!,
+        _ =>
+            semantic_query(cmd, req, opts, fs, map.ref, diags.ref)! {
+                .CompilationFailed if not diags.is_empty() => String<>.new(),
+                e => return error e,
+            },
+    }
+    DriverResponse<> { exit_code: frontend.has_errors(diags.ref).select(1i32, 0i32), payload: output, sources: map, diagnostics: diags }
+}
+
+test query_uses_offsets_and_the_semantic_snapshot {
+    var fs = Vfs<>.new();
+    let path = "/tmp/w6-query-read.fl";
+    let text = "fn load(x: u32) -> u32 { let y = x + 1; y } pub fn main() -> u32 { load(5u32) }";
+    fs.set_text(path, text).unwrap();
+    var opts = SessionOptions.default_options();
+    opts.format = .json;
+    let req = SemanticRequest { path: path, offset: 69usize }
+    let def = process(.query_cmd(.def_q), req, opts, fs.ref).unwrap();
+    std.panic.assert(def.payload.as_str().contains("\"name\":\"load\""));
+    std.panic.assert(def.payload.as_str().contains("\"start\":3"));
+    let variable = SemanticRequest { path: path, offset: 40usize, replacement: "answer" }
+    let refs = process(.query_cmd(.refs_q), variable, opts, fs.ref).unwrap();
+    std.panic.assert(refs.payload.as_str().contains("\"definition\":true"));
+    std.panic.assert(refs.payload.as_str().contains("\"definition\":false"));
+    let ty = process(.query_cmd(.type_q), variable, opts, fs.ref).unwrap();
+    std.panic.assert(ty.payload.as_str().contains("\"detail\":\"u32\""));
+    opts.format = .text;
+    let patch = process(.rename_cmd, variable, opts, fs.ref).unwrap();
+    std.panic.assert(patch.payload.as_str().contains("let answer = x + 1; answer"));
+    let original = fs.read_text(path)! {
+        _ => std.panic.panic("lost overlay"),
+    }
+    std.panic.assert_eq(original.as_str(), text);
+}
+
+test query_across_files_tracks_the_import_and_the_definition {
+    var fs = Vfs<>.new();
+    var opts = SessionOptions.default_options();
+    let path = "compiler-neo/driver/fixtures/wave6_query";
+    opts.format = .json;
+    let req = SemanticRequest { path: path, entry: "load", replacement: "fetch" }
+    let refs = process(.query_cmd(.refs_q), req, opts, fs.ref).unwrap();
+    std.panic.assert(refs.payload.as_str().contains("\"kind\":\"path\""));
+    std.panic.assert(refs.payload.as_str().contains("\"kind\":\"resolved_def\""));
+    std.panic.assert(refs.payload.as_str().contains("\"kind\":\"fn_def\""));
+    opts.format = .text;
+    let patch = process(.rename_cmd, req, opts, fs.ref).unwrap();
+    std.panic.assert(patch.payload.as_str().contains("+pub fn fetch(x: u32)"));
+    std.panic.assert(patch.payload.as_str().contains("+use api.fetch;"));
+    std.panic.assert(patch.payload.as_str().contains("+    fetch(42u32)"));
+    var conflict = req;
+    conflict.replacement = "main";
+    std.panic.assert(process(.rename_cmd, conflict, opts, fs.ref) matches error DriverErr.InvalidRequest);
+    conflict.replacement = "fn";
+    std.panic.assert(process(.rename_cmd, conflict, opts, fs.ref) matches error DriverErr.InvalidRequest);
+}
+
+test expand_preserves_source_and_frozen_values {
+    var fs = Vfs<>.new();
+    let path = "/tmp/w6-query-expand.fl";
+    fs.set_text(path, "define one 1 { pub const \$0 = 1u32; } \$one generated pub const sum = 40u32 + 2u32;").unwrap();
+    var opts = SessionOptions.default_options();
+    opts.format = .json;
+    let req = SemanticRequest { path: path }
+    let output = process(.expand_cmd, req, opts, fs.ref).unwrap();
+    std.panic.assert(output.payload.as_str().contains("\"call\":\"\$one generated\""));
+    std.panic.assert(output.payload.as_str().contains("\"name\":\"sum\",\"value\":\"42\""));
+    std.panic.assert(output.payload.as_str().contains("\"source\":\"40u32 + 2u32\""));
+    var focus = req;
+    focus.entry = "sum";
+    let filtered = process(.expand_cmd, focus, opts, fs.ref).unwrap();
+    std.panic.assert(filtered.payload.as_str().contains("\"expanded\":\"pub const sum = 40u32 + 2u32;\""));
+}
+
+test impl_query_counts_heads_not_uses_in_bodies {
+    var fs = Vfs<>.new();
+    let path = "/tmp/w6-query-impl.fl";
+    fs
+        .set_text(
+            path,
+            "pub struct Token {pub n: u32,} pub trait Index { fn get(*self) -> u32; } impl Index for Token { fn get(*self) -> u32 { self.n.* } } impl Token { pub fn zero() -> Token { Token { n: 0u32 } } }",
+        )
+        .unwrap();
+    var opts = SessionOptions.default_options();
+    opts.format = .jsonl;
+    let req = SemanticRequest { path: path, entry: "Token" }
+    let output = process(.query_cmd(.impls_q), req, opts, fs.ref).unwrap();
+    var rows = 0usize;
+    for line in output.payload.as_str().split("\n") {
+        if not line.is_empty() {
+            rows += 1usize;
+        }
+    }
+    std.panic.assert_eq(rows, 2usize);
+}

@@ -1,0 +1,7 @@
+pub mod api;
+
+use api.load;
+
+pub fn main() -> u32 {
+    load(42u32)
+}

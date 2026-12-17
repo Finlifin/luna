@@ -1,0 +1,234 @@
+{-
+    object_kit exposes ET_REL. Linked ET_EXEC and ET_DYN use the same
+    checked section/symbol table layout but their values are link-time
+    virtual addresses. Never mutate the file header to coerce its type.
+-}
+use binary_kit.Cursor;
+use json_output.json_quote;
+use luna_base.str_as_bytes;
+use object_kit.ObjectFile;
+use requests.{DriverErr, OutputFormat, SemanticRequest}
+use std.prelude.*;
+use symbol_dwarf.{Sections, Site, cstring}
+use vfs_kit.Vfs;
+
+fn address(text: str) -> ?u64 {
+    if not text.starts_with("0x") and not text.starts_with("0X") {
+        return u64.from_str(text)! {
+            _ => return null,
+        }
+    }
+    let b = str_as_bytes(text);
+    return null while b.len() <= 2usize;
+    var value = 0u64;
+    for i in 2usize..b.len() {
+        let ch = b[i].*;
+        let digit = if ch >= 65u8 and ch <= 70u8 { ch - 55u8 } else { symbols.hex(ch)? }
+        value = value.checked_mul(16u64)?.checked_add(digit.as(u64))?;
+    }
+    value
+}
+
+fn word(data: Slice<u8>, at: usize, size: usize) -> ?u64 {
+    Cursor.new(data).read_at(at, size)! {
+        _ => return null,
+    }
+}
+
+fn index(data: Slice<u8>, at: usize, width: usize) -> ?usize {
+    let n = word(data, at, width)?;
+    return null while n > usize.MAX.as(u64);
+    n.as(usize)
+}
+
+struct Image {
+    data: Slice<u8>,
+    table: Slice<u8>,
+    names: usize,
+    object: ?ObjectFile,
+}
+
+derive Clone, Copy for Image;
+
+fn open(data: Slice<u8>) -> &data ?Image {
+    return null while word(data, 0usize, 4usize)? != 0x464c457fu64 or word(data, 4usize, 3usize)? != 0x010102u64;
+    let kind = word(data, 16usize, 2usize)?;
+    return null while kind < 1u64 or kind > 3u64 or word(data, 20usize, 4usize)? != 1u64;
+    return null while word(data, 52usize, 2usize)? != 64u64 or word(data, 58usize, 2usize)? != 64u64;
+    let start = index(data, 40usize, 8usize)?;
+    let n = index(data, 60usize, 2usize)?;
+    let names = index(data, 62usize, 2usize)?;
+    return null while names >= n;
+    let table = data.slice(start, start.checked_add(n * 64usize)?)?;
+    var object: ?ObjectFile = null;
+    if kind == 1u64 {
+        object = ObjectFile.parse(data)! {
+            _ => return null,
+        }
+    }
+    Image { data: data, table: table, names: names, object: object }
+}
+
+impl Image {
+    fn header(self, i: usize) -> &self ?Slice<u8> {
+        return null while i >= self.table.len() / 64usize;
+        self.table.slice(i * 64usize, (i + 1usize) * 64usize)
+    }
+
+    fn data_at(self, i: usize) -> &self ?Slice<u8> {
+        let h = self.header(i)?;
+        let pos = index(h, 24usize, 8usize)?;
+        let n = index(h, 32usize, 8usize)?;
+        self.data.slice(pos, pos.checked_add(n)?)
+    }
+
+    fn section(self, name: str) -> &self ?Slice<u8> {
+        if self.object is obj? do {
+            let found = obj.find_section(name)! {
+                _ => return null,
+            }
+            let section = found?;
+            return section.data();
+        }
+        let names = self.data_at(self.names)?;
+        for i in 0usize..self.table.len() / 64usize {
+            let field = index(self.header(i)?, 0usize, 4usize)?;
+            if cstring(names, field)?.as_str() == name {
+                return self.data_at(i);
+            }
+        }
+        null
+    }
+
+    fn debug(self, pc: u64) -> ?Site {
+        let lines = self.section(".debug_line")?;
+        let paths = self.section(".debug_line_str").unwrap_or(Slice<u8>.empty());
+        let strings = self.section(".debug_str").unwrap_or(Slice<u8>.empty());
+        symbol_dwarf.find(Sections { lines: lines, paths: paths, strings: strings }, pc)
+    }
+}
+
+struct Symbol {
+    name: String<>,
+    display: String<>,
+    start: u64,
+    size: u64,
+}
+
+fn lookup(image: Image, pc: ?u64, want: str) -> ?Vec<Symbol> {
+    var found = Vec<Symbol>.new();
+    let has_symbols = image.section(".symtab").is_some();
+    let kind = if has_symbols { 2u64 } else { 11u64 }
+    for i in 0usize..image.table.len() / 64usize {
+        let h = image.header(i)?;
+        continue while word(h, 4usize, 4usize)? != kind;
+        let table = image.data_at(i)?;
+        return null while index(h, 56usize, 8usize)? != 24usize or table.len() % 24usize != 0usize;
+        let names = image.data_at(index(h, 40usize, 4usize)?)?;
+        for slot in 0usize..table.len() / 24usize {
+            let row = table.slice(slot * 24usize, (slot + 1usize) * 24usize)?;
+            continue while word(row, 6usize, 2usize)? == 0u64;
+            let ty = word(row, 4usize, 1usize)? % 16u64;
+            continue while ty != 1u64 and ty != 2u64 and ty != 0u64 and ty != 10u64;
+            let start = word(row, 8usize, 8usize)?;
+            let size = word(row, 16usize, 8usize)?;
+            if pc is addr? do {
+                continue while addr < start or (addr != start and addr - start >= size);
+            }
+            let raw = cstring(names, index(row, 0usize, 4usize)?)?;
+            continue while raw.is_empty();
+            let text = symbols.decode(raw.as_str()) match {
+                decoded? => decoded.display,
+                null => String<>.from_str(raw.as_str()),
+            }
+            continue while pc.is_none() and raw.as_str() != want and text.as_str() != want;
+            found.push(Symbol { name: raw, display: text, start: start, size: size });
+        }
+    }
+    found.as_slice().sort_unstable_by(|a, b| a.start.*.cmp(b.start));
+    found
+}
+
+fn hex_into(out: *String<>, value: u64) {
+    let digits = "0123456789abcdef";
+    if value >= 16u64 {
+        hex_into(out, value / 16u64);
+    }
+    let n = value % 16u64;
+    out.push_str(digits.slice(n, n + 1u64).unwrap());
+}
+
+fn show(out: *String<>, image: Image, item: *Symbol, pc: u64, format: OutputFormat) {
+    let site = image.debug(pc);
+    if format matches .json or .jsonl {
+        out.push_str("{\"symbol\":");
+        json_quote(out, item.name.as_str());
+        out.push_str(",\"display\":");
+        json_quote(out, item.display.as_str());
+        std.fmt.format_into(out, ",\"address\":{},\"start\":{},\"offset\":{},\"size\":{}", pc, item.start.*, pc - item.start.*, item.size.*);
+        if site is location? do {
+            out.push_str(",\"file\":");
+            json_quote(out, location.file.as_str());
+            std.fmt.format_into(out, ",\"line\":{},\"column\":{}", location.row.number, location.row.column);
+        }
+        out.push_str("}");
+    } else {
+        out.push_str("0x");
+        hex_into(out, pc);
+        out.push_str("  ");
+        out.push_str(item.display.as_str());
+        if pc != item.start.* {
+            out.push_str("+0x");
+            hex_into(out, pc - item.start.*);
+        }
+        if site is location? do {
+            std.fmt.format_into(out, "  {}:{}:{}", location.file, location.row.number, location.row.column);
+        }
+        if item.name.as_str() != item.display.as_str() and format == .text {
+            std.fmt.format_into(out, "  {}", item.name.as_str());
+        }
+    }
+}
+
+fn render(req: SemanticRequest, format: OutputFormat, fs: *Vfs<>) -> !DriverErr String<> {
+    var pc: ?u64 = null;
+    if req.filter != "--lookup" {
+        pc = address(req.entry).ok_or(DriverErr.InvalidRequest)!;
+    }
+    let path = project.absolute(req.path)!;
+    let bytes = fs.read(path.as_str())! {
+        _ => return error DriverErr.IoFailed,
+    }
+    let data = bytes.as_slice();
+    let image = open(data).ok_or(DriverErr.InvalidRequest)!;
+    var hits = lookup(image, pc, req.entry).ok_or(DriverErr.InvalidRequest)!;
+    if hits.is_empty() {
+        let addr = pc.ok_or(DriverErr.InvalidRequest)!;
+        hits.push(Symbol { name: String<>.new(), display: String<>.from_str("(unknown)"), start: addr, size: 0u64 });
+    }
+    var out = String<>.new();
+    if format == .json {
+        out.push_str("{\"items\":[");
+    }
+    for i in 0usize..hits.len() {
+        break while i >= req.limit;
+        if i != 0usize {
+            out.push_str(if format == .json { "," } else { "\n" });
+        }
+        let item = hits.get_ref(i).unwrap();
+        show(out.ref, image, item, pc.unwrap_or(item.start.*), format);
+    }
+    if format == .json {
+        out.push_str("]}");
+    }
+    out.push_str("\n");
+    out
+}
+
+test reject_truncated_objects_and_overflowing_addresses {
+    let short = [127u8, 69u8, 76u8, 70u8];
+    std.panic.assert(open(short.as_slice()).is_none());
+    std.panic.assert_eq(address("0xFf").unwrap(), 255u64);
+    std.panic.assert(address("0x10000000000000000").is_none());
+    std.panic.assert(address("0x9g").is_none());
+}

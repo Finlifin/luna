@@ -54,10 +54,10 @@ pub fn main() -> i32 {
             }
             cmd match {
                 .pkg_op_cmd(kind) => pkg_args.dispatch(kind, args.ref),
-                _ => emit_err("luna: command unavailable in the self-hosted compiler", EXIT_FAIL),
+                _ => query_args.dispatch(cmd, args.ref),
             }
         },
-        .run_serve(_proto) => emit_err("luna: resident protocol server wired; implementation waves pending", EXIT_FAIL),
+        .run_serve(protocol) => serve.dispatch(protocol, args.ref),
         .usage_error => {
             eprintln("luna: unknown command `{}` (try `luna --help`)", first.as_str())! {
                 _ => return EXIT_USAGE,

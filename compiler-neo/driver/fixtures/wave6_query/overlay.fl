@@ -1,0 +1,1 @@
+pub const answer = 40u32 + 2u32;

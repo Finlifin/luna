@@ -1,0 +1,159 @@
+{-
+    Keep framing and JSON-RPC lifetimes independent from semantic session
+    state. A server borrows one driver for its entire receive loop.
+-}
+use engine.DriverEngine;
+use json_output.json_quote;
+use rpc_json.{Json, Kind}
+use rpc_wire.Input;
+use std.io.{BufReader, Stdin}
+use std.prelude.*;
+
+use rpc_status.RpcErr;
+
+fn failure(id: str, e: RpcErr) -> String<> {
+    let (code, message) = e match {
+        .Parse => (-32700i32, "Parse error"),
+        .InvalidRequest => (-32600i32, "Invalid Request"),
+        .MethodNotFound => (-32601i32, "Method not found"),
+        .InvalidParams => (-32602i32, "Invalid params"),
+        .Internal => (-32603i32, "Internal error"),
+        .NotInitialized => (-32002i32, "Server not initialized"),
+        .RequestFailed => (-32803i32, "Request failed"),
+        .ContentModified => (-32801i32, "Content modified"),
+    }
+    var body = String<>.from_str("{\"jsonrpc\":\"2.0\",\"id\":");
+    body.push_str(id);
+    body.push_str(",\"error\":{\"code\":");
+    std.fmt.format_into(body.ref, "{}", code);
+    body.push_str(",\"message\":");
+    json_quote(body.ref, message);
+    body.push_str("}}");
+    body
+}
+
+struct Session {
+    protocol: String<>,
+    sysroot: String<>,
+    cache_dir: String<>,
+    initialized: bool = false,
+    shutdown: bool = false,
+    finished: bool = false,
+    status: i32 = 0i32,
+    documents: Vec<lsp.Document> = Vec<lsp.Document>.new(),
+}
+
+impl Session {
+    fn route(*self, engine: *DriverEngine<>, packet: *Json, method: str, params: ?usize, notification: bool) -> !RpcErr String<> {
+        let editor = self.protocol.as_str() == "lsp";
+        if method == "exit" and notification {
+            self.status.* = if editor and not self.shutdown.* { 1i32 } else { 0i32 }
+            self.finished.* = true;
+            return String<>.new();
+        }
+        return error RpcErr.InvalidRequest while self.shutdown.*;
+        if method == "initialize" {
+            return error RpcErr.InvalidRequest while self.initialized.* or notification;
+            self.initialized.* = true;
+            return if editor { lsp.initialize() } else { mcp.initialize(packet, params, self.protocol.as_str()) }
+        }
+        return error RpcErr.NotInitialized while editor and not self.initialized.*;
+        if method == "shutdown" and not notification {
+            self.shutdown.* = true;
+            self.finished.* = not editor;
+            return String<>.from_str(if editor { "null" } else { "{}" });
+        }
+        if editor {
+            return lsp.route(self, engine, packet, method, params, notification);
+        }
+        return String<>.new() while notification;
+        mcp.route(self, engine, packet, method, params)
+    }
+
+    fn handle(*self, engine: *DriverEngine<>, input: str) -> String<> {
+        let packet? = Json.parse(input) else { return failure("null", .Parse); }
+        let top = 0usize;
+        return failure("null", .InvalidRequest) while packet.kind(top) != .object or packet.text(top, "jsonrpc") != "2.0";
+        let method? = packet.text(top, "method") else { return failure("null", .InvalidRequest); }
+        let mut_id = packet.field(top, "id");
+        let notify = mut_id.is_none();
+        var id = String<>.new();
+        if mut_id is i? do {
+            packet.kind(i) match {
+                .number? => id.push_str(packet.number(i).unwrap()),
+                .text? => json_quote(id.ref, packet.string(i).unwrap()),
+                .nil? => id.push_str("null"),
+                _ => return failure("null", .InvalidRequest),
+            }
+        }
+        let params = packet.field(top, "params");
+        if params is p? do {
+            if not (packet.kind(p) matches .object? or .nil?) {
+                return String<>.new() while notify;
+                return failure(id.as_str(), .InvalidParams);
+            }
+        }
+        let result = self.route(engine, packet.ref, method, params, notify)! {
+            e => {
+                return String<>.new() while notify;
+                return failure(id.as_str(), e);
+            },
+        }
+        return result while notify;
+        var body = String<>.from_str("{\"jsonrpc\":\"2.0\",\"id\":");
+        body.push_str(id.as_str());
+        body.push_str(",\"result\":");
+        body.push_str(result.as_str());
+        body.push_str("}");
+        body
+    }
+}
+
+pub fn serve_stdio(engine: *DriverEngine<>, protocol: str, .cache_dir: str = "", .sysroot: str = "") -> i32 {
+    var session = Session { protocol: String<>.from_str(protocol), sysroot: String<>.from_str(sysroot), cache_dir: String<>.from_str(cache_dir) }
+    let editor = protocol == "lsp";
+    var stream = BufReader<Stdin>.new(std.io.stdin());
+    while not session.finished {
+        let packet = rpc_wire.read(stream.ref, editor)! {
+            _ => return 1i32,
+        }
+        let output = packet match {
+            .eof => break,
+            .truncated => {
+                session.finished = true;
+                session.status = 1i32;
+                failure("null", .Parse)
+            },
+            .malformed => failure("null", .Parse),
+            .message(text) => session.handle(engine, text.as_str()),
+        }
+        rpc_wire.send(output.ref, editor)! {
+            _ => return 1i32,
+        }
+    }
+    session.status
+}
+
+test rpc_lifecycle_rejects_invalid_transitions_and_preserves_request_ids {
+    var engine = DriverEngine<>.new(requests.SessionOptions.default_options());
+    var session = Session { protocol: String<>.from_str("lsp"), sysroot: String<>.new(), cache_dir: String<>.new() }
+    let pre = session.handle(engine.ref, "{\"jsonrpc\":\"2.0\",\"id\":9007199254740993,\"method\":\"textDocument/hover\"}");
+    std.panic.assert(pre.contains("-32002") and pre.contains("9007199254740993"));
+    let init = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}";
+    std.panic.assert(session.handle(engine.ref, init).contains("capabilities"));
+    std.panic.assert(session.handle(engine.ref, init).contains("-32600"));
+    std.panic.assert(session.handle(engine.ref, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"unknown\"}").contains("-32601"));
+    std.panic.assert(session.handle(engine.ref, "{\"jsonrpc\":\"2.0\",\"method\":\"unknown\"}").is_empty());
+    let bad =
+        session
+            .handle(
+                engine.ref,
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///bad%ZZ\"}}}",
+            );
+    std.panic.assert(bad.contains("-32602"));
+    let end = session.handle(engine.ref, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"shutdown\"}");
+    std.panic.assert(end.contains("\"result\":null") and not session.finished);
+    std.panic.assert(session.handle(engine.ref, init).contains("-32600"));
+    std.panic.assert(session.handle(engine.ref, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}").is_empty());
+    std.panic.assert(session.finished and session.status == 0i32);
+}

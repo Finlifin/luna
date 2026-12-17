@@ -1,0 +1,168 @@
+-- Consume the resolver's real expansion trace, preserving generated
+-- text, call positions and included paths without expanding twice.
+use json_output.json_quote;
+use luna_base.{DeclId, DiagSpan, PackageId, SymId}
+use luna_fcu.Fcu;
+use luna_hir.FileHir;
+use luna_resolve.ResolvedPackageSet;
+use requests.{DriverErr, OutputFormat, SemanticRequest}
+use source_map.{FileId, SourceMap}
+use std.prelude.*;
+
+struct Item {
+    owner: DeclId,
+    name: SymId,
+    span: DiagSpan,
+    body: ?DiagSpan,
+}
+
+derive Clone, Copy for Item;
+
+fn items(files: *Vec<FileHir<>>, primary: PackageId) -> Vec<Item> {
+    var selected = Vec<Item>.new();
+    for i in 0usize..files.len() {
+        let hir = files[i];
+        continue while hir.pkg.* != primary;
+        for j in 0usize..hir.owner_count() {
+            let owner = hir.owners_slice()[j].*;
+            let span? = hir.diag_span(owner.node) else { continue; }
+            let body = owner.body match {
+                id? => hir.diag_span(id),
+                null => null,
+            }
+            selected.push(Item { owner: owner.decl_id, name: owner.name, span: span, body: body });
+        }
+    }
+    selected
+}
+
+fn constants(fc: *Fcu<>, map: *SourceMap<>, items: *Vec<Item>, file: FileId, selected: ?DeclId, out: *String<>, json: bool) -> !DriverErr void {
+    var first = true;
+    for i in 0usize..fc.decls.len() {
+        let id = DeclId.new(fc.decls.first_local() + i.as(u32)).unwrap();
+        let src? = fc.decls.source(id) else { continue; }
+        continue while src.file != file or src.owner.item_tag != .const_def;
+        continue while selected.is_some() and selected != src.owner.decl_id;
+        let value? = fc.const_value(id)! {
+            _ => return error DriverErr.CacheCorrupted,
+        } else {
+            continue;
+        }
+        let mut_value = String<>.new();
+        presentation.render(fc, value.term(), mut_value.ref, 0usize)!;
+        let name = String<>.from_str(fc.strings.get(src.owner.name).unwrap_or(""));
+        if json {
+            if not first {
+                out.push_str(",");
+            }
+            first = false;
+            out.push_str("{\"name\":");
+            json_quote(out, name.as_str());
+            out.push_str(",\"value\":");
+            json_quote(out, mut_value.as_str());
+            for j in 0usize..items.len() {
+                let item = items.get(j).unwrap();
+                continue while item.owner != src.owner.decl_id;
+                let span = item.body.unwrap_or(item.span);
+                std.fmt.format_into(out, ",\"start\":{},\"len\":{},\"source\":", span.start, span.len);
+                json_quote(out, query_output.text(map, span));
+                break;
+            }
+            out.push_str("}");
+        } else {
+            std.fmt.format_into(out, "-- comptime {} = {}\n", name, mut_value);
+        }
+    }
+}
+
+fn render(
+    scope: *ResolvedPackageSet<>,
+    map: *SourceMap<>,
+    fc: *Fcu<>,
+    req: SemanticRequest,
+    format: OutputFormat,
+    items: *Vec<Item>,
+    file: ?FileId,
+    files: usize,
+    primary: PackageId,
+) -> !DriverErr String<> {
+    let pool = fc.strings;
+    var out = String<>.new();
+    let json = format matches .json or .jsonl;
+    if format == .json {
+        out.push_str("{\"items\":[");
+    }
+    var printed = 0usize;
+    for i in 0usize..files {
+        let input = FileId.from_raw(i.as(u32)).unwrap();
+        let output = scope.tree.expanded_file(input);
+        break while printed >= req.limit;
+        continue while file.is_some() and file != output;
+        let module = scope.tree.module_for_file(output).ok_or(DriverErr.InvalidRequest)!;
+        continue while scope.tree.get(module).unwrap().pkg != primary;
+        let name = map.name(input).ok_or(DriverErr.InvalidRequest)!;
+        var selected: ?DeclId = null;
+        var source = map.text(output).ok_or(DriverErr.InvalidRequest)!;
+        if not req.entry.is_empty() {
+            for j in 0usize..items.len() {
+                let item = items.get(j).unwrap();
+                continue while item.span.file != output or pool.get(item.name) != req.entry;
+                return error DriverErr.InvalidRequest while selected.is_some();
+                selected = item.owner;
+                source = query_output.text(map, item.span);
+            }
+            continue while selected.is_none();
+        }
+        if json {
+            if printed != 0usize {
+                out.push_str(if format == .json { "," } else { "\n" });
+            }
+            out.push_str("{\"file\":");
+            json_quote(out.ref, name);
+            out.push_str(",\"expanded\":");
+            json_quote(out.ref, source);
+            out.push_str(",\"trace\":[");
+            var first = true;
+            for j in 0usize..scope.tree.expansions.len() {
+                let r = scope.tree.expansions.get(j).unwrap();
+                continue while scope.tree.expanded_file(r.output.file) != output;
+                if not first {
+                    out.push_str(",");
+                }
+                first = false;
+                out.push_str("{\"call\":");
+                json_quote(out.ref, query_output.text(map, r.call));
+                std.fmt.format_into(out.ref, ",\"start\":{},\"len\":{},\"output\":", r.call.start, r.call.len);
+                json_quote(out.ref, query_output.text(map, r.output));
+                if r.included_path is path? do {
+                    out.push_str(",\"include\":");
+                    json_quote(out.ref, pool.get(path).unwrap_or(""));
+                }
+                out.push_str("}");
+            }
+            out.push_str("],\"comptime\":[");
+            constants(fc, map, items, output, selected, out.ref, true)!;
+            out.push_str("]}");
+        } else {
+            if files > 1usize {
+                std.fmt.format_into(out.ref, "-- {}\n", name);
+            }
+            out.push_str(source);
+            if not source.ends_with("\n") {
+                out.push_str("\n");
+            }
+            if format == .text {
+                constants(fc, map, items, output, selected, out.ref, false)!;
+            }
+        }
+        printed += 1usize;
+        break while printed >= req.limit;
+    }
+    if format == .json {
+        out.push_str("]}");
+    }
+    if json {
+        out.push_str("\n");
+    }
+    out
+}

@@ -1,0 +1,14 @@
+use std.prelude.*;
+
+enum RpcErr {
+    Parse,
+    InvalidRequest,
+    MethodNotFound,
+    InvalidParams,
+    Internal,
+    NotInitialized,
+    RequestFailed,
+    ContentModified,
+}
+
+derive Clone, Copy, Eq, Debug for RpcErr;

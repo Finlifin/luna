@@ -1,0 +1,214 @@
+{-
+    Paths are UTF-8. Only the LSP boundary speaks file URIs and UTF-16
+    positions. Never round an edit across a split surrogate or CRLF pair.
+-}
+use json_output.json_quote;
+use luna_base.str_as_bytes;
+use requests.DriverResponse;
+use rpc_json.{Json, Kind, hex}
+use rpc_status.RpcErr;
+use source_map.{FileId, SourceMap}
+use std.path.Path;
+use std.prelude.*;
+
+fn path(uri: str) -> ?String<> {
+    let encoded = uri.strip_prefix("file://")?;
+    let local = encoded.strip_prefix("localhost").unwrap_or(encoded);
+    return null while not local.starts_with("/") or local.contains("?") or local.contains("#");
+    let source = str_as_bytes(local);
+    var bytes = Vec<u8>.new();
+    var at = 0usize;
+    while at < source.len() {
+        let b = source[at].*;
+        at += 1usize;
+        let value = if b == 37u8 {
+            let hi = hex(source.get(at)?)?;
+            let lo = hex(source.get(at + 1usize)?)?;
+            at += 2usize;
+            hi * 16u8 + lo
+        } else {
+            b
+        }
+        return null while value == 0u8;
+        bytes.push(value);
+    }
+    let decoded = String<>.from_utf8_vec(bytes).ok()?;
+    Path.new(decoded.as_str()).normalize().into_string()
+}
+
+fn uri(file: str) -> String<> {
+    var out = String<>.from_str("file://");
+    let bytes = str_as_bytes(file);
+    for i in 0usize..bytes.len() {
+        let b = bytes[i].*;
+        b match {
+            65u8..=90u8 or 97u8..=122u8 or 48u8..=57u8 or 45u8 or 46u8 or 47u8 or 95u8 or 126u8 => out.push_char(char.from_u32(b.as(u32)).unwrap()),
+            _ => {
+                out.push_char('%');
+                out.push_char(char.from_digit(b.as(u32) / 16u32, 16u32).unwrap().to_ascii_uppercase());
+                out.push_char(char.from_digit(b.as(u32) % 16u32, 16u32).unwrap().to_ascii_uppercase());
+            },
+        }
+    }
+    out
+}
+
+fn project_root(file: str) -> &file str {
+    var dir = Path.new(file).parent();
+    while dir is root? do {
+        if std.fs.path_exists(root.join("package.fl").as_str()) {
+            return root.as_str();
+        }
+        dir = root.parent();
+    }
+    file
+}
+
+-- source_map.Position is package-private at the field level. Reuse
+-- the editor line index and count UTF-16 units only within that line.
+struct Position {
+    line: usize,
+    column: usize,
+}
+
+derive Clone, Copy, Eq, Debug for Position;
+
+fn units(ch: char) -> usize = if ch.as_u32() > 0xffffu32 { 2usize } else { 1usize }
+
+fn byte_to_utf16(map: *SourceMap<>, file: FileId, byte: usize) -> ?Position {
+    let line = map.byte_line_index(file, byte)?;
+    let start = map.line(file, line)?.byte_start;
+    let text = map.slice_bytes(file, start, byte)?;
+    var n = 0usize;
+    for ch in text.chars() {
+        break while ch == '\n' or ch == '\r';
+        n += units(ch);
+    }
+    Position { line: line, column: n }
+}
+
+fn utf16_to_byte(map: *SourceMap<>, file: FileId, pos: Position) -> ?usize {
+    let text = map.line_text(file, pos.line)?;
+    var byte = map.line(file, pos.line)?.byte_start;
+    var n = 0usize;
+    for ch in text.chars() {
+        break while n >= pos.column or ch == '\n' or ch == '\r';
+        n += units(ch);
+        byte += ch.len_utf8();
+    }
+    return null while n != pos.column;
+    byte
+}
+
+fn position(json: *Json, id: usize) -> ?Position {
+    Position { line: json.natural(id, "line")?, column: json.natural(id, "character")? }
+}
+
+fn offset(text: str, position: Position) -> ?usize {
+    var map = SourceMap<>.new(.line_breaks = .editor);
+    let file = map.add("editor", text);
+    utf16_to_byte(map.ref, file, position)
+}
+
+fn edits(json: *Json, changes: usize, original: String<>) -> !RpcErr String<> {
+    return error RpcErr.InvalidParams while json.kind(changes) != .array or json.first(changes).is_none();
+    var current = original;
+    var item = json.first(changes);
+    while item is i? do {
+        let insert = json.text(i, "text").ok_or(RpcErr.InvalidParams)!;
+        item = json.next(changes, i);
+        let range? = json.field(i, "range") else {
+            current = String<>.from_str(insert);
+            continue;
+        }
+        let begin = position(json, json.field(range, "start").ok_or(RpcErr.InvalidParams)!).ok_or(RpcErr.InvalidParams)!;
+        let end = position(json, json.field(range, "end").ok_or(RpcErr.InvalidParams)!).ok_or(RpcErr.InvalidParams)!;
+        var map = SourceMap<>.new(.line_breaks = .editor);
+        let file = map.add("editor", current.as_str());
+        let left = utf16_to_byte(map.ref, file, begin).ok_or(RpcErr.InvalidParams)!;
+        let right = utf16_to_byte(map.ref, file, end).ok_or(RpcErr.InvalidParams)!;
+        return error RpcErr.InvalidParams while left > right;
+        let s = current.as_str();
+        if json.field(i, "rangeLength").is_some() {
+            let n = json.natural(i, "rangeLength").ok_or(RpcErr.InvalidParams)!;
+            var count = 0usize;
+            for ch in s.slice(left.as(u64), right.as(u64)).unwrap().chars() {
+                count += if ch.as_u32() > 0xffffu32 { 2usize } else { 1usize }
+            }
+            return error RpcErr.InvalidParams while count != n;
+        }
+        var next = String<>.from_str(s.slice(0u64, left.as(u64)).unwrap());
+        next.push_str(insert);
+        next.push_str(s.slice(right.as(u64), s.byte_length()).unwrap());
+        current = next;
+    }
+    current
+}
+
+fn point(out: *String<>, p: Position) {
+    out.push_str("{\"line\":");
+    std.fmt.format_into(out, "{}", p.line);
+    out.push_str(",\"character\":");
+    std.fmt.format_into(out, "{}", p.column);
+    out.push_str("}");
+}
+
+fn range(out: *String<>, start: Position, end: Position) {
+    out.push_str("{\"start\":");
+    point(out, start);
+    out.push_str(",\"end\":");
+    point(out, end);
+    out.push_str("}");
+}
+
+fn origin() -> Position = Position { line: 0usize, column: 0usize }
+
+fn diagnostics(reply: *DriverResponse<>, only_file: ?str, limit: usize) -> String<> {
+    var out = String<>.from_str("[");
+    var count = 0usize;
+    let map = reply.sources;
+    for i in 0usize..reply.diagnostics.len() {
+        break while count == limit;
+        let d = reply.diagnostics[i];
+        let span = d.primary.*;
+        let name = map.name(span.file).unwrap_or("");
+        continue while only_file.is_some() and only_file != name;
+        let start = byte_to_utf16(map, span.file, span.start.as(usize)).unwrap_or(origin());
+        let end = byte_to_utf16(map, span.file, span.start.as(usize) + span.len.as(usize)).unwrap_or(start);
+        let level = d.severity.* match {
+            .error_sev => 1u8,
+            .warning => 2u8,
+            .note => 3u8,
+            .help => 4u8,
+        }
+        if count != 0usize {
+            out.push_str(",");
+        }
+        out.push_str("{\"range\":");
+        range(out.ref, start, end);
+        if only_file.is_none() {
+            out.push_str(",\"file\":");
+            json_quote(out.ref, name);
+        }
+        std.fmt.format_into(out.ref, ",\"source\":\"luna\",\"severity\":{},\"code\":\"E{}\",\"message\":", level, d.code.number.*);
+        json_quote(out.ref, d.message.as_str());
+        out.push_str("}");
+        count += 1usize;
+    }
+    out.push_str("]");
+    out
+}
+
+test rpc_edits_are_sequential_and_respect_utf16 {
+    let changed =
+        Json
+            .parse(
+                "[{\"range\":{\"start\":{\"line\":0,\"character\":1},\"end\":{\"line\":0,\"character\":3}},\"text\":\"hi\"},{\"range\":{\"start\":{\"line\":0,\"character\":3},\"end\":{\"line\":0,\"character\":3}},\"text\":\"!\"}]",
+            )
+            .unwrap();
+    let s = edits(changed.ref, 0usize, String<>.from_str("a😃\r\nb")).unwrap();
+    std.panic.assert_eq(s.as_str(), "ahi!\r\nb");
+    std.panic.assert(offset("a😃", Position { line: 0usize, column: 2usize }).is_none());
+    std.panic.assert_eq(path(uri("/dir/中文 x%.fl").as_str()).unwrap().as_str(), "/dir/中文 x%.fl");
+    std.panic.assert(path("file:///bad%00path").is_none());
+}
