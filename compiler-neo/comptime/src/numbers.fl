@@ -1,0 +1,95 @@
+use arena.{ArenaObjKind, ComptimeArena}
+use engine.ComptimeErr;
+use luna_pool.TermId;
+use std.mem.Allocator;
+use std.prelude.*;
+use val.ComptimeVal;
+
+impl:numbers ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn boxed(*self, kind: ArenaObjKind, ty: TermId, bits: u64) -> !ComptimeErr ComptimeVal {
+        let v = self.allocate(kind, ty, 0u32, 0usize, 2usize)!;
+        let row = self.row(v)!;
+        self.data[row.words].* = bits'bitvec[0..32].as(u32);
+        self.data[row.words + 1usize].* = bits'bitvec[32..64].as(u32);
+        v
+    }
+
+    fn bits64(*self, value: ComptimeVal) -> !ComptimeErr u64 {
+        let r = self.row(value)!;
+        return error ComptimeErr.InvalidValue while r.width < 2usize;
+        let hi = self.data.get(r.words + 1usize).unwrap();
+        let lo = self.data.get(r.words).unwrap();
+        (hi'bitvec ++ lo'bitvec).as(u64)
+    }
+
+    fn float64(*self, bits: u64) -> !ComptimeErr ComptimeVal {
+        if ComptimeVal.from_f64_bits(bits) is v? do {
+            return v;
+        }
+        self.boxed(ArenaObjKind.BOXED_F64, TermId.TY_F64, bits)
+    }
+
+    fn signed(*self, n: i64, ty: TermId) -> !ComptimeErr ComptimeVal {
+        let id = ty.raw_u32();
+        if id >= 14u32 and id <= 16u32 {
+            let max = when {
+                id == 14u32 => 127i64,
+                id == 15u32 => 32767i64,
+                else => 2147483647i64,
+            }
+            return error ComptimeErr.IntegerOverflow while n < -max - 1i64 or n > max;
+            return ComptimeVal.from_narrow((id - 11u32).as(u8), n'bitvec[0..32].as(u32)).unwrap();
+        }
+        if id >= 19u32 and id <= 23u32 or id == 25u32 {
+            return error ComptimeErr.IntegerOverflow while n < 0i64;
+            return self.unsigned(n.as(u64), ty);
+        }
+        let size = id == 24u32;
+        if ComptimeVal.from_i64(n, .size = size) is v? do {
+            return v;
+        }
+        self.boxed(if size { ArenaObjKind.BOXED_ISIZE } else { ArenaObjKind.BOXED_I64 }, ty, n'bitvec.as(u64))
+    }
+
+    fn unsigned(*self, n: u64, ty: TermId) -> !ComptimeErr ComptimeVal {
+        let id = ty.raw_u32();
+        if id >= 19u32 and id <= 21u32 {
+            let max = when {
+                id == 19u32 => 255u64,
+                id == 20u32 => 65535u64,
+                else => 4294967295u64,
+            }
+            return error ComptimeErr.IntegerOverflow while n > max;
+            return ComptimeVal.from_narrow((id - 19u32).as(u8), n.as(u32)).unwrap();
+        }
+        if id >= 14u32 and id <= 17u32 or id == 24u32 {
+            return error ComptimeErr.IntegerOverflow while n > i64.MAX.as(u64);
+            return self.signed(n.as(i64), ty);
+        }
+        let size = id == 25u32;
+        if ComptimeVal.from_u64(n, .size = size) is v? do {
+            return v;
+        }
+        self.boxed(if size { ArenaObjKind.BOXED_USIZE } else { ArenaObjKind.BOXED_U64 }, ty, n)
+    }
+
+    fn int_value(*self, v: ComptimeVal) -> ?i128 {
+        if v.as_i64() is n? do {
+            return n.as(i128);
+        }
+        if v.as_u64() is n? do {
+            return n.as(i128);
+        }
+        if v.narrow_kind() is k? do {
+            return v.raw32().as(i128) while k < 3u8;
+            return v.raw32()'bitvec.as(i32).as(i128) while k < 6u8;
+        }
+        let k? = v.arena_kind() else { return null; }
+        let n = self.bits64(v)! {
+            _ => return null,
+        }
+        return n'bitvec.as(i64).as(i128) while k == 1u8 or k == 3u8;
+        return n.as(i128) while k == 2u8 or k == 4u8;
+        null
+    }
+}

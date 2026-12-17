@@ -1,0 +1,222 @@
+use arena.{ArenaObjKind, ComptimeArena}
+use engine.ComptimeErr;
+use luna_pool.{RawTermTag, SemanticPool, TermId}
+use std.mem.Allocator;
+use std.prelude.*;
+use val.ComptimeVal;
+
+impl:boundary ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn checked(*self, pool: *SemanticPool<>, term: TermId) -> !ComptimeErr TermId {
+        return error ComptimeErr.InvalidValue while not pool.contains(term);
+        return error ComptimeErr.EscapingReference while pool.tag_of(term) == RawTermTag.VAL_STORE_HANDLE;
+        term
+    }
+
+    fn materialize(*self, pool: *SemanticPool<>, term: TermId) -> !ComptimeErr ComptimeVal {
+        let _ = self.checked(pool, term)!;
+        let tag = pool.tag_of(term);
+        let n = pool.extra_slice(term).len_usize();
+        let kind = tag.raw match {
+            59u8 => ArenaObjKind.ANON_RECORD,
+            60u8 if pool.extra_word(term, 1usize) == u32.MAX => ArenaObjKind.STRUCT,
+            60u8 => ArenaObjKind.ENUM,
+            63u8 => ArenaObjKind.OPTIONAL,
+            64u8 or 65u8 => ArenaObjKind.ERROR_RESULT,
+            _ => return error ComptimeErr.InvalidValue,
+        }
+        let named = tag == RawTermTag.VAL_RECORD;
+        let count = when {
+            named => (n - 1usize) / 2usize,
+            tag == RawTermTag.VAL_NOMINAL => n - 3usize,
+            else => 1usize,
+        }
+        let ty = if named { TermId.TY_ANY } else { TermId.from_raw(pool.extra_word(term, 0usize).unwrap()).unwrap() }
+        let aux = when {
+            tag == RawTermTag.VAL_NOMINAL or tag == RawTermTag.VAL_ERR_LABEL => pool.extra_word(term, 1usize).unwrap(),
+            else => u32.MAX,
+        }
+        let v = self.allocate(kind, ty, aux, count, if named { count } else { 0usize })!;
+        let row = self.row(v)!;
+        for i in 0usize..count {
+            let pos = if named { 2usize + i * 2usize } else { n - count + i }
+            if named {
+                self.data[row.words + i].* = pool.extra_word(term, pos - 1usize).unwrap();
+            }
+            let t = TermId.from_raw(pool.extra_word(term, pos).unwrap()).unwrap();
+            self.fields[row.fields + i].* = ComptimeVal.from_term_id(t);
+        }
+        v
+    }
+
+    fn thaw(*self, pool: *SemanticPool<>, term: TermId, ty: TermId) -> !ComptimeErr ComptimeVal {
+        let _ = self.checked(pool, term)!;
+        let d = pool.data_of(term);
+        pool.tag_of(term).raw match {
+            45u8 => ComptimeVal.UNIT,
+            46u8 => ComptimeVal.from_bool(d == 1u32),
+            47u8 =>
+                ComptimeVal.from_char(d) match {
+                    v? => v,
+                    null => error ComptimeErr.InvalidValue,
+                },
+            48u8 => ComptimeVal.from_narrow(7u8, d).unwrap(),
+            49u8 => ComptimeVal.from_narrow(8u8, d).unwrap(),
+            50u8 => ComptimeVal.from_narrow(6u8, d).unwrap(),
+            51u8 => {
+                let lo = pool.extra_word(term, 0usize).unwrap();
+                let hi = pool.extra_word(term, 1usize).unwrap();
+                self.float64((hi'bitvec ++ lo'bitvec).as(u64))
+            },
+            52u8 => self.signed(d'bitvec.as(i32).as(i64), ty),
+            53u8 => {
+                let sign_len = pool.extra_word(term, 0usize).unwrap();
+                let n = sign_len'bitvec[0..31].as(usize);
+                let neg = sign_len >= 0x80000000u32;
+                if n <= 2usize {
+                    let lo = pool.extra_word(term, 1usize).unwrap_or(0u32);
+                    let hi = pool.extra_word(term, 2usize).unwrap_or(0u32);
+                    let mag = (hi'bitvec ++ lo'bitvec).as(u64);
+                    if not neg {
+                        return self.signed(mag.as(i64), ty) while mag <= i64.MAX.as(u64);
+                        return self.unsigned(mag, ty);
+                    }
+                    return self.signed(i64.MIN, ty) while mag == 0x8000000000000000u64;
+                    return self.signed(-mag.as(i64), ty) while mag <= i64.MAX.as(u64);
+                }
+                let v = self.allocate(ArenaObjKind.BIG_INT, ty, sign_len, 0usize, n)!;
+                let row = self.row(v)!;
+                for i in 0usize..n {
+                    self.data[row.words + i].* = pool.extra_word(term, i + 1usize).unwrap();
+                }
+                v
+            },
+            62u8 => ComptimeVal.NULL_VAL,
+            _ => ComptimeVal.from_term_id(term),
+        }
+    }
+
+    pub fn thaw_from_term(*self, pool: *SemanticPool<>, term: TermId, ty: TermId) -> !ComptimeErr ComptimeVal
+    where
+        outcomes
+            modify(self, pool, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.storage(), .heap, .external)
+                and system(),
+    {
+        self.thaw(pool, term, ty)
+    }
+
+    fn freeze_int(*self, pool: *SemanticPool<>, n: i128) -> TermId {
+        if n >= i32.MIN.as(i128) and n <= i32.MAX.as(i128) {
+            return pool.alloc_term(RawTermTag.VAL_INT, n'bitvec[0..32].as(u32));
+        }
+        let mag = n.unsigned_abs();
+        var words = Vec<u32>.new();
+        words.push(0u32);
+        var bits = mag;
+        while bits != 0u128 {
+            words.push(bits'bitvec[0..32].as(u32));
+            bits = bits.wrapping_shr(32u32);
+        }
+        words[0usize].* = (words.len() - 1usize).as(u32) + if n < 0i128 { 0x80000000u32 } else { 0u32 }
+        pool.intern(RawTermTag.VAL_INT_BIG, 0u32, words.as_slice())
+    }
+
+    fn freeze_double(*self, pool: *SemanticPool<>, bits: u64) -> TermId {
+        let words = [bits'bitvec[0..32].as(u32), bits'bitvec[32..64].as(u32)];
+        pool.intern(RawTermTag.VAL_F64, 0u32, words.as_slice())
+    }
+
+    pub fn freeze_to_term(*self, pool: *SemanticPool<>, value: ComptimeVal, ty: TermId) -> !ComptimeErr TermId
+    where
+        outcomes modify(self, pool) and read(.heap, .external) and write(.heap, .external) and kill(pool, .heap, .external) and system(),
+    {
+        self.freeze(pool, value, ty, 0usize)
+    }
+
+    fn freeze(*self, pool: *SemanticPool<>, value: ComptimeVal, ty: TermId, depth: usize) -> !ComptimeErr TermId {
+        return error ComptimeErr.EscapingReference while depth > 512usize;
+        if value.as_term_id() is term? do {
+            return self.checked(pool, term);
+        }
+        if value.as_bool() is b? do {
+            return if b { TermId.VAL_TRUE } else { TermId.VAL_FALSE }
+        }
+        return TermId.VAL_UNIT while value == ComptimeVal.UNIT;
+        return pool.alloc_term(RawTermTag.VAL_OPT_NONE, ty.raw_u32()) while value == ComptimeVal.NULL_VAL;
+        if value.as_char() is ch? do {
+            return pool.alloc_term(RawTermTag.VAL_CHAR, ch);
+        }
+        if value.as_f64_bits() is bits? do {
+            return self.freeze_double(pool, bits);
+        }
+        if self.int_value(value) is n? do {
+            return self.freeze_int(pool, n);
+        }
+        if value.narrow_kind() is k? do {
+            let tag = k match {
+                6u8 => RawTermTag.VAL_F32,
+                7u8 => RawTermTag.VAL_F16,
+                8u8 => RawTermTag.VAL_BF16,
+                _ => return error ComptimeErr.InvalidValue,
+            }
+            return pool.alloc_term(tag, value.raw32());
+        }
+        return error ComptimeErr.EscapingReference while not value.is_arena_handle();
+        let obj = self.row(value)!;
+        let mut_ty = obj.ty;
+        var words = Vec<u32>.new();
+        let tag = obj.kind.raw match {
+            7u8 => return self.freeze_double(pool, self.bits64(value)!),
+            5u8 or 6u8 or 8u8 or 9u8 or 19u8 => {
+                words.push(obj.aux);
+                for i in 0usize..obj.width {
+                    words.push(self.data.get(obj.words + i).unwrap());
+                }
+                when {
+                    obj.kind == ArenaObjKind.BIT_VEC => RawTermTag.VAL_BITVEC,
+                    obj.kind == ArenaObjKind.DECIMAL_FLOAT => RawTermTag.VAL_DECIMAL,
+                    else => RawTermTag.VAL_INT_BIG,
+                }
+            },
+            10u8 => return pool.alloc_term(RawTermTag.VAL_STR, obj.aux),
+            25u8 => return pool.alloc_term(RawTermTag.VAL_SYMBOL, obj.aux),
+            26u8 => return pool.alloc_term(RawTermTag.VAL_FN_NULLARY, obj.aux),
+            11u8..=13u8 or 15u8 or 16u8 => {
+                words.push(mut_ty.raw_u32());
+                words.push(obj.aux);
+                words.push(obj.count.as(u32));
+                RawTermTag.VAL_NOMINAL
+            },
+            14u8 => {
+                return error ComptimeErr.InvalidValue while obj.width != obj.count;
+                words.push(obj.count.as(u32));
+                RawTermTag.VAL_RECORD
+            },
+            17u8 => {
+                words.push(mut_ty.raw_u32());
+                RawTermTag.VAL_OPT_SOME
+            },
+            18u8 => {
+                words.push(mut_ty.raw_u32());
+                if obj.aux == u32.MAX {
+                    RawTermTag.VAL_ERR_SUCCESS
+                } else {
+                    words.push(obj.aux);
+                    RawTermTag.VAL_ERR_LABEL
+                }
+            },
+            _ => return error ComptimeErr.EscapingReference,
+        }
+        for i in 0usize..obj.count {
+            if tag == RawTermTag.VAL_RECORD {
+                words.push(self.data.get(obj.words + i).unwrap());
+            }
+            let child = self.fields.get(obj.fields + i).unwrap();
+            let frozen = self.freeze(pool, child, mut_ty, depth + 1usize)!;
+            words.push(frozen.raw_u32());
+        }
+        pool.intern(tag, 0u32, words.as_slice())
+    }
+}

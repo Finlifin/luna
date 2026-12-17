@@ -1,22 +1,22 @@
 {-
     `luna_comptime` — ComptimeVm v2 显式导出入口。
 -}
+pub use arena.{ArenaObjKind, ComptimeArena}
 pub use engine.{
     BcInst,
-    ComptimeArena,
     ComptimeBc,
     ComptimeErr,
     ComptimeSideEffect,
-    ComptimeSlots,
     HostObserveReply,
     HostObserveReq,
-    SlotCell,
     VmBudget,
     compile_body_to_bc,
     comptime_host_observe,
     comptime_side_effect,
     eval_body_comptime,
 }
+pub use slots.{ComptimeSlots, SlotCell}
 pub use val.ComptimeVal;
 
+use memory_tests;
 use tests;

@@ -1,0 +1,182 @@
+{-
+    Objects contain no allocation of their own. The object, field and
+    word slabs are retained across executions. Bumping three cursors
+    back to zero resets the arena without walking live objects.
+-}
+use engine.{ComptimeErr, VmBudget}
+use luna_pool.TermId;
+use std.mem.{Allocator, DefaultAllocator}
+use std.prelude.*;
+use val.ComptimeVal;
+
+pub struct ArenaObjKind {
+    pub raw: u8,
+}
+
+derive Clone, Copy, Eq, Debug for ArenaObjKind;
+
+impl ArenaObjKind {
+    pub const BOXED_I64: Self = Self { raw: 1u8 }
+    pub const BOXED_U64: Self = Self { raw: 2u8 }
+    pub const BOXED_ISIZE: Self = Self { raw: 3u8 }
+    pub const BOXED_USIZE: Self = Self { raw: 4u8 }
+    pub const BOXED_I128: Self = Self { raw: 5u8 }
+    pub const BOXED_U128: Self = Self { raw: 6u8 }
+    pub const BOXED_F64: Self = Self { raw: 7u8 }
+    pub const BIG_INT: Self = Self { raw: 8u8 }
+    pub const DECIMAL_FLOAT: Self = Self { raw: 9u8 }
+    pub const STR: Self = Self { raw: 10u8 }
+    pub const LIST: Self = Self { raw: 11u8 }
+    pub const TUPLE: Self = Self { raw: 12u8 }
+    pub const STRUCT: Self = Self { raw: 13u8 }
+    pub const ANON_RECORD: Self = Self { raw: 14u8 }
+    pub const ENUM: Self = Self { raw: 15u8 }
+    pub const OBJECT: Self = Self { raw: 16u8 }
+    pub const OPTIONAL: Self = Self { raw: 17u8 }
+    pub const ERROR_RESULT: Self = Self { raw: 18u8 }
+    pub const BIT_VEC: Self = Self { raw: 19u8 }
+    pub const CLOSURE: Self = Self { raw: 20u8 }
+    pub const BYTES: Self = Self { raw: 21u8 }
+    pub const CODE: Self = Self { raw: 22u8 }
+    pub const PATTERN: Self = Self { raw: 23u8 }
+    pub const REFLECTION: Self = Self { raw: 24u8 }
+    pub const SYMBOL: Self = Self { raw: 25u8 }
+    pub const FUNCTION: Self = Self { raw: 26u8 }
+}
+
+struct Object {
+    kind: ArenaObjKind,
+    ty: TermId,
+    aux: u32,
+    fields: usize,
+    count: usize,
+    words: usize,
+    width: usize,
+}
+
+derive Clone, Copy for Object;
+
+pub struct ComptimeArena
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub live_bytes: usize = 0usize,
+    limit: usize,
+    rows: Vec<Object, .A = A, .allocator = allocator>,
+    fields: Vec<ComptimeVal, .A = A, .allocator = allocator>,
+    data: Vec<u32, .A = A, .allocator = allocator>,
+    objects: usize = 0usize,
+    values: usize = 0usize,
+    words: usize = 0usize,
+
+    impl use @freeze.boundary;
+    impl use @numbers.numbers;
+}
+
+impl ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new(.limit: usize = 67108864usize) -> Self {
+        Self {
+            limit: limit,
+            rows: Vec<Object, .A = A, .allocator = alloc>.new(),
+            fields: Vec<ComptimeVal, .A = A, .allocator = alloc>.new(),
+            data: Vec<u32, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn reset(*self) {
+        self.objects.* = 0usize;
+        self.values.* = 0usize;
+        self.words.* = 0usize;
+        self.live_bytes.* = 0usize;
+    }
+
+    pub spec fn storage(*self) -> MemoryView = union_view(self.rows.buffer(), self.fields.buffer(), self.data.buffer());
+
+    fn allocate(*self, kind: ArenaObjKind, ty: TermId, aux: u32, count: usize, width: usize) -> !ComptimeErr ComptimeVal {
+        let bytes = Type.size_of(Object).saturating_add(count.saturating_mul(8usize)).saturating_add(width.saturating_mul(4usize));
+        return error ComptimeErr.ArenaBudgetExhausted while self.objects.* >= u32.MAX.as(usize) or bytes > self.limit.* - self.live_bytes.*;
+        let row = Object { kind: kind, ty: ty, aux: aux, fields: self.values.*, count: count, words: self.words.*, width: width }
+        let nf = row.fields + count;
+        let nw = row.words + width;
+        if nf > self.fields.len() {
+            self.fields.try_reserve(nf - self.fields.len())! {
+                _ => return error ComptimeErr.AllocationFailed,
+            }
+        }
+        if nw > self.data.len() {
+            self.data.try_reserve(nw - self.data.len())! {
+                _ => return error ComptimeErr.AllocationFailed,
+            }
+        }
+        let idx = self.objects.*;
+        if idx < self.rows.len() {
+            self.rows[idx].* = row;
+        } else {
+            self.rows.try_push(row)! {
+                _ => return error ComptimeErr.AllocationFailed,
+            }
+        }
+        for i in row.fields..nf {
+            if i < self.fields.len() {
+                self.fields[i].* = ComptimeVal.UNINIT;
+            } else {
+                self.fields.try_push(ComptimeVal.UNINIT)! {
+                    _ => return error ComptimeErr.AllocationFailed,
+                }
+            }
+        }
+        for i in row.words..nw {
+            if i < self.data.len() {
+                self.data[i].* = 0u32;
+            } else {
+                self.data.try_push(0u32)! {
+                    _ => return error ComptimeErr.AllocationFailed,
+                }
+            }
+        }
+        self.live_bytes.* += bytes;
+        self.values.* = nf;
+        self.words.* = nw;
+        self.objects.* += 1usize;
+        ComptimeVal.from_arena_handle(kind.raw, (idx + 1usize).as(u32)).unwrap()
+    }
+
+    fn row(*self, value: ComptimeVal) -> !ComptimeErr Object {
+        let id? = value.arena_index() else { return error ComptimeErr.InvalidValue; }
+        return error ComptimeErr.InvalidValue while id == 0u32 or id.as(usize) > self.objects.*;
+        let row = self.rows.get(id.as(usize) - 1usize).unwrap();
+        return error ComptimeErr.InvalidValue while row.kind.raw != value.arena_kind().unwrap();
+        row
+    }
+
+    pub fn aggregate(*self, kind: ArenaObjKind, ty: TermId, aux: u32, fields: Slice<ComptimeVal>) -> !ComptimeErr ComptimeVal
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(fields, .heap)
+                and write(.heap)
+                and kill(self.storage(), .heap)
+                and system(),
+    {
+        let value = self.allocate(kind, ty, aux, fields.len(), 0usize)!;
+        let row = self.row(value)!;
+        for i in 0usize..fields.len() {
+            self.fields[row.fields + i].* = fields[i].*;
+        }
+        value
+    }
+
+    pub fn field(*self, value: ComptimeVal, index: usize) -> !ComptimeErr ComptimeVal {
+        let obj = self.row(value)!;
+        return error ComptimeErr.IndexOutOfBounds while index >= obj.count;
+        self.fields.get(obj.fields + index).unwrap()
+    }
+
+    fn replace(*self, value: ComptimeVal, index: usize, item: ComptimeVal) -> !ComptimeErr void {
+        let obj = self.row(value)!;
+        return error ComptimeErr.IndexOutOfBounds while index >= obj.count;
+        self.fields[obj.fields + index].* = item;
+    }
+}

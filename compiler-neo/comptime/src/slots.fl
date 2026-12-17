@@ -1,0 +1,128 @@
+use arena.ComptimeArena;
+use engine.ComptimeErr;
+use luna_pool.{SemanticPool, TermId}
+use std.mem.{Allocator, DefaultAllocator}
+use std.prelude.*;
+use val.ComptimeVal;
+
+pub struct SlotCell {
+    pub val: ComptimeVal,
+    pub ty: TermId,
+    pub frame_depth: u16,
+    pub locked: bool,
+}
+
+derive Clone, Copy, Eq, Debug for SlotCell;
+
+pub struct ComptimeSlots
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    cells: Vec<SlotCell, .A = A, .allocator = allocator>,
+}
+
+impl ComptimeSlots<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new() -> Self {
+        Self { cells: Vec<SlotCell, .A = A, .allocator = alloc>.new() }
+    }
+
+    pub fn len(*self) -> usize = self.cells.len();
+
+    pub fn push(*self, val: ComptimeVal, ty: TermId, depth: u16) -> !ComptimeErr u32
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(.heap)
+                and write(.heap)
+                and kill(self.cells.buffer(), .heap)
+                and system(),
+    {
+        let n = self.len();
+        return error ComptimeErr.CallDepthExceeded while n >= u32.MAX.as(usize);
+        self.cells.try_push(SlotCell { val: val, ty: ty, frame_depth: depth, locked: false })! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        n.as(u32)
+    }
+
+    fn resolve(*self, slot: usize) -> !ComptimeErr usize {
+        var i = slot;
+        while true {
+            let cell? = self.cells.get(i) else { return error ComptimeErr.IndexOutOfBounds; }
+            let next? = cell.val.as_slot_ref() else { return i; }
+            return error ComptimeErr.EscapingReference while next.as(usize) >= i;
+            i = next.as(usize);
+        }
+        error ComptimeErr.InvalidValue
+    }
+
+    pub fn read(*self, slot: usize) -> !ComptimeErr ComptimeVal {
+        let i = self.resolve(slot)!;
+        let value = self.cells.get(i).unwrap().val;
+        return error ComptimeErr.UninitializedLocal while value == ComptimeVal.UNINIT;
+        value
+    }
+
+    pub fn borrow(*self, slot: usize) -> !ComptimeErr ComptimeVal {
+        let i = self.resolve(slot)!;
+        return error ComptimeErr.BorrowConflict while self.cells[i].locked.*;
+        self.cells[i].locked.* = true;
+        ComptimeVal.from_slot_ref(i.as(u32))
+    }
+
+    pub fn release(*self, token: ComptimeVal) -> !ComptimeErr void {
+        let i? = token.as_slot_ref() else { return error ComptimeErr.InvalidValue; }
+        return error ComptimeErr.BorrowConflict while i.as(usize) >= self.cells.len() or not self.cells[i.as(usize)].locked.*;
+        self.cells[i.as(usize)].locked.* = false;
+    }
+
+    pub fn assign(*self, slot: usize, value: ComptimeVal) -> !ComptimeErr void {
+        let i = self.resolve(slot)!;
+        return error ComptimeErr.BorrowConflict while i == slot and self.cells[i].locked.*;
+        return error ComptimeErr.EscapingReference while value.as_slot_ref().is_some();
+        self.cells[i].val.* = value;
+    }
+
+    pub fn write_path(
+        *self,
+        arena: *ComptimeArena<.A = A, .allocator = alloc>,
+        pool: *SemanticPool<>,
+        slot: usize,
+        path: Slice<u32>,
+        value: ComptimeVal,
+        max_depth: u32,
+    ) -> !ComptimeErr void
+    where
+        outcomes
+            modify(self, arena, pool, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(path, .heap, .external)
+                and write(.heap, .external)
+                and kill(arena.storage(), .heap, .external)
+                and system(),
+    {
+        return error ComptimeErr.RefPathDepthExceeded while path.len() > max_depth.as(usize);
+        return error ComptimeErr.EscapingReference while value.as_slot_ref().is_some();
+        return self.assign(slot, value) while path.len() == 0usize;
+        let root = self.resolve(slot)!;
+        return error ComptimeErr.BorrowConflict while root == slot and self.cells[root].locked.*;
+        var current = self.read(slot)!;
+        var parent = ComptimeVal.UNINIT;
+        var last = 0usize;
+        for i in 0usize..path.len() {
+            if current.as_term_id() is id? do {
+                current = arena.materialize(pool, id)!;
+                if i == 0usize {
+                    self.assign(slot, current)!;
+                } else {
+                    arena.replace(parent, last, current)!;
+                }
+            }
+            parent = current;
+            last = path[i].*.as(usize);
+            current = arena.field(parent, last)!;
+        }
+        arena.replace(parent, last, value)
+    }
+}

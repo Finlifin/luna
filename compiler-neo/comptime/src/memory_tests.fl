@@ -1,0 +1,46 @@
+use engine.{ComptimeArena, ComptimeErr, ComptimeSlots}
+use luna_pool.{RawTermTag, SemanticPool, TermId}
+use std.prelude.*;
+use val.ComptimeVal;
+
+test slot_cow_and_budget {
+    var pool = SemanticPool<>.new();
+    var arena = ComptimeArena<>.new();
+    var slots = ComptimeSlots<>.new();
+    let words = [TermId.TY_ANY.raw_u32(), u32.MAX, 1u32, TermId.VAL_TRUE.raw_u32()];
+    let original = pool.intern(RawTermTag.VAL_NOMINAL, 0u32, words.as_slice());
+    let value = arena.thaw_from_term(pool.ref, original, TermId.TY_ANY).unwrap();
+    let _ = slots.push(value, TermId.TY_ANY, 0u16).unwrap();
+    let token = slots.borrow(0usize).unwrap();
+    std.panic.assert(slots.borrow(0usize) matches error ComptimeErr.BorrowConflict);
+    let _ = slots.push(token, TermId.TY_ANY, 1u16).unwrap();
+    let path = [0u32];
+    slots.write_path(arena.ref, pool.ref, 1usize, path.as_slice(), ComptimeVal.FALSE, 1u32).unwrap();
+    let size = arena.live_bytes;
+    slots.write_path(arena.ref, pool.ref, 1usize, path.as_slice(), ComptimeVal.UNIT, 1u32).unwrap();
+    std.panic.assert_eq(size, arena.live_bytes);
+    slots.release(token).unwrap();
+    let changed = arena.freeze_to_term(pool.ref, slots.read(0usize).unwrap(), TermId.TY_ANY).unwrap();
+    std.panic.assert_eq(pool.extra_word(changed, 3usize).unwrap(), TermId.VAL_UNIT.raw_u32());
+    std.panic.assert_eq(pool.extra_word(original, 3usize).unwrap(), TermId.VAL_TRUE.raw_u32());
+    std.panic.assert(arena.freeze_to_term(pool.ref, token, TermId.TY_ANY) matches error ComptimeErr.EscapingReference);
+    arena.reset();
+    std.panic.assert_eq(arena.live_bytes, 0usize);
+    var tiny = ComptimeArena<>.new(.limit = 0usize);
+    std.panic.assert(tiny.float64(1u64) matches error ComptimeErr.ArenaBudgetExhausted);
+}
+
+test numeric_roundtrip {
+    var pool = SemanticPool<>.new();
+    var arena = ComptimeArena<>.new();
+    let numbers = [i64.MIN, -2147483649i64, -1i64, 42i64, i64.MAX];
+    for i in 0usize..5usize {
+        let value = arena.signed(numbers[i].*, TermId.TY_I64).unwrap();
+        let frozen = arena.freeze_to_term(pool.ref, value, TermId.TY_I64).unwrap();
+        let read = arena.thaw_from_term(pool.ref, frozen, TermId.TY_I64).unwrap();
+        std.panic.assert_eq(arena.int_value(value), arena.int_value(read));
+    }
+    let f = arena.float64(1u64).unwrap();
+    let frozen = arena.freeze_to_term(pool.ref, f, TermId.TY_F64).unwrap();
+    std.panic.assert_eq(pool.extra_word(frozen, 0usize).unwrap(), 1u32);
+}

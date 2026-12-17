@@ -14,7 +14,10 @@
 -}
 use luna_base.{DeclId, DiagCode, Digest128, ExtraSlice, ItemRelSpan, SymId}
 use luna_body_ir.BodyIr;
-use luna_pool.{TermId, TypeRef}
+use luna_pool.{SemanticPool, TermId, TypeRef}
+pub use arena.ComptimeArena;
+pub use slots.ComptimeSlots;
+pub use slots.SlotCell;
 use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
 use val.ComptimeVal;
@@ -31,6 +34,16 @@ pub enum ComptimeErr {
     IndexOutOfBounds,
     CompileErrorEmitted,
     UnsupportedOp,
+    InvalidBody,
+    InvalidValue,
+    EscapingReference,
+    BorrowConflict,
+    UninitializedLocal,
+    AllocationFailed,
+    ContractViolation,
+    NonExhaustiveMatch,
+    HostFailed,
+    InvalidQuote,
 }
 
 derive Clone, Copy, Eq, Debug for ComptimeErr;
@@ -89,72 +102,6 @@ where
     pub cold_spans: Vec<ItemRelSpan, .A = A, .allocator = allocator>,
 }
 
-pub struct ComptimeArena
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
-{
-    pub live_bytes: usize,
-    val_slab: Vec<ComptimeVal, .A = A, .allocator = allocator>,
-    byte_slab: Vec<u8, .A = A, .allocator = allocator>,
-}
-
-impl ComptimeArena<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    pub fn new() -> Self {
-        Self {
-            live_bytes: 0usize,
-            val_slab: Vec<ComptimeVal, .A = A, .allocator = alloc>.new(),
-            byte_slab: Vec<u8, .A = A, .allocator = alloc>.new(),
-        }
-    }
-
-    pub fn reset(*self)
-    where
-        outcomes modify(self) and kill(self.val_slab.buffer(), self.byte_slab.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
-    {
-        self.val_slab.clear();
-        self.byte_slab.clear();
-        self.live_bytes.* = 0usize;
-    }
-}
-
-pub struct SlotCell {
-    pub val: ComptimeVal,
-    pub ty: TermId,
-    pub frame_depth: u16,
-    pub locked: bool,
-}
-
-derive Clone, Copy, Eq, Debug for SlotCell;
-
-pub struct ComptimeSlots
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
-{
-    cells: Vec<SlotCell, .A = A, .allocator = allocator>,
-}
-
-impl ComptimeSlots<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    pub fn new() -> Self {
-        Self { cells: Vec<SlotCell, .A = A, .allocator = alloc>.new() }
-    }
-
-    pub fn len(*self) -> usize = self.cells.len();
-}
-
 pub enum HostObserveReq {
     decl_sig(DeclId),
     type_layout(TermId),
@@ -167,10 +114,9 @@ derive Clone, Copy, Eq, Debug for HostObserveReq;
 
 pub enum HostObserveReply {
     ready(ComptimeVal),
+    bytecode(ComptimeBc<>),
     failed(DiagCode),
 }
-
-derive Clone, Copy, Eq, Debug for HostObserveReply;
 
 pub enum ComptimeSideEffect {
     emit_compile_err { span: ItemRelSpan, msg: SymId },
@@ -187,6 +133,7 @@ pub effect comptime_side_effect(op: ComptimeSideEffect) -> !ComptimeErr Comptime
 
 -- TODO(luna-impl): Tier-0 直接 BodyIr 解释器 + Tier-1 ComptimeBc 寄存器 VM + 纯函数 MemoizedCall
 pub fn eval_body_comptime(
+    pool: *SemanticPool<>,
     body: *BodyIr<.A = BA, .allocator = balloc>,
     args: Slice<TermId>,
     budget: *VmBudget,
@@ -197,20 +144,18 @@ where
     quote balloc: lift *BA,
 {
     let _ = body;
+    let _ = pool;
     let _ = args;
     let _ = budget;
     builtin.control.runtime_abort()
 }
 
 -- TODO(luna-impl): 将 BodyIr（含 CompactMatchPlan 与契约序言/尾声）编译为独立 ComptimeBc
-pub fn compile_body_to_bc(body: *BodyIr<.A = BA, .allocator = balloc>) -> !DecideAllocErr(allocator) ComptimeBc<.A = A, .allocator = allocator>
+pub fn compile_body_to_bc(body: *BodyIr<.A = BA, .allocator = balloc>) -> !ComptimeErr ComptimeBc<>
 where
     BA: Type,
     requires BA :- Allocator,
     quote balloc: lift *BA,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
 {
     let _ = body;
     builtin.control.runtime_abort()
