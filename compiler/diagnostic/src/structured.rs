@@ -589,7 +589,11 @@ fn split_severity_word(s: &str) -> Option<(&'static str, &str)> {
     ];
     for &(prefix, canonical) in candidates {
         if let Some(rest) = s.strip_prefix(prefix) {
-            if rest.is_empty() || rest.starts_with(':') || rest.starts_with('[') || rest.starts_with(' ') {
+            if rest.is_empty()
+                || rest.starts_with(':')
+                || rest.starts_with('[')
+                || rest.starts_with(' ')
+            {
                 return Some((canonical, rest));
             }
         }
@@ -637,9 +641,10 @@ fn split_leading_file_span(line: &str) -> (Option<StructuredSpan>, &str) {
 
 fn parse_ariadne_span_header(line: &str) -> Option<StructuredSpan> {
     // Matches `╭─[path:line:col]`, `├─[path:line:col]`, `,-[path:line:col]`, `|-[path:line:col]`
-    let start = line.find("─[").map(|i| i + "─[".len()).or_else(|| {
-        line.find("-[").map(|i| i + "-[".len())
-    })?;
+    let start = line
+        .find("─[")
+        .map(|i| i + "─[".len())
+        .or_else(|| line.find("-[").map(|i| i + "-[".len()))?;
     let rest = &line[start..];
     let end = rest.rfind(']')?;
     let inner = &rest[..end];
@@ -669,7 +674,10 @@ fn parse_ariadne_label_line(stripped: &str) -> Option<String> {
         return None;
     }
     // Filter out pure box-drawing footer lines like `───╯`
-    if rest.chars().all(|c| matches!(c, '─' | '-' | '╯' | '╰' | '│' | '|')) {
+    if rest
+        .chars()
+        .all(|c| matches!(c, '─' | '-' | '╯' | '╰' | '│' | '|'))
+    {
         return None;
     }
     Some(rest.trim().to_string())
@@ -803,7 +811,10 @@ mod tests {
             src.into(),
         );
         let a_off = src.find('a').unwrap() as u32;
-        let span = Span::new(sf.start_pos + BytePos(a_off), sf.start_pos + BytePos(a_off + 1));
+        let span = Span::new(
+            sf.start_pos + BytePos(a_off),
+            sf.start_pos + BytePos(a_off + 1),
+        );
 
         let ctx = DiagnosticContext::new_silent(&map);
         let diag = DiagnosticBuilder::warning("unused variable `a`".into())
@@ -824,7 +835,10 @@ mod tests {
         assert_eq!(sp.file, "demo.fl");
         assert_eq!(sp.line, 2);
         assert_eq!(sp.col, 9);
-        assert_eq!(parsed.notes, vec!["local bindings must be read or prefixed with `_`"]);
+        assert_eq!(
+            parsed.notes,
+            vec!["local bindings must be read or prefixed with `_`"]
+        );
         assert_eq!(parsed.helps, vec!["rename to `_a`"]);
 
         // Also test plain diagnostic string with ANSI escape codes
