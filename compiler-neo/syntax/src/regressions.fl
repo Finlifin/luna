@@ -440,6 +440,10 @@ test arena_and_escaped_dump {
     let tree = in_arena<map.ref, file, ArenaAllocator<>, arena.ref>(tokens.ref, strings.ref)! {
         _ => std.panic.panic("allocation"),
     }
+    let id = tree.top_levels()[0usize].node.*;
+    let view = views.AstNodeView<map.ref, file, .tree = tree.ref, .A = ArenaAllocator<>, .allocator = arena.ref> { id: id }
+    let .item(item) = view else { std.panic.panic("arena item"); }
+    std.panic.assert_eq(item.kind, AstTag.item_const);
     var out = String<>.new();
     dump_ast_sexpr(tree.ref, tokens.ref, strings.ref, out.ref)! {
         _ => std.panic.panic("dump"),

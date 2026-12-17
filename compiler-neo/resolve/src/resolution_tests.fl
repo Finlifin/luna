@@ -324,7 +324,7 @@ test nested_items_have_distinct_owners_without_extra_bindings {
     var methods = 0usize;
     for i in 0usize..ast.len() {
         let node = AstId.new(i.as(u32)).unwrap();
-        let view = AstNodeView<sources.ref, file, ast.ref> { id: node }
+        let view = AstNodeView<sources.ref, file, .tree = ast.ref> { id: node }
         let .item(item) = view else { continue; }
         let start = ast.first_token(node).unwrap();
         let id = resolved.tree.decl_for_item(file, start).unwrap();

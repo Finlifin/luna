@@ -3,7 +3,7 @@
 
     设计说明：
     - 底层 `AstTree` 坚持扁平 SoA 数组以保缓存局部性；上层 pass（`fmt` / `resolve` / `hir`）
-      持有 4 字节 `AstNodeView<tree>`（带 `quote tree` 归属），直接以代数数据类型风格写：
+      持有 4 字节 `AstNodeView<map, file, .tree = tree>`（带 `quote tree` 归属），直接以代数数据类型风格写：
       ```flurry
       node match {
           .ident(sym) => ...,
@@ -17,6 +17,7 @@
 use ast.{AstId, AstTag, AstTree}
 use luna_base.{SymId, Visibility}
 use source_map.{FileId, SourceMap}
+use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
 
 pub enum AstViewTag {
@@ -74,17 +75,64 @@ pub pure comptime fn AstViewPayload(tag: Symbol) -> Type {
     }
 }
 
-pub struct AstNodeView where quote map: *SourceMap, quote file: FileId, quote tree: *AstTree<map, file> {
+pub struct AstNodeView
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+    quote tree: *AstTree<map, file, .A = A, .allocator = allocator>,
+{
     pub id: AstId,
 }
 
-impl Clone for AstNodeView<map, file, tree> where quote map: *SourceMap, quote file: FileId, quote tree: *AstTree<map, file> {
+impl Clone
+    for AstNodeView<
+        map,
+        file,
+        .tree = tree,
+        .A = A,
+        .allocator = alloc>
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    A :- Allocator,
+    quote alloc: lift *A,
+    quote tree: *AstTree<map, file, .A = A, .allocator = alloc>,
+{
     fn clone(*self) -> Self = self.*;
 }
 
-impl Copy for AstNodeView<map, file, tree> where quote map: *SourceMap, quote file: FileId, quote tree: *AstTree<map, file> {}
+impl Copy
+    for AstNodeView<
+        map,
+        file,
+        .tree = tree,
+        .A = A,
+        .allocator = alloc>
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    A :- Allocator,
+    quote alloc: lift *A,
+    quote tree: *AstTree<map, file, .A = A, .allocator = alloc>,
+{}
 
-impl VariantPatternView for AstNodeView<map, file, tree> where quote map: *SourceMap, quote file: FileId, quote tree: *AstTree<map, file> {
+impl VariantPatternView
+    for AstNodeView<
+        map,
+        file,
+        .tree = tree,
+        .A = A,
+        .allocator = alloc>
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    A :- Allocator,
+    quote alloc: lift *A,
+    quote tree: *AstTree<map, file, .A = A, .allocator = alloc>,
+{
     assoc Tag: Type = AstViewTag;
     assoc View: pure comptime fn(Symbol) -> Type = AstViewPayload;
 
@@ -285,4 +333,16 @@ impl VariantPatternView for AstNodeView<map, file, tree> where quote map: *Sourc
 }
 
 unsafe impl StableVariantPatternView
-    for AstNodeView<map, file, tree> where quote map: *SourceMap, quote file: FileId, quote tree: *AstTree<map, file> {}
+    for AstNodeView<
+        map,
+        file,
+        .tree = tree,
+        .A = A,
+        .allocator = alloc>
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    A :- Allocator,
+    quote alloc: lift *A,
+    quote tree: *AstTree<map, file, .A = A, .allocator = alloc>,
+{}

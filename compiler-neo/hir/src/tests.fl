@@ -16,7 +16,7 @@ test hir_ids_and_variant_view {
     let target_decl = DeclId.new(99u32).unwrap();
     let e = hir.push_expr(HirExprTag.resolved_def, target_decl.raw_u32().as(u64), ItemRelSpan.SYNTHETIC);
 
-    let view = HirExprView<hir.ref> { id: e }
+    let view = HirExprView<.hir = hir.ref> { id: e }
     let ok = view match {
         .resolved_def(d) => d == target_decl,
         .take_view { kind_raw: _, operand: _ } => false,

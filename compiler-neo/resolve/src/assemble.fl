@@ -102,7 +102,7 @@ impl Builder {
         var starts = Vec<TokenId>.new();
         for i in 0usize..ast.len() {
             let node = AstId.new(i.as(u32)).unwrap();
-            let view = AstNodeView<map, file, ast> { id: node }
+            let view = AstNodeView<map, file, .tree = ast> { id: node }
             let .item(_) = view else { continue; }
             let first? = ast.first_token(node) else { return error ResolveErr.ParseFailed; }
             starts.push(first);

@@ -94,7 +94,7 @@ fn view_count(hir: *FileHir<>, kind: HirTakeViewKind) -> usize {
         let view? = node.view else { continue; }
         continue while view.kind != kind;
         let .expr(expr) = node.element else { std.panic.panic("expected view expression"); }
-        let handle = HirExprView<hir> { id: expr }
+        let handle = HirExprView<.hir = hir> { id: expr }
         std.panic.assert_eq(hir.expr_tag(expr), HirExprTag.take_view);
         std.panic.assert_eq(handle.variant_pattern_view_tag(), views.HirExprViewTag.take_view);
         let .take_view { kind_raw, operand } = handle else { std.panic.panic("view payload"); }
@@ -283,6 +283,11 @@ test arena_and_escaping {
     let hir = in_arena<map.ref, file, ArenaAllocator<>, arena.ref>(tree.ref, strings.ref)! {
         _ => std.panic.panic("allocation"),
     }
+    let body = hir.owners_slice()[0usize].body.*.unwrap();
+    let .expr(id) = hir.element(body).unwrap() else { std.panic.panic("arena body"); }
+    let view = HirExprView<.hir = hir.ref, .A = ArenaAllocator<>, .allocator = arena.ref> { id: id }
+    let .literal(payload) = view else { std.panic.panic("arena literal"); }
+    std.panic.assert_eq(payload.kind, HirExprTag.lit);
     var out = String<>.new();
     dump_hir_sexpr(hir.ref, strings.ref, out.ref)! {
         _ => std.panic.panic("dump"),
@@ -306,7 +311,7 @@ test lexical_scopes_and_views {
     for i in 0usize..hir.node_count() {
         let node = hir.node(HirNodeId.new(i).unwrap()).unwrap();
         let .expr(expr) = node.element else { continue; }
-        let handle = HirExprView<hir.ref> { id: expr }
+        let handle = HirExprView<.hir = hir.ref> { id: expr }
         if handle is .binary { kind, children } do {
             std.panic.assert_eq(kind, HirExprTag.binary);
             std.panic.assert_eq(hir.edge(children, 0usize), hir.edge(node.children, 0usize));

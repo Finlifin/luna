@@ -26,7 +26,7 @@ test ast_id_niche_and_variant_pattern_view {
     let packed_bin = (rhs.raw_u32()'bitvec ++ lhs.raw_u32()'bitvec).as(u64);
     let bin = tree.push_node(AstTag.expr_binary, packed_bin, ItemRelSpan.SYNTHETIC, t0, t0);
 
-    let view = AstNodeView<map.ref, file, tree.ref> { id: bin }
+    let view = AstNodeView<map.ref, file, .tree = tree.ref> { id: bin }
     let matched = view match {
         .binary { lhs: l, rhs: r } => l == lhs and r == rhs,
         .ident(_) => false,
@@ -70,7 +70,7 @@ test parse_simple_decl {
     std.panic.assert_eq(tree.tag(item), AstTag.item_fn);
     std.panic.assert_eq(tree.symbol(item), strings.lookup("f"));
     std.panic.assert_eq(tree.tag(tree.body(item).unwrap()), AstTag.expr_block);
-    let view = AstNodeView<map.ref, file, tree.ref> { id: item }
+    let view = AstNodeView<map.ref, file, .tree = tree.ref> { id: item }
     let .item { kind, name, visibility, body } = view else { std.panic.panic("expected item view"); }
     std.panic.assert_eq(kind, AstTag.item_fn);
     std.panic.assert_eq(name, strings.lookup("f"));

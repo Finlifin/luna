@@ -1,8 +1,9 @@
 {-
-    `luna_hir.views` — `HirExprView<hir>` 的 `StableVariantPatternView` 零拷贝模式解构视图。
+    `luna_hir.views` — `HirExprView<.hir = hir>` 的 `StableVariantPatternView` 零拷贝模式解构视图。
 -}
 use ir.{FileHir, HirExprId, HirExprTag, HirTakeViewKind}
 use luna_base.{DeclId, ExtraSlice, SymId}
+use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
 
 pub enum HirExprViewTag {
@@ -54,17 +55,35 @@ pub pure comptime fn HirExprViewPayload(tag: Symbol) -> Type {
     }
 }
 
-pub struct HirExprView where quote hir: *FileHir {
+pub struct HirExprView
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+    quote hir: *FileHir<.A = A, .allocator = allocator>,
+{
     pub id: HirExprId,
 }
 
-impl Clone for HirExprView<hir> where quote hir: *FileHir {
+impl Clone
+    for HirExprView<
+        .hir = hir,
+        .A = A,
+        .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote hir: *FileHir<.A = A, .allocator = alloc> {
     fn clone(*self) -> Self = self.*;
 }
 
-impl Copy for HirExprView<hir> where quote hir: *FileHir {}
+impl Copy
+    for HirExprView<
+        .hir = hir,
+        .A = A,
+        .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote hir: *FileHir<.A = A, .allocator = alloc> {}
 
-impl VariantPatternView for HirExprView<hir> where quote hir: *FileHir {
+impl VariantPatternView
+    for HirExprView<
+        .hir = hir,
+        .A = A,
+        .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote hir: *FileHir<.A = A, .allocator = alloc> {
     assoc Tag: Type = HirExprViewTag;
     assoc View: pure comptime fn(Symbol) -> Type = HirExprViewPayload;
 
@@ -109,4 +128,8 @@ impl VariantPatternView for HirExprView<hir> where quote hir: *FileHir {
     }
 }
 
-unsafe impl StableVariantPatternView for HirExprView<hir> where quote hir: *FileHir {}
+unsafe impl StableVariantPatternView
+    for HirExprView<
+        .hir = hir,
+        .A = A,
+        .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote hir: *FileHir<.A = A, .allocator = alloc> {}

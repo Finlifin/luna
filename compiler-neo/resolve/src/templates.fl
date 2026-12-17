@@ -71,7 +71,7 @@ fn pieces(source: str, check_items: bool) -> !MacroErr Vec<Piece> {
         let parsed = parse(stream.ref, strings.ref, errors.ref);
         return error MacroErr.InvalidItemExpansion while errors or (not result.is_empty() and parsed.top_levels().is_empty());
         for i in 0usize..parsed.top_levels().len() {
-            let view = AstNodeView<sources.ref, file, parsed.ref> { id: parsed.top_levels()[i].node.* }
+            let view = AstNodeView<sources.ref, file, .tree = parsed.ref> { id: parsed.top_levels()[i].node.* }
             let .item(_) = view else { return error MacroErr.InvalidItemExpansion; }
         }
     }
