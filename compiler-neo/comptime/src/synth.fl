@@ -6,16 +6,17 @@ use engine.{ComptimeErr, ComptimeSideEffect}
 use luna_base.Digest128;
 use std.prelude.*;
 
-use luna_fcu.{SynthDeclKey, SynthDeclKind}
+use luna_fcu.{SynthDeclKey, SynthDeclKind, SynthDefinition}
 
 pub struct StagedSynthDefs {
-    entries: Vec<SynthDeclKey>,
+    entries: Vec<SynthDefinition>,
 }
 
 impl StagedSynthDefs {
-    pub fn new() -> Self = Self { entries: Vec<SynthDeclKey>.new() }
+    pub fn new() -> Self = Self { entries: Vec<SynthDefinition>.new() }
     pub fn len(*self) -> usize = self.entries.len();
-    pub fn get(*self, index: usize) -> ?SynthDeclKey = self.entries.get(index);
+    pub fn get(*self, index: usize) -> ?SynthDeclKey = self.entries.get(index)?.key;
+    pub fn definition(*self, index: usize) -> ?SynthDefinition = self.entries.get(index);
     pub fn checkpoint(*self) -> usize = self.entries.len();
     pub spec fn state_view(*self) -> MemoryView = self.entries.buffer();
 
@@ -37,16 +38,21 @@ impl StagedSynthDefs {
                 canonical_hash,
             } => SynthDeclKey { owner_unit_id: owner_unit_id, site_seq: site_seq, kind: .structure, canonical_hash: canonical_hash },
             .stage_synth_def(entry) => entry,
+            .stage_definition(def) => def.key,
             _ => return error ComptimeErr.InvalidValue,
+        }
+        let record = op match {
+            .stage_definition(def) => def,
+            _ => SynthDefinition { key: key },
         }
         let index = self.len();
         for i in 0usize..index {
             let saved = self.entries.get(i).unwrap();
-            return i.as(u32) while saved == key;
-            return error ComptimeErr.InvalidValue while saved.owner_unit_id == key.owner_unit_id and saved.site_seq == key.site_seq;
+            return i.as(u32) while saved == record;
+            return error ComptimeErr.InvalidValue while saved.key.owner_unit_id == key.owner_unit_id and saved.key.site_seq == key.site_seq;
         }
         return error ComptimeErr.SynthDefLimitExceeded while index >= limit.as(usize);
-        self.entries.push(key);
+        self.entries.push(record);
         index.as(u32)
     }
 }

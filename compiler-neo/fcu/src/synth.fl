@@ -7,8 +7,11 @@ use decl_columns.DeclColumns;
 use decl_table.DenseDeclTable;
 use flimg.FlimgErr;
 use flimg_reader.MappedFlimg;
+use flimg_terms.decode_term;
 use luna_base.{DeclId, Digest128}
 use luna_body_ir.BodyIr;
+use luna_pool.{SemanticPool, TermId}
+use std.mem.Allocator;
 use std.prelude.*;
 
 pub enum SynthDeclKind {
@@ -30,6 +33,23 @@ pub struct SynthDeclKey {
 
 derive Clone, Copy, Eq, Debug for SynthDeclKey;
 
+-- Identity is independent of the process-local handle. Only frozen terms
+-- may cross the VM boundary. A key-only entry has no retained descriptor.
+pub struct SynthDefinition {
+    pub key: SynthDeclKey,
+    pub packet: ?TermId = null,
+}
+
+derive Clone, Copy, Eq, Debug for SynthDefinition;
+
+fn identities(keys: Slice<SynthDeclKey>) -> Vec<SynthDefinition> {
+    var defs = Vec<SynthDefinition>.new();
+    for i in 0usize..keys.len() {
+        defs.push(SynthDefinition { key: keys[i].* });
+    }
+    defs
+}
+
 impl SynthDeclKey {
     fn same_site(self, other: Self) -> bool = self.owner_unit_id == other.owner_unit_id and self.site_seq == other.site_seq;
 
@@ -44,13 +64,14 @@ impl SynthDeclKey {
     }
 }
 
-fn publish(cols: *DeclColumns, owner: ?DeclId, keys: Slice<SynthDeclKey>) -> bool
+fn publish(cols: *DeclColumns, owner: ?DeclId, keys: Slice<SynthDefinition>) -> bool
 where
     outcomes modify(cols) and read(keys, .heap) and write(.heap) and kill(cols.synth.buffer(), .heap) and system(),
 {
     let mark = cols.synth.len();
     for i in 0usize..keys.len() {
-        let key = keys[i].*;
+        let entry = keys[i].*;
+        let key = entry.key;
         let id = DeclId.new(key.owner_unit_id);
         if id.is_none() or (owner.is_some() and id != owner) or cols.local_index(id.unwrap()).is_none() {
             cols.synth.truncate(mark);
@@ -59,8 +80,8 @@ where
         var replay = false;
         for j in 0usize..cols.synth.len() {
             let prior = cols.synth[j].*;
-            continue while not key.same_site(prior);
-            if key != prior {
+            continue while not key.same_site(prior.key);
+            if entry != prior {
                 cols.synth.truncate(mark);
                 return false;
             }
@@ -68,7 +89,7 @@ where
             break;
         }
         if not replay {
-            cols.synth.push(key);
+            cols.synth.push(entry);
         }
     }
     if mark != cols.synth.len() {
@@ -78,9 +99,9 @@ where
             .sort_unstable_by(
                 |a, b|
                     do {
-                        let first = a.owner_unit_id.*.cmp(b.owner_unit_id);
+                        let first = a.key.owner_unit_id.*.cmp(b.key.owner_unit_id);
                         first match {
-                            .equal => a.site_seq.*.cmp(b.site_seq),
+                            .equal => a.key.site_seq.*.cmp(b.key.site_seq),
                             .less => .less,
                             .greater => .greater,
                         }
@@ -90,7 +111,7 @@ where
     true
 }
 
-fn freeze(cols: *DeclColumns, id: DeclId, body: BodyIr<>, keys: Slice<SynthDeclKey>, transparent: bool) -> bool
+fn freeze(cols: *DeclColumns, id: DeclId, body: BodyIr<>, keys: Slice<SynthDefinition>, transparent: bool) -> bool
 where
     outcomes
         modify(cols, body'cell)
@@ -113,10 +134,23 @@ impl:synth_products DenseDeclTable {
 
     pub fn synth_key(*self, index: usize) -> ?SynthDeclKey {
         let guard = self.storage.read();
+        guard.as_ptr().synth.get(index)?.key
+    }
+
+    pub fn synth_definition(*self, index: usize) -> ?SynthDefinition {
+        let guard = self.storage.read();
         guard.as_ptr().synth.get(index)
     }
 
     pub fn publish_synth(*self, keys: Slice<SynthDeclKey>) -> bool
+    where
+        outcomes modify(self) and read(keys, .heap, .external) and write(.heap, .external) and kill(self.storage, .heap, .external) and system(),
+    {
+        let records = identities(keys);
+        self.publish_definitions(records.as_slice())
+    }
+
+    pub fn publish_definitions(*self, keys: Slice<SynthDefinition>) -> bool
     where
         outcomes modify(self) and read(keys, .heap, .external) and write(.heap, .external) and kill(self.storage, .heap, .external) and system(),
     {
@@ -134,24 +168,64 @@ impl:synth_products DenseDeclTable {
                 and kill(self.storage, .heap, .external)
                 and system(),
     {
+        let records = identities(keys);
+        self.set_frozen_definitions(id, body, records.as_slice(), .transparent = transparent)
+    }
+
+    pub fn set_frozen_definitions(*self, id: DeclId, body: BodyIr<>, keys: Slice<SynthDefinition>, .transparent: bool = false) -> bool
+    where
+        outcomes
+            modify(self, body'cell)
+                and read(keys, .heap, .external)
+                and write(.heap, .external)
+                and connect(body'cell, self)
+                and kill(self.storage, .heap, .external)
+                and system(),
+    {
         let guard = self.storage.write();
         freeze(guard.as_ptr(), id, body, keys, transparent)
     }
 }
 
 impl:read_synth MappedFlimg {
+    -- Bit 31 of the package word selects the extended cold record.
+    -- Existing v4 images have a zero-extended u16 package id.
+    fn synth_width(*self) -> !FlimgErr usize {
+        let header = self.word(.cold_meta, 0usize)!;
+        return error FlimgErr.InvalidRecord while header'bitvec[16..31].as(u32) != 0u32;
+        if header >= 0x80000000u32 { 32usize } else { 28usize }
+    }
+
+    pub fn synth_definition(
+        *self,
+        pool: *SemanticPool<.A = A, .allocator = a>,
+        index: usize,
+    ) -> !FlimgErr SynthDefinition where A :- Allocator, quote a: lift *A {
+        let key = self.synth_key(index)!;
+        let count = self.synth_count()!;
+        if (self.synth_width()!) == 32usize {
+            let end = self.section(.cold_meta).byte_len.as(usize) - (count - index - 1usize) * 32usize;
+            let raw = self.word(.cold_meta, end - 4usize)!;
+            if raw != u32.MAX {
+                return SynthDefinition { key: key, packet: decode_term(pool, self.lane.*, raw)! }
+            }
+        }
+        SynthDefinition { key: key }
+    }
+
     pub fn synth_count(*self) -> !FlimgErr usize {
+        let width = (self.synth_width()!).as(u64);
         let section = self.section(.cold_meta);
         let bytes = section.entry_count.checked_mul(32u64).ok_or(FlimgErr.InvalidRecord)!;
         let start = bytes.checked_add(4u64).ok_or(FlimgErr.InvalidRecord)!;
-        return error FlimgErr.InvalidRecord while section.byte_len < start or (section.byte_len - start) % 28u64 != 0u64;
-        ((section.byte_len - start) / 28u64).as(usize)
+        return error FlimgErr.InvalidRecord while section.byte_len < start or (section.byte_len - start) % width != 0u64;
+        ((section.byte_len - start) / width).as(usize)
     }
 
     pub fn synth_key(*self, index: usize) -> !FlimgErr SynthDeclKey {
         let count = self.synth_count()!;
         return error FlimgErr.InvalidHandle while index >= count;
-        let at = self.section(.cold_meta).byte_len.as(usize) - (count - index) * 28usize;
+        let at = self.section(.cold_meta).byte_len.as(usize) - (count - index) * self.synth_width()!;
         let offset = self.word(.cold_meta, at)!;
         return error FlimgErr.InvalidHandle while offset.as(u64) >= self.section(.decl_table).entry_count;
         let kind: SynthDeclKind = self.word(.cold_meta, at + 8usize)! match {
@@ -204,5 +278,36 @@ test synth_conflicts_do_not_publish_partial_keys_or_a_body {
     std.panic.assert_eq(image.synth_count().unwrap(), 2usize);
     std.panic.assert_eq(image.synth_key(0usize).unwrap(), earlier);
     std.panic.assert_eq(image.synth_key(1usize).unwrap(), k);
+    std.fs.remove_file(path.as_str()).unwrap();
+}
+
+test synth_packet_follows_relocated_fields_and_rejects_conflicting_replay {
+    let path = std.fmt.format("/tmp/luna-synth-field-{}.flimg", std.process.id());
+    let target = luna_base.TargetSpec.host_x86_64_linux();
+    var fc = fcu.Fcu<>.new(target);
+    let d = fc.ref.decls.add();
+    let name = fc.ref.strings.intern("size").unwrap();
+    let words = [1u32, name.raw_u32(), TermId.TY_U64.raw_u32()];
+    let packet = fc.ref.pool.intern(luna_pool.RawTermTag.VAL_RECORD, 0u32, words.as_slice());
+    let key = SynthDeclKey { owner_unit_id: d.raw_u32(), site_seq: 2u32, kind: .structure, canonical_hash: Digest128.hash_str("size: u64") }
+    let defs = [SynthDefinition { key: key, packet: packet }];
+    std.panic.assert(fc.ref.decls.publish_definitions(defs.as_slice()));
+    std.panic.assert(fc.ref.decls.publish_definitions(defs.as_slice()));
+    let wrong = [SynthDefinition { key: key, packet: null }];
+    std.panic.assert(not fc.ref.decls.publish_definitions(wrong.as_slice()));
+    std.panic.assert_eq(fc.ref.decls.synth_count(), 1usize);
+    std.panic.assert_eq(fc.ref.decls.synth_definition(0usize).unwrap().packet.unwrap(), packet);
+    let digest = fc.export_flimg(luna_base.PackageId.new(0u16).unwrap(), path.as_str()).unwrap();
+    var client = fcu.Fcu<>.new(target);
+    let _ = client.ref.strings.intern("shift symbols").unwrap();
+    client.mount_upstream_flimg(path.as_str(), digest).unwrap();
+    let image = client.image(128u8).unwrap();
+    let loaded = image.synth_definition(client.ref.pool, 0usize).unwrap();
+    let term = loaded.packet.unwrap();
+    std.panic.assert_eq(term.lane(), 128u8);
+    std.panic.assert_eq(loaded.key, key);
+    let symbol = luna_base.SymId.new(client.ref.pool.extra_word(term, 1usize).unwrap()).unwrap();
+    std.panic.assert_eq(client.ref.strings.get(symbol).unwrap(), "size");
+    std.panic.assert_eq(client.ref.pool.extra_word(term, 2usize).unwrap(), TermId.TY_U64.raw_u32());
     std.fs.remove_file(path.as_str()).unwrap();
 }

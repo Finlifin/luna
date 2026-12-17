@@ -100,6 +100,10 @@ where
             return error ComptimeErr.InvalidValue while owner_unit_id != unit.owner.*.raw_u32();
             return ComptimeVal.from_abstract_param(unit.staged.stage(op, limit)!);
         },
+        .stage_definition(record) => {
+            return error ComptimeErr.InvalidValue while record.key.owner_unit_id != unit.owner.*.raw_u32();
+            return ComptimeVal.from_abstract_param(unit.staged.stage(op, limit)!);
+        },
         .stage_synth_def(k) => {
             return error ComptimeErr.InvalidValue while k.owner_unit_id != unit.owner.*.raw_u32();
             return ComptimeVal.from_abstract_param(unit.staged.stage(op, limit)!);

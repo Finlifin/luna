@@ -208,9 +208,17 @@ fn declarations(table: *DeclColumns, input: TermPlan, pkg: luna_base.PackageId) 
     (plan, out)
 }
 
-fn cold_meta(table: *DeclColumns, pkg: u32) -> Section {
+fn cold_meta(table: *DeclColumns, pkg: u32, input: TermPlan) -> !FlimgErr Tuple<TermPlan, Section> {
+    var plan = input;
     var out = Section.new(.cold_meta, table.len());
-    out.word(pkg);
+    var extended = false;
+    for i in 0usize..table.synth.len() {
+        if table.synth[i].packet.*.is_some() {
+            extended = true;
+            break;
+        }
+    }
+    out.word(if extended { pkg + 0x80000000u32 } else { pkg });
     for i in 0usize..table.len() {
         let src = table.sources.get(i).unwrap();
         let (header, body) = src match {
@@ -221,13 +229,21 @@ fn cold_meta(table: *DeclColumns, pkg: u32) -> Section {
         out.digest(body);
     }
     for i in 0usize..table.synth.len() {
-        let key = table.synth[i].*;
+        let def = table.synth[i].*;
+        let key = def.key;
         out.word(key.owner_unit_id - table.first_local());
         out.word(key.site_seq);
         out.word(key.kind_code());
         out.digest(key.canonical_hash);
+        if extended {
+            let word = def.packet match {
+                t? => plan.term(t)!,
+                null => u32.MAX,
+            }
+            out.word(word);
+        }
     }
-    out
+    (plan, out)
 }
 
 fn col(v: ReadView, i: usize) -> u32 = uint(v, 4usize * i, 4usize).as(u32);

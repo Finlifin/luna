@@ -8,7 +8,7 @@ use input.UnitInput;
 use luna_base.{DeclId, SymId, emit_diag}
 use luna_body_ir.{BodyExprView, BodyIr, BodyWordSink, ExprId, RawPatOp}
 use luna_comptime.StagedSynthDefs;
-use luna_fcu.{Fcu, PerThread, SynthDeclKey}
+use luna_fcu.{Fcu, PerThread, SynthDefinition}
 use luna_pool.{MetaId, RawTermTag, RuntimeEnvId, SemanticPool, TermId, TypeId, data_is_term}
 use std.collections.HashSet;
 use std.prelude.*;
@@ -142,13 +142,13 @@ fn close_region(unit: *UnitElab<>) -> !ElabErr void where quote fc: *Fcu {
 
 struct Frozen {
     body: BodyIr<>,
-    keys: Vec<SynthDeclKey>,
+    keys: Vec<SynthDefinition>,
 }
 
-fn snapshot(defs: *StagedSynthDefs) -> Vec<SynthDeclKey> {
-    var keys = Vec<SynthDeclKey>.new();
+fn snapshot(defs: *StagedSynthDefs) -> Vec<SynthDefinition> {
+    var keys = Vec<SynthDefinition>.new();
     for i in 0usize..defs.len() {
-        keys.push(defs.get(i).unwrap());
+        keys.push(defs.definition(i).unwrap());
     }
     keys
 }
@@ -198,7 +198,7 @@ pub fn elaborate_fn_body(pt: *PerThread<fc>, input: UnitInput, decl: DeclId) -> 
 pub fn elaborate_and_publish_body(pt: *PerThread<fc>, input: UnitInput, decl: DeclId) -> #emit_diag !ElabErr void where quote fc: *Fcu {
     let owner? = input.owner(decl) else { return error ElabErr.InvalidDeclaration; }
     let Frozen { body, keys } = elaborate(pt, input, decl)#!;
-    if not fc.decls.set_frozen_body(decl, body, keys.as_slice(), .transparent = owner.is_transparent_body) {
+    if not fc.decls.set_frozen_definitions(decl, body, keys.as_slice(), .transparent = owner.is_transparent_body) {
         diagnostic(input, owner.node, 5211u16, "conflicting synthesized declaration or body publication")#;
         return error ElabErr.FreezeFailed;
     }

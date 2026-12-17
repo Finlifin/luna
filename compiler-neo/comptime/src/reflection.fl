@@ -226,7 +226,8 @@ impl:reflection Vm {
         h.write_bytes(bytes.as_slice());
         let key = SynthDeclKey { owner_unit_id: self.owner.*, site_seq: self.staged.len().as(u32), kind: kind, canonical_hash: h.finish_128() }
         self.replayable.* = false;
-        let handle = comptime_side_effect(.stage_synth_def(key))#!;
+        let definition = luna_fcu.SynthDefinition { key: key, packet: frozen }
+        let handle = comptime_side_effect(.stage_definition(definition))#!;
         return error ComptimeErr.InvalidValue while handle.as_abstract_param().is_none();
         self.staged.push(Staged { key: handle, payload: value });
         handle
@@ -267,8 +268,13 @@ test staged_field_metadata_is_visible_inside_a_generator {
     std.panic.assert_eq(result, TermId.TY_U64);
     std.panic.assert_eq(table.len(), 1usize);
     let first = table.get(0usize).unwrap();
+    let packet = table.definition(0usize).unwrap().packet.unwrap();
+    std.panic.assert_eq(pool.tag_of(packet), RawTermTag.VAL_RECORD);
+    std.panic.assert_eq(pool.extra_word(packet, 1usize).unwrap(), sym.raw_u32());
+    std.panic.assert_eq(pool.extra_word(packet, 2usize).unwrap(), TermId.TY_U64.raw_u32());
     std.panic.assert(first.canonical_hash != luna_base.Digest128.ZERO);
     table.rollback(0usize);
+    std.panic.assert(table.definition(0usize).is_none());
     let _ = staged_query(pool.ref, body.ref, table.ref, budget).unwrap();
     std.panic.assert_eq(first, table.get(0usize).unwrap());
     budget.max_synth_defs = 0u32;

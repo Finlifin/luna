@@ -8,7 +8,7 @@ use input.UnitInput;
 use luna_base.{CompilerDiag, DeclId, DiagCode, DiagSpan, ItemRelSpan, emit_diag}
 use luna_body_ir.BodyIr;
 use luna_comptime.{ComptimeErr, ComptimeMemo, VmBudget}
-use luna_fcu.{Fcu, PerThread, SynthDeclKey}
+use luna_fcu.{Fcu, PerThread, SynthDefinition}
 use luna_pool.{NominalKind, RawTermTag, TermId}
 use std.collections.HashSet;
 use std.prelude.*;
@@ -43,11 +43,11 @@ fn send(events: *Vec<Event>, span: DiagSpan, outcome: !ComptimeErr TermId) -> #e
     value
 }
 
-fn publish(fc: *Fcu<>, unit: *UnitElab<>, keys: *Vec<SynthDeclKey>) -> !ElabErr void {
+fn publish(fc: *Fcu<>, unit: *UnitElab<>, keys: *Vec<SynthDefinition>) -> !ElabErr void {
     for i in 0usize..unit.staged.len() {
-        keys.push(unit.staged.get(i).unwrap());
+        keys.push(unit.staged.definition(i).unwrap());
     }
-    return error ElabErr.FreezeFailed while not keys.is_empty() and not fc.decls.publish_synth(keys.as_slice());
+    return error ElabErr.FreezeFailed while not keys.is_empty() and not fc.decls.publish_definitions(keys.as_slice());
 }
 
 pub fn eval_frozen(
@@ -71,9 +71,17 @@ where
     var events = Vec<Event>.new();
     let outcome = run<fc, pt, unit.ref, body, budget>(args, memo, events.ref, null);
     let result = send<fc>(events.ref, span, outcome)#!;
-    var keys = Vec<SynthDeclKey>.new();
+    var keys = Vec<SynthDefinition>.new();
     publish(fc, unit.ref, keys.ref)!;
     result
+}
+
+fn builtin_kind(symbol: str) -> ?NominalKind {
+    symbol match {
+        "Array" => .array,
+        "Tuple" => .product,
+        _ => null,
+    }
 }
 
 -- A binding to a compiler-supplied function has a declaration and a
@@ -86,12 +94,7 @@ fn builtin_function(fc: *Fcu<>, input: UnitInput, decl: DeclId, node: luna_hir.H
     return error ElabErr.InvalidDeclaration while ingest.builtin_binding(fc, input, symbol) != decl;
     let sig = fc.decls.signature(decl).ok_or(ElabErr.InvalidDeclaration)!.term();
     return error ElabErr.InvalidType while sigs.function_core(fc, sig).is_none();
-    let kind: ?NominalKind = symbol match {
-        "Array" => .array,
-        "Tuple" => .product,
-        _ => null,
-    }
-    if kind is k? do {
+    if builtin_kind(symbol) is k? do {
         return error ElabErr.InvalidDeclaration while not fc.decls.set_fields(decl, Slice<TermId>.empty(), .kind = k);
     }
     fc.pool.alloc_term(RawTermTag.VAL_FN_NULLARY, decl.raw_u32())

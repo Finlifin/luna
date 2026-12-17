@@ -158,7 +158,8 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
         let (p2, decls) = declarations(table, p1, pkg)!;
         let (p3, impls) = encode_impls(self.impl_index, p2)!;
         let (p4, summaries) = self.summaries(table, p3)!;
-        let (plan, bodies) = self.bodies(table, p4)!;
+        let (p5, bodies) = self.bodies(table, p4)!;
+        let (plan, cold) = cold_meta(table, pkg.raw_u16().as(u32), p5)!;
         let imports = plan.imports(self.mounted_images.as_slice())!;
         let deps = self.deps.freeze();
         var archive = Archive.new();
@@ -171,7 +172,7 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
         archive.add(summaries)!;
         archive.add(encode_deps(deps.ref)!)!;
         archive.add(bodies)!;
-        archive.add(cold_meta(table, pkg.raw_u16().as(u32)))!;
+        archive.add(cold)!;
         let data = archive.finish(compiler_abi_hash(self.target.*))!;
         publish(out_path, data.ref)
     }

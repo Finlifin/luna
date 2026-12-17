@@ -11,7 +11,7 @@ use luna_pool.{NominalKind, TermId, TypeLayout}
 use std.mem.Allocator;
 use std.prelude.*;
 use std.sync.{Send, Sync}
-use synth.SynthDeclKey;
+use synth.SynthDefinition;
 use verify_summary.FnVerificationSummary;
 
 impl Send for DeclColumns {}
@@ -20,7 +20,7 @@ impl Sync for DeclColumns {}
 
 struct DeclColumns {
     base: u32,
-    synth: Vec<SynthDeclKey>,
+    synth: Vec<SynthDefinition>,
     meta: Vec<DeclMeta>,
     sources: Vec<?DeclSource>,
     signatures: Vec<?luna_pool.TypeId>,
@@ -41,7 +41,7 @@ impl DeclColumns {
     fn new() -> Self {
         Self {
             base: 0u32,
-            synth: Vec<SynthDeclKey>.new(),
+            synth: Vec<SynthDefinition>.new(),
             meta: Vec<DeclMeta>.new(),
             sources: Vec<?DeclSource>.new(),
             signatures: Vec<?luna_pool.TypeId>.new(),
