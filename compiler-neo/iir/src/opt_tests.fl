@@ -145,4 +145,31 @@ test scan_hint_preserves_checked_scalar_loop {
     std.panic.assert_eq(ir.raw_data_of(body).unwrap(), baseline);
     std.panic.assert_eq(mark_byte_scans(ir.ref, pool.ref), 0usize);
     verify_iir_unit(ir.ref, pool.ref).unwrap();
+
+    let packed = TypeId.from_term(pool.ref, pool.alloc_term(RawTermTag.PRIMITIVE_BITVEC, 256u32)).unwrap();
+    let octet = TypeId.from_term(pool.ref, pool.alloc_term(RawTermTag.PRIMITIVE_BITVEC, 8u32)).unwrap();
+    ir.locals.push(TypeRef.pure_core(packed.term()));
+    let bits = literal(ir.ref, RawIirOp.LOCAL, 2u64, packed);
+    let eight = literal(ir.ref, RawIirOp.LIT_U64, 8u64, idx);
+    let by = [pos, eight];
+    let mul = [RawOp.INT_MUL.raw.as(u32), 0u32];
+    let start = emit(ir.ref, RawIirOp.INT_BINARY, by.as_slice(), mul.as_slice(), idx);
+    let bound = [start, eight];
+    let end = emit(ir.ref, RawIirOp.INT_BINARY, bound.as_slice(), add.as_slice(), idx);
+    let mask = literal(ir.ref, RawIirOp.LIT_U64, 0u64, octet);
+    let bit_eq = [RawOp.BIT_EQ.raw.as(u32), 0u32];
+    for i in 0usize..2usize {
+        let window = [bits, if i == 0usize { pos } else { start }, end];
+        let read = emit(ir.ref, RawIirOp.BIT_WINDOW, window.as_slice(), Slice<u32>.empty(), octet);
+        let compare = [read, mask];
+        let pred = emit(ir.ref, RawIirOp.BIT_EQ, compare.as_slice(), bit_eq.as_slice(), boolean);
+        let inputs = [pred, leave];
+        let branch = emit(ir.ref, RawIirOp.IF_OP, inputs.as_slice(), Slice<u32>.empty(), void_ty);
+        let sequence = [branch, step];
+        let repeated = emit(ir.ref, RawIirOp.BLOCK, sequence.as_slice(), label.as_slice(), void_ty);
+        let nodes = [repeated];
+        ir.root = emit(ir.ref, RawIirOp.LOOP_OP, nodes.as_slice(), loop_fields.as_slice(), void_ty);
+        std.panic.assert_eq(mark_byte_scans(ir.ref, pool.ref), i);
+        verify_iir_unit(ir.ref, pool.ref).unwrap();
+    }
 }

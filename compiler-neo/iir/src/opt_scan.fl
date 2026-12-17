@@ -12,27 +12,35 @@ use std.prelude.*;
 use unit.{IirInstId, IirUnit, RawIirOp}
 use views.IirInstView;
 
+struct Induction {
+    local: LocalIdx,
+    stride: u64,
+}
+
 fn induction(
     unit: *IirUnit<.A = A, .allocator = alloc>,
     pool: *SemanticPool<>,
     step: IirInstId,
-) -> ?LocalIdx where A :- Allocator, quote alloc: lift *A {
+) -> ?Induction where A :- Allocator, quote alloc: lift *A {
     let assignment = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: step }
     let .assign_local(store) = assignment else { return null; }
     let add = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: store.value }
     let .int_binary(sum) = add else { return null; }
-    return null while sum.code != RawOp.INT_ADD.raw.as(u32) or evaluate(unit, pool, sum.right)?.value != 1u64;
+    return null while sum.code != RawOp.INT_ADD.raw.as(u32);
+    let stride = evaluate(unit, pool, sum.right)?.value;
     let previous = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: sum.left }
     let .local(old) = previous else { return null; }
     return null while old != store.target;
-    old
+    Induction { local: old, stride: stride }
 }
 
 fn recognizes(unit: *IirUnit<.A = A, .allocator = alloc>, pool: *SemanticPool<>, cycle: Loop) -> bool where A :- Allocator, quote alloc: lift *A {
     let body = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: cycle.body }
     let .block(seq) = body else { return false; }
     return false while seq.statements.len() != 2usize;
-    let idx? = induction(unit, pool, unit.input(seq.statements, 1usize).unwrap()) else { return false; }
+    let step? = induction(unit, pool, unit.input(seq.statements, 1usize).unwrap()) else { return false; }
+    let idx = step.local;
+    let stride = step.stride;
     let branch = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: unit.input(seq.statements, 0usize).unwrap() }
     let .if_op(cond) = branch else { return false; }
     return false while cond.no.is_some();
@@ -40,15 +48,42 @@ fn recognizes(unit: *IirUnit<.A = A, .allocator = alloc>, pool: *SemanticPool<>,
     let .break_op(stop) = exit else { return false; }
     return false while stop.label != cycle.label or stop.result.is_some();
     let pred = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: cond.condition }
-    let .scalar_cmp(cmp) = pred else { return false; }
+    let cmp = pred match {
+        .scalar_cmp(info) or .bit_eq(info) => info,
+        _ => return false,
+    }
     let rhs? = evaluate(unit, pool, cmp.right) else { return false; }
     return false while rhs.width != 8u32;
     let element = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: cmp.left }
-    let .ptr_elem(pointer) = element else { return false; }
-    return false while unit.ty_of(cmp.left).unwrap().term() != TermId.TY_U8;
-    let source = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: pointer.left }
+    let (base, position) = element match {
+        .ptr_elem(pointer) => {
+            return false while stride != 1u64 or unit.ty_of(cmp.left).unwrap().term() != TermId.TY_U8;
+            (pointer.left, pointer.right)
+        },
+        .bit_window(part) => {
+            -- A window advances one byte either by stepping the bit
+            -- position by eight or by scaling a byte index by eight.
+            let end = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: part.end }
+            let .int_binary(sum) = end else { return false; }
+            return false while sum.code != RawOp.INT_ADD.raw.as(u32) or sum.left != part.start;
+            let span? = evaluate(unit, pool, sum.right) else { return false; }
+            return false while span.value != 8u64;
+            let start = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: part.start }
+            start match {
+                .local(_) if stride == 8u64 => (part.source, part.start),
+                .int_binary(scale) if stride == 1u64 and scale.code == RawOp.INT_MUL.raw.as(u32) => {
+                    let factor? = evaluate(unit, pool, scale.right) else { return false; }
+                    return false while factor.value != 8u64;
+                    (part.source, scale.left)
+                },
+                _ => return false,
+            }
+        },
+        _ => return false,
+    }
+    let source = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: base }
     let .local(buffer) = source else { return false; }
-    let index = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: pointer.right }
+    let index = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: position }
     let .local(offset) = index else { return false; }
     offset == idx and buffer != idx
 }
