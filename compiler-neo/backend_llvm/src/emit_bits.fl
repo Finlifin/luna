@@ -1,0 +1,254 @@
+{-
+    BitVec indexing uses the low bit as index zero. Validate dynamic
+    bounds before narrowing a shift count to its operand width.
+-}
+use backend.LlvmBackendErr;
+use emit_fn.{Value, Writer}
+use luna_iir.{Binary, BitSlice, BitStore, BitWindow, BitWrite, Convert, IirInstId}
+use luna_pool.{RawTermTag, TermId}
+use std.prelude.*;
+use types.LlvmTypeKind;
+
+impl:bits Writer {
+    fn conversion(*self, id: IirInstId, c: Convert) -> !LlvmBackendErr Value {
+        let source = self.visit(c.source)!;
+        let out = self.kind(id)!;
+        if c.kind == 1u32 {
+            return self.reinterpret(source, out);
+        }
+        self.cast(source, out, self.module.*.signed(self.core(c.source)!), self.module.*.signed(self.core(id)!))
+    }
+
+    fn concat(*self, id: IirInstId, b: Binary) -> !LlvmBackendErr Value {
+        let a = self.visit(b.left)!;
+        let low = self.visit(b.right)!;
+        let k = self.kind(id)!;
+        let w = self.module.*.bits();
+        return error LlvmBackendErr.VerificationFailed while a.ty.width(w) + low.ty.width(w) != k.width(w);
+        let x = self.put(self.number(k, 0u64), low, 0u32, false)!;
+        self.put(x, a, low.ty.width(w), false)
+    }
+
+    fn selection(*self, start: Value, end: ?Value, n: u32, width: u32) -> !LlvmBackendErr Value {
+        return error LlvmBackendErr.VerificationFailed while n > width;
+        let boolean = LlvmTypeKind.integer(1u32);
+        let lo = self.cast(start, .integer(64u32), false, false)!;
+        self.require_true(self.instruction(boolean, std.fmt.format("icmp ule i64 %v{}, {}", lo.id, width - n)));
+        if end is upper? do {
+            let hi = self.cast(upper, .integer(64u32), false, false)!;
+            let expect = self.instruction(.integer(64u32), std.fmt.format("add i64 %v{}, {}", lo.id, n));
+            self.require_true(self.instruction(boolean, std.fmt.format("icmp eq i64 %v{}, %v{}", hi.id, expect.id)));
+        }
+        lo
+    }
+
+    fn bit_read(*self, id: IirInstId, x: IirInstId, a: IirInstId, b: ?IirInstId) -> !LlvmBackendErr Value {
+        let input = self.raw(self.visit(x)!)!;
+        let k = self.kind(id)!;
+        let width = self.module.*.bits();
+        let lo = self.visit(a)!;
+        var hi: ?Value = null;
+        if b is child? do {
+            hi = self.visit(child)!;
+        }
+        let offset = self.selection(lo, hi, k.width(width), input.ty.width(width))!;
+        return Value.EMPTY while k == .unit_type;
+        let sh = self.cast(offset, input.ty, false, false)!;
+        let shifted = self.instruction(input.ty, std.fmt.format("lshr {} %v{}, %v{}", input.ty.name(), input.id, sh.id));
+        self.take(shifted, 0u32, k)
+    }
+
+    fn bit_slice(*self, id: IirInstId, x: BitSlice) -> !LlvmBackendErr Value {
+        let input = self.visit(x.source)!;
+        let k = self.kind(id)!;
+        return error LlvmBackendErr.VerificationFailed while x.end < x.start or x.end - x.start != k.width(self.module.*.bits());
+        self.take(input, x.start, k)
+    }
+
+    fn selection_index(*self, id: IirInstId, position: usize) -> !LlvmBackendErr Value {
+        let u = self.unit.*;
+        let index = u.extra_slice().get(position).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let packet = u.operands(id).ok_or(LlvmBackendErr.VerificationFailed)!;
+        self.visit(u.input(packet.inputs, index.as(usize)).ok_or(LlvmBackendErr.VerificationFailed)!)
+    }
+
+    fn selected_store(
+        *self,
+        id: IirInstId,
+        ptr: u32,
+        core: TermId,
+        base: u32,
+        width: u32,
+        start: usize,
+        end: usize,
+        rhs: IirInstId,
+    ) -> !LlvmBackendErr Value {
+        let u = self.unit.*;
+        let size = self.module.*.bits();
+        let k = self.module.*.kind(core)!;
+        let count = u.extra_slice().get(start).ok_or(LlvmBackendErr.VerificationFailed)!;
+        var pos = start + 1usize;
+        var n = width;
+        var offset = self.number(.integer(64u32), base.as(u64));
+        for i in 0usize..count.as(usize) {
+            let mode = u.extra_slice().get(pos).ok_or(LlvmBackendErr.VerificationFailed)!;
+            pos += 1usize;
+            var length = 1u32;
+            let index = when {
+                mode == 0u32 => {
+                    let lo = u.extra_slice().get(pos).ok_or(LlvmBackendErr.VerificationFailed)!;
+                    let hi = u.extra_slice().get(pos + 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
+                    return error LlvmBackendErr.VerificationFailed while lo > hi or hi > n;
+                    length = hi - lo;
+                    pos += 2usize;
+                    self.number(.integer(64u32), lo.as(u64))
+                },
+                mode == 1u32 => {
+                    let at = self.selection_index(id, pos)!;
+                    pos += 1usize;
+                    self.selection(at, null, 1u32, n)!
+                },
+                mode == 2u32 => {
+                    let a = self.selection_index(id, pos)!;
+                    let b = self.selection_index(id, pos + 1usize)!;
+                    length = u.extra_slice().get(pos + 2usize).ok_or(LlvmBackendErr.VerificationFailed)!;
+                    pos += 3usize;
+                    self.selection(a, b, length, n)!
+                },
+                else => return error LlvmBackendErr.VerificationFailed,
+            }
+            n = length;
+            offset = self.instruction(.integer(64u32), std.fmt.format("add i64 %v{}, %v{}", offset.id, index.id));
+        }
+        return error LlvmBackendErr.VerificationFailed while pos != end;
+        let write = self.raw(self.visit(rhs)!)!;
+        return error LlvmBackendErr.VerificationFailed while n != write.ty.width(size) or width + base > k.width(size);
+        return Value.EMPTY while n == 0u32;
+        let before = self.raw(self.load(k, ptr))!;
+        let ty = before.ty;
+        let sh = self.cast(offset, ty, false, false)!;
+        let a = self.cast(write, ty, false, false)!;
+        let word = self.instruction(ty, std.fmt.format("shl {} %v{}, %v{}", ty.name(), a.id, sh.id));
+        let mask = self.instruction(ty, std.fmt.format("lshr {} -1, {}", ty.name(), ty.width(size) - n));
+        let bits = self.instruction(ty, std.fmt.format("shl {} %v{}, %v{}", ty.name(), mask.id, sh.id));
+        let keep = self.instruction(ty, std.fmt.format("xor {} %v{}, -1", ty.name(), bits.id));
+        let cleared = self.instruction(ty, std.fmt.format("and {} %v{}, %v{}", ty.name(), before.id, keep.id));
+        self.store(ptr, self.instruction(ty, std.fmt.format("or {} %v{}, %v{}", ty.name(), cleared.id, word.id)));
+        Value.EMPTY
+    }
+
+    fn bit_store(*self, id: IirInstId, x: BitStore, fixed: bool) -> !LlvmBackendErr Value {
+        let u = self.unit.*;
+        let index = x.local.index();
+        let slot = self.slot(index)!;
+        let core = u.locals.get(index).ok_or(LlvmBackendErr.VerificationFailed)!.core;
+        let start = x.selections.start_usize();
+        let limit = x.selections.end_usize();
+        let count = u.extra_slice().get(start + 3usize).ok_or(LlvmBackendErr.VerificationFailed)!;
+        var pos = start + 4usize;
+        var t = core;
+        var base = 0u32;
+        for i in 0usize..count.as(usize) {
+            let field = u.extra_slice().get(pos).ok_or(LlvmBackendErr.VerificationFailed)!.as(usize);
+            base += self.field_offset(t, field)!;
+            t = self.member(t, field)!;
+            pos += 2usize;
+        }
+        let m = self.module.*;
+        let width = m.kind(t)!.width(m.bits());
+        if not fixed {
+            return self.selected_store(id, slot, core, base, width, pos, limit, x.source);
+        }
+        return error LlvmBackendErr.VerificationFailed while pos + 2usize != limit;
+        let lo = u.extra_slice()[pos].*;
+        let hi = u.extra_slice()[pos + 1usize].*;
+        let value = self.visit(x.source)!;
+        return error LlvmBackendErr.VerificationFailed while hi > width or lo > hi or hi - lo != value.ty.width(m.bits());
+        let old = self.load(m.kind(core)!, slot);
+        self.store(slot, self.put(old, value, base + lo, true)!);
+        Value.EMPTY
+    }
+
+    fn bit_pointer(*self, id: IirInstId, x: BitWrite) -> !LlvmBackendErr Value {
+        let m = self.module.*;
+        let ptr = self.visit(x.pointer)!;
+        let core = TermId.from_raw(m.pool.*.data_of(self.core(x.pointer)!)).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let width = m.kind(core)!.width(m.bits());
+        self.selected_store(id, ptr.id, core, 0u32, width, x.selections.start_usize(), x.selections.end_usize(), x.source)
+    }
+}
+
+use backend.LlvmBackend;
+use luna_base.{Digest256, ExtraSlice, ItemRelSpan, StringPool, SymId}
+use luna_iir.{CguPlan, CodegenDecl, CodegenInfo, IirUnit, RawIirOp}
+use luna_pool.{RuntimeEnvId, SemanticPool, TypeId, TypeRef}
+
+test packed_read_modify_write_crosses_a_machine_word {
+    var strings = StringPool<>.new();
+    var info = CodegenInfo { strings: strings.ref, declarations: Vec<CodegenDecl>.new(), fields: Vec<TermId>.new(), digest: Digest256.ZERO }
+    var pool = SemanticPool<>.new();
+    let inside = pool.alloc_term(RawTermTag.NOMINAL_NULLARY, 0u32);
+    let outside = pool.alloc_term(RawTermTag.NOMINAL_NULLARY, 1u32);
+    info.fields.push(TermId.TY_BOOL);
+    info.fields.push(TermId.TY_U64);
+    info.fields.push(inside);
+    info.fields.push(TermId.TY_BOOL);
+    for i in 0u32..2u32 {
+        info
+            .declarations
+            .push(
+                CodegenDecl { name: SymId.EMPTY, kind: .packed_bit, fields: ExtraSlice.new(i * 2u32, 2u32).unwrap(), value: null, signature: null },
+            );
+    }
+    var u = emit_data.test_unit(pool.ref);
+    let six = TypeId.from_term(pool.ref, pool.integer_type(6u16, false).unwrap()).unwrap();
+    let origin = ItemRelSpan.direct(0u32, 1u32).unwrap();
+    let env = RuntimeEnvId.EMPTY;
+    let boolean = TypeId.from_term(pool.ref, TermId.TY_BOOL).unwrap();
+    let void_ty = TypeId.from_term(pool.ref, TermId.TY_VOID).unwrap();
+    let ty = TypeId.from_term(pool.ref, outside).unwrap();
+    u.locals.push(TypeRef.pure_core(outside));
+    let yes = u.append(RawIirOp.LIT_BOOL, 1u64, boolean, env, origin);
+    let no = u.append(RawIirOp.LIT_BOOL, 0u64, boolean, env, origin);
+    let top = u.append(RawIirOp.LIT_U64, u64.MAX, TypeId.from_term(pool.ref, TermId.TY_U64).unwrap(), env, origin);
+    let items = [yes, top];
+    let packed = [0u32, 65u32, u32.MAX, u32.MAX, 1u32];
+    let words = u.encode(items.as_slice(), packed.as_slice());
+    let inner = u.append(RawIirOp.RECORD, words, TypeId.from_term(pool.ref, inside).unwrap(), env, origin);
+    let values = [inner, yes];
+    let aux = [1u32];
+    let packet = u.encode(values.as_slice(), aux.as_slice());
+    let outer = u.append(RawIirOp.RECORD, packet, ty, env, origin);
+    let local = [0u32];
+    let init = [outer];
+    let assign = u.encode(init.as_slice(), local.as_slice());
+    let bind = u.append(RawIirOp.LET_LOCAL, assign, void_ty, env, origin);
+    let index = u.append(RawIirOp.LIT_U64, 64u64, u.return_ty, env, origin);
+    let terms = [index, no];
+    let path = [0u32, outside.raw_u32(), 0u32, 0u32, 1u32, 1u32, 0u32];
+    let change = u.encode(terms.as_slice(), path.as_slice());
+    let edit = u.append(RawIirOp.BIT_UPDATE, change, void_ty, env, origin);
+    let load = u.append(RawIirOp.LOCAL, 0u64, ty, env, origin);
+    let range = [60u32, 66u32];
+    let source = [load];
+    let pick = u.encode(source.as_slice(), range.as_slice());
+    let extract = u.append(RawIirOp.BIT_SLICE, pick, six, env, origin);
+    let operand = [extract];
+    let op = [6u32];
+    let convert = u.encode(operand.as_slice(), op.as_slice());
+    let result = u.append(RawIirOp.UNARY_CONV, convert, u.return_ty, env, origin);
+    let steps = [bind, edit, result];
+    let block = u.encode(steps.as_slice(), aux.as_slice());
+    u.root = u.append(RawIirOp.BLOCK, block, u.return_ty, env, origin);
+    let backend = LlvmBackend.open().unwrap();
+    var cfg = tests.config(0u8, .native_object);
+    cfg.info = info.ref;
+    var units = Vec<IirUnit<>>.new();
+    units.push(u);
+    let plan = CguPlan.build(units, cfg);
+    for i in 0u8..2u8 {
+        cfg.opt_level = i * 2u8;
+        let obj = backend.compile_cgu(plan.groups[0usize], pool.ref, cfg.ref).unwrap();
+        std.panic.assert_eq(tests.run(obj.as_slice()), 47i32);
+    }
+}

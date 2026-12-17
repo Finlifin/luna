@@ -59,6 +59,7 @@ struct Writer {
     impl use @emit_ops.ops;
     impl use @emit_control.control;
     impl use @emit_calls.calls;
+    impl use @emit_bits.bits;
     impl use @emit_closures.closures;
 }
 
@@ -344,10 +345,14 @@ impl Writer {
             .logical_not(x) => self.instruction(.integer(1u32), std.fmt.format("xor i1 %v{}, true", self.visit(x)!.id)),
             .int_neg(x) => self.negate(x, false)!,
             .float_neg(x) => self.negate(x, true)!,
-            .unary_conv(
-                op,
-            ) =>
-                self.cast(self.visit(op.source)!, self.kind(id)!, self.module.*.signed(self.core(op.source)!), self.module.*.signed(self.core(id)!))!,
+            .unary_conv(c) => self.conversion(id, c)!,
+            .bit_index(b) => self.bit_read(id, b.left, b.right, null)!,
+            .bit_concat(b) => self.concat(id, b)!,
+            .bit_slice(x) => self.bit_slice(id, x)!,
+            .bit_window(w) => self.bit_read(id, w.source, w.start, w.end)!,
+            .bit_assign(x) => self.bit_store(id, x, true)!,
+            .bit_update(x) => self.bit_store(id, x, false)!,
+            .bit_write_ptr(x) => self.bit_pointer(id, x)!,
             .address_of(x) => self.address(x)!,
             .read_ptr(x) => self.load(self.kind(id)!, self.visit(x)!.id),
             .write_ptr(b) => {
