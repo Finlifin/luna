@@ -35,12 +35,10 @@ impl:types Binder {
                         return binding;
                     }
                 }
+                return pool.alloc_term(RawTermTag.VAL_SYMBOL, name.raw_u32()) while ty == .symbol;
                 let text = fc.strings.get(name).unwrap_or("");
                 if primitive(text) is prim? do {
                     return prim;
-                }
-                if ty == .symbol {
-                    return self.intrinsic(name);
                 }
                 if ty == .projection {
                     return self.project(id, name);
@@ -94,7 +92,8 @@ impl:types Binder {
             .take_view => {
                 let view? = node.view else { return error ElabErr.InvalidType; }
                 return error ElabErr.InvalidType while view.kind != .builtin_sym;
-                self.resolve(self.child(id, 0usize)!)
+                let symbol = input.hir.node(self.child(id, 0usize)!).unwrap();
+                self.intrinsic(symbol.name.ok_or(ElabErr.InvalidType)!)
             },
             .lit or .lit_conv => {
                 let text? = fc.strings.get(node.token.ok_or(ElabErr.InvalidType)!) else { return error ElabErr.InvalidType; }

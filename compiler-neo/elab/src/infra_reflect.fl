@@ -18,6 +18,9 @@ fn measure(fc: *Fcu<>, id: TermId, selector: u32, value: TypeLayout) -> ?u64 {
         },
         3u32 => {
             return fc.pool.data_of(id).as(u64) while fc.pool.tag_of(id) == RawTermTag.PRIMITIVE_BITVEC;
+            if fc.pool.integer_shape(id) is shape? do {
+                return shape.width.as(u64);
+            }
             return 1u64 while id == TermId.TY_BOOL;
             value.size.checked_mul(8u64)
         },
@@ -28,7 +31,7 @@ fn measure(fc: *Fcu<>, id: TermId, selector: u32, value: TypeLayout) -> ?u64 {
 fn layout(fc: *Fcu<>, id: TermId, selector: u32, key: u32) -> ?u64 {
     return null while not fc.pool.contains(id);
     let tag = fc.pool.tag_of(id);
-    if tag == RawTermTag.NOMINAL_NULLARY {
+    if tag == RawTermTag.NOMINAL_NULLARY and selector != 3u32 {
         let head = DeclId.new(fc.pool.data_of(id))?;
         let cached = fc.layout(head)! {
             _ => return null,
@@ -57,6 +60,19 @@ fn layout(fc: *Fcu<>, id: TermId, selector: u32, key: u32) -> ?u64 {
             fields.push(fc.field_type(decl, j)?);
         }
         world.register(decl, md.kind, fields.as_slice());
+    }
+    if selector == 3u32 {
+        if head(fc, id) is d? do {
+            let info = fc.metadata(d)! {
+                _ => return null,
+            }
+            if info.kind == .packed_bit {
+                let bits = world.try_bit_width(id)! {
+                    _ => return null,
+                }
+                return bits.as(u64);
+            }
+        }
     }
     let answer = world.try_layout_of(id)! {
         _ => return null,
