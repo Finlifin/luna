@@ -48,6 +48,8 @@ test template_capture_and_enclosure {
     var session = MacroExpander.new();
     let item = site(.template_define, true);
     let expr = site(.template_define, false);
+    let unknown = "define wrapper(x) { \$missing \$x }";
+    std.panic.assert(session.expand(expr, "\$wrapper(y)", .definition = unknown, .context = unknown) matches error MacroErr.InvalidMacroArgument);
     let named = "define pair(a, b) { (\$b, \$a, \$b) }";
     let pair = session.expand(expr, "\$pair(f(1, 2), 3 + 4)", .definition = named)! {
         _ => std.panic.panic("named"),

@@ -78,6 +78,28 @@ fn pieces(source: str, check_items: bool) -> !MacroErr Vec<Piece> {
     result
 }
 
+struct Reference {
+    start: u64,
+    end: u64,
+    index: usize,
+}
+
+derive Clone, Copy for Reference;
+
+-- Only top-level headers in the caller's definition prefix are visible.
+-- An ident in a token buffer or a comment cannot declare another macro.
+fn nested_repeats(context: str, scope: Slice<Piece>, name: str) -> !MacroErr bool {
+    var i = scope.len();
+    while i > 0usize {
+        i -= 1usize;
+        let token = scope[i].*;
+        continue while token.depth != 0usize or token.kind != .kw_define or i + 3usize >= scope.len();
+        continue while scope[i + 1usize].*.text(context) != name;
+        return scope[i + 2usize].kind.* == .lit_int_dec and scope[i + 3usize].kind.* == .punct_dot;
+    }
+    error MacroErr.InvalidMacroArgument
+}
+
 struct Pattern {
     count: usize,
     repeated: bool,
@@ -129,16 +151,53 @@ impl Pattern {
         Self { count: arity, repeated: repeated, names: names, body: pos, named: named }
     }
 
-    fn parameter(*self, source: str, piece: Piece) -> !MacroErr usize {
+    fn parameter(*self, source: str, piece: Piece) -> !MacroErr ?usize {
         if self.named.* {
             for i in 0usize..self.names.len() {
                 return i while self.names[i].*.text(source) == piece.text(source);
             }
-            return error MacroErr.InvalidMacroArgument;
+            return null;
         }
+        return null while piece.kind != .lit_int_dec;
         let index = piece.index(source)!;
         return error MacroErr.InvalidMacroArgument while index >= self.count.*;
         index
+    }
+
+    -- Bind captures once, before repeating the body. Keep nested call
+    -- tokens, including a repeated call's final dollar, for the next parse.
+    fn references(*self, definition: str, def: Slice<Piece>, context: str) -> !MacroErr Vec<Reference> {
+        let last = def.len() - 1usize;
+        var scope = Vec<Piece>.new();
+        var refs = Vec<Reference>.new();
+        var repeated = false;
+        var i = self.body.* + 1usize;
+        while i < last {
+            let piece = def[i].*;
+            i += 1usize;
+            continue while piece.kind != .punct_dollar;
+            let key = def[i].*;
+            if (self.parameter(definition, key)!) is index? do {
+                refs.push(Reference { start: piece.start, end: key.end, index: index });
+                i += 1usize;
+                continue;
+            }
+            if repeated {
+                repeated = false;
+                continue;
+            }
+            return error MacroErr.InvalidMacroArgument while key.kind != .ident;
+            if context.is_empty() {
+                return error MacroErr.InvalidMacroArgument while i + 1usize >= last or def[i + 1usize].kind.* != .punct_lparen;
+                continue;
+            }
+            if scope.is_empty() {
+                scope = pieces(context, false)!;
+            }
+            repeated = nested_repeats(context, scope.as_slice(), key.text(definition))!;
+        }
+        return error MacroErr.InvalidMacroArgument while repeated;
+        refs
     }
 
     fn capture(*self, input: Slice<Piece>) -> !MacroErr Vec<Piece> {
@@ -190,34 +249,18 @@ fn substitute(definition: str, input: str, item: bool, context: str) -> !MacroEr
     let args = pattern.capture(tokens.as_slice())!;
     let groups = if pattern.repeated { args.len() / pattern.count } else { 1usize }
     let last = def.len() - 1usize;
+    let refs = pattern.references(definition, def.as_slice(), context)!;
     var output = String.new();
     for group in 0usize..groups {
         if group > 0usize {
             output.push_char('\n');
         }
         var cursor = def[pattern.body].end.*;
-        var i = pattern.body + 1usize;
-        while i < last {
-            let piece = def[i].*;
-            i += 1usize;
-            continue while piece.kind != .punct_dollar;
-            return error MacroErr.InvalidMacroArgument while i == last;
-            let key = def[i].*;
-            let param = pattern.parameter(definition, key)! {
-                .InvalidMacroArgument => {
-                    -- A nested call remains in the output. Keep walking its
-                    -- arguments so outer captures are substituted first.
-                    if key.kind == TokenKind.ident and i + 1usize < last and def[i + 1usize].kind.* == TokenKind.punct_lparen {
-                        continue;
-                    }
-                    return error MacroErr.InvalidMacroArgument;
-                },
-                _ as err => return error err,
-            }
-            output.push_str(definition.slice(cursor, piece.start).unwrap());
-            output.push_str(args[group * pattern.count + param].*.text(input));
-            cursor = key.end;
-            i += 1usize;
+        for i in 0usize..refs.len() {
+            let slot = refs[i].*;
+            output.push_str(definition.slice(cursor, slot.start).unwrap());
+            output.push_str(args[group * pattern.count + slot.index].*.text(input));
+            cursor = slot.end;
         }
         output.push_str(definition.slice(cursor, def[last].start.*).unwrap());
     }

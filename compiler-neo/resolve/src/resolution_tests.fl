@@ -455,6 +455,26 @@ test nested_templates_resolve_in_the_original_definition_scope {
     std.panic.assert_eq(base.tree.expansions.len(), 4usize);
 }
 
+test nested_fixed_and_repeated_templates {
+    var map = SourceMap<>.new();
+    var pool = StringPool<>.new();
+    let pkg = PackageId.new(0u16).unwrap();
+    let text =
+        "define single 1 { pub const \$0 = 1; } define many 1 ... { pub const \$0 = 2; } "
+        "define forward 1 { \$single \$0 } define two(x, y) { \$many \$x \$y \$ } "
+        "\$forward first \$two(second, third)";
+    let file = map.add("lib.fl", text);
+    let inputs = [PackageSources.new(pkg, sym(pool.ref, "pkg"), file)];
+    var base = build(inputs.as_slice(), map.ref, pool.ref)! {
+        _ => std.panic.panic("nested positional calls"),
+    }
+    let root = base.tree.package_root(pkg).unwrap();
+    std.panic.assert(base.tree.local(root, sym(pool.ref, "first")).is_some());
+    std.panic.assert(base.tree.local(root, sym(pool.ref, "second")).is_some());
+    std.panic.assert(base.tree.local(root, sym(pool.ref, "third")).is_some());
+    std.panic.assert_eq(base.tree.expansions.len(), 4usize);
+}
+
 test real_attrs_package_links_across_files {
     let paths =
         [
