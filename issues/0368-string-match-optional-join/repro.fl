@@ -1,0 +1,23 @@
+struct Point {
+    a: u32,
+    b: u32,
+}
+
+derive Clone, Copy, Eq, Debug for Point;
+
+fn point() -> Point = Point { a: 1u32, b: 2u32 }
+fn fallback() -> ?Point = point();
+
+fn choose(name: str) -> ?Point {
+    let result = name match {
+        "none" => null,
+        "here" or "there" => point(),
+        _ => fallback(),
+    }
+    result
+}
+
+test string_match_optional {
+    std.panic.assert(choose("none").is_none());
+    std.panic.assert_eq(choose("here").unwrap(), point());
+}
