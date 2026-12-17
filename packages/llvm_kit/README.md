@@ -54,7 +54,8 @@ arity and per-parameter LLVM types. The result belongs to the caller and retains
 the callee's return type. Arithmetic and returns check types separately.
 `Module.function` defaults to the C calling convention. Pass `.convention = .fast`
 to select LLVM fastcc for the declaration and every direct call.
-Verification reports malformed IR through `LlvmErr`. `TargetMachine.host` registers x86, and `emit` verifies and clones
+Verification reports malformed IR through `LlvmErr`.
+`TargetMachine.host` registers the native target. `emit` verifies and clones
 the module before code generation. `ObjectEmitter.bytes()` borrows the native
 object buffer. `write(path)` persists it. `Context.parse_ir` accepts LLVM IR
 from a trusted producer. `TargetMachine.configure` applies the machine's
@@ -63,6 +64,30 @@ such as `default<O2>`, after verifying the module. This invalidates all
 earlier views of the module's functions, blocks, instructions and globals.
 `Module.bitcode` and `TargetMachine.assembly` return independently owned
 buffers with the same interface as object output.
+
+`TargetMachine.create` accepts `TargetOptions` for the triple, CPU, features,
+optimization level, relocation mode and code model. An empty triple selects
+the host. The x86 family, ARM, AArch64, RISC-V and WebAssembly require their
+corresponding target registration symbols in the loaded LLVM library.
+
+`Module.debug_info` opens a scoped DIBuilder session. Choose `.lines` for
+line tables or `.full` for subprograms with basic scalar type information.
+Call `annotate(symbol, line)` for known function locations, then
+`annotate_all()` to mark the remaining definitions with unknown line zero.
+End the session before verification, optimization and emission. Its destructor
+finalizes and releases the DIBuilder.
+
+`Function.attribute` attaches a verified property to a generated function.
+`Function.parameter_attribute` uses zero-based argument indices and checks
+pointer types, alignment and the context of typed `sret` and `byval` payloads.
+Only the producer can prove the semantic promises made by these attributes.
+Use `symbol` and `section` on globals and functions to choose linkage,
+visibility and target section. `Global.thread_local_model` selects TLS.
+
+`Module.intrinsic` looks up the requested overload in the active LLVM
+library. Use `Builder.call` with the returned function for math, bit counts
+and checked arithmetic. `Builder.inline_asm` and `inline_asm_void` are unsafe.
+The caller must supply valid instructions, constraints and target clobbers.
 
 ## Native example
 
@@ -99,9 +124,16 @@ non-PHI instructions at a two-way join. The builder checks operand types and
 owners. Module verification checks predecessor coverage and dominance.
 
 `Function.stack_slot` allocates in the entry block before it is terminated.
-The slot tracks its integer type and function independently of SSA values.
+The slot tracks its element type and function independently of SSA values.
 `Builder.store` checks that type and `Builder.load` supplies it to LLVM.
 The caller must initialize the slot on every path reaching a load.
+
+`load_with` and `store_with` accept an `Access` for explicit alignment,
+volatile access and atomic ordering. A zero alignment keeps the target
+default. `cmpxchg` checks success and failure orderings before it emits
+the pair of original value and success flag. `gep` advances a slot by its
+element stride. With `.element = true` it indexes an array slot. Use
+`copy_bytes` with `.overlap = true` for a move between overlapping ranges.
 
 `StackSlot.address` obtains the SSA pointer to a local. Given a checked
 structure slot, `Builder.field_address` derives a field slot with its actual

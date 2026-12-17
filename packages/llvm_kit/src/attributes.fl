@@ -1,0 +1,219 @@
+{-
+    Attributes describe verified properties of the generated program. Keep
+    parameter ordinals zero-based in this API and convert them once here.
+    LLVM counts the result as index zero and uses UINT_MAX for the function.
+-}
+use bindings.{Handle, Llvm}
+use ir.{Function, Global, LlvmErr, LlvmType}
+use std.ffi.{c, with_cstr}
+use std.prelude.*;
+
+pub enum FunctionAttribute {
+    nofree,
+    nosync,
+    nounwind,
+    willreturn,
+    readonly,
+    readnone,
+    uwtable,
+    cold,
+    noreturn,
+    noinline,
+    alwaysinline,
+}
+
+pub enum ParameterAttribute {
+    readonly,
+    writeonly,
+    readnone,
+    noalias,
+    nocapture,
+    nonnull,
+    align(u32),
+    dereferenceable(u64),
+    sret(LlvmType),
+    byval(LlvmType),
+}
+
+pub enum Linkage {
+    external_linkage,
+    link_once_odr,
+    weak,
+    weak_odr,
+    internal,
+    private_linkage,
+}
+
+pub enum Visibility {
+    normal,
+    hidden,
+    protected_symbol,
+}
+
+pub enum TlsModel {
+    none,
+    general_dynamic,
+    local_dynamic,
+    initial_exec,
+    local_exec,
+}
+
+derive Clone, Copy for FunctionAttribute;
+derive Clone, Copy for ParameterAttribute;
+derive Clone, Copy, Eq for Linkage;
+derive Clone, Copy, Eq for Visibility;
+derive Clone, Copy for TlsModel;
+
+impl Linkage {
+    fn code(self) -> i32 {
+        self match {
+            .external_linkage => 0i32,
+            .link_once_odr => 3i32,
+            .weak => 5i32,
+            .weak_odr => 6i32,
+            .internal => 8i32,
+            .private_linkage => 9i32,
+        }
+    }
+}
+
+impl Visibility {
+    fn code(self) -> i32 {
+        self match {
+            .normal => 0i32,
+            .hidden => 1i32,
+            .protected_symbol => 2i32,
+        }
+    }
+}
+
+impl TlsModel {
+    fn code(self) -> i32 {
+        self match {
+            .none => 0i32,
+            .general_dynamic => 1i32,
+            .local_dynamic => 2i32,
+            .initial_exec => 3i32,
+            .local_exec => 4i32,
+        }
+    }
+}
+
+fn symbol(api: *Llvm, raw: Handle, linkage: Linkage, visibility: Visibility) -> !LlvmErr void {
+    let local = linkage == .internal or linkage == .private_linkage;
+    return error LlvmErr.Parameter while local and visibility != .normal;
+
+    -- Local linkage requires default visibility at the instant it is set.
+    unsafe {
+        if local {
+            api.LLVMSetVisibility.get()(raw, 0i32);
+        }
+        api.LLVMSetLinkage.get()(raw, linkage.code());
+        api.LLVMSetVisibility.get()(raw, visibility.code());
+    }
+}
+
+fn section(api: *Llvm, raw: Handle, name: str) -> !LlvmErr void {
+    with_cstr(name, |p| unsafe { api.LLVMSetSection.get()(raw, p) })! {
+        _ => return error LlvmErr.InvalidName,
+    }
+}
+
+fn kind(api: *Llvm, name: str) -> !LlvmErr u32 {
+    let len = name.len();
+    let code = with_cstr(name, |p| unsafe { api.LLVMGetEnumAttributeKindForName.get()(c.ConstPtr<u8>.from_flurry_ptr(p), len) })! {
+        _ => return error LlvmErr.InvalidName,
+    }
+    return error LlvmErr.Unsupported while code == 0u32;
+    code
+}
+
+impl:global_properties Global {
+    pub fn symbol(self, linkage: Linkage, .visibility: Visibility = .normal) -> !LlvmErr void {
+        attributes.symbol(self.module.context.*.api.*, self.raw, linkage, visibility)
+    }
+
+    pub fn section(self, name: str) -> !LlvmErr void {
+        attributes.section(self.module.context.*.api.*, self.raw, name)
+    }
+
+    pub fn thread_local_model(self, model: TlsModel) {
+        unsafe { self.module.context.*.api.*.LLVMSetThreadLocalMode.get()(self.raw, model.code()) }
+    }
+}
+
+impl:function_properties Function {
+    pub fn symbol(self, linkage: Linkage, .visibility: Visibility = .normal) -> !LlvmErr void {
+        attributes.symbol(self.module.context.*.api.*, self.raw, linkage, visibility)
+    }
+
+    pub fn section(self, name: str) -> !LlvmErr void {
+        attributes.section(self.module.context.*.api.*, self.raw, name)
+    }
+
+    fn enum_attr(self, index: u32, name: str, bits: u64) -> !LlvmErr void {
+        let api = self.module.context.*.api.*;
+        let code = kind(api, name)!;
+        unsafe {
+            let value = api.LLVMCreateEnumAttribute.get()(self.module.context.*.raw.*, code, bits);
+            api.LLVMAddAttributeAtIndex.get()(self.raw, index, value);
+        }
+    }
+
+    pub fn attribute(self, attr: FunctionAttribute) -> !LlvmErr void {
+        attr match {
+            .readnone => self.enum_attr(u32.MAX, "memory", 0u64),
+            .readonly => {
+                -- IRMemLocation uses two bits per location, Ref = 1.
+                -- LLVM 23 added two target-specific locations.
+                let (major, _, _) = self.module.context.*.api.*.version();
+                let mask = major match {
+                    23u32 => 0x555u64,
+                    21u32 or 22u32 => 0x55u64,
+                    _ => return error LlvmErr.Unsupported,
+                }
+                self.enum_attr(u32.MAX, "memory", mask)
+            },
+            .uwtable => self.enum_attr(u32.MAX, "uwtable", 2u64),
+            _ => self.enum_attr(u32.MAX, attr'tag_name, 0u64),
+        }
+    }
+
+    pub fn parameter_attribute(self, index: u32, attr: ParameterAttribute) -> !LlvmErr void {
+        let param = self.parameter(index)!;
+        let ctx = self.module.context.*;
+        let api = ctx.api.*;
+        return error LlvmErr.Parameter while unsafe { api.LLVMGetTypeKind.get()(api.LLVMTypeOf.get()(param.raw)) } != 12i32;
+        let slot = index + 1u32;
+        attr match {
+            .sret(ty) or .byval(ty) => {
+                return error LlvmErr.ContextMismatch while ty.context.raw.* != ctx.raw.*;
+                if attr matches .sret(_) {
+                    return error LlvmErr.Parameter while index > 1u32 or unsafe { api.LLVMGetTypeKind.get()(self.ty) } != 0i32;
+                }
+                let code = kind(api, attr'tag_name)!;
+                unsafe {
+                    let value = api.LLVMCreateTypeAttribute.get()(ctx.raw.*, code, ty.raw);
+                    api.LLVMAddAttributeAtIndex.get()(self.raw, slot, value);
+                }
+            },
+            .nocapture => {
+                let captures = "captures";
+                let code = kind(api, captures)! {
+                    _ => 0u32,
+                }
+                self.enum_attr(slot, if code == 0u32 { "nocapture" } else { captures }, 0u64)!;
+            },
+            .align(alignment) => {
+                return error LlvmErr.Parameter while alignment == 0u32;
+                memory.check_alignment(alignment)!;
+                self.enum_attr(slot, "align", alignment.as(u64))!;
+            },
+            .dereferenceable(bytes) => {
+                return error LlvmErr.Parameter while bytes == 0u64;
+                self.enum_attr(slot, "dereferenceable", bytes)!;
+            },
+            _ => self.enum_attr(slot, attr'tag_name, 0u64)!,
+        }
+    }
+}

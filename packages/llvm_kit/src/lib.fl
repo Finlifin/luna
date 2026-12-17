@@ -4,7 +4,9 @@ pub use target.{AbiLayout, ObjectEmitter, TargetMachine}
 pub use text.Message;
 use tests;
 pub use arithmetic.{Arithmetic, Cast, FloatKind, RealPredicate}
+pub use attributes.{FunctionAttribute, Linkage, ParameterAttribute, TlsModel, Visibility}
 pub use debug_info.{DebugDetail, DebugInfo}
 pub use dynlib.{Library as SystemLibrary}
+pub use intrinsics.{AssemblyDialect, InlineAsm, Intrinsic}
 pub use machine.{CodeModel, Relocation, TargetOptions}
 pub use memory.{Access, Ordering, Rmw}

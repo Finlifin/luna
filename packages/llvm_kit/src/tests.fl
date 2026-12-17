@@ -728,3 +728,83 @@ test machine_specific_abi_and_code_emission {
         }
     }
 }
+
+test linkage_and_verified_attributes {
+    let lib = Llvm.system_library().unwrap();
+    let api = unsafe { Llvm.load(lib.ref) }.unwrap();
+    let ctx = Context.new(api.ref);
+    let m = ctx.module("contracts").unwrap();
+    let word = ctx.integer(32u32).unwrap();
+    let args = [ctx.pointer(), ctx.pointer(), word];
+    let f = m.procedure("write", args.as_slice()).unwrap();
+    f.symbol(.external_linkage, .visibility = .hidden).unwrap();
+    f.section(".text.cold").unwrap();
+    f.attribute(.nofree).unwrap();
+    f.attribute(.nounwind).unwrap();
+    f.attribute(.nosync).unwrap();
+    f.attribute(.willreturn).unwrap();
+    f.attribute(.uwtable).unwrap();
+    f.parameter_attribute(0u32, .sret(word)).unwrap();
+    f.parameter_attribute(1u32, .byval(word)).unwrap();
+    f.parameter_attribute(1u32, .align(4u32)).unwrap();
+    f.parameter_attribute(1u32, .noalias).unwrap();
+    f.parameter_attribute(1u32, .nocapture).unwrap();
+    expect(f.parameter_attribute(1u32, .align(3u32)) matches error LlvmErr.Parameter);
+    expect(f.parameter_attribute(2u32, .noalias) matches error LlvmErr.Parameter);
+    f.entry().builder().ret_void().unwrap();
+    let g = m.function("lookup", word, 0u32).unwrap();
+    g.attribute(.readonly).unwrap();
+    g.entry().builder().ret(g.constant(0u64).unwrap()).unwrap();
+    let storage = m.global_variable(g.constant(3u64).unwrap(), .symbol = "counts").unwrap();
+    expect(storage.symbol(.internal, .visibility = .hidden) matches error LlvmErr.Parameter);
+    storage.symbol(.internal).unwrap();
+    storage.section(".tdata").unwrap();
+    storage.thread_local_model(.general_dynamic);
+    m.verify().unwrap();
+    let message = m.ir();
+    let text = message.as_str().unwrap();
+    expect(text.contains("sret(i32)") and text.contains("byval(i32)") and text.contains("noalias"));
+    expect(text.contains("nofree") and text.contains("nosync") and text.contains("willreturn"));
+    expect(text.contains("captures(none)") or text.contains("nocapture"));
+    expect(text.contains("thread_local") and text.contains("memory(read)"));
+}
+
+use intrinsics.InlineAsm;
+
+test checked_intrinsic_signatures_and_inline_assembly {
+    let lib = Llvm.system_library().unwrap();
+    let api = unsafe { Llvm.load(lib.ref) }.unwrap();
+    let ctx = Context.new(api.ref);
+    let m = ctx.module("ops").unwrap();
+    let word = ctx.integer(32u32).unwrap();
+    let double = ctx.floating(.double);
+    expect(m.intrinsic(.sqrt, word) matches error LlvmErr.Width);
+    expect(m.intrinsic(.ctpop, double) matches error LlvmErr.Width);
+    let f = m.function("bits", word, 1u32).unwrap();
+    let x = f.parameter(0u32).unwrap();
+    let b = f.entry().builder();
+    let zero = f.boolean(false);
+    let left = b.call(m.intrinsic(.ctlz, word).unwrap(), [x, zero].as_slice()).unwrap();
+    let right = b.call(m.intrinsic(.cttz, word).unwrap(), [x, zero].as_slice()).unwrap();
+    let pair = b.call(m.intrinsic(.uadd_overflow, word).unwrap(), [left, right].as_slice()).unwrap();
+    let population = b.call(m.intrinsic(.ctpop, word).unwrap(), [x].as_slice()).unwrap();
+    let total = b.add(population, b.extract(pair, 0u32).unwrap()).unwrap();
+
+    -- LLVM ties the integer result to operand 0, preserving the value.
+    let identity = InlineAsm { source: "", constraints: "=r,0", side_effects: false }
+    let value = unsafe { b.inline_asm(identity, [total].as_slice(), word) }.unwrap();
+    let barrier = InlineAsm { source: "", constraints: "~{memory}" }
+    unsafe { b.inline_asm_void(barrier, Slice<Value>.empty()) }.unwrap();
+    b.ret(value).unwrap();
+    let g = m.function("root", double, 1u32).unwrap();
+    let block = g.entry().builder();
+    let call = block.call(m.intrinsic(.sqrt, double).unwrap(), [g.parameter(0u32).unwrap()].as_slice()).unwrap();
+    block.ret(call).unwrap();
+    m.verify().unwrap();
+    let ir = m.ir();
+    let text = ir.as_str().unwrap();
+    expect(text.contains("llvm.uadd.with.overflow.i32") and text.contains("llvm.sqrt.f64"));
+    expect(text.contains("asm sideeffect"));
+    let target = TargetMachine.host(api.ref).unwrap();
+    expect(target.emit(m.ref).unwrap().bytes().len() > 32usize);
+}

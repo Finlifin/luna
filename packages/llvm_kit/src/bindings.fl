@@ -529,9 +529,50 @@ typealias LLVMGetLinkageFn =
     ^attrs.abi(.c)
     unsafe fn(Handle) -> i32;
 
+typealias LLVMGetEnumAttributeKindForNameFn =
+    ^attrs.abi(.c)
+    unsafe fn(c.ConstPtr<u8>, usize) -> u32;
+typealias LLVMCreateEnumAttributeFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, u32, u64) -> Handle;
+typealias LLVMCreateTypeAttributeFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, u32, Handle) -> Handle;
+typealias LLVMAddAttributeAtIndexFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, u32, Handle) -> void;
+typealias LLVMSetVisibilityFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, i32) -> void;
+typealias LLVMSetThreadLocalModeFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, i32) -> void;
+typealias LLVMSetSectionFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, *u8) -> void;
+typealias LLVMLookupIntrinsicIDFn =
+    ^attrs.abi(.c)
+    unsafe fn(c.ConstPtr<u8>, usize) -> u32;
+typealias LLVMGetIntrinsicDeclarationFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, u32, *Handle, usize) -> Handle;
+typealias LLVMGetInlineAsmFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, c.ConstPtr<u8>, usize, c.ConstPtr<u8>, usize, i32, i32, i32, i32) -> Handle;
+
 -- Raw LLVM-C functions borrow the same dynamic library throughout.
 pub struct Llvm {
     owner: *Library,
+    LLVMGetEnumAttributeKindForName: Binding<LLVMGetEnumAttributeKindForNameFn>,
+    LLVMCreateEnumAttribute: Binding<LLVMCreateEnumAttributeFn>,
+    LLVMCreateTypeAttribute: Binding<LLVMCreateTypeAttributeFn>,
+    LLVMAddAttributeAtIndex: Binding<LLVMAddAttributeAtIndexFn>,
+    LLVMSetVisibility: Binding<LLVMSetVisibilityFn>,
+    LLVMSetThreadLocalMode: Binding<LLVMSetThreadLocalModeFn>,
+    LLVMSetSection: Binding<LLVMSetSectionFn>,
+    LLVMLookupIntrinsicID: Binding<LLVMLookupIntrinsicIDFn>,
+    LLVMGetIntrinsicDeclaration: Binding<LLVMGetIntrinsicDeclarationFn>,
+    LLVMGetInlineAsm: Binding<LLVMGetInlineAsmFn>,
     LLVMCreateDIBuilder: Binding<LLVMCreateDIBuilderFn>,
     LLVMDisposeDIBuilder: Binding<LLVMDisposeDIBuilderFn>,
     LLVMDIBuilderFinalize: Binding<LLVMDIBuilderFinalizeFn>,
@@ -735,6 +776,36 @@ impl Llvm {
     pub unsafe fn load(lib: *Library) -> &lib !LlvmErr Self {
         Llvm {
             owner: lib,
+            LLVMGetEnumAttributeKindForName: lib.require("LLVMGetEnumAttributeKindForName", LLVMGetEnumAttributeKindForNameFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMCreateEnumAttribute: lib.require("LLVMCreateEnumAttribute", LLVMCreateEnumAttributeFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMCreateTypeAttribute: lib.require("LLVMCreateTypeAttribute", LLVMCreateTypeAttributeFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMAddAttributeAtIndex: lib.require("LLVMAddAttributeAtIndex", LLVMAddAttributeAtIndexFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMSetVisibility: lib.require("LLVMSetVisibility", LLVMSetVisibilityFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMSetThreadLocalMode: lib.require("LLVMSetThreadLocalMode", LLVMSetThreadLocalModeFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMSetSection: lib.require("LLVMSetSection", LLVMSetSectionFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMLookupIntrinsicID: lib.require("LLVMLookupIntrinsicID", LLVMLookupIntrinsicIDFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetIntrinsicDeclaration: lib.require("LLVMGetIntrinsicDeclaration", LLVMGetIntrinsicDeclarationFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetInlineAsm: lib.require("LLVMGetInlineAsm", LLVMGetInlineAsmFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
             LLVMCreateDIBuilder: lib.require("LLVMCreateDIBuilder", LLVMCreateDIBuilderFn)! {
                 _ => return error LlvmErr.Symbol,
             },

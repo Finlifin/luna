@@ -1,0 +1,166 @@
+{-
+    The overload list for each of these intrinsics contains exactly one
+    numeric type. Query LLVM's function signature for the result and arity,
+    including overflow pairs and the i1 argument on ctlz and cttz.
+-}
+use bindings.Handle;
+use ir.{Builder, Function, LlvmErr, LlvmType, Module, Value}
+use std.ffi.{CString, c, with_cstr}
+use std.prelude.*;
+
+pub enum Intrinsic {
+    ctlz,
+    cttz,
+    ctpop,
+    bitreverse,
+    bswap,
+    sadd_overflow,
+    ssub_overflow,
+    smul_overflow,
+    uadd_overflow,
+    usub_overflow,
+    umul_overflow,
+    sqrt,
+    fabs,
+    fma,
+    sin,
+    cos,
+    exp,
+    exp2,
+    log,
+    log2,
+    log10,
+    floor,
+    ceil,
+    trunc,
+    round,
+    roundeven,
+    copysign,
+    pow,
+    maxnum,
+    minnum,
+}
+
+derive Clone, Copy for Intrinsic;
+
+impl Intrinsic {
+    fn symbol(self) -> String<> {
+        self match {
+            .sadd_overflow => String<>.from_str("llvm.sadd.with.overflow"),
+            .ssub_overflow => String<>.from_str("llvm.ssub.with.overflow"),
+            .smul_overflow => String<>.from_str("llvm.smul.with.overflow"),
+            .uadd_overflow => String<>.from_str("llvm.uadd.with.overflow"),
+            .usub_overflow => String<>.from_str("llvm.usub.with.overflow"),
+            .umul_overflow => String<>.from_str("llvm.umul.with.overflow"),
+            _ => std.fmt.format("llvm.{}", self'tag_name),
+        }
+    }
+
+    fn accepts(self, ty: LlvmType) -> bool {
+        let api = ty.context.api.*;
+        let shape = arithmetic.Shape.read(api, ty.raw);
+        self match {
+            .ctlz
+            or .cttz
+            or .ctpop
+            or .bitreverse
+            or .sadd_overflow
+            or .ssub_overflow
+            or .smul_overflow
+            or .uadd_overflow
+            or .usub_overflow
+            or .umul_overflow => shape.kind == 8i32,
+            .bswap => shape.kind == 8i32 and shape.bits % 16u32 == 0u32,
+            _ => arithmetic.real(shape.kind),
+        }
+    }
+}
+
+impl:intrinsics Module {
+    pub fn intrinsic(*self, op: Intrinsic, ty: LlvmType) -> &self !LlvmErr Function {
+        return error LlvmErr.ContextMismatch while self.context.*.raw.* != ty.context.raw.*;
+        return error LlvmErr.Width while not op.accepts(ty);
+        let api = self.context.*.api.*;
+        let name = op.symbol();
+        let len = name.as_str().len();
+        let id = with_cstr(name.as_str(), |p| unsafe { api.LLVMLookupIntrinsicID.get()(c.ConstPtr<u8>.from_flurry_ptr(p), len) })! {
+            _ => return error LlvmErr.InvalidName,
+        }
+        return error LlvmErr.Unsupported while id == 0u32;
+        var overload = ty.raw;
+        let raw = unsafe { api.LLVMGetIntrinsicDeclaration.get()(self.raw.*, id, overload.ref, 1usize) }
+        let arity = unsafe { api.LLVMCountParams.get()(raw) }
+        let result = unsafe { api.LLVMGetReturnType.get()(api.LLVMGlobalGetValueType.get()(raw)) }
+        Function { module: self, raw: raw, arity: arity, ty: result, convention: .c }
+    }
+}
+
+pub enum AssemblyDialect {
+    att,
+    intel,
+}
+
+derive Clone, Copy, Eq for AssemblyDialect;
+
+pub struct InlineAsm {
+    pub source: str,
+    pub constraints: str,
+    pub dialect: AssemblyDialect = .att,
+    pub side_effects: bool = true,
+    pub align_stack: bool = false,
+}
+
+derive Clone, Copy for InlineAsm;
+
+impl:assembly Builder {
+    -- The caller must supply a valid template, target constraints, clobbers
+    -- and memory/stack effects for the actual argument and result types.
+    pub unsafe fn inline_asm(*self, asm: InlineAsm, args: Slice<Value>, result: LlvmType) -> &self.block.* !LlvmErr Value {
+        let owner = self.block.*;
+        return error LlvmErr.ContextMismatch while owner.module.context.*.raw.* != result.context.raw.*;
+        let raw = self.assembly_call(asm, args, result.raw)!;
+        Value { module: owner.module, function: owner.function, raw: raw }
+    }
+
+    pub unsafe fn inline_asm_void(*self, asm: InlineAsm, args: Slice<Value>) -> !LlvmErr void {
+        let ctx = self.block.*.module.context.*;
+        let _ = self.assembly_call(asm, args, ctx.api.*.LLVMVoidTypeInContext.get()(ctx.raw.*))!;
+    }
+
+    unsafe fn assembly_call(*self, asm: InlineAsm, args: Slice<Value>, result: Handle) -> !LlvmErr Handle {
+        self.check_open()!;
+        return error LlvmErr.Parameter while args.len() > u32.MAX.as(usize);
+        let api = self.block.*.module.context.*.api.*;
+        let code = CString<>.new(asm.source)! {
+            _ => return error LlvmErr.InvalidName,
+        }
+        let constraints = CString<>.new(asm.constraints)! {
+            _ => return error LlvmErr.InvalidName,
+        }
+        let types = Vec<Handle>.with_capacity(args.len());
+        let values = Vec<Handle>.with_capacity(args.len());
+        for i in 0usize..args.len() {
+            let arg = args[i].*;
+            self.check(arg)!;
+            types.push(api.LLVMTypeOf.get()(arg.raw));
+            values.push(arg.raw);
+        }
+        let count = args.len().as(u32);
+        let signature = api.LLVMFunctionType.get()(result, types.as_ptr(), count, 0i32);
+        let body =
+            api
+                .LLVMGetInlineAsm
+                .get()(
+                    signature,
+                    c.ConstPtr<u8>.from_flurry_ptr(code.as_ptr()),
+                    asm.source.len(),
+                    c.ConstPtr<u8>.from_flurry_ptr(constraints.as_ptr()),
+                    asm.constraints.len(),
+                    asm.side_effects.as(i32),
+                    asm.align_stack.as(i32),
+                    (asm.dialect == .intel).as(i32),
+                    0i32,
+                );
+        api.LLVMBuildCall2.get()(self.raw.*, signature, body, values.as_ptr(), count, "\0".ptr())
+    }
+}
