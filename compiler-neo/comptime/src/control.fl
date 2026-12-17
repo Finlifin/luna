@@ -17,6 +17,11 @@ impl:control Walk<A, a> where A :- Allocator, quote a: lift *A {
             self.visit(i.x)#!;
             return self.copy(i.dst, i.x);
         }
+        if (op == 89u8 or op == 90u8) and i.ty != luna_pool.TermId.TY_BOOL {
+            self.visit(i.x)#!;
+            self.visit(i.y)#!;
+            return self.issue(i, Slice<u32>.empty())#;
+        }
         if op == 32u8 or op == 89u8 or op == 90u8 {
             self.visit(i.x)#!;
             return while self.flow.* != 0u8;

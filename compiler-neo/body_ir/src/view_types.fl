@@ -107,6 +107,7 @@ pub enum ArithmeticExpr {
     unary { op: RawOp, value: ExprId },
     binary { op: RawOp, left: ExprId, right: ExprId },
     convert { conversion: u8, value: ExprId },
+    window { value: ExprId, start: ExprId, end: ExprId },
     slice_bits { op: RawOp, value: ExprId, start: u32, end: u32 },
     store_bits { value: ExprId, storage: TypeRef, local: LocalIdx, fields: ExtraSlice, start: u32, end: u32 },
     update_bits { value: ExprId, storage: TypeRef, local: LocalIdx, fields: ExtraSlice, selections: ExtraSlice },

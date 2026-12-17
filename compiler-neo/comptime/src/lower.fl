@@ -14,6 +14,7 @@ struct Step {
     inputs: ExtraSlice = ExtraSlice.EMPTY,
     captures: ExtraSlice = ExtraSlice.EMPTY,
     other: u32 = u32.MAX,
+    update: ?bitvec.Target = null,
 }
 
 derive Clone, Copy for Step;
@@ -78,6 +79,25 @@ fn lower(b: *BodyIr<.A = A, .allocator = a>, id: ExprId) -> !ComptimeErr Step wh
                 .convert { conversion, value } => {
                     i.x = conversion.as(u32);
                     i.y = value.raw_u32();
+                },
+                .store_bits { value, storage, local, fields, start, end } => {
+                    i.x = value.raw_u32();
+                    i.y = local.raw_u32();
+                    return Step {
+                        instruction: i,
+                        inputs: fields,
+                        update: bitvec.Target { storage: storage, changes: .fixed { start: start, end: end } },
+                    }
+                },
+                .update_bits { value, storage, local, fields, selections } => {
+                    i.x = value.raw_u32();
+                    i.y = local.raw_u32();
+                    return Step { instruction: i, inputs: fields, update: bitvec.Target { storage: storage, changes: .dynamic(selections) } }
+                },
+                .window { value, start, end } => {
+                    i.x = value.raw_u32();
+                    i.y = start.raw_u32();
+                    other = end.raw_u32();
                 },
                 .slice_bits { op: _, value, start, end } => {
                     i.x = value.raw_u32();

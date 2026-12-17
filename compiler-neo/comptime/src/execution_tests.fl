@@ -305,7 +305,15 @@ test precise_numerics_across_both_tiers {
     var pool = SemanticPool<>.new();
     let integer = wide_product(TermId.TY_INTEGER);
     let fixed = wide_product(TermId.TY_U128);
-    let bits = wide_product(pool.alloc_term(luna_pool.RawTermTag.PRIMITIVE_BITVEC, 147u32));
+    let bits = do {
+        var b = builder();
+        let source = ty(pool.alloc_term(luna_pool.RawTermTag.PRIMITIVE_BITVEC, 146u32));
+        let dest = ty(pool.alloc_term(luna_pool.RawTermTag.PRIMITIVE_BITVEC, 147u32));
+        let lhs = b.push_expr(RawOp.LIT_U64, 0u64, source);
+        let rhs = b.push_expr(RawOp.LIT_U64, 0u64, ty(TermId.TY_BV1));
+        let joined = b.binary(RawOp.BIT_CONCAT, lhs, rhs, dest).unwrap();
+        b.finish(joined).unwrap()
+    }
     let float_sum = do {
         var b = builder();
         let t = ty(TermId.TY_F16);
@@ -410,5 +418,67 @@ test arbitrary_integer_width_and_sign_are_checked_before_freezing {
         let exact = eval(pool.ref, wide.ref, bc, budget).unwrap();
         std.panic.assert_eq(exact, eval(pool.ref, cap.ref, bc, budget).unwrap());
         std.panic.assert_eq(pool.extra_word(exact, 6usize).unwrap(), 0x20000000u32);
+    }
+}
+
+test bitvectors_have_checked_windows_and_empty_identity {
+    var pool = SemanticPool<>.new();
+    let empty = ty(pool.alloc_term(luna_pool.RawTermTag.PRIMITIVE_BITVEC, 0u32));
+    let byte = ty(TermId.TY_BV8);
+    let budget = VmBudget.default_budget();
+    var b = builder();
+    let a = b.push_expr(RawOp.LIT_U64, 0xAFu64, byte);
+    let z = b.push_expr(RawOp.LIT_U64, 0x3Cu64, byte);
+    let void = b.push_expr(RawOp.LIT_U64, 0u64, empty);
+    let joined = b.binary(RawOp.BIT_CONCAT, a, z, ty(TermId.TY_BV16)).unwrap();
+    let start = b.push_expr(RawOp.LIT_U64, 4u64, ty(TermId.TY_USIZE));
+    let end = b.push_expr(RawOp.LIT_U64, 12u64, ty(TermId.TY_USIZE));
+    let bounds = [BodyOperand.expr(start), .expr(end)];
+    let middle = b.packet_expr(RawOp.BIT_WINDOW, .expr(joined), bounds.as_slice(), byte).unwrap();
+    let neg = b.push_expr(RawOp.NOT, middle.raw_u32().as(u64), byte);
+    let plus_empty = b.binary(RawOp.BIT_CONCAT, neg, void, byte).unwrap();
+    let mask = b.push_expr(RawOp.LIT_U64, 0x0Fu64, byte);
+    let filtered = b.binary(RawOp.AND, plus_empty, mask, byte).unwrap();
+    let body = b.finish(filtered).unwrap();
+    let out_of_bounds = do {
+        var bad = builder();
+        let v = bad.push_expr(RawOp.LIT_U64, 0u64, empty);
+        let pos = bad.push_expr(RawOp.LIT_U64, 0u64, ty(TermId.TY_USIZE));
+        let result = bad.binary(RawOp.BIT_INDEX, v, pos, ty(TermId.TY_BV1)).unwrap();
+        bad.finish(result).unwrap()
+    }
+    for mode in 0usize..2usize {
+        let compiled = mode == 1usize;
+        let val = eval(pool.ref, body.ref, compiled, budget).unwrap();
+        std.panic.assert_eq(pool.extra_word(val, 0usize).unwrap(), 8u32);
+        std.panic.assert_eq(pool.extra_word(val, 1usize).unwrap(), 12u32);
+        std.panic.assert(eval(pool.ref, out_of_bounds.ref, compiled, budget) matches error ComptimeErr.IndexOutOfBounds);
+    }
+}
+
+test nested_windows_write_the_checked_location {
+    var pool = SemanticPool<>.new();
+    var b = builder();
+    let t = ty(TermId.TY_I16);
+    let unit = ty(TermId.TY_UNIT);
+    let slot =
+        b.push_local(LocalMeta { name: SymId.EMPTY, ty: t, is_mutable: true, is_comptime: true, is_param: false, is_env_param: false }).unwrap();
+    let read = b.local_read(slot).unwrap();
+    let initial = b.push_expr(RawOp.LIT_I64, 1u64, t);
+    let init = b.push_expr(RawOp.LET, pack2(slot.raw_u32(), initial.raw_u32()), unit);
+    let byte = b.push_expr(RawOp.LIT_U64, 0x83u64, ty(TermId.TY_BV8));
+    let set = [BodyOperand.ty(t), .word(8u32), .word(16u32), .local(slot), .word(0u32)];
+    let assign = b.packet_expr(RawOp.BIT_ASSIGN, .expr(byte), set.as_slice(), unit).unwrap();
+    let pos = b.push_expr(RawOp.LIT_U64, 2u64, ty(TermId.TY_USIZE));
+    let bit = b.push_expr(RawOp.LIT_U64, 1u64, ty(TermId.TY_BV1));
+    let selections = [BodyOperand.ty(t), .local(slot), .word(0u32), .word(2u32), .word(0u32), .word(4u32), .word(8u32), .word(1u32), .expr(pos)];
+    let update = b.packet_expr(RawOp.BIT_UPDATE, .expr(bit), selections.as_slice(), unit).unwrap();
+    let items = [init, assign, update];
+    let root = b.block(items.as_slice(), read, t).unwrap();
+    let body = b.finish(root).unwrap();
+    let budget = VmBudget.default_budget();
+    for j in 0usize..2usize {
+        let value = eval(pool.ref, body.ref, j == 1usize, budget).unwrap();
+        std.panic.assert_eq(pool.data_of(value)'bitvec.as(i32), 0x8341u16'bitvec.as(i16).as(i32));
     }
 }

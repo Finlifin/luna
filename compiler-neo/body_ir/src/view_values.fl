@@ -47,7 +47,8 @@ impl:values Reader {
             63u8 or 75u8 or 88u8 => .unary { op: op, value: self.expr(x)? },
             91u8 => .convert { conversion: self.sub()?, value: self.expr(y)? },
             94u8 => .slice_bits { op: op, value: self.expr(x)?, start: y'bitvec[0..16].as(u32), end: y'bitvec[16..32].as(u32) },
-            95u8 or 96u8 => .slice_bits { op: op, value: self.expr(x)?, start: self.word(0usize)?, end: self.word(1usize)? },
+            96u8 => .window { value: self.expr(x)?, start: self.expr(self.word(0usize)?)?, end: self.expr(self.word(1usize)?)? },
+            95u8 => .slice_bits { op: op, value: self.expr(x)?, start: self.word(0usize)?, end: self.word(1usize)? },
             97u8 =>
                 .store_bits {
                     value: self.expr(x)?,

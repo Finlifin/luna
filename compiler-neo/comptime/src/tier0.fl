@@ -37,6 +37,7 @@ struct Walk where A :- Allocator, quote a: lift *A {
 
     impl use @cmtt.quotes;
     impl use @closures.closures;
+    impl use @bitvec.write_bits;
     impl use @matching.decisions;
     impl use @errors.errors;
     impl use @control.control;
@@ -207,6 +208,7 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
             return error ComptimeErr.InvalidBody while self.bc.*.code.len() >= 16777216usize;
         }
         i.op match {
+            97u8 or 98u8 => self.write_bits(i, projection.inputs, projection.update.unwrap())#!,
             161u8 or 162u8 => self.error_control(i)#!,
             153u8 or 154u8 => self.quoted(i, projection.inputs)#!,
             56u8 => self.closure(i, projection.inputs, projection.captures)#!,

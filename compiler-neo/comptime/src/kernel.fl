@@ -35,6 +35,8 @@ struct Vm {
     impl use @cmtt.code;
     impl use @closures.environment;
     impl use @floating.floating;
+    impl use @bitvec.bitvec;
+    impl use @bitvec.updates;
     impl use @wide.wide;
     impl use @arithmetic.arithmetic;
     impl use @matching.tests;
@@ -225,7 +227,9 @@ impl Vm {
                 let b = if op == 63u8 or op == 75u8 { a } else { self.get(f, y)! }
                 self.binary(op, a, b, i.ty)
             },
-            88u8 => ComptimeVal.from_bool(not self.truth(f, x)!),
+            88u8 if i.ty == TermId.TY_BOOL => ComptimeVal.from_bool(not self.truth(f, x)!),
+            97u8 or 98u8 => self.splice_bits(f, i, tail),
+            88u8..=90u8 or 92u8..=96u8 => self.vector_op(f, i, tail),
             91u8 => {
                 let src = self.get(f, y)!;
                 self.convert_numeric(src, i.ty)

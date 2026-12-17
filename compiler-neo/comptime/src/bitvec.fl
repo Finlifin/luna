@@ -1,0 +1,254 @@
+{-
+    BitVec uses logical little-endian indices, regardless of target
+    endianness. APInt has no zero-width representation, so empty
+    vectors use the arena's canonical zero-word form.
+-}
+use apint.APInt;
+use arena.ArenaObjKind;
+use bytecode.Inst;
+use engine.{ComptimeErr, comptime_host_observe, comptime_side_effect}
+use kernel.{Frame, Vm}
+use luna_pool.{RawTermTag, TermId}
+use num_big.BigInt;
+use std.prelude.*;
+use val.ComptimeVal;
+
+impl:bitvec Vm {
+    fn width(*self, v: ComptimeVal) -> !ComptimeErr usize {
+        let r = self.arena.row(v)!;
+        return error ComptimeErr.InvalidValue while r.kind != ArenaObjKind.BIT_VEC;
+        r.aux.as(usize)
+    }
+
+    fn require_width(*self, ty: TermId, n: usize) -> !ComptimeErr void {
+        let pool = self.pool.*;
+        return error ComptimeErr.InvalidBody while pool.tag_of(ty) != RawTermTag.PRIMITIVE_BITVEC or pool.data_of(ty).as(usize) != n;
+    }
+
+    fn bit_range(*self, v: ComptimeVal, ty: TermId, start: usize, end: usize) -> !ComptimeErr ComptimeVal {
+        let n = self.width(v)!;
+        return error ComptimeErr.IndexOutOfBounds while start > end or end > n;
+        self.require_width(ty, end - start)!;
+        let value = self.big(v)!;
+        let shifted = value.try_shr(start)! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        self.bits(shifted.ref, ty, end - start)
+    }
+
+    fn bit_operand(*self, f: Frame, reg: u32) -> !ComptimeErr usize {
+        let val = self.get(f, reg)!;
+        let index? = self.arena.int_value(val) else { return error ComptimeErr.InvalidValue; }
+        return error ComptimeErr.IndexOutOfBounds while index < 0i128 or index > u32.MAX.as(i128);
+        index.as(usize)
+    }
+
+    fn vector_op(*self, f: Frame, i: Inst, tail: Slice<u32>) -> !ComptimeErr ComptimeVal {
+        let left = self.get(f, i.x)!;
+        if i.op == 92u8 {
+            let pos = self.bit_operand(f, i.y)!;
+            return self.bit_range(left, i.ty, pos, pos + 1usize);
+        }
+        if i.op >= 94u8 {
+            return error ComptimeErr.InvalidBody while tail.len() != 1usize;
+            let dynamic = i.op == 96u8;
+            let start = if dynamic { self.bit_operand(f, i.y)! } else { i.y.as(usize) }
+            let end = if dynamic { self.bit_operand(f, tail[0usize].*)! } else { tail[0usize].*.as(usize) }
+            return self.bit_range(left, i.ty, start, end);
+        }
+        let n = self.width(left)!;
+        let x = self.big(left)!;
+        if i.op == 88u8 {
+            self.require_width(i.ty, n)!;
+            return left while n == 0usize;
+            let fixed = APInt<>.from_int(n, x.ref)! {
+                _ => return error ComptimeErr.InvalidValue,
+            }
+            let result = fixed.bit_not();
+            return self.bits(result.unsigned(), i.ty, n);
+        }
+        let right = self.get(f, i.y)!;
+        let m = self.width(right)!;
+        let y = self.big(right)!;
+        if i.op == 93u8 {
+            self.require_width(i.ty, n + m)!;
+            let high = x.try_shl(m)! {
+                _ => return error ComptimeErr.AllocationFailed,
+            }
+            let exact = high.add(y.ref)! {
+                _ => return error ComptimeErr.AllocationFailed,
+            }
+            return self.bits(exact.ref, i.ty, n + m);
+        }
+        return error ComptimeErr.InvalidBody while n != m;
+        self.require_width(i.ty, n)!;
+        return left while n == 0usize;
+        let a = APInt<>.from_int(n, x.ref)! {
+            _ => return error ComptimeErr.InvalidValue,
+        }
+        let b = APInt<>.from_int(n, y.ref)! {
+            _ => return error ComptimeErr.InvalidValue,
+        }
+        let result = a.logic(if i.op == 89u8 { apint.Logic.bit_and } else { apint.Logic.bit_or }, b.ref)! {
+            _ => return error ComptimeErr.InvalidValue,
+        }
+        self.bits(result.unsigned(), i.ty, n)
+    }
+}
+
+enum Changes {
+    fixed { start: u32, end: u32 },
+    dynamic(luna_base.ExtraSlice),
+}
+
+derive Clone, Copy for Changes;
+
+struct Target {
+    storage: luna_pool.TypeRef,
+    changes: Changes,
+}
+
+derive Clone, Copy for Target;
+
+impl:write_bits tier0.Walk<A, a> where A :- std.mem.Allocator, quote a: lift *A {
+    fn write_bits(*self, i: Inst, fields: luna_base.ExtraSlice, target: Target) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
+        return error ComptimeErr.PhaseMismatch while target.storage.has_runtime_env();
+        var packet = Vec<u32>.new();
+        packet.push(target.storage.core.raw_u32());
+        packet.push(fields.len / 2u32);
+        for j in 0usize..fields.len_usize() / 2usize {
+            packet.push(self.extra(fields.start_usize() + j * 2usize + 1usize)!);
+        }
+        target.changes match {
+            .fixed { start, end } => {
+                packet.push(0u32);
+                packet.push(start);
+                packet.push(end);
+            },
+            .dynamic(changes) => {
+                var at = changes.start_usize();
+                while at < changes.end_usize() {
+                    let kind = self.extra(at)!;
+                    packet.push(kind);
+                    let n = kind match {
+                        0u32 => 2usize,
+                        1u32 => 1usize,
+                        2u32 => 3usize,
+                        _ => return error ComptimeErr.InvalidBody,
+                    }
+                    for j in 0usize..n {
+                        let x = self.extra(at + 1usize + j)!;
+                        if kind != 0u32 and j < 2usize {
+                            self.visit(x)#!;
+                        }
+                        packet.push(x);
+                    }
+                    at += 1usize + n;
+                }
+            },
+        }
+        self.visit(i.x)#!;
+        self.issue(i, packet.as_slice())#
+    }
+}
+
+fn lower_bits(n: *BigInt<>, width: usize) -> !ComptimeErr BigInt<> {
+    return BigInt<>.zero() while width == 0usize;
+    let bounded = APInt<>.from_int(width, n)! {
+        _ => return error ComptimeErr.InvalidValue,
+    }
+    bounded.unsigned().try_clone()! {
+        _ => return error ComptimeErr.AllocationFailed,
+    }
+}
+
+impl:updates Vm {
+    fn splice_bits(*self, f: Frame, i: Inst, tail: Slice<u32>) -> !ComptimeErr ComptimeVal {
+        return error ComptimeErr.InvalidBody while tail.len() < 2usize;
+        let storage? = TermId.from_raw(tail[0usize].*) else { return error ComptimeErr.InvalidBody; }
+        let pool = self.pool.*;
+        return error ComptimeErr.InvalidBody while not pool.contains(storage);
+        return error ComptimeErr.PhaseMismatch while pool.tag_of(storage) == RawTermTag.POINTER;
+        let depth = tail[1usize].*.as(usize);
+        return error ComptimeErr.RefPathDepthExceeded while depth > self.budget.max_ref_path_depth.*.as(usize);
+        var cursor = 2usize + depth;
+        let fields? = tail.slice(2usize, cursor) else { return error ComptimeErr.InvalidBody; }
+        let slot = f.base + i.y.as(usize);
+        var at = self.slots.read(slot)!;
+        for j in 0usize..depth {
+            let obj = self.object(at)!;
+            at = self.arena.field(obj, fields[j].*.as(usize))!;
+        }
+        let old = self.unpack(at, storage)!;
+        let prim = pool.integer_shape(storage);
+        let n = if prim is shape? do { shape.width.as(usize) } else { self.width(old)! }
+        var offset = 0usize;
+        var count = n;
+        while cursor < tail.len() {
+            let kind = tail[cursor].*;
+            cursor += 1usize;
+            var a = 0usize;
+            var b = 0usize;
+            kind match {
+                0u32 if cursor + 2usize <= tail.len() => {
+                    a = tail[cursor].*.as(usize);
+                    b = tail[cursor + 1usize].*.as(usize);
+                    cursor += 2usize;
+                },
+                1u32 if cursor < tail.len() => {
+                    a = self.bit_operand(f, tail[cursor].*)!;
+                    b = a + 1usize;
+                    cursor += 1usize;
+                },
+                2u32 if cursor + 3usize <= tail.len() => {
+                    a = self.bit_operand(f, tail[cursor].*)!;
+                    b = self.bit_operand(f, tail[cursor + 1usize].*)!;
+                    return error ComptimeErr.IndexOutOfBounds while a + tail[cursor + 2usize].*.as(usize) != b;
+                    cursor += 3usize;
+                },
+                _ => return error ComptimeErr.InvalidBody,
+            }
+            return error ComptimeErr.IndexOutOfBounds while a > b or b > count;
+            offset += a;
+            count = b - a;
+        }
+        let v = self.get(f, i.x)!;
+        let actual = self.width(v)!;
+        return error ComptimeErr.InvalidValue while actual != count;
+        return ComptimeVal.UNIT while count == 0usize;
+        let base = self.big(old)!;
+        let original = lower_bits(base.ref, n)!;
+        let val = self.big(v)!;
+        let low = lower_bits(original.ref, offset)!;
+        let upper = original.try_shr(offset + count)! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        let above = upper.try_shl(offset + count)! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        let replacement = val.try_shl(offset)! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        let part = low.add(replacement.ref)! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        let updated = above.add(part.ref)! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        let saved = if prim is shape? do {
+            if shape.signed {
+                let bits = APInt<>.from_int(n, updated.ref)! {
+                    _ => return error ComptimeErr.InvalidValue,
+                }
+                let signed = bits.signed();
+                self.store_number(signed.ref, storage)!
+            } else {
+                self.store_number(updated.ref, storage)!
+            }
+        } else {
+            self.bits(updated.ref, storage, n)!
+        }
+        self.slots.write_path(self.arena, pool, slot, fields, saved, self.budget.max_ref_path_depth.*)!;
+        ComptimeVal.UNIT
+    }
+}

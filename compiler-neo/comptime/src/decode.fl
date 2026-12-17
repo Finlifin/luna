@@ -109,7 +109,15 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
                 }
             },
             52u8 => count = inputs.len_usize(),
-            64u8..=74u8 or 76u8..=87u8 or 117u8 or 127u8..=132u8 or 134u8 or 158u8 => {
+            94u8..=96u8 => {
+                self.visit(x)#!;
+                if op == 96u8 {
+                    self.visit(y)#!;
+                    self.visit(other)#!;
+                }
+                tail.push(other);
+            },
+            92u8 or 93u8 or 64u8..=74u8 or 76u8..=87u8 or 117u8 or 127u8..=132u8 or 134u8 or 158u8 => {
                 self.visit(x)#!;
                 self.visit(y)#!;
             },
