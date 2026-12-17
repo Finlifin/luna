@@ -8,10 +8,28 @@ use backend.LlvmBackendErr;
 use luna_base.TargetSpec;
 use std.prelude.*;
 
+fn drop_convention(target: TargetSpec) -> str {
+    if target.arch == .x86_64 or target.arch == .x86 { "coldcc " } else { "" }
+}
+
 fn runtime(target: TargetSpec) -> !LlvmBackendErr String<> {
-    return error LlvmBackendErr.UnsupportedTarget while target != TargetSpec.host_x86_64_linux();
-    var ir = String<>.from_str(switch_amd64());
+    return error LlvmBackendErr.UnsupportedTarget while target.os != .linux
+        or target.object_format != .elf
+        or target.pointer_bits != 64u8
+        or target.endian != .little;
+    let entry = target.arch match {
+        .x86_64 => switch_amd64(),
+        .aarch64 => switch_aarch64(),
+        _ => return error LlvmBackendErr.UnsupportedTarget,
+    }
+    var ir = String<>.from_str(entry);
     ir.push_str(pool());
+
+    -- LLVM's AArch64 backend rejects coldcc. Keep the unwind path
+    -- cold and use the target calling convention for its callback.
+    ir.push_str("define internal void @drop_call(ptr %thunk, ptr %frame, i32 %mask, ptr %ctx) alwaysinline {\n  call ");
+    ir.push_str(drop_convention(target));
+    ir.push_str("void %thunk(ptr %frame, i32 %mask, ptr %ctx)\n  ret void\n}\n");
     ir.push_str(osdcu());
     ir.push_str(continuations());
     ir.push_str(drive());
@@ -24,6 +42,7 @@ fn runtime(target: TargetSpec) -> !LlvmBackendErr String<> {
 fn switch_amd64() -> str {
 @builtin.str.raw {
     source_filename = "flurry_cont_rt"
+    @switch_frame_bytes = private constant i64 64
     module asm ".text"
     module asm ".p2align 4"
     module asm ".globl flurry_ctx_switch"
@@ -72,6 +91,79 @@ fn switch_amd64() -> str {
     module asm "movq %r13,%rdi"
     module asm "callq *%r12"
     module asm "ud2"
+    module asm ".size flurry_ctx_trampoline,.-flurry_ctx_trampoline"
+
+    declare hidden void @flurry_ctx_switch(ptr, ptr) nounwind
+    declare hidden void @flurry_ctx_seed(ptr, ptr, ptr) nounwind
+    }
+}
+
+-- AAPCS64 requires X19..X29, the low halves of V8..V15 and FPCR.
+-- Preserve X30 as the return PC and FPSR alongside FPCR. SP remains
+-- a multiple of sixteen on both sides of the switch.
+fn switch_aarch64() -> str {
+@builtin.str.raw {
+    source_filename = "flurry_cont_rt"
+    @switch_frame_bytes = private constant i64 176
+    module asm ".text"
+    module asm ".p2align 4"
+    module asm ".globl flurry_ctx_switch"
+    module asm ".hidden flurry_ctx_switch"
+    module asm ".type flurry_ctx_switch,%function"
+    module asm "flurry_ctx_switch:"
+    module asm "sub sp,sp,#176"
+    module asm "stp x19,x20,[sp,#0]"
+    module asm "stp x21,x22,[sp,#16]"
+    module asm "stp x23,x24,[sp,#32]"
+    module asm "stp x25,x26,[sp,#48]"
+    module asm "stp x27,x28,[sp,#64]"
+    module asm "stp x29,x30,[sp,#80]"
+    module asm "stp d8,d9,[sp,#96]"
+    module asm "stp d10,d11,[sp,#112]"
+    module asm "stp d12,d13,[sp,#128]"
+    module asm "stp d14,d15,[sp,#144]"
+    module asm "mrs x9,fpcr"
+    module asm "mrs x10,fpsr"
+    module asm "stp x9,x10,[sp,#160]"
+    module asm "mov x9,sp"
+    module asm "str x9,[x0]"
+    module asm "mov sp,x1"
+    module asm "ldp x9,x10,[sp,#160]"
+    module asm "msr fpcr,x9"
+    module asm "msr fpsr,x10"
+    module asm "ldp d14,d15,[sp,#144]"
+    module asm "ldp d12,d13,[sp,#128]"
+    module asm "ldp d10,d11,[sp,#112]"
+    module asm "ldp d8,d9,[sp,#96]"
+    module asm "ldp x29,x30,[sp,#80]"
+    module asm "ldp x27,x28,[sp,#64]"
+    module asm "ldp x25,x26,[sp,#48]"
+    module asm "ldp x23,x24,[sp,#32]"
+    module asm "ldp x21,x22,[sp,#16]"
+    module asm "ldp x19,x20,[sp,#0]"
+    module asm "add sp,sp,#176"
+    module asm "ret"
+    module asm ".size flurry_ctx_switch,.-flurry_ctx_switch"
+    module asm ".p2align 4"
+    module asm ".globl flurry_ctx_seed"
+    module asm ".hidden flurry_ctx_seed"
+    module asm ".type flurry_ctx_seed,%function"
+    module asm "flurry_ctx_seed:"
+    module asm "stp x1,x2,[x0,#0]"
+    module asm "adr x9,flurry_ctx_trampoline"
+    module asm "str x9,[x0,#88]"
+    module asm "mrs x9,fpcr"
+    module asm "mrs x10,fpsr"
+    module asm "stp x9,x10,[x0,#160]"
+    module asm "ret"
+    module asm ".size flurry_ctx_seed,.-flurry_ctx_seed"
+    module asm ".p2align 4"
+    module asm ".hidden flurry_ctx_trampoline"
+    module asm ".type flurry_ctx_trampoline,%function"
+    module asm "flurry_ctx_trampoline:"
+    module asm "mov x0,x19"
+    module asm "blr x20"
+    module asm "brk #0"
     module asm ".size flurry_ctx_trampoline,.-flurry_ctx_trampoline"
 
     declare hidden void @flurry_ctx_switch(ptr, ptr) nounwind
@@ -249,7 +341,7 @@ fn osdcu() -> str {
         %fp = getelementptr %node, ptr %node, i32 0, i32 2
         %thunk = load ptr, ptr %tp
         %frame = load ptr, ptr %fp
-        call coldcc void %thunk(ptr %frame, i32 %mask, ptr %ctx)
+        call void @drop_call(ptr %thunk, ptr %frame, i32 %mask, ptr %ctx)
         br label %next
     next:
         br label %step
@@ -566,8 +658,10 @@ fn drive() -> str {
         %buf = sub i64 %record, %bn
         %top = and i64 %buf, -16
         %b = inttoptr i64 %top to ptr
-        %sp = getelementptr i8, ptr %b, i64 -64
-        call void @llvm.memset.p0.i64(ptr %sp, i8 0, i64 64, i1 false)
+        %frame = load i64, ptr @switch_frame_bytes
+        %below = sub i64 0, %frame
+        %sp = getelementptr i8, ptr %b, i64 %below
+        call void @llvm.memset.p0.i64(ptr %sp, i8 0, i64 %frame, i1 false)
         call void @flurry_ctx_seed(ptr %sp, ptr %k, ptr @flurry_cont_entry)
         store %cont zeroinitializer, ptr %k
         store ptr %sp, ptr %k
