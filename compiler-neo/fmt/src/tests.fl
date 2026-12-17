@@ -153,8 +153,30 @@ fn stage_zero(path: str) {
 }
 
 test stage_zero_repository_formatting {
-    stage_zero("compiler-neo/base/src/lib.fl");
-    stage_zero("compiler-neo/fmt/src/config.fl");
+    let paths =
+        [
+            "compiler-neo/base/src/errors.fl",
+            "compiler-neo/base/src/effects.fl",
+            "compiler-neo/base/src/lib.fl",
+            "compiler-neo/base/src/modifiers.fl",
+            "compiler-neo/base/src/span.fl",
+            "compiler-neo/base/src/ids.fl",
+            "compiler-neo/base/src/hash.fl",
+            "compiler-neo/base/src/strings.fl",
+            "compiler-neo/lex/src/bytes.fl",
+            "compiler-neo/lex/src/errors.fl",
+            "library/std/text/utf8.fl",
+            "compiler-neo/fmt/src/config.fl",
+            "library/attrs/staging/phase.fl",
+            "library/attrs/derivation/mod.fl",
+            "library/attrs/mem/mod.fl",
+            "library/attrs/purity/mod.fl",
+            "library/attrs/quote_fn_template/mod.fl",
+            "library/builtin/protocols/capabilities/errors.fl",
+        ];
+    for i in 0usize..paths.as_slice().len() {
+        stage_zero(paths[i].*);
+    }
 }
 
 test pattern_parentheses_and_statement_boundary {
@@ -165,4 +187,33 @@ test pattern_parentheses_and_statement_boundary {
 test import_order_ignores_whitespace_and_respects_eof_comment {
     let result = formatted("use    z;\nuse a;\nuse b; -- last");
     std.panic.assert_eq(result.as_str(), "use a;\nuse z;\nuse b; -- last\n");
+}
+
+test contextual_and_generic_angle_delimiters {
+    let context = formatted("pub trait Build { comptime fn make(x: < |- T >) -> < |- T >; }");
+    std.panic.assert(context.contains("make(x: < |- T >) -> < |- T >;"));
+    let expanded = formatted("--% .max_width 16\nfn f(){let a=Wrapper<Thing, .ctx = r> { x: v } }");
+    std.panic.assert(expanded.contains(".ctx = r> {"));
+}
+
+test guard_and_statement_boundaries {
+    let text = formatted("fn f(x:?u32){let v?=x else {return null;} (v,v)}");
+    std.panic.assert(text.contains("else { return null; }\n    (v, v)"));
+    let pair = formatted("fn f(x:bool){if x {1} else {2}}");
+    std.panic.assert(pair.contains("} else {\n        2\n    }"));
+}
+
+test clause_groups_and_boolean_continuations {
+    let text = formatted("fn f(x:T)->T where T,requires T :- Eq { x }");
+    std.panic.assert(text.contains("where T, requires T :- Eq {\n"));
+    let chained = formatted("--% .max_width 24\nfn f(){one and two and three and four}");
+    std.panic.assert(chained.contains("one\n        and two\n        and three\n        and four"));
+}
+
+test compound_initializer_and_statement_arm {
+    let source = "fn f(x:?bool){var state=0;let y?=unsafe {let v=x; v} else{return;} y match { false=>{state=1;},true=>{state}, }}";
+    let text = formatted(source);
+    std.panic.assert(text.contains("} else {\n        return;\n    }"));
+    std.panic.assert(text.contains("false => {\n            state = 1;\n        },"));
+    std.panic.assert(text.contains("true => { state },"));
 }

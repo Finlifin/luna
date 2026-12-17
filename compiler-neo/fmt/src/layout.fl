@@ -36,6 +36,7 @@ struct Layout where A :- Allocator, quote alloc: lift *A {
     last_end: u64 = 0u64,
     after_block: bool = false,
     prev_import: bool = false,
+    prev_constant: bool = false,
     prev_public: bool = false,
     after_attribute: bool = false,
     off_start: ?u64 = null,
@@ -99,23 +100,42 @@ impl Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
         self.clauses.* = block.clauses;
     }
 
-    fn separator(*self, edge: Edge, i: usize) -> Gap {
+    fn line_gap(*self, mark: Mark) -> Gap {
+        var breaks = 0usize;
+        for i in mark.leading..mark.trailing {
+            if self.pieces.*[i].kind.* == luna_lex.TriviaKind.newline {
+                breaks += 1usize;
+            }
+        }
+        if breaks > 1usize { .paragraph } else { .line }
+    }
+
+    fn separator(*self, edge: Edge, i: usize, mark: Mark) -> Gap {
         let prev? = self.last.* else { return .tight; }
         let kind = edge.token;
-        let mark = self.mark(i);
         let frame = self.frame.*;
         let between = is_open(prev.token) or is_close(kind);
         when {
             self.after_comment.* => .space,
             mark.top and mark.import and self.prev_import.* and self.prev_public.* == (kind == TokenKind.kw_pub) => .line,
+            mark.top and mark.constant and self.prev_constant.* => self.line_gap(mark),
             mark.top => .paragraph,
             self.after_attribute.* => .line,
-            mark.member and frame == Frame.block and prev.token != TokenKind.punct_lbrace => .paragraph,
+            mark.after_turnstile => .space,
+            mark.member and frame == Frame.block and prev.token == TokenKind.punct_rbrace => .paragraph,
+            (mark.member or mark.statement) and frame == Frame.block => self.line_gap(mark),
+            mark.outcome and self.clauses.* => .line,
+            frame == Frame.short_block and kind == TokenKind.punct_rbrace => .space,
             prev.token == TokenKind.punct_semi => .line,
             is_open(prev.token) and is_close(kind) => .tight,
+            -- A line break before a generic closer would turn "> " into a
+            -- separated operator. Keep it adjacent to the last argument.
+            mark.context_close and kind == TokenKind.punct_gt and self.last_end.* != self.start(i) => .space,
+            kind == TokenKind.punct_gt => .tight,
             between and frame == Frame.path => .tight,
             between and frame.breaks() => .line,
             prev.token == TokenKind.punct_comma and (frame.breaks() or self.clauses.*) => .line,
+            prev.token == TokenKind.punct_comma and frame == Frame.list => .space,
             kind == TokenKind.kw_where and mark.multiline => .line,
             prev.token == TokenKind.kw_where and self.clauses.* => .line,
             kind == TokenKind.punct_lbrace and self.clauses.* and not mark.compact => .line,
@@ -126,9 +146,9 @@ impl Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
 
     fn begin_token(*self, mark: Mark, gap: Gap) -> ![AllocErr, FormatErr] void {
         let kind = mark.kind;
-        self.after_block.* = kind == TokenKind.punct_rbrace and self.frame.* == Frame.block;
+        self.after_block.* = kind == TokenKind.punct_rbrace and (self.frame.* == Frame.block or self.frame.* == Frame.short_block);
         self.after_attribute.* = mark.attribute_end;
-        if is_close(kind) {
+        if mark.context_close or is_close(kind) {
             self.leave()!;
         }
         if (kind == TokenKind.punct_lbrace and not mark.compact) or kind == TokenKind.punct_semi or mark.member {
@@ -140,18 +160,28 @@ impl Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
         if self.lines.current.*.is_none() {
             self.lines.style.* = self.scope.style.*;
             self.lines.indent.* = if self.clauses.* { self.nested_indent()! } else { self.indent.* }
+            if self.clauses.* and mark.outcome {
+                let deeper = self.lines.indent.*.saturating_add(self.scope.style.tab_spaces.*.as(usize));
+                return error FormatErr.BudgetExceeded while deeper > 1_048_576usize;
+                self.lines.indent.* = deeper;
+            }
         }
         if mark.top {
             self.prev_import.* = mark.import;
+            self.prev_constant.* = mark.constant;
             self.prev_public.* = kind == TokenKind.kw_pub;
         }
         self.after_comment.* = false;
     }
 
     fn print_token(*self, i: usize) -> ![AllocErr, FormatErr] usize {
-        let mark = self.mark(i);
+        var mark = self.mark(i);
+        if mark.kind == TokenKind.kw_where {
+            let remaining = self.scope.style.max_width.*.as(usize).saturating_sub(self.lines.column.*);
+            mark.multiline = mark.multiline or mark.width.saturating_add(3usize) > remaining;
+        }
         let edge = mark.edge(self.after_dot());
-        let gap = self.separator(edge, i);
+        let gap = self.separator(edge, i, mark);
         self.begin_token(mark, gap)!;
         let keep = self.scope.keep_next.*;
         self.scope.keep_next.* = Keep.format;
@@ -161,7 +191,7 @@ impl Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
             self.last_end.* = self.end(mark.end);
             return mark.end;
         }
-        if is_open(mark.kind) {
+        if mark.context_open or is_open(mark.kind) {
             let frame = groups.frame(mark, self.scope.style.*, self.lines.column.*);
             self.enter(frame)!;
         }

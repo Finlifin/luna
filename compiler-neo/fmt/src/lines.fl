@@ -81,6 +81,14 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
         self.current.* = self.docs.concat(doc, part)!;
     }
 
+    fn paragraph(*self) -> ![AllocErr, FormatErr] void {
+        self.finish("")!;
+        self.drain()!;
+        if not self.output.is_empty() {
+            self.output.try_push_str(self.newline())!;
+        }
+    }
+
     fn text(*self, value: str, gap: Gap) -> ![AllocErr, FormatErr] void
     where
         outcomes
@@ -90,22 +98,25 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
                 and kill(self.output.buffer(), self.pending.buffer(), .heap)
                 and system(),
     {
-        if gap == Gap.line or gap == Gap.paragraph {
+        if gap == Gap.line {
             self.finish("")!;
         }
         if gap == Gap.paragraph {
-            self.drain()!;
-            if not self.output.is_empty() {
-                self.output.try_push_str(self.newline())!;
-            }
+            self.paragraph()!;
         }
         if self.current.*.is_none() {
             self.column.* = self.indent.*;
         } else {
-            if gap == Gap.space or gap == Gap.soft {
+            if gap == Gap.space or gap == Gap.soft or gap == Gap.continuation {
                 self.column.* = self.column.*.saturating_add(1usize);
             }
             gap match {
+                .continuation => {
+                    self.append(self.docs.line()!)!;
+
+                    -- Subsequent argument groups can fit after a soft break.
+                    self.column.* = self.indent.*.saturating_add(self.style.tab_spaces.*.as(usize));
+                },
                 .space => self.append(self.docs.try_text(" ")!)!,
                 .soft => {
                     self.append(self.docs.line()!)!;

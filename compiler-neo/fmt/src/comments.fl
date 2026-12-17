@@ -13,11 +13,13 @@ use std.prelude.*;
 
 impl:render_trivia Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
     fn trivia(*self, pieces: Slice<TriviaPiece>) -> ![AllocErr, FormatErr] void {
+        var breaks = 0usize;
         var at_line = self.last.*.is_none();
         for i in 0usize..pieces.len() {
             let p = pieces[i].*;
             let text = self.slice(p.start.as(u64), p.end().as(u64));
             if p.kind == TriviaKind.newline {
+                breaks += 1usize;
                 at_line = true;
                 continue;
             }
@@ -27,14 +29,18 @@ impl:render_trivia Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 }
                 continue;
             }
+            if breaks > 1usize and not self.scope.off.* {
+                self.lines.paragraph()!;
+            }
+            breaks = 0usize;
             when {
                 at_line and p.kind == TriviaKind.fmt_directive => self.directive(p, text)!,
                 self.scope.off.* => {},
                 p.kind == TriviaKind.block_comment => self.block_comment(text, at_line)!,
                 else => self.comment(text, p.kind, at_line)!,
             }
+            self.after_comment.* = at_line or p.kind == TriviaKind.block_comment;
             at_line = false;
-            self.after_comment.* = true;
         }
     }
 

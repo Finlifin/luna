@@ -13,6 +13,7 @@ use unicode_kit.display_width;
 enum Frame {
     file,
     block,
+    short_block,
     object,
     path,
     list,
@@ -48,6 +49,27 @@ pure fn is_close(kind: TokenKind) -> bool {
     }
 }
 
+-- Walk clause extents, not raw commas. A default argument or outcome can
+-- have its own nested lists. Reuse the running column sum at the last token.
+fn start_where(marks: *Vec<Mark>, start: usize, column: usize) {
+    let head = marks.get_ref(start).unwrap();
+    var i = start + 1usize;
+    while i < marks.len() {
+        let clause = marks.get(i).unwrap();
+        if not clause.clause {
+            head.multiline.* = true;
+            return;
+        }
+        i = clause.end + 1usize;
+        if i == marks.len() or marks.get(i).unwrap().kind != TokenKind.punct_comma {
+            head.width.* = column;
+            marks.get_ref(i - 1usize).unwrap().where_start.* = start;
+            return;
+        }
+        i += 1usize;
+    }
+}
+
 fn measure(marks: *Vec<Mark>, input: str) {
     var stack = Vec<Group>.new();
     var column = 0usize;
@@ -63,7 +85,10 @@ fn measure(marks: *Vec<Mark>, input: str) {
                 column = column.saturating_add(1usize);
             }
         }
-        if is_open(mark.kind) {
+        if mark.kind == TokenKind.kw_where {
+            start_where(marks, i, column);
+        }
+        if mark.context_open or is_open(mark.kind) {
             stack.push(Group { start: i, column: column, comments: comments, commas: 0usize });
             if dot and mark.kind == TokenKind.punct_lbrace {
                 marks.get_ref(i).unwrap().path.* = true;
@@ -78,12 +103,16 @@ fn measure(marks: *Vec<Mark>, input: str) {
         if mark.kind == TokenKind.punct_comma and not stack.is_empty() {
             stack.get_ref(stack.len() - 1usize).unwrap().commas.* += 1usize;
         }
-        if is_close(mark.kind) and not stack.is_empty() {
+        if (mark.context_close or is_close(mark.kind)) and not stack.is_empty() {
             let open = stack.pop().unwrap();
             let head = marks.get_ref(open.start).unwrap();
             head.width.* = column - open.column;
             head.list.* = open.commas != 0usize;
             head.multiline.* = comments != open.comments or (previous.is_some() and previous.unwrap().token == TokenKind.punct_comma);
+        }
+        if mark.where_start is first? do {
+            let head = marks.get_ref(first).unwrap();
+            head.width.* = column.saturating_sub(head.width.*);
         }
         previous = edge;
     }
@@ -91,8 +120,11 @@ fn measure(marks: *Vec<Mark>, input: str) {
 
 fn frame(mark: Mark, style: FormatConfig, column: usize) -> Frame {
     let brace = mark.kind == TokenKind.punct_lbrace;
-    return .block while brace and not mark.compact and not mark.path;
     let width = style.max_width.as(usize);
+    if brace and not mark.compact and not mark.path {
+        return .short_block while mark.short_block and not mark.multiline and mark.width < width.saturating_sub(column);
+        return .block;
+    }
     let limit = style.use_small_heuristics match {
         .off => 0usize,
         .default_heur if brace and not mark.path => width * 35usize / 100usize,

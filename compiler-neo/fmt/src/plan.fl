@@ -21,12 +21,21 @@ struct Mark {
     prefix: bool = false,
     binary: bool = false,
     member: bool = false,
+    statement: bool = false,
+    short_block: bool = false,
+    outcome: bool = false,
+    constant: bool = false,
+    clause: bool = false,
+    where_start: ?usize = null,
     attribute_end: bool = false,
     path: bool = false,
     multiline: bool = false,
     list: bool = false,
     width: usize = 0usize,
     compact: bool = false,
+    context_open: bool = false,
+    context_close: bool = false,
+    after_turnstile: bool = false,
     verbatim: bool = false,
     top: bool = false,
     import: bool = false,
@@ -76,6 +85,7 @@ impl Mark {
             .expr_object or .pat_struct => self.compact.* = true,
             .item_macro_define or .item_macro_call or .expr_macro_call or .expr_token_buffer => self.verbatim.* = true,
             .item_use => self.import.* = true,
+            .item_const or .item_static => self.constant.* = true,
             _ => {},
         }
     }
@@ -125,6 +135,21 @@ fn plan(
         let end? = tree.last_token(id) else { continue; }
         let mark? = marks.get_ref(start.index()) else { continue; }
         mark.note(tag, end.index());
+
+        -- Contextual types can start and end with separated angle tokens.
+        -- Delimiter ownership comes from the node, independently of spacing.
+        if tag == AstTag.expr_ty_ctx_expr or tag == AstTag.expr_ty_ctx_pat {
+            mark.context_open.* = true;
+            if tag == AstTag.expr_ty_ctx_expr and tree.child_count(id) > 0usize {
+                let tail = tree.child(id, tree.child_count(id) - 1usize).unwrap();
+                let first = tree.first_token(tail).unwrap();
+                marks.get_ref(first.index()).unwrap().after_turnstile.* = true;
+            }
+            marks.get_ref(end.index()).unwrap().context_close.* = true;
+        }
+        if tag == AstTag.expr_quote_pat or tag == AstTag.expr_splice_expr or tag == AstTag.pat_splice {
+            marks.get_ref(end.index()).unwrap().context_close.* = true;
+        }
         if tag == AstTag.aux_attribute {
             marks.get_ref(end.index()).unwrap().attribute_end.* = true;
         }
@@ -133,11 +158,17 @@ fn plan(
                 marks.get_ref(op.index()).unwrap().binary.* = true;
             }
         }
-        if tag >= AstTag.clause_requires and tag <= AstTag.clause_param and start.index() != 0usize {
-            let before = marks.get_ref(start.index() - 1usize).unwrap();
-            if before.kind.* == TokenKind.kw_where and end.index() + 1usize < marks.len() {
-                before.multiline.* = marks.get(end.index() + 1usize).unwrap().kind == TokenKind.punct_comma;
-            }
+        mark.clause.* = tag >= AstTag.clause_requires and tag <= AstTag.clause_param;
+        if tag == AstTag.expr_block or tag == AstTag.expr_unsafe_block {
+            block_plan(tree, id, tag, start.index(), marks);
+        }
+        if tag == AstTag.expr_let or tag == AstTag.expr_var or tag == AstTag.expr_const_stmt {
+            guard_plan(tree, id, marks);
+        }
+        if tag == AstTag.clause_outcomes and tree.child_count(id) > 0usize {
+            let clause = tree.child(id, 0usize).unwrap();
+            let token = tree.first_token(clause).unwrap();
+            marks.get_ref(token.index()).unwrap().outcome.* = true;
         }
         if tag == AstTag.expr_ext_call or tag == AstTag.pat_ext_app {
             if tree.child(id, 0usize) is callee? do {
@@ -154,4 +185,40 @@ fn plan(
         head.top.* = true;
         head.end.* = item.token_end.index();
     }
+}
+
+fn block_plan(tree: *AstTree<map, file>, id: AstId, tag: AstTag, first: usize, marks: *Vec<Mark>) where quote map: *SourceMap, quote file: FileId {
+    for i in 0usize..tree.child_count(id) {
+        let child = tree.child(id, i).unwrap();
+        let token = tree.first_token(child).unwrap();
+        marks.get_ref(token.index()).unwrap().statement.* = true;
+    }
+    return while tree.child_count(id) != 1usize;
+    let open = if tag == AstTag.expr_unsafe_block { first + 1usize } else { first }
+    return while open == 0usize;
+    let prefix = marks.get(open - 1usize).unwrap().kind;
+    return while prefix != TokenKind.punct_fat_arrow and prefix != TokenKind.kw_unsafe;
+    let end = tree.last_token(id).unwrap().index();
+    return while end == 0usize or marks.get(end - 1usize).unwrap().kind == TokenKind.punct_semi;
+    marks.get_ref(open).unwrap().short_block.* = true;
+}
+
+-- Only a binding's own fallback block may be flattened here. An ordinary
+-- if/else chain must choose its layout consistently across both branches.
+fn guard_plan(tree: *AstTree<map, file>, id: AstId, marks: *Vec<Mark>) where quote map: *SourceMap, quote file: FileId {
+    let count = tree.child_count(id);
+    return while count < 2usize;
+    let fallback = tree.child(id, count - 1usize).unwrap();
+    return while tree.tag(fallback) != .expr_block or tree.child_count(fallback) != 1usize;
+    let start = tree.first_token(fallback).unwrap().index();
+    return while start < 2usize or marks.get(start - 1usize).unwrap().kind != TokenKind.kw_else;
+
+    -- The initializer and fallback form a single short group. An initializer
+    -- with a statement block already forces a break before its closing brace.
+    if marks.get(start - 2usize).unwrap().kind == TokenKind.punct_rbrace {
+        let init = tree.child(id, count - 2usize).unwrap();
+        let tag = tree.tag(init).unwrap();
+        return while tag != AstTag.expr_object and tag != AstTag.expr_ext_call;
+    }
+    marks.get_ref(start).unwrap().short_block.* = true;
 }
