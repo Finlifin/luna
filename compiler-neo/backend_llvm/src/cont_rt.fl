@@ -171,9 +171,14 @@ fn switch_aarch64() -> str {
     }
 }
 
+-- The custom callback ABI is std.runtime.stack_pool's four arguments.
+-- In particular a zero request lets a bounded pool choose its own slot
+-- capacity. Its opaque receipt survives even when the original table dies.
 fn pool() -> str {
 @builtin.str.raw {
     %pool = type { ptr, ptr, ptr }
+    %receipt = type { i64, i64, i64 }
+    declare i64 @pthread_self() nounwind
     %ctx = type { ptr, ptr, ptr, i32, i32, ptr, i64, ptr, ptr }
     %node = type { ptr, ptr, ptr, i32, i32 }
     @slots = internal global [16 x ptr] zeroinitializer, align 64
@@ -192,7 +197,7 @@ fn pool() -> str {
         ret ptr %old
     }
 
-    define ptr @flurry_stack_acquire(ptr %table, i64 %request, ptr %out_n) nounwind {
+    define ptr @flurry_stack_acquire(ptr %table, i64 %request, ptr %out_n, ptr %receipt) nounwind {
     entry:
         %zero = icmp eq i64 %request, 0
         %n = select i1 %zero, i64 262144, i64 %request
@@ -202,7 +207,7 @@ fn pool() -> str {
         %alloc = load ptr, ptr %table
         %p = getelementptr %pool, ptr %table, i32 0, i32 2
         %owner = load ptr, ptr %p
-        %mem = call ptr %alloc(ptr %owner, i64 %n, ptr %out_n)
+        %mem = call ptr %alloc(ptr %owner, i64 %request, ptr %out_n, ptr %receipt)
         ret ptr %mem
     system:
         %huge = icmp ugt i64 %n, 9223372036854775807
@@ -249,7 +254,7 @@ fn pool() -> str {
         ret ptr null
     }
 
-    define void @flurry_stack_release(ptr %table, ptr %stack, i64 %size) nounwind {
+    define void @flurry_stack_release(ptr %table, ptr %stack, i64 %size, ptr %receipt) nounwind {
     entry:
         %custom = icmp ne ptr %table, null
         br i1 %custom, label %invoke, label %system
@@ -258,7 +263,7 @@ fn pool() -> str {
         %q = getelementptr %pool, ptr %table, i32 0, i32 2
         %release = load ptr, ptr %p
         %owner = load ptr, ptr %q
-        call void %release(ptr %owner, ptr %stack, i64 %size)
+        call void %release(ptr %owner, ptr %stack, i64 %size, ptr %receipt)
         ret void
     system:
         %cache = icmp eq i64 %size, 262144
@@ -362,7 +367,7 @@ fn osdcu() -> str {
 -}
 fn continuations() -> str {
 @builtin.str.raw {
-    %cont = type { ptr, ptr, ptr, ptr, ptr, i64, ptr, i64, %pool, %ctx, i32, ptr, ptr, i64, i64, ptr }
+    %cont = type { ptr, ptr, ptr, ptr, ptr, i64, ptr, i64, %pool, %ctx, i32, ptr, ptr, i64, i64, ptr, %receipt, i64 }
 
     define internal void @retire(ptr %k) nounwind {
         %bp = getelementptr %cont, ptr %k, i32 0, i32 6
@@ -376,7 +381,11 @@ fn continuations() -> str {
         %acquire = extractvalue %pool %table, 0
         %custom = icmp ne ptr %acquire, null
         %pool = select i1 %custom, ptr %snapshot, ptr null
-        call void @flurry_stack_release(ptr %pool, ptr %base, i64 %bytes)
+        %rp = getelementptr %cont, ptr %k, i32 0, i32 16
+        %receipt = load %receipt, ptr %rp
+        %saved = alloca %receipt
+        store %receipt %receipt, ptr %saved
+        call void @flurry_stack_release(ptr %pool, ptr %base, i64 %bytes, ptr %saved)
         ret void
     }
 
@@ -434,7 +443,54 @@ fn continuations() -> str {
         ret i64 %op
     }
 
+    define i64 @flurry_cont_origin_thread_id(ptr %k) nounwind {
+        %slot = getelementptr %cont, ptr %k, i32 0, i32 17
+        %id = load i64, ptr %slot
+        ret i64 %id
+    }
+
+    define i1 @flurry_cont_crosses_c_frame(ptr %k) nounwind {
+    entry:
+        br label %stack
+    stack:
+        %frame = phi ptr [%k, %entry], [%child, %next]
+        %head = getelementptr %cont, ptr %frame, i32 0, i32 9
+        %first = load ptr, ptr %head
+        br label %step
+    step:
+        %node = phi ptr [%first, %stack], [%prev, %scan]
+        %empty = icmp eq ptr %node, null
+        br i1 %empty, label %next, label %scan
+    scan:
+        %tag = getelementptr %node, ptr %node, i32 0, i32 4
+        %kind = load i32, ptr %tag
+        %prev = load ptr, ptr %node
+        switch i32 %kind, label %yes [i32 0, label %step i32 1, label %next]
+    next:
+        %cp = getelementptr %cont, ptr %frame, i32 0, i32 15
+        %child = load ptr, ptr %cp
+        %last = icmp eq ptr %child, null
+        br i1 %last, label %no, label %stack
+    yes:
+        ret i1 true
+    no:
+        ret i1 false
+    }
+
+    define internal void @check_owner(ptr %k) nounwind {
+        %origin = call i64 @flurry_cont_origin_thread_id(ptr %k)
+        %caller = call i64 @pthread_self()
+        %valid = icmp eq i64 %origin, %caller
+        br i1 %valid, label %ok, label %invalid
+    invalid:
+        call void @llvm.trap()
+        unreachable
+    ok:
+        ret void
+    }
+
     define internal void @claim(ptr %k) nounwind {
+        call void @check_owner(ptr %k)
         %state = getelementptr %cont, ptr %k, i32 0, i32 10
         %pair = cmpxchg ptr %state, i32 1, i32 0 acq_rel acquire
         %won = extractvalue {i32, i1} %pair, 1
@@ -602,6 +658,7 @@ fn drive() -> str {
     }
 
     define ptr @flurry_cont_continue(ptr %k, ptr %out, ptr %ctx) nounwind {
+        call void @check_owner(ptr %k)
         %state = getelementptr %cont, ptr %k, i32 0, i32 10
         %pair = cmpxchg ptr %state, i32 4, i32 0 acq_rel acquire
         %won = extractvalue {i32, i1} %pair, 1
@@ -628,26 +685,33 @@ fn drive() -> str {
         %pool = load ptr, ptr %poolslot
         %capacity = alloca i64, align 8
         store i64 0, ptr %capacity
-        %zero = icmp eq i64 %need, 0
-        %want = select i1 %zero, i64 262144, i64 %need
-        %base = call ptr @flurry_stack_acquire(ptr %pool, i64 %want, ptr %capacity)
+        %receipt = alloca %receipt
+        store %receipt zeroinitializer, ptr %receipt
+        %base = call ptr @flurry_stack_acquire(ptr %pool, i64 %need, ptr %capacity, ptr %receipt)
         %null = icmp eq ptr %base, null
         br i1 %null, label %oom, label %check
     check:
         %len = load i64, ptr %capacity
-        %small = icmp ult i64 %len, %want
-        %minimum = icmp ult i64 %len, 8192
-        %end = sub i64 %len, 4608
+        %small = icmp ult i64 %len, %need
+        %frame = load i64, ptr @switch_frame_bytes
+        %header = add i64 %frame, 768
+        %minimum = icmp ult i64 %len, %header
+        %end = sub i64 %len, %header
         %outside = icmp ugt i64 %bn, %end
         %low = ptrtoint ptr %base to i64
         %high = add i64 %low, %len
         %wraps = icmp ult i64 %high, %low
         %bad_a = or i1 %small, %minimum
         %bad_b = or i1 %outside, %wraps
-        %bad = or i1 %bad_a, %bad_b
+        %bad_c = or i1 %bad_a, %bad_b
+        %top_slot = load i64, ptr %receipt
+        %wrong = icmp ne i64 %top_slot, %high
+        %custom = icmp ne ptr %pool, null
+        %wrong_top = and i1 %custom, %wrong
+        %bad = or i1 %bad_c, %wrong_top
         br i1 %bad, label %release, label %build
     release:
-        call void @flurry_stack_release(ptr %pool, ptr %base, i64 %len)
+        call void @flurry_stack_release(ptr %pool, ptr %base, i64 %len, ptr %receipt)
         br label %oom
     oom:
         ret ptr inttoptr (i64 1 to ptr)
@@ -658,7 +722,6 @@ fn drive() -> str {
         %buf = sub i64 %record, %bn
         %top = and i64 %buf, -16
         %b = inttoptr i64 %top to ptr
-        %frame = load i64, ptr @switch_frame_bytes
         %below = sub i64 0, %frame
         %sp = getelementptr i8, ptr %b, i64 %below
         call void @llvm.memset.p0.i64(ptr %sp, i8 0, i64 %frame, i1 false)
@@ -690,9 +753,14 @@ fn drive() -> str {
         store ptr %k, ptr %active
         store i64 %id, ptr %task_id
         store ptr %envp, ptr %ev
-        %custom = icmp ne ptr %pool, null
+        %tid = call i64 @pthread_self()
+        %ts = getelementptr %cont, ptr %k, i32 0, i32 17
+        store i64 %tid, ptr %ts
         br i1 %custom, label %copy, label %run
     copy:
+        %ticket = load %receipt, ptr %receipt
+        %rp = getelementptr %cont, ptr %k, i32 0, i32 16
+        store %receipt %ticket, ptr %rp
         %origin = load %pool, ptr %pool
         store %pool %origin, ptr %table
         store ptr %table, ptr %owner
