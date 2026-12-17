@@ -1,6 +1,6 @@
 use body.{Body, Predicate, ValueType}
 use fl3;
-use frontend.Program;
+use frontend.{Program, c_layout}
 use lexer.identifier;
 use llvm_kit.{BasicBlock, Context, Function, IntPredicate, Llvm, LlvmErr, StackSlot, TargetMachine, Value}
 use manifest.Package;
@@ -33,6 +33,7 @@ enum Representation {
 derive Clone, Copy for Representation;
 
 struct Layouts {
+    words: Vec<?llvm_kit.Type>,
     pointer: llvm_kit.Type,
     environment: llvm_kit.Type,
     unions: Vec<?fl3.Digest>,
@@ -46,6 +47,27 @@ struct Layouts {
 }
 
 impl Layouts {
+    fn boundary(*self, ty: ValueType, c_abi: bool) -> &self llvm_kit.Type {
+        if c_abi {
+            let .nominal(id) = ty else { return self.get(ty); }
+            return self.words[id].*.unwrap();
+        }
+        self.get(ty)
+    }
+
+    -- Reuse one aligned entry-block slot. Each conversion finishes
+    -- before the next begins, even when several arguments are packed.
+    fn transfer(*self, builder: *llvm_kit.Builder, scratch: ?StackSlot, ty: ValueType, value: Value, pack: bool) -> &value &scratch !LlvmErr Value {
+        let .nominal(id) = ty else { return value; }
+        let slot? = scratch else { return error LlvmErr.Malformed; }
+        let word? = self.words[id].* else { return error LlvmErr.Malformed; }
+        let record = self.resolve(id);
+        let source = unsafe { builder.indirect(slot.address(), if pack { record } else { word }) }!;
+        let target = unsafe { builder.indirect(slot.address(), if pack { word } else { record }) }!;
+        builder.store(source, value)!;
+        builder.load(target)!
+    }
+
     fn resolve(*self, id: usize) -> &self llvm_kit.Type {
         self.types[id].*.unwrap() match {
             .direct(ty) => ty,
@@ -115,11 +137,22 @@ fn lower(
     let instance = plan.instances[index];
     var call_index = 0usize;
     let f = functions[index].*;
+    let c_abi = program.decls[instance.function.*].c_abi.*;
     let offset = instance.inputs.len().as(u32);
     let blocks = Vec<BasicBlock>.new();
     blocks.push(f.entry());
     for i in 1usize..body.blocks.len() {
         blocks.push(f.block());
+    }
+    var scratch: ?StackSlot = null;
+    if c_abi or not instance.calls.is_empty() {
+        for i in 0usize..body.types.len() {
+            let .nominal(id) = body.types[i].* else { continue; }
+            if layout.words[id].*.is_some() {
+                scratch = f.stack_slot(layout.integers[3usize].*)!;
+                break;
+            }
+        }
     }
     let slots = Vec<StackSlot>.new();
     for i in 0usize..body.slots.len() {
@@ -235,7 +268,10 @@ fn lower(
                     ty,
                 ) =>
                     instance.operands[j].* match {
-                        .runtime(position) => f.parameter(position.as(u32))!,
+                        .runtime(position) => {
+                            let raw = f.parameter(position.as(u32))!;
+                            if c_abi { layout.transfer(builder.ref, scratch, ty, raw, false)! } else { raw }
+                        },
                         .integer(bits) => f.constant_of(layout.get(ty), bits)!,
                         .boolean(b) => f.boolean(b),
                         .text(id) => {
@@ -367,6 +403,7 @@ fn lower(
                     }
                     let target = instance.calls[call_index].*;
                     call_index += 1usize;
+                    let foreign = program.decls[plan.instances[target].function.*].c_abi.*;
                     let args = Vec<Value>.new();
                     for j in 0usize..count {
                         plan.instances[target].operands[j].* match {
@@ -374,7 +411,8 @@ fn lower(
                             _ => continue,
                         }
                         let arg = body.args[first + j].*;
-                        args.push(values[arg].*.unwrap());
+                        let input = values[arg].*.unwrap();
+                        args.push(if foreign { layout.transfer(builder.ref, scratch, body.types[arg].*, input, true)! } else { input });
                     }
                     if program.decls[plan.instances[target].function.*].row.*.is_some() {
                         callback match {
@@ -400,7 +438,8 @@ fn lower(
                         values.push(null);
                         continue;
                     }
-                    builder.call(callee, args.as_slice())!
+                    let raw = builder.call(callee, args.as_slice())!;
+                    if foreign { layout.transfer(builder.ref, scratch, result, raw, false)! } else { raw }
                 },
             }
             values.push(value);
@@ -411,7 +450,7 @@ fn lower(
             .jump(dest) => builder.branch(blocks[dest].*)!,
             .ret(value) => {
                 values[value].* match {
-                    result? => builder.ret(result)!,
+                    result? => builder.ret(if c_abi { layout.transfer(builder.ref, scratch, parent_result, result, true)! } else { result })!,
                     null => builder.ret_void()!,
                 }
             },
@@ -431,11 +470,13 @@ pub fn compile(
     let width = inline if build.target.is_64_bit() { 64u32 } else { 32u32 }
     let size = ctx.integer(width)!;
     let fields = [ctx.pointer(), size];
+    let words = Vec<?llvm_kit.Type>.new();
     let types = Vec<?Representation>.new();
     let tags = Vec<Vec<u64>>.new();
     let tag_types = Vec<?llvm_kit.Type>.new();
     let unions = Vec<?fl3.Digest>.new();
     for i in 0usize..program.scope.definitions.len() {
+        words.push(null);
         types.push(null);
         unions.push(null);
         tag_types.push(null);
@@ -454,6 +495,7 @@ pub fn compile(
     let machine = TargetMachine.host(api.ref)!;
     let prefix = [ctx.pointer(), ctx.integer(8u32)!];
     let layout = Layouts {
+        words: words,
         pointer: ctx.pointer(),
         environment: ctx.structure(prefix.as_slice())!,
         unions: unions,
@@ -522,6 +564,14 @@ pub fn compile(
             ctx.integer(width.unwrap())!
         }
         layout.types[id].* = Representation.direct(ty);
+        let .declared(head) = instance.origin.* else { continue; }
+        continue while not program.scope.templates[head].c_abi.*;
+        let (size, align)? = c_layout(program.scope, .nominal(id)) else { continue; }
+        let actual = machine.layout(ty)!;
+        if actual.size != size.as(u64) or actual.alignment != align.as(u32) {
+            return error LlvmErr.Malformed;
+        }
+        layout.words[id].* = ctx.integer(size.as(u32) * 8u32)!;
     }
     let module = ctx.module("luna")!;
     emit(files, program, packages, module.ref, layout.ref)!;
@@ -573,7 +623,7 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
             inputs.push(layout.pointer.*);
         }
         for j in 0usize..types.len() {
-            inputs.push(layout.get(types[j].*));
+            inputs.push(layout.boundary(types[j].*, d.c_abi));
         }
 
         if d.handler {
@@ -767,7 +817,7 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
             let external = if d.result == ValueType.unit {
                 module.procedure(name, inputs.as_slice())!
             } else {
-                module.declare(name, layout.get(d.result), inputs.as_slice())!
+                module.declare(name, layout.boundary(d.result, true), inputs.as_slice())!
             }
             functions.push(external);
             continue;

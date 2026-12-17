@@ -1629,6 +1629,25 @@ fn main() -> i32 { take(42, .flag = false) }
     "negative_overflow": ("fn main() -> i32 { -2147483649i32 }", None),
     "negative_unsigned": ("fn main() -> i32 { let n = 1u32; (-n).as(i32) }", None),
     "negative_value": ("fn main() -> i32 { let n = -20; -(n - 22) }", 42),
+    "c_record_div": ("""^attrs.abi(.c)
+struct Parts { quot: i32, rem: i32 }
+^attrs.abi(.c)
+unsafe fn div(a: i32, b: i32) -> Parts;
+fn main() -> i32 {
+    let p = unsafe { div(83, 2) }
+    p.quot + p.rem
+}
+""", 42),
+    "c_record_pointer": ("""^attrs.abi(.c)
+struct PollFd { fd: i32, events: i16, revents: i16 }
+^attrs.abi(.c)
+unsafe fn poll(p: *PollFd, count: usize, timeout: i32) -> i32;
+fn main() -> i32 {
+    var p = PollFd { fd: -1, events: 0i16, revents: 1i16 }
+    let n = unsafe { poll(p.ref, 1usize, 0) }
+    if n == 0 and p.revents == 0i16 { 42 } else { 1 }
+}
+""", 42),
     "c_import_dynamic": ("""mod dl {
     ^attrs.abi(.c) pub unsafe fn dlopen(filename: usize, flags: i32) -> usize;
     ^attrs.abi(.c) pub unsafe fn dlclose(handle: usize) -> i32;
@@ -2258,6 +2277,42 @@ def compare(reference, candidate, work):
         print(f"{name}: {'rejected' if expected is None else expected}")
 
 
+def check_c_records(reference, candidate, work):
+    source = work / "records.fl"
+    source.write_text("""^attrs.abi(.c)
+pub struct Record { tag: u8, number: i32 }
+^attrs.abi(.c)
+pub fn adjust(x: Record) -> Record {
+    Record { tag: x.tag, number: x.number + 1 }
+}
+^attrs.abi(.c)
+unsafe fn relay(x: Record) -> Record;
+fn main() -> i32 {
+    let result = unsafe { relay(Record { tag: 7u8, number: 40 }) }
+    if result.tag == 8u8 { result.number } else { 1 }
+}
+""")
+    peer = work / "relay.c"
+    peer.write_text("""#include <stdint.h>
+typedef struct { uint8_t tag; int32_t number; } Record;
+extern Record adjust(Record);
+Record relay(Record r) {
+    if (r.tag != 7 || r.number != 40) return (Record){0};
+    Record reply = adjust(r);
+    return (Record){reply.tag + 1, reply.number + 1};
+}
+""")
+    for label, compiler in (("rust", reference), ("flurry", candidate)):
+        obj = work / f"records-{label}.o"
+        exe = obj.with_suffix(".exe")
+        flags = ["--cache-dir", work / "cache"] if label == "rust" else []
+        run(compiler, "build", source, "--sysroot", "library", "--emit", "object", "-o", obj, *flags).check_returncode()
+        run("clang", "-O2", obj, peer, "-o", exe).check_returncode()
+        result = run(exe)
+        if result.returncode != 42:
+            raise RuntimeError(f"{label}: C record round trip failed: {result}")
+
+
 def check_provider(candidate, work):
     # Keep the declaration path intact. Only the evaluated marker changes.
     root = work / "sysroot"
@@ -2317,6 +2372,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
         compare(args.reference.resolve(), args.candidate.resolve(), Path(directory))
+        check_c_records(args.reference.resolve(), args.candidate.resolve(), Path(directory))
         check_provider(args.candidate.resolve(), Path(directory))
         check_locations(args.candidate.resolve(), Path(directory))
         check_linking(args.candidate.resolve(), Path(directory))

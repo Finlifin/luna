@@ -222,6 +222,14 @@ Internal functions use fastcc and FL3 symbols for versioned and unversioned root
 packages with fixed scalar signatures. Source diagnostics include filenames, lines, Unicode columns and byte offsets. The full type and resource system, other CLI modes and compiling
 this package with its own output remain open.
 
+The evaluated `^attrs.abi(.c)` attribute selects C imports and exports.
+On Linux x86-64, a marked record of integers, pointers and nested marked
+records can cross by value when its size is 1, 2, 4 or 8 bytes. The backend
+checks field-based size and alignment against LLVM target data, then packs
+or unpacks one integer register at the C boundary. Internal calls retain
+record types. Larger records can be passed by pointer. Multiple register
+classes, indirect aggregate returns and floating-point fields remain open.
+
 Executable builds and runs pass the native object to `LUNA_CC` (default
 `cc`) for linking. A private directory under the system temporary directory
 holds the intermediate object and the executable for `run`. Its owner removes

@@ -168,6 +168,7 @@ struct Local {
 derive Clone, Copy for Local;
 
 pub enum Site {
+    record(usize),
     function(usize),
     strategy(usize),
     enumeration(usize),
@@ -1260,7 +1261,11 @@ impl Table {
                 let value = fields[j].value.*;
                 continue while not key.starts_with("__flurry_");
                 if key == "__flurry_abi" {
-                    let .function(_) = attachment.site.* else { s.reject(pos, "expected function ABI target"); }
+                    attachment.site.* match {
+                        .function(_) => {},
+                        .record(index) => scope.templates[index].c_abi.* = true,
+                        _ => s.reject(pos, "unsupported ABI target"),
+                    }
                     if value.kind != Kind.symbol or value.optional {
                         s.reject(pos, "expected ABI symbol");
                     }
@@ -1290,6 +1295,7 @@ impl Table {
                             defaults.push(index);
                         }
                     },
+                    .record(_) => s.reject(pos, "unsupported record attribute"),
                     .enumeration(index) => {
                         if key != "__flurry_intrinsic_enum" {
                             s.reject(pos, "unsupported enum attribute");

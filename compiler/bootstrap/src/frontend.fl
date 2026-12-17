@@ -685,6 +685,11 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
             }
             attribute match {
                 pos? => {
+                    if not nested and take(s, p.ref, "struct") {
+                        stage.attach(owner, pos, .record(scope.templates.len()));
+                        p = scope.definition(stage.ref, s, p, owner, access, true);
+                        continue;
+                    }
                     if not nested and take(s, p.ref, "enum") {
                         stage.attach(owner, pos, .enumeration(scope.templates.len()));
                         p = scope.definition(stage.ref, s, p, owner, access, false);
@@ -1525,11 +1530,11 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 s.reject(sig.start.*, "expected monomorphic C function");
             }
             for k in first..params.len() {
-                if parameters[k].early.* or parameters[k].variadic.* or not c_scalar(params[k].*) {
+                if parameters[k].early.* or parameters[k].variadic.* or not c_input(scope.ref, params[k].*) {
                     s.reject(sig.start.*, "unsupported C parameter");
                 }
             }
-            if result != ValueType.unit and not c_scalar(result) {
+            if result != ValueType.unit and not c_input(scope.ref, result) {
                 s.reject(sig.start.*, "unsupported C result");
             }
         }
@@ -5605,11 +5610,47 @@ fn roots(scope: *Namespace, body: *Body, paths: *Paths, value: usize, .access: b
     origins
 }
 
--- Follow calls from every pure obligation, including unused bodies.
-fn c_scalar(ty: ValueType) -> bool {
+-- The direct SysV integer class fits in one eightbyte. Preserve each
+-- nested field's natural alignment, including trailing record padding.
+pub fn c_layout(scope: *Namespace, ty: ValueType) -> ?Tuple<usize, usize> {
+    ty match {
+        .integer(kind) => {
+            let width = kind.width().as(usize) / 8usize;
+            (width, width)
+        },
+        .pointer(_) => (8usize, 8usize),
+        .nominal(id) => {
+            return null while not scope.declaration(id).c_abi.*;
+            let fields = scope.definitions[id].fields;
+            var size = 0usize;
+            var align = 1usize;
+            for i in 0usize..fields.len() {
+                let (n, a)? = c_layout(scope, fields[i].*) else { return null; }
+                size = (size + a - 1usize) / a * a + n;
+                return null while size > 8usize;
+                if a > align {
+                    align = a;
+                }
+            }
+            return null while size == 0usize;
+            ((size + align - 1usize) / align * align, align)
+        },
+        _ => null,
+    }
+}
+
+fn c_input(scope: *Namespace, ty: ValueType) -> bool {
     ty match {
         .integer(kind) => kind.width() >= 32u32,
         .pointer(_) => true,
+        .nominal(_) => {
+            inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+                let (size, _)? = c_layout(scope, ty) else { return false; }
+                size == 1usize or size == 2usize or size == 4usize or size == 8usize
+            } else {
+                false
+            }
+        },
         _ => false,
     }
 }

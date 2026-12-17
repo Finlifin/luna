@@ -806,6 +806,7 @@ struct VariantGroup {
 }
 
 pub struct Template {
+    c_abi: bool,
     intrinsic: bool,
     groups: Vec<VariantGroup>,
     labels: Vec<Vec<String>>,
@@ -1810,6 +1811,7 @@ impl Namespace {
         }
         self.headers.push(Header { parent: null, owner: owner, params: params, body: TypeBody.nominal(self.templates.len()) });
         let decl = Template {
+            c_abi: false,
             intrinsic: false,
             groups: Vec<VariantGroup>.new(),
             labels: Vec<Vec<String>>.new(),
