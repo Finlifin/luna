@@ -77,7 +77,7 @@ test cache_requires_the_exact_input_key_and_checked_reference {
     let machine = luna_base.TargetSpec.host_x86_64_linux();
     var first = Fcu<>.new(machine);
     let id = first.ref.decls.add();
-    std.panic.assert(first.ref.decls.set_signature(id, luna_pool.TermId.TY_U32));
+    std.panic.assert(first.ref.decls.set_signature(id, luna_pool.TypeId.from_term(first.ref.pool, luna_pool.TermId.TY_U32).unwrap()));
     let input = Digest256.ZERO;
     let image = publish_cache_entry(first.ref, PackageId.new(0u16).unwrap(), dir.as_str(), input).unwrap();
     var hot = Fcu<>.new(machine);

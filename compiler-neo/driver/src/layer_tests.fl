@@ -47,7 +47,9 @@ impl Task for SignatureJob {
                         let frame = fcu.pool.intern(RawTermTag.NOMINAL_NULLARY, decl.raw_u32(), empty.as_slice(), .local = local);
                         let words = [frame.raw_u32(), 1u32, frame.raw_u32(), 0u32];
                         let signature = fcu.pool.intern(RawTermTag.FUNCTION, 0u32, words.as_slice(), .local = local);
-                        std.panic.assert(fcu.decls.set_signature(DeclId.new(key.id).unwrap(), signature));
+                        std
+                            .panic
+                            .assert(fcu.decls.set_signature(DeclId.new(key.id).unwrap(), luna_pool.TypeId.from_term(fcu.pool, signature).unwrap()));
                         let digest = Digest128.hash_bytes(fcu.pool.content_hash(signature).to_le_bytes().as_slice());
                         UnitResult { handle: signature.raw_u32(), digest: digest }
                     },
@@ -90,7 +92,7 @@ fn symbol_record(fc: *Fcu<>, text: str) -> DeclId {
     let words = [1u32, sym.raw_u32(), TermId.TY_I32.raw_u32()];
     let record = fc.pool.intern_checked(RawTermTag.RECORD, 0u32, words.as_slice()).unwrap();
     let fields = [fc.pool.alloc_term(RawTermTag.VAL_STR, sym.raw_u32()), fc.pool.alloc_term(RawTermTag.VAL_SYMBOL, sym.raw_u32())];
-    std.panic.assert(fc.decls.set_signature(decl, record));
+    std.panic.assert(fc.decls.set_signature(decl, luna_pool.TypeId.from_term(fc.pool, record).unwrap()));
     std.panic.assert(fc.decls.set_fields(decl, fields.as_slice()));
     decl
 }
@@ -137,7 +139,7 @@ fn produce(path: str, workers: usize) -> !FlimgErr Tuple<Digest256, Digest128, D
     }
     let frame = producer.ref.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, record.raw_u32());
     let ty = TypeRef.pure_core(frame);
-    std.panic.assert(producer.ref.decls.set_signature(record, frame));
+    std.panic.assert(producer.ref.decls.set_signature(record, luna_pool.TypeId.from_term(producer.ref.pool, frame).unwrap()));
     let fields = [TermId.TY_U8, TermId.TY_U32];
     std.panic.assert(producer.ref.decls.set_fields(record, fields.as_slice()));
     var layouts = PoolLayoutWorld<>.new(producer.ref.pool);
@@ -293,7 +295,7 @@ fn extend_package(source: str, key: Digest256, output: str) -> !FlimgErr Digest2
     let batch = fc.ref.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, owner.raw_u32());
     let fields = [TermId.TY_U8, original];
     std.panic.assert(fc.ref.decls.set_fields(owner, fields.as_slice()));
-    std.panic.assert(fc.ref.decls.set_signature(owner, batch));
+    std.panic.assert(fc.ref.decls.set_signature(owner, luna_pool.TypeId.from_term(fc.ref.pool, batch).unwrap()));
     var index = ImplIndexBuilder.new();
     let types = [original];
     let assoc_types = index.terms(types.as_slice());

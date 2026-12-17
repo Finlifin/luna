@@ -48,7 +48,7 @@ fn provide_header(pt: *PerThread<fc>, input: UnitInput, id: DeclId, kind: AnalUn
         _ => return error QueryErr.Failed,
     }
     let signature? = luna_pool.TypeId.from_term(fc.pool, sig) else { return error QueryErr.Failed; }
-    return error QueryErr.Failed while not fc.decls.set_signature(id, signature.term());
+    return error QueryErr.Failed while not fc.decls.set_signature(id, signature);
     product(fc, sig)
 }
 

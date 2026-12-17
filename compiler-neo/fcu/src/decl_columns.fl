@@ -23,7 +23,7 @@ struct DeclColumns {
     synth: Vec<SynthDeclKey>,
     meta: Vec<DeclMeta>,
     sources: Vec<?DeclSource>,
-    signatures: Vec<?TermId>,
+    signatures: Vec<?luna_pool.TypeId>,
     values: Vec<?TermId>,
     summaries: Vec<?FnVerificationSummary>,
     layouts: Vec<?TypeLayout>,
@@ -42,7 +42,7 @@ impl DeclColumns {
             synth: Vec<SynthDeclKey>.new(),
             meta: Vec<DeclMeta>.new(),
             sources: Vec<?DeclSource>.new(),
-            signatures: Vec<?TermId>.new(),
+            signatures: Vec<?luna_pool.TypeId>.new(),
             values: Vec<?TermId>.new(),
             summaries: Vec<?FnVerificationSummary>.new(),
             layouts: Vec<?TypeLayout>.new(),
@@ -127,10 +127,10 @@ impl DeclColumns {
 
     fn signature(*self, id: DeclId) -> ?TermId {
         let i? = self.local_index(id) else { return null; }
-        self.signatures.get(i).unwrap()
+        self.signatures.get(i).unwrap()?.term()
     }
 
-    fn set_signature(*self, id: DeclId, core: TermId) -> bool {
+    fn set_signature(*self, id: DeclId, core: luna_pool.TypeId) -> bool {
         let i? = self.local_index(id) else { return false; }
         self.signatures[i].* = core;
         true

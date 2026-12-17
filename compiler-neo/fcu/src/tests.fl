@@ -87,7 +87,7 @@ fn publish_declarations(dir: str) -> !FlimgErr void {
         }
         let owner = original.ref.decls.add(.name = name, .exported = true);
         let item = original.ref.decls.add();
-        std.panic.assert(original.ref.decls.set_signature(owner, sig));
+        std.panic.assert(original.ref.decls.set_signature(owner, luna_pool.TypeId.from_term(original.ref.pool, sig).unwrap()));
         std.panic.assert(original.ref.decls.set_fields(owner, fields.as_slice()));
         let items = [item];
         std.panic.assert(original.ref.decls.set_associated(owner, items.as_slice()));
@@ -194,7 +194,7 @@ test arena_backed_mounted_pool {
     let digest = do {
         var producer = Fcu<.A = ArenaAllocator<>, .allocator = arena.ref>.new(target).unwrap();
         let decl = producer.ref.decls.add();
-        std.panic.assert(producer.ref.decls.set_signature(decl, TermId.TY_BOOL));
+        std.panic.assert(producer.ref.decls.set_signature(decl, luna_pool.TypeId.from_term(producer.ref.pool, TermId.TY_BOOL).unwrap()));
         producer.export_flimg(PackageId.new(1u16).unwrap(), path.as_str()).unwrap()
     }
     var consumer = Fcu<.A = ArenaAllocator<>, .allocator = arena.ref>.new(target).unwrap();

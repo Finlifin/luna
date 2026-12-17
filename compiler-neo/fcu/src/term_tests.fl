@@ -226,7 +226,7 @@ test mapped_signature_checks_large_anchored_payload_only_on_demand {
             args.push(TermId.TY_U32);
         }
         let ty = source.ref.pool.application(RawTermTag.NOMINAL, decl, args.as_slice());
-        std.panic.assert(source.ref.decls.set_signature(decl, ty));
+        std.panic.assert(source.ref.decls.set_signature(decl, luna_pool.TypeId.from_term(source.ref.pool, ty).unwrap()));
         (source.export_flimg(PackageId.new(0u16).unwrap(), path.as_str()).unwrap(), decl)
     }
     var consumer = Fcu<>.new(target);
@@ -263,7 +263,7 @@ test constant_product_is_relocated_independently_of_its_signature {
         let name = source.ref.strings.intern("answer").unwrap();
         let id = source.ref.decls.add(.name = name, .exported = true);
         let value = source.ref.pool.alloc_term(RawTermTag.VAL_STR, name.raw_u32());
-        std.panic.assert(source.ref.decls.set_signature(id, TermId.TY_STR));
+        std.panic.assert(source.ref.decls.set_signature(id, luna_pool.TypeId.from_term(source.ref.pool, TermId.TY_STR).unwrap()));
         std.panic.assert(source.ref.decls.set_const_value(id, luna_pool.FrozenConstant.from_term(source.ref.pool, value).unwrap()));
         std.panic.assert_eq(source.const_value(id).unwrap(), value);
         (source.export_flimg(PackageId.new(0u16).unwrap(), path.as_str()).unwrap(), id)

@@ -15,7 +15,7 @@ fn register(input: UnitInput, pt: *PerThread<fc>) where quote fc: *Fcu {
         let sig = elaborate_decl_sig(pt, input, id)# {
             emit_diag(_) => std.panic.panic("unexpected diagnostic"),
         }
-        std.panic.assert(fc.decls.set_signature(id, sig.unwrap()));
+        std.panic.assert(fc.decls.set_signature(id, luna_pool.TypeId.from_term(fc.pool, sig.unwrap()).unwrap()));
     }
 }
 

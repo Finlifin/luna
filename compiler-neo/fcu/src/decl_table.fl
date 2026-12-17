@@ -128,7 +128,7 @@ impl DenseDeclTable {
         guard.as_ptr().signature(id)
     }
 
-    pub fn set_signature(*self, id: DeclId, core: TermId) -> bool {
+    pub fn set_signature(*self, id: DeclId, core: luna_pool.TypeId) -> bool {
         let guard = self.storage.write();
         guard.as_ptr().set_signature(id, core)
     }

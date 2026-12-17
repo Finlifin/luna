@@ -119,7 +119,7 @@ fn program(text: str, code: *u16, .builtin_protocols: bool = false) -> !ElabErr 
                     code.* = d.code.number;
                 },
             }
-            std.panic.assert(fc.ref.decls.set_signature(decl, sig!));
+            std.panic.assert(fc.ref.decls.set_signature(decl, luna_pool.TypeId.from_term(fc.ref.pool, sig!).unwrap()));
         }
     }
     var candidates = ImplIndexBuilder.new();
