@@ -26,6 +26,8 @@ struct DeclColumns {
     signatures: Vec<?luna_pool.TypeId>,
     values: Vec<?TermId>,
     summaries: Vec<?FnVerificationSummary>,
+    contracts: Vec<?ExtraSlice>,
+    contract_extra: Vec<u32>,
     layouts: Vec<?TypeLayout>,
     offsets: Vec<u64>,
     body_indices: Vec<?u32>,
@@ -45,6 +47,8 @@ impl DeclColumns {
             signatures: Vec<?luna_pool.TypeId>.new(),
             values: Vec<?TermId>.new(),
             summaries: Vec<?FnVerificationSummary>.new(),
+            contracts: Vec<?ExtraSlice>.new(),
+            contract_extra: Vec<u32>.new(),
             layouts: Vec<?TypeLayout>.new(),
             offsets: Vec<u64>.new(),
             body_indices: Vec<?u32>.new(),
@@ -72,6 +76,7 @@ impl DeclColumns {
             self.signatures.buffer(),
             self.values.buffer(),
             self.summaries.buffer(),
+            self.contracts.buffer(),
             self.layouts.buffer(),
             self.body_indices.buffer(),
         )
@@ -87,6 +92,7 @@ impl DeclColumns {
         self.signatures.push(null);
         self.values.push(null);
         self.summaries.push(null);
+        self.contracts.push(null);
         self.layouts.push(null);
         self.body_indices.push(null);
         id
@@ -110,7 +116,10 @@ impl DeclColumns {
             -- through their owners, outside the module export namespace.
             let member = owner.lexical_parent.is_some() or owner.name == SymId.EMPTY;
             let id = self.add(.name = owner.name, .module = owner.module.raw_u32(), .exported = owner.visibility == Visibility.public and not member);
-            self.sources.set(self.local_index(id).unwrap(), DeclSource { file: file, owner: owner });
+            let start = hir.diag_span(owner.node).unwrap().start;
+            let rel = hir.node(owner.node).unwrap().span;
+            let origin = if rel.is_expansion() { start } else { start - rel.rel_start }
+            self.sources.set(self.local_index(id).unwrap(), DeclSource { byte_origin: origin, file: file, owner: owner });
         }
         ExtraSlice.new(start, owners.len().as(u32)).unwrap()
     }

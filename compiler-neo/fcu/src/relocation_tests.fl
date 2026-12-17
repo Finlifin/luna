@@ -228,6 +228,9 @@ test parallel_publication_keeps_ordered_slabs {
     for i in 0u32..64u32 {
         let id = DeclId.new(i).unwrap();
         let cert = fc.summary(id).unwrap().unwrap();
+        let packed = fc.certificate(id).unwrap().unwrap();
+        std.panic.assert_eq(packed.summary.summary_hash, cert.summary_hash);
+        std.panic.assert_eq(packed.words.get(packed.summary.cleanup_sites.start_usize()), i);
         let image = fc.image(128u8).unwrap();
         std.panic.assert_eq(image.summary_extra(cert.cleanup_sites).unwrap().get(0usize), i.as(u8));
         std.panic.assert_eq(image.layout_offset(i, 0usize).unwrap(), i.as(u64));

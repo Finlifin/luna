@@ -1,0 +1,215 @@
+{-
+    Private recursion publishes a complete batch under one write guard.
+    Producer offsets are local to each certificate. The declaration table
+    owns a packed word slab and never exposes borrowed data after unlocking.
+    Public contracts have a separate lifetime, before any body is verified.
+-}
+use decl_table.DenseDeclTable;
+use fcu.Fcu;
+use flimg.FlimgErr;
+use luna_base.{DeclId, ExtraSlice}
+use luna_body_ir.BodyIr;
+use luna_pool.SemanticPool;
+use std.mem.Allocator;
+use std.prelude.*;
+use verify_summary.FnVerificationSummary;
+
+pub struct VerificationRecord {
+    pub decl: DeclId,
+    pub summary: FnVerificationSummary,
+    pub words: Slice<u32>,
+}
+
+pub struct Certificate {
+    pub summary: FnVerificationSummary,
+    pub words: Vec<u32>,
+}
+
+fn packed_range(cursor: *u32, len: u32) -> ?ExtraSlice {
+    let span? = ExtraSlice.new(cursor.*, len) else { return null; }
+    cursor.* += len;
+    span
+}
+
+fn relocate(s: FnVerificationSummary, cursor: *u32) -> ?FnVerificationSummary {
+    var out = s;
+    out.footprint = packed_range(cursor, s.footprint.len)?;
+    out.reachability = packed_range(cursor, s.reachability.len)?;
+    out.param_contracts = packed_range(cursor, s.param_contracts.len)?;
+    out.cleanup_sites = packed_range(cursor, s.cleanup_sites.len)?;
+    out.flow_elisions = packed_range(cursor, s.flow_elisions.len)?;
+    out.text_regions = packed_range(cursor, s.text_regions.len)?;
+    out.callsite_behaviors = packed_range(cursor, s.callsite_behaviors.len)?;
+    out
+}
+
+fn commit_discard_body(cols: *decl_columns.DeclColumns, id: DeclId) -> bool
+where
+    outcomes modify(cols) and read(.heap, .external) and write(.heap, .external) and kill(cols.bodies.buffer(), .heap, .external) and system(),
+{
+    let i? = cols.local_index(id) else { return false; }
+    let slot? = cols.body_indices.get(i).unwrap() else { return false; }
+    let _? = cols.bodies.swap_remove(slot.as(usize)) else { return false; }
+    cols.body_indices[i].* = null;
+    if slot.as(usize) < cols.bodies.len() {
+        let moved = cols.bodies[slot.as(usize)].owner.*;
+        let index = cols.local_index(moved).unwrap();
+        cols.body_indices[index].* = slot;
+    }
+    true
+}
+
+fn commit_set_contract(cols: *decl_columns.DeclColumns, id: DeclId, words: Slice<u32>) -> bool
+where
+    outcomes
+        modify(cols)
+            and read(words, .heap, .external)
+            and write(.heap, .external)
+            and kill(cols.contract_extra.buffer(), .heap, .external)
+            and system(),
+{
+    let i? = cols.local_index(id) else { return false; }
+    return false while cols.contracts.get(i).unwrap().is_some() or words.len() > u32.MAX.as(usize);
+    let span? = ExtraSlice.new(cols.contract_extra.len().as(u32), words.len().as(u32)) else { return false; }
+    cols.contract_extra.extend_from_slice(words);
+    cols.contracts[i].* = span;
+    true
+}
+
+fn commit_publish_verified(cols: *decl_columns.DeclColumns, records: Slice<VerificationRecord>) -> bool
+where
+    outcomes
+        modify(cols)
+            and read(records, .heap, .external)
+            and write(.heap, .external)
+            and kill(cols.summary_extra.buffer(), .heap, .external)
+            and system(),
+{
+    var cursor = cols.summary_extra.len().as(u32);
+    var batch = Vec<FnVerificationSummary>.new();
+    for i in 0usize..records.len() {
+        let item = records[i];
+        let index? = cols.local_index(item.decl.*) else { return false; }
+        return false while cols.summaries.get(index).unwrap().is_some();
+        let cert? = relocate(item.summary.*, cursor.ref) else { return false; }
+        batch.push(cert);
+    }
+    for i in 0usize..records.len() {
+        let item = records[i];
+        for j in 0usize..7usize {
+            cols.summary_extra.extend_from_slice(item.summary.*.words(item.words.*, j).unwrap());
+        }
+        let index = cols.local_index(item.decl.*).unwrap();
+        cols.summaries[index].* = batch.get(i).unwrap();
+    }
+    true
+}
+
+impl:verified_products DenseDeclTable {
+    pub fn discard_body(*self, id: DeclId) -> bool
+    where
+        outcomes modify(self) and read(.heap, .external) and write(.heap, .external) and kill(self.storage, .heap, .external) and system(),
+    {
+        let guard = self.storage.write();
+        commit_discard_body(guard.as_ptr(), id)
+    }
+
+    pub fn set_contract(*self, id: DeclId, words: Slice<u32>) -> bool
+    where
+        outcomes modify(self) and read(words, .heap, .external) and write(.heap, .external) and kill(self.storage, .heap, .external) and system(),
+    {
+        let guard = self.storage.write();
+        commit_set_contract(guard.as_ptr(), id, words)
+    }
+
+    pub fn contract_words(*self, id: DeclId) -> ?Vec<u32> {
+        let guard = self.storage.read();
+        let cols = guard.as_ptr();
+        let i = cols.local_index(id)?;
+        let span = cols.contracts.get(i).unwrap()?;
+        var result = Vec<u32>.new();
+        result.extend_from_slice(cols.contract_extra.as_slice().slice(span.start_usize(), span.end_usize())?);
+        result
+    }
+
+    pub fn publish_verified(*self, pool: *SemanticPool<>, records: Slice<VerificationRecord>) -> bool
+    where
+        outcomes modify(self) and read(records, .heap, .external) and write(.heap, .external) and kill(self.storage, .heap, .external) and system(),
+    {
+        var seen = std.collections.HashSet<DeclId>.new();
+        for i in 0usize..records.len() {
+            let item = records[i];
+            return false while seen.contains(item.decl.*);
+            let _ = seen.insert(item.decl.*);
+            let fresh = item.summary.*.seal(pool, item.words.*)! {
+                _ => return false,
+            }
+            return false while fresh.summary_hash != item.summary.summary_hash.*;
+        }
+        let guard = self.storage.write();
+        commit_publish_verified(guard.as_ptr(), records)
+    }
+}
+
+impl:verified_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    -- Materialize only the requested function's seven ranges. The original
+    -- mapped summary and cold body pages need no deserialization.
+    pub fn certificate(*self, id: DeclId) -> !FlimgErr ?Certificate {
+        let s? = self.summary(id)! else { return null; }
+        var cursor = 0u32;
+        let compact = relocate(s, cursor.ref).ok_or(FlimgErr.InvalidRecord)!;
+        var words = Vec<u32>.new();
+        if self.upstream(id) is image? do {
+            for j in 0usize..7usize {
+                let data = image.summary_extra(s.range(j).unwrap())!;
+                for k in 0usize..s.range(j).unwrap().len_usize() {
+                    words.push(flimg_reader.uint(data, k * 4usize, 4usize).as(u32));
+                }
+            }
+        } else {
+            let guard = self.decls.storage.read();
+            let cols = guard.as_ptr();
+            for j in 0usize..7usize {
+                words.extend_from_slice(s.words(cols.summary_words(), j).ok_or(FlimgErr.InvalidRecord)!);
+            }
+        }
+        let fresh = compact.seal(self.pool, words.as_slice())! {
+            _ => return error FlimgErr.InvalidRecord,
+        }
+        return error FlimgErr.InvalidRecord while fresh.summary_hash != s.summary_hash;
+        Certificate { summary: compact, words: words }
+    }
+}
+
+test private_batch_is_atomic_and_bodies_leave_no_holes {
+    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let table = fc.ref.decls;
+    let a = table.add();
+    let b = table.add();
+    std.panic.assert(table.set_body(a, BodyIr<>.new(a)));
+    std.panic.assert(table.set_body(b, BodyIr<>.new(b), .transparent = true));
+    std.panic.assert(table.discard_body(a));
+    std.panic.assert(table.body(a).is_none());
+    std.panic.assert_eq(table.body(b).unwrap().view().owner.*, b);
+    let words = [3u32, 4u32, 9u32];
+    std.panic.assert(table.set_contract(a, words.as_slice()));
+    std.panic.assert_eq(table.contract_words(a).unwrap().get(2usize), 9u32);
+    var cert = FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
+    cert.cleanup_sites = ExtraSlice.new(1u32, 2u32).unwrap();
+    let sealed = cert.seal(fc.ref.pool, words.as_slice()).unwrap();
+    let r = VerificationRecord { decl: a, summary: sealed, words: words.as_slice() }
+    let repeated = [r, VerificationRecord { decl: a, summary: sealed, words: words.as_slice() }];
+    std.panic.assert(not table.publish_verified(fc.ref.pool, repeated.as_slice()));
+    std.panic.assert(table.summary(a).is_none());
+    let both =
+        [
+            VerificationRecord { decl: a, summary: sealed, words: words.as_slice() },
+            VerificationRecord { decl: b, summary: sealed, words: words.as_slice() },
+        ];
+    std.panic.assert(table.publish_verified(fc.ref.pool, both.as_slice()));
+    std.panic.assert_eq(table.summary(b).unwrap().cleanup_sites.start, 2u32);
+    let saved = fc.certificate(b).unwrap().unwrap();
+    std.panic.assert_eq(saved.summary.cleanup_sites.start, 0u32);
+    std.panic.assert_eq(saved.words.get(1usize), 9u32);
+    std.panic.assert_eq(saved.summary.summary_hash, sealed.summary_hash);
+}

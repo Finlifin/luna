@@ -34,4 +34,5 @@ use relocation_tests;
 pub use ready.ReadyRoot;
 
 pub use cache.{mount_cache_entry, publish_cache_entry}
+pub use publication.{Certificate, VerificationRecord}
 pub use synth.{SynthDeclKey, SynthDeclKind}

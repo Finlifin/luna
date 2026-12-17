@@ -45,6 +45,7 @@ where
 
     impl use @queries.frozen_queries;
     impl use @queries.decl_queries;
+    impl use @publication.verified_queries;
 
     pub pool: SemanticPool<.A = A, .allocator = allocator>,
     mounted_images: Vec<MappedFlimg, .A = A, .allocator = allocator>,

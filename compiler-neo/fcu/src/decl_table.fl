@@ -29,6 +29,7 @@ pub struct DeclMeta {
 derive Clone, Copy, Eq, Debug for DeclMeta;
 
 pub struct DeclSource {
+    pub byte_origin: u32,
     pub file: FileId,
     pub owner: HirOwnerRecord,
 }
@@ -39,6 +40,7 @@ use decl_columns.DeclColumns;
 
 pub struct DenseDeclTable {
     impl use @synth.synth_products;
+    impl use @publication.verified_products;
 
     storage: RwLock<DeclColumns>,
 }
