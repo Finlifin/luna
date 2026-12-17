@@ -3,6 +3,7 @@
     order. Group only after every logical instance has passed both gates.
     Pop in ascending order so moving owning units requires no cloning.
 -}
+use hash.dependency;
 use luna_base.{Blake3Hasher, Digest128, Digest256}
 use pipeline.{CguKind, CguUnit, CodegenConfig}
 use std.prelude.*;
@@ -55,6 +56,12 @@ fn digest(group: *CguUnit<>, cfg: CodegenConfig, backend: Digest128) -> Digest25
     if cfg.info is data? do {
         let stamp = data.digest.*.bytes;
         hash.write_bytes(stamp.as_slice());
+        hash.write_u64(data.option_cases.len().as(u64));
+        for i in 0usize..data.option_cases.len() {
+            let entry = data.option_cases.get(i).unwrap();
+            dependency(hash.ref, entry.is_some);
+            dependency(hash.ref, entry.make_null);
+        }
         hash.write_u64(data.methods.len().as(u64));
         for i in 0usize..data.methods.len() {
             let row = data.methods.get(i).unwrap();

@@ -1,0 +1,26 @@
+use builtin.OptionCase;
+
+struct Slot where T {
+    flag: u32,
+}
+
+unsafe impl OptionCase for Slot<T> where T {
+    pure fn option_case_is_some(*self) -> bool {
+        self.*.flag != 77u32
+    }
+
+    unsafe fn option_case_null() -> Self {
+        Slot<T> { flag: 77u32 }
+    }
+}
+
+fn read(v: ?Slot<u32>) -> u32 {
+    v match {
+        x? => x.flag,
+        null => 2u32,
+    }
+}
+
+pub fn main() -> u32 {
+    read(Slot<u32> { flag: 40u32 }) + read(null)
+}

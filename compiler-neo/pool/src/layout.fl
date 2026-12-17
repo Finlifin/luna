@@ -68,6 +68,7 @@ where
     pointer_bytes: u32,
     defs: SecondaryTable<DeclId, Definition, .A = A, .allocator = allocator>,
     members: Vec<TermId, .A = A, .allocator = allocator>,
+    option_cases: HashMap<TermId, bool, .A = A, .allocator = allocator>,
     widths: HashMap<TermId, u32, .A = A, .allocator = allocator>,
     cache: HashMap<TermId, TypeLayout, .A = A, .allocator = allocator>,
     active: Vec<TermId, .A = A, .allocator = allocator>,
@@ -81,6 +82,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             pointer_bytes: pointer_bytes,
             defs: SecondaryTable<DeclId, Definition, .A = A, .allocator = alloc>.new(),
             members: Vec<TermId, .A = A, .allocator = alloc>.new(),
+            option_cases: HashMap<TermId, bool, .A = A, .allocator = alloc>.new(),
             widths: HashMap<TermId, u32, .A = A, .allocator = alloc>.new(),
             cache: HashMap<TermId, TypeLayout, .A = A, .allocator = alloc>.new(),
             active: Vec<TermId, .A = A, .allocator = alloc>.new(),
@@ -93,10 +95,27 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             self.members.buffer(),
             self.cache.buffer(),
             self.widths.buffer(),
+            self.option_cases.buffer(),
             self.active.buffer(),
             self.offsets.buffer(),
             self.pool.*.bindings_view(),
         );
+
+    -- A specialized implementation applies to a concrete core, never
+    -- to all instantiations of its head. Invalidate enclosing layouts too.
+    pub fn register_option_case(*self, core: TermId) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.option_cases.buffer(), self.cache.buffer(), self.widths.buffer(), .heap, .external)
+                and system(),
+    {
+        let _ = self.option_cases.insert(core, true)!;
+        self.cache.clear();
+        self.widths.clear();
+    }
 
     pub fn cached_count(*self) -> usize = self.cache.len();
 
@@ -249,7 +268,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             return error LayoutErr.UnsupportedIncompleteType while fields.len() != 1usize;
             let raw = fields.get(0usize).unwrap();
             var shape = self.compute(raw)!;
-            if def.niche != .none {
+            if shape.niche == .option_case_custom or def.niche != .none {
                 shape.niche = def.niche;
             }
             let width = self.try_bit_width(raw)! {
@@ -313,7 +332,10 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         self.active.try_push(id)!;
         let result = self.shape(id);
         let _ = self.active.pop();
-        let layout = result!;
+        var layout = result!;
+        if self.option_cases.get(id).is_some() {
+            layout.niche = .option_case_custom;
+        }
         let _ = self.cache.try_insert(id, layout)!;
         layout
     }

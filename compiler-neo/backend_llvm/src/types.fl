@@ -160,6 +160,7 @@ impl:types Program {
             3u8 => {
                 let child = TermId.from_raw(data).ok_or(LlvmBackendErr.VerificationFailed)!;
                 let inner = self.layout(child)!;
+                return self.kind(child) while inner.niche == .option_case_custom;
                 if inner.niche == .non_zero and self.kind(child)! == .pointer {
                     return .pointer;
                 }

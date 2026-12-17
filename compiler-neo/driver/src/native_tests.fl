@@ -119,3 +119,41 @@ test external_declarations_share_the_definition_calling_convention {
     std.panic.assert(dump.payload.as_str().contains("declare win64cc i32 @calculate"));
     std.panic.assert(dump.payload.as_str().contains("call win64cc i32 @calculate"));
 }
+
+test optional_witnesses_preserve_outer_null_and_specialization {
+    let sysroot = "compiler-neo/driver/fixtures/wave5/sysroot";
+    native("option_case.fl", 42i32, .sysroot = sysroot);
+    native("option_generic.fl", 42i32, .sysroot = sysroot);
+    native("option_specialized.fl", 42i32, .sysroot = sysroot);
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let req = SemanticRequest { path: "compiler-neo/driver/fixtures/wave5/option_specialized.fl", sysroot: sysroot }
+    let dump = engine.execute_semantic(.dump_cmd(.llvm), req).unwrap();
+    std.panic.assert_eq(dump.exit_code, 0i32);
+    let ir = dump.payload.as_str();
+    std.panic.assert(ir.contains("call fastcc i1 @_FL3FZN19_option_case_is_some"));
+    std.panic.assert(ir.contains("call fastcc i32 @_FL3FZN16_option_case_null"));
+    std.panic.assert(ir.contains("i128 %v1"));
+}
+
+test invalid_optional_witnesses_cannot_reach_llvm {
+    let path = std.fmt.format("/tmp/luna-invalid-witness-{}.fl", std.process.id());
+    let request = SemanticRequest { path: path.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
+    let cases =
+        [
+            "use builtin.OptionCase; newtype X = u32; impl OptionCase for X { pure fn option_case_is_some(*self) -> bool { self.*.as(u32) != 7u32 } unsafe fn option_case_null() -> Self { 7u32.as(X) } }",
+            "use builtin.OptionCase; newtype X = u32; unsafe impl OptionCase for X { pure fn option_case_is_some(*self) -> bool { self.*.as(u32) != 7u32 } unsafe fn option_case_null() -> u32 { 7u32 } }",
+        ];
+    let codes = [5201u16, 7601u16];
+    var options = SessionOptions.default_options();
+    options.no_cache = true;
+    var engine = DriverEngine<>.new(options);
+    for i in 0usize..cases.len() {
+        var source = String<>.from_str(cases[i].*);
+        source.push_str(" pub fn empty() -> ?X { null }");
+        std.fs.write_str(request.path, source.as_str()).unwrap();
+        let reply = engine.execute_semantic(.dump_cmd(.llvm), request).unwrap();
+        std.fs.remove_file(request.path).unwrap();
+        std.panic.assert_eq(reply.exit_code, 1i32);
+        std.panic.assert_eq(reply.diagnostics[0usize].code.*.number, codes[i].*);
+    }
+}

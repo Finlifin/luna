@@ -12,6 +12,30 @@ use std.prelude.*;
 use types.LlvmTypeKind;
 
 impl:tagged Writer {
+    fn option_helper(*self, child: TermId, observed: ?Value) -> !LlvmBackendErr Value {
+        let m = self.module.*;
+        let info = m.cfg.*.info.*.ok_or(LlvmBackendErr.VerificationFailed)!;
+        for i in 0usize..info.option_cases.len() {
+            let row = info.option_cases.get(i).unwrap();
+            continue while row.subject != child;
+            let presence = observed.is_some();
+            let key = if presence { row.is_some } else { row.make_null }
+            let symbol = m.symbol(key);
+            let k = if presence { LlvmTypeKind.integer(1u32) } else { m.kind(child)! }
+            if m.definition(key).is_none() {
+                let params = if presence { "ptr" } else { "" }
+                m.declare(std.fmt.format("declare fastcc {} @{}({})", k.name(), symbol.as_str(), params).as_str());
+            }
+            if observed is v? do {
+                let slot = self.result_slot(v.ty);
+                self.store(slot, v);
+                return self.instruction(k, std.fmt.format("call fastcc i1 @{}(ptr %v{})", symbol.as_str(), slot));
+            }
+            return self.instruction(k, std.fmt.format("call fastcc {} @{}()", k.name(), symbol.as_str()));
+        }
+        error LlvmBackendErr.VerificationFailed
+    }
+
     fn optional(*self, id: IirInstId, payload: ?IirInstId) -> !LlvmBackendErr Value {
         let core = self.core(id)!;
         let value: ?Value = if payload is arg? do { self.visit(arg)! } else { null }
@@ -28,13 +52,13 @@ impl:tagged Writer {
             return self.cast(value, k, false, false) while niche != .none;
             return self.put(self.number(k, 1u64), value, inner.align * 8u32, false);
         }
+        return self.option_helper(child, null) while niche == .option_case_custom;
         if k == .pointer {
             return self.instruction(k, String<>.from_str("freeze ptr null"));
         }
         let sentinel = niche match {
             .bool_niche => 2u64,
             .u32_max => u32.MAX.as(u64),
-            .option_case_custom => return error LlvmBackendErr.UnsupportedIirOp,
             _ => 0u64,
         }
         self.number(k, sentinel)
@@ -46,6 +70,7 @@ impl:tagged Writer {
         if tag == RawTermTag.OPTIONAL {
             let child = TermId.from_raw(m.pool.*.data_of(core)).ok_or(LlvmBackendErr.VerificationFailed)!;
             let niche = m.layout(child)!.niche;
+            return self.option_helper(child, input) while niche == .option_case_custom;
             if niche != .none {
                 let raw = self.raw(input)!;
                 let sentinel = niche match {

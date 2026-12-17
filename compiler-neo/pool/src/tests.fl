@@ -816,3 +816,23 @@ test closure_context_includes_capture_padding_before_callable {
     std.panic.assert_eq(wide.layout_of(closure).unwrap().size, 16u64);
     std.panic.assert_eq(narrow.layout_of(closure).unwrap().size, 12u64);
 }
+
+test a_specialized_niche_invalidates_nested_layouts_only_for_its_core {
+    var p = SemanticPool<>.new();
+    var world = PoolLayoutWorld<>.new(p.ref);
+    let head = DeclId.new(17u32).unwrap();
+    let params = [p.try_bound(0u32, 0u32, 0u32).unwrap()];
+    world.register(head, .structure, params.as_slice());
+    let first = [TermId.TY_U32];
+    let second = [TermId.TY_U64];
+    let x = p.application(RawTermTag.NOMINAL, head, first.as_slice());
+    let y = p.application(RawTermTag.NOMINAL, head, second.as_slice());
+    let inner = p.alloc_term(RawTermTag.OPTIONAL, x.raw_u32());
+    let outer = p.alloc_term(RawTermTag.OPTIONAL, inner.raw_u32());
+    std.panic.assert_eq(world.layout_of(outer).unwrap().size, 12u64);
+    world.register_option_case(x);
+    std.panic.assert_eq(world.layout_of(x).unwrap().niche, NicheKind.option_case_custom);
+    std.panic.assert_eq(world.layout_of(inner).unwrap().size, 4u64);
+    std.panic.assert_eq(world.layout_of(outer).unwrap().size, 8u64);
+    std.panic.assert_eq(world.layout_of(y).unwrap().niche, NicheKind.none);
+}

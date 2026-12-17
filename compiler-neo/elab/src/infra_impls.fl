@@ -63,6 +63,11 @@ fn entry_for(b: *Binder, builder: *ImplIndexBuilder) -> !ElabErr ImplEntry {
         let edge? = b.expression(row.node, 0usize) else { return error ElabErr.InvalidDeclaration; }
         trait_head(b, edge, arguments.ref)!
     }
+    if not inherent and not row.modifiers.is_unsafe {
+        if b.fc.*.decls.source(trait_id) is iface? do {
+            return error ElabErr.InvalidDeclaration while iface.owner.modifiers.is_unsafe;
+        }
+    }
     var params = 0u32;
     var types = Vec<TermId>.new();
     var obligations = Vec<ImplRequirement>.new();

@@ -156,6 +156,9 @@ fn render(cgu: *CguUnit<>, pool: *SemanticPool<>, cfg: *CodegenConfig) -> !LlvmB
     return error LlvmBackendErr.UnsupportedTarget while cfg.target.endian.* != .little;
     var world = PoolLayoutWorld<>.new(pool, .pointer_bytes = cfg.target.*.pointer_bytes().as(u32));
     if cfg.info.* is info? do {
+        for i in 0usize..info.option_cases.len() {
+            world.register_option_case(info.option_cases.get(i).unwrap().subject);
+        }
         for j in 0usize..info.declarations.len() {
             let definition = info.declarations.get(j).unwrap();
             let range = definition.fields;

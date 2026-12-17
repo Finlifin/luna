@@ -20,6 +20,7 @@ pub enum ResourceKind {
 derive Clone, Copy, Eq, Debug for ResourceKind;
 
 pub enum Protocol {
+    option_case,
     comptime_trait(DeclId),
     pattern(PatternProtoKind),
     stable(PatternProtoKind),

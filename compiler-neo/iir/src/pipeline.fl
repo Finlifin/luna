@@ -130,7 +130,18 @@ pub struct CodegenIntrinsic {
 
 derive Clone, Copy, Eq, Debug for CodegenIntrinsic;
 
+-- Both targets come from the same runtime witness. The discriminator
+-- observes the payload address, including the reserved null image.
+pub struct CodegenOptionCase {
+    pub subject: TermId,
+    pub is_some: keys.PhysicalCodegenKey,
+    pub make_null: keys.PhysicalCodegenKey,
+}
+
+derive Clone, Copy, Eq, Debug for CodegenOptionCase;
+
 pub struct CodegenInfo {
+    pub option_cases: Vec<CodegenOptionCase> = Vec<CodegenOptionCase>.new(),
     pub methods: Vec<CodegenMethod> = Vec<CodegenMethod>.new(),
     pub intrinsics: Vec<CodegenIntrinsic> = Vec<CodegenIntrinsic>.new(),
     pub strings: *StringPool<>,

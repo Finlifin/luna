@@ -53,6 +53,7 @@ fn builtin_binding(fc: *Fcu<>, input: UnitInput, name: str) -> ?DeclId {
 
 fn protocol(name: str) -> ?Protocol {
     name match {
+        "OptionCase" => .option_case,
         "ListPatternView" => .pattern(.list_view),
         "ListPatternViewEndless" => .pattern(.list_view_endless),
         "RangePatternView" => .pattern(.range_view),

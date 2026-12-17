@@ -119,6 +119,8 @@ examples=compiler-neo/driver/fixtures/wave5
   `--lto=thin` 需要与 LLVM 动态库版本匹配的 `opt`、`llvm-bcanalyzer` 以及可配合 lld 的 clang。
   `-L`、`-l` 和 `--link-arg` 按原顺序传给链接驱动。
 - `packed.fl`、`packed_constant.fl` 和 `array.fl` 使用隔离的 `--sysroot "$examples/sysroot"`。
+  同一目录的 `option_case.fl`、`option_generic.fl` 和 `option_specialized.fl` 也使用该 sysroot，
+  分别覆盖嵌套可选值、泛型实现和仅对特定实参生效的自定义空值编码。
   这里的最小绑定用于验证布局和构造器身份。完整标准库的前端限制仍见上文。
 - 动态方法表、内建操作和栈池回调目前有后端级用例。自举前端还没有完整的动态表、内建操作表
   和显式栈池选择接线。调试元数据暂未覆盖逐指令真实源位置和局部变量。

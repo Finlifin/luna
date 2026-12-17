@@ -93,7 +93,9 @@ fn representation(fc: *Fcu<>, subject: TypeRef) -> !ResourceErr Representation {
     Representation { kind: meta.kind, unresolved: false, owned: owned }
 }
 
-pub fn resource_fields(fc: *Fcu<>, ty: TypeRef) -> !ResourceErr Vec<TypeRef>
+-- Layout traversal includes inactive union and enum alternatives.
+-- Cleanup traversal must only visit the alternative selected at runtime.
+pub fn resource_fields(fc: *Fcu<>, ty: TypeRef, .all_layouts: bool = false) -> !ResourceErr Vec<TypeRef>
 where
     outcomes modify(fc) and kill(fc.pool.bindings_view(), .heap, .external) and read(.heap, .external) and write(.heap, .external) and system(),
 {
@@ -109,6 +111,6 @@ where
         return Vec<TypeRef>.new();
     }
     let rep = representation(fc, ty)!;
-    return Vec<TypeRef>.new() while rep.unresolved or (rep.kind matches .enumeration or .array or .shared_storage);
+    return Vec<TypeRef>.new() while rep.unresolved or (not all_layouts and (rep.kind matches .enumeration or .array or .shared_storage));
     rep.owned
 }

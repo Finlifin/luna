@@ -38,8 +38,9 @@ fn find_main(fc: *Fcu<>, pkg: PackageId) -> !DriverErr ?DeclId {
 impl Native {
     fn products(*self, selected: ?DeclId, entry: ?DeclId, kind: ArtifactKind, single: bool) -> !DriverErr Vec<Vec<u8>> where quote fc: *Fcu {
         let opts = self.options.*;
-        let units = codegen.instances<fc>(self.pkg.*, selected, opts, self.bindings.*, null)!;
-        let info = codegen_inputs.snapshot(fc, units.as_slice())!;
+        var cases = Vec<luna_iir.CodegenOptionCase>.new();
+        let units = codegen.instances<fc>(self.pkg.*, selected, opts, self.bindings.*, null, .cases = cases.ref)!;
+        let info = codegen_inputs.snapshot(fc, units.as_slice(), cases)!;
         let cfg = CodegenConfig {
             target: opts.target,
             opt_level: opts.opt_level,

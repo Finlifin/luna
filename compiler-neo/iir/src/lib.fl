@@ -12,6 +12,7 @@ pub use pipeline.{
     CodegenInfo,
     CodegenIntrinsic,
     CodegenMethod,
+    CodegenOptionCase,
     DebugLevel,
     IirVerifyErr,
     IntrinsicOperation,

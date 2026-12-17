@@ -9,11 +9,11 @@ use luna_pool.{NicheKind, TermId}
 use requests.DriverErr;
 use std.prelude.*;
 
-fn snapshot(fc: *Fcu<>, units: Slice<luna_iir.IirUnit<>>) -> &fc !DriverErr CodegenInfo {
+fn snapshot(fc: *Fcu<>, units: Slice<luna_iir.IirUnit<>>, cases: Vec<luna_iir.CodegenOptionCase>) -> &fc !DriverErr CodegenInfo {
     var decls = Vec<CodegenDecl>.new();
     var fields = Vec<TermId>.new();
     var hash = Blake3Hasher.new();
-    hash.write_str("luna.codegen.inputs.v1");
+    hash.write_str("luna.codegen.inputs.v2");
     for i in 0usize..fc.decls.first_local().as(usize) + fc.decls.len() {
         let id = DeclId.new(i.as(u32)).ok_or(DriverErr.CompilationFailed)!;
         let meta = fc.metadata(id)! {
@@ -77,5 +77,10 @@ fn snapshot(fc: *Fcu<>, units: Slice<luna_iir.IirUnit<>>) -> &fc !DriverErr Code
         hash.write_u32(link.is_variadic.select(1u32, 0u32));
         hash.write_u32(link.is_test.select(1u32, 0u32));
     }
-    CodegenInfo { strings: fc.strings, declarations: decls, fields: fields, digest: hash.finish_256() }
+    for i in 0usize..cases.len() {
+        let row = cases.get(i).unwrap();
+        option_cases.check_targets(fc, units, row)!;
+        hash.write_u64(fc.pool.content_hash(row.subject));
+    }
+    CodegenInfo { option_cases: cases, strings: fc.strings, declarations: decls, fields: fields, digest: hash.finish_256() }
 }

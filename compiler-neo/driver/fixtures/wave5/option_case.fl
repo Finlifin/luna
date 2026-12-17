@@ -1,0 +1,35 @@
+use builtin.OptionCase;
+
+newtype Small = u32;
+
+unsafe impl OptionCase for Small {
+    pure fn option_case_is_some(*self) -> bool {
+        self.*.as(u32) != 99u32
+    }
+
+    unsafe fn option_case_null() -> Self {
+        99u32.as(Small)
+    }
+}
+
+fn read(x: ?Small) -> u32 {
+    x match {
+        v? => v.as(u32),
+        null => 2u32,
+    }
+}
+
+fn read_outer(x: ??Small) -> u32 {
+    x match {
+        v? => read(v),
+        null => 10u32,
+    }
+}
+
+fn embed(x: ?Small) -> u32 {
+    read_outer(x)
+}
+
+pub fn main() -> u32 {
+    read_outer(null) + embed(null) + embed(30u32.as(Small))
+}
