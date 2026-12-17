@@ -54,19 +54,30 @@ impl:control Writer {
 
     fn dispatch(*self, id: IirInstId, s: Switch) -> !LlvmBackendErr Value {
         let input = self.visit(s.scrutinee)!;
-        let unit = self.unit.*;
         let k = self.kind(id)!;
         let slot = self.result_slot(k);
+        let end = self.fresh();
+        self.decision_tree(s, input, self.core(s.scrutinee)!, slot, end, null)!;
+        self.mark(end);
+        self.load(k, slot)
+    }
+
+    fn decision_tree(*self, s: Switch, source: Value, ty: luna_pool.TermId, slot: u32, end: u32, fail: ?u32) -> !LlvmBackendErr void {
+        let unit = self.unit.*;
         let base = self.next.*;
         self.next.* += s.root + 1u32;
-        let end = self.fresh();
         self.jump(base + s.root);
         for i in 0usize..(s.root.as(usize) + 1usize) {
             let d = unit.decision(s, DecisionIdx.new(i).unwrap()).ok_or(LlvmBackendErr.VerificationFailed)!;
             self.mark(base + i.as(u32));
-            return error LlvmBackendErr.UnsupportedIirOp while not d.path.is_empty();
+            let (input, core) = self.projected(source, ty, d.path)!;
             d.action match {
-                .fail => self.trap(),
+                .fail =>
+                    if fail is other? do {
+                        self.jump(other);
+                    } else {
+                        self.trap();
+                    },
                 .leaf(target) => {
                     let v = self.visit(target)!;
                     if slot != 0u32 {
@@ -85,13 +96,14 @@ impl:control Writer {
                     self.store(self.slot(local)!, input);
                     self.jump(base + next.index().as(u32));
                 },
-                .switch_tag { implementation, domain: _, targets, fallback } => {
+                .switch_tag { implementation, domain, targets, fallback } => {
                     return error LlvmBackendErr.UnsupportedIirOp while implementation.is_some();
+                    let tag = self.tag_value(input, core, domain)!;
                     let miss = if fallback is fall? do { base + fall.index().as(u32) } else { self.fresh() }
-                    std.fmt.format_into(self.text, "  switch {} %v{}, label %b{} [\n", input.ty.name(), input.id, miss);
+                    std.fmt.format_into(self.text, "  switch {} %v{}, label %b{} [\n", tag.ty.name(), tag.id, miss);
                     for j in 0usize..targets.len_usize() / 2usize {
                         let edge = unit.tag_target(targets, j).ok_or(LlvmBackendErr.VerificationFailed)!;
-                        std.fmt.format_into(self.text, "    {} {}, label %b{}\n", input.ty.name(), edge.tag, base + edge.target.index().as(u32));
+                        std.fmt.format_into(self.text, "    {} {}, label %b{}\n", tag.ty.name(), edge.tag, base + edge.target.index().as(u32));
                     }
                     self.text.push_str("  ]\n");
                     if fallback.is_none() {
@@ -101,8 +113,6 @@ impl:control Writer {
                 },
             }
         }
-        self.mark(end);
-        self.load(k, slot)
     }
 
     fn repeat_loop(*self, id: IirInstId, l: Loop) -> !LlvmBackendErr Value {

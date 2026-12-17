@@ -49,6 +49,8 @@ struct Writer {
     depth: u32 = 0u32,
     returns: LlvmTypeKind = .unit_type,
 
+    impl use @emit_data.data;
+    impl use @emit_tag.tagged;
     impl use @emit_ops.ops;
     impl use @emit_control.control;
     impl use @emit_calls.calls;
@@ -264,6 +266,17 @@ impl Writer {
                 let k = self.kind(id)!;
                 self.instruction(k, std.fmt.format("bitcast i{} {} to {}", k.width(64u32), bits, k.name()))
             },
+            .lit_str(s) => self.string_value(id, s)!,
+            .lit_sym(s) => self.number(self.kind(id)!, s.raw_u32().as(u64)),
+            .optional_absent => self.optional(id, null)!,
+            .optional_present(arg) => self.optional(id, arg)!,
+            .tuple_value(vals) or .array_value(vals) => self.aggregate(id, vals)!,
+            .record_value(c) or .union_init(c) => self.aggregate(id, c.fields)!,
+            .variant_value(c) or .variant_unit(c) => self.variant(id, c)!,
+            .anon_record(c) => self.aggregate(id, c.inputs)!,
+            .field(p) or .anon_field(p) => self.project(id, p, false)!,
+            .ptr_field(p) or .ptr_anon_field(p) => self.project(id, p, true)!,
+            .assign_place(s) => self.place(s)!,
             .local(slot) => self.load(self.kind(id)!, self.slot(slot.index())!),
             .let_local(s) or .assign_local(s) => {
                 let rhs = self.visit(s.value)!;

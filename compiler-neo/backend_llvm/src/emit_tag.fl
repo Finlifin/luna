@@ -1,0 +1,110 @@
+{-
+    Tagged payloads and optional representations use the exact offsets
+    selected by PoolLayoutWorld. No newtype or library name is inspected.
+-}
+use backend.LlvmBackendErr;
+use emit_fn.{Value, Writer}
+use luna_base.ExtraSlice;
+use luna_body_ir.{Projection, RawPatOp}
+use luna_iir.IirInstId;
+use luna_pool.{NicheKind, RawTermTag, TermId}
+use std.prelude.*;
+use types.LlvmTypeKind;
+
+impl:tagged Writer {
+    fn optional(*self, id: IirInstId, payload: ?IirInstId) -> !LlvmBackendErr Value {
+        let core = self.core(id)!;
+        let k = self.kind(id)!;
+        let m = self.module.*;
+        let child = TermId.from_raw(m.pool.*.data_of(core)).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let inner = m.layout(child)!;
+        let niche = inner.niche;
+        if payload is arg? do {
+            let value = self.visit(arg)!;
+            return self.cast(value, k, false, false) while niche != .none;
+            return self.put(self.number(k, 1u64), value, inner.align * 8u32, false);
+        }
+        if k == .pointer {
+            return self.instruction(k, String<>.from_str("freeze ptr null"));
+        }
+        let sentinel = niche match {
+            .bool_niche => 2u64,
+            .u32_max => u32.MAX.as(u64),
+            .option_case_custom => return error LlvmBackendErr.UnsupportedIirOp,
+            _ => 0u64,
+        }
+        self.number(k, sentinel)
+    }
+
+    fn tag_value(*self, input: Value, core: TermId, domain: u32) -> !LlvmBackendErr Value {
+        let m = self.module.*;
+        let tag = m.pool.*.tag_of(core);
+        if tag == RawTermTag.OPTIONAL {
+            let child = TermId.from_raw(m.pool.*.data_of(core)).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let niche = m.layout(child)!.niche;
+            if niche != .none {
+                let raw = self.raw(input)!;
+                let sentinel = niche match {
+                    .bool_niche => 2u64,
+                    .u32_max => u32.MAX.as(u64),
+                    .non_zero => 0u64,
+                    _ => return error LlvmBackendErr.UnsupportedIirOp,
+                }
+                return self.instruction(.integer(1u32), std.fmt.format("icmp ne {} %v{}, {}", raw.ty.name(), raw.id, sentinel));
+            }
+        }
+        if input.ty matches .integer(_) {
+            return input;
+        }
+        let width = when {
+            domain <= 256u32 => 8u32,
+            domain <= 65536u32 => 16u32,
+            else => 32u32,
+        }
+        self.take(input, 0u32, .integer(width))
+    }
+
+    fn projected(*self, input: Value, core: TermId, path: ExtraSlice) -> !LlvmBackendErr Tuple<Value, TermId> {
+        let m = self.module.*;
+        var at = path.start_usize();
+        var t = core;
+        var v = input;
+        while at < path.end_usize() {
+            let n = self.unit.*.extra_slice()[at].*;
+            var field = n.as(usize);
+            if n == Projection.ESCAPE {
+                return error LlvmBackendErr.VerificationFailed while at + Projection.WIDTH > path.end_usize();
+                let op = RawPatOp { raw: self.unit.*.extra_slice()[at + 1usize].*.as(u8) }
+                let tag = self.unit.*.extra_slice()[at + 3usize].*;
+                field = self.unit.*.extra_slice()[at + 4usize].*.as(usize);
+                at += Projection.WIDTH;
+                if op == RawPatOp.OPTIONAL_PRESENT {
+                    let inner = TermId.from_raw(m.pool.*.data_of(t)).ok_or(LlvmBackendErr.VerificationFailed)!;
+                    let layout = m.layout(inner)!;
+                    let offset = if layout.niche == .none { layout.align * 8u32 } else { 0u32 }
+                    v = self.take(v, offset, m.kind(inner)!)!;
+                    t = inner;
+                    continue;
+                }
+                if op == RawPatOp.VARIANT {
+                    let member = self.member(t, tag.as(usize))!;
+                    let pos = m.layout(t)!.align * 8u32;
+                    v = self.take(v, pos, m.kind(member)!)!;
+                    t = member;
+                    if m.pool.*.tag_of(t) != RawTermTag.RECORD {
+                        return error LlvmBackendErr.VerificationFailed while field != 0usize;
+                        continue;
+                    }
+                } else if op != RawPatOp.RECORD and op != RawPatOp.ANON_RECORD {
+                    return error LlvmBackendErr.UnsupportedIirOp;
+                }
+            } else {
+                at += 1usize;
+            }
+            let child = self.member(t, field)!;
+            v = self.take(v, self.field_offset(t, field)!, m.kind(child)!)!;
+            t = child;
+        }
+        (v, t)
+    }
+}
