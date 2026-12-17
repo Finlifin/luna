@@ -52,3 +52,52 @@ fn format_file(path: str, source: str, mode: FormatMode) -> !DriverErr DriverRes
     label.push_str("\n");
     response(label, 1i32)
 }
+
+fn check_directory(path: str, mode: FormatMode, fs: *vfs_kit.Vfs<>) -> !DriverErr DriverResponse<> {
+    var paths = Vec<String<>>.new();
+    project.directory(path, paths.ref, 0usize, .include_manifests = true)!;
+    paths.as_slice().sort_unstable_by(|a, b| a.cmp_ref(b));
+    var out = String<>.new();
+    var code = 0i32;
+    for i in 0usize..paths.len() {
+        let file = paths[i].as_str();
+        let full = project.absolute(file)!;
+        let text = fs.read_text(full.as_str())! {
+            _ => return error DriverErr.IoFailed,
+        }
+        let diff = format_file(file, text.as_str(), mode)!;
+        if diff.exit_code != 0i32 {
+            code = 1i32;
+            out.push_str(diff.payload.as_str());
+        }
+    }
+    response(out, code)
+}
+
+test directory_check_reads_sorted_overlays_without_mutating_files {
+    let dir = std.fmt.format("/tmp/w6fmt-{}", std.process.id());
+    std.fs.create_dir(dir.as_str()).unwrap();
+    var fs = vfs_kit.Vfs<>.new();
+    let a = std.fmt.format("{}/a.fl", dir.as_str());
+    let b = std.fmt.format("{}/package.fl", dir.as_str());
+    let text = "pub fn f() {}\n";
+    std.fs.write_str(b.as_str(), text).unwrap();
+    std.fs.write_str(a.as_str(), text).unwrap();
+    fs.set_text(b.as_str(), "pub const PACKAGE={};").unwrap();
+    fs.set_text(a.as_str(), "fn foo(){}").unwrap();
+    let result = frontend.process_file(.format_cmd, dir.as_str(), .list, .vfs = fs.ref).unwrap();
+    std.panic.assert_eq(result.exit_code, 1i32);
+    std.panic.assert_eq(result.payload.as_str(), std.fmt.format("{}\n{}\n", a.as_str(), b.as_str()).as_str());
+    std
+        .panic
+        .assert_eq(
+            (std.fs.read_to_string(a.as_str())! {
+                _ => std.panic.panic("read back format input"),
+            })
+                .as_str(),
+            text,
+        );
+    std.fs.remove_file(a.as_str()).unwrap();
+    std.fs.remove_file(b.as_str()).unwrap();
+    std.fs.remove_dir(dir.as_str()).unwrap();
+}

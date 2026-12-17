@@ -80,6 +80,13 @@ fn process_file(cmd: DriverCommand, path: str, mode: FormatMode, .vfs: ?*vfs_kit
     var disk = vfs_kit.Vfs<>.new();
     let fs = vfs.unwrap_or(disk.ref);
     let full = project.absolute(path)!;
+    if cmd == .format_cmd and mode != .stdout {
+        if std.fs.symlink_metadata(path) is meta! do {
+            if meta.is_dir() {
+                return formatting.check_directory(path, mode, fs);
+            }
+        }
+    }
     let source = fs.read_text(full.as_str())! {
         _ => return error DriverErr.IoFailed,
     }

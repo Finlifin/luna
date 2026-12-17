@@ -1,0 +1,221 @@
+{-
+    CLI-only decoding. The resident transports consume the same in-memory
+    source snapshots and diagnostic records without reparsing terminal text.
+-}
+use cli.EXIT_FAIL;
+use luna_driver.{DriverEngine, DriverResponse, Json, OutputFormat, SessionOptions, json_quote}
+use std.io.Reader;
+use std.prelude.*;
+
+fn read_input(path: str) -> ?String<> {
+    if path != "-" {
+        return std.fs.read_to_string(path)! {
+            _ => return null,
+        }
+    }
+    var input = std.io.stdin();
+    var bytes = Vec<u8>.new();
+    while true {
+        let n = input.read_into(bytes.ref, 16384usize)! {
+            _ => return null,
+        }
+        break while n == 0usize;
+    }
+    String<>.from_utf8_vec(bytes).ok()
+}
+
+fn install(engine: *DriverEngine<>, path: str, text: str) -> bool {
+    engine.set_overlay(path, text)! {
+        _ => return false,
+    }
+    true
+}
+
+fn apply_overlay(engine: *DriverEngine<>, flag: str, value: str) -> bool {
+    if flag == "--overlay" {
+        let (path, source)? = value.split_once("=") else { return false; }
+        let text? = read_input(source.trim()) else { return false; }
+        return install(engine, path.trim(), text.as_str());
+    }
+    let raw? = read_input(value) else { return false; }
+    let text = raw.as_str().trim();
+    let data? = Json.parse(text) else { return false; }
+    return true while text == "null";
+    return false while not text.starts_with("[") and not text.starts_with("{");
+    var child = data.first(0usize);
+    while child is i? do {
+        if data.key(i) is path? do {
+            let content? = data.string(i) else { return false; }
+            return false while not install(engine, path, content);
+        } else {
+            let p? = data.field(i, "path") else { return false; }
+            let c? = data.field(i, "content") else { return false; }
+            let path? = data.string(p) else { return false; }
+            let content? = data.string(c) else { return false; }
+            return false while not install(engine, path, content);
+        }
+        child = data.next(0usize, i);
+    }
+    true
+}
+
+fn output_format(name: str) -> ?OutputFormat {
+    name match {
+        "json" => .json,
+        "jsonl" => .jsonl,
+        "text" => .text,
+        "concise" => .concise,
+        _ => null,
+    }
+}
+
+struct Shared {
+    options: SessionOptions,
+    args: Vec<String<>>,
+}
+
+fn shared(args: *Vec<String<>>, engine: *DriverEngine<>) -> ?Shared {
+    var opts = engine.options.*;
+    var result = Vec<String<>>.new();
+    var i = 0usize;
+    var passthrough = false;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        i += 1usize;
+        passthrough = passthrough or flag == "--";
+        if not passthrough and i > 2usize {
+            let (key, inline_value) = flag.split_once("=").unwrap_or((flag, ""));
+            if flag == "--no-ansi" {
+                opts.no_ansi = true;
+                continue;
+            }
+            if flag == "--locked" {
+                opts.locked = true;
+                continue;
+            }
+            if key matches "--overlay" or "--overlay-json" or "--format" or "--max-diagnostics" {
+                var value = inline_value;
+                if key == flag {
+                    value = args.get_ref(i)?.as_str();
+                    i += 1usize;
+                }
+                return null while value.is_empty();
+                key match {
+                    "--format" => opts.format = output_format(value)?,
+                    "--max-diagnostics" => opts.max_diagnostics = usize.from_str(value).ok()?,
+                    _ => {
+                        return null while not apply_overlay(engine, key, value);
+                    },
+                }
+                continue;
+            }
+        }
+        result.push(String<>.from_str(flag));
+    }
+    Shared { options: opts, args: result }
+}
+
+fn diagnostic(result: *DriverResponse<>, i: usize, concise: bool) -> String<> {
+    let diag = result.diagnostics[i];
+    let span = diag.primary.*;
+    let path = result.sources.name(span.file).unwrap_or("");
+    let line = result.sources.byte_line_index(span.file, span.start.as(usize)).unwrap_or(0usize);
+    let col = result.sources.display_column(span.file, span.start.as(usize)).unwrap_or(0usize);
+    let code = diag.code.number.*;
+    if concise {
+        return std.fmt.format("{}:{}:{}: E{}: {}", path, line + 1usize, col + 1usize, code, diag.message.as_str());
+    }
+    var out = String<>.from_str("{\"code\":\"E");
+    std.fmt.format_into(out.ref, "{}\",\"path\":", code);
+    json_quote(out.ref, path);
+    out.push_str(",\"severity\":");
+    let severity = diag.severity.* match {
+        .error_sev => "error",
+        .warning => "warning",
+        .note => "note",
+        .help => "help",
+    }
+    json_quote(out.ref, severity);
+    std
+        .fmt
+        .format_into(
+            out.ref,
+            ",\"line\":{},\"column\":{},\"start\":{},\"length\":{},\"message\":",
+            line + 1usize,
+            col + 1usize,
+            span.start,
+            span.len,
+        );
+    json_quote(out.ref, diag.message.as_str());
+    out.push_char('}');
+    out
+}
+
+fn show(result: DriverResponse<>, opts: SessionOptions) -> i32 {
+    if result.diagnostics.is_empty() {
+        print("{}", result.payload.as_str())! {
+            _ => return EXIT_FAIL,
+        }
+        return result.exit_code;
+    }
+    show_report(result, opts)
+}
+
+fn show_report(result: DriverResponse<>, opts: SessionOptions) -> i32 {
+    let count = opts.max_diagnostics.min(result.diagnostics.len());
+    let structured = opts.format == .json or opts.format == .jsonl;
+    var out = String<>.new();
+    var stderr = std.io.stderr();
+    if structured and opts.format == .json {
+        out.push_str("{\"diagnostics\":[");
+    }
+    for i in 0usize..count {
+        if structured {
+            if i != 0usize and opts.format == .json {
+                out.push_char(',');
+            }
+            out.push_str(diagnostic(result.ref, i, false).as_str());
+            if opts.format == .jsonl {
+                out.push_char('\n');
+            }
+            continue;
+        }
+        if opts.format == .concise {
+            eprintln("{}", diagnostic(result.ref, i, true))! {
+                _ => return EXIT_FAIL,
+            }
+            continue;
+        }
+        let diag = result.diagnostics.get_ref(i).unwrap();
+        luna_base.render_diag_to_writer(diag, result.ref.sources, stderr.ref, .color = if opts.no_ansi { .never } else { .auto })! {
+            _ => return EXIT_FAIL,
+        }
+    }
+    let payload = result.payload.as_str();
+    if structured {
+        if opts.format == .json {
+            out.push_str("],");
+        } else {
+            out.push_char('{');
+        }
+        std.fmt.format_into(out.ref, "\"exit_code\":{},\"diagnostic_count\":{},\"output\":", result.exit_code, result.diagnostics.len());
+        json_quote(out.ref, payload);
+        out.push_str("}\n");
+    } else {
+        out.push_str(payload);
+    }
+    print("{}", out.as_str())! {
+        _ => return EXIT_FAIL,
+    }
+    result.exit_code
+}
+
+test shared_flags_preserve_subprocess_arguments {
+    let input = file_args.arguments(["run", "--format=jsonl", "--no-ansi", "--max-diagnostics", "2", "src.fl", "--", "--format=text"]);
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let state = shared(input.ref, engine.ref).unwrap();
+    std.panic.assert(state.options.no_ansi and state.options.format == .jsonl);
+    std.panic.assert_eq(state.options.max_diagnostics, 2usize);
+    std.panic.assert_eq(state.args.len(), 5usize);
+    std.panic.assert_eq(state.args.get_ref(4usize).unwrap().as_str(), "--format=text");
+}

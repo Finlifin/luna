@@ -73,31 +73,23 @@ fn failure(path: str, reason: DriverErr) -> i32 {
 }
 
 fn dispatch(cmd: DriverCommand, args: *Vec<String<>>) -> i32 {
-    let request? = parse_file_args(cmd, args) else {
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let shared? = common.shared(args, engine.ref) else { return EXIT_USAGE; }
+    engine.options = shared.options;
+    let request? = parse_file_args(cmd, shared.ref.args) else {
         eprintln("usage: luna dump [--emit ast|hir] FILE | luna fmt [--emit stdout|--check|-l] FILE")! {
             _ => return EXIT_USAGE,
         }
         return EXIT_USAGE;
     }
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
     let result = engine.execute_file(request.cmd, request.path, request.mode)! {
         err => return failure(request.path, err),
     }
-    show(result)
+    common.show_report(result, shared.options)
 }
 
 fn show(result: luna_driver.DriverResponse<>) -> i32 {
-    var stderr = std.io.stderr();
-    for i in 0usize..result.diagnostics.len() {
-        let diag = result.diagnostics.get_ref(i).unwrap();
-        luna_base.render_diag_to_writer(diag, result.ref.sources, stderr.ref)! {
-            _ => return EXIT_FAIL,
-        }
-    }
-    print("{}", result.payload.as_str())! {
-        _ => return EXIT_FAIL,
-    }
-    result.exit_code
+    common.show(result, SessionOptions.default_options())
 }
 
 fn arguments(tail: Array<str, N>) -> Vec<String<>> where N: usize {

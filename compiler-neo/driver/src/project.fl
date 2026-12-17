@@ -35,7 +35,7 @@ fn absolute(path: str) -> !DriverErr String<> {
     cwd.join(path).normalize().into_string()
 }
 
-fn directory(root: str, paths: *Vec<String<>>, depth: usize) -> !DriverErr void {
+fn directory(root: str, paths: *Vec<String<>>, depth: usize, .include_manifests: bool = false) -> !DriverErr void {
     return error DriverErr.ManifestError while depth > 128usize;
     let entries = std.fs.read_dir(root)! {
         _ => return error DriverErr.IoFailed,
@@ -46,9 +46,9 @@ fn directory(root: str, paths: *Vec<String<>>, depth: usize) -> !DriverErr void 
         continue while entry.is_symlink() or name.starts_with(".");
         let path = join_paths(root, name);
         if entry.is_dir() {
-            directory(path.as_str(), paths, depth + 1usize)!;
+            directory(path.as_str(), paths, depth + 1usize, .include_manifests = include_manifests)!;
         } else {
-            if name.ends_with(".fl") and (depth > 0usize or (name != "package.fl" and name != "umbrella.fl")) {
+            if name.ends_with(".fl") and (include_manifests or depth > 0usize or (name != "package.fl" and name != "umbrella.fl")) {
                 paths.push(path.into_string());
             }
         }

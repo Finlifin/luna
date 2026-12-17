@@ -1,5 +1,5 @@
 use cli.EXIT_USAGE;
-use file_args.{failure, show}
+use file_args.failure;
 use luna_driver.{ArtifactKind, DriverCommand, DriverEngine, SemanticRequest, SessionOptions}
 use std.prelude.*;
 
@@ -224,20 +224,27 @@ fn parse(cmd: DriverCommand, args: *Vec<String<>>) -> &args ?CommandLine {
 }
 
 fn dispatch_semantic(cmd: DriverCommand, args: *Vec<String<>>) -> i32 {
-    let cli? = parse(cmd, args) else {
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let shared? = common.shared(args, engine.ref) else { return EXIT_USAGE; }
+    let cli? = parse(cmd, shared.ref.args) else {
         eprintln("luna: invalid arguments for {} (try luna --help)", args.get_ref(1usize).unwrap().as_str())! {
             _ => return EXIT_USAGE,
         }
         return EXIT_USAGE;
     }
-    var engine = DriverEngine<>.new(cli.opts);
+    var opts = cli.opts;
+    opts.no_ansi = shared.options.no_ansi;
+    opts.format = shared.options.format;
+    opts.locked = shared.options.locked;
+    opts.max_diagnostics = shared.options.max_diagnostics;
+    engine.options = opts;
     var request = cli.req;
     request.link_args = cli.link_args.as_slice();
     request.run_args = cli.run_args.as_slice();
     let result = engine.execute_semantic(cli.command, request)! {
         err => return failure(cli.req.path, err),
     }
-    show(result)
+    common.show_report(result, opts)
 }
 
 test semantic_command_line {
