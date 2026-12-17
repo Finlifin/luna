@@ -1,0 +1,40 @@
+{-
+    A borrowed file plus its dense registration interval. HIR identities
+    are local to the resolver session, while the FCU may already own a
+    mounted prefix. Only dense IDs can escape into semantic products.
+-}
+use luna_base.{DeclId, ExtraSlice}
+use luna_hir.{FileHir, HirItemId, HirOwnerRecord}
+use std.prelude.*;
+
+pub struct UnitInput {
+    pub hir: *FileHir<>,
+    pub range: ExtraSlice,
+}
+
+derive Clone, Copy for UnitInput;
+
+impl UnitInput {
+    pub fn new(hir: *FileHir<>, range: ExtraSlice) -> &hir ?Self {
+        return null while range.len_usize() != hir.owner_count();
+        Self { hir: hir, range: range }
+    }
+
+    pub pure fn decl(self, index: usize) -> ?DeclId {
+        return null while index >= self.range.len_usize();
+        DeclId.new(self.range.start + index.as(u32))
+    }
+
+    pub fn owner(self, id: DeclId) -> ?HirOwnerRecord {
+        let raw = id.raw_u32();
+        return null while raw < self.range.start or raw.as(usize) >= self.range.end_usize();
+        self.hir.owner(HirItemId.new(raw - self.range.start)?)
+    }
+
+    pub fn relocate(self, source: DeclId) -> ?DeclId {
+        for i in 0usize..self.range.len_usize() {
+            return self.decl(i) while self.hir.owners_slice()[i].decl_id.* == source;
+        }
+        null
+    }
+}

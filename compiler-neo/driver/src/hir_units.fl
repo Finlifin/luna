@@ -6,6 +6,7 @@
 use frontend.{parse, scan}
 use lowering.{lower, resolve}
 use luna_base.{CompilerDiag, DeclId, PackageId, TargetSpec}
+use luna_elab.UnitInput;
 use luna_fcu.{AnalUnit, Fcu, Observation, PerThread}
 use luna_hir.{HirItemTag, HirOwnerRecord}
 use luna_pool.{RawTermTag, TermId}
@@ -30,9 +31,15 @@ fn register(fc: *Fcu<>, source: str) -> DeclId {
     let module = resolved.tree.module_for_file(file).unwrap();
     let hir = lower(tree.ref, resolved.ref, fc.strings, package, module, diagnostics.ref);
     std.panic.assert(diagnostics.is_empty());
+    let prior = fc.decls.add();
     let range = fc.decls.register_hir(hir.ref);
-    std.panic.assert_eq(range.len, 1u32);
-    let id = DeclId.new(range.start).unwrap();
+    let input = UnitInput.new(hir.ref, range).unwrap();
+    std.panic.assert_eq(input.range.len, 1u32);
+    let id = input.decl(0usize).unwrap();
+    std.panic.assert(input.decl(1usize).is_none());
+    std.panic.assert(input.owner(prior).is_none());
+    let owner = input.owner(id).unwrap();
+    std.panic.assert_eq(input.relocate(owner.decl_id), id);
     let source_info = fc.decls.source(id).unwrap();
     std.panic.assert_eq(source_info.file, file);
     std.panic.assert_eq(source_info.owner.item_tag, HirItemTag.fn_def);
