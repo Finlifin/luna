@@ -1,0 +1,18 @@
+use std.prelude.*;
+
+effect record(x: u32);
+
+fn capture(lambda trial: %c fn() -> #record ?u32) -> ?u32 where c: Type.vars.Closure {
+    trial()# {
+        record(_) => {},
+    }
+}
+
+test handler {
+    let n = 3u32;
+    let got = capture() do || -> #record ?u32 {
+        record(n)#;
+        1u32
+    }
+    std.panic.assert_eq(got, 1u32);
+}
