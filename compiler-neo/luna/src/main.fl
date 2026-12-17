@@ -52,7 +52,10 @@ pub fn main() -> i32 {
             if cmd matches .check_cmd or .build_cmd(_) or .run_cmd or .test_cmd or .comptime_cmd or .inspect_cmd(_) or .eval_cmd(_) {
                 return semantic_args.dispatch_semantic(cmd, args.ref);
             }
-            emit_err("luna: command unavailable in the self-hosted compiler", EXIT_FAIL)
+            cmd match {
+                .pkg_op_cmd(kind) => pkg_args.dispatch(kind, args.ref),
+                _ => emit_err("luna: command unavailable in the self-hosted compiler", EXIT_FAIL),
+            }
         },
         .run_serve(_proto) => emit_err("luna: resident protocol server wired; implementation waves pending", EXIT_FAIL),
         .usage_error => {

@@ -99,7 +99,7 @@ where
             or .comptime_cmd =>
                 self.execute_semantic(cmd, SemanticRequest { path: input_path, entry: if cmd == .comptime_cmd { "main" } else { "" } }),
             .eval_cmd(.comptime_eval) => self.execute_semantic(cmd, SemanticRequest { path: "", expression: input_path }),
-            _ => self.execute_file(cmd, input_path, .stdout),
+            _ => self.execute_semantic(cmd, SemanticRequest { path: input_path }),
         }
     }
 
@@ -109,7 +109,13 @@ where
         request: SemanticRequest,
     ) -> !DecideAllocErr(alloc) !DriverErr DriverResponse<.A = A, .allocator = alloc> {
         let req = request;
+        if self.options.locked.* and not (cmd matches .pkg_op_cmd(_)) {
+            if (pkg_ops.enforce(req, self.options.*)!) is problem? do {
+                return deliver_domain_alloc<alloc>(DriverErr, self.try_response(problem));
+            }
+        }
         let response = cmd match {
+            .pkg_op_cmd(kind) => pkg_ops.process(kind, req, self.options.*)!,
             .format_cmd or .dump_cmd(.ast) or .dump_cmd(.hir) => process_file(cmd, req.path, .stdout, .vfs = self.fs)!,
             _ => semantic.process(cmd, req, self.options.*, .backend = self.backend, .vfs = self.fs)!,
         }

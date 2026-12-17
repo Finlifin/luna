@@ -1,0 +1,48 @@
+-- Retain byte boundaries for source-preserving manifest edits. The same
+-- lexer skips comments and string contents while finding embedded assets.
+use luna_base.{CompilerDiag, StringPool}
+use luna_lex.{TokenId, TokenKind}
+use requests.DriverErr;
+use source_map.SourceMap;
+use std.prelude.*;
+
+struct Word {
+    start: u64,
+    end: u64,
+    kind: TokenKind,
+}
+
+derive Clone, Copy for Word;
+
+struct Tokens {
+    text: str,
+    words: Vec<Word>,
+}
+
+impl Tokens {
+    fn scan(path: str, src: str) -> &src !DriverErr Self {
+        var map = SourceMap<>.new();
+        let file = map.add(path, src)! {
+            _ => return error DriverErr.IoFailed,
+        }
+        var diagnostics = Vec<CompilerDiag<>>.new();
+        var pool = StringPool<>.new();
+        let tokens = frontend.scan<map.ref, file>(pool.ref, diagnostics.ref)! {
+            _ => return error DriverErr.ManifestError,
+        }
+        var words = Vec<Word>.new();
+        for i in 0usize..tokens.len() {
+            let id = TokenId.new(i.as(u32)).ok_or(DriverErr.ManifestError)!;
+            let span = tokens.span(id).ok_or(DriverErr.ManifestError)!;
+            words.push(Word { start: span.start_offset(), end: span.end_offset(), kind: tokens.kind(id).unwrap() });
+        }
+        Self { text: src, words: words }
+    }
+
+    fn kind(*self, i: usize) -> ?TokenKind = self.words.get(i)?.kind;
+
+    fn word(*self, i: usize) -> &self str {
+        let w? = self.words.get(i) else { return ""; }
+        self.text.*.slice(w.start, w.end).unwrap_or("")
+    }
+}

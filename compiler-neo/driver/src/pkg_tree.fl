@@ -1,0 +1,113 @@
+use pkg_model.{Project, edges, version}
+use std.prelude.*;
+
+fn label(p: *Project, i: usize) -> String<> {
+    let pkg = p.graph.packages[i];
+    std.fmt.format("{} v{}", pkg.name.as_str(), version(p.manifests[i]).as_str())
+}
+
+fn connector(last: bool) -> str = if last { "└── " } else { "├── " }
+
+fn duplicates(p: *Project) -> String<> {
+    var out = String<>.new();
+    for pos in 0usize..p.order.len() {
+        let i = p.order[pos].*;
+        let pkg = p.graph.packages[i];
+        var many = false;
+        var parents = Vec<String<>>.new();
+        for j in 0usize..p.graph.packages.len() {
+            let other = p.graph.packages[j];
+            if j != i and other.name.as_str() == pkg.name.as_str() {
+                many = true;
+            }
+            for k in 0usize..other.dep_ids.len() {
+                continue while other.dep_ids[k].*.index() != i;
+                var text = label(p, j);
+                if other.dep_dev[k].* {
+                    text.push_str(" [dev]");
+                }
+                parents.push(text);
+            }
+        }
+        parents.as_slice().sort_unstable_by(|a, b| a.cmp_ref(b));
+        continue while not many and (parents.len() < 2usize or parents[0usize].as_str() == parents[parents.len() - 1usize].as_str());
+        if not out.is_empty() {
+            out.push_str("\n");
+        }
+        let reason = if many { "multiple instances" } else { "shared dependency" }
+        std.fmt.format_into(out.ref, "{} ({}) ({}) (*)\n", label(p, i).as_str(), pkg.root_dir.as_str(), reason);
+        for k in 0usize..parents.len() {
+            let last = k + 1usize == parents.len();
+            continue while not last and parents[k].as_str() == parents[k + 1usize].as_str();
+            std.fmt.format_into(out.ref, "{}required by {}\n", connector(last), parents[k].as_str());
+        }
+    }
+    if out.is_empty() {
+        out.push_str("(no duplicate dependencies)\n");
+    }
+    out
+}
+
+struct Display {
+    text: String<> = String<>.new(),
+    seen: Vec<bool> = Vec<bool>.new(),
+    limit: usize,
+}
+
+impl Display {
+    fn node(*self, p: *Project, i: usize, dev: bool) -> bool {
+        let visited = self.seen[i].*;
+        self.seen[i].* = true;
+        std.fmt.format_into(self.text, "{} ({})", label(p, i).as_str(), p.graph.packages[i].root_dir.as_str());
+        if dev {
+            self.text.push_str(" [dev]");
+        }
+        if visited {
+            self.text.push_str(" (*)");
+        }
+        self.text.push_str("\n");
+        not visited
+    }
+
+    fn children(*self, p: *Project, i: usize, prefix: str, depth: usize) {
+        return while depth > self.limit.*;
+        let list = edges(p, i);
+        for k in 0usize..list.len() {
+            let edge = list[k];
+            let last = k + 1usize == list.len();
+            self.text.push_str(prefix);
+            self.text.push_str(connector(last));
+            let name = if edge.target.* is idx? do { p.graph.packages[idx].name.as_str() } else { "std" }
+            if edge.alias.as_str() != name {
+                self.text.push_str(edge.alias.as_str());
+                self.text.push_str(" -> ");
+            }
+            let next? = edge.target.* else {
+                self.text.push_str(if edge.dev.* { "std (sysroot) [dev]\n" } else { "std (sysroot)\n" });
+                continue;
+            }
+            if self.node(p, next, edge.dev.*) {
+                let tail = if last { "    " } else { "│   " }
+                let child = std.fmt.format("{}{}", prefix, tail);
+                self.children(p, next, child.as_str(), depth + 1usize);
+            }
+        }
+    }
+}
+
+fn render(p: *Project, opts: package_options.PackageOptions) -> String<> {
+    return duplicates(p) while opts.duplicates;
+    var tree = Display { limit: opts.depth.unwrap_or(usize.MAX) }
+    for i in 0usize..p.graph.packages.len() {
+        tree.seen.push(false);
+    }
+    for i in p.members() {
+        if not tree.text.is_empty() {
+            tree.text.push_str("\n");
+        }
+        if tree.node(p, i, false) {
+            tree.children(p, i, "", 1usize);
+        }
+    }
+    tree.text
+}

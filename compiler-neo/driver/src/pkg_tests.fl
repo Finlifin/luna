@@ -1,0 +1,108 @@
+use engine.DriverEngine;
+use package_options.PackageOptions;
+use requests.{DriverErr, PkgOpKind, SemanticRequest, SessionOptions}
+use std.path.join_paths;
+use std.prelude.*;
+
+fn command(engine: *DriverEngine<>, kind: PkgOpKind, path: str, opts: PackageOptions) -> !DriverErr String<> {
+    let response = engine.execute_semantic(.pkg_op_cmd(kind), SemanticRequest { path: path, package: opts })!;
+    return error DriverErr.LockDriftDetected while response.exit_code != 0i32;
+    response.payload
+}
+
+fn write(root: str, rel: str, text: str) {
+    std.fs.write_str(join_paths(root, rel).as_str(), text).unwrap();
+}
+
+fn remove(root: str, rel: str) {
+    std.fs.remove_file(join_paths(root, rel).as_str()).unwrap();
+}
+
+fn remove_package(root: str, entry: str) {
+    remove(root, "package.fl");
+    remove(root, entry);
+    std.fs.remove_dir(join_paths(root, "src").as_str()).unwrap();
+    std.fs.remove_dir(root).unwrap();
+}
+
+test package_workspace_edits_and_lock_v1 {
+    let dir = std.fmt.format("/tmp/luna-package-{}", std.process.id());
+    let root = dir.as_str();
+    let app = join_paths(root, "app");
+    let lib = join_paths(root, "wire-protocol");
+    var d = DriverEngine<>.new(SessionOptions.default_options());
+    let plain = PackageOptions {}
+    let _ = command(d.ref, .new_pkg, root, PackageOptions { kind: .umbrella, name: "sample" }).unwrap();
+    let _ = command(d.ref, .new_pkg, lib.as_str(), plain).unwrap();
+    let _ = command(d.ref, .init_pkg, app.as_str(), PackageOptions { kind: .binary }).unwrap();
+    std.panic.assert(command(d.ref, .new_pkg, lib.as_str(), plain) matches error DriverErr.InvalidRequest);
+    write(root, "package.fl", "pub const UMBRELLA = { name: \"sample\", members: [\"app\", \"wire-protocol\"], default_members: [\"app\"] }");
+    write(
+        app.as_str(),
+        "package.fl",
+        "const INFO = { name: \"app\", version: \"1.0.0\", authors: [\"Ada\"] }\npub const PACKAGE = { ...INFO, entry: \"src/main.fl\", dependencies: { -- keep this\n} }",
+    );
+    let dep = PackageOptions { dependency: "wire_protocol", alias: "wire", version: "^0.1" }
+    let _ = command(d.ref, .add_dep, app.as_str(), dep).unwrap();
+    std.panic.assert(command(d.ref, .add_dep, app.as_str(), dep) matches error DriverErr.InvalidRequest);
+    let source = pkg_model.read_text(join_paths(app.as_str(), "package.fl").as_str()).unwrap();
+    std.panic.assert(source.as_str().contains("...INFO") and source.as_str().contains("-- keep this"));
+    let cycle = PackageOptions { dependency: "app" }
+    std.panic.assert(command(d.ref, .add_dep, lib.as_str(), cycle) matches error DriverErr.InvalidRequest);
+    let tree = command(d.ref, .tree_view, root, plain).unwrap();
+    std.panic.assert(tree.as_str().contains("wire -> wire_protocol v0.1.0"));
+    let top = command(d.ref, .tree_view, root, PackageOptions { depth: 0usize }).unwrap();
+    std.panic.assert(not top.as_str().contains("wire_protocol"));
+    let text = command(d.ref, .metadata_view, root, plain).unwrap();
+    std.panic.assert(text.as_str().contains("workspace_members: [wire_protocol, app]"));
+    d.options.format = .json;
+    let json = command(d.ref, .metadata_view, root, plain).unwrap();
+    std.panic.assert(json.as_str().contains("\"authors\": [\"Ada\"]"));
+    std.panic.assert(json.as_str().contains("\"default_members\": [\"app\"]"));
+    d.options.format = .text;
+    write(lib.as_str(), "src/lib.fl", "pub const BYTES = @builtin.include_bytes(\"asset.bin\");\n");
+    write(lib.as_str(), "src/asset.bin", "a");
+    let check = PackageOptions { check: true }
+    std.panic.assert(command(d.ref, .lock_file, root, check) matches error DriverErr.LockDriftDetected);
+    let _ = command(d.ref, .lock_file, root, plain).unwrap();
+    let lock_path = join_paths(root, "luna.lock");
+    let original = pkg_model.read_text(lock_path.as_str()).unwrap();
+    std.panic.assert(original.as_str().contains("wire = wire_protocol 0.1.0 (wire-protocol)"));
+    let _ = command(d.ref, .lock_file, app.as_str(), check).unwrap();
+    write(lib.as_str(), "src/asset.bin", "b");
+    d.options.locked = true;
+    let failure = d.execute_semantic(.check_cmd, SemanticRequest { path: app.as_str() }).unwrap();
+    std.panic.assert_eq(failure.exit_code, 1i32);
+    std.panic.assert(failure.payload.as_str().contains("checksum drift for 'wire_protocol'"));
+    std.panic.assert(command(d.ref, .lock_file, root, plain) matches error DriverErr.LockDriftDetected);
+    let preserved = pkg_model.read_text(lock_path.as_str()).unwrap();
+    std.panic.assert_eq(original.as_str(), preserved.as_str());
+    remove(lib.as_str(), "src/asset.bin");
+    remove(root, "luna.lock");
+    remove_package(app.as_str(), "src/main.fl");
+    remove_package(lib.as_str(), "src/lib.fl");
+    remove(root, "package.fl");
+    std.fs.remove_dir(root).unwrap();
+}
+
+test package_single_manifest_and_clean_preserve_unrelated_files {
+    let dir = std.fmt.format("/tmp/luna-single-{}", std.process.id());
+    let root = dir.as_str();
+    var d = DriverEngine<>.new(SessionOptions.default_options());
+    let plain = PackageOptions {}
+    let _ = command(d.ref, .new_pkg, root, plain).unwrap();
+    let _ = command(d.ref, .lock_file, root, plain).unwrap();
+    let _ = command(d.ref, .lock_file, root, PackageOptions { check: true }).unwrap();
+    let name = "a299de56c6e4b462fa39d973bf0185867137240b1c100380efa068608b171221.flobj.sum";
+    write(root, name, "CGU");
+    write(root, "my.flobj.sum", "not a CGU");
+    let req = SemanticRequest { path: root, cache_dir: root }
+    let report = d.execute_semantic(.pkg_op_cmd(.clean_cache), req).unwrap();
+    std.panic.assert(report.payload.as_str().contains("1 files (3 bytes)"));
+    std.panic.assert(not std.fs.path_exists(join_paths(root, name).as_str()));
+    write(root, "luna.lock", "lock_version = 2\n");
+    std.panic.assert(command(d.ref, .lock_file, root, PackageOptions { check: true }) matches error DriverErr.LockDriftDetected);
+    remove(root, "my.flobj.sum");
+    remove(root, "luna.lock");
+    remove_package(root, "src/lib.fl");
+}

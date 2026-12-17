@@ -1,0 +1,154 @@
+use cli.{EXIT_FAIL, EXIT_OK, EXIT_USAGE}
+use luna_driver.{DriverEngine, PkgOpKind, SemanticRequest, SessionOptions}
+use std.prelude.*;
+
+struct Command {
+    opts: SessionOptions,
+    request: SemanticRequest,
+}
+
+fn parse(kind: PkgOpKind, args: *Vec<String<>>) -> &args ?Command {
+    let init = kind matches .init_pkg or .new_pkg;
+    var opts = SessionOptions.default_options();
+    var req = SemanticRequest { path: "" }
+    var target = false;
+    var ns = false;
+    var fmt = false;
+    var literal = false;
+    var i = 2usize;
+    while i < args.len() {
+        let arg = args.get_ref(i)?.as_str();
+        i += 1usize;
+        if literal or not arg.starts_with("-") {
+            return null while arg.is_empty() or kind == .clean_cache;
+            if kind == .add_dep {
+                return null while not req.package.dependency.is_empty();
+                req.package.dependency = arg;
+            } else {
+                return null while not req.path.is_empty();
+                req.path = arg;
+            }
+            continue;
+        }
+        arg match {
+            "--" => literal = true,
+            "--lib" or "--bin" or "--umbrella" => {
+                return null while not init or target;
+                target = true;
+                req.package.kind = arg match {
+                    "--bin" => .binary,
+                    "--umbrella" => .umbrella,
+                    _ => .library,
+                }
+            },
+            "--dev" if kind == .add_dep and not req.package.dev => req.package.dev = true,
+            "--workspace" if kind == .tree_view and not opts.workspace_all => opts.workspace_all = true,
+            "--duplicates" if kind == .tree_view and not req.package.duplicates => req.package.duplicates = true,
+            "--check" if kind == .lock_file and not req.package.check => req.package.check = true,
+            "--locked" if not opts.locked and (kind matches .lock_file or .tree_view or .metadata_view) => opts.locked = true,
+            "--no-ansi" => {},
+            _ => {
+                let (key, value) = if arg.split_once("=") is pair? do {
+                    pair
+                } else {
+                    let next = args.get_ref(i)?.as_str();
+                    i += 1usize;
+                    (arg, next)
+                }
+                return null while value.is_empty();
+                key match {
+                    "--name" if init and req.package.name.is_empty() => req.package.name = value,
+                    "--namespace" if init and not ns => {
+                        ns = true;
+                        req.package.namespace = value;
+                    },
+                    "--alias" if kind == .add_dep and req.package.alias.is_empty() => req.package.alias = value,
+                    "--version" if kind == .add_dep and req.package.version.is_empty() => req.package.version = value,
+                    "--manifest-path" if kind == .add_dep and req.path.is_empty() => req.path = value,
+                    "--cache-dir" if kind == .clean_cache and req.cache_dir.is_empty() => req.cache_dir = value,
+                    "-p" or "--member" or "--package-name" if kind == .tree_view and req.member.is_empty() => req.member = value,
+                    "--depth" if kind == .tree_view and req.package.depth.is_none() => {
+                        req.package.depth = usize.from_str(value)! {
+                            _ => return null,
+                        }
+                    },
+                    "--format" if not fmt => {
+                        fmt = true;
+                        opts.format = value match {
+                            "json" => .json,
+                            "jsonl" => .jsonl,
+                            "text" => .text,
+                            "concise" => .concise,
+                            _ => return null,
+                        }
+                    },
+                    _ => return null,
+                }
+            },
+        }
+    }
+    return null while opts.workspace_all and not req.member.is_empty();
+    return null while kind == .add_dep and req.package.dependency.is_empty();
+    if req.path.is_empty() {
+        return null while kind == .new_pkg;
+        req.path = ".";
+    }
+    if kind == .metadata_view and not fmt {
+        opts.format = .json;
+    }
+    Command { opts: opts, request: req }
+}
+
+fn usage(kind: PkgOpKind) -> str {
+    kind match {
+        .init_pkg => "luna init [DIR] [--lib|--bin|--umbrella] [--name NAME] [--namespace NS]",
+        .new_pkg => "luna new DIR [--lib|--bin|--umbrella] [--name NAME] [--namespace NS]",
+        .add_dep => "luna add PATH_OR_MEMBER [--alias NAME] [--dev] [--version REQ] [--manifest-path FILE]",
+        .tree_view => "luna tree [PATH] [--workspace|-p NAME] [--duplicates] [--depth N] [--locked]",
+        .metadata_view => "luna metadata [PATH] [--format json|text|jsonl|concise] [--locked]",
+        .lock_file => "luna lock [PATH] [--check]",
+        .clean_cache => "luna clean [--cache-dir DIR]",
+    }
+}
+
+fn dispatch(kind: PkgOpKind, args: *Vec<String<>>) -> i32 {
+    for i in 2usize..args.len() {
+        let arg = args.get_ref(i).unwrap().as_str();
+        break while arg == "--";
+        if arg == "--help" or arg == "-h" {
+            println("{}", usage(kind))! {
+                _ => return EXIT_FAIL,
+            }
+            return EXIT_OK;
+        }
+    }
+    let cmd? = parse(kind, args) else {
+        eprintln("usage: {}", usage(kind))! {
+            _ => return EXIT_USAGE,
+        }
+        return EXIT_USAGE;
+    }
+    var engine = DriverEngine<>.new(cmd.opts);
+    let result = engine.execute_semantic(.pkg_op_cmd(kind), cmd.request)! {
+        err => return file_args.failure(cmd.request.path, err),
+    }
+    if result.exit_code != 0i32 and not (cmd.opts.format matches .json or .jsonl) {
+        eprint("{}", result.payload.as_str())! {
+            _ => return EXIT_FAIL,
+        }
+        return result.exit_code;
+    }
+    file_args.show(result)
+}
+
+test package_cli_options_reject_conflicts_and_duplicates {
+    let init = file_args.arguments(["init", "--lib", "--umbrella"]);
+    std.panic.assert(parse(.init_pkg, init.ref).is_none());
+    let tree = file_args.arguments(["tree", "-p", "codec", "--workspace"]);
+    std.panic.assert(parse(.tree_view, tree.ref).is_none());
+    let input = file_args.arguments(["add", "../codec", "--alias", "bytes", "--version=^1.2", "--dev"]);
+    let cmd = parse(.add_dep, input.ref).unwrap();
+    std.panic.assert_eq(cmd.request.package.version, "^1.2");
+    std.panic.assert_eq(cmd.request.package.alias, "bytes");
+    std.panic.assert(cmd.request.package.dev);
+}

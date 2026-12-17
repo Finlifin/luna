@@ -1,0 +1,251 @@
+{-
+    One resolver owns workspace discovery, manifest evaluation and version
+    checks. This projection keeps the evaluated fields needed by the CLI
+    alongside dependency IDs, including the explicit sysroot std edges.
+-}
+use luna_base.str_as_bytes;
+use luna_resolve.{DepSpec, PackageManifest, WorkspaceGraph, parse_package_manifest, parse_umbrella_manifest, resolve_workspace_graph}
+use requests.{DriverErr, SemanticRequest}
+use std.path.{Path, join_paths}
+use std.prelude.*;
+
+fn canonical(path: str) -> !DriverErr String<> {
+    WorkspaceGraph<>.canonical_path(path)! {
+        _ => return error DriverErr.IoFailed,
+    }
+}
+
+fn parent(path: str) -> &path str {
+    let dir? = Path.new(path).parent() else { return "."; }
+    if dir.is_empty() { "." } else { dir.as_str() }
+}
+
+fn relative(from: str, to: str) -> String<> {
+    var a = Vec<String<>>.new();
+    var b = Vec<String<>>.new();
+    for part in from.split("/") {
+        if not part.is_empty() {
+            a.push(String<>.from_str(part));
+        }
+    }
+    for part in to.split("/") {
+        if not part.is_empty() {
+            b.push(String<>.from_str(part));
+        }
+    }
+    var first = 0usize;
+    while first < a.len().min(b.len()) and a[first].as_str() == b[first].as_str() {
+        first += 1usize;
+    }
+    var out = String<>.new();
+    for i in first..a.len() {
+        if i > first {
+            out.push_str("/");
+        }
+        out.push_str("..");
+    }
+    for i in first..b.len() {
+        if not out.is_empty() {
+            out.push_str("/");
+        }
+        out.push_str(b[i].as_str());
+    }
+    if out.is_empty() {
+        out.push_str(".");
+    }
+    out
+}
+
+fn read_text(path: str) -> !DriverErr String<> {
+    let bytes = std.fs.read_str(path)! {
+        _ => return error DriverErr.IoFailed,
+    }
+    String<>.from_utf8(bytes.as_slice())! {
+        _ => return error DriverErr.ManifestError,
+    }
+}
+
+fn publish(path: str, text: str) -> !DriverErr void {
+    var bytes = Vec<u8>.new();
+    bytes.extend_from_slice(str_as_bytes(text));
+    luna_fcu.publish_artifact(path, bytes.ref)! {
+        _ => return error DriverErr.IoFailed,
+    }
+}
+
+fn package_at(path: str) -> !DriverErr PackageManifest<> {
+    let text = read_text(path)!;
+    parse_package_manifest(text.as_str(), path)! {
+        _ => return error DriverErr.ManifestError,
+    }
+}
+
+fn compare(a: str, b: str) -> Order {
+    let bytes = str_as_bytes(b);
+    str_as_bytes(a).cmp(bytes.ref)
+}
+
+fn copy_text(slot: *?String<>) -> ?String<> {
+    let value? = slot.take() else { return null; }
+    let copied = String<>.from_str(value.as_str());
+    slot.* = value;
+    copied
+}
+
+fn version(manifest: *PackageManifest<>) -> String<> {
+    copy_text(manifest.version).unwrap_or(String<>.from_str("0.0.0"))
+}
+
+struct Project {
+    graph: WorkspaceGraph<>,
+    manifests: Vec<PackageManifest<>>,
+    shared: Vec<DepSpec<>>,
+    root: String<>,
+    name: String<>,
+    umbrella: bool,
+    order: Vec<usize>,
+}
+
+impl Project {
+    fn load(path: str, all: bool, member: str, dev: bool) -> !DriverErr Self {
+        let selected: ?str = if member.is_empty() { null } else { member }
+        let graph = resolve_workspace_graph(path, null, .manifest_only = true, .include_dev = dev, .member = selected, .workspace_all = all)! {
+            _ => return error DriverErr.ManifestError,
+        }
+        var docs = Vec<PackageManifest<>>.new();
+        var order = Vec<usize>.new();
+        for i in 0usize..graph.packages.len() {
+            let file = join_paths(graph.packages[i].root_dir.as_str(), "package.fl");
+            docs.push(package_at(file.as_str())!);
+            order.push(i);
+            var j = i;
+            while j > 0usize {
+                let before = order.get(j - 1usize).unwrap();
+                let previous = graph.packages[before];
+                let current = graph.packages[i];
+                let cmp = compare(previous.name.as_str(), current.name.as_str());
+                let sorted = cmp match {
+                    .less => true,
+                    .greater => false,
+                    .equal => compare(previous.root_dir.as_str(), current.root_dir.as_str()) != .greater,
+                }
+                break while sorted;
+                order.set(j, before);
+                j -= 1usize;
+            }
+            order.set(j, i);
+        }
+        if copy_text(graph.ref.umbrella_file) is file? do {
+            let text = read_text(file.as_str())!;
+            let ws = parse_umbrella_manifest(text.as_str(), file.as_str())! {
+                _ => return error DriverErr.ManifestError,
+            }
+            return Self {
+                graph: graph,
+                manifests: docs,
+                shared: ws.shared_dependencies,
+                root: String<>.from_str(parent(file.as_str())),
+                name: ws.name,
+                umbrella: true,
+                order: order,
+            }
+        }
+        let (root, name) = do {
+            let app = graph.packages[graph.primary_index];
+            (String<>.from_str(app.root_dir.as_str()), String<>.from_str(app.name.as_str()))
+        }
+        Self { graph: graph, manifests: docs, shared: Vec<DepSpec<>>.new(), root: root, name: name, umbrella: false, order: order }
+    }
+
+    -- Member display order is DFS postorder on the runtime member graph.
+    -- This is independent of PackageId assignment in the complete graph,
+    -- which also contains external dependencies and test-only edges.
+    fn members(*self) -> Vec<usize> {
+        var result = Vec<usize>.new();
+        var visited = Vec<bool>.new();
+        for i in 0usize..self.order.len() {
+            visited.push(false);
+        }
+        var work = Vec<usize>.new();
+        for rank in 0usize..self.order.len() {
+            let root = self.order[rank].*;
+            continue while not self.graph.packages[root].selected_root.* or visited[root].*;
+            work.push(root);
+            while not work.is_empty() {
+                let i = work[work.len() - 1usize].*;
+                let pkg = self.graph.packages[i];
+                var child: ?usize = null;
+                for j in 0usize..pkg.dep_ids.len() {
+                    let id = pkg.dep_ids[j].*.index();
+                    continue while pkg.dep_dev[j].* or visited[id].* or not self.graph.packages[id].selected_root.*;
+                    if child.is_none() or self.graph.packages[id].name.cmp_ref(self.graph.packages[child.unwrap()].name) == .less {
+                        child = id;
+                    }
+                }
+                if child is next? do {
+                    work.push(next);
+                } else {
+                    let _ = work.pop();
+                    visited[i].* = true;
+                    result.push(i);
+                }
+            }
+        }
+        result
+    }
+
+    fn effective(*self, dep: *DepSpec<>) -> &self &dep *DepSpec<> {
+        if dep.from_workspace.* {
+            for i in 0usize..self.shared.len() {
+                let d = self.shared[i];
+                return d while d.alias.as_str() == dep.package_name.as_str() or d.alias.as_str() == dep.alias.as_str();
+            }
+        }
+        dep
+    }
+
+    fn target(*self, package: usize, alias: str, dev: bool) -> ?usize {
+        let source = self.graph.packages[package];
+        for i in 0usize..source.dep_ids.len() {
+            if source.dep_aliases[i].as_str() == alias and source.dep_dev[i].* == dev {
+                return source.dep_ids[i].*.index();
+            }
+        }
+        null
+    }
+}
+
+struct Edge {
+    dev: bool,
+    alias: String<>,
+    target: ?usize,
+}
+
+fn edges(p: *Project, i: usize) -> Vec<Edge> {
+    let package = p.graph.packages[i];
+    let m = p.manifests[i];
+    var out = Vec<Edge>.new();
+    for phase in 0usize..2usize {
+        let dev = phase == 1usize;
+        continue while dev and not package.selected_root.*;
+        let deps = if dev { m.dev_dependencies } else { m.dependencies }
+        for j in 0usize..deps.len() {
+            let dep = deps[j];
+            let alias = dep.alias.as_str();
+            let target = p.target(i, alias, dev);
+            continue while target.is_none() and not p.effective(dep).is_sysroot_std.*;
+            out.push(Edge { dev: dev, alias: String<>.from_str(alias), target: target });
+        }
+    }
+    out
+        .as_slice()
+        .sort_unstable_by(
+            |a, b|
+                when {
+                    a.target.*.is_none() != b.target.*.is_none() => if a.target.*.is_none() { .less } else { .greater },
+                    a.dev.* != b.dev.* => if a.dev.* { .greater } else { .less },
+                    else => a.alias.cmp_ref(b.alias),
+                },
+        );
+    out
+}

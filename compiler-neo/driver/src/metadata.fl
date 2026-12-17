@@ -1,0 +1,223 @@
+use json_output.json_quote;
+use luna_resolve.{DepSpec, NamedTarget}
+use pkg_model.{Project, copy_text, version}
+use std.prelude.*;
+
+fn string(out: *String<>, value: *?String<>) {
+    if copy_text(value) is v? do {
+        json_quote(out, v.as_str());
+    } else {
+        out.push_str("null");
+    }
+}
+
+fn comma(out: *String<>, index: usize) {
+    if index > 0usize {
+        out.push_str(", ");
+    }
+}
+
+fn list(out: *String<>, items: *Vec<String<>>) {
+    out.push_str("[");
+    for i in 0usize..items.len() {
+        comma(out, i);
+        json_quote(out, items[i].as_str());
+    }
+    out.push_str("]");
+}
+
+fn targets(out: *String<>, values: *Vec<NamedTarget<>>) {
+    out.push_str("{");
+    for i in 0usize..values.len() {
+        comma(out, i);
+        json_quote(out, values[i].name.as_str());
+        out.push_str(": ");
+        json_quote(out, values[i].rel_path.as_str());
+    }
+    out.push_str("}");
+}
+
+fn dependencies(project: *Project, package: usize, deps: *Vec<DepSpec<>>, dev: bool, json: bool) -> String<> {
+    var buffer = String<>.new();
+    do {
+        let out = buffer.ref;
+        var aliases = Vec<str>.new();
+        for j in 0usize..deps.len() {
+            aliases.push(deps[j].alias.as_str());
+        }
+        aliases.as_slice().sort_unstable_by(|a, b| pkg_model.compare(a.*, b.*));
+        if json {
+            out.push_str("[");
+        }
+        for j in 0usize..aliases.len() {
+            comma(out, j);
+            let name = aliases[j].*;
+            if not json {
+                out.push_str(name);
+                continue;
+            }
+            for k in 0usize..deps.len() {
+                let d = deps[k];
+                continue while d.alias.as_str() != name;
+                let e = project.effective(d);
+                out.push_str("{\"alias\": ");
+                json_quote(out, name);
+                out.push_str(", \"package\": ");
+                json_quote(out, e.package_name.as_str());
+                out.push_str(", \"namespace\": ");
+                string(out, e.namespace);
+                out.push_str(", \"version_req\": ");
+                string(out, e.version_req);
+                out.push_str(", \"path\": ");
+                string(out, d.path);
+                out.push_str(", \"resolved_path\": ");
+                if project.target(package, name, dev) is idx? do {
+                    json_quote(out, project.graph.packages[idx].root_dir.as_str());
+                } else {
+                    out.push_str("null");
+                }
+                std.fmt.format_into(out, ", \"workspace\": {}, \"optional\": {}, \"features\": ", d.from_workspace.*, d.optional.*);
+                list(out, e.features);
+                out.push_str("}");
+                break;
+            }
+        }
+        if json {
+            out.push_str("]");
+        }
+    }
+    buffer
+}
+
+fn package_json(p: *Project, i: usize) -> String<> {
+    var buffer = String<>.new();
+    do {
+        let out = buffer.ref;
+        let m = p.manifests[i];
+        let path = p.graph.packages[i].root_dir.as_str();
+        out.push_str("{\"name\": ");
+        json_quote(out, m.name.as_str());
+        out.push_str(", \"namespace\": ");
+        string(out, m.namespace);
+        out.push_str(", \"version\": ");
+        json_quote(out, version(m).as_str());
+        out.push_str(", \"description\": ");
+        string(out, m.description);
+        out.push_str(", \"license\": ");
+        string(out, m.license);
+        out.push_str(", \"authors\": ");
+        list(out, m.authors);
+        out.push_str(", \"manifest_path\": ");
+        json_quote(out, std.path.join_paths(path, "package.fl").as_str());
+        out.push_str(", \"root_dir\": ");
+        json_quote(out, path);
+        out.push_str(", \"entry\": ");
+        json_quote(out, m.entry.as_str());
+        out.push_str(", \"bin\": ");
+        string(out, m.bin);
+        out.push_str(", \"bins\": ");
+        targets(out, m.bins);
+        out.push_str(", \"examples\": ");
+        targets(out, m.examples);
+        out.push_str(", \"implicit_prelude\": ");
+        if m.explicit_prelude.* {
+            std.fmt.format_into(out, "{}", m.implicit_prelude.*);
+        } else {
+            out.push_str("null");
+        }
+        out.push_str(", \"build_mode\": ");
+        if m.build_mode.* is mode? do {
+            json_quote(out, mode'tag_name);
+        } else {
+            out.push_str("null");
+        }
+        out.push_str(", \"opt_level\": ");
+        if m.opt_level.* is level? do {
+            std.fmt.format_into(out, "{}", level);
+        } else {
+            out.push_str("null");
+        }
+        out.push_str(", \"default_features\": ");
+        list(out, m.default_features);
+        out.push_str(", \"dependencies\": ");
+        out.push_str(dependencies(p, i, m.dependencies, false, true).as_str());
+        out.push_str(", \"dev_dependencies\": ");
+        out.push_str(dependencies(p, i, m.dev_dependencies, true, true).as_str());
+        out.push_str("}");
+    }
+    buffer
+}
+
+fn members(p: *Project, defaults: bool, json: bool) -> String<> {
+    var buffer = String<>.new();
+    do {
+        let out = buffer.ref;
+        out.push_str("[");
+        var count = 0usize;
+        for i in p.members() {
+            let pkg = p.graph.packages[i];
+            continue while not pkg.selected_root.* or (defaults and not pkg.default_member.*);
+            comma(out, count);
+            if json {
+                json_quote(out, pkg.name.as_str());
+            } else {
+                out.push_str(pkg.name.as_str());
+            }
+            count += 1usize;
+        }
+        out.push_str("]");
+    }
+    buffer
+}
+
+fn json(p: *Project) -> String<> {
+    var out = String<>.from_str("{\"format_version\": 1, \"workspace_root\": ");
+    json_quote(out.ref, p.root.as_str());
+    out.push_str(", \"workspace_name\": ");
+    if p.name.is_empty() {
+        out.push_str("null");
+    } else {
+        json_quote(out.ref, p.name.as_str());
+    }
+    std.fmt.format_into(out.ref, ", \"is_umbrella\": {}, \"workspace_members\": ", p.umbrella.*);
+    out.push_str(members(p, false, true).as_str());
+    out.push_str(", \"default_members\": ");
+    out.push_str(members(p, true, true).as_str());
+    out.push_str(", \"topo_order\": ");
+    out.push_str(members(p, false, true).as_str());
+    out.push_str(", \"packages\": [");
+    for j in 0usize..p.order.len() {
+        comma(out.ref, j);
+        out.push_str(package_json(p, p.order[j].*).as_str());
+    }
+    out.push_str("]}\n");
+    out
+}
+
+fn text(p: *Project) -> String<> {
+    var out = std.fmt.format("workspace_root: {}\n", p.root.as_str());
+    if not p.name.is_empty() {
+        std.fmt.format_into(out.ref, "workspace_name: {}\n", p.name.as_str());
+    }
+    std.fmt.format_into(out.ref, "is_umbrella: {}\nworkspace_members: ", p.umbrella.*);
+    out.push_str(members(p, false, false).as_str());
+    out.push_str("\n");
+    for j in 0usize..p.order.len() {
+        let i = p.order[j].*;
+        let m = p.manifests[i];
+        std.fmt.format_into(out.ref, "\npackage {} v{}\n", m.name.as_str(), version(m).as_str());
+        if copy_text(m.namespace) is ns? do {
+            std.fmt.format_into(out.ref, "  namespace: {}\n", ns.as_str());
+        }
+        std.fmt.format_into(out.ref, "  manifest: {}/package.fl\n  entry: {}\n", p.graph.packages[i].root_dir.as_str(), m.entry.as_str());
+        for phase in 0usize..2usize {
+            let dev = phase == 1usize;
+            let deps = if dev { m.dev_dependencies } else { m.dependencies }
+            continue while deps.is_empty();
+            out.push_str(if dev { "  dev_dependencies: " } else { "  dependencies: " });
+            out.push_str(dependencies(p, i, deps, dev, false).as_str());
+            out.push_str("\n");
+        }
+    }
+    out
+}

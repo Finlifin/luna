@@ -1,0 +1,104 @@
+-- The v1 lock digest is SHA-256 with a little-endian length before each
+-- byte string. Source and include paths sort independently, by UTF-8 bytes.
+use luna_base.Sha256Hasher;
+use pkg_model.{canonical, parent}
+use pkg_tokens.Tokens;
+use requests.DriverErr;
+use std.path.join_paths;
+use std.prelude.*;
+
+fn collect(root: str, dir: str, depth: usize, paths: *Vec<String<>>) -> !DriverErr void {
+    return error DriverErr.ManifestError while depth >= 256usize;
+    let list = std.fs.read_dir(dir)! {
+        _ => return error DriverErr.IoFailed,
+    }
+    for i in 0usize..list.len() {
+        let entry = list[i];
+        let name = entry.file_name();
+        continue while entry.is_symlink();
+        if entry.is_dir() {
+            continue while name.starts_with(".") or name == "target";
+            let path = join_paths(dir, name);
+            continue while std.fs.path_exists(path.join("package.fl").as_str()) or std.fs.path_exists(path.join("umbrella.fl").as_str());
+            collect(root, path.as_str(), depth + 1usize, paths)!;
+        } else {
+            continue while not entry.is_file() or not name.ends_with(".fl") or name == ".fl";
+            continue while depth == 0usize and (name == "package.fl" or name == "umbrella.fl");
+            let path = join_paths(dir, name);
+            paths.push(String<>.from_str(path.as_str().strip_prefix(root).unwrap().trim_start_matches(|c| c == '/')));
+        }
+    }
+}
+
+fn includes(root: str, path: str, src: str, assets: *Vec<String<>>) -> !DriverErr void {
+    return while not src.contains("include_str") and not src.contains("include_bytes");
+    let tokens = Tokens.scan(path, src)!;
+    for start in 0usize..tokens.words.len() {
+        continue while tokens.kind(start) != .punct_at or tokens.kind(start + 1usize) != .ident;
+        var i = start + 1usize;
+        while tokens.kind(i + 1usize) == .punct_dot and tokens.kind(i + 2usize) == .ident {
+            i += 2usize;
+        }
+        continue while not (tokens.word(i) matches "include_str" or "include_bytes")
+            or tokens.kind(i + 1usize) != .punct_lparen
+            or tokens.kind(i + 2usize) != .lit_str_plain;
+        let literal = luna_lex.decode_string_literal(tokens.word(i + 2usize))! {
+            _ => continue,
+        }
+        let candidate = join_paths(parent(path), literal.as_str());
+        let full = canonical(candidate.as_str())! {
+            _ => continue,
+        }
+        let rel? = full.as_str().strip_prefix(root) else { continue; }
+        continue while not rel.starts_with("/");
+        let info = std.fs.metadata(full.as_str())! {
+            _ => continue,
+        }
+        if info.is_file() {
+            assets.push(String<>.from_str(rel.strip_prefix("/").unwrap()));
+        }
+    }
+}
+
+fn bytes(path: str, hash: *Sha256Hasher) -> !DriverErr Vec<u8> {
+    let data = std.fs.read_str(path)! {
+        _ => return error DriverErr.IoFailed,
+    }
+    let size = data.len().as(u64).to_le_bytes();
+    hash.write_bytes(size.as_slice());
+    hash.write_bytes(data.as_slice());
+    data
+}
+
+fn digest(root: str) -> !DriverErr String<> {
+    var hash = Sha256Hasher.new();
+    hash.write_str("luna-pkg-content-v1\0manifest\0");
+    let _ = bytes(join_paths(root, "package.fl").as_str(), hash.ref)!;
+    var sources = Vec<String<>>.new();
+    var assets = Vec<String<>>.new();
+    collect(root, root, 0usize, sources.ref)!;
+    sources.as_slice().sort_unstable_by(|a, b| a.cmp_ref(b));
+    for i in 0usize..sources.len() {
+        let rel = sources[i].as_str();
+        let full = join_paths(root, rel);
+        hash.write_str("source\0");
+        hash.write_str(rel);
+        hash.write_str("\0");
+        let data = bytes(full.as_str(), hash.ref)!;
+        let text = String<>.from_utf8(data.as_slice())! {
+            _ => continue,
+        }
+        includes(root, full.as_str(), text.as_str(), assets.ref)!;
+    }
+    assets.as_slice().sort_unstable_by(|a, b| a.cmp_ref(b));
+    for i in 0usize..assets.len() {
+        let rel = assets[i].as_str();
+        continue while i > 0usize and rel == assets[i - 1usize].as_str();
+        hash.write_str("include\0");
+        hash.write_str(rel);
+        hash.write_str("\0");
+        let _ = bytes(join_paths(root, rel).as_str(), hash.ref)!;
+    }
+    let value = hash.finish_256().bytes;
+    std.fmt.format("sha256:{}", crypto_hash.to_hex(value.as_slice()).as_str())
+}

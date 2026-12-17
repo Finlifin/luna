@@ -1,0 +1,93 @@
+-- Only remove owned cache paths, never arbitrary files in --cache-dir.
+-- lstat every entry before descent. A symlink is a leaf even if its
+-- destination is a directory outside the cache.
+use requests.DriverErr;
+use std.path.join_paths;
+use std.prelude.*;
+
+fn partition(name: str) -> bool {
+    return true while name matches "flimg" or "flimg_build" or "cgu" or "thinlto";
+    let digits? = name.strip_prefix("v") else { return false; }
+    for c in digits.chars() {
+        return false while c < '0' or c > '9';
+    }
+    not digits.is_empty()
+}
+
+fn artifact(name: str) -> bool {
+    let (key, suffix)? = name.split_once(".") else { return false; }
+    return false while key.byte_length() != 64u64;
+    for c in key.chars() {
+        return false while not ((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'));
+    }
+    suffix matches "flobj" or "flobj.sum" or "flbc" or "flbc.sum" or "flimg" or "ref" or "flres"
+}
+
+struct Count {
+    files: u64 = 0u64,
+    bytes: u64 = 0u64,
+}
+
+impl Count {
+    fn visit(*self, dir: str, depth: usize) -> !DriverErr void {
+        return error DriverErr.IoFailed while depth > 128usize;
+        let meta = std.fs.symlink_metadata(dir)! {
+            .Os(2i64) => return,
+            _ => return error DriverErr.IoFailed,
+        }
+        return error DriverErr.InvalidRequest while not meta.is_dir() or meta.is_symlink();
+        let listing = std.fs.read_dir(dir)! {
+            _ => return error DriverErr.IoFailed,
+        }
+        for i in 0usize..listing.len() {
+            let name = listing[i].file_name();
+            let tree = depth > 0usize or partition(name);
+            continue while not tree and not artifact(name);
+            let location = join_paths(dir, name);
+            let path = location.as_str();
+            let info = std.fs.symlink_metadata(path)! {
+                .Os(2i64) => continue,
+                _ => return error DriverErr.IoFailed,
+            }
+            if info.is_dir() {
+                continue while not tree;
+                self.visit(path, depth + 1usize)!;
+                std.fs.remove_dir(path)! {
+                    _ => return error DriverErr.IoFailed,
+                }
+            } else {
+                continue while depth == 0usize and tree and not info.is_symlink();
+                std.fs.remove_file(path)! {
+                    _ => return error DriverErr.IoFailed,
+                }
+                self.files.* += 1u64;
+                if info.is_file() {
+                    self.bytes.* += info.len();
+                }
+            }
+        }
+    }
+}
+
+fn run(requested: str) -> !DriverErr String<> {
+    let root = if requested.is_empty() {
+        let base = std.env.env_var("XDG_CACHE_HOME")! {
+            _ => {
+                let home = std.env.env_var("HOME")! {
+                    _ => return error DriverErr.InvalidRequest,
+                }
+                return error DriverErr.InvalidRequest while home.is_empty();
+                std.fmt.format("{}/.cache", home.as_str())
+            },
+        }
+        return error DriverErr.InvalidRequest while base.is_empty();
+        std.fmt.format("{}/luna/objects", base.as_str())
+    } else {
+        String<>.from_str(requested)
+    }
+    let path = root.as_str().trim_end_matches(|c| c == '/');
+    return error DriverErr.InvalidRequest while path.is_empty();
+    var removed = Count {}
+    removed.visit(path, 0usize)!;
+    std.fmt.format("Removed {} files ({} bytes) from {}\n", removed.files, removed.bytes, path)
+}
