@@ -110,6 +110,13 @@ impl:binders Binder {
                 _ => args.push(self.resolve(edge)!),
             }
         }
+        self.apply_terms(decl, args.as_slice(), names.as_slice(), named.as_slice())
+    }
+
+    fn apply_terms(*self, decl: DeclId, args: Slice<TermId>, names: Slice<SymId>, named: Slice<TermId>) -> !ElabErr TermId {
+        let input = self.input.*;
+        let fc = self.fc.*;
+        return error ElabErr.InvalidCall while names.len() != named.len();
         var values = Vec<TypeRef>.new();
         var substitutions = Vec<TypeRef>.new();
         var tag = RawTermTag.NORMAL_FORM_TYPE;
@@ -144,9 +151,9 @@ impl:binders Binder {
                 continue while not relevant;
                 var chosen: ?TermId = null;
                 for j in 0usize..names.len() {
-                    continue while parameter.name != names.get(j);
+                    continue while parameter.name != names[j].*;
                     return error ElabErr.InvalidCall while chosen.is_some();
-                    chosen = named.get(j);
+                    chosen = named[j].*;
                     used += 1usize;
                 }
                 if chosen.is_none() {
@@ -159,14 +166,14 @@ impl:binders Binder {
                             words.push(u32.MAX);
                             words.push((args.len() - at).as(u32));
                             while at < args.len() {
-                                words.push(args.get(at).unwrap().raw_u32());
+                                words.push(args[at].*.raw_u32());
                                 at += 1usize;
                             }
                             fc.pool.intern(RawTermTag.VAL_NOMINAL, 0u32, words.as_slice())
                         },
                         not has(parameter.flags, 128u16) and at < args.len() => {
                             at += 1usize;
-                            args.get(at - 1usize).unwrap()
+                            args[at - 1usize].*
                         },
                         has(parameter.flags, 128u16) and parameter.children.len >= 2u32 => {
                             let default_node = scope.hir.child(edge, 1usize).unwrap();
@@ -197,7 +204,7 @@ impl:binders Binder {
                 tag = RawTermTag.NOMINAL;
             }
             for i in 0usize..args.len() {
-                values.push(TypeRef.pure_core(args.get(i).unwrap()));
+                values.push(TypeRef.pure_core(args[i].*));
             }
         }
         var words = Vec<u32>.new();

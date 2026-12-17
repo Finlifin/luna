@@ -1,10 +1,10 @@
 {-
     The driver resolves the package root before registration. Keep source
     declarations in that order so relocated IDs are independent of workers.
-    Builtin protocol spellings are interpreted only in the supplied root.
+    Builtin protocol spellings are interpreted only in the package identified by the supplied root.
 -}
 use input.UnitInput;
-use luna_base.{DeclId, ExtraSlice}
+use luna_base.{DeclId, ExtraSlice, PackageId}
 use luna_fcu.Fcu;
 use luna_hir.FileHir;
 use luna_resolution.Protocol;
@@ -16,6 +16,39 @@ where
     outcomes modify(fc, hir) and read(.heap, .external) and write(.heap, .external) and kill(fc.decls, .heap, .external) and system(),
 {
     fc.decls.register_hir(hir)
+}
+
+fn builtin_package(input: UnitInput) -> ?PackageId {
+    let root = input.builtin_root?;
+    return input.hir.pkg.* while input.hir.module.* == root;
+    let files = input.files?;
+    for i in 0usize..files.len() {
+        return files[i].pkg.* while files[i].module.* == root;
+    }
+    null
+}
+
+-- Resolve the compiler symbol on the defining take-view. Reexports and
+-- aliases therefore cannot choose a different binding by spelling alone.
+fn builtin_binding(fc: *Fcu<>, input: UnitInput, name: str) -> ?DeclId {
+    let pkg = builtin_package(input)?;
+    var found: ?DeclId = null;
+    for i in 0usize..fc.decls.len() {
+        let id = DeclId.new(fc.decls.first_local() + i.as(u32))?;
+        let source? = fc.decls.source(id) else { continue; }
+        continue while source.owner.lexical_parent.is_some() or not (source.owner.item_tag matches .const_def or .typealias_def);
+        let body? = source.owner.body else { continue; }
+        let file? = input.for_decl(id) else { continue; }
+        let hir = file.hir;
+        continue while hir.pkg.* != pkg;
+        let view? = hir.node(body)?.view else { continue; }
+        continue while view.kind != .builtin_sym;
+        let key = hir.node(hir.child(body, 0usize)?)?.name?;
+        continue while fc.strings.get(key) != name;
+        return null while found.is_some();
+        found = id;
+    }
+    found
 }
 
 fn protocol(name: str) -> ?Protocol {
@@ -54,11 +87,13 @@ fn protocol(name: str) -> ?Protocol {
 }
 
 fn register_protocols(input: UnitInput, unit: *UnitElab<>) where quote fc: *Fcu {
-    let root? = input.builtin_root else { return; }
+    let pkg? = builtin_package(input) else { return; }
     for i in 0usize..fc.decls.len() {
         let id = DeclId.new(fc.decls.first_local() + i.as(u32)).unwrap();
         let source? = fc.decls.source(id) else { continue; }
-        continue while source.owner.module != root or source.owner.item_tag != .trait_def;
+        continue while source.owner.item_tag != .trait_def or source.owner.lexical_parent.is_some();
+        let file? = input.for_decl(id) else { continue; }
+        continue while file.hir.pkg.* != pkg;
         let name? = fc.strings.get(source.owner.name) else { continue; }
         if protocol(name) is key? do {
             unit.overlay.register(key, id);
@@ -68,7 +103,9 @@ fn register_protocols(input: UnitInput, unit: *UnitElab<>) where quote fc: *Fcu 
             for j in 0usize..fc.decls.len() {
                 let other = DeclId.new(fc.decls.first_local() + j.as(u32)).unwrap();
                 let row? = fc.decls.source(other) else { continue; }
-                continue while row.owner.module != root or row.owner.item_tag != .trait_def;
+                continue while row.owner.item_tag != .trait_def or row.owner.lexical_parent.is_some();
+                let scope? = input.for_decl(other) else { continue; }
+                continue while scope.hir.pkg.* != pkg;
                 if fc.strings.get(row.owner.name) == ordinary {
                     unit.overlay.register(.comptime_trait(other), id);
                     break;
@@ -76,4 +113,15 @@ fn register_protocols(input: UnitInput, unit: *UnitElab<>) where quote fc: *Fcu 
             }
         }
     }
+}
+
+test language_item_identity_uses_the_rooted_binding_not_a_same_named_declaration {
+    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file =
+        expr_tests.frontend("pub const Constructor: pure comptime fn<T: Type> -> Type = .Sequence'builtin; pub struct Sequence {}", fc.ref.strings);
+    var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    std.panic.assert(builtin_binding(fc.ref, input, "Sequence").is_none());
+    input.builtin_root = file.module;
+    std.panic.assert_eq(builtin_binding(fc.ref, input, "Sequence"), input.decl(0usize));
+    std.panic.assert(builtin_binding(fc.ref, input, "Constructor").is_none());
 }
