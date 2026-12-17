@@ -1,0 +1,43 @@
+use std.prelude.*;
+
+struct Walk where quote seed: *u32 {
+    count: u32,
+}
+
+impl Walk<seed> where quote seed: *u32 {
+    fn first(*self, n: u32) -> u32 {
+        return seed.* while n == 0u32;
+        self.count.* += 1u32;
+        self.second(n - 1u32)
+    }
+
+    fn second(*self, n: u32) -> u32 {
+        return seed.* while n == 0u32;
+        self.count.* += 1u32;
+        self.third(n - 1u32)
+    }
+
+    fn third(*self, n: u32) -> u32 {
+        return seed.* while n == 0u32;
+        self.count.* += 1u32;
+        self.first(n - 1u32)
+    }
+}
+
+test a {
+    var seed = 33u32;
+    var w = Walk<seed.ref> { count: 0u32 }
+    std.panic.assert_eq(w.first(42u32), 33u32);
+}
+
+test b {
+    var seed = 37u32;
+    var w = Walk<seed.ref> { count: 0u32 }
+    std.panic.assert_eq(w.second(42u32), 37u32);
+}
+
+test c {
+    var seed = 38u32;
+    var w = Walk<seed.ref> { count: 0u32 }
+    std.panic.assert_eq(w.third(42u32), 38u32);
+}
