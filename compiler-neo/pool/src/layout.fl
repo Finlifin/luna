@@ -17,6 +17,8 @@ pub enum NominalKind {
     enumeration,
     product,
     array,
+    packed_byte,
+    packed_bit,
 }
 
 derive Clone, Copy, Eq, Debug for NominalKind;
@@ -58,10 +60,13 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
+    impl use @packed.packed_layout;
+
     pool: *SemanticPool<.A = A, .allocator = allocator>,
     pointer_bytes: u32,
     defs: SecondaryTable<DeclId, Definition, .A = A, .allocator = allocator>,
     members: Vec<TermId, .A = A, .allocator = allocator>,
+    widths: HashMap<TermId, u32, .A = A, .allocator = allocator>,
     cache: HashMap<TermId, TypeLayout, .A = A, .allocator = allocator>,
     active: Vec<TermId, .A = A, .allocator = allocator>,
     offsets: Vec<u64, .A = A, .allocator = allocator>,
@@ -74,6 +79,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             pointer_bytes: pointer_bytes,
             defs: SecondaryTable<DeclId, Definition, .A = A, .allocator = alloc>.new(),
             members: Vec<TermId, .A = A, .allocator = alloc>.new(),
+            widths: HashMap<TermId, u32, .A = A, .allocator = alloc>.new(),
             cache: HashMap<TermId, TypeLayout, .A = A, .allocator = alloc>.new(),
             active: Vec<TermId, .A = A, .allocator = alloc>.new(),
             offsets: Vec<u64, .A = A, .allocator = alloc>.new(),
@@ -81,7 +87,14 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
     }
 
     pub spec fn cache_view(*self) -> MemoryView =
-        union_view(self.members.buffer(), self.cache.buffer(), self.active.buffer(), self.offsets.buffer(), self.pool.*.bindings_view());
+        union_view(
+            self.members.buffer(),
+            self.cache.buffer(),
+            self.widths.buffer(),
+            self.active.buffer(),
+            self.offsets.buffer(),
+            self.pool.*.bindings_view(),
+        );
 
     pub fn cached_count(*self) -> usize = self.cache.len();
 
@@ -96,7 +109,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap, .external)
                 and write(.heap, .external)
-                and kill(self.members.buffer(), self.cache.buffer(), .heap, .external)
+                and kill(self.members.buffer(), self.cache.buffer(), self.widths.buffer(), .heap, .external)
                 and system(),
     {
         deliver_alloc<alloc>(self.try_register(decl, kind, fields, .niche = niche))
@@ -108,7 +121,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap, .external)
                 and write(.heap, .external)
-                and kill(self.members.buffer(), self.cache.buffer(), .heap, .external)
+                and kill(self.members.buffer(), self.cache.buffer(), self.widths.buffer(), .heap, .external)
                 and system(),
     {
         return error AllocErr.OutOfMemory while fields.len() > u32.MAX.as(usize) - self.members.len();
@@ -118,6 +131,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         let _ = self.defs.try_insert(Idx<DeclId>.new(decl.index()).unwrap(), def)!;
         self.members.try_extend_from_slice(fields)!;
         self.cache.clear();
+        self.widths.clear();
     }
 
     fn primitive(*self, p: u32) -> !LayoutErr TypeLayout {
@@ -153,18 +167,19 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         TermId.from_raw(raw).ok_or(LayoutErr.UnsupportedIncompleteType)
     }
 
-    fn aggregate(*self, fields: Slice<TermId>, variants: bool, niche: NicheKind) -> ![AllocErr, LayoutErr] TypeLayout {
+    fn aggregate(*self, fields: Slice<TermId>, variants: bool, niche: NicheKind, .unaligned: bool = false) -> ![AllocErr, LayoutErr] TypeLayout {
         var size = 0u64;
         var align = 1u32;
         var offsets = Vec<u64, .A = A, .allocator = alloc>.new();
         for i in 0usize..fields.len() {
             let field = self.compute(fields[i].*)!;
-            align = align.max(field.align);
+            let alignment = unaligned.select(1u32, field.align);
+            align = align.max(alignment);
             if variants {
                 size = size.max(field.size);
                 continue;
             }
-            let start = pad(size, field.align)!;
+            let start = pad(size, alignment)!;
             offsets.try_push(start)!;
             size = start.checked_add(field.size).ok_or(LayoutErr.LayoutOverflow)!;
         }
@@ -225,7 +240,8 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             let applied = if args.is_empty() { member } else { p.try_instantiate(TypeRef.pure_core(member), args.as_slice())!.core }
             fields.try_push(applied)!;
         }
-        self.aggregate(fields.as_slice(), def.kind == .enumeration, def.niche)
+        return self.bit_fields(id, fields.as_slice()) while def.kind == .packed_bit;
+        self.aggregate(fields.as_slice(), def.kind == .enumeration, def.niche, .unaligned = def.kind == .packed_byte)
     }
 
     fn composite(*self, id: TermId, tag: RawTermTag) -> ![AllocErr, LayoutErr] TypeLayout {

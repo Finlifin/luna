@@ -25,6 +25,8 @@ fn role(kind: NominalKind) -> u32 {
         .enumeration => 1u32,
         .product => 2u32,
         .array => 3u32,
+        .packed_byte => 4u32,
+        .packed_bit => 5u32,
     }
 }
 
@@ -96,9 +98,15 @@ fn declarations(table: *DeclColumns, input: TermPlan) -> !FlimgErr Tuple<TermPla
         out.word(plan.symbol(row.name.raw_u32())!);
         out.word(row.module);
 
-        -- Word 2 holds both flags. Word 9 is the independently frozen
-        -- constant product, including for declarations whose type is Type.
-        out.word(row.exported.select(1u32, 0u32) + row.transparent.select(2u32, 0u32));
+        -- Retain the low flags and the v4 stride. The high bits carry
+        -- the optional ABI symbol as one plus its image-local index.
+        var flags = row.exported.select(1u32, 0u32) + row.transparent.select(2u32, 0u32) + row.comptime_phase.select(4u32, 0u32);
+        if row.abi is sym? do {
+            let ix = plan.symbol(sym.raw_u32())!;
+            return error FlimgErr.ImageTooLarge while ix >= u32.MAX / 8u32;
+            flags += (ix + 1u32) * 8u32;
+        }
+        out.word(flags);
         let sig = table.signatures.get(i).unwrap();
         out
             .word(
@@ -197,19 +205,26 @@ impl:decl_access MappedFlimg {
     pub fn metadata(*self, pool: *SemanticPool<.A = A, .allocator = a>, index: u32) -> !FlimgErr DeclMeta where A :- Allocator, quote a: lift *A {
         let v = self.decl_view(index)!;
         let flags = col(v, 2usize);
-        return error FlimgErr.InvalidRecord while flags > 3u32;
+        var abi: ?SymId = null;
+        if flags >= 8u32 {
+            abi = pool.mapped_symbol(self.lane.*, flags / 8u32 - 1u32).ok_or(FlimgErr.InvalidHandle)!;
+        }
         let kind: NominalKind = col(v, 4usize) match {
             0u32 => .structure,
             1u32 => .enumeration,
             2u32 => .product,
             3u32 => .array,
+            4u32 => .packed_byte,
+            5u32 => .packed_bit,
             _ => return error FlimgErr.InvalidRecord,
         }
         DeclMeta {
             name: pool.mapped_symbol(self.lane.*, col(v, 0usize)).ok_or(FlimgErr.InvalidHandle)!,
             module: col(v, 1usize),
             exported: flags % 2u32 == 1u32,
-            transparent: flags >= 2u32,
+            transparent: flags % 4u32 >= 2u32,
+            abi: abi,
+            comptime_phase: flags % 8u32 >= 4u32,
             kind: kind,
             fields: span(v, 5usize, col(v, 17usize))!,
             associated: span(v, 7usize, col(v, 18usize) - col(v, 17usize))!,
@@ -289,4 +304,29 @@ impl:decl_access MappedFlimg {
         let data = self.view(.decl_table, start + (l.fields.start_usize() + i) * 8usize, 8usize)!;
         uint(data, 0usize, 8usize)
     }
+}
+
+test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
+    let path = std.fmt.format("/tmp/luna-modes-{}.flimg", std.process.id());
+    let key = do {
+        var upstream = fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+        let name = upstream.ref.strings.intern("entry").unwrap();
+        let abi = upstream.ref.strings.intern("system").unwrap();
+        let caller = upstream.ref.decls.add(.name = name, .exported = true);
+        std.panic.assert(upstream.ref.decls.set_call_attributes(caller, abi, true));
+        let compact = upstream.ref.decls.add();
+        let fields = [TermId.TY_BOOL];
+        std.panic.assert(upstream.ref.decls.set_fields(compact, fields.as_slice(), .kind = .packed_bit));
+        upstream.export_flimg(luna_base.PackageId.new(0u16).unwrap(), path.as_str()).unwrap()
+    }
+    var fc = fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let _ = fc.ref.strings.intern("different symbol sequence").unwrap();
+    fc.mount_upstream_flimg(path.as_str(), key).unwrap();
+    let row = fc.metadata(DeclId.new(0u32).unwrap()).unwrap();
+    std.panic.assert(row.exported and not row.transparent and row.comptime_phase);
+    std.panic.assert_eq(fc.ref.strings.get(row.abi.unwrap()), "system");
+    let layout = fc.metadata(DeclId.new(1u32).unwrap()).unwrap();
+    std.panic.assert_eq(layout.kind, NominalKind.packed_bit);
+    std.panic.assert(layout.abi.is_none() and not layout.comptime_phase);
+    std.fs.remove_file(path.as_str()).unwrap();
 }

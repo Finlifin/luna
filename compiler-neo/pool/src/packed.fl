@@ -1,0 +1,79 @@
+{-
+    Packed fields have bit offsets. A nested packed record contributes its
+    logical width and only the outer storage rounds to the BitVec layout.
+    The ordinary layout stack detects cycles during either computation.
+-}
+use layout.PoolLayoutWorld;
+use luna_base.{DeclId, ExtraSlice}
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.prelude.*;
+use term_ids.{RawTermTag, TermId}
+use worlds.{LayoutErr, TypeLayout}
+
+impl:packed_layout PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn try_bit_width(*self, core: TermId) -> ![AllocErr, LayoutErr] u32 {
+        let pool = self.pool.*;
+        return error LayoutErr.UnsupportedIncompleteType while not pool.contains(core);
+        let tag = pool.tag_of(core);
+        return pool.data_of(core) while tag == RawTermTag.PRIMITIVE_BITVEC;
+        if tag == RawTermTag.PRIMITIVE {
+            if pool.integer_shape(core) is n? do {
+                return n.width.as(u32);
+            }
+            return when {
+                core == TermId.TY_BOOL => 1u32,
+                core == TermId.TY_VOID => 0u32,
+                core == TermId.TY_ISIZE or core == TermId.TY_USIZE => self.pointer_bytes.* * 8u32,
+                core == TermId.TY_BF16 or core == TermId.TY_F16 => 16u32,
+                core == TermId.TY_CHAR or core == TermId.TY_F32 => 32u32,
+                core == TermId.TY_F64 => 64u32,
+                else => error LayoutErr.UnsizedType,
+            }
+        }
+        return error LayoutErr.UnsizedType while tag != RawTermTag.NOMINAL and tag != RawTermTag.NOMINAL_NULLARY;
+        let _ = self.compute(core)!;
+        self.widths.get(core).ok_or(LayoutErr.UnsizedType)
+    }
+
+    fn bit_fields(*self, id: TermId, fields: Slice<TermId>) -> ![AllocErr, LayoutErr] TypeLayout {
+        var offsets = Vec<u64, .A = A, .allocator = alloc>.new();
+        var width = 0u32;
+        for i in 0usize..fields.len() {
+            offsets.try_push(width.as(u64))!;
+            let w = self.try_bit_width(fields[i].*)!;
+            width = width.checked_add(w).ok_or(LayoutErr.LayoutOverflow)!;
+        }
+        return error LayoutErr.LayoutOverflow while offsets.len() > u32.MAX.as(usize) - self.offsets.len();
+        var result = self.bitvec(width)!;
+        result.fields = ExtraSlice { start: self.offsets.len().as(u32), len: fields.len().as(u32) }
+        self.offsets.try_extend_from_slice(offsets.as_slice())!;
+        let _ = self.widths.try_insert(id, width)!;
+        result
+    }
+}
+
+test nested_bit_records_have_logical_offsets_and_byte_records_have_no_padding {
+    var pool = pool.SemanticPool<>.new();
+    let inner = DeclId.new(0u32).unwrap();
+    let outer = DeclId.new(1u32).unwrap();
+    let first = pool.alloc_term(RawTermTag.NOMINAL_NULLARY, inner.raw_u32());
+    let second = pool.alloc_term(RawTermTag.NOMINAL_NULLARY, outer.raw_u32());
+    var world = PoolLayoutWorld<>.new(pool.ref);
+    let bits = [TermId.TY_BOOL, pool.integer_type(5u16, false).unwrap()];
+    world.register(inner, .packed_bit, bits.as_slice());
+    let fields = [first, TermId.TY_BOOL, TermId.TY_BOOL];
+    world.register(outer, .packed_bit, fields.as_slice());
+    let layout = world.layout_of(second).unwrap();
+    std.panic.assert_eq(layout.size, 1u64);
+    std.panic.assert_eq(world.field_offset(layout, 1usize), 6u64);
+    std.panic.assert_eq(world.field_offset(layout, 2usize), 7u64);
+    let invalid = [TermId.TY_PTR_U8];
+    world.register(inner, .packed_bit, invalid.as_slice());
+    std.panic.assert(world.layout_of(first) matches error LayoutErr.UnsizedType);
+    let bytes = [TermId.TY_U8, TermId.TY_U64];
+    world.register(inner, .packed_byte, bytes.as_slice());
+    let packed = world.layout_of(first).unwrap();
+    std.panic.assert_eq(packed.size, 9u64);
+    std.panic.assert_eq(packed.align, 1u32);
+    std.panic.assert_eq(world.field_offset(packed, 1usize), 1u64);
+}

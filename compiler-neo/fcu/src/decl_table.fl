@@ -20,6 +20,8 @@ pub struct DeclMeta {
     pub exported: bool,
     pub transparent: bool,
     pub kind: NominalKind = .structure,
+    pub abi: ?SymId = null,
+    pub comptime_phase: bool = false,
     pub fields: ExtraSlice = ExtraSlice.EMPTY,
     pub associated: ExtraSlice = ExtraSlice.EMPTY,
 }
@@ -131,6 +133,15 @@ impl DenseDeclTable {
     pub fn set_signature(*self, id: DeclId, core: luna_pool.TypeId) -> bool {
         let guard = self.storage.write();
         guard.as_ptr().set_signature(id, core)
+    }
+
+    pub fn set_call_attributes(*self, id: DeclId, abi: ?SymId, comptime_phase: bool) -> bool {
+        let guard = self.storage.write();
+        let cols = guard.as_ptr();
+        let i? = cols.local_index(id) else { return false; }
+        cols.meta[i].abi.* = abi;
+        cols.meta[i].comptime_phase.* = comptime_phase;
+        true
     }
 
     pub fn set_fields(*self, id: DeclId, fields: Slice<TermId>, .kind: NominalKind = .structure) -> bool
