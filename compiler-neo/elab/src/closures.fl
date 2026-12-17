@@ -3,9 +3,29 @@ use luna_base.SymId;
 use luna_body_ir.{BodyOperand, ExprId, LocalIdx, RawOp}
 use luna_fcu.Fcu;
 use luna_hir.HirNode;
-use luna_pool.{RawTermTag, TermId, TypeRef}
+use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef}
 use std.prelude.*;
 use unit_elab.ElabErr;
+
+-- A contextual closure stores [context, signature]. Its local capture
+-- order is semantic. Substituting all references together renames runtime
+-- holes consistently even when several fields share one runtime origin.
+fn contextual(pool: *SemanticPool<>, sig: TypeRef, captures: Slice<TypeRef>) -> TypeRef {
+    return sig while captures.is_empty();
+    var fields = Vec<u32>.new();
+    var inputs = Vec<TypeRef>.new();
+    fields.push(captures.len().as(u32));
+    for i in 0usize..captures.len() {
+        fields.push(pool.try_bound(0u32, i.as(u32), 0u32).unwrap().raw_u32());
+        inputs.push(captures[i].*);
+    }
+    let context = pool.intern(RawTermTag.CLOSURE_CONTEXT_VALUE, 0u32, fields.as_slice());
+    let signature = pool.try_bound(0u32, inputs.len().as(u32), 0u32).unwrap();
+    inputs.push(sig);
+    let words = [context.raw_u32(), signature.raw_u32()];
+    let core = pool.intern(RawTermTag.CONTEXTUAL_CLOSURE, 0u32, words.as_slice());
+    pool.subst_term(core, inputs.as_slice())
+}
 
 struct Frame {
     base: usize,
@@ -37,7 +57,8 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
     fn callable(*self, t: TermId) -> ?TermId {
         let kind = fc.pool.tag_of(t);
         if kind == RawTermTag.CONTEXTUAL_CLOSURE or kind == RawTermTag.CLOSURE_QUALIFIED {
-            return sigs.function_core(fc, TermId.from_raw(fc.pool.extra_word(t, 0usize)?)?);
+            let slot = (kind == RawTermTag.CONTEXTUAL_CLOSURE).select(1usize, 0usize);
+            return sigs.function_core(fc, TermId.from_raw(fc.pool.extra_word(t, slot)?)?);
         }
         sigs.function_core(fc, t)
     }
@@ -53,7 +74,11 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         self.label.* = null;
         let base = self.unit.*.body.body.locals_slice().len();
         self.frames.push(Frame { base: base, captures: Vec<LocalIdx>.new() });
-        let signature: ?TermId = if want is required? do { self.callable(required.core) } else { null }
+        var signature: ?TermId = null;
+        if want is required? do {
+            return error ElabErr.TypeMismatch while self.callable(required.core).is_none();
+            signature = self.callable_signature(required.core)!;
+        }
         var result: ?TypeRef = null;
         var count = 0usize;
         if signature is sig? do {
@@ -62,7 +87,9 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         }
         var locals = Vec<LocalIdx>.new();
         var words = Vec<u32>.new();
-        words.push(0u32);
+        var components = Vec<TypeRef>.new();
+        components.push(ty(TermId.TY_VOID));
+        words.push(fc.pool.try_bound(1u32, 0u32, 0u32).unwrap().raw_u32());
         words.push(0u32);
         return error ElabErr.InvalidExpression while n.children.is_empty();
         let last = n.children.len_usize() - 1usize;
@@ -88,7 +115,8 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             let t? = kind else { return error ElabErr.UnresolvedMandatoryObligation; }
             let local = self.declare(param.name.unwrap_or(SymId.EMPTY), t, false, false)!;
             locals.push(local);
-            words.push(t.core.raw_u32());
+            words.push(fc.pool.try_bound(1u32, components.len().as(u32), 0u32).unwrap().raw_u32());
+            components.push(t);
         }
         return error ElabErr.InvalidCall while signature.is_some() and count != locals.len();
         self.returns.* = result;
@@ -105,31 +133,67 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         for i in 0usize..locals.len() {
             packet.push(.local(locals.get(i).unwrap()));
         }
-        var context = Vec<u32>.new();
-        context.push(frame.captures.len().as(u32));
+        var context = Vec<TypeRef>.new();
         for j in 0usize..frame.captures.len() {
             let local = frame.captures.get(j).unwrap();
             let t = self.unit.*.body.body.locals_slice()[local.index()].ty.*;
             packet.push(.local(local));
             packet.push(.ty(t));
             packet.push(.absent);
-            context.push(t.core.raw_u32());
+            context.push(t);
         }
-        words.set(0usize, result.unwrap_or(self.value_type(body)).core.raw_u32());
+        components.set(0usize, result.unwrap_or(self.value_type(body)));
         words.set(1usize, locals.len().as(u32));
         for i in 0usize..(locals.len() + 15usize) / 16usize {
             let fields = (locals.len() - i * 16usize).min(16usize);
             words.push(0xaaaa_aaaau32.wrapping_shr((16usize - fields).as(u32) * 2u32));
         }
-        var fn_type = fc.pool.intern(RawTermTag.FUNCTION, 0u32, words.as_slice());
-        if not frame.captures.is_empty() {
-            let captures = fc.pool.intern(RawTermTag.CLOSURE_CONTEXT_VALUE, 0u32, context.as_slice());
-            let both = [fn_type.raw_u32(), captures.raw_u32()];
-            fn_type = fc.pool.intern(RawTermTag.CONTEXTUAL_CLOSURE, 0u32, both.as_slice());
+        let fn_type = fc.pool.intern(RawTermTag.FUNCTION, 0u32, words.as_slice());
+        let inferred = fc.pool.subst_term(fn_type, components.as_slice());
+        var out = contextual(fc.pool, inferred, context.as_slice());
+        if want is target? do {
+            let head = fc.pool.tag_of(target.core);
+            if head != RawTermTag.CONTEXTUAL_CLOSURE and head != RawTermTag.CLOSURE_QUALIFIED {
+                return error ElabErr.TypeMismatch while not context.is_empty();
+                out = target;
+            }
         }
-        let out = want.unwrap_or(ty(fn_type));
         self.unit.*.body.packet_expr(RawOp.CLOSURE, .expr(body), packet.as_slice(), out, .span = n.span)! {
             _ => return error ElabErr.InvalidExpression,
         }
     }
+}
+
+test plain_function_requires_an_empty_capture_context {
+    var code = 0u16;
+    let ok = expr_tests.program("fn apply(cb: fn(u32) -> u32) -> u32 { cb(4u32) } fn run() -> u32 { apply(|x| x + 1) }", code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(ok.ref, RawOp.CLOSURE));
+    let invalid = expr_tests.program("fn apply(cb: fn(u32) -> u32) -> u32 { cb(4u32) } fn run(y: u32) -> u32 { apply(|x| x + y) }", code.ref);
+    std.panic.assert(invalid matches error ElabErr.TypeMismatch);
+    std.panic.assert_eq(code, 5101u16);
+}
+
+test contextual_signature_follows_captures_with_shared_origins {
+    var pool = SemanticPool<>.new();
+    let words = [TermId.TY_U8.raw_u32(), 0u32];
+    let sig = ty(pool.intern(RawTermTag.FUNCTION, 0u32, words.as_slice()));
+    let empty = contextual(pool.ref, sig, Slice<TypeRef>.empty());
+    std.panic.assert_eq(empty, sig);
+    let origin_a = [luna_pool.RuntimeAtom.local_slot(2u32)];
+    let origin_b = [luna_pool.RuntimeAtom.local_slot(3u32)];
+    let hole = pool.runtime_hole(0u16);
+    let decl = luna_base.DeclId.new(1u32).unwrap();
+    let fields = [hole];
+    let nominal = pool.application(RawTermTag.NOMINAL, decl, fields.as_slice());
+    let a = TypeRef.with_env(nominal, pool.intern_env(origin_a.as_slice()));
+    let b = TypeRef.with_env(nominal, pool.intern_env(origin_b.as_slice()));
+    let items = [a, b, a];
+    let result = contextual(pool.ref, sig, items.as_slice());
+    std.panic.assert_eq(pool.tag_of(result.core), RawTermTag.CONTEXTUAL_CLOSURE);
+    std.panic.assert_eq(pool.extra_word(result.core, 1usize), sig.core.raw_u32());
+    let ctx = TermId.from_raw(pool.extra_word(result.core, 0usize).unwrap()).unwrap();
+    std.panic.assert_eq(pool.tag_of(ctx), RawTermTag.CLOSURE_CONTEXT_VALUE);
+    std.panic.assert_eq(pool.extra_word(ctx, 1usize), pool.extra_word(ctx, 3usize));
+    std.panic.assert(pool.extra_word(ctx, 1usize) != pool.extra_word(ctx, 2usize));
+    std.panic.assert_eq(pool.env_len(result.env), 2usize);
 }
