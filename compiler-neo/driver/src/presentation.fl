@@ -119,7 +119,9 @@ fn render(fc: *Fcu<>, value: TermId, out: *String<>, depth: usize) -> !DriverErr
                 out.push_str(" ");
                 render(fc, TermId.from_raw(data).unwrap(), out, depth + 1usize)!;
             } else {
-                out.push_str(std.fmt.format(" {}", data).as_str());
+                if fc.pool.extra_slice(value).len == 0u32 {
+                    out.push_str(std.fmt.format(" {}", data).as_str());
+                }
             }
             let extra = fc.pool.extra_slice(value);
             for i in 0usize..extra.len_usize() {

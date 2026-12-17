@@ -1,0 +1,61 @@
+struct Pt {
+    x: u32,
+    y: u32,
+}
+
+trait Score {
+    fn score(self) -> u32;
+}
+
+impl Score for Pt {
+    fn score(self) -> u32 {
+        self.x + self.y
+    }
+}
+
+impl Pt {
+    fn dot(self, n: u32) -> u32 {
+        self.x * n
+    }
+}
+
+fn run() -> u32 {
+    let p = Pt { x: 2, y: 4 }
+    p.dot(p.score())
+}
+
+fn apply(cb: fn(T) -> T, x: T) -> T where T {
+    cb(x)
+}
+
+fn use_lambda() -> i32 {
+    let n = apply(|x| x + 1, 2i32);
+    n
+}
+
+effect ask(x: u32) -> u32;
+
+fn ask_for(x: u32) -> #ask u32 {
+    ask(x)#
+}
+
+fn answer() -> u32 {
+    ask_for(2u32)# {
+        ask(x) => x + 1,
+    }
+}
+
+pub pure comptime fn check_match() -> u32 {
+    true match {
+        true => 42u32,
+        false => 2u32,
+    }
+}
+
+pub struct Cell where T, quote .q: lift *T = default {
+    pub value: T,
+}
+
+pub fn relay(x: Cell<u32, .q = q>) -> Cell<u32, .q = q> where quote .q: lift *u32 = default {
+    x
+}

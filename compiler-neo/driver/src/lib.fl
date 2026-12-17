@@ -25,4 +25,5 @@ use tests;
 
 use project;
 
+use acceptance;
 use semantic;

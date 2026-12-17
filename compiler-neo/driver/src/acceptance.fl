@@ -1,0 +1,60 @@
+use engine.DriverEngine;
+use requests.{DriverCommand, SemanticRequest, SessionOptions}
+use std.path.join_paths;
+use std.prelude.*;
+
+fn exercise(threads: u16, dir: str) -> String<> {
+    var opts = SessionOptions.default_options();
+    opts.jobs = threads;
+    var engine = DriverEngine<>.new(opts);
+    var req = SemanticRequest { path: "compiler-neo/driver/fixtures/semantic/dispatch.fl", cache_dir: dir }
+    for _ in 0usize..2usize {
+        let checked = engine.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(checked.exit_code, 0i32);
+        std.panic.assert(checked.diagnostics.is_empty());
+    }
+    req.entry = "check_match";
+    let answer = engine.execute_semantic(.comptime_cmd, req).unwrap();
+    std.panic.assert_eq(answer.exit_code, 0i32);
+    std.panic.assert_eq(answer.payload.as_str(), "42\n");
+    var text = String<>.new();
+    let names = ["relay", "run", "use_lambda", "answer", "check_match"];
+    for i in 0usize..names.as_slice().len() {
+        req.entry = names[i].*;
+        let dump = engine.execute_semantic(.inspect_cmd(.item_insp), req).unwrap();
+        std.panic.assert_eq(dump.exit_code, 0i32);
+        std.panic.assert(dump.payload.as_str().starts_with("(item "));
+        text.push_str(dump.payload.as_str());
+    }
+    text
+}
+
+fn compare_cache(a: str, b: str) {
+    let entries = std.fs.read_dir(a).unwrap();
+    std.panic.assert_eq(entries.len(), 2usize);
+    for i in 0usize..entries.len() {
+        let name = entries.get_ref(i).unwrap().file_name();
+        let x = join_paths(a, name);
+        let y = join_paths(b, name);
+        let one = std.fs.read_str(x.as_str()).unwrap();
+        let four = std.fs.read_str(y.as_str()).unwrap();
+        std.panic.assert_eq(one.len(), four.len());
+        for j in 0usize..one.len() {
+            std.panic.assert_eq(one[j].*, four[j].*);
+        }
+        std.fs.remove_file(x.as_str()).unwrap();
+        std.fs.remove_file(y.as_str()).unwrap();
+    }
+    std.fs.remove_dir(a).unwrap();
+    std.fs.remove_dir(b).unwrap();
+}
+
+test semantic_schedule_is_reproducible_across_dispatch_and_cache {
+    let stamp = std.time.SystemTime.now().duration_since(std.time.UNIX_EPOCH).unwrap().subsec_nanos();
+    let a = std.fmt.format("/tmp/luna-neo-one-{}-{}", std.process.id(), stamp);
+    let b = std.fmt.format("/tmp/luna-neo-many-{}-{}", std.process.id(), stamp);
+    let sequential = exercise(1u16, a.as_str());
+    let parallel = exercise(4u16, b.as_str());
+    std.panic.assert_eq(sequential.as_str(), parallel.as_str());
+    compare_cache(a.as_str(), b.as_str());
+}

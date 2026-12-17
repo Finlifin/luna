@@ -5,15 +5,18 @@
     fields for image-level diagnostics and unrecognized instructions.
 -}
 use body.{BodyIr, RuntimeDelivery, WitnessKind}
-use body_ids.{ExprId, RawOp}
+use body_ids.{ExprId, RawOp, RawPatOp}
+use builder.BodyErr;
 use builtin.fmt.{ByteWriter, Display}
 use luna_base.ExtraSlice;
 use luna_pool.SemanticPool;
 use match_plan.{DecisionIdx, DecisionKind}
 use pretty_print.{Doc, Docs, LayoutErr}
+use std.collections.HashMap;
 use std.fmt.format_into;
 use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
+use wire_tags.Word;
 
 pub struct BodyIrDisplay
 where
@@ -36,6 +39,8 @@ struct Print where A :- Allocator, quote alloc: lift *A {
     items: Vec<Doc, .A = A, .allocator = alloc>,
     line: String<.A = A, .allocator = alloc>,
     body: *BodyIr<.A = A, .allocator = alloc>,
+    terms: HashMap<u32, u32, .A = A, .allocator = alloc>,
+    envs: HashMap<u32, u32, .A = A, .allocator = alloc>,
 }
 
 fn expr_id(id: ?ExprId) -> u32 =
@@ -50,6 +55,33 @@ fn decision_id(id: ?DecisionIdx) -> u32 =
     }
 
 impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
+    -- Renumber by first occurrence. Keep reserved terms and the empty
+    -- environment fixed, and share the image codec's operand classes.
+    fn number(*self, word: u32, kind: Word) -> !DecideAllocErr(alloc) u32 {
+        return word while word == u32.MAX;
+        kind match {
+            .term or .ty => {
+                return word while word < 64u32;
+                if self.terms.get(word) is known? do {
+                    return known;
+                }
+                let id = self.terms.len().as(u32) + 64u32;
+                let _ = self.terms.insert(word, id)!;
+                id
+            },
+            .env => {
+                return word while word == 0u32;
+                if self.envs.get(word) is known? do {
+                    return known;
+                }
+                let id = self.envs.len().as(u32) + 1u32;
+                let _ = self.envs.insert(word, id)!;
+                id
+            },
+            _ => word,
+        }
+    }
+
     fn begin(*self, name: str) -> !DecideAllocErr(alloc) void {
         self.items.clear();
         self.items.push(self.docs.text(name)!)!;
@@ -114,7 +146,9 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
         self.begin("locals")!;
         for i in 0usize..body.locals.len() {
             let l = body.locals.get(i).unwrap();
-            format_into(self.line, "(local {} (name {}) (type {} {})", i, l.name.raw_u32(), l.ty.core.raw_u32(), l.ty.env.raw_u32())!;
+            let core = self.number(l.ty.core.raw_u32(), .term)!;
+            let env = self.number(l.ty.env.raw_u32(), .env)!;
+            format_into(self.line, "(local {} (name {}) (type {} {})", i, l.name.raw_u32(), core, env)!;
             if l.is_mutable {
                 self.line.push_str(" mutable")!;
             }
@@ -133,7 +167,8 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
         self.begin("env-params")!;
         for i in 0usize..body.env_params.len() {
             let p = body.env_params.get(i).unwrap();
-            format_into(self.line, "(param {} (local {}) (hole {}) (type {})", i, p.local.raw_u32(), p.hole_index, p.ty.raw_u32())!;
+            let core = self.number(p.ty.raw_u32(), .term)!;
+            format_into(self.line, "(param {} (local {}) (hole {}) (type {})", i, p.local.raw_u32(), p.hole_index, core)!;
             if p.by_pointer {
                 self.line.push_str(" by-pointer")!;
             }
@@ -158,7 +193,9 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 .caller_assumption(j) or .local_impl(j) => j,
                 .builtin_canonical(j) => j.as(u32),
             }
-            format_into(self.line, " ({} {}) (subject {} {})", kind'tag_name, id, w.subject.core.raw_u32(), w.subject.env.raw_u32())!;
+            let core = self.number(w.subject.core.raw_u32(), .term)!;
+            let env = self.number(w.subject.env.raw_u32(), .env)!;
+            format_into(self.line, " ({} {}) (subject {} {})", kind'tag_name, id, core, env)!;
             self.interval("impl-subst", w.impl_subst)!;
             self.interval("env-deliveries", w.env_deliveries)!;
             self.flush()!;
@@ -233,10 +270,13 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
             let ty = body.ty_of(id).unwrap();
             let op = body.op_of(id).unwrap();
             let data = body.raw_data_of(id).unwrap();
-            let lo = data'bitvec[0..32].as(u32);
-            let hi = data'bitvec[32..64].as(u32);
+            let lo = self.number(data'bitvec[0..32].as(u32), wire.direct(op.raw))!;
+            let upper: Word = if op.raw >= 15u8 and op.raw <= 17u8 { .env } else { .raw }
+            let hi = self.number(data'bitvec[32..64].as(u32), upper)!;
             let span = body.spans.get(i).unwrap();
-            format_into(self.line, "({} {} (type {} {}", op.name(), i, ty.core.raw_u32(), ty.env.raw_u32())!;
+            let core = self.number(ty.core.raw_u32(), .term)!;
+            let env = self.number(ty.env.raw_u32(), .env)!;
+            format_into(self.line, "({} {} (type {} {}", op.name(), i, core, env)!;
             if pool.contains(ty.core) {
                 format_into(self.line, " (tag {})", pool.tag_of(ty.core).raw)!;
             }
@@ -255,14 +295,19 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
             let data = body.patterns.hot.col_get(.data, i).unwrap();
             let span = body.patterns.spans.get(i).unwrap();
             format_into(self.line, "({} {} (span {} {})", op.name(), i, span.rel_start, span.rel_len)!;
-            format_into(self.line, " (data {} {})", data'bitvec[0..32].as(u32), data'bitvec[32..64].as(u32))!;
+            let lo = self.number(data'bitvec[0..32].as(u32), wire.pat_direct(op))!;
+            let kind: Word = if op == RawPatOp.ERROR_RESULT { .term } else { .raw }
+            let hi = self.number(data'bitvec[32..64].as(u32), kind)!;
+            format_into(self.line, " (data {} {})", lo, hi)!;
             self.flush()!;
         }
         self.finish()!;
         self.begin("match-plans")!;
         for i in 0usize..body.match_plans.len() {
             let p = body.match_plans.get(i).unwrap();
-            format_into(self.line, "(plan {} (type {} {})", i, p.scrutinee_ty.core.raw_u32(), p.scrutinee_ty.env.raw_u32())!;
+            let core = self.number(p.scrutinee_ty.core.raw_u32(), .term)!;
+            let env = self.number(p.scrutinee_ty.env.raw_u32(), .env)!;
+            format_into(self.line, "(plan {} (type {} {})", i, core, env)!;
             format_into(self.line, " (root {}) (exhaustive {})", p.root_decision, p.is_exhaustive)!;
             self.interval("nodes", p.nodes)!;
             self.interval("arms", p.arms)!;
@@ -285,7 +330,13 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
         self.begin("decisions")!;
         for i in 0usize..body.decisions.len() {
             let node = body.decisions.get(i).unwrap();
-            format_into(self.line, "({} {} (value {})", node.kind'tag_name, i, node.value)!;
+            var value = node.value;
+            if node.kind == DecisionKind.test_literal and node.pattern.is_some() {
+                let kind = wire.pat_direct(body.pat_op(node.pattern.unwrap()).unwrap());
+                let lo = self.number(value'bitvec[0..32].as(u32), kind)!;
+                value = builder.pack2(lo, value'bitvec[32..64].as(u32));
+            }
+            format_into(self.line, "({} {} (value {})", node.kind'tag_name, i, value)!;
             self.interval("path", node.path)!;
             if node.pattern is p? do {
                 format_into(self.line, " (pattern {})", p.raw_u32())!;
@@ -313,10 +364,11 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
         self.finish()
     }
 
-    fn words(*self, name: str, data: Slice<u32>) -> !DecideAllocErr(alloc) void {
+    fn words(*self, name: str, data: Slice<u32>, tags: Slice<Word>, offset: usize) -> !DecideAllocErr(alloc) void {
         self.begin(name)!;
         for i in 0usize..data.len() {
-            format_into(self.line, "{}", data[i].*)!;
+            let word = self.number(data[i].*, tags[offset + i].*)!;
+            format_into(self.line, "{}", word)!;
             self.items.push(self.docs.text(self.line.as_str())!)!;
             self.line.clear();
         }
@@ -328,7 +380,7 @@ pub fn render_body_ir(
     body: *BodyIr<.A = A, .allocator = alloc>,
     pool: *SemanticPool<.A = P, .allocator = pa>,
     .width: usize = 100usize,
-) -> !DecideAllocErr(alloc) !LayoutErr BodyIrDisplay<.A = A, .allocator = alloc>
+) -> !DecideAllocErr(alloc) !BodyErr !LayoutErr BodyIrDisplay<.A = A, .allocator = alloc>
 where
     A :- Allocator,
     quote alloc: lift *A,
@@ -341,13 +393,16 @@ where
         items: Vec<Doc, .A = A, .allocator = alloc>.new(),
         line: String<.A = A, .allocator = alloc>.new(),
         body: body,
+        terms: HashMap<u32, u32, .A = A, .allocator = alloc>.new(),
+        envs: HashMap<u32, u32, .A = A, .allocator = alloc>.new(),
     }
     printer.header()!;
     printer.locals_and_witnesses()!;
     printer.expressions(pool)!;
     printer.patterns()!;
-    printer.words("extra", body.extra_slice())!;
-    printer.words("pat-extra", body.pat_extra_slice())!;
+    let tags = luna_base.deliver_domain_alloc<alloc>(BodyErr, body.extra_tags())!;
+    printer.words("extra", body.extra_slice(), tags.as_slice(), 0usize)!;
+    printer.words("pat-extra", body.pat_extra_slice(), tags.as_slice(), body.extra_slice().len())!;
     let all = printer.docs.sexpr(printer.sections.as_slice())!;
     let result = printer.docs.render(all, width)!;
     BodyIrDisplay<.A = A, .allocator = alloc> { text: result }
@@ -357,7 +412,7 @@ pub fn dump_body_ir(
     body: *BodyIr<.A = A, .allocator = alloc>,
     pool: *SemanticPool<.A = P, .allocator = pa>,
     out: *W,
-) -> !DecideAllocErr(alloc) !LayoutErr !W.as(ByteWriter).Err void
+) -> !DecideAllocErr(alloc) !BodyErr !LayoutErr !W.as(ByteWriter).Err void
 where
     A :- Allocator,
     quote alloc: lift *A,
