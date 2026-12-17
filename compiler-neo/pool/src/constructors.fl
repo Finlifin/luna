@@ -3,8 +3,8 @@
     Trusted internal codecs use try_intern. Untrusted word streams must
     pass the checked entry point before any child reference is followed.
 -}
-use encoding.{PoolErr, Roles, Word, data_is_decl, data_is_term, valid_shape}
-use luna_base.{DeclId, deliver_domain_alloc}
+use encoding.{PoolErr, Roles, Word, data_is_decl, data_is_symbol, data_is_term, valid_shape}
+use luna_base.{DeclId, SymId, deliver_domain_alloc}
 use pool.{PoolLocal, SemanticPool}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
@@ -61,12 +61,14 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         );
         return error PoolErr.InvalidReference while data_is_term(tag) and not self.validate_ref(data);
         return error PoolErr.InvalidReference while data_is_decl(tag) and DeclId.new(data).is_none();
+        return error PoolErr.InvalidReference while data_is_symbol(tag) and SymId.new(data).is_none();
         var cursor = Roles { tag: tag }
         var ops = 0u32;
         for i in 0usize..words.len() {
             let raw = words[i].*;
             let kind = cursor.step(i, raw);
             return error PoolErr.InvalidReference while kind == .term and not self.validate_ref(raw);
+            return error PoolErr.InvalidReference while kind == .symbol and SymId.new(raw).is_none();
             if kind == .decl {
                 ops += 1u32;
                 return error PoolErr.InvalidReference while DeclId.new(raw).is_none();

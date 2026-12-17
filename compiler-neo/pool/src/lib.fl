@@ -8,7 +8,7 @@ pub use term_ids.{RawTermTag, RuntimeEnvId, Sort, TermId, TypeRef}
 pub use worlds.{LayoutErr, LayoutWorld, NicheKind, TypeIdErr, TypeIdWorld, TypeLayout}
 
 pub use abi.PoolTypeIdWorld;
-pub use encoding.{PoolErr, data_is_decl, data_is_term}
+pub use encoding.{PoolErr, data_is_decl, data_is_symbol, data_is_term}
 pub use layout.{NominalKind, PoolLayoutWorld}
 pub use probe.{TermProbe, term_capacity}
 pub use readonly.ReadonlyLane;

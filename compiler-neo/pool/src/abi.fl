@@ -4,7 +4,7 @@
     A caller loading several packages can bind session IDs to canonical
     path, symbol and global-origin digests before querying the world.
 -}
-use encoding.{Word, data_is_decl, data_is_term}
+use encoding.{Word, data_is_decl, data_is_symbol, data_is_term}
 use luna_base.{Blake3Hasher, DeclId, Digest128, GlobalRuntimeId, SymId, deliver_domain_alloc}
 use pool.SemanticPool;
 use std.collections.HashMap;
@@ -115,7 +115,7 @@ impl PoolTypeIdWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
                 data_is_term(tag) => feed(h.ref, self.child(d)!),
                 data_is_decl(tag) => feed(h.ref, self.identity(0u32, d)),
                 tag == RawTermTag.RUNTIME_GLOBAL => feed(h.ref, self.identity(1u32, d)),
-                tag == RawTermTag.VAL_SYMBOL or tag == RawTermTag.VAL_STR => feed(h.ref, self.identity(2u32, d)),
+                data_is_symbol(tag) => feed(h.ref, self.identity(2u32, d)),
                 else => h.write_u32(d),
             }
         }

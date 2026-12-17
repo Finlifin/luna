@@ -3,7 +3,7 @@
     pointer into a growable vector. Open-key slices use a separate,
     content-interned u32 domain so equality of slice IDs is meaningful.
 -}
-use luna_base.ExtraSlice;
+use luna_base.{ExtraSlice, StableHasher}
 use pool.SemanticPool;
 use runtime_env.{RuntimeAtom, RuntimeAtomKind}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, deliver_alloc}
@@ -13,19 +13,19 @@ use term_ids.{RuntimeEnvId, TermId}
 impl:environments SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
     pub fn has_env(*self, id: RuntimeEnvId) -> bool {
         let guard = self.env_lock.read();
-        id.raw_u32().as(usize) < self.envs_ranges.len()
+        self.environments.range(id.raw_u32()).is_some()
     }
 
     pub fn env_len(*self, id: RuntimeEnvId) -> usize {
         let guard = self.env_lock.read();
-        self.envs_ranges.get(id.raw_u32().as(usize)).unwrap().len_usize()
+        self.environments.range(id.raw_u32()).unwrap().len_usize()
     }
 
     pub fn env_atom(*self, id: RuntimeEnvId, index: usize) -> ?RuntimeAtom {
         let guard = self.env_lock.read();
-        let r? = self.envs_ranges.get(id.raw_u32().as(usize)) else { return null; }
+        let r? = self.environments.range(id.raw_u32()) else { return null; }
         return null while index >= r.len_usize();
-        self.envs_atoms.get(r.start_usize() + index)
+        self.environments.values.get(r.start_usize() + index)
     }
 
     fn publish_env(*self, atoms: Slice<RuntimeAtom>) -> !AllocErr RuntimeEnvId
@@ -37,23 +37,24 @@ impl:environments SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
                 and kill(self.bindings_view(), .heap, .external)
                 and system(),
     {
-        let guard = self.env_lock.write();
-        for i in 1usize..self.envs_ranges.len() {
-            let r = self.envs_ranges.get(i).unwrap();
-            continue while r.len_usize() != atoms.len();
-            var j = 0usize;
-            while j < atoms.len() and self.envs_atoms.get(r.start_usize() + j) == atoms[j].* {
-                j += 1usize;
-            }
-            return RuntimeEnvId.new(i.as(u32)).unwrap() while j == atoms.len();
+        var hash = StableHasher.new();
+        for i in 0usize..atoms.len() {
+            let atom = atoms[i].*;
+            hash
+                .write_u8(
+                    atom.kind match {
+                        .global_singleton => 0u8,
+                        .rigid_param => 1u8,
+                        .bound_var => 2u8,
+                        .local_slot => 3u8,
+                        .field_proj => 4u8,
+                    },
+                );
+            hash.write_u32(atom.payload_a);
+            hash.write_u32(atom.payload_b);
         }
-        return error AllocErr.OutOfMemory while atoms.len() > u32.MAX.as(usize) - self.envs_atoms.len();
-        let id? = RuntimeEnvId.new(self.envs_ranges.len().as(u32)) else { return error AllocErr.OutOfMemory; }
-        let range = ExtraSlice { start: self.envs_atoms.len().as(u32), len: atoms.len().as(u32) }
-        self.envs_ranges.try_reserve(1usize)!;
-        self.envs_atoms.try_extend_from_slice(atoms)!;
-        self.envs_ranges.try_push(range)!;
-        id
+        let guard = self.env_lock.write();
+        RuntimeEnvId.new(self.environments.intern(hash.finish(), atoms)!).unwrap()
     }
 
     pub fn try_intern_env(*self, atoms: Slice<RuntimeAtom>) -> !AllocErr RuntimeEnvId
@@ -120,28 +121,19 @@ impl:environments SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
 
     fn key_slice(*self, words: Slice<u32>) -> !AllocErr ExtraSlice {
         return ExtraSlice.EMPTY while words.is_empty();
-        let guard = self.key_lock.lock();
-        for i in 0usize..self.key_ranges.len() {
-            let r = self.key_ranges.get(i).unwrap();
-            continue while r.len_usize() != words.len();
-            var j = 0usize;
-            while j < words.len() and self.key_words.get(r.start_usize() + j) == words[j].* {
-                j += 1usize;
-            }
-            return r while j == words.len();
+        var hash = StableHasher.new();
+        for i in 0usize..words.len() {
+            hash.write_u32(words[i].*);
         }
-        return error AllocErr.OutOfMemory while words.len() > u32.MAX.as(usize) - self.key_words.len();
-        let r = ExtraSlice { start: self.key_words.len().as(u32), len: words.len().as(u32) }
-        self.key_ranges.try_reserve(1usize)!;
-        self.key_words.try_extend_from_slice(words)!;
-        self.key_ranges.try_push(r)!;
-        r
+        let guard = self.key_lock.lock();
+        let id = self.keys.intern(hash.finish(), words)!;
+        self.keys.range(id).unwrap()
     }
 
     pub fn key_term(*self, range: ExtraSlice, index: usize) -> ?TermId {
         return null while index >= range.len_usize();
         let guard = self.key_lock.lock();
-        let raw? = self.key_words.get(range.start_usize() + index) else { return null; }
+        let raw? = self.keys.values.get(range.start_usize() + index) else { return null; }
         TermId.from_raw(raw)
     }
 }

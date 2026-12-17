@@ -3,10 +3,11 @@
     owner move. Little-endian columns are read in place with checked byte
     accesses. The caller verifies the hot section checksum before mount.
 -}
-use encoding.{Info, PoolErr, Roles, Word, data_is_decl, data_is_term, valid_shape}
-use luna_base.DeclId;
+use encoding.{Info, PoolErr, Roles, Word, data_is_decl, data_is_symbol, data_is_term, valid_shape}
+use luna_base.{DeclId, SymId}
 use mmap_kit.Mapping;
 use probe.term_capacity;
+use std.collections.HashMap;
 use std.prelude.*;
 use term_ids.{RawTermTag, TermId}
 
@@ -22,6 +23,9 @@ pub struct ReadonlyLane {
     decl_base: u32,
     decl_count: usize,
     decl_imports: Vec<DeclId>,
+    import_slots: HashMap<u32, u32>,
+    symbol_remap: Vec<SymId>,
+    symbol_slots: HashMap<u32, u32>,
     structural_end: u32,
     structural_remap: Vec<TermId>,
     controls: usize,
@@ -40,6 +44,7 @@ impl ReadonlyLane {
         .decl_base: u32 = 0u32,
         .decl_count: usize = 2_147_483_648usize,
         .decl_imports: Vec<DeclId> = Vec<DeclId>.new(),
+        .symbol_remap: Vec<SymId> = Vec<SymId>.new(),
     ) -> !PoolErr Self {
         return error PoolErr.InvalidMapping while count < 64usize or count > 16_777_216usize or extra_count > u32.MAX.as(usize);
         let data = (count + 3usize) / 4usize * 4usize;
@@ -52,6 +57,18 @@ impl ReadonlyLane {
         if indexed_prefix is boundary? do {
             return error PoolErr.InvalidMapping while boundary < 64u32 or boundary.as(usize) > count;
             return error PoolErr.InvalidMapping while controls + 16usize + cap * 5usize + 4usize != bytes.len();
+        }
+        return error PoolErr.InvalidMapping while decl_imports.len() > 0x8000_0000usize or symbol_remap.len() > u32.MAX.as(usize);
+        var import_slots = HashMap<u32, u32>.new();
+        for i in 0usize..decl_imports.len() {
+            let live = decl_imports.get(i).unwrap().raw_u32();
+            return error PoolErr.InvalidMapping while import_slots.insert(live, 0x8000_0000u32 + i.as(u32)).is_some();
+        }
+        var symbol_slots = HashMap<u32, u32>.new();
+        for i in 0usize..symbol_remap.len() {
+            let sym = symbol_remap.get(i).unwrap();
+            return error PoolErr.InvalidMapping while sym.is_empty_sym() != (i == 0usize);
+            return error PoolErr.InvalidMapping while symbol_slots.insert(sym.raw_u32(), i.as(u32)).is_some();
         }
         var lane = Self {
             controls: controls,
@@ -69,6 +86,9 @@ impl ReadonlyLane {
             decl_base: decl_base,
             decl_count: decl_count,
             decl_imports: decl_imports,
+            import_slots: import_slots,
+            symbol_remap: symbol_remap,
+            symbol_slots: symbol_slots,
         }
         for i in 64usize..count {
             lane.validate(i)!;
@@ -150,12 +170,34 @@ impl ReadonlyLane {
         d.raw_u32()
     }
 
+    fn symbol(*self, raw: u32) -> ?SymId {
+        return SymId.EMPTY while raw == 0u32;
+        self.symbol_remap.get(raw.as(usize))
+    }
+
+    fn disk_symbol(*self, live: u32) -> ?u32 {
+        return 0u32 while live == 0u32;
+        self.symbol_slots.get(live)
+    }
+
+    -- Explicit imports take precedence over the implicit range of a raw
+    -- provider with no declared upper bound on its local declarations.
+    fn disk_decl(*self, live: u32) -> ?u32 {
+        if self.import_slots.get(live) is disk? do {
+            return disk;
+        }
+        let raw? = live.checked_sub(self.decl_base.*) else { return null; }
+        return null while raw.as(usize) >= self.decl_count.* or raw >= 0x8000_0000u32;
+        raw
+    }
+
     fn validate(*self, index: usize) -> !PoolErr void {
         let r = self.raw(index);
         return error PoolErr.InvalidTerm while not r.tag.valid();
         return error PoolErr.LocalHandle while r.tag == RawTermTag.VAL_STORE_HANDLE;
         return error PoolErr.InvalidReference while data_is_term(r.tag) and not self.valid_ref(r.data, index);
         return error PoolErr.InvalidReference while data_is_decl(r.tag) and self.decl(r.data).is_none();
+        return error PoolErr.InvalidReference while data_is_symbol(r.tag) and self.symbol(r.data).is_none();
         let n = r.len.as(usize);
         return error PoolErr.InvalidPayload while n > 0usize and r.data.as(usize) + n > self.extra_count.*;
         return error PoolErr.InvalidPayload while not valid_shape(
@@ -173,6 +215,7 @@ impl ReadonlyLane {
             let w = self.raw_extra(r, i);
             let kind = roles.step(i, w);
             return error PoolErr.InvalidReference while kind == .term and not self.valid_ref(w, index);
+            return error PoolErr.InvalidReference while kind == .symbol and self.symbol(w).is_none();
             if kind == .decl {
                 ops += 1u32;
                 return error PoolErr.InvalidReference while self.decl(w).is_none();
@@ -202,6 +245,9 @@ impl ReadonlyLane {
         if data_is_decl(row.tag) {
             row.data = self.decl(row.data).unwrap();
         }
+        if data_is_symbol(row.tag) {
+            row.data = self.symbol(row.data).unwrap().raw_u32();
+        }
         row
     }
 
@@ -212,7 +258,8 @@ impl ReadonlyLane {
         kind match {
             .term => self.remap(id.lane(), w),
             .decl => self.decl(w).unwrap(),
-            _ => w,
+            .symbol => self.symbol(w).unwrap().raw_u32(),
+            .scalar => w,
         }
     }
 

@@ -115,6 +115,8 @@ pub pure fn data_is_decl(tag: RawTermTag) -> bool {
     }
 }
 
+pub pure fn data_is_symbol(tag: RawTermTag) -> bool = tag.raw == 56u8 or tag.raw == 57u8;
+
 enum Word {
     scalar,
     term,

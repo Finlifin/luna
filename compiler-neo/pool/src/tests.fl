@@ -599,3 +599,191 @@ test different_open_templates_project_only_referenced_arguments {
     let left = inf.freeze_to_type_ref(pool.ref, lhs, 0u32).unwrap();
     std.panic.assert_eq(inf.freeze_to_type_ref(pool.ref, rhs, 0u32).unwrap(), left);
 }
+
+test open_templates_preserve_the_sort_at_both_binding_positions {
+    var pool = SemanticPool<>.new();
+    var inf = InferenceArena<>.new();
+    let element = inf.fresh_meta(.ty, ItemRelSpan.SYNTHETIC);
+    let param = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let shape = pool.alloc_term(RawTermTag.OPTIONAL, param.raw_u32());
+    let args = [inf.try_intern_term(.meta(element)).unwrap()];
+    let open = inf.try_instantiate(shape, RuntimeEnvId.EMPTY, args.as_slice()).unwrap();
+    let sorts = [Sort.comptime_val, Sort.runtime_val];
+    for i in 0usize..2usize {
+        let m = inf.fresh_meta(sorts[i].*, ItemRelSpan.SYNTHETIC);
+        let wrong = inf.try_intern_term(.meta(m)).unwrap();
+        std.panic.assert(not inf.unify_in(pool.ref, wrong, open).unwrap());
+        std.panic.assert(not inf.unify_in(pool.ref, open, wrong).unwrap());
+        std.panic.assert(inf.solution(m).is_none());
+        std.panic.assert_eq(inf.generation(m), 0u32);
+    }
+    let t = inf.fresh_meta(.ty, ItemRelSpan.SYNTHETIC);
+    let right = inf.try_intern_term(.meta(t)).unwrap();
+    std.panic.assert(inf.unify_in(pool.ref, right, open).unwrap());
+    std.panic.assert_eq(inf.solution(t), open);
+}
+
+test unification_checks_indirect_cycles_before_the_identity_fast_path {
+    var pool = SemanticPool<>.new();
+    var inf = InferenceArena<>.new();
+    let a = inf.fresh_meta(.ty, ItemRelSpan.SYNTHETIC);
+    let b = inf.fresh_meta(.ty, ItemRelSpan.SYNTHETIC);
+    let left = inf.try_intern_term(.meta(a)).unwrap();
+    let right = inf.try_intern_term(.meta(b)).unwrap();
+    let param = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let shape = pool.alloc_term(RawTermTag.OPTIONAL, param.raw_u32());
+    let args = [left];
+    let cyclic = inf.try_instantiate(shape, RuntimeEnvId.EMPTY, args.as_slice()).unwrap();
+    inf.try_assign(a, right).unwrap();
+    inf.try_assign(b, cyclic).unwrap();
+    std.panic.assert(inf.unify_in(pool.ref, left, left) matches error FreezeErr.CycleDetected);
+    std.panic.assert(inf.unify_in(pool.ref, right, left) matches error FreezeErr.CycleDetected);
+    std.panic.assert(inf.unify(left, right) matches error FreezeErr.CycleDetected);
+    std.panic.assert_eq(inf.solution(a), right);
+    std.panic.assert_eq(inf.solution(b), cyclic);
+}
+
+use luna_base.SymId;
+
+-- Keep the wire symbol fixed while changing its meaning between lanes.
+fn symbol_image(tag: RawTermTag) -> Mapping {
+    let bytes = image(TermId.TY_I32.raw_u32(), .length = 1236usize);
+    let data = bytes.writable().unwrap();
+    data[64usize].* = tag.raw;
+    data[65usize].* = RawTermTag.RECORD.raw;
+    put_word(data, 68usize + 256usize, 1u32);
+    put_word(data, 1124usize, 1u32);
+    for i in 1136usize..1168usize {
+        data[i].* = 0x80u8;
+    }
+    var sym = TermProbe.new(tag, 0u32, 66u32);
+    sym.push_disk(1u32);
+    mapped_slot(data, sym.finish(), 64u32);
+    var record = TermProbe.new(RawTermTag.RECORD, 3u32, 66u32);
+    record.push_disk(1u32);
+    record.push_disk(1u32);
+    record.push_disk(TermId.TY_I32.raw_u32());
+    mapped_slot(data, record.finish(), 65u32);
+    put_word(data, 1232usize, 66u32);
+    bytes
+}
+
+test symbols_in_scalar_and_extra_fields_use_session_identity {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        var pool = SemanticPool<>.new();
+        let x = SymId.new(6u32).unwrap();
+        let y = SymId.new(5u32).unwrap();
+        let live = [x, y, x];
+        let tags = [RawTermTag.VAL_STR, RawTermTag.VAL_SYMBOL, RawTermTag.VAL_STR];
+        for i in 0usize..3usize {
+            let lane = i.as(u8) + 128u8;
+            let tag = tags[i].*;
+            let sym = live[i].*;
+            var table = Vec<SymId>.new();
+            table.push(SymId.EMPTY);
+            table.push(sym);
+            let image =
+                ReadonlyLane.new(symbol_image(tag), 66usize, 3usize, Vec<TermId>.new(), .indexed_prefix = 66u32, .symbol_remap = table).unwrap();
+            pool.mount_readonly_lane(lane, image)! {
+                _ => std.panic.panic("mount symbols"),
+            }
+            let value = pool.mapped_term(lane, 64u32).unwrap();
+            let record = pool.mapped_term(lane, 65u32).unwrap();
+            let fields = [1u32, sym.raw_u32(), TermId.TY_I32.raw_u32()];
+            std.panic.assert_eq(pool.mapped_symbol(lane, 1u32), sym);
+            std.panic.assert_eq(pool.disk_symbol(lane, sym), 1u32);
+            std.panic.assert(pool.mapped_symbol(lane, 2u32).is_none());
+            std.panic.assert_eq(pool.data_of(value), sym.raw_u32());
+            std.panic.assert_eq(pool.alloc_term(tag, sym.raw_u32()), value);
+            std.panic.assert(pool.extra_is_symbol(record, 1usize));
+            std.panic.assert_eq(pool.extra_word(record, 1usize), sym.raw_u32());
+            std.panic.assert_eq(pool.intern(RawTermTag.RECORD, 0u32, fields.as_slice()), record);
+        }
+        std.panic.assert(pool.mapped_term(128u8, 65u32) != pool.mapped_term(129u8, 65u32));
+        std.panic.assert_eq(pool.mapped_term(128u8, 65u32), pool.mapped_term(130u8, 65u32));
+        std.panic.assert_eq(pool.mapped_term(128u8, 64u32), pool.mapped_term(130u8, 64u32));
+        std.panic.assert_eq(pool.local_term_count(), 64usize);
+        let invalid = ReadonlyLane.new(symbol_image(RawTermTag.VAL_STR), 66usize, 3usize, Vec<TermId>.new(), .indexed_prefix = 66u32);
+        std.panic.assert(invalid matches error PoolErr.InvalidReference);
+    }
+}
+
+test imported_declaration_probes_precede_implicit_local_range {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        var pool = SemanticPool<>.new();
+        let other = DeclId.new(44u32).unwrap();
+        var imported = Vec<DeclId>.new();
+        imported.push(other);
+        let bytes = image(64u32, .length = 1236usize);
+        let data = bytes.writable().unwrap();
+        put_word(data, 1124usize, 0x8000_0000u32);
+        for i in 1136usize..1168usize {
+            data[i].* = 0x80u8;
+        }
+        var opt = TermProbe.new(RawTermTag.OPTIONAL, 0u32, 66u32);
+        opt.push_disk(TermId.TY_I32.raw_u32());
+        mapped_slot(data, opt.finish(), 64u32);
+        var named = TermProbe.new(RawTermTag.NORMAL_FORM_TYPE, 3u32, 66u32);
+        named.push_disk(0x8000_0000u32);
+        named.push_disk(1u32);
+        named.push_disk(64u32);
+        mapped_slot(data, named.finish(), 65u32);
+        put_word(data, 1232usize, 66u32);
+        let lane = ReadonlyLane.new(bytes, 66usize, 3usize, Vec<TermId>.new(), .indexed_prefix = 66u32, .decl_imports = imported).unwrap();
+        pool.mount_readonly_lane(128u8, lane)! {
+            _ => std.panic.panic("mount declarations"),
+        }
+        std.panic.assert_eq(pool.disk_decl(128u8, other), 0x8000_0000u32);
+        let args = [pool.mapped_term(128u8, 64u32).unwrap()];
+        let found = pool.application(RawTermTag.NORMAL_FORM_TYPE, other, args.as_slice());
+        std.panic.assert_eq(found, pool.mapped_term(128u8, 65u32).unwrap());
+        std.panic.assert_eq(pool.local_term_count(), 64usize);
+    }
+}
+
+test empty_enum_and_nested_product_concatenation_layout {
+    var pool = SemanticPool<>.new();
+    var world = PoolLayoutWorld<>.new(pool.ref);
+    let head = DeclId.new(7u32).unwrap();
+    let none = Vec<TermId>.new();
+    world.register(head, .enumeration, none.as_slice());
+    let empty = pool.application(RawTermTag.NOMINAL, head, none.as_slice());
+    let layout = world.layout_of(empty).unwrap();
+    std.panic.assert(layout.is_zst and layout.size == 0u64 and layout.align == 1u32);
+    world.register(head, .product, none.as_slice());
+    let ty = TermId.TY_OBJECT.raw_u32();
+    let fields = [ty, u32.MAX, 2u32, TermId.TY_U8.raw_u32(), TermId.TY_U32.raw_u32()];
+    let values = pool.intern_checked(RawTermTag.VAL_NOMINAL, 0u32, fields.as_slice()).unwrap();
+    let parts = [ty, 2u32, values.raw_u32(), TermId.TY_U16.raw_u32()];
+    let concat = pool.intern_checked(RawTermTag.VAL_LIST_CONCAT, 0u32, parts.as_slice()).unwrap();
+    let outer = [ty, 2u32, concat.raw_u32(), values.raw_u32()];
+    let joined = pool.intern_checked(RawTermTag.VAL_LIST_CONCAT, 0u32, outer.as_slice()).unwrap();
+    let args = [joined];
+    let product = pool.application(RawTermTag.NORMAL_FORM_TYPE, head, args.as_slice());
+    let direct = [TermId.TY_U8, TermId.TY_U32, TermId.TY_U16, TermId.TY_U8, TermId.TY_U32];
+    let fields_out = pool.product_items(joined).unwrap();
+    std.panic.assert_eq(fields_out.len(), direct.len());
+    for i in 0usize..direct.len() {
+        std.panic.assert_eq(fields_out.get(i), direct[i].*);
+    }
+    let result = world.layout_of(product).unwrap();
+    std.panic.assert_eq(result.size, 16u64);
+    std.panic.assert_eq(world.field_offset(result, 4usize), 12u64);
+}
+
+use slice_table.SliceTable;
+use std.mem.DefaultAllocator;
+
+test environment_index_compares_the_full_payload_on_hash_collisions {
+    var table = SliceTable<RuntimeAtom, DefaultAllocator, DefaultAllocator.default>.new();
+    let first = [RuntimeAtom.local_slot(8u32)];
+    let second = [RuntimeAtom.local_slot(9u32)];
+    let pair = [first[0usize].*, second[0usize].*];
+    let a = table.intern(0u64, first.as_slice()).unwrap();
+    let b = table.intern(0u64, second.as_slice()).unwrap();
+    let c = table.intern(0u64, pair.as_slice()).unwrap();
+    std.panic.assert(a != b and a != c and b != c);
+    std.panic.assert_eq(table.intern(0u64, first.as_slice()).unwrap(), a);
+    std.panic.assert_eq(table.intern(0u64, second.as_slice()).unwrap(), b);
+    std.panic.assert_eq(table.intern(0u64, pair.as_slice()).unwrap(), c);
+}

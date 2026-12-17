@@ -4,9 +4,10 @@
     table and no lane pointer is retained across a query.
 -}
 use encoding.{Info, PoolErr, Roles, Word, data_is_term, reserved, reserved_id, role, valid_shape}
-use luna_base.{DeclId, ExtraSlice, StableHasher}
+use luna_base.{DeclId, ExtraSlice, StableHasher, SymId}
 use readonly.ReadonlyLane;
 use runtime_env.{OpenInstanceKey, RuntimeAtom}
+use slice_table.SliceTable;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 use std.sync.{Mutex, RwLock, Send, Sync}
@@ -40,20 +41,18 @@ where
     mount_index: Array<u8, 127usize>,
     mounts: RwLock<usize>,
     env_lock: RwLock<usize>,
-    envs_atoms: Vec<RuntimeAtom, .A = A, .allocator = allocator>,
-    envs_ranges: Vec<ExtraSlice, .A = A, .allocator = allocator>,
+    environments: SliceTable<RuntimeAtom, A, allocator>,
     key_lock: Mutex<usize>,
-    key_ranges: Vec<ExtraSlice, .A = A, .allocator = allocator>,
-    key_words: Vec<u32, .A = A, .allocator = allocator>,
+    keys: SliceTable<u32, A, allocator>,
 
     impl use @constructors.constructors;
+    impl use @layout.products;
     impl use @environments.environments;
     impl use @substitute.substitutions;
 }
 
 impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
-    pub spec fn bindings_view(*self) -> MemoryView =
-        union_view(self.envs_ranges.buffer(), self.envs_atoms.buffer(), self.key_ranges.buffer(), self.key_words.buffer());
+    pub spec fn bindings_view(*self) -> MemoryView = union_view(self.environments.buffer(), self.keys.buffer());
     pub spec fn extra_view(*self) -> MemoryView = self.lanes.buffer();
 
     pub fn try_new() -> !AllocErr Self {
@@ -65,8 +64,6 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         for _ in 0usize..64usize {
             shards.try_push(Shard<A, alloc>.new())!;
         }
-        var envs_ranges = Vec<ExtraSlice, .A = A, .allocator = alloc>.try_with_capacity(4usize)!;
-        envs_ranges.try_push(ExtraSlice.EMPTY)!;
         Self {
             lanes: lanes,
             shards: shards,
@@ -74,11 +71,9 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
             mount_index: Array<u8, 127usize>.from_repeat(255u8),
             mounts: RwLock<usize>.new(0usize),
             env_lock: RwLock<usize>.new(0usize),
-            envs_atoms: Vec<RuntimeAtom, .A = A, .allocator = alloc>.new(),
-            envs_ranges: envs_ranges,
+            environments: SliceTable<RuntimeAtom, A, alloc>.new(),
             key_lock: Mutex<usize>.new(0usize),
-            key_ranges: Vec<ExtraSlice, .A = A, .allocator = alloc>.new(),
-            key_words: Vec<u32, .A = A, .allocator = alloc>.new(),
+            keys: SliceTable<u32, A, alloc>.new(),
         }
     }
 
@@ -115,6 +110,20 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
                 image.ref.imports[i].* = self.mapped_term(id.lane(), id.local_idx()).unwrap();
             }
         }
+        self.install_lane(0usize, lane, image)
+    }
+
+    -- Mounts are rare. Acquire the fixed set of 64 shard guards in
+    -- ascending order so no local intern or sibling mount can publish
+    -- between canonicalizing a prefix and installing the image. Readers
+    -- continue to see the old directory until the final write guard.
+    fn install_lane(*self, index: usize, lane: u8, incoming: ReadonlyLane) -> ![AllocErr, PoolErr] void {
+        if index < self.shards.len() {
+            let shard = self.shards.get_ref(index).unwrap();
+            let guard = shard.lock.lock();
+            return self.install_lane(index + 1usize, lane, incoming);
+        }
+        var image = incoming;
         self.canonicalize_prefix(lane, image.ref)!;
         let slot = (lane - 128u8).as(usize);
         let guard = self.mounts.write();
@@ -160,7 +169,8 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         }
         let hash = self.hash_key(tag, data, words);
         let shard = self.shards.get_ref((hash % 64u64).as(usize)).unwrap();
-        let guard = shard.lock.lock();
+
+        -- install_lane owns this shard for the whole prefix.
         var cursor = shard.heads.get(hash);
         while cursor is id? do {
             return id while self.matches_key(id, tag, data, words);
@@ -241,6 +251,35 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         let image? = self.mounted.get_ref(index) else { return null; }
         let raw? = image.decl(disk) else { return null; }
         DeclId.new(raw)
+    }
+
+    pub fn mapped_symbol(*self, lane: u8, disk: u32) -> ?SymId {
+        return null while lane < 128u8 or lane == 255u8;
+        let guard = self.mounts.read();
+        let index = self.mount_index[(lane - 128u8).as(usize)].*.as(usize);
+        let image? = self.mounted.get_ref(index) else { return null; }
+        image.symbol(disk)
+    }
+
+    pub fn disk_symbol(*self, lane: u8, live: SymId) -> ?u32 {
+        return null while lane < 128u8 or lane == 255u8;
+        let guard = self.mounts.read();
+        let index = self.mount_index[(lane - 128u8).as(usize)].*.as(usize);
+        let image? = self.mounted.get_ref(index) else { return null; }
+        image.disk_symbol(live.raw_u32())
+    }
+
+    pub fn disk_decl(*self, lane: u8, live: DeclId) -> ?u32 {
+        return null while lane < 128u8 or lane == 255u8;
+        let guard = self.mounts.read();
+        let index = self.mount_index[(lane - 128u8).as(usize)].*.as(usize);
+        let image? = self.mounted.get_ref(index) else { return null; }
+        image.disk_decl(live.raw_u32())
+    }
+
+    pub fn extra_is_symbol(*self, id: TermId, index: usize) -> bool {
+        let r? = self.lookup(id) else { return false; }
+        self.word_role(id, r, index) == .symbol
     }
 
     fn mounted_term(*self, tag: RawTermTag, data: u32, words: Slice<u32>) -> ?TermId {

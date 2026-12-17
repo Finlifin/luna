@@ -7,7 +7,7 @@ use luna_base.{ExtraSlice, deliver_domain_alloc}
 use pool.SemanticPool;
 use std.mem.{AllocErr, Allocator, DecideAllocErr}
 use std.prelude.*;
-use term_ids.TypeRef;
+use term_ids.{TermId, TypeRef}
 
 struct Visit {
     id: InferTermId,
@@ -130,14 +130,38 @@ impl:walk InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote
         done.get(root.index()).unwrap()
     }
 
-    fn bind(*self, m: MetaId, term: InferTermId) -> ![AllocErr, FreezeErr] bool {
-        let _ = self.order(term, false, m)!;
-        if self.term(term) is .meta(other)? do {
-            return false while self.metas.get(m.index()).unwrap().sort != self.metas.get(other.index()).unwrap().sort;
-            return true while m == other;
+    fn bind(
+        *self,
+        m: MetaId,
+        term: InferTermId,
+        context: ?*SemanticPool<.A = P, .allocator = pa>,
+    ) -> ![AllocErr, FreezeErr] bool where P :- Allocator, quote pa: lift *P {
+        let sort = self.metas.get(m.index()).unwrap().sort;
+        let core: ?TermId = self.term(term).unwrap() match {
+            .meta(other) => {
+                return false while sort != self.metas.get(other.index()).unwrap().sort;
+                return true while m == other;
+                null
+            },
+            .frozen(ty) => ty.core,
+            .instantiate { core_template, ... } => core_template,
         }
+        if context is pool? and core is head? do {
+            return error FreezeErr.InvalidReference while not pool.contains(head);
+            return false while sort != pool.sort(head);
+        }
+        let _ = self.order(term, false, m)!;
         self.try_assign(m, term)!;
         true
+    }
+
+    -- Check before the identity fast path. A solved meta may itself lead
+    -- to a template whose arguments refer to that same meta.
+    fn check_root(*self, root: InferTermId) -> ![AllocErr, FreezeErr] void {
+        let id = self.resolve_shallow(root)!;
+        if self.term(id) is .instantiate { ... }? do {
+            let _ = self.order(id, false, null)!;
+        }
     }
 
     fn solve(
@@ -146,6 +170,8 @@ impl:walk InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote
         right: InferTermId,
         context: ?*SemanticPool<.A = P, .allocator = pa>,
     ) -> ![AllocErr, FreezeErr] bool where P :- Allocator, quote pa: lift *P {
+        self.check_root(left)!;
+        self.check_root(right)!;
         var todo = Vec<Tuple<InferTermId, InferTermId>, .A = A, .allocator = alloc>.new();
         todo.try_push((left, right))!;
         while todo.pop() is (l, r)? do {
@@ -156,14 +182,6 @@ impl:walk InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote
             let y = if context is pool? do { self.operand(pool, b)! } else { self.term(b).unwrap() }
             continue while x == y;
             if context is pool? do {
-                if x is .meta(m) and y is .frozen(t) do {
-                    return error FreezeErr.InvalidReference while not pool.contains(t.core);
-                    return false while self.metas.get(m.index()).unwrap().sort != pool.sort(t.core);
-                }
-                if y is .meta(m) and x is .frozen(t) do {
-                    return error FreezeErr.InvalidReference while not pool.contains(t.core);
-                    return false while self.metas.get(m.index()).unwrap().sort != pool.sort(t.core);
-                }
                 if x is .instantiate { core_template: ca, env: ea, args: aa } and y is .instantiate { core_template: cb, env: eb, args: ab } do {
                     return false while not (self.decompose(pool, TypeRef.with_env(ca, ea), aa, TypeRef.with_env(cb, eb), ab, todo.ref)!);
                     continue;
@@ -178,11 +196,11 @@ impl:walk InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote
                 }
             }
             if x is .meta(m) do {
-                return false while not (self.bind(m, b)!);
+                return false while not (self.bind(m, b, context)!);
                 continue;
             }
             if y is .meta(m) do {
-                return false while not (self.bind(m, a)!);
+                return false while not (self.bind(m, a, context)!);
                 continue;
             }
             let .instantiate { core_template: head, env: ae, args: lhs } = x else { return false; }
@@ -234,13 +252,6 @@ impl:walk InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote
                 and system(),
     {
         let mark = self.checkpoint();
-
-        -- A pre-existing cycle in an assigned meta could otherwise
-        -- regenerate the same equation indefinitely during projection.
-        if (self.term(left) matches .instantiate { ... }?) or (self.term(right) matches .instantiate { ... }?) {
-            let _ = self.order(left, false, null)!;
-            let _ = self.order(right, false, null)!;
-        }
         let context: ?*SemanticPool<.A = P, .allocator = pa> = pool;
         let result = self.solve(left, right, context);
         if not (result matches true!) {

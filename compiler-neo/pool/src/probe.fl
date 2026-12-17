@@ -5,7 +5,7 @@
     compare every candidate with its fully relocated payload. Declaration
     anchors and their transitive children retain the local disk ordinal.
 -}
-use encoding.{PoolErr, Roles, Word, data_is_decl, data_is_term}
+use encoding.{PoolErr, Roles, Word, data_is_decl, data_is_symbol, data_is_term}
 use luna_base.StableHasher;
 use readonly.ReadonlyLane;
 use std.prelude.*;
@@ -37,6 +37,7 @@ impl TermProbe {
             return when {
                 data_is_term(tag) => .term,
                 data_is_decl(tag) => .decl,
+                data_is_symbol(tag) => .symbol,
                 else => .scalar,
             }
         }
@@ -66,10 +67,8 @@ impl TermProbe {
                 let id = TermId.from_raw(live).unwrap();
                 (id.lane() == lane).select(id.local_idx(), u32.MAX)
             },
-            .decl => {
-                let base = image.decl_base.*;
-                if live >= base and (live - base).as(usize) < image.decl_count.* { live - base } else { u32.MAX }
-            },
+            .decl => image.disk_decl(live).unwrap_or(u32.MAX),
+            .symbol => image.disk_symbol(live).unwrap_or(u32.MAX),
             _ => live,
         }
         self.feed(k, word);

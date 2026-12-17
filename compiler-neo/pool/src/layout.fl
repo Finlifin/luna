@@ -9,7 +9,7 @@ use pool.SemanticPool;
 use std.collections.HashMap;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
-use term_ids.{RawTermTag, TermId, TypeRef}
+use term_ids.{RawTermTag, Sort, TermId, TypeRef}
 use worlds.{LayoutErr, LayoutWorld, NicheKind, TypeLayout}
 
 pub enum NominalKind {
@@ -40,6 +40,7 @@ fn pad(size: u64, align: u32) -> !LayoutErr u64 {
 }
 
 fn tagged(size: u64, align: u32, count: usize) -> !LayoutErr TypeLayout {
+    return scalar(0u64, 1u32) while count == 0usize;
     let tag = when {
         count <= 256usize => 1u32,
         count <= 65_536usize => 2u32,
@@ -214,13 +215,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             let arg = self.extra(id, i)!;
             args.try_push(TypeRef.pure_core(arg))!;
             continue while def.kind != .product;
-            if p.tag_of(arg) == RawTermTag.VAL_NOMINAL {
-                for j in 3usize..p.extra_slice(arg).len_usize() {
-                    fields.try_push(self.extra(arg, j)!)!;
-                }
-            } else {
-                fields.try_push(arg)!;
-            }
+            p.collect_product(arg, fields.ref, 0usize)!;
         }
         for i in def.fields.start_usize()..def.fields.end_usize() {
             let member = self.members.get(i).unwrap();
@@ -308,5 +303,45 @@ impl LayoutWorld for PoolLayoutWorld<> {
         outcomes modify(self) and read(.heap, .external) and write(.heap, .external) and kill(self.cache_view(), .heap, .external) and system(),
     {
         deliver_domain_alloc<DefaultAllocator.default>(LayoutErr, self.try_layout_of(core))
+    }
+}
+
+-- A product declaration supplies the storage interpretation. Iterate
+-- ordinary arguments without opening a normal-form head. Concatenation
+-- parts are collections or individual elements, never storage fields
+-- merely because they occur in a list's extra column.
+impl:products SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn collect_product(*self, arg: TermId, out: *Vec<TermId, .A = A, .allocator = alloc>, depth: usize) -> ![AllocErr, LayoutErr] void {
+        return error LayoutErr.UnsupportedIncompleteType while depth >= 512usize or not self.contains(arg);
+        let tag = self.tag_of(arg);
+        let start = when {
+            tag == RawTermTag.VAL_LIST_CONCAT => 2usize,
+            tag == RawTermTag.VAL_NOMINAL and self.extra_word(arg, 1usize) == u32.MAX => 3usize,
+            else => {
+                return error LayoutErr.UnsupportedIncompleteType while self.sort(arg) != Sort.ty;
+                out.try_push(arg)!;
+                return;
+            },
+        }
+        let n = self.extra_slice(arg).len_usize();
+        return error LayoutErr.UnsupportedIncompleteType while n < start or self.extra_word(arg, start - 1usize) != (n - start).as(u32);
+        for i in start..n {
+            let raw = self.extra_word(arg, i).ok_or(LayoutErr.UnsupportedIncompleteType)!;
+            let child = TermId.from_raw(raw).ok_or(LayoutErr.UnsupportedIncompleteType)!;
+            if tag == RawTermTag.VAL_LIST_CONCAT {
+                self.collect_product(child, out, depth + 1usize)!;
+                continue;
+            }
+            return error LayoutErr.UnsupportedIncompleteType while not self.contains(child) or self.sort(child) != Sort.ty;
+            out.try_push(child)!;
+        }
+    }
+
+    -- Resource analysis projects each returned core through the original
+    -- argument's environment. Layout consumes only these same cores.
+    pub fn product_items(*self, arg: TermId) -> !DecideAllocErr(alloc) !LayoutErr Vec<TermId, .A = A, .allocator = alloc> {
+        var items = Vec<TermId, .A = A, .allocator = alloc>.new();
+        deliver_domain_alloc<alloc>(LayoutErr, self.collect_product(arg, items.ref, 0usize))!;
+        items
     }
 }

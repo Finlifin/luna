@@ -1,0 +1,79 @@
+{-
+    Intern non-empty immutable slices in one contiguous buffer. The caller
+    supplies a stable structural hash and owns synchronization. Hash hits
+    still compare every element. Zero is reserved for the empty slice.
+-}
+use luna_base.ExtraSlice;
+use std.collections.HashMap;
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+struct Entry {
+    range: ExtraSlice,
+    previous: ?u32,
+}
+
+derive Clone, Copy for Entry;
+
+struct SliceTable
+where
+    T :- Copy + Eq,
+    A :- Allocator,
+    quote alloc: lift *A,
+{
+    values: Vec<T, .A = A, .allocator = alloc>,
+    ranges: Vec<Entry, .A = A, .allocator = alloc>,
+    heads: HashMap<u64, u32, .A = A, .allocator = alloc>,
+}
+
+impl SliceTable<T, A, alloc>
+where
+    T :- Copy + Eq,
+    A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn new() -> Self {
+        Self {
+            values: Vec<T, .A = A, .allocator = alloc>.new(),
+            ranges: Vec<Entry, .A = A, .allocator = alloc>.new(),
+            heads: HashMap<u64, u32, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    spec fn buffer(*self) -> MemoryView = union_view(self.values.buffer(), self.ranges.buffer(), self.heads.buffer());
+
+    fn range(*self, ordinal: u32) -> ?ExtraSlice {
+        return ExtraSlice.EMPTY while ordinal == 0u32;
+        let entry? = self.ranges.get((ordinal - 1u32).as(usize)) else { return null; }
+        entry.range
+    }
+
+    fn equal(*self, range: ExtraSlice, input: Slice<T>) -> bool {
+        return false while input.len() != range.len_usize();
+        for i in 0usize..input.len() {
+            return false while self.values.get(range.start_usize() + i).unwrap() != input[i].*;
+        }
+        true
+    }
+
+    fn intern(*self, hash: u64, input: Slice<T>) -> !AllocErr u32 {
+        return 0u32 while input.is_empty();
+        let head = self.heads.get(hash);
+        var cursor = head;
+        while cursor is i? do {
+            let entry = self.ranges.get(i.as(usize)).unwrap();
+            return i + 1u32 while self.equal(entry.range, input);
+            cursor = entry.previous;
+        }
+        return error AllocErr.OutOfMemory while input.len() > u32.MAX.as(usize) - self.values.len()
+            or self.ranges.len() >= u32.MAX.as(usize) - 1usize;
+        let range = ExtraSlice { start: self.values.len().as(u32), len: input.len().as(u32) }
+        let index = self.ranges.len().as(u32);
+        self.values.try_reserve(input.len())!;
+        self.ranges.try_reserve(1usize)!;
+        let _ = self.heads.try_insert(hash, index)!;
+        self.values.try_extend_from_slice(input)!;
+        self.ranges.try_push(Entry { range: range, previous: head })!;
+        index + 1u32
+    }
+}
