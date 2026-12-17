@@ -35,6 +35,7 @@ description: >-
 |---|---|---|
 | 逻辑互斥状态 / 带载荷变体 | `enum`（层次分组用 `group.{ a, b }`） | 拒绝「字段+注释说明另一含义」的伪 union；普通变体 `snake_case` |
 | 紧凑空值句柄（fd、索引、C 指针） | `struct Id { raw: u32 }` + `impl OptionCase` | `?Id` 零 tag 开销；严禁导出 `NO_ID = u32.MAX` 哨兵常量 |
+| DOD / 池化句柄的类型化模式解构 | `VariantPatternView` / `StructPatternView` / `ListPatternView`（+ `Stable*`） | 保持扁平 SoA 布局同时支持上层直接 `match` 解构，避免暴露裸 tag/偏移解码 |
 | 字节/指令/词法协议编码 | `^attrs.layout.{base_type, width, discrete_tag}` `pattern enum` | 全覆盖支持安全 `.as(E)`，部分覆盖用 `E.try_from(raw) -> ?E` |
 | 紧凑标志位 / 位域协议头 | `^attrs.packed.bit struct`（≤ 256 位） | LSB-first 直降 `BitVec<W>`；禁止对内部字段取指针 |
 | 紧致 C 线协议覆盖 | `^attrs.packed.byte struct`（`align = 1`） | 禁止取对齐字段指针；不用于含自然对齐填充的普通 C 结构体 |

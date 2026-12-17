@@ -65,7 +65,9 @@ description: >-
   let (cp, step)? = unsafe { decode_utf8_step(p, rem) } else { return null; }
   ```
 - **前置守卫优先 `return expr while cond;` / `break while cond;`**，避免单句 `if { return ...; }` 与多余临时变量。
-- **多分支优先 `match`（善用范围 `32u8..=126u8`、`or` 模式与前导点 `.variant`）或 `when { ... }`**，杜绝连续 10 个 `if raw == N { return ...; }` 阶梯。
+- **三条及以上分支的写法铁律**：
+  - **三条或三条以上独立布尔条件分支要求用 `when { ... }`**，杜绝 `if ... else if ... else if ...` 阶梯；
+  - **各分支 scrutinee 一致时（如判断同一值/枚举/范围/模式视图）要求用 `scrutinee match { ... }`**（善用范围 `32u8..=126u8`、`or` 模式与前导点 `.variant`），不要拆成多条 `if raw == N` 或重复写 `when { x == ... => ... }`。
 - **简单值三元优先 `cond.select(a, b)`**（注意当前 `bool.select` 在 `builtin` 中尚未标 `pure`，`pure fn` 内仍用 `if/else`）；单表达式小方法可用表达体 `pub fn is_empty(*self) -> bool = self.raw_len.* == 0usize;`。
 - **固定大小数组初始化用 `Array<T, N>.from_repeat(val)` / `from_fn` / `try_from_fn`**，不要手写 32/64 个重复的 `[0u8, 0u8, ...]`。
 - **善用 `?T` / `!E T` 内置方法**：`.unwrap_or(...)`、`.unwrap_or_else(...)`、`.is_some()`、`.map(...)`、`.and_then(...)`、`.ok_or(...)`、`.contains_err(...)`，不手写 `match { _? => true, null => false }`。
@@ -88,6 +90,7 @@ description: >-
   - 绝不复制粘贴 `str_raw_addr` 猜胖指针布局（用 `s.ptr()` / `s.len()`），绝不硬编码元素步长 `<< 3`（用 `Slice<T>` / `Type.size_of(T)` / `builtin.mem.stride_of(T)`）。
   - C 结构体覆盖用 `^attrs.packed.byte` + `raw_read` 替代手算字节偏移；动态/静态 C 库优先用 `std.ffi.c.{DynamicLink, StaticLink}` + `c.Ptr<T>` / `c.ConstPtr<T>` + `std.ffi.with_cstr`。
   - 每个 `unsafe` 块须缩到最小必要范围，并在紧邻注释中写明所依赖的不变量（如 UTF-8 有效性、容量冗余、对齐/非重叠前提）。
+- **用 Pattern View Trait 类型化访问 DOD / 池化数据结构**：对于扁平 SoA 或池化句柄（如带 `quote` 归属的 IR/AST 节点 ID、自定义集合），实现 `VariantPatternView` / `StructPatternView` / `ListPatternView`（及适用时的 `Stable*` 协议），让调用方直接用类型安全的 `match` 解构节点，避免在业务层遍地手解 tag 数组与 `extra_slice` 偏移。
 - **真反射，拒绝「假反射」**：编写泛型属性/字段处理或 `derive fn` 时，使用 `meta.reflection.{struct_field_names, struct_field_types, struct_field_attributes, ...}` + `inline for`，遇到未知或类型不匹配的字段/属性时在编译期用 `meta.compilation.err(...)` 立即拒绝，绝不手写 20 个 `inline if has_field` 静默吞掉拼写错误。
 
 ### 3.3 鲁棒性与资源安全：异常安全、分配纪律与线性义务
@@ -118,7 +121,7 @@ description: >-
 - [ ] **可拓展性**：未硬编码 `SystemAllocator`；可扩展策略/上下文采用 allocator 子句、trait/`derive fn` 或 `effect`/`direct_passing`。
 - [ ] **可维护性**：无单体巨文件与多参数自由 C 函数；无裸十进制 ASCII 魔法数；注释与真实实现一致（无「假反射」或漏标 `^attrs.packed.byte`）。
 - [ ] **可组合性**：已实现适用的标准 trait（`Clone`/`Copy`/`Eq`/`Ord`/`Hash`/`Debug`/`Display`/`Iterator`/`Index`/`OptionCase`）与对应 `ecosystem/` Tier 2 协议；高阶回调接受 `%c fn(...)`。
-- [ ] **可读性**：控制流扁平（嵌套 ≤ 3 层），善用 `let? else`、`return ... while`、`when`、`match`、命名默认参数与清晰 `{- ... -}` 块注释。
+- [ ] **可读性**：控制流扁平（嵌套 ≤ 3 层），三条及以上独立条件分支已用 `when`、同 scrutinee 分支已用 `match`，善用 `let? else`、`return ... while`、命名默认参数与清晰 `{- ... -}` 块注释。
 - [ ] **简洁度**：无冗余 `.as(Trait)`、无重复 `match { v! => v, error e => ... }`、无手动 `while i < n` 计数样板、无重复 `Id<alloc>` 分支。
 
 ---
