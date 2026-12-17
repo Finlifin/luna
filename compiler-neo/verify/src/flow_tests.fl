@@ -313,3 +313,105 @@ test guard_failure_transfers_to_the_second_arms_distinct_binding {
     let plan = verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref).unwrap();
     std.panic.assert(plan.sites.is_empty());
 }
+
+test repeated_observation_retains_noncopy_captures_for_reverse_cleanup {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let inner = unit.ref.decls.add();
+    let token = typed(unit.ref.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, inner.raw_u32()));
+    let addr = typed(unit.ref.pool.alloc_term(RawTermTag.POINTER, token.core.raw_u32()));
+    let num = typed(TermId.TY_U32);
+    let sig = [num.core.raw_u32(), 0u32];
+    let func = unit.ref.pool.intern(RawTermTag.FUNCTION, 0u32, sig.as_slice());
+    let fields = [2u32, token.core.raw_u32(), token.core.raw_u32()];
+    let context = unit.ref.pool.intern(RawTermTag.CLOSURE_CONTEXT_VALUE, 0u32, fields.as_slice());
+    let parts = [context.raw_u32(), func.raw_u32()];
+    let ty = typed(unit.ref.pool.intern(RawTermTag.CONTEXTUAL_CLOSURE, 0u32, parts.as_slice()));
+    var pt = PerThread<unit.ref>.new(0u8);
+    let iface = id(4u32);
+    var ov = ImplOverlay<>.new();
+    ov.register(.resource(.drop), iface);
+    ov.push_local_impl(local_impl(token, iface));
+    var b = BodyIrBuilder<>.new(id(1u32));
+    let chosen = b.push_witness(record(token, iface)).unwrap();
+    let first = b.push_local(param(token)).unwrap();
+    let second = b.push_local(param(token)).unwrap();
+    let cb = b.push_local(local(ty)).unwrap();
+    let x = b.push_expr(RawOp.CAPTURE_READ, 0u64, token);
+    let observe_x = b.push_expr(RawOp.ADDRESS_OF, x.raw_u32().as(u64), addr);
+    let y = b.push_expr(RawOp.CAPTURE_READ, 1u64, token);
+    let observe_y = b.push_expr(RawOp.ADDRESS_OF, y.raw_u32().as(u64), addr);
+    let value = b.push_expr(RawOp.LIT_U64, 0u64, num);
+    let result = b.block([observe_x, observe_y].as_slice(), value, num).unwrap();
+    let packet = [BodyOperand.word(0u32), .word(2u32), .local(first), .ty(token), .absent, .local(second), .ty(token), .absent];
+    let closure = b.packet_expr(RawOp.CLOSURE, .expr(result), packet.as_slice(), ty).unwrap();
+    let bind = b.push_expr(RawOp.LET, pack2(cb.raw_u32(), closure.raw_u32()), typed(TermId.TY_VOID));
+    let callee = b.local_read(cb).unwrap();
+    let invoke = b.call(callee, Slice<ExprId>.empty(), num).unwrap();
+    let later = b.local_read(cb).unwrap();
+    let another = b.call(later, Slice<ExprId>.empty(), num).unwrap();
+    let root = b.block([bind, invoke].as_slice(), another, num).unwrap();
+    let body = b.finish(root).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    let plan = verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref).unwrap();
+    std.panic.assert_eq(plan.sites.len(), 2usize);
+    for i in 0usize..2usize {
+        let site = plan.sites.get(i).unwrap();
+        std.panic.assert_eq(site.kind, CleanupKind.drop_field { local: cb, field_idx: 1u16 - i.as(u16) });
+        std.panic.assert_eq(site.site_expr, root);
+        std.panic.assert_eq(site.witness, chosen);
+    }
+}
+
+test loop_backedge_cannot_reissue_an_affine_parameter {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let token = typed(unit.ref.pool.try_bound(0u32, 0u32, 0u32).unwrap());
+    var pt = PerThread<unit.ref>.new(0u8);
+    var ov = ImplOverlay<>.new();
+    var b = BodyIrBuilder<>.new(id(1u32));
+    let slot = b.push_local(param(token)).unwrap();
+    let nothing = typed(TermId.TY_VOID);
+    let label = b.push_local(local(nothing)).unwrap();
+    let read = b.local_read(slot).unwrap();
+    let loop_body = b.block([read].as_slice(), null, nothing).unwrap();
+    let root = b.push_expr(RawOp.LOOP, pack2(label.raw_u32(), loop_body.raw_u32()), nothing);
+    let body = b.finish(root).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    let rejected = verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref) match {
+        error VerifyErr.UseAfterMove(at) => at == read,
+        _ => false,
+    }
+    std.panic.assert(rejected);
+}
+
+test indirect_effect_row_must_guarantee_normal_return_for_linear_state {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let inner = unit.ref.decls.add();
+    let op = unit.ref.decls.add();
+    let token = typed(unit.ref.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, inner.raw_u32()));
+    let row = [TermId.TY_U32.raw_u32(), 1u32, op.raw_u32(), 0u32];
+    let qualified = typed(unit.ref.pool.intern(RawTermTag.EFFECT_QUALIFIED, 0u32, row.as_slice()));
+    let sig = [qualified.core.raw_u32(), 0u32];
+    let callback = typed(unit.ref.pool.intern(RawTermTag.FUNCTION, 0u32, sig.as_slice()));
+    var pt = PerThread<unit.ref>.new(0u8);
+    var ov = ImplOverlay<>.new();
+    ov.register(.resource(.linear), id(5u32));
+    ov.push_local_impl(local_impl(token, id(5u32)));
+    var b = BodyIrBuilder<>.new(id(1u32));
+    let slot = b.push_local(param(token)).unwrap();
+    let f = b.push_local(param(callback)).unwrap();
+    let target = b.local_read(f).unwrap();
+    let call = b.call(target, Slice<ExprId>.empty(), qualified).unwrap();
+    let ticket = b.local_read(slot).unwrap();
+    let root = b.block([call].as_slice(), ticket, token).unwrap();
+    let body = b.finish(root).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    for abi in 1u8..4u8 {
+        std.panic.assert(unit.ref.decls.set_effect_abi(op, abi));
+        let good = verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref) match {
+            error VerifyErr.LinearAcrossEffect(at) => at == call and abi != 1u8,
+            error _ => false,
+            _ => abi == 1u8,
+        }
+        std.panic.assert(good);
+    }
+}

@@ -42,7 +42,7 @@ struct Slot {
     drop: bool,
     witness: ?WitnessIdx = null,
     dynamic: bool = false,
-    reusable: bool = false,
+    retained: State = State.absent,
     param: bool,
 }
 
@@ -54,7 +54,7 @@ impl Slot {
             return .none;
         }
         if event.action == Transfer.invoke {
-            return if self.reusable { Transfer.borrow } else { Transfer.move }
+            return if self.retained == State.live { Transfer.borrow } else { Transfer.move }
         }
         if event.field is f? do {
             if self.field is idx? do {
@@ -77,11 +77,18 @@ impl Slot {
         event.returns or self.life.scope == id
     }
 
+    fn moved(self, event: Event) -> State {
+        if event.action == Transfer.invoke {
+            return self.retained;
+        }
+        State.absent
+    }
+
     fn apply(self, id: ExprId, event: Event, before: State) -> State {
         return .absent while self.closes(id, event);
         return .live while self.life.pattern_at == id;
         self.action(event) match {
-            .move => .absent,
+            .move => self.moved(event),
             .install => .live,
             _ => before,
         }
@@ -116,13 +123,13 @@ impl CleanupPlan {
         self.save(site, slot.ty.core);
     }
 
-    fn check(*self, slot: Slot, id: ExprId, event: Event, before: State) -> !VerifyErr void {
+    fn check(*self, slot: Slot, id: ExprId, event: Event, before: State) -> !VerifyErr State {
         var state = before;
         let action = slot.action(event);
         if action == Transfer.move or action == Transfer.borrow {
             return error VerifyErr.UseAfterMove(id) while state != State.live;
             if action == Transfer.move {
-                state = State.absent;
+                state = slot.moved(event);
             }
         }
         if action == Transfer.install or slot.life.pattern_at == id {
@@ -132,7 +139,7 @@ impl CleanupPlan {
             }
             state = State.live;
         }
-        return while state == State.absent;
+        return state while state == State.absent;
         if event.barrier or event.error_exit {
             return error VerifyErr.LinearAcrossEffect(id) while slot.linear and event.barrier;
             return error VerifyErr.UnconsumedLinear(id) while slot.linear;
@@ -142,6 +149,34 @@ impl CleanupPlan {
             return error VerifyErr.UnconsumedLinear(id) while slot.linear;
             self.append(slot, id, state, false);
         }
+        state
+    }
+}
+
+-- Retention is a property of a specific closure body. Two literals with
+-- equal context and signature can still leave different fields live.
+struct Captures {
+    first: HashMap<ExprId, usize> = HashMap<ExprId, usize>.new(),
+    slots: Vec<State> = Vec<State>.new(),
+}
+
+impl Captures {
+    fn begin(*self, program: *Program) -> usize {
+        let first = self.slots.len();
+        if program.region.closure.* is key? do {
+            let _ = self.first.insert(key, first);
+            for _ in 0usize..program.captures.*.len_usize() / 4usize {
+                self.slots.push(State.live);
+            }
+        }
+        first
+    }
+
+    fn after(*self, life: Lifetime, index: usize, copy: bool) -> State {
+        return State.live while copy;
+        let literal? = life.literal else { return State.absent; }
+        let base? = self.first.get(literal) else { return State.absent; }
+        self.slots.get(base + index).unwrap_or(State.absent)
     }
 }
 
@@ -152,7 +187,7 @@ struct Machine {
 }
 
 impl Machine {
-    fn run(*self, slot: Slot, graph: *Cfg, program: *Program) -> !VerifyErr void {
+    fn run(*self, slot: Slot, graph: *Cfg, program: *Program) -> !VerifyErr State {
         let entry = program.region.entry.*.index();
         for i in 0usize..self.states.len() {
             self.states[i].* = State.unseen;
@@ -182,13 +217,26 @@ impl Machine {
             }
         }
 
+        var retained = State.unseen;
+
         -- Emitting cleanup during iteration could leave stale and duplicate
         -- sites when the backedge changes an entry from live to conditional.
         for i in 0usize..self.states.len() {
             let before = self.states[i].*;
             continue while before == State.unseen;
-            self.plan.check(slot, ExprId.new(i.as(u32)).unwrap(), program.for_local(i, slot.local), before)!;
+            let id = ExprId.new(i.as(u32)).unwrap();
+            let event = program.for_local(i, slot.local);
+            let left = self.plan.check(slot, id, event, before)!;
+            if slot.life.capture and slot.closes(id, event) {
+                if retained == State.unseen {
+                    retained = left;
+                }
+                if retained != left {
+                    retained = State.conditional;
+                }
+            }
         }
+        if retained == State.unseen { State.absent } else { retained }
     }
 }
 
@@ -278,31 +326,6 @@ impl Evidence {
     }
 }
 
-fn capture_types(fc: *Fcu<>, ty: TypeRef) -> !VerifyErr Vec<TypeRef> {
-    var captures = Vec<TypeRef>.new();
-    let pool = fc.pool;
-    let tag = pool.tag_of(ty.core);
-    var ctx = ty.core;
-    var first = 2usize;
-    if tag == RawTermTag.CONTEXTUAL_CLOSURE {
-        ctx = TermId.from_raw(pool.extra_word(ty.core, 0usize).ok_or(VerifyErr.CfgMalformed)!).ok_or(VerifyErr.CfgMalformed)!;
-        if pool.tag_of(ctx) != RawTermTag.CLOSURE_CONTEXT_VALUE {
-            captures.push(TypeRef.with_env(ctx, ty.env));
-            return captures;
-        }
-        first = 1usize;
-    } else {
-        return captures while tag != RawTermTag.CLOSURE_QUALIFIED;
-    }
-    let end = pool.extra_slice(ctx).len_usize();
-    return error VerifyErr.CfgMalformed while end < first;
-    for i in first..end {
-        let component = TermId.from_raw(pool.extra_word(ctx, i).unwrap()).ok_or(VerifyErr.CfgMalformed)!;
-        captures.push(TypeRef.with_env(component, ty.env));
-    }
-    captures
-}
-
 fn witness(body: *BodyIr<>, overlay: *ImplOverlay<>, ty: TypeRef, custom: bool) -> !VerifyErr ?WitnessIdx {
     return null while not custom;
     let trait_id = overlay.lookup(.resource(.drop)).ok_or(VerifyErr.MissingWitness)!;
@@ -344,9 +367,16 @@ pub fn verify_affine_cleanup(
     for i in 0usize..n {
         m.states.push(State.unseen);
     }
-    for index in 0usize..graph.regions.len() {
+
+    -- Process children before their lexical parents. Captured storage
+    -- outlives one call; its owner performs the final cleanup.
+    var ownership = Captures {}
+    var index = graph.regions.len();
+    while index != 0usize {
+        index -= 1usize;
         let region = graph.regions[index].*;
         let program = Program.new(fc, body, graph, region)!;
+        let context = ownership.begin(program.ref);
         var cursor = n;
         while cursor > 0usize {
             cursor -= 1usize;
@@ -379,11 +409,13 @@ pub fn verify_affine_cleanup(
                 _ => return error VerifyErr.MissingWitness,
             }
             let tag = fc.pool.tag_of(meta.ty.core);
-            var reusable = true;
-            let captured = capture_types(fc, meta.ty)!;
-            for k in 0usize..captured.len() {
-                let cap = evidence.get(pt, overlay, captured.get(k).unwrap())!;
-                reusable = reusable and cap.is_copy;
+            let contextual = tag == RawTermTag.CONTEXTUAL_CLOSURE or tag == RawTermTag.CLOSURE_QUALIFIED;
+            var reusable = not contextual or not fields.is_empty() or not r.needs_drop;
+            if contextual {
+                for k in 0usize..fields.len() {
+                    let cap = evidence.get(pt, overlay, fields.get(k).unwrap())!;
+                    reusable = reusable and ownership.after(life, k, cap.is_copy) == State.live;
+                }
             }
             let root = Slot {
                 local: local,
@@ -392,7 +424,7 @@ pub fn verify_affine_cleanup(
                 linear: r.is_linear,
                 copy: r.is_copy,
                 param: life.param,
-                reusable: reusable,
+                retained: if reusable { State.live } else { State.absent },
                 dynamic: tag == RawTermTag.TRAIT_OBJECT or tag == RawTermTag.TRAIT_OBJECT_NULLARY,
                 drop: not life.capture and (r.has_custom_drop or (r.needs_drop and fields.is_empty())),
                 witness: witness(body, overlay, meta.ty, not life.capture and r.has_custom_drop)!,
@@ -400,7 +432,7 @@ pub fn verify_affine_cleanup(
 
             -- The user's destructor runs first. Only the still-initialized
             -- fields then run glue, in reverse declaration order.
-            m.run(root, graph, program.ref)!;
+            var retained = m.run(root, graph, program.ref)!;
             var j = fields.len();
             while j > 0usize {
                 j -= 1usize;
@@ -415,10 +447,17 @@ pub fn verify_affine_cleanup(
                     linear: member.is_linear,
                     copy: member.is_copy,
                     param: life.param,
+                    retained: ownership.after(life, j, member.is_copy),
                     drop: not life.capture and member.needs_drop,
                     witness: witness(body, overlay, ty, not life.capture and member.has_custom_drop)!,
                 }
-                m.run(slot, graph, program.ref)!;
+                let member_state = m.run(slot, graph, program.ref)!;
+                if life.capture and retained != member_state {
+                    retained = State.conditional;
+                }
+            }
+            if life.capture {
+                ownership.slots[context + life.capture_index].* = retained;
             }
         }
     }

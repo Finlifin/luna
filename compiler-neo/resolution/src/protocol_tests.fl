@@ -329,3 +329,44 @@ test standalone_resource_contracts_respect_explicit_protocols {
     overlay.register(.resource(.copy), id(4u32));
     std.panic.assert(not classify_resource_traits(pt.ref, x, overlay.ref, inf.ref, ptc.ref).unwrap().is_copy);
 }
+
+test closure_fields_preserve_only_owned_environment_dependencies {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let pool = unit.ref.pool;
+    let decl = unit.ref.decls.add();
+    let first = pool.application(RawTermTag.NOMINAL, decl, [pool.runtime_hole(0u16)].as_slice());
+    let other = pool.application(RawTermTag.NOMINAL, decl, [pool.runtime_hole(1u16)].as_slice());
+    let a = RuntimeAtom.local_slot(5u32);
+    let b = RuntimeAtom.local_slot(6u32);
+    let env = pool.intern_env([a, b].as_slice());
+    let one = TypeRef.with_env(first, pool.intern_env([a].as_slice()));
+    let two = TypeRef.with_env(first, pool.intern_env([b].as_slice()));
+    let sig = pool.intern(RawTermTag.FUNCTION, 0u32, [first.raw_u32(), 0u32].as_slice());
+    let slots = [3u32, first.raw_u32(), other.raw_u32(), first.raw_u32()];
+    let ctx = pool.intern(RawTermTag.CLOSURE_CONTEXT_VALUE, 0u32, slots.as_slice());
+    let info = [ctx.raw_u32(), sig.raw_u32()];
+    let contextual = pool.intern(RawTermTag.CONTEXTUAL_CLOSURE, 0u32, info.as_slice());
+    let explicit = [sig.raw_u32(), 3u32, first.raw_u32(), other.raw_u32(), first.raw_u32()];
+    let qualified = pool.intern(RawTermTag.CLOSURE_QUALIFIED, 0u32, explicit.as_slice());
+    var pt = PerThread<unit.ref>.new(0u8);
+    var overlay = ImplOverlay<>.new();
+    var inf = InferenceArena<>.new();
+    var ptc = PtcSolver<>.new();
+    bind(overlay.ref, .resource(.drop), id(9u32), two);
+    let forms = [contextual, qualified, ctx];
+    for i in 0usize..forms.len() {
+        let subject = TypeRef.with_env(forms[i].*, env);
+        let fields = resource_fields(unit.ref, subject).unwrap();
+        std.panic.assert_eq(fields.len(), 3usize);
+        std.panic.assert_eq(fields.get(0usize), one);
+        std.panic.assert_eq(fields.get(1usize), two);
+        std.panic.assert_eq(fields.get(2usize), one);
+        var selected = Vec<TypeRef>.new();
+        let traits = classify_resource_traits(pt.ref, subject, overlay.ref, inf.ref, ptc.ref, .custom_drops = selected.ref).unwrap();
+        std.panic.assert(traits.is_send and traits.is_sync);
+        std.panic.assert(traits.needs_drop and not traits.has_custom_drop);
+        std.panic.assert_eq(selected.len(), 1usize);
+        std.panic.assert_eq(selected.get(0usize), two);
+    }
+    std.panic.assert(resource_fields(unit.ref, ty(TermId.VAL_EMPTY_CLOSURE_CTX)).unwrap().is_empty());
+}

@@ -39,6 +39,8 @@ struct Lifetime {
     scope: ExprId,
     param: bool = false,
     capture: bool = false,
+    capture_index: usize = 0usize,
+    literal: ?ExprId = null,
     active: bool = true,
     pattern_at: ?ExprId = null,
     arm: ?u32 = null,
@@ -228,7 +230,10 @@ impl Program {
                 let items = ExtraSlice.new(first.as(u32), (self.moved.len() - first).as(u32)).ok_or(VerifyErr.CfgMalformed)!;
                 Event { captured: items }
             },
-            .local_write(.bind { local, value: _ }) => {
+            .local_write(.bind { local, value }) => {
+                if body.op_of(value) == RawOp.CLOSURE {
+                    self.locals[local.index()].literal.* = value;
+                }
                 self.locals[local.index()].scope.* = scope_for(body, graph, id, self.region.root.*);
                 Event { local: local, action: .install }
             },
@@ -237,8 +242,12 @@ impl Program {
                 self.bindings(body, pattern.raw_u32(), body.pat_count(), life, 0usize)!;
                 Event {}
             },
-            .local_write(.assign { local, value: _ }) => Event { local: local, action: .install },
+            .local_write(.assign { local, value: _ }) => {
+                self.locals[local.index()].literal.* = null;
+                Event { local: local, action: .install }
+            },
             .local_write(.place { local, fields, value: _ }) => {
+                self.locals[local.index()].literal.* = null;
                 if fields.is_empty() {
                     return Event { local: local, action: .install }
                 }
@@ -299,7 +308,7 @@ impl Program {
             while pos < c.captures.end_usize() {
                 let i = words[pos].*.as(usize);
                 return error VerifyErr.CfgMalformed while i >= table.len();
-                program.locals[i].* = Lifetime { scope: root, param: true, capture: true }
+                program.locals[i].* = Lifetime { scope: root, param: true, capture: true, capture_index: (pos - c.captures.start_usize()) / 4usize }
                 pos += 4usize;
             }
         }

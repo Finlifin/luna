@@ -152,12 +152,18 @@ test resource_classification_preserves_opaque_and_captured_obligations {
     let fields = Vec<TermId>.new();
     std.panic.assert(decls.set_fields(product, fields.as_slice(), .kind = .product));
     let p = unit.ref.pool;
+
+    -- Transfer restrictions come from the owned handle. The callable
+    -- signature itself does not contribute a field to the environment.
+    let handle = p.alloc_term(RawTermTag.POINTER, TermId.TY_U32.raw_u32());
+    std.panic.assert(decls.set_fields(file, [handle].as_slice()));
     let token = p.alloc_term(RawTermTag.NOMINAL_NULLARY, file.raw_u32());
     let parameters = [token];
     let nf = p.application(RawTermTag.NORMAL_FORM_TYPE, op, parameters.as_slice());
     let context = [1u32, token.raw_u32()];
     let capture = p.intern(RawTermTag.CLOSURE_CONTEXT_VALUE, 0u32, context.as_slice());
-    let closure_words = [TermId.TY_VOID.raw_u32(), capture.raw_u32()];
+    let signature = p.intern(RawTermTag.FUNCTION, 0u32, [TermId.TY_VOID.raw_u32(), 0u32].as_slice());
+    let closure_words = [capture.raw_u32(), signature.raw_u32()];
     let closure = p.intern(RawTermTag.CONTEXTUAL_CLOSURE, 0u32, closure_words.as_slice());
     let list1 = [TermId.TY_TYPE.raw_u32(), u32.MAX, 1u32, TermId.TY_U32.raw_u32()];
     let list2 = [TermId.TY_TYPE.raw_u32(), u32.MAX, 1u32, token.raw_u32()];

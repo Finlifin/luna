@@ -110,7 +110,7 @@ where
         pool.try_instantiate(TypeRef.with_env(id, subject.env), empty.as_slice()).unwrap()
     }
 
-    fn nominal_fields(*self, subject: TypeRef) -> !ResourceErr Aggregate {
+    fn owned_fields(*self, subject: TypeRef) -> !ResourceErr Aggregate {
         let repr = fields.representation(self.search.unit.*, subject)!;
         var acc = Aggregate { owns: not repr.unresolved, unresolved_layout: repr.unresolved }
         for i in 0usize..repr.owned.len() {
@@ -132,7 +132,7 @@ where
         let n = pool.extra_slice(subject.core).len_usize();
         var acc = Aggregate { owns: true }
         tag.raw match {
-            11u8 or 12u8 or 15u8 => return self.nominal_fields(subject),
+            11u8 or 12u8 or 15u8 or 22u8 or 23u8 or 24u8 => return self.owned_fields(subject),
             3u8 or 5u8 => {
                 let payload = TermId.from_raw(pool.data_of(subject.core)).unwrap();
                 acc.include(self.walk(TypeRef.with_env(payload, subject.env))!);
@@ -141,15 +141,10 @@ where
                 acc.owns = false;
                 acc.unresolved_layout = true;
             },
-            19u8 or 22u8 or 23u8 or 24u8 or 25u8 or 26u8 => {
+            19u8 or 25u8 or 26u8 => {
                 for i in 0usize..n {
                     continue while not pool.extra_is_term(subject.core, i);
                     let field = self.child(subject, i)!;
-
-                    -- Signature references describe calls, not stored captures.
-                    if tag == RawTermTag.CONTEXTUAL_CLOSURE and pool.tag_of(field.core) == RawTermTag.FUNCTION {
-                        continue;
-                    }
                     acc.include(self.walk(field)!);
                 }
             },

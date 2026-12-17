@@ -14,9 +14,42 @@ struct Representation {
     owned: Vec<TypeRef>,
 }
 
+-- A contextual closure stores [context, signature]. Its explicit
+-- counterpart stores [signature, count, ...captures]. The signature
+-- participates in identity but is never an owned field. Normalize each
+-- projected environment independently of unused neighboring holes.
+fn closure_fields(fc: *Fcu<>, subject: TypeRef) -> !ResourceErr Representation {
+    let pool = fc.pool;
+    var context = subject.core;
+    let tag = pool.tag_of(context);
+    if tag == RawTermTag.CONTEXTUAL_CLOSURE {
+        let raw = pool.extra_word(context, 0usize).ok_or(ResourceErr.MissingLayout)!;
+        context = TermId.from_raw(raw).ok_or(ResourceErr.MissingLayout)!;
+        if pool.tag_of(context) != RawTermTag.CLOSURE_CONTEXT_VALUE {
+            return Representation { kind: .structure, unresolved: true, owned: Vec<TypeRef>.new() }
+        }
+    }
+    var owned = Vec<TypeRef>.new();
+    if context != TermId.VAL_EMPTY_CLOSURE_CTX {
+        let first = (tag == RawTermTag.CLOSURE_QUALIFIED).select(2usize, 1usize);
+        let n = pool.extra_slice(context).len_usize();
+        let count = pool.extra_word(context, first - 1usize).ok_or(ResourceErr.MissingLayout)!;
+        return error ResourceErr.MissingLayout while n != first + count.as(usize);
+        for i in first..n {
+            let raw = pool.extra_word(context, i).ok_or(ResourceErr.MissingLayout)!;
+            let item = TermId.from_raw(raw).ok_or(ResourceErr.MissingLayout)!;
+            owned.push(pool.try_instantiate(TypeRef.with_env(item, subject.env), Slice<TypeRef>.empty()).unwrap());
+        }
+    }
+    Representation { kind: .structure, unresolved: false, owned: owned }
+}
+
 fn representation(fc: *Fcu<>, subject: TypeRef) -> !ResourceErr Representation {
     let pool = fc.pool;
     let tag = pool.tag_of(subject.core);
+    if tag == RawTermTag.CONTEXTUAL_CLOSURE or tag == RawTermTag.CLOSURE_QUALIFIED or tag == RawTermTag.CLOSURE_CONTEXT_VALUE {
+        return closure_fields(fc, subject);
+    }
     let n = pool.extra_slice(subject.core).len_usize();
     let raw = if tag == RawTermTag.NOMINAL_NULLARY {
         pool.data_of(subject.core)
@@ -65,7 +98,14 @@ where
     outcomes modify(fc) and kill(fc.pool.bindings_view(), .heap, .external) and read(.heap, .external) and write(.heap, .external) and system(),
 {
     let tag = fc.pool.tag_of(ty.core);
-    if tag != RawTermTag.NOMINAL_NULLARY and tag != RawTermTag.NOMINAL and tag != RawTermTag.NORMAL_FORM_TYPE {
+    if
+        tag != RawTermTag.NOMINAL_NULLARY
+            and tag != RawTermTag.NOMINAL
+            and tag != RawTermTag.NORMAL_FORM_TYPE
+            and tag != RawTermTag.CONTEXTUAL_CLOSURE
+            and tag != RawTermTag.CLOSURE_QUALIFIED
+            and tag != RawTermTag.CLOSURE_CONTEXT_VALUE
+    {
         return Vec<TypeRef>.new();
     }
     let rep = representation(fc, ty)!;
