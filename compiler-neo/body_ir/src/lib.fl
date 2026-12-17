@@ -35,6 +35,7 @@ pub use view_types.{
     ControlExpr,
     EffectExpr,
     ErrorExpr,
+    InstanceArgs,
     LocalWriteExpr,
     MemoryExpr,
     QuoteExpr,

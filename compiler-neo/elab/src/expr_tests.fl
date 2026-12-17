@@ -407,3 +407,17 @@ test spliced_branch_relocates_its_blocks_and_typed_children {
         std.panic.assert(not (v matches .invalid or .other(_)));
     }
 }
+
+test generic_instance_retains_the_inferred_argument_after_freeze {
+    var code = 0u16;
+    let b = program("fn identity(x:T)->T where T { x } fn run()->u64 { identity(42u64) }", code.ref).unwrap();
+    var found = false;
+    for i in 0usize..b.expr_count() {
+        let v = luna_body_ir.BodyExprView<.body = b.ref> { id: luna_body_ir.ExprId.new(i.as(u32)).unwrap() }
+        let .call(.function { decl: _, arguments }) = v else { continue; }
+        std.panic.assert_eq(arguments.len(), 1usize);
+        std.panic.assert_eq(arguments.get(b.extra_slice(), 0usize).unwrap().core, TermId.TY_U64);
+        found = true;
+    }
+    std.panic.assert(found);
+}

@@ -87,6 +87,10 @@ impl:wire_tags BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote al
                 },
                 50u8 => series(tags, at, data'bitvec[0..32].as(usize), 2usize, .symbol)!,
                 56u8 => series(tags, at + 3usize + self.number(at)!, self.number(at + 1usize)!, 4usize, .ty)!,
+                57u8 => {
+                    mark(tags, at + 1usize, .env)!;
+                    series(tags, at + 2usize, self.number(at)!, 2usize, .ty)!;
+                },
                 58u8 => {
                     mark(tags, at, .decl)!;
                     mark(tags, at + 3usize, .ty)!;

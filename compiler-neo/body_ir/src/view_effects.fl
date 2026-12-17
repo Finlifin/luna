@@ -14,6 +14,7 @@ use view_types.{
     ControlExpr,
     EffectExpr,
     ErrorExpr,
+    InstanceArgs,
     LocalWriteExpr,
     MemoryExpr,
     QuoteExpr,
@@ -89,7 +90,15 @@ impl:compound Reader {
                     bindings: self.span(6usize + 2usize * n, self.count(5usize)?)?,
                 }
             },
-            57u8 => .function { decl: DeclId.new(x)?, arguments: y },
+            57u8 => {
+                let n = self.count(0usize)?;
+                let env = RuntimeEnvId.new(self.word(1usize)?)?;
+                let types = self.span(2usize, 2usize * n)?;
+                for i in 0usize..n {
+                    let _ = self.ty(2usize + i * 2usize)?;
+                }
+                .function { decl: DeclId.new(x)?, arguments: InstanceArgs { types: types, runtime: env } }
+            },
             58u8 or 59u8 => {
                 let method = self.op.raw.* == 58u8;
                 let m: ?u32 = if method { self.word(2usize)? } else { null }

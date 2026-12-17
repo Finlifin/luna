@@ -5,7 +5,7 @@
 use body_ids.{ExprId, LocalIdx, MatchPlanIdx, PatId, RawOp, WitnessIdx}
 use luna_base.{DeclId, ExtraSlice, SymId}
 use luna_pool.{FrozenConstant, SemanticPool, TypeId}
-use luna_pool.{TermId, TypeRef}
+use luna_pool.{RuntimeEnvId, TermId, TypeRef}
 use std.mem.Allocator;
 use std.prelude.*;
 
@@ -65,7 +65,7 @@ pub enum CallExpr {
     intrinsic { family: DeclId, variant: u32, checked_op: ?u32, inputs: ExtraSlice },
     dyn_cast { value: ExprId, iface: DeclId, subject: TypeRef, by_pointer: bool, env_args: ExtraSlice, env_terms: ExtraSlice },
     dyn_call { receiver: ExprId, iface: DeclId, member: DeclId, by_value: bool, arguments: ExtraSlice, bindings: ExtraSlice },
-    function { decl: DeclId, arguments: u32 },
+    function { decl: DeclId, arguments: InstanceArgs },
     method { member: DeclId, iface: DeclId, subject: TypeRef, interface_arguments: u32, method_arguments: ?u32 },
     comptime_call { decl: DeclId, statements: ExtraSlice, arguments: ExtraSlice, observations: ExtraSlice },
     planned { decl: DeclId, has_plan: bool, arguments: ExtraSlice },
@@ -202,5 +202,24 @@ impl ConstantExpr {
             .term(t) => FrozenConstant.from_term(pool, t),
             _ => null,
         }
+    }
+}
+
+-- Interned type and environment handles survive after the inference arena
+-- is gone. The list is a range of (core, env) pairs in the body's cold slab.
+pub struct InstanceArgs {
+    pub types: ExtraSlice,
+    pub runtime: RuntimeEnvId,
+}
+
+derive Clone, Copy, Eq, Debug for InstanceArgs;
+
+impl InstanceArgs {
+    pub fn len(self) -> usize = self.types.len_usize() / 2usize;
+
+    pub fn get(self, extra: Slice<u32>, index: usize) -> ?TypeRef {
+        return null while index >= self.len() or self.types.end_usize() > extra.len();
+        let offset = self.types.start_usize() + index * 2usize;
+        TypeRef.with_env(TermId.from_raw(extra[offset].*)?, RuntimeEnvId.new(extra[offset + 1usize].*)?)
     }
 }

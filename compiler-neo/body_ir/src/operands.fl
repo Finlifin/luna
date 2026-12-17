@@ -6,7 +6,7 @@
 use body_ids.{ExprId, LocalIdx, MatchPlanIdx, PatId, RawOp, RawPatOp, WitnessIdx}
 use builder.{BodyErr, BodyIrBuilder, pack2, room}
 use luna_base.{DeclId, ExtraSlice, ItemRelSpan, SymId}
-use luna_pool.{TermId, TypeRef}
+use luna_pool.{RuntimeEnvId, TermId, TypeRef}
 use std.mem.{Allocator, DecideAllocErr}
 use std.prelude.*;
 
@@ -17,6 +17,7 @@ pub enum BodyOperand {
     decl(DeclId),
     term(TermId),
     ty(TypeRef),
+    env(RuntimeEnvId),
     expr(ExprId),
     pat(PatId),
     local(LocalIdx),
@@ -35,6 +36,7 @@ impl BodyOperand {
             .decl(i) => i.raw_u32(),
             .term(i) => i.raw_u32(),
             .ty(t) => t.core.raw_u32(),
+            .env(e) => e.raw_u32(),
             .expr(i) => i.raw_u32(),
             .pat(i) => i.raw_u32(),
             .local(i) => i.raw_u32(),

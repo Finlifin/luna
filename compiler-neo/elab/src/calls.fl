@@ -348,7 +348,21 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 }
             }
         }
-        self.emit_call(n, invoke, args.as_slice(), clauses.values.as_slice(), out)
+        var selected = invoke;
+        if invoke.witness.is_none() and (not metas.is_empty() or env != RuntimeEnvId.EMPTY) {
+            let decl = target_decl.ok_or(ElabErr.InvalidCall)!;
+            var words = Vec<BodyOperand>.new();
+            words.push(.word(metas.len().as(u32)));
+            words.push(.env(env));
+            for i in 0usize..metas.len() {
+                let actual = self.unit.*.inf.freeze_to_type_ref(fc.pool, metas[i].*, self.unit.*.body.body.locals_slice().len().as(u32))! {
+                    _ => return error ElabErr.UnresolvedMandatoryObligation,
+                }
+                words.push(.ty(actual));
+            }
+            selected.callee = self.packet(n, RawOp.FUNCTION_INSTANCE, .decl(decl), words.as_slice(), self.value_type(callee))!;
+        }
+        self.emit_call(n, selected, args.as_slice(), clauses.values.as_slice(), out)
     }
 
     fn producer(*self, metas: Slice<InferTermId>) -> ?MetaId {
