@@ -130,7 +130,7 @@ fn fields(binder: *Binder, layout: ?NominalKind) -> !ElabErr TermId {
     core
 }
 
-fn header(input: UnitInput, decl: DeclId, failure: *?sigs.TypeFailure) -> #ElabEnv !ElabErr TermId {
+fn header(input: UnitInput, decl: DeclId, failure: *?sigs.TypeFailure, calls: *infra_invocations.Invocations) -> #ElabEnv !ElabErr TermId {
     let fc = ElabEnv.fcu()#;
     let worker = ElabEnv.pt()#;
     if worker.active is active? do {
@@ -140,6 +140,7 @@ fn header(input: UnitInput, decl: DeclId, failure: *?sigs.TypeFailure) -> #ElabE
     return error ElabErr.InvalidType while target.pointer_bytes() == 0u8;
     var binder = Binder.open(fc, input, decl)!;
     binder.failure = failure;
+    binder.invocations = calls;
     let owner = binder.owner;
     let attrs = infra_attrs.read(binder.ref)!;
     if owner.item_tag == .effect_def {
@@ -196,39 +197,54 @@ pub fn elaborate_decl_sig(pt: *PerThread<fc>, input: UnitInput, decl: DeclId) ->
         }
     }
     let worker = ThreadView { tid: pt.tid.*, active: pt.active_unit.* }
-    var failure: ?sigs.TypeFailure = null;
-    let result = header(input, decl, failure.ref)# {
-        ElabEnv.fcu() => fc,
-        ElabEnv.pt() => worker,
-        ElabEnv.target() => fc.target.*,
-        ElabEnv.mode() => .debug,
-    }
-    result! {
-        err => {
-            let message = err match {
-                .UnknownName => "unresolved name in declaration signature",
-                .BudgetExhausted => "recursive declaration exceeded the elaboration budget",
-                .InvalidCall => "arguments do not match the declared binder",
-                .Unsupported => "unsupported declaration kind",
-                _ => "invalid type in declaration signature",
-            }
-            if failure is at? do {
-                let file = input.for_decl(at.decl).unwrap();
-                let node = file.hir.node(at.node).unwrap();
-                let kind = file.hir.kind_name(at.node);
-                let name = fc.strings.get(node.name.unwrap_or(luna_base.SymId.EMPTY)).unwrap_or("");
-                let detail = when {
-                    at.bad_layout_abi => String<>.from_str("struct and union layout ABI must be .c"),
-                    name.is_empty() => std.fmt.format("{} ({})", message, kind),
-                    else => std.fmt.format("{} at `{}`", message, name),
+    var calls = infra_invocations.Invocations.new();
+    while true {
+        var failure: ?sigs.TypeFailure = null;
+        let result = header(input, decl, failure.ref, calls.ref)# {
+            ElabEnv.fcu() => fc,
+            ElabEnv.pt() => worker,
+            ElabEnv.target() => fc.target.*,
+            ElabEnv.mode() => .debug,
+        }
+        return result! {
+            err => {
+                if err == ElabErr.UnresolvedMandatoryObligation and calls.pending.is_some() {
+                    calls.evaluate(pt, input)#! {
+                        reason => {
+                            if not calls.diagnosed {
+                                diagnostic(input, owner.node, 5200u16, "failed to evaluate compile-time declaration signature")#;
+                            }
+                            return error reason;
+                        },
+                    }
+                    continue;
                 }
-                diagnostic(file, at.node, 5200u16, detail.as_str())#;
-            } else {
-                diagnostic(input, owner.node, 5200u16, message)#;
-            }
-            return error err;
-        },
+                let message = err match {
+                    .UnknownName => "unresolved name in declaration signature",
+                    .BudgetExhausted => "recursive declaration exceeded the elaboration budget",
+                    .InvalidCall => "arguments do not match the declared binder",
+                    .Unsupported => "unsupported declaration kind",
+                    _ => "invalid type in declaration signature",
+                }
+                if failure is at? do {
+                    let file = input.for_decl(at.decl).unwrap();
+                    let node = file.hir.node(at.node).unwrap();
+                    let kind = file.hir.kind_name(at.node);
+                    let name = fc.strings.get(node.name.unwrap_or(luna_base.SymId.EMPTY)).unwrap_or("");
+                    let detail = when {
+                        at.bad_layout_abi => String<>.from_str("struct and union layout ABI must be .c"),
+                        name.is_empty() => std.fmt.format("{} ({})", message, kind),
+                        else => std.fmt.format("{} at `{}`", message, name),
+                    }
+                    diagnostic(file, at.node, 5200u16, detail.as_str())#;
+                } else {
+                    diagnostic(input, owner.node, 5200u16, message)#;
+                }
+                return error err;
+            },
+        }
     }
+    error ElabErr.BudgetExhausted
 }
 
 pub fn elaborate_nominal_header(pt: *PerThread<fc>, input: UnitInput, decl: DeclId) -> #emit_diag !ElabErr TermId where quote fc: *Fcu {

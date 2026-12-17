@@ -1,0 +1,159 @@
+{-
+    Signature elaboration precedes the frozen impl index. A static
+    comptime call can retain a method identity when the subject is known
+    or its head is established by a lexical type requirement. Keep the
+    original receiver in the recipe, including when it is still rigid.
+-}
+use luna_base.{DeclId, SymId}
+use luna_hir.HirNodeId;
+use luna_pool.{NominalKind, RawTermTag, TermId}
+use sigs.Binder;
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+enum Evidence {
+    known(TermId),
+    category(NominalKind),
+}
+
+derive Clone, Copy for Evidence;
+
+fn from_fact(b: *Binder, fact: HirNodeId, ty: TermId, symbol: ?SymId) -> !ElabErr ?Evidence {
+    let hir = b.input.hir.*;
+    let node = hir.node(fact).unwrap();
+    let .expr(e) = node.element else { return null; }
+    let tag = hir.expr_tag(e).unwrap();
+    let fc = b.fc.*;
+    if tag == .binary and fc.strings.get(node.token.unwrap_or(SymId.EMPTY)) == "==" {
+        let left = b.child(fact, 0usize)!;
+        return null while symbol.is_some() and hir.node(left).unwrap().name != symbol;
+        let .expr(lhs) = hir.element(left).unwrap() else { return null; }
+        return null while hir.expr_tag(lhs) != .resolved_clause_param or b.resolve(left)! != ty;
+        let right = b.child(fact, 1usize)!;
+        let .expr(rhs) = hir.element(right).unwrap() else { return null; }
+        return null while not (hir.expr_tag(rhs).unwrap() matches .nf_call or .resolved_def or .path);
+        let known = b.resolve(right)!;
+        return null while infra_reflect.head(fc, known).is_none();
+        return Evidence.known(known);
+    }
+    return null while tag != .call or node.children.len != 2u32;
+    let op = b.child(fact, 0usize)!;
+    let key? = hir.node(op).unwrap().name else { return null; }
+    let category: NominalKind = fc.strings.get(key).unwrap_or("") match {
+        "is_tuple" => .product,
+        _ => return null,
+    }
+    let group? = hir.child(op, 0usize) else { return null; }
+    let member? = hir.node(group).unwrap().name else { return null; }
+    return null while fc.strings.get(member) != "predicates";
+    let root? = hir.child(group, 0usize) else { return null; }
+    let subject = b.child(fact, 1usize)!;
+    return null while symbol.is_some() and hir.node(subject).unwrap().name != symbol;
+    let .expr(argument) = hir.element(subject).unwrap() else { return null; }
+    return null while hir.expr_tag(argument) != .resolved_clause_param;
+    return null while b.resolve(root)! != TermId.TY_TYPE or b.resolve(subject)! != ty;
+    Evidence.category(category)
+}
+
+fn evidence(b: *Binder, ty: TermId, symbol: ?SymId) -> !ElabErr ?Evidence {
+    if infra_reflect.head(b.fc.*, ty).is_some() {
+        return Evidence.known(ty);
+    }
+    let hir = b.input.hir.*;
+    let item = b.owner.node.*;
+    for i in 0usize..hir.node(item).unwrap().children.len_usize() {
+        let edge = b.child(item, i)!;
+        let row = hir.node(edge).unwrap();
+        continue while not (row.element matches .clause(.requires_clause));
+        for j in 0usize..row.children.len_usize() {
+            if from_fact(b, b.child(edge, j)!, ty, symbol)! is known? do {
+                return known;
+            }
+        }
+    }
+    let parent? = b.parent() else { return null; }
+    var outer = b.nested(parent)!;
+    outer.frames = b.frames.*;
+    evidence(outer.ref, ty, symbol)
+}
+
+fn applicable(b: *Binder, proven: Evidence, candidate: TermId) -> bool {
+    let fc = b.fc.*;
+    let head? = infra_reflect.head(fc, candidate) else { return false; }
+    proven match {
+        .known(ty) => {
+            return true while ty == candidate;
+            return false while infra_reflect.head(fc, ty) != head;
+        },
+        .category(kind) => {
+            let file? = b.input.*.for_decl(head) else { return false; }
+            return false while ingest.builtin_package(file) != file.hir.pkg.*;
+            let owner? = file.owner(head) else { return false; }
+            let body? = owner.body else { return false; }
+            let binding = file.hir.node(body).unwrap();
+            let view? = binding.view else { return false; }
+            return false while view.kind != .builtin_sym;
+            let argument? = file.hir.child(body, 0usize) else { return false; }
+            let symbol? = file.hir.node(argument).unwrap().name else { return false; }
+            return false while infra_eval.builtin_kind(fc.strings.get(symbol).unwrap_or("")) != kind;
+        },
+    }
+
+    -- A constructor-only fact cannot justify an argument specialization.
+    let words = fc.pool.extra_slice(candidate);
+    return false while words.len < 2u32;
+    var bound = Vec<TermId>.new();
+    for i in 2usize..words.len_usize() {
+        let raw? = fc.pool.extra_word(candidate, i) else { return false; }
+        let formal? = TermId.from_raw(raw) else { return false; }
+        let tag = fc.pool.tag_of(formal);
+        return false while tag != RawTermTag.BOUND and tag != RawTermTag.BOUND_LARGE and tag != RawTermTag.HOLE;
+        for j in 0usize..bound.len() {
+            return false while bound[j].* == formal;
+        }
+        bound.push(formal);
+    }
+    true
+}
+
+fn lookup(b: *Binder, receiver: TermId, key: SymId, view: bool, .symbol: ?SymId = null) -> !ElabErr DeclId {
+    let fc = b.fc.*;
+    var ty = receiver;
+    while view and fc.pool.tag_of(ty) == RawTermTag.POINTER {
+        ty = TermId.from_raw(fc.pool.data_of(ty)).ok_or(ElabErr.InvalidType)!;
+    }
+    let proven = evidence(b, ty, symbol)!.ok_or(ElabErr.UnknownName)!;
+    if proven is .known(known) do {
+        if infra_reflect.head(fc, known) is nominal? do {
+            if b.member(nominal, key) is direct? do {
+                return direct;
+            }
+        }
+    }
+    var found: ?DeclId = null;
+    let input = b.input.*;
+    let count = if input.files is files? do { files.len() } else { 1usize }
+    for i in 0usize..count {
+        let file = if input.files is files? do { files[i] } else { input.hir }
+        let range = if input.ranges is ranges? do { ranges[i].* } else { input.range }
+        let owners = file.owners_slice();
+        for j in 0usize..owners.len() {
+            let row = owners[j].*;
+            continue while row.name != key;
+            continue while not (row.item_tag matches .fn_def or .fn_decl);
+            continue while not (if view { row.modifiers.is_spec } else { row.modifiers.is_comptime });
+            let local? = row.lexical_parent else { continue; }
+            let id = DeclId.new(range.start + j.as(u32)).unwrap();
+            let source? = input.for_decl(id) else { continue; }
+            let parent? = source.relocate(local) else { continue; }
+            let item? = source.owner(parent) else { continue; }
+            continue while item.item_tag != .impl_def;
+            var binder = b.nested(parent)!;
+            let subject = binder.subject()!;
+            continue while not applicable(b, proven, subject);
+            return error ElabErr.Ambiguous while found.is_some();
+            found = id;
+        }
+    }
+    found.ok_or(ElabErr.UnknownName)
+}

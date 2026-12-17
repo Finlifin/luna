@@ -336,3 +336,100 @@ test associated_family_distinguishes_trait_and_family_arguments {
     std.panic.assert_eq(p.extra_word(ty, 4usize), 1u32);
     std.panic.assert_eq(p.extra_word(ty, 6usize), TermId.TY_U8.raw_u32());
 }
+
+test inherited_type_constraint_selects_the_method_before_impl_freeze {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "struct Frame where T {} impl Frame<T> where T { pure comptime fn Slot(i: usize) -> Type { T } } struct Outer where X {} impl Outer<X> where X, requires X == Frame<u16> { fn item(*self, comptime i: usize) -> X.Slot(i); }",
+            fc.ref.strings,
+        );
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    var pt = PerThread<fc.ref>.new(0u8);
+    let key = fc.ref.strings.lookup("item").unwrap();
+    for i in 0usize..file.owner_count() {
+        continue while file.owners_slice()[i].name.* != key;
+        let sig = elaborate_decl_sig(pt.ref, input, input.decl(i).unwrap())# {
+            emit_diag(_) => std.panic.panic("constraint lookup failed"),
+        }
+        let p = fc.ref.pool;
+        let call = TermId.from_raw(p.extra_word(sig.unwrap(), 0usize).unwrap()).unwrap();
+        std.panic.assert_eq(p.tag_of(call), RawTermTag.COMPTIME_CALL);
+        std.panic.assert_eq(p.extra_word(call, 2usize), 1u32);
+        std.panic.assert_eq(p.extra_word(call, 3usize), 1u32);
+        let receiver = TermId.from_raw(p.extra_word(call, 4usize).unwrap()).unwrap();
+        std.panic.assert_eq(p.tag_of(receiver), RawTermTag.BOUND);
+        return;
+    }
+    std.panic.panic("missing method");
+}
+
+test signature_call_binds_one_value_per_clause_parameter {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "struct Pack where T {} pure comptime fn Choose(index: usize) -> Type where ...Ts: Pack<Type> { Ts[index] } fn item(comptime i: usize) -> Choose<i32, u16>(i);",
+            fc.ref.strings,
+        );
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    let sig = registered_signature(fc.ref, input, "item");
+    let p = fc.ref.pool;
+    let call = TermId.from_raw(p.extra_word(sig, 0usize).unwrap()).unwrap();
+    std.panic.assert_eq(p.tag_of(call), RawTermTag.COMPTIME_CALL);
+    std.panic.assert_eq(p.extra_word(call, 2usize), 1u32);
+    std.panic.assert_eq(p.extra_word(call, 3usize), 1u32);
+    let collected = TermId.from_raw(p.extra_word(call, 4usize).unwrap()).unwrap();
+    std.panic.assert_eq(p.tag_of(collected), RawTermTag.VAL_NOMINAL);
+    std.panic.assert_eq(p.extra_word(collected, 2usize), 2u32);
+    std.panic.assert_eq(p.extra_word(collected, 3usize), TermId.TY_I32.raw_u32());
+    std.panic.assert_eq(p.extra_word(collected, 4usize), TermId.TY_U16.raw_u32());
+}
+
+test ordinary_comptime_type_invocations_use_concrete_clause_values {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file = frontend("struct Box where T {} comptime fn Wrap() -> Type where T { Box<T> } typealias A = Wrap<u8>();", fc.ref.strings);
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    let sig = registered_signature(fc.ref, input, "A");
+    let p = fc.ref.pool;
+    std.panic.assert_eq(p.tag_of(sig), RawTermTag.NOMINAL);
+    std.panic.assert_eq(p.extra_word(sig, 2usize), TermId.TY_U8.raw_u32());
+}
+
+test distinct_calls_in_one_signature_resume_each_occurrence_once {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file = frontend("struct Cell where T {} comptime fn Wrap(T: Type) -> Type { Cell<T> } fn relay(x: Wrap(u32)) -> Wrap(u16);", fc.ref.strings);
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    let sig = registered_signature(fc.ref, input, "relay");
+    let p = fc.ref.pool;
+    let out = TermId.from_raw(p.extra_word(sig, 0usize).unwrap()).unwrap();
+    let arg = TermId.from_raw(p.extra_word(sig, 2usize).unwrap()).unwrap();
+    std.panic.assert_eq(p.tag_of(out), RawTermTag.NOMINAL);
+    std.panic.assert_eq(p.extra_word(out, 2usize), TermId.TY_U16.raw_u32());
+    std.panic.assert_eq(p.extra_word(arg, 2usize), TermId.TY_U32.raw_u32());
+}
+
+test shape_evidence_requires_the_bound_constructor_and_matching_subject {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "struct Pack where T {} pub const Product: pure comptime fn<...xs: Pack<Type>> -> Type = .Tuple'builtin; impl Product<.xs = Es> where Es: Pack<Type> { pure comptime fn At(i: usize) -> Type { Es[i] } } fn item(comptime i: usize) -> T.At(i) where T, requires Type.predicates.is_tuple(T); fn bad(comptime i: usize) -> T.At(i) where U, T, requires Type.predicates.is_tuple(U);",
+            fc.ref.strings,
+        );
+    var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    let bad = find(fc.ref, input, "bad");
+    let item = find(fc.ref, input, "item");
+    var pt = PerThread<fc.ref>.new(0u8);
+    let no_binding = elaborate_decl_sig(pt.ref, input, item)# {
+        emit_diag(_) => {},
+    }
+    std.panic.assert(no_binding matches error .UnknownName);
+    input.builtin_root = file.module;
+    let sig = registered_signature(fc.ref, input, "item");
+    let p = fc.ref.pool;
+    let output = TermId.from_raw(p.extra_word(sig, 0usize).unwrap()).unwrap();
+    std.panic.assert_eq(p.tag_of(output), RawTermTag.COMPTIME_CALL);
+    let other = elaborate_decl_sig(pt.ref, input, bad)# {
+        emit_diag(_) => {},
+    }
+    std.panic.assert(other matches error .UnknownName);
+}

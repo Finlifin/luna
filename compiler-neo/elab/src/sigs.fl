@@ -105,6 +105,7 @@ struct Binder {
     failure: ?*?TypeFailure = null,
     frames: u32 = 0u32,
     alias_args: ?Slice<TypeRef> = null,
+    invocations: ?*infra_invocations.Invocations = null,
     runtime_scope: ?*expr_runtime.RuntimeScope = null,
 
     impl use @infra_types.types;
@@ -130,6 +131,7 @@ impl Binder {
         let input? = self.input.*.for_decl(decl) else { return error ElabErr.InvalidDeclaration; }
         var child = Self.open(self.fc.*, input, decl)!;
         child.failure = self.failure.*;
+        child.invocations = self.invocations.*;
         child.depth = self.depth.* + 1u32;
         return error ElabErr.BudgetExhausted while child.depth >= 128u32;
         child
@@ -200,16 +202,14 @@ fn bind_parameters(input: UnitInput, unit: *UnitElab<>) -> !ElabErr void where q
         }
     }
     let env = fc.pool.intern_env(atoms.as_slice());
-    let empty_args = Vec<TypeRef>.new();
-    unit.result.* = fc.pool.try_instantiate(TypeRef.with_env(ret, env), empty_args.as_slice()).unwrap();
+    unit.result.* = fc.pool.try_instantiate(TypeRef.with_env(ret, env), unit.subst.as_slice()).unwrap();
     for i in 0usize..root.children.len_usize() {
         let id = hir.child(item.node, i).unwrap();
         let node = hir.node(id).unwrap();
         continue while not (node.element matches .clause(.parameter));
         let t = TermId.from_raw(fc.pool.extra_word(core, at + 2usize).ok_or(ElabErr.InvalidDeclaration)!).unwrap();
         let name = if node.name is key? do { key } else { fc.strings.lookup("self").ok_or(ElabErr.InvalidDeclaration)! }
-        let empty = Vec<TypeRef>.new();
-        let ty = fc.pool.try_instantiate(TypeRef.with_env(t, env), empty.as_slice()).unwrap();
+        let ty = fc.pool.try_instantiate(TypeRef.with_env(t, env), unit.subst.as_slice()).unwrap();
         let local = unit
             .body
             .push_local(

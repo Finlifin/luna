@@ -130,7 +130,7 @@ impl:types Binder {
                 self.frames.* -= 1u32;
                 result
             },
-            .nf_call => self.apply(id, node),
+            .nf_call => self.apply(id),
             .call => self.recipe(id, false),
             .ty_dyn => {
                 let head = self.resolve(self.child(id, 0usize)!)!;

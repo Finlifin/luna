@@ -7,7 +7,7 @@
 use infra_binders.has;
 use luna_base.{DeclId, SymId}
 use luna_hir.{HirNode, HirNodeId}
-use luna_pool.{RawTermTag, TermId}
+use luna_pool.{RawTermTag, TermId, TypeRef}
 use sigs.{Binder, reference}
 use std.prelude.*;
 use unit_elab.ElabErr;
@@ -82,39 +82,6 @@ impl:rows Binder {
         pool.error_result(term, known.as_slice())
     }
 
-    -- Inherent methods can live in a different impl block from the
-    -- caller. Headers are elaborated before the implementation index
-    -- freezes, so match the receiver's nominal declaration in source.
-    fn view_member(*self, receiver: TermId, key: SymId) -> !ElabErr DeclId {
-        let fc = self.fc.*;
-        var ty = receiver;
-        while fc.pool.tag_of(ty) == RawTermTag.POINTER {
-            ty = TermId.from_raw(fc.pool.data_of(ty)).ok_or(ElabErr.InvalidType)!;
-        }
-        let nominal = infra_reflect.head(fc, ty).ok_or(ElabErr.UnknownName)!;
-        if self.member(nominal, key) is direct? do {
-            return direct;
-        }
-        var found: ?DeclId = null;
-        let start = fc.decls.first_local().as(usize);
-        for i in start..start + fc.decls.len() {
-            let id = DeclId.new(i.as(u32)).unwrap();
-            let source? = fc.decls.source(id) else { continue; }
-            continue while source.owner.name != key or not source.owner.modifiers.is_spec;
-            let file? = self.input.*.for_decl(id) else { continue; }
-            let local? = source.owner.lexical_parent else { continue; }
-            let parent? = file.relocate(local) else { continue; }
-            let item? = file.owner(parent) else { continue; }
-            continue while item.item_tag != .impl_def;
-            var binder = self.nested(parent)!;
-            let subject = binder.subject()!;
-            continue while infra_reflect.head(fc, subject) != nominal;
-            return error ElabErr.Ambiguous while found.is_some();
-            found = id;
-        }
-        found.ok_or(ElabErr.UnknownName)
-    }
-
     fn recipe(*self, id: HirNodeId, is_view: bool) -> !ElabErr TermId {
         let input = self.input.*;
         let fc = self.fc.*;
@@ -149,7 +116,7 @@ impl:rows Binder {
                             }
                         }
                         if decl.is_none() {
-                            decl = self.view_member(declared, name)!;
+                            decl = infra_inherent.lookup(self, declared, name, true)!;
                         }
                         args.push(path);
                     }
@@ -170,11 +137,11 @@ impl:rows Binder {
                         }
                     }
                 }
-            }
-        }
-        if applied {
-            for i in 1usize..raw.children.len_usize() {
-                types.push(self.resolve(self.child(raw_head, i)!)!);
+                if not is_view and recv_tag != .resolved_module {
+                    let receiver_type = self.resolve(base)!;
+                    decl = infra_inherent.lookup(self, receiver_type, name, false, .symbol = hir.node(base).unwrap().name)!;
+                    types.push(receiver_type);
+                }
             }
         }
         for i in 1usize..call.children.len_usize() {
@@ -195,7 +162,32 @@ impl:rows Binder {
         if is_view {
             return error ElabErr.InvalidCall while not row.modifiers.is_spec;
         } else {
-            return error ElabErr.InvalidCall while not row.modifiers.is_pure or not row.modifiers.is_comptime;
+            return error ElabErr.InvalidCall while not row.modifiers.is_comptime;
+        }
+        var substitutions = Vec<TypeRef>.new();
+        let invoke = not is_view and not row.modifiers.is_pure;
+        if applied or invoke {
+            var positional = Vec<TermId>.new();
+            var names = Vec<SymId>.new();
+            var named = Vec<TermId>.new();
+            var values = Vec<TypeRef>.new();
+            if applied {
+                self.actuals(raw_head, positional.ref, names.ref, named.ref)!;
+            }
+            self
+                .bind_arguments(
+                    binder.ref,
+                    row.node,
+                    false,
+                    positional.as_slice(),
+                    names.as_slice(),
+                    named.as_slice(),
+                    values.ref,
+                    substitutions.ref,
+                )!;
+            for i in 0usize..values.len() {
+                types.push(values.get(i).unwrap().core);
+            }
         }
         let scope = binder.input.hir;
         var count = 0usize;
@@ -212,13 +204,23 @@ impl:rows Binder {
                 let sort = binder.domain_sort(child, item);
                 let actual = fc.pool.sort(arg);
                 return error ElabErr.InvalidType while (sort == 0u32 and actual != .ty) or (sort == 2u32 and actual != .runtime_val);
+                if invoke {
+                    return error ElabErr.InvalidType while actual == .runtime_val;
+                    substitutions.push(TypeRef.pure_core(arg));
+                }
             }
             count += 1usize;
         }
         return error ElabErr.InvalidCall while args.len() != count;
         let expression? = binder.expression(row.node, 0usize) else { return error ElabErr.InvalidType; }
-        let domain = binder.result_type(expression)!;
+        let raw_domain = binder.result_type(expression)!;
+        let domain = if substitutions.is_empty() { raw_domain } else { fc.pool.subst_term(raw_domain, substitutions.as_slice()).core }
         return error ElabErr.InvalidType while is_view and domain != TermId.TY_MEMORY_VIEW;
+        if invoke {
+            let calls = self.invocations.*.ok_or(ElabErr.InvalidCall)!;
+            let site = infra_invocations.Site { caller: self.decl.*, expression: id, callee: d, domain: domain }
+            return calls.demand(site, substitutions.as_slice(), args.as_slice());
+        }
         var words = Vec<u32>.new();
         words.push(d.raw_u32());
         words.push(domain.raw_u32());

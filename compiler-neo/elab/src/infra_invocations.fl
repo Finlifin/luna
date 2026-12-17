@@ -1,0 +1,93 @@
+{-
+    Header binding is synchronous. If a result requires an ordinary
+    comptime invocation, return to the caller that owns PerThread and
+    resume this header with the answer. Replay is local to this single
+    walk and indexed by occurrence, never by a shared memoization key.
+-}
+use input.UnitInput;
+use luna_base.{DeclId, emit_diag}
+use luna_comptime.VmBudget;
+use luna_fcu.{Fcu, Observation, PerThread}
+use luna_hir.HirNodeId;
+use luna_pool.{TermId, TypeRef}
+use std.prelude.*;
+use unit_elab.{ElabErr, UnitElab}
+
+struct Site {
+    caller: DeclId,
+    expression: HirNodeId,
+    callee: DeclId,
+    domain: TermId,
+}
+
+derive Copy, Clone, Eq for Site;
+
+struct Answer {
+    site: Site,
+    value: TermId,
+}
+
+derive Copy, Clone for Answer;
+
+struct Invocations {
+    done: Vec<Answer>,
+    substitutions: Vec<TypeRef>,
+    args: Vec<TermId>,
+    pending: ?Site = null,
+    diagnosed: bool = false,
+    cursor: usize = 0usize,
+    remaining: u64 = 10000000u64,
+}
+
+impl Invocations {
+    fn new() -> Self {
+        Self { done: Vec<Answer>.new(), substitutions: Vec<TypeRef>.new(), args: Vec<TermId>.new() }
+    }
+
+    fn demand(*self, site: Site, substitutions: Slice<TypeRef>, args: Slice<TermId>) -> !ElabErr TermId {
+        let i = self.cursor.*;
+        self.cursor.* += 1usize;
+        if self.done.get(i) is answer? do {
+            return error ElabErr.InvalidDeclaration while answer.site != site;
+            return answer.value;
+        }
+        return error ElabErr.BudgetExhausted while self.remaining.* == 0u64;
+        self.pending.* = site;
+        self.substitutions.truncate(0usize);
+        self.args.truncate(0usize);
+        self.substitutions.extend_from_slice(substitutions);
+        self.args.extend_from_slice(args);
+        error ElabErr.UnresolvedMandatoryObligation
+    }
+
+    fn evaluate(*self, pt: *PerThread<fc>, source: UnitInput) -> #emit_diag !ElabErr void where quote fc: *Fcu {
+        let site = self.pending.*.ok_or(ElabErr.InvalidDeclaration)!;
+        let d = site.callee;
+        let input = source.for_decl(d).ok_or(ElabErr.InvalidDeclaration)!;
+        let owner = input.owner(d).ok_or(ElabErr.InvalidDeclaration)!;
+        return error ElabErr.InvalidCall while owner.body.is_none();
+        pt.observe(Observation.new(.src_body_hash, d.raw_u32().as(u64), owner.body_hash));
+        var unit = UnitElab<>.new(d);
+        unit.ref.subst.extend_from_slice(self.substitutions.as_slice());
+        sigs.bind_parameters<fc>(input, unit.ref)!;
+        let result = TypeRef.pure_core(site.domain);
+        unit.result = result;
+        unit.expected = site.domain;
+        let value = exprs.elaborate_body(pt, input, unit.ref)#! {
+            err => {
+                self.diagnosed.* = true;
+                return error err;
+            },
+        }
+        let freeze.Frozen { body, keys } = freeze.freeze<fc>(unit, value)!;
+        return error ElabErr.FreezeFailed while not keys.is_empty();
+        var budget = VmBudget.default_budget();
+        budget.max_steps = self.remaining.*;
+        let term = infra_eval.eval_frozen(pt, body.ref, self.args.as_slice(), budget.ref)#!;
+        return error ElabErr.InvalidType while site.domain == TermId.TY_TYPE and fc.pool.sort(term) != .ty;
+        self.remaining.* = budget.max_steps.saturating_sub(1u64);
+        self.done.push(Answer { site: site, value: term });
+        self.pending.* = null;
+        self.cursor.* = 0usize;
+    }
+}
