@@ -2758,7 +2758,7 @@ impl Resolver {
 
     fn function_value(*self, s: Input, decls: Slice<Declaration>, target: usize) -> usize {
         let d = decls[target].*;
-        if d.c_abi or d.row.is_some() or d.clause.is_some() or d.view.is_some() {
+        if d.c_abi or d.clause.is_some() or d.view.is_some() {
             s.reject(self.p.*, "function value requires a closed signature without return views");
         }
         let types = Vec<ValueType>.new();
@@ -2770,7 +2770,7 @@ impl Resolver {
             types.push(self.params[d.first + j].*);
         }
         types.push(d.result);
-        let ty = self.scope.*.function_type(types, d.is_pure, d.is_unsafe);
+        let ty = self.scope.*.function_type(types, d.is_pure, d.is_unsafe, d.row);
         let .function(id) = ty else { std.process.abort(); }
         self.body.emit(.function(target, id))
     }
@@ -2783,7 +2783,7 @@ impl Resolver {
 
     fn indirect(*self, s: Input, decls: Slice<Declaration>, value: usize, depth: usize) -> usize {
         let id? = self.scope.*.callable_signature(self.body.types[value].*) else { s.reject(self.p.*, "expected a function value"); }
-        let .function(_, dangerous) = self.scope.*.definitions[id].origin.* else { std.process.abort(); }
+        let .function(_, dangerous, row) = self.scope.*.definitions[id].origin.* else { std.process.abort(); }
         self.check_safety(s, dangerous);
         let count = self.scope.*.definitions[id].args.len() - 1usize;
         let args = Vec<usize>.new();
@@ -2808,7 +2808,15 @@ impl Resolver {
         for j in 0usize..count {
             self.body.args.push(args[j].*);
         }
-        self.body.emit(.indirect(value, first, count, self.scope.*.definitions[id].args[count].*))
+        let result = self.body.emit(.indirect(value, first, count, self.scope.*.definitions[id].args[count].*));
+        if row.is_some() {
+            let _ = take(s, self.p, "#");
+            if decls[self.function_index.*].row.* != row {
+                s.reject(self.p.*, "missing compatible operation handler");
+            }
+            self.check_abort();
+        }
+        result
     }
 
     -- A request immediately enclosed by a total direct handler needs
@@ -2847,8 +2855,7 @@ impl Resolver {
         }
         let slot = EffectSlot.intern(self.scope.*, self.files.*, s, self.p.*, id, inputs);
         let result = self.scope.*.effect_slots[slot].result.*;
-        expect(s, self.p, "#");
-        if not take(s, self.p, "{") {
+        if not take(s, self.p, "#") or not take(s, self.p, "{") {
             let active? = decls[self.function_index.*].row.* else { s.reject(self.p.*, "unhandled operation"); }
             if active != slot {
                 s.reject(self.p.*, "operation outside declared row");
@@ -2924,8 +2931,7 @@ impl Resolver {
 
     fn dispatch(*self, s: Input, decls: Slice<Declaration>, target: usize, args: Slice<usize>, result: ValueType, row: ?usize) -> usize {
         let slot? = row else { return self.body.call(target, args, result); }
-        expect(s, self.p, "#");
-        if not take(s, self.p, "{") {
+        if not take(s, self.p, "#") or not take(s, self.p, "{") {
             let active? = decls[self.function_index.*].row.* else { s.reject(self.p.*, "missing operation handler"); }
             if active != slot {
                 s.reject(self.p.*, "incompatible effect row");
@@ -5742,7 +5748,7 @@ fn check_purity(
                 },
                 .indirect(value, _, _, _) => {
                     let id? = scope.callable_signature(body.types[value].*) else { std.process.abort(); }
-                    let .function(is_pure, _) = scope.definitions[id].origin.* else { std.process.abort(); }
+                    let .function(is_pure, _, _) = scope.definitions[id].origin.* else { std.process.abort(); }
                     if not is_pure {
                         s.reject(d.start, "indirect call lacks purity guarantee");
                     }
@@ -6110,7 +6116,7 @@ fn check_outcomes(
                     },
                     .indirect(value, start, n, _) => {
                         let id? = scope.callable_signature(body.types[value].*) else { std.process.abort(); }
-                        let .function(clean, dangerous) = scope.definitions[id].origin.* else { std.process.abort(); }
+                        let .function(clean, dangerous, _) = scope.definitions[id].origin.* else { std.process.abort(); }
                         continue while clean;
                         changed = merge_effects(ambient[i], UNKNOWN, s, limits, j) or changed;
 

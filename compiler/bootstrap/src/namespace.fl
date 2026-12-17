@@ -202,7 +202,7 @@ pub enum Prefix {
     associated(usize),
     invocation(usize),
     captured(Argument),
-    function(bool, bool),
+    function(bool, bool, ?usize),
     negative,
     literal,
     fallible,
@@ -222,7 +222,7 @@ enum TypeHead {
     contextual(usize),
     associated(?usize, usize),
     invocation(usize, usize),
-    function(bool, bool),
+    function(bool, bool, ?usize),
     literal(Argument),
     fallible,
     pointer,
@@ -247,7 +247,7 @@ impl TypeNode {
             .projected_call(id) => return .projected_call(id),
             .associated(id) => return .associated(null, id),
             .captured(value) => return .literal(value),
-            .function(is_pure, is_unsafe) => return .function(is_pure, is_unsafe),
+            .function(is_pure, is_unsafe, row) => return .function(is_pure, is_unsafe, row),
             _ => {},
         }
         return .fallible while self.prefix.* == Prefix.fallible;
@@ -459,14 +459,33 @@ impl TypeUse {
                 break while take(s, p.ref, ")");
                 expect(s, p.ref, ",");
             }
-            if take(s, p.ref, "->") and not take(s, p.ref, "void") {
+            let explicit = take(s, p.ref, "->");
+            var row: ?usize = null;
+            if explicit and take(s, p.ref, "#") {
+                let list = take(s, p.ref, "[");
+                if not list or not take(s, p.ref, "]") {
+                    if is_pure {
+                        s.reject(p, "effectful pure callback");
+                    }
+                    row = p;
+                    let operation = TypeUse.empty();
+                    p = operation.expression(s, p, depth + 1usize);
+                    if list {
+                        let _ = take(s, p.ref, ",");
+                        expect(s, p.ref, "]");
+                    }
+                }
+            }
+            if explicit and not take(s, p.ref, "void") {
                 p = self.expression(s, p, depth + 1usize);
             } else {
                 self.nodes.push(TypeNode { labels: Vec<?usize>.new(), pos: p, path: String.new(), arity: 0usize, prefix: .unit });
             }
             self
                 .nodes
-                .push(TypeNode { labels: Vec<?usize>.new(), pos: offset, path: String.new(), arity: arity, prefix: .function(is_pure, is_unsafe) });
+                .push(
+                    TypeNode { labels: Vec<?usize>.new(), pos: offset, path: String.new(), arity: arity, prefix: .function(is_pure, is_unsafe, row) },
+                );
             return p;
         }
         if take(s, p.ref, "!") {
@@ -692,12 +711,24 @@ impl TypeUse {
                         _ => Argument.type_value(scope.contextual(context, inner)),
                     }
                 },
-                .function(is_pure, is_unsafe) => {
+                .function(is_pure, is_unsafe, row) => {
                     let signature = Vec<ValueType>.new();
                     for j in base..stack.len() {
                         signature.push(stack[j].*.as_type(s, node.pos.*));
                     }
-                    Argument.type_value(scope.function_type(signature, is_pure, is_unsafe))
+                    let slot: ?usize = row match {
+                        pos? => {
+                            var cursor = pos;
+                            let operation = TypeUse.parse(s, cursor.ref);
+                            let receiver: ?usize = subject match {
+                                .nominal(id)? => id,
+                                _ => null,
+                            }
+                            EffectSlot.bind(scope, files, owner, parent, args, receiver, operation.ref)
+                        },
+                        null => null,
+                    }
+                    Argument.type_value(scope.function_type(signature, is_pure, is_unsafe, slot))
                 },
                 .optional => Argument.type_value(.optional(scope.wrapper(Origin.optional, stack[base].*.as_type(s, node.pos.*)))),
                 .pointer => Argument.type_value(.pointer(scope.wrapper(Origin.pointer, stack[base].*.as_type(s, node.pos.*)))),
@@ -853,7 +884,7 @@ fn pascal(name: str) -> bool {
 
 pub enum Origin {
     contextual(usize, usize),
-    function(bool, bool),
+    function(bool, bool, ?usize),
     product,
     fallible,
     pointer,
@@ -866,15 +897,15 @@ derive Clone, Copy, Eq for Origin;
 impl Origin {
     fn callable(self) -> bool {
         self match {
-            .function(_, _) => true,
+            .function(_, _, _) => true,
             _ => false,
         }
     }
 
     fn accepts(self, source: Origin) -> bool {
-        let .function(required, guarded) = self else { return false; }
-        let .function(provided, dangerous) = source else { return false; }
-        (not required or provided) and (guarded or not dangerous)
+        let .function(required, guarded, row) = self else { return false; }
+        let .function(provided, dangerous, actual) = source else { return false; }
+        row == actual and (not required or provided) and (guarded or not dangerous)
     }
 }
 
@@ -2173,8 +2204,8 @@ impl Namespace {
     }
 
     -- Store inputs in order followed by the single result, including void.
-    fn function_type(*self, args: Vec<ValueType>, is_pure: bool, is_unsafe: bool) -> ValueType {
-        let kind = Origin.function(is_pure, is_unsafe);
+    fn function_type(*self, args: Vec<ValueType>, is_pure: bool, is_unsafe: bool, row: ?usize) -> ValueType {
+        let kind = Origin.function(is_pure, is_unsafe, row);
         for i in 0usize..self.definitions.len() {
             let d = self.definitions[i];
             continue while d.origin.* != kind or d.args.len() != args.len();
@@ -2456,8 +2487,15 @@ impl Namespace {
                     let ty? = self.substitute(files, self.definitions[id].args[j].*, bindings) else { return null; }
                     args.push(ty);
                 }
-                let .function(is_pure, is_unsafe) = self.definitions[id].origin.* else { std.process.abort(); }
-                self.function_type(args, is_pure, is_unsafe)
+                let .function(is_pure, is_unsafe, row) = self.definitions[id].origin.* else { std.process.abort(); }
+                let applied = row match {
+                    index? => {
+                        let op = self.operations[self.effect_slots[index].operation.*];
+                        EffectSlot.apply(self, files, files[op.owner.*].input(), op.start.*, row, bindings)
+                    },
+                    null => null,
+                }
+                self.function_type(args, is_pure, is_unsafe, applied)
             },
             .pointer(id) => {
                 let inner? = self.substitute(files, self.definitions[id].args[0usize].*, bindings) else { return null; }

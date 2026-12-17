@@ -360,6 +360,12 @@ pub fn make() -> Data { Data { x: 40, y: 2 } }
 pub fn read(p: *Data) -> i32 { p.x.* + p.y.* }
 """
 
+EFFECT_CALLBACK = """effect ask(value: i32) -> i32;
+fn produce(value: i32) -> #ask i32 { ask(value)# }
+fn relay(f: fn(i32) -> #ask i32) -> #ask i32 { f(21)# }
+fn main() -> i32 { relay(produce)# { ask(x) => x + x, } }
+"""
+
 ERROR_VIEW = """enum ReadErr { Empty, Invalid }
 pub fn wrap(p: *i32) -> !ReadErr &p *i32 { p }
 fn main() -> i32 {
@@ -1631,6 +1637,14 @@ fn main() -> i32 { take(42, .flag = false) }
     "ct_text_defer": ('pure comptime fn Pick(k: str) -> Type { i32 } fn get(comptime k: str, x: defer Pick(k)) -> defer Pick(k) { x } fn main() -> i32 { get("xy", 42) }', 42),
     "newtype_nested": ("newtype A = i32; newtype B = A; fn main() -> i32 { 42.as(A).as(B).as(A).as(i32) }", 42),
     "newtype_pointer": ("newtype Borrow = *i32; fn main() -> i32 { let a = 42; a.ref.as(Borrow).as(*i32).* }", 42),
+    "callback_effect_forward": (EFFECT_CALLBACK, 42),
+    "callback_effect_row": (EFFECT_CALLBACK.replace("#ask", "#[ask]"), 42),
+    "callback_effect_generic": (EFFECT_CALLBACK.replace("i32) -> i32;", "T) -> T where T;").replace("#ask", "#ask<i32>"), 42),
+    "callback_effect_wrong": ("effect other(x: i32) -> i32; " + EFFECT_CALLBACK.replace("fn(i32) -> #ask", "fn(i32) -> #other"), None),
+    "callback_effect_erased": (EFFECT_CALLBACK.replace("fn(i32) -> #ask", "fn(i32) ->").replace("f(21)#", "f(21)"), None),
+    "callback_effect_implicit": (EFFECT_CALLBACK.replace("f(21)#", "f(21) + 1").replace("ask(value)#", "ask(value)"), 43),
+    "callback_effect_unhandled": (EFFECT_CALLBACK.replace(" -> #ask i32 { f(21)#", " -> i32 { f(21)").replace("relay(produce)# { ask(x) => x + x, }", "relay(produce)"), None),
+    "callback_effect_direct": (EFFECT_CALLBACK.replace("fn relay", "fn outer(v: i32) -> #ask i32 { produce(v) + 1 } fn relay").replace("relay(produce)", "relay(outer)"), 43),
     "newtype_scalar": ("newtype Key = u64; fn read(x: Key) -> u64 { x.as(u64) } fn main() -> i32 { read(42u64.as(Key)).as(i32) }", 42),
     "newtype_method": ("newtype Key = i32; impl Key { fn read(self) -> i32 { self.as(i32) } } fn main() -> i32 { 42.as(Key).read() }", 42),
     "newtype_generic": ("newtype Key<T> = T; fn read(x: Key<i32>) -> i32 { x.as(i32) } fn main() -> i32 { read(42.as(Key<i32>)) }", 42),

@@ -172,7 +172,7 @@ fn nominal_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: S
     let args = scope.definitions[id].args;
     let kind = scope.definitions[id].origin.*;
     if kind.callable() {
-        let .function(is_pure, is_unsafe) = kind else { std.process.abort(); }
+        let .function(is_pure, is_unsafe, row) = kind else { std.process.abort(); }
         if is_unsafe {
             byte(h, 54u8);
         }
@@ -186,6 +186,10 @@ fn nominal_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: S
         for i in 0usize..n {
             byte(h, 2u8); -- Runtime sort
             type_term(h, scope, files, packages, args[i].*);
+        }
+        row match {
+            id? => effect_prefix(h, scope, files, packages, id),
+            null => {},
         }
         type_term(h, scope, files, packages, args[n].*);
         return;
@@ -687,6 +691,25 @@ fn link_digest(root: Digest) -> Digest {
 
 -- The effect term commits to the result as well as the operation. The
 -- hidden ABI slot uses a separate key for dispatch by applied arguments.
+fn effect_prefix(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, id: usize) {
+    let slot = scope.effect_slots[id];
+    let op = scope.operations[slot.operation.*];
+    var p = op.start.*;
+    let name = identifier(files[op.owner.*].input(), p.ref);
+    let member = Sha256.new();
+    declaration(member.ref, scope, files, packages, op.owner.*, name, 14u8, .group = op.group.*);
+    let count = slot.inputs.len().as(u32).to_le_bytes();
+    member.update(count.as_slice());
+    for j in 0usize..slot.inputs.len() {
+        argument_term(member.ref, scope, files, packages, slot.inputs[j].*);
+    }
+    byte(h, 17u8);
+    let size = 1u32.to_le_bytes();
+    h.update(size.as_slice());
+    let hash = member.finalize();
+    h.update(hash.as_slice());
+}
+
 pub fn evidence(scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, id: usize, result: ValueType) -> Tuple<Digest, Digest> {
     let slot = scope.effect_slots[id];
     let op = scope.operations[slot.operation.*];
@@ -694,15 +717,11 @@ pub fn evidence(scope: *Namespace, files: Slice<Source>, packages: Slice<Package
     let name = identifier(files[op.owner.*].input(), p.ref);
     let identity = Sha256.new();
     declaration(identity.ref, scope, files, packages, op.owner.*, name, 14u8, .group = op.group.*);
-    let member = Sha256.new();
-    declaration(member.ref, scope, files, packages, op.owner.*, name, 14u8, .group = op.group.*);
     let count = slot.inputs.len().as(u32).to_le_bytes();
-    member.update(count.as_slice());
     let args = Sha256.new();
     args.update_str("FLURRY_EFFECT_ARGUMENTS_V1");
     args.update(count.as_slice());
     for j in 0usize..slot.inputs.len() {
-        argument_term(member.ref, scope, files, packages, slot.inputs[j].*);
         argument_term(args.ref, scope, files, packages, slot.inputs[j].*);
     }
     var key = 0u64;
@@ -714,11 +733,7 @@ pub fn evidence(scope: *Namespace, files: Slice<Source>, packages: Slice<Package
     }
     let hidden = node("evidence", [identity.finalize(), atom(std.fmt.format("{}", key).as_str()), atom("\0")]);
     let row = Sha256.new();
-    byte(row.ref, 17u8);
-    let size = 1u32.to_le_bytes();
-    row.update(size.as_slice());
-    let hash = member.finalize();
-    row.update(hash.as_slice());
+    effect_prefix(row.ref, scope, files, packages, id);
     type_term(row.ref, scope, files, packages, result);
     (node("effects", [row.finalize()]), hidden)
 }

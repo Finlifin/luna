@@ -347,6 +347,13 @@ fn lower(
                         args.push(values[body.args[first + j].*].*.unwrap());
                     }
 
+                    let signature? = program.scope.callable_signature(body.types[index].*) else { return error LlvmErr.Malformed; }
+                    let .function(_, _, row) = program.scope.definitions[signature].origin.* else { return error LlvmErr.Malformed; }
+                    if row.is_some() {
+                        args.push(f.parameter(offset)!);
+                        args.push(f.parameter(offset + 1u32)!);
+                    }
+
                     -- The resolver checked each operand against the function type.
                     -- All first-class targets use the same runtime fastcc ABI.
                     if result == ValueType.unit {
