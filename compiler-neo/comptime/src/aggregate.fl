@@ -50,11 +50,10 @@ impl:aggregate Vm {
             }
             return self.arena.aggregate(l.kind, i.ty, u32.MAX, values.as_slice());
         }
-        if op == 18u8 or op == 20u8 {
-            let value = self.get(f, if op == 18u8 { i.x } else { i.y })!;
+        if op == 18u8 {
+            let value = self.get(f, i.x)!;
             let fields = [value];
-            let label = if op == 20u8 and i.x == 1u32 { i.ty.raw_u32() } else { u32.MAX }
-            return self.arena.aggregate(if op == 18u8 { ArenaObjKind.OPTIONAL } else { ArenaObjKind.ERROR_RESULT }, i.ty, label, fields.as_slice());
+            return self.arena.aggregate(ArenaObjKind.OPTIONAL, i.ty, u32.MAX, fields.as_slice());
         }
         let kind = op match {
             45u8 => ArenaObjKind.TUPLE,

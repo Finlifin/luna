@@ -17,7 +17,13 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
         var count = 0usize;
         op match {
             18u8 or 38u8 or 39u8 or 53u8..=55u8 or 63u8 or 75u8 or 88u8 or 165u8 or 166u8 => self.visit(x)#!,
-            20u8 or 28u8 or 30u8 or 91u8 or 118u8..=126u8 or 157u8 => self.visit(y)#!,
+            20u8 => {
+                self.visit(y)#!;
+                let child? = ExprId.new(y) else { return error ComptimeErr.InvalidBody; }
+                let ty? = self.body.*.ty_of(child) else { return error ComptimeErr.InvalidBody; }
+                tail.push(ty.core.raw_u32());
+            },
+            28u8 or 30u8 or 91u8 or 118u8..=126u8 or 157u8 => self.visit(y)#!,
             31u8 => {
                 self.visit(x)#!;
                 i.y = self.extra(start)!;

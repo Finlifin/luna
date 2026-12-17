@@ -27,6 +27,7 @@ struct Vm {
     spent: u64 = 0u64,
     replayable: bool = true,
 
+    impl use @errors.error_values;
     impl use @closures.environment;
     impl use @floating.floating;
     impl use @wide.wide;
@@ -210,7 +211,9 @@ impl Vm {
                 let src = self.get(f, y)!;
                 self.convert_numeric(src, i.ty)
             },
-            18u8 or 20u8 or 31u8 or 45u8..=55u8 or 127u8..=129u8 or 158u8 => self.collection(f, i, tail),
+            20u8 => self.error_result(f, i, tail),
+            233u8 or 234u8 => self.error_test(f, i),
+            18u8 or 31u8 or 45u8..=55u8 or 127u8..=129u8 or 158u8 => self.collection(f, i, tail),
             118u8..=126u8 => {
                 let operand = self.get(f, y)!;
                 let id? = operand.as_term_id() else { return error ComptimeErr.InvalidValue; }

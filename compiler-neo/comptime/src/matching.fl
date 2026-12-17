@@ -15,8 +15,11 @@ use tier0.Walk;
 use val.ComptimeVal;
 
 impl:decisions Walk<A, a> where A :- Allocator, quote a: lift *A {
-    fn dispatch(*self, i: Inst) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
-        self.visit(i.x)#!;
+    fn dispatch(*self, i: Inst, .fallback: bool = false) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
+        let payload = i.op == 162u8;
+        if not payload {
+            self.visit(i.x)#!;
+        }
         return while self.flow.* != 0u8;
         let b = self.body.*;
         let id? = MatchPlanIdx.new(self.extra(i.y.as(usize))!) else { return error ComptimeErr.InvalidBody; }
@@ -47,8 +50,18 @@ impl:decisions Walk<A, a> where A :- Allocator, quote a: lift *A {
             var next = end;
             node.kind match {
                 .fail => {
-                    return error ComptimeErr.NonExhaustiveMatch while direct;
-                    let _ = self.jump(FAIL, 0u32, 0u32)!;
+                    if payload {
+                        if fallback {
+                            return while direct;
+                            exits.push(self.jump(JUMP, 0u32, 0u32)!);
+                        } else {
+                            self.finish(i.x)!;
+                            return while direct;
+                        }
+                    } else {
+                        return error ComptimeErr.NonExhaustiveMatch while direct;
+                        let _ = self.jump(FAIL, 0u32, 0u32)!;
+                    }
                 },
                 .leaf_arm => {
                     let reg = b.arms_slice()[raw.as(usize)].body.*.raw_u32();
@@ -80,6 +93,9 @@ impl:decisions Walk<A, a> where A :- Allocator, quote a: lift *A {
                     operands.push(op.raw.as(u32));
                     operands.push(raw);
                     operands.push(hi);
+                    if payload {
+                        operands.push(0u32);
+                    }
                     var offset = 0usize;
                     var subject = i.x;
                     while offset < node.path.len_usize() {

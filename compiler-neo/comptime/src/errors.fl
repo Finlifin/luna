@@ -1,0 +1,124 @@
+use arena.ArenaObjKind;
+use bytecode.{FALSE_JUMP, Inst, JUMP, MATCH_BIND}
+use engine.{ComptimeErr, comptime_host_observe, comptime_side_effect}
+use kernel.{Frame, Vm}
+use luna_body_ir.{PatId, RawPatOp}
+use std.mem.Allocator;
+use std.prelude.*;
+use tier0.Walk;
+use val.ComptimeVal;
+
+const LABEL: u8 = 233u8;
+const PAYLOAD: u8 = 234u8;
+
+impl:errors Walk<A, a> where A :- Allocator, quote a: lift *A {
+    fn catch_body(*self, i: Inst, at: usize, save: bool) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
+        let raw = self.extra(at)!;
+        let reg = self.extra(at + 1usize)!;
+        return while reg == u32.MAX or self.flow.* != 0u8;
+        let id? = PatId.new(raw) else { return error ComptimeErr.InvalidBody; }
+        let op? = self.body.*.pat_op(id) else { return error ComptimeErr.InvalidBody; }
+        if op != RawPatOp.WILD {
+            let bits = self.body.*.pat_data(id).unwrap();
+            let tail = [op.raw.as(u32), bits'bitvec[0..32].as(u32), bits'bitvec[32..64].as(u32)];
+            self.issue(Inst { op: MATCH_BIND, dst: i.dst, x: i.x }, tail.as_slice())#!;
+        }
+        self.visit(reg)#!;
+        if save {
+            self.copy(i.dst, reg)!;
+        }
+    }
+
+    fn error_control(*self, i: Inst) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
+        self.visit(i.x)#!;
+        return while self.flow.* != 0u8;
+        let empty = Vec<u32>.new();
+        let start = i.y.as(usize);
+        let query = Inst { op: LABEL, dst: i.dst, x: i.x, y: u32.MAX }
+        self.issue(query, empty.as_slice())#!;
+        let unwrapped = Inst { op: PAYLOAD, dst: i.dst, x: i.x, ty: i.ty }
+        var exits = Vec<u32>.new();
+        if self.vm.* is machine? do {
+            if (machine.truth(self.frame.*, i.dst)!) {
+                return self.issue(unwrapped, empty.as_slice())#;
+            }
+        } else {
+            let failed = self.jump(FALSE_JUMP, i.dst, 0u32)!;
+            self.issue(unwrapped, empty.as_slice())#!;
+            exits.push(self.jump(JUMP, 0u32, 0u32)!);
+            self.patch(failed)!;
+        }
+        if i.op == 161u8 {
+            self.finish(i.x)!;
+        } else {
+            self.catch_body(i, start, false)#!;
+            return while self.flow.* != 0u8;
+            let fallback = self.extra(start + 3usize)! != u32.MAX;
+            let n = self.extra(start + 4usize)!.as(usize);
+            var finished = false;
+            var accepts = Vec<u32>.new();
+            for j in 0usize..n {
+                let p = start + 5usize + j * 2usize;
+                let tag = self.extra(p)!;
+                continue while self.extra(p + 1usize)! == u32.MAX;
+                self.issue(Inst { op: LABEL, dst: i.dst, x: i.x, y: tag }, empty.as_slice())#!;
+                var skip = 0u32;
+                if self.vm.* is vm? do {
+                    let matched = vm.truth(self.frame.*, i.dst)!;
+                    continue while not matched;
+                } else {
+                    skip = self.jump(FALSE_JUMP, i.dst, 0u32)!;
+                }
+                self.dispatch(Inst { op: 162u8, dst: i.dst, x: i.x, y: (p + 1usize).as(u32), ty: i.ty }, .fallback = fallback)#!;
+                if self.vm.is_some() {
+                    finished = true;
+                    break;
+                }
+                accepts.push(self.jump(JUMP, 0u32, 0u32)!);
+                self.patch(skip)!;
+            }
+            if not fallback and not finished {
+                self.finish(i.x)!;
+            }
+            for j in 0usize..accepts.len() {
+                self.patch(accepts.get(j).unwrap())!;
+            }
+            if fallback {
+                self.catch_body(i, start + 2usize, true)#!;
+            }
+        }
+        for j in 0usize..exits.len() {
+            self.patch(exits.get(j).unwrap())!;
+        }
+    }
+}
+
+impl:error_values Vm {
+    fn error_test(*self, f: Frame, i: Inst) -> !ComptimeErr ComptimeVal {
+        let obj = self.object(self.get(f, i.x)!)!;
+        let r = self.arena.row(obj)!;
+        return error ComptimeErr.InvalidValue while r.kind != ArenaObjKind.ERROR_RESULT;
+        return ComptimeVal.from_bool(r.aux == i.y) while i.op == LABEL;
+        let payload = self.arena.field(obj, 0usize)!;
+        self.unpack(payload, i.ty)
+    }
+
+    fn error_result(*self, f: Frame, i: Inst, tail: Slice<u32>) -> !ComptimeErr ComptimeVal {
+        let value = self.get(f, i.y)!;
+        var payload = value;
+        var label = u32.MAX;
+        if i.x == 1u32 {
+            return error ComptimeErr.InvalidBody while tail.len() != 1usize;
+            label = tail[0usize].*;
+        }
+        if i.x == 2u32 or i.x == 3u32 {
+            let object = self.object(value)!;
+            let r = self.arena.row(object)!;
+            return error ComptimeErr.InvalidValue while r.kind != ArenaObjKind.ERROR_RESULT;
+            label = r.aux;
+            payload = self.arena.field(object, 0usize)!;
+        }
+        let values = [payload];
+        self.arena.aggregate(ArenaObjKind.ERROR_RESULT, i.ty, label, values.as_slice())
+    }
+}
