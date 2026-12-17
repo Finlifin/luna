@@ -132,6 +132,9 @@ impl:types Binder {
             }
             position += 1u32;
         }
+        if self.self_projection(name)! is projection? do {
+            return projection;
+        }
         let id? = self.parent() else { return null; }
         var outer = self.nested(id)!;
         outer.frames = self.frames.*;

@@ -108,7 +108,39 @@ impl:scopes Binder {
         fc.pool.alloc_term(RawTermTag.RUNTIME_GLOBAL, id.raw_u32())
     }
 
+    -- A trait member can name its own associated declarations before any
+    -- implementation has been selected. Preserve that projection under
+    -- rigid Self, including the enclosing trait's arguments.
+    fn self_projection(*self, name: SymId) -> !ElabErr ?TermId {
+        return null while self.owner.item_tag.* != .trait_def;
+        let iface = self.decl.*;
+        let member? = self.member(iface, name) else { return null; }
+        let input = self.input.*;
+        let item = input.owner(member).ok_or(ElabErr.InvalidDeclaration)!;
+        return null while item.item_tag != .assoc_decl;
+        var declaration = self.nested(member)!;
+        let domain = declaration.resolve(declaration.expression(item.node, 0usize).ok_or(ElabErr.InvalidType)!)!;
+        let tag = if domain == TermId.TY_TYPE { RawTermTag.ASSOCIATED_TYPE } else { RawTermTag.ASSOCIATED_VALUE }
+        let pool = self.fc.*.pool;
+        let trait_type = self.nominal(iface)!;
+        let n = pool.extra_slice(trait_type).len_usize().saturating_sub(2usize);
+        var words = Vec<u32>.new();
+        words.push(iface.raw_u32());
+        words.push(member.raw_u32());
+        words.push(self.receiver()!.raw_u32());
+        words.push(n.as(u32));
+        for i in 0usize..n {
+            words.push(pool.extra_word(trait_type, 2usize + i).ok_or(ElabErr.InvalidDeclaration)!);
+        }
+        pool.intern(tag, 0u32, words.as_slice())
+    }
+
     fn associated(*self, base: TermId, name: SymId) -> !ElabErr TermId {
+        if self.owner.item_tag.* == .trait_def and base == (self.receiver()!) {
+            if self.self_projection(name)! is result? do {
+                return result;
+            }
+        }
         let input = self.input.*;
         let h = input.hir;
         let item = self.owner.node.*;
@@ -138,6 +170,7 @@ impl:scopes Binder {
         }
         if self.parent() is parent? do {
             var outer = self.nested(parent)!;
+            outer.frames = self.frames.*;
             return outer.associated(base, name);
         }
         error ElabErr.UnknownName

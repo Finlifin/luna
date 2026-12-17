@@ -202,3 +202,34 @@ test primitive_constructor_rejects_foreign_binding_and_non_integer_width {
     var invalid = sigs.Binder.open(fc.ref, input, bad).unwrap();
     std.panic.assert(invalid.resolve(input.owner(bad).unwrap().body.unwrap()) matches error unit_elab.ElabErr.InvalidType);
 }
+
+test trait_members_preserve_rigid_projection_identity_across_both_spellings {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let hir =
+        frontend(
+            "pub trait Stream where T { assoc Item: Type; fn next(*self) -> ?Item; fn last(*self) -> ?Self.Item; } trait Source { assoc Item: Type; fn read(*self) -> ?Item; }",
+            fc.ref.strings,
+        );
+    let input = UnitInput.new(hir.ref, ingest_file(fc.ref, hir.ref)).unwrap();
+    var pt = PerThread<fc.ref>.new(0u8);
+    register(input, pt.ref);
+    let stream = find(fc.ref, input, "Stream");
+    let source = find(fc.ref, input, "Source");
+    let names = [fc.associated(stream, 1usize).unwrap(), fc.associated(stream, 2usize).unwrap(), fc.associated(source, 1usize).unwrap()];
+    var cores = Vec<TermId>.new();
+    for i in 0usize..names.len() {
+        let sig = fc.ref.decls.signature(names[i].*).unwrap().term();
+        let result = TermId.from_raw(fc.ref.pool.extra_word(sig, 0usize).unwrap()).unwrap();
+        std.panic.assert_eq(fc.ref.pool.tag_of(result), RawTermTag.OPTIONAL);
+        let projected = TermId.from_raw(fc.ref.pool.data_of(result)).unwrap();
+        std.panic.assert_eq(fc.ref.pool.tag_of(projected), RawTermTag.ASSOCIATED_TYPE);
+        let iface = if i == 2usize { source } else { stream }
+        let member = fc.associated(iface, 0usize).unwrap();
+        std.panic.assert_eq(fc.ref.pool.extra_word(projected, 0usize), iface.raw_u32());
+        std.panic.assert_eq(fc.ref.pool.extra_word(projected, 1usize), member.raw_u32());
+        std.panic.assert_eq(fc.ref.pool.extra_word(projected, 3usize), (i == 2usize).select(0u32, 1u32));
+        cores.push(projected);
+    }
+    std.panic.assert_eq(cores.get(0usize), cores.get(1usize));
+    std.panic.assert(cores.get(0usize) != cores.get(2usize));
+}
