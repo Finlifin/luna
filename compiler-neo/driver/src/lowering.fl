@@ -1,0 +1,61 @@
+{-
+    A standalone file has a real root and local binding table. The resolver
+    reports unavailable imports without inventing a provider. Both resolution
+    and lowering use the same file, interner and diagnostic sink as parsing.
+-}
+use frontend.record;
+use luna_base.{CompilerDiag, ModuleId, PackageId, StringPool, SymId, emit_diag}
+use luna_hir.{FileHir, dump_hir_sexpr, lower_file_to_hir}
+use luna_resolve.{ResolveErr, ResolvedPackageSet, resolve_file}
+use luna_syntax.AstTree;
+use requests.DriverErr;
+use source_map.{FileId, SourceMap}
+use std.prelude.*;
+
+fn resolve(
+    tree: *AstTree<map, file>,
+    pool: *StringPool<>,
+    package: PackageId,
+    name: SymId,
+    diagnostics: *Vec<CompilerDiag<>>,
+) -> !ResolveErr ResolvedPackageSet<> where quote map: *SourceMap, quote file: FileId {
+    resolve_file(tree, pool, package, name)# {
+        emit_diag(diag) => record(diagnostics, diag),
+    }
+}
+
+fn lower(
+    tree: *AstTree<map, file>,
+    resolved: *ResolvedPackageSet<>,
+    pool: *StringPool<>,
+    package: PackageId,
+    module: ModuleId,
+    diagnostics: *Vec<CompilerDiag<>>,
+) -> FileHir<> where quote map: *SourceMap, quote file: FileId {
+    lower_file_to_hir(tree, resolved, pool, package, module)# {
+        emit_diag(diag) => record(diagnostics, diag),
+    }
+}
+
+fn dump_hir(
+    tree: *AstTree<map, file>,
+    pool: *StringPool<>,
+    diagnostics: *Vec<CompilerDiag<>>,
+    out: *String<>,
+) -> !DriverErr void where quote map: *SourceMap, quote file: FileId {
+    let pkg = PackageId.new(0u16).unwrap();
+    let name = pool.intern("dump")! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    var resolved = resolve(tree, pool, pkg, name, diagnostics)! {
+        _ => {
+            return while frontend.has_errors(diagnostics);
+            return error DriverErr.CompilationFailed;
+        },
+    }
+    let module? = resolved.tree.module_for_file(file) else { return error DriverErr.CompilationFailed; }
+    let hir = lower(tree, resolved.ref, pool, pkg, module, diagnostics);
+    dump_hir_sexpr(hir.ref, pool, out)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+}

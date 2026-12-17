@@ -70,5 +70,5 @@ pub pure fn classify_top_command(arg: str) -> CliAction {
 }
 
 pub pure fn help_text() -> str {
-    "luna — Pure-Flurry self-hosting compiler\n\nUsage: luna <command> [options]\n  luna dump [--emit ast] FILE\n  luna fmt [--emit stdout|--check|-l] FILE (read-only)\n\nCommands:\n  check, build, run, test, comptime, dump, fmt\n  init, new, add, tree, lock, metadata, clean\n  outline, query, inspect, expand, eval, refactor, explain\n  demangle, symbolize, serve, lsp, mcp, help\n"
+    "luna — Pure-Flurry self-hosting compiler\n\nUsage: luna <command> [options]\n  luna dump [--emit ast|hir] FILE\n  luna fmt [--emit stdout|--check|-l] FILE (read-only)\n\nCommands:\n  check, build, run, test, comptime, dump, fmt\n  init, new, add, tree, lock, metadata, clean\n  outline, query, inspect, expand, eval, refactor, explain\n  demangle, symbolize, serve, lsp, mcp, help\n"
 }

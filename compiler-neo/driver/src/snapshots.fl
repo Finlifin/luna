@@ -96,3 +96,41 @@ test recover_diagnostics_and_later_items {
     std.panic.assert(result.diagnostics.len() >= 2usize);
     std.panic.assert(result.payload.as_str().contains("(item_const (name \"last\")"));
 }
+
+test hir_snapshot {
+    let result = dump("inc.fl", SOURCE, DumpStage.hir)! {
+        _ => std.panic.panic("HIR"),
+    }
+    std.panic.assert_eq(result.exit_code, 0i32);
+    assert_snapshot("inc.hir.snap", result.payload.as_str());
+}
+
+test standalone_hir_reports_missing_module_sources {
+    let text = "pub mod sibling; use .parent.Item; fn available() {}";
+    let result = dump("child.fl", text, DumpStage.hir)! {
+        _ => std.panic.panic("module diagnostics"),
+    }
+    std.panic.assert_eq(result.exit_code, 1i32);
+    std.panic.assert_eq(result.diagnostics.len(), 2usize);
+    for i in 0usize..2usize {
+        std.panic.assert_eq(result.diagnostics.get_ref(i).unwrap().code.number.*, 4002u16);
+    }
+    std.panic.assert(result.payload.as_str().contains("(name \"available\")"));
+}
+
+test partial_hir_keeps_import_diagnostics_in_source_order {
+    let text = "use provider.{first, second}\nfn available() {}";
+    let result = dump("partial.fl", text, DumpStage.hir)! {
+        _ => std.panic.panic("partial HIR"),
+    }
+    std.panic.assert_eq(result.exit_code, 1i32);
+    std.panic.assert_eq(result.diagnostics.len(), 2usize);
+    let expected = ["first", "second"];
+    for i in 0usize..2usize {
+        let diag = result.diagnostics.get_ref(i).unwrap();
+        std.panic.assert_eq(diag.code.number.*, 4005u16);
+        let span = diag.primary.*;
+        std.panic.assert_eq(text.slice(span.start.as(u64), span.end().as(u64)).unwrap(), expected[i].*);
+    }
+    std.panic.assert(result.payload.as_str().contains("(name \"available\")"));
+}

@@ -43,6 +43,7 @@ Layer 4 — 统一请求引擎与单二进制入口
 
 ```sh
 /tmp/luna-neo dump compiler-neo/base/src/modifiers.fl --emit ast
+/tmp/luna-neo dump library/builtin/protocols/capabilities/errors.fl --emit hir
 /tmp/luna-neo fmt --emit stdout compiler-neo/base/src/lib.fl
 /tmp/luna-neo fmt --check compiler-neo/base/src/lib.fl
 /tmp/luna-neo fmt -l compiler-neo/base/src/lib.fl
@@ -55,8 +56,12 @@ Layer 4 — 统一请求引擎与单二进制入口
 - 清单的 PACKAGE、UMBRELLA 和依赖对象分别允许 21、5 和 8 个字段。`tier` 单独拒绝。
   模块树可以从 VFS 快照构建。包级解析要求导入全部解析，单文件分析允许报告缺失导入后继续。
   当前宏展开覆盖包含文件和 `define` 模板，尚未接通二类构造宏的 PEG 求值。
-- `driver/fixtures` 保存词法、AST 与格式化的精确快照。两代编译器的 AST 输出格式不同，
-  跨代对照应比较稳定的结构信息。快照另外保留本实现的节点形状、括号和转义。
+- `dump --emit hir` 按单文件建立包根与作用域，并将声明、局部绑定、模式和 13 种 Take View 降级到扁平 HIR。
+  限定名只查询目标模块可见成员。命令行尚未载入外部包，遇到缺失模块或导入时报告 E4002 或 E4005，
+  输出可用的本地 HIR 并返回 1。词法或语法出错时可用 `--emit ast` 查看恢复后的树。
+- `driver/fixtures` 保存词法、AST、格式化与 HIR 的精确快照。`fmt/src/tests.fl` 中的
+  `stage_zero_repository_formatting` 列出跨代对照样本。两代编译器的树表示不同，AST 对照顶层项的种类、
+  可用名称与顺序，HIR 对照源声明的种类、名称与顺序，跳过 Stage-0 的合成根。格式化对照完整输出字节。
 
 ## 快速验证命令
 
@@ -77,6 +82,7 @@ Layer 4 — 统一请求引擎与单二进制入口
   格式化内部分析快照使用默认分配器，布局、返回文本与 diff 使用调用方分配器。
 - [0359](../issues/0359-enum-array-context/README.md) 记录泛型数组实参的枚举元素类型与 ABI 偏差。
 - [0361](../issues/0361-packed-associated-constant/README.md) 记录打包结构关联常量的值方法读取偏差。
+- [0362](../issues/0362-string-array-iteration/README.md) 记录遍历字符串数组触发的 E7305 诊断。
 - 冷缓存首次检查 `source_map` 依赖可能触发 [issues/0356-source-map-cold-cache-view-diagnostics.md](../issues/0356-source-map-cold-cache-view-diagnostics.md)（同缓存二次运行或先 build `compiler-neo/luna` 可绕过）。
 - 当前 `packages/fast_num` 与 `packages/cli_kit` 在本机 Stage-0 基线上有既有检查失败，`driver` 与 `luna` 暂未在 `package.fl` 中挂接 `json_kit_neo` 与 `cli_kit`，待上游修复后再接入。
 - `packages/llvm_kit` 当前覆盖 82/202 个 LLVM-C 符号，Phase 4 需在 `packages/llvm_kit` 增量补齐约 120 个 C-API 包装（严禁在 `compiler-neo/` 中绕过 `llvm_kit` 私写裸 `dlopen`）。

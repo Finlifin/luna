@@ -1,0 +1,1 @@
+(file-hir (path 0 (name "u32")) (parameter 1 (name "x") (children 0)) (path 2 (name "u32")) (resolved_param 3 (name "x")) (lit_conv 4 (name "u32") (token "1")) (binary 5 (token "+") (children 3 4)) (block_expr 6 (children 5)) (fn_def 7 (name "inc") (visibility "public") (body 6) (children 1 2 6)) (file_hir 8 (children 7)))

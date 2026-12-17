@@ -37,6 +37,13 @@ fn parse(
     }
 }
 
+fn has_errors(diagnostics: *Vec<CompilerDiag<>>) -> bool {
+    for i in 0usize..diagnostics.len() {
+        return true while diagnostics.get_ref(i).unwrap().severity.* == .error_sev;
+    }
+    false
+}
+
 fn dump(path: str, source: str, stage: DumpStage) -> !DriverErr DriverResponse<> {
     var map = SourceMap<>.new();
     let file = map.add(path, source)! {
@@ -54,15 +61,17 @@ fn dump(path: str, source: str, stage: DumpStage) -> !DriverErr DriverResponse<>
             dump_ast_sexpr(tree.ref, tokens.ref, pool.ref, out.ref)! {
                 _ => return error DriverErr.CompilationFailed,
             },
+        .hir => {
+            if not has_errors(diagnostics.ref) {
+                lowering.dump_hir(tree.ref, pool.ref, diagnostics.ref, out.ref)!;
+            }
+        },
         _ => return error DriverErr.InvalidRequest,
     }
-    out.push_str("\n");
-    var code = 0i32;
-    for i in 0usize..diagnostics.len() {
-        if diagnostics.get_ref(i).unwrap().severity.* == .error_sev {
-            code = 1i32;
-        }
+    if not out.is_empty() and not out.as_str().ends_with("\n") {
+        out.push_str("\n");
     }
+    let code = has_errors(diagnostics.ref).select(1i32, 0i32);
     DriverResponse<> { exit_code: code, payload: out, diagnostics: diagnostics }
 }
 
