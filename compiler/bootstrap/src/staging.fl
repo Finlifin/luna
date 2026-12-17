@@ -240,7 +240,11 @@ pub fn scan(s: Input, p: *usize, .depth: usize = 0usize, .guard: bool = false) {
     scan_operand(s, p, depth, guard);
     while true {
         var look = p.*;
-        break while not (take(s, look.ref, "*") or take(s, look.ref, "==") or take(s, look.ref, "!="));
+        break while not (take(s, look.ref, "*")
+            or take(s, look.ref, "==")
+            or take(s, look.ref, "!=")
+            or take(s, look.ref, "and")
+            or take(s, look.ref, "or"));
         p.* = look;
         scan_operand(s, p, depth, guard);
     }
@@ -249,6 +253,14 @@ pub fn scan(s: Input, p: *usize, .depth: usize = 0usize, .guard: bool = false) {
 fn scan_operand(s: Input, p: *usize, depth: usize, guard: bool) {
     if depth > 128usize {
         s.reject(p.*, "expression nesting limit");
+    }
+    if take(s, p, "(") {
+        balanced(s, p, ")");
+        return;
+    }
+    if take(s, p, "not") {
+        scan_operand(s, p, depth + 1usize, guard);
+        return;
     }
     if take(s, p, "if") {
         scan(s, p, .depth = depth + 1usize, .guard = true);
@@ -494,7 +506,7 @@ pub fn test_predicate(scope: *Namespace, files: Slice<Source>, header: usize, st
         }
         locals.push(Local { pos: pos, value: value });
     }
-    let eval = Eval { files: files, scope: scope, definitions: scope.staged.as_slice(), active: scope.evaluating.as_slice() }
+    let eval = Eval { boundary: (owner, end), files: files, scope: scope, definitions: scope.staged.as_slice(), active: scope.evaluating.as_slice() }
     let store = Store { objects: Vec<Vec<Property>>.new(), initializers: Vec<Vec<u64>>.new() }
     let (value, after) = eval.expression(store.ref, owner, start, locals.as_slice(), open, 0usize);
     var actual = after;
@@ -508,6 +520,7 @@ pub fn test_predicate(scope: *Namespace, files: Slice<Source>, header: usize, st
 }
 
 struct Eval {
+    boundary: ?Tuple<usize, usize>,
     files: Slice<Source>,
     scope: *Namespace,
     definitions: Slice<Definition>,
@@ -957,6 +970,48 @@ impl Eval {
         open: bool,
         depth: usize,
         .hint: ?IntegerKind = null,
+        .conjunction: bool = false,
+    ) -> Tuple<Value, usize> {
+        let s = self.files[owner].input();
+        let (first, end) = self.equality(records, owner, offset, locals, open, depth, .hint = hint);
+        var result = first;
+        var cursor = end;
+        while true {
+            var p = cursor;
+            let both = take(s, p.ref, "and");
+            break while not both and (conjunction or not take(s, p.ref, "or"));
+            if result.kind != Kind.boolean or result.optional {
+                s.reject(cursor, "expected boolean logical operand");
+            }
+            let short = not open and result.bits != 0u64 != both;
+
+            -- Check the skipped operand in the open phase. Its value cannot
+            -- affect the result and its arithmetic must not execute.
+            let (right, after) = if both {
+                self.equality(records, owner, p, locals, open or short, depth + 1usize)
+            } else {
+                self.expression(records, owner, p, locals, open or short, depth + 1usize, .conjunction = true)
+            }
+            if right.kind != Kind.boolean or right.optional {
+                s.reject(p, "expected boolean logical operand");
+            }
+            if not short {
+                result = right;
+            }
+            cursor = after;
+        }
+        (result, cursor)
+    }
+
+    fn equality(
+        self,
+        records: *Store,
+        owner: usize,
+        offset: usize,
+        locals: Slice<Local>,
+        open: bool,
+        depth: usize,
+        .hint: ?IntegerKind = null,
     ) -> Tuple<Value, usize> {
         let (left, end) = self.product(records, owner, offset, locals, open, depth, hint);
         let s = self.files[owner].input();
@@ -1004,6 +1059,19 @@ impl Eval {
         let start = p.*;
         if depth > 128usize {
             s.reject(start, "comptime expression nesting limit");
+        }
+        if take(s, p, "(") {
+            let (value, end) = self.expression(records, owner, p.*, locals, open, depth + 1usize, .hint = hint);
+            p.* = end;
+            expect(s, p, ")");
+            return (value, cursor);
+        }
+        if take(s, p, "not") {
+            let (value, end) = self.primary(records, owner, p.*, locals, open, depth + 1usize);
+            if value.kind != Kind.boolean or value.optional {
+                s.reject(start, "expected boolean operand");
+            }
+            return (Value.new(.boolean, owner, start, .bits = (value.bits == 0u64).as(u64)), end);
         }
         if take(s, p, "if") {
             let (condition, after) = self.expression(records, owner, p.*, locals, open, depth + 1usize);
@@ -1243,19 +1311,23 @@ impl Eval {
             },
             null => {},
         }
-        if take(s, p, "{") {
-            let id = self.scope.nominal(self.files, owner, name.as_str(), start);
-            if not self.scope.declaration(id).record.* {
-                s.reject(start, "expected a record constructor");
-            }
-            return self.record_value(records, owner, p.*, locals, open, depth, id);
-        }
         IntegerKind.parse(name.as_str()) match {
             kind? => return (Value.type_input(owner, start, .integer(kind)), cursor),
             null => {},
         }
         return (Value.type_input(owner, start, .boolean), cursor) while name.as_str() == "bool";
         return (Value.type_input(owner, start, .text), cursor) while name.as_str() == "str";
+        let terminal = self.boundary match {
+            (unit, end)? => owner == unit and p.* >= end and start < end,
+            null => false,
+        }
+        if not terminal and take(s, p, "{") {
+            let id = self.scope.nominal(self.files, owner, name.as_str(), start);
+            if not self.scope.declaration(id).record.* {
+                s.reject(start, "expected a record constructor");
+            }
+            return self.record_value(records, owner, p.*, locals, open, depth, id);
+        }
         self.scope.variant_path(self.files, owner, name.as_str(), start, null) match {
             (id, tag)? => {
                 let kind = self.nominal_domain(s, start, id);
@@ -1265,8 +1337,8 @@ impl Eval {
         }
         let id = self.scope.target(self.files, owner, name.as_str(), start) match {
             .type_head(_) => {
-                let id = self.scope.nominal(self.files, owner, name.as_str(), start);
-                return (Value.type_input(owner, start, .nominal(id)), cursor);
+                let ty = TypeUse.simple(name.as_str(), start);
+                return (Value.type_input(owner, start, ty.resolve(self.scope, self.files, owner)), cursor);
             },
             .staged(id) => id,
             .binding(_, _) => return (Value.new(.type_value, owner, start), cursor),
@@ -1331,7 +1403,7 @@ impl Table {
             scope.constants.push(null);
         }
         let records = Store { objects: Vec<Vec<Property>>.new(), initializers: Vec<Vec<u64>>.new() }
-        let evaluator = Eval { files: files, scope: scope, definitions: scope.staged.as_slice(), active: scope.evaluating.as_slice() }
+        let evaluator = Eval { boundary: null, files: files, scope: scope, definitions: scope.staged.as_slice(), active: scope.evaluating.as_slice() }
         let args = Vec<Actual>.new();
         let locals = Vec<Local>.new();
         for i in 0usize..scope.staged.len() {
@@ -1612,7 +1684,7 @@ fn apply(
         let value = Value.from_argument(s, owner, pos, input);
         args.push(Actual { label: label, value: value });
     }
-    let eval = Eval { files: files, scope: scope, definitions: scope.staged.as_slice(), active: scope.evaluating.as_slice() }
+    let eval = Eval { boundary: null, files: files, scope: scope, definitions: scope.staged.as_slice(), active: scope.evaluating.as_slice() }
     let store = Store { objects: Vec<Vec<Property>>.new(), initializers: Vec<Vec<u64>>.new() }
     let result = eval.invoke(store.ref, index, args.as_slice(), false, 0usize, .applied = clauses, .signature_only = pending);
     if pending {
@@ -1662,7 +1734,7 @@ impl Callable {
     }
 
     fn check(*self, scope: *Namespace, files: Slice<Source>, other: *Callable, index: usize) {
-        let eval = Eval { files: files, scope: scope, definitions: scope.staged.as_slice(), active: scope.evaluating.as_slice() }
+        let eval = Eval { boundary: null, files: files, scope: scope, definitions: scope.staged.as_slice(), active: scope.evaluating.as_slice() }
         let source = files[other.owner.*].input();
         let def = scope.staged[index];
         let output? = def.result.* else { source.reject(other.result.*, "missing comptime result"); }

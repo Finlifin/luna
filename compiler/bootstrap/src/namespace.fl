@@ -1403,14 +1403,17 @@ impl Namespace {
             if take(s, p, "requires") {
                 let start = p.*;
                 var look = start;
-                let _ = staging.path(s, look.ref);
-                if not take(s, look.ref, ":") {
+                let grouped = take(s, look.ref, "(") or take(s, look.ref, "not");
+                if not grouped {
+                    let _ = staging.path(s, look.ref);
+                }
+                if grouped or not take(s, look.ref, ":") {
                     let id? = header else { s.reject(start, "missing predicate binder"); }
-                    let call = TypeUse.parse(s, p);
+                    let call = if grouped { TypeUse.empty() } else { TypeUse.parse(s, p) }
                     let first = p.*;
                     p.* = start;
                     staging.scan(s, p, .guard = true);
-                    self.predicates.push(PredicateBound { compound: first != p.*, call: call, header: id, start: start, end: p.* });
+                    self.predicates.push(PredicateBound { compound: grouped or first != p.*, call: call, header: id, start: start, end: p.* });
                     break while not take(s, p, ",");
                     continue;
                 }

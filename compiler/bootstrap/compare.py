@@ -373,6 +373,10 @@ fn relay(f: fn(i32) -> #ask i32) -> #ask i32 { f(21)# }
 fn main() -> i32 { relay(produce)# { ask(x) => x + x, } }
 """
 
+LOGICAL_BOUND = """fn pick(x: T) -> i32 where T, requires T == i32 or T == bool and T != i32 { 42 }
+fn main() -> i32 { pick(0) }
+"""
+
 PRODUCT_BOUND = """pure comptime fn size(n: usize) -> usize { n * 2usize }
 fn pick() -> i32 where n: usize, requires size(n) * n == 8usize { 42 }
 fn main() -> i32 { pick<2>() }
@@ -1686,6 +1690,14 @@ fn relay(x: U) -> U where U { pick(x) } fn main() -> i32 { relay(42) }
 """, None),
     "predicate_guard_domain": (GUARDED.replace("-> bool { T == i32 }", "-> i32 { 42 }").replace("pick(42)", "42"), None),
     "predicate_product_overflow": ("pure comptime fn scale(x: u8) -> u8 { x * 2u8 } const A: u8 = scale(128u8); fn main() -> i32 { A.as(i32) }", None),
+    "predicate_logic_precedence": (LOGICAL_BOUND, 42),
+    "predicate_logic_bool": (LOGICAL_BOUND.replace("pick(0)", "pick(true)"), 42),
+    "predicate_logic_reject": (LOGICAL_BOUND.replace("pick(0)", "pick(0u64)"), None),
+    "predicate_logic_alias": ("typealias Scalar = i32; " + LOGICAL_BOUND.replace("T == i32 or T == bool and T != i32", "T == bool or T == Scalar"), 42),
+    "predicate_logic_newtype": ("newtype Key = i32; " + LOGICAL_BOUND.replace("pick(0)", "pick(0.as(Key))"), None),
+    "predicate_logic_group": (LOGICAL_BOUND.replace("T == i32 or T == bool", "(T == i32 or T == bool)"), None),
+    "predicate_logic_not": (LOGICAL_BOUND.replace("T == i32 or T == bool and T != i32", "not (T == bool)"), 42),
+    "predicate_logic_short": ("pure comptime fn fits(x: u8) -> bool { x == 200u8 or x * 2u8 == 10u8 } fn pick() -> i32 where n: u8, requires fits(n) { 42 } fn main() -> i32 { pick<200u8>() }", 42),
     "predicate_product_true": (PRODUCT_BOUND, 42),
     "predicate_product_false": (PRODUCT_BOUND.replace("pick<2>", "pick<3>"), None),
     "predicate_product_signed": ("pure comptime fn scale(x: i32) -> i32 { x * -2i32 } const A: i32 = scale(-21); fn main() -> i32 { A }", 42),
