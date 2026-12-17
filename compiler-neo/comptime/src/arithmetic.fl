@@ -25,18 +25,18 @@ impl:arithmetic Vm {
     }
 
     fn binary(*self, op: u8, a: ComptimeVal, b: ComptimeVal, ty: TermId) -> !ComptimeErr ComptimeVal {
-        if op >= 75u8 and op <= 80u8 {
-            let x = f64.from_bits(self.float_bits(a)!);
-            let y = f64.from_bits(self.float_bits(b)!);
-            let r = op match {
-                75u8 => -x,
-                76u8 => x + y,
-                77u8 => x - y,
-                78u8 => x * y,
-                79u8 => x / y,
-                _ => x % y,
-            }
-            return self.arena.float64(r.to_bits());
+        if floating.kind(a) is k? do {
+            return self.floating(k, op, a, b);
+        }
+        if
+            wide.is_wide(a)
+                or wide.is_wide(b)
+                or ty == TermId.TY_INTEGER
+                or ty == TermId.TY_I128
+                or ty == TermId.TY_U128
+                or self.pool.*.tag_of(ty) == luna_pool.RawTermTag.PRIMITIVE_BITVEC
+        {
+            return self.big_op(op, a, b, ty);
         }
         let x? = self.arena.int_value(a) else {
             return ComptimeVal.from_bool(a == b) while op == 81u8 or op == 82u8 or op == 87u8 or op == 117u8;

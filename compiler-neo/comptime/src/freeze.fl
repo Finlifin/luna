@@ -90,6 +90,17 @@ impl:boundary ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, qu
                 }
                 v
             },
+            54u8 or 55u8 => {
+                let width = pool.extra_word(term, 0usize).unwrap();
+                let n = pool.extra_slice(term).len_usize() - 1usize;
+                let kind = if pool.tag_of(term) == RawTermTag.VAL_BITVEC { ArenaObjKind.BIT_VEC } else { ArenaObjKind.DECIMAL_FLOAT }
+                let v = self.allocate(kind, ty, width, 0usize, n)!;
+                let row = self.row(v)!;
+                for j in 0usize..n {
+                    self.data[row.words + j].* = pool.extra_word(term, j + 1usize).unwrap();
+                }
+                v
+            },
             62u8 => ComptimeVal.NULL_VAL,
             _ => ComptimeVal.from_term_id(term),
         }

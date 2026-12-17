@@ -289,3 +289,46 @@ test host_resume_preserves_effect_order_and_self_mutation {
     std.panic.assert_eq(pool.data_of(outcome.unwrap()), 42u32);
     std.panic.assert_eq(seq, 2227u32);
 }
+
+fn wide_product(tyid: TermId) -> BodyIr<> {
+    var b = builder();
+    let t = ty(tyid);
+    let factor = b.push_expr(RawOp.LIT_U64, 0x8000000000000000u64, t);
+    let square = b.binary(RawOp.INT_MUL, factor, factor, t).unwrap();
+    let cube = b.binary(RawOp.INT_MUL, square, factor, t).unwrap();
+    b.finish(cube).unwrap()
+}
+
+test precise_numerics_across_both_tiers {
+    var pool = SemanticPool<>.new();
+    let integer = wide_product(TermId.TY_INTEGER);
+    let fixed = wide_product(TermId.TY_U128);
+    let bits = wide_product(pool.alloc_term(luna_pool.RawTermTag.PRIMITIVE_BITVEC, 147u32));
+    let float_sum = do {
+        var b = builder();
+        let t = ty(TermId.TY_F16);
+        let one = b.push_expr(RawOp.LIT_F16, 0x3C00u64, t);
+        let half_ulp = b.push_expr(RawOp.LIT_F16, 0x1000u64, t);
+        let rounded = b.binary(RawOp.FLOAT_ADD, one, half_ulp, t).unwrap();
+        let double = b.binary(RawOp.FLOAT_ADD, rounded, one, t).unwrap();
+        b.finish(double).unwrap()
+    }
+    let budget = VmBudget.default_budget();
+    for tier in 0usize..2usize {
+        let compiled = tier == 1usize;
+        let big = eval(pool.ref, integer.ref, compiled, budget).unwrap();
+        std.panic.assert_eq(pool.tag_of(big), luna_pool.RawTermTag.VAL_INT_BIG);
+        std.panic.assert_eq(pool.extra_word(big, 0usize).unwrap(), 6u32);
+        std.panic.assert_eq(pool.extra_word(big, 6usize).unwrap(), 0x20000000u32);
+        std.panic.assert(eval(pool.ref, fixed.ref, compiled, budget) matches error ComptimeErr.IntegerOverflow);
+        let truncated = eval(pool.ref, bits.ref, compiled, budget).unwrap();
+        std.panic.assert_eq(pool.tag_of(truncated), luna_pool.RawTermTag.VAL_BITVEC);
+        std.panic.assert_eq(pool.extra_word(truncated, 0usize).unwrap(), 147u32);
+        for i in 1usize..6usize {
+            std.panic.assert_eq(pool.extra_word(truncated, i).unwrap(), 0u32);
+        }
+        let rounded = eval(pool.ref, float_sum.ref, compiled, budget).unwrap();
+        std.panic.assert_eq(pool.tag_of(rounded), luna_pool.RawTermTag.VAL_F16);
+        std.panic.assert_eq(pool.data_of(rounded), 0x4000u32);
+    }
+}

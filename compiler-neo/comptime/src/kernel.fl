@@ -28,6 +28,8 @@ struct Vm {
     replayable: bool = true,
 
     impl use @closures.environment;
+    impl use @floating.floating;
+    impl use @wide.wide;
     impl use @arithmetic.arithmetic;
     impl use @matching.tests;
     impl use @aggregate.aggregate;
@@ -206,10 +208,7 @@ impl Vm {
             88u8 => ComptimeVal.from_bool(not self.truth(f, x)!),
             91u8 => {
                 let src = self.get(f, y)!;
-                if self.arena.int_value(src) is n? do {
-                    return self.integer(n, i.ty);
-                }
-                src
+                self.convert_numeric(src, i.ty)
             },
             18u8 or 20u8 or 31u8 or 45u8..=55u8 or 127u8..=129u8 or 158u8 => self.collection(f, i, tail),
             118u8..=126u8 => {

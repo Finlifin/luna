@@ -1,0 +1,137 @@
+{-
+    Work on borrowed magnitudes. Temporary arithmetic objects own scratch
+    storage only until the operation completes. The result occupies a
+    checked span of words in the current arena.
+-}
+use apint.APInt;
+use arena.ArenaObjKind;
+use engine.ComptimeErr;
+use kernel.Vm;
+use luna_pool.{RawTermTag, TermId}
+use num_big.BigInt;
+use std.prelude.*;
+use val.ComptimeVal;
+
+fn is_wide(v: ComptimeVal) -> bool {
+    let kind? = v.arena_kind() else { return false; }
+    kind == 5u8 or kind == 6u8 or kind == 8u8 or kind == 19u8
+}
+
+fn low(n: *BigInt<>) -> u64 = (n.magnitude_word(1usize)'bitvec ++ n.magnitude_word(0usize)'bitvec).as(u64);
+
+impl:wide Vm {
+    fn big(*self, v: ComptimeVal) -> !ComptimeErr BigInt<> {
+        if self.arena.int_value(v) is i? do {
+            if i < 0i128 {
+                return BigInt<>.from_i64(i.as(i64))! {
+                    _ => return error ComptimeErr.AllocationFailed,
+                }
+            }
+            return BigInt<>.from_u64(i.as(u64))! {
+                _ => return error ComptimeErr.AllocationFailed,
+            }
+        }
+        return error ComptimeErr.InvalidValue while not is_wide(v);
+        let r = self.arena.row(v)!;
+        var words = Vec<u32>.new();
+        for j in 0usize..r.width {
+            words.push(self.arena.data.get(r.words + j).unwrap());
+        }
+        BigInt<>.from_words(words.as_slice(), .negative = r.kind != ArenaObjKind.BIT_VEC and r.aux >= 0x80000000u32)! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+    }
+
+    fn store_words(*self, n: *BigInt<>, kind: ArenaObjKind, ty: TermId, header: u32, len: usize) -> !ComptimeErr ComptimeVal {
+        let v = self.arena.allocate(kind, ty, header, 0usize, len)!;
+        let r = self.arena.row(v)!;
+        for i in 0usize..len {
+            self.arena.data[r.words + i].* = n.magnitude_word(i);
+        }
+        v
+    }
+
+    fn bits(*self, n: *BigInt<>, ty: TermId, width: usize) -> !ComptimeErr ComptimeVal {
+        return error ComptimeErr.InvalidValue while width == 0usize or width > u32.MAX.as(usize);
+        let len = (width + 31usize) / 32usize;
+        return error ComptimeErr.ArenaBudgetExhausted while len > (self.arena.limit.* - self.arena.live_bytes.*) / 4usize;
+        let bits = APInt<>.from_int(width, n)! {
+            _ => return error ComptimeErr.IntegerOverflow,
+        }
+        self.store_words(bits.unsigned(), ArenaObjKind.BIT_VEC, ty, width.as(u32), len)
+    }
+
+    fn store_number(*self, n: *BigInt<>, ty: TermId) -> !ComptimeErr ComptimeVal {
+        if self.pool.*.tag_of(ty) == RawTermTag.PRIMITIVE_BITVEC {
+            return self.bits(n, ty, self.pool.*.data_of(ty).as(usize));
+        }
+        let len = n.bit_len();
+        let neg = n.is_negative();
+        if len <= 64usize {
+            let v = low(n);
+            return self.arena.unsigned(v, ty) while not neg;
+            return self.arena.signed(i64.MIN, ty) while v == 0x8000000000000000u64;
+            return self.arena.signed(-v.as(i64), ty) while v < 0x8000000000000000u64;
+        }
+        var kind = ArenaObjKind.BIG_INT;
+        if ty == TermId.TY_I128 or ty == TermId.TY_U128 {
+            let signed = ty == TermId.TY_I128;
+            return error ComptimeErr.IntegerOverflow while len > 128usize or (not signed and neg);
+            let fixed = APInt<>.from_int(128usize, n)! {
+                _ => return error ComptimeErr.IntegerOverflow,
+            }
+            return error ComptimeErr.IntegerOverflow while signed and fixed.sign_bit() != neg;
+            kind = if signed { ArenaObjKind.BOXED_I128 } else { ArenaObjKind.BOXED_U128 }
+        } else {
+            return error ComptimeErr.IntegerOverflow while ty != TermId.TY_INTEGER;
+        }
+        return error ComptimeErr.ArenaBudgetExhausted while n.limb_count() > 0x7fffffffu32.as(usize);
+        let head = n.limb_count().as(u32) + if neg { 0x80000000u32 } else { 0u32 }
+        self.store_words(n, kind, ty, head, n.limb_count())
+    }
+
+    fn big_op(*self, op: u8, a: ComptimeVal, b: ComptimeVal, ty: TermId) -> !ComptimeErr ComptimeVal {
+        let x = self.big(a)!;
+        let y = self.big(b)!;
+        if op >= 69u8 {
+            let order = x.cmp_ref(y.ref);
+            let answer = op match {
+                69u8 or 81u8 or 82u8 or 87u8 or 117u8 => order == .equal,
+                70u8 => order != .equal,
+                71u8 or 84u8 => order == .less,
+                72u8 or 83u8 => order != .greater,
+                73u8 or 85u8 => order == .greater,
+                74u8 or 86u8 => order != .less,
+                _ => return error ComptimeErr.InvalidBody,
+            }
+            return ComptimeVal.from_bool(answer);
+        }
+        let result = op match {
+            63u8 =>
+                x.neg_cloned()! {
+                    _ => return error ComptimeErr.AllocationFailed,
+                },
+            64u8 =>
+                x.add(y.ref)! {
+                    _ => return error ComptimeErr.AllocationFailed,
+                },
+            65u8 =>
+                x.sub(y.ref)! {
+                    _ => return error ComptimeErr.AllocationFailed,
+                },
+            66u8 =>
+                x.mul(y.ref)! {
+                    _ => return error ComptimeErr.AllocationFailed,
+                },
+            67u8 or 68u8 => {
+                return error ComptimeErr.DivideByZero while y.is_zero();
+                let (q, r) = x.div_rem(y.ref)! {
+                    _ => return error ComptimeErr.AllocationFailed,
+                }
+                if op == 67u8 { q } else { r }
+            },
+            _ => return error ComptimeErr.InvalidBody,
+        }
+        self.store_number(result.ref, ty)
+    }
+}
