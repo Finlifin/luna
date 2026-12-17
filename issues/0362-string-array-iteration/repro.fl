@@ -1,0 +1,5 @@
+test read_strings {
+    for item in ["a"] {
+        std.panic.assert_eq(item, "a");
+    }
+}
