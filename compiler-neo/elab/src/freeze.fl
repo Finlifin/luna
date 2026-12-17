@@ -6,10 +6,10 @@
 use infra_headers.diagnostic;
 use input.UnitInput;
 use luna_base.{DeclId, SymId, emit_diag}
-use luna_body_ir.{BodyIr, BodyWordSink, ExprId, RawOp, RawPatOp}
+use luna_body_ir.{BodyExprView, BodyIr, BodyWordSink, ExprId, RawPatOp}
 use luna_comptime.StagedSynthDefs;
 use luna_fcu.{Fcu, PerThread, SynthDeclKey}
-use luna_pool.{MetaId, RawTermTag, RuntimeEnvId, SemanticPool, TermId, data_is_term}
+use luna_pool.{MetaId, RawTermTag, RuntimeEnvId, SemanticPool, TermId, TypeId, data_is_term}
 use std.collections.HashSet;
 use std.prelude.*;
 use unit_elab.{ElabErr, UnitElab}
@@ -77,11 +77,37 @@ impl BodyWordSink for Audit {
     }
 }
 
-fn validate(body: *BodyIr<>) -> !ElabErr void where quote fc: *Fcu {
+fn validate(fc: *Fcu<>, body: *BodyIr<>) -> !ElabErr void {
     let root? = body.root.* else { return error ElabErr.FreezeFailed; }
     return error ElabErr.FreezeFailed while root.index() >= body.expr_count();
+
+    -- Check operand roles before the wire walk loses their static domains.
+    -- This also rejects malformed local indices and truncated extra packets.
+    for i in 0usize..body.locals_slice().len() {
+        return error ElabErr.FreezeFailed while TypeId.from_term(fc.pool, body.locals_slice()[i].ty.core.*).is_none();
+    }
     for i in 0usize..body.expr_count() {
-        return error ElabErr.FreezeFailed while body.ops_slice()[i].* == RawOp.LIT_PENDING_NUM;
+        let id = ExprId.new(i.as(u32)).ok_or(ElabErr.FreezeFailed)!;
+        let t = body.ty_of(id).ok_or(ElabErr.FreezeFailed)!;
+        return error ElabErr.FreezeFailed while TypeId.from_term(fc.pool, t.core).is_none();
+        let view = BodyExprView<.body = body> { id: id }
+        view match {
+            .invalid or .other(_) => return error ElabErr.FreezeFailed,
+            .constant(
+                c,
+            ) =>
+                c match {
+                    .pending { flags: _, spelling: _ } => return error ElabErr.FreezeFailed,
+                    .type_value(v) => {
+                        return error ElabErr.FreezeFailed while TypeId.from_term(fc.pool, v.core).is_none();
+                    },
+                    .comptime_value(_) or .staged_value(_) or .term(_) => {
+                        return error ElabErr.FreezeFailed while c.frozen(fc.pool).is_none();
+                    },
+                    _ => {},
+                },
+            _ => {},
+        }
     }
     for i in 0usize..body.pat_count() {
         return error ElabErr.FreezeFailed while body.pat_ops_slice()[i].* == RawPatOp.LIT_PENDING;
@@ -133,7 +159,7 @@ fn freeze(unit: UnitElab<>, root: ExprId) -> !ElabErr Frozen where quote fc: *Fc
     let body = unit.body.finish(root)! {
         _ => return error ElabErr.FreezeFailed,
     }
-    validate<fc>(body.ref)!;
+    validate(fc, body.ref)!;
     Frozen { body: body, keys: keys }
 }
 
