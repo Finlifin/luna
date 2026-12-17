@@ -894,3 +894,38 @@ fn main() -> i32 {{
         assert_eq!(errors, 0, "{diagnostics}");
     }
 }
+
+#[test]
+fn fixed_array_literals_check_length_and_declaration_identity() {
+    for (name, src) in [
+        (
+            "array_short",
+            "fn main() -> i32 { let a: Array<i32, 2> = [42]; 42 }",
+        ),
+        (
+            "array_long",
+            "typealias Empty = Array<i32, 0>; fn main() -> i32 { let a: Empty = [42]; 42 }",
+        ),
+        (
+            "array_nested",
+            "fn main() -> i32 { let a: Array<Array<i32, 2>, 1> = [[42]]; 42 }",
+        ),
+    ] {
+        assert_check_rejects(name, src, &["array length mismatch"]);
+    }
+    assert_check_rejects(
+        "array_mixed",
+        "fn main() -> i32 { let a = [42, false]; 42 }",
+        &["type mismatch"],
+    );
+    assert_check_rejects(
+        "array_shadow",
+        "pure comptime fn Array<T, N: usize> -> Type { T } fn main() -> i32 { let a: Array<i32, 2> = [40, 2]; 42 }",
+        &["type mismatch"],
+    );
+    assert_runs_same_at_o0_and_o2(
+        "array_exact",
+        "fn main() -> i32 { let a: Array<i32, 2> = [40, 2]; a[0].* + a[1].* }",
+        42,
+    );
+}

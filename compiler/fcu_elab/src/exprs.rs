@@ -2904,32 +2904,38 @@ fn elaborate_expr_guarded(
         }
         OwnedExprKind::List(items) => {
             let mut ir_items = SmallVec::<[ExprId; 8]>::with_capacity(items.len());
-            let mut elem_ty = expected.and_then(|exp| match elab.pool().view(exp.core) {
-                TermData::NormalForm { head, args, .. }
-                    if elab.pt.fcu.decls.meta(head).is_some_and(|m| {
-                        let n = elab.pool().sym_str(m.name);
-                        n == "Array" || n == "List"
-                    }) =>
+            // Literal context comes from the registered constructor, including
+            // aliases. A user declaration with the same name has no such role.
+            use semantic_pool::NormalFormRole;
+            let mut elem_ty = None;
+            if let Some(exp) = expected
+                && let TermData::NormalForm { head, args, .. } = elab.pool().view(exp.core)
+                && let Some(role @ (NormalFormRole::Array | NormalFormRole::List)) =
+                    exec.comptime_services.normal_form_role(head)
+            {
+                if role == NormalFormRole::Array
+                    && let Some(&length) = args.get(1)
+                    && let TermData::ValInt(n) = elab.pool().view(length)
+                    && n.to_u64() != Some(items.len() as u64)
                 {
-                    args.into_iter().next().map(TypeRef::from_closed)
+                    let ty = elab.format_type_ref(exp);
+                    let diag = elab.emit_error(
+                        span,
+                        Some(2202),
+                        format!(
+                            "array length mismatch: expected `{ty}`, found {} elements",
+                            items.len()
+                        ),
+                    );
+                    return Err(ElabError::Failed(diag));
                 }
-                TermData::Nominal { decl, args }
-                    if elab
-                        .pt
-                        .fcu
-                        .decls
-                        .meta(decl)
-                        .is_some_and(|m| elab.pool().sym_str(m.name) == "List") =>
-                {
-                    args.into_iter().next().map(TypeRef::from_closed)
-                }
-                _ => None,
-            });
+                elem_ty = args.first().copied().map(TypeRef::from_closed);
+            }
             let explicit_elem_ty = elem_ty;
             for &it in items {
                 let (raw_ie, raw_ity) = elaborate_expr(exec, elab, file, it, elem_ty)?;
                 let (ie, ity) = coerce_to_expected_wrapper(elab, raw_ie, raw_ity, elem_ty, range);
-                if let Some(exp_el) = explicit_elem_ty
+                if let Some(exp_el) = elem_ty
                     && exp_el.core != TermId::ANY_TYPE
                     && ity.core != TermId::ANY_TYPE
                     && ity.core != TermId::NEVER
@@ -2941,56 +2947,15 @@ fn elaborate_expr_guarded(
                 }
                 ir_items.push(ie);
             }
-            let exp_is_list_or_array =
-                expected.is_some_and(|exp| match elab.pool().view(exp.core) {
-                    TermData::NormalForm { head, .. } => {
-                        elab.pt.fcu.decls.meta(head).is_some_and(|m| {
-                            let n = elab.pool().sym_str(m.name);
-                            n == "Array" || n == "List"
-                        })
-                    }
-                    TermData::Nominal { decl, .. } => elab
-                        .pt
-                        .fcu
-                        .decls
-                        .meta(decl)
-                        .is_some_and(|m| elab.pool().sym_str(m.name) == "List"),
-                    _ => false,
-                });
-            let arr_ty = if exp_is_list_or_array {
+            let arr_ty = if explicit_elem_ty.is_some() {
                 expected.unwrap()
             } else if !elab.modal.contains(UnitModalFlags::IN_COMPTIME)
                 && elem_ty.is_some_and(|t| t.core != TermId::TYPE)
             {
                 let et = elem_ty.map_or(TermId::ANY_TYPE, |t| t.core);
-                let arr_sym = elab.intern_sym("Array");
-                let arr_decl = crate::sigs::lookup_module_or_prelude_export(
-                    elab.pt,
-                    elab.module,
-                    elab.pkg,
-                    arr_sym,
-                )
-                .or_else(|| {
-                    (0..elab.pt.fcu.decls.decl_count())
-                        .map(DeclId)
-                        .find(|&cand| {
-                            elab.pt.fcu.decls.meta(cand).is_some_and(|m| {
-                                m.name == arr_sym
-                                    && matches!(
-                                        m.kind,
-                                        DeclKind::NormalFormHead
-                                            | DeclKind::Struct
-                                            | DeclKind::Const
-                                    )
-                                    && elab
-                                        .pt
-                                        .fcu
-                                        .protocols
-                                        .builtin_implementation_packages
-                                        .contains(&m.pkg)
-                            })
-                        })
-                });
+                let arr_decl = exec
+                    .comptime_services
+                    .normal_form_head(NormalFormRole::Array);
                 if let Some(ad) = arr_decl {
                     let len_term = if let Ok(i32v) = i32::try_from(items.len()) {
                         elab.pool()
@@ -3020,34 +2985,9 @@ fn elaborate_expr_guarded(
                 }
             } else {
                 let et = elem_ty.map_or(TermId::ANY_TYPE, |t| t.core);
-                let list_sym = elab.intern_sym("List");
-                let list_decl = crate::sigs::lookup_module_or_prelude_export(
-                    elab.pt,
-                    elab.module,
-                    elab.pkg,
-                    list_sym,
-                )
-                .or_else(|| {
-                    (0..elab.pt.fcu.decls.decl_count())
-                        .map(DeclId)
-                        .find(|&cand| {
-                            elab.pt.fcu.decls.meta(cand).is_some_and(|m| {
-                                m.name == list_sym
-                                    && matches!(
-                                        m.kind,
-                                        DeclKind::NormalFormHead
-                                            | DeclKind::Struct
-                                            | DeclKind::Const
-                                    )
-                                    && elab
-                                        .pt
-                                        .fcu
-                                        .protocols
-                                        .builtin_implementation_packages
-                                        .contains(&m.pkg)
-                            })
-                        })
-                });
+                let list_decl = exec
+                    .comptime_services
+                    .normal_form_head(NormalFormRole::List);
                 if let Some(ld) = list_decl {
                     TypeRef::from_closed(elab.pool().intern_term(
                         elab.tid(),

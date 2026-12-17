@@ -471,6 +471,15 @@ impl ComptimeServices {
         self.nf_roles.read().get(&head).copied()
     }
 
+    /// Find a canonical literal constructor without scanning unrelated declarations.
+    pub fn normal_form_head(&self, role: NormalFormRole) -> Option<DeclId> {
+        self.nf_roles
+            .read()
+            .iter()
+            .filter_map(|(&head, &candidate)| (candidate == role).then_some(head))
+            .min_by_key(|head| head.0)
+    }
+
     pub fn register_decl_attr_object(&self, decl: DeclId, obj: TermId) {
         self.decl_attr_objects.write().insert(decl, obj);
     }
