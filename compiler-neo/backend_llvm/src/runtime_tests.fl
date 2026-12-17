@@ -166,5 +166,19 @@ test nested_suspension_and_out_of_stack_drop_chain {
         let rt = backend.compile_cont_runtime(cfg.ref).unwrap();
         let caller = backend.compile(harness(), cfg.ref).unwrap();
         std.panic.assert_eq(run(caller.as_slice(), .runtime = rt.as_slice()), 0i32);
+        let support = cont_rt.runtime(cfg.target).unwrap();
+        let standalone = backend.compile(harness(), cfg.ref, .runtime = support.as_str()).unwrap();
+        std.panic.assert_eq(run(standalone.as_slice()), 0i32);
     }
+}
+
+test arm64_runtime_preserves_aapcs64_switch_frame {
+    let backend = LlvmBackend.open().unwrap();
+    var cfg = config(2u8, .native_object);
+    cfg.target.arch = .aarch64;
+    let obj = backend.compile_cont_runtime(cfg.ref).unwrap();
+    std.panic.assert_eq(obj.get(18usize), 183u8);
+    cfg.artifact = .llvm_ir_text;
+    let text = String<>.from_utf8_vec(backend.compile_cont_runtime(cfg.ref).unwrap()).unwrap();
+    std.panic.assert(text.as_str().contains("stp d14,d15") and text.as_str().contains("ldp x29,x30") and text.as_str().contains("msr fpcr"));
 }

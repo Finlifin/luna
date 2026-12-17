@@ -9,7 +9,7 @@ use luna_pool.SemanticPool;
 use std.prelude.*;
 use std.sync.{OnceLock, Send, Sync}
 
-pub const LLVM_BACKEND_ABI_VERSION: u32 = 22u32;
+pub const LLVM_BACKEND_ABI_VERSION: u32 = 23u32;
 
 pub enum LlvmBackendErr {
     LlvmInitFailed(LlvmErr),
@@ -78,11 +78,11 @@ impl LlvmBackend {
         api.version()
     }
 
-    fn compile(*self, text: str, cfg: *CodegenConfig) -> !LlvmBackendErr Vec<u8> {
+    fn compile(*self, text: str, cfg: *CodegenConfig, .runtime: str = "") -> !LlvmBackendErr Vec<u8> {
         let api = self.api()!;
         let (major, _, _) = api.version();
         return error LlvmBackendErr.LlvmInitFailed(.Unsupported) while self.llvm_major_version.* != 0u32 and self.llvm_major_version.* != major;
-        session.compile(api.ref, text, cfg)! {
+        session.compile(api.ref, text, cfg, runtime)! {
             .Malformed => return error LlvmBackendErr.VerificationFailed,
             .Unsupported or .Target => return error LlvmBackendErr.UnsupportedTarget,
             _ => return error LlvmBackendErr.EmitFailed,
@@ -114,6 +114,10 @@ impl CodegenBackend for LlvmBackend {
             }
         }
         let text = emit.render(cgu, pool, cfg)!;
+        if cfg.include_runtime.* and cgu.uses_capturing_continuations.* {
+            let support = cont_rt.runtime(cfg.target.*)!;
+            return self.compile(text.as_str(), cfg, .runtime = support.as_str());
+        }
         self.compile(text.as_str(), cfg)
     }
 

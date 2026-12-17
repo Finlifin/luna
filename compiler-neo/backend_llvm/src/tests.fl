@@ -3,7 +3,7 @@ use luna_base.Digest128;
 use std.prelude.*;
 
 test llvm_backend_abi_identity {
-    std.panic.assert_eq(LLVM_BACKEND_ABI_VERSION, 22u32);
+    std.panic.assert_eq(LLVM_BACKEND_ABI_VERSION, 23u32);
     let backend = LlvmBackend.new();
     let id = backend.backend_abi_id();
     std.panic.assert(id != Digest128.ZERO);
