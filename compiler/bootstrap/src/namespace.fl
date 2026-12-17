@@ -394,6 +394,11 @@ impl TypeUse {
             s.reject(offset, "type nesting limit");
         }
         var p = offset;
+        if take(s, p.ref, "(") {
+            p = self.expression(s, p, depth + 1usize, .callee = callee);
+            expect(s, p.ref, ")");
+            return p;
+        }
         if take(s, p.ref, "%") {
             if take(s, p.ref, "{") {
                 expect(s, p.ref, "}");

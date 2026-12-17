@@ -1859,6 +1859,14 @@ fn main() -> i32 { unsafe { a.abs(-20) + b.abs(-22) } }
     "method_argument": (
         "struct A { n: i32 } impl A { fn add(self, x: i32) -> i32 = self.n + x; } "
         "fn main() -> i32 { let a = A { n: 21 }; a.add(false) }", None),
+    "type_group_error": (
+        "enum ReadErr { Empty, Invalid } fn wrap(n: !ReadErr i32) -> ?(!ReadErr i32) { n } "
+        "fn main() -> i32 { let x? = wrap(42) else { return 0; } x! { _ => return 1, } }", 42),
+    "type_group_optional": (
+        "fn get(n: ?((i32))) -> (i32) { let x? = n else { return 0; } x } fn main() -> i32 { get(42) }", 42),
+    "type_group_pointer": ("fn get(p: *(i32)) -> i32 { p.* } fn main() -> i32 { let a = 42; get(a.ref) }", 42),
+    "type_group_wrong": ("fn get(n: (i32)) -> i32 { n } fn main() -> i32 { get(false) }", None),
+    "type_group_unclosed": ("fn main() -> (i32 { 42 }", None),
     "nested_optional": (
         "fn wrap(x: ?i32) -> ??i32 = x; "
         "fn inspect(x: ??i32) -> i32 { x match { null => 1, inner? => inner match { null => 2, n? => n, }, } } "
