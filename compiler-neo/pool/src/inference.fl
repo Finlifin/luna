@@ -72,6 +72,7 @@ pub struct InferMark {
     pub undo_len: usize,
     pub metas_len: usize,
     pub terms_len: usize,
+    pub args_len: usize,
 }
 
 derive Clone, Copy, Eq, Debug for InferMark;
@@ -80,6 +81,8 @@ pub enum FreezeErr {
     UnresolvedMeta(MetaId),
     EscapingRuntimeOrigin,
     CycleDetected,
+    InvalidReference,
+    SortMismatch,
 }
 
 derive Clone, Copy, Eq, Debug for FreezeErr;
@@ -100,6 +103,11 @@ where
 {
     metas: Vec<MetaSlot, .A = A, .allocator = allocator>,
     terms: Vec<InferTerm, .A = A, .allocator = allocator>,
+    args: Vec<InferTermId, .A = A, .allocator = allocator>,
+
+    impl use @infer_walk.walk;
+    impl use @freeze.freeze;
+
     undo_log: Vec<UndoEntry, .A = A, .allocator = allocator>,
 }
 
@@ -113,18 +121,19 @@ where
         Self {
             metas: Vec<MetaSlot, .A = A, .allocator = alloc>.new(),
             terms: Vec<InferTerm, .A = A, .allocator = alloc>.new(),
+            args: Vec<InferTermId, .A = A, .allocator = alloc>.new(),
             undo_log: Vec<UndoEntry, .A = A, .allocator = alloc>.new(),
         }
     }
 
     pub spec fn state_view(*self) -> MemoryView {
-        union_view(self.undo_log.buffer(), self.metas.buffer(), self.terms.buffer())
+        union_view(self.undo_log.buffer(), self.metas.buffer(), self.terms.buffer(), self.args.buffer())
     }
 
     pub fn meta_count(*self) -> usize = self.metas.len();
 
     pub fn checkpoint(*self) -> InferMark {
-        InferMark { undo_len: self.undo_log.len(), metas_len: self.metas.len(), terms_len: self.terms.len() }
+        InferMark { undo_len: self.undo_log.len(), metas_len: self.metas.len(), terms_len: self.terms.len(), args_len: self.args.len() }
     }
 
     pub fn rollback(*self, mark: InferMark)
@@ -142,6 +151,7 @@ where
         }
         self.metas.truncate(mark.metas_len);
         self.terms.truncate(mark.terms_len);
+        self.args.truncate(mark.args_len);
     }
 
     pub fn try_fresh_meta(*self, sort: Sort, origin: ItemRelSpan) -> !AllocErr MetaId
@@ -186,6 +196,29 @@ where
         let cur? = self.metas.get(meta.index()) else { return; }
         self.undo_log.try_push(UndoEntry { meta: meta, prev_solution: cur.solution, prev_gen: cur.generation })!;
         self.metas.set(meta.index(), MetaSlot { sort: cur.sort, origin: cur.origin, solution: val, generation: cur.generation + 1u32 });
+    }
+
+    pub fn term(*self, id: InferTermId) -> ?InferTerm = self.terms.get(id.index());
+
+    pub fn arg(*self, args: ExtraSlice, index: usize) -> ?InferTermId {
+        return null while index >= args.len_usize();
+        self.args.get(args.start_usize() + index)
+    }
+
+    pub fn try_instantiate(*self, core_template: TermId, env: RuntimeEnvId, args: Slice<InferTermId>) -> !AllocErr InferTermId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.state_view(), .heap, .external)
+                and system(),
+    {
+        return error AllocErr.OutOfMemory while args.len() > u32.MAX.as(usize) - self.args.len();
+        let r = ExtraSlice { start: self.args.len().as(u32), len: args.len().as(u32) }
+        self.terms.try_reserve(1usize)!;
+        self.args.try_extend_from_slice(args)!;
+        self.try_intern_term(.instantiate { core_template: core_template, env: env, args: r })
     }
 
     pub fn solution(*self, meta: MetaId) -> ?InferTermId {

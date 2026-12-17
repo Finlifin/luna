@@ -1,0 +1,312 @@
+{-
+    Nominal roles come from the declaration table, never from spelling.
+    A product consumes ordinary staged arguments, including nominal
+    values containing a vector of type arguments. No NF body is opened.
+-}
+use index_vec.{Idx, SecondaryTable}
+use luna_base.{DeclId, ExtraSlice, deliver_domain_alloc}
+use pool.SemanticPool;
+use std.collections.HashMap;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+use term_ids.{RawTermTag, TermId, TypeRef}
+use worlds.{LayoutErr, LayoutWorld, NicheKind, TypeLayout}
+
+pub enum NominalKind {
+    structure,
+    enumeration,
+    product,
+    array,
+}
+
+derive Clone, Copy, Eq, Debug for NominalKind;
+
+struct Definition {
+    kind: NominalKind,
+    fields: ExtraSlice,
+    niche: NicheKind,
+}
+
+derive Clone, Copy for Definition;
+
+fn scalar(size: u64, align: u32, .niche: NicheKind = .none) -> TypeLayout {
+    TypeLayout { size: size, align: align, niche: niche, fields: ExtraSlice.EMPTY, is_zst: size == 0u64 }
+}
+
+fn pad(size: u64, align: u32) -> !LayoutErr u64 {
+    let a = align.as(u64);
+    let extra = (a - size % a) % a;
+    size.checked_add(extra).ok_or(LayoutErr.LayoutOverflow)
+}
+
+fn tagged(size: u64, align: u32, count: usize) -> !LayoutErr TypeLayout {
+    let tag = when {
+        count <= 256usize => 1u32,
+        count <= 65_536usize => 2u32,
+        else => 4u32,
+    }
+    let base = pad(tag.as(u64), align)!;
+    let end = base.checked_add(size).ok_or(LayoutErr.LayoutOverflow)!;
+    let total = align.max(tag);
+    scalar(pad(end, total)!, total)
+}
+
+pub struct PoolLayoutWorld
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pool: *SemanticPool<.A = A, .allocator = allocator>,
+    pointer_bytes: u32,
+    defs: SecondaryTable<DeclId, Definition, .A = A, .allocator = allocator>,
+    members: Vec<TermId, .A = A, .allocator = allocator>,
+    cache: HashMap<TermId, TypeLayout, .A = A, .allocator = allocator>,
+    active: Vec<TermId, .A = A, .allocator = allocator>,
+    offsets: Vec<u64, .A = A, .allocator = allocator>,
+}
+
+impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new(pool: *SemanticPool<.A = A, .allocator = alloc>, .pointer_bytes: u32 = 8u32) -> &pool Self {
+        Self {
+            pool: pool,
+            pointer_bytes: pointer_bytes,
+            defs: SecondaryTable<DeclId, Definition, .A = A, .allocator = alloc>.new(),
+            members: Vec<TermId, .A = A, .allocator = alloc>.new(),
+            cache: HashMap<TermId, TypeLayout, .A = A, .allocator = alloc>.new(),
+            active: Vec<TermId, .A = A, .allocator = alloc>.new(),
+            offsets: Vec<u64, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub spec fn cache_view(*self) -> MemoryView =
+        union_view(self.members.buffer(), self.cache.buffer(), self.active.buffer(), self.offsets.buffer(), self.pool.*.bindings_view());
+
+    pub fn cached_count(*self) -> usize = self.cache.len();
+
+    pub fn field_offset(*self, layout: TypeLayout, index: usize) -> ?u64 {
+        return null while index >= layout.fields.len_usize();
+        self.offsets.get(layout.fields.start_usize() + index)
+    }
+
+    pub fn register(*self, decl: DeclId, kind: NominalKind, fields: Slice<TermId>, .niche: NicheKind = .none) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.members.buffer(), self.cache.buffer(), .heap, .external)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_register(decl, kind, fields, .niche = niche))
+    }
+
+    pub fn try_register(*self, decl: DeclId, kind: NominalKind, fields: Slice<TermId>, .niche: NicheKind = .none) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.members.buffer(), self.cache.buffer(), .heap, .external)
+                and system(),
+    {
+        return error AllocErr.OutOfMemory while fields.len() > u32.MAX.as(usize) - self.members.len();
+        let range = ExtraSlice { start: self.members.len().as(u32), len: fields.len().as(u32) }
+        self.members.try_reserve(fields.len())!;
+        let def = Definition { kind: kind, fields: range, niche: niche }
+        let _ = self.defs.try_insert(Idx<DeclId>.new(decl.index()).unwrap(), def)!;
+        self.members.try_extend_from_slice(fields)!;
+        self.cache.clear();
+    }
+
+    fn primitive(*self, p: u32) -> !LayoutErr TypeLayout {
+        let word = self.pointer_bytes.*;
+        p match {
+            2u32 => scalar(1u64, 1u32, .niche = .bool_niche),
+            3u32 or 16u32 or 21u32 or 28u32 => scalar(4u64, 4u32),
+            4u32 => scalar(2u64 * word.as(u64), word),
+            8u32..=10u32 => scalar(0u64, 1u32),
+            14u32 or 19u32 => scalar(1u64, 1u32),
+            15u32 or 20u32 or 26u32 or 27u32 => scalar(2u64, 2u32),
+            17u32 or 22u32 or 29u32 => scalar(8u64, 8u32),
+            18u32 or 23u32 => scalar(16u64, 16u32),
+            24u32 or 25u32 => scalar(word.as(u64), word),
+            _ => error LayoutErr.UnsizedType,
+        }
+    }
+
+    fn bitvec(*self, w: u32) -> !LayoutErr TypeLayout {
+        let n = (w.as(u64) + 7u64) / 8u64;
+        var align = 1u32;
+        while align.as(u64) < n and align < 16u32 {
+            align *= 2u32;
+        }
+        scalar(pad(n, align)!, align)
+    }
+
+    fn extra(*self, id: TermId, i: usize) -> !LayoutErr TermId {
+        let raw? = self.pool.*.extra_word(id, i) else { return error LayoutErr.UnsupportedIncompleteType; }
+        TermId.from_raw(raw).ok_or(LayoutErr.UnsupportedIncompleteType)
+    }
+
+    fn aggregate(*self, fields: Slice<TermId>, variants: bool, niche: NicheKind) -> ![AllocErr, LayoutErr] TypeLayout {
+        var size = 0u64;
+        var align = 1u32;
+        var offsets = Vec<u64, .A = A, .allocator = alloc>.new();
+        for i in 0usize..fields.len() {
+            let field = self.compute(fields[i].*)!;
+            align = align.max(field.align);
+            if variants {
+                size = size.max(field.size);
+                continue;
+            }
+            let start = pad(size, field.align)!;
+            offsets.try_push(start)!;
+            size = start.checked_add(field.size).ok_or(LayoutErr.LayoutOverflow)!;
+        }
+        if variants {
+            var result = tagged(size, align, fields.len())!;
+            result.niche = niche;
+            return result;
+        }
+        return error LayoutErr.LayoutOverflow while offsets.len() > u32.MAX.as(usize) - self.offsets.len();
+        var result = scalar(pad(size, align)!, align, .niche = niche);
+        result.fields = ExtraSlice { start: self.offsets.len().as(u32), len: offsets.len().as(u32) }
+        self.offsets.try_extend_from_slice(offsets.as_slice())!;
+        result
+    }
+
+    fn array_layout(*self, id: TermId) -> ![AllocErr, LayoutErr] TypeLayout {
+        let element = self.extra(id, 2usize)!;
+        let count = self.extra(id, 3usize)!;
+        let pool = self.pool.*;
+        let length = pool.tag_of(count).raw match {
+            52u8 => {
+                let n = pool.data_of(count);
+                return error LayoutErr.LayoutOverflow while n > i32.MAX.as(u32);
+                n.as(u64)
+            },
+            53u8 => {
+                let limbs = pool.extra_word(count, 0usize).ok_or(LayoutErr.UnsupportedIncompleteType)!;
+                return error LayoutErr.LayoutOverflow while limbs > 2u32;
+                let lo = pool.extra_word(count, 1usize).unwrap_or(0u32);
+                let hi = pool.extra_word(count, 2usize).unwrap_or(0u32);
+                lo.as(u64) + hi.as(u64) * 4_294_967_296u64
+            },
+            _ => return error LayoutErr.UnsupportedIncompleteType,
+        }
+        let item = self.compute(element)!;
+        let size = item.size.checked_mul(length).ok_or(LayoutErr.LayoutOverflow)!;
+        return error LayoutErr.LayoutOverflow while self.pointer_bytes.* == 4u32 and size > u32.MAX.as(u64);
+        scalar(size, item.align)
+    }
+
+    fn nominal(*self, id: TermId, tag: RawTermTag) -> ![AllocErr, LayoutErr] TypeLayout {
+        let p = self.pool.*;
+        let zero = tag == RawTermTag.NOMINAL_NULLARY;
+        let head = if zero { p.data_of(id) } else { p.extra_word(id, 0usize).ok_or(LayoutErr.UnsupportedIncompleteType)! }
+        let def? = self.defs.get(Idx<DeclId>.new(head.as(usize)).unwrap()) else { return error LayoutErr.UnsupportedIncompleteType; }
+        return self.array_layout(id) while def.kind == .array;
+        var fields = Vec<TermId, .A = A, .allocator = alloc>.new();
+        var args = Vec<TypeRef, .A = A, .allocator = alloc>.new();
+        let n = p.extra_slice(id).len_usize();
+        for i in 2usize..n.max(2usize) {
+            let arg = self.extra(id, i)!;
+            args.try_push(TypeRef.pure_core(arg))!;
+            continue while def.kind != .product;
+            if p.tag_of(arg) == RawTermTag.VAL_NOMINAL {
+                for j in 3usize..p.extra_slice(arg).len_usize() {
+                    fields.try_push(self.extra(arg, j)!)!;
+                }
+            } else {
+                fields.try_push(arg)!;
+            }
+        }
+        for i in def.fields.start_usize()..def.fields.end_usize() {
+            let member = self.members.get(i).unwrap();
+            let applied = if args.is_empty() { member } else { p.try_instantiate(TypeRef.pure_core(member), args.as_slice())!.core }
+            fields.try_push(applied)!;
+        }
+        self.aggregate(fields.as_slice(), def.kind == .enumeration, def.niche)
+    }
+
+    fn composite(*self, id: TermId, tag: RawTermTag) -> ![AllocErr, LayoutErr] TypeLayout {
+        var members = Vec<TermId, .A = A, .allocator = alloc>.new();
+        let n = self.pool.*.extra_slice(id).len_usize();
+        for i in 0usize..n {
+            continue while not self.pool.*.extra_is_term(id, i);
+            members.try_push(self.extra(id, i)!)!;
+        }
+        self.aggregate(members.as_slice(), tag == RawTermTag.ERROR_QUALIFIED, .none)
+    }
+
+    fn shape(*self, id: TermId) -> ![AllocErr, LayoutErr] TypeLayout {
+        let p = self.pool.*;
+        return error LayoutErr.UnsupportedIncompleteType while not p.contains(id);
+        let tag = p.tag_of(id);
+        let d = p.data_of(id);
+        let word = self.pointer_bytes.*;
+        tag.raw match {
+            0u8 => self.primitive(d),
+            1u8 => self.bitvec(d),
+            3u8 => {
+                let child = TermId.from_raw(d).ok_or(LayoutErr.UnsupportedIncompleteType)!;
+                var inner = self.compute(child)!;
+                if inner.niche == NicheKind.none {
+                    return tagged(inner.size, inner.align, 2usize);
+                }
+                inner.niche = NicheKind.none;
+                inner
+            },
+            4u8 or 6u8..=10u8 or 18u8 => scalar(word.as(u64), word, .niche = .non_zero),
+            5u8 => self.compute(TermId.from_raw(d).ok_or(LayoutErr.UnsupportedIncompleteType)!),
+            11u8 or 12u8 or 15u8 => self.nominal(id, tag),
+            13u8 or 14u8 => scalar(word.as(u64) * 2u64, word),
+            19u8 or 23u8 or 26u8 => self.composite(id, tag),
+            21u8 or 44u8 or 58u8 => self.compute(self.extra(id, 0usize)!),
+            22u8 => self.compute(self.extra(id, 1usize)!),
+            2u8 or 34u8 or 35u8 => error LayoutErr.UnsizedType,
+            _ => error LayoutErr.UnsupportedIncompleteType,
+        }
+    }
+
+    fn compute(*self, id: TermId) -> ![AllocErr, LayoutErr] TypeLayout {
+        if self.cache.get(id) is hit? do {
+            return hit;
+        }
+        for i in 0usize..self.active.len() {
+            return error LayoutErr.RecursiveByValueCycle while self.active.get(i) == id;
+        }
+        return error LayoutErr.UnsupportedIncompleteType while self.active.len() >= 512usize;
+        self.active.try_push(id)!;
+        let result = self.shape(id);
+        let _ = self.active.pop();
+        let layout = result!;
+        let _ = self.cache.try_insert(id, layout)!;
+        layout
+    }
+
+    pub fn try_layout_of(*self, core: TermId) -> ![AllocErr, LayoutErr] TypeLayout
+    where
+        outcomes modify(self) and read(.heap, .external) and write(.heap, .external) and kill(self.cache_view(), .heap, .external) and system(),
+    {
+        return error LayoutErr.UnsupportedIncompleteType while self.pointer_bytes.* != 4u32 and self.pointer_bytes.* != 8u32;
+        self.compute(core)
+    }
+
+    pub fn layout_of(*self, core: TermId) -> !DecideAllocErr(alloc) !LayoutErr TypeLayout
+    where
+        outcomes modify(self) and read(.heap, .external) and write(.heap, .external) and kill(self.cache_view(), .heap, .external) and system(),
+    {
+        deliver_domain_alloc<alloc>(LayoutErr, self.try_layout_of(core))
+    }
+}
+
+impl LayoutWorld for PoolLayoutWorld<> {
+    fn layout_of(*self, core: TermId) -> !LayoutErr TypeLayout
+    where
+        outcomes modify(self) and read(.heap, .external) and write(.heap, .external) and kill(self.cache_view(), .heap, .external) and system(),
+    {
+        deliver_domain_alloc<DefaultAllocator.default>(LayoutErr, self.try_layout_of(core))
+    }
+}

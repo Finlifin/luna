@@ -1,0 +1,144 @@
+use luna_base.ExtraSlice;
+use pool.SemanticPool;
+use std.mem.{Allocator, DefaultAllocator}
+use std.prelude.*;
+use term_ids.{RawTermTag, TermId}
+
+pub enum TermViewTag {
+    primitive,
+    bitvec,
+    domain,
+    optional,
+    pointer,
+    lifted,
+    fn_wrapper,
+    function,
+    nf_function,
+    nominal,
+    trait_object,
+    normal_form,
+    error_row,
+    effect_row,
+    error_result,
+    computation,
+    closure,
+    refined,
+    reachability,
+    record,
+    projection,
+    associated,
+    comptime_call,
+    contextual_code,
+    hole,
+    bound,
+    rigid,
+    runtime_global,
+    runtime_field,
+    type_core,
+    constant,
+    nominal_value,
+}
+
+derive Clone, Copy, Eq, Debug for TermViewTag;
+
+pub struct TermPayload {
+    pub tag: RawTermTag,
+    pub data: u32,
+    pub words: ExtraSlice,
+}
+
+derive Clone, Copy, Eq, Debug for TermPayload;
+
+pub pure comptime fn TermViewPayload(tag: Symbol) -> Type {
+    tag match {
+        .primitive or .bitvec or .domain or .hole or .runtime_global => u32,
+        .optional or .pointer or .lifted => TermId,
+        .normal_form or .function or .error_row or .effect_row or .nominal_value => ExtraSlice,
+        _ => TermPayload,
+    }
+}
+
+pub struct TermView
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+    quote pool: *SemanticPool<.A = A, .allocator = allocator>,
+{
+    pub id: TermId,
+}
+
+impl Clone
+    for TermView<
+        .pool = pool,
+        .A = A,
+        .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote pool: *SemanticPool<.A = A, .allocator = alloc> {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy
+    for TermView<
+        .pool = pool,
+        .A = A,
+        .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote pool: *SemanticPool<.A = A, .allocator = alloc> {}
+
+impl VariantPatternView
+    for TermView<
+        .pool = pool,
+        .A = A,
+        .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote pool: *SemanticPool<.A = A, .allocator = alloc> {
+    assoc Tag: Type = TermViewTag;
+    assoc View: pure comptime fn(Symbol) -> Type = TermViewPayload;
+
+    fn variant_pattern_view_tag(*self) -> TermViewTag {
+        pool.tag_of(self.id.*).raw match {
+            0u8 => .primitive,
+            1u8 => .bitvec,
+            2u8 => .domain,
+            3u8 => .optional,
+            4u8 => .pointer,
+            5u8 => .lifted,
+            6u8..=8u8 => .fn_wrapper,
+            9u8 or 10u8 => .nf_function,
+            11u8 or 12u8 => .nominal,
+            13u8 or 14u8 => .trait_object,
+            15u8..=17u8 => .normal_form,
+            18u8 => .function,
+            19u8 or 20u8 => .error_result,
+            21u8 => .computation,
+            22u8..=24u8 => .closure,
+            25u8 => .error_row,
+            26u8 => .record,
+            27u8 or 28u8 => .projection,
+            29u8 => .effect_row,
+            30u8..=32u8 => .associated,
+            33u8 => .comptime_call,
+            34u8 or 35u8 => .contextual_code,
+            36u8 => .hole,
+            37u8 or 38u8 => .bound,
+            39u8..=41u8 => .rigid,
+            42u8 => .runtime_global,
+            43u8 => .runtime_field,
+            44u8 => .type_core,
+            58u8 => if pool.extra_slice(self.id.*).len == 2u32 { .refined } else { .reachability },
+            60u8 => .nominal_value,
+            _ => .constant,
+        }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        let id = self.id.*;
+        inline when {
+            tag == .primitive or tag == .bitvec or tag == .domain or tag == .hole or tag == .runtime_global => pool.data_of(id),
+            tag == .optional or tag == .pointer or tag == .lifted => TermId.from_raw(pool.data_of(id)).unwrap(),
+            tag == .normal_form or tag == .function or tag == .error_row or tag == .effect_row or tag == .nominal_value => pool.extra_slice(id),
+            else => TermPayload { tag: pool.tag_of(id), data: pool.data_of(id), words: pool.extra_slice(id) },
+        }
+    }
+}
+
+unsafe impl StableVariantPatternView
+    for TermView<
+        .pool = pool,
+        .A = A,
+        .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote pool: *SemanticPool<.A = A, .allocator = alloc> {}

@@ -1,0 +1,191 @@
+{-
+    The owner is the read-only mapping itself. No ReadView survives an
+    owner move. Little-endian columns are read in place with checked byte
+    accesses. The caller verifies the hot section checksum before mount.
+-}
+use encoding.{Info, PoolErr, Roles, Word, data_is_decl, data_is_term, valid_shape}
+use luna_base.DeclId;
+use mmap_kit.Mapping;
+use std.prelude.*;
+use term_ids.{RawTermTag, TermId}
+
+pub struct ReadonlyLane {
+    bytes: Mapping,
+    count: usize,
+    data: usize,
+    len: usize,
+    hashes: usize,
+    extra: usize,
+    extra_count: usize,
+    imports: Vec<TermId>,
+    decl_base: u32,
+    decl_count: usize,
+    decl_imports: Vec<DeclId>,
+}
+
+impl ReadonlyLane {
+    pub fn new(
+        bytes: Mapping,
+        count: usize,
+        extra_count: usize,
+        imports: Vec<TermId>,
+        .decl_base: u32 = 0u32,
+        .decl_count: usize = 2_147_483_648usize,
+        .decl_imports: Vec<DeclId> = Vec<DeclId>.new(),
+    ) -> !PoolErr Self {
+        return error PoolErr.InvalidMapping while count < 64usize or count > 16_777_216usize or extra_count > u32.MAX.as(usize);
+        let data = (count + 3usize) / 4usize * 4usize;
+        let len = data + count * 4usize;
+        let hashes = len + count * 4usize;
+        let extra = hashes + count * 8usize;
+        return error PoolErr.InvalidMapping while extra + extra_count * 4usize > bytes.len();
+        let lane = Self {
+            bytes: bytes,
+            count: count,
+            data: data,
+            len: len,
+            hashes: hashes,
+            extra: extra,
+            extra_count: extra_count,
+            imports: imports,
+            decl_base: decl_base,
+            decl_count: decl_count,
+            decl_imports: decl_imports,
+        }
+        for i in 64usize..count {
+            lane.validate(i)!;
+        }
+        lane
+    }
+
+    pub fn term_count(*self) -> usize = self.count.*;
+
+    fn word(*self, offset: usize) -> u32 {
+        let view = self.bytes.view();
+        let a = view.get(offset).unwrap().as(u32);
+        let b = view.get(offset + 1usize).unwrap().as(u32);
+        let c = view.get(offset + 2usize).unwrap().as(u32);
+        let d = view.get(offset + 3usize).unwrap().as(u32);
+        a + b * 256u32 + c * 65_536u32 + d * 16_777_216u32
+    }
+
+    fn raw(*self, index: usize) -> Info {
+        let offset = self.hashes.* + index * 8usize;
+        let low = self.word(offset).as(u64);
+        let high = self.word(offset + 4usize).as(u64);
+        Info {
+            tag: RawTermTag { raw: self.bytes.get(index).unwrap() },
+            data: self.word(self.data.* + index * 4usize),
+            len: self.word(self.len.* + index * 4usize),
+            hash: low + high * 4_294_967_296u64,
+        }
+    }
+
+    fn raw_extra(*self, row: Info, index: usize) -> u32 {
+        return 0u32 while index >= row.len.as(usize);
+        self.word(self.extra.* + 4usize * (row.data.as(usize) + index))
+    }
+
+    fn valid_ref(*self, ref_id: u32, current: usize) -> bool {
+        -- A section is topologically emitted, forbidding by-value term cycles.
+        if ref_id < 0x8000_0000u32 { ref_id.as(usize) < current } else { (ref_id - 0x8000_0000u32).as(usize) < self.imports.len() }
+    }
+
+    fn decl(*self, raw: u32) -> ?u32 {
+        if raw < 0x8000_0000u32 {
+            return null while raw.as(usize) >= self.decl_count.*;
+            let value? = self.decl_base.*.checked_add(raw) else { return null; }
+            return null while value == u32.MAX;
+            return value;
+        }
+        let d? = self.decl_imports.get((raw - 0x8000_0000u32).as(usize)) else { return null; }
+        d.raw_u32()
+    }
+
+    fn validate(*self, index: usize) -> !PoolErr void {
+        let r = self.raw(index);
+        return error PoolErr.InvalidTerm while not r.tag.valid();
+        return error PoolErr.LocalHandle while r.tag == RawTermTag.VAL_STORE_HANDLE;
+        return error PoolErr.InvalidReference while data_is_term(r.tag) and not self.valid_ref(r.data, index);
+        return error PoolErr.InvalidReference while data_is_decl(r.tag) and self.decl(r.data).is_none();
+        let n = r.len.as(usize);
+        return error PoolErr.InvalidPayload while n > 0usize and r.data.as(usize) + n > self.extra_count.*;
+        return error PoolErr.InvalidPayload while not valid_shape(
+            r.tag,
+            n,
+            self.raw_extra(r, 0usize),
+            self.raw_extra(r, 1usize),
+            self.raw_extra(r, 2usize),
+            self.raw_extra(r, 3usize),
+            self.raw_extra(r, 4usize),
+        );
+        var roles = Roles { tag: r.tag }
+        var ops = 0u32;
+        for i in 0usize..n {
+            let w = self.raw_extra(r, i);
+            let kind = roles.step(i, w);
+            return error PoolErr.InvalidReference while kind == .term and not self.valid_ref(w, index);
+            if kind == .decl {
+                ops += 1u32;
+                return error PoolErr.InvalidReference while self.decl(w).is_none();
+            }
+        }
+        return error PoolErr.InvalidPayload while r.tag == RawTermTag.EFFECT_QUALIFIED and (roles.next_op != n or roles.second != ops);
+    }
+
+    fn remap(*self, lane: u8, word: u32) -> u32 {
+        return word while word < 64u32;
+        return TermId.pack(lane, word).unwrap().raw_u32() while word < 0x8000_0000u32;
+        self.imports.get((word - 0x8000_0000u32).as(usize)).unwrap().raw_u32()
+    }
+
+    fn lookup(*self, id: TermId) -> ?Info {
+        let i = id.local_idx().as(usize);
+        return null while i < 64usize or i >= self.count.*;
+        var row = self.raw(i);
+        if data_is_term(row.tag) {
+            row.data = self.remap(id.lane(), row.data);
+        }
+        if data_is_decl(row.tag) {
+            row.data = self.decl(row.data).unwrap();
+        }
+        row
+    }
+
+    fn read(*self, id: TermId, i: usize, kind: Word) -> ?u32 {
+        let r? = self.lookup(id) else { return null; }
+        return null while i >= r.len.as(usize);
+        let w = self.raw_extra(r, i);
+        kind match {
+            .term => self.remap(id.lane(), w),
+            .decl => self.decl(w).unwrap(),
+            _ => w,
+        }
+    }
+
+    -- Import handles are resolved at comparison time. Persisted hashes can
+    -- be based on a different package numbering, so do not reject a record
+    -- solely because its hash differs from the receiving session's key.
+    fn find(*self, lane: u8, tag: RawTermTag, data: u32, words: Slice<u32>) -> ?TermId {
+        for i in 64usize..self.count.* {
+            continue while self.bytes.get(i) != tag.raw;
+            let id = TermId.pack(lane, i.as(u32)).unwrap();
+            let r = self.lookup(id).unwrap();
+            continue while r.len.as(usize) != words.len();
+            if words.is_empty() {
+                return id while r.data == data;
+                continue;
+            }
+            var fields = Roles { tag: tag }
+            var same = true;
+            for j in 0usize..words.len() {
+                let w = words[j].*;
+                let kind = fields.step(j, w);
+                same = self.read(id, j, kind) == w;
+                break while not same;
+            }
+            return id while same;
+        }
+        null
+    }
+}

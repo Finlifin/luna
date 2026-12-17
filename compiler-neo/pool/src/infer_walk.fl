@@ -1,0 +1,199 @@
+{-
+    Unit-local traversal never follows a Meta outside this arena. Enter
+    and leave frames implement DFS without consuming the native stack.
+-}
+use inference.{FreezeErr, InferTerm, InferTermId, InferenceArena, MetaId}
+use luna_base.deliver_domain_alloc;
+use std.mem.{AllocErr, Allocator, DecideAllocErr}
+use std.prelude.*;
+
+struct Visit {
+    id: InferTermId,
+    exiting: bool = false,
+}
+
+derive Clone, Copy for Visit;
+
+impl:walk InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn resolve_shallow(*self, root: InferTermId) -> !FreezeErr InferTermId {
+        var id = root;
+        for _ in 0usize..=self.metas.len() {
+            let t? = self.term(id) else { return error FreezeErr.InvalidReference; }
+            let .meta(m) = t else { return id; }
+            let slot? = self.metas.get(m.index()) else { return error FreezeErr.InvalidReference; }
+            let next? = slot.solution else { return id; }
+            id = next;
+        }
+        error FreezeErr.CycleDetected
+    }
+
+    fn order(*self, root: InferTermId, required: bool, exclude: ?MetaId) -> ![AllocErr, FreezeErr] Vec<InferTermId, .A = A, .allocator = alloc> {
+        var state = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(self.terms.len())!;
+        for _ in 0usize..self.terms.len() {
+            state.try_push(0u8)!;
+        }
+        var stack = Vec<Visit, .A = A, .allocator = alloc>.new();
+        var sorted = Vec<InferTermId, .A = A, .allocator = alloc>.new();
+        stack.try_push(Visit { id: root })!;
+        while stack.pop() is visit? do {
+            let id = visit.id;
+            let i = id.index();
+            let t? = self.term(id) else { return error FreezeErr.InvalidReference; }
+            if visit.exiting {
+                state.set(i, 2u8);
+                sorted.try_push(id)!;
+                continue;
+            }
+            let seen = state.get(i).unwrap();
+            continue while seen == 2u8;
+            return error FreezeErr.CycleDetected while seen == 1u8;
+            state.set(i, 1u8);
+            stack.try_push(Visit { id: id, exiting: true })!;
+            t match {
+                .frozen(_) => {},
+                .meta(m) => {
+                    return error FreezeErr.CycleDetected while exclude == m;
+                    let slot? = self.metas.get(m.index()) else { return error FreezeErr.InvalidReference; }
+                    if slot.solution is next? do {
+                        stack.try_push(Visit { id: next })!;
+                    } else {
+                        return error FreezeErr.UnresolvedMeta(m) while required;
+                    }
+                },
+                .instantiate { args, ... } => {
+                    var j = args.len_usize();
+                    while j > 0usize {
+                        j -= 1usize;
+                        let child? = self.arg(args, j) else { return error FreezeErr.InvalidReference; }
+                        stack.try_push(Visit { id: child })!;
+                    }
+                },
+            }
+        }
+        sorted
+    }
+
+    pub fn resolve_deep(*self, root: InferTermId) -> !DecideAllocErr(alloc) !FreezeErr InferTermId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.state_view(), .heap, .external)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(FreezeErr, self.try_resolve_deep(root))
+    }
+
+    pub fn try_resolve_deep(*self, root: InferTermId) -> ![AllocErr, FreezeErr] InferTermId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.state_view(), .heap, .external)
+                and system(),
+    {
+        let ids = self.order(root, false, null)!;
+        var done = Vec<InferTermId, .A = A, .allocator = alloc>.try_with_capacity(self.terms.len())!;
+        for i in 0usize..self.terms.len() {
+            done.try_push(InferTermId.new(i.as(u32)).unwrap())!;
+        }
+        var values = Vec<InferTermId, .A = A, .allocator = alloc>.new();
+        for i in 0usize..ids.len() {
+            let id = ids.get(i).unwrap();
+            let t = self.term(id).unwrap();
+            t match {
+                .meta(m) => {
+                    if self.solution(m) is next? do {
+                        done.set(id.index(), done.get(next.index()).unwrap());
+                    }
+                },
+                .instantiate { core_template, env, args } => {
+                    var changed = false;
+                    values.clear();
+                    for j in 0usize..args.len_usize() {
+                        let old = self.arg(args, j).unwrap();
+                        let sub = done.get(old.index()).unwrap();
+                        changed = changed or sub != old;
+                        values.try_push(sub)!;
+                    }
+                    if changed {
+                        done.set(id.index(), self.try_instantiate(core_template, env, values.as_slice())!);
+                    }
+                },
+                _ => {},
+            }
+        }
+        done.get(root.index()).unwrap()
+    }
+
+    fn bind(*self, m: MetaId, term: InferTermId) -> ![AllocErr, FreezeErr] bool {
+        let _ = self.order(term, false, m)!;
+        if self.term(term) is .meta(other)? do {
+            return false while self.metas.get(m.index()).unwrap().sort != self.metas.get(other.index()).unwrap().sort;
+            return true while m == other;
+        }
+        self.try_assign(m, term)!;
+        true
+    }
+
+    fn solve(*self, left: InferTermId, right: InferTermId) -> ![AllocErr, FreezeErr] bool {
+        var todo = Vec<Tuple<InferTermId, InferTermId>, .A = A, .allocator = alloc>.new();
+        todo.try_push((left, right))!;
+        while todo.pop() is (l, r)? do {
+            let a = self.resolve_shallow(l)!;
+            let b = self.resolve_shallow(r)!;
+            continue while a == b;
+            let x = self.term(a).unwrap();
+            let y = self.term(b).unwrap();
+            continue while x == y;
+            if x is .meta(m) do {
+                return false while not (self.bind(m, b)!);
+                continue;
+            }
+            if y is .meta(m) do {
+                return false while not (self.bind(m, a)!);
+                continue;
+            }
+            let .instantiate { core_template: head, env: ae, args: lhs } = x else { return false; }
+            let .instantiate { core_template: other, env: be, args: rhs } = y else { return false; }
+            return false while head != other or ae != be or lhs.len != rhs.len;
+            for i in 0usize..lhs.len_usize() {
+                let first? = self.arg(lhs, i) else { return error FreezeErr.InvalidReference; }
+                let second? = self.arg(rhs, i) else { return error FreezeErr.InvalidReference; }
+                todo.try_push((first, second))!;
+            }
+        }
+        true
+    }
+
+    pub fn unify(*self, left: InferTermId, right: InferTermId) -> !DecideAllocErr(alloc) !FreezeErr bool
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.state_view(), .heap, .external)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(FreezeErr, self.try_unify(left, right))
+    }
+
+    pub fn try_unify(*self, left: InferTermId, right: InferTermId) -> ![AllocErr, FreezeErr] bool
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.state_view(), .heap, .external)
+                and system(),
+    {
+        let mark = self.checkpoint();
+        let result = self.solve(left, right);
+        if not (result matches true!) {
+            self.rollback(mark);
+        }
+        result
+    }
+}

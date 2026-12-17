@@ -1,0 +1,101 @@
+{-
+    The outer vectors are fixed at construction. Only the selected lane's
+    read/write guard protects its column buffers. Interning takes a hash
+    shard first and never holds two lane guards at once.
+-}
+use encoding.Info;
+use luna_base.ExtraSlice;
+use std.collections.HashMap;
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+use std.sync.{Mutex, RwLock}
+use term_ids.{RawTermTag, TermId}
+
+struct Lane where A :- Allocator, quote alloc: lift *A {
+    lock: RwLock<usize>,
+    tags: Vec<RawTermTag, .A = A, .allocator = alloc>,
+    data: Vec<u32, .A = A, .allocator = alloc>,
+    lengths: Vec<u32, .A = A, .allocator = alloc>,
+    hashes: Vec<u64, .A = A, .allocator = alloc>,
+    chain: Vec<?TermId, .A = A, .allocator = alloc>,
+    extra: Vec<u32, .A = A, .allocator = alloc>,
+}
+
+struct Shard where A :- Allocator, quote alloc: lift *A {
+    lock: Mutex<usize>,
+    heads: HashMap<u64, TermId, .A = A, .allocator = alloc>,
+}
+
+impl Shard<A, alloc> where A :- Allocator, quote alloc: lift *A {
+    fn reserve(*self) -> !AllocErr void = self.heads.try_reserve(1usize);
+
+    fn install(*self, hash: u64, id: TermId) -> !AllocErr void {
+        let _ = self.heads.try_insert(hash, id)!;
+    }
+
+    fn new() -> Self = Self { lock: Mutex<usize>.new(0usize), heads: HashMap<u64, TermId, .A = A, .allocator = alloc>.new() }
+}
+
+impl Lane<A, alloc> where A :- Allocator, quote alloc: lift *A {
+    fn new() -> Self {
+        Self {
+            lock: RwLock<usize>.new(0usize),
+            tags: Vec<RawTermTag, .A = A, .allocator = alloc>.new(),
+            data: Vec<u32, .A = A, .allocator = alloc>.new(),
+            lengths: Vec<u32, .A = A, .allocator = alloc>.new(),
+            hashes: Vec<u64, .A = A, .allocator = alloc>.new(),
+            chain: Vec<?TermId, .A = A, .allocator = alloc>.new(),
+            extra: Vec<u32, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    fn index(id: TermId) -> usize {
+        let raw = id.local_idx().as(usize);
+        if id.lane() == 0u8 { raw - 64usize } else { raw }
+    }
+
+    fn length(*self, lane: u8) -> usize {
+        let guard = self.lock.read();
+        self.tags.len() + (lane == 0u8).select(64usize, 0usize)
+    }
+
+    fn lookup(*self, id: TermId) -> ?Info {
+        let guard = self.lock.read();
+        let i = Self.index(id);
+        let tag? = self.tags.get(i) else { return null; }
+        Info { tag: tag, data: self.data.get(i).unwrap(), len: self.lengths.get(i).unwrap(), hash: self.hashes.get(i).unwrap() }
+    }
+
+    fn next(*self, id: TermId) -> ?TermId {
+        let guard = self.lock.read();
+        self.chain.get(Self.index(id)).unwrap()
+    }
+
+    fn word(*self, r: Info, i: usize) -> ?u32 {
+        return null while i >= r.len.as(usize);
+        let guard = self.lock.read();
+        self.extra.get(r.data.as(usize) + i)
+    }
+
+    -- Reserve every column before changing any logical length.
+    fn append(*self, lane: u8, tag: RawTermTag, data: u32, words: Slice<u32>, hash: u64, prev: ?TermId) -> !AllocErr TermId {
+        let guard = self.lock.write();
+        let idx = self.tags.len() + (lane == 0u8).select(64usize, 0usize);
+        let id? = TermId.pack(lane, idx.as(u32)) else { return error AllocErr.OutOfMemory; }
+        return error AllocErr.OutOfMemory while words.len() > u32.MAX.as(usize) - self.extra.len();
+        self.tags.try_reserve(1usize)!;
+        self.data.try_reserve(1usize)!;
+        self.lengths.try_reserve(1usize)!;
+        self.hashes.try_reserve(1usize)!;
+        self.chain.try_reserve(1usize)!;
+        self.extra.try_reserve(words.len())!;
+        let d = if words.is_empty() { data } else { self.extra.len().as(u32) }
+        self.extra.try_extend_from_slice(words)!;
+        self.tags.try_push(tag)!;
+        self.data.try_push(d)!;
+        self.lengths.try_push(words.len().as(u32))!;
+        self.hashes.try_push(hash)!;
+        self.chain.try_push(prev)!;
+        id
+    }
+}

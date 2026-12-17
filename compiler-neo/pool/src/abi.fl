@@ -1,0 +1,199 @@
+{-
+    Type identity follows the structural DAG. Each edge contributes the
+    digest of its child, never its transient lane/index or extra offset.
+    A caller loading several packages can bind session IDs to canonical
+    path, symbol and global-origin digests before querying the world.
+-}
+use encoding.{Word, data_is_decl, data_is_term}
+use luna_base.{Blake3Hasher, DeclId, Digest128, GlobalRuntimeId, SymId, deliver_domain_alloc}
+use pool.SemanticPool;
+use std.collections.HashMap;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+use term_ids.{RawTermTag, TermId, TypeRef}
+use worlds.{TypeIdErr, TypeIdWorld}
+
+pub struct PoolTypeIdWorld
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pool: *SemanticPool<.A = A, .allocator = allocator>,
+    cache: HashMap<TermId, Digest128, .A = A, .allocator = allocator>,
+    names: HashMap<u64, Digest128, .A = A, .allocator = allocator>,
+}
+
+struct Visit {
+    id: TermId,
+    exiting: bool = false,
+}
+
+derive Clone, Copy for Visit;
+
+fn feed(h: *Blake3Hasher, digest: Digest128) {
+    let bytes = digest.bytes;
+    h.write_bytes(bytes.as_slice());
+}
+
+fn key(domain: u32, value: u32) -> u64 = domain.as(u64) * 4_294_967_296u64 + value.as(u64);
+
+impl PoolTypeIdWorld<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new(pool: *SemanticPool<.A = A, .allocator = alloc>) -> &pool Self {
+        Self {
+            pool: pool,
+            cache: HashMap<TermId, Digest128, .A = A, .allocator = alloc>.new(),
+            names: HashMap<u64, Digest128, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn cached_count(*self) -> usize = self.cache.len();
+
+    fn bind(*self, domain: u32, value: u32, digest: Digest128) -> !AllocErr void {
+        let _ = self.names.try_insert(key(domain, value), digest)!;
+        self.cache.clear();
+    }
+
+    pub fn bind_decl(*self, id: DeclId, digest: Digest128) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.names.buffer(), self.cache.buffer(), .heap, .external)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.bind(0u32, id.raw_u32(), digest))
+    }
+
+    pub fn bind_global(*self, id: GlobalRuntimeId, digest: Digest128) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.names.buffer(), self.cache.buffer(), .heap, .external)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.bind(1u32, id.raw_u32(), digest))
+    }
+
+    pub fn bind_symbol(*self, id: SymId, digest: Digest128) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.names.buffer(), self.cache.buffer(), .heap, .external)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.bind(2u32, id.raw_u32(), digest))
+    }
+
+    fn identity(*self, domain: u32, value: u32) -> Digest128 {
+        if self.names.get(key(domain, value)) is bound? do {
+            return bound;
+        }
+        var h = Blake3Hasher.new();
+        h.write_str("luna.abi.identity.v4");
+        h.write_u32(domain);
+        h.write_u32(value);
+        h.finish_128()
+    }
+
+    fn row(*self, id: TermId) -> !TypeIdErr Digest128 {
+        let p = self.pool.*;
+        let info = p.lookup(id).ok_or(TypeIdErr.IncompleteType)!;
+        let tag = info.tag;
+        let d = info.data;
+        var h = Blake3Hasher.new();
+        h.write_str("luna.abi.term.v4");
+        h.write_u32(tag.raw.as(u32));
+        h.write_u32(info.len);
+        if info.len == 0u32 {
+            when {
+                data_is_term(tag) => feed(h.ref, self.child(d)!),
+                data_is_decl(tag) => feed(h.ref, self.identity(0u32, d)),
+                tag == RawTermTag.RUNTIME_GLOBAL => feed(h.ref, self.identity(1u32, d)),
+                tag == RawTermTag.VAL_SYMBOL or tag == RawTermTag.VAL_STR => feed(h.ref, self.identity(2u32, d)),
+                else => h.write_u32(d),
+            }
+        }
+        for i in 0usize..info.len.as(usize) {
+            let word = p.extra_word(id, i).unwrap();
+            p.word_role(id, info, i) match {
+                .scalar => h.write_u32(word),
+                .term => feed(h.ref, self.child(word)!),
+                .decl => feed(h.ref, self.identity(0u32, word)),
+                .symbol => feed(h.ref, self.identity(2u32, word)),
+            }
+        }
+        h.finish_128()
+    }
+
+    fn child(*self, raw: u32) -> !TypeIdErr Digest128 {
+        let id = TermId.from_raw(raw).ok_or(TypeIdErr.IncompleteType)!;
+        self.cache.get(id).ok_or(TypeIdErr.IncompleteType)
+    }
+
+    pub fn try_abi_type_id(*self, ty: TypeRef) -> ![AllocErr, TypeIdErr] Digest128
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.cache.buffer(), .heap, .external)
+                and system(),
+    {
+        return error TypeIdErr.NonGlobalRuntimeOrigin while ty.has_runtime_env();
+        let p = self.pool.*;
+        var todo = Vec<Visit, .A = A, .allocator = alloc>.new();
+        todo.try_push(Visit { id: ty.core })!;
+        while todo.pop() is visit? do {
+            let id = visit.id;
+            continue while self.cache.get(id).is_some();
+            let r = p.lookup(id).ok_or(TypeIdErr.IncompleteType)!;
+            return error TypeIdErr.NonGlobalRuntimeOrigin while r.tag == RawTermTag.HOLE or r.tag == RawTermTag.RIGID_RUNTIME;
+            return error TypeIdErr.IncompleteType while r.tag == RawTermTag.VAL_STORE_HANDLE
+                or r.tag == RawTermTag.RIGID_TYPE
+                or r.tag == RawTermTag.RIGID_VALUE;
+            if visit.exiting {
+                let value = self.row(id)!;
+                let _ = self.cache.try_insert(id, value)!;
+                continue;
+            }
+            todo.try_push(Visit { id: id, exiting: true })!;
+            if data_is_term(r.tag) {
+                let inner = TermId.from_raw(r.data).ok_or(TypeIdErr.IncompleteType)!;
+                todo.try_push(Visit { id: inner })!;
+            }
+            for i in 0usize..r.len.as(usize) {
+                continue while not p.extra_is_term(id, i);
+                let inner = TermId.from_raw(p.extra_word(id, i).unwrap()).ok_or(TypeIdErr.IncompleteType)!;
+                todo.try_push(Visit { id: inner })!;
+            }
+        }
+        self.cache.get(ty.core).unwrap()
+    }
+
+    pub fn abi_type_id(*self, ty: TypeRef) -> !DecideAllocErr(alloc) !TypeIdErr Digest128
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.cache.buffer(), .heap, .external)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(TypeIdErr, self.try_abi_type_id(ty))
+    }
+}
+
+impl TypeIdWorld for PoolTypeIdWorld<> {
+    fn abi_type_id(*self, ty: TypeRef) -> !TypeIdErr Digest128
+    where
+        outcomes modify(self) and read(.heap, .external) and write(.heap, .external) and kill(self.cache.buffer(), .heap, .external) and system(),
+    {
+        deliver_domain_alloc<DefaultAllocator.default>(TypeIdErr, self.try_abi_type_id(ty))
+    }
+}

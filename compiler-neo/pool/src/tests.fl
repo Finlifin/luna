@@ -1,8 +1,9 @@
 use inference.{InferTerm, InferenceArena, MetaId}
 use luna_base.ItemRelSpan;
-use pool.{SemanticPool, TermView}
+use pool.SemanticPool;
 use std.prelude.*;
 use term_ids.{RawTermTag, RuntimeEnvId, Sort, TermId, TypeRef}
+use views.TermView;
 
 test term_id_8_24_lanes_and_type_ref_equality {
     std.panic.assert_eq(Type.size_of(?TermId), 4usize);
@@ -26,13 +27,13 @@ test term_id_8_24_lanes_and_type_ref_equality {
 test term_view_stable_variant_pattern_and_inference_rollback {
     var pool = SemanticPool<>.new();
     let opt_i32 = pool.alloc_term(RawTermTag.OPTIONAL, TermId.TY_I32.raw_u32());
-    let view = TermView<pool.ref> { id: opt_i32 }
+    let view = TermView<.pool = pool.ref> { id: opt_i32 }
     let inner_ok = view match {
         .optional(inner) => inner == TermId.TY_I32,
         .primitive(_) => false,
         .pointer(_) => false,
         .normal_form(_) => false,
-        .other(_) => false,
+        _ => false,
     }
     std.panic.assert(inner_ok);
 
@@ -50,4 +51,377 @@ test term_view_stable_variant_pattern_and_inference_rollback {
     inf.rollback(mark);
     std.panic.assert(inf.solution(m0) matches null);
     std.panic.assert_eq(inf.generation(m0), 0u32);
+}
+
+use luna_base.{DeclId, GlobalRuntimeId}
+use pool.PoolLocal;
+use runtime_env.RuntimeAtom;
+use std.mem.ArenaAllocator;
+
+test local_lanes_and_generic_views {
+    var arena = ArenaAllocator<>.new();
+    var p = SemanticPool<.A = ArenaAllocator<>, .allocator = arena.ref>.try_new().unwrap();
+    for i in 0u32..64u32 {
+        let t = TermId.from_raw(i).unwrap();
+        std.panic.assert(t.is_preinterned());
+        std.panic.assert_eq(p.try_alloc_term(p.tag_of(t), p.data_of(t)).unwrap(), t);
+    }
+    let packet = [5u32, 1u32, TermId.TY_BOOL.raw_u32()];
+    let nf = p.try_intern(RawTermTag.NORMAL_FORM_TYPE, 0u32, packet.as_slice(), .local = PoolLocal.new(3u8).unwrap()).unwrap();
+    let again = p.try_intern(RawTermTag.NORMAL_FORM_TYPE, 0u32, packet.as_slice()).unwrap();
+    std.panic.assert_eq(nf, again);
+    std.panic.assert_eq(nf.lane(), 3u8);
+    std.panic.assert_eq(p.local_term_count(), 64usize);
+    std.panic.assert_eq(p.lane_len(3u8), 1usize);
+    std.panic.assert(PoolLocal.new(128u8).is_none());
+    let view = TermView<.A = ArenaAllocator<>, .allocator = arena.ref, .pool = p.ref> { id: nf }
+    let .normal_form(r) = view else { std.panic.panic("nf view"); }
+    std.panic.assert_eq(r.len, 3u32);
+    std.panic.assert_eq(p.extra_word(nf, 2usize).unwrap(), TermId.TY_BOOL.raw_u32());
+}
+
+test environment_composition_and_alpha_alias_classes {
+    var p = SemanticPool<>.new();
+    let a = [RuntimeAtom.local_slot(9u32)];
+    let b = [RuntimeAtom.local_slot(10u32)];
+    let ae = p.intern_env(a.as_slice());
+    let be = p.intern_env(b.as_slice());
+    std.panic.assert_eq(ae, p.intern_env(a.as_slice()));
+    let bind = [RuntimeAtom { kind: .bound_var, payload_a: 0u32, payload_b: 0u32 }];
+    let sigma = p.intern_env(bind.as_slice());
+    std.panic.assert_eq(p.compose_env(sigma, ae), ae);
+    std.panic.assert_eq(p.compose_env(RuntimeEnvId.EMPTY, be), be);
+    std.panic.assert_eq(p.compose_env(sigma, RuntimeEnvId.EMPTY), sigma);
+    std.panic.assert_eq(p.compose_env(p.compose_env(sigma, sigma), ae), p.compose_env(sigma, p.compose_env(sigma, ae)));
+    let h = p.runtime_hole(0u16);
+    let x = TypeRef.with_env(h, ae);
+    let y = TypeRef.with_env(h, be);
+    let pair = [x, x];
+    let split = [x, y];
+    let renamed = [y, y];
+    let owner = DeclId.new(7u32).unwrap();
+    let no = Vec<?TypeRef>.new();
+    let domains = [TypeRef.pure_core(TermId.TY_U32)];
+    let sig = TypeRef.pure_core(TermId.TY_VOID);
+    let (key, actual) = p.canonicalize_open_key(owner, pair.as_slice(), no.as_slice(), sig, domains.as_slice());
+    let (same, second) = p.canonicalize_open_key(owner, renamed.as_slice(), no.as_slice(), sig, domains.as_slice());
+    let (distinct, bindings) = p.canonicalize_open_key(owner, split.as_slice(), no.as_slice(), sig, domains.as_slice());
+    std.panic.assert_eq(key, same);
+    std.panic.assert(key != distinct and actual != second);
+    std.panic.assert_eq(p.env_len(bindings), 2usize);
+    std.panic.assert_eq(p.key_term(key.decl_inputs, 1usize).unwrap(), h);
+    let origin = GlobalRuntimeId.new(4u32).unwrap();
+    let globals = [RuntimeAtom.global(origin)];
+    let env = p.intern_env(globals.as_slice());
+    let ty = p.subst_type_ref(TypeRef.with_env(h, sigma), env);
+    std.panic.assert(not ty.has_runtime_env());
+    std.panic.assert_eq(p.tag_of(ty.core), RawTermTag.RUNTIME_GLOBAL);
+    std.panic.assert_eq(p.data_of(ty.core), 4u32);
+}
+
+use inference.FreezeErr;
+
+test inference_occurs_transactions_and_freezing {
+    var pool = SemanticPool<>.new();
+    var inf = InferenceArena<>.new();
+    let outer = inf.checkpoint();
+    let m = inf.fresh_meta(.ty, ItemRelSpan.SYNTHETIC);
+    let hole = inf.try_intern_term(.meta(m)).unwrap();
+    let bind = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let head = pool.alloc_term(RawTermTag.OPTIONAL, bind.raw_u32());
+    let args = [hole];
+    let root = inf.try_instantiate(head, RuntimeEnvId.EMPTY, args.as_slice()).unwrap();
+    let count = pool.local_term_count();
+    std.panic.assert(inf.freeze_to_type_ref(pool.ref, root, 0u32) matches error FreezeErr.UnresolvedMeta(_));
+    std.panic.assert_eq(pool.local_term_count(), count);
+    std.panic.assert(inf.unify(hole, root) matches error FreezeErr.CycleDetected);
+    let inner = inf.checkpoint();
+    let int = inf.try_intern_term(.frozen(TypeRef.pure_core(TermId.TY_I32))).unwrap();
+    std.panic.assert(inf.unify(hole, int).unwrap());
+    std.panic.assert_eq(inf.resolve_shallow(hole).unwrap(), int);
+    let resolved = inf.resolve_deep(root).unwrap();
+    let .instantiate { args: children, ... } = inf.term(resolved).unwrap() else { std.panic.panic("expected instance"); }
+    std.panic.assert_eq(inf.arg(children, 0usize).unwrap(), int);
+    let ty = inf.freeze_to_type_ref(pool.ref, root, 0u32).unwrap();
+    std.panic.assert_eq(ty.core, pool.alloc_term(RawTermTag.OPTIONAL, TermId.TY_I32.raw_u32()));
+    inf.rollback(inner);
+    std.panic.assert(inf.solution(m).is_none());
+    inf.try_assign(m, root).unwrap();
+    std.panic.assert(inf.resolve_deep(root) matches error FreezeErr.CycleDetected);
+    inf.rollback(outer);
+    std.panic.assert_eq(inf.meta_count(), 0usize);
+    let local = [RuntimeAtom.local_slot(3u32)];
+    let env = pool.intern_env(local.as_slice());
+    let with_env = TypeRef.with_env(pool.runtime_hole(0u16), env);
+    let expr = inf.try_intern_term(.frozen(with_env)).unwrap();
+    std.panic.assert(inf.freeze_to_type_ref(pool.ref, expr, 3u32) matches error FreezeErr.EscapingRuntimeOrigin);
+    std.panic.assert_eq(inf.freeze_to_type_ref(pool.ref, expr, 4u32).unwrap(), with_env);
+}
+
+use layout.{NominalKind, PoolLayoutWorld}
+use worlds.{LayoutErr, NicheKind}
+
+test layout_fields_recursion_and_niches {
+    var pool = SemanticPool<>.new();
+    var world = PoolLayoutWorld<>.new(pool.ref);
+    let id = DeclId.new(4u32).unwrap();
+    let decl = pool.alloc_term(RawTermTag.NOMINAL_NULLARY, id.raw_u32());
+    let opt = pool.alloc_term(RawTermTag.OPTIONAL, decl.raw_u32());
+    let word = [TermId.TY_U32];
+    world.register(id, .structure, word.as_slice(), .niche = .u32_max);
+    std.panic.assert_eq(world.layout_of(TermId.TY_OPT_BOOL).unwrap().size, 1u64);
+    std.panic.assert_eq(world.layout_of(opt).unwrap().size, 4u64);
+    let fields = [TermId.TY_U8, TermId.TY_U32, TermId.TY_U16];
+    world.register(id, .structure, fields.as_slice());
+    let record = world.layout_of(decl).unwrap();
+    std.panic.assert_eq(record.size, 12u64);
+    std.panic.assert_eq(record.align, 4u32);
+    std.panic.assert_eq(world.field_offset(record, 1usize).unwrap(), 4u64);
+    let zero = Vec<TermId>.new();
+    world.register(id, .structure, zero.as_slice());
+    std.panic.assert(world.layout_of(decl).unwrap().is_zst);
+    let recursive = [decl];
+    world.register(id, .structure, recursive.as_slice());
+    std.panic.assert(world.layout_of(decl) matches error LayoutErr.RecursiveByValueCycle);
+    world.register(id, .enumeration, word.as_slice());
+    std.panic.assert_eq(world.layout_of(decl).unwrap().size, 8u64);
+    let car = pool.application(RawTermTag.NORMAL_FORM_TYPE, id, fields.as_slice());
+    world.register(id, .product, zero.as_slice());
+    std.panic.assert_eq(world.layout_of(car).unwrap().size, 12u64);
+    world.register(id, .array, zero.as_slice());
+    let n = pool.alloc_term(RawTermTag.VAL_INT, 8u32);
+    let values = [TermId.TY_U32, n];
+    let arr = pool.application(RawTermTag.NORMAL_FORM_TYPE, id, values.as_slice());
+    std.panic.assert_eq(world.layout_of(arr).unwrap().size, 32u64);
+    let cached = world.cached_count();
+    let closed = TypeRef.pure_core(arr);
+    let open_ty = TypeRef.with_env(arr, RuntimeEnvId.new(9u32).unwrap());
+    std.panic.assert_eq(world.layout_of(open_ty.core).unwrap(), world.layout_of(closed.core).unwrap());
+    std.panic.assert_eq(world.cached_count(), cached);
+    std.panic.assert(world.layout_of(TermId.TY_TYPE) matches error LayoutErr.UnsizedType);
+}
+
+use abi.PoolTypeIdWorld;
+use luna_base.Digest128;
+use worlds.TypeIdErr;
+
+test abi_merkle_is_lane_independent_and_never_unfolds {
+    var left = SemanticPool<>.new();
+    var right = SemanticPool<>.new();
+    let words = [7u32, 1u32, TermId.TY_I32.raw_u32()];
+    let a = left.intern(RawTermTag.NORMAL_FORM_TYPE, 0u32, words.as_slice());
+    let b = right.intern(RawTermTag.NORMAL_FORM_TYPE, 0u32, words.as_slice(), .local = PoolLocal.new(6u8).unwrap());
+    std.panic.assert(a != b);
+    var direct = PoolTypeIdWorld<>.new(left.ref);
+    var other = PoolTypeIdWorld<>.new(right.ref);
+    let nf = direct.abi_type_id(TypeRef.pure_core(a)).unwrap();
+    std.panic.assert_eq(nf, other.abi_type_id(TypeRef.pure_core(b)).unwrap());
+    std.panic.assert(nf != direct.abi_type_id(TypeRef.pure_core(TermId.TY_I32)).unwrap());
+    std.panic.assert(direct.abi_type_id(TypeRef.with_env(a, RuntimeEnvId.new(1u32).unwrap())) matches error TypeIdErr.NonGlobalRuntimeOrigin);
+    let first = left.alloc_term(RawTermTag.RUNTIME_GLOBAL, 3u32);
+    let second = right.alloc_term(RawTermTag.RUNTIME_GLOBAL, 8u32);
+    let digest = Digest128.hash_str("canonical/path");
+    direct.bind_global(GlobalRuntimeId.new(3u32).unwrap(), digest);
+    other.bind_global(GlobalRuntimeId.new(8u32).unwrap(), digest);
+    std.panic.assert_eq(direct.abi_type_id(TypeRef.pure_core(first)).unwrap(), other.abi_type_id(TypeRef.pure_core(second)).unwrap());
+}
+
+use encoding.PoolErr;
+use mmap_kit.Mapping;
+use readonly.ReadonlyLane;
+
+fn put_word(out: Slice<u8>, off: usize, value: u32) {
+    let bytes = value.to_le_bytes();
+    for i in 0usize..4usize {
+        out[off + i].* = bytes[i].*;
+    }
+}
+
+-- 66 u8 tags, padded to 68, then data, length, hash and payload columns.
+fn image(child: u32) -> Mapping {
+    let pages = Mapping.anonymous(1136usize).unwrap();
+    let data = pages.writable().unwrap();
+    data[64usize].* = RawTermTag.OPTIONAL.raw;
+    data[65usize].* = RawTermTag.NORMAL_FORM_TYPE.raw;
+    put_word(data, 68usize + 256usize, TermId.TY_I32.raw_u32());
+    put_word(data, 332usize + 260usize, 3u32);
+    put_word(data, 596usize + 520usize, 4321u32);
+    put_word(data, 1124usize, 3u32);
+    put_word(data, 1128usize, 1u32);
+    put_word(data, 1132usize, child);
+    pages
+}
+
+test mapped_lane_relocation_and_deduplication {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        var p = SemanticPool<>.new();
+        let first = ReadonlyLane.new(image(64u32), 66usize, 3usize, Vec<TermId>.new(), .decl_base = 2u32).unwrap();
+        p.mount_readonly_lane(128u8, first)! {
+            _ => std.panic.panic("mount"),
+        }
+        let ty = p.mapped_term(128u8, 65u32).unwrap();
+        let opt = p.mapped_term(128u8, 64u32).unwrap();
+        std.panic.assert_eq(ty.lane(), 128u8);
+        std.panic.assert_eq(p.content_hash(ty), 4321u64);
+        std.panic.assert_eq(p.data_of(opt), TermId.TY_I32.raw_u32());
+        std.panic.assert_eq(p.extra_word(ty, 0usize).unwrap(), 5u32);
+        std.panic.assert_eq(p.extra_word(ty, 2usize).unwrap(), opt.raw_u32());
+        std.panic.assert_eq(p.mapped_decl(128u8, 3u32).unwrap().raw_u32(), 5u32);
+        std.panic.assert(p.mapped_term(128u8, 66u32).is_none());
+        let inputs = [opt];
+        std.panic.assert_eq(p.alloc_term(RawTermTag.OPTIONAL, TermId.TY_I32.raw_u32()), opt);
+        std.panic.assert_eq(p.application(RawTermTag.NORMAL_FORM_TYPE, DeclId.new(5u32).unwrap(), inputs.as_slice()), ty);
+        std.panic.assert_eq(p.local_term_count(), 64usize);
+        let mut_imports = Vec<TermId>.new();
+        mut_imports.push(ty);
+        let second = ReadonlyLane.new(image(0x8000_0000u32), 66usize, 3usize, mut_imports).unwrap();
+        p.mount_readonly_lane(129u8, second)! {
+            _ => std.panic.panic("mount"),
+        }
+        let imported = p.mapped_term(129u8, 65u32).unwrap();
+        std.panic.assert_eq(p.extra_word(imported, 2usize).unwrap(), ty.raw_u32());
+        std.panic.assert(ReadonlyLane.new(image(65u32), 66usize, 3usize, Vec<TermId>.new()) matches error PoolErr.InvalidReference);
+        std.panic.assert(ReadonlyLane.new(image(64u32), 66usize, 2usize, Vec<TermId>.new()) matches error PoolErr.InvalidPayload);
+        let bad = image(64u32);
+        bad.writable().unwrap()[64usize].* = RawTermTag.VAL_STORE_HANDLE.raw;
+        std.panic.assert(ReadonlyLane.new(bad, 66usize, 3usize, Vec<TermId>.new()) matches error PoolErr.LocalHandle);
+    }
+}
+
+use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
+use std.sync.Send;
+
+-- The task group join keeps the owner alive until all reads complete.
+struct InternBatch {
+    target: *SemanticPool<>,
+}
+
+impl Send for InternBatch {}
+
+impl Task for InternBatch {
+    fn run(self, worker: usize) -> Control {
+        let local = PoolLocal.new(worker.as(u8)).unwrap();
+        for i in 0u32..128u32 {
+            let payload = [i, 1u32, TermId.TY_U32.raw_u32()];
+            let id = self.target.intern(RawTermTag.NORMAL_FORM_TYPE, 0u32, payload.as_slice(), .local = local);
+            std.panic.assert_eq(self.target.extra_word(id, 0usize).unwrap(), i);
+        }
+        Control.proceed
+    }
+}
+
+test worker_lanes_share_one_structural_identity {
+    var p = SemanticPool<>.new();
+    let target = p.ref;
+    var threads = ThreadPool<InternBatch>.new(4usize)! {
+        _ => std.panic.panic("workers"),
+    }
+    var group = TaskGroup<InternBatch>.new();
+    for i in 0usize..32usize {
+        group.push(InternBatch { target: target });
+    }
+    let stats = threads.run(group).unwrap();
+    std.panic.assert_eq(stats.completed(), 32usize);
+    var total = 0usize;
+    for i in 0u8..4u8 {
+        total += p.lane_len(i);
+    }
+    std.panic.assert_eq(total, 64usize + 128usize);
+}
+
+test checked_rows_and_decoding {
+    var p = SemanticPool<>.new();
+    let first = [TermId.TY_U8, TermId.TY_U16];
+    let again = [TermId.TY_U16, TermId.TY_U8, TermId.TY_U8];
+    let err = p.error_result(TermId.TY_U32, first.as_slice());
+    std.panic.assert_eq(err, p.error_result(err, again.as_slice()));
+    std.panic.assert_eq(err, p.error_result(TermId.TY_U32, again.as_slice()));
+    std.panic.assert_eq(p.extra_word(err, 1usize).unwrap(), 2u32);
+    let op = DeclId.new(5u32).unwrap();
+    let computation = p.effect_result(err, op, first.as_slice());
+    std.panic.assert_eq(p.tag_of(computation), RawTermTag.EFFECT_QUALIFIED);
+    std.panic.assert(p.extra_is_decl(computation, 2usize));
+    std.panic.assert(p.extra_is_term(computation, 4usize));
+    let mut_world = PoolLayoutWorld<>.new(p.ref);
+    std.panic.assert_eq(mut_world.layout_of(err).unwrap().size, 8u64);
+    std.panic.assert_eq(mut_world.layout_of(computation).unwrap(), mut_world.layout_of(err).unwrap());
+    let truncated = [0u32, 1u32, 0u32, 3u32];
+    std.panic.assert(p.intern_checked(RawTermTag.EFFECT_QUALIFIED, 0u32, truncated.as_slice()) matches error PoolErr.InvalidPayload);
+    let invalid_ref = [0u32, 1u32, u32.MAX];
+    std.panic.assert(p.intern_checked(RawTermTag.NORMAL_FORM_TYPE, 0u32, invalid_ref.as_slice()) matches error PoolErr.InvalidReference);
+    let refined = [TermId.TY_U32.raw_u32(), TermId.VAL_TRUE.raw_u32()];
+    let refinement = p.intern_checked(RawTermTag.REFINED, 0u32, refined.as_slice()).unwrap();
+    std.panic.assert_eq(mut_world.layout_of(refinement).unwrap().size, 4u64);
+    std.panic.assert_eq(p.sort(refinement), Sort.ty);
+    std.panic.assert_eq(p.sort(TermId.VAL_TRUE), Sort.comptime_val);
+    std.panic.assert_eq(p.sort(p.runtime_hole(1u16)), Sort.runtime_val);
+    std.panic.assert_eq(p.sort(p.try_bound(1u32, 70000u32, 1u32).unwrap()), Sort.comptime_val);
+}
+
+test nominal_values_injected_layout_and_overflow {
+    var p = SemanticPool<>.new();
+    let owner = DeclId.new(8u32).unwrap();
+    let mut_world = PoolLayoutWorld<>.new(p.ref);
+    let fields = Vec<TermId>.new();
+    mut_world.register(owner, .product, fields.as_slice());
+    let value = [TermId.TY_OBJECT.raw_u32(), u32.MAX, 2u32, TermId.TY_U8.raw_u32(), TermId.TY_I32.raw_u32()];
+    let args = [p.intern_checked(RawTermTag.VAL_NOMINAL, 0u32, value.as_slice()).unwrap()];
+    let ty = p.application(RawTermTag.NORMAL_FORM_TYPE, owner, args.as_slice());
+    std.panic.assert_eq(mut_world.layout_of(ty).unwrap().size, 8u64);
+    let huge = [2u32, u32.MAX, u32.MAX];
+    let dims = [TermId.TY_I64, p.intern_checked(RawTermTag.VAL_INT_BIG, 0u32, huge.as_slice()).unwrap()];
+    let array = p.application(RawTermTag.NORMAL_FORM_TYPE, owner, dims.as_slice());
+    mut_world.register(owner, .array, fields.as_slice());
+    std.panic.assert(mut_world.layout_of(array) matches error LayoutErr.LayoutOverflow);
+    let pointer = p.alloc_term(RawTermTag.OPTIONAL, TermId.TY_PTR_U8.raw_u32());
+    std.panic.assert_eq(mut_world.layout_of(pointer).unwrap().size, 8u64);
+    let custom = [TermId.TY_I16];
+    mut_world.register(owner, .structure, custom.as_slice(), .niche = .option_case_custom);
+    let nom = p.application(RawTermTag.NOMINAL, owner, fields.as_slice());
+    let opt = p.alloc_term(RawTermTag.OPTIONAL, nom.raw_u32());
+    std.panic.assert_eq(mut_world.layout_of(opt).unwrap().size, 2u64);
+}
+
+test inference_rolled_back_partial_binding {
+    var p = SemanticPool<>.new();
+    var inf = InferenceArena<>.new();
+    let m = inf.fresh_meta(.ty, ItemRelSpan.SYNTHETIC);
+    let hole = inf.try_intern_term(.meta(m)).unwrap();
+    let x = inf.try_intern_term(.frozen(TypeRef.pure_core(TermId.TY_I8))).unwrap();
+    let y = inf.try_intern_term(.frozen(TypeRef.pure_core(TermId.TY_I16))).unwrap();
+    let args = [p.try_bound(0u32, 0u32, 0u32).unwrap(), p.try_bound(0u32, 1u32, 0u32).unwrap()];
+    let head = p.application(RawTermTag.NOMINAL, DeclId.new(2u32).unwrap(), args.as_slice());
+    let lhs = [x, hole];
+    let rhs = [y, x];
+    let l = inf.try_instantiate(head, RuntimeEnvId.EMPTY, lhs.as_slice()).unwrap();
+    let r = inf.try_instantiate(head, RuntimeEnvId.EMPTY, rhs.as_slice()).unwrap();
+    std.panic.assert(not inf.unify(l, r).unwrap());
+    std.panic.assert(inf.solution(m).is_none());
+    std.panic.assert_eq(inf.generation(m), 0u32);
+    let wrong = inf.try_intern_term(.frozen(TypeRef.pure_core(TermId.VAL_TRUE))).unwrap();
+    inf.try_assign(m, wrong).unwrap();
+    std.panic.assert(inf.freeze_to_type_ref(p.ref, hole, 0u32) matches error FreezeErr.SortMismatch);
+}
+
+test arena_worlds_and_inference {
+    var arena = ArenaAllocator<>.new();
+    var p = SemanticPool<.A = ArenaAllocator<>, .allocator = arena.ref>.try_new().unwrap();
+    var inf = InferenceArena<.A = ArenaAllocator<>, .allocator = arena.ref>.new();
+    let m = inf.try_fresh_meta(.ty, ItemRelSpan.SYNTHETIC).unwrap();
+    let x = inf.try_intern_term(.frozen(TypeRef.pure_core(TermId.TY_BOOL))).unwrap();
+    inf.try_assign(m, x).unwrap();
+    let hole = inf.try_intern_term(.meta(m)).unwrap();
+    let ty = inf.try_freeze_to_type_ref(p.ref, hole, 0u32)! {
+        _ => std.panic.panic("freeze"),
+    }
+    var layout = PoolLayoutWorld<.A = ArenaAllocator<>, .allocator = arena.ref>.new(p.ref);
+    let shape = layout.try_layout_of(ty.core)! {
+        _ => std.panic.panic("layout"),
+    }
+    std.panic.assert_eq(shape.size, 1u64);
+    var abi = PoolTypeIdWorld<.A = ArenaAllocator<>, .allocator = arena.ref>.new(p.ref);
+    let _ = abi.try_abi_type_id(ty)! {
+        _ => std.panic.panic("abi"),
+    }
+    std.panic.assert_eq(abi.cached_count(), 1usize);
 }

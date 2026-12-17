@@ -1,0 +1,156 @@
+{-
+    Typed constructors preserve the normalization rules across consumers.
+    Trusted internal codecs use try_intern. Untrusted word streams must
+    pass the checked entry point before any child reference is followed.
+-}
+use encoding.{PoolErr, Roles, Word, data_is_decl, data_is_term, valid_shape}
+use luna_base.{DeclId, deliver_domain_alloc}
+use pool.{PoolLocal, SemanticPool}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, deliver_alloc}
+use std.prelude.*;
+use term_ids.{RawTermTag, Sort, TermId}
+
+fn field(words: Slice<u32>, i: usize) -> u32 = if i < words.len() { words[i].* } else { 0u32 }
+
+fn decoded_sort(code: u32) -> Sort {
+    code match {
+        1u32 => .comptime_val,
+        2u32 => .runtime_val,
+        _ => .ty,
+    }
+}
+
+impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn sort(*self, id: TermId) -> Sort {
+        let tag = self.tag_of(id);
+        tag.raw match {
+            16u8 or 24u8 or 25u8 or 29u8 or 31u8 or 40u8 or 45u8..=57u8 or 59u8..=71u8 => .comptime_val,
+            17u8 or 41u8..=43u8 => .runtime_val,
+            33u8 => if self.extra_word(id, 1usize) == TermId.TY_TYPE.raw_u32() { .ty } else { .comptime_val },
+            36u8 => decoded_sort(self.data_of(id) / 65536u32),
+            37u8 or 38u8 => {
+                let (_, _, code) = self.bound_parts(id);
+                decoded_sort(code)
+            },
+            _ => .ty,
+        }
+    }
+
+    fn validate_ref(*self, word: u32) -> bool {
+        let t? = TermId.from_raw(word) else { return false; }
+        self.contains(t)
+    }
+
+    pub fn try_intern_checked(
+        *self,
+        tag: RawTermTag,
+        data: u32,
+        words: Slice<u32>,
+        .local: PoolLocal = PoolLocal { lane: 0u8 },
+    ) -> ![AllocErr, PoolErr] TermId {
+        return error PoolErr.InvalidTerm while not tag.valid();
+        return error PoolErr.InvalidLane while local.lane_id() >= 128u8;
+        return error PoolErr.InvalidPayload while not valid_shape(
+            tag,
+            words.len(),
+            field(words, 0usize),
+            field(words, 1usize),
+            field(words, 2usize),
+            field(words, 3usize),
+            field(words, 4usize),
+        );
+        return error PoolErr.InvalidReference while data_is_term(tag) and not self.validate_ref(data);
+        return error PoolErr.InvalidReference while data_is_decl(tag) and DeclId.new(data).is_none();
+        var cursor = Roles { tag: tag }
+        var ops = 0u32;
+        for i in 0usize..words.len() {
+            let raw = words[i].*;
+            let kind = cursor.step(i, raw);
+            return error PoolErr.InvalidReference while kind == .term and not self.validate_ref(raw);
+            if kind == .decl {
+                ops += 1u32;
+                return error PoolErr.InvalidReference while DeclId.new(raw).is_none();
+            }
+        }
+        return error PoolErr.InvalidPayload while tag == RawTermTag.EFFECT_QUALIFIED and (cursor.next_op != words.len() or cursor.second != ops);
+        self.try_intern(tag, data, words, .local = local)
+    }
+
+    pub fn intern_checked(
+        *self,
+        tag: RawTermTag,
+        data: u32,
+        words: Slice<u32>,
+        .local: PoolLocal = PoolLocal { lane: 0u8 },
+    ) -> !DecideAllocErr(alloc) !PoolErr TermId {
+        deliver_domain_alloc<alloc>(PoolErr, self.try_intern_checked(tag, data, words, .local = local))
+    }
+
+    pub fn try_error_result(*self, result: TermId, errors: Slice<TermId>) -> !AllocErr TermId {
+        return result while errors.is_empty();
+        var words = Vec<u32, .A = A, .allocator = alloc>.new();
+        words.try_push(result.raw_u32())!;
+        words.try_push(0u32)!;
+        var core = result;
+        while self.tag_of(core) == RawTermTag.ERROR_QUALIFIED {
+            for i in 2usize..self.extra_slice(core).len_usize() {
+                words.try_push(self.extra_word(core, i).unwrap())!;
+            }
+            core = TermId.from_raw(self.extra_word(core, 0usize).unwrap()).unwrap();
+        }
+        words.set(0usize, core.raw_u32());
+        for i in 0usize..errors.len() {
+            words.try_push(errors[i].*.raw_u32())!;
+        }
+
+        -- Small sorted set, deterministic structural hashes across worker lanes.
+        var end = 2usize;
+        for i in 2usize..words.len() {
+            let word = words.get(i).unwrap();
+            let h = self.content_hash(TermId.from_raw(word).unwrap());
+            var j = end;
+            var duplicate = false;
+            while j > 2usize {
+                let prev = words.get(j - 1usize).unwrap();
+                if prev == word {
+                    duplicate = true;
+                    break;
+                }
+                let ph = self.content_hash(TermId.from_raw(prev).unwrap());
+                break while ph < h or (ph == h and prev < word);
+                j -= 1usize;
+            }
+            continue while duplicate;
+            var pos = end;
+            while pos > j {
+                words.set(pos, words.get(pos - 1usize).unwrap());
+                pos -= 1usize;
+            }
+            words.set(j, word);
+            end += 1usize;
+        }
+        words.truncate(end);
+        words.set(1usize, (end - 2usize).as(u32));
+        self.try_intern(RawTermTag.ERROR_QUALIFIED, 0u32, words.as_slice())
+    }
+
+    pub fn error_result(*self, result: TermId, errors: Slice<TermId>) -> !DecideAllocErr(alloc) TermId {
+        deliver_alloc<alloc>(self.try_error_result(result, errors))
+    }
+
+    pub fn try_effect_result(*self, result: TermId, op: DeclId, args: Slice<TermId>) -> !AllocErr TermId {
+        var words = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(args.len() + 4usize)!;
+        words.try_push(result.raw_u32())!;
+        words.try_push(1u32)!;
+        words.try_push(op.raw_u32())!;
+        words.try_push(args.len().as(u32))!;
+        for i in 0usize..args.len() {
+            words.try_push(args[i].*.raw_u32())!;
+        }
+        self.try_intern(RawTermTag.EFFECT_QUALIFIED, 0u32, words.as_slice())
+    }
+
+    pub fn effect_result(*self, result: TermId, op: DeclId, args: Slice<TermId>) -> !DecideAllocErr(alloc) TermId {
+        deliver_alloc<alloc>(self.try_effect_result(result, op, args))
+    }
+}

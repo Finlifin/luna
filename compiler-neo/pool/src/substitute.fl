@@ -1,0 +1,261 @@
+use encoding.{Roles, Word, data_is_term}
+use luna_base.{DeclId, ExtraSlice}
+use pool.SemanticPool;
+use runtime_env.{OpenInstanceKey, RuntimeAtom, RuntimeAtomKind}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, deliver_alloc}
+use std.prelude.*;
+use term_ids.{RawTermTag, RuntimeEnvId, TermId, TypeRef}
+
+-- A substitution has one binder depth and one alpha map for all inputs,
+-- including the signature and the types of the holes it introduces.
+struct Rewrite where A :- Allocator, quote alloc: lift *A {
+    atoms: Vec<RuntimeAtom, .A = A, .allocator = alloc>,
+    abstract_rigid: bool,
+}
+
+impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
+    fn new(open: bool) -> Self = Self { atoms: Vec<RuntimeAtom, .A = A, .allocator = alloc>.new(), abstract_rigid: open }
+
+    fn atom(*self, pool: *SemanticPool<.A = A, .allocator = alloc>, a: RuntimeAtom) -> !AllocErr TermId {
+        if a.kind == RuntimeAtomKind.global_singleton {
+            return pool.try_alloc_term(RawTermTag.RUNTIME_GLOBAL, a.payload_a);
+        }
+        for i in 0usize..self.atoms.len() {
+            return pool.try_runtime_hole(i.as(u16)) while self.atoms.get(i) == a;
+        }
+        let i = self.atoms.len();
+        return error AllocErr.OutOfMemory while i > 65_535usize;
+        self.atoms.try_push(a)!;
+        pool.try_runtime_hole(i.as(u16))
+    }
+
+    fn run(*self, pool: *SemanticPool<.A = A, .allocator = alloc>, ty: TypeRef, args: Slice<TypeRef>, depth: u32) -> !AllocErr TermId {
+        let id = ty.core;
+        let tag = pool.tag_of(id);
+        let data = pool.data_of(id);
+        if tag == RawTermTag.HOLE and data / 65_536u32 == 2u32 {
+            let a? = pool.env_atom(ty.env, data'bitvec[0..16].as(usize)) else { return id; }
+            return self.atom(pool, a);
+        }
+        if tag == RawTermTag.RIGID_RUNTIME and self.abstract_rigid.* {
+            return self.atom(pool, RuntimeAtom { kind: .rigid_param, payload_a: data, payload_b: 0u32 });
+        }
+        if tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE {
+            let (level, index, sort) = pool.bound_parts(id);
+            return id while args.is_empty() or level < depth;
+            if level == depth {
+                return id while index.as(usize) >= args.len();
+                let replacement = args[index.as(usize)].*;
+                let empty = args.slice(0usize, 0usize).unwrap();
+                let shifted = pool.shift_bound(replacement.core, depth, 0u32)!;
+                return self.run(pool, TypeRef.with_env(shifted, replacement.env), empty, 0u32);
+            }
+            return pool.try_bound(level - 1u32, index, sort);
+        }
+        if data_is_term(tag) {
+            let sub = TypeRef.with_env(TermId.from_raw(data).unwrap(), ty.env);
+            let inner = self.run(pool, sub, args, depth)!;
+            return id while inner.raw_u32() == data;
+            return pool.try_alloc_term(tag, inner.raw_u32());
+        }
+        let n = pool.extra_slice(id).len_usize();
+        return id while n == 0usize;
+        let inner_depth = if tag == RawTermTag.FUNCTION { depth + 1u32 } else { depth }
+        var words = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        var fields = Roles { tag: tag }
+        var changed = false;
+        for i in 0usize..n {
+            let raw = pool.extra_word(id, i).unwrap();
+            var w = raw;
+            if fields.step(i, raw) == .term {
+                let sub = TypeRef.with_env(TermId.from_raw(raw).unwrap(), ty.env);
+                w = self.run(pool, sub, args, inner_depth)!.raw_u32();
+            }
+            changed = changed or w != raw;
+            words.try_push(w)!;
+        }
+        return id while not changed;
+        pool.try_intern(tag, 0u32, words.as_slice())
+    }
+}
+
+impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn try_runtime_hole(*self, index: u16) -> !AllocErr TermId {
+        self.try_alloc_term(RawTermTag.HOLE, 131_072u32 + index.as(u32))
+    }
+
+    pub fn runtime_hole(*self, index: u16) -> !DecideAllocErr(alloc) TermId {
+        deliver_alloc<alloc>(self.try_runtime_hole(index))
+    }
+
+    pub fn bound_parts(*self, id: TermId) -> Tuple<u32, u32, u32> {
+        if self.tag_of(id) == RawTermTag.BOUND_LARGE {
+            return (self.extra_word(id, 0usize).unwrap(), self.extra_word(id, 1usize).unwrap(), self.extra_word(id, 2usize).unwrap());
+        }
+        let d = self.data_of(id);
+        (d'bitvec[14..30].as(u32), d'bitvec[0..14].as(u32), d'bitvec[30..32].as(u32))
+    }
+
+    pub fn try_bound(*self, depth: u32, index: u32, sort: u32) -> !AllocErr TermId {
+        if depth < 65_536u32 and index < 16_384u32 {
+            return self.try_alloc_term(RawTermTag.BOUND, sort * 1_073_741_824u32 + depth * 16_384u32 + index);
+        }
+        let words = [depth, index, sort];
+        self.try_intern(RawTermTag.BOUND_LARGE, 0u32, words.as_slice())
+    }
+
+    fn shift_bound(*self, id: TermId, amount: u32, depth: u32) -> !AllocErr TermId {
+        return id while amount == 0u32;
+        let tag = self.tag_of(id);
+        if tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE {
+            let (level, index, sort) = self.bound_parts(id);
+            return id while level < depth;
+            let next? = level.checked_add(amount) else { return error AllocErr.OutOfMemory; }
+            return self.try_bound(next, index, sort);
+        }
+        if data_is_term(tag) {
+            let inner = self.shift_bound(TermId.from_raw(self.data_of(id)).unwrap(), amount, depth)!;
+            return self.try_alloc_term(tag, inner.raw_u32());
+        }
+        let n = self.extra_slice(id).len_usize();
+        return id while n == 0usize;
+        let inner_depth = if tag == RawTermTag.FUNCTION { depth + 1u32 } else { depth }
+        var words = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for i in 0usize..n {
+            var word = self.extra_word(id, i).unwrap();
+            if self.extra_is_term(id, i) {
+                word = self.shift_bound(TermId.from_raw(word).unwrap(), amount, inner_depth)!.raw_u32();
+            }
+            words.try_push(word)!;
+        }
+        self.try_intern(tag, 0u32, words.as_slice())
+    }
+
+    pub fn try_instantiate(*self, ty: TypeRef, args: Slice<TypeRef>) -> !AllocErr TypeRef
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.bindings_view(), .heap, .external)
+                and system(),
+    {
+        var map = Rewrite<A, alloc>.new(false);
+        let core = map.run(self, ty, args, 0u32)!;
+        TypeRef.with_env(core, self.try_intern_env(map.atoms.as_slice())!)
+    }
+
+    pub fn subst_term(*self, core: TermId, args: Slice<TypeRef>) -> !DecideAllocErr(alloc) TypeRef
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.bindings_view(), .heap, .external)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_instantiate(TypeRef.pure_core(core), args))
+    }
+
+    pub fn try_subst_type_ref(*self, ty: TypeRef, theta: RuntimeEnvId) -> !AllocErr TypeRef
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.bindings_view(), .heap, .external)
+                and system(),
+    {
+        return ty while ty.env.is_empty() or theta.is_empty();
+        let sigma = self.try_compose_env(ty.env, theta)!;
+        let sub = TypeRef.with_env(ty.core, sigma);
+
+        -- Preserve the core on ordinary renamings. Re-abstract only when
+        -- substitution discharges a global or merges two alias classes.
+        for i in 0usize..self.env_len(sigma) {
+            let a = self.env_atom(sigma, i).unwrap();
+            var duplicate = false;
+            for j in 0usize..i {
+                duplicate = duplicate or self.env_atom(sigma, j) == a;
+            }
+            if a.kind == RuntimeAtomKind.global_singleton or duplicate {
+                let empty = Vec<TypeRef, .A = A, .allocator = alloc>.new();
+                return self.try_instantiate(sub, empty.as_slice());
+            }
+        }
+        sub
+    }
+
+    pub fn subst_type_ref(*self, ty: TypeRef, theta: RuntimeEnvId) -> !DecideAllocErr(alloc) TypeRef
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.bindings_view(), .heap, .external)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_subst_type_ref(ty, theta))
+    }
+
+    pub fn try_canonicalize_open_key(
+        *self,
+        owner: DeclId,
+        decl: Slice<TypeRef>,
+        ordinary: Slice<?TypeRef>,
+        signature: TypeRef,
+        domains: Slice<TypeRef>,
+    ) -> !AllocErr Tuple<OpenInstanceKey, RuntimeEnvId>
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.bindings_view(), .heap, .external)
+                and system(),
+    {
+        var map = Rewrite<A, alloc>.new(true);
+        let empty = decl.slice(0usize, 0usize).unwrap();
+        var words = Vec<u32, .A = A, .allocator = alloc>.new();
+        for i in 0usize..decl.len() {
+            words.try_push(map.run(self, decl[i].*, empty, 0u32)!.raw_u32())!;
+        }
+        let inputs = self.key_slice(words.as_slice())!;
+        words.clear();
+        for i in 0usize..ordinary.len() {
+            let word = ordinary[i].* match {
+                value? => map.run(self, value, empty, 0u32)!.raw_u32(),
+                null => u32.MAX,
+            }
+            words.try_push(word)!;
+        }
+        let staged = self.key_slice(words.as_slice())!;
+        let sig = map.run(self, signature, empty, 0u32)!;
+        words.clear();
+        for i in 0usize..domains.len() {
+            words.try_push(map.run(self, domains[i].*, empty, 0u32)!.raw_u32())!;
+        }
+        let holes = self.key_slice(words.as_slice())!;
+        let key = OpenInstanceKey { owner: owner, decl_inputs: inputs, ordinary_inputs: staged, signature: sig, hole_domains: holes }
+        return (key, self.try_intern_env(map.atoms.as_slice())!);
+    }
+
+    pub fn canonicalize_open_key(
+        *self,
+        owner: DeclId,
+        decl: Slice<TypeRef>,
+        ordinary: Slice<?TypeRef>,
+        signature: TypeRef,
+        domains: Slice<TypeRef>,
+    ) -> !DecideAllocErr(alloc) Tuple<OpenInstanceKey, RuntimeEnvId>
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.bindings_view(), .heap, .external)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_canonicalize_open_key(owner, decl, ordinary, signature, domains))
+    }
+}

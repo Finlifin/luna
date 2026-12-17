@@ -1,0 +1,105 @@
+{-
+    Freeze has a read-only validation pass before any global interning.
+    The scope bound is the number of visible local slots in this unit.
+-}
+use inference.{FreezeErr, InferTerm, InferTermId, InferenceArena}
+use luna_base.deliver_domain_alloc;
+use pool.SemanticPool;
+use runtime_env.RuntimeAtomKind;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id}
+use std.prelude.*;
+use term_ids.{RawTermTag, RuntimeEnvId, Sort, TypeRef}
+
+impl:freeze InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn check_scope(
+        *self,
+        pool: *SemanticPool<.A = P, .allocator = pa>,
+        ty: TypeRef,
+        allowed_scope: u32,
+    ) -> !FreezeErr void where P :- Allocator, quote pa: lift *P {
+        return error FreezeErr.InvalidReference while not pool.contains(ty.core) or not pool.has_env(ty.env);
+        for i in 0usize..pool.env_len(ty.env) {
+            let atom = pool.env_atom(ty.env, i).unwrap();
+            if atom.kind == RuntimeAtomKind.local_slot or atom.kind == RuntimeAtomKind.field_proj {
+                return error FreezeErr.EscapingRuntimeOrigin while atom.payload_a >= allowed_scope;
+            }
+        }
+    }
+
+    pub fn freeze_to_type_ref(
+        *self,
+        pool: *SemanticPool<.A = P, .allocator = pa>,
+        root: InferTermId,
+        allowed_scope: u32,
+    ) -> !DecideAllocErr(alloc) !DecideAllocErr(pa) !FreezeErr TypeRef
+    where
+        P :- Allocator,
+        quote pa: lift *P,
+        outcomes
+            modify(self, pool, A.as(Allocator).alloc_state_view(alloc), P.as(Allocator).alloc_state_view(pa))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(pool.bindings_view(), .heap, .external)
+                and system(),
+    {
+        inline if Id<alloc> == Id<DefaultAllocator.default> {
+            deliver_domain_alloc<pa>(FreezeErr, self.try_freeze_to_type_ref(pool, root, allowed_scope))
+        } else {
+            self.try_freeze_to_type_ref(pool, root, allowed_scope)
+        }
+    }
+
+    pub fn try_freeze_to_type_ref(
+        *self,
+        pool: *SemanticPool<.A = P, .allocator = pa>,
+        root: InferTermId,
+        allowed_scope: u32,
+    ) -> ![AllocErr, FreezeErr] TypeRef
+    where
+        P :- Allocator,
+        quote pa: lift *P,
+        outcomes
+            modify(self, pool, A.as(Allocator).alloc_state_view(alloc), P.as(Allocator).alloc_state_view(pa))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(pool.bindings_view(), .heap, .external)
+                and system(),
+    {
+        let order = self.order(root, true, null)!;
+        for i in 0usize..order.len() {
+            let id = order.get(i).unwrap();
+            self.term(id).unwrap() match {
+                .frozen(ty) => self.check_scope(pool, ty, allowed_scope)!,
+                .instantiate { core_template, env, args: _ } => self.check_scope(pool, TypeRef.with_env(core_template, env), allowed_scope)!,
+                .meta(_) => {},
+            }
+        }
+        var result = Vec<?TypeRef, .A = A, .allocator = alloc>.try_with_capacity(self.terms.len())!;
+        for _ in 0usize..self.terms.len() {
+            result.try_push(null)!;
+        }
+        var inputs = Vec<TypeRef, .A = A, .allocator = alloc>.new();
+        for i in 0usize..order.len() {
+            let id = order.get(i).unwrap();
+            inputs.clear();
+            let ty = self.term(id).unwrap() match {
+                .frozen(t) => if t.has_runtime_env() { pool.try_instantiate(t, inputs.as_slice())! } else { t },
+                .meta(m) => {
+                    let solved = self.solution(m).unwrap();
+                    let ty = result.get(solved.index()).unwrap().unwrap();
+                    return error FreezeErr.SortMismatch while pool.sort(ty.core) != self.metas.get(m.index()).unwrap().sort;
+                    ty
+                },
+                .instantiate { core_template, env, args } => {
+                    for j in 0usize..args.len_usize() {
+                        let arg = self.arg(args, j).unwrap();
+                        inputs.try_push(result.get(arg.index()).unwrap().unwrap())!;
+                    }
+                    pool.try_instantiate(TypeRef.with_env(core_template, env), inputs.as_slice())!
+                },
+            }
+            result.set(id.index(), ty);
+        }
+        result.get(root.index()).unwrap().unwrap()
+    }
+}
