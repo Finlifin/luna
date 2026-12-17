@@ -4569,7 +4569,16 @@ impl Paths {
                 p.* = start;
                 let id = self.calls.len();
                 self.calls.push(Application.parse(s, p));
-                self.parts.push(.call(id, self.indices[inputs].selector(s, p)));
+
+                -- Both application paths require a pointer result. In
+                -- MemoryView position its AsCell implementation selects
+                -- the pointee. Only explicit refcell accepts a selector.
+                var selector: ?Selector = null;
+                if take(s, p, "'") {
+                    expect(s, p, "refcell");
+                    selector = self.indices[inputs].selector(s, p);
+                }
+                self.parts.push(.call(id, selector));
             }
         }
         cursor

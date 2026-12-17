@@ -354,6 +354,7 @@ impl Projection {
         let ty = self.input.resolve_in(scope, files, self.owner.*, self.clause.*, values.as_slice(), null);
         let result = self.result.resolve_in(scope, files, self.owner.*, self.clause.*, values.as_slice(), null);
         let indices = Vec<usize>.new();
+        let .pointer(_) = result else { s.reject(self.pos.*, "expected pointer projection result"); }
         if project(scope, s, self.start.*, ty, indices.ref) != result {
             s.reject(self.pos.*, "incorrect specification result");
         }
@@ -377,8 +378,6 @@ impl Application {
         let argument = p.*;
         let load = fields(s, p);
         expect(s, p, ")");
-        expect(s, p, "'");
-        expect(s, p, "refcell");
         Application { runtime: null, callee: callee, argument: argument, load: load }
     }
 
