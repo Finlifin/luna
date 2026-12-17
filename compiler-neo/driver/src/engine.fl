@@ -36,6 +36,7 @@ where
     pub options: SessionOptions,
     pub backend: LlvmBackend,
     fs: Vfs<>,
+    state: resident.Session,
 }
 
 impl DriverEngine<.A = A, .allocator = alloc>
@@ -45,8 +46,10 @@ where
     quote alloc: lift *A,
 {
     pub fn new(options: SessionOptions) -> Self {
-        Self { options: options, backend: LlvmBackend.new(), fs: Vfs<>.new() }
+        Self { options: options, backend: LlvmBackend.new(), fs: Vfs<>.new(), state: resident.Session.new() }
     }
+
+    pub fn check_stats(*self) -> resident.CheckStats = self.state.stats.*;
 
     pub fn set_overlay(*self, path: str, text: str) -> !DriverErr void
     where
@@ -125,7 +128,7 @@ where
             or .rename_cmd => query.process(cmd, req, self.options.*, self.fs)!,
 
             .format_cmd or .dump_cmd(.ast) or .dump_cmd(.hir) => process_file(cmd, req.path, .stdout, .vfs = self.fs)!,
-            _ => semantic.process(cmd, req, self.options.*, .backend = self.backend, .vfs = self.fs)!,
+            _ => semantic.process(cmd, req, self.options.*, .backend = self.backend, .vfs = self.fs, .state = self.state)!,
         }
         deliver_domain_alloc<alloc>(DriverErr, self.try_response(response))
     }

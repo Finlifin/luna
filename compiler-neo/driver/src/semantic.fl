@@ -128,15 +128,36 @@ fn process(
     opts: SessionOptions,
     .backend: ?*luna_backend_llvm.LlvmBackend = null,
     .vfs: ?*vfs_kit.Vfs<> = null,
+    .state: ?*resident.Session = null,
 ) -> !DriverErr DriverResponse<> {
     var sources = SourceMap<>.new();
     var diags = Vec<CompilerDiag<>>.new();
     var fc = Fcu<>.new(opts.target);
     let project = read_project(req, opts, sources.ref, fc.ref.strings, .vfs = vfs)!;
     let cache = not opts.no_cache and not req.cache_dir.is_empty() and (cmd == .check_cmd or cmd == .inspect_cmd(.verify_insp));
+    let checkable = not opts.no_cache and (cmd == .check_cmd or cmd == .inspect_cmd(.verify_insp));
+    if checkable {
+        if state is shared? do {
+            if (shared.lookup(req, cmd, project.ref, sources.ref)!) is hit? do {
+                return DriverResponse<> { exit_code: hit.status, payload: hit.text, sources: sources, diagnostics: hit.diagnostics }
+            }
+        }
+    }
     if cache {
-        if cached(opts, req, project.key, cmd)! is hot? do {
+        var image = Fcu<>.new(opts.target);
+        if cached_from(image.ref, req, project.key, cmd)! is hot? do {
+            if state is shared? do {
+                shared.stats.mounts.* += 1usize;
+                if cmd == .check_cmd {
+                    shared.store(req, project.ref, sources.ref, image, 0i32, diags.ref)!;
+                }
+            }
             return DriverResponse<> { exit_code: 0i32, payload: hot, sources: sources, diagnostics: diags }
+        }
+    }
+    if checkable and cmd == .check_cmd {
+        if state is shared? do {
+            shared.stats.checks.* += 1usize;
         }
     }
     var code = 0i32;
@@ -211,6 +232,11 @@ fn process(
             _ => return error DriverErr.IoFailed,
         }
     }
+    if checkable and cmd == .check_cmd {
+        if state is shared? do {
+            shared.store(req, project.ref, sources.ref, fc, code, diags.ref)!;
+        }
+    }
     DriverResponse<> { exit_code: code, payload: payload, sources: sources, diagnostics: diags }
 }
 
@@ -224,21 +250,29 @@ test check_frozen_source {
 
 fn cached(opts: SessionOptions, req: SemanticRequest, key: luna_base.Digest256, cmd: DriverCommand) -> !DriverErr ?String<> {
     var image = Fcu<>.new(opts.target);
-    let hit = mount_cache_entry(image.ref, req.cache_dir, key)! {
+    cached_from(image.ref, req, key, cmd)
+}
+
+fn cached_from(image: *Fcu<>, req: SemanticRequest, key: luna_base.Digest256, cmd: DriverCommand) -> !DriverErr ?String<> {
+    let hit = mount_cache_entry(image, req.cache_dir, key)! {
         _ => return error DriverErr.CacheCorrupted,
     }
     return null while hit.is_none();
     return String<>.new() while cmd == .check_cmd;
 
+    mapped_summary(image, req.entry)
+}
+
+fn mapped_summary(image: *Fcu<>, entry: str) -> !DriverErr ?String<> {
     -- Mirror compile's source selection even when the image contains
     -- dependency declarations or compiler-generated owners.
     var found: ?DeclId = null;
-    for i in 0usize..image.ref.decls.first_local().as(usize) {
+    for i in 0usize..image.decls.first_local().as(usize) {
         let id = DeclId.new(i.as(u32)).unwrap();
         let meta = image.metadata(id)! {
             _ => return error DriverErr.CacheCorrupted,
         }
-        continue while image.ref.strings.get(meta.name).unwrap_or("") != req.entry;
+        continue while image.strings.get(meta.name).unwrap_or("") != entry;
         let mapped = image.upstream(id).ok_or(DriverErr.CacheCorrupted)!;
         let owned = mapped.owns_source(id)! {
             _ => return error DriverErr.CacheCorrupted,
@@ -248,7 +282,7 @@ fn cached(opts: SessionOptions, req: SemanticRequest, key: luna_base.Digest256, 
         found = id;
     }
     let id? = found else { return null; }
-    summary.render(image.ref, id)!
+    summary.render(image, id)!
 }
 
 test evaluate_constant_expression {

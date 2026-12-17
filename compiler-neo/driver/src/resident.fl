@@ -1,0 +1,177 @@
+{-
+    A checked snapshot owns its FCU until eviction. File ids and declaration
+    indices are local to that snapshot. Never reuse them in another project
+    or after the source order, build configuration or expansion inputs change.
+-}
+use luna_base.{CompilerDiag, DeclId, Digest128, Digest256, PackageId, stable_hash64_str}
+use luna_fcu.{AnalUnit, Fcu, Observation, PerThread, UnitResult}
+use project.Project;
+use requests.{DriverCommand, DriverErr, SemanticRequest}
+use source_map.{FileId, SourceMap}
+use std.prelude.*;
+
+pub struct CheckStats {
+    pub checks: usize = 0usize,
+    pub hits: usize = 0usize,
+    pub invalidations: usize = 0usize,
+    pub mounts: usize = 0usize,
+}
+
+derive Copy, Clone, Eq, Debug for CheckStats;
+
+struct Epoch {
+    path: String<>,
+    dir: String<>,
+    key: Digest256,
+    root: AnalUnit,
+    world: Fcu<>,
+    code: i32,
+    messages: Vec<CompilerDiag<>>,
+}
+
+struct Hit {
+    diagnostics: Vec<CompilerDiag<>>,
+    status: i32,
+    text: String<>,
+}
+
+struct Session {
+    epochs: Vec<Epoch>,
+    stats: CheckStats,
+}
+
+fn copy_diagnostics(from: *Vec<CompilerDiag<>>, to: *Vec<CompilerDiag<>>) {
+    for i in 0usize..from.len() {
+        let d = from[i];
+        var item = CompilerDiag<>.new(d.code.*, d.severity.*, d.primary.*, d.message.as_str());
+        for j in 0usize..d.labels.len() {
+            let l = d.labels[j];
+            std.mem.deliver_alloc<std.mem.DefaultAllocator.default>(item.try_add_label(l.span.*, l.message.as_str(), .is_primary = l.is_primary.*));
+        }
+        for j in 0usize..d.notes.len() {
+            std.mem.deliver_alloc<std.mem.DefaultAllocator.default>(item.try_add_note(d.notes[j].as_str()));
+        }
+        for j in 0usize..d.helps.len() {
+            std.mem.deliver_alloc<std.mem.DefaultAllocator.default>(item.try_add_help(d.helps[j].as_str()));
+        }
+        to.push(item);
+    }
+}
+
+fn dependencies(key: Digest256, map: *SourceMap<>) -> Vec<Observation> {
+    var observations = Vec<Observation>.new();
+    observations.push(Observation.new(.build_config_key, 0u64, Digest128.from_blake3_256(key.bytes)));
+    for i in 0usize..map.len() {
+        let file = FileId.from_raw(i.as(u32)).unwrap();
+        let name = map.name(file).unwrap();
+        let text = map.text(file).unwrap();
+        observations.push(Observation.new(.src_body_hash, stable_hash64_str(name), Digest128.hash_str(text)));
+    }
+    observations
+}
+
+fn register(world: *Fcu<>, root: AnalUnit, inputs: Slice<Observation>, code: i32) -> !DriverErr void {
+    var pt = PerThread<world>.new(0u8);
+    let _ = pt
+        .ensure_unit(
+            root,
+            |worker, _key|
+                do {
+                    for i in 0usize..inputs.len() {
+                        worker.observe(inputs[i].*);
+                    }
+                    UnitResult { handle: code.as(u32), digest: inputs[0usize].digest.* }
+                },
+        )! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+}
+
+fn local_summary(world: *Fcu<>, primary: PackageId, name: str) -> !DriverErr ?String<> {
+    if world.mounted_image_count() > 0usize {
+        return semantic.mapped_summary(world, name);
+    }
+    var found: ?DeclId = null;
+    for i in 0usize..world.decls.len() {
+        let id = DeclId.new(i.as(u32)).unwrap();
+        let source? = world.decls.source(id) else { continue; }
+        continue while source.pkg != primary or world.strings.get(source.owner.name).unwrap_or("") != name;
+        return null while found.is_some();
+        found = id;
+    }
+    let id? = found else { return null; }
+    summary.render(world, id)!
+}
+
+impl Session {
+    fn new() -> Self = Self { epochs: Vec<Epoch>.new(), stats: CheckStats {} }
+
+    fn lookup(*self, req: SemanticRequest, cmd: DriverCommand, project: *Project, map: *SourceMap<>) -> !DriverErr ?Hit {
+        for i in 0usize..self.epochs.len() {
+            let prev = self.epochs[i];
+            continue while prev.path.as_str() != req.path or prev.dir.as_str() != req.cache_dir;
+            let inputs = dependencies(project.key.*, map);
+            let primary = project.primary.*;
+            let key = project.key.*;
+            let epoch = self.epochs.remove(i).unwrap();
+            let clean = epoch.world.verify_or_invalidate(epoch.root, inputs.as_slice());
+            if not clean or epoch.key != key {
+                self.stats.invalidations.* += 1usize;
+                return null;
+            }
+            var payload = String<>.new();
+            if cmd == .inspect_cmd(.verify_insp) {
+                if epoch.code != 0i32 {
+                    self.epochs.push(epoch);
+                    return null;
+                }
+                let shown? = local_summary(epoch.ref.world, primary, req.entry)! else {
+                    self.epochs.push(epoch);
+                    return null;
+                }
+                payload = shown;
+            }
+            var diagnostics = Vec<CompilerDiag<>>.new();
+            copy_diagnostics(epoch.ref.messages, diagnostics.ref);
+            let status = epoch.code;
+            self.epochs.push(epoch);
+            self.stats.hits.* += 1usize;
+            return Hit { status: status, text: payload, diagnostics: diagnostics }
+        }
+        null
+    }
+
+    fn store(
+        *self,
+        req: SemanticRequest,
+        project: *Project,
+        map: *SourceMap<>,
+        fc: Fcu<>,
+        code: i32,
+        diags: *Vec<CompilerDiag<>>,
+    ) -> !DriverErr void {
+        -- Expanded sources require their generated source map for diagnostics.
+        return while map.len() != project.original_files.* and not diags.is_empty();
+        let root = AnalUnit.of(.package_attrs, project.primary.*.index().as(u32), .sub = 1u16);
+        let inputs = dependencies(project.key.*, map);
+        register(fc.ref, root, inputs.as_slice(), code)!;
+        var messages = Vec<CompilerDiag<>>.new();
+        copy_diagnostics(diags, messages.ref);
+        if self.epochs.len() >= 4usize {
+            let _ = self.epochs.remove(0usize);
+        }
+        self
+            .epochs
+            .push(
+                Epoch {
+                    path: String<>.from_str(req.path),
+                    dir: String<>.from_str(req.cache_dir),
+                    key: project.key.*,
+                    root: root,
+                    world: fc,
+                    code: code,
+                    messages: messages,
+                },
+            );
+    }
+}

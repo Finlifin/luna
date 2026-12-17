@@ -26,3 +26,63 @@ test resident_views_are_shared_by_check_format_and_dump_and_close_restores_disk 
     std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
     std.panic.assert(not std.fs.path_exists(req.path));
 }
+
+test resident_checks_replay_diagnostics_and_invalidate_on_input_changes {
+    let path = std.fmt.format("/tmp/entry-{}.fl", std.process.id());
+    let file = path.as_str();
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let req = SemanticRequest { path: file }
+    let bad = "pub fn answer()->u32{false}";
+    engine.set_overlay(file, bad).unwrap();
+    let first = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(first.exit_code, 1i32);
+    engine.set_overlay(file, bad).unwrap();
+    let second = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(first.diagnostics.len(), second.diagnostics.len());
+    std.panic.assert_eq(first.diagnostics[0usize].message.as_str(), second.diagnostics[0usize].message.as_str());
+    std.panic.assert_eq(engine.check_stats().hits, 1usize);
+    engine.set_overlay(file, "pub fn answer()->u32{11u32}").unwrap();
+    let clean = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(clean.exit_code, 0i32);
+    std.panic.assert_eq(engine.check_stats().invalidations, 1usize);
+    let report = engine.execute_semantic(.inspect_cmd(.verify_insp), SemanticRequest { path: file, entry: "answer" }).unwrap();
+    std.panic.assert(report.payload.as_str().contains("(bytes 96)"));
+    std.panic.assert_eq(engine.check_stats().hits, 2usize);
+    std.panic.assert_eq(engine.check_stats().checks, 2usize);
+    engine.options.no_cache = true;
+    let _ = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(engine.check_stats().hits, 2usize);
+}
+
+test mounted_epoch_reuses_summary_until_overlay_changes {
+    let dir = std.fmt.format("/tmp/luna-hot-{}", std.process.id());
+    let path = std.fmt.format("/tmp/hot-{}.fl", std.process.id());
+    let file = path.as_str();
+    let good = "pub fn answer()->u32{7u32}";
+    let req = SemanticRequest { path: file, cache_dir: dir.as_str() };
+    do {
+        var writer = DriverEngine<>.new(SessionOptions.default_options());
+        writer.set_overlay(file, good).unwrap();
+        std.panic.assert_eq(writer.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+        std.panic.assert_eq(writer.check_stats().checks, 1usize);
+    }
+    var reader = DriverEngine<>.new(SessionOptions.default_options());
+    reader.set_overlay(file, good).unwrap();
+    std.panic.assert_eq(reader.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+    std.panic.assert_eq(reader.check_stats().mounts, 1usize);
+    let contents = std.fs.read_dir(dir.as_str()).unwrap();
+    for i in 0usize..contents.len() {
+        let entry = std.path.join_paths(dir.as_str(), contents[i].file_name());
+        std.fs.remove_file(entry.as_str()).unwrap();
+    }
+    let report =
+        reader.execute_semantic(.inspect_cmd(.verify_insp), SemanticRequest { path: file, entry: "answer", cache_dir: dir.as_str() }).unwrap();
+    std.panic.assert(report.payload.as_str().contains("(bytes 96)"));
+    std.panic.assert_eq(reader.check_stats().hits, 1usize);
+    std.panic.assert_eq(reader.check_stats().checks, 0usize);
+    reader.set_overlay(file, "pub fn answer()->u32{true}").unwrap();
+    std.panic.assert_eq(reader.execute_semantic(.check_cmd, req).unwrap().exit_code, 1i32);
+    std.panic.assert_eq(reader.check_stats().invalidations, 1usize);
+    std.panic.assert_eq(reader.check_stats().checks, 1usize);
+    std.fs.remove_dir(dir.as_str()).unwrap();
+}
