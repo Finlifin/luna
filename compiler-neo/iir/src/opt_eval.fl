@@ -29,15 +29,11 @@ fn logical_width(pool: *SemanticPool<>, ty: TermId) -> ?u32 {
 }
 
 fn only_handler(unit: *IirUnit<.A = A, .allocator = alloc>, h: Handler) -> ?IirInstId where A :- Allocator, quote alloc: lift *A {
-    -- One unguarded nullary arm, no forwarded slots, no continuation.
+    -- One unguarded arm, no forwarded slots, no continuation.
     return null while h.handlers.len() != 1usize or h.slots.len != 12u32;
     let slot = unit.handler_slot(h, 0usize)?;
     let arm = unit.handler_arm(h, slot, 0usize)?;
-    return null while slot.abi == .capturing
-        or slot.abi == .async_request
-        or slot.fallback.is_some()
-        or arm.guard.is_some()
-        or not unit.matches_nullary(arm.pattern);
+    return null while slot.abi == .capturing or slot.abi == .async_request or slot.fallback.is_some() or arm.guard.is_some();
     var operand = h.computation;
     for _ in 0usize..32usize {
         let head = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: operand }
@@ -51,12 +47,25 @@ fn only_handler(unit: *IirUnit<.A = A, .allocator = alloc>, h: Handler) -> ?IirI
             },
             .block(block) if block.has_result and block.statements.len() == 1usize => operand = unit.input(block.statements, 0usize)?,
             .effect_request(req) => {
-                return null while not req.arguments.is_empty()
-                    or req.operation != slot.operation
+                return null while req.operation != slot.operation
                     or req.operation_arguments != slot.operation_arguments
                     or req.abi != slot.abi
                     or req.signature != slot.signature;
-                return arm.body;
+                if req.arguments.is_empty() {
+                    return null while not unit.matches_nullary(arm.pattern);
+                    return arm.body;
+                }
+
+                -- A single binding returned directly transfers the actual
+                -- expression exactly once. Do not hoist it past any guard.
+                return null while req.arguments.len() != 1usize;
+                let binding = unit.sole_binding(arm.pattern)?;
+                let result = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: arm.body }
+                let .local(slot_id) = result else { return null; }
+                return null while slot_id != binding;
+                let original = unit.input(req.arguments, 0usize)?;
+                return null while unit.ty_of(original) != unit.ty_of(arm.body) or unit.env_of(original) != unit.env_of(arm.body);
+                return original;
             },
             _ => return null,
         }

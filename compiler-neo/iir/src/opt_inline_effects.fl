@@ -1,5 +1,5 @@
 {-
-    Inline direct nullary requests with one non-resuming arm.
+    Inline direct requests with one non-resuming arm.
     A known function reference can be devirtualized without dropping
     callee evaluation. Arguments and environment bindings keep order.
 -}
@@ -32,8 +32,8 @@ where
                     let op = if ty == TermId.TY_BOOL { RawIirOp.LIT_BOOL } else { RawIirOp.LIT_U64 }
                     unit.rewrite(id, op, proof.value);
                 } else {
-                    -- With eagerly evaluated arguments absent, the only
-                    -- remaining work is the handler expression itself.
+                    -- The proof supplies the unique remaining expression:
+                    -- either the nullary arm or its single transferred value.
                     let target? = only_handler(unit, h) else { continue; }
                     continue while unit.ty_of(target) != unit.ty_of(id) or unit.env_of(id) != unit.env_of(target);
                     let arm = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: target }

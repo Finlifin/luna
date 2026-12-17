@@ -81,6 +81,21 @@ impl:slots IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
         EffectArm { pattern: pat, guard: condition, body: self.input(handler.handlers, branch.as(usize) - 1usize)? }
     }
 
+    -- Only an irrefutable, consuming binding can stand in for the
+    -- operand itself. Observations and destructuring retain their arm.
+    fn sole_binding(*self, pattern: PatId) -> ?luna_body_ir.LocalIdx {
+        return null while self.patterns.hot.col_get(.op, pattern.index()) != RawPatOp.TUPLE;
+        let packed = self.patterns.hot.col_get(.data, pattern.index())?;
+        return null while packed'bitvec[0..32].as(u32) != 1u32;
+        let at = packed'bitvec[32..64].as(usize);
+        let arg = PatId.new(self.patterns.extra.get(at)?)?;
+        return null while self.patterns.hot.col_get(.op, arg.index()) != RawPatOp.BINDING;
+        let data = self.patterns.hot.col_get(.data, arg.index())?;
+        let inner = PatId.new(data'bitvec[32..64].as(u32))?;
+        return null while self.patterns.hot.col_get(.op, inner.index()) != RawPatOp.WILD;
+        luna_body_ir.LocalIdx.new(data'bitvec[0..32].as(u32))
+    }
+
     fn matches_nullary(*self, pattern: PatId) -> bool {
         let op? = self.patterns.hot.col_get(.op, pattern.index()) else { return false; }
         return true while op == RawPatOp.WILD or op == RawPatOp.UNIT;
