@@ -421,3 +421,18 @@ test generic_instance_retains_the_inferred_argument_after_freeze {
     }
     std.panic.assert(found);
 }
+
+test resume_is_scoped_to_the_operation_and_its_result {
+    var code = 0u16;
+    let body =
+        program(
+            "effect ask(x: u32, catch k: Continuation) -> u32; fn run() -> #ask u32 { ask(1)# } fn answer() -> u32 { run()# { ask(x, k) => do { resume x; }, } }",
+            code.ref,
+        )
+            .unwrap();
+    std.panic.assert(contains(body.ref, RawOp.EFFECT_RESUME));
+    let invalid = program("effect ask() -> u32; fn answer() -> u32 { ask()# { ask() => do { resume false; }, } }", code.ref);
+    std.panic.assert(invalid matches error ElabErr.TypeMismatch);
+    let stray = program("fn run() -> u32 { resume 0u32; }", code.ref);
+    std.panic.assert(stray matches error ElabErr.InvalidControlFlow);
+}

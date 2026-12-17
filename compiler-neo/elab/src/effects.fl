@@ -183,7 +183,11 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             _ => return error ElabErr.InvalidPattern,
         }
         let target = if op.abi < 2u32 { ty(self.signature_term(op.sig, 0usize)!) } else { result }
-        let branch = self.check(self.child(arm, 1usize)!, target)!;
+        let outer = self.resume_type.*;
+        self.resume_type.* = ty(self.signature_term(op.sig, 0usize)!);
+        let checked = self.check(self.child(arm, 1usize)!, target);
+        self.resume_type.* = outer;
+        let branch = checked!;
         words.push(.pat(pat));
         words.push(.absent);
         words.push(.expr(branch));

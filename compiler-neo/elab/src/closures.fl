@@ -70,6 +70,8 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let outer_effects = self.ambient.*;
         let outer_exit = self.template_exit.*;
         self.template_exit.* = null;
+        let outer_resume = self.resume_type.*;
+        self.resume_type.* = null;
         self.ambient.* = null;
         self.label.* = null;
         let base = self.unit.*.body.body.locals_slice().len();
@@ -122,6 +124,7 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         self.returns.* = result;
         let body = self.body_result(self.child(n, last)!, result)!;
         self.ambient.* = outer_effects;
+        self.resume_type.* = outer_resume;
         self.template_exit.* = outer_exit;
         self.returns.* = outer_result;
         self.label.* = outer_loop;

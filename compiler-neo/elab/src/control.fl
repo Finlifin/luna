@@ -124,6 +124,16 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
     fn jump(*self, n: HirNode, tag: HirExprTag) -> !ElabErr ExprId {
         let never = ty(TermId.TY_NORETURN);
+        if tag == .resume_expr {
+            let expected? = self.resume_type.* else { return error ElabErr.InvalidControlFlow; }
+            let payload = if n.children.len == 0u32 {
+                return error ElabErr.TypeMismatch while expected.core != TermId.TY_VOID;
+                self.emit(n, RawOp.UNIT, 0u64, expected)
+            } else {
+                self.check(self.child(n, 0usize)!, expected)!
+            }
+            return self.emit(n, RawOp.EFFECT_RESUME, payload.raw_u32().as(u64), never);
+        }
         if tag == .return_expr {
             var value: ?ExprId = null;
             if n.children.len > 0u32 {
