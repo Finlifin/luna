@@ -83,3 +83,36 @@ test reject_write_through_constant_address {
     let graph = build_cfg(body.ref).unwrap();
     std.panic.assert(verify_memory_effects(fc, body.ref, graph.ref, Slice<CleanupSite>.empty()) matches error VerifyErr.ReadOnlyWrite(_));
 }
+
+fn cross_alias(same: bool) -> !VerifyErr void {
+    let unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let external = fc.decls.add(.exported = true);
+    let owner = fc.decls.add();
+    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.POINTER, TermId.TY_U32.raw_u32()));
+    let p = Place { root: .param, ordinal: 0u32 }
+    let q = Place { root: .param, ordinal: 1u32 }
+    let clause = Fact { action: .separated, place: p, target: q }
+    var words = Vec<u32>.new();
+    clause.encode(words.ref);
+    std.panic.assert(fc.decls.set_contract(external, words.as_slice()));
+    var b = BodyIrBuilder<>.new(owner);
+    let num = TypeRef.pure_core(TermId.TY_U32);
+    let x = b.push_local(param(num)).unwrap();
+    let y = b.push_local(param(num)).unwrap();
+    let x_read = b.local_read(x).unwrap();
+    let y_read = b.local_read(if same { x } else { y }).unwrap();
+    let a = b.push_expr(RawOp.ADDRESS_OF, x_read.raw_u32().as(u64), ptr);
+    let c = b.push_expr(RawOp.ADDRESS_OF, y_read.raw_u32().as(u64), ptr);
+    let args = [a, c];
+    let target = b.push_expr(RawOp.FUNCTION, external.raw_u32().as(u64), num);
+    let call = b.call(target, args.as_slice(), num).unwrap();
+    let body = b.finish(call).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    let _ = verify_memory_effects(fc, body.ref, graph.ref, Slice<CleanupSite>.empty())!;
+}
+
+test separation_is_rechecked_on_relocated_operands {
+    cross_alias(false).unwrap();
+    std.panic.assert(cross_alias(true) matches error VerifyErr.SeparationUnproven(_));
+}

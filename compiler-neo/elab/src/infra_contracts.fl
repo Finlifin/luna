@@ -91,9 +91,94 @@ fn bind(unit: *UnitElab<>, file: UnitInput, decl: DeclId) -> !ElabErr void where
     }
 }
 
+-- A shadowing declaration always remains an ordinary call. In a full
+-- workspace only the prelude's spec bindings supply these primitives.
+fn memory_protocol(state: *Expressions<fc, OwnerPhase>, head: HirNodeId) -> ?str where quote fc: *Fcu, OwnerPhase: Type {
+    let key = state.node(head).name?;
+    let input = state.input.*;
+    let text = fc.strings.get(key)?;
+    let decl? = sigs.reference(fc, input, head, key) else {
+        return text while state.kind(head) == .path and state.local(key).is_none();
+        return null;
+    }
+    let file = input.for_decl(decl)?;
+    let row = file.owner(decl)?;
+    return null while not row.modifiers.is_spec;
+    if file.package_name is pkg? do {
+        return text while fc.strings.get(pkg) == "builtin";
+    }
+    return text while input.builtin_root == file.hir.module.*;
+    null
+}
+
+fn static_cell(state: *Expressions<fc, OwnerPhase>, target: HirNodeId) -> ?DeclId where quote fc: *Fcu, OwnerPhase: Type {
+    return null while not (state.kind(target) matches .path or .resolved_def);
+    let name = state.node(target).name?;
+    return null while state.local(name).is_some();
+    let decl = sigs.reference(fc, state.input.*, target, name)?;
+    let source = fc.decls.source(decl)?;
+    return decl while source.owner.item_tag == .static_def;
+    null
+}
+
+fn explicit_cell(state: *Expressions<fc, OwnerPhase>, id: HirNodeId) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
+    let row = state.node(id);
+    let take = row.view.ok_or(ElabErr.InvalidExpression)!;
+    let target = state.child(row, 0usize)!;
+    let role = state.kind(target);
+    let m = ty(TermId.TY_MEMORY_VIEW);
+    if take.kind == .take_cell {
+        return error ElabErr.InvalidExpression while not (role
+            matches .resolved_def
+            or .resolved_local
+            or .resolved_param
+            or .resolved_clause_param
+            or .self_value
+            or .path
+            or .projection
+            or .index_expr
+            or .deref);
+        if static_cell(state, target) is decl? do {
+            let value = state.signature(decl)!;
+            let pointer = fc.pool.alloc_term(luna_pool.RawTermTag.POINTER, value.raw_u32());
+            let storage = state.emit(state.node(target), RawOp.STATIC_ADDRESS, decl.raw_u32().as(u64), ty(pointer));
+            return state.emit(row, RawOp.MEM_SPEC_UNARY, pack_sub(0u8, storage.raw_u32()), m);
+        }
+        let place = state.check(target, null)!;
+        return state.emit(row, RawOp.MEM_SPEC_UNARY, pack_sub(0u8, place.raw_u32()), m);
+    }
+    return error ElabErr.InvalidType while take.kind != .take_ref_cell;
+    let p = state.check(target, null)!;
+    return error ElabErr.InvalidType while fc.pool.tag_of(state.value_type(p).core) != luna_pool.RawTermTag.POINTER;
+    var at = u32.MAX;
+    if row.children.len == 2u32 {
+        at = state.check(state.child(row, 1usize)!, ty(TermId.TY_USIZE))!.raw_u32();
+    }
+    state.emit(row, RawOp.MEM_REF_CELL_VIEW, pack2(p.raw_u32(), at), m)
+}
+
+fn predicate_view(state: *Expressions<fc, OwnerPhase>, id: HirNodeId, depth: u32) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
+    return error ElabErr.BudgetExhausted while depth >= 128u32;
+    let n = state.node(id);
+    let expected = ty(TermId.TY_BOOL);
+    if state.kind(id) == .binary and op<fc>(state.input.*, id) == "and" {
+        let left = predicate_view(state, state.child(n, 0usize)!, depth + 1u32)!;
+        let right = predicate_view(state, state.child(n, 1usize)!, depth + 1u32)!;
+        return state.emit(n, RawOp.AND, pack2(left.raw_u32(), right.raw_u32()), expected);
+    }
+    return state.check(id, expected) while state.kind(id) != .call;
+    let head = state.child(n, 0usize)!;
+    return state.check(id, expected) while memory_protocol(state, head) != "separated";
+    return error ElabErr.InvalidCall while n.children.len != 3u32;
+    let left = view(state, state.child(n, 1usize)!)!;
+    let right = view(state, state.child(n, 2usize)!)!;
+    state.emit(n, RawOp.MEM_SEPARATED, pack2(left.raw_u32(), right.raw_u32()), expected)
+}
+
 fn view(state: *Expressions<fc, OwnerPhase>, id: HirNodeId) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     let row = state.node(id);
     let m = ty(TermId.TY_MEMORY_VIEW);
+    return explicit_cell(state, id) while state.kind(id) == .take_view;
     if state.kind(id) == .symbol {
         let key? = row.name else { return error ElabErr.InvalidExpression; }
         let root = fc.strings.get(key).unwrap_or("") match {
@@ -111,7 +196,7 @@ fn view(state: *Expressions<fc, OwnerPhase>, id: HirNodeId) -> !ElabErr ExprId w
     let t = state.value_type(value);
     return value while t == m;
     return error ElabErr.InvalidType while fc.pool.tag_of(t.core) != luna_pool.RawTermTag.POINTER;
-    state.emit(row, RawOp.MEM_SPEC_UNARY, pack_sub(0u8, value.raw_u32()), m)
+    state.emit(row, RawOp.MEM_REF_CELL_VIEW, pack2(value.raw_u32(), u32.MAX), m)
 }
 
 fn atomic_effect(
@@ -142,9 +227,7 @@ fn effect_word(state: *Expressions<fc, OwnerPhase>, id: HirNodeId, depth: u32) -
     }
     return state.check(id, result) while state.kind(id) != .call;
     let head = state.child(n, 0usize)!;
-    return state.check(id, result) while state.kind(head) != .path;
-    let key? = state.node(head).name else { return error ElabErr.UnknownName; }
-    let name = fc.strings.get(key).unwrap_or("");
+    let name? = memory_protocol(state, head) else { return state.check(id, result); }
     let kind = name match {
         "read" or "modify" => 0u32,
         "write" => 1u32,
@@ -152,7 +235,7 @@ fn effect_word(state: *Expressions<fc, OwnerPhase>, id: HirNodeId, depth: u32) -
         "move" => 3u32,
         "connect" => 4u32,
         "system" => 5u32,
-        "empty" => 6u32,
+        "empty" or "empty_effect" => 6u32,
         _ => return state.check(id, result),
     }
     let count = n.children.len_usize() - 1usize;
@@ -204,7 +287,7 @@ fn lower(state: *Expressions<fc, OwnerPhase>, owner: HirOwnerRecord) -> !ElabErr
                 continue;
             }
             continue while role == .requires_clause and is_proposition<fc>(file, item);
-            let term = state.check(item, ty(TermId.TY_BOOL))!;
+            let term = predicate_view(state, item, 0u32)!;
             if role == .requires_clause {
                 pre.push(term);
             } else {
@@ -233,4 +316,35 @@ fn lower(state: *Expressions<fc, OwnerPhase>, owner: HirOwnerRecord) -> !ElabErr
     body.set_contracts(contracts)! {
         _ => return error ElabErr.InvalidExpression,
     }
+}
+
+test memory_contracts_preserve_explicit_cells_and_separation {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program("fn write_ptr(p:*u32,q:*u32) where requires separated(p,q'refcell), outcomes write(p) and read(q'cell) {}", code.ref)
+            .unwrap();
+    std.panic.assert_eq(body.contracts.requires_exprs.len, 1u32);
+    std.panic.assert_eq(body.contracts.outcomes_exprs.len, 1u32);
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.MEM_SPEC_UNARY));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.MEM_REF_CELL_VIEW));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.MEM_SEPARATED));
+    let bad = expr_tests.program("fn invalid(p:u32) where outcomes read(p'refcell) {}", code.ref);
+    std.panic.assert(bad matches error ElabErr.InvalidType);
+}
+
+test user_function_named_separated_remains_an_ordinary_call {
+    var code = 0u16;
+    let body =
+        expr_tests.program("fn separated(a:u32,b:u32) -> bool { a != b } fn f(x:u32,y:u32) where requires separated(x,y) {}", code.ref).unwrap();
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.MEM_SEPARATED));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.CALL_SIMPLE));
+}
+
+test static_cell_retains_declaration_identity_and_respects_shadowing {
+    var code = 0u16;
+    let body = expr_tests.program("static storage: u32 = 1u32; fn observe() where outcomes read(storage'cell) {}", code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.STATIC_ADDRESS));
+    let shadow = expr_tests.program("static storage: u32 = 1u32; fn observe(storage:u32) where outcomes read(storage'cell) {}", code.ref).unwrap();
+    std.panic.assert(not expr_tests.contains(shadow.ref, RawOp.STATIC_ADDRESS));
 }

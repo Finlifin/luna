@@ -85,6 +85,10 @@ fn collect(body: *BodyIr<>, id: ExprId, out: *Vec<Fact>, depth: u32, requirement
         .spec_op(.atomic_effect { kind, view, target }) if not requirement => {
             action(body, id, Action.decode(kind.as(u32)).ok_or(VerifyErr.CfgMalformed)!, view, target, out)!;
         },
+        .arithmetic(.binary { op, left, right }) if op == RawOp.AND and requirement => {
+            collect(body, left, out, depth + 1u32, true)!;
+            collect(body, right, out, depth + 1u32, true)!;
+        },
         .spec_op(.condition_check { role: _, condition }) => collect(body, condition, out, depth + 1u32, requirement)!,
         .spec_op(.binary { op, left, right }) if op == RawOp.MEM_SEPARATED and requirement => action(body, id, .separated, left, right, out)!,
         .spec_op(.binary { op, left, right }) if op == RawOp.MEM_EFFECT_JOIN => {
