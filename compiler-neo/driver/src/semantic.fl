@@ -8,7 +8,15 @@ use requests.{DriverCommand, DriverErr, DriverResponse, SemanticRequest, Session
 use source_map.SourceMap;
 use std.prelude.*;
 
-fn compile(fc: *Fcu<>, project: *Project, sources: *SourceMap<>, diags: *Vec<CompilerDiag<>>, jobs: u16) -> !DriverErr void {
+fn compile(
+    fc: *Fcu<>,
+    project: *Project,
+    sources: *SourceMap<>,
+    diags: *Vec<CompilerDiag<>>,
+    jobs: u16,
+    fuel: u64,
+    entry: str,
+) -> !DriverErr ?DeclId {
     let scope = resolve_inputs(project, sources, fc.strings, diags)!;
     let files = lower_inputs(project, scope.ref, sources, fc.strings, diags)!;
     var builtin_root: ?ModuleId = null;
@@ -18,19 +26,31 @@ fn compile(fc: *Fcu<>, project: *Project, sources: *SourceMap<>, diags: *Vec<Com
             builtin_root = scope.tree.package_root(pkg.pkg.*);
         }
     }
+    let primary = project.primary.*;
+    var selected: ?DeclId = null;
     var links = Vec<?DeclId>.new();
     var inputs = Vec<UnitInput>.new();
     for i in 0usize..files.len() {
         let range = ingest_file(fc, files[i]);
         let input = UnitInput.new(files[i], range).unwrap();
         link_owners(input, links.ref)!;
+        luna_elab.prepare_literals(fc, input);
+        if not entry.is_empty() and input.hir.pkg.* == primary {
+            for j in 0usize..range.len_usize() {
+                let owner = input.hir.owners_slice()[j].*;
+                continue while fc.strings.get(owner.name).unwrap_or("") != entry;
+                return error DriverErr.InvalidRequest while selected.is_some();
+                selected = input.decl(j);
+            }
+        }
         inputs.push(input);
     }
     for i in 0usize..inputs.len() {
         inputs[i].links.* = links.ref;
         inputs[i].builtin_root.* = builtin_root;
     }
-    analyze(fc, inputs.as_slice(), jobs)
+    analyze(fc, inputs.as_slice(), jobs, fuel)!;
+    selected
 }
 
 fn process(cmd: DriverCommand, req: SemanticRequest, opts: SessionOptions) -> !DriverErr DriverResponse<> {
@@ -46,11 +66,31 @@ fn process(cmd: DriverCommand, req: SemanticRequest, opts: SessionOptions) -> !D
         }
     }
     var code = 0i32;
-    compile(fc.ref, project.ref, sources.ref, diags.ref, opts.jobs)! {
+    let entry: str = if req.expression.is_empty() { req.entry } else { project.eval_name.as_str() }
+    let selected = compile(fc.ref, project.ref, sources.ref, diags.ref, opts.jobs, req.fuel, entry)! {
         .CompilationFailed => {
             code = 1i32;
+            null
         },
         _ as err => return error err,
+    }
+    var payload = String<>.new();
+    if code == 0i32 and cmd != .check_cmd {
+        let id? = selected else {
+            let file = project.packages[project.primary.index()].entry.*;
+            let msg = std.fmt.format("entry \"{}\" not found", entry);
+            fc.emit_diagnostic(DiagCode.new(5231u16), DiagSpan.new(file, 0u32, 0u32), msg.as_str());
+            var missing = fc.take_diagnostics().sorted(sources.ref);
+            diags.append(missing.ref);
+            return DriverResponse<> { exit_code: 1i32, payload: payload, sources: sources, diagnostics: diags }
+        }
+        payload = presentation.present(fc.ref, cmd, req, id)! {
+            .CompilationFailed => {
+                code = 1i32;
+                String<>.new()
+            },
+            _ as err => return error err,
+        }
     }
     var batch = fc.take_diagnostics().sorted(sources.ref);
     diags.append(batch.ref);
@@ -66,7 +106,7 @@ fn process(cmd: DriverCommand, req: SemanticRequest, opts: SessionOptions) -> !D
             _ => return error DriverErr.IoFailed,
         }
     }
-    DriverResponse<> { exit_code: code, payload: String<>.new(), sources: sources, diagnostics: diags }
+    DriverResponse<> { exit_code: code, payload: payload, sources: sources, diagnostics: diags }
 }
 
 test check_frozen_source {
@@ -83,4 +123,11 @@ fn cached(opts: SessionOptions, dir: str, key: luna_base.Digest256) -> !DriverEr
         _ => return error DriverErr.CacheCorrupted,
     }
     hit.is_some()
+}
+
+test evaluate_constant_expression {
+    let value =
+        process(.eval_cmd(.comptime_eval), SemanticRequest { path: "", expression: "21u32 + 21u32" }, SessionOptions.default_options()).unwrap();
+    std.panic.assert_eq(value.exit_code, 0i32);
+    std.panic.assert_eq(value.payload.as_str(), "42\n");
 }

@@ -1,0 +1,93 @@
+{-
+    Schedule initializer dependencies before entering the VM. Function
+    recursion only needs the signatures at elaboration time. A cycle
+    through an initializer has no such boundary and must be diagnosed.
+-}
+use luna_base.{DeclId, DiagCode, SymId}
+use luna_elab.{UnitInput, reference}
+use luna_fcu.{Fcu, PerThread}
+use luna_hir.HirNodeId;
+use providers.{ensure_const_val, ensure_fn_body}
+use requests.DriverErr;
+use std.prelude.*;
+
+fn dependencies(fc: *Fcu<>, input: UnitInput, root: HirNodeId) -> Vec<DeclId> {
+    var nodes = Vec<HirNodeId>.new();
+    var refs = Vec<DeclId>.new();
+    nodes.push(root);
+    while nodes.pop() is id? do {
+        let node = input.hir.node(id).unwrap();
+        for j in 0usize..node.children.len_usize() {
+            nodes.push(input.hir.edge(node.children, j).unwrap());
+        }
+        let .expr(e) = node.element else { continue; }
+        let tag = input.hir.expr_tag(e).unwrap();
+        continue while not (tag matches .resolved_def or .path);
+        if reference(fc, input, id, node.name.unwrap_or(SymId.EMPTY)) is target? do {
+            refs.push(target);
+        }
+    }
+    refs
+}
+
+struct Work {
+    id: DeclId,
+    finish: bool = false,
+}
+
+derive Clone, Copy for Work;
+
+fn initializers(fc: *Fcu<>, inputs: Slice<UnitInput>, fuel: u64) -> !DriverErr void {
+    let base = fc.decls.first_local().as(usize);
+    var state = Vec<u8>.new();
+    var files = Vec<usize>.new();
+    var stack = Vec<Work>.new();
+    for i in 0usize..inputs.len() {
+        let input = inputs[i].*;
+        for j in 0usize..input.range.len_usize() {
+            state.push(0u8);
+            files.push(i);
+            let tag = input.hir.owners_slice()[j].item_tag.*;
+            if tag matches .const_def or .static_def {
+                stack.push(Work { id: input.decl(j).unwrap() });
+            }
+        }
+    }
+    var pt = PerThread<fc>.new(0u8);
+    while stack.pop() is job? do {
+        let id = job.id;
+        continue while id.index() < base;
+        let index = id.index() - base;
+        let status = state.get(index).unwrap();
+        continue while status == 2u8;
+        let input = inputs[files.get(index).unwrap()].*;
+        let owner = input.owner(id).unwrap();
+        let constant = owner.item_tag matches .const_def or .static_def;
+        continue while not constant and not (owner.item_tag matches .fn_def or .predicate_def);
+        let root? = owner.body else { continue; }
+        if job.finish {
+            let _ = if constant {
+                ensure_const_val(pt.ref, input, id, fuel)! {
+                    _ => return error DriverErr.CompilationFailed,
+                }
+            } else {
+                ensure_fn_body(pt.ref, input, id)! {
+                    _ => return error DriverErr.CompilationFailed,
+                }
+            }
+            state[index].* = 2u8;
+            continue;
+        }
+        if status == 1u8 {
+            continue while not constant;
+            fc.emit_diagnostic(DiagCode.new(5230u16), input.span(root), "cyclic constant initializer");
+            return error DriverErr.CompilationFailed;
+        }
+        state[index].* = 1u8;
+        stack.push(Work { id: id, finish: true });
+        let deps = dependencies(fc, input, root);
+        for k in 0usize..deps.len() {
+            stack.push(Work { id: deps.get(k).unwrap() });
+        }
+    }
+}

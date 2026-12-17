@@ -11,7 +11,7 @@
 use frontend.{FormatMode, process_file}
 use luna_backend_llvm.LlvmBackend;
 use luna_base.{CompilerDiag, deliver_domain_alloc}
-use requests.{DriverCommand, DriverErr, DriverResponse, SessionOptions}
+use requests.{DriverCommand, DriverErr, DriverResponse, SemanticRequest, SessionOptions}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
 
@@ -34,8 +34,6 @@ where
 {
     pub options: SessionOptions,
     pub backend: LlvmBackend,
-    cache_dir: ?String<.A = A, .allocator = allocator>,
-    sysroot_dir: ?String<.A = A, .allocator = allocator>,
 }
 
 impl DriverEngine<.A = A, .allocator = alloc>
@@ -45,11 +43,26 @@ where
     quote alloc: lift *A,
 {
     pub fn new(options: SessionOptions) -> Self {
-        Self { options: options, backend: LlvmBackend.new(), cache_dir: null, sysroot_dir: null }
+        Self { options: options, backend: LlvmBackend.new() }
     }
 
     pub fn execute(*self, cmd: DriverCommand, input_path: str) -> !DecideAllocErr(alloc) !DriverErr DriverResponse<.A = A, .allocator = alloc> {
-        self.execute_file(cmd, input_path, .stdout)
+        cmd match {
+            .check_cmd
+            or .comptime_cmd =>
+                self.execute_semantic(cmd, SemanticRequest { path: input_path, entry: if cmd == .comptime_cmd { "main" } else { "" } }),
+            .eval_cmd(.comptime_eval) => self.execute_semantic(cmd, SemanticRequest { path: "", expression: input_path }),
+            _ => self.execute_file(cmd, input_path, .stdout),
+        }
+    }
+
+    pub fn execute_semantic(
+        *self,
+        cmd: DriverCommand,
+        request: SemanticRequest,
+    ) -> !DecideAllocErr(alloc) !DriverErr DriverResponse<.A = A, .allocator = alloc> {
+        let response = semantic.process(cmd, request, self.options.*)!;
+        deliver_domain_alloc<alloc>(DriverErr, self.try_response(response))
     }
 
     pub fn execute_file(
@@ -69,7 +82,11 @@ where
         input_path: str,
         mode: FormatMode,
     ) -> ![AllocErr, DriverErr] DriverResponse<.A = A, .allocator = alloc> {
-        var result = process_file(cmd, input_path, mode)!;
+        let response = process_file(cmd, input_path, mode)!;
+        self.try_response(response)
+    }
+
+    fn try_response(*self, result: DriverResponse<>) -> ![AllocErr, DriverErr] DriverResponse<.A = A, .allocator = alloc> {
         var diags = Vec<CompilerDiag<>, .A = A, .allocator = alloc>.new();
         diags.try_append(result.ref.diagnostics)!;
         DriverResponse<.A = A, .allocator = alloc> {
@@ -79,12 +96,4 @@ where
             diagnostics: diags,
         }
     }
-
-    -- TODO(luna-impl): 文件变更推送（驱动 LSP / serve rpc 沿五级增量漏斗标脏）
-    pub fn notify_files_changed(*self, paths: Slice<str>) {
-        let _ = paths;
-    }
-
-    -- TODO(luna-impl): 清理热会话与内存缓存
-    pub fn clear_cache(*self) {}
 }

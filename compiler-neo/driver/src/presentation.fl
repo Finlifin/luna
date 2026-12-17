@@ -1,0 +1,191 @@
+{-
+    Rendering follows frozen semantic terms, never the spelling of an
+    initializer. Wide integers retain all limbs, including during printing.
+-}
+use luna_base.{DeclId, DiagCode, SymId, emit_diag}
+use luna_comptime.VmBudget;
+use luna_fcu.{Fcu, PerThread}
+use luna_pool.{RawTermTag, TermId, data_is_term}
+use requests.{DriverCommand, DriverErr, SemanticRequest}
+use std.prelude.*;
+
+fn wide(fc: *Fcu<>, value: TermId, out: *String<>) {
+    let header = fc.pool.extra_word(value, 0usize).unwrap();
+    let count = header'bitvec[0..31].as(u32).as(usize);
+    if header >= 0x80000000u32 {
+        out.push_str("-");
+    }
+    var digits = Vec<u32>.new();
+    digits.push(0u32);
+    var i = count;
+    while i > 0usize {
+        var carry = fc.pool.extra_word(value, i).unwrap().as(u64);
+        for j in 0usize..digits.len() {
+            let word = carry + digits[j].*.as(u64) * 4294967296u64;
+            digits[j].* = (word % 10u64).as(u32);
+            carry = word / 10u64;
+        }
+        while carry > 0u64 {
+            digits.push((carry % 10u64).as(u32));
+            carry = carry / 10u64;
+        }
+        i -= 1usize;
+    }
+    while digits.pop() is digit? do {
+        out.push_char(char.from_digit(digit, 10u32).unwrap());
+    }
+}
+
+fn render(fc: *Fcu<>, value: TermId, out: *String<>, depth: usize) -> !DriverErr void {
+    return error DriverErr.CompilationFailed while depth > 256usize;
+    let names =
+        [
+            "Type",
+            "Object",
+            "bool",
+            "char",
+            "str",
+            "Symbol",
+            "Integer",
+            "Float",
+            "unit",
+            "void",
+            "noreturn",
+            "Continuation",
+            "MemoryView",
+            "MemoryEffect",
+            "i8",
+            "i16",
+            "i32",
+            "i64",
+            "i128",
+            "u8",
+            "u16",
+            "u32",
+            "u64",
+            "u128",
+            "isize",
+            "usize",
+            "f16",
+            "bf16",
+            "f32",
+            "f64",
+            "ClosureContext",
+            "EffectRow",
+            "ErrorRow",
+            "Reachability",
+            "Any",
+            "bv1",
+            "bv8",
+            "bv16",
+            "bv32",
+            "bv64",
+            "()",
+            "false",
+            "true",
+            "0",
+            "1",
+            "-1",
+            "\"\"",
+        ];
+    if value.raw_u32().as(usize) < names.as_slice().len() {
+        out.push_str(names[value.raw_u32().as(usize)].*);
+        return;
+    }
+    let tag = fc.pool.tag_of(value);
+    let data = fc.pool.data_of(value);
+    when {
+        tag == RawTermTag.VAL_INT => out.push_str(std.fmt.format("{}", data'bitvec.as(i32)).as_str()),
+        tag == RawTermTag.VAL_INT_BIG => wide(fc, value, out),
+        tag == RawTermTag.VAL_BOOL => out.push_str(if data == 0u32 { "false" } else { "true" }),
+        tag == RawTermTag.VAL_UNIT => out.push_str("()"),
+        tag == RawTermTag.VAL_F32 => out.push_str(std.fmt.format("{}", data'bitvec.as(f32)).as_str()),
+        tag == RawTermTag.VAL_F64 => {
+            let lo = fc.pool.extra_word(value, 0usize).unwrap().as(u64);
+            let hi = fc.pool.extra_word(value, 1usize).unwrap().as(u64);
+            let bits = hi.wrapping_shl(32u32) + lo;
+            out.push_str(std.fmt.format("{}", bits'bitvec.as(f64)).as_str());
+        },
+        tag == RawTermTag.VAL_STR or tag == RawTermTag.VAL_SYMBOL => {
+            let sym = SymId.new(data).ok_or(DriverErr.CompilationFailed)!;
+            let text = fc.strings.get(sym).ok_or(DriverErr.CompilationFailed)!;
+            text.write_debug(out)! {
+                _ => return error DriverErr.IoFailed,
+            }
+        },
+        else => {
+            out.push_str(std.fmt.format("(term {}", tag.raw).as_str());
+            if data_is_term(tag) {
+                out.push_str(" ");
+                render(fc, TermId.from_raw(data).unwrap(), out, depth + 1usize)!;
+            } else {
+                out.push_str(std.fmt.format(" {}", data).as_str());
+            }
+            let extra = fc.pool.extra_slice(value);
+            for i in 0usize..extra.len_usize() {
+                let word = fc.pool.extra_word(value, i).unwrap();
+                if fc.pool.extra_is_term(value, i) {
+                    out.push_str(" ");
+                    render(fc, TermId.from_raw(word).unwrap(), out, depth + 1usize)!;
+                } else {
+                    out.push_str(std.fmt.format(" {}", word).as_str());
+                }
+            }
+            out.push_str(")");
+        },
+    }
+}
+
+fn invoke(fc: *Fcu<>, id: DeclId, fuel: u64) -> !DriverErr TermId {
+    if fc.decls.const_value(id) is value? do {
+        return value;
+    }
+    let source = fc.decls.source(id).ok_or(DriverErr.InvalidRequest)!;
+    return error DriverErr.InvalidRequest while not source.owner.modifiers.is_comptime;
+    let body = fc.decls.body(id).ok_or(DriverErr.InvalidRequest)!;
+    let args = Vec<TermId>.new();
+    var budget = VmBudget.default_budget();
+    budget.max_steps = fuel;
+    var pt = PerThread<fc>.new(0u8);
+    var diags = Vec<luna_base.CompilerDiag<>>.new();
+    let attempt = luna_elab.eval_frozen(pt.ref, body.view(), args.as_slice(), budget.ref)# {
+        emit_diag(d) => frontend.record(diags.ref, d),
+    }
+    while diags.pop() is d? do {
+        fc.report(d);
+    }
+    attempt! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+}
+
+fn present(fc: *Fcu<>, cmd: DriverCommand, req: SemanticRequest, id: DeclId) -> !DriverErr String<> {
+    var out = String<>.new();
+    cmd match {
+        .inspect_cmd(.item_insp) => {
+            out.push_str(std.fmt.format("(item {} (signature ", req.entry).as_str());
+            let sig = fc.decls.signature(id).ok_or(DriverErr.InvalidRequest)!;
+            render(fc, sig, out.ref, 0usize)!;
+            out.push_str(")");
+            if fc.decls.const_value(id) is value? do {
+                out.push_str(" (value ");
+                render(fc, value, out.ref, 0usize)!;
+                out.push_str(")");
+            }
+            if fc.decls.body(id) is stored? do {
+                out.push_str("\n");
+                luna_body_ir.dump_body_ir(stored.view(), fc.pool, out.ref)! {
+                    _ => return error DriverErr.CompilationFailed,
+                }
+            }
+            out.push_str(")");
+        },
+        .eval_cmd(.comptime_eval) or .comptime_cmd => {
+            let value = invoke(fc, id, req.fuel)!;
+            render(fc, value, out.ref, 0usize)!;
+        },
+        _ => return error DriverErr.InvalidRequest,
+    }
+    out.push_str("\n");
+    out
+}

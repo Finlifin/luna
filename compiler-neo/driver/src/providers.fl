@@ -118,3 +118,24 @@ fn add_impls(input: UnitInput, builder: *ImplIndexBuilder) -> !QueryErr void whe
         _ => return error QueryErr.Failed,
     }
 }
+
+fn ensure_const_val(pt: *PerThread<fc>, input: UnitInput, id: DeclId, fuel: u64) -> !QueryErr UnitResult where quote fc: *Fcu {
+    let owner = input.owner(id).unwrap();
+    pt
+        .ensure_unit(
+            AnalUnit.of(.const_val, id.raw_u32()),
+            |worker, key|
+                do {
+                    let _ = ensure_decl_sig(worker, input, id)!;
+                    worker.observe(Observation.new(.src_body_hash, key.id.as(u64), owner.body_hash));
+                    let result = luna_elab.elaborate_const_val(worker, input, id, .fuel = fuel)# {
+                        emit_diag(d) => fc.report(d),
+                    }
+                    let value = result! {
+                        _ => return error QueryErr.Failed,
+                    }
+                    return error QueryErr.Failed while not fc.decls.set_const_value(id, value);
+                    product(fc, value)
+                },
+        )
+}

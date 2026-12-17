@@ -36,7 +36,10 @@ pub fn main() -> i32 {
             if cmd matches .format_cmd or .dump_cmd(_) {
                 return dispatch(cmd, args.ref);
             }
-            emit_err("luna: command dispatch wired; implementation waves pending", EXIT_FAIL)
+            if cmd matches .check_cmd or .comptime_cmd or .inspect_cmd(_) or .eval_cmd(_) {
+                return semantic_args.dispatch_semantic(cmd, args.ref);
+            }
+            emit_err("luna: command unavailable in the self-hosted compiler", EXIT_FAIL)
         },
         .run_serve(_proto) => emit_err("luna: resident protocol server wired; implementation waves pending", EXIT_FAIL),
         .usage_error => {

@@ -97,7 +97,7 @@ fn index_impls(fc: *Fcu<>, inputs: Slice<UnitInput>) -> !DriverErr void {
     fc.impl_index.* = builder.freeze();
 }
 
-fn analyze(fc: *Fcu<>, inputs: Slice<UnitInput>, jobs: u16) -> !DriverErr void {
+fn analyze(fc: *Fcu<>, inputs: Slice<UnitInput>, jobs: u16, fuel: u64) -> !DriverErr void {
     let workers = (jobs == 0u16).select(1usize, jobs.as(usize));
     return error DriverErr.InvalidRequest while workers > 128usize;
     var threads = ThreadPool<Job>.new(workers)! {
@@ -106,5 +106,6 @@ fn analyze(fc: *Fcu<>, inputs: Slice<UnitInput>, jobs: u16) -> !DriverErr void {
 
     run_stage(fc, inputs, threads.ref, .signatures)!;
     index_impls(fc, inputs)!;
+    constants.initializers(fc, inputs, fuel)!;
     run_stage(fc, inputs, threads.ref, .bodies)!;
 }
