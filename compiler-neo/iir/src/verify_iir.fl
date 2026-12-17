@@ -1,0 +1,233 @@
+{-
+    Validate the monomorphic instance at both sides of optimization.
+    Child ids follow storage postorder. Loops use lexical labels rather
+    than cyclic data edges. The gate does not consult a callee body.
+-}
+use luna_base.{DeclId, ItemRelSpan}
+use luna_body_ir.{LocalIdx, RuntimeEnvParam}
+use luna_pool.{EffectRowId, ErrorRowId, RawTermTag, RuntimeEnvId, SemanticPool, TermId, TypeId, TypeRef, data_is_term}
+use pipeline.IirVerifyErr;
+use std.collections.HashSet;
+use std.mem.Allocator;
+use std.prelude.*;
+use unit.{IirInstId, IirUnit, RawIirOp}
+use views.IirInstView;
+
+struct Types {
+    pool: *SemanticPool<>,
+    owner: DeclId,
+    locals: usize,
+    env_params: Slice<RuntimeEnvParam>,
+    seen: HashSet<TypeRef>,
+}
+
+impl Types {
+    fn environment(*self, env: RuntimeEnvId) -> !IirVerifyErr void {
+        let pool = self.pool.*;
+        return error IirVerifyErr.DanglingRuntimeEnv while not pool.has_env(env);
+        for i in 0usize..pool.env_len(env) {
+            let atom = pool.env_atom(env, i).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
+            let live = atom.kind match {
+                .local_slot or .field_proj => atom.payload_a.as(usize) < self.locals.*,
+                .rigid_param => atom.payload_a == self.owner.*.raw_u32() and atom.payload_b.as(usize) < self.env_params.len(),
+                .global_singleton or .bound_var => false,
+            }
+            return error IirVerifyErr.DanglingRuntimeEnv while not live;
+        }
+    }
+
+    fn check(*self, ty: TypeRef) -> !IirVerifyErr void {
+        let pool = self.pool.*;
+        return error IirVerifyErr.MalformedTypeRef while not pool.contains(ty.core);
+        self.environment(ty.env)!;
+        self.term(ty, 0usize, 0u32)!;
+        return error IirVerifyErr.MalformedTypeRef while TypeId.from_term(pool, ty.core).is_none();
+    }
+
+    fn term(*self, ty: TypeRef, depth: usize, binders: u32) -> !IirVerifyErr void {
+        let pool = self.pool.*;
+        let id = ty.core;
+        return while binders == 0u32 and self.seen.contains(ty);
+        return error IirVerifyErr.MalformedTypeRef while depth >= 256usize or not pool.contains(id);
+        let tag = pool.tag_of(id);
+        let data = pool.data_of(id);
+        when {
+            not tag.valid() => return error IirVerifyErr.MalformedTypeRef,
+            tag == RawTermTag.COMPTIME_CALL
+                or tag == RawTermTag.DEFERRED_ERROR_RESULT
+                or tag == RawTermTag.FIELD_TYPE
+                or tag == RawTermTag.VARIANT_FIELD_TYPE
+                or tag == RawTermTag.ASSOCIATED_TYPE_CALL => return error IirVerifyErr.PendingComptimeType,
+            tag == RawTermTag.ASSOCIATED_TYPE
+                or tag == RawTermTag.ASSOCIATED_VALUE
+                or tag == RawTermTag.VAL_STORE_HANDLE
+                or tag == RawTermTag.RIGID_TYPE
+                or tag == RawTermTag.RIGID_VALUE => return error IirVerifyErr.UnresolvedMetaOrEvidence,
+            tag == RawTermTag.HOLE => {
+                return error IirVerifyErr.UnresolvedMetaOrEvidence while data / 65536u32 != 2u32;
+                let slot = data'bitvec[0..16].as(usize);
+                return error IirVerifyErr.DanglingRuntimeEnv while slot >= pool.env_len(ty.env);
+            },
+            tag == RawTermTag.RIGID_RUNTIME => return error IirVerifyErr.DanglingRuntimeEnv,
+            tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE => {
+                let (level, _, _) = pool.bound_parts(id);
+                return error IirVerifyErr.UnresolvedMetaOrEvidence while level >= binders;
+            },
+            data_is_term(tag) => {
+                let child = TermId.from_raw(data).ok_or(IirVerifyErr.MalformedTypeRef)!;
+                self.term(TypeRef.with_env(child, ty.env), depth + 1usize, binders)!;
+            },
+            else => {},
+        }
+        let nested = if tag == RawTermTag.FUNCTION { binders + 1u32 } else { binders }
+        for j in 0usize..pool.extra_slice(id).len_usize() {
+            continue while not pool.extra_is_term(id, j);
+            let raw = pool.extra_word(id, j).ok_or(IirVerifyErr.MalformedTypeRef)!;
+            let child = TermId.from_raw(raw).ok_or(IirVerifyErr.MalformedTypeRef)!;
+            self.term(TypeRef.with_env(child, ty.env), depth + 1usize, nested)!;
+        }
+        if binders == 0u32 {
+            let _ = self.seen.insert(ty);
+        }
+    }
+}
+
+fn origin_required(op: RawIirOp) -> bool {
+    op.raw match {
+        29u8..=33u8 or 43u8 or 44u8 or 53u8 or 55u8..=59u8 or 61u8 or 62u8 or 67u8..=80u8 => true,
+        _ => false,
+    }
+}
+
+fn check_origin(op: RawIirOp, span: ItemRelSpan) -> !IirVerifyErr void {
+    return while not origin_required(op);
+    let valid = if span.is_expansion() { span.expansion_id().is_some() } else { span.rel_len > 0u32 and span.to_file_range(0u32).is_some() }
+    return error IirVerifyErr.MissingDiagnosticSpan while not valid;
+}
+
+pub fn verify_iir_unit(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    pool: *SemanticPool<>,
+) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
+    let root = unit.root.*.ok_or(IirVerifyErr.InvalidControlTarget)!;
+    return error IirVerifyErr.InvalidControlTarget while root.index() >= unit.inst_count();
+    var types = Types {
+        pool: pool,
+        owner: unit.key.decl.*,
+        locals: unit.locals.len(),
+        env_params: unit.env_params.as_slice(),
+        seen: HashSet<TypeRef>.new(),
+    }
+    types.check(TypeRef.with_env(unit.return_ty.*.term(), unit.return_env.*))!;
+    let errors = unit.error_row.*.term();
+    let effects = unit.effect_row.*.term();
+    return error IirVerifyErr.ErrorEffectAbiMismatch while ErrorRowId.from_term(pool, errors).is_none()
+        or EffectRowId.from_term(pool, effects).is_none()
+        or pool.tag_of(unit.return_ty.*.term()) == RawTermTag.EFFECT_QUALIFIED;
+    types.term(TypeRef.pure_core(errors), 0usize, 0u32)!;
+    types.term(TypeRef.pure_core(effects), 0usize, 0u32)!;
+    for i in 0usize..unit.locals.len() {
+        types.check(unit.locals.get(i).unwrap())!;
+    }
+    for i in 0usize..unit.params.len() {
+        let param = unit.params.get(i).unwrap();
+        types.check(TypeRef.with_env(param.ty.term(), param.env))!;
+    }
+    for i in 0usize..unit.env_params.len() {
+        let param = unit.env_params.get(i).unwrap();
+        return error IirVerifyErr.DanglingRuntimeEnv while param.hole_index.as(usize) != i or param.local.index() >= unit.locals.len();
+        types.check(TypeRef.pure_core(param.ty))!;
+    }
+    for i in 0usize..unit.deliveries.len() {
+        let valid = unit.deliveries.get(i).unwrap().source match {
+            .from_env_param(slot) => slot.as(usize) < unit.env_params.len(),
+            .from_local_addr(local) or .from_local_value(local) => local.as(usize) < unit.locals.len(),
+            _ => true,
+        }
+        return error IirVerifyErr.DanglingRuntimeEnv while not valid;
+    }
+    for i in 0usize..unit.inst_count() {
+        let id = IirInstId.new(i.as(u32)).unwrap();
+        let op = unit.op_of(id).unwrap();
+        let ty = unit.ty_of(id).unwrap().term();
+        let env = unit.env_of(id).unwrap();
+        types.check(TypeRef.with_env(ty, env))!;
+        let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: id }
+        if view matches .invalid {
+            return error IirVerifyErr.ErrorEffectAbiMismatch while op == RawIirOp.EFFECT_REQUEST or op == RawIirOp.ERROR_WRAP;
+            return error IirVerifyErr.InvalidControlTarget;
+        }
+        if unit.operands(id) is packet? do {
+            for j in 0usize..packet.inputs.len() {
+                let child = unit.input(packet.inputs, j).ok_or(IirVerifyErr.InvalidControlTarget)!;
+                return error IirVerifyErr.InvalidControlTarget while child.index() >= i;
+            }
+        }
+        let tag = pool.tag_of(ty);
+        view match {
+            .local(slot) => {
+                return error IirVerifyErr.InvalidControlTarget while slot.index() >= unit.locals.len();
+                return error IirVerifyErr.MalformedTypeRef while unit.locals.get(slot.index()) != TypeRef.with_env(ty, env);
+            },
+            .let_local(store)
+            or .assign_local(store)
+            or .assign_place(store) => return error IirVerifyErr.InvalidControlTarget while store.target.index() >= unit.locals.len(),
+            .if_op(branch) => return error IirVerifyErr.InvalidControlTarget while unit.ty_of(branch.condition).unwrap().term() != TermId.TY_BOOL,
+            .break_op(leave) => check_label(unit, leave.label, id)!,
+            .continue_op(label) => check_label(unit, label, id)!,
+            .lit_term(value) => types.term(TypeRef.with_env(value, env), 0usize, 0u32)!,
+            .error_wrap(transfer) => {
+                let source = pool.tag_of(unit.ty_of(transfer.source).unwrap().term());
+                return error IirVerifyErr.ErrorEffectAbiMismatch while source == RawTermTag.EFFECT_QUALIFIED or tag == RawTermTag.EFFECT_QUALIFIED;
+                return error IirVerifyErr.ErrorEffectAbiMismatch while transfer.kind == .error_check and ty != TermId.TY_BOOL;
+                return error IirVerifyErr.ErrorEffectAbiMismatch while transfer.kind == .error_new and tag != RawTermTag.ERROR_QUALIFIED;
+            },
+            .error_elim(site) => {
+                let source = unit.ty_of(site.source).unwrap().term();
+                return error IirVerifyErr.ErrorEffectAbiMismatch while pool.tag_of(source) != RawTermTag.ERROR_QUALIFIED;
+            },
+            .effect_request(_) => return error IirVerifyErr.ErrorEffectAbiMismatch while tag == RawTermTag.EFFECT_QUALIFIED,
+            .drop_call(site) or .drop_trait_object(site) or .drop_call_ptr(site) => {
+                return error IirVerifyErr.InvalidControlTarget while site.local.index() >= unit.locals.len();
+            },
+            .cleanup_scope(scope) => {
+                for j in 0usize..scope.drops.len() {
+                    let drop = unit.input(scope.drops, j).unwrap();
+                    let kind = unit.op_of(drop).unwrap();
+                    return error IirVerifyErr.InvalidControlTarget while kind != RawIirOp.DROP_CALL
+                        and kind != RawIirOp.DROP_CALL_PTR
+                        and kind != RawIirOp.DROP_TRAIT_OBJECT;
+                }
+            },
+            _ => {},
+        }
+        check_origin(op, unit.span_of(id).ok_or(IirVerifyErr.MissingDiagnosticSpan)!)!;
+    }
+}
+
+fn check_label(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    label: LocalIdx,
+    origin: IirInstId,
+) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
+    -- A jump must occur inside the body of its target loop.
+    var parents = HashSet<IirInstId>.new();
+    let _ = parents.insert(origin);
+    for i in origin.index() + 1usize..unit.inst_count() {
+        let id = IirInstId.new(i.as(u32)).unwrap();
+        let fields? = unit.operands(id) else { continue; }
+        for j in 0usize..fields.inputs.len() {
+            let child = unit.input(fields.inputs, j).ok_or(IirVerifyErr.InvalidControlTarget)!;
+            continue while not parents.contains(child);
+            let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: id }
+            if view is .loop_op(loop_info) do {
+                return while loop_info.label == label;
+            }
+            if not (view matches .closure(_)) {
+                let _ = parents.insert(id);
+            }
+            break;
+        }
+    }
+    error IirVerifyErr.InvalidControlTarget
+}

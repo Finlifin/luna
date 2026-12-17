@@ -53,3 +53,54 @@ test checked_inst_payloads {
         std.panic.assert(op.name() != "invalid");
     }
 }
+
+use luna_pool.{RawTermTag, TypeRef}
+use pipeline.IirVerifyErr;
+use verify_iir.verify_iir_unit;
+
+fn must_reject(ir: *IirUnit<>, pool: *SemanticPool<>, expected: IirVerifyErr) {
+    verify_iir_unit(ir, pool)! {
+        _ as problem => {
+            std.panic.assert_eq(problem, expected);
+            return;
+        },
+    }
+    std.panic.assert(false);
+}
+
+test seven_instance_invariants {
+    var pool = SemanticPool<>.new();
+    let ty = TypeId.from_term(pool.ref, TermId.TY_U64).unwrap();
+    var ir = empty(ty);
+    let x = ir.append(RawIirOp.LIT_U64, 4u64, ty, RuntimeEnvId.EMPTY, origin());
+    ir.root = x;
+    verify_iir_unit(ir.ref, pool.ref).unwrap();
+
+    ir.locals.push(TypeRef.pure_core(TermId.VAL_INT_0));
+    must_reject(ir.ref, pool.ref, .MalformedTypeRef);
+    let pending = pool.alloc_term(RawTermTag.DEFERRED_ERROR_RESULT, 0u32);
+    ir.locals.set(0usize, TypeRef.pure_core(pending));
+    must_reject(ir.ref, pool.ref, .PendingComptimeType);
+    let bound = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    ir.locals.set(0usize, TypeRef.pure_core(bound));
+    must_reject(ir.ref, pool.ref, .UnresolvedMetaOrEvidence);
+    ir.locals.set(0usize, TypeRef.pure_core(TermId.TY_U64));
+
+    ir.root = IirInstId.new(42u32);
+    must_reject(ir.ref, pool.ref, .InvalidControlTarget);
+    ir.root = x;
+    ir.return_env = RuntimeEnvId.new(99u32).unwrap();
+    must_reject(ir.ref, pool.ref, .DanglingRuntimeEnv);
+    ir.return_env = RuntimeEnvId.EMPTY;
+
+    let args = [x];
+    let wrap = [0u32, 0u32];
+    let data = ir.encode(args.as_slice(), wrap.as_slice());
+    let bad = ir.append(RawIirOp.ERROR_WRAP, data, ty, RuntimeEnvId.EMPTY, origin());
+    ir.root = bad;
+    must_reject(ir.ref, pool.ref, .ErrorEffectAbiMismatch);
+    ir.rewrite(bad, RawIirOp.LIT_U64, 8u64);
+    let trap = ir.append(RawIirOp.ABORT_OOM, 0u64, ty, RuntimeEnvId.EMPTY, ItemRelSpan.SYNTHETIC);
+    ir.root = trap;
+    must_reject(ir.ref, pool.ref, .MissingDiagnosticSpan);
+}

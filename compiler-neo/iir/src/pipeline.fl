@@ -91,18 +91,6 @@ pub trait CodegenBackend {
     fn compile_cont_runtime(*self, cfg: *CodegenConfig) -> !Self.as(CodegenBackend).Err Vec<u8>;
 }
 
--- TODO(luna-impl): 实现 iir-and-codegen.md 全部 7 条 IIR 入口校验不变量
-pub fn verify_iir_unit(unit: *IirUnit<.A = A, .allocator = alloc>, pool: *SemanticPool<>) -> !IirVerifyErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    let _ = unit;
-    let _ = pool;
-    builtin.control.runtime_abort()
-}
-
 -- TODO(luna-impl): 独立 IIR-to-IIR 优化管线（inline_effects -> bitvec_opt -> scan_opt）
 pub fn run_iir_opt_passes(unit: *IirUnit<.A = A, .allocator = alloc>, pool: *SemanticPool<>, opt_level: u8)
 where
