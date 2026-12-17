@@ -22,6 +22,7 @@ struct DeclColumns {
     meta: Vec<DeclMeta>,
     sources: Vec<?DeclSource>,
     signatures: Vec<?TermId>,
+    values: Vec<?TermId>,
     summaries: Vec<?FnVerificationSummary>,
     layouts: Vec<?TypeLayout>,
     offsets: Vec<u64>,
@@ -39,6 +40,7 @@ impl DeclColumns {
             meta: Vec<DeclMeta>.new(),
             sources: Vec<?DeclSource>.new(),
             signatures: Vec<?TermId>.new(),
+            values: Vec<?TermId>.new(),
             summaries: Vec<?FnVerificationSummary>.new(),
             layouts: Vec<?TypeLayout>.new(),
             offsets: Vec<u64>.new(),
@@ -65,6 +67,7 @@ impl DeclColumns {
             self.meta.buffer(),
             self.sources.buffer(),
             self.signatures.buffer(),
+            self.values.buffer(),
             self.summaries.buffer(),
             self.layouts.buffer(),
             self.body_indices.buffer(),
@@ -79,6 +82,7 @@ impl DeclColumns {
         self.meta.push(DeclMeta { name: name, module: module, exported: exported, transparent: transparent });
         self.sources.push(null);
         self.signatures.push(null);
+        self.values.push(null);
         self.summaries.push(null);
         self.layouts.push(null);
         self.body_indices.push(null);

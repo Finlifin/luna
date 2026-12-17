@@ -51,13 +51,13 @@ pub struct BodyRead {
 }
 
 impl BodyRead {
-    fn current(*self) -> &self *BodyIr<> = self.guard.as_ptr().bodies.get_ref(self.slot.*).unwrap();
+    pub fn view(*self) -> &self *BodyIr<> = self.guard.as_ptr().bodies.get_ref(self.slot.*).unwrap();
 
-    pub fn expr_count(*self) -> usize = self.current().expr_count();
-    pub fn root(*self) -> ?ExprId = self.current().root.*;
-    pub fn op_of(*self, id: ExprId) -> ?RawOp = self.current().op_of(id);
-    pub fn ty_of(*self, id: ExprId) -> ?TypeRef = self.current().ty_of(id);
-    pub fn raw_data_of(*self, id: ExprId) -> ?u64 = self.current().raw_data_of(id);
+    pub fn expr_count(*self) -> usize = self.view().expr_count();
+    pub fn root(*self) -> ?ExprId = self.view().root.*;
+    pub fn op_of(*self, id: ExprId) -> ?RawOp = self.view().op_of(id);
+    pub fn ty_of(*self, id: ExprId) -> ?TypeRef = self.view().ty_of(id);
+    pub fn raw_data_of(*self, id: ExprId) -> ?u64 = self.view().raw_data_of(id);
 }
 
 impl DenseDeclTable {
@@ -104,6 +104,21 @@ impl DenseDeclTable {
     pub fn source(*self, id: DeclId) -> ?DeclSource {
         let guard = self.storage.read();
         guard.as_ptr().source(id)
+    }
+
+    pub fn const_value(*self, id: DeclId) -> ?TermId {
+        let guard = self.storage.read();
+        let cols = guard.as_ptr();
+        let index = cols.local_index(id)?;
+        cols.values.get(index).unwrap()
+    }
+
+    pub fn set_const_value(*self, id: DeclId, value: TermId) -> bool {
+        let guard = self.storage.write();
+        let cols = guard.as_ptr();
+        let index? = cols.local_index(id) else { return false; }
+        cols.values[index].* = value;
+        true
     }
 
     pub fn signature(*self, id: DeclId) -> ?TermId {

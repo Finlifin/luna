@@ -254,3 +254,29 @@ test mapped_signature_checks_large_anchored_payload_only_on_demand {
     std.panic.assert_eq(consumer.ref.pool.local_term_count(), 64usize);
     std.fs.remove_file(path.as_str()).unwrap();
 }
+
+test constant_product_is_relocated_independently_of_its_signature {
+    let target = TargetSpec.host_x86_64_linux();
+    let path = std.fmt.format("/tmp/luna-const-{}.flimg", std.process.id());
+    let (key, owner) = do {
+        var source = Fcu<>.new(target);
+        let name = source.ref.strings.intern("answer").unwrap();
+        let id = source.ref.decls.add(.name = name, .exported = true);
+        let value = source.ref.pool.alloc_term(RawTermTag.VAL_STR, name.raw_u32());
+        std.panic.assert(source.ref.decls.set_signature(id, TermId.TY_STR));
+        std.panic.assert(source.ref.decls.set_const_value(id, value));
+        std.panic.assert_eq(source.const_value(id).unwrap(), value);
+        (source.export_flimg(PackageId.new(0u16).unwrap(), path.as_str()).unwrap(), id)
+    }
+    var reader = Fcu<>.new(target);
+    let _ = reader.ref.strings.intern("prefix").unwrap();
+    reader.mount_upstream_flimg(path.as_str(), key).unwrap();
+    let v = reader.const_value(owner).unwrap().unwrap();
+    std.panic.assert_eq(reader.signature(owner).unwrap(), TermId.TY_STR);
+    std.panic.assert_eq(reader.ref.pool.tag_of(v), RawTermTag.VAL_STR);
+    std.panic.assert_eq(reader.ref.pool.data_of(v), reader.ref.strings.lookup("answer").unwrap().raw_u32());
+    std.panic.assert(not reader.ref.decls.set_const_value(owner, TermId.VAL_FALSE));
+    let local = reader.ref.decls.add();
+    std.panic.assert(reader.const_value(local).unwrap().is_none());
+    std.fs.remove_file(path.as_str()).unwrap();
+}
