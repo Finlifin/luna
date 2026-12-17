@@ -196,8 +196,7 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
             let types = args.slice(edge.type_args.start_usize(), edge.type_args.end_usize()).ok_or(MonoErr.InvalidArgument)!;
             let env = if child.env_params_slice().is_empty() { RuntimeEnvId.EMPTY } else { edge.subject.env }
             let instance = self.enqueue(child, types, env, .caller = body)!;
-            unit.callee_sites.push(edge.instruction.ok_or(MonoErr.InvalidWitness)!);
-            unit.callees.push(instance.physical);
+            unit.bind_callee(edge.instruction.ok_or(MonoErr.InvalidWitness)!, instance.physical);
         }
     }
 

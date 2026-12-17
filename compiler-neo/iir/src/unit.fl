@@ -440,6 +440,33 @@ where
 
     -- Emission order may differ from the source arena order. Preserve
     -- the exact selected physical instance for each call or destructor.
+    pub fn try_bind_callee(*self, id: IirInstId, key: PhysicalCodegenKey) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.callees.buffer(), self.callee_sites.buffer(), .heap)
+                and system(),
+    {
+        self.callees.try_reserve(1usize)!;
+        self.callee_sites.try_reserve(1usize)!;
+        self.callees.try_push(key)!;
+        self.callee_sites.try_push(id)!;
+    }
+
+    pub fn bind_callee(*self, id: IirInstId, key: PhysicalCodegenKey) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.callees.buffer(), self.callee_sites.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_bind_callee(id, key))
+    }
+
     pub fn callee_for(*self, id: IirInstId) -> ?PhysicalCodegenKey {
         for i in 0usize..self.callee_sites.len() {
             return self.callees.get(i) while self.callee_sites.get(i) == id;

@@ -123,8 +123,7 @@ impl Lower {
         let i = edges.indices.get(index).ok_or(IirVerifyErr.InvalidControlTarget)!;
         return while i == u32.MAX;
         let key = edges.keys.get(i.as(usize)).ok_or(IirVerifyErr.InvalidControlTarget)!;
-        self.out.*.callee_sites.push(instruction);
-        self.out.*.callees.push(key);
+        self.out.*.bind_callee(instruction, key);
     }
 
     fn visit(*self, id: ExprId) -> !IirVerifyErr IirInstId {
