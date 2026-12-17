@@ -208,6 +208,14 @@ test outer_braces_remain_owned_by_the_condition {
     std.panic.assert_eq(count_tag(tree.ref, .expr_block), 4usize);
 }
 
+test is_patterns_end_at_do {
+    let source =
+        "fn probe(p: Point) { if p is .point { x, y } if x == y do { hit() } "
+        "while p is .point { x, y } do { break; } }";
+    let tags = [AstTag.expr_if, AstTag.expr_while, AstTag.pat_ext_app, AstTag.pat_guard, AstTag.expr_binary];
+    check_tags(source, tags.as_slice());
+}
+
 test declaration_families {
     let source =
         "pure comptime fn Head<T: Type> -> Type = T; effect log(x: str); effect enum Env { now() -> u32, } struct S "

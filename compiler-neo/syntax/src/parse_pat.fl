@@ -106,6 +106,7 @@ where
         let open_end = self.peek() match {
             .punct_comma or .punct_fat_arrow or .punct_rbrace or .punct_rparen or .punct_rbracket or .kw_or => true,
             .punct_lbrace if b == ParseBoundary.stop_before_outer_block => true,
+            .kw_do if b == ParseBoundary.stop_before_do => true,
             _ => false,
         }
         if inclusive or not open_end {

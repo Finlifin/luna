@@ -142,7 +142,7 @@ where
                 self.arms(.aux_match_arm)!;
                 return self.finish(cp, tag, .name = label);
             }
-            self.pattern(0u8, .stop_before_outer_block)!;
+            self.pattern(0u8, .stop_before_do)!;
             self.require(.kw_do)!;
         }
         self.block()!;

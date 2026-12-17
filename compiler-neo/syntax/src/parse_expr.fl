@@ -58,7 +58,8 @@ where
             .sep_plus or .sep_minus => 60u8,
             .sep_star or .sep_slash or .sep_percent => 70u8,
             .punct_pipe => (b == ParseBoundary.stop_before_pipe).select(0u8, 80u8),
-            .punct_lbrace => (b == ParseBoundary.unrestricted).select(100u8, 0u8),
+            .punct_lbrace => (b == ParseBoundary.unrestricted or b == ParseBoundary.stop_before_do).select(100u8, 0u8),
+            .kw_do if b == ParseBoundary.stop_before_do => 0u8,
             .punct_bang or .punct_question or .punct_hash if b == ParseBoundary.qualifier_operand => 0u8,
             .punct_lparen or .punct_lbracket or .punct_lt or .kw_match or .kw_do or .punct_bang or .punct_question or .punct_hash => 100u8,
             .punct_dot
@@ -102,6 +103,7 @@ where
         let open_end = self.peek() match {
             .punct_comma or .punct_semi or .punct_rparen or .punct_rbracket or .punct_rbrace or .punct_fat_arrow or .eof => true,
             .punct_lbrace if b == ParseBoundary.stop_before_outer_block => true,
+            .kw_do if b == ParseBoundary.stop_before_do => true,
             _ => false,
         }
         if inclusive or not open_end {

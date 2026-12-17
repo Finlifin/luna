@@ -5,6 +5,7 @@
     核心契约（见 `docs/compilation/syntax-and-hir.md` 与 `incremental-architecture.md`）：
     - `ParseBoundary.stop_before_outer_block` 防止 `if`/`while`/`when` 条件中的后缀扩展应用
       `expr { ... }` 或 `matches` 内嵌模式抢走外层主体花括号；进入 `()`/`[]` 后自动重置为 `unrestricted`。
+    - `is pattern do` 的分界符是 `do`，模式允许结构体字段，守卫不能把 `do` 解析为尾随闭包。
     - 属性前缀链 `^expr multi_element` 迭代收集，受 `max_attr_chain` 预算限制，不耗宿主调用栈。
     - 每个节点在首个 token（含 `pub`/`private`/`^attr`）捕获 `ParseCheckpoint`，彻底修复 Stage-0 span 偏差。
     - 所有解析错误通过 `#emit_diag` 发射并在同步点恢复，确保返回可供 `fmt`/`lsp` 使用的 `AstTree`。
@@ -20,6 +21,7 @@ use std.prelude.*;
 pub enum ParseBoundary {
     unrestricted,
     stop_before_outer_block,
+    stop_before_do,
     stop_before_pipe,
     stop_before_angle,
     stop_before_turnstile,
