@@ -1,0 +1,136 @@
+{-
+    Open obligations in a certificate may become trivial, structural,
+    dynamic or concrete once all type inputs are known. Use the same
+    resource classifier and overlay as verification. Existing witnesses
+    remain authoritative for obligations already discharged.
+-}
+use lower.Lower;
+use luna_base.{DeclId, ExtraSlice, SymId}
+use luna_body_ir.{BodyIrBuilder, InstanceArgs, LocalMeta, RuntimeDelivery}
+use luna_fcu.{Fcu, PerThread}
+use luna_pool.{InferenceArena, RawTermTag, TermId, TypeRef}
+use luna_resolution.{ImplOverlay, PtcSolver, classify_resource_traits, resource_fields, select_trait_impl}
+use luna_verify.{CleanupSite, drop_method}
+use pipeline.IirVerifyErr;
+use std.prelude.*;
+
+pub struct InstanceDrop {
+    pub method: DeclId,
+    pub subject: TypeRef,
+    pub type_args: ExtraSlice,
+}
+
+derive Clone, Copy, Eq, Debug for InstanceDrop;
+
+struct Evidence {
+    method: ?DeclId = null,
+    deliveries: ExtraSlice = ExtraSlice.EMPTY,
+    dynamic: bool = false,
+}
+
+derive Clone, Copy for Evidence;
+
+impl:drops Lower {
+    fn concrete_drop(*self, site: CleanupSite) -> !IirVerifyErr ?Evidence {
+        let body = self.body.*;
+        if site.witness is idx? do {
+            let w = body.witness_of(idx).ok_or(IirVerifyErr.UnresolvedMetaOrEvidence)!;
+            let resolved = drop_method(self.fc.*, w)! {
+                _ => return error IirVerifyErr.UnresolvedMetaOrEvidence,
+            }
+            return error IirVerifyErr.DanglingRuntimeEnv while w.env_deliveries.end_usize() > self.out.*.deliveries.len();
+            return Evidence { method: resolved, deliveries: w.env_deliveries }
+        }
+        let t = site.kind match {
+            .drop_local(local)
+            or .drop_trait_object(local)
+            or .drop_field { local, field_idx: _ } => body.locals_slice().get(local.index()).ok_or(IirVerifyErr.InvalidControlTarget)!.ty,
+            .drop_temporary(e) => body.ty_of(e).ok_or(IirVerifyErr.InvalidControlTarget)!,
+        }
+        var actual = self.specialize(t)!;
+        return Evidence {} while t == actual;
+        let fc = self.fc.*;
+        if site.kind is .drop_field { local: _, field_idx } do {
+            let fields = resource_fields(fc, actual)! {
+                _ => return error IirVerifyErr.MalformedTypeRef,
+            }
+            actual = fields.get(field_idx.as(usize)).ok_or(IirVerifyErr.InvalidControlTarget)!;
+        }
+        if self.overlay.* is registered? do {
+            return self.classify<fc>(actual, registered);
+        }
+        var world = ImplOverlay<>.new();
+        world.use_standalone_primitives();
+        self.classify<fc>(actual, world.ref)
+    }
+
+    fn classify(*self, actual: TypeRef, world: *ImplOverlay<>) -> !IirVerifyErr ?Evidence where quote fc: *Fcu {
+        var pt = PerThread<fc>.new(0u8);
+        var inf = InferenceArena<>.new();
+        var ptc = PtcSolver<>.new();
+        let traits = classify_resource_traits(pt.ref, actual, world, inf.ref, ptc.ref)! {
+            _ => return error IirVerifyErr.UnresolvedMetaOrEvidence,
+        }
+        return error IirVerifyErr.UnresolvedMetaOrEvidence while traits.is_linear;
+        return null while not traits.needs_drop;
+        let tag = fc.pool.tag_of(actual.core);
+        return Evidence { dynamic: tag == RawTermTag.TRAIT_OBJECT or tag == RawTermTag.TRAIT_OBJECT_NULLARY } while not traits.has_custom_drop;
+
+        let iface = world.lookup(.resource(.drop)).ok_or(IirVerifyErr.UnresolvedMetaOrEvidence)!;
+        var witness = BodyIrBuilder<>.new(self.body.*.owner.*);
+        var delivery = Vec<RuntimeDelivery>.new();
+        let n = fc.pool.env_len(actual.env);
+        if n != 0usize {
+            for i in 0usize..self.out.*.locals.len() {
+                let t = self.out.*.locals.get(i).unwrap();
+                let local = LocalMeta { name: SymId.EMPTY, ty: t, is_mutable: false, is_env_param: true, is_comptime: false, is_param: false }
+                let _ = witness.push_local(local)! {
+                    _ => return error IirVerifyErr.DanglingRuntimeEnv,
+                }
+            }
+            for i in 0usize..self.out.*.env_params.len() {
+                witness.push_env_param(self.out.*.env_params.get(i).unwrap())! {
+                    _ => return error IirVerifyErr.DanglingRuntimeEnv,
+                }
+            }
+            for i in 0usize..n {
+                let atom = fc.pool.env_atom(actual.env, i).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
+                let source: luna_pool.EnvDeliverySource = atom.kind match {
+                    .rigid_param => .from_env_param(atom.payload_b.as(u16)),
+                    .local_slot or .field_proj => .from_local_value(atom.payload_a),
+                    _ => return error IirVerifyErr.DanglingRuntimeEnv,
+                }
+                delivery.push(RuntimeDelivery { target_hole: i.as(u16), source: source });
+            }
+        }
+        let answer =
+            select_trait_impl(
+                pt.ref,
+                actual,
+                iface,
+                Slice<TypeRef>.empty(),
+                .runtime_phase,
+                world,
+                inf.ref,
+                ptc.ref,
+                .builder = witness.ref,
+                .delivery = delivery.as_slice(),
+            );
+        let .selected(record) = answer else { return error IirVerifyErr.UnresolvedMetaOrEvidence; }
+        let method = drop_method(fc, record)! {
+            _ => return error IirVerifyErr.UnresolvedMetaOrEvidence,
+        }
+        let args = InstanceArgs { types: record.impl_subst, runtime: actual.env }
+        let unit = self.out.*;
+        if method is target? do {
+            let range = ExtraSlice.new(unit.drop_types.len().as(u32), args.len().as(u32)).ok_or(IirVerifyErr.UnresolvedMetaOrEvidence)!;
+            for i in 0usize..args.len() {
+                unit.drop_types.push(args.get(witness.body.extra_slice(), i).ok_or(IirVerifyErr.MalformedTypeRef)!);
+            }
+            unit.instance_drops.push(InstanceDrop { method: target, subject: actual, type_args: range });
+        }
+        let packet = ExtraSlice.new(unit.deliveries.len().as(u32), delivery.len().as(u32)).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
+        unit.deliveries.extend_from_slice(delivery.as_slice());
+        Evidence { method: method, deliveries: packet }
+    }
+}

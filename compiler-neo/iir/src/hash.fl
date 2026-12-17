@@ -171,6 +171,17 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote allo
             let local = self.locals.get(i).unwrap();
             ty(h.ref, pool, local.core, local.env);
         }
+        h.write_u64(self.instance_drops.len().as(u64));
+        for i in 0usize..self.instance_drops.len() {
+            let task = self.instance_drops.get(i).unwrap();
+            h.write_u32(task.method.raw_u32());
+            ty(h.ref, pool, task.subject.core, task.subject.env);
+            h.write_u32(task.type_args.len);
+            for j in task.type_args.start_usize()..task.type_args.end_usize() {
+                let arg = self.drop_types.get(j).unwrap();
+                ty(h.ref, pool, arg.core, arg.env);
+            }
+        }
         h.write_u64(self.c_barriers.len().as(u64));
         for i in 0usize..self.c_barriers.len() {
             h.write_u32(self.c_barriers.get(i).unwrap().raw_u32());

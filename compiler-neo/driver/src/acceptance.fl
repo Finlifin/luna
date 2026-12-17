@@ -110,6 +110,7 @@ test verified_codegen_is_demand_driven_and_stable_across_workers {
     let relay = dump_instances(4u16, "relay", 0u8);
     std.panic.assert(relay.as_str().contains("(call_direct ") and not relay.as_str().contains("(effect_request "));
     let entry = dump_instances(1u16, "entry", 3u8);
+    std.panic.assert(not entry.as_str().contains("(drop_call "));
     std.panic.assert(entry.as_str().contains("(effect_request ") and not entry.as_str().contains("(env-abi pointer_slots)"));
 }
 

@@ -8,6 +8,7 @@
     - 零 LLVM 类型或句柄依赖，保证任何后端（LLVM / 原生机器码 / 投影设备后端）可直接消费。
 -}
 use keys.{MonoKey, PhysicalCodegenKey}
+use lower_drop.InstanceDrop;
 use luna_base.ExtraSlice;
 use luna_base.{DeclId, Digest128, Digest256, ItemRelSpan, ModuleId, PackageId, SymId}
 use luna_body_ir.PatternStore;
@@ -363,6 +364,8 @@ where
     pub callees: Vec<PhysicalCodegenKey, .A = A, .allocator = allocator>,
     pub nominals: Vec<TermId, .A = A, .allocator = allocator>,
     pub statics: Vec<DeclId, .A = A, .allocator = allocator>,
+    pub instance_drops: Vec<InstanceDrop, .A = A, .allocator = allocator>,
+    pub drop_types: Vec<TypeRef, .A = A, .allocator = allocator>,
     pub c_barriers: Vec<IirInstId, .A = A, .allocator = allocator>,
 }
 
@@ -422,6 +425,8 @@ where
             callees: Vec<PhysicalCodegenKey, .A = A, .allocator = alloc>.new(),
             nominals: Vec<TermId, .A = A, .allocator = alloc>.new(),
             statics: Vec<DeclId, .A = A, .allocator = alloc>.new(),
+            instance_drops: Vec<InstanceDrop, .A = A, .allocator = alloc>.new(),
+            drop_types: Vec<TypeRef, .A = A, .allocator = alloc>.new(),
             c_barriers: Vec<IirInstId, .A = A, .allocator = alloc>.new(),
         }
     }

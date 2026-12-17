@@ -6,7 +6,7 @@
 use lower.{Frame, Lower, Packet}
 use luna_body_ir.{CompactMatchPlan, ControlExpr, DecisionIdx, ExprId, MatchPlanIdx, RawOp, RawPatOp}
 use luna_pool.{RuntimeEnvId, TermId, TypeId}
-use luna_verify.drop_method;
+
 use pipeline.IirVerifyErr;
 use std.prelude.*;
 use unit.{IirInstId, RawIirOp}
@@ -170,8 +170,9 @@ impl:control Lower {
             let link = next.unwrap().as(usize);
             next = self.cleanup_next.get(link).unwrap();
             let site = self.cleanup_sites.get(link).unwrap();
+            let plan? = self.concrete_drop(site)! else { continue; }
             let (op, local, field) = site.kind match {
-                .drop_local(slot) => (RawIirOp.DROP_CALL, slot.raw_u32(), u32.MAX),
+                .drop_local(slot) => (if plan.dynamic { RawIirOp.DROP_TRAIT_OBJECT } else { RawIirOp.DROP_CALL }, slot.raw_u32(), u32.MAX),
                 .drop_field { local, field_idx } => (RawIirOp.DROP_CALL, local.raw_u32(), field_idx.as(u32)),
                 .drop_trait_object(slot) => (RawIirOp.DROP_TRAIT_OBJECT, slot.raw_u32(), u32.MAX),
                 .drop_temporary(expr) => {
@@ -188,25 +189,10 @@ impl:control Lower {
             d.word(local);
             d.word(field);
             d.word(site.runs_on_unwind.select(1u32, 0u32));
-            var method = u32.MAX;
-            var base = 0u32;
-            var len = 0u32;
-            if site.witness is idx? do {
-                let witness = self.body.*.witness_of(idx).ok_or(IirVerifyErr.UnresolvedMetaOrEvidence)!;
-                let resolved = drop_method(self.fc.*, witness)! {
-                    _ => return error IirVerifyErr.UnresolvedMetaOrEvidence,
-                }
-                if resolved is target_id? do {
-                    method = target_id.raw_u32();
-                }
-                base = witness.env_deliveries.start;
-                len = witness.env_deliveries.len;
-                return error IirVerifyErr.DanglingRuntimeEnv while witness.env_deliveries.end_usize() > self.out.*.deliveries.len();
-            }
-            d.word(method);
+            d.word(if plan.method is target? do { target.raw_u32() } else { u32.MAX });
             d.word(site.conditional.select(1u32, 0u32));
-            d.word(base);
-            d.word(len);
+            d.word(plan.deliveries.start);
+            d.word(plan.deliveries.len);
             let data = self.out.*.encode(d.inputs.as_slice(), d.aux.as_slice());
             let action = self.out.*.append(op, data, mut_ty, RuntimeEnvId.EMPTY, frame.span);
             scope.push(action);
@@ -214,6 +200,7 @@ impl:control Lower {
                 scope.word(action.raw_u32());
             }
         }
+        return raw while scope.inputs.len() == 1usize;
         self.emit(frame, RawIirOp.CLEANUP_SCOPE, scope.ref)
     }
 }

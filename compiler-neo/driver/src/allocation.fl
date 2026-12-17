@@ -1,0 +1,67 @@
+{-
+    Bind the allocation policy exclusively inside the designated standard
+    package. The singleton comes from the referenced static storage. Neither
+    the address constant itself nor another global implies infallibility.
+-}
+use luna_base.PackageId;
+use luna_base.{DeclId, GlobalRuntimeId}
+use luna_elab.UnitInput;
+use luna_fcu.Fcu;
+use luna_iir.AllocationContract;
+use luna_pool.RawTermTag;
+use std.prelude.*;
+
+fn singleton(fc: *Fcu<>, file: UnitInput, alias: DeclId) -> ?GlobalRuntimeId {
+    let ty = fc.decls.signature(alias)?.term();
+    return null while fc.pool.tag_of(ty) != RawTermTag.NOMINAL;
+    let allocator = DeclId.new(fc.pool.extra_word(ty, 0usize)?)?;
+    let input = file.for_decl(allocator)?;
+    let root = input.owner(allocator)?.node;
+    let h = input.hir;
+    for i in 0usize..h.node(root)?.children.len_usize() {
+        let .item(item) = h.element(h.child(root, i)?)? else { continue; }
+        let owner = h.owner(item)?;
+        continue while owner.item_tag != .const_def or fc.strings.get(owner.name) != "default";
+        let value = owner.body?;
+        let .expr(e) = h.element(value)? else { return null; }
+        return null while h.expr_tag(e) != .refer;
+        let slot = h.child(value, 0usize)?;
+        let name = h.node(slot)?.name?;
+        for j in 0usize..h.node(root)?.children.len_usize() {
+            let .item(member) = h.element(h.child(root, j)?)? else { continue; }
+            let bound = h.owner(member)?;
+            continue while bound.name != name or not (bound.item_tag matches .const_def or .static_def);
+            return GlobalRuntimeId.new(input.decl(member.index())?.raw_u32());
+        }
+        return null;
+    }
+    null
+}
+
+fn bound_policy(fc: *Fcu<>, pkg: PackageId, files: Slice<UnitInput>) -> ?AllocationContract {
+    for i in 0usize..files.len() {
+        let input = files[i].*;
+        continue while input.hir.pkg.* != pkg;
+        let path = fc.strings.get(input.module_name?)?;
+        continue while path != "std.mem.allocator";
+        var policy: ?DeclId = null;
+        var allocator: ?DeclId = null;
+        var failure: ?DeclId = null;
+        for j in 0usize..input.range.len_usize() {
+            let owner = input.hir.owners_slice()[j].*;
+            continue while owner.lexical_parent.is_some();
+            fc.strings.get(owner.name).unwrap_or("") match {
+                "DecideAllocErr" if owner.item_tag == .fn_def and owner.modifiers.is_comptime => policy = input.decl(j),
+                "DefaultAllocator" if owner.item_tag == .typealias_def => allocator = input.decl(j),
+                "AllocErr" if owner.item_tag == .enum_def => failure = input.decl(j),
+                _ => {},
+            }
+        }
+        return AllocationContract {
+            decider: policy?,
+            default_allocator: singleton(fc, input, allocator?)?,
+            allocation_error: fc.decls.signature(failure?)?,
+        }
+    }
+    null
+}

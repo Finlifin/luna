@@ -29,13 +29,23 @@ test specialized_flow_and_cleanup_retain_order {
     let ty = TypeRef.pure_core(fc.pool.try_bound(0u32, 0u32, 0u32).unwrap());
     let slot =
         b.push_local(LocalMeta { name: SymId.EMPTY, ty: ty, is_mutable: false, is_env_param: false, is_comptime: false, is_param: true }).unwrap();
+    let aggregate = fc.decls.add();
+    let dynamic = fc.decls.add();
+    let erased = fc.pool.alloc_term(RawTermTag.TRAIT_OBJECT_NULLARY, dynamic.raw_u32());
+    let members = [TermId.TY_U32, erased, erased];
+    std.panic.assert(fc.decls.set_fields(aggregate, members.as_slice()));
+    let holder = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, aggregate.raw_u32()));
+    let _ =
+        b
+            .push_local(LocalMeta { name: SymId.EMPTY, ty: holder, is_mutable: false, is_env_param: false, is_comptime: false, is_param: true })
+            .unwrap();
     let x = b.local_read(slot, .span = origin()).unwrap();
     let total = b.binary(RawOp.INT_ADD, x, x, ty, .span = origin()).unwrap();
     let body = b.finish(total).unwrap();
     var summary = certificate();
-    summary.cleanup_sites = ExtraSlice.new(0u32, 12u32).unwrap();
-    summary.flow_elisions = ExtraSlice.new(12u32, 1u32).unwrap();
-    let words = [1u32, 1u32, 0u32, 2u32, 3u32, u32.MAX, 1u32, 1u32, 0u32, 1u32, 0u32, u32.MAX, 2u32];
+    summary.cleanup_sites = ExtraSlice.new(0u32, 18u32).unwrap();
+    summary.flow_elisions = ExtraSlice.new(18u32, 1u32).unwrap();
+    let words = [1u32, 1u32, 1u32, 2u32, 3u32, u32.MAX, 1u32, 1u32, 1u32, 1u32, 0u32, u32.MAX, 1u32, 0u32, 0u32, 0u32, 0u32, u32.MAX, 2u32];
     let arguments = [TypeRef.pure_core(TermId.TY_U32)];
     let ir = lower_body(fc.ref, body.ref, summary.ref, words.as_slice(), logical(decl), physical(decl), arguments.as_slice()).unwrap();
     std.panic.assert_eq(ir.return_ty.term(), TermId.TY_U32);
@@ -403,4 +413,73 @@ test allocator_decision_uses_decl_and_singleton_identities {
             lower_body(fc.ref, body.ref, summary.ref, words, logical(owner), physical(owner), args, .runtime = default_env, .allocation = unrelated);
         std.panic.assert(blocked matches error IirVerifyErr.PendingComptimeType);
     }
+}
+
+use luna_fcu.{ImplEntry, ImplIndexBuilder}
+use luna_resolution.ImplOverlay;
+
+test instantiated_drop_uses_overlay_and_records_concrete_method {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let owner = fc.decls.add();
+    let nominal = fc.decls.add();
+    let iface = fc.decls.add();
+    let method = fc.decls.add();
+    let implementation = fc.decls.add();
+    let destructor = fc.decls.add();
+    let requirements = [method];
+    let methods = [destructor];
+    std.panic.assert(fc.decls.set_associated(iface, requirements.as_slice()));
+    std.panic.assert(fc.decls.set_associated(implementation, methods.as_slice()));
+    let binder = fc.pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let params = [binder];
+    let actual = [TermId.TY_U32];
+    let pattern = fc.pool.application(RawTermTag.NOMINAL, nominal, params.as_slice());
+    let subject = fc.pool.application(RawTermTag.NOMINAL, nominal, actual.as_slice());
+    std.panic.assert(fc.decls.set_fields(nominal, params.as_slice()));
+    var table = ImplIndexBuilder.new();
+    let entry = ImplEntry { impl_decl: implementation, trait_decl: iface, subject: pattern, phase: .runtime, params: 1u32 }
+    std.panic.assert(table.add_for(fc.pool.ref, entry));
+    fc.impl_index = table.freeze();
+    var overlay = ImplOverlay<>.new();
+    overlay.register(.resource(.drop), iface);
+    var b = BodyIrBuilder<>.new(owner);
+    let _ =
+        b
+            .push_local(
+                LocalMeta {
+                    name: SymId.EMPTY,
+                    ty: TypeRef.pure_core(binder),
+                    is_mutable: false,
+                    is_env_param: false,
+                    is_comptime: false,
+                    is_param: true,
+                },
+            )
+            .unwrap();
+    let root = b.push_expr(RawOp.UNIT, 0u64, TypeRef.pure_core(TermId.TY_UNIT), .span = origin());
+    let body = b.finish(root).unwrap();
+    var summary = certificate();
+    let words = [0u32, 0u32, 0u32, 0u32, 0u32, u32.MAX];
+    summary.cleanup_sites = ExtraSlice.new(0u32, 6u32).unwrap();
+    let args = [TypeRef.pure_core(subject)];
+    let ir =
+        lower_body(fc.ref, body.ref, summary.ref, words.as_slice(), logical(owner), physical(owner), args.as_slice(), .overlay = overlay.ref)
+            .unwrap();
+    std.panic.assert_eq(ir.instance_drops.len(), 1usize);
+    let extra = ir.instance_drops.get(0usize).unwrap();
+    std.panic.assert_eq(extra.method, destructor);
+    std.panic.assert_eq(extra.subject.core, subject);
+    std.panic.assert_eq(extra.type_args.len, 1u32);
+    std.panic.assert_eq(ir.drop_types.get(extra.type_args.start_usize()).unwrap().core, TermId.TY_U32);
+    let out = IirInstView<.unit = ir.ref> { id: ir.root.unwrap() }
+    let .cleanup_scope(scope) = out else {
+        std.panic.assert(false);
+        return;
+    }
+    let d = IirInstView<.unit = ir.ref> { id: ir.input(scope.drops, 0usize).unwrap() }
+    let .drop_call(info) = d else {
+        std.panic.assert(false);
+        return;
+    }
+    std.panic.assert_eq(info.witness, destructor);
 }

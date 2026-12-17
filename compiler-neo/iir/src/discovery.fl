@@ -106,6 +106,29 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
         out.push(next.physical);
     }
 
+    -- A generic drop obligation can select a method only once its
+    -- subject is concrete. These arguments are already instantiated.
+    pub fn discover_drops(*self, body: *BodyIr<>, unit: *unit.IirUnit<>) -> !MonoErr void
+    where
+        outcomes
+            modify(self, unit)
+                and read(body, .heap, .external)
+                and write(.heap, .external)
+                and kill(self.storage(), unit.callees.buffer(), .heap, .external)
+                and system(),
+    {
+        for i in 0usize..unit.instance_drops.len() {
+            let edge = unit.instance_drops.get(i).unwrap();
+            let guard = fc.decls.body(edge.method).ok_or(MonoErr.MissingBody)!;
+            let child = guard.view();
+            let args = unit.drop_types.as_slice();
+            let types = args.slice(edge.type_args.start_usize(), edge.type_args.end_usize()).ok_or(MonoErr.InvalidArgument)!;
+            let env = if child.env_params_slice().is_empty() { RuntimeEnvId.EMPTY } else { edge.subject.env }
+            let instance = self.enqueue(child, types, env, .caller = body)!;
+            unit.callees.push(instance.physical);
+        }
+    }
+
     pub fn discover(*self, parent: Instance, body: *BodyIr<>, cert: *Certificate) -> !MonoErr Vec<PhysicalCodegenKey>
     where
         outcomes

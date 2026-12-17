@@ -9,6 +9,7 @@ use luna_base.{DeclId, ExtraSlice, ItemRelSpan, ModuleId}
 use luna_body_ir.{BodyExprView, BodyIr, ExprId, LocalIdx, PatHotRow, RawOp, RuntimeEnvParam}
 use luna_fcu.{Fcu, FnVerificationSummary}
 use luna_pool.{EffectRowId, ErrorRowId, RawTermTag, RuntimeAtom, RuntimeEnvId, SemanticPool, TermId, TypeId, TypeRef}
+use luna_resolution.ImplOverlay;
 use luna_verify.{CleanupSite, cleanup_site}
 use pipeline.IirVerifyErr;
 use std.prelude.*;
@@ -51,6 +52,7 @@ struct Lower {
     runtime: RuntimeEnvId,
     carried: ?Slice<TermId>,
     allocation: ?AllocationContract,
+    overlay: ?*ImplOverlay<>,
     remap: Vec<RuntimeAtom>,
     flow: Slice<u32>,
     emitted: Vec<?IirInstId>,
@@ -60,6 +62,7 @@ struct Lower {
     captures: Vec<ExtraSlice>,
     depth: usize = 0usize,
 
+    impl use @lower_drop.drops;
     impl use @lower_types.types;
     impl use @lower_rows.rows;
     impl use @lower_pack.packing;
@@ -242,12 +245,13 @@ pub fn lower_body(
     .runtime: RuntimeEnvId = RuntimeEnvId.EMPTY,
     .carried: ?Slice<TermId> = null,
     .allocation: ?AllocationContract = null,
+    .overlay: ?*ImplOverlay<> = null,
 ) -> !IirVerifyErr IirUnit<>
 where
     outcomes
         modify(fc)
             and kill(fc.pool.bindings_view(), .heap, .external)
-            and read(body, summary, words, type_args, carried, .heap, .external)
+            and read(body, summary, words, type_args, carried, overlay, .heap, .external)
             and write(.heap, .external)
             and system(),
 {
@@ -256,7 +260,7 @@ where
     let root = body.root.*.ok_or(IirVerifyErr.InvalidControlTarget)!;
     let ty = TypeId.from_term(fc.pool, TermId.TY_UNIT).unwrap();
     var ir = IirUnit<>.new(key, physical, ty);
-    ir.root = materialize(ir.ref, fc, body, summary, words, type_args, runtime, carried, allocation, root)!;
+    ir.root = materialize(ir.ref, fc, body, summary, words, type_args, runtime, carried, allocation, overlay, root)!;
     verify_iir_unit(ir.ref, fc.pool)!;
     ir.refresh_hash(fc.pool);
     ir
@@ -272,6 +276,7 @@ fn materialize(
     runtime: RuntimeEnvId,
     carried: ?Slice<TermId>,
     allocation: ?AllocationContract,
+    overlay: ?*ImplOverlay<>,
     root: ExprId,
 ) -> !IirVerifyErr IirInstId {
     var ctx = Lower {
@@ -283,6 +288,7 @@ fn materialize(
         runtime: runtime,
         carried: carried,
         allocation: allocation,
+        overlay: overlay,
         remap: Vec<RuntimeAtom>.new(),
         emitted: Vec<?IirInstId>.new(),
         flow: summary.*.words(words, 4usize).ok_or(IirVerifyErr.InvalidControlTarget)!,

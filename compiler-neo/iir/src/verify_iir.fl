@@ -146,6 +146,16 @@ pub fn verify_iir_unit(
         }
         return error IirVerifyErr.DanglingRuntimeEnv while not valid;
     }
+    for i in 0usize..unit.instance_drops.len() {
+        let task = unit.instance_drops.get(i).unwrap();
+        types.check(task.subject)!;
+        return error IirVerifyErr.UnresolvedMetaOrEvidence while task.type_args.end_usize() > unit.drop_types.len();
+        for j in task.type_args.start_usize()..task.type_args.end_usize() {
+            let arg = unit.drop_types.get(j).unwrap();
+            types.environment(arg.env)!;
+            types.term(arg, 0usize, 0u32)!;
+        }
+    }
     for i in 0usize..unit.c_barriers.len() {
         let call = unit.c_barriers.get(i).unwrap();
         return error IirVerifyErr.InvalidControlTarget while unit.op_of(call) != RawIirOp.CALL_DIRECT;

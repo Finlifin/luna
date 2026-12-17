@@ -38,17 +38,20 @@ fn compile(
     fuel: u64,
     entry: str,
     discard: bool,
+    bindings: ?*codegen.Bindings,
 ) -> !DriverErr ?DeclId {
     let scope = resolve_inputs(project, sources, fc.strings, diags)!;
     let files = lower_inputs(project, scope.ref, sources, fc.strings, diags)!;
     var attrs_root: ?ModuleId = null;
     var builtin_root: ?ModuleId = null;
+    var standard: ?luna_base.PackageId = null;
     for i in 0usize..project.sysroot_count.* {
         let pkg = project.packages[i];
         let name = fc.strings.get(pkg.name.*).unwrap_or("");
         name match {
             "builtin" => builtin_root = scope.tree.package_root(pkg.pkg.*),
             "attrs" => attrs_root = scope.tree.package_root(pkg.pkg.*),
+            "std" => standard = pkg.pkg.*,
             _ => {},
         }
     }
@@ -90,6 +93,14 @@ fn compile(
         inputs[i].module_name.* = paths.get(files[i].module.*.index());
     }
     analyze(fc, inputs.as_slice(), jobs, fuel, discard)!;
+    if bindings is output? do {
+        if not inputs.is_empty() {
+            output.world.* = luna_elab.protocol_overlay<fc>(inputs.get(0usize).unwrap());
+        }
+        if standard is pkg? do {
+            output.allocation.* = allocation.bound_policy(fc, pkg, inputs.as_slice());
+        }
+    }
     selected
 }
 
@@ -106,6 +117,7 @@ fn process(cmd: DriverCommand, req: SemanticRequest, opts: SessionOptions) -> !D
     }
     var code = 0i32;
     let entry: str = if req.expression.is_empty() { req.entry } else { project.eval_name.as_str() }
+    var bindings = codegen.Bindings {}
     let selected = compile(
         fc.ref,
         project.ref,
@@ -115,6 +127,7 @@ fn process(cmd: DriverCommand, req: SemanticRequest, opts: SessionOptions) -> !D
         req.fuel,
         entry,
         cmd == .check_cmd or cmd == .inspect_cmd(.verify_insp),
+        if cmd == .dump_cmd(.iir) { bindings.ref } else { null },
     )! {
         .CompilationFailed => {
             code = 1i32;
@@ -124,7 +137,7 @@ fn process(cmd: DriverCommand, req: SemanticRequest, opts: SessionOptions) -> !D
     }
     var payload = String<>.new();
     if code == 0i32 and cmd == .dump_cmd(.iir) and (entry.is_empty() or selected.is_some()) {
-        payload = codegen.render<fc.ref>(project.primary, selected, opts)! {
+        payload = codegen.render<fc.ref>(project.primary, selected, opts, bindings.ref)! {
             .CompilationFailed => {
                 code = 1i32;
                 String<>.new()
