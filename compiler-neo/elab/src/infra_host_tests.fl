@@ -1,0 +1,61 @@
+use expr_tests.frontend;
+use freeze.{elaborate_and_publish_body, elaborate_fn_body}
+use infra_eval.{elaborate_const_val, eval_frozen}
+use infra_tests.register;
+use ingest.ingest_file;
+use input.UnitInput;
+use luna_base.{DeclId, TargetSpec, emit_diag}
+use luna_comptime.{ComptimeMemo, VmBudget}
+use luna_fcu.{Fcu, PerThread}
+use luna_pool.{RawTermTag, TermId}
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+test host_uses_published_bytecode_and_infers_constant_types {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let hir = frontend("pub pure comptime fn twice(x: u32) -> u32 { x + x } pub const answer = twice(21u32);", fc.ref.strings);
+    let input = UnitInput.new(hir.ref, ingest_file(fc.ref, hir.ref)).unwrap();
+    var pt = PerThread<fc.ref>.new(0u8);
+    register(input, pt.ref);
+    let id = input.decl(0usize).unwrap();
+    let done = elaborate_and_publish_body(pt.ref, input, id)# {
+        emit_diag(_) => std.panic.panic("unexpected function diagnostic"),
+    }
+    done.unwrap();
+    let k = input.decl(1usize).unwrap();
+    let term = elaborate_const_val(pt.ref, input, k)# {
+        emit_diag(_) => std.panic.panic("unexpected constant diagnostic"),
+    }
+    std.panic.assert_eq(fc.ref.decls.signature(k), TermId.TY_U32);
+    std.panic.assert_eq(fc.ref.pool.data_of(term.unwrap()), 42u32);
+}
+
+test host_memo_is_pure_and_checks_budget {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let hir = frontend("pub pure comptime fn twice(x: u32) -> u32 { x + x }", fc.ref.strings);
+    let input = UnitInput.new(hir.ref, ingest_file(fc.ref, hir.ref)).unwrap();
+    var pt = PerThread<fc.ref>.new(0u8);
+    register(input, pt.ref);
+    let id = input.decl(0usize).unwrap();
+    let checked = elaborate_fn_body(pt.ref, input, id)# {
+        emit_diag(_) => std.panic.panic("unexpected diagnostic"),
+    }
+    let body = checked.unwrap();
+    let args = [fc.ref.pool.alloc_term(RawTermTag.VAL_INT, 6u32)];
+    var memo = ComptimeMemo.new();
+    var cap = VmBudget.default_budget();
+    let term = eval_frozen(pt.ref, body.ref, args.as_slice(), cap.ref, .memo = memo.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected eval diagnostic"),
+    }
+    std.panic.assert_eq(fc.ref.pool.data_of(term.unwrap()), 12u32);
+    std.panic.assert_eq(memo.len(), 1usize);
+    cap.max_steps = 0u64;
+    var code = 0u16;
+    let exhausted = eval_frozen(pt.ref, body.ref, args.as_slice(), cap.ref, .memo = memo.ref)# {
+        emit_diag(d) => {
+            code = d.code.number;
+        },
+    }
+    std.panic.assert(exhausted matches error ElabErr.ComptimeFailed);
+    std.panic.assert_eq(code, 5223u16);
+}

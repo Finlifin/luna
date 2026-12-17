@@ -1,0 +1,97 @@
+{-
+    Separate host operations from diagnostic forwarding. VM effects
+    are fully handled before touching the caller's diagnostic channel.
+-}
+use freeze.{Audit, Frozen}
+use host.{Event, failure, initial_span, run}
+use input.UnitInput;
+use luna_base.{CompilerDiag, DeclId, DiagCode, DiagSpan, ItemRelSpan, emit_diag}
+use luna_body_ir.BodyIr;
+use luna_comptime.{ComptimeErr, ComptimeMemo, VmBudget}
+use luna_fcu.{Fcu, PerThread, SynthDeclKey}
+use luna_pool.TermId;
+use std.collections.HashSet;
+use std.prelude.*;
+use unit_elab.{ElabErr, UnitElab}
+
+fn send(events: *Vec<Event>, span: DiagSpan, outcome: !ComptimeErr TermId) -> #emit_diag !ElabErr TermId where quote fc: *Fcu {
+    var failed_diag = false;
+    for i in 0usize..events.len() {
+        let row = events.get(i).unwrap();
+        let message = fc.strings.get(row.msg).unwrap_or("comptime diagnostic");
+        let pos = if row.span == ItemRelSpan.SYNTHETIC {
+            span
+        } else {
+            DiagSpan.new(span.file, span.start.saturating_add(row.span.rel_start), row.span.rel_len, .expansion = row.span.expansion_id())
+        }
+        if row.warn {
+            emit_diag(CompilerDiag<>.new(DiagCode.new(5221u16), .warning, pos, message))#;
+        } else {
+            failed_diag = true;
+            emit_diag(CompilerDiag<>.new(DiagCode.new(5222u16), .error_sev, pos, message))#;
+        }
+    }
+    return error ElabErr.ComptimeFailed while failed_diag;
+    let value = outcome! {
+        e => {
+            emit_diag(CompilerDiag<>.new(DiagCode.new(5223u16), .error_sev, span, failure(e)))#;
+            return error ElabErr.ComptimeFailed;
+        },
+    }
+    var audit = Audit { fc: fc, scope: 0usize, seen: HashSet<TermId>.new() }
+    audit.term(value, 0u32)!;
+    value
+}
+
+fn publish(fc: *Fcu<>, unit: *UnitElab<>, keys: *Vec<SynthDeclKey>) -> !ElabErr void {
+    for i in 0usize..unit.staged.len() {
+        keys.push(unit.staged.get(i).unwrap());
+    }
+    return error ElabErr.FreezeFailed while not keys.is_empty() and not fc.decls.publish_synth(keys.as_slice());
+}
+
+pub fn eval_frozen(
+    pt: *PerThread<fc>,
+    body: *BodyIr<>,
+    args: Slice<TermId>,
+    budget: *VmBudget,
+    .memo: ?*ComptimeMemo = null,
+) -> #emit_diag !ElabErr TermId
+where
+    quote fc: *Fcu,
+    outcomes
+        modify(pt, body, budget.max_steps, fc, memo'cell)
+            and read(budget, args, .heap, .external)
+            and write(.heap, .external)
+            and kill(pt.scratch(), memo'cell, .heap, .external)
+            and system(),
+{
+    var unit = UnitElab<>.new(body.owner.*);
+    let span = initial_span(fc, body.owner.*);
+    var events = Vec<Event>.new();
+    let outcome = run<fc, pt, unit.ref, body, budget>(args, memo, events.ref);
+    let result = send<fc>(events.ref, span, outcome)#!;
+    var keys = Vec<SynthDeclKey>.new();
+    publish(fc, unit.ref, keys.ref)!;
+    result
+}
+
+pub fn elaborate_const_val(pt: *PerThread<fc>, input: UnitInput, decl: DeclId, .fuel: u64 = 10000000u64) -> #emit_diag !ElabErr TermId
+where
+    quote fc: *Fcu,
+    outcomes modify(pt, fc, input'cell) and read(.heap, .external) and write(.heap, .external) and kill(pt.scratch(), .heap, .external) and system(),
+{
+    let owner? = input.owner(decl) else { return error ElabErr.InvalidDeclaration; }
+    return error ElabErr.InvalidDeclaration while not (owner.item_tag matches .const_def or .static_def);
+    let Frozen { body, keys } = freeze.elaborate(pt, input, decl)#!;
+    let args = Vec<TermId>.new();
+    var budget = VmBudget.default_budget();
+    budget.max_steps = fuel;
+    var unit = UnitElab<>.new(decl);
+    ingest.register_protocols<fc>(input, unit.ref);
+    var events = Vec<Event>.new();
+    let outcome = run<fc, pt, unit.ref, body.ref, budget.ref>(args.as_slice(), null, events.ref);
+    let result = send<fc>(events.ref, input.span(owner.node), outcome)#!;
+    publish(fc, unit.ref, keys.ref)!;
+    result
+}

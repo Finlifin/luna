@@ -1,0 +1,210 @@
+{-
+    Each VM invocation borrows its enclosing inference region. Bridge
+    observations via the active worker. Neither the FCU read guard nor
+    any synthesized identity may survive an unsuccessful evaluation.
+-}
+use luna_base.{DeclId, DiagCode, DiagSpan, ItemRelSpan, SymId}
+use luna_body_ir.BodyIr;
+use luna_comptime.{
+    ComptimeErr,
+    ComptimeMemo,
+    ComptimeSideEffect,
+    ComptimeVal,
+    HostObserveReply,
+    HostObserveReq,
+    VmBudget,
+    compile_body_to_bc,
+    comptime_host_observe,
+    comptime_side_effect,
+    eval_body_comptime,
+    eval_memoized,
+}
+use luna_fcu.{Fcu, Observation, PerThread}
+use luna_pool.{PoolLayoutWorld, RawTermTag, TermId, TypeRef}
+use luna_resolution.select_trait_impl;
+use source_map.FileId;
+use std.prelude.*;
+use unit_elab.UnitElab;
+
+fn failed() -> HostObserveReply = .failed(DiagCode.new(5220u16));
+
+fn load_body(fc: *Fcu<>, id: DeclId) -> HostObserveReply {
+    let read? = fc.decls.body(id) else { return failed(); }
+    let bc = compile_body_to_bc(read.view())! {
+        _ => return failed(),
+    }
+    return HostObserveReply.bytecode(bc);
+}
+
+fn layout(fc: *Fcu<>, id: TermId) -> ?u64 {
+    return null while not fc.pool.contains(id);
+    let tag = fc.pool.tag_of(id);
+    if tag == RawTermTag.NOMINAL_NULLARY {
+        let head = DeclId.new(fc.pool.data_of(id))?;
+        let cached = fc.layout(head)! {
+            _ => return null,
+        }
+        if cached is value? do {
+            return value.size;
+        }
+    }
+    let target = fc.target.*;
+    var world = PoolLayoutWorld<>.new(fc.pool, .pointer_bytes = target.pointer_bytes().as(u32));
+    for i in 0usize..fc.decls.first_local().as(usize) + fc.decls.len() {
+        let decl = DeclId.new(i.as(u32))?;
+        let md = fc.metadata(decl)! {
+            _ => return null,
+        }
+        var fields = Vec<TermId>.new();
+        for j in 0usize..md.fields.len_usize() {
+            fields.push(fc.field_type(decl, j)?);
+        }
+        world.register(decl, md.kind, fields.as_slice());
+    }
+    let answer = world.try_layout_of(id)! {
+        _ => return null,
+    }
+    answer.size
+}
+
+fn observe(req: HostObserveReq) -> HostObserveReply where quote fc: *Fcu, quote pt: *PerThread<fc>, quote unit: *UnitElab<>, quote body: *BodyIr<> {
+    req match {
+        .ensure_body(id) => {
+            let src? = fc.decls.source(id) else { return failed(); }
+            return failed() while not src.owner.modifiers.is_comptime;
+            pt.observe(Observation.new(.src_body_hash, id.raw_u32().as(u64), src.owner.body_hash));
+            load_body(fc, id)
+        },
+        .decl_sig(id) => {
+            let t? = pt.ensure_decl_sig(id) else { return failed(); }
+            .ready(ComptimeVal.from_term_id(t))
+        },
+        .reflect_type(t) => {
+            return failed() while not fc.pool.contains(t);
+            .ready(ComptimeVal.from_term_id(t))
+        },
+        .type_layout(t) => {
+            let size? = layout(fc, t) else { return failed(); }
+            let n? = ComptimeVal.from_u64(size, .size = true) else { return failed(); }
+            .ready(n)
+        },
+        .trait_check { subject, trait_decl, args } => {
+            let cold = body.extra_slice();
+            return failed() while args.end_usize() > cold.len();
+            var types = Vec<TypeRef>.new();
+            for j in args.start.as(usize)..args.end_usize() {
+                let t? = TermId.from_raw(cold[j].*) else { return failed(); }
+                return failed() while not fc.pool.contains(t);
+                types.push(TypeRef.pure_core(t));
+            }
+            let sel = select_trait_impl(pt, subject, trait_decl, types.as_slice(), .comptime_phase, unit.overlay, unit.inf, unit.ptc);
+            sel match {
+                .selected(_) => .ready(ComptimeVal.TRUE),
+                .no_matching_impl => .ready(ComptimeVal.FALSE),
+                _ => failed(),
+            }
+        },
+    }
+}
+
+struct Event {
+    msg: SymId,
+    span: ItemRelSpan,
+    warn: bool,
+}
+
+derive Clone, Copy for Event;
+
+fn side_effect(unit: *UnitElab<>, events: *Vec<Event>, limit: u32, op: ComptimeSideEffect) -> !ComptimeErr ComptimeVal
+where
+    outcomes modify(unit, events) and read(.heap) and write(.heap) and kill(unit.staged.state_view(), events.buffer(), .heap) and system(),
+{
+    op match {
+        .emit_compile_err { span, msg } => events.push(Event { span: span, msg: msg, warn: false }),
+        .emit_compile_warn { span, msg } => events.push(Event { span: span, msg: msg, warn: true }),
+        .stage_synth_struct { owner_unit_id, site_seq: _, canonical_hash: _ } => {
+            return error ComptimeErr.InvalidValue while owner_unit_id != unit.owner.*.raw_u32();
+            return ComptimeVal.from_abstract_param(unit.staged.stage(op, limit)!);
+        },
+        .stage_synth_def(k) => {
+            return error ComptimeErr.InvalidValue while k.owner_unit_id != unit.owner.*.raw_u32();
+            return ComptimeVal.from_abstract_param(unit.staged.stage(op, limit)!);
+        },
+        -- Build inputs require a tracked provider. No ambient file reads.
+        .read_build_input(_) => return error ComptimeErr.HostFailed,
+    }
+    ComptimeVal.UNIT
+}
+
+fn execute(
+    pt: *PerThread<fc>,
+    body: *BodyIr<>,
+    args: Slice<TermId>,
+    cap: *VmBudget,
+    memo: ?*ComptimeMemo,
+) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr TermId where quote fc: *Fcu {
+    let id = body.owner.*;
+    if fc.decls.source(id) is src? do {
+        let flags = src.owner.modifiers;
+        return error ComptimeErr.PhaseMismatch while src.owner.item_tag == .fn_def and not flags.is_comptime;
+        let deps = [Observation.new(.src_body_hash, id.raw_u32().as(u64), src.owner.body_hash)];
+        if flags.is_pure and flags.is_comptime {
+            if memo is cache? do {
+                return eval_memoized(cache, pt, body, args, cap, src.owner.body_hash, deps.as_slice())#;
+            }
+        }
+        pt.observe(deps[0usize].*);
+    }
+    eval_body_comptime(fc.pool, body, args, cap)#
+}
+
+fn failure(err: ComptimeErr) -> str {
+    err match {
+        .StepBudgetExhausted => "comptime step budget exhausted",
+        .ArenaBudgetExhausted => "comptime arena budget exhausted",
+        .CallDepthExceeded => "comptime call depth exceeded",
+        .SynthDefLimitExceeded => "too many synthesized declarations",
+        .RefPathDepthExceeded => "comptime reference path depth exceeded",
+        .PhaseMismatch => "runtime operation in a comptime expression",
+        .DivideByZero => "division by zero in a comptime expression",
+        .IntegerOverflow => "integer overflow in a comptime expression",
+        .IndexOutOfBounds => "comptime index out of bounds",
+        .CompileErrorEmitted => "explicit compile error",
+        .UnsupportedOp => "unsupported comptime operation",
+        .InvalidBody => "invalid comptime function body",
+        .InvalidValue => "invalid comptime operand",
+        .EscapingReference => "comptime reference escapes its arena",
+        .BorrowConflict => "conflicting comptime borrows",
+        .UninitializedLocal => "read of an uninitialized comptime local",
+        .AllocationFailed => "allocation failed during comptime evaluation",
+        .ContractViolation => "comptime contract violation",
+        .NonExhaustiveMatch => "non-exhaustive comptime match",
+        .HostFailed => "comptime dependency is unavailable",
+        .InvalidQuote => "invalid contextual code at comptime",
+    }
+}
+
+fn initial_span(fc: *Fcu<>, id: DeclId) -> DiagSpan {
+    if fc.decls.source(id) is src? do {
+        return DiagSpan.new(src.file, 0u32, 0u32);
+    }
+    DiagSpan.new(FileId.from_raw(0u32).unwrap(), 0u32, 0u32)
+}
+
+fn run(
+    args: Slice<TermId>,
+    memo: ?*ComptimeMemo,
+    events: *Vec<Event>,
+) -> !ComptimeErr TermId where quote fc: *Fcu, quote pt: *PerThread<fc>, quote unit: *UnitElab<>, quote body: *BodyIr<>, quote budget: *VmBudget {
+    var cap = budget.*;
+    let limit = cap.max_synth_defs;
+    let outcome = execute(pt, body, args, cap.ref, memo)# {
+        comptime_host_observe(req, k) => {
+            let response = observe<fc, pt, unit, body>(req);
+            resume response;
+        },
+        comptime_side_effect(op) => side_effect(unit, events, limit, op),
+    }
+    budget.max_steps.* = cap.max_steps;
+    outcome
+}
