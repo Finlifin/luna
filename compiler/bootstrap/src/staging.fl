@@ -237,6 +237,16 @@ fn path(s: Input, p: *usize) -> String {
 }
 
 pub fn scan(s: Input, p: *usize, .depth: usize = 0usize, .guard: bool = false) {
+    scan_operand(s, p, depth, guard);
+    while true {
+        var look = p.*;
+        break while not (take(s, look.ref, "*") or take(s, look.ref, "==") or take(s, look.ref, "!="));
+        p.* = look;
+        scan_operand(s, p, depth, guard);
+    }
+}
+
+fn scan_operand(s: Input, p: *usize, depth: usize, guard: bool) {
     if depth > 128usize {
         s.reject(p.*, "expression nesting limit");
     }
@@ -487,7 +497,11 @@ pub fn test_predicate(scope: *Namespace, files: Slice<Source>, header: usize, st
     let eval = Eval { files: files, scope: scope, definitions: scope.staged.as_slice(), active: scope.evaluating.as_slice() }
     let store = Store { objects: Vec<Vec<Property>>.new(), initializers: Vec<Vec<u64>>.new() }
     let (value, after) = eval.expression(store.ref, owner, start, locals.as_slice(), open, 0usize);
-    if value.kind != Kind.boolean or value.optional or after != end {
+    var actual = after;
+    var limit = end;
+    skip(s, actual.ref);
+    skip(s, limit.ref);
+    if value.kind != Kind.boolean or value.optional or actual != limit {
         s.reject(start, "expected boolean comptime requirement");
     }
     open or value.bits != 0u64
@@ -889,6 +903,51 @@ impl Eval {
         (Value.new(.record(id), owner, offset, .bits = key.as(u64)), p)
     }
 
+    fn product(
+        self,
+        records: *Store,
+        owner: usize,
+        offset: usize,
+        locals: Slice<Local>,
+        open: bool,
+        depth: usize,
+        hint: ?IntegerKind,
+    ) -> Tuple<Value, usize> {
+        let (first, end) = self.primary(records, owner, offset, locals, open, depth, .hint = hint);
+        let s = self.files[owner].input();
+        var left = first;
+        var p = end;
+        while true {
+            var look = p;
+            break while not take(s, look.ref, "*");
+            p = look;
+            let (right, after) = self.primary(records, owner, p, locals, open, depth + 1usize, .hint = hint);
+            let kind = left.kind match {
+                .integer(k) => k,
+                _ =>
+                    right.kind match {
+                        .integer(k) => k,
+                        _ => s.reject(p, "expected a fixed integer domain"),
+                    },
+            }
+            let a = left.coerce(s, p, .integer(kind), false);
+            let b = right.coerce(s, p, .integer(kind), false);
+            left = Value.new(.integer(kind), owner, offset);
+            if not open {
+                let x = kind.signed() and a.bits.wrapping_shr(63u32) != 0u64;
+                let y = kind.signed() and b.bits.wrapping_shr(63u32) != 0u64;
+                let m = if x { 0u64.wrapping_sub(a.bits) } else { a.bits }
+                let n = if y { 0u64.wrapping_sub(b.bits) } else { b.bits }
+                if m != 0u64 and n > 18446744073709551615u64 / m {
+                    s.reject(p, "comptime multiplication overflow");
+                }
+                left = Value.new(.literal(x != y), owner, offset, .bits = m * n).coerce(s, p, .integer(kind), false);
+            }
+            p = after;
+        }
+        (left, p)
+    }
+
     fn expression(
         self,
         records: *Store,
@@ -899,14 +958,28 @@ impl Eval {
         depth: usize,
         .hint: ?IntegerKind = null,
     ) -> Tuple<Value, usize> {
-        let (left, end) = self.primary(records, owner, offset, locals, open, depth, .hint = hint);
+        let (left, end) = self.product(records, owner, offset, locals, open, depth, hint);
         let s = self.files[owner].input();
         var p = end;
         let equal = take(s, p.ref, "==");
         if not equal and not take(s, p.ref, "!=") {
             return (left, end);
         }
-        let (right, after) = self.primary(records, owner, p, locals, open, depth + 1usize);
+        let (right, after) = self.product(records, owner, p, locals, open, depth + 1usize, null);
+        if left.kind != Kind.type_value {
+            let kind = left.kind match {
+                .literal(_) => right.kind,
+                _ => left.kind,
+            }
+            kind match {
+                .integer(_) => {},
+                .boolean => {},
+                _ => s.reject(end, "unsupported equality domain"),
+            }
+            let a = left.coerce(s, end, kind, false);
+            let b = right.coerce(s, end, kind, false);
+            return (Value.new(.boolean, owner, offset, .bits = (a.bits == b.bits == equal).as(u64)), after);
+        }
         let a? = left.represented else { s.reject(end, "expected type equality operands"); }
         let b? = right.represented else { s.reject(end, "expected type equality operands"); }
         if left.optional or right.optional or (not open and (self.scope.open_type(a) or self.scope.open_type(b))) {

@@ -366,6 +366,11 @@ fn relay(f: fn(i32) -> #ask i32) -> #ask i32 { f(21)# }
 fn main() -> i32 { relay(produce)# { ask(x) => x + x, } }
 """
 
+PRODUCT_BOUND = """pure comptime fn size(n: usize) -> usize { n * 2usize }
+fn pick() -> i32 where n: usize, requires size(n) * n == 8usize { 42 }
+fn main() -> i32 { pick<2>() }
+"""
+
 GUARDED = """pure comptime fn allowed(T: Type) -> bool { T == i32 }
 fn pick(x: T) -> T where T, requires allowed(T) { x }
 fn main() -> i32 { pick(42) }
@@ -1669,6 +1674,11 @@ fn pick(x: T) -> T where T, requires allowed(T) { x }
 fn relay(x: U) -> U where U { pick(x) } fn main() -> i32 { relay(42) }
 """, None),
     "predicate_guard_domain": (GUARDED.replace("-> bool { T == i32 }", "-> i32 { 42 }").replace("pick(42)", "42"), None),
+    "predicate_product_overflow": ("pure comptime fn scale(x: u8) -> u8 { x * 2u8 } const A: u8 = scale(128u8); fn main() -> i32 { A.as(i32) }", None),
+    "predicate_product_true": (PRODUCT_BOUND, 42),
+    "predicate_product_false": (PRODUCT_BOUND.replace("pick<2>", "pick<3>"), None),
+    "predicate_product_signed": ("pure comptime fn scale(x: i32) -> i32 { x * -2i32 } const A: i32 = scale(-21); fn main() -> i32 { A }", 42),
+    "predicate_product_unequal": (PRODUCT_BOUND.replace("== 8usize", "!= 6usize"), 42),
     "predicate_guard_accept": (GUARDED, 42),
     "predicate_guard_reject": (GUARDED.replace("pick(42)", "if pick(true) { 42 } else { 1 }"), None),
     "predicate_guard_scalar": ("pure comptime fn enabled(flag: bool) -> bool { flag } fn pick() -> i32 where flag: bool, requires enabled(flag) { 42 } fn main() -> i32 { pick<true>() }", 42),

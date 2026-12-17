@@ -1240,6 +1240,7 @@ struct Method {
 }
 
 struct PredicateBound {
+    compound: bool,
     call: TypeUse,
     header: usize,
     start: usize,
@@ -1403,10 +1404,13 @@ impl Namespace {
                 let start = p.*;
                 var look = start;
                 let _ = staging.path(s, look.ref);
-                if take(s, look.ref, "(") {
+                if not take(s, look.ref, ":") {
                     let id? = header else { s.reject(start, "missing predicate binder"); }
                     let call = TypeUse.parse(s, p);
-                    self.predicates.push(PredicateBound { call: call, header: id, start: start, end: p.* });
+                    let first = p.*;
+                    p.* = start;
+                    staging.scan(s, p, .guard = true);
+                    self.predicates.push(PredicateBound { compound: first != p.*, call: call, header: id, start: start, end: p.* });
                     break while not take(s, p, ",");
                     continue;
                 }
@@ -1634,6 +1638,7 @@ impl Namespace {
             let name = root.path.as_str();
             let target = self.find(files, owner, name, bound.start.*);
             let other = self.predicates[j];
+            continue while other.compound.*;
             let id = other.header.*;
             continue while id != caller and self.headers[caller].parent.* != id;
             let head = other.call.nodes[other.call.nodes.len() - 1usize];
@@ -1677,6 +1682,19 @@ impl Namespace {
             continue while id != header and self.headers[header].parent.* != id;
             let start = bound.start.*;
             let end = bound.end.*;
+            if bound.compound.* {
+                for j in 0usize..self.generic_count(id) {
+                    types[j].* match {
+                        .variable(_, _, _) => return false,
+                        .type_value(t) => {
+                            return false while self.open_type(t);
+                        },
+                        _ => {},
+                    }
+                }
+                return false while not staging.test_predicate(self, files, id, start, end, types, false);
+                continue;
+            }
             let inputs = self.predicate_inputs(files, i, types);
             var caller: ?usize = null;
             for j in 0usize..inputs.len() {
