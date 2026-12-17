@@ -23,7 +23,7 @@ use std.prelude.*;
 
 pub fn compiler_abi_hash(target: TargetSpec) -> Digest128 {
     var h = Blake3Hasher.new();
-    h.write_str("luna.flimg.v4/8-24/1-31/term72-int2/decl80-const1-attrs3-contract2/summary96-verified1/bir6/impl20/dual-csr1/synth1");
+    h.write_str("luna.flimg.v4/8-24/1-31/term72-int2/decl80-const1-attrs3-contract2-owner1/summary96-verified1/bir6/impl20/dual-csr1/synth1");
     h
         .write_u32(
             target.arch match {
@@ -155,7 +155,7 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
         let table = snapshot.as_ptr();
         let start = TermPlan.make(self.pool, table.first_local())!;
         let (p1, terms) = start.encode(self.pool)!;
-        let (p2, decls) = declarations(table, p1)!;
+        let (p2, decls) = declarations(table, p1, pkg)!;
         let (p3, impls) = encode_impls(self.impl_index, p2)!;
         let (p4, summaries) = self.summaries(table, p3)!;
         let (plan, bodies) = self.bodies(table, p4)!;

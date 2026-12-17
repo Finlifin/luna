@@ -255,7 +255,7 @@ fn package_fixture() -> !std.io.IoErr String<> {
             "pub const PACKAGE = { name: \"numbers\", version: \"1.0.0\", entry: \"src/lib.fl\" }",
         )!;
     std.fs.write_str(std.fmt.format("{}/dep/src/lib.fl", root.as_str()).as_str(), "pub mod nested;")!;
-    std.fs.write_str(std.fmt.format("{}/dep/src/nested.fl", root.as_str()).as_str(), "pub const size = 31u32;")!;
+    std.fs.write_str(std.fmt.format("{}/dep/src/nested.fl", root.as_str()).as_str(), "pub const size = 31u32; pub fn count() -> u32 { size }")!;
     std
         .fs
         .write_str(
@@ -308,8 +308,28 @@ test project_walks_source_directories_and_links_packages_before_lowering {
     std.panic.assert(diags.is_empty());
     var config = SessionOptions.default_options();
     config.jobs = 4u16;
-    let checked = semantic.process(.check_cmd, request, config).unwrap();
+    let cache = join_paths(root.as_str(), "cache");
+    let cached_request = SemanticRequest { path: app.as_str(), cache_dir: cache.as_str() }
+    let checked = semantic.process(.check_cmd, cached_request, config).unwrap();
     std.panic.assert_eq(checked.exit_code, 0i32);
+    let selected =
+        semantic
+            .cached(config, SemanticRequest { path: app.as_str(), cache_dir: cache.as_str(), entry: "get" }, input.key, .inspect_cmd(.verify_insp))
+            .unwrap()
+            .unwrap();
+    std.panic.assert(selected.as_str().contains("(bytes 96)"));
+    let missing =
+        semantic
+            .process(.inspect_cmd(.verify_insp), SemanticRequest { path: app.as_str(), cache_dir: cache.as_str(), entry: "count" }, config)
+            .unwrap();
+    std.panic.assert_eq(missing.exit_code, 1i32);
+    std.panic.assert_eq(missing.diagnostics[0usize].code.*.number, 5231u16);
+    let entries = std.fs.read_dir(cache.as_str()).unwrap();
+    for i in 0usize..entries.len() {
+        let path = join_paths(cache.as_str(), entries.get_ref(i).unwrap().file_name());
+        std.fs.remove_file(path.as_str()).unwrap();
+    }
+    std.fs.remove_dir(cache.as_str()).unwrap();
     let paths = ["dep/package.fl", "dep/src/lib.fl", "dep/src/nested.fl", "app/package.fl", "app/src/lib.fl"];
     for i in 0usize..paths.as_slice().len() {
         std.fs.remove_file(std.fmt.format("{}/{}", root.as_str(), paths[i].*).as_str()).unwrap();

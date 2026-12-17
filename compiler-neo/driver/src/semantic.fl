@@ -198,8 +198,8 @@ fn cached(opts: SessionOptions, req: SemanticRequest, key: luna_base.Digest256, 
     return null while hit.is_none();
     return String<>.new() while cmd == .check_cmd;
 
-    -- A unique match can be read from the mapped declaration and summary
-    -- sections alone. Let source selection handle ambiguous package names.
+    -- Mirror compile's source selection even when the image contains
+    -- dependency declarations or compiler-generated owners.
     var found: ?DeclId = null;
     for i in 0usize..image.ref.decls.first_local().as(usize) {
         let id = DeclId.new(i.as(u32)).unwrap();
@@ -207,6 +207,11 @@ fn cached(opts: SessionOptions, req: SemanticRequest, key: luna_base.Digest256, 
             _ => return error DriverErr.CacheCorrupted,
         }
         continue while image.ref.strings.get(meta.name).unwrap_or("") != req.entry;
+        let mapped = image.upstream(id).ok_or(DriverErr.CacheCorrupted)!;
+        let owned = mapped.owns_source(id)! {
+            _ => return error DriverErr.CacheCorrupted,
+        }
+        continue while not owned;
         return null while found.is_some();
         found = id;
     }

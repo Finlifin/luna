@@ -18,6 +18,7 @@ use std.mem.Allocator;
 use std.prelude.*;
 
 const STRIDE: usize = 80usize;
+const PACKAGE_SOURCE: u32 = 256u32;
 
 fn role(kind: NominalKind) -> u32 {
     kind match {
@@ -73,7 +74,7 @@ fn exports(table: *DeclColumns, strings: *StringPool<>, plan: *TermPlan) -> !Fli
     swiss.encode(.export_swiss_table)
 }
 
-fn declarations(table: *DeclColumns, input: TermPlan) -> !FlimgErr Tuple<TermPlan, Section> {
+fn declarations(table: *DeclColumns, input: TermPlan, pkg: luna_base.PackageId) -> !FlimgErr Tuple<TermPlan, Section> {
     var plan = input;
     var out = Section.new(.decl_table, table.len());
 
@@ -119,7 +120,16 @@ fn declarations(table: *DeclColumns, input: TermPlan) -> !FlimgErr Tuple<TermPla
                     null => u32.MAX,
                 },
             );
-        out.word(role(row.kind));
+
+        -- A project image can contain the entire dependency closure.
+        -- Preserve source ownership without persisting session PackageIds.
+        var kind = role(row.kind);
+        if table.sources.get(i).unwrap() is src? do {
+            if src.pkg == pkg {
+                kind += PACKAGE_SOURCE;
+            }
+        }
+        out.word(kind);
         out.word(fields);
         fields += row.fields.len;
         out.word(row.fields.len);
@@ -227,12 +237,19 @@ impl:decl_access MappedFlimg {
         let d = self.section(.decl_table);
         return error FlimgErr.InvalidHandle while index.as(u64) >= d.entry_count;
         let v = self.view(.decl_table, index.as(usize) * STRIDE, STRIDE)!;
+        return error FlimgErr.InvalidRecord while col(v, 4usize) >= 2u32 * PACKAGE_SOURCE;
         let end = d.entry_count * STRIDE.as(u64) + 4u64 * col(v, 18usize).as(u64) + 8u64 * col(v, 19usize).as(u64);
         let minimum = end + 4u64 + d.entry_count * 8u64;
         return error FlimgErr.InvalidRecord while minimum > d.byte_len or col(v, 17usize) > col(v, 18usize);
         let count = self.word(.decl_table, end.as(usize))!;
         return error FlimgErr.InvalidRecord while minimum + 4u64 * count.as(u64) != d.byte_len;
         v
+    }
+
+    pub fn owns_source(*self, id: DeclId) -> !FlimgErr bool {
+        return error FlimgErr.InvalidHandle while id.raw_u32() < self.decl_base.*;
+        let record = self.decl_view(id.raw_u32() - self.decl_base.*)!;
+        col(record, 4usize) >= PACKAGE_SOURCE
     }
 
     pub fn contract_words(*self, index: u32) -> !FlimgErr ?Vec<u32> {
@@ -261,7 +278,7 @@ impl:decl_access MappedFlimg {
         if flags >= 64u32 {
             abi = pool.mapped_symbol(self.lane.*, flags / 64u32 - 1u32).ok_or(FlimgErr.InvalidHandle)!;
         }
-        let kind: NominalKind = col(v, 4usize) match {
+        let kind: NominalKind = (col(v, 4usize) % PACKAGE_SOURCE) match {
             0u32 => .structure,
             1u32 => .enumeration,
             2u32 => .product,
