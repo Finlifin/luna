@@ -71,3 +71,124 @@ test candidate_probe_blocks_non_replayable_comptime_and_rolls_back_linear_tx {
     unit.rollback_trial(tx);
     std.panic.assert_eq(unit.inf.meta_count(), 0usize);
 }
+
+use scheduler.{LocalScheduler, ScheduleErr}
+
+test scheduler_rechecks_generations_and_cancels_owned_stacks {
+    let key = WaitKey.call_arg_ty(2u32);
+    var answer = 0u64;
+    let cell = answer.ref;
+    var tasks = LocalScheduler.new();
+    tasks.submit(|| -> #await_fact GoalStep { sample_wait_goal(key, cell)# }).unwrap();
+    std.panic.assert_eq(answer, 0u64);
+    tasks.publish(key).unwrap();
+    let m = tasks.checkpoint();
+    tasks.submit(|| -> #await_fact GoalStep { sample_wait_goal(key, cell)# }).unwrap();
+    std.panic.assert_eq(tasks.active_slots(), 1usize);
+    tasks.rollback(m);
+    std.panic.assert_eq(tasks.active_slots(), 0usize);
+    tasks.submit(|| -> #await_fact GoalStep { sample_wait_goal(key, cell)# }).unwrap();
+    tasks.publish(key).unwrap();
+    tasks.drain().unwrap();
+    std.panic.assert_eq(answer, 2u64);
+    std.panic.assert_eq(tasks.active_slots(), 0usize);
+    let lost = WaitKey.call_arg_ty(3u32);
+    tasks.publish(lost).unwrap();
+    tasks.submit(|| -> #await_fact GoalStep { sample_wait_goal(lost, cell)# }).unwrap();
+    std.panic.assert(tasks.producer_failed(lost) matches error ScheduleErr.ProducerFailed);
+    std.panic.assert_eq(tasks.active_slots(), 0usize);
+    tasks.publish(lost).unwrap();
+    tasks.submit(|| -> #await_fact GoalStep { sample_wait_goal(lost, cell)# }).unwrap();
+    std.panic.assert_eq(answer, 3u64);
+    std.panic.assert_eq(tasks.active_slots(), 0usize);
+}
+
+use luna_base.{CompilerDiag, DiagCode, DiagSpan}
+use luna_body_ir.{LocalIdx, RawOp}
+use luna_pool.{TermId, TypeRef}
+use source_map.SourceMap;
+
+fn reject_with_diag(span: DiagSpan) -> #emit_diag void {
+    emit_diag(CompilerDiag<>.new(DiagCode.new(5000u16), .error_sev, span, "bad candidate"))#;
+}
+
+test nested_trials_rollback_state_and_capture_diagnostics_without_refunding_work {
+    var map = SourceMap<>.new();
+    let file = map.add("probe.fl", "f(x)")! {
+        _ => std.panic.panic("fixture"),
+    }
+    var unit = UnitElab<>.new(DeclId.new(1u32).unwrap());
+    let u = unit.ref;
+    let before = unit.budgets.steps;
+    let first = unit.probe(false) do || -> #[emit_diag, comptime_side_effect] ?u32 {
+        u.budgets.spend(3u64).unwrap();
+        let _ = u.inf.fresh_meta(Sort.ty, ItemRelSpan.SYNTHETIC);
+        u.ptc.assume(.ty_eq(TermId.TY_I32, TermId.TY_U32));
+        u.overlay.mount_named_impl(DeclId.new(7u32).unwrap());
+        let _ = u.body.push_expr(RawOp.UNIT, 0u64, TypeRef.pure_core(TermId.TY_UNIT));
+        u.slots.push(LocalIdx.new(0u32).unwrap());
+        u.uninitialized.push(LocalIdx.new(0u32).unwrap());
+        let nested = u.probe(true) do || -> #[emit_diag, comptime_side_effect] ?u32 { sample_non_replayable_trial()# }
+        std.panic.assert(nested.unwrap() matches .blocked_non_replayable(_));
+        reject_with_diag(DiagSpan.new(file, 0u32, 1u32))#;
+        8u32
+    }
+    std.panic.assert(first.unwrap() matches .failed { captured_diag_count: 1usize });
+    std.panic.assert_eq(unit.budgets.steps, before - 3u64);
+    std.panic.assert_eq(unit.budgets.trials, 65534u32);
+    std.panic.assert_eq(unit.trial_depth, 0u32);
+    std.panic.assert_eq(unit.inf.meta_count(), 0usize);
+    std.panic.assert_eq(unit.ptc.scope_depth(), 0u32);
+    std.panic.assert_eq(unit.overlay.mounted_count(), 0usize);
+    std.panic.assert_eq(unit.body.body.expr_count(), 0usize);
+    std.panic.assert(unit.slots.is_empty() and unit.uninitialized.is_empty());
+    let winner = unit.probe(true) do || -> #[emit_diag, comptime_side_effect] ?u32 {
+        let _ = u.body.push_expr(RawOp.UNIT, 0u64, TypeRef.pure_core(TermId.TY_UNIT));
+        7u32
+    }
+    std.panic.assert(winner.unwrap() matches .succeeded(7u32));
+    std.panic.assert_eq(unit.body.body.expr_count(), 1usize);
+}
+
+test local_region_deadlock_and_fuel_are_finite {
+    let key = WaitKey.comptime_val(4u32);
+    var result = 0u64;
+    let cell = result.ref;
+    var tasks = LocalScheduler.new();
+    tasks.publish(key).unwrap();
+    tasks.submit(|| -> #await_fact GoalStep { sample_wait_goal(key, cell)# }).unwrap();
+    std.panic.assert(tasks.drain() matches error ScheduleErr.Deadlock);
+    std.panic.assert_eq(tasks.active_slots(), 0usize);
+    tasks.fuel = 0u64;
+    std.panic.assert(tasks.submit(|| -> #await_fact GoalStep { sample_wait_goal(key, cell)# }) matches error ScheduleErr.BudgetExhausted);
+    std.panic.assert_eq(tasks.active_slots(), 0usize);
+}
+
+fn await_twice(a: WaitKey, b: WaitKey, result: *u64) -> #await_fact GoalStep {
+    let .changed(x) = await_fact(a, 0u64)# else { return .aborted; }
+    result.* += x;
+    let .changed(y) = await_fact(b, 0u64)# else { return .aborted; }
+    result.* += y;
+    .completed
+}
+
+test goal_can_suspend_again_and_trial_rollback_reclaims_the_stack {
+    var value = 0u64;
+    let cell = value.ref;
+    let a = WaitKey.candidate_set(2u32);
+    let b = WaitKey.candidate_set(7u32);
+    var unit = UnitElab<>.new(DeclId.new(0u32).unwrap());
+    let tx = unit.begin_trial();
+    unit.scheduler.submit(|| -> #await_fact GoalStep { await_twice(a, b, cell)# }).unwrap();
+    unit.scheduler.publish(a).unwrap();
+    std.panic.assert_eq(value, 1u64);
+    std.panic.assert_eq(unit.scheduler.pending(), 1usize);
+    unit.rollback_trial(tx);
+    std.panic.assert_eq(unit.scheduler.generation(a), 0u64);
+    std.panic.assert_eq(unit.scheduler.active_slots(), 0usize);
+    unit.scheduler.submit(|| -> #await_fact GoalStep { await_twice(a, b, cell)# }).unwrap();
+    unit.scheduler.publish(a).unwrap();
+    unit.scheduler.publish(b).unwrap();
+    std.panic.assert_eq(value, 3u64);
+    std.panic.assert_eq(unit.scheduler.active_slots(), 0usize);
+}

@@ -1,24 +1,26 @@
-{-
-    `luna_elab.unit_elab` — `ElabEnv` (`direct_passing`)、`UnitElab` 局部状态与顶层冻结入口。
-
-    子模块拆分计划（实现期按职责拆分为包私有 `impl:name` + `impl use`，杜绝 3.5 万行单体文件）：
-    - `sigs`：声明头、`NominalHeader`、`TraitHeader`、`ImplHeader`、`AliasDef`
-    - `calls`：双向实参协同、`post do`、`implicit`、变参收集、`quote` 环境交付计划
-    - `exprs`：核心分派（委托 `control` / `closures` / `effects` / `operators` / `literals` / `coercions`）
-    - `patterns`：模式 elaboration 与 Maranget `CompactMatchPlan` 决策 DAG 编译
-    - `cmtt`：staged code/pattern quote、splice、模板实例化
-    - `freeze`：严格冻结边界（消除活动 `MetaId`/waiter/`TypedContinuation`、原子提交 `StagedSynthDefs`）
--}
-use candidate.TrialTx;
+use candidate.{LocalMark, TrialTx}
 use luna_base.{DeclId, TargetSpec, emit_diag}
-use luna_body_ir.BodyIr;
+use luna_body_ir.{BodyIr, BodyIrBuilder, LocalIdx}
 use luna_fcu.{Fcu, PerThread}
 use luna_pool.{InferenceArena, TermId}
 use luna_resolution.{ImplOverlay, PtcSolver}
+use scheduler.LocalScheduler;
 use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
 
 pub enum ElabErr {
+    InvalidDeclaration,
+    InvalidExpression,
+    InvalidType,
+    InvalidControlFlow,
+    InvalidCall,
+    InvalidPattern,
+    TypeMismatch,
+    UnknownName,
+    Unsupported,
+    NotExhaustive,
+    Ambiguous,
+    ComptimeFailed,
     FreezeFailed,
     BudgetExhausted,
     UnresolvedMandatoryObligation,
@@ -26,9 +28,21 @@ pub enum ElabErr {
 
 derive Clone, Copy, Eq, Debug for ElabErr;
 
-pub effect enum ElabEnv {
-    ^attrs.effects.direct_passing
-    target() -> TargetSpec,
+-- Budgets belong to the unit and deliberately do not enter any mark.
+pub struct UnitBudgets {
+    pub steps: u64,
+    pub trials: u32,
+    pub depth: u32,
+}
+
+impl UnitBudgets {
+    pub fn spend(*self, steps: u64) -> !ElabErr void {
+        if steps > self.steps.* {
+            self.steps.* = 0u64;
+            return error ElabErr.BudgetExhausted;
+        }
+        self.steps.* -= steps;
+    }
 }
 
 pub struct UnitElab
@@ -41,7 +55,13 @@ where
     pub inf: InferenceArena<.A = A, .allocator = allocator>,
     pub ptc: PtcSolver<.A = A, .allocator = allocator>,
     pub overlay: ImplOverlay<.A = A, .allocator = allocator>,
-    pub body: BodyIr<.A = A, .allocator = allocator>,
+    pub slots: Vec<LocalIdx, .A = A, .allocator = allocator>,
+    pub uninitialized: Vec<LocalIdx, .A = A, .allocator = allocator>,
+    pub expected: ?TermId,
+    pub scheduler: LocalScheduler,
+    pub budgets: UnitBudgets,
+    pub trial_depth: u32,
+    pub body: BodyIrBuilder<.A = A, .allocator = allocator>,
 }
 
 impl UnitElab<.A = A, .allocator = alloc>
@@ -56,42 +76,103 @@ where
             inf: InferenceArena<.A = A, .allocator = alloc>.new(),
             ptc: PtcSolver<.A = A, .allocator = alloc>.new(),
             overlay: ImplOverlay<.A = A, .allocator = alloc>.new(),
-            body: BodyIr<.A = A, .allocator = alloc>.new(owner),
+            slots: Vec<LocalIdx, .A = A, .allocator = alloc>.new(),
+            uninitialized: Vec<LocalIdx, .A = A, .allocator = alloc>.new(),
+            expected: null,
+            scheduler: LocalScheduler.new(),
+            budgets: UnitBudgets { steps: 10000000u64, trials: 65536u32, depth: 256u32 },
+            trial_depth: 0u32,
+            body: BodyIrBuilder<.A = A, .allocator = alloc>.new(owner),
         }
     }
 
     pub fn begin_trial(*self) -> TrialTx {
-        TrialTx.begin(self.inf.checkpoint(), self.ptc.checkpoint(), self.body.checkpoint(), self.overlay.checkpoint())
+        self.trial_depth.* += 1u32;
+        TrialTx {
+            infer_mark: self.inf.checkpoint(),
+            ptc_mark: self.ptc.checkpoint(),
+            body_mark: self.body.checkpoint(),
+            overlay_mark: self.overlay.checkpoint(),
+            locals: LocalMark {
+                slots: self.slots.len(),
+                uninitialized: self.uninitialized.len(),
+                expected: self.expected.*,
+                schedule: self.scheduler.checkpoint(),
+                depth: self.trial_depth.*,
+            },
+        }
     }
 
     pub fn rollback_trial(*self, tx: TrialTx)
     where
         outcomes
             modify(self)
-                and kill(self.inf.state_view(), self.ptc.state_view(), self.body.state_view(), self.overlay.state_view())
+                and kill(
+                    self.inf.state_view(),
+                    self.ptc.state_view(),
+                    self.body.body.state_view(),
+                    self.overlay.state_view(),
+                    self.slots.buffer(),
+                    self.uninitialized.buffer(),
+                    self.scheduler.state_view(),
+                )
                 and read(.heap)
                 and write(.heap)
                 and kill(.heap)
                 and system(),
     {
-        let (im, pm, bm, om) = tx.into_rollback_marks();
-        self.inf.rollback(im);
-        self.ptc.rollback(pm);
-        self.body.rollback(bm);
-        self.overlay.rollback(om);
+        let TrialTx { infer_mark, ptc_mark, body_mark, overlay_mark, locals } = tx;
+        std.panic.assert_eq(self.trial_depth.*, locals.depth);
+        self.trial_depth.* -= 1u32;
+        self.scheduler.rollback(locals.schedule);
+        self.slots.truncate(locals.slots);
+        self.uninitialized.truncate(locals.uninitialized);
+        self.expected.* = locals.expected;
+        self.inf.rollback(infer_mark);
+        self.ptc.rollback(ptc_mark);
+        self.body.rollback(body_mark);
+        self.overlay.rollback(overlay_mark);
+    }
+
+    -- A winning trial keeps its frozen rows and its solutions. Its
+    -- provisional proof hypotheses may never become caller assumptions.
+    pub fn commit_trial(*self, tx: TrialTx)
+    where
+        outcomes modify(self) and kill(self.ptc.state_view()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    {
+        let TrialTx { infer_mark: _, ptc_mark, body_mark: _, overlay_mark: _, locals } = tx;
+        std.panic.assert_eq(self.trial_depth.*, locals.depth);
+        self.trial_depth.* -= 1u32;
+        self.scheduler.commit(locals.schedule);
+        self.ptc.rollback(ptc_mark);
     }
 }
 
--- TODO(luna-impl): 声明签名 elaboration（写入 Fcu DenseDeclTable.sigs）
-pub fn elaborate_decl_sig(pt: *PerThread<fcu>, decl: DeclId) -> #emit_diag !ElabErr TermId where quote fcu: *Fcu {
-    let _ = pt;
-    let _ = decl;
-    builtin.control.runtime_abort()
-}
+use candidate.{CandidateOutcome, probe_candidate}
+use luna_comptime.comptime_side_effect;
 
--- TODO(luna-impl): 函数体双向代数效应 elaboration + 严格冻结边界
-pub fn elaborate_fn_body(pt: *PerThread<fcu>, decl: DeclId) -> #emit_diag !ElabErr BodyIr<> where quote fcu: *Fcu {
-    let _ = pt;
-    let _ = decl;
-    builtin.control.runtime_abort()
+impl UnitElab<> {
+    -- Probe every alternative with commit=false, then re-run only the
+    -- selected candidate under the same handlers before committing it.
+    fn probe(
+        *self,
+        commit: bool,
+        lambda trial: %c fn() -> #[emit_diag, comptime_side_effect] ?T,
+    ) -> !ElabErr CandidateOutcome<T> where T, c: Type.vars.Closure {
+        return error ElabErr.BudgetExhausted while self.budgets.trials.* == 0u32;
+        self.budgets.trials.* -= 1u32;
+        let before = self.scheduler.pending();
+        let tx = self.begin_trial();
+        let outcome = probe_candidate(trial);
+        if self.scheduler.pending() != before {
+            self.rollback_trial(tx);
+            return error ElabErr.UnresolvedMandatoryObligation;
+        }
+        if commit and outcome matches .succeeded(_) {
+            self.commit_trial(tx);
+        } else {
+            self.rollback_trial(tx);
+        }
+        outcome
+    }
 }

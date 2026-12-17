@@ -40,7 +40,7 @@ fn resume_goal_raw(cont: TypedContinuation<WakeOutcome, GoalStep>, wake: WakeOut
     -- `input` and `output` remain valid stack slots for the duration of `resume_raw`.
     let status = unsafe { raw.resume_raw(ptr_addr(input.ref), ptr_addr(output.as_mut_ptr())) }
     if status != 0usize {
-        builtin.control.runtime_abort();
+        return GoalStep.aborted;
     }
     unsafe { output.assume_init_read() }
 }
@@ -74,4 +74,214 @@ where
         ) => GoalStep.parked { key: key, observed_gen: observed_gen, cont: unsafe { TypedContinuation<WakeOutcome, GoalStep>.from_raw(k) } },
     })
         .use(pool)
+}
+
+pub enum ScheduleErr {
+    NoStack,
+    ProducerFailed,
+    GoalAborted,
+    Deadlock,
+    BudgetExhausted,
+}
+
+derive Clone, Copy, Eq, Debug for ScheduleErr;
+
+struct Publication {
+    key: WaitKey,
+    generation: u64,
+    failed: bool,
+}
+
+derive Clone, Copy for Publication;
+
+struct Waiter {
+    key: WaitKey,
+    observed: u64,
+    cont: TypedContinuation<WakeOutcome, GoalStep>,
+}
+
+pub struct ScheduleMark {
+    publications: usize,
+    waiters: usize,
+    floor: usize,
+}
+
+derive Clone, Copy for ScheduleMark;
+
+-- One stable, lazily allocated slab owner. Waiting continuations drop
+-- before the pool even if a region unwinds without reaching drain().
+pub struct LocalScheduler {
+    pools: Vec<BoundedStackPool<65536usize>>,
+    publications: Vec<Publication>,
+    floor: usize,
+    waiters: Vec<Waiter>,
+    pub fuel: u64,
+}
+
+impl LocalScheduler {
+    pub fn new() -> Self {
+        Self {
+            pools: Vec<BoundedStackPool<65536usize>>.new(),
+            publications: Vec<Publication>.new(),
+            floor: 0usize,
+            waiters: Vec<Waiter>.new(),
+            fuel: 1000000u64,
+        }
+    }
+
+    fn pool(*self) -> &self.pools.buffer() *BoundedStackPool<65536usize> {
+        self.pools.get_ref(0usize).unwrap()
+    }
+
+    pub fn active_slots(*self) -> usize {
+        if self.pools.is_empty() { 0usize } else { self.pool().active_slots() }
+    }
+
+    pub fn pending(*self) -> usize = self.waiters.len();
+
+    fn latest(*self, key: WaitKey) -> Publication {
+        var i = self.publications.len();
+        while i != 0usize {
+            i -= 1usize;
+            let row = self.publications.get(i).unwrap();
+            return row while row.key == key;
+        }
+        Publication { key: key, generation: 0u64, failed: false }
+    }
+
+    pub fn generation(*self, key: WaitKey) -> u64 = self.latest(key).generation;
+
+    fn wake(*self, key: WaitKey, observed: u64) -> ?WakeOutcome {
+        let p = self.latest(key);
+        return .producer_failed while p.failed;
+        return .changed(p.generation) while observed != p.generation;
+        null
+    }
+
+    pub fn observe(*self, key: WaitKey, observed: u64) -> #await_fact WakeOutcome {
+        if self.wake(key, observed) is ready? do {
+            return ready;
+        }
+        await_fact(key, observed)#
+    }
+
+    fn spend(*self) -> !ScheduleErr void {
+        return error ScheduleErr.BudgetExhausted while self.fuel.* == 0u64;
+        self.fuel.* -= 1u64;
+    }
+
+    fn park(*self, result: GoalStep) -> !ScheduleErr void {
+        result match {
+            .parked { key, observed_gen, cont } => {
+                self.waiters.push(Waiter { key: key, observed: observed_gen, cont: cont });
+            },
+            .completed => {},
+            .aborted => return error ScheduleErr.GoalAborted,
+        }
+    }
+
+    -- A publication between observe and park must not lose a wakeup.
+    -- Scan again after every enqueue, including a resuspension.
+    fn progress(*self) -> !ScheduleErr void {
+        var i = self.floor.*;
+        while i < self.waiters.len() {
+            let row = self.waiters.get_ref(i).unwrap();
+            let wake? = self.wake(row.key.*, row.observed.*) else {
+                i += 1usize;
+                continue;
+            }
+            self.spend()!;
+            let waiter = self.waiters.remove(i).unwrap();
+            if wake matches .producer_failed {
+                self.cancel();
+                return error ScheduleErr.ProducerFailed;
+            }
+            let step = resume_goal_step(self.pool(), waiter.cont, wake);
+            self.park(step)!;
+            i = self.floor.*;
+        }
+    }
+
+    pub spec fn state_view(*self) -> MemoryView {
+        union_view(self.waiters.buffer(), union_view(self.pools.buffer(), self.publications.buffer()))
+    }
+
+    pub fn submit(*self, entry: %c fn() -> #await_fact GoalStep) -> !ScheduleErr void
+    where
+        c: Type.vars.Closure,
+        outcomes
+            modify(self)
+                and kill(self.state_view(), .heap)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and system()
+                and connect(entry'cell, self)
+                and modify(entry'cell),
+    {
+        self.spend()!;
+        if self.pools.is_empty() {
+            let pool = BoundedStackPool<65536usize>.new(4usize)! {
+                _ => return error ScheduleErr.NoStack,
+            }
+            self.pools.push(pool);
+        }
+        let result = run_goal_step(self.pool(), entry);
+        self.park(result)!;
+        self.progress()
+    }
+
+    fn notify(*self, key: WaitKey, failed: bool) -> !ScheduleErr void {
+        self.spend()!;
+        let generation = self.generation(key) + 1u64;
+        self.publications.push(Publication { key: key, generation: generation, failed: failed });
+        self.progress()
+    }
+
+    pub fn publish(*self, key: WaitKey) -> !ScheduleErr void
+    where
+        outcomes modify(self) and kill(self.state_view(), .heap) and read(.heap, .external) and write(.heap, .external) and system() =
+        self.notify(key, false);
+    pub fn producer_failed(*self, key: WaitKey) -> !ScheduleErr void
+    where
+        outcomes modify(self) and kill(self.state_view(), .heap) and read(.heap, .external) and write(.heap, .external) and system() =
+        self.notify(key, true);
+
+    pub fn drain(*self) -> !ScheduleErr void
+    where
+        outcomes modify(self) and kill(self.state_view(), .heap) and read(.heap, .external) and write(.heap, .external) and system(),
+    {
+        self.progress()! {
+            err => {
+                self.cancel();
+                return error err;
+            },
+        }
+        if self.waiters.len() > self.floor.* {
+            self.cancel();
+            return error ScheduleErr.Deadlock;
+        }
+    }
+
+    pub fn cancel(*self) -> void
+    where
+        outcomes modify(self) and kill(self.state_view(), .heap) and read(.heap, .external) and write(.heap, .external) and system(),
+    {
+        self.waiters.truncate(self.floor.*);
+    }
+
+    fn checkpoint(*self) -> ScheduleMark {
+        let mark = ScheduleMark { publications: self.publications.len(), waiters: self.waiters.len(), floor: self.floor.* }
+        self.floor.* = mark.waiters;
+        mark
+    }
+
+    fn rollback(*self, mark: ScheduleMark) {
+        self.waiters.truncate(mark.waiters);
+        self.publications.truncate(mark.publications);
+        self.floor.* = mark.floor;
+    }
+
+    fn commit(*self, mark: ScheduleMark) {
+        self.floor.* = mark.floor;
+    }
 }
