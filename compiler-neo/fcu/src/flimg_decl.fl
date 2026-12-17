@@ -163,6 +163,32 @@ fn declarations(table: *DeclColumns, input: TermPlan) -> !FlimgErr Tuple<TermPla
             out.wide(table.offsets.get(j).unwrap());
         }
     }
+
+    -- Public outcomes are declaration facts. Their index follows the
+    -- layout offsets and never requires touching a summary or body.
+    var size = 0u32;
+    for i in 0usize..table.len() {
+        let r? = table.contracts.get(i).unwrap() else { continue; }
+        size = size.checked_add(r.len).ok_or(FlimgErr.ImageTooLarge)!;
+    }
+    out.word(size);
+    var base = 0u32;
+    for i in 0usize..table.len() {
+        if table.contracts.get(i).unwrap() is contract? do {
+            out.word(base);
+            out.word(contract.len);
+            base = base.checked_add(contract.len).ok_or(FlimgErr.ImageTooLarge)!;
+        } else {
+            out.word(u32.MAX);
+            out.word(0u32);
+        }
+    }
+    for i in 0usize..table.len() {
+        let range? = table.contracts.get(i).unwrap() else { continue; }
+        for j in range.start_usize()..range.end_usize() {
+            out.word(table.contract_extra.get(j).unwrap());
+        }
+    }
     (plan, out)
 }
 
@@ -202,8 +228,28 @@ impl:decl_access MappedFlimg {
         return error FlimgErr.InvalidHandle while index.as(u64) >= d.entry_count;
         let v = self.view(.decl_table, index.as(usize) * STRIDE, STRIDE)!;
         let end = d.entry_count * STRIDE.as(u64) + 4u64 * col(v, 18usize).as(u64) + 8u64 * col(v, 19usize).as(u64);
-        return error FlimgErr.InvalidRecord while end != d.byte_len or col(v, 17usize) > col(v, 18usize);
+        let minimum = end + 4u64 + d.entry_count * 8u64;
+        return error FlimgErr.InvalidRecord while minimum > d.byte_len or col(v, 17usize) > col(v, 18usize);
+        let count = self.word(.decl_table, end.as(usize))!;
+        return error FlimgErr.InvalidRecord while minimum + 4u64 * count.as(u64) != d.byte_len;
         v
+    }
+
+    pub fn contract_words(*self, index: u32) -> !FlimgErr ?Vec<u32> {
+        let v = self.decl_view(index)!;
+        let count = self.section(.decl_table).entry_count.as(usize);
+        let base = 4usize + count * STRIDE + col(v, 18usize).as(usize) * 4usize + col(v, 19usize).as(usize) * 8usize;
+        let entry = self.view(.decl_table, base + 8usize * index.as(usize), 8usize)!;
+        let start = col(entry, 0usize);
+        let len = col(entry, 1usize);
+        return null while start == u32.MAX and len == 0u32;
+        let range = ExtraSlice.new(start, len).ok_or(FlimgErr.InvalidRecord)!;
+        let data = self.view(.decl_table, base + 8usize * count + range.start_usize() * 4usize, range.len_usize() * 4usize)!;
+        var result = Vec<u32>.new();
+        for i in 0usize..range.len_usize() {
+            result.push(col(data, i));
+        }
+        result
     }
 
     pub fn metadata(*self, pool: *SemanticPool<.A = A, .allocator = a>, index: u32) -> !FlimgErr DeclMeta where A :- Allocator, quote a: lift *A {
@@ -332,6 +378,8 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
         std.panic.assert(upstream.ref.decls.set_call_attributes(caller, abi, true));
         std.panic.assert(upstream.ref.decls.set_effect_abi(caller, 1u8));
         let compact = upstream.ref.decls.add();
+        let contract = [42u32, 4u32];
+        std.panic.assert(upstream.ref.decls.set_contract(compact, contract.as_slice()));
         let fields = [TermId.TY_BOOL];
         std.panic.assert(upstream.ref.decls.set_fields(compact, fields.as_slice(), .kind = .packed_bit));
         let shared = upstream.ref.decls.add();
@@ -345,6 +393,8 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
     fc.mount_upstream_flimg(path.as_str(), key).unwrap();
     let row = fc.metadata(DeclId.new(0u32).unwrap()).unwrap();
     std.panic.assert_eq(row.operation_abi, 1u8);
+    std.panic.assert(fc.contract_words(DeclId.new(0u32).unwrap()).unwrap().is_none());
+    std.panic.assert_eq(fc.contract_words(DeclId.new(1u32).unwrap()).unwrap().unwrap().get(1usize), 4u32);
     std.panic.assert(row.exported and not row.transparent and row.comptime_phase);
     std.panic.assert_eq(fc.ref.strings.get(row.abi.unwrap()), "system");
     let layout = fc.metadata(DeclId.new(1u32).unwrap()).unwrap();

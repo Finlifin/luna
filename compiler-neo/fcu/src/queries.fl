@@ -87,6 +87,11 @@ impl:decl_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
         null
     }
 
+    pub fn contract_words(*self, id: DeclId) -> !FlimgErr ?Vec<u32> {
+        let image? = self.upstream(id) else { return self.decls.contract_words(id); }
+        image.contract_words(id.raw_u32() - image.decl_base.*)
+    }
+
     pub fn metadata(*self, id: DeclId) -> !FlimgErr DeclMeta {
         let img? = self.upstream(id) else { return self.decls.metadata(id).ok_or(FlimgErr.InvalidHandle); }
         img.metadata(self.pool, id.raw_u32() - img.decl_base.*)
