@@ -35,6 +35,7 @@ fn check_kinds(source: str, expected: Array<TokenKind, N>) where N: usize {
 }
 
 test operator_boundaries {
+    check_kinds("a ->> b ->+ c ->* d -> e", [K.ident, K.sep_minus, K.ident, K.sep_minus, K.ident, K.sep_minus, K.ident, K.punct_arrow, K.ident]);
     check_kinds("Vec<Vec<usize>>", [K.ident, K.punct_lt, K.ident, K.punct_lt, K.ident, K.punct_gt, K.punct_gt]);
     check_kinds("-23 *self a+b", [K.punct_minus, K.lit_int_dec, K.punct_star, K.kw_self_lower, K.ident, K.punct_plus, K.ident]);
     check_kinds(

@@ -163,3 +163,27 @@ test interpolation_depth_budget {
     roundtrip(tokens.ref);
     std.panic.assert(diags.is_empty());
 }
+
+test recover_to_the_quote_or_physical_line_end {
+    let source = "a ->>>>> b;\n'12' '\\nab' 'a ' '123\n\"hello \\\nlet next = 42;\n\"bad \\q\\\r\nlet last = 5;";
+    var map = SourceMap<>.new();
+    let file = map.add("recovery.fl", source)! {
+        _ => std.panic.panic("source"),
+    }
+    var strings = StringPool<>.new();
+    var diags = Vec<Observed>.new();
+    let tokens = collect<map.ref, file>(strings.ref, diags.ref)! {
+        _ => std.panic.panic("lex"),
+    }
+    roundtrip(tokens.ref);
+    let codes = [1010u16, 1009u16, 1009u16, 1009u16, 1002u16, 1005u16, 1005u16];
+    let fragments = ["->>>>>", "'12'", "'\\nab'", "'a '", "'123", "\"hello \\", "\"bad \\q\\"];
+    std.panic.assert_eq(diags.len(), codes.as_slice().len());
+    for i in 0usize..diags.len() {
+        let item = diags.get_ref(i).unwrap();
+        let span = item.primary.*;
+        std.panic.assert_eq(item.code.number.*, codes[i].*);
+        std.panic.assert_eq(source.slice(span.start.as(u64), span.end().as(u64)).unwrap(), fragments[i].*);
+    }
+    std.panic.assert(strings.lookup("next").is_some() and strings.lookup("last").is_some());
+}

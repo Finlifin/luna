@@ -28,6 +28,7 @@ impl:literal_scan Cursor {
     }
 
     fn escaped(*self) -> !LexicalErr char {
+        return error LexicalErr.InvalidEscape while self.line_end();
         let ch? = self.advance() else { return error LexicalErr.InvalidEscape; }
         ch match {
             'n' => '\n',
@@ -91,15 +92,22 @@ impl:literal_scan Cursor {
         .interp_ident
     }
 
-    fn skip_invalid_literal(*self, delimiter: char) {
-        while true {
-            break while self.here() matches '\n'? or '\r'?;
-            let ch? = self.advance() else { break; }
-            break while ch == delimiter;
-            if ch == '\\' {
+    fn line_end(*self) -> bool = self.here() matches '\n'? or '\r'? or null;
+
+    fn skip_invalid_literal(*self, delimiter: char) -> bool {
+        while not self.line_end() {
+            let ch = self.advance().unwrap();
+            return true while ch == delimiter;
+            if ch == '\\' and not self.line_end() {
                 self.advance();
             }
         }
+        false
+    }
+
+    fn bad_character(*self) -> !LexicalErr TokenKind {
+        return error LexicalErr.InvalidChar while self.skip_invalid_literal('\'');
+        error LexicalErr.UnterminatedChar
     }
 
     fn requires_character(*self) -> bool {
@@ -129,16 +137,16 @@ impl:literal_scan Cursor {
         if self.eat('\\') {
             self.escaped()!;
             return .lit_char while self.eat('\'');
-            return error LexicalErr.UnterminatedChar;
+            return self.bad_character();
         }
-        if self.here() != '\'' and self.following() == '\'' {
+        if not self.line_end() and self.here() != '\'' and self.following() == '\'' {
             self.advance();
             self.advance();
             return .lit_char;
         }
         return .punct_quote while self.operand.*;
         return error LexicalErr.EmptyChar while self.eat('\'');
-        while self.at_space() {
+        while not self.line_end() and self.at_space() {
             self.advance();
         }
         if self.eat('{') {
@@ -146,10 +154,13 @@ impl:literal_scan Cursor {
         }
         if self.starts_identifier() {
             self.identifier();
+            while not self.line_end() and self.at_space() {
+                self.advance();
+            }
             return error LexicalErr.InvalidChar while self.eat('\'');
-            return error LexicalErr.UnterminatedChar while self.requires_character();
+            return self.bad_character() while self.requires_character();
         } else {
-            return error LexicalErr.UnterminatedChar while not (self.here() matches '('? or '['? or '<'? or null);
+            return self.bad_character() while not (self.here() matches '('? or '['? or '<'? or null);
         }
         self.pos.* = start + 1usize;
         .punct_quote

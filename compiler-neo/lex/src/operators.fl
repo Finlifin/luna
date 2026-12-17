@@ -40,6 +40,11 @@ impl:punctuation_scan Cursor {
         let ch = self.here().unwrap();
         ch match {
             '-' if self.following() == '>' => {
+                let start = self.pos.*;
+                let separated = self.separated(.sep_minus)!;
+                if separated.is_some() {
+                    return (self.pos.* - start == 2usize).select(TokenKind.punct_arrow, TokenKind.sep_minus);
+                }
                 self.pos.* += 2usize;
                 return .punct_arrow;
             },
