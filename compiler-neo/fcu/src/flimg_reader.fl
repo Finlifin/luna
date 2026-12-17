@@ -18,19 +18,17 @@ use flimg.{
     align_for,
 }
 use luna_base.{Blake3Hasher, Digest128, Digest256}
+use luna_pool.MappedBytes;
 use mmap_kit.{Mapping, ReadView}
 use std.fs.File;
 use std.prelude.*;
-use std.sync.AtomicU64;
 
 pub struct MappedFlimg {
     pub header: FlimgHeader,
-    mapping: Mapping,
+    mapping: MappedBytes,
     pub lane: u8 = 255u8,
     pub decl_base: u32 = 0u32,
     directory: Vec<FlimgSectionDesc>,
-    checked_bits: Vec<AtomicU64>,
-    first: usize,
     chunks: usize,
 
     impl use @flimg_impl.impl_access;
@@ -172,22 +170,18 @@ impl MappedFlimg {
         let directory = parse_directory(data)!;
         let chunks = verify_table(data, header, directory.as_slice())!;
         let first = directory[2usize].offset.*.as(usize);
-        var checked_bits = Vec<AtomicU64>.new();
-        for _ in 0usize..(chunks + 63usize) / 64usize {
-            checked_bits.push(AtomicU64.new(0u64));
+        let table = directory[1usize].offset.*.as(usize);
+        let bytes = MappedBytes.new(mapping, table, first, FLIMG_VERIFY_CHUNK_BYTES)! {
+            _ => return error FlimgErr.InvalidRecord,
         }
-        Self { header: header, mapping: mapping, directory: directory, first: first, checked_bits: checked_bits, chunks: chunks }
+        Self { header: header, mapping: bytes, directory: directory, chunks: chunks }
     }
 
     pub fn is_mapped(*self) -> bool = self.mapping.len() > 0usize;
 
     pub fn section(*self, id: FlimgSectionId) -> FlimgSectionDesc = self.directory[id.index()].*;
 
-    pub fn is_verified(*self, chunk: usize) -> bool {
-        return false while chunk >= self.chunks.*;
-        let bits = self.checked_bits[chunk / 64usize].load(.acquire);
-        builtin.math.bit_and(bits, 1u64.wrapping_shl((chunk % 64usize).as(u32))) != 0u64
-    }
+    pub fn is_verified(*self, chunk: usize) -> bool = self.mapping.is_verified(chunk);
 
     pub fn verified_chunks(*self) -> usize {
         var n = 0usize;
@@ -199,33 +193,15 @@ impl MappedFlimg {
         n
     }
 
-    fn verify_chunk(*self, chunk: usize) -> !FlimgErr void {
-        return error FlimgErr.SectionOutOfBounds while chunk >= self.chunks.*;
-        return while self.is_verified(chunk);
-        let data = self.mapping.view();
-        let offset = self.first.* + chunk * FLIMG_VERIFY_CHUNK_BYTES;
-        let end = offset.saturating_add(FLIMG_VERIFY_CHUNK_BYTES).min(data.len());
-        let bytes = data.slice(offset, end).unwrap();
-        let expected = digest(data, FLIMG_PAGE_BYTES + chunk * 16usize);
-        return error FlimgErr.ChunkChecksumMismatch while checksum(bytes, false) != expected;
-        let bit = 1u64.wrapping_shl((chunk % 64usize).as(u32));
-        let _ = self.checked_bits[chunk / 64usize].fetch_or(bit, .release);
-    }
-
     pub fn view(*self, id: FlimgSectionId, start: usize, length: usize) -> &self !FlimgErr ReadView {
         let d = self.section(id);
         let n = d.byte_len.as(usize);
         return error FlimgErr.SectionOutOfBounds while start > n or length > n - start;
         let offset = d.offset.as(usize) + start;
-        let end = offset + length;
-        if length != 0usize and id.index() >= 2usize {
-            let lo = (offset - self.first.*) / FLIMG_VERIFY_CHUNK_BYTES;
-            let hi = (end - self.first.* - 1usize) / FLIMG_VERIFY_CHUNK_BYTES;
-            for i in lo..=hi {
-                self.verify_chunk(i)!;
-            }
+        self.mapping.checked(offset, length)! {
+            .ChunkChecksumMismatch => return error FlimgErr.ChunkChecksumMismatch,
+            _ => return error FlimgErr.SectionOutOfBounds,
         }
-        self.mapping.view().slice(offset, end).ok_or(FlimgErr.SectionOutOfBounds)
     }
 
     pub fn word(*self, id: FlimgSectionId, offset: usize) -> !FlimgErr u32 {

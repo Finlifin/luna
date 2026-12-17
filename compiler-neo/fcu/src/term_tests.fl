@@ -95,7 +95,7 @@ fn open_image(pool: *SemanticPool<>, images: Slice<MappedFlimg>, path: str) -> !
     var image = MappedFlimg.open(file.ref, Digest128.hash_str("terms"))!;
     image.decl_base = images.len().as(u32) * 2u32;
     var strings = luna_base.StringPool<>.new();
-    let lane = mapped_lane(file.ref, image.ref, images, image.decl_base, strings.ref)!;
+    let lane = mapped_lane(image.ref, images, image.decl_base, strings.ref)!;
     image.lane = 128u8 + images.len().as(u8);
     pool.mount_readonly_lane(image.lane, lane)! {
         _ => return error FlimgErr.InvalidTerm,
@@ -210,4 +210,47 @@ test imported_handles_follow_image_identity {
     std.fs.remove_file(c.as_str())! {
         _ => std.panic.panic("cleanup"),
     }
+}
+
+use fcu.Fcu;
+use luna_base.{PackageId, TargetSpec}
+
+test mapped_signature_checks_large_anchored_payload_only_on_demand {
+    let target = TargetSpec.host_x86_64_linux();
+    let path = std.fmt.format("/tmp/luna-anchor-{}.flimg", std.process.id());
+    let (key, owner) = do {
+        var source = Fcu<>.new(target);
+        let decl = source.ref.decls.add();
+        var args = Vec<TermId>.new();
+        for _ in 0usize..50000usize {
+            args.push(TermId.TY_U32);
+        }
+        let ty = source.ref.pool.application(RawTermTag.NOMINAL, decl, args.as_slice());
+        std.panic.assert(source.ref.decls.set_signature(decl, ty));
+        (source.export_flimg(PackageId.new(0u16).unwrap(), path.as_str()).unwrap(), decl)
+    }
+    var consumer = Fcu<>.new(target);
+    consumer.mount_upstream_flimg(path.as_str(), key).unwrap();
+    let image = consumer.image(128u8).unwrap();
+    let terms = image.section(.term_section);
+    let first = image.section(.import_table).offset;
+    let offset = terms.offset + 65536u64;
+    let chunk = ((offset - first) / 65536u64).as(usize);
+    std.panic.assert(not image.is_verified(chunk));
+
+    -- Replace the path without changing the inode owned by the consumer.
+    -- The two views must report independent verification outcomes.
+    var corrupted = std.fs.read_str(path.as_str()).unwrap();
+    corrupted[offset.as(usize)].* = 255u8;
+    publish_image(path.as_str(), corrupted.ref).unwrap();
+    var changed = Fcu<>.new(target);
+    changed.mount_upstream_flimg(path.as_str(), key).unwrap();
+    std.panic.assert(not changed.image(128u8).unwrap().is_verified(chunk));
+    std.panic.assert(changed.signature(owner) matches error FlimgErr.ChunkChecksumMismatch);
+    std.panic.assert(not changed.image(128u8).unwrap().is_verified(chunk));
+    let ty = consumer.signature(owner).unwrap().unwrap();
+    std.panic.assert(consumer.image(128u8).unwrap().is_verified(chunk));
+    std.panic.assert_eq(consumer.ref.pool.extra_word(ty, 49999usize), TermId.TY_U32.raw_u32());
+    std.panic.assert_eq(consumer.ref.pool.local_term_count(), 64usize);
+    std.fs.remove_file(path.as_str()).unwrap();
 }

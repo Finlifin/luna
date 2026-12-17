@@ -1,0 +1,123 @@
+{-
+    Shared immutable mapping with one acquire/release checksum bitmap.
+    The FCU authenticates the header and table first. Windows own a strong
+    reference and expose only bounded read views verified on demand.
+-}
+use encoding.PoolErr;
+use luna_base.{Blake3Hasher, Digest128}
+use mmap_kit.{Mapping, ReadView}
+use std.mem.Arc;
+use std.prelude.*;
+use std.sync.AtomicU64;
+
+struct Image {
+    bytes: Mapping,
+    table: usize,
+    first: usize,
+    width: usize,
+    count: usize,
+    checked: Vec<AtomicU64>,
+}
+
+pub struct MappedBytes {
+    image: Arc<Image>,
+    start: usize,
+    length: usize,
+}
+
+fn digest(view: ReadView) -> Digest128 {
+    var hash = Blake3Hasher.new();
+    var buf = Array<u8, 1024usize>.from_repeat(0u8);
+    var pos = 0usize;
+    while pos < view.len() {
+        let n = 1024usize.min(view.len() - pos);
+        for i in 0usize..n {
+            buf[i].* = view.get(pos + i).unwrap();
+        }
+        hash.write_bytes(buf.as_slice().slice(0usize, n).unwrap());
+        pos += n;
+    }
+    hash.finish_128()
+}
+
+fn mask(chunk: usize) -> u64 = 1u64.wrapping_shl((chunk % 64usize).as(u32));
+
+impl Image {
+    fn is_verified(*self, chunk: usize) -> bool {
+        return false while chunk >= self.count.*;
+        let bits = self.checked[chunk / 64usize].load(.acquire);
+        builtin.math.bit_and(bits, mask(chunk)) != 0u64
+    }
+
+    fn verify(*self, chunk: usize) -> !PoolErr void {
+        return error PoolErr.InvalidMapping while chunk >= self.count.*;
+        return while self.is_verified(chunk);
+        let start = self.first.* + chunk * self.width.*;
+        let end = start.saturating_add(self.width.*).min(self.bytes.len());
+        let sum = digest(self.bytes.view().slice(start, end).unwrap()).bytes;
+        let expected = self.table.* + 16usize * chunk;
+        for i in 0usize..16usize {
+            return error PoolErr.ChunkChecksumMismatch while self.bytes.get(expected + i) != sum[i].*;
+        }
+        let _ = self.checked[chunk / 64usize].fetch_or(mask(chunk), .release);
+    }
+}
+
+impl MappedBytes {
+    -- Exclusively for the original fully validated raw column provider.
+    fn raw(mapping: Mapping) -> Self {
+        let size = mapping.len();
+        Self.new(mapping, 0usize, size, 1usize).unwrap()
+    }
+
+    pub fn new(mapping: Mapping, table_offset: usize, first: usize, chunk_size: usize) -> !PoolErr Self {
+        let len = mapping.len();
+        return error PoolErr.InvalidMapping while first > len or table_offset > first or chunk_size == 0usize;
+        let n = len - first;
+        let chunks = n / chunk_size + (n % chunk_size != 0usize).select(1usize, 0usize);
+        return error PoolErr.InvalidMapping while chunks > (first - table_offset) / 16usize;
+        var checked = Vec<AtomicU64>.new();
+        for _ in 0usize..(chunks + 63usize) / 64usize {
+            checked.push(AtomicU64.new(0u64));
+        }
+        let image = Image { bytes: mapping, table: table_offset, first: first, width: chunk_size, count: chunks, checked: checked }
+        Self { image: Arc<Image>.new(image), start: 0usize, length: len }
+    }
+
+    -- Arc pins the owner while any window or borrowed view is live.
+    -- The descriptor and all columns are immutable. Only the atomic
+    -- checksum words are updated by readers.
+    fn owner(*self) -> *Image = unsafe { self.image.as_ptr() }
+
+    pub spec fn buffer(*self) -> MemoryView = self.image.pointee();
+
+    fn has_coverage(*self) -> bool = self.start.* >= self.owner().first.*;
+
+    pub fn len(*self) -> usize = self.length.*;
+
+    pub fn window(*self, start: usize, length: usize) -> !PoolErr Self
+    where
+        outcomes read(self, .heap) and write(.heap) and kill(self.buffer()) and system(),
+    {
+        return error PoolErr.InvalidMapping while start > self.length.* or length > self.length.* - start;
+        let base = self.start.* + start;
+        Self { image: Arc<Image>.as(Clone).clone(self.image), start: base, length: length }
+    }
+
+    pub fn is_verified(*self, chunk: usize) -> bool = self.owner().is_verified(chunk);
+
+    pub fn checked(*self, start: usize, length: usize) -> &self !PoolErr ReadView {
+        return error PoolErr.InvalidMapping while start > self.length.* or length > self.length.* - start;
+        let owner = self.owner();
+        let begin = self.start.* + start;
+        let end = begin + length;
+        if length != 0usize and end > owner.first.* {
+            let low = (begin.max(owner.first.*) - owner.first.*) / owner.width.*;
+            let high = (end - 1usize - owner.first.*) / owner.width.*;
+            for chunk in low..=high {
+                owner.verify(chunk)!;
+            }
+        }
+        owner.bytes.view().slice(begin, end).ok_or(PoolErr.InvalidMapping)
+    }
+}

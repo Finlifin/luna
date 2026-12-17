@@ -36,8 +36,13 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         }
     }
 
-    fn validate_ref(*self, word: u32) -> bool {
+    fn validate_ref(*self, word: u32) -> !PoolErr bool {
         let t? = TermId.from_raw(word) else { return false; }
+        if t.is_mmap_lane() {
+            return false while t.local_idx() < 64u32;
+            let _ = self.try_mapped_term(t.lane(), t.local_idx())!;
+            return true;
+        }
         self.contains(t)
     }
 
@@ -59,7 +64,7 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
             field(words, 3usize),
             field(words, 4usize),
         );
-        return error PoolErr.InvalidReference while data_is_term(tag) and not self.validate_ref(data);
+        return error PoolErr.InvalidReference while data_is_term(tag) and not (self.validate_ref(data)!);
         return error PoolErr.InvalidReference while data_is_decl(tag) and DeclId.new(data).is_none();
         return error PoolErr.InvalidReference while data_is_symbol(tag) and SymId.new(data).is_none();
         var cursor = Roles { tag: tag }
@@ -67,7 +72,7 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         for i in 0usize..words.len() {
             let raw = words[i].*;
             let kind = cursor.step(i, raw);
-            return error PoolErr.InvalidReference while kind == .term and not self.validate_ref(raw);
+            return error PoolErr.InvalidReference while kind == .term and not (self.validate_ref(raw)!);
             return error PoolErr.InvalidReference while kind == .symbol and SymId.new(raw).is_none();
             if kind == .decl {
                 ops += 1u32;
@@ -75,7 +80,7 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
             }
         }
         return error PoolErr.InvalidPayload while tag == RawTermTag.EFFECT_QUALIFIED and (cursor.next_op != words.len() or cursor.second != ops);
-        self.try_intern(tag, data, words, .local = local)
+        self.insert_term(tag, data, words, local)
     }
 
     pub fn intern_checked(

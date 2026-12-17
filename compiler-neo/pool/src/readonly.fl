@@ -1,18 +1,22 @@
 {-
-    The owner is the read-only mapping itself. No ReadView survives an
-    owner move. Little-endian columns are read in place with checked byte
-    accesses. The caller verifies the hot section checksum before mount.
+    The mapping and checksum bitmap are shared with the FCU. Static
+    images validate only their structural prefix on installation. A
+    checked handle validates reachable anchors before publishing them.
+    Raw lane providers retain eager validation of all rows and slots.
 -}
 use encoding.{Info, PoolErr, Roles, Word, data_is_decl, data_is_symbol, data_is_term, valid_shape}
 use luna_base.{DeclId, SymId}
+use mapped_bytes.MappedBytes;
 use mmap_kit.Mapping;
 use probe.term_capacity;
 use std.collections.HashMap;
 use std.prelude.*;
+use std.sync.AtomicU64;
 use term_ids.{RawTermTag, TermId}
 
 pub struct ReadonlyLane {
-    bytes: Mapping,
+    bytes: MappedBytes,
+    valid_rows: Vec<AtomicU64>,
     count: usize,
     data: usize,
     len: usize,
@@ -32,6 +36,7 @@ pub struct ReadonlyLane {
     capacity: usize,
 
     impl use @probe.probe;
+    impl use @validate_lane.validate_lane;
 }
 
 impl ReadonlyLane {
@@ -46,17 +51,71 @@ impl ReadonlyLane {
         .decl_imports: Vec<DeclId> = Vec<DeclId>.new(),
         .symbol_remap: Vec<SymId> = Vec<SymId>.new(),
     ) -> !PoolErr Self {
+        Self
+            .build(
+                MappedBytes.raw(bytes),
+                false,
+                count,
+                extra_count,
+                imports,
+                .indexed_prefix = indexed_prefix,
+                .decl_base = decl_base,
+                .decl_count = decl_count,
+                .decl_imports = decl_imports,
+                .symbol_remap = symbol_remap,
+            )
+    }
+
+    pub fn from_window(
+        bytes: MappedBytes,
+        count: usize,
+        extra_count: usize,
+        imports: Vec<TermId>,
+        .indexed_prefix: ?u32 = null,
+        .decl_base: u32 = 0u32,
+        .decl_count: usize = 2_147_483_648usize,
+        .decl_imports: Vec<DeclId> = Vec<DeclId>.new(),
+        .symbol_remap: Vec<SymId> = Vec<SymId>.new(),
+    ) -> !PoolErr Self {
+        return error PoolErr.InvalidMapping while indexed_prefix.is_none() or not bytes.has_coverage();
+        Self
+            .build(
+                bytes,
+                true,
+                count,
+                extra_count,
+                imports,
+                .indexed_prefix = indexed_prefix,
+                .decl_base = decl_base,
+                .decl_count = decl_count,
+                .decl_imports = decl_imports,
+                .symbol_remap = symbol_remap,
+            )
+    }
+
+    fn build(
+        bytes: MappedBytes,
+        deferred: bool,
+        count: usize,
+        extra_count: usize,
+        imports: Vec<TermId>,
+        .indexed_prefix: ?u32 = null,
+        .decl_base: u32 = 0u32,
+        .decl_count: usize = 2_147_483_648usize,
+        .decl_imports: Vec<DeclId> = Vec<DeclId>.new(),
+        .symbol_remap: Vec<SymId> = Vec<SymId>.new(),
+    ) -> !PoolErr Self {
         return error PoolErr.InvalidMapping while count < 64usize or count > 16_777_216usize or extra_count > u32.MAX.as(usize);
         let data = (count + 3usize) / 4usize * 4usize;
         let len = data + count * 4usize;
         let hashes = len + count * 4usize;
         let extra = hashes + count * 8usize;
-        return error PoolErr.InvalidMapping while extra + extra_count * 4usize > bytes.len();
+        return error PoolErr.InvalidMapping while extra > bytes.len() or extra_count > (bytes.len() - extra) / 4usize;
         let controls = extra + extra_count * 4usize;
         let cap = if indexed_prefix.is_some() { term_capacity(count - 64usize) } else { 0usize }
         if indexed_prefix is boundary? do {
             return error PoolErr.InvalidMapping while boundary < 64u32 or boundary.as(usize) > count;
-            return error PoolErr.InvalidMapping while controls + 16usize + cap * 5usize + 4usize != bytes.len();
+            return error PoolErr.InvalidMapping while bytes.len() - controls != 16usize + cap * 5usize + 4usize;
         }
         return error PoolErr.InvalidMapping while decl_imports.len() > 0x8000_0000usize or symbol_remap.len() > u32.MAX.as(usize);
         var import_slots = HashMap<u32, u32>.new();
@@ -70,7 +129,14 @@ impl ReadonlyLane {
             return error PoolErr.InvalidMapping while sym.is_empty_sym() != (i == 0usize);
             return error PoolErr.InvalidMapping while symbol_slots.insert(sym.raw_u32(), i.as(u32)).is_some();
         }
+        var valid_rows = Vec<AtomicU64>.new();
+        if deferred {
+            for _ in 0usize..(count + 63usize) / 64usize {
+                valid_rows.push(AtomicU64.new(0u64));
+            }
+        }
         var lane = Self {
+            valid_rows: valid_rows,
             controls: controls,
             capacity: cap,
             structural_end: indexed_prefix.unwrap_or(64u32),
@@ -90,6 +156,16 @@ impl ReadonlyLane {
             symbol_remap: symbol_remap,
             symbol_slots: symbol_slots,
         }
+        if cap != 0usize {
+            let boundary = lane.checked_word(lane.bytes.len() - 4usize)!;
+            return error PoolErr.InvalidMapping while boundary != lane.structural_end;
+        }
+        if deferred {
+            for i in 64usize..lane.structural_end.as(usize) {
+                lane.ensure_row(i)!;
+            }
+            return lane;
+        }
         for i in 64usize..count {
             lane.validate(i)!;
             let anchor = lane.anchored(i);
@@ -102,7 +178,6 @@ impl ReadonlyLane {
             }
         }
         if cap != 0usize {
-            return error PoolErr.InvalidMapping while lane.word(lane.bytes.len() - 4usize) != lane.structural_end;
             lane.check_index()!;
         }
         lane
@@ -128,21 +203,26 @@ impl ReadonlyLane {
 
     pub fn term_count(*self) -> usize = self.count.*;
 
-    fn word(*self, offset: usize) -> u32 {
-        let view = self.bytes.view();
-        let a = view.get(offset).unwrap().as(u32);
-        let b = view.get(offset + 1usize).unwrap().as(u32);
-        let c = view.get(offset + 2usize).unwrap().as(u32);
-        let d = view.get(offset + 3usize).unwrap().as(u32);
+    fn checked_word(*self, offset: usize) -> !PoolErr u32 {
+        let view = self.bytes.checked(offset, 4usize)!;
+        let a = view.get(0usize).unwrap().as(u32);
+        let b = view.get(1usize).unwrap().as(u32);
+        let c = view.get(2usize).unwrap().as(u32);
+        let d = view.get(3usize).unwrap().as(u32);
         a + b * 256u32 + c * 65_536u32 + d * 16_777_216u32
     }
+
+    -- Only use these accessors after ensuring each column in the row.
+    fn word(*self, offset: usize) -> u32 = self.checked_word(offset).unwrap();
+
+    fn byte(*self, index: usize) -> !PoolErr u8 = self.bytes.checked(index, 1usize)!.get(0usize).unwrap();
 
     fn raw(*self, index: usize) -> Info {
         let offset = self.hashes.* + index * 8usize;
         let low = self.word(offset).as(u64);
         let high = self.word(offset + 4usize).as(u64);
         Info {
-            tag: RawTermTag { raw: self.bytes.get(index).unwrap() },
+            tag: RawTermTag { raw: self.byte(index).unwrap() },
             data: self.word(self.data.* + index * 4usize),
             len: self.word(self.len.* + index * 4usize),
             hash: low + high * 4_294_967_296u64,
@@ -264,7 +344,7 @@ impl ReadonlyLane {
     }
 
     fn candidate(*self, lane: u8, i: u32, tag: RawTermTag, data: u32, words: Slice<u32>) -> ?TermId {
-        return null while self.bytes.get(i.as(usize)) != tag.raw;
+        return null while self.byte(i.as(usize)).unwrap() != tag.raw;
         let id = TermId.pack(lane, i).unwrap();
         let r = self.lookup(id).unwrap();
         return null while r.len.as(usize) != words.len();
@@ -278,7 +358,7 @@ impl ReadonlyLane {
         TermId.from_raw(self.remap(lane, i))
     }
 
-    fn find(*self, lane: u8, tag: RawTermTag, data: u32, words: Slice<u32>) -> ?TermId {
+    fn find(*self, lane: u8, tag: RawTermTag, data: u32, words: Slice<u32>) -> !PoolErr ?TermId {
         return self.probe(lane, tag, data, words) while self.capacity.* != 0usize;
 
         -- Raw in-memory lane providers may omit the on-disk index.

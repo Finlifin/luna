@@ -10,8 +10,10 @@ pub use worlds.{LayoutErr, LayoutWorld, NicheKind, TypeIdErr, TypeIdWorld, TypeL
 pub use abi.PoolTypeIdWorld;
 pub use encoding.{PoolErr, data_is_decl, data_is_symbol, data_is_term}
 pub use layout.{NominalKind, PoolLayoutWorld}
+pub use mapped_bytes.MappedBytes;
 pub use probe.{TermProbe, term_capacity}
 pub use readonly.ReadonlyLane;
 pub use views.{TermPayload, TermView, TermViewPayload, TermViewTag}
+use mapped_tests;
 use page_tests;
 use tests;

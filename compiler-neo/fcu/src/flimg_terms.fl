@@ -9,9 +9,7 @@ use flimg_writer.Section;
 use luna_base.{DeclId, DiskHandle, StringPool, SymId}
 use luna_pool.{RawTermTag, ReadonlyLane, SemanticPool, TermId, data_is_decl, data_is_symbol, data_is_term}
 use luna_pool.{TermProbe, term_capacity}
-use mmap_kit.Mapping;
 use ordered_map.OrderedMap;
-use std.fs.File;
 use std.mem.Allocator;
 use std.prelude.*;
 
@@ -307,7 +305,7 @@ impl TermPlan {
 }
 
 -- Resolve import-table Merkle keys while keeping the term columns mapped.
--- The second mapping borrows no descriptor address from the image Vec.
+-- Term and metadata readers share a pinned image and verification bitmap.
 fn resolve_import(data: mmap_kit.ReadView, offset: usize, images: Slice<MappedFlimg>) -> !FlimgErr usize {
     let key = key_at(data, offset);
     for i in 0usize..images.len() {
@@ -317,7 +315,7 @@ fn resolve_import(data: mmap_kit.ReadView, offset: usize, images: Slice<MappedFl
     error FlimgErr.MissingImport
 }
 
-fn mapped_lane(file: *File, image: *MappedFlimg, images: Slice<MappedFlimg>, decl_base: u32, strings: *StringPool<>) -> !FlimgErr ReadonlyLane {
+fn mapped_lane(image: *MappedFlimg, images: Slice<MappedFlimg>, decl_base: u32, strings: *StringPool<>) -> !FlimgErr ReadonlyLane {
     let record = image.section(.import_table);
     let data = image.view(.import_table, 0usize, record.byte_len.as(usize))!;
     return error FlimgErr.InvalidRecord while data.len() < 8usize;
@@ -350,17 +348,13 @@ fn mapped_lane(file: *File, image: *MappedFlimg, images: Slice<MappedFlimg>, dec
     return error FlimgErr.InvalidTerm while size < extra or (size - extra) % 4usize != 0usize;
     let tail = 16usize + term_capacity(n - 64usize) * 5usize + 4usize;
     return error FlimgErr.InvalidTerm while size < extra + tail;
-    let _ = image.view(.term_section, 0usize, size)!;
     let boundary = image.word(.term_section, size - 4usize)!;
-
-    -- The descriptor is the same open inode validated by MappedFlimg.
-    -- It is never reopened by path between validation and mapping.
-    let mapped = unsafe { Mapping.file(file, d.offset, size) }! {
-        _ => return error FlimgErr.IoFailed,
+    let mapped = image.mapping.window(d.offset.as(usize), size)! {
+        _ => return error FlimgErr.SectionOutOfBounds,
     }
     let symbols = image.map_symbols(strings)!;
     ReadonlyLane
-        .new(
+        .from_window(
             mapped,
             n,
             (size - extra - tail) / 4usize,
@@ -371,6 +365,15 @@ fn mapped_lane(file: *File, image: *MappedFlimg, images: Slice<MappedFlimg>, dec
             .decl_imports = decl_imports,
             .symbol_remap = symbols,
         )! {
+        .ChunkChecksumMismatch => return error FlimgErr.ChunkChecksumMismatch,
+        _ => return error FlimgErr.InvalidTerm,
+    }
+}
+
+fn decode_term(pool: *SemanticPool<.A = A, .allocator = a>, lane: u8, raw: u32) -> !FlimgErr TermId where A :- Allocator, quote a: lift *A {
+    pool.try_mapped_term(lane, raw)! {
+        .ChunkChecksumMismatch => return error FlimgErr.ChunkChecksumMismatch,
+        .InvalidLane or .InvalidReference => return error FlimgErr.InvalidHandle,
         _ => return error FlimgErr.InvalidTerm,
     }
 }

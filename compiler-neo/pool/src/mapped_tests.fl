@@ -1,0 +1,149 @@
+{-
+    Keep the anchor's payload on a separate 64 KiB chunk between the
+    prefix and the static index. Use real mappings and independent sums
+    so checking a view and checking a row exercise the same bitmap.
+-}
+use encoding.PoolErr;
+use luna_base.Digest128;
+use mapped_bytes.MappedBytes;
+use mmap_kit.Mapping;
+use pool.SemanticPool;
+use readonly.ReadonlyLane;
+use std.prelude.*;
+use term_ids.{RawTermTag, TermId}
+use tests.{indexed_image, put_word}
+
+const WIDTH: usize = 65536usize;
+const FIRST: usize = 48usize;
+const WORDS: usize = 33000usize;
+const PAYLOAD: usize = 1124usize + WIDTH;
+const TAIL: usize = 1124usize + WORDS * 4usize;
+const SIZE: usize = TAIL + 100usize;
+
+fn seal(data: Slice<u8>) {
+    for i in 0usize..3usize {
+        let start = FIRST + i * WIDTH;
+        let end = (start + WIDTH).min(data.len());
+        let digest = Digest128.hash_bytes(data.slice(start, end).unwrap()).bytes;
+        for j in 0usize..16usize {
+            data[i * 16usize + j].* = digest[j].*;
+        }
+    }
+}
+
+fn mapped(.corrupt: bool = false, .child: u32 = 64u32, .record: u32 = 65u32) -> MappedBytes {
+    let source = indexed_image();
+    let mapping = Mapping.anonymous(FIRST + SIZE).unwrap();
+    let data = mapping.writable().unwrap();
+    let section = data.slice(FIRST, FIRST + SIZE).unwrap();
+    for i in 0usize..1124usize {
+        section[i].* = source.get(i).unwrap();
+    }
+    put_word(section, 68usize + 260usize, (WIDTH / 4usize).as(u32));
+    put_word(section, PAYLOAD, 3u32);
+    put_word(section, PAYLOAD + 4usize, 1u32);
+    put_word(section, PAYLOAD + 8usize, child);
+    for i in 0usize..100usize {
+        section[TAIL + i].* = source.get(1136usize + i).unwrap();
+    }
+    for i in 0usize..16usize {
+        let at = 1168usize + 4usize * i;
+        if source.get(at) == 65u8 {
+            put_word(section, TAIL + 32usize + 4usize * i, record);
+        }
+    }
+    seal(data);
+    if corrupt {
+        section[PAYLOAD].* = 12u8;
+    }
+    MappedBytes.new(mapping, 0usize, FIRST, WIDTH).unwrap()
+}
+
+fn mount(pool: *SemanticPool<>, owner: *MappedBytes) {
+    let window = owner.window(FIRST, SIZE).unwrap();
+    let lane = ReadonlyLane.from_window(window, 66usize, WORDS, Vec<TermId>.new(), .indexed_prefix = 65u32).unwrap();
+    pool.mount_readonly_lane(128u8, lane)! {
+        _ => std.panic.panic("verified lane"),
+    }
+}
+
+test mapped_windows_share_verification_and_validate_anchor_payloads_on_demand {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        var pool = SemanticPool<>.new();
+        var owner = mapped();
+        let section = owner.window(FIRST, SIZE).unwrap();
+        let anchor = section.window(PAYLOAD, 12usize).unwrap();
+        std.panic.assert(not owner.is_verified(0usize));
+        std.panic.assert(not section.is_verified(1usize));
+        std.panic.assert(not anchor.is_verified(2usize));
+        std.panic.assert(anchor.window(11usize, 2usize) matches error PoolErr.InvalidMapping);
+        std.panic.assert(section.checked(1usize, u64.MAX.as(usize)) matches error PoolErr.InvalidMapping);
+        std.panic.assert_eq(anchor.checked(12usize, 0usize).unwrap().len(), 0usize);
+        mount(pool.ref, owner.ref);
+        std.panic.assert(owner.is_verified(0usize));
+        std.panic.assert(not owner.is_verified(1usize));
+        std.panic.assert(owner.is_verified(2usize));
+        let child = pool.try_mapped_term(128u8, 64u32).unwrap();
+        std.panic.assert(not owner.is_verified(1usize));
+        let term = pool.try_mapped_term(128u8, 65u32).unwrap();
+        std.panic.assert(owner.is_verified(1usize));
+        std.panic.assert(anchor.is_verified(1usize));
+        std.panic.assert_eq(anchor.checked(0usize, 4usize).unwrap().get(0usize), 3u8);
+        std.panic.assert_eq(pool.extra_word(term, 2usize), child.raw_u32());
+        let payload = [3u32, 1u32, child.raw_u32()];
+        std.panic.assert_eq(pool.intern_checked(RawTermTag.NORMAL_FORM_TYPE, 0u32, payload.as_slice()).unwrap(), term);
+        std.panic.assert_eq(pool.local_term_count(), 64usize);
+    }
+}
+
+test corrupt_anchor_is_not_a_miss_or_a_published_handle {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        var pool = SemanticPool<>.new();
+        var owner = mapped(.corrupt = true);
+        mount(pool.ref, owner.ref);
+        let child = pool.try_mapped_term(128u8, 64u32).unwrap();
+        let payload = [3u32, 1u32, child.raw_u32()];
+        std.panic.assert(pool.intern_checked(RawTermTag.NORMAL_FORM_TYPE, 0u32, payload.as_slice()) matches error PoolErr.ChunkChecksumMismatch);
+        std.panic.assert_eq(pool.local_term_count(), 64usize);
+        std.panic.assert(pool.try_mapped_term(128u8, 65u32) matches error PoolErr.ChunkChecksumMismatch);
+        std.panic.assert(pool.mapped_term(128u8, 65u32).is_none());
+        std.panic.assert(not owner.is_verified(1usize));
+        std.panic.assert(owner.checked(FIRST + WIDTH - 1usize, 2usize) matches error PoolErr.ChunkChecksumMismatch);
+        std.panic.assert(not owner.is_verified(1usize));
+    }
+}
+
+test mapped_terms_reject_cycles_even_with_matching_page_digests {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        var pool = SemanticPool<>.new();
+        var owner = mapped(.child = 65u32);
+        mount(pool.ref, owner.ref);
+        std.panic.assert(pool.try_mapped_term(128u8, 65u32) matches error PoolErr.InvalidReference);
+        std.panic.assert(owner.is_verified(1usize));
+        std.panic.assert(pool.try_mapped_term(128u8, 65u32) matches error PoolErr.InvalidReference);
+        std.panic.assert(MappedBytes.new(Mapping.anonymous(32usize).unwrap(), 0usize, 0usize, WIDTH) matches error PoolErr.InvalidMapping);
+        std.panic.assert(MappedBytes.new(Mapping.anonymous(32usize).unwrap(), 0usize, 32usize, 0usize) matches error PoolErr.InvalidMapping);
+    }
+}
+
+fn mount_temporary_owner(pool: *SemanticPool<>) {
+    var owner = mapped();
+    mount(pool, owner.ref);
+}
+
+test mounted_lane_pins_the_image_and_checks_candidate_indices {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        var pool = SemanticPool<>.new();
+        mount_temporary_owner(pool.ref);
+        let anchor = pool.try_mapped_term(128u8, 65u32).unwrap();
+        std.panic.assert_eq(pool.extra_word(anchor, 0usize), 3u32);
+        var other = SemanticPool<>.new();
+        var owner = mapped(.record = 66u32);
+        mount(other.ref, owner.ref);
+        let child = other.try_mapped_term(128u8, 64u32).unwrap();
+        let payload = [3u32, 1u32, child.raw_u32()];
+        std.panic.assert(other.intern_checked(RawTermTag.NORMAL_FORM_TYPE, 0u32, payload.as_slice()) matches error PoolErr.InvalidMapping);
+        std.panic.assert_eq(other.local_term_count(), 64usize);
+        std.panic.assert(other.try_mapped_term(128u8, 65u32) matches error PoolErr.InvalidMapping);
+    }
+}

@@ -9,7 +9,7 @@ use decl_table.DeclMeta;
 use flimg.FlimgErr;
 use flimg_reader.{MappedFlimg, uint}
 use flimg_swiss.{Swiss, export_hash}
-use flimg_terms.TermPlan;
+use flimg_terms.{TermPlan, decode_term}
 use flimg_writer.Section;
 use luna_base.{DeclId, Digest128, ExtraSlice, StringPool, SymId}
 use luna_pool.{NicheKind, NominalKind, SemanticPool, TermId, TypeLayout}
@@ -202,7 +202,7 @@ impl:decl_access MappedFlimg {
         let v = self.decl_view(index)!;
         let raw = col(v, 3usize);
         return null while raw == u32.MAX;
-        pool.mapped_term(self.lane.*, raw).ok_or(FlimgErr.InvalidHandle)!
+        decode_term(pool, self.lane.*, raw)!
     }
 
     pub fn field_type(
@@ -215,7 +215,7 @@ impl:decl_access MappedFlimg {
         return error FlimgErr.InvalidHandle while i >= r.len_usize();
         let start = self.section(.decl_table).entry_count.as(usize) * STRIDE;
         let raw = self.word(.decl_table, start + (r.start_usize() + i) * 4usize)!;
-        pool.mapped_term(self.lane.*, raw).ok_or(FlimgErr.InvalidHandle)
+        decode_term(pool, self.lane.*, raw)
     }
 
     pub fn associated(

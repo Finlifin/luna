@@ -206,11 +206,12 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
         let end = base.checked_add(count.as(u32)).ok_or(FlimgErr.ImageTooLarge)!;
         img.lane = 128u8 + self.mounted_images.len().as(u8);
         img.decl_base = base;
-        let lane = mapped_lane(file.ref, img.ref, self.mounted_images.as_slice(), base, self.strings)!;
+        let lane = mapped_lane(img.ref, self.mounted_images.as_slice(), base, self.strings)!;
         self.mounted_images.try_reserve(1usize)! {
             _ => return error FlimgErr.ImageTooLarge,
         }
         self.pool.mount_readonly_lane(img.lane, lane)! {
+            .ChunkChecksumMismatch => return error FlimgErr.ChunkChecksumMismatch,
             _ => return error FlimgErr.InvalidTerm,
         }
         self.mounted_images.try_push(img)! {

@@ -5,7 +5,7 @@
 use flimg.FlimgErr;
 use flimg_reader.{MappedFlimg, uint}
 use flimg_swiss.{Swiss, impl_hash}
-use flimg_terms.TermPlan;
+use flimg_terms.{TermPlan, decode_term}
 use flimg_writer.Section;
 use impl_index.{BLANKET, FrozenImplIndex, Head, ImplEntry, ImplPhase, ImplRequirement, NAMED}
 use luna_base.{DeclId, ExtraSlice, SymId}
@@ -171,7 +171,7 @@ impl:impl_access MappedFlimg {
         ImplEntry {
             impl_decl: pool.mapped_decl(lane, get(data, 0usize)).ok_or(FlimgErr.InvalidHandle)!,
             trait_decl: pool.mapped_decl(lane, get(data, 1usize)).ok_or(FlimgErr.InvalidHandle)!,
-            subject: pool.mapped_term(lane, get(data, 2usize)).ok_or(FlimgErr.InvalidHandle)!,
+            subject: decode_term(pool, lane, get(data, 2usize))!,
             phase: phase,
             priority: get(data, 4usize),
             precision: get(data, 5usize),
@@ -189,7 +189,7 @@ impl:impl_access MappedFlimg {
         let layout = self.slabs()!;
         return error FlimgErr.InvalidHandle while index >= layout.params;
         let value = self.word(.impl_swiss_table, layout.terms + 4usize * index)!;
-        pool.mapped_term(self.lane.*, value).ok_or(FlimgErr.InvalidHandle)
+        decode_term(pool, self.lane.*, value)
     }
 
     pub fn impl_requirement(
@@ -201,11 +201,11 @@ impl:impl_access MappedFlimg {
         return error FlimgErr.InvalidHandle while index >= layout.constraints;
         let data = self.view(.impl_swiss_table, layout.reqs + 12usize * index, 12usize)!;
         let lane = self.lane.*;
-        let left = pool.mapped_term(lane, get(data, 1usize)).ok_or(FlimgErr.InvalidHandle)!;
+        let left = decode_term(pool, lane, get(data, 1usize))!;
         let right = get(data, 2usize);
         get(data, 0usize) match {
-            0u32 => .equal(left, pool.mapped_term(lane, right).ok_or(FlimgErr.InvalidHandle)!),
-            1u32 => .unequal(left, pool.mapped_term(lane, right).ok_or(FlimgErr.InvalidHandle)!),
+            0u32 => .equal(left, decode_term(pool, lane, right)!),
+            1u32 => .unequal(left, decode_term(pool, lane, right)!),
             2u32 => .satisfies(left, pool.mapped_decl(lane, right).ok_or(FlimgErr.InvalidHandle)!),
             _ => return error FlimgErr.InvalidRecord,
         }

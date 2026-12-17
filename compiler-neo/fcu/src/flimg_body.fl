@@ -5,7 +5,7 @@
 -}
 use flimg.FlimgErr;
 use flimg_reader.{MappedFlimg, uint}
-use flimg_terms.TermPlan;
+use flimg_terms.{TermPlan, decode_term}
 use flimg_writer.Section;
 use luna_base.{DeclId, SymId}
 use luna_body_ir.{BodyIr, BodyWordSink}
@@ -232,7 +232,7 @@ impl MappedBody {
         let n = self.expr_count()!;
         return error FlimgErr.InvalidHandle while index >= n;
         let raw = self.word(32usize + 3usize * n + index)!;
-        let core? = pool.mapped_term(self.lane, raw) else { return error FlimgErr.InvalidHandle; }
+        let core = decode_term(pool, self.lane, raw)!;
         let k = self.word(7usize)!;
         return TypeRef.pure_core(core) while k == 0u32;
         return error FlimgErr.InvalidRecord while k.as(usize) != n;

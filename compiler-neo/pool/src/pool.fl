@@ -105,9 +105,10 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         var image = incoming;
         for i in 0usize..image.imports.len() {
             let id = image.imports.get(i).unwrap();
-            return error PoolErr.InvalidReference while not self.contains(id);
             if id.is_mmap_lane() {
-                image.ref.imports[i].* = self.mapped_term(id.lane(), id.local_idx()).unwrap();
+                image.ref.imports[i].* = self.try_mapped_term(id.lane(), id.local_idx())!;
+            } else {
+                return error PoolErr.InvalidReference while not self.contains(id);
             }
         }
         self.install_lane(0usize, lane, image)
@@ -136,7 +137,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
     -- Images are installed between compilations. Only the small structural
     -- prefix can have an equivalent term in a sibling package. Anchored
     -- rows are addressed directly in the mapping even after relocation.
-    fn canonicalize_prefix(*self, lane: u8, image: *ReadonlyLane) -> !AllocErr void {
+    fn canonicalize_prefix(*self, lane: u8, image: *ReadonlyLane) -> ![AllocErr, PoolErr] void {
         let n = image.structural_end.*.as(usize);
         var words = Vec<u32, .A = A, .allocator = alloc>.new();
         for i in 64usize..n {
@@ -148,12 +149,12 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
                 let kind = roles.step(j, image.raw_extra(row, j));
                 words.try_push(image.read(id, j, kind).unwrap())!;
             }
-            let canonical = self.existing_term(row.tag, row.data, words.as_slice(), lane).unwrap_or(id);
+            let canonical = self.existing_term(row.tag, row.data, words.as_slice(), lane)!.unwrap_or(id);
             image.structural_remap.try_push(canonical)!;
         }
     }
 
-    fn existing_term(*self, tag: RawTermTag, data: u32, words: Slice<u32>, current: u8) -> ?TermId {
+    fn existing_term(*self, tag: RawTermTag, data: u32, words: Slice<u32>, current: u8) -> !PoolErr ?TermId {
         if words.is_empty() {
             if reserved_id(tag, data) is known? do {
                 return known;
@@ -188,6 +189,9 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         let guard = self.mounts.read();
         let index = self.mount_index[(lane - 128u8).as(usize)].*.as(usize);
         let image? = self.mounted.get_ref(index) else { return null; }
+        image.ensure_row(id.local_idx().as(usize))! {
+            _ => return null,
+        }
         image.lookup(id)
     }
 
@@ -235,13 +239,18 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         self.read_word(id, r, index, self.word_role(id, r, index))
     }
 
-    pub fn mapped_term(*self, lane: u8, disk: u32) -> ?TermId {
-        return null while lane < 128u8 or lane == 255u8;
+    pub fn mapped_term(*self, lane: u8, disk: u32) -> ?TermId = self.try_mapped_term(lane, disk).ok();
+
+    pub fn try_mapped_term(*self, lane: u8, disk: u32) -> !PoolErr TermId {
+        return error PoolErr.InvalidLane while lane < 128u8 or lane == 255u8;
         let guard = self.mounts.read();
         let index = self.mount_index[(lane - 128u8).as(usize)].*.as(usize);
-        let image? = self.mounted.get_ref(index) else { return null; }
-        return null while not image.valid_ref(disk, image.term_count());
-        TermId.from_raw(image.remap(lane, disk))
+        let image? = self.mounted.get_ref(index) else { return error PoolErr.InvalidLane; }
+        return error PoolErr.InvalidReference while not image.valid_ref(disk, image.term_count());
+        if disk >= 64u32 and disk < 0x8000_0000u32 {
+            image.ensure_row(disk.as(usize))!;
+        }
+        TermId.from_raw(image.remap(lane, disk)).ok_or(PoolErr.InvalidReference)
     }
 
     pub fn mapped_decl(*self, lane: u8, disk: u32) -> ?DeclId {
@@ -282,7 +291,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         self.word_role(id, r, index) == .symbol
     }
 
-    fn mounted_term(*self, tag: RawTermTag, data: u32, words: Slice<u32>) -> ?TermId {
+    fn mounted_term(*self, tag: RawTermTag, data: u32, words: Slice<u32>) -> !PoolErr ?TermId {
         let guard = self.mounts.read();
         return null while self.mounted.is_empty();
         for i in 0usize..127usize {
@@ -290,7 +299,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
             continue while index == 255u8;
             let lane = i.as(u8) + 128u8;
             let image = self.mounted.get_ref(index.as(usize)).unwrap();
-            if image.find(lane, tag, data, words) is id? do {
+            if (image.find(lane, tag, data, words)!) is id? do {
                 return id;
             }
         }
@@ -330,7 +339,17 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         hash.finish()
     }
 
+    -- Trusted construction requires a healthy session. Input-facing
+    -- paths use intern_checked to recover the original mapping error.
     pub fn try_intern(*self, tag: RawTermTag, data: u32, words: Slice<u32>, .local: PoolLocal = PoolLocal { lane: 0u8 }) -> !AllocErr TermId {
+        self.insert_term(tag, data, words, local)! {
+            AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+            AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+            _ => std.panic.panic("invalid mapped term index during trusted construction"),
+        }
+    }
+
+    fn insert_term(*self, tag: RawTermTag, data: u32, words: Slice<u32>, local: PoolLocal) -> ![AllocErr, PoolErr] TermId {
         if words.is_empty() {
             if reserved_id(tag, data) is found? do {
                 return found;
@@ -345,7 +364,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
             return id while self.matches_key(id, tag, data, words);
             cursor = self.lanes.get_ref(id.lane().as(usize)).unwrap().next(id);
         }
-        if self.mounted_term(tag, data, words) is hit? do {
+        if (self.mounted_term(tag, data, words)!) is hit? do {
             return hit;
         }
         shard.reserve()!;

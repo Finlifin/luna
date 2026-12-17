@@ -14,6 +14,7 @@ pub enum PoolErr {
     InvalidPayload,
     InvalidReference,
     InvalidMapping,
+    ChunkChecksumMismatch,
     LocalHandle,
 }
 

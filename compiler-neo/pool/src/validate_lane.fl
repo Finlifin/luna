@@ -1,0 +1,79 @@
+{-
+    Validate mapped rows on first use, including their local descendants.
+    The wire order is topological, so DFS can only descend to smaller
+    indices. The ready bit covers payload bounds, roles, references,
+    anchor placement, index membership and the full reachable subgraph.
+-}
+use encoding.{Info, PoolErr, Roles, data_is_term}
+use readonly.ReadonlyLane;
+use std.prelude.*;
+
+struct Frame {
+    index: usize,
+    row: Info,
+    roles: Roles,
+    pos: usize = 0usize,
+}
+
+fn bit(index: usize) -> u64 = 1u64.wrapping_shl((index % 64usize).as(u32));
+
+impl:validate_lane ReadonlyLane {
+    fn ready(*self, index: usize) -> bool {
+        let flags = self.valid_rows[index / 64usize].load(.acquire);
+        builtin.math.bit_and(flags, bit(index)) != 0u64
+    }
+
+    fn open_row(*self, index: usize) -> !PoolErr Frame {
+        let _ = self.bytes.checked(index, 1usize)!;
+        let _ = self.bytes.checked(self.data.* + index * 4usize, 4usize)!;
+        let _ = self.bytes.checked(self.len.* + index * 4usize, 4usize)!;
+        let _ = self.bytes.checked(self.hashes.* + index * 8usize, 8usize)!;
+        let row = self.raw(index);
+        let start = row.data.as(usize);
+        let n = row.len.as(usize);
+        if n > 0usize {
+            return error PoolErr.InvalidPayload while start > self.extra_count.* or n > self.extra_count.* - start;
+            let _ = self.bytes.checked(self.extra.* + start * 4usize, n * 4usize)!;
+        }
+        self.validate(index)!;
+        return error PoolErr.InvalidMapping while self.anchored(index) != (index >= self.structural_end.*.as(usize));
+        self.require_slot(index)!;
+        Frame { index: index, row: row, roles: Roles { tag: row.tag } }
+    }
+
+    fn next_child(*self, frame: *Frame) -> ?usize {
+        let row = frame.row.*;
+        if data_is_term(row.tag) and frame.pos.* == 0usize {
+            frame.pos.* = 1usize;
+            let raw = row.data;
+            return raw.as(usize) while raw >= 64u32 and raw < 0x8000_0000u32;
+        }
+        while frame.pos.* < row.len.as(usize) {
+            let j = frame.pos.*;
+            frame.pos.* += 1usize;
+            let raw = self.raw_extra(row, j);
+            continue while frame.roles.step(j, raw) != .term;
+            return raw.as(usize) while raw >= 64u32 and raw < 0x8000_0000u32;
+        }
+        null
+    }
+
+    fn ensure_row(*self, index: usize) -> !PoolErr void {
+        return error PoolErr.InvalidReference while index < 64usize or index >= self.count.*;
+        return while self.valid_rows.is_empty() or self.ready(index);
+        var parents = Vec<Frame>.new();
+        var top = self.open_row(index)!;
+        while true {
+            if self.next_child(top.ref) is child? do {
+                continue while self.ready(child);
+                parents.push(top);
+                top = self.open_row(child)!;
+                continue;
+            }
+            let i = top.index;
+            let _ = self.valid_rows[i / 64usize].fetch_or(bit(i), .release);
+            let parent? = parents.pop() else { break; }
+            top = parent;
+        }
+    }
+}

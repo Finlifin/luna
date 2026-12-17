@@ -98,20 +98,49 @@ impl:probe ReadonlyLane {
         probe.finish()
     }
 
+    fn control(*self, slot: usize) -> !PoolErr u8 {
+        let first = self.controls.*;
+        let ctrl = self.byte(first + slot)!;
+        return error PoolErr.InvalidMapping while ctrl > EMPTY;
+        return error PoolErr.InvalidMapping while slot < 16usize and (self.byte(first + self.capacity.* + slot)!) != ctrl;
+        ctrl
+    }
+
+    fn occupant(*self, slot: usize) -> !PoolErr usize {
+        let offset = self.controls.* + self.capacity.* + 16usize + 4usize * slot;
+        let index = self.checked_word(offset)!.as(usize);
+        return error PoolErr.InvalidMapping while index < 64usize or index >= self.count.*;
+        index
+    }
+
+    -- A handle obtained from a declaration must be reachable through
+    -- the same index as an equivalent freshly interned structural key.
+    fn require_slot(*self, index: usize) -> !PoolErr void {
+        let hash = self.probe_disk(index);
+        let cap = self.capacity.*;
+        var pos = hash.as(usize) % cap;
+        for _ in 0usize..cap {
+            let ctrl = self.control(pos)!;
+            return error PoolErr.InvalidMapping while ctrl == EMPTY;
+            if ctrl == hash'bitvec[57..64].as(u8) and (self.occupant(pos)!) == index {
+                return;
+            }
+            pos = (pos + 1usize) % cap;
+        }
+        error PoolErr.InvalidMapping
+    }
+
     fn checked_slot(*self, slot: usize) -> !PoolErr void {
         let cap = self.capacity.*;
-        let first = self.controls.*;
-        let ctrl = self.bytes.get(first + slot).unwrap();
-        return error PoolErr.InvalidMapping while slot < 16usize and self.bytes.get(first + cap + slot) != ctrl;
+        let ctrl = self.control(slot)!;
         return while ctrl == EMPTY;
-        let i = self.word(first + cap + 16usize + 4usize * slot).as(usize);
-        return error PoolErr.InvalidMapping while i < 64usize or i >= self.count.*;
+        let i = self.occupant(slot)!;
         let hash = self.probe_disk(i);
         return error PoolErr.InvalidMapping while hash'bitvec[57..64].as(u8) != ctrl;
         var start = hash.as(usize) % cap;
         while start != slot {
-            return error PoolErr.InvalidMapping while self.bytes.get(first + start) == EMPTY;
-            return error PoolErr.InvalidMapping while self.word(first + cap + 16usize + 4usize * start).as(usize) == i;
+            return error PoolErr.InvalidMapping while (self.control(start)!) == EMPTY;
+            return error PoolErr.InvalidMapping while (self.occupant(start)!).as(usize) == i;
             start = (start + 1usize) % cap;
         }
     }
@@ -120,14 +149,14 @@ impl:probe ReadonlyLane {
         var filled = 0usize;
         for i in 0usize..self.capacity.* {
             self.checked_slot(i)!;
-            if self.bytes.get(self.controls.* + i) != EMPTY {
+            if (self.control(i)!) != EMPTY {
                 filled += 1usize;
             }
         }
         return error PoolErr.InvalidMapping while filled != self.count.* - 64usize;
     }
 
-    fn probe(*self, lane: u8, tag: RawTermTag, data: u32, words: Slice<u32>) -> ?TermId {
+    fn probe(*self, lane: u8, tag: RawTermTag, data: u32, words: Slice<u32>) -> !PoolErr ?TermId {
         var key = TermProbe.new(tag, words.len().as(u32), self.structural_end.*);
         if words.is_empty() {
             key.push_live(lane, self, data);
@@ -142,8 +171,14 @@ impl:probe ReadonlyLane {
         var pos = hash.as(usize) % cap;
         for _ in 0usize..cap / 16usize {
             var bytes = Array<u8, 16usize>.from_repeat(0u8);
+            let view = self.bytes.checked(first + pos, 16usize)!;
             for i in 0usize..16usize {
-                bytes[i].* = self.bytes.get(first + pos + i).unwrap();
+                let observed = view.get(i).unwrap();
+                return error PoolErr.InvalidMapping while observed > EMPTY;
+                if pos + i >= cap {
+                    return error PoolErr.InvalidMapping while (self.byte(first + (pos + i - cap))!) != observed;
+                }
+                bytes[i].* = observed;
             }
             let group = Group.from_slice(bytes.as_slice()).unwrap();
             let end = group.eq(Group.splat(EMPTY)).first_set().unwrap_or(16usize);
@@ -151,14 +186,18 @@ impl:probe ReadonlyLane {
             for j in start.min(end)..end {
                 continue while bytes[j].* != ctrl;
                 let slot = (pos + j) % cap;
-                let i = self.word(first + cap + 16usize + 4usize * slot);
-                if self.candidate(lane, i, tag, data, words) is id? do {
+                let i = self.occupant(slot)!;
+                self.ensure_row(i)!;
+                if not self.valid_rows.is_empty() {
+                    self.checked_slot(slot)!;
+                }
+                if self.candidate(lane, i.as(u32), tag, data, words) is id? do {
                     return id;
                 }
             }
             return null while end < 16usize;
             pos = (pos + 16usize) % cap;
         }
-        null
+        error PoolErr.InvalidMapping
     }
 }
