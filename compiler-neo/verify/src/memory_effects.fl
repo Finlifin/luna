@@ -287,48 +287,108 @@ fn initial(fc: *Fcu<>, body: *BodyIr<>) -> !VerifyErr DependencyGraph {
     start
 }
 
+-- A straight-line successor takes ownership of the predecessor state.
+-- Only join points retain a copy between visits. Build a dispatch chain
+-- per site once to avoid rescanning the cleanup plan at every expression.
+struct FlowTable {
+    incoming: Vec<?DependencyGraph> = Vec<?DependencyGraph>.new(),
+    degree: Vec<u8> = Vec<u8>.new(),
+    first: Vec<?usize> = Vec<?usize>.new(),
+    next: Vec<?usize> = Vec<?usize>.new(),
+}
+
+impl FlowTable {
+    fn new(cfg: *Cfg, count: usize, sites: Slice<CleanupSite>) -> !VerifyErr Self {
+        var table = Self {}
+        for _ in 0usize..count {
+            table.incoming.push(null);
+            table.degree.push(0u8);
+            table.first.push(null);
+        }
+        table.degree.set(cfg.entry.*.index(), 1u8);
+        for i in 0usize..count {
+            let list = cfg.outgoing(ExprId.new(i.as(u32)).unwrap());
+            for j in 0usize..list.len() {
+                let target = list[j].to.*.index();
+                table.degree.set(target, table.degree.get(target).unwrap().saturating_add(1u8));
+            }
+        }
+        for _ in 0usize..sites.len() {
+            table.next.push(null);
+        }
+        var i = sites.len();
+        while i > 0usize {
+            i -= 1usize;
+            let p = sites[i].site_expr.*.index();
+            return error VerifyErr.CfgMalformed while p >= count;
+            table.next.set(i, table.first.get(p).unwrap());
+            table.first.set(p, i);
+        }
+        table
+    }
+
+    fn take_state(*self, i: usize) -> !VerifyErr DependencyGraph {
+        if self.degree.get(i).unwrap() == 1u8 {
+            let old = self.incoming.replace(i, null).unwrap();
+            let state? = old else { return error VerifyErr.CfgMalformed; }
+            return state;
+        }
+        let input = self.incoming.get_ref(i).unwrap();
+        let state? = input else { return error VerifyErr.CfgMalformed; }
+        state.copy()
+    }
+
+    fn dispatch(*self, work: *Worklist<>, edges: Slice<cfg.Edge>, state: DependencyGraph) {
+        if edges.len() == 1usize {
+            let next = edges[0usize].to.*.index();
+            if self.degree.get(next).unwrap() == 1u8 {
+                self.incoming.set(next, state);
+                let _ = work.schedule(next).unwrap();
+                return;
+            }
+        }
+        for j in 0usize..edges.len() {
+            let next = edges[j].to.*.index();
+            let old = self.incoming.get_ref(next).unwrap();
+            if old is prior? do {
+                continue while not prior.join(state.ref);
+            } else {
+                let copy = state.copy();
+                self.incoming.set(next, copy);
+            }
+            let _ = work.schedule(next).unwrap();
+        }
+    }
+}
+
 fn run_flow(ctx: *Analysis, cfg: *Cfg, sites: Slice<CleanupSite>) -> !VerifyErr void {
     let body = ctx.body.*;
     let fc = ctx.fc.*;
     let count = body.expr_count();
     let entry = cfg.entry.*.index();
-    let mutability_budget = 64usize * count + 1024usize;
+    let budget = 64usize * count + 1024usize;
     var visits = 0usize;
-    var incoming = Vec<?DependencyGraph>.new();
+    var table = FlowTable.new(cfg, count, sites)!;
     var work = Worklist<>.new(count);
     for _ in 0usize..count {
-        incoming.push(null);
         ctx.output.callsite_behaviors.push(0u32);
     }
-    let start = initial(fc, body)!;
-    let _ = incoming.replace(entry, start);
+    table.incoming.set(entry, initial(fc, body)!);
     let _ = work.schedule(entry).unwrap();
     while work.pop() is i? do {
         let id = ExprId.new(i.as(u32)).unwrap();
         visits += 1usize;
-        return error VerifyErr.MemoryBudgetExceeded(id) while visits > mutability_budget;
-        let input = incoming.get_ref(i).unwrap();
-        let some? = input else { return error VerifyErr.CfgMalformed; }
-        var state = some.copy();
+        return error VerifyErr.MemoryBudgetExceeded(id) while visits > budget;
+        var state = table.take_state(i)!;
         ctx.step(state.ref, id)!;
-        for j in 0usize..sites.len() {
+        var cleanup = table.first.get(i).unwrap();
+        while cleanup is j? do {
             let site = sites[j].*;
-            continue while site.site_expr != id;
+            cleanup = table.next.get(j).unwrap();
             let wi? = site.witness else { continue; }
             implicit_drop(fc, body, ctx.oracle.*, ctx.output.resources, state.ref, ctx.output.calls, site, wi)!;
         }
-        let edges = cfg.outgoing(id);
-        for j in 0usize..edges.len() {
-            let next = edges[j].to.*.index();
-            let old = incoming.get_ref(next).unwrap();
-            if old is prior? do {
-                continue while not prior.join(state.ref);
-            } else {
-                let copy = state.copy();
-                let _ = incoming.replace(next, copy);
-            }
-            let _ = work.schedule(next).unwrap();
-        }
+        table.dispatch(work.ref, cfg.outgoing(id), state);
     }
 }
 
@@ -353,6 +413,7 @@ fn analyze(fc: *Fcu<>, body: *BodyIr<>, cfg: *Cfg, oracle: *Oracle, sites: Slice
     let output = MemoryEffects { resources: resources, calls: Behavior.identity(), callsite_behaviors: Vec<u32>.new() }
     var ctx = Analysis { fc: fc, body: body, oracle: oracle, output: output }
     run_flow(ctx.ref, cfg, sites)!;
+    conformance.check_method(fc, id, body.root.*.ok_or(VerifyErr.CfgMalformed)!, ctx.ref.output.resources)!;
     ctx.output
 }
 

@@ -93,7 +93,10 @@ impl Draft {
     fn from_declaration(fc: *Fcu<>, id: DeclId) -> !VerifyErr Self {
         let sig = Signature.read(fc, id)!;
         var d = Self { behavior: Behavior { purity: sig.pure_call.select(4u8, 0u8), stack: null } }
-        if fc.decls.contract_words(id) is words? do {
+        let contract = fc.contract_words(id)! {
+            _ => return error VerifyErr.CfgMalformed,
+        }
+        if contract is words? do {
             d.decode(words.as_slice())!;
         }
         var explicit = false;

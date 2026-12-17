@@ -64,6 +64,16 @@ impl DropTarget {
         return p while p.root != .env_param;
         let plan = witness_env(body, self.witness, p.ordinal)!;
         if plan is source? do {
+            -- The delivery plan names a retrievable value. Its identity
+            -- retains a field projection even for a plain local load.
+            if source is .from_local_value(slot) do {
+                if pool.env_atom(self.env, p.ordinal.as(usize)) is atom? do {
+                    if atom.kind == .field_proj and slot == atom.payload_a {
+                        let projected = atom_origin(body, atom, self.at)!;
+                        return p.rebase(projected.ok_or(VerifyErr.MissingWitness)!, self.at)!;
+                    }
+                }
+            }
             let mapped = delivery_origin(body, source)!;
             let base? = mapped else { return null; }
             return p.rebase(base, self.at)!;
@@ -216,4 +226,53 @@ test implicit_drop_relocates_env_not_receiver {
     std.panic.assert(delivery_origin(body.ref, .omitted_default_global).unwrap().is_none());
     let gid = GlobalRuntimeId.new(9u32).unwrap();
     std.panic.assert_eq(delivery_origin(body.ref, .from_global_static(gid)).unwrap().unwrap().root, .global);
+}
+
+use cfg.build_cfg;
+use luna_base.TargetSpec;
+use luna_body_ir.RuntimeDelivery;
+use memory_effects.verify_memory_effects;
+
+test frozen_drop_maps_self_to_temporary_and_environment_to_parameter_field {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let owner = fc.decls.add();
+    let iface = fc.decls.add();
+    let requirement = fc.decls.add(.exported = true);
+    let implementation = fc.decls.add();
+    let destructor = fc.decls.add(.exported = true);
+    let requirements = [requirement];
+    let methods = [destructor];
+    std.panic.assert(fc.decls.set_associated(iface, requirements.as_slice()));
+    std.panic.assert(fc.decls.set_associated(implementation, methods.as_slice()));
+    let formal = Place { root: .param, ordinal: 0u32 }
+    let self_write = Fact { action: .write, place: formal }
+    let env_write = Fact { action: .write, place: Place { root: .env_param, ordinal: 0u32 } }
+    var words = Vec<u32>.new();
+    self_write.encode(words.ref);
+    env_write.encode(words.ref);
+    std.panic.assert(fc.decls.set_contract(destructor, words.as_slice()));
+    let atoms = [RuntimeAtom { kind: .field_proj, payload_a: 0u32, payload_b: 2u32 }];
+    let env = fc.pool.intern_env(atoms.as_slice());
+    let t = TypeRef.with_env(TermId.TY_U32, env);
+    var b = BodyIrBuilder<>.new(owner);
+    let a = b.push_local(LocalMeta { name: SymId.EMPTY, ty: t, is_mutable: false, is_param: true, is_env_param: false, is_comptime: false }).unwrap();
+    let actual = b.local_read(a).unwrap();
+    let w = BodyWitnessRecord {
+        kind: .frozen_impl(implementation),
+        trait_decl: iface,
+        phase: .runtime_phase,
+        subject: t,
+        impl_subst: ExtraSlice.EMPTY,
+        env_deliveries: ExtraSlice.EMPTY,
+    }
+    let entries = [RuntimeDelivery { target_hole: 0u16, source: .from_local_value(a.raw_u32()) }];
+    let wi = b.install_witness(w, Slice<TypeRef>.empty(), entries.as_slice()).unwrap();
+    let body = b.finish(actual).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    let sites = [CleanupSite { site_expr: actual, kind: .drop_temporary(actual), witness: wi, runs_on_unwind: false }];
+    let result = verify_memory_effects(fc, body.ref, graph.ref, sites.as_slice()).unwrap();
+    std.panic.assert_eq(result.fact_count(), 1usize);
+    let write = result.resources.facts.get(0usize).unwrap();
+    std.panic.assert_eq(write.place, formal.project(2u32, actual).unwrap());
 }

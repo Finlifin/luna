@@ -1,0 +1,119 @@
+{-
+    A method already belongs to a known implementation. Follow that
+    declaration's association to its trait requirement. No overload
+    search is performed here. An implementation may weaken requirements
+    and narrow results, but must not widen effects or dependencies.
+-}
+use graphs.ResourceGraph;
+use luna_base.DeclId;
+use luna_body_ir.ExprId;
+use luna_fcu.Fcu;
+use oracle.Draft;
+use passes.VerifyErr;
+use places.Fact;
+use std.prelude.*;
+
+fn member_for(fc: *Fcu<>, implementation: DeclId, iface: DeclId, member: DeclId) -> !VerifyErr ?DeclId {
+    let owner = fc.metadata(implementation)! {
+        _ => return error VerifyErr.CfgMalformed,
+    }
+    var belongs = false;
+    for j in 0usize..owner.associated.len_usize() {
+        let current = fc.associated(implementation, j)! {
+            _ => return error VerifyErr.CfgMalformed,
+        }
+        if current == member {
+            belongs = true;
+            break;
+        }
+    }
+    return null while not belongs;
+    let target = fc.metadata(member)! {
+        _ => return error VerifyErr.CfgMalformed,
+    }
+    let declaration = fc.metadata(iface)! {
+        _ => return error VerifyErr.CfgMalformed,
+    }
+    for i in 0usize..declaration.associated.len_usize() {
+        let id = fc.associated(iface, i)! {
+            _ => return error VerifyErr.CfgMalformed,
+        }
+        let required = fc.metadata(id)! {
+            _ => return error VerifyErr.CfgMalformed,
+        }
+        return id while target.name == required.name;
+    }
+    null
+}
+
+fn check_method(fc: *Fcu<>, member: DeclId, root: ExprId, resources: *ResourceGraph) -> !VerifyErr void {
+    if fc.decls.source(member) is source? do {
+        return while source.owner.lexical_parent.is_none();
+    }
+    for i in 0usize..fc.impl_index.len() {
+        let owner = fc.impl_index.entry(i).ok_or(VerifyErr.CfgMalformed)!;
+        continue while owner.inherent;
+        let mapped = member_for(fc, owner.impl_decl, owner.trait_decl, member)!;
+        let required? = mapped else { continue; }
+        let contract = Draft.from_declaration(fc, required)!;
+        check_bounds(resources, contract.ref, root)!;
+        return;
+    }
+}
+
+fn check_bounds(resources: *ResourceGraph, contract: *Draft, root: ExprId) -> !VerifyErr void {
+    let required = contract.facts.as_slice();
+    for i in 0usize..resources.obligations.len() {
+        let obligation = resources.obligations.get(i).unwrap();
+        continue while obligation.action != .separated;
+        let reverse = Fact { action: .separated, place: obligation.target, target: obligation.place }
+        return error VerifyErr.TraitContract(root) while not obligation.permits(required) and not reverse.permits(required);
+    }
+    for i in 0usize..resources.facts.len() {
+        let access = resources.facts.get(i).unwrap();
+        if access.action == .returned {
+            continue while not (access.place.root matches .param or .env_param);
+        } else {
+            continue while contract.default_bound.*;
+        }
+        return error VerifyErr.TraitContract(root) while not access.permits(required);
+    }
+}
+
+use luna_base.{SymId, TargetSpec}
+use luna_fcu.{ImplEntry, ImplIndexBuilder}
+use luna_pool.TermId;
+use places.Place;
+
+test trait_method_cannot_strengthen_separation_or_add_writes {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let iface = fc.decls.add();
+    let implementation = fc.decls.add();
+    let name = fc.strings.intern("visit").unwrap();
+    let required = fc.decls.add(.name = name, .exported = true);
+    let member = fc.decls.add(.name = name, .exported = true);
+    let methods = [member];
+    let requirements = [required];
+    std.panic.assert(fc.decls.set_associated(implementation, methods.as_slice()));
+    std.panic.assert(fc.decls.set_associated(iface, requirements.as_slice()));
+    var builder = ImplIndexBuilder.new();
+    let impl_entry = ImplEntry { impl_decl: implementation, trait_decl: iface, subject: TermId.TY_U8, phase: .runtime }
+    std.panic.assert(builder.add_for(fc.pool, impl_entry));
+    fc.impl_index.* = builder.freeze();
+    let p = Place { root: .param, ordinal: 0u32 }
+    let q = Place { root: .param, ordinal: 1u32 }
+    let read = Fact { action: .read, place: p }
+    var words = Vec<u32>.new();
+    read.encode(words.ref);
+    std.panic.assert(fc.decls.set_contract(required, words.as_slice()));
+    let id = ExprId.new(1u32).unwrap();
+    var g = ResourceGraph {}
+    g.record(read, id).unwrap();
+    check_method(fc, member, id, g.ref).unwrap();
+    g.obligations.push(Fact { action: .separated, place: p, target: q });
+    std.panic.assert(check_method(fc, member, id, g.ref) matches error VerifyErr.TraitContract(_));
+    g.obligations.truncate(0usize);
+    g.record(Fact { action: .write, place: p }, id).unwrap();
+    std.panic.assert(check_method(fc, member, id, g.ref) matches error VerifyErr.TraitContract(_));
+}
