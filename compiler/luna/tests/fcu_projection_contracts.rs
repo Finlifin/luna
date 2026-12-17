@@ -108,6 +108,19 @@ fn main() -> i32 { var buf = Buffer { len: 1usize, cap: 2usize } buf.grow(2usize
         &[],
     );
 
+    let nested = capacity
+        .replace("struct Buffer { len: usize,", "struct Size { len: usize } impl Size { spec fn get(*self) -> usize = self.len.*; } struct Buffer { size: Size,")
+        .replace("length(*self) -> usize = self.len.*", "length(*self) -> usize = self.size.get()")
+        .replace("let size = self.len.*", "let size = self.size.len.*")
+        .replace("len: 1usize", "size: Size { len: 1usize }");
+    check("nested_read_case", &nested, 1, &["[E7301]", "case:fits"]);
+    check(
+        "nested_write_case",
+        &nested.replace("self.cap.* = 0usize; ", ""),
+        0,
+        &[],
+    );
+
     let after_join = capacity.replace(
         "if size + additional <= self.cap.* { self.cap.* = 0usize; 41 } else { self.cap.* = size + additional; 42 }",
         "let result = if size + additional <= self.cap.* { 41 } else { 42 } self.cap.* = size; result",

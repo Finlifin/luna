@@ -2987,39 +2987,70 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
     }
 
-    // Resolve a local scalar observation only when it returns the value
-    // of a structural field directly. A pointer obtained by following
-    // another allocation cannot serve as evidence about this receiver.
-    fn observation(&mut self, callee: ExprId, receiver: ExprId) -> Option<(usize, Projection)> {
-        let decl = extract_direct_callee_decl(self.body, callee)?;
-        let meta = self.pt.fcu.decls.meta(decl)?;
-        if meta.module != self.caller_module
-            || !meta.flags.contains(DeclFlags::IS_SPEC)
-            || decl == self.body.header.decl
-        {
+    fn unary_call(body: BodyIrRef<'_>, expr: ExprId) -> Option<(DeclId, ExprId)> {
+        let (callee, receiver) = match body.expr_view(expr) {
+            ExprView::CallSimple { callee, arguments } if arguments.iter().count() == 1 => {
+                (callee, arguments.iter().next()?)
+            }
+            ExprView::Call {
+                callee, arguments, ..
+            } if arguments.iter().count() == 1 => (callee, arguments.iter().next()?.value),
+            _ => return None,
+        };
+        let decl = extract_direct_callee_decl(body, callee)?;
+        // A trait default can be overridden by the selected implementation.
+        if matches!(body.expr_view(callee), ExprView::TraitMethod { .. }) {
             return None;
         }
-        let spec = self
-            .provider
-            .body_for(self.pt, VerifyKey::Decl(decl))
-            .ok()??;
-        let body = spec.as_ref().as_ref();
-        let mut root = spec.root;
-        while root.is_some() {
-            match body.expr_view(root) {
-                ExprView::Return(e) => root = e,
-                ExprView::Block { statements, result } if statements.is_empty() => root = result,
-                ExprView::ReadPtr(pointer) => {
-                    let (0, path) =
-                        self.input_projection(body, pointer, &mut FxHashMap::default())?
-                    else {
-                        return None;
-                    };
-                    let (slot, base) =
-                        self.input_projection(self.body, receiver, &mut FxHashMap::default())?;
-                    return Some((slot, base.project(&path)));
+        Some((decl, receiver))
+    }
+
+    // Compose local scalar observations only along structural projections
+    // of input zero. Following a loaded pointer would change the allocation.
+    fn observation(&mut self, expr: ExprId) -> Option<(usize, Projection)> {
+        let (mut decl, receiver) = Self::unary_call(self.body, expr)?;
+        let mut memo = ViewMemo::default();
+        let (slot, mut base) = self.input_projection(self.body, receiver, &mut memo)?;
+        let mut seen = FxHashSet::default();
+        while seen.len() < 128 && seen.insert(decl) {
+            let meta = self.pt.fcu.decls.meta(decl)?;
+            if meta.module != self.caller_module
+                || !meta.flags.contains(DeclFlags::IS_SPEC)
+                || decl == self.body.header.decl
+            {
+                return None;
+            }
+            let spec = self
+                .provider
+                .body_for(self.pt, VerifyKey::Decl(decl))
+                .ok()??;
+            let body = spec.as_ref().as_ref();
+            let mut root = spec.root;
+            loop {
+                if root.is_none() {
+                    return None;
                 }
-                _ => return None,
+                match body.expr_view(root) {
+                    ExprView::Return(e) => root = e,
+                    ExprView::Block { statements, result } if statements.is_empty() => {
+                        root = result
+                    }
+                    ExprView::ReadPtr(pointer) => {
+                        let (0, path) = self.input_projection(body, pointer, &mut memo)? else {
+                            return None;
+                        };
+                        return Some((slot, base.project(&path)));
+                    }
+                    _ => {
+                        let (next, receiver) = Self::unary_call(body, root)?;
+                        let (0, path) = self.input_projection(body, receiver, &mut memo)? else {
+                            return None;
+                        };
+                        base = base.project(&path);
+                        decl = next;
+                        break;
+                    }
+                }
             }
         }
         None
@@ -3062,23 +3093,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             (ExprView::Local(a), ExprView::Local(b)) => return a == b,
             (ExprView::LitI64(a), ExprView::LitI64(b)) => return a == b,
             (ExprView::LitU64(a), ExprView::LitU64(b)) => return a == b,
-            (ExprView::ReadPtr(ptr), call) => {
+            (ExprView::ReadPtr(ptr), _) => {
                 let Some(origin) = self.input_projection(self.body, ptr, &mut FxHashMap::default())
                 else {
                     return false;
                 };
-                let observed = match call {
-                    ExprView::CallSimple { callee, arguments } if arguments.iter().count() == 1 => {
-                        self.observation(callee, arguments.iter().next().unwrap())
-                    }
-                    ExprView::Call {
-                        callee, arguments, ..
-                    } if arguments.iter().count() == 1 => {
-                        self.observation(callee, arguments.iter().next().unwrap().value)
-                    }
-                    _ => None,
-                };
-                return observed == Some(origin);
+                return self.observation(expected) == Some(origin);
             }
             (ExprView::ScalarLe(a, b), ExprView::ScalarLe(x, y))
             | (ExprView::ScalarLt(a, b), ExprView::ScalarLt(x, y))
