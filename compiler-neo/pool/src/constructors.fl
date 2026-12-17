@@ -21,6 +21,26 @@ fn decoded_sort(code: u32) -> Sort {
 }
 
 impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn integer_type(*self, width: u16, signed: bool) -> !DecideAllocErr(alloc) ?TermId {
+        return null while width == 0u16;
+        let shape = IntegerShape { width: width, signed: signed }
+        if shape.reserved() is native? do {
+            return native;
+        }
+        let payload = signed.select(131072u32, 65536u32) + width.as(u32);
+        self.alloc_term(RawTermTag.PRIMITIVE, payload)!
+    }
+
+    pub fn integer_shape(*self, id: TermId) -> ?IntegerShape {
+        return null while not self.contains(id) or self.tag_of(id) != RawTermTag.PRIMITIVE;
+        let word = self.data_of(id);
+        if word >= 14u32 and word <= 23u32 {
+            let widths = [8u16, 16u16, 32u16, 64u16, 128u16];
+            return IntegerShape { width: widths[((word - 14u32) % 5u32).as(usize)].*, signed: word < 19u32 }
+        }
+        IntegerShape.extended(word)
+    }
+
     pub fn sort(*self, id: TermId) -> Sort {
         let tag = self.tag_of(id);
         tag.raw match {
@@ -159,5 +179,36 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
 
     pub fn effect_result(*self, result: TermId, op: DeclId, args: Slice<TermId>) -> !DecideAllocErr(alloc) TermId {
         deliver_alloc<alloc>(self.try_effect_result(result, op, args))
+    }
+}
+
+-- The low 16 bits of an extended primitive carry its integer width.
+-- Native primitives retain the reserved lane-zero identities.
+pub struct IntegerShape {
+    pub width: u16,
+    pub signed: bool,
+}
+
+derive Clone, Copy, Eq, Debug for IntegerShape;
+
+impl IntegerShape {
+    fn reserved(self) -> ?TermId {
+        self.width match {
+            8u16 => self.signed.select(TermId.TY_I8, TermId.TY_U8),
+            16u16 => self.signed.select(TermId.TY_I16, TermId.TY_U16),
+            32u16 => self.signed.select(TermId.TY_I32, TermId.TY_U32),
+            64u16 => self.signed.select(TermId.TY_I64, TermId.TY_U64),
+            128u16 => self.signed.select(TermId.TY_I128, TermId.TY_U128),
+            _ => null,
+        }
+    }
+
+    fn extended(word: u32) -> ?Self {
+        let kind = word / 65536u32;
+        let width = (word % 65536u32).as(u16);
+        return null while width == 0u16 or (kind != 1u32 and kind != 2u32);
+        let shape = Self { width: width, signed: kind == 2u32 }
+        return null while shape.reserved().is_some();
+        shape
     }
 }

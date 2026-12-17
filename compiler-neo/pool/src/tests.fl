@@ -787,3 +787,17 @@ test environment_index_compares_the_full_payload_on_hash_collisions {
     std.panic.assert_eq(table.intern(0u64, second.as_slice()).unwrap(), b);
     std.panic.assert_eq(table.intern(0u64, pair.as_slice()).unwrap(), c);
 }
+
+test sized_integers_keep_sign_and_bitvector_identity {
+    var pool = SemanticPool<>.new();
+    std.panic.assert(pool.integer_type(0u16, false).is_none());
+    std.panic.assert_eq(pool.integer_type(32u16, true), TermId.TY_I32);
+    let unsigned = pool.integer_type(17u16, false).unwrap();
+    let signed = pool.integer_type(17u16, true).unwrap();
+    let vector = pool.alloc_term(RawTermTag.PRIMITIVE_BITVEC, 17u32);
+    std.panic.assert(unsigned != signed and unsigned != vector and signed != vector);
+    std.panic.assert(pool.integer_shape(signed).unwrap().signed);
+    std.panic.assert_eq(pool.integer_shape(unsigned).unwrap().width, 17u16);
+    var world = PoolLayoutWorld<>.new(pool.ref);
+    std.panic.assert_eq(world.layout_of(unsigned).unwrap().size, world.layout_of(vector).unwrap().size);
+}

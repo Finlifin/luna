@@ -17,3 +17,4 @@ pub use views.{TermPayload, TermView, TermViewPayload, TermViewTag}
 use mapped_tests;
 use page_tests;
 use tests;
+pub use constructors.IntegerShape;

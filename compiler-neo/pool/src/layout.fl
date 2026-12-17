@@ -122,6 +122,9 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
 
     fn primitive(*self, p: u32) -> !LayoutErr TypeLayout {
         let word = self.pointer_bytes.*;
+        if constructors.IntegerShape.extended(p) is shape? do {
+            return self.bitvec(shape.width.as(u32));
+        }
         p match {
             2u32 => scalar(1u64, 1u32, .niche = .bool_niche),
             3u32 or 16u32 or 21u32 or 28u32 => scalar(4u64, 4u32),
