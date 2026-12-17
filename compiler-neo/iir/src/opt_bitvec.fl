@@ -1,0 +1,91 @@
+{-
+    Fold closed bit expressions and compose nested, constant ranges.
+    No transform may remove a dynamic index, observable read, or trap.
+    An allocator refusing a replacement packet leaves the baseline intact.
+-}
+use luna_pool.{SemanticPool, TermId}
+use opt_eval.{evaluate, logical_width}
+use payloads.BitStore;
+use std.mem.Allocator;
+use std.prelude.*;
+use unit.{IirInstId, IirUnit, RawIirOp}
+use views.IirInstView;
+
+fn fused_store(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    pool: *SemanticPool<>,
+    store: BitStore,
+) -> ?u64 where A :- Allocator, quote alloc: lift *A {
+    let range = store.selections;
+    return null while range.len < 8u32;
+    let start = range.start_usize();
+    let storage = TermId.from_raw(unit.extra.get(start + 1usize)?)?;
+    return null while not pool.contains(storage);
+    var width = logical_width(pool, storage)?;
+    let at = start + 4usize + 2usize * unit.extra.get(start + 3usize)?.as(usize);
+    return null while at >= range.end_usize();
+    let n = unit.extra.get(at)?.as(usize);
+    return null while n < 2usize or at + 1usize + n * 3usize != range.end_usize();
+    var offset = 0u32;
+    for j in 0usize..n {
+        let p = at + 1usize + j * 3usize;
+        return null while unit.extra.get(p)? != 0u32;
+        let lo = unit.extra.get(p + 1usize)?;
+        let hi = unit.extra.get(p + 2usize)?;
+        return null while hi > width or lo >= hi;
+        offset += lo;
+        width = hi - lo;
+    }
+    let inputs = [store.source];
+    var aux = Vec<u32>.new();
+    for i in start..at {
+        aux.push(unit.extra.get(i)?);
+    }
+    aux.push(offset);
+    aux.push(offset + width);
+    unit.try_encode(inputs.as_slice(), aux.as_slice()).ok()
+}
+
+pub fn fold_bitvec(unit: *IirUnit<.A = A, .allocator = alloc>, pool: *SemanticPool<>) -> usize
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(unit, A.as(Allocator).alloc_state_view(alloc))
+            and read(pool, .heap, .external)
+            and write(.heap, .external)
+            and kill(unit.extra.buffer(), .heap)
+            and system(),
+{
+    var changed = 0usize;
+    for i in 0usize..unit.inst_count() {
+        let id = IirInstId.new(i.as(u32)).unwrap();
+        let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: id }
+        if view is .bit_update(store) do {
+            let data? = fused_store(unit, pool, store) else { continue; }
+            unit.rewrite(id, RawIirOp.BIT_ASSIGN, data);
+            changed += 1usize;
+            continue;
+        }
+        continue while not (view matches .bit_slice(_) or .bit_concat(_) or .and_op(_) or .or_op(_));
+        if evaluate(unit, pool, id) is known? do {
+            let op = if unit.ty_of(id).unwrap().term() == TermId.TY_BOOL { RawIirOp.LIT_BOOL } else { RawIirOp.LIT_U64 }
+            unit.rewrite(id, op, known.value);
+            changed += 1usize;
+            continue;
+        }
+        let .bit_slice(outer) = view else { continue; }
+        let parent = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: outer.source }
+        let .bit_slice(inner) = parent else { continue; }
+        let w? = logical_width(pool, unit.ty_of(inner.source).unwrap().term()) else { continue; }
+        continue while inner.end > w or outer.end > inner.end - inner.start;
+        let bounds = [inner.start + outer.start, inner.start + outer.end];
+        let inputs = [inner.source];
+        let data = unit.try_encode(inputs.as_slice(), bounds.as_slice())! {
+            _ => continue,
+        }
+        unit.rewrite(id, RawIirOp.BIT_SLICE, data);
+        changed += 1usize;
+    }
+    changed
+}

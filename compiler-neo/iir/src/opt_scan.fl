@@ -1,0 +1,82 @@
+{-
+    Recognize a contiguous byte traversal with a unit-stride induction
+    variable and a conditional exit. The hint leaves the loop and all
+    bounds, overflow and cleanup checks available as a scalar fallback.
+-}
+use luna_body_ir.{LocalIdx, RawOp}
+use luna_pool.{SemanticPool, TermId}
+use opt_eval.evaluate;
+use payloads.Loop;
+use std.mem.Allocator;
+use std.prelude.*;
+use unit.{IirInstId, IirUnit, RawIirOp}
+use views.IirInstView;
+
+fn induction(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    pool: *SemanticPool<>,
+    step: IirInstId,
+) -> ?LocalIdx where A :- Allocator, quote alloc: lift *A {
+    let assignment = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: step }
+    let .assign_local(store) = assignment else { return null; }
+    let add = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: store.value }
+    let .int_binary(sum) = add else { return null; }
+    return null while sum.code != RawOp.INT_ADD.raw.as(u32) or evaluate(unit, pool, sum.right)?.value != 1u64;
+    let previous = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: sum.left }
+    let .local(old) = previous else { return null; }
+    return null while old != store.target;
+    old
+}
+
+fn recognizes(unit: *IirUnit<.A = A, .allocator = alloc>, pool: *SemanticPool<>, cycle: Loop) -> bool where A :- Allocator, quote alloc: lift *A {
+    let body = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: cycle.body }
+    let .block(seq) = body else { return false; }
+    return false while seq.statements.len() != 2usize;
+    let idx? = induction(unit, pool, unit.input(seq.statements, 1usize).unwrap()) else { return false; }
+    let branch = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: unit.input(seq.statements, 0usize).unwrap() }
+    let .if_op(cond) = branch else { return false; }
+    return false while cond.no.is_some();
+    let exit = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: cond.yes }
+    let .break_op(stop) = exit else { return false; }
+    return false while stop.label != cycle.label or stop.result.is_some();
+    let pred = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: cond.condition }
+    let .scalar_cmp(cmp) = pred else { return false; }
+    let rhs? = evaluate(unit, pool, cmp.right) else { return false; }
+    return false while rhs.width != 8u32;
+    let element = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: cmp.left }
+    let .ptr_elem(pointer) = element else { return false; }
+    return false while unit.ty_of(cmp.left).unwrap().term() != TermId.TY_U8;
+    let source = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: pointer.left }
+    let .local(buffer) = source else { return false; }
+    let index = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: pointer.right }
+    let .local(offset) = index else { return false; }
+    offset == idx and buffer != idx
+}
+
+pub fn mark_byte_scans(unit: *IirUnit<.A = A, .allocator = alloc>, pool: *SemanticPool<>) -> usize
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(unit, A.as(Allocator).alloc_state_view(alloc))
+            and read(pool, .heap, .external)
+            and write(.heap, .external)
+            and kill(unit.extra.buffer(), .heap)
+            and system(),
+{
+    var changed = 0usize;
+    for i in 0usize..unit.inst_count() {
+        let id = IirInstId.new(i.as(u32)).unwrap();
+        let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: id }
+        let .loop_op(cycle) = view else { continue; }
+        continue while cycle.vector_width != 0u32 or not recognizes(unit, pool, cycle);
+        let inputs = [cycle.body];
+        let metadata = [cycle.label.raw_u32(), 16u32];
+        let data = unit.try_encode(inputs.as_slice(), metadata.as_slice())! {
+            _ => continue,
+        }
+        unit.rewrite(id, RawIirOp.LOOP_OP, data);
+        changed += 1usize;
+    }
+    changed
+}

@@ -91,15 +91,23 @@ pub trait CodegenBackend {
     fn compile_cont_runtime(*self, cfg: *CodegenConfig) -> !Self.as(CodegenBackend).Err Vec<u8>;
 }
 
--- TODO(luna-impl): 独立 IIR-to-IIR 优化管线（inline_effects -> bitvec_opt -> scan_opt）
+use opt_bitvec.fold_bitvec;
+use opt_inline_effects.inline_effects;
+use opt_scan.mark_byte_scans;
+
 pub fn run_iir_opt_passes(unit: *IirUnit<.A = A, .allocator = alloc>, pool: *SemanticPool<>, opt_level: u8)
 where
-    A: Type,
-    requires A :- Allocator,
+    A :- Allocator,
     quote alloc: lift *A,
+    outcomes
+        modify(unit, A.as(Allocator).alloc_state_view(alloc))
+            and read(pool, .heap, .external)
+            and write(.heap, .external)
+            and kill(unit.extra.buffer(), .heap)
+            and system(),
 {
-    let _ = unit;
-    let _ = pool;
-    let _ = opt_level;
-    builtin.control.runtime_abort()
+    return while opt_level == 0u8;
+    let _ = inline_effects(unit, pool);
+    let _ = fold_bitvec(unit, pool);
+    let _ = mark_byte_scans(unit, pool);
 }

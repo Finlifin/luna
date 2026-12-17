@@ -277,8 +277,8 @@ impl Reader {
 
     fn effect_abi(self) -> EffectAbi {
         self.aux(1usize) match {
-            0u32 => .direct_passing,
-            1u32 => .direct,
+            0u32 => .direct,
+            1u32 => .direct_passing,
             2u32 => .capturing,
             _ => .async_request,
         }

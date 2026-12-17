@@ -1,0 +1,58 @@
+{-
+    Fold direct nullary requests with one constant, non-resuming arm.
+    A known function reference can be devirtualized without dropping
+    callee evaluation. Arguments and environment bindings keep order.
+-}
+use luna_pool.{SemanticPool, TermId}
+use opt_eval.evaluate;
+use std.mem.Allocator;
+use std.prelude.*;
+use unit.{IirInstId, IirUnit, RawIirOp}
+use views.IirInstView;
+
+pub fn inline_effects(unit: *IirUnit<.A = A, .allocator = alloc>, pool: *SemanticPool<>) -> usize
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(unit, A.as(Allocator).alloc_state_view(alloc))
+            and read(pool, .heap, .external)
+            and write(.heap, .external)
+            and kill(unit.extra.buffer(), .heap)
+            and system(),
+{
+    var changed = 0usize;
+    for i in 0usize..unit.inst_count() {
+        let id = IirInstId.new(i.as(u32)).unwrap();
+        let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: id }
+        view match {
+            .effect_handle(_) => {
+                let proof? = evaluate(unit, pool, id) else { continue; }
+                let ty = unit.ty_of(id).unwrap().term();
+                let op = if ty == TermId.TY_BOOL { RawIirOp.LIT_BOOL } else { RawIirOp.LIT_U64 }
+                unit.rewrite(id, op, proof.value);
+                changed += 1usize;
+            },
+            .call_indirect(call) => {
+                let callee = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: call.callee }
+                let .fn_ref(decl) = callee else { continue; }
+                var args = Vec<IirInstId>.new();
+                var aux = Vec<u32>.new();
+                for j in 0usize..call.arguments.len() {
+                    args.push(unit.input(call.arguments, j).unwrap());
+                }
+                aux.push(decl.raw_u32());
+                for j in call.bindings.start_usize()..call.bindings.end_usize() {
+                    aux.push(unit.extra.get(j).unwrap());
+                }
+                let packet = unit.try_encode(args.as_slice(), aux.as_slice())! {
+                    _ => continue,
+                }
+                unit.rewrite(id, RawIirOp.CALL_DIRECT, packet);
+                changed += 1usize;
+            },
+            _ => {},
+        }
+    }
+    changed
+}

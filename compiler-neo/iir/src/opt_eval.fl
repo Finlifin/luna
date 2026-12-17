@@ -1,0 +1,90 @@
+{-
+    Read-only, bounded abstraction shared by all three passes. Known
+    values carry their logical width. An unsupported operation, a trap,
+    or an exhausted budget yields no proof and keeps the original IIR.
+-}
+use luna_pool.{RawTermTag, SemanticPool, TermId}
+use payloads.Handler;
+use std.mem.Allocator;
+use std.prelude.*;
+use unit.{IirInstId, IirUnit}
+use views.IirInstView;
+
+pub struct KnownBits {
+    pub value: u64,
+    pub width: u32,
+}
+
+derive Clone, Copy, Eq, Debug for KnownBits;
+
+pure fn clipped(value: u64, width: u32) -> u64 {
+    return value while width == 64u32;
+    builtin.math.bit_and(value, 1u64.wrapping_shl(width) - 1u64)
+}
+
+fn logical_width(pool: *SemanticPool<>, ty: TermId) -> ?u32 {
+    return 1u32 while ty == TermId.TY_BOOL;
+    return pool.data_of(ty) while pool.tag_of(ty) == RawTermTag.PRIMITIVE_BITVEC;
+    pool.integer_shape(ty)?.width.as(u32)
+}
+
+fn only_handler(unit: *IirUnit<.A = A, .allocator = alloc>, h: Handler) -> ?IirInstId where A :- Allocator, quote alloc: lift *A {
+    -- One unguarded nullary arm, no forwarded slots, no continuation.
+    return null while h.handlers.len() != 1usize or h.slots.len != 12u32;
+    let m = h.slots.start_usize();
+    let words = unit.extra_slice();
+    return null while words[m].* != 1u32 or words[m + 1usize].* != 0u32 or words[m + 8usize].* != 1u32 or words[m + 10usize].* != u32.MAX;
+    let head = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: h.computation }
+    let .effect_request(req) = head else { return null; }
+    return null while not req.arguments.is_empty() or req.operation.raw_u32() != words[m + 2usize].*;
+    let abi = words[m + 4usize].*;
+    return null while abi > 1u32 or abi == 1u32 != (req.abi == .direct_passing) or req.abi == .capturing or req.abi == .async_request;
+    unit.input(h.handlers, 0usize)
+}
+
+pub fn evaluate(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    pool: *SemanticPool<>,
+    id: IirInstId,
+    .fuel: usize = 256usize,
+) -> ?KnownBits where A :- Allocator, quote alloc: lift *A {
+    return null while fuel == 0usize;
+    let ty = unit.ty_of(id)?.term();
+    let width = logical_width(pool, ty)?;
+    return null while width > 64u32;
+    let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: id }
+    let next = fuel / 2usize;
+    let bits = view match {
+        .lit_bool(b) => b.select(1u64, 0u64),
+        .lit_u64(v) => v,
+        .lit_i64(v) => v'bitvec.as(u64),
+        .bit_slice(s) => {
+            let source = evaluate(unit, pool, s.source, .fuel = next)?;
+            return null while s.end > source.width or s.end - s.start != width;
+            source.value.wrapping_shr(s.start)
+        },
+        .bit_concat(b) => {
+            let l = evaluate(unit, pool, b.left, .fuel = next)?;
+            let r = evaluate(unit, pool, b.right, .fuel = next)?;
+            return null while l.width + r.width != width;
+            l.value.wrapping_shl(r.width) + r.value
+        },
+        .and_op(b) or .or_op(b) => {
+            let l = evaluate(unit, pool, b.left, .fuel = next)?;
+            let r = evaluate(unit, pool, b.right, .fuel = next)?;
+            return null while l.width != width or r.width != width;
+            if view matches .and_op(_) { builtin.math.bit_and(l.value, r.value) } else { builtin.math.bit_or(l.value, r.value) }
+        },
+        .effect_handle(h) => {
+            let arm = only_handler(unit, h)?;
+            return null while unit.ty_of(arm) != unit.ty_of(id) or unit.env_of(id) != unit.env_of(arm);
+            return evaluate(unit, pool, arm, .fuel = next);
+        },
+        .block(seq) if seq.has_result and seq.statements.len() == 1usize => {
+            let arm = unit.input(seq.statements, 0usize)?;
+            return evaluate(unit, pool, arm, .fuel = next);
+        },
+        _ => return null,
+    }
+    KnownBits { value: clipped(bits, width), width: width }
+}
