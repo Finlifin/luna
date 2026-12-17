@@ -8,7 +8,7 @@ use luna_base.{DeclId, StagePhase, SymId}
 use luna_body_ir.{BodyOperand, BodyWitnessRecord, ExprId, RawOp, WitnessIdx}
 use luna_comptime.CodePort;
 use luna_fcu.Fcu;
-use luna_hir.{HirNode, HirNodeId}
+use luna_hir.HirNode;
 use luna_pool.{RawTermTag, TermId, TypeRef}
 use luna_resolution.{CapabilityKind, resolve_capability}
 use std.prelude.*;
@@ -75,44 +75,23 @@ impl:protocol_calls Expressions<fc> where quote fc: *Fcu {
         }
     }
 
-    fn argument_tuple(*self, n: HirNode, items: Slice<HirNodeId>) -> !ElabErr ExprId {
+    fn argument_tuple(*self, n: HirNode, steps: Slice<ExprId>, values: Slice<ExprId>) -> !ElabErr ExprId {
         let head = ingest.builtin_binding(fc, self.input.*, "Tuple").ok_or(ElabErr.UnknownName)!;
-        var steps = Vec<ExprId>.new();
-        var values = Vec<ExprId>.new();
-        let spread = self.has_spread(n)!;
-        for i in 0usize..items.len() {
-            let id = items[i].*;
-            let arg = self.node(id);
-            if arg.element matches .clause(.expand_argument) {
-                let value = self.check(self.child(arg, 0usize)!, null)!;
-                let one = self.materialize(arg, value, steps.ref)!;
-                self.expand_sequence(arg, one, values.ref)!;
-                continue;
-            }
-            let value = self.check(id, null)!;
-            if spread {
-                values.push(self.materialize(arg, value, steps.ref)!);
-            } else {
-                values.push(value);
-            }
-        }
         var types = Vec<TypeRef>.new();
         var fields = Vec<BodyOperand>.new();
         for i in 0usize..values.len() {
-            let value = values.get(i).unwrap();
+            let value = values[i].*;
             types.push(self.value_type(value));
             fields.push(.expr(value));
         }
         let t = self.literal_instance(head, types.as_slice())!;
         let product = self.packet(n, RawOp.TUPLE, .word(fields.len().as(u32)), fields.as_slice(), t)!;
-        self.finish_steps(n, steps.as_slice(), product)
+        self.finish_steps(n, steps, product)
     }
 
-    fn collect_arguments(*self, n: HirNode, t: TypeRef, items: Slice<HirNodeId>) -> !ElabErr ExprId {
-        let empty = Vec<TypeRef>.new();
+    fn collect_arguments(*self, n: HirNode, call: ProtocolCall, source: ExprId) -> !ElabErr ExprId {
+        let t = call.record.subject;
         let phase = self.phase();
-        let call = self.protocol_call(t, .variadic_collector, phase, empty.as_slice())!;
-        let source = self.argument_tuple(n, items)!;
         let input = self.value_type(source);
         if phase == .comptime_phase {
             let member = self.protocol_member(n, call, "comptime_variadic_collect", input)!;

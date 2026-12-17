@@ -299,7 +299,32 @@ impl:calls Expressions<fc> where quote fc: *Fcu {
             let target_type? = self.apply_type(formal, metas, env) else { return error ElabErr.UnresolvedMandatoryObligation; }
             let param = clauses.input.hir.node(params[arg.index].*).unwrap();
             let value = if has(param.flags, 256u16) {
-                self.collect_arguments(n, target_type, items.as_slice())!
+                let empty = Vec<TypeRef>.new();
+                let collector = self.protocol_call(target_type, .variadic_collector, self.phase(), empty.as_slice())!;
+
+                -- Evaluate each spread once. Bind preceding arguments too so
+                -- flattening a later spread cannot reorder their effects.
+                var steps = Vec<ExprId>.new();
+                var values = Vec<ExprId>.new();
+                let spread = self.has_spread(n)!;
+                for j in 0usize..items.len() {
+                    let id = items[j].*;
+                    let item = self.node(id);
+                    if item.element matches .clause(.expand_argument) {
+                        let value = self.check(self.child(item, 0usize)!, null)!;
+                        let one = self.materialize(item, value, steps.ref)!;
+                        self.expand_sequence(item, one, values.ref)!;
+                        continue;
+                    }
+                    let value = self.check(id, null)!;
+                    if spread {
+                        values.push(self.materialize(item, value, steps.ref)!);
+                    } else {
+                        values.push(value);
+                    }
+                }
+                let product = self.argument_tuple(n, steps.as_slice(), values.as_slice())!;
+                self.collect_arguments(n, collector, product)!
             } else {
                 let d = DeclId.new(self.unit.*.body.body.raw_data_of(callee).unwrap().as(u32)).unwrap();
                 self.implicit_argument(n, target_type, param.name.ok_or(ElabErr.InvalidCall)!, d)!
