@@ -10,9 +10,15 @@ use runtime_env.{OpenInstanceKey, RuntimeAtom}
 use slice_table.SliceTable;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
-use std.sync.{Mutex, RwLock, Send, Sync}
+use std.sync.atomics.static_atomic_u64;
+use std.sync.{AtomicU64, Mutex, RwLock, Send, Sync}
 use storage.{Lane, Shard}
 use term_ids.{RawTermTag, RuntimeEnvId, Sort, TermId, TypeRef}
+
+-- A TermId is unique only within its append-only pool. This process-local
+-- discriminator survives moves and address reuse and never enters an image,
+-- a stable hash or the order of declarations. Zero denotes a missing pool.
+static next_pool: AtomicU64 = static_atomic_u64(1u64);
 
 pub struct PoolLocal {
     lane: u8,
@@ -35,6 +41,7 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
+    session: u64,
     lanes: Vec<Lane<A, allocator>, .A = A, .allocator = allocator>,
     shards: Vec<Shard<A, allocator>, .A = A, .allocator = allocator>,
     mounted: Vec<ReadonlyLane, .A = A, .allocator = allocator>,
@@ -54,6 +61,7 @@ where
 impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
     pub spec fn bindings_view(*self) -> MemoryView = union_view(self.environments.buffer(), self.keys.buffer());
     pub spec fn extra_view(*self) -> MemoryView = self.lanes.buffer();
+    pub fn session_id(*self) -> u64 = self.session.*;
 
     pub fn try_new() -> !AllocErr Self {
         var lanes = Vec<Lane<A, alloc>, .A = A, .allocator = alloc>.try_with_capacity(128usize)!;
@@ -65,6 +73,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
             shards.try_push(Shard<A, alloc>.new())!;
         }
         Self {
+            session: next_pool.fetch_update(.relaxed, .relaxed, |id| id.checked_add(1u64)).expect("pool identity space exhausted"),
             lanes: lanes,
             shards: shards,
             mounted: Vec<ReadonlyLane, .A = A, .allocator = alloc>.new(),

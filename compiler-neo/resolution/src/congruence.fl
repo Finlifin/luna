@@ -46,9 +46,19 @@ impl Graph<A, alloc> where A :- Allocator, quote alloc: lift *A {
             _ => return self.failed(),
         }
         self.terms.try_push(term)! {
-            _ => return self.failed(),
+            _ => {
+                let _ = self.ids.remove(term);
+                return self.failed();
+            },
         }
         true
+    }
+
+    fn truncate(*self, start: usize) {
+        while self.terms.len() > start {
+            let term = self.terms.pop().unwrap();
+            let _ = self.ids.remove(term);
+        }
     }
 
     fn add_args(*self, args: Slice<TypeRef>, range: ExtraSlice) -> bool {
@@ -78,9 +88,9 @@ impl Graph<A, alloc> where A :- Allocator, quote alloc: lift *A {
         }
     }
 
-    fn expand(*self, context: ?*SemanticPool<>) -> bool {
+    fn expand(*self, context: ?*SemanticPool<>, start: usize) -> bool {
         let pool? = context else { return self.terms.is_empty() or self.unsupported(); }
-        var i = 0usize;
+        var i = start;
         while i < self.terms.len() {
             let id = self.terms.get(i).unwrap();
             i += 1usize;
@@ -166,7 +176,17 @@ fn constructor(tag: RawTermTag) -> bool {
     }
 }
 
+struct Activation {
+    session: u64,
+    assertions: usize,
+    cost: u32,
+    inconsistent: bool,
+}
+
+derive Clone, Copy for Activation;
+
 struct Active where A :- Allocator, quote alloc: lift *A {
+    base: ?Activation = null,
     graph: Graph<A, alloc>,
     uf: RollbackUnionFind<.A = A, .allocator = alloc>,
     facts: RollbackVec<usize, .A = A, .allocator = alloc>,
@@ -233,12 +253,13 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
 
     -- Propagate equality both upwards (congruence) and downwards
     -- (constructor injectivity), including hypothetical query merges.
-    fn saturate(*self, context: ?*SemanticPool<>) -> bool {
+    fn saturate(*self, context: ?*SemanticPool<>, start: usize) -> bool {
         let p? = context else { return true; }
         self.changed.* = true;
+        var first = start;
         while self.changed.* and not self.conflict.* {
             self.changed.* = false;
-            for i in 0usize..self.graph.terms.len() {
+            for i in first..self.graph.terms.len() {
                 let x = self.graph.terms.get(i).unwrap();
                 for j in 0usize..i {
                     return false while not self.graph.tick();
@@ -253,6 +274,9 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
                     }
                 }
             }
+
+            -- A new equality can also change congruence between old nodes.
+            first = 0usize;
         }
         true
     }
@@ -285,13 +309,13 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 return null;
             },
         }
-        let answer: ?bool = if self.equate(a, b) { self.conflict_after_merge(pool, facts) } else { null }
+        let answer: ?bool = if self.equate(a, b) { self.conflict_after_merge(pool, facts, 0usize) } else { null }
         self.uf.rollback().unwrap();
         answer
     }
 
-    fn conflict_after_merge(*self, pool: ?*SemanticPool<>, facts: Slice<Assertion>) -> ?bool {
-        return null while not self.saturate(pool);
+    fn conflict_after_merge(*self, pool: ?*SemanticPool<>, facts: Slice<Assertion>, start: usize) -> ?bool {
+        return null while not self.saturate(pool, start);
         return true while self.conflict.*;
         for i in 0usize..self.facts.len() {
             let fact = facts[self.facts.get(i).unwrap()].*;
@@ -303,8 +327,6 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
     }
 
     fn answer(*self, pool: ?*SemanticPool<>, facts: Slice<Assertion>, args: Slice<TypeRef>, prop: PtcProp) -> PtcOutcome {
-        let inconsistent? = self.conflict_after_merge(pool, facts) else { return .unknown(self.graph.reason.*); }
-        return .refuted(0u32) while inconsistent;
         prop match {
             .ty_eq(a, b) or .ty_neq(a, b) or .val_eq(a, b) => {
                 let negative = prop matches .ty_neq(_, _);
@@ -340,8 +362,85 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
         result
     }
 
-    -- Solver-owned capacity survives queries. Both normal and exceptional
-    -- returns leave the active union forest and fact journal empty.
+    -- A retained checkpoint contains exactly the consequences of the
+    -- active assertions. Query nodes and hypothetical equalities have
+    -- separate, nested lifetimes. No pool pointer survives a proof.
+    fn invalidate(*self) {
+        if self.base.is_some() {
+            self.facts.rollback().unwrap();
+            self.uf.rollback().unwrap();
+            self.base.* = null;
+        }
+        self.graph.terms.truncate(0usize);
+        self.graph.ids.clear();
+    }
+
+    -- RollbackUnionFind has a fixed universe. Grow geometrically and
+    -- transfer only the retained equivalence classes, never query edges.
+    fn reserve(*self, retained: usize) -> bool {
+        let count = self.graph.terms.len();
+        return true while count <= self.uf.len();
+        let next = count.max(self.uf.len().saturating_mul(2usize));
+        var forest = RollbackUnionFind<.A = A, .allocator = alloc>.try_new(next)! {
+            _ => return self.graph.failed(),
+        }
+        if self.base.is_some() {
+            forest.try_checkpoint()! {
+                _ => return self.graph.failed(),
+            }
+            for i in 0usize..retained {
+                let root = self.uf.find(i).unwrap();
+                continue while root == i;
+                let _ = forest.try_merge(i, root)! {
+                    _ => return self.graph.failed(),
+                }
+            }
+        }
+        self.uf.* = forest;
+        true
+    }
+
+    fn prepare(*self, facts: Slice<Assertion>, args: Slice<TypeRef>, depth: u32, pool: ?*SemanticPool<>) -> bool {
+        let session = if pool is p? do { p.session_id() } else { 0u64 }
+        if self.base.* is prefix? do {
+            if prefix.session == session and prefix.assertions == facts.len() {
+                -- Work budgets are semantic. A warm solver must not be
+                -- able to select a witness that a cold solver cannot.
+                if self.graph.fuel.* < prefix.cost {
+                    self.graph.fuel.* = 0u32;
+                    return false;
+                }
+                self.graph.fuel.* -= prefix.cost;
+                return true;
+            }
+        }
+        self.invalidate();
+        let initial = self.graph.fuel.*;
+        for i in 0usize..facts.len() {
+            let assertion = facts[i].*;
+            continue while assertion.depth > depth or assertion.prop matches .unsupported_fragment;
+            return false while not self.graph.tick() or not self.graph.include(pool, args, assertion.prop);
+        }
+        return false while not self.graph.expand(pool, 0usize) or not self.reserve(0usize);
+        self.uf.try_checkpoint()! {
+            _ => return self.graph.failed(),
+        }
+        self.facts.try_checkpoint()! {
+            _ => {
+                self.uf.rollback().unwrap();
+                return self.graph.failed();
+            },
+        }
+        let result = if self.activate(facts, depth) { self.conflict_after_merge(pool, facts, 0usize) } else { null }
+        let inconsistent? = result else {
+            self.facts.rollback().unwrap();
+            self.uf.rollback().unwrap();
+            return false;
+        }
+        self.base.* = Activation { session: session, assertions: facts.len(), cost: initial - self.graph.fuel.*, inconsistent: inconsistent }
+        true
+    }
+
     fn prove(*self, facts: Slice<Assertion>, args: Slice<TypeRef>, depth: u32, prop: PtcProp, pool: ?*SemanticPool<>, fuel: u32) -> Evidence {
         self.graph.fuel.* = fuel;
         self.graph.reason.* = .budget_exhausted;
@@ -353,33 +452,32 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
     }
 
     fn trial(*self, facts: Slice<Assertion>, args: Slice<TypeRef>, depth: u32, prop: PtcProp, pool: ?*SemanticPool<>) -> PtcOutcome {
-        self.graph.terms.truncate(0usize);
-        self.graph.ids.clear();
-        return .unknown(self.graph.reason.*) while not self.graph.include(pool, args, prop);
-        for i in 0usize..facts.len() {
-            let assertion = facts[i].*;
-            continue while assertion.depth > depth or assertion.prop matches .unsupported_fragment;
-            return .unknown(self.graph.reason.*) while not self.graph.tick() or not self.graph.include(pool, args, assertion.prop);
-        }
-        return .unknown(self.graph.reason.*) while not self.graph.expand(pool);
-        let count = self.graph.terms.len();
-        if self.uf.len() < count {
-            let next = count.max(self.uf.len().saturating_mul(2usize));
-            self.uf.* = RollbackUnionFind<.A = A, .allocator = alloc>.try_new(next)! {
-                _ => return .unknown(.allocation_failed),
+        return .unknown(.unsupported_fragment) while prop matches .unsupported_fragment;
+        if not self.prepare(facts, args, depth, pool) {
+            if self.base.is_none() {
+                self.invalidate();
             }
+            return .unknown(self.graph.reason.*);
         }
+        let prefix = self.graph.terms.len();
+        let outcome = self.query(facts, args, prop, pool, prefix);
+        self.graph.truncate(prefix);
+        outcome
+    }
+
+    fn query(*self, facts: Slice<Assertion>, args: Slice<TypeRef>, prop: PtcProp, pool: ?*SemanticPool<>, prefix: usize) -> PtcOutcome {
+        return .unknown(self.graph.reason.*) while not self.graph.include(pool, args, prop) or not self.graph.expand(pool, prefix);
+        return .refuted(0u32) while self.base.*.unwrap().inconsistent;
+        return self.answer(pool, facts, args, prop) while prefix == self.graph.terms.len();
+        return .unknown(self.graph.reason.*) while not self.reserve(prefix);
         self.uf.try_checkpoint()! {
             _ => return .unknown(.allocation_failed),
         }
-        self.facts.try_checkpoint()! {
-            _ => {
-                self.uf.rollback().unwrap();
-                return .unknown(.allocation_failed);
-            },
+        let result: PtcOutcome = self.conflict_after_merge(pool, facts, prefix) match {
+            null => .unknown(self.graph.reason.*),
+            true? => .refuted(0u32),
+            false? => self.answer(pool, facts, args, prop),
         }
-        let result: PtcOutcome = if self.activate(facts, depth) { self.answer(pool, facts, args, prop) } else { .unknown(self.graph.reason.*) }
-        self.facts.rollback().unwrap();
         self.uf.rollback().unwrap();
         result
     }
