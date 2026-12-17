@@ -94,6 +94,7 @@ struct Binder {
     decl: DeclId,
     owner: HirOwnerRecord,
     depth: u32,
+    frames: u32 = 0u32,
 
     impl use @infra_types.types;
     impl use @infra_binders.binders;

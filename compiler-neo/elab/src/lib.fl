@@ -3,10 +3,13 @@
 -}
 pub use candidate.{CandidateOutcome, TrialTx, probe_candidate}
 pub use env.{ElabEnv, ThreadView}
+pub use infra_headers.{elaborate_decl_sig, elaborate_impl_header, elaborate_nominal_header, elaborate_trait_header, elaborate_typealias}
+pub use infra_impls.collect_impls;
 pub use ingest.ingest_file;
 pub use input.UnitInput;
 pub use scheduler.{GoalStep, LocalScheduler, ScheduleErr, WakeOutcome, await_fact, resume_goal_step, run_goal_step}
 pub use unit_elab.{ElabErr, UnitBudgets, UnitElab}
 
 use exprs;
+use infra_tests;
 use tests;

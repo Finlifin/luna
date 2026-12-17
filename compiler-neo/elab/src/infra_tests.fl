@@ -1,0 +1,88 @@
+use expr_tests.frontend;
+use infra_headers.elaborate_decl_sig;
+use infra_impls.collect_impls;
+use ingest.ingest_file;
+use input.UnitInput;
+use luna_base.{DeclId, TargetSpec, emit_diag}
+use luna_fcu.{BLANKET, Fcu, ImplIndexBuilder, PerThread}
+use luna_pool.{RawTermTag, TermId}
+use std.prelude.*;
+use unit_elab.UnitElab;
+
+fn register(input: UnitInput, pt: *PerThread<fc>) where quote fc: *Fcu {
+    for i in 0usize..input.range.len_usize() {
+        let id = input.decl(i).unwrap();
+        let sig = elaborate_decl_sig(pt, input, id)# {
+            emit_diag(_) => std.panic.panic("unexpected diagnostic"),
+        }
+        std.panic.assert(fc.decls.set_signature(id, sig.unwrap()));
+    }
+}
+
+fn find(fc: *Fcu<>, input: UnitInput, name: str) -> DeclId {
+    let sym = fc.strings.intern(name).unwrap();
+    sigs.lookup(fc, input, sym).unwrap()
+}
+
+test registered_owners_publish_structural_signatures_and_nominal_impl_heads {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let text =
+        "pub struct Point { pub x: i32, pub y: u32, } pub trait Mark {} impl Mark for Point {} impl Mark for T where T {} pub fn id(x: T) -> T where T { x }";
+    let hir = frontend(text, fc.ref.strings);
+    let _prefix = fc.ref.decls.add();
+    let range = ingest_file(fc.ref, hir.ref);
+    let input = UnitInput.new(hir.ref, range).unwrap();
+    do {
+        var pt = PerThread<fc.ref>.new(0u8);
+        register(input, pt.ref);
+    }
+    var builder = ImplIndexBuilder.new();
+    let done = collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected diagnostic"),
+    }
+    done.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    let point = find(fc.ref, input, "Point");
+    let iface = find(fc.ref, input, "Mark");
+    let t = fc.ref.decls.signature(point).unwrap();
+    std.panic.assert_eq(fc.ref.pool.data_of(t), point.raw_u32());
+    std.panic.assert_eq(fc.field_count(point), 2usize);
+    std.panic.assert_eq(fc.field_type(point, 1usize), TermId.TY_U32);
+    std.panic.assert_eq(fc.impl_bucket_for(0u8, iface, t).unwrap().len, 1u32);
+    std.panic.assert_eq(fc.impl_bucket(0u8, iface, BLANKET).unwrap().len, 1u32);
+    let id = find(fc.ref, input, "id");
+    let sig = fc.ref.decls.signature(id).unwrap();
+    let output = fc.ref.pool.extra_word(sig, 0usize).unwrap();
+    std.panic.assert_eq(fc.ref.pool.extra_word(sig, 2usize), output);
+    std.panic.assert_eq(fc.ref.pool.tag_of(TermId.from_raw(output).unwrap()), RawTermTag.BOUND);
+}
+
+test runtime_clause_bindings_and_nested_binder_depth {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let text =
+        "pub struct Cell where T, quote .q: lift *T = default { pub value: T, } pub fn relay(x: Cell<u32, .q = q>) -> Cell<u32, .q = q> where quote .q: lift *u32 = default { x } pub fn apply(f: fn(T) -> T, x: T) -> T where T { f(x) }";
+    let hir = frontend(text, fc.ref.strings);
+    let range = ingest_file(fc.ref, hir.ref);
+    let input = UnitInput.new(hir.ref, range).unwrap();
+    do {
+        var pt = PerThread<fc.ref>.new(0u8);
+        register(input, pt.ref);
+    }
+    let relay = find(fc.ref, input, "relay");
+    var unit = UnitElab<>.new(relay);
+    sigs.bind_parameters<fc.ref>(input, unit.ref).unwrap();
+    std.panic.assert_eq(unit.ref.body.body.env_params_slice().len(), 1usize);
+    let result = unit.result.unwrap();
+    std.panic.assert(result.has_runtime_env());
+    std.panic.assert_eq(unit.ref.body.body.locals_slice()[0usize].ty.*, result);
+    let arg = fc.ref.pool.env_atom(result.env, 0usize).unwrap();
+    std.panic.assert_eq(arg.payload_a, relay.raw_u32());
+    let apply = find(fc.ref, input, "apply");
+    let sig = fc.ref.decls.signature(apply).unwrap();
+    let sub = TermId.from_raw(fc.ref.pool.extra_word(sig, 2usize).unwrap()).unwrap();
+    let nested = TermId.from_raw(fc.ref.pool.extra_word(sub, 0usize).unwrap()).unwrap();
+    let (depth, index, sort) = fc.ref.pool.bound_parts(nested);
+    std.panic.assert_eq(depth, 1u32);
+    std.panic.assert_eq(index, 0u32);
+    std.panic.assert_eq(sort, 0u32);
+}

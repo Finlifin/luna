@@ -51,7 +51,12 @@ impl:types Binder {
                 }
                 pool.alloc_term(tag, inner.raw_u32())
             },
-            .ty_fn or .ty_nf_fn => self.function(id, node.flags'bitvec.as(FnModifiers), ty == .ty_nf_fn),
+            .ty_fn or .ty_nf_fn => {
+                self.frames.* += 1u32;
+                let result = self.function(id, node.flags'bitvec.as(FnModifiers), ty == .ty_nf_fn);
+                self.frames.* -= 1u32;
+                result
+            },
             .nf_call => self.apply(id, node),
             .ty_dyn => {
                 let head = self.resolve(self.child(id, 0usize)!)!;
@@ -103,7 +108,7 @@ impl:types Binder {
             }
             if child.name == name {
                 let sort = (builtin.math.bit_and(child.flags, 2u16) != 0u16).select(1u32, 0u32);
-                let bound = self.fc.*.pool.try_bound(0u32, position, sort)! {
+                let bound = self.fc.*.pool.try_bound(self.frames.*, position, sort)! {
                     _ => return error ElabErr.BudgetExhausted,
                 }
                 return bound;
@@ -112,6 +117,7 @@ impl:types Binder {
         }
         let id? = self.parent() else { return null; }
         var outer = self.nested(id)!;
+        outer.frames = self.frames.*;
         outer.binding(name)
     }
 

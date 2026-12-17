@@ -1,0 +1,146 @@
+{-
+    Translate trait syntax into the common frozen candidate index. The
+    overlay is the sole selector. Constraint facts are local to a trial.
+-}
+use infra_binders.has;
+use infra_headers.diagnostic;
+use input.UnitInput;
+use luna_base.{DeclId, SymId, emit_diag}
+use luna_fcu.{Fcu, ImplEntry, ImplIndexBuilder, ImplRequirement}
+use luna_hir.HirNodeId;
+use luna_pool.{RawTermTag, TermId}
+use luna_resolution.structural_precision;
+use sigs.{Binder, reference}
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+fn trait_head(b: *Binder, id: HirNodeId, args: *Vec<TermId>) -> !ElabErr DeclId {
+    let input = b.input.*;
+    let h = input.hir;
+    let row = h.node(id).unwrap();
+    let .expr(e) = row.element else { return error ElabErr.InvalidType; }
+    let call = h.expr_tag(e).unwrap() == .nf_call;
+    let head = if call { b.child(id, 0usize)! } else { id }
+    let name? = h.node(head).unwrap().name else { return error ElabErr.UnknownName; }
+    let decl? = reference(b.fc.*, input, head, name) else { return error ElabErr.UnknownName; }
+    if call {
+        for j in 1usize..row.children.len_usize() {
+            args.push(b.resolve(b.child(id, j)!)!);
+        }
+    }
+    decl
+}
+
+fn requirement(b: *Binder, id: HirNodeId) -> !ElabErr ImplRequirement {
+    let h = b.input.hir.*;
+    let row = h.node(id).unwrap();
+    let op? = row.token else { return error ElabErr.Unsupported; }
+    let x = b.resolve(b.child(id, 0usize)!)!;
+    let r = b.child(id, 1usize)!;
+    let text = b.fc.*.strings.get(op).unwrap_or("");
+    text match {
+        "==" => .equal(x, b.resolve(r)!),
+        "!=" => .unequal(x, b.resolve(r)!),
+        ":-" => {
+            var args = Vec<TermId>.new();
+            let d = trait_head(b, r, args.ref)!;
+            return error ElabErr.Unsupported while not args.is_empty();
+            .satisfies(x, d)
+        },
+        _ => error ElabErr.Unsupported,
+    }
+}
+
+fn entry_for(b: *Binder, builder: *ImplIndexBuilder) -> !ElabErr ImplEntry {
+    let row = b.owner.*;
+    let hir = b.input.hir.*;
+    let inherent = row.item_tag == .impl_def;
+    let subject = b.subject()!;
+    var arguments = Vec<TermId>.new();
+    let trait_id = if inherent {
+        b.decl.*
+    } else {
+        let edge? = b.expression(row.node, 0usize) else { return error ElabErr.InvalidDeclaration; }
+        trait_head(b, edge, arguments.ref)!
+    }
+    var params = 0u32;
+    var types = Vec<TermId>.new();
+    var obligations = Vec<ImplRequirement>.new();
+    for i in 0usize..hir.node(row.node).unwrap().children.len_usize() {
+        let id = b.child(row.node, i)!;
+        let node = hir.node(id).unwrap();
+        node.element match {
+            .clause(.clause_parameter) => {
+                if has(node.flags, 1024u16) {
+                    let bound = b.fc.*.pool.try_bound(0u32, params, 0u32).unwrap();
+                    var no_args = Vec<TermId>.new();
+                    let d = trait_head(b, b.child(id, 0usize)!, no_args.ref)!;
+                    return error ElabErr.Unsupported while not no_args.is_empty();
+                    obligations.push(.satisfies(bound, d));
+                }
+                if not has(node.flags, 1u16) {
+                    params += 1u32;
+                }
+            },
+            .clause(.requires_clause) => {
+                for j in 0usize..node.children.len_usize() {
+                    obligations.push(requirement(b, b.child(id, j)!)!);
+                }
+            },
+            .item(item) => {
+                let nested = hir.owner(item).unwrap();
+                continue while nested.item_tag != .typealias_def and nested.item_tag != .assoc_decl;
+                let body? = nested.body else { continue; }
+                types.push(b.resolve(body)!);
+            },
+            _ => {},
+        }
+    }
+    let depth = structural_precision(b.fc.*.pool, subject).ok_or(ElabErr.InvalidType)!;
+    ImplEntry {
+        impl_decl: b.decl.*,
+        trait_decl: trait_id,
+        subject: subject,
+        inherent: inherent,
+        phase: if row.modifiers.is_comptime { .compile_time } else { .runtime },
+        params: params,
+        precision: depth,
+        name: row.named_impl_or_derive,
+        args: builder.terms(arguments.as_slice()),
+        constraints: builder.requirements(obligations.as_slice()),
+        assoc_types: builder.terms(types.as_slice()),
+    }
+}
+
+pub fn collect_impls(fc: *Fcu<>, input: UnitInput, builder: *ImplIndexBuilder) -> #emit_diag !ElabErr void
+where
+    outcomes
+        modify(fc, builder)
+            and read(.heap, .external)
+            and write(.heap, .external)
+            and kill(fc.pool.bindings_view(), builder, .heap, .external)
+            and system(),
+{
+    for i in 0usize..input.range.len_usize() {
+        let owner = input.hir.owners_slice()[i].*;
+        continue while not (owner.item_tag matches .impl_def or .impl_trait_def);
+        if owner.lexical_parent is parent? do {
+            if input.relocate(parent) is decl? do {
+                if input.owner(decl) is enclosing? do {
+                    continue while enclosing.item_tag != .mod_def;
+                }
+            }
+        }
+        var binder = Binder.open(fc, input, input.decl(i).unwrap())!;
+        let candidate = entry_for(binder.ref, builder)! {
+            err => {
+                diagnostic(input, owner.node, 5201u16, "invalid implementation head or constraint")#;
+                return error err;
+            },
+        }
+        if not builder.add_for(fc.pool, candidate) {
+            diagnostic(input, owner.node, 5202u16, "implementation cannot be indexed by this subject")#;
+            return error ElabErr.InvalidDeclaration;
+        }
+    }
+}

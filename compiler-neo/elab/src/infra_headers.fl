@@ -1,0 +1,169 @@
+{-
+    Publish only dense identities. Associated declarations preserve source
+    order even though HIR nodes are stored in postorder.
+-}
+use env.{ElabEnv, ThreadView}
+use input.UnitInput;
+use luna_base.{CompilerDiag, DeclId, DiagCode, emit_diag}
+use luna_fcu.{Fcu, PerThread}
+use luna_hir.{HirNodeId, HirOwnerRecord}
+use luna_pool.{NominalKind, RawTermTag, TermId}
+use sigs.Binder;
+use std.prelude.*;
+use unit_elab.{ElabErr, UnitElab}
+
+fn diagnostic(input: UnitInput, node: HirNodeId, code: u16, message: str) -> #emit_diag void {
+    emit_diag(CompilerDiag<>.new(DiagCode.new(code), .error_sev, input.span(node), message))#;
+}
+
+fn members(fc: *Fcu<>, input: UnitInput, decl: DeclId) -> !ElabErr void {
+    let owner = input.owner(decl).unwrap();
+    let hir = input.hir;
+    var ids = Vec<DeclId>.new();
+    for i in 0usize..hir.node(owner.node).unwrap().children.len_usize() {
+        let id = hir.child(owner.node, i).unwrap();
+        let .item(member) = hir.element(id).unwrap() else { continue; }
+        ids.push(input.decl(member.index()).ok_or(ElabErr.InvalidDeclaration)!);
+    }
+    return error ElabErr.InvalidDeclaration while not fc.decls.set_associated(decl, ids.as_slice());
+}
+
+fn fields(binder: *Binder) -> !ElabErr TermId {
+    let h = binder.input.hir.*;
+    let item = binder.owner.node.*;
+    let kind: NominalKind = if binder.owner.item_tag.* == .enum_def { .enumeration } else { .structure }
+    var terms = Vec<TermId>.new();
+    for i in 0usize..h.node(item).unwrap().children.len_usize() {
+        let edge = h.child(item, i).unwrap();
+        let node = h.node(edge).unwrap();
+        node.element match {
+            .clause(.field) or .clause(.union_variant) => terms.push(binder.resolve(binder.child(edge, 0usize)!)!),
+            .clause(.enum_variant) => {
+                if node.children.is_empty() {
+                    terms.push(TermId.TY_UNIT);
+                    continue;
+                }
+                let first = binder.child(edge, 0usize)!;
+                if node.children.len == 1u32 and h.element(first).unwrap() matches .expr(_) {
+                    terms.push(binder.resolve(first)!);
+                    continue;
+                }
+                var row = Vec<u32>.new();
+                row.push(node.children.len);
+                for j in 0usize..node.children.len_usize() {
+                    let payload = binder.child(edge, j)!;
+                    let field = h.node(payload).unwrap();
+                    let ty = if field.element matches .clause(.field) { binder.child(payload, 0usize)! } else { payload }
+                    row.push(field.name.unwrap_or(luna_base.SymId.EMPTY).raw_u32());
+                    row.push(binder.resolve(ty)!.raw_u32());
+                }
+                terms.push(binder.fc.*.pool.intern(RawTermTag.RECORD, 0u32, row.as_slice()));
+            },
+            _ => {},
+        }
+    }
+    let decl = binder.decl.*;
+    let core = binder.nominal(decl)!;
+    return error ElabErr.InvalidDeclaration while not binder.fc.*.decls.set_fields(decl, terms.as_slice(), .kind = kind);
+    core
+}
+
+fn header(input: UnitInput, decl: DeclId) -> #ElabEnv !ElabErr TermId {
+    let fc = ElabEnv.fcu()#;
+    let worker = ElabEnv.pt()#;
+    if worker.active is active? do {
+        return error ElabErr.InvalidDeclaration while active.id != decl.raw_u32();
+    }
+    let target = ElabEnv.target()#;
+    return error ElabErr.InvalidType while target.pointer_bytes() == 0u8;
+    var binder = Binder.open(fc, input, decl)!;
+    let owner = binder.owner;
+    owner.item_tag match {
+        .fn_def
+        or .fn_decl
+        or .effect_def
+        or .test_def
+        or .case_def
+        or .nf_head
+        or .predicate_def => binder.function(owner.node, owner.modifiers, owner.item_tag == .nf_head),
+        .typealias_def => binder.resolve(owner.body.ok_or(ElabErr.InvalidType)!),
+        .struct_def or .enum_def or .newtype_def or .union_def => {
+            let nominal = fields(binder.ref)!;
+            members(fc, input, decl)!;
+            nominal
+        },
+        .trait_def => {
+            let nominal = binder.nominal(decl)!;
+            members(fc, input, decl)!;
+            nominal
+        },
+        .impl_def or .impl_trait_def => {
+            let subject = binder.subject()!;
+            members(fc, input, decl)!;
+            subject
+        },
+        .const_def or .static_def or .assoc_decl => {
+            let explicit? = binder.expression(owner.node, 0usize) else { return error ElabErr.InvalidType; }
+            binder.resolve(explicit)
+        },
+        _ => error ElabErr.Unsupported,
+    }
+}
+
+pub fn elaborate_decl_sig(pt: *PerThread<fc>, input: UnitInput, decl: DeclId) -> #emit_diag !ElabErr TermId where quote fc: *Fcu {
+    let owner? = input.owner(decl) else { return error ElabErr.InvalidDeclaration; }
+    if owner.item_tag == .const_def or owner.item_tag == .static_def {
+        var binder = Binder.open(fc, input, decl)!;
+        if binder.expression(owner.node, 0usize).is_none() {
+            var unit = UnitElab<>.new(decl);
+            let root = exprs.elaborate_body(pt, input, unit.ref)#!;
+            let ty = unit.ref.body.body.ty_of(root).ok_or(ElabErr.InvalidType)!;
+            return error ElabErr.FreezeFailed while ty.has_runtime_env();
+            return ty.core;
+        }
+    }
+    let worker = ThreadView { tid: pt.tid.*, active: pt.active_unit.* }
+    let result = header(input, decl)# {
+        ElabEnv.fcu() => fc,
+        ElabEnv.pt() => worker,
+        ElabEnv.target() => fc.target.*,
+        ElabEnv.mode() => .debug,
+    }
+    result! {
+        err => {
+            let message = err match {
+                .UnknownName => "unresolved name in declaration signature",
+                .BudgetExhausted => "recursive declaration exceeded the elaboration budget",
+                .InvalidCall => "arguments do not match the declared binder",
+                .Unsupported => "unsupported declaration kind",
+                _ => "invalid type in declaration signature",
+            }
+            diagnostic(input, owner.node, 5200u16, message)#;
+            return error err;
+        },
+    }
+}
+
+pub fn elaborate_nominal_header(pt: *PerThread<fc>, input: UnitInput, decl: DeclId) -> #emit_diag !ElabErr TermId where quote fc: *Fcu {
+    let o? = input.owner(decl) else { return error ElabErr.InvalidDeclaration; }
+    return error ElabErr.InvalidDeclaration while not (o.item_tag matches .struct_def or .enum_def or .newtype_def or .union_def);
+    elaborate_decl_sig(pt, input, decl)#
+}
+
+pub fn elaborate_trait_header(pt: *PerThread<fc>, input: UnitInput, decl: DeclId) -> #emit_diag !ElabErr TermId where quote fc: *Fcu {
+    let o? = input.owner(decl) else { return error ElabErr.InvalidDeclaration; }
+    return error ElabErr.InvalidDeclaration while o.item_tag != .trait_def;
+    elaborate_decl_sig(pt, input, decl)#
+}
+
+pub fn elaborate_impl_header(pt: *PerThread<fc>, input: UnitInput, decl: DeclId) -> #emit_diag !ElabErr TermId where quote fc: *Fcu {
+    let o? = input.owner(decl) else { return error ElabErr.InvalidDeclaration; }
+    return error ElabErr.InvalidDeclaration while not (o.item_tag matches .impl_def or .impl_trait_def);
+    elaborate_decl_sig(pt, input, decl)#
+}
+
+pub fn elaborate_typealias(pt: *PerThread<fc>, input: UnitInput, decl: DeclId) -> #emit_diag !ElabErr TermId where quote fc: *Fcu {
+    let o? = input.owner(decl) else { return error ElabErr.InvalidDeclaration; }
+    return error ElabErr.InvalidDeclaration while o.item_tag != .typealias_def;
+    elaborate_decl_sig(pt, input, decl)#
+}
