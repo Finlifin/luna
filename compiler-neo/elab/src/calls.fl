@@ -6,6 +6,7 @@
 use expr_methods.Invocation;
 use expr_runtime.Clauses;
 use exprs.{Expressions, ty}
+use infra_binders.has;
 use input.UnitInput;
 use luna_base.{DeclId, SymId}
 use luna_body_ir.{BodyOperand, ExprId, RawOp}
@@ -24,6 +25,7 @@ struct Argument {
     index: usize,
     defaulted: bool = false,
     by_ref: bool = false,
+    via_protocol: bool = false,
     value: ?ExprId = null,
 }
 
@@ -135,7 +137,15 @@ impl:calls Expressions<fc> where quote fc: *Fcu {
         return error ElabErr.TypeMismatch while not matched;
     }
 
-    fn order_args(*self, n: HirNode, count: usize, input: UnitInput, params: Slice<HirNodeId>, args: *Vec<Argument>) -> !ElabErr void {
+    fn order_args(
+        *self,
+        n: HirNode,
+        count: usize,
+        input: UnitInput,
+        params: Slice<HirNodeId>,
+        args: *Vec<Argument>,
+        items: *Vec<HirNodeId>,
+    ) -> !ElabErr void {
         var next = 0usize;
         for i in 1usize..n.children.len_usize() {
             var source = self.child(n, i)!;
@@ -151,8 +161,31 @@ impl:calls Expressions<fc> where quote fc: *Fcu {
                 }
                 source = self.child(arg, 0usize)!;
             } else {
-                while index < count and parameter_at(args.as_slice(), index) {
+                while index < count {
+                    if index < params.len() {
+                        let param = input.hir.node(params[index].*).unwrap();
+                        if has(param.flags, 4u16) {
+                            index += 1usize;
+                            continue;
+                        }
+                        if has(param.flags, 256u16) {
+                            break;
+                        }
+                    }
+                    break while not parameter_at(args.as_slice(), index);
                     index += 1usize;
+                }
+                if index < params.len() and has(input.hir.node(params[index].*).unwrap().flags, 256u16) {
+                    if items.is_empty() {
+                        return error ElabErr.InvalidCall while parameter_at(args.as_slice(), index);
+                        args.push(Argument { source: source, index: index, via_protocol: true });
+                    } else {
+                        -- A single collector represents one contiguous run of source arguments.
+                        return error ElabErr.InvalidCall while args.get(args.len() - 1usize).unwrap().index != index;
+                    }
+                    items.push(source);
+                    next = index;
+                    continue;
                 }
                 next = index + 1usize;
             }
@@ -163,6 +196,10 @@ impl:calls Expressions<fc> where quote fc: *Fcu {
             continue while parameter_at(args.as_slice(), i);
             return error ElabErr.InvalidCall while i >= params.len();
             let param = input.hir.node(params[i].*).unwrap();
+            if has(param.flags, 4u16) or has(param.flags, 256u16) {
+                args.push(Argument { source: params[i].*, index: i, via_protocol: true });
+                continue;
+            }
             return error ElabErr.InvalidCall while param.children.len < 2u32;
             args.push(Argument { source: input.hir.child(params[i].*, 1usize).unwrap(), index: i, defaulted: true });
         }
@@ -246,12 +283,29 @@ impl:calls Expressions<fc> where quote fc: *Fcu {
             return error ElabErr.InvalidCall while count == 0usize;
             args.push(Argument { source: closure, index: count - 1usize });
         }
-        self.order_args(n, count, clauses.input, params, args.ref)!;
+        var items = Vec<HirNodeId>.new();
+        self.order_args(n, count, clauses.input, params, args.ref, items.ref)!;
         if not metas.is_empty() and want.is_some() {
             let expected = want.unwrap();
             self.infer_argument(result, expected, metas, env)!;
         }
         self.check_args(sig, metas, env, clauses.input, args.ref, 0usize)!;
+
+        -- Let ordinary arguments solve the collector and implicit target types first.
+        for i in 0usize..args.len() {
+            let arg = args.get(i).unwrap();
+            continue while not arg.via_protocol;
+            let formal = self.signature_term(sig, 2usize + arg.index)!;
+            let target_type? = self.apply_type(formal, metas, env) else { return error ElabErr.UnresolvedMandatoryObligation; }
+            let param = clauses.input.hir.node(params[arg.index].*).unwrap();
+            let value = if has(param.flags, 256u16) {
+                self.collect_arguments(n, target_type, items.as_slice())!
+            } else {
+                let d = DeclId.new(self.unit.*.body.body.raw_data_of(callee).unwrap().as(u32)).unwrap();
+                self.implicit_argument(n, target_type, param.name.ok_or(ElabErr.InvalidCall)!, d)!
+            }
+            args[i].value.* = value;
+        }
         let out? = self.apply_type(result, metas, env) else { return error ElabErr.UnresolvedMandatoryObligation; }
         if self.unit.*.body.body.op_of(callee) == RawOp.FUNCTION {
             let decl = DeclId.new(self.unit.*.body.body.raw_data_of(callee).unwrap().as(u32)).unwrap();
@@ -283,7 +337,7 @@ impl:calls Expressions<fc> where quote fc: *Fcu {
     ) -> !ElabErr void {
         for i in start..args.len() {
             let a = args.get(i).unwrap();
-            continue while a.value.is_some();
+            continue while a.value.is_some() or a.via_protocol;
             let formal = self.signature_term(sig, 2usize + a.index)!;
             var expected = self.apply_type(formal, metas, env);
             if expected.is_none() and self.kind(a.source) == .closure {

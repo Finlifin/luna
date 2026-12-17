@@ -55,6 +55,7 @@ struct Expressions where quote fc: *Fcu {
     impl use @operators.operators;
     impl use @patterns.patterns;
     impl use @calls.calls;
+    impl use @expr_protocol_calls.protocol_calls;
 }
 
 impl Expressions<fc> where quote fc: *Fcu {

@@ -1,0 +1,44 @@
+use expr_tests.{contains, program}
+use luna_body_ir.RawOp;
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+test variadic_call_uses_one_witness_for_both_protocol_steps {
+    var code = 0u16;
+    let text =
+        "struct List where T {} pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = .Tuple'builtin; struct Bag {} trait VariadicCollector {} impl VariadicCollector for Bag { fn variadic_init() -> u32 { 0 } fn variadic_collect(tmp: *u32, args: S) -> Bag where S { Bag {} } } fn collect(...xs: Bag) -> u32 { 0 } fn run() -> u32 { let pair = (3u32,true); collect(1u32,...pair,false) + collect() }";
+    let b = program(text, code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(contains(b.ref, RawOp.INDEX));
+    std.panic.assert(contains(b.ref, RawOp.TUPLE));
+    std.panic.assert(contains(b.ref, RawOp.ADDRESS_OF));
+    std.panic.assert_eq(b.witnesses_slice().len(), 2usize);
+    let ops = b.ops_slice();
+    var count = 0usize;
+    for i in 0usize..ops.len() {
+        if ops[i].* == RawOp.CALL_TRAIT_WITNESS {
+            count += 1usize;
+        }
+    }
+    std.panic.assert_eq(count, 4usize);
+}
+
+test named_variadic_argument_is_already_collected {
+    var code = 0u16;
+    let b = program("struct Bag {} fn collect(...xs: Bag) -> u32 { 0 } fn run() -> u32 { collect(.xs = Bag {}) }", code.ref).unwrap();
+    std.panic.assert(b.witnesses_slice().is_empty());
+    let bad = program("struct Bag {} fn collect(...xs: Bag) -> u32 { 0 } fn run() -> u32 { collect(1u32) }", code.ref);
+    std.panic.assert(bad matches error ElabErr.InvalidCall);
+}
+
+test omitted_implicit_argument_runs_pass_and_splices_the_result {
+    var code = 0u16;
+    let text =
+        "struct Context { callable_name_val: str, } struct CallDescription {} trait ImplicitPassing where key:Symbol {} impl ImplicitPassing<.chosen> for u32 { pure comptime fn pass(caller: Context, callee: Context, calling: CallDescription) -> <|- u32> { '(27u32) } } fn f(implicit chosen:u32) -> u32 { chosen } fn run() -> u32 { f() }";
+    let b = program(text, code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert_eq(b.witnesses_slice().len(), 1usize);
+    std.panic.assert(contains(b.ref, RawOp.LIT_U64));
+    std.panic.assert(not contains(b.ref, RawOp.CALL_TRAIT_WITNESS));
+    std.panic.assert(not contains(b.ref, RawOp.RECORD));
+    let rejected = program("fn f(implicit missing:u32)->u32 { missing } fn run()->u32 { f() }", code.ref);
+    std.panic.assert(rejected matches error ElabErr.InvalidCall);
+}

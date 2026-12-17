@@ -1,0 +1,179 @@
+{-
+    A protocol call is anchored by a single committed implementation witness.
+    Its member reference identifies the exact callee for evaluation and codegen.
+    Temporary call-site metadata and generated code do not cross staging.
+-}
+use exprs.{Expressions, ty}
+use luna_base.{DeclId, StagePhase, SymId}
+use luna_body_ir.{BodyOperand, BodyWitnessRecord, ExprId, RawOp, WitnessIdx}
+use luna_comptime.CodePort;
+use luna_fcu.Fcu;
+use luna_hir.{HirNode, HirNodeId}
+use luna_pool.{RawTermTag, TermId, TypeRef}
+use luna_resolution.{CapabilityKind, resolve_capability}
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+struct ProtocolCall {
+    slot: WitnessIdx,
+    record: BodyWitnessRecord,
+}
+
+derive Clone, Copy for ProtocolCall;
+
+impl:protocol_calls Expressions<fc> where quote fc: *Fcu {
+    fn protocol_call(*self, t: TypeRef, cap: CapabilityKind, phase: StagePhase, params: Slice<TypeRef>) -> !ElabErr ProtocolCall {
+        let u = self.unit.*;
+        let plans = self.delivery(t)!;
+        let index = u.body.body.witnesses_slice().len();
+        let slot = WitnessIdx.new(index.as(u32)).unwrap();
+        let result =
+            resolve_capability(self.pt.*, t, cap, phase, u.overlay, u.inf, u.ptc, .args = params, .builder = u.body, .delivery = plans.as_slice());
+        result match {
+            .selected(w) => ProtocolCall { slot: slot, record: w },
+            .budget_exceeded => error ElabErr.BudgetExhausted,
+            .ambiguous { candidate_count: _ } => error ElabErr.Ambiguous,
+            .blocked { wait_key: _, observed_gen: _, higher_precision_pending: _ } => error ElabErr.UnresolvedMandatoryObligation,
+            _ => error ElabErr.InvalidCall,
+        }
+    }
+
+    fn protocol_member(*self, n: HirNode, call: ProtocolCall, name: str, extra: ?TypeRef) -> !ElabErr ExprId {
+        let record = call.record;
+        let owner = record.kind match {
+            .frozen_impl(d) or .mounted_named_impl(d) => d,
+            .local_impl(i) => DeclId.new(i).unwrap(),
+            _ => record.trait_decl,
+        }
+        let key = fc.strings.lookup(name).ok_or(ElabErr.InvalidCall)!;
+        let d = self.method_id(owner, key).ok_or(ElabErr.InvalidCall)!;
+        let original = self.signature(d)!;
+        var inputs = self.witness_inputs(record)!;
+        if extra is param? do {
+            inputs.push(param);
+        }
+        let sig = self.member_signature(original, record.trait_decl, record.subject, inputs.as_slice())!;
+        let words = [BodyOperand.decl(record.trait_decl), BodyOperand.word(0u32), BodyOperand.word(0u32), BodyOperand.ty(record.subject)];
+        self.packet(n, RawOp.TRAIT_METHOD, .decl(d), words.as_slice(), ty(sig))
+    }
+
+    fn protocol_apply(*self, n: HirNode, call: ProtocolCall, method: ExprId, args: Slice<ExprId>) -> !ElabErr ExprId {
+        let sig = self.callable(self.value_type(method).core).ok_or(ElabErr.InvalidCall)!;
+        return error ElabErr.InvalidCall while fc.pool.extra_word(sig, 1usize) != args.len().as(u32);
+        var values = Vec<ExprId>.new();
+        values.push(method);
+        for i in 0usize..args.len() {
+            let value = args[i].*;
+            let formal = self.signature_term(sig, 2usize + i)!;
+            return error ElabErr.TypeMismatch while self.value_type(value).core != formal;
+            values.push(value);
+        }
+        let result = self.signature_term(sig, 0usize)!;
+        let out = if result == call.record.subject.core { call.record.subject } else { ty(result) }
+        self.unit.*.body.call_witness(call.slot, values.as_slice(), out, .span = n.span)! {
+            _ => return error ElabErr.InvalidCall,
+        }
+    }
+
+    fn argument_tuple(*self, n: HirNode, items: Slice<HirNodeId>) -> !ElabErr ExprId {
+        let head = ingest.builtin_binding(fc, self.input.*, "Tuple").ok_or(ElabErr.UnknownName)!;
+        var steps = Vec<ExprId>.new();
+        var values = Vec<ExprId>.new();
+        let spread = self.has_spread(n)!;
+        for i in 0usize..items.len() {
+            let id = items[i].*;
+            let arg = self.node(id);
+            if arg.element matches .clause(.expand_argument) {
+                let value = self.check(self.child(arg, 0usize)!, null)!;
+                let one = self.materialize(arg, value, steps.ref)!;
+                self.expand_sequence(arg, one, values.ref)!;
+                continue;
+            }
+            let value = self.check(id, null)!;
+            if spread {
+                values.push(self.materialize(arg, value, steps.ref)!);
+            } else {
+                values.push(value);
+            }
+        }
+        var types = Vec<TypeRef>.new();
+        var fields = Vec<BodyOperand>.new();
+        for i in 0usize..values.len() {
+            let value = values.get(i).unwrap();
+            types.push(self.value_type(value));
+            fields.push(.expr(value));
+        }
+        let t = self.literal_instance(head, types.as_slice())!;
+        let product = self.packet(n, RawOp.TUPLE, .word(fields.len().as(u32)), fields.as_slice(), t)!;
+        self.finish_steps(n, steps.as_slice(), product)
+    }
+
+    fn collect_arguments(*self, n: HirNode, t: TypeRef, items: Slice<HirNodeId>) -> !ElabErr ExprId {
+        let empty = Vec<TypeRef>.new();
+        let phase = self.phase();
+        let call = self.protocol_call(t, .variadic_collector, phase, empty.as_slice())!;
+        let source = self.argument_tuple(n, items)!;
+        let input = self.value_type(source);
+        if phase == .comptime_phase {
+            let member = self.protocol_member(n, call, "comptime_variadic_collect", input)!;
+            let args = [source];
+            let result = self.protocol_apply(n, call, member, args.as_slice())!;
+            return self.coerce(n, result, t);
+        }
+        let mutator = self.protocol_member(n, call, "variadic_collect", input)!;
+        let init = self.protocol_member(n, call, "variadic_init", input)!;
+        let none = Vec<ExprId>.new();
+        let tmp = self.protocol_apply(n, call, init, none.as_slice())!;
+        var steps = Vec<ExprId>.new();
+        let scratch = self.materialize(n, tmp, steps.ref, .mutable = true)!;
+        let base = self.value_type(scratch);
+        let ptr = fc.pool.alloc_term(RawTermTag.POINTER, base.core.raw_u32());
+        let address = self.emit(n, RawOp.ADDRESS_OF, scratch.raw_u32().as(u64), TypeRef.with_env(ptr, base.env));
+        let actuals = [address, source];
+        let result = self.protocol_apply(n, call, mutator, actuals.as_slice())!;
+        let collected = self.coerce(n, result, t)!;
+        self.finish_steps(n, steps.as_slice(), collected)
+    }
+
+    fn call_context(*self, n: HirNode, t: TypeRef, d: ?DeclId) -> !ElabErr ExprId {
+        let decl = self.nominal(t.core).ok_or(ElabErr.InvalidType)!;
+        let fields = self.field_names(t)!;
+        var packet = Vec<BodyOperand>.new();
+        packet.push(.word(fields.len().as(u32)));
+        for i in 0usize..fields.len() {
+            let id = d.ok_or(ElabErr.InvalidCall)!;
+            let input = self.input.*.for_decl(id).ok_or(ElabErr.InvalidCall)!;
+            let key = fields.get(i).unwrap();
+            let name = fc.strings.get(key);
+            let value = when {
+                name == "package_name_val" => input.package_name.ok_or(ElabErr.InvalidCall)!,
+                name == "module_path_val" => input.module_name.ok_or(ElabErr.InvalidCall)!,
+                name == "callable_name_val" => input.owner(id).unwrap().name,
+                else => return error ElabErr.InvalidCall,
+            }
+            return error ElabErr.TypeMismatch while self.field(t, key)!.t != ty(TermId.TY_STR);
+            packet.push(.expr(self.emit(n, RawOp.LIT_STR, value.raw_u32().as(u64), ty(TermId.TY_STR))));
+        }
+        self.packet(n, RawOp.RECORD, .decl(decl), packet.as_slice(), t)
+    }
+
+    fn implicit_argument(*self, n: HirNode, t: TypeRef, name: SymId, callee: DeclId) -> !ElabErr ExprId {
+        let key = fc.pool.alloc_term(RawTermTag.VAL_SYMBOL, name.raw_u32());
+        let params = [ty(key)];
+        let call = self.protocol_call(t, .implicit_passing, .runtime_phase, params.as_slice())!;
+        let mark = self.unit.*.body.checkpoint();
+        let member = self.protocol_member(n, call, "pass", null)!;
+        let sig = self.callable(self.value_type(member).core).ok_or(ElabErr.InvalidCall)!;
+        return error ElabErr.InvalidCall while fc.pool.extra_word(sig, 1usize) != 3u32;
+        let caller = self.call_context(n, ty(self.signature_term(sig, 2usize)!), self.unit.*.owner.*)!;
+        let target = self.call_context(n, ty(self.signature_term(sig, 3usize)!), callee)!;
+        let site = self.call_context(n, ty(self.signature_term(sig, 4usize)!), null)!;
+        let actuals = [caller, target, site];
+        let code = self.protocol_apply(n, call, member, actuals.as_slice())!;
+        let proof = self.generator(code)!;
+        self.unit.*.body.rollback(mark);
+        return error ElabErr.TypeMismatch while proof.is_pattern or not proof.ports.is_empty() or ty(proof.result) != t;
+        let ports = Vec<CodePort>.new();
+        self.expand(n, proof.ref, ports.as_slice())
+    }
+}
