@@ -38,6 +38,7 @@ use calls.Argument;
 use exprs.{Expressions, ty}
 use luna_base.{DeclId, SymId}
 use luna_body_ir.{BodyOperand, ExprId, LocalIdx, RawOp, VariantDomain, pack2}
+use luna_comptime.CodePort;
 use luna_fcu.Fcu;
 use luna_hir.HirNode;
 
@@ -150,24 +151,25 @@ impl:code Expressions<fc> where quote fc: *Fcu {
         self.hole()!;
         let at = self.child(n, n.children.len_usize() - 1usize)!;
         let before = self.staging.*;
+        let mark = self.unit.*.body.checkpoint();
         self.staging.* = true;
         let code = self.check(at, null)!;
         self.staging.* = before;
         let t = self.value_type(code);
         return error ElabErr.TypeMismatch while fc.pool.tag_of(t.core) != RawTermTag.CONTEXTUAL_CODE;
         let ports = self.substitutions(n, t.core)!;
-        var words = Vec<BodyOperand>.new();
-        words.push(.word(ports.len().as(u32)));
+        var actuals = Vec<CodePort>.new();
         for i in 0usize..ports.len() {
             let slot? = self.local(ports.get(i).unwrap()) else { return error ElabErr.UnknownName; }
             let actual = self.unit.*.body.body.locals_slice()[slot.index()].ty.*;
             let formal = self.runtime_port(self.signature_term(t.core, 3usize + i * 2usize)!)!;
             return error ElabErr.TypeMismatch while formal != actual;
-            words.push(.symbol(self.port_name(t.core, i)!));
-            words.push(.local(slot));
+            actuals.push(CodePort { name: self.port_name(t.core, i)!, local: slot, ty: actual });
         }
-        let result = self.runtime_port(self.signature_term(t.core, 0usize)!)!;
-        self.packet(n, RawOp.SPLICE_EXPR, .expr(code), words.as_slice(), result)
+        let proof = self.generator(code)!;
+        self.unit.*.body.rollback(mark);
+        return error ElabErr.TypeMismatch while proof.ty != t.core;
+        self.expand(n, proof.ref, actuals.as_slice())
     }
 
     fn instantiate_quote(*self, n: HirNode, decl: DeclId, params: Slice<HirNodeId>, args: Slice<Argument>, result: TypeRef) -> !ElabErr ExprId {

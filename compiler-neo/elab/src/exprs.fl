@@ -37,6 +37,7 @@ struct Expressions where quote fc: *Fcu {
     template_exit: ?LocalIdx = null,
 
     impl use @cmtt.code;
+    impl use @expr_stage.staged;
 
     impl use @closures.closures;
     impl use @effects.effects;

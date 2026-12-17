@@ -1,0 +1,296 @@
+{-
+    Evaluate only the splice operand. A code value authorizes a particular
+    frozen fragment and carries its interface, never a VM storage address.
+    Copy reachable expressions once, translating ports through the verified
+    plan. A declaration read guard pins the input during the copy.
+-}
+use exprs.{Expressions, ty}
+use luna_base.{DeclId, ItemRelSpan, SymId}
+use luna_body_ir.{BodyIr, BodyIrBuilder, BodyOperand, ExprId, LocalIdx, PatId, RawOp, RawPatOp, pack2, pack_sub}
+use luna_comptime.{CodePort, CodeWitness, ComptimeErr, SplicePlan, VmBudget, comptime_host_observe, comptime_side_effect, eval_code}
+use luna_fcu.{Fcu, PerThread}
+use luna_hir.HirNode;
+use luna_pool.{RawTermTag, TermId, TypeRef}
+use std.prelude.*;
+use unit_elab.{ElabErr, UnitElab}
+
+fn evaluate(
+    root: ExprId,
+    args: Slice<TermId>,
+    budget: *VmBudget,
+) -> !ComptimeErr CodeWitness where quote fc: *Fcu, quote pt: *PerThread<fc>, quote unit: *UnitElab<>, quote body: *BodyIr<> {
+    eval_code(fc.pool, body, args, budget, .root = root)# {
+        comptime_host_observe(req, k) => {
+            let response = host.observe<fc, pt, unit, body>(req, null);
+            resume response;
+        },
+        comptime_side_effect(_) => error ComptimeErr.UnsupportedOp,
+    }
+}
+
+impl:staged Expressions<fc> where quote fc: *Fcu {
+    fn generator(*self, root: ExprId) -> !ElabErr CodeWitness {
+        var budget = VmBudget.default_budget();
+        budget.max_steps = self.unit.*.budgets.steps.*;
+        let args = Vec<TermId>.new();
+        let pt = self.pt.*;
+        let unit = self.unit.*;
+        let body = unit.body.body;
+        let answer = evaluate<fc, pt, unit, body>(root, args.as_slice(), budget.ref);
+        self.unit.*.budgets.steps.* = budget.max_steps;
+        answer! {
+            _ => return error ElabErr.ComptimeFailed,
+        }
+    }
+
+    fn splice_pattern(*self, n: HirNode, subject: TypeRef) -> !ElabErr PatId {
+        self.hole()!;
+        let mark = self.unit.*.body.checkpoint();
+        let origin = self.child(n, n.children.len_usize() - 1usize)!;
+        let before = self.staging.*;
+        self.staging.* = true;
+        let code = self.check(origin, null)!;
+        self.staging.* = before;
+        let t = self.value_type(code);
+        return error ElabErr.TypeMismatch while fc.pool.tag_of(t.core) != RawTermTag.CODE_PATTERN;
+        let proof = self.generator(code)!;
+        self.unit.*.body.rollback(mark);
+        return error ElabErr.TypeMismatch while not proof.is_pattern or proof.ty != t.core or ty(proof.result) != subject;
+        let outputs = self.substitutions(n, t.core)!;
+        var ports = Vec<CodePort>.new();
+        for i in 0usize..outputs.len() {
+            let name = outputs.get(i).unwrap();
+            for j in 0usize..i {
+                return error ElabErr.InvalidPattern while outputs.get(j) == name;
+            }
+            let out = self.runtime_port(self.signature_term(t.core, 3usize + i * 2usize)!)!;
+            let slot = self.declare(name, out, false, false)!;
+            ports.push(CodePort { name: self.port_name(t.core, i)!, local: slot, ty: out });
+        }
+        let dest = self.unit.*.body;
+        let base = dest.body.locals_slice().len().as(u32);
+        let plan = proof.ref.bind(dest.body, ports.as_slice(), base)! {
+            _ => return error ElabErr.InvalidPattern,
+        }
+        let frozen? = fc.decls.body(proof.owner) else { return error ElabErr.InvalidDeclaration; }
+        let src = frozen.view();
+        var remap = Remap { source: src, dest: dest, plan: plan.ref, span: n.span, cache: Vec<?ExprId>.new() }
+        remap.locals()!;
+        for i in 0usize..src.expr_count() {
+            remap.cache.push(null);
+        }
+        remap.copy_pattern(proof.root, 0u32)
+    }
+
+    fn expand(*self, n: HirNode, w: *CodeWitness, ports: Slice<CodePort>) -> !ElabErr ExprId {
+        return error ElabErr.InvalidType while w.is_pattern.*;
+        let dest = self.unit.*.body;
+        let base = dest.body.locals_slice().len().as(u32);
+        let plan = w.bind(dest.body, ports, base)! {
+            _ => return error ElabErr.TypeMismatch,
+        }
+        let frozen? = fc.decls.body(w.owner.*) else { return error ElabErr.InvalidDeclaration; }
+        let src = frozen.view();
+        var remap = Remap { source: src, dest: dest, plan: plan.ref, span: n.span, cache: Vec<?ExprId>.new() }
+        remap.locals()!;
+        for i in 0usize..src.expr_count() {
+            remap.cache.push(null);
+        }
+        let root = remap.copy_node(w.root.*)!;
+        return error ElabErr.TypeMismatch while dest.body.ty_of(root) != ty(w.result.*);
+        root
+    }
+}
+
+struct Remap {
+    source: *BodyIr<>,
+    dest: *BodyIrBuilder<>,
+    plan: *SplicePlan,
+    span: ItemRelSpan,
+    cache: Vec<?ExprId>,
+    depth: usize = 0usize,
+}
+
+impl Remap {
+    fn locals(*self) -> !ElabErr void {
+        let total = self.source.*.locals_slice().len();
+        for i in 0usize..total {
+            var meta = self.source.*.locals_slice()[i].*;
+            meta.is_param = false;
+            meta.is_env_param = false;
+            let _ = self.dest.*.push_local(meta)! {
+                _ => return error ElabErr.InvalidDeclaration,
+            }
+        }
+    }
+
+    fn local(*self, raw: u32) -> !ElabErr u32 {
+        let idx = LocalIdx.new(raw).ok_or(ElabErr.InvalidExpression)!;
+        let moved = self.plan.*.translate(idx)! {
+            _ => return error ElabErr.InvalidExpression,
+        }
+        moved.raw_u32()
+    }
+
+    fn extra(*self, i: usize) -> !ElabErr u32 {
+        let src = self.source.*.extra_slice();
+        return error ElabErr.InvalidExpression while i >= src.len();
+        src[i].*
+    }
+
+    fn copy_node(*self, raw: u32) -> !ElabErr ExprId {
+        let id = ExprId.new(raw).ok_or(ElabErr.InvalidExpression)!;
+        return error ElabErr.InvalidExpression while id.index() >= self.cache.len();
+        if self.cache.get(id.index()).unwrap() is emitted? do {
+            return emitted;
+        }
+        return error ElabErr.BudgetExhausted while self.depth.* >= 256usize;
+        self.depth.* += 1usize;
+        let src = self.source.*;
+        let op = src.op_of(id).ok_or(ElabErr.InvalidExpression)!;
+        let data = src.raw_data_of(id).unwrap();
+        let t = src.ty_of(id).unwrap();
+        let out = self.emit(op, data, t)!;
+        self.depth.* -= 1usize;
+        self.cache[id.index()].* = out;
+        out
+    }
+
+    fn child(*self, raw: u32) -> !ElabErr u32 {
+        return raw while raw == u32.MAX;
+        self.copy_node(raw)!.raw_u32()
+    }
+
+    fn emit(*self, op: RawOp, data: u64, t: TypeRef) -> !ElabErr ExprId {
+        let lo = data'bitvec[0..32].as(u32);
+        let hi = data'bitvec[32..64].as(u32);
+        let tag = op.raw;
+        let mapped = when {
+            tag <= RawOp.LIT_PENDING_NUM.raw
+                or (tag >= RawOp.FUNCTION.raw and tag <= RawOp.STAGED_VALUE.raw)
+                or op == RawOp.OPTIONAL_ABSENT
+                or op == RawOp.VARIANT_UNIT => data,
+            op == RawOp.LOCAL or op == RawOp.CONTINUE => self.local(lo)!.as(u64),
+            op == RawOp.LET or op == RawOp.ASSIGN_LOCAL or op == RawOp.LOOP => pack2(self.local(lo)!, self.child(hi)!),
+            op == RawOp.BREAK => {
+                let value = if hi == 0u32 { 0u32 } else { self.child(hi - 1u32)! + 1u32 }
+                pack2(self.local(lo)!, value)
+            },
+            op == RawOp.OPTIONAL_PRESENT
+                or op == RawOp.EFFECT_RESUME
+                or (tag >= RawOp.RETURN.raw and tag <= RawOp.UNSAFE_SCOPE.raw)
+                or op == RawOp.INT_NEG
+                or op == RawOp.FLOAT_NEG
+                or op == RawOp.NOT
+                or op == RawOp.ADDRESS_OF
+                or op == RawOp.READ_PTR
+                or op == RawOp.ERROR_PROPAGATE => self.child(lo)!.as(u64),
+            op == RawOp.ERROR_CONVERT or op == RawOp.UNARY_CONV => pack_sub(lo.as(u8), self.child(hi)!),
+            tag >= RawOp.FIELD.raw and tag <= RawOp.NAMED_FIELD.raw => pack2(self.child(lo)!, hi),
+            (tag >= RawOp.INT_ADD.raw and tag <= RawOp.OR.raw)
+                or op == RawOp.BIT_INDEX
+                or op == RawOp.BIT_CONCAT
+                or op == RawOp.INDEX => pack2(self.child(lo)!, self.child(hi)!),
+            else => return self.packet(op, lo, hi.as(usize), t),
+        }
+        self.dest.*.push_expr(op, mapped, t, .span = self.span.*)
+    }
+
+    fn packet(*self, op: RawOp, lo: u32, at: usize, t: TypeRef) -> !ElabErr ExprId {
+        var words = Vec<BodyOperand>.new();
+        var low = lo;
+        when {
+            op == RawOp.BLOCK or op == RawOp.CALL_PREP or op == RawOp.CALL_SIMPLE or op == RawOp.RECORD => {
+                if op != RawOp.RECORD {
+                    low = self.child(lo)!;
+                }
+                let count = self.extra(at)!;
+                words.push(.word(count));
+                for i in 0usize..count.as(usize) {
+                    words.push(.expr(self.copy_node(self.extra(at + 1usize + i)!)!));
+                }
+            },
+            op == RawOp.IF => {
+                low = self.child(lo)!;
+                words.push(.expr(self.copy_node(self.extra(at)!)!));
+                words.push(.word(self.child(self.extra(at + 1usize)!)!));
+            },
+            op == RawOp.TUPLE or op == RawOp.ARRAY or op == RawOp.ANON_RECORD => {
+                for i in 0usize..lo.as(usize) {
+                    words.push(.expr(self.copy_node(self.extra(at + i)!)!));
+                }
+            },
+            op == RawOp.VARIANT => {
+                let count = self.extra(at + 1usize)!;
+                words.push(.word(self.extra(at)!));
+                words.push(.word(count));
+                for i in 0usize..count.as(usize) {
+                    words.push(.expr(self.copy_node(self.extra(at + 2usize + i)!)!));
+                }
+            },
+            else => return error ElabErr.Unsupported,
+        }
+        self.dest.*.packet_expr(op, .word(low), words.as_slice(), t, .span = self.span.*)! {
+            _ => return error ElabErr.InvalidExpression,
+        }
+    }
+}
+
+impl Remap {
+    fn pat_word(*self, i: usize) -> !ElabErr u32 {
+        let words = self.source.*.pat_extra_slice();
+        return error ElabErr.InvalidPattern while i >= words.len();
+        words[i].*
+    }
+
+    fn copy_pattern(*self, raw: u32, depth: u32) -> !ElabErr PatId {
+        return error ElabErr.BudgetExhausted while depth >= 256u32;
+        let id = PatId.new(raw).ok_or(ElabErr.InvalidPattern)!;
+        let op = self.source.*.pat_op(id).ok_or(ElabErr.InvalidPattern)!;
+        let data = self.source.*.pat_data(id).unwrap();
+        let lo = data'bitvec[0..32].as(u32);
+        let hi = data'bitvec[32..64].as(u32);
+        let next = depth + 1u32;
+        let mapped = when {
+            op == RawPatOp.WILD
+                or op == RawPatOp.UNIT
+                or op == RawPatOp.OPTIONAL_ABSENT
+                or op == RawPatOp.LIT_INLINE
+                or op == RawPatOp.LIT_TERM
+                or op == RawPatOp.VARIANT_UNIT => data,
+            op == RawPatOp.BINDING or op == RawPatOp.OBSERVE => pack2(self.local(lo)!, self.copy_pattern(hi, next)!.raw_u32()),
+            op == RawPatOp.OPTIONAL_PRESENT or op == RawPatOp.ERROR_RESULT => pack2(self.copy_pattern(lo, next)!.raw_u32(), hi),
+            op == RawPatOp.GUARD or op == RawPatOp.THEN => pack2(self.copy_pattern(lo, next)!.raw_u32(), self.child(hi)!),
+            op == RawPatOp.OR or op == RawPatOp.TUPLE or op == RawPatOp.VARIANT => {
+                let at = hi.as(usize);
+                let variant = op == RawPatOp.VARIANT;
+                let start = at + variant.select(2usize, 0usize);
+                let count = if variant { self.pat_word(at + 1usize)! } else { lo }
+                var children = Vec<PatId>.new();
+                for j in 0usize..count.as(usize) {
+                    let p = self.copy_pattern(self.pat_word(start + j)!, next)!;
+                    children.push(p);
+                }
+                let out = when {
+                    variant =>
+                        self
+                            .dest
+                            .*
+                            .variant_pattern(
+                                DeclId.new(lo).ok_or(ElabErr.InvalidPattern)!,
+                                self.pat_word(at)!,
+                                children.as_slice(),
+                                .span = self.span.*,
+                            ),
+                    op == RawPatOp.OR => self.dest.*.or_pattern(children.as_slice(), .span = self.span.*),
+                    else => self.dest.*.tuple_pattern(children.as_slice(), .span = self.span.*),
+                }
+                return out! {
+                    _ => return error ElabErr.InvalidPattern,
+                }
+            },
+            else => return error ElabErr.Unsupported,
+        }
+        self.dest.*.push_pattern(op, mapped, .span = self.span.*)
+    }
+}

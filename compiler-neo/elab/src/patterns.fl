@@ -117,6 +117,7 @@ impl:patterns Expressions<fc> where quote fc: *Fcu {
                 let inner = self.pattern(self.child(n, 0usize)!, self.operand_type(subject).unwrap(), domains)!;
                 self.unit.*.body.push_pattern(RawPatOp.OPTIONAL_PRESENT, inner.raw_u32().as(u64), .span = n.span)
             },
+            .code_splice => self.splice_pattern(n, subject)!,
             .const_pat => self.constant_pattern(n, subject)!,
             .projection => { self.variant_pattern(n, .symbol, subject, domains)! },
             .symbol or .app_tuple or .app_struct => self.variant_pattern(n, kind, subject, domains)!,

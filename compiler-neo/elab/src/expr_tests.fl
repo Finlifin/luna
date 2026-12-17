@@ -128,6 +128,18 @@ fn program(text: str, code: *u16) -> !ElabErr BodyIr<> {
     built!;
     fc.ref.impl_index.* = candidates.freeze();
     var pt = PerThread<fc.ref>.new(0u8);
+    for i in 0usize..range.len_usize() - 1usize {
+        let decl = input.decl(i).unwrap();
+        let row = input.owner(decl).unwrap();
+        if row.modifiers.is_comptime and row.body.is_some() {
+            let published = freeze.elaborate_and_publish_body(pt.ref, input, decl)# {
+                emit_diag(d) => {
+                    code.* = d.code.number;
+                },
+            }
+            published!;
+        }
+    }
     var unit = UnitElab<>.new(input.decl(range.len_usize() - 1usize).unwrap());
     sigs.bind_parameters<fc.ref>(input, unit.ref)!;
     let expr = elaborate_body(pt.ref, input, unit.ref)# {
@@ -246,7 +258,9 @@ test quote_ports_and_runtime_binding_substitution {
     std.panic.assert(contains(quoted.ref, RawOp.QUOTE_EXPR));
     std.panic.assert(quoted.pat_count() > 0usize);
     let spliced = program("comptime fn twice() -> <x: u32 |- u32> { '(x + x) } fn run(n:u32) -> u32 { ~[x = n]<twice()> }", code.ref).unwrap();
-    std.panic.assert(contains(spliced.ref, RawOp.SPLICE_EXPR));
+    std.panic.assert(not contains(spliced.ref, RawOp.SPLICE_EXPR));
+    std.panic.assert(not contains(spliced.ref, RawOp.CALL_SIMPLE));
+    std.panic.assert(contains(spliced.ref, RawOp.INT_ADD));
     let missing = program("comptime fn twice() -> <x: u32 |- u32> { '(x + x) } fn run(n:bool) -> u32 { ~[x = n]<twice()> }", code.ref);
     std.panic.assert(missing matches error ElabErr.TypeMismatch);
     let bad = program("fn runtime() -> <|- u32> { '(0u32) }", code.ref);
@@ -274,4 +288,14 @@ test opening_callback_rebases_its_outer_type_binder {
     std.panic.assert(contains(direct.ref, RawOp.CALL_SIMPLE));
     let nested = program("fn apply(cb: fn(?T) -> ?T, x: ?T) -> ?T where T { cb(x) }", code.ref).unwrap();
     std.panic.assert_eq(nested.ty_of(nested.root.unwrap()).unwrap(), nested.locals_slice()[1usize].ty.*);
+}
+
+test pattern_splice_installs_fresh_output_binding {
+    var code = 0u16;
+    let body =
+        program("comptime fn variable() -> <u32 -| y: u32> { '<y> } fn run(x:u32) -> u32 { x match { ~[y = n]<variable()> => n, } }", code.ref)
+            .unwrap();
+    std.panic.assert_eq(body.match_plans_slice().len(), 1usize);
+    std.panic.assert(body.match_plans_slice()[0usize].is_exhaustive.*);
+    std.panic.assert(not contains(body.ref, RawOp.SPLICE_EXPR));
 }
