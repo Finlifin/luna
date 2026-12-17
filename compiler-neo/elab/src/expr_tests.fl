@@ -436,3 +436,33 @@ test resume_is_scoped_to_the_operation_and_its_result {
     let stray = program("fn run() -> u32 { resume 0u32; }", code.ref);
     std.panic.assert(stray matches error ElabErr.InvalidControlFlow);
 }
+
+test explicit_trait_method_selects_only_the_qualified_interface {
+    var code = 0u16;
+    let b =
+        program(
+            "struct X {} trait A { fn read(self) -> bool; } trait B { fn read(self) -> u32; } impl A for X { fn read(self) -> bool { false } } impl B for X { fn read(self) -> u32 { 12 } } impl X { fn read(self) -> u8 { 0 } } fn run(x: X) -> u32 { x.as(B).read() }",
+            code.ref,
+        )
+            .unwrap();
+    std.panic.assert_eq(b.witnesses_slice().len(), 1usize);
+    std.panic.assert(contains(b.ref, RawOp.CALL_TRAIT_WITNESS));
+    let missing =
+        program(
+            "struct X {} trait A { fn read(self) -> u32; } impl X { fn read(self) -> u32 { 0 } } fn run(x: X) -> u32 { x.as(A).read() }",
+            code.ref,
+        );
+    std.panic.assert(missing matches error ElabErr.InvalidCall);
+}
+
+test qualified_method_passes_interface_arguments_to_selection {
+    var code = 0u16;
+    let b =
+        program(
+            "struct X {} trait Read where T { fn read(self) -> T; } impl Read<bool> for X { fn read(self) -> bool { false } } impl Read<u32> for X { fn read(self) -> u32 { 42 } } fn run(x: X) -> u32 { x.as(Read<u32>).read() }",
+            code.ref,
+        )
+            .unwrap();
+    std.panic.assert_eq(b.witnesses_slice().len(), 1usize);
+    std.panic.assert(contains(b.ref, RawOp.CALL_TRAIT_WITNESS));
+}

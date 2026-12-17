@@ -90,16 +90,19 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         plans
     }
 
-    fn trial_method(*self, t: TypeRef, iface: DeclId, commit: bool) -> !ElabErr ?BodyWitnessRecord {
+    fn trial_method(*self, t: TypeRef, iface: DeclId, arguments: Slice<TypeRef>, commit: bool) -> !ElabErr ?BodyWitnessRecord {
         let stage = self.phase();
         let pt = self.pt.*;
         let u = self.unit.*;
         let plans = self.delivery(t)!;
         let items = plans.as_slice();
-        let trial = u.probe(commit) do || -> #[emit_diag, comptime_side_effect] ?SelectOutcome {
-            let empty = Vec<TypeRef>.new();
-            select_trait_impl(pt, t, iface, empty.as_slice(), stage, u.overlay, u.inf, u.ptc, .builder = u.body, .delivery = items)
-        }
+        let trial = u
+            .probe(
+                commit,
+            ) do || -> #[
+            emit_diag,
+            comptime_side_effect,
+        ] ?SelectOutcome { select_trait_impl(pt, t, iface, arguments, stage, u.overlay, u.inf, u.ptc, .builder = u.body, .delivery = items) }
         let .succeeded(result) = trial! else { return error ElabErr.UnresolvedMandatoryObligation; }
         result match {
             .selected(w) => w,
@@ -167,15 +170,19 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             continue while owner.item_tag != .trait_def;
             continue while sigs.lookup(fc, self.input.*, owner.name) != iface;
             continue while self.method_id(iface, name).is_none();
-            let result = self.trial_method(t, iface, false)!;
+            let result = self.trial_method(t, iface, Slice<TypeRef>.empty(), false)!;
             continue while result.is_none();
             return error ElabErr.Ambiguous while selected.is_some();
             selected = iface;
         }
         let iface? = selected else { return error ElabErr.UnknownName; }
+        self.commit_method(n, t, name, receiver, iface, Slice<TypeRef>.empty())
+    }
+
+    fn commit_method(*self, n: HirNode, t: TypeRef, name: SymId, receiver: ?ExprId, iface: DeclId, arguments: Slice<TypeRef>) -> !ElabErr Invocation {
         let index = self.unit.*.body.body.witnesses_slice().len().as(u32);
         let slot = WitnessIdx.new(index).unwrap();
-        let record? = self.trial_method(t, iface, true)! else { return error ElabErr.InvalidCall; }
+        let record? = self.trial_method(t, iface, arguments, true)! else { return error ElabErr.InvalidCall; }
         let owner = record.kind match {
             .frozen_impl(d) or .mounted_named_impl(d) => d,
             .local_impl(i) => DeclId.new(i).unwrap(),
@@ -185,7 +192,14 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let original = self.signature(d)!;
         let inputs = self.witness_inputs(record)!;
         let sig = self.member_signature(original, iface, t, inputs.as_slice())!;
-        let words = [BodyOperand.decl(iface), BodyOperand.word(0u32), BodyOperand.word(0u32), BodyOperand.ty(t)];
+        var words = Vec<BodyOperand>.new();
+        words.push(.decl(iface));
+        words.push(.word(arguments.len().as(u32)));
+        words.push(.word(0u32));
+        words.push(.ty(t));
+        for i in 0usize..arguments.len() {
+            words.push(.ty(arguments[i].*));
+        }
         let method = self.packet(n, RawOp.TRAIT_METHOD, .decl(d), words.as_slice(), ty(sig))!;
         Invocation { callee: method, receiver: receiver, witness: slot }
     }
@@ -222,13 +236,37 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         self.member_signature(sig, parent, t, inputs.as_slice())
     }
 
+    -- A trait qualifier restricts lookup without converting the receiver.
+    -- Ordinary numeric and representation casts remain expressions.
+    fn qualifier(*self, id: HirNodeId, args: *Vec<TypeRef>) -> !ElabErr ?DeclId {
+        return null while self.kind(id) != .cast_expr;
+        let target = self.type_at(self.child(self.node(id), 1usize)!)!;
+        let head? = infra_reflect.head(fc, target) else { return null; }
+        let declaration? = fc.decls.source(head) else { return null; }
+        return null while declaration.owner.item_tag != .trait_def;
+        if fc.pool.tag_of(target) != RawTermTag.NOMINAL_NULLARY {
+            let count = fc.pool.extra_word(target, 1usize).unwrap().as(usize);
+            for i in 0usize..count {
+                args.push(ty(self.signature_term(target, i + 2usize)!));
+            }
+        }
+        head
+    }
+
     fn method(*self, n: HirNode) -> !ElabErr Invocation {
-        let origin = self.child(n, 0usize)!;
+        let base = self.child(n, 0usize)!;
+        var arguments = Vec<TypeRef>.new();
+        let qualified = self.qualifier(base, arguments.ref)!;
+        let origin = if qualified.is_some() { self.child(self.node(base), 0usize)! } else { base }
         let source = self.check(origin, null)!;
         let static_call = self.value_type(source).core == TermId.TY_TYPE;
         let t = if static_call { ty(self.type_at(origin)!) } else { self.value_type(source) }
         let receiver: ?ExprId = if static_call { null } else { source }
         let name = n.name.ok_or(ElabErr.InvalidCall)!;
+        if qualified is iface? do {
+            return error ElabErr.UnknownName while self.method_id(iface, name).is_none();
+            return self.commit_method(n, t, name, receiver, iface, arguments.as_slice());
+        }
         var picked = self.inherent_member(t, name, false)!;
         if picked.is_none() and self.phase() == .comptime_phase {
             var binder = Binder.open(fc, self.input.*, self.source_owner())!;
