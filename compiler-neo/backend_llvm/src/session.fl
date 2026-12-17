@@ -82,6 +82,7 @@ fn compile(api: *Llvm, text: str, cfg: *CodegenConfig) -> !LlvmErr Vec<u8> {
             bytes.extend_from_slice(assembly.bytes());
         },
         .thinlto_bitcode => {
+            return module.thin_bitcode() while cfg.lto.* == .thin_lto;
             let bitcode = module.bitcode()!;
             bytes.extend_from_slice(bitcode.bytes());
         },

@@ -9,7 +9,7 @@ use luna_pool.SemanticPool;
 use std.prelude.*;
 use std.sync.{OnceLock, Send, Sync}
 
-pub const LLVM_BACKEND_ABI_VERSION: u32 = 21u32;
+pub const LLVM_BACKEND_ABI_VERSION: u32 = 22u32;
 
 pub enum LlvmBackendErr {
     LlvmInitFailed(LlvmErr),
