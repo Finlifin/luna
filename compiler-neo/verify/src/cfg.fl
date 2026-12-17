@@ -431,6 +431,15 @@ impl Builder {
                     or .async_op(inner)
                     or .resume_with(inner) => self.append(inner)!,
                 },
+            .reflection(.projection { op, subject, variant, field }) if op == RawOp.ENUM_VARIANT_FIELD_PTR => {
+                self.append(subject)!;
+                self.append(variant)!;
+                self.append(field)!;
+            },
+            .reflection(.binary { op, left, right }) if op == RawOp.FIELD_PTR => {
+                self.append(left)!;
+                self.append(right)!;
+            },
             .closure(c) => self.series(body, c.captures, 4usize)!,
             .capture(.store { capture: _, value }) => self.append(value)!,
             .splice(s) => self.append(s.code)!,

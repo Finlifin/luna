@@ -22,7 +22,8 @@ impl ResourceGraph {
         let p = fact.place;
         return error VerifyErr.ReadOnlyWrite(id) while p.root == .constant and (fact.action matches .write or .move or .kill);
         return error VerifyErr.StackEscape(id) while fact.action == .returned and p.private_storage();
-        return error VerifyErr.StackEscape(id) while fact.action == .connect and not p.private_storage() and fact.target.private_storage();
+        return error VerifyErr.StackEscape(id) while fact.action == .connect and p.private_storage() and not fact.target.private_storage();
+        return while fact.action == .connect and fact.target.private_storage();
         return while p.private_storage() or (p.root == .constant and fact.action == .read);
         if fact.action == .returned and self.interface.* and (p.root matches .param or .env_param) {
             return error VerifyErr.UndeclaredReachability(id) while not fact.permits(self.obligations.as_slice());
@@ -170,6 +171,18 @@ impl DependencyGraph {
             self.edges.set(i, link);
         }
     }
+
+    fn apply(*self, fact: Fact) -> !VerifyErr void {
+        fact.action match {
+            .kill or .move => self.invalidate(fact.place),
+            .write => self.invalidate(fact.place, .layout_only = true),
+            .connect if fact.target.root == .stack => {
+                let slot = LocalIdx.new(fact.target.ordinal).ok_or(VerifyErr.CfgMalformed)!;
+                self.depend(.local(slot), fact.place);
+            },
+            _ => {},
+        }
+    }
 }
 
 test two_graph_contract_diagnostics_distinguish_footprint_escape_and_alias {
@@ -186,7 +199,8 @@ test two_graph_contract_diagnostics_distinguish_footprint_escape_and_alias {
     std.panic.assert(graph.record(Fact { action: .returned, place: x }, id) matches error VerifyErr.UndeclaredReachability(_));
     std.panic.assert(graph.record(Fact { action: .write, place: immutable }, id) matches error VerifyErr.ReadOnlyWrite(_));
     std.panic.assert(graph.record(Fact { action: .returned, place: local }, id) matches error VerifyErr.StackEscape(_));
-    std.panic.assert(graph.record(Fact { action: .connect, place: x, target: local }, id) matches error VerifyErr.StackEscape(_));
+    std.panic.assert(graph.record(Fact { action: .connect, place: local, target: x }, id) matches error VerifyErr.StackEscape(_));
+    graph.record(Fact { action: .connect, place: x, target: local }, id).unwrap();
     std.panic.assert(graph.require_separation(x, y, id) matches error VerifyErr.SeparationUnproven(_));
     graph.obligations.push(Fact { action: .separated, place: x, target: y });
     graph.require_separation(y, x, id).unwrap();

@@ -95,14 +95,14 @@ fn params(body: *BodyIr<>, facts: Slice<Fact>, unknown_escape: bool) -> Vec<u32>
                 .read => 1u32,
                 .write or .kill or .move => 2u32,
                 .returned => 4u32,
-                .connect => 8u32,
+                .connect => 12u32,
                 _ => 0u32,
             }
             words.set(n, builtin.math.bit_or(words.get(n).unwrap(), mask));
         }
         let m = f.target.ordinal.as(usize);
         if f.action == .connect and f.target.root == .param and m < words.len() {
-            words.set(m, builtin.math.bit_or(words.get(m).unwrap(), 12u32));
+            words.set(m, builtin.math.bit_or(words.get(m).unwrap(), 8u32));
         }
     }
     words

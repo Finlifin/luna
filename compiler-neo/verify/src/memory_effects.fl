@@ -72,6 +72,15 @@ fn returned(resources: *ResourceGraph, graph: *DependencyGraph, value: ExprId, a
     }
 }
 
+fn field_index(body: *BodyIr<>, id: ExprId) -> ?u32 {
+    let v = BodyExprView<.body = body> { id: id }
+    v match {
+        .constant(.unsigned(n)) if n <= u32.MAX.as(u64) => n.as(u32),
+        .constant(.signed(n)) if n >= 0i64 and n <= u32.MAX.as(i64) => n.as(u32),
+        _ => null,
+    }
+}
+
 impl Analysis {
     fn capture(*self, index: u32) -> !VerifyErr LocalIdx {
         let slots = self.captures.*;
@@ -102,15 +111,20 @@ impl Analysis {
             let action = if write { Action.write } else { Action.read }
             self.output.resources.record(Fact { action: action, place: p }, id)!;
             if read_view {
-                graph.depend(.register(id), p);
+                if p.root == .stack {
+                    let local = LocalIdx.new(p.ordinal).ok_or(VerifyErr.CfgMalformed)!;
+                    graph.transfer(.local(local), .register(id), id)!;
+                } else {
+                    graph.depend(.register(id), p);
+                }
             }
             continue while not write;
             graph.invalidate(p, .layout_only = true);
             let val? = source else { continue; }
             let origins = graph.origins(.register(val), id)!;
             for j in 0usize..origins.len() {
-                let target = origins.get(j).unwrap();
-                self.output.resources.record(Fact { action: .connect, place: p, target: target }, id)!;
+                let origin = origins.get(j).unwrap();
+                self.output.resources.record(Fact { action: .connect, place: origin, target: p }, id)!;
             }
             if p.root == .stack {
                 let local = LocalIdx.new(p.ordinal).ok_or(VerifyErr.CfgMalformed)!;
@@ -145,6 +159,7 @@ impl Analysis {
             },
             .closure(c) => self.closure(graph, id, c.captures)!,
             .local_write(.bind { local, value }) or .local_write(.assign { local, value }) => {
+                graph.invalidate(Place { root: .stack, ordinal: local.raw_u32() }, .layout_only = true);
                 graph.reset(.local(local));
                 graph.transfer(.register(value), .local(local), id)!;
             },
@@ -159,7 +174,13 @@ impl Analysis {
                 }
             },
             .memory(.unary { op: _, value }) => self.pointers(graph, id, value, null, false)!,
-            .memory(.field { op: _, pointer, index }) => graph.transfer(.register(pointer), reg, id, .project = index, .layout = true)!,
+            .memory(.field { op: _, pointer, index }) => graph.transfer(.register(pointer), reg, id, .project = index)!,
+            .reflection(.projection { op, subject, variant: _, field }) if op == RawOp.ENUM_VARIANT_FIELD_PTR => {
+                graph.transfer(.register(subject), reg, id, .project = field_index(body, field), .layout = true)!;
+            },
+            .reflection(.binary { op, left, right }) if op == RawOp.FIELD_PTR => {
+                graph.transfer(.register(left), reg, id, .project = field_index(body, right))!;
+            },
             .memory(.write { pointer, value }) => self.pointers(graph, id, pointer, value, true)!,
             .arithmetic(.write_pointer { pointer, value: _, selections: _ }) => self.pointers(graph, id, pointer, null, true)!,
             .memory(.address(_)) => graph.depend(reg, Place { root: .global, ordinal: 0u32 }),
@@ -167,7 +188,7 @@ impl Analysis {
             .memory(.index { value, index: _ }) => self.pointers(graph, id, value, null, false)!,
             .aggregate(.field { op: _, value, index }) => {
                 if borrowed(self.fc.*.pool, body.ty_of(id).unwrap().core) {
-                    graph.transfer(.register(value), reg, id, .project = index, .layout = true)!;
+                    graph.transfer(.register(value), reg, id, .project = index)!;
                 }
             },
             .constant(.present(x))
@@ -260,10 +281,9 @@ impl Analysis {
                     self.output.resources.require_separation(p, t, id)!;
                     continue;
                 }
-                self.output.resources.record(Fact { action: f.action, place: p, target: t }, id)!;
-                if f.action == .kill or f.action == .move {
-                    graph.invalidate(p);
-                }
+                let relocated = Fact { action: f.action, place: p, target: t }
+                self.output.resources.record(relocated, id)!;
+                graph.apply(relocated)!;
             }
         }
     }

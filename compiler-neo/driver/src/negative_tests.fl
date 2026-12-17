@@ -8,7 +8,8 @@ use requests.SessionOptions;
 use std.prelude.*;
 
 fn repair(code: u16, invalid: str, valid: str) {
-    let path = std.fmt.format("/tmp/luna-verify-{}-{}.fl", std.process.id(), code);
+    let stamp = std.time.SystemTime.now().duration_since(std.time.UNIX_EPOCH).unwrap().subsec_nanos();
+    let path = std.fmt.format("/tmp/luna-verify-{}-{}-{}.fl", std.process.id(), code, stamp);
     var engine = DriverEngine<>.new(SessionOptions.default_options());
     std.fs.write_str(path.as_str(), invalid).unwrap();
     let rejected = engine.execute(.check_cmd, path.as_str()).unwrap();
@@ -88,4 +89,20 @@ test pure_code_can_read_private_but_not_caller_storage {
 
 test constant_zero_divisor_is_rejected_before_lowering {
     repair(7503u16, "pub fn bad(n:u32) -> u32 { n / 0u32 }", "pub fn good(n:u32) -> u32 { n / 2u32 }");
+}
+
+test pointer_cell_and_pointee_have_distinct_footprints {
+    repair(
+        7301u16,
+        "pub fn read_slot(a:*u32) -> u32 where outcomes read(a'cell) { a.* }",
+        "pub fn read_target(a:*u32) -> u32 where outcomes read(a'refcell) { a.* }",
+    );
+}
+
+test connect_cannot_publish_local_storage_to_the_caller {
+    repair(
+        7306u16,
+        "pub fn save(a:*u32,b:**u32) where outcomes connect(a,b) {} fn bad(n:u32,b:**u32) { save(n.ref,b); }",
+        "pub fn save(a:*u32,b:**u32) where outcomes connect(a,b) {} fn good(a:*u32,p:*u32) { save(a,p.ref); }",
+    );
 }

@@ -24,11 +24,19 @@ fn extra_expr(body: *BodyIr<>, range: ExtraSlice, i: usize) -> !VerifyErr ExprId
     id
 }
 
-fn views(body: *BodyIr<>, id: ExprId, out: *Vec<Place>, depth: u32) -> !VerifyErr void {
+fn views(body: *BodyIr<>, id: ExprId, out: *Vec<Place>, depth: u32, .slot: bool = false) -> !VerifyErr void {
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32 or out.len() >= 65536usize;
     let v = BodyExprView<.body = body> { id: id }
     v match {
-        .local_read(local) => out.push(Place.local(body, local)!),
+        .local_read(local) => {
+            -- A parameter's own slot lives in the callee frame. Its
+            -- pointee, in contrast, relocates to the caller's actual.
+            if slot {
+                out.push(Place { root: .stack, ordinal: local.raw_u32() });
+            } else {
+                out.push(Place.local(body, local)!);
+            }
+        },
         .spec_op(.root { empty, kind }) => {
             return while empty;
             let root = Root.decode(kind).ok_or(VerifyErr.CfgMalformed)!;
@@ -39,6 +47,7 @@ fn views(body: *BodyIr<>, id: ExprId, out: *Vec<Place>, depth: u32) -> !VerifyEr
                 views(body, extra_expr(body, xs, i)!, out, depth + 1u32)!;
             }
         },
+        .spec_op(.unary { kind: 0u8, operand: x }) => views(body, x, out, depth + 1u32, .slot = true)!,
         .spec_op(.unary { kind: _, operand: x })
         or .spec_op(.cell { target: x, range: _ })
         or .memory(.unary { op: _, value: x }) => views(body, x, out, depth + 1u32)!,
@@ -46,7 +55,7 @@ fn views(body: *BodyIr<>, id: ExprId, out: *Vec<Place>, depth: u32) -> !VerifyEr
         .memory(.address(_)) => out.push(Place { root: .global, ordinal: 0u32 }),
         .aggregate(.field { op: _, value: x, index }) or .memory(.field { op: _, pointer: x, index }) => {
             let first = out.len();
-            views(body, x, out, depth + 1u32)!;
+            views(body, x, out, depth + 1u32, .slot = slot)!;
             for i in first..out.len() {
                 out.set(i, out.get(i).unwrap().project(index, id)!);
             }
@@ -73,6 +82,12 @@ fn action(body: *BodyIr<>, id: ExprId, kind: Action, a: ?ExprId, b: ?ExprId, out
         for j in 0usize..targets.len() {
             return error VerifyErr.MemoryBudgetExceeded(id) while out.len() >= 65536usize;
             let fact = Fact { action: kind, place: sources.get(i).unwrap(), target: targets.get(j).unwrap() }
+            if kind == .separated and (fact.place.private_storage() or fact.target.private_storage()) {
+                return error VerifyErr.SeparationUnproven(id) while not fact.place.disjoint(fact.target);
+                continue;
+            }
+            return error VerifyErr.StackEscape(id) while kind == .connect and fact.place.private_storage() and not fact.target.private_storage();
+            continue while fact.place.private_storage() or fact.target.private_storage();
             out.push(fact);
         }
     }
@@ -107,8 +122,12 @@ fn declared(body: *BodyIr<>) -> !VerifyErr Vec<Fact> {
         collect(body, extra_expr(body, requires_range, i)!, facts.ref, 0u32, true)!;
     }
     let bounds = body.contracts.outcomes_exprs.*;
+    let start = facts.len();
     for i in 0usize..bounds.len_usize() {
         collect(body, extra_expr(body, bounds, i)!, facts.ref, 0u32, false)!;
+    }
+    if not bounds.is_empty() and facts.len() == start {
+        facts.push(Fact { action: .empty, place: Place.EXTERNAL });
     }
     facts
 }
@@ -123,7 +142,7 @@ pub fn public_contract(body: *BodyIr<>) -> !VerifyErr Vec<u32> {
 }
 
 use luna_base.SymId;
-use luna_body_ir.{BodyContracts, BodyIrBuilder, BodyOperand, LocalMeta, pack2, pack_sub}
+use luna_body_ir.{BodyContracts, BodyIrBuilder, BodyOperand, LocalMeta, pack2}
 use luna_pool.{TermId, TypeRef}
 
 test explicit_write_contract_decodes_formal_and_separation {
@@ -141,7 +160,7 @@ test explicit_write_contract_decodes_formal_and_separation {
     let a = b.local_read(left).unwrap();
     let c = b.local_read(right).unwrap();
     let cell = b.push_expr(RawOp.MEM_REF_CELL_VIEW, pack2(a.raw_u32(), u32.MAX), TypeRef.pure_core(TermId.TY_MEMORY_VIEW));
-    let other = b.push_expr(RawOp.MEM_SPEC_UNARY, pack_sub(0u8, c.raw_u32()), TypeRef.pure_core(TermId.TY_MEMORY_VIEW));
+    let other = b.push_expr(RawOp.MEM_REF_CELL_VIEW, pack2(c.raw_u32(), u32.MAX), TypeRef.pure_core(TermId.TY_MEMORY_VIEW));
     let separated = b.push_expr(RawOp.MEM_SEPARATED, pack2(cell.raw_u32(), other.raw_u32()), TypeRef.pure_core(TermId.TY_BOOL));
     let words = [BodyOperand.expr(cell), .word(u32.MAX)];
     let write = b.packet_expr(RawOp.MEM_EFFECT_ATOMIC, .word(1u32), words.as_slice(), TypeRef.pure_core(TermId.TY_MEMORY_EFFECT)).unwrap();
