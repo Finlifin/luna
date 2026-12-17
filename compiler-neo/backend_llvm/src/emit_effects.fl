@@ -8,6 +8,7 @@ use backend.LlvmBackendErr;
 use emit_fn.{Value, Writer}
 use luna_body_ir.{PatId, RawPatOp}
 use luna_iir.{EffectAbi, EffectRequest, EffectSlot, Handler, IirInstId}
+use luna_pool.TermId;
 use std.prelude.*;
 use types.LlvmTypeKind;
 
@@ -150,11 +151,18 @@ impl:effects Writer {
         let count = raw'bitvec[0..32].as(usize);
         let start = raw'bitvec[32..64].as(usize);
         return error LlvmBackendErr.VerificationFailed while u.pattern_op(p) != RawPatOp.TUPLE;
+        var ordinary = 0u32;
         for i in 0usize..count {
             let field = u.pattern_word(start + i).ok_or(LlvmBackendErr.VerificationFailed)!;
             let arg = PatId.new(field).ok_or(LlvmBackendErr.VerificationFailed)!;
-            let ty = self.module.*.kind(self.module.*.child(slot.signature.core, 2usize + i)!)!;
-            let cell = self.at_offset(args, i.as(u32) * 8u32);
+            let term = self.module.*.child(slot.signature.core, 2usize + i)!;
+            if term == TermId.TY_CONTINUATION and self.cont.* != 0u32 {
+                self.match_argument(arg, .pointer, self.cont.*, failed)!;
+                continue;
+            }
+            let ty = self.module.*.kind(term)!;
+            let cell = self.at_offset(args, ordinary * 8u32);
+            ordinary += 1u32;
             let value = self.load(.pointer, cell);
             self.match_argument(arg, ty, value.id, failed)!;
         }
@@ -166,6 +174,9 @@ impl:effects Writer {
         arm.next = 5u32;
         arm.ctx = 2u32;
         arm.returns = ret;
+        if slot.abi == .capturing or slot.abi == .async_request {
+            arm.cont = 4u32;
+        }
         std.fmt.format_into(arm.text.ref, "define internal {} @flurry_arm_{}(ptr %v1, ptr %v2, ptr %v3, ptr %v4) nounwind ", ret.name(), number);
         arm.text.push_str("{\nentry:\n");
         arm.recover_frame(1u32);
@@ -191,6 +202,128 @@ impl:effects Writer {
         number
     }
 
+    -- A resume exits its arm. Save Y into the suspended stack here,
+    -- then let the dispatcher perform the switch after this frame has
+    -- returned. Even an arbitrarily long chain of requests uses just
+    -- one dispatcher. The arm's B result is ignored on this path.
+    fn resume_effect(*self, id: IirInstId, target: IirInstId) -> !LlvmBackendErr Value {
+        let y = self.visit(target)!;
+        if self.cont.* == 0u32 {
+            return error LlvmBackendErr.VerificationFailed while y.ty != self.returns.*;
+            self.finish(y);
+            return Value.EMPTY;
+        }
+        self.module.*.declare("declare void @flurry_cont_prepare(ptr, ptr, i64)");
+        let cell = self.cont.*;
+        let k = self.load(.pointer, cell);
+        let ptr = self.effect_slot(y.ty);
+        self.store(ptr, y);
+        let n = (y.ty.width(self.module.*.bits()) + 7u32) / 8u32;
+        std
+            .fmt
+            .format_into(self.text, "  call void @flurry_cont_prepare(ptr %v{}, ptr %v{}, i64 {})\n  store ptr null, ptr %v{}\n", k.id, ptr, n, cell);
+        let unused = if self.returns.* == .unit_type {
+            Value.EMPTY
+        } else {
+            self.instruction(self.returns.*, std.fmt.format("freeze {} zeroinitializer", self.returns.*.name()))
+        }
+        self.finish(unused);
+        Value.EMPTY
+    }
+
+    fn effect_slot(*self, ty: LlvmTypeKind) -> u32 {
+        if ty == .unit_type { self.effect_array(1usize) } else { self.result_slot(ty) }
+    }
+
+    fn emit_computation(*self, h: Handler, result: LlvmTypeKind) -> !LlvmBackendErr u32 {
+        var child = Writer.new(self.unit.*, self.module.*);
+        let serial = self.module.*.serial();
+        child.ctx = 3u32;
+        child.next = 4u32;
+        std.fmt.format_into(child.text.ref, "define internal void @flurry_body_{}(ptr %v1, ptr %v2, ptr %v3) nounwind ", serial);
+        child.text.push_str("{\nentry:\n");
+        child.recover_frame(1u32);
+        let value = child.visit(h.computation)!;
+        return error LlvmBackendErr.VerificationFailed while not child.terminated and value.ty != result;
+        child.store(2u32, value);
+        child.finish(Value.EMPTY);
+        child.text.push_str("}\n");
+        self.module.*.globals.push_str(child.text.as_str());
+        serial
+    }
+
+    -- The runtime stores a stable B buffer on the pooled stack. Normal
+    -- completion copies B out. Returning B from an arm without consuming
+    -- K instead abandons the pending continuation via OSDCU.
+    fn capture(*self, h: Handler, result: LlvmTypeKind, ctx: u32, frame: u32) -> !LlvmBackendErr Value {
+        let m = self.module.*;
+        return error LlvmBackendErr.UnsupportedTarget while m.bits() != 64u32;
+        m.declare("declare void @llvm.trap()");
+        m.declare(lookup_ir());
+        m.declare("declare ptr @flurry_cap_start(ptr, ptr, ptr, ptr, i64, i64)");
+        m.declare("declare ptr @flurry_cont_args(ptr)");
+        m.declare("declare i64 @flurry_cont_operation(ptr)");
+        m.declare("declare ptr @flurry_cont_continue(ptr, ptr, ptr)");
+        m.declare("declare void @flurry_cont_abort(ptr, ptr)");
+        let body = self.emit_computation(h, result)!;
+        let slot = self.effect_slot(result);
+        let token = self.effect_slot(.pointer);
+        let n = (result.width(m.bits()) + 7u32) / 8u32;
+        let initial =
+            self
+                .instruction(
+                    .pointer,
+                    std
+                        .fmt
+                        .format(
+                            "call ptr @flurry_cap_start(ptr @flurry_body_{}, ptr %v{}, ptr %v{}, ptr %v{}, i64 0, i64 {})",
+                            body,
+                            frame,
+                            slot,
+                            ctx,
+                            n,
+                        ),
+                );
+        self.require_true(self.instruction(.integer(1u32), std.fmt.format("icmp ne ptr %v{}, inttoptr (i64 1 to ptr)", initial.id)));
+        self.store(token, initial);
+        let check = self.fresh();
+        let dispatch = self.fresh();
+        let again = self.fresh();
+        let abandon = self.fresh();
+        let complete = self.fresh();
+        self.jump(check);
+        self.mark(check);
+        let k = self.load(.pointer, token);
+        let ready = self.instruction(.integer(1u32), std.fmt.format("icmp eq ptr %v{}, null", k.id));
+        self.branch(ready, complete, dispatch);
+        self.mark(dispatch);
+        let tag = self.instruction(.integer(64u32), std.fmt.format("call i64 @flurry_cont_operation(ptr %v{})", k.id));
+        let binding = self.instruction(.pointer, std.fmt.format("call ptr @flurry_find_operation(ptr %v{}, i64 %v{})", ctx, tag.id));
+        let entry = self.load(.pointer, self.at_offset(binding.id, 16u32));
+        let env = self.load(.pointer, self.at_offset(binding.id, 24u32));
+        let prev = self.load(.pointer, self.at_offset(binding.id, 32u32));
+        let args = self.instruction(.pointer, std.fmt.format("call ptr @flurry_cont_args(ptr %v{})", k.id));
+        let val =
+            self
+                .instruction(
+                    result,
+                    std.fmt.format("call {} %v{}(ptr %v{}, ptr %v{}, ptr %v{}, ptr %v{})", result.name(), entry.id, env.id, prev.id, args.id, token),
+                );
+        let retained = self.load(.pointer, token);
+        let resumed = self.instruction(.integer(1u32), std.fmt.format("icmp eq ptr %v{}, null", retained.id));
+        self.branch(resumed, again, abandon);
+        self.mark(again);
+        let next = self.instruction(.pointer, std.fmt.format("call ptr @flurry_cont_continue(ptr %v{}, ptr %v{}, ptr %v{})", k.id, slot, ctx));
+        self.store(token, next);
+        self.jump(check);
+        self.mark(abandon);
+        self.store(slot, val);
+        std.fmt.format_into(self.text, "  call void @flurry_cont_abort(ptr %v{}, ptr %v{})\n", k.id, ctx);
+        self.jump(complete);
+        self.mark(complete);
+        self.load(result, slot)
+    }
+
     fn root_context(*self) -> u32 {
         let ctx = self.effect_array(8usize);
         std.fmt.format_into(self.text, "  store i512 0, ptr %v{}, align 16\n", ctx);
@@ -205,10 +338,16 @@ impl:effects Writer {
         self.store(ctx, self.load(.aggregate(512u32), parent));
         let frame = self.capture_frame();
         let head = self.at_offset(ctx, 48u32);
+        var capturing = false;
+        let output = self.kind(id)!;
         for i in 0usize..size {
             let slot = self.unit.*.handler_slot(h, i).ok_or(LlvmBackendErr.VerificationFailed)!;
-            let result = self.module.*.kind(self.module.*.child(slot.signature.core, 0usize)!)!;
-            return error LlvmBackendErr.UnsupportedIirOp while slot.abi == .capturing or slot.abi == .async_request;
+            let result = if slot.abi == .capturing or slot.abi == .async_request {
+                capturing = true;
+                output
+            } else {
+                self.module.*.kind(self.module.*.child(slot.signature.core, 0usize)!)!
+            }
             let name = self.emit_arm(h, slot, result)!;
             let code = if slot.abi == .direct_passing {
                 let val =
@@ -232,6 +371,7 @@ impl:effects Writer {
             self.store(self.at_offset(binding, 32u32), Value { ty: .pointer, id: parent });
             self.store(head, Value { ty: .pointer, id: binding });
         }
+        return self.capture(h, output, ctx, frame) while capturing;
         self.ctx.* = ctx;
         let value = self.visit(h.computation)!;
         self.ctx.* = saved;

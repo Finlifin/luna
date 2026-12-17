@@ -446,14 +446,42 @@ fn drive() -> str {
         unreachable
     }
 
-    define ptr @flurry_cont_resume(ptr %k, ptr %value, ptr %out, ptr %ctx) nounwind {
+    define void @flurry_cont_prepare(ptr %k, ptr %value, i64 %size) nounwind {
         call void @claim(ptr %k)
         %yp = getelementptr %cont, ptr %k, i32 0, i32 12
         %np = getelementptr %cont, ptr %k, i32 0, i32 13
         %y = load ptr, ptr %yp
         %n = load i64, ptr %np
+        %ok = icmp eq i64 %n, %size
+        br i1 %ok, label %send, label %trap
+    trap:
+        call void @llvm.trap()
+        unreachable
+    send:
         call void @llvm.memcpy.p0.p0.i64(ptr %y, ptr %value, i64 %n, i1 false)
+        %state = getelementptr %cont, ptr %k, i32 0, i32 10
+        store atomic i32 4, ptr %state release, align 4
+        ret void
+    }
+
+    define ptr @flurry_cont_continue(ptr %k, ptr %out, ptr %ctx) nounwind {
+        %state = getelementptr %cont, ptr %k, i32 0, i32 10
+        %pair = cmpxchg ptr %state, i32 4, i32 0 acq_rel acquire
+        %won = extractvalue {i32, i1} %pair, 1
+        br i1 %won, label %run, label %trap
+    trap:
+        call void @llvm.trap()
+        unreachable
+    run:
         %next = call ptr @drive(ptr %k, ptr %out, ptr %ctx)
+        ret ptr %next
+    }
+
+    define ptr @flurry_cont_resume(ptr %k, ptr %value, ptr %out, ptr %ctx) nounwind {
+        %np = getelementptr %cont, ptr %k, i32 0, i32 13
+        %n = load i64, ptr %np
+        call void @flurry_cont_prepare(ptr %k, ptr %value, i64 %n)
+        %next = call ptr @flurry_cont_continue(ptr %k, ptr %out, ptr %ctx)
         ret ptr %next
     }
 
