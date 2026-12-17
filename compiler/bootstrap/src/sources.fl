@@ -111,6 +111,7 @@ fn append(files: *Vec<PhysicalFile>, unit: usize, input: str) -> ![IoErr, std.me
 }
 
 pub struct Project {
+    builtin: usize,
     attrs: usize,
     packages: Vec<Package>,
     roots: Vec<usize>,
@@ -219,5 +220,24 @@ pub fn load(root: Package, sysroot: str) -> ![IoErr, std.mem.AllocErr, std.strin
         roots.push(files.len());
         append(files.ref, unit, packages[unit].entry.as_str())!;
     }
-    Project { attrs: attrs, packages: packages, roots: roots, files: files }
+    let builtin = packages.len();
+    packages.push(provider("builtin", sysroot));
+    let index = files.len();
+    roots.push(index);
+    let dir = Path.new(sysroot).join("builtin");
+    let inputs = ["lib.fl", "bindings.fl", "protocols/memory.fl"];
+    for i in 0usize..inputs.len() {
+        let name = inputs[i].*;
+        let file = dir.join(name);
+        let text = std.fs.read_to_string(file.as_str())!;
+        let path = if name == "lib.fl" {
+            ""
+        } else if name == "bindings.fl" {
+            "bindings"
+        } else {
+            "protocols.memory"
+        }
+        files.push(PhysicalFile { file: file.into_string(), text: text, unit: builtin, parent: null, path: String.from_str(path) });
+    }
+    Project { builtin: builtin, attrs: attrs, packages: packages, roots: roots, files: files }
 }

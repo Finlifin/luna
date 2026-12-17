@@ -18,21 +18,26 @@ The comparison checks frontend acceptance and global names with llvm-nm,
 links each object with clang and checks process results and rejection
 behavior. It does not require identical diagnostic text.
 
-Use a Rust Luna build from this branch at bca00be6 or later for
-global constant storage, quote forwarding and trait view verification.
+Build the Rust reference from this branch. It includes fixes to default
+method dispatch, quote carrier checks and specification result checking.
+A successful comparison covers the listed programs. Self-hosting additionally
+requires the generated compiler to build this entire package, including
+its dependencies, and to reproduce those results with the next compiler.
 
 Parenthesized calls in type expressions use the comptime evaluator.
 A free function can bind type clauses separately from its ordinary
 parameters. Explicit, named and defaulted type inputs use the existing
 clause binder. The evaluator checks each generic body with rigid inputs,
-then substitutes the supplied types at the call. Value clauses in these
-comptime functions remain open.
+then substitutes the supplied inputs at the call. Scalar clauses support
+integers, booleans and strings. String identity uses the decoded bytes.
 
 A function can forward a Type parameter, construct a nominal type from
 it or return an integer or boolean argument. Integer literals are
 checked against the parameter domain. Angle brackets retain the
-application head. Quoted comptime inputs and type list results for
-conditional error rows remain open.
+application head. A quoted pointer input carries its runtime identity into
+type applications and type comparisons. An opaque lifted input can forward
+that identity without gaining access to pointee data. Type list results
+for conditional error rows remain open.
 
 Associated pure comptime functions can bind a named function with type
 clauses. A call on a concrete nominal receiver selects its implementation
@@ -73,8 +78,8 @@ Functions and inherent methods accept optional runtime parameters. Callers
 supply overrides by name. Explicit inputs are evaluated in source order
 before missing defaults are supplied in declaration order. Supported
 defaults are integer, boolean and string literals, null, unit enum variants and references to
-earlier copyable scalar inputs. General default expressions and trait
-defaults remain open. Explicit named arguments can supply implicit
+earlier copyable scalar inputs. General default expressions and optional
+trait parameters remain open. Explicit named arguments can supply implicit
 parameters, including comptime inputs. Implicit provider lookup is pending.
 
 A runtime function or inherent method can receive integer, bool and str
@@ -84,7 +89,7 @@ LLVM signatures contain the remaining runtime inputs in declaration order.
 The FL3 argument digest includes the canonical comptime values. General
 comptime expression evaluation remains open.
 
-Functions and inherent methods support type, integer and boolean clauses. Free functions accept
+Functions and inherent methods support type, integer, boolean and string clauses. Free functions accept
 explicit positional and named types, and calls can infer inputs from
 argument types, including nested records, pointers and optionals. Open
 bodies are checked with rigid variables. Concrete instances are checked
@@ -126,6 +131,14 @@ nested fields and the constant, heap, local, global, TLS and external
 roots with read, write, modify and kill. The external root covers the
 same accesses on parameters and other roots. System effects require a
 separate grant.
+
+The compiler indexes the memory effect bindings, specification functions
+and public re-exports from the builtin package in the selected sysroot.
+Qualified calls, imports and prelude references resolve after module binding.
+The supported operations have zero inputs or forward a variadic view pack
+to primitives and conjunctions. This is a partial index of builtin.
+General specification evaluation and the full builtin package remain open.
+
 The checker tracks dereferences and propagates call effects to argument
 roots until recursive summaries stabilize. Each open quote has a distinct
 logical input even when a concrete global needs no ABI slot. Public calls use signature
@@ -168,7 +181,8 @@ view through a generic call. For local implementations it expands to
 the selected fields, including unions and empty views. A local pointer
 specification such as `spec fn first(p: *Pair) -> &p *i32 { p.left }`
 can supply a projected address to a receiver view. Direct projections
-support explicit and inferred type arguments. A runtime helper contributes
+support explicit and inferred type arguments. A pointer result can supply
+a view through AsCell or an explicit refcell. A runtime helper contributes
 only its declared return root and a spec helper cannot run at runtime.
 Loaded addresses still need independent storage provenance. Indexed regions,
 cleanup and quoted inputs in trait method outcomes remain open.
@@ -303,8 +317,11 @@ projection only. Forwarding and concrete calls must prove the constraint.
 Supertrait bounds expose transitive members and require independent
 implementation evidence for each parent. Multiple paths to the same
 declaration count once. Distinct inherited methods require disambiguation.
-Associated values, higher-kinded members, default methods
-and parameterized traits remain open.
+Default method bodies are checked against the trait and inherited
+requirements even when every implementation overrides the method.
+An omitted method specializes the trait body on Self and the method
+arguments. Its dispatch contributes to the caller’s FL3 symbol.
+General associated values and parameterized traits remain open.
 
 Function and method declarations retain their evaluated attribute objects
 by defining module and source position. Boolean experimental and stable

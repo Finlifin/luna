@@ -1,0 +1,194 @@
+use lexer.{Input, expect, identifier, next, take}
+use namespace.{Access, Namespace, Target}
+use sources.{Source, qualify}
+use staging.{balanced, path}
+use std.prelude.*;
+
+pub const READ: u8 = 1;
+pub const WRITE: u8 = 2;
+pub const KILL: u8 = 4;
+pub const SYSTEM: u8 = 8;
+
+pub struct Operation {
+    owner: usize,
+    input: ?usize,
+    body: usize,
+}
+
+derive Clone, Copy for Operation;
+
+-- The compiler recognizes the primitive binding identities. Public
+-- operation names and compositions come from the selected sysroot.
+fn bindings(scope: *Namespace, s: Input, owner: usize) {
+    var p = 0usize;
+    while not take(s, p.ref, "") {
+        if not take(s, p.ref, "pub") or not take(s, p.ref, "const") {
+            let _ = next(s, p.ref);
+            continue;
+        }
+        let pos = p;
+        let name = identifier(s, p.ref);
+        continue while not take(s, p.ref, "=") or not take(s, p.ref, ".");
+        let key = identifier(s, p.ref);
+        continue while not take(s, p.ref, "'") or not take(s, p.ref, "builtin");
+        let mask = if key == "mem_read" {
+            READ
+        } else if key == "mem_write" {
+            WRITE
+        } else if key == "mem_kill" {
+            KILL
+        } else if key == "mem_system" {
+            SYSTEM
+        } else if key == "mem_empty_effect" {
+            0u8
+        } else {
+            continue;
+        }
+        expect(s, p.ref, ";");
+        scope.insert(owner, name, Target.primitive_effect(mask), .public, pos);
+    }
+}
+
+-- Index the effect-producing portion of the specification module.
+-- Other result types have their own elaborators.
+fn declarations(scope: *Namespace, imports: *Namespace, s: Input, owner: usize) -> Vec<Operation> {
+    let items = Vec<Operation>.new();
+    var p = 0usize;
+    while not take(s, p.ref, "") {
+        if take(s, p.ref, "use") {
+            p = imports.import_path(s, p, owner, "", .local, 0usize);
+            let _ = take(s, p.ref, ";");
+            continue;
+        }
+        if take(s, p.ref, "{") {
+            balanced(s, p.ref, "}");
+            continue;
+        }
+        if not take(s, p.ref, "pub") or not take(s, p.ref, "spec") {
+            let _ = next(s, p.ref);
+            continue;
+        }
+        expect(s, p.ref, "fn");
+        let pos = p;
+        let name = identifier(s, p.ref);
+        expect(s, p.ref, "(");
+        var input: ?usize = null;
+        if not take(s, p.ref, ")") {
+            if not take(s, p.ref, "...") {
+                balanced(s, p.ref, ")");
+                continue;
+            }
+            input = p;
+            let _ = identifier(s, p.ref);
+            expect(s, p.ref, ":");
+            expect(s, p.ref, "MemoryView");
+            expect(s, p.ref, ")");
+        }
+        expect(s, p.ref, "->");
+        continue while not take(s, p.ref, "MemoryEffect");
+        expect(s, p.ref, "{");
+        scope.insert(owner, name, Target.memory_effect(items.len()), .public, pos);
+        items.push(Operation { owner: owner, input: input, body: p });
+        balanced(s, p.ref, "}");
+    }
+    items
+}
+
+fn index(scope: *Namespace, files: *Vec<Source>, root: usize, s: Input) -> Vec<Operation> {
+    let unit = files[root].unit.*;
+    let primitives = root + 1usize;
+    let effects = root + 2usize;
+    let protocols = files.len();
+    files.push(Source { source: s, path: String.from_str("protocols"), parent: root, unit: unit });
+    files[primitives].parent.* = root;
+    files[effects].parent.* = protocols;
+    scope.insert(root, "bindings", .module(primitives), .package_scope, 0usize);
+    scope.insert(root, "protocols", .module(protocols), .package_scope, 0usize);
+    scope.insert(protocols, "memory", .module(effects), .package_scope, 0usize);
+    let imports = Namespace.new();
+    bindings(scope, files[primitives].input(), primitives);
+    let items = declarations(scope, imports.ref, files[effects].input(), effects);
+    var owner = root;
+    var p = 0usize;
+    while not take(s, p.ref, "") {
+        if take(s, p.ref, "}") {
+            let parent? = files[owner].parent.* else { s.reject(p, "unexpected closing delimiter"); }
+            owner = parent;
+            continue;
+        }
+        let access = if take(s, p.ref, "pub") { Access.public } else { Access.local }
+        if take(s, p.ref, "mod") {
+            let name = identifier(s, p.ref);
+            continue while take(s, p.ref, ";");
+            expect(s, p.ref, "{");
+            let child = files.len();
+            let key = qualify(files[owner].path.as_str(), name);
+            files.push(Source { source: s, path: key, parent: owner, unit: unit });
+            scope.insert(owner, name, .module(child), access, p);
+            owner = child;
+        } else {
+            expect(s, p.ref, "use");
+            p = imports.import_path(s, p, owner, "", access, 0usize);
+            let _ = take(s, p.ref, ";");
+        }
+    }
+    if owner != root {
+        s.reject(p, "unclosed builtin module");
+    }
+
+    -- Project the re-export graph onto the indexed declarations only.
+    -- The consumer's own imports are bound separately by Namespace.bind.
+    while true {
+        var changed = false;
+        for i in 0usize..imports.imports.len() {
+            let item = imports.imports[i];
+            continue while item.bound.*;
+            let name? = item.alias else { continue; }
+            let target? = scope.find(files.as_slice(), item.owner.*, item.path.as_str(), item.pos.*) else { continue; }
+            scope.insert(item.owner.*, name.as_str(), target, item.access.*, item.pos.*);
+            item.bound.* = true;
+            changed = true;
+        }
+        break while not changed;
+    }
+    items
+}
+
+pub fn resolve(
+    scope: *Namespace,
+    files: Slice<Source>,
+    items: Slice<Operation>,
+    owner: usize,
+    pos: usize,
+    name: str,
+    .depth: usize = 0usize,
+) -> Tuple<u8, bool> {
+    let s = files[owner].input();
+    if depth >= 128usize {
+        s.reject(pos, "recursive memory effect");
+    }
+    let item = scope.target(files, owner, name, pos) match {
+        .primitive_effect(mask) => return (mask, mask != 0u8 and mask != SYSTEM),
+        .memory_effect(id) => items[id].*,
+        _ => s.reject(pos, "expected memory effect"),
+    }
+    let source = files[item.owner].input();
+    var p = item.body;
+    var mask = 0u8;
+    while true {
+        let start = p;
+        let key = path(source, p.ref);
+        let (bits, has_inputs) = resolve(scope, files, items, item.owner, start, key.as_str(), .depth = depth + 1usize);
+        expect(source, p.ref, "(");
+        if has_inputs {
+            let arg? = item.input else { source.reject(start, "missing memory view input"); }
+            var input = arg;
+            expect(source, p.ref, identifier(source, input.ref));
+        }
+        expect(source, p.ref, ")");
+        mask = builtin.math.bit_or(mask, bits);
+        break while not take(source, p.ref, "and");
+    }
+    expect(source, p.ref, "}");
+    (mask, item.input.is_some())
+}

@@ -3,6 +3,8 @@ use conditions.{Case, Limit}
 use derivation.{Derivations, FunctionSource, Instance, register}
 use effects.{EffectSlot, Handler, Operation}
 use lexer.{Input, expect, fail, identifier, next, number, skip, string_literal, take}
+use memory;
+use memory.{KILL, READ, WRITE}
 use namespace.{Access, Argument, Identity, Interface, Namespace, Origin, Prefix, Target, TypeUse}
 use sources.Project;
 use sources.{Source, qualify}
@@ -243,7 +245,15 @@ fn prepare_default(
     s.reject(pos, "unsupported default expression")
 }
 
+struct OutcomeSource {
+    pos: usize,
+    condition: ?usize,
+    start: usize,
+}
+
 struct Signature {
+    branches: Vec<OutcomeSource>,
+    conditional: bool,
     default_target: ?usize,
     default_header: ?usize,
     imported: bool,
@@ -503,7 +513,11 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
     let names = Vec<ParameterSource>.new();
     let params = Vec<ValueType>.new();
     let scope = Namespace.new();
+    let provider = project.roots[project.builtin.*].*;
+    let operations = memory.index(scope.ref, modules.ref, provider, files[provider].input());
     for i in 0usize..project.packages.len() {
+        continue while i == project.builtin.*;
+        scope.insert(project.roots[i].*, "builtin", Target.module(provider), Access.package_scope, 0usize);
         if i != project.attrs.* {
             scope.insert(project.roots[i].*, "attrs", Target.module(project.roots[project.attrs.*].*), Access.package_scope, 0usize);
         }
@@ -517,7 +531,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
     for i in 0usize..files.len() {
         visibility.push(null);
     }
-    for root in 0usize..files.len() {
+    for root in 0usize..provider {
         var owner = root;
         let s = files[root].input();
         if files[owner].parent.*.is_some() {
@@ -980,8 +994,8 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
             }
             let quote_effects = Vec<usize>.new();
             var method_clause: ?usize = null;
-            var cases: ?Tuple<usize, usize> = null;
-            var effect_bound: ?u32 = null;
+            var conditional = false;
+            let branches = Vec<OutcomeSource>.new();
             if not is_test and take(s, p.ref, "where") {
                 if strategy.is_some() {
                     s.reject(p, "generic generated methods are unsupported");
@@ -1005,9 +1019,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                         },
                         null => {},
                     }
-                    let start = paths.cases.len();
-                    let conditional = take(s, p.ref, "case");
-                    var mask = 0u32;
+                    conditional = take(s, p.ref, "case");
                     while true {
                         var condition: ?usize = null;
                         let pos = p;
@@ -1031,33 +1043,20 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                             }
                             expect(s, p.ref, "=>");
                         }
-                        let from = pending.len();
-                        let (ambient, after) =
-                            parse_outcomes(
-                                s,
-                                p,
-                                names.as_slice(),
-                                first,
-                                pending.ref,
-                                scope.ref,
-                                clause,
-                                quote_effects.as_slice(),
-                                contract.is_some(),
-                            );
-                        mask = builtin.math.bit_or(mask, ambient);
-                        p = after;
-                        if conditional {
-                            paths.cases.push(Case { pos: pos, condition: condition, first: from, end: pending.len(), ambient: ambient });
+                        branches.push(OutcomeSource { pos: pos, condition: condition, start: p });
+
+                        -- Resolve operation paths after all imports are bound.
+                        while true {
+                            let _ = staging.path(s, p.ref);
+                            expect(s, p.ref, "(");
+                            staging.balanced(s, p.ref, ")");
+                            break while not take(s, p.ref, "and");
                         }
                         break while not take(s, p.ref, ",") or not conditional or not take(s, p.ref, "case");
                         if condition.is_none() {
                             s.reject(pos, "else must be the last outcome");
                         }
                     }
-                    if conditional {
-                        cases = (start, paths.cases.len());
-                    }
-                    effect_bound = mask;
                 }
             }
             let shorthand = not is_test and take(s, p.ref, "=");
@@ -1074,12 +1073,14 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 default_target: null,
                 default_header: null,
                 imported: imported,
-                cases: cases,
+                cases: null,
+                conditional: conditional,
                 row: row,
                 is_inline: is_inline,
                 quote_effects: quote_effects,
                 returns: returns,
-                effect_bound: effect_bound,
+                branches: branches,
+                effect_bound: null,
                 is_unsafe: is_unsafe or imported,
                 is_pure: is_pure,
                 is_test: is_test,
@@ -1166,9 +1167,18 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
     for i in 0usize..project.packages.len() {
         if i != project.attrs.* and project.packages[i].implicit_prelude.* {
             scope.prelude(files, project.roots[i].*, project.roots[project.attrs.*].*);
+            scope.prelude(files, project.roots[i].*, provider);
         }
     }
     scope.bind(files);
+    for i in 0usize..signatures.len() {
+        signatures[i].bind_outcomes(scope.ref, files, operations.as_slice(), names.as_slice(), pending.ref, paths.ref, false);
+    }
+    for i in 0usize..contracts.len() {
+        for j in 0usize..contracts[i].len() {
+            contracts[i][j].bind_outcomes(scope.ref, files, operations.as_slice(), names.as_slice(), pending.ref, paths.ref, true);
+        }
+    }
     for i in 0usize..static_methods.len() {
         let (index, method, access) = static_methods[i].*;
         let item = implementations[index];
@@ -5563,9 +5573,6 @@ fn check_views(
 -- Keep a separate read/write/kill mask for every memory root. The
 -- external bound subsumes matching accesses on all roots, including
 -- formal inputs. It never grants system effects.
-const READ: u8 = 1;
-const WRITE: u8 = 2;
-const KILL: u8 = 4;
 const SYSTEM: u32 = 262144;
 const UNKNOWN: u32 = 524288;
 
@@ -5604,41 +5611,77 @@ fn qualified_view(s: Input, start: usize) -> bool {
     take(s, p.ref, ".") and take(s, p.ref, "as") and take(s, p.ref, "(")
 }
 
+impl Signature {
+    fn bind_outcomes(
+        *self,
+        scope: *Namespace,
+        files: Slice<Source>,
+        operations: Slice<memory.Operation>,
+        names: Slice<ParameterSource>,
+        pending: *Vec<PendingAccess>,
+        paths: *Paths,
+        in_trait: bool,
+    ) {
+        return while self.branches.is_empty();
+        let inputs = names.slice(self.first.*, self.first.* + self.count.*).unwrap();
+        var mask = 0u32;
+        let start = paths.cases.len();
+        for i in 0usize..self.branches.len() {
+            let source = self.branches[i];
+            let first = pending.len();
+            let ambient =
+                parse_outcomes(
+                    files,
+                    self.owner.*,
+                    operations,
+                    source.start.*,
+                    inputs,
+                    pending,
+                    scope,
+                    self.clause.*,
+                    self.quote_effects.as_slice(),
+                    in_trait,
+                );
+            mask = builtin.math.bit_or(mask, ambient);
+            if self.conditional.* {
+                paths.cases.push(Case { pos: source.pos.*, condition: source.condition.*, first: first, end: pending.len(), ambient: ambient });
+            }
+        }
+        if self.conditional.* {
+            self.cases.* = (start, paths.cases.len());
+        }
+        self.effect_bound.* = mask;
+    }
+}
+
 fn parse_outcomes(
-    s: Input,
+    files: Slice<Source>,
+    owner: usize,
+    operations: Slice<memory.Operation>,
     offset: usize,
     params: Slice<ParameterSource>,
-    first: usize,
     pending: *Vec<PendingAccess>,
     scope: *Namespace,
     clause: ?usize,
     quotes: Slice<usize>,
     in_trait: bool,
-) -> Tuple<u32, usize> {
+) -> u32 {
+    let s = files[owner].input();
     var cursor = offset;
     let p = cursor.ref;
     var effects = 0u32;
     while true {
         let pos = p.*;
-        let op = identifier(s, p);
+        let op = staging.path(s, p);
+        let (bits, variadic) = memory.resolve(scope, files, operations, owner, pos, op.as_str());
         expect(s, p, "(");
-        if op == "system" or op == "empty_effect" {
-            if op == "system" {
-                effects = builtin.math.bit_or(effects, SYSTEM);
-            }
+        if builtin.math.bit_and(bits, memory.SYSTEM) != 0u8 {
+            effects = builtin.math.bit_or(effects, SYSTEM);
+        }
+        if not variadic {
             expect(s, p, ")");
         } else {
-            let mask = if op == "read" {
-                READ
-            } else if op == "write" {
-                WRITE
-            } else if op == "modify" {
-                builtin.math.bit_or(READ, WRITE)
-            } else if op == "kill" {
-                KILL
-            } else {
-                s.reject(pos, "unsupported memory effect")
-            }
+            let mask = builtin.math.bit_and(bits, builtin.math.bit_or(READ, builtin.math.bit_or(WRITE, KILL)));
             while true {
                 if take(s, p, ".") {
                     let root = root_access(s, pos, identifier(s, p), mask);
@@ -5666,7 +5709,7 @@ fn parse_outcomes(
                         let _ = view_suffix(s, p);
                         root
                     }
-                    var i = first;
+                    var i = 0usize;
                     while i < params.len() {
                         var at = params[i].name.*;
                         break while identifier(s, at.ref) == key;
@@ -5688,7 +5731,7 @@ fn parse_outcomes(
         }
         break while not take(s, p, "and");
     }
-    (effects, cursor)
+    effects
 }
 
 fn merge_effects(slot: *u32, mask: u32, s: Input, limits: Slice<Limit>, op: usize) -> bool {

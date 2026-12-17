@@ -866,6 +866,13 @@ CASES = {
     "spec_pointer_as_cell_generic": (SPEC_GENERIC.replace("'refcell", ""), 42),
     "spec_pointer_as_cell_sibling": (SPEC_POINTER.replace("'refcell", "").replace("self.n.*", "self.m.*"), None),
     "spec_pointer_as_cell_scalar": (SPEC_POINTER.replace("'refcell", "").replace("&p *i32 { p.n }", "i32 { 2 }"), None),
+    "effect_path_builtin": (SPEC_POINTER.replace("outcomes read", "outcomes builtin.read"), 42),
+    "effect_path_prelude": (SPEC_POINTER.replace("outcomes read", "outcomes builtin.prelude.read"), 42),
+    "effect_path_alias": ("use builtin.read as inspect; " + SPEC_POINTER.replace("outcomes read", "outcomes inspect"), 42),
+    "effect_path_reexport": ("mod api { pub use builtin.modify as access; } " + SPEC_POINTER.replace("outcomes read", "outcomes api.access"), 42),
+    "effect_path_write": (SPEC_POINTER.replace("outcomes read", "outcomes builtin.write"), None),
+    "effect_path_wrong_root": (SPEC_POINTER.replace("outcomes read", "outcomes wrong.read"), None),
+    "effect_path_wrong_member": (SPEC_POINTER.replace("outcomes read", "outcomes builtin.unknown"), None),
     "spec_pointer_argument": (SPEC_POINTER.replace("project(self)", "project(self.n)"), None),
     "spec_pointer_generic": (SPEC_GENERIC, 42),
     "spec_pointer_inferred": (SPEC_GENERIC.replace("project<i32>", "project"), 42),
@@ -2103,7 +2110,17 @@ def check_provider(candidate, work):
     # Keep the declaration path intact. Only the evaluated marker changes.
     root = work / "sysroot"
     shutil.copytree(ROOT / "library" / "attrs", root / "attrs")
+    shutil.copytree(ROOT / "library" / "builtin", root / "builtin")
     source = work / "provider.fl"
+    source.write_text(SPEC_POINTER.replace("outcomes read", "outcomes builtin.read"))
+    run(candidate, "check", source, "--sysroot", root).check_returncode()
+    operations = root / "builtin" / "protocols" / "memory.fl"
+    original = operations.read_text()
+    operations.write_text(original.replace("mem_read(views)", "mem_write(views)"))
+    rejected = run(candidate, "check", source, "--sysroot", root)
+    if rejected.returncode != 1 or b"outcome" not in rejected.stderr:
+        raise RuntimeError(f"expected changed access bound: {rejected}")
+    operations.write_text(original)
     source.write_text(derived("derive Read for Count;", default=True))
     run(candidate, "check", source, "--sysroot", root).check_returncode()
     provider = root / "attrs" / "derivation" / "mod.fl"
