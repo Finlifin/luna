@@ -19,7 +19,7 @@ impl Sync for BodyIrBudget {}
 impl BodyIrBudget {
     pub const DEFAULT_CAP_BYTES: usize = 67_108_864usize;
 
-    pub fn new(.cap_bytes: usize = BodyIrBudget.DEFAULT_CAP_BYTES) -> Self {
+    pub fn new(.cap_bytes: usize = Self.DEFAULT_CAP_BYTES) -> Self {
         Self { cap_bytes: cap_bytes, in_flight: AtomicUsize.new(0usize), peak: AtomicUsize.new(0usize) }
     }
 

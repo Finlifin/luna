@@ -27,7 +27,9 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
     fn same_column(*self, a: Probe, b: Probe) -> bool {
         return false while not a.stable
             or not b.stable
+            or a.choice
             or b.choice
+            or a.scope != b.scope
             or a.kind != b.kind
             or a.domain != b.domain
             or a.witness != b.witness
@@ -68,37 +70,77 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
         child
     }
 
-    fn dispatch(*self, rows: Slice<Row>, column: Probe, depth: usize) -> ![AllocErr, BodyErr] DecisionIdx {
-        var cases = Vec<Probe, .A = A, .allocator = alloc>.new();
-        var targets = Vec<DecisionIdx, .A = A, .allocator = alloc>.new();
-
-        -- Rows may reach the same projection in different orders. Include
-        -- keys hidden beyond another column or disjunction, and propagate
-        -- this observation through all subsequent specializations.
+    fn observed(*self, probe: Probe) -> ?Observation {
         for i in 0usize..self.known.len() {
             let prior = self.known.get(i).unwrap();
-            if self.same_column(column, prior.column) {
-                return self.branch(rows, column, prior.key, depth);
-            }
+            return prior while self.same_column(probe, prior.column);
         }
-        let limit = if column.stable { self.probes.len() } else { 0usize }
-        for i in 0usize..(limit + 1usize) {
-            let probe = if i == 0usize { column } else { self.probes.get(i - 1usize).unwrap() }
-            if i != 0usize and not self.same_column(column, probe) {
-                continue;
-            }
-            var duplicate = false;
-            for j in 0usize..cases.len() {
-                if cases.get(j).unwrap().value == probe.value {
-                    duplicate = true;
-                    break;
+        null
+    }
+
+    -- The row heads form the live frontier of the probe DAG. Look past
+    -- intervening columns and choices to include deferred keys exactly
+    -- once, pruning siblings eliminated by earlier observations.
+    fn live_cases(*self, rows: Slice<Row>, column: Probe, depth: usize) -> ![AllocErr, BodyErr] Vec<Probe, .A = A, .allocator = alloc> {
+        var cases = Vec<Probe, .A = A, .allocator = alloc>.new();
+        cases.try_push(column)!;
+        return cases while not column.stable;
+        var pending = Vec<usize, .A = A, .allocator = alloc>.new();
+
+        -- Each dispatch follows a fresh burn. No nested dispatch occurs
+        -- while exploring the frontier, so the remaining fuel is unique.
+        let stamp = self.fuel.*;
+        for i in 0usize..rows.len() {
+            let head? = rows[i].head.* else { break; }
+            pending.try_push(head)!;
+            while not pending.is_empty() {
+                self.burn(depth)!;
+                let index = pending.pop().unwrap();
+                let probe = self.probes.get(index).unwrap();
+                if probe.visit == stamp {
+                    continue;
+                }
+                self.probes.get_ref(index).unwrap().visit.* = stamp;
+                if probe.choice {
+                    if probe.alternative is alt? do {
+                        pending.try_push(alt)!;
+                    }
+                } else {
+                    if self.observed(probe) is known? do {
+                        if known.key != probe.value {
+                            continue;
+                        }
+                    }
+                    if self.same_column(column, probe) {
+                        var duplicate = false;
+                        for j in 0usize..cases.len() {
+                            if cases.get(j).unwrap().value == probe.value {
+                                duplicate = true;
+                                break;
+                            }
+                        }
+                        if not duplicate {
+                            cases.try_push(probe)!;
+                        }
+                        continue;
+                    }
+                }
+                if probe.next is child? do {
+                    pending.try_push(child)!;
                 }
             }
-            if duplicate {
-                continue;
-            }
-            let target = self.branch(rows, column, probe.value, depth)!;
-            cases.try_push(probe)!;
+        }
+        cases
+    }
+
+    fn dispatch(*self, rows: Slice<Row>, column: Probe, depth: usize) -> ![AllocErr, BodyErr] DecisionIdx {
+        if self.observed(column) is prior? do {
+            return self.branch(rows, column, prior.key, depth);
+        }
+        let cases = self.live_cases(rows, column, depth)!;
+        var targets = Vec<DecisionIdx, .A = A, .allocator = alloc>.new();
+        for i in 0usize..cases.len() {
+            let target = self.branch(rows, column, cases.get(i).unwrap().value, depth)!;
             targets.try_push(target)!;
         }
         var fallback: ?DecisionIdx = null;
@@ -107,7 +149,8 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
         }
         if column.kind == DecisionKind.switch_tag {
             let words = self.body.*.extra;
-            let table = room(words.len(), cases.len() * 2usize)!;
+            let table = room(words.len() + 1usize, cases.len() * 2usize)!;
+            words.try_push(column.count)!;
             for i in 0usize..cases.len() {
                 words.try_push(cases.get(i).unwrap().value.as(u32))!;
                 words.try_push(targets.get(i).unwrap().index().as(u32))!;
@@ -125,6 +168,13 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 );
         }
         var n = cases.len();
+
+        -- A complete Boolean split needs one comparison with two
+        -- explicit successors. Other literal domains are open.
+        if fallback.is_none() {
+            n -= 1usize;
+            fallback = targets.get(n).unwrap();
+        }
         while n > 0usize {
             n -= 1usize;
             let probe = cases.get(n).unwrap();

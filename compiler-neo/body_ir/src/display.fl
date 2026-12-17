@@ -302,6 +302,7 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
             if node.kind == DecisionKind.switch_tag {
                 let offset = node.value'bitvec[0..32].as(usize);
                 let count = node.value'bitvec[32..64].as(usize) / 2usize;
+                format_into(self.line, " (tag-count {})", body.extra.get(offset - 1usize).unwrap())!;
                 for j in 0usize..count {
                     let pos = offset + j * 2usize;
                     format_into(self.line, " (case {} {})", body.extra.get(pos).unwrap(), body.extra.get(pos + 1usize).unwrap())!;

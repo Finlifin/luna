@@ -7,11 +7,22 @@
 use body.{BodyIr, CompactMatchPlan}
 use body_ids.{MatchPlanIdx, PatId, RawPatOp, WitnessIdx}
 use builder.{BodyErr, BodyIrBuilder, pack2, room}
-use luna_base.{ExtraSlice, deliver_domain_alloc}
+use luna_base.{DeclId, ExtraSlice, deliver_domain_alloc}
 use luna_pool.TypeRef;
 use match_plan.{DecisionIdx, DecisionKind, DecisionNode, MatchArm, VariantDomain}
+use projection.Projection;
 use std.mem.{AllocErr, Allocator, DecideAllocErr}
 use std.prelude.*;
+
+enum Domain {
+    structural,
+    variant(DeclId),
+    optional,
+    error_result,
+    inline_literal(u32),
+}
+
+derive Clone, Copy, Eq for Domain;
 
 struct Probe {
     kind: DecisionKind,
@@ -23,7 +34,9 @@ struct Probe {
     choice: bool = false,
     witness: ?WitnessIdx = null,
     stable: bool = true,
-    domain: u32 = 0u32,
+    domain: Domain = .structural,
+    scope: usize = 0usize,
+    visit: usize = 0usize,
     count: u32 = 0u32,
 }
 
@@ -49,6 +62,7 @@ struct Matrix where A :- Allocator, quote alloc: lift *A {
     domains: Slice<VariantDomain>,
     known: Vec<Observation, .A = A, .allocator = alloc>,
     base: usize,
+    scope: usize = 0usize,
     fuel: usize,
     exhaustive: bool,
 
@@ -67,15 +81,22 @@ impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
         index
     }
 
-    fn descend(*self, path: ExtraSlice, field: u32) -> ![AllocErr, BodyErr] ExtraSlice {
+    fn descend(*self, path: ExtraSlice, part: Projection) -> ![AllocErr, BodyErr] ExtraSlice {
         let words = self.body.*.extra;
-        let range = room(words.len(), path.len_usize() + 1usize)!;
+        return error BodyErr.InvalidPattern while not part.valid(self.body.*.expr_count());
+        let range = room(words.len(), path.len_usize() + part.width())!;
         words.try_reserve(range.len_usize())!;
         for i in path.start_usize()..path.end_usize() {
             let word = words.get(i).unwrap();
             words.try_push(word)!;
         }
-        words.try_push(field)!;
+        if part.op != RawPatOp.TUPLE {
+            words.try_push(Projection.ESCAPE)!;
+            words.try_push(part.op.raw.as(u32))!;
+            words.try_push(part.owner)!;
+            words.try_push(part.tag)!;
+        }
+        words.try_push(part.field)!;
         range
     }
 
@@ -93,7 +114,7 @@ impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
         let data = self.body.*.pat_data(pat).unwrap();
         let lo = data'bitvec[0..32].as(u32);
         let hi = data'bitvec[32..64].as(u32);
-        var probe = Probe { kind: .test_literal, path: path, pattern: pat, value: data, next: tail }
+        var probe = Probe { kind: .test_literal, path: path, pattern: pat, value: data, next: tail, scope: self.scope.* }
         when {
             op == RawPatOp.WILD or op == RawPatOp.UNIT => return tail,
             op == RawPatOp.GUARD => {
@@ -131,15 +152,16 @@ impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
             },
             op == RawPatOp.OPTIONAL_ABSENT or op == RawPatOp.OPTIONAL_PRESENT or op == RawPatOp.ERROR_RESULT => {
                 probe.kind = .switch_tag;
-                probe.domain = u32.MAX;
+                probe.domain = if op == RawPatOp.ERROR_RESULT { Domain.error_result } else { Domain.optional }
                 probe.count = if op == RawPatOp.ERROR_RESULT { 0u32 } else { 2u32 }
                 probe.value = if op == RawPatOp.ERROR_RESULT { hi.as(u64) } else { (op == RawPatOp.OPTIONAL_PRESENT).select(1u64, 0u64) }
                 if op != RawPatOp.OPTIONAL_ABSENT {
-                    let inner = self.descend(path, 0u32)!;
+                    let inner = self.descend(path, Projection { op: op, tag: probe.value.as(u32) })!;
                     probe.next = self.lower(lo, idx, inner, tail, depth + 1usize)!;
                 }
             },
             op == RawPatOp.LIT_INLINE => {
+                probe.domain = .inline_literal(lo);
                 if lo == 0u32 {
                     return error BodyErr.InvalidPattern while hi > 1u32;
                     probe.count = 2u32;
@@ -152,9 +174,10 @@ impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 return error BodyErr.InvalidExpression while value.as(usize) >= self.body.*.expr_count();
                 probe.kind = .bind_and_jump;
                 probe.value = value.as(u64);
-                let projected = self.descend(path, u32.MAX)!;
-                let subject = self.descend(projected, value)!;
+                let subject = self.descend(path, Projection { op: op, owner: value })!;
+                self.scope.* = subject.start_usize() + 1usize;
                 probe.next = self.lower(next, idx, subject, tail, depth + 1usize)!;
+                self.scope.* = probe.scope;
                 let step = self.cons(probe)!;
                 return self.lower(lo, idx, path, step, depth + 1usize);
             },
@@ -199,18 +222,10 @@ impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
                     op == RawPatOp.TUPLE or op == RawPatOp.TYPE_TUPLE or named => {},
                     else => return error BodyErr.InvalidPattern,
                 }
-                while count > 0usize {
-                    count -= 1usize;
-                    let offset = pos + count * named.select(2usize, 1usize);
-                    let field = if named { self.word(offset)! } else { count.as(u32) }
-                    let inner = self.word(offset + named.select(1usize, 0usize))!;
-                    let child = self.descend(path, field)!;
-                    probe.next = self.lower(inner, idx, child, probe.next, depth + 1usize)!;
-                }
                 if variant {
                     probe.kind = .switch_tag;
                     probe.value = tag.as(u64);
-                    probe.domain = lo;
+                    probe.domain = .variant(DeclId.new(lo).ok_or(BodyErr.InvalidPattern)!);
                     let domains = self.domains.*;
                     for i in 0usize..domains.len() {
                         let d = domains[i].*;
@@ -221,7 +236,33 @@ impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
                             probe.stable = d.stable;
                         }
                     }
-                } else {
+                }
+                while count > 0usize {
+                    count -= 1usize;
+                    let offset = pos + count * named.select(2usize, 1usize);
+                    let field = if named { self.word(offset)! } else { count.as(u32) }
+                    let inner = self.word(offset + named.select(1usize, 0usize))!;
+                    let child =
+                        self
+                            .descend(
+                                path,
+                                Projection {
+                                    op: op,
+                                    owner: (variant or nominal or op == RawPatOp.RECORD).select(lo, 0u32),
+                                    tag: variant.select(tag, 0u32),
+                                    field: field,
+                                },
+                            )!;
+
+                    -- A fresh view observation owns a fresh payload, even
+                    -- when the tag happens to be the same on both reads.
+                    if not probe.stable {
+                        self.scope.* = child.start_usize() + 1usize;
+                    }
+                    probe.next = self.lower(inner, idx, child, probe.next, depth + 1usize)!;
+                    self.scope.* = probe.scope;
+                }
+                if not variant {
                     return probe.next while not nominal;
                     probe.value = lo.as(u64);
                 }

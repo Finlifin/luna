@@ -1,6 +1,7 @@
 {-
     Decisions are postordered in a body-local table. Switches carry
-    (tag, target) pairs in extra. Paths are field indices starting at
+    (tag, target) pairs in extra, preceded by the declared cardinality
+    (zero for open domains). Paths carry typed projections starting at
     the scrutinee. Each successful leaf names exactly one source arm.
 -}
 use body_ids.{ExprId, PatId, WitnessIdx}

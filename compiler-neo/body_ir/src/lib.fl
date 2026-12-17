@@ -23,6 +23,7 @@ pub use builder.{BodyErr, BodyIrBuilder, pack2, pack_flags24, pack_sub}
 pub use display.{BodyIrDisplay, dump_body_ir, render_body_ir}
 pub use match_plan.{DecisionIdx, DecisionKind, DecisionNode, MatchArm, VariantDomain}
 pub use operands.BodyOperand;
+pub use projection.Projection;
 pub use views.{BodyExprFamily, BodyExprView, BodyExprViewPayload, BodyExprViewTag}
 pub use wire.BodyWordSink;
 use tests;

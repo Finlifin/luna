@@ -1,0 +1,66 @@
+{-
+    A tuple component is one index. Other projections are five words:
+    ESCAPE, enclosing op, owner or expression, tag, field. Keeping the
+    discriminant in the path prevents a payload observation from escaping
+    its constructor. Handles are relocated by the body image writer.
+-}
+use body.BodyIr;
+use body_ids.RawPatOp;
+use luna_base.{DeclId, ExtraSlice, SymId}
+use luna_pool.TermId;
+use std.mem.Allocator;
+use std.prelude.*;
+
+pub struct Projection {
+    pub op: RawPatOp,
+    pub owner: u32 = 0u32,
+    pub tag: u32 = 0u32,
+    pub field: u32 = 0u32,
+}
+
+derive Clone, Copy, Eq, Debug for Projection;
+
+impl Projection {
+    pub const ESCAPE: u32 = u32.MAX;
+    pub const WIDTH: usize = 5usize;
+
+    pub fn width(self) -> usize = (self.op == RawPatOp.TUPLE).select(1usize, Self.WIDTH);
+
+    fn has_decl(self) -> bool =
+        self.op == RawPatOp.VARIANT or self.op == RawPatOp.RECORD or self.op == RawPatOp.NOMINAL_TYPE or self.op == RawPatOp.NORMAL_FORM;
+
+    fn valid(self, expressions: usize) -> bool {
+        return false while self.field == Self.ESCAPE;
+        when {
+            self.has_decl() => DeclId.new(self.owner).is_some() and (self.op == RawPatOp.VARIANT or self.tag == 0u32),
+            self.op == RawPatOp.THEN => self.owner.as(usize) < expressions and self.tag == 0u32 and self.field == 0u32,
+            self.owner != 0u32 => false,
+            self.op == RawPatOp.ANON_RECORD => self.tag == 0u32 and SymId.new(self.field).is_some(),
+            self.op == RawPatOp.OPTIONAL_PRESENT => self.tag == 1u32 and self.field == 0u32,
+            self.op == RawPatOp.ERROR_RESULT => self.field == 0u32 and (self.tag == u32.MAX or TermId.from_raw(self.tag).is_some()),
+            self.op == RawPatOp.TYPE_TUPLE or self.op == RawPatOp.TUPLE => self.tag == 0u32,
+            else => false,
+        }
+    }
+}
+
+impl:projections BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    -- Offset is relative to path.start. Advance it by the returned width.
+    pub fn projection(*self, path: ExtraSlice, offset: usize) -> ?Projection {
+        return null while path.end_usize() > self.extra.len() or offset >= path.len_usize();
+        let pos = path.start_usize() + offset;
+        let field = self.extra.get(pos).unwrap();
+        return Projection { op: RawPatOp.TUPLE, field: field } while field != Projection.ESCAPE;
+        return null while path.len_usize() - offset < Projection.WIDTH;
+        let op = self.extra.get(pos + 1usize).unwrap();
+        return null while op > u8.MAX.as(u32) or op == RawPatOp.TUPLE.raw.as(u32);
+        let part = Projection {
+            op: RawPatOp { raw: op.as(u8) },
+            owner: self.extra.get(pos + 2usize).unwrap(),
+            tag: self.extra.get(pos + 3usize).unwrap(),
+            field: self.extra.get(pos + 4usize).unwrap(),
+        }
+        return null while not part.valid(self.expr_count());
+        part
+    }
+}

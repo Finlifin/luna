@@ -16,9 +16,9 @@
     distinguish raw words from relocatable disk handles without pointer casts.
 -}
 use body.{BodyIr, RuntimeDelivery, WitnessKind}
-use body_ids.{ExprId, RawPatOp}
+use body_ids.{ExprId, RawOp, RawPatOp}
 use builder.BodyErr;
-use luna_base.{DeclId, ExtraSlice, StagePhase, deliver_domain_alloc}
+use luna_base.{DeclId, ExtraSlice, StagePhase, SymId, deliver_domain_alloc}
 use luna_pool.{RuntimeEnvId, TermId}
 use match_plan.{DecisionIdx, DecisionKind}
 use std.mem.{Allocator, DecideAllocErr}
@@ -32,6 +32,10 @@ pub trait BodyWordSink {
     fn put_term(*self, term: TermId) -> !Err void;
     fn put_env(*self, env: RuntimeEnvId) -> !Err void;
     fn put_decl(*self, decl: DeclId) -> !Err void;
+
+    -- By default the image stores the producing StringPool in order.
+    -- Consumers resolve this index through the mounted symbol table.
+    fn put_symbol(*self, symbol: SymId) -> !Err void = self.put(symbol.raw_u32());
 }
 
 fn expr_id(id: ?ExprId) -> u32 =
@@ -53,6 +57,10 @@ fn put_pair(out: *W, r: ExtraSlice) -> !W.as(BodyWordSink).Err void where W :- B
 fn emit_word(out: *W, value: u32, kind: Word) -> !W.as(BodyWordSink).Err !BodyErr void where W :- BodyWordSink {
     kind match {
         .raw => out.put(value)!,
+        .symbol => {
+            let symbol? = SymId.new(value) else { return error BodyErr.InvalidWireData; }
+            out.put_symbol(symbol)!;
+        },
         .env => {
             let env? = RuntimeEnvId.new(value) else { return error BodyErr.InvalidWireData; }
             out.put_env(env)!;
@@ -70,6 +78,7 @@ fn emit_word(out: *W, value: u32, kind: Word) -> !W.as(BodyWordSink).Err !BodyEr
 
 fn direct(op: u8) -> Word {
     op match {
+        9u8 or 10u8 => .symbol,
         11u8 or 15u8..=17u8 => .term,
         14u8 or 48u8 or 51u8 or 52u8 or 57u8..=61u8 or 101u8 or 102u8 or 108u8 or 112u8 or 114u8 or 115u8 or 143u8 => .decl,
         _ => .raw,
@@ -183,7 +192,7 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
     fn write_metadata(*self, out: *W) -> !W.as(BodyWordSink).Err void where W :- BodyWordSink {
         for i in 0usize..self.locals.len() {
             let local = self.locals.get(i).unwrap();
-            out.put(local.name.raw_u32())!;
+            out.put_symbol(local.name)!;
             out.put_term(local.ty.core)!;
             out.put_env(local.ty.env)!;
             out
@@ -252,7 +261,12 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
                 kind = pat_direct(self.pat_op(d.pattern.unwrap()).unwrap());
             }
             emit_word(out, d.value'bitvec[0..32].as(u32), kind)!;
-            out.put(d.value'bitvec[32..64].as(u32))!;
+            let high = d.value'bitvec[32..64].as(u32);
+            if d.kind == DecisionKind.test_literal and d.pattern.is_some() and self.pat_op(d.pattern.unwrap()) == RawPatOp.LIT_PENDING {
+                emit_word(out, high, .symbol)!;
+            } else {
+                out.put(high)!;
+            }
             out.put(decision_id(d.yes))!;
             out.put(decision_id(d.no))!;
             out
@@ -285,10 +299,10 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
             let data = self.hot.col_get(.data, i).unwrap();
             emit_word(out, data'bitvec[0..32].as(u32), direct(op.raw))!;
             let high = data'bitvec[32..64].as(u32);
-            if op.raw >= 15u8 and op.raw <= 17u8 {
-                emit_word(out, high, .env)!;
-            } else {
-                out.put(high)!;
+            when {
+                op.raw >= 15u8 and op.raw <= 17u8 => emit_word(out, high, .env)!,
+                op == RawOp.LIT_PENDING_NUM or op == RawOp.NAMED_FIELD => emit_word(out, high, .symbol)!,
+                else => out.put(high)!,
             }
         }
         for i in 0usize..n {
@@ -318,10 +332,10 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
             let data = self.patterns.hot.col_get(.data, i).unwrap();
             emit_word(out, data'bitvec[0..32].as(u32), pat_direct(op))!;
             let high = data'bitvec[32..64].as(u32);
-            if op == RawPatOp.ERROR_RESULT and high != u32.MAX {
-                emit_word(out, high, .term)!;
-            } else {
-                out.put(high)!;
+            when {
+                op == RawPatOp.ERROR_RESULT and high != u32.MAX => emit_word(out, high, .term)!,
+                op == RawPatOp.LIT_PENDING => emit_word(out, high, .symbol)!,
+                else => out.put(high)!,
             }
         }
         for i in 0usize..p {

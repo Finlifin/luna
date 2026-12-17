@@ -270,6 +270,7 @@ where
     impl use @wire_tags.wire_tags;
     impl use @columns.columns;
     impl use @plan_check.plan_check;
+    impl use @projection.projections;
     impl use @transaction.transaction;
 }
 

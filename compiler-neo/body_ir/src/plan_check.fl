@@ -3,7 +3,8 @@
     of the same plan, every interval is checked before dereferencing.
 -}
 use body.{BodyIr, CompactMatchPlan}
-use match_plan.{DecisionIdx, DecisionKind}
+use body_ids.RawPatOp;
+use match_plan.{DecisionIdx, DecisionKind, DecisionNode}
 use std.mem.Allocator;
 use std.prelude.*;
 
@@ -13,21 +14,73 @@ fn edge_valid(id: ?DecisionIdx, base: usize, end: usize) -> bool {
 }
 
 impl:plan_check BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn literal_valid(*self, node: DecisionNode) -> bool {
+        let p? = node.pattern else { return false; }
+        let op = self.pat_op(p).unwrap();
+        let data = self.pat_data(p).unwrap();
+        return false while node.yes.is_none() or node.no.is_none();
+        when {
+            op == RawPatOp.LIT_INLINE => data == node.value and (data'bitvec[0..32].as(u32) != 0u32 or data'bitvec[32..64].as(u32) <= 1u32),
+            op == RawPatOp.LIT_PENDING or op == RawPatOp.LIT_TERM => data == node.value,
+            op == RawPatOp.NOMINAL_TYPE or op == RawPatOp.NORMAL_FORM => node.value == data'bitvec[0..32].as(u64),
+            else => false,
+        }
+    }
+
+    fn switch_valid(*self, node: DecisionNode, begin: usize, end: usize) -> bool {
+        let p? = node.pattern else { return false; }
+        let op = self.pat_op(p).unwrap();
+        let data = self.pat_data(p).unwrap();
+        let high = data'bitvec[32..64].as(u32);
+        let start = node.value'bitvec[0..32].as(usize);
+        let count = node.value'bitvec[32..64].as(usize);
+        return false while node.yes.is_some() or start == 0usize or count == 0usize or count % 2usize != 0usize or start + count > self.extra.len();
+        let domain = self.extra.get(start - 1usize).unwrap();
+        let cases = count / 2usize;
+        let complete = domain != 0u32 and cases == domain.as(usize);
+        return false while node.no.is_none() != complete;
+        let first = self.extra.get(start).unwrap();
+        when {
+            op == RawPatOp.OPTIONAL_ABSENT or op == RawPatOp.OPTIONAL_PRESENT => {
+                return false while domain != 2u32 or first != (op == RawPatOp.OPTIONAL_PRESENT).select(1u32, 0u32) or node.witness.is_some();
+            },
+            op == RawPatOp.ERROR_RESULT => return false while domain != 0u32 or first != high or node.witness.is_some(),
+            op == RawPatOp.VARIANT_UNIT => return false while first != high,
+            op == RawPatOp.VARIANT => return false while self.patterns.extra.get(high.as(usize)) != first,
+            else => return false,
+        }
+        for j in 0usize..cases {
+            let pos = start + j * 2usize;
+            let tag = self.extra.get(pos).unwrap();
+            let child = self.extra.get(pos + 1usize).unwrap().as(usize);
+            return false while child < begin or child >= end or (domain != 0u32 and tag >= domain);
+            for k in 0usize..j {
+                return false while self.extra.get(start + k * 2usize) == tag;
+            }
+        }
+        true
+    }
+
     pub fn validate_plan(*self, plan: CompactMatchPlan) -> bool {
         let begin = plan.nodes.start_usize();
         let end = plan.nodes.end_usize();
         let first = plan.arms.start_usize();
         let limit = plan.arms.end_usize();
         return false while plan.root_decision.as(usize) < begin
-            or plan.root_decision.as(usize) >= end
+            or plan.root_decision.as(usize) + 1usize != end
             or end > self.decisions.len()
             or limit > self.arms.len();
         var failure = false;
         for i in begin..end {
             let node = self.decisions.get(i).unwrap();
             return false while node.path.end_usize() > self.extra.len() or not edge_valid(node.yes, begin, i) or not edge_valid(node.no, begin, i);
+            var offset = 0usize;
+            while offset < node.path.len_usize() {
+                let part? = self.projection(node.path, offset) else { return false; }
+                offset += part.width();
+            }
             if node.witness is w? do {
-                return false while self.witness_of(w).is_none();
+                return false while node.kind != DecisionKind.switch_tag or self.witness_of(w).is_none();
             }
             if node.pattern is p? do {
                 return false while p.index() >= self.pat_count();
@@ -41,22 +94,10 @@ impl:plan_check BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
                     return false while node.yes.is_some() or node.no.is_some() or node.value.as(usize) < first or node.value.as(usize) >= limit;
                     return false while not self.arms.get(node.value.as(usize)).unwrap().reachable;
                 },
-                .test_literal => return false while node.yes.is_none() or node.pattern.is_none(),
+                .test_literal => return false while not self.literal_valid(node),
                 .guard => return false while node.yes.is_none() or node.no.is_none() or node.value.as(usize) >= self.expr_count(),
                 .bind_and_jump => return false while node.yes.is_none() or node.no.is_some() or node.pattern.is_none(),
-                .switch_tag => {
-                    let start = node.value'bitvec[0..32].as(usize);
-                    let count = node.value'bitvec[32..64].as(usize);
-                    return false while node.yes.is_some() or count == 0usize or count % 2usize != 0usize or start + count > self.extra.len();
-                    for j in 0usize..(count / 2usize) {
-                        let pos = start + j * 2usize;
-                        let child = self.extra.get(pos + 1usize).unwrap().as(usize);
-                        return false while child < begin or child >= i;
-                        for k in 0usize..j {
-                            return false while self.extra.get(start + k * 2usize) == self.extra.get(pos);
-                        }
-                    }
-                },
+                .switch_tag => return false while not self.switch_valid(node, begin, i),
             }
         }
         for i in first..limit {
