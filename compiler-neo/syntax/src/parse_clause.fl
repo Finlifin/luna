@@ -41,10 +41,15 @@ where
             self.pattern(0u8, .unrestricted)!;
             return self.finish(cp, .param_node);
         }
-        let b = (close == TokenKind.punct_pipe).select(ParseBoundary.stop_before_pipe, ParseBoundary.unrestricted);
+        let b = close match {
+            .punct_pipe => ParseBoundary.stop_before_pipe,
+            .punct_gt => ParseBoundary.stop_before_angle,
+            _ => ParseBoundary.unrestricted,
+        }
         if type_only and not self.dots() and self.peek() != TokenKind.punct_dot and self.ahead(1usize) != TokenKind.punct_colon {
+            let start = self.tok();
             self.expr(0u8, b)!;
-            return self.finish(cp, .param_node);
+            return self.finish(cp, .param_node, .focus = start);
         }
         if self.dots() {
             self.pos.* += 3usize;

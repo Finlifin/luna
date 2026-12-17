@@ -182,6 +182,7 @@ where
             or .item_macro_call => .item,
             .pat_wild
             or .pat_ident
+            or .pat_self_cap
             or .pat_lit
             or .pat_symbol
             or .pat_tuple

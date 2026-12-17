@@ -118,11 +118,24 @@ where
                 self.finish(cp, .expr_when)
             },
             .kw_inline => {
-                self.expr(90u8, b)!;
+                self.control_operand(b)!;
                 self.finish(cp, .expr_inline_stmt)
             },
             _ => self.jump(cp, op, b),
         }
+    }
+
+    -- The outer Pratt loop owns postfixes of the complete control
+    -- expression. Only parse the nested control production here.
+    fn control_operand(*self, b: ParseBoundary) -> !AllocErr void {
+        if self.peek() matches .kw_if or .kw_while or .kw_when or .kw_for {
+            let entered = self.enter()!;
+            return while not entered;
+            self.control(b)!;
+            self.leave();
+            return;
+        }
+        self.expr(90u8, b)
     }
 
     fn conditional(*self, cp: ParseCheckpoint, op: TokenKind) -> !AllocErr void {
@@ -133,7 +146,7 @@ where
         }
         let label = if op != TokenKind.kw_if and self.eat(.punct_colon) { self.name()! } else { null }
         if op == TokenKind.kw_for {
-            self.pattern(0u8, .stop_before_outer_block)!;
+            self.pattern(0u8, .unrestricted)!;
             self.require(.kw_in)!;
         }
         self.expr(0u8, .stop_before_outer_block)!;
@@ -148,7 +161,7 @@ where
         self.block()!;
         if op == TokenKind.kw_if and self.eat(.kw_else) {
             if self.peek() == TokenKind.kw_if {
-                self.expr(90u8, .unrestricted)!;
+                self.control_operand(.unrestricted)!;
             } else {
                 self.block()!;
             }
@@ -167,8 +180,11 @@ where
             .punct_comma or .punct_rbrace or .punct_semi or .kw_while or .eof => {},
             _ => self.expr(0u8, b)!,
         }
-        if self.eat(.kw_while) {
+        if self.peek() == TokenKind.kw_while {
+            let guard = self.tok();
+            self.bump();
             self.expr(0u8, b)!;
+            return self.finish(cp, tag, .focus = guard);
         }
         self.finish(cp, tag)
     }

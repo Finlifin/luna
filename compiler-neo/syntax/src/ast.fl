@@ -244,6 +244,7 @@ pub enum AstTag {
     aux_buffer_token,
     aux_buffer_dollar,
     aux_buffer_interp,
+    pat_self_cap,
 }
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for AstTag;

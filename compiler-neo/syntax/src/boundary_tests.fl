@@ -1,0 +1,80 @@
+use ast.{AstId, AstTag}
+use display.dump_ast_sexpr;
+use luna_base.StringPool;
+use regressions.{check_tags, reparse}
+use source_map.SourceMap;
+use std.prelude.*;
+use tests.{parse, scan}
+
+fn render(source: str) -> String<> {
+    var map = SourceMap<>.new();
+    let file = map.add("boundary.fl", source)! {
+        _ => std.panic.panic("source"),
+    }
+    var pool = StringPool<>.new();
+    var tokens = scan<map.ref, file>(pool.ref)! {
+        _ => std.panic.panic("tokens"),
+    }
+    let tree = parse(tokens.ref, pool.ref);
+    var text = String<>.new();
+    dump_ast_sexpr(tree.ref, tokens.ref, pool.ref, text.ref)! {
+        _ => std.panic.panic("dump"),
+    }
+    text
+}
+
+test declaration_and_iteration_patterns {
+    let tree = render("impl Point { fn f(self) { let Self { x } = self; for Point { x, y } in pts { visit(x, y) } } }");
+    std.panic.assert(tree.contains("(expr_let (pat_ext_app (token \"{\") (pat_self_cap (token \"Self\"))"));
+    std.panic.assert(tree.contains("(expr_for (pat_ext_app (token \"{\") (pat_ident (name \"Point\"))"));
+    std.panic.assert(tree.contains("(expr_ident (name \"pts\")) (expr_block"));
+}
+
+test generic_closers_and_longer_operators {
+    let tags = [AstTag.item_nf_head, AstTag.expr_nf_call, AstTag.pat_nf_app, AstTag.expr_sep_binary];
+    check_tags(
+        "pure comptime fn Head<\nT: Type\n> -> Type = Wrap<\nT\n> ; fn f(x: T) { let Foo<\nt\n> = x; let v = Foo<a >> b\n> ; }",
+        tags.as_slice(),
+    );
+}
+
+test postfix_belongs_to_the_whole_conditional {
+    let a = render("fn f() { if a { x } else if b { y } else { z }.g() }");
+    std.panic.assert(a.contains("(expr_projection (name \"g\") (expr_if "));
+    let b = render("fn f() { inline if a { x } else { y }.g() }");
+    std.panic.assert(b.contains("(expr_projection (name \"g\") (expr_inline_stmt (expr_if "));
+    let c = render("typealias T = defer a + b;");
+    std.panic.assert(c.contains("(expr_ty_defer (token \"defer\") (expr_sep_binary"));
+    let ordinary = render("fn f() { return x; }");
+    let guarded = render("fn f() { return while x; }");
+    std.panic.assert(guarded.contains("(expr_return (token \"while\")") and not ordinary.contains("(token \"while\")"));
+}
+
+test reparse_rechecks_the_first_token_after_an_item {
+    var map = SourceMap<>.new();
+    let old = map.add("if.fl", "if cond { 1 }\nfn g() {}")! {
+        _ => std.panic.panic("old"),
+    }
+    let file = map.add("if.fl", "if cond { 1 }\nelse { 2 }")! {
+        _ => std.panic.panic("new"),
+    }
+    var pool = StringPool<>.new();
+    var before = scan<map.ref, old>(pool.ref)! {
+        _ => std.panic.panic("before"),
+    }
+    var after = scan<map.ref, file>(pool.ref)! {
+        _ => std.panic.panic("after"),
+    }
+    let previous = parse(before.ref, pool.ref);
+    let edit = previous.top_levels()[1usize].*;
+    let updated = reparse(previous.ref, after.ref, pool.ref, edit.byte_start, edit.byte_end);
+    let full = parse(after.ref, pool.ref);
+    std.panic.assert_eq(updated.top_levels().len(), 1usize);
+    std.panic.assert_eq(updated.top_levels()[0usize].*, full.top_levels()[0usize].*);
+    std.panic.assert_eq(updated.len(), full.len());
+    for i in 0usize..full.len() {
+        let id = AstId.new(i.as(u32)).unwrap();
+        std.panic.assert_eq(updated.tag(id), full.tag(id));
+        std.panic.assert_eq(updated.rel_span(id), full.rel_span(id));
+    }
+}

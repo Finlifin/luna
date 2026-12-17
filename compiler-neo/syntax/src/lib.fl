@@ -8,5 +8,6 @@ pub use views.{AstBinaryView, AstFamilyView, AstItemView, AstNodeView, AstViewPa
 pub use display.dump_ast_sexpr;
 pub use hash.compute_top_level_hashes;
 
+use boundary_tests;
 use regressions;
 use tests;

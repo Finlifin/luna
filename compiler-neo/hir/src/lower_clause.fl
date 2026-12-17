@@ -74,6 +74,7 @@ where
             return ast.fn_modifiers(frame.node).to_u16();
         }
         frame.tag match {
+            .expr_return or .expr_resume or .expr_continue or .expr_break => ast.focus_token(frame.node).is_some().select(1u16, 0u16),
             .expr_range or .pat_range => self.range_flags(frame.node),
             .param_node or .clause_param => {
                 let mode = self.parameter_mode(frame.node);

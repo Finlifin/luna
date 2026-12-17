@@ -107,8 +107,7 @@ where
     }
 
     fn angle_end(*self) -> !AllocErr void {
-        return while self.eat(.punct_gt);
-        self.require(.sep_gt)
+        self.require(.punct_gt)
     }
 
     fn contextual(*self, cp: ParseCheckpoint) -> !AllocErr void {
@@ -137,7 +136,7 @@ where
             self.require(.punct_minus)!;
             self.require(.punct_pipe)!;
         }
-        while self.peek() != TokenKind.punct_gt and self.peek() != TokenKind.sep_gt and self.peek() != TokenKind.eof {
+        while not self.at_kind(.punct_gt) and self.peek() != TokenKind.eof {
             let binding = self.mark();
             let key = self.name()!;
             self.require(.punct_colon)!;

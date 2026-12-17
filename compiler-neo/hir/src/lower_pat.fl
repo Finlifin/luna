@@ -11,6 +11,7 @@ pure fn pattern_kind(tag: AstTag) -> ?HirPatTag {
     tag match {
         .pat_wild => .wild,
         .pat_ident => .binding,
+        .pat_self_cap => .ty_self,
         .pat_lit => .const_pat,
         .pat_symbol => .symbol,
         .pat_tuple => .tuple_pat,

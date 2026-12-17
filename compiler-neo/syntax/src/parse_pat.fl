@@ -52,6 +52,7 @@ where
         let cp = self.mark();
         self.peek() match {
             .ident => self.leaf(.pat_ident),
+            .kw_self_cap => self.leaf(.pat_self_cap),
             .wildcard => self.leaf(.pat_wild),
             .kw_null => self.leaf(.pat_opt_null),
             .kw_true or .kw_false => self.leaf(.pat_lit),
@@ -176,11 +177,12 @@ where
     }
 
     fn pat_element(*self, cp: ParseCheckpoint, op: TokenKind) -> !AllocErr bool {
+        let boundary = (op == TokenKind.punct_lt).select(ParseBoundary.stop_before_angle, ParseBoundary.unrestricted);
         if self.dots() {
             self.pos.* += 3usize;
             let tag = (op == TokenKind.punct_lbracket).select(AstTag.pat_list_rest, AstTag.pat_struct_rest);
             if self.peek() == TokenKind.ident or self.peek() == TokenKind.wildcard {
-                self.pattern(0u8, .unrestricted)!;
+                self.pattern(0u8, boundary)!;
             }
             self.finish(cp, tag)!;
             return true;
@@ -188,13 +190,13 @@ where
         if self.peek() == TokenKind.ident and self.ahead(1usize) == TokenKind.punct_colon {
             let key = self.sym();
             self.pos.* += 2usize;
-            self.pattern(0u8, .unrestricted)!;
+            self.pattern(0u8, boundary)!;
             let tag = (op == TokenKind.punct_lt).select(AstTag.pat_type_bind, AstTag.pat_property);
             self.finish(cp, tag, .name = key)!;
             return false;
         }
         let attr = self.pending.len() != cp.extra_len;
-        self.pattern(0u8, .unrestricted)!;
+        self.pattern(0u8, boundary)!;
         if attr {
             self.finish(cp, .expr_attributed)!;
         }

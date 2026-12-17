@@ -45,7 +45,14 @@ where
             let next_tok = TokenId.new(pos.as(u32)).unwrap();
             return false while old.token_text(prev_tok) != self.tree.token_text(next_tok);
         }
-        true
+
+        -- A following token can extend an otherwise identical expression
+        -- (else, a call, an operator or another postfix). Reparse from this
+        -- item when the decision at its right boundary may have changed.
+        let after = entry.token_end.index() + 1usize;
+        let previous? = old.atoms.get(after) else { return false; }
+        let next? = self.tree.atoms.get(self.pos.* + (after - first)) else { return false; }
+        previous.kind == next.kind and previous.len == next.len and previous.sym == next.sym
     }
 
     fn copy_top(

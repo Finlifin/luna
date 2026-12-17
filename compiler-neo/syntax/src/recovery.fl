@@ -85,7 +85,7 @@ where
        A declaration starter is also a safe place to insert a missing
        delimiter without discarding the next item. -}
     fn list_end(*self, close: TokenKind) -> bool {
-        return true while self.peek() == close;
+        return true while self.at_kind(close);
         self.peek() match {
             .eof or .punct_semi or .punct_rparen or .punct_rbrace or .punct_rbracket => true,
             .kw_pub or .kw_private or .kw_struct or .kw_enum or .kw_mod or .kw_const or .kw_impl or .kw_trait => true,
@@ -94,7 +94,7 @@ where
     }
 
     fn comma(*self, before: usize, closing: TokenKind) -> !AllocErr void {
-        return while self.peek() == closing or self.eat(.punct_comma);
+        return while self.at_kind(closing) or self.eat(.punct_comma);
         self.complain("expected comma between elements", .code = 2004u16)!;
         self.progress(before)
     }

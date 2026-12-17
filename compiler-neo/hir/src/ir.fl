@@ -300,6 +300,7 @@ pub enum HirPatTag {
     property,
     as_bind,
     expr_as,
+    ty_self,
 }
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for HirPatTag;

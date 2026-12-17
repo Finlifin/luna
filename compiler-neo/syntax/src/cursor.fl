@@ -108,8 +108,14 @@ where
         }
     }
 
+    -- Only an exact separated ">" can close a delimited type list.
+    -- Longer operators retain their full suffix in expression position.
+    fn at_kind(*self, kind: TokenKind) -> bool {
+        self.peek() == kind or (kind == TokenKind.punct_gt and self.peek() == TokenKind.sep_gt and self.at(self.pos.*).len == 1u32)
+    }
+
     fn eat(*self, kind: TokenKind) -> bool {
-        return false while self.peek() != kind;
+        return false while not self.at_kind(kind);
         self.bump();
         true
     }

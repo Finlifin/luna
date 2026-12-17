@@ -136,7 +136,7 @@ where
             let cp = self.mark();
             self.attrs()!;
             let attrs = self.pending.len() != cp.extra_len;
-            self.argument(op == TokenKind.punct_lbrace)!;
+            self.argument(op)!;
             if attrs {
                 self.finish(cp, .expr_attributed)!;
             }
@@ -149,18 +149,19 @@ where
         comma
     }
 
-    fn argument(*self, object: bool) -> !AllocErr void {
+    fn argument(*self, op: TokenKind) -> !AllocErr void {
         let cp = self.mark();
+        let b = (op == TokenKind.punct_lt).select(ParseBoundary.stop_before_angle, ParseBoundary.unrestricted);
         when {
             self.dots() => {
                 self.pos.* += 3usize;
-                self.expr(0u8, .unrestricted)!;
+                self.expr(0u8, b)!;
                 self.finish(cp, .aux_expand_arg)
             },
-            object and self.peek() == TokenKind.ident and self.ahead(1usize) == TokenKind.punct_colon => {
+            op == TokenKind.punct_lbrace and self.peek() == TokenKind.ident and self.ahead(1usize) == TokenKind.punct_colon => {
                 let key = self.sym();
                 self.pos.* += 2usize;
-                self.expr(0u8, .unrestricted)!;
+                self.expr(0u8, b)!;
                 self.finish(cp, .aux_property, .name = key, .focus = cp.first_token)
             },
             self.peek() == TokenKind.punct_dot and self.ahead(1usize) == TokenKind.ident and self.ahead(2usize) == TokenKind.punct_eq => {
@@ -168,10 +169,10 @@ where
                 let key = self.sym();
                 let focus = self.tok();
                 self.pos.* += 2usize;
-                self.expr(0u8, .unrestricted)!;
+                self.expr(0u8, b)!;
                 self.finish(cp, .aux_opt_arg, .name = key, .focus = focus)
             },
-            else => self.expr(0u8, .unrestricted),
+            else => self.expr(0u8, b),
         }
     }
 }

@@ -505,3 +505,12 @@ test dependency_alias_resolves_to_the_package_root {
     }
     std.panic.assert_eq(targets, 2usize);
 }
+
+test anonymous_parameter_modes_and_jump_guard_hashes {
+    let a = owner_for("pub typealias T = fn(comptime Type) -> Type;", "T");
+    let b = owner_for("pub typealias T = fn(Type) -> Type;", "T");
+    std.panic.assert(a.header_hash != b.header_hash);
+    let plain = owner_for("fn f(x: bool) { return x; }", "f");
+    let guard = owner_for("fn f(x: bool) { return while x; }", "f");
+    std.panic.assert(plain.body_hash != guard.body_hash);
+}

@@ -52,13 +52,14 @@ where
             or .punct_subtype
             or .kw_matches => 40u8,
             .punct_arrow => 50u8,
-            .sep_gt if b == ParseBoundary.stop_before_angle => 0u8,
+            .sep_gt if b == ParseBoundary.stop_before_angle and self.at_kind(.punct_gt) => 0u8,
             .sep_lt or .sep_gt => (self.at(self.pos.*).len == 1u32).select(40u8, 55u8),
             .sep_minus if b == ParseBoundary.stop_before_turnstile and self.text().starts_with("-|") => 0u8,
             .sep_plus or .sep_minus => 60u8,
             .sep_star or .sep_slash or .sep_percent => 70u8,
             .punct_pipe => (b == ParseBoundary.stop_before_pipe).select(0u8, 80u8),
-            .punct_lbrace => (b == ParseBoundary.unrestricted or b == ParseBoundary.stop_before_do).select(100u8, 0u8),
+            .punct_lbrace =>
+                (b == ParseBoundary.unrestricted or b == ParseBoundary.stop_before_do or b == ParseBoundary.stop_before_angle).select(100u8, 0u8),
             .kw_do if b == ParseBoundary.stop_before_do => 0u8,
             .punct_bang or .punct_question or .punct_hash if b == ParseBoundary.qualifier_operand => 0u8,
             .punct_lparen or .punct_lbracket or .punct_lt or .kw_match or .kw_do or .punct_bang or .punct_question or .punct_hash => 100u8,
@@ -149,7 +150,8 @@ where
                     _ => AstTag.expr_unary,
                 }
                 self.bump();
-                self.expr(90u8, b)!;
+                let floor = (tag == AstTag.expr_ty_defer).select(0u8, 90u8);
+                self.expr(floor, b)!;
                 self.finish(cp, tag, .focus = cp.first_token)
             },
             .punct_lparen or .punct_lbracket => self.collection(),
