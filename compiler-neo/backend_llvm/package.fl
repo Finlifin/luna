@@ -1,0 +1,22 @@
+{-
+    `luna_backend_llvm`: Strict thin LLVM-C adapter layer for `luna`.
+    THE ONLY package in `compiler-neo/` permitted to depend on `packages/llvm_kit`.
+    Consumes verified, monomorphized `IirUnit`s via `luna_iir.CodegenBackend` and owns all
+    LLVM-C handles within a single compilation session.
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry.compiler",
+    name: "luna_backend_llvm",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    description: "Thin isolated LLVM-C backend adapter implementing luna_iir.CodegenBackend over packages/llvm_kit",
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        luna_base: { path: "../base" },
+        luna_pool: { path: "../pool" },
+        luna_iir: { path: "../iir" },
+        llvm_kit: { path: "../../packages/llvm_kit" },
+        target_kit: { path: "../../packages/target_kit" },
+        dwarf_kit: { path: "../../packages/dwarf_kit" },
+    },
+}

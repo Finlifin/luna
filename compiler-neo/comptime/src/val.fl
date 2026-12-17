@@ -1,0 +1,113 @@
+{-
+    `luna_comptime.val` — 64-bit `ComptimeVal` 标签值编码（严格对齐 `03-body-ir-and-comptime.md`）。
+
+    位布局（与未来 Tier-2 W^X x86_64 JIT ABI 比特一致）：
+    - `bits[2:0] == 0b000`：`ArenaHandle`（`[63:56]` `ArenaObjKind`，`[34:3]` 1-based `arena_idx`）
+    - `bits[2:0] == 0b001`：`Immediate`（`[6:3]` 4-bit 子标签 `IMM_*`，`[63:7]` 57-bit 载荷）
+      * `0x0` `IMM_I64_SMALL`、`0x1` `IMM_U64_SMALL`、`0x2` `IMM_F64`、`0x3` `IMM_BOOL`、
+        `0x4` `IMM_UNINIT`、`0x5` `IMM_NULL`、`0x6` `IMM_UNIT`、`0x7` `IMM_CHAR`、
+        `0x8` `IMM_TERM_ID`、`0x9` `IMM_SLOT_REF`、`0xA` `IMM_CODE`、`0xB` `IMM_USIZE_SMALL`、
+        `0xC` `IMM_ISIZE_SMALL`、`0xD` `IMM_NARROW`、`0xE` `IMM_ABSTRACT_PARAM`
+    - `bits[2:0] == 0b010..=0b111`：`RotatedF64`（`f64_bits.rotate_left(4)`，覆盖常规/Inf/NaN）
+
+    核心不变量：
+    - `ArenaHandle` 与 `IMM_SLOT_REF` 严禁泄露至 `SemanticPool`；跨边界必须经 `freeze_to_term`。
+-}
+use luna_pool.TermId;
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub struct ComptimeVal {
+    pub bits: u64,
+}
+
+derive Clone, Copy, Eq, Hash, Debug for ComptimeVal;
+
+impl Send for ComptimeVal {}
+
+impl Sync for ComptimeVal {}
+
+impl ComptimeVal {
+    pub const TAG_ARENA: u3 = 0u3;
+    pub const TAG_IMM: u3 = 1u3;
+
+    pub const IMM_I64_SMALL: u4 = 0u4;
+    pub const IMM_U64_SMALL: u4 = 1u4;
+    pub const IMM_F64: u4 = 2u4;
+    pub const IMM_BOOL: u4 = 3u4;
+    pub const IMM_UNINIT: u4 = 4u4;
+    pub const IMM_NULL: u4 = 5u4;
+    pub const IMM_UNIT: u4 = 6u4;
+    pub const IMM_CHAR: u4 = 7u4;
+    pub const IMM_TERM_ID: u4 = 8u4;
+    pub const IMM_SLOT_REF: u4 = 9u4;
+    pub const IMM_CODE: u4 = 10u4;
+    pub const IMM_USIZE_SMALL: u4 = 11u4;
+    pub const IMM_ISIZE_SMALL: u4 = 12u4;
+    pub const IMM_NARROW: u4 = 13u4;
+    pub const IMM_ABSTRACT_PARAM: u4 = 14u4;
+
+    pub const UNIT: Self = Self { bits: 0x31u64 } -- (IMM_UNIT << 3) | TAG_IMM
+    pub const NULL_VAL: Self = Self { bits: 0x29u64 } -- (IMM_NULL << 3) | TAG_IMM
+    pub const UNINIT: Self = Self { bits: 0x21u64 }   -- (IMM_UNINIT << 3) | TAG_IMM
+    pub const FALSE: Self = Self { bits: 0x19u64 }    -- (0 << 7) | (IMM_BOOL << 3) | TAG_IMM
+    pub const TRUE: Self = Self { bits: 0x99u64 }     -- (1 << 7) | (IMM_BOOL << 3) | TAG_IMM
+
+    pub pure fn tag(self) -> u3 = self.bits'bitvec[0..3].as(u3);
+    pub pure fn is_arena_handle(self) -> bool = self.tag() == Self.TAG_ARENA;
+    pub pure fn is_immediate(self) -> bool = self.tag() == Self.TAG_IMM;
+    pub pure fn is_rotated_f64(self) -> bool = self.tag().as(u8) >= 2u8;
+
+    pub pure fn imm_subtag(self) -> ?u4 {
+        return null while not self.is_immediate();
+        self.bits'bitvec[3..7].as(u4)
+    }
+
+    pub pure fn from_bool(b: bool) -> Self {
+        if b { Self.TRUE } else { Self.FALSE }
+    }
+
+    pub pure fn as_bool(self) -> ?bool {
+        return true while self.bits == Self.TRUE.bits;
+        return false while self.bits == Self.FALSE.bits;
+        null
+    }
+
+    pub pure fn from_term_id(id: TermId) -> Self {
+        let payload = id.raw_u32().as(u64) * 128u64;
+        Self { bits: payload + (Self.IMM_TERM_ID.as(u64) * 8u64) + 1u64 }
+    }
+
+    pub pure fn as_term_id(self) -> ?TermId {
+        let sub? = self.imm_subtag() else { return null; }
+        return null while sub != Self.IMM_TERM_ID;
+        TermId.from_raw(self.bits'bitvec[7..39].as(u32))
+    }
+
+    pub pure fn from_slot_ref(ref_idx: u32) -> Self {
+        let payload = ref_idx.as(u64) * 128u64;
+        Self { bits: payload + (Self.IMM_SLOT_REF.as(u64) * 8u64) + 1u64 }
+    }
+
+    pub pure fn as_slot_ref(self) -> ?u32 {
+        let sub? = self.imm_subtag() else { return null; }
+        return null while sub != Self.IMM_SLOT_REF;
+        self.bits'bitvec[7..39].as(u32)
+    }
+
+    pub pure fn from_arena_handle(kind: u8, arena_idx: u32) -> ?Self {
+        return null while arena_idx == 0u32;
+        let bits = (kind.as(u64) * 72_057_594_037_927_936u64) + (arena_idx.as(u64) * 8u64);
+        Self { bits: bits }
+    }
+
+    pub pure fn arena_kind(self) -> ?u8 {
+        return null while not self.is_arena_handle();
+        self.bits'bitvec[56..64].as(u8)
+    }
+
+    pub pure fn arena_index(self) -> ?u32 {
+        return null while not self.is_arena_handle();
+        self.bits'bitvec[3..35].as(u32)
+    }
+}

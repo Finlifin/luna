@@ -1,0 +1,29 @@
+use engine.{BcInst, ComptimeArena, ComptimeSlots}
+use luna_pool.TermId;
+use std.prelude.*;
+use val.ComptimeVal;
+
+test comptime_val_64bit_and_bc_inst_32bit_layouts {
+    std.panic.assert_eq(Type.size_of(ComptimeVal), 8usize);
+    std.panic.assert_eq(Type.size_of(BcInst), 4usize);
+
+    std.panic.assert_eq(ComptimeVal.from_bool(true).as_bool(), true);
+    std.panic.assert_eq(ComptimeVal.from_bool(false).as_bool(), false);
+    std.panic.assert(ComptimeVal.UNIT.is_immediate());
+
+    let tv = ComptimeVal.from_term_id(TermId.TY_I64);
+    std.panic.assert_eq(tv.as_term_id(), TermId.TY_I64);
+
+    let sr = ComptimeVal.from_slot_ref(42u32);
+    std.panic.assert_eq(sr.as_slot_ref(), 42u32);
+
+    let ah = ComptimeVal.from_arena_handle(7u8, 123u32).unwrap();
+    std.panic.assert(ah.is_arena_handle());
+    std.panic.assert_eq(ah.arena_kind(), 7u8);
+    std.panic.assert_eq(ah.arena_index(), 123u32);
+
+    var arena = ComptimeArena<>.new();
+    arena.reset();
+    let slots = ComptimeSlots<>.new();
+    std.panic.assert_eq(slots.len(), 0usize);
+}

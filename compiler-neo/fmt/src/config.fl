@@ -1,0 +1,74 @@
+{-
+    `luna_fmt.config` — 格式化配置、`--%` 行内指令与错误类型。
+
+    设计说明：
+    - 完整对齐 Stage-0 `compiler/fmt` 的 `flurryfmt.fl` 配置与 `--%` 块级指令
+      （`.skip`、`.off`、`.on`、`.preserve`、`.max_width`、`.tab_spaces`、
+      `.newline_style`、`.use_small_heuristics`、`.reorder_imports`、`.normalize_comments`）。
+    - 基于 `luna_lex` 无损 trivia 与 `luna_syntax` 全覆盖语法树，彻底移除 `bridge.rs` 字节补丁。
+-}
+use std.prelude.*;
+
+pub enum NewlineStyle {
+    auto,
+    unix_lf,
+    windows_crlf,
+}
+
+derive Clone, Copy, Eq, Debug for NewlineStyle;
+
+pub enum SmallHeuristics {
+    off,
+    default_heur,
+    max_heur,
+}
+
+derive Clone, Copy, Eq, Debug for SmallHeuristics;
+
+pub enum FormatDirective {
+    skip_next,
+    turn_off,
+    turn_on,
+    preserve,
+    set_max_width(u32),
+    set_tab_spaces(u32),
+    set_newline_style(NewlineStyle),
+    set_small_heuristics(SmallHeuristics),
+    set_reorder_imports(bool),
+    set_normalize_comments(bool),
+}
+
+derive Clone, Copy, Eq, Debug for FormatDirective;
+
+pub struct FormatConfig {
+    pub max_width: u32,
+    pub tab_spaces: u32,
+    pub newline_style: NewlineStyle,
+    pub use_small_heuristics: SmallHeuristics,
+    pub reorder_imports: bool,
+    pub normalize_comments: bool,
+}
+
+derive Clone, Copy, Eq, Debug for FormatConfig;
+
+impl FormatConfig {
+    pub pure fn default_config() -> Self {
+        Self {
+            max_width: 100u32,
+            tab_spaces: 4u32,
+            newline_style: .auto,
+            use_small_heuristics: .default_heur,
+            reorder_imports: true,
+            normalize_comments: false,
+        }
+    }
+}
+
+pub enum FormatErr {
+    ParseFailed,
+    VerifyMismatch,
+    ConfigInvalid,
+    BudgetExceeded,
+}
+
+derive Clone, Copy, Eq, Debug for FormatErr;

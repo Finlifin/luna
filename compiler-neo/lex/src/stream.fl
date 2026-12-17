@@ -1,0 +1,136 @@
+{-
+    `luna_lex.stream` — 绑定源快照身份（`quote map`, `quote file`）的 SoA 无损 `TokenStream` 与扫描入口。
+
+    输入/输出：
+    - 输入：`SourceMap<>` + `FileId` + `StringPool` + 预算上限（`.max_interp_depth`）。
+    - 输出：`TokenStream<map, file, .A, .allocator>`，以 SoA 平行数组保存 `kinds`、`spans`、
+      `payloads`（`ident` -> `SymId`，`sep_op` -> `postfixes` 下标，字面量 -> 解码载荷）、
+      `leading_trivia`/`trailing_trivia` 与 `postfixes`。
+    - 词法错误（非法字符、未闭合字符串/块注释、超长算符后缀、非法转义、无小数点科学计数法等）
+      通过 `#emit_diag` 报告并在流中写入 `TokenKind.invalid` 后继续恢复扫描，绝不首错即停。
+
+    核心不变量：
+    - 末尾始终存在恰好一个 `TokenKind.eof` 哨兵（挂接文件尾部所有注释与空白 trivia）。
+    - 严格遵守 `docs/grammar/index.md` 的空白敏感中缀规则、`--`/`->` 优先级规则、
+      有状态 `'`（`punct_quote` vs `lit_char`）规则以及 `${...}` / `$id` 嵌套模式栈。
+    - 热点纯 ASCII 标识符/空白/纯字符串段使用 `Simd<u8, 16>` 批量扫描加速。
+-}
+use errors.LexErr;
+use luna_base.{ExtraSlice, OpPostfix, StringPool, SymId, deliver_domain_alloc, emit_diag}
+use source_map.{FileId, SourceMap, SourceSpan}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+use token.{TokenId, TokenKind}
+use trivia.TriviaPiece;
+
+pub enum LexMode {
+    normal,
+    in_string,
+    in_interp { brace_depth: u32 },
+}
+
+derive Clone, Copy, Eq, Debug for LexMode;
+
+pub struct TokenStream
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    kinds: Vec<TokenKind, .A = A, .allocator = allocator>,
+    spans: Vec<SourceSpan<map, file>, .A = A, .allocator = allocator>,
+    payloads: Vec<u32, .A = A, .allocator = allocator>,
+    leading_trivia: Vec<ExtraSlice, .A = A, .allocator = allocator>,
+    trailing_trivia: Vec<ExtraSlice, .A = A, .allocator = allocator>,
+    trivia: Vec<TriviaPiece, .A = A, .allocator = allocator>,
+    postfixes: Vec<OpPostfix, .A = A, .allocator = allocator>,
+}
+
+impl TokenStream<map, file, .A = A, .allocator = alloc>
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn trivia_view(*self) -> MemoryView {
+        self.trivia.buffer()
+    }
+
+    pub fn empty() -> Self {
+        Self {
+            kinds: Vec<TokenKind, .A = A, .allocator = alloc>.new(),
+            spans: Vec<SourceSpan<map, file>, .A = A, .allocator = alloc>.new(),
+            payloads: Vec<u32, .A = A, .allocator = alloc>.new(),
+            leading_trivia: Vec<ExtraSlice, .A = A, .allocator = alloc>.new(),
+            trailing_trivia: Vec<ExtraSlice, .A = A, .allocator = alloc>.new(),
+            trivia: Vec<TriviaPiece, .A = A, .allocator = alloc>.new(),
+            postfixes: Vec<OpPostfix, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn len(*self) -> usize = self.kinds.len();
+    pub fn is_empty(*self) -> bool = self.kinds.len() == 0usize;
+
+    pub fn kind(*self, id: TokenId) -> ?TokenKind {
+        self.kinds.get(id.index())
+    }
+
+    pub fn span(*self, id: TokenId) -> ?SourceSpan<map, file> {
+        self.spans.get(id.index())
+    }
+
+    pub fn payload(*self, id: TokenId) -> ?u32 {
+        self.payloads.get(id.index())
+    }
+
+    pub fn sym(*self, id: TokenId) -> ?SymId {
+        let k? = self.kind(id) else { return null; }
+        return null while k != TokenKind.ident and k != TokenKind.interp_ident;
+        let raw? = self.payload(id) else { return null; }
+        SymId.new(raw)
+    }
+
+    pub fn op_postfix(*self, id: TokenId) -> ?OpPostfix {
+        let k? = self.kind(id) else { return null; }
+        return null while not k.is_separated_op();
+        let idx? = self.payload(id) else { return null; }
+        self.postfixes.get(idx.as(usize))
+    }
+
+    pub fn leading_trivia(*self, id: TokenId) -> &self.trivia_view() Slice<TriviaPiece> {
+        let range? = self.leading_trivia.get(id.index()) else { return Slice<TriviaPiece>.empty(); }
+        let full = self.trivia.as_slice();
+        full.slice(range.start_usize(), range.end_usize()).unwrap_or(Slice<TriviaPiece>.empty())
+    }
+
+    pub fn trailing_trivia(*self, id: TokenId) -> &self.trivia_view() Slice<TriviaPiece> {
+        let range? = self.trailing_trivia.get(id.index()) else { return Slice<TriviaPiece>.empty(); }
+        let full = self.trivia.as_slice();
+        full.slice(range.start_usize(), range.end_usize()).unwrap_or(Slice<TriviaPiece>.empty())
+    }
+}
+
+-- TODO(luna-impl): 实现完整无损扫描器（BOM 跳过、Simd<u8, 16> ASCII 快扫、discrete_tag 分类、
+-- 嵌套 {- -} 与 --/---/--% trivia 附着、有状态 ' 消歧、${...}/$id 模式栈、#emit_diag 恢复）。
+pub fn tokenize_file(
+    strings: *StringPool<.A = SA, .allocator = salloc>,
+    .max_interp_depth: usize = 32usize,
+) -> #emit_diag !DecideAllocErr(allocator) !LexErr TokenStream<map, file, .A = A, .allocator = allocator>
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+    SA: Type,
+    requires SA :- Allocator,
+    quote salloc: lift *SA,
+{
+    let _ = strings;
+    let _ = max_interp_depth;
+    builtin.control.runtime_abort()
+}

@@ -1,0 +1,104 @@
+{-
+    `luna_fcu.flimg` — 4 KiB 页对齐真正零拷贝 `.flimg`（FLIM v4）镜像契约与 `Linear` 段写入器。
+
+    核心不变量（根除 Stage-0 `flimg_codec.rs` 绕过零拷贝的缺陷）：
+    - 12 个 4 KiB 对齐分区：Header / ChunkChecksumTable（64 KiB 按需核验） / ImportTable（1+31）
+      / StringPool / TermSection / DeclTable / ExportSwissTable / ImplSwissTable
+      / FnSummarySection / DepGraphCsrSection / 按需调页 BodyIndexAndIr / ColdMetaSection。
+    - 所有持久化镜像内容寻址写入临时文件 + `fsync` + 原子 `rename`，永不原地覆写（杜绝 `SIGBUS`）。
+    - `FlimgSectionWriter` 实现 `impl Linear`：忘记调用 `seal_section()` 或 `abort()` 会在编译期直接报错！
+-}
+use luna_base.{Digest128, Digest256}
+use mmap_kit.Mapping;
+use std.prelude.*;
+
+pub const FLIMG_MAGIC: Array<u8, 4usize> = [0x46u8, 0x4Cu8, 0x49u8, 0x4Du8]; -- "FLIM"
+pub const FLIMG_FORMAT_VERSION: u32 = 4u32;
+pub const FLIMG_PAGE_BYTES: usize = 4096usize;
+pub const FLIMG_VERIFY_CHUNK_BYTES: usize = 65536usize;
+
+pub enum FlimgSectionId {
+    header,
+    chunk_checksum_table,
+    import_table,
+    string_pool,
+    term_section,
+    decl_table,
+    export_swiss_table,
+    impl_swiss_table,
+    fn_summary_section,
+    dep_graph_csr,
+    body_index_and_ir,
+    cold_meta,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for FlimgSectionId;
+
+pub enum FlimgErr {
+    InvalidMagic,
+    UnsupportedVersion,
+    AbiHashMismatch,
+    HeaderChecksumMismatch,
+    ChunkChecksumMismatch,
+    SectionOutOfBounds,
+    UnalignedSection,
+    IoFailed,
+}
+
+derive Clone, Copy, Eq, Debug for FlimgErr;
+
+^attrs.packed.byte
+pub struct FlimgSectionDesc {
+    pub offset: u64,
+    pub byte_len: u64,
+    pub entry_count: u64,
+}
+
+derive Clone, Copy, Eq, Debug for FlimgSectionDesc;
+
+^attrs.packed.byte
+pub struct FlimgHeader {
+    pub magic: Array<u8, 4usize>,
+    pub format_version: u32,
+    pub compiler_abi_hash: Digest128,
+    pub package_merkle: Digest256,
+    pub header_checksum: Digest128,
+    pub chunk_table_checksum: Digest128,
+    pub total_bytes: u64,
+}
+
+derive Clone, Copy, Eq, Debug for FlimgHeader;
+
+-- Linear 写入凭证：强制调用方在写入分区后显式 `seal_section` 或 `abort`
+pub struct FlimgSectionWriter {
+    section: FlimgSectionId,
+    start_offset: u64,
+    bytes_written: u64,
+}
+
+impl Linear for FlimgSectionWriter {}
+
+impl FlimgSectionWriter {
+    pub pure fn begin(section: FlimgSectionId, aligned_start: u64) -> Self {
+        Self { section: section, start_offset: aligned_start, bytes_written: 0u64 }
+    }
+
+    pub fn seal_section(self, entry_count: u64) -> FlimgSectionDesc {
+        let FlimgSectionWriter { section: _, start_offset, bytes_written } = self;
+        FlimgSectionDesc { offset: start_offset, byte_len: bytes_written, entry_count: entry_count }
+    }
+
+    pub fn abort(self) {
+        let FlimgSectionWriter { section: _, start_offset: _, bytes_written: _ } = self;
+    }
+}
+
+pub struct MappedFlimg {
+    pub header: FlimgHeader,
+    mapped: bool,
+    mapping: ?Mapping,
+}
+
+impl MappedFlimg {
+    pub fn is_mapped(*self) -> bool = self.mapped.*;
+}

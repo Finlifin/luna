@@ -1,0 +1,219 @@
+{-
+    `luna_base.hash` — 固定种子确定性哈希与内容寻址摘要（128-bit / 256-bit）。
+
+    输入/输出：
+    - `Digest128`（16B）：HeaderAstHash / BodyAstHash / HeaderHirHash / BodyHirHash /
+      `FnVerificationSummary.summary_hash` / `TypeIdWorld` ABI 指纹 / CGU 外部签名哈希。
+    - `Digest256`（32B）：包 Merkle 键、`.flimg` 内容寻址键、`CguCacheKey`、`luna.lock` 校验和。
+    - `StableHash64`：固定种子（`STABLE_HASH_SEED`）的 `hash_kit.XxHash64`，用于持久化
+      SwissTable（`ExportSlot` / `ImplSlot` / `StringPool`）。
+
+    核心不变量：
+    - 严禁使用进程随机种子或哈希指针/内存地址；同输入跨进程、跨线程、跨平台产出比特一致的哈希。
+-}
+use crypto_hash.{Blake3, Sha256, blake3, blake3_str, sha256, sha256_str}
+use hash_kit.{XxHash64, xxh64, xxh64_str}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+use strings.str_as_bytes;
+
+pub const STABLE_HASH_SEED: u64 = 0x4C55_4E41_0000_0001u64; -- "LUNA\0\0\0\x01"
+
+^attrs.packed.byte
+pub struct Digest128 {
+    pub bytes: Array<u8, 16usize>,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for Digest128;
+
+impl Send for Digest128 {}
+
+impl Sync for Digest128 {}
+
+impl Digest128 {
+    pub const ZERO: Self = Self { bytes: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8] }
+
+    pub fn from_blake3_256(full: Array<u8, 32usize>) -> Self {
+        var out = Array<u8, 16usize>.from_repeat(0u8);
+        for i in 0usize..16usize {
+            out[i].* = full[i].*;
+        }
+        Self { bytes: out }
+    }
+
+    pub fn hash_bytes(data: Slice<u8>) -> Self {
+        Self.from_blake3_256(blake3(data))
+    }
+
+    pub fn hash_str(text: str) -> Self {
+        Self.from_blake3_256(blake3_str(text))
+    }
+}
+
+^attrs.packed.byte
+pub struct Digest256 {
+    pub bytes: Array<u8, 32usize>,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for Digest256;
+
+impl Send for Digest256 {}
+
+impl Sync for Digest256 {}
+
+impl Digest256 {
+    pub const ZERO: Self = Self {
+        bytes: [
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+        ],
+    }
+
+    pub fn blake3_bytes(data: Slice<u8>) -> Self {
+        Self { bytes: blake3(data) }
+    }
+
+    pub fn blake3_str(text: str) -> Self {
+        Self { bytes: crypto_hash.blake3_str(text) }
+    }
+
+    pub fn sha256_bytes(data: Slice<u8>) -> Self {
+        Self { bytes: sha256(data) }
+    }
+
+    pub fn sha256_str(text: str) -> Self {
+        Self { bytes: crypto_hash.sha256_str(text) }
+    }
+}
+
+pub fn stable_hash64_bytes(data: Slice<u8>) -> u64 {
+    xxh64(data, .seed = STABLE_HASH_SEED)
+}
+
+pub fn stable_hash64_str(text: str) -> u64 {
+    xxh64_str(text, .seed = STABLE_HASH_SEED)
+}
+
+pub struct StableHasher {
+    inner: XxHash64,
+}
+
+impl StableHasher {
+    pub fn new() -> Self {
+        Self { inner: XxHash64.new(.seed = STABLE_HASH_SEED) }
+    }
+
+    pub fn write_bytes(*self, data: Slice<u8>) {
+        self.inner.update(data);
+    }
+
+    pub fn write_str(*self, text: str) {
+        self.inner.update_str(text);
+    }
+
+    pub fn write_u8(*self, v: u8) {
+        self.inner.update_byte(v);
+    }
+
+    pub fn write_u32(*self, v: u32) {
+        var buf = v.to_le_bytes();
+        self.inner.update(buf.as_slice());
+    }
+
+    pub fn write_u64(*self, v: u64) {
+        var buf = v.to_le_bytes();
+        self.inner.update(buf.as_slice());
+    }
+
+    pub fn finish(*self) -> u64 {
+        self.inner.finalize()
+    }
+}
+
+pub struct Blake3Hasher {
+    inner: Blake3,
+}
+
+impl Blake3Hasher {
+    pub fn new() -> Self {
+        Self { inner: Blake3.new() }
+    }
+
+    pub fn write_bytes(*self, data: Slice<u8>) {
+        self.inner.update(data);
+    }
+
+    pub fn write_str(*self, text: str) {
+        self.inner.update_str(text);
+    }
+
+    pub fn write_u32(*self, v: u32) {
+        var buf = v.to_le_bytes();
+        self.inner.update(buf.as_slice());
+    }
+
+    pub fn write_u64(*self, v: u64) {
+        var buf = v.to_le_bytes();
+        self.inner.update(buf.as_slice());
+    }
+
+    pub fn finish_256(*self) -> Digest256 {
+        Digest256 { bytes: self.inner.finalize() }
+    }
+
+    pub fn finish_128(*self) -> Digest128 {
+        Digest128.from_blake3_256(self.inner.finalize())
+    }
+}
+
+pub struct Sha256Hasher {
+    inner: Sha256,
+}
+
+impl Sha256Hasher {
+    pub fn new() -> Self {
+        Self { inner: Sha256.new() }
+    }
+
+    pub fn write_bytes(*self, data: Slice<u8>) {
+        self.inner.update(data);
+    }
+
+    pub fn write_str(*self, text: str) {
+        self.inner.update(str_as_bytes(text));
+    }
+
+    pub fn finish_256(*self) -> Digest256 {
+        Digest256 { bytes: self.inner.finalize() }
+    }
+}

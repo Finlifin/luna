@@ -1,0 +1,24 @@
+{-
+    `luna_comptime`: ComptimeVm v2 engine with 64-bit ComptimeVal (ArenaHandle / 57-bit Imm /
+    RotatedF64), reclaimable ComptimeArena (zero SemanticPool loop pollution), pointer-free
+    ComptimeSlots value references, 32-bit ComptimeBc register bytecode, and algebraic-effect
+    decoupling (`comptime_host_observe` / `comptime_side_effect`) from `luna_elab`.
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry.compiler",
+    name: "luna_comptime",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    description: "64-bit ComptimeVal, reclaimable ComptimeArena, pointer-free ComptimeSlots, 32-bit ComptimeBc and effect host protocol",
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        luna_base: { path: "../base" },
+        luna_pool: { path: "../pool" },
+        luna_body_ir: { path: "../body_ir" },
+        luna_fcu: { path: "../fcu" },
+        luna_resolution: { path: "../resolution" },
+        num_big: { path: "../../packages/num_big" },
+        apint: { path: "../../packages/apint" },
+        apfloat: { path: "../../packages/apfloat" },
+    },
+}

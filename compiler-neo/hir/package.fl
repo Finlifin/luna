@@ -1,0 +1,20 @@
+{-
+    `luna_hir`: Per-file flat SoA HIR with 13 dedicated Take View nodes, unified owner records
+    (eliminating Stage-0's 27 ad-hoc side maps), Stage-5 dual HIR hashes and StableVariantPatternView.
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry.compiler",
+    name: "luna_hir",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    description: "Per-file flat SoA HIR with 13 dedicated take views, Stage-5 dual hashes and pattern views",
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        luna_base: { path: "../base" },
+        luna_lex: { path: "../lex" },
+        luna_syntax: { path: "../syntax" },
+        luna_resolve: { path: "../resolve" },
+        source_map: { path: "../../packages/source_map" },
+        pretty_print: { path: "../../packages/pretty_print" },
+    },
+}

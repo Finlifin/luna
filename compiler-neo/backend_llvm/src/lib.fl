@@ -1,0 +1,6 @@
+{-
+    `luna_backend_llvm` — LLVM-C 薄后端适配层显式导出入口。
+-}
+pub use backend.{AbiClass, CAbiParamPlan, LLVM_BACKEND_ABI_VERSION, LlvmBackend, LlvmBackendErr}
+
+use tests;

@@ -1,0 +1,122 @@
+{-
+    `luna_base.diag` — 编译器结构化诊断模型与多格式渲染入口。
+
+    输入/输出：
+    - `Severity`、`DiagCode`（E1000..E9999）、`DiagLabel`、`CompilerDiag`。
+    - 数据结构完全独立于终端渲染，可确定性排序后同时服务终端 Ariadne 渲染（`diagnostic`）、
+      JSON/JSONL 输出与 LSP `publishDiagnostics`。
+
+    核心不变量：
+    - 渲染至 `packages/diagnostic` 时必须显式配置 `IndexType.byte`（`diagnostic.Config` 默认
+      为 `.scalar`，与 `source_map` 字节偏移不一致）。
+    - 诊断排序键为 `(primary.file, primary.start, primary.len, code.number)`，确保多线程与单线程
+      输出 100% 比特一致。
+-}
+use builtin.fmt.ByteWriter;
+use diagnostic.{ColorMode, Config, IndexType, Kind, Label, Report}
+use source_map.SourceMap;
+use span.DiagSpan;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+
+pub enum Severity {
+    error_sev,
+    warning,
+    note,
+    help,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for Severity;
+
+pub struct DiagCode {
+    pub number: u16,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for DiagCode;
+
+impl DiagCode {
+    pub pure fn new(number: u16) -> Self = Self { number: number }
+}
+
+pub struct DiagLabel
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub span: DiagSpan,
+    pub message: String<.A = A, .allocator = allocator>,
+    pub is_primary: bool,
+}
+
+pub struct CompilerDiag
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub code: DiagCode,
+    pub severity: Severity,
+    pub primary: DiagSpan,
+    pub message: String<.A = A, .allocator = allocator>,
+    pub labels: Vec<DiagLabel<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    pub notes: Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+}
+
+impl CompilerDiag<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn try_new(code: DiagCode, severity: Severity, primary: DiagSpan, message: str) -> !AllocErr Self {
+        let msg = String<.A = A, .allocator = alloc>.try_from_str(message)!;
+        Self {
+            code: code,
+            severity: severity,
+            primary: primary,
+            message: msg,
+            labels: Vec<DiagLabel<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
+            notes: Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn new(code: DiagCode, severity: Severity, primary: DiagSpan, message: str) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_new(code, severity, primary, message))
+    }
+
+    pub fn try_add_label(*self, span: DiagSpan, message: str, .is_primary: bool = false) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.labels.buffer(), .heap) and system(),
+    {
+        let msg = String<.A = A, .allocator = alloc>.try_from_str(message)!;
+        self.labels.try_push(DiagLabel<.A = A, .allocator = alloc> { span: span, message: msg, is_primary: is_primary })
+    }
+
+    pub fn try_add_note(*self, note: str) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.notes.buffer(), .heap) and system(),
+    {
+        let text = String<.A = A, .allocator = alloc>.try_from_str(note)!;
+        self.notes.try_push(text)
+    }
+}
+
+pub pure fn default_byte_diagnostic_config(.color: ColorMode = .auto) -> Config {
+    Config.new(.color = color, .index_type = IndexType.byte)
+}
+
+-- TODO(luna-impl): 补齐将 CompilerDiag 转换为 diagnostic.Report 并流式写入 ByteWriter 的渲染逻辑
+pub fn render_diag_to_writer(diag: *CompilerDiag<>, sources: *SourceMap<>, out: *W, .color: ColorMode = .auto) -> !W.as(ByteWriter).Err void
+where
+    W: Type,
+    requires W :- ByteWriter,
+{
+    let _ = diag;
+    let _ = sources;
+    let _ = out;
+    let _ = color;
+    builtin.control.runtime_abort()
+}

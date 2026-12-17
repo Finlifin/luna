@@ -1,0 +1,55 @@
+{-
+    `luna_resolve.macros` — 模板宏（`define`）、内置文件包含宏与构造宏展开边界协议。
+
+    核心不变量（对齐 `docs/compilation/incremental-architecture.md` §3.5）：
+    - 顶层宏仅能展开为 0 个或多个完整顶层项，函数体内宏必须括号平衡且严格封闭于函数体内部，
+      绝不逃逸影响顶层签名头部（守住 Stage-3 懒跳体与局部重 parse）。
+    - 宏展开结果无任何孤儿规则、`open fn` 或 `pub use .*` 豁免。
+    - 每次展开产出唯一 `ExpansionId` 溯源，并显式记录受管外部输入（如 `@builtin.include_str` 文件路径）
+      供 `luna.lock` 与增量缓存追踪。
+-}
+use luna_base.{DiagSpan, ExpansionId, SymId}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.prelude.*;
+
+pub enum MacroErr {
+    UnknownMacro,
+    UnbalancedDelimiters,
+    ExpansionDepthExceeded,
+    IncludePathEscape,
+    IncludeFileMissing,
+    InvalidMacroArgument,
+}
+
+derive Clone, Copy, Eq, Debug for MacroErr;
+
+pub enum MacroCallKind {
+    template_define,
+    builtin_include_str,
+    builtin_include_bytes,
+    construct_macro,
+}
+
+derive Clone, Copy, Eq, Debug for MacroCallKind;
+
+pub struct MacroCallSite {
+    pub kind: MacroCallKind,
+    pub name: SymId,
+    pub span: DiagSpan,
+    pub in_item_position: bool,
+}
+
+derive Clone, Copy, Eq, Debug for MacroCallSite;
+
+pub struct MacroExpansion
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub expansion_id: ExpansionId,
+    pub expanded_source: String<.A = A, .allocator = allocator>,
+    pub tracked_files: Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+}
+
+pub effect expand_macro(call: MacroCallSite) -> !MacroErr MacroExpansion<>;

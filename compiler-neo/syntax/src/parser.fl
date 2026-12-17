@@ -1,0 +1,146 @@
+{-
+    `luna_syntax.parser` — 错误恢复语法解析器、外层块边界契约、Stage-3 局部重 parse、
+    Stage-4 双 AST Hash 与 S-expression 导出入口。
+
+    核心契约（见 `docs/compilation/syntax-and-hir.md` 与 `incremental-architecture.md`）：
+    - `ParseBoundary.stop_before_outer_block` 防止 `if`/`while`/`when` 条件中的后缀扩展应用
+      `expr { ... }` 或 `matches` 内嵌模式抢走外层主体花括号；进入 `()`/`[]` 后自动重置为 `unrestricted`。
+    - 属性前缀链 `^expr multi_element` 迭代收集，受 `max_attr_chain` 预算限制，不耗宿主调用栈。
+    - 每个节点在首个 token（含 `pub`/`private`/`^attr`）捕获 `ParseCheckpoint`，彻底修复 Stage-0 span 偏差。
+    - 所有解析错误通过 `#emit_diag` 发射并在同步点恢复，确保返回可供 `fmt`/`lsp` 使用的 `AstTree`。
+-}
+use ast.{AstTree, TopLevelEntry}
+use builtin.fmt.ByteWriter;
+use luna_base.{StringPool, emit_diag}
+use luna_lex.{TokenId, TokenStream}
+use source_map.{FileId, SourceMap}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.prelude.*;
+
+pub enum ParseBoundary {
+    unrestricted,
+    stop_before_outer_block,
+}
+
+derive Clone, Copy, Eq, Debug for ParseBoundary;
+
+pub struct ParseConfig {
+    pub max_depth: usize,
+    pub max_attr_chain: usize,
+}
+
+derive Clone, Copy, Eq, Debug for ParseConfig;
+
+impl ParseConfig {
+    pub pure fn default_config() -> Self {
+        Self { max_depth: 256usize, max_attr_chain: 64usize }
+    }
+}
+
+pub struct ParseCheckpoint {
+    pub first_token: TokenId,
+    pub node_count: usize,
+    pub extra_len: usize,
+}
+
+derive Clone, Copy, Eq, Debug for ParseCheckpoint;
+
+-- TODO(luna-impl): 实现完整递归下降 + Pratt 运算符优先级解析器（含完整宏语法、predicate、outcomes、<:`、==>`）
+pub fn parse_file(
+    tokens: *TokenStream<map, file, .A = TA, .allocator = talloc>,
+    strings: *StringPool<.A = SA, .allocator = salloc>,
+    .config: ParseConfig = ParseConfig.default_config(),
+) -> #emit_diag !DecideAllocErr(allocator) AstTree<map, file, .A = A, .allocator = allocator>
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+    TA: Type,
+    requires TA :- Allocator,
+    quote talloc: lift *TA,
+    SA: Type,
+    requires SA :- Allocator,
+    quote salloc: lift *SA,
+{
+    let _ = tokens;
+    let _ = strings;
+    let _ = config;
+    builtin.control.runtime_abort()
+}
+
+-- TODO(luna-impl): 实现 Stage-3 局部重 parse（改动落在括号平衡的单顶层项内时复用其余顶层项）
+pub fn reparse_top_level_range(
+    prev: *AstTree<map, file, .A = A, .allocator = alloc>,
+    new_tokens: *TokenStream<map, file, .A = TA, .allocator = talloc>,
+    strings: *StringPool<.A = SA, .allocator = salloc>,
+    dirty_start: u32,
+    dirty_end: u32,
+) -> #emit_diag !DecideAllocErr(alloc) AstTree<map, file, .A = A, .allocator = alloc>
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    TA: Type,
+    requires TA :- Allocator,
+    quote talloc: lift *TA,
+    SA: Type,
+    requires SA :- Allocator,
+    quote salloc: lift *SA,
+{
+    let _ = prev;
+    let _ = new_tokens;
+    let _ = strings;
+    let _ = dirty_start;
+    let _ = dirty_end;
+    builtin.control.runtime_abort()
+}
+
+-- TODO(luna-impl): 计算 Stage-4 HeaderAstHash 与 BodyAstHash（严格剥离空白、注释与绝对字节偏移）
+pub fn compute_top_level_hashes(tree: *AstTree<map, file, .A = A, .allocator = alloc>, strings: *StringPool<.A = SA, .allocator = salloc>)
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    SA: Type,
+    requires SA :- Allocator,
+    quote salloc: lift *SA,
+{
+    let _ = tree;
+    let _ = strings;
+    builtin.control.runtime_abort()
+}
+
+-- TODO(luna-impl): 输出确定性、括号平衡、已转义的 AST S-expression（对拍 `luna dump --emit ast`）
+pub fn dump_ast_sexpr(
+    tree: *AstTree<map, file, .A = A, .allocator = alloc>,
+    tokens: *TokenStream<map, file, .A = TA, .allocator = talloc>,
+    strings: *StringPool<.A = SA, .allocator = salloc>,
+    out: *W,
+) -> !W.as(ByteWriter).Err void
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    TA: Type,
+    requires TA :- Allocator,
+    quote talloc: lift *TA,
+    SA: Type,
+    requires SA :- Allocator,
+    quote salloc: lift *SA,
+    W: Type,
+    requires W :- ByteWriter,
+{
+    let _ = tree;
+    let _ = tokens;
+    let _ = strings;
+    let _ = out;
+    builtin.control.runtime_abort()
+}

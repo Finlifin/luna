@@ -1,0 +1,206 @@
+{-
+    `luna_body_ir.body_ids` — 单函数体局部密集索引、`RawOp`/`RawPatOp` 与 1B `BodyFlags`。
+
+    核心不变量（对齐 `03-body-ir-and-comptime.md`）：
+    - 所有局部索引（`ExprId`/`PatId`/`LocalIdx`/`MatchPlanIdx`/`WitnessIdx`）均严格限定于单个 `BodyIr`
+      内部，彻底解除跨函数全局递增计数器耦合，保证多线程与增量编译确定性。
+    - `RawOp(u8)` / `RawPatOp(u8)` 全 256 位模式合法，支持零拷贝 `.flimg` 映射。
+-}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub struct ExprId {
+    raw: u32,
+}
+
+pub struct PatId {
+    raw: u32,
+}
+
+pub struct LocalIdx {
+    raw: u32,
+}
+
+pub struct MatchPlanIdx {
+    raw: u32,
+}
+
+pub struct WitnessIdx {
+    raw: u32,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for ExprId;
+derive Clone, Copy, Eq, Ord, Hash, Debug for PatId;
+derive Clone, Copy, Eq, Ord, Hash, Debug for LocalIdx;
+derive Clone, Copy, Eq, Ord, Hash, Debug for MatchPlanIdx;
+derive Clone, Copy, Eq, Ord, Hash, Debug for WitnessIdx;
+
+impl Send for ExprId {}
+
+impl Sync for ExprId {}
+
+impl Send for PatId {}
+
+impl Sync for PatId {}
+
+impl Send for LocalIdx {}
+
+impl Sync for LocalIdx {}
+
+impl Send for MatchPlanIdx {}
+
+impl Sync for MatchPlanIdx {}
+
+impl Send for WitnessIdx {}
+
+impl Sync for WitnessIdx {}
+
+unsafe impl OptionCase for ExprId {
+    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+    unsafe fn option_case_null() -> Self = ExprId { raw: u32.MAX }
+}
+
+unsafe impl OptionCase for PatId {
+    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+    unsafe fn option_case_null() -> Self = PatId { raw: u32.MAX }
+}
+
+unsafe impl OptionCase for LocalIdx {
+    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+    unsafe fn option_case_null() -> Self = LocalIdx { raw: u32.MAX }
+}
+
+unsafe impl OptionCase for MatchPlanIdx {
+    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+    unsafe fn option_case_null() -> Self = MatchPlanIdx { raw: u32.MAX }
+}
+
+unsafe impl OptionCase for WitnessIdx {
+    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+    unsafe fn option_case_null() -> Self = WitnessIdx { raw: u32.MAX }
+}
+
+impl ExprId {
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == u32.MAX;
+        Self { raw: raw }
+    }
+
+    pub pure fn raw_u32(self) -> u32 = self.raw;
+    pub pure fn index(self) -> usize = self.raw.as(usize);
+}
+
+impl PatId {
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == u32.MAX;
+        Self { raw: raw }
+    }
+
+    pub pure fn raw_u32(self) -> u32 = self.raw;
+    pub pure fn index(self) -> usize = self.raw.as(usize);
+}
+
+impl LocalIdx {
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == u32.MAX;
+        Self { raw: raw }
+    }
+
+    pub pure fn raw_u32(self) -> u32 = self.raw;
+    pub pure fn index(self) -> usize = self.raw.as(usize);
+}
+
+impl MatchPlanIdx {
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == u32.MAX;
+        Self { raw: raw }
+    }
+
+    pub pure fn raw_u32(self) -> u32 = self.raw;
+    pub pure fn index(self) -> usize = self.raw.as(usize);
+}
+
+impl WitnessIdx {
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == u32.MAX;
+        Self { raw: raw }
+    }
+
+    pub pure fn raw_u32(self) -> u32 = self.raw;
+    pub pure fn index(self) -> usize = self.raw.as(usize);
+}
+
+pub struct RawOp {
+    pub raw: u8,
+}
+
+pub struct RawPatOp {
+    pub raw: u8,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for RawOp;
+derive Clone, Copy, Eq, Ord, Hash, Debug for RawPatOp;
+
+impl RawOp {
+    pub const UNIT: Self = Self { raw: 0x00u8 }
+    pub const LIT_BOOL: Self = Self { raw: 0x01u8 }
+    pub const LIT_INT: Self = Self { raw: 0x02u8 }
+    pub const LIT_FLOAT: Self = Self { raw: 0x03u8 }
+    pub const LIT_STR: Self = Self { raw: 0x04u8 }
+    pub const LIT_CONST_TERM: Self = Self { raw: 0x05u8 }
+    pub const LOCAL_READ: Self = Self { raw: 0x10u8 }
+    pub const ASSIGN_LOCAL: Self = Self { raw: 0x11u8 }
+    pub const BLOCK: Self = Self { raw: 0x20u8 }
+    pub const IF_EXPR: Self = Self { raw: 0x21u8 }
+    pub const MATCH_EXPR: Self = Self { raw: 0x22u8 }
+    pub const LOOP_EXPR: Self = Self { raw: 0x23u8 }
+    pub const BREAK_EXPR: Self = Self { raw: 0x24u8 }
+    pub const CONTINUE_EXPR: Self = Self { raw: 0x25u8 }
+    pub const RETURN_EXPR: Self = Self { raw: 0x26u8 }
+    pub const CALL_SIMPLE: Self = Self { raw: 0x30u8 }
+    pub const CALL_GENERAL: Self = Self { raw: 0x31u8 }
+    pub const CALL_TRAIT_WITNESS: Self = Self { raw: 0x32u8 }
+    pub const EFFECT_REQUEST: Self = Self { raw: 0x40u8 }
+    pub const EFFECT_HANDLE: Self = Self { raw: 0x41u8 }
+    pub const ERROR_WRAP: Self = Self { raw: 0x48u8 }
+    pub const ERROR_ELIM: Self = Self { raw: 0x49u8 }
+    pub const CLOSURE: Self = Self { raw: 0x50u8 }
+    pub const QUOTE_FRAGMENT: Self = Self { raw: 0x60u8 }
+    pub const SPLICE_FRAGMENT: Self = Self { raw: 0x61u8 }
+    pub const RESIDUAL_COMPTIME: Self = Self { raw: 0x70u8 }
+}
+
+^attrs.packed.bit
+pub struct BodyFlags {
+    pub has_runtime_envs: bool,
+    pub has_loops: bool,
+    pub mentions_str: bool,
+    pub has_capturing_effect: bool,
+    pub has_async_effect: bool,
+    pub has_unsafe: bool,
+    pub has_inline_control: bool,
+    pub has_residual_comptime: bool,
+}
+
+impl Clone for BodyFlags {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for BodyFlags {}
+
+impl Eq for BodyFlags {
+    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u8) == other.*'bitvec.as(u8);
+}
+
+impl BodyFlags {
+    pub const EMPTY: Self = Self {
+        has_runtime_envs: false,
+        has_loops: false,
+        mentions_str: false,
+        has_capturing_effect: false,
+        has_async_effect: false,
+        has_unsafe: false,
+        has_inline_control: false,
+        has_residual_comptime: false,
+    }
+}

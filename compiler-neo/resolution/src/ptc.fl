@@ -1,0 +1,93 @@
+{-
+    `luna_resolution.ptc` — 命题类型检查求解器（PTC）。
+
+    核心不变量（严格遵守 `AGENTS.md` §5 与 `docs/compilation/candidate-solving.md`）：
+    - PTC **只处理类型命题**；内存视图、可达性 `&r T` 与程序状态规格归 `luna_verify`，
+      即使伴随类型/接口交付也不得进入 PTC。
+    - `PtcOutcome.unknown(reason)` 保留精确原因（预算耗尽 / 不支持片段 / 不可证），
+      绝不伪装为 `refuted`（负命题）或 `blocked`（待输入）。
+    - 学习结论带 scoped activation guard，候选回滚后绝不泄露到外围上下文。
+-}
+use luna_base.{DeclId, ExtraSlice, StagePhase}
+use luna_pool.{TermId, TypeRef}
+use overlay.WaitKey;
+use std.mem.{Allocator, DefaultAllocator}
+use std.prelude.*;
+use union_find.RollbackUnionFind;
+
+pub enum PtcUnknownReason {
+    budget_exhausted,
+    unsupported_fragment,
+    unprovable,
+}
+
+derive Clone, Copy, Eq, Debug for PtcUnknownReason;
+
+pub enum PtcProp {
+    ty_eq(TermId, TermId),
+    ty_neq(TermId, TermId),
+    val_eq(TermId, TermId),
+    trait_sat { subject: TypeRef, trait_decl: DeclId, args: ExtraSlice, phase: StagePhase },
+    predicate_app(DeclId, ExtraSlice),
+}
+
+derive Clone, Copy, Eq, Debug for PtcProp;
+
+pub enum PtcOutcome {
+    proved(u32),
+    refuted(u32),
+    blocked { wait_key: WaitKey, observed_gen: u64 },
+    unknown(PtcUnknownReason),
+}
+
+derive Clone, Copy, Eq, Debug for PtcOutcome;
+
+pub struct PtcMark {
+    pub scope_depth: u32,
+    pub prop_len: usize,
+}
+
+derive Clone, Copy, Eq, Debug for PtcMark;
+
+pub struct PtcSolver
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    scope_depth: u32,
+    assumptions: Vec<PtcProp, .A = A, .allocator = allocator>,
+}
+
+impl PtcSolver<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new() -> Self {
+        Self { scope_depth: 0u32, assumptions: Vec<PtcProp, .A = A, .allocator = alloc>.new() }
+    }
+
+    pub fn checkpoint(*self) -> PtcMark {
+        PtcMark { scope_depth: self.scope_depth.*, prop_len: self.assumptions.len() }
+    }
+
+    pub spec fn state_view(*self) -> MemoryView {
+        self.assumptions.buffer()
+    }
+
+    pub fn rollback(*self, mark: PtcMark)
+    where
+        outcomes modify(self) and kill(self.state_view()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    {
+        self.scope_depth.* = mark.scope_depth;
+        self.assumptions.truncate(mark.prop_len);
+    }
+
+    -- TODO(luna-impl): 基于 TermId E-graph + RollbackUnionFind + activation guard 实现类型命题求解
+    pub fn prove(*self, prop: PtcProp) -> PtcOutcome {
+        let _ = prop;
+        builtin.control.runtime_abort()
+    }
+}

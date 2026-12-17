@@ -1,0 +1,95 @@
+{-
+    `luna_syntax.views` — 基于 `StableVariantPatternView` 的零拷贝 DOD AST 模式解构视图。
+
+    设计说明：
+    - 底层 `AstTree` 坚持扁平 SoA 数组以保缓存局部性；上层 pass（`fmt` / `resolve` / `hir`）
+      持有 4 字节 `AstNodeView<tree>`（带 `quote tree` 归属），直接以代数数据类型风格写：
+      ```flurry
+      node match {
+          .ident(sym) => ...,
+          .paren_expr(inner) => ...,
+          .binary { lhs, rhs } => ...,
+          .other(tag) => ...,
+      }
+      ```
+    - 由 `StableVariantPatternView` 授权编译器合成单次 tag 观察的 jump-table 决策 DAG 与穷尽性证明。
+-}
+use ast.{AstId, AstTag, AstTree}
+use luna_base.SymId;
+use source_map.{FileId, SourceMap}
+use std.prelude.*;
+
+pub enum AstViewTag {
+    invalid,
+    ident,
+    paren_expr,
+    binary,
+    other,
+}
+
+derive Clone, Copy, Eq, Debug for AstViewTag;
+
+pub struct AstBinaryView {
+    pub lhs: AstId,
+    pub rhs: AstId,
+}
+
+derive Clone, Copy, Eq, Debug for AstBinaryView;
+
+pub pure comptime fn AstViewPayload(tag: Symbol) -> Type {
+    tag match {
+        .invalid => void,
+        .ident => SymId,
+        .paren_expr => AstId,
+        .binary => AstBinaryView,
+        .other => AstTag,
+        _ => NoReturn,
+    }
+}
+
+pub struct AstNodeView where quote map: *SourceMap, quote file: FileId, quote tree: *AstTree<map, file> {
+    pub id: AstId,
+}
+
+impl Clone for AstNodeView<map, file, tree> where quote map: *SourceMap, quote file: FileId, quote tree: *AstTree<map, file> {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for AstNodeView<map, file, tree> where quote map: *SourceMap, quote file: FileId, quote tree: *AstTree<map, file> {}
+
+impl VariantPatternView for AstNodeView<map, file, tree> where quote map: *SourceMap, quote file: FileId, quote tree: *AstTree<map, file> {
+    assoc Tag: Type = AstViewTag;
+    assoc View: pure comptime fn(Symbol) -> Type = AstViewPayload;
+
+    fn variant_pattern_view_tag(*self) -> AstViewTag {
+        let raw? = tree.tag(self.id.*) else { return .invalid; }
+        raw match {
+            .invalid => .invalid,
+            .expr_ident => .ident,
+            .expr_paren => .paren_expr,
+            .expr_binary => .binary,
+            _ => .other,
+        }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        let bits = tree.raw_data(self.id.*).unwrap_or(0u64);
+        inline when {
+            tag == .invalid => (),
+            tag == .ident => SymId.new(bits'bitvec[0..32].as(u32)).unwrap_or(SymId.EMPTY),
+            tag == .paren_expr => AstId.new(bits'bitvec[0..32].as(u32)).unwrap_or(self.id.*),
+            tag
+                == .binary =>
+                do {
+                    let l = AstId.new(bits'bitvec[0..32].as(u32)).unwrap_or(self.id.*);
+                    let r = AstId.new(bits'bitvec[32..64].as(u32)).unwrap_or(self.id.*);
+                    AstBinaryView { lhs: l, rhs: r }
+                },
+            tag == .other => tree.tag(self.id.*).unwrap_or(AstTag.invalid),
+            else => builtin.control.runtime_abort(),
+        }
+    }
+}
+
+unsafe impl StableVariantPatternView
+    for AstNodeView<map, file, tree> where quote map: *SourceMap, quote file: FileId, quote tree: *AstTree<map, file> {}

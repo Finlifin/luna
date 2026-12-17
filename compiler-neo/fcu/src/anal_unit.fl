@@ -1,0 +1,79 @@
+{-
+    `luna_fcu.anal_unit` — 全量 24 种单飞 `AnalUnit`（8B）与 18 种 `DepGraph` `DependeeKind`。
+
+    严格对齐 `docs/compilation/fcu-architecture/02-fcu-and-concurrency.md`。
+-}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub enum AnalUnitKind {
+    package_attrs,
+    module_exports,
+    decl_sig,
+    nominal_header,
+    nominal_layout,
+    alias_def,
+    trait_header,
+    trait_assoc,
+    impl_header,
+    impl_bucket,
+    const_val,
+    static_decl,
+    fn_default,
+    type_default,
+    field_default,
+    open_def,
+    code_generator,
+    pattern_generator,
+    data_consumer,
+    comptime_block,
+    fn_body,
+    open_instance,
+    fn_verify,
+    codegen_unit,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for AnalUnitKind;
+
+^attrs.packed.byte
+pub struct AnalUnit {
+    pub kind: u16,
+    pub sub: u16,
+    pub id: u32,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for AnalUnit;
+
+impl Send for AnalUnit {}
+
+impl Sync for AnalUnit {}
+
+impl AnalUnit {
+    pub pure fn new(kind: u16, id: u32, .sub: u16 = 0u16) -> Self {
+        Self { kind: kind, sub: sub, id: id }
+    }
+}
+
+pub enum DependeeKind {
+    src_header_hash,
+    src_body_hash,
+    decl_sig,
+    nominal_header,
+    nominal_layout,
+    const_val,
+    static_decl,
+    alias_def,
+    trait_header,
+    trait_assoc,
+    impl_set,
+    blanket_impl_set,
+    inherent_set,
+    fn_summary,
+    module_export,
+    module_exported_traits,
+    build_config_key,
+    open_candidates,
+    macro_closure,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for DependeeKind;

@@ -1,0 +1,82 @@
+{-
+    `luna_backend_llvm.backend` — 严格隔离的最薄 LLVM-C 后端实现（`impl CodegenBackend for LlvmBackend`）。
+
+    架构红线（对齐 `AGENTS.compiler-builder.md` §1）：
+    - 本包是 `compiler-neo/` 中**唯一**依赖 `packages/llvm_kit` 的包；所有 LLVM Context / Module /
+      Builder / TargetMachine 句柄在 `compile_cgu` 内创建并由 RAII `Drop` 释放，绝不泄漏到上游。
+    - 统一维护唯一一套 `LlvmTypeKind` 与 `CAbiParamPlan`（SysV AMD64 / AAPCS64 / Win64 / Generic32），
+      根除 Stage-0 三套重复 LLVM 类型描述符的债务。
+    - 绝不在本包内绕过 `llvm_kit` 私写裸 `dlopen` FFI；Phase 4 按清单在 `packages/llvm_kit`
+      增量补齐约 120 个缺失 LLVM-C 符号（浮点、>64 位整数、packed struct、div/rem/位运算/移位、
+      switch、GEP2、原子、SIMD、intrinsic、inline asm、属性、PassBuilder、Bitcode、多架构 Target、DIBuilder）。
+-}
+use llvm_kit.LlvmErr;
+use luna_base.Digest128;
+use luna_iir.{CguUnit, CodegenBackend, CodegenConfig}
+use luna_pool.SemanticPool;
+use std.prelude.*;
+
+pub const LLVM_BACKEND_ABI_VERSION: u32 = 20u32;
+
+pub enum LlvmBackendErr {
+    LlvmInitFailed(LlvmErr),
+    VerificationFailed,
+    UnsupportedTarget,
+    UnsupportedIirOp,
+    EmitFailed,
+}
+
+derive Clone, Copy, Eq, Debug for LlvmBackendErr;
+
+pub enum AbiClass {
+    ignore_zst,
+    direct_reg,
+    indirect_byval,
+    indirect_sret,
+}
+
+derive Clone, Copy, Eq, Debug for AbiClass;
+
+pub struct CAbiParamPlan {
+    pub class: AbiClass,
+    pub byte_size: u64,
+    pub align: u32,
+}
+
+derive Clone, Copy, Eq, Debug for CAbiParamPlan;
+
+pub struct LlvmBackend {
+    pub llvm_major_version: u32,
+}
+
+derive Clone, Copy, Eq, Debug for LlvmBackend;
+
+impl LlvmBackend {
+    pub pure fn new(.llvm_major_version: u32 = 19u32) -> Self {
+        Self { llvm_major_version: llvm_major_version }
+    }
+}
+
+impl CodegenBackend for LlvmBackend {
+    assoc Err: Type = LlvmBackendErr;
+
+    fn backend_abi_id(*self) -> Digest128 {
+        Digest128.hash_str("luna-backend-llvm-v20")
+    }
+
+    -- TODO(luna-impl): 基于 packages/llvm_kit（按需补齐 120 个 LLVM-C 符号）实现 IirUnit -> LLVM-C 降码与 PassBuilder 优化
+    fn compile_cgu(*self, cgu: *CguUnit<>, pool: *SemanticPool<>, cfg: *CodegenConfig) -> !LlvmBackendErr Vec<u8> {
+        let _ = self;
+        let _ = cgu;
+        let _ = pool;
+        let _ = cfg;
+        builtin.control.runtime_abort()
+    }
+
+    -- TODO(luna-impl): 生成池化栈 continuation 运行时 CGU（flurry_cont_rt：极简 PIC 汇编 trampoline + Flurry 运行时）
+    fn compile_cont_runtime(*self, cfg: *CodegenConfig) -> !LlvmBackendErr Vec<u8> {
+        let _ = self;
+        let _ = cfg;
+        builtin.control.runtime_abort()
+    }
+}

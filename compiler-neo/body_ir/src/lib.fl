@@ -1,0 +1,23 @@
+{-
+    `luna_body_ir` — 扁平 SoA BodyIr 显式导出入口。
+-}
+pub use body.{
+    BodyContracts,
+    BodyExprView,
+    BodyExprViewPayload,
+    BodyExprViewTag,
+    BodyIr,
+    BodyIrBudget,
+    BodyMark,
+    BodyWitnessRecord,
+    CompactMatchPlan,
+    LocalMeta,
+    PatternStore,
+    RuntimeDelivery,
+    RuntimeEnvParam,
+    TypeRefColumn,
+    WitnessKind,
+}
+pub use body_ids.{BodyFlags, ExprId, LocalIdx, MatchPlanIdx, PatId, RawOp, RawPatOp, WitnessIdx}
+
+use tests;

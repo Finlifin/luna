@@ -1,0 +1,198 @@
+{-
+    `luna_resolution.solver` — 全编译器唯一权威 Trait Resolution、结构精度特化、
+    两相协议选择、关联类型归一与资源分类入口。
+
+    核心不变量（对齐 `docs/compilation/candidate-solving.md` 与 `AGENTS.md` §5）：
+    - 统一结构精度（Precision 0 blanket + Precision 1+ 具体特化）：当更高精度候选仍 `Pending`
+      时绝不提前提交宽泛实现（如 `Sample<?M>` 不得在 `Sample<i32>` 未排除前提交 `Sample<T>`）。
+    - 两相协议（单 trait `^attrs.comptime_phase` 与双轨 `pure comptime trait`）共享同一
+      coherence 与精度世界：最精确实现缺相直接返回 `SelectOutcome.missing_phase`，绝不静默回退粗精度。
+    - `classify_resource_traits` 为全编译器唯一 `Copy`/`Clone`/`Linear`/`Once`/`Drop` 分类器，
+      供 `elab`、`comptime`、`verify`、`iir` 共用，彻底根除 `fcu_verify` 双份分类器。
+-}
+use luna_base.{DeclId, ExtraSlice, StagePhase}
+use luna_body_ir.{BodyWitnessRecord, WitnessKind}
+use luna_fcu.{Fcu, PerThread}
+use luna_pool.{InferenceArena, TermId, TypeRef}
+use overlay.{ImplOverlay, WaitKey}
+use ptc.PtcSolver;
+use std.mem.Allocator;
+use std.prelude.*;
+
+pub enum PatternProtoKind {
+    list_view,
+    list_view_endless,
+    range_view,
+    concat_view,
+    map_view,
+    struct_view,
+    variant_view,
+}
+
+derive Clone, Copy, Eq, Debug for PatternProtoKind;
+
+pub enum CapabilityKind {
+    handle_error,
+    handle_effect,
+    handle_capturing_effect,
+    await_cap,
+    async_runtime,
+    implicit_passing,
+    variadic_collector,
+    literal_into,
+}
+
+derive Clone, Copy, Eq, Debug for CapabilityKind;
+
+^attrs.packed.bit
+pub struct ResourceTraits {
+    pub is_copy: bool,
+    pub is_clone: bool,
+    pub is_linear: bool,
+    pub is_once: bool,
+    pub needs_drop: bool,
+    pub has_custom_drop: bool,
+    pub is_send: bool,
+    pub is_sync: bool,
+}
+
+impl Clone for ResourceTraits {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for ResourceTraits {}
+
+impl Eq for ResourceTraits {
+    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u8) == other.*'bitvec.as(u8);
+}
+
+pub enum SelectOutcome {
+    selected(BodyWitnessRecord),
+    blocked { wait_key: WaitKey, observed_gen: u64, higher_precision_pending: bool },
+    ambiguous { candidate_count: u16 },
+    missing_phase { impl_decl: DeclId, expected: StagePhase },
+    no_matching_impl,
+    budget_exceeded,
+}
+
+derive Clone, Copy, Eq, Debug for SelectOutcome;
+
+pub enum AssocOutcome {
+    normalized(TypeRef),
+    rigid_projection(TypeRef),
+    blocked { wait_key: WaitKey, observed_gen: u64 },
+    not_found,
+}
+
+derive Clone, Copy, Eq, Debug for AssocOutcome;
+
+pub struct PatternViewWitness {
+    pub witness: BodyWitnessRecord,
+    pub is_stable: bool,
+}
+
+derive Clone, Copy, Eq, Debug for PatternViewWitness;
+
+-- TODO(luna-impl): 统一实现结构精度检索、候选试探、requires 放电、两相匹配与 witness 构造
+pub fn select_trait_impl(
+    pt: *PerThread<fcu>,
+    subject: TypeRef,
+    trait_decl: DeclId,
+    trait_args: Slice<TypeRef>,
+    phase: StagePhase,
+    overlay: *ImplOverlay<.A = OA, .allocator = oalloc>,
+    inf: *InferenceArena<.A = IA, .allocator = ialloc>,
+    ptc: *PtcSolver<.A = PA, .allocator = palloc>,
+) -> SelectOutcome
+where
+    quote fcu: *Fcu,
+    OA: Type,
+    requires OA :- Allocator,
+    quote oalloc: lift *OA,
+    IA: Type,
+    requires IA :- Allocator,
+    quote ialloc: lift *IA,
+    PA: Type,
+    requires PA :- Allocator,
+    quote palloc: lift *PA,
+{
+    let _ = pt;
+    let _ = subject;
+    let _ = trait_decl;
+    let _ = trait_args;
+    let _ = phase;
+    let _ = overlay;
+    let _ = inf;
+    let _ = ptc;
+    builtin.control.runtime_abort()
+}
+
+-- TODO(luna-impl): 关联类型归一（统一复用 select_trait_impl，绝不绕过 ImplOverlay）
+pub fn normalize_assoc_type(
+    pt: *PerThread<fcu>,
+    subject: TypeRef,
+    trait_decl: DeclId,
+    assoc_idx: u16,
+    phase: StagePhase,
+    overlay: *ImplOverlay<.A = OA, .allocator = oalloc>,
+    inf: *InferenceArena<.A = IA, .allocator = ialloc>,
+    ptc: *PtcSolver<.A = PA, .allocator = palloc>,
+) -> AssocOutcome
+where
+    quote fcu: *Fcu,
+    OA: Type,
+    requires OA :- Allocator,
+    quote oalloc: lift *OA,
+    IA: Type,
+    requires IA :- Allocator,
+    quote ialloc: lift *IA,
+    PA: Type,
+    requires PA :- Allocator,
+    quote palloc: lift *PA,
+{
+    let _ = pt;
+    let _ = subject;
+    let _ = trait_decl;
+    let _ = assoc_idx;
+    let _ = phase;
+    let _ = overlay;
+    let _ = inf;
+    let _ = ptc;
+    builtin.control.runtime_abort()
+}
+
+-- TODO(luna-impl): 统一模式视图协议与 Stable* 标记解析
+pub fn resolve_pattern_view(
+    pt: *PerThread<fcu>,
+    scrutinee: TypeRef,
+    proto: PatternProtoKind,
+    phase: StagePhase,
+    overlay: *ImplOverlay<.A = OA, .allocator = oalloc>,
+) -> ?PatternViewWitness
+where
+    quote fcu: *Fcu,
+    OA: Type,
+    requires OA :- Allocator,
+    quote oalloc: lift *OA,
+{
+    let _ = pt;
+    let _ = scrutinee;
+    let _ = proto;
+    let _ = phase;
+    let _ = overlay;
+    builtin.control.runtime_abort()
+}
+
+-- TODO(luna-impl): 全编译器唯一资源属性分类器（Copy/Clone/Linear/Once/Drop/Send/Sync）
+pub fn classify_resource_traits(pt: *PerThread<fcu>, ty: TypeRef, overlay: *ImplOverlay<.A = OA, .allocator = oalloc>) -> ResourceTraits
+where
+    quote fcu: *Fcu,
+    OA: Type,
+    requires OA :- Allocator,
+    quote oalloc: lift *OA,
+{
+    let _ = pt;
+    let _ = ty;
+    let _ = overlay;
+    builtin.control.runtime_abort()
+}

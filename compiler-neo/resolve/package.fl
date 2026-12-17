@@ -1,0 +1,20 @@
+{-
+    `luna_resolve`: Manifest/Umbrella evaluator, module tree, ExportSlot/NegativeExportDep
+    name resolution, 5 implicit preludes, 6-package builtin impl exemption, and macro expansion hook.
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry.compiler",
+    name: "luna_resolve",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    description: "Package/umbrella manifests, VFS module tree, ExportSlot name resolution, preludes and macro hooks",
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        luna_base: { path: "../base" },
+        luna_lex: { path: "../lex" },
+        luna_syntax: { path: "../syntax" },
+        vfs_kit: { path: "../../packages/vfs_kit" },
+        ordered_map: { path: "../../packages/ordered_map" },
+        semver_kit: { path: "../../packages/semver_kit" },
+    },
+}

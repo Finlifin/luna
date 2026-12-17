@@ -1,0 +1,65 @@
+{-
+    `luna_hir.lower` — 单文件 AST -> FileHir 降级、Stage-5 双 HIR Hash 与上下文无关 S-expr 导出。
+-}
+use builtin.fmt.ByteWriter;
+use ir.FileHir;
+use luna_base.{ModuleId, PackageId, StringPool, emit_diag}
+use luna_resolve.ResolvedPackageSet;
+use luna_syntax.AstTree;
+use source_map.{FileId, SourceMap}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.prelude.*;
+
+-- TODO(luna-impl): 将单个 AstTree 降级为扁平 SoA FileHir（13 种 Take View 专用节点 + 融合 intrinsic .as(T)）
+pub fn lower_file_to_hir(
+    ast: *AstTree<map, file, .A = AA, .allocator = aalloc>,
+    resolved: *ResolvedPackageSet<.A = RA, .allocator = ralloc>,
+    strings: *StringPool<.A = SA, .allocator = salloc>,
+    pkg: PackageId,
+    module: ModuleId,
+) -> #emit_diag !DecideAllocErr(allocator) FileHir<.A = A, .allocator = allocator>
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+    AA: Type,
+    requires AA :- Allocator,
+    quote aalloc: lift *AA,
+    RA: Type,
+    requires RA :- Allocator,
+    quote ralloc: lift *RA,
+    SA: Type,
+    requires SA :- Allocator,
+    quote salloc: lift *SA,
+{
+    let _ = ast;
+    let _ = resolved;
+    let _ = strings;
+    let _ = pkg;
+    let _ = module;
+    builtin.control.runtime_abort()
+}
+
+-- TODO(luna-impl): 输出上下文无关的确定性 HIR S-expression（对拍 `luna dump --emit hir`）
+pub fn dump_hir_sexpr(
+    hir: *FileHir<.A = A, .allocator = alloc>,
+    strings: *StringPool<.A = SA, .allocator = salloc>,
+    out: *W,
+) -> !W.as(ByteWriter).Err void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    SA: Type,
+    requires SA :- Allocator,
+    quote salloc: lift *SA,
+    W: Type,
+    requires W :- ByteWriter,
+{
+    let _ = hir;
+    let _ = strings;
+    let _ = out;
+    builtin.control.runtime_abort()
+}

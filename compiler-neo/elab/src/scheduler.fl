@@ -1,0 +1,77 @@
+{-
+    `luna_elab.scheduler` — 原生代数效应局部依赖挂起与 `BoundedStackPool` 合作恢复调度器。
+
+    设计说明（直接兑现 `docs/compilation/local-dependencies.md` 与 `AGENTS.compiler-builder.md` §3.1）：
+    - 凡可沿普通递归路径立即完成的观察直接返回（零开销直行原则）。
+    - 当子任务（如缺参类型的 lambda、未决高精度特化、兄弟实参依赖）真正受阻于 `(WaitKey, observed_gen)` 时，
+      执行 `await_fact(key, observed_gen)#`，将一次性 `builtin.Continuation` 包装为仿射
+      `TypedContinuation<WakeOutcome, GoalStep>` 停泊在区域调度器中；
+    - 调度器在 `BoundedStackPool<slot_bytes>` 上经 `.use(pool.ref)` 运行子任务；
+    - 生产者失败、候选回滚或冻结边界取消时，直接丢弃停泊的 `GoalStep` 即触发 OSDCU 自动逆序析构，
+      归还全部栈槽，零手写取消状态机，零资源泄露！
+-}
+use builtin.mem.{MaybeUninit, ptr_addr}
+use luna_resolution.WaitKey;
+use std.mem.{Allocator, DefaultAllocator}
+use std.prelude.*;
+use std.runtime.{BoundedStackPool, StackPool, StackPoolErr, TypedContinuation}
+
+pub enum WakeOutcome {
+    changed(u64),
+    producer_failed,
+    cancelled,
+}
+
+derive Clone, Copy, Eq, Debug for WakeOutcome;
+
+pub effect await_fact(key: WaitKey, observed_gen: u64, catch k: builtin.Continuation) -> WakeOutcome;
+
+pub enum GoalStep {
+    parked { key: WaitKey, observed_gen: u64, cont: TypedContinuation<WakeOutcome, GoalStep> },
+    completed,
+    aborted,
+}
+
+fn resume_goal_raw(cont: TypedContinuation<WakeOutcome, GoalStep>, wake: WakeOutcome) -> #await_fact GoalStep {
+    var input = wake;
+    var output = unsafe { MaybeUninit<GoalStep>.uninit() }
+    let raw = cont.into_linear_raw();
+
+    -- `input` and `output` remain valid stack slots for the duration of `resume_raw`.
+    let status = unsafe { raw.resume_raw(ptr_addr(input.ref), ptr_addr(output.as_mut_ptr())) }
+    if status != 0usize {
+        builtin.control.runtime_abort();
+    }
+    unsafe { output.assume_init_read() }
+}
+
+pub fn run_goal_step(pool: *P, entry: %c fn() -> #await_fact GoalStep) -> &pool &entry GoalStep
+where
+    P: Type,
+    requires P :- StackPool,
+    c: Type.vars.Closure,
+{
+    (entry()# {
+        await_fact(
+            key,
+            observed_gen,
+            k,
+        ) => GoalStep.parked { key: key, observed_gen: observed_gen, cont: unsafe { TypedContinuation<WakeOutcome, GoalStep>.from_raw(k) } },
+    })
+        .use(pool)
+}
+
+pub fn resume_goal_step(pool: *P, cont: TypedContinuation<WakeOutcome, GoalStep>, wake: WakeOutcome) -> &pool &cont GoalStep
+where
+    P: Type,
+    requires P :- StackPool,
+{
+    (resume_goal_raw(cont, wake)# {
+        await_fact(
+            key,
+            observed_gen,
+            k,
+        ) => GoalStep.parked { key: key, observed_gen: observed_gen, cont: unsafe { TypedContinuation<WakeOutcome, GoalStep>.from_raw(k) } },
+    })
+        .use(pool)
+}

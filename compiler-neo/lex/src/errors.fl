@@ -1,18 +1,13 @@
+{-
+    `luna_lex.errors` — 词法阶段不可恢复边界错误（常规词法错误一律通过 `#emit_diag` 上报并恢复）。
+-}
+use std.prelude.*;
+
 pub enum LexErr {
-    UnterminatedString,
-    UnterminatedChar,
-    DeprecatedMacroContent,
-    InvalidEscape,
-    InvalidNumber,
-    UnexpectedChar,
-    EmptyChar,
-    InvalidChar,
-    InvalidOperatorPostfix,
-    NestingLimit,
     UnknownFile,
-    InvalidOffset,
     SpanOverflow,
-    UnterminatedComment,
+    TokenLimitExceeded,
+    InterpolationDepthExceeded,
 }
 
 derive Clone, Copy, Eq, Debug for LexErr;

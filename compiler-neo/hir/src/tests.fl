@@ -1,0 +1,27 @@
+use ir.{FileHir, HirExprId, HirExprTag, HirItemId, HirPatId}
+use luna_base.{DeclId, ItemRelSpan, ModuleId, PackageId}
+use source_map.FileId;
+use std.prelude.*;
+use views.HirExprView;
+
+test hir_ids_and_variant_view {
+    std.panic.assert_eq(Type.size_of(?HirExprId), 4usize);
+    std.panic.assert_eq(Type.size_of(?HirPatId), 4usize);
+    std.panic.assert_eq(Type.size_of(?HirItemId), 4usize);
+
+    let pkg = PackageId.new(0u16).unwrap();
+    let file = FileId.from_raw(0u32).unwrap();
+    let module = ModuleId.new(0u32).unwrap();
+    var hir = FileHir<>.new(pkg, file, module);
+    let target_decl = DeclId.new(99u32).unwrap();
+    let e = hir.push_expr(HirExprTag.resolved_def, target_decl.raw_u32().as(u64), ItemRelSpan.SYNTHETIC);
+
+    let view = HirExprView<hir.ref> { id: e }
+    let ok = view match {
+        .resolved_def(d) => d == target_decl,
+        .take_view { kind_raw: _, operand: _ } => false,
+        .invalid => false,
+        .other(_) => false,
+    }
+    std.panic.assert(ok);
+}

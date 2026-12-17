@@ -1,0 +1,101 @@
+{-
+    `luna_fcu.verify_summary` — 精确 96 字节 Pod `FnVerificationSummary` 与 4 字节 `VerifyFlags`。
+
+    严格对齐 `docs/compilation/fcu-architecture/04-downstream-no-package.md`：
+    - 16B `summary_hash` + 4B `flags` + 4B `(safety, purity, memory_effect, contract_boundary)`
+      + 4B `stack_bytes` + 4B `(stack_bound_kind, pad[3])` + 4B `error_row` + 4B `effect_row`
+      + 7 × 8B `ExtraSlice`（`footprint`, `reachability`, `param_contracts`, `cleanup_sites`,
+        `flow_elisions`, `text_regions`, `callsite_behaviors`）= **96 字节**。
+    - 错误行 `error_row` 与效应行 `effect_row` 严格分离（`AGENTS.md` §5）。
+-}
+use luna_base.{Digest128, ExtraSlice}
+use luna_pool.TermId;
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+^attrs.packed.bit
+pub struct VerifyFlags {
+    pub is_pure: bool,
+    pub is_unsafe: bool,
+    pub is_spec: bool,
+    pub has_text_provenance: bool,
+    pub terminates: bool,
+    pub no_trap_or_unwind: bool,
+    pub no_free: bool,
+    pub no_sync: bool,
+    pub may_abort_oom: bool,
+    pub has_non_direct_effect: bool,
+    pub has_dynamic_call: bool,
+    pub conservative_fallback: bool,
+    pub affine_once_verified: bool,
+    pub needs_drop_glue: bool,
+    pub has_drop_across_unwind: bool,
+    pub _reserved: u17,
+}
+
+impl Clone for VerifyFlags {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for VerifyFlags {}
+
+impl Eq for VerifyFlags {
+    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u32) == other.*'bitvec.as(u32);
+}
+
+impl Send for VerifyFlags {}
+
+impl Sync for VerifyFlags {}
+
+impl VerifyFlags {
+    pub const EMPTY: Self = Self {
+        is_pure: false,
+        is_unsafe: false,
+        is_spec: false,
+        has_text_provenance: false,
+        terminates: false,
+        no_trap_or_unwind: false,
+        no_free: false,
+        no_sync: false,
+        may_abort_oom: false,
+        has_non_direct_effect: false,
+        has_dynamic_call: false,
+        conservative_fallback: false,
+        affine_once_verified: false,
+        needs_drop_glue: false,
+        has_drop_across_unwind: false,
+        _reserved: 0u17,
+    }
+}
+
+^attrs.packed.byte
+pub struct FnVerificationSummary {
+    pub summary_hash: Digest128,
+    pub flags: VerifyFlags,
+    pub safety: u8,
+    pub purity: u8,
+    pub memory_effect: u8,
+    pub contract_boundary: u8,
+    pub stack_bytes: u32,
+    pub stack_bound_kind: u8,
+    pub _pad0: Array<u8, 3usize>,
+    pub error_row: TermId,
+    pub effect_row: TermId,
+    pub footprint: ExtraSlice,
+    pub reachability: ExtraSlice,
+    pub param_contracts: ExtraSlice,
+    pub cleanup_sites: ExtraSlice,
+    pub flow_elisions: ExtraSlice,
+    pub text_regions: ExtraSlice,
+    pub callsite_behaviors: ExtraSlice,
+}
+
+impl Clone for FnVerificationSummary {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for FnVerificationSummary {}
+
+impl Send for FnVerificationSummary {}
+
+impl Sync for FnVerificationSummary {}

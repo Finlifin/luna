@@ -1,0 +1,117 @@
+{-
+    `luna_iir.pipeline` — IIR 7 项入口校验门禁、独立 IIR-to-IIR 优化管线、CGU 规划与后端无关 `CodegenBackend` 协议。
+
+    核心架构隔离（根除 Stage-0 将 8,246 行优化器嵌入 `llvm_emit.rs` 的债务）：
+    - `opt_inline_effects` / `opt_bitvec` / `opt_scan` 全部作为独立可 dump、可单测的 IIR-to-IIR pass 运行，
+      共享唯一一个纯 `IirUnit` 抽象求值器。
+    - `CodegenBackend` trait 仅接收已验证且单态化的 `CguUnit` + `*SemanticPool` + `*CodegenConfig`，
+      返回目标文件/位码/IR/汇编字节流，**中前端对 LLVM 零感知**。
+-}
+use luna_base.{Digest128, Digest256, ModuleId, PackageId, TargetSpec}
+use luna_pool.SemanticPool;
+use std.mem.{Allocator, DefaultAllocator}
+use std.prelude.*;
+use unit.IirUnit;
+
+pub enum IirVerifyErr {
+    MalformedTypeRef,
+    PendingComptimeType,
+    UnresolvedMetaOrEvidence,
+    InvalidControlTarget,
+    DanglingRuntimeEnv,
+    ErrorEffectAbiMismatch,
+    MissingDiagnosticSpan,
+}
+
+derive Clone, Copy, Eq, Debug for IirVerifyErr;
+
+pub enum CguKind {
+    library_module { pkg: PackageId, module: ModuleId, shard: u16 },
+    test_shard { pkg: PackageId, shard: u16 },
+    continuation_runtime,
+}
+
+derive Clone, Copy, Eq, Debug for CguKind;
+
+pub enum ArtifactKind {
+    native_object,
+    thinlto_bitcode,
+    llvm_ir_text,
+    target_asm,
+}
+
+derive Clone, Copy, Eq, Debug for ArtifactKind;
+
+pub enum LtoMode {
+    none,
+    thin_lto,
+}
+
+derive Clone, Copy, Eq, Debug for LtoMode;
+
+pub enum DebugLevel {
+    none,
+    lines,
+    full,
+}
+
+derive Clone, Copy, Eq, Debug for DebugLevel;
+
+pub struct CodegenConfig {
+    pub target: TargetSpec,
+    pub opt_level: u8,
+    pub lto: LtoMode,
+    pub debug: DebugLevel,
+    pub separate_debug: bool,
+    pub artifact: ArtifactKind,
+}
+
+derive Clone, Copy, Eq, Debug for CodegenConfig;
+
+pub struct CguUnit
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub kind: CguKind,
+    pub cache_key: Digest256,
+    pub uses_capturing_continuations: bool,
+    pub units: Vec<IirUnit<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+}
+
+-- 严格隔离的后端接口：LLVM（及未来原生后端）均通过本 trait 接入，零后端细节泄漏至中前端
+pub trait CodegenBackend {
+    assoc Err: Type;
+
+    fn backend_abi_id(*self) -> Digest128;
+
+    fn compile_cgu(*self, cgu: *CguUnit<>, pool: *SemanticPool<>, cfg: *CodegenConfig) -> !Self.as(CodegenBackend).Err Vec<u8>;
+
+    fn compile_cont_runtime(*self, cfg: *CodegenConfig) -> !Self.as(CodegenBackend).Err Vec<u8>;
+}
+
+-- TODO(luna-impl): 实现 iir-and-codegen.md 全部 7 条 IIR 入口校验不变量
+pub fn verify_iir_unit(unit: *IirUnit<.A = A, .allocator = alloc>, pool: *SemanticPool<>) -> !IirVerifyErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let _ = unit;
+    let _ = pool;
+    builtin.control.runtime_abort()
+}
+
+-- TODO(luna-impl): 独立 IIR-to-IIR 优化管线（inline_effects -> bitvec_opt -> scan_opt）
+pub fn run_iir_opt_passes(unit: *IirUnit<.A = A, .allocator = alloc>, pool: *SemanticPool<>, opt_level: u8)
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let _ = unit;
+    let _ = pool;
+    let _ = opt_level;
+    builtin.control.runtime_abort()
+}

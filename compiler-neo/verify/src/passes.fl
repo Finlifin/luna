@@ -1,0 +1,138 @@
+{-
+    `luna_verify.passes` — 五个正交单函数子验证器与私有局部 Tarjan SCC 不动点调度契约。
+
+    核心不变量（对齐 `docs/compilation/fcu-architecture/04-downstream-no-package.md`）：
+    - 调用公开函数 / trait 方法 / case 视图时**仅读 callee 的 `DeclSig`**，绝不等待 callee 的 `FnVerify`。
+    - 同模块私有互递归函数经 `graph_kit` 局部 Tarjan SCC 发现并运行单调 Kleene 不动点（上限 16 轮）。
+    - 资源分类与 Drop witness 100% 消费 `BodyIr.witnesses` 与 `luna_resolution.classify_resource_traits`，
+      彻底根除 Stage-0 `fcu_verify/src/provider.rs` 的双份 `default_is_copy*` 与 `nominal_drop_method` 重查。
+    - 聚合字段按**逆声明顺序**生成 `CleanupSite`，自定义 `Drop.drop(*self)` 先于字段析构执行。
+    - 严格拦截跨 `Direct`（非必返）/`Capturing`/`Async`/开放效应行的未消费 `Linear` 资源（E7409）；
+      允许 `DirectPassing` 效应读取不触发 E7409。
+-}
+use luna_base.{DeclId, PurityTier, emit_diag}
+use luna_body_ir.{BodyIr, ExprId, LocalIdx}
+use luna_fcu.{Fcu, FnVerificationSummary, PerThread}
+use luna_pool.TermId;
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.prelude.*;
+
+pub const MAX_SCC_FIXPOINT_ROUNDS: u32 = 16u32;
+
+pub enum VerifyErr {
+    CfgMalformed,
+    SccBudgetExceeded,
+    MissingWitness,
+}
+
+derive Clone, Copy, Eq, Debug for VerifyErr;
+
+pub enum CleanupKind {
+    drop_local(LocalIdx),
+    drop_field { local: LocalIdx, field_idx: u16 },
+    drop_trait_object(LocalIdx),
+}
+
+derive Clone, Copy, Eq, Debug for CleanupKind;
+
+pub struct CleanupSite {
+    pub site_expr: ExprId,
+    pub kind: CleanupKind,
+    pub runs_on_unwind: bool,
+}
+
+derive Clone, Copy, Eq, Debug for CleanupSite;
+
+pub struct VerifyOutput
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub summary: FnVerificationSummary,
+    pub extra_words: Vec<u32, .A = A, .allocator = allocator>,
+    pub cleanup_sites: Vec<CleanupSite, .A = A, .allocator = allocator>,
+    pub drop_glue_roots: Vec<TermId, .A = A, .allocator = allocator>,
+}
+
+-- TODO(luna-impl): 1. 标量流与算术证明（dataflow.Worklist -> flow_elisions 位图）
+pub fn verify_scalar_flow(body: *BodyIr<.A = BA, .allocator = balloc>) -> #emit_diag !VerifyErr void
+where
+    BA: Type,
+    requires BA :- Allocator,
+    quote balloc: lift *BA,
+{
+    let _ = body;
+    builtin.control.runtime_abort()
+}
+
+-- TODO(luna-impl): 2. 两图内存效果与 &r T 可达性检查（E7301-E7309 + separated(p_i, p_j)）
+pub fn verify_memory_effects(pt: *PerThread<fcu>, body: *BodyIr<.A = BA, .allocator = balloc>) -> #emit_diag !VerifyErr void
+where
+    quote fcu: *Fcu,
+    BA: Type,
+    requires BA :- Allocator,
+    quote balloc: lift *BA,
+{
+    let _ = pt;
+    let _ = body;
+    builtin.control.runtime_abort()
+}
+
+-- TODO(luna-impl): 3. 文本区间溯源检查（O(1) 门控于 BodyFlags.mentions_str）
+pub fn verify_text_regions(body: *BodyIr<.A = BA, .allocator = balloc>) -> #emit_diag !VerifyErr void
+where
+    BA: Type,
+    requires BA :- Allocator,
+    quote balloc: lift *BA,
+{
+    let _ = body;
+    builtin.control.runtime_abort()
+}
+
+-- TODO(luna-impl): 4. 仿射 Once / 线性 Linear / 跨效应 E7409 / 逆序 Drop 清理计划
+pub fn verify_affine_cleanup(pt: *PerThread<fcu>, body: *BodyIr<.A = BA, .allocator = balloc>) -> #emit_diag !VerifyErr void
+where
+    quote fcu: *Fcu,
+    BA: Type,
+    requires BA :- Allocator,
+    quote balloc: lift *BA,
+{
+    let _ = pt;
+    let _ = body;
+    builtin.control.runtime_abort()
+}
+
+-- TODO(luna-impl): 5. P0-P5 纯度认证、LLVM BehaviorAttributes 与 bounded_stack_bytes 栈界计算
+pub fn verify_purity_and_stack(pt: *PerThread<fcu>, body: *BodyIr<.A = BA, .allocator = balloc>) -> #emit_diag !VerifyErr PurityTier
+where
+    quote fcu: *Fcu,
+    BA: Type,
+    requires BA :- Allocator,
+    quote balloc: lift *BA,
+{
+    let _ = pt;
+    let _ = body;
+    builtin.control.runtime_abort()
+}
+
+-- TODO(luna-impl): 单函数验证顶层入口（含同模块私有递归局部 Tarjan SCC 与 Kleene 不动点）
+pub fn verify_fn_unit(
+    pt: *PerThread<fcu>,
+    decl: DeclId,
+    body: *BodyIr<.A = BA, .allocator = balloc>,
+) -> #emit_diag !DecideAllocErr(allocator) !VerifyErr VerifyOutput<.A = A, .allocator = allocator>
+where
+    quote fcu: *Fcu,
+    BA: Type,
+    requires BA :- Allocator,
+    quote balloc: lift *BA,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let _ = pt;
+    let _ = decl;
+    let _ = body;
+    builtin.control.runtime_abort()
+}

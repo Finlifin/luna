@@ -1,0 +1,187 @@
+{-
+    `luna_resolve.manifest` — `package.fl` / `umbrella.fl` 声明式清单模型与工作区拓扑解析契约。
+
+    核心规范（严格对齐 Stage-0 `compiler/pkg_manifest` 与 `AGENTS.md` §5）：
+    - 基于 `luna_syntax` 真实 AST + 纯常量求值器解析 `pub const PACKAGE = { ... }` / `pub const UMBRELLA = { ... }`。
+    - 严格白名单校验（21 个 `PACKAGE` 字段、6 个 `UMBRELLA` 字段、8 个依赖字段）：
+      1. 硬拒绝任何位置的 `tier` 字段；
+      2. 硬拒绝显式声明 5 个隐式内置包（`builtin`、`meta`、`build`、`attrs`、`verification`）；
+         仅允许显式声明无 `path` 的 `std`（`is_sysroot_std = true`）；
+      3. 禁止 `entry`/`bin`/`bins`/`examples` 路径含 `..` 或通过符号链接逃逸包根目录；
+      4. Umbrella 成员间无隐式兄弟可见性，所有依赖边必须显式声明或经 `workspace: true` 继承；
+      5. `dev_dependencies` 仅作用于主包（`test`/`--example`），绝不传递；
+      6. 确定性拓扑排序（同入度按字典序破平）并输出完整环路径诊断。
+-}
+use luna_base.{BuildMode, PackageId}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.prelude.*;
+
+pub enum ManifestErr {
+    ParseFailed,
+    UnknownField,
+    ForbiddenTierField,
+    ForbiddenImplicitBuiltinDep,
+    InvalidSemver,
+    InvalidPathEscape,
+    CyclicDependency,
+    MissingMember,
+    DuplicatePackageName,
+    MissingSysroot,
+    IoFailed,
+}
+
+derive Clone, Copy, Eq, Debug for ManifestErr;
+
+pub struct DepSpec
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub alias: String<.A = A, .allocator = allocator>,
+    pub package_name: String<.A = A, .allocator = allocator>,
+    pub namespace: ?String<.A = A, .allocator = allocator>,
+    pub version_req: ?String<.A = A, .allocator = allocator>,
+    pub path: ?String<.A = A, .allocator = allocator>,
+    pub from_workspace: bool,
+    pub is_sysroot_std: bool,
+    pub optional: bool,
+    pub default_features: bool,
+    pub features: Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+}
+
+pub struct NamedTarget
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub name: String<.A = A, .allocator = allocator>,
+    pub rel_path: String<.A = A, .allocator = allocator>,
+}
+
+pub struct PackageManifest
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub name: String<.A = A, .allocator = allocator>,
+    pub namespace: ?String<.A = A, .allocator = allocator>,
+    pub version: ?String<.A = A, .allocator = allocator>,
+    pub entry: String<.A = A, .allocator = allocator>,
+    pub bin: ?String<.A = A, .allocator = allocator>,
+    pub bins: Vec<NamedTarget<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    pub examples: Vec<NamedTarget<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    pub dependencies: Vec<DepSpec<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    pub dev_dependencies: Vec<DepSpec<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    pub implicit_prelude: bool,
+    pub build_mode: ?BuildMode,
+    pub opt_level: ?u8,
+}
+
+pub struct UmbrellaManifest
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub name: String<.A = A, .allocator = allocator>,
+    pub members: Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    pub exclude: Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    pub default_members: Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    pub shared_dependencies: Vec<DepSpec<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+}
+
+pub struct ResolvedPackage
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub id: PackageId,
+    pub name: String<.A = A, .allocator = allocator>,
+    pub root_dir: String<.A = A, .allocator = allocator>,
+    pub entry_file: String<.A = A, .allocator = allocator>,
+    pub is_sysroot: bool,
+    pub auto_prelude: bool,
+    pub builtin_impl_exempt: bool,
+    pub dep_ids: Vec<PackageId, .A = A, .allocator = allocator>,
+}
+
+pub struct WorkspaceGraph
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub packages: Vec<ResolvedPackage<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    pub primary_index: usize,
+    pub sysroot_count: usize,
+}
+
+-- 6 个内置包的规范加载拓扑序（attrs < builtin < meta < build < std < verification）
+pub pure fn is_implicit_prelude_sysroot_pkg(name: str) -> bool {
+    name match {
+        "builtin" or "meta" or "build" or "attrs" or "verification" => true,
+        _ => false,
+    }
+}
+
+pub pure fn is_builtin_impl_exempt_pkg(name: str) -> bool {
+    name match {
+        "builtin" or "meta" or "build" or "attrs" or "std" or "verification" => true,
+        _ => false,
+    }
+}
+
+-- TODO(luna-impl): 用 luna_syntax 解析 package.fl 并执行严格白名单常量求值
+pub fn parse_package_manifest(
+    source: str,
+    manifest_path: str,
+) -> !DecideAllocErr(allocator) !ManifestErr PackageManifest<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let _ = source;
+    let _ = manifest_path;
+    builtin.control.runtime_abort()
+}
+
+-- TODO(luna-impl): 解析 umbrella.fl / 虚拟工作区 package.fl
+pub fn parse_umbrella_manifest(
+    source: str,
+    manifest_path: str,
+) -> !DecideAllocErr(allocator) !ManifestErr UmbrellaManifest<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let _ = source;
+    let _ = manifest_path;
+    builtin.control.runtime_abort()
+}
+
+-- TODO(luna-impl): 发现工作区、sysroot 与依赖 DAG，按字典序破平输出确定性拓扑序列
+pub fn resolve_workspace_graph(
+    input_path: str,
+    sysroot: ?str,
+    .include_dev: bool = false,
+    .member: ?str = null,
+    .workspace_all: bool = false,
+) -> !DecideAllocErr(allocator) !ManifestErr WorkspaceGraph<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let _ = input_path;
+    let _ = sysroot;
+    let _ = include_dev;
+    let _ = member;
+    let _ = workspace_all;
+    builtin.control.runtime_abort()
+}

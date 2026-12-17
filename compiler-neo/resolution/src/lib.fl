@@ -1,0 +1,19 @@
+{-
+    `luna_resolution` — 单一权威 Trait Resolution 与 PTC 显式导出入口。
+-}
+pub use overlay.{CallerAssumption, ImplOverlay, LocalImplEntry, OverlayMark, WaitKey}
+pub use ptc.{PtcMark, PtcOutcome, PtcProp, PtcSolver, PtcUnknownReason}
+pub use solver.{
+    AssocOutcome,
+    CapabilityKind,
+    PatternProtoKind,
+    PatternViewWitness,
+    ResourceTraits,
+    SelectOutcome,
+    classify_resource_traits,
+    normalize_assoc_type,
+    resolve_pattern_view,
+    select_trait_impl,
+}
+
+use tests;

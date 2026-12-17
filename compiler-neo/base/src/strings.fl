@@ -1,0 +1,212 @@
+{-
+    `luna_base.strings` — 连续字节 Slab 字符串驻留池（与 `.flimg` `StringPool` 分区同构）。
+
+    设计理由：
+    - 避免 `intern_kit.StringInterner` 对每个符号单独堆分配 `String` 的开销与缺失借用视图问题。
+    - 所有符号 UTF-8 字节紧密追加在单一连续 `bytes: Vec<u8>` 中，元数据为紧凑 `(offset: u32, len: u32)`，
+      开放寻址索引采用固定种子 `stable_hash64_str`（跨进程确定性，可直接落盘 `.flimg`）。
+    - 暴露 `spec fn buffer(*self) -> MemoryView`，使 `get(*self, id) -> &self.buffer() str`
+      完全零拷贝并受 Flurry 可达性系统保护。
+
+    核心不变量：
+    - `SymId.EMPTY`（0）始终预先驻留为空串 `""`。
+    - 相同 UTF-8 字节序列在同一 `StringPool` 中恒返回同一 `SymId`。
+    - 遵循运行时依赖 allocator + `DecideAllocErr(allocator)` 范式。
+-}
+use errors.{BaseErr, deliver_domain_alloc}
+use hash.stable_hash64_str;
+use ids.SymId;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+
+const EMPTY_SLOT: u32 = u32.MAX;
+const INITIAL_BUCKETS: usize = 64usize;
+
+pub fn str_as_bytes(text: str) -> &text Slice<u8> {
+    return Slice<u8>.empty() while text.is_empty();
+
+    -- UTF-8 payload remains readable through the borrowed text view.
+    unsafe { Slice<u8>.from_raw_parts(text.ptr().addr(), text.len()) }
+}
+
+^attrs.packed.byte
+struct SymEntry {
+    offset: u32,
+    len: u32,
+}
+
+derive Clone, Copy, Eq, Debug for SymEntry;
+
+pub struct StringPool
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    bytes: Vec<u8, .A = A, .allocator = allocator>,
+    entries: Vec<SymEntry, .A = A, .allocator = allocator>,
+    buckets: Vec<u32, .A = A, .allocator = allocator>,
+}
+
+impl StringPool<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn buffer(*self) -> MemoryView {
+        self.bytes.buffer()
+    }
+
+    pub spec fn meta_view(*self) -> MemoryView {
+        union_view(self.entries.buffer(), self.buckets.buffer())
+    }
+
+    pub fn try_new() -> !AllocErr Self {
+        let bytes = Vec<u8, .A = A, .allocator = alloc>.new();
+        var entries = Vec<SymEntry, .A = A, .allocator = alloc>.try_with_capacity(16usize)!;
+        entries.try_push(SymEntry { offset: 0u32, len: 0u32 })!;
+        var buckets = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(INITIAL_BUCKETS)!;
+        for _ in 0usize..INITIAL_BUCKETS {
+            buckets.try_push(EMPTY_SLOT)!;
+        }
+        let h = stable_hash64_str("");
+        let slot = h.as(usize) % INITIAL_BUCKETS;
+        buckets.set(slot, 0u32);
+        Self { bytes: bytes, entries: entries, buckets: buckets }
+    }
+
+    pub fn new() -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_new())
+    }
+
+    pub fn len(*self) -> usize = self.entries.len();
+
+    pub fn byte_len(*self) -> usize = self.bytes.len();
+
+    pub fn raw_bytes(*self) -> &self.buffer() Slice<u8> {
+        self.bytes.as_slice()
+    }
+
+    pub fn get(*self, id: SymId) -> &self.buffer() ?str {
+        let idx = id.index();
+        return null while idx >= self.entries.len();
+        let entry? = self.entries.get(idx) else { return null; }
+        let start = entry.offset.as(usize);
+        let end = start + entry.len.as(usize);
+        let slice = self.bytes.as_slice();
+        let sub? = slice.slice(start, end) else { return null; }
+
+        -- All bytes appended to `self.bytes` originate from valid `str` inputs.
+        unsafe { std.text.from_utf8_unchecked(sub.ref) }
+    }
+
+    fn entry_matches(*self, sym_idx: u32, needle: Slice<u8>) -> bool {
+        let entry? = self.entries.get(sym_idx.as(usize)) else { return false; }
+        return false while entry.len.as(usize) != needle.len();
+        let start = entry.offset.as(usize);
+        let hay = self.bytes.as_slice();
+        for i in 0usize..needle.len() {
+            return false while hay[start + i].* != needle[i].*;
+        }
+        true
+    }
+
+    pub fn lookup(*self, text: str) -> ?SymId {
+        let bcount = self.buckets.len();
+        return null while bcount == 0usize;
+        let needle = str_as_bytes(text);
+        let h = stable_hash64_str(text);
+        var pos = h.as(usize) % bcount;
+        for _ in 0usize..bcount {
+            let slot? = self.buckets.get(pos) else { return null; }
+            return null while slot == EMPTY_SLOT;
+            return SymId.new(slot) while self.entry_matches(slot, needle);
+            pos = (pos + 1usize) % bcount;
+        }
+        null
+    }
+
+    fn try_grow_buckets(*self) -> !AllocErr void {
+        let new_cap = self.buckets.len() * 2usize;
+        var next = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(new_cap)!;
+        for _ in 0usize..new_cap {
+            next.try_push(EMPTY_SLOT)!;
+        }
+        let n = self.entries.len();
+        for i in 0usize..n {
+            let id? = SymId.new(i.as(u32)) else { continue; }
+            let s? = self.get(id) else { continue; }
+            let h = stable_hash64_str(s);
+            var pos = h.as(usize) % new_cap;
+            while true {
+                let cur? = next.get(pos) else { break; }
+                if cur == EMPTY_SLOT {
+                    next.set(pos, i.as(u32));
+                    break;
+                }
+                pos = (pos + 1usize) % new_cap;
+            }
+        }
+        self.buckets.* = next;
+    }
+
+    pub fn try_intern(*self, text: str) -> ![AllocErr, BaseErr] SymId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(text, .heap)
+                and write(.heap)
+                and kill(self.buffer(), self.meta_view(), .heap)
+                and system(),
+    {
+        if self.lookup(text) is existing? do {
+            return existing;
+        }
+        if (self.entries.len() + 1usize) * 10usize >= self.buckets.len() * 6usize {
+            self.try_grow_buckets()!;
+        }
+        let next_idx = self.entries.len();
+        return error BaseErr.SymbolTableOverflow while next_idx >= u32.MAX.as(usize);
+        let raw = str_as_bytes(text);
+        let start_u64 = self.bytes.len().as(u64);
+        let len_u64 = raw.len().as(u64);
+        return error BaseErr.BufferOverflow while start_u64 + len_u64 > u32.MAX.as(u64);
+
+        let sym? = SymId.new(next_idx.as(u32)) else { return error BaseErr.SymbolTableOverflow; }
+        let prev_byte_len = self.bytes.len();
+        self.bytes.try_reserve(raw.len())!;
+        for i in 0usize..raw.len() {
+            self.bytes.try_push(raw[i].*)!;
+        }
+        self.entries.try_push(SymEntry { offset: prev_byte_len.as(u32), len: raw.len().as(u32) })! {
+            _ as e => {
+                self.bytes.truncate(prev_byte_len);
+                return error e;
+            },
+        }
+        let bcount = self.buckets.len();
+        var pos = stable_hash64_str(text).as(usize) % bcount;
+        while true {
+            let cur? = self.buckets.get(pos) else { break; }
+            if cur == EMPTY_SLOT {
+                self.buckets.set(pos, next_idx.as(u32));
+                break;
+            }
+            pos = (pos + 1usize) % bcount;
+        }
+        sym
+    }
+
+    pub fn intern(*self, text: str) -> !DecideAllocErr(alloc) !BaseErr SymId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(text, .heap)
+                and write(.heap)
+                and kill(self.buffer(), self.meta_view(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(BaseErr, self.try_intern(text))
+    }
+}

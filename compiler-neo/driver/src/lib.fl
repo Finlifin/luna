@@ -1,0 +1,8 @@
+{-
+    `luna_driver` — 统一编译驱动引擎显式导出入口。
+-}
+pub use engine.{DriverEngine, LockDriftKind}
+pub use luna_iir.ArtifactKind;
+pub use requests.{DriverCommand, DriverErr, DriverResponse, DumpStage, EvalMode, InspectKind, OutputFormat, PkgOpKind, QueryKind, SessionOptions}
+
+use tests;

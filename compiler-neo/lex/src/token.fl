@@ -1,0 +1,336 @@
+{-
+    `luna_lex.token` — 完整强类型 `TokenKind`（155+ 具名变体）、`TokenId` 与编译期关键字查找。
+
+    设计说明：
+    - 彻底杜绝将全部关键字折叠为 `.keyword` 或将标点折叠为 `.punctuation` 的反模式；
+      parser 直接对 `TokenKind` 做穷尽/跳转表匹配，无需再对源码字符串做二次比对。
+    - 补齐 Stage-0 词法器缺失的 `punct_subtype`（`<:`）与一等字符串插值 token 系列
+      （`lit_str_plain` / `lit_str_start` / `lit_str_part` / `lit_str_end` / `interp_start` /
+      `interp_end` / `interp_ident`），从词法层根除 Stage-0 对 `${...}` 的 4 次重扫描。
+    - `OpPostfix` 载荷存于 `TokenStream.postfixes` 侧表，使 `TokenKind` 保持 2 字节无载荷紧凑枚举。
+    - `lookup_keyword` 为 `pure comptime fn` 兼 runtime 查表，避免运行时动态构建关键字哈希表。
+-}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub struct TokenId {
+    raw: u32,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for TokenId;
+
+impl Send for TokenId {}
+
+impl Sync for TokenId {}
+
+unsafe impl OptionCase for TokenId {
+    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+    unsafe fn option_case_null() -> Self = TokenId { raw: u32.MAX }
+}
+
+impl TokenId {
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == u32.MAX;
+        Self { raw: raw }
+    }
+
+    pub pure fn raw_u32(self) -> u32 = self.raw;
+    pub pure fn index(self) -> usize = self.raw.as(usize);
+}
+
+pub enum TokenKind {
+    -- Identifiers & wildcard
+    ident,
+    wildcard,
+
+    -- Keywords: Definitions & organization (20)
+    kw_assoc,
+    kw_case,
+    kw_const,
+    kw_define,
+    kw_derive,
+    kw_effect,
+    kw_enum,
+    kw_fn,
+    kw_impl,
+    kw_mod,
+    kw_newtype,
+    kw_private,
+    kw_pub,
+    kw_struct,
+    kw_template,
+    kw_test,
+    kw_trait,
+    kw_typealias,
+    kw_union,
+    kw_use,
+
+    -- Keywords: Bindings & parameters (9)
+    kw_catch,
+    kw_implicit,
+    kw_itself,
+    kw_lambda,
+    kw_let,
+    kw_quote,
+    kw_self_lower,
+    kw_self_cap,
+    kw_var,
+
+    -- Keywords: Control & patterns (20)
+    kw_as,
+    kw_async,
+    kw_await,
+    kw_break,
+    kw_continue,
+    kw_do,
+    kw_else,
+    kw_error,
+    kw_for,
+    kw_handles,
+    kw_if,
+    kw_in,
+    kw_is,
+    kw_match,
+    kw_matches,
+    kw_ref,
+    kw_resume,
+    kw_return,
+    kw_when,
+    kw_while,
+
+    -- Keywords: Stage & checking (8)
+    kw_atomic,
+    kw_comptime,
+    kw_defer,
+    kw_inline,
+    kw_pure,
+    kw_spec,
+    kw_unsafe,
+    kw_verified,
+
+    -- Keywords: Types & verification (14)
+    kw_asserts,
+    kw_assumes,
+    kw_decreases,
+    kw_dyn,
+    kw_ensures,
+    kw_exists,
+    kw_forall,
+    kw_invariant,
+    kw_lift,
+    kw_outcomes,
+    kw_predicate,
+    kw_refines,
+    kw_requires,
+    kw_where,
+
+    -- Keywords: Logic & fixed values (7)
+    kw_and,
+    kw_false,
+    kw_not,
+    kw_null,
+    kw_or,
+    kw_true,
+    kw_undefined,
+
+    -- Reserved words (8; static & axiom actively parsed)
+    kw_fn_cap,
+    kw_axiom,
+    kw_extend,
+    kw_ghost,
+    kw_lemma,
+    kw_opaque,
+    kw_opens,
+    kw_static,
+
+    -- Primitive literals & first-class interpolation tokens (17)
+    lit_int_dec,
+    lit_int_bin,
+    lit_int_oct,
+    lit_int_hex,
+    lit_bit_bin_prefix,
+    lit_bit_oct_prefix,
+    lit_bit_hex_prefix,
+    lit_real,
+    lit_real_sci,
+    lit_char,
+    lit_str_plain,
+    lit_str_start,
+    lit_str_part,
+    lit_str_end,
+    interp_start,
+    interp_end,
+    interp_ident,
+
+    -- Whitespace-separated binary operators (7; OpPostfix stored in TokenStream.postfixes)
+    sep_plus,
+    sep_minus,
+    sep_star,
+    sep_slash,
+    sep_percent,
+    sep_lt,
+    sep_gt,
+
+    -- Non-separated operators & punctuation (48, including `<:` subtype & `==>` implies)
+    punct_plus,
+    punct_plus_eq,
+    punct_minus,
+    punct_minus_eq,
+    punct_star,
+    punct_star_eq,
+    punct_slash,
+    punct_slash_eq,
+    punct_percent,
+    punct_percent_eq,
+    punct_lt,
+    punct_lt_eq,
+    punct_gt,
+    punct_gt_eq,
+    punct_eq,
+    punct_eq_eq,
+    punct_implies,
+    punct_subtype,
+    punct_bang,
+    punct_bang_eq,
+    punct_arrow,
+    punct_fat_arrow,
+    punct_tilde,
+    punct_tilde_gt,
+    punct_pipe,
+    punct_pipe_gt,
+    punct_dot,
+    punct_colon,
+    punct_colon_colon,
+    punct_colon_tilde,
+    punct_colon_minus,
+    punct_hash,
+    punct_question,
+    punct_amp,
+    punct_caret,
+    punct_quote,
+    punct_at,
+    punct_dollar,
+    punct_backslash,
+    punct_lparen,
+    punct_rparen,
+    punct_lbracket,
+    punct_rbracket,
+    punct_lbrace,
+    punct_rbrace,
+    punct_comma,
+    punct_semi,
+
+    -- Sentinels
+    invalid,
+    eof,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for TokenKind;
+
+impl Send for TokenKind {}
+
+impl Sync for TokenKind {}
+
+pub pure fn lookup_keyword(text: str) -> ?TokenKind {
+    text match {
+        "_" => TokenKind.wildcard,
+        "assoc" => TokenKind.kw_assoc,
+        "case" => TokenKind.kw_case,
+        "const" => TokenKind.kw_const,
+        "define" => TokenKind.kw_define,
+        "derive" => TokenKind.kw_derive,
+        "effect" => TokenKind.kw_effect,
+        "enum" => TokenKind.kw_enum,
+        "fn" => TokenKind.kw_fn,
+        "impl" => TokenKind.kw_impl,
+        "mod" => TokenKind.kw_mod,
+        "newtype" => TokenKind.kw_newtype,
+        "private" => TokenKind.kw_private,
+        "pub" => TokenKind.kw_pub,
+        "struct" => TokenKind.kw_struct,
+        "template" => TokenKind.kw_template,
+        "test" => TokenKind.kw_test,
+        "trait" => TokenKind.kw_trait,
+        "typealias" => TokenKind.kw_typealias,
+        "union" => TokenKind.kw_union,
+        "use" => TokenKind.kw_use,
+        "catch" => TokenKind.kw_catch,
+        "implicit" => TokenKind.kw_implicit,
+        "itself" => TokenKind.kw_itself,
+        "lambda" => TokenKind.kw_lambda,
+        "let" => TokenKind.kw_let,
+        "quote" => TokenKind.kw_quote,
+        "self" => TokenKind.kw_self_lower,
+        "Self" => TokenKind.kw_self_cap,
+        "var" => TokenKind.kw_var,
+        "as" => TokenKind.kw_as,
+        "async" => TokenKind.kw_async,
+        "await" => TokenKind.kw_await,
+        "break" => TokenKind.kw_break,
+        "continue" => TokenKind.kw_continue,
+        "do" => TokenKind.kw_do,
+        "else" => TokenKind.kw_else,
+        "error" => TokenKind.kw_error,
+        "for" => TokenKind.kw_for,
+        "handles" => TokenKind.kw_handles,
+        "if" => TokenKind.kw_if,
+        "in" => TokenKind.kw_in,
+        "is" => TokenKind.kw_is,
+        "match" => TokenKind.kw_match,
+        "matches" => TokenKind.kw_matches,
+        "ref" => TokenKind.kw_ref,
+        "resume" => TokenKind.kw_resume,
+        "return" => TokenKind.kw_return,
+        "when" => TokenKind.kw_when,
+        "while" => TokenKind.kw_while,
+        "atomic" => TokenKind.kw_atomic,
+        "comptime" => TokenKind.kw_comptime,
+        "defer" => TokenKind.kw_defer,
+        "inline" => TokenKind.kw_inline,
+        "pure" => TokenKind.kw_pure,
+        "spec" => TokenKind.kw_spec,
+        "unsafe" => TokenKind.kw_unsafe,
+        "verified" => TokenKind.kw_verified,
+        "asserts" => TokenKind.kw_asserts,
+        "assumes" => TokenKind.kw_assumes,
+        "decreases" => TokenKind.kw_decreases,
+        "dyn" => TokenKind.kw_dyn,
+        "ensures" => TokenKind.kw_ensures,
+        "exists" => TokenKind.kw_exists,
+        "forall" => TokenKind.kw_forall,
+        "invariant" => TokenKind.kw_invariant,
+        "lift" => TokenKind.kw_lift,
+        "outcomes" => TokenKind.kw_outcomes,
+        "predicate" => TokenKind.kw_predicate,
+        "refines" => TokenKind.kw_refines,
+        "requires" => TokenKind.kw_requires,
+        "where" => TokenKind.kw_where,
+        "and" => TokenKind.kw_and,
+        "false" => TokenKind.kw_false,
+        "not" => TokenKind.kw_not,
+        "null" => TokenKind.kw_null,
+        "or" => TokenKind.kw_or,
+        "true" => TokenKind.kw_true,
+        "undefined" => TokenKind.kw_undefined,
+        "Fn" => TokenKind.kw_fn_cap,
+        "axiom" => TokenKind.kw_axiom,
+        "extend" => TokenKind.kw_extend,
+        "ghost" => TokenKind.kw_ghost,
+        "lemma" => TokenKind.kw_lemma,
+        "opaque" => TokenKind.kw_opaque,
+        "opens" => TokenKind.kw_opens,
+        "static" => TokenKind.kw_static,
+        _ => null,
+    }
+}
+
+impl TokenKind {
+    pub pure fn is_separated_op(self) -> bool {
+        self match {
+            .sep_plus or .sep_minus or .sep_star or .sep_slash or .sep_percent or .sep_lt or .sep_gt => true,
+            _ => false,
+        }
+    }
+
+    pub pure fn is_eof(self) -> bool = self == TokenKind.eof;
+}

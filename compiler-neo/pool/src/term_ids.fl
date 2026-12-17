@@ -1,0 +1,198 @@
+{-
+    `luna_pool.term_ids` — 8+24 通道编码 `TermId`、两层 `TypeRef { core, env }` 与全 72 种 `RawTermTag`。
+
+    核心不变量（严格对齐 `docs/compilation/fcu-architecture/01-semantic-pool.md` 与 `AGENTS.md` §5）：
+    - `TermId(u32)` 布局：`[lane: 8 | local_idx: 24]`
+      * `lane 0, idx 0..64`：全局预驻留原语与热点常量（O(1) 零访存识别）；
+      * `lane 0..=127`：主线程与工作线程局部 `PoolLocal`（无锁追加）；
+      * `lane 128..=254`：只读 `mmap` `.flimg` 上游镜像通道；
+      * `lane 255`：哨兵（`u32.MAX` 为 `OptionCase` niche）。
+    - `SemanticPool` 中**不存在 `Meta` 标签**：类型层面静态保证活动推断变量绝不泄露进全局池。
+    - 严禁为 `Tuple` 或 `meta.List<Type>` 设专用标签：二者一律走通用 `NORMAL_FORM_TYPE`（15）
+      与 `VAL_NOMINAL`（60），且范式头永不展开（`Identity<T> != T`）。
+    - `TypeRef { core: TermId, env: RuntimeEnvId }` 的 `Eq`/`Hash` 必须同时比较 `core` 与 `env`；
+      共享 `core` 绝不意味着完整类型相等。
+-}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub struct TermId {
+    raw: u32,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for TermId;
+
+impl Send for TermId {}
+
+impl Sync for TermId {}
+
+unsafe impl OptionCase for TermId {
+    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+    unsafe fn option_case_null() -> Self = TermId { raw: u32.MAX }
+}
+
+impl TermId {
+    pub const PREINTERNED_COUNT: u32 = 64u32;
+    pub const FIRST_MMAP_LANE: u8 = 128u8;
+    pub const SENTINEL_LANE: u8 = 255u8;
+
+    -- 预驻留高频原语类型与常量（lane 0, idx 0..64）
+    pub const TY_TYPE: Self = Self { raw: 0u32 }
+    pub const TY_VOID: Self = Self { raw: 1u32 }
+    pub const TY_NORETURN: Self = Self { raw: 2u32 }
+    pub const TY_ANY: Self = Self { raw: 3u32 }
+    pub const TY_BOOL: Self = Self { raw: 4u32 }
+    pub const TY_CHAR: Self = Self { raw: 5u32 }
+    pub const TY_STR: Self = Self { raw: 6u32 }
+    pub const TY_SYMBOL: Self = Self { raw: 7u32 }
+    pub const TY_I8: Self = Self { raw: 8u32 }
+    pub const TY_I16: Self = Self { raw: 9u32 }
+    pub const TY_I32: Self = Self { raw: 10u32 }
+    pub const TY_I64: Self = Self { raw: 11u32 }
+    pub const TY_I128: Self = Self { raw: 12u32 }
+    pub const TY_ISIZE: Self = Self { raw: 13u32 }
+    pub const TY_U8: Self = Self { raw: 14u32 }
+    pub const TY_U16: Self = Self { raw: 15u32 }
+    pub const TY_U32: Self = Self { raw: 16u32 }
+    pub const TY_U64: Self = Self { raw: 17u32 }
+    pub const TY_U128: Self = Self { raw: 18u32 }
+    pub const TY_USIZE: Self = Self { raw: 19u32 }
+    pub const TY_F16: Self = Self { raw: 20u32 }
+    pub const TY_BF16: Self = Self { raw: 21u32 }
+    pub const TY_F32: Self = Self { raw: 22u32 }
+    pub const TY_F64: Self = Self { raw: 23u32 }
+    pub const TY_MEMORY_VIEW: Self = Self { raw: 24u32 }
+    pub const TY_MEMORY_EFFECT: Self = Self { raw: 25u32 }
+    pub const VAL_UNIT: Self = Self { raw: 32u32 }
+    pub const VAL_FALSE: Self = Self { raw: 33u32 }
+    pub const VAL_TRUE: Self = Self { raw: 34u32 }
+    pub const VAL_INT_0: Self = Self { raw: 35u32 }
+    pub const VAL_INT_1: Self = Self { raw: 36u32 }
+    pub const VAL_EMPTY_STR: Self = Self { raw: 37u32 }
+
+    pub pure fn pack(lane: u8, local_idx: u32) -> ?Self {
+        return null while lane == Self.SENTINEL_LANE or local_idx >= 16_777_216u32;
+        let bits = (lane.as(u32) * 16_777_216u32) + local_idx;
+        Self { raw: bits }
+    }
+
+    pub pure fn from_raw(raw: u32) -> ?Self {
+        return null while raw == u32.MAX;
+        Self { raw: raw }
+    }
+
+    pub pure fn lane(self) -> u8 = self.raw'bitvec[24..32].as(u8);
+    pub pure fn local_idx(self) -> u32 = self.raw'bitvec[0..24].as(u32);
+    pub pure fn is_preinterned(self) -> bool = self.raw < Self.PREINTERNED_COUNT;
+    pub pure fn is_mmap_lane(self) -> bool = self.lane() >= Self.FIRST_MMAP_LANE and self.lane() < Self.SENTINEL_LANE;
+    pub pure fn raw_u32(self) -> u32 = self.raw;
+}
+
+pub struct RuntimeEnvId {
+    raw: u32,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for RuntimeEnvId;
+
+impl Send for RuntimeEnvId {}
+
+impl Sync for RuntimeEnvId {}
+
+unsafe impl OptionCase for RuntimeEnvId {
+    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+    unsafe fn option_case_null() -> Self = RuntimeEnvId { raw: u32.MAX }
+}
+
+impl RuntimeEnvId {
+    pub const EMPTY: Self = Self { raw: 0u32 }
+
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == u32.MAX;
+        Self { raw: raw }
+    }
+
+    pub pure fn is_empty(self) -> bool = self.raw == 0u32;
+    pub pure fn raw_u32(self) -> u32 = self.raw;
+}
+
+pub struct RawTermTag {
+    pub raw: u8,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for RawTermTag;
+
+impl Send for RawTermTag {}
+
+impl Sync for RawTermTag {}
+
+impl RawTermTag {
+    pub const PRIMITIVE: Self = Self { raw: 0u8 }
+    pub const PRIMITIVE_BITVEC: Self = Self { raw: 1u8 }
+    pub const OPTIONAL: Self = Self { raw: 2u8 }
+    pub const POINTER: Self = Self { raw: 3u8 }
+    pub const LIFT: Self = Self { raw: 4u8 }
+    pub const ERROR_QUALIFIED: Self = Self { raw: 5u8 }
+    pub const EFFECT_QUALIFIED: Self = Self { raw: 6u8 }
+    pub const REACHABILITY_QUALIFIED: Self = Self { raw: 7u8 }
+    pub const CLOSURE_QUALIFIED: Self = Self { raw: 8u8 }
+    pub const FUNCTION: Self = Self { raw: 9u8 }
+    pub const NF_FUNCTION: Self = Self { raw: 10u8 }
+    pub const NOMINAL: Self = Self { raw: 11u8 }
+    pub const TRAIT_OBJECT: Self = Self { raw: 12u8 }
+    pub const REFINED: Self = Self { raw: 13u8 }
+    pub const CONTEXTUAL_CODE: Self = Self { raw: 14u8 }
+
+    -- 通用范式头应用（Tuple / meta.List / 用户范式类型统一走此标签，严禁特判！）
+    pub const NORMAL_FORM_TYPE: Self = Self { raw: 15u8 }
+    pub const HOLE: Self = Self { raw: 16u8 }
+    pub const BOUND: Self = Self { raw: 17u8 }
+    pub const RIGID_TYPE: Self = Self { raw: 18u8 }
+    pub const RIGID_VALUE: Self = Self { raw: 19u8 }
+    pub const RIGID_RUNTIME: Self = Self { raw: 20u8 }
+    pub const RUNTIME_GLOBAL: Self = Self { raw: 21u8 }
+    pub const COMPTIME_CALL: Self = Self { raw: 22u8 }
+    pub const ERROR_ROW: Self = Self { raw: 23u8 }
+    pub const EFFECT_ROW: Self = Self { raw: 24u8 }
+    pub const VAL_UNIT: Self = Self { raw: 40u8 }
+    pub const VAL_BOOL: Self = Self { raw: 41u8 }
+    pub const VAL_INT: Self = Self { raw: 42u8 }
+    pub const VAL_FLOAT: Self = Self { raw: 43u8 }
+    pub const VAL_STR: Self = Self { raw: 44u8 }
+    pub const VAL_SYMBOL: Self = Self { raw: 45u8 }
+    pub const VAL_NOMINAL: Self = Self { raw: 60u8 }
+
+    -- 进程内句柄，.flimg 持久化时硬拒绝
+    pub const VAL_STORE_HANDLE: Self = Self { raw: 71u8 }
+}
+
+pub enum Sort {
+    ty,
+    comptime_val,
+    runtime_val,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for Sort;
+
+^attrs.packed.byte
+pub struct TypeRef {
+    pub core: TermId,
+    pub env: RuntimeEnvId,
+}
+
+derive Clone, Copy, Eq, Hash, Debug for TypeRef;
+
+impl Send for TypeRef {}
+
+impl Sync for TypeRef {}
+
+impl TypeRef {
+    pub pure fn pure_core(core: TermId) -> Self {
+        Self { core: core, env: RuntimeEnvId.EMPTY }
+    }
+
+    pub pure fn with_env(core: TermId, env: RuntimeEnvId) -> Self {
+        Self { core: core, env: env }
+    }
+
+    pub pure fn has_runtime_env(self) -> bool = not self.env.is_empty();
+}

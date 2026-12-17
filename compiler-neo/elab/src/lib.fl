@@ -1,0 +1,8 @@
+{-
+    `luna_elab` — 原生代数效应 Elaboration 引擎显式导出入口。
+-}
+pub use candidate.{CandidateOutcome, TrialTx, probe_candidate}
+pub use scheduler.{GoalStep, WakeOutcome, await_fact, resume_goal_step, run_goal_step}
+pub use unit_elab.{ElabEnv, ElabErr, UnitElab, elaborate_decl_sig, elaborate_fn_body}
+
+use tests;

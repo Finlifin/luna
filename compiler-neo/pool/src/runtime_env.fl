@@ -1,0 +1,66 @@
+{-
+    `luna_pool.runtime_env` — 运行时依赖原子、`OpenInstanceKey` 洞规范化与环境交付计划。
+
+    核心不变量（对齐 `docs/compilation/runtime-dependent-types.md` 与 `01-semantic-pool.md`）：
+    - 全局单例身份（如 `std.mem.DefaultAllocator.default`）以 `GlobalRuntimeId` 留在 `core` 中，
+      不占 `RuntimeEnvId`，守住默认分配器零 `AllocErr` 与零本体字段范式。
+    - `OpenInstanceKey` 保留 `GlobalRuntimeId` 原样，将非全局局部/刚性运行时依赖按首次出现序
+      alpha-规范化为 `Hole(0..k)` 并保持别名等价类（`(a1, a1) -> (H0, H0)` vs `(a1, a2) -> (H0, H1)`）。
+    - `EnvironmentAccessPath`（怎么拿到环境）与 `TypeRef`（类型身份）严格分离。
+-}
+use luna_base.{DeclId, ExtraSlice, GlobalRuntimeId}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+use term_ids.{RuntimeEnvId, TermId}
+
+pub enum RuntimeAtomKind {
+    global_singleton,
+    rigid_param,
+    bound_var,
+    local_slot,
+    field_proj,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for RuntimeAtomKind;
+
+pub struct RuntimeAtom {
+    pub kind: RuntimeAtomKind,
+    pub payload_a: u32,
+    pub payload_b: u32,
+}
+
+derive Clone, Copy, Eq, Hash, Debug for RuntimeAtom;
+
+impl Send for RuntimeAtom {}
+
+impl Sync for RuntimeAtom {}
+
+impl RuntimeAtom {
+    pub pure fn global(id: GlobalRuntimeId) -> Self {
+        Self { kind: .global_singleton, payload_a: id.raw_u32(), payload_b: 0u32 }
+    }
+
+    pub pure fn local_slot(slot: u32) -> Self {
+        Self { kind: .local_slot, payload_a: slot, payload_b: 0u32 }
+    }
+}
+
+pub struct OpenInstanceKey {
+    pub owner: DeclId,
+    pub decl_inputs: ExtraSlice,
+    pub ordinary_inputs: ExtraSlice,
+    pub signature: TermId,
+    pub hole_domains: ExtraSlice,
+}
+
+derive Clone, Copy, Eq, Hash, Debug for OpenInstanceKey;
+
+pub enum EnvDeliverySource {
+    omitted_default_global,
+    from_env_param(u16),
+    from_local_addr(u32),
+    from_local_value(u32),
+    from_global_static(GlobalRuntimeId),
+}
+
+derive Clone, Copy, Eq, Debug for EnvDeliverySource;

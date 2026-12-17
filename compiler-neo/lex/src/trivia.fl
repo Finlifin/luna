@@ -1,0 +1,50 @@
+{-
+    `luna_lex.trivia` — 100% 无损 Trivia 表示（空白、换行、行注释、文档注释、`--%` 格式化指令、嵌套块注释）。
+
+    设计说明：
+    - 修复 Stage-0 `compiler/lex` 静默丢弃 `--` 行注释导致 `fmt` 需维护 1,800 行平行扫描器、
+      LSP 丢失注释语义高亮与文档提取的缺陷。
+    - 每个显著 token 挂接独立的 `leading_trivia: ExtraSlice` 与 `trailing_trivia: ExtraSlice`
+      区间（索引至 `TokenStream.trivia` 扁平数组），编译器前端热路径零拷贝跳过，`fmt` 与 `lsp`
+      按需零成本读取。
+-}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub enum TriviaKind {
+    whitespace,
+    newline,
+    line_comment,
+    doc_comment,
+    fmt_directive,
+    block_comment,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for TriviaKind;
+
+impl Send for TriviaKind {}
+
+impl Sync for TriviaKind {}
+
+pub struct TriviaPiece {
+    pub kind: TriviaKind,
+    pub start: u32,
+    pub len: u32,
+}
+
+derive Clone, Copy, Eq, Debug for TriviaPiece;
+
+impl Send for TriviaPiece {}
+
+impl Sync for TriviaPiece {}
+
+impl TriviaPiece {
+    pub pure fn end(self) -> u32 = self.start.saturating_add(self.len);
+
+    pub pure fn is_comment(self) -> bool {
+        self.kind match {
+            .line_comment or .doc_comment or .fmt_directive or .block_comment => true,
+            _ => false,
+        }
+    }
+}

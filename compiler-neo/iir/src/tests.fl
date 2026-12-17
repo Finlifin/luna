@@ -1,0 +1,10 @@
+use keys.RuntimeEnvShapeId;
+use std.prelude.*;
+use unit.{BehaviorAttributes, IirInstId, PointerParamAttrs}
+
+test iir_compact_layouts {
+    std.panic.assert_eq(Type.size_of(?IirInstId), 4usize);
+    std.panic.assert_eq(Type.size_of(?RuntimeEnvShapeId), 4usize);
+    std.panic.assert_eq(Type.size_of(PointerParamAttrs), 1usize);
+    std.panic.assert_eq(Type.size_of(BehaviorAttributes), 1usize);
+}

@@ -1,0 +1,8 @@
+{-
+    `luna_syntax` — 语法树与解析器显式导出入口。
+-}
+pub use ast.{AstId, AstTag, AstTree, RawAstTag, TopLevelEntry}
+pub use parser.{ParseBoundary, ParseCheckpoint, ParseConfig, compute_top_level_hashes, dump_ast_sexpr, parse_file, reparse_top_level_range}
+pub use views.{AstBinaryView, AstNodeView, AstViewPayload, AstViewTag}
+
+use tests;

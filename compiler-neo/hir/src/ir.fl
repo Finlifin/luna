@@ -1,0 +1,366 @@
+{-
+    `luna_hir.ir` — 单文件扁平 SoA `FileHir`、全 13 种专用 Take View 与统一 `HirOwnerRecord`。
+
+    设计说明（对齐 `docs/compilation/syntax-and-hir.md` 与 `incremental-architecture.md`）：
+    - 彻底取消整包 `hir::Package` 合并：每个文件独立产出 `FileHir`，送入 `Fcu` 后立即释放。
+    - 彻底消除 Stage-0 `hir::Package` 上堆砌的 27 张散落旁路 HashMap 与重复 TODO 变体
+      （如与 `InlineControl` 重复的 `InlineIf`/`InlineMatch`/`InlineFor`）：
+      所有声明级元数据统一归入 `HirOwnerRecord`。
+    - 全部 13 种 `expr'view` 在进入 HIR 时即定型为专用 `HirTakeViewKind`，绝不保留通用字符串投影；
+      `tag'intrinsic(args).as(T)` 的显式输出类型在 lowering 时保持邻接融合。
+    - 分离 Stage-5 `header_hash` 与 `body_hash` 并在 `is_transparent_body` 标记不透明/透明体分流。
+-}
+use luna_base.{DeclId, Digest128, ExtraSlice, FnModifiers, ItemRelSpan, ModuleId, PackageId, SymId, Visibility}
+use source_map.FileId;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub struct HirExprId {
+    raw: u32,
+}
+
+pub struct HirPatId {
+    raw: u32,
+}
+
+pub struct HirItemId {
+    raw: u32,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for HirExprId;
+derive Clone, Copy, Eq, Ord, Hash, Debug for HirPatId;
+derive Clone, Copy, Eq, Ord, Hash, Debug for HirItemId;
+
+impl Send for HirExprId {}
+
+impl Sync for HirExprId {}
+
+impl Send for HirPatId {}
+
+impl Sync for HirPatId {}
+
+impl Send for HirItemId {}
+
+impl Sync for HirItemId {}
+
+unsafe impl OptionCase for HirExprId {
+    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+    unsafe fn option_case_null() -> Self = HirExprId { raw: u32.MAX }
+}
+
+unsafe impl OptionCase for HirPatId {
+    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+    unsafe fn option_case_null() -> Self = HirPatId { raw: u32.MAX }
+}
+
+unsafe impl OptionCase for HirItemId {
+    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+    unsafe fn option_case_null() -> Self = HirItemId { raw: u32.MAX }
+}
+
+impl HirExprId {
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == u32.MAX;
+        Self { raw: raw }
+    }
+
+    pub pure fn raw_u32(self) -> u32 = self.raw;
+    pub pure fn index(self) -> usize = self.raw.as(usize);
+}
+
+impl HirPatId {
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == u32.MAX;
+        Self { raw: raw }
+    }
+
+    pub pure fn raw_u32(self) -> u32 = self.raw;
+    pub pure fn index(self) -> usize = self.raw.as(usize);
+}
+
+impl HirItemId {
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == u32.MAX;
+        Self { raw: raw }
+    }
+
+    pub pure fn raw_u32(self) -> u32 = self.raw;
+    pub pure fn index(self) -> usize = self.raw.as(usize);
+}
+
+-- 全部 13 种源码级 Take View（零通用字符串投影）
+pub enum HirTakeViewKind {
+    builtin_sym,          -- .sym'builtin（仅 6 内置包绑定层）
+    take_old,             -- x'old
+    take_cell,            -- x'cell
+    take_ref_cell,        -- p'refcell / p'refcell(range)
+    take_tuple_enumerate, -- t'tuple_enumerate
+    take_tuple_indexed,   -- t'tuple_indexed
+    take_intrinsic,       -- tag'intrinsic(args)[.as(T)]
+    take_attribute,       -- x'attribute
+    take_tag_name,        -- x'tag_name
+    take_bitvec,          -- x'bitvec
+    type_of,              -- x'type
+    multi_deref,          -- p'multi_deref
+    dst_deref,            -- p'dst_deref
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for HirTakeViewKind;
+
+pub enum HirItemTag {
+    invalid,
+    fn_def,
+    fn_decl,
+    fn_template_inst,
+    test_template_inst,
+    case_def,
+    effect_def,
+    effect_group,
+    assoc_decl,
+    struct_def,
+    enum_def,
+    union_def,
+    mod_def,
+    impl_def,
+    trait_def,
+    deriver_def,
+    derive_def,
+    typealias_def,
+    newtype_def,
+    use_stmt,
+    impl_use_stmt,
+    const_def,
+    static_def,
+    predicate_def,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for HirItemTag;
+
+pub enum HirExprTag {
+    invalid,
+
+    -- Bindings & paths
+    path,
+    resolved_def,
+    resolved_local,
+    resolved_param,
+    resolved_clause_param,
+    self_value,
+
+    -- Literals & staging
+    lit,
+    lit_conv,
+    code_quote,
+    code_pat_quote,
+    code_splice,
+    ctx_expr_ty,
+    ctx_pat_ty,
+    defer_expr,
+    null_val,
+    undef_val,
+    unit_val,
+
+    -- Calls, composites & operators
+    call,
+    ext_call,
+    nf_call,
+    index_expr,
+    range_expr,
+    projection,
+    tuple_expr,
+    list_expr,
+    object_expr,
+    closure,
+    refer,
+    deref,
+    cast_expr,
+    dyn_cast,
+    binary,
+    unary,
+
+    -- Control, effects, errors & verification
+    if_expr,
+    when_expr,
+    block_expr,
+    unsafe_block,
+    comptime_block,
+    loop_expr,
+    match_expr,
+    for_expr,
+    inline_control,
+    return_expr,
+    resume_expr,
+    break_expr,
+    continue_expr,
+    effect_req,
+    await_expr,
+    effect_handle,
+    handler_use,
+    error_new,
+    error_prop,
+    error_handle,
+    opt_prop,
+    assign,
+    assign_op,
+    let_stmt,
+    semi_stmt,
+    assumes_stmt,
+    asserts_stmt,
+    invariant_stmt,
+    decreases_stmt,
+
+    -- Type expressions & propositions
+    ty_ptr,
+    ty_closure,
+    ty_opt,
+    ty_dyn,
+    ty_lift,
+    ty_fn,
+    ty_nf_fn,
+    ty_reach,
+    ty_err,
+    ty_eff,
+    ty_refined,
+    ty_self,
+    trait_bound,
+
+    -- Take view & attributes
+    take_view,
+    attributed,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for HirExprTag;
+
+pub enum HirPatTag {
+    invalid,
+    wild,
+    binding,
+    const_pat,
+    comptime_pat,
+    projection,
+    tuple_pat,
+    list_pat,
+    struct_pat,
+    app_tuple,
+    app_struct,
+    nf_pat,
+    opt_some,
+    opt_null,
+    err_ok,
+    err_err,
+    or_pat,
+    concat_pat,
+    range_pat,
+    guard_pat,
+    then_pat,
+    typed_pat,
+    handler_bind,
+    not_pat,
+    ref_pat,
+    bitvec_pat,
+    async_pat,
+    code_splice,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for HirPatTag;
+
+pub struct HirOwnerRecord {
+    pub decl_id: DeclId,
+    pub item_id: HirItemId,
+    pub item_tag: HirItemTag,
+    pub name: SymId,
+    pub module: ModuleId,
+    pub lexical_parent: ?DeclId,
+    pub visibility: Visibility,
+    pub modifiers: FnModifiers,
+    pub named_impl_or_derive: ?SymId,
+    pub is_transparent_body: bool,
+    pub header_hash: Digest128,
+    pub body_hash: Digest128,
+    pub attrs: ExtraSlice,
+    pub configs: ExtraSlice,
+}
+
+derive Clone, Copy, Eq, Debug for HirOwnerRecord;
+
+pub struct FileHir
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub pkg: PackageId,
+    pub file: FileId,
+    pub module: ModuleId,
+    owners: Vec<HirOwnerRecord, .A = A, .allocator = allocator>,
+    expr_tags: Vec<HirExprTag, .A = A, .allocator = allocator>,
+    expr_data: Vec<u64, .A = A, .allocator = allocator>,
+    pat_tags: Vec<HirPatTag, .A = A, .allocator = allocator>,
+    pat_data: Vec<u64, .A = A, .allocator = allocator>,
+    extra: Vec<u32, .A = A, .allocator = allocator>,
+    expr_spans: Vec<ItemRelSpan, .A = A, .allocator = allocator>,
+    pat_spans: Vec<ItemRelSpan, .A = A, .allocator = allocator>,
+}
+
+impl FileHir<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn owners_view(*self) -> MemoryView {
+        self.owners.buffer()
+    }
+
+    pub fn new(pkg: PackageId, file: FileId, module: ModuleId) -> Self {
+        Self {
+            pkg: pkg,
+            file: file,
+            module: module,
+            owners: Vec<HirOwnerRecord, .A = A, .allocator = alloc>.new(),
+            expr_tags: Vec<HirExprTag, .A = A, .allocator = alloc>.new(),
+            expr_data: Vec<u64, .A = A, .allocator = alloc>.new(),
+            pat_tags: Vec<HirPatTag, .A = A, .allocator = alloc>.new(),
+            pat_data: Vec<u64, .A = A, .allocator = alloc>.new(),
+            extra: Vec<u32, .A = A, .allocator = alloc>.new(),
+            expr_spans: Vec<ItemRelSpan, .A = A, .allocator = alloc>.new(),
+            pat_spans: Vec<ItemRelSpan, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn owner_count(*self) -> usize = self.owners.len();
+    pub fn expr_count(*self) -> usize = self.expr_tags.len();
+    pub fn expr_tag(*self, id: HirExprId) -> ?HirExprTag = self.expr_tags.get(id.index());
+    pub fn expr_raw_data(*self, id: HirExprId) -> ?u64 = self.expr_data.get(id.index());
+    pub fn owners_slice(*self) -> &self.owners_view() Slice<HirOwnerRecord> = self.owners.as_slice();
+
+    pub fn try_push_expr(*self, tag: HirExprTag, data: u64, span: ItemRelSpan) -> !AllocErr HirExprId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.expr_tags.buffer(), self.expr_data.buffer(), self.expr_spans.buffer(), .heap)
+                and system(),
+    {
+        let idx = self.expr_tags.len();
+        let id? = HirExprId.new(idx.as(u32)) else { return error AllocErr.OutOfMemory; }
+        self.expr_tags.try_push(tag)!;
+        self.expr_data.try_push(data)!;
+        self.expr_spans.try_push(span)!;
+        id
+    }
+
+    pub fn push_expr(*self, tag: HirExprTag, data: u64, span: ItemRelSpan) -> !DecideAllocErr(alloc) HirExprId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.expr_tags.buffer(), self.expr_data.buffer(), self.expr_spans.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_push_expr(tag, data, span))
+    }
+}

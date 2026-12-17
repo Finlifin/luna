@@ -1,0 +1,31 @@
+{-
+    `luna_iir` — 高阶具体 IIR、独立优化管线与后端无关 `CodegenBackend` 显式导出入口。
+-}
+pub use keys.{EnvAbiKind, MonoKey, PhysicalCodegenKey, RuntimeEnvShapeId}
+pub use pipeline.{
+    ArtifactKind,
+    CguKind,
+    CguUnit,
+    CodegenBackend,
+    CodegenConfig,
+    DebugLevel,
+    IirVerifyErr,
+    LtoMode,
+    run_iir_opt_passes,
+    verify_iir_unit,
+}
+pub use unit.{
+    BehaviorAttributes,
+    CallConv,
+    FunctionLinkAttrs,
+    IirInstId,
+    IirInstView,
+    IirInstViewPayload,
+    IirInstViewTag,
+    IirParam,
+    IirUnit,
+    PointerParamAttrs,
+    RawIirOp,
+}
+
+use tests;

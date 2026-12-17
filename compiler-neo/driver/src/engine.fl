@@ -1,0 +1,64 @@
+{-
+    `luna_driver.engine` — 统一有状态驱动引擎（热缓存、VFS Overlay、锁文件与链接器协调）。
+
+    核心契约（对齐 Stage-0 `compiler/luna` 与 `docs/compilation/incremental-queries.md`）：
+    - `luna.lock` v1 校验（含 `@builtin.include_str`/`include_bytes` 追踪文件）与漂移诊断；
+    - 内容寻址 `.flimg` v4 / `.flres` / `.flobj` / `.flbc` 磁盘缓存（损坏自动驱逐重试、`--no-cache`
+      RAII 临时目录清理、`clean` 永不跟随符号链接）；
+    - `luna test` 共享依赖库 `libflurry_deps_<hash16>.so` 复用 + 子进程隔离测试运行；
+    - 跨平台链接驱动（Linux/macOS `lld`/`cc` + `-Wl,-z,now`、Windows `zig cc`、Wasm）。
+-}
+use luna_backend_llvm.LlvmBackend;
+use luna_base.Digest256;
+use requests.{DriverCommand, DriverErr, DriverResponse, SessionOptions}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.prelude.*;
+
+pub enum LockDriftKind {
+    missing_package,
+    extra_package,
+    version_mismatch,
+    field_mismatch,
+    dependencies_changed,
+    checksum_mismatch,
+}
+
+derive Clone, Copy, Eq, Debug for LockDriftKind;
+
+pub struct DriverEngine
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub options: SessionOptions,
+    pub backend: LlvmBackend,
+    cache_dir: ?String<.A = A, .allocator = allocator>,
+    sysroot_dir: ?String<.A = A, .allocator = allocator>,
+}
+
+impl DriverEngine<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new(options: SessionOptions) -> Self {
+        Self { options: options, backend: LlvmBackend.new(), cache_dir: null, sysroot_dir: null }
+    }
+
+    -- TODO(luna-impl): 接通 18 种 DriverCommand 全链路执行、热会话复用与增量失效
+    pub fn execute(*self, cmd: DriverCommand, input_path: str) -> !DecideAllocErr(alloc) !DriverErr DriverResponse<.A = A, .allocator = alloc> {
+        let _ = cmd;
+        let _ = input_path;
+        builtin.control.runtime_abort()
+    }
+
+    -- TODO(luna-impl): 文件变更推送（驱动 LSP / serve rpc 沿五级增量漏斗标脏）
+    pub fn notify_files_changed(*self, paths: Slice<str>) {
+        let _ = paths;
+    }
+
+    -- TODO(luna-impl): 清理热会话与内存缓存
+    pub fn clear_cache(*self) {}
+}

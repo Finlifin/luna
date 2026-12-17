@@ -1,0 +1,194 @@
+{-
+    `luna_base.modifiers` — 一等类型化修饰符、可见性、阶段、纯度与空白分隔算符后缀。
+
+    输入/输出：
+    - 彻底取代 Stage-0 的 `AttributeSetTrue("__flurry_kw_*")` 魔法字符串技巧：
+      `FnModifiers`（2B `^attrs.packed.bit`）、`Visibility`、`StagePhase`、`PurityTier`、
+      `SafetyLevel`、`EffectFlavor` 贯穿 AST / HIR / FCU / Verify / IIR。
+    - `OpPostfix`（5B `^attrs.packed.byte`）：编码空白分隔二元算符的 0..=4 字节后缀
+      （合法字符集 13 个：`<>-+/*%^&!#.|`），与 `docs/grammar/index.md` 严格对齐。
+-}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub enum Visibility {
+    public,
+    package,
+    private_vis,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for Visibility;
+
+impl Send for Visibility {}
+
+impl Sync for Visibility {}
+
+pub enum StagePhase {
+    runtime_phase,
+    comptime_phase,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for StagePhase;
+
+impl Send for StagePhase {}
+
+impl Sync for StagePhase {}
+
+pub enum PurityTier {
+    p0,
+    p1,
+    p2,
+    p3,
+    p4,
+    p5,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for PurityTier;
+
+impl Send for PurityTier {}
+
+impl Sync for PurityTier {}
+
+pub enum SafetyLevel {
+    safe_lvl,
+    verified_lvl,
+    unsafe_lvl,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for SafetyLevel;
+
+impl Send for SafetyLevel {}
+
+impl Sync for SafetyLevel {}
+
+pub enum EffectFlavor {
+    direct_passing,
+    direct,
+    capturing,
+    async_eff,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for EffectFlavor;
+
+impl Send for EffectFlavor {}
+
+impl Sync for EffectFlavor {}
+
+^attrs.packed.bit
+pub struct FnModifiers {
+    pub is_pure: bool,
+    pub is_comptime: bool,
+    pub is_inline: bool,
+    pub is_unsafe: bool,
+    pub is_spec: bool,
+    pub is_verified: bool,
+    pub is_atomic: bool,
+    pub is_async: bool,
+    pub is_quote: bool,
+    pub is_open: bool,
+    pub _reserved: u6,
+}
+
+impl Clone for FnModifiers {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for FnModifiers {}
+
+impl Eq for FnModifiers {
+    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u16) == other.*'bitvec.as(u16);
+}
+
+impl Send for FnModifiers {}
+
+impl Sync for FnModifiers {}
+
+impl FnModifiers {
+    pub const NONE: Self = Self {
+        is_pure: false,
+        is_comptime: false,
+        is_inline: false,
+        is_unsafe: false,
+        is_spec: false,
+        is_verified: false,
+        is_atomic: false,
+        is_async: false,
+        is_quote: false,
+        is_open: false,
+        _reserved: 0u6,
+    }
+
+    pub pure fn to_u16(self) -> u16 = self'bitvec.as(u16);
+
+    pub pure fn is_transparent_body(self) -> bool {
+        self.is_comptime or self.is_quote or self.is_inline
+    }
+}
+
+pub pure comptime fn is_op_postfix_byte(b: u8) -> bool {
+    -- 13 allowed ASCII chars: < > - + / * % ^ & ! # . |
+    b == 0x3Cu8
+        or b == 0x3Eu8
+        or b == 0x2Du8
+        or b == 0x2Bu8
+        or b == 0x2Fu8
+        or b == 0x2Au8
+        or b == 0x25u8
+        or b == 0x5Eu8
+        or b == 0x26u8
+        or b == 0x21u8
+        or b == 0x23u8
+        or b == 0x2Eu8
+        or b == 0x7Cu8
+}
+
+pub pure fn is_valid_op_postfix_byte(b: u8) -> bool {
+    b == 0x3Cu8
+        or b == 0x3Eu8
+        or b == 0x2Du8
+        or b == 0x2Bu8
+        or b == 0x2Fu8
+        or b == 0x2Au8
+        or b == 0x25u8
+        or b == 0x5Eu8
+        or b == 0x26u8
+        or b == 0x21u8
+        or b == 0x23u8
+        or b == 0x2Eu8
+        or b == 0x7Cu8
+}
+
+pub struct OpPostfix {
+    pub bytes: Array<u8, 4usize>,
+    pub len: u8,
+}
+
+derive Clone, Copy, Eq, Hash, Debug for OpPostfix;
+
+impl Send for OpPostfix {}
+
+impl Sync for OpPostfix {}
+
+impl OpPostfix {
+    pub const EMPTY: Self = Self { bytes: [0u8, 0u8, 0u8, 0u8], len: 0u8 }
+
+    pub fn from_bytes(raw: Slice<u8>) -> ?Self {
+        let n = raw.len();
+        return null while n > 4usize;
+        var out = [0u8, 0u8, 0u8, 0u8];
+        for i in 0usize..n {
+            let b? = raw.get(i) else { return null; }
+            return null while not is_valid_op_postfix_byte(b);
+            out[i].* = b;
+        }
+        Self { bytes: out, len: n.as(u8) }
+    }
+
+    pub pure fn is_empty(self) -> bool = self.len == 0u8;
+    pub pure fn len_usize(self) -> usize = self.len.as(usize);
+
+    pub fn byte_at(self, idx: usize) -> ?u8 {
+        return null while idx >= self.len.as(usize);
+        self.bytes[idx].*
+    }
+}

@@ -1,0 +1,150 @@
+{-
+    `luna_driver.requests` — CLI / `serve rpc` / `serve packages-v1` / `lsp` / `mcp` 共享的统一请求/响应契约。
+
+    核心架构（消除 Stage-0 在 `main.rs`/`anar`/`mcp`/`serve_rpc` 中重复编排与双分析器分裂）：
+    - 所有前端仅做传输编解码与展示渲染，全部语义与构建请求经 `DriverEngine.execute(req)` 进入同一流水线。
+    - 完整对齐 Stage-0 全功能面：`check`、`build`、`run`、`test`、`comptime`、`dump`、`fmt`、
+      `outline`、`query`、`inspect`、`expand`、`eval`、`rename`、`explain`、包管理（`init`/`new`/`add`/
+      `tree`/`lock`/`metadata`/`clean`）、`demangle`、`symbolize` 与 `lsp_semantics`。
+-}
+use luna_base.{BuildMode, CompilerDiag, TargetSpec}
+use luna_iir.{ArtifactKind, DebugLevel}
+use std.mem.{Allocator, DefaultAllocator}
+use std.prelude.*;
+
+pub enum OutputFormat {
+    text,
+    json,
+    jsonl,
+    concise,
+}
+
+derive Clone, Copy, Eq, Debug for OutputFormat;
+
+pub enum DumpStage {
+    ast,
+    hir,
+    iir,
+    llvm,
+    asm,
+}
+
+derive Clone, Copy, Eq, Debug for DumpStage;
+
+pub enum QueryKind {
+    symbol_q,
+    def_q,
+    refs_q,
+    impls_q,
+    type_q,
+}
+
+derive Clone, Copy, Eq, Debug for QueryKind;
+
+pub enum InspectKind {
+    item_insp,
+    verify_insp,
+}
+
+derive Clone, Copy, Eq, Debug for InspectKind;
+
+pub enum EvalMode {
+    comptime_eval,
+    runtime_eval,
+    layout_eval,
+}
+
+derive Clone, Copy, Eq, Debug for EvalMode;
+
+pub enum PkgOpKind {
+    init_pkg,
+    new_pkg,
+    add_dep,
+    tree_view,
+    lock_file,
+    metadata_view,
+    clean_cache,
+}
+
+derive Clone, Copy, Eq, Debug for PkgOpKind;
+
+pub enum DriverErr {
+    InvalidRequest,
+    ManifestError,
+    LockDriftDetected,
+    SysrootNotFound,
+    CompilationFailed,
+    LinkFailed,
+    CacheCorrupted,
+    IoFailed,
+}
+
+derive Clone, Copy, Eq, Debug for DriverErr;
+
+pub struct SessionOptions {
+    pub target: TargetSpec,
+    pub build_mode: BuildMode,
+    pub opt_level: u8,
+    pub debug: DebugLevel,
+    pub separate_debug: bool,
+    pub workspace_all: bool,
+    pub locked: bool,
+    pub no_cache: bool,
+    pub no_sysroot: bool,
+    pub jobs: u16,
+    pub format: OutputFormat,
+}
+
+derive Clone, Copy, Eq, Debug for SessionOptions;
+
+impl SessionOptions {
+    pub pure fn default_options() -> Self {
+        Self {
+            target: TargetSpec.host_x86_64_linux(),
+            build_mode: .debug,
+            opt_level: 0u8,
+            debug: .none,
+            separate_debug: false,
+            workspace_all: false,
+            locked: false,
+            no_cache: false,
+            no_sysroot: false,
+            jobs: 0u16,
+            format: .text,
+        }
+    }
+}
+
+pub enum DriverCommand {
+    check_cmd,
+    build_cmd(ArtifactKind),
+    run_cmd,
+    test_cmd,
+    comptime_cmd,
+    dump_cmd(DumpStage),
+    format_cmd,
+    outline_cmd,
+    query_cmd(QueryKind),
+    inspect_cmd(InspectKind),
+    expand_cmd,
+    eval_cmd(EvalMode),
+    rename_cmd,
+    explain_cmd,
+    pkg_op_cmd(PkgOpKind),
+    demangle_cmd,
+    symbolize_cmd,
+    lsp_semantics_cmd,
+}
+
+derive Clone, Copy, Eq, Debug for DriverCommand;
+
+pub struct DriverResponse
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub exit_code: i32,
+    pub payload: String<.A = A, .allocator = allocator>,
+    pub diagnostics: Vec<CompilerDiag<>, .A = A, .allocator = allocator>,
+}

@@ -1,0 +1,56 @@
+{-
+    `luna_pool.worlds` — 与 `RuntimeEnvId` 解耦的 `LayoutWorld` 与 `TypeIdWorld` 纯接口。
+
+    核心不变量（对齐 `01-semantic-pool.md`）：
+    - `LayoutWorld.layout_of(core)` 只接收 `core: TermId`（与 `env` 解耦），保证不同运行时依赖实例
+      共享同一本体布局缓存。
+    - `TypeIdWorld.abi_type_id(ty)` 拒绝非全局 `env != RuntimeEnvId.EMPTY`（报 `NonGlobalRuntimeOrigin`），
+      全局单例（如 `DefaultAllocator.default`）以稳定摘要参与 128-bit Merkle ABI 指纹。
+-}
+use luna_base.{Digest128, ExtraSlice}
+use std.prelude.*;
+use term_ids.{TermId, TypeRef}
+
+pub enum NicheKind {
+    none,
+    bool_niche,
+    non_zero,
+    u32_max,
+    option_case_custom,
+}
+
+derive Clone, Copy, Eq, Debug for NicheKind;
+
+pub struct TypeLayout {
+    pub size: u64,
+    pub align: u32,
+    pub niche: NicheKind,
+    pub fields: ExtraSlice,
+    pub is_zst: bool,
+}
+
+derive Clone, Copy, Eq, Debug for TypeLayout;
+
+pub enum LayoutErr {
+    UnsizedType,
+    RecursiveByValueCycle,
+    LayoutOverflow,
+    UnsupportedIncompleteType,
+}
+
+derive Clone, Copy, Eq, Debug for LayoutErr;
+
+pub enum TypeIdErr {
+    NonGlobalRuntimeOrigin,
+    IncompleteType,
+}
+
+derive Clone, Copy, Eq, Debug for TypeIdErr;
+
+pub trait LayoutWorld {
+    fn layout_of(*self, core: TermId) -> !LayoutErr TypeLayout;
+}
+
+pub trait TypeIdWorld {
+    fn abi_type_id(*self, ty: TypeRef) -> !TypeIdErr Digest128;
+}

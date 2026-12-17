@@ -1,0 +1,52 @@
+{-
+    `luna_base.effects` — 全编译器共享的横切代数效应与 `direct_passing` 只读环境。
+
+    输入/输出：
+    - `emit_diag`：前端/中端/验证/降码统一诊断发射通道，外层由会话收集器或候选试探 handler 拦截。
+    - `spend_fuel`：求解/展开/解析步数预算记账（耗尽返回 `BudgetErr`，不伪装为类型错误）。
+    - `AmbientBuild`（`^attrs.effects.direct_passing`）：零参数只读目标规格与构建模式，
+      安装时求值一次并直传寄存器，彻底消除 10+ 参数大上下文透传。
+-}
+use diag.CompilerDiag;
+use errors.BudgetErr;
+use std.prelude.*;
+use target_kit.{Architecture, Endian, Environment, ObjectFormat, OperatingSystem}
+
+pub enum BuildMode {
+    debug,
+    release_safe,
+    release_fast,
+    release_small,
+}
+
+derive Clone, Copy, Eq, Hash, Debug for BuildMode;
+
+pub struct TargetSpec {
+    pub arch: Architecture,
+    pub os: OperatingSystem,
+    pub env: Environment,
+    pub object_format: ObjectFormat,
+    pub endian: Endian,
+    pub pointer_bits: u8,
+}
+
+derive Clone, Copy, Eq, Debug for TargetSpec;
+
+impl TargetSpec {
+    pub pure fn host_x86_64_linux() -> Self {
+        Self { arch: .x86_64, os: .linux, env: .gnu, object_format: .elf, endian: .little, pointer_bits: 64u8 }
+    }
+
+    pub pure fn pointer_bytes(self) -> u8 = self.pointer_bits / 8u8;
+}
+
+pub effect emit_diag(diag: CompilerDiag<>);
+
+pub effect spend_fuel(cost: u32) -> !BudgetErr void;
+
+pub effect enum AmbientBuild {
+    ^attrs.effects.direct_passing
+    target() -> TargetSpec,
+    ^attrs.effects.direct_passing
+    mode() -> BuildMode,
+}

@@ -1,7 +1,20 @@
+{-
+    `luna_lex`: Lossless, strongly-typed lexer for Flurry.
+    - Explicit typed `TokenKind` (no coarse `.keyword`/`.punctuation` lump)
+    - Lossless `TriviaPiece` channel (`--`, `---`, `--%`, nested `{- -}`, whitespace, newlines)
+    - First-class string interpolation token stack (eliminates Stage-0's 4x re-scanning)
+    - `^attrs.layout.discrete_tag` byte classification + `pure comptime fn` keyword lookup + `#emit_diag` recovery
+-}
 pub const PACKAGE = {
     namespace: "lang.flurry.compiler",
-    name: "lex",
+    name: "luna_lex",
     version: "0.1.0",
     entry: "src/lib.fl",
-    dependencies: { std: { namespace: "lang.flurry" }, source_map: { path: "../../packages/source_map" } },
+    description: "Lossless strongly-typed lexer with trivia, interpolation mode stack and discrete_tag byte classification",
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        luna_base: { path: "../base" },
+        source_map: { path: "../../packages/source_map" },
+        unicode_kit: { path: "../../packages/unicode_kit" },
+    },
 }

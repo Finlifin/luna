@@ -1,0 +1,23 @@
+{-
+    `luna_verify`: Modular per-AnalUnit FnVerify with 5 composable sub-verifiers
+    (scalar flow, two-graph memory effects & reachability, text regions, affine/linear cleanup,
+    purity & bounded stack) + local Tarjan SCC for private mutual recursion.
+    Produces the 96-byte Pod FnVerificationSummary.
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry.compiler",
+    name: "luna_verify",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    description: "Per-unit FnVerify (flow, memory effects, text regions, affine/linear cleanup, purity/stack)",
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        luna_base: { path: "../base" },
+        luna_pool: { path: "../pool" },
+        luna_body_ir: { path: "../body_ir" },
+        luna_fcu: { path: "../fcu" },
+        luna_resolution: { path: "../resolution" },
+        graph_kit: { path: "../../packages/graph_kit" },
+        dataflow: { path: "../../packages/dataflow" },
+    },
+}

@@ -1,0 +1,53 @@
+use inference.{InferTerm, InferenceArena, MetaId}
+use luna_base.ItemRelSpan;
+use pool.{SemanticPool, TermView}
+use std.prelude.*;
+use term_ids.{RawTermTag, RuntimeEnvId, Sort, TermId, TypeRef}
+
+test term_id_8_24_lanes_and_type_ref_equality {
+    std.panic.assert_eq(Type.size_of(?TermId), 4usize);
+    std.panic.assert_eq(Type.size_of(?RuntimeEnvId), 4usize);
+    std.panic.assert_eq(Type.size_of(TypeRef), 8usize);
+
+    std.panic.assert(TermId.TY_I32.is_preinterned());
+    let mmap_t = TermId.pack(128u8, 42u32).unwrap();
+    std.panic.assert(mmap_t.is_mmap_lane());
+    std.panic.assert_eq(mmap_t.lane(), 128u8);
+    std.panic.assert_eq(mmap_t.local_idx(), 42u32);
+
+    -- Shared core with different RuntimeEnvId MUST NOT compare equal
+    let env1 = RuntimeEnvId.new(1u32).unwrap();
+    let env2 = RuntimeEnvId.new(2u32).unwrap();
+    let t1 = TypeRef.with_env(TermId.TY_U8, env1);
+    let t2 = TypeRef.with_env(TermId.TY_U8, env2);
+    std.panic.assert(t1 != t2);
+}
+
+test term_view_stable_variant_pattern_and_inference_rollback {
+    var pool = SemanticPool<>.new();
+    let opt_i32 = pool.alloc_term(RawTermTag.OPTIONAL, TermId.TY_I32.raw_u32());
+    let view = TermView<pool.ref> { id: opt_i32 }
+    let inner_ok = view match {
+        .optional(inner) => inner == TermId.TY_I32,
+        .primitive(_) => false,
+        .pointer(_) => false,
+        .normal_form(_) => false,
+        .other(_) => false,
+    }
+    std.panic.assert(inner_ok);
+
+    var inf = InferenceArena<>.new();
+    let m0 = inf.fresh_meta(Sort.ty, ItemRelSpan.SYNTHETIC);
+    let mark = inf.checkpoint();
+    let frozen_i32 = inf.try_intern_term(InferTerm.frozen(TypeRef.pure_core(TermId.TY_I32)))! {
+        _ => std.panic.panic("intern failed"),
+    }
+    inf.try_assign(m0, frozen_i32)! {
+        _ => std.panic.panic("assign failed"),
+    }
+    std.panic.assert(inf.solution(m0) matches _?);
+    std.panic.assert_eq(inf.generation(m0), 1u32);
+    inf.rollback(mark);
+    std.panic.assert(inf.solution(m0) matches null);
+    std.panic.assert_eq(inf.generation(m0), 0u32);
+}

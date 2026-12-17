@@ -1,13 +1,10 @@
-use comments;
-use cursor;
-use errors;
-use literals;
-use numbers;
-use scanner;
-use tests;
-use words;
-
-pub use comments.scan_comment;
+{-
+    `luna_lex` — 词法包显式导出入口。
+-}
+pub use bytes.{AsciiByte, is_ascii_ident_continue, is_ascii_ident_start, is_ascii_ws}
 pub use errors.LexErr;
-pub use scanner.{Scanner, Token}
-pub use words.Kind;
+pub use stream.{LexMode, TokenStream, tokenize_file}
+pub use token.{TokenId, TokenKind, lookup_keyword}
+pub use trivia.{TriviaKind, TriviaPiece}
+
+use tests;

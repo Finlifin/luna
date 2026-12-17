@@ -1,0 +1,25 @@
+{-
+    `luna_iir`: Demand-driven monomorphization (MonoKey -> PhysicalCodegenKey), concrete
+    non-SSA flat SoA IirUnit (82 IirOps, strictly separate Error vs Effect ABIs,
+    StableVariantPatternView), 7-invariant verify_iir_unit gate, standalone IIR-to-IIR
+    optimization passes (inline_effects, bitvec_opt, scan_opt), deterministic CguPlan,
+    and backend-agnostic CodegenBackend trait (zero LLVM imports!).
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry.compiler",
+    name: "luna_iir",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    description: "Concrete high-level IirUnit, IIR optimization passes, CguPlan and backend-agnostic CodegenBackend trait",
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        luna_base: { path: "../base" },
+        luna_pool: { path: "../pool" },
+        luna_body_ir: { path: "../body_ir" },
+        luna_fcu: { path: "../fcu" },
+        luna_resolution: { path: "../resolution" },
+        luna_verify: { path: "../verify" },
+        graph_kit: { path: "../../packages/graph_kit" },
+        ordered_map: { path: "../../packages/ordered_map" },
+    },
+}

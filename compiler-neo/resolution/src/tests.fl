@@ -1,0 +1,16 @@
+use overlay.ImplOverlay;
+use ptc.PtcSolver;
+use solver.ResourceTraits;
+use std.prelude.*;
+
+test resolution_layouts_and_checkpoints {
+    std.panic.assert_eq(Type.size_of(ResourceTraits), 1usize);
+    var ov = ImplOverlay<>.new();
+    let m = ov.checkpoint();
+    ov.rollback(m);
+    std.panic.assert_eq(ov.local_count(), 0usize);
+
+    var ptc = PtcSolver<>.new();
+    let pm = ptc.checkpoint();
+    ptc.rollback(pm);
+}

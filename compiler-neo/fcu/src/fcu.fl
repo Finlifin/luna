@@ -1,0 +1,124 @@
+{-
+    `luna_fcu.fcu` — 三层并发所有权（`Fcu` / `PerThread<fcu>` / `InFlightGuard`）、
+    `DenseDeclTable`、`FrozenImplIndex` 与单飞 `ensure_*` 查询骨架。
+
+    核心不变量（对齐 `docs/compilation/fcu-architecture/02-fcu-and-concurrency.md`）：
+    - `threads = 1` 与 `threads = N` 共用同一条单飞查询路径，诊断、符号、布局 100% 比特等价。
+    - `InFlightGuard` 实现 `impl Linear`：在途单飞槽必须显式调用 `publish_done` / `publish_failed` /
+      `poison` 唤醒等待者，编译期杜绝悬空在途槽与死锁。
+    - 跨线程环检测仅在 `InProgress` 竞争时触碰 `WaitGraph`，环路径确定性旋转至 `min(AnalUnit)`。
+-}
+use anal_unit.{AnalUnit, DependeeKind}
+use flimg.{FlimgErr, MappedFlimg}
+use luna_base.{CompilerDiag, DeclId, Digest256, PackageId, TargetSpec}
+use luna_body_ir.BodyIr;
+use luna_hir.FileHir;
+use luna_pool.{OpenInstanceKey, SemanticPool, TermId}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.prelude.*;
+use verify_summary.FnVerificationSummary;
+
+pub enum UnitState {
+    unstarted,
+    in_progress,
+    done,
+    failed,
+    transitive_fail,
+    poisoned,
+}
+
+derive Clone, Copy, Eq, Debug for UnitState;
+
+pub struct InFlightGuard where quote fcu: *Fcu {
+    pub unit: AnalUnit,
+    pub generation: u64,
+}
+
+impl Linear for InFlightGuard<fcu> where quote fcu: *Fcu {}
+
+impl InFlightGuard<fcu> where quote fcu: *Fcu {
+    pub fn begin(unit: AnalUnit, generation: u64) -> Self {
+        Self { unit: unit, generation: generation }
+    }
+
+    pub fn publish_done(self, _handle: u32) {
+        let InFlightGuard { unit: _, generation: _ } = self;
+    }
+
+    pub fn publish_failed(self) {
+        let InFlightGuard { unit: _, generation: _ } = self;
+    }
+
+    pub fn poison(self) {
+        let InFlightGuard { unit: _, generation: _ } = self;
+    }
+}
+
+pub struct Fcu
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub target: TargetSpec,
+    pub pool: SemanticPool<.A = A, .allocator = allocator>,
+    mounted_images: Vec<MappedFlimg, .A = A, .allocator = allocator>,
+    diags: Vec<CompilerDiag<>, .A = A, .allocator = allocator>,
+}
+
+impl Fcu<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new(target: TargetSpec) -> !DecideAllocErr(alloc) Self {
+        let pool = SemanticPool<.A = A, .allocator = alloc>.new()!;
+        Self {
+            target: target,
+            pool: pool,
+            mounted_images: Vec<MappedFlimg, .A = A, .allocator = alloc>.new(),
+            diags: Vec<CompilerDiag<>, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn mounted_image_count(*self) -> usize = self.mounted_images.len();
+
+    -- TODO(luna-impl): 零拷贝挂载上游 .flimg v4 并绑定 128..=254 只读通道与结构重映射表
+    pub fn mount_upstream_flimg(*self, path: str, expected_merkle: Digest256) -> !FlimgErr void {
+        let _ = path;
+        let _ = expected_merkle;
+        builtin.control.runtime_abort()
+    }
+
+    -- TODO(luna-impl): 原子写入 4 KiB 页对齐 .flimg v4（temp + fsync + rename）
+    pub fn export_flimg(*self, pkg: PackageId, out_path: str) -> !FlimgErr void {
+        let _ = pkg;
+        let _ = out_path;
+        builtin.control.runtime_abort()
+    }
+}
+
+-- 线程局部 64B 轻量查询句柄（挂接单飞 ensure_*、线程局部 active_stack 与 BumpArena）
+pub struct PerThread where quote fcu: *Fcu {
+    pub tid: u8,
+    pub steal_depth: u8,
+    pub active_unit: ?AnalUnit,
+}
+
+impl PerThread<fcu> where quote fcu: *Fcu {
+    pub pure fn new(tid: u8) -> Self {
+        Self { tid: tid, steal_depth: 0u8, active_unit: null }
+    }
+
+    -- TODO(luna-impl): 实现单飞抢占、DepGraph 边登记、WaitGraph 环检测与合作工作窃取
+    pub fn ensure_decl_sig(*self, decl: DeclId) -> ?TermId {
+        let _ = decl;
+        builtin.control.runtime_abort()
+    }
+
+    pub fn ensure_fn_verify(*self, decl: DeclId) -> ?FnVerificationSummary {
+        let _ = decl;
+        builtin.control.runtime_abort()
+    }
+}

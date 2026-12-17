@@ -1,0 +1,20 @@
+{-
+    `luna_fcu` — FCU 并发引擎、单飞查询与零拷贝 .flimg v4 显式导出入口。
+-}
+pub use anal_unit.{AnalUnit, AnalUnitKind, DependeeKind}
+pub use fcu.{Fcu, InFlightGuard, PerThread, UnitState}
+pub use flimg.{
+    FLIMG_FORMAT_VERSION,
+    FLIMG_MAGIC,
+    FLIMG_PAGE_BYTES,
+    FLIMG_VERIFY_CHUNK_BYTES,
+    FlimgErr,
+    FlimgHeader,
+    FlimgSectionDesc,
+    FlimgSectionId,
+    FlimgSectionWriter,
+    MappedFlimg,
+}
+pub use verify_summary.{FnVerificationSummary, VerifyFlags}
+
+use tests;

@@ -1,0 +1,246 @@
+{-
+    `luna_base.ids` — 全编译器共享密集 ID 与位置无关 1+31 磁盘句柄。
+
+    输入/输出：
+    - 提供 2B/4B `OptionCase` 零 tag 开销密集句柄（`PackageId`、`ModuleId`、`DeclId`、
+      `SymId`、`GlobalRuntimeId`、`OpenInstanceId`、`ExpansionId`），以全 1 位型为 niche，
+      彻底消灭 `NO_ID` / `-1` 魔法哨兵。
+    - 提供 4B `DiskHandle`（`^attrs.packed.bit`：`u31` 局部或导入表下标 + `bool` `is_import`），
+      与 `docs/compilation/dod-and-parallelism.md` 的 `.flimg` 位置无关编码比特对齐。
+
+    核心不变量：
+    - `Type.size_of(?Id) == Type.size_of(Id)` 对所有 ID 成立。
+    - `SymId.EMPTY`（raw == 0）恒定表示空字符串 `""`；`ExpansionId.DIRECT`（raw == 0）表示直接源码。
+    - 所有 ID 均实现 `Clone + Copy + Eq + Ord + Hash + Debug + Send + Sync + OptionCase`。
+
+    不负责：
+    - 不持有任何表引用或生命周期；归属约束由各上层包的 `quote` 视图句柄叠加。
+-}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub struct PackageId {
+    raw: u16,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for PackageId;
+
+impl Send for PackageId {}
+
+impl Sync for PackageId {}
+
+unsafe impl OptionCase for PackageId {
+    pure fn option_case_is_some(*self) -> bool = self.raw.* != u16.MAX;
+    unsafe fn option_case_null() -> Self = PackageId { raw: u16.MAX }
+}
+
+impl PackageId {
+    pub pure fn new(raw: u16) -> ?Self {
+        return null while raw == u16.MAX;
+        Self { raw: raw }
+    }
+
+    pub pure fn raw_u16(self) -> u16 = self.raw;
+    pub pure fn index(self) -> usize = self.raw.as(usize);
+}
+
+pub struct ModuleId {
+    raw: u32,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for ModuleId;
+
+impl Send for ModuleId {}
+
+impl Sync for ModuleId {}
+
+unsafe impl OptionCase for ModuleId {
+    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+    unsafe fn option_case_null() -> Self = ModuleId { raw: u32.MAX }
+}
+
+impl ModuleId {
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == u32.MAX;
+        Self { raw: raw }
+    }
+
+    pub pure fn raw_u32(self) -> u32 = self.raw;
+    pub pure fn index(self) -> usize = self.raw.as(usize);
+}
+
+pub struct DeclId {
+    raw: u32,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for DeclId;
+
+impl Send for DeclId {}
+
+impl Sync for DeclId {}
+
+unsafe impl OptionCase for DeclId {
+    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+    unsafe fn option_case_null() -> Self = DeclId { raw: u32.MAX }
+}
+
+impl DeclId {
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == u32.MAX;
+        Self { raw: raw }
+    }
+
+    pub pure fn raw_u32(self) -> u32 = self.raw;
+    pub pure fn index(self) -> usize = self.raw.as(usize);
+}
+
+pub struct SymId {
+    raw: u32,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for SymId;
+
+impl Send for SymId {}
+
+impl Sync for SymId {}
+
+unsafe impl OptionCase for SymId {
+    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+    unsafe fn option_case_null() -> Self = SymId { raw: u32.MAX }
+}
+
+impl SymId {
+    pub const EMPTY: Self = Self { raw: 0u32 }
+
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == u32.MAX;
+        Self { raw: raw }
+    }
+
+    pub pure fn is_empty_sym(self) -> bool = self.raw == 0u32;
+    pub pure fn raw_u32(self) -> u32 = self.raw;
+    pub pure fn index(self) -> usize = self.raw.as(usize);
+}
+
+pub struct GlobalRuntimeId {
+    raw: u32,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for GlobalRuntimeId;
+
+impl Send for GlobalRuntimeId {}
+
+impl Sync for GlobalRuntimeId {}
+
+unsafe impl OptionCase for GlobalRuntimeId {
+    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+    unsafe fn option_case_null() -> Self = GlobalRuntimeId { raw: u32.MAX }
+}
+
+impl GlobalRuntimeId {
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == u32.MAX;
+        Self { raw: raw }
+    }
+
+    pub pure fn raw_u32(self) -> u32 = self.raw;
+    pub pure fn index(self) -> usize = self.raw.as(usize);
+}
+
+pub struct OpenInstanceId {
+    raw: u32,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for OpenInstanceId;
+
+impl Send for OpenInstanceId {}
+
+impl Sync for OpenInstanceId {}
+
+unsafe impl OptionCase for OpenInstanceId {
+    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+    unsafe fn option_case_null() -> Self = OpenInstanceId { raw: u32.MAX }
+}
+
+impl OpenInstanceId {
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == u32.MAX;
+        Self { raw: raw }
+    }
+
+    pub pure fn raw_u32(self) -> u32 = self.raw;
+    pub pure fn index(self) -> usize = self.raw.as(usize);
+}
+
+pub struct ExpansionId {
+    raw: u32,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for ExpansionId;
+
+impl Send for ExpansionId {}
+
+impl Sync for ExpansionId {}
+
+unsafe impl OptionCase for ExpansionId {
+    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+    unsafe fn option_case_null() -> Self = ExpansionId { raw: u32.MAX }
+}
+
+impl ExpansionId {
+    pub const DIRECT: Self = Self { raw: 0u32 }
+
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == u32.MAX;
+        Self { raw: raw }
+    }
+
+    pub pure fn is_direct(self) -> bool = self.raw == 0u32;
+    pub pure fn raw_u32(self) -> u32 = self.raw;
+    pub pure fn index(self) -> usize = self.raw.as(usize);
+}
+
+-- 位置无关 1+31 磁盘编码（LSB-first：bit[30:0] 为索引，bit[31] 为 is_import 标志）
+^attrs.packed.bit
+pub struct DiskHandle {
+    pub index_31: u31,
+    pub is_import: bool,
+}
+
+impl Clone for DiskHandle {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for DiskHandle {}
+
+impl Eq for DiskHandle {
+    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u32) == other.*'bitvec.as(u32);
+}
+
+impl Send for DiskHandle {}
+
+impl Sync for DiskHandle {}
+
+impl DiskHandle {
+    pub const MAX_INDEX: u32 = 2_147_483_647u32;
+
+    pub pure fn local(index: u32) -> ?Self {
+        return null while index > Self.MAX_INDEX;
+        Self { index_31: index.as(u31), is_import: false }
+    }
+
+    pub pure fn imported(import_index: u32) -> ?Self {
+        return null while import_index > Self.MAX_INDEX;
+        Self { index_31: import_index.as(u31), is_import: true }
+    }
+
+    pub pure fn to_u32(self) -> u32 = self'bitvec.as(u32);
+
+    pub pure fn from_u32(bits: u32) -> Self {
+        let idx = bits'bitvec[0..31].as(u31);
+        let imp = bits'bitvec[31..32].as(u1) != 0u1;
+        Self { index_31: idx, is_import: imp }
+    }
+
+    pub pure fn index_u32(self) -> u32 = self.index_31.as(u32);
+}

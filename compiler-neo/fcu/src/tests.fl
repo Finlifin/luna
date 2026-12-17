@@ -1,0 +1,26 @@
+use anal_unit.AnalUnit;
+use fcu.{Fcu, InFlightGuard, PerThread}
+use flimg.{FlimgSectionId, FlimgSectionWriter}
+use luna_base.TargetSpec;
+use std.prelude.*;
+use verify_summary.{FnVerificationSummary, VerifyFlags}
+
+test fcu_pod_layouts_and_linear_guards {
+    std.panic.assert_eq(Type.size_of(AnalUnit), 8usize);
+    std.panic.assert_eq(Type.size_of(VerifyFlags), 4usize);
+
+    -- Hard contract from 04-downstream-no-package.md: FnVerificationSummary MUST be exactly 96 bytes
+    std.panic.assert_eq(Type.size_of(FnVerificationSummary), 96usize);
+
+    -- Linear FlimgSectionWriter must be explicitly sealed or aborted
+    let writer = FlimgSectionWriter.begin(FlimgSectionId.term_section, 4096u64);
+    let desc = writer.seal_section(128u64);
+    std.panic.assert_eq(desc.offset, 4096u64);
+    std.panic.assert_eq(desc.entry_count, 128u64);
+
+    let fcu = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let pt = PerThread<fcu.ref>.new(0u8);
+    std.panic.assert_eq(pt.tid, 0u8);
+    let guard = InFlightGuard<fcu.ref>.begin(AnalUnit.new(2u16, 7u32), 1u64);
+    guard.publish_done(0u32);
+}

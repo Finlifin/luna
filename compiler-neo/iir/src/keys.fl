@@ -1,0 +1,61 @@
+{-
+    `luna_iir.keys` — 逻辑单态键 `MonoKey` 与物理 ABI 共享键 `PhysicalCodegenKey`。
+
+    核心不变量（对齐 `04-downstream-no-package.md`）：
+    - 物理 ABI 相同的不同指针类型或自定义分配器实例合并为同一 `PhysicalCodegenKey`，抑制单态化膨胀；
+    - `DefaultAllocator.default` 保持独立 `EnvAbiKind.zero_default_alloc`，维持零环境槽与零 `AllocErr` 范式。
+-}
+use luna_base.{DeclId, Digest128, ExtraSlice}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub struct RuntimeEnvShapeId {
+    raw: u32,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for RuntimeEnvShapeId;
+
+impl Send for RuntimeEnvShapeId {}
+
+impl Sync for RuntimeEnvShapeId {}
+
+unsafe impl OptionCase for RuntimeEnvShapeId {
+    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+    unsafe fn option_case_null() -> Self = RuntimeEnvShapeId { raw: u32.MAX }
+}
+
+impl RuntimeEnvShapeId {
+    pub const EMPTY: Self = Self { raw: 0u32 }
+
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == u32.MAX;
+        Self { raw: raw }
+    }
+
+    pub pure fn raw_u32(self) -> u32 = self.raw;
+}
+
+pub enum EnvAbiKind {
+    zero_default_alloc,
+    pointer_slots,
+    value_slots,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for EnvAbiKind;
+
+pub struct MonoKey {
+    pub decl: DeclId,
+    pub type_args: ExtraSlice,
+    pub env_shape: RuntimeEnvShapeId,
+}
+
+derive Clone, Copy, Eq, Hash, Debug for MonoKey;
+
+pub struct PhysicalCodegenKey {
+    pub decl: DeclId,
+    pub erased_abi_args: Digest128,
+    pub env_abi_kind: EnvAbiKind,
+    pub dispatch_hash: Digest128,
+}
+
+derive Clone, Copy, Eq, Hash, Debug for PhysicalCodegenKey;

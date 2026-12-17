@@ -1,0 +1,217 @@
+{-
+    `luna_comptime.engine` — 可回收 `ComptimeArena`、无指针 `ComptimeSlots` 值引用、
+    定宽 32-bit `ComptimeBc` 与效应解耦回调协议（`comptime_host_observe` / `comptime_side_effect`）。
+
+    核心不变量（严格遵守 `AGENTS.md` §5 与 `03-body-ir-and-comptime.md`）：
+    - **严禁 Comptime 指针**：`ComptimeSlots` 实现 `self` 原地值引用更新（从 `IMM_TERM_ID` 懒 COW
+      到 `ComptimeArena`，不要求 runtime `Copy`/`Clone`）；全部 6 种 runtime 指针操作在所有执行层
+      均无条件返回 `ComptimeErr.PhaseMismatch`。
+    - **零 `SemanticPool` 循环污染**：循环中间值 100% 落入 `ComptimeArena`，仅在返回 / `MemoizedCall`
+      / `StagedSynthDefs` 三个边界 `freeze_to_term`，求值结束 O(1) `reset()`。
+    - **`ComptimeBc` 不持有 `BodyIr`**：前置/后置契约编译进字节码序言/尾声，仅留冷 `cold_spans`。
+    - **与 `luna_elab` 零循环依赖**：VM 通过 `#comptime_host_observe`（可挂起 `catch k`）
+      与 `#comptime_side_effect` 回调宿主，使 `elab` 的候选试探 handler 能统一拦截不可重放副作用。
+-}
+use luna_base.{DeclId, DiagCode, Digest128, ExtraSlice, ItemRelSpan, SymId}
+use luna_body_ir.BodyIr;
+use luna_pool.{TermId, TypeRef}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.prelude.*;
+use val.ComptimeVal;
+
+pub enum ComptimeErr {
+    PhaseMismatch,
+    StepBudgetExhausted,
+    ArenaBudgetExhausted,
+    CallDepthExceeded,
+    SynthDefLimitExceeded,
+    RefPathDepthExceeded,
+    DivideByZero,
+    IntegerOverflow,
+    IndexOutOfBounds,
+    CompileErrorEmitted,
+    UnsupportedOp,
+}
+
+derive Clone, Copy, Eq, Debug for ComptimeErr;
+
+pub struct VmBudget {
+    pub max_arena_bytes: usize,
+    pub max_steps: u64,
+    pub max_call_depth: u32,
+    pub max_synth_defs: u32,
+    pub max_ref_path_depth: u32,
+}
+
+derive Clone, Copy, Eq, Debug for VmBudget;
+
+impl VmBudget {
+    pub pure fn default_budget() -> Self {
+        Self {
+            max_arena_bytes: 67_108_864usize,
+            max_steps: 10_000_000u64,
+            max_call_depth: 256u32,
+            max_synth_defs: 4_096u32,
+            max_ref_path_depth: 128u32,
+        }
+    }
+}
+
+-- 32-bit 定宽寄存器字节码指令（NSBC 风格：op:8, mode:2, payload:22）
+^attrs.packed.bit
+pub struct BcInst {
+    pub payload: u22,
+    pub mode: u2,
+    pub op: u8,
+}
+
+impl Clone for BcInst {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for BcInst {}
+
+impl Eq for BcInst {
+    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u32) == other.*'bitvec.as(u32);
+}
+
+pub struct ComptimeBc
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub owner: DeclId,
+    pub num_regs: u8,
+    pub spill_slots: u16,
+    pub code: Vec<BcInst, .A = A, .allocator = allocator>,
+    pub consts: Vec<TermId, .A = A, .allocator = allocator>,
+    pub cold_spans: Vec<ItemRelSpan, .A = A, .allocator = allocator>,
+}
+
+pub struct ComptimeArena
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub live_bytes: usize,
+    val_slab: Vec<ComptimeVal, .A = A, .allocator = allocator>,
+    byte_slab: Vec<u8, .A = A, .allocator = allocator>,
+}
+
+impl ComptimeArena<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new() -> Self {
+        Self {
+            live_bytes: 0usize,
+            val_slab: Vec<ComptimeVal, .A = A, .allocator = alloc>.new(),
+            byte_slab: Vec<u8, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn reset(*self)
+    where
+        outcomes modify(self) and kill(self.val_slab.buffer(), self.byte_slab.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    {
+        self.val_slab.clear();
+        self.byte_slab.clear();
+        self.live_bytes.* = 0usize;
+    }
+}
+
+pub struct SlotCell {
+    pub val: ComptimeVal,
+    pub ty: TermId,
+    pub frame_depth: u16,
+    pub locked: bool,
+}
+
+derive Clone, Copy, Eq, Debug for SlotCell;
+
+pub struct ComptimeSlots
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    cells: Vec<SlotCell, .A = A, .allocator = allocator>,
+}
+
+impl ComptimeSlots<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new() -> Self {
+        Self { cells: Vec<SlotCell, .A = A, .allocator = alloc>.new() }
+    }
+
+    pub fn len(*self) -> usize = self.cells.len();
+}
+
+pub enum HostObserveReq {
+    decl_sig(DeclId),
+    type_layout(TermId),
+    trait_check { subject: TypeRef, trait_decl: DeclId, args: ExtraSlice },
+    reflect_type(TermId),
+    ensure_body(DeclId),
+}
+
+derive Clone, Copy, Eq, Debug for HostObserveReq;
+
+pub enum HostObserveReply {
+    ready(ComptimeVal),
+    failed(DiagCode),
+}
+
+derive Clone, Copy, Eq, Debug for HostObserveReply;
+
+pub enum ComptimeSideEffect {
+    emit_compile_err { span: ItemRelSpan, msg: SymId },
+    emit_compile_warn { span: ItemRelSpan, msg: SymId },
+    stage_synth_struct { owner_unit_id: u32, site_seq: u32, canonical_hash: Digest128 },
+    read_build_input(SymId),
+}
+
+derive Clone, Copy, Eq, Debug for ComptimeSideEffect;
+
+pub effect comptime_host_observe(req: HostObserveReq, catch k: builtin.Continuation) -> HostObserveReply;
+
+pub effect comptime_side_effect(op: ComptimeSideEffect) -> !ComptimeErr ComptimeVal;
+
+-- TODO(luna-impl): Tier-0 直接 BodyIr 解释器 + Tier-1 ComptimeBc 寄存器 VM + 纯函数 MemoizedCall
+pub fn eval_body_comptime(
+    body: *BodyIr<.A = BA, .allocator = balloc>,
+    args: Slice<TermId>,
+    budget: *VmBudget,
+) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr TermId
+where
+    BA: Type,
+    requires BA :- Allocator,
+    quote balloc: lift *BA,
+{
+    let _ = body;
+    let _ = args;
+    let _ = budget;
+    builtin.control.runtime_abort()
+}
+
+-- TODO(luna-impl): 将 BodyIr（含 CompactMatchPlan 与契约序言/尾声）编译为独立 ComptimeBc
+pub fn compile_body_to_bc(body: *BodyIr<.A = BA, .allocator = balloc>) -> !DecideAllocErr(allocator) ComptimeBc<.A = A, .allocator = allocator>
+where
+    BA: Type,
+    requires BA :- Allocator,
+    quote balloc: lift *BA,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let _ = body;
+    builtin.control.runtime_abort()
+}

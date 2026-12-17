@@ -1,0 +1,37 @@
+{-
+    `luna_fmt.formatter` — 无损格式化主入口、差异检查与格式化后 AST 自验证契约。
+
+    核心不变量：
+    - `verify = true` 时必须重 parse 格式化产物并核对：零词法/语法错误、注释条数完全守恒、
+      规范 AST 结构指纹一致（允许在无内嵌注释时重排 `use` 语句）。
+-}
+use config.{FormatConfig, FormatErr}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.prelude.*;
+
+pub struct FormatOutput
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub text: String<.A = A, .allocator = allocator>,
+    pub changed: bool,
+}
+
+-- TODO(luna-impl): 基于 pretty_print.Docs + TokenStream trivia + AstTree 实现完整格式化与自验证
+pub fn format_source(
+    source: str,
+    config: *FormatConfig,
+    .verify: bool = true,
+) -> !DecideAllocErr(allocator) !FormatErr FormatOutput<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let _ = source;
+    let _ = config;
+    let _ = verify;
+    builtin.control.runtime_abort()
+}

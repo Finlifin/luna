@@ -1,0 +1,98 @@
+{-
+    `luna_lex.bytes` — 基于 `^attrs.layout.discrete_tag` 模式枚举的词法字节分类。
+
+    设计说明：
+    - 参照 `packages/json_kit_neo/src/grammar.fl`，用 `discrete_tag` 分组变体 + `BitVec` 位模式
+      声明式刻画 Flurry 词法关键字节类（空白、数字、7 个空白敏感算符头、定界符、标点、引号、
+      下划线、非 ASCII UTF-8 高字节），让编译器直接合成最优位掩码与跳转自动机。
+    - 部分覆盖模式枚举通过安全 `AsciiByte.try_from(b) -> ?AsciiByte` 分类（剩余 ASCII 字节为
+      字母/控制字符，按范围快速判别）。
+-}
+use std.prelude.*;
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum AsciiByte {
+    ws.{
+        tab = 0x09,
+        lf = 0x0A,
+        cr = 0x0D,
+        space = 0x20,
+    },
+    digit.{
+        d0 = 0x30,
+        d1 = 0x31,
+        d2 = 0x32,
+        d3 = 0x33,
+        d4 = 0x34,
+        d5 = 0x35,
+        d6 = 0x36,
+        d7 = 0x37,
+        d8 = 0x38,
+        d9 = 0x39,
+    },
+    underscore = 0x5F,
+    quote_double = 0x22,
+    quote_single = 0x27,
+    sep_op_head.{
+        plus = 0x2B,
+        minus = 0x2D,
+        star = 0x2A,
+        slash = 0x2F,
+        percent = 0x25,
+        lt = 0x3C,
+        gt = 0x3E,
+    },
+    delim.{
+        lparen = 0x28,
+        rparen = 0x29,
+        lbracket = 0x5B,
+        rbracket = 0x5D,
+        lbrace = 0x7B,
+        rbrace = 0x7D,
+    },
+    punct.{
+        bang = 0x21,
+        hash = 0x23,
+        dollar = 0x24,
+        amp = 0x26,
+        comma = 0x2C,
+        dot = 0x2E,
+        colon = 0x3A,
+        semi = 0x3B,
+        eq = 0x3D,
+        question = 0x3F,
+        at = 0x40,
+        backslash = 0x5C,
+        caret = 0x5E,
+        pipe = 0x7C,
+        tilde = 0x7E,
+    },
+    non_ascii: 0b1 (bits: BitVec<7>),
+}
+
+pub pure fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 and b <= 90u8) or (b >= 97u8 and b <= 122u8)
+}
+
+pub pure fn is_ascii_ident_start(b: u8) -> bool {
+    return true while is_ascii_alpha(b);
+    b == 0x5Fu8
+}
+
+pub pure fn is_ascii_ident_continue(b: u8) -> bool {
+    return true while is_ascii_alpha(b);
+    AsciiByte.try_from(b) match {
+        .digit? => true,
+        .underscore? => true,
+        _ => false,
+    }
+}
+
+pub pure fn is_ascii_ws(b: u8) -> bool {
+    AsciiByte.try_from(b) match {
+        .ws? => true,
+        _ => false,
+    }
+}

@@ -1,0 +1,94 @@
+{-
+    `luna_resolution.overlay` — 统一实现可见性叠加层（`ImplOverlay`）与局部观察等待键（`WaitKey`）。
+
+    核心不变量（根除 Stage-0 `LocalImplOverlay` 漏传与全局桶直查分叉）：
+    - 所有 trait / 关联项 / pattern-view / capability / Drop 解析查询均必须接收 `*ImplOverlay`，
+      统一按「块局部 impl -> 显式挂载具名 impl:name -> 调用者 trait 假设 -> `Fcu.FrozenImplIndex`」
+      顺序构建候选世界，绝不允许任何下游 pass 绕过 overlay 直接查全局桶。
+-}
+use luna_base.{DeclId, StagePhase}
+use luna_pool.{MetaId, TypeRef}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.prelude.*;
+
+pub enum WaitKey {
+    meta_var(MetaId),
+    call_arg_ty(u32),
+    candidate_set(u32),
+    comptime_val(u32),
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for WaitKey;
+
+pub struct LocalImplEntry {
+    pub local_id: u32,
+    pub trait_decl: DeclId,
+    pub subject: TypeRef,
+    pub phase: StagePhase,
+}
+
+derive Clone, Copy, Eq, Debug for LocalImplEntry;
+
+pub struct CallerAssumption {
+    pub assumption_id: u32,
+    pub trait_decl: DeclId,
+    pub subject: TypeRef,
+    pub phase: StagePhase,
+}
+
+derive Clone, Copy, Eq, Debug for CallerAssumption;
+
+pub struct OverlayMark {
+    pub local_len: usize,
+    pub mounted_len: usize,
+    pub assumption_len: usize,
+}
+
+derive Clone, Copy, Eq, Debug for OverlayMark;
+
+pub struct ImplOverlay
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    local_impls: Vec<LocalImplEntry, .A = A, .allocator = allocator>,
+    mounted_named: Vec<DeclId, .A = A, .allocator = allocator>,
+    assumptions: Vec<CallerAssumption, .A = A, .allocator = allocator>,
+}
+
+impl ImplOverlay<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new() -> Self {
+        Self {
+            local_impls: Vec<LocalImplEntry, .A = A, .allocator = alloc>.new(),
+            mounted_named: Vec<DeclId, .A = A, .allocator = alloc>.new(),
+            assumptions: Vec<CallerAssumption, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn checkpoint(*self) -> OverlayMark {
+        OverlayMark { local_len: self.local_impls.len(), mounted_len: self.mounted_named.len(), assumption_len: self.assumptions.len() }
+    }
+
+    pub spec fn state_view(*self) -> MemoryView {
+        union_view(self.local_impls.buffer(), self.mounted_named.buffer(), self.assumptions.buffer())
+    }
+
+    pub fn rollback(*self, mark: OverlayMark)
+    where
+        outcomes modify(self) and kill(self.state_view()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    {
+        self.local_impls.truncate(mark.local_len);
+        self.mounted_named.truncate(mark.mounted_len);
+        self.assumptions.truncate(mark.assumption_len);
+    }
+
+    pub fn local_count(*self) -> usize = self.local_impls.len();
+    pub fn mounted_count(*self) -> usize = self.mounted_named.len();
+    pub fn assumption_count(*self) -> usize = self.assumptions.len();
+}

@@ -1,0 +1,70 @@
+{-
+    `luna_elab.candidate` — `Linear` 事务凭证 `TrialTx` 与作用域候选试探 Handler `probe_candidate`。
+
+    核心设计（根除 Stage-0 散落 6 个文件的 182 处 `in_speculative_probe()` 检查）：
+    - `TrialTx` 实现 `impl Linear`：覆盖单元内全部可变状态（`InferenceArena`、`PtcSolver`、
+      `BodyIr`、`ImplOverlay`、局部槽表与未初始化集合，明确排除不可退还的 `UnitBudgets`）；
+      忘记显式调用 `commit(self)` 或 `rollback(self)` 会在编译期直接报错。
+    - `probe_candidate` 在候选外层安装代数效应 handler：
+      1. 拦截 `#emit_diag` 暂存为候选失败理由（被放弃时不污染 `Fcu` 全局诊断）；
+      2. 拦截 `#comptime_side_effect` 门禁不可重放编译期操作（返回 `blocked_non_replayable`）；
+      3. 候选失败自动回滚 `TrialTx`，唯一胜者重验依赖后原子提交。
+-}
+use luna_base.{CompilerDiag, emit_diag}
+use luna_body_ir.BodyMark;
+use luna_comptime.{ComptimeErr, ComptimeSideEffect, ComptimeVal, comptime_side_effect}
+use luna_pool.InferMark;
+use luna_resolution.{OverlayMark, PtcMark, WaitKey}
+use std.prelude.*;
+
+pub struct TrialTx {
+    pub infer_mark: InferMark,
+    pub ptc_mark: PtcMark,
+    pub body_mark: BodyMark,
+    pub overlay_mark: OverlayMark,
+}
+
+impl Linear for TrialTx {}
+
+impl TrialTx {
+    pub pure fn begin(infer_mark: InferMark, ptc_mark: PtcMark, body_mark: BodyMark, overlay_mark: OverlayMark) -> Self {
+        Self { infer_mark: infer_mark, ptc_mark: ptc_mark, body_mark: body_mark, overlay_mark: overlay_mark }
+    }
+
+    pub fn commit(self) {
+        let TrialTx { infer_mark: _, ptc_mark: _, body_mark: _, overlay_mark: _ } = self;
+    }
+
+    pub fn into_rollback_marks(self) -> Tuple<InferMark, PtcMark, BodyMark, OverlayMark> {
+        let TrialTx { infer_mark, ptc_mark, body_mark, overlay_mark } = self;
+        (infer_mark, ptc_mark, body_mark, overlay_mark)
+    }
+}
+
+pub enum CandidateOutcome where T: Type {
+    succeeded(T),
+    failed { captured_diag_count: usize },
+    blocked_wait { wait_key: WaitKey, observed_gen: u64 },
+    blocked_non_replayable(ComptimeSideEffect),
+}
+
+pub fn probe_candidate(lambda trial: %c fn() -> #[emit_diag, comptime_side_effect] ?T) -> CandidateOutcome<T> where T: Type, c: Type.vars.Closure {
+    var diag_count: usize = 0usize;
+    var blocked_op: ?ComptimeSideEffect = null;
+    let res = trial()# {
+        emit_diag(_d) => {
+            diag_count += 1usize;
+        },
+        comptime_side_effect(op) => {
+            blocked_op = op;
+            error ComptimeErr.UnsupportedOp
+        },
+    }
+    if blocked_op is op? do {
+        return CandidateOutcome<T>.blocked_non_replayable(op);
+    }
+    res match {
+        val? => CandidateOutcome<T>.succeeded(val),
+        null => CandidateOutcome<T>.failed { captured_diag_count: diag_count },
+    }
+}

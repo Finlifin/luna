@@ -1,159 +1,44 @@
-use comments.{LexErr, scan_comment}
+{-
+    `luna_lex` 契约测试：TokenId niche、discrete_tag 字节分类、关键字查表与快照绑定 TokenStream。
+-}
+use bytes.{AsciiByte, is_ascii_ident_continue, is_ascii_ident_start, is_ascii_ws}
 use source_map.SourceMap;
 use std.prelude.*;
+use stream.TokenStream;
+use token.{TokenId, TokenKind, lookup_keyword}
 
-test comments_preserve_snapshot_and_utf8_offsets {
+test token_id_niche_and_keyword_lookup {
+    std.panic.assert_eq(Type.size_of(?TokenId), Type.size_of(TokenId));
+    std.panic.assert_eq(Type.size_of(TokenId), 4usize);
+    std.panic.assert(TokenId.new(u32.MAX) matches null);
+
+    std.panic.assert_eq(lookup_keyword("fn"), TokenKind.kw_fn);
+    std.panic.assert_eq(lookup_keyword("comptime"), TokenKind.kw_comptime);
+    std.panic.assert_eq(lookup_keyword("outcomes"), TokenKind.kw_outcomes);
+    std.panic.assert_eq(lookup_keyword("_"), TokenKind.wildcard);
+    std.panic.assert(lookup_keyword("default") matches null);
+    std.panic.assert(lookup_keyword("move") matches null);
+    std.panic.assert(lookup_keyword("identifier") matches null);
+}
+
+test discrete_tag_ascii_classification {
+    std.panic.assert(is_ascii_ws(0x20u8));
+    std.panic.assert(is_ascii_ws(0x0Au8));
+    std.panic.assert(not is_ascii_ws(0x41u8));
+    std.panic.assert(is_ascii_ident_start(0x5Fu8));
+    std.panic.assert(is_ascii_ident_start(0x61u8));
+    std.panic.assert(not is_ascii_ident_start(0x30u8));
+    std.panic.assert(is_ascii_ident_continue(0x30u8));
+    std.panic.assert(AsciiByte.try_from(0x2Bu8) matches .sep_op_head?);
+    std.panic.assert(AsciiByte.try_from(0x7Bu8) matches .delim?);
+    std.panic.assert(AsciiByte.try_from(0xC3u8) matches .non_ascii(_)?);
+}
+
+test token_stream_binds_snapshot {
     var map = SourceMap<>.new();
-    let first = map.add("sample", "水-- 中文\nnext");
-    let second = map.add("sample", "{- x {- 水 -} -- -}tail");
-    let line?! = scan_comment<map.ref, first>(3usize) else { std.process.abort() }
-    std.panic.assert(line.text().unwrap_or("") == "-- 中文");
-    let block?! = scan_comment<map.ref, second>(0usize) else { std.process.abort() }
-    std.panic.assert(block.text().unwrap_or("") == "{- x {- 水 -} -- -}");
-}
-
-test comment_boundaries {
-    var map = SourceMap<>.new();
-    let file = map.add("sample", "->-");
-    std.panic.assert(scan_comment<map.ref, file>(0usize) matches null!);
-    std.panic.assert(scan_comment<map.ref, file>(2usize) matches null!);
-    std.panic.assert(scan_comment<map.ref, file>(3usize) matches null!);
-    std.panic.assert(scan_comment<map.ref, file>(usize.MAX) matches error LexErr.InvalidOffset);
-    let bad = map.add("bad", "{- {--}");
-    std.panic.assert(scan_comment<map.ref, bad>(0usize) matches error LexErr.UnterminatedComment);
-}
-
-test adjacent_empty_comments_at_eof {
-    var map = SourceMap<>.new();
-    let file = map.add("empty", "{--}--");
-    let block?! = scan_comment<map.ref, file>(0usize) else { std.process.abort() }
-    std.panic.assert(block.text().unwrap_or("") == "{--}");
-    let line?! = scan_comment<map.ref, file>(block.end_offset().as(usize)) else { std.process.abort() }
-    std.panic.assert(line.text().unwrap_or("") == "--");
-    let missing? = source_map.FileId.from_raw(42u32) else { std.process.abort() }
-    std.panic.assert(scan_comment<map.ref, missing>(0usize) matches error LexErr.UnknownFile);
-}
-
-use scanner.Scanner;
-use words.Kind;
-
-fn expect_token(s: *Scanner<map, file>, kind: Kind, raw: str) where quote map: *SourceMap, quote file: source_map.FileId {
-    let token! = s.next() else { std.process.abort() }
-    std.panic.assert(token.kind == kind);
-    std.panic.assert(token.span.text().unwrap() == raw);
-}
-
-test boundaries_and_context {
-    var map = SourceMap<>.new();
-    let id = map.add("a", "\x{feff}fn 名<T> -- ok\n a +% b'a'b -> '水' 1..2");
-    var s = Scanner<map.ref, id>.new();
-    expect_token(s.ref, .keyword, "fn");
-    expect_token(s.ref, .identifier, "名");
-    expect_token(s.ref, .punctuation, "<");
-    expect_token(s.ref, .identifier, "T");
-    expect_token(s.ref, .punctuation, ">");
-    expect_token(s.ref, .comment, "-- ok");
-    expect_token(s.ref, .identifier, "a");
-    expect_token(s.ref, .separated, "+%");
-    expect_token(s.ref, .identifier, "b");
-    expect_token(s.ref, .punctuation, "'");
-    expect_token(s.ref, .identifier, "a");
-    expect_token(s.ref, .punctuation, "'");
-    expect_token(s.ref, .identifier, "b");
-    expect_token(s.ref, .punctuation, "->");
-    expect_token(s.ref, .character, "'水'");
-    expect_token(s.ref, .integer, "1");
-    expect_token(s.ref, .punctuation, ".");
-    expect_token(s.ref, .punctuation, ".");
-    expect_token(s.ref, .integer, "2");
-    expect_token(s.ref, .eof, "");
-    expect_token(s.ref, .eof, "");
-}
-
-test number_forms {
-    var map = SourceMap<>.new();
-    let id = map.add("a", "0b101u8 0o7 0xFF 1__2.3e-4 1.0 0b ");
-    var s = Scanner<map.ref, id>.new();
-    expect_token(s.ref, .binary, "0b101");
-    expect_token(s.ref, .identifier, "u8");
-    expect_token(s.ref, .octal, "0o7");
-    expect_token(s.ref, .hex, "0xFF");
-    expect_token(s.ref, .scientific, "1__2.3e-4");
-    expect_token(s.ref, .real, "1.0");
-    expect_token(s.ref, .bit_prefix, "0b");
-}
-
-test interpolation_nests_lexically {
-    var map = SourceMap<>.new();
-    let raw = "\"x\${f(\"}\", '{', {- } -} {})}\"";
-    let id = map.add("a", raw);
-    var s = Scanner<map.ref, id>.new();
-    expect_token(s.ref, .string, raw);
-}
-
-fn reject(input: str, expected: LexErr) {
-    var map = SourceMap<>.new();
-    let id = map.add("a", input);
-    var s = Scanner<map.ref, id>.new();
-    let error err = s.next() else { std.process.abort() }
-    std.panic.assert(err == expected);
-}
-
-test invalid_tokens {
-    reject("0X3", .InvalidNumber);
-    reject("0xAf", .InvalidNumber);
-    reject("0b12", .InvalidNumber);
-    reject("1e6", .InvalidNumber);
-    reject("1.0e+", .InvalidNumber);
-    reject("1_", .InvalidNumber);
-    reject("''", .EmptyChar);
-    reject("'ab'", .InvalidChar);
-    reject("\"\\x{D800}\"", .InvalidEscape);
-    reject("\"\\x{110000}\"", .InvalidEscape);
-    reject("\"\\q\"", .InvalidEscape);
-    reject("\"\${{}", .UnterminatedString);
-    reject(" ++++++ ", .InvalidOperatorPostfix);
-    reject("😀", .UnexpectedChar);
-}
-
-test compound_punctuation_and_separated_heads {
-    var map = SourceMap<>.new();
-    let input = "==> == => != >= <= += -= *= /= %= :- :~ :: |> ~> ->";
-    let id = map.add("ops", input);
-    var s = Scanner<map.ref, id>.new();
-    for spelling in input.split_whitespace() {
-        expect_token(s.ref, .punctuation, spelling);
+    let file = map.add("sample.fl", "fn main() {}")! {
+        _ => std.panic.panic("add failed"),
     }
-    expect_token(s.ref, .eof, "");
-    let ops = " + - * / % < > << >>> +% +| +. +^&!# ";
-    let other = map.add("ops", ops);
-    var t = Scanner<map.ref, other>.new();
-    for spelling in ops.split_whitespace() {
-        expect_token(t.ref, .separated, spelling);
-    }
-    expect_token(t.ref, .eof, "");
-}
-
-test quote_forms_and_escaped_scalars {
-    var map = SourceMap<>.new();
-    let id = map.add("quoted", "'(x) = '\\x{10FFFF}' = '\\n' = \"\\\"\\\\\"");
-    var s = Scanner<map.ref, id>.new();
-    expect_token(s.ref, .punctuation, "'");
-    expect_token(s.ref, .punctuation, "(");
-    expect_token(s.ref, .identifier, "x");
-    expect_token(s.ref, .punctuation, ")");
-    expect_token(s.ref, .punctuation, "=");
-    expect_token(s.ref, .character, "'\\x{10FFFF}'");
-    expect_token(s.ref, .punctuation, "=");
-    expect_token(s.ref, .character, "'\\n'");
-    expect_token(s.ref, .punctuation, "=");
-    expect_token(s.ref, .string, "\"\\\"\\\\\"");
-}
-
-test interpolation_budget {
-    var input = String<>.new();
-    for i in 0usize..65usize {
-        input.push_str("\"\${");
-    }
-    reject(input.as_str(), .NestingLimit);
+    let stream = TokenStream<map.ref, file>.empty();
+    std.panic.assert(stream.is_empty());
 }

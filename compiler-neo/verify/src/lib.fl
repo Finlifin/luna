@@ -1,0 +1,18 @@
+{-
+    `luna_verify` — 单函数验证层显式导出入口。
+-}
+pub use passes.{
+    CleanupKind,
+    CleanupSite,
+    MAX_SCC_FIXPOINT_ROUNDS,
+    VerifyErr,
+    VerifyOutput,
+    verify_affine_cleanup,
+    verify_fn_unit,
+    verify_memory_effects,
+    verify_purity_and_stack,
+    verify_scalar_flow,
+    verify_text_regions,
+}
+
+use tests;

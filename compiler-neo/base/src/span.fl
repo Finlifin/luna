@@ -1,0 +1,104 @@
+{-
+    `luna_base.span` — 项内相对偏移 Span、变长负载切片句柄与诊断定位。
+
+    输入/输出：
+    - `ItemRelSpan`（8B 紧致布局）：AST / HIR / BodyIr / IIR 冷侧表专用，相对于所属顶层项起点的
+      字节偏移，守住 Stage-4 AST Hash 稳定性（文件顶部插删空行不触发后续项哈希雪崩）。
+      当 `rel_start == u32.MAX` 时，`rel_len` 编码为单元内 `ExpansionId` 索引。
+    - `ExtraSlice`（8B）：指向共享 `extra: [u32]` 连续变长负载的统一区间句柄（对齐 `00-overview`）。
+    - `DiagSpan`：跨文件可序列化诊断定位（绑定 `FileId` + 字节区间 + 可选宏展开溯源）。
+
+    核心不变量：
+    - `ItemRelSpan` 绝不参与 Stage-4/5 语义哈希。
+    - `ExtraSlice` 的 `start + len` 不得溢出 `u32.MAX`。
+-}
+use ids.ExpansionId;
+use source_map.FileId;
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+^attrs.packed.byte
+pub struct ItemRelSpan {
+    pub rel_start: u32,
+    pub rel_len: u32,
+}
+
+derive Clone, Copy, Eq, Hash, Debug for ItemRelSpan;
+
+impl Send for ItemRelSpan {}
+
+impl Sync for ItemRelSpan {}
+
+impl ItemRelSpan {
+    pub const SYNTHETIC: Self = Self { rel_start: 0u32, rel_len: 0u32 }
+
+    pub pure fn direct(rel_start: u32, rel_len: u32) -> ?Self {
+        return null while rel_start == u32.MAX;
+        Self { rel_start: rel_start, rel_len: rel_len }
+    }
+
+    pub pure fn from_expansion(exp: ExpansionId) -> Self {
+        Self { rel_start: u32.MAX, rel_len: exp.raw_u32() }
+    }
+
+    pub pure fn is_expansion(self) -> bool = self.rel_start == u32.MAX;
+
+    pub pure fn expansion_id(self) -> ?ExpansionId {
+        return null while self.rel_start != u32.MAX;
+        ExpansionId.new(self.rel_len)
+    }
+
+    pub pure fn to_file_range(self, item_base_byte: u32) -> ?Tuple<u32, u32> {
+        return null while self.is_expansion();
+        let start? = item_base_byte.checked_add(self.rel_start) else { return null; }
+        let _end? = start.checked_add(self.rel_len) else { return null; }
+        (start, self.rel_len)
+    }
+}
+
+^attrs.packed.byte
+pub struct ExtraSlice {
+    pub start: u32,
+    pub len: u32,
+}
+
+derive Clone, Copy, Eq, Hash, Debug for ExtraSlice;
+
+impl Send for ExtraSlice {}
+
+impl Sync for ExtraSlice {}
+
+impl ExtraSlice {
+    pub const EMPTY: Self = Self { start: 0u32, len: 0u32 }
+
+    pub pure fn new(start: u32, len: u32) -> ?Self {
+        let _end? = start.checked_add(len) else { return null; }
+        Self { start: start, len: len }
+    }
+
+    pub pure fn is_empty(self) -> bool = self.len == 0u32;
+    pub pure fn start_usize(self) -> usize = self.start.as(usize);
+    pub pure fn len_usize(self) -> usize = self.len.as(usize);
+    pub pure fn end_usize(self) -> usize = self.start.as(usize) + self.len.as(usize);
+}
+
+pub struct DiagSpan {
+    pub file: FileId,
+    pub start: u32,
+    pub len: u32,
+    pub expansion: ?ExpansionId,
+}
+
+derive Clone, Copy, Eq, Debug for DiagSpan;
+
+impl Send for DiagSpan {}
+
+impl Sync for DiagSpan {}
+
+impl DiagSpan {
+    pub pure fn new(file: FileId, start: u32, len: u32, .expansion: ?ExpansionId = null) -> Self {
+        Self { file: file, start: start, len: len, expansion: expansion }
+    }
+
+    pub pure fn end(self) -> u32 = self.start.saturating_add(self.len);
+}

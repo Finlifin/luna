@@ -1,0 +1,84 @@
+{-
+    `luna_base` 布局、Niche、位编码与 `StringPool` 契约测试。
+-}
+use hash.{Digest128, Digest256, stable_hash64_str}
+use ids.{DeclId, DiskHandle, ExpansionId, GlobalRuntimeId, ModuleId, OpenInstanceId, PackageId, SymId}
+use modifiers.{FnModifiers, OpPostfix}
+use span.{ExtraSlice, ItemRelSpan}
+use std.mem.ArenaAllocator;
+use std.prelude.*;
+use strings.{StringPool, str_as_bytes}
+
+test option_case_zero_overhead_niches {
+    std.panic.assert_eq(Type.size_of(?PackageId), Type.size_of(PackageId));
+    std.panic.assert_eq(Type.size_of(?ModuleId), Type.size_of(ModuleId));
+    std.panic.assert_eq(Type.size_of(?DeclId), Type.size_of(DeclId));
+    std.panic.assert_eq(Type.size_of(?SymId), Type.size_of(SymId));
+    std.panic.assert_eq(Type.size_of(?GlobalRuntimeId), Type.size_of(GlobalRuntimeId));
+    std.panic.assert_eq(Type.size_of(?OpenInstanceId), Type.size_of(OpenInstanceId));
+    std.panic.assert_eq(Type.size_of(?ExpansionId), Type.size_of(ExpansionId));
+    std.panic.assert_eq(Type.size_of(PackageId), 2usize);
+    std.panic.assert_eq(Type.size_of(DeclId), 4usize);
+    std.panic.assert(DeclId.new(u32.MAX) matches null);
+    std.panic.assert(PackageId.new(u16.MAX) matches null);
+}
+
+test packed_layouts_and_disk_handle {
+    std.panic.assert_eq(Type.size_of(DiskHandle), 4usize);
+    std.panic.assert_eq(Type.size_of(ItemRelSpan), 8usize);
+    std.panic.assert_eq(Type.size_of(ExtraSlice), 8usize);
+    std.panic.assert_eq(Type.size_of(FnModifiers), 2usize);
+    std.panic.assert_eq(Type.size_of(OpPostfix), 5usize);
+    std.panic.assert_eq(Type.size_of(Digest128), 16usize);
+    std.panic.assert_eq(Type.size_of(Digest256), 32usize);
+
+    let loc? = DiskHandle.local(42u32) else { std.panic.panic("expected local handle"); }
+    std.panic.assert(not loc.is_import);
+    std.panic.assert_eq(loc.index_u32(), 42u32);
+    std.panic.assert_eq(DiskHandle.from_u32(loc.to_u32()), loc);
+
+    let imp? = DiskHandle.imported(7u32) else { std.panic.panic("expected import handle"); }
+    std.panic.assert(imp.is_import);
+    std.panic.assert_eq(imp.index_u32(), 7u32);
+    std.panic.assert_eq(DiskHandle.from_u32(imp.to_u32()), imp);
+}
+
+test op_postfix_validation {
+    let wrap? = OpPostfix.from_bytes(str_as_bytes("%")) else { std.panic.panic("valid postfix"); }
+    std.panic.assert_eq(wrap.len_usize(), 1usize);
+    std.panic.assert_eq(wrap.byte_at(0usize), 0x25u8);
+
+    std.panic.assert(OpPostfix.from_bytes(str_as_bytes("<<<<<")) matches null);
+    std.panic.assert(OpPostfix.from_bytes(str_as_bytes("=")) matches null);
+}
+
+test string_pool_default_and_arena {
+    var pool = StringPool<>.new();
+    std.panic.assert_eq(pool.len(), 1usize);
+    let empty_s? = pool.get(SymId.EMPTY) else { std.panic.panic("empty sym missing"); }
+    std.panic.assert_eq(empty_s, "");
+
+    let a = pool.intern("alpha")! {
+        _ => std.panic.panic("intern failed"),
+    }
+    let b = pool.intern("beta")! {
+        _ => std.panic.panic("intern failed"),
+    }
+    let a2 = pool.intern("alpha")! {
+        _ => std.panic.panic("intern failed"),
+    }
+    std.panic.assert_eq(a, a2);
+    std.panic.assert(a != b);
+    std.panic.assert_eq(pool.get(a), "alpha");
+    std.panic.assert_eq(pool.get(b), "beta");
+    std.panic.assert_eq(stable_hash64_str("alpha"), stable_hash64_str("alpha"));
+
+    var arena = ArenaAllocator<>.new();
+    var apool = StringPool<.A = ArenaAllocator<>, .allocator = arena.ref>.new()! {
+        _ => std.panic.panic("arena alloc failed"),
+    }
+    let s = apool.intern("gamma")! {
+        _ => std.panic.panic("arena intern failed"),
+    }
+    std.panic.assert_eq(apool.get(s), "gamma");
+}

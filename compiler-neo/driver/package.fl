@@ -1,0 +1,35 @@
+{-
+    `luna_driver`: Unified stateful DriverEngine shared across CLI, `serve rpc`,
+    `serve packages-v1`, `lsp` and `mcp`.
+    Owns VFS overlays, sysroot discovery, `luna.lock` v1 verification, content-addressed
+    `.flimg`/`.flres`/`.flobj`/`.flbc` disk cache, parallel CGU compilation, linking, and test execution.
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry.compiler",
+    name: "luna_driver",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    description: "Unified DriverEngine, request/response contracts, VFS overlays, Merkle/CGU/lockfile cache and linker",
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        luna_base: { path: "../base" },
+        luna_lex: { path: "../lex" },
+        luna_syntax: { path: "../syntax" },
+        luna_fmt: { path: "../fmt" },
+        luna_resolve: { path: "../resolve" },
+        luna_hir: { path: "../hir" },
+        luna_pool: { path: "../pool" },
+        luna_body_ir: { path: "../body_ir" },
+        luna_fcu: { path: "../fcu" },
+        luna_resolution: { path: "../resolution" },
+        luna_comptime: { path: "../comptime" },
+        luna_elab: { path: "../elab" },
+        luna_verify: { path: "../verify" },
+        luna_iir: { path: "../iir" },
+        luna_backend_llvm: { path: "../backend_llvm" },
+        vfs_kit: { path: "../../packages/vfs_kit" },
+        crypto_hash: { path: "../../packages/crypto_hash" },
+        parallel_kit: { path: "../../packages/parallel_kit" },
+        object_kit: { path: "../../packages/object_kit" },
+    },
+}

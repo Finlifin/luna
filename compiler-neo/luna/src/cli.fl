@@ -1,0 +1,74 @@
+{-
+    `luna.cli` — 单二进制命令行参数契约与退出码规范（严格对齐 Stage-0 `luna`）。
+
+    退出码契约：
+    - `0`：正常成功（含 `--help`/`--version`）
+    - `1`：编译/测试/检查/格式化差异失败
+    - `2`：参数错误 / 未知子命令（错误写入 stderr）
+    - `run`：原样透传子进程退出码
+-}
+use luna_driver.{ArtifactKind, DriverCommand, DumpStage, EvalMode, InspectKind, PkgOpKind, QueryKind}
+use std.prelude.*;
+
+pub const LUNA_VERSION: str = "luna 0.1.0 (self-hosting architecture)";
+
+pub const EXIT_OK: i32 = 0i32;
+pub const EXIT_FAIL: i32 = 1i32;
+pub const EXIT_USAGE: i32 = 2i32;
+
+pub enum ServeProtocol {
+    rpc_json,
+    packages_v1,
+    lsp_stdio,
+    mcp_stdio,
+}
+
+derive Clone, Copy, Eq, Debug for ServeProtocol;
+
+pub enum CliAction {
+    show_help,
+    show_version,
+    run_driver(DriverCommand),
+    run_serve(ServeProtocol),
+    usage_error,
+}
+
+derive Clone, Copy, Eq, Debug for CliAction;
+
+pub pure fn classify_top_command(arg: str) -> CliAction {
+    arg match {
+        "-h" or "--help" or "help" => CliAction.show_help,
+        "-V" or "--version" => CliAction.show_version,
+        "check" => CliAction.run_driver(DriverCommand.check_cmd),
+        "build" => CliAction.run_driver(DriverCommand.build_cmd(ArtifactKind.native_object)),
+        "run" => CliAction.run_driver(DriverCommand.run_cmd),
+        "test" => CliAction.run_driver(DriverCommand.test_cmd),
+        "comptime" => CliAction.run_driver(DriverCommand.comptime_cmd),
+        "dump" => CliAction.run_driver(DriverCommand.dump_cmd(DumpStage.ast)),
+        "fmt" => CliAction.run_driver(DriverCommand.format_cmd),
+        "outline" => CliAction.run_driver(DriverCommand.outline_cmd),
+        "query" => CliAction.run_driver(DriverCommand.query_cmd(QueryKind.symbol_q)),
+        "inspect" => CliAction.run_driver(DriverCommand.inspect_cmd(InspectKind.item_insp)),
+        "expand" => CliAction.run_driver(DriverCommand.expand_cmd),
+        "eval" => CliAction.run_driver(DriverCommand.eval_cmd(EvalMode.comptime_eval)),
+        "refactor" => CliAction.run_driver(DriverCommand.rename_cmd),
+        "explain" => CliAction.run_driver(DriverCommand.explain_cmd),
+        "init" => CliAction.run_driver(DriverCommand.pkg_op_cmd(PkgOpKind.init_pkg)),
+        "new" => CliAction.run_driver(DriverCommand.pkg_op_cmd(PkgOpKind.new_pkg)),
+        "add" => CliAction.run_driver(DriverCommand.pkg_op_cmd(PkgOpKind.add_dep)),
+        "tree" => CliAction.run_driver(DriverCommand.pkg_op_cmd(PkgOpKind.tree_view)),
+        "lock" => CliAction.run_driver(DriverCommand.pkg_op_cmd(PkgOpKind.lock_file)),
+        "metadata" => CliAction.run_driver(DriverCommand.pkg_op_cmd(PkgOpKind.metadata_view)),
+        "clean" => CliAction.run_driver(DriverCommand.pkg_op_cmd(PkgOpKind.clean_cache)),
+        "demangle" => CliAction.run_driver(DriverCommand.demangle_cmd),
+        "symbolize" => CliAction.run_driver(DriverCommand.symbolize_cmd),
+        "serve" => CliAction.run_serve(ServeProtocol.rpc_json),
+        "lsp" => CliAction.run_serve(ServeProtocol.lsp_stdio),
+        "mcp" => CliAction.run_serve(ServeProtocol.mcp_stdio),
+        _ => CliAction.usage_error,
+    }
+}
+
+pub pure fn help_text() -> str {
+    "luna — Pure-Flurry self-hosting compiler\n\nUsage: luna <command> [options]\n\nCommands:\n  check, build, run, test, comptime, dump, fmt\n  init, new, add, tree, lock, metadata, clean\n  outline, query, inspect, expand, eval, refactor, explain\n  demangle, symbolize, serve, lsp, mcp, help\n"
+}

@@ -1,0 +1,38 @@
+{-
+    `luna_syntax` 契约测试：AstId niche、SoA 节点写入与 StableVariantPatternView 模式解构。
+-}
+use ast.{AstId, AstTag, AstTree}
+use luna_base.{ItemRelSpan, SymId}
+use luna_lex.TokenId;
+use source_map.SourceMap;
+use std.prelude.*;
+use views.AstNodeView;
+
+test ast_id_niche_and_variant_pattern_view {
+    std.panic.assert_eq(Type.size_of(?AstId), Type.size_of(AstId));
+    std.panic.assert_eq(Type.size_of(AstId), 4usize);
+
+    var map = SourceMap<>.new();
+    let file = map.add("expr.fl", "a + b")! {
+        _ => std.panic.panic("add failed"),
+    }
+    var tree = AstTree<map.ref, file>.new();
+    let t0 = TokenId.new(0u32).unwrap();
+    let sym_a = SymId.new(1u32).unwrap();
+    let sym_b = SymId.new(2u32).unwrap();
+
+    let lhs = tree.push_node(AstTag.expr_ident, sym_a.raw_u32().as(u64), ItemRelSpan.SYNTHETIC, t0, t0);
+    let rhs = tree.push_node(AstTag.expr_ident, sym_b.raw_u32().as(u64), ItemRelSpan.SYNTHETIC, t0, t0);
+    let packed_bin = lhs.raw_u32().as(u64) + (rhs.raw_u32().as(u64) * 4294967296u64);
+    let bin = tree.push_node(AstTag.expr_binary, packed_bin, ItemRelSpan.SYNTHETIC, t0, t0);
+
+    let view = AstNodeView<map.ref, file, tree.ref> { id: bin }
+    let matched = view match {
+        .binary { lhs: l, rhs: r } => l == lhs and r == rhs,
+        .ident(_) => false,
+        .paren_expr(_) => false,
+        .invalid => false,
+        .other(_) => false,
+    }
+    std.panic.assert(matched);
+}

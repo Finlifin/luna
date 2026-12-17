@@ -1,0 +1,41 @@
+{-
+    `luna_base.errors` — 公共基础错误类型与领域+分配器双轨交付辅助。
+
+    输入/输出：
+    - `BudgetErr`：燃料耗尽、递归深度超限、Arena 内存预算超限（绝不伪装成类型反证！）。
+    - `BaseErr`：基础容器/编码越界错误。
+    - `deliver_domain_alloc`：统一将 `![AllocErr, D] T` 交付为 `!DecideAllocErr(alloc) !D T`，
+      全编译器复用，消除重复 `inline if Id<alloc>` 模板。
+-}
+use std.mem.{AllocErr, DecideAllocErr, DefaultAllocator, Id}
+use std.prelude.*;
+
+pub enum BudgetErr {
+    FuelExhausted,
+    DepthLimitExceeded,
+    ArenaLimitExceeded,
+}
+
+derive Clone, Copy, Eq, Debug for BudgetErr;
+
+pub enum BaseErr {
+    SymbolTableOverflow,
+    InvalidUtf8Slice,
+    BufferOverflow,
+}
+
+derive Clone, Copy, Eq, Debug for BaseErr;
+
+pub fn deliver_domain_alloc(
+    comptime D: Type,
+    result: ![AllocErr, D] T,
+) -> !DecideAllocErr(allocator) !D T where quote allocator: lift Type.vars.Any, T: Type {
+    inline if Id<allocator> == Id<DefaultAllocator.default> {
+        result! {
+            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
+            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+        }
+    } else {
+        result
+    }
+}

@@ -1,0 +1,72 @@
+{-
+    `luna_hir.views` — `HirExprView<hir>` 的 `StableVariantPatternView` 零拷贝模式解构视图。
+-}
+use ir.{FileHir, HirExprId, HirExprTag, HirTakeViewKind}
+use luna_base.DeclId;
+use std.prelude.*;
+
+pub enum HirExprViewTag {
+    invalid,
+    resolved_def,
+    take_view,
+    other,
+}
+
+derive Clone, Copy, Eq, Debug for HirExprViewTag;
+
+pub struct HirTakeViewData {
+    pub kind_raw: u8,
+    pub operand: HirExprId,
+}
+
+derive Clone, Copy, Eq, Debug for HirTakeViewData;
+
+pub pure comptime fn HirExprViewPayload(tag: Symbol) -> Type {
+    tag match {
+        .invalid => void,
+        .resolved_def => DeclId,
+        .take_view => HirTakeViewData,
+        .other => HirExprTag,
+        _ => NoReturn,
+    }
+}
+
+pub struct HirExprView where quote hir: *FileHir {
+    pub id: HirExprId,
+}
+
+impl Clone for HirExprView<hir> where quote hir: *FileHir {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for HirExprView<hir> where quote hir: *FileHir {}
+
+impl VariantPatternView for HirExprView<hir> where quote hir: *FileHir {
+    assoc Tag: Type = HirExprViewTag;
+    assoc View: pure comptime fn(Symbol) -> Type = HirExprViewPayload;
+
+    fn variant_pattern_view_tag(*self) -> HirExprViewTag {
+        let t? = hir.expr_tag(self.id.*) else { return .invalid; }
+        t match {
+            .invalid => .invalid,
+            .resolved_def => .resolved_def,
+            .take_view => .take_view,
+            _ => .other,
+        }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        let bits = hir.expr_raw_data(self.id.*).unwrap_or(0u64);
+        inline when {
+            tag == .invalid => (),
+            tag == .resolved_def => DeclId.new(bits'bitvec[0..32].as(u32)).unwrap(),
+            tag
+                == .take_view =>
+                HirTakeViewData { kind_raw: bits'bitvec[0..8].as(u8), operand: HirExprId.new(bits'bitvec[32..64].as(u32)).unwrap_or(self.id.*) },
+            tag == .other => hir.expr_tag(self.id.*).unwrap_or(HirExprTag.invalid),
+            else => builtin.control.runtime_abort(),
+        }
+    }
+}
+
+unsafe impl StableVariantPatternView for HirExprView<hir> where quote hir: *FileHir {}

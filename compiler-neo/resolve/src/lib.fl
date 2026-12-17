@@ -1,0 +1,33 @@
+{-
+    `luna_resolve` — 清单、模块树、导入解析与宏展开边界显式导出入口。
+-}
+pub use macros.{MacroCallKind, MacroCallSite, MacroErr, MacroExpansion, expand_macro}
+pub use manifest.{
+    DepSpec,
+    ManifestErr,
+    NamedTarget,
+    PackageManifest,
+    ResolvedPackage,
+    UmbrellaManifest,
+    WorkspaceGraph,
+    is_builtin_impl_exempt_pkg,
+    is_implicit_prelude_sysroot_pkg,
+    parse_package_manifest,
+    parse_umbrella_manifest,
+    resolve_workspace_graph,
+}
+pub use scopes.{
+    BindingTarget,
+    ExportEntry,
+    ExportSlotKey,
+    ImportKind,
+    ModuleMeta,
+    ModuleTree,
+    NegativeExportDep,
+    PackageSetBase,
+    PathAnchor,
+    ResolvedPackageSet,
+    ScopeId,
+}
+
+use tests;

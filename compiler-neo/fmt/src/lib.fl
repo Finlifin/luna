@@ -1,0 +1,7 @@
+{-
+    `luna_fmt` — 格式化器显式导出入口。
+-}
+pub use config.{FormatConfig, FormatDirective, FormatErr, NewlineStyle, SmallHeuristics}
+pub use formatter.{FormatOutput, format_source}
+
+use tests;

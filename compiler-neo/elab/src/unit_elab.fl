@@ -1,0 +1,97 @@
+{-
+    `luna_elab.unit_elab` — `ElabEnv` (`direct_passing`)、`UnitElab` 局部状态与顶层冻结入口。
+
+    子模块拆分计划（实现期按职责拆分为包私有 `impl:name` + `impl use`，杜绝 3.5 万行单体文件）：
+    - `sigs`：声明头、`NominalHeader`、`TraitHeader`、`ImplHeader`、`AliasDef`
+    - `calls`：双向实参协同、`post do`、`implicit`、变参收集、`quote` 环境交付计划
+    - `exprs`：核心分派（委托 `control` / `closures` / `effects` / `operators` / `literals` / `coercions`）
+    - `patterns`：模式 elaboration 与 Maranget `CompactMatchPlan` 决策 DAG 编译
+    - `cmtt`：staged code/pattern quote、splice、模板实例化
+    - `freeze`：严格冻结边界（消除活动 `MetaId`/waiter/`TypedContinuation`、原子提交 `StagedSynthDefs`）
+-}
+use candidate.TrialTx;
+use luna_base.{DeclId, TargetSpec, emit_diag}
+use luna_body_ir.BodyIr;
+use luna_fcu.{Fcu, PerThread}
+use luna_pool.{InferenceArena, TermId}
+use luna_resolution.{ImplOverlay, PtcSolver}
+use std.mem.{Allocator, DefaultAllocator}
+use std.prelude.*;
+
+pub enum ElabErr {
+    FreezeFailed,
+    BudgetExhausted,
+    UnresolvedMandatoryObligation,
+}
+
+derive Clone, Copy, Eq, Debug for ElabErr;
+
+pub effect enum ElabEnv {
+    ^attrs.effects.direct_passing
+    target() -> TargetSpec,
+}
+
+pub struct UnitElab
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub owner: DeclId,
+    pub inf: InferenceArena<.A = A, .allocator = allocator>,
+    pub ptc: PtcSolver<.A = A, .allocator = allocator>,
+    pub overlay: ImplOverlay<.A = A, .allocator = allocator>,
+    pub body: BodyIr<.A = A, .allocator = allocator>,
+}
+
+impl UnitElab<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new(owner: DeclId) -> Self {
+        Self {
+            owner: owner,
+            inf: InferenceArena<.A = A, .allocator = alloc>.new(),
+            ptc: PtcSolver<.A = A, .allocator = alloc>.new(),
+            overlay: ImplOverlay<.A = A, .allocator = alloc>.new(),
+            body: BodyIr<.A = A, .allocator = alloc>.new(owner),
+        }
+    }
+
+    pub fn begin_trial(*self) -> TrialTx {
+        TrialTx.begin(self.inf.checkpoint(), self.ptc.checkpoint(), self.body.checkpoint(), self.overlay.checkpoint())
+    }
+
+    pub fn rollback_trial(*self, tx: TrialTx)
+    where
+        outcomes
+            modify(self)
+                and kill(self.inf.state_view(), self.ptc.state_view(), self.body.state_view(), self.overlay.state_view())
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system(),
+    {
+        let (im, pm, bm, om) = tx.into_rollback_marks();
+        self.inf.rollback(im);
+        self.ptc.rollback(pm);
+        self.body.rollback(bm);
+        self.overlay.rollback(om);
+    }
+}
+
+-- TODO(luna-impl): 声明签名 elaboration（写入 Fcu DenseDeclTable.sigs）
+pub fn elaborate_decl_sig(pt: *PerThread<fcu>, decl: DeclId) -> #emit_diag !ElabErr TermId where quote fcu: *Fcu {
+    let _ = pt;
+    let _ = decl;
+    builtin.control.runtime_abort()
+}
+
+-- TODO(luna-impl): 函数体双向代数效应 elaboration + 严格冻结边界
+pub fn elaborate_fn_body(pt: *PerThread<fcu>, decl: DeclId) -> #emit_diag !ElabErr BodyIr<> where quote fcu: *Fcu {
+    let _ = pt;
+    let _ = decl;
+    builtin.control.runtime_abort()
+}

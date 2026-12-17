@@ -1,0 +1,266 @@
+{-
+    `luna_iir.unit` — 具体、非 SSA 扁平 SoA `IirUnit`（82 `IirOp`）、ABI 属性与 `StableVariantPatternView`。
+
+    核心不变量（对齐 `docs/compilation/iir-and-codegen.md` 与 `AGENTS.md` §5）：
+    - `IirUnit` 不预设 SSA，保留结构化循环、闭包、模式匹配计划与效应处理；
+    - 错误交付（`ERROR_WRAP`/`ERROR_ELIM`）与代数效应（`EFFECT_REQUEST`/`EFFECT_HANDLE`/`EFFECT_RESUME`）
+      严格分离为两种独立 ABI，绝不合并。
+    - 零 LLVM 类型或句柄依赖，保证任何后端（LLVM / 原生机器码 / 投影设备后端）可直接消费。
+-}
+use keys.{MonoKey, PhysicalCodegenKey}
+use luna_base.{DeclId, Digest128, Digest256, ItemRelSpan, ModuleId, PackageId, SymId}
+use luna_body_ir.{CompactMatchPlan, PatternStore}
+use luna_pool.TermId;
+use luna_verify.CleanupSite;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub struct IirInstId {
+    raw: u32,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for IirInstId;
+
+impl Send for IirInstId {}
+
+impl Sync for IirInstId {}
+
+unsafe impl OptionCase for IirInstId {
+    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+    unsafe fn option_case_null() -> Self = IirInstId { raw: u32.MAX }
+}
+
+impl IirInstId {
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == u32.MAX;
+        Self { raw: raw }
+    }
+
+    pub pure fn raw_u32(self) -> u32 = self.raw;
+    pub pure fn index(self) -> usize = self.raw.as(usize);
+}
+
+pub struct RawIirOp {
+    pub raw: u8,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for RawIirOp;
+
+impl RawIirOp {
+    pub const UNIT: Self = Self { raw: 0x00u8 }
+    pub const LIT_INT: Self = Self { raw: 0x01u8 }
+    pub const LIT_FLOAT: Self = Self { raw: 0x02u8 }
+    pub const LIT_STR: Self = Self { raw: 0x03u8 }
+    pub const LOCAL: Self = Self { raw: 0x08u8 }
+    pub const BLOCK: Self = Self { raw: 0x10u8 }
+    pub const IF_OP: Self = Self { raw: 0x11u8 }
+    pub const MATCH_OP: Self = Self { raw: 0x12u8 }
+    pub const LOOP_OP: Self = Self { raw: 0x13u8 }
+    pub const RETURN_OP: Self = Self { raw: 0x14u8 }
+    pub const CALL_DIRECT: Self = Self { raw: 0x20u8 }
+    pub const CALL_INDIRECT: Self = Self { raw: 0x21u8 }
+    pub const INTRINSIC: Self = Self { raw: 0x22u8 }
+    pub const DYN_CALL: Self = Self { raw: 0x23u8 }
+    pub const BIT_CONCAT: Self = Self { raw: 0x30u8 }
+    pub const BIT_SLICE: Self = Self { raw: 0x31u8 }
+    pub const ERROR_WRAP: Self = Self { raw: 0x40u8 }
+    pub const ERROR_ELIM: Self = Self { raw: 0x41u8 }
+    pub const EFFECT_REQUEST: Self = Self { raw: 0x44u8 }
+    pub const EFFECT_HANDLE: Self = Self { raw: 0x45u8 }
+    pub const EFFECT_RESUME: Self = Self { raw: 0x46u8 }
+    pub const DROP_CALL: Self = Self { raw: 0x4Cu8 }
+    pub const ABORT_OOM: Self = Self { raw: 0x51u8 }
+}
+
+^attrs.packed.bit
+pub struct PointerParamAttrs {
+    pub noalias: bool,
+    pub readonly: bool,
+    pub writeonly: bool,
+    pub nocapture: bool,
+    pub nonnull: bool,
+    pub dereferenceable: bool,
+    pub _pad: u2,
+}
+
+impl Clone for PointerParamAttrs {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for PointerParamAttrs {}
+
+^attrs.packed.bit
+pub struct BehaviorAttributes {
+    pub terminates: bool,
+    pub no_trap_or_unwind: bool,
+    pub no_free: bool,
+    pub no_sync: bool,
+    pub readonly_mem: bool,
+    pub readnone_mem: bool,
+    pub has_capturing_effect: bool,
+    pub _pad: u1,
+}
+
+impl Clone for BehaviorAttributes {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for BehaviorAttributes {}
+
+impl BehaviorAttributes {
+    pub const CONSERVATIVE: Self = Self {
+        terminates: false,
+        no_trap_or_unwind: false,
+        no_free: false,
+        no_sync: false,
+        readonly_mem: false,
+        readnone_mem: false,
+        has_capturing_effect: false,
+        _pad: 0u1,
+    }
+}
+
+pub enum CallConv {
+    flurry_fast,
+    c_abi,
+    system_abi,
+    stdcall,
+    win64,
+    sysv64,
+    cold_cc,
+}
+
+derive Clone, Copy, Eq, Debug for CallConv;
+
+pub struct FunctionLinkAttrs {
+    pub call_conv: CallConv,
+    pub is_cold: bool,
+    pub no_mangle: bool,
+    pub export_c: bool,
+    pub is_test: bool,
+    pub is_variadic: bool,
+    pub is_weak: bool,
+}
+
+derive Clone, Copy, Eq, Debug for FunctionLinkAttrs;
+
+impl FunctionLinkAttrs {
+    pub pure fn default_internal() -> Self {
+        Self { call_conv: .flurry_fast, is_cold: false, no_mangle: false, export_c: false, is_test: false, is_variadic: false, is_weak: false }
+    }
+}
+
+pub struct IirParam {
+    pub ty: TermId,
+    pub ptr_attrs: PointerParamAttrs,
+    pub by_move: bool,
+}
+
+derive Clone, Copy, Debug for IirParam;
+
+pub struct IirUnit
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub key: MonoKey,
+    pub physical_key: PhysicalCodegenKey,
+    pub owner_pkg: PackageId,
+    pub owner_module: ModuleId,
+    pub symbol: SymId,
+    pub content_hash: Digest256,
+    pub abi_sig_hash: Digest128,
+    pub return_ty: TermId,
+    pub error_row: TermId,
+    pub effect_row: TermId,
+    pub behavior: BehaviorAttributes,
+    pub link_attrs: FunctionLinkAttrs,
+    pub root: ?IirInstId,
+    pub params: Vec<IirParam, .A = A, .allocator = allocator>,
+    ops: Vec<RawIirOp, .A = A, .allocator = allocator>,
+    data: Vec<u64, .A = A, .allocator = allocator>,
+    tys: Vec<TermId, .A = A, .allocator = allocator>,
+    extra: Vec<u32, .A = A, .allocator = allocator>,
+    patterns: PatternStore<.A = A, .allocator = allocator>,
+    match_plans: Vec<CompactMatchPlan, .A = A, .allocator = allocator>,
+    cleanup_sites: Vec<CleanupSite, .A = A, .allocator = allocator>,
+    spans: Vec<ItemRelSpan, .A = A, .allocator = allocator>,
+    pub callees: Vec<PhysicalCodegenKey, .A = A, .allocator = allocator>,
+    pub nominals: Vec<TermId, .A = A, .allocator = allocator>,
+    pub statics: Vec<DeclId, .A = A, .allocator = allocator>,
+}
+
+impl IirUnit<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn inst_count(*self) -> usize = self.ops.len();
+    pub fn op_of(*self, id: IirInstId) -> ?RawIirOp = self.ops.get(id.index());
+    pub fn raw_data_of(*self, id: IirInstId) -> ?u64 = self.data.get(id.index());
+    pub fn ty_of(*self, id: IirInstId) -> ?TermId = self.tys.get(id.index());
+}
+
+pub enum IirInstViewTag {
+    unit_op,
+    error_wrap,
+    effect_request,
+    abort_oom,
+    other,
+}
+
+derive Clone, Copy, Eq, Debug for IirInstViewTag;
+
+pub pure comptime fn IirInstViewPayload(tag: Symbol) -> Type {
+    tag match {
+        .unit_op => void,
+        .error_wrap => IirInstId,
+        .effect_request => DeclId,
+        .abort_oom => void,
+        .other => RawIirOp,
+        _ => NoReturn,
+    }
+}
+
+pub struct IirInstView where quote unit: *IirUnit {
+    pub id: IirInstId,
+}
+
+impl Clone for IirInstView<unit> where quote unit: *IirUnit {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for IirInstView<unit> where quote unit: *IirUnit {}
+
+impl VariantPatternView for IirInstView<unit> where quote unit: *IirUnit {
+    assoc Tag: Type = IirInstViewTag;
+    assoc View: pure comptime fn(Symbol) -> Type = IirInstViewPayload;
+
+    fn variant_pattern_view_tag(*self) -> IirInstViewTag {
+        let op = unit.op_of(self.id.*).unwrap_or(RawIirOp.UNIT);
+        when {
+            op == RawIirOp.UNIT => .unit_op,
+            op == RawIirOp.ERROR_WRAP => .error_wrap,
+            op == RawIirOp.EFFECT_REQUEST => .effect_request,
+            op == RawIirOp.ABORT_OOM => .abort_oom,
+            else => .other,
+        }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        let bits = unit.raw_data_of(self.id.*).unwrap_or(0u64);
+        inline when {
+            tag == .unit_op => (),
+            tag == .error_wrap => IirInstId.new(bits'bitvec[0..32].as(u32)).unwrap_or(self.id.*),
+            tag == .effect_request => DeclId.new(bits'bitvec[0..32].as(u32)).unwrap(),
+            tag == .abort_oom => (),
+            tag == .other => unit.op_of(self.id.*).unwrap_or(RawIirOp.UNIT),
+            else => builtin.control.runtime_abort(),
+        }
+    }
+}
+
+unsafe impl StableVariantPatternView for IirInstView<unit> where quote unit: *IirUnit {}

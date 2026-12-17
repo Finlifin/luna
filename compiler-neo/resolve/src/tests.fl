@@ -1,0 +1,23 @@
+use manifest.{is_builtin_impl_exempt_pkg, is_implicit_prelude_sysroot_pkg}
+use scopes.{ModuleTree, ScopeId}
+use std.prelude.*;
+
+test resolve_sysroot_invariants_and_scope_niche {
+    std.panic.assert_eq(Type.size_of(?ScopeId), Type.size_of(ScopeId));
+    std.panic.assert_eq(Type.size_of(ScopeId), 4usize);
+
+    -- 5 implicit preludes (never std)
+    std.panic.assert(is_implicit_prelude_sysroot_pkg("builtin"));
+    std.panic.assert(is_implicit_prelude_sysroot_pkg("meta"));
+    std.panic.assert(is_implicit_prelude_sysroot_pkg("build"));
+    std.panic.assert(is_implicit_prelude_sysroot_pkg("attrs"));
+    std.panic.assert(is_implicit_prelude_sysroot_pkg("verification"));
+    std.panic.assert(not is_implicit_prelude_sysroot_pkg("std"));
+
+    -- 6 packages exempt from builtin-type orphan rule (includes std)
+    std.panic.assert(is_builtin_impl_exempt_pkg("std"));
+    std.panic.assert(not is_builtin_impl_exempt_pkg("json_kit"));
+
+    let tree = ModuleTree<>.new();
+    std.panic.assert_eq(tree.module_count(), 0usize);
+}

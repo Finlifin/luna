@@ -1,0 +1,27 @@
+{-
+    `luna_elab`: Native algebraic-effect elaboration engine.
+    - Read-only ambient context via `^attrs.effects.direct_passing` (`ElabEnv`)
+    - Local dependency suspension via `effect await_fact(..., catch k: Continuation)`
+      backed by `TypedContinuation` + `BoundedStackPool` (replaces Stage-0 hand-written GoalQueue!)
+    - Candidate trials via scoped handler `probe_candidate` + `Linear` `TrialTx`
+      (eliminates all 182 Stage-0 `in_speculative_probe()` guards!)
+    - Strict freeze boundary: zero live MetaId / WaitKey / TypedContinuation escapes into Fcu/BodyIr.
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry.compiler",
+    name: "luna_elab",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    description: "Native algebraic-effect elaboration with TypedContinuation+BoundedStackPool scheduling and Linear TrialTx",
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        luna_base: { path: "../base" },
+        luna_hir: { path: "../hir" },
+        luna_pool: { path: "../pool" },
+        luna_body_ir: { path: "../body_ir" },
+        luna_fcu: { path: "../fcu" },
+        luna_resolution: { path: "../resolution" },
+        luna_comptime: { path: "../comptime" },
+        rollback_kit: { path: "../../packages/rollback_kit" },
+    },
+}

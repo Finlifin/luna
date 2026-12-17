@@ -1,0 +1,154 @@
+{-
+    `luna_resolve.scopes` — 模块树、三层可见性、`ExportSlot` 按名分片槽与负依赖解析。
+
+    核心不变量（对齐 `docs/compilation/incremental-architecture.md` §3）：
+    - 严禁 `pub use A.*;`（链式通配重导出直接报 `PublicGlobImport` 错误），保证任意模块导出集单趟闭合。
+    - 模块内 `use A.*;` 仅在引用外层名称时订阅 `NegativeExportDep { subscriber, watched, absent_name }`，
+      上游新增无关符号不触发下游失效。
+    - 严格追踪 `ModuleMeta.is_pkg_root`（`lib.fl`/`main.fl`）：包根模块绝不向下扩散匿名
+      `impl` / `derive` / `open fn` 局部性。
+    - 5 个隐式 prelude（`builtin`/`meta`/`build`/`attrs`/`verification`）永不向提供者自身注入；
+      `std.prelude` 必须显式导入。
+    - 分层冻结 `PackageSetBase`（对应 `.flres`），热编译时直接 `extend_package_set` 复用上游 ID 分配。
+-}
+use luna_base.{DeclId, ExtraSlice, ModuleId, PackageId, SymId, Visibility, emit_diag}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub struct ScopeId {
+    raw: u32,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for ScopeId;
+
+impl Send for ScopeId {}
+
+impl Sync for ScopeId {}
+
+unsafe impl OptionCase for ScopeId {
+    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+    unsafe fn option_case_null() -> Self = ScopeId { raw: u32.MAX }
+}
+
+impl ScopeId {
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == u32.MAX;
+        Self { raw: raw }
+    }
+
+    pub pure fn raw_u32(self) -> u32 = self.raw;
+    pub pure fn index(self) -> usize = self.raw.as(usize);
+}
+
+pub enum PathAnchor {
+    local_anchor,
+    super_anchor(u16),
+    package_anchor,
+}
+
+derive Clone, Copy, Eq, Debug for PathAnchor;
+
+pub enum ImportKind {
+    single,
+    glob,
+    multi,
+    alias,
+}
+
+derive Clone, Copy, Eq, Debug for ImportKind;
+
+pub enum BindingTarget {
+    decl(DeclId),
+    module_ref(ModuleId),
+    package_ref(PackageId),
+    named_impl(DeclId),
+    named_derive(DeclId),
+    macro_def(DeclId),
+}
+
+derive Clone, Copy, Eq, Hash, Debug for BindingTarget;
+
+pub struct ExportEntry {
+    pub target: BindingTarget,
+    pub decl_vis: Visibility,
+    pub entry_vis: Visibility,
+    pub entry_scope: ScopeId,
+}
+
+derive Clone, Copy, Eq, Debug for ExportEntry;
+
+pub struct ExportSlotKey {
+    pub module: ModuleId,
+    pub name: SymId,
+}
+
+derive Clone, Copy, Eq, Hash, Debug for ExportSlotKey;
+
+pub struct NegativeExportDep {
+    pub subscriber: ModuleId,
+    pub watched: ModuleId,
+    pub absent_name: SymId,
+}
+
+derive Clone, Copy, Eq, Hash, Debug for NegativeExportDep;
+
+pub struct ModuleMeta {
+    pub id: ModuleId,
+    pub pkg: PackageId,
+    pub parent: ?ModuleId,
+    pub name: SymId,
+    pub is_pkg_root: bool,
+    pub visibility: Visibility,
+    pub files: ExtraSlice,
+}
+
+derive Clone, Copy, Eq, Debug for ModuleMeta;
+
+pub struct ModuleTree
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub modules: Vec<ModuleMeta, .A = A, .allocator = allocator>,
+    pub negative_deps: Vec<NegativeExportDep, .A = A, .allocator = allocator>,
+}
+
+impl ModuleTree<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new() -> Self {
+        Self { modules: Vec<ModuleMeta, .A = A, .allocator = alloc>.new(), negative_deps: Vec<NegativeExportDep, .A = A, .allocator = alloc>.new() }
+    }
+
+    pub fn module_count(*self) -> usize = self.modules.len();
+
+    pub fn get(*self, id: ModuleId) -> ?ModuleMeta {
+        self.modules.get(id.index())
+    }
+}
+
+pub struct PackageSetBase
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub tree: ModuleTree<.A = A, .allocator = allocator>,
+    pub next_decl_raw: u32,
+    pub next_scope_raw: u32,
+}
+
+pub struct ResolvedPackageSet
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub tree: ModuleTree<.A = A, .allocator = allocator>,
+    pub upstream_decl_end: u32,
+}

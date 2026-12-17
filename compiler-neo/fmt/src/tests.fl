@@ -1,0 +1,10 @@
+use config.{FormatConfig, NewlineStyle}
+use std.prelude.*;
+
+test format_config_defaults {
+    let cfg = FormatConfig.default_config();
+    std.panic.assert_eq(cfg.max_width, 100u32);
+    std.panic.assert_eq(cfg.tab_spaces, 4u32);
+    std.panic.assert_eq(cfg.newline_style, NewlineStyle.auto);
+    std.panic.assert(cfg.reorder_imports);
+}

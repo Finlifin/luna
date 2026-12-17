@@ -1,0 +1,37 @@
+use body.{BodyExprView, BodyIr, TypeRefColumn}
+use body_ids.{BodyFlags, ExprId, LocalIdx, MatchPlanIdx, PatId, RawOp, WitnessIdx}
+use luna_base.{DeclId, ItemRelSpan}
+use luna_pool.{RuntimeEnvId, TermId, TypeRef}
+use std.prelude.*;
+
+test body_ir_niches_lazy_env_and_pattern_view {
+    std.panic.assert_eq(Type.size_of(?ExprId), 4usize);
+    std.panic.assert_eq(Type.size_of(?PatId), 4usize);
+    std.panic.assert_eq(Type.size_of(?LocalIdx), 4usize);
+    std.panic.assert_eq(Type.size_of(?MatchPlanIdx), 4usize);
+    std.panic.assert_eq(Type.size_of(?WitnessIdx), 4usize);
+    std.panic.assert_eq(Type.size_of(BodyFlags), 1usize);
+
+    -- Lazy env column stays 0 bytes when all types have EMPTY RuntimeEnvId
+    var col = TypeRefColumn<>.new();
+    col.push(TypeRef.pure_core(TermId.TY_I32));
+    std.panic.assert(not col.has_envs_allocated());
+    let env1 = RuntimeEnvId.new(1u32).unwrap();
+    col.push(TypeRef.with_env(TermId.TY_U8, env1));
+    std.panic.assert(col.has_envs_allocated());
+    std.panic.assert_eq(col.get(0usize), TypeRef.pure_core(TermId.TY_I32));
+    std.panic.assert_eq(col.get(1usize), TypeRef.with_env(TermId.TY_U8, env1));
+
+    -- StableVariantPatternView over BodyIr
+    var body = BodyIr<>.new(DeclId.new(1u32).unwrap());
+    let l0 = LocalIdx.new(3u32).unwrap();
+    let e = body.push_expr(RawOp.LOCAL_READ, l0.raw_u32().as(u64), TypeRef.pure_core(TermId.TY_I32), ItemRelSpan.SYNTHETIC);
+    let view = BodyExprView<body.ref> { id: e }
+    let ok = view match {
+        .local_read(idx) => idx == l0,
+        .unit_val => false,
+        .call_witness(_) => false,
+        .other(_) => false,
+    }
+    std.panic.assert(ok);
+}

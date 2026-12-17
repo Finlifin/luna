@@ -1,0 +1,416 @@
+{-
+    `luna_body_ir.body` — 扁平 SoA `BodyIr`、懒分配 `TypeRefColumn`、Witness 槽位与 `BodyExprView`。
+
+    核心不变量（对齐 `03-body-ir-and-comptime.md`）：
+    - `TypeRefColumn` 在 `!has_runtime_envs` 时不为 `envs` 分配任何字节，仅存 4B `TermId` 列。
+    - `BodyIr.witnesses` 固化 `luna_resolution` 交付的不可变 trait/capability/pattern-view witness，
+      下游 `verify` 与 `iir` 直接按 `WitnessIdx` 读取，绝不重新猜测 impl（消除 Stage-0 分叉）。
+    - `BodyIrBudget` 以 64 MiB 默认上限对 `build`/`test` 模式施加流式背压，防止大工程内存膨胀。
+-}
+use body_ids.{BodyFlags, ExprId, LocalIdx, MatchPlanIdx, PatId, RawOp, RawPatOp, WitnessIdx}
+use builtin.fmt.ByteWriter;
+use luna_base.{DeclId, ExtraSlice, ItemRelSpan, StagePhase, SymId}
+use luna_pool.{EnvDeliverySource, RuntimeEnvId, SemanticPool, TermId, TypeRef}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+
+pub struct TypeRefColumn
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    cores: Vec<TermId, .A = A, .allocator = allocator>,
+    envs: Vec<RuntimeEnvId, .A = A, .allocator = allocator>,
+}
+
+impl TypeRefColumn<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new() -> Self {
+        Self { cores: Vec<TermId, .A = A, .allocator = alloc>.new(), envs: Vec<RuntimeEnvId, .A = A, .allocator = alloc>.new() }
+    }
+
+    pub fn len(*self) -> usize = self.cores.len();
+    pub fn has_envs_allocated(*self) -> bool = self.envs.len() > 0usize;
+
+    pub fn get(*self, idx: usize) -> ?TypeRef {
+        let core? = self.cores.get(idx) else { return null; }
+        let env = if self.envs.len() > idx { self.envs.get(idx).unwrap_or(RuntimeEnvId.EMPTY) } else { RuntimeEnvId.EMPTY }
+        TypeRef.with_env(core, env)
+    }
+
+    pub fn try_push(*self, ty: TypeRef) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.cores.buffer(), self.envs.buffer(), .heap)
+                and system(),
+    {
+        if ty.has_runtime_env() and self.envs.len() == 0usize {
+            let prev = self.cores.len();
+            self.envs.try_reserve(prev + 1usize)!;
+            for _ in 0usize..prev {
+                self.envs.try_push(RuntimeEnvId.EMPTY)!;
+            }
+        }
+        self.cores.try_push(ty.core)!;
+        if self.envs.len() > 0usize {
+            self.envs.try_push(ty.env)!;
+        }
+    }
+
+    pub fn push(*self, ty: TypeRef) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.cores.buffer(), self.envs.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_push(ty))
+    }
+
+    pub fn truncate(*self, n: usize)
+    where
+        outcomes modify(self) and kill(self.cores.buffer(), self.envs.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    {
+        self.cores.truncate(n);
+        if self.envs.len() > n {
+            self.envs.truncate(n);
+        }
+    }
+}
+
+pub struct LocalMeta {
+    pub name: SymId,
+    pub ty: TypeRef,
+    pub is_mutable: bool,
+    pub is_comptime: bool,
+    pub is_param: bool,
+    pub is_env_param: bool,
+}
+
+derive Clone, Copy, Eq, Debug for LocalMeta;
+
+pub struct RuntimeEnvParam {
+    pub local: LocalIdx,
+    pub hole_index: u16,
+    pub by_pointer: bool,
+    pub ty: TermId,
+}
+
+derive Clone, Copy, Eq, Debug for RuntimeEnvParam;
+
+pub struct RuntimeDelivery {
+    pub target_hole: u16,
+    pub source: EnvDeliverySource,
+}
+
+derive Clone, Copy, Eq, Debug for RuntimeDelivery;
+
+pub enum WitnessKind {
+    frozen_impl(DeclId),
+    local_impl(u32),
+    mounted_named_impl(DeclId),
+    caller_assumption(u32),
+    builtin_canonical(u16),
+}
+
+derive Clone, Copy, Eq, Debug for WitnessKind;
+
+pub struct BodyWitnessRecord {
+    pub kind: WitnessKind,
+    pub trait_decl: DeclId,
+    pub phase: StagePhase,
+    pub subject: TypeRef,
+    pub impl_subst: ExtraSlice,
+    pub env_deliveries: ExtraSlice,
+}
+
+derive Clone, Copy, Eq, Debug for BodyWitnessRecord;
+
+pub struct CompactMatchPlan {
+    pub root_decision: u32,
+    pub nodes: ExtraSlice,
+    pub arms: ExtraSlice,
+    pub is_exhaustive: bool,
+}
+
+derive Clone, Copy, Eq, Debug for CompactMatchPlan;
+
+pub struct BodyContracts {
+    pub requires_exprs: ExtraSlice,
+    pub ensures_exprs: ExtraSlice,
+    pub decreases_expr: ?ExprId,
+    pub outcomes_exprs: ExtraSlice,
+}
+
+derive Clone, Copy, Eq, Debug for BodyContracts;
+
+impl BodyContracts {
+    pub const EMPTY: Self = Self {
+        requires_exprs: ExtraSlice.EMPTY,
+        ensures_exprs: ExtraSlice.EMPTY,
+        decreases_expr: null,
+        outcomes_exprs: ExtraSlice.EMPTY,
+    }
+}
+
+pub struct PatternStore
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub ops: Vec<RawPatOp, .A = A, .allocator = allocator>,
+    pub data: Vec<u64, .A = A, .allocator = allocator>,
+    pub extra: Vec<u32, .A = A, .allocator = allocator>,
+    pub spans: Vec<ItemRelSpan, .A = A, .allocator = allocator>,
+}
+
+impl PatternStore<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new() -> Self {
+        Self {
+            ops: Vec<RawPatOp, .A = A, .allocator = alloc>.new(),
+            data: Vec<u64, .A = A, .allocator = alloc>.new(),
+            extra: Vec<u32, .A = A, .allocator = alloc>.new(),
+            spans: Vec<ItemRelSpan, .A = A, .allocator = alloc>.new(),
+        }
+    }
+}
+
+pub struct BodyMark {
+    pub expr_len: usize,
+    pub extra_len: usize,
+    pub pat_len: usize,
+    pub local_len: usize,
+    pub witness_len: usize,
+}
+
+derive Clone, Copy, Eq, Debug for BodyMark;
+
+pub struct BodyIr
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub owner: DeclId,
+    pub flags: BodyFlags,
+    pub root: ?ExprId,
+    pub param_count: u16,
+    pub env_param_count: u16,
+    ops: Vec<RawOp, .A = A, .allocator = allocator>,
+    data: Vec<u64, .A = A, .allocator = allocator>,
+    tys: TypeRefColumn<.A = A, .allocator = allocator>,
+    extra: Vec<u32, .A = A, .allocator = allocator>,
+    patterns: PatternStore<.A = A, .allocator = allocator>,
+    locals: Vec<LocalMeta, .A = A, .allocator = allocator>,
+    env_params: Vec<RuntimeEnvParam, .A = A, .allocator = allocator>,
+    deliveries: Vec<RuntimeDelivery, .A = A, .allocator = allocator>,
+    witnesses: Vec<BodyWitnessRecord, .A = A, .allocator = allocator>,
+    match_plans: Vec<CompactMatchPlan, .A = A, .allocator = allocator>,
+    pub contracts: BodyContracts,
+    spans: Vec<ItemRelSpan, .A = A, .allocator = allocator>,
+}
+
+impl BodyIr<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new(owner: DeclId) -> Self {
+        Self {
+            owner: owner,
+            flags: BodyFlags.EMPTY,
+            root: null,
+            param_count: 0u16,
+            env_param_count: 0u16,
+            ops: Vec<RawOp, .A = A, .allocator = alloc>.new(),
+            data: Vec<u64, .A = A, .allocator = alloc>.new(),
+            tys: TypeRefColumn<.A = A, .allocator = alloc>.new(),
+            extra: Vec<u32, .A = A, .allocator = alloc>.new(),
+            patterns: PatternStore<.A = A, .allocator = alloc>.new(),
+            locals: Vec<LocalMeta, .A = A, .allocator = alloc>.new(),
+            env_params: Vec<RuntimeEnvParam, .A = A, .allocator = alloc>.new(),
+            deliveries: Vec<RuntimeDelivery, .A = A, .allocator = alloc>.new(),
+            witnesses: Vec<BodyWitnessRecord, .A = A, .allocator = alloc>.new(),
+            match_plans: Vec<CompactMatchPlan, .A = A, .allocator = alloc>.new(),
+            contracts: BodyContracts.EMPTY,
+            spans: Vec<ItemRelSpan, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn expr_count(*self) -> usize = self.ops.len();
+    pub fn op_of(*self, id: ExprId) -> ?RawOp = self.ops.get(id.index());
+    pub fn raw_data_of(*self, id: ExprId) -> ?u64 = self.data.get(id.index());
+    pub fn ty_of(*self, id: ExprId) -> ?TypeRef = self.tys.get(id.index());
+    pub fn witness_of(*self, idx: WitnessIdx) -> ?BodyWitnessRecord = self.witnesses.get(idx.index());
+
+    pub fn checkpoint(*self) -> BodyMark {
+        BodyMark {
+            expr_len: self.ops.len(),
+            extra_len: self.extra.len(),
+            pat_len: self.patterns.ops.len(),
+            local_len: self.locals.len(),
+            witness_len: self.witnesses.len(),
+        }
+    }
+
+    pub spec fn state_view(*self) -> MemoryView {
+        union_view(
+            self.ops.buffer(),
+            self.data.buffer(),
+            self.tys.cores.buffer(),
+            self.tys.envs.buffer(),
+            self.spans.buffer(),
+            self.extra.buffer(),
+            self.patterns.ops.buffer(),
+            self.patterns.data.buffer(),
+            self.patterns.spans.buffer(),
+            self.locals.buffer(),
+            self.witnesses.buffer(),
+        )
+    }
+
+    pub fn rollback(*self, mark: BodyMark)
+    where
+        outcomes modify(self) and kill(self.state_view()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    {
+        self.ops.truncate(mark.expr_len);
+        self.data.truncate(mark.expr_len);
+        self.tys.truncate(mark.expr_len);
+        self.spans.truncate(mark.expr_len);
+        self.extra.truncate(mark.extra_len);
+        self.patterns.ops.truncate(mark.pat_len);
+        self.patterns.data.truncate(mark.pat_len);
+        self.patterns.spans.truncate(mark.pat_len);
+        self.locals.truncate(mark.local_len);
+        self.witnesses.truncate(mark.witness_len);
+    }
+
+    pub fn try_push_expr(*self, op: RawOp, data: u64, ty: TypeRef, span: ItemRelSpan) -> !AllocErr ExprId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.ops.buffer(), self.data.buffer(), self.tys.cores.buffer(), self.tys.envs.buffer(), self.spans.buffer(), .heap)
+                and system(),
+    {
+        let idx = self.ops.len();
+        let id? = ExprId.new(idx.as(u32)) else { return error AllocErr.OutOfMemory; }
+        if ty.has_runtime_env() {
+            var f = self.flags.*;
+            f.has_runtime_envs = true;
+            self.flags.* = f;
+        }
+        self.ops.try_push(op)!;
+        self.data.try_push(data)!;
+        self.tys.try_push(ty)!;
+        self.spans.try_push(span)!;
+        id
+    }
+
+    pub fn push_expr(*self, op: RawOp, data: u64, ty: TypeRef, span: ItemRelSpan) -> !DecideAllocErr(alloc) ExprId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.ops.buffer(), self.data.buffer(), self.tys.cores.buffer(), self.tys.envs.buffer(), self.spans.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_push_expr(op, data, ty, span))
+    }
+
+    pub fn estimated_bytes(*self) -> usize {
+        (self.ops.len() * 21usize) + (self.extra.len() * 4usize) + (self.locals.len() * 24usize)
+    }
+}
+
+pub enum BodyExprViewTag {
+    unit_val,
+    local_read,
+    call_witness,
+    other,
+}
+
+derive Clone, Copy, Eq, Debug for BodyExprViewTag;
+
+pub pure comptime fn BodyExprViewPayload(tag: Symbol) -> Type {
+    tag match {
+        .unit_val => void,
+        .local_read => LocalIdx,
+        .call_witness => WitnessIdx,
+        .other => RawOp,
+        _ => NoReturn,
+    }
+}
+
+pub struct BodyExprView where quote body: *BodyIr {
+    pub id: ExprId,
+}
+
+impl Clone for BodyExprView<body> where quote body: *BodyIr {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for BodyExprView<body> where quote body: *BodyIr {}
+
+impl VariantPatternView for BodyExprView<body> where quote body: *BodyIr {
+    assoc Tag: Type = BodyExprViewTag;
+    assoc View: pure comptime fn(Symbol) -> Type = BodyExprViewPayload;
+
+    fn variant_pattern_view_tag(*self) -> BodyExprViewTag {
+        let op = body.op_of(self.id.*).unwrap_or(RawOp.UNIT);
+        when {
+            op == RawOp.UNIT => .unit_val,
+            op == RawOp.LOCAL_READ => .local_read,
+            op == RawOp.CALL_TRAIT_WITNESS => .call_witness,
+            else => .other,
+        }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        let bits = body.raw_data_of(self.id.*).unwrap_or(0u64);
+        inline when {
+            tag == .unit_val => (),
+            tag == .local_read => LocalIdx.new(bits'bitvec[0..32].as(u32)).unwrap(),
+            tag == .call_witness => WitnessIdx.new(bits'bitvec[0..32].as(u32)).unwrap(),
+            tag == .other => body.op_of(self.id.*).unwrap_or(RawOp.UNIT),
+            else => builtin.control.runtime_abort(),
+        }
+    }
+}
+
+unsafe impl StableVariantPatternView for BodyExprView<body> where quote body: *BodyIr {}
+
+-- 64 MiB 默认流式 BodyIr 内存背压预算
+pub struct BodyIrBudget {
+    pub cap_bytes: usize,
+    pub in_flight_bytes: usize,
+}
+
+impl BodyIrBudget {
+    pub const DEFAULT_CAP_BYTES: usize = 67_108_864usize;
+
+    pub pure fn new(.cap_bytes: usize = Self.DEFAULT_CAP_BYTES) -> Self {
+        Self { cap_bytes: cap_bytes, in_flight_bytes: 0usize }
+    }
+
+    pub fn is_over_budget(*self) -> bool = self.in_flight_bytes.* >= self.cap_bytes.*;
+}

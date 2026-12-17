@@ -1,0 +1,9 @@
+use luna_body_ir.{ExprId, LocalIdx}
+use passes.{CleanupKind, CleanupSite, MAX_SCC_FIXPOINT_ROUNDS}
+use std.prelude.*;
+
+test verify_cleanup_site_and_scc_constants {
+    std.panic.assert_eq(MAX_SCC_FIXPOINT_ROUNDS, 16u32);
+    let site = CleanupSite { site_expr: ExprId.new(0u32).unwrap(), kind: CleanupKind.drop_local(LocalIdx.new(1u32).unwrap()), runs_on_unwind: true }
+    std.panic.assert(site.runs_on_unwind);
+}

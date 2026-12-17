@@ -1,0 +1,11 @@
+use engine.DriverEngine;
+use requests.{OutputFormat, SessionOptions}
+use std.prelude.*;
+
+test driver_engine_default_options {
+    let opts = SessionOptions.default_options();
+    std.panic.assert_eq(opts.opt_level, 0u8);
+    std.panic.assert_eq(opts.format, OutputFormat.text);
+    let eng = DriverEngine<>.new(opts);
+    std.panic.assert_eq(eng.backend.llvm_major_version, 19u32);
+}

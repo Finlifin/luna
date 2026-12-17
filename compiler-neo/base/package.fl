@@ -1,0 +1,22 @@
+{-
+    `luna_base`: Layer-0 foundation package for the self-hosting Flurry compiler `luna`.
+    Owns shared OptionCase dense IDs, 1+31 position-independent disk handles, item-relative spans,
+    contiguous StringPool, typed modifiers/OpPostfix, deterministic digests, structured diagnostics,
+    and ambient algebraic effects (`emit_diag`, `spend_fuel`, `AmbientBuild`).
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry.compiler",
+    name: "luna_base",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    description: "Layer-0 shared IDs, spans, contiguous StringPool, modifiers, digests, diagnostics and ambient effects for luna",
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        index_vec: { path: "../../packages/index_vec" },
+        hash_kit: { path: "../../packages/hash_kit" },
+        crypto_hash: { path: "../../packages/crypto_hash" },
+        source_map: { path: "../../packages/source_map" },
+        diagnostic: { path: "../../packages/diagnostic" },
+        target_kit: { path: "../../packages/target_kit" },
+    },
+}

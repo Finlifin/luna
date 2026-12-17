@@ -1,0 +1,73 @@
+{-
+    `luna_elab` 核心原生代数效应实测：
+    1. 在真实 `BoundedStackPool<16384>` 上执行 `await_fact`（`catch k`）挂起 -> 唤醒恢复 -> 完成；
+    2. `probe_candidate` 拦截 `#comptime_side_effect` 阻止不可重放操作，并验证 `Linear TrialTx` 回滚！
+-}
+use candidate.{CandidateOutcome, probe_candidate}
+use luna_base.{DeclId, ItemRelSpan, SymId, emit_diag}
+use luna_comptime.{ComptimeSideEffect, comptime_side_effect}
+use luna_pool.{MetaId, Sort}
+use luna_resolution.WaitKey;
+use scheduler.{GoalStep, WakeOutcome, await_fact, resume_goal_step, run_goal_step}
+use std.prelude.*;
+use std.runtime.BoundedStackPool;
+use unit_elab.UnitElab;
+
+fn sample_wait_goal(wait_key: WaitKey, observed: *u64) -> #await_fact GoalStep {
+    let wake = await_fact(wait_key, 1u64)#;
+    wake match {
+        .changed(v) => {
+            observed.* = v;
+            GoalStep.completed
+        },
+        _ => GoalStep.aborted,
+    }
+}
+
+test algebraic_effect_local_suspend_and_resume_on_bounded_stack_pool {
+    var pool = BoundedStackPool<16384usize>.new(4usize)! {
+        _ => std.panic.panic("pool init failed"),
+    }
+    var observed: u64 = 0u64;
+    let obs_ptr = observed.ref;
+    let wait_key = WaitKey.meta_var(MetaId.new(0u32).unwrap());
+
+    let step1 = run_goal_step(pool.ref, || -> #await_fact GoalStep { sample_wait_goal(wait_key, obs_ptr)# });
+
+    let step2 = step1 match {
+        .parked {
+            key,
+            observed_gen,
+            cont,
+        } =>
+            do {
+                std.panic.assert_eq(key, wait_key);
+                std.panic.assert_eq(observed_gen, 1u64);
+                resume_goal_step(pool.ref, cont, WakeOutcome.changed(42u64))
+            },
+        _ => std.panic.panic("expected parked goal"),
+    }
+
+    std.panic.assert(step2 matches .completed);
+    std.panic.assert_eq(observed, 42u64);
+}
+
+fn sample_non_replayable_trial() -> #[emit_diag, comptime_side_effect] ?u32 {
+    let _ = comptime_side_effect(ComptimeSideEffect.emit_compile_err { span: ItemRelSpan.SYNTHETIC, msg: SymId.EMPTY })#! {
+        _ => return null,
+    }
+    1u32
+}
+
+test candidate_probe_blocks_non_replayable_comptime_and_rolls_back_linear_tx {
+    var unit = UnitElab<>.new(DeclId.new(1u32).unwrap());
+    let tx = unit.begin_trial();
+    let _m = unit.inf.fresh_meta(Sort.ty, ItemRelSpan.SYNTHETIC);
+    std.panic.assert_eq(unit.inf.meta_count(), 1usize);
+
+    let outcome = probe_candidate() do || -> #[emit_diag, comptime_side_effect] ?u32 { sample_non_replayable_trial()# }
+    std.panic.assert(outcome matches .blocked_non_replayable(_));
+
+    unit.rollback_trial(tx);
+    std.panic.assert_eq(unit.inf.meta_count(), 0usize);
+}
