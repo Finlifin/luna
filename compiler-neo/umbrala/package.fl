@@ -1,0 +1,7 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.compiler",
+    name: "umbrala",
+    version: "0.1.0",
+    entry: "src/main.fl",
+    dependencies: { std: { namespace: "lang.flurry" } },
+}
