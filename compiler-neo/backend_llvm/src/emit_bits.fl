@@ -149,7 +149,7 @@ impl:bits Writer {
         var t = core;
         var base = 0u32;
         for i in 0usize..count.as(usize) {
-            let field = u.extra_slice().get(pos).ok_or(LlvmBackendErr.VerificationFailed)!.as(usize);
+            let field = u.extra_slice().get(pos + 1usize).ok_or(LlvmBackendErr.VerificationFailed)!.as(usize);
             base += self.field_offset(t, field)!;
             t = self.member(t, field)!;
             pos += 2usize;
@@ -178,9 +178,8 @@ impl:bits Writer {
     }
 }
 
-use backend.LlvmBackend;
 use luna_base.{Digest256, ExtraSlice, ItemRelSpan, StringPool, SymId}
-use luna_iir.{CguPlan, CodegenDecl, CodegenInfo, IirUnit, RawIirOp}
+use luna_iir.{CodegenDecl, CodegenInfo, RawIirOp}
 use luna_pool.{RuntimeEnvId, SemanticPool, TypeId, TypeRef}
 
 test packed_read_modify_write_crosses_a_machine_word {
@@ -191,7 +190,8 @@ test packed_read_modify_write_crosses_a_machine_word {
     let outside = pool.alloc_term(RawTermTag.NOMINAL_NULLARY, 1u32);
     info.fields.push(TermId.TY_BOOL);
     info.fields.push(TermId.TY_U64);
-    info.fields.push(inside);
+    let wrapped = pool.alloc_term(RawTermTag.NOMINAL_NULLARY, 2u32);
+    info.fields.push(wrapped);
     info.fields.push(TermId.TY_BOOL);
     for i in 0u32..2u32 {
         info
@@ -200,6 +200,10 @@ test packed_read_modify_write_crosses_a_machine_word {
                 CodegenDecl { name: SymId.EMPTY, kind: .packed_bit, fields: ExtraSlice.new(i * 2u32, 2u32).unwrap(), value: null, signature: null },
             );
     }
+    info.fields.push(inside);
+    info
+        .declarations
+        .push(CodegenDecl { name: SymId.EMPTY, kind: .transparent, fields: ExtraSlice.new(4u32, 1u32).unwrap(), value: null, signature: null });
     var u = emit_data.test_unit(pool.ref);
     let six = TypeId.from_term(pool.ref, pool.integer_type(6u16, false).unwrap()).unwrap();
     let origin = ItemRelSpan.direct(0u32, 1u32).unwrap();
@@ -215,7 +219,11 @@ test packed_read_modify_write_crosses_a_machine_word {
     let packed = [0u32, 65u32, u32.MAX, u32.MAX, 1u32];
     let words = u.encode(items.as_slice(), packed.as_slice());
     let inner = u.append(RawIirOp.RECORD, words, TypeId.from_term(pool.ref, inside).unwrap(), env, origin);
-    let values = [inner, yes];
+    let source_bits = [inner];
+    let carried = [1u32, 65u32, u32.MAX, u32.MAX, 1u32];
+    let conversion = u.encode(source_bits.as_slice(), carried.as_slice());
+    let operand_bits = u.append(RawIirOp.UNARY_CONV, conversion, TypeId.from_term(pool.ref, wrapped).unwrap(), env, origin);
+    let values = [operand_bits, yes];
     let aux = [1u32];
     let packet = u.encode(values.as_slice(), aux.as_slice());
     let outer = u.append(RawIirOp.RECORD, packet, ty, env, origin);
@@ -240,15 +248,5 @@ test packed_read_modify_write_crosses_a_machine_word {
     let steps = [bind, edit, result];
     let block = u.encode(steps.as_slice(), aux.as_slice());
     u.root = u.append(RawIirOp.BLOCK, block, u.return_ty, env, origin);
-    let backend = LlvmBackend.open().unwrap();
-    var cfg = tests.config(0u8, .native_object);
-    cfg.info = info.ref;
-    var units = Vec<IirUnit<>>.new();
-    units.push(u);
-    let plan = CguPlan.build(units, cfg);
-    for i in 0u8..2u8 {
-        cfg.opt_level = i * 2u8;
-        let obj = backend.compile_cgu(plan.groups[0usize], pool.ref, cfg.ref).unwrap();
-        std.panic.assert_eq(tests.run(obj.as_slice()), 47i32);
-    }
+    emit_data.execute(pool.ref, u, 47i32, .info = info.ref);
 }

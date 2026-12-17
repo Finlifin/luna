@@ -1,0 +1,6 @@
+newtype Number = u8;
+
+pub fn main() -> u8 {
+    let n = 5u8.as(Number);
+    n.as(u8)
+}

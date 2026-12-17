@@ -55,6 +55,8 @@ struct Writer {
     impl use @emit_effects.effects;
     impl use @emit_const.constants;
     impl use @emit_data.data;
+    impl use @emit_data.indexing;
+    impl use @emit_calls.references;
     impl use @emit_tag.tagged;
     impl use @emit_ops.ops;
     impl use @emit_control.control;
@@ -310,7 +312,9 @@ impl Writer {
             .anon_record(c) => self.aggregate(id, c.inputs)!,
             .field(p) or .anon_field(p) => self.project(id, p, false)!,
             .ptr_field(p) or .ptr_anon_field(p) => self.project(id, p, true)!,
-            .assign_place(s) => self.place(s)!,
+            .assign_place(s) => self.place(id, s)!,
+            .ptr_elem(b) => self.element(id, b)!,
+            .fn_ref(d) => self.reference(id, d)!,
             .local(slot) => self.load(self.kind(id)!, self.slot(slot.index())!),
             .let_local(s) or .assign_local(s) => {
                 let rhs = self.visit(s.value)!;

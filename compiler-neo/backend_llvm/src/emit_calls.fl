@@ -69,3 +69,62 @@ impl:calls Writer {
         self.instruction(k, expr)
     }
 }
+
+use luna_base.DeclId;
+use types.LlvmTypeKind;
+
+impl:references Writer {
+    fn reference(*self, id: IirInstId, decl: DeclId) -> !LlvmBackendErr Value {
+        let u = self.unit.*;
+        let m = self.module.*;
+        let sig = self.core(id)!;
+        return error LlvmBackendErr.UnsupportedIirOp while m.pool.*.tag_of(sig) != RawTermTag.FUNCTION;
+        var cc = "";
+        var name = String<>.new();
+        var external = true;
+        if u.callee_for(id) is key? do {
+            name = m.symbol(key);
+            cc = convention(m.link(key).call_conv);
+            external = m.definition(key).is_none();
+        } else {
+            name.push_str(m.name(decl));
+        }
+        return error LlvmBackendErr.VerificationFailed while name.is_empty();
+        let ret = m.child(sig, 0usize)!;
+        let k = m.kind(ret)!;
+        let count = m.pool.*.extra_word(sig, 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let ctx = m.pool.*.tag_of(ret) == RawTermTag.EFFECT_QUALIFIED;
+        var types = String<>.new();
+        var inputs = String<>.new();
+        for i in 0usize..count.as(usize) + ctx.select(1usize, 0usize) {
+            let ty = if i == count.as(usize) { LlvmTypeKind.pointer } else { m.kind(m.child(sig, i + 2usize)!)! }
+            continue while ty == .unit_type;
+            if not types.is_empty() {
+                types.push_str(", ");
+                inputs.push_str(", ");
+            }
+            types.push_str(ty.name().as_str());
+            std.fmt.format_into(inputs.ref, "{} %a{}", ty.name(), i);
+        }
+        if external {
+            let decl_text = std.fmt.format("declare {}{} @{}({})", cc, k.name(), name.as_str(), types.as_str());
+            m.declare(decl_text.as_str());
+        }
+        if cc != "fastcc " {
+            let id = m.serial();
+            std.fmt.format_into(m.globals, "define internal fastcc {} @.adapter{}({}) {{\nentry:\n  ", k.name(), id, inputs.as_str());
+            if k != .unit_type {
+                m.globals.push_str("%out = ");
+            }
+            std.fmt.format_into(m.globals, "call {}{} @{}({})\n", cc, k.name(), name.as_str(), inputs.as_str());
+            if k == .unit_type {
+                m.globals.push_str("  ret void\n");
+            } else {
+                std.fmt.format_into(m.globals, "  ret {} %out\n", k.name());
+            }
+            m.globals.push_str("}\n");
+            name = std.fmt.format(".adapter{}", id);
+        }
+        self.instruction(.pointer, std.fmt.format("freeze ptr @{}", name.as_str()))
+    }
+}

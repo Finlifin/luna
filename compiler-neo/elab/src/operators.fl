@@ -48,6 +48,17 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         e
     }
 
+    fn representation(*self, t: TypeRef) -> !ElabErr ?TypeRef {
+        let d? = self.nominal(t.core) else { return null; }
+        let info = fc.metadata(d)! {
+            _ => return error ElabErr.InvalidDeclaration,
+        }
+        return null while info.kind != .transparent;
+        let repr = fc.field_type(d, 0usize).ok_or(ElabErr.InvalidType)!;
+        let args = self.nominal_arguments(t)!;
+        fc.pool.try_instantiate(TypeRef.with_env(repr, t.env), args.as_slice()).unwrap()
+    }
+
     fn operator(*self, n: HirNode, tag: HirExprTag, want: ?TypeRef) -> !ElabErr ExprId {
         let a = self.child(n, 0usize)!;
         if tag == .binary {
@@ -73,7 +84,12 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             let allow_from = int_info(src).is_some() or is_float(src) or src == TermId.TY_CHAR or src == TermId.TY_BOOL;
             let allow_to = int_info(t).is_some() or is_float(t) or t == TermId.TY_CHAR;
             return value while src == t;
-            return error ElabErr.TypeMismatch while not allow_from or not allow_to;
+            if not allow_from or not allow_to {
+                let source = self.value_type(value);
+                let dest = TypeRef.with_env(t, source.env);
+                return error ElabErr.TypeMismatch while self.representation(source)! != dest and self.representation(dest)! != source;
+                return self.emit(n, RawOp.UNARY_CONV, pack_sub(6u8, value.raw_u32()), dest);
+            }
             return self.emit(n, RawOp.UNARY_CONV, pack_sub(6u8, value.raw_u32()), ty(t));
         }
         if tag == .refer or tag == .deref {

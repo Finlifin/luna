@@ -1,0 +1,8 @@
+fn inc(x: i32) -> i32 {
+    x + 2i32
+}
+
+pub fn main() -> i32 {
+    let f = inc;
+    f(40i32)
+}

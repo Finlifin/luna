@@ -7,7 +7,7 @@ use backend.LlvmBackendErr;
 use emit.Program;
 use luna_base.DeclId;
 use luna_iir.CodegenDecl;
-use luna_pool.{RawTermTag, TermId, TypeLayout}
+use luna_pool.{RawTermTag, TermId, TypeLayout, TypeRef}
 use std.prelude.*;
 
 pub enum LlvmTypeKind {
@@ -74,6 +74,43 @@ impl:types Program {
         }
     }
 
+    fn member(*self, core: TermId, index: usize) -> !LlvmBackendErr TermId {
+        let m = self;
+        let pool = m.pool.*;
+        let tag = pool.tag_of(core);
+        if tag == RawTermTag.RECORD {
+            return m.child(core, index * 2usize + 2usize);
+        }
+        let d = m.nominal(core).ok_or(LlvmBackendErr.VerificationFailed)!;
+        if d.kind == .array {
+            return m.child(core, 2usize);
+        }
+        if d.kind == .product {
+            var remaining = index;
+            for i in 2usize..pool.extra_slice(core).len_usize() {
+                let items = pool.product_items(m.child(core, i)!)! {
+                    _ => return error LlvmBackendErr.VerificationFailed,
+                }
+                return items.get(remaining).unwrap() while remaining < items.len();
+                remaining -= items.len();
+            }
+            return error LlvmBackendErr.VerificationFailed;
+        }
+        let info = m.cfg.*.info.*.ok_or(LlvmBackendErr.VerificationFailed)!;
+        return error LlvmBackendErr.VerificationFailed while index >= d.fields.len_usize();
+        let input = info.fields.get(d.fields.start_usize() + index).ok_or(LlvmBackendErr.VerificationFailed)!;
+        return input while tag == RawTermTag.NOMINAL_NULLARY;
+        var args = Vec<TypeRef>.new();
+        let count = pool.extra_word(core, 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
+        for i in 0usize..count.as(usize) {
+            args.push(TypeRef.pure_core(m.child(core, 2usize + i)!));
+        }
+        let t = pool.try_instantiate(TypeRef.pure_core(input), args.as_slice())! {
+            _ => return error LlvmBackendErr.UnsupportedIirOp,
+        }
+        t.core
+    }
+
     fn storage(*self, t: TermId) -> !LlvmBackendErr LlvmTypeKind {
         let size = self.layout(t)!.size;
         return .unit_type while size == 0u64;
@@ -117,6 +154,10 @@ impl:types Program {
             21u8 or 44u8 or 58u8 => self.kind(self.child(t, 0usize)!)!,
             11u8 or 12u8 or 15u8 => {
                 if self.nominal(t) is d? do {
+                    if d.kind == .transparent {
+                        let _ = self.layout(t)!;
+                        return self.kind(self.member(t, 0usize)!);
+                    }
                     if d.kind == .packed_bit {
                         let width = self.world.*.try_bit_width(t)! {
                             _ => return error LlvmBackendErr.UnsupportedIirOp,

@@ -20,6 +20,7 @@ pub enum NominalKind {
     packed_byte,
     packed_bit,
     shared_storage,
+    transparent,
 }
 
 derive Clone, Copy, Eq, Debug for NominalKind;
@@ -243,6 +244,20 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             let member = self.members.get(i).unwrap();
             let applied = if args.is_empty() { member } else { p.try_instantiate(TypeRef.pure_core(member), args.as_slice())!.core }
             fields.try_push(applied)!;
+        }
+        if def.kind == .transparent {
+            return error LayoutErr.UnsupportedIncompleteType while fields.len() != 1usize;
+            let raw = fields.get(0usize).unwrap();
+            var shape = self.compute(raw)!;
+            if def.niche != .none {
+                shape.niche = def.niche;
+            }
+            let width = self.try_bit_width(raw)! {
+                .UnsizedType => return shape,
+                e => return error e,
+            }
+            let _ = self.widths.try_insert(id, width)!;
+            return shape;
         }
         return self.bit_fields(id, fields.as_slice()) while def.kind == .packed_bit;
         self.aggregate(fields.as_slice(), def.kind, def.niche)

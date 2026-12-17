@@ -75,6 +75,10 @@ impl:data Writer {
         let layout = m.layout(core)!;
         var scale = 8u64;
         if m.nominal(core) is d? do {
+            if d.kind == .transparent {
+                return error LlvmBackendErr.VerificationFailed while index != 0usize;
+                return 0u32;
+            }
             if d.kind == .packed_bit {
                 scale = 1u64;
             }
@@ -90,31 +94,7 @@ impl:data Writer {
         (raw * scale).as(u32)
     }
 
-    fn member(*self, core: TermId, index: usize) -> !LlvmBackendErr TermId {
-        let m = self.module.*;
-        let pool = m.pool.*;
-        let tag = pool.tag_of(core);
-        if tag == RawTermTag.RECORD {
-            return m.child(core, index * 2usize + 2usize);
-        }
-        let d = m.nominal(core).ok_or(LlvmBackendErr.VerificationFailed)!;
-        if d.kind == .array {
-            return m.child(core, 2usize);
-        }
-        let info = m.cfg.*.info.*.ok_or(LlvmBackendErr.VerificationFailed)!;
-        return error LlvmBackendErr.VerificationFailed while index >= d.fields.len_usize();
-        let input = info.fields.get(d.fields.start_usize() + index).ok_or(LlvmBackendErr.VerificationFailed)!;
-        return input while tag == RawTermTag.NOMINAL_NULLARY;
-        var args = Vec<TypeRef>.new();
-        let count = pool.extra_word(core, 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
-        for i in 0usize..count.as(usize) {
-            args.push(TypeRef.pure_core(m.child(core, 2usize + i)!));
-        }
-        let t = pool.try_instantiate(TypeRef.pure_core(input), args.as_slice())! {
-            _ => return error LlvmBackendErr.UnsupportedIirOp,
-        }
-        t.core
-    }
+    fn member(*self, core: TermId, index: usize) -> !LlvmBackendErr TermId = self.module.*.member(core, index);
 
     fn aggregate(*self, id: IirInstId, fields: InstList) -> !LlvmBackendErr Value {
         let core = self.core(id)!;
@@ -160,7 +140,7 @@ impl:data Writer {
         self.take(value, self.field_offset(core, p.index.as(usize))!, self.kind(id)!)
     }
 
-    fn place(*self, s: Store) -> !LlvmBackendErr Value {
+    fn place(*self, id: IirInstId, s: Store) -> !LlvmBackendErr Value {
         let unit = self.unit.*;
         let local = s.target.index();
         let core = unit.locals.get(local).ok_or(LlvmBackendErr.VerificationFailed)!.core;
@@ -168,14 +148,15 @@ impl:data Writer {
         let pos = s.path.start_usize();
 
         let mode = unit.extra_slice().get(pos + 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
-        return error LlvmBackendErr.UnsupportedIirOp while mode == 1u32;
+        return self.put_element(id, core, target, s.value) while mode == 1u32;
         let mut = self.visit(s.value)!;
         let old = self.load(self.module.*.kind(core)!, target);
         var at = pos + 2usize;
         var offset = 0u32;
         var base = core;
         while at < s.path.end_usize() {
-            let index = unit.extra_slice()[at].*.as(usize);
+            let where_index = at + (mode == 0u32).select(1usize, 0usize);
+            let index = unit.extra_slice().get(where_index).ok_or(LlvmBackendErr.VerificationFailed)!.as(usize);
             offset += self.field_offset(base, index)!;
             at += if mode == 0u32 { 2usize } else { 1usize }
             if at < s.path.end_usize() {
@@ -225,9 +206,10 @@ fn test_unit(pool: *SemanticPool<>) -> IirUnit<> {
         )
 }
 
-fn execute(pool: *SemanticPool<>, unit: IirUnit<>, expected: i32) {
+fn execute(pool: *SemanticPool<>, unit: IirUnit<>, expected: i32, .info: ?*luna_iir.CodegenInfo = null) {
     let backend = LlvmBackend.open().unwrap();
     var cfg = tests.config(0u8, .native_object);
+    cfg.info = info;
     var units = Vec<IirUnit<>>.new();
     units.push(unit);
     let plan = CguPlan.build(units, cfg);
@@ -256,4 +238,91 @@ test record_field_uses_padded_offset {
     let pick = unit.encode(operands.as_slice(), position.as_slice());
     unit.root = unit.append(RawIirOp.ANON_FIELD, pick, unit.return_ty, RuntimeEnvId.EMPTY, span);
     execute(pool.ref, unit, 42i32);
+}
+
+use luna_iir.{Binary, IirInstView}
+
+impl:indexing Writer {
+    fn element_address(*self, core: TermId, ptr: u32, index: IirInstId) -> !LlvmBackendErr u32 {
+        let m = self.module.*;
+        let length = m.child(core, 3usize)!;
+        return error LlvmBackendErr.VerificationFailed while m.pool.*.tag_of(length) != RawTermTag.VAL_INT;
+        let n = m.pool.*.data_of(length);
+        let item = m.child(core, 2usize)!;
+        let size = m.layout(item)!.size;
+        let pos = self.cast(self.visit(index)!, .integer(64u32), false, false)!;
+        let ok = self.instruction(.integer(1u32), std.fmt.format("icmp ult i64 %v{}, {}", pos.id, n));
+        self.require_true(ok);
+        let offset = self.instruction(.integer(64u32), std.fmt.format("mul i64 %v{}, {}", pos.id, size));
+        self.instruction(.pointer, std.fmt.format("getelementptr i8, ptr %v{}, i64 %v{}", ptr, offset.id)).id
+    }
+
+    fn element(*self, id: IirInstId, b: Binary) -> !LlvmBackendErr Value {
+        let m = self.module.*;
+        let core = self.core(b.left)!;
+        let source = self.visit(b.left)!;
+        let desc = m.nominal(core).ok_or(LlvmBackendErr.UnsupportedIirOp)!;
+        if desc.kind == .product {
+            let u = self.unit.*;
+            let index = IirInstView<.unit = u> { id: b.right }
+            let .lit_u64(at) = index else { return error LlvmBackendErr.VerificationFailed; }
+            return self.take(source, self.field_offset(core, at.as(usize))!, self.kind(id)!);
+        }
+        return error LlvmBackendErr.UnsupportedIirOp while desc.kind != .array;
+        let ptr = if source.ty == .unit_type { self.result_slot(.integer(8u32)) } else { self.result_slot(source.ty) }
+        self.store(ptr, source);
+        let place = self.element_address(core, ptr, b.right)!;
+        self.load(self.kind(id)!, place)
+    }
+
+    fn put_element(*self, id: IirInstId, core: TermId, ptr: u32, value: IirInstId) -> !LlvmBackendErr Value {
+        let u = self.unit.*;
+        let packet = u.operands(id).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let index = u.input(packet.inputs, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let place = self.element_address(core, ptr, index)!;
+        self.store(place, self.visit(value)!);
+        Value.EMPTY
+    }
+}
+
+use luna_base.{Digest256, StringPool}
+use luna_iir.{CodegenDecl, CodegenInfo}
+
+test indexed_assignment_uses_array_layout_and_runtime_index {
+    var strings = StringPool<>.new();
+    var metadata = CodegenInfo { strings: strings.ref, declarations: Vec<CodegenDecl>.new(), fields: Vec<TermId>.new(), digest: Digest256.ZERO }
+    metadata.declarations.push(CodegenDecl { name: SymId.EMPTY, kind: .array, fields: ExtraSlice.EMPTY, signature: null, value: null });
+    var pool = SemanticPool<>.new();
+    let dims = [TermId.TY_U32, pool.alloc_term(RawTermTag.VAL_INT, 2u32)];
+    let core = pool.application(RawTermTag.NORMAL_FORM_TYPE, DeclId.new(0u32).unwrap(), dims.as_slice());
+    let a = TypeId.from_term(pool.ref, core).unwrap();
+    let v = TypeId.from_term(pool.ref, TermId.TY_VOID).unwrap();
+    let e = RuntimeEnvId.EMPTY;
+    let s = ItemRelSpan.direct(1u32, 1u32).unwrap();
+    var u = test_unit(pool.ref);
+    u.locals.push(TypeRef.pure_core(core));
+    let left = u.append(RawIirOp.LIT_U64, 3u64, u.return_ty, e, s);
+    let right = u.append(RawIirOp.LIT_U64, 17u64, u.return_ty, e, s);
+    let inputs = [left, right];
+    let init = u.encode(inputs.as_slice(), Slice<u32>.empty());
+    let array = u.append(RawIirOp.ARRAY, init, a, e, s);
+    let local = [0u32];
+    let first = [array];
+    let bind = u.encode(first.as_slice(), local.as_slice());
+    let start = u.append(RawIirOp.LET_LOCAL, bind, v, e, s);
+    let at = u.append(RawIirOp.LIT_U64, 1u64, TypeId.from_term(pool.ref, TermId.TY_USIZE).unwrap(), e, s);
+    let value = u.append(RawIirOp.LIT_U64, 37u64, u.return_ty, e, s);
+    let aux = [0u32, 1u32];
+    let update = [at, value];
+    let store = u.encode(update.as_slice(), aux.as_slice());
+    let write = u.append(RawIirOp.ASSIGN_PLACE, store, v, e, s);
+    let read = u.append(RawIirOp.LOCAL, 0u64, a, e, s);
+    let operands = [read, at];
+    let location = u.encode(operands.as_slice(), aux.as_slice());
+    let result = u.append(RawIirOp.PTR_ELEM, location, u.return_ty, e, s);
+    let nodes = [start, write, result];
+    let yielded = [1u32];
+    let block = u.encode(nodes.as_slice(), yielded.as_slice());
+    u.root = u.append(RawIirOp.BLOCK, block, u.return_ty, e, s);
+    execute(pool.ref, u, 37i32, .info = metadata.ref);
 }

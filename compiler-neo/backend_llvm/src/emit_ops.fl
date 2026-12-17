@@ -7,6 +7,12 @@ use types.LlvmTypeKind;
 impl:ops Writer {
     fn number(*self, k: LlvmTypeKind, bits: u64) -> Value {
         return Value.EMPTY while k == .unit_type;
+        if k == .pointer {
+            return self.instruction(k, std.fmt.format("inttoptr i{} {} to ptr", self.module.*.bits(), bits));
+        }
+        if k.floating() {
+            return self.instruction(k, std.fmt.format("bitcast i{} {} to {}", k.width(self.module.*.bits()), bits, k.name()));
+        }
         self.instruction(k, std.fmt.format("freeze {} {}", k.name(), bits))
     }
 

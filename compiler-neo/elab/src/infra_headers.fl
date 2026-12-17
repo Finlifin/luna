@@ -34,9 +34,14 @@ fn fields(binder: *Binder, layout: ?NominalKind) -> !ElabErr TermId {
     let kind: NominalKind = binder.owner.item_tag.* match {
         .enum_def => .enumeration,
         .union_def => .shared_storage,
+        .newtype_def => .transparent,
         _ => layout.unwrap_or(NominalKind.structure),
     }
     var terms = Vec<TermId>.new();
+    if kind == .transparent {
+        let representation = binder.owner.body.*.ok_or(ElabErr.InvalidType)!;
+        terms.push(binder.resolve(representation)!);
+    }
     for i in 0usize..h.node(item).unwrap().children.len_usize() {
         let edge = h.child(item, i).unwrap();
         let node = h.node(edge).unwrap();

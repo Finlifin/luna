@@ -77,3 +77,24 @@ test nested_bit_records_have_logical_offsets_and_byte_records_have_no_padding {
     std.panic.assert_eq(packed.align, 1u32);
     std.panic.assert_eq(world.field_offset(packed, 1usize), 1u64);
 }
+
+test transparent_nominals_preserve_the_raw_bit_width_and_niche {
+    var pool = pool.SemanticPool<>.new();
+    let inner = DeclId.new(0u32).unwrap();
+    let first = pool.alloc_term(RawTermTag.NOMINAL_NULLARY, inner.raw_u32());
+    var world = PoolLayoutWorld<>.new(pool.ref);
+    let repr = [TermId.TY_BOOL];
+    world.register(inner, .transparent, repr.as_slice());
+    std
+        .panic
+        .assert_eq(
+            world.try_bit_width(first)! {
+                _ => std.panic.panic("missing transparent width"),
+            },
+            1u32,
+        );
+    let opt = pool.alloc_term(RawTermTag.OPTIONAL, first.raw_u32());
+    std.panic.assert_eq(world.layout_of(opt).unwrap().size, 1u64);
+    world.register(inner, .structure, repr.as_slice());
+    std.panic.assert(world.try_bit_width(first) matches error LayoutErr.UnsizedType);
+}
