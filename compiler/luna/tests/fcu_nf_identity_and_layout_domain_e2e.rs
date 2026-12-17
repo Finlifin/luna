@@ -929,3 +929,25 @@ fn fixed_array_literals_check_length_and_declaration_identity() {
         42,
     );
 }
+
+#[test]
+fn closed_type_disjunctions_preserve_nominal_identity() {
+    let src = r#"
+newtype Token = i32;
+typealias Scalar = i32;
+fn accept(x: T) -> i32 where T, requires T == Scalar or T == bool and T != i32 { 42 }
+fn main() -> i32 { accept(0) }
+"#;
+    for (name, input) in [("left", "0"), ("right", "true")] {
+        let (errors, diagnostics) =
+            check_source(name, &src.replace("accept(0)", &format!("accept({input})")));
+        assert_eq!(errors, 0, "{diagnostics}");
+    }
+    for (name, input) in [("unsigned", "0u64"), ("wrapped", "0.as(Token)")] {
+        assert_check_rejects(
+            name,
+            &src.replace("accept(0)", &format!("accept({input})")),
+            &["[E2237]"],
+        );
+    }
+}

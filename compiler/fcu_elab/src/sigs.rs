@@ -3490,6 +3490,21 @@ pub fn eval_type_expr(
             let lv = eval_type_expr(exec, pt, file, *lhs, scope)?;
             let rv = eval_type_expr(exec, pt, file, *rhs, scope)?;
             use crate::hir_repr::OwnedBinOp as B;
+            // Nested type equalities in disjunctions are not independent
+            // clause items. Fold only closed identities, preserving open
+            // terms (including runtime holes) for constraint solving.
+            if matches!(op, B::Eq | B::Ne)
+                && pool.sort(lv) == Sort::Type
+                && pool.sort(rv) == Sort::Type
+                && crate::exprs::is_closed_concrete_term_rec(pool, lv, 0, false)
+                && crate::exprs::is_closed_concrete_term_rec(pool, rv, 0, false)
+            {
+                return Ok(if (lv == rv) == matches!(op, B::Eq) {
+                    TermId::VAL_TRUE
+                } else {
+                    TermId::VAL_FALSE
+                });
+            }
             match (pool.view(lv), pool.view(rv)) {
                 (TermData::ValInt(lbi), TermData::ValInt(rbi)) => {
                     let to_i128 = |b: &semantic_pool::BigIntData| -> Option<i128> {
