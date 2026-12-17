@@ -126,16 +126,18 @@ fn semantic_query(
     fs: *Vfs<>,
     map: *SourceMap<>,
     diags: *Vec<CompilerDiag<>>,
+    state: ?*resident.Session,
 ) -> !DriverErr String<> {
-    var fc = Fcu<>.new(opts.target);
-    let pool = fc.ref.strings;
+    -- Keep the in-progress world private until both binding and inference
+    -- succeed. Reacquire its view after draining the diagnostic queue.
+    var pending = Vec<Fcu<>>.new();
+    pending.push(Fcu<>.new(opts.target));
+    let fc = pending[0usize];
+    let pool = fc.strings;
     let path = root(fs, req.path)!;
     var settings = req;
     settings.path = path.as_str();
     let proj = project.read_project(settings, opts, map, pool, .vfs = fs)!;
-    let scope = project.resolve_inputs(proj.ref, map, pool, diags)!;
-    let files = project.lower_inputs(proj.ref, scope.ref, map, pool, diags)!;
-
     let path_hint = if not req.file.is_empty() {
         req.file
     } else if req.path.ends_with(".fl") {
@@ -146,26 +148,71 @@ fn semantic_query(
     var file: ?FileId = null;
     if not path_hint.is_empty() {
         let input = file_id(map, path_hint).ok_or(DriverErr.InvalidRequest)!;
-        file = scope.ref.tree.expanded_file(input);
+        file = input;
+    }
+
+    let reusable = not opts.no_cache and cmd != .expand_cmd;
+    let need: resident.Product = if cmd == .query_cmd(.type_q) { .typed } else { .indexed }
+    if reusable {
+        if state is cache? do {
+            if cache.take(settings, proj.ref, map, need) is epoch? do {
+                var response = String<>.new();
+                render(cmd, req, opts, map, epoch.ref.world, epoch.ref.index, file, response.ref)!;
+                cache.stats.index_hits.* += 1usize;
+                cache.epochs.push(epoch);
+                return response;
+            }
+        }
+    }
+    let scope = project.resolve_inputs(proj.ref, map, pool, diags)!;
+    let files = project.lower_inputs(proj.ref, scope.ref, map, pool, diags)!;
+
+    if file is raw? do {
+        file = scope.ref.tree.expanded_file(raw);
     }
     let hits = if cmd == .expand_cmd { Vec<Hit>.new() } else { outline.index(files.ref, scope.ref, map, pool, proj.original_files, proj.primary)! }
     let items = if cmd == .expand_cmd { expand.items(files.ref, proj.primary) } else { Vec<expand.Item>.new() }
     if cmd == .query_cmd(.type_q) or cmd == .expand_cmd {
-        let _ = semantic.compile_resolved(fc.ref, proj.ref, map, diags, opts.jobs, req.fuel, "", false, null, scope.ref, files)!;
+        let _ = semantic.compile_resolved(fc, proj.ref, map, diags, opts.jobs, req.fuel, "", false, null, scope.ref, files)!;
         var diagnostics = fc.take_diagnostics().sorted(map);
         diags.append(diagnostics.ref);
     }
     if cmd == .expand_cmd {
-        return expand.render(scope.ref, map, fc.ref, req, opts.format, items.ref, file, proj.original_files, proj.primary);
+        return expand.render(scope.ref, map, pending[0usize], req, opts.format, items.ref, file, proj.original_files, proj.primary);
     }
 
+    var response = String<>.new();
+    if reusable and diags.is_empty() and map.len() == proj.original_files {
+        if state is cache? do {
+            cache.remember(settings, proj.ref, map, pending.pop().unwrap(), 0i32, diags, need, hits)!;
+            let epoch = cache.epochs[cache.epochs.len() - 1usize];
+            render(cmd, req, opts, map, epoch.world, epoch.index, file, response.ref)!;
+            return response;
+        }
+    }
+    render(cmd, req, opts, map, pending[0usize], hits.ref, file, response.ref)!;
+    response
+}
+
+fn render(
+    cmd: DriverCommand,
+    req: SemanticRequest,
+    opts: SessionOptions,
+    map: *SourceMap<>,
+    fc: *Fcu<>,
+    hits: *Vec<Hit>,
+    file: ?FileId,
+    out: *String<>,
+) -> !DriverErr void {
+    let pool = fc.strings;
     var selected: ?Hit = null;
     if req.offset.is_some() or (cmd != .outline_cmd and cmd != .query_cmd(.symbol_q)) {
-        selected = locate(hits.ref, pool, req, file)!;
+        selected = locate(hits, pool, req, file)!;
     }
-    var rows = select(cmd, req, hits.ref, pool, file, selected)!;
+    var rows = select(cmd, req, hits, pool, file, selected)!;
     if cmd == .rename_cmd and (opts.format matches .text or .concise) {
-        return refactor.patch(map, rows.ref, req.replacement);
+        out.* = refactor.patch(map, rows.ref, req.replacement)!;
+        return;
     }
     var ty = String<>.new();
     if cmd == .query_cmd(.type_q) {
@@ -177,7 +224,7 @@ fn semantic_query(
                 binding = item.spelling;
             }
         }
-        let inferred = query_type.infer(fc.ref, fid, pos, binding)!;
+        let inferred = query_type.infer(fc, fid, pos, binding)!;
         ty = inferred.unwrap_or(String<>.new());
         if rows.is_empty() and not ty.is_empty() {
             let span = DiagSpan.new(fid, pos.as(u32), 0u32);
@@ -188,14 +235,14 @@ fn semantic_query(
                         spelling: SymId.EMPTY,
                         span: span,
                         body: span,
-                        kind: "expression",
+                        kind: null,
                         definition: false,
                         generated: false,
                     },
                 );
         }
     }
-    var out = String<>.new();
+
     if opts.format == .json {
         out.push_str("{\"items\":[");
     }
@@ -204,7 +251,7 @@ fn semantic_query(
         if i > 0usize {
             out.push_str(if opts.format == .json { "," } else { "\n" });
         }
-        let def = if row.definition or cmd == .query_cmd(.impls_q) { row } else { declaration(hits.ref, row.target).unwrap_or(row) }
+        let def = if row.definition or cmd == .query_cmd(.impls_q) { row } else { declaration(hits, row.target).unwrap_or(row) }
         var detail = String<>.from_str(query_output.text(map, def.body));
         if not ty.is_empty() {
             detail = String<>.from_str(ty.as_str());
@@ -212,7 +259,7 @@ fn semantic_query(
         if cmd == .rename_cmd {
             detail = String<>.from_str(req.replacement);
         }
-        query_output.show(map, pool, row, detail.as_str(), opts.format, out.ref)!;
+        query_output.show(map, pool, row, detail.as_str(), opts.format, out)!;
     }
     if opts.format == .json {
         out.push_str("]}");
@@ -220,10 +267,15 @@ fn semantic_query(
     if not out.is_empty() {
         out.push_str("\n");
     }
-    out
 }
 
-fn process(cmd: DriverCommand, req: SemanticRequest, opts: SessionOptions, fs: *Vfs<>) -> !DriverErr DriverResponse<> {
+fn process(
+    cmd: DriverCommand,
+    req: SemanticRequest,
+    opts: SessionOptions,
+    fs: *Vfs<>,
+    .state: ?*resident.Session = null,
+) -> !DriverErr DriverResponse<> {
     var map = SourceMap<>.new();
     var diags = Vec<CompilerDiag<>>.new();
     let output = cmd match {
@@ -231,7 +283,7 @@ fn process(cmd: DriverCommand, req: SemanticRequest, opts: SessionOptions, fs: *
         .symbolize_cmd => symbol_elf.render(req, opts.format, fs)!,
         .explain_cmd => explain.render(req, opts.format)!,
         _ =>
-            semantic_query(cmd, req, opts, fs, map.ref, diags.ref)! {
+            semantic_query(cmd, req, opts, fs, map.ref, diags.ref, state)! {
                 .CompilationFailed if not diags.is_empty() => String<>.new(),
                 e => return error e,
             },

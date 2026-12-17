@@ -15,11 +15,22 @@ pub struct CheckStats {
     pub hits: usize = 0usize,
     pub invalidations: usize = 0usize,
     pub mounts: usize = 0usize,
+    pub index_hits: usize = 0usize,
 }
 
 derive Copy, Clone, Eq, Debug for CheckStats;
 
+enum Product {
+    checked,
+    indexed,
+    typed,
+}
+
+derive Clone, Copy, Eq for Product;
+
 struct Epoch {
+    product: Product,
+    index: Vec<outline.Hit>,
     path: String<>,
     dir: String<>,
     key: Digest256,
@@ -106,39 +117,53 @@ fn local_summary(world: *Fcu<>, primary: PackageId, name: str) -> !DriverErr ?St
 impl Session {
     fn new() -> Self = Self { epochs: Vec<Epoch>.new(), stats: CheckStats {} }
 
-    fn lookup(*self, req: SemanticRequest, cmd: DriverCommand, project: *Project, map: *SourceMap<>) -> !DriverErr ?Hit {
-        for i in 0usize..self.epochs.len() {
+    fn take(*self, req: SemanticRequest, project: *Project, map: *SourceMap<>, need: Product) -> ?Epoch {
+        var next = self.epochs.len();
+        while next != 0usize {
+            next -= 1usize;
+            let i = next;
             let prev = self.epochs[i];
             continue while prev.path.as_str() != req.path or prev.dir.as_str() != req.cache_dir;
+            let product = prev.product.*;
+            continue while product != need and product != .typed;
+
+            -- A typed index has gone through verification, but does not
+            -- by itself fulfill a request to publish a disk image.
+            continue while need == .checked and product == .typed and not req.cache_dir.is_empty();
             let inputs = dependencies(project.key.*, map);
-            let primary = project.primary.*;
             let key = project.key.*;
             let epoch = self.epochs.remove(i).unwrap();
             let clean = epoch.world.verify_or_invalidate(epoch.root, inputs.as_slice());
             if not clean or epoch.key != key {
                 self.stats.invalidations.* += 1usize;
-                return null;
+                continue;
             }
-            var payload = String<>.new();
-            if cmd == .inspect_cmd(.verify_insp) {
-                if epoch.code != 0i32 {
-                    self.epochs.push(epoch);
-                    return null;
-                }
-                let shown? = local_summary(epoch.ref.world, primary, req.entry)! else {
-                    self.epochs.push(epoch);
-                    return null;
-                }
-                payload = shown;
-            }
-            var diagnostics = Vec<CompilerDiag<>>.new();
-            copy_diagnostics(epoch.ref.messages, diagnostics.ref);
-            let status = epoch.code;
-            self.epochs.push(epoch);
-            self.stats.hits.* += 1usize;
-            return Hit { status: status, text: payload, diagnostics: diagnostics }
+            return epoch;
         }
         null
+    }
+
+    fn lookup(*self, req: SemanticRequest, cmd: DriverCommand, project: *Project, map: *SourceMap<>) -> !DriverErr ?Hit {
+        let primary = project.primary.*;
+        let epoch? = self.take(req, project, map, .checked) else { return null; }
+        var payload = String<>.new();
+        if cmd == .inspect_cmd(.verify_insp) {
+            if epoch.code != 0i32 {
+                self.epochs.push(epoch);
+                return null;
+            }
+            let shown? = local_summary(epoch.ref.world, primary, req.entry)! else {
+                self.epochs.push(epoch);
+                return null;
+            }
+            payload = shown;
+        }
+        var diagnostics = Vec<CompilerDiag<>>.new();
+        copy_diagnostics(epoch.ref.messages, diagnostics.ref);
+        let status = epoch.code;
+        self.epochs.push(epoch);
+        self.stats.hits.* += 1usize;
+        return Hit { status: status, text: payload, diagnostics: diagnostics }
     }
 
     fn store(
@@ -149,6 +174,20 @@ impl Session {
         fc: Fcu<>,
         code: i32,
         diags: *Vec<CompilerDiag<>>,
+    ) -> !DriverErr void {
+        self.remember(req, project, map, fc, code, diags, .checked, Vec<outline.Hit>.new())
+    }
+
+    fn remember(
+        *self,
+        req: SemanticRequest,
+        project: *Project,
+        map: *SourceMap<>,
+        fc: Fcu<>,
+        code: i32,
+        diags: *Vec<CompilerDiag<>>,
+        product: Product,
+        index: Vec<outline.Hit>,
     ) -> !DriverErr void {
         -- Expanded sources require their generated source map for diagnostics.
         return while map.len() != project.original_files.* and not diags.is_empty();
@@ -164,6 +203,8 @@ impl Session {
             .epochs
             .push(
                 Epoch {
+                    product: product,
+                    index: index,
                     path: String<>.from_str(req.path),
                     dir: String<>.from_str(req.cache_dir),
                     key: project.key.*,

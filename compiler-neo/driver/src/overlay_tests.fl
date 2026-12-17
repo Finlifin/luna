@@ -86,3 +86,28 @@ test mounted_epoch_reuses_summary_until_overlay_changes {
     std.panic.assert_eq(reader.check_stats().checks, 1usize);
     std.fs.remove_dir(dir.as_str()).unwrap();
 }
+
+test document_index_serves_multiple_views_without_confusing_checks_with_syntax {
+    let name = std.fmt.format("/tmp/luna-index-{}.fl", std.process.id());
+    let file = name.as_str();
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let req = SemanticRequest { path: file }
+    let use_site = SemanticRequest { path: file, entry: "fetch" }
+    engine.set_overlay(file, "pub fn fetch() -> u32 { false } pub fn run() -> u32 { fetch() }").unwrap();
+    std.panic.assert_eq(engine.execute_semantic(.outline_cmd, req).unwrap().exit_code, 0i32);
+    let refs = engine.execute_semantic(.query_cmd(.refs_q), use_site).unwrap();
+    std.panic.assert(refs.payload.as_str().contains("resolved_def"));
+    std.panic.assert_eq(engine.check_stats().index_hits, 1usize);
+    std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 1i32);
+    engine.set_overlay(file, "pub fn fetch() -> u32 { 1u32 } pub fn run() -> u32 { fetch() }").unwrap();
+    let typed = SemanticRequest { path: file, offset: 24usize }
+    let result = engine.execute_semantic(.query_cmd(.type_q), typed).unwrap();
+    std.panic.assert(result.payload.as_str().contains("u32"));
+    let again = engine.execute_semantic(.query_cmd(.type_q), typed).unwrap();
+    std.panic.assert_eq(result.payload.as_str(), again.payload.as_str());
+    std.panic.assert_eq(engine.check_stats().index_hits, 2usize);
+    engine.set_overlay(file, "pub fn other() -> u32 { 7u32 }").unwrap();
+    let updated = engine.execute_semantic(.outline_cmd, req).unwrap();
+    std.panic.assert(updated.payload.as_str().contains("other") and not updated.payload.as_str().contains("fetch"));
+    std.panic.assert(engine.check_stats().invalidations > 0usize);
+}

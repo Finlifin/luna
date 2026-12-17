@@ -125,7 +125,7 @@ where
             or .query_cmd(_)
             or .outline_cmd
             or .expand_cmd
-            or .rename_cmd => query.process(cmd, req, self.options.*, self.fs)!,
+            or .rename_cmd => query.process(cmd, req, self.options.*, self.fs, .state = self.state)!,
 
             .format_cmd or .dump_cmd(.ast) or .dump_cmd(.hir) => process_file(cmd, req.path, .stdout, .vfs = self.fs)!,
             _ => semantic.process(cmd, req, self.options.*, .backend = self.backend, .vfs = self.fs, .state = self.state)!,

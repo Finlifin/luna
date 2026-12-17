@@ -23,7 +23,7 @@ struct Hit {
     spelling: SymId,
     span: DiagSpan,
     body: DiagSpan,
-    kind: str,
+    kind: ?SymId,
     definition: bool,
     generated: bool,
     implementation: bool = false,
@@ -34,10 +34,6 @@ struct Hit {
 }
 
 derive Clone, Copy for Hit;
-
-impl AsCell for Hit {
-    spec fn as_cell(self) -> builtin.MemoryView = self.kind;
-}
 
 struct Word {
     spelling: SymId,
@@ -148,7 +144,15 @@ fn impl_head(h: *FileHir<>, links: *Vec<?HirNodeId>, node: HirNodeId) -> bool {
     false
 }
 
-fn collect(h: *FileHir<>, scope: *ResolvedPackageSet<>, hits: *Vec<Hit>, words: *Vec<Word>, generated: bool, primary: bool) {
+fn collect(
+    strings: *StringPool<>,
+    h: *FileHir<>,
+    scope: *ResolvedPackageSet<>,
+    hits: *Vec<Hit>,
+    words: *Vec<Word>,
+    generated: bool,
+    primary: bool,
+) -> !DriverErr void {
     let links = parents(h);
     for i in 0usize..h.node_count() {
         let id = HirNodeId.new(i).unwrap();
@@ -162,7 +166,9 @@ fn collect(h: *FileHir<>, scope: *ResolvedPackageSet<>, hits: *Vec<Hit>, words: 
             spelling: name,
             span: span,
             body: full,
-            kind: kind,
+            kind: strings.intern(kind)! {
+                _ => return error DriverErr.CompilationFailed,
+            },
             definition: false,
             generated: generated,
             primary: primary,
@@ -222,7 +228,7 @@ fn index(
         let h = files[i];
         let id = h.file.*;
         let words = identifiers<map, id>(strings)!;
-        collect(h, scope, hits.ref, words.ref, i >= original or FileId.from_raw(i.as(u32)) != id, h.pkg.* == primary);
+        collect(strings, h, scope, hits.ref, words.ref, i >= original or FileId.from_raw(i.as(u32)) != id, h.pkg.* == primary)!;
     }
     hits
 }
