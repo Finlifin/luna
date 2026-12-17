@@ -131,7 +131,7 @@ impl:control Writer {
         let slot = self.result_slot(k);
         let body = self.fresh();
         let end = self.fresh();
-        self.loops.push(LoopTarget { local: l.label.index(), repeat: body, end: end, slot: slot });
+        self.loops.push(LoopTarget { depth: self.cleanup_frames.len(), local: l.label.index(), repeat: body, end: end, slot: slot });
         self.jump(body);
         self.mark(body);
         let _ = self.visit(l.body)!;
@@ -153,6 +153,7 @@ impl:control Writer {
                     self.store(target.slot, v);
                 }
             }
+            self.flush(target.depth);
             self.jump(again.select(target.repeat, target.end));
             return Value.EMPTY;
         }

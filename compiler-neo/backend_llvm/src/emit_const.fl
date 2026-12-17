@@ -42,6 +42,7 @@ impl:constants Writer {
         let tag = p.tag_of(t);
         let data = p.data_of(t);
         tag.raw match {
+            42u8 => self.global_ptr(luna_base.GlobalRuntimeId.new(data).ok_or(LlvmBackendErr.VerificationFailed)!)!,
             45u8 => Value.EMPTY,
             46u8 or 47u8 or 57u8 => self.number(k, data.as(u64)),
             48u8..=50u8 => self.instruction(k, std.fmt.format("bitcast i{} {} to {}", k.width(m.bits()), data, k.name())),

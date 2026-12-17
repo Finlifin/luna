@@ -17,6 +17,7 @@ impl Value {
 }
 
 struct LoopTarget {
+    depth: usize,
     local: usize,
     repeat: u32,
     end: u32,
@@ -60,7 +61,14 @@ struct Writer {
     impl use @emit_tag.tagged;
     impl use @emit_ops.ops;
     impl use @emit_control.control;
+
+    cleanup_frames: Vec<emit_drop.CleanupFrame> = Vec<emit_drop.CleanupFrame>.new(),
+    drop_cells: Vec<emit_drop.DropCell> = Vec<emit_drop.DropCell>.new(),
+
+    impl use @emit_drop.drops;
     impl use @emit_calls.calls;
+    impl use @emit_globals.globals;
+    impl use @emit_patterns.patterns;
     impl use @emit_bits.bits;
     impl use @emit_closures.closures;
 }
@@ -120,6 +128,7 @@ impl Writer {
 
     fn finish(*self, val: Value) {
         return while self.terminated.*;
+        self.flush(0usize);
         if val.ty == .unit_type {
             self.text.push_str("  ret void\n");
         } else {
@@ -153,6 +162,7 @@ impl Writer {
             let address = self.instruction(.pointer, std.fmt.format("alloca {}, align 16", ty.name()));
             self.locals.push(address.id);
         }
+        self.prepare_drops()!;
     }
 
     fn function(*self) -> !LlvmBackendErr void {
@@ -283,6 +293,7 @@ impl Writer {
         return error LlvmBackendErr.VerificationFailed while self.depth.* >= 1024u32;
         self.depth.* += 1u32;
         let v = self.emit(id)!;
+        self.save_temp(id, v);
         self.depth.* -= 1u32;
         v
     }
@@ -314,10 +325,18 @@ impl Writer {
             .ptr_field(p) or .ptr_anon_field(p) => self.project(id, p, true)!,
             .assign_place(s) => self.place(id, s)!,
             .ptr_elem(b) => self.element(id, b)!,
+            .let_pattern(b) => self.bind(id, b)!,
+            .static_addr(d) => {
+                let p = self.module.*.pool.*;
+                let ty = TermId.from_raw(p.data_of(self.core(id)!)).ok_or(LlvmBackendErr.VerificationFailed)!;
+                self.static_ptr(d, null, ty)!
+            },
+            .const_addr(c) => self.static_ptr(c.decl, c.value, self.core(c.value)!)!,
             .fn_ref(d) => self.reference(id, d)!,
             .local(slot) => self.load(self.kind(id)!, self.slot(slot.index())!),
             .let_local(s) or .assign_local(s) => {
                 let rhs = self.visit(s.value)!;
+                self.replace_local(s.target.index());
                 self.store(self.slot(s.target.index())!, rhs);
                 Value.EMPTY
             },
@@ -341,6 +360,9 @@ impl Writer {
             .continue_op(l) => self.leave(l.index(), null, true)!,
             .return_op(value) => {
                 let out = if value is expr? do { self.visit(expr)! } else { Value.EMPTY }
+                if value is expr? do {
+                    self.consume_local(expr);
+                }
                 self.finish(out);
                 Value.EMPTY
             },
@@ -369,6 +391,10 @@ impl Writer {
             .error_elim(e) => self.error_elim(id, e)!,
             .closure(c) => self.closure(id, c)!,
             .call_indirect(c) => self.indirect(id, c)!,
+            .cleanup_scope(c) => self.cleanup(id, c)!,
+            .drop_call(d) => self.drop_site(id, d, false)!,
+            .drop_trait_object(d) => self.drop_site(id, d, true)!,
+            .drop_call_ptr(d) => self.drop_ptr(id, d)!,
             .call_direct(c) => self.direct(id, c)!,
             .effect_handle(h) => self.handle(id, h)!,
             .effect_request(r) => self.request(id, r)!,

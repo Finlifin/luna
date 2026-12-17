@@ -1,0 +1,186 @@
+{-
+    Addressable data uses one linkonce_odr symbol per declaration.
+    A constant's initializer is built from its frozen representation,
+    independent of any particular function's stack or execution order.
+-}
+use backend.LlvmBackendErr;
+use emit_fn.{Value, Writer}
+use luna_base.{DeclId, GlobalRuntimeId}
+use luna_iir.{IirInstId, IirInstView}
+use luna_pool.{RawTermTag, TermId}
+use std.prelude.*;
+use types.LlvmTypeKind;
+
+struct Image {
+    bytes: Vec<u8> = Vec<u8>.new(),
+}
+
+impl Image {
+    fn add(*self, at: u32, width: u32, val: u64) -> !LlvmBackendErr void {
+        return error LlvmBackendErr.VerificationFailed while (at.as(usize) + width.as(usize)) > self.bytes.len() * 8usize;
+        var n = val;
+        for i in 0u32..width {
+            break while n == 0u64;
+            let bit = at + i;
+            let index = bit.as(usize) / 8usize;
+            if n % 2u64 != 0u64 {
+                let old = self.bytes.get(index).unwrap();
+                self.bytes.set(index, builtin.math.bit_or(old, 1u8.wrapping_shl(bit % 8u32)));
+            }
+            n /= 2u64;
+        }
+    }
+}
+
+impl:globals Writer {
+    fn frozen_image(*self, out: *Image, t: TermId, ty: TermId, at: u32, depth: u32) -> !LlvmBackendErr void {
+        let m = self.module.*;
+        let p = m.pool.*;
+        return error LlvmBackendErr.VerificationFailed while depth > 256u32 or not p.contains(t);
+        let tag = p.tag_of(t);
+        let data = p.data_of(t);
+        let width = m.kind(ty)!.width(m.bits());
+        tag.raw match {
+            45u8 => {},
+            46u8..=50u8 or 57u8 => out.add(at, width, data.as(u64))!,
+            51u8 or 53u8 or 55u8 => {
+                let head = p.extra_word(t, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
+                let negative = tag == RawTermTag.VAL_INT_BIG and head >= 0x8000_0000u32;
+                let bias = if tag == RawTermTag.VAL_F64 { 0usize } else { 1usize }
+                var carry = negative.select(1u64, 0u64);
+                for i in 0u32..(width + 31u32) / 32u32 {
+                    let raw = p.extra_word(t, bias + i.as(usize)).unwrap_or(0u32);
+                    let limb = if negative { (u32.MAX - raw).as(u64) + carry } else { raw.as(u64) }
+                    out.add(at + i * 32u32, (width - i * 32u32).min(32u32), limb)!;
+                    carry = limb.wrapping_shr(32u32);
+                }
+            },
+            52u8 => {
+                out.add(at, width.min(32u32), data.as(u64))!;
+                if data >= 0x8000_0000u32 {
+                    var i = 32u32;
+                    while i < width {
+                        out.add(at + i, (width - i).min(64u32), u64.MAX)!;
+                        i += 64u32;
+                    }
+                }
+            },
+            59u8 or 60u8 => {
+                let named = tag == RawTermTag.VAL_RECORD;
+                let count = p.extra_word(t, if named { 0usize } else { 2usize }).ok_or(LlvmBackendErr.VerificationFailed)!;
+                let index = if named { u32.MAX } else { p.extra_word(t, 1usize).ok_or(LlvmBackendErr.VerificationFailed)! }
+                var core = ty;
+                var base = at;
+                var direct = false;
+                if index != u32.MAX {
+                    let off = m.layout(ty)!.align * 8u32;
+                    out.add(base, off, index.as(u64))!;
+                    base += off;
+                    core = m.member(ty, index.as(usize))!;
+                    direct = p.tag_of(core) != RawTermTag.RECORD;
+                }
+                for i in 0usize..count.as(usize) {
+                    let child = m.child(t, if named { i * 2usize + 2usize } else { i + 3usize })!;
+                    let field = if direct { core } else { m.member(core, i)! }
+                    let shift = if direct { 0u32 } else { self.field_offset(core, i)! }
+                    self.frozen_image(out, child, field, base + shift, depth + 1u32)!;
+                }
+            },
+            62u8 or 63u8 => {
+                let inner = TermId.from_raw(p.data_of(ty)).ok_or(LlvmBackendErr.VerificationFailed)!;
+                let layout = m.layout(inner)!;
+                if tag == RawTermTag.VAL_OPT_NONE {
+                    let bits = layout.niche match {
+                        .bool_niche => 2u64,
+                        .u32_max => u32.MAX.as(u64),
+                        .option_case_custom => return error LlvmBackendErr.UnsupportedIirOp,
+                        _ => 0u64,
+                    }
+                    out.add(at, width, bits)!;
+                } else {
+                    var offset = at;
+                    if layout.niche == .none {
+                        out.add(at, 8u32, 1u64)!;
+                        offset += layout.align * 8u32;
+                    }
+                    self.frozen_image(out, m.child(t, 1usize)!, inner, offset, depth + 1u32)!;
+                }
+            },
+            _ => return error LlvmBackendErr.UnsupportedIirOp,
+        }
+    }
+
+    fn static_ptr(*self, decl: DeclId, source: ?IirInstId, core: TermId) -> !LlvmBackendErr Value {
+        let m = self.module.*;
+        let meta = m.decl(decl).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let size = m.layout(core)!;
+        let n = size.size.max(1u64);
+        let k = m.kind(core)!;
+        var data = Image {}
+        for _ in 0u64..n {
+            data.bytes.push(0u8);
+        }
+        if meta.value is value? do {
+            self.frozen_image(data.ref, value, core, 0u32, 0u32)!;
+        } else if source is child? do {
+            let u = self.unit.*;
+            let view = IirInstView<.unit = u> { id: child }
+            let bits = k.width(m.bits());
+            view match {
+                .unit_op => {},
+                .lit_bool(b) => data.add(0u32, bits, b.select(1u64, 0u64))!,
+                .lit_char(c) => data.add(0u32, bits, c.as(u64))!,
+                .lit_i64(x) => data.add(0u32, bits, x'bitvec.as(u64))!,
+                .lit_u64(x) or .lit_f16(x) or .lit_bf16(x) or .lit_f32(x) or .lit_f64(x) => data.add(0u32, bits, x)!,
+                .lit_term(t) => self.frozen_image(data.ref, t, core, 0u32, 0u32)!,
+                _ => return error LlvmBackendErr.UnsupportedIirOp,
+            }
+        } else {
+            return error LlvmBackendErr.UnsupportedIirOp while size.size != 0u64;
+        }
+        let name = std.fmt.format("_FL3D{}", decl.raw_u32());
+        let storage = if source.is_none() { "global" } else { "constant" }
+        var line = std.fmt.format("@{} = linkonce_odr {} [{} x i8] [", name.as_str(), storage, n);
+        for i in 0usize..data.bytes.len() {
+            if i != 0usize {
+                line.push_str(", ");
+            }
+            std.fmt.format_into(line.ref, "i8 {}", data.bytes.get(i).unwrap());
+        }
+        std.fmt.format_into(line.ref, "], align {}", size.align);
+        m.declare(line.as_str());
+        self.instruction(.pointer, std.fmt.format("freeze ptr @{}", name.as_str()))
+    }
+
+    fn global_ptr(*self, id: GlobalRuntimeId) -> !LlvmBackendErr Value {
+        let decl = DeclId.new(id.raw_u32()).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let d = self.module.*.decl(decl).ok_or(LlvmBackendErr.VerificationFailed)!;
+        self.static_ptr(decl, null, d.signature.ok_or(LlvmBackendErr.VerificationFailed)!)
+    }
+}
+
+use luna_base.{Digest256, ExtraSlice, ItemRelSpan, StringPool, SymId}
+use luna_iir.{CodegenDecl, CodegenInfo, RawIirOp}
+use luna_pool.{RuntimeEnvId, SemanticPool, TypeId}
+
+test read_frozen_static_from_two_references {
+    var strings = StringPool<>.new();
+    var pool = SemanticPool<>.new();
+    var info = CodegenInfo { strings: strings.ref, declarations: Vec<CodegenDecl>.new(), fields: Vec<TermId>.new(), digest: Digest256.ZERO }
+    let value = pool.alloc_term(RawTermTag.VAL_INT, 21u32);
+    info.declarations.push(CodegenDecl { name: SymId.EMPTY, kind: .structure, fields: ExtraSlice.EMPTY, value: value, signature: TermId.TY_U32 });
+    let t = pool.alloc_term(RawTermTag.POINTER, TermId.TY_U32.raw_u32());
+    let ty = TypeId.from_term(pool.ref, t).unwrap();
+    let origin = ItemRelSpan.direct(1u32, 1u32).unwrap();
+    let e = RuntimeEnvId.EMPTY;
+    var u = emit_data.test_unit(pool.ref);
+    let address = u.append(RawIirOp.STATIC_ADDR, 0u64, ty, e, origin);
+    let inputs = [address];
+    let read = u.encode(inputs.as_slice(), Slice<u32>.empty());
+    let x = u.append(RawIirOp.READ_PTR, read, u.return_ty, e, origin);
+    let args = [x, x];
+    let code = [64u32, 0u32];
+    let sum = u.encode(args.as_slice(), code.as_slice());
+    u.root = u.append(RawIirOp.INT_BINARY, sum, u.return_ty, e, origin);
+    emit_data.execute(pool.ref, u, 42i32, .info = info.ref);
+}

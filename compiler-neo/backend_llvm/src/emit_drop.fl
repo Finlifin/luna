@@ -1,0 +1,376 @@
+{-
+    The verifier selects the destruction sites. A local or temporary
+    shared by several sites has one live flag. Normal and cold cleanup
+    share a callback which clears that flag before invoking user code.
+    Only the unwind subset publishes a node to the current execution
+    context. It contains no pointers into the compiler's IIR storage.
+-}
+use backend.LlvmBackendErr;
+use emit_fn.{Value, Writer, convention}
+use luna_base.{DeclId, ExtraSlice}
+use luna_iir.{Cleanup, DropSite, IirInstId, IirInstView, RawIirOp, TemporaryDrop}
+use luna_pool.{RawTermTag, TermId}
+use std.prelude.*;
+use types.LlvmTypeKind;
+
+struct DropCell {
+    subject: u32,
+    field: u32,
+    temporary: bool,
+    address: u32,
+    alive: u32,
+    ty: TermId,
+}
+
+derive Clone, Copy for DropCell;
+
+struct CleanupFrame {
+    serial: u32,
+    data: u32,
+    ctx: u32,
+    node: u32,
+    replace: ?usize,
+    unwind: bool,
+}
+
+derive Clone, Copy for CleanupFrame;
+
+impl:drops Writer {
+    -- Barrier records are inert on suspension and ordinary return.
+    -- Encountering one while abandoning a suspended stack is fatal.
+    fn push_barrier(*self, id: IirInstId) -> u32 {
+        return 0u32 while self.ctx.* == 0u32;
+        let u = self.unit.*;
+        for i in 0usize..u.c_barriers.len() {
+            continue while u.c_barriers.get(i) != id;
+            let node = self.effect_array(4usize);
+            self.store(node, self.load(.pointer, self.ctx.*));
+            self.store(self.at_offset(node, 28u32), self.number(.integer(32u32), 2u64));
+            self.store(self.ctx.*, Value { ty: .pointer, id: node });
+            return node;
+        }
+        0u32
+    }
+
+    fn pop_barrier(*self, node: u32) {
+        if node != 0u32 {
+            self.store(self.ctx.*, self.load(.pointer, node));
+        }
+    }
+
+    fn find_cell(*self, subject: u32, field: u32, temporary: bool) -> ?DropCell {
+        for i in 0usize..self.drop_cells.len() {
+            let item = self.drop_cells.get(i).unwrap();
+            return item while item.subject == subject and item.field == field and item.temporary == temporary;
+        }
+        null
+    }
+
+    fn prepare_drops(*self) -> !LlvmBackendErr void {
+        let u = self.unit.*;
+        for i in 0usize..u.inst_count() {
+            let id = IirInstId.new(i.as(u32)).unwrap();
+            let op = u.op_of(id).unwrap();
+            continue while op != RawIirOp.DROP_CALL and op != RawIirOp.DROP_TRAIT_OBJECT and op != RawIirOp.DROP_CALL_PTR;
+            let action = IirInstView<.unit = u> { id: id }
+            let (subject, field, temporary) = action match {
+                .drop_call(d) or .drop_trait_object(d) => (d.local.raw_u32(), d.field, false),
+                .drop_call_ptr(d) => (d.value.raw_u32(), u32.MAX, true),
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            continue while self.find_cell(subject, field, temporary).is_some();
+            var ty = TermId.TY_UNIT;
+            var active = false;
+            var address = 0u32;
+            if temporary {
+                ty = self.core(IirInstId.new(subject).unwrap())!;
+                address = self.effect_slot(self.module.*.kind(ty)!);
+            } else {
+                let at = subject.as(usize);
+                ty = u.locals.get(at).ok_or(LlvmBackendErr.VerificationFailed)!.core;
+                address = self.slot(at)!;
+                if field != u32.MAX {
+                    let offset = self.field_offset(ty, field.as(usize))!;
+                    return error LlvmBackendErr.UnsupportedIirOp while offset % 8u32 != 0u32;
+                    address = self.at_offset(address, offset / 8u32);
+                    ty = self.member(ty, field.as(usize))!;
+                }
+                for j in 0usize..u.params.len() {
+                    let param = u.params.get(j).unwrap();
+                    let local = if param.local is v? do { v.index() } else { j }
+                    active = active or at == local;
+                }
+            }
+            let alive = self.result_slot(.integer(1u32));
+            self.store(alive, self.number(.integer(1u32), active.select(1u64, 0u64)));
+            self.drop_cells.push(DropCell { subject: subject, field: field, temporary: temporary, address: address, alive: alive, ty: ty });
+        }
+    }
+
+    fn save_temp(*self, id: IirInstId, value: Value) {
+        return while self.terminated.* or self.drop_cells.is_empty();
+        if self.find_cell(id.raw_u32(), u32.MAX, true) is temp? do {
+            self.store(temp.address, value);
+            self.store(temp.alive, self.number(.integer(1u32), 1u64));
+        }
+        let unit = self.unit.*;
+        let view = IirInstView<.unit = unit> { id: id }
+        view match {
+            .let_local(s) or .assign_local(s) => {
+                self.consume_local(s.value);
+                self.set_live(s.target.index(), true);
+            },
+            .call_direct(c) => {
+                let call? = unit.direct_call(c) else { return; }
+                for i in 0usize..call.arguments.len() {
+                    let arg? = unit.argument(call, i) else { return; }
+                    if arg.passing == .value {
+                        self.consume_local(arg.value);
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+
+    fn consume_local(*self, id: IirInstId) {
+        let unit = self.unit.*;
+        let view = IirInstView<.unit = unit> { id: id }
+        if view is .local(local) do {
+            self.set_live(local.index(), false);
+        }
+    }
+
+    fn set_live(*self, index: usize, live: bool) {
+        for i in 0usize..self.drop_cells.len() {
+            let cell = self.drop_cells.get(i).unwrap();
+            if not cell.temporary and cell.subject.as(usize) == index {
+                self.store(cell.alive, self.number(.integer(1u32), live.select(1u64, 0u64)));
+            }
+        }
+    }
+
+    -- Replacement destroys the old value after evaluation of the
+    -- right-hand side and before the corresponding store.
+    fn replace_local(*self, local: usize) {
+        var i = self.cleanup_frames.len();
+        while i > 0usize {
+            i -= 1usize;
+            let frame = self.cleanup_frames.get(i).unwrap();
+            if frame.replace == local {
+                self.invoke_drop(frame);
+            }
+        }
+    }
+
+    fn invoke_drop(*self, frame: CleanupFrame) {
+        return while self.terminated.*;
+        let cc = cont_rt.drop_convention(self.module.*.cfg.*.target.*);
+        std.fmt.format_into(self.text, "  call {}void @flurry_drop_{}(ptr %v{}, i32 1, ptr %v{})\n", cc, frame.serial, frame.data, frame.ctx);
+    }
+
+    fn finish_drops(*self, depth: usize, leaving: bool) {
+        return while self.terminated.*;
+        var n = self.cleanup_frames.len();
+        while n > depth {
+            n -= 1usize;
+            let frame = self.cleanup_frames.get(n).unwrap();
+            if frame.node != 0u32 {
+                self.store(frame.ctx, self.load(.pointer, frame.node));
+            }
+            if frame.replace.is_none() and (not frame.unwind or leaving) {
+                self.invoke_drop(frame);
+            }
+        }
+    }
+
+    fn flush(*self, depth: usize) {
+        self.finish_drops(depth, true);
+    }
+
+    fn cleanup(*self, id: IirInstId, scope: Cleanup) -> !LlvmBackendErr Value {
+        let depth = self.cleanup_frames.len();
+        let u = self.unit.*;
+        let source = IirInstView<.unit = u> { id: scope.value }
+        let replacement: ?usize = source match {
+            .let_local(s) or .assign_local(s) => s.target.index(),
+            _ => null,
+        }
+        var n = scope.drops.len();
+        while n > 0usize {
+            n -= 1usize;
+            let site = u.input(scope.drops, n).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let _ = self.visit(site)!;
+            let top = self.cleanup_frames.len() - 1usize;
+            if not self.cleanup_frames[top].unwind.* {
+                self.cleanup_frames[top].replace.* = replacement;
+            }
+        }
+        let value = self.visit(scope.value)!;
+        self.finish_drops(depth, false);
+        self.cleanup_frames.truncate(depth);
+        value
+    }
+
+    fn drop_site(*self, id: IirInstId, d: DropSite, dynamic: bool) -> !LlvmBackendErr Value {
+        let cell = self.find_cell(d.local.raw_u32(), d.field, false).ok_or(LlvmBackendErr.VerificationFailed)!;
+        self.register_drop(id, cell, d.unwind, d.witness, d.deliveries, dynamic)
+    }
+
+    fn drop_ptr(*self, id: IirInstId, d: TemporaryDrop) -> !LlvmBackendErr Value {
+        let cell = self.find_cell(d.value.raw_u32(), u32.MAX, true).ok_or(LlvmBackendErr.VerificationFailed)!;
+        self.register_drop(id, cell, d.unwind, d.witness, d.deliveries, false)
+    }
+
+    fn register_drop(
+        *self,
+        id: IirInstId,
+        cell: DropCell,
+        unwind: bool,
+        witness: ?DeclId,
+        deliveries: ExtraSlice,
+        dynamic: bool,
+    ) -> !LlvmBackendErr Value {
+        let m = self.module.*;
+        let u = self.unit.*;
+        let cc = cont_rt.drop_convention(m.cfg.*.target.*);
+        let number = m.serial();
+        let frame = self.effect_array(2usize + deliveries.len_usize());
+        self.store(frame, Value { ty: .pointer, id: cell.address });
+        self.store(self.at_offset(frame, 8u32), Value { ty: .pointer, id: cell.alive });
+        var thunk = Writer.new(u, m);
+        thunk.ctx = 2u32;
+        thunk.next = 3u32;
+        std.fmt.format_into(thunk.text.ref, "define internal {}void @flurry_drop_{}(ptr %v1, i32 %live, ptr %v2) cold nounwind ", cc, number);
+        thunk.text.push_str("{\nentry:\n");
+        let bit = thunk.load(.pointer, thunk.at_offset(1u32, 8u32));
+        let run = thunk.fresh();
+        let done = thunk.fresh();
+        thunk.branch(thunk.load(.integer(1u32), bit.id), run, done);
+        thunk.mark(run);
+        thunk.store(bit.id, thunk.number(.integer(1u32), 0u64));
+        let target = thunk.load(.pointer, 1u32);
+        let tag = m.pool.*.tag_of(cell.ty);
+        if dynamic or tag == RawTermTag.TRAIT_OBJECT or tag == RawTermTag.TRAIT_OBJECT_NULLARY {
+            let data = thunk.load(.pointer, target.id);
+            let table = thunk.load(.pointer, thunk.at_offset(target.id, m.bits() / 8u32));
+            let code = thunk.load(.pointer, table.id);
+            std.fmt.format_into(thunk.text.ref, "  call fastcc void %v{}(ptr %v{})\n", code.id, data.id);
+        } else {
+            let key = u.callee_for(id).ok_or(LlvmBackendErr.UnsupportedIirOp)!;
+            return error LlvmBackendErr.VerificationFailed while witness != key.decl;
+            let call_cc = convention(m.link(key).call_conv);
+            let name = m.symbol(key);
+            var signature = std.fmt.format("declare {}void @{}(ptr", call_cc, name.as_str());
+            var call = std.fmt.format("  call {}void @{}(ptr %v{}", call_cc, name.as_str(), target.id);
+            for i in 0usize..deliveries.len_usize() {
+                let item = u.deliveries.get(deliveries.start_usize() + i).ok_or(LlvmBackendErr.VerificationFailed)!;
+                if item.source is .from_global_static(global) do {
+                    let address = thunk.global_ptr(global)!;
+                    signature.push_str(", ptr");
+                    std.fmt.format_into(call.ref, ", ptr %v{}", address.id);
+                    continue;
+                }
+                let (index, addr) = item.source match {
+                    .omitted_default_global => continue,
+                    .from_env_param(v) => (u.env_params.get(v.as(usize)).ok_or(LlvmBackendErr.VerificationFailed)!.local.index(), false),
+                    .from_local_addr(v) => (v.as(usize), true),
+                    .from_local_value(v) => (v.as(usize), false),
+                    _ => return error LlvmBackendErr.UnsupportedIirOp,
+                }
+                let pos = 16u32 + i.as(u32) * 8u32;
+                self.store(self.at_offset(frame, pos), Value { ty: .pointer, id: self.slot(index)! });
+                let base = thunk.load(.pointer, thunk.at_offset(1u32, pos));
+                let kind = m.kind(u.locals.get(index).ok_or(LlvmBackendErr.VerificationFailed)!.core)!;
+                let value = if addr { base } else { thunk.load(kind, base.id) }
+                continue while value.ty == .unit_type;
+                std.fmt.format_into(signature.ref, ", {}", value.ty.name());
+                std.fmt.format_into(call.ref, ", {} %v{}", value.ty.name(), value.id);
+            }
+            signature.push_str(")");
+            if m.definition(key).is_none() {
+                m.declare(signature.as_str());
+            }
+            call.push_str(")\n");
+            thunk.text.push_str(call.as_str());
+        }
+        thunk.jump(done);
+        thunk.mark(done);
+        thunk.finish(Value.EMPTY);
+        thunk.text.push_str("}\n");
+        m.globals.push_str(thunk.text.as_str());
+        let ctx = if self.ctx.* != 0u32 { self.ctx.* } else { self.root_context() }
+        var node = 0u32;
+        if unwind and self.ctx.* != 0u32 {
+            node = self.effect_array(4usize);
+            self.store(node, self.load(.pointer, ctx));
+            let fnptr = self.instruction(.pointer, std.fmt.format("freeze ptr @flurry_drop_{}", number));
+            self.store(self.at_offset(node, 8u32), fnptr);
+            self.store(self.at_offset(node, 16u32), Value { ty: .pointer, id: frame });
+            self.store(self.at_offset(node, 24u32), self.number(.integer(64u32), 1u64));
+            self.store(ctx, Value { ty: .pointer, id: node });
+        }
+        self.cleanup_frames.push(CleanupFrame { serial: number, data: frame, ctx: ctx, node: node, replace: null, unwind: unwind });
+        Value.EMPTY
+    }
+}
+
+use backend.LlvmBackend;
+use luna_base.{Digest128, ItemRelSpan}
+use luna_body_ir.RuntimeDelivery;
+use luna_iir.{CguPlan, IirUnit, PhysicalCodegenKey}
+use luna_pool.{PoolLayoutWorld, RuntimeEnvId, SemanticPool, TypeId, TypeRef}
+
+-- Link an independent destructor against the physical key selected by
+-- the IIR. The destructor accumulates into a delivered mutable slot.
+-- Re-running either the unwind-only site or the normal site changes
+-- the observable process exit status.
+test cleanup_calls_selected_method_once_with_runtime_dependency {
+    var pool = SemanticPool<>.new();
+    var u = emit_data.test_unit(pool.ref);
+    let e = RuntimeEnvId.EMPTY;
+    let s = ItemRelSpan.direct(1u32, 1u32).unwrap();
+    let v = TypeId.from_term(pool.ref, TermId.TY_VOID).unwrap();
+    let decl = DeclId.new(7u32).unwrap();
+    let method = PhysicalCodegenKey { decl: decl, erased_abi_args: Digest128.ZERO, env_abi_kind: .zero_default_alloc, dispatch_hash: Digest128.ZERO }
+    var statements = Vec<IirInstId>.new();
+    for i in 0u32..2u32 {
+        u.locals.push(TypeRef.pure_core(TermId.TY_U32));
+        let val = u.append(RawIirOp.LIT_U64, if i == 0u32 { 40u64 } else { 2u64 }, u.return_ty, e, s);
+        let source = [val];
+        let slot = [i];
+        let binding = u.encode(source.as_slice(), slot.as_slice());
+        statements.push(u.append(RawIirOp.LET_LOCAL, binding, v, e, s));
+    }
+    u.deliveries.push(RuntimeDelivery { target_hole: 0u16, source: .from_local_addr(1u32) });
+    for i in 0u32..2u32 {
+        let nop = u.append(RawIirOp.UNIT, 0u64, v, e, s);
+        let words = [0u32, u32.MAX, 1u32 - i, decl.raw_u32(), 0u32, 0u32, 1u32];
+        let packet = u.encode(Slice<IirInstId>.empty(), words.as_slice());
+        let drop = u.append(RawIirOp.DROP_CALL, packet, v, e, s);
+        u.bind_callee(drop, method);
+        let input = [nop, drop];
+        let cold = [drop.raw_u32()];
+        let scope = u.encode(input.as_slice(), if i == 0u32 { cold.as_slice() } else { Slice<u32>.empty() });
+        statements.push(u.append(RawIirOp.CLEANUP_SCOPE, scope, v, e, s));
+    }
+    statements.push(u.append(RawIirOp.LOCAL, 1u64, u.return_ty, e, s));
+    let yielded = [1u32];
+    let block = u.encode(statements.as_slice(), yielded.as_slice());
+    u.root = u.append(RawIirOp.BLOCK, block, u.return_ty, e, s);
+    var units = Vec<IirUnit<>>.new();
+    units.push(u);
+    let backend = LlvmBackend.open().unwrap();
+    var cfg = tests.config(0u8, .native_object);
+    let plan = CguPlan.build(units, cfg);
+    var world = PoolLayoutWorld<>.new(pool.ref);
+    for j in 0u8..2u8 {
+        cfg.opt_level = j * 2u8;
+        let module = emit.Program { cgu: plan.groups[0usize], pool: pool.ref, cfg: cfg.ref, world: world.ref }
+        var drop = std.fmt.format("define fastcc void @{}(ptr %x, ptr %env) ", module.symbol(method));
+        drop.push_str("{\n %a = load i32, ptr %x\n %b = load i32, ptr %env\n %c = add i32 %a, %b\n store i32 %c, ptr %env\n ret void\n}\n");
+        let obj = backend.compile_cgu(plan.groups[0usize], pool.ref, cfg.ref).unwrap();
+        let impl_obj = backend.compile(drop.as_str(), cfg.ref).unwrap();
+        std.panic.assert_eq(tests.run(obj.as_slice(), .runtime = impl_obj.as_slice()), 42i32);
+    }
+}

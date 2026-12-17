@@ -129,6 +129,7 @@ impl:effects Writer {
             if op == RawPatOp.BINDING {
                 let dest = self.slot(lo.as(usize))!;
                 self.store(dest, self.load(ty, address));
+                self.set_live(lo.as(usize), true);
                 p = PatId.new(hi).ok_or(LlvmBackendErr.VerificationFailed)!;
                 continue;
             }
@@ -180,6 +181,7 @@ impl:effects Writer {
         std.fmt.format_into(arm.text.ref, "define internal {} @flurry_arm_{}(ptr %v1, ptr %v2, ptr %v3, ptr %v4) nounwind ", ret.name(), number);
         arm.text.push_str("{\nentry:\n");
         arm.recover_frame(1u32);
+        arm.prepare_drops()!;
         for j in 0usize..slot.arms.len_usize() / 3usize {
             let row = self.unit.*.handler_arm(h, slot, j).ok_or(LlvmBackendErr.VerificationFailed)!;
             let failed = arm.fresh();
@@ -243,6 +245,7 @@ impl:effects Writer {
         std.fmt.format_into(child.text.ref, "define internal void @flurry_body_{}(ptr %v1, ptr %v2, ptr %v3) nounwind ", serial);
         child.text.push_str("{\nentry:\n");
         child.recover_frame(1u32);
+        child.prepare_drops()!;
         let value = child.visit(h.computation)!;
         return error LlvmBackendErr.VerificationFailed while not child.terminated and value.ty != result;
         child.store(2u32, value);
