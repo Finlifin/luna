@@ -27,3 +27,4 @@ use project;
 
 use acceptance;
 use semantic;
+use negative_tests;

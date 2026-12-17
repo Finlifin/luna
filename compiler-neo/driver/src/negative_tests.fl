@@ -1,0 +1,91 @@
+{-
+    Exercise parser, declaration contracts, BodyIr elaboration and both
+    verification barriers. Recheck the repaired source in the same engine
+    to detect retained diagnostics and stale verification state.
+-}
+use engine.DriverEngine;
+use requests.SessionOptions;
+use std.prelude.*;
+
+fn repair(code: u16, invalid: str, valid: str) {
+    let path = std.fmt.format("/tmp/luna-verify-{}-{}.fl", std.process.id(), code);
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    std.fs.write_str(path.as_str(), invalid).unwrap();
+    let rejected = engine.execute(.check_cmd, path.as_str()).unwrap();
+    std.fs.write_str(path.as_str(), valid).unwrap();
+    let accepted = engine.execute(.check_cmd, path.as_str()).unwrap();
+    std.fs.remove_file(path.as_str()).unwrap();
+    std.panic.assert_eq(rejected.exit_code, 1i32);
+    std.panic.assert_eq(rejected.diagnostics.len(), 1usize);
+    std.panic.assert_eq(rejected.diagnostics[0usize].code.*.number, code);
+    let span = rejected.diagnostics[0usize].primary.*;
+    std.panic.assert(span.start.as(u64) + span.len.as(u64) <= invalid.byte_length());
+    std.panic.assert(span.len > 0u32 or code == 7309u16);
+    std.panic.assert_eq(accepted.exit_code, 0i32);
+    std.panic.assert(accepted.diagnostics.is_empty());
+}
+
+test pointer_read_requires_a_declared_footprint {
+    repair(7301u16, "pub fn peek(p:*u32) -> u32 where outcomes empty() { p.* }", "pub fn peek(p:*u32) -> u32 where outcomes read(p) { p.* }");
+}
+
+test possible_kill_across_a_join_invalidates_only_overlapping_views {
+    repair(
+        7302u16,
+        "pub fn destroy(p:*u32) where outcomes kill(p) {} fn invalid(n:u32,t:bool) -> u32 { let p = n.ref; if t { destroy(n.ref); } p.* }",
+        "pub fn destroy(p:*u32) where outcomes kill(p) {} fn valid(n:u32,m:u32,t:bool) -> u32 { let p = n.ref; if t { destroy(m.ref); } p.* }",
+    );
+}
+
+test private_borrow_inference_does_not_cross_a_public_boundary {
+    repair(7304u16, "pub fn borrow(p:*u32) -> *u32 { p }", "fn borrow(p:*u32) -> *u32 { p }");
+}
+
+test stack_escape_through_an_alias {
+    repair(7306u16, "fn alias(n:u32) -> *u32 { let p = n.ref; p }", "fn alias(n:u32) -> u32 { let p = n.ref; p.* }");
+}
+
+test caller_proves_separation_even_without_an_outcomes_clause {
+    repair(
+        7307u16,
+        "pub fn disjoint(a:*u32,b:*u32) where requires separated(a,b) {} fn alias(n:u32) { disjoint(n.ref,n.ref); }",
+        "pub fn disjoint(a:*u32,b:*u32) where requires separated(a,b) {} fn distinct(n:u32,m:u32) { disjoint(n.ref,m.ref); }",
+    );
+}
+
+test trait_method_implementation_respects_the_interface_bound {
+    repair(
+        7308u16,
+        "struct Pt {} trait Read { fn value(self,p:*u32) -> u32 where outcomes empty(); } impl Read for Pt { fn value(self,p:*u32) -> u32 { p.* } }",
+        "struct Pt {} trait Read { fn value(self,p:*u32) -> u32 where outcomes read(p); } impl Read for Pt { fn value(self,p:*u32) -> u32 { p.* } }",
+    );
+}
+
+fn cycle(count: u32) -> String<> {
+    var source = String<>.new();
+    source.push_str("pub fn ext() -> u32 { 1u32 }\n");
+    for i in 0u32..count {
+        source.push_str(std.fmt.format("fn f{}() -> u32 ", i).as_str());
+        source.push_str("{ ");
+        source.push_str(std.fmt.format("f{}()", (i + 1u32) % count).as_str());
+        if i + 1u32 == count {
+            source.push_str("; ext()");
+        }
+        source.push_str(" }\n");
+    }
+    source
+}
+
+test recursive_effect_propagation_hits_the_round_budget {
+    let slow = cycle(18u32);
+    let fast = cycle(3u32);
+    repair(7309u16, slow.as_str(), fast.as_str());
+}
+
+test pure_code_can_read_private_but_not_caller_storage {
+    repair(7501u16, "pure fn peek(p:*u32) -> u32 { p.* }", "pure fn observe(n:u32) -> u32 { n.ref.* }");
+}
+
+test constant_zero_divisor_is_rejected_before_lowering {
+    repair(7503u16, "pub fn bad(n:u32) -> u32 { n / 0u32 }", "pub fn good(n:u32) -> u32 { n / 2u32 }");
+}
