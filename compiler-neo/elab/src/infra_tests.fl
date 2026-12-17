@@ -584,3 +584,15 @@ test nested_comptime_calls_materialize_only_the_temporary_receiver {
     std.panic.assert_eq(a, TermId.TY_U16);
     std.panic.assert_eq(b, TermId.TY_BOOL);
 }
+
+test signature_construction_before_record_header_publication {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "struct Cell { item: Type, } impl Cell { pub comptime fn new() -> Self { Self { item: u32 } } pub comptime fn read(self) -> Type { self.item } } comptime fn Make() -> Type { Cell.new().read() } typealias Value = Make();",
+            fc.ref.strings,
+        );
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    literals.prepare_literals(fc.ref, input);
+    std.panic.assert_eq(registered_signature(fc.ref, input, "Value"), TermId.TY_U32);
+}

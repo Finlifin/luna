@@ -9,6 +9,7 @@ use luna_body_ir.{BodyOperand, ExprId, LocalIdx, RawOp, pack2}
 use luna_fcu.Fcu;
 use luna_hir.{HirExprTag, HirNode, HirNodeId}
 use luna_pool.{RawTermTag, TermId, TypeRef}
+use sigs.Binder;
 use std.prelude.*;
 use unit_elab.ElabErr;
 
@@ -51,10 +52,19 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let root = input.hir.node(owner.node).unwrap();
         var index = 0usize;
         for i in 0usize..root.children.len_usize() {
-            let entry = input.hir.node(input.hir.child(owner.node, i).unwrap()).unwrap();
+            let edge = input.hir.child(owner.node, i).unwrap();
+            let entry = input.hir.node(edge).unwrap();
             continue while not (entry.element matches .clause(.field));
             if entry.name == name {
-                let field_type? = fc.field_type(decl, index) else { return error ElabErr.InvalidType; }
+                -- A signature may invoke a constructor before its record header
+                -- is published. Resolve in the defining binder without exposing
+                -- a partial field table to other workers.
+                let field_type = if fc.field_type(decl, index) is published? do {
+                    published
+                } else {
+                    var binder = Binder.open(fc, input, decl)!;
+                    binder.resolve(binder.child(edge, 0usize)!)!
+                }
                 let args = self.nominal_arguments(t)!;
                 let kind = fc.pool.try_instantiate(TypeRef.with_env(field_type, t.env), args.as_slice()).unwrap();
                 return Field { index: index, decl: decl, t: kind }
