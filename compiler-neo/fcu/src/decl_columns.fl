@@ -125,9 +125,9 @@ impl DeclColumns {
         self.sources.get(i).unwrap()
     }
 
-    fn signature(*self, id: DeclId) -> ?TermId {
+    fn signature(*self, id: DeclId) -> ?luna_pool.TypeId {
         let i? = self.local_index(id) else { return null; }
-        self.signatures.get(i).unwrap()?.term()
+        self.signatures.get(i).unwrap()
     }
 
     fn set_signature(*self, id: DeclId, core: luna_pool.TypeId) -> bool {

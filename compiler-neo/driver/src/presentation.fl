@@ -139,8 +139,12 @@ fn render(fc: *Fcu<>, value: TermId, out: *String<>, depth: usize) -> !DriverErr
 }
 
 fn invoke(fc: *Fcu<>, id: DeclId, fuel: u64) -> !DriverErr TermId {
-    if fc.decls.const_value(id) is value? do {
-        return value;
+    if
+        fc.const_value(id)! {
+            _ => return error DriverErr.CacheCorrupted,
+        } is value? do
+    {
+        return value.term();
     }
     let source = fc.decls.source(id).ok_or(DriverErr.InvalidRequest)!;
     return error DriverErr.InvalidRequest while not source.owner.modifiers.is_comptime;
@@ -167,11 +171,15 @@ fn present(fc: *Fcu<>, cmd: DriverCommand, req: SemanticRequest, id: DeclId) -> 
         .inspect_cmd(.item_insp) => {
             out.push_str(std.fmt.format("(item {} (signature ", req.entry).as_str());
             let sig = fc.decls.signature(id).ok_or(DriverErr.InvalidRequest)!;
-            render(fc, sig, out.ref, 0usize)!;
+            render(fc, sig.term(), out.ref, 0usize)!;
             out.push_str(")");
-            if fc.decls.const_value(id) is value? do {
+            if
+                fc.const_value(id)! {
+                    _ => return error DriverErr.CacheCorrupted,
+                } is value? do
+            {
                 out.push_str(" (value ");
-                render(fc, value, out.ref, 0usize)!;
+                render(fc, value.term(), out.ref, 0usize)!;
                 out.push_str(")");
             }
             if fc.decls.body(id) is stored? do {

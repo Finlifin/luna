@@ -185,7 +185,7 @@ impl:types Binder {
                 _ => return error ElabErr.InvalidDeclaration,
             } is val? do
         {
-            return val;
+            return val.term();
         }
         if self.input.*.for_decl(id) is scope? do {
             let owner = scope.owner(id).unwrap();
@@ -207,7 +207,7 @@ impl:types Binder {
             _ => return error ElabErr.InvalidDeclaration,
         }
         if saved is sig? do {
-            return sig;
+            return sig.term();
         }
         var other = self.nested(id)!;
         let row = other.owner;

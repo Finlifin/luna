@@ -44,14 +44,14 @@ test registered_owners_publish_structural_signatures_and_nominal_impl_heads {
     fc.ref.impl_index.* = builder.freeze();
     let point = find(fc.ref, input, "Point");
     let iface = find(fc.ref, input, "Mark");
-    let t = fc.ref.decls.signature(point).unwrap();
+    let t = fc.ref.decls.signature(point).unwrap().term();
     std.panic.assert_eq(fc.ref.pool.data_of(t), point.raw_u32());
     std.panic.assert_eq(fc.field_count(point), 2usize);
     std.panic.assert_eq(fc.field_type(point, 1usize), TermId.TY_U32);
     std.panic.assert_eq(fc.impl_bucket_for(0u8, iface, t).unwrap().len, 1u32);
     std.panic.assert_eq(fc.impl_bucket(0u8, iface, BLANKET).unwrap().len, 1u32);
     let id = find(fc.ref, input, "id");
-    let sig = fc.ref.decls.signature(id).unwrap();
+    let sig = fc.ref.decls.signature(id).unwrap().term();
     let output = fc.ref.pool.extra_word(sig, 0usize).unwrap();
     std.panic.assert_eq(fc.ref.pool.extra_word(sig, 2usize), output);
     std.panic.assert_eq(fc.ref.pool.tag_of(TermId.from_raw(output).unwrap()), RawTermTag.BOUND);
@@ -78,7 +78,7 @@ test runtime_clause_bindings_and_nested_binder_depth {
     let arg = fc.ref.pool.env_atom(result.env, 0usize).unwrap();
     std.panic.assert_eq(arg.payload_a, relay.raw_u32());
     let apply = find(fc.ref, input, "apply");
-    let sig = fc.ref.decls.signature(apply).unwrap();
+    let sig = fc.ref.decls.signature(apply).unwrap().term();
     let sub = TermId.from_raw(fc.ref.pool.extra_word(sig, 2usize).unwrap()).unwrap();
     let nested = TermId.from_raw(fc.ref.pool.extra_word(sub, 0usize).unwrap()).unwrap();
     let (depth, index, sort) = fc.ref.pool.bound_parts(nested);
@@ -118,10 +118,10 @@ test variadic_collector_keeps_ordinary_value_and_head {
     var pt = PerThread<fc.ref>.new(0u8);
     register(input, pt.ref);
     let decl = find(fc.ref, input, "Product");
-    let sig = fc.ref.decls.signature(decl).unwrap();
+    let sig = fc.ref.decls.signature(decl).unwrap().term();
     std.panic.assert_eq(fc.ref.pool.tag_of(sig), RawTermTag.NF_FUNCTION_COLLECTED);
     std.panic.assert_eq(fc.ref.pool.extra_word(sig, 1usize), 0u32);
-    let pair = fc.ref.decls.signature(find(fc.ref, input, "Pair")).unwrap();
+    let pair = fc.ref.decls.signature(find(fc.ref, input, "Pair")).unwrap().term();
     std.panic.assert_eq(fc.ref.pool.tag_of(pair), RawTermTag.NORMAL_FORM_TYPE);
     std.panic.assert_eq(fc.ref.pool.extra_word(pair, 0usize), decl.raw_u32());
     std.panic.assert_eq(fc.ref.pool.extra_word(pair, 1usize), 1u32);
@@ -179,7 +179,7 @@ test primitive_constructor_is_bound_at_its_declaration_and_aliases_reduce_after_
     input.builtin_root = hir.module;
     var pt = PerThread<fc.ref>.new(0u8);
     register(input, pt.ref);
-    std.panic.assert_eq(fc.ref.pool.tag_of(fc.signature(primitive).unwrap().unwrap()), RawTermTag.COMPTIME_CALL);
+    std.panic.assert_eq(fc.ref.pool.tag_of(fc.signature(primitive).unwrap().unwrap().term()), RawTermTag.COMPTIME_CALL);
     std.panic.assert_eq(fc.field_type(d, 0usize), TermId.TY_BV8);
     let b = fc.field_type(d, 1usize).unwrap();
     std.panic.assert_eq(fc.ref.pool.tag_of(b), RawTermTag.PRIMITIVE_BITVEC);

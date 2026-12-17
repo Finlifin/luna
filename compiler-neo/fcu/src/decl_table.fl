@@ -110,7 +110,7 @@ impl DenseDeclTable {
         guard.as_ptr().source(id)
     }
 
-    pub fn const_value(*self, id: DeclId) -> ?TermId {
+    fn const_term(*self, id: DeclId) -> ?TermId {
         let guard = self.storage.read();
         let cols = guard.as_ptr();
         let index = cols.local_index(id)?;
@@ -125,7 +125,7 @@ impl DenseDeclTable {
         true
     }
 
-    pub fn signature(*self, id: DeclId) -> ?TermId {
+    pub fn signature(*self, id: DeclId) -> ?luna_pool.TypeId {
         let guard = self.storage.read();
         guard.as_ptr().signature(id)
     }

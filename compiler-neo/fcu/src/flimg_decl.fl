@@ -233,21 +233,29 @@ impl:decl_access MappedFlimg {
         }
     }
 
-    pub fn const_value(*self, pool: *SemanticPool<.A = A, .allocator = a>, index: u32) -> !FlimgErr ?TermId where A :- Allocator, quote a: lift *A {
+    pub fn const_value(
+        *self,
+        pool: *SemanticPool<.A = A, .allocator = a>,
+        index: u32,
+    ) -> !FlimgErr ?luna_pool.FrozenConstant where A :- Allocator, quote a: lift *A {
         let raw = col(self.decl_view(index)!, 9usize);
         return null while raw == u32.MAX;
         let term = decode_term(pool, self.lane.*, raw)!;
         let valid? = luna_pool.FrozenConstant.from_term(pool, term) else { return error FlimgErr.InvalidRecord; }
-        valid.term()
+        valid
     }
 
-    pub fn signature(*self, pool: *SemanticPool<.A = A, .allocator = a>, index: u32) -> !FlimgErr ?TermId where A :- Allocator, quote a: lift *A {
+    pub fn signature(
+        *self,
+        pool: *SemanticPool<.A = A, .allocator = a>,
+        index: u32,
+    ) -> !FlimgErr ?luna_pool.TypeId where A :- Allocator, quote a: lift *A {
         let v = self.decl_view(index)!;
         let raw = col(v, 3usize);
         return null while raw == u32.MAX;
         let term = decode_term(pool, self.lane.*, raw)!;
         let valid? = luna_pool.TypeId.from_term(pool, term) else { return error FlimgErr.InvalidRecord; }
-        valid.term()
+        valid
     }
 
     pub fn field_type(

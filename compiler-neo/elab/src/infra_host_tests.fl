@@ -26,7 +26,7 @@ test host_uses_published_bytecode_and_infers_constant_types {
     let term = elaborate_const_val(pt.ref, input, k)# {
         emit_diag(_) => std.panic.panic("unexpected constant diagnostic"),
     }
-    std.panic.assert_eq(fc.ref.decls.signature(k), TermId.TY_U32);
+    std.panic.assert_eq(fc.ref.decls.signature(k).unwrap().term(), TermId.TY_U32);
     std.panic.assert_eq(fc.ref.pool.data_of(term.unwrap()), 42u32);
 }
 

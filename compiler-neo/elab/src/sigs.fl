@@ -175,7 +175,7 @@ fn bind_parameters(input: UnitInput, unit: *UnitElab<>) -> !ElabErr void where q
         }
         return;
     }
-    let sig = if saved is value? do { value } else { binder.function(item.node, item.modifiers, item.item_tag == .nf_head)! }
+    let sig = if saved is value? do { value.term() } else { binder.function(item.node, item.modifiers, item.item_tag == .nf_head)! }
     let core? = function_core(fc, sig) else { return error ElabErr.InvalidType; }
     let ret = TermId.from_raw(fc.pool.extra_word(core, 0usize).unwrap()).unwrap();
     unit.expected.* = ret;

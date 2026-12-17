@@ -248,7 +248,7 @@ test mapped_signature_checks_large_anchored_payload_only_on_demand {
     std.panic.assert(not changed.image(128u8).unwrap().is_verified(chunk));
     std.panic.assert(changed.signature(owner) matches error FlimgErr.ChunkChecksumMismatch);
     std.panic.assert(not changed.image(128u8).unwrap().is_verified(chunk));
-    let ty = consumer.signature(owner).unwrap().unwrap();
+    let ty = consumer.signature(owner).unwrap().unwrap().term();
     std.panic.assert(consumer.image(128u8).unwrap().is_verified(chunk));
     std.panic.assert_eq(consumer.ref.pool.extra_word(ty, 49999usize), TermId.TY_U32.raw_u32());
     std.panic.assert_eq(consumer.ref.pool.local_term_count(), 64usize);
@@ -265,18 +265,55 @@ test constant_product_is_relocated_independently_of_its_signature {
         let value = source.ref.pool.alloc_term(RawTermTag.VAL_STR, name.raw_u32());
         std.panic.assert(source.ref.decls.set_signature(id, luna_pool.TypeId.from_term(source.ref.pool, TermId.TY_STR).unwrap()));
         std.panic.assert(source.ref.decls.set_const_value(id, luna_pool.FrozenConstant.from_term(source.ref.pool, value).unwrap()));
-        std.panic.assert_eq(source.const_value(id).unwrap(), value);
+        std.panic.assert_eq(source.const_value(id).unwrap().unwrap().term(), value);
         (source.export_flimg(PackageId.new(0u16).unwrap(), path.as_str()).unwrap(), id)
     }
     var reader = Fcu<>.new(target);
     let _ = reader.ref.strings.intern("prefix").unwrap();
     reader.mount_upstream_flimg(path.as_str(), key).unwrap();
-    let v = reader.const_value(owner).unwrap().unwrap();
-    std.panic.assert_eq(reader.signature(owner).unwrap(), TermId.TY_STR);
+    let v = reader.const_value(owner).unwrap().unwrap().term();
+    std.panic.assert_eq(reader.signature(owner).unwrap().unwrap().term(), TermId.TY_STR);
     std.panic.assert_eq(reader.ref.pool.tag_of(v), RawTermTag.VAL_STR);
     std.panic.assert_eq(reader.ref.pool.data_of(v), reader.ref.strings.lookup("answer").unwrap().raw_u32());
     std.panic.assert(not reader.ref.decls.set_const_value(owner, luna_pool.FrozenConstant.from_term(reader.ref.pool, TermId.VAL_FALSE).unwrap()));
     let local = reader.ref.decls.add();
     std.panic.assert(reader.const_value(local).unwrap().is_none());
+    std.fs.remove_file(path.as_str()).unwrap();
+}
+
+test mapped_and_live_declarations_report_the_same_constant_domains {
+    let target = TargetSpec.host_x86_64_linux();
+    let path = std.fmt.format("/tmp/luna-domains-{}.flimg", std.process.id());
+    let terms = [TermId.TY_U32, TermId.VAL_INT_0, TermId.VAL_EMPTY_ERROR_ROW, TermId.VAL_EMPTY_EFFECT_ROW];
+    let domains = [TermId.TY_TYPE, TermId.TY_INTEGER, TermId.TY_ERROR_ROW, TermId.TY_EFFECT_ROW];
+    let key = do {
+        var producer = Fcu<>.new(target);
+        for i in 0usize..terms.len() {
+            let d = producer.ref.decls.add();
+            let ty = luna_pool.TypeId.from_term(producer.ref.pool, domains[i].*).unwrap();
+            let v = luna_pool.FrozenConstant.from_term(producer.ref.pool, terms[i].*).unwrap();
+            std.panic.assert(producer.ref.decls.set_signature(d, ty));
+            std.panic.assert(producer.ref.decls.set_const_value(d, v));
+            std.panic.assert_eq(producer.signature(d).unwrap().unwrap(), ty);
+            std.panic.assert_eq(producer.const_value(d).unwrap().unwrap(), v);
+        }
+        producer.export_flimg(PackageId.new(0u16).unwrap(), path.as_str()).unwrap()
+    }
+    var consumer = Fcu<>.new(target);
+    consumer.mount_upstream_flimg(path.as_str(), key).unwrap();
+    for i in 0usize..terms.len() {
+        let d = DeclId.new(i.as(u32)).unwrap();
+        let ty: luna_pool.TypeId = consumer.signature(d).unwrap().unwrap();
+        std.panic.assert_eq(ty.term(), domains[i].*);
+        let value = consumer.const_value(d).unwrap().unwrap();
+        let expected = value match {
+            .type_value(_) => 0usize,
+            .value(_) => 1usize,
+            .errors(_) => 2usize,
+            .effects(_) => 3usize,
+        }
+        std.panic.assert_eq(expected, i);
+        std.panic.assert_eq(value.term(), terms[i].*);
+    }
     std.fs.remove_file(path.as_str()).unwrap();
 }

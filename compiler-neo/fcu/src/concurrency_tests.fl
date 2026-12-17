@@ -345,7 +345,7 @@ use slot.InFlightGuard;
 fn leaf_job(table: *DenseDeclTable, unit: AnalUnit) -> !QueryErr UnitResult {
     let id = luna_base.DeclId.new(unit.id).unwrap();
     let core? = table.signature(id) else { return error QueryErr.Failed; }
-    value(core.raw_u32())
+    value(core.term().raw_u32())
 }
 
 struct Rendezvous {

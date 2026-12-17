@@ -57,7 +57,7 @@ impl Task for SignatureJob {
             _ => std.panic.panic("signature query"),
         }
         let sig = TermId.from_raw(result.handle).unwrap();
-        std.panic.assert_eq(fcu.decls.signature(self.member), sig);
+        std.panic.assert_eq(fcu.decls.signature(self.member).unwrap().term(), sig);
         std.panic.assert_eq(fcu.pool.tag_of(sig), RawTermTag.FUNCTION);
         Control.proceed
     }
@@ -80,7 +80,7 @@ fn schedule(fcu: *Fcu<>, calls: *AtomicU64, file: FileId, record: DeclId, functi
         let hit = pt.ensure_unit(AnalUnit.of(.decl_sig, id.raw_u32()), |_pt, _key| error QueryErr.Failed)! {
             _ => std.panic.panic("lost completed slot"),
         }
-        std.panic.assert_eq(fcu.decls.signature(id), TermId.from_raw(hit.handle));
+        std.panic.assert_eq(fcu.decls.signature(id).unwrap().term(), TermId.from_raw(hit.handle).unwrap());
     }
 }
 
@@ -101,7 +101,7 @@ fn check_symbol_record(fc: *Fcu<>, lane: u8, text: str) -> !FlimgErr TermId {
     let decl = fc.image(lane).unwrap().lookup_export(0u32, text)!.unwrap();
     let sym = fc.strings.lookup(text).unwrap();
     std.panic.assert_eq(fc.metadata(decl)!.name, sym);
-    let term = fc.signature(decl)!.unwrap();
+    let term = fc.signature(decl)!.unwrap().term();
     std.panic.assert_eq(fc.pool.extra_word(term, 1usize), sym.raw_u32());
     let fields = [1u32, sym.raw_u32(), TermId.TY_I32.raw_u32()];
     std.panic.assert_eq(fc.pool.intern_checked(RawTermTag.RECORD, 0u32, fields.as_slice()).unwrap(), term);
@@ -196,8 +196,8 @@ fn consume(path: str, key: Digest256, stable: Digest128, summary_hash: Digest128
     let reverse = image.dependent_range(input.dependee)!.unwrap();
     std.panic.assert_eq(reverse.len, 1u32);
     std.panic.assert_eq(image.dependent(reverse.start_usize())!, caller);
-    let frame = consumer.signature(record)!.unwrap();
-    let signature = consumer.signature(member)!.unwrap();
+    let frame = consumer.signature(record)!.unwrap().term();
+    let signature = consumer.signature(member)!.unwrap().term();
     std.panic.assert_eq(frame.lane(), 128u8);
     std.panic.assert_eq(consumer.ref.pool.extra_word(signature, 0usize).unwrap(), frame.raw_u32());
     let ty = TypeRef.pure_core(frame);
@@ -288,7 +288,7 @@ fn extend_package(source: str, key: Digest256, output: str) -> !FlimgErr Digest2
     let upstream = fc.image(128u8).unwrap();
     let iface = upstream.lookup_export(0u32, "Pass")!.unwrap();
     let record = upstream.lookup_export(0u32, "Frame")!.unwrap();
-    let original = fc.signature(record)!.unwrap();
+    let original = fc.signature(record)!.unwrap().term();
     let symbol = fc.ref.strings.intern("Batch").unwrap();
     let owner = fc.ref.decls.add(.name = symbol, .exported = true);
     let impl_id = fc.ref.decls.add();
@@ -347,8 +347,8 @@ fn check_chain(source: str, key: Digest256, extension: str, child: Digest256, pr
     let iface = a.lookup_export(0u32, "Pass")!.unwrap();
     let record = a.lookup_export(0u32, "Frame")!.unwrap();
     let owner = b.lookup_export(0u32, "Batch")!.unwrap();
-    let frame = fc.signature(record)!.unwrap();
-    let batch = fc.signature(owner)!.unwrap();
+    let frame = fc.signature(record)!.unwrap().term();
+    let batch = fc.signature(owner)!.unwrap().term();
     std.panic.assert_eq(frame.lane(), 129u8);
     std.panic.assert_eq(batch.lane(), 130u8);
     std.panic.assert_eq(fc.ref.pool.data_of(batch), owner.raw_u32());

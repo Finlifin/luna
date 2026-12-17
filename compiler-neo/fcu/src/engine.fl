@@ -212,7 +212,8 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
             let sig = fcu.signature(decl)! {
                 _ => return error QueryErr.Failed,
             }
-            let core? = sig else { return error QueryErr.Failed; }
+            let ty? = sig else { return error QueryErr.Failed; }
+            let core = ty.term();
             var h = Blake3Hasher.new();
             h.write_u64(fcu.pool.content_hash(core));
             return UnitResult { handle: core.raw_u32(), digest: h.finish_128() }

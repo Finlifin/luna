@@ -104,7 +104,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let s = fc.signature(d)! {
             _ => return error ElabErr.InvalidDeclaration,
         }
-        s.ok_or(ElabErr.UnknownName)
+        s.ok_or(ElabErr.UnknownName)!.term()
     }
 
     fn reference(*self, id: HirNodeId, n: HirNode) -> !ElabErr ExprId {
@@ -131,7 +131,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 _ => return error ElabErr.InvalidDeclaration,
             }
             if saved is value? do {
-                return self.emit(n, RawOp.COMPTIME_VALUE, value.raw_u32().as(u64), ty(sig));
+                return self.emit(n, RawOp.COMPTIME_VALUE, value.term().raw_u32().as(u64), ty(sig));
             }
         }
         let term = self.type_at(id)! {

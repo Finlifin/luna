@@ -37,7 +37,7 @@ fn check_name(fc: *Fcu<>, lane: u8, text: str) -> !FlimgErr TermId {
     let image = fc.image(lane).unwrap();
     std.panic.assert_eq(image.section(.string_pool).entry_count, 2u64);
     let owner = image.lookup_export(0u32, text)!.unwrap();
-    let ty = fc.signature(owner)!.unwrap();
+    let ty = fc.signature(owner)!.unwrap().term();
     let meta = fc.metadata(owner)!;
     std.panic.assert_eq(meta.name, symbol);
     std.panic.assert_eq(fc.pool.extra_word(ty, 1usize), symbol.raw_u32());
@@ -196,7 +196,7 @@ impl Task for Publish {
         let sealed = table.seal_summary(self.fc.pool, cert).unwrap();
         std.panic.assert(table.set_summary(id, sealed));
         std.panic.assert_eq(table.summary_word(sealed.cleanup_sites, 0usize), self.i);
-        std.panic.assert_eq(table.signature(id), core);
+        std.panic.assert_eq(table.signature(id).unwrap().term(), core);
         std.panic.assert_eq(table.field_type(id, 0usize), core);
         std.panic.assert_eq(table.associated(id, 0usize), item);
         std.panic.assert_eq(table.layout_offset(table.layout(id).unwrap(), 0usize), self.i.as(u64));
@@ -232,7 +232,7 @@ test parallel_publication_keeps_ordered_slabs {
         std.panic.assert_eq(image.summary_extra(cert.cleanup_sites).unwrap().get(0usize), i.as(u8));
         std.panic.assert_eq(image.layout_offset(i, 0usize).unwrap(), i.as(u64));
         std.panic.assert_eq(fc.associated(id, 0usize).unwrap(), DeclId.new(63u32 - i).unwrap());
-        std.panic.assert_eq(fc.field_type(id, 0usize), fc.signature(id).unwrap());
+        std.panic.assert_eq(fc.field_type(id, 0usize), fc.signature(id).unwrap().unwrap().term());
     }
     std.fs.remove_file(path.as_str()).unwrap();
 }

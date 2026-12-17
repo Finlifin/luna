@@ -120,7 +120,7 @@ fn publish_declarations(dir: str) -> !FlimgErr void {
     let child = current.associated(owner, 0usize)!;
     std.panic.assert_eq(child, DeclId.new(1u32).unwrap());
     let core = current.signature(owner)!;
-    std.panic.assert_eq(core, sig);
+    std.panic.assert_eq(core.unwrap().term(), sig);
     std.panic.assert_eq(current.field_count(owner), 2usize);
     std.panic.assert_eq(current.field_type(owner, 1usize), sig);
     let layout? = current.layout(owner)! else { return error FlimgErr.InvalidRecord; }
@@ -202,7 +202,7 @@ test arena_backed_mounted_pool {
         _ => std.panic.panic("mount arena"),
     }
     let sig = consumer.signature(DeclId.new(0u32).unwrap()).unwrap();
-    std.panic.assert_eq(sig, TermId.TY_BOOL);
+    std.panic.assert_eq(sig.unwrap().term(), TermId.TY_BOOL);
     std.fs.remove_file(path.as_str())! {
         _ => std.panic.panic("cleanup"),
     }
