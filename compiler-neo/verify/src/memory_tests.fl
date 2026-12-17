@@ -116,3 +116,56 @@ test separation_is_rechecked_on_relocated_operands {
     cross_alias(false).unwrap();
     std.panic.assert(cross_alias(true) matches error VerifyErr.SeparationUnproven(_));
 }
+
+use luna_body_ir.BodyOperand;
+
+-- The closure expression and the code to execute when it is invoked
+-- have separate escape points. The former can leak an initializer and
+-- the latter can leak its own stack frame.
+fn lambda_escape(outer: bool, invalid: bool) -> !VerifyErr usize {
+    let unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let owner = fc.decls.add();
+    let num = TypeRef.pure_core(TermId.TY_U32);
+    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.POINTER, num.core.raw_u32()));
+    let ret = if outer or not invalid { num } else { ptr }
+    let words = [ret.core.raw_u32(), 1u32, num.core.raw_u32(), 2u32];
+    let sig = TypeRef.pure_core(fc.pool.intern(RawTermTag.FUNCTION, 0u32, words.as_slice()));
+    var b = BodyIrBuilder<>.new(owner);
+    let x = b.push_local(param(num)).unwrap();
+    let slot = b.push_local(param(ptr)).unwrap();
+    let arg = b.push_local(param(num)).unwrap();
+    let source = b.local_read(x).unwrap();
+    let initializer = b.push_expr(RawOp.ADDRESS_OF, source.raw_u32().as(u64), ptr);
+    let capture = b.push_expr(RawOp.CAPTURE_READ, 0u64, ptr);
+    let value = b.local_read(arg).unwrap();
+    let result = when {
+        outer => b.push_expr(RawOp.READ_PTR, capture.raw_u32().as(u64), num),
+        invalid => b.push_expr(RawOp.ADDRESS_OF, value.raw_u32().as(u64), ptr),
+        else => value,
+    }
+    let closure = if outer {
+        let packet = [BodyOperand.word(1u32), .word(1u32), .local(arg), .local(slot), .ty(ptr), .expr(initializer)];
+        b.packet_expr(RawOp.CLOSURE, .expr(result), packet.as_slice(), sig).unwrap()
+    } else {
+        let packet = [BodyOperand.word(1u32), .word(0u32), .local(arg)];
+        b.packet_expr(RawOp.CLOSURE, .expr(result), packet.as_slice(), sig).unwrap()
+    }
+    let root = if outer and not invalid {
+        let fixed = b.push_expr(RawOp.LIT_U64, 1u64, num);
+        b.block([closure].as_slice(), fixed, num).unwrap()
+    } else {
+        closure
+    }
+    let body = b.finish(root).unwrap();
+    let cfg = build_cfg(body.ref).unwrap();
+    let result = verify_memory_effects(fc, body.ref, cfg.ref, Slice<CleanupSite>.empty())!;
+    result.fact_count()
+}
+
+test closure_creation_and_lambda_return_have_distinct_escape_checks {
+    for outer in [true, false] {
+        std.panic.assert_eq(lambda_escape(outer, false).unwrap(), 0usize);
+        std.panic.assert(lambda_escape(outer, true) matches error VerifyErr.StackEscape(_));
+    }
+}

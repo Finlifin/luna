@@ -5,7 +5,7 @@
     consulting an implementation bucket.
 -}
 use calls.Call;
-use cfg.Cfg;
+use cfg.{Cfg, Region}
 use contracts.{boundary, declared, extra_expr}
 use dataflow.Worklist;
 use drop_effects.{delivery_origin, implicit_drop, witness_env}
@@ -31,6 +31,8 @@ struct Analysis {
     body: *BodyIr<>,
     oracle: *Oracle,
     output: MemoryEffects,
+    root: ExprId,
+    captures: ExtraSlice = ExtraSlice.EMPTY,
 }
 
 fn borrowed(pool: *SemanticPool<>, ty: TermId) -> bool {
@@ -71,6 +73,25 @@ fn returned(resources: *ResourceGraph, graph: *DependencyGraph, value: ExprId, a
 }
 
 impl Analysis {
+    fn capture(*self, index: u32) -> !VerifyErr LocalIdx {
+        let slots = self.captures.*;
+        let pos = slots.start_usize() + 4usize * index.as(usize);
+        return error VerifyErr.CfgMalformed while pos >= slots.end_usize();
+        LocalIdx.new(self.body.*.extra_slice()[pos].*).ok_or(VerifyErr.CfgMalformed)
+    }
+
+    fn closure(*self, graph: *DependencyGraph, id: ExprId, packet: ExtraSlice) -> !VerifyErr void {
+        let words = self.body.*.extra_slice();
+        var pos = packet.start_usize();
+        while pos < packet.end_usize() {
+            return error VerifyErr.CfgMalformed while packet.end_usize() - pos < 4usize;
+            let local = LocalIdx.new(words[pos].*).ok_or(VerifyErr.CfgMalformed)!;
+            let source = if ExprId.new(words[pos + 3usize].*) is init? do { Slot.register(init) } else { Slot.local(local) }
+            graph.transfer(source, .register(id), id)!;
+            pos += 4usize;
+        }
+    }
+
     fn pointers(*self, graph: *DependencyGraph, id: ExprId, pointer: ExprId, source: ?ExprId, write: bool) -> !VerifyErr void {
         let body = self.body.*;
         let pool = self.fc.*.pool;
@@ -116,6 +137,13 @@ impl Analysis {
         let v = BodyExprView<.body = body> { id: id }
         v match {
             .local_read(l) => graph.transfer(.local(l), reg, id)!,
+            .capture(.load(idx)) => graph.transfer(.local(self.capture(idx.index)!), reg, id)!,
+            .capture(.store { capture, value }) => {
+                let cell = Slot.local(self.capture(capture.index)!);
+                graph.reset(cell);
+                graph.transfer(.register(value), cell, id)!;
+            },
+            .closure(c) => self.closure(graph, id, c.captures)!,
             .local_write(.bind { local, value }) or .local_write(.assign { local, value }) => {
                 graph.reset(.local(local));
                 graph.transfer(.register(value), .local(local), id)!;
@@ -125,13 +153,10 @@ impl Analysis {
             or .local_write(.place { local, fields: _, value }) => graph.transfer(.register(value), .local(local), id)!,
             .memory(.unary { op, value }) if op == RawOp.ADDRESS_OF => {
                 let inner = BodyExprView<.body = body> { id: value }
-                if inner is .memory(.unary { op: load, value: p }) do {
-                    if load == RawOp.READ_PTR {
-                        graph.transfer(.register(p), reg, id)!;
-                        return;
-                    }
+                inner match {
+                    .memory(.unary { op: load, value: p }) if load == RawOp.READ_PTR => graph.transfer(.register(p), reg, id)!,
+                    _ => graph.depend(reg, address(body, value, 0u32)!),
                 }
-                graph.depend(reg, address(body, value, 0u32)!);
             },
             .memory(.unary { op: _, value }) => self.pointers(graph, id, value, null, false)!,
             .memory(.field { op: _, pointer, index }) => graph.transfer(.register(pointer), reg, id, .project = index, .layout = true)!,
@@ -180,7 +205,7 @@ impl Analysis {
             .invalid or .other(_) => return error VerifyErr.CfgMalformed,
             _ => {},
         }
-        if body.root.* == id {
+        if self.root.* == id {
             returned(self.output.resources, graph, id, id)!;
         }
     }
@@ -285,9 +310,33 @@ impl Analysis {
     }
 }
 
-fn initial(fc: *Fcu<>, body: *BodyIr<>) -> !VerifyErr DependencyGraph {
+fn initial(ctx: *Analysis, region: Region) -> !VerifyErr DependencyGraph {
+    let fc = ctx.fc.*;
+    let body = ctx.body.*;
     let locals = body.locals_slice();
     var start = DependencyGraph {}
+    ctx.root.* = region.root;
+    ctx.captures.* = ExtraSlice.EMPTY;
+    if region.closure is expr? do {
+        let v = BodyExprView<.body = body> { id: expr }
+        let .closure(c) = v else { return error VerifyErr.CfgMalformed; }
+        ctx.captures.* = c.captures;
+        for i in 0usize..c.parameters.len_usize() {
+            let slot = LocalIdx.new(body.extra_slice()[c.parameters.start_usize() + i].*).ok_or(VerifyErr.CfgMalformed)!;
+            return error VerifyErr.CfgMalformed while slot.index() >= locals.len();
+            if borrowed(fc.pool, locals[slot.index()].ty.core.*) {
+                start.depend(.local(slot), Place { root: .param, ordinal: i.as(u32) });
+            }
+        }
+        for i in 0usize..c.captures.len_usize() / 4usize {
+            let slot = ctx.capture(i.as(u32))!;
+            return error VerifyErr.CfgMalformed while slot.index() >= locals.len();
+            if borrowed(fc.pool, locals[slot.index()].ty.core.*) {
+                start.depend(.local(slot), Place { root: .env_param, ordinal: i.as(u32) });
+            }
+        }
+        return start;
+    }
     for i in 0usize..locals.len() {
         let slot = locals[i].*;
         continue while not slot.is_param and not slot.is_env_param;
@@ -316,7 +365,9 @@ impl FlowTable {
             table.degree.push(0u8);
             table.first.push(null);
         }
-        table.degree.set(cfg.entry.*.index(), 1u8);
+        for i in 0usize..cfg.regions.len() {
+            table.degree.set(cfg.regions[i].entry.*.index(), 1u8);
+        }
         for i in 0usize..count {
             let list = cfg.outgoing(ExprId.new(i.as(u32)).unwrap());
             for j in 0usize..list.len() {
@@ -372,19 +423,14 @@ impl FlowTable {
     }
 }
 
-fn run_flow(ctx: *Analysis, cfg: *Cfg, sites: Slice<CleanupSite>) -> !VerifyErr void {
+fn run_region(ctx: *Analysis, cfg: *Cfg, sites: Slice<CleanupSite>, region: Region, table: *FlowTable, work: *Worklist<>) -> !VerifyErr void {
     let body = ctx.body.*;
     let fc = ctx.fc.*;
     let count = body.expr_count();
-    let entry = cfg.entry.*.index();
+    let entry = region.entry.index();
     let budget = 64usize * count + 1024usize;
     var visits = 0usize;
-    var table = FlowTable.new(cfg, count, sites)!;
-    var work = Worklist<>.new(count);
-    for _ in 0usize..count {
-        ctx.output.callsite_behaviors.push(0u32);
-    }
-    table.incoming.set(entry, initial(fc, body)!);
+    table.incoming.set(entry, initial(ctx, region)!);
     let _ = work.schedule(entry).unwrap();
     while work.pop() is i? do {
         let id = ExprId.new(i.as(u32)).unwrap();
@@ -399,7 +445,7 @@ fn run_flow(ctx: *Analysis, cfg: *Cfg, sites: Slice<CleanupSite>) -> !VerifyErr 
             let wi? = site.witness else { continue; }
             implicit_drop(fc, body, ctx.oracle.*, ctx.output.resources, state.ref, ctx.output.calls, site, wi)!;
         }
-        table.dispatch(work.ref, cfg.outgoing(id), state);
+        table.dispatch(work, cfg.outgoing(id), state);
     }
 }
 
@@ -430,9 +476,24 @@ fn analyze(fc: *Fcu<>, body: *BodyIr<>, cfg: *Cfg, oracle: *Oracle, sites: Slice
     for i in 0usize..sig.returns.len() {
         resources.obligations.push(Fact { action: .returned, place: sig.returns.get(i).unwrap() });
     }
-    let output = MemoryEffects { resources: resources, calls: Behavior.identity(), callsite_behaviors: Vec<u32>.new() }
-    var ctx = Analysis { fc: fc, body: body, oracle: oracle, output: output }
-    run_flow(ctx.ref, cfg, sites)!;
+    let output = MemoryEffects { resources: ResourceGraph {}, calls: Behavior.identity(), callsite_behaviors: Vec<u32>.new() }
+    var ctx = Analysis { fc: fc, body: body, oracle: oracle, output: output, root: cfg.entry.* }
+    let count = body.expr_count();
+    var table = FlowTable.new(cfg, count, sites)!;
+    var work = Worklist<>.new(count);
+    for _ in 0usize..count {
+        ctx.output.callsite_behaviors.push(0u32);
+    }
+
+    -- Closure bodies have independent entry states. Keep per-call flags
+    -- but never charge a latent write to the factory's footprint.
+    for i in 1usize..cfg.regions.len() {
+        run_region(ctx.ref, cfg, sites, cfg.regions[i].*, table.ref, work.ref)!;
+        ctx.output.resources = ResourceGraph {}
+        ctx.output.calls = Behavior.identity();
+    }
+    ctx.output.resources = resources;
+    run_region(ctx.ref, cfg, sites, cfg.regions[0usize].*, table.ref, work.ref)!;
     conformance.check_method(fc, id, body.root.*.ok_or(VerifyErr.CfgMalformed)!, ctx.ref.output.resources)!;
     ctx.output
 }
