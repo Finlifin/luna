@@ -1,0 +1,5 @@
+use producer.matches_code;
+
+test inherited_byte {
+    std.panic.assert(matches_code(7u8, 3u32));
+}

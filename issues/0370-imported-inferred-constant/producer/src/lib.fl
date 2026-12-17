@@ -1,0 +1,5 @@
+use codes.CODE;
+
+pub fn matches_code(value: u8, extra: T) -> bool where T {
+    value == CODE
+}

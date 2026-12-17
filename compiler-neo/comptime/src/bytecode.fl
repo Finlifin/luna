@@ -9,19 +9,19 @@ use luna_base.{DeclId, ItemRelSpan}
 use luna_pool.TermId;
 use std.prelude.*;
 
-const CHARGE = 240u8;
-const COPY = 241u8;
-const JUMP = 242u8;
-const FALSE_JUMP = 243u8;
-const TRUE_JUMP = 244u8;
-const RET = 245u8;
-const CHECK = 246u8;
-const HALT = 247u8;
-const MATCH_TEST = 248u8;
-const MATCH_BIND = 249u8;
-const FAIL = 250u8;
-const REF_ARG = 251u8;
-const PHASE = 252u8;
+const CHARGE: u8 = 240u8;
+const COPY: u8 = 241u8;
+const JUMP: u8 = 242u8;
+const FALSE_JUMP: u8 = 243u8;
+const TRUE_JUMP: u8 = 244u8;
+const RET: u8 = 245u8;
+const CHECK: u8 = 246u8;
+const HALT: u8 = 247u8;
+const MATCH_TEST: u8 = 248u8;
+const MATCH_BIND: u8 = 249u8;
+const FAIL: u8 = 250u8;
+const REF_ARG: u8 = 251u8;
+const PHASE: u8 = 252u8;
 
 struct Inst {
     op: u8,

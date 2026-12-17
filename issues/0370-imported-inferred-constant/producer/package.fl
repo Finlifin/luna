@@ -1,0 +1,7 @@
+pub const PACKAGE = {
+    namespace: "example",
+    name: "producer",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    dependencies: { std: { namespace: "lang.flurry" } },
+}
