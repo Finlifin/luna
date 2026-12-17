@@ -18,3 +18,4 @@ use mapped_tests;
 use page_tests;
 use tests;
 pub use constructors.IntegerShape;
+pub use typed_ids.{EffectRowId, ErrorRowId, FrozenConstant, TypeId, ValId}

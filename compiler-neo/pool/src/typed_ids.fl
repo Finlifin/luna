@@ -1,0 +1,126 @@
+{-
+    A raw term is a pool address. These witnesses refine its semantic
+    role at a checked boundary without changing the stored address.
+    The domain parameter is erased, including in optional fields.
+-}
+use pool.SemanticPool;
+use std.mem.Allocator;
+use std.prelude.*;
+use std.sync.{Send, Sync}
+use term_ids.{RawTermTag, Sort, TermId}
+
+pub struct TypeDomain {}
+
+pub struct ValueDomain {}
+
+pub struct ErrorDomain {}
+
+pub struct EffectDomain {}
+
+pub struct TermHandle where Domain {
+    raw: TermId,
+}
+
+pub typealias TypeId = TermHandle<TypeDomain>;
+pub typealias ValId = TermHandle<ValueDomain>;
+pub typealias ErrorRowId = TermHandle<ErrorDomain>;
+pub typealias EffectRowId = TermHandle<EffectDomain>;
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for TermHandle<Domain> where Domain;
+
+impl Send for TermHandle<Domain> where Domain {}
+
+impl Sync for TermHandle<Domain> where Domain {}
+
+unsafe impl OptionCase for TermHandle<Domain> where Domain {
+    pure fn option_case_is_some(*self) -> bool = self.raw.*.raw_u32() != u32.MAX;
+    unsafe fn option_case_null() -> Self = TermHandle<Domain> { raw: TermId { raw: u32.MAX } }
+}
+
+impl TermHandle<Domain> where Domain {
+    pub pure fn term(self) -> TermId = self.raw;
+
+    pub fn from_term(pool: *SemanticPool<.A = A, .allocator = alloc>, id: TermId) -> ?Self where A :- Allocator, quote alloc: lift *A {
+        return null while not pool.contains(id);
+        let tag = pool.tag_of(id);
+        inline when {
+            Domain == TypeDomain => {
+                return null while pool.sort(id) != Sort.ty;
+            },
+            Domain == ValueDomain => {
+                return null while pool.sort(id) != Sort.comptime_val
+                    or tag == RawTermTag.ERROR_ROW
+                    or tag == RawTermTag.EFFECT_ROW
+                    or tag == RawTermTag.VAL_STORE_HANDLE;
+            },
+            Domain == ErrorDomain => {
+                return null while tag != RawTermTag.ERROR_ROW;
+            },
+            Domain == EffectDomain => {
+                return null while tag != RawTermTag.EFFECT_ROW;
+            },
+            else => return null,
+        }
+        TermHandle<Domain> { raw: id }
+    }
+}
+
+impl TermHandle<ErrorDomain> {
+    pub const EMPTY: Self = Self { raw: TermId.VAL_EMPTY_ERROR_ROW }
+}
+
+impl TermHandle<EffectDomain> {
+    pub const EMPTY: Self = Self { raw: TermId.VAL_EMPTY_EFFECT_ROW }
+}
+
+test handle_domains_are_checked_and_preserve_niches {
+    var p = SemanticPool<>.new();
+    std.panic.assert_eq(Type.size_of(?TypeId), 4usize);
+    std.panic.assert_eq(Type.size_of(?ValId), 4usize);
+    std.panic.assert_eq(Type.size_of(?ErrorRowId), 4usize);
+    std.panic.assert_eq(Type.size_of(?EffectRowId), 4usize);
+    std.panic.assert_eq(TypeId.from_term(p.ref, TermId.TY_I32).unwrap().term(), TermId.TY_I32);
+    std.panic.assert_eq(ValId.from_term(p.ref, TermId.VAL_INT_0).unwrap().term(), TermId.VAL_INT_0);
+    std.panic.assert_eq(ErrorRowId.from_term(p.ref, TermId.VAL_EMPTY_ERROR_ROW), ErrorRowId.EMPTY);
+    std.panic.assert_eq(EffectRowId.from_term(p.ref, TermId.VAL_EMPTY_EFFECT_ROW), EffectRowId.EMPTY);
+    std.panic.assert(TypeId.from_term(p.ref, TermId.VAL_INT_0).is_none());
+    std.panic.assert(ValId.from_term(p.ref, TermId.TY_I32).is_none());
+    std.panic.assert(ValId.from_term(p.ref, TermId.VAL_EMPTY_EFFECT_ROW).is_none());
+    std.panic.assert(ErrorRowId.from_term(p.ref, TermId.VAL_EMPTY_EFFECT_ROW).is_none());
+    std.panic.assert(EffectRowId.from_term(p.ref, TermId.VAL_EMPTY_ERROR_ROW).is_none());
+    std.panic.assert(TypeId.from_term(p.ref, TermId.pack(128u8, 888u32).unwrap()).is_none());
+    std.panic.assert(TypeId.from_term(p.ref, p.runtime_hole(2u16)).is_none());
+}
+
+-- Type-valued constants and row literals are legal comptime results.
+-- Only the index is stored in the pool and in the image.
+pub enum FrozenConstant {
+    type_value(TypeId),
+    value(ValId),
+    errors(ErrorRowId),
+    effects(EffectRowId),
+}
+
+derive Clone, Copy, Eq, Debug for FrozenConstant;
+
+impl FrozenConstant {
+    pub fn from_term(pool: *SemanticPool<.A = A, .allocator = alloc>, id: TermId) -> ?Self where A :- Allocator, quote alloc: lift *A {
+        return null while not pool.contains(id);
+        let tag = pool.tag_of(id);
+        when {
+            tag == RawTermTag.ERROR_ROW => Self.errors(ErrorRowId.from_term(pool, id)?),
+            tag == RawTermTag.EFFECT_ROW => Self.effects(EffectRowId.from_term(pool, id)?),
+            pool.sort(id) == Sort.ty => Self.type_value(TypeId.from_term(pool, id)?),
+            else => Self.value(ValId.from_term(pool, id)?),
+        }
+    }
+
+    pub pure fn term(self) -> TermId {
+        self match {
+            .type_value(t) => t.term(),
+            .value(v) => v.term(),
+            .errors(e) => e.term(),
+            .effects(e) => e.term(),
+        }
+    }
+}
