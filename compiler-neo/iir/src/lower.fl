@@ -52,6 +52,7 @@ struct Lower {
     flow: Slice<u32>,
     emitted: Vec<?IirInstId>,
     cleanup_heads: Vec<?u32>,
+    cleanup_sites: Vec<CleanupSite>,
     cleanup_next: Vec<?u32>,
     captures: Vec<ExtraSlice>,
     depth: usize = 0usize,
@@ -217,8 +218,8 @@ impl Lower {
             let at = site.site_expr.index();
             return error IirVerifyErr.InvalidControlTarget while at >= body.expr_count();
             self.cleanup_next.push(self.cleanup_heads.get(at).unwrap());
-            self.cleanup_heads.set(at, self.out.*.cleanup_sites.len().as(u32));
-            self.out.*.cleanup_sites.push(site);
+            self.cleanup_heads.set(at, self.cleanup_sites.len().as(u32));
+            self.cleanup_sites.push(site);
         }
     }
 }
@@ -276,6 +277,7 @@ fn materialize(
         emitted: Vec<?IirInstId>.new(),
         flow: summary.*.words(words, 4usize).ok_or(IirVerifyErr.InvalidControlTarget)!,
         cleanup_heads: Vec<?u32>.new(),
+        cleanup_sites: Vec<CleanupSite>.new(),
         cleanup_next: Vec<?u32>.new(),
         captures: Vec<ExtraSlice>.new(),
     }

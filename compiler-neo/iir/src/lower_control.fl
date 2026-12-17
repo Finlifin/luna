@@ -169,7 +169,7 @@ impl:control Lower {
         while next.is_some() {
             let link = next.unwrap().as(usize);
             next = self.cleanup_next.get(link).unwrap();
-            let site = self.out.*.cleanup_sites.get(link).unwrap();
+            let site = self.cleanup_sites.get(link).unwrap();
             let (op, local, field) = site.kind match {
                 .drop_local(slot) => (RawIirOp.DROP_CALL, slot.raw_u32(), u32.MAX),
                 .drop_field { local, field_idx } => (RawIirOp.DROP_CALL, local.raw_u32(), field_idx.as(u32)),

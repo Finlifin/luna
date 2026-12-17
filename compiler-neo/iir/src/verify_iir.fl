@@ -173,6 +173,7 @@ pub fn verify_iir_unit(
             or .assign_local(store)
             or .assign_place(store) => return error IirVerifyErr.InvalidControlTarget while store.target.index() >= unit.locals.len(),
             .if_op(branch) => return error IirVerifyErr.InvalidControlTarget while unit.ty_of(branch.condition).unwrap().term() != TermId.TY_BOOL,
+            .match_op(dispatch) => return error IirVerifyErr.InvalidControlTarget while not unit.valid_switch(dispatch),
             .break_op(leave) => check_label(unit, leave.label, id)!,
             .continue_op(label) => check_label(unit, label, id)!,
             .lit_term(value) => types.term(TypeRef.with_env(value, env), 0usize, 0u32)!,
@@ -189,6 +190,7 @@ pub fn verify_iir_unit(
             .effect_request(_) => return error IirVerifyErr.ErrorEffectAbiMismatch while tag == RawTermTag.EFFECT_QUALIFIED,
             .drop_call(site) or .drop_trait_object(site) => {
                 return error IirVerifyErr.InvalidControlTarget while site.local.index() >= unit.locals.len();
+                return error IirVerifyErr.DanglingRuntimeEnv while site.deliveries.end_usize() > unit.deliveries.len();
             },
             .drop_call_ptr(temp) => {
                 return error IirVerifyErr.InvalidControlTarget while temp.value.index() >= id.index();

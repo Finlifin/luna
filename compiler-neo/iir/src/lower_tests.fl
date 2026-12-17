@@ -5,7 +5,7 @@
 use keys.{MonoKey, PhysicalCodegenKey, RuntimeEnvShapeId}
 use lower.lower_body;
 use luna_base.{DeclId, Digest128, Digest256, ExtraSlice, GlobalRuntimeId, SymId, TargetSpec}
-use luna_body_ir.{BodyIrBuilder, LocalMeta, MatchArm, PatId, RawOp, RawPatOp, RuntimeEnvParam, VariantDomain}
+use luna_body_ir.{BodyIrBuilder, DecisionIdx, LocalMeta, MatchArm, PatId, RawOp, RawPatOp, RuntimeEnvParam, VariantDomain}
 use luna_fcu.{Fcu, FnVerificationSummary}
 use luna_pool.{EffectRowId, ErrorRowId, RawTermTag, RuntimeAtom, RuntimeEnvId, TermId, TypeId, TypeRef}
 use pipeline.IirVerifyErr;
@@ -140,4 +140,14 @@ test explicit_match_edges_and_guards {
     std.panic.assert_eq(dispatch.branches.len(), 3usize);
     std.panic.assert(dispatch.root > 0u32);
     std.panic.assert_eq(ir.op_of(dispatch.scrutinee), RawIirOp.LOCAL);
+    let node = ir.decision(dispatch, DecisionIdx.new(dispatch.root.as(usize)).unwrap()).unwrap();
+    let .switch_tag { implementation: _, domain: size, targets, fallback } = node.action else {
+        std.panic.assert(false);
+        return;
+    }
+    std.panic.assert_eq(size, 2u32);
+    std.panic.assert(fallback.is_none());
+    let arm = ir.tag_target(targets, 0usize).unwrap();
+    std.panic.assert(ir.decision(dispatch, arm.target).unwrap().action matches .leaf(_));
+    std.panic.assert(ir.tag_target(targets, 2usize).is_none());
 }

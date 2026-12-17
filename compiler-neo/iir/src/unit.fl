@@ -10,10 +10,9 @@
 use keys.{MonoKey, PhysicalCodegenKey}
 use luna_base.ExtraSlice;
 use luna_base.{DeclId, Digest128, Digest256, ItemRelSpan, ModuleId, PackageId, SymId}
-use luna_body_ir.{CompactMatchPlan, PatternStore}
+use luna_body_ir.PatternStore;
 use luna_body_ir.{RuntimeDelivery, RuntimeEnvParam, pack2}
 use luna_pool.{EffectRowId, ErrorRowId, RuntimeEnvId, TermId, TypeId, TypeRef}
-use luna_verify.CleanupSite;
 use payloads.{InstList, Operands}
 use soa_kit.{SoaRecord, SoaVec}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
@@ -342,6 +341,7 @@ where
     pub verified_hash: Digest128 = Digest128.ZERO,
 
     impl use @hash.hashes;
+    impl use @dispatch.dispatch;
 
     pub return_ty: TypeId,
     pub return_env: RuntimeEnvId,
@@ -358,8 +358,6 @@ where
     pub env_params: Vec<RuntimeEnvParam, .A = A, .allocator = allocator>,
     pub deliveries: Vec<RuntimeDelivery, .A = A, .allocator = allocator>,
     patterns: PatternStore<.A = A, .allocator = allocator>,
-    match_plans: Vec<CompactMatchPlan, .A = A, .allocator = allocator>,
-    cleanup_sites: Vec<CleanupSite, .A = A, .allocator = allocator>,
     spans: Vec<ItemRelSpan, .A = A, .allocator = allocator>,
     pub callees: Vec<PhysicalCodegenKey, .A = A, .allocator = allocator>,
     pub nominals: Vec<TermId, .A = A, .allocator = allocator>,
@@ -406,8 +404,6 @@ where
             env_params: Vec<RuntimeEnvParam, .A = A, .allocator = alloc>.new(),
             deliveries: Vec<RuntimeDelivery, .A = A, .allocator = alloc>.new(),
             patterns: PatternStore<.A = A, .allocator = alloc>.new(),
-            match_plans: Vec<CompactMatchPlan, .A = A, .allocator = alloc>.new(),
-            cleanup_sites: Vec<CleanupSite, .A = A, .allocator = alloc>.new(),
             spans: Vec<ItemRelSpan, .A = A, .allocator = alloc>.new(),
             callees: Vec<PhysicalCodegenKey, .A = A, .allocator = alloc>.new(),
             nominals: Vec<TermId, .A = A, .allocator = alloc>.new(),
