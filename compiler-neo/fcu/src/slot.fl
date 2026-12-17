@@ -91,8 +91,9 @@ impl UnitSlot {
         }
     }
 
-    fn reset(*self) -> bool {
-        let old = self.load();
+    fn reset(*self) -> bool = self.reset_if(self.load());
+
+    fn reset_if(*self, old: u64) -> bool {
         return false while decode(old) == .in_progress;
         let next = state(0u3, epoch(old).wrapping_add(1u32), 0u32);
         self.word.compare_exchange(old, next, .acq_rel, .acquire) match {

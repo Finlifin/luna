@@ -15,9 +15,18 @@ use std.prelude.*;
 use verify_summary.FnVerificationSummary;
 
 impl:epoch_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
-    pub fn verify_or_invalidate(*self, unit: AnalUnit, changed_inputs: Slice<Observation>) -> bool {
+    pub fn verify_or_invalidate(*self, unit: AnalUnit, changed_inputs: Slice<Observation>) -> bool
+    where
+        outcomes
+            modify(self)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.deps.dirty_inputs.buffer(), .heap, .external)
+                and system(),
+    {
+        let clean = self.deps.verify_or_invalidate(unit, changed_inputs);
         let slot? = self.units.lookup(unit) else { return false; }
-        return true while slot.status() == .done and self.deps.verify_or_invalidate(unit, changed_inputs);
+        return true while slot.status() == .done and clean;
         let _ = slot.reset();
         false
     }
@@ -107,7 +116,11 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
                 }
                 let all = self.observed.as_slice();
                 let inputs = all.subslice_from(mark).unwrap();
-                fcu.deps.publish(unit, inputs);
+                if not fcu.deps.publish(unit, inputs, value.digest) {
+                    let _ = guard.publish_failed();
+                    self.observed.truncate(mark);
+                    return error QueryErr.Failed;
+                }
                 self.observed.truncate(mark);
                 let ok = guard.publish_done(value.handle, .digest = value.digest);
                 return error QueryErr.Cycle while not ok;
@@ -143,6 +156,9 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
                     self.active_unit.* = unit;
                     let result = compute(self, unit);
                     return self.finish(unit, mark, guard, result);
+                },
+                .done if fcu.deps.maybe_dirty(unit) => {
+                    let _ = slot.reset_if(observed);
                 },
                 .in_progress => fcu.wait_graph.wait(fcu.units, self.tid.*, self.stack.as_slice(), unit, slot, observed)!,
                 _ => return slot.result(observed),

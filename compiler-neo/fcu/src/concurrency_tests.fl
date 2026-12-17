@@ -241,3 +241,99 @@ test all_kinds_share_state_machine {
     std.panic.assert(transitive matches error QueryErr.TransitiveFail);
     std.panic.assert_eq(fc.ref.units.status(key(102u32)), UnitState.transitive_fail);
 }
+
+use dep_graph.Dependee;
+
+test transitive_cutoff_and_edge_replacement {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var pt = PerThread<fc.ref>.new(0u8);
+    let leaf = key(0u32);
+    let middle = key(1u32);
+    let root = key(2u32);
+    let before = Observation.new(.src_body_hash, 0u64, Digest128.hash_str("before"));
+    let after = Observation.new(.src_body_hash, 0u64, Digest128.hash_str("after"));
+    let imports = Observation.new(.negative_lookup, 5u64, Digest128.ZERO);
+    let first =
+        pt
+            .ensure_unit(
+                root,
+                |p, _unit|
+                    do {
+                        p.observe(imports);
+                        p
+                            .ensure_unit(
+                                middle,
+                                |q, _unit|
+                                    do {
+                                        q
+                                            .ensure_unit(
+                                                leaf,
+                                                |r, _unit|
+                                                    do {
+                                                        r.observe(before);
+                                                        r.observe(before);
+                                                        value(1u32)
+                                                    },
+                                            )
+                                    },
+                            )
+                    },
+            )
+            .unwrap();
+    let deps = fc.ref.deps;
+    std.panic.assert_eq(deps.dependencies(leaf).len(), 1usize);
+    std.panic.assert_eq(deps.dependents(before.dependee).get(0usize), leaf);
+    std.panic.assert_eq(deps.dependents(Dependee.of(middle)).get(0usize), root);
+    let change = [after];
+    std.panic.assert(not fc.verify_or_invalidate(leaf, change.as_slice()));
+    std.panic.assert(deps.maybe_dirty(middle) and deps.maybe_dirty(root));
+    let _ =
+        pt
+            .ensure_unit(
+                leaf,
+                |p, _unit|
+                    do {
+                        p.observe(after);
+                        value(1u32)
+                    },
+            )
+            .unwrap();
+    std.panic.assert(not deps.maybe_dirty(middle) and not deps.maybe_dirty(root));
+    std.panic.assert_eq(pt.ensure_unit(root, |_p, _unit| value(99u32)).unwrap(), first);
+
+    let changed_again = [before];
+    std.panic.assert(not fc.verify_or_invalidate(leaf, changed_again.as_slice()));
+    let _ =
+        pt
+            .ensure_unit(
+                leaf,
+                |p, _unit|
+                    do {
+                        p.observe(before);
+                        value(2u32)
+                    },
+            )
+            .unwrap();
+    std.panic.assert(deps.maybe_dirty(middle) and deps.maybe_dirty(root));
+    let _ =
+        pt
+            .ensure_unit(
+                middle,
+                |p, _unit|
+                    do {
+                        let live = p.ensure_unit(leaf, |_q, _unit| value(99u32))!;
+                        std.panic.assert_eq(live, value(2u32));
+                        value(1u32)
+                    },
+            )
+            .unwrap();
+    std.panic.assert(not deps.maybe_dirty(root));
+    let two = [after, Observation.new(.negative_lookup, 5u64, after.digest)];
+    std.panic.assert(not fc.verify_or_invalidate(leaf, two.as_slice()));
+    let _ = pt.ensure_unit(leaf, |_p, _unit| value(2u32)).unwrap();
+    std.panic.assert(deps.dependents(before.dependee).is_empty());
+    std.panic.assert(not deps.maybe_dirty(middle) and deps.maybe_dirty(root));
+    std.panic.assert_eq(pt.ensure_unit(root, |_p, _unit| value(7u32)).unwrap(), value(7u32));
+    std.panic.assert(deps.dependents(imports.dependee).is_empty());
+    std.panic.assert(deps.dependents(Dependee.of(middle)).is_empty());
+}

@@ -191,6 +191,9 @@ fn consume(path: str, key: Digest256, stable: Digest128, summary_hash: Digest128
     std.panic.assert_eq(edges.len, 1u32);
     let input = image.dependency(edges.start_usize())!;
     std.panic.assert_eq(input, Observation.new(.src_header_hash, member.raw_u32().as(u64), Digest128.hash_str("fn(Frame) -> Frame")));
+    let reverse = image.dependent_range(input.dependee)!.unwrap();
+    std.panic.assert_eq(reverse.len, 1u32);
+    std.panic.assert_eq(image.dependent(reverse.start_usize())!, caller);
     let frame = consumer.signature(record)!.unwrap();
     let signature = consumer.signature(member)!.unwrap();
     std.panic.assert_eq(frame.lane(), 128u8);

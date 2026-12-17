@@ -8,8 +8,9 @@ use anal_unit.{AnalUnit, AnalUnitKind, DependeeKind}
 use graph_kit.{Csr, Graph}
 use luna_base.Digest128;
 use ordered_map.OrderedMap;
+use std.collections.HashMap;
 use std.prelude.*;
-use std.sync.RwLock;
+use std.sync.{AtomicBool, RwLock}
 
 pub struct Dependee {
     pub kind: DependeeKind,
@@ -54,7 +55,12 @@ impl Observation {
 }
 
 struct Edge {
+    caller: AnalUnit,
     value: Observation,
+    prior_user: ?usize = null,
+    next_user: ?usize,
+    mismatch: bool = false,
+    stale: bool = false,
     next: ?usize,
 }
 
@@ -63,6 +69,9 @@ derive Clone, Copy for Edge;
 pub struct DepGraph {
     lock: RwLock<u8>,
     heads: OrderedMap<AnalUnit, ?usize>,
+    users: HashMap<Dependee, usize>,
+    dirty_inputs: HashMap<Dependee, usize>,
+    dirty: AtomicBool,
     edges: Vec<Edge>,
     free: ?usize,
 }
@@ -76,45 +85,154 @@ pub struct FrozenDeps {
 
 impl DepGraph {
     pub fn new() -> Self {
-        Self { lock: RwLock<u8>.new(0u8), heads: OrderedMap<AnalUnit, ?usize>.new(), edges: Vec<Edge>.new(), free: null }
+        Self {
+            lock: RwLock<u8>.new(0u8),
+            heads: OrderedMap<AnalUnit, ?usize>.new(),
+            users: HashMap<Dependee, usize>.new(),
+            dirty_inputs: HashMap<Dependee, usize>.new(),
+            dirty: AtomicBool.new(false),
+            edges: Vec<Edge>.new(),
+            free: null,
+        }
     }
 
-    fn publish(*self, unit: AnalUnit, inputs: Slice<Observation>) {
+    -- Detach both ends before recycling an edge. No scan of other
+    -- dependents is required, even for popular export or trait slots.
+    fn detach(*self, i: usize) {
+        let row = self.edges.get(i).unwrap();
+        if row.prior_user is before? do {
+            self.edges[before].next_user.* = row.next_user;
+        } else {
+            if row.next_user is next? do {
+                let _ = self.users.insert(row.value.dependee, next);
+            } else {
+                let _ = self.users.remove(row.value.dependee);
+            }
+        }
+        if row.next_user is next? do {
+            self.edges[next].prior_user.* = row.prior_user;
+        }
+        self.edges[i].next.* = self.free.*;
+        self.free.* = i;
+    }
+
+    fn attach(*self, unit: AnalUnit, head: ?usize, obs: Observation) -> usize {
+        let old = self.users.get(obs.dependee);
+        let row = Edge { caller: unit, value: obs, next: head, next_user: old }
+        let i = self.free.*.unwrap_or(self.edges.len());
+        if i == self.edges.len() {
+            self.edges.push(row);
+        } else {
+            self.free.* = self.edges[i].next.*;
+            self.edges[i].* = row;
+        }
+        if old is next? do {
+            self.edges[next].prior_user.* = i;
+        }
+        let _ = self.users.insert(obs.dependee, i);
+        i
+    }
+
+    -- A change marks downstream products as suspect. A freshly published
+    -- digest can clear that suspicion, but cannot cancel an independent
+    -- dirty input of the same user. Only clean/dirty transitions propagate.
+    fn update_users(*self, key: Dependee, digest: ?Digest128, queue: Vec<Dependee>) -> Vec<Dependee> {
+        var pending = queue;
+        let suspect = self.dirty_inputs.contains_key(key);
+        var edge = self.users.get(key);
+        while edge is i? do {
+            var row = self.edges.get(i).unwrap();
+            edge = row.next_user;
+            if digest is value? do {
+                row.mismatch = value != row.value.digest;
+                self.edges[i].mismatch.* = row.mismatch;
+            }
+            let stale = suspect or row.mismatch;
+            continue while stale == row.stale;
+            self.edges[i].stale.* = stale;
+            let caller = Dependee.of(row.caller);
+            let count = self.dirty_inputs.get(caller).unwrap_or(0usize);
+            if stale {
+                let _ = self.dirty_inputs.insert(caller, count + 1usize);
+                continue while count != 0usize;
+            } else {
+                if count > 1usize {
+                    let _ = self.dirty_inputs.insert(caller, count - 1usize);
+                    continue;
+                }
+                let _ = self.dirty_inputs.remove(caller);
+            }
+            pending.push(caller);
+        }
+        pending
+    }
+
+    fn propagate(*self, key: Dependee, digest: Digest128) {
+        return while not self.users.contains_key(key);
+        var pending = self.update_users(key, digest, Vec<Dependee>.new());
+        while pending.pop() is next? do {
+            pending = self.update_users(next, null, pending);
+        }
+    }
+
+    fn publish(*self, unit: AnalUnit, inputs: Slice<Observation>, digest: Digest128) -> bool {
+        var seen = OrderedMap<Dependee, Digest128>.new();
+        for j in 0usize..inputs.len() {
+            let row = inputs[j].*;
+            if seen.insert(row.dependee, row.digest) is previous? do {
+                return false while previous != row.digest;
+            }
+        }
         let guard = self.lock.write();
         var old = self.heads.get(unit).unwrap_or(null);
         while old is i? do {
             old = self.edges[i].next.*;
-            self.edges[i].next.* = self.free.*;
-            self.free.* = i;
+            self.detach(i);
         }
         var head: ?usize = null;
-        for j in 0usize..inputs.len() {
-            let row = Edge { value: inputs[j].*, next: head }
-            if self.free.* is idx? do {
-                self.free.* = self.edges[idx].next.*;
-                self.edges[idx].* = row;
-                head = idx;
-            } else {
-                head = self.edges.len();
-                self.edges.push(row);
-            }
+        for j in 0usize..seen.len() {
+            let key = seen.key_at(j).unwrap();
+            head = self.attach(unit, head, Observation { dependee: key, digest: seen.get(key).unwrap() });
         }
         let _ = self.heads.insert(unit, head);
+        let output = Dependee.of(unit);
+        let _ = self.dirty_inputs.remove(output);
+        self.propagate(output, digest);
+        self.dirty.store(not self.dirty_inputs.is_empty(), .release);
+        true
     }
 
-    pub fn verify_or_invalidate(*self, unit: AnalUnit, changed_inputs: Slice<Observation>) -> bool {
+    pub fn maybe_dirty(*self, unit: AnalUnit) -> bool {
+        return false while not self.dirty.load(.acquire);
         let guard = self.lock.read();
-        let first? = self.heads.get(unit) else { return false; }
-        var edge = first;
-        while edge is i? do {
-            let row = self.edges.get(i).unwrap();
-            for j in 0usize..changed_inputs.len() {
-                let new = changed_inputs[j].*;
-                return false while new.dependee == row.value.dependee and new.digest != row.value.digest;
-            }
-            edge = row.next;
+        self.dirty_inputs.contains_key(Dependee.of(unit))
+    }
+
+    pub fn verify_or_invalidate(*self, unit: AnalUnit, changed_inputs: Slice<Observation>) -> bool
+    where
+        outcomes
+            modify(self) and read(.heap, .external) and write(.heap, .external) and kill(self.dirty_inputs.buffer(), .heap, .external) and system(),
+    {
+        let guard = self.lock.write();
+        for i in 0usize..changed_inputs.len() {
+            let row = changed_inputs[i].*;
+            self.propagate(row.dependee, row.digest);
         }
-        true
+        self.dirty.store(not self.dirty_inputs.is_empty(), .release);
+        self.heads.contains(unit) and not self.dirty_inputs.contains_key(Dependee.of(unit))
+    }
+
+    pub fn dependents(*self, key: Dependee) -> Vec<AnalUnit> {
+        let guard = self.lock.read();
+        var cursor = self.users.get(key);
+        var result = Vec<AnalUnit>.new();
+        while cursor is i? do {
+            let row = self.edges.get(i).unwrap();
+            result.push(row.caller);
+            cursor = row.next_user;
+        }
+        result.as_slice().sort_by(|a, b| a.cmp(b));
+        result
     }
 
     pub fn dependencies(*self, unit: AnalUnit) -> Vec<Observation> {
@@ -142,11 +260,19 @@ impl DepGraph {
         }
         callers.as_slice().sort_by(|a, b| a.cmp(b));
         var inputs = Vec<Dependee>.new();
-        var indices = OrderedMap<Dependee, usize>.new();
+        for i in 0usize..self.users.bucket_count() {
+            let key? = self.users.key_ptr_at(i) else { continue; }
+            inputs.push(key.*);
+        }
+        inputs.as_slice().sort_by(|a, b| a.cmp(b));
+        var indices = HashMap<Dependee, usize>.new();
         var digests = Vec<Digest128>.new();
         var graph = Graph<usize, u8>.new();
         for i in 0usize..callers.len() {
             let _ = graph.add_node(i);
+        }
+        for i in 0usize..inputs.len() {
+            let _ = indices.insert(inputs.get(i).unwrap(), graph.add_node(callers.len() + i));
         }
         for i in 0usize..callers.len() {
             let unit = callers.get(i).unwrap();
@@ -154,11 +280,6 @@ impl DepGraph {
             for j in 0usize..values.len() {
                 let row = values.get(j).unwrap();
                 let target = row.dependee;
-                if not indices.contains(target) {
-                    let vertex = graph.add_node(callers.len() + inputs.len());
-                    let _ = indices.insert(target, vertex);
-                    inputs.push(target);
-                }
                 let _ = graph.add_edge(i, indices.get(target).unwrap(), 0u8).unwrap();
                 digests.push(row.digest);
             }
