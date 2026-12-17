@@ -83,3 +83,68 @@ test receiver_move_is_checked_before_arguments {
     std.panic.assert_eq(bad.exit_code, 1i32);
     std.panic.assert_eq(bad.diagnostics[0usize].code.*.number, 7402u16);
 }
+
+const PIPELINE: str = "compiler-neo/driver/fixtures/wave4/pipeline.fl";
+
+fn dump_instances(threads: u16, entry: str, level: u8) -> String<> {
+    var opts = SessionOptions.default_options();
+    opts.jobs = threads;
+    opts.opt_level = level;
+    var engine = DriverEngine<>.new(opts);
+    let req = SemanticRequest { path: PIPELINE, entry: entry }
+    let dump = engine.execute_semantic(.dump_cmd(.iir), req).unwrap();
+    std.panic.assert_eq(dump.exit_code, 0i32);
+    std.panic.assert(dump.diagnostics.is_empty());
+    String<>.from_str(dump.payload.as_str())
+}
+
+test verified_codegen_is_demand_driven_and_stable_across_workers {
+    let one = dump_instances(1u16, "", 2u8);
+    let four = dump_instances(4u16, "", 2u8);
+    std.panic.assert_eq(one.as_str(), four.as_str());
+    let text = one.as_str();
+    std.panic.assert(text.contains("(before (iir") and text.contains("(after (iir"));
+    std.panic.assert(text.contains("(env-abi pointer_slots) (env-slots 1)") and text.contains("(env-abi zero_default_alloc) (env-slots 0)"));
+    std.panic.assert(text.contains("(match ") and text.contains("(effect_request ") and text.contains("(effect_handle "));
+    std.panic.assert(text.contains("(cgu-plan") and text.contains("(cache-key \""));
+    let relay = dump_instances(4u16, "relay", 0u8);
+    std.panic.assert(relay.as_str().contains("(call_direct ") and not relay.as_str().contains("(effect_request "));
+    let entry = dump_instances(1u16, "entry", 3u8);
+    std.panic.assert(entry.as_str().contains("(effect_request ") and not entry.as_str().contains("(env-abi pointer_slots)"));
+}
+
+test mounted_certificate_matches_cold_cleanup_and_scalar_facts {
+    let stamp = std.time.SystemTime.now().duration_since(std.time.UNIX_EPOCH).unwrap().subsec_nanos();
+    let dir = std.fmt.format("/tmp/luna-neo-certificate-{}-{}", std.process.id(), stamp);
+    let cache_request = SemanticRequest { path: PIPELINE, cache_dir: dir.as_str() }
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let check = engine.execute_semantic(.check_cmd, cache_request).unwrap();
+    std.panic.assert_eq(check.exit_code, 0i32);
+    let cold = engine.execute_semantic(.inspect_cmd(.verify_insp), SemanticRequest { path: PIPELINE, entry: "choose" }).unwrap();
+    std.panic.assert_eq(cold.exit_code, 0i32);
+    std.panic.assert(cold.payload.as_str().contains("(bytes 96)") and cold.payload.as_str().contains("(drop_local "));
+    let hot =
+        semantic
+            .cached(
+                SessionOptions.default_options(),
+                SemanticRequest { path: PIPELINE, entry: "choose", cache_dir: dir.as_str() },
+                cache_key(cache_request),
+                .inspect_cmd(.verify_insp),
+            )
+            .unwrap()
+            .unwrap();
+    std.panic.assert_eq(hot.as_str(), cold.payload.as_str());
+    let entries = std.fs.read_dir(dir.as_str()).unwrap();
+    for i in 0usize..entries.len() {
+        let path = join_paths(dir.as_str(), entries.get_ref(i).unwrap().file_name());
+        std.fs.remove_file(path.as_str()).unwrap();
+    }
+    std.fs.remove_dir(dir.as_str()).unwrap();
+}
+
+fn cache_key(req: SemanticRequest) -> luna_base.Digest256 {
+    var sources = source_map.SourceMap<>.new();
+    var strings = luna_base.StringPool<>.new();
+    let project = project.read_project(req, SessionOptions.default_options(), sources.ref, strings.ref).unwrap();
+    project.key
+}

@@ -1,0 +1,111 @@
+{-
+    The work queue owns logical arguments. Expanding an instance can grow
+    both argument slabs, so borrow its actuals only after discovering edges.
+    Both gates run for every logical instance before physical sharing.
+-}
+use luna_base.{DeclId, DiagCode, DiagSpan, PackageId}
+use luna_fcu.Fcu;
+use luna_iir.{CguPlan, CodegenConfig, IirUnit, Instance, MonoQueue}
+use requests.{DriverErr, SessionOptions}
+use std.prelude.*;
+
+fn failure(fc: *Fcu<>, id: DeclId, stage: str, reason: str) -> DriverErr {
+    if fc.decls.source(id) is source? do {
+        let message = std.fmt.format("{} failed for {} ({})", stage, fc.strings.get(source.owner.name).unwrap_or(""), reason);
+        fc.emit_diagnostic(DiagCode.new(7601u16), DiagSpan.new(source.file, source.byte_origin, 0u32), message.as_str());
+    }
+    DriverErr.CompilationFailed
+}
+
+fn root(queue: *MonoQueue<fc>, id: DeclId) -> !DriverErr void where quote fc: *Fcu {
+    let _ = queue.root(id)! {
+        e => return error failure(fc, id, "monomorphization", e'tag_name),
+    }
+}
+
+fn expand(queue: *MonoQueue<fc>, item: Instance) -> !DriverErr IirUnit<> where quote fc: *Fcu {
+    let id = item.key.decl;
+    let saved = fc.certificate(id)! {
+        _ => return error DriverErr.CacheCorrupted,
+    }
+    let cert? = saved else { return error failure(fc, id, "lowering", "missing certificate"); }
+    let guard = fc.decls.body(id).ok_or(DriverErr.CompilationFailed)!;
+    let body = guard.view();
+    let edges = queue.discover(item, body, cert.ref)! {
+        e => return error failure(fc, id, "discovery", e'tag_name),
+    }
+    let actuals = queue.arguments(item.key).ok_or(DriverErr.CompilationFailed)!;
+    var unit = luna_iir
+        .lower_body(
+            fc,
+            body,
+            cert.ref.summary,
+            cert.words.as_slice(),
+            item.key,
+            item.physical,
+            actuals,
+            .runtime = item.runtime,
+            .carried = queue.carriers(item),
+        )! {
+        e => return error failure(fc, id, "lowering", e'tag_name),
+    }
+    let source = fc.decls.source(id).ok_or(DriverErr.CompilationFailed)!;
+    unit.owner_pkg = source.pkg;
+    unit.link_attrs.is_test = source.owner.item_tag == .test_def;
+    unit.callees = edges;
+    unit
+}
+
+fn gate(fc: *Fcu<>, unit: *IirUnit<>, stage: str) -> !DriverErr void {
+    luna_iir.verify_iir_unit(unit, fc.pool)! {
+        e => return error failure(fc, unit.key.decl.*, stage, e'tag_name),
+    }
+}
+
+fn render(pkg: PackageId, selected: ?DeclId, opts: SessionOptions) -> !DriverErr String<> where quote fc: *Fcu {
+    var queue = MonoQueue<fc>.new();
+    if selected is id? do {
+        root(queue.ref, id)!;
+    } else {
+        for i in 0usize..fc.decls.len() {
+            let id = DeclId.new(fc.decls.first_local() + i.as(u32)).unwrap();
+            let source? = fc.decls.source(id) else { continue; }
+            continue while source.pkg != pkg or source.owner.modifiers.is_comptime or source.owner.lexical_parent.is_some();
+            let is_test = source.owner.item_tag == .test_def;
+            continue while not is_test and source.owner.item_tag != .fn_def;
+            let meta = fc.decls.metadata(id).unwrap();
+            continue while not is_test and not meta.exported and fc.strings.get(meta.name).unwrap_or("") != "main";
+            root(queue.ref, id)!;
+        }
+    }
+    return error DriverErr.InvalidRequest while queue.len() == 0usize;
+    var units = Vec<IirUnit<>>.new();
+    var text = std.fmt.format("(iir-program (opt-level {})", opts.opt_level);
+    while queue.next() is item? do {
+        var unit = expand(queue.ref, item)!;
+        gate(fc, unit.ref, "IIR verification")!;
+        text.push_str("\n (before ");
+        text.push_str(luna_iir.dump_iir(unit.ref, fc.pool).as_str());
+        text.push_str(")");
+        luna_iir.run_iir_opt_passes(unit.ref, fc.pool, opts.opt_level);
+        gate(fc, unit.ref, "optimized IIR verification")!;
+        unit.refresh_hash(fc.pool);
+        text.push_str("\n (after ");
+        text.push_str(luna_iir.dump_iir(unit.ref, fc.pool).as_str());
+        text.push_str(")");
+        units.push(unit);
+    }
+    let config = CodegenConfig {
+        target: opts.target,
+        opt_level: opts.opt_level,
+        lto: .none,
+        debug: .none,
+        separate_debug: false,
+        artifact: .native_object,
+    }
+    let plan = CguPlan.build(units, config);
+    text.push_str("\n ");
+    text.push_str(luna_iir.dump_cgu_plan(plan.ref).as_str());
+    text.push_str(")\n");
+    text
+}

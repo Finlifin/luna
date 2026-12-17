@@ -98,16 +98,24 @@ fn process(cmd: DriverCommand, req: SemanticRequest, opts: SessionOptions) -> !D
     var diags = Vec<CompilerDiag<>>.new();
     var fc = Fcu<>.new(opts.target);
     let project = read_project(req, opts, sources.ref, fc.ref.strings)!;
-    let cache = not opts.no_cache and not req.cache_dir.is_empty() and cmd == .check_cmd;
+    let cache = not opts.no_cache and not req.cache_dir.is_empty() and (cmd == .check_cmd or cmd == .inspect_cmd(.verify_insp));
     if cache {
-        let hot = cached(opts, req.cache_dir, project.key)!;
-        if hot {
-            return DriverResponse<> { exit_code: 0i32, payload: String<>.new(), sources: sources, diagnostics: diags }
+        if cached(opts, req, project.key, cmd)! is hot? do {
+            return DriverResponse<> { exit_code: 0i32, payload: hot, sources: sources, diagnostics: diags }
         }
     }
     var code = 0i32;
     let entry: str = if req.expression.is_empty() { req.entry } else { project.eval_name.as_str() }
-    let selected = compile(fc.ref, project.ref, sources.ref, diags.ref, opts.jobs, req.fuel, entry, cmd == .check_cmd)! {
+    let selected = compile(
+        fc.ref,
+        project.ref,
+        sources.ref,
+        diags.ref,
+        opts.jobs,
+        req.fuel,
+        entry,
+        cmd == .check_cmd or cmd == .inspect_cmd(.verify_insp),
+    )! {
         .CompilationFailed => {
             code = 1i32;
             null
@@ -115,7 +123,15 @@ fn process(cmd: DriverCommand, req: SemanticRequest, opts: SessionOptions) -> !D
         _ as err => return error err,
     }
     var payload = String<>.new();
-    if code == 0i32 and cmd != .check_cmd {
+    if code == 0i32 and cmd == .dump_cmd(.iir) and (entry.is_empty() or selected.is_some()) {
+        payload = codegen.render<fc.ref>(project.primary, selected, opts)! {
+            .CompilationFailed => {
+                code = 1i32;
+                String<>.new()
+            },
+            err => return error err,
+        }
+    } else if code == 0i32 and cmd != .check_cmd {
         let id? = selected else {
             let file = project.packages[project.primary.index()].entry.*;
             let msg = std.fmt.format("entry \"{}\" not found", entry);
@@ -124,7 +140,11 @@ fn process(cmd: DriverCommand, req: SemanticRequest, opts: SessionOptions) -> !D
             diags.append(missing.ref);
             return DriverResponse<> { exit_code: 1i32, payload: payload, sources: sources, diagnostics: diags }
         }
-        payload = presentation.present(fc.ref, cmd, req, id)! {
+        let shown = cmd match {
+            .inspect_cmd(.verify_insp) => summary.render(fc.ref, id),
+            _ => presentation.present(fc.ref, cmd, req, id),
+        }
+        payload = shown! {
             .CompilationFailed => {
                 code = 1i32;
                 String<>.new()
@@ -157,12 +177,28 @@ test check_frozen_source {
     std.panic.assert_eq(result.exit_code, 0i32);
 }
 
-fn cached(opts: SessionOptions, dir: str, key: luna_base.Digest256) -> !DriverErr bool {
+fn cached(opts: SessionOptions, req: SemanticRequest, key: luna_base.Digest256, cmd: DriverCommand) -> !DriverErr ?String<> {
     var image = Fcu<>.new(opts.target);
-    let hit = mount_cache_entry(image.ref, dir, key)! {
+    let hit = mount_cache_entry(image.ref, req.cache_dir, key)! {
         _ => return error DriverErr.CacheCorrupted,
     }
-    hit.is_some()
+    return null while hit.is_none();
+    return String<>.new() while cmd == .check_cmd;
+
+    -- A unique match can be read from the mapped declaration and summary
+    -- sections alone. Let source selection handle ambiguous package names.
+    var found: ?DeclId = null;
+    for i in 0usize..image.ref.decls.first_local().as(usize) {
+        let id = DeclId.new(i.as(u32)).unwrap();
+        let meta = image.metadata(id)! {
+            _ => return error DriverErr.CacheCorrupted,
+        }
+        continue while image.ref.strings.get(meta.name).unwrap_or("") != req.entry;
+        return null while found.is_some();
+        found = id;
+    }
+    let id? = found else { return null; }
+    summary.render(image.ref, id)!
 }
 
 test evaluate_constant_expression {

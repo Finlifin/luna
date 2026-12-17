@@ -153,6 +153,8 @@ pub struct MonoQueue where quote fc: *Fcu {
 
 impl MonoQueue<fc> where quote fc: *Fcu {
     pub fn new(.limit: usize = 65536usize) -> Self = Self { limit: limit }
+    pub spec fn storage(*self) -> MemoryView =
+        union_view(self.args.buffer(), self.slots.buffer(), self.pending.buffer(), self.seen.buffer(), self.shapes.buffer(), self.lists.buffer());
     pub fn len(*self) -> usize = self.pending.len();
 
     pub fn next(*self) -> ?Instance {
@@ -258,7 +260,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
 
     pub fn root(*self, decl: DeclId) -> !MonoErr Instance
     where
-        outcomes modify(self) and read(.heap, .external) and write(.heap, .external) and kill(self, .heap, .external) and system(),
+        outcomes modify(self) and read(.heap, .external) and write(.heap, .external) and kill(self.storage(), .heap, .external) and system(),
     {
         let guard = fc.decls.body(decl).ok_or(MonoErr.MissingBody)!;
         let empty = Vec<TypeRef>.new();

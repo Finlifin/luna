@@ -11,7 +11,9 @@ struct CommandLine {
 fn parse(cmd: DriverCommand, args: *Vec<String<>>) -> &args ?CommandLine {
     var req = SemanticRequest { path: "" }
     var opts = SessionOptions.default_options();
-    var i = 2usize;
+    let iir = cmd == .dump_cmd(.iir);
+    var i = iir.select(3usize, 2usize);
+    var opt = false;
     var positional = false;
     var literal = false;
     var workers = false;
@@ -20,6 +22,21 @@ fn parse(cmd: DriverCommand, args: *Vec<String<>>) -> &args ?CommandLine {
         let arg = args.get_ref(i).unwrap().as_str();
         i += 1usize;
         if not literal and arg.starts_with("-") {
+            if arg == "--opt-level" or arg.starts_with("--opt-level=") {
+                return null while opt or not iir;
+                opt = true;
+                let value = if arg == "--opt-level" {
+                    i += 1usize;
+                    args.get_ref(i - 1usize)?.as_str()
+                } else {
+                    arg.slice(12u64, arg.len().as(u64))?
+                }
+                opts.opt_level = u8.from_str(value)! {
+                    _ => return null,
+                }
+                return null while opts.opt_level > 3u8;
+                continue;
+            }
             if arg.starts_with("--threads=") or arg.starts_with("--jobs=") {
                 return null while workers;
                 let begin = arg.starts_with("--jobs=").select(7u64, 10u64);
@@ -65,7 +82,7 @@ fn parse(cmd: DriverCommand, args: *Vec<String<>>) -> &args ?CommandLine {
                             req.cache_dir = value;
                         },
                         "--entry" => {
-                            return null while cmd != .comptime_cmd or not req.entry.is_empty();
+                            return null while (cmd != .comptime_cmd and not iir) or not req.entry.is_empty();
                             req.entry = value;
                         },
                         "--pkg" => {
@@ -90,7 +107,8 @@ fn parse(cmd: DriverCommand, args: *Vec<String<>>) -> &args ?CommandLine {
         cmd match {
             .eval_cmd(_) => req.expression = arg,
             .inspect_cmd(_) => {
-                return null while arg != "item";
+                let keyword = if cmd == .inspect_cmd(.verify_insp) { "summary" } else { "item" }
+                return null while arg != keyword;
                 req.entry = args.get_ref(i)?.as_str();
                 i += 1usize;
                 req.path = args.get_ref(i)?.as_str();
@@ -135,4 +153,18 @@ test semantic_command_line {
     std.panic.assert(parse(.comptime_cmd, bad.ref).is_none());
     let eval_args = file_args.arguments(["eval", "-1", "--comptime", "--pkg", "abc"]);
     std.panic.assert_eq(parse(.eval_cmd(.comptime_eval), eval_args.ref).unwrap().req.expression, "-1");
+}
+
+test inspect_and_codegen_arguments {
+    let input = file_args.arguments(["dump", "iir", "a.fl", "--opt-level=2", "--entry", "emit", "-j", "4"]);
+    let cmd = parse(.dump_cmd(.iir), input.ref).unwrap();
+    std.panic.assert_eq(cmd.opts.opt_level, 2u8);
+    std.panic.assert_eq(cmd.opts.jobs, 4u16);
+    std.panic.assert_eq(cmd.req.entry, "emit");
+    let bad = file_args.arguments(["dump", "iir", "a.fl", "--opt-level", "4"]);
+    std.panic.assert(parse(.dump_cmd(.iir), bad.ref).is_none());
+    let inspect = file_args.arguments(["inspect", "summary", "choose", "a.fl"]);
+    let parsed = parse(.inspect_cmd(.verify_insp), inspect.ref).unwrap();
+    std.panic.assert_eq(parsed.req.entry, "choose");
+    std.panic.assert_eq(parsed.req.path, "a.fl");
 }

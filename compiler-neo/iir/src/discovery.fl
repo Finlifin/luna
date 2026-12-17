@@ -108,7 +108,8 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
 
     pub fn discover(*self, parent: Instance, body: *BodyIr<>, cert: *Certificate) -> !MonoErr Vec<PhysicalCodegenKey>
     where
-        outcomes modify(self) and read(body, cert, .heap, .external) and write(.heap, .external) and kill(self, .heap, .external) and system(),
+        outcomes
+            modify(self) and read(body, cert, .heap, .external) and write(.heap, .external) and kill(self.storage(), .heap, .external) and system(),
     {
         return error MonoErr.InvalidArgument while parent.key.decl != body.owner.*;
         var out = Vec<PhysicalCodegenKey>.new();

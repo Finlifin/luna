@@ -119,7 +119,7 @@ impl DeclColumns {
             let start = hir.diag_span(owner.node).unwrap().start;
             let rel = hir.node(owner.node).unwrap().span;
             let origin = if rel.is_expansion() { start } else { start - rel.rel_start }
-            self.sources.set(self.local_index(id).unwrap(), DeclSource { byte_origin: origin, file: file, owner: owner });
+            self.sources.set(self.local_index(id).unwrap(), DeclSource { pkg: hir.pkg.*, byte_origin: origin, file: file, owner: owner });
         }
         ExtraSlice.new(start, owners.len().as(u32)).unwrap()
     }

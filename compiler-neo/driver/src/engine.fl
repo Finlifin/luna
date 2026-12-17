@@ -49,6 +49,7 @@ where
     pub fn execute(*self, cmd: DriverCommand, input_path: str) -> !DecideAllocErr(alloc) !DriverErr DriverResponse<.A = A, .allocator = alloc> {
         cmd match {
             .check_cmd
+            or .dump_cmd(.iir)
             or .comptime_cmd =>
                 self.execute_semantic(cmd, SemanticRequest { path: input_path, entry: if cmd == .comptime_cmd { "main" } else { "" } }),
             .eval_cmd(.comptime_eval) => self.execute_semantic(cmd, SemanticRequest { path: "", expression: input_path }),

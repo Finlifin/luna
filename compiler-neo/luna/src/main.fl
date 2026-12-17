@@ -33,6 +33,14 @@ pub fn main() -> i32 {
         .show_help => emit_out(help_text()),
         .show_version => emit_out(LUNA_VERSION),
         .run_driver(cmd) => {
+            if args.get_ref(2usize) is sub? do {
+                if (cmd matches .dump_cmd(_)) and sub.as_str() == "iir" {
+                    return semantic_args.dispatch_semantic(.dump_cmd(.iir), args.ref);
+                }
+                if (cmd matches .inspect_cmd(_)) and sub.as_str() == "summary" {
+                    return semantic_args.dispatch_semantic(.inspect_cmd(.verify_insp), args.ref);
+                }
+            }
             if cmd matches .format_cmd or .dump_cmd(_) {
                 return dispatch(cmd, args.ref);
             }

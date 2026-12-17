@@ -1,0 +1,33 @@
+struct Arena {}
+
+struct Buffer where T, quote .allocator: lift *Arena = default {
+    value: T,
+}
+
+fn forward(x: Buffer<u32, .allocator = allocator>) -> Buffer<u32, .allocator = allocator> where quote .allocator: lift *Arena = default {
+    x
+}
+
+pub fn relay(x: Buffer<u32, .allocator = source>) -> Buffer<u32, .allocator = source> where quote .source: lift *Arena = default {
+    forward<.allocator = source>(x)
+}
+
+fn choose(x: T, y: T, flag: bool) -> T where T {
+    flag match {
+        true => x,
+        false => y,
+    }
+}
+
+effect ask(x: u32) -> u32;
+
+fn request(x: u32) -> #ask u32 {
+    ask(x)#
+}
+
+pub fn entry(flag: bool) -> u32 {
+    let value = choose(2u32, 4u32, flag);
+    request(value)# {
+        ask(x) => x + 1,
+    }
+}
