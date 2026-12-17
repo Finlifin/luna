@@ -1495,7 +1495,17 @@ impl Namespace {
         id
     }
 
-    fn required(*self, files: Slice<Source>, header: usize, slot: usize, member: ?usize, pos: usize, name: str, view: ?usize) -> usize {
+    fn required(
+        *self,
+        files: Slice<Source>,
+        header: usize,
+        slot: usize,
+        member: ?usize,
+        pos: usize,
+        name: str,
+        view: ?usize,
+        .is_spec: bool = false,
+    ) -> usize {
         let owner = self.headers[header].owner.*;
         let s = files[owner].input();
         var chosen: ?usize = null;
@@ -1507,7 +1517,11 @@ impl Namespace {
             for j in 0usize..sources.len() {
                 let id = sources[j].*;
                 continue while view.is_some() and view != id;
-                continue while self.interfaces[id].member(name).is_none();
+                if is_spec {
+                    continue while self.interfaces[id].view(name).is_none();
+                } else {
+                    continue while self.interfaces[id].member(name).is_none();
+                }
                 if chosen.is_some() and chosen != id {
                     s.reject(pos, "ambiguous trait member");
                 }
@@ -1515,7 +1529,9 @@ impl Namespace {
             }
         }
         let id? = chosen else { s.reject(pos, "no bound supplies this member"); }
-        self.selections.push(Selection { header: header, pos: pos, interface: id });
+        if not is_spec {
+            self.selections.push(Selection { header: header, pos: pos, interface: id });
+        }
         id
     }
 

@@ -1487,6 +1487,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
             parameters.push(Parameter { capture: null, variadic: false, pending: head, effects: effects, early: false, name: pos, fallback: null });
             logical += 1usize;
         }
+        paths.distribute(scope.ref, s, binder, variables.as_slice(), parameters.as_slice(), first, sig.count.* + logical);
         let result = sig.result match {
             ty? =>
                 rigid match {
@@ -1700,6 +1701,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                     parameters.push(param);
                     concrete.count += 1usize;
                 }
+                paths.distribute(scope.ref, s, original.clause, env.as_slice(), parameters.as_slice(), concrete.first, concrete.count);
                 let result? = scope.substitute(files, original.result, bindings.as_slice()) else { s.reject(original.start, "unresolved result"); }
                 let source = functions[request.source.*].*;
                 let sig = source.default_of match {
@@ -1800,6 +1802,17 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                                 );
                         limit.accesses.push(paths.add_access(bound, 0usize, external_access(arm.ambient)));
                     }
+                    paths
+                        .distribute(
+                            scope.ref,
+                            files[d.owner].input(),
+                            d.clause,
+                            env.as_slice(),
+                            parameters.as_slice(),
+                            d.first,
+                            d.count + d.logical,
+                            .branch = limit.accesses.as_slice(),
+                        );
                     limits.push(limit);
                 }
             },
@@ -4165,6 +4178,7 @@ fn check_moves(s: Input, body: *Body) {
 -- A path is an interned list of field indices, with zero for the whole
 -- object. Prefix joins keep the analysis finite at control-flow merges.
 enum Step {
+    dependency,
     field,
     storage,
     loaded,
@@ -4283,6 +4297,7 @@ struct ViewArm {
 derive Clone, Copy for ViewArm;
 
 enum ViewPart {
+    quoted(usize, usize, usize, ?usize),
     indirect(usize, ?Selector),
     selected(usize, usize),
     arm(ViewArm),
@@ -4309,6 +4324,7 @@ struct ReturnPath {
 derive Clone, Copy for ReturnPath;
 
 struct Paths {
+    quoted: Vec<Argument>,
     cases: Vec<Case>,
     indices: Vec<Indices>,
     observations: Vec<Observation>,
@@ -4329,6 +4345,7 @@ struct Paths {
 impl Paths {
     fn new() -> Self =
         Paths {
+            quoted: Vec<Argument>.new(),
             cases: Vec<Case>.new(),
             indices: Vec<Indices>.new(),
             observations: Vec<Observation>.new(),
@@ -4399,6 +4416,9 @@ impl Paths {
                 null => self.resolve(scope, files, owner, pos, ty, .inputs = inputs),
             }
             for k in 0usize..items.len() {
+                if items[k].* != 0usize and self.nodes[items[k].* - 1usize].kind.* == Step.dependency {
+                    files[owner].input().reject(pos, "quoted return views are unsupported");
+                }
                 view = self.include_return(view, input.slot, items[k].*);
             }
         }
@@ -4567,7 +4587,14 @@ impl Paths {
             let name = identifier(s, p);
             if qualified_view(s, p.*) {
                 let selected = QualifiedView.parse(s, p, name, start);
-                expect(s, p, "self");
+                if not take(s, p, "self") {
+                    let argument = p.*;
+                    let _ = identifier(s, p);
+                    expect(s, p, ")");
+                    self.parts.push(.quoted(start, selected.member, argument, self.selections.len()));
+                    self.selections.push(selected);
+                    return cursor;
+                }
                 let argument = p.*;
                 while take(s, p, ".") {
                     let _ = identifier(s, p);
@@ -4575,6 +4602,14 @@ impl Paths {
                 expect(s, p, ")");
                 self.parts.push(.selected(self.selections.len(), argument));
                 self.selections.push(selected);
+            } else if take(s, p, ".") {
+                let member = p.*;
+                let _ = identifier(s, p);
+                expect(s, p, "(");
+                let argument = p.*;
+                let _ = identifier(s, p);
+                expect(s, p, ")");
+                self.parts.push(.quoted(start, member, argument, null));
             } else {
                 p.* = start;
                 let id = self.calls.len();
@@ -4610,6 +4645,43 @@ impl Paths {
                 let (actual, fields) = project_fields(scope, s, pos, ty);
                 let .pointer(_) = actual else { s.reject(pos, "refcell requires a pointer"); }
                 self.region(scope, files, v, ty, fields, selector, values)
+            },
+            .quoted(root, member, argument, selection) => {
+                let s = files[v.owner].input();
+                let header? = v.clause else { s.reject(root, "expected generic receiver"); }
+                let .pointer(ptr) = ty else { s.reject(root, "expected pointer receiver"); }
+                let .nominal(id) = scope.definitions[ptr].args[0usize].* else { s.reject(root, "expected nominal receiver"); }
+                let inputs? = scope.match_subject(v.pattern.unwrap(), id, v.clause) else { s.reject(root, "invalid specification subject"); }
+                var p = root;
+                let source = TypeUse.simple(identifier(s, p.ref), root);
+                let vars = scope.variables(header);
+                let .variable(_, slot) = source.resolve_in(scope, files, v.owner, header, vars.as_slice(), id) else {
+                    s.reject(root, "expected type parameter");
+                }
+                let .type_value(receiver)? = inputs[slot].* else { s.reject(root, "missing type"); }
+                p = member;
+                let name = identifier(s, p.ref);
+                let explicit: ?usize = selection match {
+                    i? => self.selections[i].contract.interface(scope, files, v.owner),
+                    null => null,
+                }
+                let api = scope.required(files, header, slot, null, member, name, explicit, .is_spec = true);
+                p = argument;
+                let k? = scope.quote_index(header, identifier(s, p.ref)) else { s.reject(argument, "expected quote"); }
+                let input? = inputs[k].* else { s.reject(argument, "unbound quote"); }
+                let carrier = input match {
+                    .variable(_, _, t) => t,
+                    .runtime(_, t) => t,
+                    .global(_, t) => t,
+                    _ => s.reject(argument, "expected runtime quote"),
+                }
+                let items = self.trait_paths(scope, files, v.owner, argument, api, name, receiver, carrier, depth);
+                let key = self.quoted.len();
+                self.quoted.push(input);
+                for j in 0usize..items.len() {
+                    items[j].* = self.prepend(key, items[j].*, .kind = .dependency);
+                }
+                items
             },
             .selected(selection, argument) => {
                 let s = files[v.owner].input();
@@ -4988,6 +5060,69 @@ impl Paths {
         lhs
     }
 
+    -- A quoted view belongs to its own logical parameter. Separate it
+    -- from receiver storage before propagating permissions through calls.
+    fn distribute(
+        *self,
+        scope: *Namespace,
+        s: Input,
+        clause: ?usize,
+        env: Slice<Argument>,
+        parameters: Slice<Parameter>,
+        first: usize,
+        count: usize,
+        .branch: ?Slice<usize> = null,
+    ) {
+        for j in 0usize..count {
+            let source = branch match {
+                bounds? => bounds[j],
+                null => parameters[first + j].effects,
+            }
+            var cursor = source.*;
+            while cursor != 0usize {
+                let item = self.accesses[cursor - 1usize].*;
+                break while item.path != 0usize and self.nodes[item.path - 1usize].kind.* == Step.dependency;
+                cursor = item.next_node;
+            }
+            continue while cursor == 0usize;
+            cursor = source.*;
+            var local = 0usize;
+            while cursor != 0usize {
+                let access = self.accesses[cursor - 1usize].*;
+                cursor = access.next_node;
+                if access.path == 0usize or self.nodes[access.path - 1usize].kind.* != Step.dependency {
+                    local = self.add_access(local, access.path, access.mask);
+                    continue;
+                }
+                let step = self.nodes[access.path - 1usize].*;
+                let input = self.quoted[step.field].*;
+                var found = false;
+                for k in 0usize..env.len() {
+                    continue while env[k].* != input;
+                    let header? = clause else { break; }
+                    let (pos, _)? = scope.value_slot(header, k) else { continue; }
+                    for i in 0usize..count {
+                        continue while parameters[first + i].name.* != pos;
+                        found = true;
+                        if i == j {
+                            local = self.add_access(local, step.tail, access.mask);
+                        } else {
+                            let target = branch match {
+                                bounds? => bounds[i],
+                                null => parameters[first + i].effects,
+                            }
+                            target.* = self.add_access(target.*, step.tail, access.mask);
+                        }
+                    }
+                }
+                if not found {
+                    s.reject(parameters[first + j].name.*, "undelivered specification quote");
+                }
+            }
+            source.* = local;
+        }
+    }
+
     fn bind_effects(
         *self,
         scope: *Namespace,
@@ -5043,6 +5178,9 @@ impl Paths {
     }
 
     fn prepend(*self, field: usize, tail: usize, .kind: Step = .field, .extent: ?Extent = null) -> usize {
+        if tail != 0usize and self.nodes[tail - 1usize].kind.* == Step.dependency {
+            return tail;
+        }
         for i in 0usize..self.nodes.len() {
             let item = self.nodes[i].*;
             return i + 1usize while item.field == field and item.tail == tail and item.kind == kind and item.extent == extent;
@@ -5077,6 +5215,9 @@ impl Paths {
     }
 
     fn contains_path(*self, bound: usize, path: usize) -> bool {
+        if path != 0usize and self.nodes[path - 1usize].kind.* == Step.dependency {
+            return bound == path;
+        }
         return true while bound == 0usize or bound == path;
         return false while path == 0usize;
         let a = self.nodes[bound - 1usize].*;

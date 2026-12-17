@@ -682,6 +682,34 @@ impl Read for A { fn get(*self) -> i32 { self.n.* } }
 fn main() -> i32 { let a = A { n: 21 }; a.twice() }
 """
 
+QUOTED_REGION = """
+trait State {
+    spec fn region(*self) -> MemoryView;
+    fn get(*self) -> i32
+    where outcomes read(Self.region(self));
+}
+struct Cell { n: i32, m: i32 }
+impl State for Cell {
+    spec fn region(*self) -> MemoryView { self.n'refcell }
+    fn get(*self) -> i32 { self.n.* }
+}
+struct Wrap where T, requires T :- State, quote p: lift *T, quote q: lift *T { x: i32 }
+impl Wrap<T, p, q> where T, requires T :- State, quote p: lift *T, quote q: lift *T {
+    spec fn region(*self) -> MemoryView { union_view(self, T.region(q)) }
+    fn test_value(*self) -> i32
+    where outcomes read(self.region())
+    {
+        q.get() + self.x.*
+    }
+}
+fn main() -> i32 {
+    let a = Cell { n: 1, m: 0 }
+    let b = Cell { n: 40, m: 0 }
+    let w = Wrap<Cell, a.ref, b.ref> { x: 2 }
+    w.test_value()
+}
+"""
+
 LOCAL_UNION = """
 struct Data { n: i32, m: i32, z: i32 }
 impl Data {
@@ -698,6 +726,13 @@ fn main() -> i32 { let d = Data { n: 12, m: 30, z: 1 } d.get() }
 """
 
 CASES = {
+    "quoted_region": (QUOTED_REGION, 42),
+    "quoted_region_explicit": (QUOTED_REGION.replace("T.region(q)", "T.as(State).region(q)"), 42),
+    "quoted_region_first": (QUOTED_REGION.replace("T.region(q)", "T.region(p)").replace("q.get()", "p.get()"), 3),
+    "quoted_region_wrong": (QUOTED_REGION.replace("q.get()", "p.get()"), None),
+    "quoted_region_self": (QUOTED_REGION.replace("union_view(self, T.region(q))", "T.region(q)"), None),
+    "quoted_region_missing": (QUOTED_REGION.replace("T.region(q)", "T.other(q)"), None),
+    "quoted_region_unknown": (QUOTED_REGION.replace("T.region(q)", "T.region(other)"), None),
     "local_union": (LOCAL_UNION, 42),
     "local_union_sibling": (LOCAL_UNION.replace("self.m.*", "self.z.*"), None),
     "value_spec_read": (SPEC_VIEW.replace("value_view(*self)", "value_view(self)").replace("self.n'refcell", "self.n'cell"), 42),

@@ -141,7 +141,12 @@ General specification evaluation and the full builtin package remain open.
 
 The checker tracks dereferences and propagates call effects to argument
 roots until recursive summaries stabilize. Each open quote has a distinct
-logical input even when a concrete global needs no ABI slot. Public calls use signature
+logical input even when a concrete global needs no ABI slot. A local
+specification can combine receiver storage with a trait view of a
+pointer quote, such as `union_view(self, T.region(p))`. The bound on
+`T` selects the trait unless explicitly qualified. The authorization
+follows the identity of `p` through specialization. Quoted return views
+and global quotes in these composite views remain open. Public calls use signature
 bounds. Private calls use inferred effects. Unproven external reads and
 unknown callback effects fail explicit bounds. Pointer stores check the selected field and require write access.
 Nullary specification methods distinguish value and pointer receivers,
