@@ -8,3 +8,4 @@ use tests;
 use emit;
 pub use abi.plan_abi;
 pub use types.LlvmTypeKind;
+use runtime_tests;

@@ -3,7 +3,7 @@
     an independent context, module and PIC machine. Copy the final bytes
     while the LLVM-owned message or memory buffer is still alive.
 -}
-use llvm_kit.{Context, Llvm, LlvmErr, TargetMachine}
+use llvm_kit.{Context, DebugDetail, Llvm, LlvmErr, TargetMachine, TargetOptions}
 use luna_base.{TargetSpec, str_as_bytes}
 use luna_iir.CodegenConfig;
 use std.prelude.*;
@@ -26,12 +26,47 @@ fn level(cfg: *CodegenConfig, major: u32) -> !LlvmErr str {
     }
 }
 
+fn triple(target: TargetSpec) -> !LlvmErr String<> {
+    let arch = target.arch match {
+        .x86_64 => "x86_64",
+        .x86 => "i686",
+        .aarch64 => "aarch64",
+        .riscv64 => "riscv64",
+        .wasm32 => "wasm32",
+        .wasm64 => "wasm64",
+        _ => return error LlvmErr.Unsupported,
+    }
+    let narrow = target.arch == .x86 or target.arch == .wasm32;
+    return error LlvmErr.Unsupported while target.endian != .little or target.pointer_bits != narrow.select(32u8, 64u8);
+    let abi = target.env match {
+        .gnu => "gnu",
+        .musl => "musl",
+        .msvc => "msvc",
+        .unspecified => "",
+    }
+    let os = target.os match {
+        .linux if target.object_format == .elf => "unknown-linux",
+        .windows if target.object_format == .coff => "pc-windows",
+        .macos if target.object_format == .mach_o => "apple-darwin",
+        .freebsd if target.object_format == .elf => "unknown-freebsd",
+        .wasi if target.object_format == .wasm => "unknown-wasi",
+        _ => return error LlvmErr.Unsupported,
+    }
+    if abi.is_empty() { std.fmt.format("{}-{}", arch, os) } else { std.fmt.format("{}-{}-{}", arch, os, abi) }
+}
+
 fn compile(api: *Llvm, text: str, cfg: *CodegenConfig) -> !LlvmErr Vec<u8> {
-    return error LlvmErr.Unsupported while cfg.target.* != TargetSpec.host_x86_64_linux();
-    let machine = TargetMachine.host(api)!;
+    let name = triple(cfg.target.*)!;
+    let options = TargetOptions { triple: name.as_str(), opt_level: if cfg.opt_size.* > 0u8 { 2u8 } else { cfg.opt_level.* } }
+    let machine = TargetMachine.create(api, options)!;
     let context = Context.new(api);
     let module = context.parse_ir(text)!;
     machine.configure(module.ref)!;
+    if cfg.debug.* != .none {
+        let detail = if cfg.debug.* == .full { DebugDetail.full } else { DebugDetail.lines }
+        let debug = module.debug_info("luna.fl", ".", detail, options.opt_level != 0u8)!;
+        debug.annotate_all()!;
+    }
     module.verify()!;
     let (major, _, _) = api.version();
     let passes = std.fmt.format("{}<{}>", if cfg.lto.* == .thin_lto { "thinlto-pre-link" } else { "default" }, level(cfg, major)!);

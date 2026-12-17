@@ -44,7 +44,7 @@ fn plan(pool: *SemanticPool<>, cfg: CodegenConfig) -> CguPlan {
     CguPlan.build(units, cfg)
 }
 
-fn run(object: Slice<u8>) -> i32 {
+fn run(object: Slice<u8>, .runtime: Slice<u8> = Slice<u8>.empty()) -> i32 {
     let path = std.fmt.format("/tmp/neo-llvm-{}", std.process.id());
     std.fs.create_dir(path.as_str()).unwrap();
     let obj = std.fmt.format("{}/mod.o", path.as_str());
@@ -52,6 +52,11 @@ fn run(object: Slice<u8>) -> i32 {
     std.fs.write_slice(obj.as_str(), object).unwrap();
     var cc = Command<>.new("cc");
     let _ = cc.arg(obj.as_str());
+    let support = std.fmt.format("{}/rt.o", path.as_str());
+    if not runtime.is_empty() {
+        std.fs.write_slice(support.as_str(), runtime).unwrap();
+        let _ = cc.arg(support.as_str());
+    }
     let _ = cc.arg("-o");
     let _ = cc.arg(exe.as_str());
     std.panic.assert(cc.status().unwrap().success());
@@ -59,6 +64,9 @@ fn run(object: Slice<u8>) -> i32 {
     let status = invoke.status().unwrap();
     std.fs.remove_file(exe.as_str()).unwrap();
     std.fs.remove_file(obj.as_str()).unwrap();
+    if not runtime.is_empty() {
+        std.fs.remove_file(support.as_str()).unwrap();
+    }
     std.fs.remove_dir(path.as_str()).unwrap();
     status.code().unwrap()
 }
@@ -92,4 +100,33 @@ test passbuilder_and_artifact_kinds {
     cfg.artifact = .thinlto_bitcode;
     let bytes = backend.compile_cgu(cgu, pool.ref, cfg.ref).unwrap();
     std.panic.assert(bytes.len() > 4usize and bytes.get(0usize) == 66u8 and bytes.get(1usize) == 67u8);
+}
+
+test debug_metadata_and_cross_target_selection {
+    let backend = LlvmBackend.open().unwrap();
+    var pool = SemanticPool<>.new();
+    var cfg = config(0u8, .llvm_ir_text);
+    let module = plan(pool.ref, cfg);
+    let cgu = module.groups[0usize];
+    for mode in 0usize..2usize {
+        cfg.debug = if mode == 0usize { .lines } else { .full }
+        let text = String<>.from_utf8_vec(backend.compile_cgu(cgu, pool.ref, cfg.ref).unwrap()).unwrap();
+        std.panic.assert(text.as_str().contains("!DICompileUnit") and text.as_str().contains("!DISubprogram"));
+    }
+    cfg.debug = .none;
+    cfg.artifact = .native_object;
+    cfg.target.arch = .aarch64;
+    let arm = backend.compile_cgu(cgu, pool.ref, cfg.ref).unwrap();
+    std.panic.assert_eq(arm.get(18usize), 183u8);
+    cfg.target.arch = .x86;
+    cfg.target.pointer_bits = 32u8;
+    let x86 = backend.compile_cgu(cgu, pool.ref, cfg.ref).unwrap();
+    std.panic.assert_eq(x86.get(18usize), 3u8);
+    cfg.target.arch = .x86_64;
+    cfg.target.os = .windows;
+    cfg.target.pointer_bits = 64u8;
+    cfg.target.object_format = .coff;
+    cfg.target.env = .msvc;
+    let win = backend.compile_cgu(cgu, pool.ref, cfg.ref).unwrap();
+    std.panic.assert(win.get(0usize) == 100u8 and win.get(1usize) == 134u8);
 }

@@ -12,6 +12,9 @@ fn runtime(target: TargetSpec) -> !LlvmBackendErr String<> {
     return error LlvmBackendErr.UnsupportedTarget while target != TargetSpec.host_x86_64_linux();
     var ir = String<>.from_str(switch_amd64());
     ir.push_str(pool());
+    ir.push_str(osdcu());
+    ir.push_str(continuations());
+    ir.push_str(drive());
     ir
 }
 
@@ -189,6 +192,347 @@ fn pool() -> str {
         br label %done
     done:
         ret void
+    }
+    }
+}
+
+-- A node is removed and deactivated before the callback sees it. A
+-- boundary terminates the chain. No C frame can be silently discarded.
+fn osdcu() -> str {
+@builtin.str.raw {
+    define void @flurry_c_barrier_push(ptr %ctx, ptr %node) nounwind {
+        %prev = load ptr, ptr %ctx
+        store %node zeroinitializer, ptr %node
+        store ptr %prev, ptr %node
+        %kind = getelementptr %node, ptr %node, i32 0, i32 4
+        store i32 2, ptr %kind
+        store ptr %node, ptr %ctx
+        ret void
+    }
+
+    define void @flurry_c_barrier_pop(ptr %ctx, ptr %node) nounwind {
+        %head = load ptr, ptr %ctx
+        %agree = icmp eq ptr %head, %node
+        br i1 %agree, label %pop, label %bad
+    pop:
+        %prev = load ptr, ptr %node
+        store ptr %prev, ptr %ctx
+        ret void
+    bad:
+        call void @llvm.trap()
+        unreachable
+    }
+
+    define void @flurry_osdc_unwind(ptr %ctx, ptr %head, ptr %stop) cold nounwind {
+    entry:
+        br label %step
+    step:
+        %node = phi ptr [%head, %entry], [%prev, %next]
+        %last = icmp eq ptr %node, %stop
+        br i1 %last, label %finish, label %validate
+    validate:
+        %missing = icmp eq ptr %node, null
+        br i1 %missing, label %barrier, label %read
+    read:
+        %prev = load ptr, ptr %node
+        %kp = getelementptr %node, ptr %node, i32 0, i32 4
+        %kind = load i32, ptr %kp
+        switch i32 %kind, label %barrier [i32 0, label %normal i32 1, label %finish]
+    normal:
+        %mp = getelementptr %node, ptr %node, i32 0, i32 3
+        %mask = load i32, ptr %mp
+        store i32 0, ptr %mp
+        %live = icmp ne i32 %mask, 0
+        br i1 %live, label %invoke, label %next
+    invoke:
+        %tp = getelementptr %node, ptr %node, i32 0, i32 1
+        %fp = getelementptr %node, ptr %node, i32 0, i32 2
+        %thunk = load ptr, ptr %tp
+        %frame = load ptr, ptr %fp
+        call coldcc void %thunk(ptr %frame, i32 %mask, ptr %ctx)
+        br label %next
+    next:
+        br label %step
+    barrier:
+        call void @llvm.trap()
+        unreachable
+    finish:
+        ret void
+    }
+    }
+}
+
+{-
+    The control record lives at the high end of the borrowed stack, just
+    above the stable result buffer. Its first two words are the saved
+    stack pointer and current resumer pointer. Each suspension exposes
+    one consume right. Resume and cancellation compete for that right.
+-}
+fn continuations() -> str {
+@builtin.str.raw {
+    %cont = type { ptr, ptr, ptr, ptr, ptr, i64, ptr, i64, %pool, %ctx, i32, ptr, ptr, i64, i64 }
+
+    define internal void @retire(ptr %k) nounwind {
+        %bp = getelementptr %cont, ptr %k, i32 0, i32 6
+        %np = getelementptr %cont, ptr %k, i32 0, i32 7
+        %pp = getelementptr %cont, ptr %k, i32 0, i32 8
+        %base = load ptr, ptr %bp
+        %bytes = load i64, ptr %np
+        %table = load %pool, ptr %pp
+        %snapshot = alloca %pool
+        store %pool %table, ptr %snapshot
+        %acquire = extractvalue %pool %table, 0
+        %custom = icmp ne ptr %acquire, null
+        %pool = select i1 %custom, ptr %snapshot, ptr null
+        call void @flurry_stack_release(ptr %pool, ptr %base, i64 %bytes)
+        ret void
+    }
+
+    define internal void @flurry_cont_entry(ptr %k) noreturn nounwind {
+        %ctx = getelementptr %cont, ptr %k, i32 0, i32 9
+        %fp = getelementptr %cont, ptr %k, i32 0, i32 2
+        %ep = getelementptr %cont, ptr %k, i32 0, i32 3
+        %bp = getelementptr %cont, ptr %k, i32 0, i32 4
+        %fn = load ptr, ptr %fp
+        %env = load ptr, ptr %ep
+        %out = load ptr, ptr %bp
+        call void %fn(ptr %env, ptr %out, ptr %ctx)
+        %state = getelementptr %cont, ptr %k, i32 0, i32 10
+        store atomic i32 2, ptr %state release, align 4
+        %root = getelementptr %cont, ptr %k, i32 0, i32 1
+        %sp = load ptr, ptr %root
+        call void @flurry_ctx_switch(ptr %k, ptr %sp)
+        unreachable
+    }
+
+    define void @flurry_cont_yield(ptr %ctx, ptr %args, ptr %slot, i64 %bytes, i64 %op) nounwind {
+        %active = getelementptr %ctx, ptr %ctx, i32 0, i32 1
+        %k = load ptr, ptr %active
+        %valid = icmp ne ptr %k, null
+        br i1 %valid, label %save, label %trap
+    trap:
+        call void @llvm.trap()
+        unreachable
+    save:
+        %state = getelementptr %cont, ptr %k, i32 0, i32 10
+        %ap = getelementptr %cont, ptr %k, i32 0, i32 11
+        %yp = getelementptr %cont, ptr %k, i32 0, i32 12
+        %np = getelementptr %cont, ptr %k, i32 0, i32 13
+        %opid = getelementptr %cont, ptr %k, i32 0, i32 14
+        store ptr %args, ptr %ap
+        store ptr %slot, ptr %yp
+        store i64 %bytes, ptr %np
+        store i64 %op, ptr %opid
+        store atomic i32 1, ptr %state release, align 4
+        %root = getelementptr %cont, ptr %k, i32 0, i32 1
+        %sp = load ptr, ptr %root
+        call void @flurry_ctx_switch(ptr %k, ptr %sp)
+        ret void
+    }
+
+    define ptr @flurry_cont_args(ptr %k) nounwind {
+        %ap = getelementptr %cont, ptr %k, i32 0, i32 11
+        %args = load ptr, ptr %ap
+        ret ptr %args
+    }
+
+    define i64 @flurry_cont_operation(ptr %k) nounwind {
+        %p = getelementptr %cont, ptr %k, i32 0, i32 14
+        %op = load i64, ptr %p
+        ret i64 %op
+    }
+
+    define internal void @claim(ptr %k) nounwind {
+        %state = getelementptr %cont, ptr %k, i32 0, i32 10
+        %pair = cmpxchg ptr %state, i32 1, i32 0 acq_rel acquire
+        %won = extractvalue {i32, i1} %pair, 1
+        br i1 %won, label %ok, label %trap
+    trap:
+        call void @llvm.trap()
+        unreachable
+    ok:
+        ret void
+    }
+
+    define internal void @cancel(ptr %k, ptr %ctx) cold nounwind {
+        %inner = getelementptr %cont, ptr %k, i32 0, i32 9
+        %head = load ptr, ptr %inner
+        store ptr null, ptr %inner
+        call void @flurry_osdc_unwind(ptr %ctx, ptr %head, ptr null)
+        call void @retire(ptr %k)
+        ret void
+    }
+
+    define void @flurry_cont_abort(ptr %k, ptr %ctx) cold nounwind {
+    entry:
+        %flags = getelementptr %ctx, ptr %ctx, i32 0, i32 3
+        %old = atomicrmw or ptr %flags, i32 2 acq_rel
+        %already = and i32 %old, 2
+        %busy = icmp ne i32 %already, 0
+        br i1 %busy, label %done, label %start
+    start:
+        call void @claim(ptr %k)
+        call void @cancel(ptr %k, ptr %ctx)
+        %ignored = atomicrmw and ptr %flags, i32 -3 release
+        br label %done
+    done:
+        ret void
+    }
+
+    define void @flurry_abort_enter(ptr %ctx, ptr %payload) cold nounwind noreturn {
+    entry:
+        %flags = getelementptr %ctx, ptr %ctx, i32 0, i32 3
+        %old = atomicrmw or ptr %flags, i32 4 acq_rel
+        %prev = and i32 %old, 4
+        %busy = icmp ne i32 %prev, 0
+        br i1 %busy, label %fatal, label %record
+    record:
+        %ap = getelementptr %ctx, ptr %ctx, i32 0, i32 5
+        store ptr %payload, ptr %ap
+        %active = getelementptr %ctx, ptr %ctx, i32 0, i32 1
+        %k = load ptr, ptr %active
+        %running = icmp ne ptr %k, null
+        br i1 %running, label %handoff, label %root
+    handoff:
+        %state = getelementptr %cont, ptr %k, i32 0, i32 10
+        store atomic i32 3, ptr %state release, align 4
+        %rp = getelementptr %cont, ptr %k, i32 0, i32 1
+        %sp = load ptr, ptr %rp
+        call void @flurry_ctx_switch(ptr %k, ptr %sp)
+        unreachable
+    root:
+        %head = load ptr, ptr %ctx
+        call void @flurry_osdc_unwind(ptr %ctx, ptr %head, ptr null)
+        br label %fatal
+    fatal:
+        call void @llvm.trap()
+        unreachable
+    }
+    }
+}
+
+-- Each drive call rebinds the return stack. The caller's output address
+-- never becomes part of the suspended frame. The entry writes a stable
+-- B buffer; a normal completion copies B to the current resumer.
+fn drive() -> str {
+@builtin.str.raw {
+    define internal ptr @drive(ptr %k, ptr %out, ptr %ctx) nounwind {
+    entry:
+        %sp = load ptr, ptr %k
+        %rp = getelementptr %cont, ptr %k, i32 0, i32 1
+        call void @flurry_ctx_switch(ptr %rp, ptr %sp)
+        store ptr null, ptr %rp
+        %state = getelementptr %cont, ptr %k, i32 0, i32 10
+        %s = load atomic i32, ptr %state acquire, align 4
+        switch i32 %s, label %trap [i32 1, label %pending i32 2, label %done i32 3, label %abort]
+    pending:
+        ret ptr %k
+    done:
+        %bp = getelementptr %cont, ptr %k, i32 0, i32 4
+        %np = getelementptr %cont, ptr %k, i32 0, i32 5
+        %b = load ptr, ptr %bp
+        %n = load i64, ptr %np
+        call void @llvm.memcpy.p0.p0.i64(ptr %out, ptr %b, i64 %n, i1 false)
+        call void @retire(ptr %k)
+        ret ptr null
+    abort:
+        %ap = getelementptr %cont, ptr %k, i32 0, i32 9, i32 5
+        %payload = load ptr, ptr %ap
+        call void @cancel(ptr %k, ptr %ctx)
+        call void @flurry_abort_enter(ptr %ctx, ptr %payload)
+        unreachable
+    trap:
+        call void @llvm.trap()
+        unreachable
+    }
+
+    define ptr @flurry_cont_resume(ptr %k, ptr %value, ptr %out, ptr %ctx) nounwind {
+        call void @claim(ptr %k)
+        %yp = getelementptr %cont, ptr %k, i32 0, i32 12
+        %np = getelementptr %cont, ptr %k, i32 0, i32 13
+        %y = load ptr, ptr %yp
+        %n = load i64, ptr %np
+        call void @llvm.memcpy.p0.p0.i64(ptr %y, ptr %value, i64 %n, i1 false)
+        %next = call ptr @drive(ptr %k, ptr %out, ptr %ctx)
+        ret ptr %next
+    }
+
+    define ptr @flurry_cap_start(ptr %entry_fn, ptr %env, ptr %out, ptr %ctx, i64 %need, i64 %bn) nounwind {
+    entry:
+        %poolslot = getelementptr %ctx, ptr %ctx, i32 0, i32 2
+        %pool = load ptr, ptr %poolslot
+        %capacity = alloca i64, align 8
+        store i64 0, ptr %capacity
+        %zero = icmp eq i64 %need, 0
+        %want = select i1 %zero, i64 262144, i64 %need
+        %base = call ptr @flurry_stack_acquire(ptr %pool, i64 %want, ptr %capacity)
+        %null = icmp eq ptr %base, null
+        br i1 %null, label %oom, label %check
+    check:
+        %len = load i64, ptr %capacity
+        %small = icmp ult i64 %len, %want
+        %minimum = icmp ult i64 %len, 8192
+        %end = sub i64 %len, 4608
+        %outside = icmp ugt i64 %bn, %end
+        %low = ptrtoint ptr %base to i64
+        %high = add i64 %low, %len
+        %wraps = icmp ult i64 %high, %low
+        %bad_a = or i1 %small, %minimum
+        %bad_b = or i1 %outside, %wraps
+        %bad = or i1 %bad_a, %bad_b
+        br i1 %bad, label %release, label %build
+    release:
+        call void @flurry_stack_release(ptr %pool, ptr %base, i64 %len)
+        br label %oom
+    oom:
+        ret ptr inttoptr (i64 1 to ptr)
+    build:
+        %aligned = and i64 %high, -16
+        %record = sub i64 %aligned, 256
+        %k = inttoptr i64 %record to ptr
+        %buf = sub i64 %record, %bn
+        %top = and i64 %buf, -16
+        %b = inttoptr i64 %top to ptr
+        %sp = getelementptr i8, ptr %b, i64 -64
+        call void @llvm.memset.p0.i64(ptr %sp, i8 0, i64 64, i1 false)
+        call void @flurry_ctx_seed(ptr %sp, ptr %k, ptr @flurry_cont_entry)
+        store %cont zeroinitializer, ptr %k
+        store ptr %sp, ptr %k
+        %fn = getelementptr %cont, ptr %k, i32 0, i32 2
+        %ep = getelementptr %cont, ptr %k, i32 0, i32 3
+        %bp = getelementptr %cont, ptr %k, i32 0, i32 4
+        %nb = getelementptr %cont, ptr %k, i32 0, i32 5
+        %lo = getelementptr %cont, ptr %k, i32 0, i32 6
+        %sz = getelementptr %cont, ptr %k, i32 0, i32 7
+        %table = getelementptr %cont, ptr %k, i32 0, i32 8
+        %inner = getelementptr %cont, ptr %k, i32 0, i32 9
+        %active = getelementptr %ctx, ptr %inner, i32 0, i32 1
+        %owner = getelementptr %ctx, ptr %inner, i32 0, i32 2
+        %root_id = getelementptr %ctx, ptr %ctx, i32 0, i32 6
+        %id = load i64, ptr %root_id
+        %task_id = getelementptr %ctx, ptr %inner, i32 0, i32 6
+        %outer_ev = getelementptr %ctx, ptr %ctx, i32 0, i32 7
+        %envp = load ptr, ptr %outer_ev
+        %ev = getelementptr %ctx, ptr %inner, i32 0, i32 7
+        store ptr %entry_fn, ptr %fn
+        store ptr %env, ptr %ep
+        store ptr %b, ptr %bp
+        store i64 %bn, ptr %nb
+        store ptr %base, ptr %lo
+        store i64 %len, ptr %sz
+        store ptr %k, ptr %active
+        store i64 %id, ptr %task_id
+        store ptr %envp, ptr %ev
+        %custom = icmp ne ptr %pool, null
+        br i1 %custom, label %copy, label %run
+    copy:
+        %origin = load %pool, ptr %pool
+        store %pool %origin, ptr %table
+        store ptr %table, ptr %owner
+        br label %run
+    run:
+        %result = call ptr @drive(ptr %k, ptr %out, ptr %ctx)
+        ret ptr %result
     }
     }
 }

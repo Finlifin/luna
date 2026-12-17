@@ -1,0 +1,145 @@
+use backend.LlvmBackend;
+use std.prelude.*;
+use tests.{config, run}
+
+-- Separate ingress from the emitted runtime object. This exercises the
+-- public symbol ABI through the system linker at both codegen levels.
+fn harness() -> str {
+@builtin.str.raw {
+    @slot = internal global [65536 x i8] zeroinitializer, align 16
+    @trace = internal global i32 0
+    @returns = internal global i32 0
+    @table = internal global {ptr, ptr, ptr} {ptr @acquire, ptr @release, ptr @returns}
+    declare ptr @flurry_cap_start(ptr, ptr, ptr, ptr, i64, i64)
+    declare ptr @flurry_cont_resume(ptr, ptr, ptr, ptr)
+    declare void @flurry_cont_abort(ptr, ptr)
+    declare void @flurry_cont_yield(ptr, ptr, ptr, i64, i64)
+    declare ptr @flurry_cont_swap_pool(ptr, ptr)
+    declare i64 @flurry_cont_operation(ptr)
+    declare ptr @flurry_cont_args(ptr)
+    declare void @llvm.trap()
+
+    define ptr @acquire(ptr %pool, i64 %wanted, ptr %capacity) {
+        store i64 65536, ptr %capacity
+        %ok = icmp eq i64 %wanted, 65536
+        %slot = select i1 %ok, ptr @slot, ptr null
+        ret ptr %slot
+    }
+    define void @release(ptr %origin, ptr %base, i64 %bytes) {
+        %owned = icmp eq ptr %origin, @returns
+        %exact = icmp eq i64 %bytes, 65536
+        %same = icmp eq ptr %base, @slot
+        %both = and i1 %owned, %exact
+        %ok = and i1 %both, %same
+        br i1 %ok, label %done, label %invalid
+    invalid:
+        call void @llvm.trap()
+        unreachable
+    done:
+        %count = load i32, ptr %origin
+        %n = add i32 %count, 1
+        store i32 %n, ptr %origin
+        ret void
+    }
+
+    define coldcc void @destroy(ptr %frame, i32 %live, ptr %ctx) {
+        %n = load i32, ptr %frame
+        %t = load i32, ptr @trace
+        %a = mul i32 %t, 10
+        %b = add i32 %a, %n
+        store i32 %b, ptr @trace
+        ret void
+    }
+
+    define void @body(ptr %env, ptr %out, ptr %ctx) noinline {
+        %a = alloca i32, align 16
+        %b = alloca i32, align 16
+        store i32 1, ptr %a
+        store i32 2, ptr %b
+        %old = load ptr, ptr %ctx
+        %one = alloca [4 x ptr]
+        %two = alloca [4 x ptr]
+        %first = getelementptr ptr, ptr %one, i32 1
+        %first2 = getelementptr ptr, ptr %one, i32 2
+        %first3 = getelementptr ptr, ptr %one, i32 3
+        store ptr %old, ptr %one
+        store ptr @destroy, ptr %first
+        store ptr %a, ptr %first2
+        store i64 1, ptr %first3
+        %second = getelementptr ptr, ptr %two, i32 1
+        %second2 = getelementptr ptr, ptr %two, i32 2
+        %second3 = getelementptr ptr, ptr %two, i32 3
+        store ptr %one, ptr %two
+        store ptr @destroy, ptr %second
+        store ptr %b, ptr %second2
+        store i64 1, ptr %second3
+        store ptr %two, ptr %ctx
+        %x = alloca i32
+        %y = alloca i32
+        call void @flurry_cont_yield(ptr %ctx, ptr %a, ptr %x, i64 4, i64 111)
+        call void @flurry_cont_yield(ptr %ctx, ptr %b, ptr %y, i64 4, i64 222)
+        %v = load i32, ptr %x
+        %w = load i32, ptr %y
+        %sum = add i32 %v, %w
+        store i32 %sum, ptr %out
+        store ptr %old, ptr %ctx
+        ret void
+    }
+
+    define i32 @main() {
+        %ctx = alloca [8 x ptr], align 64
+        store [8 x ptr] zeroinitializer, ptr %ctx
+        %a = alloca i32
+        %b = alloca i32
+        %c = alloca i32
+        %x = alloca i32
+        %y = alloca i32
+        store i32 19, ptr %x
+        store i32 24, ptr %y
+        %k = call ptr @flurry_cap_start(ptr @body, ptr null, ptr %a, ptr %ctx, i64 0, i64 4)
+        %first = call i64 @flurry_cont_operation(ptr %k)
+        %arg = call ptr @flurry_cont_args(ptr %k)
+        %addr = ptrtoint ptr %arg to i64
+        %low = and i64 %addr, 15
+        %aligned = icmp eq i64 %low, 0
+        %k2 = call ptr @flurry_cont_resume(ptr %k, ptr %x, ptr %b, ptr %ctx)
+        %second = call i64 @flurry_cont_operation(ptr %k2)
+        %k3 = call ptr @flurry_cont_resume(ptr %k2, ptr %y, ptr %c, ptr %ctx)
+        %value = load i32, ptr %c
+        %g1 = icmp eq i64 %first, 111
+        %g2 = icmp eq i64 %second, 222
+        %g3 = icmp eq i32 %value, 43
+        %g4 = icmp eq ptr %k3, null
+        %old = call ptr @flurry_cont_swap_pool(ptr %ctx, ptr @table)
+        %failed = call ptr @flurry_cap_start(ptr @body, ptr null, ptr %a, ptr %ctx, i64 131072, i64 4)
+        %oom = icmp eq ptr %failed, inttoptr (i64 1 to ptr)
+        %pending = call ptr @flurry_cap_start(ptr @body, ptr null, ptr %b, ptr %ctx, i64 65536, i64 4)
+        %restore = call ptr @flurry_cont_swap_pool(ptr %ctx, ptr %old)
+        store {ptr, ptr, ptr} zeroinitializer, ptr @table
+        call void @flurry_cont_abort(ptr %pending, ptr %ctx)
+        %count = load i32, ptr @returns
+        %trace = load i32, ptr @trace
+        %released = icmp eq i32 %count, 1
+        %lifo = icmp eq i32 %trace, 21
+        %a1 = and i1 %g1, %g2
+        %a2 = and i1 %g3, %g4
+        %a3 = and i1 %released, %lifo
+        %a4 = and i1 %aligned, %oom
+        %j1 = and i1 %a1, %a2
+        %j2 = and i1 %a3, %a4
+        %ok = and i1 %j1, %j2
+        %status = select i1 %ok, i32 0, i32 1
+        ret i32 %status
+    }
+    }
+}
+
+test nested_suspension_and_out_of_stack_drop_chain {
+    let backend = LlvmBackend.open().unwrap();
+    for mode in 0u8..2u8 {
+        let cfg = config(2u8 * mode, .native_object);
+        let rt = backend.compile_cont_runtime(cfg.ref).unwrap();
+        let caller = backend.compile(harness(), cfg.ref).unwrap();
+        std.panic.assert_eq(run(caller.as_slice(), .runtime = rt.as_slice()), 0i32);
+    }
+}
