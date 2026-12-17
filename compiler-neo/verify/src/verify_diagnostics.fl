@@ -1,0 +1,47 @@
+{-
+    Error variants carry exact body sites. Only the outer driver emits,
+    so speculative SCC rounds never duplicate a diagnostic.
+-}
+use luna_base.{CompilerDiag, DiagCode, DiagSpan, ItemRelSpan, emit_diag}
+use luna_body_ir.{BodyIr, ExprId}
+use luna_fcu.Fcu;
+use passes.VerifyErr;
+use std.prelude.*;
+
+fn describe(e: VerifyErr) -> Tuple<u16, ?ExprId, str> {
+    e match {
+        .FootprintExceeded(id) => (7301u16, id, "memory operation exceeds the declared outcomes"),
+        .UseAfterKill(id) => (7302u16, id, "view refers to a resource invalidated on this path"),
+        .LayoutInvalidated(id) => (7303u16, id, "layout changed after the interior view was created"),
+        .UndeclaredReachability(id) => (7304u16, id, "returned view has an undeclared parameter dependency"),
+        .ReadOnlyWrite(id) => (7305u16, id, "cannot write through a constant storage view"),
+        .StackEscape(id) => (7306u16, id, "address of local storage escapes its lifetime"),
+        .SeparationUnproven(id) => (7307u16, id, "argument views are not proven separated"),
+        .TraitContract(id) => (7308u16, id, "method effects exceed the interface contract"),
+        .MemoryBudgetExceeded(id) => (7309u16, id, "memory analysis exceeded its work budget"),
+        .SccBudgetExceeded => (7309u16, null, "recursive summaries did not converge within sixteen rounds"),
+        .CfgMalformed => (7309u16, null, "invalid frozen body or control flow"),
+        .MissingWitness => (7407u16, null, "cleanup requires a frozen Drop witness"),
+        .UseAfterMove(id) => (7402u16, id, "use of moved or partially moved value"),
+        .UnconsumedLinear(id) => (7409u16, id, "linear value must be consumed exactly once on every path"),
+        .LinearAcrossEffect(id) => (7409u16, id, "live linear value crosses a possibly non-returning effect"),
+        .PurityViolation(id) => (7501u16, id, "body does not satisfy its declared purity"),
+        .InvalidArithmetic(id) => (7503u16, id, "arithmetic or bounds check is known to fail"),
+        .InvalidTextRegion(id) => (7505u16, id, "text view outlives its backing region"),
+    }
+}
+
+fn diagnostic(fc: *Fcu<>, body: *BodyIr<>, e: VerifyErr) -> #emit_diag VerifyErr {
+    let source? = fc.decls.source(body.owner.*) else { return e; }
+    let (code, site, message) = describe(e);
+    var rel = ItemRelSpan.SYNTHETIC;
+    if site is id? do {
+        if id.index() < body.spans_slice().len() {
+            rel = body.spans_slice()[id.index()].*;
+        }
+    }
+    let (start, n) = rel.to_file_range(source.byte_origin).unwrap_or((source.byte_origin, 0u32));
+    let span = DiagSpan.new(source.file, start, n, .expansion = rel.expansion_id());
+    emit_diag(CompilerDiag<>.new(DiagCode.new(code), .error_sev, span, message))#;
+    e
+}

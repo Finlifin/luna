@@ -14,5 +14,7 @@ pub use affine_cleanup.{CleanupPlan, verify_affine_cleanup}
 use flow_tests;
 pub use memory_effects.{MemoryEffects, verify_memory_effects}
 use memory_tests;
+pub use pipeline.{verify_fn_unit, verify_group}
 pub use purity_stack.{Certification, StackBoundKind, verify_purity_and_stack}
 pub use text_regions.{TextFlow, verify_text_regions}
+use pipeline_tests;

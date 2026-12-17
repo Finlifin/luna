@@ -1,0 +1,117 @@
+{-
+    Drive the actual effectful API with isolated FCUs. No member in
+    these groups has a published verification result before solving.
+-}
+use luna_base.{DeclId, Digest128, SymId, TargetSpec, emit_diag}
+use luna_body_ir.{BodyIr, BodyIrBuilder, ExprId, LocalMeta, RawOp, pack2}
+use luna_fcu.{Fcu, FnVerificationSummary, PerThread}
+use luna_pool.{RawTermTag, TermId, TypeId, TypeRef}
+use luna_resolution.ImplOverlay;
+use passes.VerifyErr;
+use pipeline.{verify_fn_unit, verify_group}
+use std.prelude.*;
+
+fn u32_ty() -> TypeRef = TypeRef.pure_core(TermId.TY_U32);
+
+fn param(t: TypeRef) -> LocalMeta = LocalMeta { name: SymId.EMPTY, ty: t, is_param: true, is_env_param: false, is_comptime: false, is_mutable: false }
+
+test sealed_leaf_certificate_checks_stack_and_proves_totality {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let decl = fc.ref.decls.add(.exported = true);
+    var pt = PerThread<fc.ref>.new(0u8);
+    var overlay = ImplOverlay<>.new();
+    var b = BodyIrBuilder<>.new(decl);
+    let p = b.push_local(param(u32_ty())).unwrap();
+    let value = b.local_read(p).unwrap();
+    let body = b.finish(value).unwrap();
+    let result = verify_fn_unit(pt.ref, decl, body.ref, overlay.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected diagnostic"),
+    }
+    let out = result.unwrap();
+    let s = out.summary;
+    let flags = s.flags;
+    std.panic.assert_eq(Type.size_of(FnVerificationSummary), 96usize);
+    std.panic.assert(flags.terminates and flags.no_trap_or_unwind and flags.affine_once_verified);
+    std.panic.assert_eq(s.purity, 5u8);
+    std.panic.assert_eq(s.stack_bound_kind, 1u8);
+    std.panic.assert_eq(s.stack_bytes, 8u32);
+    std.panic.assert_eq(s.contract_boundary, 1u8);
+    std.panic.assert_eq(s.words(out.extra_words.as_slice(), 2usize).unwrap().len(), 1usize);
+    std.panic.assert(s.summary_hash != Digest128.ZERO);
+    std.panic.assert_eq(s.seal(fc.ref.pool, out.extra_words.as_slice()).unwrap().summary_hash, s.summary_hash);
+}
+
+fn recursive(n: usize, impure: bool) -> !VerifyErr usize {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var pt = PerThread<fc.ref>.new(0u8);
+    var overlay = ImplOverlay<>.new();
+    var ids = Vec<DeclId>.new();
+    for _ in 0usize..n {
+        ids.push(fc.ref.decls.add());
+    }
+    var bodies = Vec<BodyIr<>>.new();
+    for i in 0usize..n {
+        let next = ids.get((i + 1usize) % n).unwrap();
+        var b = BodyIrBuilder<>.new(ids.get(i).unwrap());
+        let callee = b.push_expr(RawOp.FUNCTION, next.raw_u32().as(u64), u32_ty());
+        let call = b.call(callee, Slice<ExprId>.empty(), u32_ty()).unwrap();
+        let root = if i == 0usize and impure {
+            let ptr = TypeRef.pure_core(fc.ref.pool.alloc_term(RawTermTag.POINTER, TermId.TY_U32.raw_u32()));
+            let addr = b.push_expr(RawOp.STATIC_ADDRESS, next.raw_u32().as(u64), ptr);
+            let read = b.push_expr(RawOp.READ_PTR, addr.raw_u32().as(u64), u32_ty());
+            let statements = [call];
+            b.block(statements.as_slice(), read, u32_ty()).unwrap()
+        } else {
+            call
+        }
+        bodies.push(b.finish(root).unwrap());
+    }
+    var views = Vec<*BodyIr<>>.new();
+    for i in 0usize..bodies.len() {
+        views.push(bodies.get_ref(i).unwrap());
+    }
+    let result = verify_group(pt.ref, views.as_slice(), overlay.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected diagnostic"),
+    }
+    let outputs = result!;
+    for i in 0usize..outputs.len() {
+        let summary = outputs[i].summary.*;
+        let f = summary.flags;
+        std.panic.assert(not f.terminates);
+        std.panic.assert_eq(summary.stack_bound_kind, 0u8);
+        std.panic.assert_eq(summary.purity, impure.select(2u8, 4u8));
+        std.panic.assert_eq(summary.footprint.is_empty(), not impure);
+    }
+    outputs.len()
+}
+
+test private_mutual_recursion_converges_without_willreturn {
+    std.panic.assert_eq(recursive(2usize, false).unwrap(), 2usize);
+    std.panic.assert_eq(recursive(3usize, true).unwrap(), 3usize);
+}
+
+test private_summary_fixpoint_has_strict_round_budget {
+    std.panic.assert(recursive(18usize, true) matches error VerifyErr.SccBudgetExceeded);
+}
+
+test pure_declaration_rejects_reads_from_mutable_storage {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let decl = fc.ref.decls.add(.exported = true);
+    let pool = fc.ref.pool;
+    let ptr = pool.alloc_term(RawTermTag.POINTER, TermId.TY_U32.raw_u32());
+    let fn_words = [TermId.TY_U32.raw_u32(), 1u32, ptr.raw_u32(), 2u32];
+    let sig = pool.intern(RawTermTag.FUNCTION, 0u32, fn_words.as_slice());
+    let pure_sig = pool.alloc_term(RawTermTag.PURE_FUNCTION, sig.raw_u32());
+    std.panic.assert(fc.ref.decls.set_signature(decl, TypeId.from_term(pool, pure_sig).unwrap()));
+    var pt = PerThread<fc.ref>.new(0u8);
+    var overlay = ImplOverlay<>.new();
+    var b = BodyIrBuilder<>.new(decl);
+    let param_idx = b.push_local(param(TypeRef.pure_core(ptr))).unwrap();
+    let p = b.local_read(param_idx).unwrap();
+    let root = b.push_expr(RawOp.READ_PTR, p.raw_u32().as(u64), u32_ty());
+    let body = b.finish(root).unwrap();
+    let result = verify_fn_unit(pt.ref, decl, body.ref, overlay.ref)# {
+        emit_diag(_) => std.panic.panic("no file in this isolated FCU"),
+    }
+    std.panic.assert(result matches error VerifyErr.PurityViolation(_));
+}

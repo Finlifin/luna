@@ -109,13 +109,13 @@ struct PrivateGroup {
     order: Vec<Component>,
 }
 
-fn private_group(fc: *Fcu<>, bodies: Slice<BodyIr<>>) -> !VerifyErr PrivateGroup {
+fn private_group(fc: *Fcu<>, bodies: Slice<*BodyIr<>>) -> !VerifyErr PrivateGroup {
     var indices = HashMap<DeclId, usize>.new();
     var graph = Graph<DeclId, ExprId>.new();
     var owners = Vec<DeclId>.new();
     var module: ?u32 = null;
     for i in 0usize..bodies.len() {
-        let id = bodies[i].owner.*;
+        let id = bodies[i].*.owner.*;
         return error VerifyErr.CfgMalformed while boundary(fc, id);
         let m = fc.decls.metadata(id).ok_or(VerifyErr.CfgMalformed)!.module;
         return error VerifyErr.CfgMalformed while module.is_some() and module != m;
@@ -125,7 +125,7 @@ fn private_group(fc: *Fcu<>, bodies: Slice<BodyIr<>>) -> !VerifyErr PrivateGroup
         let _ = graph.add_node(id);
     }
     for i in 0usize..bodies.len() {
-        let body = bodies[i];
+        let body = bodies[i].*;
         for j in 0usize..body.expr_count() {
             let id = ExprId.new(j.as(u32)).unwrap();
             let call = Call.read(body, id)!;
