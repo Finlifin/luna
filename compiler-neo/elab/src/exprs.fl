@@ -8,7 +8,7 @@ use input.UnitInput;
 use luna_base.{CompilerDiag, DeclId, DiagCode, ItemRelSpan, SymId, emit_diag}
 use luna_body_ir.{ExprId, LocalIdx, LocalMeta, RawOp}
 use luna_fcu.{Fcu, PerThread}
-use luna_hir.{HirExprTag, HirNode, HirNodeId}
+use luna_hir.{HirExprTag, HirNode, HirNodeId, HirOwnerRecord}
 use luna_pool.{RawTermTag, TermId, TypeRef}
 use std.prelude.*;
 use unit_elab.{ElabErr, UnitElab}
@@ -144,6 +144,11 @@ impl Expressions<fc> where quote fc: *Fcu {
         self.coerce(self.node(id), value, required)
     }
 
+    fn check_owner(*self, owner: HirOwnerRecord, id: HirNodeId, result: ?TypeRef) -> !ElabErr ExprId {
+        infra_contracts.lower(self, owner)!;
+        self.body_result(id, result)
+    }
+
     fn synth(*self, id: HirNodeId, want: ?TypeRef) -> !ElabErr ExprId {
         let n = self.node(id);
         let tag = self.kind(id);
@@ -212,7 +217,7 @@ fn elaborate_body(pt: *PerThread<fc>, input: UnitInput, unit: *UnitElab<>) -> #e
     }
     var state = Expressions<
         fc> { pt: pt, input: input, unit: unit, returns: result, site: id, unreachable: Vec<HirNodeId>.new(), frames: Vec<Frame>.new() }
-    let value = state.body_result(id, result)! {
+    let value = state.check_owner(owner, id, result)! {
         err => {
             let (code, message) = failure(err);
             let span = input.span(state.site);

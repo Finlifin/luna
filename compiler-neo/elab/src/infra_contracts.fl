@@ -1,0 +1,230 @@
+{-
+    Keep type propositions in PTC, using the exact same declaration
+    binding as trait and associated projections. Runtime predicates and
+    memory effects instead own ordinary typed rows in the frozen body.
+-}
+use exprs.{Expressions, ty}
+use infra_binders.has;
+use infra_impls.trait_head;
+use input.UnitInput;
+use luna_base.{DeclId, ExtraSlice, StagePhase}
+use luna_body_ir.{BodyContracts, BodyOperand, ExprId, RawOp, pack2, pack_sub}
+use luna_fcu.Fcu;
+use luna_hir.{HirNodeId, HirOwnerRecord}
+use luna_pool.{TermId, TypeRef}
+use sigs.Binder;
+use std.prelude.*;
+use unit_elab.{ElabErr, UnitElab}
+
+fn op(file: UnitInput, node: HirNodeId) -> str where quote fc: *Fcu {
+    let token? = file.hir.node(node).unwrap().token else { return ""; }
+    fc.strings.get(token).unwrap_or("")
+}
+
+fn is_proposition(file: UnitInput, id: HirNodeId) -> bool where quote fc: *Fcu {
+    let hir = file.hir;
+    let .expr(e) = hir.element(id).unwrap() else { return false; }
+    return false while hir.expr_tag(e) != .binary;
+    let text = op<fc>(file, id);
+    return true while text == ":-";
+    return false while text != "==" and text != "!=";
+    let left? = hir.child(id, 0usize) else { return false; }
+    let .expr(sub) = hir.element(left).unwrap() else { return false; }
+    let kind = hir.expr_tag(sub).unwrap();
+    kind matches .resolved_clause_param or .ty_ptr or .ty_opt or .ty_fn or .ty_lift or .ty_self or .ty_dyn or .ty_nf_fn
+}
+
+fn assumption(b: *Binder, unit: *UnitElab<>, subject: TermId, request: HirNodeId, phase: StagePhase) -> !ElabErr void {
+    var args = Vec<TermId>.new();
+    let iface = trait_head(b, request, args.ref)!;
+    let t = TypeRef.pure_core(subject);
+    var actual = Vec<TypeRef>.new();
+    for i in 0usize..args.len() {
+        actual.push(TypeRef.pure_core(args.get(i).unwrap()));
+    }
+    let range = unit.ptc.arguments(actual.as_slice());
+    unit.ptc.assume(.trait_sat { subject: t, trait_decl: iface, args: range, phase: phase });
+
+    -- A nonempty argument packet is scoped in PTC. It cannot be used as
+    -- an unqualified overlay assumption for a different instantiation.
+    if args.is_empty() {
+        let n = unit.overlay.assumption_count().as(u32);
+        unit.overlay.push_assumption(luna_resolution.CallerAssumption { assumption_id: n, subject: t, trait_decl: iface, phase: phase });
+    }
+}
+
+fn bind(unit: *UnitElab<>, file: UnitInput, decl: DeclId) -> !ElabErr void where quote fc: *Fcu {
+    var b = Binder.open(fc, file, decl)!;
+    let row = b.owner;
+    let hir = file.hir;
+    let phase: StagePhase = if row.modifiers.is_comptime { .comptime_phase } else { .runtime_phase }
+    for i in 0usize..hir.node(row.node).unwrap().children.len_usize() {
+        let child = b.child(row.node, i)!;
+        let node = hir.node(child).unwrap();
+        if node.element matches .clause(.clause_parameter) {
+            continue while not has(node.flags, 1024u16);
+            let subject? = b.binding(node.name.ok_or(ElabErr.InvalidType)!)! else { return error ElabErr.InvalidType; }
+            let iface = b.child(child, 0usize)!;
+            assumption(b.ref, unit, subject, iface, phase)!;
+            continue;
+        }
+        continue while not (node.element matches .clause(.requires_clause));
+        for j in 0usize..node.children.len_usize() {
+            let id = b.child(child, j)!;
+            continue while not is_proposition<fc>(file, id);
+            let x = b.resolve(b.child(id, 0usize)!)!;
+            let target = b.child(id, 1usize)!;
+            op<fc>(file, id) match {
+                ":-" => assumption(b.ref, unit, x, target, phase)!,
+                "==" => {
+                    let y = b.resolve(target)!;
+                    if fc.pool.sort(x) == .ty {
+                        unit.ptc.assume(.ty_eq(x, y));
+                    } else {
+                        unit.ptc.assume(.val_eq(x, y));
+                    }
+                },
+                "!=" => unit.ptc.assume(.ty_neq(x, b.resolve(target)!)),
+                _ => return error ElabErr.Unsupported,
+            }
+        }
+    }
+}
+
+fn view(state: *Expressions<fc>, id: HirNodeId) -> !ElabErr ExprId where quote fc: *Fcu {
+    let row = state.node(id);
+    let m = ty(TermId.TY_MEMORY_VIEW);
+    if state.kind(id) == .symbol {
+        let key? = row.name else { return error ElabErr.InvalidExpression; }
+        let root = fc.strings.get(key).unwrap_or("") match {
+            "constant" => 0u32,
+            "heap" => 1u32,
+            "local" => 2u32,
+            "global" => 3u32,
+            "tls" => 4u32,
+            "external" => 5u32,
+            _ => return error ElabErr.InvalidExpression,
+        }
+        return state.emit(row, RawOp.MEM_SPEC_NULLARY, pack_sub(0u8, root), m);
+    }
+    let value = state.check(id, null)!;
+    let t = state.value_type(value);
+    return value while t == m;
+    return error ElabErr.InvalidType while fc.pool.tag_of(t.core) != luna_pool.RawTermTag.POINTER;
+    state.emit(row, RawOp.MEM_SPEC_UNARY, pack_sub(0u8, value.raw_u32()), m)
+}
+
+fn atomic_effect(state: *Expressions<fc>, id: HirNodeId, kind: u32, x: u32, y: u32) -> !ElabErr ExprId where quote fc: *Fcu {
+    let operands = [BodyOperand.word(x), .word(y)];
+    state
+        .unit
+        .*
+        .body
+        .packet_expr(RawOp.MEM_EFFECT_ATOMIC, .word(kind), operands.as_slice(), ty(TermId.TY_MEMORY_EFFECT), .span = state.node(id).span)! {
+        _ => return error ElabErr.InvalidExpression,
+    }
+}
+
+fn effect_word(state: *Expressions<fc>, id: HirNodeId, depth: u32) -> !ElabErr ExprId where quote fc: *Fcu {
+    return error ElabErr.BudgetExhausted while depth >= 128u32;
+    let n = state.node(id);
+    let result = ty(TermId.TY_MEMORY_EFFECT);
+    if state.kind(id) == .binary and op<fc>(state.input.*, id) == "and" {
+        let a = effect_word(state, state.child(n, 0usize)!, depth + 1u32)!;
+        let b = effect_word(state, state.child(n, 1usize)!, depth + 1u32)!;
+        return state.emit(n, RawOp.MEM_EFFECT_JOIN, pack2(a.raw_u32(), b.raw_u32()), result);
+    }
+    return state.check(id, result) while state.kind(id) != .call;
+    let head = state.child(n, 0usize)!;
+    return state.check(id, result) while state.kind(head) != .path;
+    let key? = state.node(head).name else { return error ElabErr.UnknownName; }
+    let name = fc.strings.get(key).unwrap_or("");
+    let kind = name match {
+        "read" or "modify" => 0u32,
+        "write" => 1u32,
+        "kill" => 2u32,
+        "move" => 3u32,
+        "connect" => 4u32,
+        "system" => 5u32,
+        "empty" => 6u32,
+        _ => return state.check(id, result),
+    }
+    let count = n.children.len_usize() - 1usize;
+    if kind >= 5u32 {
+        return error ElabErr.InvalidCall while count != 0usize;
+        return atomic_effect(state, id, kind, u32.MAX, u32.MAX);
+    }
+    return error ElabErr.InvalidCall while count == 0usize;
+    if kind == 4u32 {
+        return error ElabErr.InvalidCall while count != 2usize;
+        let x = view(state, state.child(n, 1usize)!)!;
+        let y = view(state, state.child(n, 2usize)!)!;
+        return atomic_effect(state, id, kind, x.raw_u32(), y.raw_u32());
+    }
+    var views = Vec<BodyOperand>.new();
+    for i in 0usize..count {
+        views.push(.expr(view(state, state.child(n, i + 1usize)!)!));
+    }
+    let merged = if count == 1usize {
+        let .expr(x) = views.get(0usize).unwrap() else { return error ElabErr.InvalidType; }
+        x
+    } else {
+        state.unit.*.body.packet_expr(RawOp.MEM_VIEW_UNION, .word(count.as(u32)), views.as_slice(), ty(TermId.TY_MEMORY_VIEW), .span = n.span)! {
+            _ => return error ElabErr.InvalidExpression,
+        }
+    }
+    let start = atomic_effect(state, id, kind, merged.raw_u32(), u32.MAX)!;
+    return start while name != "modify";
+    let write = atomic_effect(state, id, 1u32, merged.raw_u32(), u32.MAX)!;
+    state.emit(n, RawOp.MEM_EFFECT_JOIN, pack2(start.raw_u32(), write.raw_u32()), result)
+}
+
+fn lower(state: *Expressions<fc>, owner: HirOwnerRecord) -> !ElabErr void where quote fc: *Fcu {
+    let file = state.input.*;
+    let h = file.hir;
+    var pre = Vec<ExprId>.new();
+    var post = Vec<ExprId>.new();
+    var effects = Vec<ExprId>.new();
+    let root = h.node(owner.node).unwrap();
+    for i in 0usize..root.children.len_usize() {
+        let child = h.child(owner.node, i).unwrap();
+        let n = h.node(child).unwrap();
+        let .clause(role) = n.element else { continue; }
+        continue while not (role matches .requires_clause or .ensures_clause or .outcomes_clause);
+        for j in 0usize..n.children.len_usize() {
+            let item = h.child(child, j).unwrap();
+            if role == .outcomes_clause {
+                effects.push(effect_word(state, item, 0u32)!);
+                continue;
+            }
+            continue while role == .requires_clause and is_proposition<fc>(file, item);
+            let term = state.check(item, ty(TermId.TY_BOOL))!;
+            if role == .requires_clause {
+                pre.push(term);
+            } else {
+                post.push(term);
+            }
+        }
+    }
+    return while pre.is_empty() and post.is_empty() and effects.is_empty();
+    let body = state.unit.*.body;
+    var contracts = BodyContracts.EMPTY;
+    if not pre.is_empty() {
+        contracts.requires_exprs = body.push_exprs(pre.as_slice())! {
+            _ => return error ElabErr.InvalidExpression,
+        }
+    }
+    if not post.is_empty() {
+        contracts.ensures_exprs = body.push_exprs(post.as_slice())! {
+            _ => return error ElabErr.InvalidExpression,
+        }
+    }
+    if not effects.is_empty() {
+        contracts.outcomes_exprs = body.push_exprs(effects.as_slice())! {
+            _ => return error ElabErr.InvalidExpression,
+        }
+    }
+    body.set_contracts(contracts)! {
+        _ => return error ElabErr.InvalidExpression,
+    }
+}

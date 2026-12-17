@@ -161,6 +161,7 @@ fn bind_parameters(input: UnitInput, unit: *UnitElab<>) -> !ElabErr void where q
     let hir = input.hir;
     let root = hir.node(item.node).unwrap();
     ingest.register_protocols<fc>(input, unit);
+    infra_contracts.bind<fc>(unit, input, decl)!;
     let saved = fc.signature(decl)! {
         _ => return error ElabErr.InvalidDeclaration,
     }

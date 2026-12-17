@@ -131,3 +131,36 @@ test variadic_collector_keeps_ordinary_value_and_head {
     std.panic.assert_eq(fc.ref.pool.extra_word(list, 3usize), TermId.TY_I32.raw_u32());
     std.panic.assert_eq(fc.ref.pool.extra_word(list, 4usize), TermId.TY_U64.raw_u32());
 }
+
+test requirements_enter_only_their_own_semantic_domain {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let hir =
+        frontend(
+            "pub trait Mark {} pub fn relay(x:T) -> T where T :- Mark, requires T != u32 { x } pub pure comptime fn bound(x:u32) -> u32 where requires x < 30u32, ensures x < 32u32 { x + 1 } pub fn borrow(x:*u32) -> *u32 where outcomes modify(x) and read(.heap) and kill(.external) and system() { x }",
+            fc.ref.strings,
+        );
+    let input = UnitInput.new(hir.ref, ingest_file(fc.ref, hir.ref)).unwrap();
+    var pt = PerThread<fc.ref>.new(0u8);
+    register(input, pt.ref);
+    let relay = find(fc.ref, input, "relay");
+    var unit = UnitElab<>.new(relay);
+    sigs.bind_parameters<fc.ref>(input, unit.ref).unwrap();
+    std.panic.assert_eq(unit.ref.overlay.assumption_count(), 1usize);
+    let t = unit.result.unwrap().core;
+    std.panic.assert(unit.ref.ptc.prove(.ty_neq(t, TermId.TY_U32), .pool = fc.ref.pool) matches .proved(_));
+    let bounded = find(fc.ref, input, "bound");
+    let checked = freeze.elaborate_fn_body(pt.ref, input, bounded)# {
+        emit_diag(_) => std.panic.panic("unexpected predicate diagnostic"),
+    }
+    let body = checked.unwrap();
+    std.panic.assert_eq(body.contracts.requires_exprs.len, 1u32);
+    std.panic.assert_eq(body.contracts.ensures_exprs.len, 1u32);
+    std.panic.assert_eq(body.contracts.outcomes_exprs.len, 0u32);
+    let borrow = find(fc.ref, input, "borrow");
+    let access = freeze.elaborate_fn_body(pt.ref, input, borrow)# {
+        emit_diag(_) => std.panic.panic("unexpected memory effect diagnostic"),
+    }
+    let effects = access.unwrap();
+    std.panic.assert_eq(effects.contracts.outcomes_exprs.len, 1u32);
+    std.panic.assert_eq(effects.contracts.requires_exprs.len, 0u32);
+}
