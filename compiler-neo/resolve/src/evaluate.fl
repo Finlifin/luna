@@ -1,0 +1,282 @@
+{-
+    Evaluate the reachable manifest constant graph from a parsed file. Expressions
+    transition from unseen to visiting to computed, so cycles fail and shared
+    constants are evaluated once. Only pure manifest expressions are accepted.
+-}
+use literals.integer;
+use luna_base.{ExtraSlice, StringPool, SymId, emit_diag}
+use luna_lex.{LexErr, TokenId, TokenKind, TokenStream, decode_string_literal, tokenize_file}
+use luna_syntax.{AstId, AstTag, AstTree, parse_file}
+use manifest.ManifestErr;
+use ordered_map.OrderedMap;
+use source_map.{FileId, SourceMap}
+use std.prelude.*;
+use values.{Document, Member, Value}
+
+enum State {
+    visiting,
+    computed(Value),
+}
+
+derive Clone, Copy for State;
+
+struct Evaluator where quote map: *SourceMap, quote file: FileId {
+    doc: *Document,
+    ast: *AstTree<map, file>,
+    constants: OrderedMap<SymId, AstId>,
+    states: OrderedMap<AstId, State>,
+}
+
+fn scan(strings: *StringPool<>, errors: *bool) -> !LexErr TokenStream<map, file> where quote map: *SourceMap, quote file: FileId {
+    tokenize_file<map, file>(strings)# {
+        emit_diag(d) => {
+            errors.* = errors.* or d.severity == .error_sev;
+        },
+    }
+}
+
+fn parse(
+    tokens: *TokenStream<map, file>,
+    strings: *StringPool<>,
+    errors: *bool,
+) -> AstTree<map, file> where quote map: *SourceMap, quote file: FileId {
+    parse_file(tokens, strings)# {
+        emit_diag(d) => {
+            errors.* = errors.* or d.severity == .error_sev;
+        },
+    }
+}
+
+fn evaluate(source: str, path: str) -> !ManifestErr Document {
+    var doc = Document.new();
+    evaluate_into(source, path, doc.ref)!;
+    doc
+}
+
+fn evaluate_into(source: str, path: str, doc: *Document) -> !ManifestErr void {
+    var map = SourceMap<>.new();
+    let file = map.add(path, source)! {
+        _ => return error ManifestErr.ParseFailed,
+    }
+
+    var errors = false;
+    var tokens = scan<map.ref, file>(doc.strings, errors.ref)! {
+        _ => return error ManifestErr.ParseFailed,
+    }
+    var ast = parse(tokens.ref, doc.strings, errors.ref);
+    return error ManifestErr.ParseFailed while errors;
+    var evaluator = Evaluator<
+        map.ref,
+        file> { doc: doc, ast: ast.ref, constants: OrderedMap<SymId, AstId>.new(), states: OrderedMap<AstId, State>.new() }
+    evaluator.run()!;
+}
+
+impl Evaluator<map, file> where quote map: *SourceMap, quote file: FileId {
+    fn run(*self) -> !ManifestErr void {
+        let count = self.ast.*.top_levels().len();
+        var root: ?SymId = null;
+        for i in 0usize..count {
+            let node = self.ast.*.top_levels()[i].node.*;
+            continue while self.ast.*.tag(node) != AstTag.item_const;
+            let key = self.name(node)!;
+            let expr? = self.ast.*.body(node) else { return error ManifestErr.ParseFailed; }
+            let old = self.constants.insert(key, expr);
+            return error ManifestErr.ParseFailed while old.is_some();
+            let name = self.doc.*.text(key);
+            continue while name != "PACKAGE" and name != "UMBRELLA";
+            return error ManifestErr.ParseFailed while root.is_some() or self.ast.*.visibility(node) != .public;
+            root = key;
+            self.doc.*.is_package.* = name == "PACKAGE";
+        }
+        let id? = root else { return error ManifestErr.ParseFailed; }
+        let value = self.compute(self.constants.get(id).unwrap())!;
+        self.doc.*.root.* = value.object_range()!;
+    }
+
+    fn value(*self, node: AstId) -> !ManifestErr Value {
+        let .computed(v)? = self.states.get(node) else { return error ManifestErr.ParseFailed; }
+        v
+    }
+
+    fn referenced(*self, node: AstId) -> !ManifestErr AstId {
+        self.constants.get(self.name(node)!).ok_or(ManifestErr.ParseFailed)
+    }
+
+    -- Each expression is scheduled in postorder. This avoids growing the host
+    -- stack for long acyclic reference chains.
+    fn compute(*self, root: AstId) -> !ManifestErr Value {
+        var stack = Vec<Tuple<AstId, bool>>.new();
+        stack.push((root, false));
+        while not stack.is_empty() {
+            let (node, closing) = stack.pop().unwrap();
+            if closing {
+                let result = self.eval(node)!;
+                let _ = self.states.insert(node, State.computed(result));
+                continue;
+            }
+            self.states.get(node) match {
+                .computed(_)? => continue,
+                .visiting? => return error ManifestErr.CyclicConstant,
+                null => {},
+            }
+            let _ = self.states.insert(node, State.visiting);
+            stack.push((node, true));
+            if self.ast.*.tag(node) == AstTag.expr_ident {
+                stack.push((self.referenced(node)!, false));
+                continue;
+            }
+            let count = self.ast.*.child_count(node);
+            for i in 0usize..count {
+                stack.push((self.child(node, count - i - 1usize)!, false));
+            }
+        }
+        self.value(root)
+    }
+
+    fn name(*self, node: AstId) -> !ManifestErr SymId = self.ast.*.symbol(node).ok_or(ManifestErr.ParseFailed);
+    fn child(*self, node: AstId, idx: usize) -> !ManifestErr AstId = self.ast.*.child(node, idx).ok_or(ManifestErr.ParseFailed);
+
+    fn spelling(*self, id: TokenId) -> &map.buffer() !ManifestErr str {
+        self.ast.*.token_text(id).ok_or(ManifestErr.ParseFailed)
+    }
+
+    fn literal(*self, node: AstId) -> !ManifestErr Value {
+        let id? = self.ast.*.first_token(node) else { return error ManifestErr.ParseFailed; }
+        let kind? = self.ast.*.token_kind(id) else { return error ManifestErr.ParseFailed; }
+        kind match {
+            .kw_true => Value.boolean(true),
+            .kw_false => Value.boolean(false),
+            .lit_str_plain => {
+                let s = decode_string_literal(self.spelling(id)!)! {
+                    _ => return error ManifestErr.ParseFailed,
+                }
+                Value.text(self.doc.*.intern(s.as_str())!)
+            },
+            _ => integer(kind, self.spelling(id)!)!,
+        }
+    }
+
+    fn sequence(*self, node: AstId, object: bool) -> !ManifestErr Value {
+        var entries = Vec<Member>.new();
+        for i in 0usize..self.ast.*.child_count(node) {
+            let child = self.child(node, i)!;
+            let kind? = self.ast.*.tag(child) else { return error ManifestErr.ParseFailed; }
+            if kind == .aux_expand_arg {
+                let spread = self.value(self.child(child, 0usize)!)!;
+                let range = if object { spread.object_range()! } else { spread.list_range()! }
+                self.spread(entries.ref, range)!;
+                continue;
+            }
+            let key: ?SymId = if object { self.name(child)! } else { null }
+            let inner = if kind == .aux_property { self.child(child, 0usize)! } else { child }
+            let v = self.value(inner)!;
+            self.add(entries.ref, Member { key: key, value: v }, false)!;
+        }
+        let range = self.doc.*.append(entries.ref)!;
+        if object { Value.object(range) } else { Value.list(range) }
+    }
+
+    fn add(*self, entries: *Vec<Member>, item: Member, spread: bool) -> !ManifestErr void {
+        if item.key is key? do {
+            return error ManifestErr.ForbiddenTierField while self.doc.*.text(key) == "tier";
+            for j in 0usize..entries.len() {
+                continue while entries[j].key.* != item.key;
+                return error ManifestErr.ParseFailed while not spread;
+                entries.set(j, item);
+                return;
+            }
+        }
+        return error ManifestErr.ExpansionLimit while entries.len() >= 1_048_576usize;
+        entries.push(item);
+    }
+
+    fn spread(*self, entries: *Vec<Member>, range: ExtraSlice) -> !ManifestErr void {
+        for j in range.start_usize()..range.end_usize() {
+            let item = self.doc.*.entries[j].*;
+            self.add(entries, item, true)!;
+        }
+    }
+
+    fn concat(*self, left: Value, right: Value) -> !ManifestErr Value {
+        if left is .text(a) do {
+            let s = self.doc.*.text(a);
+            let t = self.doc.*.string(right)!;
+            return error ManifestErr.ExpansionLimit while s.len() + t.len() > 16_777_216usize;
+            var result = String.from_str(s);
+            result.push_str(t);
+            return Value.text(self.doc.*.intern(result.as_str())!);
+        }
+        var entries = Vec<Member>.new();
+        self.spread(entries.ref, left.list_range()!)!;
+        self.spread(entries.ref, right.list_range()!)!;
+        Value.list(self.doc.*.append(entries.ref)!)
+    }
+
+    fn binary(*self, node: AstId) -> !ManifestErr Value {
+        let lhs = self.child(node, 0usize)!;
+        let rhs = self.child(node, 1usize)!;
+        let op? = self.ast.*.focus_token(node) else { return error ManifestErr.ParseFailed; }
+        let a = self.value(lhs)!;
+        let b = self.value(rhs)!;
+        let symbol = self.spelling(op)!;
+        symbol match {
+            "++" => self.concat(a, b),
+            "and" or "or" => {
+                let x = a.boolean_value()!;
+                let y = b.boolean_value()!;
+                Value.boolean((symbol == "and").select(x and y, x or y))
+            },
+            _ => arithmetic(symbol, a.integer_value()!, b.integer_value()!),
+        }
+    }
+
+    fn unary(*self, node: AstId) -> !ManifestErr Value {
+        let arg = self.value(self.child(node, 0usize)!)!;
+        let op? = self.ast.*.first_token(node) else { return error ManifestErr.ParseFailed; }
+        self.ast.*.token_kind(op) match {
+            .punct_minus? => Value.integer(arg.integer_value()!.checked_neg().ok_or(ManifestErr.ParseFailed)!),
+            .kw_not? => Value.boolean(not arg.boolean_value()!),
+            _ => error ManifestErr.ParseFailed,
+        }
+    }
+
+    fn join(*self, node: AstId) -> !ManifestErr Value {
+        var out = String.new();
+        for i in 0usize..self.ast.*.child_count(node) {
+            let part = self.value(self.child(node, i)!)!;
+            out.push_str(self.doc.*.string(part)!);
+        }
+        Value.text(self.doc.*.intern(out.as_str())!)
+    }
+
+    fn eval(*self, node: AstId) -> !ManifestErr Value {
+        let kind? = self.ast.*.tag(node) else { return error ManifestErr.ParseFailed; }
+        kind match {
+            .expr_lit => self.literal(node),
+            .expr_symbol => Value.symbol(self.name(node)!),
+            .expr_ident => self.value(self.referenced(node)!),
+            .expr_paren or .aux_property or .aux_expand_arg => self.value(self.child(node, 0usize)!),
+            .expr_object or .expr_list => self.sequence(node, kind == .expr_object),
+            .expr_projection => {
+                let base = self.value(self.child(node, 0usize)!)!;
+                self.doc.*.find(base.object_range()!, self.name(node)!).ok_or(ManifestErr.ParseFailed)
+            },
+            .expr_str_concat => self.join(node),
+            .expr_sep_binary or .expr_binary => self.binary(node),
+            .expr_unary => self.unary(node),
+            _ => error ManifestErr.ParseFailed,
+        }
+    }
+}
+
+fn arithmetic(op: str, a: i64, b: i64) -> !ManifestErr Value {
+    let result = op match {
+        "+" => a.checked_add(b),
+        "-" => a.checked_sub(b),
+        "*" => a.checked_mul(b),
+        "/" => a.checked_div(b),
+        "%" => a.checked_rem(b),
+        _ => return error ManifestErr.ParseFailed,
+    }
+    Value.integer(result.ok_or(ManifestErr.ParseFailed)!)
+}

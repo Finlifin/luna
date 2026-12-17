@@ -1,0 +1,160 @@
+{-
+    Discover enclosing workspaces without giving sibling packages implicit
+    visibility. Expand one path segment at a time and exclude before visiting
+    package manifests. An explicit workspace dependency resolves at the root.
+-}
+use decode.Decoder;
+use evaluate.evaluate;
+use glob_match.Glob;
+use graph.Graph;
+use luna_base.{SymId, deliver_domain_alloc}
+use manifest.{ManifestErr, UmbrellaManifest}
+use ordered_map.OrderedSet;
+use paths.{canonical, check_relative, parent}
+use std.mem.DefaultAllocator;
+use std.path.{Path, join_paths}
+use std.prelude.*;
+
+fn expand_glob(dir: str, pattern: str, dest: *Vec<String>) -> !ManifestErr void {
+    let glob = Glob.compile(pattern)! {
+        _ => return error ManifestErr.ParseFailed,
+    }
+    let entries = std.fs.read_dir(dir)! {
+        _ => return error ManifestErr.IoFailed,
+    }
+    for i in 0usize..entries.len() {
+        let entry = entries[i];
+        let name = entry.file_name();
+        continue while not entry.is_dir() or name == "target" or name.starts_with(".");
+        if glob.is_match(name) {
+            dest.push(join_paths(dir, name).into_string());
+        }
+    }
+}
+
+fn expand(root: str, pattern: str, required: bool) -> !ManifestErr Vec<String> {
+    check_relative(root, pattern)!;
+    var dirs = Vec<String>.new();
+    dirs.push(String.from_str(root));
+    for part in pattern.split("/") {
+        continue while part.is_empty() or part == ".";
+        var next = Vec<String>.new();
+        for i in 0usize..dirs.len() {
+            let dir = dirs[i].as_str();
+            if part.contains("*") {
+                expand_glob(dir, part, next.ref)!;
+                continue;
+            }
+            let path = join_paths(dir, part);
+            if std.fs.path_exists(path.as_str()) {
+                next.push(path.into_string());
+            }
+        }
+        dirs = next;
+    }
+    return error ManifestErr.MissingMember while required and dirs.is_empty() and not pattern.contains("*");
+    dirs
+}
+
+impl:workspace_graph Graph {
+    fn expand_members(*self, root: SymId, patterns: Vec<String>, required: bool) -> !ManifestErr OrderedSet<SymId> {
+        var result = OrderedSet<SymId>.new();
+        for pattern in patterns {
+            let dirs = expand(self.text(root), pattern.as_str(), required)!;
+            for dir in dirs {
+                if pattern.as_str().contains("*") {
+                    let manifest = join_paths(dir.as_str(), "package.fl");
+                    continue while not std.fs.path_exists(manifest.as_str());
+                }
+                let actual = canonical(dir.as_str())!;
+                let _ = result.insert(self.intern(actual.as_str())!);
+            }
+        }
+        result
+    }
+
+    fn workspace(*self, root: SymId, ws: UmbrellaManifest<>, has_root: bool) -> !ManifestErr OrderedSet<SymId> {
+        self.umbrella.* = root;
+        var paths = self.expand_members(root, ws.members, true)!;
+        if has_root {
+            let _ = paths.insert(root);
+        }
+        let skip = self.expand_members(root, ws.exclude, false)!;
+        for i in 0usize..paths.len() {
+            let key = paths.at(i).unwrap();
+            continue while skip.contains(key);
+            let path = String.from_str(self.text(key));
+            let idx = self.load(path.as_str())!;
+            let name = self.nodes[idx].name.*;
+            let old = self.members.insert(name, idx);
+            return error ManifestErr.DuplicatePackageName while old.is_some();
+        }
+        for dep in ws.shared_dependencies {
+            let req = self.request(dep, false)!;
+            let _ = self.shared.insert(req.alias, req);
+        }
+        let defaults = self.expand_members(root, ws.default_members, true)!;
+        for i in 0usize..defaults.len() {
+            let dir = defaults.at(i).unwrap();
+            return error ManifestErr.MissingMember while not self.roots.contains(dir) or skip.contains(dir);
+        }
+        defaults
+    }
+
+    fn choose(*self, member: ?str, all: bool, defaults: *OrderedSet<SymId>, preferred: ?usize) -> !ManifestErr usize {
+        if member is name? do {
+            let sym? = self.strings.lookup(name) else { return error ManifestErr.MissingMember; }
+            return self.members.get(sym).ok_or(ManifestErr.MissingMember);
+        }
+        var best = preferred;
+        for i in 0usize..self.members.len() {
+            let idx = self.members.value_at(i).unwrap().*;
+            continue while not all and not defaults.is_empty() and not defaults.contains(self.nodes[idx].root.*);
+            if all or preferred.is_none() {
+                self.select_node(idx);
+            }
+            continue while preferred.is_some();
+            if best.is_none() or self.precedes(idx, best.unwrap()) {
+                best = idx;
+            }
+        }
+        best.ok_or(ManifestErr.MissingMember)
+    }
+
+    fn discover(*self, input: str, member: ?str, all: bool) -> !ManifestErr usize {
+        let full = canonical(input)!;
+        let info = std.fs.metadata(full.as_str())! {
+            _ => return error ManifestErr.IoFailed,
+        }
+        var dir = if info.is_dir() { full } else { String.from_str(parent(full.as_str())) }
+        var nearest: ?usize = null;
+        while true {
+            let ws_file = join_paths(dir.as_str(), "umbrella.fl");
+            let pkg_file = join_paths(dir.as_str(), "package.fl");
+            let path = if std.fs.path_exists(ws_file.as_str()) { ws_file } else { pkg_file }
+            if std.fs.path_exists(path.as_str()) {
+                let source = self.disk.read_text(path.as_str())! {
+                    _ => return error ManifestErr.IoFailed,
+                }
+                var doc = evaluate(source.as_str(), path.as_str())!;
+                if not doc.is_package or doc.field(doc.root, "members").is_some() {
+                    let decoder = Decoder<DefaultAllocator, DefaultAllocator.default> { doc: doc.ref, root: dir.as_str() }
+                    let ws = deliver_domain_alloc<DefaultAllocator.default>(ManifestErr, decoder.umbrella())!;
+                    let root = self.intern(dir.as_str())!;
+                    let defaults = self.workspace(root, ws, doc.is_package)!;
+                    if doc.is_package and nearest.is_none() {
+                        nearest = self.roots.get(root);
+                    }
+                    return self.choose(member, all, defaults.ref, nearest);
+                }
+                if nearest.is_none() {
+                    nearest = self.load(dir.as_str())!;
+                }
+            }
+            let up? = Path.new(dir.as_str()).parent() else { break; }
+            dir = String.from_str(up.as_str());
+        }
+        return error ManifestErr.MissingMember while member.is_some();
+        nearest.ok_or(ManifestErr.MissingMember)
+    }
+}

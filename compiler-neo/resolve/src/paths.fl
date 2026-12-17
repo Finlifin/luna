@@ -1,0 +1,97 @@
+{-
+    Paths in entry points and includes are rooted in a package. A future file
+    need not exist, but each existing ancestor must still resolve inside the
+    root. Dependency paths, unlike entry paths, can name sibling packages.
+-}
+use manifest.ManifestErr;
+use std.ffi.{CStr, c, with_cstr}
+use std.path.{Path, PathBuf, join_paths}
+use std.prelude.*;
+
+^attrs.abi(.c)
+unsafe fn realpath(path: *u8, out: ?c.Ptr<u8>) -> ?c.Ptr<u8>;
+
+^attrs.abi(.c)
+unsafe fn free(buf: c.Ptr<u8>);
+
+struct CanonicalPath {
+    data: c.Ptr<u8>,
+}
+
+impl Drop for CanonicalPath {
+    fn drop(*self) {
+        -- POSIX realpath(path, NULL) transfers one malloc allocation.
+        unsafe { free(self.data.*) }
+    }
+}
+
+fn canonical(path: str) -> !ManifestErr String {
+    -- The callback's NUL-terminated input stays live until realpath returns.
+    let ptr = with_cstr(path, |p| unsafe { realpath(p, null) })! {
+        _ => return error ManifestErr.InvalidPathEscape,
+    }
+    let data? = ptr else { return error ManifestErr.IoFailed; }
+    let owned = CanonicalPath { data: data }
+
+    -- realpath succeeded and the owner is alive until after the UTF-8 copy.
+    let cstr = unsafe { CStr.from_ptr(owned.data.as_flurry_ptr()) }
+    let text = cstr.to_str()! {
+        _ => return error ManifestErr.InvalidPathEscape,
+    }
+    String.from_str(text)
+}
+
+fn parent(path: str) -> &path str {
+    let dir? = Path.new(path).parent() else { return "."; }
+    return "." while dir.is_empty();
+    dir.as_str()
+}
+
+fn contained(root: str, target: str) -> bool {
+    return true while root == "/" or root == target;
+    target.starts_with(root) and target.byte(root.len().as(u64)) == 0x2Fu8
+}
+
+fn check_relative(root: str, rel: str) -> !ManifestErr void {
+    return error ManifestErr.InvalidPathEscape while rel.trim().is_empty() or Path.new(rel).is_absolute() or rel.contains("\0");
+    var prefix = PathBuf.from_str(root);
+    for part in rel.split("/") {
+        return error ManifestErr.InvalidPathEscape while part == "..";
+        continue while part.is_empty() or part == ".";
+        prefix.push(part);
+        let meta = std.fs.symlink_metadata(prefix.as_str())! {
+            .Os(2i64) => continue,
+            _ => return error ManifestErr.IoFailed,
+        }
+        continue while not meta.is_symlink();
+        let base = canonical(root)!;
+        let target = canonical(prefix.as_str())! {
+            _ => return error ManifestErr.InvalidPathEscape,
+        }
+        return error ManifestErr.InvalidPathEscape while not contained(base.as_str(), target.as_str());
+    }
+}
+
+fn default_entry(root: str, bin: ?str) -> &bin str {
+    return "src/lib.fl" while std.fs.path_exists(join_paths(root, "src/lib.fl").as_str());
+    if bin is path? do {
+        return path;
+    }
+    return "src/main.fl" while std.fs.path_exists(join_paths(root, "src/main.fl").as_str());
+    "src/lib.fl"
+}
+
+test package_paths {
+    let root = canonical(".")! {
+        _ => std.panic.panic("missing cwd"),
+    }
+    std.panic.assert(root.as_str().starts_with("/"));
+    std.panic.assert(check_relative(".", "src/../main.fl") matches error ManifestErr.InvalidPathEscape);
+    std.panic.assert(check_relative(".", "src/new.fl") matches _!);
+    std.panic.assert(not contained("/pkg", "/pkg_other"));
+
+    -- The procfs cwd link always points outside this process metadata root.
+    if std.fs.path_exists("/proc/self/cwd") {
+        std.panic.assert(check_relative("/proc/self", "cwd/package.fl") matches error ManifestErr.InvalidPathEscape);
+    }
+}

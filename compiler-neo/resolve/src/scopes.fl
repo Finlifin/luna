@@ -11,8 +11,14 @@
       `std.prelude` 必须显式导入。
     - 分层冻结 `PackageSetBase`（对应 `.flres`），热编译时直接 `extend_package_set` 复用上游 ID 分配。
 -}
-use luna_base.{DeclId, ExtraSlice, ModuleId, PackageId, SymId, Visibility, emit_diag}
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use expansion.ExpansionRecord;
+use luna_base.deliver_domain_alloc;
+use luna_base.{DeclId, ExtraSlice, ModuleId, PackageId, SymId, Visibility}
+use macros.MacroErr;
+use ordered_map.OrderedMap;
+use preludes.Provider;
+use source_map.FileId;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -111,7 +117,15 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
+    impl use @imports.resolve_imports;
+
     pub modules: Vec<ModuleMeta, .A = A, .allocator = allocator>,
+    slots: OrderedMap<ExportSlotKey, Slot, .A = A, .allocator = allocator>,
+    roots: OrderedMap<PackageId, ModuleId, .A = A, .allocator = allocator>,
+    globs: Vec<Glob, .A = A, .allocator = allocator>,
+    files: Vec<FileId, .A = A, .allocator = allocator>,
+    providers: Vec<Provider, .A = A, .allocator = allocator>,
+    pub expansions: Vec<ExpansionRecord, .A = A, .allocator = allocator>,
     pub negative_deps: Vec<NegativeExportDep, .A = A, .allocator = allocator>,
 }
 
@@ -122,7 +136,16 @@ where
     quote alloc: lift *A,
 {
     pub fn new() -> Self {
-        Self { modules: Vec<ModuleMeta, .A = A, .allocator = alloc>.new(), negative_deps: Vec<NegativeExportDep, .A = A, .allocator = alloc>.new() }
+        Self {
+            modules: Vec<ModuleMeta, .A = A, .allocator = alloc>.new(),
+            slots: OrderedMap<ExportSlotKey, Slot, .A = A, .allocator = alloc>.new(),
+            roots: OrderedMap<PackageId, ModuleId, .A = A, .allocator = alloc>.new(),
+            globs: Vec<Glob, .A = A, .allocator = alloc>.new(),
+            files: Vec<FileId, .A = A, .allocator = alloc>.new(),
+            providers: Vec<Provider, .A = A, .allocator = alloc>.new(),
+            expansions: Vec<ExpansionRecord, .A = A, .allocator = alloc>.new(),
+            negative_deps: Vec<NegativeExportDep, .A = A, .allocator = alloc>.new(),
+        }
     }
 
     pub fn module_count(*self) -> usize = self.modules.len();
@@ -151,4 +174,210 @@ where
 {
     pub tree: ModuleTree<.A = A, .allocator = allocator>,
     pub upstream_decl_end: u32,
+}
+
+pub enum ResolveErr {
+    DuplicateName,
+    UnknownModule,
+    MissingImport,
+    PrivateImport,
+    PrivateReexport,
+    PublicGlobImport,
+    AmbiguousName,
+    InvalidPath,
+    ParseFailed,
+    MacroFailed(MacroErr),
+    TooManyDeclarations,
+    IoFailed,
+}
+
+derive Clone, Copy, Eq, Debug for ResolveErr;
+
+struct Slot {
+    entry: ExportEntry,
+    owner: ModuleId,
+}
+
+derive Clone, Copy, Eq for Slot;
+
+struct Glob {
+    module: ModuleId,
+    source: ModuleId,
+}
+
+derive Clone, Copy, Eq for Glob;
+
+impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn local(*self, module: ModuleId, name: SymId) -> ?ExportEntry {
+        let slot? = self.slots.get(ExportSlotKey { module: module, name: name }) else { return null; }
+        slot.entry
+    }
+
+    pub fn package_root(*self, pkg: PackageId) -> ?ModuleId {
+        self.roots.get(pkg)
+    }
+
+    pub fn expanded_file(*self, input: FileId) -> FileId {
+        var file = input;
+        for i in 0usize..self.expansions.len() {
+            let expansion = self.expansions[i].*;
+            if expansion.call.file == file {
+                file = expansion.output.file;
+            }
+        }
+        file
+    }
+
+    pub fn module_for_file(*self, file: FileId) -> ?ModuleId {
+        var original = file;
+        var n = self.expansions.len();
+        while n > 0usize {
+            n -= 1usize;
+            let expansion = self.expansions[n].*;
+            if expansion.output.file == original {
+                original = expansion.call.file;
+            }
+        }
+        for i in 0usize..self.modules.len() {
+            let meta = self.modules[i].*;
+            continue while meta.files.is_empty();
+            return meta.id while self.files[meta.files.start_usize()].* == original;
+        }
+        null
+    }
+
+    pub fn scope_id(*self, module: ModuleId) -> ?ScopeId {
+        let meta? = self.get(module) else { return null; }
+        ScopeId.new(meta.id.raw_u32())
+    }
+
+    pub fn descendant(*self, from: ModuleId, ancestor: ModuleId) -> bool {
+        var current = from;
+        while current != ancestor {
+            let meta? = self.get(current) else { return false; }
+            let parent? = meta.parent else { return false; }
+            current = parent;
+        }
+        true
+    }
+
+    pub fn within_impl_scope(*self, from: ModuleId, defined: ModuleId) -> bool {
+        let meta? = self.get(defined) else { return false; }
+        from == defined or (not meta.is_pkg_root and self.descendant(from, defined))
+    }
+
+    fn accessible(*self, caller: ModuleId, owner: ModuleId, visibility: Visibility) -> bool {
+        visibility match {
+            .public => true,
+            .package => self.modules[caller.index()].pkg.* == self.modules[owner.index()].pkg.*,
+            .private_vis => self.descendant(caller, owner),
+        }
+    }
+
+    fn visible(*self, caller: ModuleId, scope: ModuleId, slot: Slot) -> bool {
+        self.accessible(caller, scope, slot.entry.entry_vis) and self.accessible(caller, slot.owner, slot.entry.decl_vis)
+    }
+
+    fn install(*self, module: ModuleId, name: SymId, slot: Slot) -> ![AllocErr, ResolveErr] void {
+        let key = ExportSlotKey { module: module, name: name }
+        if self.slots.get(key) is old? do {
+            return error ResolveErr.DuplicateName while old.entry.target != slot.entry.target;
+            return while old.entry.entry_vis <= slot.entry.entry_vis;
+        }
+        let _ = self.slots.try_insert(key, slot)!;
+    }
+
+    fn declare(*self, module: ModuleId, name: SymId, target: BindingTarget, vis: Visibility) -> ![AllocErr, ResolveErr] void {
+        let scope? = self.scope_id(module) else { return error ResolveErr.UnknownModule; }
+        let entry = ExportEntry { target: target, decl_vis: vis, entry_vis: vis, entry_scope: scope }
+        self.install(module, name, Slot { entry: entry, owner: module })
+    }
+
+    fn add_module(*self, pkg: PackageId, parent: ?ModuleId, name: SymId, vis: Visibility) -> ![AllocErr, ResolveErr] ModuleId {
+        return error ResolveErr.TooManyDeclarations while self.modules.len() >= u32.MAX.as(usize);
+        let id = ModuleId.new(self.modules.len().as(u32)).unwrap();
+        let meta = ModuleMeta {
+            id: id,
+            pkg: pkg,
+            parent: parent,
+            name: name,
+            is_pkg_root: parent.is_none(),
+            visibility: vis,
+            files: ExtraSlice.EMPTY,
+        }
+        self.modules.try_reserve(1usize)!;
+        if parent is scope? do {
+            self.declare(scope, name, BindingTarget.module_ref(id), vis)!;
+        } else {
+            return error ResolveErr.DuplicateName while self.roots.contains(pkg);
+            let _ = self.roots.try_insert(pkg, id)!;
+        }
+        self.modules.try_push(meta)!;
+        id
+    }
+
+    fn add_glob(*self, scope: ModuleId, source: ModuleId, vis: Visibility) -> ![AllocErr, ResolveErr] void {
+        return error ResolveErr.PublicGlobImport while vis == Visibility.public;
+        let edge = Glob { module: scope, source: source }
+        return while self.globs.contains(edge);
+        self.globs.try_push(edge)!
+    }
+
+    fn lookup_one(*self, caller: ModuleId, scope: ModuleId, name: SymId) -> ![AllocErr, ResolveErr] ?Slot {
+        if self.slots.get(ExportSlotKey { module: scope, name: name }) is hit? do {
+            return error ResolveErr.PrivateImport while not self.visible(caller, scope, hit);
+            return hit;
+        }
+        var result: ?Slot = null;
+        for i in 0usize..self.globs.len() {
+            let edge = self.globs[i].*;
+            continue while edge.module != scope;
+            let key = ExportSlotKey { module: edge.source, name: name }
+            let slot? = self.slots.get(key) else {
+                let watch = NegativeExportDep { subscriber: caller, watched: edge.source, absent_name: name }
+                if not self.negative_deps.contains(watch) {
+                    self.negative_deps.try_push(watch)!;
+                }
+                continue;
+            }
+            continue while not self.visible(scope, edge.source, slot);
+            if result is other? do {
+                return error ResolveErr.AmbiguousName while other.entry.target != slot.entry.target;
+            }
+            result = slot;
+        }
+        result
+    }
+
+    fn lexical(*self, caller: ModuleId, name: SymId) -> ![AllocErr, ResolveErr] ?Slot {
+        var scope = caller;
+        while true {
+            let meta? = self.get(scope) else { return error ResolveErr.UnknownModule; }
+            let found = self.lookup_one(caller, scope, name)!;
+            return found while found.is_some();
+            let parent? = meta.parent else { return null; }
+            scope = parent;
+        }
+    }
+
+    pub fn lookup(*self, module: ModuleId, name: SymId) -> !DecideAllocErr(alloc) !ResolveErr ?BindingTarget
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.negative_deps.buffer(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(ResolveErr, self.lookup_target(module, name))
+    }
+
+    fn lookup_target(*self, module: ModuleId, name: SymId) -> ![AllocErr, ResolveErr] ?BindingTarget {
+        let slot? = self.lexical(module, name)! else { return null; }
+        slot.entry.target
+    }
+
+    pub fn invalidated(*self, subscriber: ModuleId, changed: ExportSlotKey) -> bool {
+        self.negative_deps.contains(NegativeExportDep { subscriber: subscriber, watched: changed.module, absent_name: changed.name })
+    }
 }

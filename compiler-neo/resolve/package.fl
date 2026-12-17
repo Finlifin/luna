@@ -13,6 +13,8 @@ pub const PACKAGE = {
         luna_base: { path: "../base" },
         luna_lex: { path: "../lex" },
         luna_syntax: { path: "../syntax" },
+        source_map: { path: "../../packages/source_map" },
+        glob_match: { path: "../../packages/glob_match" },
         vfs_kit: { path: "../../packages/vfs_kit" },
         ordered_map: { path: "../../packages/ordered_map" },
         semver_kit: { path: "../../packages/semver_kit" },

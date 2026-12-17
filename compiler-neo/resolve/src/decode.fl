@@ -1,0 +1,255 @@
+{-
+    Convert immutable constant results to owned package descriptions. Unknown
+    keys and malformed unused optional fields are rejected during decoding,
+    before any dependency lookup. Dependency paths may cross package roots.
+-}
+use luna_base.{BuildMode, ExtraSlice}
+use manifest.{DepSpec, ManifestErr, NamedTarget, PackageManifest, UmbrellaManifest, is_implicit_prelude_sysroot_pkg}
+use paths.{check_relative, default_entry}
+use semver_kit.{VersionRef, VersionReq}
+use std.mem.{AllocErr, Allocator}
+use std.path.Path;
+use std.prelude.*;
+use values.{Document, Value}
+
+enum Schema {
+    package,
+    umbrella,
+    dependency,
+}
+
+derive Clone, Copy for Schema;
+
+impl Schema {
+    pure fn allows(self, key: str) -> bool {
+        self match {
+            .package =>
+                key match {
+                    "name"
+                    or "namespace"
+                    or "version"
+                    or "description"
+                    or "license"
+                    or "authors"
+                    or "kind"
+                    or "bin"
+                    or "bins"
+                    or "examples"
+                    or "entry"
+                    or "dependencies"
+                    or "dev_dependencies"
+                    or "features"
+                    or "default_features"
+                    or "implicit_prelude"
+                    or "build_mode"
+                    or "opt_level"
+                    or "members"
+                    or "exclude"
+                    or "default_members" => true,
+                    _ => false,
+                },
+            .umbrella =>
+                key match {
+                    "name" or "members" or "exclude" or "default_members" or "dependencies" => true,
+                    _ => false,
+                },
+            .dependency =>
+                key match {
+                    "package" or "namespace" or "version" or "path" or "workspace" or "optional" or "features" or "default_features" => true,
+                    _ => false,
+                },
+        }
+    }
+}
+
+fn mode(text: ?str) -> !ManifestErr ?BuildMode {
+    let raw? = text else { return null; }
+    raw match {
+        "debug" => BuildMode.debug,
+        "release_safe" => BuildMode.release_safe,
+        "release_fast" => BuildMode.release_fast,
+        "release_small" => BuildMode.release_small,
+        _ => return error ManifestErr.ParseFailed,
+    }
+}
+
+struct Decoder where A :- Allocator, quote alloc: lift *A {
+    doc: *Document,
+    root: str,
+}
+
+impl Decoder<A, alloc> where A :- Allocator, quote alloc: lift *A {
+    fn validate(*self, obj: ExtraSlice, schema: Schema) -> !ManifestErr void {
+        for i in obj.start_usize()..obj.end_usize() {
+            let key? = self.doc.*.entries[i].key.* else { return error ManifestErr.ParseFailed; }
+            let name = self.doc.*.text(key);
+            return error ManifestErr.ForbiddenTierField while name == "tier";
+            return error ManifestErr.UnknownField while not schema.allows(name);
+        }
+    }
+
+    fn copy(text: ?str) -> !AllocErr ?String<.A = A, .allocator = alloc> {
+        let s? = text else { return null; }
+        String<.A = A, .allocator = alloc>.try_from_str(s)!
+    }
+
+    fn strings(*self, obj: ExtraSlice, key: str) -> ![AllocErr, ManifestErr] Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc> {
+        var result = Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new();
+        let field? = self.doc.*.field(obj, key) else { return result; }
+        let range = field.list_range()!;
+        for i in range.start_usize()..range.end_usize() {
+            let s = self.doc.*.string(self.doc.*.entries[i].value.*)!;
+            result.try_push(String<.A = A, .allocator = alloc>.try_from_str(s)!)!;
+        }
+        result
+    }
+
+    fn targets(*self, key: str) -> ![AllocErr, ManifestErr] Vec<NamedTarget<.A = A, .allocator = alloc>, .A = A, .allocator = alloc> {
+        let range = self.doc.*.optional_object(self.doc.*.root.*, key)!;
+        var result = Vec<NamedTarget<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new();
+        for i in range.start_usize()..range.end_usize() {
+            let item = self.doc.*.entries[i].*;
+            let rel = self.doc.*.string(item.value)!;
+            check_relative(self.root.*, rel)!;
+            let name = self.doc.*.text(item.key.unwrap());
+            result
+                .try_push(
+                    NamedTarget<
+                        .A = A,
+                        .allocator = alloc> {
+                        name: String<.A = A, .allocator = alloc>.try_from_str(name)!,
+                        rel_path: String<.A = A, .allocator = alloc>.try_from_str(rel)!,
+                    },
+                )!;
+        }
+        result
+    }
+
+    fn dependency(*self, alias: str, obj: ExtraSlice) -> ![AllocErr, ManifestErr] DepSpec<.A = A, .allocator = alloc> {
+        self.validate(obj, Schema.dependency)!;
+        let doc = self.doc.*;
+        let name = doc.optional_string(obj, "package")!.unwrap_or(alias);
+        return error ManifestErr.ForbiddenImplicitBuiltinDep while is_implicit_prelude_sysroot_pkg(alias) or is_implicit_prelude_sysroot_pkg(name);
+        let path = doc.optional_string(obj, "path")!;
+        let inherited = doc.optional_bool(obj, "workspace", false)!;
+        return error ManifestErr.ParseFailed while path.is_some() and (inherited or name == "std" or alias == "std");
+        let version = doc.optional_string(obj, "version")!;
+        if version is requirement? do {
+            let _ = VersionReq.parse(requirement)! {
+                _ => return error ManifestErr.InvalidSemver,
+            }
+        }
+        DepSpec<.A = A, .allocator = alloc> {
+            alias: String<.A = A, .allocator = alloc>.try_from_str(alias)!,
+            package_name: String<.A = A, .allocator = alloc>.try_from_str(name)!,
+            namespace: Self.copy(doc.optional_string(obj, "namespace")!)!,
+            version_req: Self.copy(version)!,
+            path: Self.copy(path)!,
+            from_workspace: inherited,
+            is_sysroot_std: name == "std" and not inherited,
+            optional: doc.optional_bool(obj, "optional", false)!,
+            default_features: doc.optional_bool(obj, "default_features", true)!,
+            features: self.strings(obj, "features")!,
+        }
+    }
+
+    fn dependencies(*self, key: str) -> ![AllocErr, ManifestErr] Vec<DepSpec<.A = A, .allocator = alloc>, .A = A, .allocator = alloc> {
+        let range = self.doc.*.optional_object(self.doc.*.root.*, key)!;
+        var deps = Vec<DepSpec<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new();
+        for i in range.start_usize()..range.end_usize() {
+            let entry = self.doc.*.entries[i].*;
+            let alias = self.doc.*.text(entry.key.unwrap());
+            deps.try_push(self.dependency(alias, entry.value.object_range()!)!)!;
+        }
+        deps
+    }
+
+    fn optimization(*self) -> !ManifestErr ?u8 {
+        let v? = self.doc.*.field(self.doc.*.root.*, "opt_level") else { return null; }
+        let n = v.integer_value()!;
+        return error ManifestErr.ParseFailed while n < 0i64 or n > 3i64;
+        n.as(u8)
+    }
+
+    fn check_metadata(*self) -> !ManifestErr void {
+        let doc = self.doc.*;
+        let obj = doc.root.*;
+        let _ = doc.optional_string(obj, "description")!;
+        let _ = doc.optional_string(obj, "license")!;
+        let _ = doc.optional_string(obj, "kind", .symbol_allowed = true)!;
+        let fields = ["authors", "default_features", "members", "exclude", "default_members"];
+        for i in 0usize..fields.len() {
+            let val? = doc.field(obj, fields[i].*) else { continue; }
+            self.check_string_list(val)!;
+        }
+        let features = doc.optional_object(obj, "features")!;
+        for i in features.start_usize()..features.end_usize() {
+            let value = doc.entries[i].value.*;
+            continue while value matches .boolean(_);
+            self.check_string_list(value)!;
+        }
+    }
+
+    fn check_string_list(*self, field: Value) -> !ManifestErr void {
+        let range = field.list_range()!;
+        for i in range.start_usize()..range.end_usize() {
+            let _ = self.doc.*.string(self.doc.*.entries[i].value.*)!;
+        }
+    }
+
+    fn package(*self) -> ![AllocErr, ManifestErr] PackageManifest<.A = A, .allocator = alloc> {
+        let doc = self.doc.*;
+        let obj = doc.root.*;
+        return error ManifestErr.ParseFailed while not doc.is_package.*;
+        self.validate(obj, Schema.package)!;
+        self.check_metadata()!;
+        let fallback = Path.new(self.root.*).file_name().unwrap_or("package");
+        let name = doc.optional_string(obj, "name")!.unwrap_or(fallback);
+        return error ManifestErr.ParseFailed while name.is_empty();
+        let version = doc.optional_string(obj, "version")!;
+        if version is v? do {
+            let _ = VersionRef.parse(v)! {
+                _ => return error ManifestErr.InvalidSemver,
+            }
+        }
+        let bin = doc.optional_string(obj, "bin")!;
+        if bin is rel? do {
+            check_relative(self.root.*, rel)!;
+        }
+        let entry = doc.optional_string(obj, "entry")!.unwrap_or(default_entry(self.root.*, bin));
+        check_relative(self.root.*, entry)!;
+        PackageManifest<.A = A, .allocator = alloc> {
+            name: String<.A = A, .allocator = alloc>.try_from_str(name)!,
+            namespace: Self.copy(doc.optional_string(obj, "namespace")!)!,
+            version: Self.copy(version)!,
+            entry: String<.A = A, .allocator = alloc>.try_from_str(entry)!,
+            bin: Self.copy(bin)!,
+            bins: self.targets("bins")!,
+            examples: self.targets("examples")!,
+            dependencies: self.dependencies("dependencies")!,
+            dev_dependencies: self.dependencies("dev_dependencies")!,
+            implicit_prelude: doc.optional_bool(obj, "implicit_prelude", true)!,
+            build_mode: mode(doc.optional_string(obj, "build_mode", .symbol_allowed = true)!)!,
+            opt_level: self.optimization()!,
+        }
+    }
+
+    fn umbrella(*self) -> ![AllocErr, ManifestErr] UmbrellaManifest<.A = A, .allocator = alloc> {
+        let doc = self.doc.*;
+        let obj = doc.root.*;
+        if doc.is_package.* {
+            return error ManifestErr.MissingMember while doc.field(obj, "members").is_none();
+            let _ = self.package()!;
+        } else {
+            self.validate(obj, Schema.umbrella)!;
+        }
+        let name = doc.optional_string(obj, "name")!.unwrap_or("");
+        UmbrellaManifest<.A = A, .allocator = alloc> {
+            name: String<.A = A, .allocator = alloc>.try_from_str(name)!,
+            members: self.strings(obj, "members")!,
+            exclude: self.strings(obj, "exclude")!,
+            default_members: self.strings(obj, "default_members")!,
+            shared_dependencies: self.dependencies("dependencies")!,
+        }
+    }
+}

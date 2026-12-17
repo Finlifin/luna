@@ -1,0 +1,348 @@
+{-
+    Dependency discovery uses interned canonical paths and private node indices.
+    Only the selected closure is frozen. Package IDs are assigned in a stable
+    dependency-first order, with a closed sysroot prefix.
+-}
+use luna_base.{PackageId, StringPool, SymId, str_as_bytes}
+use manifest.{DepSpec, ManifestErr, PackageManifest, ResolvedPackage, WorkspaceGraph, is_implicit_prelude_sysroot_pkg, parse_package_manifest}
+use ordered_map.OrderedMap;
+use paths.{canonical, parent}
+use semver_kit.{VersionRef, VersionReq}
+use std.mem.{AllocErr, Allocator}
+use std.path.join_paths;
+use std.prelude.*;
+use vfs_kit.Vfs;
+
+struct Request {
+    alias: SymId,
+    name: SymId,
+    path: ?SymId,
+    requirement: ?SymId,
+    inherited: bool,
+    dev: bool,
+}
+
+derive Clone, Copy for Request;
+
+struct Edge {
+    alias: SymId,
+    to: usize,
+    dev: bool,
+}
+
+derive Clone, Copy for Edge;
+
+struct Node {
+    name: SymId,
+    root: SymId,
+    entry: SymId,
+    version: ?SymId,
+    implicit_prelude: bool,
+    sysroot: bool,
+    requests: Vec<Request>,
+    edges: Vec<Edge>,
+    selected: bool,
+    id: ?PackageId,
+}
+
+impl Node {
+    fn new(name: SymId, root: SymId, entry: SymId) -> Self {
+        Self {
+            name: name,
+            root: root,
+            entry: entry,
+            version: null,
+            implicit_prelude: true,
+            sysroot: false,
+            requests: Vec<Request>.new(),
+            edges: Vec<Edge>.new(),
+            selected: false,
+            id: null,
+        }
+    }
+}
+
+struct Graph {
+    impl use @umbrella.workspace_graph;
+
+    strings: StringPool<>,
+    nodes: Vec<Node>,
+    roots: OrderedMap<SymId, usize>,
+    members: OrderedMap<SymId, usize>,
+    shared: OrderedMap<SymId, Request>,
+    umbrella: ?SymId,
+    sysroot_count: usize,
+    pending: Vec<usize>,
+    disk: Vfs<>,
+}
+
+impl Graph {
+    fn new() -> Self {
+        Self {
+            strings: StringPool<>.new(),
+            nodes: Vec<Node>.new(),
+            roots: OrderedMap<SymId, usize>.new(),
+            members: OrderedMap<SymId, usize>.new(),
+            shared: OrderedMap<SymId, Request>.new(),
+            umbrella: null,
+            sysroot_count: 0usize,
+            pending: Vec<usize>.new(),
+            disk: Vfs<>.new(),
+        }
+    }
+
+    fn intern(*self, text: str) -> !ManifestErr SymId {
+        self.strings.intern(text)! {
+            _ => return error ManifestErr.ExpansionLimit,
+        }
+    }
+
+    fn text(*self, sym: SymId) -> &self.strings.buffer() str = self.strings.get(sym).unwrap();
+
+    fn take_text(*self, field: ?String) -> !ManifestErr ?SymId {
+        let s? = field else { return null; }
+        self.intern(s.as_str())!
+    }
+
+    fn request(*self, dep: DepSpec<>, dev: bool) -> !ManifestErr Request {
+        Request {
+            alias: self.intern(dep.ref.alias.as_str())!,
+            name: self.intern(dep.ref.package_name.as_str())!,
+            path: self.take_text(dep.path)!,
+            requirement: self.take_text(dep.version_req)!,
+            inherited: dep.from_workspace,
+            dev: dev,
+        }
+    }
+
+    fn insert(*self, node: Node) -> !ManifestErr usize {
+        let idx = self.nodes.len();
+        return error ManifestErr.ExpansionLimit while idx >= u16.MAX.as(usize);
+        let _ = self.roots.insert(node.root, idx);
+        self.nodes.push(node);
+        idx
+    }
+
+    fn load_sysroot(*self, dir: str) -> !ManifestErr void {
+        let names = ["attrs", "builtin", "meta", "build", "std", "verification"];
+        for i in 0usize..names.len() {
+            let path = join_paths(dir, names[i].*);
+            let root = canonical(path.as_str())! {
+                _ => return error ManifestErr.MissingSysroot,
+            }
+            let entry = join_paths(root.as_str(), "lib.fl");
+            return error ManifestErr.MissingSysroot while not std.fs.path_exists(entry.as_str());
+            var node = Node.new(self.intern(names[i].*)!, self.intern(root.as_str())!, self.intern(entry.as_str())!);
+            node.sysroot = true;
+            node.selected = true;
+            let _ = self.insert(node)!;
+        }
+        self.sysroot_count.* = self.nodes.len();
+    }
+
+    fn load(*self, path: str) -> !ManifestErr usize {
+        let root = canonical(path)! {
+            _ => return error ManifestErr.MissingMember,
+        }
+        let key = self.intern(root.as_str())!;
+        if self.roots.get(key) is idx? do {
+            return idx;
+        }
+        let path_buf = join_paths(root.as_str(), "package.fl");
+        let source = self.disk.read_text(path_buf.as_str())! {
+            _ => return error ManifestErr.MissingMember,
+        }
+        let pkg = parse_package_manifest(source.as_str(), path_buf.as_str())!;
+        self.register_package(key, pkg)
+    }
+
+    fn register_package(*self, key: SymId, pkg: PackageManifest<>) -> !ManifestErr usize {
+        let entry = join_paths(self.text(key), pkg.ref.entry.as_str());
+        var node = Node.new(self.intern(pkg.ref.name.as_str())!, key, self.intern(entry.as_str())!);
+        node.version = self.take_text(pkg.version)!;
+        node.implicit_prelude = pkg.implicit_prelude;
+        for dep in pkg.dependencies {
+            node.requests.push(self.request(dep, false)!);
+        }
+        for dep in pkg.dev_dependencies {
+            node.requests.push(self.request(dep, true)!);
+        }
+        self.insert(node)
+    }
+
+    fn target(*self, root: SymId, req: Request) -> !ManifestErr usize {
+        if req.path is rel? do {
+            let path = join_paths(self.text(root), self.text(rel));
+            return self.load(path.as_str());
+        }
+        if self.text(req.name) == "std" {
+            for i in 0usize..self.sysroot_count.* {
+                return i while self.nodes[i].name.* == req.name;
+            }
+            return error ManifestErr.MissingSysroot;
+        }
+        if self.members.get(req.name) is idx? do {
+            return idx;
+        }
+        let sibling = join_paths(parent(self.text(root)), self.text(req.name));
+        self.load(sibling.as_str())
+    }
+
+    fn resolve(*self, dir: SymId, request: Request) -> !ManifestErr usize {
+        var req = request;
+        var root = dir;
+        if request.inherited {
+            let shared? = self.shared.get(request.name).or_opt(self.shared.get(request.alias)) else { return error ManifestErr.MissingMember; }
+            return error ManifestErr.ParseFailed while shared.inherited;
+            req = shared;
+            if request.name != request.alias {
+                req.name = request.name;
+            }
+            if req.path.is_some() {
+                root = self.umbrella.ok_or(ManifestErr.MissingMember)!;
+            }
+        }
+        let target = self.target(root, req)!;
+        let found = self.nodes[target];
+        return error ManifestErr.ForbiddenImplicitBuiltinDep while is_implicit_prelude_sysroot_pkg(self.text(found.name.*));
+        return error ManifestErr.ParseFailed while req.path.is_some() and self.text(found.name.*) == "std";
+        return error ManifestErr.MissingMember while found.name.* != req.name and req.alias != req.name;
+        let requirement? = req.requirement else { return target; }
+        let version? = found.version.* else { return target; }
+        let constraint = VersionReq.parse(self.text(requirement))! {
+            _ => return error ManifestErr.InvalidSemver,
+        }
+        let actual = VersionRef.parse(self.text(version))! {
+            _ => return error ManifestErr.InvalidSemver,
+        }
+        return error ManifestErr.InvalidSemver while not constraint.matches_ref(actual);
+        target
+    }
+
+    fn select_node(*self, idx: usize) {
+        return while self.nodes[idx].selected.*;
+        self.nodes[idx].selected.* = true;
+        self.pending.push(idx);
+    }
+
+    fn connect(*self, primary: usize, dev: bool) -> !ManifestErr void {
+        self.select_node(primary);
+        while not self.pending.is_empty() {
+            let idx = self.pending.pop().unwrap();
+            let dir = self.nodes[idx].root.*;
+            let count = self.nodes[idx].requests.len();
+            for i in 0usize..count {
+                let request = self.nodes[idx].requests[i].*;
+                continue while request.dev and (idx != primary or not dev);
+                let target = self.resolve(dir, request)!;
+                self.select_node(target);
+                self.nodes[idx].edges.push(Edge { alias: request.alias, to: target, dev: request.dev });
+            }
+        }
+    }
+
+    fn blocked_by(*self, idx: usize) -> ?usize {
+        for i in 0usize..self.nodes[idx].edges.len() {
+            let to = self.nodes[idx].edges[i].to.*;
+            return to while self.nodes[to].id.* matches null;
+        }
+        null
+    }
+
+    fn cycle(*self, start: usize, diagnostic: *String) {
+        var path = OrderedMap<usize, bool>.new();
+        var idx = start;
+        while not path.contains(idx) {
+            let _ = path.insert(idx, true);
+            idx = self.blocked_by(idx).unwrap();
+        }
+        diagnostic.clear();
+        for i in path.index_of(idx).unwrap()..path.len() {
+            let member = path.key_at(i).unwrap();
+            diagnostic.push_str(self.text(self.nodes[member].name.*));
+            diagnostic.push_str(" -> ");
+        }
+        diagnostic.push_str(self.text(self.nodes[idx].name.*));
+    }
+
+    fn precedes(*self, lhs: usize, rhs: usize) -> bool {
+        let a = self.nodes[lhs];
+        let b = self.nodes[rhs];
+        let tie = a.name.* == b.name.*;
+        let left = str_as_bytes(self.text(tie.select(a.root.*, a.name.*)));
+        let right = str_as_bytes(self.text(tie.select(b.root.*, b.name.*)));
+        left.cmp(right.ref) == .less
+    }
+
+    fn order(*self, cycle_path: ?*String) -> !ManifestErr Vec<usize> {
+        var sorted = Vec<usize>.new();
+        for i in self.sysroot_count.*..self.nodes.len() {
+            self.nodes[i].id.* = null;
+        }
+        for i in 0usize..self.sysroot_count.* {
+            self.nodes[i].id.* = PackageId.new(i.as(u16));
+            sorted.push(i);
+        }
+        while true {
+            var best: ?usize = null;
+            var blocked: ?usize = null;
+            for i in self.sysroot_count.*..self.nodes.len() {
+                continue while not self.nodes[i].selected.* or self.nodes[i].id.*.is_some();
+                if self.blocked_by(i).is_some() {
+                    blocked = i;
+                    continue;
+                }
+                if best.is_none() or self.precedes(i, best.unwrap()) {
+                    best = i;
+                }
+            }
+            if best is idx? do {
+                self.nodes[idx].id.* = PackageId.new(sorted.len().as(u16));
+                sorted.push(idx);
+                continue;
+            }
+            let start? = blocked else { break; }
+            if cycle_path is report? do {
+                self.cycle(start, report);
+            }
+            return error ManifestErr.CyclicDependency;
+        }
+        sorted
+    }
+
+    fn freeze(
+        *self,
+        primary: usize,
+        cycle_path: ?*String,
+    ) -> ![ManifestErr, AllocErr] WorkspaceGraph<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+        let order = self.order(cycle_path)!;
+        var packages = Vec<ResolvedPackage<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new();
+        for i in 0usize..order.len() {
+            let src = self.nodes[order[i].*];
+            var ids = Vec<PackageId, .A = A, .allocator = alloc>.new();
+            var aliases = Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new();
+            for j in 0usize..src.edges.len() {
+                let edge = src.edges[j].*;
+                ids.try_push(self.nodes[edge.to].id.*.unwrap())!;
+                aliases.try_push(String<.A = A, .allocator = alloc>.try_from_str(self.text(edge.alias))!)!;
+            }
+            packages
+                .try_push(
+                    ResolvedPackage<.A = A, .allocator = alloc> {
+                        id: src.id.*.unwrap(),
+                        name: String<.A = A, .allocator = alloc>.try_from_str(self.text(src.name.*))!,
+                        root_dir: String<.A = A, .allocator = alloc>.try_from_str(self.text(src.root.*))!,
+                        entry_file: String<.A = A, .allocator = alloc>.try_from_str(self.text(src.entry.*))!,
+                        is_sysroot: src.sysroot.*,
+                        builtin_impl_exempt: src.sysroot.*,
+                        auto_prelude: src.implicit_prelude.*,
+                        dep_ids: ids,
+                        dep_aliases: aliases,
+                    },
+                )!;
+        }
+        WorkspaceGraph<
+            .A = A,
+            .allocator = alloc> { packages: packages, primary_index: self.nodes[primary].id.*.unwrap().index(), sysroot_count: self.sysroot_count.* }
+    }
+}

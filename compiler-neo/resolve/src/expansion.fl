@@ -1,0 +1,139 @@
+{-
+    File expansion follows the syntax tree, never a search through source
+    text. A batch creates a fresh immutable source snapshot. Each replacement
+    stores its call range, resulting range, and observed external input.
+-}
+use luna_base.{DiagSpan, ExpansionId, StringPool, SymId}
+use luna_lex.{TokenId, TokenKind, TokenStream}
+use luna_syntax.{AstId, AstTag, AstTree}
+use macros.{MacroCallKind, MacroCallSite, MacroErr, MacroExpander, MacroExpansion, expand_macro}
+use ordered_map.OrderedMap;
+use scopes.{ModuleTree, ResolveErr}
+use source_map.{FileId, SourceMap}
+use std.prelude.*;
+
+pub struct ExpansionRecord {
+    pub id: ExpansionId,
+    pub call: DiagSpan,
+    pub output: DiagSpan,
+    pub included_path: ?SymId,
+}
+
+derive Clone, Copy, Eq, Debug for ExpansionRecord;
+
+struct Replacement {
+    record: ExpansionRecord,
+    path: ?String,
+}
+
+struct Changes {
+    path: String,
+    source: String,
+    replacements: Vec<Replacement>,
+}
+
+impl Changes {
+    fn publish(self, map: *SourceMap<>, strings: *StringPool<>, tree: *ModuleTree<>) -> !ResolveErr FileId {
+        let output = map.add(self.path.as_str(), self.source.as_str());
+        var records = Vec<ExpansionRecord>.new();
+        for change in self.replacements {
+            var record = change.record;
+            record.output.file = output;
+            if change.path is path? do {
+                record.included_path = strings.intern(path.as_str())! {
+                    _ => return error ResolveErr.TooManyDeclarations,
+                }
+            }
+            records.push(record);
+        }
+        tree.expansions.extend_from_slice(records.as_slice());
+        output
+    }
+}
+
+fn offset(id: TokenId, delta: u32) -> TokenId = TokenId.new(id.raw_u32() + delta).unwrap();
+
+fn builtin_kind(ast: *AstTree<map, file>, first: TokenId, last: TokenId) -> ?MacroCallKind where quote map: *SourceMap, quote file: FileId {
+    return null while last.index() < first.index() + 3usize or ast.token_kind(first) != TokenKind.punct_at;
+    return null while ast.token_text(offset(first, 1u32)) != "builtin" or ast.token_kind(offset(first, 2u32)) != TokenKind.punct_dot;
+    let name? = ast.token_text(offset(first, 3u32)) else { return null; }
+    name match {
+        "include_str" => MacroCallKind.builtin_include_str,
+        "include_bytes" => MacroCallKind.builtin_include_bytes,
+        _ => null,
+    }
+}
+
+fn expand_file(
+    ast: *AstTree<map, file>,
+    tokens: *TokenStream<map, file>,
+    allocated: usize,
+    depth: usize,
+) -> !MacroErr ?Changes where quote map: *SourceMap, quote file: FileId {
+    let source? = map.text(file) else { return error MacroErr.InvalidMacroArgument; }
+    let path? = map.name(file) else { return error MacroErr.InvalidMacroArgument; }
+    var definitions = OrderedMap<SymId, DiagSpan>.new();
+    var expander = MacroExpander { next: allocated.as(u32) + 1u32 }
+    var replacements = Vec<Replacement>.new();
+    var output = String.new();
+    var cursor = 0u64;
+    for i in 0usize..ast.len() {
+        let node = AstId.new(i.as(u32)).unwrap();
+        let tag = ast.tag(node).unwrap();
+        continue while tag != .item_macro_define and tag != .item_macro_call and tag != .expr_macro_call;
+        let name? = ast.symbol(node) else { return error MacroErr.InvalidMacroArgument; }
+        let first = ast.first_token(node).unwrap();
+        var last = ast.last_token(node).unwrap();
+        if tag == AstTag.item_macro_call and ast.token_kind(last) == TokenKind.punct_semi and last.index() > first.index() {
+            last = TokenId.new(last.raw_u32() - 1u32).unwrap();
+        }
+        let start = tokens.span(first).unwrap().start_offset();
+        let end = tokens.span(last).unwrap().end_offset();
+        let span = DiagSpan.new(file, start.as(u32), (end - start).as(u32));
+        if tag == AstTag.item_macro_define {
+            let _ = definitions.insert(name, span);
+            continue;
+        }
+
+        -- Skip enclosing calls until the next pass if an inner call changed.
+        continue while start < cursor;
+        var definition = "";
+        var input = source.slice(start, end).unwrap();
+        var kind = MacroCallKind.template_define;
+        if ast.token_kind(first) == TokenKind.punct_dollar {
+            let declared? = definitions.get(name) else { return error MacroErr.UnknownMacro; }
+            return error MacroErr.UnknownMacro while declared.end() > span.start;
+            definition = source.slice(declared.start.as(u64), declared.end().as(u64)).unwrap();
+        } else {
+            let builtin? = builtin_kind(ast, first, last) else { continue; }
+            kind = builtin;
+            return error MacroErr.InvalidMacroArgument while last.index() != first.index() + 6usize
+                or ast.token_kind(offset(first, 4u32)) != TokenKind.punct_lparen
+                or ast.token_kind(last) != TokenKind.punct_rparen;
+            input = ast.token_text(offset(first, 5u32)).unwrap();
+        }
+        let call = MacroCallSite { kind: kind, name: name, span: span, in_item_position: tag == AstTag.item_macro_call }
+        let expanded = request_expansion(call)# {
+            expand_macro(request) => expander.expand(request, input, .definition = definition, .caller_path = path, .depth = depth),
+        }
+        var replacement = expanded!;
+        output.push_str(source.slice(cursor, start).unwrap());
+        let target = DiagSpan.new(file, output.len().as(u32), replacement.ref.expanded_source.len().as(u32), .expansion = replacement.expansion_id);
+        output.push_str(replacement.ref.expanded_source.as_str());
+        replacements
+            .push(
+                Replacement {
+                    record: ExpansionRecord { id: replacement.expansion_id, call: span, output: target, included_path: null },
+                    path: replacement.tracked_files.pop(),
+                },
+            );
+        cursor = tokens.span(ast.last_token(node).unwrap()).unwrap().end_offset();
+    }
+    return null while replacements.is_empty();
+    output.push_str(source.slice(cursor, source.len().as(u64)).unwrap());
+    Changes { path: String.from_str(path), source: output, replacements: replacements }
+}
+
+fn request_expansion(call: MacroCallSite) -> #expand_macro !MacroErr MacroExpansion<> {
+    expand_macro(call)#
+}

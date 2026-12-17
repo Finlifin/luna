@@ -1,0 +1,29 @@
+{-
+    Decode a single lexer-validated literal in a manifest. Escapes produce
+    Unicode scalar values. Embedded expressions are not literal strings.
+-}
+use luna_lex.TokenKind;
+use manifest.ManifestErr;
+use std.prelude.*;
+use values.Value;
+
+fn integer(kind: TokenKind, token: str) -> !ManifestErr Value {
+    let radix = kind match {
+        .lit_int_dec => 10u32,
+        .lit_int_bin => 2u32,
+        .lit_int_oct => 8u32,
+        .lit_int_hex => 16u32,
+        _ => return error ManifestErr.ParseFailed,
+    }
+    let offset = (radix == 10u32).select(0u64, 2u64);
+    let digits? = token.slice(offset, token.len().as(u64)) else { return error ManifestErr.ParseFailed; }
+    var n = 0i64;
+    for c in digits.chars() {
+        continue while c == '_';
+        let d? = c.to_digit(radix) else { return error ManifestErr.ParseFailed; }
+        let shifted? = n.checked_mul(radix.as(i64)) else { return error ManifestErr.ParseFailed; }
+        let value? = shifted.checked_add(d.as(i64)) else { return error ManifestErr.ParseFailed; }
+        n = value;
+    }
+    Value.integer(n)
+}

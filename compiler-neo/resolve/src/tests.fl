@@ -1,5 +1,10 @@
+{-
+    Validate the public manifest and graph APIs with repository inputs.
+    In-memory graphs isolate ordering, inheritance and cycle diagnostics.
+-}
 use manifest.{is_builtin_impl_exempt_pkg, is_implicit_prelude_sysroot_pkg}
 use scopes.{ModuleTree, ScopeId}
+use sources.PackageSources;
 use std.prelude.*;
 
 test resolve_sysroot_invariants_and_scope_niche {
@@ -20,4 +25,226 @@ test resolve_sysroot_invariants_and_scope_niche {
 
     let tree = ModuleTree<>.new();
     std.panic.assert_eq(tree.module_count(), 0usize);
+}
+
+test decode_schema_and_public_allocator {
+    use decode.Decoder;
+    use std.mem.ArenaAllocator;
+    use values.Document;
+    var doc = Document.new();
+    doc.is_package = true;
+    let decoder = Decoder<std.mem.DefaultAllocator, std.mem.DefaultAllocator.default> { doc: doc.ref, root: "pkg" }
+    let pkg = decoder.package()! {
+        _ => std.panic.panic("default package"),
+    }
+    std.panic.assert_eq(pkg.ref.name.as_str(), "pkg");
+    var arena = ArenaAllocator<>.new();
+    let other = Decoder<ArenaAllocator<>, arena.ref> { doc: doc.ref, root: "other" }
+    let custom = other.package()! {
+        _ => std.panic.panic("arena package"),
+    }
+    std.panic.assert_eq(custom.ref.entry.as_str(), "src/lib.fl");
+}
+
+test graph_order_and_cycle_diagnostics {
+    use graph.{Edge, Graph, Node}
+    use luna_base.SymId;
+    use manifest.ManifestErr;
+    var g = Graph.new();
+    let names = ["main", "util", "dep"];
+    for i in 0usize..names.len() {
+        let name = g.intern(names[i].*)! {
+            _ => std.panic.panic("intern"),
+        }
+        let idx = g.insert(Node.new(name, name, SymId.EMPTY))! {
+            _ => std.panic.panic("node"),
+        }
+        g.select_node(idx);
+    }
+    let dep = Edge { alias: SymId.EMPTY, to: 2usize, dev: false }
+    let main = Edge { alias: SymId.EMPTY, to: 0usize, dev: false }
+    g.nodes[0usize].edges.push(dep);
+    g.nodes[2usize].edges.push(main);
+    var cycle = String.new();
+    std.panic.assert(g.order(cycle.ref) matches error ManifestErr.CyclicDependency);
+    std.panic.assert_eq(cycle.as_str(), "dep -> main -> dep");
+    g.nodes[2usize].edges.clear();
+    let sorted = g.order(null)! {
+        _ => std.panic.panic("order"),
+    }
+    std.panic.assert_eq(sorted.get(0usize), 2usize);
+    std.panic.assert_eq(sorted.get(1usize), 0usize);
+    std.panic.assert_eq(sorted.get(2usize), 1usize);
+}
+
+use manifest.{ManifestErr, parse_package_manifest, parse_umbrella_manifest, resolve_workspace_graph}
+use vfs_kit.Vfs;
+
+test manifest_real_umbrella_and_members {
+    let fs = Vfs<>.new();
+    let entry = "compiler-neo/package.fl";
+    let src = fs.read_text(entry)! {
+        _ => std.panic.panic("workspace read"),
+    }
+    let ws = parse_umbrella_manifest(src.as_str(), entry)! {
+        _ => std.panic.panic("workspace parse"),
+    }
+    std.panic.assert_eq(ws.ref.name.as_str(), "luna");
+    std.panic.assert_eq(ws.ref.members.len(), 17usize);
+    for i in 0usize..ws.ref.members.len() {
+        let root = std.path.join_paths("compiler-neo", ws.ref.members[i].as_str());
+        let path = root.join("package.fl");
+        let source = fs.read_text(path.as_str())! {
+            _ => std.panic.panic("member read"),
+        }
+        let pkg = parse_package_manifest(source.as_str(), path.as_str())! {
+            _ => std.panic.panic("member parse"),
+        }
+        std.panic.assert(not pkg.ref.name.is_empty());
+        std.panic.assert(pkg.ref.dependencies.len() > 0usize);
+        std.panic.assert(pkg.ref.dependencies[0usize].is_sysroot_std.*);
+    }
+}
+
+test manifest_constants_and_constraints {
+    let src =
+        "const PREFIX = \"ac\"; const LIST = [\"A\"]; const F = { authors: [...LIST] ++ [\"B\"], opt_level: 1 + 2 } const META = { name: PREFIX ++ \"me\" } pub const PACKAGE = { ...F, name: META.name, version: \"1.0.0\", dependencies: { core: { version: \"^1.2.3\" } } }";
+    let pkg = parse_package_manifest(src, "package.fl")! {
+        _ => std.panic.panic("constant evaluation"),
+    }
+    std.panic.assert_eq(pkg.ref.name.as_str(), "acme");
+    std.panic.assert_eq(pkg.ref.opt_level.*, 3u8);
+    std.panic.assert_eq(pkg.ref.dependencies.len(), 1usize);
+    std
+        .panic
+        .assert(parse_package_manifest("const A = B; const B = A; pub const PACKAGE = A;", "package.fl") matches error ManifestErr.CyclicConstant);
+    std.panic.assert(parse_package_manifest("pub const PACKAGE = { tier: 1 }", "package.fl") matches error ManifestErr.ForbiddenTierField);
+    std
+        .panic
+        .assert(
+            parse_package_manifest("pub const PACKAGE = { dependencies: { builtin: {} } }", "package.fl")
+                matches error ManifestErr.ForbiddenImplicitBuiltinDep,
+        );
+    std
+        .panic
+        .assert(
+            parse_package_manifest("pub const PACKAGE = { dependencies: { x: { package: \"attrs\" } } }", "package.fl")
+                matches error ManifestErr.ForbiddenImplicitBuiltinDep,
+        );
+    std.panic.assert(parse_package_manifest("pub const PACKAGE = { entry: \"../a.fl\" }", "package.fl") matches error ManifestErr.InvalidPathEscape);
+    std.panic.assert(parse_package_manifest("pub const PACKAGE = { version: \"1.0\" }", "package.fl") matches error ManifestErr.InvalidSemver);
+    std.panic.assert(parse_umbrella_manifest("pub const UMBRELLA = { feature: true }", "package.fl") matches error ManifestErr.UnknownField);
+}
+
+test graph_real_workspace {
+    let graph = resolve_workspace_graph("compiler-neo", "library", .member = "luna_resolve")! {
+        _ => std.panic.panic("graph"),
+    }
+    let app = graph.ref.packages[graph.ref.primary_index.*];
+    let paths = [app.entry_file.as_str()];
+    let fs = Vfs<>.new();
+    let snapshot = fs.snapshot(paths.as_slice())! {
+        _ => std.panic.panic("entry snapshot"),
+    }
+    var sources = source_map.SourceMap<>.new();
+    var strings = luna_base.StringPool<>.new();
+    let inputs = PackageSources.from_package(app, snapshot.ref, sources.ref, strings.ref)! {
+        _ => std.panic.panic("from graph"),
+    }
+    std.panic.assert(inputs.pkg == app.id.*);
+    std.panic.assert(inputs.ref.dependencies.len() == app.dep_ids.len());
+    std.panic.assert_eq(graph.ref.sysroot_count.*, 6usize);
+    std.panic.assert_eq(graph.ref.packages[graph.ref.primary_index.*].name.as_str(), "luna_resolve");
+    for i in 0usize..graph.ref.packages.len() {
+        let pkg = graph.ref.packages[i];
+        std.panic.assert_eq(pkg.id.*.index(), i);
+        std.panic.assert_eq(pkg.builtin_impl_exempt.*, i < 6usize);
+        for j in 0usize..pkg.dep_ids.len() {
+            std.panic.assert(pkg.dep_ids[j].*.index() < i);
+        }
+    }
+}
+
+test workspace_graph_all_members {
+    let graph = resolve_workspace_graph("compiler-neo/package.fl", "library", .workspace_all = true)! {
+        _ => std.panic.panic("whole workspace"),
+    }
+    let names = ["luna_base", "luna_lex", "luna_resolve", "luna_fmt", "source_map", "glob_match", "unicode_kit", "snapshot_test"];
+    for i in 0usize..names.len() {
+        var found = false;
+        for j in 0usize..graph.ref.packages.len() {
+            let pkg = graph.ref.packages[j];
+            if pkg.name.as_str() == names[i].* {
+                found = true;
+                break;
+            }
+        }
+        std.panic.assert(found);
+    }
+}
+
+test inherited_dependency_and_nontransitive_dev_edges {
+    use graph.Graph;
+    var graph = Graph.new();
+    let shared = parse_umbrella_manifest(
+        "pub const UMBRELLA = { dependencies: { common: { package: \"core\", version: \"^1.0.0\" } } }",
+        "umbrella.fl",
+    )! {
+        _ => std.panic.panic("shared"),
+    }
+    graph.umbrella = graph.intern("ws")! {
+        _ => std.panic.panic("root"),
+    }
+    for dep in shared.shared_dependencies {
+        let req = graph.request(dep, false)! {
+            _ => std.panic.panic("request"),
+        }
+        let _ = graph.shared.insert(req.alias, req);
+    }
+    let manifests =
+        [
+            "pub const PACKAGE = { name: \"app\", dependencies: { common: { workspace: true } }, dev_dependencies: { tests: {} } }",
+            "pub const PACKAGE = { name: \"core\", version: \"1.2.3\", dev_dependencies: { deliberately_missing: {} } }",
+            "pub const PACKAGE = { name: \"tests\" }",
+        ];
+    for i in 0usize..manifests.len() {
+        let pkg = parse_package_manifest(manifests[i].*, "package.fl")! {
+            _ => std.panic.panic("member"),
+        }
+        let key = graph.intern(pkg.ref.name.as_str())! {
+            _ => std.panic.panic("key"),
+        }
+        let idx = graph.register_package(key, pkg)! {
+            _ => std.panic.panic("register"),
+        }
+        let _ = graph.members.insert(key, idx);
+    }
+    graph.connect(0usize, true)! {
+        _ => std.panic.panic("connect"),
+    }
+    std.panic.assert_eq(graph.nodes[0usize].edges.len(), 2usize);
+    std.panic.assert_eq(graph.nodes[0usize].edges[0usize].to.*, 1usize);
+    std.panic.assert_eq(graph.nodes[0usize].edges[1usize].to.*, 2usize);
+    std.panic.assert(graph.nodes[1usize].edges.is_empty());
+}
+
+test umbrella_has_five_fields_and_rejects_tier {
+    let src =
+        "pub const UMBRELLA = { name: \"root\", members: [\"apps/*\"], exclude: [\"apps/old\"], default_members: [\"apps/new\"], dependencies: { shared: { path: \"shared\", version: \"^1.0.0\" } } }";
+    let ws = parse_umbrella_manifest(src, "package.fl")! {
+        _ => std.panic.panic("five umbrella fields"),
+    }
+    std.panic.assert_eq(ws.ref.name.as_str(), "root");
+    std.panic.assert_eq(ws.ref.members[0usize].as_str(), "apps/*");
+    std.panic.assert_eq(ws.ref.exclude[0usize].as_str(), "apps/old");
+    std.panic.assert_eq(ws.ref.default_members[0usize].as_str(), "apps/new");
+    std.panic.assert_eq(ws.ref.shared_dependencies[0usize].alias.as_str(), "shared");
+    std.panic.assert(parse_umbrella_manifest("pub const UMBRELLA = { tier: 1 }", "package.fl") matches error ManifestErr.ForbiddenTierField);
+    std
+        .panic
+        .assert(
+            parse_umbrella_manifest("pub const UMBRELLA = { dependencies: { x: { tier: 1 } } }", "package.fl")
+                matches error ManifestErr.ForbiddenTierField,
+        );
+    std.panic.assert(parse_umbrella_manifest("pub const UMBRELLA = { version: \"1.0.0\" }", "package.fl") matches error ManifestErr.UnknownField);
 }

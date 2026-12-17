@@ -1,0 +1,122 @@
+{-
+    Constant values are immutable handles into a manifest-local string pool and
+    contiguous member lists. Sharing a constant is O(1), including for objects.
+    No build actions or external declarations are visible to this evaluator.
+-}
+use luna_base.{ExtraSlice, StringPool, SymId}
+use manifest.ManifestErr;
+use std.prelude.*;
+
+enum Value {
+    text(SymId),
+    symbol(SymId),
+    integer(i64),
+    boolean(bool),
+    object(ExtraSlice),
+    list(ExtraSlice),
+}
+
+derive Clone, Copy, Eq, Debug for Value;
+
+impl Value {
+    fn object_range(self) -> !ManifestErr ExtraSlice {
+        self match {
+            .object(range) => range,
+            _ => error ManifestErr.ParseFailed,
+        }
+    }
+
+    fn list_range(self) -> !ManifestErr ExtraSlice {
+        self match {
+            .list(range) => range,
+            _ => error ManifestErr.ParseFailed,
+        }
+    }
+
+    fn boolean_value(self) -> !ManifestErr bool {
+        self match {
+            .boolean(flag) => flag,
+            _ => error ManifestErr.ParseFailed,
+        }
+    }
+
+    fn integer_value(self) -> !ManifestErr i64 {
+        self match {
+            .integer(num) => num,
+            _ => error ManifestErr.ParseFailed,
+        }
+    }
+}
+
+struct Member {
+    key: ?SymId,
+    value: Value,
+}
+
+derive Clone, Copy, Eq, Debug for Member;
+
+struct Document {
+    strings: StringPool<>,
+    entries: Vec<Member>,
+    root: ExtraSlice,
+    is_package: bool,
+}
+
+impl Document {
+    fn new() -> Self = Self { strings: StringPool<>.new(), entries: Vec<Member>.new(), root: ExtraSlice.EMPTY, is_package: false }
+
+    fn intern(*self, text: str) -> !ManifestErr SymId {
+        self.strings.intern(text)! {
+            _ => return error ManifestErr.ParseFailed,
+        }
+    }
+
+    fn text(*self, sym: SymId) -> &self.strings.buffer() str = self.strings.get(sym).unwrap();
+
+    fn string(*self, value: Value, .symbol_allowed: bool = false) -> &self.strings.buffer() !ManifestErr str {
+        value match {
+            .text(sym) => self.text(sym),
+            .symbol(sym) if symbol_allowed => self.text(sym),
+            _ => error ManifestErr.ParseFailed,
+        }
+    }
+
+    fn find(*self, obj: ExtraSlice, key: SymId) -> ?Value {
+        for i in obj.start_usize()..obj.end_usize() {
+            let field = self.entries[i].*;
+            return field.value while field.key.contains(key);
+        }
+        null
+    }
+
+    fn field(*self, obj: ExtraSlice, name: str) -> ?Value {
+        let key? = self.strings.lookup(name) else { return null; }
+        self.find(obj, key)
+    }
+
+    fn optional_string(*self, obj: ExtraSlice, key: str, .symbol_allowed: bool = false) -> &self.strings.buffer() !ManifestErr ?str {
+        let val? = self.field(obj, key) else { return null; }
+        self.string(val, .symbol_allowed = symbol_allowed)!
+    }
+
+    fn optional_bool(*self, obj: ExtraSlice, key: str, fallback: bool) -> !ManifestErr bool {
+        let val? = self.field(obj, key) else { return fallback; }
+        val.boolean_value()
+    }
+
+    fn optional_object(*self, obj: ExtraSlice, key: str) -> !ManifestErr ExtraSlice {
+        let val? = self.field(obj, key) else { return ExtraSlice.EMPTY; }
+        val.object_range()
+    }
+
+    fn append(*self, members: *Vec<Member>) -> !ManifestErr ExtraSlice {
+        let start = self.entries.len();
+
+        -- Bound total spread expansion, even for chains which double each list.
+        return error ManifestErr.ExpansionLimit while members.len() > 1_048_576usize - start;
+        for i in 0usize..members.len() {
+            self.entries.push(members[i].*);
+        }
+        ExtraSlice.new(start.as(u32), members.len().as(u32)).unwrap()
+    }
+}

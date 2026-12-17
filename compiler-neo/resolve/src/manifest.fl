@@ -3,7 +3,7 @@
 
     核心规范（严格对齐 Stage-0 `compiler/pkg_manifest` 与 `AGENTS.md` §5）：
     - 基于 `luna_syntax` 真实 AST + 纯常量求值器解析 `pub const PACKAGE = { ... }` / `pub const UMBRELLA = { ... }`。
-    - 严格白名单校验（21 个 `PACKAGE` 字段、6 个 `UMBRELLA` 字段、8 个依赖字段）：
+    - 严格白名单校验（21 个 `PACKAGE` 字段、5 个 `UMBRELLA` 字段、8 个依赖字段）：
       1. 硬拒绝任何位置的 `tier` 字段；
       2. 硬拒绝显式声明 5 个隐式内置包（`builtin`、`meta`、`build`、`attrs`、`verification`）；
          仅允许显式声明无 `path` 的 `std`（`is_sysroot_std = true`）；
@@ -12,12 +12,18 @@
       5. `dev_dependencies` 仅作用于主包（`test`/`--example`），绝不传递；
       6. 确定性拓扑排序（同入度按字典序破平）并输出完整环路径诊断。
 -}
-use luna_base.{BuildMode, PackageId}
+use decode.Decoder;
+use evaluate.evaluate;
+use graph.Graph;
+use luna_base.{BuildMode, PackageId, deliver_domain_alloc}
+use paths.parent;
 use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
 
 pub enum ManifestErr {
     ParseFailed,
+    ExpansionLimit,
+    CyclicConstant,
     UnknownField,
     ForbiddenTierField,
     ForbiddenImplicitBuiltinDep,
@@ -107,6 +113,7 @@ where
     pub auto_prelude: bool,
     pub builtin_impl_exempt: bool,
     pub dep_ids: Vec<PackageId, .A = A, .allocator = allocator>,
+    pub dep_aliases: Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
 }
 
 pub struct WorkspaceGraph
@@ -135,7 +142,6 @@ pub pure fn is_builtin_impl_exempt_pkg(name: str) -> bool {
     }
 }
 
--- TODO(luna-impl): 用 luna_syntax 解析 package.fl 并执行严格白名单常量求值
 pub fn parse_package_manifest(
     source: str,
     manifest_path: str,
@@ -145,12 +151,11 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    let _ = source;
-    let _ = manifest_path;
-    builtin.control.runtime_abort()
+    var doc = evaluate(source, manifest_path)!;
+    let decoder = Decoder<A, allocator> { doc: doc.ref, root: parent(manifest_path) }
+    deliver_domain_alloc<allocator>(ManifestErr, decoder.package())
 }
 
--- TODO(luna-impl): 解析 umbrella.fl / 虚拟工作区 package.fl
 pub fn parse_umbrella_manifest(
     source: str,
     manifest_path: str,
@@ -160,28 +165,30 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    let _ = source;
-    let _ = manifest_path;
-    builtin.control.runtime_abort()
+    var doc = evaluate(source, manifest_path)!;
+    let decoder = Decoder<A, allocator> { doc: doc.ref, root: parent(manifest_path) }
+    deliver_domain_alloc<allocator>(ManifestErr, decoder.umbrella())
 }
 
--- TODO(luna-impl): 发现工作区、sysroot 与依赖 DAG，按字典序破平输出确定性拓扑序列
+-- The optional cycle path contains the closed walk, including its repeated origin.
 pub fn resolve_workspace_graph(
     input_path: str,
     sysroot: ?str,
     .include_dev: bool = false,
     .member: ?str = null,
     .workspace_all: bool = false,
+    .cycle_path: ?*String = null,
 ) -> !DecideAllocErr(allocator) !ManifestErr WorkspaceGraph<.A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    let _ = input_path;
-    let _ = sysroot;
-    let _ = include_dev;
-    let _ = member;
-    let _ = workspace_all;
-    builtin.control.runtime_abort()
+    var graph = Graph.new();
+    if sysroot is path? do {
+        graph.load_sysroot(path)!;
+    }
+    let primary = graph.discover(input_path, member, workspace_all)!;
+    graph.connect(primary, include_dev)!;
+    deliver_domain_alloc<allocator>(ManifestErr, graph.freeze<A, allocator>(primary, cycle_path))
 }

@@ -1,0 +1,274 @@
+{-
+    Resolve source files with the public, effectful package-set API. These
+    cases observe names and identity across path, package and hot boundaries.
+-}
+use assemble.{build_package_set_base, extend_package_set}
+use luna_base.{ModuleId, PackageId, StringPool, SymId, emit_diag}
+use scopes.{BindingTarget, ExportSlotKey, ModuleTree, PackageSetBase, PathAnchor, ResolveErr, ResolvedPackageSet}
+use source_map.SourceMap;
+use sources.PackageSources;
+use std.prelude.*;
+use vfs_kit.Vfs;
+
+fn sym(pool: *StringPool<>, text: str) -> SymId {
+    pool.intern(text)! {
+        _ => std.panic.panic("symbol"),
+    }
+}
+
+fn build(packages: Slice<PackageSources>, sources: *SourceMap<>, strings: *StringPool<>) -> !ResolveErr PackageSetBase<> {
+    build_package_set_base(packages, sources, strings)# {
+        emit_diag(_) => {},
+    }
+}
+
+fn build_hot(
+    base: *PackageSetBase<>,
+    packages: Slice<PackageSources>,
+    sources: *SourceMap<>,
+    strings: *StringPool<>,
+) -> !ResolveErr ResolvedPackageSet<> {
+    extend_package_set(base, packages, sources, strings)# {
+        emit_diag(_) => {},
+    }
+}
+
+fn child(tree: *ModuleTree<>, parent: ModuleId, name: SymId) -> ModuleId {
+    let .module_ref(module) = tree.local(parent, name).unwrap().target else { std.panic.panic("child"); }
+    module
+}
+
+test modules_use_vfs_and_exact_negative_dependencies {
+    var sources = SourceMap<>.new();
+    var strings = StringPool<>.new();
+    var fs = Vfs<>.new();
+    let paths = ["src/api/user.fl", "src/lib.fl", "src/api/mod.fl", "src/api/provider.fl"];
+    let files =
+        [
+            "use .provider.*;",
+            "pub mod api; pub use api.{value as routed, other}",
+            "pub const value = 1; pub const other = 2;",
+            "pub const supplied = 3;",
+        ];
+    for i in 0usize..paths.len() {
+        fs.set_text(paths[i].*, files[i].*)! {
+            _ => std.panic.panic("snapshot input"),
+        }
+    }
+    let snap = fs.snapshot(paths.as_slice())! {
+        _ => std.panic.panic("snapshot"),
+    }
+    let pkg = PackageId.new(0u16).unwrap();
+    let input = PackageSources.from_snapshot(pkg, sym(strings.ref, "app"), snap.ref, "src/lib.fl", sources.ref)! {
+        _ => std.panic.panic("map files"),
+    }
+    let packages = [input];
+    var base = build(packages.as_slice(), sources.ref, strings.ref)! {
+        _ => std.panic.panic("build modules"),
+    }
+    let root = base.tree.package_root(pkg).unwrap();
+    let api = child(base.ref.tree, root, sym(strings.ref, "api"));
+    let user = child(base.ref.tree, api, sym(strings.ref, "user"));
+    let provider = child(base.ref.tree, api, sym(strings.ref, "provider"));
+    std.panic.assert(base.tree.get(root).unwrap().is_pkg_root);
+    std.panic.assert(base.tree.get(api).unwrap().visibility == .public);
+    std.panic.assert(not base.tree.within_impl_scope(api, root));
+    std.panic.assert(base.tree.within_impl_scope(user, api));
+    let value = sym(strings.ref, "value");
+    let target = base.tree.local(root, sym(strings.ref, "routed")).unwrap().target;
+    std.panic.assert(base.tree.local(api, value).unwrap().target == target);
+    let lookup = base.tree.lookup(user, value)! {
+        _ => std.panic.panic("lookup"),
+    }
+    std.panic.assert(lookup.unwrap() == target);
+    std.panic.assert(base.tree.invalidated(user, ExportSlotKey { module: provider, name: value }));
+    std.panic.assert(not base.tree.invalidated(user, ExportSlotKey { module: provider, name: sym(strings.ref, "other") }));
+    let path = [sym(strings.ref, "api"), value];
+    let found = base.tree.resolve_path(user, .package_anchor, path.as_slice())! {
+        _ => std.panic.panic("rooted path"),
+    }
+    std.panic.assert(found.unwrap() == target);
+}
+
+test forbid_public_glob {
+    var sources = SourceMap<>.new();
+    var strings = StringPool<>.new();
+    let entry = sources.add("lib.fl", "pub mod api {} pub use api.*;");
+    let packages = [PackageSources.new(PackageId.new(0u16).unwrap(), sym(strings.ref, "app"), entry)];
+    std.panic.assert(build(packages.as_slice(), sources.ref, strings.ref) matches error ResolveErr.PublicGlobImport);
+}
+
+test implicit_preludes_skip_self_and_std {
+    var sources = SourceMap<>.new();
+    var strings = StringPool<>.new();
+    let names = ["attrs", "builtin", "meta", "build", "verification", "std"];
+    let fields = ["a", "b", "c", "d", "e", "f"];
+    var inputs = Vec<PackageSources>.new();
+    for i in 0usize..names.len() {
+        var text = String.from_str("pub mod prelude { pub const ");
+        text.push_str(fields[i].*);
+        text.push_str(" = 1; }");
+        let file = sources.add(names[i].*, text.as_str());
+        inputs.push(PackageSources.new(PackageId.new(i.as(u16)).unwrap(), sym(strings.ref, names[i].*), file, .is_sysroot = true));
+    }
+    var base = build(inputs.as_slice(), sources.ref, strings.ref)! {
+        _ => std.panic.panic("register preludes"),
+    }
+    for i in 0usize..names.len() {
+        let root = base.tree.package_root(inputs[i].pkg.*).unwrap();
+        for j in 0usize..fields.len() {
+            let found = base.tree.lookup(root, sym(strings.ref, fields[j].*))! {
+                _ => std.panic.panic("prelude lookup"),
+            }
+            std.panic.assert(found.is_some() == (i != j and j != 5usize));
+        }
+    }
+}
+
+test hot_extension_preserves_decl_and_scope_ids {
+    var sources = SourceMap<>.new();
+    var strings = StringPool<>.new();
+    let upstream = PackageId.new(0u16).unwrap();
+    let app = PackageId.new(1u16).unwrap();
+    let up = sources.add("dep/lib.fl", "pub const value = 1; pub mod nested { pub const field = 2; }");
+    let down = sources.add("app/main.fl", "pub use util.value as imported; const local = 2;");
+    var inputs = Vec<PackageSources>.new();
+    inputs.push(PackageSources.new(upstream, sym(strings.ref, "dep"), up));
+    let frozen = build(inputs.as_slice(), sources.ref, strings.ref)! {
+        _ => std.panic.panic("freeze"),
+    }
+    var client = PackageSources.new(app, sym(strings.ref, "app"), down);
+    client.add_dependency(sym(strings.ref, "util"), upstream);
+    inputs.push(client);
+    let cold = build(inputs.as_slice(), sources.ref, strings.ref)! {
+        _ => std.panic.panic("cold"),
+    }
+    let hot = build_hot(frozen.ref, inputs.as_slice().slice(1usize, 2usize).unwrap(), sources.ref, strings.ref)! {
+        _ => std.panic.panic("hot"),
+    }
+    let root = hot.tree.package_root(app).unwrap();
+    let lib = frozen.tree.module_for_file(up).unwrap();
+    std.panic.assert(frozen.tree.package_root(app).is_none());
+    std.panic.assert(hot.upstream_decl_end == frozen.next_decl_raw);
+    std.panic.assert(cold.tree.module_for_file(down) == root);
+    std.panic.assert(cold.tree.scope_id(root) == hot.tree.scope_id(root));
+    let public_name = sym(strings.ref, "imported");
+    let own = sym(strings.ref, "local");
+    let original = frozen.tree.local(lib, sym(strings.ref, "value")).unwrap();
+    std.panic.assert(hot.tree.local(root, public_name).unwrap().target == original.target);
+    std.panic.assert(hot.tree.local(root, own) == cold.tree.local(root, own));
+}
+
+test expand_before_registering_items {
+    var sources = SourceMap<>.new();
+    var strings = StringPool<>.new();
+    let content = "define one 1 { pub const \$0 = 1; } \$one generated const text = @builtin.include_str(\"package.fl\");";
+    let file = sources.add("compiler-neo/resolve/virtual.fl", content);
+    let inputs = [PackageSources.new(PackageId.new(0u16).unwrap(), sym(strings.ref, "virtual"), file)];
+    let resolved = build(inputs.as_slice(), sources.ref, strings.ref)! {
+        _ => std.panic.panic("expand file"),
+    }
+    let tree = resolved.ref.tree;
+    let module = tree.module_for_file(file).unwrap();
+    let generated = tree.expanded_file(file);
+    std.panic.assert(generated != file and tree.module_for_file(generated) == module);
+    std.panic.assert(tree.local(module, sym(strings.ref, "generated")).is_some());
+    std.panic.assert(tree.expansions.len() == 2usize);
+    std.panic.assert(tree.expansions[0usize].id.* != tree.expansions[1usize].id.*);
+    let tracked = tree.expansions[1usize].included_path.*.unwrap();
+    std.panic.assert(strings.get(tracked).unwrap().ends_with("compiler-neo/resolve/package.fl"));
+    std.panic.assert(sources.text(generated).unwrap().contains("pub const PACKAGE"));
+    std.panic.assert_eq(sources.text(file).unwrap(), content);
+}
+
+test expanded_public_glob_is_still_forbidden {
+    var sources = SourceMap<>.new();
+    var strings = StringPool<>.new();
+    let file = sources.add("lib.fl", "define exports 1 { pub use \$0.*; } pub mod api {} \$exports api");
+    let inputs = [PackageSources.new(PackageId.new(0u16).unwrap(), sym(strings.ref, "demo"), file)];
+    std.panic.assert(build(inputs.as_slice(), sources.ref, strings.ref) matches error ResolveErr.PublicGlobImport);
+}
+
+use assemble.resolve_file;
+use evaluate.{parse, scan}
+use luna_syntax.AstTree;
+use source_map.FileId;
+
+fn single_file(
+    ast: *AstTree<map, file>,
+    strings: *StringPool<>,
+    pkg: PackageId,
+    name: SymId,
+    code: *u16,
+) -> !ResolveErr ResolvedPackageSet<> where quote map: *SourceMap, quote file: FileId {
+    resolve_file(ast, strings, pkg, name)# {
+        emit_diag(d) => code.* = d.code.number,
+    }
+}
+
+test single_file_recovers_only_missing_imports {
+    var sources = SourceMap<>.new();
+    var strings = StringPool<>.new();
+    let pkg = PackageId.new(0u16).unwrap();
+    let name = sym(strings.ref, "example");
+    let file = sources.add("lib.fl", "use unavailable.X; pub mod inner { pub const v = 1; } pub use inner.v as alias; pub fn own() -> u32 { 1u32 }");
+    let inputs = [PackageSources.new(pkg, name, file)];
+    std.panic.assert(build(inputs.as_slice(), sources.ref, strings.ref) matches error ResolveErr.MissingImport);
+    var errors = false;
+    var tokens = scan<sources.ref, file>(strings.ref, errors.ref)! {
+        _ => std.panic.panic("lex"),
+    }
+    let ast = parse(tokens.ref, strings.ref, errors.ref);
+    std.panic.assert(not errors);
+    var code = 0u16;
+    var result = single_file(ast.ref, strings.ref, pkg, name, code.ref)! {
+        _ => std.panic.panic("recover"),
+    }
+    std.panic.assert_eq(code, 4005u16);
+    let root = result.tree.module_for_file(file).unwrap();
+    let nested = child(result.ref.tree, root, sym(strings.ref, "inner"));
+    let alias = result.tree.local(root, sym(strings.ref, "alias")).unwrap();
+    std.panic.assert(alias.target == result.tree.local(nested, sym(strings.ref, "v")).unwrap().target);
+    let found = result.tree.lookup(root, sym(strings.ref, "own"))! {
+        _ => std.panic.panic("own"),
+    }
+    std.panic.assert(found.is_some());
+    std.panic.assert(result.tree.local(root, sym(strings.ref, "X")).is_none());
+}
+
+test visibility_and_glob_identity {
+    var sources = SourceMap<>.new();
+    var strings = StringPool<>.new();
+    let pkg = PackageId.new(0u16).unwrap();
+    let name = sym(strings.ref, "test_pkg");
+    let source =
+        "pub mod a { pub const value = 1; private const hidden = 2; const internal = 3; } mod b { pub use .a.value; } mod c { pub const value = 4; } mod diamond { use .a.*; use .b.*; } mod conflict { use .a.*; use .c.*; }";
+    let file = sources.add("lib.fl", source);
+    let inputs = [PackageSources.new(pkg, name, file)];
+    var result = build(inputs.as_slice(), sources.ref, strings.ref)! {
+        _ => std.panic.panic("visibility"),
+    }
+    let root = result.tree.package_root(pkg).unwrap();
+    let diamond = child(result.ref.tree, root, sym(strings.ref, "diamond"));
+    let conflict = child(result.ref.tree, root, sym(strings.ref, "conflict"));
+    let a = child(result.ref.tree, root, sym(strings.ref, "a"));
+    let value = sym(strings.ref, "value");
+    let lookup = result.tree.lookup(diamond, value)! {
+        _ => std.panic.panic("diamond"),
+    }
+    std.panic.assert(lookup.unwrap() == result.tree.local(a, value).unwrap().target);
+    std.panic.assert(result.tree.lookup(conflict, value) matches error ResolveErr.AmbiguousName);
+    let hidden = [sym(strings.ref, "a"), sym(strings.ref, "hidden")];
+    std.panic.assert(result.tree.resolve_path(diamond, PathAnchor.super_anchor(1u16), hidden.as_slice()) matches error ResolveErr.PrivateImport);
+    let invalid = sources.add("bad.fl", "mod a { const internal = 3; } pub use a.internal;");
+    let invalid_inputs = [PackageSources.new(pkg, name, invalid)];
+    std.panic.assert(build(invalid_inputs.as_slice(), sources.ref, strings.ref) matches error ResolveErr.PrivateReexport);
+}
+
+test malformed_file_stops_package_assembly {
+    var sources = SourceMap<>.new();
+    var strings = StringPool<>.new();
+    let file = sources.add("lib.fl", "pub fn broken( {");
+    let inputs = [PackageSources.new(PackageId.new(0u16).unwrap(), sym(strings.ref, "demo"), file)];
+    std.panic.assert(build(inputs.as_slice(), sources.ref, strings.ref) matches error ResolveErr.ParseFailed);
+}

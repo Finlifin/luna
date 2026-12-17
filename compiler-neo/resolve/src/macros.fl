@@ -19,6 +19,10 @@ pub enum MacroErr {
     IncludePathEscape,
     IncludeFileMissing,
     InvalidMacroArgument,
+    InvalidIncludeEncoding,
+    IncludeTooLarge,
+    InvalidItemExpansion,
+    TooManyExpansions,
 }
 
 derive Clone, Copy, Eq, Debug for MacroErr;
@@ -53,3 +57,135 @@ where
 }
 
 pub effect expand_macro(call: MacroCallSite) -> !MacroErr MacroExpansion<>;
+
+use luna_lex.decode_string_literal;
+use paths.{canonical, check_relative, contained, parent}
+use std.path.join_paths;
+use templates.substitute;
+use vfs_kit.Vfs;
+
+-- One session owns the expansion ID sequence. Source paths identify real
+-- caller files, so moving between modules never changes a relative include
+-- into a lookup under the process working directory.
+pub struct MacroExpander {
+    next: u32,
+}
+
+impl MacroExpander {
+    pub fn new() -> Self {
+        Self { next: 1u32 }
+    }
+
+    -- A handler for expand_macro can get these fragments from the call span.
+    -- A template receives the full $name ... call and its preceding definition.
+    -- A built-in receives its single literal argument, including quotes.
+    pub fn expand(
+        *self,
+        call: MacroCallSite,
+        input: str,
+        .definition: str = "",
+        .caller_path: str = "",
+        .depth: usize = 0usize,
+    ) -> !MacroErr MacroExpansion<>
+    where
+        outcomes modify(self) and read(input, definition, caller_path, .heap, .external) and write(.heap, .external) and kill(.heap) and system(),
+    {
+        return error MacroErr.ExpansionDepthExceeded while depth >= 128usize;
+        let id? = ExpansionId.new(self.next.*) else { return error MacroErr.TooManyExpansions; }
+        var files = Vec<String>.new();
+        let result = call.kind match {
+            .template_define => substitute(definition, input, call.in_item_position)!,
+            .builtin_include_bytes or .builtin_include_str => {
+                return error MacroErr.InvalidItemExpansion while call.in_item_position;
+                let path = include_path(caller_path, input)!;
+                let source = include(path.as_str(), call.kind)!;
+                files.push(path);
+                source
+            },
+            .construct_macro => return error MacroErr.UnknownMacro,
+        }
+        self.next.* += 1u32;
+        MacroExpansion<> { expansion_id: id, expanded_source: result, tracked_files: files }
+    }
+}
+
+fn include_path(caller: str, input: str) -> !MacroErr String {
+    return error MacroErr.IncludeFileMissing while caller.is_empty();
+    let literal = decode_string_literal(input.trim())! {
+        _ => return error MacroErr.InvalidMacroArgument,
+    }
+    let root = parent(caller);
+    check_relative(root, literal.as_str())! {
+        _ => return error MacroErr.IncludePathEscape,
+    }
+    let base = canonical(root)! {
+        _ => return error MacroErr.IncludeFileMissing,
+    }
+    let path = join_paths(base.as_str(), literal.as_str());
+    let resolved = canonical(path.as_str())! {
+        _ => return error MacroErr.IncludeFileMissing,
+    }
+    return error MacroErr.IncludePathEscape while not contained(base.as_str(), resolved.as_str());
+    resolved
+}
+
+fn include(path: str, kind: MacroCallKind) -> !MacroErr String {
+    let meta = std.fs.metadata(path)! {
+        _ => return error MacroErr.IncludeFileMissing,
+    }
+    return error MacroErr.IncludeFileMissing while not meta.is_file();
+    return error MacroErr.IncludeTooLarge while meta.len() > 16777216u64;
+    let fs = Vfs<>.new();
+    let bytes = fs.read(path)! {
+        _ => return error MacroErr.IncludeFileMissing,
+    }
+    return error MacroErr.IncludeTooLarge while bytes.len() > 16777216usize;
+    if kind == MacroCallKind.builtin_include_bytes {
+        return byte_array(bytes.as_slice());
+    }
+    let text = String.from_utf8_vec(bytes)! {
+        _ => return error MacroErr.InvalidIncludeEncoding,
+    }
+    quoted(text.as_str())
+}
+
+fn quoted(text: str) -> String {
+    var out = String.from_str("\"");
+    for c in text.chars() {
+        c match {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            '\\' or '"' or '$' => {
+                out.push_char('\\');
+                out.push_char(c);
+            },
+            _ => out.push_char(c),
+        }
+    }
+    out.push_char('"');
+    out
+}
+
+fn digit(n: u8) -> char = char.from_u32(48u32 + n.as(u32)).unwrap();
+
+fn byte_array(bytes: Slice<u8>) -> String {
+    var out = String.from_str("[");
+    for i in 0usize..bytes.len() {
+        if i != 0usize {
+            out.push_str(", ");
+        }
+        let n = bytes[i].*;
+        if n >= 100u8 {
+            out.push_char(digit(n / 100u8));
+        }
+        if n >= 10u8 {
+            out.push_char(digit(n / 10u8 % 10u8));
+        }
+        out.push_char(digit(n % 10u8));
+        out.push_str("u8");
+    }
+    out.push_char(']');
+    out
+}
