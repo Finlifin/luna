@@ -267,3 +267,11 @@ test quote_template_materializes_actual_once {
     std.panic.assert(contains(b.ref, RawOp.LET));
     std.panic.assert(contains(b.ref, RawOp.INT_ADD));
 }
+
+test opening_callback_rebases_its_outer_type_binder {
+    var code = 0u16;
+    let direct = program("fn apply(cb: fn(T) -> T, x: T) -> T where T { cb(x) }", code.ref).unwrap();
+    std.panic.assert(contains(direct.ref, RawOp.CALL_SIMPLE));
+    let nested = program("fn apply(cb: fn(?T) -> ?T, x: ?T) -> ?T where T { cb(x) }", code.ref).unwrap();
+    std.panic.assert_eq(nested.ty_of(nested.root.unwrap()).unwrap(), nested.locals_slice()[1usize].ty.*);
+}

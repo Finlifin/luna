@@ -9,8 +9,8 @@ use luna_base.{DeclId, SymId}
 use luna_body_ir.{BodyOperand, ExprId, RawOp}
 use luna_fcu.Fcu;
 use luna_hir.{HirNode, HirNodeId}
-use luna_pool.InferenceArena;
 use luna_pool.{InferTermId, MetaId, RawTermTag, TermId, TypeRef}
+use luna_pool.{InferenceArena, data_is_term}
 use luna_resolution.WaitKey;
 use scheduler.{GoalStep, await_fact}
 use std.prelude.*;
@@ -47,6 +47,58 @@ impl:calls Expressions<fc> where quote fc: *Fcu {
     fn signature_term(*self, sig: TermId, slot: usize) -> !ElabErr TermId {
         let raw? = fc.pool.extra_word(sig, slot) else { return error ElabErr.InvalidCall; }
         TermId.from_raw(raw).ok_or(ElabErr.InvalidType)
+    }
+
+    -- Entering a first-class callable consumes its innermost binder.
+    -- Shift outer references through nested applications without rewriting
+    -- binders belonging to a deeper function type.
+    fn open_slot(*self, t: TermId, depth: u32) -> !ElabErr TermId {
+        self.unit.*.budgets.spend(1u64)!;
+        let tag = fc.pool.tag_of(t);
+        if tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE {
+            let (level, index, sort) = fc.pool.bound_parts(t);
+            return t while level < depth;
+            return error ElabErr.UnresolvedMandatoryObligation while level == depth;
+            return fc.pool.try_bound(level - 1u32, index, sort).unwrap();
+        }
+        if data_is_term(tag) {
+            let raw = fc.pool.data_of(t);
+            let sub = self.open_slot(TermId.from_raw(raw).unwrap(), depth)!;
+            return t while sub.raw_u32() == raw;
+            return fc.pool.alloc_term(tag, sub.raw_u32());
+        }
+        let next = if tag == RawTermTag.FUNCTION { depth + 1u32 } else { depth }
+        var words = Vec<u32>.new();
+        var changed = false;
+        for i in 0usize..fc.pool.extra_slice(t).len_usize() {
+            let old = fc.pool.extra_word(t, i).unwrap();
+            var word = old;
+            if fc.pool.extra_is_term(t, i) {
+                word = self.open_slot(TermId.from_raw(old).unwrap(), next)!.raw_u32();
+                changed = changed or word != old;
+            }
+            words.push(word);
+        }
+        return t while not changed;
+        fc.pool.intern(tag, 0u32, words.as_slice())
+    }
+
+    fn callable_signature(*self, core: TermId) -> !ElabErr TermId {
+        let sig? = self.callable(core) else { return error ElabErr.InvalidCall; }
+        let count = fc.pool.extra_word(sig, 1usize).unwrap().as(usize);
+        var words = Vec<u32>.new();
+        var changed = false;
+        for i in 0usize..fc.pool.extra_slice(sig).len_usize() {
+            let old = fc.pool.extra_word(sig, i).unwrap();
+            var raw = old;
+            if i == 0usize or (i >= 2usize and i < count + 2usize) {
+                raw = self.open_slot(TermId.from_raw(old).unwrap(), 0u32)!.raw_u32();
+                changed = changed or raw != old;
+            }
+            words.push(raw);
+        }
+        return sig while not changed;
+        fc.pool.intern(RawTermTag.FUNCTION, 0u32, words.as_slice())
     }
 
     fn call_parameters(*self, d: DeclId, params: *Vec<HirNodeId>, metas: *Vec<InferTermId>) -> !ElabErr void {
@@ -176,7 +228,12 @@ impl:calls Expressions<fc> where quote fc: *Fcu {
         let target = if explicit { self.child(head, 0usize)! } else { candidate }
         let invoke = if self.kind(target) == .projection { self.method(self.node(target))! } else { Invocation { callee: self.check(target, null)! } }
         let callee = invoke.callee;
-        let sig? = self.callable(self.value_type(callee).core) else { return error ElabErr.InvalidCall; }
+        let core = self.value_type(callee).core;
+        let sig = if self.unit.*.body.body.op_of(callee) == RawOp.FUNCTION or invoke.witness.is_some() {
+            self.callable(core).ok_or(ElabErr.InvalidCall)!
+        } else {
+            self.callable_signature(core)!
+        }
         let count = fc.pool.extra_word(sig, 1usize).unwrap().as(usize);
         let result = self.signature_term(sig, 0usize)!;
         var params = Vec<HirNodeId>.new();
