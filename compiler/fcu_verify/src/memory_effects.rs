@@ -27,6 +27,21 @@ use crate::provider::{
     type_is_enum, type_is_pointer,
 };
 
+type ViewInputs = Vec<(usize, Projection)>;
+
+type ViewMemo = FxHashMap<DeclId, Option<ViewInputs>>;
+
+fn view_call_args(body: BodyIrRef<'_>, expr: ExprId) -> Vec<(usize, ExprId)> {
+    match body.expr_view(expr) {
+        ExprView::CallSimple { arguments, .. } => arguments.iter().enumerate().collect(),
+        ExprView::Call { arguments, .. } => arguments
+            .iter()
+            .map(|a| (a.parameter as usize, a.value))
+            .collect(),
+        _ => unreachable!(),
+    }
+}
+
 fn footprint_subsumed(actual: &FootprintEntry, allowed: &[FootprintEntry]) -> bool {
     allowed.iter().any(|a| {
         a.kind == actual.kind
@@ -11245,16 +11260,41 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
 
     // A local spec may expose a structural view. Only follow checked
     // projections of an input, never a pointer loaded from that input.
-    fn spec_projection(&mut self, callee: ExprId) -> Option<(usize, Projection)> {
-        self.local_spec_projection(self.body, callee, &mut FxHashMap::default())
+    fn view_arguments(
+        &mut self,
+        caller: BodyIrRef<'_>,
+        callee: ExprId,
+        arguments: &[(usize, ExprId)],
+        memo: &mut ViewMemo,
+    ) -> Option<Vec<(ExprId, Projection)>> {
+        let decl = extract_direct_callee_decl(caller, callee)?;
+        let protocols = &self.pt.fcu.protocols;
+        if Some(decl) == protocols.empty_view {
+            return Some(Vec::new());
+        }
+        if Some(decl) == protocols.union_view {
+            // The variadic pack is represented by a single tuple.
+            let [(_, pack)] = arguments else { return None };
+            let ExprView::Tuple(items) = caller.expr_view(*pack) else {
+                return None;
+            };
+            return Some(items.iter().map(|e| (e, Projection::Whole)).collect());
+        }
+        self.local_spec_projection(caller, callee, memo)?
+            .into_iter()
+            .map(|(slot, path)| {
+                let (_, actual) = arguments.iter().find(|(i, _)| *i == slot)?;
+                Some((*actual, path))
+            })
+            .collect()
     }
 
     fn local_spec_projection(
         &mut self,
         caller: BodyIrRef<'_>,
         callee: ExprId,
-        memo: &mut FxHashMap<DeclId, Option<(usize, Projection)>>,
-    ) -> Option<(usize, Projection)> {
+        memo: &mut ViewMemo,
+    ) -> Option<ViewInputs> {
         // A trait method may be overridden. Only follow statically selected bodies.
         let decl = match caller.expr_view(callee) {
             ExprView::Function(d) | ExprView::FunctionInstance { declaration: d, .. } => d,
@@ -11280,7 +11320,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             .provider
             .body_for(self.pt, VerifyKey::Decl(decl))
             .ok()??;
-        let projection = self.input_projection(body.as_ref().as_ref(), body.root, memo);
+        let projection = self.input_projections(body.as_ref().as_ref(), body.root, memo);
         memo.insert(decl, projection.clone());
         projection
     }
@@ -11288,62 +11328,71 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
     fn input_projection(
         &mut self,
         body: BodyIrRef<'_>,
-        mut e: ExprId,
-        memo: &mut FxHashMap<DeclId, Option<(usize, Projection)>>,
+        e: ExprId,
+        memo: &mut ViewMemo,
     ) -> Option<(usize, Projection)> {
-        let mut fields = SmallVec::<[u32; 4]>::new();
-        let mut cell = false;
-        while e.is_some() {
+        let mut inputs = self.input_projections(body, e, memo)?;
+        if inputs.len() != 1 {
+            return None;
+        }
+        inputs.pop()
+    }
+
+    fn input_projections(
+        &mut self,
+        body: BodyIrRef<'_>,
+        root: ExprId,
+        memo: &mut ViewMemo,
+    ) -> Option<ViewInputs> {
+        let mut inputs = Vec::new();
+        let mut work = vec![(root, Projection::Whole, false)];
+        let mut seen = FxHashSet::default();
+        while let Some((e, path, cell)) = work.pop() {
+            if e.is_none() || e.index() >= body.node_count() {
+                return None;
+            }
+            if !seen.insert((e, path.clone(), cell)) {
+                continue;
+            }
             match body.expr_view(e) {
-                ExprView::Block { statements, result } if statements.is_empty() => e = result,
-                ExprView::Return(value) => e = value,
-                // A value field is structural only for a view of its own
-                // storage. Reading a pointer field and following its target
-                // must not grant access to that target via the field slot.
+                ExprView::Block { statements, result } if statements.is_empty() => {
+                    work.push((result, path, cell))
+                }
+                ExprView::Return(value) => work.push((value, path, cell)),
                 ExprView::MemSpecUnary {
                     op: MemSpecUnaryOp::CellView,
                     operand,
-                } => {
-                    cell = true;
-                    e = operand;
-                }
+                } => work.push((operand, path, true)),
+                // Never follow the target of a loaded pointer field as if
+                // the target were part of the field's own storage.
                 ExprView::Field { value, index, .. } | ExprView::AnonField { value, index, .. }
                     if cell =>
                 {
-                    fields.push(index);
-                    e = value;
+                    work.push((value, Projection::Field(index).project(&path), cell))
                 }
-                ExprView::MemRefCellView { target, range } if range.is_none() => e = target,
+                ExprView::MemRefCellView { target, range } if range.is_none() => {
+                    work.push((target, path, cell))
+                }
                 ExprView::PtrField { pointer, index, .. }
                 | ExprView::PtrAnonField { pointer, index, .. } => {
-                    fields.push(index);
-                    e = pointer;
+                    work.push((pointer, Projection::Field(index).project(&path), cell))
                 }
-                ExprView::CallSimple {
-                    callee, arguments, ..
-                } => {
-                    let (slot, path) = self.local_spec_projection(body, callee, memo)?;
-                    fields.extend(path.indices()?.iter().rev().copied());
-                    e = arguments.iter().nth(slot)?;
+                ExprView::MemViewUnion(items) => {
+                    work.extend(items.iter().map(|item| (item, path.clone(), cell)))
                 }
-                ExprView::Call {
-                    callee, arguments, ..
-                } => {
-                    let (slot, path) = self.local_spec_projection(body, callee, memo)?;
-                    fields.extend(path.indices()?.iter().rev().copied());
-                    e = arguments
-                        .iter()
-                        .find(|a| a.parameter as usize == slot)?
-                        .value;
+                ExprView::CallSimple { callee, .. } | ExprView::Call { callee, .. } => {
+                    let args = view_call_args(body, e);
+                    for (actual, prefix) in self.view_arguments(body, callee, &args, memo)? {
+                        work.push((actual, prefix.project(&path), cell));
+                    }
                 }
                 ExprView::Local(slot) if slot.index() < body.header.param_count as usize => {
-                    fields.reverse();
-                    return Some((slot.index(), Projection::fields(&fields)));
+                    inputs.push((slot.index(), path))
                 }
                 _ => return None,
             }
         }
-        None
+        Some(inputs)
     }
 
     fn collect_spec_view_roots(
@@ -11397,43 +11446,24 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     self.collect_spec_view_roots(state, v, out);
                 }
             }
-            ExprView::CallSimple {
-                callee, arguments, ..
-            } => {
-                let start = out.len();
+            ExprView::CallSimple { callee, .. } | ExprView::Call { callee, .. } => {
+                let args = view_call_args(self.body, expr);
                 if self.body.ty(expr).core == TermId::MEMORY_VIEW
-                    && let Some((slot, path)) = self.spec_projection(callee)
-                    && let Some(actual) = arguments.iter().nth(slot)
+                    && let Some(items) =
+                        self.view_arguments(self.body, callee, &args, &mut ViewMemo::default())
                 {
+                    for (actual, path) in items {
+                        let start = out.len();
+                        self.collect_spec_view_roots(state, actual, out);
+                        for entry in &mut out[start..] {
+                            entry.2 = entry.2.project(&path);
+                        }
+                    }
+                    return;
+                }
+                let start = out.len();
+                for (_, actual) in args {
                     self.collect_spec_view_roots(state, actual, out);
-                    for entry in &mut out[start..] {
-                        entry.2 = entry.2.project(&path);
-                    }
-                    return;
-                }
-                for a in arguments.iter() {
-                    self.collect_spec_view_roots(state, a, out);
-                }
-                for entry in &mut out[start..] {
-                    entry.2 = FootprintEntry::WHOLE_SLOT;
-                }
-            }
-            ExprView::Call {
-                callee, arguments, ..
-            } => {
-                let start = out.len();
-                if self.body.ty(expr).core == TermId::MEMORY_VIEW
-                    && let Some((slot, path)) = self.spec_projection(callee)
-                    && let Some(actual) = arguments.iter().find(|a| a.parameter as usize == slot)
-                {
-                    self.collect_spec_view_roots(state, actual.value, out);
-                    for entry in &mut out[start..] {
-                        entry.2 = entry.2.project(&path);
-                    }
-                    return;
-                }
-                for a in arguments.iter() {
-                    self.collect_spec_view_roots(state, a.value, out);
                 }
                 for entry in &mut out[start..] {
                     entry.2 = FootprintEntry::WHOLE_SLOT;

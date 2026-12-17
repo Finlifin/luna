@@ -238,6 +238,28 @@ fn main() -> i32 { let d = Data { n: 42 } let x = 0; d.inspect(x.ref) }
         &["[E7308]", "read(self.n)"],
     );
 
+    let union = r#"
+struct Data { n: i32, m: i32, z: i32 }
+spec fn pair(a: *Data, b: *Data) -> MemoryView {
+    union_view(a.n'refcell, union_view(empty_view(), b.m'refcell))
+}
+impl Data {
+    spec fn region(*self) -> MemoryView { pair(self, self) }
+    pub fn get(*self) -> i32
+    where outcomes read(self.region())
+    {
+        self.n.* + self.m.*
+    }
+}
+"#;
+    check("union", union, 0, &[]);
+    check(
+        "union_sibling",
+        &union.replace("self.m.*", "self.z.*"),
+        1,
+        &["[E7301]", "read(self.z)"],
+    );
+
     let named_view = r#"
 struct Leaf { n: i32, m: i32 }
 impl Leaf {

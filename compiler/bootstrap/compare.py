@@ -682,7 +682,24 @@ impl Read for A { fn get(*self) -> i32 { self.n.* } }
 fn main() -> i32 { let a = A { n: 21 }; a.twice() }
 """
 
+LOCAL_UNION = """
+struct Data { n: i32, m: i32, z: i32 }
+impl Data {
+    spec fn pair(*self) -> MemoryView {
+        union_view(self.n'refcell, union_view(empty_view(), self.m'refcell))
+    }
+    pub fn get(*self) -> i32
+    where outcomes read(self.pair())
+    {
+        self.n.* + self.m.*
+    }
+}
+fn main() -> i32 { let d = Data { n: 12, m: 30, z: 1 } d.get() }
+"""
+
 CASES = {
+    "local_union": (LOCAL_UNION, 42),
+    "local_union_sibling": (LOCAL_UNION.replace("self.m.*", "self.z.*"), None),
     "value_spec_read": (SPEC_VIEW.replace("value_view(*self)", "value_view(self)").replace("self.n'refcell", "self.n'cell"), 42),
     "value_spec_sibling": (SPEC_VIEW.replace("value_view(*self)", "value_view(self)").replace("self.n'refcell", "self.n'cell").replace("self.n.*", "self.m.*"), None),
     "enum_spec_return": (ENUM_RETURN, 42),
