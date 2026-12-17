@@ -672,3 +672,33 @@ test atomics_and_aligned_memory {
     let target = TargetMachine.host(api.ref).unwrap();
     expect(target.emit(m.ref).unwrap().bytes().len() > 32usize);
 }
+
+test debug_sessions_finalize_before_passes {
+    let lib = Llvm.system_library().unwrap();
+    let api = unsafe { Llvm.load(lib.ref) }.unwrap();
+    let ctx = Context.new(api.ref);
+    let target = TargetMachine.host(api.ref).unwrap();
+    for i in 0usize..2usize {
+        let m =
+            ctx
+                .parse_ir(
+                    "declare i32 @helper(i32) define void @unmapped() { ret void } define i32 @start(i32 %arg) { %x = call i32 @helper(i32 %arg) ret i32 %x }",
+                )
+                .unwrap();
+        do {
+            let detail = if i == 0usize { debug_info.DebugDetail.lines } else { debug_info.DebugDetail.full }
+            let debug = m.debug_info("module.fl", "/source", detail, true).unwrap();
+            expect(debug.annotate("missing", 2u32) matches error LlvmErr.InvalidName);
+            debug.annotate("start", 7u32).unwrap();
+            expect(debug.annotate("start", 2u32) matches error LlvmErr.Duplicate);
+            debug.annotate_all().unwrap();
+        }
+        m.verify().unwrap();
+        let text = m.ir();
+        expect(text.as_str().unwrap().contains("define void @unmapped() !dbg"));
+        expect(text.as_str().unwrap().contains("!DILocation(line: 7"));
+        expect(text.as_str().unwrap().contains("!DIBasicType") == (i == 1usize));
+        target.optimize(m.ref, "default<O2>").unwrap();
+        expect(target.emit(m.ref).unwrap().bytes().len() > 128usize);
+    }
+}

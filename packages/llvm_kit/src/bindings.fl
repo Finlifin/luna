@@ -450,9 +450,114 @@ typealias LLVMBuildMemSetFn =
     ^attrs.abi(.c)
     unsafe fn(Handle, Handle, Handle, Handle, u32) -> Handle;
 
+typealias LLVMCreateDIBuilderFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> Handle;
+typealias LLVMDisposeDIBuilderFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> void;
+typealias LLVMDIBuilderFinalizeFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> void;
+typealias LLVMDIBuilderCreateCompileUnitFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, i32, Handle, *u8, usize, i32, *u8, usize, u32, *u8, usize, i32, u32, i32, i32, *u8, usize, *u8, usize) -> Handle;
+typealias LLVMDIBuilderCreateFileFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, *u8, usize, *u8, usize) -> Handle;
+typealias LLVMDIBuilderCreateSubroutineTypeFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, *?Handle, u32, i32) -> Handle;
+typealias LLVMDIBuilderCreateBasicTypeFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, *u8, usize, u64, u32, i32) -> Handle;
+typealias LLVMDIBuilderCreateFunctionFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, *u8, usize, *u8, usize, Handle, u32, Handle, i32, i32, u32, i32, i32) -> Handle;
+typealias LLVMDIBuilderCreateDebugLocationFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, u32, u32, Handle, ?Handle) -> Handle;
+typealias LLVMGetSubprogramFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> ?Handle;
+typealias LLVMSetSubprogramFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle) -> void;
+typealias LLVMInstructionSetDebugLocFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle) -> void;
+typealias LLVMSetCurrentDebugLocation2Fn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, ?Handle) -> void;
+typealias LLVMGetModuleFlagFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, *u8, usize) -> ?Handle;
+typealias LLVMAddModuleFlagFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, i32, *u8, usize, Handle) -> void;
+typealias LLVMValueAsMetadataFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> Handle;
+typealias LLVMDebugMetadataVersionFn =
+    ^attrs.abi(.c)
+    unsafe fn() -> u32;
+typealias LLVMGetFirstFunctionFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> ?Handle;
+typealias LLVMGetNextFunctionFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> ?Handle;
+typealias LLVMGetValueName2Fn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, *usize) -> ?MessagePtr;
+typealias LLVMGetNextBasicBlockFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> ?Handle;
+typealias LLVMGetFirstInstructionFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> ?Handle;
+typealias LLVMGetNextInstructionFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> ?Handle;
+typealias LLVMGetReturnTypeFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> Handle;
+typealias LLVMCountParamsFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> u32;
+typealias LLVMGetLinkageFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> i32;
+
 -- Raw LLVM-C functions borrow the same dynamic library throughout.
 pub struct Llvm {
     owner: *Library,
+    LLVMCreateDIBuilder: Binding<LLVMCreateDIBuilderFn>,
+    LLVMDisposeDIBuilder: Binding<LLVMDisposeDIBuilderFn>,
+    LLVMDIBuilderFinalize: Binding<LLVMDIBuilderFinalizeFn>,
+    LLVMDIBuilderCreateCompileUnit: Binding<LLVMDIBuilderCreateCompileUnitFn>,
+    LLVMDIBuilderCreateFile: Binding<LLVMDIBuilderCreateFileFn>,
+    LLVMDIBuilderCreateSubroutineType: Binding<LLVMDIBuilderCreateSubroutineTypeFn>,
+    LLVMDIBuilderCreateBasicType: Binding<LLVMDIBuilderCreateBasicTypeFn>,
+    LLVMDIBuilderCreateFunction: Binding<LLVMDIBuilderCreateFunctionFn>,
+    LLVMDIBuilderCreateDebugLocation: Binding<LLVMDIBuilderCreateDebugLocationFn>,
+    LLVMGetSubprogram: Binding<LLVMGetSubprogramFn>,
+    LLVMSetSubprogram: Binding<LLVMSetSubprogramFn>,
+    LLVMInstructionSetDebugLoc: Binding<LLVMInstructionSetDebugLocFn>,
+    LLVMSetCurrentDebugLocation2: Binding<LLVMSetCurrentDebugLocation2Fn>,
+    LLVMGetModuleFlag: Binding<LLVMGetModuleFlagFn>,
+    LLVMAddModuleFlag: Binding<LLVMAddModuleFlagFn>,
+    LLVMValueAsMetadata: Binding<LLVMValueAsMetadataFn>,
+    LLVMDebugMetadataVersion: Binding<LLVMDebugMetadataVersionFn>,
+    LLVMGetFirstFunction: Binding<LLVMGetFirstFunctionFn>,
+    LLVMGetNextFunction: Binding<LLVMGetNextFunctionFn>,
+    LLVMGetValueName2: Binding<LLVMGetValueName2Fn>,
+    LLVMGetNextBasicBlock: Binding<LLVMGetNextBasicBlockFn>,
+    LLVMGetFirstInstruction: Binding<LLVMGetFirstInstructionFn>,
+    LLVMGetNextInstruction: Binding<LLVMGetNextInstructionFn>,
+    LLVMGetReturnType: Binding<LLVMGetReturnTypeFn>,
+    LLVMCountParams: Binding<LLVMCountParamsFn>,
+    LLVMGetLinkage: Binding<LLVMGetLinkageFn>,
     LLVMSetAlignment: Binding<LLVMSetAlignmentFn>,
     LLVMSetWeak: Binding<LLVMSetWeakFn>,
     LLVMSetVolatile: Binding<LLVMSetVolatileFn>,
@@ -630,6 +735,84 @@ impl Llvm {
     pub unsafe fn load(lib: *Library) -> &lib !LlvmErr Self {
         Llvm {
             owner: lib,
+            LLVMCreateDIBuilder: lib.require("LLVMCreateDIBuilder", LLVMCreateDIBuilderFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMDisposeDIBuilder: lib.require("LLVMDisposeDIBuilder", LLVMDisposeDIBuilderFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMDIBuilderFinalize: lib.require("LLVMDIBuilderFinalize", LLVMDIBuilderFinalizeFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMDIBuilderCreateCompileUnit: lib.require("LLVMDIBuilderCreateCompileUnit", LLVMDIBuilderCreateCompileUnitFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMDIBuilderCreateFile: lib.require("LLVMDIBuilderCreateFile", LLVMDIBuilderCreateFileFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMDIBuilderCreateSubroutineType: lib.require("LLVMDIBuilderCreateSubroutineType", LLVMDIBuilderCreateSubroutineTypeFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMDIBuilderCreateBasicType: lib.require("LLVMDIBuilderCreateBasicType", LLVMDIBuilderCreateBasicTypeFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMDIBuilderCreateFunction: lib.require("LLVMDIBuilderCreateFunction", LLVMDIBuilderCreateFunctionFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMDIBuilderCreateDebugLocation: lib.require("LLVMDIBuilderCreateDebugLocation", LLVMDIBuilderCreateDebugLocationFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetSubprogram: lib.require("LLVMGetSubprogram", LLVMGetSubprogramFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMSetSubprogram: lib.require("LLVMSetSubprogram", LLVMSetSubprogramFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMInstructionSetDebugLoc: lib.require("LLVMInstructionSetDebugLoc", LLVMInstructionSetDebugLocFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMSetCurrentDebugLocation2: lib.require("LLVMSetCurrentDebugLocation2", LLVMSetCurrentDebugLocation2Fn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetModuleFlag: lib.require("LLVMGetModuleFlag", LLVMGetModuleFlagFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMAddModuleFlag: lib.require("LLVMAddModuleFlag", LLVMAddModuleFlagFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMValueAsMetadata: lib.require("LLVMValueAsMetadata", LLVMValueAsMetadataFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMDebugMetadataVersion: lib.require("LLVMDebugMetadataVersion", LLVMDebugMetadataVersionFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetFirstFunction: lib.require("LLVMGetFirstFunction", LLVMGetFirstFunctionFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetNextFunction: lib.require("LLVMGetNextFunction", LLVMGetNextFunctionFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetValueName2: lib.require("LLVMGetValueName2", LLVMGetValueName2Fn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetNextBasicBlock: lib.require("LLVMGetNextBasicBlock", LLVMGetNextBasicBlockFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetFirstInstruction: lib.require("LLVMGetFirstInstruction", LLVMGetFirstInstructionFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetNextInstruction: lib.require("LLVMGetNextInstruction", LLVMGetNextInstructionFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetReturnType: lib.require("LLVMGetReturnType", LLVMGetReturnTypeFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMCountParams: lib.require("LLVMCountParams", LLVMCountParamsFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetLinkage: lib.require("LLVMGetLinkage", LLVMGetLinkageFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
             LLVMSetAlignment: lib.require("LLVMSetAlignment", LLVMSetAlignmentFn)! {
                 _ => return error LlvmErr.Symbol,
             },

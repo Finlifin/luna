@@ -1,0 +1,197 @@
+{-
+    A debug session borrows a module. Finishing the session resolves temporary
+    metadata before verification. LLVM owns the resulting file and subprograms.
+-}
+use bindings.Handle;
+use ir.{Builder, LlvmErr, Module}
+use std.ffi.with_cstr;
+use std.prelude.*;
+
+pub enum DebugDetail {
+    lines,
+    full,
+}
+
+derive Clone, Copy, Eq for DebugDetail;
+
+pub struct DebugInfo {
+    module: *Module,
+    raw: Handle,
+    file: Handle,
+    detail: DebugDetail,
+    optimized: bool,
+}
+
+impl Drop for DebugInfo {
+    fn drop(*self) {
+        let api = self.module.*.context.*.api.*;
+        unsafe {
+            api.LLVMDIBuilderFinalize.get()(self.raw.*);
+            api.LLVMDisposeDIBuilder.get()(self.raw.*);
+        }
+    }
+}
+
+impl:debug Module {
+    pub fn debug_info(*self, file: str, directory: str, detail: DebugDetail, optimized: bool) -> &self !LlvmErr DebugInfo {
+        return error LlvmErr.InvalidName while file.is_empty();
+        let api = self.context.*.api.*;
+        let key = "Debug Info Version";
+        let producer = "luna";
+        let mode = if detail == .full { 1i32 } else { 2i32 }
+        let flag = if optimized { 1i32 } else { 0i32 }
+        let raw = unsafe { api.LLVMCreateDIBuilder.get()(self.raw.*) }
+        let metadata = unsafe {
+            if api.LLVMGetModuleFlag.get()(self.raw.*, key.ptr(), key.len()).is_none() {
+                let word = api.LLVMIntTypeInContext.get()(self.context.*.raw.*, 32u32);
+                let version = api.LLVMConstInt.get()(word, api.LLVMDebugMetadataVersion.get()().as(u64), 0i32);
+                api.LLVMAddModuleFlag.get()(self.raw.*, 1i32, key.ptr(), key.len(), api.LLVMValueAsMetadata.get()(version));
+            }
+            let source = api.LLVMDIBuilderCreateFile.get()(raw, file.ptr(), file.len(), directory.ptr(), directory.len());
+
+            -- Use DW_LANG_C for interoperability with existing debuggers.
+            let empty = "\0".ptr();
+            let _ =
+                api
+                    .LLVMDIBuilderCreateCompileUnit
+                    .get()(
+                        raw,
+                        1i32,
+                        source,
+                        producer.ptr(),
+                        producer.len(),
+                        flag,
+                        empty,
+                        0usize,
+                        0u32,
+                        empty,
+                        0usize,
+                        mode,
+                        0u32,
+                        0i32,
+                        0i32,
+                        empty,
+                        0usize,
+                        empty,
+                        0usize,
+                    );
+            source
+        }
+        DebugInfo { module: self, raw: raw, file: metadata, detail: detail, optimized: optimized }
+    }
+}
+
+impl DebugInfo {
+    fn scalar(*self, ty: Handle) -> ?Handle {
+        let api = self.module.*.context.*.api.*;
+        let kind = unsafe { api.LLVMGetTypeKind.get()(ty) }
+        let (name, bits, encoding) = kind match {
+            1i32 => (String<>.from_str("f16"), 16u64, 4u32),
+            18i32 => (String<>.from_str("bf16"), 16u64, 4u32),
+            2i32 => (String<>.from_str("f32"), 32u64, 4u32),
+            3i32 => (String<>.from_str("f64"), 64u64, 4u32),
+            8i32 => {
+                let width = unsafe { api.LLVMGetIntTypeWidth.get()(ty) }
+                if width == 1u32 { (String<>.from_str("bool"), 1u64, 2u32) } else { (std.fmt.format("bits{}", width), width.as(u64), 7u32) }
+            },
+            _ => return null,
+        }
+        let text = name.as_str();
+        unsafe { api.LLVMDIBuilderCreateBasicType.get()(self.raw.*, text.ptr(), text.len(), bits, encoding, 0i32) }
+    }
+
+    fn attach(*self, function: Handle, line: u32) -> !LlvmErr void {
+        let module = self.module.*;
+        let api = module.context.*.api.*;
+        let first_block = unsafe { api.LLVMGetFirstBasicBlock.get()(function) }
+        return error LlvmErr.Parameter while first_block.is_none();
+        return error LlvmErr.Duplicate while unsafe { api.LLVMGetSubprogram.get()(function) }.is_some();
+        var size = 0usize;
+        let borrowed? = unsafe { api.LLVMGetValueName2.get()(function, size.ref) } else { return error LlvmErr.InvalidName; }
+        let name = unsafe { borrowed.as_flurry_ptr() }
+        let types = Vec<?Handle>.new();
+        if self.detail.* == .full {
+            let result = unsafe { api.LLVMGetReturnType.get()(api.LLVMGlobalGetValueType.get()(function)) }
+            types.push(self.scalar(result));
+            let n = unsafe { api.LLVMCountParams.get()(function) }
+            for i in 0u32..n {
+                let ty = unsafe { api.LLVMTypeOf.get()(api.LLVMGetParam.get()(function, i)) }
+                types.push(self.scalar(ty));
+            }
+        }
+        let location = unsafe {
+            let signature = api.LLVMDIBuilderCreateSubroutineType.get()(self.raw.*, self.file.*, types.as_ptr(), types.len().as(u32), 0i32);
+            let linkage = api.LLVMGetLinkage.get()(function);
+            let local = if linkage == 8i32 or linkage == 9i32 { 1i32 } else { 0i32 }
+            let sub =
+                api
+                    .LLVMDIBuilderCreateFunction
+                    .get()(
+                        self.raw.*,
+                        self.file.*,
+                        name,
+                        size,
+                        name,
+                        size,
+                        self.file.*,
+                        line,
+                        signature,
+                        local,
+                        1i32,
+                        line,
+                        0i32,
+                        self.optimized.*.as(i32),
+                    );
+            api.LLVMSetSubprogram.get()(function, sub);
+            api.LLVMDIBuilderCreateDebugLocation.get()(module.context.*.raw.*, line, 0u32, sub, null)
+        }
+        var current = first_block;
+        while current is block? do {
+            var instruction = unsafe { api.LLVMGetFirstInstruction.get()(block) }
+            while instruction is inst? do {
+                unsafe {
+                    api.LLVMInstructionSetDebugLoc.get()(inst, location);
+                    instruction = api.LLVMGetNextInstruction.get()(inst);
+                }
+            }
+            current = unsafe { api.LLVMGetNextBasicBlock.get()(block) }
+        }
+    }
+
+    pub fn annotate(*self, symbol: str, first_line: u32) -> !LlvmErr void {
+        let module = self.module.*;
+        let api = module.context.*.api.*;
+        let handle = with_cstr(symbol, |p| unsafe { api.LLVMGetNamedFunction.get()(module.raw.*, p) })! {
+            _ => return error LlvmErr.InvalidName,
+        }
+        let fun? = handle else { return error LlvmErr.InvalidName; }
+        self.attach(fun, first_line)
+    }
+
+    -- Fill unannotated definitions, excluding external declarations and
+    -- intrinsic declarations. An unknown source line is DWARF line zero.
+    pub fn annotate_all(*self) -> !LlvmErr void {
+        let module = self.module.*;
+        let api = module.context.*.api.*;
+        var current = unsafe { api.LLVMGetFirstFunction.get()(module.raw.*) }
+        while current is fun? do {
+            if unsafe { api.LLVMGetFirstBasicBlock.get()(fun).is_some() and api.LLVMGetSubprogram.get()(fun).is_none() } {
+                self.attach(fun, 0u32)!;
+            }
+            current = unsafe { api.LLVMGetNextFunction.get()(fun) }
+        }
+    }
+}
+
+impl:location Builder {
+    pub fn set_location(*self, line: u32, column: u32) -> !LlvmErr void {
+        let owner = self.block.*;
+        let ctx = owner.module.context.*;
+        let api = ctx.api.*;
+        let sub? = unsafe { api.LLVMGetSubprogram.get()(owner.function) } else { return error LlvmErr.Parameter; }
+        unsafe {
+            let loc = api.LLVMDIBuilderCreateDebugLocation.get()(ctx.raw.*, line, column, sub, null);
+            api.LLVMSetCurrentDebugLocation2.get()(self.raw.*, loc);
+        }
+    }
+}

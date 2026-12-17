@@ -127,6 +127,7 @@ impl Context {
 
 pub struct Module {
     impl use @target.bitstream;
+    impl use @debug_info.debug;
 
     raw: Handle,
     context: *Context,
@@ -442,6 +443,7 @@ pub struct Builder {
     impl use @arithmetic.arithmetic;
     impl use @instructions.instructions;
     impl use @memory.memory;
+    impl use @debug_info.location;
 
     raw: Handle,
     block: BasicBlock,

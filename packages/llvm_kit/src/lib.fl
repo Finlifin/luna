@@ -4,5 +4,6 @@ pub use target.{AbiLayout, ObjectEmitter, TargetMachine}
 pub use text.Message;
 use tests;
 pub use arithmetic.{Arithmetic, Cast, FloatKind, RealPredicate}
+pub use debug_info.{DebugDetail, DebugInfo}
 pub use dynlib.{Library as SystemLibrary}
 pub use memory.{Access, Ordering, Rmw}
