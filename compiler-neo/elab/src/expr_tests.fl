@@ -145,3 +145,50 @@ test sibling_lambda_waits_for_generic_argument {
     let invalid = program("fn apply(cb: fn(T) -> T, x: T) -> T where T { cb(x) } fn run() -> i32 { let n = apply(|x| x + 1, unknown); n }", code.ref);
     std.panic.assert(invalid matches error ElabErr.UnknownName);
 }
+
+test direct_request_handler_and_unavailable_effect {
+    var code = 0u16;
+    let raw = program("effect ask(x: u32) -> u32; fn run(x: u32) -> #ask u32 { ask(x)# }", code.ref).unwrap();
+    std.panic.assert(contains(raw.ref, RawOp.EFFECT_REQUEST));
+    std.panic.assert(contains(raw.ref, RawOp.EFFECT_COMPUTATION));
+    let forwarded = program("effect ask() -> u32; fn run() -> #ask u32 { ask()# } fn use_ask() -> #ask u32 { run()# }", code.ref).unwrap();
+    std.panic.assert(contains(forwarded.ref, RawOp.EFFECT_RUN));
+    let handled =
+        program("effect ask(x: u32) -> u32; fn run() -> #ask u32 { ask(0)# } fn answer() -> u32 { run()# { ask(x) => x + 1, } }", code.ref).unwrap();
+    std.panic.assert(contains(handled.ref, RawOp.EFFECT_HANDLE));
+    let missing = program("effect ask() -> u32; fn missing() -> u32 { ask()# }", code.ref);
+    std.panic.assert(missing matches error ElabErr.InvalidCall);
+}
+
+test error_conversion_propagation_and_two_catches {
+    var code = 0u16;
+    let raised = program("enum ReadErr { Empty, } fn run() -> !ReadErr u32 { error ReadErr.Empty }", code.ref).unwrap();
+    std.panic.assert(contains(raised.ref, RawOp.ERROR_CONVERT));
+    let propagated = program("enum ReadErr { Empty, } fn run() -> !ReadErr u32 { 1 } fn forward() -> !ReadErr u32 { run()! }", code.ref).unwrap();
+    std.panic.assert(contains(propagated.ref, RawOp.ERROR_PROPAGATE));
+    let handled =
+        program(
+            "enum ReadErr { Empty, } enum ParseErr { Bad(u32), } fn run() -> ![ReadErr, ParseErr] u32 { 1 } fn use_value() -> u32 { run()! { catch _ => 7u32, ReadErr.Empty => 0, ParseErr.Bad(x) => x, catch _ => 1, } }",
+            code.ref,
+        )
+            .unwrap();
+    std.panic.assert(contains(handled.ref, RawOp.ERROR_ELIM));
+    std.panic.assert_eq(handled.match_plans_slice().len(), 2usize);
+    let leaked = program("enum ReadErr { Empty, } fn run() -> !ReadErr u32 { 1 } fn forward() -> u32 { run()! }", code.ref);
+    std.panic.assert(leaked matches error ElabErr.TypeMismatch);
+}
+
+test installed_effect_uses_direct_passing_slot {
+    var code = 0u16;
+    let body = program("^attrs.effects.direct_passing effect current() -> u32; fn read() -> #current u32 { current()# }", code.ref).unwrap();
+    let ops = body.ops_slice();
+    var count = 0usize;
+    for i in 0usize..ops.len() {
+        if ops[i].* == RawOp.EFFECT_REQUEST {
+            count += 1usize;
+            let data = body.data_slice()[i].*;
+            std.panic.assert_eq(data'bitvec[0..8].as(u8), 1u8);
+        }
+    }
+    std.panic.assert_eq(count, 1usize);
+}

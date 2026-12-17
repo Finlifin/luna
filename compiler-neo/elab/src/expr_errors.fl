@@ -1,0 +1,181 @@
+{-
+    Error elimination evaluates a successful input directly. An error
+    runs the optional prefix catch, then the payload plan, then the suffix
+    catch on normal completion. Both catches bind the full input result.
+    Packet: [pre_pat?,pre_body?,post_pat?,post_body?,count,(error,plan?)...].
+    A failed plan without a suffix catch propagates to the checked return row.
+-}
+use exprs.{Expressions, ty}
+use luna_base.{DeclId, SymId}
+use luna_body_ir.{BodyOperand, ExprId, MatchArm, RawOp, VariantDomain, pack2, pack_sub}
+use luna_fcu.Fcu;
+use luna_hir.{HirNode, HirNodeId}
+use luna_pool.{RawTermTag, TermId, TypeRef}
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+impl:errors Expressions<fc> where quote fc: *Fcu {
+    fn accepts_error(*self, row: ?TypeRef, t: TermId) -> bool {
+        let result? = row else { return false; }
+        return false while fc.pool.tag_of(result.core) != RawTermTag.ERROR_QUALIFIED;
+        for i in 2usize..fc.pool.extra_slice(result.core).len_usize() {
+            return true while fc.pool.extra_word(result.core, i) == t.raw_u32();
+        }
+        false
+    }
+
+    fn accepts_row(*self, target: ?TypeRef, input: TypeRef) -> !ElabErr void {
+        return error ElabErr.InvalidType while fc.pool.tag_of(input.core) != RawTermTag.ERROR_QUALIFIED;
+        for i in 2usize..fc.pool.extra_slice(input.core).len_usize() {
+            let t = self.signature_term(input.core, i)!;
+            return error ElabErr.TypeMismatch while not self.accepts_error(target, t);
+        }
+    }
+
+    fn propagate(*self, n: HirNode) -> !ElabErr ExprId {
+        let value = self.check(self.child(n, 0usize)!, null)!;
+        let row = self.value_type(value);
+        self.accepts_row(self.returns.*, row)!;
+        self.emit(n, RawOp.ERROR_PROPAGATE, value.raw_u32().as(u64), self.operand_type(row).unwrap())
+    }
+
+    fn constructor(*self, n: HirNode, t: TypeRef, name: SymId, args: ?HirNode) -> !ElabErr ExprId {
+        let (id, index, entry, _) = self.variant(t, name)!;
+        let count = entry.children.len_usize();
+        if args is call? do {
+            return error ElabErr.InvalidCall while call.children.len_usize() != count + 1usize;
+            var words = Vec<BodyOperand>.new();
+            words.push(.word(index));
+            words.push(.word(count.as(u32)));
+            for i in 0usize..count {
+                let field = self.child(entry, i)!;
+                let def = self.node(field);
+                let named = def.element matches .clause(.field);
+                let type_node = if named { self.child(def, 0usize)! } else { field }
+                let kind = ty(sigs.resolve_type(fc, self.input.*, id, type_node)!);
+                let value = self.check(self.child(call, i + 1usize)!, kind)!;
+                words.push(.expr(value));
+            }
+            return self.packet(n, RawOp.VARIANT, .decl(id), words.as_slice(), t);
+        }
+        return error ElabErr.InvalidCall while count != 0usize;
+        self.emit(n, RawOp.VARIANT_UNIT, pack2(id.raw_u32(), index), t)
+    }
+
+    fn failure_value(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
+        let source = self.child(n, 0usize)!;
+        let applied = self.kind(source) == .call;
+        let call = self.node(source);
+        let id = if applied { self.child(call, 0usize)! } else { source }
+        let value = if self.kind(id) == .projection {
+            let member = self.node(id);
+            let t = ty(self.type_at(self.child(member, 0usize)!)!);
+            let args: ?HirNode = if applied { call } else { null }
+            self.constructor(n, t, member.name.ok_or(ElabErr.InvalidCall)!, args)!
+        } else {
+            self.check(source, null)!
+        }
+        let err = self.value_type(value);
+        var required = want;
+        if required.is_none() {
+            required = self.returns.*;
+        }
+        let result? = required else { return error ElabErr.TypeMismatch; }
+        return error ElabErr.TypeMismatch while not self.accepts_error(result, err.core);
+        self.emit(n, RawOp.ERROR_CONVERT, pack_sub(1u8, value.raw_u32()), result)
+    }
+
+    fn error_head(*self, id: HirNodeId) -> !ElabErr ?DeclId {
+        let n = self.node(id);
+        let .pattern(p) = n.element else { return error ElabErr.InvalidPattern; }
+        let kind = self.input.hir.*.pat_tag(p).unwrap();
+        kind match {
+            .app_tuple or .app_struct or .guard_pat => self.error_head(self.child(n, 0usize)!)!,
+            .projection => {
+                let path = self.node(self.child(n, 0usize)!);
+                let name? = path.name else { return error ElabErr.InvalidPattern; }
+                let d? = sigs.lookup(fc, self.input.*, name) else { return error ElabErr.UnknownName; }
+                return d;
+            },
+            _ => null,
+        }
+    }
+
+    fn catch_arm(*self, id: ?HirNodeId, row: TypeRef, target: ?TypeRef, words: *Vec<BodyOperand>) -> !ElabErr void {
+        let at? = id else {
+            words.push(.absent);
+            words.push(.absent);
+            return;
+        }
+        let mark = self.unit.*.slots.len();
+        let arm = self.node(at);
+        var domains = Vec<VariantDomain>.new();
+        let pat = self.pattern(self.child(arm, 0usize)!, row, domains.ref)!;
+        let body = self.check(self.child(arm, 1usize)!, target)!;
+        words.push(.pat(pat));
+        words.push(.expr(body));
+        self.unit.*.slots.truncate(mark);
+    }
+
+    fn error_handler(*self, n: HirNode) -> !ElabErr ExprId {
+        let value = self.check(self.child(n, 0usize)!, null)!;
+        let row = self.value_type(value);
+        return error ElabErr.InvalidType while fc.pool.tag_of(row.core) != RawTermTag.ERROR_QUALIFIED;
+        let out = self.operand_type(row).unwrap();
+        let end = n.children.len_usize();
+        var catches = Vec<HirNodeId>.new();
+        var indices = Vec<HirNodeId>.new();
+        var predicates = Vec<?DeclId>.new();
+        for i in 1usize..end {
+            let arm_id = self.child(n, i)!;
+            let arm = self.node(arm_id);
+            if arm.element matches .clause(.catch_arm) {
+                return error ElabErr.InvalidPattern while i != 1usize and i + 1usize != end;
+                catches.push(arm_id);
+                continue;
+            }
+            let filter_decl = self.error_head(self.child(arm, 0usize)!)!;
+            if filter_decl is d? do {
+                return error ElabErr.InvalidPattern while not self.accepts_error(row, self.signature(d)!);
+            }
+            indices.push(arm_id);
+            predicates.push(filter_decl);
+        }
+        var packet = Vec<BodyOperand>.new();
+        let post = catches.pop();
+        self.catch_arm(catches.pop(), row, null, packet.ref)!;
+        self.catch_arm(post, row, out, packet.ref)!;
+        let count = fc.pool.extra_slice(row.core).len_usize();
+        packet.push(.word((count - 2usize).as(u32)));
+        for i in 2usize..count {
+            let error_type = self.signature_term(row.core, i)!;
+            let decl = self.nominal(error_type);
+            let mark = self.unit.*.slots.len();
+            var domains = Vec<VariantDomain>.new();
+            var branches = Vec<MatchArm>.new();
+            for j in 0usize..indices.len() {
+                let named = predicates.get(j).unwrap();
+                continue while named.is_some() and named != decl;
+                let arm = self.node(indices.get(j).unwrap());
+                let p = self.pattern(self.child(arm, 0usize)!, ty(error_type), domains.ref)!;
+                let target: ?TypeRef = if post.is_some() { null } else { out }
+                let body = self.check(self.child(arm, 1usize)!, target)!;
+                branches.push(MatchArm { pattern: p, body: body });
+                self.unit.*.slots.truncate(mark);
+            }
+            packet.push(.term(error_type));
+            var total = false;
+            if branches.is_empty() {
+                packet.push(.absent);
+            } else {
+                let plan = self.unit.*.body.compile_match(ty(error_type), branches.as_slice(), .domains = domains.as_slice())! {
+                    _ => return error ElabErr.InvalidPattern,
+                }
+                total = self.unit.*.body.body.plan_of(plan).unwrap().is_exhaustive;
+                packet.push(.plan(plan));
+            }
+            return error ElabErr.NotExhaustive while not total and post.is_none() and not self.accepts_error(self.returns.*, error_type);
+        }
+        self.packet(n, RawOp.ERROR_ELIM, .expr(value), packet.as_slice(), out)
+    }
+}

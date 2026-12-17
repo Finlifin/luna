@@ -1,0 +1,230 @@
+{-
+    An operation is delivered through its lexical effect row. A handler
+    consumes a computation and may forward operations into the outer row.
+    Error values never receive operation slots or continuation parameters.
+-}
+use exprs.{Expressions, ty}
+use infra_binders.has;
+use luna_base.{DeclId, SymId}
+use luna_body_ir.{BodyOperand, ExprId, PatId, RawOp, VariantDomain}
+use luna_fcu.Fcu;
+use luna_hir.{HirNode, HirNodeId}
+use luna_pool.{RawTermTag, TermId, TypeRef}
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+struct Operation {
+    id: DeclId,
+    sig: TermId,
+    abi: u32,
+    count: usize,
+    catch_index: ?usize,
+}
+
+derive Copy, Clone for Operation;
+
+impl:effects Expressions<fc> where quote fc: *Fcu {
+    fn operation(*self, id: DeclId) -> !ElabErr Operation {
+        let item? = self.input.*.owner(id) else { return error ElabErr.InvalidDeclaration; }
+        return error ElabErr.InvalidCall while item.item_tag != .effect_def;
+        let sig? = self.callable(self.signature(id)!) else { return error ElabErr.InvalidType; }
+        let node = self.node(item.node);
+        var abi = item.modifiers.is_async.select(3u32, 0u32);
+        var count = 0usize;
+        var continuation: ?usize = null;
+        for i in 0usize..node.children.len_usize() {
+            let child = self.node(self.child(node, i)!);
+            child.element match {
+                .clause(.parameter) => {
+                    if has(child.flags, 8u16) {
+                        return error ElabErr.InvalidDeclaration while continuation.is_some() or abi == 1u32;
+                        continuation = count;
+                        abi = abi.max(2u32);
+                    }
+                    count += 1usize;
+                },
+                .clause(.attribute) => {
+                    let attr = self.node(self.child(child, 0usize)!);
+                    if attr.name is key? do {
+                        if fc.strings.get(key) == "direct_passing" {
+                            return error ElabErr.InvalidDeclaration while abi != 0u32;
+                            abi = 1u32;
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+        return error ElabErr.InvalidDeclaration while count != 0usize and abi == 1u32;
+        Operation { id: id, sig: sig, abi: abi, count: count, catch_index: continuation }
+    }
+
+    fn operations(*self, row: TypeRef) -> !ElabErr Vec<DeclId> {
+        return error ElabErr.InvalidType while fc.pool.tag_of(row.core) != RawTermTag.EFFECT_QUALIFIED;
+        let count = fc.pool.extra_word(row.core, 1usize).unwrap().as(usize);
+        var entries = Vec<DeclId>.new();
+        var at = 2usize;
+        for i in 0usize..count {
+            let op? = DeclId.new(fc.pool.extra_word(row.core, at).unwrap()) else { return error ElabErr.InvalidType; }
+            let args = fc.pool.extra_word(row.core, at + 1usize).unwrap().as(usize);
+            return error ElabErr.Unsupported while args != 0usize;
+            entries.push(op);
+            at += 2usize + args;
+        }
+        entries
+    }
+
+    fn slot_for(*self, id: DeclId) -> !ElabErr u32 {
+        let row? = self.ambient.* else { return error ElabErr.InvalidCall; }
+        let slots = self.operations(row)!;
+        for i in 0usize..slots.len() {
+            return i.as(u32) while slots.get(i) == id;
+        }
+        error ElabErr.InvalidCall
+    }
+
+    fn packet(*self, n: HirNode, op: RawOp, head: BodyOperand, words: Slice<BodyOperand>, out: TypeRef) -> !ElabErr ExprId {
+        self.unit.*.body.packet_expr(op, head, words, out, .span = n.span)! {
+            _ => return error ElabErr.InvalidExpression,
+        }
+    }
+
+    fn body_result(*self, id: HirNodeId, required: ?TypeRef) -> !ElabErr ExprId {
+        if required is result? do {
+            if fc.pool.tag_of(result.core) == RawTermTag.EFFECT_QUALIFIED {
+                self.ambient.* = result;
+                self.returns.* = self.operand_type(result);
+                let value = self.check(id, self.returns.*)!;
+                let slots = self.operations(result)!;
+                var packet = Vec<BodyOperand>.new();
+                packet.push(.word(slots.len().as(u32)));
+                for i in 0usize..slots.len() {
+                    packet.push(.decl(slots.get(i).unwrap()));
+                    packet.push(.word(0u32));
+                }
+                return self.packet(self.node(id), RawOp.EFFECT_COMPUTATION, .expr(value), packet.as_slice(), result);
+            }
+        }
+        self.check(id, required)
+    }
+
+    fn request(*self, n: HirNode, call: HirNode, op: Operation) -> !ElabErr ExprId {
+        let slot = self.slot_for(op.id)!;
+        return error ElabErr.InvalidCall while slot > 0x00ff_ffffu32;
+        let count = op.count - op.catch_index.is_some().select(1usize, 0usize);
+        return error ElabErr.InvalidCall while call.children.len_usize() != count + 1usize;
+        var words = Vec<BodyOperand>.new();
+        words.push(.decl(op.id));
+        words.push(.word(0u32));
+        words.push(.ty(ty(op.sig)));
+        words.push(.word(count.as(u32)));
+        var j = 1usize;
+        for i in 0usize..op.count {
+            continue while op.catch_index == i;
+            let expected = ty(self.signature_term(op.sig, 2usize + i)!);
+            let a = self.check(self.child(call, j)!, expected)!;
+            words.push(.expr(a));
+            j += 1usize;
+        }
+        let out = ty(self.signature_term(op.sig, 0usize)!);
+        self.packet(n, RawOp.EFFECT_REQUEST, .word(slot * 256u32 + op.abi), words.as_slice(), out)
+    }
+
+    fn effect_request(*self, n: HirNode) -> !ElabErr ExprId {
+        let source = self.child(n, 0usize)!;
+        if self.kind(source) == .call {
+            let call = self.node(source);
+            let head = self.child(call, 0usize)!;
+            let name = self.node(head).name.unwrap_or(SymId.EMPTY);
+            if sigs.reference(fc, self.input.*, head, name) is d? do {
+                if self.input.*.owner(d) is owner? do {
+                    if owner.item_tag == .effect_def {
+                        return self.request(n, call, self.operation(d)!);
+                    }
+                }
+            }
+        }
+        let value = self.check(source, null)!;
+        let row = self.value_type(value);
+        let slots = self.operations(row)!;
+        var words = Vec<BodyOperand>.new();
+        words.push(.word(slots.len().as(u32)));
+        for i in 0usize..slots.len() {
+            words.push(.word(self.slot_for(slots.get(i).unwrap())!));
+        }
+        self.packet(n, RawOp.EFFECT_RUN, .expr(value), words.as_slice(), self.operand_type(row).unwrap())
+    }
+
+    fn arm_operation(*self, arm: HirNode) -> !ElabErr DeclId {
+        let p = self.node(self.child(arm, 0usize)!);
+        let head = self.node(self.child(p, 0usize)!);
+        sigs.lookup(fc, self.input.*, head.name.ok_or(ElabErr.InvalidPattern)!).ok_or(ElabErr.UnknownName)
+    }
+
+    fn handle_arm(*self, arm: HirNode, op: Operation, result: TypeRef, words: *Vec<BodyOperand>) -> !ElabErr void {
+        let mark = self.unit.*.slots.len();
+        let app = self.node(self.child(arm, 0usize)!);
+        return error ElabErr.InvalidPattern while app.children.len_usize() != op.count + 1usize;
+        var patterns = Vec<PatId>.new();
+        var domains = Vec<VariantDomain>.new();
+        for i in 0usize..op.count {
+            let t = ty(self.signature_term(op.sig, i + 2usize)!);
+            patterns.push(self.pattern(self.child(app, i + 1usize)!, t, domains.ref)!);
+        }
+        let pat = self.unit.*.body.tuple_pattern(patterns.as_slice(), .span = arm.span)! {
+            _ => return error ElabErr.InvalidPattern,
+        }
+        let target = if op.abi < 2u32 { ty(self.signature_term(op.sig, 0usize)!) } else { result }
+        let branch = self.check(self.child(arm, 1usize)!, target)!;
+        words.push(.pat(pat));
+        words.push(.absent);
+        words.push(.expr(branch));
+        self.unit.*.slots.truncate(mark);
+    }
+
+    fn handler(*self, n: HirNode) -> !ElabErr ExprId {
+        let value = self.check(self.child(n, 0usize)!, null)!;
+        let row = self.value_type(value);
+        let slots = self.operations(row)!;
+        let result = self.operand_type(row).unwrap();
+        var handled = Vec<BodyOperand>.new();
+        var forwarded = Vec<BodyOperand>.new();
+        var matches_count = 0usize;
+        var count = 0u32;
+        for i in 0usize..slots.len() {
+            let id = slots.get(i).unwrap();
+            let op = self.operation(id)!;
+            var arms = Vec<HirNodeId>.new();
+            for j in 1usize..n.children.len_usize() {
+                let arm = self.child(n, j)!;
+                if self.arm_operation(self.node(arm))! == id {
+                    arms.push(arm);
+                }
+            }
+            if arms.is_empty() {
+                let _ = self.slot_for(id)!;
+                forwarded.push(.decl(id));
+                forwarded.push(.word(0u32));
+                continue;
+            }
+            count += 1u32;
+            matches_count += arms.len();
+            handled.push(.decl(id));
+            handled.push(.word(0u32));
+            handled.push(.word(op.abi));
+            handled.push(.absent);
+            handled.push(.ty(ty(op.sig)));
+            handled.push(.word(arms.len().as(u32)));
+            for j in 0usize..arms.len() {
+                self.handle_arm(self.node(arms.get(j).unwrap()), op, result, handled.ref)!;
+            }
+        }
+        return error ElabErr.InvalidPattern while matches_count + 1usize != n.children.len_usize();
+        var packet = Vec<BodyOperand>.new();
+        packet.push(.word(count));
+        packet.push(.word(forwarded.len().as(u32) / 2u32));
+        packet.extend_from_slice(handled.as_slice());
+        packet.extend_from_slice(forwarded.as_slice());
+        self.packet(n, RawOp.EFFECT_HANDLE, .expr(value), packet.as_slice(), result)
+    }
+}

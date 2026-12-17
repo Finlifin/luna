@@ -25,6 +25,11 @@ impl:coercions Expressions<fc> where quote fc: *Fcu {
         let head = fc.pool.tag_of(target.core);
         if head == RawTermTag.OPTIONAL or head == RawTermTag.ERROR_QUALIFIED {
             let child? = self.operand_type(target) else { return error ElabErr.InvalidType; }
+            if head == RawTermTag.ERROR_QUALIFIED and fc.pool.tag_of(actual.core) == RawTermTag.ERROR_QUALIFIED {
+                self.accepts_row(target, actual)!;
+                return error ElabErr.TypeMismatch while self.operand_type(actual) != child;
+                return self.emit(n, RawOp.ERROR_CONVERT, pack_sub(2u8, e.raw_u32()), target);
+            }
             let inner = self.coerce(n, e, child)!;
             if head == RawTermTag.OPTIONAL {
                 return self.emit(n, RawOp.OPTIONAL_PRESENT, inner.raw_u32().as(u64), target);

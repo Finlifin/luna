@@ -46,6 +46,8 @@ impl:closures Expressions<fc> where quote fc: *Fcu {
         let mark = self.unit.*.slots.len();
         let outer_result = self.returns.*;
         let outer_loop = self.label.*;
+        let outer_effects = self.ambient.*;
+        self.ambient.* = null;
         self.label.* = null;
         let base = self.unit.*.body.body.locals_slice().len();
         self.frames.push(Frame { base: base, captures: Vec<LocalIdx>.new() });
@@ -88,7 +90,8 @@ impl:closures Expressions<fc> where quote fc: *Fcu {
         }
         return error ElabErr.InvalidCall while signature.is_some() and count != locals.len();
         self.returns.* = result;
-        let body = self.check(self.child(n, last)!, result)!;
+        let body = self.body_result(self.child(n, last)!, result)!;
+        self.ambient.* = outer_effects;
         self.returns.* = outer_result;
         self.label.* = outer_loop;
         self.unit.*.slots.truncate(mark);

@@ -25,6 +25,7 @@ struct Expressions where quote fc: *Fcu {
     input: UnitInput,
     unit: *UnitElab<>,
     returns: ?TypeRef,
+    ambient: ?TypeRef = null,
     site: HirNodeId,
     label: ?LocalIdx = null,
     break_type: ?TypeRef = null,
@@ -32,6 +33,8 @@ struct Expressions where quote fc: *Fcu {
     frames: Vec<Frame>,
 
     impl use @closures.closures;
+    impl use @effects.effects;
+    impl use @expr_errors.errors;
 
     depth: usize = 0usize,
 
@@ -143,6 +146,11 @@ impl Expressions<fc> where quote fc: *Fcu {
             .return_expr or .continue_expr or .break_expr => self.jump(n, tag)!,
             .binary or .unary or .cast_expr or .refer or .deref => self.operator(n, tag, want)!,
             .match_expr or .matches_expr => self.match_node(n, tag, want)!,
+            .error_new => self.failure_value(n, want)!,
+            .error_prop => self.propagate(n)!,
+            .error_handle => self.error_handler(n)!,
+            .effect_req => self.effect_request(n)!,
+            .effect_handle => self.handler(n)!,
             .call => self.call(n, want, null)!,
             .post_lambda => self.call(self.node(self.child(n, 0usize)!), want, self.child(n, 1usize)!)!,
             .closure => self.closure(n, want)!,
@@ -184,7 +192,7 @@ fn elaborate_body(pt: *PerThread<fc>, input: UnitInput, unit: *UnitElab<>) -> #e
     }
     var state = Expressions<
         fc> { pt: pt, input: input, unit: unit, returns: result, site: id, unreachable: Vec<HirNodeId>.new(), frames: Vec<Frame>.new() }
-    let value = state.check(id, result)! {
+    let value = state.body_result(id, result)! {
         err => {
             let (code, message) = failure(err);
             let span = input.span(state.site);
