@@ -7,3 +7,7 @@ pub mod prelude {}
 pub pure comptime fn abi(name: Symbol) -> Object {
     { __flurry_abi: name }
 }
+
+pub mod purity {
+    pub const value_receiver = { __flurry_value_receiver: true }
+}

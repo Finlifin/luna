@@ -104,7 +104,12 @@ fn declarations(table: *DeclColumns, input: TermPlan, pkg: luna_base.PackageId) 
         -- Retain the low flags and the v4 stride. The high bits carry
         -- the optional ABI symbol as one plus its image-local index.
         var flags = row.exported.select(1u32, 0u32) + row.transparent.select(2u32, 0u32) + row.comptime_phase.select(4u32, 0u32);
-        if row.operation_abi is op? do {
+
+        -- Operation ABI and trait receiver contracts are disjoint.
+        if row.value_receiver {
+            return error FlimgErr.InvalidRecord while row.operation_abi.is_some();
+            flags += 5u32 * 8u32;
+        } else if row.operation_abi is op? do {
             flags += (op.as(u32) + 1u32) * 8u32;
         }
         if row.abi is sym? do {
@@ -275,7 +280,7 @@ impl:decl_access MappedFlimg {
         let flags = col(v, 2usize);
         var abi: ?SymId = null;
         let op = flags'bitvec[3..6].as(u8);
-        return error FlimgErr.InvalidRecord while op > 4u8;
+        return error FlimgErr.InvalidRecord while op > 5u8;
         if flags >= 64u32 {
             abi = pool.mapped_symbol(self.lane.*, flags / 64u32 - 1u32).ok_or(FlimgErr.InvalidHandle)!;
         }
@@ -296,7 +301,8 @@ impl:decl_access MappedFlimg {
             exported: flags % 2u32 == 1u32,
             transparent: flags % 4u32 >= 2u32,
             abi: abi,
-            operation_abi: if op == 0u8 { null } else { op - 1u8 },
+            value_receiver: op == 5u8,
+            operation_abi: if op == 0u8 or op == 5u8 { null } else { op - 1u8 },
             comptime_phase: flags % 8u32 >= 4u32,
             kind: kind,
             fields: span(v, 5usize, col(v, 17usize))!,
@@ -402,6 +408,8 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
         let fields = [TermId.TY_BOOL];
         std.panic.assert(upstream.ref.decls.set_fields(compact, fields.as_slice(), .kind = .packed_bit));
         let shared = upstream.ref.decls.add();
+        let observer = upstream.ref.decls.add();
+        std.panic.assert(upstream.ref.decls.set_call_attributes(observer, null, false, .value_receiver = true));
         let c = upstream.ref.strings.intern("c").unwrap();
         std.panic.assert(upstream.ref.decls.set_call_attributes(shared, c, false));
         std.panic.assert(upstream.ref.decls.set_fields(shared, fields.as_slice(), .kind = .shared_storage));
@@ -421,6 +429,9 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
     std.panic.assert(layout.abi.is_none() and not layout.comptime_phase);
     let shared = fc.metadata(DeclId.new(2u32).unwrap()).unwrap();
     std.panic.assert_eq(shared.kind, NominalKind.shared_storage);
+    let observer = fc.metadata(DeclId.new(3u32).unwrap()).unwrap();
+    std.panic.assert(observer.value_receiver and observer.operation_abi.is_none());
+    std.panic.assert(not row.value_receiver);
     std.panic.assert_eq(fc.ref.strings.get(shared.abi.unwrap()), "c");
     std.fs.remove_file(path.as_str()).unwrap();
 }

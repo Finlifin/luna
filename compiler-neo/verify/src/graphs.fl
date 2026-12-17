@@ -16,16 +16,21 @@ struct ResourceGraph {
     explicit_return: bool = false,
     pure_call: bool = false,
     trait_method: bool = false,
+    value_receiver: bool = false,
+    indirect_read: bool = false,
 }
 
 impl ResourceGraph {
-    fn record(*self, fact: Fact, id: ExprId) -> !VerifyErr void {
+    fn record(*self, fact: Fact, id: ExprId, .receiver_read: bool = false) -> !VerifyErr void {
         let p = fact.place;
         return error VerifyErr.ReadOnlyWrite(id) while p.root == .constant and (fact.action matches .write or .move or .kill);
         return error VerifyErr.StackEscape(id) while fact.action == .returned and p.private_storage();
         return error VerifyErr.StackEscape(id) while fact.action == .connect and p.private_storage() and not fact.target.private_storage();
         return while fact.action == .connect and fact.target.private_storage();
         return while p.private_storage() or (p.root == .constant and fact.action == .read);
+        if fact.action == .read and (not receiver_read or p.root != .param or p.ordinal != 0u32) {
+            self.indirect_read.* = true;
+        }
         if fact.action == .returned and (self.interface.* or self.explicit_return.*) and (p.root matches .param or .env_param) {
             return error VerifyErr.UndeclaredReachability(id) while not fact.permits(self.obligations.as_slice());
         }

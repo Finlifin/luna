@@ -110,6 +110,28 @@ fn field_index(body: *BodyIr<>, id: ExprId) -> ?u32 {
     }
 }
 
+-- Field pointers preserve the value receiver's storage. A pointer
+-- loaded from that storage has a different target, even if the two
+-- values share a dependency origin in the memory graph.
+fn direct_receiver(body: *BodyIr<>, pointer: ExprId) -> bool {
+    var id = pointer;
+    for _ in 0usize..body.expr_count() {
+        let v = BodyExprView<.body = body> { id: id }
+        v match {
+            .local_read(local) => {
+                let p = Place.local(body, local)! {
+                    _ => return false,
+                }
+                return p.root == .param and p.ordinal == 0u32;
+            },
+            .memory(.field { op: _, pointer: parent, index: _ }) => id = parent,
+            .reflection(.binary { op, left, right: _ }) if op == RawOp.FIELD_PTR => id = left,
+            _ => return false,
+        }
+    }
+    false
+}
+
 impl Analysis {
     fn capture(*self, index: u32) -> !VerifyErr LocalIdx {
         let slots = self.captures.*;
@@ -132,13 +154,13 @@ impl Analysis {
 
     fn pointers(*self, graph: *DependencyGraph, id: ExprId, pointer: ExprId, source: ?ExprId, write: bool) -> !VerifyErr void {
         let body = self.body.*;
-        let pool = self.fc.*.pool;
         let targets = graph.origins(.register(pointer), id)!;
-        let read_view = not write and borrowed(pool, body.ty_of(id).unwrap().core);
+        let read_view = not write and carries_view(self.fc.*, body.ty_of(id).unwrap(), 0u32);
         for i in 0usize..targets.len() {
             let p = targets.get(i).unwrap();
             let action = if write { Action.write } else { Action.read }
-            self.output.resources.record(Fact { action: action, place: p }, id)!;
+            let direct = not write and p.root == .param and direct_receiver(body, pointer);
+            self.output.resources.record(Fact { action: action, place: p }, id, .receiver_read = direct)!;
             if read_view {
                 if p.root == .stack {
                     let local = LocalIdx.new(p.ordinal).ok_or(VerifyErr.CfgMalformed)!;
@@ -326,8 +348,13 @@ impl Analysis {
                     self.output.resources.require_separation(p, t, id)!;
                     continue;
                 }
+                let direct =
+                    f.action == .read
+                        and p.root == .param
+                        and f.place.root == .param
+                        and direct_receiver(self.body.*, site.argument(self.body.*, f.place.ordinal.as(usize))!);
                 let relocated = Fact { action: f.action, place: p, target: t }
-                self.output.resources.record(relocated, id)!;
+                self.output.resources.record(relocated, id, .receiver_read = direct)!;
                 graph.apply(relocated)!;
             }
         }

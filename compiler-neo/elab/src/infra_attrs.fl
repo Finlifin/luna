@@ -15,6 +15,7 @@ use unit_elab.ElabErr;
 struct Attributes {
     layout: ?NominalKind = null,
     abi: ?SymId = null,
+    value_receiver: bool = false,
     phase: bool = false,
 }
 
@@ -108,6 +109,25 @@ fn apply(b: *Binder, attributes: *Attributes, pkg: PackageId, attr: HirNodeId) -
                 return error ElabErr.InvalidType while layout and spelling != "c";
                 return error ElabErr.InvalidType while not (spelling matches "c" or "system" or "stdcall" or "win64" or "sysv64");
                 attributes.abi.* = symbol;
+            },
+            "__flurry_value_receiver" => {
+                let parent = b.parent().ok_or(ElabErr.InvalidDeclaration)!;
+                let slot = input.owner(parent).ok_or(ElabErr.InvalidDeclaration)!;
+                return error ElabErr.InvalidDeclaration while called
+                    or attributes.value_receiver.*
+                    or slot.item_tag != .trait_def
+                    or slot.modifiers.is_comptime
+                    or not owner.modifiers.is_pure
+                    or owner.modifiers.is_comptime
+                    or not (owner.item_tag matches .fn_decl or .fn_def);
+                return error ElabErr.InvalidType while fc.strings.get(raw.token.ok_or(ElabErr.InvalidType)!) != "true";
+                for j in 0usize..input.hir.node(owner.node).unwrap().children.len_usize() {
+                    let param = input.hir.node(b.child(owner.node, j)!).unwrap();
+                    continue while not (param.element matches .clause(.parameter));
+                    attributes.value_receiver.* = param.name.is_none() and builtin.math.bit_and(param.flags, 512u16) != 0u16;
+                    break;
+                }
+                return error ElabErr.InvalidDeclaration while not attributes.value_receiver.*;
             },
             "__flurry_comptime_phase" => {
                 let parent? = b.parent() else { return error ElabErr.InvalidDeclaration; }

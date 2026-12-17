@@ -181,7 +181,9 @@ fn classify(memory: *MemoryEffects, behavior: *Behavior) {
     behavior.flags.* = f;
     let limit = kind match {
         0u8 => 5u8,
-        1u8 => 3u8,
+        -- Preserve argmem(read) in the certificate for every caller.
+        -- Only the declared receiver observation counts as a value input.
+        1u8 => if memory.resources.value_receiver.* and not memory.resources.indirect_read.* { 4u8 } else { 3u8 },
         3u8 => 2u8,
         _ => 1u8,
     }

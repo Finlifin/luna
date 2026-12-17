@@ -99,6 +99,9 @@ impl Draft {
         if contract is words? do {
             d.decode(words.as_slice())!;
         }
+        if (conformance.receiver_input(fc, id)!) {
+            d.facts.push(Fact { action: .read, place: Place { root: .param, ordinal: 0u32 } });
+        }
         var explicit = false;
         for i in 0usize..d.facts.len() {
             explicit = explicit or d.facts.get(i).unwrap().action != .separated;

@@ -46,18 +46,40 @@ fn member_for(fc: *Fcu<>, implementation: DeclId, iface: DeclId, member: DeclId)
     null
 }
 
-fn check_method(fc: *Fcu<>, member: DeclId, root: ExprId, resources: *ResourceGraph) -> !VerifyErr void {
+fn requirement(fc: *Fcu<>, member: DeclId) -> !VerifyErr ?DeclId {
     if fc.decls.source(member) is source? do {
-        return while source.owner.lexical_parent.is_none();
+        return null while source.owner.lexical_parent.is_none();
     }
     for i in 0usize..fc.impl_index.len() {
         let owner = fc.impl_index.entry(i).ok_or(VerifyErr.CfgMalformed)!;
         continue while owner.inherent;
         let mapped = member_for(fc, owner.impl_decl, owner.trait_decl, member)!;
         let required? = mapped else { continue; }
-        let contract = Draft.from_declaration(fc, required)!;
-        check_bounds(resources, contract.ref, root)!;
-        return;
+        return required;
+    }
+    null
+}
+
+fn receiver_input(fc: *Fcu<>, member: DeclId) -> !VerifyErr bool {
+    let meta = fc.metadata(member)! {
+        _ => return error VerifyErr.CfgMalformed,
+    }
+    return true while meta.value_receiver;
+    let target? = requirement(fc, member)! else { return false; }
+    let parent = fc.metadata(target)! {
+        _ => return error VerifyErr.CfgMalformed,
+    }
+    parent.value_receiver
+}
+
+fn check_method(fc: *Fcu<>, member: DeclId, root: ExprId, resources: *ResourceGraph) -> !VerifyErr void {
+    let required? = requirement(fc, member)! else { return; }
+    let contract = Draft.from_declaration(fc, required)!;
+    check_bounds(resources, contract.ref, root)!;
+    if (receiver_input(fc, required)!) {
+        let sig = signatures.Signature.read(fc, member)!;
+        return error VerifyErr.TraitContract(root) while not sig.pure_call;
+        resources.value_receiver.* = true;
     }
 }
 

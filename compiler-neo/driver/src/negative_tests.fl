@@ -132,3 +132,33 @@ test declared_reachability_keeps_field_ordinals {
         "struct P { a:*u32, b:*u32, } struct Outer { p:P, } pub fn take(v:Outer) -> &v.p.b *u32 { v.p.b }",
     );
 }
+
+test only_direct_observation_inherits_a_value_receiver_contract {
+    let stamp = std.time.SystemTime.now().duration_since(std.time.UNIX_EPOCH).unwrap().subsec_nanos();
+    let path = std.fmt.format("/tmp/luna-receiver-{}-{}.fl", std.process.id(), stamp);
+    var options = SessionOptions.default_options();
+    options.no_cache = true;
+    var engine = DriverEngine<>.new(options);
+    let req = requests.SemanticRequest { path: path.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
+    let methods = "trait Inspect { ^attrs.purity.value_receiver pure fn tag(*self) -> u32; } ";
+    let cases =
+        [
+            "struct Header { kind: *u32 } impl Inspect for Header { pure fn tag(*self) -> u32 { self.*.kind.* } }",
+            "struct Header { kind: u32 } impl Inspect for Header { fn tag(*self) -> u32 { self.*.kind } }",
+            "^attrs.purity.value_receiver pure fn invalid(p: *u32) -> u32 { p.* }",
+            "struct Header { kind: u32 } impl Inspect for Header { pure fn tag(*self) -> u32 { self.*.kind } }",
+        ];
+    let errors = [7501u16, 7308u16, 5200u16, 0u16];
+    for i in 0usize..cases.len() {
+        let code = std.fmt.format("{}{}", methods, cases[i].*);
+        std.fs.write_str(path.as_str(), code.as_str()).unwrap();
+        let reply = engine.execute_semantic(.check_cmd, req).unwrap();
+        std.fs.remove_file(path.as_str()).unwrap();
+        if errors[i].* == 0u16 {
+            std.panic.assert_eq(reply.exit_code, 0i32);
+        } else {
+            std.panic.assert_eq(reply.exit_code, 1i32);
+            std.panic.assert_eq(reply.diagnostics[0usize].code.*.number, errors[i].*);
+        }
+    }
+}
