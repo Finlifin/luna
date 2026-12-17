@@ -70,6 +70,18 @@ impl Context {
         LlvmType { context: self, raw: raw }
     }
 
+    pub fn vector(*self, element: LlvmType, count: u32) -> &self !LlvmErr LlvmType {
+        return error LlvmErr.ContextMismatch while element.context.raw.* != self.raw.*;
+        return error LlvmErr.Parameter while count == 0u32;
+
+        -- LLVM permits scalar lanes only. The context currently exposes
+        -- integer and pointer scalars alongside aggregate types.
+        let kind = unsafe { self.api.*.LLVMGetTypeKind.get()(element.raw) }
+        return error LlvmErr.Parameter while kind != 8i32 and kind != 12i32;
+        let raw = unsafe { self.api.*.LLVMVectorType.get()(element.raw, count) }
+        LlvmType { context: self, raw: raw }
+    }
+
     pub fn structure(*self, fields: Slice<LlvmType>) -> &self !LlvmErr LlvmType {
         return error LlvmErr.Parameter while fields.len() > 4294967295usize;
         let types = Vec<Handle>.with_capacity(fields.len());

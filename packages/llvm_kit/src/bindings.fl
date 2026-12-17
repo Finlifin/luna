@@ -182,6 +182,9 @@ typealias LLVMBuildIntCast2Fn =
 typealias LLVMGetNamedGlobalFn =
     ^attrs.abi(.c)
     unsafe fn(Handle, *u8) -> ?Handle;
+typealias LLVMVectorTypeFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, u32) -> Handle;
 typealias LLVMBuildRetFn =
     ^attrs.abi(.c)
     unsafe fn(Handle, Handle) -> Handle;
@@ -305,6 +308,7 @@ pub struct Llvm {
     LLVMABIAlignmentOfType: Binding<LLVMABIAlignmentOfTypeFn>,
     LLVMBuildIntCast2: Binding<LLVMBuildIntCast2Fn>,
     LLVMGetNamedGlobal: Binding<LLVMGetNamedGlobalFn>,
+    LLVMVectorType: Binding<LLVMVectorTypeFn>,
     LLVMBuildRet: Binding<LLVMBuildRetFn>,
     LLVMVerifyModule: Binding<LLVMVerifyModuleFn>,
     LLVMPrintModuleToString: Binding<LLVMPrintModuleToStringFn>,
@@ -522,6 +526,9 @@ impl Llvm {
                 _ => return error LlvmErr.Symbol,
             },
             LLVMGetNamedGlobal: lib.require("LLVMGetNamedGlobal", LLVMGetNamedGlobalFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMVectorType: lib.require("LLVMVectorType", LLVMVectorTypeFn)! {
                 _ => return error LlvmErr.Symbol,
             },
             LLVMBuildRet: lib.require("LLVMBuildRet", LLVMBuildRetFn)! {

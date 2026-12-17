@@ -478,6 +478,13 @@ fn array_layout() -> !LlvmErr void {
     let word = ctx.integer(32u32)!;
     expect(other.array(word, 1u64) matches error LlvmErr.ContextMismatch);
     let storage = ctx.array(word, 3u64)!;
+    expect(other.vector(word, 4u32) matches error LlvmErr.ContextMismatch);
+    expect(ctx.vector(word, 0u32) matches error LlvmErr.Parameter);
+    expect(ctx.vector(storage, 4u32) matches error LlvmErr.Parameter);
+    let lanes = ctx.vector(word, 4u32)!;
+    expect(ctx.vector(lanes, 2u32) matches error LlvmErr.Parameter);
+    let vector = machine.layout(lanes)!;
+    expect(vector.size == 16u64 and vector.alignment == 16u32);
     let array = machine.layout(storage)!;
     expect(array.size == 12u64 and array.alignment == 4u32);
     let fields = [ctx.integer(8u32)!, storage];
