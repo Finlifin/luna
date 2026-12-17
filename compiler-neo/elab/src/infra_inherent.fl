@@ -157,3 +157,10 @@ fn lookup(b: *Binder, receiver: TermId, key: SymId, view: bool, .symbol: ?SymId 
     }
     found.ok_or(ElabErr.UnknownName)
 }
+
+fn tentative(b: *Binder, receiver: TermId, key: SymId) -> !ElabErr ?DeclId {
+    lookup(b, receiver, key, false)! {
+        .UnknownName => return null,
+        err => return error err,
+    }
+}

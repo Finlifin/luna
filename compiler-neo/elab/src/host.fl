@@ -29,12 +29,39 @@ use unit_elab.UnitElab;
 
 fn failed() -> HostObserveReply = .failed(DiagCode.new(5220u16));
 
-fn load_body(fc: *Fcu<>, id: DeclId) -> HostObserveReply {
-    let read? = fc.decls.body(id) else { return failed(); }
-    let bc = compile_body_to_bc(read.view())! {
+fn capture(diagnostics: *Vec<luna_base.CompilerDiag<>>, d: luna_base.CompilerDiag<>) {
+    diagnostics.push(d);
+}
+
+fn load_body(pt: *PerThread<fc>, id: DeclId, input: ?UnitInput, unit: *UnitElab<>) -> HostObserveReply where quote fc: *Fcu {
+    if fc.decls.body(id) is read? do {
+        let bc = compile_body_to_bc(read.view())! {
+            _ => return failed(),
+        }
+        return HostObserveReply.bytecode(bc);
+    }
+
+    -- An enclosing signature can need an implementation before the
+    -- declaration barrier. Only hand private bytecode to the requesting
+    -- frame. A later FCU query still owns publication of the frozen body.
+    let source? = input else { return failed(); }
+    let file? = source.for_decl(id) else { return failed(); }
+    var code = DiagCode.new(5220u16);
+    var captured = Vec<luna_base.CompilerDiag<>>.new();
+    let body = freeze.elaborate_fn_body(pt, file, id)# {
+        luna_base.emit_diag(d) => {
+            code = d.code;
+            capture(captured.ref, d);
+        },
+    }
+    unit.deferred_diags.append(captured.ref);
+    let local = body! {
+        _ => return HostObserveReply.failed(code),
+    }
+    let bc = compile_body_to_bc(local.ref)! {
         _ => return failed(),
     }
-    return HostObserveReply.bytecode(bc);
+    HostObserveReply.bytecode(bc)
 }
 
 fn observe(
@@ -46,7 +73,7 @@ fn observe(
             let src? = fc.decls.source(id) else { return failed(); }
             return failed() while not src.owner.modifiers.is_comptime;
             pt.observe(Observation.new(.src_body_hash, id.raw_u32().as(u64), src.owner.body_hash));
-            load_body(fc, id)
+            load_body(pt, id, input, unit)
         },
         .decl_sig(id) => {
             let t? = pt.ensure_decl_sig(id) else { return failed(); }

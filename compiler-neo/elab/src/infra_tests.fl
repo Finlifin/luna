@@ -433,3 +433,48 @@ test shape_evidence_requires_the_bound_constructor_and_matching_subject {
     }
     std.panic.assert(other matches error .UnknownName);
 }
+
+test source_inherent_call_can_precede_global_header_publication {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "struct Token {} impl Token { pub comptime fn Make() -> Type { u32 } } comptime fn NewToken() -> Type { Token.Make() } typealias Real = NewToken();",
+            fc.ref.strings,
+        );
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    let d = find(fc.ref, input, "NewToken");
+    var pt = PerThread<fc.ref>.new(0u8);
+    let body = freeze.elaborate_fn_body(pt.ref, input, d)# {
+        emit_diag(_) => std.panic.panic("failed to resolve source method"),
+    }
+    let frozen = body.unwrap();
+    std.panic.assert(expr_tests.contains(frozen.ref, luna_body_ir.RawOp.FUNCTION));
+    let actual = registered_signature(fc.ref, input, "Real");
+    std.panic.assert_eq(actual, TermId.TY_U32);
+    for i in 0usize..input.range.len_usize() {
+        std.panic.assert(fc.ref.decls.body(input.decl(i).unwrap()).is_none());
+    }
+}
+
+test unavailable_member_body_preserves_the_nested_source_diagnostic {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "struct Token {} impl Token { pub comptime fn Make() -> Type { missing } } comptime fn NewToken() -> Type { Token.Make() } typealias Real = NewToken();",
+            fc.ref.strings,
+        );
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    let d = find(fc.ref, input, "Real");
+    var pt = PerThread<fc.ref>.new(0u8);
+    var code = 0u16;
+    var count = 0usize;
+    let actual = elaborate_decl_sig(pt.ref, input, d)# {
+        emit_diag(diag) => {
+            code = diag.code.number;
+            count += 1usize;
+        },
+    }
+    std.panic.assert(actual matches error .ComptimeFailed);
+    std.panic.assert_eq(count, 1usize);
+    std.panic.assert_eq(code, 4101u16);
+}

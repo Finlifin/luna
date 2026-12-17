@@ -113,7 +113,19 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let s = fc.signature(d)! {
             _ => return error ElabErr.InvalidDeclaration,
         }
-        s.ok_or(ElabErr.UnknownName)!.term()
+        if s is known? do {
+            return known.term();
+        }
+
+        -- A declaration header can demand an ordinary comptime body
+        -- before the global signature barrier. Read its own source
+        -- binder without publishing a partial signature.
+        return error ElabErr.UnknownName while self.phase() != .comptime_phase;
+        let input = self.input.*.for_decl(d).ok_or(ElabErr.UnknownName)!;
+        var binder = sigs.Binder.open(fc, input, d)!;
+        let row = binder.owner;
+        return error ElabErr.UnknownName while not row.modifiers.is_comptime or not (row.item_tag matches .fn_def or .fn_decl);
+        binder.ref.function(row.node, row.modifiers, false)
     }
 
     fn constant_value(*self, n: HirNode, d: DeclId, sig: TermId) -> !ElabErr ?ExprId {
@@ -164,6 +176,13 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             return self.emit(n, RawOp.COMPTIME_VALUE, value.raw_u32().as(u64), ty(declared));
         }
         if sigs.reference(fc, self.input.*, id, name) is d? do {
+            if self.input.*.for_decl(d) is source? do {
+                let row = source.owner(d).unwrap();
+                if row.item_tag matches .struct_def or .enum_def or .union_def or .newtype_def or .typealias_def {
+                    let term = self.type_at(id)!;
+                    return self.emit(n, RawOp.TYPE_VALUE, term.raw_u32().as(u64), ty(TermId.TY_TYPE));
+                }
+            }
             let sig = self.signature(d)!;
             if sigs.function_core(fc, sig).is_some() {
                 return self.emit(n, RawOp.FUNCTION, d.raw_u32().as(u64), ty(sig));

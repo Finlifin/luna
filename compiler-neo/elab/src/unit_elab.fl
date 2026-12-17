@@ -64,6 +64,7 @@ where
     pub scheduler: LocalScheduler,
     pub budgets: UnitBudgets,
     pub trial_depth: u32,
+    pub deferred_diags: Vec<luna_base.CompilerDiag<>, .A = A, .allocator = allocator>,
     pub staged: StagedSynthDefs,
     pub body: BodyIrBuilder<.A = A, .allocator = allocator>,
 }
@@ -88,6 +89,7 @@ where
             scheduler: LocalScheduler.new(),
             budgets: UnitBudgets { steps: 10000000u64, trials: 65536u32, depth: 256u32 },
             trial_depth: 0u32,
+            deferred_diags: Vec<luna_base.CompilerDiag<>, .A = A, .allocator = alloc>.new(),
             staged: StagedSynthDefs.new(),
             body: BodyIrBuilder<.A = A, .allocator = alloc>.new(owner),
         }

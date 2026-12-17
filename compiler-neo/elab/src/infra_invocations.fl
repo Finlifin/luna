@@ -83,7 +83,12 @@ impl Invocations {
         return error ElabErr.FreezeFailed while not keys.is_empty();
         var budget = VmBudget.default_budget();
         budget.max_steps = self.remaining.*;
-        let term = infra_eval.eval_frozen(pt, body.ref, self.args.as_slice(), budget.ref)#!;
+        let term = infra_eval.eval_frozen(pt, body.ref, self.args.as_slice(), budget.ref, .input = input)#! {
+            err => {
+                self.diagnosed.* = err == ElabErr.ComptimeFailed;
+                return error err;
+            },
+        }
         return error ElabErr.InvalidType while site.domain == TermId.TY_TYPE and fc.pool.sort(term) != .ty;
         self.remaining.* = budget.max_steps.saturating_sub(1u64);
         self.done.push(Answer { site: site, value: term });

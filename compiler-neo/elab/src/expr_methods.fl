@@ -217,7 +217,11 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let t = if static_call { ty(self.type_at(origin)!) } else { self.value_type(source) }
         let receiver: ?ExprId = if static_call { null } else { source }
         let name = n.name.ok_or(ElabErr.InvalidCall)!;
-        let picked = self.inherent_member(t, name, false)!;
+        var picked = self.inherent_member(t, name, false)!;
+        if picked.is_none() and self.phase() == .comptime_phase {
+            var binder = Binder.open(fc, self.input.*, self.unit.*.owner.*)!;
+            picked = infra_inherent.tentative(binder.ref, t.core, name)!;
+        }
         if picked is id? do {
             let sig = self.signature(id)!;
             let method = self.emit(n, RawOp.FUNCTION, id.raw_u32().as(u64), ty(sig));

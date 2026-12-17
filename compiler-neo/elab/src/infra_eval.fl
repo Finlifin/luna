@@ -50,12 +50,26 @@ fn publish(fc: *Fcu<>, unit: *UnitElab<>, keys: *Vec<SynthDefinition>) -> !ElabE
     return error ElabErr.FreezeFailed while not keys.is_empty() and not fc.decls.publish_definitions(keys.as_slice());
 }
 
+-- Nested source calls cannot deliver diagnostics while the VM host is
+-- suspended. Forward them at the outer handler, preserving their source
+-- positions and replacing the VM's generic HostFailed on a source error.
+fn flush_source_diags(unit: *UnitElab<>) -> #emit_diag !ElabErr void {
+    var failed = false;
+    unit.deferred_diags.reverse();
+    while unit.deferred_diags.pop() is d? do {
+        failed = failed or d.severity == .error_sev;
+        emit_diag(d)#;
+    }
+    return error ElabErr.ComptimeFailed while failed;
+}
+
 pub fn eval_frozen(
     pt: *PerThread<fc>,
     body: *BodyIr<>,
     args: Slice<TermId>,
     budget: *VmBudget,
     .memo: ?*ComptimeMemo = null,
+    .input: ?UnitInput = null,
 ) -> #emit_diag !ElabErr TermId
 where
     quote fc: *Fcu,
@@ -69,7 +83,8 @@ where
     var unit = UnitElab<>.new(body.owner.*);
     let span = initial_span(fc, body.owner.*);
     var events = Vec<Event>.new();
-    let outcome = run<fc, pt, unit.ref, body, budget>(args, memo, events.ref, null);
+    let outcome = run<fc, pt, unit.ref, body, budget>(args, memo, events.ref, input);
+    flush_source_diags(unit.ref)#!;
     let result = send<fc>(events.ref, span, outcome)#!;
     var keys = Vec<SynthDefinition>.new();
     publish(fc, unit.ref, keys.ref)!;
@@ -137,6 +152,7 @@ where
     ingest.register_protocols<fc>(input, unit.ref);
     var events = Vec<Event>.new();
     let outcome = run<fc, pt, unit.ref, body.ref, budget.ref>(args.as_slice(), null, events.ref, input);
+    flush_source_diags(unit.ref)#!;
     let result = send<fc>(events.ref, input.span(owner.node), outcome)#!;
     publish(fc, unit.ref, keys.ref)!;
     result
