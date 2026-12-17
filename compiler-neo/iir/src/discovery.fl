@@ -44,21 +44,55 @@ fn from_witness(body: *BodyIr<>, decl: DeclId, w: BodyWitnessRecord) -> !MonoErr
     t
 }
 
-fn call(body: *BodyIr<>, id: ExprId) -> !MonoErr ?Target {
+-- Raw environment arguments are evaluated in caller scope. A frozen
+-- instance also contains global identities, which need no delivery value.
+-- Require both records to agree before projecting through the caller.
+fn actual_env(pool: *SemanticPool<>, body: *BodyIr<>, site: ExprId, env: ExtraSlice, frozen: RuntimeEnvId) -> !MonoErr RuntimeEnvId {
+    return error MonoErr.DanglingEnvironment while not pool.has_env(frozen) or env.end_usize() > body.extra_slice().len();
+    var atoms = Vec<RuntimeAtom>.new();
+    var cursor = env.start_usize();
+    let count = if frozen.is_empty() { env.len_usize() } else { pool.env_len(frozen) }
+    for i in 0usize..count {
+        let expected = pool.env_atom(frozen, i);
+        if expected is atom? do {
+            if atom.kind == .global_singleton {
+                atoms.push(atom);
+                continue;
+            }
+        }
+        return error MonoErr.DanglingEnvironment while cursor >= env.end_usize();
+        let id = ExprId.new(body.extra_slice()[cursor].*).ok_or(MonoErr.DanglingEnvironment)!;
+        cursor += 1usize;
+        return error MonoErr.DanglingEnvironment while id.index() >= site.index() or body.ty_of(id).is_none();
+        let view = BodyExprView<.body = body> { id: id }
+        let .local_read(local) = view else { return error MonoErr.DanglingEnvironment; }
+        let info = body.locals_slice().get(local.index()).ok_or(MonoErr.DanglingEnvironment)!;
+        var actual = RuntimeAtom.local_slot(local.raw_u32());
+        if info.is_env_param {
+            let params = body.env_params_slice();
+            for j in 0usize..params.len() {
+                continue while params[j].local.* != local;
+                actual = RuntimeAtom { kind: .rigid_param, payload_a: body.owner.*.raw_u32(), payload_b: params[j].hole_index.*.as(u32) }
+                break;
+            }
+            return error MonoErr.DanglingEnvironment while actual.kind != .rigid_param;
+        }
+        return error MonoErr.DanglingEnvironment while expected.is_some() and expected != actual;
+        atoms.push(actual);
+    }
+    return error MonoErr.DanglingEnvironment while cursor != env.end_usize();
+    pool.intern_env(atoms.as_slice())
+}
+
+fn call(pool: *SemanticPool<>, body: *BodyIr<>, id: ExprId) -> !MonoErr ?Target {
     let v = BodyExprView<.body = body> { id: id }
     v match {
         .call(.simple { callee, arguments: _ }) => target(body, callee),
         .call(.general { callee, arguments: _, environments, bindings: _ }) => {
             let t? = target(body, callee)! else { return null; }
-            let extra = body.extra_slice();
-
-            -- The callee's instance packet supplies globals and the full
-            -- alias partition. Only non-global slots have value operands.
-            for j in environments.start_usize()..environments.end_usize() {
-                let actual = ExprId.new(extra[j].*).ok_or(MonoErr.DanglingEnvironment)!;
-                return error MonoErr.DanglingEnvironment while actual.index() >= id.index() or body.ty_of(actual).is_none();
-            }
-            t
+            var candidate = t;
+            candidate.runtime = actual_env(pool, body, id, environments, candidate.runtime)!;
+            candidate
         },
         .call(.planned { decl, has_plan: _, arguments: _ }) => Target { decl: decl },
         .call_witness(w) => {
@@ -137,7 +171,7 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
         return error MonoErr.InvalidArgument while parent.key.decl != body.owner.*;
         var out = Vec<PhysicalCodegenKey>.new();
         for i in 0usize..body.expr_count() {
-            let target? = call(body, ExprId.new(i.as(u32)).unwrap())! else { continue; }
+            let target? = call(fc.pool, body, ExprId.new(i.as(u32)).unwrap())! else { continue; }
             self.add_call(parent, body, target.ref, out.ref)!;
         }
         let words = cert.summary.*.words(cert.words.as_slice(), 3usize).ok_or(MonoErr.InvalidWitness)!;

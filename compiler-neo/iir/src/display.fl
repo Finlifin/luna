@@ -62,6 +62,15 @@ pub fn dump_iir(unit: *IirUnit<>, pool: *SemanticPool<>) -> String<> {
             }
             out.push_str(")");
         }
+        let view = views.IirInstView<.unit = unit> { id: id }
+        let call = view match {
+            .call_direct(c) => unit.direct_call(c),
+            .call_indirect(c) => unit.indirect_call(c),
+            _ => null,
+        }
+        if call is site? do {
+            std.fmt.format_into(out.ref, " (type-args {}) (env-args {})", site.instance.len(), site.environments.len());
+        }
         if unit.operands(id) is args? do {
             out.push_str(" (inputs");
             for j in 0usize..args.inputs.len() {

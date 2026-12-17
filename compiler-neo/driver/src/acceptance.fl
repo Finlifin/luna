@@ -149,3 +149,14 @@ fn cache_key(req: SemanticRequest) -> luna_base.Digest256 {
     let project = project.read_project(req, SessionOptions.default_options(), sources.ref, strings.ref).unwrap();
     project.key
 }
+
+test quote_arguments_are_partitioned_at_each_actual_call {
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let dump = engine.execute(.dump_cmd(.iir), "compiler-neo/driver/fixtures/wave4/alias.fl").unwrap();
+    std.panic.assert_eq(dump.exit_code, 0i32);
+    let text = dump.payload.as_str();
+    std.panic.assert(text.contains("(env-abi zero_default_alloc) (env-slots 0)"));
+    std.panic.assert(text.contains("(env-abi pointer_slots) (env-slots 1)"));
+    std.panic.assert(text.contains("(env-abi pointer_slots) (env-slots 2)"));
+    std.panic.assert(text.contains("(env-args 1)") and text.contains("(env-args 2)"));
+}

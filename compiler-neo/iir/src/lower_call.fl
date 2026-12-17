@@ -41,8 +41,43 @@ impl:calls Lower {
             },
         }
         let n = if named { args.len / 2u32 } else { args.len }
+        var runtime = RuntimeEnvId.EMPTY;
+        var delivered = Vec<ExprId>.new();
+        if op == RawIirOp.CALL_DIRECT {
+            let frozen = reference match {
+                .call(.function { decl: _, arguments }) => arguments.runtime,
+                _ => RuntimeEnvId.EMPTY,
+            }
+            let pool = self.fc.*.pool;
+            let raw = discovery.actual_env(pool, body, f.source, env, frozen)! {
+                _ => return error IirVerifyErr.DanglingRuntimeEnv,
+            }
+            runtime = self.renamed(raw)!;
+            var offset = env.start_usize();
+            for i in 0usize..pool.env_len(raw) {
+                continue while pool.env_atom(raw, i).unwrap().kind == .global_singleton;
+                let value = self.edge(offset)!;
+                offset += 1usize;
+                let atom = pool.env_atom(runtime, i).unwrap();
+                continue while atom.kind == .global_singleton;
+                var repeated = false;
+                for j in 0usize..i {
+                    if pool.env_atom(runtime, j) == atom {
+                        repeated = true;
+                        break;
+                    }
+                }
+                if not repeated {
+                    delivered.push(value);
+                }
+            }
+        } else {
+            for i in env.start_usize()..env.end_usize() {
+                delivered.push(self.edge(i)!);
+            }
+        }
         p.word(n);
-        p.word(env.len);
+        p.word(delivered.len().as(u32));
         p.word(bindings.len);
         if named {
             self.arguments(p.ref, args)!;
@@ -52,7 +87,9 @@ impl:calls Lower {
                 p.word(i.as(u32) * 256u32);
             }
         }
-        self.inputs(p.ref, env)!;
+        for i in 0usize..delivered.len() {
+            p.push(self.visit(delivered.get(i).unwrap())!);
+        }
         self.fields(p.ref, bindings)!;
         if reference is .call(.function { decl: _, arguments }) do {
             p.word(arguments.len().as(u32));
@@ -60,11 +97,10 @@ impl:calls Lower {
                 let arg = arguments.get(body.extra_slice(), i).ok_or(IirVerifyErr.MalformedTypeRef)!;
                 p.ty(self.specialize(arg)!);
             }
-            p.word(self.renamed(arguments.runtime)!.raw_u32());
         } else {
             p.word(0u32);
-            p.word(0u32);
         }
+        p.word(runtime.raw_u32());
         let call = self.emit(f, op, p.ref);
         if op == RawIirOp.CALL_DIRECT {
             let target = DeclId.new(p.aux.get(0usize).unwrap()).ok_or(IirVerifyErr.InvalidControlTarget)!;

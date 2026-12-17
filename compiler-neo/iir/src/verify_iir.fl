@@ -196,6 +196,15 @@ pub fn verify_iir_unit(
                 let details = site.ok_or(IirVerifyErr.InvalidControlTarget)!;
                 let instance = details.instance;
                 types.environment(instance.runtime, .global = true)!;
+                if not instance.runtime.is_empty() and details.deliveries.is_empty() {
+                    var distinct = HashSet<luna_pool.RuntimeAtom>.new();
+                    for j in 0usize..pool.env_len(instance.runtime) {
+                        let atom = pool.env_atom(instance.runtime, j).unwrap();
+                        continue while atom.kind == .global_singleton;
+                        let _ = distinct.insert(atom);
+                    }
+                    return error IirVerifyErr.DanglingRuntimeEnv while distinct.len() != details.environments.len();
+                }
                 for i in 0usize..instance.len() {
                     let arg = instance.get(unit.extra_slice(), i).ok_or(IirVerifyErr.MalformedTypeRef)!;
                     types.environment(arg.env)!;
