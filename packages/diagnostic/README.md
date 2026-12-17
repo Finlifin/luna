@@ -60,7 +60,9 @@ Use zero-based half-open offsets. The default unit is a Unicode scalar. With
 `Label.from_span(map.ref, span, .message = "here")` with a
 `GlobalSpan<map.ref>`. Convert a file-relative `SourceSpan<map.ref, file>`
 with `local.global()` first. Both conversions return `null` for ranges
-outside the snapshot. `Label.inclusive` converts an inclusive range and
+outside the snapshot. `Label.half_open(file, start, end)` accepts empty insertion
+points and rejects reversed bounds. Use `is_valid` to check the snapshot and
+index units. `Label.inclusive` converts an inclusive range and
 returns `null` on reversal or overflow. A zero-width span marks an
 insertion point, including at EOF. To reject malformed input before rendering,
 use `label.is_valid(map.ref, units)`. Rendering skips invalid file IDs, reversed

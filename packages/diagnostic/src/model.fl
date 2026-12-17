@@ -131,6 +131,19 @@ impl Label {
         Label { file: file, start: start, end: end, message: message, color: color, order: order, priority: priority }
     }
 
+    pub fn half_open(
+        file: FileId,
+        start: usize,
+        end: usize,
+        .message: ?str = null,
+        .color: Color = Color.plain,
+        .order: i32 = 0i32,
+        .priority: i32 = 0i32,
+    ) -> &message ?Self {
+        return null while end < start;
+        Label { file: file, start: start, end: end, message: message, color: color, order: order, priority: priority }
+    }
+
     pub fn inclusive(
         file: FileId,
         start: usize,
@@ -142,7 +155,7 @@ impl Label {
     ) -> &message ?Self {
         return null while last < start;
         let end? = last.checked_add(1usize) else { return null; }
-        Label { file: file, start: start, end: end, message: message, color: color, order: order, priority: priority }
+        Self.half_open(file, start, end, .message = message, .color = color, .order = order, .priority = priority)
     }
 
     pub fn is_valid(self, sources: *SourceMap<.A = A, .allocator = alloc>, units: IndexType) -> bool

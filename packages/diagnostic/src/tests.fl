@@ -239,6 +239,10 @@ test spans_and_recovery {
     let invalid = Label { file: file, start: 1usize, end: 2usize, message: "bad" }
     expect(not invalid.is_valid(map.ref, .byte));
     expect(not invalid.is_valid(map.ref, .scalar));
+    let start? = Label.half_open(file, 0usize, 0usize) else { fail() }
+    expect(start.is_valid(map.ref, .byte) and start.start == start.end);
+    expect(Label.half_open(file, 2usize, 1usize).is_none());
+    expect(Label.inclusive(file, 1usize, 0usize).is_none());
     expect(Label.inclusive(file, 0usize, usize.MAX).is_none());
     let valid? = Label.inclusive(file, 0usize, 2usize, .message = "ok") else { fail() }
     expect(valid.is_valid(map.ref, .byte));
