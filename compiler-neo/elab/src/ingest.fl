@@ -7,7 +7,7 @@ use input.UnitInput;
 use luna_base.{DeclId, ExtraSlice, PackageId}
 use luna_fcu.Fcu;
 use luna_hir.FileHir;
-use luna_resolution.Protocol;
+use luna_resolution.{ImplOverlay, Protocol}
 use std.prelude.*;
 use unit_elab.UnitElab;
 
@@ -87,6 +87,16 @@ fn protocol(name: str) -> ?Protocol {
 }
 
 fn register_protocols(input: UnitInput, unit: *UnitElab<>) where quote fc: *Fcu {
+    bind_protocols<fc>(input, unit.overlay);
+}
+
+pub fn protocol_overlay(input: UnitInput) -> ImplOverlay<> where quote fc: *Fcu {
+    var overlay = ImplOverlay<>.new();
+    bind_protocols<fc>(input, overlay.ref);
+    overlay
+}
+
+fn bind_protocols(input: UnitInput, overlay: *ImplOverlay<>) where quote fc: *Fcu {
     let pkg? = builtin_package(input) else { return; }
     for i in 0usize..fc.decls.len() {
         let id = DeclId.new(fc.decls.first_local() + i.as(u32)).unwrap();
@@ -96,7 +106,7 @@ fn register_protocols(input: UnitInput, unit: *UnitElab<>) where quote fc: *Fcu 
         continue while file.hir.pkg.* != pkg;
         let name? = fc.strings.get(source.owner.name) else { continue; }
         if protocol(name) is key? do {
-            unit.overlay.register(key, id);
+            overlay.register(key, id);
         }
         if name.starts_with("Comptime") and source.owner.modifiers.is_comptime {
             let ordinary? = name.slice(8u64, name.byte_length()) else { continue; }
@@ -107,7 +117,7 @@ fn register_protocols(input: UnitInput, unit: *UnitElab<>) where quote fc: *Fcu 
                 let scope? = input.for_decl(other) else { continue; }
                 continue while scope.hir.pkg.* != pkg;
                 if fc.strings.get(row.owner.name) == ordinary {
-                    unit.overlay.register(.comptime_trait(other), id);
+                    overlay.register(.comptime_trait(other), id);
                     break;
                 }
             }

@@ -168,6 +168,14 @@ fn elaborate(pt: *PerThread<fc>, input: UnitInput, decl: DeclId) -> #emit_diag !
     var unit = UnitElab<>.new(decl);
     sigs.bind_parameters<fc>(input, unit.ref)!;
     let root = exprs.elaborate_body(pt, input, unit.ref)#!;
+    if not owner.modifiers.is_comptime {
+        drop_evidence.collect(pt, unit.ref)! {
+            err => {
+                diagnostic(input, owner.node, 5212u16, "cannot establish implicit destruction evidence")#;
+                return error err;
+            },
+        }
+    }
     freeze<fc>(unit, root)! {
         err => {
             let message = err match {
