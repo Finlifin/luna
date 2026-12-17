@@ -27,6 +27,10 @@ struct Vm {
     depth: u32 = 0u32,
     spent: u64 = 0u64,
     staged: Vec<reflection.Staged>,
+    projected: Vec<receivers.Loan> = Vec<receivers.Loan>.new(),
+
+    impl use @receivers.receivers;
+
     owner: u32 = u32.MAX,
     replayable: bool = true,
 
@@ -192,7 +196,7 @@ impl Vm {
         return self.pattern(f, i, tail) while op == bytecode.MATCH_TEST or op == bytecode.MATCH_BIND;
         return error ComptimeErr.PhaseMismatch while op == PHASE;
         return error ComptimeErr.NonExhaustiveMatch while op == FAIL;
-        return self.slots.borrow(f.base + x.as(usize)) while op == REF_ARG;
+        return self.receiver(f, i, tail) while op == REF_ARG;
         if op == CHECK {
             let ok = self.truth(f, x)!;
             return error ComptimeErr.ContractViolation while not ok;

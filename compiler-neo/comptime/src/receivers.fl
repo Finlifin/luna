@@ -1,0 +1,102 @@
+{-
+    A projected receiver borrows an arena field through a slot for the
+    lifetime of the call. The root stays exclusively borrowed until the
+    callee's final value has been committed. Slots and paths never enter
+    the semantic pool.
+-}
+use bytecode.Inst;
+use engine.ComptimeErr;
+use kernel.{Frame, Vm}
+use std.prelude.*;
+use val.ComptimeVal;
+
+struct Loan {
+    slot: usize,
+    guard: ComptimeVal,
+    parent: ComptimeVal,
+    index: usize,
+    prior: ComptimeVal,
+    active: bool = true,
+}
+
+derive Clone, Copy for Loan;
+
+impl:receivers Vm {
+    fn field_index(*self, f: Frame, obj: ComptimeVal, kind: u32, key: u32) -> !ComptimeErr usize {
+        kind match {
+            53u32 or 54u32 => key.as(usize),
+            158u32 => self.bit_operand(f, key),
+            55u32 => {
+                let row = self.arena.row(obj)!;
+                return error ComptimeErr.InvalidValue while row.width != row.count;
+                for j in 0usize..row.count {
+                    return j while self.arena.data.get(row.words + j) == key;
+                }
+                error ComptimeErr.IndexOutOfBounds
+            },
+            _ => error ComptimeErr.InvalidBody,
+        }
+    }
+
+    fn receiver(*self, f: Frame, i: Inst, path: Slice<u32>) -> !ComptimeErr ComptimeVal {
+        let root = f.base + i.x.as(usize);
+        return error ComptimeErr.InvalidBody while path.len() % 2usize != 0usize or i.y > 1u32;
+        return self.slots.borrow(root) while path.is_empty() and i.y == 0u32;
+        return error ComptimeErr.InvalidBody while path.is_empty();
+        return error ComptimeErr.RefPathDepthExceeded while path.len() / 2usize > self.budget.max_ref_path_depth.*.as(usize);
+        let captured = i.y == 1u32;
+        var value = if captured { f.closure } else { self.slots.read(root)! }
+        var parent = ComptimeVal.UNINIT;
+        var index = 0usize;
+        for j in 0usize..path.len() / 2usize {
+            let obj = self.object(value)!;
+            if obj != value {
+                if j == 0usize {
+                    return error ComptimeErr.InvalidBody while captured;
+                    self.slots.assign(root, obj)!;
+                } else {
+                    self.arena.replace(parent, index, obj)!;
+                }
+            }
+            parent = obj;
+            index = self.field_index(f, obj, path[j * 2usize].*, path[j * 2usize + 1usize].*)!;
+            for k in 0usize..self.projected.len() {
+                let other = self.projected.get(k).unwrap();
+                return error ComptimeErr.BorrowConflict while other.active and other.parent == obj and other.index == index;
+            }
+            value = self.arena.field(obj, index)!;
+        }
+        let cooked = self.unpack(value, i.ty)!;
+        let guard = if captured { ComptimeVal.UNINIT } else { self.slots.borrow(root)! }
+        let slot = self.slots.push(cooked, i.ty, self.depth.*.as(u16))!.as(usize);
+        self.projected.push(Loan { slot: slot, guard: guard, parent: parent, index: index, prior: cooked });
+        self.slots.borrow(slot)
+    }
+
+    fn release_receiver(*self, token: ComptimeVal) -> !ComptimeErr void {
+        let slot = token.as_slot_ref().ok_or(ComptimeErr.InvalidValue)!.as(usize);
+        self.slots.release(token)!;
+        for i in 0usize..self.projected.len() {
+            let entry = self.projected.get(i).unwrap();
+            continue while entry.slot != slot or not entry.active;
+            let final_value = self.slots.read(slot)!;
+            if final_value != entry.prior {
+                self.arena.replace(entry.parent, entry.index, final_value)!;
+            }
+            if entry.guard != ComptimeVal.UNINIT {
+                self.slots.release(entry.guard)!;
+            }
+            self.projected[i].active.* = false;
+            break;
+        }
+
+        -- Named arguments can be released in a different order from
+        -- evaluation. Reclaim only a contiguous suffix of finished loans.
+        while not self.projected.is_empty() {
+            let last = self.projected.get(self.projected.len() - 1usize).unwrap();
+            break while last.active or self.slots.len() != last.slot + 1usize;
+            let _ = self.projected.pop();
+            self.slots.cells.truncate(last.slot);
+        }
+    }
+}

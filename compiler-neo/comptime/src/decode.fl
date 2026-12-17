@@ -7,6 +7,41 @@ use std.prelude.*;
 use tier0.Walk;
 
 impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
+    -- Descend to the root without evaluating projections. Walk back
+    -- outwards to evaluate dynamic indices once, in source order.
+    fn reference(*self, reg: u32) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
+        let id = ExprId.new(reg).ok_or(ComptimeErr.InvalidBody)!;
+        let ty = self.body.*.ty_of(id).ok_or(ComptimeErr.InvalidBody)!;
+        var current = id;
+        var chain = Vec<Inst>.new();
+        var inst = Inst { op: REF_ARG, dst: reg, ty: ty.core }
+        while true {
+            let node = lower.lower(self.body.*, current)!.instruction;
+            if node.op == RawOp.LOCAL.raw {
+                inst.x = node.x;
+                break;
+            }
+            if node.op == RawOp.CAPTURE_READ.raw {
+                inst.y = 1u32;
+                chain.push(Inst { op: RawOp.FIELD.raw, dst: reg, y: node.x });
+                break;
+            }
+            return error ComptimeErr.InvalidBody while not (node.op matches 53u8 or 54u8 or 55u8 or 158u8);
+            return error ComptimeErr.InvalidBody while node.x >= current.raw_u32();
+            chain.push(node);
+            current = ExprId.new(node.x).ok_or(ComptimeErr.InvalidBody)!;
+        }
+        var path = Vec<u32>.new();
+        while chain.pop() is node? do {
+            if node.op == RawOp.INDEX.raw {
+                self.visit(node.y)#!;
+            }
+            path.push(node.op.as(u32));
+            path.push(node.y);
+        }
+        self.issue(inst, path.as_slice())#
+    }
+
     fn operands(*self, inst: Inst, inputs: luna_base.ExtraSlice, other: u32) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
         var i = inst;
         let op = i.op;
@@ -51,11 +86,7 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
                     let index = (flags / 256u32).as(usize);
                     return error ComptimeErr.InvalidBody while index >= n or tail.get(index).unwrap() != u32.MAX;
                     if flags % 4u32 == 1u32 {
-                        let id? = ExprId.new(reg) else { return error ComptimeErr.InvalidBody; }
-                        return error ComptimeErr.InvalidBody while self.body.*.op_of(id) != RawOp.LOCAL;
-                        let local = lower.lower(self.body.*, id)!.instruction.x;
-                        let empty = Vec<u32>.new();
-                        self.issue(Inst { op: REF_ARG, dst: reg, x: local }, empty.as_slice())#!;
+                        self.reference(reg)#!;
                     } else {
                         self.visit(reg)#!;
                     }

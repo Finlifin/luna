@@ -66,10 +66,12 @@ impl ComptimeSlots<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
     }
 
     pub fn borrow(*self, slot: usize) -> !ComptimeErr ComptimeVal {
-        let i = self.resolve(slot)!;
-        return error ComptimeErr.BorrowConflict while self.cells[i].locked.*;
-        self.cells[i].locked.* = true;
-        ComptimeVal.from_slot_ref(i.as(u32))
+        -- Each reborrow locks its own forwarding slot. Releasing it cannot
+        -- unlock the caller's outer borrow.
+        let _ = self.resolve(slot)!;
+        return error ComptimeErr.BorrowConflict while self.cells[slot].locked.*;
+        self.cells[slot].locked.* = true;
+        ComptimeVal.from_slot_ref(slot.as(u32))
     }
 
     pub fn release(*self, token: ComptimeVal) -> !ComptimeErr void {
@@ -80,7 +82,7 @@ impl ComptimeSlots<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
 
     pub fn assign(*self, slot: usize, value: ComptimeVal) -> !ComptimeErr void {
         let i = self.resolve(slot)!;
-        return error ComptimeErr.BorrowConflict while i == slot and self.cells[i].locked.*;
+        return error ComptimeErr.BorrowConflict while self.cells[slot].locked.*;
         return error ComptimeErr.EscapingReference while value.as_slot_ref().is_some();
         self.cells[i].val.* = value;
     }
@@ -105,8 +107,8 @@ impl ComptimeSlots<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
         return error ComptimeErr.RefPathDepthExceeded while path.len() > max_depth.as(usize);
         return error ComptimeErr.EscapingReference while value.as_slot_ref().is_some();
         return self.assign(slot, value) while path.len() == 0usize;
-        let root = self.resolve(slot)!;
-        return error ComptimeErr.BorrowConflict while root == slot and self.cells[root].locked.*;
+        let _ = self.resolve(slot)!;
+        return error ComptimeErr.BorrowConflict while self.cells[slot].locked.*;
         var current = self.read(slot)!;
         var parent = ComptimeVal.UNINIT;
         var last = 0usize;

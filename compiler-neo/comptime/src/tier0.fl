@@ -175,7 +175,7 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
             for i in 0usize..argv.len() {
                 let arg = argv.get(i).unwrap();
                 if arg.as_slot_ref().is_some() {
-                    machine.slots.release(arg)!;
+                    machine.release_receiver(arg)!;
                 }
             }
             return machine.put(self.frame.*, inst.dst, ret);

@@ -609,3 +609,70 @@ test application_rejects_values_masquerading_as_types {
         std.panic.assert(eval(pool.ref, bad.ref, i == 1usize, budget) matches error ComptimeErr.InvalidValue);
     }
 }
+
+fn projected_method() -> BodyIr<> {
+    let t = ty(TermId.TY_U32);
+    var b = BodyIrBuilder<>.new(DeclId.new(5u32).unwrap());
+    let receiver =
+        b.push_local(LocalMeta { name: SymId.EMPTY, ty: t, is_mutable: true, is_comptime: true, is_param: true, is_env_param: false }).unwrap();
+    let before = b.local_read(receiver).unwrap();
+    let one = b.push_expr(RawOp.LIT_U64, 1u64, t);
+    let rhs = b.binary(RawOp.INT_ADD, before, one, t).unwrap();
+    let root = b.push_expr(RawOp.ASSIGN_LOCAL, pack2(receiver.raw_u32(), rhs.raw_u32()), ty(TermId.TY_UNIT));
+    b.finish(root).unwrap()
+}
+
+fn invoke_projection(pool: *SemanticPool<>, body: *BodyIr<>, method: *BodyIr<>, bc: bool, budget: VmBudget) -> !ComptimeErr TermId {
+    let input = Slice<TermId>.empty();
+    if bc {
+        let code = compile_body_to_bc(body)!;
+        return eval_bytecode(pool, code.ref, input, budget.ref)# {
+            comptime_host_observe(req, k) => {
+                let answer = observe_method(method, req);
+                resume answer;
+            },
+            comptime_side_effect(_op) => error ComptimeErr.HostFailed,
+        }
+    }
+    eval_tier0(pool, body, input, budget.ref)# {
+        comptime_host_observe(req, k) => {
+            let answer = observe_method(method, req);
+            resume answer;
+        },
+        comptime_side_effect(_op) => error ComptimeErr.HostFailed,
+    }
+}
+
+test projected_receivers_commit_nested_field_changes_before_the_next_call {
+    let method = projected_method();
+    let t = ty(TermId.TY_U32);
+    let any = ty(TermId.TY_ANY);
+    let unit = ty(TermId.TY_UNIT);
+    var b = builder();
+    let local =
+        b.push_local(LocalMeta { name: SymId.EMPTY, ty: any, is_mutable: true, is_comptime: true, is_param: false, is_env_param: false }).unwrap();
+    let forty = b.push_expr(RawOp.LIT_U64, 40u64, t);
+    let inner = [BodyOperand.expr(forty)];
+    let tuple = b.packet_expr(RawOp.TUPLE, .word(1u32), inner.as_slice(), any).unwrap();
+    let outer = [BodyOperand.expr(tuple)];
+    let array = b.packet_expr(RawOp.ARRAY, .word(1u32), outer.as_slice(), any).unwrap();
+    let init = b.push_expr(RawOp.LET, pack2(local.raw_u32(), array.raw_u32()), unit);
+    let owner = b.local_read(local).unwrap();
+    let index = b.push_expr(RawOp.LIT_U64, 0u64, ty(TermId.TY_USIZE));
+    let at = b.push_expr(RawOp.INDEX, pack2(owner.raw_u32(), index.raw_u32()), any);
+    let member = b.push_expr(RawOp.FIELD, pack2(at.raw_u32(), 0u32), t);
+    let fun = b.push_expr(RawOp.FUNCTION, 5u64, any);
+    let args = [BodyOperand.word(1u32), .word(0u32), .word(0u32), .word(1u32), .expr(member)];
+    let call = b.packet_expr(RawOp.CALL, .expr(fun), args.as_slice(), unit).unwrap();
+    let stmts = [init, call, call];
+    let root = b.block(stmts.as_slice(), member, t).unwrap();
+    let body = b.finish(root).unwrap();
+    var pool = SemanticPool<>.new();
+    for j in 0usize..2usize {
+        var budget = VmBudget.default_budget();
+        let v = invoke_projection(pool.ref, body.ref, method.ref, j != 0usize, budget).unwrap();
+        std.panic.assert_eq(pool.data_of(v), 42u32);
+        budget.max_ref_path_depth = 1u32;
+        std.panic.assert(invoke_projection(pool.ref, body.ref, method.ref, j != 0usize, budget) matches error ComptimeErr.RefPathDepthExceeded);
+    }
+}

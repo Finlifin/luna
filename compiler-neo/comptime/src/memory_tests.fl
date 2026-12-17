@@ -65,3 +65,18 @@ test boundary_rejects_nested_handles_before_any_child_is_interned {
     }
     std.panic.assert(arena.thaw_from_term(pool.ref, hidden, TermId.TY_ANY) matches error ComptimeErr.EscapingReference);
 }
+
+test reborrow_releases_only_the_forwarding_slot {
+    var slots = ComptimeSlots<>.new();
+    let _ = slots.push(ComptimeVal.FALSE, TermId.TY_BOOL, 0u16).unwrap();
+    let first = slots.borrow(0usize).unwrap();
+    let _ = slots.push(first, TermId.TY_BOOL, 1u16).unwrap();
+    let second = slots.borrow(1usize).unwrap();
+    let _ = slots.push(second, TermId.TY_BOOL, 2u16).unwrap();
+    std.panic.assert(slots.assign(1usize, ComptimeVal.FALSE) matches error ComptimeErr.BorrowConflict);
+    slots.assign(2usize, ComptimeVal.TRUE).unwrap();
+    slots.release(second).unwrap();
+    std.panic.assert(slots.borrow(0usize) matches error ComptimeErr.BorrowConflict);
+    slots.release(first).unwrap();
+    std.panic.assert_eq(slots.read(0usize).unwrap(), ComptimeVal.TRUE);
+}

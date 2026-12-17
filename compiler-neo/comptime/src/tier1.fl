@@ -79,7 +79,7 @@ fn execute(vm: *Vm, bc: *ComptimeBc<>, f: Frame, start: usize) -> #[comptime_hos
                 for i in 0usize..argv.len() {
                     let arg = argv.get(i).unwrap();
                     if arg.as_slot_ref().is_some() {
-                        vm.slots.release(arg)!;
+                        vm.release_receiver(arg)!;
                     }
                 }
                 vm.put(f, dst, ret)!;
