@@ -41,6 +41,7 @@ struct Session {
     finished: bool = false,
     status: i32 = 0i32,
     documents: Vec<lsp.Document> = Vec<lsp.Document>.new(),
+    notifications: Vec<String<>> = Vec<String<>>.new(),
 }
 
 impl Session {
@@ -130,6 +131,12 @@ pub fn serve_stdio(engine: *DriverEngine<>, protocol: str, .cache_dir: str = "",
         rpc_wire.send(output.ref, editor)! {
             _ => return 1i32,
         }
+        for i in 0usize..session.notifications.len() {
+            rpc_wire.send(session.notifications[i], editor)! {
+                _ => return 1i32,
+            }
+        }
+        session.notifications.clear();
     }
     session.status
 }

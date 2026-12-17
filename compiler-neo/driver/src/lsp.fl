@@ -15,6 +15,8 @@ use std.prelude.*;
 struct Document {
     file: String<>,
     version: i64,
+    client_uri: String<>,
+    last: ?luna_base.Digest128 = null,
 }
 
 fn initialize() -> String<> {
@@ -43,6 +45,35 @@ fn publish(uri: str, version: ?i64, items: str) -> String<> {
     out
 }
 
+-- A change in one document can create or clear errors in another.
+-- Fan out the same checked snapshot, keeping each document's own version.
+fn neighbors(session: *Session, checked: *requests.DriverResponse<>, changed: str, root: str) {
+    for i in 0usize..session.documents.len() {
+        let doc = session.documents[i];
+        let file = doc.file.as_str();
+        continue while changed == file or project_root(file) != root;
+        let items = diagnostics(checked, file, usize.MAX);
+        let digest = luna_base.Digest128.hash_str(items.as_str());
+        continue while doc.last.* == digest;
+        doc.last.* = digest;
+        let event = publish(doc.client_uri.as_str(), doc.version.*, items.as_str());
+        session.notifications.push(event);
+    }
+}
+
+fn refresh_after_close(session: *Session, engine: *DriverEngine<>, file: str) {
+    let root = project_root(file);
+    for i in 0usize..session.documents.len() {
+        continue while project_root(session.documents[i].file.as_str()) != root;
+        let req = SemanticRequest { path: root, cache_dir: session.cache_dir.as_str(), sysroot: session.sysroot.as_str() }
+        let checked = engine.execute_semantic(.check_cmd, req)! {
+            _ => return,
+        }
+        neighbors(session, checked.ref, file, root);
+        return;
+    }
+}
+
 fn update(session: *Session, engine: *DriverEngine<>, json: *Json, method: str, p: usize, doc: usize, file: str) -> !RpcErr String<> {
     let requested = String<>.from_str(json.text(doc, "uri").unwrap());
     let name = requested.as_str();
@@ -51,6 +82,7 @@ fn update(session: *Session, engine: *DriverEngine<>, json: *Json, method: str, 
         let index = existing.ok_or(RpcErr.InvalidParams)!;
         let _ = session.documents.swap_remove(index);
         let _ = engine.clear_overlay(file);
+        refresh_after_close(session, engine, file);
         return publish(name, null, "[]");
     }
     let raw = json.number(json.field(doc, "version").ok_or(RpcErr.InvalidParams)!).ok_or(RpcErr.InvalidParams)!;
@@ -72,10 +104,11 @@ fn update(session: *Session, engine: *DriverEngine<>, json: *Json, method: str, 
     engine.set_overlay(file, text.as_str())! {
         _ => return error RpcErr.RequestFailed,
     }
+    let current = existing.unwrap_or(session.documents.len());
     if existing is index? do {
         session.documents[index].version.* = version;
     } else {
-        session.documents.push(Document { file: String<>.from_str(file), version: version });
+        session.documents.push(Document { file: String<>.from_str(file), version: version, client_uri: String<>.from_str(name) });
     }
     let req = SemanticRequest { path: project_root(file), cache_dir: session.cache_dir.as_str(), sysroot: session.sysroot.as_str() }
     let checked = engine.execute_semantic(.check_cmd, req)! {
@@ -87,6 +120,8 @@ fn update(session: *Session, engine: *DriverEngine<>, json: *Json, method: str, 
             ),
     }
     let items = diagnostics(checked.ref, file, usize.MAX);
+    session.documents[current].last.* = luna_base.Digest128.hash_str(items.as_str());
+    neighbors(session, checked.ref, file, project_root(file));
     publish(name, version, items.as_str())
 }
 
@@ -247,4 +282,30 @@ fn route(session: *Session, engine: *DriverEngine<>, json: *Json, method: str, p
         include = json.boolean(ctx, "includeDeclaration").unwrap_or(true);
     }
     render(cmd, file.as_str(), reply.payload.as_str(), req.replacement, include)
+}
+
+test one_snapshot_updates_all_and_only_changed_open_diagnostics {
+    var session = Session { protocol: String<>.from_str("lsp"), sysroot: String<>.new(), cache_dir: String<>.new() }
+    let root = "compiler-neo/driver/fixtures/wave6_query";
+    let file = "compiler-neo/driver/fixtures/wave6_query/src/api.fl";
+    let caller = "compiler-neo/driver/fixtures/wave6_query/src/lib.fl";
+    let empty = luna_base.Digest128.hash_str("[]");
+    for path in [file, caller, "/unrelated.fl"] {
+        session.documents.push(Document { file: String<>.from_str(path), client_uri: uri(path), version: 12i64, last: empty });
+    }
+    var response = requests
+        .DriverResponse<> { exit_code: 1i32, sources: SourceMap<>.new(), diagnostics: Vec<luna_base.CompilerDiag<>>.new(), payload: String<>.new() }
+    let id = response.sources.add(caller, "load()");
+    let span = luna_base.DiagSpan.new(id, 0u32, 4u32);
+    response.diagnostics.push(luna_base.CompilerDiag<>.new(luna_base.DiagCode.new(4101u16), .error_sev, span, "unknown function"));
+    neighbors(session.ref, response.ref, file, root);
+    std.panic.assert_eq(session.notifications.len(), 1usize);
+    std.panic.assert(session.notifications[0usize].as_str().contains("src/lib.fl\""));
+    std.panic.assert(session.notifications[0usize].as_str().contains("\"version\":12"));
+    neighbors(session.ref, response.ref, file, root);
+    std.panic.assert_eq(session.notifications.len(), 1usize);
+    response.diagnostics.clear();
+    neighbors(session.ref, response.ref, file, root);
+    std.panic.assert_eq(session.notifications.len(), 2usize);
+    std.panic.assert(session.notifications[1usize].as_str().contains("\"diagnostics\":[]"));
 }
