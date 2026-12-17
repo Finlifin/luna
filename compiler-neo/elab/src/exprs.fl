@@ -38,6 +38,7 @@ struct Expressions where quote fc: *Fcu {
 
     impl use @cmtt.code;
     impl use @expr_stage.staged;
+    impl use @expr_runtime.runtime;
 
     impl use @closures.closures;
     impl use @effects.effects;

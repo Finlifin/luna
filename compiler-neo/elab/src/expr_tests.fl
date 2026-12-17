@@ -299,3 +299,39 @@ test pattern_splice_installs_fresh_output_binding {
     std.panic.assert(body.match_plans_slice()[0usize].is_exhaustive.*);
     std.panic.assert(not contains(body.ref, RawOp.SPLICE_EXPR));
 }
+
+test quote_arguments_keep_identity_and_delivery_separate {
+    var code = 0u16;
+    let body =
+        program(
+            "struct Cell where T, quote .q: lift *T = default { value:T, } fn relay(x:Cell<u32,.q=q>) -> Cell<u32,.q=q> where quote .q:lift *u32 = default { x } fn run(x:Cell<u32,.q=p>) -> Cell<u32,.q=p> where quote .p:lift *u32=default { relay<.q=p>(x) }",
+            code.ref,
+        )
+            .unwrap();
+    std.panic.assert(contains(body.ref, RawOp.CALL));
+    std.panic.assert_eq(body.env_params_slice().len(), 1usize);
+    std.panic.assert_eq(body.deliveries_slice().len(), 1usize);
+    std.panic.assert(body.deliveries_slice()[0usize].source.* matches .from_env_param(0u16));
+    let actual = body.ty_of(body.root.unwrap()).unwrap();
+    std.panic.assert(actual.has_runtime_env());
+    std.panic.assert_eq(actual, body.locals_slice()[0usize].ty.*);
+}
+
+test default_global_and_distinct_quote_arguments {
+    var code = 0u16;
+    let global =
+        program(
+            "static origin: u32 = 1u32; struct Scalar where quote .s:lift u32 = origin {} fn relay(x:Scalar<.s=s>)->Scalar<.s=s> where quote .s:lift u32 = origin { x } fn run(x:Scalar<.s=origin>)->Scalar<.s=origin> { relay(x) }",
+            code.ref,
+        )
+            .unwrap();
+    std.panic.assert_eq(global.deliveries_slice().len(), 0usize);
+    std.panic.assert(not global.ty_of(global.root.unwrap()).unwrap().has_runtime_env());
+    std.panic.assert(contains(global.ref, RawOp.CALL_SIMPLE));
+    let mixed =
+        program(
+            "struct Scalar where quote .s:lift u32 = default {} fn relay(x:Scalar<.s=s>)->Scalar<.s=s> where quote .s:lift u32 = default { x } fn run(x:Scalar<.s=a>)->Scalar<.s=b> where quote .a:lift u32 = default, quote .b:lift u32 = default { relay<.s=b>(x) }",
+            code.ref,
+        );
+    std.panic.assert(mixed matches error ElabErr.TypeMismatch);
+}

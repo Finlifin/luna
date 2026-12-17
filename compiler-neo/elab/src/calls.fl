@@ -4,11 +4,14 @@
     freeze successfully cross into call or witness packets.
 -}
 use expr_methods.Invocation;
+use expr_runtime.Clauses;
 use exprs.{Expressions, ty}
+use input.UnitInput;
 use luna_base.{DeclId, SymId}
 use luna_body_ir.{BodyOperand, ExprId, RawOp}
 use luna_fcu.Fcu;
 use luna_hir.{HirNode, HirNodeId}
+use luna_pool.RuntimeEnvId;
 use luna_pool.{InferTermId, MetaId, RawTermTag, TermId, TypeRef}
 use luna_pool.{InferenceArena, data_is_term}
 use luna_resolution.WaitKey;
@@ -101,26 +104,8 @@ impl:calls Expressions<fc> where quote fc: *Fcu {
         fc.pool.intern(RawTermTag.FUNCTION, 0u32, words.as_slice())
     }
 
-    fn call_parameters(*self, d: DeclId, params: *Vec<HirNodeId>, metas: *Vec<InferTermId>) -> !ElabErr void {
-        let owner? = self.input.*.owner(d) else { return; }
-        let root = self.node(owner.node);
-        for i in 0usize..root.children.len_usize() {
-            let child = self.child(root, i)!;
-            let item = self.node(child);
-            item.element match {
-                .clause(.parameter) => params.push(child),
-                .clause(.clause_parameter) => {
-                    let m = self.unit.*.inf.fresh_meta(.ty, item.span);
-                    let t = self.unit.*.inf.try_intern_term(.meta(m)).unwrap();
-                    metas.push(t);
-                },
-                _ => {},
-            }
-        }
-    }
-
-    fn apply_type(*self, formal: TermId, metas: Slice<InferTermId>) -> ?TypeRef {
-        return ty(formal) while metas.is_empty();
+    fn apply_type(*self, formal: TermId, metas: Slice<InferTermId>, env: RuntimeEnvId) -> ?TypeRef {
+        return ty(formal) while metas.is_empty() and env == RuntimeEnvId.EMPTY;
         let head = fc.pool.tag_of(formal);
         if head == RawTermTag.BOUND or head == RawTermTag.BOUND_LARGE {
             let (level, index, _) = fc.pool.bound_parts(formal);
@@ -137,12 +122,12 @@ impl:calls Expressions<fc> where quote fc: *Fcu {
             }
             solved.push(value);
         }
-        fc.pool.subst_term(formal, solved.as_slice())
+        fc.pool.try_instantiate(TypeRef.with_env(formal, env), solved.as_slice()).unwrap()
     }
 
-    fn infer_argument(*self, t: TermId, actual: TypeRef, metas: Slice<InferTermId>) -> !ElabErr void {
+    fn infer_argument(*self, t: TermId, actual: TypeRef, metas: Slice<InferTermId>, env: RuntimeEnvId) -> !ElabErr void {
         let inf = self.unit.*.inf;
-        let a = inf.try_instantiate(t, ty(t).env, metas).unwrap();
+        let a = inf.try_instantiate(t, env, metas).unwrap();
         let b = inf.try_intern_term(.frozen(actual)).unwrap();
         let matched = inf.unify_in(fc.pool, a, b)! {
             _ => return error ElabErr.TypeMismatch,
@@ -150,7 +135,7 @@ impl:calls Expressions<fc> where quote fc: *Fcu {
         return error ElabErr.TypeMismatch while not matched;
     }
 
-    fn order_args(*self, n: HirNode, count: usize, params: Slice<HirNodeId>, args: *Vec<Argument>) -> !ElabErr void {
+    fn order_args(*self, n: HirNode, count: usize, input: UnitInput, params: Slice<HirNodeId>, args: *Vec<Argument>) -> !ElabErr void {
         var next = 0usize;
         for i in 1usize..n.children.len_usize() {
             var source = self.child(n, i)!;
@@ -159,7 +144,7 @@ impl:calls Expressions<fc> where quote fc: *Fcu {
             if arg.element matches .clause(.named_argument) {
                 index = count;
                 for j in 0usize..params.len() {
-                    if self.node(params[j].*).name == arg.name {
+                    if input.hir.node(params[j].*).unwrap().name == arg.name {
                         index = j;
                         break;
                     }
@@ -177,15 +162,15 @@ impl:calls Expressions<fc> where quote fc: *Fcu {
         for i in 0usize..count {
             continue while parameter_at(args.as_slice(), i);
             return error ElabErr.InvalidCall while i >= params.len();
-            let param = self.node(params[i].*);
+            let param = input.hir.node(params[i].*).unwrap();
             return error ElabErr.InvalidCall while param.children.len < 2u32;
-            args.push(Argument { source: self.child(param, 1usize)!, index: i, defaulted: true });
+            args.push(Argument { source: input.hir.child(params[i].*, 1usize).unwrap(), index: i, defaulted: true });
         }
     }
 
-    fn emit_call(*self, n: HirNode, invoke: Invocation, args: Slice<Argument>, result: TypeRef) -> !ElabErr ExprId {
+    fn emit_call(*self, n: HirNode, invoke: Invocation, args: Slice<Argument>, delivery: Slice<ExprId>, result: TypeRef) -> !ElabErr ExprId {
         let callee = invoke.callee;
-        var direct = true;
+        var direct = delivery.is_empty();
         var ordered = Vec<ExprId>.new();
         if invoke.witness.is_some() {
             ordered.push(callee);
@@ -209,12 +194,15 @@ impl:calls Expressions<fc> where quote fc: *Fcu {
         }
         var data = Vec<BodyOperand>.new();
         data.push(.word(args.len().as(u32)));
-        data.push(.word(0u32));
+        data.push(.word(delivery.len().as(u32)));
         data.push(.word(0u32));
         for i in 0usize..args.len() {
             let a = args[i].*;
             data.push(.word(a.index.as(u32) * 256u32 + a.defaulted.select(4u32, 0u32) + a.by_ref.select(1u32, 0u32)));
             data.push(.expr(a.value.unwrap()));
+        }
+        for i in 0usize..delivery.len() {
+            data.push(.expr(delivery[i].*));
         }
         self.unit.*.body.packet_expr(RawOp.CALL, .expr(callee), data.as_slice(), result, .span = n.span)! {
             _ => return error ElabErr.InvalidCall,
@@ -236,50 +224,44 @@ impl:calls Expressions<fc> where quote fc: *Fcu {
         }
         let count = fc.pool.extra_word(sig, 1usize).unwrap().as(usize);
         let result = self.signature_term(sig, 0usize)!;
-        var params = Vec<HirNodeId>.new();
-        var metas = Vec<InferTermId>.new();
+        var clauses = Clauses.new(self.input.*);
         var args = Vec<Argument>.new();
         if self.unit.*.body.body.op_of(callee) == RawOp.FUNCTION or invoke.witness.is_some() {
             let decl = DeclId.new(self.unit.*.body.body.raw_data_of(callee).unwrap().as(u32)).unwrap();
-            self.call_parameters(decl, params.ref, metas.ref)!;
+            let supplied: ?HirNode = if explicit { head } else { null }
+            self.call_parameters(decl, supplied, clauses.ref)!;
+        } else {
+            return error ElabErr.InvalidCall while explicit;
         }
-        if explicit {
-            return error ElabErr.InvalidCall while head.children.len_usize() > metas.len() + 1usize;
-            for i in 1usize..head.children.len_usize() {
-                let value = self.type_at(self.child(head, i)!)!;
-                let t = self.unit.*.inf.try_intern_term(.frozen(ty(value))).unwrap();
-                let ok = self.unit.*.inf.unify_in(fc.pool, metas.get(i - 1usize).unwrap(), t)! {
-                    _ => return error ElabErr.InvalidType,
-                }
-                return error ElabErr.InvalidType while not ok;
-            }
-        }
+        let env = clauses.env;
+        let metas = clauses.metas.as_slice();
+        let params = clauses.params.as_slice();
         if invoke.receiver is receiver? do {
             return error ElabErr.InvalidCall while count == 0usize;
             let formal = self.signature_term(sig, 2usize)!;
-            self.infer_argument(formal, self.value_type(receiver), metas.as_slice())!;
+            self.infer_argument(formal, self.value_type(receiver), metas, env)!;
             args.push(Argument { source: target, index: 0usize, value: receiver, by_ref: invoke.by_ref });
         }
         if trailing is closure? do {
             return error ElabErr.InvalidCall while count == 0usize;
             args.push(Argument { source: closure, index: count - 1usize });
         }
-        self.order_args(n, count, params.as_slice(), args.ref)!;
+        self.order_args(n, count, clauses.input, params, args.ref)!;
         if not metas.is_empty() and want.is_some() {
             let expected = want.unwrap();
-            self.infer_argument(result, expected, metas.as_slice())!;
+            self.infer_argument(result, expected, metas, env)!;
         }
-        self.check_args(sig, metas.as_slice(), args.ref, 0usize)!;
-        let out? = self.apply_type(result, metas.as_slice()) else { return error ElabErr.UnresolvedMandatoryObligation; }
+        self.check_args(sig, metas, env, clauses.input, args.ref, 0usize)!;
+        let out? = self.apply_type(result, metas, env) else { return error ElabErr.UnresolvedMandatoryObligation; }
         if self.unit.*.body.body.op_of(callee) == RawOp.FUNCTION {
             let decl = DeclId.new(self.unit.*.body.body.raw_data_of(callee).unwrap().as(u32)).unwrap();
             if self.input.*.owner(decl) is item? do {
                 if item.modifiers.is_quote {
-                    return self.instantiate_quote(n, decl, params.as_slice(), args.as_slice(), out);
+                    return self.instantiate_quote(n, decl, params, args.as_slice(), out);
                 }
             }
         }
-        self.emit_call(n, invoke, args.as_slice(), out)
+        self.emit_call(n, invoke, args.as_slice(), clauses.values.as_slice(), out)
     }
 
     fn producer(*self, metas: Slice<InferTermId>) -> ?MetaId {
@@ -290,12 +272,20 @@ impl:calls Expressions<fc> where quote fc: *Fcu {
         null
     }
 
-    fn check_args(*self, sig: TermId, metas: Slice<InferTermId>, args: *Vec<Argument>, start: usize) -> !ElabErr void {
+    fn check_args(
+        *self,
+        sig: TermId,
+        metas: Slice<InferTermId>,
+        env: RuntimeEnvId,
+        input: UnitInput,
+        args: *Vec<Argument>,
+        start: usize,
+    ) -> !ElabErr void {
         for i in start..args.len() {
             let a = args.get(i).unwrap();
             continue while a.value.is_some();
             let formal = self.signature_term(sig, 2usize + a.index)!;
-            var expected = self.apply_type(formal, metas);
+            var expected = self.apply_type(formal, metas, env);
             if expected.is_none() and self.kind(a.source) == .closure {
                 let m? = self.producer(metas) else { return error ElabErr.UnresolvedMandatoryObligation; }
                 let key = WaitKey.meta_var(m);
@@ -305,7 +295,7 @@ impl:calls Expressions<fc> where quote fc: *Fcu {
                 schedule.submit(|| -> #await_fact GoalStep { await_solution(inf, m, key, seen)# })! {
                     _ => return error ElabErr.BudgetExhausted,
                 }
-                self.check_args(sig, metas, args, i + 1usize)! {
+                self.check_args(sig, metas, env, input, args, i + 1usize)! {
                     err => {
                         schedule.producer_failed(key)! {
                             _ => schedule.cancel(),
@@ -326,11 +316,16 @@ impl:calls Expressions<fc> where quote fc: *Fcu {
                     },
                 }
                 return error ElabErr.UnresolvedMandatoryObligation while inf.solution(m).is_none();
-                expected = self.apply_type(formal, metas);
+                expected = self.apply_type(formal, metas, env);
+            }
+            let previous = self.input.*;
+            if a.defaulted {
+                self.input.* = input;
             }
             let value = self.check(a.source, expected)!;
+            self.input.* = previous;
             if expected.is_none() {
-                self.infer_argument(formal, self.value_type(value), metas)!;
+                self.infer_argument(formal, self.value_type(value), metas, env)!;
             }
             args[i].value.* = value;
         }
