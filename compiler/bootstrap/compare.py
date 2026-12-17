@@ -682,6 +682,23 @@ impl Read for A { fn get(*self) -> i32 { self.n.* } }
 fn main() -> i32 { let a = A { n: 21 }; a.twice() }
 """
 
+MEMBER_DEFAULT = """
+trait Read {
+    fn get(*self) -> i32
+    where .n: i32 = 42;
+}
+struct Data {}
+impl Read for Data {
+    fn get(*self) -> i32
+    where .n: i32 = 42
+    {
+        n
+    }
+}
+fn through(x: *T) -> i32 where T :- Read { x.get() }
+fn main() -> i32 { let a = Data {}; through(a.ref) }
+"""
+
 STATIC_COUNT = """
 static counter: i32 = 40;
 fn bump()
@@ -744,6 +761,15 @@ fn main() -> i32 { let d = Data { n: 12, m: 30, z: 1 } d.get() }
 """
 
 CASES = {
+    "member_input_quote": ("const N: i32 = 42; const P: *i32 = N.ref;" + MEMBER_DEFAULT.replace(".n: i32 = 42", "quote .p: lift *i32 = P").replace("        n\n", "        p.*\n"), 42),
+    "member_input_carrier": ("const N: i32 = 42; const P: *i32 = N.ref;" + MEMBER_DEFAULT.replace(".n: i32 = 42", ".A: Type = i32, quote .p: lift *A = P").replace("        n\n", "        42\n"), 42),
+    "member_input_reused": (MEMBER_DEFAULT.replace(".n: i32 = 42", ".a: i32 = 42, .n: i32 = a"), 42),
+    "member_input_bound": (MEMBER_DEFAULT, 42),
+    "member_input_direct": (MEMBER_DEFAULT.replace("through(a.ref)", "a.get()"), 42),
+    "member_input_inherent": (MEMBER_DEFAULT.replace("impl Read for", "impl").replace("fn through(x: *T) -> i32 where T :- Read { x.get() }", "").replace("through(a.ref)", "a.get()"), 42),
+    "member_input_invalid": (MEMBER_DEFAULT.replace("i32 = 42", "i32 = true"), None),
+    "member_input_required": (MEMBER_DEFAULT.replace(".n: i32 = 42", "n: i32"), None),
+    "member_input_body": (MEMBER_DEFAULT.split("struct Data")[0].replace("42;", "42 { n }") + "struct Data {} impl Read for Data {} fn main() -> i32 { let a = Data {}; a.get() }", 42),
     "static_count": (STATIC_COUNT, 42),
     "static_assign": (STATIC_COUNT.replace("counter += 2", "counter = 42"), 42),
     "static_wrong_mask": (STATIC_COUNT.replace("modify", "write"), None),

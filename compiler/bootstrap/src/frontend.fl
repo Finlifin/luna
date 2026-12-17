@@ -1009,7 +1009,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 var peek = p;
                 if not take(s, peek.ref, "outcomes") {
                     method_clause = p;
-                    let (head, end) = scope.clauses(s, p, owner, .parent = clause, .defaults = not nested, .function = true);
+                    let (head, end) = scope.clauses(s, p, owner, .parent = clause, .defaults = true, .function = true);
                     clause = head;
                     p = end;
                 }
@@ -1115,7 +1115,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                         let parent = scope.trait_binder(id, start);
                         signature.default_header = method_clause match {
                             pos? => {
-                                let (header, _) = scope.clauses(s, pos, owner, .parent = parent, .function = true);
+                                let (header, _) = scope.clauses(s, pos, owner, .parent = parent, .function = true, .defaults = true);
                                 header
                             },
                             null => parent,
@@ -2690,6 +2690,11 @@ impl Resolver {
         }
         expect(s, self.p, ")");
         for j in 0usize..bindings.len() {
+            if bindings[j].*.is_none() {
+                let values = inputs.as_slice();
+                let earlier = values.slice(0usize, j).unwrap();
+                bindings[j].* = self.scope.*.default_input(self.files.*, clause.unwrap(), j, earlier);
+            }
             let input? = bindings[j].* else { s.reject(self.p.*, "unresolved method parameter"); }
             inputs[j].* = input;
         }

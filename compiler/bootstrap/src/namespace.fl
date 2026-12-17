@@ -1586,7 +1586,7 @@ impl Namespace {
         for i in 0usize..params.len() {
             continue while defaults;
             params[i].fallback match {
-                _? => s.reject(start, "implementation and trait clause defaults are unsupported"),
+                _? => s.reject(start, "implementation header defaults are unsupported"),
                 null => {},
             }
         }
@@ -1697,9 +1697,22 @@ impl Namespace {
         let inputs = Vec<Argument>.new();
         let header? = method else { return inputs; }
         let vars = self.variables(method);
+        let bindings = Vec<?Argument>.new();
+        for j in 0usize..count {
+            bindings.push(vars[offset + j].*);
+        }
         for j in 0usize..count {
             let interface = required.unwrap();
-            if self.headers[interface].params[j].domain.* != self.headers[header].params[offset + j].domain.* {
+
+            -- Compare dependent carriers in the implementation's binder.
+            let expected = self.headers[interface].params[j].domain.* match {
+                .runtime(ty) => {
+                    let value? = self.substitute(files, ty, bindings.as_slice()) else { s.reject(pos, "unresolved trait carrier"); }
+                    Domain.runtime(value)
+                },
+                other => other,
+            }
+            if expected != self.headers[header].params[offset + j].domain.* {
                 s.reject(pos, "incompatible method parameter domain");
             }
             inputs.push(vars[offset + j].*);

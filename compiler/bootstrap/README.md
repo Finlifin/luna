@@ -69,8 +69,10 @@ the delivery signature retains the concrete pointee. A global pointer
 constant also works as a quote or nominal default.
 Its target declaration supplies identity, including for aliases. It needs
 no hidden parameter and only emits storage when the address is used.
-Free function clause defaults can use earlier inputs
-after inference. By-value quotes and runtime environments nested in
+Function and method clause defaults can use earlier inputs after inference.
+Calls through trait bounds use the declared member's inputs during open
+checking. The selected implementation supplies the concrete inputs when
+specializing the call. By-value quotes and runtime environments nested in
 generic type arguments still need delivery support.
 
 This frontend accepts signed and unsigned integers of 8, 16, 32 and 64
