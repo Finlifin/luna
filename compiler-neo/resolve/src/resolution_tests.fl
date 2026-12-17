@@ -417,3 +417,80 @@ test qualified_access_does_not_export_globs_or_enclosing_names {
         std.panic.assert(inside.is_some() and qualified.is_none());
     }
 }
+
+test hidden_glob_target_subscribes_to_visibility_changes {
+    var map = SourceMap<>.new();
+    var pool = StringPool<>.new();
+    let pkg = PackageId.new(0u16).unwrap();
+    let file = map.add("lib.fl", "mod api { private const value = 1; } use api.*;");
+    let inputs = [PackageSources.new(pkg, sym(pool.ref, "pkg"), file)];
+    var base = build(inputs.as_slice(), map.ref, pool.ref)! {
+        _ => std.panic.panic("glob"),
+    }
+    let root = base.tree.package_root(pkg).unwrap();
+    let provider = child(base.ref.tree, root, sym(pool.ref, "api"));
+    let key = sym(pool.ref, "value");
+    let found = base.tree.lookup(root, key)! {
+        _ => std.panic.panic("hidden"),
+    }
+    std.panic.assert(found.is_none());
+    std.panic.assert(base.tree.invalidated(root, ExportSlotKey { module: provider, name: key }));
+}
+
+test nested_templates_resolve_in_the_original_definition_scope {
+    var map = SourceMap<>.new();
+    var pool = StringPool<>.new();
+    let pkg = PackageId.new(0u16).unwrap();
+    let text =
+        "define a(x) { (\$x + 1) } define b(x) { \$a(\$x) } const answer = \$b(41); "
+        "define make(x) { pub const \$x = 2; } define wrap(x) { \$make(\$x) } \$wrap(generated)";
+    let file = map.add("lib.fl", text);
+    let inputs = [PackageSources.new(pkg, sym(pool.ref, "pkg"), file)];
+    var base = build(inputs.as_slice(), map.ref, pool.ref)! {
+        _ => std.panic.panic("nested"),
+    }
+    let root = base.tree.package_root(pkg).unwrap();
+    std.panic.assert(base.tree.local(root, sym(pool.ref, "generated")).is_some());
+    std.panic.assert(map.text(base.tree.expanded_file(file)).unwrap().contains("(41 + 1)"));
+    std.panic.assert_eq(base.tree.expansions.len(), 4usize);
+}
+
+test real_attrs_package_links_across_files {
+    let paths =
+        [
+            "library/attrs/bindings.fl",
+            "library/attrs/calling_convention/constructors.fl",
+            "library/attrs/compilation/mod.fl",
+            "library/attrs/derivation/mod.fl",
+            "library/attrs/effects/mod.fl",
+            "library/attrs/layout/mod.fl",
+            "library/attrs/lib.fl",
+            "library/attrs/macros/mod.fl",
+            "library/attrs/mem/mod.fl",
+            "library/attrs/purity/mod.fl",
+            "library/attrs/quote_fn_template/mod.fl",
+            "library/attrs/staging/phase.fl",
+            "library/attrs/version/mod.fl",
+        ];
+    var map = SourceMap<>.new();
+    var pool = StringPool<>.new();
+    let fs = Vfs<>.new();
+    let snap = fs.snapshot(paths.as_slice())! {
+        _ => std.panic.panic("snapshot"),
+    }
+    let pkg = PackageId.new(0u16).unwrap();
+    let source = PackageSources.from_snapshot(pkg, sym(pool.ref, "attrs"), snap.ref, "library/attrs/lib.fl", map.ref, .is_sysroot = true)! {
+        _ => std.panic.panic("package"),
+    }
+    let inputs = [source];
+    var base = build(inputs.as_slice(), map.ref, pool.ref)! {
+        _ => std.panic.panic("real package"),
+    }
+    let root = base.tree.package_root(pkg).unwrap();
+    let calling = child(base.ref.tree, root, sym(pool.ref, "calling_convention"));
+    let ctors = child(base.ref.tree, calling, sym(pool.ref, "constructors"));
+    let prelude = child(base.ref.tree, root, sym(pool.ref, "prelude"));
+    let abi = sym(pool.ref, "abi");
+    let origin = base.tree.local(ctors, abi).unwrap().target;
+    std.panic.assert_eq(base.tree.local(prelude, abi).unwrap().target, origin);
+}

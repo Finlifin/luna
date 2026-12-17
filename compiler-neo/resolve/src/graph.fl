@@ -6,7 +6,7 @@
 use luna_base.{PackageId, StringPool, SymId, str_as_bytes}
 use manifest.{DepSpec, ManifestErr, PackageManifest, ResolvedPackage, WorkspaceGraph, is_implicit_prelude_sysroot_pkg, parse_package_manifest}
 use ordered_map.OrderedMap;
-use paths.{canonical, parent}
+use paths.{canonical, check_relative, parent}
 use semver_kit.{VersionRef, VersionReq}
 use std.mem.{AllocErr, Allocator}
 use std.path.join_paths;
@@ -148,6 +148,7 @@ impl Graph {
         if self.roots.get(key) is idx? do {
             return idx;
         }
+        check_relative(root.as_str(), "package.fl")!;
         let path_buf = join_paths(root.as_str(), "package.fl");
         let source = self.disk.read_text(path_buf.as_str())! {
             _ => return error ManifestErr.MissingMember,

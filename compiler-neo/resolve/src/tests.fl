@@ -248,3 +248,19 @@ test umbrella_has_five_fields_and_rejects_tier {
         );
     std.panic.assert(parse_umbrella_manifest("pub const UMBRELLA = { version: \"1.0.0\" }", "package.fl") matches error ManifestErr.UnknownField);
 }
+
+test explicit_manifest_fields_override_spread_defaults {
+    let cases =
+        [
+            "const BASE = { name: \"base\" } pub const PACKAGE = { ...BASE, name: \"app\" }",
+            "const BASE = { name: \"base\" } pub const PACKAGE = { name: \"app\", ...BASE }",
+        ];
+    for i in 0usize..cases.as_slice().len() {
+        let pkg = parse_package_manifest(cases[i].*, "package.fl")! {
+            _ => std.panic.panic("spread"),
+        }
+        std.panic.assert_eq(pkg.ref.name.as_str(), "app");
+    }
+    let duplicate = "pub const PACKAGE = { name: \"one\", ...{ name: \"base\" }, name: \"two\" }";
+    std.panic.assert(parse_package_manifest(duplicate, "package.fl") matches error ManifestErr.ParseFailed);
+}

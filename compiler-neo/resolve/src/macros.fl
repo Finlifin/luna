@@ -84,17 +84,19 @@ impl MacroExpander {
         call: MacroCallSite,
         input: str,
         .definition: str = "",
+        .context: str = "",
         .caller_path: str = "",
         .depth: usize = 0usize,
     ) -> !MacroErr MacroExpansion<>
     where
-        outcomes modify(self) and read(input, definition, caller_path, .heap, .external) and write(.heap, .external) and kill(.heap) and system(),
+        outcomes
+            modify(self) and read(input, definition, context, caller_path, .heap, .external) and write(.heap, .external) and kill(.heap) and system(),
     {
         return error MacroErr.ExpansionDepthExceeded while depth >= 128usize;
         let id? = ExpansionId.new(self.next.*) else { return error MacroErr.TooManyExpansions; }
         var files = Vec<String>.new();
         let result = call.kind match {
-            .template_define => substitute(definition, input, call.in_item_position)!,
+            .template_define => substitute(definition, input, call.in_item_position, context)!,
             .builtin_include_bytes or .builtin_include_str => {
                 return error MacroErr.InvalidItemExpansion while call.in_item_position;
                 let path = include_path(caller_path, input)!;

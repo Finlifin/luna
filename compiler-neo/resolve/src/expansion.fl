@@ -72,6 +72,7 @@ fn expand_file(
 ) -> !MacroErr ?Changes where quote map: *SourceMap, quote file: FileId {
     let source? = map.text(file) else { return error MacroErr.InvalidMacroArgument; }
     let path? = map.name(file) else { return error MacroErr.InvalidMacroArgument; }
+    var context = String.new();
     var definitions = OrderedMap<SymId, DiagSpan>.new();
     var expander = MacroExpander { next: allocated.as(u32) + 1u32 }
     var replacements = Vec<Replacement>.new();
@@ -92,6 +93,8 @@ fn expand_file(
         let span = DiagSpan.new(file, start.as(u32), (end - start).as(u32));
         if tag == AstTag.item_macro_define {
             let _ = definitions.insert(name, span);
+            context.push_str(source.slice(start, end).unwrap());
+            context.push_char('\n');
             continue;
         }
 
@@ -114,7 +117,9 @@ fn expand_file(
         }
         let call = MacroCallSite { kind: kind, name: name, span: span, in_item_position: tag == AstTag.item_macro_call }
         let expanded = request_expansion(call)# {
-            expand_macro(request) => expander.expand(request, input, .definition = definition, .caller_path = path, .depth = depth),
+            expand_macro(
+                request,
+            ) => expander.expand(request, input, .definition = definition, .context = context.as_str(), .caller_path = path, .depth = depth),
         }
         var replacement = expanded!;
         output.push_str(source.slice(cursor, start).unwrap());

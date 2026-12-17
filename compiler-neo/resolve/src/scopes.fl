@@ -381,14 +381,15 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
             let edge = self.globs[i].*;
             continue while edge.module != scope;
             let key = ExportSlotKey { module: edge.source, name: name }
-            let slot? = self.slots.get(key) else {
+            let candidate = self.slots.get(key);
+            if not candidate.is_some_and(|entry| self.visible(scope, edge.source, entry)) {
                 let watch = NegativeExportDep { subscriber: caller, watched: edge.source, absent_name: name }
                 if not self.negative_deps.contains(watch) {
                     self.negative_deps.try_push(watch)!;
                 }
                 continue;
             }
-            continue while not self.visible(scope, edge.source, slot);
+            let slot = candidate.unwrap();
             if result is other? do {
                 return error ResolveErr.AmbiguousName while other.entry.target != slot.entry.target;
             }

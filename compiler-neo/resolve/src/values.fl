@@ -49,6 +49,7 @@ impl Value {
 }
 
 struct Member {
+    explicit: bool,
     key: ?SymId,
     value: Value,
 }

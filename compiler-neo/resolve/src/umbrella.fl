@@ -10,12 +10,19 @@ use graph.Graph;
 use luna_base.{SymId, deliver_domain_alloc}
 use manifest.{ManifestErr, UmbrellaManifest}
 use ordered_map.OrderedSet;
-use paths.{canonical, check_relative, parent}
+use paths.{canonical, check_relative, contained, parent}
 use std.mem.DefaultAllocator;
 use std.path.{Path, join_paths}
 use std.prelude.*;
 
-fn expand_glob(dir: str, pattern: str, dest: *Vec<String>) -> !ManifestErr void {
+-- Check each resolved segment before inspecting its descendants.
+fn member_dir(root: str, path: str) -> !ManifestErr String {
+    let actual = canonical(path)!;
+    return error ManifestErr.InvalidPathEscape while not contained(root, actual.as_str());
+    actual
+}
+
+fn expand_glob(root: str, dir: str, pattern: str, dest: *Vec<String>) -> !ManifestErr void {
     let glob = Glob.compile(pattern)! {
         _ => return error ManifestErr.ParseFailed,
     }
@@ -25,9 +32,15 @@ fn expand_glob(dir: str, pattern: str, dest: *Vec<String>) -> !ManifestErr void 
     for i in 0usize..entries.len() {
         let entry = entries[i];
         let name = entry.file_name();
-        continue while not entry.is_dir() or name == "target" or name.starts_with(".");
-        if glob.is_match(name) {
-            dest.push(join_paths(dir, name).into_string());
+        continue while name == "target" or name.starts_with(".") or not glob.is_match(name);
+        continue while not entry.is_dir() and not entry.is_symlink();
+        let path = join_paths(dir, name);
+        let actual = member_dir(root, path.as_str())!;
+        let info = std.fs.metadata(actual.as_str())! {
+            _ => return error ManifestErr.IoFailed,
+        }
+        if info.is_dir() {
+            dest.push(actual);
         }
     }
 }
@@ -42,12 +55,12 @@ fn expand(root: str, pattern: str, required: bool) -> !ManifestErr Vec<String> {
         for i in 0usize..dirs.len() {
             let dir = dirs[i].as_str();
             if part.contains("*") {
-                expand_glob(dir, part, next.ref)!;
+                expand_glob(root, dir, part, next.ref)!;
                 continue;
             }
             let path = join_paths(dir, part);
             if std.fs.path_exists(path.as_str()) {
-                next.push(path.into_string());
+                next.push(member_dir(root, path.as_str())!);
             }
         }
         dirs = next;
@@ -66,7 +79,7 @@ impl:workspace_graph Graph {
                     let manifest = join_paths(dir.as_str(), "package.fl");
                     continue while not std.fs.path_exists(manifest.as_str());
                 }
-                let actual = canonical(dir.as_str())!;
+                let actual = member_dir(self.text(root), dir.as_str())!;
                 let _ = result.insert(self.intern(actual.as_str())!);
             }
         }
@@ -133,6 +146,7 @@ impl:workspace_graph Graph {
             let pkg_file = join_paths(dir.as_str(), "package.fl");
             let path = if std.fs.path_exists(ws_file.as_str()) { ws_file } else { pkg_file }
             if std.fs.path_exists(path.as_str()) {
+                check_relative(dir.as_str(), path.as_path().file_name().unwrap())!;
                 let source = self.disk.read_text(path.as_str())! {
                     _ => return error ManifestErr.IoFailed,
                 }
@@ -157,4 +171,21 @@ impl:workspace_graph Graph {
         return error ManifestErr.MissingMember while member.is_some();
         nearest.ok_or(ManifestErr.MissingMember)
     }
+}
+
+test glob_checks_symlinks_before_traversing_them {
+    if std.fs.path_exists("/proc/self/cwd") {
+        let root = canonical("/proc/self")! {
+            _ => std.panic.panic("procfs"),
+        }
+        std.panic.assert(expand(root.as_str(), "cw*", true) matches error ManifestErr.InvalidPathEscape);
+        std.panic.assert(expand(root.as_str(), "cw*/compiler-neo", false) matches error ManifestErr.InvalidPathEscape);
+    }
+    let root = canonical("compiler-neo")! {
+        _ => std.panic.panic("workspace"),
+    }
+    let paths = expand(root.as_str(), "res*/src", true)! {
+        _ => std.panic.panic("glob"),
+    }
+    std.panic.assert(paths.len() >= 1usize);
 }

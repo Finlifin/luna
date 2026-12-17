@@ -170,18 +170,23 @@ impl Evaluator<map, file> where quote map: *SourceMap, quote file: FileId {
             let key: ?SymId = if object { self.name(child)! } else { null }
             let inner = if kind == .aux_property { self.child(child, 0usize)! } else { child }
             let v = self.value(inner)!;
-            self.add(entries.ref, Member { key: key, value: v }, false)!;
+            self.add(entries.ref, Member { key: key, value: v, explicit: true })!;
         }
         let range = self.doc.*.append(entries.ref)!;
         if object { Value.object(range) } else { Value.list(range) }
     }
 
-    fn add(*self, entries: *Vec<Member>, item: Member, spread: bool) -> !ManifestErr void {
+    fn add(*self, entries: *Vec<Member>, item: Member) -> !ManifestErr void {
         if item.key is key? do {
             return error ManifestErr.ForbiddenTierField while self.doc.*.text(key) == "tier";
             for j in 0usize..entries.len() {
                 continue while entries[j].key.* != item.key;
-                return error ManifestErr.ParseFailed while not spread;
+
+                -- The enclosing object's own fields take precedence over
+                -- inherited defaults regardless of their position.
+                let explicit = entries[j].explicit.*;
+                return error ManifestErr.ParseFailed while explicit and item.explicit;
+                return while explicit;
                 entries.set(j, item);
                 return;
             }
@@ -192,8 +197,9 @@ impl Evaluator<map, file> where quote map: *SourceMap, quote file: FileId {
 
     fn spread(*self, entries: *Vec<Member>, range: ExtraSlice) -> !ManifestErr void {
         for j in range.start_usize()..range.end_usize() {
-            let item = self.doc.*.entries[j].*;
-            self.add(entries, item, true)!;
+            var item = self.doc.*.entries[j].*;
+            item.explicit = false;
+            self.add(entries, item)!;
         }
     }
 

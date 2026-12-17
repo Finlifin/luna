@@ -181,7 +181,7 @@ impl Pattern {
     }
 }
 
-fn substitute(definition: str, input: str, item: bool) -> !MacroErr String {
+fn substitute(definition: str, input: str, item: bool, context: str) -> !MacroErr String {
     let def = pieces(definition, false)!;
     let pattern = Pattern.parse_header(definition, def.as_slice())!;
     let tokens = pieces(input, false)!;
@@ -203,7 +203,17 @@ fn substitute(definition: str, input: str, item: bool) -> !MacroErr String {
             continue while piece.kind != .punct_dollar;
             return error MacroErr.InvalidMacroArgument while i == last;
             let key = def[i].*;
-            let param = pattern.parameter(definition, key)!;
+            let param = pattern.parameter(definition, key)! {
+                .InvalidMacroArgument => {
+                    -- A nested call remains in the output. Keep walking its
+                    -- arguments so outer captures are substituted first.
+                    if key.kind == TokenKind.ident and i + 1usize < last and def[i + 1usize].kind.* == TokenKind.punct_lparen {
+                        continue;
+                    }
+                    return error MacroErr.InvalidMacroArgument;
+                },
+                _ as err => return error err,
+            }
             output.push_str(definition.slice(cursor, piece.start).unwrap());
             output.push_str(args[group * pattern.count + param].*.text(input));
             cursor = key.end;
@@ -211,6 +221,13 @@ fn substitute(definition: str, input: str, item: bool) -> !MacroErr String {
         }
         output.push_str(definition.slice(cursor, def[last].start.*).unwrap());
     }
-    let _ = pieces(output.as_str(), item)!;
+    if item and not context.is_empty() and output.contains("\$") {
+        let _ = pieces(output.as_str(), false)!;
+        var scoped = String.from_str(context);
+        scoped.push_str(output.as_str());
+        let _ = pieces(scoped.as_str(), true)!;
+    } else {
+        let _ = pieces(output.as_str(), item)!;
+    }
     output
 }
