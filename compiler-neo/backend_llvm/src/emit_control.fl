@@ -130,15 +130,24 @@ impl:control Writer {
     fn repeat_loop(*self, id: IirInstId, l: Loop) -> !LlvmBackendErr Value {
         let k = self.kind(id)!;
         let slot = self.result_slot(k);
+
+        -- Loop-carried locals and the result slot outlive an iteration.
+        -- Restore the stack on all backedges and exits, after cleanup,
+        -- to retire temporary call arguments and suspended request slots.
+        self.module.*.declare("declare ptr @llvm.stacksave.p0()");
+        self.module.*.declare("declare void @llvm.stackrestore.p0(ptr)");
+        let base = self.instruction(.pointer, String<>.from_str("call ptr @llvm.stacksave.p0()"));
         let body = self.fresh();
         let end = self.fresh();
         self.loops.push(LoopTarget { depth: self.cleanup_frames.len(), local: l.label.index(), repeat: body, end: end, slot: slot });
         self.jump(body);
         self.mark(body);
+        std.fmt.format_into(self.text, "  call void @llvm.stackrestore.p0(ptr %v{})\n", base.id);
         let _ = self.visit(l.body)!;
         self.jump(body);
         let _ = self.loops.pop();
         self.mark(end);
+        std.fmt.format_into(self.text, "  call void @llvm.stackrestore.p0(ptr %v{})\n", base.id);
         self.load(k, slot)
     }
 

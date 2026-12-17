@@ -42,6 +42,7 @@ test native_errors_optional_and_effects {
     native("dresume.fl", 42i32);
     native("passing.fl", 42i32);
     native("capture.fl", 42i32);
+    native("bounce.fl", 42i32);
     native("nested.fl", 42i32);
     native("nabort.fl", 42i32);
     native("abort.fl", 42i32);

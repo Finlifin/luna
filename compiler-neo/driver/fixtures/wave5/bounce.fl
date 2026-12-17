@@ -1,0 +1,21 @@
+effect ask(x: u32, catch k: Continuation) -> u32;
+
+fn request(x: u32) -> #ask u32 {
+    var i = 0u32;
+    while i < 10000u32 {
+        i = ask(i)#;
+    }
+    i - 9958u32
+}
+
+pub fn main() -> u32 {
+    request(0u32)# {
+        ask(
+            x,
+            k,
+        ) =>
+            do {
+                resume x + 1u32;
+            },
+    }
+}
