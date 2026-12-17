@@ -19,6 +19,7 @@ pub enum LlvmTypeKind {
     double,
     pointer,
     aggregate(u32),
+    registers { bytes: u32, mask: u8, lane: u8 },
 }
 
 derive Clone, Copy, Eq, Debug for LlvmTypeKind;
@@ -33,6 +34,20 @@ impl LlvmTypeKind {
             .single => String<>.from_str("float"),
             .double => String<>.from_str("double"),
             .pointer => String<>.from_str("ptr"),
+            .registers { bytes, mask, lane } => {
+                if lane != 0u8 {
+                    let count = bytes / lane.as(u32);
+                    return std.fmt.format("[{} x {}]", count, if lane == 8u8 { "double" } else { "float" });
+                }
+                let mut = bytes.min(8u32);
+                let first = abi.register_name(mut, mask % 2u8 != 0u8);
+                return first while bytes <= 8u32;
+                let second = abi.register_name(bytes - 8u32, mask >= 2u8);
+                var output = String<>.from_str("{ ");
+                std.fmt.format_into(output.ref, "{}, {}", first.as_str(), second.as_str());
+                output.push_str(" }");
+                output
+            },
         }
     }
 
@@ -40,6 +55,7 @@ impl LlvmTypeKind {
         self match {
             .unit_type => 0u32,
             .integer(n) or .aggregate(n) => n,
+            .registers { bytes, mask: _, lane: _ } => bytes * 8u32,
             .half or .bfloat => 16u32,
             .single => 32u32,
             .double => 64u32,

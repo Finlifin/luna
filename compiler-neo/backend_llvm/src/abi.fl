@@ -20,7 +20,8 @@ pub fn plan_abi(target: TargetSpec, kind: LlvmTypeKind, layout: TypeLayout, retu
         returning => .indirect_sret,
         else => .indirect_byval,
     }
-    CAbiParamPlan { class: class, byte_size: size, align: layout.align }
+    let wire = if class == .direct_reg { kind } else { .pointer }
+    CAbiParamPlan { class: class, byte_size: size, align: layout.align, wire_ty: wire }
 }
 
 test aggregate_abi_and_register_boundaries {
@@ -34,4 +35,244 @@ test aggregate_abi_and_register_boundaries {
     t.arch = .x86;
     t.pointer_bits = 32u8;
     std.panic.assert_eq(plan_abi(t, .aggregate(96u32), shape, false).class, AbiClass.indirect_byval);
+}
+
+use backend.LlvmBackendErr;
+use emit.Program;
+use emit_fn.{Value, Writer}
+use luna_iir.CallConv;
+use luna_pool.{RawTermTag, TermId}
+
+fn register_name(bytes: u32, fp: bool) -> String<> {
+    if fp { String<>.from_str(if bytes == 4u32 { "float" } else { "double" }) } else { std.fmt.format("i{}", bytes * 8u32) }
+}
+
+fn is_foreign(cc: CallConv) -> bool = cc != .flurry_fast and cc != .cold_cc;
+
+fn target_abi(source: TargetSpec, cc: CallConv) -> TargetSpec {
+    var target = source;
+    if cc == .win64 {
+        target.os = .windows;
+    }
+    if cc == .sysv64 {
+        target.os = .linux;
+    }
+    target
+}
+
+fn direct(ty: LlvmTypeKind) -> CAbiParamPlan {
+    CAbiParamPlan { class: .direct_reg, byte_size: 0u64, align: 1u32, wire_ty: ty }
+}
+
+fn parameter(plan: CAbiParamPlan, target: TargetSpec) -> String<> {
+    plan.class match {
+        .indirect_sret => std.fmt.format("ptr sret([{} x i8]) align {}", plan.byte_size, plan.align),
+        .indirect_byval => {
+            if target.arch == .aarch64 or (target.arch == .x86_64 and target.os == .windows) {
+                return String<>.from_str("ptr");
+            }
+            std.fmt.format("ptr byval([{} x i8]) align {}", plan.byte_size, plan.align)
+        },
+        _ => plan.wire_ty.name(),
+    }
+}
+
+struct Classification {
+    fp: u8 = 0u8,
+    integer: u8 = 0u8,
+    unaligned: bool = false,
+    count: u32 = 0u32,
+    lane: u32 = 0u32,
+    homogeneous: bool = true,
+}
+
+impl:classify Program {
+    fn call_cc(*self, cc: CallConv) -> str {
+        let arch = self.cfg.*.target.arch.*;
+        return cont_rt.drop_convention(self.cfg.*.target.*) while cc == .cold_cc;
+        return "" while cc == .stdcall and arch != .x86;
+        emit_fn.convention(cc)
+    }
+
+    fn classify_fields(*self, core: TermId, offset: u64, parts: *Classification, depth: u32) -> !LlvmBackendErr void {
+        return error LlvmBackendErr.VerificationFailed while depth > 128u32;
+        let layout = self.layout(core)!;
+        return while layout.is_zst;
+        let tag = self.pool.*.tag_of(core);
+        let ty = self.kind(core)!;
+        let def = self.nominal(core);
+        var fields = tag == RawTermTag.RECORD;
+        var count = layout.fields.len_usize();
+        if def is d? do {
+            if d.kind == .transparent {
+                return self.classify_fields(self.member(core, 0usize)!, offset, parts, depth + 1u32);
+            }
+            fields = d.kind == .structure or d.kind == .packed_byte or d.kind == .product or d.kind == .array;
+            if d.kind == .array {
+                let elem = self.layout(self.member(core, 0usize)!)!;
+                return while elem.is_zst;
+                count = (layout.size / elem.size).as(usize);
+            }
+        }
+        if fields {
+            for i in 0usize..count {
+                let child = self.member(core, i)!;
+                let pos = if self.world.*.field_offset(layout, i) is at? do { at } else { i.as(u64) * self.layout(child)!.size }
+                self.classify_fields(child, offset + pos, parts, depth + 1u32)!;
+            }
+            return;
+        }
+        if offset % layout.align.as(u64) != 0u64 {
+            parts.unaligned.* = true;
+        }
+        let fp = ty == .single or ty == .double;
+        if not fp or (parts.lane.* != 0u32 and parts.lane.* != layout.size.as(u32)) {
+            parts.homogeneous.* = false;
+        }
+        parts.count.* += 1u32;
+        parts.lane.* = layout.size.as(u32);
+        for i in offset / 8u64..((offset + layout.size + 7u64) / 8u64) {
+            let bit = 1u8.wrapping_shl(i.as(u32));
+            if fp {
+                parts.fp.* = builtin.math.bit_or(parts.fp.*, bit);
+            } else {
+                parts.integer.* = builtin.math.bit_or(parts.integer.*, bit);
+            }
+        }
+    }
+
+    fn abi(*self, core: TermId, ty: LlvmTypeKind, cc: CallConv, result: bool) -> !LlvmBackendErr CAbiParamPlan {
+        return direct(ty) while not is_foreign(cc) or not (ty matches .aggregate(_));
+        let target = target_abi(self.cfg.*.target.*, cc);
+        let layout = self.layout(core)!;
+        var plan = plan_abi(target, ty, layout, result);
+        if plan.class == .direct_reg {
+            plan.wire_ty = .integer(layout.size.as(u32) * 8u32);
+        }
+        return plan while layout.size == 0u64 or layout.size > 32u64;
+        var parts = Classification {}
+        self.classify_fields(core, 0u64, parts.ref, 0u32)!;
+        let size = layout.size.as(u32);
+        if target.arch == .x86_64 and target.os != .windows {
+            if parts.unaligned {
+                plan.class = if result { .indirect_sret } else { .indirect_byval }
+                plan.wire_ty = .pointer;
+            } else if size <= 16u32 {
+                let fp = builtin.math.bit_and(parts.fp, builtin.math.bit_xor(parts.integer, 3u8));
+                if fp != 0u8 {
+                    plan.wire_ty = .registers { bytes: size, mask: fp, lane: 0u8 }
+                }
+            }
+        }
+        if target.arch == .aarch64 and parts.homogeneous and parts.count <= 4u32 and parts.lane * parts.count == size {
+            plan.class = .direct_reg;
+            plan.wire_ty = .registers { bytes: size, mask: 0u8, lane: parts.lane.as(u8) }
+        }
+        plan
+    }
+}
+
+impl:abi_values Writer {
+    fn transfer(*self, v: Value, k: LlvmTypeKind) -> Value {
+        return v while v.ty == k or v.ty == .unit_type;
+        if (v.ty matches .registers { bytes: _, mask: _, lane: _ }) or (k matches .registers { bytes: _, mask: _, lane: _ }) {
+            let slot = self.result_slot(v.ty);
+            self.store(slot, v);
+            return self.load(k, slot);
+        }
+        let bits = self.module.*.bits();
+        let a = v.ty.width(bits);
+        let b = k.width(bits);
+        return Value { ty: k, id: v.id } while a == b;
+        let op = if a < b { "zext" } else { "trunc" }
+        self.instruction(k, std.fmt.format("{} i{} %v{} to i{}", op, a, v.id, b))
+    }
+}
+
+use backend.LlvmBackend;
+use luna_base.{Digest256, ExtraSlice, ItemRelSpan, StringPool}
+use luna_iir.{CguPlan, CodegenDecl, CodegenInfo, IirUnit, RawIirOp}
+use luna_pool.{RuntimeEnvId, SemanticPool, TypeId}
+use std.process.Command;
+
+fn companion() -> Vec<u8> {
+    let source = std.fmt.format("/tmp/neo-abi-{}.c", std.process.id());
+    let object = std.fmt.format("/tmp/neo-abi-{}.o", std.process.id());
+    let code =
+        "struct Triple { unsigned long long x, y, z; };\nstruct Triple combine(struct Triple a) { struct Triple r = { a.x + a.y + a.z, a.x, a.y }; return r; }\n";
+    std.fs.write_slice(source.as_str(), luna_base.str_as_bytes(code)).unwrap();
+    var cc = Command<>.new("cc");
+    let _ = cc.arg("-c");
+    let _ = cc.arg(source.as_str());
+    let _ = cc.arg("-o");
+    let _ = cc.arg(object.as_str());
+    std.panic.assert(cc.status().unwrap().success());
+    let bytes = std.fs.read_str(object.as_str()).unwrap();
+    std.fs.remove_file(source.as_str()).unwrap();
+    std.fs.remove_file(object.as_str()).unwrap();
+    bytes
+}
+
+test large_c_aggregate_crosses_both_byval_and_sret_boundaries {
+    let obj = companion();
+    check_c_call(obj.as_slice(), false);
+    check_c_call(obj.as_slice(), true);
+}
+
+fn check_c_call(obj: Slice<u8>, indirect: bool) {
+    var strings = StringPool<>.new();
+    var info = CodegenInfo { strings: strings.ref, declarations: Vec<CodegenDecl>.new(), fields: Vec<TermId>.new(), digest: Digest256.ZERO }
+    let name = strings.intern("combine").unwrap();
+    let decl = CodegenDecl { name: name, kind: .structure, fields: ExtraSlice.EMPTY, signature: null, value: null }
+    info.declarations.push(decl);
+    info.declarations.push(decl);
+    var pool = SemanticPool<>.new();
+    let raw = TermId.TY_U64.raw_u32();
+    let fields = [3u32, 0u32, raw, 1u32, raw, 2u32, raw];
+    let t = pool.intern(RawTermTag.RECORD, 0u32, fields.as_slice());
+    let triple = TypeId.from_term(pool.ref, t).unwrap();
+    let t64 = TypeId.from_term(pool.ref, TermId.TY_U64).unwrap();
+    let mut = RuntimeEnvId.EMPTY;
+    let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
+    var u = emit_data.test_unit(pool.ref);
+    let a = u.append(RawIirOp.LIT_U64, 9u64, t64, mut, span);
+    let b = u.append(RawIirOp.LIT_U64, 12u64, t64, mut, span);
+    let c = u.append(RawIirOp.LIT_U64, 21u64, t64, mut, span);
+    let terms = [a, b, c];
+    let indexes = [0u32, 1u32, 2u32];
+    let record = u.encode(terms.as_slice(), indexes.as_slice());
+    let data = u.append(RawIirOp.ANON_RECORD, record, triple, mut, span);
+    let out = if indirect {
+        let terms = [t.raw_u32(), 1u32, t.raw_u32(), 2u32];
+        let sig = pool.intern(RawTermTag.FUNCTION, 0u32, terms.as_slice());
+        let callable = u.append(RawIirOp.FN_REF, 1u64, TypeId.from_term(pool.ref, sig).unwrap(), mut, span);
+        let args = [callable, data];
+        let site = [1u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+        let call = u.encode(args.as_slice(), site.as_slice());
+        u.append(RawIirOp.CALL_INDIRECT, call, triple, mut, span)
+    } else {
+        let inputs = [data];
+        let site = [1u32, 1u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+        let call = u.encode(inputs.as_slice(), site.as_slice());
+        u.append(RawIirOp.CALL_DIRECT, call, triple, mut, span)
+    }
+    let base = [out];
+    let first = [0u32];
+    let project = u.encode(base.as_slice(), first.as_slice());
+    let x = u.append(RawIirOp.ANON_FIELD, project, t64, mut, span);
+    let values = [x];
+    let conv = [6u32];
+    let cast = u.encode(values.as_slice(), conv.as_slice());
+    u.root = u.append(RawIirOp.UNARY_CONV, cast, u.return_ty, mut, span);
+    var units = Vec<IirUnit<>>.new();
+    units.push(u);
+    var cfg = tests.config(0u8, .native_object);
+    cfg.info = info.ref;
+    let plan = CguPlan.build(units, cfg);
+    let backend = LlvmBackend.open().unwrap();
+    for i in 0u8..2u8 {
+        cfg.opt_level = 2u8 * i;
+        let caller = backend.compile_cgu(plan.groups[0usize], pool.ref, cfg.ref).unwrap();
+        std.panic.assert_eq(tests.run(caller.as_slice(), .runtime = obj), 42i32);
+    }
 }

@@ -4,7 +4,7 @@
     by-value receiver is loaded in the per-method adapter.
 -}
 use backend.LlvmBackendErr;
-use emit_fn.{Value, Writer, convention}
+use emit_fn.{Value, Writer}
 use luna_base.DeclId;
 use luna_iir.{Call, CodegenMethod, IirInstId}
 use luna_pool.{RawTermTag, TermId}
@@ -16,7 +16,7 @@ impl:dynamic Writer {
         let m = self.module.*;
         let p = m.pool.*;
         let name = m.symbol(entry.target);
-        let cc = convention(m.link(entry.target).call_conv);
+        let cc = m.call_cc(m.link(entry.target).call_conv);
         let sig = entry.signature;
         return error LlvmBackendErr.VerificationFailed while p.tag_of(sig) != RawTermTag.FUNCTION;
         let n = p.extra_word(sig, 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;

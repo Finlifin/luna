@@ -1,5 +1,5 @@
 use backend.LlvmBackendErr;
-use emit_fn.{Value, Writer, convention}
+use emit_fn.{Value, Writer}
 use luna_iir.{Call, IirInstId, Invocation}
 use luna_pool.RawTermTag;
 use std.prelude.*;
@@ -34,21 +34,59 @@ impl:calls Writer {
         let call = u.direct_call(c).ok_or(LlvmBackendErr.VerificationFailed)!;
         let values = self.arguments(id, call)!;
         let key = u.callee_for(id);
-        var cc = "";
+        var conv = luna_iir.CallConv.c_abi;
         var name = String<>.new();
         var external = true;
         if key is k? do {
             name = module.symbol(k);
-            cc = convention(module.link(k).call_conv);
+            conv = module.link(k).call_conv;
             external = module.definition(k).is_none();
         } else {
             name.push_str(module.name(c.target));
         }
         return error LlvmBackendErr.UnsupportedIirOp while name.is_empty();
-        let k = self.kind(id)!;
-        var prefix = std.fmt.format("{}{} @{}(", cc, k.name(), name.as_str());
+        var reps = Vec<backend.CAbiParamPlan>.new();
+        for i in 0usize..values.len() {
+            reps.push(abi.direct(values.get(i).unwrap().ty));
+        }
+        if abi.is_foreign(conv) {
+            for i in 0usize..call.arguments.len() {
+                let arg = u.argument(call, i).ok_or(LlvmBackendErr.VerificationFailed)!;
+                let idx = arg.parameter.as(usize);
+                reps.set(idx, module.abi(self.core(arg.value)!, values.get(idx).unwrap().ty, conv, false)!);
+            }
+        }
+        self.invoke_abi(id, name.as_str(), conv, external, self.core(id)!, values.as_slice(), reps.as_slice())
+    }
+
+    fn invoke_abi(
+        *self,
+        site: ?IirInstId,
+        name: str,
+        conv: luna_iir.CallConv,
+        external: bool,
+        core: luna_pool.TermId,
+        values: Slice<Value>,
+        reps: Slice<backend.CAbiParamPlan>,
+    ) -> !LlvmBackendErr Value {
+        let module = self.module.*;
+        let k = module.kind(core)!;
+        let cc = module.call_cc(conv);
+        let target = abi.target_abi(module.cfg.*.target.*, conv);
+        let output = module.abi(core, k, conv, true)!;
+        let indirect = output.class == .indirect_sret;
+        let wire = if indirect { LlvmTypeKind.unit_type } else { output.wire_ty }
+        var prefix = std.fmt.format("{}{} @{}(", cc, wire.name(), name);
         var expr = std.fmt.format("call {}", prefix.as_str());
         var first = true;
+        var storage = 0u32;
+        if indirect {
+            storage = self.result_slot(k);
+            let ty = abi.parameter(output, target);
+            prefix.push_str(ty.as_str());
+            std.fmt.format_into(expr.ref, "{} %v{}", ty.as_str(), storage);
+            first = false;
+        }
         for i in 0usize..values.len() {
             let val = values.get(i).unwrap();
             continue while val.ty == .unit_type;
@@ -57,8 +95,17 @@ impl:calls Writer {
                 expr.push_str(", ");
             }
             first = false;
-            prefix.push_str(val.ty.name().as_str());
-            std.fmt.format_into(expr.ref, "{} %v{}", val.ty.name(), val.id);
+            let plan = reps.get(i).unwrap();
+            let value = if plan.class == .indirect_byval {
+                let slot = self.result_slot(val.ty);
+                self.store(slot, val);
+                slot
+            } else {
+                self.transfer(val, plan.wire_ty).id
+            }
+            let ty = abi.parameter(plan, target);
+            prefix.push_str(ty.as_str());
+            std.fmt.format_into(expr.ref, "{} %v{}", ty.as_str(), value);
         }
         prefix.push_str(")");
         expr.push_str(")");
@@ -66,10 +113,10 @@ impl:calls Writer {
             let prototype = std.fmt.format("declare {}", prefix.as_str());
             module.declare(prototype.as_str());
         }
-        let barrier = self.push_barrier(id);
-        let value = self.instruction(k, expr);
+        let barrier = if site is id? do { self.push_barrier(id) } else { 0u32 }
+        let value = self.instruction(wire, expr);
         self.pop_barrier(barrier);
-        value
+        if indirect { self.load(k, storage) } else { self.transfer(value, k) }
     }
 }
 
@@ -82,12 +129,12 @@ impl:references Writer {
         let m = self.module.*;
         let sig = self.core(id)!;
         return error LlvmBackendErr.UnsupportedIirOp while m.pool.*.tag_of(sig) != RawTermTag.FUNCTION;
-        var cc = "";
+        var conv = luna_iir.CallConv.c_abi;
         var name = String<>.new();
         var external = true;
         if u.callee_for(id) is key? do {
             name = m.symbol(key);
-            cc = convention(m.link(key).call_conv);
+            conv = m.link(key).call_conv;
             external = m.definition(key).is_none();
         } else {
             name.push_str(m.name(decl));
@@ -99,34 +146,35 @@ impl:references Writer {
         let ctx = m.pool.*.tag_of(ret) == RawTermTag.EFFECT_QUALIFIED;
         var types = String<>.new();
         var inputs = String<>.new();
+        var thunk = Writer.new(u, m);
+        var plans = Vec<backend.CAbiParamPlan>.new();
+        var args = Vec<Value>.new();
         for i in 0usize..count.as(usize) + ctx.select(1usize, 0usize) {
-            let ty = if i == count.as(usize) { LlvmTypeKind.pointer } else { m.kind(m.child(sig, i + 2usize)!)! }
+            let formal = if i == count.as(usize) { luna_pool.TermId.TY_PTR_VOID } else { m.child(sig, i + 2usize)! }
+            let ty = m.kind(formal)!;
             continue while ty == .unit_type;
             if not types.is_empty() {
                 types.push_str(", ");
                 inputs.push_str(", ");
             }
+            let value = Value { ty: ty, id: thunk.fresh() }
+            args.push(value);
+            plans.push(m.abi(formal, ty, conv, false)!);
             types.push_str(ty.name().as_str());
-            std.fmt.format_into(inputs.ref, "{} %a{}", ty.name(), i);
+            std.fmt.format_into(inputs.ref, "{} %v{}", ty.name(), value.id);
         }
-        if external {
-            let decl_text = std.fmt.format("declare {}{} @{}({})", cc, k.name(), name.as_str(), types.as_str());
+        if conv != .flurry_fast {
+            let serial = m.serial();
+            std.fmt.format_into(thunk.text.ref, "define internal fastcc {} @.adapter{}({}) ", k.name(), serial, inputs.as_str());
+            thunk.text.push_str("{\nentry:\n");
+            let output = thunk.invoke_abi(null, name.as_str(), conv, external, ret, args.as_slice(), plans.as_slice())!;
+            thunk.finish(output);
+            thunk.text.push_str("}\n");
+            m.globals.push_str(thunk.text.as_str());
+            name = std.fmt.format(".adapter{}", serial);
+        } else if external {
+            let decl_text = std.fmt.format("declare fastcc {} @{}({})", k.name(), name.as_str(), types.as_str());
             m.declare(decl_text.as_str());
-        }
-        if cc != "fastcc " {
-            let id = m.serial();
-            std.fmt.format_into(m.globals, "define internal fastcc {} @.adapter{}({}) {{\nentry:\n  ", k.name(), id, inputs.as_str());
-            if k != .unit_type {
-                m.globals.push_str("%out = ");
-            }
-            std.fmt.format_into(m.globals, "call {}{} @{}({})\n", cc, k.name(), name.as_str(), inputs.as_str());
-            if k == .unit_type {
-                m.globals.push_str("  ret void\n");
-            } else {
-                std.fmt.format_into(m.globals, "  ret {} %out\n", k.name());
-            }
-            m.globals.push_str("}\n");
-            name = std.fmt.format(".adapter{}", id);
         }
         self.instruction(.pointer, std.fmt.format("freeze ptr @{}", name.as_str()))
     }

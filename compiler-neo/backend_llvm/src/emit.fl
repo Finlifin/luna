@@ -20,6 +20,7 @@ struct Program {
     sequence: u32 = 0u32,
 
     impl use @types.types;
+    impl use @abi.classify;
 }
 
 impl Program {
