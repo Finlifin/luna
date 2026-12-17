@@ -724,6 +724,21 @@ fn comptime_result_predicates_classify_concrete_heads() {
 }
 
 #[test]
+fn comptime_calls_check_global_quote_carriers() {
+    for (signature, call) in [
+        ("(quote x: lift *bool) -> Type", "Pick(P)"),
+        ("(quote x: lift *T) -> Type where T", "Pick<bool>(P)"),
+    ] {
+        let src = format!(
+            "const N: i32 = 42; const P: *i32 = N.ref;\n\
+             pure comptime fn Pick{signature} {{ i32 }}\n\
+             fn get(v: {call}) -> i32 {{ v }}"
+        );
+        assert_check_rejects("quote_domain", &src, &["E2202", "*bool", "*i32"]);
+    }
+}
+
+#[test]
 fn deferred_calls_reject_incompatible_symbolic_domains_before_use() {
     for (formal, input) in [("bool", "i32"), ("u32", "bool"), ("str", "char")] {
         let src = format!(

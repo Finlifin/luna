@@ -4774,7 +4774,7 @@ fn eval_applied_comptime_fn(
     )?;
     for (i, param) in params.iter().enumerate() {
         let domain = semantic_pool::subst_term(pool, pt.tid, param.domain, 0, &bound[..i]);
-        validate_term_matches_domain(pt, file, span, pt.active_unit, bound[i], domain)?;
+        validate_call_input(exec, pt, file, span, bound[i], domain, i)?;
     }
     let domains = pool.term_slice(data.param_domains);
     let formals: SmallVec<[ParamDecl; 8]> = sig
@@ -4799,7 +4799,7 @@ fn eval_applied_comptime_fn(
     for (i, p) in formals.iter().enumerate() {
         let domain = semantic_pool::subst_term(pool, pt.tid, p.domain, 1, &bound);
         let domain = semantic_pool::subst_term(pool, pt.tid, domain, 0, &inputs[..i]);
-        validate_term_matches_domain(pt, file, span, pt.active_unit, inputs[i], domain)?;
+        validate_call_input(exec, pt, file, span, inputs[i], domain, i)?;
     }
     if bound
         .iter()
@@ -5209,13 +5209,14 @@ pub(crate) fn resolve_decl_as_type_with_raw_args(
                         .map_or(fcu::FileId(0), |m| m.file);
                     for (i, p) in params.iter().enumerate() {
                         if let Some(&arg) = args.get(i) {
-                            validate_term_matches_domain(
+                            validate_call_input(
+                                exec,
                                 pt,
                                 active_file,
                                 SourceSpan::DUMMY,
-                                pt.active_unit,
                                 arg,
                                 p.ty,
+                                i,
                             )?;
                         }
                     }
@@ -5294,6 +5295,76 @@ pub(crate) fn is_any_domain(pool: &semantic_pool::SemanticPool, term: TermId) ->
     term == TermId::ANY_TYPE || is_type_var(pool, term, "Any")
 }
 
+fn check_global_quote(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    value: TermId,
+    domain: TermId,
+    name: &str,
+) -> Result<(), String> {
+    let pool = &pt.fcu.pool;
+    if let TermData::RuntimeGlobal(gid) = pool.view(value)
+        && let TermData::Lift(expected) = pool.view(domain)
+        && !is_any_domain(pool, expected)
+    {
+        let actual = match pt.fcu.runtime_origins.origin(gid) {
+            Some(fcu::GlobalRuntimeOrigin::ConstAddr { ty, .. }) => ty,
+            Some(fcu::GlobalRuntimeOrigin::StaticAddr(d)) => {
+                let ty = pt
+                    .ensure_decl_sig(d, exec)
+                    .map_err(|_| "cannot load static type")?
+                    .sig;
+                pool.intern_term(pt.tid, &TermKey::Pointer(ty))
+            }
+            Some(fcu::GlobalRuntimeOrigin::DefaultAllocator) => {
+                let d = pt
+                    .fcu
+                    .protocols
+                    .default_allocator_decl
+                    .ok_or("missing default allocator binding")?;
+                let ty = resolve_decl_as_type(exec, pt, d, &[])
+                    .map_err(|_| "cannot resolve default allocator type")?;
+                pool.intern_term(pt.tid, &TermKey::Pointer(ty))
+            }
+            None => return Err(format!("unknown runtime origin for `{name}`")),
+        };
+        if actual != expected {
+            let expected = crate::type_display::format_term(pt.fcu, expected);
+            let actual = crate::type_display::format_term(pt.fcu, actual);
+            return Err(format!(
+                "quoted argument `{name}` expects `{expected}`, found `{actual}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_call_input(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    file: fcu::FileId,
+    span: SourceSpan,
+    value: TermId,
+    domain: TermId,
+    index: usize,
+) -> ElabResult<()> {
+    if matches!(pt.fcu.pool.view(value), TermData::RuntimeGlobal(_))
+        && !term_contains_symbolic(&pt.fcu.pool, domain, 0)
+    {
+        check_global_quote(exec, pt, value, domain, &format!("#{index}")).map_err(|msg| {
+            ElabError::Failed(pt.fcu.diags.emit(
+                pt.active_unit,
+                file,
+                span,
+                Severity::Error,
+                Some(2202),
+                msg,
+            ))
+        })?;
+    }
+    validate_term_matches_domain(pt, file, span, pt.active_unit, value, domain)
+}
+
 /// Finish a nominal application only after the VM has evaluated every explicit
 /// input. A declaration default is scoped over earlier formal slots, never the
 /// enclosing function's binder or the order of argument evaluation.
@@ -5352,39 +5423,7 @@ pub(crate) fn form_nominal_type(
             return Err(format!("invalid argument for nominal parameter `{name}`"));
         }
         if param.sort == Sort::Runtime {
-            if let TermData::RuntimeGlobal(gid) = pool.view(value)
-                && let TermData::Lift(expected) = pool.view(domain)
-                && !is_any_domain(pool, expected)
-            {
-                let actual = match pt.fcu.runtime_origins.origin(gid) {
-                    Some(fcu::GlobalRuntimeOrigin::ConstAddr { ty, .. }) => ty,
-                    Some(fcu::GlobalRuntimeOrigin::StaticAddr(d)) => {
-                        let ty = pt
-                            .ensure_decl_sig(d, exec)
-                            .map_err(|_| "cannot load static type")?
-                            .sig;
-                        pool.intern_term(pt.tid, &TermKey::Pointer(ty))
-                    }
-                    Some(fcu::GlobalRuntimeOrigin::DefaultAllocator) => {
-                        let d = pt
-                            .fcu
-                            .protocols
-                            .default_allocator_decl
-                            .ok_or("missing default allocator binding")?;
-                        let ty = resolve_decl_as_type(exec, pt, d, &[])
-                            .map_err(|_| "cannot resolve default allocator type")?;
-                        pool.intern_term(pt.tid, &TermKey::Pointer(ty))
-                    }
-                    None => return Err(format!("unknown runtime origin for `{name}`")),
-                };
-                if actual != expected {
-                    let expected = crate::type_display::format_term(pt.fcu, expected);
-                    let actual = crate::type_display::format_term(pt.fcu, actual);
-                    return Err(format!(
-                        "quoted argument `{name}` expects `{expected}`, found `{actual}`"
-                    ));
-                }
-            }
+            check_global_quote(exec, pt, value, domain, &name)?;
         } else {
             let file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
             validate_term_matches_domain(
