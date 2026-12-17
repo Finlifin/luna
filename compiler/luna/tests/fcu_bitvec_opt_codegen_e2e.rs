@@ -551,3 +551,203 @@ pub fn main() -> i32 {
         0
     );
 }
+
+#[test]
+fn issue_0215_wide_and_empty_bit_ranges() {
+    let src = r#"
+fn empty(calls: *u32) -> BitVec<0> {
+    calls.* = calls.* + 1u32;
+    0u8'bitvec[0..0]
+}
+
+^attrs.compilation.inline_never
+fn replace(x: u128, y: u128) -> u128 {
+    var bits = x'bitvec;
+    bits[8..88] = y'bitvec[0..80];
+    bits.as(u128)
+}
+
+fn main() -> i32 {
+    var errors = 0i32;
+    if replace(0xFE00000000000000000000ABu128, 0x123456789ABCDEF01122u128)
+        != 0xFE123456789ABCDEF01122ABu128 { errors = errors + 1i32; }
+    if replace(0xFFFFFFFFFFFFFFFFFFFFFFFFu128, 0u128)
+        != 0xFF00000000000000000000FFu128 { errors = errors + 2i32; }
+    var calls = 0u32;
+    var byte = 0x5Au8'bitvec;
+    byte[4..4] = empty(calls.ref);
+    if byte.as(u8) != 0x5Au8 { errors = errors + 4i32; }
+    if (byte ++ empty(calls.ref)).as(u8) != 0x5Au8 { errors = errors + 8i32; }
+    if (empty(calls.ref) ++ byte).as(u8) != 0x5Au8 { errors = errors + 16i32; }
+    if calls != 3u32 { errors = errors + 32i32; }
+    errors
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(
+            build_and_run_exit_code("bit_ranges", src, opt, BitVecOptConfig::default()),
+            0,
+            "{opt:?}"
+        );
+    }
+}
+
+#[test]
+fn issue_0215_projected_bit_assignment() {
+    let src = r#"
+struct Reg { tag: u64, bits: BitVec<32>, tail: u64 }
+struct Frame { prefix: u32, reg: Reg }
+^attrs.packed.bit
+struct Packed { prefix: u8, bits: BitVec<16>, tail: u8 }
+
+fn main() -> i32 {
+    var f = Frame {
+        prefix: 7u32,
+        reg: Reg { tag: 1u64, bits: 0x1234560Au32'bitvec, tail: 2u64 },
+    };
+    f.reg.bits[4..8] = f.reg.bits[0..4];
+    if f.reg.bits.as(u32) != 0x123456AAu32 { return 1i32; }
+    if f.prefix != 7u32 or f.reg.tag != 1u64 or f.reg.tail != 2u64 { return 2i32; }
+    var p = Packed { prefix: 1u8, bits: 0xABCDu16'bitvec, tail: 2u8 };
+    p.bits[4..12] = 0x12u8'bitvec;
+    if p.bits.as(u16) != 0xA12Du16 or p.prefix != 1u8 or p.tail != 2u8 { return 3i32; }
+    0i32
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(
+            build_and_run_exit_code("bit_field", src, opt, BitVecOptConfig::default()),
+            0,
+            "{opt:?}"
+        );
+    }
+}
+
+#[test]
+fn issue_0215_bit_selection_storage() {
+    let src = r#"
+struct Reg { prefix: u8, bits: BitVec<32> }
+
+^attrs.compilation.inline_never
+fn patch(p: *BitVec<32>, i: usize) {
+    p.*[12..20] = 0xA5u8'bitvec;
+    p.*[i] = 1u8'bitvec[0..1];
+}
+
+^attrs.compilation.inline_never
+fn update(i: usize) -> u32 {
+    var r = Reg { prefix: 0x42u8, bits: 0x12345678u32'bitvec };
+    r.bits[i] = 0u8'bitvec[0..1];
+    patch(r.bits.ref, 31usize);
+    if r.prefix != 0x42u8 { return 0u32; }
+    r.bits.as(u32)
+}
+
+fn main() -> i32 {
+    if update(3usize) != 0x923A5670u32 { return 1i32; }
+    if update(30usize) != 0x923A5678u32 { return 2i32; }
+    0i32
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(
+            build_and_run_exit_code("bit_storage", src, opt, BitVecOptConfig::default()),
+            0,
+            "{opt:?}"
+        );
+    }
+}
+
+#[test]
+fn issue_0215_bit_selection_checks_before_narrowing() {
+    let src = r#"
+^attrs.compilation.inline_never
+fn patch(i: u128) -> u8 {
+    var bits = 0u8'bitvec;
+    bits[i] = 1u8'bitvec[0..1];
+    bits.as(u8)
+}
+fn main() -> i32 { patch(0x10000000000000001u128).as(i32) }
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(
+            build_and_run_exit_code("bit_offset", src, opt, BitVecOptConfig::default()),
+            -1,
+            "{opt:?}"
+        );
+    }
+}
+
+#[test]
+fn issue_0215_dynamic_windows() {
+    let src = r#"
+^attrs.compilation.inline_never
+fn window(p: *BitVec<16>, start: usize, end: usize) -> u16 {
+    p.*[start..end] = 0x5Au8'bitvec;
+    var word = p.*;
+    word[(start + 1usize)..(start + 5usize)] = 0xFu8'bitvec[0..4];
+    let nibble = word[start..(start + 4usize)];
+    if nibble.as(u8) != 0xEu8 { return 0u16; }
+    word[end..end] = 0u8'bitvec[0..0];
+    word.as(u16)
+}
+
+fn main() -> i32 {
+    var bits = 0xC003u16'bitvec;
+    if window(bits.ref, 4usize, 12usize) != 0xC5E3u16 { return 1i32; }
+    if bits.as(u16) != 0xC5A3u16 { return 2i32; }
+    if window(bits.ref, 8usize, 16usize) != 0x5EA3u16 { return 3i32; }
+    0i32
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(
+            build_and_run_exit_code("bit_windows", src, opt, BitVecOptConfig::default()),
+            0,
+            "{opt:?}"
+        );
+    }
+}
+
+#[test]
+fn issue_0215_nested_and_compound_places() {
+    let src = r#"
+struct Toggle { mask: BitVec<4> }
+
+impl Add<.Rhs = Toggle> for BitVec<4> {
+    assoc Output: Type = BitVec<4>;
+    fn add(self, rhs: Toggle) -> BitVec<4> {
+        (self or rhs.mask) and (not (self and rhs.mask))
+    }
+}
+
+fn mark(calls: *u32) -> usize {
+    calls.* = calls.* + 1u32;
+    4usize
+}
+
+fn change(p: *BitVec<16>) -> Toggle {
+    p.* = 0x1234u16'bitvec;
+    Toggle { mask: 0xFu8'bitvec[0..4] }
+}
+
+fn main() -> i32 {
+    var bits = 0xABCDu16'bitvec;
+    var calls = 0u32;
+    bits[4..12][2..6] = 0u8'bitvec[0..4];
+    if bits.as(u16) != 0xA80Du16 { return 1i32; }
+    let p = bits.ref;
+    p.*[4..12][mark(calls.ref)..8] += change(p);
+    if calls != 1u32 { return 2i32; }
+    if bits.as(u16) != 0x1734u16 { return 3i32; }
+    0i32
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(
+            build_and_run_exit_code("compound_places", src, opt, BitVecOptConfig::default()),
+            0,
+            "{opt:?}"
+        );
+    }
+}

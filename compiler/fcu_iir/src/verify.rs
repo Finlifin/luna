@@ -1357,6 +1357,15 @@ impl<'a> VerifyCtx<'a> {
                         index: *callee_idx,
                         len: u.callees.len(),
                     });
+                } else if u.callee_takes_exec_ctx.get(*callee_idx as usize) == Some(&true)
+                    && !crate::unit::signature_takes_exec_ctx(self.fcu, inst_ty.core)
+                {
+                    self.errors
+                        .push(IirVerifyError::ErrorEffectAbiContamination {
+                            location: format!("inst[{}] (fn-ref)", id.0),
+                            detail: "function reference omits the callee's execution context"
+                                .into(),
+                        });
                 }
             }
             IirInstView::ConstAddr { value, .. } => self.check_inst_ref(id, *value),
@@ -2489,6 +2498,42 @@ mod capturing_tests {
             ..SummaryInput::default()
         });
         *fcu.summaries.get(id).expect("summary")
+    }
+
+    #[test]
+    fn function_reference_must_transport_callee_context() {
+        let fcu = Fcu::new(1);
+        let caller = reg_decl(&fcu, "caller", DeclKind::Function);
+        let callee = reg_decl(&fcu, "callee", DeclKind::Function);
+        let sig = fcu.pool.intern_term(
+            ThreadId::MAIN,
+            &TermKey::Function {
+                params: &[],
+                result: TermId::VOID,
+            },
+        );
+        let mut b = BodyIrBuilder::new(
+            AnalUnitId::ZERO,
+            caller,
+            FunctionPhase::Runtime,
+            BodySafety::Safe,
+            BodyBoundary::Public,
+            sp(0, 20),
+        );
+        let value = b.emit_function(callee, TypeRef::from_closed(sig), sp(1, 8));
+        let body = b.finish(value);
+        let sum = summary_with_flags(&fcu, VerifyFlags(VerifyFlags::AFFINE_ONCE_VERIFIED));
+        let mut pt = fcu.per_thread(ThreadId::MAIN);
+        let mut unit = lower_mono_unit(&mut pt, MonoKey::monomorphic(caller), body.as_ref(), &sum)
+            .expect("lower function value");
+        unit.callee_takes_exec_ctx = vec![false];
+        verify_iir_unit(&fcu, &unit).expect("ordinary function");
+        unit.callee_takes_exec_ctx[0] = true;
+        let errors = verify_iir_unit(&fcu, &unit).expect_err("missing context");
+        assert!(errors.iter().any(|err| matches!(
+            err, IirVerifyError::ErrorEffectAbiContamination { detail, .. }
+                if detail.contains("execution context")
+        )));
     }
 
     #[test]

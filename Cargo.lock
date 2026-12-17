@@ -304,6 +304,7 @@ dependencies = [
  "comptime_vm",
  "diagnostic",
  "fcu",
+ "fcu_iir",
  "fcu_ptc",
  "fcu_tyres",
  "fcu_verify",

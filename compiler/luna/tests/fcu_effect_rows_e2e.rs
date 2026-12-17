@@ -795,3 +795,43 @@ fn main() -> i32 { 0i32 }
         report.diagnostics
     );
 }
+
+#[test]
+fn issue_0309_context_entries_require_direct_calls() {
+    for (label, binding) in [
+        (
+            "swap",
+            "let f: unsafe fn(usize) -> usize = builtin.ev_swap_ancestor;",
+        ),
+        ("capture", "let f = builtin.ev_capture_slice;"),
+    ] {
+        let report = check_source(label, &format!("fn main() -> i32 {{ {binding} 0i32 }}"));
+        let diagnostics = report.diagnostics.join("\n");
+        assert!(
+            report.error_count > 0
+                && diagnostics.contains("E2268")
+                && diagnostics.contains("execution context"),
+            "{label} must diagnose the missing execution context, got {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn issue_0309_direct_context_and_ordinary_function_pointer() {
+    let src = r#"
+unsafe fn identity(x: usize) -> usize { x }
+^attrs.compilation.inline_never
+unsafe fn apply(f: unsafe fn(usize) -> usize, x: usize) -> usize { f(x) }
+fn main() -> i32 {
+    var cont = 1usize;
+    var head = 1usize;
+    unsafe { builtin.ev_capture_slice(cont.ref, head.ref) }
+    let previous = unsafe { builtin.ev_swap_ancestor(0usize) };
+    if cont != 0usize or head != 0usize or previous != 0usize { return 1i32; }
+    unsafe { apply(identity, 42usize).as(i32) }
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_exit_code("direct_ctx", src, opt), 42);
+    }
+}

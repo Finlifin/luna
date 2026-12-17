@@ -5130,6 +5130,328 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         }
     }
 
+    fn project_store_place(
+        &mut self,
+        ctx: &FnEmitCtx<'_>,
+        root: LocalIdx,
+        fields: &[body_ir::PlaceField],
+    ) -> StorePlace {
+        let mut ptr = ctx.local_slots[root.index()];
+        let mut cur_term = ctx.unit.locals[root.index()].ty.core;
+        let mut is_volatile_store = term_contains_volatile(self.fcu, cur_term);
+        // Issue 0111: if `root` is an occurrence-narrowed `?Struct` local (`if x != null { x.f = v; }`),
+        // unwrap its optional layer(s) to point at the payload before field projection.
+        if !fields.is_empty() {
+            let mut guard = 0;
+            while let TermData::Optional(inner) =
+                self.fcu.pool.view(unwrap_value_term(self.fcu, cur_term))
+            {
+                if inner == TermId::NEVER || guard >= 8 {
+                    break;
+                }
+                if !has_option_case_in_env(self.fcu, inner, &[]) {
+                    let opt_ll = self.lower_type(cur_term);
+                    ptr = self.sink.build_struct_gep(opt_ll, ptr, 1, "assign_opt_pay");
+                }
+                cur_term = inner;
+                guard += 1;
+            }
+        }
+        for (step_idx, fld) in fields.iter().enumerate() {
+            if let TermData::Nominal { decl, args } = self.fcu.pool.view(cur_term) {
+                if self
+                    .fcu
+                    .decls
+                    .is_field_volatile(&self.fcu.pool, decl, fld.index)
+                {
+                    is_volatile_store = true;
+                }
+                let arg_vec: Vec<TermId> = args.into_iter().collect();
+                if let Some((outer_bits, mut specs)) =
+                    bit_packed_struct_fields(self.fcu, decl, &arg_vec, 0)
+                {
+                    let mut acc_off = 0u32;
+                    let mut target_w = 0u32;
+                    let mut cur_step = step_idx;
+                    loop {
+                        let fi = fields[cur_step].index as usize;
+                        let Some(&(bo, bw, ft)) = specs.get(fi) else {
+                            break;
+                        };
+                        acc_off += bo;
+                        target_w = bw;
+                        cur_step += 1;
+                        if cur_step >= fields.len() {
+                            break;
+                        }
+                        if let TermData::Nominal {
+                            decl: sub_d,
+                            args: sub_a,
+                        } = self.fcu.pool.view(ft)
+                        {
+                            let sub_av: Vec<TermId> = sub_a.into_iter().collect();
+                            if let Some((_, sub_specs)) =
+                                bit_packed_struct_fields(self.fcu, sub_d, &sub_av, 0)
+                            {
+                                specs = sub_specs;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    let outer_ty = self.sink.define_type(LlvmTypeDesc::Int(outer_bits.max(1)));
+                    return StorePlace {
+                        ptr,
+                        volatile: is_volatile_store,
+                        packed: Some((outer_ty, acc_off, target_w)),
+                    };
+                }
+            }
+            let is_union_or_newtype =
+                if let TermData::Nominal { decl, .. } = self.fcu.pool.view(cur_term) {
+                    self.fcu
+                        .decls
+                        .nominals
+                        .get(decl.0)
+                        .is_some_and(|h| matches!(h.kind, DeclKind::Union | DeclKind::Newtype))
+                } else {
+                    false
+                };
+            if !is_union_or_newtype {
+                let cur_ty = self.lower_type(cur_term);
+                ptr = self
+                    .sink
+                    .build_struct_gep(cur_ty, ptr, fld.index, "place_gep");
+            }
+            if let Some(next_t) = self.project_field_term(cur_term, fld.index) {
+                cur_term = next_t;
+                if term_contains_volatile(self.fcu, cur_term) {
+                    is_volatile_store = true;
+                }
+            }
+        }
+        StorePlace {
+            ptr,
+            volatile: is_volatile_store,
+            packed: None,
+        }
+    }
+
+    fn store_place_value(&mut self, place: StorePlace, value: LlvmValId) {
+        if place.volatile {
+            self.sink.build_store_volatile(value, place.ptr);
+        } else {
+            self.sink.build_store(value, place.ptr);
+        }
+    }
+
+    fn store_bit_range(
+        &mut self,
+        place: StorePlace,
+        storage: LlvmTypeId,
+        start: u32,
+        width: u32,
+        value: LlvmValId,
+    ) {
+        if width == 0 {
+            return;
+        }
+        let old = if place.volatile {
+            self.sink
+                .build_load_volatile(storage, place.ptr, "bit_base")
+        } else {
+            self.sink.build_load(storage, place.ptr, "bit_base")
+        };
+        let updated = self
+            .sink
+            .build_bit_update(old, start, width, value, "bit_upd");
+        self.store_place_value(place, updated);
+    }
+
+    fn trap_bad_selection(&mut self, ctx: &mut FnEmitCtx<'_>, bad: LlvmValId) {
+        let trap_label = self.fresh_label("bit_range_trap");
+        let ok_label = self.fresh_label("bit_range_ok");
+        let trap = self.sink.append_block(ctx.func, &trap_label);
+        let ok = self.sink.append_block(ctx.func, &ok_label);
+        self.sink.build_cond_br(bad, trap, ok);
+        self.sink.position_at_end(trap);
+        self.sink.build_trap();
+        self.sink.build_unreachable();
+        self.sink.position_at_end(ok);
+        ctx.current_bb = ok;
+    }
+
+    // Compare in at least the source width. Only a checked offset can be
+    // narrowed to the shift operand type.
+    fn checked_bit_offset(
+        &mut self,
+        ctx: &mut FnEmitCtx<'_>,
+        id: IirId,
+        v: LlvmValId,
+        limit: u32,
+    ) -> Result<LlvmValId, EmitError> {
+        let ty = unwrap_value_term(self.fcu, ctx.unit.tys[id.index()].core);
+        let PhysicalLlvmType::Int(bits) = lower_term_with_subst(self.fcu, ty, &[], 0) else {
+            return Err(EmitError::MalformedUnit("non-integer bit offset".into()));
+        };
+        let wide = self.sink.define_type(LlvmTypeDesc::Int(bits.max(64)));
+        let cmp = if bits < 64 {
+            self.sink.build_conv_signedness(
+                UnaryConvOp::PrimitiveConvert,
+                v,
+                is_unsigned_term(self.fcu, ty),
+                wide,
+                true,
+                "bit_offset",
+            )
+        } else {
+            v
+        };
+        let max = self.sink.const_int(wide, limit as u64, false);
+        let bad = self.sink.build_icmp(LlvmCmpPred::Ugt, cmp, max, "bit_oob");
+        self.trap_bad_selection(ctx, bad);
+        let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
+        Ok(if bits > 64 {
+            self.sink.build_conv_signedness(
+                UnaryConvOp::PrimitiveConvert,
+                cmp,
+                true,
+                i64_ty,
+                true,
+                "bit_offset64",
+            )
+        } else {
+            cmp
+        })
+    }
+
+    fn checked_bit_window(
+        &mut self,
+        ctx: &mut FnEmitCtx<'_>,
+        start: IirId,
+        end: IirId,
+        width: u32,
+        len: u32,
+    ) -> Result<LlvmValId, EmitError> {
+        let limit = width
+            .checked_sub(len)
+            .ok_or_else(|| EmitError::MalformedUnit("bit window wider than storage".into()))?;
+        let lo = self.emit_inst(ctx, start)?;
+        let hi = self.emit_inst(ctx, end)?;
+        let start = self.checked_bit_offset(ctx, start, lo, limit)?;
+        let end = self.checked_bit_offset(ctx, end, hi, width)?;
+        let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
+        let size = self.sink.const_int(i64_ty, len as u64, false);
+        let expected = self
+            .sink
+            .build_int_binop(IntegerOp::Add, start, size, "bit_end");
+        let bad = self
+            .sink
+            .build_icmp(LlvmCmpPred::Ne, end, expected, "bit_width_mismatch");
+        self.trap_bad_selection(ctx, bad);
+        Ok(start)
+    }
+
+    fn store_bit_selection(
+        &mut self,
+        ctx: &mut FnEmitCtx<'_>,
+        place: StorePlace,
+        term: TermId,
+        selections: &[crate::unit::IirBitSelection],
+        value: LlvmValId,
+    ) -> Result<(), EmitError> {
+        use crate::unit::IirBitSelection as Sel;
+        let TermData::Primitive(Primitive::BitVec(mut width)) =
+            self.fcu.pool.view(unwrap_value_term(self.fcu, term))
+        else {
+            return Err(EmitError::MalformedUnit(
+                "bit selection requires BitVec storage".into(),
+            ));
+        };
+        let (storage, mut offset) = match place.packed {
+            Some((outer, base, _)) => (outer, base),
+            None => (self.lower_type(term), 0),
+        };
+        let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
+        let mut dynamic = None;
+        for &sel in selections {
+            let delta = match sel {
+                Sel::Static { start, end } if start <= end && end <= width => {
+                    offset += start;
+                    width = end - start;
+                    continue;
+                }
+                Sel::Index(idx) if width > 0 => {
+                    let index = self.emit_inst(ctx, idx)?;
+                    let start = self.checked_bit_offset(ctx, idx, index, width - 1)?;
+                    width = 1;
+                    start
+                }
+                Sel::Window {
+                    start,
+                    end,
+                    width: len,
+                } if len <= width => {
+                    let start = self.checked_bit_window(ctx, start, end, width, len)?;
+                    width = len;
+                    start
+                }
+                _ => {
+                    return Err(EmitError::MalformedUnit(
+                        "invalid relative bit selection".into(),
+                    ));
+                }
+            };
+            dynamic = Some(match dynamic {
+                None => delta,
+                Some(prev) => {
+                    self.sink
+                        .build_int_binop(IntegerOp::Add, prev, delta, "bit_relative")
+                }
+            });
+        }
+        let Some(delta) = dynamic else {
+            self.store_bit_range(place, storage, offset, width, value);
+            return Ok(());
+        };
+        if width == 0 {
+            return Ok(());
+        }
+        let base = self.sink.const_int(i64_ty, offset as u64, false);
+        let pos = self
+            .sink
+            .build_int_binop(IntegerOp::Add, base, delta, "bit_pos");
+        let shift = self.sink.build_conv_signedness(
+            UnaryConvOp::PrimitiveConvert,
+            pos,
+            true,
+            storage,
+            true,
+            "bit_shift",
+        );
+        let zero = self.sink.const_int(storage, 0, false);
+        let ones = self.sink.build_not(zero, "bit_ones");
+        let mask = self
+            .sink
+            .build_bit_update(zero, 0, width, ones, "bit_low_mask");
+        let mask = self.sink.build_shl(mask, shift, "bit_mask");
+        let keep = self.sink.build_not(mask, "bit_keep");
+        let payload = self
+            .sink
+            .build_bit_update(zero, 0, width, value, "bit_payload");
+        let payload = self.sink.build_shl(payload, shift, "bit_aligned");
+        let old = if place.volatile {
+            self.sink
+                .build_load_volatile(storage, place.ptr, "bit_base")
+        } else {
+            self.sink.build_load(storage, place.ptr, "bit_base")
+        };
+        let retained = self.sink.build_and(old, keep, "bit_retained");
+        let updated = self.sink.build_or(retained, payload, "bit_updated");
+        self.store_place_value(place, updated);
+        Ok(())
+    }
+
     fn emit_inst(&mut self, ctx: &mut FnEmitCtx<'_>, id: IirId) -> Result<LlvmValId, EmitError> {
         let prev = self.sink.debug_location(ctx.unit.span(id).start);
         let block = ctx.unit.op(id) == Some(crate::IirOp::Block);
@@ -5615,123 +5937,24 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             } => {
                 let v = self.emit_inst(ctx, value)?;
                 let val_term = ctx.unit.tys[value.index()].core;
-                let mut ptr = ctx.local_slots[root.index()];
-                let mut cur_term = ctx.unit.locals[root.index()].ty.core;
-                let mut is_volatile_store = term_contains_volatile(self.fcu, cur_term);
-                let fields_vec: Vec<_> = fields.into_iter().collect();
-                // Issue 0111: if `root` is an occurrence-narrowed `?Struct` local (`if x != null { x.f = v; }`),
-                // unwrap its optional layer(s) to point at the payload before field projection.
-                if !fields_vec.is_empty() {
-                    let mut guard = 0;
-                    while let TermData::Optional(inner) =
-                        self.fcu.pool.view(unwrap_value_term(self.fcu, cur_term))
-                    {
-                        if inner == TermId::NEVER || guard >= 8 {
-                            break;
-                        }
-                        if !has_option_case_in_env(self.fcu, inner, &[]) {
-                            let opt_ll = self.lower_type(cur_term);
-                            ptr = self.sink.build_struct_gep(opt_ll, ptr, 1, "assign_opt_pay");
-                        }
-                        cur_term = inner;
-                        guard += 1;
-                    }
-                }
-                for (step_idx, fld) in fields_vec.iter().enumerate() {
-                    if let TermData::Nominal { decl, args } = self.fcu.pool.view(cur_term) {
-                        if self
-                            .fcu
-                            .decls
-                            .is_field_volatile(&self.fcu.pool, decl, fld.index)
-                        {
-                            is_volatile_store = true;
-                        }
-                        let arg_vec: Vec<TermId> = args.into_iter().collect();
-                        if let Some((outer_bits, mut specs)) =
-                            bit_packed_struct_fields(self.fcu, decl, &arg_vec, 0)
-                        {
-                            let mut acc_off = 0u32;
-                            let mut target_w = 0u32;
-                            let mut cur_step = step_idx;
-                            loop {
-                                let fi = fields_vec[cur_step].index as usize;
-                                let Some(&(bo, bw, ft)) = specs.get(fi) else {
-                                    break;
-                                };
-                                acc_off += bo;
-                                target_w = bw;
-                                cur_step += 1;
-                                if cur_step >= fields_vec.len() {
-                                    break;
-                                }
-                                if let TermData::Nominal {
-                                    decl: sub_d,
-                                    args: sub_a,
-                                } = self.fcu.pool.view(ft)
-                                {
-                                    let sub_av: Vec<TermId> = sub_a.into_iter().collect();
-                                    if let Some((_, sub_specs)) =
-                                        bit_packed_struct_fields(self.fcu, sub_d, &sub_av, 0)
-                                    {
-                                        specs = sub_specs;
-                                        continue;
-                                    }
-                                }
-                                break;
-                            }
-                            let outer_ty =
-                                self.sink.define_type(LlvmTypeDesc::Int(outer_bits.max(1)));
-                            let old_val = self.sink.build_load(outer_ty, ptr, "bp_old");
-                            let v_bits = if is_float_term(self.fcu, val_term) {
-                                let int_ty =
-                                    self.sink.define_type(LlvmTypeDesc::Int(target_w.max(1)));
-                                self.sink.build_conv_signedness(
-                                    UnaryConvOp::BitConvert,
-                                    v,
-                                    true,
-                                    int_ty,
-                                    true,
-                                    "bp_f2i",
-                                )
-                            } else {
-                                v
-                            };
-                            let updated = self.sink.build_bit_update(
-                                old_val,
-                                acc_off,
-                                target_w.max(1),
-                                v_bits,
-                                "bp_upd",
-                            );
-                            self.sink.build_store(updated, ptr);
-                            return Ok(self.sink.const_null(inst_ty));
-                        }
-                    }
-                    let is_union_or_newtype =
-                        if let TermData::Nominal { decl, .. } = self.fcu.pool.view(cur_term) {
-                            self.fcu.decls.nominals.get(decl.0).is_some_and(|h| {
-                                matches!(h.kind, DeclKind::Union | DeclKind::Newtype)
-                            })
-                        } else {
-                            false
-                        };
-                    if !is_union_or_newtype {
-                        let cur_ty = self.lower_type(cur_term);
-                        ptr = self
-                            .sink
-                            .build_struct_gep(cur_ty, ptr, fld.index, "place_gep");
-                    }
-                    if let Some(next_t) = self.project_field_term(cur_term, fld.index) {
-                        cur_term = next_t;
-                        if term_contains_volatile(self.fcu, cur_term) {
-                            is_volatile_store = true;
-                        }
-                    }
-                }
-                if is_volatile_store {
-                    self.sink.build_store_volatile(v, ptr);
+                let place = self.project_store_place(ctx, root, &fields);
+                if let Some((outer_ty, acc_off, target_w)) = place.packed {
+                    let v_bits = if is_float_term(self.fcu, val_term) {
+                        let int_ty = self.sink.define_type(LlvmTypeDesc::Int(target_w.max(1)));
+                        self.sink.build_conv_signedness(
+                            UnaryConvOp::BitConvert,
+                            v,
+                            true,
+                            int_ty,
+                            true,
+                            "bp_f2i",
+                        )
+                    } else {
+                        v
+                    };
+                    self.store_bit_range(place, outer_ty, acc_off, target_w, v_bits);
                 } else {
-                    self.sink.build_store(v, ptr);
+                    self.store_place_value(place, v);
                 }
                 Ok(self.sink.const_null(inst_ty))
             }
@@ -8217,7 +8440,21 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
                 let lv = self.emit_inst(ctx, l)?;
                 let rv = self.emit_inst(ctx, r)?;
-                Ok(self.sink.build_bit_concat(lv, rv, "bitcat"))
+                // LLVM represents the empty vector with i1. Use logical widths
+                // after evaluating both operands, even when one contributes no bits.
+                let empty = |operand: IirId| {
+                    let ty = unwrap_value_term(self.fcu, ctx.unit.tys[operand.index()].core);
+                    matches!(
+                        self.fcu.pool.view(ty),
+                        TermData::Primitive(Primitive::BitVec(0))
+                    )
+                };
+                match (empty(l), empty(r)) {
+                    (true, true) => Ok(self.sink.const_int(inst_ty, 0, false)),
+                    (true, false) => Ok(rv),
+                    (false, true) => Ok(lv),
+                    (false, false) => Ok(self.sink.build_bit_concat(lv, rv, "bitcat")),
+                }
             }
             IirInstView::BitSlice { value, start, end } => {
                 let val_ty_term = unwrap_value_term(self.fcu, ctx.unit.tys[value.index()].core);
@@ -8245,156 +8482,51 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             }
             IirInstView::BitWindow { value, start, end } => {
                 let v = self.emit_inst(ctx, value)?;
-                let s = self.emit_inst(ctx, start)?;
-                let e = self.emit_inst(ctx, end)?;
-                let val_ty_term = unwrap_value_term(self.fcu, ctx.unit.tys[value.index()].core);
-                if let TermData::Primitive(semantic_pool::Primitive::BitVec(w)) =
-                    self.fcu.pool.view(val_ty_term)
-                {
-                    let s_ty_term = unwrap_value_term(self.fcu, ctx.unit.tys[start.index()].core);
-                    let e_ty_term = unwrap_value_term(self.fcu, ctx.unit.tys[end.index()].core);
-                    let s_unsigned = is_unsigned_term(self.fcu, s_ty_term);
-                    let e_unsigned = is_unsigned_term(self.fcu, e_ty_term);
-                    let s_bits = match lower_term_with_subst(self.fcu, s_ty_term, &[], 0) {
-                        PhysicalLlvmType::Int(bits) => bits,
-                        _ => 64,
-                    };
-                    let e_bits = match lower_term_with_subst(self.fcu, e_ty_term, &[], 0) {
-                        PhysicalLlvmType::Int(bits) => bits,
-                        _ => 64,
-                    };
-                    let cmp_bits = s_bits.max(e_bits).max(64);
-                    let cmp_ty = self.sink.define_type(LlvmTypeDesc::Int(cmp_bits));
-                    let s_cmp = if s_bits != cmp_bits {
-                        self.sink.build_conv_signedness(
-                            UnaryConvOp::PrimitiveConvert,
-                            s,
-                            s_unsigned,
-                            cmp_ty,
-                            false,
-                            "bwin_s_ext",
-                        )
-                    } else {
-                        s
-                    };
-                    let e_cmp = if e_bits != cmp_bits {
-                        self.sink.build_conv_signedness(
-                            UnaryConvOp::PrimitiveConvert,
-                            e,
-                            e_unsigned,
-                            cmp_ty,
-                            false,
-                            "bwin_e_ext",
-                        )
-                    } else {
-                        e
-                    };
-                    let w_const = self.sink.const_int(cmp_ty, w as u64, false);
-                    let bad_order =
-                        self.sink
-                            .build_icmp(LlvmCmpPred::Ugt, s_cmp, e_cmp, "bwin_bad_ord");
-                    let bad_end =
-                        self.sink
-                            .build_icmp(LlvmCmpPred::Ugt, e_cmp, w_const, "bwin_bad_end");
-                    let oob = self.sink.build_or(bad_order, bad_end, "bwin_oob");
-                    let trap_lbl = self.fresh_label("bwin_trap");
-                    let ok_lbl = self.fresh_label("bwin_ok");
-                    let trap_bb = self.sink.append_block(ctx.func, &trap_lbl);
-                    let ok_bb = self.sink.append_block(ctx.func, &ok_lbl);
-                    self.sink.build_cond_br(oob, trap_bb, ok_bb);
-
-                    self.sink.position_at_end(trap_bb);
-                    self.sink.build_trap();
-                    self.sink.build_unreachable();
-
-                    self.sink.position_at_end(ok_bb);
-                    ctx.current_bb = ok_bb;
-                    ctx.terminated = false;
-
-                    if w == 0 {
-                        return Ok(self.sink.const_int(inst_ty, 0, false));
-                    }
-                    let is_empty =
-                        self.sink
-                            .build_icmp(LlvmCmpPred::Eq, s_cmp, e_cmp, "bwin_empty");
-                    let empty_lbl = self.fresh_label("bwin_zero");
-                    let non_empty_lbl = self.fresh_label("bwin_extract");
-                    let join_lbl = self.fresh_label("bwin_join");
-                    let empty_bb = self.sink.append_block(ctx.func, &empty_lbl);
-                    let non_empty_bb = self.sink.append_block(ctx.func, &non_empty_lbl);
-                    let join_bb = self.sink.append_block(ctx.func, &join_lbl);
-                    self.sink.build_cond_br(is_empty, empty_bb, non_empty_bb);
-
-                    self.sink.position_at_end(empty_bb);
-                    let zero_val = self.sink.const_int(inst_ty, 0, false);
-                    self.sink.build_br(join_bb);
-
-                    self.sink.position_at_end(non_empty_bb);
-                    let extracted = self.sink.build_bit_extract_dyn(v, s, inst_ty, "bitwin");
-                    self.sink.build_br(join_bb);
-
-                    self.sink.position_at_end(join_bb);
-                    ctx.current_bb = join_bb;
-                    ctx.terminated = false;
-                    return Ok(self.sink.build_phi(
-                        inst_ty,
-                        &[(zero_val, empty_bb), (extracted, non_empty_bb)],
-                        "bwin_res",
+                let source = unwrap_value_term(self.fcu, ctx.unit.tys[value.index()].core);
+                let (
+                    TermData::Primitive(Primitive::BitVec(width)),
+                    TermData::Primitive(Primitive::BitVec(len)),
+                ) = (self.fcu.pool.view(source), self.fcu.pool.view(inst_ty_term))
+                else {
+                    return Err(EmitError::MalformedUnit(
+                        "bit window requires BitVec source and result".into(),
                     ));
+                };
+                let offset = self.checked_bit_window(ctx, start, end, width, len)?;
+                if len == 0 {
+                    return Ok(self.sink.const_int(inst_ty, 0, false));
                 }
-                Ok(self.sink.build_bit_extract_dyn(v, s, inst_ty, "bitwin"))
+                Ok(self
+                    .sink
+                    .build_bit_extract_dyn(v, offset, inst_ty, "bitwin"))
             }
             IirInstView::BitAssign {
                 root,
+                fields,
+                storage_type,
                 start,
                 end,
                 value,
-                ..
             } => {
                 let new_bits = self.emit_inst(ctx, value)?;
-                let slot = ctx.local_slots[root.index()];
-                let root_ty = self.lower_type(ctx.unit.locals[root.index()].ty.core);
-                let base = self.sink.build_load(root_ty, slot, "bit_base");
-                let updated = self.sink.build_bit_update(
-                    base,
-                    start,
-                    end.saturating_sub(start),
-                    new_bits,
-                    "bit_upd",
-                );
-                self.sink.build_store(updated, slot);
+                let place = self.project_store_place(ctx, root, &fields);
+                let (storage, offset) = match place.packed {
+                    Some((outer_ty, offset, _)) => (outer_ty, offset),
+                    None => (self.lower_type(storage_type.core), 0),
+                };
+                self.store_bit_range(place, storage, offset + start, end - start, new_bits);
                 Ok(self.sink.const_undef(inst_ty))
             }
             IirInstView::BitUpdate {
                 root,
+                fields,
+                storage_type,
                 selections,
                 value,
-                ..
             } => {
                 let new_bits = self.emit_inst(ctx, value)?;
-                let slot = ctx.local_slots[root.index()];
-                let root_ty = self.lower_type(ctx.unit.locals[root.index()].ty.core);
-                let mut cur = self.sink.build_load(root_ty, slot, "bit_base");
-                for sel in selections {
-                    let (start, width) = match sel {
-                        crate::unit::IirBitSelection::Static { start, end } => {
-                            (start, end.saturating_sub(start))
-                        }
-                        crate::unit::IirBitSelection::Index(idx) => {
-                            let _ = self.emit_inst(ctx, idx)?;
-                            (0, 1)
-                        }
-                        crate::unit::IirBitSelection::Window { start, end, width } => {
-                            let _ = self.emit_inst(ctx, start)?;
-                            let _ = self.emit_inst(ctx, end)?;
-                            (0, width)
-                        }
-                    };
-                    cur = self
-                        .sink
-                        .build_bit_update(cur, start, width, new_bits, "bit_upd");
-                }
-                self.sink.build_store(cur, slot);
+                let place = self.project_store_place(ctx, root, &fields);
+                self.store_bit_selection(ctx, place, storage_type.core, &selections, new_bits)?;
                 Ok(self.sink.const_undef(inst_ty))
             }
             IirInstView::BitWritePtr {
@@ -8404,29 +8536,18 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             } => {
                 let ptr = self.emit_inst(ctx, pointer)?;
                 let new_bits = self.emit_inst(ctx, value)?;
-                let val_ty = self.lower_type(ctx.unit.tys[value.index()].core);
-                let base = self.sink.build_load(val_ty, ptr, "ptr_bit_base");
-                let mut cur = base;
-                for sel in selections {
-                    let (start, width) = match sel {
-                        crate::unit::IirBitSelection::Static { start, end } => {
-                            (start, end.saturating_sub(start))
-                        }
-                        crate::unit::IirBitSelection::Index(idx) => {
-                            let _ = self.emit_inst(ctx, idx)?;
-                            (0, 1)
-                        }
-                        crate::unit::IirBitSelection::Window { start, end, width } => {
-                            let _ = self.emit_inst(ctx, start)?;
-                            let _ = self.emit_inst(ctx, end)?;
-                            (0, width)
-                        }
-                    };
-                    cur = self
-                        .sink
-                        .build_bit_update(cur, start, width, new_bits, "ptr_bit_upd");
-                }
-                self.sink.build_store(cur, ptr);
+                let ty = unwrap_value_term(self.fcu, ctx.unit.tys[pointer.index()].core);
+                let TermData::Pointer(pointee) = self.fcu.pool.view(ty) else {
+                    return Err(EmitError::MalformedUnit(
+                        "bit write requires a pointer".into(),
+                    ));
+                };
+                let place = StorePlace {
+                    ptr,
+                    volatile: self.is_volatile_ptr(ctx.unit, pointer),
+                    packed: None,
+                };
+                self.store_bit_selection(ctx, place, pointee, &selections, new_bits)?;
                 Ok(self.sink.const_undef(inst_ty))
             }
             IirInstView::AddressOf(e) => {
@@ -13238,6 +13359,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             let Some(view) = unit.inst_view(id) else {
                 continue;
             };
+            stack.extend(view.bit_selection_operands());
             match view {
                 IirInstView::EffectRequest { .. }
                 | IirInstView::EffectHandle { .. }
@@ -13503,6 +13625,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         let Some(view) = unit.inst_view(root) else {
             return;
         };
+        for operand in view.bit_selection_operands() {
+            self.collect_raw_osdc_drops(unit, operand, seen_insts, seen_keys, out);
+        }
         match view {
             IirInstView::CleanupScope { body, drops, .. } => {
                 if self.inst_may_unwind_or_suspend(unit, body) {
@@ -14733,6 +14858,7 @@ fn collect_bound_locals_in_inst(unit: &IirUnit, root: IirId, out: &mut FxHashSet
         let Some(view) = unit.inst_view(id) else {
             continue;
         };
+        stack.extend(view.bit_selection_operands());
         match view {
             IirInstView::Let { binding, value } => {
                 out.insert(binding);
@@ -14959,6 +15085,7 @@ fn inst_contains_nonlocal_exit(unit: &IirUnit, root: IirId, enclosing_loops: &[L
         let Some(view) = unit.inst_view(id) else {
             continue;
         };
+        stack.extend(view.bit_selection_operands());
         match view {
             IirInstView::Return(_) => return true,
             IirInstView::Break(lbl) | IirInstView::Continue(lbl) => {
@@ -15409,6 +15536,13 @@ struct CAbiCallPlan {
 struct ActiveDpDropFrame {
     loop_depth: usize,
     slots: Vec<(LlvmValId, LlvmTypeId, TermId)>,
+}
+
+struct StorePlace {
+    ptr: LlvmValId,
+    volatile: bool,
+    // Bit-packed fields share the containing word, offset and field width in bits.
+    packed: Option<(LlvmTypeId, u32, u32)>,
 }
 
 struct FnEmitCtx<'a> {

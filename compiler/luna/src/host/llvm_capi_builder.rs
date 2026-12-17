@@ -5021,6 +5021,9 @@ mod imp {
             new_bits: LlvmValId,
             name: &str,
         ) -> LlvmValId {
+            if width == 0 {
+                return base;
+            }
             let Some(active) = &self.active else {
                 return self.push_val(null_mut());
             };
@@ -5030,7 +5033,7 @@ mod imp {
             let base_ty = unsafe { (sym.type_of)(b) };
             let base_w = unsafe { (sym.get_int_type_width)(base_ty) };
             let nb_w = unsafe { (sym.get_int_type_width)((sym.type_of)(nb)) };
-            let w = width.max(1).min(base_w);
+            let w = width.min(base_w);
             let c_name = Self::to_cstring(name);
 
             let res = unsafe {
@@ -5041,8 +5044,10 @@ mod imp {
                 } else {
                     nb
                 };
-                let mask_raw: u64 = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
-                let mask_lo = (sym.const_int)(base_ty, mask_raw as c_ulonglong, 0);
+                // Form the mask in the storage type, including lanes wider than u64.
+                let ones = (sym.const_int)(base_ty, u64::MAX, 1);
+                let excess = (sym.const_int)(base_ty, (base_w - w) as c_ulonglong, 0);
+                let mask_lo = (sym.build_lshr)(active.builder, ones, excess, c"bu_mask".as_ptr());
                 let shift = (sym.const_int)(base_ty, start as c_ulonglong, 0);
                 let field_mask =
                     (sym.build_shl)(active.builder, mask_lo, shift, c"bu_fmask".as_ptr());
@@ -8309,6 +8314,14 @@ mod imp {
                         }
                         "simd_ctpop" | "simd_bswap" => {
                             let vty = unsafe { (sym.type_of)(vals[0]) };
+                            if op == "simd_bswap" {
+                                // A single byte is already in reverse byte order.
+                                // LLVM bswap requires an even number of bytes per lane.
+                                let elem = unsafe { (sym.get_element_type)(vty) };
+                                if unsafe { (sym.get_int_type_width)(elem) } == 8 {
+                                    return self.push_val(vals[0]);
+                                }
+                            }
                             let intr = if op == "simd_ctpop" {
                                 "llvm.ctpop"
                             } else {

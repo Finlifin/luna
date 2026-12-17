@@ -1310,6 +1310,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     v,
                     s,
                     e,
+                    TermId(bc.wide_descs[d + 1]),
                 )?;
             }
             bc_op::BIT_ASSIGN => {
@@ -1342,48 +1343,32 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 self.sync_bc_slots_to_frame(bc, local_slots);
                 let d = bc.desc_index(word);
                 let expr = ExprId(bc.wide_descs[d]);
-                let rhs = self.freeze_to_term(regs[src1], FreezeMode::MaterializeClosed)?;
+                let base = bc.wide_descs[d + 1] as usize;
+                let count = bc.wide_descs[d + 2] as usize;
+                let rhs = self.freeze_to_term(local_slots[base], FreezeMode::MaterializeClosed)?;
+                let mut offsets = SmallVec::<[usize; 2]>::new();
+                for &input in &local_slots[base + 1..base + count] {
+                    let val = self.materialize_val(input)?;
+                    offsets.push(crate::val_ops::read_usize_val(
+                        &self.arena,
+                        self.pool(),
+                        val,
+                    )?);
+                }
                 if let ExprView::BitUpdate {
                     place, selections, ..
                 } = body.expr_view(expr)
                 {
-                    let mut total_start = 0usize;
-                    for sel in selections {
-                        match sel {
-                            body_ir::BitSelection::Static { start, .. } => {
-                                total_start += start as usize;
-                            }
-                            body_ir::BitSelection::Index(idx_e) => {
-                                let iv = match self.eval_expr_tier0(body, idx_e)? {
-                                    crate::vm::EvalFlow::Value(v) => {
-                                        self.freeze_to_term(v, FreezeMode::MaterializeClosed)?
-                                    }
-                                    _ => {
-                                        return Err(VmError::InvalidControlFlow(
-                                            "control flow in bit update index",
-                                        ));
-                                    }
-                                };
-                                total_start += term_to_usize(self.pool(), iv)?;
-                            }
-                            body_ir::BitSelection::Window { start, .. } => {
-                                let sv = match self.eval_expr_tier0(body, start)? {
-                                    crate::vm::EvalFlow::Value(v) => {
-                                        self.freeze_to_term(v, FreezeMode::MaterializeClosed)?
-                                    }
-                                    _ => {
-                                        return Err(VmError::InvalidControlFlow(
-                                            "control flow in bit update window",
-                                        ));
-                                    }
-                                };
-                                total_start += term_to_usize(self.pool(), sv)?;
-                            }
-                        }
-                    }
                     let segs: SmallVec<[FieldPathSeg; 8]> =
                         place.fields().map(FieldPathSeg::from_place_field).collect();
                     let cur = self.read_place_term(place.root, &segs)?;
+                    let total_start = crate::val_ops::checked_bit_update_offset(
+                        self.pool(),
+                        cur,
+                        rhs,
+                        selections,
+                        &offsets,
+                    )?;
                     let updated = eval_bit_replace(
                         self.host.pool(),
                         tid,

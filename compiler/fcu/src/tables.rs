@@ -673,6 +673,23 @@ impl HirStore {
         }
     }
 
+    /// Enumerate only declared heads when the subject family is known but
+    /// its parameters are still being inferred.
+    pub fn syntactic_impl_heads_of_kind(
+        &self,
+        trait_id: DeclId,
+        kind: crate::TypeHeadKind,
+    ) -> Vec<TypeHeadKey> {
+        let mut heads: Vec<_> = self
+            .syntactic_impl_heads
+            .read()
+            .keys()
+            .filter_map(|&(id, head)| (id == trait_id && head.kind == kind).then_some(head))
+            .collect();
+        heads.sort_unstable();
+        heads
+    }
+
     pub fn syntactic_impl_candidates(&self, trait_id: DeclId, head: TypeHeadKey) -> Vec<DeclId> {
         self.syntactic_impl_heads
             .read()

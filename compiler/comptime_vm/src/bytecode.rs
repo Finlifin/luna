@@ -1604,7 +1604,7 @@ impl<'a> BcCompiler<'a> {
             }
             ExprView::BitWindow { value, start, end } => {
                 let (base, _) = self.compile_exprs_to_slots([value, start, end], dst, expr)?;
-                let (mode, imm) = self.push_desc(&[u32::from(base)])?;
+                let (mode, imm) = self.push_desc(&[u32::from(base), self.body.ty(expr).core.0])?;
                 self.emit_a(bc_op::BIT_WINDOW, mode, dst, 0, imm, expr);
             }
             ExprView::BitAssign {
@@ -1628,10 +1628,13 @@ impl<'a> BcCompiler<'a> {
                 self.emit_a(bc_op::BIT_ASSIGN, mode, dst, vr, imm, expr);
                 self.emit_a(bc_op::LOAD_UNIT, bc_mode::IMM, dst, 0, 0, expr);
             }
-            ExprView::BitUpdate { value, .. } => {
-                let vr = self.compile_expr(value, dst)?;
-                let (mode, imm) = self.push_desc(&[expr.0])?;
-                self.emit_a(bc_op::BIT_UPDATE, mode, dst, vr, imm, expr);
+            ExprView::BitUpdate {
+                value, selections, ..
+            } => {
+                let inputs = std::iter::once(value).chain(selections.operands());
+                let (base, count) = self.compile_exprs_to_slots(inputs, dst, expr)?;
+                let (mode, imm) = self.push_desc(&[expr.0, u32::from(base), u32::from(count)])?;
+                self.emit_a(bc_op::BIT_UPDATE, mode, dst, 0, imm, expr);
                 self.emit_a(bc_op::LOAD_UNIT, bc_mode::IMM, dst, 0, 0, expr);
             }
 

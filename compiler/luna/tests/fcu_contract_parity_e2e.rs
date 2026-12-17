@@ -6396,3 +6396,173 @@ fn option_case_external_handles() {
         assert!(report.passed_tests > 0, "{name}");
     }
 }
+
+#[test]
+fn issue_0214_simd_lane_domains() {
+    with_reject_batch("simd lanes", || {
+        for (tag, lane, op) in [
+            ("float_shift", "f32", "shl(v)"),
+            ("integer_sqrt", "i32", "sqrt()"),
+            ("float_swap", "f32", "swap_bytes()"),
+            ("float_reduce", "f32", "reduce_or()"),
+            ("float_sat", "f32", "saturating_add(v)"),
+            ("integer_fma", "i32", "fma(v, v)"),
+        ] {
+            let source = format!(
+                "use std.simd.Simd;\npub fn probe(v: Simd<{lane}, 4>) {{ let _ = v.{op}; }}\nfn main() -> i32 {{ 0i32 }}"
+            );
+            let required = if lane == "f32" {
+                "is_int_lane"
+            } else {
+                "is_float_lane"
+            };
+            assert_rejects_semantic(tag, &source, &[required]);
+        }
+    });
+}
+
+#[test]
+fn issue_0214_simd_byte_swap() {
+    let source = r#"
+use std.simd.Simd;
+fn main() -> i32 {
+    let a? = Simd<u8, 16>.splat(0xa5u8).with(3usize, 7u8) else { return 4i32; }
+    let b = Simd<i8, 16>.splat(-7i8);
+    let c = Simd<u16, 8>.splat(0x1234u16);
+    let d = Simd<f32, 4>.splat(4.0f32);
+    if not d.sqrt().eq(Simd<f32, 4>.splat(2.0f32)).all() { return 5i32; }
+    if not a.swap_bytes().eq(a).all() { return 1i32; }
+    if not b.swap_bytes().eq(b).all() { return 2i32; }
+    if not c.swap_bytes().eq(Simd<u16, 8>.splat(0x3412u16)).all() { return 3i32; }
+    0i32
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        build_and_run_at("simd_swap", source, opt);
+    }
+}
+
+#[test]
+fn issue_0215_bit_assignment_diagnostics() {
+    with_reject_batch("bit assignment", || {
+        for (tag, idx) in [
+            ("bit_negative", "-1i32"),
+            ("bit_end", "32usize"),
+            ("bit_bool", "true"),
+        ] {
+            let source = format!(
+                "fn patch(p: *BitVec<32>) {{ p.*[{idx}] = 1u8'bitvec[0..1]; }}\nfn main() -> i32 {{ 0i32 }}"
+            );
+            assert_rejects_semantic(tag, &source, &["E2238"]);
+        }
+        assert_rejects_semantic(
+            "bit_index_impure",
+            r#"
+fn next(p: *usize) -> usize { p.* }
+pure fn patch(v: BitVec<32>, p: *usize) -> BitVec<32> {
+    var bits = v;
+    bits[next(p)] = 1u8'bitvec[0..1];
+    bits
+}
+fn main() -> i32 { 0i32 }
+"#,
+            &["E7501"],
+        );
+    });
+}
+
+#[test]
+fn issue_0317_dynamic_slice_type() {
+    for ty in ["u32", "bool"] {
+        let src = format!(
+            "pub fn read(bits: BitVec<16>, lo: usize, hi: usize) -> {ty} {{ bits[lo..hi] }}\nfn main() -> i32 {{ 0i32 }}"
+        );
+        assert_rejects_semantic("window_type", &src, &["E2238", "E2202"]);
+    }
+    for (tag, expr) in [
+        ("unknown_width", "bits[lo..hi]"),
+        ("negative_width", "bits[(lo + 1usize)..lo]"),
+        ("large_width", "bits[lo..(lo + 17usize)]"),
+        ("invalid_bound", "bits[false..hi]"),
+    ] {
+        let src = format!(
+            "pub fn read(bits: BitVec<16>, lo: usize, hi: usize) {{ let _ = {expr}; }}\nfn main() -> i32 {{ 0i32 }}"
+        );
+        assert_rejects_semantic(tag, &src, &["E2238"]);
+    }
+}
+
+#[test]
+fn issue_0215_comptime_bit_window() {
+    let src = r#"
+comptime fn patch(lo: usize, hi: usize) -> bool {
+    var bits: BitVec<8> = 0xA5;
+    let pair: BitVec<2> = 3;
+    bits[lo..hi] = pair;
+    let slice: BitVec<2> = bits[lo..hi];
+    bits == 0xBD and slice == pair
+}
+const OK: bool = patch(3usize, 5usize);
+fn main() -> i32 { if OK { 0i32 } else { 1i32 } }
+"#;
+    build_and_run_ok("ct_bit_window", src);
+    assert_rejects_semantic(
+        "ct_bit_width",
+        &src.replace("5usize", "4usize"),
+        &["expected 2 bits"],
+    );
+}
+
+#[test]
+fn issue_0215_nested_compound_diagnostics() {
+    with_reject_batch("compound bit assignment", || {
+        assert_rejects_semantic(
+            "relative_bound",
+            "fn patch(p: *BitVec<16>) { p.*[4..8][4] = 1u8'bitvec[0..1]; }\nfn main() -> i32 { 0i32 }",
+            &["E2238"],
+        );
+        assert_rejects_semantic(
+            "missing_bit_add",
+            "fn patch(p: *BitVec<16>) { p.*[4..8] += 1u8'bitvec[0..4]; }\nfn main() -> i32 { 0i32 }",
+            &["E2269"],
+        );
+        assert_rejects_semantic(
+            "wrong_bit_output",
+            r#"
+struct Change { value: u8 }
+impl Add<.Rhs = Change> for BitVec<4> {
+    assoc Output: Type = u8;
+    fn add(self, rhs: Change) -> u8 { rhs.value }
+}
+fn patch(p: *BitVec<16>) { p.*[4..8] += Change { value: 1u8 }; }
+fn main() -> i32 { 0i32 }
+"#,
+            &["E2202"],
+        );
+    });
+}
+
+#[test]
+fn issue_0215_nested_comptime_protocol() {
+    build_and_run_ok(
+        "ct_nested_add",
+        r#"
+enum Edit { flip, keep }
+
+comptime impl ComptimeAdd<.Rhs = Edit> for BitVec<2> {
+    assoc Output: Type = BitVec<2>;
+    pure comptime fn add(self, rhs: Edit) -> BitVec<2> {
+        rhs match { .flip => not self, .keep => self }
+    }
+}
+
+comptime fn patch(lo: usize, hi: usize) -> bool {
+    var bits: BitVec<8> = 0xA5;
+    bits[2..6][lo..hi] += if lo == 1usize { .flip } else { .keep };
+    bits == 0xBD
+}
+const OK: bool = patch(1usize, 3usize);
+fn main() -> i32 { if OK { 0i32 } else { 1i32 } }
+"#,
+    );
+}

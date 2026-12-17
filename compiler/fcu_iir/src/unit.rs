@@ -1155,6 +1155,23 @@ pub enum IirBitSelection {
     },
 }
 
+impl IirInstView {
+    pub(crate) fn bit_selection_operands(&self) -> impl Iterator<Item = IirId> + '_ {
+        let selections: &[IirBitSelection] = match self {
+            Self::BitUpdate { selections, .. } | Self::BitWritePtr { selections, .. } => selections,
+            _ => &[],
+        };
+        selections
+            .iter()
+            .flat_map(|&selection| match selection {
+                IirBitSelection::Static { .. } => [None, None],
+                IirBitSelection::Index(index) => [Some(index), None],
+                IirBitSelection::Window { start, end, .. } => [Some(start), Some(end)],
+            })
+            .flatten()
+    }
+}
+
 pub fn encode_iir_bit_selections(extra: &mut Vec<u32>, sels: &[IirBitSelection]) {
     for sel in sels {
         match *sel {
@@ -1755,8 +1772,7 @@ impl IirUnit {
             if let Some(IirInstView::Intrinsic { variant, .. }) = self.inst_view(id)
                 && let Some(vname) = fcu.pool.try_sym_str(SymId(variant))
             {
-                let short = vname.rsplit('.').next().unwrap_or(vname);
-                if matches!(short, "ev_capture_slice" | "ev_swap_ancestor") {
+                if intrinsic_requires_exec_ctx(vname) {
                     return true;
                 }
             }
@@ -3647,7 +3663,21 @@ pub fn effect_row_needs_exec_ctx(fcu: &Fcu, effect_row: TermId) -> bool {
     })
 }
 
-/// Canonical signature-only predicate for whether a `FlurryFast` [`IirUnit`] receives
+/// These operations require the active caller context even in a wrapper
+/// whose explicit parameters and effect row do not mention it.
+pub fn intrinsic_requires_exec_ctx(name: &str) -> bool {
+    matches!(
+        name.rsplit('.').next(),
+        Some("ev_capture_slice" | "ev_swap_ancestor")
+    )
+}
+
+/// Can the callable signature itself transport the active execution context?
+pub fn signature_takes_exec_ctx(fcu: &Fcu, ty: TermId) -> bool {
+    callable_type_takes_exec_ctx(fcu, ty, callable_effect_row(fcu, ty))
+}
+
+/// Predicate for whether a `FlurryFast` [`IirUnit`] receives
 /// the trailing hidden Zero-TLS execution context parameter `ptr %ctx`.
 pub fn unit_takes_exec_ctx(fcu: &Fcu, unit: &IirUnit) -> bool {
     unit.link_attrs.abi == CallConv::FlurryFast

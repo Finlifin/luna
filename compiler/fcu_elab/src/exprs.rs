@@ -10428,6 +10428,228 @@ fn extract_const_i128(elab: &UnitElab<'_, '_, '_>, expr: ExprId) -> Option<i128>
     }
 }
 
+/// A dynamic position can still have a fixed width. Keep unresolved
+/// widths out of Body IR until the surrounding BitVec supplies one.
+#[derive(Clone, Copy)]
+enum BitSelectionPlan {
+    Fixed(body_ir::BitSelection, TypeRef),
+    ContextWindow {
+        start: ExprId,
+        end: ExprId,
+        max_width: u32,
+        inclusive: bool,
+    },
+}
+
+impl BitSelectionPlan {
+    fn resolve(
+        self,
+        elab: &mut UnitElab<'_, '_, '_>,
+        context: Option<TypeRef>,
+        span: SourceSpan,
+    ) -> ElabResult<(body_ir::BitSelection, TypeRef)> {
+        match self {
+            Self::Fixed(sel, ty) => Ok((sel, ty)),
+            Self::ContextWindow {
+                start,
+                end,
+                max_width,
+                inclusive,
+            } => {
+                if let Some(ty) = context
+                    && let TermData::Primitive(Primitive::BitVec(width)) = elab.pool().view(ty.core)
+                    && width <= max_width
+                    && (!inclusive || width > 0)
+                {
+                    return Ok((body_ir::BitSelection::Window { start, end, width }, ty));
+                }
+                Err(ElabError::Failed(elab.emit_error(span,Some(2238),
+                    format!("dynamic bit range requires a known BitVec width no greater than {max_width}"))))
+            }
+        }
+    }
+}
+
+fn bit_vector_type(elab: &UnitElab<'_, '_, '_>, width: u32) -> TypeRef {
+    TypeRef::from_closed(
+        elab.pool()
+            .intern_term(elab.tid(), &TermKey::Primitive(Primitive::BitVec(width))),
+    )
+}
+
+// Infer the difference of affine bounds without evaluating runtime inputs.
+// The emitted bounds and distance checks still use the actual endpoints.
+fn bit_bound_linear(
+    elab: &UnitElab<'_, '_, '_>,
+    expr: ExprId,
+    depth: u32,
+) -> Option<fcu_verify::arith_prover::LinExpr> {
+    use body_ir::{ExprView, IntegerOp};
+    use fcu_verify::arith_prover::LinExpr;
+    if depth >= 64 {
+        return None;
+    }
+    if let Some(v) = extract_const_i128(elab, expr) {
+        return Some(LinExpr::constant(v));
+    }
+    match elab.body.expr_view(expr) {
+        ExprView::Local(l) => Some(LinExpr::var(l)),
+        ExprView::IntNeg(x) => bit_bound_linear(elab, x, depth + 1)?.neg(),
+        ExprView::IntBinary { op, left, right } => {
+            let a = bit_bound_linear(elab, left, depth + 1)?;
+            let b = bit_bound_linear(elab, right, depth + 1)?;
+            match op {
+                IntegerOp::Add => a.add(&b),
+                IntegerOp::Subtract => a.sub(&b),
+                IntegerOp::Multiply => match a.as_constant() {
+                    Some(k) => b.scale(k),
+                    None => a.scale(b.as_constant()?),
+                },
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn elaborate_bit_selection(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    arg: OwnedExprId,
+    w: u32,
+    span: SourceSpan,
+) -> ElabResult<BitSelectionPlan> {
+    use body_ir::BitSelection as Sel;
+    let range = UnitElab::to_range(span);
+    let mut bound = |id: Option<OwnedExprId>, default: u32| -> ElabResult<(ExprId, Option<i128>)> {
+        let (ir, ty) = if let Some(id) = id {
+            elaborate_expr(exec, elab, file, id, None)?
+        } else {
+            let ty = TypeRef::from_closed(TermId::U32);
+            (elab.body.emit_lit_u64(default as u64, ty, range), ty)
+        };
+        if !is_integer_type(elab.pool(), ty.core) {
+            return Err(ElabError::Failed(elab.emit_error(
+                span,
+                Some(2238),
+                "bit index or range bound must be an integer",
+            )));
+        }
+        let value = extract_const_i128(elab, ir);
+        if let Some(v) = value
+            && (v < 0 || v > w as i128)
+        {
+            return Err(ElabError::Failed(elab.emit_error(
+                span,
+                Some(2238),
+                format!("BitVec<{w}> bound {v} is out of bounds"),
+            )));
+        }
+        Ok((ir, value))
+    };
+    let OwnedExprKind::Range {
+        start,
+        end,
+        inclusive,
+    } = &file.expr(arg).kind
+    else {
+        let (index, n) = bound(Some(arg), 0)?;
+        if w == 0 || n == Some(w as i128) {
+            return Err(ElabError::Failed(elab.emit_error(
+                span,
+                Some(2238),
+                format!("BitVec<{w}> index is out of bounds (valid range: 0..{w})"),
+            )));
+        }
+        let sel = match n {
+            Some(n) => Sel::Static {
+                start: n as u32,
+                end: n as u32 + 1,
+            },
+            None => Sel::Index(index),
+        };
+        return Ok(BitSelectionPlan::Fixed(sel, bit_vector_type(elab, 1)));
+    };
+    let (lo, a) = bound(*start, 0)?;
+    let (mut hi, b) = bound(*end, w)?;
+    let inclusive = *inclusive && end.is_some();
+    let b = b.map(|n| n + i128::from(inclusive));
+    let min_width = i128::from(inclusive);
+    let max_width = b.unwrap_or(w as i128) - a.unwrap_or(0);
+    if b.is_some_and(|n| n > w as i128) || max_width < min_width {
+        return Err(ElabError::Failed(elab.emit_error(
+            span,
+            Some(2238),
+            format!("invalid bit range for BitVec<{w}> (requires start <= end <= {w})"),
+        )));
+    }
+    if let (Some(start), Some(end)) = (a, b) {
+        return Ok(BitSelectionPlan::Fixed(
+            Sel::Static {
+                start: start as u32,
+                end: end as u32,
+            },
+            bit_vector_type(elab, (end - start) as u32),
+        ));
+    }
+    if inclusive {
+        let ty = elab.body.expr_ty(hi);
+        let one = elab.body.emit_lit_u64(1, ty, range);
+        hi = elab
+            .body
+            .emit_int_binary(body_ir::IntegerOp::Add, hi, one, ty, range);
+    }
+    let distance = bit_bound_linear(elab, hi, 0)
+        .and_then(|h| h.sub(&bit_bound_linear(elab, lo, 0)?))
+        .and_then(|d| d.as_constant());
+    if let Some(len) = distance {
+        if !(min_width..=max_width).contains(&len) {
+            return Err(ElabError::Failed(elab.emit_error(
+                span,
+                Some(2238),
+                format!("invalid bit range width {len} for BitVec<{w}>"),
+            )));
+        }
+        let width = len as u32;
+        return Ok(BitSelectionPlan::Fixed(
+            Sel::Window {
+                start: lo,
+                end: hi,
+                width,
+            },
+            bit_vector_type(elab, width),
+        ));
+    }
+    Ok(BitSelectionPlan::ContextWindow {
+        start: lo,
+        end: hi,
+        max_width: max_width as u32,
+        inclusive,
+    })
+}
+
+fn emit_bit_selection(
+    elab: &mut UnitElab<'_, '_, '_>,
+    bv_e: ExprId,
+    selection: body_ir::BitSelection,
+    ty: TypeRef,
+    range: SourceRange,
+) -> ExprId {
+    match selection {
+        body_ir::BitSelection::Static { start, end } => {
+            elab.body.emit_bit_slice(bv_e, start, end, ty, range)
+        }
+        body_ir::BitSelection::Index(idx) => {
+            elab.body
+                .emit_binary(body_ir::RawOp::BIT_INDEX, bv_e, idx, ty, range)
+        }
+        body_ir::BitSelection::Window { start, end, .. } => {
+            elab.body.emit_bit_window(bv_e, start, end, ty, range)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn elaborate_index_expr(
     exec: &FcuElabExecutor,
@@ -10474,146 +10696,10 @@ fn elaborate_index_expr(
             | OwnedArg::Expand(e)
             | OwnedArg::PostLambda(e) => *e,
         };
-        // Check static/dynamic range slicing (`v'bitvec[32..64]` or `v'bitvec[0..=7]`).
-        if let OwnedExprKind::Range {
-            start,
-            end,
-            inclusive,
-        } = &file.expr(ae0).kind
-        {
-            let s_elaborated = match start {
-                Some(s) => Some(elaborate_expr(exec, elab, file, *s, None)?),
-                None => None,
-            };
-            let e_elaborated = match end {
-                Some(e) => Some(elaborate_expr(exec, elab, file, *e, None)?),
-                None => None,
-            };
-            let s_const = match s_elaborated {
-                Some((s_ir, _)) => extract_const_i128(elab, s_ir),
-                None => Some(0),
-            };
-            let e_raw_const = match e_elaborated {
-                Some((e_ir, _)) => extract_const_i128(elab, e_ir),
-                None => Some(w as i128),
-            };
-            let e_const = e_raw_const.map(|v| {
-                if *inclusive && end.is_some() {
-                    v.saturating_add(1)
-                } else {
-                    v
-                }
-            });
-            if let Some(sv) = s_const
-                && (sv < 0 || sv > w as i128)
-            {
-                let diag = elab.emit_error(
-                    span,
-                    Some(2238),
-                    format!(
-                        "`BitVec<{w}>` slice start {sv} is out of bounds (valid range: 0..={w})"
-                    ),
-                );
-                return Err(ElabError::Failed(diag));
-            }
-            if let Some(ev_raw) = e_raw_const
-                && ev_raw < 0
-            {
-                let diag = elab.emit_error(
-                    span,
-                    Some(2238),
-                    format!(
-                        "`BitVec<{w}>` slice end {ev_raw} is out of bounds (valid range: 0..={w})"
-                    ),
-                );
-                return Err(ElabError::Failed(diag));
-            }
-            if let Some(ev) = e_const
-                && (ev < 0 || ev > w as i128)
-            {
-                let diag = elab.emit_error(
-                    span,
-                    Some(2238),
-                    format!("`BitVec<{w}>` slice end {ev} is out of bounds (valid range: 0..={w})"),
-                );
-                return Err(ElabError::Failed(diag));
-            }
-            if let (Some(sv), Some(ev)) = (s_const, e_const) {
-                if sv > ev {
-                    let diag = elab.emit_error(
-                        span,
-                        Some(2238),
-                        format!(
-                            "`BitVec<{w}>` slice start {sv} exceeds end {ev} (requires start <= end <= {w})"
-                        ),
-                    );
-                    return Err(ElabError::Failed(diag));
-                }
-                let slice_w = (ev - sv) as u32;
-                let res_ty = TypeRef::from_closed(
-                    elab.pool()
-                        .intern_term(elab.tid(), &TermKey::Primitive(Primitive::BitVec(slice_w))),
-                );
-                let e = elab
-                    .body
-                    .emit_bit_slice(bv_e, sv as u32, ev as u32, res_ty, range);
-                return Ok((e, res_ty));
-            } else {
-                let s_ir = match s_elaborated {
-                    Some((ir, _)) => ir,
-                    None => elab
-                        .body
-                        .emit_lit_u64(0, TypeRef::from_closed(TermId::U32), range),
-                };
-                let e_ir = match e_elaborated {
-                    Some((ir, ety)) => {
-                        if *inclusive {
-                            let one = elab.body.emit_lit_u64(1, ety, range);
-                            elab.body
-                                .emit_int_binary(body_ir::IntegerOp::Add, ir, one, ety, range)
-                        } else {
-                            ir
-                        }
-                    }
-                    None => {
-                        elab.body
-                            .emit_lit_u64(w as u64, TypeRef::from_closed(TermId::U32), range)
-                    }
-                };
-                let res_ty = expected.unwrap_or_else(|| {
-                    TypeRef::from_closed(
-                        elab.pool()
-                            .intern_term(elab.tid(), &TermKey::Primitive(Primitive::BitVec(w))),
-                    )
-                });
-                let e = elab.body.emit_bit_window(bv_e, s_ir, e_ir, res_ty, range);
-                return Ok((e, res_ty));
-            }
-        }
-        if w == 0 {
-            let diag =
-                elab.emit_error(span, Some(2238), "cannot index into zero-width `BitVec<0>`");
-            return Err(ElabError::Failed(diag));
-        }
-        let (idx0, _) = elaborate_expr(exec, elab, file, ae0, None)?;
-        if let Some(iv) = extract_const_i128(elab, idx0)
-            && (iv < 0 || iv >= w as i128)
-        {
-            let diag = elab.emit_error(
-                span,
-                Some(2238),
-                format!("`BitVec<{w}>` index {iv} is out of bounds (valid range: 0..{w})"),
-            );
-            return Err(ElabError::Failed(diag));
-        }
-        let res_ty = TypeRef::from_closed(
-            elab.pool()
-                .intern_term(elab.tid(), &TermKey::Primitive(Primitive::BitVec(1))),
-        );
-        let e = elab
-            .body
-            .emit_binary(body_ir::RawOp::BIT_INDEX, bv_e, idx0, res_ty, range);
-        return Ok((e, res_ty));
+        let plan = elaborate_bit_selection(exec, elab, file, ae0, w, span)?;
+        let (selection, ty) = plan.resolve(elab, expected, span)?;
+        let expr = emit_bit_selection(elab, bv_e, selection, ty, range);
+        return Ok((expr, ty));
     }
 
     let mut idx_exprs = SmallVec::<[ExprId; 2]>::new();
@@ -20947,6 +21033,38 @@ fn elaborate_ident_ref(
     Err(ElabError::TransitiveFail)
 }
 
+/// Avoid demand-elaborating unrelated bodies (including mutually recursive
+/// callers) just to check a function value. The owner index also works for
+/// declarations loaded from a package image.
+fn requires_hidden_context(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    decl: DeclId,
+    sig: TermId,
+) -> ElabResult<bool> {
+    elab.pt.record_dep(fcu::Dependee::SrcBodyHash(decl));
+    let fcu = elab.pt.fcu;
+    let Some(file) = exec.load_decl_file_hir(fcu, decl) else {
+        return Ok(false);
+    };
+    let Some(requirement) = file
+        .item_for_decl(decl)
+        .and_then(|item| file.context_requirement(item.owner_raw))
+    else {
+        return Ok(false);
+    };
+    if fcu_iir::unit::signature_takes_exec_ctx(fcu, sig)
+        || matches!(fcu.pool.view(sig), TermData::AbiFunction { abi, .. }
+            if fcu_iir::CallConv::from_abi_kind(abi) != fcu_iir::CallConv::FlurryFast)
+    {
+        return Ok(false);
+    }
+    if requirement.get().is_none() && decl != elab.owner_decl {
+        elab.pt.ensure_fn_body(decl, exec)?;
+    }
+    Ok(requirement.get().copied().unwrap_or(true))
+}
+
 fn elaborate_decl_ref(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
@@ -21104,6 +21222,23 @@ fn elaborate_decl_ref(
                 );
                 return Err(ElabError::Failed(diag));
             }
+            if matches!(
+                kind,
+                DeclKind::Function | DeclKind::Method | DeclKind::OpenFn
+            ) && requires_hidden_context(exec, elab, decl, sig)?
+            {
+                let name = elab
+                    .pt
+                    .fcu
+                    .decls
+                    .meta(decl)
+                    .map(|m| elab.pool().sym_str(m.name))
+                    .unwrap_or("<function>");
+                let diag = elab.emit_error(span, Some(2268), format!(
+                    "cannot use `{name}` as a function pointer: its type does not carry the required execution context. Call it directly"
+                ));
+                return Err(ElabError::Failed(diag));
+            }
             // Per `docs/traits/declarations.md:74` & `docs/resource-management/contracts-and-verification.md:62`
             // (Issue 0116): plain callable types `fn(...) -> ...` cannot carry runtime `requires`
             // preconditions, so coercing a contract-bearing `verified fn` / `fn` to a plain
@@ -21163,15 +21298,10 @@ enum AssignPlace {
         ptr_e: ExprId,
         elem_ty: Option<TypeRef>,
     },
-    /// BitVec bit or slice inside a writable local place (`b[1] = 1`, `b[0..2] = 0b10`).
+    /// Relative selection on a writable local or pointer-backed bit vector.
     BitVecPlace {
-        root: LocalIdx,
-        root_name: String,
-        fields: SmallVec<[body_ir::PlaceField; 4]>,
-        storage_ty: TypeRef,
-        start: u32,
-        end: u32,
-        elem_ty: TypeRef,
+        base: Box<AssignPlace>,
+        plan: BitSelectionPlan,
     },
 }
 
@@ -21180,9 +21310,8 @@ impl AssignPlace {
     /// or passing it to an indexing operation needs a live binding first.
     fn check_read(&self, elab: &mut UnitElab<'_, '_, '_>, span: SourceSpan) -> ElabResult<()> {
         match self {
-            Self::LocalPlace { root, .. } | Self::BitVecPlace { root, .. } => {
-                elab.check_local_initialized(*root, span)
-            }
+            Self::BitVecPlace { base, .. } => base.check_read(elab, span),
+            Self::LocalPlace { root, .. } => elab.check_local_initialized(*root, span),
             // Pointer construction already checked the source binding.
             Self::PtrPlace { .. } => Ok(()),
         }
@@ -21192,7 +21321,11 @@ impl AssignPlace {
         match self {
             Self::LocalPlace { target_ty, .. } => Some(*target_ty),
             Self::PtrPlace { elem_ty, .. } => *elem_ty,
-            Self::BitVecPlace { elem_ty, .. } => Some(*elem_ty),
+            Self::BitVecPlace {
+                plan: BitSelectionPlan::Fixed(_, ty),
+                ..
+            } => Some(*ty),
+            Self::BitVecPlace { .. } => None,
         }
     }
 }
@@ -22096,12 +22229,8 @@ fn resolve_assign_place_inner(
             }
 
             // Handle `BitVec<W>` bit / slice place assignment (`b[1] = 1`, `b[0..2] = 0b10`).
-            if let Some(AssignPlace::LocalPlace {
-                root,
-                root_name,
-                fields,
-                target_ty,
-            }) = &base_place_opt
+            if let Some(base) = &base_place_opt
+                && let Some(target_ty) = base.expected_rhs_ty()
                 && let TermData::Primitive(Primitive::BitVec(w)) = elab.pool().view(target_ty.core)
             {
                 if idx_args.len() != 1 {
@@ -22123,95 +22252,10 @@ fn resolve_assign_place_inner(
                     | OwnedArg::Expand(e)
                     | OwnedArg::PostLambda(e) => *e,
                 };
-                let (sv, ev) = if let OwnedExprKind::Range {
-                    start,
-                    end,
-                    inclusive,
-                } = &file.expr(ae0).kind
-                {
-                    let s_const = match start {
-                        Some(s) => {
-                            let (ir, _) = elaborate_expr(exec, elab, file, *s, None)?;
-                            extract_const_i128(elab, ir)
-                        }
-                        None => Some(0),
-                    };
-                    let e_raw_const = match end {
-                        Some(e) => {
-                            let (ir, _) = elaborate_expr(exec, elab, file, *e, None)?;
-                            extract_const_i128(elab, ir)
-                        }
-                        None => Some(w as i128),
-                    };
-                    let e_const = e_raw_const.map(|v| {
-                        if *inclusive && end.is_some() {
-                            v.saturating_add(1)
-                        } else {
-                            v
-                        }
-                    });
-                    let (Some(sv), Some(ev)) = (s_const, e_const) else {
-                        let diag = elab.emit_error(
-                            lhs_span,
-                            Some(2238),
-                            "`BitVec` slice assignment requires compile-time constant bounds",
-                        );
-                        return Err(ElabError::Failed(diag));
-                    };
-                    if sv < 0 || ev < 0 || sv > ev || ev > w as i128 {
-                        let diag = elab.emit_error(
-                            lhs_span,
-                            Some(2238),
-                            format!(
-                                "`BitVec<{w}>` slice assignment {sv}..{ev} is out of bounds (valid range: 0..={w})"
-                            ),
-                        );
-                        return Err(ElabError::Failed(diag));
-                    }
-                    (sv as u32, ev as u32)
-                } else {
-                    if w == 0 {
-                        let diag = elab.emit_error(
-                            lhs_span,
-                            Some(2238),
-                            "cannot assign bit into zero-width `BitVec<0>`",
-                        );
-                        return Err(ElabError::Failed(diag));
-                    }
-                    let (idx_ir, _) = elaborate_expr(exec, elab, file, ae0, None)?;
-                    let Some(iv) = extract_const_i128(elab, idx_ir) else {
-                        let diag = elab.emit_error(
-                            lhs_span,
-                            Some(2238),
-                            "`BitVec` bit assignment requires a compile-time constant index",
-                        );
-                        return Err(ElabError::Failed(diag));
-                    };
-                    if iv < 0 || iv >= w as i128 {
-                        let diag = elab.emit_error(
-                            lhs_span,
-                            Some(2238),
-                            format!(
-                                "`BitVec<{w}>` index {iv} is out of bounds (valid range: 0..{w})"
-                            ),
-                        );
-                        return Err(ElabError::Failed(diag));
-                    }
-                    (iv as u32, (iv + 1) as u32)
-                };
-                let slice_w = ev - sv;
-                let elem_ty = TypeRef::from_closed(
-                    elab.pool()
-                        .intern_term(elab.tid(), &TermKey::Primitive(Primitive::BitVec(slice_w))),
-                );
+                let plan = elaborate_bit_selection(exec, elab, file, ae0, w, lhs_span)?;
                 return Ok(AssignPlace::BitVecPlace {
-                    root: *root,
-                    root_name: root_name.clone(),
-                    fields: fields.clone(),
-                    storage_ty: *target_ty,
-                    start: sv,
-                    end: ev,
-                    elem_ty,
+                    base: Box::new(base_place_opt.unwrap()),
+                    plan,
                 });
             }
 
@@ -22261,7 +22305,7 @@ fn resolve_assign_place_inner(
                     let diag = elab.emit_error(
                         lhs_span,
                         Some(2262),
-                        "cannot nest index assignment on a bit-vector slice",
+                        "an intermediate bit range needs a known width before further indexing",
                     );
                     return Err(ElabError::Failed(diag));
                 }
@@ -22399,15 +22443,38 @@ fn commit_assign_place(
             elab.invalidate_address_taken_locals();
             Ok((e, void_ty))
         }
-        AssignPlace::BitVecPlace {
-            root,
-            root_name,
-            fields,
-            storage_ty,
-            start,
-            end,
-            elem_ty,
-        } => {
+        AssignPlace::BitVecPlace { base, plan } => {
+            let (selection, elem_ty) = plan.resolve(elab, Some(rhs_ty), lhs_span)?;
+            let mut selections: SmallVec<[body_ir::BitSelection; 2]> =
+                smallvec::smallvec![selection];
+            let mut storage = *base;
+            while let AssignPlace::BitVecPlace { base, plan } = storage {
+                selections.push(plan.resolve(elab, None, lhs_span)?.0);
+                storage = *base;
+            }
+            selections.reverse();
+            let (coerced_rhs, _) =
+                coerce_to_expected_wrapper(elab, rhs_e, rhs_ty, Some(elem_ty), range);
+            let (root, root_name, fields, storage_ty) = match storage {
+                AssignPlace::PtrPlace { ptr_e, .. } => {
+                    let e = elab.body.emit_bit_write_ptr(
+                        ptr_e,
+                        &selections,
+                        coerced_rhs,
+                        void_ty,
+                        range,
+                    );
+                    elab.invalidate_address_taken_locals();
+                    return Ok((e, void_ty));
+                }
+                AssignPlace::LocalPlace {
+                    root,
+                    root_name,
+                    fields,
+                    target_ty,
+                } => (root, root_name, fields, target_ty),
+                AssignPlace::BitVecPlace { .. } => unreachable!("nested bit selection"),
+            };
             check_local_mutable(elab, root, &root_name, lhs_span)?;
             if elab
                 .captures
@@ -22421,18 +22488,27 @@ fn commit_assign_place(
             } else {
                 elab.mark_local_written(root);
             }
-            let (coerced_rhs, _) =
-                coerce_to_expected_wrapper(elab, rhs_e, rhs_ty, Some(elem_ty), range);
-            let e = elab.body.emit_bit_assign(
-                root,
-                &fields,
-                storage_ty,
-                start,
-                end,
-                coerced_rhs,
-                void_ty,
-                range,
-            );
+            let e = match selections.as_slice() {
+                [body_ir::BitSelection::Static { start, end }] => elab.body.emit_bit_assign(
+                    root,
+                    &fields,
+                    storage_ty,
+                    *start,
+                    *end,
+                    coerced_rhs,
+                    void_ty,
+                    range,
+                ),
+                _ => elab.body.emit_bit_update(
+                    root,
+                    &fields,
+                    storage_ty,
+                    &selections,
+                    coerced_rhs,
+                    void_ty,
+                    range,
+                ),
+            };
             Ok((e, void_ty))
         }
     }
@@ -23331,11 +23407,12 @@ fn enforce_instantiated_capabilities(
                 let evaled = crate::sigs::normalize_error_result_rec(exec, elab.pt, ne, 0);
                 if let TermData::ValBool(actual) = elab.pool().view(evaled) {
                     if actual != expected {
+                        let pred_str = elab.format_term(se);
                         let diag = elab.emit_error(
                             span,
                             Some(2237),
                             format!(
-                                "requires clause violated: comptime predicate evaluated to `{actual}` (expected `{expected}`)"
+                                "requires clause violated: comptime predicate `{pred_str}` evaluated to `{actual}` (expected `{expected}`)"
                             ),
                         );
                         return Err(ElabError::Failed(diag));
@@ -24327,6 +24404,140 @@ fn check_binary_op_types(
     Ok(())
 }
 
+/// A unique concrete operator input can supply a missing window width
+/// or the expected type for a contextual right operand.
+fn bit_operator_inputs(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    op: OwnedBinOp,
+    plan: BitSelectionPlan,
+) -> ElabResult<Vec<(TypeRef, TypeRef)>> {
+    let comptime = elab.modal.contains(UnitModalFlags::IN_COMPTIME);
+    let Some((trait_id, _, postfix)) = operator_protocol_for_binop(elab.pt.fcu, op, comptime)
+    else {
+        return Ok(Vec::new());
+    };
+    let phase = if comptime {
+        QueryPhase::Comptime
+    } else {
+        QueryPhase::Runtime
+    };
+    let mut qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls);
+    let heads;
+    let head = match plan {
+        BitSelectionPlan::Fixed(_, ty) => fcu_tyres::type_head_key_of_term(elab.pool(), ty.core),
+        BitSelectionPlan::ContextWindow { .. } => {
+            heads = elab
+                .pt
+                .fcu
+                .hir
+                .syntactic_impl_heads_of_kind(trait_id, fcu::TypeHeadKind::PrimitiveBitVec);
+            qctx.extra_candidate_heads = &heads;
+            fcu::TypeHeadKey::new(fcu::TypeHeadKind::Any, 0)
+        }
+    };
+    let mut pairs = Vec::new();
+    for header in
+        fcu_tyres::impl_select::candidate_headers(elab.pt, exec, &qctx, trait_id, head, phase)?
+    {
+        let TermData::Primitive(Primitive::BitVec(width)) = elab.pool().view(header.subject) else {
+            continue;
+        };
+        match plan {
+            BitSelectionPlan::Fixed(_, ty) if header.subject != ty.core => continue,
+            BitSelectionPlan::ContextWindow {
+                max_width,
+                inclusive,
+                ..
+            } if width > max_width || (inclusive && width == 0) => continue,
+            _ => {}
+        }
+        let args = fcu_tyres::decode_impl_clauses(elab.pool(), header.clauses).trait_args;
+        let Some(&rhs) = args.first() else { continue };
+        if fcu_tyres::contains_symbolic_param(elab.pool(), rhs) {
+            continue;
+        }
+        let suffix = match args.get(1) {
+            Some(&arg) => match elab.pool().view(arg) {
+                TermData::ValString(sym) => elab.pool().sym_str(sym),
+                _ => continue,
+            },
+            None => "",
+        };
+        if suffix == postfix.as_str() {
+            pairs.push((
+                TypeRef::from_closed(header.subject),
+                TypeRef::from_closed(rhs),
+            ));
+        }
+    }
+    Ok(pairs)
+}
+
+/// Save a place operand before evaluating the next operand or the RHS.
+fn save_place_input(
+    elab: &mut UnitElab<'_, '_, '_>,
+    input: ExprId,
+    prep: &mut Vec<ExprId>,
+    range: SourceRange,
+) -> ExprId {
+    let ty = elab.body.expr_ty(input);
+    let local = elab.alloc_local(
+        ty,
+        LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
+        u32::MAX,
+        OptSymId::NONE,
+    );
+    prep.push(
+        elab.body
+            .emit_let(local, input, TypeRef::from_closed(TermId::VOID), range),
+    );
+    elab.body.emit_local(local, ty, range)
+}
+
+/// Prepare from the root outward. Only the selected value is read before
+/// invoking the operator. The write will reload the containing storage.
+fn prepare_compound_target(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    place: &mut AssignPlace,
+    prep: &mut Vec<ExprId>,
+    span: SourceSpan,
+    range: SourceRange,
+) -> ElabResult<(ExprId, TypeRef)> {
+    match place {
+        AssignPlace::LocalPlace {
+            root,
+            fields,
+            target_ty,
+            ..
+        } => Ok((
+            emit_local_place_value(exec, elab, *root, fields, *target_ty, range),
+            *target_ty,
+        )),
+        AssignPlace::PtrPlace { ptr_e, elem_ty } => {
+            let ty = elem_ty.unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE));
+            *ptr_e = save_place_input(elab, *ptr_e, prep, range);
+            Ok((elab.body.emit_read_ptr(*ptr_e, ty, range), ty))
+        }
+        AssignPlace::BitVecPlace { base, plan } => {
+            let (value, _) = prepare_compound_target(exec, elab, base, prep, span, range)?;
+            let (mut selection, ty) = plan.resolve(elab, None, span)?;
+            match &mut selection {
+                body_ir::BitSelection::Static { .. } => {}
+                body_ir::BitSelection::Index(i) => *i = save_place_input(elab, *i, prep, range),
+                body_ir::BitSelection::Window { start, end, .. } => {
+                    *start = save_place_input(elab, *start, prep, range);
+                    *end = save_place_input(elab, *end, prep, range);
+                }
+            }
+            *plan = BitSelectionPlan::Fixed(selection, ty);
+            let read = emit_bit_selection(elab, value, selection, ty, range);
+            Ok((read, ty))
+        }
+    }
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn elaborate_assign_op_expr(
@@ -24342,99 +24553,34 @@ fn elaborate_assign_op_expr(
     // Resolve the LHS place ONCE so side-effecting bases/indices (`bump_and_ptr().* += 1`,
     // `a[next_i()] += 1`, `get_ptr().x += 1`, `o.arr[i].x += 1`) are NEVER evaluated twice!
     let lhs_span = file.expr(lhs).span;
-    let place = resolve_assign_place(exec, elab, file, lhs, lhs_span, range)?;
+    let mut place = resolve_assign_place(exec, elab, file, lhs, lhs_span, range)?;
     place.check_read(elab, lhs_span)?;
-    let void_ty = TypeRef::from_closed(TermId::VOID);
-
-    if let AssignPlace::PtrPlace { ptr_e, elem_ty } = place {
-        let elem_ty = elem_ty.unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE));
-        let ptr_ty = TypeRef::new(
-            elab.pool()
-                .intern_term(elab.tid(), &TermKey::Pointer(elem_ty.core)),
-            elem_ty.env,
-        );
-        let tmp_sym = elab.intern_sym("__assign_op_ptr");
-        let tmp_ptr = elab.alloc_local(
-            ptr_ty,
-            LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
-            u32::MAX,
-            OptSymId::some(tmp_sym),
-        );
-        let let_ptr = elab.body.emit_let(tmp_ptr, ptr_e, void_ty, range);
-        let ptr_ref1 = elab.body.emit_local(tmp_ptr, ptr_ty, range);
-        let lhs_e = elab.body.emit_read_ptr(ptr_ref1, elem_ty, range);
-        let r_exp = if is_integer_type(elab.pool(), elem_ty.core)
-            || is_float_type(elab.pool(), elem_ty.core)
-            || matches!(
-                elab.pool().view(elem_ty.core),
-                TermData::Rigid { .. } | TermData::Bound { .. }
-            ) {
-            Some(elem_ty)
-        } else {
-            None
-        };
-        let (rhs_e, rhs_ty) = elaborate_expr(exec, elab, file, rhs, r_exp)?;
-        let lhs_is_prim_num = is_integer_type(elab.pool(), elem_ty.core)
-            || is_float_type(elab.pool(), elem_ty.core)
-            || is_unresolved_binop_term(elab.pool(), elem_ty.core);
-        let rhs_is_prim_num = is_integer_type(elab.pool(), rhs_ty.core)
-            || is_float_type(elab.pool(), rhs_ty.core)
-            || is_unresolved_binop_term(elab.pool(), rhs_ty.core);
-        let bin = if lhs_is_prim_num && rhs_is_prim_num {
-            check_binary_op_types(exec, elab, op, elem_ty, rhs_ty, span)?;
-            emit_binary_op(elab, op, lhs_e, rhs_e, elem_ty, range)
-        } else if let Some((call_e, _)) = try_elaborate_binary_op_via_protocol(
-            exec,
-            elab,
-            file,
-            op,
-            lhs_e,
-            elem_ty,
-            rhs_e,
-            rhs_ty,
-            Some(elem_ty),
-            span,
-            range,
-        )? {
-            call_e
-        } else {
-            check_binary_op_types(exec, elab, op, elem_ty, rhs_ty, span)?;
-            emit_binary_op(elab, op, lhs_e, rhs_e, elem_ty, range)
-        };
-        let ptr_ref2 = elab.body.emit_local(tmp_ptr, ptr_ty, range);
-        let write_e = elab.body.emit_write_ptr(ptr_ref2, bin, void_ty, range);
-        elab.invalidate_address_taken_locals();
-        let blk = elab.body.emit_block(&[let_ptr], write_e, void_ty, range);
-        return Ok((blk, void_ty));
-    }
-
-    let (lhs_e, lhs_ty) = match &place {
-        AssignPlace::LocalPlace {
-            root,
-            fields,
-            target_ty,
-            ..
-        } => (
-            emit_local_place_value(exec, elab, *root, fields, *target_ty, range),
-            *target_ty,
-        ),
-        AssignPlace::BitVecPlace {
-            root,
-            fields,
-            storage_ty,
-            start,
-            end,
-            elem_ty,
-            ..
-        } => {
-            let base_v = emit_local_place_value(exec, elab, *root, fields, *storage_ty, range);
-            let slice_e = elab
-                .body
-                .emit_bit_slice(base_v, *start, *end, *elem_ty, range);
-            (slice_e, *elem_ty)
-        }
-        AssignPlace::PtrPlace { .. } => unreachable!(),
+    let mut prep = Vec::new();
+    let inputs = match &place {
+        AssignPlace::BitVecPlace { plan, .. } => bit_operator_inputs(exec, elab, op, *plan)?,
+        _ => Vec::new(),
     };
+    let rhs_hint = inputs
+        .first()
+        .map(|pair| pair.1)
+        .filter(|ty| inputs.iter().all(|pair| pair.1 == *ty));
+    let mut prepared_rhs = None;
+    if let AssignPlace::BitVecPlace {
+        plan: plan @ BitSelectionPlan::ContextWindow { .. },
+        ..
+    } = &mut place
+    {
+        let (value, ty) = elaborate_expr(exec, elab, file, rhs, rhs_hint)?;
+        let mut subjects = inputs.iter().filter(|pair| pair.1 == ty).map(|pair| pair.0);
+        let context = subjects
+            .next()
+            .filter(|first| subjects.all(|other| other == *first));
+        let (sel, subject) = plan.resolve(elab, context, lhs_span)?;
+        *plan = BitSelectionPlan::Fixed(sel, subject);
+        prepared_rhs = Some((value, ty));
+    }
+    let (lhs_e, lhs_ty) =
+        prepare_compound_target(exec, elab, &mut place, &mut prep, lhs_span, range)?;
     let r_exp = if is_integer_type(elab.pool(), lhs_ty.core)
         || is_float_type(elab.pool(), lhs_ty.core)
         || matches!(
@@ -24443,9 +24589,12 @@ fn elaborate_assign_op_expr(
         ) {
         Some(lhs_ty)
     } else {
-        None
+        rhs_hint
     };
-    let (rhs_e, rhs_ty) = elaborate_expr(exec, elab, file, rhs, r_exp)?;
+    let (rhs_e, rhs_ty) = match prepared_rhs {
+        Some(pair) => pair,
+        None => elaborate_expr(exec, elab, file, rhs, r_exp)?,
+    };
     let lhs_is_prim_num = is_integer_type(elab.pool(), lhs_ty.core)
         || is_float_type(elab.pool(), lhs_ty.core)
         || is_unresolved_binop_term(elab.pool(), lhs_ty.core);
@@ -24455,7 +24604,7 @@ fn elaborate_assign_op_expr(
     let mut bin = if lhs_is_prim_num && rhs_is_prim_num {
         check_binary_op_types(exec, elab, op, lhs_ty, rhs_ty, span)?;
         emit_binary_op(elab, op, lhs_e, rhs_e, lhs_ty, range)
-    } else if let Some((call_e, _call_ty)) = try_elaborate_binary_op_via_protocol(
+    } else if let Some((call_e, call_ty)) = try_elaborate_binary_op_via_protocol(
         exec,
         elab,
         file,
@@ -24468,6 +24617,7 @@ fn elaborate_assign_op_expr(
         span,
         range,
     )? {
+        unify_expected(elab, call_ty, lhs_ty, span)?;
         call_e
     } else {
         check_binary_op_types(exec, elab, op, lhs_ty, rhs_ty, span)?;
@@ -24519,7 +24669,11 @@ fn elaborate_assign_op_expr(
             }
         }
     }
-    commit_assign_place(elab, place, bin, lhs_ty, lhs_span, range)
+    let (write, ty) = commit_assign_place(elab, place, bin, lhs_ty, lhs_span, range)?;
+    if prep.is_empty() {
+        return Ok((write, ty));
+    }
+    Ok((elab.body.emit_block(&prep, write, ty, range), ty))
 }
 
 #[inline(never)]

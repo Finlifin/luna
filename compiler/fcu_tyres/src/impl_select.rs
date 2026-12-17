@@ -287,6 +287,28 @@ fn collect_candidates<E: UnitExecutor>(
     Ok(out)
 }
 
+/// Contextual typing may use agreement among visible input signatures.
+/// These are hints only. The completed call still requires normal selection.
+pub fn candidate_headers<E: UnitExecutor>(
+    pt: &mut PerThread<'_>,
+    exec: &E,
+    qctx: &ImplQueryContext<'_>,
+    trait_id: DeclId,
+    head: TypeHeadKey,
+    phase: QueryPhase,
+) -> Result<Vec<ImplHeaderData>, ElabError> {
+    let mut headers = Vec::new();
+    for candidate in collect_candidates(pt, Some(exec), qctx, trait_id, head)? {
+        if let Some(header) = fetch_impl_header(pt, Some(exec), candidate.decl)?
+            && header.trait_decl == trait_id
+            && phase.satisfied_by(header.phase)
+        {
+            headers.push(header);
+        }
+    }
+    Ok(headers)
+}
+
 fn fetch_impl_header<'fcu, E: UnitExecutor>(
     pt: &mut PerThread<'fcu>,
     exec: Option<&E>,

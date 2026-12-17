@@ -2587,6 +2587,16 @@ pub struct BitSelectionsIter<'a> {
 }
 
 impl<'a> BitSelectionsIter<'a> {
+    /// Runtime operands in evaluation order, excluding static ranges.
+    pub fn operands(self) -> impl Iterator<Item = ExprId> + 'a {
+        self.flat_map(|selection| match selection {
+            BitSelection::Static { .. } => [None, None],
+            BitSelection::Index(index) => [Some(index), None],
+            BitSelection::Window { start, end, .. } => [Some(start), Some(end)],
+        })
+        .flatten()
+    }
+
     #[inline]
     pub const fn new(extra: &'a [u32], start: usize, count: usize) -> Self {
         Self {

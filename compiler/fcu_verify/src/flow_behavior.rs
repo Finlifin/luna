@@ -414,7 +414,6 @@ fn visit_flow_exprs(
             | ExprView::AssignLocal { value, .. }
             | ExprView::AssignPlace { value, .. }
             | ExprView::BitAssign { value, .. }
-            | ExprView::BitUpdate { value, .. }
             | ExprView::AddressOf(value) => stack.push(value),
             ExprView::Block { statements, result } | ExprView::CallPrep { statements, result } => {
                 for s in statements.iter() {
@@ -541,14 +540,24 @@ fn visit_flow_exprs(
             | ExprView::WritePtr {
                 pointer: a,
                 value: b,
-            }
-            | ExprView::BitWritePtr {
-                pointer: a,
-                value: b,
-                ..
             } => {
                 stack.push(a);
                 stack.push(b);
+            }
+            ExprView::BitUpdate {
+                value, selections, ..
+            } => {
+                stack.push(value);
+                stack.extend(selections.operands());
+            }
+            ExprView::BitWritePtr {
+                pointer,
+                value,
+                selections,
+            } => {
+                stack.push(pointer);
+                stack.push(value);
+                stack.extend(selections.operands());
             }
             ExprView::BitWindow { value, start, end } => {
                 stack.push(value);
@@ -706,6 +715,21 @@ fn collect_referenced_locals(body: BodyIrRef<'_>, root: ExprId, out: &mut FxHash
             | ExprView::NamedField { value: a, .. }
             | ExprView::BitSlice { value: a, .. }
             | ExprView::ReadPtr(a) => stack.push(a),
+            ExprView::BitUpdate {
+                value, selections, ..
+            } => {
+                stack.push(value);
+                stack.extend(selections.operands());
+            }
+            ExprView::BitWritePtr {
+                pointer,
+                value,
+                selections,
+            } => {
+                stack.push(pointer);
+                stack.push(value);
+                stack.extend(selections.operands());
+            }
             ExprView::BitWindow { value, start, end } => {
                 stack.push(value);
                 stack.push(start);
@@ -891,7 +915,6 @@ fn expr_may_continue_loop(body: BodyIrRef<'_>, expr: ExprId, target_loop: LocalI
             | ExprView::AssignLocal { value, .. }
             | ExprView::AssignPlace { value, .. }
             | ExprView::BitAssign { value, .. }
-            | ExprView::BitUpdate { value, .. }
             | ExprView::Return(value)
             | ExprView::Discard(value)
             | ExprView::OptionalPresent(value)
@@ -939,8 +962,7 @@ fn expr_may_continue_loop(body: BodyIrRef<'_>, expr: ExprId, target_loop: LocalI
                     stack.push(otherwise);
                 }
             }
-            ExprView::WritePtr { pointer, value }
-            | ExprView::BitWritePtr { pointer, value, .. } => {
+            ExprView::WritePtr { pointer, value } => {
                 stack.push(pointer);
                 stack.push(value);
             }
@@ -959,6 +981,21 @@ fn expr_may_continue_loop(body: BodyIrRef<'_>, expr: ExprId, target_loop: LocalI
             | ExprView::BitConcat(left, right) => {
                 stack.push(left);
                 stack.push(right);
+            }
+            ExprView::BitUpdate {
+                value, selections, ..
+            } => {
+                stack.push(value);
+                stack.extend(selections.operands());
+            }
+            ExprView::BitWritePtr {
+                pointer,
+                value,
+                selections,
+            } => {
+                stack.push(pointer);
+                stack.push(value);
+                stack.extend(selections.operands());
             }
             ExprView::BitWindow { value, start, end } => {
                 stack.push(value);
@@ -2262,6 +2299,81 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
         WalkResult::empty()
     }
 
+    fn walk_bit_selections(
+        &mut self,
+        env: &mut ArithEnv,
+        expr: ExprId,
+        storage: TermId,
+        selections: impl Iterator<Item = body_ir::BitSelection>,
+    ) {
+        let mut width = match self.pt.fcu.pool.view(storage) {
+            TermData::Primitive(Primitive::BitVec(w)) => w,
+            _ => 0,
+        };
+        let mut all_proven = true;
+        for selection in selections {
+            let proven = match selection {
+                body_ir::BitSelection::Static { start, end } => {
+                    width = end.saturating_sub(start);
+                    continue;
+                }
+                body_ir::BitSelection::Index(idx) => {
+                    self.walk_expr(env, idx);
+                    let val =
+                        eval_expr_arith(self.pt.fcu, self.body, env, idx, EvalMode::RuntimeChecked);
+                    let ok = val.interval.lo >= Bound::Finite(0)
+                        && val.interval.hi < Bound::Finite(width as i128);
+                    width = 1;
+                    ok
+                }
+                body_ir::BitSelection::Window {
+                    start,
+                    end,
+                    width: len,
+                } => {
+                    self.walk_expr(env, start);
+                    let lo = eval_expr_arith(
+                        self.pt.fcu,
+                        self.body,
+                        env,
+                        start,
+                        EvalMode::RuntimeChecked,
+                    );
+                    self.walk_expr(env, end);
+                    let hi =
+                        eval_expr_arith(self.pt.fcu, self.body, env, end, EvalMode::RuntimeChecked);
+                    let distance = match (&lo.lin, &hi.lin) {
+                        (Some(l), Some(h)) => h.sub(l).and_then(|d| d.as_constant()),
+                        _ => hi
+                            .interval
+                            .as_exact()
+                            .zip(lo.interval.as_exact())
+                            .and_then(|(h, l)| h.checked_sub(l)),
+                    };
+                    let ok = lo.interval.lo >= Bound::Finite(0)
+                        && hi.interval.hi <= Bound::Finite(width as i128)
+                        && distance == Some(len as i128);
+                    width = len;
+                    ok
+                }
+            };
+            all_proven &= proven;
+            if !proven && !self.in_probe && !env.is_unreachable() {
+                self.clears_no_trap = true;
+                if self.safety_level == SafetyLevel::Verified {
+                    self.emit_error(
+                        expr,
+                        diag_code::UNPROVEN_PREDICATE,
+                        "verified bit selection requires proven bounds and width",
+                    );
+                }
+            }
+        }
+        if all_proven && !self.in_probe && !env.is_unreachable() {
+            self.flow_elisions.set(expr.0);
+        }
+    }
+
     fn walk_expr(&mut self, env: &mut ArithEnv, expr: ExprId) -> WalkResult {
         if expr.is_none() || expr.index() >= self.body.node_count() {
             return WalkResult::empty();
@@ -2903,45 +3015,19 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
 
             ExprView::BitWindow { value, start, end } => {
                 self.walk_expr(env, value);
-                self.walk_expr(env, start);
-                self.walk_expr(env, end);
-                if !self.in_probe && !env.is_unreachable() {
-                    let width = match self.pt.fcu.pool.view(self.body.ty(value).core) {
-                        TermData::Primitive(Primitive::BitVec(w)) => Some(w),
-                        _ => None,
-                    };
-                    let sv = eval_expr_arith(
-                        self.pt.fcu,
-                        self.body,
+                if let TermData::Primitive(Primitive::BitVec(width)) =
+                    self.pt.fcu.pool.view(self.body.ty(expr).core)
+                {
+                    self.walk_bit_selections(
                         env,
-                        start,
-                        EvalMode::RuntimeChecked,
+                        expr,
+                        self.body.ty(value).core,
+                        std::iter::once(body_ir::BitSelection::Window { start, end, width }),
                     );
-                    let ev =
-                        eval_expr_arith(self.pt.fcu, self.body, env, end, EvalMode::RuntimeChecked);
-                    let start_le_end = match (&sv.lin, &ev.lin) {
-                        (Some(ls), Some(le)) => ls
-                            .sub(le)
-                            .is_some_and(|d| env.prove_lin_le_zero(&d) == Some(true)),
-                        _ => sv.interval.hi <= ev.interval.lo,
-                    };
-                    let in_bounds = width.is_some_and(|w| {
-                        sv.interval.lo >= Bound::Finite(0)
-                            && start_le_end
-                            && ev.interval.hi <= Bound::Finite(w as i128)
-                    });
-                    if in_bounds {
-                        self.flow_elisions.set(expr.0);
-                    } else {
-                        self.clears_no_trap = true;
-                        if self.safety_level == SafetyLevel::Verified {
-                            self.emit_error(
-                                expr,
-                                diag_code::UNPROVEN_PREDICATE,
-                                "verified function dynamic bit-vector window bounds cannot be statically proven",
-                            );
-                        }
-                    }
+                } else {
+                    self.walk_expr(env, start);
+                    self.walk_expr(env, end);
+                    self.clears_no_trap = true;
                 }
                 WalkResult::empty()
             }
@@ -3555,18 +3641,40 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 WalkResult::empty()
             }
 
-            ExprView::BitAssign { place, value, .. } | ExprView::BitUpdate { place, value, .. } => {
+            ExprView::BitAssign { place, value, .. } => {
                 self.check_volatile_place(&place, value);
                 self.walk_expr(env, value);
                 env.havoc_local(place.root);
                 WalkResult::empty()
             }
 
-            ExprView::BitWritePtr { pointer, value, .. } => {
+            ExprView::BitUpdate {
+                place,
+                storage_type,
+                selections,
+                value,
+            } => {
+                self.check_volatile_place(&place, value);
+                self.walk_expr(env, value);
+                self.walk_bit_selections(env, expr, storage_type.core, selections);
+                env.havoc_local(place.root);
+                WalkResult::empty()
+            }
+
+            ExprView::BitWritePtr {
+                pointer,
+                value,
+                selections,
+            } => {
                 self.check_volatile_ptr_expr(pointer);
                 self.check_volatile_whole_expr(value);
                 self.walk_expr(env, pointer);
                 self.walk_expr(env, value);
+                let storage = match self.pt.fcu.pool.view(self.body.ty(pointer).core) {
+                    TermData::Pointer(inner) => inner,
+                    _ => TermId::ANY_TYPE,
+                };
+                self.walk_bit_selections(env, expr, storage, selections);
                 self.havoc_address_taken(env);
                 WalkResult::empty()
             }

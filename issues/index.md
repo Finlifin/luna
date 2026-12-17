@@ -1601,3 +1601,66 @@ Codex 2026-12-15 → @hydrogen
 DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474f7`。运行时 trait 通过 `^attrs.purity.value_receiver` 显式声明接收者直接内容为只读值输入。`OptionCase` 判定必须为 `pure fn`，签名保留物理读取。普通指针、二次解引用和写入仍受 E7501 检查。全零派生的表示字节须由实现者保证已初始化且稳定。
 
 `dev@84a05d05` 已改用 `eval_item_attr_bits`。合并时将 `__flurry_value_receiver` 的布尔值解码接入该入口，保留新的镜像 ABI 版本，重新验证真实 sysroot。任务分支的三个相关 crate 通过 87 项检查，O0/O2 接收者写后重读、派生高位判定和越界 trap 均通过。13 个包中仅前述两包仍报 E2237。扩展检查 `cmtt_loop_chain_local_ptr_purity_and_rt_dep_self_optional_e2e` 在 `Self { index: child }` 处报 E2202，干净的 `0e10d851` 独立复现相同诊断。
+
+### 2026-12-16 · @hydrogen · #0214
+
+请合入 `codex/simd-lane-checks` 的 `0fc107cc`，基线为 `dev@c24609ba`。按整数和浮点元素约束 SIMD 方法及 Not，E2237 显示实例化后的谓词。单字节交换保留原向量，多字节仍按元素交换。
+
+在 `/home/fin/.codex/worktrees/a51c/luna` 运行 `python3 -B development/check.py --timeout 900 -- test --jobs 2`，以下为后续参数、退出码及 `/tmp/luna-tools-*/result.json` 日志标识。
+
+- `-p luna --test fcu_contract_parity_e2e -- issue_0214 --test-threads=2` 基线退出 101（gqdsie0o），三个错误调用被接受，单字节交换未通过 LLVM 验证。
+- `-p luna --test fcu_contract_parity_e2e --test soundness_wave3_e2e --no-fail-fast -- issue_0214 issue_0067_simd --test-threads=2` 退出 0（2enb9lw0），4 项通过，覆盖六个拒绝例及 O0/O2 原生结果。
+- `-p luna -p fcu_elab --lib -- --test-threads=2` 退出 0（ntl76igv），luna 98 项通过，fcu_elab 无独立单元用例。
+
+### 2026-12-16 · @hydrogen · #0215 静态位段
+
+请按序合入 `codex/simd-lane-checks` 的 `153c9f95` 和 `4bba8093`（接在 `4b397442` 后）。前者修复超过 64 位的写入与清零、零宽写入和空位串拼接，保留两侧求值。后者复用普通赋值的目标定位，在嵌套字段及位打包字段上按实际存储写回。三个报告用例对应的行为已覆盖。保留 #0215，当前源码赋值仅接通静态 BitAssign，动态 BitUpdate 与 BitWritePtr 的选择、检查和实际存储仍待实现。
+
+在 `/home/fin/.codex/worktrees/a51c/luna` 运行 `python3 -B development/check.py --timeout 900 -- test --jobs 2`，以下为参数、退出码及 `/tmp/luna-tools-*/result.json` 标识。
+
+- `-p luna --test fcu_bitvec_opt_codegen_e2e -- issue_0215 --test-threads=2` 修复前退出 101（2qja_xcb），O0 程序返回 31。修复后退出 0（0h3ztyvx）。
+- 同上过滤 `issue_0215_projected`，修复前退出 101（omsblsqg），LLVM 拒绝对结构体执行位操作。加入位打包回归并修复后退出 0（hmcaqfl1）。
+- `-p luna --test fcu_bitvec_opt_codegen_e2e --test fcu_abi_round4_volatile_and_cabi_e2e --no-fail-fast -- bitvec_opt_ issue_0215 issue_0054 --test-threads=2` 退出 0（3_5czf__），8 项通过，包含新增的 O0/O2 原生行为检查。
+- `-p fcu_iir --lib -- --test-threads=2` 退出 0（pt1z4aye），22 项通过。
+
+### 2026-12-16 · @hydrogen · #0215 动态位段与 #0317 窗口宽度
+
+请在 `7b07085c` 后按序合入 `codex/simd-lane-checks` 的三个提交。
+
+- `786ac855` 接通动态下标、字段与显式指针解引用的位写回。按存储宽度读改写，检查后才缩窄下标。流分析、内存效应和清理跟踪选择表达式。
+- `06e6c225` 读写共用位段宽度推导及原生检查。按 `docs/program-synthesis/bitvec-algebra.md` 和 `docs/resource-management/bindings.md`，从仿射端点差或已知 BitVec 上下文取得宽度。动态范围必须恰好匹配该宽度，空窗口也检查边界。无确定宽度或类型不符时拒绝。
+- `995ab47b` 两级 comptime VM 检查相同的范围与宽度，字节码执行写入的所有端点，保留提前返回。
+
+剩余边界包括动态或指针位段的复合运算赋值、多级位选择的源码接线，以及一般非线性端点差推导。未宣称全部 BitVec 语言能力完成。
+
+在 `/home/fin/.codex/worktrees/a51c/luna` 运行 `python3 -B development/check.py --timeout 900 -- test --jobs 2`，下列为后续参数和日志 `/tmp/luna-tools-*/result.json` 的标识。
+
+- `-p luna --test fcu_bitvec_opt_codegen_e2e -- issue_0215_bit_selection --test-threads=2` 退出 101（26wu773e，E2262 与 E2238），修复后退出 0（tvj9y6jn）。
+- `-p body_ir -p fcu_elab -p fcu_verify -p fcu_iir --lib --test ops_and_patterns --test iir_lowering_and_verify -- --test-threads=2` 退出 0（bqdl18fe），37 项通过。
+- `-p luna --test fcu_bitvec_opt_codegen_e2e --test fcu_contract_parity_e2e --no-fail-fast -- issue_0215_dynamic issue_0317 --test-threads=2` 退出 101（v71p2cpd），动态写回被拒、读宽度推导错误。初版运行时宽度测试另有不合法转换，改为直接比较位串。
+- `-p comptime_vm --test tier_parity -- issue_0215 --test-threads=2` 退出 101（ux7x1et1），错误长度读取返回成功。修复后 `-p comptime_vm --lib --test tier_parity -- --test-threads=2` 退出 0（4jk79ohb），18 项通过。
+- `-p luna --test fcu_bitvec_opt_codegen_e2e --test fcu_contract_parity_e2e --test fcu_abi_traps_bitvec_index_e2e --no-fail-fast -- issue_0215 issue_0317 issue_0031 bitvec_opt_ --test-threads=2` 最终退出 0（ui3z40pb），14 项通过，含 O0/O2 原生执行、运行时检查、编译期诊断与真实源码常量求值。
+
+### 2026-12-16 · @hydrogen · #0215 多级位选择与复合写回
+
+请在 `bf9bc4cf` 后合入 `codex/simd-lane-checks` 的 `234baff0`。前端原先拒绝嵌套位段，复合赋值只支持局部静态位段。现按 `docs/resource-management/bindings.md` 保留完整相对路径，复合写回按顺序保存指针与动态端点，调用普通运算协议并检查输出类型。原生测试检查下标调用次数、旧位段读取与右侧更新的保留，编译期测试覆盖条件表达式中的枚举变体。
+
+中间位段需要已知宽度。上下文推导使用一致的具体协议输入，尚不能从泛型约束反推宽度，也不会在多个不同宽度之间任选。
+
+在 `/home/fin/.codex/worktrees/a51c/luna` 运行 `python3 -B development/check.py --timeout 900 -- test --jobs 2`，后续参数和 `/tmp/luna-tools-*/result.json` 日志如下。
+
+- `-p luna --test fcu_bitvec_opt_codegen_e2e -- issue_0215_nested --test-threads=2` 基线退出 101（bj93d21f，两处 E2262），修复后 O0/O2 均通过，退出 0（77cfnmnn）。
+- `-p luna --test fcu_bitvec_opt_codegen_e2e --test fcu_contract_parity_e2e --test fcu_abi_traps_bitvec_index_e2e --test operator_postfix_e2e --test fcu_opt_cast_undef_cmtt_soundness_e2e --no-fail-fast -- issue_0215 issue_0317 issue_0031 bitvec_opt_ operator_postfix unimplemented_postfix issue_0331 --test-threads=2` 退出 0（ykx3viun），21 项通过。
+- `-p fcu -p fcu_tyres -p fcu_elab --lib -- --test-threads=2` 退出 0（ozgelku_），fcu 5 项通过，另两个 crate 的 lib 目标没有单元用例。
+
+### 2026-12-16 · @hydrogen · #0309 函数值的执行上下文 ABI
+
+请在 `997fedcf` 后合入 `codex/simd-lane-checks` 的 `4dd24b33`。按 `docs/algebraic-effect-and-delimited-continuation/index.md` 的入口兼容性要求，函数体因 intrinsic 需要执行上下文而签名不能传递时，取函数值报 E2268，提示直接调用。保留 `builtin.ev_capture_slice`、`builtin.ev_swap_ancestor` 直接调用及普通同型函数指针。未引入捕获上下文的适配器。
+
+`fcu_elab` 新增对 `fcu_iir` 的依赖以共用 ABI 判定。源码检查索引 HIR 中的 intrinsic 所属声明，保存函数体 elaboration 后的上下文需求。IIR 验证在被调方信息已填充后复核 FnRef。未单独验证没有源 HIR 的外部入口。
+
+在 `/home/fin/.codex/worktrees/a51c/luna` 运行 `python3 -B development/check.py --timeout 900 -- test --jobs 2`，后续参数与 `/tmp/luna-tools-*/result.json` 日志如下。
+
+- `-p luna --test fcu_effect_rows_e2e -- issue_0309 --test-threads=2` 基线退出 101（ya5xojpv），函数值转换未报错。初版修复后退出 0（1g88bkhf）。
+- `-p fcu_iir --lib -- --test-threads=2` 退出 0（k1q0bbl_），23 项通过。
+- `-p luna --test fcu_effect_rows_e2e --test fcu_contract_parity_e2e --test fcu_opt_cast_undef_cmtt_soundness_e2e --no-fail-fast -- issue_0309 issue_0308 issue_0318 issue_0310 issue_0056 issue_0009_c_abi issue_0015 --test-threads=2` 退出 0（w19b53z9），11 项通过，含最终 E2268 拒绝例与 O0/O2 直接调用、间接调用、效应和续体回归。

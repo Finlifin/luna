@@ -2961,6 +2961,7 @@ impl<'a> UnitLowerer<'a> {
             let Some(view) = self.unit.inst_view(id) else {
                 continue;
             };
+            stack.extend(view.bit_selection_operands());
             match view {
                 IirInstView::EffectRequest { .. }
                 | IirInstView::EffectRun { .. }

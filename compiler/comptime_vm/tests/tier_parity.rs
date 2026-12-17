@@ -70,13 +70,12 @@ fn alloc_fn_decl(fcu: &Fcu, name: &str, pure: bool) -> DeclId {
     })
 }
 
-fn assert_tier_parity(
+fn eval_both_tiers(
     fcu: &Fcu,
     exec: &BodyMapExec,
     body: &Arc<BodyIr>,
     args: &[VmVal],
-    expected: TermId,
-) {
+) -> [comptime_vm::VmResult<TermId>; 2] {
     let services = ComptimeServices::new();
 
     // Tier 0
@@ -93,7 +92,7 @@ fn assert_tier_parity(
             &mut diags,
         )
         .with_tier(ExecutionTier::Tier0Only);
-        vm.eval_body_tier0(body, args).expect("Tier 0 eval failed")
+        vm.eval_body_tier0(body, args)
     };
 
     // Tier 1
@@ -112,9 +111,22 @@ fn assert_tier_parity(
             &mut diags,
         )
         .with_tier(ExecutionTier::Tier1Only);
-        vm.eval_body_tier1(&bc, args).expect("Tier 1 eval failed")
+        vm.eval_body_tier1(&bc, args)
     };
 
+    [t0, t1]
+}
+
+fn assert_tier_parity(
+    fcu: &Fcu,
+    exec: &BodyMapExec,
+    body: &Arc<BodyIr>,
+    args: &[VmVal],
+    expected: TermId,
+) {
+    let [t0, t1] = eval_both_tiers(fcu, exec, body, args);
+    let t0 = t0.expect("Tier 0 eval failed");
+    let t1 = t1.expect("Tier 1 eval failed");
     assert_eq!(t0, expected, "Tier 0 result mismatch");
     assert_eq!(t1, expected, "Tier 1 result mismatch");
     assert_eq!(t0, t1, "Tier 0 vs Tier 1 TermId divergence!");
@@ -1723,4 +1735,83 @@ fn issue_0329_entry_binding_survives_parameter_assignment_in_both_tiers() {
         &[VmVal::term(TermId::VAL_FALSE)],
         TermId::VAL_TRUE,
     );
+}
+
+#[test]
+fn issue_0215_checked_bit_windows_in_both_tiers() {
+    let fcu = Fcu::new(1);
+    let exec = BodyMapExec::default();
+    let tid = ThreadId::MAIN;
+    let decl = alloc_fn_decl(&fcu, "checked_windows", true);
+    let word = TypeRef::from_closed(TermId::BV8);
+    let pair = TypeRef::from_closed(
+        fcu.pool
+            .intern_term(tid, &TermKey::Primitive(Primitive::BitVec(2))),
+    );
+    let unit = TypeRef::from_closed(TermId::UNIT);
+    for write in [false, true] {
+        for end in [Some(5), Some(4), Some(9), None] {
+            let mut b = BodyIrBuilder::new(
+                body_ir::AnalUnitId(0),
+                decl,
+                FunctionPhase::Comptime,
+                SafetyLevel::Safe,
+                ContractBoundary::Public,
+                SPAN,
+            );
+            let bits = b.emit_lit_u64(0xA5, word, SPAN);
+            let lo = b.emit_lit_u64(3, TypeRef::from_closed(TermId::U64), SPAN);
+            let hi = match end {
+                Some(n) => b.emit_lit_u64(n, TypeRef::from_closed(TermId::U64), SPAN),
+                None => {
+                    // Returning from the upper bound must skip the selection itself.
+                    let early = b.emit_lit_u64(1, if write { word } else { pair }, SPAN);
+                    b.emit_return(early, TypeRef::from_closed(TermId::NEVER), SPAN)
+                }
+            };
+            let root = if write {
+                let loc =
+                    b.push_local(LocalMeta::new(word, OptSymId::NONE, LocalFlags::MUTABLE, 0));
+                let init = b.emit_let(loc, bits, unit, SPAN);
+                let rhs = b.emit_lit_u64(3, pair, SPAN);
+                let update = b.emit_bit_update(
+                    loc,
+                    &[],
+                    word,
+                    &[body_ir::BitSelection::Window {
+                        start: lo,
+                        end: hi,
+                        width: 2,
+                    }],
+                    rhs,
+                    unit,
+                    SPAN,
+                );
+                let result = b.emit_local(loc, word, SPAN);
+                b.emit_block(&[init, update], result, word, SPAN)
+            } else {
+                b.emit_bit_window(bits, lo, hi, pair, SPAN)
+            };
+            let body = Arc::new(b.finish(root));
+            if end == Some(5) || end.is_none() {
+                let (width, value) = if write { (8, 0xBD) } else { (2, 0) };
+                let value = if end.is_none() { 1 } else { value };
+                let expected = fcu.pool.intern_term(
+                    tid,
+                    &TermKey::ValBitVec {
+                        width,
+                        words: &[value],
+                    },
+                );
+                assert_tier_parity(&fcu, &exec, &body, &[], expected);
+            } else {
+                for result in eval_both_tiers(&fcu, &exec, &body, &[]) {
+                    assert!(
+                        matches!(result, Err(VmError::BitVecError(_))),
+                        "write={write} end={end:?}: {result:?}"
+                    );
+                }
+            }
+        }
+    }
 }

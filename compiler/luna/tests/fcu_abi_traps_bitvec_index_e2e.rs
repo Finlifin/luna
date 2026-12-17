@@ -604,3 +604,41 @@ pub fn main() -> i32 {
 "#;
     assert_runs_with_code_o0_and_o2("0031_comptime_and_runtime_ok", comptime_and_runtime, 0);
 }
+
+#[test]
+fn issue_0317_dynamic_width_must_match_context() {
+    assert_traps_o0_and_o2(
+        "bit_window_width",
+        r#"
+^attrs.compilation.inline_never
+fn read(bits: BitVec<16>, lo: usize, hi: usize) -> BitVec<4> { bits[lo..hi] }
+fn main() -> i32 {
+    if read(0xFFFFu16'bitvec, 3usize, 5usize) == 0b1111 { 1i32 } else { 0i32 }
+}
+"#,
+    );
+    assert_traps_o0_and_o2(
+        "bit_write_width",
+        r#"
+^attrs.compilation.inline_never
+fn patch(p: *BitVec<16>, lo: usize, hi: usize) { p.*[lo..hi] = 0x12u8'bitvec; }
+fn main() -> i32 {
+    var bits = 0u16'bitvec;
+    patch(bits.ref, 1usize, 5usize);
+    0i32
+}
+"#,
+    );
+    assert_traps_o0_and_o2(
+        "bit_empty_oob",
+        r#"
+^attrs.compilation.inline_never
+fn patch(p: *BitVec<16>, i: usize) { p.*[i..i] = 0u8'bitvec[0..0]; }
+fn main() -> i32 {
+    var bits = 0u16'bitvec;
+    patch(bits.ref, 17usize);
+    0i32
+}
+"#,
+    );
+}
