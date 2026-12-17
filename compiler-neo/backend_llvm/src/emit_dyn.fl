@@ -1,0 +1,225 @@
+{-
+    Dispatch uses preselected physical implementations. Slots have an
+    erased receiver pointer followed by typed parameters. A concrete
+    by-value receiver is loaded in the per-method adapter.
+-}
+use backend.LlvmBackendErr;
+use emit_fn.{Value, Writer, convention}
+use luna_base.DeclId;
+use luna_iir.{Call, CodegenMethod, IirInstId}
+use luna_pool.{RawTermTag, TermId}
+use std.prelude.*;
+use types.LlvmTypeKind;
+
+impl:dynamic Writer {
+    fn erased_method(*self, entry: CodegenMethod) -> !LlvmBackendErr String<> {
+        let m = self.module.*;
+        let p = m.pool.*;
+        let name = m.symbol(entry.target);
+        let cc = convention(m.link(entry.target).call_conv);
+        let sig = entry.signature;
+        return error LlvmBackendErr.VerificationFailed while p.tag_of(sig) != RawTermTag.FUNCTION;
+        let n = p.extra_word(sig, 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
+        return error LlvmBackendErr.VerificationFailed while n == 0u32;
+        let ret = m.child(sig, 0usize)!;
+        let out = m.kind(ret)!;
+        let ctx = p.tag_of(ret) == RawTermTag.EFFECT_QUALIFIED;
+        let ty = m.kind(m.child(sig, 2usize)!)!;
+        let mut = m.serial();
+        let adapter = std.fmt.format(".witness{}", mut);
+        var args = String<>.from_str("ptr %receiver");
+        var values = String<>.new();
+        var abi = String<>.new();
+        if ty != .unit_type {
+            abi.push_str(ty.name().as_str());
+            if ty == .pointer {
+                values.push_str("ptr %receiver");
+            } else {
+                std.fmt.format_into(values.ref, "{} %value", ty.name());
+            }
+        }
+        for i in 1usize..n.as(usize) + ctx.select(1usize, 0usize) {
+            let k = if i == n.as(usize) { LlvmTypeKind.pointer } else { m.kind(m.child(sig, 2usize + i)!)! }
+            continue while k == .unit_type;
+            std.fmt.format_into(args.ref, ", {} %a{}", k.name(), i);
+            if not abi.is_empty() {
+                abi.push_str(", ");
+                values.push_str(", ");
+            }
+            abi.push_str(k.name().as_str());
+            std.fmt.format_into(values.ref, "{} %a{}", k.name(), i);
+        }
+        if m.definition(entry.target).is_none() {
+            let prototype = std.fmt.format("declare {}{} @{}({})", cc, out.name(), name.as_str(), abi.as_str());
+            m.declare(prototype.as_str());
+        }
+        std.fmt.format_into(m.globals, "define internal fastcc {} @{}({}) ", out.name(), adapter.as_str(), args.as_str());
+        m.globals.push_str("{\nentry:\n");
+        if ty != .unit_type and ty != .pointer {
+            std.fmt.format_into(m.globals, "  %value = load {}, ptr %receiver, align 1\n", ty.name());
+        }
+        m.globals.push_str("  ");
+        if out != .unit_type {
+            m.globals.push_str("%out = ");
+        }
+        std.fmt.format_into(m.globals, "call {}{} @{}({})\n", cc, out.name(), name.as_str(), values.as_str());
+        if out == .unit_type {
+            m.globals.push_str("  ret void\n");
+        } else {
+            std.fmt.format_into(m.globals, "  ret {} %out\n", out.name());
+        }
+        m.globals.push_str("}\n");
+        adapter
+    }
+
+    fn vtable(*self, iface: DeclId, subject: TermId) -> !LlvmBackendErr Value {
+        let m = self.module.*;
+        let info = m.cfg.*.info.*.ok_or(LlvmBackendErr.UnsupportedIirOp)!;
+        var count = 0usize;
+        var entries = Vec<?CodegenMethod>.new();
+        for i in 0usize..info.methods.len() {
+            let row = info.methods.get(i).unwrap();
+            continue while row.iface != iface;
+            let at = row.slot.as(usize);
+            return error LlvmBackendErr.VerificationFailed while at > info.methods.len() or at == 0usize != row.member.is_none();
+            while entries.len() <= at {
+                entries.push(null);
+            }
+            continue while row.subject != subject;
+            return error LlvmBackendErr.VerificationFailed while entries.get(at).unwrap().is_some();
+            entries.set(at, row);
+            count += 1usize;
+        }
+        return error LlvmBackendErr.UnsupportedIirOp while count == 0usize;
+        var array = String<>.new();
+        for j in 0usize..entries.len() {
+            if j != 0usize {
+                array.push_str(", ");
+            }
+            if entries.get(j).unwrap() is method? do {
+                let name = self.erased_method(method)!;
+                std.fmt.format_into(array.ref, "ptr @{}", name.as_str());
+            } else {
+                return error LlvmBackendErr.VerificationFailed while j != 0usize;
+                array.push_str("ptr null");
+            }
+        }
+        let id = m.serial();
+        std.fmt.format_into(m.globals, "@.vtable{} = private constant [{} x ptr] [{}]\n", id, entries.len(), array.as_str());
+        self.instruction(.pointer, std.fmt.format("freeze ptr @.vtable{}", id))
+    }
+
+    fn dyn_cast(*self, id: IirInstId, c: Call) -> !LlvmBackendErr Value {
+        let u = self.unit.*;
+        let m = self.module.*;
+        let base = c.bindings.start_usize();
+        return error LlvmBackendErr.UnsupportedIirOp while c.bindings.len != 4u32 or c.arguments.len() != 1usize;
+        let core = TermId.from_raw(u.extra_slice()[base + 1usize].*).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let arg = u.input(c.arguments, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let by_pointer = u.extra_slice()[base + 3usize].* != 0u32;
+        let data = if by_pointer { self.visit(arg)! } else { self.address(arg)! }
+        return error LlvmBackendErr.VerificationFailed while data.ty != .pointer;
+        let table = self.vtable(c.target, core)!;
+        let value = self.put(self.number(self.kind(id)!, 0u64), data, 0u32, false)!;
+        self.put(value, table, m.bits(), false)
+    }
+
+    fn dyn_call(*self, id: IirInstId, c: Call) -> !LlvmBackendErr Value {
+        let m = self.module.*;
+        let u = self.unit.*;
+        let info = m.cfg.*.info.*.ok_or(LlvmBackendErr.UnsupportedIirOp)!;
+        let base = c.bindings.start_usize();
+        return error LlvmBackendErr.VerificationFailed while c.bindings.len_usize() < c.arguments.len() + 2usize;
+        let iface = DeclId.new(u.extra_slice()[base + 1usize].*).ok_or(LlvmBackendErr.VerificationFailed)!;
+        var slot = 0u32;
+        for i in 0usize..info.methods.len() {
+            let entry = info.methods.get(i).unwrap();
+            continue while entry.iface != iface or entry.member != c.target;
+            return error LlvmBackendErr.VerificationFailed while slot != 0u32 and slot != entry.slot;
+            slot = entry.slot;
+        }
+        return error LlvmBackendErr.UnsupportedIirOp while slot == 0u32;
+        let receiver = self.visit(u.input(c.arguments, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!)!;
+        let data = self.take(receiver, 0u32, .pointer)!;
+        let table = self.take(receiver, m.bits(), .pointer)!;
+        let addr = self.instruction(.pointer, std.fmt.format("getelementptr ptr, ptr %v{}, i32 {}", table.id, slot));
+        let fnptr = self.load(.pointer, addr.id);
+        var args = Vec<Value>.new();
+        for i in 1usize..c.arguments.len() {
+            args.push(Value.EMPTY);
+        }
+        for i in 1usize..c.arguments.len() {
+            let flags = u.extra_slice()[base + i + 2usize].*;
+            let target = (flags / 256u32).as(usize);
+            return error LlvmBackendErr.VerificationFailed while target >= args.len();
+            let child = u.input(c.arguments, i).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let value = if flags % 4u32 == 0u32 { self.visit(child)! } else { self.address(child)! }
+            args.set(target, value);
+        }
+        let k = self.kind(id)!;
+        var expr = std.fmt.format("call fastcc {} %v{}(ptr %v{}", k.name(), fnptr.id, data.id);
+        for i in 0usize..args.len() {
+            let arg = args.get(i).unwrap();
+            continue while arg.ty == .unit_type;
+            std.fmt.format_into(expr.ref, ", {} %v{}", arg.ty.name(), arg.id);
+        }
+        if m.pool.*.tag_of(self.core(id)!) == RawTermTag.EFFECT_QUALIFIED {
+            return error LlvmBackendErr.VerificationFailed while self.ctx.* == 0u32;
+            std.fmt.format_into(expr.ref, ", ptr %v{}", self.ctx.*);
+        }
+        expr.push_str(")");
+        self.instruction(k, expr)
+    }
+}
+
+use backend.LlvmBackend;
+use luna_base.{Digest128, Digest256, ExtraSlice, ItemRelSpan, StringPool}
+use luna_iir.{CguPlan, CodegenDecl, CodegenInfo, IirUnit, PhysicalCodegenKey, RawIirOp}
+use luna_pool.{PoolLayoutWorld, RuntimeEnvId, SemanticPool, TypeId}
+
+test dynamic_method_loads_data_from_an_erased_receiver {
+    var pool = SemanticPool<>.new();
+    var strings = StringPool<>.new();
+    var info = CodegenInfo { strings: strings.ref, declarations: Vec<CodegenDecl>.new(), fields: Vec<TermId>.new(), digest: Digest256.ZERO }
+    var u = emit_data.test_unit(pool.ref);
+    let iface = DeclId.new(1u32).unwrap();
+    let member = DeclId.new(2u32).unwrap();
+    let target = PhysicalCodegenKey {
+        decl: DeclId.new(3u32).unwrap(),
+        erased_abi_args: Digest128.ZERO,
+        env_abi_kind: .zero_default_alloc,
+        dispatch_hash: Digest128.ZERO,
+    }
+    let ty = TermId.TY_U32;
+    let object = pool.alloc_term(RawTermTag.TRAIT_OBJECT_NULLARY, iface.raw_u32());
+    let words = [ty.raw_u32(), 1u32, ty.raw_u32(), 2u32];
+    let signature = pool.intern(RawTermTag.FUNCTION, 0u32, words.as_slice());
+    info.methods.push(CodegenMethod { iface: iface, member: member, subject: ty, target: target, signature: signature, slot: 1u32 });
+    let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
+    let env = RuntimeEnvId.EMPTY;
+    let a = u.append(RawIirOp.LIT_U64, 39u64, u.return_ty, env, span);
+    let values = [a];
+    let cast = [iface.raw_u32(), ty.raw_u32(), 0u32, 0u32];
+    let encoded = u.encode(values.as_slice(), cast.as_slice());
+    let subject = u.append(RawIirOp.DYN_CAST, encoded, TypeId.from_term(pool.ref, object).unwrap(), env, span);
+    let args = [subject];
+    let method = [member.raw_u32(), iface.raw_u32(), 1u32];
+    let call = u.encode(args.as_slice(), method.as_slice());
+    u.root = u.append(RawIirOp.DYN_CALL, call, u.return_ty, env, span);
+    var units = Vec<IirUnit<>>.new();
+    units.push(u);
+    let backend = LlvmBackend.open().unwrap();
+    var cfg = tests.config(0u8, .native_object);
+    cfg.info = info.ref;
+    let plan = CguPlan.build(units, cfg);
+    var world = PoolLayoutWorld<>.new(pool.ref);
+    for j in 0u8..2u8 {
+        cfg.opt_level = j * 2u8;
+        let m = emit.Program { cgu: plan.groups[0usize], pool: pool.ref, cfg: cfg.ref, world: world.ref }
+        var body = std.fmt.format("define fastcc i32 @{}(i32 %x) ", m.symbol(target));
+        body.push_str("{\n %a = add i32 %x, 3\n ret i32 %a\n}\n");
+        let obj = backend.compile_cgu(plan.groups[0usize], pool.ref, cfg.ref).unwrap();
+        let companion = backend.compile(body.as_str(), cfg.ref).unwrap();
+        std.panic.assert_eq(tests.run(obj.as_slice(), .runtime = companion.as_slice()), 42i32);
+    }
+}

@@ -67,6 +67,8 @@ struct Writer {
 
     impl use @emit_drop.drops;
     impl use @emit_calls.calls;
+    impl use @emit_intrinsics.intrinsics;
+    impl use @emit_dyn.dynamic;
     impl use @emit_globals.globals;
     impl use @emit_patterns.patterns;
     impl use @emit_bits.bits;
@@ -396,6 +398,9 @@ impl Writer {
             .drop_trait_object(d) => self.drop_site(id, d, true)!,
             .drop_call_ptr(d) => self.drop_ptr(id, d)!,
             .call_direct(c) => self.direct(id, c)!,
+            .intrinsic(c) => self.intrinsic(id, c)!,
+            .dyn_cast(c) => self.dyn_cast(id, c)!,
+            .dyn_call(c) => self.dyn_call(id, c)!,
             .effect_handle(h) => self.handle(id, h)!,
             .effect_request(r) => self.request(id, r)!,
             .effect_resume(t) => self.resume_effect(id, t)!,
@@ -409,7 +414,6 @@ impl Writer {
                 self.trap();
                 Value.EMPTY
             },
-            _ => error LlvmBackendErr.UnsupportedIirOp,
         }
     }
 }

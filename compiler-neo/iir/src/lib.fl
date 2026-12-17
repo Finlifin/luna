@@ -10,8 +10,11 @@ pub use pipeline.{
     CodegenConfig,
     CodegenDecl,
     CodegenInfo,
+    CodegenIntrinsic,
+    CodegenMethod,
     DebugLevel,
     IirVerifyErr,
+    IntrinsicOperation,
     LtoMode,
     run_iir_opt_passes,
 }

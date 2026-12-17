@@ -35,6 +35,7 @@ impl:patterns Writer {
             op == RawPatOp.BINDING or op == RawPatOp.OBSERVE => {
                 self.pattern(self.child_pattern(hi, id)!, v, t, fail, depth + 1u32)!;
                 self.store(self.slot(lo.as(usize))!, v);
+                self.set_live(lo.as(usize), true);
             },
             op == RawPatOp.LIT_INLINE or op == RawPatOp.LIT_TERM => {
                 let expected = if op == RawPatOp.LIT_INLINE {

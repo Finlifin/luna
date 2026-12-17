@@ -105,6 +105,7 @@ impl:control Writer {
                     let data = unit.pattern_data(local_pattern).ok_or(LlvmBackendErr.VerificationFailed)!;
                     let local = data'bitvec[0..32].as(u32).as(usize);
                     self.store(self.slot(local)!, input);
+                    self.set_live(local, true);
                     self.jump(base + next.index().as(u32));
                 },
                 .switch_tag { implementation, domain, targets, fallback } => {

@@ -255,6 +255,10 @@ impl:drops Writer {
             let data = thunk.load(.pointer, target.id);
             let table = thunk.load(.pointer, thunk.at_offset(target.id, m.bits() / 8u32));
             let code = thunk.load(.pointer, table.id);
+            let invoke = thunk.fresh();
+            let needed = thunk.instruction(.integer(1u32), std.fmt.format("icmp ne ptr %v{}, null", code.id));
+            thunk.branch(needed, invoke, done);
+            thunk.mark(invoke);
             std.fmt.format_into(thunk.text.ref, "  call fastcc void %v{}(ptr %v{})\n", code.id, data.id);
         } else {
             let key = u.callee_for(id).ok_or(LlvmBackendErr.UnsupportedIirOp)!;

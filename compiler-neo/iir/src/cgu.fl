@@ -55,6 +55,28 @@ fn digest(group: *CguUnit<>, cfg: CodegenConfig, backend: Digest128) -> Digest25
     if cfg.info is data? do {
         let stamp = data.digest.*.bytes;
         hash.write_bytes(stamp.as_slice());
+        hash.write_u64(data.methods.len().as(u64));
+        for i in 0usize..data.methods.len() {
+            let row = data.methods.get(i).unwrap();
+            hash.write_u32(row.iface.raw_u32());
+            hash.write_u32(if row.member is member? do { member.raw_u32() } else { u32.MAX });
+            hash.write_u32(row.slot);
+            hash.write_u32(row.subject.raw_u32());
+            hash.write_u32(row.signature.raw_u32());
+            hash.write_u32(row.target.decl.raw_u32());
+            hash.write_str(row.target.env_abi_kind'tag_name);
+            let args = row.target.erased_abi_args.bytes;
+            let dispatch = row.target.dispatch_hash.bytes;
+            hash.write_bytes(args.as_slice());
+            hash.write_bytes(dispatch.as_slice());
+        }
+        hash.write_u64(data.intrinsics.len().as(u64));
+        for i in 0usize..data.intrinsics.len() {
+            let row = data.intrinsics.get(i).unwrap();
+            hash.write_u32(row.family.raw_u32());
+            hash.write_u32(row.variant);
+            hash.write_str(row.operation'tag_name);
+        }
     }
     hash.write_str(cfg.lto'tag_name);
     hash.write_str(cfg.debug'tag_name);
