@@ -5,8 +5,8 @@
     plan. A declaration read guard pins the input during the copy.
 -}
 use exprs.{Expressions, ty}
-use luna_base.{DeclId, ItemRelSpan, SymId}
-use luna_body_ir.{BodyIr, BodyIrBuilder, BodyOperand, ExprId, LocalIdx, PatId, RawOp, RawPatOp, pack2, pack_sub}
+use luna_base.{DeclId, ExtraSlice, ItemRelSpan, SymId}
+use luna_body_ir.{BodyExprView, BodyIr, BodyIrBuilder, BodyOperand, ExprId, LocalIdx, PatId, RawOp, RawPatOp, pack2, pack_sub}
 use luna_comptime.{CodePort, CodeWitness, ComptimeErr, SplicePlan, VmBudget, comptime_host_observe, comptime_side_effect, eval_code}
 use luna_fcu.{Fcu, PerThread}
 use luna_hir.HirNode;
@@ -148,10 +148,10 @@ impl Remap {
         self.depth.* += 1usize;
         let src = self.source.*;
         let op = src.op_of(id).ok_or(ElabErr.InvalidExpression)!;
-        let data = src.raw_data_of(id).unwrap();
         let t = src.ty_of(id).unwrap();
-        let out = self.emit(op, data, t)!;
+        let result = self.emit(id, op, t);
         self.depth.* -= 1usize;
+        let out = result!;
         self.cache[id.index()].* = out;
         out
     }
@@ -161,76 +161,131 @@ impl Remap {
         self.copy_node(raw)!.raw_u32()
     }
 
-    fn emit(*self, op: RawOp, data: u64, t: TypeRef) -> !ElabErr ExprId {
-        let lo = data'bitvec[0..32].as(u32);
-        let hi = data'bitvec[32..64].as(u32);
-        let tag = op.raw;
-        let mapped = when {
-            tag <= RawOp.LIT_PENDING_NUM.raw
-                or (tag >= RawOp.FUNCTION.raw and tag <= RawOp.STAGED_VALUE.raw)
-                or op == RawOp.OPTIONAL_ABSENT
-                or op == RawOp.VARIANT_UNIT => data,
-            op == RawOp.LOCAL or op == RawOp.CONTINUE => self.local(lo)!.as(u64),
-            op == RawOp.LET or op == RawOp.ASSIGN_LOCAL or op == RawOp.LOOP => pack2(self.local(lo)!, self.child(hi)!),
-            op == RawOp.BREAK => {
-                let value = if hi == 0u32 { 0u32 } else { self.child(hi - 1u32)! + 1u32 }
-                pack2(self.local(lo)!, value)
+    fn moved(*self, id: ExprId) -> !ElabErr u32 = self.copy_node(id.raw_u32())!.raw_u32();
+
+    fn maybe(*self, id: ?ExprId) -> !ElabErr u32 {
+        let e? = id else { return u32.MAX; }
+        self.moved(e)
+    }
+
+    fn emit(*self, id: ExprId, op: RawOp, t: TypeRef) -> !ElabErr ExprId {
+        let src = self.source.*;
+        let view = BodyExprView<.body = src> { id: id }
+        let mapped: u64 = view match {
+            .invalid or .other(_) => return error ElabErr.InvalidExpression,
+            .unit_val => 0u64,
+            .constant(
+                c,
+            ) =>
+                c match {
+                    .boolean(b) => b.select(1u64, 0u64),
+                    .character(ch) => ch.as(u64),
+                    .signed(n) => n'bitvec.as(u64),
+                    .float_bits { op: _, bits } or .unsigned(bits) => bits,
+                    .text(s) or .symbol(s) => s.raw_u32().as(u64),
+                    .term(term) => term.raw_u32().as(u64),
+                    .function(d) => d.raw_u32().as(u64),
+                    .type_value(v) or .comptime_value(v) or .staged_value(v) => pack2(v.core.raw_u32(), v.env.raw_u32()),
+                    .present(child) => self.moved(child)!.as(u64),
+                    .absent => 0u64,
+                    .pending { flags: _, spelling: _ } => return error ElabErr.InvalidExpression,
+                },
+            .local_read(slot) => self.local(slot.raw_u32())!.as(u64),
+            .local_write(
+                change,
+            ) =>
+                change match {
+                    .bind { local, value } or .assign { local, value } => pack2(self.local(local.raw_u32())!, self.moved(value)!),
+                    _ => return error ElabErr.Unsupported,
+                },
+            .control_flow(
+                flow,
+            ) =>
+                flow match {
+                    .block { op: _, statements, result } => {
+                        var fields = Vec<BodyOperand>.new();
+                        fields.push(.word(statements.len));
+                        self.append_children(statements, fields.ref)!;
+                        return self.packet(op, .word(self.maybe(result)!), fields.as_slice(), t);
+                    },
+                    .branch { condition, yes, no } => {
+                        let check = self.copy_node(condition.raw_u32())!;
+                        let fields = [BodyOperand.expr(self.copy_node(yes.raw_u32())!), BodyOperand.word(self.maybe(no)!)];
+                        return self.packet(op, .expr(check), fields.as_slice(), t);
+                    },
+                    .cycle { label, body } => pack2(self.local(label.raw_u32())!, self.moved(body)!),
+                    .leave { label, value } => {
+                        let high = if value is e? do { self.moved(e)! + 1u32 } else { 0u32 }
+                        pack2(self.local(label.raw_u32())!, high)
+                    },
+                    .repeat(label) => self.local(label.raw_u32())!.as(u64),
+                    .ret(value) => self.maybe(value)!.as(u64),
+                    .scope { op: _, child } => self.moved(child)!.as(u64),
+                    _ => return error ElabErr.Unsupported,
+                },
+            .arithmetic(
+                a,
+            ) =>
+                a match {
+                    .unary { op: _, value } => self.moved(value)!.as(u64),
+                    .binary { op: _, left, right } => pack2(self.moved(left)!, self.moved(right)!),
+                    .convert { conversion, value } => pack_sub(conversion, self.moved(value)!),
+                    _ => return error ElabErr.Unsupported,
+                },
+            .aggregate(
+                a,
+            ) =>
+                a match {
+                    .field { op: _, value, index } => pack2(self.moved(value)!, index),
+                    .named { value, name } => pack2(self.moved(value)!, name.raw_u32()),
+                    .sequence { op: _, items } => {
+                        var words = Vec<BodyOperand>.new();
+                        self.append_children(items, words.ref)!;
+                        return self.packet(op, .word(items.len), words.as_slice(), t);
+                    },
+                    .record { decl, fields } => {
+                        var words = Vec<BodyOperand>.new();
+                        words.push(.word(fields.len));
+                        self.append_children(fields, words.ref)!;
+                        return self.packet(op, .decl(decl), words.as_slice(), t);
+                    },
+                    .variant { decl, index, fields } => {
+                        if op == RawOp.VARIANT_UNIT {
+                            return self.dest.*.push_expr(op, pack2(decl.raw_u32(), index), t, .span = self.span.*);
+                        }
+                        var words = Vec<BodyOperand>.new();
+                        words.push(.word(index));
+                        words.push(.word(fields.len));
+                        self.append_children(fields, words.ref)!;
+                        return self.packet(op, .decl(decl), words.as_slice(), t);
+                    },
+                    _ => return error ElabErr.Unsupported,
+                },
+            .call(.simple { callee, arguments }) => {
+                let target = self.copy_node(callee.raw_u32())!;
+                var words = Vec<BodyOperand>.new();
+                words.push(.word(arguments.len));
+                self.append_children(arguments, words.ref)!;
+                return self.packet(op, .expr(target), words.as_slice(), t);
             },
-            op == RawOp.OPTIONAL_PRESENT
-                or op == RawOp.EFFECT_RESUME
-                or (tag >= RawOp.RETURN.raw and tag <= RawOp.UNSAFE_SCOPE.raw)
-                or op == RawOp.INT_NEG
-                or op == RawOp.FLOAT_NEG
-                or op == RawOp.NOT
-                or op == RawOp.ADDRESS_OF
-                or op == RawOp.READ_PTR
-                or op == RawOp.ERROR_PROPAGATE => self.child(lo)!.as(u64),
-            op == RawOp.ERROR_CONVERT or op == RawOp.UNARY_CONV => pack_sub(lo.as(u8), self.child(hi)!),
-            tag >= RawOp.FIELD.raw and tag <= RawOp.NAMED_FIELD.raw => pack2(self.child(lo)!, hi),
-            (tag >= RawOp.INT_ADD.raw and tag <= RawOp.OR.raw)
-                or op == RawOp.BIT_INDEX
-                or op == RawOp.BIT_CONCAT
-                or op == RawOp.INDEX => pack2(self.child(lo)!, self.child(hi)!),
-            else => return self.packet(op, lo, hi.as(usize), t),
+            .memory(.unary { op: _, value }) => self.moved(value)!.as(u64),
+            .memory(.index { value, index }) => pack2(self.moved(value)!, self.moved(index)!),
+            .error_op(.convert { conversion, value }) => pack_sub(conversion, self.moved(value)!),
+            .error_op(.propagate(value)) => self.moved(value)!.as(u64),
+            .effect_op(.resume_with(value)) => self.moved(value)!.as(u64),
+            _ => return error ElabErr.Unsupported,
         }
         self.dest.*.push_expr(op, mapped, t, .span = self.span.*)
     }
 
-    fn packet(*self, op: RawOp, lo: u32, at: usize, t: TypeRef) -> !ElabErr ExprId {
-        var words = Vec<BodyOperand>.new();
-        var low = lo;
-        when {
-            op == RawOp.BLOCK or op == RawOp.CALL_PREP or op == RawOp.CALL_SIMPLE or op == RawOp.RECORD => {
-                if op != RawOp.RECORD {
-                    low = self.child(lo)!;
-                }
-                let count = self.extra(at)!;
-                words.push(.word(count));
-                for i in 0usize..count.as(usize) {
-                    words.push(.expr(self.copy_node(self.extra(at + 1usize + i)!)!));
-                }
-            },
-            op == RawOp.IF => {
-                low = self.child(lo)!;
-                words.push(.expr(self.copy_node(self.extra(at)!)!));
-                words.push(.word(self.child(self.extra(at + 1usize)!)!));
-            },
-            op == RawOp.TUPLE or op == RawOp.ARRAY or op == RawOp.ANON_RECORD => {
-                for i in 0usize..lo.as(usize) {
-                    words.push(.expr(self.copy_node(self.extra(at + i)!)!));
-                }
-            },
-            op == RawOp.VARIANT => {
-                let count = self.extra(at + 1usize)!;
-                words.push(.word(self.extra(at)!));
-                words.push(.word(count));
-                for i in 0usize..count.as(usize) {
-                    words.push(.expr(self.copy_node(self.extra(at + 2usize + i)!)!));
-                }
-            },
-            else => return error ElabErr.Unsupported,
+    fn append_children(*self, items: ExtraSlice, words: *Vec<BodyOperand>) -> !ElabErr void {
+        for i in items.start_usize()..items.end_usize() {
+            words.push(.expr(self.copy_node(self.extra(i)!)!));
         }
-        self.dest.*.packet_expr(op, .word(low), words.as_slice(), t, .span = self.span.*)! {
+    }
+
+    fn packet(*self, op: RawOp, key: BodyOperand, fields: Slice<BodyOperand>, t: TypeRef) -> !ElabErr ExprId {
+        self.dest.*.packet_expr(op, key, fields, t, .span = self.span.*)! {
             _ => return error ElabErr.InvalidExpression,
         }
     }

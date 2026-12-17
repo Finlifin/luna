@@ -389,3 +389,21 @@ test enum_and_stable_variant_view_domains_are_reused {
     let unstable = program(partial, code.ref, .builtin_protocols = true);
     std.panic.assert(unstable matches error ElabErr.NotExhaustive);
 }
+
+test spliced_branch_relocates_its_blocks_and_typed_children {
+    var code = 0u16;
+    let body =
+        program(
+            "comptime fn choose() -> <x: u32 |- u32> { '(if x > 1u32 { x + 1u32 } else { x }) } fn run(n:u32) -> u32 { ~[x = n]<choose()> }",
+            code.ref,
+        )
+            .unwrap();
+    std.panic.assert(contains(body.ref, RawOp.IF));
+    std.panic.assert(contains(body.ref, RawOp.INT_ADD));
+    std.panic.assert(not contains(body.ref, RawOp.SPLICE_EXPR));
+    let ptr = body.ref;
+    for i in 0usize..ptr.expr_count() {
+        let v = luna_body_ir.BodyExprView<.body = ptr> { id: luna_body_ir.ExprId.new(i.as(u32)).unwrap() }
+        std.panic.assert(not (v matches .invalid or .other(_)));
+    }
+}
