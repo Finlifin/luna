@@ -3,8 +3,8 @@
     are local to the resolver session, while the FCU may already own a
     mounted prefix. Only dense IDs can escape into semantic products.
 -}
-use luna_base.{DeclId, ExtraSlice}
-use luna_hir.{FileHir, HirItemId, HirOwnerRecord}
+use luna_base.{DeclId, DiagSpan, ExtraSlice}
+use luna_hir.{FileHir, HirItemId, HirNodeId, HirOwnerRecord}
 use std.prelude.*;
 
 pub struct UnitInput {
@@ -24,6 +24,8 @@ impl UnitInput {
         return null while index >= self.range.len_usize();
         DeclId.new(self.range.start + index.as(u32))
     }
+
+    pub fn span(self, id: HirNodeId) -> DiagSpan = self.hir.diag_span(id).unwrap();
 
     pub fn owner(self, id: DeclId) -> ?HirOwnerRecord {
         let raw = id.raw_u32();

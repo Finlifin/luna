@@ -178,6 +178,7 @@ where
                 self.stack[top].next.* += 1usize;
                 if frame.tag == AstTag.file_scope and frame.next < self.ast.*.top_levels().len() {
                     self.origin.* = self.ast.*.top_levels()[frame.next].byte_start.*;
+                    self.hir.*.origins.try_push((self.hir.*.node_count(), self.origin.*))!;
                 }
                 self.enter(child, frame.scope, frame.decl.or_opt(frame.parent), frame.generic)!;
                 continue;

@@ -527,3 +527,17 @@ test local_container_bodies_keep_their_member_identity {
     std.panic.assert_eq(a.header_hash, b.header_hash);
     std.panic.assert(a.body_hash != b.body_hash);
 }
+
+test diagnostics_recover_byte_offsets_across_postorder_item_ranges {
+    var strings = StringPool<>.new();
+    let prefix = "-- 文\nfn one() -> u32 { 1u32 }\n\n";
+    let tail = "fn two() -> u32 { 2u32 }";
+    var source = String<>.from_str(prefix);
+    source.push_str(tail);
+    let hir = build(source.as_str(), strings.ref);
+    let second = hir.owners_slice()[1usize].*;
+    let node = hir.diag_span(second.node).unwrap();
+    std.panic.assert_eq(node.start, prefix.len().as(u32));
+    let block = hir.diag_span(second.body.unwrap()).unwrap();
+    std.panic.assert_eq(source.as_str().slice(block.start.as(u64), block.end().as(u64)).unwrap(), "{ 2u32 }");
+}

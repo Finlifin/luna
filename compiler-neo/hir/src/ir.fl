@@ -11,7 +11,7 @@
     - 分离 Stage-5 `header_hash` 与 `body_hash` 并在 `is_transparent_body` 标记不透明/透明体分流。
 -}
 use graph.{HirNodeId, HirTakeView, Link}
-use luna_base.{DeclId, Digest128, ExtraSlice, FnModifiers, ItemRelSpan, ModuleId, PackageId, SymId, Visibility}
+use luna_base.{DeclId, DiagSpan, Digest128, ExtraSlice, FnModifiers, ItemRelSpan, ModuleId, PackageId, SymId, Visibility}
 use soa_kit.{SoaRecord, SoaVec}
 use source_map.FileId;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
@@ -352,6 +352,9 @@ where
     pub file: FileId,
     pub module: ModuleId,
     root: ?HirNodeId,
+
+    -- Postorder nodes for one top-level item occupy a contiguous interval.
+    origins: Vec<Tuple<usize, u32>, .A = A, .allocator = allocator>,
     nodes: SoaVec<Link, .A = A, .allocator = allocator>,
     views: Vec<HirTakeView, .A = A, .allocator = allocator>,
     other_spans: Vec<ItemRelSpan, .A = A, .allocator = allocator>,
@@ -383,6 +386,7 @@ where
             file: file,
             module: module,
             root: null,
+            origins: Vec<Tuple<usize, u32>, .A = A, .allocator = alloc>.new(),
             nodes: SoaVec<Link, .A = A, .allocator = alloc>.new(),
             views: Vec<HirTakeView, .A = A, .allocator = alloc>.new(),
             other_spans: Vec<ItemRelSpan, .A = A, .allocator = alloc>.new(),
@@ -393,6 +397,31 @@ where
             expr_spans: Vec<ItemRelSpan, .A = A, .allocator = alloc>.new(),
             pat_spans: Vec<ItemRelSpan, .A = A, .allocator = alloc>.new(),
         }
+    }
+
+    pub fn diag_span(*self, id: HirNodeId) -> ?DiagSpan {
+        let rel = self.node(id)?.span;
+        var lo = 0usize;
+        var hi = self.origins.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2usize;
+            let (first, _) = self.origins.get(mid)?;
+            if first <= id.index() {
+                lo = mid + 1usize;
+            } else {
+                hi = mid;
+            }
+        }
+        var origin = 0u32;
+        if lo > 0usize and self.root.* != id {
+            let (_, offset) = self.origins.get(lo - 1usize)?;
+            origin = offset;
+        }
+        if rel.is_expansion() {
+            return DiagSpan.new(self.file.*, origin, 0u32, .expansion = rel.expansion_id());
+        }
+        let (start, length) = rel.to_file_range(origin)?;
+        DiagSpan.new(self.file.*, start, length)
     }
 
     pub fn owner_count(*self) -> usize = self.owners.len();
