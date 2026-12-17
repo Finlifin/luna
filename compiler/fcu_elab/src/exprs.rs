@@ -17057,6 +17057,14 @@ fn finish_decl_call_with_positionals(
         // to the runtime representation. This covers named, positional,
         // inferred and defaulted inputs at the same binding boundary.
         if pd.sort == Sort::ComptimeValue && !elab.undo.in_speculative_probe() {
+            if tr.core == TermId::ANY_TYPE {
+                let diag = elab.emit_error(
+                    span,
+                    Some(2202),
+                    format!("cannot infer required comptime input #{}", idx + 1),
+                );
+                return Err(ElabError::Failed(diag));
+            }
             let domain = subst_term(elab.pool(), elab.tid(), pd.domain, 0, &frozen_core_inputs);
             crate::sigs::validate_term_matches_domain(
                 elab.pt, elab.file, span, elab.unit, tr.core, domain,

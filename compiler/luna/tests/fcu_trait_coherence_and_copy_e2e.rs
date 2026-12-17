@@ -1032,3 +1032,36 @@ fn main() -> i32 { if flag(true) { read(42) } else { 0 } }
         assert!(report.error_count > 0, "{bad}");
     }
 }
+
+#[test]
+fn required_comptime_inputs_cannot_become_unknown_literals() {
+    for src in [
+        "fn get() -> i32 where n: i32 { n } fn main() -> i32 { get() }",
+        "struct Data {} impl Data { fn get(*self) -> i32 where n: i32 { n } } fn main() -> i32 { let a = Data {}; a.get() }",
+    ] {
+        let report = check_source("missing_input", src);
+        assert!(
+            report
+                .diagnostics
+                .join("\n")
+                .contains("cannot infer required comptime input"),
+            "{:?}",
+            report.diagnostics
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn required_comptime_inputs_forward_through_unix_write() {
+    let src = r#"
+fn main() -> i32 {
+    let written = std.os.unix.write<"abc">(1, 1u64)! { _ => return 1, }
+    written.as(i32)
+}
+"#;
+    assert_eq!(
+        build_and_run_exit_code("text_forward", src, OptimizationLevel::O0),
+        2
+    );
+}
