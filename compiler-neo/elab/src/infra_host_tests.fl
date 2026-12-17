@@ -32,11 +32,11 @@ test host_uses_published_bytecode_and_infers_constant_types {
 
 test host_memo_is_pure_and_checks_budget {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
-    let hir = frontend("pub pure comptime fn twice(x: u32) -> u32 { x + x }", fc.ref.strings);
+    let hir = frontend("struct Header {} pub pure comptime fn twice(x: u32) -> u32 { x + x }", fc.ref.strings);
     let input = UnitInput.new(hir.ref, ingest_file(fc.ref, hir.ref)).unwrap();
     var pt = PerThread<fc.ref>.new(0u8);
     register(input, pt.ref);
-    let id = input.decl(0usize).unwrap();
+    let id = input.decl(1usize).unwrap();
     let checked = elaborate_fn_body(pt.ref, input, id)# {
         emit_diag(_) => std.panic.panic("unexpected diagnostic"),
     }
@@ -51,11 +51,28 @@ test host_memo_is_pure_and_checks_budget {
     std.panic.assert_eq(memo.len(), 1usize);
     cap.max_steps = 0u64;
     var code = 0u16;
-    let exhausted = eval_frozen(pt.ref, body.ref, args.as_slice(), cap.ref, .memo = memo.ref)# {
+    let span = input.span(input.owner(id).unwrap().body.unwrap());
+    std.panic.assert(span.start > 0u32);
+    let exhausted = eval_frozen(pt.ref, body.ref, args.as_slice(), cap.ref, .memo = memo.ref, .input = input)# {
         emit_diag(d) => {
             code = d.code.number;
+            std.panic.assert_eq(d.primary, span);
         },
     }
     std.panic.assert(exhausted matches error ElabErr.ComptimeFailed);
     std.panic.assert_eq(code, 5223u16);
+}
+
+test vm_events_use_item_offsets_and_preserve_expansion_identity {
+    let file = source_map.FileId.from_raw(1u32).unwrap();
+    let origin = luna_base.DiagSpan.new(file, 90u32, 0u32);
+    let fallback = luna_base.DiagSpan.new(file, 114u32, 28u32);
+    let rel = luna_base.ItemRelSpan.direct(30u32, 4u32).unwrap();
+    std.panic.assert_eq(infra_eval.event_span(origin, fallback, rel), luna_base.DiagSpan.new(file, 120u32, 4u32));
+    let expansion = luna_base.ExpansionId.new(17u32).unwrap();
+    let event = infra_eval.event_span(origin, fallback, luna_base.ItemRelSpan.from_expansion(expansion));
+    std.panic.assert_eq(event.start, origin.start);
+    std.panic.assert_eq(event.len, 0u32);
+    std.panic.assert_eq(event.expansion, expansion);
+    std.panic.assert_eq(infra_eval.event_span(origin, fallback, luna_base.ItemRelSpan.SYNTHETIC), fallback);
 }

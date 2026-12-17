@@ -191,7 +191,7 @@ fn failure(err: ComptimeErr) -> str {
 
 fn initial_span(fc: *Fcu<>, id: DeclId) -> DiagSpan {
     if fc.decls.source(id) is src? do {
-        return DiagSpan.new(src.file, 0u32, 0u32);
+        return DiagSpan.new(src.file, src.byte_origin, 0u32);
     }
     DiagSpan.new(FileId.from_raw(0u32).unwrap(), 0u32, 0u32)
 }

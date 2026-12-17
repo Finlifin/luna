@@ -14,16 +14,28 @@ use std.collections.HashSet;
 use std.prelude.*;
 use unit_elab.{ElabErr, UnitElab}
 
-fn send(events: *Vec<Event>, span: DiagSpan, outcome: !ComptimeErr TermId) -> #emit_diag !ElabErr TermId where quote fc: *Fcu {
+fn body_span(input: ?UnitInput, id: DeclId, origin: DiagSpan) -> DiagSpan {
+    let source? = input else { return origin; }
+    let file? = source.for_decl(id) else { return origin; }
+    let owner? = file.owner(id) else { return origin; }
+    file.span(owner.body.unwrap_or(owner.node))
+}
+
+fn event_span(origin: DiagSpan, fallback: DiagSpan, rel: ItemRelSpan) -> DiagSpan {
+    return fallback while rel == ItemRelSpan.SYNTHETIC;
+    if rel.is_expansion() {
+        return DiagSpan.new(origin.file, origin.start, 0u32, .expansion = rel.expansion_id());
+    }
+    let (start, len)? = rel.to_file_range(origin.start) else { return fallback; }
+    DiagSpan.new(origin.file, start, len)
+}
+
+fn send(events: *Vec<Event>, origin: DiagSpan, span: DiagSpan, outcome: !ComptimeErr TermId) -> #emit_diag !ElabErr TermId where quote fc: *Fcu {
     var failed_diag = false;
     for i in 0usize..events.len() {
         let row = events.get(i).unwrap();
         let message = fc.strings.get(row.msg).unwrap_or("comptime diagnostic");
-        let pos = if row.span == ItemRelSpan.SYNTHETIC {
-            span
-        } else {
-            DiagSpan.new(span.file, span.start.saturating_add(row.span.rel_start), row.span.rel_len, .expansion = row.span.expansion_id())
-        }
+        let pos = event_span(origin, span, row.span);
         if row.warn {
             emit_diag(CompilerDiag<>.new(DiagCode.new(5221u16), .warning, pos, message))#;
         } else {
@@ -81,11 +93,12 @@ where
             and system(),
 {
     var unit = UnitElab<>.new(body.owner.*);
-    let span = initial_span(fc, body.owner.*);
+    let origin = initial_span(fc, body.owner.*);
+    let span = body_span(input, body.owner.*, origin);
     var events = Vec<Event>.new();
     let outcome = run<fc, pt, unit.ref, body, budget>(args, memo, events.ref, input);
     flush_source_diags(unit.ref)#!;
-    let result = send<fc>(events.ref, span, outcome)#!;
+    let result = send<fc>(events.ref, origin, span, outcome)#!;
     var keys = Vec<SynthDefinition>.new();
     publish(fc, unit.ref, keys.ref)!;
     result
@@ -153,7 +166,8 @@ where
     var events = Vec<Event>.new();
     let outcome = run<fc, pt, unit.ref, body.ref, budget.ref>(args.as_slice(), null, events.ref, input);
     flush_source_diags(unit.ref)#!;
-    let result = send<fc>(events.ref, input.span(owner.node), outcome)#!;
+    let origin = initial_span(fc, decl);
+    let result = send<fc>(events.ref, origin, body_span(input, decl, origin), outcome)#!;
     publish(fc, unit.ref, keys.ref)!;
     result
 }
