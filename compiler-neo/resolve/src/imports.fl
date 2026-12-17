@@ -52,6 +52,8 @@ fn collect_import(
     return error ResolveErr.InvalidPath while count == 0usize;
     let path? = ast.child(item, count - 1usize) else { return error ResolveErr.InvalidPath; }
     let anchor = path_anchor(ast, path)!;
+    let item_span? = ast.rel_span(item) else { return error ResolveErr.InvalidPath; }
+    let origin = span.start.checked_sub(item_span.rel_start);
     var pending = Vec<PathPart>.new();
     pending.push(PathPart { node: path, prefix: Vec<SymId>.new() });
     while not pending.is_empty() {
@@ -65,16 +67,21 @@ fn collect_import(
         for i in 0usize..ast.child_count(node) {
             let child = ast.child(node, i).unwrap();
             ast.tag(child) match {
-                .aux_path? => {
-                    pending.push(PathPart { node: child, prefix: route.clone() });
-                    group = true;
-                },
+                .aux_path? => group = true,
                 .aux_opt_arg? => alias = ast.symbol(child),
                 .expr_ident? => route.push(ast.symbol(child).unwrap()),
                 _ => return error ResolveErr.InvalidPath,
             }
         }
-        continue while group;
+        if group {
+            -- Stack order must yield leaves and their diagnostics in source order.
+            for i in 0usize..ast.child_count(node) {
+                let child = ast.child(node, ast.child_count(node) - 1usize - i).unwrap();
+                continue while ast.tag(child) != .aux_path;
+                pending.push(PathPart { node: child, prefix: route.clone() });
+            }
+            continue;
+        }
         let last = ast.last_token(node).unwrap();
         let glob = ast.token_kind(last) == TokenKind.punct_star;
         return error ResolveErr.PublicGlobImport while glob and vis == .public;
@@ -84,7 +91,14 @@ fn collect_import(
             node != path => ImportKind.multi,
             else => ImportKind.single,
         }
-        out.push(Import { span: span, scope: scope, vis: vis, anchor: anchor, names: route, kind: kind, alias: alias });
+        var site = span;
+        if origin is base? do {
+            let local = ast.rel_span(node).unwrap();
+            if local.to_file_range(base) is (start, len)? do {
+                site = DiagSpan.new(file, start, len, .expansion = span.expansion);
+            }
+        }
+        out.push(Import { span: site, scope: scope, vis: vis, anchor: anchor, names: route, kind: kind, alias: alias });
     }
 }
 
@@ -131,6 +145,14 @@ impl:resolve_imports ModuleTree<.A = A, .allocator = alloc> where A :- Allocator
         slot
     }
 
+    -- Qualified access has no lexical fallback. Non-reexporting globs
+    -- and implicit preludes are visible to code inside the provider only.
+    pub fn try_member(*self, caller: ModuleId, scope: ModuleId, name: SymId) -> ![AllocErr, ResolveErr] ?BindingTarget {
+        return error ResolveErr.UnknownModule while self.get(caller).is_none() or self.get(scope).is_none();
+        let slot? = self.member(caller, scope, name)! else { return null; }
+        slot.entry.target
+    }
+
     pub fn resolve_path(*self, module: ModuleId, anchor: PathAnchor, names: Slice<SymId>) -> !std.mem.DecideAllocErr(alloc) !ResolveErr ?BindingTarget
     where
         outcomes
@@ -166,13 +188,20 @@ fn apply_import(tree: *ModuleTree<>, item: *Import) -> !ResolveErr bool {
     true
 }
 
-fn link_imports(tree: *ModuleTree<>, pending: Vec<Import>) -> #emit_diag !ResolveErr void {
+fn link_imports(tree: *ModuleTree<>, pending: Vec<Import>, .standalone: bool = false) -> #emit_diag !ResolveErr void {
     var work = pending;
     while not work.is_empty() {
         let count = work.len();
         var waiting = Vec<Import>.new();
         for item in work {
-            if not (apply_import(tree, item.ref)!) {
+            let resolved = apply_import(tree, item.ref)! {
+                .InvalidPath => {
+                    emit_diag(CompilerDiag<>.new(DiagCode.new(4002u16), .error_sev, item.span, "unavailable module in import path"))#;
+                    return error ResolveErr.InvalidPath while not standalone;
+                    continue;
+                },
+            }
+            if not resolved {
                 waiting.push(item);
             }
         }

@@ -14,6 +14,7 @@
 use expansion.ExpansionRecord;
 use luna_base.deliver_domain_alloc;
 use luna_base.{DeclId, ExtraSlice, ModuleId, PackageId, SymId, Visibility}
+use luna_lex.TokenId;
 use macros.MacroErr;
 use ordered_map.OrderedMap;
 use preludes.Provider;
@@ -111,6 +112,23 @@ pub struct ModuleMeta {
 
 derive Clone, Copy, Eq, Debug for ModuleMeta;
 
+-- DeclId indexes this table directly. Every AST item has an identity, but
+-- only a module declaration with an original binding has a canonical path.
+-- An alias introduces a new syntax item without changing the target's path.
+struct SourceItem {
+    first_token: TokenId,
+    canonical: ?ExportSlotKey,
+}
+
+derive Clone, Copy for SourceItem;
+
+struct ItemRange {
+    file: FileId,
+    items: ExtraSlice,
+}
+
+derive Clone, Copy for ItemRange;
+
 pub struct ModuleTree
 where
     .A: Type = DefaultAllocator,
@@ -119,6 +137,8 @@ where
 {
     impl use @imports.resolve_imports;
 
+    items: Vec<SourceItem, .A = A, .allocator = allocator>,
+    item_ranges: Vec<ItemRange, .A = A, .allocator = allocator>,
     pub modules: Vec<ModuleMeta, .A = A, .allocator = allocator>,
     slots: OrderedMap<ExportSlotKey, Slot, .A = A, .allocator = allocator>,
     roots: OrderedMap<PackageId, ModuleId, .A = A, .allocator = allocator>,
@@ -137,6 +157,8 @@ where
 {
     pub fn new() -> Self {
         Self {
+            items: Vec<SourceItem, .A = A, .allocator = alloc>.new(),
+            item_ranges: Vec<ItemRange, .A = A, .allocator = alloc>.new(),
             modules: Vec<ModuleMeta, .A = A, .allocator = alloc>.new(),
             slots: OrderedMap<ExportSlotKey, Slot, .A = A, .allocator = alloc>.new(),
             roots: OrderedMap<PackageId, ModuleId, .A = A, .allocator = alloc>.new(),
@@ -211,6 +233,32 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
     pub fn local(*self, module: ModuleId, name: SymId) -> ?ExportEntry {
         let slot? = self.slots.get(ExportSlotKey { module: module, name: name }) else { return null; }
         slot.entry
+    }
+
+    pub fn canonical_decl(*self, decl: DeclId) -> ?Tuple<ModuleId, SymId> {
+        let item? = self.items.get(decl.index()) else { return null; }
+        let key? = item.canonical else { return null; }
+        (key.module, key.name)
+    }
+
+    fn item_range(*self, file: FileId) -> ?ExtraSlice {
+        -- Binding a newly indexed file always consults the latest range.
+        let count = self.item_ranges.len();
+        for i in 0usize..count {
+            let record = self.item_ranges[count - i - 1usize].*;
+            return record.items while record.file == file;
+        }
+        null
+    }
+
+    -- Token IDs are local to an immutable source snapshot. A caller that
+    -- parsed macro output supplies the resulting file, never the call file.
+    pub fn decl_for_item(*self, file: FileId, first_token: TokenId) -> ?DeclId {
+        let range? = self.item_range(file) else { return null; }
+        let table = self.items.as_slice();
+        let entries? = table.slice(range.start_usize(), range.end_usize()) else { return null; }
+        let .found(index) = entries.binary_search_by_key(first_token.ref, |entry| entry.first_token.*) else { return null; }
+        DeclId.new((range.start_usize() + index).as(u32))
     }
 
     pub fn package_root(*self, pkg: PackageId) -> ?ModuleId {
@@ -369,10 +417,18 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
                 and kill(self.negative_deps.buffer(), .heap)
                 and system(),
     {
-        deliver_domain_alloc<alloc>(ResolveErr, self.lookup_target(module, name))
+        deliver_domain_alloc<alloc>(ResolveErr, self.try_lookup(module, name))
     }
 
-    fn lookup_target(*self, module: ModuleId, name: SymId) -> ![AllocErr, ResolveErr] ?BindingTarget {
+    pub fn try_lookup(*self, module: ModuleId, name: SymId) -> ![AllocErr, ResolveErr] ?BindingTarget
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.negative_deps.buffer(), .heap)
+                and system(),
+    {
         let slot? = self.lexical(module, name)! else { return null; }
         slot.entry.target
     }

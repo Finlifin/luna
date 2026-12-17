@@ -5,25 +5,12 @@
 -}
 use expansion.{Changes, expand_file}
 use imports.{Import, collect_import, link_imports}
-use luna_base.{
-    CompilerDiag,
-    DeclId,
-    DiagCode,
-    DiagSpan,
-    ExtraSlice,
-    ModuleId,
-    PackageId,
-    StringPool,
-    SymId,
-    Visibility,
-    deliver_domain_alloc,
-    emit_diag,
-}
-use luna_lex.tokenize_file;
-use luna_syntax.{AstId, AstTag, AstTree, parse_file}
+use luna_base.{CompilerDiag, DiagCode, DiagSpan, ExtraSlice, ModuleId, PackageId, StringPool, SymId, Visibility, deliver_domain_alloc, emit_diag}
+use luna_lex.{TokenId, tokenize_file}
+use luna_syntax.{AstId, AstNodeView, AstTag, AstTree, parse_file}
 use ordered_map.OrderedSet;
 use preludes.{inject_preludes, register_preludes}
-use scopes.{BindingTarget, ExportSlotKey, ModuleTree, PackageSetBase, ResolveErr, ResolvedPackageSet}
+use scopes.{BindingTarget, ExportSlotKey, ItemRange, ModuleTree, PackageSetBase, ResolveErr, ResolvedPackageSet, SourceItem}
 use source_map.{FileId, SourceMap}
 use sources.{PackageSources, Plan}
 use std.mem.DefaultAllocator;
@@ -42,14 +29,13 @@ struct Context {
 struct Builder {
     tree: ModuleTree<>,
     imports: Vec<Import>,
-    next_decl: u32,
     modules: OrderedSet<ModuleId>,
     overrides: OrderedSet<ModuleId>,
 }
 
 impl Builder {
-    fn new(tree: ModuleTree<>, next: u32) -> Self {
-        Self { tree: tree, next_decl: next, imports: Vec<Import>.new(), modules: OrderedSet<ModuleId>.new(), overrides: OrderedSet<ModuleId>.new() }
+    fn new(tree: ModuleTree<>) -> Self {
+        Self { tree: tree, imports: Vec<Import>.new(), modules: OrderedSet<ModuleId>.new(), overrides: OrderedSet<ModuleId>.new() }
     }
 
     fn module(*self, pkg: PackageId, parent: ?ModuleId, name: SymId, vis: Visibility) -> !ResolveErr ModuleId {
@@ -108,6 +94,32 @@ impl Builder {
         record.entry.entry_vis.* = vis;
     }
 
+    -- Scan the flat AST before binding names. Methods, anonymous impls,
+    -- local items and imports need their own IDs even though none should
+    -- add a declaration to the containing module's namespace.
+    fn index_items(*self, ast: *AstTree<map, file>) -> !ResolveErr void where quote map: *SourceMap, quote file: FileId {
+        return error ResolveErr.DuplicateName while self.tree.item_range(file).is_some();
+        var starts = Vec<TokenId>.new();
+        for i in 0usize..ast.len() {
+            let node = AstId.new(i.as(u32)).unwrap();
+            let view = AstNodeView<map, file, ast> { id: node }
+            let .item(_) = view else { continue; }
+            let first? = ast.first_token(node) else { return error ResolveErr.ParseFailed; }
+            starts.push(first);
+        }
+        starts.as_slice().sort_unstable();
+        let begin = self.tree.items.len();
+        return error ResolveErr.TooManyDeclarations while starts.len() > u32.MAX.as(usize) - begin;
+        let range = ExtraSlice.new(begin.as(u32), starts.len().as(u32)).unwrap();
+        var previous: ?TokenId = null;
+        for first in starts {
+            return error ResolveErr.ParseFailed while previous == first;
+            previous = first;
+            self.tree.items.push(SourceItem { first_token: first, canonical: null });
+        }
+        self.tree.item_ranges.push(ItemRange { file: file, items: range });
+    }
+
     fn item(
         *self,
         ast: *AstTree<map, file>,
@@ -160,14 +172,15 @@ impl Builder {
             or .item_axiom => {},
             _ => return null,
         }
-        let id? = DeclId.new(self.next_decl.*) else { return error ResolveErr.TooManyDeclarations; }
-        self.next_decl.* += 1u32;
+        let first? = ast.first_token(node) else { return error ResolveErr.ParseFailed; }
+        let id? = self.tree.decl_for_item(file, first) else { return error ResolveErr.ParseFailed; }
         let target = kind match {
             .item_impl or .item_impl_trait => BindingTarget.named_impl(id),
             .item_derive => BindingTarget.named_derive(id),
             _ => BindingTarget.decl(id),
         }
         self.bind(module, sym, target, vis)!;
+        self.tree.items[id.index()].canonical.* = ExportSlotKey { module: module, name: sym }
         null
     }
 
@@ -175,7 +188,9 @@ impl Builder {
         *self,
         input: AstInput<map, file>,
         module: ModuleId,
+        .standalone: bool = false,
     ) -> #emit_diag !ResolveErr void where quote map: *SourceMap, quote file: FileId {
+        self.index_items(input.tree)!;
         var queue = Vec<Tuple<ModuleId, AstId, u32>>.new();
         for i in 0usize..input.tree.top_levels().len() {
             let entry = input.tree.top_levels()[i].*;
@@ -189,6 +204,11 @@ impl Builder {
             let (start, length) = rel.to_file_range(origin).unwrap_or((origin, 0u32));
             let span = DiagSpan.new(file, start, length, .expansion = rel.expansion_id());
             let result = self.item(input.tree, scope, node, span)! {
+                .UnknownModule => {
+                    emit_diag(CompilerDiag<>.new(DiagCode.new(4002u16), .error_sev, span, "missing module source"))#;
+                    return error ResolveErr.UnknownModule while not standalone;
+                    continue;
+                },
                 .PublicGlobImport => {
                     emit_diag(CompilerDiag<>.new(DiagCode.new(4015u16), .error_sev, span, "public glob import is forbidden"))#;
                     return error ResolveErr.PublicGlobImport;
@@ -268,6 +288,8 @@ impl Builder {
 fn copy_base(base: *PackageSetBase<>) -> ModuleTree<> {
     let src = base.tree;
     var out = ModuleTree<>.new();
+    out.items = deliver_alloc<DefaultAllocator.default>(src.items.try_clone());
+    out.item_ranges = deliver_alloc<DefaultAllocator.default>(src.item_ranges.try_clone());
     out.modules = deliver_alloc<DefaultAllocator.default>(src.modules.try_clone());
     out.expansions = deliver_alloc<DefaultAllocator.default>(src.expansions.try_clone());
     out.files = deliver_alloc<DefaultAllocator.default>(src.files.try_clone());
@@ -298,13 +320,14 @@ where
             and kill(sources.buffer(), strings.buffer(), strings.meta_view(), .heap)
             and system(),
 {
-    var b = Builder.new(ModuleTree<>.new(), 0u32);
+    var b = Builder.new(ModuleTree<>.new());
     b.add_packages(packages, Context { strings: strings, sources: sources })#!;
     let next_scope = b.ref.tree.module_count().as(u32);
+    let next_decl = b.ref.tree.items.len().as(u32);
     var tree = b.tree;
     link_imports(tree.ref, b.imports)#!;
 
-    PackageSetBase<> { tree: tree, next_decl_raw: b.next_decl, next_scope_raw: next_scope }
+    PackageSetBase<> { tree: tree, next_decl_raw: next_decl, next_scope_raw: next_scope }
 }
 
 pub fn extend_package_set(
@@ -321,7 +344,7 @@ where
             and kill(sources.buffer(), strings.buffer(), strings.meta_view(), .heap)
             and system(),
 {
-    var b = Builder.new(copy_base(base), base.next_decl_raw.*);
+    var b = Builder.new(copy_base(base));
     b.add_packages(packages, Context { strings: strings, sources: sources })#!;
     var tree = b.tree;
     link_imports(tree.ref, b.imports)#!;
@@ -338,12 +361,12 @@ where
     outcomes modify(ast, strings, map) and read(.heap, .external) and write(.heap, .external) and kill(.heap) and system(),
 {
     return error ResolveErr.InvalidPath while strings.get(name).is_none();
-    var builder = Builder.new(ModuleTree<>.new(), 0u32);
+    var builder = Builder.new(ModuleTree<>.new());
     let root = builder.module(pkg, null, name, .public)!;
     builder.attach(root, file)!;
-    builder.register_ast(AstInput<map, file> { tree: ast }, root)#!;
+    builder.register_ast(AstInput<map, file> { tree: ast }, root, .standalone = true)#!;
     var tree = builder.tree;
-    link_imports(tree.ref, builder.imports)#! {
+    link_imports(tree.ref, builder.imports, .standalone = true)#! {
         .MissingImport => {},
     }
     ResolvedPackageSet<> { tree: tree, upstream_decl_end: 0u32 }

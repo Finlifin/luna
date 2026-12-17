@@ -3,7 +3,10 @@
     cases observe names and identity across path, package and hot boundaries.
 -}
 use assemble.{build_package_set_base, extend_package_set}
-use luna_base.{ModuleId, PackageId, StringPool, SymId, emit_diag}
+use luna_base.{DeclId, ModuleId, PackageId, StringPool, SymId, emit_diag}
+use luna_lex.TokenId;
+use luna_syntax.{AstId, AstNodeView, AstTag}
+use ordered_map.OrderedSet;
 use scopes.{BindingTarget, ExportSlotKey, ModuleTree, PackageSetBase, PathAnchor, ResolveErr, ResolvedPackageSet}
 use source_map.SourceMap;
 use sources.PackageSources;
@@ -157,6 +160,16 @@ test hot_extension_preserves_decl_and_scope_ids {
     let original = frozen.tree.local(lib, sym(strings.ref, "value")).unwrap();
     std.panic.assert(hot.tree.local(root, public_name).unwrap().target == original.target);
     std.panic.assert(hot.tree.local(root, own) == cold.tree.local(root, own));
+    let start = TokenId.new(0u32).unwrap();
+    let original_id = frozen.tree.decl_for_item(up, start).unwrap();
+    let alias_id = hot.tree.decl_for_item(down, start).unwrap();
+    std.panic.assert(alias_id != original_id and alias_id.raw_u32() == frozen.next_decl_raw);
+    std.panic.assert(hot.tree.decl_for_item(up, start) == original_id);
+    std.panic.assert(cold.tree.decl_for_item(down, start) == alias_id);
+    std.panic.assert(hot.tree.canonical_decl(alias_id).is_none());
+    let (origin, name) = hot.tree.canonical_decl(original_id).unwrap();
+    std.panic.assert(origin == lib and name == sym(strings.ref, "value"));
+    std.panic.assert(hot.tree.local(root, public_name).unwrap().target == BindingTarget.decl(original_id));
 }
 
 test expand_before_registering_items {
@@ -206,7 +219,20 @@ fn single_file(
     }
 }
 
-test single_file_recovers_only_missing_imports {
+test package_requires_the_declared_module_and_parent {
+    var sources = SourceMap<>.new();
+    var strings = StringPool<>.new();
+    let pkg = PackageId.new(0u16).unwrap();
+    let name = sym(strings.ref, "example");
+    let file = sources.add("lib.fl", "pub mod absent;");
+    let declaration = [PackageSources.new(pkg, name, file)];
+    std.panic.assert(build(declaration.as_slice(), sources.ref, strings.ref) matches error ResolveErr.UnknownModule);
+    let source = sources.add("main.fl", "use .absent.Item;");
+    let parent = [PackageSources.new(pkg, name, source)];
+    std.panic.assert(build(parent.as_slice(), sources.ref, strings.ref) matches error ResolveErr.InvalidPath);
+}
+
+test single_file_recovers_missing_imports {
     var sources = SourceMap<>.new();
     var strings = StringPool<>.new();
     let pkg = PackageId.new(0u16).unwrap();
@@ -271,4 +297,123 @@ test malformed_file_stops_package_assembly {
     let file = sources.add("lib.fl", "pub fn broken( {");
     let inputs = [PackageSources.new(PackageId.new(0u16).unwrap(), sym(strings.ref, "demo"), file)];
     std.panic.assert(build(inputs.as_slice(), sources.ref, strings.ref) matches error ResolveErr.ParseFailed);
+}
+
+test nested_items_have_distinct_owners_without_extra_bindings {
+    var sources = SourceMap<>.new();
+    var strings = StringPool<>.new();
+    let pkg = PackageId.new(0u16).unwrap();
+    let name = sym(strings.ref, "example");
+    let input =
+        "pub mod nested { pub struct Entry {} impl Entry { pub fn read(*self) -> u32 = 1u32; } pub trait Read { fn read(*self) -> u32; } } pub use nested.Entry as Alias; test {}";
+    let file = sources.add("lib.fl", input);
+    var errors = false;
+    var tokens = scan<sources.ref, file>(strings.ref, errors.ref)! {
+        _ => std.panic.panic("scan"),
+    }
+    let ast = parse(tokens.ref, strings.ref, errors.ref);
+    std.panic.assert(not errors);
+    var code = 0u16;
+    var resolved = single_file(ast.ref, strings.ref, pkg, name, code.ref)! {
+        _ => std.panic.panic("resolve"),
+    }
+    std.panic.assert_eq(code, 0u16);
+    let root = resolved.tree.package_root(pkg).unwrap();
+    let nested = child(resolved.ref.tree, root, sym(strings.ref, "nested"));
+    var seen = OrderedSet<DeclId>.new();
+    var methods = 0usize;
+    for i in 0usize..ast.len() {
+        let node = AstId.new(i.as(u32)).unwrap();
+        let view = AstNodeView<sources.ref, file, ast.ref> { id: node }
+        let .item(item) = view else { continue; }
+        let start = ast.first_token(node).unwrap();
+        let id = resolved.tree.decl_for_item(file, start).unwrap();
+        std.panic.assert(seen.insert(id));
+        item.kind match {
+            .item_struct or .item_trait => {
+                let (scope, symbol) = resolved.tree.canonical_decl(id).unwrap();
+                std.panic.assert(scope == nested and item.name == symbol);
+                std.panic.assert(resolved.tree.local(nested, symbol).unwrap().target == BindingTarget.decl(id));
+            },
+            .item_fn => {
+                methods += 1usize;
+                std.panic.assert(resolved.tree.canonical_decl(id).is_none());
+            },
+            .item_use or .item_impl or .item_test => std.panic.assert(resolved.tree.canonical_decl(id).is_none()),
+            _ => {},
+        }
+    }
+    std.panic.assert_eq(seen.len(), 8usize);
+    std.panic.assert_eq(methods, 2usize);
+    let method = sym(strings.ref, "read");
+    std.panic.assert(resolved.tree.local(nested, method).is_none());
+    std.panic.assert(resolved.tree.local(root, method).is_none());
+    let hit = resolved.tree.try_lookup(root, sym(strings.ref, "Alias"))! {
+        _ => std.panic.panic("lookup"),
+    }
+    let .decl(target)? = hit else { std.panic.panic("alias"); }
+    let (scope, symbol) = resolved.tree.canonical_decl(target).unwrap();
+    std.panic.assert(scope == nested and symbol == sym(strings.ref, "Entry"));
+    std.panic.assert(resolved.tree.decl_for_item(file, TokenId.new(1u32).unwrap()).is_none());
+    std.panic.assert(resolved.tree.decl_for_item(FileId.from_raw(100u32).unwrap(), TokenId.new(0u32).unwrap()).is_none());
+}
+
+test aliases_and_item_order_never_replace_the_original_path {
+    var sources = SourceMap<>.new();
+    var strings = StringPool<>.new();
+    let pkg = PackageId.new(0u16).unwrap();
+    let name = sym(strings.ref, "pkg");
+    let before = sources.add("lib.fl", "mod api { pub const entry = 1; } pub use api.entry as old_name;");
+    let after = sources.add("lib.fl", "pub use api.entry as new_name; mod api { pub const entry = 1; }");
+    let old_inputs = [PackageSources.new(pkg, name, before)];
+    let new_inputs = [PackageSources.new(pkg, name, after)];
+    let old = build(old_inputs.as_slice(), sources.ref, strings.ref)! {
+        _ => std.panic.panic("before"),
+    }
+    let updated = build(new_inputs.as_slice(), sources.ref, strings.ref)! {
+        _ => std.panic.panic("after"),
+    }
+    let root = old.tree.package_root(pkg).unwrap();
+    let .decl(original) = old.tree.local(root, sym(strings.ref, "old_name")).unwrap().target else { std.panic.panic("original"); }
+    let .decl(moved) = updated.tree.local(root, sym(strings.ref, "new_name")).unwrap().target else { std.panic.panic("moved"); }
+    let (module, symbol) = old.tree.canonical_decl(original).unwrap();
+    let (other_module, other_symbol) = updated.tree.canonical_decl(moved).unwrap();
+    std.panic.assert(module == other_module and symbol == other_symbol);
+    std.panic.assert(symbol == sym(strings.ref, "entry") and module != root);
+}
+
+test qualified_access_does_not_export_globs_or_enclosing_names {
+    var sources = SourceMap<>.new();
+    var strings = StringPool<>.new();
+    let pkg = PackageId.new(0u16).unwrap();
+    let file =
+        sources
+            .add(
+                "lib.fl",
+                "pub const root_value = 1; pub mod other { pub const visible = 2; } "
+                "pub mod api { use .other.*; private const local = 3; pub const value = 4; }",
+            );
+    let inputs = [PackageSources.new(pkg, sym(strings.ref, "pkg"), file)];
+    var base = build(inputs.as_slice(), sources.ref, strings.ref)! {
+        _ => std.panic.panic("build modules"),
+    }
+    let root = base.tree.package_root(pkg).unwrap();
+    let api = child(base.ref.tree, root, sym(strings.ref, "api"));
+    let local = sym(strings.ref, "local");
+    std.panic.assert(base.tree.try_member(root, api, local) matches error ResolveErr.PrivateImport);
+    let value = base.tree.try_member(root, api, sym(strings.ref, "value"))! {
+        _ => std.panic.panic("value"),
+    }
+    std.panic.assert(value.is_some());
+    let names = ["visible", "root_value"];
+    for i in 0usize..names.as_slice().len() {
+        let key = sym(strings.ref, names[i].*);
+        let inside = base.tree.lookup(api, key)! {
+            _ => std.panic.panic("inside"),
+        }
+        let qualified = base.tree.try_member(root, api, key)! {
+            _ => std.panic.panic("outside"),
+        }
+        std.panic.assert(inside.is_some() and qualified.is_none());
+    }
 }
