@@ -1,0 +1,129 @@
+{-
+    Evaluate source arguments in their original order. Their destinations
+    need not be sequential. Keep delivered quote expressions, formal
+    bindings, and logical identities in separate typed ranges.
+-}
+use luna_base.ExtraSlice;
+use luna_body_ir.{InstanceArgs, LocalIdx}
+use luna_pool.{RuntimeEnvId, TermId, TypeRef}
+use payloads.{Call, Closure, Indirect, InstList}
+use std.mem.Allocator;
+use std.prelude.*;
+use unit.{IirInstId, IirUnit}
+
+pub enum Passing {
+    value,
+    reference,
+    reference_no_rebind,
+}
+
+derive Clone, Copy, Eq, Debug for Passing;
+
+pub struct Argument {
+    pub value: IirInstId,
+    pub passing: Passing,
+    pub defaulted: bool,
+    pub parameter: u32,
+}
+
+derive Clone, Copy, Eq, Debug for Argument;
+
+pub struct Invocation {
+    pub arguments: InstList,
+    pub environments: InstList,
+    pub bindings: ExtraSlice,
+    pub flags: ExtraSlice,
+    pub instance: InstanceArgs,
+    pub deliveries: ExtraSlice,
+}
+
+derive Clone, Copy, Eq, Debug for Invocation;
+
+pub struct ClosureSlot {
+    pub local: LocalIdx,
+    pub ty: TypeRef,
+    pub initial: ?IirInstId,
+}
+
+derive Clone, Copy, Eq, Debug for ClosureSlot;
+
+impl:invocations IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn direct_call(*self, call: Call) -> ?Invocation {
+        self.invocation(call.arguments, call.bindings, 1usize)
+    }
+
+    pub fn indirect_call(*self, call: Indirect) -> ?Invocation {
+        self.invocation(call.arguments, call.bindings, 0usize)
+    }
+
+    fn invocation(*self, inputs: InstList, aux: ExtraSlice, bias: usize) -> ?Invocation {
+        return null while aux.end_usize() > self.extra.len() or inputs.range.end_usize() > self.extra.len();
+        let start = aux.start_usize() + bias;
+        let end = aux.end_usize();
+        return null while end < start + 5usize;
+        let ordinary = self.extra.get(start)?;
+        let environment = self.extra.get(start + 1usize)?;
+        let bound = self.extra.get(start + 2usize)?;
+        return null while ordinary.as(usize) + environment.as(usize) != inputs.len();
+        let flags = ExtraSlice.new((start + 3usize).as(u32), ordinary)?;
+        let bindings = ExtraSlice.new(flags.end_usize().as(u32), bound)?;
+        let pivot = bindings.end_usize();
+        return null while pivot + 2usize > end;
+        let n = self.extra.get(pivot)?.as(usize);
+        let last = pivot + 1usize + n * 2usize;
+        return null while last + 1usize != end and last + 3usize != end;
+        let runtime = RuntimeEnvId.new(self.extra.get(last)?)?;
+        let types = ExtraSlice.new((pivot + 1usize).as(u32), (n * 2usize).as(u32))?;
+        let deliveries = if last + 3usize == end {
+            ExtraSlice.new(self.extra.get(last + 1usize)?, self.extra.get(last + 2usize)?)?
+        } else {
+            ExtraSlice.EMPTY
+        }
+        let args = ExtraSlice.new(inputs.range.start, ordinary)?;
+        let env = ExtraSlice.new(args.end_usize().as(u32), environment)?;
+        Invocation {
+            arguments: InstList { range: args },
+            environments: InstList { range: env },
+            flags: flags,
+            bindings: bindings,
+            instance: InstanceArgs { runtime: runtime, types: types },
+            deliveries: deliveries,
+        }
+    }
+
+    pub fn argument(*self, call: Invocation, index: usize) -> ?Argument {
+        return null while index >= call.flags.len_usize();
+        let flags = self.extra.get(call.flags.start_usize() + index)?;
+        let ordinal = flags / 256u32;
+        return null while ordinal.as(usize) >= call.arguments.len() or flags % 256u32 >= 8u32;
+        let kind = flags % 4u32;
+        let passing = kind match {
+            0u32 => Passing.value,
+            1u32 => Passing.reference,
+            2u32 => Passing.reference_no_rebind,
+            _ => return null,
+        }
+        Argument { value: self.input(call.arguments, index)?, parameter: ordinal, defaulted: flags % 256u32 >= 4u32, passing: passing }
+    }
+
+    pub fn capture_slot(*self, c: Closure, index: usize) -> ?ClosureSlot {
+        let words = c.parameters;
+        return null while words.end_usize() > self.extra.len() or words.len < 2u32;
+        let base = words.start_usize();
+        let count = base + 1usize + self.extra.get(base)?.as(usize);
+        return null while count >= words.end_usize();
+        let n = self.extra.get(count)?.as(usize);
+        return null while index >= n or count + 1usize + 4usize * n != words.end_usize();
+        let at = count + 1usize + 4usize * index;
+        let local = LocalIdx.new(self.extra.get(at)?)?;
+        let core = TermId.from_raw(self.extra.get(at + 1usize)?)?;
+        let env = RuntimeEnvId.new(self.extra.get(at + 2usize)?)?;
+        let init = self.extra.get(at + 3usize)?;
+        return null while init == 0u32;
+        var initial: ?IirInstId = null;
+        if init != u32.MAX {
+            initial = self.input(c.captures, init.as(usize) - 1usize)?;
+        }
+        ClosureSlot { local: local, ty: TypeRef.with_env(core, env), initial: initial }
+    }
+}

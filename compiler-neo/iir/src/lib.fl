@@ -55,5 +55,6 @@ pub use dispatch.{BranchDecision, IirDecision, TagTarget}
 pub use display.{IirDisplay, dump_cgu_plan, dump_iir}
 pub use effect_slots.{EffectArm, EffectSlot}
 use planning_tests;
+pub use invocation.{Argument, ClosureSlot, Invocation, Passing}
 pub use lower_drop.InstanceDrop;
 pub use lower_rows.AllocationContract;

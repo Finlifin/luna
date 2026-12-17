@@ -184,3 +184,49 @@ test scan_hint_preserves_checked_scalar_loop {
         verify_iir_unit(ir.ref, pool.ref).unwrap();
     }
 }
+
+use tests.must_reject;
+
+test devirtualization_preserves_evaluation_order_and_quote_slots {
+    var pool = SemanticPool<>.new();
+    let ty = TypeId.from_term(pool.ref, TermId.TY_U32).unwrap();
+    let core = ty.term().raw_u32();
+    let fn_terms = [core, 2u32, core, core, 10u32];
+    let callable = pool.intern(RawTermTag.FUNCTION, 0u32, fn_terms.as_slice());
+    let signature = TypeId.from_term(pool.ref, callable).unwrap();
+    var ir = empty(ty);
+    let fn_ref = literal(ir.ref, RawIirOp.FN_REF, 7u64, signature);
+    let left = literal(ir.ref, RawIirOp.LIT_U64, 32u64, ty);
+    let right = literal(ir.ref, RawIirOp.LIT_U64, 16u64, ty);
+    let hidden = literal(ir.ref, RawIirOp.LIT_U64, 128u64, ty);
+    let args = [fn_ref, left, right, hidden];
+    let metadata = [2u32, 1u32, 0u32, 260u32, 0u32, 1u32, core, 0u32, 0u32];
+    let id = emit(ir.ref, RawIirOp.CALL_INDIRECT, args.as_slice(), metadata.as_slice(), ty);
+    ir.root = id;
+    verify_iir_unit(ir.ref, pool.ref).unwrap();
+    let indirect = IirInstView<.unit = ir.ref> { id: id }
+    let .call_indirect(call) = indirect else {
+        std.panic.assert(false);
+        return;
+    }
+    let before = ir.indirect_call(call).unwrap();
+    std.panic.assert_eq(before.instance.get(ir.extra_slice(), 0usize), TypeRef.pure_core(ty.term()));
+    let first = ir.argument(before, 0usize).unwrap();
+    std.panic.assert_eq(first.parameter, 1u32);
+    std.panic.assert(first.defaulted);
+    std.panic.assert_eq(first.value, left);
+    std.panic.assert_eq(inline_effects(ir.ref, pool.ref), 1usize);
+    let direct = IirInstView<.unit = ir.ref> { id: id }
+    let .call_direct(chosen) = direct else {
+        std.panic.assert(false);
+        return;
+    }
+    let after = ir.direct_call(chosen).unwrap();
+    std.panic.assert_eq(chosen.target.raw_u32(), 7u32);
+    std.panic.assert_eq(ir.argument(after, 0usize), first);
+    std.panic.assert_eq(ir.argument(after, 1usize).unwrap().value, right);
+    std.panic.assert_eq(ir.input(after.environments, 0usize), hidden);
+    verify_iir_unit(ir.ref, pool.ref).unwrap();
+    ir.extra.set(after.flags.start_usize(), 0u32);
+    must_reject(ir.ref, pool.ref, .InvalidControlTarget);
+}

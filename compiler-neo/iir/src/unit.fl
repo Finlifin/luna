@@ -344,6 +344,7 @@ where
     impl use @hash.hashes;
     impl use @dispatch.dispatch;
     impl use @effect_slots.slots;
+    impl use @invocation.invocations;
 
     pub return_ty: TypeId,
     pub return_env: RuntimeEnvId,

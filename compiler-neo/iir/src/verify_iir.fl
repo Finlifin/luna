@@ -22,7 +22,7 @@ struct Types {
 }
 
 impl Types {
-    fn environment(*self, env: RuntimeEnvId) -> !IirVerifyErr void {
+    fn environment(*self, env: RuntimeEnvId, .global: bool = false) -> !IirVerifyErr void {
         let pool = self.pool.*;
         return error IirVerifyErr.DanglingRuntimeEnv while not pool.has_env(env);
         for i in 0usize..pool.env_len(env) {
@@ -30,7 +30,8 @@ impl Types {
             let live = atom.kind match {
                 .local_slot or .field_proj => atom.payload_a.as(usize) < self.locals.*,
                 .rigid_param => atom.payload_a == self.owner.*.raw_u32() and atom.payload_b.as(usize) < self.env_params.len(),
-                .global_singleton or .bound_var => false,
+                .global_singleton => global,
+                .bound_var => false,
             }
             return error IirVerifyErr.DanglingRuntimeEnv while not live;
         }
@@ -186,6 +187,54 @@ pub fn verify_iir_unit(
             .let_local(store)
             or .assign_local(store)
             or .assign_place(store) => return error IirVerifyErr.InvalidControlTarget while store.target.index() >= unit.locals.len(),
+            .call_direct(_) or .call_indirect(_) => {
+                let site = view match {
+                    .call_direct(call) => unit.direct_call(call),
+                    .call_indirect(call) => unit.indirect_call(call),
+                    _ => null,
+                }
+                let details = site.ok_or(IirVerifyErr.InvalidControlTarget)!;
+                let instance = details.instance;
+                types.environment(instance.runtime, .global = true)!;
+                for i in 0usize..instance.len() {
+                    let arg = instance.get(unit.extra_slice(), i).ok_or(IirVerifyErr.MalformedTypeRef)!;
+                    types.environment(arg.env)!;
+                    types.term(arg, 0usize, 0u32)!;
+                }
+                return error IirVerifyErr.DanglingRuntimeEnv while details.deliveries.end_usize() > unit.deliveries.len();
+                for j in details.bindings.start_usize()..details.bindings.end_usize() {
+                    let local = unit.extra.get(j).unwrap();
+                    return error IirVerifyErr.InvalidControlTarget while local != u32.MAX and local.as(usize) >= unit.locals.len();
+                }
+                var seen = HashSet<u32>.new();
+                for i in 0usize..details.arguments.len() {
+                    let entry = unit.argument(details, i).ok_or(IirVerifyErr.InvalidControlTarget)!;
+                    return error IirVerifyErr.InvalidControlTarget while seen.contains(entry.parameter);
+                    let _ = seen.insert(entry.parameter);
+                }
+            },
+            .closure(closure) => {
+                let words = closure.parameters;
+                return error IirVerifyErr.InvalidControlTarget while words.len < 2u32;
+                let base = words.start_usize();
+                let n = unit.extra.get(base).unwrap().as(usize);
+                let count = base + 1usize + n;
+                return error IirVerifyErr.InvalidControlTarget while count >= words.end_usize();
+                for j in base + 1usize..count {
+                    return error IirVerifyErr.InvalidControlTarget while unit.extra.get(j).unwrap().as(usize) >= unit.locals.len();
+                }
+                let total = unit.extra.get(count).unwrap().as(usize);
+                return error IirVerifyErr.InvalidControlTarget while count + 1usize + total * 4usize != words.end_usize();
+                for j in 0usize..total {
+                    let cap = unit.capture_slot(closure, j).ok_or(IirVerifyErr.InvalidControlTarget)!;
+                    return error IirVerifyErr.InvalidControlTarget while cap.local.index() >= unit.locals.len();
+                    types.check(cap.ty)!;
+                    if cap.initial is init? do {
+                        return error IirVerifyErr.MalformedTypeRef while unit.ty_of(init).unwrap().term() != cap.ty.core
+                            or unit.env_of(init) != cap.ty.env;
+                    }
+                }
+            },
             .if_op(branch) => return error IirVerifyErr.InvalidControlTarget while unit.ty_of(branch.condition).unwrap().term() != TermId.TY_BOOL,
             .match_op(dispatch) => return error IirVerifyErr.InvalidControlTarget while not unit.valid_switch(dispatch),
             .break_op(leave) => check_label(unit, leave.label, id)!,
