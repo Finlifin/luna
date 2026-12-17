@@ -264,6 +264,7 @@ impl:effects Writer {
         m.declare("declare ptr @flurry_cont_args(ptr)");
         m.declare("declare i64 @flurry_cont_operation(ptr)");
         m.declare("declare ptr @flurry_cont_continue(ptr, ptr, ptr)");
+        m.declare("declare void @flurry_cont_forward(ptr, ptr)");
         m.declare("declare void @flurry_cont_abort(ptr, ptr)");
         let body = self.emit_computation(h, result)!;
         let slot = self.effect_slot(result);
@@ -299,6 +300,19 @@ impl:effects Writer {
         self.mark(dispatch);
         let tag = self.instruction(.integer(64u32), std.fmt.format("call i64 @flurry_cont_operation(ptr %v{})", k.id));
         let binding = self.instruction(.pointer, std.fmt.format("call ptr @flurry_find_operation(ptr %v{}, i64 %v{})", ctx, tag.id));
+
+        -- The arm must execute on the stack that owns its boundary.
+        -- Forwarding preserves the innermost Y slot, and links all
+        -- intervening stacks for cancellation by the outer owner.
+        let owner = self.load(.pointer, self.at_offset(binding.id, 40u32));
+        let here = self.instruction(.integer(1u32), std.fmt.format("icmp eq ptr %v{}, %v{}", owner.id, ctx));
+        let local = self.fresh();
+        let forward = self.fresh();
+        self.branch(here, local, forward);
+        self.mark(forward);
+        std.fmt.format_into(self.text, "  call void @flurry_cont_forward(ptr %v{}, ptr %v{})\n", ctx, k.id);
+        self.jump(again);
+        self.mark(local);
         let entry = self.load(.pointer, self.at_offset(binding.id, 16u32));
         let env = self.load(.pointer, self.at_offset(binding.id, 24u32));
         let prev = self.load(.pointer, self.at_offset(binding.id, 32u32));
@@ -362,13 +376,14 @@ impl:effects Writer {
             } else {
                 self.instruction(.pointer, std.fmt.format("freeze ptr @flurry_arm_{}", name)).id
             }
-            let binding = self.effect_array(5usize);
+            let binding = self.effect_array(6usize);
             self.store(binding, self.load(.pointer, head));
             let tag = key(slot.operation.raw_u32(), slot.operation_arguments);
             self.store(self.at_offset(binding, 8u32), self.number(.integer(64u32), tag));
             self.store(self.at_offset(binding, 16u32), Value { ty: .pointer, id: code });
             self.store(self.at_offset(binding, 24u32), Value { ty: .pointer, id: frame });
             self.store(self.at_offset(binding, 32u32), Value { ty: .pointer, id: parent });
+            self.store(self.at_offset(binding, 40u32), Value { ty: .pointer, id: ctx });
             self.store(head, Value { ty: .pointer, id: binding });
         }
         return self.capture(h, output, ctx, frame) while capturing;

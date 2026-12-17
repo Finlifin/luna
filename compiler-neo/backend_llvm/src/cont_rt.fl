@@ -270,7 +270,7 @@ fn osdcu() -> str {
 -}
 fn continuations() -> str {
 @builtin.str.raw {
-    %cont = type { ptr, ptr, ptr, ptr, ptr, i64, ptr, i64, %pool, %ctx, i32, ptr, ptr, i64, i64 }
+    %cont = type { ptr, ptr, ptr, ptr, ptr, i64, ptr, i64, %pool, %ctx, i32, ptr, ptr, i64, i64, ptr }
 
     define internal void @retire(ptr %k) nounwind {
         %bp = getelementptr %cont, ptr %k, i32 0, i32 6
@@ -355,6 +355,15 @@ fn continuations() -> str {
     }
 
     define internal void @cancel(ptr %k, ptr %ctx) cold nounwind {
+        %cp = getelementptr %cont, ptr %k, i32 0, i32 15
+        %child = load ptr, ptr %cp
+        %more = icmp ne ptr %child, null
+        br i1 %more, label %recurse, label %current
+    recurse:
+        store ptr null, ptr %cp
+        call void @cancel(ptr %child, ptr %ctx)
+        br label %current
+    current:
         %inner = getelementptr %cont, ptr %k, i32 0, i32 9
         %head = load ptr, ptr %inner
         store ptr null, ptr %inner
@@ -438,12 +447,48 @@ fn drive() -> str {
     abort:
         %ap = getelementptr %cont, ptr %k, i32 0, i32 9, i32 5
         %payload = load ptr, ptr %ap
+        %active = getelementptr %ctx, ptr %ctx, i32 0, i32 1
+        %parent = load ptr, ptr %active
+        %outer = icmp eq ptr %parent, null
+        br i1 %outer, label %unwind, label %relay
+    relay:
+        %child = getelementptr %cont, ptr %parent, i32 0, i32 15
+        store ptr %k, ptr %child
+        br label %propagate
+    unwind:
         call void @cancel(ptr %k, ptr %ctx)
+        br label %propagate
+    propagate:
         call void @flurry_abort_enter(ptr %ctx, ptr %payload)
         unreachable
     trap:
         call void @llvm.trap()
         unreachable
+    }
+
+    define void @flurry_cont_forward(ptr %ctx, ptr %k) nounwind {
+        %active = getelementptr %ctx, ptr %ctx, i32 0, i32 1
+        %parent = load ptr, ptr %active
+        %valid = icmp ne ptr %parent, null
+        br i1 %valid, label %handoff, label %trap
+    trap:
+        call void @llvm.trap()
+        unreachable
+    handoff:
+        call void @claim(ptr %k)
+        %child = getelementptr %cont, ptr %parent, i32 0, i32 15
+        store ptr %k, ptr %child
+        %yp = getelementptr %cont, ptr %k, i32 0, i32 12
+        %np = getelementptr %cont, ptr %k, i32 0, i32 13
+        %y = load ptr, ptr %yp
+        %n = load i64, ptr %np
+        %args = call ptr @flurry_cont_args(ptr %k)
+        %op = call i64 @flurry_cont_operation(ptr %k)
+        call void @flurry_cont_yield(ptr %ctx, ptr %args, ptr %y, i64 %n, i64 %op)
+        store ptr null, ptr %child
+        %state = getelementptr %cont, ptr %k, i32 0, i32 10
+        store atomic i32 4, ptr %state release, align 4
+        ret void
     }
 
     define void @flurry_cont_prepare(ptr %k, ptr %value, i64 %size) nounwind {

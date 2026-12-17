@@ -12,6 +12,7 @@ fn harness() -> str {
     @table = internal global {ptr, ptr, ptr} {ptr @acquire, ptr @release, ptr @returns}
     declare ptr @flurry_cap_start(ptr, ptr, ptr, ptr, i64, i64)
     declare ptr @flurry_cont_resume(ptr, ptr, ptr, ptr)
+    declare void @flurry_cont_forward(ptr, ptr)
     declare void @flurry_cont_abort(ptr, ptr)
     declare void @flurry_cont_yield(ptr, ptr, ptr, i64, i64)
     declare ptr @flurry_cont_swap_pool(ptr, ptr)
@@ -86,6 +87,24 @@ fn harness() -> str {
         ret void
     }
 
+    define void @shell(ptr %env, ptr %out, ptr %ctx) noinline {
+        %id = alloca i32
+        store i32 3, ptr %id
+        %node = alloca [4 x ptr]
+        %fn = getelementptr ptr, ptr %node, i32 1
+        %data = getelementptr ptr, ptr %node, i32 2
+        %live = getelementptr ptr, ptr %node, i32 3
+        store ptr null, ptr %node
+        store ptr @destroy, ptr %fn
+        store ptr %id, ptr %data
+        store i64 1, ptr %live
+        store ptr %node, ptr %ctx
+        %k = call ptr @flurry_cap_start(ptr @body, ptr null, ptr %out, ptr %ctx, i64 0, i64 4)
+        call void @flurry_cont_forward(ptr %ctx, ptr %k)
+        call void @llvm.trap()
+        unreachable
+    }
+
     define i32 @main() {
         %ctx = alloca [8 x ptr], align 64
         store [8 x ptr] zeroinitializer, ptr %ctx
@@ -121,13 +140,19 @@ fn harness() -> str {
         %trace = load i32, ptr @trace
         %released = icmp eq i32 %count, 1
         %lifo = icmp eq i32 %trace, 21
+        store i32 0, ptr @trace
+        %nested = call ptr @flurry_cap_start(ptr @shell, ptr null, ptr %b, ptr %ctx, i64 0, i64 4)
+        call void @flurry_cont_abort(ptr %nested, ptr %ctx)
+        %order = load i32, ptr @trace
+        %inner_first = icmp eq i32 %order, 213
         %a1 = and i1 %g1, %g2
         %a2 = and i1 %g3, %g4
         %a3 = and i1 %released, %lifo
         %a4 = and i1 %aligned, %oom
         %j1 = and i1 %a1, %a2
         %j2 = and i1 %a3, %a4
-        %ok = and i1 %j1, %j2
+        %basic = and i1 %j1, %j2
+        %ok = and i1 %basic, %inner_first
         %status = select i1 %ok, i32 0, i32 1
         ret i32 %status
     }
