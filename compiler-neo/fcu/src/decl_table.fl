@@ -22,6 +22,7 @@ pub struct DeclMeta {
     pub kind: NominalKind = .structure,
     pub abi: ?SymId = null,
     pub comptime_phase: bool = false,
+    pub operation_abi: ?u8 = null,
     pub fields: ExtraSlice = ExtraSlice.EMPTY,
     pub associated: ExtraSlice = ExtraSlice.EMPTY,
 }
@@ -135,6 +136,17 @@ impl DenseDeclTable {
     pub fn set_signature(*self, id: DeclId, core: luna_pool.TypeId) -> bool {
         let guard = self.storage.write();
         guard.as_ptr().set_signature(id, core)
+    }
+
+    pub fn effect_abi(*self, id: DeclId) -> ?u8 = self.metadata(id)?.operation_abi;
+
+    pub fn set_effect_abi(*self, id: DeclId, abi: u8) -> bool {
+        return false while abi > 3u8;
+        let guard = self.storage.write();
+        let cols = guard.as_ptr();
+        let i? = cols.local_index(id) else { return false; }
+        cols.meta[i].operation_abi.* = abi;
+        true
     }
 
     pub fn set_call_attributes(*self, id: DeclId, abi: ?SymId, comptime_phase: bool) -> bool {

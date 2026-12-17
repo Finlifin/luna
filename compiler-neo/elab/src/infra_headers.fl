@@ -83,6 +83,10 @@ fn header(input: UnitInput, decl: DeclId) -> #ElabEnv !ElabErr TermId {
     var binder = Binder.open(fc, input, decl)!;
     let owner = binder.owner;
     let attrs = infra_attrs.read(binder.ref)!;
+    if owner.item_tag == .effect_def {
+        let (operation, _, _) = effects.operation_shape(fc, input, decl)!;
+        return error ElabErr.InvalidDeclaration while not fc.decls.set_effect_abi(decl, operation.as(u8));
+    }
     if attrs.abi.is_some() or attrs.phase {
         return error ElabErr.InvalidDeclaration while not fc.decls.set_call_attributes(decl, attrs.abi, attrs.phase);
     }

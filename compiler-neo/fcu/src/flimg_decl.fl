@@ -102,10 +102,13 @@ fn declarations(table: *DeclColumns, input: TermPlan) -> !FlimgErr Tuple<TermPla
         -- Retain the low flags and the v4 stride. The high bits carry
         -- the optional ABI symbol as one plus its image-local index.
         var flags = row.exported.select(1u32, 0u32) + row.transparent.select(2u32, 0u32) + row.comptime_phase.select(4u32, 0u32);
+        if row.operation_abi is op? do {
+            flags += (op.as(u32) + 1u32) * 8u32;
+        }
         if row.abi is sym? do {
             let ix = plan.symbol(sym.raw_u32())!;
-            return error FlimgErr.ImageTooLarge while ix >= u32.MAX / 8u32;
-            flags += (ix + 1u32) * 8u32;
+            return error FlimgErr.ImageTooLarge while ix >= u32.MAX / 64u32;
+            flags += (ix + 1u32) * 64u32;
         }
         out.word(flags);
         let sig = table.signatures.get(i).unwrap();
@@ -207,8 +210,10 @@ impl:decl_access MappedFlimg {
         let v = self.decl_view(index)!;
         let flags = col(v, 2usize);
         var abi: ?SymId = null;
-        if flags >= 8u32 {
-            abi = pool.mapped_symbol(self.lane.*, flags / 8u32 - 1u32).ok_or(FlimgErr.InvalidHandle)!;
+        let op = flags'bitvec[3..6].as(u8);
+        return error FlimgErr.InvalidRecord while op > 4u8;
+        if flags >= 64u32 {
+            abi = pool.mapped_symbol(self.lane.*, flags / 64u32 - 1u32).ok_or(FlimgErr.InvalidHandle)!;
         }
         let kind: NominalKind = col(v, 4usize) match {
             0u32 => .structure,
@@ -226,6 +231,7 @@ impl:decl_access MappedFlimg {
             exported: flags % 2u32 == 1u32,
             transparent: flags % 4u32 >= 2u32,
             abi: abi,
+            operation_abi: if op == 0u8 { null } else { op - 1u8 },
             comptime_phase: flags % 8u32 >= 4u32,
             kind: kind,
             fields: span(v, 5usize, col(v, 17usize))!,
@@ -324,6 +330,7 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
         let abi = upstream.ref.strings.intern("system").unwrap();
         let caller = upstream.ref.decls.add(.name = name, .exported = true);
         std.panic.assert(upstream.ref.decls.set_call_attributes(caller, abi, true));
+        std.panic.assert(upstream.ref.decls.set_effect_abi(caller, 1u8));
         let compact = upstream.ref.decls.add();
         let fields = [TermId.TY_BOOL];
         std.panic.assert(upstream.ref.decls.set_fields(compact, fields.as_slice(), .kind = .packed_bit));
@@ -337,6 +344,7 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
     let _ = fc.ref.strings.intern("different symbol sequence").unwrap();
     fc.mount_upstream_flimg(path.as_str(), key).unwrap();
     let row = fc.metadata(DeclId.new(0u32).unwrap()).unwrap();
+    std.panic.assert_eq(row.operation_abi, 1u8);
     std.panic.assert(row.exported and not row.transparent and row.comptime_phase);
     std.panic.assert_eq(fc.ref.strings.get(row.abi.unwrap()), "system");
     let layout = fc.metadata(DeclId.new(1u32).unwrap()).unwrap();
