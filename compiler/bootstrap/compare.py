@@ -366,6 +366,11 @@ fn relay(f: fn(i32) -> #ask i32) -> #ask i32 { f(21)# }
 fn main() -> i32 { relay(produce)# { ask(x) => x + x, } }
 """
 
+GUARDED = """pure comptime fn allowed(T: Type) -> bool { T == i32 }
+fn pick(x: T) -> T where T, requires allowed(T) { x }
+fn main() -> i32 { pick(42) }
+"""
+
 ERROR_VIEW = """enum ReadErr { Empty, Invalid }
 pub fn wrap(p: *i32) -> !ReadErr &p *i32 { p }
 fn main() -> i32 {
@@ -1655,6 +1660,20 @@ fn main() -> i32 { take(42, .flag = false) }
     "nf_storage_array": ("fn identity(x: Array<i32, 4>) -> Array<i32, 4> { x } fn main() -> i32 { let f = identity; 42 }", 42),
     "nf_storage_mismatch": ("fn identity(x: Array<i32, 4>) -> Array<i32, 3> { x } fn main() -> i32 { let f = identity; 42 }", None),
     "nf_storage_shadow": ("struct SimdStorage { n: i32 } fn main() -> i32 { SimdStorage { n: 42 }.n }", 42),
+    "predicate_guard_forward": ("""pure comptime fn allowed(T: Type) -> bool { T == i32 }
+fn pick(x: T) -> T where T, requires allowed(T) { x }
+fn relay(x: U) -> U where U, requires allowed(U) { pick(x) } fn main() -> i32 { relay(42) }
+""", 42),
+    "predicate_guard_unproved": ("""pure comptime fn allowed(T: Type) -> bool { T == i32 }
+fn pick(x: T) -> T where T, requires allowed(T) { x }
+fn relay(x: U) -> U where U { pick(x) } fn main() -> i32 { relay(42) }
+""", None),
+    "predicate_guard_domain": (GUARDED.replace("-> bool { T == i32 }", "-> i32 { 42 }").replace("pick(42)", "42"), None),
+    "predicate_guard_accept": (GUARDED, 42),
+    "predicate_guard_reject": (GUARDED.replace("pick(42)", "if pick(true) { 42 } else { 1 }"), None),
+    "predicate_guard_scalar": ("pure comptime fn enabled(flag: bool) -> bool { flag } fn pick() -> i32 where flag: bool, requires enabled(flag) { 42 } fn main() -> i32 { pick<true>() }", 42),
+    "predicate_guard_false": ("pure comptime fn enabled(flag: bool) -> bool { flag } fn pick() -> i32 where flag: bool, requires enabled(flag) { 42 } fn main() -> i32 { pick<false>() }", None),
+    "predicate_guard_reflection": (GUARDED.replace("requires allowed(T)", "requires Type.predicates.is_integer(T)"), 42),
     "newtype_scalar": ("newtype Key = u64; fn read(x: Key) -> u64 { x.as(u64) } fn main() -> i32 { read(42u64.as(Key)).as(i32) }", 42),
     "newtype_method": ("newtype Key = i32; impl Key { fn read(self) -> i32 { self.as(i32) } } fn main() -> i32 { 42.as(Key).read() }", 42),
     "newtype_generic": ("newtype Key<T> = T; fn read(x: Key<i32>) -> i32 { x.as(i32) } fn main() -> i32 { read(42.as(Key<i32>)) }", 42),

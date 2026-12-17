@@ -463,6 +463,36 @@ fn classify(scope: *Namespace, s: Input, pos: usize, query: str, ty: ValueType) 
     s.reject(pos, "unsupported type predicate")
 }
 
+-- Validate an open requirement with symbolic inputs. Its truth is
+-- determined at application, in the declaring module's lexical scope.
+pub fn test_predicate(scope: *Namespace, files: Slice<Source>, header: usize, start: usize, end: usize, args: Slice<Argument>, open: bool) -> bool {
+    let owner = scope.headers[header].owner.*;
+    let s = files[owner].input();
+    let locals = Vec<Local>.new();
+    for j in 0usize..scope.generic_count(header) {
+        let input = args[j].*;
+        input match {
+            .environment(_) => continue,
+            _ => {},
+        }
+        let pos = scope.headers[header].params[j].pos.*;
+        var value = Value.from_argument(s, owner, pos, input);
+        scope.value_slot(header, j) match {
+            (_, .pointer(_))? => {},
+            (_, ty)? => value = value.coerce(s, pos, scalar_kind(s, pos, ty), false),
+            null => {},
+        }
+        locals.push(Local { pos: pos, value: value });
+    }
+    let eval = Eval { files: files, scope: scope, definitions: scope.staged.as_slice(), active: scope.evaluating.as_slice() }
+    let store = Store { objects: Vec<Vec<Property>>.new(), initializers: Vec<Vec<u64>>.new() }
+    let (value, after) = eval.expression(store.ref, owner, start, locals.as_slice(), open, 0usize);
+    if value.kind != Kind.boolean or value.optional or after != end {
+        s.reject(start, "expected boolean comptime requirement");
+    }
+    open or value.bits != 0u64
+}
+
 struct Eval {
     files: Slice<Source>,
     scope: *Namespace,

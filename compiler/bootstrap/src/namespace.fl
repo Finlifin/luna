@@ -1239,6 +1239,13 @@ struct Method {
     target: usize,
 }
 
+struct PredicateBound {
+    call: TypeUse,
+    header: usize,
+    start: usize,
+    end: usize,
+}
+
 struct Requirement {
     projection: ?usize,
     member: ?usize,
@@ -1285,6 +1292,7 @@ pub struct Namespace {
     evaluating: Vec<bool>,
     initializers: Vec<Vec<u64>>,
     constants: Vec<?Constant>,
+    predicates: Vec<PredicateBound>,
     requirements: Vec<Requirement>,
     evidence: Vec<Evidence>,
     proving: Vec<Tuple<usize, usize>>,
@@ -1339,6 +1347,7 @@ impl Namespace {
             evaluating: Vec<bool>.new(),
             initializers: Vec<Vec<u64>>.new(),
             constants: Vec<?Constant>.new(),
+            predicates: Vec<PredicateBound>.new(),
             requirements: Vec<Requirement>.new(),
             evidence: Vec<Evidence>.new(),
             proving: Vec<Tuple<usize, usize>>.new(),
@@ -1391,6 +1400,16 @@ impl Namespace {
                 break while take(s, look.ref, "{") or take(s, look.ref, "=") or take(s, look.ref, ">");
             }
             if take(s, p, "requires") {
+                let start = p.*;
+                var look = start;
+                let _ = staging.path(s, look.ref);
+                if take(s, look.ref, "(") {
+                    let id? = header else { s.reject(start, "missing predicate binder"); }
+                    let call = TypeUse.parse(s, p);
+                    self.predicates.push(PredicateBound { call: call, header: id, start: start, end: p.* });
+                    break while not take(s, p, ",");
+                    continue;
+                }
                 let name = identifier(s, p);
                 var slot = 0usize;
                 while slot < params.len() and params[slot].name.as_str() != name {
@@ -1579,6 +1598,9 @@ impl Namespace {
         for i in 0usize..types.len() {
             self.check_input(files, s, pos, header, i, types[i].*, types);
         }
+        if not self.test_predicates(files, header, types) {
+            s.reject(pos, "comptime requirement not satisfied");
+        }
         for i in 0usize..self.requirements.len() {
             let item = self.requirements[i];
             continue while item.header.* != header and self.headers[header].parent.* != item.header.*;
@@ -1592,6 +1614,92 @@ impl Namespace {
                 s.reject(pos, "trait bound not satisfied");
             }
         }
+    }
+
+    fn predicate_inputs(*self, files: Slice<Source>, index: usize, args: Slice<Argument>) -> Vec<Argument> {
+        let bound = self.predicates[index];
+        let nodes = bound.call.nodes.as_slice();
+        let inputs = nodes.slice(0usize, nodes.len() - 1usize).unwrap();
+        let header = bound.header.*;
+        TypeUse.evaluate_nodes(inputs, self, files, self.headers[header].owner.*, header, args, 0usize, null)
+    }
+
+    -- An open call needs evidence in the caller's lexical binder. Compare
+    -- applied arguments and resolved definitions, not parameter spellings.
+    fn proves_predicate(*self, files: Slice<Source>, index: usize, inputs: Slice<Argument>, caller: usize) -> bool {
+        for j in 0usize..self.predicates.len() {
+            let bound = self.predicates[index];
+            let root = bound.call.nodes[bound.call.nodes.len() - 1usize];
+            let owner = self.headers[bound.header.*].owner.*;
+            let name = root.path.as_str();
+            let target = self.find(files, owner, name, bound.start.*);
+            let other = self.predicates[j];
+            let id = other.header.*;
+            continue while id != caller and self.headers[caller].parent.* != id;
+            let head = other.call.nodes[other.call.nodes.len() - 1usize];
+            let source = self.headers[id].owner.*;
+            let path = head.path.as_str();
+            if target.is_none() {
+                continue while name != path or not name.starts_with("Type.predicates.");
+            } else {
+                continue while self.find(files, source, path, other.start.*) != target;
+            }
+            continue while inputs.len() != head.labels.len();
+            var n = 0usize;
+            while n < inputs.len() {
+                let a = root.labels[n].*;
+                let b = head.labels[n].*;
+                break while a.is_some() != b.is_some();
+                if a.is_some() {
+                    var left = a.unwrap();
+                    var right = b.unwrap();
+                    break while identifier(files[owner].input(), left.ref) != identifier(files[source].input(), right.ref);
+                }
+                n += 1usize;
+            }
+            continue while n != inputs.len();
+            let vars = self.variables(id);
+            let values = self.predicate_inputs(files, j, vars.as_slice());
+            continue while inputs.len() != values.len();
+            n = 0usize;
+            while n < inputs.len() and inputs[n].* == values[n].* {
+                n += 1usize;
+            }
+            return true while n == inputs.len();
+        }
+        false
+    }
+
+    fn test_predicates(*self, files: Slice<Source>, header: usize, types: Slice<Argument>) -> bool {
+        for i in 0usize..self.predicates.len() {
+            let bound = self.predicates[i];
+            let id = bound.header.*;
+            continue while id != header and self.headers[header].parent.* != id;
+            let start = bound.start.*;
+            let end = bound.end.*;
+            let inputs = self.predicate_inputs(files, i, types);
+            var caller: ?usize = null;
+            for j in 0usize..inputs.len() {
+                inputs[j].* match {
+                    .type_value(.variable(source, _)) => caller = source,
+                    .variable(source, _, _) => caller = source,
+                    .abstract_quote(source, _) => caller = source,
+                    .type_value(t) => {
+                        return false while self.open_type(t);
+                    },
+                    _ => {},
+                }
+            }
+            caller match {
+                source? => {
+                    return false while not self.proves_predicate(files, i, inputs.as_slice(), source);
+                },
+                null => {
+                    return false while not staging.test_predicate(self, files, id, start, end, types, false);
+                },
+            }
+        }
+        true
     }
 
     fn associated_member(*self, files: Slice<Source>, header: usize, slot: usize, pos: usize, name: str) -> usize {
@@ -1839,6 +1947,11 @@ impl Namespace {
             inputs.push(vars[offset + j].*);
         }
         return inputs while method == implementation;
+        for j in 0usize..self.predicates.len() {
+            if self.predicates[j].header.* == header {
+                s.reject(pos, "additional method predicate");
+            }
+        }
         for j in 0usize..self.requirements.len() {
             let req = self.requirements[j];
             continue while req.header.* != header;
@@ -2103,6 +2216,12 @@ impl Namespace {
     -- completed instances only once all implementation headers are bound,
     -- including types reached from signatures, fields and substitutions.
     fn check_formations(*self, files: Slice<Source>) {
+        for i in 0usize..self.predicates.len() {
+            let bound = self.predicates[i];
+            let id = bound.header.*;
+            let vars = self.variables(id);
+            let _ = staging.test_predicate(self, files, id, bound.start.*, bound.end.*, vars.as_slice(), true);
+        }
         for i in 0usize..self.headers.len() {
             let header = self.headers[i];
             let .alias(index) = header.body.* else { continue; }
@@ -2934,6 +3053,14 @@ impl Namespace {
     }
 
     fn prove_bounds(*self, files: Slice<Source>, header: usize, bindings: Slice<?Argument>) -> bool {
+        if not self.predicates.is_empty() {
+            let types = Vec<Argument>.new();
+            for j in 0usize..bindings.len() {
+                let input? = bindings[j].* else { return false; }
+                types.push(input);
+            }
+            return false while not self.test_predicates(files, header, types.as_slice());
+        }
         for j in 0usize..self.requirements.len() {
             let requirement = self.requirements[j];
             continue while requirement.header.* != header;
