@@ -10,6 +10,7 @@ use std.prelude.*;
 pub struct UnitInput {
     pub hir: *FileHir<>,
     pub range: ExtraSlice,
+    pub attrs_root: ?ModuleId = null,
     pub builtin_root: ?ModuleId = null,
     pub files: ?Slice<FileHir<>> = null,
     pub ranges: ?Slice<ExtraSlice> = null,
