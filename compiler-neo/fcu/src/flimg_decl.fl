@@ -27,6 +27,7 @@ fn role(kind: NominalKind) -> u32 {
         .array => 3u32,
         .packed_byte => 4u32,
         .packed_bit => 5u32,
+        .shared_storage => 6u32,
     }
 }
 
@@ -216,6 +217,7 @@ impl:decl_access MappedFlimg {
             3u32 => .array,
             4u32 => .packed_byte,
             5u32 => .packed_bit,
+            6u32 => .shared_storage,
             _ => return error FlimgErr.InvalidRecord,
         }
         DeclMeta {
@@ -317,6 +319,10 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
         let compact = upstream.ref.decls.add();
         let fields = [TermId.TY_BOOL];
         std.panic.assert(upstream.ref.decls.set_fields(compact, fields.as_slice(), .kind = .packed_bit));
+        let shared = upstream.ref.decls.add();
+        let c = upstream.ref.strings.intern("c").unwrap();
+        std.panic.assert(upstream.ref.decls.set_call_attributes(shared, c, false));
+        std.panic.assert(upstream.ref.decls.set_fields(shared, fields.as_slice(), .kind = .shared_storage));
         upstream.export_flimg(luna_base.PackageId.new(0u16).unwrap(), path.as_str()).unwrap()
     }
     var fc = fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
@@ -328,5 +334,8 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
     let layout = fc.metadata(DeclId.new(1u32).unwrap()).unwrap();
     std.panic.assert_eq(layout.kind, NominalKind.packed_bit);
     std.panic.assert(layout.abi.is_none() and not layout.comptime_phase);
+    let shared = fc.metadata(DeclId.new(2u32).unwrap()).unwrap();
+    std.panic.assert_eq(shared.kind, NominalKind.shared_storage);
+    std.panic.assert_eq(fc.ref.strings.get(shared.abi.unwrap()), "c");
     std.fs.remove_file(path.as_str()).unwrap();
 }

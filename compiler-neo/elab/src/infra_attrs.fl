@@ -95,15 +95,18 @@ fn apply(b: *Binder, attributes: *Attributes, pkg: PackageId, attr: HirNodeId) -
                 }
             },
             "__flurry_abi" => {
+                let function = owner.item_tag matches .fn_def or .fn_decl;
+                let layout = owner.item_tag matches .struct_def or .union_def;
                 return error ElabErr.InvalidDeclaration while not called
                     or attributes.abi.*.is_some()
-                    or not (owner.item_tag matches .fn_def or .fn_decl);
+                    or not (layout or (function and not owner.modifiers.is_comptime));
                 return error ElabErr.InvalidCall while input.hir.node(node).unwrap().children.len != 2u32 or tag(source, rhs) != .resolved_param;
                 let actual = b.child(node, 1usize)!;
                 return error ElabErr.InvalidType while tag(input, actual) != .symbol;
                 let symbol = input.hir.node(actual).unwrap().name.ok_or(ElabErr.InvalidType)!;
                 let spelling = fc.strings.get(symbol).unwrap_or("");
-                return error ElabErr.InvalidType while spelling != "c" and spelling != "system";
+                return error ElabErr.InvalidType while layout and spelling != "c";
+                return error ElabErr.InvalidType while not (spelling matches "c" or "system" or "stdcall" or "win64" or "sysv64");
                 attributes.abi.* = symbol;
             },
             "__flurry_comptime_phase" => {
@@ -172,4 +175,35 @@ test attribute_conflicts_and_foreign_bindings_are_distinct {
     input.attrs_root = file.module;
     var local = Binder.open(fc.ref, input, record).unwrap();
     std.panic.assert(read(local.ref) matches error ElabErr.InvalidDeclaration);
+}
+
+test c_aggregate_abi_preserves_distinct_struct_and_union_layouts {
+    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file =
+        expr_tests
+            .frontend(
+                "pub pure comptime fn abi(name: Symbol) -> Object { { __flurry_abi: name } } ^attrs.abi(.c) struct Pair { first:u8, second:u64, } ^attrs.abi(.c) union Shared { first:u8, second:u64, } ^attrs.abi(.system) struct Bad {} ^attrs.abi(.c) comptime fn staged() -> u32 { 2u32 }",
+                fc.ref.strings,
+            );
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.attrs_root = file.module;
+    let pair = infra_tests.find(fc.ref, input, "Pair");
+    let shared = infra_tests.find(fc.ref, input, "Shared");
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    let items = [pair, shared];
+    for i in 0usize..2usize {
+        let d = items[i].*;
+        let sig = infra_headers.elaborate_decl_sig(pt.ref, input, d)# {
+            luna_base.emit_diag(_) => std.panic.panic("C layout rejected"),
+        }
+        let core = sig.unwrap();
+        std.panic.assert_eq(fc.metadata(d).unwrap().abi, fc.ref.strings.lookup("c"));
+        std.panic.assert_eq(infra_reflect.layout(fc.ref, core, 1u32, u32.MAX), 8u64);
+        std.panic.assert_eq(infra_reflect.layout(fc.ref, core, 0u32, u32.MAX), (i == 0usize).select(16u64, 8u64));
+        std.panic.assert_eq(infra_reflect.layout(fc.ref, core, 4u32, 1u32), (i == 0usize).select(8u64, 0u64));
+    }
+    var bad = Binder.open(fc.ref, input, infra_tests.find(fc.ref, input, "Bad")).unwrap();
+    std.panic.assert(read(bad.ref) matches error ElabErr.InvalidType);
+    var staged = Binder.open(fc.ref, input, infra_tests.find(fc.ref, input, "staged")).unwrap();
+    std.panic.assert(read(staged.ref) matches error ElabErr.InvalidDeclaration);
 }

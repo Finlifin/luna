@@ -31,7 +31,11 @@ fn members(fc: *Fcu<>, input: UnitInput, decl: DeclId) -> !ElabErr void {
 fn fields(binder: *Binder, layout: ?NominalKind) -> !ElabErr TermId {
     let h = binder.input.hir.*;
     let item = binder.owner.node.*;
-    let kind: NominalKind = if binder.owner.item_tag.* == .enum_def { .enumeration } else { layout.unwrap_or(NominalKind.structure) }
+    let kind: NominalKind = binder.owner.item_tag.* match {
+        .enum_def => .enumeration,
+        .union_def => .shared_storage,
+        _ => layout.unwrap_or(NominalKind.structure),
+    }
     var terms = Vec<TermId>.new();
     for i in 0usize..h.node(item).unwrap().children.len_usize() {
         let edge = h.child(item, i).unwrap();

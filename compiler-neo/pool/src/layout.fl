@@ -19,6 +19,7 @@ pub enum NominalKind {
     array,
     packed_byte,
     packed_bit,
+    shared_storage,
 }
 
 derive Clone, Copy, Eq, Debug for NominalKind;
@@ -167,15 +168,18 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         TermId.from_raw(raw).ok_or(LayoutErr.UnsupportedIncompleteType)
     }
 
-    fn aggregate(*self, fields: Slice<TermId>, variants: bool, niche: NicheKind, .unaligned: bool = false) -> ![AllocErr, LayoutErr] TypeLayout {
+    fn aggregate(*self, fields: Slice<TermId>, kind: NominalKind, niche: NicheKind) -> ![AllocErr, LayoutErr] TypeLayout {
         var size = 0u64;
         var align = 1u32;
         var offsets = Vec<u64, .A = A, .allocator = alloc>.new();
         for i in 0usize..fields.len() {
             let field = self.compute(fields[i].*)!;
-            let alignment = unaligned.select(1u32, field.align);
+            let alignment = (kind == .packed_byte).select(1u32, field.align);
             align = align.max(alignment);
-            if variants {
+            if kind == .enumeration or kind == .shared_storage {
+                if kind == .shared_storage {
+                    offsets.try_push(0u64)!;
+                }
                 size = size.max(field.size);
                 continue;
             }
@@ -183,7 +187,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             offsets.try_push(start)!;
             size = start.checked_add(field.size).ok_or(LayoutErr.LayoutOverflow)!;
         }
-        if variants {
+        if kind == .enumeration {
             var result = tagged(size, align, fields.len())!;
             result.niche = niche;
             return result;
@@ -241,7 +245,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             fields.try_push(applied)!;
         }
         return self.bit_fields(id, fields.as_slice()) while def.kind == .packed_bit;
-        self.aggregate(fields.as_slice(), def.kind == .enumeration, def.niche, .unaligned = def.kind == .packed_byte)
+        self.aggregate(fields.as_slice(), def.kind, def.niche)
     }
 
     fn composite(*self, id: TermId, tag: RawTermTag) -> ![AllocErr, LayoutErr] TypeLayout {
@@ -251,7 +255,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             continue while not self.pool.*.extra_is_term(id, i);
             members.try_push(self.extra(id, i)!)!;
         }
-        self.aggregate(members.as_slice(), tag == RawTermTag.ERROR_QUALIFIED, .none)
+        self.aggregate(members.as_slice(), if tag == RawTermTag.ERROR_QUALIFIED { NominalKind.enumeration } else { NominalKind.structure }, .none)
     }
 
     fn shape(*self, id: TermId) -> ![AllocErr, LayoutErr] TypeLayout {
