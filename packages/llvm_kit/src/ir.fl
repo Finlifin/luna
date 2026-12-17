@@ -644,15 +644,25 @@ impl Builder {
         return error LlvmErr.ContextMismatch while ty.context.raw.* != owner.module.context.*.raw.*;
         let api = owner.module.context.*.api.*;
         let kind = unsafe { api.LLVMGetTypeKind.get()(ty.raw) }
-        return error LlvmErr.Parameter while kind != 10i32;
-        let count = unsafe { api.LLVMCountStructElementTypes.get()(ty.raw) }
-        return error LlvmErr.Parameter while fields.len() != count.as(usize);
+        let count = if kind == 10i32 {
+            unsafe { api.LLVMCountStructElementTypes.get()(ty.raw) }.as(u64)
+        } else if kind == 11i32 {
+            unsafe { api.LLVMGetArrayLength2.get()(ty.raw) }
+        } else {
+            return error LlvmErr.Parameter;
+        }
+        return error LlvmErr.Parameter while count > 4294967295u64 or fields.len().as(u64) != count;
 
         -- Validate every operand before changing the instruction stream.
         for i in 0usize..fields.len() {
             let field = fields[i].*;
             self.check(field)!;
-            let valid = unsafe { api.LLVMTypeOf.get()(field.raw) == api.LLVMStructGetTypeAtIndex.get()(ty.raw, i.as(u32)) }
+            let expected = if kind == 10i32 {
+                unsafe { api.LLVMStructGetTypeAtIndex.get()(ty.raw, i.as(u32)) }
+            } else {
+                unsafe { api.LLVMGetElementType.get()(ty.raw) }
+            }
+            let valid = unsafe { api.LLVMTypeOf.get()(field.raw) == expected }
             return error LlvmErr.Width while not valid;
         }
         var raw = unsafe { api.LLVMGetUndef.get()(ty.raw) }
@@ -667,9 +677,14 @@ impl Builder {
         let api = value.module.context.*.api.*;
         let ty = unsafe { api.LLVMTypeOf.get()(value.raw) }
         let kind = unsafe { api.LLVMGetTypeKind.get()(ty) }
-        return error LlvmErr.Parameter while kind != 10i32;
-        let count = unsafe { api.LLVMCountStructElementTypes.get()(ty) }
-        return error LlvmErr.Parameter while index >= count;
+        let count = if kind == 10i32 {
+            unsafe { api.LLVMCountStructElementTypes.get()(ty) }.as(u64)
+        } else if kind == 11i32 {
+            unsafe { api.LLVMGetArrayLength2.get()(ty) }
+        } else {
+            return error LlvmErr.Parameter;
+        }
+        return error LlvmErr.Parameter while index.as(u64) >= count;
         let raw = unsafe { api.LLVMBuildExtractValue.get()(self.raw.*, value.raw, index, "\0".ptr()) }
         Value { module: value.module, function: value.function, raw: raw }
     }

@@ -185,6 +185,12 @@ typealias LLVMGetNamedGlobalFn =
 typealias LLVMVectorTypeFn =
     ^attrs.abi(.c)
     unsafe fn(Handle, u32) -> Handle;
+typealias LLVMGetArrayLength2Fn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> u64;
+typealias LLVMGetElementTypeFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> Handle;
 typealias LLVMBuildRetFn =
     ^attrs.abi(.c)
     unsafe fn(Handle, Handle) -> Handle;
@@ -309,6 +315,8 @@ pub struct Llvm {
     LLVMBuildIntCast2: Binding<LLVMBuildIntCast2Fn>,
     LLVMGetNamedGlobal: Binding<LLVMGetNamedGlobalFn>,
     LLVMVectorType: Binding<LLVMVectorTypeFn>,
+    LLVMGetArrayLength2: Binding<LLVMGetArrayLength2Fn>,
+    LLVMGetElementType: Binding<LLVMGetElementTypeFn>,
     LLVMBuildRet: Binding<LLVMBuildRetFn>,
     LLVMVerifyModule: Binding<LLVMVerifyModuleFn>,
     LLVMPrintModuleToString: Binding<LLVMPrintModuleToStringFn>,
@@ -529,6 +537,12 @@ impl Llvm {
                 _ => return error LlvmErr.Symbol,
             },
             LLVMVectorType: lib.require("LLVMVectorType", LLVMVectorTypeFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetArrayLength2: lib.require("LLVMGetArrayLength2", LLVMGetArrayLength2Fn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetElementType: lib.require("LLVMGetElementType", LLVMGetElementTypeFn)! {
                 _ => return error LlvmErr.Symbol,
             },
             LLVMBuildRet: lib.require("LLVMBuildRet", LLVMBuildRetFn)! {
