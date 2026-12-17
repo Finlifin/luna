@@ -5,7 +5,7 @@ use lexer.identifier;
 use llvm_kit.{BasicBlock, Context, Function, IntPredicate, Llvm, LlvmErr, StackSlot, TargetMachine, Value}
 use manifest.Package;
 use mono.{Operand, Plan}
-use namespace.Origin;
+use namespace.{Origin, Storage}
 use native;
 use sources.Source;
 use std.prelude.*;
@@ -521,7 +521,12 @@ pub fn compile(
         continue while program.scope.open_definition(id);
         let width = program.scope.tag_width(id);
         let instance = program.scope.definitions[id];
-        let ty = if program.scope.tagged(id) {
+        let role = program.scope.storage_role(id);
+        let ty = if role == Storage.array or role == Storage.vector {
+            let .integer(length, false) = instance.arguments[1usize].* else { return error LlvmErr.Malformed; }
+            let element = layout.get(instance.fields[0usize].*);
+            if role == Storage.vector { ctx.vector(element, length.as(u32))! } else { ctx.array(element, length)! }
+        } else if program.scope.tagged(id) {
             let members = if instance.origin.* == Origin.fallible { instance.args } else { instance.fields }
             var bytes = 0u64;
             var alignment = 1u32;
@@ -602,7 +607,11 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
         continue while program.scope.open_definition(id);
         let width = program.scope.tag_width(id);
         let instance = program.scope.definitions[id];
-        let shape = if program.scope.tagged(id) {
+        let role = program.scope.storage_role(id);
+        let shape = if role == Storage.array or role == Storage.vector {
+            let .integer(length, false) = instance.arguments[1usize].* else { return error LlvmErr.Malformed; }
+            fl3.sequence(role == Storage.vector, length, fl3.physical(instance.fields[0usize].*, physical.as_slice()))
+        } else if program.scope.tagged(id) {
             layout.unions[id].*.unwrap()
         } else if instance.origin.* == Origin.pointer {
             fl3.pointer_layout()

@@ -108,6 +108,37 @@ fn index(scope: *Namespace, files: *Vec<Source>, root: usize, s: Input) -> Vec<O
     let imports = Namespace.new();
     bindings(scope, files[primitives].input(), primitives);
     let items = declarations(scope, imports.ref, files[effects].input(), effects);
+    let types = root + 3usize;
+    let arrays = root + 4usize;
+    let mem = files.len();
+    files.push(Source { source: s, path: String.from_str("mem"), parent: root, unit: unit });
+    files[types].parent.* = root;
+    files[arrays].parent.* = mem;
+    scope.insert(root, "mem", .module(mem), .package_scope, 0usize);
+    scope.insert(root, "primitives", .module(types), .package_scope, 0usize);
+    scope.insert(mem, "array", .module(arrays), .package_scope, 0usize);
+    for id in types..arrays + 1usize {
+        let source = files[id].input();
+        var cursor = 0usize;
+        while not take(source, cursor.ref, "") {
+            if take(source, cursor.ref, "{") {
+                balanced(source, cursor.ref, "}");
+                continue;
+            }
+            if not take(source, cursor.ref, "pub") {
+                let _ = next(source, cursor.ref);
+                continue;
+            }
+            if take(source, cursor.ref, "const") {
+                scope.storage_binding(source, cursor, id, .public) match {
+                    end? => cursor = end,
+                    null => {},
+                }
+            } else if take(source, cursor.ref, "use") {
+                cursor = imports.import_path(source, cursor, id, "", .public, 0usize);
+            }
+        }
+    }
     var owner = root;
     var p = 0usize;
     while not take(s, p.ref, "") {

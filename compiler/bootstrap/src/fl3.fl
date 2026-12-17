@@ -226,8 +226,12 @@ fn nominal_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: S
         return;
     }
     let decl = scope.declaration(id);
-    byte(h, 10u8);
+    let nf = decl.storage.* != namespace.Storage.ordinary;
+    byte(h, if nf { 11u8 } else { 10u8 });
     declaration(h, scope, files, packages, decl.owner.*, decl.name.as_str(), decl.kind());
+    if nf {
+        byte(h, 0u8);
+    }
     let actual = scope.definitions[id].arguments;
     let count = actual.len().as(u32).to_le_bytes();
     h.update(count.as_slice());
@@ -433,6 +437,10 @@ pub fn tag_layout(width: u32) -> Digest {
 fn text_layout() -> Digest {
     let width = inline if build.target.is_64_bit() { "64" } else { "32" }
     node("struct", [unit("ptr"), node("int", [atom(width)])])
+}
+
+pub fn sequence(vector: bool, length: u64, element: Digest) -> Digest {
+    node(if vector { "vec" } else { "array" }, [atom(std.fmt.format("{}", length).as_str()), element])
 }
 
 pub fn structure(fields: Slice<ValueType>, layouts: Slice<?Digest>) -> Digest {

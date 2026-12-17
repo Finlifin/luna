@@ -860,7 +860,17 @@ struct VariantGroup {
     end: usize,
 }
 
+pub enum Storage {
+    ordinary,
+    array,
+    vector,
+    underlying,
+}
+
+derive Clone, Copy, Eq for Storage;
+
 pub struct Template {
+    storage: Storage,
     wrapper: bool,
     visibility: Vec<Access>,
     c_abi: bool,
@@ -979,12 +989,33 @@ impl Header {
 }
 
 impl Template {
+    fn create(owner: usize, name: str, start: usize, header: usize, record: bool, wrapper: bool) -> Self {
+        Template {
+            storage: Storage.ordinary,
+            wrapper: wrapper,
+            visibility: Vec<Access>.new(),
+            c_abi: false,
+            intrinsic: false,
+            groups: Vec<VariantGroup>.new(),
+            labels: Vec<Vec<String>>.new(),
+            arities: Vec<usize>.new(),
+            pos: start,
+            record: record,
+            pending: Vec<TypeUse>.new(),
+            header: header,
+            owner: owner,
+            name: String.from_str(name),
+            members: Vec<String>.new(),
+        }
+    }
+
     pub fn kind(*self) -> u8 {
+        return 11u8 while self.storage.* != Storage.ordinary;
         return 5u8 while self.wrapper.*;
         if self.record.* { 3u8 } else { 4u8 }
     }
 
-    fn enumeration(*self) -> bool = not self.record.* and not self.wrapper.*;
+    fn enumeration(*self) -> bool = self.storage.* == Storage.ordinary and not self.record.* and not self.wrapper.*;
 
     -- Depth-first declaration order assigns one index per leaf. A group
     -- records a half-open interval and contributes no value or tag.
@@ -1875,6 +1906,54 @@ impl Namespace {
         p
     }
 
+    -- Only a typed binding from a sysroot package can assign a physical
+    -- role. Its public name and input labels do not select the layout.
+    fn storage_binding(*self, s: Input, offset: usize, owner: usize, access: Access) -> ?usize {
+        var p = offset;
+        let name = identifier(s, p.ref);
+        return null while not take(s, p.ref, ":")
+            or not take(s, p.ref, "pure")
+            or not take(s, p.ref, "comptime")
+            or not take(s, p.ref, "fn")
+            or not take(s, p.ref, "<");
+        return null while take(s, p.ref, "...");
+        let header = self.headers.len();
+        let (params, end) = self.parameters(s, p, .header = header);
+        p = end;
+        expect(s, p.ref, ">");
+        expect(s, p.ref, "->");
+        expect(s, p.ref, "Type");
+        expect(s, p.ref, "=");
+        expect(s, p.ref, ".");
+        let key = identifier(s, p.ref);
+        expect(s, p.ref, "'");
+        expect(s, p.ref, "builtin");
+        expect(s, p.ref, ";");
+        let role = if key == "Array" {
+            Storage.array
+        } else if key == "SimdStorage" {
+            Storage.vector
+        } else if key == "MaybeUninitStorage" or key == "ManuallyDropStorage" {
+            Storage.underlying
+        } else {
+            s.reject(offset, "unsupported normal form binding")
+        }
+        let size = if role == Storage.underlying { 1usize } else { 2usize }
+        if
+            params.len() != size
+                or params[0usize].domain.* != Domain.type_value
+                or (size == 2usize and params[1usize].domain.* != Domain.integer(.unsigned_size))
+        {
+            s.reject(offset, "invalid storage signature");
+        }
+        self.insert(owner, name, Target.type_head(header), access, offset);
+        self.headers.push(Header { parent: null, owner: owner, params: params, body: TypeBody.nominal(self.templates.len()) });
+        var decl = Template.create(owner, name, offset, header, false, false);
+        decl.storage = role;
+        self.templates.push(decl);
+        p
+    }
+
     fn definition(
         *self,
         stage: *staging.Table,
@@ -1904,22 +1983,7 @@ impl Namespace {
             Vec<Parameter>.new()
         }
         self.headers.push(Header { parent: null, owner: owner, params: params, body: TypeBody.nominal(self.templates.len()) });
-        let decl = Template {
-            wrapper: wrapper,
-            visibility: Vec<Access>.new(),
-            c_abi: false,
-            intrinsic: false,
-            groups: Vec<VariantGroup>.new(),
-            labels: Vec<Vec<String>>.new(),
-            arities: Vec<usize>.new(),
-            pos: start,
-            record: record,
-            pending: Vec<TypeUse>.new(),
-            header: header,
-            owner: owner,
-            name: String.from_str(name),
-            members: Vec<String>.new(),
-        }
+        let decl = Template.create(owner, name, start, header, record, wrapper);
         if wrapper {
             expect(s, p, "=");
             decl.pending.push(TypeUse.parse(s, p));
@@ -2115,6 +2179,24 @@ impl Namespace {
             return i while same;
         }
         let fields = Vec<ValueType>.new();
+        let role = self.templates[head].storage.*;
+        if role != Storage.ordinary {
+            let inner = args[0usize].*.as_type(files[owner].input(), pos);
+            if role == Storage.vector {
+                if not self.open_type(inner) and inner.integer_kind().is_none() {
+                    files[owner].input().reject(pos, "unsupported vector element");
+                }
+                args[1usize].* match {
+                    .integer(count, _) => {
+                        if count == 0u64 or count > 4294967295u64 {
+                            files[owner].input().reject(pos, "invalid vector length");
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            fields.push(inner);
+        }
         var first = 0usize;
         for i in 0usize..self.templates[head].arities.len() {
             let arity = self.templates[head].arities[i].*;
@@ -2529,10 +2611,16 @@ impl Namespace {
         }
     }
 
+    fn storage_role(*self, id: usize) -> Storage {
+        let .declared(head) = self.definitions[id].origin.* else { return .ordinary; }
+        self.templates[head].storage.*
+    }
+
     fn transparent(*self, id: usize) -> bool {
         let def = self.definitions[id];
         let .declared(head) = def.origin.* else { return false; }
-        not self.templates[head].record.* and def.fields.len() == 1usize
+        (self.templates[head].enumeration() or self.templates[head].wrapper.* or self.templates[head].storage.* == Storage.underlying)
+            and def.fields.len() == 1usize
     }
 
     fn tag_width(*self, id: usize) -> ?u32 {

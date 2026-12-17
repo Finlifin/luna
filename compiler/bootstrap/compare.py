@@ -1645,6 +1645,9 @@ fn main() -> i32 { take(42, .flag = false) }
     "callback_effect_implicit": (EFFECT_CALLBACK.replace("f(21)#", "f(21) + 1").replace("ask(value)#", "ask(value)"), 43),
     "callback_effect_unhandled": (EFFECT_CALLBACK.replace(" -> #ask i32 { f(21)#", " -> i32 { f(21)").replace("relay(produce)# { ask(x) => x + x, }", "relay(produce)"), None),
     "callback_effect_direct": (EFFECT_CALLBACK.replace("fn relay", "fn outer(v: i32) -> #ask i32 { produce(v) + 1 } fn relay").replace("relay(produce)", "relay(outer)"), 43),
+    "nf_storage_array": ("fn identity(x: Array<i32, 4>) -> Array<i32, 4> { x } fn main() -> i32 { let f = identity; 42 }", 42),
+    "nf_storage_mismatch": ("fn identity(x: Array<i32, 4>) -> Array<i32, 3> { x } fn main() -> i32 { let f = identity; 42 }", None),
+    "nf_storage_shadow": ("struct SimdStorage { n: i32 } fn main() -> i32 { SimdStorage { n: 42 }.n }", 42),
     "newtype_scalar": ("newtype Key = u64; fn read(x: Key) -> u64 { x.as(u64) } fn main() -> i32 { read(42u64.as(Key)).as(i32) }", 42),
     "newtype_method": ("newtype Key = i32; impl Key { fn read(self) -> i32 { self.as(i32) } } fn main() -> i32 { 42.as(Key).read() }", 42),
     "newtype_generic": ("newtype Key<T> = T; fn read(x: Key<i32>) -> i32 { x.as(i32) } fn main() -> i32 { read(42.as(Key<i32>)) }", 42),
@@ -2371,6 +2374,21 @@ def check_provider(candidate, work):
     shutil.copytree(ROOT / "library" / "attrs", root / "attrs")
     shutil.copytree(ROOT / "library" / "builtin", root / "builtin")
     source = work / "provider.fl"
+    source.write_text(CASES["nf_storage_array"][0])
+    primitives = root / "builtin" / "primitives.fl"
+    normal = primitives.read_text()
+    primitives.write_text(normal.replace("const Array:", "const Sequence:"))
+    arrays = root / "builtin" / "mem" / "array.fl"
+    exports = arrays.read_text()
+    arrays.write_text(exports.replace("pub use primitives.Array;", "pub use primitives.Sequence as Array;"))
+    run(candidate, "build", source, "--sysroot", root, "--emit", "object", "-o", work / "sequence.o").check_returncode()
+    primitives.write_text(normal.replace(".Array'builtin", ".SimdStorage'builtin"))
+    arrays.write_text(exports)
+    run(candidate, "build", source, "--sysroot", root, "--emit", "object", "-o", work / "vector.o").check_returncode()
+    primitives.write_text(normal.replace("N: usize", "N: bool"))
+    if run(candidate, "check", source, "--sysroot", root).returncode != 1:
+        raise RuntimeError("invalid storage signature accepted")
+    primitives.write_text(normal)
     source.write_text(SPEC_POINTER.replace("outcomes read", "outcomes builtin.read"))
     run(candidate, "check", source, "--sysroot", root).check_returncode()
     operations = root / "builtin" / "protocols" / "memory.fl"

@@ -443,7 +443,10 @@ fn classify(scope: *Namespace, s: Input, pos: usize, query: str, ty: ValueType) 
         let .nominal(id) = ty else { return false; }
         let decl = scope.declaration(id);
         return decl.wrapper.* while query == "is_newtype";
-        return not decl.wrapper.* and decl.record.* == (query == "is_struct");
+        if query == "is_struct" {
+            return decl.record.*;
+        }
+        return decl.enumeration();
     }
     if query == "is_pointer" {
         let .pointer(_) = ty else { return false; }
@@ -472,8 +475,8 @@ derive Clone, Copy for Eval;
 impl Eval {
     fn nominal_domain(self, s: Input, pos: usize, id: usize) -> Kind {
         let decl = self.scope.declaration(id);
-        if decl.wrapper.* {
-            s.reject(pos, "unsupported comptime newtype value");
+        if not decl.record.* and not decl.enumeration() {
+            s.reject(pos, "unsupported comptime storage value");
         }
         return .record(id) while decl.record.*;
         for i in 0usize..decl.arities.len() {

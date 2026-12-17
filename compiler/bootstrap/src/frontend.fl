@@ -612,6 +612,15 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 continue;
             }
             if not nested and attribute.is_none() and take(s, p.ref, "const") {
+                if project.packages[files[root].unit.*].sysroot.* {
+                    scope.storage_binding(s, p, owner, access) match {
+                        end? => {
+                            p = end;
+                            continue;
+                        },
+                        null => {},
+                    }
+                }
                 p = stage.declare(scope.ref, s, p, owner, access, false);
                 continue;
             }
