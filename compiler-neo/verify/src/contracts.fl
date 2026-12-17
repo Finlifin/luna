@@ -52,7 +52,7 @@ fn views(body: *BodyIr<>, id: ExprId, out: *Vec<Place>, depth: u32, .slot: bool 
         or .spec_op(.cell { target: x, range: _ })
         or .memory(.unary { op: _, value: x }) => views(body, x, out, depth + 1u32)!,
         .memory(.constant { decl: _, value: _ }) => out.push(Place { root: .constant, ordinal: 0u32 }),
-        .memory(.address(_)) => out.push(Place { root: .global, ordinal: 0u32 }),
+        .memory(.address(d)) => out.push(Place { root: .global, ordinal: d.raw_u32() }),
         .aggregate(.field { op: _, value: x, index }) or .memory(.field { op: _, pointer: x, index }) => {
             let first = out.len();
             views(body, x, out, depth + 1u32, .slot = slot)!;

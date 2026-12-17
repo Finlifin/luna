@@ -1,0 +1,8 @@
+fn read(x: ?u32) -> u32 {
+    let n? = x else { return 2u32; }
+    n
+}
+
+pub fn main() -> u32 {
+    read(40u32) + read(null)
+}

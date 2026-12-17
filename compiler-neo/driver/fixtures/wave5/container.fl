@@ -1,0 +1,12 @@
+struct Box where T {
+    value: T,
+}
+
+fn read(x: Box<T>) -> T where T {
+    x.value
+}
+
+pub fn main() -> u32 {
+    let b = Box<u32> { value: 42u32 }
+    read(b)
+}

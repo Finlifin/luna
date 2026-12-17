@@ -1,0 +1,6 @@
+pub fn main() -> u32 {
+    var a = [7u32, 14u32];
+    a[0] += 21u32;
+    let product = (a[0], a[1]);
+    product[0] + product[1]
+}

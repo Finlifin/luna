@@ -132,6 +132,9 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 _ => return error ElabErr.InvalidDeclaration,
             }
             if saved is value? do {
+                if value is .static_address(g) do {
+                    return self.emit(n, RawOp.STATIC_ADDRESS, fc.pool.data_of(g.term()).as(u64), ty(sig));
+                }
                 return self.emit(n, RawOp.COMPTIME_VALUE, value.term().raw_u32().as(u64), ty(sig));
             }
         }

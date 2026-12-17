@@ -17,6 +17,8 @@ pub struct ErrorDomain {}
 
 pub struct EffectDomain {}
 
+pub struct GlobalAddressDomain {}
+
 pub struct TermHandle where Domain {
     raw: TermId,
 }
@@ -55,6 +57,9 @@ impl TermHandle<Domain> where Domain {
             },
             Domain == ErrorDomain => {
                 return null while tag != RawTermTag.ERROR_ROW;
+            },
+            Domain == GlobalAddressDomain => {
+                return null while tag != RawTermTag.RUNTIME_GLOBAL;
             },
             Domain == EffectDomain => {
                 return null while tag != RawTermTag.EFFECT_ROW;
@@ -99,6 +104,9 @@ pub enum FrozenConstant {
     value(ValId),
     errors(ErrorRowId),
     effects(EffectRowId),
+
+    -- A link-time relocation has identity, never a comptime pointer.
+    static_address(TermHandle<GlobalAddressDomain>),
 }
 
 derive Clone, Copy, Eq, Debug for FrozenConstant;
@@ -110,6 +118,7 @@ impl FrozenConstant {
         when {
             tag == RawTermTag.ERROR_ROW => Self.errors(ErrorRowId.from_term(pool, id)?),
             tag == RawTermTag.EFFECT_ROW => Self.effects(EffectRowId.from_term(pool, id)?),
+            tag == RawTermTag.RUNTIME_GLOBAL => Self.static_address(TermHandle<GlobalAddressDomain>.from_term(pool, id)?),
             pool.sort(id) == Sort.ty => Self.type_value(TypeId.from_term(pool, id)?),
             else => Self.value(ValId.from_term(pool, id)?),
         }
@@ -121,6 +130,7 @@ impl FrozenConstant {
             .value(v) => v.term(),
             .errors(e) => e.term(),
             .effects(e) => e.term(),
+            .static_address(g) => g.term(),
         }
     }
 }

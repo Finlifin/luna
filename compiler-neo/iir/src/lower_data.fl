@@ -22,6 +22,17 @@ impl:values Lower {
                 continue while params[i].local.* != slot;
                 let a = self.remap.get(i).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
                 if a.kind == .global_singleton {
+                    let storage = luna_base.DeclId.new(a.payload_a).ok_or(IirVerifyErr.MalformedTypeRef)!;
+                    if self.fc.*.decls.signature(storage) == f.ty {
+                        let ptr = self.fc.*.pool.alloc_term(RawTermTag.POINTER, f.ty.term().raw_u32());
+                        var address = f;
+                        address.ty = luna_pool.TypeId.from_term(self.fc.*.pool, ptr).ok_or(IirVerifyErr.MalformedTypeRef)!;
+                        self.out.*.statics.push(storage);
+                        let base = self.push(address, RawIirOp.STATIC_ADDR, storage.raw_u32().as(u64));
+                        var packet = Packet.new();
+                        packet.push(base);
+                        return self.emit(f, RawIirOp.READ_PTR, packet.ref);
+                    }
                     let t = self.fc.*.pool.alloc_term(RawTermTag.RUNTIME_GLOBAL, a.payload_a);
                     return self.push(f, RawIirOp.LIT_TERM, t.raw_u32().as(u64));
                 }

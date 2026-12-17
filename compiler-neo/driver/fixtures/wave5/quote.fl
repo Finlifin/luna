@@ -1,0 +1,15 @@
+static storage: u32 = 17u32;
+const default: *u32 = storage.ref;
+
+fn value() -> u32 where quote .allocator: lift *u32 = default {
+    allocator.*
+}
+
+pub fn main() -> u32
+where
+    outcomes read(storage'cell),
+{
+    var custom = 25u32;
+    let ptr = custom.ref;
+    value<.allocator = ptr>() + value()
+}

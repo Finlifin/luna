@@ -1,0 +1,25 @@
+^attrs.packed.bit
+struct Flags {
+    active: bool,
+    second: bool,
+}
+
+newtype Bits = Flags;
+
+^attrs.packed.bit
+struct Record {
+    head: bool,
+    flags: Bits,
+}
+
+fn read(value: Record) -> u32 {
+    let f = value.flags.as(Flags);
+    if f.active { 42u32 } else { 1u32 }
+}
+
+pub fn main() -> u32 {
+    var f = Flags { active: false, second: true }
+    f.active = true;
+    let wrapper = Record { head: false, flags: f.as(Bits) }
+    read(wrapper)
+}

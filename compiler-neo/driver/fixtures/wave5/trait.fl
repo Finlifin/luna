@@ -1,0 +1,19 @@
+trait Read {
+    fn get(self) -> u32;
+}
+
+struct Pair {
+    x: u32,
+    y: u32,
+}
+
+impl Read for Pair {
+    fn get(self) -> u32 {
+        self.y
+    }
+}
+
+pub fn main() -> u32 {
+    let a = Pair { x: 2u32, y: 42u32 }
+    a.get()
+}

@@ -1,0 +1,7 @@
+pub struct List where T {}
+
+pub const Array: pure comptime fn<T: Type, N: usize> -> Type = .Array'builtin;
+
+pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = .Tuple'builtin;
+
+pub mod prelude {}

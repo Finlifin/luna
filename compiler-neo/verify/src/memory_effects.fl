@@ -89,7 +89,7 @@ fn address(body: *BodyIr<>, id: ExprId, depth: u32) -> !VerifyErr Place {
         .local_read(l) => Place { root: .stack, ordinal: l.raw_u32() },
         .aggregate(.field { op: _, value, index }) => address(body, value, depth + 1u32)!.project(index, id),
         .memory(.constant { decl: _, value: _ }) => Place { root: .constant, ordinal: 0u32 },
-        .memory(.address(_)) => Place { root: .global, ordinal: 0u32 },
+        .memory(.address(d)) => Place { root: .global, ordinal: d.raw_u32() },
         _ => Place { root: .temporary, ordinal: id.raw_u32() },
     }
 }
@@ -212,7 +212,7 @@ impl Analysis {
             },
             .memory(.write { pointer, value }) => self.pointers(graph, id, pointer, value, true)!,
             .arithmetic(.write_pointer { pointer, value: _, selections: _ }) => self.pointers(graph, id, pointer, null, true)!,
-            .memory(.address(_)) => graph.depend(reg, Place { root: .global, ordinal: 0u32 }),
+            .memory(.address(d)) => graph.depend(reg, Place { root: .global, ordinal: d.raw_u32() }),
             .constant(.text(_)) or .memory(.constant { decl: _, value: _ }) => graph.depend(reg, Place { root: .constant, ordinal: 0u32 }),
             .memory(.index { value, index: _ }) => self.pointers(graph, id, value, null, false)!,
             .aggregate(.field { op: _, value, index }) => {
@@ -269,7 +269,23 @@ impl Analysis {
             out.push(p);
             return out;
         }
-        let k = p.ordinal.as(usize);
+        var k = p.ordinal.as(usize);
+        if p.root == .env_param and not site.runtime.is_empty() {
+            -- Global atoms keep their formal position but use no slot
+            -- in the compact runtime argument vector.
+            let pool = self.fc.*.pool;
+            let atom = pool.env_atom(site.runtime, k).ok_or(VerifyErr.CfgMalformed)!;
+            if atom.kind == .global_singleton {
+                let global = Place { root: .global, ordinal: atom.payload_a }
+                out.push(p.rebase(global, id)!);
+                return out;
+            }
+            for i in 0usize..p.ordinal.as(usize) {
+                if pool.env_atom(site.runtime, i).ok_or(VerifyErr.CfgMalformed)!.kind == .global_singleton {
+                    k -= 1usize;
+                }
+            }
+        }
         if p.root == .env_param and k >= site.environments.len_usize() {
             let wi = site.witness.ok_or(VerifyErr.MissingWitness)!;
             let plan = witness_env(body, body.witnesses_slice()[wi.index()].*, p.ordinal)!;

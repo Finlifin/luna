@@ -311,6 +311,7 @@ test mapped_and_live_declarations_report_the_same_constant_domains {
             .value(_) => 1usize,
             .errors(_) => 2usize,
             .effects(_) => 3usize,
+            .static_address(_) => 4usize,
         }
         std.panic.assert_eq(expected, i);
         std.panic.assert_eq(value.term(), terms[i].*);

@@ -183,6 +183,14 @@ impl:types Binder {
 
     fn named(*self, id: DeclId) -> !ElabErr TermId {
         let fc = self.fc.*;
+
+        -- A static retains its identity even after its initial contents
+        -- have been evaluated by the constant provider.
+        if fc.decls.source(id) is item? do {
+            if item.owner.item_tag == .static_def {
+                return fc.pool.alloc_term(RawTermTag.RUNTIME_GLOBAL, id.raw_u32());
+            }
+        }
         if
             fc.const_value(id)! {
                 _ => return error ElabErr.InvalidDeclaration,
@@ -192,9 +200,6 @@ impl:types Binder {
         }
         if self.input.*.for_decl(id) is scope? do {
             let owner = scope.owner(id).unwrap();
-            if owner.item_tag == .static_def {
-                return fc.pool.alloc_term(RawTermTag.RUNTIME_GLOBAL, id.raw_u32());
-            }
             if owner.item_tag == .const_def {
                 if owner.body is value? do {
                     if scope.hir.element(value).unwrap() is .expr(e) do {

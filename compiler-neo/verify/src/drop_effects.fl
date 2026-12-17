@@ -18,7 +18,7 @@ fn delivery_origin(body: *BodyIr<>, source: EnvDeliverySource) -> !VerifyErr ?Pl
     source match {
         .omitted_default_global => null,
         .from_env_param(k) => Place { root: .env_param, ordinal: k.as(u32) },
-        .from_global_static(_) => Place { root: .global, ordinal: 0u32 },
+        .from_global_static(d) => Place { root: .global, ordinal: d.raw_u32() },
         .from_local_addr(i) => Place { root: .stack, ordinal: i },
         .from_local_value(i) => Place.local(body, LocalIdx.new(i).ok_or(VerifyErr.CfgMalformed)!)!,
     }
@@ -26,7 +26,7 @@ fn delivery_origin(body: *BodyIr<>, source: EnvDeliverySource) -> !VerifyErr ?Pl
 
 fn atom_origin(body: *BodyIr<>, atom: RuntimeAtom, id: ExprId) -> !VerifyErr ?Place {
     atom.kind match {
-        .global_singleton => Place { root: .global, ordinal: 0u32 },
+        .global_singleton => Place { root: .global, ordinal: atom.payload_a },
         .rigid_param => Place { root: .env_param, ordinal: atom.payload_b },
         .bound_var => Place { root: .env_param, ordinal: atom.payload_a },
         .local_slot or .field_proj => {

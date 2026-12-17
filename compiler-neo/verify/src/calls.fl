@@ -14,6 +14,7 @@ struct Call {
     receiver: ?ExprId = null,
     arguments: ExtraSlice,
     environments: ExtraSlice = ExtraSlice.EMPTY,
+    runtime: luna_pool.RuntimeEnvId = luna_pool.RuntimeEnvId.EMPTY,
     indexed: bool = false,
     dynamic: bool = false,
 }
@@ -29,14 +30,29 @@ fn target(body: *BodyIr<>, expr: ExprId) -> ?DeclId {
     }
 }
 
+fn runtime_for(body: *BodyIr<>, expr: ExprId) -> luna_pool.RuntimeEnvId {
+    let v = BodyExprView<.body = body> { id: expr }
+    v match {
+        .call(.function { decl: _, arguments }) => arguments.runtime,
+        _ => luna_pool.RuntimeEnvId.EMPTY,
+    }
+}
+
 impl Call {
     fn read(body: *BodyIr<>, id: ExprId) -> !VerifyErr ?Self {
         let v = BodyExprView<.body = body> { id: id }
         v match {
-            .call(.simple { callee, arguments }) => Self { callee: target(body, callee), arguments: arguments },
+            .call(.simple { callee, arguments }) => Self { callee: target(body, callee), arguments: arguments, runtime: runtime_for(body, callee) },
             .call(
                 .general { callee, arguments, environments, bindings: _ },
-            ) => Self { callee: target(body, callee), arguments: arguments, environments: environments, indexed: true },
+            ) =>
+                Self {
+                    callee: target(body, callee),
+                    arguments: arguments,
+                    environments: environments,
+                    indexed: true,
+                    runtime: runtime_for(body, callee),
+                },
             .call(.planned { decl, has_plan: _, arguments }) => Self { callee: decl, arguments: arguments },
             .call(
                 .dyn_call { receiver, iface: _, member, by_value: _, arguments, bindings: _ },

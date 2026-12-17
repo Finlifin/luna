@@ -221,7 +221,10 @@ fn bind_parameters(input: UnitInput, unit: *UnitElab<>) -> !ElabErr void where q
         let node = hir.node(id).unwrap();
         continue while not (node.element matches .clause(.clause_parameter)) or not has(node.flags, 1u16);
         var param_binder = Binder.open(fc, input, decl)!;
-        let ty = param_binder.parameter(id)!;
+        let formal = param_binder.parameter(id)!;
+
+        -- Lift marks the quote boundary. A runtime read observes its carrier.
+        let ty = if fc.pool.tag_of(formal) == RawTermTag.LIFT { TermId.from_raw(fc.pool.data_of(formal)).ok_or(ElabErr.InvalidType)! } else { formal }
         let local = unit
             .body
             .push_local(

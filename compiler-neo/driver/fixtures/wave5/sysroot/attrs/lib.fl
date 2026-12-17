@@ -1,0 +1,5 @@
+pub mod packed {
+    pub const bit = { __flurry_packed_mode: .bit }
+}
+
+pub mod prelude {}
