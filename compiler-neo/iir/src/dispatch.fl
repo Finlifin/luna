@@ -1,0 +1,149 @@
+{-
+    A switch packet contains its own postordered decision DAG. Its
+    header names the root, node count, exhaustiveness bit and one offset
+    per node. Paths follow each fixed node header. All edges use local
+    indices and all arms reference already emitted instructions.
+-}
+use luna_base.{DeclId, ExtraSlice}
+use luna_body_ir.{DecisionIdx, PatId, Projection, RawPatOp}
+use luna_pool.TermId;
+use payloads.Switch;
+use std.mem.Allocator;
+use std.prelude.*;
+use unit.{IirInstId, IirUnit}
+
+pub enum IirDecision {
+    fail,
+    leaf(IirInstId),
+    bind { local_pattern: PatId, next: DecisionIdx },
+    guard { condition: IirInstId, yes: DecisionIdx, no: DecisionIdx },
+    test_literal { literal: u64, yes: DecisionIdx, no: DecisionIdx },
+    switch_tag { implementation: ?DeclId, domain: u32, targets: ExtraSlice, fallback: ?DecisionIdx },
+}
+
+derive Clone, Copy, Eq, Debug for IirDecision;
+
+pub struct BranchDecision {
+    pub path: ExtraSlice,
+    pub pattern: ?PatId,
+    pub action: IirDecision,
+}
+
+derive Clone, Copy, Eq, Debug for BranchDecision;
+
+pub struct TagTarget {
+    pub tag: u32,
+    pub target: DecisionIdx,
+}
+
+derive Clone, Copy, Eq, Debug for TagTarget;
+
+impl:dispatch IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn tag_target(*self, targets: ExtraSlice, index: usize) -> ?TagTarget {
+        return null while targets.end_usize() > self.extra.len() or index >= targets.len_usize() / 2usize;
+        let offset = targets.start_usize() + index * 2usize;
+        let tag = self.extra.get(offset)?;
+        let child = self.extra.get(offset + 1usize)?;
+        TagTarget { tag: tag, target: DecisionIdx.new(child.as(usize))? }
+    }
+
+    pub fn decision(*self, dispatch: Switch, at: DecisionIdx) -> ?BranchDecision {
+        let block = dispatch.decisions;
+        let start = block.start_usize();
+        return null while block.end_usize() > self.extra.len() or block.len < 4u32;
+        let count = self.extra.get(start + 1usize)?.as(usize);
+        let index = at.index();
+        return null while count == 0usize or index >= count or count + 3usize > block.len_usize();
+        let pos = start + 3usize + index;
+        let offset = self.extra.get(pos)?.as(usize);
+        let stop = if index + 1usize == count { block.len_usize() } else { self.extra.get(pos + 1usize)?.as(usize) }
+        return null while offset < count + 3usize or offset + 5usize > stop or stop > block.len_usize();
+        let head = start + offset;
+        let kind = self.extra.get(head)?;
+        let forward = self.extra.get(head + 1usize)?;
+        let backward = self.extra.get(head + 2usize)?;
+        let yes = DecisionIdx.new(forward.as(usize));
+        let no = DecisionIdx.new(backward.as(usize));
+        return null while (yes.is_some() and forward.as(usize) >= index) or (no.is_some() and backward.as(usize) >= index);
+        let pat = PatId.new(self.extra.get(head + 3usize)?);
+        if pat is p? do {
+            return null while p.index() >= self.patterns.hot.len();
+        }
+        let path = ExtraSlice.new((head + 5usize).as(u32), self.extra.get(head + 4usize)?)?;
+        let data = path.end_usize();
+        return null while data > start + stop;
+        let len = start + stop - data;
+        let op = kind match {
+            0u32 if len == 0usize and yes.is_none() and no.is_none() => IirDecision.fail,
+            1u32
+                if len == 1usize
+                    and yes.is_none()
+                    and no.is_none() => IirDecision.leaf(self.input(dispatch.branches, self.extra.get(data)?.as(usize))?),
+            2u32 if len == 0usize and no.is_none() => IirDecision.bind { local_pattern: pat?, next: yes? },
+            3u32 if len == 1usize => {
+                let branch = self.input(dispatch.branches, self.extra.get(data)?.as(usize))?;
+                IirDecision.guard { condition: branch, yes: yes?, no: no? }
+            },
+            4u32 if len == 2usize and pat.is_some() => {
+                let lo = self.extra.get(data)?;
+                let hi = self.extra.get(data + 1usize)?;
+                IirDecision.test_literal { literal: (hi'bitvec ++ lo'bitvec).as(u64), yes: yes?, no: no? }
+            },
+            5u32 if len >= 5usize and yes.is_none() and pat.is_some() => {
+                let implementation = DeclId.new(self.extra.get(data)?);
+                let domain = self.extra.get(data + 1usize)?;
+                let cases = self.extra.get(data + 2usize)?.as(usize);
+                return null while len != 3usize + 2usize * cases;
+                let targets = ExtraSlice.new((data + 3usize).as(u32), (cases * 2usize).as(u32))?;
+                IirDecision.switch_tag { implementation: implementation, domain: domain, targets: targets, fallback: no }
+            },
+            _ => return null,
+        }
+        BranchDecision { path: path, pattern: pat, action: op }
+    }
+
+    fn valid_switch(*self, dispatch: Switch) -> bool {
+        let start = dispatch.decisions.start_usize();
+        return false while dispatch.decisions.len < 4u32;
+        let count = self.extra.get(start + 1usize).unwrap().as(usize);
+        let exhaustive = self.extra.get(start + 2usize).unwrap();
+        return false while count != dispatch.root.as(usize) + 1usize or exhaustive > 1u32;
+        var failure = false;
+        for i in 0usize..count {
+            let node? = self.decision(dispatch, DecisionIdx.new(i).unwrap()) else { return false; }
+            let mut_path = node.path;
+            var j = mut_path.start_usize();
+            while j < mut_path.end_usize() {
+                if self.extra.get(j) == Projection.ESCAPE {
+                    return false while j + Projection.WIDTH > mut_path.end_usize();
+                    let kind = self.extra.get(j + 1usize).unwrap();
+                    if kind == RawPatOp.THEN.raw.as(u32) {
+                        let link = self.extra.get(j + 2usize).unwrap();
+                        return false while link.as(usize) >= dispatch.branches.len();
+                    }
+                    j += Projection.WIDTH;
+                } else {
+                    j += 1usize;
+                }
+            }
+            node.action match {
+                .fail => failure = true,
+                .guard { condition, yes: _, no: _ } => return false while self.ty_of(condition).unwrap().term() != TermId.TY_BOOL,
+                .switch_tag { implementation: _, domain, targets, fallback } => {
+                    let branches = targets.len_usize() / 2usize;
+                    let full = domain != 0u32 and branches == domain.as(usize);
+                    return false while full != fallback.is_none();
+                    for k in 0usize..branches {
+                        let edge? = self.tag_target(targets, k) else { return false; }
+                        return false while edge.target.index() >= i or (domain != 0u32 and edge.tag >= domain);
+                        for previous in 0usize..k {
+                            return false while self.tag_target(targets, previous).unwrap().tag == edge.tag;
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+        failure == (exhaustive == 0u32)
+    }
+}

@@ -1,0 +1,289 @@
+{-
+    Calls keep evaluation order separate from formal destinations.
+    Trait targets come from the already selected witness. Error transfer
+    and operation handlers use disjoint packet schemas.
+-}
+use lower.{Frame, Lower, Packet}
+use luna_base.{DeclId, ExtraSlice}
+use luna_body_ir.{BodyExprView, CallExpr, ClosureExpr, EffectExpr, ErrorExpr, ExprId, MatchPlanIdx, PatId, WitnessCall}
+use luna_pool.{RuntimeEnvId, TermId, TypeRef}
+use pipeline.IirVerifyErr;
+use std.prelude.*;
+use unit.{IirInstId, RawIirOp}
+
+fn pat_word(p: ?PatId) -> u32 = if p is i? do { i.raw_u32() } else { u32.MAX }
+
+impl:calls Lower {
+    fn type_at(*self, pos: usize) -> !IirVerifyErr TypeRef {
+        let core = TermId.from_raw(self.read(pos)!).ok_or(IirVerifyErr.MalformedTypeRef)!;
+        let env = RuntimeEnvId.new(self.read(pos + 1usize)!).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
+        self.specialize(TypeRef.with_env(core, env))
+    }
+
+    fn arguments(*self, p: *Packet, range: ExtraSlice) -> !IirVerifyErr void {
+        for i in 0usize..range.len_usize() / 2usize {
+            let at = range.start_usize() + i * 2usize;
+            p.word(self.read(at)!);
+            p.push(self.visit(self.edge(at + 1usize)!)!);
+        }
+    }
+
+    fn invoke(*self, f: Frame, callee: ExprId, args: ExtraSlice, named: bool, env: ExtraSlice, bindings: ExtraSlice) -> !IirVerifyErr IirInstId {
+        let body = self.body.*;
+        let reference = BodyExprView<.body = body> { id: callee }
+        var p = Packet.new();
+        var op = RawIirOp.CALL_DIRECT;
+        reference match {
+            .constant(.function(d)) or .call(.function { decl: d, arguments: _ }) => p.word(d.raw_u32()),
+            _ => {
+                op = RawIirOp.CALL_INDIRECT;
+                p.push(self.visit(callee)!);
+            },
+        }
+        let n = if named { args.len / 2u32 } else { args.len }
+        p.word(n);
+        p.word(env.len);
+        p.word(bindings.len);
+        if named {
+            self.arguments(p.ref, args)!;
+        } else {
+            self.inputs(p.ref, args)!;
+            for i in 0usize..args.len_usize() {
+                p.word(i.as(u32) * 256u32);
+            }
+        }
+        self.inputs(p.ref, env)!;
+        self.fields(p.ref, bindings)!;
+        if reference is .call(.function { decl: _, arguments }) do {
+            p.word(arguments.len().as(u32));
+            for i in 0usize..arguments.len() {
+                let arg = arguments.get(body.extra_slice(), i).ok_or(IirVerifyErr.MalformedTypeRef)!;
+                p.ty(self.specialize(arg)!);
+            }
+            p.word(self.renamed(arguments.runtime)!.raw_u32());
+        } else {
+            p.word(0u32);
+            p.word(0u32);
+        }
+        self.emit(f, op, p.ref)
+    }
+
+    fn call(*self, f: Frame, call: CallExpr) -> !IirVerifyErr IirInstId {
+        var p = Packet.new();
+        let kind = call match {
+            .simple { callee, arguments } => return self.invoke(f, callee, arguments, false, ExtraSlice.EMPTY, ExtraSlice.EMPTY),
+            .general { callee, arguments, environments, bindings } => return self.invoke(f, callee, arguments, true, environments, bindings),
+            .function { decl, arguments: _ } => return self.push(f, RawIirOp.FN_REF, decl.raw_u32().as(u64)),
+            .intrinsic { family, variant, checked_op, inputs } => {
+                p.word(family.raw_u32());
+                p.word(variant);
+                p.word(checked_op.unwrap_or(u32.MAX));
+                p.word(f.elided.select(1u32, 0u32));
+                self.inputs(p.ref, inputs)!;
+                RawIirOp.INTRINSIC
+            },
+            .dyn_cast { value, iface, subject, by_pointer, env_args, env_terms } => {
+                p.push(self.visit(value)!);
+                p.word(iface.raw_u32());
+                p.ty(self.specialize(subject)!);
+                p.word(by_pointer.select(1u32, 0u32));
+                self.inputs(p.ref, env_args)!;
+                self.fields(p.ref, env_terms)!;
+                RawIirOp.DYN_CAST
+            },
+            .dyn_call { receiver, iface, member, by_value, arguments, bindings } => {
+                p.word(member.raw_u32());
+                p.word(iface.raw_u32());
+                p.word(by_value.select(1u32, 0u32));
+                p.push(self.visit(receiver)!);
+                self.arguments(p.ref, arguments)!;
+                self.fields(p.ref, bindings)!;
+                RawIirOp.DYN_CALL
+            },
+            .method {
+                member,
+                iface: _,
+                subject: _,
+                interface_arguments: _,
+                method_arguments: _,
+            } => return self.push(f, RawIirOp.FN_REF, member.raw_u32().as(u64)),
+            .comptime_call { decl: _, statements: _, arguments: _, observations: _ }
+            or .planned { decl: _, has_plan: _, arguments: _ } => return error IirVerifyErr.PendingComptimeType,
+        }
+        self.emit(f, kind, p.ref)
+    }
+
+    fn witness(*self, f: Frame, call: WitnessCall) -> !IirVerifyErr IirInstId {
+        let body = self.body.*;
+        let w = body.witness_of(call.witness).ok_or(IirVerifyErr.UnresolvedMetaOrEvidence)!;
+        return error IirVerifyErr.UnresolvedMetaOrEvidence while call.arguments.is_empty() or w.kind matches .caller_assumption(_);
+        let begin = call.arguments.start_usize();
+        let callee = BodyExprView<.body = body> { id: self.edge(begin)! }
+        let .call(.method { member, iface, subject, interface_arguments: _, method_arguments: _ }) = callee else {
+            return error IirVerifyErr.UnresolvedMetaOrEvidence;
+        }
+        return error IirVerifyErr.UnresolvedMetaOrEvidence while iface != w.trait_decl or subject != w.subject;
+        var p = Packet.new();
+        let count = call.arguments.len - 1u32;
+        p.word(member.raw_u32());
+        p.word(count);
+        p.word(0u32);
+        p.word(0u32);
+        for i in 0usize..count.as(usize) {
+            p.word(i.as(u32) * 256u32);
+            p.push(self.visit(self.edge(begin + i + 1usize)!)!);
+        }
+        p.word(w.impl_subst.len / 2u32);
+        for i in 0usize..w.impl_subst.len_usize() / 2usize {
+            p.ty(self.type_at(w.impl_subst.start_usize() + i * 2usize)!);
+        }
+        p.word(self.renamed(subject.env)!.raw_u32());
+        p.word(w.env_deliveries.start);
+        p.word(w.env_deliveries.len);
+        return error IirVerifyErr.DanglingRuntimeEnv while w.env_deliveries.end_usize() > self.out.*.deliveries.len();
+        self.emit(f, RawIirOp.CALL_DIRECT, p.ref)
+    }
+
+    fn closure(*self, f: Frame, c: ClosureExpr) -> !IirVerifyErr IirInstId {
+        self.captures.push(c.captures);
+        let body = self.visit(c.body)!;
+        let _ = self.captures.pop();
+        var p = Packet.new();
+        p.push(body);
+        p.word(c.parameters.len);
+        self.fields(p.ref, c.parameters)!;
+        p.word(c.captures.len / 4u32);
+        for i in 0usize..c.captures.len_usize() / 4usize {
+            let at = c.captures.start_usize() + 4usize * i;
+            p.word(self.read(at)!);
+            p.ty(self.type_at(at + 1usize)!);
+            let init = self.read(at + 3usize)!;
+            if init == u32.MAX {
+                p.word(u32.MAX);
+            } else {
+                p.word(p.inputs.len().as(u32));
+                p.push(self.visit(ExprId.new(init).ok_or(IirVerifyErr.InvalidControlTarget)!)!);
+            }
+        }
+        self.emit(f, RawIirOp.CLOSURE, p.ref)
+    }
+
+    fn error_op(*self, f: Frame, op: ErrorExpr) -> !IirVerifyErr IirInstId {
+        var p = Packet.new();
+        let kind = op match {
+            .convert { conversion, value } => {
+                p.push(self.visit(value)!);
+                p.word((conversion == 1u8).select(0u32, 3u32));
+                p.word(conversion.as(u32));
+                RawIirOp.ERROR_WRAP
+            },
+            .propagate(source) => {
+                p.push(self.visit(source)!);
+                p.word(0u32);
+                RawIirOp.ERROR_ELIM
+            },
+            .handle { value, pre, before, post, after, handlers } => {
+                p.push(self.visit(value)!);
+                p.word(1u32);
+                p.word(pat_word(pre));
+                p.word(pat_word(post));
+                if before is e? do {
+                    p.push(self.visit(e)!);
+                }
+                p.word(handlers.len / 2u32);
+                for i in 0usize..handlers.len_usize() / 2usize {
+                    let pos = handlers.start_usize() + 2usize * i;
+                    let raw = TermId.from_raw(self.read(pos)!).ok_or(IirVerifyErr.MalformedTypeRef)!;
+                    p.ty(self.specialize(TypeRef.pure_core(raw))!);
+                    let offset = p.aux.len();
+                    p.word(0u32);
+                    if MatchPlanIdx.new(self.read(pos + 1usize)!) is plan? do {
+                        self.decisions(p.ref, plan)!;
+                        p.aux.set(offset, (p.aux.len() - offset - 1usize).as(u32));
+                    }
+                }
+                if after is e? do {
+                    p.push(self.visit(e)!);
+                }
+                RawIirOp.ERROR_ELIM
+            },
+        }
+        self.emit(f, kind, p.ref)
+    }
+
+    fn effect_op(*self, f: Frame, op: EffectExpr) -> !IirVerifyErr IirInstId {
+        var p = Packet.new();
+        let kind = op match {
+            .resume_with(value) => return self.unary(f, RawIirOp.EFFECT_RESUME, value),
+            .computation { body, effects } => {
+                p.push(self.visit(body)!);
+                self.fields(p.ref, effects)!;
+                RawIirOp.EFFECT_COMPUTATION
+            },
+            .run { computation, slots } => {
+                p.push(self.visit(computation)!);
+                p.word(0u32);
+                self.fields(p.ref, slots)!;
+                RawIirOp.EFFECT_RUN
+            },
+            .propagate(value) => {
+                p.push(self.visit(value)!);
+                p.word(1u32);
+                RawIirOp.EFFECT_RUN
+            },
+            .async_op(value) => {
+                p.push(self.visit(value)!);
+                p.word(3u32);
+                RawIirOp.EFFECT_RUN
+            },
+            .request { abi, allowed_index, operation, operation_arguments, signature, arguments } => {
+                p.word(operation.raw_u32());
+                p.word(abi.as(u32));
+                p.word(allowed_index);
+                p.word(operation_arguments);
+                p.ty(self.specialize(signature)!);
+                self.inputs(p.ref, arguments)!;
+                RawIirOp.EFFECT_REQUEST
+            },
+            .handle { computation, handlers, outer } => {
+                p.push(self.visit(computation)!);
+                let index = p.aux.len();
+                p.word(0u32);
+                p.word(outer.len / 2u32);
+                var at = handlers.start_usize();
+                var count = 0u32;
+                while at < handlers.end_usize() {
+                    self.handler(p.ref, at)!;
+                    at += 7usize + self.read(at + 6usize)!.as(usize) * 3usize;
+                    count += 1u32;
+                }
+                p.aux.set(index, count);
+                self.fields(p.ref, outer)!;
+                RawIirOp.EFFECT_HANDLE
+            },
+        }
+        self.emit(f, kind, p.ref)
+    }
+
+    fn handler(*self, p: *Packet, at: usize) -> !IirVerifyErr void {
+        for i in 0usize..4usize {
+            p.word(self.read(at + i)!);
+        }
+        p.ty(self.type_at(at + 4usize)!);
+        let n = self.read(at + 6usize)!;
+        p.word(n);
+        for i in 0usize..n.as(usize) {
+            let arm = at + 7usize + 3usize * i;
+            p.word(self.read(arm)!);
+            for j in 1usize..3usize {
+                let raw = self.read(arm + j)!;
+                if raw == u32.MAX {
+                    p.word(raw);
+                } else {
+                    p.word(p.inputs.len().as(u32));
+                    p.push(self.visit(ExprId.new(raw).ok_or(IirVerifyErr.InvalidControlTarget)!)!);
+                }
+            }
+        }
+    }
+}

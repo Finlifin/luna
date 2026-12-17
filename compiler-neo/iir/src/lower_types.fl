@@ -1,0 +1,186 @@
+{-
+    Instantiate each frozen type with the same canonical substitution.
+    Fold singleton identities into core terms, and remap physical quote
+    slots by first occurrence. Local acquisition paths stay in the unit.
+-}
+use lower.Lower;
+use luna_base.GlobalRuntimeId;
+use luna_body_ir.{LocalIdx, RuntimeDelivery, RuntimeEnvParam}
+use luna_fcu.FnVerificationSummary;
+use luna_pool.{EffectRowId, ErrorRowId, RawTermTag, RuntimeAtom, RuntimeEnvId, SemanticPool, TermId, TypeId, TypeRef}
+use pipeline.IirVerifyErr;
+use std.prelude.*;
+use unit.{IirParam, PointerParamAttrs}
+
+fn ptr_attrs(pointer: bool, contract: ?u32) -> PointerParamAttrs {
+    let facts = contract.unwrap_or(15u32);
+    let read = facts'bitvec[0..1].as(u1) != 0u1;
+    let write = facts'bitvec[1..2].as(u1) != 0u1;
+    PointerParamAttrs {
+        noalias: pointer and facts'bitvec[3..4].as(u1) == 0u1,
+        readonly: pointer and not write,
+        writeonly: pointer and write and not read,
+        nocapture: pointer and facts'bitvec[2..3].as(u1) == 0u1,
+        nonnull: false,
+        dereferenceable: false,
+        _pad: 0u2,
+    }
+}
+
+fn first(pool: *SemanticPool<>, term: TermId) -> !IirVerifyErr TermId {
+    let raw = pool.extra_word(term, 0usize).ok_or(IirVerifyErr.MalformedTypeRef)!;
+    TermId.from_raw(raw).ok_or(IirVerifyErr.MalformedTypeRef)
+}
+
+impl:types Lower {
+    fn renamed(*self, env: RuntimeEnvId) -> !IirVerifyErr RuntimeEnvId {
+        return env while env.is_empty();
+        let pool = self.fc.*.pool;
+        return error IirVerifyErr.DanglingRuntimeEnv while not pool.has_env(env);
+        var atoms = Vec<RuntimeAtom>.new();
+        for i in 0usize..pool.env_len(env) {
+            let a = pool.env_atom(env, i).unwrap();
+            if a.kind == .rigid_param and a.payload_a == self.body.*.owner.*.raw_u32() {
+                atoms.push(self.remap.get(a.payload_b.as(usize)).ok_or(IirVerifyErr.DanglingRuntimeEnv)!);
+            } else {
+                atoms.push(a);
+            }
+        }
+        pool.intern_env(atoms.as_slice())
+    }
+
+    fn specialize(*self, t: TypeRef) -> !IirVerifyErr TypeRef {
+        let pool = self.fc.*.pool;
+        return error IirVerifyErr.MalformedTypeRef while not pool.contains(t.core);
+        let env = self.renamed(t.env)!;
+        return t while env.is_empty() and self.args.*.is_empty();
+        let ty = pool.try_instantiate(TypeRef.with_env(t.core, env), self.args.*).unwrap();
+        ty
+    }
+
+    fn result(*self, summary: FnVerificationSummary) -> !IirVerifyErr void {
+        let fc = self.fc.*;
+        let body = self.body.*;
+        let root = body.root.*.ok_or(IirVerifyErr.InvalidControlTarget)!;
+        var ty = body.ty_of(root).ok_or(IirVerifyErr.MalformedTypeRef)!;
+        let saved = fc.signature(body.owner.*)! {
+            _ => return error IirVerifyErr.MalformedTypeRef,
+        }
+        if saved is signature? do {
+            var t = signature.term();
+            for _ in 0usize..128usize {
+                let tag = fc.pool.tag_of(t);
+                if tag == RawTermTag.FUNCTION {
+                    let inputs = body.env_params_slice();
+                    var atoms = Vec<RuntimeAtom>.new();
+                    for i in 0usize..inputs.len() {
+                        atoms.push(RuntimeAtom { kind: .rigid_param, payload_a: body.owner.*.raw_u32(), payload_b: i.as(u32) });
+                    }
+                    ty = TypeRef.with_env(first(fc.pool, t)!, fc.pool.intern_env(atoms.as_slice()));
+                    break;
+                }
+                if tag == RawTermTag.NF_FUNCTION_COLLECTED {
+                    t = first(fc.pool, t)!;
+                    continue;
+                }
+                break while tag != RawTermTag.PURE_FUNCTION
+                    and tag != RawTermTag.UNSAFE_FUNCTION
+                    and tag != RawTermTag.COMPTIME_FUNCTION
+                    and tag != RawTermTag.NF_FUNCTION;
+                t = TermId.from_raw(fc.pool.data_of(t)).ok_or(IirVerifyErr.MalformedTypeRef)!;
+            }
+        }
+        for _ in 0usize..128usize {
+            let tag = fc.pool.tag_of(ty.core);
+            break while tag != RawTermTag.ERROR_QUALIFIED and tag != RawTermTag.EFFECT_QUALIFIED and tag != RawTermTag.REACHABILITY_QUALIFIED;
+            ty = TypeRef.with_env(first(fc.pool, ty.core)!, ty.env);
+        }
+        let ret = self.specialize(ty)!;
+        self.out.*.return_ty.* = TypeId.from_term(fc.pool, ret.core).ok_or(IirVerifyErr.MalformedTypeRef)!;
+        self.out.*.return_env.* = ret.env;
+        let errors = self.specialize(TypeRef.pure_core(summary.error_row.term()))!;
+        let effects = self.specialize(TypeRef.pure_core(summary.effect_row.term()))!;
+        self.out.*.error_row.* = ErrorRowId.from_term(fc.pool, errors.core).ok_or(IirVerifyErr.ErrorEffectAbiMismatch)!;
+        self.out.*.effect_row.* = EffectRowId.from_term(fc.pool, effects.core).ok_or(IirVerifyErr.ErrorEffectAbiMismatch)!;
+    }
+
+    fn parameters(*self, contracts: Slice<u32>) -> !IirVerifyErr void {
+        let pool = self.fc.*.pool;
+        let body = self.body.*;
+        let count = body.env_params_slice().len();
+        let incoming = self.runtime.*;
+        return error IirVerifyErr.DanglingRuntimeEnv while not incoming.is_empty() and pool.env_len(incoming) != count;
+        var ordered = Vec<RuntimeAtom>.new();
+        if self.carried.* is carriers? do {
+            return error IirVerifyErr.DanglingRuntimeEnv while carriers.len() + count > u16.MAX.as(usize);
+            for i in 0usize..carriers.len() {
+                let t = carriers[i].*;
+                let local = LocalIdx.new((body.locals_slice().len() + i).as(u32)).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
+                return error IirVerifyErr.MalformedTypeRef while TypeId.from_term(pool, t).is_none();
+                ordered.push(RuntimeAtom { kind: .rigid_param, payload_a: body.owner.*.raw_u32(), payload_b: i.as(u32) });
+                self
+                    .out
+                    .*
+                    .env_params
+                    .push(RuntimeEnvParam { local: local, hole_index: i.as(u16), by_pointer: pool.tag_of(t) == RawTermTag.POINTER, ty: t });
+            }
+        }
+        for i in 0usize..count {
+            let entry = body.env_params_slice()[i].*;
+            return error IirVerifyErr.DanglingRuntimeEnv while entry.hole_index.as(usize) != i;
+            let atom = pool.env_atom(incoming, i).unwrap_or(RuntimeAtom { kind: .bound_var, payload_a: i.as(u32), payload_b: 0u32 });
+            if atom.kind == .global_singleton {
+                self.remap.push(atom);
+                continue;
+            }
+            var slot = ordered.len();
+            for j in 0usize..ordered.len() {
+                if ordered.get(j) == atom {
+                    slot = j;
+                    break;
+                }
+            }
+            if slot == ordered.len() {
+                ordered.push(atom);
+                let carrier = pool.subst_term(entry.ty, self.args.*);
+                self
+                    .out
+                    .*
+                    .env_params
+                    .push(RuntimeEnvParam { local: entry.local, hole_index: slot.as(u16), by_pointer: entry.by_pointer, ty: carrier.core });
+            }
+            self.remap.push(RuntimeAtom { kind: .rigid_param, payload_a: body.owner.*.raw_u32(), payload_b: slot.as(u32) });
+        }
+        let locals = body.locals_slice();
+        var at = 0usize;
+        for i in 0usize..locals.len() {
+            let local = body.locals_slice()[i].*;
+            let ty = self.specialize(local.ty)!;
+            self.out.*.locals.push(ty);
+            continue while not local.is_param;
+            let attrs = ptr_attrs(pool.tag_of(ty.core) == RawTermTag.POINTER, contracts.get(at));
+            at += 1usize;
+            continue while local.is_comptime;
+            let core = TypeId.from_term(pool, ty.core).ok_or(IirVerifyErr.MalformedTypeRef)!;
+            self.out.*.params.push(IirParam { ty: core, env: ty.env, ptr_attrs: attrs, by_move: true });
+        }
+        if self.carried.* is carriers? do {
+            for i in 0usize..carriers.len() {
+                self.out.*.locals.push(TypeRef.pure_core(carriers[i].*));
+            }
+        }
+        let deliveries = body.deliveries_slice();
+        for i in 0usize..deliveries.len() {
+            var record = body.deliveries_slice()[i].*;
+            if record.source is .from_env_param(index) do {
+                let atom = self.remap.get(index.as(usize)).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
+                record.source = if atom.kind == .global_singleton {
+                    .from_global_static(GlobalRuntimeId.new(atom.payload_a).ok_or(IirVerifyErr.DanglingRuntimeEnv)!)
+                } else {
+                    .from_env_param(atom.payload_b.as(u16))
+                }
+            }
+            self.out.*.deliveries.push(record);
+        }
+    }
+}

@@ -1,0 +1,331 @@
+{-
+    Demand-driven instance discovery. Intern type lists and canonicalize
+    runtime aliases across all arguments of one call before enqueueing.
+    A physical key erases pointer representation only in code that does
+    not observe its pointee. Logical checking always visits every instance.
+-}
+use keys.{EnvAbiKind, MonoKey, PhysicalCodegenKey, RuntimeEnvShapeId}
+use luna_base.{Blake3Hasher, DeclId, Digest128, ExtraSlice}
+use luna_body_ir.{BodyExprView, BodyIr, ExprId, InstanceArgs, RawOp}
+use luna_fcu.Fcu;
+use luna_pool.{RawTermTag, RuntimeAtom, RuntimeEnvId, SemanticPool, TermId, TypeRef}
+use std.collections.HashMap;
+use std.prelude.*;
+
+pub enum MonoErr {
+    InvalidArgument,
+    MissingBody,
+    InvalidWitness,
+    DanglingEnvironment,
+    InstanceBudgetExceeded,
+}
+
+derive Clone, Copy, Eq, Debug for MonoErr;
+
+pub struct Instance {
+    pub key: MonoKey,
+    pub physical: PhysicalCodegenKey,
+    pub runtime: RuntimeEnvId,
+    pub carried: ExtraSlice,
+}
+
+derive Clone, Copy, Eq, Debug for Instance;
+
+struct Shape {
+    decl: DeclId,
+    atoms: Vec<RuntimeAtom> = Vec<RuntimeAtom>.new(),
+    physical: Vec<TermId> = Vec<TermId>.new(),
+    has_value: bool = false,
+}
+
+impl Shape {
+    fn normalize(*self, env: RuntimeEnvId, carriers: Slice<TermId>) -> !MonoErr RuntimeEnvId where quote fc: *Fcu {
+        let pool = fc.pool;
+        return error MonoErr.DanglingEnvironment while not pool.has_env(env);
+        var result = Vec<RuntimeAtom>.new();
+        for i in 0usize..pool.env_len(env) {
+            let atom = pool.env_atom(env, i).unwrap();
+            if atom.kind == .global_singleton {
+                result.push(atom);
+                continue;
+            }
+            var index = 0usize;
+            while index < self.atoms.len() and self.atoms.get(index) != atom {
+                index += 1usize;
+            }
+            if index == self.atoms.len() {
+                self.atoms.push(atom);
+                if i < carriers.len() {
+                    var t = carriers[i].*;
+                    if pool.tag_of(t) == RawTermTag.LIFT {
+                        t = TermId.from_raw(pool.data_of(t)).ok_or(MonoErr.InvalidArgument)!;
+                    }
+                    self.has_value.* = self.has_value.* or pool.tag_of(t) != RawTermTag.POINTER;
+                    self.physical.push(t);
+                }
+            }
+            result.push(RuntimeAtom { kind: .rigid_param, payload_a: self.decl.*.raw_u32(), payload_b: index.as(u32) });
+        }
+        pool.intern_env(result.as_slice())
+    }
+}
+
+fn env_hash(hash: *Blake3Hasher, pool: *SemanticPool<>, env: RuntimeEnvId) {
+    hash.write_u64(pool.env_len(env).as(u64));
+    for i in 0usize..pool.env_len(env) {
+        let a = pool.env_atom(env, i).unwrap();
+        hash.write_str(a.kind'tag_name);
+        hash.write_u32(a.payload_a);
+        hash.write_u32(a.payload_b);
+    }
+}
+
+fn abi_term(hash: *Blake3Hasher, pool: *SemanticPool<>, t: TermId, erase: bool) {
+    if erase and pool.tag_of(t) == RawTermTag.POINTER {
+        hash.write_str("pointer");
+    } else {
+        hash.write_str("term");
+        hash.write_u64(pool.content_hash(t));
+    }
+}
+
+fn erases_pointers(body: *BodyIr<>) -> bool {
+    return false while not body.witnesses_slice().is_empty();
+    for i in 0usize..body.expr_count() {
+        let id = ExprId.new(i.as(u32)).unwrap();
+        let view = BodyExprView<.body = body> { id: id }
+        view match {
+            .local_read(_) or .local_write(_) or .control_flow(_) or .constant(_) or .unit_val => {},
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn physical(fc: *Fcu<>, body: *BodyIr<>, shape: *Shape, args: Slice<TypeRef>, runtime: RuntimeEnvId) -> PhysicalCodegenKey {
+    let erase = erases_pointers(body);
+    var abi = Blake3Hasher.new();
+    abi.write_str("mono.abi.v1");
+    abi.write_u32(fc.target.pointer_bits.*.as(u32));
+    abi.write_u64(args.len().as(u64));
+    for i in 0usize..args.len() {
+        abi_term(abi.ref, fc.pool, args[i].core.*, erase);
+        env_hash(abi.ref, fc.pool, args[i].env.*);
+    }
+    abi.write_u64(shape.atoms.len().as(u64));
+    for i in 0usize..shape.physical.len() {
+        abi_term(abi.ref, fc.pool, shape.physical.get(i).unwrap(), true);
+    }
+    env_hash(abi.ref, fc.pool, runtime);
+    var dispatch = Blake3Hasher.new();
+    let witnesses = body.witnesses_slice();
+    for i in 0usize..witnesses.len() {
+        let w = witnesses[i].*;
+        dispatch.write_u32(w.trait_decl.raw_u32());
+        dispatch.write_str(w.kind'tag_name);
+        w.kind match {
+            .frozen_impl(d) or .mounted_named_impl(d) => dispatch.write_u32(d.raw_u32()),
+            .caller_assumption(slot) or .local_impl(slot) => dispatch.write_u32(slot),
+            .builtin_canonical(k) => dispatch.write_u32(k.as(u32)),
+        }
+        dispatch.write_u64(fc.pool.content_hash(w.subject.core));
+    }
+    let kind: EnvAbiKind = when {
+        shape.atoms.is_empty() => .zero_default_alloc,
+        shape.has_value.* => .value_slots,
+        else => .pointer_slots,
+    }
+    PhysicalCodegenKey { decl: body.owner.*, erased_abi_args: abi.finish_128(), env_abi_kind: kind, dispatch_hash: dispatch.finish_128() }
+}
+
+pub struct MonoQueue where quote fc: *Fcu {
+    impl use @discovery.expansion;
+
+    pending: Vec<Instance> = Vec<Instance>.new(),
+    cursor: usize = 0usize,
+    args: Vec<TypeRef> = Vec<TypeRef>.new(),
+    slots: Vec<TermId> = Vec<TermId>.new(),
+    lists: HashMap<Digest128, ExtraSlice> = HashMap<Digest128, ExtraSlice>.new(),
+    shapes: HashMap<RuntimeEnvId, RuntimeEnvShapeId> = HashMap<RuntimeEnvId, RuntimeEnvShapeId>.new(),
+    seen: HashMap<MonoKey, usize> = HashMap<MonoKey, usize>.new(),
+    limit: usize,
+}
+
+impl MonoQueue<fc> where quote fc: *Fcu {
+    pub fn new(.limit: usize = 65536usize) -> Self = Self { limit: limit }
+    pub fn len(*self) -> usize = self.pending.len();
+
+    pub fn next(*self) -> ?Instance {
+        let item = self.pending.get(self.cursor.*)?;
+        self.cursor.* += 1usize;
+        item
+    }
+
+    pub fn arguments(*self, key: MonoKey) -> &self.args.buffer() ?Slice<TypeRef> {
+        let args = self.args.as_slice();
+        args.slice(key.type_args.start_usize(), key.type_args.end_usize())
+    }
+
+    pub fn carriers(*self, item: Instance) -> &self.slots.buffer() ?Slice<TermId> {
+        let slots = self.slots.as_slice();
+        slots.slice(item.carried.start_usize(), item.carried.end_usize())
+    }
+
+    fn intern_list(*self, values: Slice<TypeRef>) -> !MonoErr ExtraSlice {
+        return ExtraSlice.EMPTY while values.is_empty();
+        var h = Blake3Hasher.new();
+        for i in 0usize..values.len() {
+            h.write_u32(values[i].core.*.raw_u32());
+            h.write_u32(values[i].env.*.raw_u32());
+        }
+        let sig = h.finish_128();
+        if self.lists.get(sig) is range? do {
+            return error MonoErr.InvalidArgument while values.len() != range.len_usize();
+            for i in 0usize..values.len() {
+                return error MonoErr.InvalidArgument while self.args.get(range.start_usize() + i) != values[i].*;
+            }
+            return range;
+        }
+        let span = ExtraSlice.new(self.args.len().as(u32), values.len().as(u32)).ok_or(MonoErr.InstanceBudgetExceeded)!;
+        self.args.extend_from_slice(values);
+        let _ = self.lists.insert(sig, span);
+        span
+    }
+
+    fn shape_id(*self, env: RuntimeEnvId) -> !MonoErr RuntimeEnvShapeId {
+        return RuntimeEnvShapeId.EMPTY while env.is_empty();
+        if self.shapes.get(env) is existing? do {
+            return existing;
+        }
+        let id = RuntimeEnvShapeId.new(self.shapes.len().as(u32) + 1u32).ok_or(MonoErr.InstanceBudgetExceeded)!;
+        let _ = self.shapes.insert(env, id);
+        id
+    }
+
+    fn enqueue(*self, body: *BodyIr<>, inputs: Slice<TypeRef>, env: RuntimeEnvId, .caller: ?*BodyIr<> = null) -> !MonoErr Instance {
+        let decl = body.owner.*;
+        var shape = Shape { decl: decl }
+        var args = Vec<TypeRef>.new();
+        var carriers = Vec<TermId>.new();
+        for i in 0usize..inputs.len() {
+            let t = inputs[i].*;
+            return error MonoErr.InvalidArgument while not fc.pool.contains(t.core);
+            let e = shape.normalize<fc>(t.env, carriers.as_slice())!;
+            args.push(TypeRef.with_env(t.core, e));
+        }
+        for i in 0usize..shape.atoms.len() {
+            let a = shape.atoms.get(i).unwrap();
+            let from = caller.ok_or(MonoErr.DanglingEnvironment)!;
+            var carrier = TermId.TY_UNIT;
+            let locals = from.locals_slice();
+            if a.kind == .rigid_param {
+                let formals = from.env_params_slice();
+                return error MonoErr.DanglingEnvironment while a.payload_b.as(usize) >= formals.len();
+                carrier = formals[a.payload_b.as(usize)].ty.*;
+            } else {
+                return error MonoErr.DanglingEnvironment while a.payload_a.as(usize) >= locals.len();
+                carrier = locals[a.payload_a.as(usize)].ty.core.*;
+            }
+            if fc.pool.tag_of(carrier) == RawTermTag.LIFT {
+                carrier = TermId.from_raw(fc.pool.data_of(carrier)).ok_or(MonoErr.InvalidArgument)!;
+            }
+            shape.has_value = shape.has_value or fc.pool.tag_of(carrier) != RawTermTag.POINTER;
+            shape.physical.push(carrier);
+        }
+        let carried = ExtraSlice.new(self.slots.len().as(u32), shape.physical.len().as(u32)).ok_or(MonoErr.InstanceBudgetExceeded)!;
+        let params = body.env_params_slice();
+        var atoms = Vec<RuntimeAtom>.new();
+        for i in 0usize..params.len() {
+            carriers.push(fc.pool.subst_term(params[i].ty.*, args.as_slice()).core);
+            atoms.push(RuntimeAtom { kind: .rigid_param, payload_a: decl.raw_u32(), payload_b: i.as(u32) });
+        }
+        let actual = if env.is_empty() { fc.pool.intern_env(atoms.as_slice()) } else { env }
+        return error MonoErr.DanglingEnvironment while fc.pool.env_len(actual) != params.len();
+        let runtime = shape.normalize<fc>(actual, carriers.as_slice())!;
+        let key = MonoKey { decl: decl, type_args: self.intern_list(args.as_slice())!, env_shape: self.shape_id(runtime)! }
+        if self.seen.get(key) is i? do {
+            return self.pending.get(i).unwrap();
+        }
+        return error MonoErr.InstanceBudgetExceeded while self.pending.len() >= self.limit.*;
+        for j in 0usize..carried.len_usize() {
+            self.slots.push(shape.physical.get(j).unwrap());
+        }
+        let row = Instance { carried: carried, key: key, physical: physical(fc, body, shape.ref, args.as_slice(), runtime), runtime: runtime }
+        let _ = self.seen.insert(key, self.pending.len());
+        self.pending.push(row);
+        row
+    }
+
+    pub fn root(*self, decl: DeclId) -> !MonoErr Instance
+    where
+        outcomes modify(self) and read(.heap, .external) and write(.heap, .external) and kill(self, .heap, .external) and system(),
+    {
+        let guard = fc.decls.body(decl).ok_or(MonoErr.MissingBody)!;
+        let empty = Vec<TypeRef>.new();
+        self.enqueue(guard.view(), empty.as_slice(), RuntimeEnvId.EMPTY)
+    }
+}
+
+test logical_pointer_instances_share_abi_but_work_is_bounded {
+    var f = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let id = f.ref.decls.add();
+    var q = MonoQueue<f.ref>.new(.limit = 2usize);
+    var b = BodyIr<>.new(id);
+    let unit = b.push_expr(RawOp.UNIT, 0u64, TypeRef.pure_core(TermId.TY_UNIT), luna_base.ItemRelSpan.SYNTHETIC);
+    b.root = unit;
+    let a = [TypeRef.pure_core(f.ref.pool.alloc_term(RawTermTag.POINTER, TermId.TY_U8.raw_u32()))];
+    let c = [TypeRef.pure_core(f.ref.pool.alloc_term(RawTermTag.POINTER, TermId.TY_U64.raw_u32()))];
+    let x = q.enqueue(b.ref, a.as_slice(), RuntimeEnvId.EMPTY).unwrap();
+    let y = q.enqueue(b.ref, c.as_slice(), RuntimeEnvId.EMPTY).unwrap();
+    std.panic.assert(x.key != y.key);
+    std.panic.assert_eq(x.physical, y.physical);
+    std.panic.assert_eq(q.enqueue(b.ref, a.as_slice(), RuntimeEnvId.EMPTY).unwrap(), x);
+    std.panic.assert_eq(q.len(), 2usize);
+    let other = [TypeRef.pure_core(TermId.TY_U64)];
+    std.panic.assert(q.enqueue(b.ref, other.as_slice(), RuntimeEnvId.EMPTY) matches error MonoErr.InstanceBudgetExceeded);
+    std.panic.assert_eq(q.next(), x);
+    std.panic.assert_eq(q.next(), y);
+    std.panic.assert(q.next().is_none());
+}
+
+test canonical_slots_preserve_aliases_and_do_not_charge_singletons {
+    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let d = fc.ref.decls.add();
+    var builder = luna_body_ir.BodyIrBuilder<>.new(d);
+    let carrier = fc.ref.pool.alloc_term(RawTermTag.POINTER, TermId.TY_U8.raw_u32());
+    for i in 0u16..2u16 {
+        let local =
+            builder
+                .push_local(
+                    luna_body_ir.LocalMeta {
+                        name: luna_base.SymId.EMPTY,
+                        ty: TypeRef.pure_core(carrier),
+                        is_comptime: false,
+                        is_env_param: true,
+                        is_param: true,
+                        is_mutable: false,
+                    },
+                )
+                .unwrap();
+        builder.push_env_param(luna_body_ir.RuntimeEnvParam { local: local, hole_index: i, by_pointer: true, ty: carrier }).unwrap();
+    }
+    let root = builder.push_expr(RawOp.UNIT, 0u64, TypeRef.pure_core(TermId.TY_UNIT));
+    let body = builder.finish(root).unwrap();
+    let a = RuntimeAtom.local_slot(7u32);
+    let b = RuntimeAtom.local_slot(8u32);
+    let global = RuntimeAtom.global(luna_base.GlobalRuntimeId.new(18u32).unwrap());
+    let same = [a, a];
+    let renamed = [b, b];
+    let split = [a, b];
+    let singleton = [global, global];
+    let empty = Vec<TypeRef>.new();
+    var q = MonoQueue<fc.ref>.new();
+    let x = q.enqueue(body.ref, empty.as_slice(), fc.ref.pool.intern_env(same.as_slice())).unwrap();
+    let y = q.enqueue(body.ref, empty.as_slice(), fc.ref.pool.intern_env(renamed.as_slice())).unwrap();
+    let z = q.enqueue(body.ref, empty.as_slice(), fc.ref.pool.intern_env(split.as_slice())).unwrap();
+    let g = q.enqueue(body.ref, empty.as_slice(), fc.ref.pool.intern_env(singleton.as_slice())).unwrap();
+    std.panic.assert_eq(x, y);
+    std.panic.assert(x.key != z.key and x.physical != z.physical);
+    std.panic.assert_eq(g.physical.env_abi_kind, EnvAbiKind.zero_default_alloc);
+    std.panic.assert_eq(x.physical.env_abi_kind, EnvAbiKind.pointer_slots);
+}

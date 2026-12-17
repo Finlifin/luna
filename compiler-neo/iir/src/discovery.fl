@@ -1,0 +1,135 @@
+{-
+    Static call edges are derived from the frozen invocation. Runtime
+    identities are distinct from the expressions that deliver them.
+    Witness dispatch consumes the method chosen at elaboration time.
+-}
+use keys.PhysicalCodegenKey;
+use luna_base.{DeclId, ExtraSlice}
+use luna_body_ir.{BodyExprView, BodyIr, BodyWitnessRecord, ExprId, InstanceArgs}
+use luna_fcu.{Certificate, Fcu}
+use luna_pool.{RawTermTag, RuntimeAtom, RuntimeEnvId, SemanticPool, TermId, TypeRef}
+use luna_verify.{CleanupSite, cleanup_site, drop_method}
+use mono.{Instance, MonoErr, MonoQueue}
+use std.prelude.*;
+
+struct Target {
+    decl: DeclId,
+    args: Vec<TypeRef> = Vec<TypeRef>.new(),
+    runtime: RuntimeEnvId = RuntimeEnvId.EMPTY,
+}
+
+fn target(body: *BodyIr<>, id: ExprId) -> !MonoErr ?Target {
+    let v = BodyExprView<.body = body> { id: id }
+    v match {
+        .constant(.function(d)) => Target { decl: d },
+        .call(.function { decl, arguments }) => {
+            var t = Target { decl: decl, runtime: arguments.runtime }
+            for i in 0usize..arguments.len() {
+                t.args.push(arguments.get(body.extra_slice(), i).ok_or(MonoErr.InvalidArgument)!);
+            }
+            t
+        },
+        .call(.method { member, iface: _, subject: _, interface_arguments: _, method_arguments: _ }) => Target { decl: member },
+        .invalid or .other(_) => error MonoErr.InvalidArgument,
+        _ => null,
+    }
+}
+
+fn from_witness(body: *BodyIr<>, decl: DeclId, w: BodyWitnessRecord) -> !MonoErr Target {
+    var t = Target { decl: decl, runtime: w.subject.env }
+    let args = InstanceArgs { types: w.impl_subst, runtime: w.subject.env }
+    for i in 0usize..args.len() {
+        t.args.push(args.get(body.extra_slice(), i).ok_or(MonoErr.InvalidWitness)!);
+    }
+    t
+}
+
+fn call(body: *BodyIr<>, id: ExprId) -> !MonoErr ?Target {
+    let v = BodyExprView<.body = body> { id: id }
+    v match {
+        .call(.simple { callee, arguments: _ }) => target(body, callee),
+        .call(.general { callee, arguments: _, environments, bindings: _ }) => {
+            let t? = target(body, callee)! else { return null; }
+            let extra = body.extra_slice();
+
+            -- The callee's instance packet supplies globals and the full
+            -- alias partition. Only non-global slots have value operands.
+            for j in environments.start_usize()..environments.end_usize() {
+                let actual = ExprId.new(extra[j].*).ok_or(MonoErr.DanglingEnvironment)!;
+                return error MonoErr.DanglingEnvironment while actual.index() >= id.index() or body.ty_of(actual).is_none();
+            }
+            t
+        },
+        .call(.planned { decl, has_plan: _, arguments: _ }) => Target { decl: decl },
+        .call_witness(w) => {
+            let r = body.witness_of(w.witness).ok_or(MonoErr.InvalidWitness)!;
+            return null while w.arguments.is_empty();
+            let first = ExprId.new(body.extra_slice()[w.arguments.start_usize()].*).ok_or(MonoErr.InvalidWitness)!;
+            let t? = target(body, first)! else { return null; }
+            from_witness(body, t.decl, r)!
+        },
+        .invalid or .other(_) => error MonoErr.InvalidArgument,
+        _ => null,
+    }
+}
+
+fn rename(env: RuntimeEnvId, parent: Instance) -> !MonoErr RuntimeEnvId where quote fc: *Fcu {
+    return env while env.is_empty();
+    var atoms = Vec<RuntimeAtom>.new();
+    for i in 0usize..fc.pool.env_len(env) {
+        var a = fc.pool.env_atom(env, i).unwrap();
+        if a.kind == .rigid_param and a.payload_a == parent.key.decl.raw_u32() {
+            a = fc.pool.env_atom(parent.runtime, a.payload_b.as(usize)).ok_or(MonoErr.DanglingEnvironment)!;
+        }
+        atoms.push(a);
+    }
+    fc.pool.intern_env(atoms.as_slice())
+}
+
+impl:expansion MonoQueue<fc> where quote fc: *Fcu {
+    fn add_call(*self, parent: Instance, body: *BodyIr<>, t: *Target, out: *Vec<PhysicalCodegenKey>) -> !MonoErr void {
+        let types = self.arguments(parent.key).ok_or(MonoErr.InvalidArgument)!;
+        var args = Vec<TypeRef>.new();
+        for j in 0usize..t.args.len() {
+            let item = t.args.get(j).unwrap();
+            let rewritten = TypeRef.with_env(item.core, rename<fc>(item.env, parent)!);
+            args.push(fc.pool.try_instantiate(rewritten, types).unwrap());
+        }
+        let env = rename<fc>(t.runtime.*, parent)!;
+        let guard? = fc.decls.body(t.decl.*) else {
+            let row = fc.decls.source(t.decl.*).ok_or(MonoErr.MissingBody)!;
+            return while row.owner.body.is_none();
+            return error MonoErr.MissingBody;
+        }
+        let child = guard.view();
+        let next = self.enqueue(child, args.as_slice(), env, .caller = body)!;
+        out.push(next.physical);
+    }
+
+    pub fn discover(*self, parent: Instance, body: *BodyIr<>, cert: *Certificate) -> !MonoErr Vec<PhysicalCodegenKey>
+    where
+        outcomes modify(self) and read(body, cert, .heap, .external) and write(.heap, .external) and kill(self, .heap, .external) and system(),
+    {
+        return error MonoErr.InvalidArgument while parent.key.decl != body.owner.*;
+        var out = Vec<PhysicalCodegenKey>.new();
+        for i in 0usize..body.expr_count() {
+            let target? = call(body, ExprId.new(i.as(u32)).unwrap())! else { continue; }
+            self.add_call(parent, body, target.ref, out.ref)!;
+        }
+        let words = cert.summary.*.words(cert.words.as_slice(), 3usize).ok_or(MonoErr.InvalidWitness)!;
+        return error MonoErr.InvalidWitness while words.len() % CleanupSite.WORDS != 0usize;
+        for i in 0usize..words.len() / CleanupSite.WORDS {
+            let site = cleanup_site(words, i).ok_or(MonoErr.InvalidWitness)!;
+            let slot? = site.witness else { continue; }
+            let w = body.witness_of(slot).ok_or(MonoErr.InvalidWitness)!;
+            let d? = drop_method(fc, w)! {
+                _ => return error MonoErr.InvalidWitness,
+            } else {
+                continue;
+            }
+            let t = from_witness(body, d, w)!;
+            self.add_call(parent, body, t.ref, out.ref)!;
+        }
+        out
+    }
+}

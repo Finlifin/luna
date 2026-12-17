@@ -37,6 +37,7 @@ use payloads.{
     Project,
     Store,
     Switch,
+    TemporaryDrop,
 }
 use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
@@ -179,7 +180,8 @@ pub pure comptime fn IirInstViewPayload(tag: Symbol) -> Type {
         .effect_computation or .effect_run or .effect_handle => Handler,
         .effect_request => EffectRequest,
         .cleanup_scope => Cleanup,
-        .drop_call or .drop_trait_object or .drop_call_ptr => DropSite,
+        .drop_call or .drop_trait_object => DropSite,
+        .drop_call_ptr => TemporaryDrop,
         .runtime_check => Check,
         _ => NoReturn,
     }
@@ -270,6 +272,7 @@ impl Reader {
         id
     }
 
+    fn last(self) -> IirInstId = self.child(self.parts.inputs.len() - 1usize).unwrap();
     fn first(self) -> IirInstId = self.child(0usize).unwrap();
     fn aux(self, i: usize) -> u32 = self.words[self.parts.aux.start_usize() + i].*;
     fn decl(self) -> DeclId = DeclId.new(self.aux(0usize)).unwrap();
@@ -306,7 +309,7 @@ impl Reader {
             2u8 or 9u8 or 10u8 or 12u8..=14u8 => self.data < u32.MAX.as(u64),
             3u8..=8u8 => true,
             11u8 => self.data <= u32.MAX.as(u64) and TermId.from_raw(self.data.as(u32)).is_some(),
-            15u8 or 17u8 or 19u8 or 20u8 or 40u8 or 41u8 or 52u8 or 57u8 or 58u8 or 63u8 or 64u8 or 77u8 => n == 1usize and index,
+            15u8 or 17u8 or 19u8 or 40u8 or 41u8 or 52u8 or 57u8 or 63u8 or 64u8 or 77u8 => n == 1usize and index,
             16u8 => m >= 1usize and self.aux(0usize) <= 1u32 and n >= self.aux(0usize).as(usize),
             18u8 or 22u8 => n >= 1usize and index,
             21u8 => n == 2usize or n == 3usize,
@@ -321,10 +324,11 @@ impl Reader {
             44u8 or 46u8..=48u8 or 50u8 or 51u8 or 53u8 or 54u8 or 62u8 or 80u8 => n == 2usize and m >= 2usize,
             55u8 => n == 1usize and m == 2usize and self.aux(0usize) < self.aux(1usize),
             56u8 => n == 3usize,
-            59u8 => n == 2usize,
+            20u8 or 58u8 => n >= 1usize and index,
+            59u8 => n >= 2usize,
             67u8 => n == 1usize and m >= 2usize and self.aux(0usize) <= 3u32,
             71u8 => m >= 2usize and index and self.aux(1usize) <= 3u32,
-            75u8 or 76u8 or 79u8 => n == 0usize and m >= 4usize and index,
+            75u8 or 76u8 or 79u8 => n == 0usize and m >= 7usize and index,
             _ => false,
         }
     }
@@ -432,7 +436,7 @@ fn payload(r: Reader, comptime tag: Symbol) -> IirInstViewPayload(tag) {
         tag == .fn_ref or tag == .static_addr => DeclId.new(r.data.as(u32)).unwrap(),
         tag == .const_addr => ConstAddress { decl: r.decl(), value: r.first() },
         tag == .block => Block { statements: r.parts.inputs, has_result: r.aux(0usize) != 0u32 },
-        tag == .let_local or tag == .assign_local or tag == .assign_place => Store { target: r.local(), value: r.first(), path: r.parts.aux },
+        tag == .let_local or tag == .assign_local or tag == .assign_place => Store { target: r.local(), value: r.last(), path: r.parts.aux },
         tag == .let_pattern => PatternBind { pat: PatId.new(r.aux(0usize)).unwrap(), inputs: r.parts.inputs },
         tag == .if_op => Branch { condition: r.first(), yes: r.child(1usize).unwrap(), no: r.child(2usize) },
         tag == .match_op => Switch { scrutinee: r.first(), root: r.aux(0usize), decisions: r.parts.aux, branches: r.parts.inputs },
@@ -476,8 +480,8 @@ fn payload(r: Reader, comptime tag: Symbol) -> IirInstViewPayload(tag) {
         tag == .unary_conv => Convert { source: r.first(), kind: r.aux(0usize) },
         tag == .bit_slice => BitSlice { source: r.first(), start: r.aux(0usize), end: r.aux(1usize) },
         tag == .bit_window => BitWindow { source: r.first(), start: r.child(1usize).unwrap(), end: r.child(2usize).unwrap() },
-        tag == .bit_assign or tag == .bit_update => BitStore { local: r.local(), source: r.first(), selections: r.parts.aux },
-        tag == .bit_write_ptr => BitWrite { pointer: r.first(), source: r.child(1usize).unwrap(), selections: r.parts.aux },
+        tag == .bit_assign or tag == .bit_update => BitStore { local: r.local(), source: r.last(), selections: r.parts.aux },
+        tag == .bit_write_ptr => BitWrite { pointer: r.first(), source: r.last(), selections: r.parts.aux },
         tag == .error_wrap => ErrorTransfer { kind: r.error_kind(), source: r.first(), conversion: r.aux(1usize) },
         tag == .error_elim => Catch { source: r.first(), handlers: r.parts.inputs.tail(), patterns: r.parts.aux },
         tag == .effect_computation
@@ -486,10 +490,25 @@ fn payload(r: Reader, comptime tag: Symbol) -> IirInstViewPayload(tag) {
         tag == .effect_request => EffectRequest { operation: r.decl(), abi: r.effect_abi(), arguments: r.parts.inputs, bindings: r.parts.aux },
         tag == .cleanup_scope => Cleanup { value: r.first(), drops: r.parts.inputs.tail() },
         tag == .drop_call
-            or tag == .drop_trait_object
             or tag
-                == .drop_call_ptr =>
-            DropSite { local: r.local(), field: r.aux(1usize), unwind: r.aux(2usize) != 0u32, witness: DeclId.new(r.aux(3usize)) },
+                == .drop_trait_object =>
+            DropSite {
+                local: r.local(),
+                field: r.aux(1usize),
+                unwind: r.aux(2usize) != 0u32,
+                witness: DeclId.new(r.aux(3usize)),
+                conditional: r.aux(4usize) != 0u32,
+                deliveries: ExtraSlice { start: r.aux(5usize), len: r.aux(6usize) },
+            },
+        tag
+            == .drop_call_ptr =>
+            TemporaryDrop {
+                value: IirInstId.new(r.aux(0usize)).unwrap(),
+                unwind: r.aux(2usize) != 0u32,
+                witness: DeclId.new(r.aux(3usize)),
+                conditional: r.aux(4usize) != 0u32,
+                deliveries: ExtraSlice { start: r.aux(5usize), len: r.aux(6usize) },
+            },
         tag == .runtime_check => Check { condition: r.first(), role: r.aux(0usize) },
         else => (),
     }

@@ -1,0 +1,215 @@
+{-
+    Decision targets are rebased to plan-relative indices. Leaves and
+    guards refer to the instruction operands of the switch and preserve
+    source priority. Cleanup edges follow the verified order verbatim.
+-}
+use lower.{Frame, Lower, Packet}
+use luna_body_ir.{CompactMatchPlan, ControlExpr, DecisionIdx, ExprId, MatchPlanIdx, RawOp, RawPatOp}
+use luna_pool.{RuntimeEnvId, TermId, TypeId}
+use luna_verify.drop_method;
+use pipeline.IirVerifyErr;
+use std.prelude.*;
+use unit.{IirInstId, RawIirOp}
+
+fn target(t: ?DecisionIdx, first: usize) -> u32 {
+    let x? = t else { return u32.MAX; }
+    (x.index() - first).as(u32)
+}
+
+impl:control Lower {
+    fn branch(*self, f: Frame, flow: ControlExpr) -> !IirVerifyErr IirInstId {
+        var p = Packet.new();
+        let kind = flow match {
+            .block { op, statements, result } => {
+                self.inputs(p.ref, statements)!;
+                if result is value? do {
+                    p.push(self.visit(value)!);
+                }
+                p.word(result.is_some().select(1u32, 0u32));
+                p.word(op.raw.as(u32));
+                RawIirOp.BLOCK
+            },
+            .branch { condition, yes, no } => {
+                p.push(self.visit(condition)!);
+                p.push(self.visit(yes)!);
+                if no is value? do {
+                    p.push(self.visit(value)!);
+                }
+                RawIirOp.IF_OP
+            },
+            .select_arm { scrutinee, plan, arms: _ } => {
+                p.push(self.visit(scrutinee)!);
+                self.decisions(p.ref, plan)!;
+                RawIirOp.MATCH_OP
+            },
+            .cycle { label, body } => {
+                p.word(label.raw_u32());
+                p.word(0u32);
+                p.push(self.visit(body)!);
+                RawIirOp.LOOP_OP
+            },
+            .leave { label, value } => {
+                p.word(label.raw_u32());
+                if value is v? do {
+                    p.push(self.visit(v)!);
+                }
+                RawIirOp.BREAK_OP
+            },
+            .repeat(label) => {
+                p.word(label.raw_u32());
+                RawIirOp.CONTINUE_OP
+            },
+            .ret(value) => {
+                if value is v? do {
+                    p.push(self.visit(v)!);
+                }
+                RawIirOp.RETURN_OP
+            },
+            .scope { op, child } => {
+                return self.visit(child) while op == RawOp.INLINE_CONTROL;
+                let kind = if op == RawOp.UNSAFE_SCOPE { RawIirOp.UNSAFE_SCOPE } else { RawIirOp.DISCARD }
+                return self.unary(f, kind, child);
+            },
+        }
+        self.emit(f, kind, p.ref)
+    }
+
+    fn decisions(*self, p: *Packet, id: MatchPlanIdx) -> !IirVerifyErr void {
+        let body = self.body.*;
+        let plan = body.plan_of(id).ok_or(IirVerifyErr.InvalidControlTarget)!;
+        return error IirVerifyErr.InvalidControlTarget while not body.validate_plan(plan);
+        let first = plan.nodes.start_usize();
+        p.word(plan.root_decision - plan.nodes.start);
+        p.word(plan.nodes.len);
+        p.word(plan.is_exhaustive.select(1u32, 0u32));
+        let offsets = p.aux.len();
+        for i in 0usize..plan.nodes.len_usize() {
+            p.word(0u32);
+        }
+        for i in first..plan.nodes.end_usize() {
+            let n = body.decisions_slice()[i].*;
+            p.aux.set(offsets + i - first, (p.aux.len() - offsets + 3usize).as(u32));
+            p
+                .word(
+                    n.kind match {
+                        .fail => 0u32,
+                        .leaf_arm => 1u32,
+                        .bind_and_jump => 2u32,
+                        .guard => 3u32,
+                        .test_literal => 4u32,
+                        .switch_tag => 5u32,
+                    },
+                );
+            p.word(target(n.yes, first));
+            p.word(target(n.no, first));
+            p.word(if n.pattern is pat? do { pat.raw_u32() } else { u32.MAX });
+            p.word(n.path.len);
+            var at = 0usize;
+            while at < n.path.len_usize() {
+                let part = body.projection(n.path, at).ok_or(IirVerifyErr.InvalidControlTarget)!;
+                for k in 0usize..part.width() {
+                    let word = self.read(n.path.start_usize() + at + k)!;
+                    if part.op == RawPatOp.THEN and k == 2usize {
+                        let source = ExprId.new(word).ok_or(IirVerifyErr.InvalidControlTarget)!;
+                        p.word(p.inputs.len().as(u32));
+                        p.push(self.visit(source)!);
+                    } else {
+                        p.word(word);
+                    }
+                }
+                at += part.width();
+            }
+            n.kind match {
+                .leaf_arm => {
+                    let arm = body.arms_slice()[n.value.as(usize)].*;
+                    p.word(p.inputs.len().as(u32));
+                    p.push(self.visit(arm.body)!);
+                },
+                .guard => {
+                    let cond = ExprId.new(n.value.as(u32)).ok_or(IirVerifyErr.InvalidControlTarget)!;
+                    p.word(p.inputs.len().as(u32));
+                    p.push(self.visit(cond)!);
+                },
+                .test_literal => {
+                    p.word(n.value'bitvec[0..32].as(u32));
+                    p.word(n.value'bitvec[32..64].as(u32));
+                },
+                .switch_tag => {
+                    let start = n.value'bitvec[0..32].as(usize);
+                    let count = n.value'bitvec[32..64].as(usize) / 2usize;
+                    var implementation = u32.MAX;
+                    if n.witness is w? do {
+                        let evidence = body.witness_of(w).ok_or(IirVerifyErr.UnresolvedMetaOrEvidence)!;
+                        implementation = evidence.kind match {
+                            .frozen_impl(d) or .mounted_named_impl(d) => d.raw_u32(),
+                            .local_impl(local) => local,
+                            .builtin_canonical(_) => evidence.trait_decl.raw_u32(),
+                            .caller_assumption(_) => return error IirVerifyErr.UnresolvedMetaOrEvidence,
+                        }
+                    }
+                    p.word(implementation);
+                    p.word(self.read(start - 1usize)!);
+                    p.word(count.as(u32));
+                    for j in 0usize..count {
+                        p.word(self.read(start + 2usize * j)!);
+                        p.word(self.read(start + 2usize * j + 1usize)! - plan.nodes.start);
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    fn cleanup(*self, frame: Frame, raw: IirInstId) -> !IirVerifyErr IirInstId {
+        var next = self.cleanup_heads.get(frame.source.index()).unwrap();
+        return raw while next.is_none();
+        let mut_ty = TypeId.from_term(self.fc.*.pool, TermId.TY_UNIT).unwrap();
+        var scope = Packet.new();
+        scope.push(raw);
+        while next.is_some() {
+            let link = next.unwrap().as(usize);
+            next = self.cleanup_next.get(link).unwrap();
+            let site = self.out.*.cleanup_sites.get(link).unwrap();
+            let (op, local, field) = site.kind match {
+                .drop_local(slot) => (RawIirOp.DROP_CALL, slot.raw_u32(), u32.MAX),
+                .drop_field { local, field_idx } => (RawIirOp.DROP_CALL, local.raw_u32(), field_idx.as(u32)),
+                .drop_trait_object(slot) => (RawIirOp.DROP_TRAIT_OBJECT, slot.raw_u32(), u32.MAX),
+                .drop_temporary(expr) => {
+                    let value = if expr == frame.source {
+                        raw
+                    } else {
+                        self.emitted.get(expr.index()).ok_or(IirVerifyErr.InvalidControlTarget)!.ok_or(IirVerifyErr.InvalidControlTarget)!
+                    }
+                    let ordinal = value.raw_u32();
+                    (RawIirOp.DROP_CALL_PTR, ordinal, u32.MAX)
+                },
+            }
+            var d = Packet.new();
+            d.word(local);
+            d.word(field);
+            d.word(site.runs_on_unwind.select(1u32, 0u32));
+            var method = u32.MAX;
+            var base = 0u32;
+            var len = 0u32;
+            if site.witness is idx? do {
+                let witness = self.body.*.witness_of(idx).ok_or(IirVerifyErr.UnresolvedMetaOrEvidence)!;
+                let resolved = drop_method(self.fc.*, witness)! {
+                    _ => return error IirVerifyErr.UnresolvedMetaOrEvidence,
+                }
+                if resolved is target_id? do {
+                    method = target_id.raw_u32();
+                }
+                base = witness.env_deliveries.start;
+                len = witness.env_deliveries.len;
+                return error IirVerifyErr.DanglingRuntimeEnv while witness.env_deliveries.end_usize() > self.out.*.deliveries.len();
+            }
+            d.word(method);
+            d.word(site.conditional.select(1u32, 0u32));
+            d.word(base);
+            d.word(len);
+            let data = self.out.*.encode(d.inputs.as_slice(), d.aux.as_slice());
+            scope.push(self.out.*.append(op, data, mut_ty, RuntimeEnvId.EMPTY, frame.span));
+        }
+        self.emit(frame, RawIirOp.CLEANUP_SCOPE, scope.ref)
+    }
+}

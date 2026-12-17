@@ -1,0 +1,117 @@
+{-
+    Cache keys never use a native address or an instruction vector's
+    capacity. Digest the physical ABI separately from executable content.
+-}
+use keys.PhysicalCodegenKey;
+use luna_base.Blake3Hasher;
+use luna_pool.{RuntimeEnvId, SemanticPool, TermId}
+use std.mem.Allocator;
+use std.prelude.*;
+use unit.{IirInstId, IirUnit, RawIirOp}
+
+fn dependency(hash: *Blake3Hasher, key: PhysicalCodegenKey) {
+    hash.write_u32(key.decl.raw_u32());
+    let abi = key.erased_abi_args.bytes;
+    hash.write_bytes(abi.as_slice());
+    hash.write_str(key.env_abi_kind'tag_name);
+    let dispatch = key.dispatch_hash.bytes;
+    hash.write_bytes(dispatch.as_slice());
+}
+
+fn ty(hash: *Blake3Hasher, pool: *SemanticPool<>, core: TermId, env: RuntimeEnvId) {
+    hash.write_u64(pool.content_hash(core));
+    hash.write_u64(pool.env_len(env).as(u64));
+    for i in 0usize..pool.env_len(env) {
+        let atom = pool.env_atom(env, i).unwrap();
+        hash.write_str(atom.kind'tag_name);
+        hash.write_u32(atom.payload_a);
+        hash.write_u32(atom.payload_b);
+    }
+}
+
+impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn refresh_hash(*self, pool: *SemanticPool<>) {
+        var hash = Blake3Hasher.new();
+        hash.write_str("luna.iir.abi.v1");
+        dependency(hash.ref, self.physical_key.*);
+        let link = self.link_attrs.*;
+        hash.write_str(link.call_conv'tag_name);
+        hash.write_u32(link.is_variadic.select(1u32, 0u32));
+        ty(hash.ref, pool, self.return_ty.*.term(), self.return_env.*);
+        hash.write_u64(pool.content_hash(self.error_row.*.term()));
+        hash.write_u64(pool.content_hash(self.effect_row.*.term()));
+        hash.write_u64(self.params.len().as(u64));
+        for i in 0usize..self.params.len() {
+            let p = self.params.get(i).unwrap();
+            ty(hash.ref, pool, p.ty.term(), p.env);
+            hash.write_u32(p.ptr_attrs'bitvec.as(u32));
+            hash.write_u32(p.by_move.select(1u32, 0u32));
+        }
+        hash.write_u64(self.env_params.len().as(u64));
+        for i in 0usize..self.env_params.len() {
+            let p = self.env_params.get(i).unwrap();
+            hash.write_u64(pool.content_hash(p.ty));
+            hash.write_u32(p.by_pointer.select(1u32, 0u32));
+        }
+        self.abi_sig_hash.* = hash.finish_128();
+
+        var h = Blake3Hasher.new();
+        h.write_str("luna.iir.unit.v1");
+        let abi = self.abi_sig_hash.*.bytes;
+        h.write_bytes(abi.as_slice());
+        let summary = self.verified_hash.*.bytes;
+        h.write_bytes(summary.as_slice());
+        h.write_u32(self.owner_pkg.*.raw_u16().as(u32));
+        h.write_u32(self.owner_module.*.raw_u32());
+        h.write_u32(self.symbol.*.raw_u32());
+        h.write_u32(self.behavior.*'bitvec.as(u32));
+        h.write_u32(link.is_test.select(1u32, 0u32));
+        h.write_u32(link.is_cold.select(1u32, 0u32));
+        h.write_u32(link.no_mangle.select(1u32, 0u32));
+        h.write_u32(link.export_c.select(1u32, 0u32));
+        h.write_u32(link.is_weak.select(1u32, 0u32));
+        h.write_u32(if self.root.* is root? do { root.raw_u32() } else { u32.MAX });
+        h.write_u64(self.locals.len().as(u64));
+        for i in 0usize..self.locals.len() {
+            let local = self.locals.get(i).unwrap();
+            ty(h.ref, pool, local.core, local.env);
+        }
+        h.write_u64(self.inst_count().as(u64));
+        for i in 0usize..self.inst_count() {
+            let id = IirInstId.new(i.as(u32)).unwrap();
+            let op = self.op_of(id).unwrap();
+            h.write_u32(op.raw.as(u32));
+            ty(h.ref, pool, self.ty_of(id).unwrap().term(), self.env_of(id).unwrap());
+            let span = self.span_of(id).unwrap();
+            h.write_u32(span.rel_start);
+            h.write_u32(span.rel_len);
+            if self.packet(id) is range? do {
+                h.write_u32(range.len);
+                for j in range.start_usize()..range.end_usize() {
+                    h.write_u32(self.extra.get(j).unwrap());
+                }
+            } else {
+                let data = self.raw_data_of(id).unwrap();
+                if op == RawIirOp.LIT_TERM {
+                    h.write_u64(pool.content_hash(TermId.from_raw(data.as(u32)).unwrap()));
+                } else {
+                    h.write_u64(data);
+                }
+            }
+        }
+        h.write_u64(self.patterns.hot.len().as(u64));
+        for i in 0usize..self.patterns.hot.len() {
+            h.write_u32(self.patterns.hot.col_get(.op, i).unwrap().raw.as(u32));
+            h.write_u64(self.patterns.hot.col_get(.data, i).unwrap());
+        }
+        h.write_u64(self.patterns.extra.len().as(u64));
+        for i in 0usize..self.patterns.extra.len() {
+            h.write_u32(self.patterns.extra.get(i).unwrap());
+        }
+        h.write_u64(self.callees.len().as(u64));
+        for i in 0usize..self.callees.len() {
+            dependency(h.ref, self.callees.get(i).unwrap());
+        }
+        self.content_hash.* = h.finish_256();
+    }
+}

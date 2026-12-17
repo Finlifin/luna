@@ -339,6 +339,10 @@ where
     pub symbol: SymId,
     pub content_hash: Digest256,
     pub abi_sig_hash: Digest128,
+    pub verified_hash: Digest128 = Digest128.ZERO,
+
+    impl use @hash.hashes;
+
     pub return_ty: TypeId,
     pub return_env: RuntimeEnvId,
     pub error_row: ErrorRowId,

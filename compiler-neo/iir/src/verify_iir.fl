@@ -187,8 +187,12 @@ pub fn verify_iir_unit(
                 return error IirVerifyErr.ErrorEffectAbiMismatch while pool.tag_of(source) != RawTermTag.ERROR_QUALIFIED;
             },
             .effect_request(_) => return error IirVerifyErr.ErrorEffectAbiMismatch while tag == RawTermTag.EFFECT_QUALIFIED,
-            .drop_call(site) or .drop_trait_object(site) or .drop_call_ptr(site) => {
+            .drop_call(site) or .drop_trait_object(site) => {
                 return error IirVerifyErr.InvalidControlTarget while site.local.index() >= unit.locals.len();
+            },
+            .drop_call_ptr(temp) => {
+                return error IirVerifyErr.InvalidControlTarget while temp.value.index() >= id.index();
+                return error IirVerifyErr.DanglingRuntimeEnv while temp.deliveries.end_usize() > unit.deliveries.len();
             },
             .cleanup_scope(scope) => {
                 for j in 0usize..scope.drops.len() {

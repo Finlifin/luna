@@ -110,4 +110,5 @@ where
     let _ = inline_effects(unit, pool);
     let _ = fold_bitvec(unit, pool);
     let _ = mark_byte_scans(unit, pool);
+    unit.refresh_hash(pool);
 }

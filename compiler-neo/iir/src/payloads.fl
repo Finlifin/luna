@@ -239,6 +239,16 @@ pub struct DropSite {
     pub field: u32,
     pub unwind: bool,
     pub witness: ?DeclId,
+    pub conditional: bool,
+    pub deliveries: ExtraSlice,
+}
+
+pub struct TemporaryDrop {
+    pub value: IirInstId,
+    pub unwind: bool,
+    pub witness: ?DeclId,
+    pub conditional: bool,
+    pub deliveries: ExtraSlice,
 }
 
 derive Clone, Copy, Eq, Debug for DropSite;
@@ -249,3 +259,5 @@ pub struct Check {
 }
 
 derive Clone, Copy, Eq, Debug for Check;
+
+derive Clone, Copy, Eq, Debug for TemporaryDrop;

@@ -1,0 +1,317 @@
+{-
+    Lower value, arithmetic, aggregate and place operations without
+    re-reading raw BodyIr columns. Preserve ordered field evaluation
+    even when a fully known packed representation is available.
+-}
+use lower.{Frame, Lower, Packet}
+use luna_body_ir.{AggregateExpr, ArithmeticExpr, CaptureExpr, ConstantExpr, ExprId, LocalIdx, LocalWriteExpr, MemoryExpr, RawOp}
+use luna_pool.{RawTermTag, TermId, TypeRef}
+use opt_eval.evaluate;
+use pipeline.IirVerifyErr;
+use std.prelude.*;
+use unit.{IirInstId, RawIirOp}
+
+impl:values Lower {
+    fn local(*self, f: Frame, slot: LocalIdx) -> !IirVerifyErr IirInstId {
+        let locals = self.body.*.locals_slice();
+        return error IirVerifyErr.InvalidControlTarget while slot.index() >= locals.len();
+        let local = locals[slot.index()].*;
+        return error IirVerifyErr.PendingComptimeType while local.is_comptime;
+        if local.is_env_param {
+            let params = self.body.*.env_params_slice();
+            for i in 0usize..params.len() {
+                continue while params[i].local.* != slot;
+                let a = self.remap.get(i).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
+                if a.kind == .global_singleton {
+                    let t = self.fc.*.pool.alloc_term(RawTermTag.RUNTIME_GLOBAL, a.payload_a);
+                    return self.push(f, RawIirOp.LIT_TERM, t.raw_u32().as(u64));
+                }
+                let mapped = self.out.*.env_params.get(a.payload_b.as(usize)).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
+                return self.push(f, RawIirOp.LOCAL, mapped.local.raw_u32().as(u64));
+            }
+            return error IirVerifyErr.DanglingRuntimeEnv;
+        }
+        self.push(f, RawIirOp.LOCAL, slot.raw_u32().as(u64))
+    }
+
+    fn constant(*self, f: Frame, c: ConstantExpr) -> !IirVerifyErr IirInstId {
+        c match {
+            .boolean(b) => self.push(f, RawIirOp.LIT_BOOL, b.select(1u64, 0u64)),
+            .character(x) => self.push(f, RawIirOp.LIT_CHAR, x.as(u64)),
+            .signed(x) => self.push(f, RawIirOp.LIT_I64, x'bitvec.as(u64)),
+            .unsigned(x) => self.push(f, RawIirOp.LIT_U64, x),
+            .float_bits { op, bits } => self.push(f, RawIirOp { raw: op.raw }, bits),
+            .text(x) => self.push(f, RawIirOp.LIT_STR, x.raw_u32().as(u64)),
+            .symbol(x) => self.push(f, RawIirOp.LIT_SYM, x.raw_u32().as(u64)),
+            .function(d) => self.push(f, RawIirOp.FN_REF, d.raw_u32().as(u64)),
+            .absent => self.push(f, RawIirOp.OPTIONAL_ABSENT, 0u64),
+            .present(x) => self.unary(f, RawIirOp.OPTIONAL_PRESENT, x),
+            .term(x) => self.push(f, RawIirOp.LIT_TERM, x.raw_u32().as(u64)),
+            .comptime_value(t) or .staged_value(t) => {
+                let x = self.specialize(t)!;
+                return error IirVerifyErr.DanglingRuntimeEnv while x.has_runtime_env();
+                self.push(f, RawIirOp.LIT_TERM, x.core.raw_u32().as(u64))
+            },
+            _ => error IirVerifyErr.PendingComptimeType,
+        }
+    }
+
+    fn capture(*self, f: Frame, c: CaptureExpr) -> !IirVerifyErr IirInstId {
+        return error IirVerifyErr.InvalidControlTarget while self.captures.is_empty();
+        let list = self.captures.get(self.captures.len() - 1usize).unwrap();
+        let slot = c match {
+            .load(key) => key.index,
+            .store { capture, value: _ } => capture.index,
+        }
+        return error IirVerifyErr.InvalidControlTarget while slot >= list.len / 4u32;
+        let n = self.read(list.start_usize() + slot.as(usize) * 4usize)!;
+        let local = LocalIdx.new(n).ok_or(IirVerifyErr.InvalidControlTarget)!;
+        c match {
+            .load(_) => self.local(f, local),
+            .store { value, capture: _ } => self.store(f, LocalWriteExpr.assign { local: local, value: value }),
+        }
+    }
+
+    fn store(*self, f: Frame, store: LocalWriteExpr) -> !IirVerifyErr IirInstId {
+        var p = Packet.new();
+        let kind = store match {
+            .bind { local, value } or .assign { local, value } => {
+                p.word(local.raw_u32());
+                p.push(self.visit(value)!);
+                if (store matches .bind { local: _, value: _ }) { RawIirOp.LET_LOCAL } else { RawIirOp.ASSIGN_LOCAL }
+            },
+            .pattern { pattern, value, guard, otherwise } => {
+                p.word(pattern.raw_u32());
+                p.push(self.visit(value)!);
+                p.word(guard.is_some().select(1u32, 0u32));
+                if guard is g? do {
+                    p.push(self.visit(g)!);
+                }
+                if otherwise is e? do {
+                    p.push(self.visit(e)!);
+                }
+                RawIirOp.LET_PATTERN
+            },
+            .place { local, fields, value } => {
+                p.word(local.raw_u32());
+                p.word(0u32);
+                self.fields(p.ref, fields)!;
+                p.push(self.visit(value)!);
+                RawIirOp.ASSIGN_PLACE
+            },
+        }
+        self.emit(f, kind, p.ref)
+    }
+
+    fn arithmetic(*self, f: Frame, a: ArithmeticExpr) -> !IirVerifyErr IirInstId {
+        var p = Packet.new();
+        let operation = a match {
+            .unary { op, value } => {
+                let kind = op.raw match {
+                    63u8 => RawIirOp.INT_NEG,
+                    75u8 => RawIirOp.FLOAT_NEG,
+                    _ => RawIirOp.NOT_OP,
+                }
+                return self.unary(f, kind, value);
+            },
+            .binary { op, left, right } => {
+                let kind = op.raw match {
+                    64u8..=68u8 => RawIirOp.INT_BINARY,
+                    69u8..=74u8 or 81u8..=86u8 => RawIirOp.SCALAR_CMP,
+                    76u8..=80u8 => RawIirOp.FLOAT_BINARY,
+                    87u8 => RawIirOp.BIT_EQ,
+                    89u8 => RawIirOp.AND_OP,
+                    90u8 => RawIirOp.OR_OP,
+                    92u8 => RawIirOp.BIT_INDEX,
+                    93u8 => RawIirOp.BIT_CONCAT,
+                    _ => return error IirVerifyErr.InvalidControlTarget,
+                }
+                return self.binary(f, kind, op, left, right);
+            },
+            .convert { conversion, value } => {
+                p.push(self.visit(value)!);
+                p.word(conversion.as(u32));
+                RawIirOp.UNARY_CONV
+            },
+            .window { value, start, end } => {
+                p.push(self.visit(value)!);
+                p.push(self.visit(start)!);
+                p.push(self.visit(end)!);
+                RawIirOp.BIT_WINDOW
+            },
+            .slice_bits { value, start, end, op: _ } => {
+                p.push(self.visit(value)!);
+                p.word(start);
+                p.word(end);
+                RawIirOp.BIT_SLICE
+            },
+            .store_bits { value, local, storage, fields, start, end } => {
+                p.word(local.raw_u32());
+                p.ty(self.specialize(storage)!);
+                p.word(fields.len / 2u32);
+                self.fields(p.ref, fields)!;
+                p.word(start);
+                p.word(end);
+                p.push(self.visit(value)!);
+                RawIirOp.BIT_ASSIGN
+            },
+            .update_bits { value, local, storage, fields, selections } => {
+                p.word(local.raw_u32());
+                p.ty(self.specialize(storage)!);
+                p.word(fields.len / 2u32);
+                self.fields(p.ref, fields)!;
+                self.selections(p.ref, selections)!;
+                p.push(self.visit(value)!);
+                RawIirOp.BIT_UPDATE
+            },
+            .write_pointer { pointer, value, selections } => {
+                p.push(self.visit(pointer)!);
+                self.selections(p.ref, selections)!;
+                p.push(self.visit(value)!);
+                RawIirOp.BIT_WRITE_PTR
+            },
+        }
+        self.emit(f, operation, p.ref)
+    }
+
+    fn selections(*self, p: *Packet, range: luna_base.ExtraSlice) -> !IirVerifyErr void {
+        let index = p.aux.len();
+        p.word(0u32);
+        var at = range.start_usize();
+        var n = 0u32;
+        while at < range.end_usize() {
+            let kind = self.read(at)!;
+            p.word(kind);
+            at += 1usize;
+            let count = kind match {
+                0u32 => 2usize,
+                1u32 => 1usize,
+                2u32 => 3usize,
+                _ => return error IirVerifyErr.InvalidControlTarget,
+            }
+            for j in 0usize..count {
+                let raw = self.read(at)!;
+                if kind != 0u32 and j < 2usize {
+                    let child = ExprId.new(raw).ok_or(IirVerifyErr.InvalidControlTarget)!;
+                    p.word(p.inputs.len().as(u32));
+                    p.push(self.visit(child)!);
+                } else {
+                    p.word(raw);
+                }
+                at += 1usize;
+            }
+            n += 1u32;
+        }
+        p.aux.set(index, n);
+    }
+
+    fn memory(*self, f: Frame, m: MemoryExpr) -> !IirVerifyErr IirInstId {
+        var p = Packet.new();
+        let operation = m match {
+            .unary { op, value } => {
+                let kind = if op == RawOp.ADDRESS_OF { RawIirOp.ADDRESS_OF } else { RawIirOp.READ_PTR }
+                return self.unary(f, kind, value);
+            },
+            .address(d) => {
+                self.out.*.statics.push(d);
+                return self.push(f, RawIirOp.STATIC_ADDR, d.raw_u32().as(u64));
+            },
+            .constant { decl, value } => {
+                p.word(decl.raw_u32());
+                p.push(self.visit(value)!);
+                RawIirOp.CONST_ADDR
+            },
+            .write { pointer, value } => return self.binary(f, RawIirOp.WRITE_PTR, RawOp.WRITE_PTR, pointer, value),
+            .field { op, pointer, index } => {
+                p.push(self.visit(pointer)!);
+                p.word(index);
+                if op == RawOp.PTR_FIELD { RawIirOp.PTR_FIELD } else { RawIirOp.PTR_ANON_FIELD }
+            },
+            .index { value, index } => return self.binary(f, RawIirOp.PTR_ELEM, RawOp.INDEX, value, index),
+            .store_index { local, index, value } => {
+                p.word(local.raw_u32());
+                p.word(1u32);
+                p.push(self.visit(index)!);
+                p.push(self.visit(value)!);
+                RawIirOp.ASSIGN_PLACE
+            },
+            .store_field { local, field, value } => {
+                p.word(local.raw_u32());
+                p.word(2u32);
+                p.word(field);
+                p.push(self.visit(value)!);
+                RawIirOp.ASSIGN_PLACE
+            },
+        }
+        self.emit(f, operation, p.ref)
+    }
+
+    fn aggregate(*self, f: Frame, a: AggregateExpr) -> !IirVerifyErr IirInstId {
+        var p = Packet.new();
+        let kind = a match {
+            .sequence { op, items } => {
+                self.inputs(p.ref, items)!;
+                op.raw match {
+                    45u8 => RawIirOp.TUPLE,
+                    46u8 => RawIirOp.ARRAY,
+                    49u8 => RawIirOp.ANON_RECORD,
+                    _ => return error IirVerifyErr.PendingComptimeType,
+                }
+            },
+            .record { decl, fields } => {
+                self.out.*.nominals.push(f.ty.term());
+                p.word(decl.raw_u32());
+                self.inputs(p.ref, fields)!;
+                let m = self.fc.*.metadata(decl)! {
+                    _ => return error IirVerifyErr.MalformedTypeRef,
+                }
+                if m.kind == .packed_bit {
+                    let packed = self.packed_value(p.ref);
+                    if packed is bits? do {
+                        p.word(bits'bitvec[0..32].as(u32));
+                        p.word(bits'bitvec[32..64].as(u32));
+                    }
+                }
+                if m.kind == .shared_storage { RawIirOp.UNION_INIT } else { RawIirOp.RECORD }
+            },
+            .object { fields } => {
+                for i in 0usize..fields.len_usize() / 2usize {
+                    let at = fields.start_usize() + i * 2usize;
+                    p.word(self.read(at)!);
+                    p.push(self.visit(self.edge(at + 1usize)!)!);
+                }
+                RawIirOp.ANON_RECORD
+            },
+            .variant { decl, index, fields } => {
+                self.out.*.nominals.push(f.ty.term());
+                p.word(decl.raw_u32());
+                p.word(index);
+                self.inputs(p.ref, fields)!;
+                if fields.is_empty() { RawIirOp.VARIANT_UNIT } else { RawIirOp.VARIANT }
+            },
+            .field { op, value, index } => {
+                p.push(self.visit(value)!);
+                p.word(index);
+                if op == RawOp.FIELD { RawIirOp.FIELD } else { RawIirOp.ANON_FIELD }
+            },
+            .named { value, name } => {
+                p.push(self.visit(value)!);
+                p.word(name.raw_u32());
+                RawIirOp.ANON_FIELD
+            },
+        }
+        self.emit(f, kind, p.ref)
+    }
+
+    fn packed_value(*self, p: *Packet) -> ?u64 {
+        var bits = 0u64;
+        var shift = 0u32;
+        for i in 0usize..p.inputs.len() {
+            let known = evaluate(self.out.*, self.fc.*.pool, p.inputs.get(i)?)?;
+            return null while known.width + shift > 64u32;
+            bits = builtin.math.bit_or(bits, known.value.wrapping_shl(shift));
+            shift += known.width;
+        }
+        bits
+    }
+}

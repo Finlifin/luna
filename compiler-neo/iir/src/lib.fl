@@ -41,7 +41,11 @@ pub use payloads.{
     Project,
     Store,
     Switch,
+    TemporaryDrop,
 }
 pub use verify_iir.verify_iir_unit;
 pub use views.{IirInstView, IirInstViewPayload, IirInstViewTag}
 use opt_tests;
+pub use lower.lower_body;
+pub use mono.{Instance, MonoErr, MonoQueue}
+use lower_tests;

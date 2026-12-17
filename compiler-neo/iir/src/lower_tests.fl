@@ -1,0 +1,143 @@
+{-
+    Exercise frozen bodies through materialization, including proof words,
+    canonical runtime carriers, lazy closures and structured dispatch.
+-}
+use keys.{MonoKey, PhysicalCodegenKey, RuntimeEnvShapeId}
+use lower.lower_body;
+use luna_base.{DeclId, Digest128, Digest256, ExtraSlice, GlobalRuntimeId, SymId, TargetSpec}
+use luna_body_ir.{BodyIrBuilder, LocalMeta, MatchArm, PatId, RawOp, RawPatOp, RuntimeEnvParam, VariantDomain}
+use luna_fcu.{Fcu, FnVerificationSummary}
+use luna_pool.{EffectRowId, ErrorRowId, RawTermTag, RuntimeAtom, RuntimeEnvId, TermId, TypeId, TypeRef}
+use pipeline.IirVerifyErr;
+use std.prelude.*;
+use tests.origin;
+use unit.{IirInstId, RawIirOp}
+use views.IirInstView;
+
+fn logical(d: DeclId) -> MonoKey = MonoKey { decl: d, type_args: ExtraSlice.EMPTY, env_shape: RuntimeEnvShapeId.EMPTY }
+
+fn physical(d: DeclId) -> PhysicalCodegenKey {
+    PhysicalCodegenKey { decl: d, erased_abi_args: Digest128.ZERO, env_abi_kind: .zero_default_alloc, dispatch_hash: Digest128.ZERO }
+}
+
+fn certificate() -> FnVerificationSummary = FnVerificationSummary.new(ErrorRowId.EMPTY, EffectRowId.EMPTY);
+
+test specialized_flow_and_cleanup_retain_order {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let decl = fc.decls.add(.module = 5u32);
+    var b = BodyIrBuilder<>.new(decl);
+    let ty = TypeRef.pure_core(fc.pool.try_bound(0u32, 0u32, 0u32).unwrap());
+    let slot =
+        b.push_local(LocalMeta { name: SymId.EMPTY, ty: ty, is_mutable: false, is_env_param: false, is_comptime: false, is_param: true }).unwrap();
+    let x = b.local_read(slot, .span = origin()).unwrap();
+    let total = b.binary(RawOp.INT_ADD, x, x, ty, .span = origin()).unwrap();
+    let body = b.finish(total).unwrap();
+    var summary = certificate();
+    summary.cleanup_sites = ExtraSlice.new(0u32, 12u32).unwrap();
+    summary.flow_elisions = ExtraSlice.new(12u32, 1u32).unwrap();
+    let words = [1u32, 1u32, 0u32, 2u32, 3u32, u32.MAX, 1u32, 1u32, 0u32, 1u32, 0u32, u32.MAX, 2u32];
+    let arguments = [TypeRef.pure_core(TermId.TY_U32)];
+    let ir = lower_body(fc.ref, body.ref, summary.ref, words.as_slice(), logical(decl), physical(decl), arguments.as_slice()).unwrap();
+    std.panic.assert_eq(ir.return_ty.term(), TermId.TY_U32);
+    std.panic.assert_eq(ir.params.get(0usize).unwrap().ty.term(), TermId.TY_U32);
+    std.panic.assert_eq(ir.owner_module.raw_u32(), 5u32);
+    std.panic.assert(ir.content_hash != Digest256.ZERO);
+    let root = IirInstView<.unit = ir.ref> { id: ir.root.unwrap() }
+    let .cleanup_scope(scope) = root else {
+        std.panic.assert(false);
+        return;
+    }
+    std.panic.assert_eq(scope.drops.len(), 2usize);
+    let sum = IirInstView<.unit = ir.ref> { id: scope.value }
+    let .int_binary(a) = sum else {
+        std.panic.assert(false);
+        return;
+    }
+    std.panic.assert(a.check_elided);
+    std.panic.assert_eq(a.left, a.right);
+    for i in 0usize..2usize {
+        let drop = IirInstView<.unit = ir.ref> { id: ir.input(scope.drops, i).unwrap() }
+        let .drop_call(d) = drop else {
+            std.panic.assert(false);
+            return;
+        }
+        std.panic.assert_eq(d.field, 2u32 - i.as(u32));
+        std.panic.assert_eq(d.unwind, i == 0usize);
+        std.panic.assert_eq(d.conditional, i == 0usize);
+    }
+}
+
+test global_substitution_eliminates_quote_slot {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let decl = fc.decls.add();
+    var b = BodyIrBuilder<>.new(decl);
+    let pointer = TermId.TY_PTR_U8;
+    let k =
+        b
+            .push_local(
+                LocalMeta {
+                    name: SymId.EMPTY,
+                    ty: TypeRef.pure_core(pointer),
+                    is_mutable: false,
+                    is_env_param: true,
+                    is_comptime: false,
+                    is_param: false,
+                },
+            )
+            .unwrap();
+    b.push_env_param(RuntimeEnvParam { local: k, hole_index: 0u16, by_pointer: true, ty: pointer }).unwrap();
+    let obj = fc.decls.add();
+    let holes = [fc.pool.runtime_hole(0u16)];
+    let formal = fc.pool.application(RawTermTag.NOMINAL, obj, holes.as_slice());
+    let params = [RuntimeAtom { kind: .rigid_param, payload_a: decl.raw_u32(), payload_b: 0u32 }];
+    let ty = TypeRef.with_env(formal, fc.pool.intern_env(params.as_slice()));
+    let local =
+        b.push_local(LocalMeta { name: SymId.EMPTY, ty: ty, is_mutable: false, is_env_param: false, is_comptime: false, is_param: true }).unwrap();
+    let read = b.local_read(local).unwrap();
+    let body = b.finish(read).unwrap();
+    let summary = certificate();
+    let empty = Slice<u32>.empty();
+    let args = Slice<TypeRef>.empty();
+    let defaulted = [RuntimeAtom.global(GlobalRuntimeId.new(14u32).unwrap())];
+    let env = fc.pool.intern_env(defaulted.as_slice());
+    let ir = lower_body(fc.ref, body.ref, summary.ref, empty, logical(decl), physical(decl), args, .runtime = env).unwrap();
+    std.panic.assert(ir.env_params.is_empty());
+    std.panic.assert(ir.return_env.is_empty());
+    let t = TermId.from_raw(fc.pool.extra_word(ir.return_ty.term(), 2usize).unwrap()).unwrap();
+    std.panic.assert_eq(fc.pool.tag_of(t), RawTermTag.RUNTIME_GLOBAL);
+    let open = lower_body(fc.ref, body.ref, summary.ref, empty, logical(decl), physical(decl), args).unwrap();
+    std.panic.assert_eq(open.env_params.len(), 1usize);
+    std.panic.assert(not open.return_env.is_empty());
+    std.panic.assert(open.abi_sig_hash != ir.abi_sig_hash);
+}
+
+test explicit_match_edges_and_guards {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let decl = fc.decls.add();
+    let domain = fc.decls.add();
+    var b = BodyIrBuilder<>.new(decl);
+    let input = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, domain.raw_u32()));
+    let ty = TypeRef.pure_core(TermId.TY_I32);
+    let local =
+        b.push_local(LocalMeta { name: SymId.EMPTY, ty: input, is_mutable: false, is_env_param: false, is_comptime: false, is_param: true }).unwrap();
+    let read = b.local_read(local).unwrap();
+    let a = b.variant_pattern(domain, 0u32, Slice<PatId>.empty()).unwrap();
+    let c = b.variant_pattern(domain, 1u32, Slice<PatId>.empty()).unwrap();
+    let x = b.push_expr(RawOp.LIT_I64, 3u64, ty);
+    let y = b.push_expr(RawOp.LIT_I64, 5u64, ty);
+    let arms = [MatchArm { pattern: a, body: x }, MatchArm { pattern: c, body: y }];
+    let variants = [VariantDomain { decl: domain, tag_count: 2u32 }];
+    let plan = b.compile_match(input, arms.as_slice(), .domains = variants.as_slice()).unwrap();
+    let value = b.match_expr(read, plan, ty).unwrap();
+    let body = b.finish(value).unwrap();
+    let summary = certificate();
+    let ir = lower_body(fc.ref, body.ref, summary.ref, Slice<u32>.empty(), logical(decl), physical(decl), Slice<TypeRef>.empty()).unwrap();
+    let root = IirInstView<.unit = ir.ref> { id: ir.root.unwrap() }
+    let .match_op(dispatch) = root else {
+        std.panic.assert(false);
+        return;
+    }
+    std.panic.assert_eq(dispatch.branches.len(), 3usize);
+    std.panic.assert(dispatch.root > 0u32);
+    std.panic.assert_eq(ir.op_of(dispatch.scrutinee), RawIirOp.LOCAL);
+}
