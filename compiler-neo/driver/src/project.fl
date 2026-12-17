@@ -17,6 +17,7 @@ use vfs_kit.Vfs;
 
 struct Project {
     primary: PackageId,
+    roots: Vec<PackageId>,
     sysroot_count: usize,
     packages: Vec<PackageSources>,
     key: Digest256,
@@ -152,17 +153,38 @@ fn load_package(
     }
 }
 
-fn read_project(req: SemanticRequest, opts: SessionOptions, map: *SourceMap<>, strings: *StringPool<>, .vfs: ?*Vfs<> = null) -> !DriverErr Project {
+fn read_project(
+    req: SemanticRequest,
+    opts: SessionOptions,
+    map: *SourceMap<>,
+    strings: *StringPool<>,
+    .vfs: ?*Vfs<> = null,
+    .tests: bool = false,
+) -> !DriverErr Project {
     let leaf = Path.new(req.path).file_name().unwrap_or("");
     let single = req.path.is_empty() or (leaf.ends_with(".fl") and leaf != "package.fl" and leaf != "umbrella.fl");
     let resolved = if single and not req.path.is_empty() { absolute(req.path)! } else { String<>.from_str(req.path) }
     let path = if req.path.is_empty() { "<eval>" } else { resolved.as_str() }
     let sysroot: ?str = if opts.no_sysroot or req.sysroot.is_empty() { null } else { req.sysroot }
     let member: ?str = if req.member.is_empty() { null } else { req.member }
-    let graph = resolve_workspace_graph(path, sysroot, .member = member, .workspace_all = opts.workspace_all, .standalone = single)! {
+    let graph = resolve_workspace_graph(
+        path,
+        sysroot,
+        .member = member,
+        .workspace_all = opts.workspace_all,
+        .standalone = single,
+        .include_dev = tests,
+    )! {
         .MissingSysroot => {
             return error DriverErr.SysrootNotFound while opts.no_sysroot or sysroot.is_some() or not std.fs.path_exists("library/builtin/lib.fl");
-            resolve_workspace_graph(path, "library", .member = member, .workspace_all = opts.workspace_all, .standalone = single)! {
+            resolve_workspace_graph(
+                path,
+                "library",
+                .member = member,
+                .workspace_all = opts.workspace_all,
+                .standalone = single,
+                .include_dev = tests,
+            )! {
                 .MissingSysroot => return error DriverErr.SysrootNotFound,
                 _ => return error DriverErr.ManifestError,
             }
@@ -178,12 +200,17 @@ fn read_project(req: SemanticRequest, opts: SessionOptions, map: *SourceMap<>, s
     hash.write_u64(graph.packages.len().as(u64));
     hash.write_u64(req.fuel);
     feed(hash.ref, opts.build_mode'tag_name);
+    var roots = Vec<PackageId>.new();
     var inputs = Vec<PackageSources>.new();
     var name = String<>.new();
     for i in 0usize..graph.packages.len() {
         let selected = i == graph.primary_index;
         let expr = if selected { req.expression } else { "" }
         let pkg = graph.packages.get_ref(i).unwrap();
+        if pkg.selected_root.* {
+            roots.push(pkg.id.*);
+        }
+        hash.write_u32(pkg.selected_root.*.select(1u32, 0u32));
         var input = load_package(pkg, single and selected, expr, name.ref, map, strings, hash.ref, vfs)!;
         for j in 0usize..graph.sysroot_count {
             let dep = graph.packages.get_ref(j).unwrap();
@@ -197,6 +224,7 @@ fn read_project(req: SemanticRequest, opts: SessionOptions, map: *SourceMap<>, s
     }
     Project {
         primary: graph.packages[graph.primary_index].id.*,
+        roots: roots,
         sysroot_count: graph.sysroot_count,
         packages: inputs,
         key: hash.finish_256(),

@@ -133,7 +133,7 @@ fn process(
     var sources = SourceMap<>.new();
     var diags = Vec<CompilerDiag<>>.new();
     var fc = Fcu<>.new(opts.target);
-    let project = read_project(req, opts, sources.ref, fc.ref.strings, .vfs = vfs)!;
+    let project = read_project(req, opts, sources.ref, fc.ref.strings, .vfs = vfs, .tests = cmd == .test_cmd)!;
     let cache = not opts.no_cache and not req.cache_dir.is_empty() and (cmd == .check_cmd or cmd == .inspect_cmd(.verify_insp));
     let checkable = not opts.no_cache and (cmd == .check_cmd or cmd == .inspect_cmd(.verify_insp));
     if checkable {
@@ -182,7 +182,21 @@ fn process(
         _ as err => return error err,
     }
     var payload = String<>.new();
-    if code == 0i32 and native and (entry.is_empty() or selected.is_some()) {
+    if code == 0i32 and cmd == .test_cmd and project.roots.len() > 1usize {
+        let host = backend.ok_or(DriverErr.InvalidRequest)!;
+        for i in 0usize..project.roots.len() {
+            let pkg = project.roots.get(i).unwrap();
+            let name = fc.ref.strings.get(project.packages[pkg.index()].name.*).unwrap();
+            std.fmt.format_into(payload.ref, "Testing {}\n", name);
+            let outcome = native_build.execute<fc.ref>(host, pkg, null, cmd, req, opts, bindings.ref, payload.ref)! {
+                .CompilationFailed or .LinkFailed => 1i32,
+                err => return error err,
+            }
+            if outcome != 0i32 {
+                code = 1i32;
+            }
+        }
+    } else if code == 0i32 and native and (entry.is_empty() or selected.is_some()) {
         let host = backend.ok_or(DriverErr.InvalidRequest)!;
         let native_status = native_build.execute<fc.ref>(host, project.primary, selected, cmd, req, opts, bindings.ref, payload.ref);
         code = native_status! {

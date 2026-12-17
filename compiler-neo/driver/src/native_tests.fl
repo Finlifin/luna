@@ -157,3 +157,29 @@ test invalid_optional_witnesses_cannot_reach_llvm {
         std.panic.assert_eq(reply.diagnostics[0usize].code.*.number, codes[i].*);
     }
 }
+
+test workspace_runs_each_selected_root_and_excludes_transitive_only_tests {
+    let root = project.package_fixture().unwrap();
+    let path = root.as_str();
+    pkg_tests.write(path, "umbrella.fl", "pub const UMBRELLA = { name: \"check_members\", members: [\"dep\",\"app\"], default_members: [\"app\"] }");
+    pkg_tests.write(path, "app/src/lib.fl", "test app_ok {}");
+    pkg_tests.write(path, "dep/src/lib.fl", "pub mod nested; ^attrs.abi(.c) fn exit(code:i32); test dep_fails { exit(7i32); }");
+    let request = SemanticRequest { path: path }
+    var opts = SessionOptions.default_options();
+    opts.no_cache = true;
+    var engine = DriverEngine<>.new(opts);
+    let one = engine.execute_semantic(.test_cmd, request).unwrap();
+    std.panic.assert_eq(one.exit_code, 0i32);
+    std.panic.assert(one.payload.as_str().contains("test app_ok ... ok"));
+    std.panic.assert(not one.payload.as_str().contains("dep_fails"));
+    engine.options.workspace_all = true;
+    let all = engine.execute_semantic(.test_cmd, request).unwrap();
+    std.panic.assert_eq(all.exit_code, 1i32);
+    std.panic.assert(all.payload.as_str().contains("test dep_fails ... FAILED"));
+    std.panic.assert(all.payload.as_str().contains("test app_ok ... ok"));
+    pkg_tests.remove(path, "umbrella.fl");
+    pkg_tests.remove(path, "dep/src/nested.fl");
+    pkg_tests.remove_package(std.path.join_paths(path, "app").as_str(), "src/lib.fl");
+    pkg_tests.remove_package(std.path.join_paths(path, "dep").as_str(), "src/lib.fl");
+    std.fs.remove_dir(path).unwrap();
+}
