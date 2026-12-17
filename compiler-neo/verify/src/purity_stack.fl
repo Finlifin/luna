@@ -1,0 +1,244 @@
+{-
+    Certify purity and machine-independent stack bounds using observed
+    effects and individual flow proofs. P4 never implies termination.
+    Callee guarantees meet separately, without consulting code generation.
+-}
+use cfg.Cfg;
+use flow_slots.nonreturning;
+use luna_base.{DeclId, PurityTier}
+use luna_body_ir.{BodyExprView, BodyIr, ExprId, RawOp}
+use luna_fcu.{Fcu, VerifyFlags}
+use luna_pool.{PoolLayoutWorld, RawTermTag, TermId, TypeLayout}
+use memory_effects.MemoryEffects;
+use oracle.Behavior;
+use passes.VerifyErr;
+use scalar_flow.ScalarFlow;
+use signatures.Signature;
+use std.prelude.*;
+
+pub enum StackBoundKind {
+    unbounded,
+    exact_bounded,
+    upper_bounded,
+}
+
+derive Clone, Copy, Eq, Debug for StackBoundKind;
+
+impl StackBoundKind {
+    pub fn tag(self) -> u8 {
+        self match {
+            .unbounded => 0u8,
+            .exact_bounded => 1u8,
+            .upper_bounded => 2u8,
+        }
+    }
+}
+
+pub struct Certification {
+    pub tier: PurityTier,
+    pub flags: VerifyFlags,
+    pub stack_kind: StackBoundKind,
+    pub bounded_stack_bytes: ?u32,
+}
+
+impl Certification {
+    pub fn purity_tag(self) -> u8 {
+        self.tier match {
+            .p0 => 0u8,
+            .p1 => 1u8,
+            .p2 => 2u8,
+            .p3 => 3u8,
+            .p4 => 4u8,
+            .p5 => 5u8,
+        }
+    }
+}
+
+impl Clone for Certification {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Certification {}
+
+fn tier(n: u8) -> PurityTier {
+    n match {
+        5u8 => .p5,
+        4u8 => .p4,
+        3u8 => .p3,
+        2u8 => .p2,
+        1u8 => .p1,
+        _ => .p0,
+    }
+}
+
+fn align(n: u64, a: u32) -> ?u64 {
+    return null while a == 0u32;
+    let width = a.as(u64);
+    n.checked_add((width - n % width) % width)
+}
+
+fn layout(fc: *Fcu<>, world: *PoolLayoutWorld<>, t: TermId) -> ?TypeLayout {
+    if fc.pool.tag_of(t) == RawTermTag.NOMINAL_NULLARY {
+        let decl = DeclId.new(fc.pool.data_of(t))?;
+        let registered = fc.layout(decl)! {
+            _ => return null,
+        }
+        if registered is l? do {
+            return l;
+        }
+    }
+    world.layout_of(t)! {
+        _ => return null,
+    }
+}
+
+fn frame_bytes(fc: *Fcu<>, body: *BodyIr<>) -> ?u32 {
+    let word = fc.target.pointer_bits.*.as(u32) / 8u32;
+    var world = PoolLayoutWorld<>.new(fc.pool, .pointer_bytes = word);
+    let locals = body.locals_slice();
+    var total = 0u64;
+    var max_alignment = word;
+    for i in 0usize..locals.len() {
+        let slot = locals[i].*;
+        continue while slot.is_comptime;
+        let item = layout(fc, world.ref, slot.ty.core)?;
+        total = align(total, item.align)?.checked_add(item.size)?;
+        max_alignment = max_alignment.max(item.align);
+    }
+    let bytes = align(total, max_alignment)?;
+    return null while bytes > u32.MAX.as(u64);
+    bytes.as(u32)
+}
+
+fn controls(body: *BodyIr<>, graph: *Cfg, scalar: *ScalarFlow, behavior: *Behavior) -> !VerifyErr void {
+    var flags = behavior.flags.*;
+    for i in 0usize..body.expr_count() {
+        let id = ExprId.new(i.as(u32)).unwrap();
+        continue while not graph.reachable(id);
+        let op = body.op_of(id).unwrap();
+        if
+            (op.raw >= RawOp.INT_NEG.raw and op.raw <= RawOp.INT_REM_TRUNC.raw)
+                or op == RawOp.BIT_INDEX
+                or op == RawOp.BIT_WINDOW
+                or op == RawOp.INDEX
+        {
+            if not scalar.proven(id) {
+                flags.no_trap_or_unwind = false;
+            }
+        }
+        let v = BodyExprView<.body = body> { id: id }
+        v match {
+            .control_flow(.cycle { label: _, body: _ }) => flags.terminates = false,
+            .effect_op(.request { abi, ... }) => {
+                behavior.purity.* = 0u8;
+                if abi != 1u8 {
+                    flags.has_non_direct_effect = true;
+                    flags.terminates = false;
+                    flags.no_trap_or_unwind = false;
+                }
+            },
+            .effect_op(.async_op(_)) or .effect_op(.resume_with(_)) => {
+                behavior.purity.* = 0u8;
+                flags.has_non_direct_effect = true;
+                flags.terminates = false;
+                flags.no_trap_or_unwind = false;
+            },
+            .call(.dyn_call { ... }) => flags.has_dynamic_call = true,
+            .call(.intrinsic { ... }) => {
+                flags.no_sync = false;
+                flags.no_free = false;
+                flags.no_trap_or_unwind = false;
+                flags.terminates = false;
+                flags.may_abort_oom = true;
+                behavior.purity.* = 0u8;
+                behavior.stack.* = null;
+            },
+            .invalid or .other(_) => return error VerifyErr.CfgMalformed,
+            _ => {},
+        }
+    }
+    behavior.flags.* = flags;
+}
+
+fn classify(memory: *MemoryEffects, behavior: *Behavior) {
+    let kind = memory.memory_kind();
+    var f = behavior.flags.*;
+    for i in 0usize..memory.resources.facts.len() {
+        let item = memory.resources.facts.get(i).unwrap();
+        item.action match {
+            .system_event => {
+                f.no_free = false;
+                f.no_sync = false;
+                f.no_trap_or_unwind = false;
+                f.terminates = false;
+                f.may_abort_oom = true;
+                behavior.purity.* = 0u8;
+            },
+            .move or .kill => f.no_free = false,
+            _ => {},
+        }
+    }
+    behavior.flags.* = f;
+    let limit = kind match {
+        0u8 => 5u8,
+        1u8 => 3u8,
+        3u8 => 2u8,
+        _ => 1u8,
+    }
+    behavior.purity.* = behavior.purity.*.min(limit);
+}
+
+fn certify(
+    fc: *Fcu<>,
+    body: *BodyIr<>,
+    graph: *Cfg,
+    scalar: *ScalarFlow,
+    memory: *MemoryEffects,
+    sig: *Signature,
+    recursive: bool,
+) -> !VerifyErr Certification {
+    let root = body.root.*.ok_or(VerifyErr.CfgMalformed)!;
+    var behavior = memory.calls.*;
+    classify(memory, behavior.ref);
+    controls(body, graph, scalar, behavior.ref)!;
+    if recursive {
+        behavior.recurse();
+    }
+    var flags = behavior.flags;
+    flags.is_unsafe = sig.is_unsafe.*;
+    flags.is_spec = false;
+    if fc.decls.source(body.owner.*) is src? do {
+        flags.is_spec = src.owner.modifiers.is_spec;
+    }
+    if nonreturning(fc, sig.effects.*) {
+        flags.has_non_direct_effect = true;
+        flags.terminates = false;
+        flags.no_trap_or_unwind = false;
+        behavior.purity = 0u8;
+    }
+    if not flags.terminates or not flags.no_trap_or_unwind {
+        behavior.purity = behavior.purity.min(4u8);
+    }
+    flags.is_pure = behavior.purity >= 4u8;
+    return error VerifyErr
+        .PurityViolation(
+            root,
+        ) while (not sig.comptime_phase.* and sig.pure_call.* and not flags.is_pure) or (flags.is_spec and behavior.purity < 3u8);
+    var bytes: ?u32 = null;
+    if behavior.stack is callee? do {
+        if frame_bytes(fc, body) is own? do {
+            bytes = own.checked_add(callee);
+        }
+    }
+    let bound = when {
+        bytes.is_none() => StackBoundKind.unbounded,
+        behavior.stack == 0u32 => StackBoundKind.exact_bounded,
+        else => StackBoundKind.upper_bounded,
+    }
+    Certification { tier: tier(behavior.purity), flags: flags, stack_kind: bound, bounded_stack_bytes: bytes }
+}
+
+pub fn verify_purity_and_stack(fc: *Fcu<>, body: *BodyIr<>, graph: *Cfg, scalar: *ScalarFlow, memory: *MemoryEffects) -> !VerifyErr Certification {
+    let sig = Signature.read(fc, body.owner.*)!;
+    certify(fc, body, graph, scalar, memory, sig.ref, false)
+}

@@ -1,0 +1,342 @@
+{-
+    Ownership is proved per storage location. An aggregate may be partially
+    moved. At a join, a conditional obligation may be cleaned using a live
+    flag but may never be read as an unconditionally initialized value.
+    A single scratch vector serves all locals, avoiding a dense product of
+    the number of instructions and the number of representation fields.
+-}
+use cfg.Cfg;
+use dataflow.Worklist;
+use flow_slots.{Event, Lifetime, Program, Transfer}
+use luna_base.DeclId;
+use luna_body_ir.{BodyExprView, BodyIr, ExprId, LocalIdx, RawOp, RawPatOp, WitnessIdx}
+use luna_fcu.{Fcu, PerThread}
+use luna_pool.{InferenceArena, RawTermTag, TermId, TypeRef}
+use luna_resolution.{
+    ImplOverlay,
+    PtcSolver,
+    ResourceTraits,
+    classify_resource_traits,
+    resource_fields,
+}
+use passes.{CleanupKind, CleanupSite, VerifyErr}
+use std.collections.HashMap;
+use std.prelude.*;
+
+pub struct CleanupPlan {
+    pub sites: Vec<CleanupSite> = Vec<CleanupSite>.new(),
+    pub drop_glue_roots: Vec<TermId> = Vec<TermId>.new(),
+    pub has_drop_across_unwind: bool = false,
+}
+
+enum State {
+    unseen,
+    absent,
+    live,
+    conditional,
+}
+
+derive Clone, Copy, Eq for State;
+
+struct Slot {
+    local: LocalIdx,
+    ty: TypeRef,
+    life: Lifetime,
+    field: ?u16 = null,
+    linear: bool,
+    copy: bool,
+    drop: bool,
+    witness: ?WitnessIdx = null,
+    dynamic: bool = false,
+    param: bool,
+}
+
+derive Clone, Copy for Slot;
+
+impl Slot {
+    fn action(self, event: Event) -> Transfer {
+        if event.local != self.local {
+            return .none;
+        }
+        if event.field is f? do {
+            if self.field is idx? do {
+                return .none while idx.as(u32) != f;
+                return .borrow while self.copy and event.action == .move;
+                return event.action;
+            }
+
+            -- Projecting a field never consumes its containing aggregate.
+            return .borrow;
+        }
+        event.action
+    }
+
+    fn closes(self, id: ExprId, event: Event) -> bool {
+        if event.loop_exit is target? do {
+            -- A loop-local block precedes its owning loop in postorder.
+            return self.life.scope.index() < target.index();
+        }
+        event.returns or self.life.scope == id
+    }
+
+    fn apply(self, id: ExprId, event: Event, before: State) -> State {
+        return .absent while self.closes(id, event);
+        return .live while self.life.pattern_at == id;
+        self.action(event) match {
+            .move => .absent,
+            .install => .live,
+            _ => before,
+        }
+    }
+}
+
+impl CleanupPlan {
+    fn append(*self, slot: Slot, id: ExprId, state: State, unwind: bool) {
+        return while not slot.drop;
+        let kind = when {
+            slot
+                .field
+                .is_some() =>
+                CleanupKind.drop_field {
+                    local: slot.local,
+                    field_idx: slot.field.unwrap(),
+                },
+            slot.dynamic => CleanupKind.drop_trait_object(slot.local),
+            else => CleanupKind.drop_local(slot.local),
+        }
+        self
+            .sites
+            .push(
+                CleanupSite {
+                    site_expr: id,
+                    kind: kind,
+                    runs_on_unwind: unwind,
+                    conditional: state == State.conditional,
+                    witness: slot.witness,
+                },
+            );
+        self.has_drop_across_unwind.* = self.has_drop_across_unwind.* or unwind;
+        for i in 0usize..self.drop_glue_roots.len() {
+            return while self.drop_glue_roots[i].* == slot.ty.core;
+        }
+        self.drop_glue_roots.push(slot.ty.core);
+    }
+
+    fn check(*self, slot: Slot, id: ExprId, event: Event, before: State) -> !VerifyErr void {
+        var state = before;
+        let action = slot.action(event);
+        if action == Transfer.move or action == Transfer.borrow {
+            return error VerifyErr.UseAfterMove(id) while state != State.live;
+            if action == Transfer.move {
+                state = State.absent;
+            }
+        }
+        if action == Transfer.install or slot.life.pattern_at == id {
+            if state != State.absent {
+                return error VerifyErr.UnconsumedLinear(id) while slot.linear;
+                self.append(slot, id, state, false);
+            }
+            state = State.live;
+        }
+        return while state == State.absent;
+        if event.barrier or event.error_exit {
+            return error VerifyErr.LinearAcrossEffect(id) while slot.linear and event.barrier;
+            return error VerifyErr.UnconsumedLinear(id) while slot.linear;
+            self.append(slot, id, state, true);
+        }
+        if slot.closes(id, event) {
+            return error VerifyErr.UnconsumedLinear(id) while slot.linear;
+            self.append(slot, id, state, false);
+        }
+    }
+}
+
+struct Machine {
+    states: Vec<State>,
+    work: Worklist<>,
+    plan: CleanupPlan = CleanupPlan {},
+}
+
+impl Machine {
+    fn run(*self, slot: Slot, graph: *Cfg, program: *Program) -> !VerifyErr void {
+        let entry = graph.entry.*.index();
+        for i in 0usize..self.states.len() {
+            self.states[i].* = State.unseen;
+        }
+        self.states[entry].* = if slot.param { State.live } else { State.absent }
+        let _ = self.work.schedule(entry).unwrap();
+        while self.work.pop() is i? do {
+            let id = ExprId.new(i.as(u32)).unwrap();
+            let outgoing = slot.apply(id, program.events[i].*, self.states[i].*);
+            let edges = graph.outgoing(id);
+            for j in 0usize..edges.len() {
+                let edge = edges[j].*;
+                let k = edge.to.index();
+                var incoming = outgoing;
+                if edge.kind is .arm(index) do {
+                    if slot.life.arm == index {
+                        incoming = State.live;
+                    }
+                }
+                let previous = self.states[k].*;
+                continue while previous == State.conditional or previous == incoming;
+                self.states[k].* = if previous == State.unseen {
+                    incoming
+                } else {
+                    State.conditional
+                }
+                let _ = self.work.schedule(k).unwrap();
+            }
+        }
+
+        -- Emitting cleanup during iteration could leave stale and duplicate
+        -- sites when the backedge changes an entry from live to conditional.
+        for i in 0usize..self.states.len() {
+            let before = self.states[i].*;
+            continue while before == State.unseen;
+            self
+                .plan
+                .check(
+                    slot,
+                    ExprId.new(i.as(u32)).unwrap(),
+                    program.events[i].*,
+                    before,
+                )!;
+        }
+    }
+}
+
+struct Evidence {
+    known: HashMap<TypeRef, ResourceTraits> = HashMap<TypeRef, ResourceTraits>.new(),
+    inf: InferenceArena<> = InferenceArena<>.new(),
+    ptc: PtcSolver<> = PtcSolver<>.new(),
+}
+
+impl Evidence {
+    fn get(
+        *self,
+        pt: *PerThread<fc>,
+        overlay: *ImplOverlay<>,
+        ty: TypeRef,
+    ) -> !VerifyErr ResourceTraits where quote fc: *Fcu {
+        if self.known.get(ty) is prior? do {
+            return prior;
+        }
+        let r = classify_resource_traits(pt, ty, overlay, self.inf, self.ptc)! {
+            _ => return error VerifyErr.MissingWitness,
+        }
+        let _ = self.known.insert(ty, r);
+        r
+    }
+}
+
+fn witness(
+    body: *BodyIr<>,
+    overlay: *ImplOverlay<>,
+    ty: TypeRef,
+    custom: bool,
+) -> !VerifyErr ?WitnessIdx {
+    return null while not custom;
+    let trait_id =
+        overlay
+            .lookup(.resource(.drop))
+            .ok_or(VerifyErr.MissingWitness)!;
+    let records = body.witnesses_slice();
+    var found: ?WitnessIdx = null;
+    for i in 0usize..records.len() {
+        let w = records[i].*;
+        continue while w.trait_decl != trait_id or w.subject != ty or w.phase != .runtime_phase;
+        if found is old? do {
+            return error VerifyErr.MissingWitness while records[old.index()].kind.* != w.kind;
+        }
+        found = WitnessIdx.new(i.as(u32));
+    }
+    return error VerifyErr.MissingWitness while found.is_none();
+    found
+}
+
+fn discarded(body: *BodyIr<>, graph: *Cfg, id: ExprId) -> bool {
+    let parent? = graph.parent(id) else {
+        return false;
+    }
+    let view = BodyExprView<.body = body> { id: parent }
+    view match {
+        .control_flow(.scope { op, child: _ }) => op == RawOp.DISCARD,
+        .control_flow(.block { result, ... }) => result != id,
+        .local_write(.pattern { pattern, ... }) => body.pat_op(pattern) == RawPatOp.WILD,
+        _ => false,
+    }
+}
+
+pub fn verify_affine_cleanup(
+    pt: *PerThread<fc>,
+    body: *BodyIr<>,
+    graph: *Cfg,
+    overlay: *ImplOverlay<>,
+) -> !VerifyErr CleanupPlan where quote fc: *Fcu {
+    let n = body.expr_count();
+    let program = Program.new(fc, body, graph)!;
+    let locals = body.locals_slice();
+    var evidence = Evidence {}
+    var m = Machine {
+        states: Vec<State>.new(),
+        work: Worklist<>.new(n),
+    }
+    for i in 0usize..n {
+        m.states.push(State.unseen);
+        let id = ExprId.new(i.as(u32)).unwrap();
+        continue while not graph.reachable(id) or not discarded(body, graph, id);
+        let ty = body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!;
+        let r = evidence.get(pt, overlay, ty)!;
+        return error VerifyErr.UnconsumedLinear(id) while r.is_linear;
+    }
+    var i = locals.len();
+    while i > 0usize {
+        i -= 1usize;
+        let meta = locals[i].*;
+        let life = program.locals.get(i).unwrap();
+        continue while meta.is_comptime or meta.is_env_param or life.observed;
+        let r = evidence.get(pt, overlay, meta.ty)!;
+        continue while r.is_copy;
+        let local = LocalIdx.new(i.as(u32)).unwrap();
+        let fields = resource_fields(fc, meta.ty)! {
+            _ => return error VerifyErr.MissingWitness,
+        }
+        let tag = fc.pool.tag_of(meta.ty.core);
+        let root = Slot {
+            local: local,
+            ty: meta.ty,
+            life: life,
+            linear: r.is_linear,
+            copy: r.is_copy,
+            param: meta.is_param,
+            dynamic: tag == RawTermTag.TRAIT_OBJECT or tag == RawTermTag.TRAIT_OBJECT_NULLARY,
+            drop: r.has_custom_drop or (r.needs_drop and fields.is_empty()),
+            witness: witness(body, overlay, meta.ty, r.has_custom_drop)!,
+        }
+
+        -- The user's destructor runs first. Only the still-initialized
+        -- fields then run glue, in reverse declaration order.
+        m.run(root, graph, program.ref)!;
+        var j = fields.len();
+        while j > 0usize {
+            j -= 1usize;
+            return error VerifyErr.CfgMalformed while j > u16.MAX.as(usize);
+            let ty = fields.get(j).unwrap();
+            let member = evidence.get(pt, overlay, ty)!;
+            let slot = Slot {
+                local: local,
+                ty: ty,
+                life: life,
+                field: j.as(u16),
+                linear: member.is_linear,
+                copy: member.is_copy,
+                param: meta.is_param,
+                drop: member.needs_drop,
+                witness: witness(body, overlay, ty, member.has_custom_drop)!,
+            }
+            m.run(slot, graph, program.ref)!;
+        }
+    }
+    m.plan
+}

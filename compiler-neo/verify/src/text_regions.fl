@@ -1,0 +1,405 @@
+{-
+    Trace returned text views back through the reaching definitions of
+    their source slot. The reverse CFG is built only for bodies mentioning
+    text. A strong update stops the walk along that predecessor alone.
+    Each summary entry is a triple (origin kind, formal ordinal, flags).
+    Bit zero denotes a region delivered to the caller.
+-}
+use calls.Call;
+use cfg.{Cfg, build_cfg}
+use dataflow.Worklist;
+use luna_base.{DeclId, SymId}
+use luna_body_ir.{BodyExprView, BodyIr, BodyIrBuilder, ExprId, LocalIdx, LocalMeta, RawOp, pack2}
+use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef}
+use passes.VerifyErr;
+use places.Place;
+use signatures.Signature;
+use std.prelude.*;
+
+pub struct TextFlow {
+    pub regions: Vec<u32> = Vec<u32>.new(),
+    pub has_provenance: bool = false,
+}
+
+enum Source {
+    literal,
+    parameter,
+    derived,
+    owned,
+}
+
+derive Clone, Copy, Eq for Source;
+
+impl TextFlow {
+    fn record(*self, source: Source, ordinal: u32, delivered: bool) {
+        let tag = source match {
+            .literal => 0u32,
+            .parameter => 1u32,
+            .derived => 2u32,
+            .owned => 3u32,
+        }
+        for i in 0usize..self.regions.len() / 3usize {
+            let pos = i * 3usize;
+            if self.regions[pos].* == tag and self.regions[pos + 1usize].* == ordinal {
+                if delivered {
+                    self.regions[pos + 2usize].* = 1u32;
+                }
+                return;
+            }
+        }
+        self.has_provenance.* = true;
+        self.regions.push(tag);
+        self.regions.push(ordinal);
+        self.regions.push(delivered.select(1u32, 0u32));
+    }
+}
+
+struct Incoming {
+    from: ExprId,
+    prev: ?usize,
+}
+
+derive Clone, Copy for Incoming;
+
+struct Trace {
+    heads: Vec<?usize> = Vec<?usize>.new(),
+    edges: Vec<Incoming> = Vec<Incoming>.new(),
+    seen: Vec<bool> = Vec<bool>.new(),
+    marks: Vec<usize> = Vec<usize>.new(),
+    pending: Worklist<>,
+    slots: Worklist<>,
+    stamp: usize = 0usize,
+    out: TextFlow = TextFlow {},
+}
+
+fn text_type(pool: *SemanticPool<>, core: TermId) -> bool {
+    var t = core;
+    for _ in 0usize..128usize {
+        return true while t == TermId.TY_STR;
+        let tag = pool.tag_of(t);
+        if tag == RawTermTag.OPTIONAL or tag == RawTermTag.LIFT {
+            t = TermId.from_raw(pool.data_of(t)).unwrap();
+            continue;
+        }
+        if
+            tag == RawTermTag.ERROR_QUALIFIED
+                or tag == RawTermTag.EFFECT_QUALIFIED
+                or tag == RawTermTag.REACHABILITY_QUALIFIED
+        {
+            t =
+                TermId
+                    .from_raw(pool.extra_word(t, 0usize).unwrap())
+                    .unwrap();
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
+impl Trace {
+    fn schedule(*self, id: ExprId, derived: bool) {
+        let key = id.index() * 2usize + derived.select(1usize, 0usize);
+        return while self.seen[key].*;
+        self.seen[key].* = true;
+        let _ = self.pending.schedule(key).unwrap();
+    }
+
+    fn predecessors(*self, id: ExprId) {
+        var cursor = self.heads[id.index()].*;
+        while cursor is pos? do {
+            let item = self.edges[pos].*;
+            let k = item.from.index();
+            if self.marks[k].* != self.stamp.* {
+                self.marks[k].* = self.stamp.*;
+                let _ = self.slots.schedule(k).unwrap();
+            }
+            cursor = item.prev;
+        }
+    }
+
+    fn local(
+        *self,
+        body: *BodyIr<>,
+        graph: *Cfg,
+        at: ExprId,
+        local: LocalIdx,
+        derived: bool,
+    ) -> !VerifyErr void {
+        self.stamp.* += 1usize;
+        self.marks[at.index()].* = self.stamp.*;
+        let _ = self.slots.schedule(at.index()).unwrap();
+        while self.slots.pop() is i? do {
+            let id = ExprId.new(i.as(u32)).unwrap();
+            let v = BodyExprView<.body = body> { id: id }
+            if v is .local_write(write) do {
+                write match {
+                    .bind { local: target, value } or .assign { local: target, value }
+                        if target == local => {
+                        self.schedule(value, derived);
+                        continue;
+                    },
+                    .place { local: target, fields: _, value }
+                        if target == local => self.schedule(value, true),
+                    _ => {},
+                }
+            }
+            if id == graph.entry.* {
+                let source = Place.local(body, local)!;
+                if source.root == .param or source.root == .env_param {
+                    self
+                        .out
+                        .record(
+                            if derived {
+                                Source.derived
+                            } else {
+                                Source.parameter
+                            },
+                            source.ordinal,
+                            true,
+                        );
+                }
+            }
+            self.predecessors(id);
+        }
+    }
+
+    fn invoke(
+        *self,
+        pool: *SemanticPool<>,
+        body: *BodyIr<>,
+        id: ExprId,
+        callee: ExprId,
+    ) -> !VerifyErr void {
+        let sig = Signature.decode(pool, body.ty_of(callee).unwrap().core)!;
+        let site = Call.read(body, id)!.ok_or(VerifyErr.CfgMalformed)!;
+        if sig.returns.is_empty() {
+            self.out.record(.owned, 0u32, true);
+            return;
+        }
+        for i in 0usize..sig.returns.len() {
+            let place = sig.returns.get(i).unwrap();
+            if place.root == .param {
+                self.schedule(site.argument(body, place.ordinal.as(usize))!, true);
+            }
+        }
+    }
+
+    fn trace(
+        *self,
+        pool: *SemanticPool<>,
+        body: *BodyIr<>,
+        graph: *Cfg,
+        id: ExprId,
+        derived: bool,
+    ) -> !VerifyErr void {
+        let v = BodyExprView<.body = body> { id: id }
+        v match {
+            .constant(.text(_))
+            or .memory(.constant { ... })
+            or .memory(.address(_)) => self.out.record(.literal, 0u32, true),
+            .constant(.term(term))
+                if pool.tag_of(term) == RawTermTag.VAL_STR => self.out.record(.literal, 0u32, true),
+            .local_read(slot) => self.local(body, graph, id, slot, derived)!,
+            .control_flow(.block { result: x?, ... })
+            or .control_flow(.scope { child: x, ... })
+            or .constant(.present(x))
+            or .error_op(.propagate(x))
+            or .error_op(.convert { value: x, ... })
+            or .residual(x) => self.schedule(x, derived),
+            .control_flow(.branch { yes, no, ... }) => {
+                self.schedule(yes, derived);
+                if no is n? do {
+                    self.schedule(n, derived);
+                }
+            },
+            .control_flow(.select_arm { plan, ... }) => {
+                let range = body.plan_of(plan).ok_or(VerifyErr.CfgMalformed)!.arms;
+                for i in range.start_usize()..range.end_usize() {
+                    let arm = body.arms_slice()[i].*;
+                    if arm.reachable {
+                        self.schedule(arm.body, derived);
+                    }
+                }
+            },
+            .aggregate(.field { value: x, ... })
+            or .aggregate(.named { value: x, ... })
+            or .memory(.index { value: x, ... })
+            or .memory(.field { pointer: x, ... })
+            or .take_view(x)
+            or .arithmetic(.convert { value: x, ... }) => self.schedule(x, true),
+            .memory(.unary { op, value }) => {
+                let inner = BodyExprView<.body = body> { id: value }
+                if op == RawOp.ADDRESS_OF {
+                    if inner is .memory(.unary { op: load, value: ptr }) do {
+                        if load == RawOp.READ_PTR {
+                            self.schedule(ptr, true);
+                            return;
+                        }
+                    }
+                    return error VerifyErr.InvalidTextRegion(id);
+                }
+                if inner is .memory(.unary { op: address, value: x }) do {
+                    if address == RawOp.ADDRESS_OF {
+                        self.schedule(x, derived);
+                        return;
+                    }
+                }
+                self.schedule(value, true);
+            },
+            .call(.simple { callee, ... })
+            or .call(.general { callee, ... }) => self.invoke(pool, body, id, callee)!,
+            .aggregate(.sequence { ... })
+                if derived => return error VerifyErr.InvalidTextRegion(id),
+            .aggregate(.record { ... }) or .aggregate(.object { ... })
+                if derived => return error VerifyErr.InvalidTextRegion(id),
+            _ => {},
+        }
+    }
+}
+
+pub fn verify_text_regions(
+    pool: *SemanticPool<>,
+    body: *BodyIr<>,
+    graph: *Cfg,
+) -> !VerifyErr TextFlow {
+    let flags = body.flags.*;
+    return TextFlow {} while not flags.mentions_str;
+    let n = body.expr_count();
+    var state = Trace {
+        pending: Worklist<>.new(2usize * n),
+        slots: Worklist<>.new(n),
+    }
+    for i in 0usize..n {
+        state.heads.push(null);
+        state.seen.push(false);
+        state.seen.push(false);
+        state.marks.push(0usize);
+    }
+    for i in 0usize..n {
+        let id = ExprId.new(i.as(u32)).unwrap();
+        continue while not graph.reachable(id);
+        let list = graph.outgoing(id);
+        for j in 0usize..list.len() {
+            let k = list[j].to.*.index();
+            let edge = Incoming {
+                from: id,
+                prev: state.heads[k].*,
+            }
+            state.heads[k].* = state.edges.len();
+            state.edges.push(edge);
+        }
+        let v = BodyExprView<.body = body> { id: id }
+        if v is .constant(.text(_)) do {
+            state.out.record(.literal, 0u32, false);
+        }
+        if v is .control_flow(.ret(value?)) do {
+            if text_type(pool, body.ty_of(value).unwrap().core) {
+                state.schedule(value, false);
+            }
+        }
+        if body.root.* == id and text_type(pool, body.ty_of(id).unwrap().core) {
+            state.schedule(id, false);
+        }
+    }
+    while state.pending.pop() is key? do {
+        let id = ExprId.new((key / 2usize).as(u32)).unwrap();
+        state.trace(pool, body, graph, id, key % 2usize == 1usize)!;
+    }
+    state.out
+}
+
+test text_regions_follow_reaching_definitions_and_overwrite {
+    var b = BodyIrBuilder<>.new(DeclId.new(1u32).unwrap());
+    let ty = TypeRef.pure_core(TermId.TY_STR);
+    let input =
+        b
+            .push_local(
+                LocalMeta {
+                    name: SymId.EMPTY,
+                    ty: ty,
+                    is_mutable: true,
+                    is_comptime: false,
+                    is_param: true,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
+    let value = b.push_expr(RawOp.LIT_STR, 1u64, ty);
+    let set =
+        b
+            .push_expr(
+                RawOp.ASSIGN_LOCAL,
+                pack2(input.raw_u32(), value.raw_u32()),
+                TypeRef.pure_core(TermId.TY_VOID),
+            );
+    let read = b.local_read(input).unwrap();
+    let statements = [set];
+    let root = b.block(statements.as_slice(), read, ty).unwrap();
+    let body = b.finish(root).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    let pool = SemanticPool<>.new();
+    let out = verify_text_regions(pool.ref, body.ref, graph.ref).unwrap();
+    std.panic.assert(out.has_provenance);
+    std.panic.assert_eq(out.regions.len(), 3usize);
+    std.panic.assert_eq(out.regions.get(0usize), 0u32);
+    std.panic.assert_eq(out.regions.get(2usize), 1u32);
+}
+
+test text_regions_distinguish_parameter_and_local_owner {
+    let pool = SemanticPool<>.new();
+    for i in 0usize..3usize {
+        let ty =
+            TypeRef
+                .pure_core(
+                    if i == 0usize {
+                        TermId.TY_U32
+                    } else {
+                        TermId.TY_STR
+                    },
+                );
+        var b = BodyIrBuilder<>.new(DeclId.new(1u32).unwrap());
+        let local =
+            b
+                .push_local(
+                    LocalMeta {
+                        name: SymId.EMPTY,
+                        ty: ty,
+                        is_mutable: false,
+                        is_comptime: false,
+                        is_param: true,
+                        is_env_param: false,
+                    },
+                )
+                .unwrap();
+        let read = b.local_read(local).unwrap();
+        let mut_root = if i == 2usize {
+            let ptr =
+                b
+                    .push_expr(
+                        RawOp.ADDRESS_OF,
+                        read.raw_u32().as(u64),
+                        TypeRef.pure_core(TermId.TY_PTR_U8),
+                    );
+            b.push_expr(RawOp.TAKE_VIEW, ptr.raw_u32().as(u64), ty)
+        } else {
+            read
+        }
+        let body = b.finish(mut_root).unwrap();
+        let graph = build_cfg(body.ref).unwrap();
+        if i == 2usize {
+            std
+                .panic
+                .assert(
+                    verify_text_regions(pool.ref, body.ref, graph.ref)
+                        matches error VerifyErr.InvalidTextRegion(_),
+                );
+            continue;
+        }
+        let out = verify_text_regions(pool.ref, body.ref, graph.ref).unwrap();
+        std.panic.assert_eq(out.has_provenance, i == 1usize);
+        if i == 1usize {
+            std.panic.assert_eq(out.regions.get(0usize), 1u32);
+        }
+    }
+}

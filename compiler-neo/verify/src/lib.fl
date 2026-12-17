@@ -5,7 +5,14 @@ use places;
 use tests;
 pub use contracts.{boundary, public_contract}
 use signatures;
+pub use drop_effects.drop_method;
 pub use scalar_flow.{ScalarFlow, verify_scalar_flow}
 use graphs;
 use oracle;
 use scc;
+pub use affine_cleanup.{CleanupPlan, verify_affine_cleanup}
+use flow_tests;
+pub use memory_effects.{MemoryEffects, verify_memory_effects}
+use memory_tests;
+pub use purity_stack.{Certification, StackBoundKind, verify_purity_and_stack}
+pub use text_regions.{TextFlow, verify_text_regions}

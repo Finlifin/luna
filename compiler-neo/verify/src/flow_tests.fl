@@ -1,0 +1,123 @@
+use affine_cleanup.verify_affine_cleanup;
+use cfg.build_cfg;
+use luna_base.{DeclId, ExtraSlice, SymId, TargetSpec}
+use luna_body_ir.{BodyIrBuilder, BodyOperand, BodyWitnessRecord, ExprId, LocalIdx, LocalMeta, RawOp, pack2}
+use luna_fcu.{Fcu, PerThread}
+use luna_pool.{RawTermTag, TermId, TypeRef}
+use luna_resolution.{ImplOverlay, LocalImplEntry}
+use passes.{CleanupKind, VerifyErr}
+use std.prelude.*;
+
+fn id(n: u32) -> DeclId = DeclId.new(n).unwrap();
+fn typed(t: TermId) -> TypeRef = TypeRef.pure_core(t);
+fn param(t: TypeRef) -> LocalMeta = LocalMeta { name: SymId.EMPTY, ty: t, is_param: true, is_mutable: true, is_env_param: false, is_comptime: false }
+
+fn record(subject: TypeRef, iface: DeclId) -> BodyWitnessRecord =
+    BodyWitnessRecord {
+        kind: .local_impl(iface.raw_u32()),
+        trait_decl: iface,
+        phase: .runtime_phase,
+        subject: subject,
+        impl_subst: ExtraSlice.EMPTY,
+        env_deliveries: ExtraSlice.EMPTY,
+    }
+
+fn local_impl(t: TypeRef, iface: DeclId) -> LocalImplEntry =
+    LocalImplEntry { local_id: iface.raw_u32(), trait_decl: iface, subject: t, phase: .runtime_phase }
+
+test linear_crosses_only_preinstalled_effect_slots {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let item = unit.ref.decls.add();
+    let token = typed(unit.ref.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, item.raw_u32()));
+    let iface = id(3u32);
+    var ov = ImplOverlay<>.new();
+    ov.register(.resource(.linear), iface);
+    ov.push_local_impl(local_impl(token, iface));
+    var pt = PerThread<unit.ref>.new(0u8);
+    for abi in 0u32..4u32 {
+        var b = BodyIrBuilder<>.new(id(1u32));
+        let slot = b.push_local(param(token)).unwrap();
+        let num = typed(TermId.TY_U32);
+        let packet = [BodyOperand.decl(id(6u32)), .word(0u32), .ty(num), .word(0u32)];
+        let request = b.packet_expr(RawOp.EFFECT_REQUEST, .word(abi), packet.as_slice(), num).unwrap();
+        let take = b.local_read(slot).unwrap();
+        let seq = [request];
+        let root = b.block(seq.as_slice(), take, token).unwrap();
+        let body = b.finish(root).unwrap();
+        let graph = build_cfg(body.ref).unwrap();
+        let ok = verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref) match {
+            error VerifyErr.LinearAcrossEffect(at) => abi != 1u32 and at == request,
+            error _ => false,
+            _ => abi == 1u32,
+        }
+        std.panic.assert(ok);
+    }
+}
+
+test partial_move_keeps_other_fields_and_checks_whole_reads {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let inner = unit.ref.decls.add();
+    let outer = unit.ref.decls.add();
+    let token = typed(unit.ref.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, inner.raw_u32()));
+    let pair = typed(unit.ref.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, outer.raw_u32()));
+    let fields = [token.core, token.core];
+    std.panic.assert(unit.ref.decls.set_fields(outer, fields.as_slice()));
+    var pt = PerThread<unit.ref>.new(0u8);
+    var ov = ImplOverlay<>.new();
+    for j in 0u32..3u32 {
+        var b = BodyIrBuilder<>.new(id(4u32));
+        let slot = b.push_local(param(pair)).unwrap();
+        let x = b.local_read(slot).unwrap();
+        let a = b.push_expr(RawOp.FIELD, pack2(x.raw_u32(), 0u32), token);
+        let y = b.local_read(slot).unwrap();
+        let second = if j == 2u32 { y } else { b.push_expr(RawOp.FIELD, pack2(y.raw_u32(), j), token) }
+        let seq = [a];
+        let root = b.block(seq.as_slice(), second, if j == 2u32 { pair } else { token }).unwrap();
+        let body = b.finish(root).unwrap();
+        let graph = build_cfg(body.ref).unwrap();
+        let ok = verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref) match {
+            error VerifyErr.UseAfterMove(at) => j != 1u32 and at == y,
+            error _ => false,
+            _ => j == 1u32,
+        }
+        std.panic.assert(ok);
+    }
+}
+
+test destructor_precedes_fields_and_requires_frozen_witness {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let inner = unit.ref.decls.add();
+    let outer = unit.ref.decls.add();
+    let token = typed(unit.ref.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, inner.raw_u32()));
+    let pair = typed(unit.ref.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, outer.raw_u32()));
+    let fields = [token.core, token.core];
+    std.panic.assert(unit.ref.decls.set_fields(outer, fields.as_slice()));
+    var pt = PerThread<unit.ref>.new(0u8);
+    let iface = id(4u32);
+    var ov = ImplOverlay<>.new();
+    ov.register(.resource(.drop), iface);
+    ov.push_local_impl(local_impl(token, iface));
+    ov.push_local_impl(local_impl(pair, iface));
+    for i in 0usize..2usize {
+        var b = BodyIrBuilder<>.new(id(3u32));
+        let slot = b.push_local(param(pair)).unwrap();
+        let inner_w = b.push_witness(record(token, iface)).unwrap();
+        if i == 1usize {
+            let _ = b.push_witness(record(pair, iface)).unwrap();
+        }
+        let root = b.push_expr(RawOp.UNIT, 0u64, typed(TermId.TY_UNIT));
+        let body = b.finish(root).unwrap();
+        let graph = build_cfg(body.ref).unwrap();
+        if i == 0usize {
+            std.panic.assert(verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref) matches error VerifyErr.MissingWitness);
+            continue;
+        }
+        let plan = verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref).unwrap();
+        std.panic.assert_eq(plan.sites.len(), 3usize);
+        std.panic.assert_eq(plan.sites.get(0usize).unwrap().kind, CleanupKind.drop_local(slot));
+        std.panic.assert_eq(plan.sites.get(1usize).unwrap().kind, CleanupKind.drop_field { local: slot, field_idx: 1u16 });
+        std.panic.assert_eq(plan.sites.get(2usize).unwrap().kind, CleanupKind.drop_field { local: slot, field_idx: 0u16 });
+        std.panic.assert_eq(plan.sites.get(1usize).unwrap().witness, inner_w);
+        std.panic.assert_eq(plan.drop_glue_roots.len(), 2usize);
+    }
+}

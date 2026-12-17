@@ -1,0 +1,85 @@
+{-
+    End-to-end transfer tests use frozen BodyIr and a public declaration
+    whose body and verification summary are deliberately unavailable.
+-}
+use cfg.build_cfg;
+use luna_base.{SymId, TargetSpec}
+use luna_body_ir.{BodyIrBuilder, LocalMeta, RawOp, pack2}
+use luna_fcu.Fcu;
+use luna_pool.{RawTermTag, TermId, TypeRef}
+use memory_effects.verify_memory_effects;
+use passes.{CleanupSite, VerifyErr}
+use places.{Fact, Place}
+use std.prelude.*;
+
+fn param(ty: TypeRef) -> LocalMeta =
+    LocalMeta { name: SymId.EMPTY, ty: ty, is_param: true, is_mutable: false, is_comptime: false, is_env_param: false }
+
+test caller_checks_declared_kill_without_verifying_public_body {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let external = fc.decls.add(.exported = true);
+    let caller = fc.decls.add();
+    let num = TypeRef.pure_core(TermId.TY_U32);
+    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.POINTER, num.core.raw_u32()));
+    var encoded = Vec<u32>.new();
+    let kill = Fact { action: .kill, place: Place { root: .param, ordinal: 0u32 } }
+    kill.encode(encoded.ref);
+    std.panic.assert(fc.decls.set_contract(external, encoded.as_slice()));
+    var b = BodyIrBuilder<>.new(caller);
+    let p = b.push_local(param(ptr)).unwrap();
+    let arg = b.local_read(p).unwrap();
+    let target = b.push_expr(RawOp.FUNCTION, external.raw_u32().as(u64), num);
+    let xs = [arg];
+    let call = b.call(target, xs.as_slice(), TypeRef.pure_core(TermId.TY_UNIT)).unwrap();
+    let again = b.local_read(p).unwrap();
+    let read = b.push_expr(RawOp.READ_PTR, again.raw_u32().as(u64), num);
+    let pre = [call];
+    let root = b.block(pre.as_slice(), read, num).unwrap();
+    let body = b.finish(root).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    std.panic.assert(verify_memory_effects(fc, body.ref, graph.ref, Slice<CleanupSite>.empty()) matches error VerifyErr.UseAfterKill(_));
+    std.panic.assert(fc.decls.summary(external).is_none());
+}
+
+fn escaping_address(k: u32) -> !VerifyErr usize {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.POINTER, TermId.TY_U32.raw_u32()));
+
+    let caller = fc.decls.add(.exported = k != 2u32);
+    var b = BodyIrBuilder<>.new(caller);
+    let p = b.push_local(param(ptr)).unwrap();
+    let arg = b.local_read(p).unwrap();
+    let root = if k == 0u32 { b.push_expr(RawOp.ADDRESS_OF, arg.raw_u32().as(u64), ptr) } else { arg }
+    let body = b.finish(root).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    let result = verify_memory_effects(fc, body.ref, graph.ref, Slice<CleanupSite>.empty())!;
+    result.fact_count()
+}
+
+test stack_address_cannot_escape {
+    std.panic.assert(escaping_address(0u32) matches error VerifyErr.StackEscape(_));
+}
+
+test public_borrow_requires_contract {
+    std.panic.assert(escaping_address(1u32) matches error VerifyErr.UndeclaredReachability(_));
+}
+
+test private_borrow_is_inferred {
+    std.panic.assert_eq(escaping_address(2u32).unwrap(), 1usize);
+}
+
+test reject_write_through_constant_address {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let caller = fc.decls.add();
+    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.POINTER, TermId.TY_U32.raw_u32()));
+    var b = BodyIrBuilder<>.new(caller);
+    let x = b.push_expr(RawOp.LIT_U64, 123u64, TypeRef.pure_core(TermId.TY_U32));
+    let p = b.push_expr(RawOp.CONST_ADDRESS, pack2(caller.raw_u32(), x.raw_u32()), ptr);
+    let root = b.push_expr(RawOp.WRITE_PTR, pack2(p.raw_u32(), x.raw_u32()), TypeRef.pure_core(TermId.TY_UNIT));
+    let body = b.finish(root).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    std.panic.assert(verify_memory_effects(fc, body.ref, graph.ref, Slice<CleanupSite>.empty()) matches error VerifyErr.ReadOnlyWrite(_));
+}

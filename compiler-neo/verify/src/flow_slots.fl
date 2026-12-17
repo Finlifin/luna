@@ -1,0 +1,233 @@
+{-
+    A local and its owned representation fields form separate obligations.
+    Each transfer belongs to a specific program point. The affine solver
+    reuses these events for every obligation without re-running resolution.
+-}
+use cfg.Cfg;
+use luna_base.DeclId;
+use luna_body_ir.{BodyExprView, BodyIr, ExprId, LocalIdx, PatId, RawOp, RawPatOp}
+use luna_fcu.Fcu;
+use luna_pool.{EffectRowId, RawTermTag, TermId}
+use passes.VerifyErr;
+use signatures.Signature;
+use std.prelude.*;
+
+enum Transfer {
+    none,
+    move,
+    borrow,
+    install,
+}
+
+derive Clone, Copy, Eq for Transfer;
+
+struct Event {
+    local: ?LocalIdx = null,
+    field: ?u32 = null,
+    action: Transfer = .none,
+    barrier: bool = false,
+    error_exit: bool = false,
+    returns: bool = false,
+    loop_exit: ?ExprId = null,
+}
+
+derive Clone, Copy for Event;
+
+struct Lifetime {
+    scope: ExprId,
+    pattern_at: ?ExprId = null,
+    arm: ?u32 = null,
+    observed: bool = false,
+}
+
+derive Clone, Copy for Lifetime;
+
+struct Program {
+    events: Vec<Event>,
+    locals: Vec<Lifetime>,
+}
+
+fn scope_for(body: *BodyIr<>, graph: *Cfg, id: ExprId) -> ExprId {
+    var p = graph.parent(id);
+    while p is node? do {
+        let op = body.op_of(node).unwrap();
+        return node while op == RawOp.BLOCK or op == RawOp.CALL_PREP;
+        p = graph.parent(node);
+    }
+    body.root.*.unwrap()
+}
+
+fn parent_op(body: *BodyIr<>, graph: *Cfg, id: ExprId) -> ?RawOp = body.op_of(graph.parent(id)?);
+
+fn projected(body: *BodyIr<>, graph: *Cfg, id: ExprId, local: LocalIdx) -> Event {
+    var event = Event { local: local, action: .move }
+    let parent? = graph.parent(id) else { return event; }
+    let view = BodyExprView<.body = body> { id: parent }
+    view match {
+        .aggregate(.field { op: _, value: _, index }) => {
+            event.field = index;
+            let op = parent_op(body, graph, parent);
+            if op == RawOp.ADDRESS_OF or op == RawOp.TAKE_VIEW {
+                event.action = .borrow;
+            }
+        },
+        .memory(.unary { op, value: _ }) if op == RawOp.ADDRESS_OF => event.action = .borrow,
+        .memory(.index { value, index: _ }) if id == value => event.action = .borrow,
+        .take_view(_) => event.action = .borrow,
+        _ => {},
+    }
+    event
+}
+
+fn nonreturning(fc: *Fcu<>, row: EffectRowId) -> bool {
+    return false while row == EffectRowId.EMPTY;
+    let pool = fc.pool;
+    let n = pool.extra_slice(row.term()).len_usize();
+    for i in 1usize..n.max(1usize) {
+        let op? = TermId.from_raw(pool.extra_word(row.term(), i).unwrap()) else { return true; }
+        return true while pool.tag_of(op) != RawTermTag.NOMINAL;
+        let name? = pool.extra_word(op, 0usize) else { return true; }
+        let decl? = DeclId.new(name) else { return true; }
+        return true while fc.decls.effect_abi(decl) != 1u8;
+    }
+    false
+}
+
+fn effectful(fc: *Fcu<>, body: *BodyIr<>, id: ExprId) -> !VerifyErr bool {
+    let view = BodyExprView<.body = body> { id: id }
+    view match {
+        .effect_op(.request { abi, ... }) => return abi != 1u8,
+        .effect_op(.async_op(_)) => return true,
+        .effect_op(.propagate(value)) or .effect_op(.run { computation: value, slots: _ }) => {
+            let t = body.ty_of(value).unwrap().core;
+            var sig = Signature.empty();
+            sig.read_result(fc.pool, t)!;
+            return nonreturning(fc, sig.effects);
+        },
+        .call(.simple { callee, arguments: _ }) or .call(.general { callee, ... }) => {
+            let sig = Signature.decode(fc.pool, body.ty_of(callee).unwrap().core)!;
+            return nonreturning(fc, sig.effects);
+        },
+        .call(.dyn_call { member, ... }) => {
+            let sig = Signature.read(fc, member)!;
+            return nonreturning(fc, sig.effects);
+        },
+        .call_witness(_) => {
+            var sig = Signature.empty();
+            sig.read_result(fc.pool, body.ty_of(id).unwrap().core)!;
+            return nonreturning(fc, sig.effects);
+        },
+        _ => false,
+    }
+}
+
+fn word(body: *BodyIr<>, index: usize) -> !VerifyErr u32 {
+    let xs = body.pat_extra_slice();
+    return error VerifyErr.CfgMalformed while index >= xs.len();
+    xs[index].*
+}
+
+impl Program {
+    fn bindings(*self, body: *BodyIr<>, index: u32, limit: usize, life: Lifetime, depth: usize) -> !VerifyErr void {
+        return error VerifyErr.CfgMalformed while index.as(usize) >= limit or depth > 256usize;
+        let pat = PatId.new(index).unwrap();
+        let op = body.pat_op(pat).unwrap();
+        let data = body.pat_data(pat).unwrap();
+        let x = data'bitvec[0..32].as(u32);
+        let y = data'bitvec[32..64].as(u32);
+        var count = x.as(usize);
+        var pos = y.as(usize);
+        when {
+            op == RawPatOp.BINDING or op == RawPatOp.OBSERVE => {
+                return error VerifyErr.CfgMalformed while count >= self.locals.len();
+                self.locals[count].* = life;
+                self.locals[count].observed.* = op == RawPatOp.OBSERVE;
+                return self.bindings(body, y, pat.index(), life, depth + 1usize);
+            },
+            op == RawPatOp.OPTIONAL_PRESENT
+                or op == RawPatOp.ERROR_RESULT
+                or op == RawPatOp.GUARD
+                or op == RawPatOp.REMAP => return self.bindings(body, x, pat.index(), life, depth + 1usize),
+            op == RawPatOp.THEN => {
+                self.bindings(body, x, pat.index(), life, depth + 1usize)!;
+                return self.bindings(body, word(body, pos + 1usize)!, pat.index(), life, depth + 1usize);
+            },
+            op == RawPatOp.VARIANT => {
+                count = word(body, pos + 1usize)!.as(usize);
+                pos += 2usize;
+            },
+            op == RawPatOp.RECORD or op == RawPatOp.NOMINAL_TYPE or op == RawPatOp.NORMAL_FORM => {
+                count = word(body, pos)!.as(usize);
+                pos += 1usize;
+            },
+            op == RawPatOp.TUPLE or op == RawPatOp.OR or op == RawPatOp.ANON_RECORD or op == RawPatOp.TYPE_TUPLE => {},
+            else => return,
+        }
+        for i in 0usize..count {
+            if op == RawPatOp.ANON_RECORD {
+                pos += 1usize;
+            }
+            self.bindings(body, word(body, pos)!, pat.index(), life, depth + 1usize)!;
+            pos += 1usize;
+        }
+    }
+
+    fn event(*self, fc: *Fcu<>, body: *BodyIr<>, graph: *Cfg, id: ExprId) -> !VerifyErr Event {
+        let view = BodyExprView<.body = body> { id: id }
+        view match {
+            .local_read(local) => projected(body, graph, id, local),
+            .local_write(.bind { local, value: _ }) => {
+                self.locals[local.index()].scope.* = scope_for(body, graph, id);
+                Event { local: local, action: .install }
+            },
+            .local_write(.pattern { pattern, ... }) => {
+                let life = Lifetime { scope: scope_for(body, graph, id), pattern_at: id }
+                self.bindings(body, pattern.raw_u32(), body.pat_count(), life, 0usize)!;
+                Event {}
+            },
+            .local_write(.assign { local, value: _ }) => Event { local: local, action: .install },
+            .local_write(.place { local, fields, value: _ }) => {
+                if fields.is_empty() {
+                    return Event { local: local, action: .install }
+                }
+                Event { local: local, field: body.extra_slice()[fields.start_usize()].*, action: .install }
+            },
+            .memory(.store_field { local, field, value: _ }) => Event { local: local, field: field, action: .install },
+            .control_flow(.ret(_)) => Event { returns: true },
+            .control_flow(.leave { label, value: _ }) or .control_flow(.repeat(label)) => {
+                var p = graph.parent(id);
+                while p is target? do {
+                    let candidate = BodyExprView<.body = body> { id: target }
+                    if candidate is .control_flow(.cycle { label: l, body: _ }) do {
+                        return Event { loop_exit: target } while l == label;
+                    }
+                    p = graph.parent(target);
+                }
+                error VerifyErr.CfgMalformed
+            },
+            .error_op(.propagate(_)) => Event { error_exit: true },
+            _ => Event { barrier: effectful(fc, body, id)! },
+        }
+    }
+
+    fn new(fc: *Fcu<>, body: *BodyIr<>, graph: *Cfg) -> !VerifyErr Self {
+        let root = body.root.*.ok_or(VerifyErr.CfgMalformed)!;
+        var program = Self { events: Vec<Event>.new(), locals: Vec<Lifetime>.new() }
+        for i in 0usize..body.locals_slice().len() {
+            program.locals.push(Lifetime { scope: root });
+        }
+        let arms = body.arms_slice();
+        for i in 0usize..arms.len() {
+            let arm = arms[i].*;
+            continue while not arm.reachable or not graph.reachable(arm.body);
+            let life = Lifetime { scope: arm.body, arm: i.as(u32) }
+            program.bindings(body, arm.pattern.raw_u32(), body.pat_count(), life, 0usize)!;
+        }
+        for i in 0usize..body.expr_count() {
+            let id = ExprId.new(i.as(u32)).unwrap();
+            let ev = if graph.reachable(id) { program.event(fc, body, graph, id)! } else { Event {} }
+            program.events.push(ev);
+        }
+        program
+    }
+}

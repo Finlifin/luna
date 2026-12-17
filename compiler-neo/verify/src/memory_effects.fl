@@ -1,0 +1,368 @@
+{-
+    CFG worklist over sparse origin graphs. Slots are replaced at a store
+    and unioned at joins. Reading a view observes the generation captured
+    at its definition. Callee effects are relocated at the call, never by
+    consulting an implementation bucket.
+-}
+use calls.Call;
+use cfg.Cfg;
+use contracts.{boundary, declared, extra_expr}
+use dataflow.Worklist;
+use drop_effects.{delivery_origin, implicit_drop, witness_env}
+use graphs.{DependencyGraph, ResourceGraph, Slot}
+use luna_base.{DeclId, ExtraSlice}
+use luna_body_ir.{BodyExprView, BodyIr, ExprId, LocalIdx, RawOp, WitnessIdx}
+use luna_fcu.Fcu;
+use luna_pool.{RawTermTag, SemanticPool, TermId}
+use oracle.{Behavior, Draft, Oracle}
+use passes.{CleanupSite, VerifyErr}
+use places.{Action, Fact, Place}
+use signatures.Signature;
+use std.prelude.*;
+
+pub struct MemoryEffects {
+    resources: ResourceGraph,
+    calls: Behavior,
+    callsite_behaviors: Vec<u32>,
+}
+
+struct Analysis {
+    fc: *Fcu<>,
+    body: *BodyIr<>,
+    oracle: *Oracle,
+    output: MemoryEffects,
+}
+
+fn borrowed(pool: *SemanticPool<>, ty: TermId) -> bool {
+    var t = ty;
+    for _ in 0usize..64usize {
+        let tag = pool.tag_of(t);
+        if tag == RawTermTag.OPTIONAL or tag == RawTermTag.LIFT {
+            t = TermId.from_raw(pool.data_of(t)).unwrap();
+            continue;
+        }
+        return t == TermId.TY_STR
+            or tag == RawTermTag.POINTER
+            or tag == RawTermTag.REACHABILITY_QUALIFIED
+            or tag == RawTermTag.CONTEXTUAL_CLOSURE
+            or tag == RawTermTag.TRAIT_OBJECT
+            or tag == RawTermTag.TRAIT_OBJECT_NULLARY;
+    }
+    true
+}
+
+fn address(body: *BodyIr<>, id: ExprId, depth: u32) -> !VerifyErr Place {
+    return error VerifyErr.MemoryBudgetExceeded(id) while depth > 128u32;
+    let v = BodyExprView<.body = body> { id: id }
+    v match {
+        .local_read(l) => Place { root: .stack, ordinal: l.raw_u32() },
+        .aggregate(.field { op: _, value, index }) => address(body, value, depth + 1u32)!.project(index, id),
+        .memory(.constant { decl: _, value: _ }) => Place { root: .constant, ordinal: 0u32 },
+        .memory(.address(_)) => Place { root: .global, ordinal: 0u32 },
+        _ => Place { root: .temporary, ordinal: id.raw_u32() },
+    }
+}
+
+fn returned(resources: *ResourceGraph, graph: *DependencyGraph, value: ExprId, at: ExprId) -> !VerifyErr void {
+    let origins = graph.origins(.register(value), at)!;
+    for i in 0usize..origins.len() {
+        resources.record(Fact { action: .returned, place: origins.get(i).unwrap() }, at)!;
+    }
+}
+
+impl Analysis {
+    fn pointers(*self, graph: *DependencyGraph, id: ExprId, pointer: ExprId, source: ?ExprId, write: bool) -> !VerifyErr void {
+        let body = self.body.*;
+        let pool = self.fc.*.pool;
+        let targets = graph.origins(.register(pointer), id)!;
+        let read_view = not write and borrowed(pool, body.ty_of(id).unwrap().core);
+        for i in 0usize..targets.len() {
+            let p = targets.get(i).unwrap();
+            let action = if write { Action.write } else { Action.read }
+            self.output.resources.record(Fact { action: action, place: p }, id)!;
+            if read_view {
+                graph.depend(.register(id), p);
+            }
+            continue while not write;
+            graph.invalidate(p, .layout_only = true);
+            let val? = source else { continue; }
+            let origins = graph.origins(.register(val), id)!;
+            for j in 0usize..origins.len() {
+                let target = origins.get(j).unwrap();
+                self.output.resources.record(Fact { action: .connect, place: p, target: target }, id)!;
+            }
+            if p.root == .stack {
+                let local = LocalIdx.new(p.ordinal).ok_or(VerifyErr.CfgMalformed)!;
+                if p.depth == 0u32 {
+                    graph.reset(.local(local));
+                }
+                graph.transfer(.register(val), .local(local), id)!;
+            }
+        }
+    }
+
+    fn aggregate(*self, graph: *DependencyGraph, id: ExprId, items: ExtraSlice, stride: usize) -> !VerifyErr void {
+        let body = self.body.*;
+        for i in 0usize..items.len_usize() / stride {
+            let x = extra_expr(body, items, (i + 1usize) * stride - 1usize)!;
+            graph.transfer(.register(x), .register(id), id)!;
+        }
+    }
+
+    fn step(*self, graph: *DependencyGraph, id: ExprId) -> !VerifyErr void {
+        let body = self.body.*;
+        let reg = Slot.register(id);
+        graph.reset(reg);
+        let v = BodyExprView<.body = body> { id: id }
+        v match {
+            .local_read(l) => graph.transfer(.local(l), reg, id)!,
+            .local_write(.bind { local, value }) or .local_write(.assign { local, value }) => {
+                graph.reset(.local(local));
+                graph.transfer(.register(value), .local(local), id)!;
+            },
+            .memory(.store_field { local, field: _, value })
+            or .memory(.store_index { local, index: _, value })
+            or .local_write(.place { local, fields: _, value }) => graph.transfer(.register(value), .local(local), id)!,
+            .memory(.unary { op, value }) if op == RawOp.ADDRESS_OF => {
+                let inner = BodyExprView<.body = body> { id: value }
+                if inner is .memory(.unary { op: load, value: p }) do {
+                    if load == RawOp.READ_PTR {
+                        graph.transfer(.register(p), reg, id)!;
+                        return;
+                    }
+                }
+                graph.depend(reg, address(body, value, 0u32)!);
+            },
+            .memory(.unary { op: _, value }) => self.pointers(graph, id, value, null, false)!,
+            .memory(.field { op: _, pointer, index }) => graph.transfer(.register(pointer), reg, id, .project = index, .layout = true)!,
+            .memory(.write { pointer, value }) => self.pointers(graph, id, pointer, value, true)!,
+            .arithmetic(.write_pointer { pointer, value: _, selections: _ }) => self.pointers(graph, id, pointer, null, true)!,
+            .memory(.address(_)) => graph.depend(reg, Place { root: .global, ordinal: 0u32 }),
+            .constant(.text(_)) or .memory(.constant { decl: _, value: _ }) => graph.depend(reg, Place { root: .constant, ordinal: 0u32 }),
+            .memory(.index { value, index: _ }) => self.pointers(graph, id, value, null, false)!,
+            .aggregate(.field { op: _, value, index }) => {
+                if borrowed(self.fc.*.pool, body.ty_of(id).unwrap().core) {
+                    graph.transfer(.register(value), reg, id, .project = index, .layout = true)!;
+                }
+            },
+            .constant(.present(x))
+            or .control_flow(.scope { op: _, child: x })
+            or .take_view(x)
+            or .error_op(.convert { conversion: _, value: x })
+            or .error_op(.propagate(x))
+            or .control_flow(.block { op: _, statements: _, result: x? }) => graph.transfer(.register(x), reg, id)!,
+            .aggregate(.sequence { op: _, items }) => self.aggregate(graph, id, items, 1usize)!,
+            .aggregate(.object { fields }) => self.aggregate(graph, id, fields, 2usize)!,
+            .aggregate(.record { decl: _, fields })
+            or .aggregate(.variant { decl: _, index: _, fields }) => self.aggregate(graph, id, fields, 1usize)!,
+            .control_flow(.ret(x?)) => returned(self.output.resources, graph, x, id)!,
+            .control_flow(.branch { condition: _, yes, no }) => {
+                graph.transfer(.register(yes), reg, id)!;
+                if no is other? do {
+                    graph.transfer(.register(other), reg, id)!;
+                }
+            },
+            .control_flow(.select_arm { scrutinee: _, plan, arms: _ }) => {
+                let p = body.plan_of(plan).ok_or(VerifyErr.CfgMalformed)!;
+                for i in p.arms.start_usize()..p.arms.end_usize() {
+                    let arm = body.arms_slice()[i].*;
+                    if arm.reachable {
+                        graph.transfer(.register(arm.body), reg, id)!;
+                    }
+                }
+            },
+            .call(_) or .call_witness(_) => {
+                let call = Call.read(body, id)!;
+                if call is site? do {
+                    self.invoke(graph, id, site)!;
+                }
+            },
+            .invalid or .other(_) => return error VerifyErr.CfgMalformed,
+            _ => {},
+        }
+        if body.root.* == id {
+            returned(self.output.resources, graph, id, id)!;
+        }
+    }
+}
+
+impl Analysis {
+    fn origins(*self, graph: *DependencyGraph, site: Call, id: ExprId, p: Place) -> !VerifyErr Vec<Place> {
+        let body = self.body.*;
+        var out = Vec<Place>.new();
+        if not (p.root matches .param or .env_param) {
+            out.push(p);
+            return out;
+        }
+        let k = p.ordinal.as(usize);
+        if p.root == .env_param and k >= site.environments.len_usize() {
+            let wi = site.witness.ok_or(VerifyErr.MissingWitness)!;
+            let plan = witness_env(body, body.witnesses_slice()[wi.index()].*, p.ordinal)!;
+            let source = plan.ok_or(VerifyErr.MissingWitness)!;
+            let base = delivery_origin(body, source)!;
+            if base is mapped? do {
+                out.push(p.rebase(mapped, id)!);
+            }
+            return out;
+        }
+        let actual = if p.root == .param { site.argument(body, k)! } else { extra_expr(body, site.environments, k)! }
+        let paths = graph.origins(.register(actual), id)!;
+        for i in 0usize..paths.len() {
+            out.push(p.rebase(paths.get(i).unwrap(), id)!);
+        }
+        out
+    }
+
+    fn relocate(*self, graph: *DependencyGraph, site: Call, id: ExprId, f: Fact) -> !VerifyErr void {
+        return while f.action == .empty;
+        let from = self.origins(graph, site, id, f.place)!;
+        let to = self.origins(graph, site, id, f.target)!;
+        for i in 0usize..from.len() {
+            let p = from.get(i).unwrap();
+            if f.action == .returned {
+                graph.depend(.register(id), p);
+                continue;
+            }
+            for j in 0usize..to.len() {
+                let t = to.get(j).unwrap();
+                if f.action == .separated {
+                    self.output.resources.require_separation(p, t, id)!;
+                    continue;
+                }
+                self.output.resources.record(Fact { action: f.action, place: p, target: t }, id)!;
+                if f.action == .kill or f.action == .move {
+                    graph.invalidate(p);
+                }
+            }
+        }
+    }
+
+    fn invoke(*self, graph: *DependencyGraph, id: ExprId, site: Call) -> !VerifyErr void {
+        let body = self.body.*;
+        let fc = self.fc.*;
+        let d = if site.callee is decl? do {
+            self.oracle.*.resolve(fc, body.owner.*, decl)!
+        } else {
+            Draft { behavior: Behavior { purity: 0u8, stack: null }, default_bound: true }
+        }
+        self.output.calls.absorb(d.behavior);
+        self.output.callsite_behaviors.set(id.index(), d.behavior.flags.bits());
+        if d.default_bound {
+            self.output.resources.record(Fact { action: .system_event, place: Place.EXTERNAL }, id)!;
+            for i in 0usize..site.count() {
+                let actual = site.argument(body, i)!;
+                let core = body.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!.core;
+                let ptr = fc.pool.tag_of(core) == RawTermTag.POINTER;
+                continue while not ptr and not borrowed(fc.pool, core);
+                let p = Place { root: .param, ordinal: i.as(u32) }
+                self.relocate(graph, site, id, Fact { action: .read, place: p })!;
+                if ptr {
+                    self.relocate(graph, site, id, Fact { action: .write, place: p })!;
+                }
+            }
+        }
+
+        -- Check preconditions on the entry generation before applying
+        -- kills. All effects of one call are simultaneous upper bounds.
+        for pass in 0usize..2usize {
+            for i in 0usize..d.facts.len() {
+                let f = d.facts.get(i).unwrap();
+                continue while pass == 1usize != (f.action matches .kill or .move);
+                self.relocate(graph, site, id, f)!;
+            }
+        }
+    }
+}
+
+fn initial(fc: *Fcu<>, body: *BodyIr<>) -> !VerifyErr DependencyGraph {
+    let locals = body.locals_slice();
+    var start = DependencyGraph {}
+    for i in 0usize..locals.len() {
+        let slot = locals[i].*;
+        continue while not slot.is_param and not slot.is_env_param;
+        continue while not slot.is_env_param and not borrowed(fc.pool, slot.ty.core);
+        let l = LocalIdx.new(i.as(u32)).unwrap();
+        start.depend(.local(l), Place.local(body, l)!);
+    }
+    start
+}
+
+fn run_flow(ctx: *Analysis, cfg: *Cfg, sites: Slice<CleanupSite>) -> !VerifyErr void {
+    let body = ctx.body.*;
+    let fc = ctx.fc.*;
+    let count = body.expr_count();
+    let entry = cfg.entry.*.index();
+    let mutability_budget = 64usize * count + 1024usize;
+    var visits = 0usize;
+    var incoming = Vec<?DependencyGraph>.new();
+    var work = Worklist<>.new(count);
+    for _ in 0usize..count {
+        incoming.push(null);
+        ctx.output.callsite_behaviors.push(0u32);
+    }
+    let start = initial(fc, body)!;
+    let _ = incoming.replace(entry, start);
+    let _ = work.schedule(entry).unwrap();
+    while work.pop() is i? do {
+        let id = ExprId.new(i.as(u32)).unwrap();
+        visits += 1usize;
+        return error VerifyErr.MemoryBudgetExceeded(id) while visits > mutability_budget;
+        let input = incoming.get_ref(i).unwrap();
+        let some? = input else { return error VerifyErr.CfgMalformed; }
+        var state = some.copy();
+        ctx.step(state.ref, id)!;
+        for j in 0usize..sites.len() {
+            let site = sites[j].*;
+            continue while site.site_expr != id;
+            let wi? = site.witness else { continue; }
+            implicit_drop(fc, body, ctx.oracle.*, ctx.output.resources, state.ref, ctx.output.calls, site, wi)!;
+        }
+        let edges = cfg.outgoing(id);
+        for j in 0usize..edges.len() {
+            let next = edges[j].to.*.index();
+            let old = incoming.get_ref(next).unwrap();
+            if old is prior? do {
+                continue while not prior.join(state.ref);
+            } else {
+                let copy = state.copy();
+                let _ = incoming.replace(next, copy);
+            }
+            let _ = work.schedule(next).unwrap();
+        }
+    }
+}
+
+fn analyze(fc: *Fcu<>, body: *BodyIr<>, cfg: *Cfg, oracle: *Oracle, sites: Slice<CleanupSite>, sig: *Signature) -> !VerifyErr MemoryEffects {
+    let bounds = declared(body)!;
+    let id = body.owner.*;
+    let source = fc.decls.source(id);
+    var trait_method = false;
+    if source is s? do {
+        trait_method = s.owner.lexical_parent.is_some();
+    }
+    var resources = ResourceGraph {
+        obligations: bounds,
+        explicit: not body.contracts.outcomes_exprs.*.is_empty(),
+        interface: boundary(fc, id),
+        pure_call: sig.pure_call.*,
+        trait_method: trait_method,
+    }
+    for i in 0usize..sig.returns.len() {
+        resources.obligations.push(Fact { action: .returned, place: sig.returns.get(i).unwrap() });
+    }
+    let output = MemoryEffects { resources: resources, calls: Behavior.identity(), callsite_behaviors: Vec<u32>.new() }
+    var ctx = Analysis { fc: fc, body: body, oracle: oracle, output: output }
+    run_flow(ctx.ref, cfg, sites)!;
+    ctx.output
+}
+
+pub fn verify_memory_effects(fc: *Fcu<>, body: *BodyIr<>, cfg: *Cfg, sites: Slice<CleanupSite>) -> !VerifyErr MemoryEffects {
+    var oracle = Oracle {}
+    let sig = Signature.read(fc, body.owner.*)!;
+    analyze(fc, body, cfg, oracle.ref, sites, sig.ref)
+}
+
+impl MemoryEffects {
+    pub fn memory_kind(*self) -> u8 = self.resources.kind();
+    pub fn fact_count(*self) -> usize = self.resources.facts.len();
+}
