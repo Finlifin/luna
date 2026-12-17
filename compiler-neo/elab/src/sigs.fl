@@ -96,6 +96,15 @@ struct TypeFailure {
 
 derive Clone, Copy for TypeFailure;
 
+struct CallableParam {
+    name: SymId,
+    frame: u32,
+    index: u32,
+    sort: u32,
+}
+
+derive Clone, Copy for CallableParam;
+
 struct Binder {
     fc: *Fcu<>,
     input: UnitInput,
@@ -104,6 +113,7 @@ struct Binder {
     depth: u32,
     failure: ?*?TypeFailure = null,
     frames: u32 = 0u32,
+    params: Vec<CallableParam>,
     alias_args: ?Slice<TypeRef> = null,
     invocations: ?*infra_invocations.Invocations = null,
     runtime_scope: ?*expr_runtime.RuntimeScope = null,
@@ -118,7 +128,7 @@ struct Binder {
 impl Binder {
     fn open(fc: *Fcu<>, input: UnitInput, decl: DeclId) -> !ElabErr Self {
         let owner? = input.owner(decl) else { return error ElabErr.InvalidDeclaration; }
-        Self { fc: fc, input: input, decl: decl, owner: owner, depth: 0u32 }
+        Self { fc: fc, input: input, decl: decl, owner: owner, depth: 0u32, params: Vec<CallableParam>.new() }
     }
 
     fn child(*self, id: HirNodeId, i: usize) -> !ElabErr HirNodeId {

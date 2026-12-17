@@ -596,3 +596,43 @@ test signature_construction_before_record_header_publication {
     literals.prepare_literals(fc.ref, input);
     std.panic.assert_eq(registered_signature(fc.ref, input, "Value"), TermId.TY_U32);
 }
+
+test dependent_callable_value_uses_its_own_parameter_frame {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "pub const Seq: pure comptime fn<T: Type> -> Type = .List'builtin; pub const size: comptime fn(comptime T: Type, Seq<T>) -> Integer = .list_length'builtin;",
+            fc.ref.strings,
+        );
+    var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    input.sysroot_count = 1usize;
+    let sig = sigs.function_core(fc.ref, registered_signature(fc.ref, input, "size")).unwrap();
+    let pool = fc.ref.pool;
+    let sequence = TermId.from_raw(pool.extra_word(sig, 3usize).unwrap()).unwrap();
+    let param = TermId.from_raw(pool.extra_word(sequence, 2usize).unwrap()).unwrap();
+    std.panic.assert_eq(pool.tag_of(param), RawTermTag.BOUND);
+    let (depth, slot, sort) = pool.bound_parts(param);
+    std.panic.assert_eq(depth, 0u32);
+    std.panic.assert_eq(slot, 0u32);
+    std.panic.assert_eq(sort, 0u32);
+}
+
+test nested_callable_frames_lift_outer_names_and_restore_shadowing {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "typealias Nested = comptime fn(comptime T: Type, comptime fn(comptime U: Type, T) -> U, comptime fn(comptime T: Type) -> T) -> T;",
+            fc.ref.strings,
+        );
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    let outer = sigs.function_core(fc.ref, registered_signature(fc.ref, input, "Nested")).unwrap();
+    let pool = fc.ref.pool;
+    let first = sigs.function_core(fc.ref, TermId.from_raw(pool.extra_word(outer, 3usize).unwrap()).unwrap()).unwrap();
+    let second = sigs.function_core(fc.ref, TermId.from_raw(pool.extra_word(outer, 4usize).unwrap()).unwrap()).unwrap();
+    let local = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let parent = pool.try_bound(1u32, 0u32, 0u32).unwrap();
+    std.panic.assert_eq(pool.extra_word(first, 3usize), parent.raw_u32());
+    std.panic.assert_eq(pool.extra_word(first, 0usize), local.raw_u32());
+    std.panic.assert_eq(pool.extra_word(second, 0usize), local.raw_u32());
+    std.panic.assert_eq(pool.extra_word(outer, 0usize), local.raw_u32());
+}

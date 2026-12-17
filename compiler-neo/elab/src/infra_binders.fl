@@ -19,6 +19,15 @@ impl:binders Binder {
         if has(node.flags, 512u16) { self.fc.*.pool.alloc_term(RawTermTag.POINTER, inner.raw_u32()) } else { inner }
     }
 
+    fn callable_type(*self, id: HirNodeId, flags: FnModifiers, nf: bool, abi: ?SymId) -> !ElabErr TermId {
+        let mark = self.params.len();
+        self.frames.* += 1u32;
+        let result = self.function(id, flags, nf, .abi = abi);
+        self.frames.* -= 1u32;
+        self.params.truncate(mark);
+        result
+    }
+
     fn function(*self, id: HirNodeId, flags: FnModifiers, nf: bool, .abi: ?SymId = null) -> !ElabErr TermId {
         let hir = self.input.hir.*;
         let pool = self.fc.*.pool;
@@ -44,6 +53,12 @@ impl:binders Binder {
                 term == TermId.TY_TYPE => 0u32,
                 has(node.flags, 2u16) or flags.is_comptime or nf => 1u32,
                 else => 2u32,
+            }
+
+            -- A parameter enters the lexical scope only after checking its
+            -- own domain. Nested callable types shadow outer names.
+            if self.frames.* != 0u32 and node.name.is_some() {
+                self.params.push(sigs.CallableParam { name: node.name.unwrap(), frame: self.frames.*, index: index.as(u32), sort: sort });
             }
             if index % 16usize == 0usize {
                 sorts.push(0u32);
