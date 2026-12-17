@@ -28,6 +28,7 @@ struct Vm {
     replayable: bool = true,
 
     impl use @errors.error_values;
+    impl use @cmtt.code;
     impl use @closures.environment;
     impl use @floating.floating;
     impl use @wide.wide;
@@ -185,6 +186,7 @@ impl Vm {
                 let id? = TermId.from_raw(x) else { return error ComptimeErr.InvalidBody; }
                 self.arena.thaw(self.pool.*, id, i.ty)
             },
+            153u8 or 154u8 => self.syntax(f, i, tail),
             56u8 => self.capture(f, i, tail),
             156u8 => self.arena.field(f.closure, x.as(usize)),
             157u8 => {

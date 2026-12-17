@@ -1,0 +1,270 @@
+{-
+    A quote is evaluated as syntax. It never reads or executes the fragment.
+    Its witness names a frozen owner's expression or pattern and carries
+    checked ports. No VM register, reference or arena index leaves eval_code.
+-}
+use arena.ArenaObjKind;
+use bytecode.Inst;
+use engine.{ComptimeErr, VmBudget, compile_body_to_bc, comptime_host_observe, comptime_side_effect, values}
+use kernel.{Frame, Vm}
+use luna_base.{DeclId, SymId}
+use luna_body_ir.{BodyIr, ExprId, LocalIdx}
+use luna_pool.{RawTermTag, RuntimeEnvId, SemanticPool, TermId, TypeRef}
+use std.mem.Allocator;
+use std.prelude.*;
+use tier0.Walk;
+use val.ComptimeVal;
+
+pub struct CodePort {
+    pub name: SymId,
+    pub local: LocalIdx,
+    pub ty: TypeRef,
+}
+
+derive Clone, Copy, Eq, Debug for CodePort;
+
+pub struct CodeWitness {
+    pub owner: DeclId,
+    pub root: u32,
+    pub is_pattern: bool,
+    pub ty: TermId,
+    pub result: TermId,
+    pub ports: Vec<CodePort>,
+    local_count: usize,
+}
+
+pub struct SplicePlan {
+    pub base: u32,
+    locals: Vec<LocalIdx>,
+}
+
+impl SplicePlan {
+    pub fn translate(*self, local: LocalIdx) -> !ComptimeErr LocalIdx {
+        let id? = self.locals.get(local.index()) else { return error ComptimeErr.InvalidQuote; }
+        id
+    }
+}
+
+impl CodeWitness {
+    fn find(*self, name: SymId) -> ?CodePort {
+        for j in 0usize..self.ports.len() {
+            let p = self.ports.get(j).unwrap();
+            return p while p.name == name;
+        }
+        null
+    }
+
+    pub fn bind(*self, body: *BodyIr<>, ports: Slice<CodePort>, base: u32) -> !ComptimeErr SplicePlan {
+        let locals = body.locals_slice();
+        return error ComptimeErr.InvalidQuote while ports.len() != self.ports.len() or base.as(usize) < locals.len();
+        return error ComptimeErr.InvalidQuote while base.as(usize) + self.local_count.* > u32.MAX.as(usize);
+        var plan = SplicePlan { base: base, locals: Vec<LocalIdx>.new() }
+        for j in 0usize..self.local_count.* {
+            plan.locals.push(LocalIdx.new(base + j.as(u32)).unwrap());
+        }
+        for i in 0usize..ports.len() {
+            let port = ports[i].*;
+            let slot = port.local.index();
+            return error ComptimeErr.InvalidQuote while slot >= locals.len() or locals[slot].ty.* != port.ty;
+            let expected? = self.find(port.name) else { return error ComptimeErr.InvalidQuote; }
+            return error ComptimeErr.InvalidQuote while expected.ty != port.ty;
+            for j in 0usize..i {
+                return error ComptimeErr.InvalidQuote while ports[j].name.* == port.name;
+            }
+            plan.locals[expected.local.index()].* = port.local;
+        }
+        plan
+    }
+}
+
+impl:quotes Walk<A, a> where A :- Allocator, quote a: lift *A {
+    fn quoted(*self, i: Inst) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
+        if i.op == 154u8 {
+            self.visit(i.x)#!;
+        }
+        let body = self.body.*;
+        let at = i.y.as(usize);
+        let count = self.extra(at)!.as(usize);
+        let locals = body.locals_slice();
+        var tail = Vec<u32>.new();
+        tail.push(body.owner.*.raw_u32());
+        tail.push(locals.len().as(u32));
+        tail.push(body.expr_count().as(u32));
+        tail.push(body.pat_count().as(u32));
+        let root = ExprId.new(i.x);
+        var result = u32.MAX;
+        if root is id? do {
+            if body.ty_of(id) is t? do {
+                result = t.core.raw_u32();
+            }
+        }
+        tail.push(result);
+        for j in 0usize..count {
+            let offset = at + 1usize + j * 2usize;
+            let name = self.extra(offset)!;
+            let raw = self.extra(offset + 1usize)!;
+            return error ComptimeErr.InvalidQuote while raw.as(usize) >= locals.len();
+            let ty = locals[raw.as(usize)].ty.*;
+            tail.push(name);
+            tail.push(raw);
+            tail.push(ty.core.raw_u32());
+            tail.push(ty.env.raw_u32());
+        }
+        self.issue(i, tail.as_slice())#
+    }
+}
+
+impl:code Vm {
+    fn witness(*self, v: ComptimeVal) -> !ComptimeErr CodeWitness {
+        let index? = v.as_code() else { return error ComptimeErr.InvalidQuote; }
+        return error ComptimeErr.InvalidQuote while index == 0u32 or index.as(usize) > self.arena.objects.*;
+        let row = self.arena.rows.get(index.as(usize) - 1usize).unwrap();
+        return error ComptimeErr.InvalidQuote while row.kind != ArenaObjKind.CODE and row.kind != ArenaObjKind.PATTERN;
+        let ty = row.ty;
+        let pool = self.pool.*;
+        let result? = TermId.from_raw(pool.extra_word(ty, 0usize).unwrap()) else { return error ComptimeErr.InvalidQuote; }
+        let owner? = DeclId.new(self.arena.data.get(row.words).unwrap()) else { return error ComptimeErr.InvalidQuote; }
+        let locals = self.arena.data.get(row.words + 1usize).unwrap().as(usize);
+        var ports = Vec<CodePort>.new();
+        for j in 0usize..(row.width - 5usize) / 4usize {
+            let at = row.words + 5usize + j * 4usize;
+            let name? = SymId.new(self.arena.data.get(at).unwrap()) else { return error ComptimeErr.InvalidQuote; }
+            let local? = LocalIdx.new(self.arena.data.get(at + 1usize).unwrap()) else { return error ComptimeErr.InvalidQuote; }
+            let core? = TermId.from_raw(self.arena.data.get(at + 2usize).unwrap()) else { return error ComptimeErr.InvalidQuote; }
+            let env? = RuntimeEnvId.new(self.arena.data.get(at + 3usize).unwrap()) else { return error ComptimeErr.InvalidQuote; }
+            return error ComptimeErr.InvalidQuote while local.index() >= locals;
+            ports.push(CodePort { name: name, local: local, ty: TypeRef { core: core, env: env } });
+        }
+        CodeWitness {
+            owner: owner,
+            root: row.aux,
+            is_pattern: row.kind == ArenaObjKind.PATTERN,
+            ty: ty,
+            result: result,
+            ports: ports,
+            local_count: locals,
+        }
+    }
+
+    fn syntax(*self, f: Frame, i: Inst, tail: Slice<u32>) -> !ComptimeErr ComptimeVal {
+        return error ComptimeErr.InvalidQuote while tail.len() < 5usize or (tail.len() - 5usize) % 4usize != 0usize;
+        let count = (tail.len() - 5usize) / 4usize;
+        let pool = self.pool.*;
+        let quoted = i.op == 153u8;
+        var ty = i.ty;
+        var root = i.x;
+        var owner = tail[0usize].*;
+        if not quoted {
+            let code = self.witness(self.get(f, i.x)!)!;
+            return error ComptimeErr.InvalidQuote while code.result != i.ty or code.ports.len() != count;
+            ty = code.ty;
+            root = code.root;
+            owner = code.owner.raw_u32();
+            for j in 0usize..count {
+                let at = 5usize + j * 4usize;
+                let sym? = SymId.new(tail[at].*) else { return error ComptimeErr.InvalidQuote; }
+                let expected? = code.find(sym) else { return error ComptimeErr.InvalidQuote; }
+                return error ComptimeErr.InvalidQuote while expected.ty.core.raw_u32() != tail[at + 2usize].*
+                    or expected.ty.env.raw_u32() != tail[at + 3usize].*;
+            }
+        }
+        let pattern = pool.tag_of(ty) == RawTermTag.CODE_PATTERN;
+        return error ComptimeErr.InvalidQuote while not pattern and pool.tag_of(ty) != RawTermTag.CONTEXTUAL_CODE;
+        return error ComptimeErr.InvalidQuote while pool.extra_word(ty, 1usize) != count.as(u32);
+        if quoted {
+            return error ComptimeErr.InvalidQuote while pattern and root >= tail[3usize].*;
+            return error ComptimeErr.InvalidQuote while not pattern and (root >= tail[2usize].* or pool.extra_word(ty, 0usize) != tail[4usize].*);
+        }
+        for j in 0usize..count {
+            let at = 5usize + j * 4usize;
+            let name = tail[at].*;
+            let slot = tail[at + 1usize].*;
+            return error ComptimeErr.InvalidQuote while slot >= tail[1usize].*;
+            if quoted {
+                return error ComptimeErr.InvalidQuote while pool.extra_word(ty, 2usize + j * 2usize) != name
+                    or pool.extra_word(ty, 3usize + j * 2usize) != tail[at + 2usize].*;
+            }
+            for k in 0usize..j {
+                return error ComptimeErr.InvalidQuote while name == tail[5usize + k * 4usize].*;
+                return error ComptimeErr.InvalidQuote while quoted and slot == tail[6usize + k * 4usize].*;
+            }
+        }
+        let v = self.arena.allocate(if pattern { ArenaObjKind.PATTERN } else { ArenaObjKind.CODE }, ty, root, 0usize, tail.len())!;
+        let row = self.arena.row(v)!;
+        self.arena.data[row.words].* = owner;
+        for j in 1usize..tail.len() {
+            self.arena.data[row.words + j].* = tail[j].*;
+        }
+        ComptimeVal.from_code(v.arena_index().unwrap())
+    }
+}
+
+pub fn eval_code(
+    pool: *SemanticPool<>,
+    body: *BodyIr<>,
+    args: Slice<TermId>,
+    budget: *VmBudget,
+    .root: ?ExprId = null,
+) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr CodeWitness {
+    var vm = Vm.new(pool, budget.*);
+    let argv = values(args);
+    let flags = body.flags.*;
+    var bc = bytecode.create(body.owner.*);
+    let value = if root.is_some() {
+        tier0.run(vm.ref, body, bc.ref, argv.as_slice(), .expression = root)#
+    } else if flags.has_loops or body.expr_count() > 64usize {
+        bc = compile_body_to_bc(body)!;
+        tier1.run(vm.ref, bc.ref, argv.as_slice())#
+    } else {
+        tier0.run(vm.ref, body, bc.ref, argv.as_slice())#
+    }
+    budget.max_steps.* -= vm.spent;
+    vm.witness(value!)
+}
+
+test syntax_witness_validates_ports_without_evaluating_the_quoted_body {
+    var pool = SemanticPool<>.new();
+    let name = SymId.new(19u32).unwrap();
+    let ty = TypeRef.pure_core(TermId.TY_U32);
+    let budget = VmBudget.default_budget();
+    let layout = [ty.core.raw_u32(), 1u32, name.raw_u32(), ty.core.raw_u32()];
+    for mode in 0usize..3usize {
+        let pattern = mode == 1usize;
+        let code = pool.intern(if pattern { RawTermTag.CODE_PATTERN } else { RawTermTag.CONTEXTUAL_CODE }, 0u32, layout.as_slice());
+        var b = execution_tests.builder();
+        let data = luna_body_ir.LocalMeta { name: name, ty: ty, is_mutable: false, is_comptime: false, is_param: false, is_env_param: false }
+        let port = b.push_local(data).unwrap();
+        let internal = b.push_local(data).unwrap();
+        let actual = b.push_local(data).unwrap();
+        let body = b.local_read(port).unwrap();
+        let any = b.push_pattern(luna_body_ir.RawPatOp.WILD, 0u64);
+        let binding = b.bind_pattern(port, any).unwrap();
+        let root = if pattern { luna_body_ir.BodyOperand.pat(binding) } else { luna_body_ir.BodyOperand.expr(body) }
+        let words = [luna_body_ir.BodyOperand.word(1u32), .symbol(name), .local(port)];
+        let quoted = b.packet_expr(luna_body_ir.RawOp.QUOTE_EXPR, root, words.as_slice(), TypeRef.pure_core(code)).unwrap();
+        if mode == 2usize {
+            for _ in 0usize..68usize {
+                let _ = b.push_expr(luna_body_ir.RawOp.LIT_U64, 0u64, ty);
+            }
+        }
+        let ir = b.finish(quoted).unwrap();
+        let value = read_code(pool.ref, ir.ref, budget).unwrap();
+        std.panic.assert_eq(value.is_pattern, pattern);
+        let ports = [CodePort { name: name, local: actual, ty: ty }];
+        let plan = value.bind(ir.ref, ports.as_slice(), 3u32).unwrap();
+        std.panic.assert_eq(plan.translate(port).unwrap(), actual);
+        std.panic.assert_eq(plan.translate(internal).unwrap().raw_u32(), 4u32);
+        let bad = [CodePort { name: name, local: actual, ty: TypeRef.pure_core(TermId.TY_BOOL) }];
+        std.panic.assert(value.bind(ir.ref, bad.as_slice(), 3u32) matches error ComptimeErr.InvalidQuote);
+        std.panic.assert(execution_tests.eval(pool.ref, ir.ref, true, budget) matches error ComptimeErr.EscapingReference);
+    }
+}
+
+fn read_code(pool: *SemanticPool<>, ir: *BodyIr<>, budget: VmBudget) -> !ComptimeErr CodeWitness {
+    let args = Vec<TermId>.new();
+    var cap = budget;
+    eval_code(pool, ir, args.as_slice(), cap.ref)# {
+        comptime_host_observe(_req, _k) => error ComptimeErr.HostFailed,
+        comptime_side_effect(_op) => error ComptimeErr.HostFailed,
+    }
+}

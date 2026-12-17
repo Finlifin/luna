@@ -35,6 +35,7 @@ struct Walk where A :- Allocator, quote a: lift *A {
     returns: Vec<u32>,
     depth: u32 = 0u32,
 
+    impl use @cmtt.quotes;
     impl use @closures.closures;
     impl use @matching.decisions;
     impl use @errors.errors;
@@ -47,13 +48,15 @@ fn run(
     body: *BodyIr<.A = A, .allocator = a>,
     bc: *ComptimeBc<>,
     args: Slice<ComptimeVal>,
+    .expression: ?ExprId = null,
 ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal where A :- Allocator, quote a: lift *A {
-    let root? = body.root.* else { return error ComptimeErr.InvalidBody; }
+    let root? = (if expression.is_some() { expression } else { body.root.* }) else { return error ComptimeErr.InvalidBody; }
     let n = body.expr_count();
     return error ComptimeErr.InvalidBody while n > 65790usize or root.index() >= n;
     var f = Frame { base: 0usize, first: 0usize, count: n }
     if vm is machine? do {
-        return error ComptimeErr.InvalidBody while args.len() != body.param_count.*.as(usize);
+        return error ComptimeErr.InvalidBody while args.len() > body.param_count.*.as(usize)
+            or (expression.is_none() and args.len() != body.param_count.*.as(usize));
         f = machine.enter(n)!;
     } else {
         bc.num_regs.* = n.min(255usize).as(u8);
@@ -71,7 +74,9 @@ fn run(
         }
     }
     var walk = Walk<A, a> { body: body, vm: vm, bc: bc, frame: f, loops: Vec<Loop>.new(), exits: Vec<Tuple<u32, u32>>.new(), returns: Vec<u32>.new() }
-    walk.contracts(body.contracts.requires_exprs.*)#!;
+    if expression.is_none() {
+        walk.contracts(body.contracts.requires_exprs.*)#!;
+    }
     walk.visit(root.raw_u32())#!;
     if walk.flow == 0u8 {
         walk.finish(root.raw_u32())!;
@@ -81,7 +86,9 @@ fn run(
         walk.patch(walk.returns.get(i).unwrap())!;
     }
     walk.flow = 0u8;
-    walk.contracts(body.contracts.ensures_exprs.*)#!;
+    if expression.is_none() {
+        walk.contracts(body.contracts.ensures_exprs.*)#!;
+    }
     if vm is machine? do {
         machine.leave(f);
     } else {
@@ -200,6 +207,7 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
         let i = Inst { op: op.raw, dst: reg, x: x, y: y, ty: ty }
         op.raw match {
             161u8 or 162u8 => self.error_control(i)#!,
+            153u8 or 154u8 => self.quoted(i)#!,
             56u8 => self.closure(i)#!,
             33u8 => self.dispatch(i)#!,
             26u8 or 27u8 or 32u8 or 34u8..=37u8 or 89u8 or 90u8 => self.control_op(i)#!,

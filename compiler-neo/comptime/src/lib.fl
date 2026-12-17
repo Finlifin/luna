@@ -26,3 +26,4 @@ pub use luna_fcu.{SynthDeclKey, SynthDeclKind}
 pub use memo.{ComptimeMemo, eval_memoized}
 pub use synth.StagedSynthDefs;
 use memo_tests;
+pub use cmtt.{CodePort, CodeWitness, SplicePlan, eval_code}
