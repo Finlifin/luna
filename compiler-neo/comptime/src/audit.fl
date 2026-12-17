@@ -1,0 +1,168 @@
+{-
+    Validate the complete graph before interning the first output node.
+    A sibling containing a slot reference must not leave partially frozen
+    data in the shared pool. Sharing in either DAG is visited once.
+-}
+use arena.{ArenaObjKind, ComptimeArena}
+use engine.ComptimeErr;
+use luna_pool.{RawTermTag, SemanticPool, TermId, data_is_term}
+use std.collections.{HashMap, HashSet}
+use std.mem.Allocator;
+use std.prelude.*;
+use val.ComptimeVal;
+
+struct Boundary where A :- Allocator, quote alloc: lift *A {
+    arena: *ComptimeArena<.A = A, .allocator = alloc>,
+    pool: *SemanticPool<>,
+    seen: HashSet<TermId>,
+    valid: HashSet<ComptimeVal>,
+    saved: HashMap<ComptimeVal, TermId>,
+}
+
+impl Boundary<A, alloc> where A :- Allocator, quote alloc: lift *A {
+    fn new(pool: *SemanticPool<>, arena: *ComptimeArena<.A = A, .allocator = alloc>) -> &union_view(pool, arena) Self {
+        Self { pool: pool, arena: arena, seen: HashSet<TermId>.new(), valid: HashSet<ComptimeVal>.new(), saved: HashMap<ComptimeVal, TermId>.new() }
+    }
+
+    fn term(*self, id: TermId, depth: usize) -> !ComptimeErr void {
+        return while id.raw_u32() < 64u32 or self.seen.contains(id);
+        return error ComptimeErr.InvalidValue while not self.pool.*.contains(id);
+        let tag = self.pool.*.tag_of(id);
+        return error ComptimeErr.EscapingReference while depth > 512usize or tag == RawTermTag.VAL_STORE_HANDLE;
+        if data_is_term(tag) {
+            let child? = TermId.from_raw(self.pool.*.data_of(id)) else { return error ComptimeErr.InvalidValue; }
+            self.term(child, depth + 1usize)!;
+        }
+        for j in 0usize..self.pool.*.extra_slice(id).len_usize() {
+            continue while not self.pool.*.extra_is_term(id, j);
+            let raw? = self.pool.*.extra_word(id, j) else { return error ComptimeErr.InvalidValue; }
+            let child? = TermId.from_raw(raw) else { return error ComptimeErr.InvalidValue; }
+            self.term(child, depth + 1usize)!;
+        }
+        let _ = self.seen.try_insert(id)! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+    }
+
+    fn inspect(*self, v: ComptimeVal, depth: usize) -> !ComptimeErr void {
+        return error ComptimeErr.EscapingReference while depth > 512usize;
+        if v.as_term_id() is term? do {
+            return self.term(term, 0usize);
+        }
+        return error ComptimeErr.EscapingReference while v == ComptimeVal.UNINIT
+            or v.as_slot_ref().is_some()
+            or v.as_code().is_some()
+            or v.as_abstract_param().is_some();
+        return while not v.is_arena_handle() or self.valid.contains(v);
+        let r = self.arena.*.row(v)!;
+        return error ComptimeErr.EscapingReference while r.kind == ArenaObjKind.CLOSURE
+            or r.kind == ArenaObjKind.CODE
+            or r.kind == ArenaObjKind.PATTERN
+            or r.kind == ArenaObjKind.REFLECTION;
+        return error ComptimeErr.InvalidValue while (r.kind == ArenaObjKind.OBJECT or r.kind == ArenaObjKind.ANON_RECORD) and r.width != r.count;
+        return error ComptimeErr.InvalidValue while (r.kind == ArenaObjKind.OPTIONAL or r.kind == ArenaObjKind.ERROR_RESULT) and r.count != 1usize;
+        self.term(r.ty, 0usize)!;
+        if r.kind == ArenaObjKind.ERROR_RESULT and r.aux != u32.MAX {
+            let tag? = TermId.from_raw(r.aux) else { return error ComptimeErr.InvalidValue; }
+            self.term(tag, 0usize)!;
+        }
+        for j in 0usize..r.count {
+            self.inspect(self.arena.*.field(v, j)!, depth + 1usize)!;
+        }
+        let _ = self.valid.try_insert(v)! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+    }
+
+    fn freeze(*self, value: ComptimeVal, ty: TermId, depth: usize) -> !ComptimeErr TermId {
+        return error ComptimeErr.EscapingReference while depth > 512usize;
+        if value.as_term_id() is term? do {
+            return self.arena.*.checked(self.pool.*, term);
+        }
+        if value.as_bool() is b? do {
+            return if b { TermId.VAL_TRUE } else { TermId.VAL_FALSE }
+        }
+        return TermId.VAL_UNIT while value == ComptimeVal.UNIT;
+        return self.pool.*.alloc_term(RawTermTag.VAL_OPT_NONE, ty.raw_u32()) while value == ComptimeVal.NULL_VAL;
+        if value.as_char() is ch? do {
+            return self.pool.*.alloc_term(RawTermTag.VAL_CHAR, ch);
+        }
+        if value.as_f64_bits() is bits? do {
+            return self.arena.*.freeze_double(self.pool.*, bits);
+        }
+        if self.arena.*.int_value(value) is n? do {
+            return self.arena.*.freeze_int(self.pool.*, n);
+        }
+        if value.narrow_kind() is k? do {
+            let tag = k match {
+                6u8 => RawTermTag.VAL_F32,
+                7u8 => RawTermTag.VAL_F16,
+                8u8 => RawTermTag.VAL_BF16,
+                _ => return error ComptimeErr.InvalidValue,
+            }
+            return self.pool.*.alloc_term(tag, value.raw32());
+        }
+        return error ComptimeErr.EscapingReference while not value.is_arena_handle();
+        if self.saved.get(value) is result? do {
+            return result;
+        }
+        let obj = self.arena.*.row(value)!;
+        let mut_ty = obj.ty;
+        var words = Vec<u32>.new();
+        let tag = obj.kind.raw match {
+            7u8 => return self.arena.*.freeze_double(self.pool.*, self.arena.*.bits64(value)!),
+            5u8 or 6u8 or 8u8 or 9u8 or 19u8 => {
+                words.push(obj.aux);
+                for i in 0usize..obj.width {
+                    words.push(self.arena.*.data.get(obj.words + i).unwrap());
+                }
+                when {
+                    obj.kind == ArenaObjKind.BIT_VEC => RawTermTag.VAL_BITVEC,
+                    obj.kind == ArenaObjKind.DECIMAL_FLOAT => RawTermTag.VAL_DECIMAL,
+                    else => RawTermTag.VAL_INT_BIG,
+                }
+            },
+            10u8 => return self.pool.*.alloc_term(RawTermTag.VAL_STR, obj.aux),
+            25u8 => return self.pool.*.alloc_term(RawTermTag.VAL_SYMBOL, obj.aux),
+            26u8 => return self.pool.*.alloc_term(RawTermTag.VAL_FN_NULLARY, obj.aux),
+            11u8..=13u8 or 15u8 => {
+                words.push(mut_ty.raw_u32());
+                words.push(obj.aux);
+                words.push(obj.count.as(u32));
+                RawTermTag.VAL_NOMINAL
+            },
+            14u8 or 16u8 => {
+                return error ComptimeErr.InvalidValue while obj.width != obj.count;
+                words.push(obj.count.as(u32));
+                RawTermTag.VAL_RECORD
+            },
+            17u8 => {
+                words.push(mut_ty.raw_u32());
+                RawTermTag.VAL_OPT_SOME
+            },
+            18u8 => {
+                words.push(mut_ty.raw_u32());
+                if obj.aux == u32.MAX {
+                    RawTermTag.VAL_ERR_SUCCESS
+                } else {
+                    words.push(obj.aux);
+                    RawTermTag.VAL_ERR_LABEL
+                }
+            },
+            _ => return error ComptimeErr.EscapingReference,
+        }
+        for i in 0usize..obj.count {
+            if tag == RawTermTag.VAL_RECORD {
+                words.push(self.arena.*.data.get(obj.words + i).unwrap());
+            }
+            let child = self.arena.*.fields.get(obj.fields + i).unwrap();
+            let frozen = self.freeze(child, mut_ty, depth + 1usize)!;
+            words.push(frozen.raw_u32());
+        }
+        let result = self.pool.*.intern(tag, 0u32, words.as_slice());
+        let _ = self.saved.try_insert(value, result)! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        result
+    }
+}

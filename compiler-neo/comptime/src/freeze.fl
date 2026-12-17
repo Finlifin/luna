@@ -115,6 +115,8 @@ impl:boundary ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, qu
                 and kill(self.storage(), .heap, .external)
                 and system(),
     {
+        var audit = audit.Boundary<A, alloc>.new(pool, self);
+        audit.term(term, 0usize)!;
         self.thaw(pool, term, ty)
     }
 
@@ -143,91 +145,9 @@ impl:boundary ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, qu
     where
         outcomes modify(self, pool) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
     {
-        self.freeze(pool, value, ty, 0usize)
-    }
-
-    fn freeze(*self, pool: *SemanticPool<>, value: ComptimeVal, ty: TermId, depth: usize) -> !ComptimeErr TermId {
-        return error ComptimeErr.EscapingReference while depth > 512usize;
-        if value.as_term_id() is term? do {
-            return self.checked(pool, term);
-        }
-        if value.as_bool() is b? do {
-            return if b { TermId.VAL_TRUE } else { TermId.VAL_FALSE }
-        }
-        return TermId.VAL_UNIT while value == ComptimeVal.UNIT;
-        return pool.alloc_term(RawTermTag.VAL_OPT_NONE, ty.raw_u32()) while value == ComptimeVal.NULL_VAL;
-        if value.as_char() is ch? do {
-            return pool.alloc_term(RawTermTag.VAL_CHAR, ch);
-        }
-        if value.as_f64_bits() is bits? do {
-            return self.freeze_double(pool, bits);
-        }
-        if self.int_value(value) is n? do {
-            return self.freeze_int(pool, n);
-        }
-        if value.narrow_kind() is k? do {
-            let tag = k match {
-                6u8 => RawTermTag.VAL_F32,
-                7u8 => RawTermTag.VAL_F16,
-                8u8 => RawTermTag.VAL_BF16,
-                _ => return error ComptimeErr.InvalidValue,
-            }
-            return pool.alloc_term(tag, value.raw32());
-        }
-        return error ComptimeErr.EscapingReference while not value.is_arena_handle();
-        let obj = self.row(value)!;
-        let mut_ty = obj.ty;
-        var words = Vec<u32>.new();
-        let tag = obj.kind.raw match {
-            7u8 => return self.freeze_double(pool, self.bits64(value)!),
-            5u8 or 6u8 or 8u8 or 9u8 or 19u8 => {
-                words.push(obj.aux);
-                for i in 0usize..obj.width {
-                    words.push(self.data.get(obj.words + i).unwrap());
-                }
-                when {
-                    obj.kind == ArenaObjKind.BIT_VEC => RawTermTag.VAL_BITVEC,
-                    obj.kind == ArenaObjKind.DECIMAL_FLOAT => RawTermTag.VAL_DECIMAL,
-                    else => RawTermTag.VAL_INT_BIG,
-                }
-            },
-            10u8 => return pool.alloc_term(RawTermTag.VAL_STR, obj.aux),
-            25u8 => return pool.alloc_term(RawTermTag.VAL_SYMBOL, obj.aux),
-            26u8 => return pool.alloc_term(RawTermTag.VAL_FN_NULLARY, obj.aux),
-            11u8..=13u8 or 15u8 => {
-                words.push(mut_ty.raw_u32());
-                words.push(obj.aux);
-                words.push(obj.count.as(u32));
-                RawTermTag.VAL_NOMINAL
-            },
-            14u8 or 16u8 => {
-                return error ComptimeErr.InvalidValue while obj.width != obj.count;
-                words.push(obj.count.as(u32));
-                RawTermTag.VAL_RECORD
-            },
-            17u8 => {
-                words.push(mut_ty.raw_u32());
-                RawTermTag.VAL_OPT_SOME
-            },
-            18u8 => {
-                words.push(mut_ty.raw_u32());
-                if obj.aux == u32.MAX {
-                    RawTermTag.VAL_ERR_SUCCESS
-                } else {
-                    words.push(obj.aux);
-                    RawTermTag.VAL_ERR_LABEL
-                }
-            },
-            _ => return error ComptimeErr.EscapingReference,
-        }
-        for i in 0usize..obj.count {
-            if tag == RawTermTag.VAL_RECORD {
-                words.push(self.data.get(obj.words + i).unwrap());
-            }
-            let child = self.fields.get(obj.fields + i).unwrap();
-            let frozen = self.freeze(pool, child, mut_ty, depth + 1usize)!;
-            words.push(frozen.raw_u32());
-        }
-        pool.intern(tag, 0u32, words.as_slice())
+        var boundary = audit.Boundary<A, alloc>.new(pool, self);
+        boundary.term(ty, 0usize)!;
+        boundary.inspect(value, 0usize)!;
+        boundary.freeze(value, ty, 0usize)
     }
 }

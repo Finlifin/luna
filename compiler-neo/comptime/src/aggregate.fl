@@ -24,6 +24,17 @@ impl:aggregate Vm {
             let field? = found else { return error ComptimeErr.IndexOutOfBounds; }
             return self.unpack(field, i.ty);
         }
+        if op == 159u8 or op == 160u8 {
+            return error ComptimeErr.InvalidBody while tail.len() != 1usize;
+            var field = tail[0usize].*;
+            if op == 159u8 {
+                field = self.bit_operand(f, field)!.as(u32);
+            }
+            let path = [field];
+            let rhs = self.get(f, i.y)!;
+            self.slots.write_path(self.arena, self.pool.*, f.base + i.x.as(usize), path.as_slice(), rhs, self.budget.max_ref_path_depth.*)!;
+            return ComptimeVal.UNIT;
+        }
         if op == 31u8 {
             let rhs = self.get(f, i.x)!;
             self.slots.write_path(self.arena, self.pool.*, f.base + i.y.as(usize), tail, rhs, self.budget.max_ref_path_depth.*)!;

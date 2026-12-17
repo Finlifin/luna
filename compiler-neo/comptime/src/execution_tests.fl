@@ -482,3 +482,39 @@ test nested_windows_write_the_checked_location {
         std.panic.assert_eq(pool.data_of(value)'bitvec.as(i32), 0x8341u16'bitvec.as(i16).as(i32));
     }
 }
+
+test assign_index_updates_the_owner_and_checks_bounds {
+    var pool = SemanticPool<>.new();
+    let budget = VmBudget.default_budget();
+    for n in 0u64..2u64 {
+        var b = builder();
+        let t = ty(TermId.TY_U32);
+        let unit = ty(TermId.TY_UNIT);
+        let storage = ty(TermId.TY_ANY);
+        let owner =
+            b
+                .push_local(LocalMeta { name: SymId.EMPTY, ty: storage, is_mutable: true, is_comptime: true, is_param: false, is_env_param: false })
+                .unwrap();
+        let read = b.local_read(owner).unwrap();
+        let zero = b.push_expr(RawOp.LIT_U64, 0u64, t);
+        let list = [BodyOperand.expr(zero)];
+        let value = b.packet_expr(RawOp.ARRAY, .word(1u32), list.as_slice(), storage).unwrap();
+        let init = b.push_expr(RawOp.LET, pack2(owner.raw_u32(), value.raw_u32()), unit);
+        let num = b.push_expr(RawOp.LIT_U64, 42u64, t);
+        let index = b.push_expr(RawOp.LIT_U64, n, t);
+        let data = [BodyOperand.expr(index), .expr(num)];
+        let store = b.packet_expr(RawOp.ASSIGN_INDEX, .local(owner), data.as_slice(), unit).unwrap();
+        let result = b.binary(RawOp.INDEX, read, zero, t).unwrap();
+        let stmts = [init, store];
+        let root = b.block(stmts.as_slice(), result, t).unwrap();
+        let body = b.finish(root).unwrap();
+        for tier in 0usize..2usize {
+            let outcome = eval(pool.ref, body.ref, tier == 1usize, budget);
+            if n == 0u64 {
+                std.panic.assert_eq(pool.data_of(outcome.unwrap()), 42u32);
+            } else {
+                std.panic.assert(outcome matches error ComptimeErr.IndexOutOfBounds);
+            }
+        }
+    }
+}

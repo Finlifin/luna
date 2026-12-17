@@ -236,7 +236,7 @@ impl Vm {
             },
             20u8 => self.error_result(f, i, tail),
             233u8 or 234u8 => self.error_test(f, i),
-            18u8 or 31u8 or 45u8..=55u8 or 127u8..=129u8 or 158u8 => self.collection(f, i, tail),
+            18u8 or 31u8 or 45u8..=55u8 or 127u8..=129u8 or 158u8..=160u8 => self.collection(f, i, tail),
             118u8..=126u8 or 130u8..=132u8 or 134u8 or 137u8 => self.reflect(f, i, tail)#,
             140u8 or 141u8 => self.diagnostic(f, i, tail)#,
             142u8 or 143u8 => self.build(f, i, tail)#,

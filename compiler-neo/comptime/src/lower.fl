@@ -196,6 +196,16 @@ fn lower(b: *BodyIr<.A = A, .allocator = a>, id: ExprId) -> !ComptimeErr Step wh
             m,
         ) =>
             m match {
+                .store_index { local, index, value } => {
+                    i.x = local.raw_u32();
+                    i.y = value.raw_u32();
+                    other = index.raw_u32();
+                },
+                .store_field { local, field, value } => {
+                    i.x = local.raw_u32();
+                    i.y = value.raw_u32();
+                    other = field;
+                },
                 .index { value, index } => {
                     i.x = value.raw_u32();
                     i.y = index.raw_u32();

@@ -24,6 +24,13 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
                 tail.push(ty.core.raw_u32());
             },
             28u8 or 30u8 or 91u8 or 118u8..=126u8 or 142u8 or 157u8 => self.visit(y)#!,
+            159u8 or 160u8 => {
+                if op == 159u8 {
+                    self.visit(other)#!;
+                }
+                self.visit(y)#!;
+                tail.push(other);
+            },
             31u8 => {
                 self.visit(x)#!;
                 let n = inputs.len_usize() / 2usize;
