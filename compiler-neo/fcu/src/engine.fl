@@ -37,6 +37,19 @@ impl:epoch_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a: li
             modify(self) and read(message, .heap, .external) and write(.heap, .external) and kill(self.diags.buffer(), .heap, .external) and system(),
     {
         let diag = CompilerDiag<>.new(code, .error_sev, span, message);
+        self.report(diag);
+    }
+
+    pub fn report(*self, diag: CompilerDiag<>)
+    where
+        outcomes
+            modify(self, diag'cell)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and connect(diag'cell, self)
+                and kill(self.diags.buffer(), .heap, .external)
+                and system(),
+    {
         let guard = self.diag_lock.lock();
         self.diags.push(diag);
     }

@@ -100,14 +100,13 @@ impl DeclColumns {
         let owners = hir.owners_slice();
         for i in 0usize..owners.len() {
             let owner = owners[i].*;
-            let id =
-                self
-                    .add(
-                        .name = owner.name,
-                        .module = owner.module.raw_u32(),
-                        .exported = owner.visibility == Visibility.public,
-                        .transparent = owner.is_transparent_body,
-                    );
+
+            -- A transparent source item may be a constant, alias, or
+            -- constraint with no executable body. Only set_body can
+            -- publish a transparent BodyIr. Nested members are indexed
+            -- through their owners, outside the module export namespace.
+            let member = owner.lexical_parent.is_some() or owner.name == SymId.EMPTY;
+            let id = self.add(.name = owner.name, .module = owner.module.raw_u32(), .exported = owner.visibility == Visibility.public and not member);
             self.sources.set(self.local_index(id).unwrap(), DeclSource { file: file, owner: owner });
         }
         ExtraSlice.new(start, owners.len().as(u32)).unwrap()

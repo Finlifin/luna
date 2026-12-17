@@ -1,0 +1,97 @@
+{-
+    An input key selects an atomic 64-byte reference. The target is a
+    content-addressed .flimg whose header and import domains are checked
+    independently. A reference is published last, so interrupted writers
+    can leave at most an unreferenced immutable image.
+-}
+use fcu.Fcu;
+use flimg.FlimgErr;
+use flimg_writer.publish_image;
+use images.flimg_path;
+use luna_base.{Blake3Hasher, Digest256, PackageId}
+use std.prelude.*;
+
+fn reference(dir: str, key: Digest256) -> String<> {
+    let bytes = key.bytes;
+    let hex = crypto_hash.to_hex(bytes.as_slice());
+    std.fmt.format("{}/{}.ref", dir, hex.as_str())
+}
+
+fn checksum(inputs: Digest256, target: Digest256) -> Digest256 {
+    let a = inputs.bytes;
+    let b = target.bytes;
+    var hash = Blake3Hasher.new();
+    hash.write_str("luna.semantic.reference.v1");
+    hash.write_bytes(a.as_slice());
+    hash.write_bytes(b.as_slice());
+    hash.finish_256()
+}
+
+pub fn publish_cache_entry(fc: *Fcu<>, pkg: PackageId, dir: str, inputs: Digest256) -> !FlimgErr Digest256 {
+    std.fs.create_dir_all(dir)! {
+        _ => return error FlimgErr.IoFailed,
+    }
+    let target = fc.export_flimg(pkg, dir)!;
+    let path = reference(dir, inputs);
+    let key = target.bytes;
+    let check = checksum(inputs, target).bytes;
+    var bytes = Vec<u8>.with_capacity(64usize);
+    bytes.extend_from_slice(key.as_slice());
+    bytes.extend_from_slice(check.as_slice());
+    publish_image(path.as_str(), bytes.ref)!;
+    target
+}
+
+pub fn mount_cache_entry(fc: *Fcu<>, dir: str, inputs: Digest256) -> !FlimgErr ?Digest256
+where
+    outcomes
+        modify(fc)
+            and read(dir, .heap, .external)
+            and write(.heap, .external)
+            and kill(fc.mounted_images.buffer(), fc.pool, .heap, .external)
+            and system(),
+{
+    let index = reference(dir, inputs);
+    let bytes = std.fs.read_str(index.as_str())! {
+        .Os(2i64) => return null,
+        _ => return error FlimgErr.IoFailed,
+    }
+    return error FlimgErr.InvalidRecord while bytes.len() != 64usize;
+    var digest = Array<u8, 32usize>.from_repeat(0u8);
+    for i in 0usize..32usize {
+        digest[i].* = bytes[i].*;
+    }
+    let target = Digest256 { bytes: digest }
+    let check = checksum(inputs, target).bytes;
+    for i in 0usize..32usize {
+        return error FlimgErr.InvalidRecord while check[i].* != bytes[32usize + i].*;
+    }
+    let path = flimg_path(dir, target);
+    fc.mount_upstream_flimg(path.as_str(), target)!;
+    target
+}
+
+test cache_requires_the_exact_input_key_and_checked_reference {
+    let dir = std.fmt.format("/tmp/neo-cache-{}", std.process.id());
+    std.fs.create_dir(dir.as_str()).unwrap();
+    let machine = luna_base.TargetSpec.host_x86_64_linux();
+    var first = Fcu<>.new(machine);
+    let id = first.ref.decls.add();
+    std.panic.assert(first.ref.decls.set_signature(id, luna_pool.TermId.TY_U32));
+    let input = Digest256.ZERO;
+    let image = publish_cache_entry(first.ref, PackageId.new(0u16).unwrap(), dir.as_str(), input).unwrap();
+    var hot = Fcu<>.new(machine);
+    std.panic.assert(mount_cache_entry(hot.ref, dir.as_str(), checksum(input, image)).unwrap().is_none());
+    std.panic.assert_eq(mount_cache_entry(hot.ref, dir.as_str(), input).unwrap(), image);
+    std.panic.assert_eq(hot.signature(id).unwrap(), luna_pool.TermId.TY_U32);
+    let path = reference(dir.as_str(), input);
+    var bad = std.fs.read_str(path.as_str()).unwrap();
+    bad[12usize].* = bad[12usize].*.wrapping_add(1u8);
+    publish_image(path.as_str(), bad.ref).unwrap();
+    var rejected = Fcu<>.new(machine);
+    std.panic.assert(mount_cache_entry(rejected.ref, dir.as_str(), input) matches error FlimgErr.InvalidRecord);
+    std.panic.assert_eq(rejected.mounted_image_count(), 0usize);
+    std.fs.remove_file(path.as_str()).unwrap();
+    std.fs.remove_file(flimg_path(dir.as_str(), image).as_str()).unwrap();
+    std.fs.remove_dir(dir.as_str()).unwrap();
+}

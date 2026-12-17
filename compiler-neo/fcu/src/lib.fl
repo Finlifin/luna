@@ -32,3 +32,5 @@ pub use impl_index.{BLANKET, FrozenImplIndex, ImplEntry, ImplIndexBuilder, ImplP
 use concurrency_tests;
 use relocation_tests;
 pub use ready.ReadyRoot;
+
+pub use cache.{mount_cache_entry, publish_cache_entry}
