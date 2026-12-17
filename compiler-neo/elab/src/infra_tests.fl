@@ -535,3 +535,35 @@ test cross_file_default_argument_diagnostic_uses_the_callee_file {
     std.panic.assert(body matches error .UnknownName);
     std.panic.assert(offset > 70u32);
 }
+
+test dynamic_type_application_evaluates_argument_expressions_in_the_vm {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "struct Pair where L, R {} pub const Elements: pure comptime fn<T: Type> -> Type = .List'builtin; comptime fn Select() -> Type { let xs: Elements<Type> = [u8, i32]; var i: Integer = 1; Pair<.R = xs[0], .L = xs[i]> } typealias Chosen = Select();",
+            fc.ref.strings,
+        );
+    var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    input.sysroot_count = 1usize;
+    let result = registered_signature(fc.ref, input, "Chosen");
+    let p = fc.ref.pool;
+    std.panic.assert_eq(p.tag_of(result), RawTermTag.NOMINAL);
+    std.panic.assert_eq(p.extra_word(result, 2usize), TermId.TY_I32.raw_u32());
+    std.panic.assert_eq(p.extra_word(result, 3usize), TermId.TY_U8.raw_u32());
+}
+
+test dynamic_normal_form_application_retains_the_opaque_head {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "pub const Elements: pure comptime fn<T: Type> -> Type = .List'builtin; comptime fn Apply() -> Type { let t: Type = bool; Elements<t> } typealias Applied = Apply();",
+            fc.ref.strings,
+        );
+    var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    input.sysroot_count = 1usize;
+    let result = registered_signature(fc.ref, input, "Applied");
+    let p = fc.ref.pool;
+    std.panic.assert_eq(p.tag_of(result), RawTermTag.NORMAL_FORM_TYPE);
+    std.panic.assert_eq(p.extra_word(result, 0usize), input.decl(0usize).unwrap().raw_u32());
+    std.panic.assert_eq(p.extra_word(result, 2usize), TermId.TY_BOOL.raw_u32());
+}

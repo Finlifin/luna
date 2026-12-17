@@ -30,33 +30,42 @@ fn builtin_package(input: UnitInput) -> ?PackageId {
 
 -- Resolve the compiler symbol on the defining take-view. Reexports and
 -- aliases therefore cannot choose a different binding by spelling alone.
-fn compiler_symbol(input: UnitInput, id: DeclId) -> ?SymId {
-    let file = input.for_decl(id)?;
-    let pkg = file.hir.pkg.*;
-    if input.sysroot_count == 0usize {
-        return null while builtin_package(input) != pkg;
-    } else {
-        return null while pkg.index() >= input.sysroot_count;
-    }
-    let owner = file.owner(id)?;
+fn trusted(input: UnitInput, pkg: PackageId) -> bool {
+    return pkg.index() < input.sysroot_count while input.sysroot_count != 0usize;
+    builtin_package(input) == pkg
+}
+
+fn symbol_of(hir: *FileHir<>, owner: luna_hir.HirOwnerRecord) -> ?SymId {
     return null while owner.lexical_parent.is_some() or not (owner.item_tag matches .const_def or .typealias_def);
-    let hir = file.hir;
     let body = owner.body?;
     let view = hir.node(body)?.view?;
     return null while view.kind != .builtin_sym;
     hir.node(hir.child(body, 0usize)?)?.name
 }
 
+fn compiler_symbol(input: UnitInput, id: DeclId) -> ?SymId {
+    let file = input.for_decl(id)?;
+    return null while not trusted(input, file.hir.pkg.*);
+    symbol_of(file.hir, file.owner(id)?)
+}
+
 fn builtin_binding(fc: *Fcu<>, input: UnitInput, name: str) -> ?DeclId {
     let symbol = fc.strings.lookup(name)?;
     var found: ?DeclId = null;
-    let start = fc.decls.first_local();
-    let count = fc.decls.len();
+
+    -- Work at file granularity. A lookup needs no dense-table locks
+    -- and never walks declarations from an ordinary package.
+    let count = if input.files is files? do { files.len() } else { 1usize }
     for i in 0usize..count {
-        let id = DeclId.new(start + i.as(u32))?;
-        continue while compiler_symbol(input, id) != symbol;
-        return null while found.is_some();
-        found = id;
+        let file = if input.files is files? do { files[i] } else { input.hir }
+        continue while not trusted(input, file.pkg.*);
+        let range = if input.ranges is ranges? do { ranges[i].* } else { input.range }
+        let owners = file.owners_slice();
+        for j in 0usize..owners.len() {
+            continue while symbol_of(file, owners[j].*) != symbol;
+            return null while found.is_some();
+            found = DeclId.new(range.start + j.as(u32))?;
+        }
     }
     found
 }
