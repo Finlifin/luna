@@ -371,3 +371,44 @@ test error_rows_dispatch_and_preserve_label_identity {
         }
     }
 }
+
+fn signed_sum(tyid: TermId, x: i64, y: i64) -> BodyIr<> {
+    var b = builder();
+    let t = ty(tyid);
+    let lhs = b.push_expr(RawOp.LIT_I64, x'bitvec.as(u64), t);
+    let rhs = b.push_expr(RawOp.LIT_I64, y'bitvec.as(u64), t);
+    let sum = b.binary(RawOp.INT_ADD, lhs, rhs, t).unwrap();
+    b.finish(sum).unwrap()
+}
+
+test arbitrary_integer_width_and_sign_are_checked_before_freezing {
+    var pool = SemanticPool<>.new();
+    let i5 = pool.integer_type(5u16, true).unwrap();
+    let u5 = pool.integer_type(5u16, false).unwrap();
+    let i191 = pool.integer_type(191u16, true).unwrap();
+    let i190 = pool.integer_type(190u16, true).unwrap();
+    let u190 = pool.integer_type(190u16, false).unwrap();
+    let lower = signed_sum(i5, -15i64, -1i64);
+    let beyond = signed_sum(i5, -16i64, -1i64);
+    let carry = signed_sum(i5, 14i64, 2i64);
+    let positive = signed_sum(u5, 14i64, 2i64);
+    let negative = signed_sum(u5, 0i64, -1i64);
+    let wide = wide_product(i191);
+    let high = wide_product(i190);
+    let cap = wide_product(u190);
+    let budget = VmBudget.default_budget();
+    for tier in 0usize..2usize {
+        let bc = tier == 1usize;
+        let n = eval(pool.ref, lower.ref, bc, budget).unwrap();
+        let m = eval(pool.ref, positive.ref, bc, budget).unwrap();
+        std.panic.assert_eq(pool.data_of(n)'bitvec.as(i32), -16i32);
+        std.panic.assert_eq(pool.data_of(m), 16u32);
+        std.panic.assert(eval(pool.ref, beyond.ref, bc, budget) matches error ComptimeErr.IntegerOverflow);
+        std.panic.assert(eval(pool.ref, carry.ref, bc, budget) matches error ComptimeErr.IntegerOverflow);
+        std.panic.assert(eval(pool.ref, negative.ref, bc, budget) matches error ComptimeErr.IntegerOverflow);
+        std.panic.assert(eval(pool.ref, high.ref, bc, budget) matches error ComptimeErr.IntegerOverflow);
+        let exact = eval(pool.ref, wide.ref, bc, budget).unwrap();
+        std.panic.assert_eq(exact, eval(pool.ref, cap.ref, bc, budget).unwrap());
+        std.panic.assert_eq(pool.extra_word(exact, 6usize).unwrap(), 0x20000000u32);
+    }
+}

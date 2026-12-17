@@ -81,7 +81,9 @@ impl Vm {
 
     fn unpack(*self, v: ComptimeVal, ty: TermId) -> !ComptimeErr ComptimeVal {
         if v.as_term_id() is id? do {
-            return self.arena.thaw(self.pool.*, id, ty);
+            let value = self.arena.thaw(self.pool.*, id, ty)!;
+            return self.literal(value, ty) while self.extended(ty);
+            return value;
         }
         v
     }
@@ -184,8 +186,10 @@ impl Vm {
             4u8 => ComptimeVal.from_narrow(8u8, x).unwrap(),
             5u8 => ComptimeVal.from_narrow(6u8, x).unwrap(),
             6u8 => self.arena.float64(bits),
-            7u8 => self.arena.signed(bits'bitvec.as(i64), i.ty),
-            8u8 => self.arena.unsigned(bits, i.ty),
+            7u8 or 8u8 => {
+                let applied = if op == 7u8 { self.arena.signed(bits'bitvec.as(i64), i.ty)! } else { self.arena.unsigned(bits, i.ty)! }
+                self.literal(applied, i.ty)
+            },
             9u8 or 10u8 => self.arena.allocate(if op == 9u8 { ArenaObjKind.STR } else { ArenaObjKind.SYMBOL }, i.ty, x, 0usize, 0usize),
             11u8 or 15u8..=17u8 => {
                 let id? = TermId.from_raw(x) else { return error ComptimeErr.InvalidBody; }
@@ -197,7 +201,7 @@ impl Vm {
                     _ => .term(id),
                 }
                 let frozen? = constant.frozen(self.pool.*) else { return error ComptimeErr.InvalidValue; }
-                self.arena.thaw(self.pool.*, frozen.term(), i.ty)
+                self.unpack(ComptimeVal.from_term_id(frozen.term()), i.ty)
             },
             153u8 or 154u8 => self.syntax(f, i, tail),
             56u8 => self.capture(f, i, tail),

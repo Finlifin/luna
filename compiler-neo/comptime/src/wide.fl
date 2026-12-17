@@ -20,6 +20,21 @@ fn is_wide(v: ComptimeVal) -> bool {
 fn low(n: *BigInt<>) -> u64 = (n.magnitude_word(1usize)'bitvec ++ n.magnitude_word(0usize)'bitvec).as(u64);
 
 impl:wide Vm {
+    fn extended(*self, ty: TermId) -> bool {
+        return false while ty.raw_u32() < 64u32;
+        self.pool.*.integer_shape(ty).is_some()
+    }
+
+    fn literal(*self, v: ComptimeVal, ty: TermId) -> !ComptimeErr ComptimeVal {
+        let vector = self.pool.*.tag_of(ty) == RawTermTag.PRIMITIVE_BITVEC;
+        return v while not vector and not self.extended(ty);
+        let num = self.big(v)!;
+        if vector {
+            return error ComptimeErr.IntegerOverflow while num.is_negative() or num.bit_len() > self.pool.*.data_of(ty).as(usize);
+        }
+        self.store_number(num.ref, ty)
+    }
+
     fn big(*self, v: ComptimeVal) -> !ComptimeErr BigInt<> {
         if self.arena.int_value(v) is i? do {
             if i < 0i128 {
@@ -52,7 +67,8 @@ impl:wide Vm {
     }
 
     fn bits(*self, n: *BigInt<>, ty: TermId, width: usize) -> !ComptimeErr ComptimeVal {
-        return error ComptimeErr.InvalidValue while width == 0usize or width > u32.MAX.as(usize);
+        return error ComptimeErr.InvalidValue while width > u32.MAX.as(usize);
+        return self.arena.allocate(ArenaObjKind.BIT_VEC, ty, 0u32, 0usize, 0usize) while width == 0usize;
         let len = (width + 31usize) / 32usize;
         return error ComptimeErr.ArenaBudgetExhausted while len > (self.arena.limit.* - self.arena.live_bytes.*) / 4usize;
         let bits = APInt<>.from_int(width, n)! {
@@ -67,23 +83,28 @@ impl:wide Vm {
         }
         let len = n.bit_len();
         let neg = n.is_negative();
+        var kind = ArenaObjKind.BIG_INT;
+        if self.pool.*.integer_shape(ty) is shape? do {
+            let width = shape.width.as(usize);
+            return error ComptimeErr.IntegerOverflow while len > width or (neg and not shape.signed);
+            if shape.signed and len == width {
+                return error ComptimeErr.IntegerOverflow while not neg;
+                let fixed = APInt<>.from_int(width, n)! {
+                    _ => return error ComptimeErr.IntegerOverflow,
+                }
+                return error ComptimeErr.IntegerOverflow while not fixed.sign_bit();
+            }
+            if width == 128usize {
+                kind = if shape.signed { ArenaObjKind.BOXED_I128 } else { ArenaObjKind.BOXED_U128 }
+            }
+        } else {
+            return error ComptimeErr.IntegerOverflow while len > 64usize and ty != TermId.TY_INTEGER;
+        }
         if len <= 64usize {
             let v = low(n);
             return self.arena.unsigned(v, ty) while not neg;
             return self.arena.signed(i64.MIN, ty) while v == 0x8000000000000000u64;
             return self.arena.signed(-v.as(i64), ty) while v < 0x8000000000000000u64;
-        }
-        var kind = ArenaObjKind.BIG_INT;
-        if ty == TermId.TY_I128 or ty == TermId.TY_U128 {
-            let signed = ty == TermId.TY_I128;
-            return error ComptimeErr.IntegerOverflow while len > 128usize or (not signed and neg);
-            let fixed = APInt<>.from_int(128usize, n)! {
-                _ => return error ComptimeErr.IntegerOverflow,
-            }
-            return error ComptimeErr.IntegerOverflow while signed and fixed.sign_bit() != neg;
-            kind = if signed { ArenaObjKind.BOXED_I128 } else { ArenaObjKind.BOXED_U128 }
-        } else {
-            return error ComptimeErr.IntegerOverflow while ty != TermId.TY_INTEGER;
         }
         return error ComptimeErr.ArenaBudgetExhausted while n.limb_count() > 0x7fffffffu32.as(usize);
         let head = n.limb_count().as(u32) + if neg { 0x80000000u32 } else { 0u32 }
