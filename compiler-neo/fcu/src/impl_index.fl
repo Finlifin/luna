@@ -1,0 +1,178 @@
+{-
+    A builder is consumed on freeze. Sorting puts candidates for the
+    same bucket next to each other. The named partition has no entries
+    in the anonymous trait, blanket or inherent lookup paths.
+-}
+use luna_base.{DeclId, ExtraSlice, SymId}
+use luna_pool.TermId;
+use ordered_map.OrderedMap;
+use std.prelude.*;
+
+pub enum ImplPhase {
+    runtime,
+    compile_time,
+    two_phase,
+}
+
+derive Clone, Copy, Eq, Debug for ImplPhase;
+
+pub struct ImplEntry {
+    pub impl_decl: DeclId,
+    pub trait_decl: DeclId,
+    pub subject: TermId,
+    pub phase: ImplPhase,
+    pub priority: u32 = 0u32,
+    pub precision: u32 = 0u32,
+    pub params: u32 = 0u32,
+    pub args: ExtraSlice = ExtraSlice.EMPTY,
+    pub assoc_types: ExtraSlice = ExtraSlice.EMPTY,
+    pub constraints: ExtraSlice = ExtraSlice.EMPTY,
+    pub name: ?SymId = null,
+    pub inherent: bool = false,
+    pub lane: u8 = 0u8,
+}
+
+derive Clone, Copy, Eq, Debug for ImplEntry;
+
+-- A requirement either relates two terms or asks for a trait witness.
+pub enum ImplRequirement {
+    equal(TermId, TermId),
+    unequal(TermId, TermId),
+    satisfies(TermId, DeclId),
+}
+
+derive Clone, Copy, Eq, Debug for ImplRequirement;
+
+pub const BLANKET: u32 = u32.MAX;
+pub const NAMED: u32 = 0xFFFF_FFFEu32;
+const INHERENT: u32 = 0x8000_0000u32;
+
+fn bucket_key(key: u32, head: u32) -> u64 = (key'bitvec ++ head'bitvec).as(u64);
+
+struct Candidate {
+    head: u32,
+    entry: ImplEntry,
+}
+
+derive Clone, Copy for Candidate;
+
+impl Candidate {
+    fn key(self) -> u64 {
+        let e = self.entry;
+        return bucket_key(e.impl_decl.raw_u32(), NAMED) while e.name matches _?;
+        return bucket_key(0u32, INHERENT + self.head) while e.inherent;
+        bucket_key(e.trait_decl.raw_u32(), self.head)
+    }
+}
+
+pub struct ImplIndexBuilder {
+    candidates: Vec<Candidate>,
+    terms: Vec<TermId>,
+    obligations: Vec<ImplRequirement>,
+}
+
+pub struct FrozenImplIndex {
+    buckets: OrderedMap<u64, ExtraSlice>,
+    rows: Vec<Candidate>,
+    terms: Vec<TermId>,
+    obligations: Vec<ImplRequirement>,
+}
+
+impl ImplIndexBuilder {
+    pub fn new() -> Self {
+        Self { candidates: Vec<Candidate>.new(), terms: Vec<TermId>.new(), obligations: Vec<ImplRequirement>.new() }
+    }
+
+    pub fn terms(*self, values: Slice<TermId>) -> ExtraSlice
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.terms.buffer(), .heap) and system(),
+    {
+        let r = ExtraSlice.new(self.terms.len().as(u32), values.len().as(u32)).unwrap();
+        self.terms.extend_from_slice(values);
+        r
+    }
+
+    pub fn requirements(*self, values: Slice<ImplRequirement>) -> ExtraSlice
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.obligations.buffer(), .heap) and system(),
+    {
+        let r = ExtraSlice.new(self.obligations.len().as(u32), values.len().as(u32)).unwrap();
+        self.obligations.extend_from_slice(values);
+        r
+    }
+
+    pub fn add(*self, head: u32, e: ImplEntry) -> bool
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.candidates.buffer(), .heap) and system(),
+    {
+        return false while head > 255u32 and head != BLANKET or e.lane != 0u8;
+        return false while e.inherent and head == BLANKET;
+        return false while e.args.end_usize() > self.terms.len()
+            or e.assoc_types.end_usize() > self.terms.len()
+            or e.constraints.end_usize() > self.obligations.len();
+        self.candidates.push(Candidate { head: head, entry: e });
+        true
+    }
+
+    pub fn freeze(self) -> FrozenImplIndex {
+        let ImplIndexBuilder { candidates, terms, obligations } = self;
+        var rows = candidates;
+        rows
+            .as_slice()
+            .sort_by(
+                |x, y|
+                    do {
+                        let a = x.*;
+                        let b = y.*;
+                        let k = a.key();
+                        let l = b.key();
+                        when {
+                            k != l => k.cmp(l.ref),
+                            a.entry.precision != b.entry.precision => b.entry.precision.cmp(a.entry.precision.ref),
+                            a.entry.priority != b.entry.priority => b.entry.priority.cmp(a.entry.priority.ref),
+                            else => a.entry.impl_decl.cmp(b.entry.impl_decl.ref),
+                        }
+                    },
+            );
+        var buckets = OrderedMap<u64, ExtraSlice>.new();
+        var i = 0usize;
+        while i < rows.len() {
+            let key = rows.get(i).unwrap().key();
+            let start = i;
+            while i < rows.len() and rows.get(i).unwrap().key() == key {
+                i += 1usize;
+            }
+            let _ = buckets.insert(key, ExtraSlice.new(start.as(u32), (i - start).as(u32)).unwrap());
+        }
+        FrozenImplIndex { buckets: buckets, rows: rows, terms: terms, obligations: obligations }
+    }
+}
+
+impl FrozenImplIndex {
+    pub fn new() -> Self = ImplIndexBuilder.new().freeze();
+    pub fn len(*self) -> usize = self.rows.len();
+
+    pub fn bucket(*self, trait_decl: DeclId, head: u32) -> ExtraSlice {
+        return ExtraSlice.EMPTY while head > 255u32 and head != BLANKET;
+        self.buckets.get(bucket_key(trait_decl.raw_u32(), head)).unwrap_or(ExtraSlice.EMPTY)
+    }
+
+    pub fn blanket(*self, trait_decl: DeclId) -> ExtraSlice = self.bucket(trait_decl, BLANKET);
+
+    pub fn inherent(*self, head: u32) -> ExtraSlice {
+        return ExtraSlice.EMPTY while head > 255u32;
+        self.buckets.get(bucket_key(0u32, INHERENT + head)).unwrap_or(ExtraSlice.EMPTY)
+    }
+
+    pub fn named(*self, decl: DeclId) -> ExtraSlice {
+        self.buckets.get(bucket_key(decl.raw_u32(), NAMED)).unwrap_or(ExtraSlice.EMPTY)
+    }
+
+    pub fn entry(*self, index: usize) -> ?ImplEntry {
+        let row? = self.rows.get(index) else { return null; }
+        row.entry
+    }
+
+    pub fn term(*self, index: usize) -> ?TermId = self.terms.get(index);
+    pub fn requirement(*self, index: usize) -> ?ImplRequirement = self.obligations.get(index);
+}

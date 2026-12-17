@@ -1,7 +1,8 @@
 use anal_unit.AnalUnit;
-use fcu.{Fcu, InFlightGuard, PerThread}
+use fcu.{Fcu, PerThread}
 use flimg.{FlimgSectionId, FlimgSectionWriter}
 use luna_base.TargetSpec;
+use slot.{InFlightGuard, UnitState}
 use std.prelude.*;
 use verify_summary.{FnVerificationSummary, VerifyFlags}
 
@@ -21,6 +22,188 @@ test fcu_pod_layouts_and_linear_guards {
     let fcu = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let pt = PerThread<fcu.ref>.new(0u8);
     std.panic.assert_eq(pt.tid, 0u8);
-    let guard = InFlightGuard<fcu.ref>.begin(AnalUnit.new(2u16, 7u32), 1u64);
-    guard.publish_done(0u32);
+    let guard = InFlightGuard<fcu.ref>.begin(AnalUnit.new(2u16, 7u32), 1u8)! {
+        _ => std.panic.panic("claim"),
+    }
+    std.panic.assert(guard.publish_done(0u32));
+    std.panic.assert_eq(fcu.ref.units.status(AnalUnit.new(2u16, 7u32)), UnitState.done);
+}
+
+use anal_unit.AnalUnitKind;
+use dep_graph.Observation;
+use flimg.FlimgErr;
+use images.flimg_path;
+use luna_base.{DeclId, Digest128, ExtraSlice, PackageId}
+use luna_pool.{TermId, TypeLayout}
+use slot.QueryErr;
+use verify_summary.SummaryErr;
+
+test guard_refuses_conflicting_claims {
+    let fcu = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let unit = AnalUnit.of(.fn_body, 2u32);
+    let guard = InFlightGuard<fcu.ref>.begin(unit, 1u8)! {
+        _ => std.panic.panic("first claim"),
+    }
+    InFlightGuard<fcu.ref>.begin(unit, 2u8) match {
+        unexpected! => {
+            let _ = unexpected.poison();
+            std.panic.panic("stolen");
+        },
+        error e => std.panic.assert_eq(e, QueryErr.Busy),
+    }
+    std.panic.assert(guard.poison());
+    std.panic.assert_eq(fcu.ref.units.status(unit), UnitState.poisoned);
+}
+
+test distinct_rows_and_summary_slices {
+    let fcu = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let values = [2u32, 3u32, 2u32, 3u32];
+    let rows = values.as_slice();
+    let wrong = FnVerificationSummary.new(TermId.VAL_EMPTY_EFFECT_ROW, TermId.VAL_EMPTY_ERROR_ROW);
+    std.panic.assert(wrong.seal(fcu.ref.pool, rows) matches error SummaryErr.InvalidRow);
+    var cert = FnVerificationSummary.new(TermId.VAL_EMPTY_ERROR_ROW, TermId.VAL_EMPTY_EFFECT_ROW);
+    cert.footprint = ExtraSlice.new(0u32, 2u32).unwrap();
+    let a = cert.seal(fcu.ref.pool, rows).unwrap();
+    cert.footprint = ExtraSlice.new(2u32, 2u32).unwrap();
+    let b = cert.seal(fcu.ref.pool, rows).unwrap();
+    std.panic.assert_eq(a.summary_hash, b.summary_hash);
+    cert.footprint = ExtraSlice.new(1u32, 2u32).unwrap();
+    let c = cert.seal(fcu.ref.pool, rows).unwrap();
+    std.panic.assert(a.summary_hash != c.summary_hash);
+    cert.footprint = ExtraSlice.new(3u32, 2u32).unwrap();
+    std.panic.assert(cert.seal(fcu.ref.pool, rows) matches error SummaryErr.InvalidRange);
+}
+
+fn publish_declarations(dir: str) -> !FlimgErr void {
+    let sig = TermId.TY_I32;
+    let fields = [TermId.TY_U8, sig];
+    let offsets = [0u64, 4u64];
+    let target = TargetSpec.host_x86_64_linux();
+    let caller = AnalUnit.of(.fn_body, 1u32);
+    let key = do {
+        var original = Fcu<>.new(target);
+        let name = original.ref.strings.intern("Payload")! {
+            _ => return error FlimgErr.InvalidRecord,
+        }
+        let owner = original.ref.decls.add(.name = name, .exported = true);
+        let item = original.ref.decls.add();
+        std.panic.assert(original.ref.decls.set_signature(owner, sig));
+        std.panic.assert(original.ref.decls.set_fields(owner, fields.as_slice()));
+        let items = [item];
+        std.panic.assert(original.ref.decls.set_associated(owner, items.as_slice()));
+        let layout = TypeLayout { size: 8u64, align: 4u32, niche: .none, fields: ExtraSlice.new(0u32, 2u32).unwrap(), is_zst: false }
+        std.panic.assert(original.ref.decls.set_layout(owner, layout, offsets.as_slice()));
+        let mut_ref = original.ref;
+        var pt = PerThread<mut_ref>.new(0u8);
+        let _ =
+            pt
+                .ensure_unit(
+                    caller,
+                    |p, _u|
+                        do {
+                            let s? = p.ensure_decl_sig(owner) else { return error QueryErr.Failed; }
+                            UnitResult { handle: s.raw_u32(), digest: Digest128.hash_str("caller") }
+                        },
+                )
+                .unwrap();
+        original.export_flimg(PackageId.new(0u16).unwrap(), dir)!
+    }
+    let path = flimg_path(dir, key);
+    var current = Fcu<>.new(target);
+    std.panic.assert(current.mount_upstream_flimg(path.as_str(), Digest256.blake3_str("other")) matches error FlimgErr.PackageMerkleMismatch);
+    std.panic.assert_eq(current.mounted_image_count(), 0usize);
+    current.mount_upstream_flimg(path.as_str(), key)!;
+    current.mount_upstream_flimg(path.as_str(), key)!;
+    std.panic.assert_eq(current.mounted_image_count(), 1usize);
+    let img = current.image(128u8).unwrap();
+    let owner? = img.lookup_export(0u32, "Payload")! else { return error FlimgErr.InvalidHandle; }
+    let child = current.associated(owner, 0usize)!;
+    std.panic.assert_eq(child, DeclId.new(1u32).unwrap());
+    let core = current.signature(owner)!;
+    std.panic.assert_eq(core, sig);
+    std.panic.assert_eq(current.field_count(owner), 2usize);
+    std.panic.assert_eq(current.field_type(owner, 1usize), sig);
+    let layout? = current.layout(owner)! else { return error FlimgErr.InvalidRecord; }
+    std.panic.assert_eq(layout.size, 8u64);
+    let offset = img.layout_offset(0u32, 1usize)!;
+    std.panic.assert_eq(offset, 4u64);
+    let range? = img.dependency_range(caller)! else { return error FlimgErr.InvalidRecord; }
+    std.panic.assert_eq(range.len, 1u32);
+    let dep = img.dependency(range.start_usize())!;
+    std.panic.assert_eq(dep.dependee.kind, DependeeKind.decl_sig);
+    std.panic.assert_eq(current.ref.decls.add().raw_u32(), 2u32);
+    std.fs.remove_file(path.as_str())! {
+        _ => return error FlimgErr.IoFailed,
+    }
+}
+
+use anal_unit.DependeeKind;
+use luna_base.Digest256;
+use slot.UnitResult;
+
+test fcu_mapped_metadata_and_edges {
+    let dir = std.fmt.format("/tmp/luna-fcu-{}", std.process.id());
+    std.fs.create_dir(dir.as_str())! {
+        _ => std.panic.panic("mkdir"),
+    }
+    publish_declarations(dir.as_str())! {
+        _ => std.panic.panic("publish declarations"),
+    }
+    std.fs.remove_dir(dir.as_str())! {
+        _ => std.panic.panic("rmdir"),
+    }
+}
+
+use impl_index.{BLANKET, ImplEntry, ImplIndexBuilder}
+use luna_base.SymId;
+use std.mem.ArenaAllocator;
+
+test bucket_partitions_and_freeze_order {
+    var index = ImplIndexBuilder.new();
+    let id = DeclId.new(1u32).unwrap();
+    var e = ImplEntry { impl_decl: DeclId.new(2u32).unwrap(), trait_decl: id, subject: TermId.TY_U8, phase: .runtime }
+    std.panic.assert(index.add(BLANKET, e));
+    for i in 3u32..6u32 {
+        e.impl_decl = DeclId.new(i).unwrap();
+        e.priority = i;
+        e.precision = if i == 5u32 { 1u32 } else { 2u32 }
+        std.panic.assert(index.add(0u32, e));
+    }
+    e.impl_decl = DeclId.new(6u32).unwrap();
+    e.inherent = true;
+    std.panic.assert(index.add(0u32, e));
+    e.impl_decl = DeclId.new(7u32).unwrap();
+    e.inherent = false;
+    e.name = SymId.new(3u32);
+    std.panic.assert(index.add(0u32, e));
+    let frozen = index.freeze();
+    let group = frozen.bucket(id, 0u32);
+    std.panic.assert_eq(group.len, 3u32);
+    std.panic.assert_eq(frozen.entry(group.start_usize()).unwrap().impl_decl.raw_u32(), 4u32);
+    std.panic.assert_eq(frozen.entry(group.start_usize() + 1usize).unwrap().impl_decl.raw_u32(), 3u32);
+    std.panic.assert_eq(frozen.entry(group.start_usize() + 2usize).unwrap().impl_decl.raw_u32(), 5u32);
+    std.panic.assert_eq(frozen.blanket(id).len, 1u32);
+    std.panic.assert_eq(frozen.inherent(0u32).len, 1u32);
+    std.panic.assert_eq(frozen.named(e.impl_decl).len, 1u32);
+}
+
+test arena_backed_mounted_pool {
+    let path = std.fmt.format("/tmp/luna-arena-{}.flimg", std.process.id());
+    let target = TargetSpec.host_x86_64_linux();
+    var arena = ArenaAllocator<>.new();
+    let digest = do {
+        var producer = Fcu<.A = ArenaAllocator<>, .allocator = arena.ref>.new(target).unwrap();
+        let decl = producer.ref.decls.add();
+        std.panic.assert(producer.ref.decls.set_signature(decl, TermId.TY_BOOL));
+        producer.export_flimg(PackageId.new(1u16).unwrap(), path.as_str()).unwrap()
+    }
+    var consumer = Fcu<.A = ArenaAllocator<>, .allocator = arena.ref>.new(target).unwrap();
+    consumer.mount_upstream_flimg(path.as_str(), digest)! {
+        _ => std.panic.panic("mount arena"),
+    }
+    let sig = consumer.signature(DeclId.new(0u32).unwrap()).unwrap();
+    std.panic.assert_eq(sig, TermId.TY_BOOL);
+    std.fs.remove_file(path.as_str())! {
+        _ => std.panic.panic("cleanup"),
+    }
 }

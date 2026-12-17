@@ -1,0 +1,163 @@
+{-
+    A contending worker publishes its current stack and desired unit
+    under one condition-variable lock. Walking the owners also expands
+    intra-worker calls between wait sites. The last worker closing a
+    cycle fails all participants and publishes one rotated diagnostic.
+-}
+use anal_unit.AnalUnit;
+use luna_base.{CompilerDiag, DiagCode, DiagSpan}
+use slot.{QueryErr, UnitSlot, UnitTable, decode, epoch, owner, state}
+use source_map.FileId;
+use std.prelude.*;
+use std.sync.{Condvar, Mutex}
+
+struct Blocked {
+    tid: u8,
+    wanted: AnalUnit,
+    stack: Vec<AnalUnit>,
+}
+
+pub struct WaitGraph {
+    lock: Mutex<u8>,
+    ready: Condvar,
+    blocked: Vec<Blocked>,
+    cycles: Vec<Vec<AnalUnit>>,
+    emitted: usize = 0usize,
+}
+
+fn rotate(path: *Vec<AnalUnit>) -> Vec<AnalUnit> {
+    var first = 0usize;
+    for i in 1usize..path.len() {
+        if path.get(i).unwrap() < path.get(first).unwrap() {
+            first = i;
+        }
+    }
+    var out = Vec<AnalUnit>.with_capacity(path.len());
+    for i in 0usize..path.len() {
+        out.push(path.get((i + first) % path.len()).unwrap());
+    }
+    out
+}
+
+impl WaitGraph {
+    pub fn new() -> Self {
+        Self { lock: Mutex<u8>.new(0u8), ready: Condvar.new(), blocked: Vec<Blocked>.new(), cycles: Vec<Vec<AnalUnit>>.new() }
+    }
+
+    fn wake(*self) {
+        let guard = self.lock.lock();
+        self.ready.notify_all();
+    }
+
+    fn locate(*self, tid: u8) -> ?usize {
+        for i in 0usize..self.blocked.len() {
+            return i while self.blocked[i].tid.* == tid;
+        }
+        null
+    }
+
+    fn trace(*self, units: *UnitTable, tid: u8, target: AnalUnit) -> ?Vec<AnalUnit> {
+        var next = target;
+        var path = Vec<AnalUnit>.new();
+        for _ in 0usize..self.blocked.len() {
+            let slot? = units.lookup(next) else { return null; }
+            let word = slot.load();
+            return null while decode(word) != .in_progress;
+            let who = owner(word);
+            let pos? = self.locate(who) else { return null; }
+            let edge = self.blocked[pos];
+            var found = false;
+            for j in 0usize..edge.stack.len() {
+                let u = edge.stack.get(j).unwrap();
+                if u == next {
+                    found = true;
+                }
+                if found {
+                    path.push(u);
+                }
+            }
+            return null while not found;
+            return rotate(path.ref) while who == tid;
+            next = edge.wanted.*;
+        }
+        null
+    }
+
+    fn fail_cycle(*self, units: *UnitTable, path: Vec<AnalUnit>) {
+        for i in 0usize..path.len() {
+            let slot = units.lookup(path.get(i).unwrap()).unwrap();
+            let word = slot.load();
+            slot.word.store(state(3u3, epoch(word), 0u32), .release);
+        }
+        self.cycles.push(path);
+        self.ready.notify_all();
+    }
+
+    fn wait(*self, units: *UnitTable, tid: u8, stack: Slice<AnalUnit>, target: AnalUnit, slot: *UnitSlot, word: u64) -> !QueryErr void {
+        let waiting = self.subscribe(units, tid, stack, target, slot, word)!;
+        return while not waiting;
+
+        -- Publication between subscription and parking is seen by the
+        -- predicate after reacquiring the same condition-variable lock.
+        let held = self.ready.wait_while(self.lock.lock(), |_lock| slot.status() == .in_progress);
+        let _ = self.blocked.swap_remove(self.locate(tid).unwrap());
+    }
+
+    fn subscribe(*self, units: *UnitTable, tid: u8, stack: Slice<AnalUnit>, target: AnalUnit, slot: *UnitSlot, word: u64) -> !QueryErr bool {
+        let guard = self.lock.lock();
+        return error QueryErr.InvalidUnit while self.locate(tid) matches _?;
+
+        -- A manual guard held outside this stack is not reentrant.
+        if owner(word) == tid {
+            var found = false;
+            for i in 0usize..stack.len() {
+                if stack[i].* == target {
+                    found = true;
+                }
+            }
+            return error QueryErr.Busy while not found;
+        }
+        return false while not slot.subscribe(word);
+        var frames = Vec<AnalUnit>.new();
+        frames.extend_from_slice(stack);
+        self.blocked.push(Blocked { tid: tid, wanted: target, stack: frames });
+        if self.trace(units, tid, target) is path? do {
+            self.fail_cycle(units, path);
+            let _ = self.blocked.pop();
+            return error QueryErr.Cycle;
+        }
+        true
+    }
+
+    pub fn cycle_count(*self) -> usize {
+        let guard = self.lock.lock();
+        self.cycles.len()
+    }
+
+    pub fn cycle(*self, i: usize) -> ?Vec<AnalUnit> {
+        let guard = self.lock.lock();
+        let path? = self.cycles.get_ref(i) else { return null; }
+        var out = Vec<AnalUnit>.new();
+        out.extend_from_slice(path.as_slice());
+        out
+    }
+
+    fn diagnostics(*self) -> Vec<CompilerDiag<>> {
+        let guard = self.lock.lock();
+        var result = Vec<CompilerDiag<>>.new();
+        for i in self.emitted.*..self.cycles.len() {
+            let path = self.cycles[i];
+            let key = path.get(0usize).unwrap();
+            let span = DiagSpan { file: FileId.from_raw(0u32).unwrap(), start: key.id, len: 0u32, expansion: null }
+            var diag = CompilerDiag<>.new(DiagCode.new(4201u16), .error_sev, span, "cyclic analysis dependency");
+            for j in 0usize..path.len() {
+                let elem = path.get(j).unwrap();
+                let note = std.fmt.format("unit {}.{}.{}", elem.kind, elem.sub, elem.id);
+                diag.ref.notes.push(note);
+            }
+            result.push(diag);
+        }
+        self.emitted.* = self.cycles.len();
+        result
+    }
+}

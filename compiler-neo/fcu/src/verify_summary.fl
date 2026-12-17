@@ -9,7 +9,7 @@
     - 错误行 `error_row` 与效应行 `effect_row` 严格分离（`AGENTS.md` §5）。
 -}
 use luna_base.{Digest128, ExtraSlice}
-use luna_pool.TermId;
+use luna_pool.{RawTermTag, TermId}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -99,3 +99,116 @@ impl Copy for FnVerificationSummary {}
 impl Send for FnVerificationSummary {}
 
 impl Sync for FnVerificationSummary {}
+
+use luna_base.Blake3Hasher;
+use luna_pool.SemanticPool;
+use std.mem.Allocator;
+
+impl VerifyFlags {
+    pub pure fn bits(self) -> u32 = self'bitvec.as(u32);
+
+    pub pure fn from_bits(value: u32) -> Self {
+        Self {
+            is_pure: value'bitvec[0..1].as(u1) != 0u1,
+            is_unsafe: value'bitvec[1..2].as(u1) != 0u1,
+            is_spec: value'bitvec[2..3].as(u1) != 0u1,
+            has_text_provenance: value'bitvec[3..4].as(u1) != 0u1,
+            terminates: value'bitvec[4..5].as(u1) != 0u1,
+            no_trap_or_unwind: value'bitvec[5..6].as(u1) != 0u1,
+            no_free: value'bitvec[6..7].as(u1) != 0u1,
+            no_sync: value'bitvec[7..8].as(u1) != 0u1,
+            may_abort_oom: value'bitvec[8..9].as(u1) != 0u1,
+            has_non_direct_effect: value'bitvec[9..10].as(u1) != 0u1,
+            has_dynamic_call: value'bitvec[10..11].as(u1) != 0u1,
+            conservative_fallback: value'bitvec[11..12].as(u1) != 0u1,
+            affine_once_verified: value'bitvec[12..13].as(u1) != 0u1,
+            needs_drop_glue: value'bitvec[13..14].as(u1) != 0u1,
+            has_drop_across_unwind: value'bitvec[14..15].as(u1) != 0u1,
+            _reserved: value'bitvec[15..32].as(u17),
+        }
+    }
+}
+
+pub enum SummaryErr {
+    InvalidRow,
+    InvalidRange,
+}
+
+derive Clone, Copy, Eq, Debug for SummaryErr;
+
+impl FnVerificationSummary {
+    pub fn new(error_row: TermId, effect_row: TermId) -> Self {
+        Self {
+            summary_hash: Digest128.ZERO,
+            flags: VerifyFlags.from_bits(0u32),
+            safety: 0u8,
+            purity: 0u8,
+            memory_effect: 0u8,
+            contract_boundary: 0u8,
+            stack_bytes: 0u32,
+            stack_bound_kind: 0u8,
+            _pad0: [0u8, 0u8, 0u8],
+            error_row: error_row,
+            effect_row: effect_row,
+            footprint: ExtraSlice.EMPTY,
+            reachability: ExtraSlice.EMPTY,
+            param_contracts: ExtraSlice.EMPTY,
+            cleanup_sites: ExtraSlice.EMPTY,
+            flow_elisions: ExtraSlice.EMPTY,
+            text_regions: ExtraSlice.EMPTY,
+            callsite_behaviors: ExtraSlice.EMPTY,
+        }
+    }
+
+    pub fn range(self, index: usize) -> ?ExtraSlice {
+        index match {
+            0usize => self.footprint,
+            1usize => self.reachability,
+            2usize => self.param_contracts,
+            3usize => self.cleanup_sites,
+            4usize => self.flow_elisions,
+            5usize => self.text_regions,
+            6usize => self.callsite_behaviors,
+            _ => null,
+        }
+    }
+
+    pub fn words(self, extra: Slice<u32>, index: usize) -> &extra ?Slice<u32> {
+        let span? = self.range(index) else { return null; }
+        extra.slice(span.start_usize(), span.end_usize())
+    }
+
+    fn attributes(self) -> u32 {
+        self.safety.as(u32) + self.purity.as(u32) * 256u32 + self.memory_effect.as(u32) * 65536u32 + self.contract_boundary.as(u32) * 16777216u32
+    }
+
+    -- Fingerprint semantic row contents and the seven delimited payloads.
+    -- Allocation offsets, process-local lanes and padding are irrelevant.
+    pub fn seal(
+        self,
+        pool: *SemanticPool<.A = A, .allocator = alloc>,
+        extra: Slice<u32>,
+    ) -> !SummaryErr Self where A :- Allocator, quote alloc: lift *A {
+        return error SummaryErr.InvalidRow while not pool.contains(self.error_row) or not pool.contains(self.effect_row);
+        return error SummaryErr.InvalidRow while pool.tag_of(self.error_row) != RawTermTag.ERROR_ROW
+            or pool.tag_of(self.effect_row) != RawTermTag.EFFECT_ROW;
+        var hash = Blake3Hasher.new();
+        hash.write_str("FLIM4.fn-summary");
+        hash.write_u32(self.flags.bits());
+        hash.write_u32(self.attributes());
+        hash.write_u32(self.stack_bytes);
+        hash.write_u32(self.stack_bound_kind.as(u32));
+        hash.write_u64(pool.content_hash(self.error_row));
+        hash.write_u64(pool.content_hash(self.effect_row));
+        for i in 0usize..7usize {
+            let data? = self.words(extra, i) else { return error SummaryErr.InvalidRange; }
+            hash.write_u32(data.len().as(u32));
+            for j in 0usize..data.len() {
+                hash.write_u32(data[j].*);
+            }
+        }
+        var result = self;
+        result.summary_hash = hash.finish_128();
+        result
+    }
+}

@@ -1,0 +1,215 @@
+{-
+    One execution path for serial and pooled workers. The winner alone
+    can publish, and only a contended slot enters WaitGraph. New epochs
+    and diagnostic collection run at the scheduler's quiescent barrier.
+-}
+use anal_unit.{AnalUnit, AnalUnitKind}
+use dep_graph.{Dependee, Observation}
+use fcu.{Fcu, PerThread}
+use luna_base.{Blake3Hasher, CompilerDiag, DeclId, DiagCode, DiagSpan, sort_diagnostics}
+use luna_pool.TermId;
+use slot.{InFlightGuard, QueryErr, UnitResult, decode}
+use source_map.SourceMap;
+use std.mem.Allocator;
+use std.prelude.*;
+use verify_summary.FnVerificationSummary;
+
+impl:epoch_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
+    pub fn verify_or_invalidate(*self, unit: AnalUnit, changed_inputs: Slice<Observation>) -> bool {
+        let slot? = self.units.lookup(unit) else { return false; }
+        return true while slot.status() == .done and self.deps.verify_or_invalidate(unit, changed_inputs);
+        let _ = slot.reset();
+        false
+    }
+
+    pub fn emit_diagnostic(*self, code: DiagCode, span: DiagSpan, message: str)
+    where
+        outcomes
+            modify(self) and read(message, .heap, .external) and write(.heap, .external) and kill(self.diags.buffer(), .heap, .external) and system(),
+    {
+        let diag = CompilerDiag<>.new(code, .error_sev, span, message);
+        let guard = self.diag_lock.lock();
+        self.diags.push(diag);
+    }
+
+    pub fn take_diagnostics(*self) -> DiagnosticBatch
+    where
+        outcomes modify(self) and read(.heap, .external) and write(.heap, .external) and kill(self.diags.buffer(), .heap, .external) and system(),
+    {
+        let guard = self.diag_lock.lock();
+        var result = self.wait_graph.diagnostics();
+        while self.diags.pop() is diag? do {
+            result.push(diag);
+        }
+        DiagnosticBatch { items: result }
+    }
+}
+
+pub struct DiagnosticBatch {
+    items: Vec<CompilerDiag<>>,
+}
+
+impl DiagnosticBatch {
+    pub fn sorted(self, sources: *SourceMap<>) -> Vec<CompilerDiag<>> {
+        var result = self.items;
+
+        -- Base sorting is stable. Give identical source keys and codes
+        -- a deterministic secondary order before applying that sort.
+        result.as_slice().sort_by(|a, b| tie_order(a, b));
+        sort_diagnostics(result.as_slice(), sources);
+        result
+    }
+}
+
+fn tie_order(a: *CompilerDiag<>, b: *CompilerDiag<>) -> Order {
+    let message = a.message.cmp_ref(b.message);
+    message match {
+        .equal => {},
+        .less => return .less,
+        .greater => return .greater,
+    }
+    let n = a.notes.len();
+    let m = b.notes.len();
+    for i in 0usize..n.min(m) {
+        let note = a.notes[i].cmp_ref(b.notes[i]);
+        note match {
+            .equal => {},
+            .less => return .less,
+            .greater => return .greater,
+        }
+    }
+    n.cmp(m.ref)
+}
+
+impl:queries PerThread<fcu> where quote fcu: *Fcu {
+    pub spec fn scratch(*self) -> MemoryView = union_view(self.stack.buffer(), self.observed.buffer());
+
+    pub fn observe(*self, input: Observation)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.observed.buffer(), .heap) and system(),
+    {
+        if self.active_unit.* matches _? {
+            self.observed.push(input);
+        }
+    }
+
+    fn finish(*self, unit: AnalUnit, mark: usize, guard: InFlightGuard<fcu>, answer: !QueryErr UnitResult) -> !QueryErr UnitResult {
+        let _ = self.stack.pop();
+        self.active_unit.* = self.stack.get(self.stack.len().wrapping_sub(1usize));
+        answer match {
+            value! => {
+                -- A provider cannot swallow a detected cycle and commit
+                -- speculative edges after the slot was failed globally.
+                if fcu.units.status(unit) != .in_progress {
+                    let _ = guard.publish_failed();
+                    self.observed.truncate(mark);
+                    return error QueryErr.Cycle;
+                }
+                let all = self.observed.as_slice();
+                let inputs = all.subslice_from(mark).unwrap();
+                fcu.deps.publish(unit, inputs);
+                self.observed.truncate(mark);
+                let ok = guard.publish_done(value.handle, .digest = value.digest);
+                return error QueryErr.Cycle while not ok;
+                value
+            },
+            error e => {
+                self.observed.truncate(mark);
+                let _ = e match {
+                    .Failed or .InvalidUnit => guard.publish_failed(),
+                    .Poisoned => guard.poison(),
+                    _ => guard.transitive_fail(),
+                }
+                error e
+            },
+        }
+    }
+
+    fn dispatch(
+        *self,
+        unit: AnalUnit,
+        compute: %c fn(*PerThread<fcu>, AnalUnit) -> !QueryErr UnitResult,
+    ) -> !QueryErr UnitResult where c: Type.vars.Closure {
+        return error QueryErr.InvalidUnit while unit.kind >= 24u16 or self.tid.* >= 128u8;
+        let slot = fcu.units.at(unit);
+        while true {
+            let observed = slot.load();
+            decode(observed) match {
+                .unstarted => {
+                    let fresh? = slot.claim(observed, self.tid.*) else { continue; }
+                    let guard = InFlightGuard<fcu>.claimed(unit, slot, fresh);
+                    let mark = self.observed.len();
+                    self.stack.push(unit);
+                    self.active_unit.* = unit;
+                    let result = compute(self, unit);
+                    return self.finish(unit, mark, guard, result);
+                },
+                .in_progress => fcu.wait_graph.wait(fcu.units, self.tid.*, self.stack.as_slice(), unit, slot, observed)!,
+                _ => return slot.result(observed),
+            }
+        }
+    }
+
+    pub fn ensure_unit(*self, unit: AnalUnit, compute: %c fn(*PerThread<fcu>, AnalUnit) -> !QueryErr UnitResult) -> !QueryErr UnitResult
+    where
+        c: Type.vars.Closure,
+        outcomes
+            modify(self, compute'cell) and read(.heap, .external) and write(.heap, .external) and kill(self.scratch(), .heap, .external) and system(),
+    {
+        let result = self.dispatch(unit, compute)! {
+            .Failed if self.active_unit.* matches _? => return error QueryErr.TransitiveFail,
+            _ as e => return error e,
+        }
+        self.observe(Observation { dependee: Dependee.of(unit), digest: result.digest });
+        result
+    }
+
+    fn provide(*self, unit: AnalUnit) -> !QueryErr UnitResult {
+        let decl? = DeclId.new(unit.id) else { return error QueryErr.InvalidUnit; }
+        if fcu.decls.source(decl) is src? do {
+            let hash = if unit.kind == AnalUnitKind.decl_sig.code() { src.owner.header_hash } else { src.owner.body_hash }
+            self
+                .observe(
+                    Observation.new(if unit.kind == AnalUnitKind.decl_sig.code() { .src_header_hash } else { .src_body_hash }, unit.id.as(u64), hash),
+                );
+        }
+        if unit.kind == AnalUnitKind.decl_sig.code() {
+            let sig = fcu.signature(decl)! {
+                _ => return error QueryErr.Failed,
+            }
+            let core? = sig else { return error QueryErr.Failed; }
+            var h = Blake3Hasher.new();
+            h.write_u64(fcu.pool.content_hash(core));
+            return UnitResult { handle: core.raw_u32(), digest: h.finish_128() }
+        }
+        let summary = fcu.summary(decl)! {
+            _ => return error QueryErr.Failed,
+        }
+        let value? = summary else { return error QueryErr.Failed; }
+        UnitResult { handle: unit.id, digest: value.summary_hash }
+    }
+
+    pub fn ensure_decl_sig(*self, decl: DeclId) -> ?TermId
+    where
+        outcomes modify(self) and read(.heap, .external) and write(.heap, .external) and kill(self.scratch(), .heap, .external) and system(),
+    {
+        let key = AnalUnit.of(.decl_sig, decl.raw_u32());
+        let result = self.ensure_unit(key, |pt, u| pt.provide(u))! {
+            _ => return null,
+        }
+        TermId.from_raw(result.handle)
+    }
+
+    pub fn ensure_fn_verify(*self, decl: DeclId) -> ?FnVerificationSummary
+    where
+        outcomes modify(self) and read(.heap, .external) and write(.heap, .external) and kill(self.scratch(), .heap, .external) and system(),
+    {
+        let key = AnalUnit.of(.fn_verify, decl.raw_u32());
+        let _ = self.ensure_unit(key, |pt, u| pt.provide(u))! {
+            _ => return null,
+        }
+        fcu.summary(decl)! {
+            _ => return null,
+        }
+    }
+}

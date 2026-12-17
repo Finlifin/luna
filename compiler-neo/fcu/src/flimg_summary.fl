@@ -1,0 +1,100 @@
+{-
+    Directory count addresses fixed 96-byte records by local declaration.
+    The extra word slab follows those records. A vacant slot uses invalid
+    row handles. Reads borrow 96 mapped bytes and remap the two rows.
+-}
+use flimg.FlimgErr;
+use flimg_reader.{MappedFlimg, digest, uint}
+use flimg_terms.TermPlan;
+use flimg_writer.Section;
+use luna_base.ExtraSlice;
+use luna_pool.{RawTermTag, SemanticPool}
+use mmap_kit.ReadView;
+use std.mem.Allocator;
+use std.prelude.*;
+use verify_summary.{FnVerificationSummary, VerifyFlags}
+
+fn append_summary(input: Section, plan: *TermPlan, summary: ?FnVerificationSummary) -> !FlimgErr Section {
+    var out = input;
+    let s? = summary else {
+        for _ in 0usize..24usize {
+            out.word(u32.MAX);
+        }
+        return out;
+    }
+    let err_row = plan.term(s.error_row)!;
+    let eff_row = plan.term(s.effect_row)!;
+    out.digest(s.summary_hash);
+    out.word(s.flags.bits());
+    out.word(s.attributes());
+    out.word(s.stack_bytes);
+    out.word(s.stack_bound_kind.as(u32));
+    out.word(err_row);
+    out.word(eff_row);
+    for i in 0usize..7usize {
+        let span = s.range(i).unwrap();
+        out.word(span.start);
+        out.word(span.len);
+    }
+    out
+}
+
+fn span_at(data: ReadView, offset: usize, n: usize) -> !FlimgErr ExtraSlice {
+    let start = uint(data, offset, 4usize).as(u32);
+    let len = uint(data, offset + 4usize, 4usize).as(u32);
+    let r? = ExtraSlice.new(start, len) else { return error FlimgErr.InvalidRecord; }
+    return error FlimgErr.InvalidRecord while r.end_usize() > n;
+    r
+}
+
+impl:summary_access MappedFlimg {
+    pub fn summary_view(*self, index: u32) -> &self !FlimgErr ReadView {
+        let desc = self.section(.fn_summary_section);
+        return error FlimgErr.InvalidHandle while index.as(u64) >= desc.entry_count;
+        self.view(.fn_summary_section, index.as(usize) * 96usize, 96usize)
+    }
+
+    pub fn summary_extra(*self, span: ExtraSlice) -> &self !FlimgErr ReadView {
+        let desc = self.section(.fn_summary_section);
+        let offset = desc.entry_count.as(usize) * 96usize + span.start_usize() * 4usize;
+        self.view(.fn_summary_section, offset, span.len_usize() * 4usize)
+    }
+
+    pub fn summary(
+        *self,
+        pool: *SemanticPool<.A = A, .allocator = alloc>,
+        index: u32,
+    ) -> !FlimgErr ?FnVerificationSummary where A :- Allocator, quote alloc: lift *A {
+        let desc = self.section(.fn_summary_section);
+        let slab = desc.entry_count * 96u64;
+        return error FlimgErr.InvalidRecord while slab > desc.byte_len or desc.byte_len % 4u64 != 0u64;
+        let n = (desc.byte_len - slab).as(usize) / 4usize;
+        let data = self.summary_view(index)!;
+        let errors = uint(data, 32usize, 4usize).as(u32);
+        let effects = uint(data, 36usize, 4usize).as(u32);
+        return null while errors == u32.MAX and effects == u32.MAX;
+        let er? = pool.mapped_term(self.lane.*, errors) else { return error FlimgErr.InvalidHandle; }
+        let ef? = pool.mapped_term(self.lane.*, effects) else { return error FlimgErr.InvalidHandle; }
+        return error FlimgErr.InvalidRecord while pool.tag_of(er) != RawTermTag.ERROR_ROW or pool.tag_of(ef) != RawTermTag.EFFECT_ROW;
+        FnVerificationSummary {
+            summary_hash: digest(data, 0usize),
+            flags: VerifyFlags.from_bits(uint(data, 16usize, 4usize).as(u32)),
+            safety: data.get(20usize).unwrap(),
+            purity: data.get(21usize).unwrap(),
+            memory_effect: data.get(22usize).unwrap(),
+            contract_boundary: data.get(23usize).unwrap(),
+            stack_bytes: uint(data, 24usize, 4usize).as(u32),
+            stack_bound_kind: data.get(28usize).unwrap(),
+            _pad0: [0u8, 0u8, 0u8],
+            error_row: er,
+            effect_row: ef,
+            footprint: span_at(data, 40usize, n)!,
+            reachability: span_at(data, 48usize, n)!,
+            param_contracts: span_at(data, 56usize, n)!,
+            cleanup_sites: span_at(data, 64usize, n)!,
+            flow_elisions: span_at(data, 72usize, n)!,
+            text_regions: span_at(data, 80usize, n)!,
+            callsite_behaviors: span_at(data, 88usize, n)!,
+        }
+    }
+}

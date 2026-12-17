@@ -1,0 +1,212 @@
+{-
+    Refresh the entire process-local pool between export and mount.
+    External terms are named by image key, even if mount order changes.
+-}
+use flimg.FlimgErr;
+use flimg_body.BodySection;
+use flimg_impl.encode_impls;
+use flimg_reader.MappedFlimg;
+use flimg_summary.append_summary;
+use flimg_terms.{TermPlan, mapped_lane}
+use flimg_writer.{Archive, Section, publish_image}
+use impl_index.{BLANKET, ImplEntry, ImplIndexBuilder, ImplRequirement}
+use luna_base.DeclId;
+use luna_base.{Digest128, ExtraSlice}
+use luna_body_ir.{BodyIrBuilder, RawOp}
+use luna_pool.{PoolLocal, RawTermTag, SemanticPool, TermId}
+use luna_pool.{RuntimeAtom, TypeRef}
+use std.fs.File;
+use std.prelude.*;
+use verify_summary.{FnVerificationSummary, VerifyFlags}
+
+fn save(pool: *SemanticPool<>, images: Slice<MappedFlimg>, root: TermId, path: str) -> !FlimgErr u32 {
+    let start = TermPlan.make(pool, 0u32)!;
+    let (plan, terms) = start.encode(pool)!;
+    let disk = plan.term(root)!;
+    var cert = FnVerificationSummary.new(TermId.VAL_EMPTY_ERROR_ROW, TermId.VAL_EMPTY_EFFECT_ROW);
+    cert.flags = VerifyFlags.from_bits(0x4001u32);
+    cert.stack_bytes = 64u32;
+    cert.footprint = ExtraSlice.new(0u32, 2u32).unwrap();
+    let words = [10u32, 15u32];
+    let sealed = cert.seal(pool, words.as_slice())! {
+        _ => return error FlimgErr.InvalidRecord,
+    }
+    var summaries = append_summary(Section.new(.fn_summary_section, 1usize), plan.ref, sealed)!;
+    summaries.word(10u32);
+    summaries.word(15u32);
+    var builder = BodyIrBuilder<>.new(DeclId.new(0u32).unwrap());
+    let atoms = [RuntimeAtom.local_slot(73u32)];
+    let env = pool.intern_env(atoms.as_slice());
+    let _ = builder.push_expr(RawOp.UNIT, 0u64, TypeRef.pure_core(TermId.TY_UNIT));
+    let expr = builder.push_expr(RawOp.LOCAL_READ, 1u64, TypeRef.with_env(root, env));
+    let body = builder.finish(expr)! {
+        _ => return error FlimgErr.InvalidRecord,
+    }
+    var payload = BodySection.new(plan, 2usize);
+    payload.append(body.ref, pool)!;
+    payload.absent();
+    let (completed, bodies) = payload.finish()!;
+    var builder2 = ImplIndexBuilder.new();
+    let trait_id = DeclId.new(0u32).unwrap();
+    let item = DeclId.new(1u32).unwrap();
+    let values = [TermId.TY_I32, root];
+    let constraints = [ImplRequirement.satisfies(root, trait_id)];
+    let args = builder2.terms(values.as_slice());
+    let obligations = builder2.requirements(constraints.as_slice());
+    let e = ImplEntry {
+        impl_decl: item,
+        trait_decl: trait_id,
+        subject: root,
+        phase: .two_phase,
+        assoc_types: args,
+        constraints: obligations,
+        precision: 2u32,
+    }
+    let head = pool.tag_of(root).raw.as(u32);
+    std.panic.assert(builder2.add(head, e));
+    var fallback = e;
+    fallback.precision = 0u32;
+    std.panic.assert(builder2.add(BLANKET, fallback));
+    let index = builder2.freeze();
+    std.panic.assert_eq(index.blanket(trait_id).len, 1u32);
+    std.panic.assert_eq(index.bucket(trait_id, head).len, 1u32);
+    let (done_plan, impls) = encode_impls(index.ref, completed)!;
+    let imports = done_plan.imports(images)!;
+    var archive = Archive.new();
+    archive.add(imports)!;
+    archive.add(Section.new(.string_pool, 0usize))!;
+    archive.add(terms)!;
+    archive.add(Section.new(.decl_table, 2usize))!;
+    archive.add(Section.new(.export_swiss_table, 0usize))!;
+    archive.add(impls)!;
+    archive.add(summaries)!;
+    archive.add(Section.new(.dep_graph_csr, 0usize))!;
+    archive.add(bodies)!;
+    archive.add(Section.new(.cold_meta, 0usize))!;
+    let data = archive.finish(Digest128.hash_str("terms"))!;
+    publish_image(path, data.ref)!;
+    disk
+}
+
+fn open_image(pool: *SemanticPool<>, images: Slice<MappedFlimg>, path: str) -> !FlimgErr MappedFlimg {
+    let file = File.open_str(path)! {
+        _ => return error FlimgErr.IoFailed,
+    }
+    var image = MappedFlimg.open(file.ref, Digest128.hash_str("terms"))!;
+    image.decl_base = images.len().as(u32) * 2u32;
+    let lane = mapped_lane(file.ref, image.ref, images, image.decl_base)!;
+    image.lane = 128u8 + images.len().as(u8);
+    pool.mount_readonly_lane(image.lane, lane)! {
+        _ => return error FlimgErr.InvalidTerm,
+    }
+    image
+}
+
+fn optional_of(pool: *SemanticPool<>, base: TermId, lane: u8) -> TermId {
+    let empty = Vec<u32>.new();
+    pool.intern(RawTermTag.OPTIONAL, base.raw_u32(), empty.as_slice(), .local = PoolLocal.new(lane).unwrap())
+}
+
+fn exercise(a: str, b: str, other: str) -> !FlimgErr void {
+    let first = do {
+        var original = SemanticPool<>.new();
+        let ptr = original.alloc_term(RawTermTag.POINTER, TermId.TY_I32.raw_u32());
+        let opt = optional_of(original.ref, ptr, 7u8);
+        let empty = Vec<MappedFlimg>.new();
+        let disk = save(original.ref, empty.as_slice(), opt, a)!;
+        std.panic.assert_eq(disk, 65u32);
+        disk
+    }
+    let middle = do {
+        var pool = SemanticPool<>.new();
+        var images = Vec<MappedFlimg>.new();
+        let img = open_image(pool.ref, images.as_slice(), a)!;
+        std.panic.assert_eq(Type.size_of(FnVerificationSummary), 96usize);
+        let s? = img.summary(pool.ref, 0u32)! else { return error FlimgErr.InvalidRecord; }
+        std.panic.assert_eq(s.stack_bytes, 64u32);
+        std.panic.assert_eq(s.flags.bits(), 0x4001u32);
+        std.panic.assert_eq(s.error_row, TermId.VAL_EMPTY_ERROR_ROW);
+        std.panic.assert_eq(s.effect_row, TermId.VAL_EMPTY_EFFECT_ROW);
+        std.panic.assert(s.summary_hash != Digest128.ZERO);
+        let extra = img.summary_extra(s.footprint)!;
+        std.panic.assert_eq(extra.get(4usize).unwrap(), 15u8);
+        let trait_id = DeclId.new(0u32).unwrap();
+        let bucket = img.find_impls(pool.ref, trait_id, RawTermTag.OPTIONAL.raw.as(u32))!;
+        std.panic.assert_eq(bucket.len, 1u32);
+        let entry = img.impl_entry(pool.ref, bucket.start_usize())!;
+        let req = img.impl_requirement(pool.ref, entry.constraints.start_usize())!;
+        std.panic.assert_eq(req, ImplRequirement.satisfies(entry.subject, trait_id));
+        let assoc_ty = img.impl_term(pool.ref, entry.assoc_types.start_usize() + 1usize)!;
+        std.panic.assert_eq(entry.subject, assoc_ty);
+        std.panic.assert_eq(entry.precision, 2u32);
+        let atoms = [RuntimeAtom.local_slot(42u32)];
+        let _ = pool.intern_env(atoms.as_slice());
+        let body? = img.body(0u32)! else { return error FlimgErr.InvalidRecord; }
+        let other = img.body(1u32)!;
+        std.panic.assert(other matches null);
+        let t = body.expr_type(pool.ref, 1usize)!;
+        std.panic.assert_eq(t.core, pool.mapped_term(img.lane, first).unwrap());
+        std.panic.assert_eq(pool.env_atom(t.env, 0usize), RuntimeAtom.local_slot(73u32));
+        std.panic.assert_eq(t.env.raw_u32(), 2u32);
+        images.push(img);
+        let upstream = pool.mapped_term(128u8, first).unwrap();
+        std.panic.assert_eq(pool.tag_of(upstream), RawTermTag.OPTIONAL);
+        let ptr = TermId.from_raw(pool.data_of(upstream)).unwrap();
+        std.panic.assert_eq(pool.data_of(ptr), TermId.TY_I32.raw_u32());
+        std.panic.assert_eq(optional_of(pool.ref, ptr, 9u8), upstream);
+        let id = optional_of(pool.ref, upstream, 3u8);
+        save(pool.ref, images.as_slice(), id, b)!
+    }
+    var pool = SemanticPool<>.new();
+    var images = Vec<MappedFlimg>.new();
+    let sibling = do {
+        var independent = SemanticPool<>.new();
+        let ptr = independent.alloc_term(RawTermTag.POINTER, TermId.TY_I32.raw_u32());
+        let args = [ptr];
+        let named = independent.application(RawTermTag.NORMAL_FORM_TYPE, DeclId.new(1u32).unwrap(), args.as_slice());
+        let result = optional_of(independent.ref, named, 5u8);
+        save(independent.ref, images.as_slice(), result, other)!
+    }
+    let unrelated = open_image(pool.ref, images.as_slice(), other)!;
+    images.push(unrelated);
+    let shared = pool.alloc_term(RawTermTag.POINTER, TermId.TY_I32.raw_u32());
+    std.panic.assert_eq(shared.lane(), 128u8);
+    let args = [shared];
+    let named = pool.application(RawTermTag.NORMAL_FORM_TYPE, DeclId.new(1u32).unwrap(), args.as_slice());
+    std.panic.assert_eq(named.lane(), 128u8);
+    std.panic.assert_eq(optional_of(pool.ref, named, 1u8), pool.mapped_term(128u8, sibling).unwrap());
+    std.panic.assert_eq(pool.local_term_count(), 64usize);
+    std.panic.assert(open_image(pool.ref, images.as_slice(), b) matches error FlimgErr.MissingImport);
+    let dependency = open_image(pool.ref, images.as_slice(), a)!;
+    images.push(dependency);
+    std.panic.assert_eq(pool.mapped_term(129u8, 64u32).unwrap(), shared);
+    let alias_parent = pool.mapped_term(129u8, first).unwrap();
+    std.panic.assert_eq(pool.data_of(alias_parent), shared.raw_u32());
+    std.panic.assert_eq(optional_of(pool.ref, shared, 4u8), alias_parent);
+    let consumer = open_image(pool.ref, images.as_slice(), b)!;
+    let top = pool.mapped_term(consumer.lane, middle).unwrap();
+    let reference = TermId.from_raw(pool.data_of(top)).unwrap();
+    std.panic.assert_eq(reference.lane(), 129u8);
+    std.panic.assert_eq(reference.local_idx(), first);
+    let data = [1u32, 0u32, 2u32, 0u32];
+    let handle = pool.intern(RawTermTag.VAL_STORE_HANDLE, 2u32, data.as_slice());
+    std.panic.assert(save(pool.ref, images.as_slice(), handle, other) matches error FlimgErr.NonPersistentTerm);
+}
+
+test imported_handles_follow_image_identity {
+    let a = std.fmt.format("/tmp/luna-a-{}.flimg", std.process.id());
+    let b = std.fmt.format("/tmp/luna-b-{}.flimg", std.process.id());
+    let c = std.fmt.format("/tmp/luna-c-{}.flimg", std.process.id());
+    exercise(a.as_str(), b.as_str(), c.as_str())! {
+        _ => std.panic.panic("linked terms"),
+    }
+    std.fs.remove_file(a.as_str())! {
+        _ => std.panic.panic("cleanup"),
+    }
+    std.fs.remove_file(b.as_str())! {
+        _ => std.panic.panic("cleanup"),
+    }
+    std.fs.remove_file(c.as_str())! {
+        _ => std.panic.panic("cleanup"),
+    }
+}

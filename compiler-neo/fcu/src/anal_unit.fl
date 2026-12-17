@@ -1,5 +1,5 @@
 {-
-    `luna_fcu.anal_unit` — 全量 24 种单飞 `AnalUnit`（8B）与 18 种 `DepGraph` `DependeeKind`。
+    `luna_fcu.anal_unit` — 全量 24 种单飞 `AnalUnit`（8B）与 扩展 `DepGraph` `DependeeKind`。
 
     严格对齐 `docs/compilation/fcu-architecture/02-fcu-and-concurrency.md`。
 -}
@@ -74,6 +74,136 @@ pub enum DependeeKind {
     build_config_key,
     open_candidates,
     macro_closure,
+    negative_lookup,
+    unit_result,
 }
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for DependeeKind;
+
+impl AnalUnitKind {
+    pub pure fn code(self) -> u16 {
+        self match {
+            .package_attrs => 0u16,
+            .module_exports => 1u16,
+            .decl_sig => 2u16,
+            .nominal_header => 3u16,
+            .nominal_layout => 4u16,
+            .alias_def => 5u16,
+            .trait_header => 6u16,
+            .trait_assoc => 7u16,
+            .impl_header => 8u16,
+            .impl_bucket => 9u16,
+            .const_val => 10u16,
+            .static_decl => 11u16,
+            .fn_default => 12u16,
+            .type_default => 13u16,
+            .field_default => 14u16,
+            .open_def => 15u16,
+            .code_generator => 16u16,
+            .pattern_generator => 17u16,
+            .data_consumer => 18u16,
+            .comptime_block => 19u16,
+            .fn_body => 20u16,
+            .open_instance => 21u16,
+            .fn_verify => 22u16,
+            .codegen_unit => 23u16,
+        }
+    }
+
+    pub pure fn from_code(code: u16) -> ?Self {
+        code match {
+            0u16 => Self.package_attrs,
+            1u16 => Self.module_exports,
+            2u16 => Self.decl_sig,
+            3u16 => Self.nominal_header,
+            4u16 => Self.nominal_layout,
+            5u16 => Self.alias_def,
+            6u16 => Self.trait_header,
+            7u16 => Self.trait_assoc,
+            8u16 => Self.impl_header,
+            9u16 => Self.impl_bucket,
+            10u16 => Self.const_val,
+            11u16 => Self.static_decl,
+            12u16 => Self.fn_default,
+            13u16 => Self.type_default,
+            14u16 => Self.field_default,
+            15u16 => Self.open_def,
+            16u16 => Self.code_generator,
+            17u16 => Self.pattern_generator,
+            18u16 => Self.data_consumer,
+            19u16 => Self.comptime_block,
+            20u16 => Self.fn_body,
+            21u16 => Self.open_instance,
+            22u16 => Self.fn_verify,
+            23u16 => Self.codegen_unit,
+            _ => null,
+        }
+    }
+}
+
+impl DependeeKind {
+    pub pure fn code(self) -> u32 {
+        self match {
+            .src_header_hash => 0u32,
+            .src_body_hash => 1u32,
+            .decl_sig => 2u32,
+            .nominal_header => 3u32,
+            .nominal_layout => 4u32,
+            .const_val => 5u32,
+            .static_decl => 6u32,
+            .alias_def => 7u32,
+            .trait_header => 8u32,
+            .trait_assoc => 9u32,
+            .impl_set => 10u32,
+            .blanket_impl_set => 11u32,
+            .inherent_set => 12u32,
+            .fn_summary => 13u32,
+            .module_export => 14u32,
+            .module_exported_traits => 15u32,
+            .build_config_key => 16u32,
+            .open_candidates => 17u32,
+            .macro_closure => 18u32,
+            .negative_lookup => 19u32,
+            .unit_result => 20u32,
+        }
+    }
+
+    pub pure fn from_code(code: u32) -> ?Self {
+        code match {
+            0u32 => Self.src_header_hash,
+            1u32 => Self.src_body_hash,
+            2u32 => Self.decl_sig,
+            3u32 => Self.nominal_header,
+            4u32 => Self.nominal_layout,
+            5u32 => Self.const_val,
+            6u32 => Self.static_decl,
+            7u32 => Self.alias_def,
+            8u32 => Self.trait_header,
+            9u32 => Self.trait_assoc,
+            10u32 => Self.impl_set,
+            11u32 => Self.blanket_impl_set,
+            12u32 => Self.inherent_set,
+            13u32 => Self.fn_summary,
+            14u32 => Self.module_export,
+            15u32 => Self.module_exported_traits,
+            16u32 => Self.build_config_key,
+            17u32 => Self.open_candidates,
+            18u32 => Self.macro_closure,
+            19u32 => Self.negative_lookup,
+            20u32 => Self.unit_result,
+            _ => null,
+        }
+    }
+}
+
+impl AnalUnit {
+    pub pure fn of(kind: AnalUnitKind, id: u32, .sub: u16 = 0u16) -> Self = Self.new(kind.code(), id, .sub = sub);
+
+    pub pure fn word(self) -> u64 = (self.kind'bitvec ++ self.sub'bitvec ++ self.id'bitvec).as(u64);
+
+    pub pure fn from_word(w: u64) -> ?Self {
+        let kind = w'bitvec[48..64].as(u16);
+        return null while kind >= 24u16;
+        Self.new(kind, w'bitvec[0..32].as(u32), .sub = w'bitvec[32..48].as(u16))
+    }
+}

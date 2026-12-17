@@ -1,0 +1,199 @@
+{-
+    A slot address is stable for the FCU lifetime. Only directory growth
+    takes the write lock. Acquiring the terminal word observes the handle
+    and digest published by the winner. Epoch resets require quiescence.
+    Bits 63..61 tag, 60 waiters, 59..32 epoch, 31..0 owner or result.
+-}
+use anal_unit.AnalUnit;
+use fcu.Fcu;
+use luna_base.Digest128;
+use ordered_map.OrderedMap;
+use std.mem.Box;
+use std.prelude.*;
+use std.sync.{AtomicU64, RwLock}
+
+pub enum UnitState {
+    unstarted,
+    in_progress,
+    done,
+    failed,
+    transitive_fail,
+    poisoned,
+}
+
+derive Clone, Copy, Eq, Debug for UnitState;
+
+pub enum QueryErr {
+    Failed,
+    TransitiveFail,
+    Poisoned,
+    Cycle,
+    InvalidUnit,
+    Busy,
+}
+
+derive Clone, Copy, Eq, Debug for QueryErr;
+
+pub struct UnitResult {
+    pub handle: u32,
+    pub digest: Digest128,
+}
+
+derive Clone, Copy, Eq, Debug for UnitResult;
+
+const WAIT: u64 = 0x1000_0000_0000_0000u64;
+
+fn state(tag: u3, gen: u32, data: u32) -> u64 {
+    (tag'bitvec ++ 0u1'bitvec ++ gen'bitvec[0..28] ++ data'bitvec).as(u64)
+}
+
+fn epoch(word: u64) -> u32 = word'bitvec[32..60].as(u32);
+fn waiter(word: u64) -> bool = word'bitvec[60..61].as(u1) == 1u1;
+fn payload(word: u64) -> u32 = word'bitvec[0..32].as(u32);
+fn owner(word: u64) -> u8 = word'bitvec[0..8].as(u8);
+
+fn decode(word: u64) -> UnitState {
+    word'bitvec[61..64].as(u3) match {
+        0u3 => .unstarted,
+        1u3 => .in_progress,
+        2u3 => .done,
+        3u3 => .failed,
+        4u3 => .transitive_fail,
+        _ => .poisoned,
+    }
+}
+
+pub struct UnitSlot {
+    word: AtomicU64,
+    digest: Digest128,
+}
+
+impl UnitSlot {
+    fn new() -> Self = Self { word: AtomicU64.new(0u64), digest: Digest128.ZERO }
+    fn load(*self) -> u64 = self.word.load(.acquire);
+    pub fn status(*self) -> UnitState = decode(self.load());
+    pub fn generation(*self) -> u32 = epoch(self.load());
+
+    fn claim(*self, old: u64, tid: u8) -> ?u64 {
+        return null while decode(old) != .unstarted;
+        let fresh = state(1u3, epoch(old), tid.as(u32));
+        self.word.compare_exchange(old, fresh, .acq_rel, .acquire) match {
+            _! => fresh,
+            error _ => null,
+        }
+    }
+
+    fn subscribe(*self, old: u64) -> bool {
+        let expected = builtin.math.bit_or(old, WAIT);
+        self.word.compare_exchange(old, expected, .acq_rel, .acquire) match {
+            _! => true,
+            error _ => false,
+        }
+    }
+
+    fn reset(*self) -> bool {
+        let old = self.load();
+        return false while decode(old) == .in_progress;
+        let next = state(0u3, epoch(old).wrapping_add(1u32), 0u32);
+        self.word.compare_exchange(old, next, .acq_rel, .acquire) match {
+            _! => true,
+            error _ => false,
+        }
+    }
+
+    fn result(*self, word: u64) -> !QueryErr UnitResult {
+        decode(word) match {
+            .done => UnitResult { handle: payload(word), digest: self.digest.* },
+            .failed => error QueryErr.Failed,
+            .transitive_fail => error QueryErr.TransitiveFail,
+            .poisoned => error QueryErr.Poisoned,
+            _ => error QueryErr.InvalidUnit,
+        }
+    }
+}
+
+pub struct UnitTable {
+    directory: RwLock<u8>,
+    slots: OrderedMap<AnalUnit, Box<UnitSlot>>,
+}
+
+impl UnitTable {
+    pub fn new() -> Self {
+        Self { directory: RwLock<u8>.new(0u8), slots: OrderedMap<AnalUnit, Box<UnitSlot>>.new() }
+    }
+
+    fn lookup(*self, key: AnalUnit) -> &self ?*UnitSlot {
+        let guard = self.directory.read();
+        let box? = self.slots.get_ref(key) else { return null; }
+        box.as_ptr()
+    }
+
+    fn at(*self, key: AnalUnit) -> &self *UnitSlot {
+        if self.lookup(key) is hit? do {
+            return hit;
+        }
+        let guard = self.directory.write();
+        if self.slots.get_ref(key) is hit? do {
+            return hit.as_ptr();
+        }
+        let _ = self.slots.insert(key, Box<UnitSlot>.new(UnitSlot.new()));
+        self.slots.get_ref(key).unwrap().as_ptr()
+    }
+
+    pub fn status(*self, key: AnalUnit) -> UnitState {
+        let slot? = self.lookup(key) else { return .unstarted; }
+        slot.status()
+    }
+}
+
+pub struct InFlightGuard where quote fcu: *Fcu {
+    pub unit: AnalUnit,
+    pub generation: u32,
+    slot: *UnitSlot,
+    claim_word: u64,
+}
+
+impl Linear for InFlightGuard<fcu> where quote fcu: *Fcu {}
+
+impl InFlightGuard<fcu> where quote fcu: *Fcu {
+    fn claimed(unit: AnalUnit, slot: *UnitSlot, fresh: u64) -> &slot Self {
+        Self { unit: unit, generation: epoch(fresh), slot: slot, claim_word: fresh }
+    }
+
+    pub fn begin(unit: AnalUnit, tid: u8) -> !QueryErr Self {
+        return error QueryErr.InvalidUnit while unit.kind >= 24u16 or tid >= 128u8;
+        let slot = fcu.units.at(unit);
+        let fresh? = slot.claim(slot.load(), tid) else { return error QueryErr.Busy; }
+        Self.claimed(unit, slot, fresh)
+    }
+
+    fn close(self, tag: u3, data: u32, digest: Digest128) -> bool {
+        let InFlightGuard { unit: _, generation: _, slot, claim_word } = self;
+        let final_word = state(tag, epoch(claim_word), data);
+        let current = slot.load();
+        return false while current != claim_word and current != builtin.math.bit_or(claim_word, WAIT);
+        if tag == 2u3 {
+            slot.digest.* = digest;
+        }
+        var old = claim_word;
+        while true {
+            slot.word.compare_exchange(old, final_word, .acq_rel, .acquire) match {
+                _! => {
+                    if waiter(old) {
+                        fcu.wait_graph.wake();
+                    }
+                    return true;
+                },
+                error _ => {
+                    old = slot.load();
+                    return false while old != builtin.math.bit_or(claim_word, WAIT);
+                },
+            }
+        }
+    }
+
+    pub fn publish_done(self, handle: u32, .digest: Digest128 = Digest128.ZERO) -> bool = self.close(2u3, handle, digest);
+    pub fn publish_failed(self, .diagnostic: u32 = 0u32) -> bool = self.close(3u3, diagnostic, Digest128.ZERO);
+    pub fn transitive_fail(self) -> bool = self.close(4u3, 0u32, Digest128.ZERO);
+    pub fn poison(self) -> bool = self.close(5u3, 0u32, Digest128.ZERO);
+}

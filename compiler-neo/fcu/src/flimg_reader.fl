@@ -1,0 +1,235 @@
+{-
+    Range validation precedes every mapped access. Only the root page
+    and checksum table are read eagerly. A ReadView borrows the owner
+    and can only expose chunks whose BLAKE3 has been checked.
+-}
+use flimg.{
+    DIR_COUNT,
+    DIR_START,
+    FLIMG_FORMAT_VERSION,
+    FLIMG_MAGIC,
+    FLIMG_PAGE_BYTES,
+    FLIMG_VERIFY_CHUNK_BYTES,
+    FlimgErr,
+    FlimgHeader,
+    FlimgSectionDesc,
+    FlimgSectionId,
+    align,
+    align_for,
+}
+use luna_base.{Blake3Hasher, Digest128, Digest256}
+use mmap_kit.{Mapping, ReadView}
+use std.fs.File;
+use std.prelude.*;
+use std.sync.AtomicU64;
+
+pub struct MappedFlimg {
+    pub header: FlimgHeader,
+    mapping: Mapping,
+    pub lane: u8 = 255u8,
+    pub decl_base: u32 = 0u32,
+    directory: Vec<FlimgSectionDesc>,
+    checked_bits: Vec<AtomicU64>,
+    first: usize,
+    chunks: usize,
+
+    impl use @flimg_impl.impl_access;
+    impl use @flimg_decl.decl_access;
+    impl use @flimg_deps.dep_access;
+    impl use @flimg_swiss.swiss_access;
+    impl use @flimg_body.body_access;
+    impl use @flimg_summary.summary_access;
+}
+
+-- Fixed-size hashing scratch is independent of image size. Mapping has
+-- no mutable byte-slice API for shared read-only pages.
+fn feed(hash: *Blake3Hasher, data: ReadView, header: bool) {
+    var block = Array<u8, 1024usize>.from_repeat(0u8);
+    var pos = 0usize;
+    while pos < data.len() {
+        let n = 1024usize.min(data.len() - pos);
+        for i in 0usize..n {
+            let at = pos + i;
+            block[i].* = if header and at >= 56usize and at < 72usize { 0u8 } else { data.get(at).unwrap() }
+        }
+        hash.write_bytes(block.as_slice().slice(0usize, n).unwrap());
+        pos += n;
+    }
+}
+
+fn checksum(data: ReadView, header: bool) -> Digest128 {
+    var hash = Blake3Hasher.new();
+    feed(hash.ref, data, header);
+    hash.finish_128()
+}
+
+fn digest(data: ReadView, offset: usize) -> Digest128 {
+    var d = Array<u8, 16usize>.from_repeat(0u8);
+    for i in 0usize..16usize {
+        d[i].* = data.get(offset + i).unwrap();
+    }
+    Digest128 { bytes: d }
+}
+
+fn key_at(data: ReadView, offset: usize) -> Digest256 {
+    var d = Array<u8, 32usize>.from_repeat(0u8);
+    for i in 0usize..32usize {
+        d[i].* = data.get(offset + i).unwrap();
+    }
+    Digest256 { bytes: d }
+}
+
+fn uint(data: ReadView, offset: usize, width: usize) -> u64 {
+    var word = 0u64;
+    for i in 0usize..width {
+        let b = data.get(offset + i).unwrap();
+        word = builtin.math.bit_or(word, b.as(u64).wrapping_shl((i * 8usize).as(u32)));
+    }
+    word
+}
+
+fn parse_header(data: ReadView, abi: Digest128) -> !FlimgErr FlimgHeader {
+    let page? = data.slice(0usize, FLIMG_PAGE_BYTES) else { return error FlimgErr.SectionOutOfBounds; }
+    return error FlimgErr.InvalidMagic while uint(page, 0usize, 4usize) != 0x4D49_4C46u64;
+    let version = uint(page, 4usize, 4usize).as(u32);
+    return error FlimgErr.UnsupportedVersion while version != FLIMG_FORMAT_VERSION;
+    return error FlimgErr.AbiHashMismatch while digest(page, 8usize) != abi;
+    let sum = digest(page, 56usize);
+    return error FlimgErr.HeaderChecksumMismatch while checksum(page, true) != sum;
+    let total = uint(page, 88usize, 8usize);
+    return error FlimgErr.SectionOutOfBounds while total != data.len().as(u64) or total % 4096u64 != 0u64;
+    FlimgHeader {
+        magic: FLIMG_MAGIC,
+        format_version: version,
+        compiler_abi_hash: abi,
+        package_merkle: key_at(page, 24usize),
+        header_checksum: sum,
+        chunk_table_checksum: digest(page, 72usize),
+        total_bytes: total,
+    }
+}
+
+fn parse_directory(data: ReadView) -> !FlimgErr Vec<FlimgSectionDesc> {
+    var directory = Vec<FlimgSectionDesc>.new();
+    var previous = 0usize;
+    for i in 0usize..DIR_COUNT {
+        let p = DIR_START + i * 24usize;
+        let offset = uint(data, p, 8usize);
+        let len = uint(data, p + 8usize, 8usize);
+        let entries = uint(data, p + 16usize, 8usize);
+        return error FlimgErr.UnalignedSection while offset % align_for(i).as(u64) != 0u64;
+        let expected = align(previous, align_for(i))!;
+        return error FlimgErr.SectionOutOfBounds while offset != expected.as(u64) or expected > data.len() or len > (data.len() - expected).as(u64);
+        return error FlimgErr.SectionOutOfBounds while i == 0usize and (len != FLIMG_PAGE_BYTES.as(u64) or entries != 1u64);
+        return error FlimgErr.InvalidRecord while entries > u32.MAX.as(u64);
+        directory.push(FlimgSectionDesc { offset: offset, byte_len: len, entry_count: entries });
+        previous = expected + len.as(usize).max(1usize);
+    }
+    let total = align(previous, FLIMG_PAGE_BYTES)!;
+    return error FlimgErr.SectionOutOfBounds while total != data.len();
+    directory
+}
+
+fn verify_table(data: ReadView, header: FlimgHeader, directory: Slice<FlimgSectionDesc>) -> !FlimgErr usize {
+    let first = directory[2usize].offset.*.as(usize);
+    let count = align(data.len() - first, FLIMG_VERIFY_CHUNK_BYTES)! / FLIMG_VERIFY_CHUNK_BYTES;
+    let desc = directory[1usize].*;
+    return error FlimgErr.SectionOutOfBounds while desc.entry_count != count.as(u64) or desc.byte_len != count.as(u64) * 16u64;
+    let offset = desc.offset.as(usize);
+    let table = data.slice(offset, offset + desc.byte_len.as(usize)).unwrap();
+    return error FlimgErr.ChunkTableChecksumMismatch while checksum(table, false) != header.chunk_table_checksum;
+    var merkle = Blake3Hasher.new();
+    var abi = header.compiler_abi_hash.bytes;
+    merkle.write_bytes(abi.as_slice());
+    for i in 2usize..DIR_COUNT {
+        let d = directory[i].*;
+        merkle.write_u64(d.offset);
+        merkle.write_u64(d.byte_len);
+        merkle.write_u64(d.entry_count);
+    }
+    feed(merkle.ref, table, false);
+    return error FlimgErr.PackageMerkleMismatch while merkle.finish_256() != header.package_merkle;
+    count
+}
+
+impl MappedFlimg {
+    pub fn open(file: *File, abi: Digest128, .expected: ?Digest256 = null) -> !FlimgErr Self {
+        let stat = file.stat_raw()! {
+            _ => return error FlimgErr.IoFailed,
+        }
+        return error FlimgErr.SectionOutOfBounds while stat.size() < 4096i64;
+
+        -- Only immutable content-addressed files are mounted. Writers
+        -- publish new inodes and never truncate a live mapped file.
+        let mapping = unsafe { Mapping.file(file, 0u64, stat.size().as(usize)) }! {
+            _ => return error FlimgErr.IoFailed,
+        }
+        let data = mapping.view();
+        let header = parse_header(data, abi)!;
+        if expected is key? do {
+            return error FlimgErr.PackageMerkleMismatch while header.package_merkle != key;
+        }
+        let directory = parse_directory(data)!;
+        let chunks = verify_table(data, header, directory.as_slice())!;
+        let first = directory[2usize].offset.*.as(usize);
+        var checked_bits = Vec<AtomicU64>.new();
+        for _ in 0usize..(chunks + 63usize) / 64usize {
+            checked_bits.push(AtomicU64.new(0u64));
+        }
+        Self { header: header, mapping: mapping, directory: directory, first: first, checked_bits: checked_bits, chunks: chunks }
+    }
+
+    pub fn is_mapped(*self) -> bool = self.mapping.len() > 0usize;
+
+    pub fn section(*self, id: FlimgSectionId) -> FlimgSectionDesc = self.directory[id.index()].*;
+
+    pub fn is_verified(*self, chunk: usize) -> bool {
+        return false while chunk >= self.chunks.*;
+        let bits = self.checked_bits[chunk / 64usize].load(.acquire);
+        builtin.math.bit_and(bits, 1u64.wrapping_shl((chunk % 64usize).as(u32))) != 0u64
+    }
+
+    pub fn verified_chunks(*self) -> usize {
+        var n = 0usize;
+        for i in 0usize..self.chunks.* {
+            if self.is_verified(i) {
+                n += 1usize;
+            }
+        }
+        n
+    }
+
+    fn verify_chunk(*self, chunk: usize) -> !FlimgErr void {
+        return error FlimgErr.SectionOutOfBounds while chunk >= self.chunks.*;
+        return while self.is_verified(chunk);
+        let data = self.mapping.view();
+        let offset = self.first.* + chunk * FLIMG_VERIFY_CHUNK_BYTES;
+        let end = offset.saturating_add(FLIMG_VERIFY_CHUNK_BYTES).min(data.len());
+        let bytes = data.slice(offset, end).unwrap();
+        let expected = digest(data, FLIMG_PAGE_BYTES + chunk * 16usize);
+        return error FlimgErr.ChunkChecksumMismatch while checksum(bytes, false) != expected;
+        let bit = 1u64.wrapping_shl((chunk % 64usize).as(u32));
+        let _ = self.checked_bits[chunk / 64usize].fetch_or(bit, .release);
+    }
+
+    pub fn view(*self, id: FlimgSectionId, start: usize, length: usize) -> &self !FlimgErr ReadView {
+        let d = self.section(id);
+        let n = d.byte_len.as(usize);
+        return error FlimgErr.SectionOutOfBounds while start > n or length > n - start;
+        let offset = d.offset.as(usize) + start;
+        let end = offset + length;
+        if length != 0usize and id.index() >= 2usize {
+            let lo = (offset - self.first.*) / FLIMG_VERIFY_CHUNK_BYTES;
+            let hi = (end - self.first.* - 1usize) / FLIMG_VERIFY_CHUNK_BYTES;
+            for i in lo..=hi {
+                self.verify_chunk(i)!;
+            }
+        }
+        self.mapping.view().slice(offset, end).ok_or(FlimgErr.SectionOutOfBounds)
+    }
+
+    pub fn word(*self, id: FlimgSectionId, offset: usize) -> !FlimgErr u32 {
+        let bytes = self.view(id, offset, 4usize)!;
+        uint(bytes, 0usize, 4usize).as(u32)
+    }
+}

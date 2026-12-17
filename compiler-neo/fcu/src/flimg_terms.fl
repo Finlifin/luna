@@ -1,0 +1,393 @@
+{-
+    Freeze all worker lanes to a topological local order. Only positions
+    identified by the pool schema contain handles. Remap those to local
+    indices or to the corresponding term / declaration import domain.
+-}
+use flimg.{FlimgErr, FlimgSectionId}
+use flimg_reader.{MappedFlimg, key_at}
+use flimg_writer.Section;
+use luna_base.{DeclId, DiskHandle}
+use luna_pool.{RawTermTag, ReadonlyLane, SemanticPool, TermId, data_is_decl, data_is_term}
+use luna_pool.{TermProbe, term_capacity}
+use mmap_kit.Mapping;
+use ordered_map.OrderedMap;
+use std.fs.File;
+use std.mem.Allocator;
+use std.prelude.*;
+
+struct Pending {
+    id: TermId,
+    expanded: bool,
+}
+
+derive Clone, Copy for Pending;
+
+struct TermPlan {
+    order: Vec<TermId>,
+    anchored: Vec<TermId>,
+    structural_end: u32 = 64u32,
+    positions: OrderedMap<TermId, u32>,
+    external: OrderedMap<TermId, u32>,
+    decls: OrderedMap<u32, u32>,
+    local_base: u32,
+}
+
+fn push_child(stack: *Vec<Pending>, raw: u32) -> !FlimgErr void {
+    let id? = TermId.from_raw(raw) else { return error FlimgErr.InvalidHandle; }
+    if not id.is_preinterned() and not id.is_mmap_lane() {
+        stack.push(Pending { id: id, expanded: false });
+    }
+}
+
+impl TermPlan {
+    fn make(pool: *SemanticPool<.A = A, .allocator = alloc>, local_base: u32) -> !FlimgErr Self where A :- Allocator, quote alloc: lift *A {
+        var plan = Self {
+            order: Vec<TermId>.new(),
+            anchored: Vec<TermId>.new(),
+            positions: OrderedMap<TermId, u32>.new(),
+            external: OrderedMap<TermId, u32>.new(),
+            decls: OrderedMap<u32, u32>.new(),
+            local_base: local_base,
+        }
+        for i in 0u32..64u32 {
+            plan.ref.order.push(TermId.from_raw(i).unwrap());
+        }
+        var roots = Vec<TermId>.new();
+        for lane in 0u8..128u8 {
+            let start = (lane == 0u8).select(64usize, 0usize);
+            for i in start..pool.lane_len(lane) {
+                let id = TermId.pack(lane, i.as(u32)).unwrap();
+                return error FlimgErr.NonPersistentTerm while pool.tag_of(id) == RawTermTag.VAL_STORE_HANDLE;
+                roots.push(id);
+            }
+        }
+        return error FlimgErr.ImageTooLarge while roots.len() > 16_777_216usize - 64usize;
+        var sorted = roots.as_slice();
+        sorted
+            .sort_by(
+                |a, b|
+                    do {
+                        let left = pool.content_hash(a.*);
+                        let right = pool.content_hash(b.*);
+                        left.cmp(right.ref)
+                    },
+            );
+        var stack = Vec<Pending>.new();
+        for i in 0usize..sorted.len() {
+            stack.push(Pending { id: sorted[i].*, expanded: false });
+            while stack.pop() is visit? do {
+                plan.visit(pool, stack.ref, visit)!;
+            }
+        }
+        plan.structural_end = plan.order.len().as(u32);
+        for i in 0usize..plan.anchored.len() {
+            let id = plan.anchored.get(i).unwrap();
+            plan.index(id, plan.order.len().as(u32));
+            plan.ref.order.push(id);
+        }
+        plan.ref.anchored.clear();
+        plan
+    }
+
+    -- In topological order every child has already been classified.
+    -- The high bit is temporary and is removed before disk encoding.
+    fn local_child(*self, raw: u32) -> bool {
+        let child = TermId.from_raw(raw).unwrap();
+        return false while child.is_preinterned() or child.is_mmap_lane();
+        self.positions.get(child).unwrap() >= 0x8000_0000u32
+    }
+
+    fn has_anchor(*self, pool: *SemanticPool<.A = A, .allocator = alloc>, id: TermId) -> bool where A :- Allocator, quote alloc: lift *A {
+        let tag = pool.tag_of(id);
+        if data_is_decl(tag) {
+            return pool.data_of(id) >= self.local_base.*;
+        }
+        if data_is_term(tag) {
+            return self.local_child(pool.data_of(id));
+        }
+        for i in 0usize..pool.extra_slice(id).len_usize() {
+            let word = pool.extra_word(id, i).unwrap();
+            return true while pool.extra_is_decl(id, i) and word >= self.local_base.*;
+            return true while pool.extra_is_term(id, i) and self.local_child(word);
+        }
+        false
+    }
+
+    fn index(*self, id: TermId, pos: u32)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.positions.buffer(), .heap) and system(),
+    {
+        let _ = self.positions.insert(id, pos);
+    }
+
+    fn visit(*self, pool: *SemanticPool<.A = A, .allocator = alloc>, stack: *Vec<Pending>, visit: Pending) -> !FlimgErr void
+    where
+        A :- Allocator,
+        quote alloc: lift *A,
+        outcomes
+            modify(self, pool, stack)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.positions.buffer(), self.order.buffer(), self.anchored.buffer(), stack.buffer(), .heap, .external)
+                and system(),
+    {
+        let id = visit.id;
+        if visit.expanded {
+            if self.has_anchor(pool, id) {
+                self.index(id, 0x8000_0000u32);
+                self.anchored.push(id);
+            } else {
+                self.index(id, self.order.len().as(u32));
+                self.order.push(id);
+            }
+            return;
+        }
+        if self.positions.get(id) is index? do {
+            return error FlimgErr.InvalidTerm while index == u32.MAX;
+            return;
+        }
+        return error FlimgErr.InvalidTerm while not pool.contains(id);
+        stack.push(Pending { id: id, expanded: true });
+        if data_is_term(pool.tag_of(id)) {
+            push_child(stack, pool.data_of(id))!;
+        }
+        for i in 0usize..pool.extra_slice(id).len.as(usize) {
+            if pool.extra_is_term(id, i) {
+                push_child(stack, pool.extra_word(id, i).unwrap())!;
+            }
+        }
+        self.index(id, u32.MAX);
+    }
+
+    fn term(*self, id: TermId) -> !FlimgErr u32
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.external.buffer(), .heap) and system(),
+    {
+        return id.raw_u32() while id.is_preinterned();
+        if not id.is_mmap_lane() {
+            return self.positions.get(id).ok_or(FlimgErr.InvalidHandle);
+        }
+        if self.external.get(id) is saved? do {
+            return saved;
+        }
+        let handle? = DiskHandle.imported(self.external.len().as(u32)) else { return error FlimgErr.ImageTooLarge; }
+        let _ = self.external.insert(id, handle.to_u32());
+        handle.to_u32()
+    }
+
+    fn decl(*self, raw: u32) -> !FlimgErr u32
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.decls.buffer(), .heap) and system(),
+    {
+        if raw >= self.local_base.* {
+            let handle? = DiskHandle.local(raw - self.local_base.*) else { return error FlimgErr.InvalidHandle; }
+            return handle.to_u32();
+        }
+        if self.decls.get(raw) is saved? do {
+            return saved;
+        }
+        let handle? = DiskHandle.imported(self.decls.len().as(u32)) else { return error FlimgErr.ImageTooLarge; }
+        let _ = self.decls.insert(raw, handle.to_u32());
+        handle.to_u32()
+    }
+
+    fn encode(self, pool: *SemanticPool<.A = A, .allocator = alloc>) -> !FlimgErr Tuple<Self, Section> where A :- Allocator, quote alloc: lift *A {
+        var plan = self;
+        let n = plan.order.len();
+        var result = Section.new(.term_section, n);
+        for i in 0usize..n {
+            result.ref.bytes.push(pool.tag_of(plan.order[i].*).raw);
+        }
+        while result.bytes.len() % 4usize != 0usize {
+            result.ref.bytes.push(0u8);
+        }
+        var table = TermTable.new(n);
+        var offset = 0u32;
+        for i in 0usize..n {
+            let id = plan.order[i].*;
+            let tag = pool.tag_of(id);
+            let raw = pool.data_of(id);
+            let len = pool.extra_slice(id).len;
+            let data = when {
+                len != 0u32 => offset,
+                data_is_term(tag) => plan.term(TermId.from_raw(raw).ok_or(FlimgErr.InvalidHandle)!)!,
+                data_is_decl(tag) => plan.decl(raw)!,
+                else => raw,
+            }
+            if i >= 64usize and len == 0u32 {
+                var key = TermProbe.new(tag, len, plan.structural_end);
+                key.push_disk(data);
+                table.insert(key.finish(), i);
+            }
+            result.word(data);
+            offset = offset.checked_add(len).ok_or(FlimgErr.ImageTooLarge)!;
+        }
+        for i in 0usize..n {
+            result.word(pool.extra_slice(plan.order[i].*).len);
+        }
+        for i in 0usize..n {
+            result.wide(pool.content_hash(plan.order[i].*));
+        }
+        for i in 0usize..n {
+            let id = plan.order[i].*;
+            let size = pool.extra_slice(id).len;
+            continue while size == 0u32;
+            var key = TermProbe.new(pool.tag_of(id), size, plan.structural_end);
+            for j in 0usize..size.as(usize) {
+                let raw = pool.extra_word(id, j).unwrap();
+                let word = when {
+                    pool.extra_is_term(id, j) => plan.term(TermId.from_raw(raw).ok_or(FlimgErr.InvalidHandle)!)!,
+                    pool.extra_is_decl(id, j) => plan.decl(raw)!,
+                    else => raw,
+                }
+                key.push_disk(word);
+                result.word(word);
+            }
+            table.insert(key.finish(), i);
+        }
+        table.emit(result.ref, plan.structural_end);
+        (plan, result)
+    }
+
+    fn imports(*self, images: Slice<MappedFlimg>) -> !FlimgErr Section {
+        var result = Section.new(.import_table, self.external.len() + self.decls.len());
+        result.word(self.external.len().as(u32));
+        result.word(self.decls.len().as(u32));
+        for i in 0usize..self.external.len() {
+            let id = self.external.key_at(i).unwrap();
+            let idx = id.lane().as(usize) - 128usize;
+            return error FlimgErr.MissingImport while idx >= images.len();
+            let image = images[idx];
+            return error FlimgErr.InvalidHandle while id.local_idx().as(u64) >= image.section(.term_section).entry_count;
+            let header = image.header.*;
+            let identity = header.package_merkle;
+            var key = identity.bytes;
+            result.ref.bytes.extend_from_slice(key.as_slice());
+            result.word(id.local_idx());
+        }
+        for i in 0usize..self.decls.len() {
+            let raw = self.decls.key_at(i).unwrap();
+            let mut_pos = result.bytes.len();
+            for j in 0usize..images.len() {
+                let image = images[j];
+                continue while raw < image.decl_base.*;
+                let index = raw - image.decl_base.*;
+                continue while index.as(u64) >= image.section(.decl_table).entry_count;
+                let header = image.header.*;
+                let identity = header.package_merkle;
+                var key = identity.bytes;
+                result.ref.bytes.extend_from_slice(key.as_slice());
+                result.word(index);
+                break;
+            }
+            return error FlimgErr.MissingImport while result.bytes.len() == mut_pos;
+        }
+        result
+    }
+}
+
+-- Resolve import-table Merkle keys while keeping the term columns mapped.
+-- The second mapping borrows no descriptor address from the image Vec.
+fn resolve_import(data: mmap_kit.ReadView, offset: usize, images: Slice<MappedFlimg>) -> !FlimgErr usize {
+    let key = key_at(data, offset);
+    for i in 0usize..images.len() {
+        let header = images[i].header.*;
+        return i while header.package_merkle == key;
+    }
+    error FlimgErr.MissingImport
+}
+
+fn mapped_lane(file: *File, image: *MappedFlimg, images: Slice<MappedFlimg>, decl_base: u32) -> !FlimgErr ReadonlyLane {
+    let record = image.section(.import_table);
+    let data = image.view(.import_table, 0usize, record.byte_len.as(usize))!;
+    return error FlimgErr.InvalidRecord while data.len() < 8usize;
+    let terms = image.word(.import_table, 0usize)!.as(usize);
+    let declarations = image.word(.import_table, 4usize)!.as(usize);
+    let count = terms + declarations;
+    return error FlimgErr.InvalidRecord while count.as(u64) != record.entry_count or 8usize + count * 36usize != data.len();
+    var imports = Vec<TermId>.new();
+    var decl_imports = Vec<DeclId>.new();
+    for i in 0usize..count {
+        let offset = 8usize + 36usize * i;
+        let source = resolve_import(data, offset, images)!;
+        let target = images[source];
+        let index = image.word(.import_table, offset + 32usize)!;
+        if i < terms {
+            return error FlimgErr.InvalidHandle while index < 64u32 or index.as(u64) >= target.section(.term_section).entry_count;
+            let id? = TermId.pack(target.lane.*, index) else { return error FlimgErr.InvalidHandle; }
+            imports.push(id);
+        } else {
+            return error FlimgErr.InvalidHandle while index.as(u64) >= target.section(.decl_table).entry_count;
+            let raw? = target.decl_base.*.checked_add(index) else { return error FlimgErr.InvalidHandle; }
+            decl_imports.push(DeclId.new(raw).ok_or(FlimgErr.InvalidHandle)!);
+        }
+    }
+    let d = image.section(.term_section);
+    let n = d.entry_count.as(usize);
+    let size = d.byte_len.as(usize);
+    return error FlimgErr.InvalidTerm while n < 64usize or n > 16_777_216usize;
+    let extra = (n + 3usize) / 4usize * 4usize + 16usize * n;
+    return error FlimgErr.InvalidTerm while size < extra or (size - extra) % 4usize != 0usize;
+    let tail = 16usize + term_capacity(n - 64usize) * 5usize + 4usize;
+    return error FlimgErr.InvalidTerm while size < extra + tail;
+    let _ = image.view(.term_section, 0usize, size)!;
+    let boundary = image.word(.term_section, size - 4usize)!;
+
+    -- The descriptor is the same open inode validated by MappedFlimg.
+    -- It is never reopened by path between validation and mapping.
+    let mapped = unsafe { Mapping.file(file, d.offset, size) }! {
+        _ => return error FlimgErr.IoFailed,
+    }
+    ReadonlyLane
+        .new(
+            mapped,
+            n,
+            (size - extra - tail) / 4usize,
+            imports,
+            .indexed_prefix = boundary,
+            .decl_base = decl_base,
+            .decl_count = image.section(.decl_table).entry_count.as(usize),
+            .decl_imports = decl_imports,
+        )! {
+        _ => return error FlimgErr.InvalidTerm,
+    }
+}
+
+-- FLIM4 term-section tail. The first 16 control bytes are mirrored so
+-- any group can be probed without an unaligned typed pointer or overrun.
+struct TermTable {
+    ctrl: Vec<u8>,
+    slots: Vec<u32>,
+}
+
+impl TermTable {
+    fn new(n: usize) -> Self {
+        let cap = term_capacity(n - 64usize);
+        var ctrl = Vec<u8>.with_capacity(cap);
+        var slots = Vec<u32>.with_capacity(cap);
+        for _ in 0usize..cap {
+            ctrl.push(0x80u8);
+            slots.push(0u32);
+        }
+        Self { ctrl: ctrl, slots: slots }
+    }
+
+    fn insert(*self, hash: u64, index: usize) {
+        let cap = self.ctrl.len();
+        var i = hash.as(usize) % cap;
+        while self.ctrl[i].* != 0x80u8 {
+            i = (i + 1usize) % cap;
+        }
+        self.ctrl[i].* = hash'bitvec[57..64].as(u8);
+        self.slots[i].* = index.as(u32);
+    }
+
+    fn emit(*self, out: *Section, boundary: u32) {
+        out.bytes.extend_from_slice(self.ctrl.as_slice());
+        out.bytes.extend_from_slice(self.ctrl.as_slice().slice(0usize, 16usize).unwrap());
+        for i in 0usize..self.slots.len() {
+            out.word(self.slots[i].*);
+        }
+        out.word(boundary);
+    }
+}

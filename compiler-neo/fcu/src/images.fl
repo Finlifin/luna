@@ -1,0 +1,206 @@
+{-
+    Export occurs at a quiescent barrier. All handle-producing sections
+    finish before the import directory is sealed. Mount first verifies
+    and reserves all fallible resources, then publishes a read-only lane.
+    Local declaration allocation cannot race upstream prefix changes.
+-}
+use fcu.Fcu;
+use flimg.FlimgErr;
+use flimg_body.BodySection;
+use flimg_decl.{cold_meta, declarations, exports}
+use flimg_deps.encode_deps;
+use flimg_impl.encode_impls;
+use flimg_reader.MappedFlimg;
+use flimg_summary.append_summary;
+use flimg_swiss.encode_strings;
+use flimg_terms.{TermPlan, mapped_lane}
+use flimg_writer.{Archive, Section, publish_image}
+use luna_base.{Blake3Hasher, DeclId, Digest128, Digest256, PackageId, TargetSpec}
+use std.fs.File;
+use std.mem.Allocator;
+use std.prelude.*;
+
+pub fn compiler_abi_hash(target: TargetSpec) -> Digest128 {
+    var h = Blake3Hasher.new();
+    h.write_str("luna.flimg.v4/8-24/1-31/term72/decl80/summary96/bir4");
+    h
+        .write_u32(
+            target.arch match {
+                .x86 => 0u32,
+                .x86_64 => 1u32,
+                .aarch64 => 2u32,
+                .riscv64 => 3u32,
+                .powerpc64 => 4u32,
+                .powerpc64le => 5u32,
+                .wasm32 => 6u32,
+                .wasm64 => 7u32,
+            },
+        );
+    h
+        .write_u32(
+            target.os match {
+                .linux => 0u32,
+                .windows => 1u32,
+                .macos => 2u32,
+                .freebsd => 3u32,
+                .wasi => 4u32,
+                .unknown => 5u32,
+            },
+        );
+    h
+        .write_u32(
+            target.env match {
+                .unspecified => 0u32,
+                .gnu => 1u32,
+                .musl => 2u32,
+                .msvc => 3u32,
+            },
+        );
+    h
+        .write_u32(
+            target.object_format match {
+                .elf => 0u32,
+                .coff => 1u32,
+                .mach_o => 2u32,
+                .wasm => 3u32,
+            },
+        );
+    h
+        .write_u32(
+            target.endian match {
+                .little => 0u32,
+                .big => 1u32,
+            },
+        );
+    h.write_u32(target.pointer_bits.as(u32));
+    h.finish_128()
+}
+
+pub fn flimg_path(dir: str, key: Digest256) -> String<> {
+    var bytes = key.bytes;
+    let hex = crypto_hash.to_hex(bytes.as_slice());
+    std.fmt.format("{}/{}.flimg", dir, hex.as_str())
+}
+
+fn publish(path: str, data: *Vec<u8>) -> !FlimgErr Digest256 {
+    var digest = Array<u8, 32usize>.from_repeat(0u8);
+    for i in 0usize..32usize {
+        digest[i].* = data[24usize + i].*;
+    }
+    let key = Digest256 { bytes: digest }
+    let directory = std.fs.metadata(path) match {
+        m! => m.is_dir(),
+        error .Os(2i64) => false,
+        error _ => return error FlimgErr.IoFailed,
+    }
+    if directory {
+        let file = flimg_path(path, key);
+        publish_image(file.as_str(), data)!;
+    } else {
+        publish_image(path, data)!;
+    }
+    key
+}
+
+impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn summaries(*self, input: TermPlan) -> !FlimgErr Tuple<TermPlan, Section> {
+        var plan = input;
+        var out = Section.new(.fn_summary_section, self.decls.len());
+        for i in 0usize..self.decls.len() {
+            let summary = self.decls.summaries.get(i).unwrap();
+            if summary is cert? do {
+                let fresh = cert.seal(self.pool, self.decls.summary_words())! {
+                    _ => return error FlimgErr.InvalidRecord,
+                }
+                return error FlimgErr.InvalidRecord while fresh.summary_hash != cert.summary_hash;
+            }
+            out = append_summary(out, plan.ref, summary)!;
+        }
+        let extra = self.decls.summary_words();
+        for i in 0usize..extra.len() {
+            out.word(extra[i].*);
+        }
+        (plan, out)
+    }
+
+    fn bodies(*self, plan: TermPlan) -> !FlimgErr Tuple<TermPlan, Section> {
+        var out = BodySection.new(plan, self.decls.len());
+        for i in 0usize..self.decls.len() {
+            let row = self.decls.meta.get(i).unwrap();
+            if not row.transparent {
+                out.absent();
+                continue;
+            }
+            let id = DeclId.new(self.decls.first_local() + i.as(u32)).unwrap();
+            let body? = self.decls.body(id) else { return error FlimgErr.InvalidRecord; }
+            out.append(body, self.pool)!;
+        }
+        out.finish()
+    }
+
+    pub fn export_flimg(*self, pkg: PackageId, out_path: str) -> !FlimgErr Digest256 {
+        let start = TermPlan.make(self.pool, self.decls.first_local())!;
+        let (p1, terms) = start.encode(self.pool)!;
+        let (p2, decls) = declarations(self.decls, p1)!;
+        let (p3, impls) = encode_impls(self.impl_index, p2)!;
+        let (p4, summaries) = self.summaries(p3)!;
+        let (plan, bodies) = self.bodies(p4)!;
+        let imports = plan.imports(self.mounted_images.as_slice())!;
+        let deps = self.deps.freeze();
+        var archive = Archive.new();
+        archive.add(imports)!;
+        archive.add(encode_strings(self.strings)!)!;
+        archive.add(terms)!;
+        archive.add(decls)!;
+        archive.add(exports(self.decls, self.strings)!)!;
+        archive.add(impls)!;
+        archive.add(summaries)!;
+        archive.add(encode_deps(deps.ref)!)!;
+        archive.add(bodies)!;
+        archive.add(cold_meta(self.decls, pkg.raw_u16().as(u32)))!;
+        let data = archive.finish(compiler_abi_hash(self.target.*))!;
+        publish(out_path, data.ref)
+    }
+
+    pub fn mount_upstream_flimg(*self, path: str, expected_merkle: Digest256) -> !FlimgErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(path, .heap, .external)
+                and write(.heap, .external)
+                and kill(self.mounted_images.buffer(), self.pool, .heap, .external)
+                and system(),
+    {
+        let file = File.open_str(path)! {
+            _ => return error FlimgErr.IoFailed,
+        }
+        var img = MappedFlimg.open(file.ref, compiler_abi_hash(self.target.*), .expected = expected_merkle)!;
+        for i in 0usize..self.mounted_images.len() {
+            let h = self.mounted_images[i].header.*;
+            return while h.package_merkle == expected_merkle;
+        }
+        return error FlimgErr.InvalidRecord while self.decls.len() != 0usize;
+        return error FlimgErr.LaneExhausted while self.mounted_images.len() >= 127usize;
+        let count = img.section(.decl_table).entry_count;
+        return error FlimgErr.InvalidRecord while count > 0x8000_0000u64 or img.section(.decl_table).byte_len < count * 80u64;
+        return error FlimgErr.InvalidRecord while img.section(.fn_summary_section).byte_len < count * 96u64;
+        return error FlimgErr.InvalidRecord while img.section(.body_index_and_ir).byte_len < count * 16u64;
+        return error FlimgErr.InvalidRecord while img.section(.fn_summary_section).entry_count != count
+            or img.section(.body_index_and_ir).entry_count != count;
+        let base = self.decls.first_local();
+        let end = base.checked_add(count.as(u32)).ok_or(FlimgErr.ImageTooLarge)!;
+        img.lane = 128u8 + self.mounted_images.len().as(u8);
+        img.decl_base = base;
+        let lane = mapped_lane(file.ref, img.ref, self.mounted_images.as_slice(), base)!;
+        self.mounted_images.try_reserve(1usize)! {
+            _ => return error FlimgErr.ImageTooLarge,
+        }
+        self.pool.mount_readonly_lane(img.lane, lane)! {
+            _ => return error FlimgErr.InvalidTerm,
+        }
+        self.mounted_images.try_push(img)! {
+            _ => return error FlimgErr.ImageTooLarge,
+        }
+        self.decls.base.* = end;
+    }
+}

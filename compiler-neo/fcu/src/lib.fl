@@ -2,7 +2,8 @@
     `luna_fcu` — FCU 并发引擎、单飞查询与零拷贝 .flimg v4 显式导出入口。
 -}
 pub use anal_unit.{AnalUnit, AnalUnitKind, DependeeKind}
-pub use fcu.{Fcu, InFlightGuard, PerThread, UnitState}
+pub use dep_graph.{DepGraph, Dependee, FrozenDeps, Observation}
+pub use fcu.{Fcu, PerThread}
 pub use flimg.{
     FLIMG_FORMAT_VERSION,
     FLIMG_MAGIC,
@@ -13,8 +14,19 @@ pub use flimg.{
     FlimgSectionDesc,
     FlimgSectionId,
     FlimgSectionWriter,
-    MappedFlimg,
 }
-pub use verify_summary.{FnVerificationSummary, VerifyFlags}
+pub use slot.{InFlightGuard, QueryErr, UnitResult, UnitSlot, UnitState, UnitTable}
+pub use verify_summary.{FnVerificationSummary, SummaryErr, VerifyFlags}
+pub use wait_graph.WaitGraph;
 
+pub use engine.DiagnosticBatch;
+pub use images.{compiler_abi_hash, flimg_path}
 use tests;
+pub use decl_table.{DeclMeta, DeclSource, DenseDeclTable}
+pub use flimg_reader.MappedFlimg;
+use flimg_terms;
+use image_tests;
+use term_tests;
+pub use flimg_body.MappedBody;
+pub use impl_index.{BLANKET, FrozenImplIndex, ImplEntry, ImplIndexBuilder, ImplPhase, ImplRequirement, NAMED}
+use concurrency_tests;

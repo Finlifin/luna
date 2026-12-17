@@ -1,0 +1,243 @@
+{-
+    The joined task group keeps both the FCU and the optional barrier
+    alive. Worker ids come from real ThreadPool lanes, never task ids.
+-}
+use anal_unit.{AnalUnit, AnalUnitKind}
+use dep_graph.Observation;
+use fcu.{Fcu, PerThread}
+use luna_base.{Blake3Hasher, DiagCode, DiagSpan, Digest128, TargetSpec}
+use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
+use slot.{QueryErr, UnitResult, UnitState}
+use source_map.{FileId, SourceMap}
+use std.prelude.*;
+use std.sync.{Barrier, Send}
+
+fn key(i: u32) -> AnalUnit = AnalUnit.of(.fn_body, i);
+
+fn value(i: u32) -> UnitResult {
+    var h = Blake3Hasher.new();
+    h.write_u32(i);
+    UnitResult { handle: i, digest: h.finish_128() }
+}
+
+fn dag(pt: *PerThread<fc>, unit: AnalUnit) -> !QueryErr UnitResult where quote fc: *Fcu {
+    let i = unit.id;
+    let span = DiagSpan { file: FileId.from_raw(0u32).unwrap(), start: i, len: 1u32, expansion: null }
+    fc.emit_diagnostic(DiagCode.new(321u16), span, "visited");
+    return value(1u32) while i < 2u32;
+    let a = pt.ensure_unit(key(i - 1u32), |p, k| dag(p, k))!;
+    let b = pt.ensure_unit(key(i - 2u32), |p, k| dag(p, k))!;
+    value(a.handle + b.handle)
+}
+
+struct Job {
+    target: *Fcu<>,
+    start: u32,
+    gate: *Barrier,
+    cycle: u32,
+}
+
+impl Send for Job {}
+
+impl Task for Job {
+    fn run(self, worker: usize) -> Control {
+        let fc = self.target;
+        var pt = PerThread<fc>.new(worker.as(u8));
+        let unit = key(self.start);
+        if self.cycle == 0u32 {
+            let result = pt.ensure_unit(unit, |p, u| dag(p, u)).unwrap();
+            std.panic.assert_eq(result, value(10946u32));
+        } else {
+            let barrier = self.gate;
+            let n = self.cycle;
+            let result =
+                pt
+                    .ensure_unit(
+                        unit,
+                        |p, u|
+                            do {
+                                let _ = barrier.wait();
+                                p.ensure_unit(key((u.id + 1u32) % n), |_q, v| value(v.id))
+                            },
+                    );
+            std.panic.assert(result matches error _);
+        }
+        Control.proceed
+    }
+}
+
+fn run(fc: *Fcu<>, workers: usize, count: usize, cycle: u32, gate: *Barrier) {
+    var threads = ThreadPool<Job>.new(workers)! {
+        _ => std.panic.panic("worker startup"),
+    }
+    var group = TaskGroup<Job>.new();
+    for i in 0usize..count {
+        let start = if cycle == 0u32 { 20u32 } else { i.as(u32) }
+        group.push(Job { target: fc, start: start, gate: gate, cycle: cycle });
+    }
+    std.panic.assert_eq(threads.run(group).unwrap().completed(), count);
+}
+
+fn check_dag(workers: usize) -> Digest128 {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let gate = Barrier.new(workers);
+    run(fc.ref, workers, 64usize, 0u32, gate.ref);
+    var sources = SourceMap<>.new();
+    let diags = fc.take_diagnostics().sorted(sources.ref);
+    std.panic.assert_eq(diags.len(), 21usize);
+    var h = Blake3Hasher.new();
+    for i in 0usize..21usize {
+        let diag = diags[i];
+        let location = diag.primary.*;
+        std.panic.assert_eq(location.start, i.as(u32));
+        h.write_u32(location.start);
+        h.write_u32(diag.code.number.*.as(u32));
+        h.write_str(diag.message.as_str());
+    }
+    let deps = fc.ref.deps.freeze();
+    std.panic.assert_eq(deps.csr.arc_count(), 38usize);
+    for j in 0usize..deps.digests.len() {
+        var bytes = deps.digests.get(j).unwrap().bytes;
+        h.write_bytes(bytes.as_slice());
+    }
+    h.finish_128()
+}
+
+test parallel_single_flight {
+    let serial = check_dag(1usize);
+    let parallel = check_dag(4usize);
+    std.panic.assert_eq(serial, parallel);
+}
+
+fn cycle_test(n: usize) {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let gate = Barrier.new(n);
+    run(fc.ref, n, n, n.as(u32), gate.ref);
+    let graph = fc.ref.wait_graph;
+    std.panic.assert_eq(graph.cycle_count(), 1usize);
+    let path = graph.cycle(0usize).unwrap();
+    std.panic.assert_eq(path.len(), n);
+    for i in 0usize..n {
+        let unit = key(i.as(u32));
+        std.panic.assert_eq(path.get(i).unwrap(), unit);
+        std.panic.assert_eq(fc.ref.units.status(unit), UnitState.failed);
+    }
+    var sources = SourceMap<>.new();
+    let diags = fc.take_diagnostics().sorted(sources.ref);
+    std.panic.assert_eq(diags.len(), 1usize);
+    std.panic.assert_eq(diags[0usize].notes.len(), n);
+    let empty = fc.take_diagnostics().sorted(sources.ref);
+    std.panic.assert_eq(empty.len(), 0usize);
+}
+
+test contention_cycles {
+    cycle_test(1usize);
+    cycle_test(2usize);
+    cycle_test(3usize);
+}
+
+{-
+    Product-level cutoff. The caller never observes the opaque body.
+    A changed exported product really invalidates and reclaims its slot.
+-}
+use anal_unit.DependeeKind;
+use dep_graph.Dependee;
+
+test opaque_body_early_cutoff {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var pt = PerThread<fc.ref>.new(0u8);
+    let caller = key(7u32);
+    let signature = AnalUnit.of(.decl_sig, 2u32);
+    let verify = AnalUnit.of(.fn_verify, 2u32);
+    let stable = Digest128.hash_str("stable signature");
+    let summary = Digest128.hash_str("stable summary");
+    let original =
+        pt
+            .ensure_unit(
+                caller,
+                |p, _u|
+                    do {
+                        let a =
+                            p
+                                .ensure_unit(
+                                    signature,
+                                    |q, _k|
+                                        do {
+                                            q.observe(Observation.new(.src_header_hash, 2u64, Digest128.hash_str("header")));
+                                            UnitResult { handle: 18u32, digest: stable }
+                                        },
+                                )!;
+                        let b =
+                            p
+                                .ensure_unit(
+                                    verify,
+                                    |q, _k|
+                                        do {
+                                            q.observe(Observation.new(.src_body_hash, 2u64, Digest128.hash_str("old body")));
+                                            UnitResult { handle: 23u32, digest: summary }
+                                        },
+                                )!;
+                        p.observe(Observation.new(.negative_lookup, 33u64, Digest128.ZERO));
+                        value(a.handle + b.handle)
+                    },
+            )
+            .unwrap();
+    std.panic.assert_eq(original.handle, 41u32);
+    let changed_body = [Observation.new(.src_body_hash, 2u64, Digest128.hash_str("new body"))];
+    std.panic.assert(not fc.verify_or_invalidate(verify, changed_body.as_slice()));
+    std.panic.assert(fc.verify_or_invalidate(signature, changed_body.as_slice()));
+    let _ =
+        pt
+            .ensure_unit(
+                verify,
+                |p, _u|
+                    do {
+                        p.observe(Observation.new(.src_body_hash, 2u64, Digest128.hash_str("new body")));
+                        UnitResult { handle: 24u32, digest: summary }
+                    },
+            )
+            .unwrap();
+    let changed = [changed_body[0usize].*, Observation.new(.decl_sig, 2u64, stable), Observation.new(.fn_summary, 2u64, summary)];
+    std.panic.assert(fc.verify_or_invalidate(caller, changed.as_slice()));
+    let reuse = pt.ensure_unit(caller, |_p, _u| value(0u32)).unwrap();
+    std.panic.assert_eq(reuse, original);
+    let now_present = [Observation.new(.negative_lookup, 33u64, Digest128.hash_str("export"))];
+    std.panic.assert(not fc.verify_or_invalidate(caller, now_present.as_slice()));
+    let fresh =
+        pt
+            .ensure_unit(
+                caller,
+                |p, _u|
+                    do {
+                        p.observe(Observation.new(.module_export, 33u64, Digest128.hash_str("export")));
+                        value(42u32)
+                    },
+            )
+            .unwrap();
+    std.panic.assert_eq(fresh, value(42u32));
+    let observed = fc.ref.deps.dependencies(caller);
+    std.panic.assert_eq(observed.len(), 1usize);
+    std.panic.assert_eq(observed.get(0usize).unwrap().dependee.kind, DependeeKind.module_export);
+    std.panic.assert(fc.verify_or_invalidate(caller, now_present.as_slice()));
+}
+
+test all_kinds_share_state_machine {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var pt = PerThread<fc.ref>.new(0u8);
+    for i in 0u16..24u16 {
+        let unit = AnalUnit.of(AnalUnitKind.from_code(i).unwrap(), 7u32);
+        let initial = pt.ensure_unit(unit, |_p, u| value(u.kind.as(u32))).unwrap();
+        std.panic.assert_eq(initial, value(i.as(u32)));
+        let cached = pt.ensure_unit(unit, |_p, _u| value(25u32)).unwrap();
+        std.panic.assert_eq(initial, cached);
+        std.panic.assert_eq(fc.ref.units.status(unit), UnitState.done);
+    }
+    let direct = pt.ensure_unit(key(100u32), |p, u| p.ensure_unit(u, |_p, _u| value(42u32)));
+    std.panic.assert(direct matches error _);
+    std.panic.assert_eq(fc.ref.units.status(key(100u32)), UnitState.failed);
+    let broken = pt.ensure_unit(key(101u32), |_p, _u| error QueryErr.Failed);
+    std.panic.assert(broken matches error QueryErr.Failed);
+    let transitive = pt.ensure_unit(key(102u32), |p, _u| p.ensure_unit(key(101u32), |_q, _v| value(33u32)));
+    std.panic.assert(transitive matches error QueryErr.TransitiveFail);
+    std.panic.assert_eq(fc.ref.units.status(key(102u32)), UnitState.transitive_fail);
+}

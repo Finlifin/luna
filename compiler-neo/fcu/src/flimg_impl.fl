@@ -1,0 +1,209 @@
+{-
+    Static impl table. Its 16-word candidate rows are never reconstructed
+    into an index at mount. Slab offsets remain qualified by the image lane.
+-}
+use flimg.FlimgErr;
+use flimg_reader.{MappedFlimg, uint}
+use flimg_swiss.{Swiss, impl_hash}
+use flimg_terms.TermPlan;
+use flimg_writer.Section;
+use impl_index.{BLANKET, FrozenImplIndex, INHERENT, ImplEntry, ImplPhase, ImplRequirement, NAMED}
+use luna_base.{DeclId, DiskHandle, ExtraSlice, SymId}
+use luna_pool.{SemanticPool, TermId}
+use mmap_kit.ReadView;
+use std.mem.Allocator;
+use std.prelude.*;
+
+fn phase_id(phase: ImplPhase) -> u32 {
+    phase match {
+        .runtime => 0u32,
+        .compile_time => 1u32,
+        .two_phase => 2u32,
+    }
+}
+
+fn encode_impls(index: *FrozenImplIndex, source: TermPlan) -> !FlimgErr Tuple<TermPlan, Section> {
+    var plan = source;
+    var table = Swiss.new(index.buckets.len())!;
+    var slab = Section.new(.impl_swiss_table, 0usize);
+    slab.word(index.len().as(u32));
+    slab.word(index.terms.len().as(u32));
+    slab.word(index.obligations.len().as(u32));
+    for i in 0usize..index.len() {
+        let row = index.rows.get(i).unwrap();
+        let e = row.entry;
+        let impl_id = plan.decl(e.impl_decl.raw_u32())!;
+        let trait_id = plan.decl(e.trait_decl.raw_u32())!;
+        let span = index.buckets.get(row.key()).unwrap();
+        if span.start_usize() == i {
+            let head = row.key()'bitvec[0..32].as(u32);
+            let key = when {
+                head == NAMED => impl_id,
+                e.inherent => 0u32,
+                else => trait_id,
+            }
+            table.insert(impl_hash(key, head), key, head, span)!;
+        }
+        slab.word(impl_id);
+        slab.word(trait_id);
+        slab.word(plan.term(e.subject)!);
+        slab.word(phase_id(e.phase));
+        slab.word(e.priority);
+        slab.word(e.precision);
+        slab.word(e.params);
+        slab.word(e.args.start);
+        slab.word(e.args.len);
+        slab.word(e.assoc_types.start);
+        slab.word(e.assoc_types.len);
+        slab.word(e.constraints.start);
+        slab.word(e.constraints.len);
+        slab
+            .word(
+                e.name match {
+                    x? => x.raw_u32(),
+                    null => u32.MAX,
+                },
+            );
+        slab.word(e.inherent.select(1u32, 0u32));
+        slab.word(row.head);
+    }
+    for i in 0usize..index.terms.len() {
+        slab.word(plan.term(index.term(i).unwrap())!);
+    }
+    for i in 0usize..index.obligations.len() {
+        let (kind, left, right) = index.requirement(i).unwrap() match {
+            .equal(a, b) => (0u32, plan.term(a)!, plan.term(b)!),
+            .unequal(a, b) => (1u32, plan.term(a)!, plan.term(b)!),
+            .satisfies(a, t) => (2u32, plan.term(a)!, plan.decl(t.raw_u32())!),
+        }
+        slab.word(kind);
+        slab.word(left);
+        slab.word(right);
+    }
+    var output = table.encode(.impl_swiss_table);
+    output.ref.bytes.extend_from_slice(slab.bytes.as_slice());
+    (plan, output)
+}
+
+struct Slabs {
+    rows: usize,
+    terms: usize,
+    reqs: usize,
+    entries: usize,
+    params: usize,
+    constraints: usize,
+}
+
+fn get(view: ReadView, index: usize) -> u32 = uint(view, index * 4usize, 4usize).as(u32);
+
+fn bounds(view: ReadView, index: usize, max_len: usize) -> !FlimgErr ExtraSlice {
+    let range? = ExtraSlice.new(get(view, index), get(view, index + 1usize)) else { return error FlimgErr.InvalidRecord; }
+    return error FlimgErr.InvalidRecord while range.end_usize() > max_len;
+    range
+}
+
+impl:impl_access MappedFlimg {
+    fn slabs(*self) -> !FlimgErr Slabs {
+        let start = self.impl_payload_start()!;
+        let data = self.view(.impl_swiss_table, start, 12usize)!;
+        let n = get(data, 0usize).as(usize);
+        let m = get(data, 1usize).as(usize);
+        let k = get(data, 2usize).as(usize);
+        let first = start + 12usize;
+        let second = first + n * 64usize;
+        let third = second + m * 4usize;
+        return error FlimgErr.InvalidRecord while third + k * 12usize != self.section(.impl_swiss_table).byte_len.as(usize);
+        Slabs { rows: first, terms: second, reqs: third, entries: n, params: m, constraints: k }
+    }
+
+    fn disk_decl(*self, pool: *SemanticPool<.A = A, .allocator = a>, id: DeclId) -> !FlimgErr ?u32 where A :- Allocator, quote a: lift *A {
+        let raw = id.raw_u32();
+        if raw >= self.decl_base.* {
+            let local = raw - self.decl_base.*;
+            return null while local.as(u64) >= self.section(.decl_table).entry_count;
+            return local;
+        }
+        let n = self.word(.import_table, 4usize)!;
+        for i in 0u32..n {
+            let handle = DiskHandle.imported(i).ok_or(FlimgErr.InvalidHandle)!.to_u32();
+            return handle while pool.mapped_decl(self.lane.*, handle) == id;
+        }
+        null
+    }
+
+    pub fn find_impls(
+        *self,
+        pool: *SemanticPool<.A = A, .allocator = a>,
+        id: DeclId,
+        head: u32,
+    ) -> !FlimgErr ExtraSlice where A :- Allocator, quote a: lift *A {
+        return ExtraSlice.EMPTY while head > 255u32 and head != BLANKET and head != NAMED;
+        let key? = self.disk_decl(pool, id)! else { return ExtraSlice.EMPTY; }
+        let r = self.impl_bucket(key, head)!;
+        r.unwrap_or(ExtraSlice.EMPTY)
+    }
+
+    pub fn find_inherent(*self, head: u32) -> !FlimgErr ExtraSlice {
+        return ExtraSlice.EMPTY while head > 255u32;
+        let r = self.impl_bucket(0u32, INHERENT + head)!;
+        r.unwrap_or(ExtraSlice.EMPTY)
+    }
+
+    pub fn impl_entry(
+        *self,
+        pool: *SemanticPool<.A = A, .allocator = a>,
+        index: usize,
+    ) -> !FlimgErr ImplEntry where A :- Allocator, quote a: lift *A {
+        let layout = self.slabs()!;
+        return error FlimgErr.InvalidHandle while index >= layout.entries;
+        let data = self.view(.impl_swiss_table, layout.rows + index * 64usize, 64usize)!;
+        let lane = self.lane.*;
+        let phase: ImplPhase = get(data, 3usize) match {
+            0u32 => .runtime,
+            1u32 => .compile_time,
+            2u32 => .two_phase,
+            _ => return error FlimgErr.InvalidRecord,
+        }
+        ImplEntry {
+            impl_decl: pool.mapped_decl(lane, get(data, 0usize)).ok_or(FlimgErr.InvalidHandle)!,
+            trait_decl: pool.mapped_decl(lane, get(data, 1usize)).ok_or(FlimgErr.InvalidHandle)!,
+            subject: pool.mapped_term(lane, get(data, 2usize)).ok_or(FlimgErr.InvalidHandle)!,
+            phase: phase,
+            priority: get(data, 4usize),
+            precision: get(data, 5usize),
+            params: get(data, 6usize),
+            args: bounds(data, 7usize, layout.params)!,
+            assoc_types: bounds(data, 9usize, layout.params)!,
+            constraints: bounds(data, 11usize, layout.constraints)!,
+            name: SymId.new(get(data, 13usize)),
+            inherent: get(data, 14usize) == 1u32,
+            lane: lane,
+        }
+    }
+
+    pub fn impl_term(*self, pool: *SemanticPool<.A = A, .allocator = a>, index: usize) -> !FlimgErr TermId where A :- Allocator, quote a: lift *A {
+        let layout = self.slabs()!;
+        return error FlimgErr.InvalidHandle while index >= layout.params;
+        let value = self.word(.impl_swiss_table, layout.terms + 4usize * index)!;
+        pool.mapped_term(self.lane.*, value).ok_or(FlimgErr.InvalidHandle)
+    }
+
+    pub fn impl_requirement(
+        *self,
+        pool: *SemanticPool<.A = A, .allocator = a>,
+        index: usize,
+    ) -> !FlimgErr ImplRequirement where A :- Allocator, quote a: lift *A {
+        let layout = self.slabs()!;
+        return error FlimgErr.InvalidHandle while index >= layout.constraints;
+        let data = self.view(.impl_swiss_table, layout.reqs + 12usize * index, 12usize)!;
+        let lane = self.lane.*;
+        let left = pool.mapped_term(lane, get(data, 1usize)).ok_or(FlimgErr.InvalidHandle)!;
+        let right = get(data, 2usize);
+        get(data, 0usize) match {
+            0u32 => .equal(left, pool.mapped_term(lane, right).ok_or(FlimgErr.InvalidHandle)!),
+            1u32 => .unequal(left, pool.mapped_term(lane, right).ok_or(FlimgErr.InvalidHandle)!),
+            2u32 => .satisfies(left, pool.mapped_decl(lane, right).ok_or(FlimgErr.InvalidHandle)!),
+            _ => return error FlimgErr.InvalidRecord,
+        }
+    }
+}

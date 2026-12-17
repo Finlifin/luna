@@ -13,6 +13,8 @@ pub const PACKAGE = {
         std: { namespace: "lang.flurry" },
         luna_base: { path: "../base" },
         luna_hir: { path: "../hir" },
+        crypto_hash: { path: "../../packages/crypto_hash" },
+        source_map: { path: "../../packages/source_map" },
         luna_pool: { path: "../pool" },
         luna_body_ir: { path: "../body_ir" },
         mmap_kit: { path: "../../packages/mmap_kit" },

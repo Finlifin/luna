@@ -1,0 +1,223 @@
+{-
+    DeclTable contains 20-word local records followed by field TermIds,
+    associated DeclIds and u64 layout offsets. All references are disk
+    handles except image-local symbol and module indices. The cold source
+    record carries header and body digests independently.
+-}
+use decl_table.{DeclMeta, DenseDeclTable}
+use flimg.FlimgErr;
+use flimg_reader.{MappedFlimg, uint}
+use flimg_swiss.{Swiss, export_hash}
+use flimg_terms.TermPlan;
+use flimg_writer.Section;
+use luna_base.{DeclId, Digest128, ExtraSlice, StringPool, SymId}
+use luna_pool.{NicheKind, NominalKind, SemanticPool, TermId, TypeLayout}
+use mmap_kit.ReadView;
+use std.mem.Allocator;
+use std.prelude.*;
+
+const STRIDE: usize = 80usize;
+
+fn role(kind: NominalKind) -> u32 {
+    kind match {
+        .structure => 0u32,
+        .enumeration => 1u32,
+        .product => 2u32,
+        .array => 3u32,
+    }
+}
+
+fn niche_code(niche: NicheKind) -> u32 {
+    niche match {
+        .none => 0u32,
+        .bool_niche => 1u32,
+        .non_zero => 2u32,
+        .u32_max => 3u32,
+        .option_case_custom => 4u32,
+    }
+}
+
+fn append_layout(out: *Section, layout: ?TypeLayout) {
+    let l? = layout else {
+        for _ in 0usize..7usize {
+            out.word(0u32);
+        }
+        return;
+    }
+    out.word(l.align);
+    out.wide(l.size);
+    out.word(niche_code(l.niche));
+    out.word(l.fields.start);
+    out.word(l.fields.len);
+    out.word(l.is_zst.select(1u32, 0u32));
+}
+
+fn exports(table: *DenseDeclTable, strings: *StringPool<>) -> !FlimgErr Section {
+    var swiss = Swiss.new(table.len())!;
+    for i in 0usize..table.len() {
+        let row = table.meta.get(i).unwrap();
+        continue while not row.exported;
+        let name? = strings.get(row.name) else { return error FlimgErr.InvalidHandle; }
+        swiss.insert(export_hash(row.module, name), row.module, row.name.raw_u32(), ExtraSlice.new(i.as(u32), 1u32).unwrap())!;
+    }
+    swiss.encode(.export_swiss_table)
+}
+
+fn declarations(table: *DenseDeclTable, input: TermPlan) -> !FlimgErr Tuple<TermPlan, Section> {
+    var plan = input;
+    var out = Section.new(.decl_table, table.len());
+    let field_end = table.fields.len().as(u32);
+    let assoc_end = field_end.checked_add(table.associated.len().as(u32)).ok_or(FlimgErr.ImageTooLarge)!;
+    for i in 0usize..table.len() {
+        let row = table.meta.get(i).unwrap();
+        out.word(row.name.raw_u32());
+        out.word(row.module);
+        out.word(row.exported.select(1u32, 0u32));
+        let sig = table.signatures.get(i).unwrap();
+        out
+            .word(
+                sig match {
+                    core? => plan.term(core)!,
+                    null => u32.MAX,
+                },
+            );
+        out.word(role(row.kind));
+        out.word(row.fields.start);
+        out.word(row.fields.len);
+        out.word(row.associated.start);
+        out.word(row.associated.len);
+        out.word(row.transparent.select(1u32, 0u32));
+        append_layout(out.ref, table.layouts.get(i).unwrap());
+        out.word(field_end);
+        out.word(assoc_end);
+        out.word(table.offsets.len().as(u32));
+    }
+    for i in 0usize..table.fields.len() {
+        out.word(plan.term(table.fields.get(i).unwrap())!);
+    }
+    for i in 0usize..table.associated.len() {
+        out.word(plan.decl(table.associated.get(i).unwrap().raw_u32())!);
+    }
+    for i in 0usize..table.offsets.len() {
+        out.wide(table.offsets.get(i).unwrap());
+    }
+    (plan, out)
+}
+
+fn cold_meta(table: *DenseDeclTable, pkg: u32) -> Section {
+    var out = Section.new(.cold_meta, table.len());
+    out.word(pkg);
+    for i in 0usize..table.len() {
+        let src = table.sources.get(i).unwrap();
+        let (header, body) = src match {
+            s? => (s.owner.header_hash, s.owner.body_hash),
+            null => (Digest128.ZERO, Digest128.ZERO),
+        }
+        out.digest(header);
+        out.digest(body);
+    }
+    out
+}
+
+fn col(v: ReadView, i: usize) -> u32 = uint(v, 4usize * i, 4usize).as(u32);
+
+fn span(v: ReadView, i: usize, n: u32) -> !FlimgErr ExtraSlice {
+    let r? = ExtraSlice.new(col(v, i), col(v, i + 1usize)) else { return error FlimgErr.InvalidRecord; }
+    return error FlimgErr.InvalidRecord while r.end_usize() > n.as(usize);
+    r
+}
+
+impl:decl_access MappedFlimg {
+    pub fn decl_view(*self, index: u32) -> &self !FlimgErr ReadView {
+        let d = self.section(.decl_table);
+        return error FlimgErr.InvalidHandle while index.as(u64) >= d.entry_count;
+        let v = self.view(.decl_table, index.as(usize) * STRIDE, STRIDE)!;
+        let end = d.entry_count * STRIDE.as(u64) + 4u64 * col(v, 18usize).as(u64) + 8u64 * col(v, 19usize).as(u64);
+        return error FlimgErr.InvalidRecord while end != d.byte_len or col(v, 17usize) > col(v, 18usize);
+        v
+    }
+
+    pub fn metadata(*self, index: u32) -> !FlimgErr DeclMeta {
+        let v = self.decl_view(index)!;
+        let kind: NominalKind = col(v, 4usize) match {
+            0u32 => .structure,
+            1u32 => .enumeration,
+            2u32 => .product,
+            3u32 => .array,
+            _ => return error FlimgErr.InvalidRecord,
+        }
+        DeclMeta {
+            name: SymId.new(col(v, 0usize)).ok_or(FlimgErr.InvalidHandle)!,
+            module: col(v, 1usize),
+            exported: col(v, 2usize) == 1u32,
+            transparent: col(v, 9usize) == 1u32,
+            kind: kind,
+            fields: span(v, 5usize, col(v, 17usize))!,
+            associated: span(v, 7usize, col(v, 18usize) - col(v, 17usize))!,
+        }
+    }
+
+    pub fn signature(*self, pool: *SemanticPool<.A = A, .allocator = a>, index: u32) -> !FlimgErr ?TermId where A :- Allocator, quote a: lift *A {
+        let v = self.decl_view(index)!;
+        let raw = col(v, 3usize);
+        return null while raw == u32.MAX;
+        pool.mapped_term(self.lane.*, raw).ok_or(FlimgErr.InvalidHandle)!
+    }
+
+    pub fn field_type(
+        *self,
+        pool: *SemanticPool<.A = A, .allocator = a>,
+        index: u32,
+        i: usize,
+    ) -> !FlimgErr TermId where A :- Allocator, quote a: lift *A {
+        let r = self.metadata(index)!.fields;
+        return error FlimgErr.InvalidHandle while i >= r.len_usize();
+        let start = self.section(.decl_table).entry_count.as(usize) * STRIDE;
+        let raw = self.word(.decl_table, start + (r.start_usize() + i) * 4usize)!;
+        pool.mapped_term(self.lane.*, raw).ok_or(FlimgErr.InvalidHandle)
+    }
+
+    pub fn associated(
+        *self,
+        pool: *SemanticPool<.A = A, .allocator = a>,
+        index: u32,
+        i: usize,
+    ) -> !FlimgErr DeclId where A :- Allocator, quote a: lift *A {
+        let r = self.metadata(index)!.associated;
+        return error FlimgErr.InvalidHandle while i >= r.len_usize();
+        let v = self.decl_view(index)!;
+        let start = self.section(.decl_table).entry_count.as(usize) * STRIDE + col(v, 17usize).as(usize) * 4usize;
+        let raw = self.word(.decl_table, start + (r.start_usize() + i) * 4usize)!;
+        pool.mapped_decl(self.lane.*, raw).ok_or(FlimgErr.InvalidHandle)
+    }
+
+    pub fn layout(*self, index: u32) -> !FlimgErr ?TypeLayout {
+        let v = self.decl_view(index)!;
+        let alignment = col(v, 10usize);
+        return null while alignment == 0u32;
+        let niche: NicheKind = col(v, 13usize) match {
+            0u32 => .none,
+            1u32 => .bool_niche,
+            2u32 => .non_zero,
+            3u32 => .u32_max,
+            4u32 => .option_case_custom,
+            _ => return error FlimgErr.InvalidRecord,
+        }
+        TypeLayout {
+            size: uint(v, 44usize, 8usize),
+            align: alignment,
+            niche: niche,
+            fields: span(v, 14usize, col(v, 19usize))!,
+            is_zst: col(v, 16usize) != 0u32,
+        }
+    }
+
+    pub fn layout_offset(*self, index: u32, i: usize) -> !FlimgErr u64 {
+        let l? = self.layout(index)! else { return error FlimgErr.InvalidHandle; }
+        return error FlimgErr.InvalidHandle while i >= l.fields.len_usize();
+        let v = self.decl_view(index)!;
+        let start = self.section(.decl_table).entry_count.as(usize) * STRIDE + col(v, 18usize).as(usize) * 4usize;
+        let data = self.view(.decl_table, start + (l.fields.start_usize() + i) * 8usize, 8usize)!;
+        uint(data, 0usize, 8usize)
+    }
+}

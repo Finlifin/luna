@@ -1,0 +1,115 @@
+{-
+    Index zero is the local frozen table. High lanes name borrowed
+    upstream sections. Callers retain the lane on every ImplEntry so
+    that substitution and constraint offsets cannot change domains.
+-}
+use decl_table.DeclMeta;
+use fcu.Fcu;
+use flimg.FlimgErr;
+use flimg_reader.MappedFlimg;
+use impl_index.{ImplEntry, ImplRequirement, NAMED}
+use luna_base.{DeclId, ExtraSlice}
+use luna_pool.TermId;
+use luna_pool.TypeLayout;
+use std.mem.Allocator;
+use std.prelude.*;
+use verify_summary.FnVerificationSummary;
+
+impl:frozen_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn image(*self, lane: u8) -> &self ?*MappedFlimg {
+        return null while lane < 128u8 or lane == 255u8;
+        self.mounted_images.get_ref((lane - 128u8).as(usize))
+    }
+
+    pub fn impl_bucket(*self, lane: u8, id: DeclId, head: u32) -> !FlimgErr ExtraSlice {
+        if lane == 0u8 {
+            return self.impl_index.named(id) while head == NAMED;
+            return self.impl_index.bucket(id, head);
+        }
+        let img? = self.image(lane) else { return error FlimgErr.InvalidHandle; }
+        img.find_impls(self.pool, id, head)
+    }
+
+    pub fn inherent_bucket(*self, lane: u8, head: u32) -> !FlimgErr ExtraSlice {
+        return self.impl_index.inherent(head) while lane == 0u8;
+        let img? = self.image(lane) else { return error FlimgErr.InvalidHandle; }
+        img.find_inherent(head)
+    }
+
+    pub fn impl_entry(*self, lane: u8, index: usize) -> !FlimgErr ImplEntry {
+        return self.impl_index.entry(index).ok_or(FlimgErr.InvalidHandle)! while lane == 0u8;
+        let img? = self.image(lane) else { return error FlimgErr.InvalidHandle; }
+        img.impl_entry(self.pool, index)
+    }
+
+    pub fn impl_term(*self, lane: u8, index: usize) -> !FlimgErr TermId {
+        return self.impl_index.term(index).ok_or(FlimgErr.InvalidHandle)! while lane == 0u8;
+        let img? = self.image(lane) else { return error FlimgErr.InvalidHandle; }
+        img.impl_term(self.pool, index)
+    }
+
+    pub fn impl_requirement(*self, lane: u8, index: usize) -> !FlimgErr ImplRequirement {
+        return self.impl_index.requirement(index).ok_or(FlimgErr.InvalidHandle)! while lane == 0u8;
+        let img? = self.image(lane) else { return error FlimgErr.InvalidHandle; }
+        img.impl_requirement(self.pool, index)
+    }
+}
+
+impl:decl_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn upstream(*self, id: DeclId) -> &self ?*MappedFlimg {
+        return null while id.raw_u32() >= self.decls.first_local();
+        for i in 0usize..self.mounted_images.len() {
+            let img = self.mounted_images.get_ref(i).unwrap();
+            let offset = id.raw_u32().as(u64);
+            return img while offset < img.decl_base.*.as(u64) + img.section(.decl_table).entry_count;
+        }
+        null
+    }
+
+    pub fn metadata(*self, id: DeclId) -> !FlimgErr DeclMeta {
+        let img? = self.upstream(id) else { return self.decls.metadata(id).ok_or(FlimgErr.InvalidHandle); }
+        img.metadata(id.raw_u32() - img.decl_base.*)
+    }
+
+    pub fn signature(*self, id: DeclId) -> !FlimgErr ?TermId {
+        let img? = self.upstream(id) else { return self.decls.signature(id); }
+        img.signature(self.pool, id.raw_u32() - img.decl_base.*)
+    }
+
+    pub fn summary(*self, id: DeclId) -> !FlimgErr ?FnVerificationSummary {
+        let img? = self.upstream(id) else { return self.decls.summary(id); }
+        img.summary(self.pool, id.raw_u32() - img.decl_base.*)
+    }
+
+    pub fn layout(*self, id: DeclId) -> !FlimgErr ?TypeLayout {
+        let img? = self.upstream(id) else { return self.decls.layout(id); }
+        img.layout(id.raw_u32() - img.decl_base.*)
+    }
+
+    pub fn field_count(*self, id: DeclId) -> usize {
+        let row = self.metadata(id)! {
+            _ => return 0usize,
+        }
+        row.fields.len_usize()
+    }
+
+    pub fn field_type(*self, id: DeclId, index: usize) -> ?TermId {
+        if self.upstream(id) is img? do {
+            return img.field_type(self.pool, id.raw_u32() - img.decl_base.*, index)! {
+                _ => return null,
+            }
+        }
+        let row? = self.decls.metadata(id) else { return null; }
+        return null while index >= row.fields.len_usize();
+        self.decls.fields.get(row.fields.start_usize() + index)
+    }
+
+    pub fn associated(*self, id: DeclId, index: usize) -> !FlimgErr DeclId {
+        if self.upstream(id) is img? do {
+            return img.associated(self.pool, id.raw_u32() - img.decl_base.*, index);
+        }
+        let row = self.metadata(id)!;
+        return error FlimgErr.InvalidHandle while index >= row.associated.len_usize();
+        self.decls.associated.get(row.associated.start_usize() + index).ok_or(FlimgErr.InvalidHandle)
+    }
+}

@@ -1,0 +1,107 @@
+{-
+    Exercise real file publication, independent mappings and cold corruption.
+    Keep the old mapping alive to detect accidental in-place writes.
+-}
+use flimg.{FlimgErr, FlimgSectionId}
+use flimg_reader.MappedFlimg;
+use flimg_swiss.{Swiss, encode_strings, export_hash, impl_hash}
+use flimg_writer.{Archive, Section, publish_image}
+use luna_base.Digest128;
+use luna_base.{ExtraSlice, StringPool}
+use std.fs.File;
+use std.prelude.*;
+
+fn image_data(abi: Digest128) -> !FlimgErr Vec<u8> {
+    var archive = Archive.new();
+    archive.add(Section.new(.import_table, 0usize))!;
+    var strings = StringPool<>.new();
+    var exports = Swiss.new(40usize)!;
+    for i in 0u32..40u32 {
+        let text = std.fmt.format("x字段{}", i);
+        let key = strings.intern(text.as_str())! {
+            _ => return error FlimgErr.ImageTooLarge,
+        }
+        exports.insert(export_hash(1u32, text.as_str()), 1u32, key.raw_u32(), ExtraSlice.new(i, 1u32).unwrap())!;
+    }
+    archive.add(encode_strings(strings.ref)!)!;
+    var terms = Section.new(.term_section, 1usize);
+    terms.word(42u32);
+    archive.add(terms)!;
+    var decl = Section.new(.decl_table, 40usize);
+    for i in 0u32..40u32 {
+        decl.word(i);
+    }
+    archive.add(decl)!;
+    archive.add(exports.encode(.export_swiss_table))!;
+    var impls = Swiss.new(1usize)!;
+    impls.insert(impl_hash(3u32, 11u32), 3u32, 11u32, ExtraSlice.new(3u32, 4u32).unwrap())!;
+    archive.add(impls.encode(.impl_swiss_table))!;
+    archive.add(Section.new(.fn_summary_section, 0usize))!;
+    archive.add(Section.new(.dep_graph_csr, 0usize))!;
+    var body = Section.new(.body_index_and_ir, 2usize);
+    for i in 0u32..16385u32 {
+        body.word(i);
+    }
+    archive.add(body)!;
+    var meta = Section.new(.cold_meta, 1usize);
+    meta.word(100u32);
+    archive.add(meta)!;
+    archive.finish(abi)
+}
+
+fn reopen(path: str, bytes: *Vec<u8>, abi: Digest128) -> !FlimgErr MappedFlimg {
+    publish_image(path, bytes)!;
+    let file = File.open_str(path)! {
+        _ => return error FlimgErr.IoFailed,
+    }
+    MappedFlimg.open(file.ref, abi)
+}
+
+fn check_image(path: str) -> !FlimgErr void {
+    let abi = Digest128.hash_str("test-abi");
+    var data = image_data(abi)!;
+    let first = reopen(path, data.ref, abi)!;
+    std.panic.assert_eq(first.verified_chunks(), 0usize);
+    std.panic.assert_eq(first.word(.term_section, 0usize)!, 42u32);
+    std.panic.assert_eq(first.verified_chunks(), 1usize);
+    for i in 0u32..40u32 {
+        let text = std.fmt.format("x字段{}", i);
+        let decl? = first.lookup_export(1u32, text.as_str())! else { return error FlimgErr.InvalidRecord; }
+        std.panic.assert_eq(decl.raw_u32(), i);
+    }
+    std.panic.assert((first.lookup_export(2u32, "x字段2")!).is_none());
+    std.panic.assert_eq((first.impl_bucket(3u32, 11u32)!).unwrap().len, 4u32);
+    std.panic.assert((first.impl_bucket(3u32, 1u32)!).is_none());
+    let section = first.section(.body_index_and_ir);
+    std.panic.assert_eq(section.offset % 65536u64, 0u64);
+    let at = section.offset.as(usize) + 65536usize;
+    let original = data[at].*;
+    data[at].* = 255u8;
+    let second = reopen(path, data.ref, abi)!;
+    std.panic.assert_eq(second.word(.body_index_and_ir, 0usize)!, 0u32);
+    std.panic.assert_eq(second.verified_chunks(), 1usize);
+    std.panic.assert(second.word(.body_index_and_ir, 65536usize) matches error FlimgErr.ChunkChecksumMismatch);
+    std.panic.assert_eq(second.verified_chunks(), 1usize);
+    std.panic.assert_eq(first.word(.body_index_and_ir, 65536usize)!, 16384u32);
+    std.panic.assert(second.view(.cold_meta, usize.MAX, 1usize) matches error FlimgErr.SectionOutOfBounds);
+    data[at].* = original;
+    std.panic.assert(reopen(path, data.ref, Digest128.hash_str("other")) matches error FlimgErr.AbiHashMismatch);
+    data[0usize].* = 0u8;
+    std.panic.assert(reopen(path, data.ref, abi) matches error FlimgErr.InvalidMagic);
+    data[0usize].* = 70u8;
+    data[512usize].* = 1u8;
+    std.panic.assert(reopen(path, data.ref, abi) matches error FlimgErr.HeaderChecksumMismatch);
+    data[512usize].* = 0u8;
+    data[4096usize].* = builtin.math.bit_xor(data[4096usize].*, 1u8);
+    std.panic.assert(reopen(path, data.ref, abi) matches error FlimgErr.ChunkTableChecksumMismatch);
+}
+
+test lazy_checksum_and_atomic_publication {
+    let path = std.fmt.format("/tmp/luna-fcu-pages-{}.flimg", std.process.id());
+    check_image(path.as_str())! {
+        _ => std.panic.panic("image"),
+    }
+    std.fs.remove_file(path.as_str())! {
+        _ => std.panic.panic("cleanup"),
+    }
+}

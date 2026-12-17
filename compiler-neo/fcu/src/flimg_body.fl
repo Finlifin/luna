@@ -1,0 +1,233 @@
+{-
+    One 16-byte directory entry per local declaration followed by SoA
+    bodies and their environment dictionaries. The body word stream uses
+    body-local dictionary indices, never process-local RuntimeEnvId values.
+-}
+use flimg.FlimgErr;
+use flimg_reader.{MappedFlimg, uint}
+use flimg_terms.TermPlan;
+use flimg_writer.Section;
+use luna_base.DeclId;
+use luna_body_ir.{BodyIr, BodyWordSink}
+use luna_pool.{RuntimeAtom, RuntimeAtomKind, RuntimeEnvId, SemanticPool, TermId, TypeRef}
+use mmap_kit.ReadView;
+use std.mem.Allocator;
+use std.prelude.*;
+
+struct BodySection {
+    plan: TermPlan,
+    directory: Section,
+    data: Section,
+    envs: Vec<RuntimeEnvId>,
+}
+
+impl BodyWordSink for BodySection {
+    assoc Err: Type = FlimgErr;
+
+    fn put(*self, word: u32) -> !FlimgErr void {
+        self.data.word(word);
+    }
+
+    fn put_term(*self, term: TermId) -> !FlimgErr void {
+        let value = self.plan.term(term)!;
+        self.data.word(value);
+    }
+
+    fn put_decl(*self, decl: DeclId) -> !FlimgErr void {
+        let value = self.plan.decl(decl.raw_u32())!;
+        self.data.word(value);
+    }
+
+    fn put_env(*self, env: RuntimeEnvId) -> !FlimgErr void {
+        if env == RuntimeEnvId.EMPTY {
+            self.data.word(0u32);
+            return;
+        }
+        for i in 0usize..self.envs.len() {
+            if self.envs.get(i) == env {
+                self.data.word(i.as(u32) + 1u32);
+                return;
+            }
+        }
+        self.envs.push(env);
+        self.data.word(self.envs.len().as(u32));
+    }
+}
+
+fn atom_code(kind: RuntimeAtomKind) -> u32 {
+    kind match {
+        .global_singleton => 0u32,
+        .rigid_param => 1u32,
+        .bound_var => 2u32,
+        .local_slot => 3u32,
+        .field_proj => 4u32,
+    }
+}
+
+impl BodySection {
+    fn new(plan: TermPlan, count: usize) -> Self {
+        Self {
+            plan: plan,
+            directory: Section.new(.body_index_and_ir, count),
+            data: Section.new(.body_index_and_ir, 0usize),
+            envs: Vec<RuntimeEnvId>.new(),
+        }
+    }
+
+    fn absent(*self) {
+        self.directory.wide(0u64);
+        self.directory.wide(0u64);
+    }
+
+    fn append(*self, body: *BodyIr<.A = A, .allocator = a>, pool: *SemanticPool<.A = P, .allocator = p>) -> !FlimgErr void
+    where
+        A :- Allocator,
+        quote a: lift *A,
+        P :- Allocator,
+        quote p: lift *P,
+    {
+        let start = self.data.bytes.len();
+        body.write_words(self)! {
+            _ => return error FlimgErr.InvalidRecord,
+        }
+        let stream = self.data.bytes.len() - start;
+        let n = self.envs.len();
+        var atoms = 0usize;
+        for i in 0usize..n {
+            let env = self.envs.get(i).unwrap();
+            let len = pool.env_len(env);
+            return error FlimgErr.InvalidRecord while len == 0usize;
+            self.data.word((n * 2usize + atoms * 3usize).as(u32));
+            self.data.word(len.as(u32));
+            atoms += len;
+        }
+        for i in 0usize..n {
+            let env = self.envs.get(i).unwrap();
+            for j in 0usize..pool.env_len(env) {
+                let atom = pool.env_atom(env, j).unwrap();
+                self.data.word(atom_code(atom.kind));
+                self.data.word(atom.payload_a);
+                self.data.word(atom.payload_b);
+            }
+        }
+        let len = self.data.bytes.len() - start;
+        return error FlimgErr.ImageTooLarge while len > u32.MAX.as(usize);
+        self.directory.wide((16usize * self.directory.entries.* + start).as(u64));
+        self.directory.word(stream.as(u32));
+        self.directory.word(len.as(u32));
+        self.envs.truncate(0usize);
+    }
+
+    fn finish(self) -> !FlimgErr Tuple<TermPlan, Section> {
+        let BodySection { plan, directory, data, envs: _ } = self;
+        var result = directory;
+        return error FlimgErr.InvalidRecord while result.bytes.len() != result.entries * 16usize;
+        result.ref.bytes.extend_from_slice(data.bytes.as_slice());
+        (plan, result)
+    }
+}
+
+pub struct MappedBody {
+    pub words: ReadView,
+    dictionary: ReadView,
+    lane: u8,
+}
+
+derive Clone, Copy for MappedBody;
+
+impl MappedBody {
+    pub fn word(self, index: usize) -> !FlimgErr u32 {
+        return error FlimgErr.InvalidRecord while index >= self.words.len() / 4usize;
+        uint(self.words, index * 4usize, 4usize).as(u32)
+    }
+
+    pub fn expr_count(self) -> !FlimgErr usize {
+        let n = self.word(6usize)!;
+        n.as(usize)
+    }
+
+    fn bind_env(self, id: u32, pool: *SemanticPool<.A = A, .allocator = a>) -> !FlimgErr RuntimeEnvId
+    where
+        A :- Allocator,
+        quote a: lift *A,
+        outcomes
+            modify(pool, A.as(Allocator).alloc_state_view(a))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(pool.bindings_view(), .heap, .external)
+                and system(),
+    {
+        return RuntimeEnvId.EMPTY while id == 0u32;
+        let bytes = self.dictionary.len();
+        return error FlimgErr.InvalidRecord while id.as(usize) > bytes / 8usize;
+        let dir = 8usize * (id.as(usize) - 1usize);
+        let start = uint(self.dictionary, dir, 4usize).as(usize) * 4usize;
+        let n = uint(self.dictionary, dir + 4usize, 4usize).as(usize);
+        return error FlimgErr.InvalidRecord while start < dir + 8usize or start + 12usize * n > bytes or n == 0usize;
+        var atoms = Vec<RuntimeAtom>.new();
+        for i in 0usize..n {
+            let offset = start + 12usize * i;
+            let kind: RuntimeAtomKind = uint(self.dictionary, offset, 4usize) match {
+                0u64 => .global_singleton,
+                1u64 => .rigid_param,
+                2u64 => .bound_var,
+                3u64 => .local_slot,
+                4u64 => .field_proj,
+                _ => return error FlimgErr.InvalidRecord,
+            }
+            let x = uint(self.dictionary, offset + 4usize, 4usize).as(u32);
+            let y = uint(self.dictionary, offset + 8usize, 4usize).as(u32);
+            atoms.push(RuntimeAtom { kind: kind, payload_a: x, payload_b: y });
+        }
+        pool.intern_env(atoms.as_slice())! {
+            _ => return error FlimgErr.ImageTooLarge,
+        }
+    }
+
+    pub fn expr_type(self, pool: *SemanticPool<.A = A, .allocator = a>, index: usize) -> !FlimgErr TypeRef
+    where
+        A :- Allocator,
+        quote a: lift *A,
+        outcomes
+            modify(pool, A.as(Allocator).alloc_state_view(a))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(pool.bindings_view(), .heap, .external)
+                and system(),
+    {
+        let n = self.expr_count()!;
+        return error FlimgErr.InvalidHandle while index >= n;
+        let raw = self.word(32usize + 3usize * n + index)!;
+        let core? = pool.mapped_term(self.lane, raw) else { return error FlimgErr.InvalidHandle; }
+        let k = self.word(7usize)!;
+        return TypeRef.pure_core(core) while k == 0u32;
+        return error FlimgErr.InvalidRecord while k.as(usize) != n;
+        let env = self.word(32usize + 4usize * n + index)!;
+        TypeRef.with_env(core, self.bind_env(env, pool)!)
+    }
+}
+
+impl:body_access MappedFlimg {
+    pub fn body(*self, index: u32) -> &self !FlimgErr ?MappedBody {
+        let d = self.section(.body_index_and_ir);
+        return error FlimgErr.InvalidHandle while index.as(u64) >= d.entry_count;
+        let dir = self.view(.body_index_and_ir, index.as(usize) * 16usize, 16usize)!;
+        let offset = uint(dir, 0usize, 8usize);
+        let stream = uint(dir, 8usize, 4usize).as(usize);
+        let len = uint(dir, 12usize, 4usize).as(usize);
+        return null while offset == 0u64 and len == 0usize and stream == 0usize;
+        return error FlimgErr.InvalidRecord while offset < d.entry_count * 16u64
+            or offset % 4u64 != 0u64
+            or stream < 128usize
+            or stream > len
+            or len % 4usize != 0usize;
+        let data = self.view(.body_index_and_ir, offset.as(usize), len)!;
+        let words = data.slice(0usize, stream).ok_or(FlimgErr.InvalidRecord)!;
+        let envs = data.slice(stream, len).ok_or(FlimgErr.InvalidRecord)!;
+        let result = MappedBody { words: words, dictionary: envs, lane: self.lane.* }
+        let magic = result.word(0usize)!;
+        let owner = result.word(1usize)!;
+        return error FlimgErr.InvalidRecord while magic != 0x42495234u32 or owner != index;
+        result
+    }
+}

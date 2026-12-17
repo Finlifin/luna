@@ -9,7 +9,6 @@
     - `FlimgSectionWriter` 实现 `impl Linear`：忘记调用 `seal_section()` 或 `abort()` 会在编译期直接报错！
 -}
 use luna_base.{Digest128, Digest256}
-use mmap_kit.Mapping;
 use std.prelude.*;
 
 pub const FLIMG_MAGIC: Array<u8, 4usize> = [0x46u8, 0x4Cu8, 0x49u8, 0x4Du8]; -- "FLIM"
@@ -43,6 +42,16 @@ pub enum FlimgErr {
     SectionOutOfBounds,
     UnalignedSection,
     IoFailed,
+    ChunkTableChecksumMismatch,
+    PackageMerkleMismatch,
+    InvalidSectionOrder,
+    InvalidHandle,
+    InvalidTerm,
+    NonPersistentTerm,
+    ImageTooLarge,
+    InvalidRecord,
+    MissingImport,
+    LaneExhausted,
 }
 
 derive Clone, Copy, Eq, Debug for FlimgErr;
@@ -83,6 +92,11 @@ impl FlimgSectionWriter {
         Self { section: section, start_offset: aligned_start, bytes_written: 0u64 }
     }
 
+    fn append(*self, dest: *Vec<u8>, input: Slice<u8>) {
+        dest.extend_from_slice(input);
+        self.bytes_written.* += input.len().as(u64);
+    }
+
     pub fn seal_section(self, entry_count: u64) -> FlimgSectionDesc {
         let FlimgSectionWriter { section: _, start_offset, bytes_written } = self;
         FlimgSectionDesc { offset: start_offset, byte_len: bytes_written, entry_count: entry_count }
@@ -93,12 +107,34 @@ impl FlimgSectionWriter {
     }
 }
 
-pub struct MappedFlimg {
-    pub header: FlimgHeader,
-    mapped: bool,
-    mapping: ?Mapping,
+impl FlimgSectionId {
+    pub pure fn index(self) -> usize {
+        self match {
+            .header => 0usize,
+            .chunk_checksum_table => 1usize,
+            .import_table => 2usize,
+            .string_pool => 3usize,
+            .term_section => 4usize,
+            .decl_table => 5usize,
+            .export_swiss_table => 6usize,
+            .impl_swiss_table => 7usize,
+            .fn_summary_section => 8usize,
+            .dep_graph_csr => 9usize,
+            .body_index_and_ir => 10usize,
+            .cold_meta => 11usize,
+        }
+    }
 }
 
-impl MappedFlimg {
-    pub fn is_mapped(*self) -> bool = self.mapped.*;
+pub const DIR_START: usize = 96usize;
+pub const DIR_COUNT: usize = 12usize;
+
+fn align(n: usize, step: usize) -> !FlimgErr usize {
+    let top? = n.checked_add(step - 1usize) else { return error FlimgErr.ImageTooLarge; }
+    top / step * step
+}
+
+fn align_for(index: usize) -> usize {
+    -- Cold sections must never share a verification chunk with a hot one.
+    (index == 2usize or index >= 10usize).select(FLIMG_VERIFY_CHUNK_BYTES, FLIMG_PAGE_BYTES)
 }

@@ -1,0 +1,168 @@
+{-
+    Publish only the completed query's observations. A pooled linked
+    list per caller supports edge replacement without leaking obsolete
+    dependencies. Verification compares product digests, never dirty
+    source flags from an unrelated analysis. Freeze sorts both domains.
+-}
+use anal_unit.{AnalUnit, AnalUnitKind, DependeeKind}
+use graph_kit.{Csr, Graph}
+use luna_base.Digest128;
+use ordered_map.OrderedMap;
+use std.prelude.*;
+use std.sync.RwLock;
+
+pub struct Dependee {
+    pub kind: DependeeKind,
+    pub key: u64,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for Dependee;
+
+impl Dependee {
+    pub fn of(unit: AnalUnit) -> Self {
+        let kind = AnalUnitKind.from_code(unit.kind).unwrap();
+        let k: DependeeKind = kind match {
+            .module_exports => .module_export,
+            .decl_sig => .decl_sig,
+            .nominal_header => .nominal_header,
+            .nominal_layout => .nominal_layout,
+            .alias_def => .alias_def,
+            .trait_header => .trait_header,
+            .trait_assoc => .trait_assoc,
+            .impl_bucket => .impl_set,
+            .const_val => .const_val,
+            .static_decl => .static_decl,
+            .fn_verify => .fn_summary,
+            _ => .unit_result,
+        }
+        let key = if k == .unit_result { unit.word() } else { (unit.sub'bitvec ++ unit.id'bitvec).as(u64) }
+        Self { kind: k, key: key }
+    }
+}
+
+pub struct Observation {
+    pub dependee: Dependee,
+    pub digest: Digest128,
+}
+
+derive Clone, Copy, Eq, Debug for Observation;
+
+impl Observation {
+    pub fn new(kind: DependeeKind, key: u64, digest: Digest128) -> Self {
+        Self { dependee: Dependee { kind: kind, key: key }, digest: digest }
+    }
+}
+
+struct Edge {
+    value: Observation,
+    next: ?usize,
+}
+
+derive Clone, Copy for Edge;
+
+pub struct DepGraph {
+    lock: RwLock<u8>,
+    heads: OrderedMap<AnalUnit, ?usize>,
+    edges: Vec<Edge>,
+    free: ?usize,
+}
+
+pub struct FrozenDeps {
+    pub callers: Vec<AnalUnit>,
+    pub inputs: Vec<Dependee>,
+    pub csr: Csr<>,
+    pub digests: Vec<Digest128>,
+}
+
+impl DepGraph {
+    pub fn new() -> Self {
+        Self { lock: RwLock<u8>.new(0u8), heads: OrderedMap<AnalUnit, ?usize>.new(), edges: Vec<Edge>.new(), free: null }
+    }
+
+    fn publish(*self, unit: AnalUnit, inputs: Slice<Observation>) {
+        let guard = self.lock.write();
+        var old = self.heads.get(unit).unwrap_or(null);
+        while old is i? do {
+            old = self.edges[i].next.*;
+            self.edges[i].next.* = self.free.*;
+            self.free.* = i;
+        }
+        var head: ?usize = null;
+        for j in 0usize..inputs.len() {
+            let row = Edge { value: inputs[j].*, next: head }
+            if self.free.* is idx? do {
+                self.free.* = self.edges[idx].next.*;
+                self.edges[idx].* = row;
+                head = idx;
+            } else {
+                head = self.edges.len();
+                self.edges.push(row);
+            }
+        }
+        let _ = self.heads.insert(unit, head);
+    }
+
+    pub fn verify_or_invalidate(*self, unit: AnalUnit, changed_inputs: Slice<Observation>) -> bool {
+        let guard = self.lock.read();
+        let first? = self.heads.get(unit) else { return false; }
+        var edge = first;
+        while edge is i? do {
+            let row = self.edges.get(i).unwrap();
+            for j in 0usize..changed_inputs.len() {
+                let new = changed_inputs[j].*;
+                return false while new.dependee == row.value.dependee and new.digest != row.value.digest;
+            }
+            edge = row.next;
+        }
+        true
+    }
+
+    pub fn dependencies(*self, unit: AnalUnit) -> Vec<Observation> {
+        let guard = self.lock.read();
+        self.ordered(unit)
+    }
+
+    fn ordered(*self, unit: AnalUnit) -> Vec<Observation> {
+        var edge = self.heads.get(unit).unwrap_or(null);
+        var out = Vec<Observation>.new();
+        while edge is i? do {
+            let row = self.edges.get(i).unwrap();
+            out.push(row.value);
+            edge = row.next;
+        }
+        out.as_slice().sort_by(|a, b| a.dependee.cmp(b.dependee));
+        out
+    }
+
+    pub fn freeze(*self) -> FrozenDeps {
+        let guard = self.lock.read();
+        var callers = Vec<AnalUnit>.new();
+        for i in 0usize..self.heads.len() {
+            callers.push(self.heads.key_at(i).unwrap());
+        }
+        callers.as_slice().sort_by(|a, b| a.cmp(b));
+        var inputs = Vec<Dependee>.new();
+        var indices = OrderedMap<Dependee, usize>.new();
+        var digests = Vec<Digest128>.new();
+        var graph = Graph<usize, u8>.new();
+        for i in 0usize..callers.len() {
+            let _ = graph.add_node(i);
+        }
+        for i in 0usize..callers.len() {
+            let unit = callers.get(i).unwrap();
+            let values = self.ordered(unit);
+            for j in 0usize..values.len() {
+                let row = values.get(j).unwrap();
+                let target = row.dependee;
+                if not indices.contains(target) {
+                    let vertex = graph.add_node(callers.len() + inputs.len());
+                    let _ = indices.insert(target, vertex);
+                    inputs.push(target);
+                }
+                let _ = graph.add_edge(i, indices.get(target).unwrap(), 0u8).unwrap();
+                digests.push(row.digest);
+            }
+        }
+        FrozenDeps { callers: callers, inputs: inputs, csr: graph.csr(), digests: digests }
+    }
+}
