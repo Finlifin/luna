@@ -1,24 +1,45 @@
 {-
-    The outer vectors are fixed at construction. Only the selected lane's
-    read/write guard protects its column buffers. Interning takes a hash
-    shard first and never holds two lane guards at once.
+    Hash-shard guards serialize duplicate probes. A lane mutex serializes
+    appends across shards. Readers only acquire the published length and
+    follow immutable page slots. Rows and their complete extra payload
+    become visible together through one release store.
 -}
 use encoding.Info;
-use luna_base.ExtraSlice;
+use pages.Pages;
 use std.collections.HashMap;
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
-use std.sync.{Mutex, RwLock}
+use std.sync.{AtomicUsize, Mutex}
 use term_ids.{RawTermTag, TermId}
 
+const ROWS: usize = 128usize;
+const WORDS: usize = 256usize;
+
+struct RowPage {
+    tags: Array<RawTermTag, ROWS>,
+    data: Array<u32, ROWS>,
+    lengths: Array<u32, ROWS>,
+    hashes: Array<u64, ROWS>,
+    chain: Array<?TermId, ROWS>,
+}
+
+impl RowPage {
+    fn new() -> Self {
+        Self {
+            tags: Array<RawTermTag, ROWS>.from_repeat(RawTermTag.PRIMITIVE),
+            data: Array<u32, ROWS>.from_repeat(0u32),
+            lengths: Array<u32, ROWS>.from_repeat(0u32),
+            hashes: Array<u64, ROWS>.from_repeat(0u64),
+            chain: Array<?TermId, ROWS>.from_repeat(null),
+        }
+    }
+}
+
 struct Lane where A :- Allocator, quote alloc: lift *A {
-    lock: RwLock<usize>,
-    tags: Vec<RawTermTag, .A = A, .allocator = alloc>,
-    data: Vec<u32, .A = A, .allocator = alloc>,
-    lengths: Vec<u32, .A = A, .allocator = alloc>,
-    hashes: Vec<u64, .A = A, .allocator = alloc>,
-    chain: Vec<?TermId, .A = A, .allocator = alloc>,
-    extra: Vec<u32, .A = A, .allocator = alloc>,
+    tail: Mutex<usize>,
+    published: AtomicUsize,
+    rows: Pages<RowPage, A, alloc>,
+    extra: Pages<u32, A, alloc>,
 }
 
 struct Shard where A :- Allocator, quote alloc: lift *A {
@@ -39,13 +60,10 @@ impl Shard<A, alloc> where A :- Allocator, quote alloc: lift *A {
 impl Lane<A, alloc> where A :- Allocator, quote alloc: lift *A {
     fn new() -> Self {
         Self {
-            lock: RwLock<usize>.new(0usize),
-            tags: Vec<RawTermTag, .A = A, .allocator = alloc>.new(),
-            data: Vec<u32, .A = A, .allocator = alloc>.new(),
-            lengths: Vec<u32, .A = A, .allocator = alloc>.new(),
-            hashes: Vec<u64, .A = A, .allocator = alloc>.new(),
-            chain: Vec<?TermId, .A = A, .allocator = alloc>.new(),
-            extra: Vec<u32, .A = A, .allocator = alloc>.new(),
+            tail: Mutex<usize>.new(0usize),
+            published: AtomicUsize.new(0usize),
+            rows: Pages<RowPage, A, alloc>.new(),
+            extra: Pages<u32, A, alloc>.new(),
         }
     }
 
@@ -55,47 +73,77 @@ impl Lane<A, alloc> where A :- Allocator, quote alloc: lift *A {
     }
 
     fn length(*self, lane: u8) -> usize {
-        let guard = self.lock.read();
-        self.tags.len() + (lane == 0u8).select(64usize, 0usize)
+        self.published.load(.acquire) + (lane == 0u8).select(64usize, 0usize)
     }
 
     fn lookup(*self, id: TermId) -> ?Info {
-        let guard = self.lock.read();
-        let i = Self.index(id);
-        let tag? = self.tags.get(i) else { return null; }
-        Info { tag: tag, data: self.data.get(i).unwrap(), len: self.lengths.get(i).unwrap(), hash: self.hashes.get(i).unwrap() }
+        let index = Self.index(id);
+        return null while index >= self.published.load(.acquire);
+        let page = self.rows.read(index / ROWS).get_ref(0usize).unwrap();
+        let i = index % ROWS;
+        Info { tag: page.tags[i].*, data: page.data[i].*, len: page.lengths[i].*, hash: page.hashes[i].* }
     }
 
     fn next(*self, id: TermId) -> ?TermId {
-        let guard = self.lock.read();
-        self.chain.get(Self.index(id)).unwrap()
+        let index = Self.index(id);
+        return null while index >= self.published.load(.acquire);
+        self.rows.read(index / ROWS).get_ref(0usize).unwrap().chain[index % ROWS].*
     }
 
     fn word(*self, r: Info, i: usize) -> ?u32 {
         return null while i >= r.len.as(usize);
-        let guard = self.lock.read();
-        self.extra.get(r.data.as(usize) + i)
+        let start = r.data.as(usize);
+        self.extra.read(start / WORDS).get(start % WORDS + i)
     }
 
-    -- Reserve every column before changing any logical length.
+    -- Reserve contiguous space. Oversize payloads own a whole page of
+    -- their exact length and the next append starts a fresh page.
+    fn append_words(*self, tail: *usize, words: Slice<u32>) -> !AllocErr u32 {
+        var start = tail.*;
+        let room = WORDS - start % WORDS;
+        if room < words.len() and room != WORDS {
+            start = start.checked_add(room).ok_or(AllocErr.OutOfMemory)!;
+        }
+        return error AllocErr.OutOfMemory while start > u32.MAX.as(usize) or words.len() > u32.MAX.as(usize) - start;
+        let width = WORDS.max(words.len());
+        let data = self.extra.slot(start / WORDS)!;
+        if data.is_empty() {
+            data.try_reserve(width)!;
+            data.try_extend_from_slice(words)!;
+            for _ in words.len()..width {
+                data.try_push(0u32)!;
+            }
+        } else {
+            for i in 0usize..words.len() {
+                data[start % WORDS + i].* = words[i].*;
+            }
+        }
+        let end = start + words.len();
+        let padding = if width > WORDS { (WORDS - end % WORDS) % WORDS } else { 0usize }
+        tail.* = end.checked_add(padding).unwrap_or(u32.MAX.as(usize));
+        start.as(u32)
+    }
+
     fn append(*self, lane: u8, tag: RawTermTag, data: u32, words: Slice<u32>, hash: u64, prev: ?TermId) -> !AllocErr TermId {
-        let guard = self.lock.write();
-        let idx = self.tags.len() + (lane == 0u8).select(64usize, 0usize);
+        let guard = self.tail.lock();
+        let index = self.published.load(.relaxed);
+        let idx = index + (lane == 0u8).select(64usize, 0usize);
         let id? = TermId.pack(lane, idx.as(u32)) else { return error AllocErr.OutOfMemory; }
-        return error AllocErr.OutOfMemory while words.len() > u32.MAX.as(usize) - self.extra.len();
-        self.tags.try_reserve(1usize)!;
-        self.data.try_reserve(1usize)!;
-        self.lengths.try_reserve(1usize)!;
-        self.hashes.try_reserve(1usize)!;
-        self.chain.try_reserve(1usize)!;
-        self.extra.try_reserve(words.len())!;
-        let d = if words.is_empty() { data } else { self.extra.len().as(u32) }
-        self.extra.try_extend_from_slice(words)!;
-        self.tags.try_push(tag)!;
-        self.data.try_push(d)!;
-        self.lengths.try_push(words.len().as(u32))!;
-        self.hashes.try_push(hash)!;
-        self.chain.try_push(prev)!;
+        let slot = self.rows.slot(index / ROWS)!;
+        if slot.is_empty() {
+            var block = Vec<RowPage, .A = A, .allocator = alloc>.try_with_capacity(1usize)!;
+            block.try_push(RowPage.new())!;
+            slot.* = block;
+        }
+        let page = self.rows.read(index / ROWS).get_ref(0usize).unwrap();
+        let i = index % ROWS;
+        let d = if words.is_empty() { data } else { self.append_words(guard.as_ptr(), words)! }
+        page.tags[i].* = tag;
+        page.data[i].* = d;
+        page.lengths[i].* = words.len().as(u32);
+        page.hashes[i].* = hash;
+        page.chain[i].* = prev;
+        self.published.store(index + 1usize, .release);
         id
     }
 }

@@ -1,0 +1,161 @@
+{-
+    Exercise page publication, directory growth, contiguous payloads and
+    simultaneous sibling image mounts using actual worker threads.
+-}
+use luna_base.SymId;
+use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
+use pool.{PoolLocal, SemanticPool}
+use readonly.ReadonlyLane;
+use std.mem.ArenaAllocator;
+use std.prelude.*;
+use std.sync.Send;
+use term_ids.{RawTermTag, TermId}
+use tests.symbol_image;
+
+test paged_lane_allocates_only_active_storage_and_keeps_payloads_whole {
+    var arena = ArenaAllocator<>.new();
+    var pool = SemanticPool<.A = ArenaAllocator<>, .allocator = arena.ref>.new().unwrap();
+    for i in 0usize..128usize {
+        let lane = pool.lanes.get_ref(i).unwrap();
+        std.panic.assert_eq(lane.rows.table.capacity(), 0usize);
+        std.panic.assert_eq(lane.extra.table.capacity(), 0usize);
+    }
+    let first = pool.alloc_term(RawTermTag.NOMINAL_NULLARY, 87u32).unwrap();
+    std.panic.assert_eq(first.local_idx(), 64u32);
+    let lane = pool.lanes.get_ref(0usize).unwrap();
+    std.panic.assert_eq(lane.rows.read(0usize).capacity(), 1usize);
+    std.panic.assert_eq(lane.extra.table.capacity(), 0usize);
+    var data = Vec<u32>.new();
+    var ids = Vec<TermId>.new();
+    let counts = [251usize, 9usize, 254usize, 809usize, 2usize, 510usize, 8usize];
+    for i in 0usize..counts.len() {
+        let count = counts[i].*;
+        data.clear();
+        data.push(i.as(u32));
+        data.push(count.as(u32));
+        for _ in 0usize..count {
+            data.push(TermId.TY_I16.raw_u32());
+        }
+        let id = pool.intern(RawTermTag.NORMAL_FORM_TYPE, 0u32, data.as_slice()).unwrap();
+        ids.push(id);
+    }
+    for i in 0usize..counts.len() {
+        let id = ids.get(i).unwrap();
+        let n = counts[i].*;
+        std.panic.assert_eq(pool.extra_word(id, 0usize), i.as(u32));
+        std.panic.assert_eq(pool.extra_word(id, 1usize), n.as(u32));
+        std.panic.assert_eq(pool.extra_slice(id).len_usize(), n + 2usize);
+        std.panic.assert(pool.extra_word(id, n + 2usize).is_none());
+        for j in 2usize..n + 2usize {
+            std.panic.assert_eq(pool.extra_word(id, j), TermId.TY_I16.raw_u32());
+        }
+    }
+    std.panic.assert_eq(pool.data_of(first), 87u32);
+}
+
+struct LaneJob {
+    target: *SemanticPool<>,
+    group: u32,
+}
+
+impl Send for LaneJob {}
+
+impl Task for LaneJob {
+    fn run(self, worker: usize) -> Control {
+        let local = PoolLocal.new(7u8).unwrap();
+        for i in 0u32..257u32 {
+            let head = self.group * 257u32 + i;
+            let payload = [head, 2u32, TermId.TY_U8.raw_u32(), TermId.TY_U64.raw_u32()];
+            let own = self.target.intern(RawTermTag.NORMAL_FORM_TYPE, 0u32, payload.as_slice(), .local = local);
+            std.panic.assert_eq(self.target.extra_word(own, 0usize), head);
+            let limit = self.target.lane_len(7u8);
+            let last = TermId.pack(7u8, (limit - 1usize).as(u32)).unwrap();
+            std.panic.assert_eq(self.target.tag_of(last), RawTermTag.NORMAL_FORM_TYPE);
+            std.panic.assert_eq(self.target.extra_word(last, 1usize), 2u32);
+            std.panic.assert_eq(self.target.extra_word(last, 2usize), TermId.TY_U8.raw_u32());
+            std.panic.assert_eq(self.target.extra_word(last, 3usize), TermId.TY_U64.raw_u32());
+        }
+        Control.proceed
+    }
+}
+
+test readers_observe_complete_rows_during_shared_lane_growth {
+    var pool = SemanticPool<>.new();
+    let target = pool.ref;
+    var threads = ThreadPool<LaneJob>.new(4usize)! {
+        _ => std.panic.panic("workers"),
+    }
+    var group = TaskGroup<LaneJob>.new();
+    for i in 0u32..32u32 {
+        group.push(LaneJob { target: target, group: i });
+    }
+    let stats = threads.run(group).unwrap();
+    std.panic.assert_eq(stats.completed(), 32usize);
+    std.panic.assert_eq(pool.lane_len(7u8), 32usize * 257usize);
+    for i in 0usize..pool.lane_len(7u8) {
+        let id = TermId.pack(7u8, i.as(u32)).unwrap();
+        let head = pool.extra_word(id, 0usize).unwrap();
+        let payload = [head, 2u32, TermId.TY_U8.raw_u32(), TermId.TY_U64.raw_u32()];
+        std.panic.assert_eq(pool.intern(RawTermTag.NORMAL_FORM_TYPE, 0u32, payload.as_slice()), id);
+    }
+    std.panic.assert_eq(pool.local_term_count(), 64usize);
+}
+
+struct MountJob {
+    target: *SemanticPool<>,
+    lane: u8,
+}
+
+impl Send for MountJob {}
+
+impl Task for MountJob {
+    fn run(self, worker: usize) -> Control {
+        let pool = self.target;
+        let symbol = SymId.new(18u32).unwrap();
+        let tag = RawTermTag.VAL_SYMBOL;
+        let fields = [1u32, symbol.raw_u32(), TermId.TY_I32.raw_u32()];
+        if self.lane < 128u8 {
+            let local = PoolLocal.new(self.lane).unwrap();
+            for _ in 0usize..64usize {
+                let record = pool.intern(RawTermTag.RECORD, 0u32, fields.as_slice(), .local = local);
+                std.panic.assert_eq(pool.extra_word(record, 1usize), symbol.raw_u32());
+                let value = pool.alloc_term(tag, symbol.raw_u32());
+                std.panic.assert_eq(pool.data_of(value), symbol.raw_u32());
+            }
+            return Control.proceed;
+        }
+        var table = Vec<SymId>.new();
+        table.push(SymId.EMPTY);
+        table.push(symbol);
+        let image = ReadonlyLane.new(symbol_image(tag), 66usize, 3usize, Vec<TermId>.new(), .indexed_prefix = 66u32, .symbol_remap = table).unwrap();
+        pool.mount_readonly_lane(self.lane, image)! {
+            _ => std.panic.panic("mount lane"),
+        }
+        std.panic.assert_eq(pool.mapped_term(self.lane, 64u32), pool.alloc_term(tag, symbol.raw_u32()));
+        std.panic.assert_eq(pool.mapped_term(self.lane, 65u32), pool.intern(RawTermTag.RECORD, 0u32, fields.as_slice()));
+        Control.proceed
+    }
+}
+
+test mounting_sibling_lanes_and_interning_choose_one_identity {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        var pool = SemanticPool<>.new();
+        let target = pool.ref;
+        var threads = ThreadPool<MountJob>.new(4usize)! {
+            _ => std.panic.panic("workers"),
+        }
+        var group = TaskGroup<MountJob>.new();
+        for i in 0u8..16u8 {
+            group.push(MountJob { target: target, lane: 128u8 + i });
+            group.push(MountJob { target: target, lane: i });
+        }
+        let stats = threads.run(group).unwrap();
+        std.panic.assert_eq(stats.completed(), 32usize);
+        let value = pool.mapped_term(128u8, 64u32).unwrap();
+        let record = pool.mapped_term(128u8, 65u32).unwrap();
+        for lane in 129u8..144u8 {
+            std.panic.assert_eq(pool.mapped_term(lane, 64u32), value);
+            std.panic.assert_eq(pool.mapped_term(lane, 65u32), record);
+        }
+    }
+}

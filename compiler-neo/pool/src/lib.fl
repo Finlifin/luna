@@ -13,4 +13,5 @@ pub use layout.{NominalKind, PoolLayoutWorld}
 pub use probe.{TermProbe, term_capacity}
 pub use readonly.ReadonlyLane;
 pub use views.{TermPayload, TermView, TermViewPayload, TermViewTag}
+use page_tests;
 use tests;
