@@ -55,6 +55,7 @@ struct Lower {
     overlay: ?*ImplOverlay<>,
     remap: Vec<RuntimeAtom>,
     flow: Slice<u32>,
+    edges: ?*discovery.Discovered,
     emitted: Vec<?IirInstId>,
     cleanup_heads: Vec<?u32>,
     cleanup_sites: Vec<CleanupSite>,
@@ -117,6 +118,15 @@ impl Lower {
         self.push(frame, op, data)
     }
 
+    fn bind_target(*self, index: usize, instruction: IirInstId) -> !IirVerifyErr void {
+        let edges? = self.edges.* else { return; }
+        let i = edges.indices.get(index).ok_or(IirVerifyErr.InvalidControlTarget)!;
+        return while i == u32.MAX;
+        let key = edges.keys.get(i.as(usize)).ok_or(IirVerifyErr.InvalidControlTarget)!;
+        self.out.*.callee_sites.push(instruction);
+        self.out.*.callees.push(key);
+    }
+
     fn visit(*self, id: ExprId) -> !IirVerifyErr IirInstId {
         let body = self.body.*;
         return error IirVerifyErr.InvalidControlTarget while id.index() >= body.expr_count() or self.depth.* >= 512usize;
@@ -138,6 +148,7 @@ impl Lower {
         self.depth.* += 1usize;
         let raw = self.lower_expr(frame)!;
         self.depth.* -= 1usize;
+        self.bind_target(id.index(), raw)!;
         let result = self.cleanup(frame, raw)!;
         self.emitted.set(id.index(), result);
         result
@@ -246,12 +257,13 @@ pub fn lower_body(
     .carried: ?Slice<TermId> = null,
     .allocation: ?AllocationContract = null,
     .overlay: ?*ImplOverlay<> = null,
+    .edges: ?*discovery.Discovered = null,
 ) -> !IirVerifyErr IirUnit<>
 where
     outcomes
         modify(fc)
             and kill(fc.pool.bindings_view(), .heap, .external)
-            and read(body, summary, words, type_args, carried, overlay, .heap, .external)
+            and read(body, summary, words, type_args, carried, overlay, edges, .heap, .external)
             and write(.heap, .external)
             and system(),
 {
@@ -260,7 +272,7 @@ where
     let root = body.root.*.ok_or(IirVerifyErr.InvalidControlTarget)!;
     let ty = TypeId.from_term(fc.pool, TermId.TY_UNIT).unwrap();
     var ir = IirUnit<>.new(key, physical, ty);
-    ir.root = materialize(ir.ref, fc, body, summary, words, type_args, runtime, carried, allocation, overlay, root)!;
+    ir.root = materialize(ir.ref, fc, body, summary, words, type_args, runtime, carried, allocation, overlay, edges, root)!;
     verify_iir_unit(ir.ref, fc.pool)!;
     ir.refresh_hash(fc.pool);
     ir
@@ -277,6 +289,7 @@ fn materialize(
     carried: ?Slice<TermId>,
     allocation: ?AllocationContract,
     overlay: ?*ImplOverlay<>,
+    edges: ?*discovery.Discovered,
     root: ExprId,
 ) -> !IirVerifyErr IirInstId {
     var ctx = Lower {
@@ -289,6 +302,7 @@ fn materialize(
         carried: carried,
         allocation: allocation,
         overlay: overlay,
+        edges: edges,
         remap: Vec<RuntimeAtom>.new(),
         emitted: Vec<?IirInstId>.new(),
         flow: summary.*.words(words, 4usize).ok_or(IirVerifyErr.InvalidControlTarget)!,

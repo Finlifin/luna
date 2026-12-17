@@ -170,6 +170,7 @@ impl:control Lower {
             let link = next.unwrap().as(usize);
             next = self.cleanup_next.get(link).unwrap();
             let site = self.cleanup_sites.get(link).unwrap();
+            let before = self.out.*.instance_drops.len();
             let plan? = self.concrete_drop(site)! else { continue; }
             let (op, local, field) = site.kind match {
                 .drop_local(slot) => (if plan.dynamic { RawIirOp.DROP_TRAIT_OBJECT } else { RawIirOp.DROP_CALL }, slot.raw_u32(), u32.MAX),
@@ -195,6 +196,11 @@ impl:control Lower {
             d.word(plan.deliveries.len);
             let data = self.out.*.encode(d.inputs.as_slice(), d.aux.as_slice());
             let action = self.out.*.append(op, data, mut_ty, RuntimeEnvId.EMPTY, frame.span);
+            if self.out.*.instance_drops.len() > before {
+                self.out.*.instance_drops[before].instruction.* = action;
+            }
+            let ordinal = self.cleanup_sites.len() - 1usize - link;
+            self.bind_target(self.body.*.expr_count() + ordinal, action)!;
             scope.push(action);
             if site.runs_on_unwind {
                 scope.word(action.raw_u32());

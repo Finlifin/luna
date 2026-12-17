@@ -59,6 +59,7 @@ pub use payloads.{
 pub use verify_iir.verify_iir_unit;
 pub use views.{IirInstView, IirInstViewPayload, IirInstViewTag}
 use opt_tests;
+pub use discovery.Discovered;
 pub use lower.lower_body;
 pub use mono.{Instance, MonoErr, MonoQueue}
 use lower_tests;

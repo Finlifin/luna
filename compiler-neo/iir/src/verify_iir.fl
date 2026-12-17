@@ -132,7 +132,11 @@ pub fn verify_iir_unit(
     }
     for i in 0usize..unit.params.len() {
         let param = unit.params.get(i).unwrap();
-        types.check(TypeRef.with_env(param.ty.term(), param.env))!;
+        let formal = TypeRef.with_env(param.ty.term(), param.env);
+        types.check(formal)!;
+        if param.local is slot? do {
+            return error IirVerifyErr.MalformedTypeRef while unit.locals.get(slot.index()) != formal;
+        }
     }
     for i in 0usize..unit.env_params.len() {
         let param = unit.env_params.get(i).unwrap();
@@ -334,6 +338,21 @@ pub fn verify_iir_unit(
             _ => {},
         }
         check_origin(op, unit.span_of(id).ok_or(IirVerifyErr.MissingDiagnosticSpan)!)!;
+    }
+    return error IirVerifyErr.InvalidControlTarget while unit.callee_sites.len() != unit.callees.len();
+    var seen = HashSet<IirInstId>.new();
+    for i in 0usize..unit.callees.len() {
+        let id = unit.callee_sites.get(i).unwrap();
+        return error IirVerifyErr.InvalidControlTarget while id.index() >= unit.inst_count() or seen.contains(id);
+        let _ = seen.insert(id);
+        let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: id }
+        let target: ?DeclId = view match {
+            .call_direct(c) => c.target,
+            .drop_call(d) or .drop_trait_object(d) => d.witness,
+            .drop_call_ptr(d) => d.witness,
+            _ => null,
+        }
+        return error IirVerifyErr.InvalidControlTarget while target != unit.callees[i].decl.*;
     }
 }
 

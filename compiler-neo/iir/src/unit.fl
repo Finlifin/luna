@@ -11,7 +11,7 @@ use keys.{MonoKey, PhysicalCodegenKey}
 use lower_drop.InstanceDrop;
 use luna_base.ExtraSlice;
 use luna_base.{DeclId, Digest128, Digest256, ItemRelSpan, ModuleId, PackageId, SymId}
-use luna_body_ir.{PatId, PatternStore, RawPatOp}
+use luna_body_ir.{LocalIdx, PatId, PatternStore, RawPatOp}
 use luna_body_ir.{RuntimeDelivery, RuntimeEnvParam, pack2}
 use luna_pool.{EffectRowId, ErrorRowId, RuntimeEnvId, TermId, TypeId, TypeRef}
 use payloads.{InstList, Operands}
@@ -310,6 +310,7 @@ impl FunctionLinkAttrs {
 }
 
 pub struct IirParam {
+    pub local: ?LocalIdx = null,
     pub ty: TypeId,
     pub env: RuntimeEnvId,
     pub ptr_attrs: PointerParamAttrs,
@@ -362,6 +363,7 @@ where
     pub deliveries: Vec<RuntimeDelivery, .A = A, .allocator = allocator>,
     patterns: PatternStore<.A = A, .allocator = allocator>,
     spans: Vec<ItemRelSpan, .A = A, .allocator = allocator>,
+    callee_sites: Vec<IirInstId, .A = A, .allocator = allocator>,
     pub callees: Vec<PhysicalCodegenKey, .A = A, .allocator = allocator>,
     pub nominals: Vec<TermId, .A = A, .allocator = allocator>,
     pub statics: Vec<DeclId, .A = A, .allocator = allocator>,
@@ -426,6 +428,7 @@ where
             deliveries: Vec<RuntimeDelivery, .A = A, .allocator = alloc>.new(),
             patterns: PatternStore<.A = A, .allocator = alloc>.new(),
             spans: Vec<ItemRelSpan, .A = A, .allocator = alloc>.new(),
+            callee_sites: Vec<IirInstId, .A = A, .allocator = alloc>.new(),
             callees: Vec<PhysicalCodegenKey, .A = A, .allocator = alloc>.new(),
             nominals: Vec<TermId, .A = A, .allocator = alloc>.new(),
             statics: Vec<DeclId, .A = A, .allocator = alloc>.new(),
@@ -433,6 +436,15 @@ where
             drop_types: Vec<TypeRef, .A = A, .allocator = alloc>.new(),
             c_barriers: Vec<IirInstId, .A = A, .allocator = alloc>.new(),
         }
+    }
+
+    -- Emission order may differ from the source arena order. Preserve
+    -- the exact selected physical instance for each call or destructor.
+    pub fn callee_for(*self, id: IirInstId) -> ?PhysicalCodegenKey {
+        for i in 0usize..self.callee_sites.len() {
+            return self.callees.get(i) while self.callee_sites.get(i) == id;
+        }
+        null
     }
 
     pub fn span_of(*self, id: IirInstId) -> ?ItemRelSpan = self.spans.get(id.index());

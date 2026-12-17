@@ -140,6 +140,7 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote allo
             let p = self.params.get(i).unwrap();
             ty(hash.ref, pool, p.ty.term(), p.env);
             hash.write_u32(p.ptr_attrs'bitvec.as(u32));
+            hash.write_u32(if p.local is slot? do { slot.raw_u32() } else { u32.MAX });
             hash.write_u32(p.by_move.select(1u32, 0u32));
         }
         hash.write_u64(self.env_params.len().as(u64));
@@ -242,6 +243,7 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote allo
         }
         h.write_u64(self.callees.len().as(u64));
         for i in 0usize..self.callees.len() {
+            h.write_u32(self.callee_sites.get(i).unwrap().raw_u32());
             dependency(h.ref, self.callees.get(i).unwrap());
         }
         self.content_hash.* = h.finish_256();

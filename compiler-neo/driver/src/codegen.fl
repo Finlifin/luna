@@ -54,6 +54,7 @@ fn expand(queue: *MonoQueue<fc>, item: Instance, bindings: *Bindings) -> !Driver
             .runtime = item.runtime,
             .carried = queue.carriers(item),
             .overlay = bindings.world,
+            .edges = edges.ref,
             .allocation = bindings.allocation.*,
         )! {
         e => return error failure(fc, id, "lowering", e'tag_name),
@@ -61,7 +62,6 @@ fn expand(queue: *MonoQueue<fc>, item: Instance, bindings: *Bindings) -> !Driver
     let source = fc.decls.source(id).ok_or(DriverErr.CompilationFailed)!;
     unit.owner_pkg = source.pkg;
     unit.link_attrs.is_test = source.owner.item_tag == .test_def;
-    unit.callees = edges;
     return unit while unit.instance_drops.is_empty();
     let frozen = fc.decls.body(id).ok_or(DriverErr.CompilationFailed)!;
     queue.discover_drops(frozen.view(), unit.ref)! {

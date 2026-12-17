@@ -167,7 +167,7 @@ impl:types Lower {
             at += 1usize;
             continue while local.is_comptime;
             let core = TypeId.from_term(pool, ty.core).ok_or(IirVerifyErr.MalformedTypeRef)!;
-            self.out.*.params.push(IirParam { ty: core, env: ty.env, ptr_attrs: attrs, by_move: true });
+            self.out.*.params.push(IirParam { local: LocalIdx.new(i.as(u32)), ty: core, env: ty.env, ptr_attrs: attrs, by_move: true });
         }
         if self.carried.* is carriers? do {
             for i in 0usize..carriers.len() {

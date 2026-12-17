@@ -12,6 +12,19 @@ use luna_verify.{CleanupSite, cleanup_site, drop_method}
 use mono.{Instance, MonoErr, MonoQueue}
 use std.prelude.*;
 
+-- One transient index per expression, followed by one per cleanup
+-- record. u32.MAX denotes a dynamic call, an import or a non-call.
+pub struct Discovered {
+    pub keys: Vec<PhysicalCodegenKey>,
+    indices: Vec<u32>,
+}
+
+impl Discovered {
+    fn record(*self, previous: usize) {
+        self.indices.push(if previous == self.keys.len() { u32.MAX } else { previous.as(u32) });
+    }
+}
+
 struct Target {
     decl: DeclId,
     args: Vec<TypeRef> = Vec<TypeRef>.new(),
@@ -148,7 +161,7 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
             modify(self, unit)
                 and read(body, .heap, .external)
                 and write(.heap, .external)
-                and kill(self.storage(), unit.callees.buffer(), .heap, .external)
+                and kill(self.storage(), unit.callees.buffer(), unit.callee_sites.buffer(), .heap, .external)
                 and system(),
     {
         for i in 0usize..unit.instance_drops.len() {
@@ -159,24 +172,29 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
             let types = args.slice(edge.type_args.start_usize(), edge.type_args.end_usize()).ok_or(MonoErr.InvalidArgument)!;
             let env = if child.env_params_slice().is_empty() { RuntimeEnvId.EMPTY } else { edge.subject.env }
             let instance = self.enqueue(child, types, env, .caller = body)!;
+            unit.callee_sites.push(edge.instruction.ok_or(MonoErr.InvalidWitness)!);
             unit.callees.push(instance.physical);
         }
     }
 
-    pub fn discover(*self, parent: Instance, body: *BodyIr<>, cert: *Certificate) -> !MonoErr Vec<PhysicalCodegenKey>
+    pub fn discover(*self, parent: Instance, body: *BodyIr<>, cert: *Certificate) -> !MonoErr Discovered
     where
         outcomes
             modify(self) and read(body, cert, .heap, .external) and write(.heap, .external) and kill(self.storage(), .heap, .external) and system(),
     {
         return error MonoErr.InvalidArgument while parent.key.decl != body.owner.*;
-        var out = Vec<PhysicalCodegenKey>.new();
+        var out = Discovered { keys: Vec<PhysicalCodegenKey>.new(), indices: Vec<u32>.new() }
         for i in 0usize..body.expr_count() {
-            let target? = call(fc.pool, body, ExprId.new(i.as(u32)).unwrap())! else { continue; }
-            self.add_call(parent, body, target.ref, out.ref)!;
+            let before = out.keys.len();
+            if call(fc.pool, body, ExprId.new(i.as(u32)).unwrap())! is target? do {
+                self.add_call(parent, body, target.ref, out.ref.keys)!;
+            }
+            out.record(before);
         }
         let words = cert.summary.*.words(cert.words.as_slice(), 3usize).ok_or(MonoErr.InvalidWitness)!;
         return error MonoErr.InvalidWitness while words.len() % CleanupSite.WORDS != 0usize;
         for i in 0usize..words.len() / CleanupSite.WORDS {
+            out.indices.push(u32.MAX);
             let site = cleanup_site(words, i).ok_or(MonoErr.InvalidWitness)!;
             let slot? = site.witness else { continue; }
             let w = body.witness_of(slot).ok_or(MonoErr.InvalidWitness)!;
@@ -186,7 +204,11 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
                 continue;
             }
             let t = from_witness(body, d, w)!;
-            self.add_call(parent, body, t.ref, out.ref)!;
+            let before = out.keys.len();
+            self.add_call(parent, body, t.ref, out.ref.keys)!;
+            if out.keys.len() > before {
+                out.indices.set(body.expr_count() + i, before.as(u32));
+            }
         }
         out
     }

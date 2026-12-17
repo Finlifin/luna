@@ -15,6 +15,7 @@ use pipeline.IirVerifyErr;
 use std.prelude.*;
 
 pub struct InstanceDrop {
+    pub instruction: ?unit.IirInstId = null,
     pub method: DeclId,
     pub subject: TypeRef,
     pub type_args: ExtraSlice,

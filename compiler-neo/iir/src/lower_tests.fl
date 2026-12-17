@@ -483,3 +483,37 @@ test instantiated_drop_uses_overlay_and_records_concrete_method {
     }
     std.panic.assert_eq(info.witness, destructor);
 }
+
+test call_targets_follow_emitted_instructions_across_reordering {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let owner = fc.decls.add();
+    let callee = fc.decls.add();
+    var b = BodyIrBuilder<>.new(owner);
+    let ty = TypeRef.pure_core(TermId.TY_U32);
+    let _ = b.push_local(LocalMeta { name: SymId.EMPTY, ty: ty, is_mutable: false, is_env_param: false, is_comptime: true, is_param: true }).unwrap();
+    let runtime =
+        b.push_local(LocalMeta { name: SymId.EMPTY, ty: ty, is_mutable: false, is_env_param: false, is_comptime: false, is_param: true }).unwrap();
+    let head = b.push_expr(RawOp.FUNCTION, callee.raw_u32().as(u64), ty, .span = origin());
+    let x = b.call(head, Slice<luna_body_ir.ExprId>.empty(), ty, .span = origin()).unwrap();
+    let y = b.call(head, Slice<luna_body_ir.ExprId>.empty(), ty, .span = origin()).unwrap();
+    let total = b.binary(RawOp.INT_SUB, y, x, ty, .span = origin()).unwrap();
+    let body = b.finish(total).unwrap();
+    var edges = discovery.Discovered { keys: Vec<PhysicalCodegenKey>.new(), indices: Vec<u32>.new() }
+    var first = physical(callee);
+    first.erased_abi_args = Digest128.hash_str("first");
+    let second = physical(callee);
+    edges.keys.push(first);
+    edges.keys.push(second);
+    let order = [u32.MAX, 0u32, 1u32, u32.MAX];
+    edges.indices.extend_from_slice(order.as_slice());
+    let summary = certificate();
+    var ir =
+        lower_body(fc.ref, body.ref, summary.ref, Slice<u32>.empty(), logical(owner), physical(owner), Slice<TypeRef>.empty(), .edges = edges.ref)
+            .unwrap();
+    std.panic.assert_eq(ir.params.len(), 1usize);
+    std.panic.assert_eq(ir.params[0usize].local.*.unwrap(), runtime);
+    std.panic.assert_eq(ir.callee_for(IirInstId.new(0u32).unwrap()).unwrap(), second);
+    std.panic.assert_eq(ir.callee_for(IirInstId.new(1u32).unwrap()).unwrap(), first);
+    ir.callees[0usize].decl.* = owner;
+    std.panic.assert(verify_iir_unit(ir.ref, fc.ref.pool) matches error IirVerifyErr.InvalidControlTarget);
+}
