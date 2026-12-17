@@ -1,1 +1,1 @@
-pub const UMBRELLA = { name: "umbrala", members: ["umbrala"] }
+pub const UMBRELLA = { name: "umbrala", members: ["lex", "umbrala"] }

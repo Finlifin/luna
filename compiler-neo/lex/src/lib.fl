@@ -1,0 +1,4 @@
+use comments;
+use tests;
+
+pub use comments.{LexErr, scan_comment}

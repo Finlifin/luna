@@ -1,0 +1,35 @@
+use comments.{LexErr, scan_comment}
+use source_map.SourceMap;
+use std.prelude.*;
+
+test comments_preserve_snapshot_and_utf8_offsets {
+    var map = SourceMap<>.new();
+    let first = map.add("sample", "水-- 中文\nnext");
+    let second = map.add("sample", "{- x {- 水 -} -- -}tail");
+    let line?! = scan_comment<map.ref, first>(3usize) else { std.process.abort() }
+    std.panic.assert(line.text().unwrap_or("") == "-- 中文");
+    let block?! = scan_comment<map.ref, second>(0usize) else { std.process.abort() }
+    std.panic.assert(block.text().unwrap_or("") == "{- x {- 水 -} -- -}");
+}
+
+test comment_boundaries {
+    var map = SourceMap<>.new();
+    let file = map.add("sample", "->-");
+    std.panic.assert(scan_comment<map.ref, file>(0usize) matches null!);
+    std.panic.assert(scan_comment<map.ref, file>(2usize) matches null!);
+    std.panic.assert(scan_comment<map.ref, file>(3usize) matches null!);
+    std.panic.assert(scan_comment<map.ref, file>(usize.MAX) matches error LexErr.InvalidOffset);
+    let bad = map.add("bad", "{- {--}");
+    std.panic.assert(scan_comment<map.ref, bad>(0usize) matches error LexErr.UnterminatedComment);
+}
+
+test adjacent_empty_comments_at_eof {
+    var map = SourceMap<>.new();
+    let file = map.add("empty", "{--}--");
+    let block?! = scan_comment<map.ref, file>(0usize) else { std.process.abort() }
+    std.panic.assert(block.text().unwrap_or("") == "{--}");
+    let line?! = scan_comment<map.ref, file>(block.end_offset().as(usize)) else { std.process.abort() }
+    std.panic.assert(line.text().unwrap_or("") == "--");
+    let missing? = source_map.FileId.from_raw(42u32) else { std.process.abort() }
+    std.panic.assert(scan_comment<map.ref, missing>(0usize) matches error LexErr.UnknownFile);
+}

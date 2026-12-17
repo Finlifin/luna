@@ -1,0 +1,7 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.compiler",
+    name: "lex",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    dependencies: { std: { namespace: "lang.flurry" }, source_map: { path: "../../packages/source_map" } },
+}

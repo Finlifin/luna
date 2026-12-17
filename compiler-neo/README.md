@@ -1,7 +1,8 @@
 # umbrala
 
 纯 Flurry 自举编译器。当前由 Rust Stage-0 luna 构建。入口支持帮助和版本，
-其余参数返回 2。尚不能编译 Flurry。见 [语言契约](docs/research/language.md)、
+其余参数返回 2。尚不能编译 Flurry。独立的 [lex](lex/src/comments.fl) 包已能按文件快照
+扫描行注释与嵌套块注释，尚未接入驱动。见 [语言契约](docs/research/language.md)、
 [依赖选择](docs/research/packages.md) 和 [行为对照](docs/research/stage0.md)。
 
 在仓库根目录执行，默认缓存不可写时给 check、test 和 build 追加
@@ -9,11 +10,14 @@
 
 ```sh
 ./target/release/luna fmt --check compiler-neo
+./target/release/luna build compiler-neo/umbrala --sysroot library -o /tmp/umbrala
 ./target/release/luna check compiler-neo --workspace --sysroot library
 ./target/release/luna test compiler-neo --workspace --sysroot library
-./target/release/luna build compiler-neo/umbrala --sysroot library -o /tmp/umbrala
 /tmp/umbrala --version
 ```
+
+空缓存单独 check 或 test 可能在 source_map 触发 [Stage-0 E7302](../issues/0356-source-map-cold-cache-view-diagnostics.md)。
+上面的顺序先构建 CLI，再用同一缓存检查工作区。
 
 ## 目标依赖图
 

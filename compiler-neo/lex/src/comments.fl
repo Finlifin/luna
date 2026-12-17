@@ -1,0 +1,74 @@
+{-
+    从指定快照的字节位置试读一条注释，返回包含分隔符的半开区间。
+    未命中不消费输入。行尾 LF 留给空白扫描，块内只解释嵌套分隔符。
+    调用方负责区分字符串上下文和普通 token 边界。
+-}
+use source_map.{FileId, SourceMap, SourceSpan}
+use std.prelude.*;
+
+pub enum LexErr {
+    UnknownFile,
+    InvalidOffset,
+    SpanOverflow,
+    UnterminatedComment,
+}
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+enum Marker {
+    lf = 0x0A,
+    dash = 0x2D,
+    left = 0x7B,
+    right = 0x7D,
+}
+
+fn marker(text: str, pos: usize) -> ?Marker {
+    let b? = text.byte(pos.as(u64)) else { return null; }
+    Marker.try_from(b)
+}
+
+fn line_end(text: str, pos: usize) -> usize {
+    for i in pos..text.len() {
+        return i while marker(text, i) matches .lf?;
+    }
+    text.len()
+}
+
+fn block_end(text: str, pos: usize) -> !LexErr usize {
+    var depth = 1usize;
+    var i = pos;
+
+    -- 每层消耗两个字节，深度受输入长度约束。仅在剩余至少两字节时前瞻。
+    while text.len() - i >= 2usize {
+        (marker(text, i), marker(text, i + 1usize)) match {
+            (.left?, .dash?) => {
+                depth += 1usize;
+                i += 2usize;
+            },
+            (.dash?, .right?) => {
+                depth -= 1usize;
+                i += 2usize;
+                return i while depth == 0usize;
+            },
+            _ => {
+                i += 1usize;
+            },
+        }
+    }
+    error LexErr.UnterminatedComment
+}
+
+pub fn scan_comment(start: usize) -> !LexErr ?SourceSpan<map, file> where quote map: *SourceMap, quote file: FileId {
+    let text? = map.text(file) else { return error LexErr.UnknownFile; }
+    return error LexErr.InvalidOffset while start > text.len();
+    return null while text.len() - start < 2usize;
+    return null while not (marker(text, start + 1usize) matches .dash?);
+    let end = marker(text, start) match {
+        .dash? => line_end(text, start + 2usize),
+        .left? => block_end(text, start + 2usize)!,
+        _ => return null,
+    }
+    let span? = SourceSpan<map, file>.from_raw(start, end - start) else { return error LexErr.SpanOverflow; }
+    span
+}
