@@ -18,7 +18,7 @@ fn exercise(threads: u16, dir: str) -> String<> {
     std.panic.assert_eq(answer.exit_code, 0i32);
     std.panic.assert_eq(answer.payload.as_str(), "42\n");
     var text = String<>.new();
-    let names = ["relay", "run", "use_lambda", "answer", "check_match"];
+    let names = ["relay", "run", "use_lambda", "answer", "check_match", "forward", "specialize", "spliced"];
     for i in 0usize..names.as_slice().len() {
         req.entry = names[i].*;
         let dump = engine.execute_semantic(.inspect_cmd(.item_insp), req).unwrap();
@@ -57,4 +57,22 @@ test semantic_schedule_is_reproducible_across_dispatch_and_cache {
     let parallel = exercise(4u16, b.as_str());
     std.panic.assert_eq(sequential.as_str(), parallel.as_str());
     compare_cache(a.as_str(), b.as_str());
+}
+
+test evaluate_initializer_dependencies_and_reject_cycles {
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let path = std.fmt.format("/tmp/luna-neo-initializers-{}.fl", std.process.id());
+    std.fs.write_str(path.as_str(), "pub const answer = twice(n); pub pure comptime fn twice(x: u32) -> u32 { x + x } pub const n = 21u32;").unwrap();
+    let cmd = SemanticRequest { path: path.as_str(), entry: "answer" }
+    let eval = engine.execute_semantic(.comptime_cmd, cmd).unwrap();
+    std.panic.assert_eq(eval.payload.as_str(), "42\n");
+    std.fs.write_str(path.as_str(), "pub const first = second; pub const second = first;").unwrap();
+    let cycle = engine.execute(.check_cmd, path.as_str()).unwrap();
+    std.fs.remove_file(path.as_str()).unwrap();
+    std.panic.assert_eq(cycle.exit_code, 1i32);
+    std.panic.assert_eq(cycle.diagnostics[0usize].code.*.number, 5230u16);
+    let limit = SemanticRequest { path: "", expression: "21u32 + 21u32", fuel: 0u64 }
+    let exhausted = engine.execute_semantic(.eval_cmd(.comptime_eval), limit).unwrap();
+    std.panic.assert_eq(exhausted.exit_code, 1i32);
+    std.panic.assert_eq(exhausted.diagnostics[0usize].code.*.number, 5223u16);
 }

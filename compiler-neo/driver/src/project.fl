@@ -129,7 +129,13 @@ fn read_project(req: SemanticRequest, opts: SessionOptions, map: *SourceMap<>, s
     let sysroot: ?str = if opts.no_sysroot or req.sysroot.is_empty() { null } else { req.sysroot }
     let member: ?str = if req.member.is_empty() { null } else { req.member }
     let graph = resolve_workspace_graph(path, sysroot, .member = member, .workspace_all = opts.workspace_all, .standalone = single)! {
-        .MissingSysroot => return error DriverErr.SysrootNotFound,
+        .MissingSysroot => {
+            return error DriverErr.SysrootNotFound while opts.no_sysroot or sysroot.is_some() or not std.fs.path_exists("library/builtin/lib.fl");
+            resolve_workspace_graph(path, "library", .member = member, .workspace_all = opts.workspace_all, .standalone = single)! {
+                .MissingSysroot => return error DriverErr.SysrootNotFound,
+                _ => return error DriverErr.ManifestError,
+            }
+        },
         _ => return error DriverErr.ManifestError,
     }
     var hash = Blake3Hasher.new();
@@ -300,6 +306,10 @@ test project_walks_source_directories_and_links_packages_before_lowering {
     }
     std.panic.assert(found);
     std.panic.assert(diags.is_empty());
+    var config = SessionOptions.default_options();
+    config.jobs = 4u16;
+    let checked = semantic.process(.check_cmd, request, config).unwrap();
+    std.panic.assert_eq(checked.exit_code, 0i32);
     let paths = ["dep/package.fl", "dep/src/lib.fl", "dep/src/nested.fl", "app/package.fl", "app/src/lib.fl"];
     for i in 0usize..paths.as_slice().len() {
         std.fs.remove_file(std.fmt.format("{}/{}", root.as_str(), paths[i].*).as_str()).unwrap();

@@ -59,3 +59,35 @@ pub struct Cell where T, quote .q: lift *T = default {
 pub fn relay(x: Cell<u32, .q = q>) -> Cell<u32, .q = q> where quote .q: lift *u32 = default {
     x
 }
+
+trait Mark {
+    fn mark(self) -> u32;
+}
+
+impl Mark for T where T {
+    fn mark(self) -> u32 {
+        0
+    }
+}
+
+impl Mark for i32 {
+    fn mark(self) -> u32 {
+        1
+    }
+}
+
+fn specialize(a: u64, b: i32) -> u32 {
+    a.mark() + b.mark()
+}
+
+fn forward(x: Cell<u32, .q = p>) -> Cell<u32, .q = p> where quote .p: lift *u32 = default {
+    relay<.q = p>(x)
+}
+
+comptime fn generate() -> < x: u32 |- u32 > {
+    '(x + x)
+}
+
+fn spliced(n: u32) -> u32 {
+    ~[x = n]<generate()>
+}
