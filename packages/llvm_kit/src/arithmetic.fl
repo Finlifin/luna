@@ -1,0 +1,259 @@
+{-
+    Keep scalar and vector arithmetic on the same checked path. The lane
+    kind determines which LLVM operator is legal, and conversion widths
+    are checked before invoking LLVM-C.
+-}
+use bindings.{Handle, Llvm}
+use ir.{Builder, Context, Function, LlvmErr, LlvmType, Value, require_integer}
+use std.prelude.*;
+
+pub enum FloatKind {
+    half,
+    bfloat,
+    single,
+    double,
+}
+
+pub enum Arithmetic {
+    add,
+    sub,
+    mul,
+    udiv,
+    sdiv,
+    urem,
+    srem,
+    bit_and,
+    bit_or,
+    bit_xor,
+    shl,
+    lshr,
+    ashr,
+    fadd,
+    fsub,
+    fmul,
+    fdiv,
+    frem,
+}
+
+pub enum Cast {
+    zext,
+    sext,
+    trunc,
+    bitcast,
+    ptrtoint,
+    inttoptr,
+    sitofp,
+    uitofp,
+    fptosi,
+    fptoui,
+    fpext,
+    fptrunc,
+}
+
+pub enum RealPredicate {
+    never,
+    oeq,
+    ogt,
+    oge,
+    olt,
+    ole,
+    one,
+    ord,
+    uno,
+    ueq,
+    ugt,
+    uge,
+    ult,
+    ule,
+    une,
+    always,
+}
+
+derive Clone, Copy for FloatKind;
+derive Clone, Copy for Arithmetic;
+derive Clone, Copy for Cast;
+derive Clone, Copy for RealPredicate;
+
+impl RealPredicate {
+    fn code(self) -> i32 {
+        self match {
+            .never => 0i32,
+            .oeq => 1i32,
+            .ogt => 2i32,
+            .oge => 3i32,
+            .olt => 4i32,
+            .ole => 5i32,
+            .one => 6i32,
+            .ord => 7i32,
+            .uno => 8i32,
+            .ueq => 9i32,
+            .ugt => 10i32,
+            .uge => 11i32,
+            .ult => 12i32,
+            .ule => 13i32,
+            .une => 14i32,
+            .always => 15i32,
+        }
+    }
+}
+
+fn real(kind: i32) -> bool = kind == 1i32 or kind == 2i32 or kind == 3i32 or kind == 18i32;
+
+struct Shape {
+    kind: i32,
+    bits: u32,
+    count: u32,
+    vector: bool,
+}
+
+impl Shape {
+    fn read(api: *Llvm, ty: Handle) -> Self {
+        let vector = unsafe { api.LLVMGetTypeKind.get()(ty) == 13i32 }
+        let lane = if vector {
+            unsafe { api.LLVMGetElementType.get()(ty) }
+        } else {
+            ty
+        }
+        let count = if vector {
+            unsafe { api.LLVMGetVectorSize.get()(ty) }
+        } else {
+            1u32
+        }
+        let kind = unsafe { api.LLVMGetTypeKind.get()(lane) }
+        let bits = kind match {
+            1i32 or 18i32 => 16u32,
+            2i32 => 32u32,
+            3i32 => 64u32,
+            8i32 => unsafe { api.LLVMGetIntTypeWidth.get()(lane) },
+            _ => 0u32,
+        }
+        Self { kind: kind, bits: bits, count: count, vector: vector }
+    }
+
+    fn supports(self, op: Cast, out: Self) -> bool {
+        if op matches .bitcast {
+            return self.bits != 0u32 and self.bits.as(u64) * self.count.as(u64) == out.bits.as(u64) * out.count.as(u64);
+        }
+        return false while self.vector != out.vector or self.count != out.count;
+        op match {
+            .zext or .sext => self.kind == 8i32 and out.kind == 8i32 and self.bits < out.bits,
+            .trunc => self.kind == 8i32 and out.kind == 8i32 and self.bits > out.bits,
+            .fpext => real(self.kind) and real(out.kind) and self.bits < out.bits,
+            .fptrunc => real(self.kind) and real(out.kind) and self.bits > out.bits,
+            .ptrtoint => self.kind == 12i32 and out.kind == 8i32,
+            .inttoptr => self.kind == 8i32 and out.kind == 12i32,
+            .sitofp or .uitofp => self.kind == 8i32 and real(out.kind),
+            .fptosi or .fptoui => real(self.kind) and out.kind == 8i32,
+            .bitcast => false,
+        }
+    }
+}
+
+impl:scalars Context {
+    pub fn floating(*self, kind: FloatKind) -> &self LlvmType {
+        let api = self.api.*;
+        let raw = unsafe {
+            kind match {
+                .half => api.LLVMHalfTypeInContext.get()(self.raw.*),
+                .bfloat => api.LLVMBFloatTypeInContext.get()(self.raw.*),
+                .single => api.LLVMFloatTypeInContext.get()(self.raw.*),
+                .double => api.LLVMDoubleTypeInContext.get()(self.raw.*),
+            }
+        }
+        LlvmType { context: self, raw: raw }
+    }
+}
+
+impl:constants Function {
+    pub fn constant_real(self, ty: LlvmType, number: f64) -> &self !LlvmErr Value {
+        return error LlvmErr.ContextMismatch while ty.context.raw.* != self.module.context.*.raw.*;
+        let api = self.module.context.*.api.*;
+        return error LlvmErr.Width while not real(unsafe { api.LLVMGetTypeKind.get()(ty.raw) });
+        let raw = unsafe { api.LLVMConstReal.get()(ty.raw, number) }
+        Value { module: self.module, function: self.raw, raw: raw }
+    }
+
+    -- Limbs are least significant first. Reject unused high bits so
+    -- callers cannot lose precision through implicit truncation.
+    pub fn constant_words(self, ty: LlvmType, words: Slice<u64>) -> &self !LlvmErr Value {
+        return error LlvmErr.ContextMismatch while ty.context.raw.* != self.module.context.*.raw.*;
+        let api = self.module.context.*.api.*;
+        require_integer(api, ty.raw)!;
+        let width = unsafe { api.LLVMGetIntTypeWidth.get()(ty.raw) }
+        return error LlvmErr.Width while words.len() != (width.as(usize) + 63usize) / 64usize;
+        let tail = width % 64u32;
+        return error LlvmErr.Width while tail != 0u32 and words[words.len() - 1usize].*.wrapping_shr(tail) != 0u64;
+        let raw = unsafe { api.LLVMConstIntOfArbitraryPrecision.get()(ty.raw, words.len().as(u32), words.as_ptr()) }
+        Value { module: self.module, function: self.raw, raw: raw }
+    }
+}
+
+impl:arithmetic Builder {
+    pub fn arithmetic(*self, op: Arithmetic, lhs: Value, rhs: Value) -> &lhs !LlvmErr Value {
+        self.check_pair(lhs, rhs)!;
+        let api = lhs.module.context.*.api.*;
+        let shape = Shape.read(api, unsafe { api.LLVMTypeOf.get()(lhs.raw) });
+        let valid = op match {
+            .fadd or .fsub or .fmul or .fdiv or .frem => real(shape.kind),
+            _ => shape.kind == 8i32,
+        }
+        return error LlvmErr.Width while not valid;
+        let raw = unsafe {
+            op match {
+                .add => api.LLVMBuildAdd.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
+                .sub => api.LLVMBuildSub.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
+                .mul => api.LLVMBuildMul.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
+                .udiv => api.LLVMBuildUDiv.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
+                .sdiv => api.LLVMBuildSDiv.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
+                .urem => api.LLVMBuildURem.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
+                .srem => api.LLVMBuildSRem.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
+                .bit_and => api.LLVMBuildAnd.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
+                .bit_or => api.LLVMBuildOr.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
+                .bit_xor => api.LLVMBuildXor.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
+                .shl => api.LLVMBuildShl.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
+                .lshr => api.LLVMBuildLShr.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
+                .ashr => api.LLVMBuildAShr.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
+                .fadd => api.LLVMBuildFAdd.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
+                .fsub => api.LLVMBuildFSub.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
+                .fmul => api.LLVMBuildFMul.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
+                .fdiv => api.LLVMBuildFDiv.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
+                .frem => api.LLVMBuildFRem.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
+            }
+        }
+        Value { module: lhs.module, function: lhs.function, raw: raw }
+    }
+
+    pub fn cast(*self, op: Cast, value: Value, target: LlvmType) -> &value !LlvmErr Value {
+        self.check(value)!;
+        return error LlvmErr.ContextMismatch while value.module.context.*.raw.* != target.context.raw.*;
+        let api = value.module.context.*.api.*;
+        let from = Shape.read(api, unsafe { api.LLVMTypeOf.get()(value.raw) });
+        return error LlvmErr.Width while not from.supports(op, Shape.read(api, target.raw));
+        let raw = unsafe {
+            op match {
+                .zext => api.LLVMBuildZExt.get()(self.raw.*, value.raw, target.raw, "\0".ptr()),
+                .sext => api.LLVMBuildSExt.get()(self.raw.*, value.raw, target.raw, "\0".ptr()),
+                .trunc => api.LLVMBuildTrunc.get()(self.raw.*, value.raw, target.raw, "\0".ptr()),
+                .bitcast => api.LLVMBuildBitCast.get()(self.raw.*, value.raw, target.raw, "\0".ptr()),
+                .ptrtoint => api.LLVMBuildPtrToInt.get()(self.raw.*, value.raw, target.raw, "\0".ptr()),
+                .inttoptr => api.LLVMBuildIntToPtr.get()(self.raw.*, value.raw, target.raw, "\0".ptr()),
+                .sitofp => api.LLVMBuildSIToFP.get()(self.raw.*, value.raw, target.raw, "\0".ptr()),
+                .uitofp => api.LLVMBuildUIToFP.get()(self.raw.*, value.raw, target.raw, "\0".ptr()),
+                .fptosi => api.LLVMBuildFPToSI.get()(self.raw.*, value.raw, target.raw, "\0".ptr()),
+                .fptoui => api.LLVMBuildFPToUI.get()(self.raw.*, value.raw, target.raw, "\0".ptr()),
+                .fpext => api.LLVMBuildFPExt.get()(self.raw.*, value.raw, target.raw, "\0".ptr()),
+                .fptrunc => api.LLVMBuildFPTrunc.get()(self.raw.*, value.raw, target.raw, "\0".ptr()),
+            }
+        }
+        Value { module: value.module, function: value.function, raw: raw }
+    }
+
+    pub fn compare_real(*self, pred: RealPredicate, lhs: Value, rhs: Value) -> &lhs !LlvmErr Value {
+        self.check_pair(lhs, rhs)!;
+        let api = lhs.module.context.*.api.*;
+        let shape = Shape.read(api, unsafe { api.LLVMTypeOf.get()(lhs.raw) });
+        return error LlvmErr.Width while not real(shape.kind);
+        let raw = unsafe { api.LLVMBuildFCmp.get()(self.raw.*, pred.code(), lhs.raw, rhs.raw, "\0".ptr()) }
+        Value { module: lhs.module, function: lhs.function, raw: raw }
+    }
+}

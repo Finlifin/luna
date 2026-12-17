@@ -3,3 +3,5 @@ pub use ir.{BasicBlock, Builder, CallingConvention, Context, Function, Global, I
 pub use target.{AbiLayout, ObjectEmitter, TargetMachine}
 pub use text.Message;
 use tests;
+pub use arithmetic.{Arithmetic, Cast, FloatKind, RealPredicate}
+pub use dynlib.{Library as SystemLibrary}

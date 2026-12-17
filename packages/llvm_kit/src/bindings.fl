@@ -283,9 +283,186 @@ typealias LLVMGetVersionFn =
     ^attrs.abi(.c)
     unsafe fn(*u32, *u32, *u32) -> void;
 
+typealias LLVMHalfTypeInContextFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> Handle;
+typealias LLVMFloatTypeInContextFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> Handle;
+typealias LLVMDoubleTypeInContextFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> Handle;
+typealias LLVMBFloatTypeInContextFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> Handle;
+typealias LLVMConstRealFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, f64) -> Handle;
+typealias LLVMConstIntOfArbitraryPrecisionFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, u32, *u64) -> Handle;
+typealias LLVMGetVectorSizeFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> u32;
+typealias LLVMBuildFCmpFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, i32, Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildExtractElementFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildInsertElementFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildShuffleVectorFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, Handle, *u8) -> Handle;
+typealias LLVMConstVectorFn =
+    ^attrs.abi(.c)
+    unsafe fn(*Handle, u32) -> Handle;
+typealias LLVMBuildSelectFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildSwitchFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, u32) -> Handle;
+typealias LLVMIsAConstantIntFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> ?Handle;
+typealias LLVMAddCaseFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle) -> void;
+typealias LLVMBuildUnreachableFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> Handle;
+typealias LLVMBuildUDivFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildSDivFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildURemFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildSRemFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildAndFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildOrFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildXorFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildShlFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildLShrFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildAShrFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildFAddFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildFSubFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildFMulFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildFDivFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildFRemFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildZExtFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildSExtFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildTruncFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildBitCastFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildPtrToIntFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildIntToPtrFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildSIToFPFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildUIToFPFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildFPToSIFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildFPToUIFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildFPExtFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildFPTruncFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, *u8) -> Handle;
+
 -- Raw LLVM-C functions borrow the same dynamic library throughout.
 pub struct Llvm {
     owner: *Library,
+    LLVMHalfTypeInContext: Binding<LLVMHalfTypeInContextFn>,
+    LLVMFloatTypeInContext: Binding<LLVMFloatTypeInContextFn>,
+    LLVMDoubleTypeInContext: Binding<LLVMDoubleTypeInContextFn>,
+    LLVMBFloatTypeInContext: Binding<LLVMBFloatTypeInContextFn>,
+    LLVMConstReal: Binding<LLVMConstRealFn>,
+    LLVMConstIntOfArbitraryPrecision: Binding<LLVMConstIntOfArbitraryPrecisionFn>,
+    LLVMGetVectorSize: Binding<LLVMGetVectorSizeFn>,
+    LLVMBuildFCmp: Binding<LLVMBuildFCmpFn>,
+    LLVMBuildExtractElement: Binding<LLVMBuildExtractElementFn>,
+    LLVMBuildInsertElement: Binding<LLVMBuildInsertElementFn>,
+    LLVMBuildShuffleVector: Binding<LLVMBuildShuffleVectorFn>,
+    LLVMConstVector: Binding<LLVMConstVectorFn>,
+    LLVMBuildSelect: Binding<LLVMBuildSelectFn>,
+    LLVMBuildSwitch: Binding<LLVMBuildSwitchFn>,
+    LLVMIsAConstantInt: Binding<LLVMIsAConstantIntFn>,
+    LLVMAddCase: Binding<LLVMAddCaseFn>,
+    LLVMBuildUnreachable: Binding<LLVMBuildUnreachableFn>,
+    LLVMBuildUDiv: Binding<LLVMBuildUDivFn>,
+    LLVMBuildSDiv: Binding<LLVMBuildSDivFn>,
+    LLVMBuildURem: Binding<LLVMBuildURemFn>,
+    LLVMBuildSRem: Binding<LLVMBuildSRemFn>,
+    LLVMBuildAnd: Binding<LLVMBuildAndFn>,
+    LLVMBuildOr: Binding<LLVMBuildOrFn>,
+    LLVMBuildXor: Binding<LLVMBuildXorFn>,
+    LLVMBuildShl: Binding<LLVMBuildShlFn>,
+    LLVMBuildLShr: Binding<LLVMBuildLShrFn>,
+    LLVMBuildAShr: Binding<LLVMBuildAShrFn>,
+    LLVMBuildFAdd: Binding<LLVMBuildFAddFn>,
+    LLVMBuildFSub: Binding<LLVMBuildFSubFn>,
+    LLVMBuildFMul: Binding<LLVMBuildFMulFn>,
+    LLVMBuildFDiv: Binding<LLVMBuildFDivFn>,
+    LLVMBuildFRem: Binding<LLVMBuildFRemFn>,
+    LLVMBuildZExt: Binding<LLVMBuildZExtFn>,
+    LLVMBuildSExt: Binding<LLVMBuildSExtFn>,
+    LLVMBuildTrunc: Binding<LLVMBuildTruncFn>,
+    LLVMBuildBitCast: Binding<LLVMBuildBitCastFn>,
+    LLVMBuildPtrToInt: Binding<LLVMBuildPtrToIntFn>,
+    LLVMBuildIntToPtr: Binding<LLVMBuildIntToPtrFn>,
+    LLVMBuildSIToFP: Binding<LLVMBuildSIToFPFn>,
+    LLVMBuildUIToFP: Binding<LLVMBuildUIToFPFn>,
+    LLVMBuildFPToSI: Binding<LLVMBuildFPToSIFn>,
+    LLVMBuildFPToUI: Binding<LLVMBuildFPToUIFn>,
+    LLVMBuildFPExt: Binding<LLVMBuildFPExtFn>,
+    LLVMBuildFPTrunc: Binding<LLVMBuildFPTruncFn>,
     LLVMCreateMemoryBufferWithMemoryRangeCopy: Binding<LLVMCreateMemoryBufferWithMemoryRangeCopyFn>,
     LLVMParseIRInContext: Binding<LLVMParseIRInContextFn>,
     LLVMGetTargetMachineTriple: Binding<LLVMGetTargetMachineTripleFn>,
@@ -408,6 +585,138 @@ impl Llvm {
     pub unsafe fn load(lib: *Library) -> &lib !LlvmErr Self {
         Llvm {
             owner: lib,
+            LLVMHalfTypeInContext: lib.require("LLVMHalfTypeInContext", LLVMHalfTypeInContextFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMFloatTypeInContext: lib.require("LLVMFloatTypeInContext", LLVMFloatTypeInContextFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMDoubleTypeInContext: lib.require("LLVMDoubleTypeInContext", LLVMDoubleTypeInContextFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBFloatTypeInContext: lib.require("LLVMBFloatTypeInContext", LLVMBFloatTypeInContextFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMConstReal: lib.require("LLVMConstReal", LLVMConstRealFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMConstIntOfArbitraryPrecision: lib.require("LLVMConstIntOfArbitraryPrecision", LLVMConstIntOfArbitraryPrecisionFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetVectorSize: lib.require("LLVMGetVectorSize", LLVMGetVectorSizeFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildFCmp: lib.require("LLVMBuildFCmp", LLVMBuildFCmpFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildExtractElement: lib.require("LLVMBuildExtractElement", LLVMBuildExtractElementFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildInsertElement: lib.require("LLVMBuildInsertElement", LLVMBuildInsertElementFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildShuffleVector: lib.require("LLVMBuildShuffleVector", LLVMBuildShuffleVectorFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMConstVector: lib.require("LLVMConstVector", LLVMConstVectorFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildSelect: lib.require("LLVMBuildSelect", LLVMBuildSelectFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildSwitch: lib.require("LLVMBuildSwitch", LLVMBuildSwitchFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMIsAConstantInt: lib.require("LLVMIsAConstantInt", LLVMIsAConstantIntFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMAddCase: lib.require("LLVMAddCase", LLVMAddCaseFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildUnreachable: lib.require("LLVMBuildUnreachable", LLVMBuildUnreachableFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildUDiv: lib.require("LLVMBuildUDiv", LLVMBuildUDivFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildSDiv: lib.require("LLVMBuildSDiv", LLVMBuildSDivFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildURem: lib.require("LLVMBuildURem", LLVMBuildURemFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildSRem: lib.require("LLVMBuildSRem", LLVMBuildSRemFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildAnd: lib.require("LLVMBuildAnd", LLVMBuildAndFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildOr: lib.require("LLVMBuildOr", LLVMBuildOrFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildXor: lib.require("LLVMBuildXor", LLVMBuildXorFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildShl: lib.require("LLVMBuildShl", LLVMBuildShlFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildLShr: lib.require("LLVMBuildLShr", LLVMBuildLShrFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildAShr: lib.require("LLVMBuildAShr", LLVMBuildAShrFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildFAdd: lib.require("LLVMBuildFAdd", LLVMBuildFAddFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildFSub: lib.require("LLVMBuildFSub", LLVMBuildFSubFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildFMul: lib.require("LLVMBuildFMul", LLVMBuildFMulFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildFDiv: lib.require("LLVMBuildFDiv", LLVMBuildFDivFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildFRem: lib.require("LLVMBuildFRem", LLVMBuildFRemFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildZExt: lib.require("LLVMBuildZExt", LLVMBuildZExtFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildSExt: lib.require("LLVMBuildSExt", LLVMBuildSExtFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildTrunc: lib.require("LLVMBuildTrunc", LLVMBuildTruncFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildBitCast: lib.require("LLVMBuildBitCast", LLVMBuildBitCastFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildPtrToInt: lib.require("LLVMBuildPtrToInt", LLVMBuildPtrToIntFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildIntToPtr: lib.require("LLVMBuildIntToPtr", LLVMBuildIntToPtrFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildSIToFP: lib.require("LLVMBuildSIToFP", LLVMBuildSIToFPFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildUIToFP: lib.require("LLVMBuildUIToFP", LLVMBuildUIToFPFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildFPToSI: lib.require("LLVMBuildFPToSI", LLVMBuildFPToSIFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildFPToUI: lib.require("LLVMBuildFPToUI", LLVMBuildFPToUIFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildFPExt: lib.require("LLVMBuildFPExt", LLVMBuildFPExtFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildFPTrunc: lib.require("LLVMBuildFPTrunc", LLVMBuildFPTruncFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
             LLVMCreateMemoryBufferWithMemoryRangeCopy: lib
                 .require("LLVMCreateMemoryBufferWithMemoryRangeCopy", LLVMCreateMemoryBufferWithMemoryRangeCopyFn)! {
                 _ => return error LlvmErr.Symbol,

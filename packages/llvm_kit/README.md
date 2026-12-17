@@ -15,8 +15,12 @@ Builders, printed messages, target machines and output buffers have their own
 disposers. Keep operations on the same context serialized. Do not alter raw
 handles or mutate the module through foreign calls while using safe wrappers.
 
-`Context.integer` supports widths 1–64. `Context.pointer` and
-`Context.structure` create opaque pointers and unpacked literal structures.
+`Context.integer` supports LLVM integer widths from 1 to 8,388,608 bits.
+`Function.constant_words` takes exactly the number of 64-bit limbs required by
+the type, least significant first, and rejects stray high bits.
+`Context.floating` supports half, bfloat, single and double precision.
+`Context.pointer`, `Context.structure` and `Context.packed_structure` create
+opaque pointers, ordinary literal structures and packed literal structures.
 `Function.global_bytes` copies UTF-8 bytes including embedded zeros into a
 private constant and appends a terminator. `Module.global_constant` gives a
 same-module constant initializer distinct, address-significant storage.
@@ -41,8 +45,10 @@ closes the block for all builders.
 their owners. The source signedness selects sign or zero extension. Narrowing
 preserves the low bits. Equal widths preserve the bit pattern.
 
-The API supports integer constants, addition, subtraction,
-multiplication, direct calls and return. `Builder.call` accepts a function
+`Builder.arithmetic` and `Builder.cast` check lane types and widths, including
+fixed SIMD vectors. `Builder.switch` requires unique integer constants and
+one destination per case. Use `Builder.phi` for a multi-way merge.
+`Builder.call` accepts a function
 from the same module and a slice of caller values matching the callee's
 arity and per-parameter LLVM types. The result belongs to the caller and retains
 the callee's return type. Arithmetic and returns check types separately.
@@ -50,7 +56,13 @@ the callee's return type. Arithmetic and returns check types separately.
 to select LLVM fastcc for the declaration and every direct call.
 Verification reports malformed IR through `LlvmErr`. `TargetMachine.host` registers x86, and `emit` verifies and clones
 the module before code generation. `ObjectEmitter.bytes()` borrows the native
-object buffer. `write(path)` persists it.
+object buffer. `write(path)` persists it. `Context.parse_ir` accepts LLVM IR
+from a trusted producer. `TargetMachine.configure` applies the machine's
+triple and layout. `TargetMachine.optimize` runs a PassBuilder pipeline,
+such as `default<O2>`, after verifying the module. This invalidates all
+earlier views of the module's functions, blocks, instructions and globals.
+`Module.bitcode` and `TargetMachine.assembly` return independently owned
+buffers with the same interface as object output.
 
 ## Native example
 

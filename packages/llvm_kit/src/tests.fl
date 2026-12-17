@@ -559,3 +559,75 @@ test module_pipeline_emits_native_formats {
     expect(object.bytes()[0usize].* == 127u8);
     expect(target.optimize(module.ref, "unknown-pipeline") matches error LlvmErr.Emit);
 }
+
+test numeric_widths_casts_and_vectors {
+    let lib = Llvm.system_library().unwrap();
+    let api = unsafe { Llvm.load(lib.ref) }.unwrap();
+    let ctx = Context.new(api.ref);
+    let m = ctx.module("numeric").unwrap();
+    let word = ctx.integer(32u32).unwrap();
+    let odd = ctx.integer(129u32).unwrap();
+    let half = ctx.floating(.half);
+    let single = ctx.floating(.single);
+    let double = ctx.floating(.double);
+    let lanes = ctx.vector(single, 2u32).unwrap();
+    let packed = ctx.packed_structure([half, word].as_slice()).unwrap();
+    let target = TargetMachine.host(api.ref).unwrap();
+    expect(target.layout(packed).unwrap().size == 6u64);
+    let wide = m.function("wide", odd, 0u32).unwrap();
+    expect(wide.constant_words(odd, [1u64, 0u64, 2u64].as_slice()) matches error LlvmErr.Width);
+    let bits = wide.constant_words(odd, [1u64, 2u64, 1u64].as_slice()).unwrap();
+    wide.entry().builder().ret(bits).unwrap();
+    let function = m.function("run", word, 1u32).unwrap();
+    let b = function.entry().builder();
+    let x = function.parameter(0u32).unwrap();
+    let one = function.constant(1u64).unwrap();
+    let quotient = b.arithmetic(.sdiv, x, function.constant(3u64).unwrap()).unwrap();
+    let shifted = b.arithmetic(.ashr, quotient, one).unwrap();
+    let fp = b.cast(.sitofp, shifted, single).unwrap();
+    let ext = b.cast(.fpext, fp, double).unwrap();
+    expect(b.cast(.fpext, ext, half) matches error LlvmErr.Width);
+    let number = function.constant_real(double, 2.5f64).unwrap();
+    let scaled = b.arithmetic(.fmul, ext, number).unwrap();
+    let flag = b.compare_real(.olt, scaled, number).unwrap();
+    let converted = b.cast(.fptrunc, scaled, single).unwrap();
+    let input = b.insert_lane(function.zero(lanes).unwrap(), converted, one).unwrap();
+    let sum = b.arithmetic(.fadd, input, input).unwrap();
+    expect(b.shuffle(input, sum, [4u32].as_slice()) matches error LlvmErr.Parameter);
+    let result = b.shuffle(input, sum, [1u32, 3u32].as_slice()).unwrap();
+    let value = b.extract_lane(result, one).unwrap();
+    let final_word = b.cast(.bitcast, value, word).unwrap();
+    b.ret(b.select(flag, final_word, shifted).unwrap()).unwrap();
+    m.verify().unwrap();
+    let ir = m.ir();
+    expect(ir.as_str().unwrap().contains("shufflevector"));
+    expect(ir.as_str().unwrap().contains("sdiv i32"));
+    expect(target.emit(m.ref).unwrap().bytes().len() > 32usize);
+}
+
+test switch_and_n_way_joins {
+    let lib = Llvm.system_library().unwrap();
+    let api = unsafe { Llvm.load(lib.ref) }.unwrap();
+    let ctx = Context.new(api.ref);
+    let m = ctx.module("switch").unwrap();
+    let f = m.function("classify", ctx.integer(32u32).unwrap(), 1u32).unwrap();
+    let yes = f.block();
+    let no = f.block();
+    let unknown = f.block();
+    let done = f.block();
+    let key = f.parameter(0u32).unwrap();
+    let a = f.constant(1u64).unwrap();
+    let b = f.constant(2u64).unwrap();
+    let paths = [yes, no];
+    let entry = f.entry().builder();
+    expect(entry.switch(key, unknown, [key, a].as_slice(), paths.as_slice()) matches error LlvmErr.Parameter);
+    expect(entry.switch(key, unknown, [a, a].as_slice(), paths.as_slice()) matches error LlvmErr.Duplicate);
+    entry.switch(key, unknown, [a, b].as_slice(), paths.as_slice()).unwrap();
+    unknown.builder().unreachable().unwrap();
+    yes.builder().branch(done).unwrap();
+    no.builder().branch(done).unwrap();
+    let exit = done.builder();
+    let result = exit.phi([b, a].as_slice(), paths.as_slice()).unwrap();
+    exit.ret(result).unwrap();
+    m.verify().unwrap();
+}

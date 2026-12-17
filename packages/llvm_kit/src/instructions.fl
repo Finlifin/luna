@@ -1,0 +1,120 @@
+{-
+    Check the complete edge and lane lists before mutating a basic block.
+    The module verifier checks dominance and predecessor sets after all
+    blocks have been terminated.
+-}
+use bindings.Handle;
+use ir.{BasicBlock, Builder, LlvmErr, Value, require_integer}
+use std.prelude.*;
+
+impl:instructions Builder {
+    pub fn select(*self, condition: Value, yes: Value, no: Value) -> &yes !LlvmErr Value {
+        self.check(condition)!;
+        self.check_pair(yes, no)!;
+        let api = yes.module.context.*.api.*;
+        let ty = unsafe { api.LLVMTypeOf.get()(condition.raw) }
+        require_integer(api, ty)!;
+        return error LlvmErr.Width while unsafe { api.LLVMGetIntTypeWidth.get()(ty) } != 1u32;
+        let raw = unsafe { api.LLVMBuildSelect.get()(self.raw.*, condition.raw, yes.raw, no.raw, "\0".ptr()) }
+        Value { module: yes.module, function: yes.function, raw: raw }
+    }
+
+    pub fn switch(*self, key: Value, otherwise: BasicBlock, cases: Slice<Value>, targets: Slice<BasicBlock>) -> !LlvmErr void {
+        self.check(key)!;
+        self.check_block(otherwise)!;
+        return error LlvmErr.Parameter while cases.len() != targets.len() or cases.len() > u32.MAX.as(usize);
+        let api = key.module.context.*.api.*;
+        require_integer(api, unsafe { api.LLVMTypeOf.get()(key.raw) })!;
+        for i in 0usize..cases.len() {
+            let val = cases[i].*;
+            self.check_pair(key, val)!;
+            self.check_block(targets[i].*)!;
+            return error LlvmErr.Parameter while unsafe { api.LLVMIsAConstantInt.get()(val.raw) }.is_none();
+
+            -- Integer constants are uniqued per LLVM context.
+            for j in 0usize..i {
+                return error LlvmErr.Duplicate while cases[j].raw.* == val.raw;
+            }
+        }
+        unsafe {
+            let inst = api.LLVMBuildSwitch.get()(self.raw.*, key.raw, otherwise.raw, cases.len().as(u32));
+            for i in 0usize..cases.len() {
+                api.LLVMAddCase.get()(inst, cases[i].raw.*, targets[i].raw.*);
+            }
+        }
+    }
+
+    pub fn phi(*self, values: Slice<Value>, predecessors: Slice<BasicBlock>) -> &self.block.* !LlvmErr Value {
+        return error LlvmErr.Parameter while values.is_empty() or values.len() != predecessors.len() or values.len() > u32.MAX.as(usize);
+        let mut_values = Vec<Handle>.with_capacity(values.len());
+        let blocks = Vec<Handle>.with_capacity(predecessors.len());
+        let first = values[0usize].*;
+        for i in 0usize..values.len() {
+            self.check_pair(first, values[i].*)!;
+            self.check_block(predecessors[i].*)!;
+            mut_values.push(values[i].raw.*);
+            blocks.push(predecessors[i].raw.*);
+        }
+        let api = first.module.context.*.api.*;
+        let raw = unsafe {
+            let join = api.LLVMBuildPhi.get()(self.raw.*, api.LLVMTypeOf.get()(first.raw), "\0".ptr());
+            api.LLVMAddIncoming.get()(join, mut_values.as_ptr(), blocks.as_ptr(), values.len().as(u32));
+            join
+        }
+        Value { module: self.block.*.module, function: self.block.*.function, raw: raw }
+    }
+
+    pub fn unreachable(*self) -> !LlvmErr void {
+        self.check_open()!;
+        let _ = unsafe { self.block.*.module.context.*.api.*.LLVMBuildUnreachable.get()(self.raw.*) }
+    }
+
+    fn vector_type(*self, value: Value) -> !LlvmErr Handle {
+        self.check(value)!;
+        let api = value.module.context.*.api.*;
+        let ty = unsafe { api.LLVMTypeOf.get()(value.raw) }
+        return error LlvmErr.Parameter while unsafe { api.LLVMGetTypeKind.get()(ty) } != 13i32;
+        ty
+    }
+
+    pub fn extract_lane(*self, vector: Value, index: Value) -> &vector !LlvmErr Value {
+        let _ = self.vector_type(vector)!;
+        self.check(index)!;
+        let api = vector.module.context.*.api.*;
+        require_integer(api, unsafe { api.LLVMTypeOf.get()(index.raw) })!;
+        let raw = unsafe { api.LLVMBuildExtractElement.get()(self.raw.*, vector.raw, index.raw, "\0".ptr()) }
+        Value { module: vector.module, function: vector.function, raw: raw }
+    }
+
+    pub fn insert_lane(*self, vector: Value, element: Value, index: Value) -> &vector !LlvmErr Value {
+        let ty = self.vector_type(vector)!;
+        self.check(element)!;
+        self.check(index)!;
+        let api = vector.module.context.*.api.*;
+        require_integer(api, unsafe { api.LLVMTypeOf.get()(index.raw) })!;
+        let valid = unsafe { api.LLVMGetElementType.get()(ty) == api.LLVMTypeOf.get()(element.raw) }
+        return error LlvmErr.Width while not valid;
+        let raw = unsafe { api.LLVMBuildInsertElement.get()(self.raw.*, vector.raw, element.raw, index.raw, "\0".ptr()) }
+        Value { module: vector.module, function: vector.function, raw: raw }
+    }
+
+    pub fn shuffle(*self, a: Value, b: Value, indices: Slice<u32>) -> &a !LlvmErr Value {
+        self.check_pair(a, b)!;
+        let ty = self.vector_type(a)!;
+        let api = a.module.context.*.api.*;
+        let count = unsafe { api.LLVMGetVectorSize.get()(ty) }
+        return error LlvmErr.Parameter while indices.is_empty() or indices.len() > u32.MAX.as(usize);
+        let lanes = Vec<Handle>.with_capacity(indices.len());
+        let word = unsafe { api.LLVMIntTypeInContext.get()(a.module.context.*.raw.*, 32u32) }
+        for i in 0usize..indices.len() {
+            let at = indices[i].*.as(u64);
+            return error LlvmErr.Parameter while at >= 2u64 * count.as(u64);
+            lanes.push(unsafe { api.LLVMConstInt.get()(word, at, 0i32) });
+        }
+        let raw = unsafe {
+            let mask = api.LLVMConstVector.get()(lanes.as_ptr(), lanes.len().as(u32));
+            api.LLVMBuildShuffleVector.get()(self.raw.*, a.raw, b.raw, mask, "\0".ptr())
+        }
+        Value { module: a.module, function: a.function, raw: raw }
+    }
+}

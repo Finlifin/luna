@@ -23,6 +23,8 @@ pub enum LlvmErr {
 derive Clone, Copy, Eq, Debug for LlvmErr;
 
 pub struct Context {
+    impl use @arithmetic.scalars;
+
     api: *Llvm,
     raw: Handle,
 }
@@ -52,7 +54,7 @@ impl Context {
     }
 
     pub fn integer(*self, width: u32) -> &self !LlvmErr LlvmType {
-        return error LlvmErr.Width while width == 0u32 or width > 64u32;
+        return error LlvmErr.Width while width == 0u32 or width > 8388608u32;
 
         -- This context owns the uniqued integer type.
         let raw = unsafe { self.api.*.LLVMIntTypeInContext.get()(self.raw.*, width) }
@@ -75,21 +77,24 @@ impl Context {
         return error LlvmErr.Parameter while count == 0u32;
 
         -- LLVM permits scalar lanes only. The context currently exposes
-        -- integer and pointer scalars alongside aggregate types.
+        -- integer, floating point and pointer scalars.
         let kind = unsafe { self.api.*.LLVMGetTypeKind.get()(element.raw) }
-        return error LlvmErr.Parameter while kind != 8i32 and kind != 12i32;
+        return error LlvmErr.Parameter while kind != 8i32 and kind != 12i32 and not arithmetic.real(kind);
         let raw = unsafe { self.api.*.LLVMVectorType.get()(element.raw, count) }
         LlvmType { context: self, raw: raw }
     }
 
-    pub fn structure(*self, fields: Slice<LlvmType>) -> &self !LlvmErr LlvmType {
+    pub fn structure(*self, fields: Slice<LlvmType>) -> &self !LlvmErr LlvmType = self.record(fields, false);
+    pub fn packed_structure(*self, fields: Slice<LlvmType>) -> &self !LlvmErr LlvmType = self.record(fields, true);
+
+    fn record(*self, fields: Slice<LlvmType>, packed: bool) -> &self !LlvmErr LlvmType {
         return error LlvmErr.Parameter while fields.len() > 4294967295usize;
         let types = Vec<Handle>.with_capacity(fields.len());
         for i in 0usize..fields.len() {
             return error LlvmErr.ContextMismatch while fields[i].context.*.raw.* != self.raw.*;
             types.push(fields[i].raw.*);
         }
-        let raw = unsafe { self.api.*.LLVMStructTypeInContext.get()(self.raw.*, types.as_ptr(), fields.len().as(u32), 0i32) }
+        let raw = unsafe { self.api.*.LLVMStructTypeInContext.get()(self.raw.*, types.as_ptr(), fields.len().as(u32), packed.as(i32)) }
         LlvmType { context: self, raw: raw }
     }
 
@@ -286,6 +291,8 @@ impl Module {
 }
 
 pub struct Function {
+    impl use @arithmetic.constants;
+
     module: *Module,
     raw: Handle,
     convention: CallingConvention,
@@ -431,6 +438,9 @@ impl Function {
 }
 
 pub struct Builder {
+    impl use @arithmetic.arithmetic;
+    impl use @instructions.instructions;
+
     raw: Handle,
     block: BasicBlock,
 }
@@ -452,12 +462,6 @@ impl BasicBlock {
         }
         Builder { raw: raw, block: self }
     }
-}
-
-enum Op {
-    add,
-    sub,
-    mul,
 }
 
 impl Builder {
@@ -559,26 +563,9 @@ impl Builder {
         return error LlvmErr.Width while not same;
     }
 
-    fn binary(*self, op: Op, lhs: Value, rhs: Value) -> &lhs !LlvmErr Value {
-        self.check_pair(lhs, rhs)!;
-        let api = lhs.module.context.*.api.*;
-        require_integer(api, unsafe { api.LLVMTypeOf.get()(lhs.raw) })!;
-        let raw = unsafe {
-            op match {
-                .add => self.block.*.module.context.*.api.*.LLVMBuildAdd.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
-                .sub => self.block.*.module.context.*.api.*.LLVMBuildSub.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
-                .mul => self.block.*.module.context.*.api.*.LLVMBuildMul.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
-            }
-        }
-
-        -- Both operands were checked against the insertion block. The new
-        -- value borrows their module and survives disposal of the builder.
-        Value { module: lhs.module, function: lhs.function, raw: raw }
-    }
-
-    pub fn add(*self, lhs: Value, rhs: Value) -> &lhs !LlvmErr Value = self.binary(.add, lhs, rhs);
-    pub fn sub(*self, lhs: Value, rhs: Value) -> &lhs !LlvmErr Value = self.binary(.sub, lhs, rhs);
-    pub fn mul(*self, lhs: Value, rhs: Value) -> &lhs !LlvmErr Value = self.binary(.mul, lhs, rhs);
+    pub fn add(*self, lhs: Value, rhs: Value) -> &lhs !LlvmErr Value = self.arithmetic(.add, lhs, rhs);
+    pub fn sub(*self, lhs: Value, rhs: Value) -> &lhs !LlvmErr Value = self.arithmetic(.sub, lhs, rhs);
+    pub fn mul(*self, lhs: Value, rhs: Value) -> &lhs !LlvmErr Value = self.arithmetic(.mul, lhs, rhs);
 
     pub fn ret_void(*self) -> !LlvmErr void {
         self.check_open()!;
@@ -630,7 +617,10 @@ impl IntPredicate {
 }
 
 impl Builder {
-    fn check_block(*self, block: BasicBlock) -> !LlvmErr void {
+    fn check_block(*self, block: BasicBlock) -> !LlvmErr void
+    where
+        outcomes read(self, block, .heap, .external) and write(self, .heap, .external) and system(),
+    {
         return error LlvmErr.FunctionMismatch while self.block.*.module != block.module or self.block.*.function != block.function;
         self.check_open()
     }
