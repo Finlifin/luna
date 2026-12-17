@@ -537,3 +537,25 @@ test checked_integer_casts {
         _ => fail(),
     };
 }
+
+test module_pipeline_emits_native_formats {
+    let lib = Llvm.system_library().unwrap();
+    let api = unsafe { Llvm.load(lib.ref) }.unwrap();
+    let (major, _, _) = api.version();
+    expect(major > 0u32);
+    let ctx = Context.new(api.ref);
+    expect(ctx.parse_ir("invalid") matches error LlvmErr.Malformed);
+    let module = ctx.parse_ir("define i32 @answer() { %x = add i32 21, 21 ret i32 %x }").unwrap();
+    let target = TargetMachine.host(api.ref).unwrap();
+    target.configure(module.ref).unwrap();
+    target.optimize(module.ref, "default<O2>").unwrap();
+    let ir = module.ir();
+    expect(ir.as_str().unwrap().contains("ret i32 42"));
+    let bitcode = module.bitcode().unwrap();
+    expect(bitcode.bytes().len() > 4usize and bitcode.bytes()[0usize].* == 66u8 and bitcode.bytes()[1usize].* == 67u8);
+    let assembly = target.assembly(module.ref).unwrap();
+    expect(assembly.bytes().len() > 8usize);
+    let object = target.emit(module.ref).unwrap();
+    expect(object.bytes()[0usize].* == 127u8);
+    expect(target.optimize(module.ref, "unknown-pipeline") matches error LlvmErr.Emit);
+}

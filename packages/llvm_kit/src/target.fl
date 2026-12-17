@@ -1,7 +1,33 @@
 use bindings.{Handle, Llvm, MessagePtr}
 use ir.{LlvmErr, LlvmType, Module}
+use std.ffi.with_cstr;
 use std.prelude.*;
+use std.sync.atomics.{AtomicU32, static_atomic_u32}
 use text.Message;
+
+-- LLVM registration is global within each loaded shared library. Serialize
+-- its idempotent entry points even for users loading different libraries.
+static registry: AtomicU32 = static_atomic_u32(0u32);
+
+struct PassOptions {
+    api: *Llvm,
+    raw: Handle,
+}
+
+impl Drop for PassOptions {
+    fn drop(*self) {
+        unsafe { self.api.*.LLVMDisposePassBuilderOptions.get()(self.raw.*) }
+    }
+}
+
+impl:bitstream Module {
+    pub fn bitcode(*self) -> &self.context.*.api.* !LlvmErr ObjectEmitter {
+        self.verify()!;
+        let api = self.context.*.api.*;
+        let raw = unsafe { api.LLVMWriteBitcodeToMemoryBuffer.get()(self.raw.*) }
+        ObjectEmitter { api: api, buffer: raw }
+    }
+}
 
 pub struct AbiLayout {
     pub size: u64,
@@ -58,13 +84,16 @@ impl TargetMachine {
         }
 
         -- Register the x86 object backend, then use LLVM's native triple.
+        while registry.swap(1u32, .acquire) != 0u32 {}
         let triple = unsafe {
             api.LLVMInitializeX86TargetInfo.get()();
             api.LLVMInitializeX86Target.get()();
             api.LLVMInitializeX86TargetMC.get()();
             api.LLVMInitializeX86AsmPrinter.get()();
+            api.LLVMInitializeX86AsmParser.get()();
             Message.take(api, api.LLVMGetDefaultTargetTriple.get()())
         }
+        registry.store(0u32, .release);
         Self.lookup(api, triple.ref)
     }
 
@@ -98,7 +127,49 @@ impl TargetMachine {
         }
     }
 
-    pub fn emit(*self, module: *Module) -> &self.api.* !LlvmErr ObjectEmitter {
+    pub fn configure(*self, module: *Module) -> !LlvmErr void {
+        let api = self.api.*;
+        return error LlvmErr.ContextMismatch while api != module.context.*.api.*;
+
+        -- Both the triple and the layout are copied into the module.
+        unsafe {
+            let triple = Message.take(api, api.LLVMGetTargetMachineTriple.get()(self.raw.*));
+            api.LLVMSetTarget.get()(module.raw.*, triple.c_str());
+            let layout = api.LLVMCreateTargetDataLayout.get()(self.raw.*);
+            api.LLVMSetModuleDataLayout.get()(module.raw.*, layout);
+            api.LLVMDisposeTargetData.get()(layout);
+        }
+    }
+
+    -- Running passes invalidates all borrowed functions and instructions.
+    pub fn optimize(*self, module: *Module, pipeline: str) -> !LlvmErr void
+    where
+        outcomes
+            modify(module)
+                and kill(module)
+                and read(self, pipeline, .heap, .external)
+                and write(.heap, .external)
+                and kill(.heap, .external)
+                and system(),
+    {
+        self.configure(module)!;
+        module.verify()!;
+        let api = self.api.*;
+        let options = PassOptions { api: api, raw: unsafe { api.LLVMCreatePassBuilderOptions.get()() } }
+        let failure = with_cstr(pipeline, |p| unsafe { api.LLVMRunPasses.get()(module.raw.*, p, self.raw.*, options.raw) })! {
+            _ => return error LlvmErr.InvalidName,
+        }
+        if failure is reason? do {
+            unsafe { api.LLVMConsumeError.get()(reason) }
+            return error LlvmErr.Emit;
+        }
+        module.verify()!
+    }
+
+    pub fn emit(*self, module: *Module) -> &self.api.* !LlvmErr ObjectEmitter = self.output(module, 1i32);
+    pub fn assembly(*self, module: *Module) -> &self.api.* !LlvmErr ObjectEmitter = self.output(module, 0i32);
+
+    fn output(*self, module: *Module, kind: i32) -> &self.api.* !LlvmErr ObjectEmitter {
         let api = self.api.*;
         return error LlvmErr.ContextMismatch while api != module.context.*.api.*;
         module.verify()!;
@@ -108,15 +179,8 @@ impl TargetMachine {
         var diagnostic: ?MessagePtr = null;
         var output: ?Handle = null;
 
-        -- LLVM copies the target layout. The clone is disposed on every exit.
-        let status = unsafe {
-            let triple = Message.take(api, api.LLVMGetDefaultTargetTriple.get()());
-            api.LLVMSetTarget.get()(work.raw, triple.c_str());
-            let layout = api.LLVMCreateTargetDataLayout.get()(self.raw.*);
-            api.LLVMSetModuleDataLayout.get()(work.raw, layout);
-            api.LLVMDisposeTargetData.get()(layout);
-            api.LLVMTargetMachineEmitToMemoryBuffer.get()(self.raw.*, work.raw, 1i32, diagnostic.ref, output.ref)
-        }
+        self.configure(work.ref)!;
+        let status = unsafe { api.LLVMTargetMachineEmitToMemoryBuffer.get()(self.raw.*, work.raw, kind, diagnostic.ref, output.ref) }
         Message.dispose(api, diagnostic);
         let buffer? = output else { return error LlvmErr.Emit; }
         let object = ObjectEmitter { api: api, buffer: buffer }

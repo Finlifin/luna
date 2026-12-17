@@ -252,9 +252,50 @@ typealias LLVMDisposeMemoryBufferFn =
     ^attrs.abi(.c)
     unsafe fn(Handle) -> void;
 
+typealias LLVMCreateMemoryBufferWithMemoryRangeCopyFn =
+    ^attrs.abi(.c)
+    unsafe fn(*u8, usize, *u8) -> Handle;
+typealias LLVMParseIRInContextFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, *?Handle, *?MessagePtr) -> i32;
+typealias LLVMGetTargetMachineTripleFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> MessagePtr;
+typealias LLVMInitializeX86AsmParserFn =
+    ^attrs.abi(.c)
+    unsafe fn() -> void;
+typealias LLVMCreatePassBuilderOptionsFn =
+    ^attrs.abi(.c)
+    unsafe fn() -> Handle;
+typealias LLVMDisposePassBuilderOptionsFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> void;
+typealias LLVMRunPassesFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, *u8, Handle, Handle) -> ?Handle;
+typealias LLVMConsumeErrorFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> void;
+typealias LLVMWriteBitcodeToMemoryBufferFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> Handle;
+typealias LLVMGetVersionFn =
+    ^attrs.abi(.c)
+    unsafe fn(*u32, *u32, *u32) -> void;
+
 -- Raw LLVM-C functions borrow the same dynamic library throughout.
 pub struct Llvm {
     owner: *Library,
+    LLVMCreateMemoryBufferWithMemoryRangeCopy: Binding<LLVMCreateMemoryBufferWithMemoryRangeCopyFn>,
+    LLVMParseIRInContext: Binding<LLVMParseIRInContextFn>,
+    LLVMGetTargetMachineTriple: Binding<LLVMGetTargetMachineTripleFn>,
+    LLVMInitializeX86AsmParser: Binding<LLVMInitializeX86AsmParserFn>,
+    LLVMCreatePassBuilderOptions: Binding<LLVMCreatePassBuilderOptionsFn>,
+    LLVMDisposePassBuilderOptions: Binding<LLVMDisposePassBuilderOptionsFn>,
+    LLVMRunPasses: Binding<LLVMRunPassesFn>,
+    LLVMConsumeError: Binding<LLVMConsumeErrorFn>,
+    LLVMWriteBitcodeToMemoryBuffer: Binding<LLVMWriteBitcodeToMemoryBufferFn>,
+    LLVMGetVersion: Binding<LLVMGetVersionFn>,
     LLVMContextCreate: Binding<LLVMContextCreateFn>,
     LLVMContextDispose: Binding<LLVMContextDisposeFn>,
     LLVMModuleCreateWithNameInContext: Binding<LLVMModuleCreateWithNameInContextFn>,
@@ -344,6 +385,14 @@ impl AsCell for Llvm {
 }
 
 impl Llvm {
+    pub fn version(*self) -> Tuple<u32, u32, u32> {
+        var major = 0u32;
+        var minor = 0u32;
+        var patch = 0u32;
+        unsafe { self.LLVMGetVersion.get()(major.ref, minor.ref, patch.ref) }
+        return (major, minor, patch);
+    }
+
     pub fn system_library() -> !LlvmErr Library {
         inline if build.target.is_linux() {
             -- Use only in an environment with a trusted system library search path.
@@ -359,6 +408,37 @@ impl Llvm {
     pub unsafe fn load(lib: *Library) -> &lib !LlvmErr Self {
         Llvm {
             owner: lib,
+            LLVMCreateMemoryBufferWithMemoryRangeCopy: lib
+                .require("LLVMCreateMemoryBufferWithMemoryRangeCopy", LLVMCreateMemoryBufferWithMemoryRangeCopyFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMParseIRInContext: lib.require("LLVMParseIRInContext", LLVMParseIRInContextFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetTargetMachineTriple: lib.require("LLVMGetTargetMachineTriple", LLVMGetTargetMachineTripleFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMInitializeX86AsmParser: lib.require("LLVMInitializeX86AsmParser", LLVMInitializeX86AsmParserFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMCreatePassBuilderOptions: lib.require("LLVMCreatePassBuilderOptions", LLVMCreatePassBuilderOptionsFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMDisposePassBuilderOptions: lib.require("LLVMDisposePassBuilderOptions", LLVMDisposePassBuilderOptionsFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMRunPasses: lib.require("LLVMRunPasses", LLVMRunPassesFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMConsumeError: lib.require("LLVMConsumeError", LLVMConsumeErrorFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMWriteBitcodeToMemoryBuffer: lib.require("LLVMWriteBitcodeToMemoryBuffer", LLVMWriteBitcodeToMemoryBufferFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetVersion: lib.require("LLVMGetVersion", LLVMGetVersionFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
             LLVMContextCreate: lib.require("LLVMContextCreate", LLVMContextCreateFn)! {
                 _ => return error LlvmErr.Symbol,
             },
