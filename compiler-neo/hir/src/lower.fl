@@ -242,7 +242,7 @@ where
         let children = self.edges(frame.start)!;
         let id? = HirNodeId.new(self.hir.*.nodes.len()) else { return error AllocErr.OutOfMemory; }
         let node = self.materialize(frame, children, id)!;
-        self.hir.*.nodes.try_push(node)!;
+        self.hir.*.push_link(node)!;
         self.digest(id, node)!;
         self.pending.truncate(frame.start);
         self.pending.try_push(id)!;

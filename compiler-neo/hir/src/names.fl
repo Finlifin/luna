@@ -152,6 +152,13 @@ where
             },
         }
         target match {
+            .package_ref(pkg)? => {
+                let root? = self.resolved.*.tree.package_root(pkg) else {
+                    self.complain(frame.node, "missing dependency root")!;
+                    return (HirExprTag.invalid, 0u64);
+                }
+                (HirExprTag.resolved_module, root.raw_u32().as(u64))
+            },
             .module_ref(child)? => (HirExprTag.resolved_module, child.raw_u32().as(u64)),
             .decl(decl)? or .named_impl(decl)? or .named_derive(decl)? or .macro_def(decl)? => (HirExprTag.resolved_def, decl.raw_u32().as(u64)),
             _ if module.is_some() => {

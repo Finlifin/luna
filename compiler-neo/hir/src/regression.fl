@@ -409,3 +409,94 @@ test only_adjacent_intrinsics_fuse {
     std.panic.assert_eq(explicit, 1usize);
     std.panic.assert_eq(casts, 1usize);
 }
+
+test public_import_alias_is_part_of_the_interface {
+    let a = owner_for("mod values { pub struct A {} pub struct B {} } pub use values.{A as First, B}", "");
+    let b = owner_for("mod values { pub struct A {} pub struct B {} } pub use values.{B, A as Second}", "");
+    let c = owner_for("mod values { pub struct A {} pub struct B {} } pub use values.{B, A as First}", "");
+    std.panic.assert(a.header_hash != b.header_hash);
+    std.panic.assert_eq(a.header_hash, c.header_hash);
+}
+
+test associated_default_precedes_its_constraints {
+    let a = owner_for("trait A { assoc Foo: Type = Bar where T :- Clone; }", "Foo");
+    let b = owner_for("trait A { assoc Foo: Type = Baz where T :- Clone; }", "Foo");
+    let c = owner_for("trait A { assoc Foo: Type = Bar where T :- Copy; }", "Foo");
+    std.panic.assert(a.body.is_some());
+    std.panic.assert_eq(a.header_hash, b.header_hash);
+    std.panic.assert(a.body_hash != b.body_hash);
+    std.panic.assert(a.header_hash != c.header_hash);
+    std.panic.assert_eq(a.body_hash, c.body_hash);
+}
+
+test receiver_and_nested_function_boundaries {
+    let a = owner_for("impl T { fn f(self) -> T { self } }", "f");
+    let b = owner_for("impl T { fn f(*self) -> T { self.* } }", "f");
+    std.panic.assert(not a.is_transparent_body and not b.is_transparent_body);
+    let one = owner_for("pub fn f() -> T { fn inner() -> T { 1 } inner() }", "f");
+    let two = owner_for("pub fn f() -> T { fn inner() -> T { 2 } inner() }", "f");
+    std.panic.assert_eq(one.header_hash, two.header_hash);
+    std.panic.assert(one.body_hash != two.body_hash);
+}
+
+use luna_resolve.{PackageSources, build_package_set_base}
+
+test dependency_alias_resolves_to_the_package_root {
+    var map = SourceMap<>.new();
+    var pool = StringPool<>.new();
+    let provider = PackageId.new(0u16).unwrap();
+    let consumer = PackageId.new(1u16).unwrap();
+    let lib = map.add("dep/lib.fl", "pub mod api { pub struct Value {} }")! {
+        _ => std.panic.panic("dep"),
+    }
+    let file = map.add("app/lib.fl", "pub fn f(x: dep.api.Value) -> dep.api.Value { x }")! {
+        _ => std.panic.panic("app"),
+    }
+    let lib_input =
+        PackageSources
+            .new(
+                provider,
+                pool.intern("library")! {
+                    _ => std.panic.panic("library"),
+                },
+                lib,
+            );
+    var input =
+        PackageSources
+            .new(
+                consumer,
+                pool.intern("app")! {
+                    _ => std.panic.panic("app"),
+                },
+                file,
+            );
+    input
+        .add_dependency(
+            pool.intern("dep")! {
+                _ => std.panic.panic("dep"),
+            },
+            provider,
+        );
+    let inputs = [lib_input, input];
+    let base = build_package_set_base(inputs.as_slice(), map.ref, pool.ref)# {
+        emit_diag(_) => std.panic.panic("diagnostic"),
+    }! {
+        _ => std.panic.panic("resolve"),
+    }
+    var resolved = ResolvedPackageSet<> { tree: base.tree, upstream_decl_end: 0u32 }
+    let module = resolved.tree.module_for_file(file).unwrap();
+    var tokens = scan<map.ref, file>(pool.ref)! {
+        _ => std.panic.panic("scan"),
+    }
+    let tree = parse(tokens.ref, pool.ref);
+    let hir = lower_file_to_hir(tree.ref, resolved.ref, pool.ref, consumer, module)# {
+        emit_diag(_) => std.panic.panic("lower"),
+    }
+    var targets = 0usize;
+    for i in 0usize..hir.expr_tags_slice().len() {
+        if hir.expr_tags_slice()[i].* == HirExprTag.resolved_def {
+            targets += 1usize;
+        }
+    }
+    std.panic.assert_eq(targets, 2usize);
+}

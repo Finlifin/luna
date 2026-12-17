@@ -3,9 +3,10 @@
     dispatch stay in SoA hot columns. Ordered edges, spelling and source
     metadata are cold. No link retains the syntax tree or a source pointer.
 -}
-use ir.{FileHir, HirExprId, HirItemId, HirOwnerRecord, HirPatId, HirPatTag, HirTakeViewKind}
+use ir.{FileHir, HirExprId, HirExprTag, HirItemId, HirOwnerRecord, HirPatId, HirPatTag, HirTakeViewKind}
 use luna_base.{ExtraSlice, ItemRelSpan, SymId}
-use std.mem.Allocator;
+use soa_kit.SoaRecord;
+use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 
 pub struct HirNodeId {
@@ -87,10 +88,61 @@ pub struct HirNode {
 
 derive Clone, Copy, Eq, Debug for HirNode;
 
+-- Dense links contain no spans or inline optional view payloads.
+-- The element selects either an existing expression/pattern span or
+-- the sparse span table. A take view uses the same slot for its payload.
+struct Link {
+    element: HirElement,
+    children: ExtraSlice,
+    name: ?SymId,
+    token: ?SymId,
+    flags: u16,
+    cold: u32,
+}
+
+derive Clone, Copy, SoaRecord for Link;
+
 impl:node_access FileHir<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
     pub fn root_id(*self) -> ?HirNodeId = self.root.*;
     pub fn node_count(*self) -> usize = self.nodes.len();
-    pub fn node(*self, id: HirNodeId) -> ?HirNode = self.nodes.get(id.index());
+
+    fn push_link(*self, node: HirNode) -> !AllocErr void {
+        var cold = u32.MAX;
+        if node.view is view? do {
+            cold = self.views.len().as(u32);
+            self.views.try_push(view)!;
+        } else {
+            node.element match {
+                .expr(_) or .pattern(_) => {},
+                _ => {
+                    cold = self.other_spans.len().as(u32);
+                    self.other_spans.try_push(node.span)!;
+                },
+            }
+        }
+        self
+            .nodes
+            .try_push(Link { element: node.element, children: node.children, name: node.name, token: node.token, flags: node.flags, cold: cold })
+    }
+
+    pub fn element(*self, id: HirNodeId) -> ?HirElement = self.nodes.col_get(.element, id.index());
+
+    pub fn node(*self, id: HirNodeId) -> ?HirNode {
+        let link = self.nodes.get(id.index())?;
+        var view: ?HirTakeView = null;
+        let span = link.element match {
+            .expr(e) => {
+                if link.cold != u32.MAX {
+                    view = self.views.get(link.cold.as(usize));
+                }
+                self.expr_span(e)?
+            },
+            .pattern(p) => self.pat_span(p)?,
+            _ => self.other_spans.get(link.cold.as(usize))?,
+        }
+        HirNode { element: link.element, children: link.children, name: link.name, token: link.token, flags: link.flags, view: view, span: span }
+    }
+
     pub fn owner(*self, id: HirItemId) -> ?HirOwnerRecord = self.owners.get(id.index());
     pub fn pat_count(*self) -> usize = self.pats.len();
     pub fn pat_tag(*self, id: HirPatId) -> ?HirPatTag = self.pats.col_get(.tag, id.index());
@@ -98,8 +150,7 @@ impl:node_access FileHir<.A = A, .allocator = alloc> where A :- Allocator, quote
     pub fn expr_span(*self, id: HirExprId) -> ?ItemRelSpan = self.expr_spans.get(id.index());
 
     pub fn child(*self, id: HirNodeId, index: usize) -> ?HirNodeId {
-        let node = self.node(id)?;
-        self.edge(node.children, index)
+        self.edge(self.nodes.col_get(.children, id.index())?, index)
     }
 
     pub fn edge(*self, range: ExtraSlice, index: usize) -> ?HirNodeId {
@@ -108,14 +159,20 @@ impl:node_access FileHir<.A = A, .allocator = alloc> where A :- Allocator, quote
     }
 
     pub fn kind_name(*self, id: HirNodeId) -> str {
-        let node? = self.node(id) else { return "invalid"; }
-        if node.view is view? do {
-            return view.kind'tag_name;
-        }
-        node.element match {
+        let element? = self.element(id) else { return "invalid"; }
+        element match {
             .file_scope => "file_hir",
             .item(item) => self.owner(item).unwrap().item_tag'tag_name,
-            .expr(e) => self.expr_tag(e).unwrap()'tag_name,
+            .expr(e) => {
+                let tag = self.expr_tag(e).unwrap();
+                if tag == HirExprTag.take_view {
+                    let slot = self.nodes.col_get(.cold, id.index()).unwrap();
+                    if self.views.get(slot.as(usize)) is view? do {
+                        return view.kind'tag_name;
+                    }
+                }
+                tag'tag_name
+            },
             .pattern(p) => self.pat_tag(p).unwrap()'tag_name,
             .clause(c) => c'tag_name,
         }

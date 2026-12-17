@@ -10,7 +10,7 @@
       `tag'intrinsic(args).as(T)` 的显式输出类型在 lowering 时保持邻接融合。
     - 分离 Stage-5 `header_hash` 与 `body_hash` 并在 `is_transparent_body` 标记不透明/透明体分流。
 -}
-use graph.{HirNode, HirNodeId}
+use graph.{HirNodeId, HirTakeView, Link}
 use luna_base.{DeclId, Digest128, ExtraSlice, FnModifiers, ItemRelSpan, ModuleId, PackageId, SymId, Visibility}
 use soa_kit.{SoaRecord, SoaVec}
 use source_map.FileId;
@@ -351,7 +351,9 @@ where
     pub file: FileId,
     pub module: ModuleId,
     root: ?HirNodeId,
-    nodes: Vec<HirNode, .A = A, .allocator = allocator>,
+    nodes: SoaVec<Link, .A = A, .allocator = allocator>,
+    views: Vec<HirTakeView, .A = A, .allocator = allocator>,
+    other_spans: Vec<ItemRelSpan, .A = A, .allocator = allocator>,
     owners: Vec<HirOwnerRecord, .A = A, .allocator = allocator>,
     exprs: SoaVec<HirExprRow, .A = A, .allocator = allocator>,
     pats: SoaVec<HirPatRow, .A = A, .allocator = allocator>,
@@ -380,7 +382,9 @@ where
             file: file,
             module: module,
             root: null,
-            nodes: Vec<HirNode, .A = A, .allocator = alloc>.new(),
+            nodes: SoaVec<Link, .A = A, .allocator = alloc>.new(),
+            views: Vec<HirTakeView, .A = A, .allocator = alloc>.new(),
+            other_spans: Vec<ItemRelSpan, .A = A, .allocator = alloc>.new(),
             owners: Vec<HirOwnerRecord, .A = A, .allocator = alloc>.new(),
             exprs: SoaVec<HirExprRow, .A = A, .allocator = alloc>.new(),
             pats: SoaVec<HirPatRow, .A = A, .allocator = alloc>.new(),

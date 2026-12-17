@@ -7,7 +7,7 @@
 use graph.{HirElement, HirNode, HirNodeId}
 use ir.{HirExprTag, HirItemId, HirItemTag}
 use lower.Builder;
-use luna_base.{Blake3Hasher, DeclId, Digest128, ModuleId}
+use luna_base.{Blake3Hasher, DeclId, Digest128, ModuleId, Visibility}
 use source_map.{FileId, SourceMap}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
@@ -100,18 +100,36 @@ where
             for index in 0usize..node.children.len_usize() {
                 let child = self.hir.*.edge(node.children, index).unwrap();
                 feed(hash.ref, self.digests.get(child.index()).unwrap());
+
+                -- A declaration inside a block contributes its executable
+                -- body to that block, but not to its enclosing signature.
+                if self.hir.*.element(child) is .item(item)? do {
+                    feed(hash.ref, self.hir.*.owner(item).unwrap().body_hash);
+                }
             }
         }
         self.digests.try_push(hash.finish_128())
     }
 
+    fn public_import(*self) -> bool {
+        var i = self.stack.len();
+        while i > 0usize {
+            i -= 1usize;
+            let frame = self.stack.get(i).unwrap();
+            continue while frame.decl.is_none();
+            return self.ast.*.visibility(frame.node) == Visibility.public;
+        }
+        false
+    }
+
     fn hash_import(*self, hash: *Blake3Hasher, node: HirNode) -> !AllocErr void {
+        let exported = self.public_import();
         var nested = Vec<Digest128, .A = A, .allocator = alloc>.new();
         for index in 0usize..node.children.len_usize() {
             let child = self.hir.*.edge(node.children, index).unwrap();
             let digest = self.digests.get(child.index()).unwrap();
-            self.hir.*.node(child).unwrap().element match {
-                .clause(.named_argument) => continue,
+            self.hir.*.element(child).unwrap() match {
+                .clause(.named_argument) if not exported => continue,
                 .clause(.import_path) => nested.try_push(digest)!,
                 _ => feed(hash, digest),
             }
@@ -131,7 +149,7 @@ where
                 owner.body_hash = digest;
                 continue while owner.item_tag != HirItemTag.typealias_def and owner.item_tag != HirItemTag.newtype_def;
             }
-            if self.hir.*.node(child).unwrap().element matches .item(_) {
+            if self.hir.*.element(child).unwrap() matches .item(_) {
                 members.try_push(digest)!;
             } else {
                 feed(hash, digest);

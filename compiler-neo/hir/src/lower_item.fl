@@ -88,6 +88,8 @@ where
             let child = ast.child(id, i).unwrap();
             continue while body == child;
             if ast.tag(child) == AstTag.param_node {
+                let focus = ast.focus_token(child).unwrap_or(ast.first_token(child).unwrap());
+                continue while ast.token_kind(focus) == TokenKind.kw_self_lower;
                 return true while ast.child_count(child) == 0usize;
             }
             let first = ast.first_token(child).unwrap();
@@ -100,6 +102,17 @@ where
         not result
     }
 
+    -- Each direct declaration child yields one edge, even when a wrapper
+    -- such as a parenthesis disappears. Clauses can follow an initializer.
+    fn owner_body(*self, node: AstId, children: ExtraSlice) -> ?HirNodeId {
+        let ast = self.ast.*;
+        let body = ast.body(node)?;
+        for i in 0usize..ast.child_count(node) {
+            return self.hir.*.edge(children, i) while ast.child(node, i) == body;
+        }
+        null
+    }
+
     fn add_owner(*self, frame: Frame, kind: HirItemTag, id: HirNodeId, children: ExtraSlice) -> !AllocErr HirItemId {
         let ast = self.ast.*;
         let item? = HirItemId.new(self.hir.*.owners.len().as(u32)) else { return error AllocErr.OutOfMemory; }
@@ -110,11 +123,7 @@ where
         }
         let flags = ast.fn_modifiers(frame.node);
         let vis = ast.visibility(frame.node);
-        let body = if ast.body(frame.node).is_some() and not children.is_empty() {
-            self.hir.*.edge(children, children.len_usize() - 1usize)
-        } else {
-            null
-        }
+        let body = self.owner_body(frame.node, children);
         let transparent = kind match {
             .fn_def
             or .test_def
