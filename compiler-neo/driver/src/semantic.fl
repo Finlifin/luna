@@ -1,0 +1,86 @@
+use frontend.has_errors;
+use jobs.analyze;
+use luna_base.{CompilerDiag, DeclId, DiagCode, DiagSpan, ModuleId}
+use luna_elab.{UnitInput, ingest_file}
+use luna_fcu.{Fcu, mount_cache_entry, publish_cache_entry}
+use project.{Project, link_owners, lower_inputs, read_project, resolve_inputs}
+use requests.{DriverCommand, DriverErr, DriverResponse, SemanticRequest, SessionOptions}
+use source_map.SourceMap;
+use std.prelude.*;
+
+fn compile(fc: *Fcu<>, project: *Project, sources: *SourceMap<>, diags: *Vec<CompilerDiag<>>, jobs: u16) -> !DriverErr void {
+    let scope = resolve_inputs(project, sources, fc.strings, diags)!;
+    let files = lower_inputs(project, scope.ref, sources, fc.strings, diags)!;
+    var builtin_root: ?ModuleId = null;
+    for i in 0usize..project.sysroot_count.* {
+        let pkg = project.packages[i];
+        if fc.strings.get(pkg.name.*).unwrap_or("") == "builtin" {
+            builtin_root = scope.tree.package_root(pkg.pkg.*);
+        }
+    }
+    var links = Vec<?DeclId>.new();
+    var inputs = Vec<UnitInput>.new();
+    for i in 0usize..files.len() {
+        let range = ingest_file(fc, files[i]);
+        let input = UnitInput.new(files[i], range).unwrap();
+        link_owners(input, links.ref)!;
+        inputs.push(input);
+    }
+    for i in 0usize..inputs.len() {
+        inputs[i].links.* = links.ref;
+        inputs[i].builtin_root.* = builtin_root;
+    }
+    analyze(fc, inputs.as_slice(), jobs)
+}
+
+fn process(cmd: DriverCommand, req: SemanticRequest, opts: SessionOptions) -> !DriverErr DriverResponse<> {
+    var sources = SourceMap<>.new();
+    var diags = Vec<CompilerDiag<>>.new();
+    var fc = Fcu<>.new(opts.target);
+    let project = read_project(req, opts, sources.ref, fc.ref.strings)!;
+    let cache = not opts.no_cache and not req.cache_dir.is_empty() and cmd == .check_cmd;
+    if cache {
+        let hot = cached(opts, req.cache_dir, project.key)!;
+        if hot {
+            return DriverResponse<> { exit_code: 0i32, payload: String<>.new(), sources: sources, diagnostics: diags }
+        }
+    }
+    var code = 0i32;
+    compile(fc.ref, project.ref, sources.ref, diags.ref, opts.jobs)! {
+        .CompilationFailed => {
+            code = 1i32;
+        },
+        _ as err => return error err,
+    }
+    var batch = fc.take_diagnostics().sorted(sources.ref);
+    diags.append(batch.ref);
+    if has_errors(diags.ref) {
+        code = 1i32;
+    }
+    if code != 0i32 and diags.is_empty() and sources.len() != 0usize {
+        let at = DiagSpan.new(source_map.FileId.from_raw(0u32).unwrap(), 0u32, 0u32);
+        diags.push(CompilerDiag<>.new(DiagCode.new(5299u16), .error_sev, at, "semantic query failed without a result"));
+    }
+    if code == 0i32 and cache and diags.is_empty() {
+        let _ = publish_cache_entry(fc.ref, project.primary, req.cache_dir, project.key)! {
+            _ => return error DriverErr.IoFailed,
+        }
+    }
+    DriverResponse<> { exit_code: code, payload: String<>.new(), sources: sources, diagnostics: diags }
+}
+
+test check_frozen_source {
+    let path = std.fmt.format("/tmp/w3-sem-{}.fl", std.process.id());
+    std.fs.write_str(path.as_str(), "pub pure comptime fn twice(x: u32) -> u32 { x + x }").unwrap();
+    let result = process(.check_cmd, SemanticRequest { path: path.as_str() }, SessionOptions.default_options()).unwrap();
+    std.fs.remove_file(path.as_str()).unwrap();
+    std.panic.assert_eq(result.exit_code, 0i32);
+}
+
+fn cached(opts: SessionOptions, dir: str, key: luna_base.Digest256) -> !DriverErr bool {
+    var image = Fcu<>.new(opts.target);
+    let hit = mount_cache_entry(image.ref, dir, key)! {
+        _ => return error DriverErr.CacheCorrupted,
+    }
+    hit.is_some()
+}

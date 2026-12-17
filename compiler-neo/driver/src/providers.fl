@@ -1,0 +1,120 @@
+{-
+    Each product is published before the slot completes. A hit therefore
+    observes the same declaration table as the worker that won the slot.
+-}
+use luna_base.{DeclId, Digest128, emit_diag}
+use luna_elab.{ElabErr, UnitInput}
+use luna_fcu.{AnalUnit, AnalUnitKind, Fcu, ImplIndexBuilder, Observation, PerThread, QueryErr, UnitResult}
+use luna_hir.HirItemTag;
+use luna_pool.TermId;
+use std.prelude.*;
+
+fn kind_for(tag: HirItemTag) -> ?AnalUnitKind {
+    tag match {
+        .struct_def or .union_def or .newtype_def or .enum_def => .nominal_header,
+        .trait_def => .trait_header,
+        .impl_def or .impl_trait_def => .impl_header,
+        .typealias_def => .alias_def,
+        .fn_def or .fn_decl or .effect_def or .test_def or .case_def or .nf_head or .predicate_def or .const_def or .static_def => .decl_sig,
+        _ => null,
+    }
+}
+
+fn header(pt: *PerThread<fc>, input: UnitInput, id: DeclId, kind: AnalUnitKind) -> #emit_diag !ElabErr TermId where quote fc: *Fcu {
+    kind match {
+        .nominal_header => luna_elab.elaborate_nominal_header(pt, input, id)#,
+        .trait_header => luna_elab.elaborate_trait_header(pt, input, id)#,
+        .impl_header => luna_elab.elaborate_impl_header(pt, input, id)#,
+        .alias_def => luna_elab.elaborate_typealias(pt, input, id)#,
+        _ => luna_elab.elaborate_decl_sig(pt, input, id)#,
+    }
+}
+
+fn product(fc: *Fcu<>, term: TermId) -> UnitResult {
+    let digest = Digest128.hash_bytes(fc.pool.content_hash(term).to_le_bytes().as_slice());
+    UnitResult { handle: term.raw_u32(), digest: digest }
+}
+
+fn provide_header(pt: *PerThread<fc>, input: UnitInput, id: DeclId, kind: AnalUnitKind) -> !QueryErr UnitResult where quote fc: *Fcu {
+    let owner = input.owner(id).unwrap();
+    pt.observe(Observation.new(.src_header_hash, id.raw_u32().as(u64), owner.header_hash));
+    if owner.item_tag matches .const_def or .static_def {
+        pt.observe(Observation.new(.src_body_hash, id.raw_u32().as(u64), owner.body_hash));
+    }
+    let result = header(pt, input, id, kind)# {
+        emit_diag(d) => fc.report(d),
+    }
+    let sig = result! {
+        _ => return error QueryErr.Failed,
+    }
+    return error QueryErr.Failed while not fc.decls.set_signature(id, sig);
+    product(fc, sig)
+}
+
+fn ensure_decl_sig(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !QueryErr UnitResult where quote fc: *Fcu {
+    let kind = kind_for(input.owner(id).unwrap().item_tag).unwrap();
+    pt
+        .ensure_unit(
+            AnalUnit.of(.decl_sig, id.raw_u32()),
+            |worker, _key|
+                do {
+                    if kind == .decl_sig {
+                        return provide_header(worker, input, id, kind);
+                    }
+                    worker.ensure_unit(AnalUnit.of(kind, id.raw_u32()), |inner, _key| provide_header(inner, input, id, kind))
+                },
+        )
+}
+
+fn ensure_fn_body(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !QueryErr UnitResult where quote fc: *Fcu {
+    let owner = input.owner(id).unwrap();
+    pt
+        .ensure_unit(
+            AnalUnit.of(.fn_body, id.raw_u32()),
+            |worker, key|
+                do {
+                    let _ = ensure_decl_sig(worker, input, id)!;
+                    worker.observe(Observation.new(.src_body_hash, key.id.as(u64), owner.body_hash));
+                    let result = luna_elab.elaborate_and_publish_body(worker, input, id)# {
+                        emit_diag(d) => fc.report(d),
+                    }
+                    result! {
+                        _ => return error QueryErr.Failed,
+                    }
+                    UnitResult { handle: key.id, digest: owner.body_hash }
+                },
+        )
+}
+
+fn ensure_impl_bucket(pt: *PerThread<fc>, input: UnitInput, builder: *ImplIndexBuilder) -> !QueryErr UnitResult where quote fc: *Fcu {
+    pt
+        .ensure_unit(
+            AnalUnit.of(.impl_bucket, input.range.start),
+            |worker, key|
+                do {
+                    var hash = luna_base.Blake3Hasher.new();
+                    for i in 0usize..input.range.len_usize() {
+                        let owner = input.hir.owners_slice()[i].*;
+                        continue while not (owner.item_tag matches .impl_def or .impl_trait_def);
+                        let sig = ensure_decl_sig(worker, input, input.decl(i).unwrap())!;
+                        let bytes = sig.digest.bytes;
+                        hash.write_bytes(bytes.as_slice());
+                    }
+                    add_impls<fc>(input, builder)!;
+                    UnitResult { handle: key.id, digest: hash.finish_128() }
+                },
+        )
+}
+
+fn add_impls(input: UnitInput, builder: *ImplIndexBuilder) -> !QueryErr void where quote fc: *Fcu {
+    var diags = Vec<luna_base.CompilerDiag<>>.new();
+    let attempt = luna_elab.collect_impls(fc, input, builder)# {
+        emit_diag(d) => frontend.record(diags.ref, d),
+    }
+    while diags.pop() is d? do {
+        fc.report(d);
+    }
+    attempt! {
+        _ => return error QueryErr.Failed,
+    }
+}

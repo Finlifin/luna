@@ -24,3 +24,5 @@ use snapshots;
 use tests;
 
 use project;
+
+use semantic;

@@ -1,0 +1,110 @@
+{-
+    Registration and index freezing are ordered barriers. Between them
+    workers only borrow immutable source records and synchronized FCU data.
+-}
+use luna_base.DeclId;
+use luna_elab.UnitInput;
+use luna_fcu.{Fcu, ImplIndexBuilder, PerThread}
+use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
+use providers.{ensure_decl_sig, ensure_fn_body, ensure_impl_bucket, kind_for}
+use requests.DriverErr;
+use std.prelude.*;
+use std.sync.Send;
+
+enum Stage {
+    signatures,
+    bodies,
+}
+
+derive Clone, Copy, Eq for Stage;
+
+struct Job {
+    root: *Fcu<>,
+    source: UnitInput,
+    decl: DeclId,
+    stage: Stage,
+}
+
+impl Send for Job {}
+
+impl Task for Job {
+    fn run(self, worker: usize) -> Control {
+        let fc = self.root;
+        var pt = PerThread<fc>.new(worker.as(u8));
+        let result = self.stage match {
+            .signatures => ensure_decl_sig(pt.ref, self.source, self.decl),
+            .bodies => ensure_fn_body(pt.ref, self.source, self.decl),
+        }
+        let _ = result! {
+            _ => {
+                -- Continue siblings to collect every independent diagnostic.
+                return Control.proceed;
+            },
+        }
+        Control.proceed
+    }
+}
+
+fn run_stage(fc: *Fcu<>, inputs: Slice<UnitInput>, threads: *ThreadPool<Job>, stage: Stage) -> !DriverErr void {
+    var submitted = Vec<DeclId>.new();
+    var group = TaskGroup<Job>.new();
+    for i in 0usize..inputs.len() {
+        let source = inputs[i].*;
+        for j in 0usize..source.range.len_usize() {
+            let owner = source.hir.owners_slice()[j].*;
+            let tag = owner.item_tag;
+            stage match {
+                .signatures => {
+                    continue while kind_for(tag).is_none() or tag == .const_def or tag == .static_def;
+                },
+                .bodies => {
+                    continue while owner.body.is_none() or not (tag matches .fn_def or .test_def or .case_def or .predicate_def);
+                },
+            }
+            submitted.push(source.decl(j).unwrap());
+            group.push(Job { root: fc, source: source, decl: source.decl(j).unwrap(), stage: stage });
+        }
+    }
+    let _ = threads.run(group)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    for i in 0usize..submitted.len() {
+        let id = submitted.get(i).unwrap();
+        let ready = stage match {
+            .signatures => fc.decls.signature(id).is_some(),
+            .bodies => fc.decls.body(id).is_some(),
+        }
+        return error DriverErr.CompilationFailed while not ready;
+    }
+}
+
+fn index_impls(fc: *Fcu<>, inputs: Slice<UnitInput>) -> !DriverErr void {
+    var builder = ImplIndexBuilder.new();
+    do {
+        var pt = PerThread<fc>.new(0u8);
+        for i in 0usize..inputs.len() {
+            let input = inputs[i].*;
+            for j in 0usize..input.range.len_usize() {
+                let tag = input.hir.owners_slice()[j].item_tag.*;
+                continue while not (tag matches .impl_def or .impl_trait_def);
+                let _ = ensure_impl_bucket(pt.ref, input, builder.ref)! {
+                    _ => return error DriverErr.CompilationFailed,
+                }
+                break;
+            }
+        }
+    }
+    fc.impl_index.* = builder.freeze();
+}
+
+fn analyze(fc: *Fcu<>, inputs: Slice<UnitInput>, jobs: u16) -> !DriverErr void {
+    let workers = (jobs == 0u16).select(1usize, jobs.as(usize));
+    return error DriverErr.InvalidRequest while workers > 128usize;
+    var threads = ThreadPool<Job>.new(workers)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+
+    run_stage(fc, inputs, threads.ref, .signatures)!;
+    index_impls(fc, inputs)!;
+    run_stage(fc, inputs, threads.ref, .bodies)!;
+}
