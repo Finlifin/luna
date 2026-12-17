@@ -1,0 +1,457 @@
+{-
+    Edges connect completed instructions to the first executable instruction
+    of their continuation. BodyIr stores operands in postorder, so updating a
+    table of entry points avoids recursion even on very deep source trees.
+    Branches rejoin at the result instruction. A return has no successor.
+-}
+use dataflow.Worklist;
+use luna_base.{DeclId, ExtraSlice}
+use luna_body_ir.{BodyExprView, BodyIr, BodyIrBuilder, BodyOperand, ControlExpr, ExprId, LocalIdx, MatchPlanIdx, RawOp}
+use luna_pool.{TermId, TypeRef}
+use passes.VerifyErr;
+use std.prelude.*;
+
+pub enum EdgeKind {
+    normal,
+    yes,
+    no,
+    arm(u32),
+    back,
+}
+
+derive Clone, Copy, Eq, Debug for EdgeKind;
+
+pub struct Edge {
+    pub to: ExprId,
+    pub kind: EdgeKind,
+}
+
+derive Clone, Copy, Eq, Debug for Edge;
+
+pub struct Cfg {
+    pub entry: ExprId,
+    offsets: Vec<usize>,
+    edges: Vec<Edge>,
+    parents: Vec<?ExprId>,
+    visited: Vec<bool>,
+}
+
+impl Cfg {
+    pub fn outgoing(*self, id: ExprId) -> &self.edges.buffer() Slice<Edge> {
+        let list = self.edges.as_slice();
+        list.slice(self.offsets[id.index()].*, self.offsets[id.index() + 1usize].*).unwrap()
+    }
+
+    pub fn parent(*self, id: ExprId) -> ?ExprId = self.parents[id.index()].*;
+
+    pub fn reachable(*self, id: ExprId) -> bool = self.visited[id.index()].*;
+
+    fn visit(*self) {
+        var work = Worklist<>.new(self.visited.len());
+        self.visited[self.entry.*.index()].* = true;
+        let _ = work.schedule(self.entry.*.index()).unwrap();
+        while work.pop() is i? do {
+            let list = self.outgoing(ExprId.new(i.as(u32)).unwrap());
+            for j in 0usize..list.len() {
+                let to = list[j].to.*.index();
+                continue while self.visited[to].*;
+                self.visited[to].* = true;
+                let _ = work.schedule(to).unwrap();
+            }
+        }
+    }
+}
+
+struct Arc {
+    from: ExprId,
+    edge: Edge,
+}
+
+derive Clone, Copy for Arc;
+
+struct Jump {
+    at: ExprId,
+    label: LocalIdx,
+    repeat: bool,
+}
+
+derive Clone, Copy for Jump;
+
+struct Builder {
+    current: ExprId,
+    first: Vec<ExprId>,
+    parent: Vec<?ExprId>,
+    terminal: Vec<bool>,
+    links: Vec<Arc>,
+    pending: Vec<Jump>,
+    loops: Vec<?LocalIdx>,
+    tail: ?ExprId = null,
+}
+
+impl Builder {
+    fn link(*self, from: ExprId, to: ExprId, kind: EdgeKind) {
+        return while self.terminal[from.index()].*;
+        self.links.push(Arc { from: from, edge: Edge { to: to, kind: kind } });
+    }
+
+    fn child(*self, node: ExprId) -> !VerifyErr ExprId {
+        return error VerifyErr.CfgMalformed while node.index() >= self.current.*.index();
+        self.parent[node.index()].* = self.current.*;
+        self.first[node.index()].*
+    }
+
+    fn append(*self, node: ExprId) -> !VerifyErr void {
+        return error VerifyErr.CfgMalformed while node.index() >= self.current.*.index();
+
+        -- A register referenced twice represents a single evaluation.
+        return while self.parent[node.index()].*.is_some();
+        let entry = self.child(node)!;
+        if self.tail.* is last? do {
+            self.link(last, entry, .normal);
+        } else {
+            self.first[self.current.*.index()].* = entry;
+        }
+        self.tail.* = node;
+    }
+
+    fn series(*self, body: *BodyIr<>, items: ExtraSlice, stride: usize) -> !VerifyErr void {
+        var pos = items.start_usize() + stride - 1usize;
+        while pos < items.end_usize() {
+            let raw = body.extra_slice()[pos].*;
+            if raw != u32.MAX {
+                self.append(ExprId.new(raw).unwrap())!;
+            }
+            pos += stride;
+        }
+    }
+
+    fn fork(*self, from: ExprId, arm: ?ExprId, kind: EdgeKind) -> !VerifyErr void {
+        if arm is id? do {
+            let entry = self.child(id)!;
+            self.link(from, entry, kind);
+            self.link(id, self.current.*, .normal);
+        } else {
+            self.link(from, self.current.*, kind);
+        }
+    }
+
+    fn alternatives(*self, body: *BodyIr<>, source: ExprId, pi: MatchPlanIdx) -> !VerifyErr void {
+        let plan = body.plan_of(pi).ok_or(VerifyErr.CfgMalformed)!;
+        return error VerifyErr.CfgMalformed while plan.arms.end_usize() > body.arms_slice().len();
+        var guards = Vec<ExprId>.new();
+        for i in plan.arms.start_usize()..plan.arms.end_usize() {
+            let arm = body.arms_slice()[i].*;
+            continue while not arm.reachable;
+            let entry = self.child(arm.body)!;
+            var first = entry;
+            if arm.guard is g? do {
+                first = self.child(g)!;
+                self.link(g, entry, .yes);
+            }
+            self.link(source, first, .arm(i.as(u32)));
+            self.link(arm.body, self.current.*, .normal);
+            for j in 0usize..guards.len() {
+                self.link(guards[j].*, first, .no);
+            }
+            if arm.guard is g? do {
+                guards.push(g);
+            }
+        }
+        if not plan.is_exhaustive {
+            self.link(source, self.current.*, .no);
+            for j in 0usize..guards.len() {
+                self.link(guards[j].*, self.current.*, .no);
+            }
+        }
+    }
+
+    fn control(*self, body: *BodyIr<>, flow: ControlExpr) -> !VerifyErr void {
+        let id = self.current.*;
+        flow match {
+            .block { op: _, statements, result } => {
+                self.series(body, statements, 1usize)!;
+                if result is last? do {
+                    self.append(last)!;
+                }
+            },
+            .branch { condition, yes, no } => {
+                self.append(condition)!;
+                self.fork(condition, yes, .yes)!;
+                self.fork(condition, no, .no)!;
+                self.tail.* = null;
+            },
+            .select_arm { scrutinee, plan, arms: _ } => {
+                self.append(scrutinee)!;
+                self.alternatives(body, scrutinee, plan)!;
+                self.tail.* = null;
+            },
+            .cycle { label, body: inner } => {
+                self.loops[id.index()].* = label;
+                self.append(inner)!;
+                self.link(inner, self.first[id.index()].*, .back);
+                self.tail.* = null;
+            },
+            .leave { label, value } => {
+                if value is v? do {
+                    self.append(v)!;
+                }
+                self.terminal[id.index()].* = true;
+                self.pending.push(Jump { at: id, label: label, repeat: false });
+            },
+            .repeat(label) => {
+                self.terminal[id.index()].* = true;
+                self.pending.push(Jump { at: id, label: label, repeat: true });
+            },
+            .ret(value) => {
+                if value is v? do {
+                    self.append(v)!;
+                }
+                self.terminal[id.index()].* = true;
+            },
+            .scope { op: _, child } => self.append(child)!,
+        }
+    }
+
+    fn instruction(*self, body: *BodyIr<>, id: ExprId) -> !VerifyErr void {
+        self.current.* = id;
+        self.first.push(id);
+        self.parent.push(null);
+        self.terminal.push(false);
+        self.loops.push(null);
+        self.tail.* = null;
+        let view = BodyExprView<.body = body> { id: id }
+        view match {
+            .invalid or .other(_) => return error VerifyErr.CfgMalformed,
+            .control_flow(flow) => self.control(body, flow)!,
+            .constant(.present(value)) or .residual(value) or .take_view(value) => self.append(value)!,
+            .local_write(
+                write,
+            ) =>
+                write match {
+                    .bind { local: _, value } or .assign { local: _, value } or .place { local: _, fields: _, value } => self.append(value)!,
+                    .pattern { pattern: _, value, guard, otherwise } => {
+                        self.append(value)!;
+                        if guard is g? do {
+                            self.append(g)!;
+                        }
+                        if otherwise is e? do {
+                            self.fork(guard.unwrap_or(value), e, .no)!;
+                        }
+                    },
+                },
+            .arithmetic(
+                op,
+            ) =>
+                op match {
+                    .binary { op, left, right } => {
+                        self.append(left)!;
+                        if op == RawOp.AND or op == RawOp.OR {
+                            self.fork(left, right, if op == RawOp.AND { EdgeKind.yes } else { EdgeKind.no })!;
+                            self.link(left, id, if op == RawOp.AND { EdgeKind.no } else { EdgeKind.yes });
+                            self.tail.* = null;
+                        } else {
+                            self.append(right)!;
+                        }
+                    },
+                    .unary { op: _, value }
+                    or .convert { conversion: _, value }
+                    or .slice_bits { value, start: _, end: _ }
+                    or .store_bits { value, storage: _, local: _, fields: _, start: _, end: _ }
+                    or .update_bits { value, storage: _, local: _, fields: _, selections: _ } => self.append(value)!,
+                    .window { value, start, end } => {
+                        self.append(value)!;
+                        self.append(start)!;
+                        self.append(end)!;
+                    },
+                    .write_pointer { pointer, value, selections: _ } => {
+                        self.append(pointer)!;
+                        self.append(value)!;
+                    },
+                },
+            .aggregate(
+                agg,
+            ) =>
+                agg match {
+                    .sequence { op: _, items } => self.series(body, items, 1usize)!,
+                    .record { decl: _, fields } or .variant { decl: _, index: _, fields } => self.series(body, fields, 1usize)!,
+                    .object { fields } => self.series(body, fields, 2usize)!,
+                    .field { op: _, value, index: _ } or .named { value, name: _ } => self.append(value)!,
+                },
+            .memory(
+                mem,
+            ) =>
+                mem match {
+                    .unary { op: _, value } or .constant { decl: _, value } or .store_field { local: _, field: _, value } => self.append(value)!,
+                    .field { op: _, pointer, index: _ } => self.append(pointer)!,
+                    .write { pointer, value } => {
+                        self.append(pointer)!;
+                        self.append(value)!;
+                    },
+                    .index { value, index } => {
+                        self.append(value)!;
+                        self.append(index)!;
+                    },
+                    .store_index { local: _, index, value } => {
+                        self.append(index)!;
+                        self.append(value)!;
+                    },
+                    .address(_) => {},
+                },
+            .call_witness(c) => self.series(body, c.arguments, 1usize)!,
+            .call(
+                c,
+            ) =>
+                c match {
+                    .simple { callee, arguments } => {
+                        self.append(callee)!;
+                        self.series(body, arguments, 1usize)!;
+                    },
+                    .general { callee, arguments, environments: _, bindings: _ } => {
+                        self.append(callee)!;
+                        self.series(body, arguments, 2usize)!;
+                    },
+                    .intrinsic { family: _, variant: _, checked_op: _, inputs } => self.series(body, inputs, 1usize)!,
+                    .dyn_cast { value, iface: _, subject: _, by_pointer: _, env_args: _, env_terms: _ } => self.append(value)!,
+                    .dyn_call { receiver, iface: _, member: _, by_value: _, arguments, bindings: _ } => {
+                        self.append(receiver)!;
+                        self.series(body, arguments, 2usize)!;
+                    },
+                    .comptime_call { decl: _, statements, arguments, observations: _ } => {
+                        self.series(body, statements, 1usize)!;
+                        self.series(body, arguments, 1usize)!;
+                    },
+                    _ => {},
+                },
+            .error_op(
+                e,
+            ) =>
+                e match {
+                    .convert { conversion: _, value } or .propagate(value) => self.append(value)!,
+                    .handle { value, pre: _, before, post: _, after, handlers } => {
+                        self.append(value)!;
+                        if before is e? do {
+                            self.fork(value, e, .no)!;
+                        }
+                        if after is e? do {
+                            self.fork(value, e, .no)!;
+                        }
+                        var off = handlers.start_usize() + 1usize;
+                        while off < handlers.end_usize() {
+                            if MatchPlanIdx.new(body.extra_slice()[off].*) is pi? do {
+                                self.alternatives(body, value, pi)!;
+                            }
+                            off += 2usize;
+                        }
+                    },
+                },
+            .effect_op(
+                e,
+            ) =>
+                e match {
+                    .request {
+                        abi: _,
+                        allowed_index: _,
+                        operation: _,
+                        operation_arguments: _,
+                        signature: _,
+                        arguments,
+                    } => self.series(body, arguments, 1usize)!,
+                    .computation { body: inner, effects: _ }
+                    or .run { computation: inner, slots: _ }
+                    or .handle { computation: inner, handlers: _, outer: _ }
+                    or .propagate(inner)
+                    or .async_op(inner)
+                    or .resume_with(inner) => self.append(inner)!,
+                },
+            .closure(c) => self.series(body, c.captures, 4usize)!,
+            .capture(.store { capture: _, value }) => self.append(value)!,
+            .splice(s) => self.append(s.code)!,
+            .spec_op(.condition_check { role: _, condition }) => self.append(condition)!,
+            .spec_op(.reachable { value, targets: _ }) => self.append(value)!,
+            _ => {},
+        }
+        if self.tail.* is last? do {
+            self.link(last, id, .normal);
+        }
+    }
+
+    fn resolve_jumps(*self) -> !VerifyErr void {
+        for i in 0usize..self.pending.len() {
+            let jump = self.pending[i].*;
+            var target = jump.at;
+            while self.loops[target.index()].* != jump.label {
+                target = self.parent[target.index()].*.ok_or(VerifyErr.CfgMalformed)!;
+            }
+            let to = if jump.repeat { self.first[target.index()].* } else { target }
+            let kind = if jump.repeat { EdgeKind.back } else { EdgeKind.normal }
+            self.links.push(Arc { from: jump.at, edge: Edge { to: to, kind: kind } });
+        }
+    }
+}
+
+pub fn build_cfg(body: *BodyIr<>) -> !VerifyErr Cfg {
+    let root = body.root.*.ok_or(VerifyErr.CfgMalformed)!;
+    let n = body.expr_count();
+    return error VerifyErr.CfgMalformed while root.index() >= n;
+    var b = Builder {
+        current: root,
+        first: Vec<ExprId>.new(),
+        parent: Vec<?ExprId>.new(),
+        terminal: Vec<bool>.new(),
+        links: Vec<Arc>.new(),
+        pending: Vec<Jump>.new(),
+        loops: Vec<?LocalIdx>.new(),
+    }
+    var offsets = Vec<usize>.new();
+    var visited = Vec<bool>.new();
+    offsets.push(0usize);
+    for i in 0usize..n {
+        b.instruction(body, ExprId.new(i.as(u32)).unwrap())!;
+        offsets.push(0usize);
+        visited.push(false);
+    }
+    b.resolve_jumps()!;
+    var edges = Vec<Edge>.new();
+    for i in 0usize..b.links.len() {
+        let arc = b.links[i].*;
+        offsets[arc.from.index() + 1usize].* += 1usize;
+        edges.push(arc.edge);
+    }
+    for i in 1usize..offsets.len() {
+        offsets[i].* += offsets[i - 1usize].*;
+    }
+    var j = b.links.len();
+    while j != 0usize {
+        j -= 1usize;
+        let arc = b.links[j].*;
+        let index = arc.from.index() + 1usize;
+        offsets[index].* -= 1usize;
+        edges[offsets[index].*].* = arc.edge;
+    }
+    for i in 0usize..n {
+        offsets[i].* = offsets[i + 1usize].*;
+    }
+    offsets[n].* = edges.len();
+    var result = Cfg { entry: b.first[root.index()].*, offsets: offsets, edges: edges, parents: b.parent, visited: visited }
+    result.visit();
+    result
+}
+
+test cfg_if_return_and_unreachable_suffix {
+    var b = BodyIrBuilder<>.new(DeclId.new(1u32).unwrap());
+    let ty = TypeRef.pure_core(TermId.TY_I32);
+    let condition = b.push_expr(RawOp.LIT_BOOL, 1u64, TypeRef.pure_core(TermId.TY_BOOL));
+    let n = b.push_expr(RawOp.LIT_I64, 4u64, ty);
+    let ret = b.push_expr(RawOp.RETURN, n.raw_u32().as(u64), ty);
+    let otherwise = b.push_expr(RawOp.LIT_I64, 6u64, ty);
+    let args = [BodyOperand.expr(ret), BodyOperand.expr(otherwise)];
+    let branch = b.packet_expr(RawOp.IF, .expr(condition), args.as_slice(), ty).unwrap();
+    let body = b.finish(branch).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    std.panic.assert_eq(graph.entry, condition);
+    std.panic.assert_eq(graph.outgoing(condition).len(), 2usize);
+    std.panic.assert_eq(graph.outgoing(ret).len(), 0usize);
+    std.panic.assert_eq(graph.outgoing(otherwise)[0usize].to.*, branch);
+    std.panic.assert(graph.reachable(n));
+    std.panic.assert(graph.reachable(branch));
+}

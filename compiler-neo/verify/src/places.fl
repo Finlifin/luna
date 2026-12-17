@@ -1,0 +1,232 @@
+{-
+    A place denotes storage or a specific view of storage. Only formal
+    roots and storage classes cross a function boundary. Projections are
+    checked field ordinals, in outermost-to-innermost order.
+-}
+use luna_body_ir.{BodyIr, ExprId, LocalIdx}
+use passes.VerifyErr;
+use std.prelude.*;
+
+enum Root {
+    constant,
+    heap,
+    stack,
+    global,
+    tls,
+    external,
+    param,
+    env_param,
+    temporary,
+}
+
+derive Clone, Copy, Eq, Debug for Root;
+
+impl Root {
+    fn tag(self) -> u32 {
+        self match {
+            .constant => 0u32,
+            .heap => 1u32,
+            .stack => 2u32,
+            .global => 3u32,
+            .tls => 4u32,
+            .external => 5u32,
+            .param => 6u32,
+            .env_param => 7u32,
+            .temporary => 8u32,
+        }
+    }
+
+    fn decode(tag: u32) -> ?Self {
+        tag match {
+            0u32 => .constant,
+            1u32 => .heap,
+            2u32 => .stack,
+            3u32 => .global,
+            4u32 => .tls,
+            5u32 => .external,
+            6u32 => .param,
+            7u32 => .env_param,
+            8u32 => .temporary,
+            _ => null,
+        }
+    }
+}
+
+struct Place {
+    root: Root,
+    ordinal: u32,
+    depth: u32 = 0u32,
+    path: u32 = 0u32,
+}
+
+derive Clone, Copy, Eq, Debug for Place;
+
+impl Place {
+    const EXTERNAL: Self = Self { root: .external, ordinal: 0u32 }
+
+    fn local(body: *BodyIr<>, idx: LocalIdx) -> !VerifyErr Self {
+        let locals = body.locals_slice();
+        return error VerifyErr.CfgMalformed while idx.index() >= locals.len();
+        if locals[idx.index()].is_env_param.* {
+            let list = body.env_params_slice();
+            for i in 0usize..list.len() {
+                return Self { root: .env_param, ordinal: list[i].hole_index.*.as(u32) } while list[i].local.* == idx;
+            }
+            return error VerifyErr.CfgMalformed;
+        }
+        if locals[idx.index()].is_param.* {
+            var ordinal = 0u32;
+            for i in 0usize..idx.index() {
+                if locals[i].is_param.* and not locals[i].is_env_param.* {
+                    ordinal += 1u32;
+                }
+            }
+            return Self { root: .param, ordinal: ordinal }
+        }
+        Self { root: .stack, ordinal: idx.raw_u32() }
+    }
+
+    fn private_storage(self) -> bool = self.root matches .stack or .temporary;
+
+    fn project(self, field: u32, id: ExprId) -> !VerifyErr Self {
+        return error VerifyErr.MemoryBudgetExceeded(id) while field > 255u32 or self.depth >= 4u32;
+        Self { root: self.root, ordinal: self.ordinal, depth: self.depth + 1u32, path: self.path.wrapping_shl(8u32) + field }
+    }
+
+    fn rebase(self, base: Self, id: ExprId) -> !VerifyErr Self {
+        let depth = base.depth + self.depth;
+        return error VerifyErr.MemoryBudgetExceeded(id) while depth > 4u32;
+        Self { root: base.root, ordinal: base.ordinal, depth: depth, path: base.path.wrapping_shl(8u32 * self.depth) + self.path }
+    }
+
+    fn covers(self, other: Self) -> bool {
+        return false while self.root != other.root or self.ordinal != other.ordinal or self.depth > other.depth;
+        self.depth == 0u32 or other.path.wrapping_shr((other.depth - self.depth) * 8u32) == self.path
+    }
+
+    fn overlaps(self, other: Self) -> bool = self.covers(other) or other.covers(self);
+
+    fn disjoint(self, other: Self) -> bool {
+        return false while self.overlaps(other);
+        return true while self.private_storage() or other.private_storage();
+        return true while self.root == .constant or other.root == .constant;
+        self.root == other.root and self.ordinal == other.ordinal
+    }
+
+    fn encode(self, out: *Vec<u32>) {
+        out.push(self.root.tag());
+        out.push(self.ordinal);
+        out.push(self.depth);
+        out.push(self.path);
+    }
+
+    fn decode(words: Slice<u32>, at: usize) -> ?Self {
+        return null while at > words.len() or words.len() - at < 4usize;
+        let root = Root.decode(words[at].*)?;
+        let depth = words[at + 2usize].*;
+        let path = words[at + 3usize].*;
+        return null while depth > 4u32 or (depth < 4u32 and path.wrapping_shr(8u32 * depth) != 0u32);
+        Self { root: root, ordinal: words[at + 1usize].*, depth: depth, path: path }
+    }
+}
+
+enum Action {
+    read,
+    write,
+    kill,
+    move,
+    connect,
+    system_event,
+    separated,
+    returned,
+    empty,
+}
+
+derive Clone, Copy, Eq, Debug for Action;
+
+impl Action {
+    fn tag(self) -> u32 {
+        self match {
+            .read => 0u32,
+            .write => 1u32,
+            .kill => 2u32,
+            .move => 3u32,
+            .connect => 4u32,
+            .system_event => 5u32,
+            .separated => 7u32,
+            .returned => 8u32,
+            .empty => 6u32,
+        }
+    }
+
+    fn decode(tag: u32) -> ?Self {
+        tag match {
+            0u32 => .read,
+            1u32 => .write,
+            2u32 => .kill,
+            3u32 => .move,
+            4u32 => .connect,
+            5u32 => .system_event,
+            7u32 => .separated,
+            8u32 => .returned,
+            6u32 => .empty,
+            _ => null,
+        }
+    }
+}
+
+struct Fact {
+    action: Action,
+    place: Place,
+    target: Place = Place.EXTERNAL,
+}
+
+derive Clone, Copy, Eq, Debug for Fact;
+
+impl Fact {
+    const WIDTH: usize = 9usize;
+
+    fn encode(self, out: *Vec<u32>) {
+        out.push(self.action.tag());
+        self.place.encode(out);
+        self.target.encode(out);
+    }
+
+    fn decode(words: Slice<u32>, at: usize) -> ?Self {
+        return null while at > words.len() or words.len() - at < Self.WIDTH;
+        let action = Action.decode(words[at].*)?;
+        let place = Place.decode(words, at + 1usize)?;
+        let target = Place.decode(words, at + 5usize)?;
+        Self { action: action, place: place, target: target }
+    }
+
+    fn covers(self, other: Self) -> bool {
+        self.action == other.action and self.place.covers(other.place) and self.target.covers(other.target)
+    }
+
+    fn permits(self, set: Slice<Fact>) -> bool {
+        for i in 0usize..set.len() {
+            return true while set[i].*.covers(self);
+        }
+        false
+    }
+}
+
+test formal_projection_relocation_and_codec {
+    let id = ExprId.new(0u32).unwrap();
+    let base = Place { root: .param, ordinal: 2u32 }
+    let env = Place { root: .env_param, ordinal: 0u32 }
+    let projected = env.project(3u32, id).unwrap();
+    let left = base.project(0u32, id).unwrap();
+    let right = base.project(1u32, id).unwrap();
+    let rebased = projected.rebase(left, id).unwrap();
+    std.panic.assert(left.covers(rebased));
+    std.panic.assert(right.disjoint(rebased));
+    std.panic.assert(not left.disjoint(env));
+    let f = Fact { action: .connect, place: left, target: rebased }
+    var out = Vec<u32>.new();
+    f.encode(out.ref);
+    std.panic.assert_eq(Fact.decode(out.as_slice(), 0usize).unwrap(), f);
+    std.panic.assert(Fact.decode(out.as_slice(), 1usize).is_none());
+    std.panic.assert(base.project(256u32, id) matches error VerifyErr.MemoryBudgetExceeded(_));
+}

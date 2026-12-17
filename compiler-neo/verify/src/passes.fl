@@ -10,11 +10,10 @@
     - 严格拦截跨 `Direct`（非必返）/`Capturing`/`Async`/开放效应行的未消费 `Linear` 资源（E7409）；
       允许 `DirectPassing` 效应读取不触发 E7409。
 -}
-use luna_base.{DeclId, PurityTier, emit_diag}
-use luna_body_ir.{BodyIr, ExprId, LocalIdx}
-use luna_fcu.{Fcu, FnVerificationSummary, PerThread}
+use luna_body_ir.{ExprId, LocalIdx}
+use luna_fcu.FnVerificationSummary;
 use luna_pool.TermId;
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
 
 pub const MAX_SCC_FIXPOINT_ROUNDS: u32 = 16u32;
@@ -23,6 +22,21 @@ pub enum VerifyErr {
     CfgMalformed,
     SccBudgetExceeded,
     MissingWitness,
+    UseAfterMove(ExprId),
+    UnconsumedLinear(ExprId),
+    LinearAcrossEffect(ExprId),
+    InvalidTextRegion(ExprId),
+    InvalidArithmetic(ExprId),
+    FootprintExceeded(ExprId),
+    UseAfterKill(ExprId),
+    LayoutInvalidated(ExprId),
+    UndeclaredReachability(ExprId),
+    ReadOnlyWrite(ExprId),
+    StackEscape(ExprId),
+    SeparationUnproven(ExprId),
+    TraitContract(ExprId),
+    MemoryBudgetExceeded(ExprId),
+    PurityViolation(ExprId),
 }
 
 derive Clone, Copy, Eq, Debug for VerifyErr;
@@ -55,84 +69,53 @@ where
     pub drop_glue_roots: Vec<TermId, .A = A, .allocator = allocator>,
 }
 
--- TODO(luna-impl): 1. 标量流与算术证明（dataflow.Worklist -> flow_elisions 位图）
-pub fn verify_scalar_flow(body: *BodyIr<.A = BA, .allocator = balloc>) -> #emit_diag !VerifyErr void
-where
-    BA: Type,
-    requires BA :- Allocator,
-    quote balloc: lift *BA,
-{
-    let _ = body;
-    builtin.control.runtime_abort()
+impl CleanupSite {
+    pub const WORDS: usize = 5usize;
+
+    fn encode(self, words: *Vec<u32>) {
+        let (tag, local, field) = self.kind match {
+            .drop_local(idx) => (0u32, idx, 0u32),
+            .drop_field { local: idx, field_idx: field } => (1u32, idx, field.as(u32)),
+            .drop_trait_object(idx) => (2u32, idx, 0u32),
+        }
+        words.push(self.site_expr.raw_u32());
+        words.push(tag);
+        words.push(local.raw_u32());
+        words.push(field);
+        words.push(self.runs_on_unwind.select(1u32, 0u32));
+    }
 }
 
--- TODO(luna-impl): 2. 两图内存效果与 &r T 可达性检查（E7301-E7309 + separated(p_i, p_j)）
-pub fn verify_memory_effects(pt: *PerThread<fcu>, body: *BodyIr<.A = BA, .allocator = balloc>) -> #emit_diag !VerifyErr void
-where
-    quote fcu: *Fcu,
-    BA: Type,
-    requires BA :- Allocator,
-    quote balloc: lift *BA,
-{
-    let _ = pt;
-    let _ = body;
-    builtin.control.runtime_abort()
+-- The range is summary.words(extra, 3). Never accept a partial record.
+pub fn cleanup_site(words: Slice<u32>, index: usize) -> ?CleanupSite {
+    return null while words.len() % CleanupSite.WORDS != 0usize or index >= words.len() / CleanupSite.WORDS;
+    let start = index * CleanupSite.WORDS;
+    let id = ExprId.new(words[start].*)?;
+    let local = LocalIdx.new(words[start + 2usize].*)?;
+    let field = words[start + 3usize].*;
+    let kind = words[start + 1usize].* match {
+        0u32 if field == 0u32 => CleanupKind.drop_local(local),
+        1u32 if field <= u16.MAX.as(u32) => CleanupKind.drop_field { local: local, field_idx: field.as(u16) },
+        2u32 if field == 0u32 => CleanupKind.drop_trait_object(local),
+        _ => return null,
+    }
+    let unwind = words[start + 4usize].*;
+    return null while unwind > 1u32;
+    CleanupSite { site_expr: id, kind: kind, runs_on_unwind: unwind == 1u32 }
 }
 
--- TODO(luna-impl): 3. 文本区间溯源检查（O(1) 门控于 BodyFlags.mentions_str）
-pub fn verify_text_regions(body: *BodyIr<.A = BA, .allocator = balloc>) -> #emit_diag !VerifyErr void
-where
-    BA: Type,
-    requires BA :- Allocator,
-    quote balloc: lift *BA,
-{
-    let _ = body;
-    builtin.control.runtime_abort()
-}
-
--- TODO(luna-impl): 4. 仿射 Once / 线性 Linear / 跨效应 E7409 / 逆序 Drop 清理计划
-pub fn verify_affine_cleanup(pt: *PerThread<fcu>, body: *BodyIr<.A = BA, .allocator = balloc>) -> #emit_diag !VerifyErr void
-where
-    quote fcu: *Fcu,
-    BA: Type,
-    requires BA :- Allocator,
-    quote balloc: lift *BA,
-{
-    let _ = pt;
-    let _ = body;
-    builtin.control.runtime_abort()
-}
-
--- TODO(luna-impl): 5. P0-P5 纯度认证、LLVM BehaviorAttributes 与 bounded_stack_bytes 栈界计算
-pub fn verify_purity_and_stack(pt: *PerThread<fcu>, body: *BodyIr<.A = BA, .allocator = balloc>) -> #emit_diag !VerifyErr PurityTier
-where
-    quote fcu: *Fcu,
-    BA: Type,
-    requires BA :- Allocator,
-    quote balloc: lift *BA,
-{
-    let _ = pt;
-    let _ = body;
-    builtin.control.runtime_abort()
-}
-
--- TODO(luna-impl): 单函数验证顶层入口（含同模块私有递归局部 Tarjan SCC 与 Kleene 不动点）
-pub fn verify_fn_unit(
-    pt: *PerThread<fcu>,
-    decl: DeclId,
-    body: *BodyIr<.A = BA, .allocator = balloc>,
-) -> #emit_diag !DecideAllocErr(allocator) !VerifyErr VerifyOutput<.A = A, .allocator = allocator>
-where
-    quote fcu: *Fcu,
-    BA: Type,
-    requires BA :- Allocator,
-    quote balloc: lift *BA,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
-{
-    let _ = pt;
-    let _ = decl;
-    let _ = body;
-    builtin.control.runtime_abort()
+test summary_cleanup_roundtrip_rejects_malformed_sites {
+    let local = LocalIdx.new(8u32).unwrap();
+    let kinds = [CleanupKind.drop_local(local), .drop_field { local: local, field_idx: 17u16 }, .drop_trait_object(local)];
+    var words = Vec<u32>.new();
+    for i in 0usize..3usize {
+        let site = CleanupSite { site_expr: ExprId.new(100u32).unwrap(), kind: kinds[i].*, runs_on_unwind: i != 0usize }
+        site.encode(words.ref);
+        std.panic.assert_eq(cleanup_site(words.as_slice(), i).unwrap(), site);
+    }
+    std.panic.assert(cleanup_site(words.as_slice(), usize.MAX).is_none());
+    words.set(1usize, 8u32);
+    std.panic.assert(cleanup_site(words.as_slice(), 0usize).is_none());
+    words.push(1u32);
+    std.panic.assert(cleanup_site(words.as_slice(), 1usize).is_none());
 }
