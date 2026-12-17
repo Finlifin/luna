@@ -166,6 +166,13 @@ fn cold_meta(table: *DeclColumns, pkg: u32) -> Section {
         out.digest(header);
         out.digest(body);
     }
+    for i in 0usize..table.synth.len() {
+        let key = table.synth[i].*;
+        out.word(key.owner_unit_id - table.first_local());
+        out.word(key.site_seq);
+        out.word(key.kind_code());
+        out.digest(key.canonical_hash);
+    }
     out
 }
 

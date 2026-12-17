@@ -36,6 +36,8 @@ derive Clone, Copy, Eq, Debug for DeclSource;
 use decl_columns.DeclColumns;
 
 pub struct DenseDeclTable {
+    impl use @synth.synth_products;
+
     storage: RwLock<DeclColumns>,
 }
 

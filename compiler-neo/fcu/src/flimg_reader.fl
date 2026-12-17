@@ -33,6 +33,7 @@ pub struct MappedFlimg {
 
     impl use @flimg_impl.impl_access;
     impl use @flimg_decl.decl_access;
+    impl use @synth.read_synth;
     impl use @flimg_deps.dep_access;
     impl use @flimg_swiss.swiss_access;
     impl use @flimg_body.body_access;
