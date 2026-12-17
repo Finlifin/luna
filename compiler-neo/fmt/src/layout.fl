@@ -137,7 +137,9 @@ impl Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
             -- separated operator. Keep it adjacent to the last argument.
             mark.context_close and kind == TokenKind.punct_gt and self.last_end.* != self.start(i) => .space,
             kind == TokenKind.punct_gt => .tight,
-            between and frame == Frame.path => .tight,
+            frame == Frame.path and is_open(prev.token) => .path_open,
+            frame == Frame.path and is_close(kind) => .path_close,
+            frame == Frame.path and prev.token == TokenKind.punct_comma => .path_comma,
             between and frame.breaks() => .line,
             prev.token == TokenKind.punct_comma and (frame.breaks() or self.clauses.*) => .line,
             prev.token == TokenKind.punct_comma and frame == Frame.list => .space,
@@ -146,6 +148,7 @@ impl Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
             kind == TokenKind.punct_lbrace and self.clauses.* and not mark.compact => .line,
             self.after_block.* and not follows_block(kind) => .line,
             self.after_comment.* => .space,
+            mark.projection => .chain,
             else => prev.before(edge, self.last_end.* == self.start(i)),
         }
     }

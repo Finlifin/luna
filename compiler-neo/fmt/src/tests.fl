@@ -238,3 +238,19 @@ test separated_generic_closers_balance_frames {
     let text = formatted("pure comptime fn Head<\nT: Type\n> -> Type = Wrap<\nT\n> ; fn g(){a > b}");
     std.panic.assert(text.contains("fn g() {\n    a > b\n}"));
 }
+
+test expression_groups_use_the_remaining_width {
+    let chains = formatted("--% .max_width 26\nfn f(){source.first().second().third()}");
+    std.panic.assert(chains.contains("    source\n        .first()\n        .second()\n        .third()"));
+    let binary = formatted("--% .max_width 22\nfn f(){left.val() + right.val() + third.val()}");
+    std.panic.assert(binary.contains("    left.val()\n        + right.val()\n        + third.val()"));
+    let flat = formatted("fn f(){a.b().c() + d.e()}");
+    std.panic.assert(flat.contains("    a.b().c() + d.e()\n"));
+}
+
+test import_group_breaks_include_both_braces {
+    let paths = formatted("--% .max_width 36\npub use effects.{AmbientBuild, AmbientIO, AmbientType};");
+    std.panic.assert(paths.contains("pub use effects.{\n    AmbientBuild,\n    AmbientIO,\n    AmbientType\n};"));
+    let short = formatted("--% .max_width 36\npub use effects.{A, B};");
+    std.panic.assert(short.contains("pub use effects.{A, B};"));
+}

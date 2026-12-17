@@ -133,6 +133,7 @@ fn frame(mark: Mark, style: FormatConfig, column: usize) -> Frame {
     }
     when {
         mark.multiline => .expanded,
+        mark.path and mark.list and limit != 0usize => .path,
         mark.list and (mark.width > limit or mark.width > width.saturating_sub(column)) => .expanded,
         mark.path => .path,
         brace => .object,

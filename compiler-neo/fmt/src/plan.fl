@@ -6,7 +6,7 @@
 use luna_lex.{TokenId, TokenKind, TokenStream, TriviaPiece}
 use luna_syntax.{AstId, AstTag, AstTree}
 use source_map.{FileId, SourceMap}
-use spacing.Edge;
+use spacing.{Binary, Edge}
 
 use std.prelude.*;
 
@@ -19,7 +19,8 @@ struct Mark {
     after: usize,
     end: usize,
     prefix: bool = false,
-    binary: bool = false,
+    binary: ?Binary = null,
+    projection: bool = false,
     member: bool = false,
     statement: bool = false,
     short_block: bool = false,
@@ -155,8 +156,15 @@ fn plan(
         }
         if tag == AstTag.expr_binary or tag == AstTag.expr_sep_binary or tag == AstTag.expr_matches {
             if tree.focus_token(id) is op? do {
-                marks.get_ref(op.index()).unwrap().binary.* = true;
+                let operator = marks.get_ref(op.index()).unwrap();
+                operator.binary.* = Binary { first: start.index(), last: end.index(), kind: operator.kind.* }
             }
+        }
+        if tag == AstTag.expr_projection {
+            let receiver? = tree.child(id, 0usize) else { continue; }
+            let last? = tree.last_token(receiver) else { continue; }
+            let dot? = marks.get_ref(last.index() + 1usize) else { continue; }
+            dot.projection.* = dot.kind.* == TokenKind.punct_dot;
         }
         mark.clause.* = tag >= AstTag.clause_requires and tag <= AstTag.clause_param;
         if tag == AstTag.expr_block or tag == AstTag.expr_unsafe_block {
@@ -183,7 +191,7 @@ fn plan(
     -- application. Keep its original spacing class in the fingerprint.
     for i in 0usize..marks.len() {
         let m = marks.get_ref(i).unwrap();
-        if m.kind.* == TokenKind.sep_gt and not m.binary.* and m.end_byte.* - m.start_byte.* == 1u32 {
+        if m.kind.* == TokenKind.sep_gt and m.binary.*.is_none() and m.end_byte.* - m.start_byte.* == 1u32 {
             m.context_close.* = true;
         }
     }

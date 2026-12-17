@@ -6,11 +6,23 @@
 use luna_lex.TokenKind;
 use std.prelude.*;
 
+struct Binary {
+    first: usize,
+    last: usize,
+    kind: TokenKind,
+}
+
+derive Clone, Copy, Eq for Binary;
+
 enum Gap {
     tight,
     space,
     soft,
-    continuation,
+    continuation(Binary),
+    chain,
+    path_open,
+    path_comma,
+    path_close,
     line,
     paragraph,
 }
@@ -20,7 +32,7 @@ derive Clone, Copy, Eq for Gap;
 struct Edge {
     token: TokenKind,
     prefix: bool,
-    binary: bool,
+    binary: ?Binary,
 }
 
 derive Clone, Copy for Edge;
@@ -59,9 +71,11 @@ impl Edge {
     pure fn before(self, next: Edge, joined: bool) -> Gap {
         let l = self.token;
         let r = next.token;
+        if next.binary is expr? do {
+            return .continuation(expr);
+        }
         when {
-            next.binary and (r == TokenKind.kw_and or r == TokenKind.kw_or) => .continuation,
-            self.binary or next.binary or l.is_separated_op() or r.is_separated_op() => .space,
+            (self.binary matches _?) or l.is_separated_op() or r.is_separated_op() => .space,
             l == TokenKind.punct_comma => .soft,
             (l == TokenKind.kw_use or l == TokenKind.kw_quote) and r == TokenKind.punct_dot => .space,
             l == TokenKind.kw_where and r == TokenKind.punct_dot => .space,

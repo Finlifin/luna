@@ -1,11 +1,11 @@
 {-
-    Build one logical line in pretty_print, grouping soft breaks at the
-    current width. Buffer only consecutive lines with end comments so
-    their columns can be aligned without rewriting rendered source.
+    Accumulate hard lines and nested expression groups in one document.
+    Render at paragraph, style or verbatim boundaries. End comments
+    need the rendered final column before a run can be aligned.
 -}
-use config.{FormatConfig, FormatErr, NewlineStyle, SmallHeuristics}
+use config.{FormatConfig, FormatErr, NewlineStyle}
 use pretty_print.{Doc, Docs}
-use spacing.Gap;
+use spacing.{Binary, Gap}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 use unicode_kit.display_width;
@@ -17,6 +17,13 @@ struct AnnotatedLine where A :- Allocator, quote alloc: lift *A {
     newline: str,
 }
 
+struct InfixGroup {
+    expr: Binary,
+    before: Doc,
+}
+
+derive Clone, Copy for InfixGroup;
+
 struct Lines
 where
     .A: Type = std.mem.DefaultAllocator,
@@ -25,6 +32,10 @@ where
 {
     output: String<.A = A, .allocator = allocator>,
     docs: Docs<.A = A, .allocator = allocator>,
+    region: ?Doc = null,
+    region_width: usize = 0usize,
+    region_crlf: bool = false,
+    infix: Vec<InfixGroup, .A = A, .allocator = allocator>,
     current: ?Doc,
     pending: Vec<AnnotatedLine<A, allocator>, .A = A, .allocator = allocator>,
     widest: usize,
@@ -32,7 +43,7 @@ where
     indent: usize,
     style: FormatConfig,
     crlf: bool,
-    has_list: bool,
+    has_chain: bool = false,
 }
 
 impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
@@ -41,13 +52,13 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
             output: String<.A = A, .allocator = alloc>.new(),
             docs: Docs<.A = A, .allocator = alloc>.new(),
             current: null,
+            infix: Vec<InfixGroup, .A = A, .allocator = alloc>.new(),
             pending: Vec<AnnotatedLine<A, alloc>, .A = A, .allocator = alloc>.new(),
             widest: 0usize,
             column: 0usize,
             indent: 0usize,
             style: style,
             crlf: crlf,
-            has_list: false,
         }
     }
 
@@ -59,7 +70,12 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
         }
     }
 
-    fn drain(*self) -> !AllocErr void {
+    fn drain(*self) -> ![AllocErr, FormatErr] void {
+        self.flush_region()!;
+        self.drain_comments()
+    }
+
+    fn drain_comments(*self) -> !AllocErr void {
         self.pending.reverse();
         while self.pending.pop() is line? do {
             self.output.try_push_str(line.code.as_str())!;
@@ -105,22 +121,30 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
             self.paragraph()!;
         }
         if self.current.*.is_none() {
+            if self.region_width.* != self.style.max_width.*.as(usize) or self.region_crlf.* != (self.newline() == "\r\n") {
+                self.flush_region()!;
+            }
             self.column.* = self.indent.*;
         } else {
-            if gap == Gap.space or gap == Gap.soft or gap == Gap.continuation {
+            let step = self.style.tab_spaces.*.as(usize);
+            if gap == Gap.space or gap == Gap.soft or gap == Gap.path_comma {
                 self.column.* = self.column.*.saturating_add(1usize);
             }
             gap match {
-                .continuation => {
-                    self.append(self.docs.line()!)!;
-
-                    -- Subsequent argument groups can fit after a soft break.
-                    self.column.* = self.indent.*.saturating_add(self.style.tab_spaces.*.as(usize));
+                .continuation(expr) => {
+                    let left = self.operand(expr)!;
+                    let split = self.docs.nest(step, self.docs.line()!)!;
+                    let before = self.docs.concat(left, split)!;
+                    self.infix.try_push(InfixGroup { expr: expr, before: before })!;
+                    self.column.* = self.indent.*.saturating_add(step);
                 },
                 .space => self.append(self.docs.try_text(" ")!)!,
-                .soft => {
-                    self.append(self.docs.line()!)!;
-                    self.has_list.* = true;
+                .soft or .path_comma => self.append(self.docs.nest(step, self.docs.line()!)!)!,
+                .path_open => self.append(self.docs.nest(step, self.docs.soft_line()!)!)!,
+                .path_close => self.append(self.docs.soft_line()!)!,
+                .chain => {
+                    self.append(self.docs.nest(step, self.docs.soft_line()!)!)!;
+                    self.has_chain.* = true;
                 },
                 _ => {},
             }
@@ -129,40 +153,90 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
         self.append(self.docs.try_text(value)!)!;
     }
 
-    fn render(*self) -> ![AllocErr, FormatErr] String<.A = A, .allocator = alloc> {
-        let doc = self.current.*.unwrap();
-        let width = self.style.max_width.*.as(usize);
-        let available = width.saturating_sub(self.indent.*);
-        let budget = self.style.use_small_heuristics.* match {
-            .off if self.has_list.* => 0usize,
-            .default_heur if self.has_list.* => available.min(width / 5usize * 3usize),
-            _ => available,
+    -- AST extents determine which operands nest. Consecutive operators
+    -- in a left-associative chain share a group. A comparison inside a
+    -- disjunction, for example, can still fit when the disjunction breaks.
+    fn operand(*self, next: ?Binary) -> !AllocErr Doc {
+        var body = self.current.*.unwrap();
+        self.current.* = null;
+        if self.has_chain.* {
+            body = self.docs.group(body)!;
+            self.has_chain.* = false;
+            if not self.infix.is_empty() {
+                body = self.docs.nest(self.style.tab_spaces.*.as(usize), body)!;
+            }
         }
-        let grouped = self.docs.group(doc)!;
-        let nested = self.docs.nest(self.style.tab_spaces.*.as(usize), grouped)!;
-        let text = self.docs.try_render(nested, budget)! {
+        while not self.infix.is_empty() {
+            let top = self.infix.get(self.infix.len() - 1usize).unwrap();
+            var chain = false;
+            if next is op? do {
+                break while top.expr.first <= op.first and op.last <= top.expr.last;
+                chain = top.expr.first == op.first and top.expr.kind == op.kind;
+            }
+            self.infix.pop();
+            body = self.docs.concat(top.before, body)!;
+            if not chain {
+                body = self.docs.group(body)!;
+                if not self.infix.is_empty() {
+                    body = self.docs.nest(self.style.tab_spaces.*.as(usize), body)!;
+                }
+            }
+        }
+        body
+    }
+
+    fn queue(*self) -> !AllocErr void {
+        let row = self.docs.group(self.operand(null)!)!;
+        let hard = self.docs.hard_line()!;
+        let block = self.docs.nest(self.indent.*, self.docs.concat(hard, row)!)!;
+        self.column.* = 0usize;
+        if self.region.* is previous? do {
+            self.region.* = self.docs.concat(previous, block)!;
+        } else {
+            self.region_width.* = self.style.max_width.*.as(usize);
+            self.region_crlf.* = self.newline() == "\r\n";
+            self.region.* = block;
+        }
+    }
+
+    fn render_region(*self) -> ![AllocErr, FormatErr] String<.A = A, .allocator = alloc> {
+        let text = self.docs.try_render(self.region.*.unwrap(), self.region_width.*)! {
             pretty_print.LayoutErr.WidthOverflow => return error FormatErr.BudgetExceeded,
             pretty_print.LayoutErr.UnknownDoc => return error FormatErr.VerifyMismatch,
         }
-        self.current.* = null;
-        self.column.* = 0usize;
-        self.has_list.* = false;
-        self.docs.* = Docs<.A = A, .allocator = alloc>.new();
+        self.region.* = null;
+
+        -- A comment or a multiline literal may still own a live prefix.
+        if self.current.*.is_none() {
+            self.docs.* = Docs<.A = A, .allocator = alloc>.new();
+        }
         var full = String<.A = A, .allocator = alloc>.new();
-        var parts = text.as_str().split("\n");
+
+        -- The initial hard line establishes the first row's indentation.
+        let content = text.as_str().strip_prefix("\n").unwrap();
+        var parts = content.split("\n");
         var first = true;
         while parts.next() is line? do {
             if not first {
-                full.try_push_str(self.newline())!;
+                full.try_push_str(if self.region_crlf.* { "\r\n" } else { "\n" })!;
             }
             first = false;
-            continue while line.is_empty();
-            for _ in 0usize..self.indent.* {
-                full.try_push_str(" ")!;
-            }
             full.try_push_str(line)!;
         }
         full
+    }
+
+    fn flush_region(*self) -> ![AllocErr, FormatErr] void {
+        return while self.region.*.is_none();
+        let text = self.render_region()!;
+        self.output.try_push_str(text.as_str())!;
+        self.output.try_push_str(if self.region_crlf.* { "\r\n" } else { "\n" })!;
+    }
+
+    fn render(*self) -> ![AllocErr, FormatErr] String<.A = A, .allocator = alloc> {
+        self.flush_region()!;
+        self.queue()!;
+        self.render_region()
     }
 
     fn finish(*self, comment: str) -> ![AllocErr, FormatErr] void
@@ -175,17 +249,15 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
                 and system(),
     {
         return while self.current.*.is_none();
+        if comment.is_empty() {
+            self.drain_comments()!;
+            return self.queue();
+        }
         self.write_line(self.render()!, comment)
     }
 
     fn write_line(*self, line: String<.A = A, .allocator = alloc>, comment: str) -> ![AllocErr, FormatErr] void {
         let newline = self.newline();
-        if comment.is_empty() {
-            self.drain()!;
-            self.output.try_push_str(line.as_str())!;
-            self.output.try_push_str(newline)!;
-            return;
-        }
         let code = line.as_str();
         var parts = code.rsplit("\n");
         let width = display_width(parts.next().unwrap_or(code));
