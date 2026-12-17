@@ -1,6 +1,7 @@
 use mem.array.{Array, VariadicArrayBuffer}
 use mem.raw.{drop_in_place, ptr_add, ptr_cast, read, uninit_storage, write as raw_write, zeroed_storage}
 use primitives.{Type, usize}
+use protocols.memory.empty_effect;
 use protocols.resources.{Clone, Copy, Linear}
 
 pub use primitives.MaybeUninitStorage;
@@ -29,11 +30,17 @@ impl MaybeUninit<T> where T {
         slot
     }
 
-    pub unsafe fn as_ptr(*self) -> &self *T {
+    pub unsafe fn as_ptr(*self) -> &self *T
+    where
+        outcomes empty_effect(),
+    {
         self.raw.cast_ptr(T)
     }
 
-    pub unsafe fn as_mut_ptr(*self) -> &self *T {
+    pub unsafe fn as_mut_ptr(*self) -> &self *T
+    where
+        outcomes empty_effect(),
+    {
         self.raw.cast_ptr(T)
     }
 

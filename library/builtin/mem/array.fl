@@ -8,7 +8,7 @@ use protocols.formatting.debug.Debug;
 use protocols.formatting.writer.ByteWriter;
 use protocols.hash.{Hash, Hasher}
 use protocols.iterator.{IntoIterator, Iterator, emit_item}
-use protocols.memory.{kill, modify, read, system, write}
+use protocols.memory.{empty_effect, kill, modify, read, system, write}
 use protocols.ops.{Index, VariadicCollector}
 use protocols.patterns.{ListPatternView, StableListPatternView}
 use protocols.resources.{Clone, Copy, Drop}
@@ -147,11 +147,17 @@ impl Array<T, N> where T, N: usize {
         N == 0
     }
 
-    pub unsafe fn as_ptr(*self) -> &self *T {
+    pub unsafe fn as_ptr(*self) -> &self *T
+    where
+        outcomes empty_effect(),
+    {
         self.cast_ptr(T)
     }
 
-    pub unsafe fn as_mut_ptr(*self) -> &self *T {
+    pub unsafe fn as_mut_ptr(*self) -> &self *T
+    where
+        outcomes empty_effect(),
+    {
         self.cast_ptr(T)
     }
 

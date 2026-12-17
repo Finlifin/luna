@@ -9198,11 +9198,11 @@ pub fn lookup_module_or_prelude_export(
             continue;
         }
         // Check root module of package `i` if it is a builtin exempt prelude package.
-        if pt.fcu.packages.is_builtin_impl_exempt(p) {
-            let mod_id = ModuleId(i as u32);
-            if let Some(d) = pt.fcu.modules.lookup_export(mod_id, sym) {
-                return Some(d);
-            }
+        if pt.fcu.packages.is_builtin_impl_exempt(p)
+            && let Some(mod_id) = pt.fcu.packages.root_module(p)
+            && let Some(d) = pt.fcu.modules.lookup_export(mod_id, sym)
+        {
+            return Some(d);
         }
     }
     None
@@ -10126,8 +10126,10 @@ fn storage_receiver(
         }
         Index(base, args) if args.len() == 1 => {
             let (ty, _) = storage_receiver(exec, pt, file, *base, params, domains, budget - 1)?;
-            let sym = pt.fcu.pool.intern_sym(pt.tid, "Index");
-            let tr = lookup_module_or_prelude_export(pt, file.module, file.pkg, sym)?;
+            let tr = pt.fcu.protocols.index_trait.or_else(|| {
+                let sym = pt.fcu.pool.intern_sym(pt.tid, "Index");
+                lookup_module_or_prelude_export(pt, file.module, file.pkg, sym)
+            })?;
             let hdr = pt.ensure_trait_header(tr, exec).ok().copied()?;
             let member = fcu_tyres::decode_decl_slice(&pt.fcu.pool, hdr.members)
                 .into_iter()

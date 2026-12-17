@@ -4511,7 +4511,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
             }
             TermData::ValNominal {
-                variant, fields, ..
+                ty: nom_ty,
+                variant,
+                fields,
             } => {
                 let items: Vec<TermId> = fields.into_iter().collect();
                 if let Some(vidx) = variant {
@@ -4529,6 +4531,54 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     };
                 }
                 if variant.is_none() {
+                    if let PhysicalLlvmType::Int(total_bits) = phys
+                        && *total_bits <= 128
+                        && let TermData::Nominal { decl, args } = self.fcu.pool.view(nom_ty)
+                    {
+                        let arg_vec: Vec<TermId> = args.into_iter().collect();
+                        if let Some((_, specs)) =
+                            bit_packed_struct_fields(self.fcu, decl, &arg_vec, 0)
+                        {
+                            let mut acc: u128 = 0;
+                            let mut all_const = true;
+                            for (fi, &fval) in items.iter().enumerate() {
+                                let Some(&(bit_off, bit_w, _)) = specs.get(fi) else {
+                                    continue;
+                                };
+                                let raw_bits = match self.fcu.pool.view(fval) {
+                                    TermData::ValBool(b) => Some(u128::from(b)),
+                                    TermData::ValInt(bi) => {
+                                        let mag =
+                                            bi.limbs.iter().rev().fold(0u128, |a, &limb| {
+                                                (a << 32) | u128::from(limb)
+                                            });
+                                        Some(if bi.negative { mag.wrapping_neg() } else { mag })
+                                    }
+                                    TermData::ValChar(c) => Some(u128::from(c as u32)),
+                                    TermData::ValFloat16(bits) | TermData::ValBFloat16(bits) => {
+                                        Some(u128::from(bits))
+                                    }
+                                    TermData::ValFloat32(bits) => Some(u128::from(bits)),
+                                    TermData::ValFloat64(bits) => Some(u128::from(bits)),
+                                    _ => None,
+                                };
+                                let Some(bits) = raw_bits else {
+                                    all_const = false;
+                                    break;
+                                };
+                                let w = bit_w.max(1);
+                                let mask = if w >= 128 {
+                                    u128::MAX
+                                } else {
+                                    (1u128 << w) - 1
+                                };
+                                acc |= (bits & mask).wrapping_shl(bit_off);
+                            }
+                            if all_const {
+                                return Some(self.const_int_u128(target_ty, *total_bits, acc));
+                            }
+                        }
+                    }
                     match phys {
                         PhysicalLlvmType::Array { elem, len } => {
                             let elem_ty = self.intern_physical_type(elem);
@@ -8680,7 +8730,13 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             IirInstView::ErrorWrap { conversion, value } => {
                 let v = self.emit_inst(ctx, value)?;
                 let val_term = ctx.unit.tys[value.index()].core;
-                if conversion == ErrorConversion::Embed {
+                if conversion == ErrorConversion::Embed
+                    || (conversion == ErrorConversion::Failure
+                        && matches!(
+                            self.fcu.pool.view(val_term),
+                            TermData::ErrorResult { errors, .. } if !errors.is_empty()
+                        ))
+                {
                     return self.emit_error_coerce(v, val_term, inst_ty_term);
                 }
                 let err_tag_info = match self.fcu.pool.view(inst_ty_term) {
@@ -10413,6 +10469,56 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 variant: None,
                 fields,
             } => {
+                if let TermData::Nominal { decl, args } = self.fcu.pool.view(nom_ty) {
+                    if self
+                        .fcu
+                        .decls
+                        .nominals
+                        .get(decl.0)
+                        .is_some_and(|h| h.kind == DeclKind::Newtype)
+                    {
+                        if let Some(first) = fields.into_iter().next() {
+                            return self.emit_const_term_val(first, expected_ty, expected_phys);
+                        }
+                        return Ok(self.sink.const_null(expected_ty));
+                    }
+                    let arg_vec: Vec<TermId> = args.into_iter().collect();
+                    if let Some((total_bits, specs)) =
+                        bit_packed_struct_fields(self.fcu, decl, &arg_vec, 0)
+                    {
+                        let acc_ty = self.sink.define_type(LlvmTypeDesc::Int(total_bits.max(1)));
+                        let mut acc = self.sink.const_int(acc_ty, 0, false);
+                        for (fi, fval) in fields.into_iter().enumerate() {
+                            if let Some(&(bit_off, bit_w, ft)) = specs.get(fi) {
+                                let f_llvm_ty = self.lower_type(ft);
+                                let f_phys = lower_term_to_physical_type(self.fcu, ft);
+                                let fv =
+                                    self.emit_const_term_val(fval, f_llvm_ty, Some(&f_phys))?;
+                                let v_bits = if is_float_term(self.fcu, ft) {
+                                    let it = self.sink.define_type(LlvmTypeDesc::Int(bit_w.max(1)));
+                                    self.sink.build_conv_signedness(
+                                        UnaryConvOp::BitConvert,
+                                        fv,
+                                        true,
+                                        it,
+                                        true,
+                                        "bp_cf2i",
+                                    )
+                                } else {
+                                    fv
+                                };
+                                acc = self.sink.build_bit_update(
+                                    acc,
+                                    bit_off,
+                                    bit_w.max(1),
+                                    v_bits,
+                                    "bp_cnom",
+                                );
+                            }
+                        }
+                        return Ok(acc);
+                    }
+                }
                 let mut agg = self.sink.const_undef(expected_ty);
                 for (fi, fval) in fields.into_iter().enumerate() {
                     let ft_opt = self.project_field_term(nom_ty, fi as u32);

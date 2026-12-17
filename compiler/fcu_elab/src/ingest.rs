@@ -1488,6 +1488,7 @@ pub(crate) fn register_protocol_if_match(
         ("builtin", "IntoIterator", DeclKind::Trait) => {
             fcu.protocols.into_iterator_trait = Some(decl)
         }
+        ("builtin", "Index", DeclKind::Trait) => fcu.protocols.index_trait = Some(decl),
         ("meta", "ComptimeIterator", DeclKind::Trait) => {
             fcu.protocols.comptime_iterator_trait = Some(decl)
         }

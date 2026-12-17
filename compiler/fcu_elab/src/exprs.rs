@@ -2929,7 +2929,11 @@ fn elaborate_expr_guarded(
                     );
                     return Err(ElabError::Failed(diag));
                 }
-                elem_ty = args.first().copied().map(TypeRef::from_closed);
+                elem_ty = args
+                    .first()
+                    .copied()
+                    .filter(|&t| t != TermId::ANY_TYPE)
+                    .map(TypeRef::from_closed);
             }
             let explicit_elem_ty = elem_ty;
             for &it in items {
@@ -2947,7 +2951,10 @@ fn elaborate_expr_guarded(
                 }
                 ir_items.push(ie);
             }
-            let arr_ty = if explicit_elem_ty.is_some() {
+            let arr_ty = if explicit_elem_ty.is_some()
+                && expected.is_some_and(|exp| {
+                    !crate::sigs::term_contains_any_marker(elab.pool(), exp.core, 0)
+                }) {
                 expected.unwrap()
             } else if !elab.modal.contains(UnitModalFlags::IN_COMPTIME)
                 && elem_ty.is_some_and(|t| t.core != TermId::TYPE)
@@ -3093,6 +3100,12 @@ fn elaborate_expr_guarded(
 
         OwnedExprKind::ErrorNew(inner) => {
             let (v_e, v_ty) = elaborate_expr(exec, elab, file, *inner, None)?;
+            let src_err_row: Option<SmallVec<[TermId; 4]>> = match elab.pool().view(v_ty.core) {
+                TermData::ErrorResult { errors, .. } if !errors.is_empty() => {
+                    Some(errors.into_iter().collect())
+                }
+                _ => None,
+            };
             let err_ty = if let Some(exp_raw) = expected {
                 let exp = unwrap_computation(elab.pool(), exp_raw);
                 match elab.pool().view(exp.core) {
@@ -3102,10 +3115,11 @@ fn elaborate_expr_guarded(
                             elab.pool().view(result),
                             TermData::DeferredErrorResult { .. }
                         );
-                        if !errs_vec.is_empty()
-                            && !exp_has_deferred
-                            && !error_elem_in_row(elab, v_ty.core, &errs_vec)
-                        {
+                        let covered = match &src_err_row {
+                            Some(src_errs) => error_row_is_covered(elab, src_errs, &errs_vec),
+                            None => error_elem_in_row(elab, v_ty.core, &errs_vec),
+                        };
+                        if !errs_vec.is_empty() && !exp_has_deferred && !covered {
                             let err_str = elab.format_type_ref(v_ty);
                             let exp_str = elab.format_type_ref(exp);
                             let diag = elab.emit_error(
@@ -3121,13 +3135,17 @@ fn elaborate_expr_guarded(
                     }
                     TermData::DeferredErrorResult { .. } => exp,
                     TermData::Bound { .. } | TermData::Rigid { .. } => {
-                        TypeRef::from_closed(elab.pool().intern_term(
-                            elab.tid(),
-                            &TermKey::ErrorResult {
-                                errors: &[v_ty.core],
-                                result: TermId::NEVER,
-                            },
-                        ))
+                        if src_err_row.is_some() {
+                            v_ty
+                        } else {
+                            TypeRef::from_closed(elab.pool().intern_term(
+                                elab.tid(),
+                                &TermKey::ErrorResult {
+                                    errors: &[v_ty.core],
+                                    result: TermId::NEVER,
+                                },
+                            ))
+                        }
                     }
                     _ if exp.core == TermId::ANY_TYPE => exp,
                     _ => {
@@ -3142,6 +3160,8 @@ fn elaborate_expr_guarded(
                         return Err(ElabError::Failed(diag));
                     }
                 }
+            } else if src_err_row.is_some() {
+                v_ty
             } else {
                 TypeRef::from_closed(elab.pool().intern_term(
                     elab.tid(),
@@ -3151,9 +3171,12 @@ fn elaborate_expr_guarded(
                     },
                 ))
             };
-            let e = elab
-                .body
-                .emit_error_convert(ErrorConversion::Failure, v_e, err_ty, range);
+            let conversion = if src_err_row.is_some() {
+                ErrorConversion::Embed
+            } else {
+                ErrorConversion::Failure
+            };
+            let e = elab.body.emit_error_convert(conversion, v_e, err_ty, range);
             Ok((e, err_ty))
         }
         OwnedExprKind::ErrorPropagate(inner) => {
@@ -8779,7 +8802,14 @@ fn elaborate_error_handle_expr(
             let pat_ty = if scrut_errors.len() == 1 {
                 TypeRef::from_closed(scrut_errors[0])
             } else {
-                TypeRef::from_closed(TermId::ANY_TYPE)
+                let err_union = elab.pool().intern_term(
+                    elab.tid(),
+                    &TermKey::ErrorResult {
+                        errors: &scrut_errors,
+                        result: TermId::NEVER,
+                    },
+                );
+                TypeRef::new(err_union, scrut_ty.env)
             };
             let res_tr = TypeRef::new(result, scrut_ty.env);
             let out_ty = if res_tr.core != TermId::ANY_TYPE {
@@ -9202,10 +9232,15 @@ fn elaborate_error_handle_expr(
     // injecting a synthetic wildcard arm (preserving real reachability diagnostics on user arms).
     // Note: `ir_arms` prepends synthetic Arm 0 (`ErrorOk` pass-through), so pass `MatchPlanIdx::NONE`
     // to `emit_match` so evaluators dispatch `ir_arms` directly in exact arm order.
+    let pa_scrut_ty = if scrut_errors.len() == 1 {
+        default_err_pat_ty
+    } else {
+        TypeRef::from_closed(TermId::ANY_TYPE)
+    };
     let _ = crate::patterns::compile_match_plan_opts(
         exec,
         elab,
-        default_err_pat_ty,
+        pa_scrut_ty,
         pa_arms,
         arms,
         span,
@@ -10137,9 +10172,12 @@ fn elaborate_error_arm_pattern(
         pat.kind,
         OwnedPatternKind::ErrorErr(_) | OwnedPatternKind::ErrorOk(_)
     ) {
-        result.pat_id =
-            elab.body
-                .pat_error_result(OptTermId::some(label.core), result.pat_id, range);
+        let pat_label = if matches!(elab.pool().view(label.core), TermData::ErrorResult { .. }) {
+            OptTermId::some(TermId::ANY_TYPE)
+        } else {
+            OptTermId::some(label.core)
+        };
+        result.pat_id = elab.body.pat_error_result(pat_label, result.pat_id, range);
     }
     Ok(result)
 }
@@ -10277,6 +10315,7 @@ pub(crate) fn resolve_variant_owner_type(
             return resolve_variant_owner_type(exec, elab, file, *head, scrut_errors);
         }
         OwnedPatternKind::ErrorErr(inner)
+        | OwnedPatternKind::Guard(inner, _)
         | OwnedPatternKind::Binding {
             sub: Some(inner), ..
         }
@@ -10304,6 +10343,7 @@ pub(crate) fn resolve_variant_owner_type(
             (decl, vname.as_str())
         }
         OwnedPatternKind::Const(expr_id) => match &file.expr(*expr_id).kind {
+            OwnedExprKind::Lit(OwnedLit::Symbol(vname)) => (None, vname.as_str()),
             OwnedExprKind::Projection(base_e, vname) => {
                 if let Some(exact) = eval_pattern_projection_head(exec, elab, file, *base_e) {
                     return Ok(Some(exact));
@@ -11535,14 +11575,22 @@ fn elaborate_call_expr(
                                 .and_then(|m| m.parent.get())
                                 .and_then(|p| elab.pt.fcu.decls.meta(p))
                                 .map(|pm| pm.kind);
-                            let mut combined_named_clauses: SmallVec<[(&str, OwnedExprId); 4]> =
+                            let mut remapped_recv_names: SmallVec<[(String, OwnedExprId); 4]> =
                                 SmallVec::new();
                             let mut method_carried_env_hir: SmallVec<[OwnedExprId; 4]> =
                                 carried_env_hir.clone();
                             if method_parent_kind != Some(DeclKind::CodeGenerator) {
                                 for ra in inner_hir_args {
                                     if let OwnedArg::Named(n, e) = ra {
-                                        combined_named_clauses.push((n.as_str(), *e));
+                                        let mapped = remap_receiver_named_clause_name(
+                                            exec,
+                                            elab,
+                                            subj_ty,
+                                            method_decl,
+                                            n.as_str(),
+                                        )
+                                        .unwrap_or_else(|| n.clone());
+                                        remapped_recv_names.push((mapped, *e));
                                     }
                                 }
                             } else {
@@ -11553,6 +11601,11 @@ fn elaborate_call_expr(
                                     inner_ty_id,
                                     &mut method_carried_env_hir,
                                 );
+                            }
+                            let mut combined_named_clauses: SmallVec<[(&str, OwnedExprId); 4]> =
+                                SmallVec::new();
+                            for (n, e) in &remapped_recv_names {
+                                combined_named_clauses.push((n.as_str(), *e));
                             }
                             combined_named_clauses.extend_from_slice(&explicit_named_clauses);
 
@@ -12312,13 +12365,27 @@ fn elaborate_call_expr(
                     _ => &[],
                 };
                 let mut positional_recv_count = 0usize;
-                let mut combined_named_clauses: SmallVec<[(&str, OwnedExprId); 4]> =
-                    SmallVec::new();
+                let mut remapped_recv_names: SmallVec<[(String, OwnedExprId); 4]> = SmallVec::new();
                 for ra in recv_hir_args {
                     match ra {
-                        OwnedArg::Named(n, e) => combined_named_clauses.push((n.as_str(), *e)),
+                        OwnedArg::Named(n, e) => {
+                            let mapped = remap_receiver_named_clause_name(
+                                exec,
+                                elab,
+                                target_ty,
+                                method_decl,
+                                n.as_str(),
+                            )
+                            .unwrap_or_else(|| n.clone());
+                            remapped_recv_names.push((mapped, *e));
+                        }
                         _ => positional_recv_count += 1,
                     }
+                }
+                let mut combined_named_clauses: SmallVec<[(&str, OwnedExprId); 4]> =
+                    SmallVec::new();
+                for (n, e) in &remapped_recv_names {
+                    combined_named_clauses.push((n.as_str(), *e));
                 }
                 combined_named_clauses.extend_from_slice(&explicit_named_clauses);
 
@@ -14172,6 +14239,52 @@ fn elaborate_call_expr(
     Ok((e, final_ret))
 }
 
+/// Map a named argument written on a nominal/NF type receiver (e.g. `Tree<src, .allocator = alloc>.new()`)
+/// structurally through the nominal's `type_params` -> `impl_hdr.subject` -> `method_decl`'s clause
+/// parameter name, instead of guessing by name or runtime-slot order.
+fn remap_receiver_named_clause_name(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    receiver_ty: TermId,
+    method_decl: DeclId,
+    nom_param_name: &str,
+) -> Option<String> {
+    let nom_decl = match elab.pool().view(receiver_ty) {
+        TermData::Nominal { decl, .. } | TermData::NormalForm { head: decl, .. } => decl,
+        _ => return None,
+    };
+    let nom_sig = elab.pt.ensure_decl_sig(nom_decl, exec).ok().copied()?;
+    let nom_tparams = decode_param_decls(elab.pool(), nom_sig.type_params);
+    let nom_sym = elab.intern_sym(nom_param_name);
+    let nom_idx = nom_tparams
+        .iter()
+        .position(|pd| pd.name == fcu::OptSymId::some(nom_sym))?;
+    let method_parent = elab.pt.fcu.decls.meta(method_decl)?.parent.get()?;
+    let impl_hdr = elab
+        .pt
+        .ensure_impl_header(method_parent, exec)
+        .ok()
+        .copied()?;
+    let arg_k = match elab.pool().view(impl_hdr.subject) {
+        TermData::Nominal { args, .. } | TermData::NormalForm { args, .. } => {
+            args.into_iter().nth(nom_idx)?
+        }
+        _ => return None,
+    };
+    let TermData::Bound {
+        depth: 0,
+        index: impl_ci,
+        ..
+    } = elab.pool().view(arg_k)
+    else {
+        return None;
+    };
+    let method_sig = elab.pt.ensure_decl_sig(method_decl, exec).ok().copied()?;
+    let method_tparams = decode_param_decls(elab.pool(), method_sig.type_params);
+    let impl_sym = method_tparams.get(impl_ci as usize)?.name.get()?;
+    Some(elab.pool().sym_str(impl_sym).to_string())
+}
+
 /// Finish elaborating a direct call to `decl` (including generic clause inference, sibling-arg
 /// closure checking, `quote .allocator` Hole-canonical `OpenInstance` sharing, and zero-`AllocErr`
 /// specialization for `DefaultAllocator.default`!).
@@ -14786,16 +14899,7 @@ fn finish_decl_call_with_positionals(
         let arg_sym = elab.intern_sym(name);
         let matched_clause = type_param_decls
             .iter()
-            .position(|pd| pd.name == fcu::OptSymId::some(arg_sym))
-            .or_else(|| {
-                if name == "allocator" {
-                    type_param_decls
-                        .iter()
-                        .position(|pd| pd.sort == Sort::Runtime)
-                } else {
-                    None
-                }
-            });
+            .position(|pd| pd.name == fcu::OptSymId::some(arg_sym));
         if let Some(ci) = matched_clause {
             let pd = type_param_decls[ci];
             if pd.sort == Sort::Runtime {
@@ -15557,7 +15661,13 @@ fn finish_decl_call_with_positionals(
                 continue;
             }
         }
-        let allow_partial = matches!(file.expr(arg_expr).kind, OwnedExprKind::Closure { .. });
+        let allow_partial = matches!(
+            file.expr(arg_expr).kind,
+            OwnedExprKind::Closure { .. }
+                | OwnedExprKind::List(_)
+                | OwnedExprKind::Tuple(_)
+                | OwnedExprKind::Lit(OwnedLit::Symbol(_))
+        );
         let pair = elaborate_one_pos(
             elab,
             i,
@@ -20908,6 +21018,7 @@ fn elaborate_decl_default(
     def_e: OwnedExprId,
     p_exp: Option<TypeRef>,
 ) -> ElabResult<(ExprId, TypeRef)> {
+    let saved_lexical_owner = elab.lexical_owner_decl;
     let saved_pkg = elab.pkg;
     let saved_file = elab.file;
     let saved_module = elab.module;
@@ -20916,6 +21027,7 @@ fn elaborate_decl_default(
     let saved_name_scopes = std::mem::take(&mut elab.locals.name_scopes);
     let saved_scope_depth = elab.locals.scope_depth;
 
+    elab.lexical_owner_decl = Some(callee_decl);
     if let Some(cm) = elab.pt.fcu.decls.meta(callee_decl) {
         elab.pkg = cm.pkg;
         elab.file = cm.file;
@@ -20934,6 +21046,7 @@ fn elaborate_decl_default(
     let res = elaborate_expr(exec, elab, callee_file, def_e, p_exp);
 
     // Restore the caller even when the default fails to elaborate.
+    elab.lexical_owner_decl = saved_lexical_owner;
     elab.pkg = saved_pkg;
     elab.file = saved_file;
     elab.module = saved_module;
@@ -31898,8 +32011,22 @@ pub(crate) fn current_type_scope(elab: &UnitElab<'_, '_, '_>) -> TypeEvalScope {
             }
         }
     }
-    if let Some(meta) = elab.pt.fcu.decls.meta(elab.owner_decl) {
-        if let Some(parent) = meta.parent.get() {
+    let lexical_owner = elab.lexical_owner_decl.unwrap_or(elab.owner_decl);
+    if let Some(meta) = elab.pt.fcu.decls.meta(lexical_owner) {
+        if matches!(
+            meta.kind,
+            DeclKind::Struct | DeclKind::Enum | DeclKind::Newtype
+        ) {
+            let args: SmallVec<[TermId; 8]> = elab.clause_scope.iter().map(|c| c.2).collect();
+            let self_term = elab.pool().intern_term(
+                elab.tid(),
+                &TermKey::Nominal {
+                    decl: lexical_owner,
+                    args: &args,
+                },
+            );
+            scope.self_ty = Some(self_term);
+        } else if let Some(parent) = meta.parent.get() {
             if let Some(pmeta) = elab.pt.fcu.decls.meta(parent) {
                 match pmeta.kind {
                     DeclKind::Impl => {

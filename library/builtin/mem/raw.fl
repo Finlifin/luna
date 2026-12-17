@@ -252,7 +252,11 @@ pub unsafe fn zeroed(comptime T: Type) -> T {
     raw_read(T, ptr_addr(storage.ref))
 }
 
-pub unsafe fn ptr_add(ptr: *T, count: usize) -> &ptr *T where T {
+pub unsafe fn ptr_add(ptr: *T, count: usize) -> &ptr *T
+where
+    T,
+    outcomes empty_effect(),
+{
     let elem = Type.size_of(T);
     let byte_offset = checked_mul_usize(count, elem) match {
         value? => value,
@@ -265,7 +269,11 @@ pub unsafe fn ptr_add(ptr: *T, count: usize) -> &ptr *T where T {
     raw_ptr(T, next)
 }
 
-pub unsafe fn ptr_sub(ptr: *T, count: usize) -> &ptr *T where T {
+pub unsafe fn ptr_sub(ptr: *T, count: usize) -> &ptr *T
+where
+    T,
+    outcomes empty_effect(),
+{
     let elem = Type.size_of(T);
     let byte_offset = checked_mul_usize(count, elem) match {
         value? => value,
@@ -278,7 +286,11 @@ pub unsafe fn ptr_sub(ptr: *T, count: usize) -> &ptr *T where T {
     raw_ptr(T, next)
 }
 
-pub unsafe fn ptr_cast(ptr: *From, comptime To: Type) -> &ptr *To where From {
+pub unsafe fn ptr_cast(ptr: *From, comptime To: Type) -> &ptr *To
+where
+    From,
+    outcomes empty_effect(),
+{
     target.Memory.raw_ptr'intrinsic(target.Memory.ptr_addr'intrinsic(ptr).as(usize)).as(*To)
 }
 

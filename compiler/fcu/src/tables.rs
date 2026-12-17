@@ -245,6 +245,13 @@ impl PackageTable {
             .unwrap_or(false)
     }
 
+    pub fn root_module(&self, pkg: PackageId) -> Option<ModuleId> {
+        self.entries
+            .read()
+            .get(pkg.0 as usize)
+            .map(|p| p.root_module)
+    }
+
     pub fn package_semantic_id(&self, pkg: PackageId) -> Option<u64> {
         self.entries
             .read()
@@ -1443,6 +1450,7 @@ pub struct Protocols {
     pub into_iterator_trait: Option<DeclId>,
     pub comptime_iterator_trait: Option<DeclId>,
     pub comptime_into_iterator_trait: Option<DeclId>,
+    pub index_trait: Option<DeclId>,
     pub union_view: Option<DeclId>,
     pub empty_view: Option<DeclId>,
     pub as_cell_trait: Option<DeclId>,

@@ -545,7 +545,21 @@ impl<'a> VerifyCtx<'a> {
             });
         }
         for (i, &eff_row) in u.callee_effect_rows.iter().enumerate() {
+            let prev = if let Some(callee) = u.callees.get(i) {
+                let shape_holes: SmallVec<[u32; 4]> =
+                    crate::mono::resolve_runtime_env_shape(callee.env_shape)
+                        .slots
+                        .iter()
+                        .map(|s| s.hole_id)
+                        .collect();
+                self.active_shape_holes.replace(shape_holes)
+            } else {
+                None
+            };
             self.check_term(&format!("callee_effect_row[{i}]"), eff_row, 0);
+            if u.callees.get(i).is_some() {
+                self.active_shape_holes = prev;
+            }
         }
         if u.callee_takes_exec_ctx.len() > u.callees.len() {
             self.errors.push(IirVerifyError::InvalidTableIndex {

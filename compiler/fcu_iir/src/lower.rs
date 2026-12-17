@@ -776,7 +776,8 @@ impl<'a> UnitLowerer<'a> {
                 &self.type_args,
             )
         };
-        self.unit.effect_row = self.subst_term_concrete(shifted_eff);
+        let concrete_eff = self.subst_term_concrete(shifted_eff);
+        self.unit.effect_row = self.strip_effect_row_result(concrete_eff);
 
         // 5. Lower patterns & match_plans (substituting concrete types).
         self.lower_patterns_and_match_plans()?;
@@ -869,7 +870,7 @@ impl<'a> UnitLowerer<'a> {
                         self.tid,
                         &TermKey::Computation {
                             effects: &eff_refs,
-                            result: cur,
+                            result: TermId::EMPTY_ROW,
                         },
                     );
                 }
@@ -1556,7 +1557,57 @@ impl<'a> UnitLowerer<'a> {
         })
     }
 
+    fn strip_effect_row_result(&self, term: TermId) -> TermId {
+        let mut flat_effects: Vec<(DeclId, Vec<TermId>)> = Vec::new();
+        let mut cur = term;
+        while let TermData::Computation { effects, result } = self.fcu.pool.view(cur) {
+            for eff in effects {
+                let args: Vec<TermId> = eff.args.into_iter().collect();
+                if !flat_effects
+                    .iter()
+                    .any(|(d, a)| *d == eff.decl && *a == args)
+                {
+                    flat_effects.push((eff.decl, args));
+                }
+            }
+            cur = result;
+        }
+        if flat_effects.is_empty() {
+            return if cur == term { term } else { TermId::EMPTY_ROW };
+        }
+        let eff_refs: Vec<semantic_pool::EffectOpRef<'_>> = flat_effects
+            .iter()
+            .map(|(decl, args)| semantic_pool::EffectOpRef {
+                decl: *decl,
+                args: args.as_slice(),
+            })
+            .collect();
+        self.fcu.pool.intern_term(
+            self.tid,
+            &TermKey::Computation {
+                effects: &eff_refs,
+                result: TermId::EMPTY_ROW,
+            },
+        )
+    }
+
     fn subst_term_concrete(&self, term: TermId) -> TermId {
+        self.subst_term_concrete_with_runtime_holes(term, None)
+    }
+
+    fn subst_callee_arg_concrete(&self, term: TermId, raw_env_args: &[ExprId]) -> TermId {
+        if raw_env_args.is_empty() {
+            self.subst_term_concrete(term)
+        } else {
+            self.subst_term_concrete_with_runtime_holes(term, Some(raw_env_args))
+        }
+    }
+
+    fn subst_term_concrete_with_runtime_holes(
+        &self,
+        term: TermId,
+        raw_env_args: Option<&[ExprId]>,
+    ) -> TermId {
         let pool = &self.fcu.pool;
         let tid = self.tid;
 
@@ -1604,6 +1655,71 @@ impl<'a> UnitLowerer<'a> {
         let t2 = subst_holes(pool, tid, t1, &mut |idx, sort| match sort {
             Sort::Type | Sort::ComptimeValue => clause_args.get(idx as usize).copied(),
             Sort::Runtime => {
+                if let Some(env_args) = raw_env_args {
+                    let Some(&ea) = env_args.get(idx as usize) else {
+                        return None;
+                    };
+                    if let ExprView::Local(l) = self.body.expr_view(ea)
+                        && let Some(ep) = self.body.env_params.iter().find(|e| e.local == l)
+                        && let Some(slot) =
+                            self.shape.slots.iter().find(|s| s.hole_id == ep.hole_id)
+                    {
+                        match slot.kind {
+                            EnvSlotDeliveryKind::DefaultAllocator => {
+                                return Some(pool.intern_term(
+                                    tid,
+                                    &TermKey::RuntimeGlobal(GlobalRuntimeId(0)),
+                                ));
+                            }
+                            EnvSlotDeliveryKind::GlobalSingleton => {
+                                return Some(pool.intern_term(
+                                    tid,
+                                    &TermKey::RuntimeGlobal(
+                                        slot.global_id.unwrap_or(GlobalRuntimeId(0)),
+                                    ),
+                                ));
+                            }
+                            EnvSlotDeliveryKind::RuntimePointer
+                            | EnvSlotDeliveryKind::RuntimeValue
+                            | EnvSlotDeliveryKind::FieldDerived => {}
+                        }
+                    }
+                    // Preserve live call-site runtime args as compacted physical `Hole(_, Runtime)`
+                    // indices matching `infer_callee_env_shape` instead of substituting via the
+                    // caller's own `self.shape`!
+                    if self.is_const_address_input(ea) {
+                        return None;
+                    }
+                    let mut phys_idx = 0u16;
+                    for &prev_ea in &env_args[..idx as usize] {
+                        if self.is_const_address_input(prev_ea) {
+                            continue;
+                        }
+                        if let ExprView::Local(l) = self.body.expr_view(prev_ea)
+                            && let Some(ep) = self.body.env_params.iter().find(|e| e.local == l)
+                            && let Some(slot) =
+                                self.shape.slots.iter().find(|s| s.hole_id == ep.hole_id)
+                            && matches!(
+                                slot.kind,
+                                EnvSlotDeliveryKind::DefaultAllocator
+                                    | EnvSlotDeliveryKind::GlobalSingleton
+                            )
+                        {
+                            continue;
+                        }
+                        phys_idx += 1;
+                    }
+                    if phys_idx != idx {
+                        return Some(pool.intern_term(
+                            tid,
+                            &TermKey::Hole {
+                                index: phys_idx,
+                                sort: Sort::Runtime,
+                            },
+                        ));
+                    }
+                    return None;
+                }
                 let slot = self
                     .shape
                     .slots
@@ -7803,7 +7919,7 @@ impl<'a> UnitLowerer<'a> {
                     .pool
                     .term_slice(arguments)
                     .iter()
-                    .map(|&a| self.subst_term_concrete(a))
+                    .map(|&a| self.subst_callee_arg_concrete(a, raw_env_args))
                     .collect();
                 if callee_clause_count > 0 {
                     if subst_args.len() < callee_clause_count {
@@ -7870,10 +7986,10 @@ impl<'a> UnitLowerer<'a> {
                 let mut combined: SmallVec<[TermId; 6]> = SmallVec::new();
                 combined.push(concrete_subj.core);
                 for a in self.fcu.pool.term_slice(interface_arguments) {
-                    combined.push(self.subst_term_concrete(a));
+                    combined.push(self.subst_callee_arg_concrete(a, raw_env_args));
                 }
                 for a in self.fcu.pool.term_slice(method_arguments) {
-                    combined.push(self.subst_term_concrete(a));
+                    combined.push(self.subst_callee_arg_concrete(a, raw_env_args));
                 }
                 if !ct_arg_vals.is_empty() {
                     combined.extend_from_slice(&ct_arg_vals);

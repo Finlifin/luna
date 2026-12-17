@@ -145,6 +145,9 @@ pub struct UnitElab<'pt, 'fcu, 'bump> {
     pub pt: &'pt mut PerThread<'fcu>,
     pub unit: AnalUnit,
     pub owner_decl: DeclId,
+    /// Lexical declaration context while elaborating a callee parameter default or struct field
+    /// default inside a caller's body, keeping `owner_decl` anchored to the emitting body.
+    pub lexical_owner_decl: Option<DeclId>,
     pub pkg: PackageId,
     pub file: FileId,
     pub module: ModuleId,
@@ -283,6 +286,7 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
             pt,
             unit,
             owner_decl,
+            lexical_owner_decl: None,
             pkg,
             file,
             module,

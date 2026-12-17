@@ -714,7 +714,10 @@ impl Parser<'_> {
     /// list -> [ expr* ]
     fn try_list(&mut self) -> ParseResult {
         let nodes = self.try_multi_with_bracket(
-            &[Rule::comma("list element", |p| p.try_expr())],
+            &[
+                Rule::comma("extend argument", |p| p.try_extend_arg()),
+                Rule::comma("list element", |p| p.try_expr()),
+            ],
             (TokenKind::LBracket, TokenKind::RBracket),
         )?;
 
@@ -913,6 +916,7 @@ impl Parser<'_> {
     fn try_object(&mut self) -> ParseResult {
         let nodes = self.try_multi_with_bracket(
             &[
+                Rule::comma("extend argument", |p| p.try_extend_arg()),
                 Rule::comma("property", |p| p.try_property()),
                 Rule::comma("child expr", |p| p.try_expr()),
             ],

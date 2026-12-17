@@ -1521,6 +1521,7 @@ fn eval_value(
         }
         NodeKind::Object => {
             let mut map = BTreeMap::new();
+            let mut explicit_keys = BTreeSet::new();
             for &entry in multi_children(ast, node) {
                 match ast.get_node_kind(entry) {
                     Some(NodeKind::Property) => {
@@ -1533,21 +1534,23 @@ fn eval_value(
                         })?;
                         let val =
                             eval_value(ast, source_map, consts, children[1], visiting_consts)?;
-                        if map.insert(key.clone(), val).is_some() {
+                        if !explicit_keys.insert(key.clone()) {
                             return Err(format!(
                                 "duplicate key '{key}' in manifest object literal"
                             ));
                         }
+                        map.insert(key, val);
                     }
                     Some(NodeKind::Id) => {
                         let key = ident_text(ast, source_map, entry)
                             .ok_or_else(|| "invalid shorthand property in manifest".to_owned())?;
                         let val = eval_value(ast, source_map, consts, entry, visiting_consts)?;
-                        if map.insert(key.clone(), val).is_some() {
+                        if !explicit_keys.insert(key.clone()) {
                             return Err(format!(
                                 "duplicate key '{key}' in manifest object literal"
                             ));
                         }
+                        map.insert(key, val);
                     }
                     Some(NodeKind::ExpandArg) => {
                         let inner = ast.get_children(entry).first().copied().unwrap_or(0);
@@ -1556,7 +1559,11 @@ fn eval_value(
                         else {
                             return Err("object spread `...` in manifest requires an object".into());
                         };
-                        map.extend(spread);
+                        for (k, v) in spread {
+                            if !explicit_keys.contains(&k) {
+                                map.insert(k, v);
+                            }
+                        }
                     }
                     other => {
                         return Err(format!(
@@ -2882,6 +2889,41 @@ pub const PACKAGE = {{
             err.contains("a -> b -> c -> a"),
             "expected full cycle path in error, got: {err}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_object_spread_defaults_and_explicit_duplicates() {
+        let dir = scratch_dir("manifest_spread");
+        fs::write(dir.join("lib.fl"), "pub const value = 1;\n").unwrap();
+
+        for fields in [r#"...BASE, name: "app""#, r#"name: "app", ...BASE"#] {
+            fs::write(
+                dir.join("package.fl"),
+                format!(
+                    "const BASE = {{ name: \"base\", version: \"0.2.0\" }}\npub const PACKAGE = {{ {fields}, entry: \"lib.fl\" }}\n"
+                ),
+            )
+            .unwrap();
+            let parsed = parse_package_manifest(&dir.join("package.fl")).unwrap();
+            assert_eq!(parsed.name, "app");
+            assert_eq!(
+                parsed.version.as_ref().map(|v| v.to_string()).as_deref(),
+                Some("0.2.0")
+            );
+        }
+
+        fs::write(
+            dir.join("package.fl"),
+            "const BASE = { name: \"base\" }\npub const PACKAGE = { name: \"app\", name: \"other\", entry: \"lib.fl\" }\n",
+        )
+        .unwrap();
+        let err = parse_package_manifest(&dir.join("package.fl")).unwrap_err();
+        assert!(
+            err.contains("duplicate key 'name'"),
+            "expected duplicate key error, got: {err}"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
