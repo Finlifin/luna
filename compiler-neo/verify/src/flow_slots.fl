@@ -3,8 +3,8 @@
     Each transfer belongs to a specific program point. The affine solver
     reuses these events for every obligation without re-running resolution.
 -}
-use cfg.Cfg;
-use luna_base.DeclId;
+use cfg.{Cfg, Region}
+use luna_base.{DeclId, ExtraSlice}
 use luna_body_ir.{BodyExprView, BodyIr, ExprId, LocalIdx, PatId, RawOp, RawPatOp}
 use luna_fcu.Fcu;
 use luna_pool.{EffectRowId, RawTermTag, TermId}
@@ -17,11 +17,13 @@ enum Transfer {
     move,
     borrow,
     install,
+    invoke,
 }
 
 derive Clone, Copy, Eq for Transfer;
 
 struct Event {
+    captured: ExtraSlice = ExtraSlice.EMPTY,
     local: ?LocalIdx = null,
     field: ?u32 = null,
     action: Transfer = .none,
@@ -35,6 +37,9 @@ derive Clone, Copy for Event;
 
 struct Lifetime {
     scope: ExprId,
+    param: bool = false,
+    capture: bool = false,
+    active: bool = true,
     pattern_at: ?ExprId = null,
     arm: ?u32 = null,
     handler: ?u32 = null,
@@ -45,18 +50,21 @@ struct Lifetime {
 derive Clone, Copy for Lifetime;
 
 struct Program {
+    region: Region,
+    captures: ExtraSlice = ExtraSlice.EMPTY,
+    moved: Vec<LocalIdx> = Vec<LocalIdx>.new(),
     events: Vec<Event>,
     locals: Vec<Lifetime>,
 }
 
-fn scope_for(body: *BodyIr<>, graph: *Cfg, id: ExprId) -> ExprId {
+fn scope_for(body: *BodyIr<>, graph: *Cfg, id: ExprId, root: ExprId) -> ExprId {
     var p = graph.parent(id);
     while p is node? do {
         let op = body.op_of(node).unwrap();
         return node while op == RawOp.BLOCK or op == RawOp.CALL_PREP;
         p = graph.parent(node);
     }
-    body.root.*.unwrap()
+    root
 }
 
 fn parent_op(body: *BodyIr<>, graph: *Cfg, id: ExprId) -> ?RawOp = body.op_of(graph.parent(id)?);
@@ -76,6 +84,7 @@ fn projected(body: *BodyIr<>, graph: *Cfg, id: ExprId, local: LocalIdx) -> Event
         .memory(.unary { op, value: _ }) if op == RawOp.ADDRESS_OF => event.action = .borrow,
         .memory(.index { value, index: _ }) if id == value => event.action = .borrow,
         .take_view(_) => event.action = .borrow,
+        .call(.simple { callee, ... }) or .call(.general { callee, ... }) if callee == id => event.action = .invoke,
         _ => {},
     }
     event
@@ -177,16 +186,54 @@ impl Program {
         }
     }
 
+    fn for_local(*self, index: usize, local: LocalIdx) -> Event {
+        var event = self.events[index].*;
+        for i in event.captured.start_usize()..event.captured.end_usize() {
+            if self.moved[i].* == local {
+                event.local = local;
+                event.action = .move;
+                break;
+            }
+        }
+        event
+    }
+
+    fn capture(*self, body: *BodyIr<>, slot: u32) -> !VerifyErr LocalIdx {
+        let at = self.captures.*.start_usize() + 4usize * slot.as(usize);
+        return error VerifyErr.CfgMalformed while at >= self.captures.*.end_usize();
+        LocalIdx.new(body.extra_slice()[at].*).ok_or(VerifyErr.CfgMalformed)
+    }
+
     fn event(*self, fc: *Fcu<>, body: *BodyIr<>, graph: *Cfg, id: ExprId) -> !VerifyErr Event {
         let view = BodyExprView<.body = body> { id: id }
         view match {
             .local_read(local) => projected(body, graph, id, local),
+            .capture(.load(slot)) => projected(body, graph, id, self.capture(body, slot.index)!),
+            .capture(.store { capture, ... }) => Event { local: self.capture(body, capture.index)!, action: .install },
+            .closure(c) => {
+                -- Explicit initializers already appear in the outer region.
+                -- Implicit captures transfer their owning local exactly once.
+                let words = body.extra_slice();
+                let first = self.moved.len();
+                var pos = c.captures.start_usize();
+                while pos < c.captures.end_usize() {
+                    let local = LocalIdx.new(words[pos].*).ok_or(VerifyErr.CfgMalformed)!;
+                    return error VerifyErr.CfgMalformed while local.index() >= self.locals.len();
+                    if words[pos + 3usize].* == u32.MAX {
+                        self.moved.push(local);
+                        self.locals[local.index()].active.* = true;
+                    }
+                    pos += 4usize;
+                }
+                let items = ExtraSlice.new(first.as(u32), (self.moved.len() - first).as(u32)).ok_or(VerifyErr.CfgMalformed)!;
+                Event { captured: items }
+            },
             .local_write(.bind { local, value: _ }) => {
-                self.locals[local.index()].scope.* = scope_for(body, graph, id);
+                self.locals[local.index()].scope.* = scope_for(body, graph, id, self.region.root.*);
                 Event { local: local, action: .install }
             },
             .local_write(.pattern { pattern, ... }) => {
-                let life = Lifetime { scope: scope_for(body, graph, id), pattern_at: id }
+                let life = Lifetime { scope: scope_for(body, graph, id, self.region.root.*), pattern_at: id }
                 self.bindings(body, pattern.raw_u32(), body.pat_count(), life, 0usize)!;
                 Event {}
             },
@@ -230,22 +277,46 @@ impl Program {
         }
     }
 
-    fn new(fc: *Fcu<>, body: *BodyIr<>, graph: *Cfg) -> !VerifyErr Self {
-        let root = body.root.*.ok_or(VerifyErr.CfgMalformed)!;
-        var program = Self { events: Vec<Event>.new(), locals: Vec<Lifetime>.new() }
-        for i in 0usize..body.locals_slice().len() {
-            program.locals.push(Lifetime { scope: root });
+    fn new(fc: *Fcu<>, body: *BodyIr<>, graph: *Cfg, region: Region) -> !VerifyErr Self {
+        let root = region.root;
+        var program = Self { region: region, events: Vec<Event>.new(), locals: Vec<Lifetime>.new() }
+        let table = body.locals_slice();
+        for i in 0usize..table.len() {
+            let active = region.closure.is_none() and table[i].is_param.*;
+            program.locals.push(Lifetime { scope: root, active: active, param: active });
+        }
+        if region.closure is owner? do {
+            let view = BodyExprView<.body = body> { id: owner }
+            let .closure(c) = view else { return error VerifyErr.CfgMalformed; }
+            let words = body.extra_slice();
+            program.captures = c.captures;
+            for pos in c.parameters.start_usize()..c.parameters.end_usize() {
+                let i = words[pos].*.as(usize);
+                return error VerifyErr.CfgMalformed while i >= table.len();
+                program.locals[i].* = Lifetime { scope: root, param: true }
+            }
+            var pos = c.captures.start_usize();
+            while pos < c.captures.end_usize() {
+                let i = words[pos].*.as(usize);
+                return error VerifyErr.CfgMalformed while i >= table.len();
+                program.locals[i].* = Lifetime { scope: root, param: true, capture: true }
+                pos += 4usize;
+            }
         }
         let arms = body.arms_slice();
         for i in 0usize..arms.len() {
             let arm = arms[i].*;
-            continue while not arm.reachable or not graph.reachable(arm.body);
+            continue while not arm.reachable or not graph.active(arm.body, region);
             let life = Lifetime { scope: arm.body, arm: i.as(u32), guard: arm.guard }
             program.bindings(body, arm.pattern.raw_u32(), body.pat_count(), life, 0usize)!;
         }
         for i in 0usize..body.expr_count() {
             let id = ExprId.new(i.as(u32)).unwrap();
-            let ev = if graph.reachable(id) { program.event(fc, body, graph, id)! } else { Event {} }
+            let ev = if graph.active(id, region) { program.event(fc, body, graph, id)! } else { Event {} }
+            if ev.local is slot? do {
+                return error VerifyErr.CfgMalformed while slot.index() >= table.len();
+                program.locals[slot.index()].active.* = true;
+            }
             program.events.push(ev);
         }
         program

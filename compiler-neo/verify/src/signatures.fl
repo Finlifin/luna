@@ -66,7 +66,11 @@ impl Signature {
                 info.read_result(pool, term(pool, t, 0usize)!)!;
                 return info;
             }
-            if tag == RawTermTag.NF_FUNCTION_COLLECTED {
+            if tag == RawTermTag.CONTEXTUAL_CLOSURE {
+                t = term(pool, t, 1usize)!;
+                continue;
+            }
+            if tag == RawTermTag.NF_FUNCTION_COLLECTED or tag == RawTermTag.CLOSURE_QUALIFIED {
                 t = term(pool, t, 0usize)!;
                 continue;
             }

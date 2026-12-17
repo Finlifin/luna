@@ -42,6 +42,7 @@ struct Slot {
     drop: bool,
     witness: ?WitnessIdx = null,
     dynamic: bool = false,
+    reusable: bool = false,
     param: bool,
 }
 
@@ -51,6 +52,9 @@ impl Slot {
     fn action(self, event: Event) -> Transfer {
         if event.local != self.local {
             return .none;
+        }
+        if event.action == Transfer.invoke {
+            return if self.reusable { Transfer.borrow } else { Transfer.move }
         }
         if event.field is f? do {
             if self.field is idx? do {
@@ -149,7 +153,7 @@ struct Machine {
 
 impl Machine {
     fn run(*self, slot: Slot, graph: *Cfg, program: *Program) -> !VerifyErr void {
-        let entry = graph.entry.*.index();
+        let entry = program.region.entry.*.index();
         for i in 0usize..self.states.len() {
             self.states[i].* = State.unseen;
         }
@@ -157,7 +161,7 @@ impl Machine {
         let _ = self.work.schedule(entry).unwrap();
         while self.work.pop() is i? do {
             let id = ExprId.new(i.as(u32)).unwrap();
-            let outgoing = slot.apply(id, program.events[i].*, self.states[i].*);
+            let outgoing = slot.apply(id, program.for_local(i, slot.local), self.states[i].*);
             let edges = graph.outgoing(id);
             for j in 0usize..edges.len() {
                 let edge = edges[j].*;
@@ -183,7 +187,7 @@ impl Machine {
         for i in 0usize..self.states.len() {
             let before = self.states[i].*;
             continue while before == State.unseen;
-            self.plan.check(slot, ExprId.new(i.as(u32)).unwrap(), program.events[i].*, before)!;
+            self.plan.check(slot, ExprId.new(i.as(u32)).unwrap(), program.for_local(i, slot.local), before)!;
         }
     }
 }
@@ -274,6 +278,31 @@ impl Evidence {
     }
 }
 
+fn capture_types(fc: *Fcu<>, ty: TypeRef) -> !VerifyErr Vec<TypeRef> {
+    var captures = Vec<TypeRef>.new();
+    let pool = fc.pool;
+    let tag = pool.tag_of(ty.core);
+    var ctx = ty.core;
+    var first = 2usize;
+    if tag == RawTermTag.CONTEXTUAL_CLOSURE {
+        ctx = TermId.from_raw(pool.extra_word(ty.core, 0usize).ok_or(VerifyErr.CfgMalformed)!).ok_or(VerifyErr.CfgMalformed)!;
+        if pool.tag_of(ctx) != RawTermTag.CLOSURE_CONTEXT_VALUE {
+            captures.push(TypeRef.with_env(ctx, ty.env));
+            return captures;
+        }
+        first = 1usize;
+    } else {
+        return captures while tag != RawTermTag.CLOSURE_QUALIFIED;
+    }
+    let end = pool.extra_slice(ctx).len_usize();
+    return error VerifyErr.CfgMalformed while end < first;
+    for i in first..end {
+        let component = TermId.from_raw(pool.extra_word(ctx, i).unwrap()).ok_or(VerifyErr.CfgMalformed)!;
+        captures.push(TypeRef.with_env(component, ty.env));
+    }
+    captures
+}
+
 fn witness(body: *BodyIr<>, overlay: *ImplOverlay<>, ty: TypeRef, custom: bool) -> !VerifyErr ?WitnessIdx {
     return null while not custom;
     let trait_id = overlay.lookup(.resource(.drop)).ok_or(VerifyErr.MissingWitness)!;
@@ -309,78 +338,88 @@ pub fn verify_affine_cleanup(
     overlay: *ImplOverlay<>,
 ) -> !VerifyErr CleanupPlan where quote fc: *Fcu {
     let n = body.expr_count();
-    let program = Program.new(fc, body, graph)!;
     let locals = body.locals_slice();
     var evidence = Evidence {}
     var m = Machine { states: Vec<State>.new(), work: Worklist<>.new(n) }
     for i in 0usize..n {
         m.states.push(State.unseen);
     }
-    var cursor = n;
-    while cursor > 0usize {
-        cursor -= 1usize;
-        let id = ExprId.new(cursor.as(u32)).unwrap();
-        continue while not graph.reachable(id);
-        let consumer? = graph.parent(id) else { continue; }
-        let unused = discarded(body, graph, id);
-        continue while not unused and not holds_operands(body, consumer);
-        let ty = body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!;
-        let r = evidence.get(pt, overlay, ty)!;
-        continue while not r.is_linear and not r.needs_drop;
-        let item = Temporary { id: id, ty: ty, traits: r }
-        if unused {
-            return error VerifyErr.UnconsumedLinear(id) while r.is_linear;
-            m.plan.temporary(body, overlay, item, id, false)!;
-        } else {
-            m.awaiting(body, graph, program.ref, overlay, item, consumer)!;
-        }
-    }
-    var i = locals.len();
-    while i > 0usize {
-        i -= 1usize;
-        let meta = locals[i].*;
-        let life = program.locals.get(i).unwrap();
-        continue while meta.is_comptime or meta.is_env_param or life.observed;
-        let r = evidence.get(pt, overlay, meta.ty)!;
-        continue while r.is_copy;
-        let local = LocalIdx.new(i.as(u32)).unwrap();
-        let fields = resource_fields(fc, meta.ty)! {
-            _ => return error VerifyErr.MissingWitness,
-        }
-        let tag = fc.pool.tag_of(meta.ty.core);
-        let root = Slot {
-            local: local,
-            ty: meta.ty,
-            life: life,
-            linear: r.is_linear,
-            copy: r.is_copy,
-            param: meta.is_param,
-            dynamic: tag == RawTermTag.TRAIT_OBJECT or tag == RawTermTag.TRAIT_OBJECT_NULLARY,
-            drop: r.has_custom_drop or (r.needs_drop and fields.is_empty()),
-            witness: witness(body, overlay, meta.ty, r.has_custom_drop)!,
-        }
-
-        -- The user's destructor runs first. Only the still-initialized
-        -- fields then run glue, in reverse declaration order.
-        m.run(root, graph, program.ref)!;
-        var j = fields.len();
-        while j > 0usize {
-            j -= 1usize;
-            return error VerifyErr.CfgMalformed while j > u16.MAX.as(usize);
-            let ty = fields.get(j).unwrap();
-            let member = evidence.get(pt, overlay, ty)!;
-            let slot = Slot {
-                local: local,
-                ty: ty,
-                life: life,
-                field: j.as(u16),
-                linear: member.is_linear,
-                copy: member.is_copy,
-                param: meta.is_param,
-                drop: member.needs_drop,
-                witness: witness(body, overlay, ty, member.has_custom_drop)!,
+    for index in 0usize..graph.regions.len() {
+        let region = graph.regions[index].*;
+        let program = Program.new(fc, body, graph, region)!;
+        var cursor = n;
+        while cursor > 0usize {
+            cursor -= 1usize;
+            let id = ExprId.new(cursor.as(u32)).unwrap();
+            continue while not graph.active(id, region);
+            let consumer? = graph.parent(id) else { continue; }
+            let unused = discarded(body, graph, id);
+            continue while not unused and not holds_operands(body, consumer);
+            let ty = body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!;
+            let r = evidence.get(pt, overlay, ty)!;
+            continue while not r.is_linear and not r.needs_drop;
+            let item = Temporary { id: id, ty: ty, traits: r }
+            if unused {
+                return error VerifyErr.UnconsumedLinear(id) while r.is_linear;
+                m.plan.temporary(body, overlay, item, id, false)!;
+            } else {
+                m.awaiting(body, graph, program.ref, overlay, item, consumer)!;
             }
-            m.run(slot, graph, program.ref)!;
+        }
+        var i = locals.len();
+        while i > 0usize {
+            i -= 1usize;
+            let meta = locals[i].*;
+            let life = program.locals.get(i).unwrap();
+            continue while meta.is_comptime or meta.is_env_param or life.observed or not life.active;
+            let r = evidence.get(pt, overlay, meta.ty)!;
+            continue while r.is_copy;
+            let local = LocalIdx.new(i.as(u32)).unwrap();
+            let fields = resource_fields(fc, meta.ty)! {
+                _ => return error VerifyErr.MissingWitness,
+            }
+            let tag = fc.pool.tag_of(meta.ty.core);
+            var reusable = true;
+            let captured = capture_types(fc, meta.ty)!;
+            for k in 0usize..captured.len() {
+                let cap = evidence.get(pt, overlay, captured.get(k).unwrap())!;
+                reusable = reusable and cap.is_copy;
+            }
+            let root = Slot {
+                local: local,
+                ty: meta.ty,
+                life: life,
+                linear: r.is_linear,
+                copy: r.is_copy,
+                param: life.param,
+                reusable: reusable,
+                dynamic: tag == RawTermTag.TRAIT_OBJECT or tag == RawTermTag.TRAIT_OBJECT_NULLARY,
+                drop: not life.capture and (r.has_custom_drop or (r.needs_drop and fields.is_empty())),
+                witness: witness(body, overlay, meta.ty, not life.capture and r.has_custom_drop)!,
+            }
+
+            -- The user's destructor runs first. Only the still-initialized
+            -- fields then run glue, in reverse declaration order.
+            m.run(root, graph, program.ref)!;
+            var j = fields.len();
+            while j > 0usize {
+                j -= 1usize;
+                return error VerifyErr.CfgMalformed while j > u16.MAX.as(usize);
+                let ty = fields.get(j).unwrap();
+                let member = evidence.get(pt, overlay, ty)!;
+                let slot = Slot {
+                    local: local,
+                    ty: ty,
+                    life: life,
+                    field: j.as(u16),
+                    linear: member.is_linear,
+                    copy: member.is_copy,
+                    param: life.param,
+                    drop: not life.capture and member.needs_drop,
+                    witness: witness(body, overlay, ty, not life.capture and member.has_custom_drop)!,
+                }
+                m.run(slot, graph, program.ref)!;
+            }
         }
     }
     m.plan

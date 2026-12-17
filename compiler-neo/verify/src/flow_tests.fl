@@ -193,3 +193,123 @@ test dropped_return_and_path_sensitive_cleanup_do_not_double_destroy {
     std.panic.assert_eq(local.kind, CleanupKind.drop_local(slot));
     std.panic.assert(local.conditional);
 }
+
+fn local(t: TypeRef) -> LocalMeta {
+    var meta = param(t);
+    meta.is_param = false;
+    meta
+}
+
+test implicit_capture_transfers_outer_owner_and_checks_the_lambda_body {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let inner = unit.ref.decls.add();
+    let token = typed(unit.ref.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, inner.raw_u32()));
+    let sig = [token.core.raw_u32(), 0u32];
+    let func = unit.ref.pool.intern(RawTermTag.FUNCTION, 0u32, sig.as_slice());
+    let fields = [1u32, token.core.raw_u32()];
+    let context = unit.ref.pool.intern(RawTermTag.CLOSURE_CONTEXT_VALUE, 0u32, fields.as_slice());
+    let parts = [context.raw_u32(), func.raw_u32()];
+    let ty = typed(unit.ref.pool.intern(RawTermTag.CONTEXTUAL_CLOSURE, 0u32, parts.as_slice()));
+    var pt = PerThread<unit.ref>.new(0u8);
+    var ov = ImplOverlay<>.new();
+    for case_id in 0u32..4u32 {
+        var b = BodyIrBuilder<>.new(id(1u32));
+        let slot = b.push_local(param(token)).unwrap();
+        let cb = b.push_local(local(ty)).unwrap();
+        let read = b.push_expr(RawOp.CAPTURE_READ, 0u64, token);
+        let again = b.push_expr(RawOp.CAPTURE_READ, 0u64, token);
+        let steps = [read];
+        let result = if case_id == 1u32 { b.block(steps.as_slice(), again, token).unwrap() } else { read }
+        let packet = [BodyOperand.word(0u32), .word(1u32), .local(slot), .ty(token), .absent];
+        let closure = b.packet_expr(RawOp.CLOSURE, .expr(result), packet.as_slice(), ty).unwrap();
+        let bind = b.push_expr(RawOp.LET, pack2(cb.raw_u32(), closure.raw_u32()), typed(TermId.TY_VOID));
+        let callee = b.local_read(cb).unwrap();
+        let invoke = b.call(callee, Slice<ExprId>.empty(), token).unwrap();
+        let later = b.local_read(cb).unwrap();
+        let second = b.call(later, Slice<ExprId>.empty(), token).unwrap();
+        let transferred = b.local_read(slot).unwrap();
+        let seq = [bind, invoke];
+        let end = if case_id == 2u32 { second } else { transferred }
+        let root = if case_id == 0u32 or case_id == 2u32 {
+            b.block(seq.as_slice(), end, token).unwrap()
+        } else {
+            b.block([bind].as_slice(), invoke, token).unwrap()
+        }
+        let body = b.finish(root).unwrap();
+        let graph = build_cfg(body.ref).unwrap();
+        std.panic.assert_eq(graph.regions.len(), 2usize);
+        std.panic.assert(not graph.reachable(read));
+        std.panic.assert(graph.reachable_including_closures(read));
+        let rejected = verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref) match {
+            error VerifyErr.UseAfterMove(
+                at,
+            ) =>
+                case_id match {
+                    0u32 => at == transferred,
+                    1u32 => at == again,
+                    2u32 => at == later,
+                    _ => false,
+                },
+            error _ => false,
+            _ => case_id == 3u32,
+        }
+        std.panic.assert(rejected);
+    }
+}
+
+test closure_parameters_and_nested_arithmetic_have_independent_entries {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var pt = PerThread<unit.ref>.new(0u8);
+    var ov = ImplOverlay<>.new();
+    let token = typed(unit.ref.pool.try_bound(0u32, 0u32, 0u32).unwrap());
+    let ty = typed(TermId.TY_U8);
+    let mut_sig = [token.core.raw_u32(), 1u32, token.core.raw_u32()];
+    let sig = typed(unit.ref.pool.intern(RawTermTag.FUNCTION, 0u32, mut_sig.as_slice()));
+    var b = BodyIrBuilder<>.new(id(1u32));
+    let x = b.push_local(local(token)).unwrap();
+    let one = b.push_expr(RawOp.LIT_U64, 1u64, ty);
+    let zero = b.push_expr(RawOp.LIT_U64, 0u64, ty);
+    let bad = b.binary(RawOp.INT_DIV_TRUNC, one, zero, ty).unwrap();
+    let read = b.local_read(x).unwrap();
+    let result = b.block([bad].as_slice(), read, token).unwrap();
+    let packet = [BodyOperand.word(1u32), .word(0u32), .local(x)];
+    let closure = b.packet_expr(RawOp.CLOSURE, .expr(result), packet.as_slice(), sig).unwrap();
+    let body = b.finish(closure).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    let plan = verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref).unwrap();
+    std.panic.assert(plan.sites.is_empty());
+    let rejected = scalar_flow.verify_scalar_flow(unit.ref.pool, body.ref, graph.ref) match {
+        error VerifyErr.InvalidArithmetic(at) => at == bad,
+        _ => false,
+    }
+    std.panic.assert(rejected);
+}
+
+test guard_failure_transfers_to_the_second_arms_distinct_binding {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let inner = unit.ref.decls.add();
+    let token = typed(unit.ref.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, inner.raw_u32()));
+    var pt = PerThread<unit.ref>.new(0u8);
+    var ov = ImplOverlay<>.new();
+    ov.register(.resource(.linear), id(5u32));
+    ov.push_local_impl(local_impl(token, id(5u32)));
+    var b = BodyIrBuilder<>.new(id(1u32));
+    let slot = b.push_local(param(token)).unwrap();
+    let arm1 = b.push_local(local(token)).unwrap();
+    let arm2 = b.push_local(local(token)).unwrap();
+    let value = b.local_read(slot).unwrap();
+    let wildcard = b.push_pattern(luna_body_ir.RawPatOp.WILD, 0u64);
+    let a = b.bind_pattern(arm1, wildcard).unwrap();
+    let c = b.bind_pattern(arm2, wildcard).unwrap();
+    let guard = b.push_expr(RawOp.LIT_BOOL, 0u64, typed(TermId.TY_BOOL));
+    let x = b.local_read(arm1).unwrap();
+    let y = b.local_read(arm2).unwrap();
+    let arms = [luna_body_ir.MatchArm { pattern: a, guard: guard, body: x }, luna_body_ir.MatchArm { pattern: c, body: y }];
+    let pi = b.compile_match(token, arms.as_slice()).unwrap();
+    let root = b.match_expr(value, pi, token).unwrap();
+    let body = b.finish(root).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    std.panic.assert_eq(graph.outgoing(guard).len(), 2usize);
+    let plan = verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref).unwrap();
+    std.panic.assert(plan.sites.is_empty());
+}
