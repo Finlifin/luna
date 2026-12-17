@@ -39,7 +39,7 @@ Layer 4 — 统一请求引擎与单二进制入口
 
 在仓库根目录构建后可直接检查源码。以下命令只读取文件，格式化默认写标准输出。
 `--check` 在有差异时打印统一 diff，`-l` 只打印路径，两者发现差异均返回 1。
-命令行暂只处理一个输入文件，其他编译、驻留和工程命令仍处于接口阶段。
+前端快照与格式化命令每次处理一个输入文件。语义检查还支持工程目录和依赖包。
 
 ```sh
 /tmp/luna-neo dump compiler-neo/base/src/modifiers.fl --emit ast
@@ -63,11 +63,36 @@ Layer 4 — 统一请求引擎与单二进制入口
   模块树可以从 VFS 快照构建。包级解析要求导入全部解析，单文件分析允许报告缺失导入后继续。
   当前宏展开覆盖包含文件和 `define` 模板，包括具名、定长和重复捕获的嵌套调用。尚未接通二类构造宏的 PEG 求值。
 - `dump --emit hir` 按单文件建立包根与作用域，并将声明、局部绑定、模式和 13 种 Take View 降级到扁平 HIR。
-  限定名只查询目标模块可见成员。命令行尚未载入外部包，遇到缺失模块或导入时报告 E4002 或 E4005，
+  限定名只查询目标模块可见成员。单文件 HIR 快照不加载外部包，遇到缺失模块或导入时报告 E4002 或 E4005，
   输出可用的本地 HIR 并返回 1。词法或语法出错时可用 `--emit ast` 查看恢复后的树。
 - `driver/fixtures` 保存词法、AST、格式化与 HIR 的精确快照。`fmt/src/tests.fl` 中的
   `stage_zero_repository_formatting` 列出跨代对照样本。两代编译器的树表示不同，AST 对照顶层项的种类、
   可用名称与顺序，HIR 对照源声明的种类、名称与顺序，跳过 Stage-0 的合成根。格式化对照完整输出字节。
+
+## 验证摘要与高阶 IIR
+
+在仓库根目录构建下方的 `/tmp/luna-neo` 后，可以用同一份源码查看泛型函数的验证摘要与具体实例。
+
+```sh
+fixture=compiler-neo/driver/fixtures/wave4/pipeline.fl
+cache=$(mktemp -d)
+/tmp/luna-neo check "$fixture" --cache-dir "$cache" --threads 4
+/tmp/luna-neo inspect summary choose "$fixture" --cache-dir "$cache"
+/tmp/luna-neo dump iir "$fixture" --entry entry --opt-level 2
+/tmp/luna-neo dump iir "$fixture" --entry relay --opt-level 2
+/tmp/luna-neo dump iir compiler-neo/driver/fixtures/wave4/handler.fl --opt-level 2
+```
+
+- `check` 按函数发布 96 字节摘要和附属切片。同模块私有函数按调用图的强连通分量求解，
+  整组验证成功后发布。检查模式随后释放不透明函数体。公开调用只读取声明签名与公开契约。
+- `inspect summary` 在主包源码中按名查找函数。命中缓存时直接读取映射的声明、摘要和清理计划。
+  `choose` 在泛型阶段保留条件清理，`entry` 调用的 `u32` 实例可以消去这些清理。
+- `dump iir` 显示优化前后两份 IIR 和 CGU 缓存键。`--entry` 限定可达实例，省略时从默认根集合出发。
+  `relay` 展示实际交付的运行时环境槽。对 `handler.fl` 使用 `--opt-level 0` 保留处理器，
+  级别 1 至 3 会将单次转发的结果直接连到原实参。此阶段只规划代码生成，尚未接通原生后端。
+- 上述示例以独立源码模式运行。自举 CLI 显式传入 `--sysroot library` 时，
+  部分内置包声明的签名仍会触发 E5200，包括 `builtin.mem.array` 中的高阶关联项应用。
+  下方构建和测试使用 Stage-0 加载完整 sysroot。
 
 ## 快速验证命令
 
@@ -95,6 +120,8 @@ Layer 4 — 统一请求引擎与单二进制入口
 - [0361](../issues/0361-packed-associated-constant/README.md) 记录打包结构关联常量的值方法读取偏差。
 - [0362](../issues/0362-string-array-iteration/README.md) 记录遍历字符串数组触发的 E7305 诊断。
 - [0363](../issues/0363-manifest-object-spread.md) 记录 Stage-0 对清单对象展开的解析和字段覆盖偏差。
+- [0374](../issues/0374-branch-cleanup/README.md) 和 [0375](../issues/0375-loop-match-temporary/README.md)
+  分别记录条件取出错误限定值载荷和循环分支内临时字符串清理时的原生崩溃。
 - 冷缓存首次检查 `source_map` 依赖可能触发 [issues/0356-source-map-cold-cache-view-diagnostics.md](../issues/0356-source-map-cold-cache-view-diagnostics.md)（同缓存二次运行或先 build `compiler-neo/luna` 可绕过）。
 - 当前 `packages/fast_num` 与 `packages/cli_kit` 在本机 Stage-0 基线上有既有检查失败，`driver` 与 `luna` 暂未在 `package.fl` 中挂接 `json_kit_neo` 与 `cli_kit`，待上游修复后再接入。
 - `packages/llvm_kit` 当前覆盖 82/202 个 LLVM-C 符号，Phase 4 需在 `packages/llvm_kit` 增量补齐约 120 个 C-API 包装（严禁在 `compiler-neo/` 中绕过 `llvm_kit` 私写裸 `dlopen`）。
