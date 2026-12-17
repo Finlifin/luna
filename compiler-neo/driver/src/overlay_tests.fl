@@ -1,0 +1,28 @@
+use engine.DriverEngine;
+use requests.{SemanticRequest, SessionOptions}
+use std.prelude.*;
+
+test resident_views_are_shared_by_check_format_and_dump_and_close_restores_disk {
+    let path = std.fmt.format("/tmp/luna-buffer-{}.fl", std.process.id());
+    let original = "pub fn f() -> u32 { 9u32 }";
+    std.fs.write_str(path.as_str(), original).unwrap();
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let req = SemanticRequest { path: path.as_str() }
+    engine.set_overlay(req.path, "pub fn bad() -> u32 { false }").unwrap();
+    let broken = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(broken.exit_code, 1i32);
+    std.panic.assert(not broken.diagnostics.is_empty());
+    engine.set_overlay(req.path, "pub fn repaired()->u32{12u32}").unwrap();
+    let fixed = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(fixed.exit_code, 0i32);
+    let text = engine.execute_semantic(.format_cmd, req).unwrap();
+    std.panic.assert(text.payload.as_str().contains("fn repaired() -> u32"));
+    let ast = engine.execute_semantic(.dump_cmd(.ast), req).unwrap();
+    std.panic.assert(ast.payload.as_str().contains("repaired"));
+    std.panic.assert(engine.clear_overlay(req.path));
+    std.panic.assert_eq(engine.read_text(req.path).unwrap().as_str(), original);
+    std.fs.remove_file(path.as_str()).unwrap();
+    engine.set_overlay(req.path, "pub fn unsaved() {}").unwrap();
+    std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+    std.panic.assert(not std.fs.path_exists(req.path));
+}

@@ -33,5 +33,7 @@ pub const PACKAGE = {
         crypto_hash: { path: "../../packages/crypto_hash" },
         parallel_kit: { path: "../../packages/parallel_kit" },
         object_kit: { path: "../../packages/object_kit" },
+        dwarf_kit: { path: "../../packages/dwarf_kit" },
+        semver_kit: { path: "../../packages/semver_kit" },
     },
 }

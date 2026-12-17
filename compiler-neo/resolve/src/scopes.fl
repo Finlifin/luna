@@ -141,6 +141,7 @@ where
     item_ranges: Vec<ItemRange, .A = A, .allocator = allocator>,
     pub modules: Vec<ModuleMeta, .A = A, .allocator = allocator>,
     slots: OrderedMap<ExportSlotKey, Slot, .A = A, .allocator = allocator>,
+    implicit_packages: OrderedMap<ExportSlotKey, PackageId, .A = A, .allocator = allocator>,
     roots: OrderedMap<PackageId, ModuleId, .A = A, .allocator = allocator>,
     globs: Vec<Glob, .A = A, .allocator = allocator>,
     files: Vec<FileId, .A = A, .allocator = allocator>,
@@ -161,6 +162,7 @@ where
             item_ranges: Vec<ItemRange, .A = A, .allocator = alloc>.new(),
             modules: Vec<ModuleMeta, .A = A, .allocator = alloc>.new(),
             slots: OrderedMap<ExportSlotKey, Slot, .A = A, .allocator = alloc>.new(),
+            implicit_packages: OrderedMap<ExportSlotKey, PackageId, .A = A, .allocator = alloc>.new(),
             roots: OrderedMap<PackageId, ModuleId, .A = A, .allocator = alloc>.new(),
             globs: Vec<Glob, .A = A, .allocator = alloc>.new(),
             files: Vec<FileId, .A = A, .allocator = alloc>.new(),
@@ -407,9 +409,12 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
             let parent? = meta.parent else {
                 -- A qualified path can name the current package. An explicit
                 -- lexical binding always wins, including at the root.
-                return null while meta.name != name;
+                -- Sysroot availability is lexical. A local declaration or an
+                -- explicit import can shadow the fallback package name.
+                let fallback = self.implicit_packages.get(ExportSlotKey { module: scope, name: name });
+                return null while meta.name != name and fallback.is_none();
                 let root = ExportEntry {
-                    target: .package_ref(meta.pkg),
+                    target: .package_ref(if meta.name == name { meta.pkg } else { fallback.unwrap() }),
                     decl_vis: .package,
                     entry_vis: .package,
                     entry_scope: self.scope_id(scope).unwrap(),

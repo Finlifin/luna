@@ -528,3 +528,41 @@ test own_package_is_a_qualified_anchor_when_no_lexical_binding_shadows_it {
     let symbol = sym(pool.ref, "symbol");
     std.panic.assert_eq(base.tree.local(service, symbol).unwrap().target, base.tree.local(user, symbol).unwrap().target);
 }
+
+test local_module_shadows_implicit_package_without_changing_qualified_exports {
+    var sources = SourceMap<>.new();
+    var strings = StringPool<>.new();
+    let dep = PackageId.new(0u16).unwrap();
+    let app = PackageId.new(1u16).unwrap();
+    let up = sources.add("up/lib.fl", "pub const remote = 1;");
+    let down = sources.add("app/lib.fl", "pub mod config { pub const local = 2; } use config.local; use other.remote;");
+    var inputs = Vec<PackageSources>.new();
+    inputs.push(PackageSources.new(dep, sym(strings.ref, "up"), up));
+    let config = sym(strings.ref, "config");
+    let other = sym(strings.ref, "other");
+    var client = PackageSources.new(app, sym(strings.ref, "app"), down);
+    client.add_dependency(config, dep, .fallback = true);
+    client.add_dependency(other, dep, .fallback = true);
+    inputs.push(client);
+    var base = build(inputs.as_slice(), sources.ref, strings.ref).unwrap();
+    let root = base.tree.package_root(app).unwrap();
+    std.panic.assert(base.tree.local(root, config).unwrap().target matches .module_ref(_));
+    std.panic.assert(base.tree.local(root, other).is_none());
+    std.panic.assert_eq(base.tree.lookup(root, other).unwrap(), BindingTarget.package_ref(dep));
+}
+
+test inherited_prelude_does_not_hide_a_module_at_the_package_root {
+    var sources = SourceMap<>.new();
+    var strings = StringPool<>.new();
+    let dep = PackageId.new(0u16).unwrap();
+    let app = PackageId.new(1u16).unwrap();
+    let up = sources.add("dep/lib.fl", "pub mod prelude { pub const codec = 5; }");
+    let down = sources.add("app/lib.fl", "pub mod codec { pub const word = 7; } pub mod user { use codec.word; }");
+    var inputs = Vec<PackageSources>.new();
+    inputs.push(PackageSources.new(dep, sym(strings.ref, "attrs"), up, .is_sysroot = true));
+    inputs.push(PackageSources.new(app, sym(strings.ref, "app"), down));
+    var base = build(inputs.as_slice(), sources.ref, strings.ref).unwrap();
+    let root = base.tree.package_root(app).unwrap();
+    let client = child(base.ref.tree, root, sym(strings.ref, "user"));
+    std.panic.assert(base.tree.lookup(client, sym(strings.ref, "codec")).unwrap() matches .module_ref(_)?);
+}

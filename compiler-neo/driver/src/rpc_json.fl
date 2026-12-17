@@ -1,0 +1,275 @@
+{-
+    Strict JSON for transport. Keep numbers as lexemes to echo request IDs
+    without passing through a floating point conversion. The preorder tape
+    lets callers skip unknown composite values in a single step.
+-}
+use luna_base.str_as_bytes;
+use std.collections.HashSet;
+use std.prelude.*;
+
+enum Kind {
+    object,
+    array,
+    text,
+    number,
+    yes,
+    no,
+    nil,
+}
+
+derive Clone, Copy, Eq for Kind;
+
+struct Token {
+    kind: Kind,
+    key: ?usize,
+    value: ?usize,
+    end: usize,
+}
+
+derive Clone, Copy for Token;
+
+pub struct Json {
+    tokens: Vec<Token>,
+    strings: Vec<String<>>,
+}
+
+impl Json {
+    pub fn parse(text: str) -> ?Self {
+        var result = Self { tokens: Vec<Token>.new(), strings: Vec<String<>>.new() }
+        var input = Scanner { bytes: str_as_bytes(text), source: text }
+        let _ = input.value(result.ref, null, 0usize)?;
+        input.space();
+        return null while input.at != text.len();
+        result
+    }
+
+    fn kind(*self, id: usize) -> ?Kind = self.tokens.get(id)?.kind;
+
+    pub fn key(*self, id: usize) -> &self ?str = self.strings.get_ref(self.tokens.get(id)?.key?)?.as_str();
+
+    pub fn string(*self, id: usize) -> &self ?str {
+        let t = self.tokens.get(id)?;
+        return null while t.kind != .text;
+        self.strings.get_ref(t.value?)?.as_str()
+    }
+
+    fn number(*self, id: usize) -> &self ?str {
+        let t = self.tokens.get(id)?;
+        return null while t.kind != .number;
+        self.strings.get_ref(t.value?)?.as_str()
+    }
+
+    pub fn first(*self, id: usize) -> ?usize {
+        let limit = self.tokens.get(id)?.end;
+        return null while id + 1usize >= limit;
+        id + 1usize
+    }
+
+    pub fn next(*self, parent: usize, id: usize) -> ?usize {
+        let n = self.tokens.get(id)?.end;
+        return null while n >= self.tokens.get(parent)?.end or id <= parent;
+        n
+    }
+
+    pub fn field(*self, id: usize, key: str) -> ?usize {
+        return null while self.kind(id) != .object;
+        var item = self.first(id);
+        while item is i? do {
+            return i while self.key(i) == key;
+            item = self.next(id, i);
+        }
+        null
+    }
+
+    fn text(*self, id: usize, name: str) -> &self ?str = self.string(self.field(id, name)?);
+
+    fn natural(*self, id: usize, name: str) -> ?usize {
+        let s = self.number(self.field(id, name)?)?;
+        usize.from_str(s).ok()
+    }
+
+    fn boolean(*self, id: usize, name: str) -> ?bool {
+        self.kind(self.field(id, name)?)? match {
+            .yes => true,
+            .no => false,
+            _ => null,
+        }
+    }
+
+    fn store(*self, s: String<>) -> usize {
+        let i = self.strings.len();
+        self.strings.push(s);
+        i
+    }
+}
+
+fn hex(b: u8) -> ?u8 {
+    b match {
+        48u8..=57u8 => b - 48u8,
+        65u8..=70u8 => b - 55u8,
+        97u8..=102u8 => b - 87u8,
+        _ => null,
+    }
+}
+
+struct Scanner {
+    bytes: Slice<u8>,
+    source: str,
+    at: usize = 0usize,
+}
+
+impl Scanner {
+    fn byte(*self) -> ?u8 = self.bytes.get(self.at.*);
+
+    fn advance(*self) -> ?u8 {
+        let b = self.byte()?;
+        self.at.* += 1usize;
+        b
+    }
+
+    fn eat(*self, b: u8) -> bool {
+        return false while self.byte() != b;
+        self.at.* += 1usize;
+        true
+    }
+
+    fn space(*self) {
+        while self.byte() is b? do {
+            break while not (b matches 32u8 or 9u8 or 10u8 or 13u8);
+            self.at.* += 1usize;
+        }
+    }
+
+    fn word(*self, literal: str) -> bool {
+        let end = self.at.* + literal.len();
+        return false while self.source.*.slice(self.at.*.as(u64), end.as(u64)) != literal;
+        self.at.* = end;
+        true
+    }
+
+    fn digits(*self) -> bool {
+        let start = self.at.*;
+        while self.byte() is b? do {
+            break while b < 48u8 or b > 57u8;
+            self.at.* += 1usize;
+        }
+        start < self.at.*
+    }
+
+    fn numeric(*self) -> ?String<> {
+        let start = self.at.*;
+        let _ = self.eat(45u8);
+        return null while not self.eat(48u8) and not self.digits();
+        return null while self.eat(46u8) and not self.digits();
+        if self.eat(101u8) or self.eat(69u8) {
+            let _ = self.eat(45u8) or self.eat(43u8);
+            return null while not self.digits();
+        }
+        String<>.from_str(self.source.*.slice(start.as(u64), self.at.*.as(u64))?)
+    }
+
+    fn hex4(*self) -> ?u32 {
+        var value = 0u32;
+        for _ in 0usize..4usize {
+            value = value * 16u32 + hex(self.advance()?)?.as(u32);
+        }
+        value
+    }
+
+    fn escaped(*self) -> ?char {
+        let b = self.advance()?;
+        b match {
+            34u8 or 47u8 or 92u8 => char.from_u32(b.as(u32)),
+            98u8 => char.from_u32(8u32),
+            102u8 => char.from_u32(12u32),
+            110u8 => '\n',
+            114u8 => '\r',
+            116u8 => '\t',
+            117u8 => {
+                let high = self.hex4()?;
+                return null while high >= 0xdc00u32 and high <= 0xdfffu32;
+                return char.from_u32(high) while high < 0xd800u32 or high > 0xdbffu32;
+                return null while not self.word("\\u");
+                let low = self.hex4()?;
+                return null while low < 0xdc00u32 or low > 0xdfffu32;
+                char.from_u32(0x10000u32 + (high - 0xd800u32) * 1024u32 + (low - 0xdc00u32))
+            },
+            _ => null,
+        }
+    }
+
+    fn quoted(*self) -> ?String<> {
+        return null while not self.eat(34u8);
+        var start = self.at.*;
+        var out = String<>.new();
+        while self.advance() is b? do {
+            return null while b < 32u8;
+            continue while b != 34u8 and b != 92u8;
+            out.push_str(self.source.*.slice(start.as(u64), (self.at.* - 1usize).as(u64))?);
+            return out while b == 34u8;
+            out.push_char(self.escaped()?);
+            start = self.at.*;
+        }
+        null
+    }
+
+    fn value(*self, tape: *Json, key: ?usize, depth: usize) -> ?usize {
+        return null while depth >= 96usize or tape.tokens.len() >= 524288usize;
+        self.space();
+        let i = tape.tokens.len();
+        let b = self.byte()?;
+        var data: ?usize = null;
+        let kind: Kind = b match {
+            123u8 => .object,
+            91u8 => .array,
+            34u8 => {
+                data = tape.store(self.quoted()?);
+                .text
+            },
+            45u8 or 48u8..=57u8 => {
+                data = tape.store(self.numeric()?);
+                .number
+            },
+            110u8 if self.word("null") => .nil,
+            116u8 if self.word("true") => .yes,
+            102u8 if self.word("false") => .no,
+            _ => return null,
+        }
+        tape.tokens.push(Token { kind: kind, key: key, value: data, end: i + 1usize });
+        return i while kind != .object and kind != .array;
+        self.at.* += 1usize;
+        self.space();
+        let close = if kind == .object { 125u8 } else { 93u8 }
+        return i while self.eat(close);
+        var names = HashSet<String<>>.new();
+        while true {
+            self.space();
+            var name: ?usize = null;
+            if kind == .object {
+                let text = self.quoted()?;
+                return null while not names.insert(String<>.from_str(text.as_str()));
+                name = tape.store(text);
+                self.space();
+                return null while not self.eat(58u8);
+            }
+            let _ = self.value(tape, name, depth + 1usize)?;
+            self.space();
+            break while self.eat(close);
+            return null while not self.eat(44u8);
+        }
+        let end = tape.tokens.len();
+        tape.tokens[i].end.* = end;
+        i
+    }
+}
+
+test rpc_json_requires_unambiguous_values_and_unicode_scalars {
+    let json = Json.parse("{\"a\":[[],\"\\uD83D\\uDE03\"],\"n\":-12.3e+4}").unwrap();
+    let array = json.field(0usize, "a").unwrap();
+    std.panic.assert_eq(json.string(json.next(array, json.first(array).unwrap()).unwrap()), "😃");
+    std.panic.assert_eq(json.number(json.field(0usize, "n").unwrap()), "-12.3e+4");
+    let bad = ["01", "1e", "null x", "[1,]", "{\"x\":1,\"\\u0078\":2}", "\"\\uD800\"", "\"\\udc00\"", "[]]"];
+    for i in 0usize..bad.len() {
+        std.panic.assert(Json.parse(bad[i].*).is_none());
+    }
+}

@@ -34,13 +34,12 @@ fn register_preludes(tree: *ModuleTree<>, packages: Slice<PackageSources>, strin
 }
 
 fn inject_preludes(tree: *ModuleTree<>, pkg: PackageId) -> !ResolveErr void {
-    for i in 0usize..tree.module_count() {
-        let meta = tree.modules[i].*;
-        continue while meta.pkg != pkg;
-        for j in 0usize..tree.providers.len() {
-            let provider = tree.providers[j].*;
-            continue while provider.pkg == pkg;
-            deliver_domain_alloc<DefaultAllocator.default>(ResolveErr, tree.add_glob(meta.id, provider.module, .private_vis))!;
-        }
+    -- Prelude edges belong to the package root. Nested modules inherit
+    -- them through lexical lookup, after explicit bindings at the root.
+    let root = tree.package_root(pkg).ok_or(ResolveErr.UnknownModule)!;
+    for j in 0usize..tree.providers.len() {
+        let provider = tree.providers[j].*;
+        continue while provider.pkg == pkg;
+        deliver_domain_alloc<DefaultAllocator.default>(ResolveErr, tree.add_glob(root, provider.module, .private_vis))!;
     }
 }

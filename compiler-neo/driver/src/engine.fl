@@ -14,6 +14,7 @@ use luna_base.{CompilerDiag, deliver_domain_alloc}
 use requests.{DriverCommand, DriverErr, DriverResponse, SemanticRequest, SessionOptions}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
+use vfs_kit.Vfs;
 
 pub enum LockDriftKind {
     missing_package,
@@ -34,6 +35,7 @@ where
 {
     pub options: SessionOptions,
     pub backend: LlvmBackend,
+    fs: Vfs<>,
 }
 
 impl DriverEngine<.A = A, .allocator = alloc>
@@ -43,7 +45,46 @@ where
     quote alloc: lift *A,
 {
     pub fn new(options: SessionOptions) -> Self {
-        Self { options: options, backend: LlvmBackend.new() }
+        Self { options: options, backend: LlvmBackend.new(), fs: Vfs<>.new() }
+    }
+
+    pub fn set_overlay(*self, path: str, text: str) -> !DriverErr void
+    where
+        outcomes
+            modify(self)
+                and kill(self.fs)
+                and builtin.read(path, text, .heap, .external)
+                and write(.heap, .external)
+                and kill(.heap, .external)
+                and system(),
+    {
+        let full = project.absolute(path)!;
+        self.fs.set_text(full.as_str(), text)! {
+            _ => return error DriverErr.InvalidRequest,
+        }
+    }
+
+    pub fn clear_overlay(*self, path: str) -> bool
+    where
+        outcomes
+            modify(self)
+                and kill(self.fs)
+                and builtin.read(path, .heap, .external)
+                and write(.heap, .external)
+                and kill(.heap, .external)
+                and system(),
+    {
+        let full = project.absolute(path)! {
+            _ => return false,
+        }
+        self.fs.clear_overlay(full.as_str())
+    }
+
+    pub fn read_text(*self, path: str) -> !DriverErr String<> {
+        let full = project.absolute(path)!;
+        self.fs.read_text(full.as_str())! {
+            _ => return error DriverErr.IoFailed,
+        }
     }
 
     pub fn execute(*self, cmd: DriverCommand, input_path: str) -> !DecideAllocErr(alloc) !DriverErr DriverResponse<.A = A, .allocator = alloc> {
@@ -67,7 +108,11 @@ where
         cmd: DriverCommand,
         request: SemanticRequest,
     ) -> !DecideAllocErr(alloc) !DriverErr DriverResponse<.A = A, .allocator = alloc> {
-        let response = semantic.process(cmd, request, self.options.*, .backend = self.backend)!;
+        let req = request;
+        let response = cmd match {
+            .format_cmd or .dump_cmd(.ast) or .dump_cmd(.hir) => process_file(cmd, req.path, .stdout, .vfs = self.fs)!,
+            _ => semantic.process(cmd, req, self.options.*, .backend = self.backend, .vfs = self.fs)!,
+        }
         deliver_domain_alloc<alloc>(DriverErr, self.try_response(response))
     }
 
@@ -88,7 +133,7 @@ where
         input_path: str,
         mode: FormatMode,
     ) -> ![AllocErr, DriverErr] DriverResponse<.A = A, .allocator = alloc> {
-        let response = process_file(cmd, input_path, mode)!;
+        let response = process_file(cmd, input_path, mode, .vfs = self.fs)!;
         self.try_response(response)
     }
 

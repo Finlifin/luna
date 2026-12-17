@@ -24,6 +24,17 @@ struct Project {
     original_files: usize,
 }
 
+fn absolute(path: str) -> !DriverErr String<> {
+    return error DriverErr.InvalidRequest while path.is_empty() or path.contains("\0");
+    if Path.new(path).is_absolute() {
+        return Path.new(path).normalize().into_string();
+    }
+    let cwd = std.env.current_dir()! {
+        _ => return error DriverErr.IoFailed,
+    }
+    cwd.join(path).normalize().into_string()
+}
+
 fn directory(root: str, paths: *Vec<String<>>, depth: usize) -> !DriverErr void {
     return error DriverErr.ManifestError while depth > 128usize;
     let entries = std.fs.read_dir(root)! {
@@ -49,11 +60,11 @@ fn feed(hash: *Blake3Hasher, text: str) {
     hash.write_str(text);
 }
 
-fn overlay(fs: *Vfs<>, entry: str, expr: str, name: *String<>) -> !DriverErr void {
+fn overlay(fs: *Vfs<>, base: *Vfs<>, entry: str, expr: str, name: *String<>) -> !DriverErr void {
     var text = if entry == "<eval>" {
         String<>.new()
     } else {
-        fs.read_text(entry)! {
+        base.read_text(entry)! {
             _ => return error DriverErr.IoFailed,
         }
     }
@@ -79,11 +90,14 @@ fn load_package(
     map: *SourceMap<>,
     strings: *StringPool<>,
     hash: *Blake3Hasher,
+    vfs: ?*Vfs<>,
 ) -> !DriverErr PackageSources {
-    var fs = Vfs<>.new();
+    var scratch = Vfs<>.new();
+    var disk = Vfs<>.new();
+    let base = vfs.unwrap_or(disk.ref);
     let entry = String<>.from_str(pkg.entry_file.as_str());
     if not eval.is_empty() {
-        overlay(fs.ref, entry.as_str(), eval, eval_name)!;
+        overlay(scratch.ref, base, entry.as_str(), eval, eval_name)!;
     }
     var owned = Vec<String<>>.new();
     if single {
@@ -97,6 +111,22 @@ fn load_package(
     for i in 0usize..owned.len() {
         files.push(owned[i].as_str());
     }
+
+    -- Evaluation injects a declaration into its own temporary view.
+    -- Other files still see the resident editor overlays.
+    if not eval.is_empty() {
+        for i in 0usize..files.len() {
+            let path = files.get(i).unwrap();
+            continue while path == entry.as_str();
+            let text = base.read_text(path)! {
+                _ => return error DriverErr.IoFailed,
+            }
+            scratch.set_text(path, text.as_str())! {
+                _ => return error DriverErr.IoFailed,
+            }
+        }
+    }
+    let fs = if eval.is_empty() { base } else { scratch.ref }
     let snap = fs.snapshot(files.as_slice())! {
         _ => return error DriverErr.IoFailed,
     }
@@ -122,10 +152,11 @@ fn load_package(
     }
 }
 
-fn read_project(req: SemanticRequest, opts: SessionOptions, map: *SourceMap<>, strings: *StringPool<>) -> !DriverErr Project {
+fn read_project(req: SemanticRequest, opts: SessionOptions, map: *SourceMap<>, strings: *StringPool<>, .vfs: ?*Vfs<> = null) -> !DriverErr Project {
     let leaf = Path.new(req.path).file_name().unwrap_or("");
     let single = req.path.is_empty() or (leaf.ends_with(".fl") and leaf != "package.fl" and leaf != "umbrella.fl");
-    let path = if req.path.is_empty() { "<eval>" } else { req.path }
+    let resolved = if single and not req.path.is_empty() { absolute(req.path)! } else { String<>.from_str(req.path) }
+    let path = if req.path.is_empty() { "<eval>" } else { resolved.as_str() }
     let sysroot: ?str = if opts.no_sysroot or req.sysroot.is_empty() { null } else { req.sysroot }
     let member: ?str = if req.member.is_empty() { null } else { req.member }
     let graph = resolve_workspace_graph(path, sysroot, .member = member, .workspace_all = opts.workspace_all, .standalone = single)! {
@@ -153,14 +184,14 @@ fn read_project(req: SemanticRequest, opts: SessionOptions, map: *SourceMap<>, s
         let selected = i == graph.primary_index;
         let expr = if selected { req.expression } else { "" }
         let pkg = graph.packages.get_ref(i).unwrap();
-        var input = load_package(pkg, single and selected, expr, name.ref, map, strings, hash.ref)!;
+        var input = load_package(pkg, single and selected, expr, name.ref, map, strings, hash.ref, vfs)!;
         for j in 0usize..graph.sysroot_count {
             let dep = graph.packages.get_ref(j).unwrap();
             continue while i == j or (dep.name.as_str() == "std" and not pkg.is_sysroot.* and not single);
             let alias = strings.intern(dep.name.as_str())! {
                 _ => return error DriverErr.CompilationFailed,
             }
-            input.add_dependency(alias, dep.id.*);
+            input.add_dependency(alias, dep.id.*, .fallback = true);
         }
         inputs.push(input);
     }

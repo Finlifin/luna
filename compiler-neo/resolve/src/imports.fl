@@ -189,25 +189,37 @@ fn apply_import(tree: *ModuleTree<>, item: *Import) -> !ResolveErr bool {
 }
 
 fn link_imports(tree: *ModuleTree<>, pending: Vec<Import>, .standalone: bool = false) -> #emit_diag !ResolveErr void {
-    var work = pending;
+    -- Keep ownership of each path in one table across resolution rounds.
+    -- Only the indices of unresolved paths need to move between queues.
+    var work = Vec<usize>.new();
+    for i in 0usize..pending.len() {
+        work.push(i);
+    }
     while not work.is_empty() {
         let count = work.len();
-        var waiting = Vec<Import>.new();
-        for item in work {
-            let resolved = apply_import(tree, item.ref)! {
+        var waiting = Vec<usize>.new();
+        for k in 0usize..count {
+            let index = work.get(k).unwrap();
+            let item = pending[index];
+            let resolved = apply_import(tree, item)! {
+                .DuplicateName => {
+                    emit_diag(CompilerDiag<>.new(DiagCode.new(4001u16), .error_sev, item.span.*, "import conflicts with an existing binding"))#;
+                    return error ResolveErr.DuplicateName;
+                },
                 .InvalidPath => {
-                    emit_diag(CompilerDiag<>.new(DiagCode.new(4002u16), .error_sev, item.span, "unavailable module in import path"))#;
+                    emit_diag(CompilerDiag<>.new(DiagCode.new(4002u16), .error_sev, item.span.*, "unavailable module in import path"))#;
                     return error ResolveErr.InvalidPath while not standalone;
                     continue;
                 },
             }
             if not resolved {
-                waiting.push(item);
+                waiting.push(index);
             }
         }
         if waiting.len() == count {
-            for unresolved in waiting {
-                emit_diag(CompilerDiag<>.new(DiagCode.new(4005u16), .error_sev, unresolved.span, "unresolved import"))#;
+            for k in 0usize..waiting.len() {
+                let unresolved = pending[waiting.get(k).unwrap()];
+                emit_diag(CompilerDiag<>.new(DiagCode.new(4005u16), .error_sev, unresolved.span.*, "unresolved import"))#;
             }
             return error ResolveErr.MissingImport;
         }

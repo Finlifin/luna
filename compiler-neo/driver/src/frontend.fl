@@ -76,8 +76,11 @@ fn dump(path: str, source: str, stage: DumpStage) -> !DriverErr DriverResponse<>
     DriverResponse<> { exit_code: code, payload: out, sources: map, diagnostics: diagnostics }
 }
 
-fn process_file(cmd: DriverCommand, path: str, mode: FormatMode) -> !DriverErr DriverResponse<> {
-    let source = std.fs.read_to_string(path)! {
+fn process_file(cmd: DriverCommand, path: str, mode: FormatMode, .vfs: ?*vfs_kit.Vfs<> = null) -> !DriverErr DriverResponse<> {
+    var disk = vfs_kit.Vfs<>.new();
+    let fs = vfs.unwrap_or(disk.ref);
+    let full = project.absolute(path)!;
+    let source = fs.read_text(full.as_str())! {
         _ => return error DriverErr.IoFailed,
     }
     cmd match {

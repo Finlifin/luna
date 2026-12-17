@@ -109,11 +109,12 @@ fn process(
     req: SemanticRequest,
     opts: SessionOptions,
     .backend: ?*luna_backend_llvm.LlvmBackend = null,
+    .vfs: ?*vfs_kit.Vfs<> = null,
 ) -> !DriverErr DriverResponse<> {
     var sources = SourceMap<>.new();
     var diags = Vec<CompilerDiag<>>.new();
     var fc = Fcu<>.new(opts.target);
-    let project = read_project(req, opts, sources.ref, fc.ref.strings)!;
+    let project = read_project(req, opts, sources.ref, fc.ref.strings, .vfs = vfs)!;
     let cache = not opts.no_cache and not req.cache_dir.is_empty() and (cmd == .check_cmd or cmd == .inspect_cmd(.verify_insp));
     if cache {
         if cached(opts, req, project.key, cmd)! is hot? do {

@@ -63,7 +63,15 @@ impl Builder {
             self.attach(module, route.file)!;
         }
         for dep in package.dependencies {
-            let (alias, id) = dep;
+            let (alias, id, fallback) = dep;
+            if fallback {
+                let key = ExportSlotKey { module: root, name: alias }
+                if self.tree.implicit_packages.get(key) is old? do {
+                    return error ResolveErr.DuplicateName while old != id;
+                }
+                let _ = self.tree.implicit_packages.insert(key, id);
+                continue;
+            }
             self.bind(root, alias, BindingTarget.package_ref(id), .package)!;
         }
     }
@@ -204,6 +212,10 @@ impl Builder {
             let (start, length) = rel.to_file_range(origin).unwrap_or((origin, 0u32));
             let span = DiagSpan.new(file, start, length, .expansion = rel.expansion_id());
             let result = self.item(input.tree, scope, node, span)! {
+                .DuplicateName => {
+                    emit_diag(CompilerDiag<>.new(DiagCode.new(4001u16), .error_sev, span, "duplicate declaration in this module"))#;
+                    return error ResolveErr.DuplicateName;
+                },
                 .UnknownModule => {
                     emit_diag(CompilerDiag<>.new(DiagCode.new(4002u16), .error_sev, span, "missing module source"))#;
                     return error ResolveErr.UnknownModule while not standalone;
@@ -260,7 +272,13 @@ impl Builder {
         -- a cold build and in any extension of its frozen prefix.
         for index in 0usize..packages.len() {
             let first = self.tree.module_count();
-            self.register(Plan.make(packages[index], ctx.strings)!)!;
+            self.register(Plan.make(packages[index], ctx.strings)!)! {
+                .DuplicateName => {
+                    let span = DiagSpan.new(packages[index].entry.*, 0u32, 0u32);
+                    emit_diag(CompilerDiag<>.new(DiagCode.new(4001u16), .error_sev, span, "duplicate module or dependency name"))#;
+                    return error ResolveErr.DuplicateName;
+                },
+            }
             let end = self.tree.module_count();
             for i in first..end {
                 let meta = self.tree.modules[i].*;
@@ -301,6 +319,10 @@ fn copy_base(base: *PackageSetBase<>) -> ModuleTree<> {
     for i in 0usize..src.roots.len() {
         let id = src.roots.key_at(i).unwrap();
         let _ = out.roots.insert(id, src.roots.get(id).unwrap());
+    }
+    for i in 0usize..src.implicit_packages.len() {
+        let key = src.implicit_packages.key_at(i).unwrap();
+        let _ = out.implicit_packages.insert(key, src.implicit_packages.get(key).unwrap());
     }
     for i in 0usize..src.slots.len() {
         let key = src.slots.key_at(i).unwrap();

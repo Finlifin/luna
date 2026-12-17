@@ -96,6 +96,8 @@ pub struct SessionOptions {
     pub no_sysroot: bool,
     pub jobs: u16,
     pub format: OutputFormat,
+    pub max_diagnostics: usize = usize.MAX,
+    pub no_ansi: bool = false,
 }
 
 derive Clone, Copy, Eq, Debug for SessionOptions;
@@ -156,6 +158,12 @@ where
 -- Borrow CLI strings for the duration of one request. SessionOptions
 -- carries only the scalar settings shared with resident clients.
 pub struct SemanticRequest {
+    pub package: package_options.PackageOptions = package_options.PackageOptions {},
+    pub offset: ?usize = null,
+    pub replacement: str = "",
+    pub write: bool = false,
+    pub file: str = "",
+    pub limit: usize = usize.MAX,
     pub path: str,
     pub sysroot: str = "",
     pub cache_dir: str = "",

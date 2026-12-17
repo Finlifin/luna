@@ -3,7 +3,9 @@
 -}
 pub use engine.{DriverEngine, LockDriftKind}
 pub use frontend.FormatMode;
+pub use json_output.json_quote;
 pub use luna_iir.ArtifactKind;
+pub use package_options.{InitKind, PackageOptions}
 pub use requests.{
     DriverCommand,
     DriverErr,
@@ -17,6 +19,7 @@ pub use requests.{
     SemanticRequest,
     SessionOptions,
 }
+pub use rpc_json.Json;
 
 use hir_units;
 use layer_tests;
@@ -29,4 +32,5 @@ use acceptance;
 use codegen_cache;
 use native_tests;
 use negative_tests;
+use overlay_tests;
 use semantic;

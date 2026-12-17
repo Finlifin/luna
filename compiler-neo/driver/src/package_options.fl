@@ -1,0 +1,24 @@
+use std.prelude.*;
+
+pub enum InitKind {
+    library,
+    binary,
+    umbrella,
+}
+
+derive Clone, Copy, Eq, Debug for InitKind;
+
+pub struct PackageOptions {
+    pub kind: InitKind = .library,
+    pub name: str = "",
+    pub namespace: str = "local",
+    pub dependency: str = "",
+    pub alias: str = "",
+    pub dev: bool = false,
+    pub version: str = "",
+    pub depth: ?usize = null,
+    pub duplicates: bool = false,
+    pub check: bool = false,
+}
+
+derive Clone, Copy for PackageOptions;
