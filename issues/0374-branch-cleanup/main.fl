@@ -1,0 +1,34 @@
+use std.prelude.*;
+
+enum ReadErr {
+    Missing(u32),
+    Empty(u32),
+}
+
+derive Clone, Copy, Debug, Eq for ReadErr;
+
+struct Payload {
+    atoms: Vec<u32>,
+    values: Vec<u32>,
+}
+
+fn parse(k: u32) -> !ReadErr Payload {
+    return error ReadErr.Missing(1u32) while k == 0u32;
+    return error ReadErr.Empty(2u32) while k == 1u32;
+    Payload { atoms: Vec<u32>.new(), values: Vec<u32>.new() }
+}
+
+fn read(k: u32) {
+    let value = parse(k);
+    k match {
+        0u32 => std.panic.assert(value matches error ReadErr.Missing(_)),
+        1u32 => std.panic.assert(value matches error ReadErr.Empty(_)),
+        _ => std.panic.assert(value.unwrap().atoms.is_empty()),
+    }
+}
+
+test branch_cleanup {
+    read(0u32);
+    read(1u32);
+    read(2u32);
+}
