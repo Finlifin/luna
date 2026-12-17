@@ -220,7 +220,12 @@ pub struct ErrorTransfer {
 
 derive Clone, Copy, Eq, Debug for ErrorTransfer;
 
+-- source is evaluated exactly once. checked observes its discriminant,
+-- success is only evaluated on the non-error edge.
 pub struct Catch {
+    pub checked: IirInstId,
+    pub success: IirInstId,
+    pub propagates: bool,
     pub source: IirInstId,
     pub handlers: InstList,
     pub patterns: ExtraSlice,

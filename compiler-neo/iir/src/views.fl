@@ -331,7 +331,7 @@ impl Reader {
             26u8 => n <= 1usize,
             27u8 or 28u8 or 43u8 or 45u8 or 49u8 or 60u8 or 61u8 or 65u8 or 73u8 => n == 1usize,
             29u8 or 31u8..=33u8 or 38u8 or 39u8 or 81u8 => index,
-            30u8 or 42u8 or 68u8..=70u8 or 72u8 => n >= 1usize,
+            30u8 or 42u8 or 69u8..=70u8 or 72u8 => n >= 1usize,
             74u8 => n >= 2usize and m < n,
             34u8 or 35u8 or 37u8 => true,
             36u8 => index and (m == 1usize or self.packed().is_some()),
@@ -341,7 +341,8 @@ impl Reader {
             56u8 => n == 3usize,
             20u8 or 58u8 => n >= 1usize and index,
             59u8 => n >= 2usize,
-            67u8 => n == 1usize and m >= 2usize and self.aux(0usize) <= 3u32,
+            67u8 => n == 1usize and m == 2usize and self.aux(0usize) <= 3u32 and self.aux(1usize) <= 2u32,
+            68u8 => n >= 3usize and ((m == 1usize and self.aux(0usize) == 0u32 and n == 3usize) or (m >= 4usize and self.aux(0usize) == 1u32)),
             71u8 => m >= 2usize and index and self.aux(1usize) <= 3u32,
             75u8
             or 76u8
@@ -506,7 +507,16 @@ fn payload(r: Reader, comptime tag: Symbol) -> IirInstViewPayload(tag) {
         tag == .bit_assign or tag == .bit_update => BitStore { local: r.local(), source: r.last(), selections: r.parts.aux },
         tag == .bit_write_ptr => BitWrite { pointer: r.first(), source: r.last(), selections: r.parts.aux },
         tag == .error_wrap => ErrorTransfer { kind: r.error_kind(), source: r.first(), conversion: r.aux(1usize) },
-        tag == .error_elim => Catch { source: r.first(), handlers: r.parts.inputs.tail(), patterns: r.parts.aux },
+        tag
+            == .error_elim =>
+            Catch {
+                source: r.first(),
+                checked: r.child(1usize).unwrap(),
+                success: r.child(2usize).unwrap(),
+                propagates: r.aux(0usize) == 0u32,
+                handlers: r.parts.inputs.tail().tail().tail(),
+                patterns: r.parts.aux,
+            },
         tag == .effect_computation
             or tag == .effect_run
             or tag == .effect_handle => Handler { computation: r.first(), handlers: r.parts.inputs.tail(), slots: r.parts.aux },

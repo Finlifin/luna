@@ -184,12 +184,35 @@ pub fn verify_iir_unit(
             .error_wrap(transfer) => {
                 let source = pool.tag_of(unit.ty_of(transfer.source).unwrap().term());
                 return error IirVerifyErr.ErrorEffectAbiMismatch while source == RawTermTag.EFFECT_QUALIFIED or tag == RawTermTag.EFFECT_QUALIFIED;
-                return error IirVerifyErr.ErrorEffectAbiMismatch while transfer.kind == .error_check and ty != TermId.TY_BOOL;
-                return error IirVerifyErr.ErrorEffectAbiMismatch while transfer.kind == .error_new and tag != RawTermTag.ERROR_QUALIFIED;
+                let compatible = transfer.kind match {
+                    .error_check => source == RawTermTag.ERROR_QUALIFIED and ty == TermId.TY_BOOL and env.is_empty(),
+                    .error_payload => {
+                        let target = unit.ty_of(transfer.source).unwrap().term();
+                        source == RawTermTag.ERROR_QUALIFIED
+                            and pool.extra_word(target, 0usize) == ty.raw_u32()
+                            and unit.env_of(transfer.source) == env
+                    },
+                    .error_new => tag == RawTermTag.ERROR_QUALIFIED and transfer.conversion == 1u32,
+                    .error_coerce =>
+                        tag == RawTermTag.ERROR_QUALIFIED
+                            and ((transfer.conversion == 0u32
+                                and pool.extra_word(ty, 0usize) == unit.ty_of(transfer.source).unwrap().term().raw_u32())
+                                or (transfer.conversion == 2u32 and source == RawTermTag.ERROR_QUALIFIED)),
+                }
+                return error IirVerifyErr.ErrorEffectAbiMismatch while not compatible;
             },
             .error_elim(site) => {
                 let source = unit.ty_of(site.source).unwrap().term();
                 return error IirVerifyErr.ErrorEffectAbiMismatch while pool.tag_of(source) != RawTermTag.ERROR_QUALIFIED;
+                let check = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: site.checked }
+                let success = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: site.success }
+                let .error_wrap(a) = check else { return error IirVerifyErr.ErrorEffectAbiMismatch; }
+                let .error_wrap(b) = success else { return error IirVerifyErr.ErrorEffectAbiMismatch; }
+                return error IirVerifyErr.ErrorEffectAbiMismatch while a.source != site.source
+                    or b.source != site.source
+                    or a.kind != .error_check
+                    or b.kind != .error_payload;
+                return error IirVerifyErr.ErrorEffectAbiMismatch while site.propagates and unit.ty_of(site.success).unwrap().term() != ty;
             },
             .effect_request(_) => return error IirVerifyErr.ErrorEffectAbiMismatch while tag == RawTermTag.EFFECT_QUALIFIED,
             .drop_call(site) or .drop_trait_object(site) => {

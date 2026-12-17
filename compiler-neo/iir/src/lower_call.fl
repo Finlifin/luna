@@ -6,7 +6,7 @@
 use lower.{Frame, Lower, Packet}
 use luna_base.{DeclId, ExtraSlice}
 use luna_body_ir.{BodyExprView, CallExpr, ClosureExpr, EffectExpr, ErrorExpr, ExprId, MatchPlanIdx, PatId, WitnessCall}
-use luna_pool.{RuntimeEnvId, TermId, TypeRef}
+use luna_pool.{RawTermTag, RuntimeEnvId, TermId, TypeId, TypeRef}
 use pipeline.IirVerifyErr;
 use std.prelude.*;
 use unit.{IirInstId, RawIirOp}
@@ -181,6 +181,27 @@ impl:calls Lower {
         self.emit(f, RawIirOp.CLOSURE, p.ref)
     }
 
+    fn error_edges(*self, f: Frame, p: *Packet, source: ExprId) -> !IirVerifyErr void {
+        let id = self.visit(source)!;
+        let unit = self.out.*;
+        let pool = self.fc.*.pool;
+        let result = unit.ty_of(id).unwrap().term();
+        return error IirVerifyErr.ErrorEffectAbiMismatch while pool.tag_of(result) != RawTermTag.ERROR_QUALIFIED;
+        let word = pool.extra_word(result, 0usize).ok_or(IirVerifyErr.MalformedTypeRef)!;
+        let success = TermId.from_raw(word).ok_or(IirVerifyErr.MalformedTypeRef)!;
+        let yes = TypeId.from_term(pool, success).ok_or(IirVerifyErr.MalformedTypeRef)!;
+        let boolean = TypeId.from_term(pool, TermId.TY_BOOL).unwrap();
+        let env = unit.env_of(id).unwrap();
+        let edges = [id];
+        let check = [1u32, 0u32];
+        let payload = [2u32, 0u32];
+        p.push(id);
+        let a = unit.encode(edges.as_slice(), check.as_slice());
+        p.push(unit.append(RawIirOp.ERROR_WRAP, a, boolean, RuntimeEnvId.EMPTY, f.span));
+        let b = unit.encode(edges.as_slice(), payload.as_slice());
+        p.push(unit.append(RawIirOp.ERROR_WRAP, b, yes, env, f.span));
+    }
+
     fn error_op(*self, f: Frame, op: ErrorExpr) -> !IirVerifyErr IirInstId {
         var p = Packet.new();
         let kind = op match {
@@ -191,12 +212,12 @@ impl:calls Lower {
                 RawIirOp.ERROR_WRAP
             },
             .propagate(source) => {
-                p.push(self.visit(source)!);
+                self.error_edges(f, p.ref, source)!;
                 p.word(0u32);
                 RawIirOp.ERROR_ELIM
             },
             .handle { value, pre, before, post, after, handlers } => {
-                p.push(self.visit(value)!);
+                self.error_edges(f, p.ref, value)!;
                 p.word(1u32);
                 p.word(pat_word(pre));
                 p.word(pat_word(post));
