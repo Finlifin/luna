@@ -130,6 +130,11 @@ impl BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
         let idx = self.body.locals.len();
         return error BodyErr.IndexOverflow while idx >= u32.MAX.as(usize) or (local.is_param and self.body.param_count.* == u16.MAX);
         self.body.locals.push(local)!;
+        if local.ty.core == TermId.TY_STR {
+            var flags = self.body.flags.*;
+            flags.mentions_str = true;
+            self.body.flags.* = flags;
+        }
         if local.is_param {
             self.body.param_count.* += 1u16;
         }

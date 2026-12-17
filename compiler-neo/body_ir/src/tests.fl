@@ -788,3 +788,16 @@ test projections_validate_constant_domains_before_materialization {
             );
     }
 }
+
+test text_gate_tracks_parameter_and_expression_types_across_rollback {
+    var b = BodyIrBuilder<>.new(owner());
+    let mark = b.checkpoint();
+    let ty = TypeRef.pure_core(TermId.TY_STR);
+    let _ =
+        b.push_local(LocalMeta { name: SymId.EMPTY, ty: ty, is_mutable: false, is_env_param: false, is_comptime: false, is_param: true }).unwrap();
+    std.panic.assert(b.body.flags.mentions_str);
+    b.rollback(mark);
+    std.panic.assert(not b.body.flags.mentions_str);
+    let _ = b.push_expr(RawOp.UNSAFE_SCOPE, 0u64, ty);
+    std.panic.assert(b.body.flags.mentions_str and b.body.flags.has_unsafe);
+}

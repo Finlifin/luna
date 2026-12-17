@@ -346,9 +346,9 @@ where
         self.spans.try_push(span)!;
         var flags = self.flags.*;
         flags.has_runtime_envs = dense;
+        flags.mentions_str = flags.mentions_str or ty.core == TermId.TY_STR or op == RawOp.LIT_STR;
         when {
             op == RawOp.LOOP => flags.has_loops = true,
-            op == RawOp.LIT_STR => flags.mentions_str = true,
             op == RawOp.UNSAFE_SCOPE => flags.has_unsafe = true,
             op == RawOp.RESIDUAL_COMPTIME => flags.has_residual_comptime = true,
             op == RawOp.INLINE_CONTROL => flags.has_inline_control = true,
