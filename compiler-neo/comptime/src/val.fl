@@ -110,4 +110,83 @@ impl ComptimeVal {
         return null while not self.is_arena_handle();
         self.bits'bitvec[3..35].as(u32)
     }
+
+    pure fn imm(sub: u4, payload: u64) -> Self {
+        Self { bits: payload * 128u64 + sub.as(u64) * 8u64 + 1u64 }
+    }
+
+    pub pure fn payload(self) -> u64 = self.bits'bitvec[7..64].as(u64);
+
+    pub pure fn from_i64(n: i64, .size: bool = false) -> ?Self {
+        return null while n < -72057594037927936i64 or n >= 72057594037927936i64;
+        let sub = if size { Self.IMM_ISIZE_SMALL } else { Self.IMM_I64_SMALL }
+        Self.imm(sub, n'bitvec[0..57].as(u64))
+    }
+
+    pub pure fn as_i64(self) -> ?i64 {
+        let sub? = self.imm_subtag() else { return null; }
+        return null while sub != Self.IMM_I64_SMALL and sub != Self.IMM_ISIZE_SMALL;
+        let n = self.payload().as(i64);
+        if n >= 72057594037927936i64 { n - 144115188075855872i64 } else { n }
+    }
+
+    pub pure fn from_u64(n: u64, .size: bool = false) -> ?Self {
+        return null while n >= 144115188075855872u64;
+        Self.imm(if size { Self.IMM_USIZE_SMALL } else { Self.IMM_U64_SMALL }, n)
+    }
+
+    pub pure fn as_u64(self) -> ?u64 {
+        let sub? = self.imm_subtag() else { return null; }
+        return null while sub != Self.IMM_U64_SMALL and sub != Self.IMM_USIZE_SMALL;
+        self.payload()
+    }
+
+    pub pure fn from_narrow(kind: u8, raw: u32) -> ?Self {
+        return null while kind > 8u8;
+        Self.imm(Self.IMM_NARROW, kind.as(u64) * 4294967296u64 + raw.as(u64))
+    }
+
+    pub pure fn narrow_kind(self) -> ?u8 {
+        return null while self.imm_subtag() != Self.IMM_NARROW;
+        self.bits'bitvec[39..43].as(u8)
+    }
+
+    pub pure fn raw32(self) -> u32 = self.bits'bitvec[7..39].as(u32);
+
+    pub pure fn from_char(scalar: u32) -> ?Self {
+        return null while scalar > 0x10FFFFu32 or (scalar >= 0xD800u32 and scalar <= 0xDFFFu32);
+        Self.imm(Self.IMM_CHAR, scalar.as(u64))
+    }
+
+    pub pure fn as_char(self) -> ?u32 {
+        return null while self.imm_subtag() != Self.IMM_CHAR;
+        self.raw32()
+    }
+
+    pub pure fn from_code(handle: u32) -> Self = Self.imm(Self.IMM_CODE, handle.as(u64));
+
+    pub pure fn as_code(self) -> ?u32 {
+        return null while self.imm_subtag() != Self.IMM_CODE;
+        self.raw32()
+    }
+
+    pub pure fn from_abstract_param(id: u32) -> Self = Self.imm(Self.IMM_ABSTRACT_PARAM, id.as(u64));
+
+    pub pure fn as_abstract_param(self) -> ?u32 {
+        return null while self.imm_subtag() != Self.IMM_ABSTRACT_PARAM;
+        self.raw32()
+    }
+
+    pub pure fn from_f64_bits(bits: u64) -> ?Self {
+        let rotated = Self { bits: bits.rotate_left(4u32) }
+        return rotated while rotated.is_rotated_f64();
+        return null while bits % 128u64 != 0u64;
+        Self.imm(Self.IMM_F64, bits / 128u64)
+    }
+
+    pub pure fn as_f64_bits(self) -> ?u64 {
+        return self.bits.rotate_right(4u32) while self.is_rotated_f64();
+        return null while self.imm_subtag() != Self.IMM_F64;
+        self.payload() * 128u64
+    }
 }
