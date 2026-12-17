@@ -18,6 +18,7 @@ pub use unit.{
     BehaviorAttributes,
     CallConv,
     FunctionLinkAttrs,
+    IirHotRow,
     IirInstId,
     IirInstView,
     IirInstViewPayload,

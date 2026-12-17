@@ -11,6 +11,7 @@
     - 分离 Stage-5 `header_hash` 与 `body_hash` 并在 `is_transparent_body` 标记不透明/透明体分流。
 -}
 use luna_base.{DeclId, Digest128, ExtraSlice, FnModifiers, ItemRelSpan, ModuleId, PackageId, SymId, Visibility}
+use soa_kit.{SoaRecord, SoaVec}
 use source_map.FileId;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
@@ -284,6 +285,20 @@ pub struct HirOwnerRecord {
 
 derive Clone, Copy, Eq, Debug for HirOwnerRecord;
 
+pub struct HirExprRow {
+    pub tag: HirExprTag,
+    pub data: u64,
+}
+
+derive Clone, Copy, Eq, Debug, SoaRecord for HirExprRow;
+
+pub struct HirPatRow {
+    pub tag: HirPatTag,
+    pub data: u64,
+}
+
+derive Clone, Copy, Eq, Debug, SoaRecord for HirPatRow;
+
 pub struct FileHir
 where
     .A: Type = DefaultAllocator,
@@ -294,10 +309,8 @@ where
     pub file: FileId,
     pub module: ModuleId,
     owners: Vec<HirOwnerRecord, .A = A, .allocator = allocator>,
-    expr_tags: Vec<HirExprTag, .A = A, .allocator = allocator>,
-    expr_data: Vec<u64, .A = A, .allocator = allocator>,
-    pat_tags: Vec<HirPatTag, .A = A, .allocator = allocator>,
-    pat_data: Vec<u64, .A = A, .allocator = allocator>,
+    exprs: SoaVec<HirExprRow, .A = A, .allocator = allocator>,
+    pats: SoaVec<HirPatRow, .A = A, .allocator = allocator>,
     extra: Vec<u32, .A = A, .allocator = allocator>,
     expr_spans: Vec<ItemRelSpan, .A = A, .allocator = allocator>,
     pat_spans: Vec<ItemRelSpan, .A = A, .allocator = allocator>,
@@ -313,16 +326,18 @@ where
         self.owners.buffer()
     }
 
+    pub spec fn exprs_view(*self) -> MemoryView {
+        self.exprs.buffer()
+    }
+
     pub fn new(pkg: PackageId, file: FileId, module: ModuleId) -> Self {
         Self {
             pkg: pkg,
             file: file,
             module: module,
             owners: Vec<HirOwnerRecord, .A = A, .allocator = alloc>.new(),
-            expr_tags: Vec<HirExprTag, .A = A, .allocator = alloc>.new(),
-            expr_data: Vec<u64, .A = A, .allocator = alloc>.new(),
-            pat_tags: Vec<HirPatTag, .A = A, .allocator = alloc>.new(),
-            pat_data: Vec<u64, .A = A, .allocator = alloc>.new(),
+            exprs: SoaVec<HirExprRow, .A = A, .allocator = alloc>.new(),
+            pats: SoaVec<HirPatRow, .A = A, .allocator = alloc>.new(),
             extra: Vec<u32, .A = A, .allocator = alloc>.new(),
             expr_spans: Vec<ItemRelSpan, .A = A, .allocator = alloc>.new(),
             pat_spans: Vec<ItemRelSpan, .A = A, .allocator = alloc>.new(),
@@ -330,9 +345,10 @@ where
     }
 
     pub fn owner_count(*self) -> usize = self.owners.len();
-    pub fn expr_count(*self) -> usize = self.expr_tags.len();
-    pub fn expr_tag(*self, id: HirExprId) -> ?HirExprTag = self.expr_tags.get(id.index());
-    pub fn expr_raw_data(*self, id: HirExprId) -> ?u64 = self.expr_data.get(id.index());
+    pub fn expr_count(*self) -> usize = self.exprs.len();
+    pub fn expr_tags_slice(*self) -> &self.exprs_view() Slice<HirExprTag> = self.exprs.col(.tag);
+    pub fn expr_tag(*self, id: HirExprId) -> ?HirExprTag = self.exprs.col_get(.tag, id.index());
+    pub fn expr_raw_data(*self, id: HirExprId) -> ?u64 = self.exprs.col_get(.data, id.index());
     pub fn owners_slice(*self) -> &self.owners_view() Slice<HirOwnerRecord> = self.owners.as_slice();
 
     pub fn try_push_expr(*self, tag: HirExprTag, data: u64, span: ItemRelSpan) -> !AllocErr HirExprId
@@ -341,14 +357,18 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.expr_tags.buffer(), self.expr_data.buffer(), self.expr_spans.buffer(), .heap)
+                and kill(self.exprs.buffer(), self.expr_spans.buffer(), .heap)
                 and system(),
     {
-        let idx = self.expr_tags.len();
+        let idx = self.exprs.len();
         let id? = HirExprId.new(idx.as(u32)) else { return error AllocErr.OutOfMemory; }
-        self.expr_tags.try_push(tag)!;
-        self.expr_data.try_push(data)!;
-        self.expr_spans.try_push(span)!;
+        self.exprs.try_push(HirExprRow { tag: tag, data: data })!;
+        self.expr_spans.try_push(span)! {
+            _ as e => {
+                self.exprs.truncate(idx);
+                return error e;
+            },
+        }
         id
     }
 
@@ -358,7 +378,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.expr_tags.buffer(), self.expr_data.buffer(), self.expr_spans.buffer(), .heap)
+                and kill(self.exprs.buffer(), self.expr_spans.buffer(), .heap)
                 and system(),
     {
         deliver_alloc<alloc>(self.try_push_expr(tag, data, span))

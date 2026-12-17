@@ -20,6 +20,7 @@ pub const PACKAGE = {
         luna_resolution: { path: "../resolution" },
         luna_verify: { path: "../verify" },
         graph_kit: { path: "../../packages/graph_kit" },
+        soa_kit: { path: "../../packages/soa_kit" },
         ordered_map: { path: "../../packages/ordered_map" },
     },
 }

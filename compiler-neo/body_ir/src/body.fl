@@ -11,6 +11,7 @@ use body_ids.{BodyFlags, ExprId, LocalIdx, MatchPlanIdx, PatId, RawOp, RawPatOp,
 use builtin.fmt.ByteWriter;
 use luna_base.{DeclId, ExtraSlice, ItemRelSpan, StagePhase, SymId}
 use luna_pool.{EnvDeliverySource, RuntimeEnvId, SemanticPool, TermId, TypeRef}
+use soa_kit.{SoaRecord, SoaVec}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 
@@ -163,14 +164,20 @@ impl BodyContracts {
     }
 }
 
+pub struct PatHotRow {
+    pub op: RawPatOp,
+    pub data: u64,
+}
+
+derive Clone, Copy, Eq, Debug, SoaRecord for PatHotRow;
+
 pub struct PatternStore
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    pub ops: Vec<RawPatOp, .A = A, .allocator = allocator>,
-    pub data: Vec<u64, .A = A, .allocator = allocator>,
+    pub hot: SoaVec<PatHotRow, .A = A, .allocator = allocator>,
     pub extra: Vec<u32, .A = A, .allocator = allocator>,
     pub spans: Vec<ItemRelSpan, .A = A, .allocator = allocator>,
 }
@@ -183,13 +190,20 @@ where
 {
     pub fn new() -> Self {
         Self {
-            ops: Vec<RawPatOp, .A = A, .allocator = alloc>.new(),
-            data: Vec<u64, .A = A, .allocator = alloc>.new(),
+            hot: SoaVec<PatHotRow, .A = A, .allocator = alloc>.new(),
             extra: Vec<u32, .A = A, .allocator = alloc>.new(),
             spans: Vec<ItemRelSpan, .A = A, .allocator = alloc>.new(),
         }
     }
 }
+
+pub struct BodyHotRow {
+    pub op: RawOp,
+    pub data: u64,
+    pub core_ty: TermId,
+}
+
+derive Clone, Copy, Eq, Debug, SoaRecord for BodyHotRow;
 
 pub struct BodyMark {
     pub expr_len: usize,
@@ -212,9 +226,12 @@ where
     pub root: ?ExprId,
     pub param_count: u16,
     pub env_param_count: u16,
-    ops: Vec<RawOp, .A = A, .allocator = allocator>,
-    data: Vec<u64, .A = A, .allocator = allocator>,
-    tys: TypeRefColumn<.A = A, .allocator = allocator>,
+
+    -- 单块热区 SoA（ops 1B + data 8B + core_ty 4B，恒定 24B 描述符 + 原子截断）
+    hot: SoaVec<BodyHotRow, .A = A, .allocator = allocator>,
+
+    -- 懒分配 RuntimeEnv 列：!has_runtime_envs 时占 0 字节
+    envs: Vec<RuntimeEnvId, .A = A, .allocator = allocator>,
     extra: Vec<u32, .A = A, .allocator = allocator>,
     patterns: PatternStore<.A = A, .allocator = allocator>,
     locals: Vec<LocalMeta, .A = A, .allocator = allocator>,
@@ -232,6 +249,10 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    pub spec fn hot_view(*self) -> MemoryView {
+        self.hot.buffer()
+    }
+
     pub fn new(owner: DeclId) -> Self {
         Self {
             owner: owner,
@@ -239,9 +260,8 @@ where
             root: null,
             param_count: 0u16,
             env_param_count: 0u16,
-            ops: Vec<RawOp, .A = A, .allocator = alloc>.new(),
-            data: Vec<u64, .A = A, .allocator = alloc>.new(),
-            tys: TypeRefColumn<.A = A, .allocator = alloc>.new(),
+            hot: SoaVec<BodyHotRow, .A = A, .allocator = alloc>.new(),
+            envs: Vec<RuntimeEnvId, .A = A, .allocator = alloc>.new(),
             extra: Vec<u32, .A = A, .allocator = alloc>.new(),
             patterns: PatternStore<.A = A, .allocator = alloc>.new(),
             locals: Vec<LocalMeta, .A = A, .allocator = alloc>.new(),
@@ -254,17 +274,25 @@ where
         }
     }
 
-    pub fn expr_count(*self) -> usize = self.ops.len();
-    pub fn op_of(*self, id: ExprId) -> ?RawOp = self.ops.get(id.index());
-    pub fn raw_data_of(*self, id: ExprId) -> ?u64 = self.data.get(id.index());
-    pub fn ty_of(*self, id: ExprId) -> ?TypeRef = self.tys.get(id.index());
+    pub fn expr_count(*self) -> usize = self.hot.len();
+    pub fn ops_slice(*self) -> &self.hot_view() Slice<RawOp> = self.hot.col(.op);
+    pub fn op_of(*self, id: ExprId) -> ?RawOp = self.hot.col_get(.op, id.index());
+    pub fn raw_data_of(*self, id: ExprId) -> ?u64 = self.hot.col_get(.data, id.index());
+
+    pub fn ty_of(*self, id: ExprId) -> ?TypeRef {
+        let idx = id.index();
+        let core? = self.hot.col_get(.core_ty, idx) else { return null; }
+        let env = if self.envs.len() > idx { self.envs.get(idx).unwrap_or(RuntimeEnvId.EMPTY) } else { RuntimeEnvId.EMPTY }
+        TypeRef.with_env(core, env)
+    }
+
     pub fn witness_of(*self, idx: WitnessIdx) -> ?BodyWitnessRecord = self.witnesses.get(idx.index());
 
     pub fn checkpoint(*self) -> BodyMark {
         BodyMark {
-            expr_len: self.ops.len(),
+            expr_len: self.hot.len(),
             extra_len: self.extra.len(),
-            pat_len: self.patterns.ops.len(),
+            pat_len: self.patterns.hot.len(),
             local_len: self.locals.len(),
             witness_len: self.witnesses.len(),
         }
@@ -272,14 +300,11 @@ where
 
     pub spec fn state_view(*self) -> MemoryView {
         union_view(
-            self.ops.buffer(),
-            self.data.buffer(),
-            self.tys.cores.buffer(),
-            self.tys.envs.buffer(),
+            self.hot.buffer(),
+            self.envs.buffer(),
             self.spans.buffer(),
             self.extra.buffer(),
-            self.patterns.ops.buffer(),
-            self.patterns.data.buffer(),
+            self.patterns.hot.buffer(),
             self.patterns.spans.buffer(),
             self.locals.buffer(),
             self.witnesses.buffer(),
@@ -290,13 +315,13 @@ where
     where
         outcomes modify(self) and kill(self.state_view()) and read(.heap) and write(.heap) and kill(.heap) and system(),
     {
-        self.ops.truncate(mark.expr_len);
-        self.data.truncate(mark.expr_len);
-        self.tys.truncate(mark.expr_len);
+        self.hot.truncate(mark.expr_len);
+        if self.envs.len() > mark.expr_len {
+            self.envs.truncate(mark.expr_len);
+        }
         self.spans.truncate(mark.expr_len);
         self.extra.truncate(mark.extra_len);
-        self.patterns.ops.truncate(mark.pat_len);
-        self.patterns.data.truncate(mark.pat_len);
+        self.patterns.hot.truncate(mark.pat_len);
         self.patterns.spans.truncate(mark.pat_len);
         self.locals.truncate(mark.local_len);
         self.witnesses.truncate(mark.witness_len);
@@ -308,19 +333,26 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.ops.buffer(), self.data.buffer(), self.tys.cores.buffer(), self.tys.envs.buffer(), self.spans.buffer(), .heap)
+                and kill(self.hot.buffer(), self.envs.buffer(), self.spans.buffer(), .heap)
                 and system(),
     {
-        let idx = self.ops.len();
+        let idx = self.hot.len();
         let id? = ExprId.new(idx.as(u32)) else { return error AllocErr.OutOfMemory; }
         if ty.has_runtime_env() {
             var f = self.flags.*;
             f.has_runtime_envs = true;
             self.flags.* = f;
+            if self.envs.len() == 0usize {
+                self.envs.try_reserve(idx + 1usize)!;
+                for _ in 0usize..idx {
+                    self.envs.try_push(RuntimeEnvId.EMPTY)!;
+                }
+            }
         }
-        self.ops.try_push(op)!;
-        self.data.try_push(data)!;
-        self.tys.try_push(ty)!;
+        self.hot.try_push(BodyHotRow { op: op, data: data, core_ty: ty.core })!;
+        if self.envs.len() > 0usize {
+            self.envs.try_push(ty.env)!;
+        }
         self.spans.try_push(span)!;
         id
     }
@@ -331,14 +363,14 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.ops.buffer(), self.data.buffer(), self.tys.cores.buffer(), self.tys.envs.buffer(), self.spans.buffer(), .heap)
+                and kill(self.hot.buffer(), self.envs.buffer(), self.spans.buffer(), .heap)
                 and system(),
     {
         deliver_alloc<alloc>(self.try_push_expr(op, data, ty, span))
     }
 
     pub fn estimated_bytes(*self) -> usize {
-        (self.ops.len() * 21usize) + (self.extra.len() * 4usize) + (self.locals.len() * 24usize)
+        (self.hot.len() * 21usize) + (self.extra.len() * 4usize) + (self.locals.len() * 24usize)
     }
 }
 

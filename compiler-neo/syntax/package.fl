@@ -17,6 +17,7 @@ pub const PACKAGE = {
         luna_base: { path: "../base" },
         luna_lex: { path: "../lex" },
         source_map: { path: "../../packages/source_map" },
+        soa_kit: { path: "../../packages/soa_kit" },
         pretty_print: { path: "../../packages/pretty_print" },
     },
 }

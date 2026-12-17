@@ -12,6 +12,7 @@ use luna_base.{DeclId, Digest128, Digest256, ItemRelSpan, ModuleId, PackageId, S
 use luna_body_ir.{CompactMatchPlan, PatternStore}
 use luna_pool.TermId;
 use luna_verify.CleanupSite;
+use soa_kit.{SoaRecord, SoaVec}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 use std.sync.{Send, Sync}
@@ -159,6 +160,14 @@ pub struct IirParam {
 
 derive Clone, Copy, Debug for IirParam;
 
+pub struct IirHotRow {
+    pub op: RawIirOp,
+    pub data: u64,
+    pub ty: TermId,
+}
+
+derive Clone, Copy, Eq, Debug, SoaRecord for IirHotRow;
+
 pub struct IirUnit
 where
     .A: Type = DefaultAllocator,
@@ -179,9 +188,7 @@ where
     pub link_attrs: FunctionLinkAttrs,
     pub root: ?IirInstId,
     pub params: Vec<IirParam, .A = A, .allocator = allocator>,
-    ops: Vec<RawIirOp, .A = A, .allocator = allocator>,
-    data: Vec<u64, .A = A, .allocator = allocator>,
-    tys: Vec<TermId, .A = A, .allocator = allocator>,
+    hot: SoaVec<IirHotRow, .A = A, .allocator = allocator>,
     extra: Vec<u32, .A = A, .allocator = allocator>,
     patterns: PatternStore<.A = A, .allocator = allocator>,
     match_plans: Vec<CompactMatchPlan, .A = A, .allocator = allocator>,
@@ -198,10 +205,15 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn inst_count(*self) -> usize = self.ops.len();
-    pub fn op_of(*self, id: IirInstId) -> ?RawIirOp = self.ops.get(id.index());
-    pub fn raw_data_of(*self, id: IirInstId) -> ?u64 = self.data.get(id.index());
-    pub fn ty_of(*self, id: IirInstId) -> ?TermId = self.tys.get(id.index());
+    pub spec fn hot_view(*self) -> MemoryView {
+        self.hot.buffer()
+    }
+
+    pub fn inst_count(*self) -> usize = self.hot.len();
+    pub fn ops_slice(*self) -> &self.hot_view() Slice<RawIirOp> = self.hot.col(.op);
+    pub fn op_of(*self, id: IirInstId) -> ?RawIirOp = self.hot.col_get(.op, id.index());
+    pub fn raw_data_of(*self, id: IirInstId) -> ?u64 = self.hot.col_get(.data, id.index());
+    pub fn ty_of(*self, id: IirInstId) -> ?TermId = self.hot.col_get(.ty, id.index());
 }
 
 pub enum IirInstViewTag {

@@ -3,7 +3,7 @@
 -}
 pub use bytes.{AsciiByte, is_ascii_ident_continue, is_ascii_ident_start, is_ascii_ws}
 pub use errors.LexErr;
-pub use stream.{LexMode, TokenStream, tokenize_file}
+pub use stream.{LexMode, TokenHotRow, TokenStream, TokenTriviaRangeRow, tokenize_file}
 pub use token.{TokenId, TokenKind, lookup_keyword}
 pub use trivia.{TriviaKind, TriviaPiece}
 
