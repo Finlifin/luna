@@ -1,0 +1,25 @@
+use std.prelude.*;
+
+pub enum FirstErr {
+    Invalid,
+}
+
+pub enum SecondErr {
+    Missing(u32),
+}
+
+fn choose(ok: bool) -> ![FirstErr, SecondErr] bool {
+    if ok { error FirstErr.Invalid } else { error SecondErr.Missing(3u32) }
+}
+
+fn forward(ok: bool) -> ![FirstErr, SecondErr] bool {
+    let r = choose(ok)! {
+        e => return error e,
+    }
+    r
+}
+
+test forward_combined {
+    std.panic.assert(forward(true) matches error FirstErr.Invalid);
+    std.panic.assert(forward(false) matches error SecondErr.Missing(3u32));
+}
