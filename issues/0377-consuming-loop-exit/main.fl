@@ -1,0 +1,38 @@
+use std.prelude.*;
+
+struct Item {
+    path: Vec<u32>,
+}
+
+enum VisitErr {
+    Conflict,
+}
+
+fn visit(items: Vec<Item>) -> !VisitErr void {
+    var pending = items;
+    while not pending.is_empty() {
+        let count = pending.len();
+        var rest = Vec<Item>.new();
+        for item in pending {
+            if item.path.get(0usize) == 1u32 {
+                return error VisitErr.Conflict;
+            }
+            rest.push(item);
+        }
+        return while rest.len() == count;
+        pending = rest;
+    }
+}
+
+pub fn main() -> i32 {
+    var items = Vec<Item>.new();
+    for i in 0u32..20u32 {
+        var path = Vec<u32>.new();
+        path.push(i);
+        items.push(Item { path: path });
+    }
+    visit(items)! {
+        _ => return 0i32,
+    }
+    1i32
+}
