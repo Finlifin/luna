@@ -373,6 +373,21 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         null
     }
 
+    fn check_argument(*self, arg: Argument, expected: ?TypeRef, source: UnitInput) -> !ElabErr ExprId {
+        return self.check(arg.source, expected) while not arg.defaulted;
+        let previous = self.input.*;
+        let mark = self.scope_start.*;
+        self.input.* = source;
+        self.scope_start.* = self.unit.*.slots.len();
+
+        -- The failure site belongs to the callee. Keep its file selected
+        -- until the enclosing checker has resolved the diagnostic span.
+        let result = self.check(arg.source, expected)!;
+        self.input.* = previous;
+        self.scope_start.* = mark;
+        result
+    }
+
     fn check_args(
         *self,
         sig: TermId,
@@ -420,13 +435,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 return error ElabErr.UnresolvedMandatoryObligation while inf.solution(m).is_none();
                 expected = self.apply_type(formal, metas, env);
             }
-            let previous = self.input.*;
-            if a.defaulted {
-                self.input.* = input;
-            }
-            let result = self.check(a.source, expected);
-            self.input.* = previous;
-            let value = result!;
+            let value = self.check_argument(a, expected, input)!;
             if expected.is_none() {
                 self.infer_argument(formal, self.value_type(value), metas, env)!;
             }

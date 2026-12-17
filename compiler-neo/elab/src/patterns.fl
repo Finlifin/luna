@@ -256,7 +256,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 let arm = self.unit.*.body.body.arms_slice()[plan.arms.start_usize() + i].*;
                 if not arm.reachable {
                     let source = self.child(n, i + 1usize)!;
-                    self.unreachable.push(source);
+                    self.unreachable.push(self.input.*.span(source));
                 }
             }
         }

@@ -126,7 +126,7 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     fn literal_instance(*self, head: DeclId, types: Slice<TypeRef>) -> !ElabErr TypeRef {
         var values = Vec<TermId>.new();
         let env = self.share_environment(types, values.ref);
-        var binder = Binder.open(fc, self.input.*, self.unit.*.owner.*)!;
+        var binder = Binder.open(fc, self.input.*, self.source_owner())!;
         let names = Vec<SymId>.new();
         let named = Vec<TermId>.new();
         let core = binder.apply_terms(head, values.as_slice(), names.as_slice(), named.as_slice())!;

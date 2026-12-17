@@ -36,7 +36,7 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     site: HirNodeId,
     label: ?LocalIdx = null,
     break_type: ?TypeRef = null,
-    unreachable: Vec<HirNodeId>,
+    unreachable: Vec<luna_base.DiagSpan>,
     frames: Vec<Frame>,
     scope_start: usize = 0usize,
     holes: ?u8 = null,
@@ -74,10 +74,12 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.input.hir.*.expr_tag(e).unwrap()
     }
 
+    fn source_owner(*self) -> DeclId = self.input.default_owner.*.unwrap_or(self.unit.*.owner.*);
+
     fn type_at(*self, id: HirNodeId) -> !ElabErr TermId {
         let unit = self.unit.*;
-        var binder = sigs.Binder.open(fc, self.input.*, unit.owner.*)!;
-        if not unit.subst.is_empty() {
+        var binder = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
+        if self.input.default_owner.*.is_none() and not unit.subst.is_empty() {
             binder.alias_args = unit.subst.as_slice();
         }
         binder.resolve(id)
@@ -156,7 +158,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 _ => return error ElabErr.UnknownName,
             }
         }
-        if self.kind(id) == .resolved_clause_param and not self.unit.*.subst.is_empty() {
+        if self.kind(id) == .resolved_clause_param and self.input.default_owner.*.is_none() and not self.unit.*.subst.is_empty() {
             var binder = sigs.Binder.open(fc, self.input.*, self.unit.*.owner.*)!;
             binder.alias_args = self.unit.*.subst.as_slice();
             let value = binder.ref.resolve(id)!;
@@ -297,17 +299,25 @@ fn check_in_phase(
     }
     var state = Expressions<
         fc,
-        OwnerPhase> { pt: pt, input: input, unit: unit, returns: result, site: id, unreachable: Vec<HirNodeId>.new(), frames: Vec<Frame>.new() }
+        OwnerPhase> {
+        pt: pt,
+        input: input,
+        unit: unit,
+        returns: result,
+        site: id,
+        unreachable: Vec<luna_base.DiagSpan>.new(),
+        frames: Vec<Frame>.new(),
+    }
     let value = state.check_owner(owner, id, result)! {
         err => {
             let (code, message) = failure(err);
-            let span = input.span(state.site);
+            let span = state.input.span(state.site);
             emit_diag(CompilerDiag<>.new(DiagCode.new(code), .error_sev, span, message))#;
             return error err;
         },
     }
     for i in 0usize..state.unreachable.len() {
-        let span = input.span(state.unreachable.get(i).unwrap());
+        let span = state.unreachable.get(i).unwrap();
         emit_diag(CompilerDiag<>.new(DiagCode.new(5109u16), .warning, span, "unreachable pattern"))#;
     }
     value
@@ -326,13 +336,13 @@ pub fn elaborate_contract(pt: *PerThread<fc>, input: UnitInput, unit: *UnitElab<
         unit: unit,
         returns: unit.result.*,
         site: owner.node,
-        unreachable: Vec<HirNodeId>.new(),
+        unreachable: Vec<luna_base.DiagSpan>.new(),
         frames: Vec<Frame>.new(),
     }
     infra_contracts.lower(state.ref, owner)! {
         err => {
             let (code, message) = failure(err);
-            emit_diag(CompilerDiag<>.new(DiagCode.new(code), .error_sev, input.span(state.site), message))#;
+            emit_diag(CompilerDiag<>.new(DiagCode.new(code), .error_sev, state.input.span(state.site), message))#;
             return error err;
         },
     }

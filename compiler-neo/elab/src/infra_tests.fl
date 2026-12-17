@@ -509,3 +509,29 @@ test trusted_comptime_sequence_binding_preserves_the_declared_element_domain {
     let result = registered_signature(fc.ref, input, "First");
     std.panic.assert_eq(result, TermId.TY_U16);
 }
+
+test cross_file_default_argument_diagnostic_uses_the_callee_file {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var files = Vec<luna_hir.FileHir<>>.new();
+    files.push(frontend("pub comptime fn New() -> Type { create() }", fc.ref.strings));
+    files
+        .push(
+            frontend("struct Pad { a: i32,b: u32,c: u8,d: bool,e: i16, } pub comptime fn create(.x: i32 = missing) -> Type { i32 }", fc.ref.strings),
+        );
+    var ranges = Vec<luna_base.ExtraSlice>.new();
+    for i in 0usize..files.len() {
+        ranges.push(ingest_file(fc.ref, files[i]));
+    }
+    var input = UnitInput.new(files[0usize], ranges.get(0usize).unwrap()).unwrap();
+    input.files = files.as_slice();
+    input.ranges = ranges.as_slice();
+    var pt = PerThread<fc.ref>.new(0u8);
+    var offset = 0u32;
+    let body = freeze.elaborate_fn_body(pt.ref, input, input.decl(0usize).unwrap())# {
+        emit_diag(diag) => {
+            offset = diag.primary.start;
+        },
+    }
+    std.panic.assert(body matches error .UnknownName);
+    std.panic.assert(offset > 70u32);
+}

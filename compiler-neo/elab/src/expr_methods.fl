@@ -231,7 +231,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let name = n.name.ok_or(ElabErr.InvalidCall)!;
         var picked = self.inherent_member(t, name, false)!;
         if picked.is_none() and self.phase() == .comptime_phase {
-            var binder = Binder.open(fc, self.input.*, self.unit.*.owner.*)!;
+            var binder = Binder.open(fc, self.input.*, self.source_owner())!;
             picked = infra_inherent.tentative(binder.ref, t.core, name)!;
         }
         if picked is id? do {

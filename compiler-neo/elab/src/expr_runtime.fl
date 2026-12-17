@@ -66,7 +66,7 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             scope.atoms.push(RuntimeAtom { kind: .rigid_param, payload_a: self.unit.*.owner.*.raw_u32(), payload_b: i.as(u32) });
             scope.carriers.push(formals[i].ty.*);
         }
-        var binder = sigs.Binder.open(fc, self.input.*, self.unit.*.owner.*)!;
+        var binder = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
         binder.runtime_scope = scope.ref;
         let core = binder.resolve(id)!;
         let env = fc.pool.intern_env(scope.atoms.as_slice());
@@ -134,6 +134,7 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     fn call_parameters(*self, d: DeclId, explicit: ?HirNode, clauses: *Clauses) -> !ElabErr void {
         let input? = self.input.*.for_decl(d) else { return; }
         clauses.input.* = input;
+        clauses.input.default_owner.* = d;
         let owner? = input.owner(d) else { return error ElabErr.InvalidDeclaration; }
         let root = input.hir.node(owner.node).unwrap();
         var items = Vec<HirNodeId>.new();

@@ -10,6 +10,9 @@ use std.prelude.*;
 pub struct UnitInput {
     pub hir: *FileHir<>,
     pub range: ExtraSlice,
+
+    -- Scope of default argument expressions while elaborating a call.
+    default_owner: ?DeclId = null,
     pub attrs_root: ?ModuleId = null,
     pub builtin_root: ?ModuleId = null,
     pub sysroot_count: usize = 0usize,
@@ -59,6 +62,7 @@ impl UnitInput {
 
     fn with_names(self, id: DeclId) -> Self {
         var view = self;
+        view.default_owner = null;
         if self.package_names is names? do {
             let index = self.hir.pkg.*.index();
             if index < names.len() {
