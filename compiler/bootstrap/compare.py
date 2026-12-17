@@ -1645,6 +1645,13 @@ fn main() -> i32 { take(42, .flag = false) }
     "callback_effect_implicit": (EFFECT_CALLBACK.replace("f(21)#", "f(21) + 1").replace("ask(value)#", "ask(value)"), 43),
     "callback_effect_unhandled": (EFFECT_CALLBACK.replace(" -> #ask i32 { f(21)#", " -> i32 { f(21)").replace("relay(produce)# { ask(x) => x + x, }", "relay(produce)"), None),
     "callback_effect_direct": (EFFECT_CALLBACK.replace("fn relay", "fn outer(v: i32) -> #ask i32 { produce(v) + 1 } fn relay").replace("relay(produce)", "relay(outer)"), 43),
+    "array_value_nested": ("fn make(n: i32) -> Array<Array<i32, 2>, 1> { [[n, 2]] } fn main() -> i32 { let a = make(40); 42 }", 42),
+    "array_value_zero": ("fn main() -> i32 { let a: Array<i32, 0> = []; 42 }", 42),
+    "array_value_infer": ("fn consume(x: Array<i32, 2>) -> i32 { 42 } fn main() -> i32 { let a = [40, 2]; consume(a) }", 42),
+    "array_value_short": ("fn main() -> i32 { let a: Array<i32, 2> = [42]; 42 }", None),
+    "array_value_long": ("fn main() -> i32 { let a: Array<i32, 0> = [42]; 42 }", None),
+    "array_value_mixed": ("fn main() -> i32 { let a = [42, false]; 42 }", None),
+    "array_value_type": ("fn main() -> i32 { let a: Array<i32, 2> = [42, false]; 42 }", None),
     "nf_storage_array": ("fn identity(x: Array<i32, 4>) -> Array<i32, 4> { x } fn main() -> i32 { let f = identity; 42 }", 42),
     "nf_storage_mismatch": ("fn identity(x: Array<i32, 4>) -> Array<i32, 3> { x } fn main() -> i32 { let f = identity; 42 }", None),
     "nf_storage_shadow": ("struct SimdStorage { n: i32 } fn main() -> i32 { SimdStorage { n: 42 }.n }", 42),
@@ -2332,6 +2339,33 @@ def compare(reference, candidate, work):
         print(f"{name}: {'rejected' if expected is None else expected}")
 
 
+def check_c_array(reference, candidate, work):
+    source = work / "arrays.fl"
+    source.write_text("""^attrs.abi(.c)
+unsafe fn inspect(data: *Array<i32, 3>) -> i32;
+fn make(n: i32) -> Array<i32, 3> { [n, n + 1, n + 2] }
+fn main() -> i32 {
+    let a = make(40);
+    unsafe { inspect(a.ref) }
+}
+""")
+    peer = work / "inspect.c"
+    peer.write_text("""#include <stdint.h>
+int32_t inspect(const int32_t (*data)[3]) {
+    return (*data)[0] == 40 && (*data)[1] == 41 ? (*data)[2] : 1;
+}
+""")
+    for label, compiler in (("rust", reference), ("flurry", candidate)):
+        obj = work / f"arrays-{label}.o"
+        exe = obj.with_suffix(".exe")
+        flags = ["--cache-dir", work / "cache"] if label == "rust" else []
+        run(compiler, "build", source, "--sysroot", "library", "--emit", "object", "-o", obj, *flags).check_returncode()
+        run("clang", "-O2", obj, peer, "-o", exe).check_returncode()
+        result = run(exe)
+        if result.returncode != 42:
+            raise RuntimeError(f"{label}: array layout mismatch: {result}")
+
+
 def check_c_records(reference, candidate, work):
     source = work / "records.fl"
     source.write_text("""^attrs.abi(.c)
@@ -2442,6 +2476,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
         compare(args.reference.resolve(), args.candidate.resolve(), Path(directory))
+        check_c_array(args.reference.resolve(), args.candidate.resolve(), Path(directory))
         check_c_records(args.reference.resolve(), args.candidate.resolve(), Path(directory))
         check_provider(args.candidate.resolve(), Path(directory))
         check_locations(args.candidate.resolve(), Path(directory))

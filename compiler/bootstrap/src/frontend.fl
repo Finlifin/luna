@@ -5,7 +5,7 @@ use effects.{EffectGroup, EffectSlot, Handler, Operation}
 use lexer.{Input, expect, fail, identifier, next, number, skip, string_literal, take}
 use memory;
 use memory.{KILL, READ, WRITE}
-use namespace.{Access, Argument, Identity, Interface, Namespace, Origin, Prefix, Target, TypeUse}
+use namespace.{Access, Argument, Identity, Interface, Namespace, Origin, Prefix, Storage, Target, TypeUse}
 use sources.Project;
 use sources.{Source, qualify}
 use specification.{Application, Extent, Index, IndexInput, Indices, Observation, Projection, Selector, project_fields}
@@ -2123,6 +2123,67 @@ impl Resolver {
         }
     }
 
+    fn array_literal(*self, s: Input, decls: Slice<Declaration>, depth: usize, expected: ?ValueType) -> usize {
+        let start = self.p.*;
+        var element: ?ValueType = null;
+        var target: ?usize = null;
+        expected match {
+            .nominal(id)? => {
+                if self.scope.*.storage_role(id) == Storage.array {
+                    target = id;
+                    element = self.scope.*.definitions[id].fields[0usize].*;
+                }
+            },
+            _ => {},
+        }
+        let entries = Vec<usize>.new();
+        while not take(s, self.p, "]") {
+            let value = self.expression(s, decls, 1usize, depth + 1usize, .expected = element);
+            let ty = self.body.types[value].*;
+            if ty == ValueType.unit or ty == ValueType.unresolved_null {
+                s.reject(start, "expected concrete array element");
+            }
+            element match {
+                t? => {
+                    if t != ty {
+                        s.reject(start, "array element type mismatch");
+                    }
+                },
+                null => element = ty,
+            }
+            entries.push(value);
+            break while take(s, self.p, "]");
+            expect(s, self.p, ",");
+        }
+        let count = entries.len();
+        let length = Argument.integer(count.as(u64), false);
+        let id = target match {
+            index? => {
+                if self.scope.*.definitions[index].arguments[1usize].* != length {
+                    s.reject(start, "array length mismatch");
+                }
+                index
+            },
+            null => {
+                let t? = element else { s.reject(start, "missing array element type"); }
+                let inputs = [Argument.type_value(t), length];
+                var head = 0usize;
+                while head < self.scope.*.templates.len() and self.scope.*.templates[head].storage.* != Storage.array {
+                    head += 1usize;
+                }
+                if head == self.scope.*.templates.len() {
+                    s.reject(start, "missing array binding");
+                }
+                self.scope.*.instantiate(self.files.*, head, inputs.as_slice(), 0usize)
+            },
+        }
+        let first = self.body.args.len();
+        for j in 0usize..count {
+            self.body.args.push(entries[j].*);
+        }
+        self.body.emit(.aggregate(id, first, count))
+    }
+
     fn construct(*self, s: Input, decls: Slice<Declaration>, id: usize, depth: usize) -> usize {
         let decl = self.scope.*.declaration(id);
         if not decl.record.* {
@@ -3298,7 +3359,9 @@ impl Resolver {
         }
         let start = self.p.*;
         let token = next(s, self.p);
-        var lhs = if token == "unsafe" {
+        var lhs = if token == "[" {
+            self.array_literal(s, decls, depth, expected)
+        } else if token == "unsafe" {
             expect(s, self.p, "{");
             let previous = self.unsafe_context.*;
             self.unsafe_context.* = true;

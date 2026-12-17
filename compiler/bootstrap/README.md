@@ -44,6 +44,13 @@ clauses. A call on a concrete nominal receiver selects its implementation
 before evaluating the ordinary arguments, including symbol literals.
 Calls through open trait bounds and anonymous associated closures remain open.
 
+Runtime array literals use the fixed array binding exported through the
+sysroot. An explicit type supplies the element type and length. A nonempty
+literal can also infer both. The backend inserts each element in source
+order into an LLVM array. The comparison suite checks a returned array
+through a C pointer. Static array initialization and dispatch through
+the Index protocol remain open.
+
 Typed module constants with integer, boolean and nested record values are available
 to runtime expressions. A pointer constant can refer to one of these
 declarations via `N.ref`. The compiler keeps this binding outside the
