@@ -4,7 +4,9 @@
 -}
 use body_ids.{ExprId, LocalIdx, MatchPlanIdx, PatId, RawOp, WitnessIdx}
 use luna_base.{DeclId, ExtraSlice, SymId}
+use luna_pool.{FrozenConstant, SemanticPool, TypeId}
 use luna_pool.{TermId, TypeRef}
+use std.mem.Allocator;
 use std.prelude.*;
 
 pub enum ConstantExpr {
@@ -18,7 +20,9 @@ pub enum ConstantExpr {
     term(TermId),
     pending { flags: u8, spelling: SymId },
     function(DeclId),
-    typed { op: RawOp, value: TypeRef },
+    type_value(TypeRef),
+    comptime_value(TypeRef),
+    staged_value(TypeRef),
     present(ExprId),
     absent,
 }
@@ -180,3 +184,22 @@ derive Clone, Copy, Eq, Debug for MemoryExpr;
 derive Clone, Copy, Eq, Debug for TypeExpr;
 derive Clone, Copy, Eq, Debug for ReflectionExpr;
 derive Clone, Copy, Eq, Debug for SpecExpr;
+
+impl ConstantExpr {
+    -- The pool determines semantic role. Keep environments in the view
+    -- until the caller explicitly asks for a closed constant.
+    pub fn frozen(self, pool: *SemanticPool<.A = A, .allocator = alloc>) -> ?FrozenConstant where A :- Allocator, quote alloc: lift *A {
+        self match {
+            .type_value(t) => {
+                return null while t.has_runtime_env();
+                FrozenConstant.type_value(TypeId.from_term(pool, t.core)?)
+            },
+            .comptime_value(t) or .staged_value(t) => {
+                return null while t.has_runtime_env();
+                FrozenConstant.from_term(pool, t.core)
+            },
+            .term(t) => FrozenConstant.from_term(pool, t),
+            _ => null,
+        }
+    }
+}

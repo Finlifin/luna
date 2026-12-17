@@ -747,3 +747,44 @@ test view_rejects_invalid_ids_and_truncated_packets {
             );
     }
 }
+
+test projections_validate_constant_domains_before_materialization {
+    var p = SemanticPool<>.new();
+    var b = BodyIrBuilder<>.new(owner());
+    let type_expr = b.push_expr(RawOp.TYPE_VALUE, TermId.TY_I32.raw_u32().as(u64), TypeRef.pure_core(TermId.TY_TYPE));
+    let value_expr = b.push_expr(RawOp.COMPTIME_VALUE, TermId.VAL_INT_0.raw_u32().as(u64), num());
+    let invalid = b.push_expr(RawOp.TYPE_VALUE, TermId.VAL_INT_0.raw_u32().as(u64), TypeRef.pure_core(TermId.TY_TYPE));
+    let escaped = b.push_expr(RawOp.STAGED_VALUE, pack2(TermId.TY_BOOL.raw_u32(), 1u32), open_ty());
+    let ir = b.finish(type_expr).unwrap();
+    let body = ir.ref;
+    let t = BodyExprView<.body = body> { id: type_expr }
+    let v = BodyExprView<.body = body> { id: value_expr }
+    std
+        .panic
+        .assert(
+            t match {
+                .constant(c) => c.frozen(p.ref).unwrap() matches .type_value(_),
+                _ => false,
+            },
+        );
+    std
+        .panic
+        .assert(
+            v match {
+                .constant(c) => c.frozen(p.ref).unwrap() matches .value(_),
+                _ => false,
+            },
+        );
+    let rejected = [invalid, escaped];
+    for i in 0usize..rejected.len() {
+        let entry = BodyExprView<.body = body> { id: rejected[i].* }
+        std
+            .panic
+            .assert(
+                entry match {
+                    .constant(c) => c.frozen(p.ref).is_none(),
+                    _ => false,
+                },
+            );
+    }
+}

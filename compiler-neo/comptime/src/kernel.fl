@@ -2,7 +2,8 @@ use arena.{ArenaObjKind, ComptimeArena}
 use bytecode.{CHECK, COPY, FAIL, Inst, PHASE, REF_ARG}
 use engine.{ComptimeBc, ComptimeErr, ComptimeSideEffect, HostObserveReply, HostObserveReq, VmBudget, comptime_host_observe, comptime_side_effect}
 use luna_base.{DeclId, ItemRelSpan, SymId}
-use luna_body_ir.RawOp;
+use luna_body_ir.{ConstantExpr, RawOp}
+use luna_pool.TypeRef;
 use luna_pool.{RawTermTag, SemanticPool, TermId}
 use slots.ComptimeSlots;
 use std.prelude.*;
@@ -188,7 +189,15 @@ impl Vm {
             9u8 or 10u8 => self.arena.allocate(if op == 9u8 { ArenaObjKind.STR } else { ArenaObjKind.SYMBOL }, i.ty, x, 0usize, 0usize),
             11u8 or 15u8..=17u8 => {
                 let id? = TermId.from_raw(x) else { return error ComptimeErr.InvalidBody; }
-                self.arena.thaw(self.pool.*, id, i.ty)
+                let pure_ref = TypeRef.pure_core(id);
+                let constant: ConstantExpr = op match {
+                    15u8 => .type_value(pure_ref),
+                    16u8 => .comptime_value(pure_ref),
+                    17u8 => .staged_value(pure_ref),
+                    _ => .term(id),
+                }
+                let frozen? = constant.frozen(self.pool.*) else { return error ComptimeErr.InvalidValue; }
+                self.arena.thaw(self.pool.*, frozen.term(), i.ty)
             },
             153u8 or 154u8 => self.syntax(f, i, tail),
             56u8 => self.capture(f, i, tail),

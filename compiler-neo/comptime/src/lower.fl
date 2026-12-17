@@ -56,7 +56,7 @@ fn lower(b: *BodyIr<.A = A, .allocator = a>, id: ExprId) -> !ComptimeErr Step wh
                     i.y = bits'bitvec[32..64].as(u32);
                 },
                 .symbol(s) or .text(s) => i.x = s.raw_u32(),
-                .typed { op: _, value: t } => {
+                .type_value(t) or .comptime_value(t) or .staged_value(t) => {
                     return error ComptimeErr.EscapingReference while t.has_runtime_env();
                     i.x = t.core.raw_u32();
                 },
