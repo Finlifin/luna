@@ -97,6 +97,7 @@ struct Binder {
     frames: u32 = 0u32,
 
     impl use @infra_types.types;
+    impl use @infra_rows.rows;
     impl use @infra_binders.binders;
     impl use @infra_scopes.scopes;
 }

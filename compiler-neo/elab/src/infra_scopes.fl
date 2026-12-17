@@ -124,6 +124,20 @@ impl:scopes Binder {
             let target? = reference(self.fc.*, file, id, name) else { return error ElabErr.UnknownName; }
             return self.named(target);
         }
+        if file.hir.expr_tag(expr) == .projection {
+            let group = file.hir.node(root).unwrap().name.ok_or(ElabErr.InvalidType)!;
+            let fc = self.fc.*;
+            if fc.strings.get(group) == "vars" and self.resolve(self.child(root, 0usize)!)! == TermId.TY_TYPE {
+                return fc.strings.get(name).unwrap_or("") match {
+                    "Closure" => TermId.TY_CLOSURE_CONTEXT,
+                    "EffectRow" => TermId.TY_EFFECT_ROW,
+                    "ErrorRow" => TermId.TY_ERROR_ROW,
+                    "ReachSet" => TermId.TY_REACHABILITY,
+                    "Any" => TermId.TY_ANY,
+                    _ => error ElabErr.UnknownName,
+                }
+            }
+        }
         let base = self.resolve(root)!;
         if infra_reflect.head(self.fc.*, base) is owner? do {
             let target? = self.member(owner, name) else { return error ElabErr.UnknownName; }
@@ -139,6 +153,7 @@ impl:scopes Binder {
         let .expr(e) = row.element else { return error ElabErr.InvalidType; }
         let kind = h.expr_tag(e).unwrap();
         let fc = self.fc.*;
+        return self.recipe(id, true) while kind == .call;
         if kind == .projection {
             let base = self.reach(self.child(id, 0usize)!)!;
             let field = row.name.ok_or(ElabErr.InvalidType)!;

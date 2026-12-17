@@ -29,6 +29,7 @@ impl:types Binder {
         ty match {
             .path or .resolved_def or .resolved_clause_param or .resolved_param or .projection or .symbol => {
                 let name? = node.name else { return error ElabErr.InvalidType; }
+                return self.formal(name) while ty == .resolved_param;
                 if ty == .resolved_clause_param or ty == .path {
                     if self.binding(name)! is binding? do {
                         return binding;
@@ -77,6 +78,7 @@ impl:types Binder {
                 result
             },
             .nf_call => self.apply(id, node),
+            .call => self.recipe(id, false),
             .ty_dyn => {
                 let head = self.resolve(self.child(id, 0usize)!)!;
                 let tag = pool.tag_of(head);
@@ -126,7 +128,7 @@ impl:types Binder {
                 continue;
             }
             if child.name == name {
-                let sort = (builtin.math.bit_and(child.flags, 2u16) != 0u16).select(1u32, 0u32);
+                let sort = self.domain_sort(hir.child(owner, i).unwrap(), child);
                 let bound = self.fc.*.pool.try_bound(self.frames.*, position, sort)! {
                     _ => return error ElabErr.BudgetExhausted,
                 }
@@ -256,7 +258,12 @@ impl:types Binder {
                     words.push(self.resolve(self.child(current, j + 1usize)!)!.raw_u32());
                 }
             } else {
-                fields.push(self.resolve(current)!);
+                let element = self.resolve(current)!;
+                if not list and fc.pool.sort(element) == .comptime_val {
+                    return self.deferred_errors(element, inner);
+                }
+                return error ElabErr.InvalidType while fc.pool.sort(element) != .ty;
+                fields.push(element);
             }
         }
         if effects { fc.pool.intern(RawTermTag.EFFECT_QUALIFIED, 0u32, words.as_slice()) } else { fc.pool.error_result(inner, fields.as_slice()) }

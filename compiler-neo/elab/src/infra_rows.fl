@@ -1,0 +1,192 @@
+{-
+    Rigid arguments in signatures are not observations of program state.
+    Calls carrying such arguments remain structural recipes until
+    substitution provides their actual inputs. Keep known error members
+    outside this recipe so error propagation can still inspect them.
+-}
+use infra_binders.has;
+use luna_base.{DeclId, SymId}
+use luna_hir.{HirNode, HirNodeId}
+use luna_pool.{RawTermTag, TermId}
+use sigs.{Binder, reference}
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+impl:rows Binder {
+    fn domain_sort(*self, id: HirNodeId, n: HirNode) -> u32 {
+        return 2u32 while has(n.flags, 1u16);
+        return 0u32 while has(n.flags, 1024u16) or n.children.is_empty();
+        let h = self.input.hir.*;
+        let first = h.node(h.child(id, 0usize).unwrap()).unwrap();
+        if first.name is sym? do {
+            return 0u32 while self.fc.*.strings.get(sym) == "Type";
+        }
+        1u32
+    }
+
+    -- Where-binders precede explicit compile-time formals. Their numbers
+    -- must remain stable even if a runtime parameter is inserted.
+    fn formal(*self, name: SymId) -> !ElabErr TermId {
+        let input = self.input.*;
+        let hir = input.hir;
+        let owner = self.owner.*;
+        let count = hir.node(owner.node).unwrap().children.len_usize();
+        var index = 0u32;
+        for i in 0usize..count {
+            let node = hir.node(self.child(owner.node, i)!).unwrap();
+            if (node.element matches .clause(.clause_parameter)) and not has(node.flags, 1u16) {
+                index += 1u32;
+            }
+        }
+        for i in 0usize..count {
+            let edge = self.child(owner.node, i)!;
+            let node = hir.node(edge).unwrap();
+            continue while not (node.element matches .clause(.parameter));
+            continue while not owner.modifiers.is_comptime and not has(node.flags, 3u16);
+            if node.name == name {
+                return self.fc.*.pool.try_bound(self.frames.*, index, self.domain_sort(edge, node))! {
+                    _ => return error ElabErr.BudgetExhausted,
+                }
+            }
+            index += 1u32;
+        }
+        error ElabErr.InvalidType
+    }
+
+    fn deferred_errors(*self, row: TermId, result: TermId) -> !ElabErr TermId {
+        let pool = self.fc.*.pool;
+        return error ElabErr.InvalidType while pool.sort(row) != .comptime_val;
+        var inner = result;
+        var known = Vec<TermId>.new();
+        if pool.tag_of(result) == RawTermTag.ERROR_QUALIFIED {
+            inner = TermId.from_raw(pool.extra_word(result, 0usize).unwrap()).unwrap();
+            for i in 2usize..pool.extra_slice(result).len_usize() {
+                known.push(TermId.from_raw(pool.extra_word(result, i).unwrap()).unwrap());
+            }
+        }
+        let pair = [row.raw_u32(), inner.raw_u32()];
+        let term = pool.intern(RawTermTag.DEFERRED_ERROR_RESULT, 0u32, pair.as_slice());
+        return term while known.is_empty();
+        pool.error_result(term, known.as_slice())
+    }
+
+    fn recipe(*self, id: HirNodeId, is_view: bool) -> !ElabErr TermId {
+        let input = self.input.*;
+        let fc = self.fc.*;
+        let hir = input.hir;
+        let head = self.child(id, 0usize)!;
+        let callee = hir.node(head).unwrap();
+        let name = callee.name.ok_or(ElabErr.InvalidCall)!;
+        var args = Vec<TermId>.new();
+        var decl = input.resolved(head);
+        if callee.element is .expr(e) do {
+            if hir.expr_tag(e) == .projection and is_view {
+                let base = self.child(head, 0usize)!;
+                let .expr(receiver) = hir.element(base).unwrap() else { return error ElabErr.InvalidCall; }
+                if hir.expr_tag(receiver) == .self_value {
+                    let parent? = self.parent() else { return error ElabErr.UnknownName; }
+                    decl = self.member(parent, name);
+                    args.push(self.reach(base)!);
+                }
+            }
+        }
+        if decl.is_none() {
+            decl = reference(fc, input, head, name);
+        }
+        let d? = decl else { return error ElabErr.UnknownName; }
+        let call = hir.node(id).unwrap();
+        for i in 1usize..call.children.len_usize() {
+            let child = self.child(id, i)!;
+            args.push(if is_view { self.reach(child)! } else { self.resolve(child)! });
+        }
+        var binder = self.nested(d)!;
+        let row = binder.owner;
+        if is_view {
+            return error ElabErr.InvalidCall while not row.modifiers.is_spec;
+        } else {
+            return error ElabErr.InvalidCall while not row.modifiers.is_pure or not row.modifiers.is_comptime;
+        }
+        let scope = binder.input.hir;
+        var count = 0usize;
+        for j in 0usize..scope.node(row.node).unwrap().children.len_usize() {
+            let child = binder.child(row.node, j)!;
+            let item = scope.node(child).unwrap();
+            continue while not (item.element matches .clause(.parameter));
+            let arg? = args.get(count) else { return error ElabErr.InvalidCall; }
+            if not is_view {
+                let sort = binder.domain_sort(child, item);
+                let actual = fc.pool.sort(arg);
+                return error ElabErr.InvalidType while (sort == 0u32 and actual != .ty) or (sort == 2u32 and actual != .runtime_val);
+            }
+            count += 1usize;
+        }
+        return error ElabErr.InvalidCall while args.len() != count;
+        let expression? = binder.expression(row.node, 0usize) else { return error ElabErr.InvalidType; }
+        let domain = binder.resolve(expression)!;
+        return error ElabErr.InvalidType while is_view and domain != TermId.TY_MEMORY_VIEW;
+        var words = Vec<u32>.new();
+        words.push(d.raw_u32());
+        words.push(domain.raw_u32());
+        words.push(0u32);
+        words.push(args.len().as(u32));
+        for j in 0usize..args.len() {
+            words.push(args.get(j).unwrap().raw_u32());
+        }
+        fc.pool.intern(RawTermTag.COMPTIME_CALL, 0u32, words.as_slice())
+    }
+}
+
+test rigid_error_computations_lift_known_members_into_the_outer_row {
+    var fc = luna_fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file =
+        expr_tests
+            .frontend(
+                "pub struct Group where T {} pub pure comptime fn choices(quote token: lift Type.vars.Any) -> Group<Type> { [] } pub fn read(comptime E: Type, v: T) -> !choices(token) !E T where quote token: lift *u32, T: Type { v }",
+                fc.ref.strings,
+            );
+    let input = input.UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    infra_tests.register(input, pt.ref);
+    let fn_id = infra_tests.find(fc.ref, input, "read");
+    let core = fc.ref.decls.signature(fn_id).unwrap();
+    let pool = fc.ref.pool;
+    let result = TermId.from_raw(pool.extra_word(core, 0usize).unwrap()).unwrap();
+    std.panic.assert_eq(pool.tag_of(result), RawTermTag.ERROR_QUALIFIED);
+    let error_member = TermId.from_raw(pool.extra_word(result, 2usize).unwrap()).unwrap();
+    std.panic.assert(pool.bound_parts(error_member) matches (0u32, 1u32, 0u32));
+    let deferred = TermId.from_raw(pool.extra_word(result, 0usize).unwrap()).unwrap();
+    std.panic.assert_eq(pool.tag_of(deferred), RawTermTag.DEFERRED_ERROR_RESULT);
+    let call = TermId.from_raw(pool.extra_word(deferred, 0usize).unwrap()).unwrap();
+    std.panic.assert_eq(pool.tag_of(call), RawTermTag.COMPTIME_CALL);
+    std.panic.assert_eq(pool.extra_word(call, 0usize), infra_tests.find(fc.ref, input, "choices").raw_u32());
+    std.panic.assert_eq(pool.extra_word(call, 4usize), pool.runtime_hole(0u16).raw_u32());
+    let output = TermId.from_raw(pool.extra_word(deferred, 1usize).unwrap()).unwrap();
+    std.panic.assert(pool.bound_parts(output) matches (0u32, 0u32, 0u32));
+}
+
+test explicit_value_domain_and_receiver_view_are_recorded_in_the_header {
+    var fc = luna_fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file =
+        expr_tests
+            .frontend(
+                "pub struct Bag where T, N: usize { pub spec fn data(*self) -> MemoryView { .heap } pub fn val(*self) -> &self.data() *T; }",
+                fc.ref.strings,
+            );
+    let input = input.UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    infra_tests.register(input, pt.ref);
+    let bag = infra_tests.find(fc.ref, input, "Bag");
+    let nominal = fc.ref.decls.signature(bag).unwrap();
+    let pool = fc.ref.pool;
+    let n = TermId.from_raw(pool.extra_word(nominal, 3usize).unwrap()).unwrap();
+    std.panic.assert(pool.bound_parts(n) matches (0u32, 1u32, 1u32));
+    let method = infra_scopes.child_named(input, bag, fc.ref.strings.lookup("val").unwrap()).unwrap();
+    let sig = fc.ref.decls.signature(method).unwrap();
+    let result = TermId.from_raw(pool.extra_word(sig, 0usize).unwrap()).unwrap();
+    std.panic.assert_eq(pool.tag_of(result), RawTermTag.REACHABILITY_QUALIFIED);
+    let path = TermId.from_raw(pool.extra_word(result, 2usize).unwrap()).unwrap();
+    std.panic.assert_eq(pool.tag_of(path), RawTermTag.COMPTIME_CALL);
+    std.panic.assert_eq(pool.extra_word(path, 1usize), TermId.TY_MEMORY_VIEW.raw_u32());
+    let receiver = TermId.from_raw(pool.extra_word(path, 4usize).unwrap()).unwrap();
+    std.panic.assert(pool.bound_parts(receiver) matches (0u32, 0u32, 2u32));
+}
