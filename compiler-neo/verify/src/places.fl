@@ -1,7 +1,7 @@
 {-
     A place denotes storage or a specific view of storage. Only formal
     roots and storage classes cross a function boundary. Projections are
-    checked field ordinals, in outermost-to-innermost order.
+    checked field ordinals and dereferences in outermost-to-innermost order.
 -}
 use luna_body_ir.{BodyIr, ExprId, LocalIdx}
 use passes.VerifyErr;
@@ -57,6 +57,10 @@ struct Place {
     ordinal: u32,
     depth: u32 = 0u32,
     path: u32 = 0u32,
+
+    -- One bit per step. A dereference and field zero have distinct
+    -- provenance even though both use an all - zero ordinal byte.
+    indirect: u32 = 0u32,
 }
 
 derive Clone, Copy, Eq, Debug for Place;
@@ -90,18 +94,32 @@ impl Place {
 
     fn project(self, field: u32, id: ExprId) -> !VerifyErr Self {
         return error VerifyErr.MemoryBudgetExceeded(id) while field > 255u32 or self.depth >= 4u32;
-        Self { root: self.root, ordinal: self.ordinal, depth: self.depth + 1u32, path: self.path.wrapping_shl(8u32) + field }
+        Self {
+            root: self.root,
+            ordinal: self.ordinal,
+            depth: self.depth + 1u32,
+            path: self.path.wrapping_shl(8u32) + field,
+            indirect: self.indirect.wrapping_shl(1u32),
+        }
     }
 
     fn rebase(self, base: Self, id: ExprId) -> !VerifyErr Self {
         let depth = base.depth + self.depth;
         return error VerifyErr.MemoryBudgetExceeded(id) while depth > 4u32;
-        Self { root: base.root, ordinal: base.ordinal, depth: depth, path: base.path.wrapping_shl(8u32 * self.depth) + self.path }
+        Self {
+            root: base.root,
+            ordinal: base.ordinal,
+            depth: depth,
+            path: base.path.wrapping_shl(8u32 * self.depth) + self.path,
+            indirect: base.indirect.wrapping_shl(self.depth) + self.indirect,
+        }
     }
 
     fn covers(self, other: Self) -> bool {
         return false while self.root != other.root or self.ordinal != other.ordinal or self.depth > other.depth;
-        self.depth == 0u32 or other.path.wrapping_shr((other.depth - self.depth) * 8u32) == self.path
+        self.depth == 0u32
+            or (other.path.wrapping_shr((other.depth - self.depth) * 8u32) == self.path
+                and other.indirect.wrapping_shr(other.depth - self.depth) == self.indirect)
     }
 
     fn overlaps(self, other: Self) -> bool = self.covers(other) or other.covers(self);
@@ -116,17 +134,24 @@ impl Place {
     fn encode(self, out: *Vec<u32>) {
         out.push(self.root.tag());
         out.push(self.ordinal);
-        out.push(self.depth);
+        out.push(self.depth + self.indirect.wrapping_shl(8u32));
         out.push(self.path);
     }
 
     fn decode(words: Slice<u32>, at: usize) -> ?Self {
         return null while at > words.len() or words.len() - at < 4usize;
         let root = Root.decode(words[at].*)?;
-        let depth = words[at + 2usize].*;
+        let packed = words[at + 2usize].*;
+        let depth = packed'bitvec[0..8].as(u32);
+        let indirect = packed.wrapping_shr(8u32);
         let path = words[at + 3usize].*;
-        return null while depth > 4u32 or (depth < 4u32 and path.wrapping_shr(8u32 * depth) != 0u32);
-        Self { root: root, ordinal: words[at + 1usize].*, depth: depth, path: path }
+        return null while depth > 4u32 or indirect.wrapping_shr(depth) != 0u32;
+        for i in 0u32..depth {
+            return null while builtin.math.bit_and(indirect.wrapping_shr(i), 1u32) != 0u32
+                and builtin.math.bit_and(path.wrapping_shr(8u32 * i), 255u32) > 1u32;
+        }
+        return null while (depth < 4u32 and path.wrapping_shr(8u32 * depth) != 0u32);
+        Self { root: root, ordinal: words[at + 1usize].*, depth: depth, path: path, indirect: indirect }
     }
 }
 

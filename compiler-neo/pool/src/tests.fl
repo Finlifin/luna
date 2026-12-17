@@ -836,3 +836,17 @@ test a_specialized_niche_invalidates_nested_layouts_only_for_its_core {
     std.panic.assert_eq(world.layout_of(outer).unwrap().size, 8u64);
     std.panic.assert_eq(world.layout_of(y).unwrap().niche, NicheKind.none);
 }
+
+test function_abi_tail_relocates_as_symbol_without_changing_sorts {
+    var p = SemanticPool<>.new();
+    let plain = [TermId.TY_U8.raw_u32(), 1u32, TermId.TY_U16.raw_u32(), 2u32];
+    let foreign = [TermId.TY_U8.raw_u32(), 1u32, TermId.TY_U16.raw_u32(), 2u32, 73u32];
+    let regular = p.intern(RawTermTag.FUNCTION, 0u32, plain.as_slice());
+    let callable = p.intern(RawTermTag.FUNCTION, 0u32, foreign.as_slice());
+    std.panic.assert(regular != callable);
+    std.panic.assert(p.extra_is_term(callable, 2usize));
+    std.panic.assert(not p.extra_is_symbol(callable, 3usize));
+    std.panic.assert(p.extra_is_symbol(callable, 4usize));
+    std.panic.assert(not p.extra_is_term(callable, 4usize));
+    std.panic.assert_eq(p.extra_word(callable, 4usize), 73u32);
+}

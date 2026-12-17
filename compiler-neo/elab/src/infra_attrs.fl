@@ -60,7 +60,7 @@ fn constructor(fc: *Fcu<>, input: UnitInput, pkg: PackageId, id: HirNodeId) -> ?
     result
 }
 
-fn apply(b: *Binder, attributes: *Attributes, pkg: PackageId, attr: HirNodeId) -> !ElabErr void {
+fn apply(b: *Binder, attributes: *Attributes, pkg: PackageId, attr: HirNodeId, .fn_type: bool = false) -> !ElabErr void {
     let input = b.input.*;
     let fc = b.fc.*;
     let node = b.child(attr, 0usize)!;
@@ -96,17 +96,22 @@ fn apply(b: *Binder, attributes: *Attributes, pkg: PackageId, attr: HirNodeId) -
                 }
             },
             "__flurry_abi" => {
-                let function = owner.item_tag matches .fn_def or .fn_decl;
-                let layout = owner.item_tag matches .struct_def or .union_def;
+                let function = fn_type or (owner.item_tag matches .fn_def or .fn_decl);
+                let layout = not fn_type and (owner.item_tag matches .struct_def or .union_def);
                 return error ElabErr.InvalidDeclaration while not called
                     or attributes.abi.*.is_some()
-                    or not (layout or (function and not owner.modifiers.is_comptime));
+                    or not (layout or fn_type or (function and not owner.modifiers.is_comptime));
                 return error ElabErr.InvalidCall while input.hir.node(node).unwrap().children.len != 2u32 or tag(source, rhs) != .resolved_param;
                 let actual = b.child(node, 1usize)!;
                 return error ElabErr.InvalidType while tag(input, actual) != .symbol;
                 let symbol = input.hir.node(actual).unwrap().name.ok_or(ElabErr.InvalidType)!;
                 let spelling = fc.strings.get(symbol).unwrap_or("");
-                return error ElabErr.InvalidType while layout and spelling != "c";
+                if layout and spelling != "c" {
+                    if b.failure.* is failed? do {
+                        failed.* = sigs.TypeFailure { decl: b.decl.*, node: actual, bad_layout_abi: true }
+                    }
+                    return error ElabErr.InvalidType;
+                }
                 return error ElabErr.InvalidType while not (spelling matches "c" or "system" or "stdcall" or "win64" or "sysv64");
                 attributes.abi.* = symbol;
             },

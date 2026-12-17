@@ -233,3 +233,106 @@ test trait_members_preserve_rigid_projection_identity_across_both_spellings {
     std.panic.assert_eq(cores.get(0usize), cores.get(1usize));
     std.panic.assert(cores.get(0usize) != cores.get(2usize));
 }
+
+fn registered_signature(fc: *Fcu<>, input: UnitInput, name: str) -> TermId {
+    let decl = find(fc, input, name);
+    var pt = PerThread<fc>.new(0u8);
+    let result = elaborate_decl_sig(pt.ref, input, decl)# {
+        emit_diag(_) => std.panic.panic("unexpected signature diagnostic"),
+    }
+    result.unwrap()
+}
+
+test reach_lists_preserve_field_and_pointee_origins {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file = frontend("struct Cell { text: str, } fn read(x: *Cell, y: str) -> &(x.text.*, y) str;", fc.ref.strings);
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    let sig = registered_signature(fc.ref, input, "read");
+    let pool = fc.ref.pool;
+    let outer = TermId.from_raw(pool.extra_word(sig, 0usize).unwrap()).unwrap();
+    let inner = TermId.from_raw(pool.extra_word(outer, 0usize).unwrap()).unwrap();
+    let pointee = TermId.from_raw(pool.extra_word(outer, 2usize).unwrap()).unwrap();
+    let field = TermId.from_raw(pool.extra_word(pointee, 0usize).unwrap()).unwrap();
+    let x = TermId.from_raw(pool.extra_word(field, 0usize).unwrap()).unwrap();
+    let y = TermId.from_raw(pool.extra_word(inner, 2usize).unwrap()).unwrap();
+    std.panic.assert_eq(pool.extra_word(pointee, 1usize), u32.MAX);
+    std.panic.assert_eq(pool.extra_word(field, 1usize), 0u32);
+    std.panic.assert(pool.bound_parts(x) matches (0u32, 0u32, 2u32));
+    std.panic.assert(pool.bound_parts(y) matches (0u32, 1u32, 2u32));
+}
+
+test requires_and_supertraits_preserve_declaring_interface {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "trait Base where T { assoc Item: Type; } trait Derived :- Base<i32> {} fn read(x: U) -> U.Item where U, requires U :- Derived;",
+            fc.ref.strings,
+        );
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    let sig = registered_signature(fc.ref, input, "read");
+    let pool = fc.ref.pool;
+    let projection = TermId.from_raw(pool.extra_word(sig, 0usize).unwrap()).unwrap();
+    std.panic.assert_eq(pool.tag_of(projection), RawTermTag.ASSOCIATED_TYPE);
+    std.panic.assert_eq(pool.extra_word(projection, 0usize), find(fc.ref, input, "Base").raw_u32());
+    std.panic.assert_eq(pool.extra_word(projection, 4usize), TermId.TY_I32.raw_u32());
+}
+
+test deferred_result_recipe_uses_named_result_domain {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "pure comptime fn Choose(w: bool) -> R: Type { if w { u8 } else { u16 } } fn keep(comptime w: bool, x: defer Choose(w)) -> defer Choose(w);",
+            fc.ref.strings,
+        );
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    let sig = registered_signature(fc.ref, input, "keep");
+    let pool = fc.ref.pool;
+    let output = TermId.from_raw(pool.extra_word(sig, 0usize).unwrap()).unwrap();
+    std.panic.assert_eq(pool.tag_of(output), RawTermTag.COMPTIME_CALL);
+    std.panic.assert_eq(pool.extra_word(output, 1usize), TermId.TY_TYPE.raw_u32());
+    std.panic.assert_eq(pool.extra_word(sig, 3usize), output.raw_u32());
+}
+
+test function_type_preserves_the_bound_abi_symbol {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "pub pure comptime fn abi(name: Symbol) -> Object { { __flurry_abi: name } } typealias Invoke = ^attrs.abi(.c) unsafe fn(i32) -> u8;",
+            fc.ref.strings,
+        );
+    var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    input.attrs_root = file.module;
+    let sig = registered_signature(fc.ref, input, "Invoke");
+    let core = sigs.function_core(fc.ref, sig).unwrap();
+    std.panic.assert_eq(fc.ref.pool.extra_word(core, 4usize), fc.ref.strings.lookup("c").unwrap().raw_u32());
+}
+
+test nested_enum_variants_collect_only_data_payloads {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file = frontend("enum Tags { group.{ letter = 0x41, other, }, value(i32), }", fc.ref.strings);
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    let sig = registered_signature(fc.ref, input, "Tags");
+    let d = find(fc.ref, input, "Tags");
+    std.panic.assert_eq(fc.ref.pool.tag_of(sig), RawTermTag.NOMINAL_NULLARY);
+    std.panic.assert_eq(fc.field_count(d), 3usize);
+    std.panic.assert_eq(fc.field_type(d, 0usize), TermId.TY_UNIT);
+    std.panic.assert_eq(fc.field_type(d, 2usize), TermId.TY_I32);
+}
+
+test associated_family_distinguishes_trait_and_family_arguments {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file = frontend("trait A where U { assoc Next: for<X: Type> Type; fn map(*self) -> Next<u8>; }", fc.ref.strings);
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    let iface = find(fc.ref, input, "A");
+    let d = infra_scopes.child_named(input, iface, fc.ref.strings.lookup("map").unwrap()).unwrap();
+    var pt = PerThread<fc.ref>.new(0u8);
+    let result = elaborate_decl_sig(pt.ref, input, d)# {
+        emit_diag(_) => std.panic.panic("unexpected family diagnostic"),
+    }
+    let p = fc.ref.pool;
+    let ty = TermId.from_raw(p.extra_word(result.unwrap(), 0usize).unwrap()).unwrap();
+    std.panic.assert_eq(p.tag_of(ty), RawTermTag.ASSOCIATED_TYPE_CALL);
+    std.panic.assert_eq(p.extra_word(ty, 3usize), 1u32);
+    std.panic.assert_eq(p.extra_word(ty, 4usize), 1u32);
+    std.panic.assert_eq(p.extra_word(ty, 6usize), TermId.TY_U8.raw_u32());
+}

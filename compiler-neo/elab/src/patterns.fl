@@ -9,6 +9,16 @@ use luna_resolution.{normalize_assoc_type, observe_pattern_view}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
+fn payload_type(fc: *Fcu<>, file: input.UnitInput, decl: DeclId, edge: HirNodeId) -> !ElabErr TermId {
+    let h = file.hir;
+    let node = h.element(edge).unwrap() match {
+        .clause(.field) => h.child(edge, 0usize).ok_or(ElabErr.InvalidType)!,
+        .pattern(p) if h.pat_tag(p) == .typed_pat => h.child(edge, 1usize).ok_or(ElabErr.InvalidType)!,
+        _ => edge,
+    }
+    sigs.resolve_type(fc, file, decl, node)
+}
+
 impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn nominal(*self, value: TermId) -> ?DeclId {
         let head = fc.pool.tag_of(value);
@@ -21,21 +31,27 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let decl? = self.nominal(value.core) else { return error ElabErr.InvalidPattern; }
         let scope? = self.input.*.for_decl(decl) else { return error ElabErr.UnknownName; }
         let owner = scope.owner(decl).unwrap();
-        let root = scope.hir.node(owner.node).unwrap();
-        var count = 0u32;
-        var index = 0u32;
+        var variants = Vec<HirNodeId>.new();
+        infra_headers.leaves(scope, owner.node, variants.ref, 0u32)!;
         var found: ?HirNode = null;
-        for i in 0usize..root.children.len_usize() {
-            let child = scope.hir.node(scope.hir.child(owner.node, i).unwrap()).unwrap();
-            continue while not (child.element matches .clause(.enum_variant));
-            if child.name == name {
-                index = count;
-                found = child;
+        var index = 0u32;
+        for i in 0usize..variants.len() {
+            let id = variants.get(i).unwrap();
+            var entry = scope.hir.node(id).unwrap();
+            continue while entry.name != name;
+            return error ElabErr.Ambiguous while found.is_some();
+            index = i.as(u32);
+            if entry.flags == 5u16 {
+                entry.children = luna_base.ExtraSlice.EMPTY;
             }
-            count += 1u32;
+            if entry.flags == 4u16 {
+                let edge = scope.hir.child(id, 0usize).ok_or(ElabErr.InvalidPattern)!;
+                entry.children = scope.hir.node(edge).unwrap().children;
+            }
+            found = entry;
         }
         let variant? = found else { return error ElabErr.InvalidPattern; }
-        (decl, index, variant, count)
+        (decl, index, variant, variants.len().as(u32))
     }
 
     -- The selected view and its associated tag type belong to the
@@ -117,9 +133,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         var args = Vec<PatId>.new();
         for i in 1usize..n.children.len_usize() {
             let field = source.hir.edge(v.children, i - 1usize).ok_or(ElabErr.InvalidPattern)!;
-            let description = source.hir.node(field).unwrap();
-            let type_node = if description.element matches .clause(.field) { source.hir.child(field, 0usize).unwrap() } else { field }
-            let field_type = sigs.resolve_type(fc, source, decl, type_node)!;
+            let field_type = payload_type(fc, source, decl, field)!;
             let child = self.child(n, i)!;
             let p = self.pattern(child, ty(field_type), domains)!;
             args.push(p);

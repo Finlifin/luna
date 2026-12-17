@@ -50,6 +50,12 @@ fn layout(fc: *Fcu<>, id: TermId, selector: u32, key: u32) -> ?u64 {
     }
     let target = fc.target.*;
     var world = PoolLayoutWorld<>.new(fc.pool, .pointer_bytes = target.pointer_bytes().as(u32));
+    if tag == RawTermTag.PRIMITIVE or tag == RawTermTag.PRIMITIVE_BITVEC or tag == RawTermTag.POINTER {
+        let simple = world.try_layout_of(id)! {
+            _ => return null,
+        }
+        return measure(fc, id, selector, simple);
+    }
     for i in 0usize..fc.decls.first_local().as(usize) + fc.decls.len() {
         let decl = DeclId.new(i.as(u32))?;
         let md = fc.metadata(decl)! {
@@ -153,8 +159,21 @@ fn members(fc: *Fcu<>, t: TermId, names: bool, input: ?UnitInput) -> ?Vec<Compti
     let d = head(fc, t)?;
     let count = fc.field_count(d);
     if names {
-        let file? = input else { return null; }
+        let scope? = input else { return null; }
+        let file = scope.for_decl(d)?;
         let id = file.owner(d)?.node;
+        if file.owner(d)?.item_tag == .enum_def {
+            var variants = Vec<luna_hir.HirNodeId>.new();
+            infra_headers.leaves(file, id, variants.ref, 0u32)! {
+                _ => return null,
+            }
+            return null while variants.len() != count;
+            for i in 0usize..count {
+                let name = file.hir.node(variants.get(i)?)?.name?;
+                fields.push(ComptimeVal.from_term_id(pool.alloc_term(RawTermTag.VAL_SYMBOL, name.raw_u32())));
+            }
+            return fields;
+        }
         for i in 0usize..file.hir.node(id)?.children.len_usize() {
             let field = file.hir.node(file.hir.child(id, i)?)?;
             continue while not (field.element matches .clause(.field) or .clause(.enum_variant) or .clause(.union_variant));

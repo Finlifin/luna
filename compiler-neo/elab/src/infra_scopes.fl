@@ -3,7 +3,6 @@
     static storage keeps the identity of its storage declaration across
     aliases, even after its pointer signature has been published.
 -}
-use infra_impls.trait_head;
 use input.UnitInput;
 use luna_base.{DeclId, SymId, str_as_bytes}
 use luna_hir.HirNodeId;
@@ -26,6 +25,7 @@ impl:scopes Binder {
     fn intrinsic(*self, sym: SymId) -> !ElabErr TermId {
         let fc = self.fc.*;
         let text? = fc.strings.get(sym) else { return error ElabErr.InvalidType; }
+        return TermId.TY_ANY while text == "Any";
         if primitive(text) is id? do {
             return id;
         }
@@ -108,78 +108,14 @@ impl:scopes Binder {
         fc.pool.alloc_term(RawTermTag.RUNTIME_GLOBAL, id.raw_u32())
     }
 
-    -- A trait member can name its own associated declarations before any
-    -- implementation has been selected. Preserve that projection under
-    -- rigid Self, including the enclosing trait's arguments.
-    fn self_projection(*self, name: SymId) -> !ElabErr ?TermId {
-        return null while self.owner.item_tag.* != .trait_def;
-        let iface = self.decl.*;
-        let member? = self.member(iface, name) else { return null; }
-        let input = self.input.*;
-        let item = input.owner(member).ok_or(ElabErr.InvalidDeclaration)!;
-        return null while item.item_tag != .assoc_decl;
-        var declaration = self.nested(member)!;
-        let domain = declaration.resolve(declaration.expression(item.node, 0usize).ok_or(ElabErr.InvalidType)!)!;
-        let tag = if domain == TermId.TY_TYPE { RawTermTag.ASSOCIATED_TYPE } else { RawTermTag.ASSOCIATED_VALUE }
-        let pool = self.fc.*.pool;
-        let trait_type = self.nominal(iface)!;
-        let n = pool.extra_slice(trait_type).len_usize().saturating_sub(2usize);
-        var words = Vec<u32>.new();
-        words.push(iface.raw_u32());
-        words.push(member.raw_u32());
-        words.push(self.receiver()!.raw_u32());
-        words.push(n.as(u32));
-        for i in 0usize..n {
-            words.push(pool.extra_word(trait_type, 2usize + i).ok_or(ElabErr.InvalidDeclaration)!);
-        }
-        pool.intern(tag, 0u32, words.as_slice())
-    }
-
-    fn associated(*self, base: TermId, name: SymId) -> !ElabErr TermId {
-        if self.owner.item_tag.* == .trait_def and base == (self.receiver()!) {
-            if self.self_projection(name)! is result? do {
-                return result;
-            }
-        }
-        let input = self.input.*;
-        let h = input.hir;
-        let item = self.owner.node.*;
-        var found: ?TermId = null;
-        for i in 0usize..h.node(item).unwrap().children.len_usize() {
-            let child = self.child(item, i)!;
-            let row = h.node(child).unwrap();
-            continue while not (row.element matches .clause(.clause_parameter)) or not infra_binders.has(row.flags, 1024u16);
-            let param? = self.binding(row.name.ok_or(ElabErr.InvalidType)!)! else { continue; }
-            continue while param != base;
-            var args = Vec<TermId>.new();
-            let iface = trait_head(self, self.child(child, 0usize)!, args.ref)!;
-            let member? = self.member(iface, name) else { continue; }
-            return error ElabErr.Ambiguous while found.is_some();
-            var words = Vec<u32>.new();
-            words.push(iface.raw_u32());
-            words.push(member.raw_u32());
-            words.push(base.raw_u32());
-            words.push(args.len().as(u32));
-            for j in 0usize..args.len() {
-                words.push(args.get(j).unwrap().raw_u32());
-            }
-            found = self.fc.*.pool.intern(RawTermTag.ASSOCIATED_TYPE, 0u32, words.as_slice());
-        }
-        if found is term? do {
-            return term;
-        }
-        if self.parent() is parent? do {
-            var outer = self.nested(parent)!;
-            outer.frames = self.frames.*;
-            return outer.associated(base, name);
-        }
-        error ElabErr.UnknownName
-    }
-
     fn project(*self, id: HirNodeId, name: SymId) -> !ElabErr TermId {
         let file = self.input.*;
         let root = self.child(id, 0usize)!;
         let .expr(expr) = file.hir.element(root).unwrap() else { return error ElabErr.InvalidType; }
+        if file.hir.expr_tag(expr) == .cast_expr {
+            let base = self.resolve(self.child(root, 0usize)!)!;
+            return self.constraint_member(self.child(root, 1usize)!, base, name)!.ok_or(ElabErr.UnknownName);
+        }
         if file.hir.expr_tag(expr) == .resolved_module {
             let target? = reference(self.fc.*, file, id, name) else { return error ElabErr.UnknownName; }
             return self.named(target);
@@ -214,9 +150,39 @@ impl:scopes Binder {
         let pool = self.fc.*.pool;
         let row = h.node(id).unwrap();
         let .expr(e) = row.element else { return error ElabErr.InvalidType; }
+        if h.expr_tag(e) == .deref {
+            let (parent, ty) = self.reach_path(self.child(id, 0usize)!, depth + 1u32)!;
+            return error ElabErr.InvalidType while pool.tag_of(ty) != RawTermTag.POINTER;
+            let pointee = TermId.from_raw(pool.data_of(ty)).ok_or(ElabErr.InvalidType)!;
+
+            -- A real field index can never be the out - of - range sentinel.
+            let pair = [parent.raw_u32(), u32.MAX];
+            return (pool.intern(RawTermTag.RUNTIME_FIELD, 0u32, pair.as_slice()), pointee);
+        }
         if h.expr_tag(e) != .projection {
             let root = self.reach(id)!;
             let tag = pool.tag_of(root);
+            if tag == RawTermTag.HOLE {
+                let name = row.name.ok_or(ElabErr.InvalidType)!;
+                var binder = self.nested(self.decl.*)!;
+                while true {
+                    let node = binder.owner.node;
+                    let file = binder.input.hir;
+                    for i in 0usize..file.node(node).unwrap().children.len_usize() {
+                        let arg = binder.child(node, i)!;
+                        let item = file.node(arg).unwrap();
+                        continue while not (item.element matches .clause(.clause_parameter)) or item.name != name;
+                        continue while not infra_binders.has(item.flags, 1u16);
+                        let carrier = binder.parameter(arg)!;
+                        if pool.tag_of(carrier) == RawTermTag.LIFT {
+                            return (root, TermId.from_raw(pool.data_of(carrier)).ok_or(ElabErr.InvalidType)!);
+                        }
+                        return (root, carrier);
+                    }
+                    let parent? = binder.parent() else { return error ElabErr.UnknownName; }
+                    binder = binder.nested(parent)!;
+                }
+            }
             return error ElabErr.InvalidType while tag != RawTermTag.BOUND and tag != RawTermTag.BOUND_LARGE;
             let (_, slot, _) = pool.bound_parts(root);
             let item = self.owner.node.*;
@@ -232,7 +198,8 @@ impl:scopes Binder {
         let (base, declared) = self.reach_path(self.child(id, 0usize)!, depth + 1u32)!;
         let key = row.name.ok_or(ElabErr.InvalidType)!;
         var ty = declared;
-        if pool.tag_of(ty) == RawTermTag.POINTER {
+        let indirect = pool.tag_of(ty) == RawTermTag.POINTER;
+        if indirect {
             ty = TermId.from_raw(pool.data_of(ty)).ok_or(ElabErr.InvalidType)!;
         }
         let tag = pool.tag_of(ty);
@@ -241,7 +208,10 @@ impl:scopes Binder {
                 continue while pool.extra_word(ty, i * 2usize + 1usize) != key.raw_u32();
                 let field = TermId.from_raw(pool.extra_word(ty, i * 2usize + 2usize).unwrap()).ok_or(ElabErr.InvalidType)!;
                 let pair = [base.raw_u32(), i.as(u32)];
-                return (pool.intern(RawTermTag.RUNTIME_FIELD, 0u32, pair.as_slice()), field);
+                return (
+                    pool.intern(RawTermTag.RUNTIME_FIELD, 0u32, pair.as_slice()),
+                    if indirect { pool.alloc_term(RawTermTag.POINTER, field.raw_u32()) } else { field },
+                );
             }
             return error ElabErr.UnknownName;
         }
@@ -266,11 +236,34 @@ impl:scopes Binder {
                         args.push(luna_pool.TypeRef.pure_core(t));
                     }
                 }
-                return (path, pool.subst_term(field, args.as_slice()).core);
+                let actual = pool.subst_term(field, args.as_slice()).core;
+                return (path, if indirect { pool.alloc_term(RawTermTag.POINTER, actual.raw_u32()) } else { actual });
             }
             position += 1u32;
         }
         error ElabErr.UnknownName
+    }
+
+    -- A comma - separated reach list is the conjunction of its members.
+    -- Preserve the written order in the nested result qualifiers.
+    fn reach_qualified(*self, id: HirNodeId, inner: TermId, depth: u32) -> !ElabErr TermId {
+        return error ElabErr.BudgetExhausted while depth >= 128u32;
+        let h = self.input.hir.*;
+        let row = h.node(id).unwrap();
+        let .expr(e) = row.element else { return error ElabErr.InvalidType; }
+        if h.expr_tag(e) == .tuple_expr {
+            var result = inner;
+            var i = row.children.len_usize();
+            return error ElabErr.InvalidType while i == 0usize;
+            while i > 0usize {
+                i -= 1usize;
+                result = self.reach_qualified(self.child(id, i)!, result, depth + 1u32)!;
+            }
+            return result;
+        }
+        let path = self.reach(id)!;
+        let words = [inner.raw_u32(), TermId.TY_REACHABILITY.raw_u32(), path.raw_u32()];
+        self.fc.*.pool.intern(RawTermTag.REACHABILITY_QUALIFIED, 0u32, words.as_slice())
     }
 
     fn reach(*self, id: HirNodeId) -> !ElabErr TermId {
@@ -281,7 +274,12 @@ impl:scopes Binder {
         let kind = h.expr_tag(e).unwrap();
         let fc = self.fc.*;
         return self.recipe(id, true) while kind == .call;
-        if kind == .projection {
+        if kind == .take_view and row.view.unwrap().kind == .take_cell {
+            let (parent, _) = self.reach_path(self.child(id, 0usize)!, 0u32)!;
+            let pair = [parent.raw_u32(), u32.MAX - 1u32];
+            return fc.pool.intern(RawTermTag.RUNTIME_FIELD, 0u32, pair.as_slice());
+        }
+        if kind == .projection or kind == .deref {
             let (path, _) = self.reach_path(id, 0u32)!;
             return path;
         }

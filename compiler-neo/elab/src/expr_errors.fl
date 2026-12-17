@@ -48,11 +48,9 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             words.push(.word(index));
             words.push(.word(count.as(u32)));
             for i in 0usize..count {
-                let field = self.child(entry, i)!;
-                let def = self.node(field);
-                let named = def.element matches .clause(.field);
-                let type_node = if named { self.child(def, 0usize)! } else { field }
-                let kind = ty(sigs.resolve_type(fc, self.input.*, id, type_node)!);
+                let file = self.input.*.for_decl(id).ok_or(ElabErr.UnknownName)!;
+                let field = file.hir.edge(entry.children, i).ok_or(ElabErr.InvalidCall)!;
+                let kind = ty(patterns.payload_type(fc, file, id, field)!);
                 let value = self.check(self.child(call, i + 1usize)!, kind)!;
                 words.push(.expr(value));
             }

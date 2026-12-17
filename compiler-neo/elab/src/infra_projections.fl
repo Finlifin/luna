@@ -1,0 +1,192 @@
+{-
+    A signature sees the declarations of a trait and its supertraits.
+    No implementation has been selected yet. Retain the declaring trait,
+    receiver, trait arguments and family arguments in the projection.
+-}
+use infra_impls.trait_head;
+use luna_base.{DeclId, SymId}
+use luna_hir.HirNodeId;
+use luna_pool.{RawTermTag, TermId, TypeRef}
+use sigs.Binder;
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+fn merge(left: ?TermId, right: ?TermId) -> !ElabErr ?TermId {
+    let b? = right else { return left; }
+    if left is a? do {
+        return error ElabErr.Ambiguous while a != b;
+    }
+    b
+}
+
+impl:projections Binder {
+    fn interface_member(*self, iface: DeclId, args: Slice<TermId>, base: TermId, name: SymId) -> !ElabErr ?TermId {
+        var scope = self.nested(iface)!;
+        return null while scope.owner.item_tag != .trait_def;
+        let file = scope.input;
+        let h = file.hir;
+        if self.member(iface, name) is member? do {
+            let item = file.owner(member).ok_or(ElabErr.InvalidDeclaration)!;
+            return null while item.item_tag != .assoc_decl;
+            var declaration = self.nested(member)!;
+            let annotation = declaration.expression(item.node, 0usize).ok_or(ElabErr.InvalidType)!;
+            let .expr(e) = h.element(annotation).unwrap() else { return error ElabErr.InvalidType; }
+            let family = h.expr_tag(e).unwrap() matches .ty_for or .ty_fn or .ty_nf_fn;
+            let type_member = not family and (declaration.resolve(annotation)!) == TermId.TY_TYPE;
+            let tag = if type_member { RawTermTag.ASSOCIATED_TYPE } else { RawTermTag.ASSOCIATED_VALUE }
+            var words = Vec<u32>.new();
+            words.push(iface.raw_u32());
+            words.push(member.raw_u32());
+            words.push(base.raw_u32());
+            words.push(args.len().as(u32));
+            for i in 0usize..args.len() {
+                words.push(args[i].*.raw_u32());
+            }
+            return self.fc.*.pool.intern(tag, 0u32, words.as_slice());
+        }
+        var values = Vec<TypeRef>.new();
+        for i in 0usize..args.len() {
+            values.push(TypeRef.pure_core(args[i].*));
+        }
+        scope.alias_args = values.as_slice();
+        var parent: ?TermId = null;
+        let node = scope.owner.node;
+        for i in 0usize..h.node(node).unwrap().children.len_usize() {
+            let edge = scope.child(node, i)!;
+            continue while not (h.element(edge).unwrap() matches .expr(_));
+            parent = merge(parent, scope.constraint_member(edge, base, name)!)!;
+        }
+        parent
+    }
+
+    fn constraint_member(*self, bound: HirNodeId, base: TermId, name: SymId) -> !ElabErr ?TermId {
+        let h = self.input.hir.*;
+        let row = h.node(bound).unwrap();
+        if row.token is key? do {
+            if self.fc.*.strings.get(key) == "+" {
+                let lhs = self.constraint_member(self.child(bound, 0usize)!, base, name)!;
+                let rhs = self.constraint_member(self.child(bound, 1usize)!, base, name)!;
+                return merge(lhs, rhs);
+            }
+        }
+        var args = Vec<TermId>.new();
+        let iface = trait_head(self, bound, args.ref)!;
+        self.interface_member(iface, args.as_slice(), base, name)
+    }
+
+    fn self_projection(*self, name: SymId) -> !ElabErr ?TermId {
+        let iface = self.decl.*;
+        let kind = self.owner.item_tag.*;
+        return null while not (kind matches .trait_def or .impl_trait_def or .deriver_def);
+        let member? = self.member(iface, name) else {
+            -- While substituting a supertrait head, its arguments are resolved
+            -- in the formal scope. Looking through that same edge again
+            -- would make a primitive argument recursively depend on itself.
+            return null while kind != .trait_def or self.alias_args.*.is_some();
+            return self.trait_projection(self.receiver()!, name);
+        }
+        return null while self.input.*.owner(member).unwrap().item_tag != .assoc_decl;
+        let base = self.receiver()!;
+        if kind != .trait_def {
+            let head = self.expression(self.owner.node.*, 0usize).ok_or(ElabErr.InvalidDeclaration)!;
+            return self.constraint_member(head, base, name);
+        }
+        self.trait_projection(base, name)
+    }
+
+    fn trait_projection(*self, base: TermId, name: SymId) -> !ElabErr ?TermId {
+        let pool = self.fc.*.pool;
+        let iface = self.decl.*;
+        let trait_type = self.nominal(iface)!;
+        var args = Vec<TermId>.new();
+        let n = pool.extra_slice(trait_type).len_usize().saturating_sub(2usize);
+        for i in 0usize..n {
+            args.push(TermId.from_raw(pool.extra_word(trait_type, 2usize + i).unwrap()).ok_or(ElabErr.InvalidDeclaration)!);
+        }
+        self.interface_member(iface, args.as_slice(), base, name)
+    }
+
+    fn associated(*self, base: TermId, name: SymId) -> !ElabErr TermId {
+        let input = self.input.*;
+        let h = input.hir;
+        let item = self.owner.node.*;
+        var found: ?TermId = null;
+        if self.owner.item_tag.* == .trait_def and base == (self.receiver()!) {
+            found = self.trait_projection(base, name)!;
+        }
+        for i in 0usize..h.node(item).unwrap().children.len_usize() {
+            let child = self.child(item, i)!;
+            let row = h.node(child).unwrap();
+            if row.element matches .clause(.clause_parameter) {
+                continue while not infra_binders.has(row.flags, 1024u16);
+                let param? = self.binding(row.name.ok_or(ElabErr.InvalidType)!)! else { continue; }
+                continue while param != base;
+                found = merge(found, self.constraint_member(self.child(child, 0usize)!, base, name)!)!;
+            }
+            continue while not (row.element matches .clause(.requires_clause));
+            for j in 0usize..row.children.len_usize() {
+                let req = self.child(child, j)!;
+                let op? = h.node(req).unwrap().token else { continue; }
+                continue while self.fc.*.strings.get(op) != ":-";
+                let subject = self.child(req, 0usize)!;
+                let .expr(e) = h.element(subject).unwrap() else { continue; }
+                continue while not (h.expr_tag(e).unwrap() matches .ty_self or .resolved_clause_param or .resolved_param or .path);
+                continue while self.resolve(subject)! != base;
+                found = merge(found, self.constraint_member(self.child(req, 1usize)!, base, name)!)!;
+            }
+        }
+        if found is term? do {
+            return term;
+        }
+        if self.parent() is parent? do {
+            var outer = self.nested(parent)!;
+            outer.frames = self.frames.*;
+            return outer.associated(base, name);
+        }
+        error ElabErr.UnknownName
+    }
+
+    fn family_call(*self, head: HirNodeId, args: Slice<TermId>, nf: bool) -> !ElabErr ?TermId {
+        let h = self.input.hir.*;
+        let row = h.node(head).unwrap();
+        let .expr(e) = row.element else { return null; }
+        return null while h.expr_tag(e) != .path;
+        let key? = row.name else { return null; }
+        let target? = self.binding(key)! else { return null; }
+        let pool = self.fc.*.pool;
+        return null while pool.tag_of(target) != RawTermTag.ASSOCIATED_VALUE;
+        let member = DeclId.new(pool.extra_word(target, 1usize).unwrap()).ok_or(ElabErr.InvalidDeclaration)!;
+        var binder = self.nested(member)!;
+        let scope = binder.input.hir;
+        let annotation = binder.expression(binder.owner.node, 0usize).ok_or(ElabErr.InvalidType)!;
+        let .expr(kind) = scope.element(annotation).unwrap() else { return error ElabErr.InvalidCall; }
+        let family = scope.expr_tag(kind).unwrap();
+        return error ElabErr.InvalidCall while not (family matches .ty_for or .ty_fn or .ty_nf_fn) or nf != (family != .ty_fn);
+        let output = binder.expression(annotation, 0usize).ok_or(ElabErr.InvalidType)!;
+        return error ElabErr.InvalidType while binder.resolve(output)! != TermId.TY_TYPE;
+        var count = 0usize;
+        for i in 0usize..scope.node(annotation).unwrap().children.len_usize() {
+            let edge = binder.child(annotation, i)!;
+            let param = scope.node(edge).unwrap();
+            continue while not (param.element matches .clause(.parameter));
+            return error ElabErr.InvalidCall while count >= args.len();
+            let domain = binder.domain_sort(edge, param);
+            let sort = pool.sort(args[count].*);
+            return error ElabErr.InvalidType while (domain == 0u32 and sort != .ty) or (domain == 1u32 and sort != .comptime_val);
+            count += 1usize;
+        }
+        return error ElabErr.InvalidCall while count != args.len();
+        var words = Vec<u32>.new();
+        for i in 0usize..4usize {
+            words.push(pool.extra_word(target, i).unwrap());
+        }
+        words.push(count.as(u32));
+        for i in 4usize..pool.extra_slice(target).len_usize() {
+            words.push(pool.extra_word(target, i).unwrap());
+        }
+        for i in 0usize..count {
+            words.push(args[i].*.raw_u32());
+        }
+        pool.intern(RawTermTag.ASSOCIATED_TYPE_CALL, 0u32, words.as_slice())
+    }
+}

@@ -88,12 +88,21 @@ fn function_core(fc: *Fcu<>, sig: TermId) -> ?TermId {
     null
 }
 
+struct TypeFailure {
+    decl: DeclId,
+    node: HirNodeId,
+    bad_layout_abi: bool = false,
+}
+
+derive Clone, Copy for TypeFailure;
+
 struct Binder {
     fc: *Fcu<>,
     input: UnitInput,
     decl: DeclId,
     owner: HirOwnerRecord,
     depth: u32,
+    failure: ?*?TypeFailure = null,
     frames: u32 = 0u32,
     alias_args: ?Slice<TypeRef> = null,
     runtime_scope: ?*expr_runtime.RuntimeScope = null,
@@ -102,6 +111,7 @@ struct Binder {
     impl use @infra_rows.rows;
     impl use @infra_binders.binders;
     impl use @infra_scopes.scopes;
+    impl use @infra_projections.projections;
 }
 
 impl Binder {
@@ -119,6 +129,7 @@ impl Binder {
     fn nested(*self, decl: DeclId) -> !ElabErr Self {
         let input? = self.input.*.for_decl(decl) else { return error ElabErr.InvalidDeclaration; }
         var child = Self.open(self.fc.*, input, decl)!;
+        child.failure = self.failure.*;
         child.depth = self.depth.* + 1u32;
         return error ElabErr.BudgetExhausted while child.depth >= 128u32;
         child

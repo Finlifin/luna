@@ -28,6 +28,73 @@ fn members(fc: *Fcu<>, input: UnitInput, decl: DeclId) -> !ElabErr void {
     return error ElabErr.InvalidDeclaration while not fc.decls.set_associated(decl, ids.as_slice());
 }
 
+-- Nested enum groups contribute leaf discriminants in declaration
+-- order. Explicit discriminants are values, never payload types.
+fn leaves(file: UnitInput, id: HirNodeId, out: *Vec<HirNodeId>, depth: u32) -> !ElabErr void {
+    return error ElabErr.BudgetExhausted while depth >= 128u32;
+    let h = file.hir;
+    let parent = h.node(id).unwrap();
+    for i in 0usize..parent.children.len_usize() {
+        let child = h.child(id, i).unwrap();
+        let n = h.node(child).unwrap();
+        continue while not (n.element matches .clause(.enum_variant));
+        if n.flags == 1u16 {
+            leaves(file, child, out, depth + 1u32)!;
+        } else {
+            out.push(child);
+        }
+    }
+}
+
+fn variant_payloads(b: *Binder, id: HirNodeId, out: *Vec<TermId>) -> !ElabErr void {
+    let h = b.input.hir.*;
+    let n = h.node(id).unwrap();
+    let count = n.children.len_usize();
+    if count == 0usize or n.flags == 5u16 {
+        out.push(TermId.TY_UNIT);
+        return;
+    }
+    let first = b.child(id, 0usize)!;
+    if count == 1usize and h.element(first).unwrap() matches .expr(_) {
+        out.push(b.resolve(first)!);
+        return;
+    }
+    var row = Vec<u32>.new();
+    row.push(0u32);
+    if n.flags == 4u16 {
+        let .pattern(pat) = h.element(first).unwrap() else { return error ElabErr.InvalidPattern; }
+        if h.pat_tag(pat) == .bitvec_pat {
+            for i in 0usize..h.node(first).unwrap().children.len_usize() {
+                let edge = b.child(first, i)!;
+                let .pattern(p) = h.element(edge).unwrap() else { return error ElabErr.InvalidPattern; }
+                if h.pat_tag(p) == .typed_pat {
+                    let var_name = h.node(b.child(edge, 0usize)!).unwrap().name;
+                    row.push(var_name.unwrap_or(luna_base.SymId.EMPTY).raw_u32());
+                    row.push(b.resolve(b.child(edge, 1usize)!)!.raw_u32());
+                } else {
+                    return error ElabErr.InvalidPattern while not h.node(edge).unwrap().children.is_empty();
+                }
+            }
+        } else {
+            return error ElabErr.InvalidPattern while not h.node(first).unwrap().children.is_empty();
+        }
+    } else {
+        for i in 0usize..count {
+            let child = b.child(id, i)!;
+            let field = h.node(child).unwrap();
+            let ty = if field.element matches .clause(.field) { b.child(child, 0usize)! } else { child }
+            row.push(field.name.unwrap_or(luna_base.SymId.EMPTY).raw_u32());
+            row.push(b.resolve(ty)!.raw_u32());
+        }
+    }
+    if row.len() == 1usize {
+        out.push(TermId.TY_UNIT);
+    } else {
+        row.set(0usize, ((row.len() - 1usize) / 2usize).as(u32));
+        out.push(b.fc.*.pool.intern(RawTermTag.RECORD, 0u32, row.as_slice()));
+    }
+}
+
 fn fields(binder: *Binder, layout: ?NominalKind) -> !ElabErr TermId {
     let h = binder.input.hir.*;
     let item = binder.owner.node.*;
@@ -47,28 +114,14 @@ fn fields(binder: *Binder, layout: ?NominalKind) -> !ElabErr TermId {
         let node = h.node(edge).unwrap();
         node.element match {
             .clause(.field) or .clause(.union_variant) => terms.push(binder.resolve(binder.child(edge, 0usize)!)!),
-            .clause(.enum_variant) => {
-                if node.children.is_empty() {
-                    terms.push(TermId.TY_UNIT);
-                    continue;
-                }
-                let first = binder.child(edge, 0usize)!;
-                if node.children.len == 1u32 and h.element(first).unwrap() matches .expr(_) {
-                    terms.push(binder.resolve(first)!);
-                    continue;
-                }
-                var row = Vec<u32>.new();
-                row.push(node.children.len);
-                for j in 0usize..node.children.len_usize() {
-                    let payload = binder.child(edge, j)!;
-                    let field = h.node(payload).unwrap();
-                    let ty = if field.element matches .clause(.field) { binder.child(payload, 0usize)! } else { payload }
-                    row.push(field.name.unwrap_or(luna_base.SymId.EMPTY).raw_u32());
-                    row.push(binder.resolve(ty)!.raw_u32());
-                }
-                terms.push(binder.fc.*.pool.intern(RawTermTag.RECORD, 0u32, row.as_slice()));
-            },
             _ => {},
+        }
+    }
+    if kind == .enumeration {
+        var variants = Vec<HirNodeId>.new();
+        leaves(binder.input.*, item, variants.ref, 0u32)!;
+        for i in 0usize..variants.len() {
+            variant_payloads(binder, variants.get(i).unwrap(), terms.ref)!;
         }
     }
     let decl = binder.decl.*;
@@ -77,7 +130,7 @@ fn fields(binder: *Binder, layout: ?NominalKind) -> !ElabErr TermId {
     core
 }
 
-fn header(input: UnitInput, decl: DeclId) -> #ElabEnv !ElabErr TermId {
+fn header(input: UnitInput, decl: DeclId, failure: *?sigs.TypeFailure) -> #ElabEnv !ElabErr TermId {
     let fc = ElabEnv.fcu()#;
     let worker = ElabEnv.pt()#;
     if worker.active is active? do {
@@ -86,6 +139,7 @@ fn header(input: UnitInput, decl: DeclId) -> #ElabEnv !ElabErr TermId {
     let target = ElabEnv.target()#;
     return error ElabErr.InvalidType while target.pointer_bytes() == 0u8;
     var binder = Binder.open(fc, input, decl)!;
+    binder.failure = failure;
     let owner = binder.owner;
     let attrs = infra_attrs.read(binder.ref)!;
     if owner.item_tag == .effect_def {
@@ -142,7 +196,8 @@ pub fn elaborate_decl_sig(pt: *PerThread<fc>, input: UnitInput, decl: DeclId) ->
         }
     }
     let worker = ThreadView { tid: pt.tid.*, active: pt.active_unit.* }
-    let result = header(input, decl)# {
+    var failure: ?sigs.TypeFailure = null;
+    let result = header(input, decl, failure.ref)# {
         ElabEnv.fcu() => fc,
         ElabEnv.pt() => worker,
         ElabEnv.target() => fc.target.*,
@@ -157,7 +212,20 @@ pub fn elaborate_decl_sig(pt: *PerThread<fc>, input: UnitInput, decl: DeclId) ->
                 .Unsupported => "unsupported declaration kind",
                 _ => "invalid type in declaration signature",
             }
-            diagnostic(input, owner.node, 5200u16, message)#;
+            if failure is at? do {
+                let file = input.for_decl(at.decl).unwrap();
+                let node = file.hir.node(at.node).unwrap();
+                let kind = file.hir.kind_name(at.node);
+                let name = fc.strings.get(node.name.unwrap_or(luna_base.SymId.EMPTY)).unwrap_or("");
+                let detail = when {
+                    at.bad_layout_abi => String<>.from_str("struct and union layout ABI must be .c"),
+                    name.is_empty() => std.fmt.format("{} ({})", message, kind),
+                    else => std.fmt.format("{} at `{}`", message, name),
+                }
+                diagnostic(file, at.node, 5200u16, detail.as_str())#;
+            } else {
+                diagnostic(input, owner.node, 5200u16, message)#;
+            }
             return error err;
         },
     }

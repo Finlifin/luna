@@ -31,16 +31,23 @@ fn return_root(pool: *SemanticPool<>, path: TermId) -> !VerifyErr ?Place {
     var current = path;
     var depth = 0u32;
     var fields = 0u32;
+    var indirect = 0u32;
     for _ in 0usize..128usize {
         let tag = pool.tag_of(current);
         if tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE {
             let (_, index, _) = pool.bound_parts(current);
-            return Place { root: .param, ordinal: index, depth: depth, path: fields }
+            return Place { root: .param, ordinal: index, depth: depth, path: fields, indirect: indirect }
         }
         return null while tag != RawTermTag.RUNTIME_FIELD;
         let ordinal = pool.extra_word(current, 1usize).ok_or(VerifyErr.CfgMalformed)!;
-        return error VerifyErr.CfgMalformed while depth >= 4u32 or ordinal > 255u32;
-        fields += ordinal.wrapping_shl(depth * 8u32);
+        return error VerifyErr.CfgMalformed while depth >= 4u32;
+        if ordinal >= u32.MAX - 1u32 {
+            indirect += 1u32.wrapping_shl(depth);
+            fields += (u32.MAX - ordinal).wrapping_shl(depth * 8u32);
+        } else {
+            return error VerifyErr.CfgMalformed while ordinal > 255u32;
+            fields += ordinal.wrapping_shl(depth * 8u32);
+        }
         depth += 1u32;
         current = term(pool, current, 0usize)!;
     }
@@ -170,4 +177,18 @@ test qualified_result_has_disjoint_rows_and_borrow_root {
     std.panic.assert_eq(p.tag_of(s.effects.term()), RawTermTag.EFFECT_ROW);
     std.panic.assert_eq(p.extra_word(s.errors.term(), 1usize).unwrap(), TermId.TY_U32.raw_u32());
     std.panic.assert_eq(p.extra_word(s.effects.term(), 0usize).unwrap(), 1u32);
+}
+
+test result_dereference_is_distinct_from_field_zero_in_frozen_facts {
+    var pool = SemanticPool<>.new();
+    let p = pool.ref;
+    let formal = p.try_bound(0u32, 2u32, 2u32).unwrap();
+    let ptr = [formal.raw_u32(), u32.MAX];
+    let field = [formal.raw_u32(), 0u32];
+    let a = return_root(p, p.intern(RawTermTag.RUNTIME_FIELD, 0u32, ptr.as_slice())).unwrap().unwrap();
+    let b = return_root(p, p.intern(RawTermTag.RUNTIME_FIELD, 0u32, field.as_slice())).unwrap().unwrap();
+    std.panic.assert(a != b and not a.covers(b));
+    var encoded = Vec<u32>.new();
+    a.encode(encoded.ref);
+    std.panic.assert_eq(Place.decode(encoded.as_slice(), 0usize), a);
 }
