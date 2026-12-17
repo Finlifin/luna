@@ -3,5 +3,6 @@
 -}
 pub use config.{FormatConfig, FormatDirective, FormatErr, NewlineStyle, SmallHeuristics}
 pub use formatter.{FormatOutput, format_source}
+pub use settings.FormatSettings;
 
 use tests;

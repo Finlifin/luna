@@ -1,0 +1,80 @@
+{-
+    Sort only adjacent, comment-free top-level imports. Keep their
+    original token ranges intact and do not move imports across an
+    attributed item or a directive. Compare significant tokens only.
+-}
+use config.FormatErr;
+use directives.Keep;
+use layout.Layout;
+use luna_base.str_as_bytes;
+use luna_lex.{TokenKind, TriviaKind}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+impl:order_imports Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
+    fn sortable(*self, i: usize, first: usize) -> bool {
+        return false while i >= self.marks.*.len();
+        let mark = self.mark(i);
+        return false while not mark.top or not mark.import or self.kind(i) == TokenKind.punct_caret;
+        return false while self.kind(i) != self.kind(first);
+        if mark.commented {
+            return false while i != first;
+            for idx in mark.leading..mark.after {
+                let p = self.pieces.*[idx].*;
+                return false while p.is_comment() and (idx >= mark.trailing or p.kind != TriviaKind.fmt_directive);
+            }
+        }
+        for idx in (i + 1usize)..=mark.end {
+            return false while self.mark(idx).commented;
+        }
+        let next = self.mark(mark.end + 1usize);
+        if next.kind.is_eof() {
+            for idx in next.leading..next.trailing {
+                let piece = self.pieces.*[idx].*;
+                break while piece.kind == TriviaKind.newline;
+                return false while piece.is_comment();
+            }
+        }
+        true
+    }
+
+    fn compare_imports(*self, left: usize, right: usize) -> Order {
+        let ln = self.mark(left).end - left + 1usize;
+        let rn = self.mark(right).end - right + 1usize;
+        for i in 0usize..ln.min(rn) {
+            let a = str_as_bytes(self.slice(self.start(left + i), self.end(left + i)));
+            let b = str_as_bytes(self.slice(self.start(right + i), self.end(right + i)));
+            let result = a.cmp(b.ref);
+            result match {
+                .equal => {},
+                .less => return .less,
+                .greater => return .greater,
+            }
+        }
+        ln.cmp(rn.ref)
+    }
+
+    fn import_run(*self, start: usize) -> ![AllocErr, FormatErr] usize {
+        return start while self.scope.off.* or not self.scope.style.reorder_imports.* or self.scope.keep_next.* != Keep.format;
+        return start while not self.sortable(start, start);
+        var order = Vec<usize, .A = A, .allocator = alloc>.new();
+        var i = start;
+        while self.sortable(i, start) {
+            order.try_push(i)!;
+            i = self.mark(i).end + 1usize;
+        }
+        var ordered = order.as_slice();
+        ordered.sort_by(|l, r| do { self.compare_imports(l.*, r.*) });
+        for j in 0usize..ordered.len() {
+            var pos = ordered[j].*;
+            let end = self.mark(pos).end;
+            while pos <= end {
+                if pos != start {
+                    self.leading(pos)!;
+                }
+                pos = self.single(pos)!;
+            }
+        }
+        i
+    }
+}

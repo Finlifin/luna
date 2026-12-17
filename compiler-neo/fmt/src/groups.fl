@@ -1,0 +1,109 @@
+{-
+    Measure delimited lists without using source whitespace as a width
+    estimate. Each group owns its commas and trailing comma. The stack
+    stores prefix sums so nested lists take a single left-to-right pass.
+-}
+use config.{FormatConfig, SmallHeuristics}
+use luna_lex.TokenKind;
+use plan.Mark;
+use spacing.{Edge, Gap}
+use std.prelude.*;
+use unicode_kit.display_width;
+
+enum Frame {
+    file,
+    block,
+    object,
+    path,
+    list,
+    expanded,
+}
+
+derive Clone, Copy, Eq for Frame;
+
+impl Frame {
+    pure fn breaks(self) -> bool = self == Frame.block or self == Frame.expanded;
+}
+
+struct Group {
+    start: usize,
+    column: usize,
+    comments: usize,
+    commas: usize,
+}
+
+derive Clone, Copy for Group;
+
+pure fn is_open(kind: TokenKind) -> bool {
+    kind match {
+        .punct_lbrace or .punct_lparen or .punct_lbracket or .punct_lt => true,
+        _ => false,
+    }
+}
+
+pure fn is_close(kind: TokenKind) -> bool {
+    kind match {
+        .punct_rbrace or .punct_rparen or .punct_rbracket or .punct_gt => true,
+        _ => false,
+    }
+}
+
+fn measure(marks: *Vec<Mark>, input: str) {
+    var stack = Vec<Group>.new();
+    var column = 0usize;
+    var comments = 0usize;
+    var previous: ?Edge = null;
+    var end = 0u32;
+    for i in 0usize..marks.len() {
+        let mark = marks.get(i).unwrap();
+        let dot = previous.is_some() and previous.unwrap().token == TokenKind.punct_dot;
+        let edge = mark.edge(dot);
+        if previous is left? do {
+            if left.before(edge, end == mark.start_byte) != Gap.tight {
+                column = column.saturating_add(1usize);
+            }
+        }
+        if is_open(mark.kind) {
+            stack.push(Group { start: i, column: column, comments: comments, commas: 0usize });
+            if dot and mark.kind == TokenKind.punct_lbrace {
+                marks.get_ref(i).unwrap().path.* = true;
+            }
+        }
+        if mark.commented {
+            comments += 1usize;
+        }
+        end = mark.end_byte;
+        let spelling = input.slice(mark.start_byte.as(u64), end.as(u64)).unwrap();
+        column = column.saturating_add(display_width(spelling));
+        if mark.kind == TokenKind.punct_comma and not stack.is_empty() {
+            stack.get_ref(stack.len() - 1usize).unwrap().commas.* += 1usize;
+        }
+        if is_close(mark.kind) and not stack.is_empty() {
+            let open = stack.pop().unwrap();
+            let head = marks.get_ref(open.start).unwrap();
+            head.width.* = column - open.column;
+            head.list.* = open.commas != 0usize;
+            head.multiline.* = comments != open.comments or (previous.is_some() and previous.unwrap().token == TokenKind.punct_comma);
+        }
+        previous = edge;
+    }
+}
+
+fn frame(mark: Mark, style: FormatConfig, column: usize) -> Frame {
+    let brace = mark.kind == TokenKind.punct_lbrace;
+    return .block while brace and not mark.compact and not mark.path;
+    let width = style.max_width.as(usize);
+    let limit = style.use_small_heuristics match {
+        .off => 0usize,
+        .default_heur if brace and not mark.path => width * 35usize / 100usize,
+        .default_heur if not mark.path => width * 60usize / 100usize,
+        _ => width,
+    }
+    when {
+        mark.multiline => .expanded,
+        mark.list and (mark.width > limit or mark.width > width.saturating_sub(column)) => .expanded,
+        mark.path => .path,
+        brace => .object,
+        else => .list,
+    }
+}

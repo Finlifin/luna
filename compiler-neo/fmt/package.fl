@@ -1,7 +1,7 @@
 {-
     `luna_fmt`: Lossless, self-verifying Flurry source formatter.
-    Depends ONLY on `luna_base`, `luna_lex`, `luna_syntax`, `pretty_print`, `diff_kit`, `source_map`
-    (zero midend/backend dependencies, enabling immediate differential checks against Stage-0 `luna fmt`).
+    Shares front-end syntax and source snapshots. Layout uses pretty_print
+    and unicode_kit, configuration uses glob_match and check mode uses diff_kit.
 -}
 pub const PACKAGE = {
     namespace: "lang.flurry.compiler",
@@ -16,6 +16,8 @@ pub const PACKAGE = {
         luna_syntax: { path: "../syntax" },
         source_map: { path: "../../packages/source_map" },
         pretty_print: { path: "../../packages/pretty_print" },
+        unicode_kit: { path: "../../packages/unicode_kit" },
+        glob_match: { path: "../../packages/glob_match" },
         diff_kit: { path: "../../packages/diff_kit" },
     },
 }

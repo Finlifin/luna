@@ -1,0 +1,119 @@
+{-
+    Re-lex and re-parse a fresh snapshot. Ignore trivia in structural
+    hashes, count comments separately and canonicalize only adjacent
+    imports, preserving multiplicity and all other declaration order.
+-}
+use config.FormatErr;
+use layout.token;
+use luna_base.{Blake3Hasher, Digest128, StringPool, emit_diag}
+use luna_lex.{TokenStream, TriviaPiece, tokenize_file}
+use luna_syntax.{AstTag, AstTree, parse_file}
+use source_map.{FileId, SourceMap}
+use std.prelude.*;
+
+struct Fingerprint {
+    syntax: Digest128,
+    comments: usize,
+}
+
+derive Clone, Copy, Eq for Fingerprint;
+
+struct Key {
+    header: Digest128,
+    body: Digest128,
+}
+
+derive Clone, Copy, Eq, Ord for Key;
+
+impl Key {
+    fn feed(self, hash: *Blake3Hasher) {
+        let a = self.header.bytes;
+        hash.write_bytes(a.as_slice());
+        let b = self.body.bytes;
+        hash.write_bytes(b.as_slice());
+    }
+}
+
+fn flush_imports(imports: *Vec<Key>, hash: *Blake3Hasher) {
+    return while imports.is_empty();
+    var range = imports.as_slice();
+    range.sort_unstable();
+    for i in 0usize..range.len() {
+        range[i].*.feed(hash);
+    }
+    imports.clear();
+}
+
+fn comment_count(trivia: Slice<TriviaPiece>) -> usize {
+    var count = 0usize;
+    for i in 0usize..trivia.len() {
+        if trivia[i].*.is_comment() {
+            count += 1usize;
+        }
+    }
+    count
+}
+
+fn fingerprint(tree: *AstTree<map, file>, tokens: *TokenStream<map, file>) -> Fingerprint where quote map: *SourceMap, quote file: FileId {
+    var hash = Blake3Hasher.new();
+    var comments = 0usize;
+    for i in 0usize..tokens.len() {
+        comments += comment_count(tokens.leading_trivia(token(i))) + comment_count(tokens.trailing_trivia(token(i)));
+    }
+    var imports = Vec<Key>.new();
+    let items = tree.top_levels();
+    for i in 0usize..items.len() {
+        let item = items[i].*;
+        let key = Key { header: item.header_hash, body: item.body_hash }
+        if tree.tag(item.node) == AstTag.item_use {
+            imports.push(key);
+        } else {
+            flush_imports(imports.ref, hash.ref);
+            key.feed(hash.ref);
+        }
+    }
+    flush_imports(imports.ref, hash.ref);
+    Fingerprint { syntax: hash.finish_128(), comments: comments }
+}
+
+use plan.Mark;
+
+struct Snapshot {
+    marks: Vec<Mark>,
+    trivia: Vec<TriviaPiece>,
+    fingerprint: Fingerprint,
+}
+
+fn analyze(text: str, layout: bool) -> !FormatErr Snapshot {
+    var map = SourceMap<>.new();
+    let file = map.add("input.fl", text);
+    var result = analyze_snapshot<map.ref, file>(layout)!;
+    if layout {
+        groups.measure(result.marks.ref, text);
+    }
+    result
+}
+
+fn analyze_snapshot(layout: bool) -> !FormatErr Snapshot where quote map: *SourceMap, quote file: FileId {
+    var strings = StringPool<>.new();
+    var failed = false;
+    let lexed = tokenize_file<map, file>(strings.ref)# {
+        emit_diag(d) => {
+            failed = failed or d.severity == .error_sev;
+        },
+    }
+    var stream = lexed! {
+        _ => return error FormatErr.ParseFailed,
+    }
+    var tree = parse_file<map, file>(stream.ref, strings.ref)# {
+        emit_diag(d) => {
+            failed = failed or d.severity == .error_sev;
+        },
+    }
+    return error FormatErr.ParseFailed while failed;
+    var snapshot = Snapshot { marks: Vec<Mark>.new(), trivia: Vec<TriviaPiece>.new(), fingerprint: fingerprint(tree.ref, stream.ref) }
+    if layout {
+        plan.plan(tree.ref, stream.ref, snapshot.marks.ref, snapshot.trivia.ref);
+    }
+    snapshot
+}

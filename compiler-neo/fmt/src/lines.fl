@@ -1,0 +1,233 @@
+{-
+    Build one logical line in pretty_print, grouping soft breaks at the
+    current width. Buffer only consecutive lines with end comments so
+    their columns can be aligned without rewriting rendered source.
+-}
+use config.{FormatConfig, FormatErr, NewlineStyle, SmallHeuristics}
+use pretty_print.{Doc, Docs}
+use spacing.Gap;
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+use unicode_kit.display_width;
+
+struct AnnotatedLine where A :- Allocator, quote alloc: lift *A {
+    code: String<.A = A, .allocator = alloc>,
+    column: usize,
+    suffix: String<.A = A, .allocator = alloc>,
+    newline: str,
+}
+
+struct Lines
+where
+    .A: Type = std.mem.DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = std.mem.DefaultAllocator.default,
+{
+    output: String<.A = A, .allocator = allocator>,
+    docs: Docs<.A = A, .allocator = allocator>,
+    current: ?Doc,
+    pending: Vec<AnnotatedLine<A, allocator>, .A = A, .allocator = allocator>,
+    widest: usize,
+    column: usize,
+    indent: usize,
+    style: FormatConfig,
+    crlf: bool,
+    has_list: bool,
+}
+
+impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn new(style: FormatConfig, crlf: bool) -> Self {
+        Self {
+            output: String<.A = A, .allocator = alloc>.new(),
+            docs: Docs<.A = A, .allocator = alloc>.new(),
+            current: null,
+            pending: Vec<AnnotatedLine<A, alloc>, .A = A, .allocator = alloc>.new(),
+            widest: 0usize,
+            column: 0usize,
+            indent: 0usize,
+            style: style,
+            crlf: crlf,
+            has_list: false,
+        }
+    }
+
+    fn newline(*self) -> str {
+        self.style.newline_style.* match {
+            .windows_crlf => "\r\n",
+            .unix_lf => "\n",
+            .auto => if self.crlf.* { "\r\n" } else { "\n" },
+        }
+    }
+
+    fn drain(*self) -> !AllocErr void {
+        self.pending.reverse();
+        while self.pending.pop() is line? do {
+            self.output.try_push_str(line.code.as_str())!;
+            for _ in 0usize..(self.widest.* - line.column + 1usize) {
+                self.output.try_push_str(" ")!;
+            }
+            self.output.try_push_str(line.suffix.as_str())!;
+            self.output.try_push_str(line.newline)!;
+        }
+
+        self.widest.* = 0usize;
+    }
+
+    fn append(*self, part: Doc) -> !AllocErr void {
+        let doc? = self.current.* else {
+            self.current.* = part;
+            return;
+        }
+        self.current.* = self.docs.concat(doc, part)!;
+    }
+
+    fn text(*self, value: str, gap: Gap) -> ![AllocErr, FormatErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(value, .heap)
+                and write(.heap)
+                and kill(self.output.buffer(), self.pending.buffer(), .heap)
+                and system(),
+    {
+        if gap == Gap.line or gap == Gap.paragraph {
+            self.finish("")!;
+        }
+        if gap == Gap.paragraph {
+            self.drain()!;
+            if not self.output.is_empty() {
+                self.output.try_push_str(self.newline())!;
+            }
+        }
+        if self.current.*.is_none() {
+            self.column.* = self.indent.*;
+        } else {
+            if gap == Gap.space or gap == Gap.soft {
+                self.column.* = self.column.*.saturating_add(1usize);
+            }
+            gap match {
+                .space => self.append(self.docs.try_text(" ")!)!,
+                .soft => {
+                    self.append(self.docs.line()!)!;
+                    self.has_list.* = true;
+                },
+                _ => {},
+            }
+        }
+        self.column.* = self.column.*.saturating_add(display_width(value));
+        self.append(self.docs.try_text(value)!)!;
+    }
+
+    fn render(*self) -> ![AllocErr, FormatErr] String<.A = A, .allocator = alloc> {
+        let doc = self.current.*.unwrap();
+        let width = self.style.max_width.*.as(usize);
+        let available = width.saturating_sub(self.indent.*);
+        let budget = self.style.use_small_heuristics.* match {
+            .off if self.has_list.* => 0usize,
+            .default_heur if self.has_list.* => available.min(width / 5usize * 3usize),
+            _ => available,
+        }
+        let grouped = self.docs.group(doc)!;
+        let nested = self.docs.nest(self.style.tab_spaces.*.as(usize), grouped)!;
+        let text = self.docs.try_render(nested, budget)! {
+            pretty_print.LayoutErr.WidthOverflow => return error FormatErr.BudgetExceeded,
+            pretty_print.LayoutErr.UnknownDoc => return error FormatErr.VerifyMismatch,
+        }
+        self.current.* = null;
+        self.column.* = 0usize;
+        self.has_list.* = false;
+        self.docs.* = Docs<.A = A, .allocator = alloc>.new();
+        var full = String<.A = A, .allocator = alloc>.new();
+        var parts = text.as_str().split("\n");
+        var first = true;
+        while parts.next() is line? do {
+            if not first {
+                full.try_push_str(self.newline())!;
+            }
+            first = false;
+            continue while line.is_empty();
+            for _ in 0usize..self.indent.* {
+                full.try_push_str(" ")!;
+            }
+            full.try_push_str(line)!;
+        }
+        full
+    }
+
+    fn finish(*self, comment: str) -> ![AllocErr, FormatErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(comment, .heap)
+                and write(.heap)
+                and kill(self.output.buffer(), self.pending.buffer(), .heap)
+                and system(),
+    {
+        return while self.current.*.is_none();
+        self.write_line(self.render()!, comment)
+    }
+
+    fn write_line(*self, line: String<.A = A, .allocator = alloc>, comment: str) -> ![AllocErr, FormatErr] void {
+        let newline = self.newline();
+        if comment.is_empty() {
+            self.drain()!;
+            self.output.try_push_str(line.as_str())!;
+            self.output.try_push_str(newline)!;
+            return;
+        }
+        let code = line.as_str();
+        var parts = code.rsplit("\n");
+        let width = display_width(parts.next().unwrap_or(code));
+        if code.contains("\n") {
+            self.drain()!;
+        }
+        self.widest.* = self.widest.*.max(width);
+        self
+            .pending
+            .try_push(
+                AnnotatedLine<
+                    A,
+                    alloc> { code: line, column: width, suffix: String<.A = A, .allocator = alloc>.try_from_str(comment)!, newline: newline },
+            )!;
+    }
+
+    {-
+        Render the pending prefix only. Copy embedded line separators
+        exactly and leave the last line open for punctuation and comments.
+    -}
+    fn literal(*self, text: str, gap: Gap) -> ![AllocErr, FormatErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(text, .heap)
+                and write(.heap)
+                and kill(self.output.buffer(), self.pending.buffer(), .heap)
+                and system(),
+    {
+        let (first, rest)? = text.split_once("\n") else { return self.text(text, gap); }
+        self.text(first, gap)!;
+        let prefix = self.render()!;
+        self.drain()!;
+        self.output.try_push_str(prefix.as_str())!;
+        self.output.try_push_str("\n")!;
+        self.indent.* = 0usize;
+        let (middle, tail)? = rest.rsplit_once("\n") else { return self.text(rest, .tight); }
+        self.output.try_push_str(middle)!;
+        self.output.try_push_str("\n")!;
+        self.text(tail, .tight)
+    }
+
+    fn raw(*self, text: str) -> ![AllocErr, FormatErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(text, .heap)
+                and write(.heap)
+                and kill(self.output.buffer(), self.pending.buffer(), .heap)
+                and system(),
+    {
+        self.finish("")!;
+        self.drain()!;
+        self.output.try_push_str(text)!;
+    }
+}

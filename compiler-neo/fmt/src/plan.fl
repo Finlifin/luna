@@ -1,0 +1,157 @@
+{-
+    Project AST node extents onto the token stream. The outermost node
+    sharing a start token owns a skip directive. Explicit grouping and
+    macro input retain their own token boundaries throughout layout.
+-}
+use luna_lex.{TokenId, TokenKind, TokenStream, TriviaPiece}
+use luna_syntax.{AstId, AstTag, AstTree}
+use source_map.{FileId, SourceMap}
+use spacing.Edge;
+
+use std.prelude.*;
+
+struct Mark {
+    kind: TokenKind,
+    start_byte: u32,
+    end_byte: u32,
+    leading: usize,
+    trailing: usize,
+    after: usize,
+    end: usize,
+    prefix: bool = false,
+    binary: bool = false,
+    member: bool = false,
+    attribute_end: bool = false,
+    path: bool = false,
+    multiline: bool = false,
+    list: bool = false,
+    width: usize = 0usize,
+    compact: bool = false,
+    verbatim: bool = false,
+    top: bool = false,
+    import: bool = false,
+    commented: bool = false,
+}
+
+derive Clone, Copy for Mark;
+
+impl Mark {
+    pure fn edge(self, dot: bool) -> Edge {
+        let prefix = self.prefix or (self.kind == TokenKind.punct_star and not dot);
+        Edge { token: self.kind, prefix: prefix, binary: self.binary }
+    }
+
+    fn note(*self, tag: AstTag, end: usize) {
+        if end > self.end.* {
+            self.end.* = end;
+        }
+        if tag >= AstTag.item_fn and tag <= AstTag.item_macro_call {
+            self.member.* = true;
+        }
+        tag match {
+            .expr_ty_err
+            or .expr_ty_eff
+            or .expr_ty_opt
+            or .expr_ty_ptr
+            or .expr_ty_reach
+            or .expr_ty_closure
+            or .expr_symbol
+            or .expr_unary
+            or .expr_quote_pat
+            or .expr_quote_expr
+            or .expr_ty_ctx_pat
+            or .expr_ty_ctx_expr
+            or .expr_lambda
+            or .expr_list
+            or .expr_paren
+            or .expr_tuple
+            or .pat_symbol
+            or .pat_list
+            or .pat_tuple
+            or .pat_paren
+            or .param_node
+            or .clause_param
+            or .aux_opt_arg
+            or .aux_expand_arg => self.prefix.* = true,
+            .expr_object or .pat_struct => self.compact.* = true,
+            .item_macro_define or .item_macro_call or .expr_macro_call or .expr_token_buffer => self.verbatim.* = true,
+            .item_use => self.import.* = true,
+            _ => {},
+        }
+    }
+}
+
+fn has_comment(pieces: Slice<TriviaPiece>) -> bool {
+    for i in 0usize..pieces.len() {
+        return true while pieces[i].*.is_comment();
+    }
+    false
+}
+
+fn plan(
+    tree: *AstTree<map, file>,
+    tokens: *TokenStream<map, file>,
+    marks: *Vec<Mark>,
+    trivia: *Vec<TriviaPiece>,
+) where quote map: *SourceMap, quote file: FileId {
+    marks.reserve(tokens.len());
+    for i in 0usize..tokens.len() {
+        let id = TokenId.new(i.as(u32)).unwrap();
+        let comments = has_comment(tokens.leading_trivia(id)) or has_comment(tokens.trailing_trivia(id));
+        let span = tokens.span(id).unwrap();
+        let leading = trivia.len();
+        trivia.extend_from_slice(tokens.leading_trivia(id));
+        let trailing = trivia.len();
+        trivia.extend_from_slice(tokens.trailing_trivia(id));
+        marks
+            .push(
+                Mark {
+                    kind: tokens.kind(id).unwrap(),
+                    start_byte: span.start_offset().as(u32),
+                    end_byte: span.end_offset().as(u32),
+                    leading: leading,
+                    trailing: trailing,
+                    after: trivia.len(),
+                    end: i,
+                    commented: comments,
+                },
+            );
+    }
+    for i in 0usize..tree.len() {
+        let id = AstId.new(i.as(u32)).unwrap();
+        let tag = tree.tag(id).unwrap();
+        continue while tag == AstTag.file_scope;
+        let start? = tree.first_token(id) else { continue; }
+        let end? = tree.last_token(id) else { continue; }
+        let mark? = marks.get_ref(start.index()) else { continue; }
+        mark.note(tag, end.index());
+        if tag == AstTag.aux_attribute {
+            marks.get_ref(end.index()).unwrap().attribute_end.* = true;
+        }
+        if tag == AstTag.expr_binary or tag == AstTag.expr_sep_binary or tag == AstTag.expr_matches {
+            if tree.focus_token(id) is op? do {
+                marks.get_ref(op.index()).unwrap().binary.* = true;
+            }
+        }
+        if tag >= AstTag.clause_requires and tag <= AstTag.clause_param and start.index() != 0usize {
+            let before = marks.get_ref(start.index() - 1usize).unwrap();
+            if before.kind.* == TokenKind.kw_where and end.index() + 1usize < marks.len() {
+                before.multiline.* = marks.get(end.index() + 1usize).unwrap().kind == TokenKind.punct_comma;
+            }
+        }
+        if tag == AstTag.expr_ext_call or tag == AstTag.pat_ext_app {
+            if tree.child(id, 0usize) is callee? do {
+                let after? = tree.last_token(callee) else { continue; }
+                let open? = marks.get_ref(after.index() + 1usize) else { continue; }
+                open.compact.* = true;
+            }
+        }
+    }
+    let items = tree.top_levels();
+    for i in 0usize..items.len() {
+        let item = items[i].*;
+        let head = marks.get_ref(item.token_start.index()).unwrap();
+        head.top.* = true;
+        head.end.* = item.token_end.index();
+    }
+}

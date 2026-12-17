@@ -1,0 +1,225 @@
+{-
+    Stream the planned token ranges into line documents. Each brace
+    restores its own style and delimiter depth. Raw macro and disabled
+    regions are copied from the source snapshot at their original bounds.
+-}
+use config.{FormatConfig, FormatErr}
+use directives.{Keep, Scope}
+use groups.{Frame, is_close, is_open}
+use lines.Lines;
+use luna_lex.{TokenId, TokenKind, TriviaPiece}
+use plan.Mark;
+use spacing.{Edge, Gap}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+struct Block {
+    scope: Scope,
+    indent: usize,
+    frame: Frame,
+    clauses: bool,
+}
+
+derive Clone, Copy for Block;
+
+struct Layout where A :- Allocator, quote alloc: lift *A {
+    source: str,
+    marks: Slice<Mark>,
+    pieces: Slice<TriviaPiece>,
+    lines: Lines<.A = A, .allocator = alloc>,
+    stack: Vec<Block, .A = A, .allocator = alloc>,
+    scope: Scope,
+    indent: usize = 0usize,
+    frame: Frame = .file,
+    clauses: bool = false,
+    last: ?Edge = null,
+    last_end: u64 = 0u64,
+    after_block: bool = false,
+    prev_import: bool = false,
+    prev_public: bool = false,
+    after_attribute: bool = false,
+    off_start: ?u64 = null,
+    after_comment: bool = false,
+
+    impl use @comments.render_trivia;
+    impl use @imports.order_imports;
+}
+
+fn token(i: usize) -> TokenId = TokenId.new(i.as(u32)).unwrap();
+
+impl Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
+    fn new(
+        source: str,
+        marks: Slice<Mark>,
+        pieces: Slice<TriviaPiece>,
+        lines: Lines<.A = A, .allocator = alloc>,
+        style: FormatConfig,
+    ) -> &(source, marks, pieces) Self {
+        Self {
+            source: source,
+            marks: marks,
+            pieces: pieces,
+            lines: lines,
+            scope: Scope.new(style),
+            stack: Vec<Block, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    fn after_dot(*self) -> bool {
+        let prev? = self.last.* else { return false; }
+        prev.token == TokenKind.punct_dot
+    }
+
+    fn mark(*self, i: usize) -> Mark = self.marks.*[i].*;
+    fn kind(*self, i: usize) -> TokenKind = self.mark(i).kind;
+    fn start(*self, i: usize) -> u64 = self.mark(i).start_byte.as(u64);
+    fn end(*self, i: usize) -> u64 = self.mark(i).end_byte.as(u64);
+    fn slice(*self, start: u64, end: u64) -> &self.source.* str = self.source.*.slice(start, end).unwrap();
+
+    fn nested_indent(*self) -> !FormatErr usize {
+        let next? = self.indent.*.checked_add(self.scope.style.tab_spaces.*.as(usize)) else { return error FormatErr.BudgetExceeded; }
+        return error FormatErr.BudgetExceeded while next > 1_048_576usize;
+        next
+    }
+
+    fn enter(*self, frame: Frame) -> ![AllocErr, FormatErr] void {
+        self.stack.try_push(Block { scope: self.scope.*, indent: self.indent.*, frame: self.frame.*, clauses: self.clauses.* })!;
+        if frame.breaks() {
+            self.indent.* = self.nested_indent()!;
+        }
+        self.frame.* = frame;
+        self.clauses.* = false;
+    }
+
+    fn leave(*self) -> !FormatErr void {
+        let block? = self.stack.pop() else { return error FormatErr.ParseFailed; }
+        self.scope.* = block.scope;
+        self.indent.* = block.indent;
+        self.frame.* = block.frame;
+        self.clauses.* = block.clauses;
+    }
+
+    fn separator(*self, edge: Edge, i: usize) -> Gap {
+        let prev? = self.last.* else { return .tight; }
+        let kind = edge.token;
+        let mark = self.mark(i);
+        let frame = self.frame.*;
+        let between = is_open(prev.token) or is_close(kind);
+        when {
+            self.after_comment.* => .space,
+            mark.top and mark.import and self.prev_import.* and self.prev_public.* == (kind == TokenKind.kw_pub) => .line,
+            mark.top => .paragraph,
+            self.after_attribute.* => .line,
+            mark.member and frame == Frame.block and prev.token != TokenKind.punct_lbrace => .paragraph,
+            prev.token == TokenKind.punct_semi => .line,
+            is_open(prev.token) and is_close(kind) => .tight,
+            between and frame == Frame.path => .tight,
+            between and frame.breaks() => .line,
+            prev.token == TokenKind.punct_comma and (frame.breaks() or self.clauses.*) => .line,
+            kind == TokenKind.kw_where and mark.multiline => .line,
+            prev.token == TokenKind.kw_where and self.clauses.* => .line,
+            kind == TokenKind.punct_lbrace and self.clauses.* and not mark.compact => .line,
+            self.after_block.* and not follows_block(kind) => .line,
+            else => prev.before(edge, self.last_end.* == self.start(i)),
+        }
+    }
+
+    fn begin_token(*self, mark: Mark, gap: Gap) -> ![AllocErr, FormatErr] void {
+        let kind = mark.kind;
+        self.after_block.* = kind == TokenKind.punct_rbrace and self.frame.* == Frame.block;
+        self.after_attribute.* = mark.attribute_end;
+        if is_close(kind) {
+            self.leave()!;
+        }
+        if (kind == TokenKind.punct_lbrace and not mark.compact) or kind == TokenKind.punct_semi or mark.member {
+            self.clauses.* = false;
+        }
+        if gap == Gap.line or gap == Gap.paragraph {
+            self.lines.finish("")!;
+        }
+        if self.lines.current.*.is_none() {
+            self.lines.style.* = self.scope.style.*;
+            self.lines.indent.* = if self.clauses.* { self.nested_indent()! } else { self.indent.* }
+        }
+        if mark.top {
+            self.prev_import.* = mark.import;
+            self.prev_public.* = kind == TokenKind.kw_pub;
+        }
+        self.after_comment.* = false;
+    }
+
+    fn print_token(*self, i: usize) -> ![AllocErr, FormatErr] usize {
+        let mark = self.mark(i);
+        let edge = mark.edge(self.after_dot());
+        let gap = self.separator(edge, i);
+        self.begin_token(mark, gap)!;
+        let keep = self.scope.keep_next.*;
+        self.scope.keep_next.* = Keep.format;
+        if keep != Keep.format or mark.verbatim {
+            self.verbatim(i, self.slice(self.start(i), self.end(mark.end)), gap, keep)!;
+            self.last.* = self.mark(mark.end).edge(false);
+            self.last_end.* = self.end(mark.end);
+            return mark.end;
+        }
+        if is_open(mark.kind) {
+            let frame = groups.frame(mark, self.scope.style.*, self.lines.column.*);
+            self.enter(frame)!;
+        }
+        let text = self.slice(self.start(i), self.end(i));
+        self.lines.literal(text, gap)!;
+        self.last.* = edge;
+        self.last_end.* = self.end(i);
+        if mark.kind == TokenKind.kw_where {
+            self.clauses.* = mark.multiline;
+        }
+        i
+    }
+
+    fn leading(*self, i: usize) -> ![AllocErr, FormatErr] void {
+        let mark = self.mark(i);
+        self.trivia(self.pieces.*.slice(mark.leading, mark.trailing).unwrap())
+    }
+
+    fn single(*self, i: usize) -> ![AllocErr, FormatErr] usize {
+        return i + 1usize while self.scope.off.* or self.kind(i).is_eof();
+        let end = self.print_token(i)!;
+        let last = self.mark(end);
+        self.trivia(self.pieces.*.slice(last.trailing, last.after).unwrap())!;
+        end + 1usize
+    }
+
+    fn run(*self) -> ![AllocErr, FormatErr] void {
+        var i = 0usize;
+        while i < self.marks.*.len() {
+            self.leading(i)!;
+            let next = self.import_run(i)!;
+            i = if next > i { next } else { self.single(i)! }
+        }
+        if self.off_start.* is start? do {
+            self.lines.raw(self.slice(start, self.source.*.byte_length()))!;
+        }
+        self.lines.finish("")!;
+        self.lines.drain()!;
+    }
+}
+
+pure fn follows_block(kind: TokenKind) -> bool {
+    kind match {
+        .kw_else
+        or .kw_match
+        or .kw_do
+        or .punct_comma
+        or .punct_dot
+        or .punct_quote
+        or .punct_rparen
+        or .punct_rbracket
+        or .punct_question
+        or .punct_bang
+        or .punct_hash
+        or .punct_lparen
+        or .punct_lbracket
+        or .punct_lt
+        or .punct_gt => true,
+        _ => kind.is_separated_op(),
+    }
+}

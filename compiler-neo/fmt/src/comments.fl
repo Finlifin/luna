@@ -1,0 +1,125 @@
+{-
+    Consume attached trivia in source order, including EOF trivia.
+    Only a standalone directive changes the scope. Disabled intervals
+    bypass document indentation, newline conversion and comment edits.
+-}
+use config.FormatErr;
+use directives.{Keep, Scope}
+use layout.Layout;
+use luna_lex.{TriviaKind, TriviaPiece}
+use spacing.Gap;
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+impl:render_trivia Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
+    fn trivia(*self, pieces: Slice<TriviaPiece>) -> ![AllocErr, FormatErr] void {
+        var at_line = self.last.*.is_none();
+        for i in 0usize..pieces.len() {
+            let p = pieces[i].*;
+            let text = self.slice(p.start.as(u64), p.end().as(u64));
+            if p.kind == TriviaKind.newline {
+                at_line = true;
+                continue;
+            }
+            if p.kind == TriviaKind.whitespace {
+                if p.start == 0u32 and text.starts_with("\x{FEFF}") {
+                    self.lines.raw("\x{FEFF}")!;
+                }
+                continue;
+            }
+            when {
+                at_line and p.kind == TriviaKind.fmt_directive => self.directive(p, text)!,
+                self.scope.off.* => {},
+                p.kind == TriviaKind.block_comment => self.block_comment(text, at_line)!,
+                else => self.comment(text, p.kind, at_line)!,
+            }
+            at_line = false;
+            self.after_comment.* = true;
+        }
+    }
+
+    fn directive(*self, p: TriviaPiece, text: str) -> ![AllocErr, FormatErr] void {
+        var next = self.scope.*;
+        next.apply(text)!;
+        if self.scope.off.* {
+            return while next.off;
+            self.lines.raw(self.slice(self.off_start.*.unwrap(), p.start.as(u64)))!;
+            self.off_start.* = null;
+            self.lines.indent.* = 0usize;
+        } else {
+            self.lines.finish("")!;
+            self.lines.indent.* = self.indent.*;
+        }
+        self.lines.style.* = next.style;
+        self.lines.text(text, .tight)!;
+        self.lines.finish("")!;
+        if next.off {
+            let end = p.end().as(u64);
+            let src = self.source.*;
+            let rest = src.slice(end, src.byte_length()).unwrap();
+            let step = when {
+                rest.starts_with("\r\n") => 2u64,
+                rest.starts_with("\n") or rest.starts_with("\r") => 1u64,
+                else => 0u64,
+            }
+            self.off_start.* = end + step;
+        }
+        self.scope.* = next;
+        self.lines.style.* = next.style;
+    }
+
+    fn block_comment(*self, text: str, standalone: bool) -> ![AllocErr, FormatErr] void {
+        if standalone {
+            self.lines.finish("")!;
+            self.lines.indent.* = self.indent.*;
+        }
+        self.lines.literal(text, .space)!;
+        if standalone {
+            self.lines.finish("")!;
+        }
+    }
+
+    fn comment(*self, text: str, kind: TriviaKind, standalone: bool) -> ![AllocErr, FormatErr] void {
+        let prefix = if kind == TriviaKind.doc_comment { "---" } else { "--" }
+        let body = text.strip_prefix(prefix).unwrap_or(text);
+        var normalized = String<.A = A, .allocator = alloc>.new();
+        if self.scope.style.normalize_comments.* and kind == TriviaKind.line_comment and not body.starts_with(" ") {
+            normalized.try_push_str(prefix)!;
+            if not body.trim().is_empty() {
+                normalized.try_push_str(" ")!;
+            }
+            normalized.try_push_str(body.trim())!;
+        }
+        let content = if normalized.is_empty() { text } else { normalized.as_str() }
+        if not standalone and self.lines.current.*.is_some() {
+            return self.lines.finish(content);
+        }
+        self.lines.finish("")!;
+        self.lines.indent.* = self.indent.*;
+        self.lines.text(content, .tight)!;
+        self.lines.finish("")!;
+    }
+
+    fn verbatim(*self, start: usize, raw: str, gap: Gap, keep: Keep) -> ![AllocErr, FormatErr] void {
+        if keep != Keep.preserve or not raw.contains("\n") {
+            return self.lines.literal(raw, gap);
+        }
+        let before = self.slice(0u64, self.start(start));
+        let (_, tail) = before.rsplit_once("\n").unwrap_or(("", before));
+        let base = unicode_kit.display_width(tail);
+        let (first, rest) = raw.split_once("\n").unwrap();
+        var kept = String<.A = A, .allocator = alloc>.try_from_str(first.strip_suffix("\r").unwrap_or(first))!;
+        for line in rest.lines() {
+            kept.try_push_str(self.lines.newline())!;
+            let content = line.trim_start();
+            continue while content.is_empty();
+            let spaces = line.len() - content.len();
+            let indent = self.indent.*.saturating_add(spaces.saturating_sub(base));
+            for _ in 0usize..indent {
+                kept.try_push_str(" ")!;
+            }
+            kept.try_push_str(content)!;
+        }
+        self.lines.literal(kept.as_str(), gap)
+    }
+}

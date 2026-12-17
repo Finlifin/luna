@@ -1,3 +1,7 @@
+{-
+    Exercise formatting through the public source entry point. Reformat
+    every accepted sample to catch unstable layout and directive scopes.
+-}
 use config.{FormatConfig, NewlineStyle}
 use std.prelude.*;
 
@@ -7,4 +11,158 @@ test format_config_defaults {
     std.panic.assert_eq(cfg.tab_spaces, 4u32);
     std.panic.assert_eq(cfg.newline_style, NewlineStyle.auto);
     std.panic.assert(cfg.reorder_imports);
+}
+
+use config.{FormatErr, SmallHeuristics}
+use directives.{Keep, Scope}
+
+test directives_commit_a_whole_line {
+    var scope = Scope.new(FormatConfig.default_config());
+    scope.apply("--% .max_width = 44, .tab_spaces 2, .newline_style .crlf, .normalize_comments false")! {
+        _ => std.panic.panic("valid overrides"),
+    }
+    std.panic.assert_eq(scope.style.max_width, 44u32);
+    std.panic.assert_eq(scope.style.tab_spaces, 2u32);
+    std.panic.assert_eq(scope.style.newline_style, NewlineStyle.windows_crlf);
+    std.panic.assert(not scope.style.normalize_comments);
+    std.panic.assert(scope.apply("--% .off, .max_width 0") matches error FormatErr.ConfigInvalid);
+    std.panic.assert(not scope.off);
+    scope.apply("--% .preserve, .use_small_heuristics .max, .reorder_imports false")! {
+        _ => std.panic.panic("valid flags"),
+    }
+    std.panic.assert(scope.keep_next == Keep.preserve);
+    std.panic.assert_eq(scope.style.use_small_heuristics, SmallHeuristics.max_heur);
+    std.panic.assert(not scope.style.reorder_imports);
+}
+
+use formatter.format_source;
+
+fn formatted(source: str) -> String<> {
+    let cfg = FormatConfig.default_config();
+    let output = format_source(source, cfg.ref)! {
+        .ParseFailed => std.panic.panic("source rejected"),
+        .VerifyMismatch => std.panic.panic("structure changed"),
+        _ => std.panic.panic("layout error"),
+    }
+    let second = format_source(output.text.as_str(), cfg.ref)! {
+        _ => std.panic.panic("second layout failed"),
+    }
+    std.panic.assert(not second.changed);
+    output.text
+}
+
+test parentheses_and_aligned_comments {
+    let input = "fn f(x:u32)->u32{let a=x; -- one\nlet abc=a; -- two\n(abc + 1u32)}";
+    let result = formatted(input);
+    std.panic.assert_eq(result.as_str(), "fn f(x: u32) -> u32 {\n    let a = x;   -- one\n    let abc = a; -- two\n    (abc + 1u32)\n}\n");
+}
+
+test disabled_and_skipped_items {
+    let source = "--% .off\nfn  a()  {  }\n--% .on\n--% .skip\nfn  b()  {  }\nfn  c(){}";
+    let result = formatted(source);
+    std.panic.assert(result.contains("fn  a()  {  }\n--% .on\n--% .skip\nfn  b()  {  }"));
+    std.panic.assert(result.contains("fn c() {}"));
+}
+
+use settings.FormatSettings;
+use std.mem.ArenaAllocator;
+
+test comments_at_both_file_boundaries {
+    let source = "---doc\nfn c(){ --one\n{- outer {- nested -} block -}\n(1u32)} -- tail\n--- eof";
+    let text = formatted(source);
+    std.panic.assert(text.contains("---doc\nfn c() {"));
+    std.panic.assert(text.contains("--one"));
+    std.panic.assert(text.contains("{- outer {- nested -} block -}"));
+    std.panic.assert(text.contains("} -- tail\n--- eof\n"));
+    let only = formatted("-- x\n{- nested {- y -} -}\n");
+    std.panic.assert_eq(only.as_str(), "-- x\n{- nested {- y -} -}\n");
+}
+
+test directives_restore_outer_style {
+    let source = "fn c(){\n--% .tab_spaces 2, .normalize_comments true\nif true {\n--inside\n1u32}}\nfn d(){\n--outside\n2u32}";
+    let text = formatted(source);
+    std.panic.assert(text.contains("    if true {\n      -- inside\n      1u32\n    }"));
+    std.panic.assert(text.contains("fn d() {\n    --outside\n    2u32\n}"));
+}
+
+test disabled_bytes_and_preserved_alignment {
+    let source = "--% .off\r\nfn \t raw ( ) {  --bytes\r\n\t(1)  }\r\n--% .on\r\n--% .skip\r\nfn  verbatim()  {\r\n  2\r\n}\r\n";
+    let text = formatted(source);
+    std.panic.assert_eq(text.as_str(), source);
+    let kept = formatted("fn f(){\n--% .preserve\n  if true {\n      let    v=3;\n      v\n  }\n}");
+    std.panic.assert(kept.contains("    if true {\n        let    v=3;\n        v\n    }\n}"));
+}
+
+test width_newline_and_where {
+    let source = "--% .max_width 18, .newline_style .crlf, .use_small_heuristics .off\nfn f(){call(1,2,3)}";
+    let text = formatted(source);
+    std.panic.assert(text.contains("    call(\r\n        1,\r\n        2,\r\n        3\r\n    )\r\n}"));
+    let clauses = formatted("fn f(x:T)->T where T,requires T :- Eq, { (x) }");
+    std.panic.assert_eq(clauses.as_str(), "fn f(x: T) -> T\nwhere\n    T,\n    requires T :- Eq,\n{\n    (x)\n}\n");
+}
+
+test import_barriers_and_directives {
+    let source = "use z;\nuse a;\nuse d; -- attached\nuse b;\n--% .reorder_imports false\nuse x;\nuse f;\n";
+    let text = formatted(source);
+    std.panic.assert(text.as_str().starts_with("use a;\nuse z;\nuse d; -- attached\nuse b;"));
+    std.panic.assert(text.contains("use x;\nuse f;"));
+    let enabled = formatted("--% .reorder_imports true\nuse z;\nuse a;\n");
+    std.panic.assert_eq(enabled.as_str(), "--% .reorder_imports true\nuse a;\nuse z;\n");
+}
+
+test invalid_source_and_config {
+    var cfg = FormatConfig.default_config();
+    std.panic.assert(format_source("fn f( {", cfg.ref) matches error FormatErr.ParseFailed);
+    cfg.tab_spaces = 0u32;
+    std.panic.assert(format_source("fn f() {}", cfg.ref) matches error FormatErr.ConfigInvalid);
+}
+
+test arena_and_unified_diff {
+    var arena = ArenaAllocator<>.new();
+    let style = FormatConfig.default_config();
+    let input = "fn f(){}\n";
+    let result = format_source<.A = ArenaAllocator<>, .allocator = arena.ref>(input, style.ref)! {
+        _ => std.panic.panic("arena layout"),
+    }
+    let diff = result.unified(input, "example.fl")! {
+        _ => std.panic.panic("arena diff"),
+    }
+    std.panic.assert(diff.as_str().starts_with("--- example.fl\n+++ example.fl\n@@"));
+    std.panic.assert(diff.contains("-fn f(){}\n+fn f() {}\n"));
+}
+
+{-
+    These repository files are checked by Stage-0 luna fmt with the
+    root flurryfmt.fl. Compare full output, including comments and
+    final LF, against that checked-in spelling.
+-}
+fn stage_zero(path: str) {
+    let source = std.fs.read_to_string(path)! {
+        _ => std.panic.panic("source"),
+    }
+    let config = std.fs.read_to_string("flurryfmt.fl")! {
+        _ => std.panic.panic("config"),
+    }
+    let settings = FormatSettings<>.parse(config.as_str())! {
+        _ => std.panic.panic("settings"),
+    }
+    let output = format_source(source.as_str(), settings.ref.style)! {
+        _ => std.panic.panic("format"),
+    }
+    std.panic.assert_eq(output.text.as_str(), source.as_str());
+}
+
+test stage_zero_repository_formatting {
+    stage_zero("compiler-neo/base/src/lib.fl");
+    stage_zero("compiler-neo/fmt/src/config.fl");
+}
+
+test pattern_parentheses_and_statement_boundary {
+    let result = formatted("fn h(v:T){let (x)=v; if true {(x)} x}");
+    std.panic.assert_eq(result.as_str(), "fn h(v: T) {\n    let (x) = v;\n    if true {\n        (x)\n    }\n    x\n}\n");
+}
+
+test import_order_ignores_whitespace_and_respects_eof_comment {
+    let result = formatted("use    z;\nuse a;\nuse b; -- last");
+    std.panic.assert_eq(result.as_str(), "use a;\nuse z;\nuse b; -- last\n");
 }

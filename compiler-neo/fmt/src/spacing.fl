@@ -1,0 +1,110 @@
+{-
+    Choose separators from token kinds and AST roles. The lexer has
+    already distinguished infix operators from prefix and angle tokens.
+    No spelling search, token merging or invented delimiters here.
+-}
+use luna_lex.TokenKind;
+use std.prelude.*;
+
+enum Gap {
+    tight,
+    space,
+    soft,
+    line,
+    paragraph,
+}
+
+derive Clone, Copy, Eq for Gap;
+
+struct Edge {
+    token: TokenKind,
+    prefix: bool,
+    binary: bool,
+}
+
+derive Clone, Copy for Edge;
+
+impl Edge {
+    pure fn binds_left(self) -> bool {
+        self.token match {
+            .punct_rbracket or .punct_rparen or .punct_semi or .punct_comma or .punct_colon or .punct_gt => true,
+            .interp_start or .interp_end or .interp_ident or .lit_str_end or .lit_str_part => true,
+            .punct_bang or .punct_hash or .punct_question or .punct_quote or .punct_dot or .punct_lt => not self.prefix,
+            _ => false,
+        }
+    }
+
+    pure fn binds_right(self) -> bool {
+        self.token match {
+            .punct_lparen
+            or .punct_lbracket
+            or .punct_dot
+            or .punct_lt
+            or .punct_at
+            or .punct_quote
+            or .punct_caret
+            or .punct_dollar
+            or .punct_backslash
+            or .punct_tilde
+            or .punct_amp
+            or .punct_minus
+            or .punct_percent => true,
+            .lit_str_start or .lit_str_part or .interp_start or .interp_end or .interp_ident => true,
+            .punct_star or .punct_bang or .punct_hash or .punct_question or .punct_pipe => self.prefix,
+            _ => false,
+        }
+    }
+
+    pure fn before(self, next: Edge, joined: bool) -> Gap {
+        let l = self.token;
+        let r = next.token;
+        when {
+            self.binary or next.binary or l.is_separated_op() or r.is_separated_op() => .space,
+            l == TokenKind.punct_comma => .soft,
+            l == TokenKind.kw_quote and r == TokenKind.punct_dot => .space,
+            l == TokenKind.kw_where and r == TokenKind.punct_dot => .space,
+            self.binds_right() or next.binds_left() => .tight,
+            l == TokenKind.punct_lbrace and r == TokenKind.punct_rbrace => .tight,
+            r == TokenKind.punct_lparen or r == TokenKind.punct_lbracket => self.before_delimiter(next),
+            joined and self.has_suffix() and r == TokenKind.ident => .tight,
+            l == TokenKind.punct_pipe or r == TokenKind.punct_pipe => if joined { Gap.tight } else { Gap.space },
+            else => .space,
+        }
+    }
+
+    pure fn before_delimiter(self, next: Edge) -> Gap {
+        return .space while next.prefix;
+        self.token match {
+            .ident
+            or .kw_self_lower
+            or .kw_self_cap
+            or .punct_rparen
+            or .punct_rbracket
+            or .punct_gt
+            or .kw_fn
+            or .kw_as
+            or .kw_dyn
+            or .kw_use
+            or .kw_atomic
+            or .punct_question
+            or .punct_bang
+            or .punct_hash => .tight,
+            _ => .space,
+        }
+    }
+
+    pure fn has_suffix(self) -> bool {
+        self.token match {
+            .lit_int_dec
+            or .lit_int_bin
+            or .lit_int_oct
+            or .lit_int_hex
+            or .lit_real
+            or .lit_real_sci
+            or .lit_char
+            or .lit_str_plain
+            or .lit_str_end => true,
+            _ => false,
+        }
+    }
+}

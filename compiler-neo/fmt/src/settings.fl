@@ -1,0 +1,183 @@
+{-
+    Parse flurryfmt.fl as configuration items in a fresh Flurry snapshot.
+    Reject declarations, unsupported values and unknown keys. Compile
+    ignore globs once. Callers supply paths relative to the config or
+    scan root and retain responsibility for directory traversal.
+-}
+use config.{FormatConfig, FormatErr}
+use directives.{option, override_style}
+use glob_match.Glob;
+use luna_base.{StringPool, deliver_domain_alloc, emit_diag}
+use luna_lex.{LexErr, TokenKind, TokenStream, decode_string_literal, tokenize_file}
+use luna_syntax.{AstId, AstTag, AstTree, parse_file}
+use source_map.{FileId, SourceMap}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+
+struct IgnoreRule where A :- Allocator, quote alloc: lift *A {
+    pattern: Glob<.A = A, .allocator = alloc>,
+    component: bool,
+    directory: bool,
+}
+
+impl IgnoreRule<A, alloc> where A :- Allocator, quote alloc: lift *A {
+    fn accepts(*self, path: str) -> !AllocErr bool {
+        if self.component.* {
+            for part in path.split("/") {
+                return true while (self.pattern.is_match_raw(part)!);
+            }
+            return false;
+        }
+        if self.directory.* {
+            for (offset, ch) in path.char_indices() {
+                continue while ch != '/';
+                return true while (self.pattern.is_match_raw(path.slice(0u64, offset).unwrap())!);
+            }
+        }
+        self.pattern.is_match_raw(path)
+    }
+}
+
+pub struct FormatSettings
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub style: FormatConfig,
+    ignore: Vec<IgnoreRule<A, allocator>, .A = A, .allocator = allocator>,
+}
+
+impl FormatSettings<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn parse(source: str) -> !DecideAllocErr(alloc) !FormatErr Self {
+        deliver_domain_alloc<alloc>(FormatErr, Self.read(source))
+    }
+
+    fn read(source: str) -> ![AllocErr, FormatErr] Self {
+        var parsed = decode(source)!;
+        var settings = Self { style: parsed.style, ignore: Vec<IgnoreRule<A, alloc>, .A = A, .allocator = alloc>.new() }
+        for i in 0usize..parsed.patterns.len() {
+            let pattern = parsed.patterns.get_ref(i).unwrap().as_str().trim();
+            let relative = pattern.strip_prefix("./").unwrap_or(pattern);
+            continue while relative.is_empty();
+            let glob = relative.strip_suffix("/").unwrap_or(relative);
+            let compiled = Glob<.A = A, .allocator = alloc>.compile_raw(glob)! {
+                AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+                AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+                _ => return error FormatErr.ConfigInvalid,
+            }
+            settings
+                .ignore
+                .try_push(
+                    IgnoreRule<
+                        A,
+                        alloc> {
+                        pattern: compiled,
+                        component: not relative.contains("/"),
+                        directory: relative.ends_with("/") or not (glob.contains("*") or glob.contains("?")),
+                    },
+                )!;
+        }
+        settings
+    }
+
+    pub fn is_ignored(*self, path: str) -> !DecideAllocErr(alloc) bool {
+        deliver_alloc<alloc>(self.accepts(path.strip_prefix("./").unwrap_or(path)))
+    }
+
+    fn accepts(*self, path: str) -> !AllocErr bool {
+        for i in 0usize..self.ignore.len() {
+            let rule = self.ignore.get_ref(i).unwrap();
+            return true while (rule.accepts(path)!);
+        }
+        false
+    }
+}
+
+struct Parsed {
+    style: FormatConfig,
+    patterns: Vec<String<>>,
+}
+
+fn scan(strings: *StringPool<>, errors: *bool) -> !LexErr TokenStream<map, file> where quote map: *SourceMap, quote file: FileId {
+    tokenize_file<map, file>(strings)# {
+        emit_diag(d) => {
+            errors.* = errors.* or d.severity == .error_sev;
+        },
+    }
+}
+
+fn parse(
+    tokens: *TokenStream<map, file>,
+    strings: *StringPool<>,
+    errors: *bool,
+) -> AstTree<map, file> where quote map: *SourceMap, quote file: FileId {
+    parse_file(tokens, strings)# {
+        emit_diag(d) => {
+            errors.* = errors.* or d.severity == .error_sev;
+        },
+    }
+}
+
+fn decode(source: str) -> !FormatErr Parsed {
+    var map = SourceMap<>.new();
+    let file = map.add("flurryfmt.fl", source)! {
+        _ => return error FormatErr.ConfigInvalid,
+    }
+    var pool = StringPool<>.new();
+    var failed = false;
+    var tokens = scan<map.ref, file>(pool.ref, failed.ref)! {
+        _ => return error FormatErr.ConfigInvalid,
+    }
+    var tree = parse(tokens.ref, pool.ref, failed.ref);
+    return error FormatErr.ConfigInvalid while failed;
+    var parsed = Parsed { style: FormatConfig.default_config(), patterns: Vec<String<>>.new() }
+    let items = tree.top_levels();
+    for i in 0usize..items.len() {
+        let item = items[i].*.node;
+        return error FormatErr.ConfigInvalid while tree.tag(item) != AstTag.aux_configuration or tree.child_count(item) != 1usize;
+        let key = pool.get(tree.symbol(item).unwrap()).unwrap();
+        let value = tree.child(item, 0usize).unwrap();
+        if key == "ignore" {
+            parsed.patterns = read_patterns(tree.ref, value)!;
+            continue;
+        }
+        let first = tree.first_token(value).unwrap();
+        let last = tree.last_token(value).unwrap();
+        let start = tokens.span(first).unwrap().start_offset();
+        let end = tokens.span(last).unwrap().end_offset();
+        let raw = map.text(file).unwrap().slice(start, end).unwrap();
+        override_style(parsed.ref.style, option(key, raw)!);
+    }
+    parsed
+}
+
+fn read_patterns(tree: *AstTree<map, file>, list: AstId) -> !FormatErr Vec<String<>> where quote map: *SourceMap, quote file: FileId {
+    return error FormatErr.ConfigInvalid while tree.tag(list) != AstTag.expr_list;
+    var patterns = Vec<String<>>.new();
+    for i in 0usize..tree.child_count(list) {
+        let node = tree.child(list, i).unwrap();
+        let tok = tree.first_token(node).unwrap();
+        return error FormatErr.ConfigInvalid while tree.token_kind(tok) != TokenKind.lit_str_plain or tree.last_token(node) != tok;
+        let text = decode_string_literal(tree.token_text(tok).unwrap())! {
+            _ => return error FormatErr.ConfigInvalid,
+        }
+        patterns.push(text);
+    }
+    patterns
+}
+
+test file_settings_and_ignore_rules {
+    let config = FormatSettings<>
+        .parse("-- defaults\n.max_width 150, .use_small_heuristics .max, .ignore [\"*.gen.fl\", \"build/tmp/\", \"deps/**/mod.fl\"],")! {
+        _ => std.panic.panic("valid config"),
+    }
+    std.panic.assert_eq(config.style.max_width, 150u32);
+    std.panic.assert(config.is_ignored("src/test.gen.fl"));
+    std.panic.assert(config.is_ignored("build/tmp/one.fl"));
+    std.panic.assert(config.is_ignored("deps/lib/mod.fl"));
+    std.panic.assert(not config.is_ignored("src/one.fl"));
+    std.panic.assert(FormatSettings<>.parse(".bogus true,") matches error FormatErr.ConfigInvalid);
+    std.panic.assert(FormatSettings<>.parse(".ignore [123],") matches error FormatErr.ConfigInvalid);
+    std.panic.assert(FormatSettings<>.parse("const WIDTH = 80;") matches error FormatErr.ConfigInvalid);
+}

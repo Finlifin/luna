@@ -1,0 +1,136 @@
+{-
+    Decode configuration values once for both flurryfmt.fl and standalone
+    --% trivia. A malformed line never installs a partial override. Brace
+    entry saves the surrounding style, leaving the renderer to restore it.
+-}
+use config.{FormatConfig, FormatDirective, FormatErr, NewlineStyle, SmallHeuristics}
+use std.prelude.*;
+
+fn positive(value: str) -> !FormatErr u32 {
+    var n = 0u32;
+    for b in value.bytes() {
+        continue while b == 0x5Fu8;
+        return error FormatErr.ConfigInvalid while b < 0x30u8 or b > 0x39u8;
+        let shift? = n.checked_mul(10u32) else { return error FormatErr.ConfigInvalid; }
+        let next? = shift.checked_add((b - 0x30u8).as(u32)) else { return error FormatErr.ConfigInvalid; }
+        n = next;
+    }
+    return error FormatErr.ConfigInvalid while n == 0u32;
+    n
+}
+
+fn flag(value: str) -> !FormatErr bool {
+    value match {
+        "true" => true,
+        "false" => false,
+        _ => error FormatErr.ConfigInvalid,
+    }
+}
+
+fn newline(value: str) -> !FormatErr NewlineStyle {
+    let name = value.strip_prefix(".").unwrap_or(value);
+    when {
+        name.eq_ignore_ascii_case("lf") or name.eq_ignore_ascii_case("unix") => .unix_lf,
+        name.eq_ignore_ascii_case("crlf") or name.eq_ignore_ascii_case("windows") => .windows_crlf,
+        name.eq_ignore_ascii_case("auto") or name.eq_ignore_ascii_case("native") => .auto,
+        else => error FormatErr.ConfigInvalid,
+    }
+}
+
+fn heuristics(value: str) -> !FormatErr SmallHeuristics {
+    let name = value.strip_prefix(".").unwrap_or(value);
+    when {
+        name.eq_ignore_ascii_case("off") => .off,
+        name.eq_ignore_ascii_case("default") => .default_heur,
+        name.eq_ignore_ascii_case("max") => .max_heur,
+        else => error FormatErr.ConfigInvalid,
+    }
+}
+
+fn option(key: str, value: str) -> !FormatErr FormatDirective {
+    key match {
+        "max_width" => FormatDirective.set_max_width(positive(value)!),
+        "tab_spaces" => FormatDirective.set_tab_spaces(positive(value)!),
+        "newline_style" => FormatDirective.set_newline_style(newline(value)!),
+        "use_small_heuristics" => FormatDirective.set_small_heuristics(heuristics(value)!),
+        "reorder_imports" => FormatDirective.set_reorder_imports(flag(value)!),
+        "normalize_comments" => FormatDirective.set_normalize_comments(flag(value)!),
+        _ => error FormatErr.ConfigInvalid,
+    }
+}
+
+fn override_style(style: *FormatConfig, action: FormatDirective) {
+    action match {
+        .set_max_width(n) => style.max_width.* = n,
+        .set_tab_spaces(n) => style.tab_spaces.* = n,
+        .set_newline_style(kind) => style.newline_style.* = kind,
+        .set_small_heuristics(mode) => style.use_small_heuristics.* = mode,
+        .set_reorder_imports(b) => style.reorder_imports.* = b,
+        .set_normalize_comments(b) => style.normalize_comments.* = b,
+        _ => {},
+    }
+}
+
+enum Keep {
+    format,
+    skip,
+    preserve,
+}
+
+derive Clone, Copy, Eq for Keep;
+
+struct Scope {
+    style: FormatConfig,
+    keep_next: Keep,
+    off: bool,
+}
+
+derive Clone, Copy for Scope;
+
+impl Scope {
+    fn new(style: FormatConfig) -> Self = Self { style: style, keep_next: .format, off: false }
+
+    fn read(*self, entry: str) -> !FormatErr void {
+        let tail? = entry.strip_prefix(".") else { return error FormatErr.ConfigInvalid; }
+        let body = tail.trim();
+        var end = 0u64;
+        for byte in body.bytes() {
+            break while luna_lex.is_ascii_ws(byte) or byte == 0x3Du8;
+            end += 1u64;
+        }
+        let (key, rest)? = body.split_at(end) else { return error FormatErr.ConfigInvalid; }
+        let raw = rest.trim();
+        let value = raw.strip_prefix("=").unwrap_or(raw).trim();
+        let arg = if value.is_empty() { "true" } else { value }
+        key match {
+            "off" => {
+                if (flag(arg)!) {
+                    self.off.* = true;
+                }
+            },
+            "on" => {
+                if (flag(arg)!) {
+                    self.off.* = false;
+                }
+            },
+            "skip" => {
+                self.keep_next.* = if (flag(arg)!) { Keep.skip } else { Keep.format }
+            },
+            "preserve" => {
+                self.keep_next.* = if (flag(arg)!) { Keep.preserve } else { Keep.format }
+            },
+            _ => override_style(self.style, option(key, arg)!),
+        }
+    }
+
+    fn apply(*self, comment: str) -> !FormatErr void {
+        let line? = comment.strip_prefix("--%") else { return error FormatErr.ConfigInvalid; }
+        var next = self.*;
+        for raw in line.split(",") {
+            let entry = raw.trim();
+            continue while entry.is_empty();
+            next.read(entry)!;
+        }
+        self.* = next;
+    }
+}
