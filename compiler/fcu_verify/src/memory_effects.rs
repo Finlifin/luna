@@ -27,7 +27,13 @@ use crate::provider::{
     type_is_enum, type_is_pointer,
 };
 
-type ViewInputs = Vec<(usize, Projection)>;
+#[derive(Clone, Copy)]
+enum ViewRoot<T> {
+    Input(T),
+    Env(u32),
+}
+
+type ViewInputs = Vec<(ViewRoot<usize>, Projection)>;
 
 type ViewMemo = FxHashMap<DeclId, Option<ViewInputs>>;
 
@@ -7919,7 +7925,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
     // The open definition has symbolic quote parameters. Callee holes can
     // be numbered from zero again, so recover their identities by matching
     // the declared domain against the argument carrying the dependency.
-    fn carried_rigid_slot(&self, formal: TermId, actual: TermId, index: usize) -> Option<u32> {
+    fn carried_rigid_slot(
+        &self,
+        owner: DeclId,
+        formal: TermId,
+        actual: TermId,
+        index: usize,
+    ) -> Option<u32> {
         use semantic_pool::TermData::*;
         let pool = &self.pt.fcu.pool;
         match (pool.view(formal), pool.view(actual)) {
@@ -7933,14 +7945,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     decl,
                     sort: fcu::Sort::Runtime,
                 },
-            ) if i as usize == index => self.rigid_env_slot(decl),
+            ) if i as usize == index => self.rigid_env_slot_for(owner, decl),
             (Pointer(a), Pointer(b)) | (Lift(a), Lift(b)) | (Optional(a), Optional(b)) => {
-                self.carried_rigid_slot(a, b, index)
+                self.carried_rigid_slot(owner, a, b, index)
             }
             (Nominal { decl: a, args: x }, Nominal { decl: b, args: y }) if a == b => x
                 .iter()
                 .zip(y.iter())
-                .find_map(|(&t, &v)| self.carried_rigid_slot(t, v, index)),
+                .find_map(|(&t, &v)| self.carried_rigid_slot(owner, t, v, index)),
             _ => None,
         }
     }
@@ -9178,6 +9190,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                     if let Some(slot) =
                                         formals.iter().zip(arg_exprs).find_map(|(&formal, &arg)| {
                                             self.carried_rigid_slot(
+                                                self.body.header.decl,
                                                 formal,
                                                 self.body.ty(arg).core,
                                                 index,
@@ -11260,13 +11273,71 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
 
     // A local spec may expose a structural view. Only follow checked
     // projections of an input, never a pointer loaded from that input.
+    // A view may refer to a quote without touching any storage of its
+    // receiver. Relocate that logical slot through this call's type inputs.
+    fn view_environment(
+        &self,
+        caller: BodyIrRef<'_>,
+        call: ExprId,
+        callee: ExprId,
+        args: &[(usize, ExprId)],
+        slot: u32,
+    ) -> Option<ViewRoot<ExprId>> {
+        let ExprView::FunctionInstance {
+            declaration,
+            arguments,
+        } = caller.expr_view(callee)
+        else {
+            return None;
+        };
+        let fcu = self.pt.fcu;
+        let sig = fcu.decls.sigs.get(declaration.0)?;
+        let (index, _) = fcu_tyres::decode_param_decls(&fcu.pool, sig.type_params)
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.sort == fcu::Sort::Runtime)
+            .nth(slot as usize)?;
+        let term = *fcu.pool.term_slice(arguments).get(index)?;
+        match fcu.pool.view(term) {
+            semantic_pool::TermData::Rigid {
+                decl,
+                sort: fcu::Sort::Runtime,
+            } => self
+                .rigid_env_slot_for(caller.header.decl, decl)
+                .map(ViewRoot::Env),
+            semantic_pool::TermData::Hole {
+                index: hole,
+                sort: fcu::Sort::Runtime,
+            } => {
+                if let ExprView::Call { env_arguments, .. } = caller.expr_view(call)
+                    && let Some(actual) = env_arguments.iter().nth(hole as usize)
+                {
+                    return Some(ViewRoot::Input(actual));
+                }
+                let formals = crate::provider::inspect_fn_signature(fcu, sig.sig).0;
+                args.iter()
+                    .find_map(|&(i, e)| {
+                        self.carried_rigid_slot(
+                            caller.header.decl,
+                            *formals.get(i)?,
+                            caller.ty(e).core,
+                            index,
+                        )
+                    })
+                    .map(ViewRoot::Env)
+            }
+            _ => None,
+        }
+    }
+
     fn view_arguments(
         &mut self,
         caller: BodyIrRef<'_>,
+        call: ExprId,
         callee: ExprId,
         arguments: &[(usize, ExprId)],
         memo: &mut ViewMemo,
-    ) -> Option<Vec<(ExprId, Projection)>> {
+    ) -> Option<Vec<(ViewRoot<ExprId>, Projection)>> {
         let decl = extract_direct_callee_decl(caller, callee)?;
         let protocols = &self.pt.fcu.protocols;
         if Some(decl) == protocols.empty_view {
@@ -11278,13 +11349,25 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             let ExprView::Tuple(items) = caller.expr_view(*pack) else {
                 return None;
             };
-            return Some(items.iter().map(|e| (e, Projection::Whole)).collect());
+            return Some(
+                items
+                    .iter()
+                    .map(|e| (ViewRoot::Input(e), Projection::Whole))
+                    .collect(),
+            );
         }
         self.local_spec_projection(caller, callee, memo)?
             .into_iter()
             .map(|(slot, path)| {
-                let (_, actual) = arguments.iter().find(|(i, _)| *i == slot)?;
-                Some((*actual, path))
+                let actual = match slot {
+                    ViewRoot::Input(i) => {
+                        ViewRoot::Input(arguments.iter().find(|(j, _)| *j == i)?.1)
+                    }
+                    ViewRoot::Env(i) => {
+                        self.view_environment(caller, call, callee, arguments, i)?
+                    }
+                };
+                Some((actual, path))
             })
             .collect()
     }
@@ -11335,7 +11418,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         if inputs.len() != 1 {
             return None;
         }
-        inputs.pop()
+        let (ViewRoot::Input(slot), path) = inputs.pop()? else {
+            return None;
+        };
+        Some((slot, path))
     }
 
     fn input_projections(
@@ -11382,12 +11468,53 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 }
                 ExprView::CallSimple { callee, .. } | ExprView::Call { callee, .. } => {
                     let args = view_call_args(body, e);
-                    for (actual, prefix) in self.view_arguments(body, callee, &args, memo)? {
-                        work.push((actual, prefix.project(&path), cell));
+                    // A symbolic trait observation of a quote supplies an
+                    // environment root. It cannot prove a field projection
+                    // or a pointer origin within that opaque view.
+                    if let ExprView::TraitMethod { subject, .. } = body.expr_view(callee)
+                        && body.ty(e).core == TermId::MEMORY_VIEW
+                        && matches!(
+                            self.pt.fcu.pool.view(subject.core),
+                            semantic_pool::TermData::Rigid { .. }
+                        )
+                        && let [(0, actual)] = args.as_slice()
+                        && matches!(body.expr_view(*actual), ExprView::ComptimeValue(_))
+                        && path == Projection::Whole
+                        && !cell
+                    {
+                        work.push((*actual, path, cell));
+                        continue;
+                    }
+                    for (actual, prefix) in self.view_arguments(body, e, callee, &args, memo)? {
+                        let combined = prefix.project(&path);
+                        match actual {
+                            ViewRoot::Input(arg) => work.push((arg, combined, cell)),
+                            ViewRoot::Env(slot) => inputs.push((ViewRoot::Env(slot), combined)),
+                        }
                     }
                 }
                 ExprView::Local(slot) if slot.index() < body.header.param_count as usize => {
-                    inputs.push((slot.index(), path))
+                    inputs.push((ViewRoot::Input(slot.index()), path))
+                }
+                ExprView::Local(slot)
+                    if slot.index()
+                        < body.header.param_count as usize
+                            + body.header.env_param_count as usize =>
+                {
+                    inputs.push((ViewRoot::Env(slot.0 - body.header.param_count as u32), path))
+                }
+                ExprView::ComptimeValue(value) => {
+                    let semantic_pool::TermData::Rigid {
+                        decl,
+                        sort: fcu::Sort::Runtime,
+                    } = self.pt.fcu.pool.view(value.core)
+                    else {
+                        return None;
+                    };
+                    inputs.push((
+                        ViewRoot::Env(self.rigid_env_slot_for(body.header.decl, decl)?),
+                        path,
+                    ));
                 }
                 _ => return None,
             }
@@ -11449,10 +11576,22 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             ExprView::CallSimple { callee, .. } | ExprView::Call { callee, .. } => {
                 let args = view_call_args(self.body, expr);
                 if self.body.ty(expr).core == TermId::MEMORY_VIEW
-                    && let Some(items) =
-                        self.view_arguments(self.body, callee, &args, &mut ViewMemo::default())
+                    && let Some(items) = self.view_arguments(
+                        self.body,
+                        expr,
+                        callee,
+                        &args,
+                        &mut ViewMemo::default(),
+                    )
                 {
-                    for (actual, path) in items {
+                    for (root, path) in items {
+                        let actual = match root {
+                            ViewRoot::Input(actual) => actual,
+                            ViewRoot::Env(slot) => {
+                                out.push((FootprintRootKind::EnvParam, slot, path));
+                                continue;
+                            }
+                        };
                         let start = out.len();
                         self.collect_spec_view_roots(state, actual, out);
                         for entry in &mut out[start..] {

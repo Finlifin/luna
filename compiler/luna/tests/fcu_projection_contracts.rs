@@ -238,6 +238,30 @@ fn main() -> i32 { let d = Data { n: 42 } let x = 0; d.inspect(x.ref) }
         &["[E7308]", "read(self.n)"],
     );
 
+    let quoted = r#"
+trait State {
+    spec fn region(*self) -> MemoryView;
+    fn get(*self) -> i32
+    where outcomes read(Self.region(self));
+}
+struct Wrap where T, requires T :- State, quote p: lift *T, quote q: lift *T { x: i32 }
+impl Wrap<T, p, q> where T, requires T :- State, quote p: lift *T, quote q: lift *T {
+    spec fn region(*self) -> MemoryView { union_view(self, T.region(q)) }
+    fn test_value(*self) -> i32
+    where outcomes read(self.region())
+    {
+        q.get()
+    }
+}
+"#;
+    check("quoted", quoted, 0, &[]);
+    check(
+        "quoted_other",
+        &quoted.replace("q.get()", "p.get()"),
+        1,
+        &["[E7301]", "read(env #0)"],
+    );
+
     let union = r#"
 struct Data { n: i32, m: i32, z: i32 }
 spec fn pair(a: *Data, b: *Data) -> MemoryView {
