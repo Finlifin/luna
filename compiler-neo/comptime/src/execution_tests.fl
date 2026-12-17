@@ -1,0 +1,168 @@
+use engine.{ComptimeErr, VmBudget, compile_body_to_bc, comptime_host_observe, comptime_side_effect, eval_bytecode, eval_tier0}
+use luna_base.{DeclId, SymId}
+use luna_body_ir.{BodyIr, BodyIrBuilder, BodyOperand, ExprId, LocalMeta, RawOp, pack2}
+use luna_pool.{SemanticPool, TermId, TypeRef}
+use std.prelude.*;
+
+fn eval(pool: *SemanticPool<>, body: *BodyIr<>, bc: bool, budget: VmBudget) -> !ComptimeErr TermId {
+    let args = Vec<TermId>.new();
+    if bc {
+        let code = compile_body_to_bc(body)!;
+        return eval_bytecode(pool, code.ref, args.as_slice(), budget.ref)# {
+            comptime_host_observe(_req, _k) => error ComptimeErr.HostFailed,
+            comptime_side_effect(_op) => error ComptimeErr.HostFailed,
+        }
+    }
+    eval_tier0(pool, body, args.as_slice(), budget.ref)# {
+        comptime_host_observe(_req, _k) => error ComptimeErr.HostFailed,
+        comptime_side_effect(_op) => error ComptimeErr.HostFailed,
+    }
+}
+
+fn builder() -> BodyIrBuilder<> = BodyIrBuilder<>.new(DeclId.new(3u32).unwrap());
+fn ty(t: TermId) -> TypeRef = TypeRef.pure_core(t);
+
+fn binary(op: RawOp, x: u64, y: u64) -> BodyIr<> {
+    var b = builder();
+    let t = ty(TermId.TY_U8);
+    let lhs = b.push_expr(RawOp.LIT_U64, x, t);
+    let rhs = b.push_expr(RawOp.LIT_U64, y, t);
+    let root = b.binary(op, lhs, rhs, t).unwrap();
+    b.finish(root).unwrap()
+}
+
+test scalar_equivalence {
+    var pool = SemanticPool<>.new();
+    let budget = VmBudget.default_budget();
+    let sum = binary(RawOp.INT_ADD, 22u64, 20u64);
+    let quotient = binary(RawOp.INT_DIV_TRUNC, 22u64, 0u64);
+    let overflow = binary(RawOp.INT_ADD, 255u64, 1u64);
+    for i in 0usize..2usize {
+        let result = eval(pool.ref, sum.ref, i == 1usize, budget).unwrap();
+        std.panic.assert_eq(pool.data_of(result), 42u32);
+        std.panic.assert(eval(pool.ref, quotient.ref, i == 1usize, budget) matches error ComptimeErr.DivideByZero);
+        std.panic.assert(eval(pool.ref, overflow.ref, i == 1usize, budget) matches error ComptimeErr.IntegerOverflow);
+    }
+}
+
+test reject_pointer_ops {
+    var pool = SemanticPool<>.new();
+    let budget = VmBudget.default_budget();
+    for i in 99u8..=106u8 {
+        var b = builder();
+        let root = b.push_expr(RawOp { raw: i }, 0u64, ty(TermId.TY_PTR_U8));
+        let body = b.finish(root).unwrap();
+        std.panic.assert(eval(pool.ref, body.ref, false, budget) matches error ComptimeErr.PhaseMismatch);
+        std.panic.assert(eval(pool.ref, body.ref, true, budget) matches error ComptimeErr.PhaseMismatch);
+    }
+}
+
+fn counter(limit: u64) -> BodyIr<> {
+    var b = builder();
+    let t = ty(TermId.TY_U32);
+    let void = ty(TermId.TY_UNIT);
+    let x = b.push_local(LocalMeta { name: SymId.EMPTY, ty: t, is_mutable: true, is_comptime: true, is_param: false, is_env_param: false }).unwrap();
+    let zero = b.push_expr(RawOp.LIT_U64, 0u64, t);
+    let one = b.push_expr(RawOp.LIT_U64, 1u64, t);
+    let stop = b.push_expr(RawOp.LIT_U64, limit, t);
+    let init = b.push_expr(RawOp.LET, pack2(x.raw_u32(), zero.raw_u32()), void);
+    let v = b.local_read(x).unwrap();
+    let cond = b.binary(RawOp.INT_LT, v, stop, ty(TermId.TY_BOOL)).unwrap();
+    let next = b.binary(RawOp.INT_ADD, v, one, t).unwrap();
+    let inc = b.push_expr(RawOp.ASSIGN_LOCAL, pack2(x.raw_u32(), next.raw_u32()), void);
+    let done = b.push_expr(RawOp.BREAK, pack2(0u32, v.raw_u32() + 1u32), t);
+    let arms = [BodyOperand.expr(inc), BodyOperand.expr(done)];
+    let branch = b.packet_expr(RawOp.IF, .expr(cond), arms.as_slice(), void).unwrap();
+    let cycle = b.push_expr(RawOp.LOOP, pack2(0u32, branch.raw_u32()), t);
+    let stmts = [init];
+    let root = b.block(stmts.as_slice(), cycle, t).unwrap();
+    b.finish(root).unwrap()
+}
+
+test loop_no_pool_pollution {
+    let body = counter(10000u64);
+    var pool = SemanticPool<>.new();
+    var budget = VmBudget.default_budget();
+    let old = pool.local_term_count();
+    let direct = eval(pool.ref, body.ref, false, budget).unwrap();
+    let compiled = eval(pool.ref, body.ref, true, budget).unwrap();
+    std.panic.assert_eq(direct, compiled);
+    std.panic.assert_eq(pool.data_of(compiled), 10000u32);
+    std.panic.assert_eq(pool.local_term_count(), old + 1usize);
+    budget.max_steps = 423u64;
+    std.panic.assert(eval(pool.ref, body.ref, false, budget) matches error ComptimeErr.StepBudgetExhausted);
+    std.panic.assert(eval(pool.ref, body.ref, true, budget) matches error ComptimeErr.StepBudgetExhausted);
+}
+
+test recursive_call_respects_depth {
+    var b = builder();
+    let t = ty(TermId.TY_U32);
+    let x = b.push_local(LocalMeta { name: SymId.EMPTY, ty: t, is_mutable: false, is_comptime: true, is_param: true, is_env_param: false }).unwrap();
+    let n = b.local_read(x).unwrap();
+    let one = b.push_expr(RawOp.LIT_U64, 1u64, t);
+    let base = b.binary(RawOp.INT_LE, n, one, ty(TermId.TY_BOOL)).unwrap();
+    let next = b.binary(RawOp.INT_SUB, n, one, t).unwrap();
+    let callee = b.push_expr(RawOp.FUNCTION, 3u64, ty(TermId.TY_ANY));
+    let argv = [next];
+    let recurse = b.call(callee, argv.as_slice(), t).unwrap();
+    let product = b.binary(RawOp.INT_MUL, n, recurse, t).unwrap();
+    let branches = [BodyOperand.expr(one), BodyOperand.expr(product)];
+    let root = b.packet_expr(RawOp.IF, .expr(base), branches.as_slice(), t).unwrap();
+    let body = b.finish(root).unwrap();
+    var pool = SemanticPool<>.new();
+    let code = compile_body_to_bc(body.ref).unwrap();
+    var budget = VmBudget.default_budget();
+    let args = [pool.alloc_term(luna_pool.RawTermTag.VAL_INT, 6u32)];
+    let input = args.as_slice();
+    for j in 0usize..2usize {
+        let a = run_tier0(pool.ref, body.ref, input, budget.ref);
+        let c = run_bytecode(pool.ref, code.ref, input, budget.ref);
+        if j == 0usize {
+            let t0 = a.unwrap();
+            std.panic.assert_eq(t0, c.unwrap());
+            std.panic.assert_eq(pool.data_of(t0), 720u32);
+        } else {
+            std.panic.assert(a matches error ComptimeErr.CallDepthExceeded);
+            std.panic.assert(c matches error ComptimeErr.CallDepthExceeded);
+        }
+        budget.max_call_depth = 3u32;
+    }
+}
+
+test bytecode_owns_the_contract_and_literal_data {
+    var pool = SemanticPool<>.new();
+    let budget = VmBudget.default_budget();
+    let code = do {
+        var b = builder();
+        let pre = b.push_expr(RawOp.LIT_BOOL, 0u64, ty(TermId.TY_BOOL));
+        let post = b.push_expr(RawOp.LIT_BOOL, 1u64, ty(TermId.TY_BOOL));
+        let root = b.push_expr(RawOp.LIT_I64, 42u64, ty(TermId.TY_I64));
+        let starts = [pre];
+        let ends = [post];
+        var c = luna_body_ir.BodyContracts.EMPTY;
+        c.requires_exprs = b.push_exprs(starts.as_slice()).unwrap();
+        c.ensures_exprs = b.push_exprs(ends.as_slice()).unwrap();
+        b.set_contracts(c).unwrap();
+        let body = b.finish(root).unwrap();
+        std.panic.assert(eval(pool.ref, body.ref, false, budget) matches error ComptimeErr.ContractViolation);
+        compile_body_to_bc(body.ref).unwrap()
+    }
+    let args = Vec<TermId>.new();
+    let input = args.as_slice();
+    let result = run_bytecode(pool.ref, code.ref, input, budget.ref);
+    std.panic.assert(result matches error ComptimeErr.ContractViolation);
+}
+
+fn run_tier0(pool: *SemanticPool<>, body: *BodyIr<>, input: Slice<TermId>, budget: *VmBudget) -> !ComptimeErr TermId {
+    eval_tier0(pool, body, input, budget)# {
+        comptime_host_observe(_req, _k) => error ComptimeErr.HostFailed,
+        comptime_side_effect(_op) => error ComptimeErr.HostFailed,
+    }
+}
+
+fn run_bytecode(pool: *SemanticPool<>, body: *engine.ComptimeBc<>, input: Slice<TermId>, budget: *VmBudget) -> !ComptimeErr TermId {
+    eval_bytecode(pool, body, input, budget)# {
+        comptime_host_observe(_req, _k) => error ComptimeErr.HostFailed,
+        comptime_side_effect(_op) => error ComptimeErr.HostFailed,
+    }
+}

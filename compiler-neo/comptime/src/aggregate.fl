@@ -1,0 +1,71 @@
+use arena.ArenaObjKind;
+use bytecode.Inst;
+use engine.ComptimeErr;
+use kernel.{Frame, Vm}
+use luna_pool.TermId;
+use std.prelude.*;
+use val.ComptimeVal;
+
+impl:aggregate Vm {
+    fn object(*self, v: ComptimeVal) -> !ComptimeErr ComptimeVal {
+        if v.as_term_id() is term? do {
+            return self.arena.materialize(self.pool.*, term);
+        }
+        v
+    }
+
+    fn collection(*self, f: Frame, i: Inst, tail: Slice<u32>) -> !ComptimeErr ComptimeVal {
+        let op = i.op;
+        if op == 31u8 {
+            let rhs = self.get(f, i.x)!;
+            self.slots.write_path(self.arena, self.pool.*, f.base + i.y.as(usize), tail, rhs, self.budget.max_ref_path_depth.*)!;
+            return ComptimeVal.UNIT;
+        }
+        if op == 53u8 or op == 54u8 or op == 127u8 or op == 158u8 {
+            let v = self.object(self.get(f, i.x)!)!;
+            var index = i.y.as(usize);
+            if op == 127u8 or op == 158u8 {
+                let num? = self.arena.int_value(self.get(f, i.y)!) else { return error ComptimeErr.InvalidValue; }
+                return error ComptimeErr.IndexOutOfBounds while num < 0i128 or num > usize.MAX.as(i128);
+                index = num.as(usize);
+            }
+            return self.unpack(self.arena.field(v, index)!, i.ty);
+        }
+        if op == 128u8 or op == 129u8 {
+            let left = self.object(self.get(f, i.x)!)!;
+            let right = self.get(f, i.y)!;
+            let l = self.arena.row(left)!;
+            var values = Vec<ComptimeVal>.new();
+            for j in 0usize..l.count {
+                values.push(self.arena.field(left, j)!);
+            }
+            if op == 129u8 {
+                values.push(right);
+            } else {
+                let other = self.object(right)!;
+                let r = self.arena.row(other)!;
+                for j in 0usize..r.count {
+                    values.push(self.arena.field(other, j)!);
+                }
+            }
+            return self.arena.aggregate(l.kind, i.ty, u32.MAX, values.as_slice());
+        }
+        if op == 18u8 or op == 20u8 {
+            let value = self.get(f, if op == 18u8 { i.x } else { i.y })!;
+            let fields = [value];
+            let label = if op == 20u8 and i.x == 1u32 { i.ty.raw_u32() } else { u32.MAX }
+            return self.arena.aggregate(if op == 18u8 { ArenaObjKind.OPTIONAL } else { ArenaObjKind.ERROR_RESULT }, i.ty, label, fields.as_slice());
+        }
+        let kind = op match {
+            45u8 => ArenaObjKind.TUPLE,
+            46u8 or 47u8 => ArenaObjKind.LIST,
+            48u8 => ArenaObjKind.STRUCT,
+            49u8 or 50u8 => ArenaObjKind.ANON_RECORD,
+            51u8 or 52u8 => ArenaObjKind.ENUM,
+            _ => return error ComptimeErr.UnsupportedOp,
+        }
+        let values = self.arguments(f, tail)!;
+        let variant = if kind == ArenaObjKind.ENUM { i.y } else { u32.MAX }
+        self.arena.aggregate(kind, i.ty, variant, values.as_slice())
+    }
+}

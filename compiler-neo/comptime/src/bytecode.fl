@@ -1,0 +1,67 @@
+{-
+    Each register instruction starts with a packed opcode and a 22-bit
+    destination. Extended operands are little-endian 32-bit code words.
+    Branch targets are absolute word offsets. The constant pool starts
+    with the result type and the frame's local types.
+-}
+use engine.{BcInst, ComptimeBc, ComptimeErr}
+use luna_base.{DeclId, ItemRelSpan}
+use luna_pool.TermId;
+use std.prelude.*;
+
+const CHARGE = 240u8;
+const COPY = 241u8;
+const JUMP = 242u8;
+const FALSE_JUMP = 243u8;
+const TRUE_JUMP = 244u8;
+const RET = 245u8;
+const CHECK = 246u8;
+const HALT = 247u8;
+const MATCH_TEST = 248u8;
+const MATCH_BIND = 249u8;
+const FAIL = 250u8;
+const REF_ARG = 251u8;
+const PHASE = 252u8;
+
+struct Inst {
+    op: u8,
+    dst: u32,
+    x: u32 = 0u32,
+    y: u32 = 0u32,
+    ty: TermId = TermId.TY_UNIT,
+}
+
+derive Clone, Copy for Inst;
+
+fn word(bits: u32) -> BcInst = BcInst { op: bits'bitvec[24..32].as(u8), mode: bits'bitvec[22..24].as(u2), payload: bits'bitvec[0..22].as(u22) }
+
+fn raw(w: BcInst) -> u32 = (w.op'bitvec ++ w.mode'bitvec ++ w.payload'bitvec).as(u32);
+
+fn create(owner: DeclId) -> ComptimeBc<> {
+    ComptimeBc<> {
+        owner: owner,
+        num_regs: 0u8,
+        spill_slots: 0u16,
+        code: Vec<BcInst>.new(),
+        consts: Vec<TermId>.new(),
+        cold_spans: Vec<ItemRelSpan>.new(),
+    }
+}
+
+fn emit(bc: *ComptimeBc<>, op: Inst, tail: Slice<u32>) -> !ComptimeErr void {
+    return error ComptimeErr.InvalidBody while op.dst >= 4194304u32 or bc.code.len() + tail.len() + 5usize >= u32.MAX.as(usize);
+    bc.code.push(BcInst { op: op.op, mode: 0u2, payload: op.dst.as(u22) });
+    bc.code.push(word(op.x));
+    bc.code.push(word(op.y));
+    bc.code.push(word(op.ty.raw_u32()));
+    bc.code.push(word(tail.len().as(u32)));
+    for j in 0usize..tail.len() {
+        bc.code.push(word(tail[j].*));
+    }
+}
+
+fn take(bc: *ComptimeBc<>, pc: *usize) -> !ComptimeErr u32 {
+    let value? = bc.code.get(pc.*) else { return error ComptimeErr.InvalidBody; }
+    pc.* += 1usize;
+    raw(value)
+}

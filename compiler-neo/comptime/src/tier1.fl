@@ -1,0 +1,83 @@
+use bytecode.{CHARGE, CHECK, FALSE_JUMP, HALT, Inst, JUMP, RET, TRUE_JUMP, take}
+use engine.{ComptimeBc, ComptimeErr, comptime_host_observe, comptime_side_effect}
+use kernel.{Frame, Vm}
+use luna_pool.{SemanticPool, TermId}
+use std.prelude.*;
+use val.ComptimeVal;
+
+fn run(vm: *Vm, bc: *ComptimeBc<>, args: Slice<ComptimeVal>) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
+    var pc = 0usize;
+    let params = take(bc, pc.ref)!;
+    return error ComptimeErr.InvalidBody while args.len() != params.as(usize) or bc.consts.is_empty();
+    let f = vm.enter(bc.num_regs.*.as(usize) + bc.spill_slots.*.as(usize))!;
+    for j in 1usize..bc.consts.len() {
+        let val = if j <= args.len() { args[j - 1usize].* } else { ComptimeVal.UNINIT }
+        vm.local(bc.consts.get(j).unwrap(), val)!;
+    }
+    let value = execute(vm, bc, f, pc)#!;
+    vm.leave(f);
+    value
+}
+
+fn execute(vm: *Vm, bc: *ComptimeBc<>, f: Frame, start: usize) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
+    var pc = start;
+    var result = ComptimeVal.UNINIT;
+    var tail = Vec<u32>.new();
+    var fuel = vm.budget.max_steps.*.saturating_mul(64u64).saturating_add(64u64);
+    while pc < bc.code.len() {
+        return error ComptimeErr.StepBudgetExhausted while fuel == 0u64;
+        fuel -= 1u64;
+        let header = bc.code.get(pc).unwrap();
+        pc += 1usize;
+        let op = header.op;
+        let x = take(bc, pc.ref)!;
+        let y = take(bc, pc.ref)!;
+        let ty? = TermId.from_raw(take(bc, pc.ref)!) else { return error ComptimeErr.InvalidBody; }
+        let dst = header.payload.as(u32);
+        let count = take(bc, pc.ref)!.as(usize);
+        return error ComptimeErr.InvalidBody while count > bc.code.len() - pc;
+        tail.clear();
+        for _ in 0usize..count {
+            tail.push(take(bc, pc.ref)!);
+        }
+        let inst = Inst { op: op, dst: dst, x: x, y: y, ty: ty }
+        when {
+            op == CHARGE => {
+                vm.tick()!;
+                let lhs? = TermId.from_raw(x) else { return error ComptimeErr.InvalidBody; }
+                let rhs? = TermId.from_raw(y) else { return error ComptimeErr.InvalidBody; }
+                vm.check_phase(lhs, rhs)!;
+            },
+            op == CHECK => {
+                let ok = vm.truth(f, x)!;
+                return error ComptimeErr.ContractViolation while not ok;
+            },
+            op == JUMP => pc = y.as(usize),
+            op == FALSE_JUMP or op == TRUE_JUMP => {
+                let flag = vm.truth(f, x)!;
+                if flag == (op == TRUE_JUMP) {
+                    pc = y.as(usize);
+                }
+            },
+            op == RET => {
+                result = vm.get(f, x)!;
+                pc = y.as(usize);
+            },
+            op == HALT => return result,
+            op == 40u8 or op == 41u8 or op == 155u8 => {
+                let target = vm.callable(f, inst)!;
+                let argv = vm.arguments(f, tail.as_slice())!;
+                let ret = if target == bc.owner.* { run(vm, bc, argv.as_slice())#! } else { vm.external(target, argv.as_slice())#! }
+                for i in 0usize..argv.len() {
+                    let arg = argv.get(i).unwrap();
+                    if arg.as_slot_ref().is_some() {
+                        vm.slots.release(arg)!;
+                    }
+                }
+                vm.put(f, dst, ret)!;
+            },
+            else => vm.apply(f, inst, tail.as_slice())#!,
+        }
+    }
+    error ComptimeErr.InvalidBody
+}

@@ -20,3 +20,5 @@ pub use val.ComptimeVal;
 
 use memory_tests;
 use tests;
+pub use engine.{eval_bytecode, eval_tier0}
+use execution_tests;

@@ -130,7 +130,7 @@ impl:boundary ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, qu
 
     pub fn freeze_to_term(*self, pool: *SemanticPool<>, value: ComptimeVal, ty: TermId) -> !ComptimeErr TermId
     where
-        outcomes modify(self, pool) and read(.heap, .external) and write(.heap, .external) and kill(pool, .heap, .external) and system(),
+        outcomes modify(self, pool) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
     {
         self.freeze(pool, value, ty, 0usize)
     }

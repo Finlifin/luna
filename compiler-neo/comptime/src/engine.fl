@@ -131,32 +131,61 @@ pub effect comptime_host_observe(req: HostObserveReq, catch k: builtin.Continuat
 
 pub effect comptime_side_effect(op: ComptimeSideEffect) -> !ComptimeErr ComptimeVal;
 
--- TODO(luna-impl): Tier-0 直接 BodyIr 解释器 + Tier-1 ComptimeBc 寄存器 VM + 纯函数 MemoizedCall
-pub fn eval_body_comptime(
-    pool: *SemanticPool<>,
-    body: *BodyIr<.A = BA, .allocator = balloc>,
-    args: Slice<TermId>,
-    budget: *VmBudget,
-) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr TermId
-where
-    BA: Type,
-    requires BA :- Allocator,
-    quote balloc: lift *BA,
-{
-    let _ = body;
-    let _ = pool;
-    let _ = args;
-    let _ = budget;
-    builtin.control.runtime_abort()
+fn values(args: Slice<TermId>) -> Vec<ComptimeVal> {
+    var out = Vec<ComptimeVal>.new();
+    for i in 0usize..args.len() {
+        out.push(ComptimeVal.from_term_id(args[i].*));
+    }
+    out
 }
 
--- TODO(luna-impl): 将 BodyIr（含 CompactMatchPlan 与契约序言/尾声）编译为独立 ComptimeBc
-pub fn compile_body_to_bc(body: *BodyIr<.A = BA, .allocator = balloc>) -> !ComptimeErr ComptimeBc<>
-where
-    BA: Type,
-    requires BA :- Allocator,
-    quote balloc: lift *BA,
-{
-    let _ = body;
-    builtin.control.runtime_abort()
+pub fn eval_tier0(
+    pool: *SemanticPool<>,
+    body: *BodyIr<.A = A, .allocator = a>,
+    args: Slice<TermId>,
+    budget: *VmBudget,
+) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr TermId where A :- Allocator, quote a: lift *A {
+    let root? = body.root.* else { return error ComptimeErr.InvalidBody; }
+    let ty? = body.ty_of(root) else { return error ComptimeErr.InvalidBody; }
+    let mut_args = values(args);
+    var vm = kernel.Vm.new(pool, budget.*);
+    var scratch = bytecode.create(body.owner.*);
+    let result = tier0.run(vm.ref, body, scratch.ref, mut_args.as_slice())#!;
+    vm.ref.arena.freeze_to_term(pool, result, ty.core)
+}
+
+pub fn eval_bytecode(
+    pool: *SemanticPool<>,
+    bc: *ComptimeBc<>,
+    args: Slice<TermId>,
+    budget: *VmBudget,
+) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr TermId {
+    let mut_args = values(args);
+    var vm = kernel.Vm.new(pool, budget.*);
+    let result = tier1.run(vm.ref, bc, mut_args.as_slice())#!;
+    vm.ref.arena.freeze_to_term(pool, result, bc.consts.get(0usize).unwrap())
+}
+
+pub fn eval_body_comptime(
+    pool: *SemanticPool<>,
+    body: *BodyIr<.A = A, .allocator = a>,
+    args: Slice<TermId>,
+    budget: *VmBudget,
+) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr TermId where A :- Allocator, quote a: lift *A {
+    if body.flags.has_loops.* or body.expr_count() > 64usize {
+        let bc = compile_body_to_bc(body)!;
+        return eval_bytecode(pool, bc.ref, args, budget)#;
+    }
+    eval_tier0(pool, body, args, budget)#
+}
+
+pub fn compile_body_to_bc(body: *BodyIr<.A = A, .allocator = a>) -> !ComptimeErr ComptimeBc<> where A :- Allocator, quote a: lift *A {
+    var code = bytecode.create(body.owner.*);
+    let args = Vec<ComptimeVal>.new();
+    let _ =
+        (tier0.run(null, body, code.ref, args.as_slice())# {
+            comptime_host_observe(_req, _k) => error ComptimeErr.InvalidBody,
+            comptime_side_effect(_op) => error ComptimeErr.InvalidBody,
+        })!;
+    code
 }

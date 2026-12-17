@@ -1,0 +1,89 @@
+use bytecode.{Inst, PHASE, REF_ARG}
+use engine.{ComptimeErr, comptime_host_observe, comptime_side_effect}
+use luna_body_ir.{ExprId, RawOp, WitnessIdx}
+use luna_pool.{RawTermTag, TermId}
+use std.mem.Allocator;
+use std.prelude.*;
+use tier0.Walk;
+
+impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
+    fn operands(*self, inst: Inst) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
+        var i = inst;
+        let op = i.op;
+        let x = i.x;
+        let y = i.y;
+        var tail = Vec<u32>.new();
+        var start = y.as(usize);
+        var count = 0usize;
+        op match {
+            18u8 or 38u8 or 39u8 or 53u8..=55u8 or 63u8 or 75u8 or 88u8 or 165u8 or 166u8 => self.visit(x)#!,
+            20u8 or 28u8 or 30u8 or 91u8 or 118u8..=126u8 or 157u8 => self.visit(y)#!,
+            31u8 => {
+                self.visit(x)#!;
+                i.y = self.extra(start)!;
+                let n = self.extra(start + 1usize)!.as(usize);
+                for j in 0usize..n {
+                    tail.push(self.extra(start + 3usize + 2usize * j)!);
+                }
+            },
+            40u8 => {
+                self.visit(x)#!;
+                let n = self.extra(start)!.as(usize);
+                return error ComptimeErr.InvalidBody while n > self.body.*.extra_slice().len();
+                for _ in 0usize..n {
+                    tail.push(u32.MAX);
+                }
+                for j in 0usize..n {
+                    let flags = self.extra(start + 3usize + 2usize * j)!;
+                    let reg = self.extra(start + 4usize + 2usize * j)!;
+                    let index = (flags / 256u32).as(usize);
+                    return error ComptimeErr.InvalidBody while index >= n or tail.get(index).unwrap() != u32.MAX;
+                    if flags % 4u32 == 1u32 {
+                        let id? = ExprId.new(reg) else { return error ComptimeErr.InvalidBody; }
+                        return error ComptimeErr.InvalidBody while self.body.*.op_of(id) != RawOp.LOCAL;
+                        let local = self.body.*.raw_data_of(id).unwrap().as(u32);
+                        let empty = Vec<u32>.new();
+                        self.issue(Inst { op: REF_ARG, dst: reg, x: local }, empty.as_slice())#!;
+                    } else {
+                        self.visit(reg)#!;
+                    }
+                    tail[index].* = reg;
+                }
+            },
+            41u8 or 48u8 or 155u8 => {
+                if op == 41u8 {
+                    self.visit(x)#!;
+                }
+                if op == 155u8 {
+                    let slot? = WitnessIdx.new(x) else { return error ComptimeErr.InvalidBody; }
+                    let record? = self.body.*.witness_of(slot) else { return error ComptimeErr.InvalidBody; }
+                    i.x = record.kind match {
+                        .frozen_impl(d) or .mounted_named_impl(d) => d.raw_u32(),
+                        .local_impl(d) => d,
+                        _ => return error ComptimeErr.PhaseMismatch,
+                    }
+                }
+                count = self.extra(start)!.as(usize);
+                start += 1usize;
+            },
+            45u8..=47u8 or 49u8 => count = x.as(usize),
+            52u8 => {
+                i.y = self.extra(start)!;
+                count = self.extra(start + 1usize)!.as(usize);
+                start += 2usize;
+            },
+            64u8..=74u8 or 76u8..=87u8 or 117u8 or 127u8..=129u8 or 158u8 => {
+                self.visit(x)#!;
+                self.visit(y)#!;
+            },
+            99u8..=106u8 or 133u8 or 139u8 => i.op = PHASE,
+            _ => {},
+        }
+        for j in 0usize..count {
+            let child = self.extra(start + j)!;
+            self.visit(child)#!;
+            tail.push(child);
+        }
+        self.issue(i, tail.as_slice())#
+    }
+}

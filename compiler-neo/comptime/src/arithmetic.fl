@@ -1,0 +1,65 @@
+use arena.ArenaObjKind;
+use engine.ComptimeErr;
+use kernel.Vm;
+use luna_pool.TermId;
+use std.prelude.*;
+use val.ComptimeVal;
+
+impl:arithmetic Vm {
+    fn integer(*self, n: i128, ty: TermId) -> !ComptimeErr ComptimeVal {
+        if n >= i64.MIN.as(i128) and n <= i64.MAX.as(i128) {
+            return self.arena.signed(n.as(i64), ty);
+        }
+        if n >= 0i128 and n <= u64.MAX.as(i128) {
+            return self.arena.unsigned(n.as(u64), ty);
+        }
+        error ComptimeErr.IntegerOverflow
+    }
+
+    fn float_bits(*self, v: ComptimeVal) -> !ComptimeErr u64 {
+        if v.as_f64_bits() is bits? do {
+            return bits;
+        }
+        return error ComptimeErr.InvalidValue while v.arena_kind() != ArenaObjKind.BOXED_F64.raw;
+        self.arena.bits64(v)
+    }
+
+    fn binary(*self, op: u8, a: ComptimeVal, b: ComptimeVal, ty: TermId) -> !ComptimeErr ComptimeVal {
+        if op >= 75u8 and op <= 80u8 {
+            let x = f64.from_bits(self.float_bits(a)!);
+            let y = f64.from_bits(self.float_bits(b)!);
+            let r = op match {
+                75u8 => -x,
+                76u8 => x + y,
+                77u8 => x - y,
+                78u8 => x * y,
+                79u8 => x / y,
+                _ => x % y,
+            }
+            return self.arena.float64(r.to_bits());
+        }
+        let x? = self.arena.int_value(a) else {
+            return ComptimeVal.from_bool(a == b) while op == 81u8 or op == 82u8 or op == 87u8 or op == 117u8;
+            return error ComptimeErr.InvalidValue;
+        }
+        let y? = self.arena.int_value(b) else { return error ComptimeErr.InvalidValue; }
+        return error ComptimeErr.DivideByZero while (op == 67u8 or op == 68u8) and y == 0i128;
+        let n = op match {
+            63u8 => 0i128.checked_sub(x),
+            64u8 => x.checked_add(y),
+            65u8 => x.checked_sub(y),
+            66u8 => x.checked_mul(y),
+            67u8 => x.checked_div(y),
+            68u8 => x.checked_rem(y),
+            69u8 or 81u8 or 82u8 or 87u8 or 117u8 => return ComptimeVal.from_bool(x == y),
+            70u8 => return ComptimeVal.from_bool(x != y),
+            71u8 or 84u8 => return ComptimeVal.from_bool(x < y),
+            72u8 or 83u8 => return ComptimeVal.from_bool(x <= y),
+            73u8 or 85u8 => return ComptimeVal.from_bool(x > y),
+            74u8 or 86u8 => return ComptimeVal.from_bool(x >= y),
+            _ => return error ComptimeErr.InvalidBody,
+        }
+        let result? = n else { return error ComptimeErr.IntegerOverflow; }
+        self.integer(result, ty)
+    }
+}

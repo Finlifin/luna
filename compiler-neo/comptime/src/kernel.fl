@@ -1,0 +1,224 @@
+use arena.{ArenaObjKind, ComptimeArena}
+use bytecode.{CHECK, COPY, FAIL, Inst, PHASE, REF_ARG}
+use engine.{ComptimeBc, ComptimeErr, ComptimeSideEffect, HostObserveReply, HostObserveReq, VmBudget, comptime_host_observe, comptime_side_effect}
+use luna_base.{DeclId, ItemRelSpan, SymId}
+use luna_body_ir.RawOp;
+use luna_pool.{RawTermTag, SemanticPool, TermId}
+use slots.ComptimeSlots;
+use std.prelude.*;
+use val.ComptimeVal;
+
+struct Frame {
+    base: usize,
+    first: usize,
+    count: usize,
+}
+
+derive Clone, Copy for Frame;
+
+struct Vm {
+    pool: *SemanticPool<>,
+    arena: ComptimeArena<>,
+    slots: ComptimeSlots<>,
+    budget: VmBudget,
+    regs: Vec<ComptimeVal>,
+    depth: u32 = 0u32,
+    spent: u64 = 0u64,
+
+    impl use @arithmetic.arithmetic;
+    impl use @aggregate.aggregate;
+}
+
+impl Vm {
+    fn new(pool: *SemanticPool<>, budget: VmBudget) -> Self {
+        Self {
+            pool: pool,
+            arena: ComptimeArena<>.new(.limit = budget.max_arena_bytes),
+            slots: ComptimeSlots<>.new(),
+            budget: budget,
+            regs: Vec<ComptimeVal>.new(),
+        }
+    }
+
+    fn check_phase(*self, ty: TermId, source: TermId) -> !ComptimeErr void {
+        let pool = self.pool.*;
+        return error ComptimeErr.InvalidBody while not pool.contains(ty) or not pool.contains(source);
+        return error ComptimeErr.PhaseMismatch while pool.tag_of(ty) == RawTermTag.POINTER or pool.tag_of(source) == RawTermTag.POINTER;
+    }
+
+    fn tick(*self) -> !ComptimeErr void {
+        return error ComptimeErr.StepBudgetExhausted while self.spent.* >= self.budget.max_steps.*;
+        self.spent.* += 1u64;
+    }
+
+    fn enter(*self, n: usize) -> !ComptimeErr Frame {
+        return error ComptimeErr.CallDepthExceeded while self.depth.* >= self.budget.max_call_depth.* or self.depth.* >= 65535u32;
+        self.depth.* += 1u32;
+        let f = Frame { base: self.slots.len(), first: self.regs.len(), count: n }
+        for _ in 0usize..n {
+            self.regs.push(ComptimeVal.UNINIT);
+        }
+        f
+    }
+
+    fn local(*self, ty: TermId, value: ComptimeVal) -> !ComptimeErr void {
+        let cooked = self.unpack(value, ty)!;
+        let _ = self.slots.push(cooked, ty, self.depth.*.as(u16))!;
+    }
+
+    fn unpack(*self, v: ComptimeVal, ty: TermId) -> !ComptimeErr ComptimeVal {
+        if v.as_term_id() is id? do {
+            return self.arena.thaw(self.pool.*, id, ty);
+        }
+        v
+    }
+
+    fn leave(*self, f: Frame) {
+        self.slots.cells.truncate(f.base);
+        self.regs.truncate(f.first);
+        self.depth.* -= 1u32;
+    }
+
+    fn put(*self, f: Frame, reg: u32, v: ComptimeVal) -> !ComptimeErr void {
+        return error ComptimeErr.InvalidBody while reg.as(usize) >= f.count;
+        self.regs[f.first + reg.as(usize)].* = v;
+    }
+
+    fn get(*self, f: Frame, reg: u32) -> !ComptimeErr ComptimeVal {
+        return ComptimeVal.UNIT while reg == u32.MAX;
+        return error ComptimeErr.InvalidBody while reg.as(usize) >= f.count;
+        let v = self.regs.get(f.first + reg.as(usize)).unwrap();
+        return error ComptimeErr.UninitializedLocal while v == ComptimeVal.UNINIT;
+        v
+    }
+
+    fn truth(*self, f: Frame, reg: u32) -> !ComptimeErr bool {
+        let v = self.get(f, reg)!;
+        let b? = v.as_bool() else { return error ComptimeErr.InvalidValue; }
+        b
+    }
+
+    fn arguments(*self, f: Frame, regs: Slice<u32>) -> !ComptimeErr Vec<ComptimeVal> {
+        var values = Vec<ComptimeVal>.new();
+        for i in 0usize..regs.len() {
+            values.push(self.get(f, regs[i].*)!);
+        }
+        values
+    }
+
+    fn callable(*self, f: Frame, inst: Inst) -> !ComptimeErr DeclId {
+        if inst.op == RawOp.CALL_TRAIT_WITNESS.raw {
+            let decl? = DeclId.new(inst.x) else { return error ComptimeErr.InvalidBody; }
+            return decl;
+        }
+        let v = self.get(f, inst.x)!;
+        if v.as_term_id() is id? do {
+            let tag = self.pool.*.tag_of(id);
+            if tag == RawTermTag.VAL_FN_NULLARY {
+                return DeclId.new(self.pool.*.data_of(id)).unwrap();
+            }
+            if tag == RawTermTag.VAL_FN {
+                return DeclId.new(self.pool.*.extra_word(id, 0usize).unwrap()).unwrap();
+            }
+        }
+        let obj = self.arena.row(v)!;
+        return error ComptimeErr.InvalidValue while obj.kind != ArenaObjKind.FUNCTION;
+        let decl? = DeclId.new(obj.aux) else { return error ComptimeErr.InvalidBody; }
+        decl
+    }
+
+    fn external(*self, id: DeclId, args: Slice<ComptimeVal>) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
+        let reply = comptime_host_observe(.ensure_body(id))#;
+        reply match {
+            .bytecode(bc) => {
+                return error ComptimeErr.InvalidBody while bc.owner != id;
+                tier1.run(self, bc.ref, args)#
+            },
+            _ => error ComptimeErr.HostFailed,
+        }
+    }
+
+    fn apply(*self, f: Frame, inst: Inst, tail: Slice<u32>) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
+        let value = self.operation(f, inst, tail)#!;
+        self.put(f, inst.dst, value)
+    }
+
+    fn operation(*self, f: Frame, i: Inst, tail: Slice<u32>) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
+        let x = i.x;
+        let y = i.y;
+        let bits = (y'bitvec ++ x'bitvec).as(u64);
+        let op = i.op;
+        return self.get(f, x) while op == COPY;
+        return error ComptimeErr.PhaseMismatch while op == PHASE;
+        return error ComptimeErr.NonExhaustiveMatch while op == FAIL;
+        return self.slots.borrow(f.base + x.as(usize)) while op == REF_ARG;
+        if op == CHECK {
+            let ok = self.truth(f, x)!;
+            return error ComptimeErr.ContractViolation while not ok;
+            return ComptimeVal.UNIT;
+        }
+        op match {
+            0u8 or 38u8 => ComptimeVal.UNIT,
+            1u8 => ComptimeVal.from_bool(x != 0u32),
+            2u8 =>
+                ComptimeVal.from_char(x) match {
+                    c? => c,
+                    null => error ComptimeErr.InvalidValue,
+                },
+            3u8 => ComptimeVal.from_narrow(7u8, x).unwrap(),
+            4u8 => ComptimeVal.from_narrow(8u8, x).unwrap(),
+            5u8 => ComptimeVal.from_narrow(6u8, x).unwrap(),
+            6u8 => self.arena.float64(bits),
+            7u8 => self.arena.signed(bits'bitvec.as(i64), i.ty),
+            8u8 => self.arena.unsigned(bits, i.ty),
+            9u8 or 10u8 => self.arena.allocate(if op == 9u8 { ArenaObjKind.STR } else { ArenaObjKind.SYMBOL }, i.ty, x, 0usize, 0usize),
+            11u8 or 15u8..=17u8 => {
+                let id? = TermId.from_raw(x) else { return error ComptimeErr.InvalidBody; }
+                self.arena.thaw(self.pool.*, id, i.ty)
+            },
+            13u8 or 156u8 => self.slots.read(f.base + x.as(usize)),
+            14u8 or 57u8 or 58u8 or 60u8 or 61u8 => self.arena.allocate(ArenaObjKind.FUNCTION, i.ty, x, 0usize, 0usize),
+            19u8 => ComptimeVal.NULL_VAL,
+            28u8 or 30u8 or 157u8 => {
+                let val = self.get(f, y)!;
+                self.slots.assign(f.base + x.as(usize), val)!;
+                ComptimeVal.UNIT
+            },
+            39u8 or 165u8 or 166u8 => self.get(f, x),
+            63u8..=87u8 or 117u8 => {
+                let a = self.get(f, x)!;
+                let b = if op == 63u8 or op == 75u8 { a } else { self.get(f, y)! }
+                self.binary(op, a, b, i.ty)
+            },
+            88u8 => ComptimeVal.from_bool(not self.truth(f, x)!),
+            91u8 => {
+                let src = self.get(f, y)!;
+                if self.arena.int_value(src) is n? do {
+                    return self.integer(n, i.ty);
+                }
+                src
+            },
+            18u8 or 20u8 or 31u8 or 45u8..=55u8 or 127u8..=129u8 or 158u8 => self.collection(f, i, tail),
+            118u8..=126u8 => {
+                let operand = self.get(f, y)!;
+                let id? = operand.as_term_id() else { return error ComptimeErr.InvalidValue; }
+                let req: HostObserveReq = if op == 123u8 { .type_layout(id) } else { .reflect_type(id) }
+                let .ready(v) = comptime_host_observe(req)# else { return error ComptimeErr.HostFailed; }
+                v
+            },
+            140u8 or 141u8 => {
+                let msg? = SymId.new(x) else { return error ComptimeErr.InvalidBody; }
+                let event: ComptimeSideEffect = if op == 140u8 {
+                    .emit_compile_err { span: ItemRelSpan.SYNTHETIC, msg: msg }
+                } else {
+                    .emit_compile_warn { span: ItemRelSpan.SYNTHETIC, msg: msg }
+                }
+                let out = comptime_side_effect(event)#!;
+                return error ComptimeErr.CompileErrorEmitted while op == 140u8;
+                out
+            },
+            99u8..=106u8 or 133u8 or 139u8 => error ComptimeErr.PhaseMismatch,
+            _ => error ComptimeErr.UnsupportedOp,
+        }
+    }
+}

@@ -1,0 +1,108 @@
+use bytecode.{FALSE_JUMP, Inst, JUMP, RET, TRUE_JUMP}
+use engine.{ComptimeErr, comptime_host_observe, comptime_side_effect}
+use std.mem.Allocator;
+use std.prelude.*;
+use tier0.{Loop, Walk}
+
+impl:control Walk<A, a> where A :- Allocator, quote a: lift *A {
+    fn control_op(*self, i: Inst) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
+        let op = i.op;
+        let start = i.y.as(usize);
+        if op == 26u8 or op == 27u8 {
+            let count = self.extra(start)!.as(usize);
+            for j in 0usize..count {
+                let stmt = self.extra(start + 1usize + j)!;
+                self.visit(stmt)#!;
+                return while self.flow.* != 0u8;
+            }
+            self.visit(i.x)#!;
+            return self.copy(i.dst, i.x);
+        }
+        if op == 32u8 or op == 89u8 or op == 90u8 {
+            self.visit(i.x)#!;
+            return while self.flow.* != 0u8;
+            let yes = when {
+                op == 32u8 => self.extra(start)!,
+                op == 89u8 => i.y,
+                else => i.x,
+            }
+            let no = when {
+                op == 32u8 => self.extra(start + 1usize)!,
+                op == 90u8 => i.y,
+                else => i.x,
+            }
+            if self.vm.* is m? do {
+                let cond = m.truth(self.frame.*, i.x)!;
+                let reg = if cond { yes } else { no }
+                if reg != i.x {
+                    self.visit(reg)#!;
+                }
+                return self.copy(i.dst, reg);
+            }
+            let br = self.jump(FALSE_JUMP, i.x, 0u32)!;
+            if yes != i.x {
+                self.visit(yes)#!;
+            }
+            self.copy(i.dst, yes)!;
+            let exit = self.jump(JUMP, 0u32, 0u32)!;
+            self.patch(br)!;
+            if no != i.x {
+                self.visit(no)#!;
+            }
+            self.copy(i.dst, no)!;
+            return self.patch(exit);
+        }
+        if op == 37u8 {
+            self.visit(i.x)#!;
+            return while self.flow.* != 0u8;
+            return self.finish(i.x);
+        }
+        if op == 34u8 {
+            let start = self.pos();
+            self.loops.push(Loop { label: i.x, reg: i.dst, start: start });
+            if self.vm.is_some() {
+                while true {
+                    self.visit(i.y)#!;
+                    continue while self.flow.* == 0u8;
+                    break while self.flow.* == RET or self.target.* != i.x;
+                    let kind = self.flow.*;
+                    self.flow.* = 0u8;
+                    break while kind == 35u8;
+                }
+            } else {
+                self.visit(i.y)#!;
+                let _ = self.jump(JUMP, 0u32, start)!;
+                for j in 0usize..self.exits.len() {
+                    let (reg, pos) = self.exits.get(j).unwrap();
+                    if reg == i.dst {
+                        self.patch(pos)!;
+                    }
+                }
+            }
+            let _ = self.loops.pop();
+            return;
+        }
+        var depth = self.loops.len();
+        while depth > 0usize {
+            depth -= 1usize;
+            let scope = self.loops.get(depth).unwrap();
+            continue while scope.label != i.x;
+            if op == 35u8 {
+                let src = if i.y == 0u32 { u32.MAX } else { i.y - 1u32 }
+                self.visit(src)#!;
+                self.copy(scope.reg, src)!;
+            }
+            if self.vm.is_some() {
+                self.flow.* = op;
+                self.target.* = i.x;
+            } else {
+                let pos = self.jump(JUMP, 0u32, scope.start)!;
+                if op == 35u8 {
+                    self.exits.push((scope.reg, pos));
+                }
+            }
+            return;
+        }
+        error ComptimeErr.InvalidBody
+    }
+}

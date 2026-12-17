@@ -1,0 +1,199 @@
+{-
+    The direct interpreter requests only the children it needs. The
+    bytecode compiler uses the same operand decoder with a code sink,
+    writing register operations and patching branch destinations. No
+    BodyIr pointer or expression dispatch survives in the bytecode VM.
+-}
+use bytecode.{CHARGE, CHECK, COPY, FALSE_JUMP, HALT, Inst, JUMP, PHASE, REF_ARG, RET, TRUE_JUMP, create, emit, word}
+use engine.{ComptimeBc, ComptimeErr, VmBudget, comptime_host_observe, comptime_side_effect}
+use kernel.{Frame, Vm}
+use luna_base.{DeclId, ExtraSlice, ItemRelSpan}
+use luna_body_ir.{BodyIr, ExprId, RawOp, WitnessIdx}
+use luna_pool.{RawTermTag, SemanticPool, TermId}
+use std.mem.Allocator;
+use std.prelude.*;
+use val.ComptimeVal;
+
+struct Loop {
+    label: u32,
+    reg: u32,
+    start: u32,
+}
+
+derive Clone, Copy for Loop;
+
+struct Walk where A :- Allocator, quote a: lift *A {
+    body: *BodyIr<.A = A, .allocator = a>,
+    vm: ?*Vm,
+    bc: *ComptimeBc<>,
+    frame: Frame,
+    flow: u8 = 0u8,
+    result: ComptimeVal = ComptimeVal.UNINIT,
+    target: u32 = u32.MAX,
+    loops: Vec<Loop>,
+    exits: Vec<Tuple<u32, u32>>,
+    returns: Vec<u32>,
+    depth: u32 = 0u32,
+
+    impl use @control.control;
+    impl use @decode.operands;
+}
+
+fn run(
+    vm: ?*Vm,
+    body: *BodyIr<.A = A, .allocator = a>,
+    bc: *ComptimeBc<>,
+    args: Slice<ComptimeVal>,
+) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal where A :- Allocator, quote a: lift *A {
+    let root? = body.root.* else { return error ComptimeErr.InvalidBody; }
+    let n = body.expr_count();
+    return error ComptimeErr.InvalidBody while n > 65790usize or root.index() >= n;
+    var f = Frame { base: 0usize, first: 0usize, count: n }
+    if vm is machine? do {
+        return error ComptimeErr.InvalidBody while args.len() != body.param_count.*.as(usize);
+        f = machine.enter(n)!;
+    } else {
+        bc.num_regs.* = n.min(255usize).as(u8);
+        bc.spill_slots.* = (n - bc.num_regs.*.as(usize)).as(u16);
+        bc.consts.push(body.ty_of(root).unwrap().core);
+        bc.code.push(word(body.param_count.*.as(u32)));
+    }
+    let locals = body.locals_slice();
+    for i in 0usize..locals.len() {
+        let ty = locals[i].ty.core.*;
+        if vm is machine? do {
+            machine.local(ty, if i < args.len() { args[i].* } else { ComptimeVal.UNINIT })!;
+        } else {
+            bc.consts.push(ty);
+        }
+    }
+    var walk = Walk<A, a> { body: body, vm: vm, bc: bc, frame: f, loops: Vec<Loop>.new(), exits: Vec<Tuple<u32, u32>>.new(), returns: Vec<u32>.new() }
+    walk.contracts(body.contracts.requires_exprs.*)#!;
+    walk.visit(root.raw_u32())#!;
+    if walk.flow == 0u8 {
+        walk.finish(root.raw_u32())!;
+    }
+    return error ComptimeErr.InvalidBody while walk.flow != RET and vm.is_some();
+    for i in 0usize..walk.returns.len() {
+        walk.patch(walk.returns.get(i).unwrap())!;
+    }
+    walk.flow = 0u8;
+    walk.contracts(body.contracts.ensures_exprs.*)#!;
+    if vm is machine? do {
+        machine.leave(f);
+    } else {
+        let _ = walk.jump(HALT, 0u32, 0u32)!;
+    }
+    walk.result
+}
+
+impl Walk<A, a> where A :- Allocator, quote a: lift *A {
+    fn extra(*self, i: usize) -> !ComptimeErr u32 {
+        let data = self.body.*.extra_slice();
+        return error ComptimeErr.InvalidBody while i >= data.len();
+        data[i].*
+    }
+
+    fn pos(*self) -> u32 = self.bc.*.code.len().as(u32);
+
+    fn jump(*self, op: u8, x: u32, to: u32) -> !ComptimeErr u32 {
+        let pos = self.pos();
+        let tail = Vec<u32>.new();
+        emit(self.bc.*, Inst { op: op, dst: 0u32, x: x, y: to }, tail.as_slice())!;
+        pos + 2u32
+    }
+
+    fn patch(*self, pos: u32) -> !ComptimeErr void {
+        let target = self.pos();
+        return error ComptimeErr.InvalidBody while not self.bc.*.code.set(pos.as(usize), word(target));
+    }
+
+    fn finish(*self, reg: u32) -> !ComptimeErr void {
+        if self.vm.* is machine? do {
+            self.result.* = machine.get(self.frame.*, reg)!;
+            self.flow.* = RET;
+        } else {
+            let addr = self.jump(RET, reg, 0u32)!;
+            self.returns.push(addr);
+        }
+    }
+
+    fn contracts(*self, range: ExtraSlice) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
+        for j in range.start_usize()..range.end_usize() {
+            let reg = self.extra(j)!;
+            self.visit(reg)#!;
+            if self.vm.* is machine? do {
+                let ok = machine.truth(self.frame.*, reg)!;
+                return error ComptimeErr.ContractViolation while not ok;
+            } else {
+                let _ = self.jump(CHECK, reg, 0u32)!;
+            }
+        }
+    }
+
+    fn copy(*self, dst: u32, reg: u32) -> !ComptimeErr void {
+        return while self.flow.* != 0u8;
+        if self.vm.* is machine? do {
+            let v = machine.get(self.frame.*, reg)!;
+            machine.put(self.frame.*, dst, v)!;
+        } else {
+            let tail = Vec<u32>.new();
+            emit(self.bc.*, Inst { op: COPY, dst: dst, x: reg }, tail.as_slice())!;
+        }
+    }
+
+    fn issue(*self, inst: Inst, tail: Slice<u32>) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
+        return while self.flow.* != 0u8;
+        let machine? = self.vm.* else { return emit(self.bc.*, inst, tail); }
+        if inst.op == 40u8 or inst.op == 41u8 or inst.op == 155u8 {
+            let target = machine.callable(self.frame.*, inst)!;
+            let argv = machine.arguments(self.frame.*, tail)!;
+            let ret = if target == self.body.*.owner.* {
+                run(machine, self.body.*, self.bc.*, argv.as_slice())#!
+            } else {
+                machine.external(target, argv.as_slice())#!
+            }
+            for i in 0usize..argv.len() {
+                let arg = argv.get(i).unwrap();
+                if arg.as_slot_ref().is_some() {
+                    machine.slots.release(arg)!;
+                }
+            }
+            return machine.put(self.frame.*, inst.dst, ret);
+        }
+        machine.apply(self.frame.*, inst, tail)#
+    }
+
+    fn visit(*self, reg: u32) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
+        return while self.flow.* != 0u8 or reg == u32.MAX;
+        let id? = ExprId.new(reg) else { return error ComptimeErr.InvalidBody; }
+        let b = self.body.*;
+        let op? = b.op_of(id) else { return error ComptimeErr.InvalidBody; }
+        return error ComptimeErr.InvalidBody while self.depth.* >= 1024u32;
+        self.depth.* += 1u32;
+        let data = b.raw_data_of(id).unwrap();
+        let ty = b.ty_of(id).unwrap().core;
+        let x = data'bitvec[0..32].as(u32);
+        let y = data'bitvec[32..64].as(u32);
+        var source = ty;
+        if op == RawOp.UNARY_CONV or (op.raw >= 63u8 and op.raw <= 74u8) {
+            let index? = ExprId.new(if op == RawOp.UNARY_CONV { y } else { x }) else { return error ComptimeErr.InvalidBody; }
+            let original? = b.ty_of(index) else { return error ComptimeErr.InvalidBody; }
+            source = original.core;
+        }
+        if self.vm.* is machine? do {
+            machine.tick()!;
+            machine.check_phase(ty, source)!;
+        } else {
+            let _ = self.jump(CHARGE, ty.raw_u32(), source.raw_u32())!;
+            self.bc.*.cold_spans.push(b.spans_slice()[id.index()].*);
+            return error ComptimeErr.InvalidBody while self.bc.*.code.len() >= 16777216usize;
+        }
+        let i = Inst { op: op.raw, dst: reg, x: x, y: y, ty: ty }
+        op.raw match {
+            26u8 or 27u8 or 32u8 or 34u8..=37u8 or 89u8 or 90u8 => self.control_op(i)#!,
+            _ => self.operands(i)#!,
+        }
+        self.depth.* -= 1u32;
+    }
+}
