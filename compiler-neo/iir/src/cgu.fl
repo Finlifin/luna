@@ -40,7 +40,7 @@ fn compare(a: *IirUnit<>, b: *IirUnit<>) -> Order {
 
 fn digest(group: *CguUnit<>, cfg: CodegenConfig, backend: Digest128) -> Digest256 {
     var hash = Blake3Hasher.new();
-    hash.write_str("luna.cgu.v1");
+    hash.write_str("luna.cgu.v2");
     let abi = backend.bytes;
     hash.write_bytes(abi.as_slice());
     let target = cfg.target;
@@ -51,6 +51,11 @@ fn digest(group: *CguUnit<>, cfg: CodegenConfig, backend: Digest128) -> Digest25
     hash.write_str(target.endian'tag_name);
     hash.write_u32(target.pointer_bits.as(u32));
     hash.write_u32(cfg.opt_level.as(u32));
+    hash.write_u32(cfg.opt_size.as(u32));
+    if cfg.info is data? do {
+        let stamp = data.digest.*.bytes;
+        hash.write_bytes(stamp.as_slice());
+    }
     hash.write_str(cfg.lto'tag_name);
     hash.write_str(cfg.debug'tag_name);
     hash.write_str(cfg.artifact'tag_name);
@@ -73,6 +78,7 @@ fn digest(group: *CguUnit<>, cfg: CodegenConfig, backend: Digest128) -> Digest25
     hash.write_u64(group.units.len().as(u64));
     for i in 0usize..group.units.len() {
         let unit = group.units.get_ref(i).unwrap();
+        hash.write_u32((cfg.entry == unit.key.decl.*).select(1u32, 0u32));
         let body = unit.content_hash.*.bytes;
         let signature = unit.abi_sig_hash.*.bytes;
         let proof = unit.verified_hash.*.bytes;

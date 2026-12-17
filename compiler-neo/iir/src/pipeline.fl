@@ -7,8 +7,8 @@
     - `CodegenBackend` trait 仅接收已验证且单态化的 `CguUnit` + `*SemanticPool` + `*CodegenConfig`，
       返回目标文件/位码/IR/汇编字节流，**中前端对 LLVM 零感知**。
 -}
-use luna_base.{Digest128, Digest256, ModuleId, PackageId, TargetSpec}
-use luna_pool.SemanticPool;
+use luna_base.{DeclId, Digest128, Digest256, ExtraSlice, ModuleId, PackageId, StringPool, SymId, TargetSpec}
+use luna_pool.{NominalKind, SemanticPool, TermId}
 use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
 use unit.IirUnit;
@@ -57,6 +57,26 @@ pub enum DebugLevel {
 
 derive Clone, Copy, Eq, Debug for DebugLevel;
 
+-- Frozen declaration inputs for a code generation session. A backend
+-- borrows this snapshot and never enters an FCU query or reads a body.
+pub struct CodegenDecl {
+    pub name: SymId,
+    pub kind: NominalKind,
+    pub niche: luna_pool.NicheKind = .none,
+    pub fields: ExtraSlice,
+    pub value: ?TermId,
+    pub signature: ?TermId,
+}
+
+derive Clone, Copy for CodegenDecl;
+
+pub struct CodegenInfo {
+    pub strings: *StringPool<>,
+    pub declarations: Vec<CodegenDecl>,
+    pub fields: Vec<TermId>,
+    pub digest: Digest256,
+}
+
 pub struct CodegenConfig {
     pub target: TargetSpec,
     pub opt_level: u8,
@@ -64,6 +84,9 @@ pub struct CodegenConfig {
     pub debug: DebugLevel,
     pub separate_debug: bool,
     pub artifact: ArtifactKind,
+    pub entry: ?DeclId = null,
+    pub opt_size: u8 = 0u8,
+    pub info: ?*CodegenInfo = null,
 }
 
 derive Clone, Copy, Eq, Debug for CodegenConfig;

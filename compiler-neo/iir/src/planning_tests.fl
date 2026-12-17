@@ -17,7 +17,7 @@ fn configured(level: u8) -> CodegenConfig {
     }
 }
 
-fn plan(reverse: bool, level: u8) -> String<> {
+fn plan(reverse: bool, level: u8, .entry: ?DeclId = null, .size: u8 = 0u8) -> String<> {
     var units = Vec<IirUnit<>>.new();
     let order = [1u32, 2u32, 257u32, 2u32, 300u32, 3u32];
     var pool = luna_pool.SemanticPool<>.new();
@@ -37,7 +37,10 @@ fn plan(reverse: bool, level: u8) -> String<> {
         unit.refresh_hash(pool.ref);
         units.push(unit);
     }
-    let result = CguPlan.build(units, configured(level));
+    var config = configured(level);
+    config.entry = entry;
+    config.opt_size = size;
+    let result = CguPlan.build(units, config);
     std.panic.assert_eq(result.groups.len(), 5usize);
     std.panic.assert(result.groups[3usize].kind.* matches .test_shard { pkg: _, shard: _ });
     std.panic.assert_eq(result.groups[4usize].kind.*, .continuation_runtime);
@@ -51,4 +54,8 @@ test cgu_keys_ignore_discovery_order_and_preserve_target_configuration {
     let other = plan(false, 3u8);
     std.panic.assert_eq(first.as_str(), second.as_str());
     std.panic.assert(first.as_str() != other.as_str());
+    let wrapped = plan(false, 2u8, .entry = DeclId.new(257u32));
+    let smaller = plan(false, 2u8, .size = 1u8);
+    std.panic.assert(first.as_str() != wrapped.as_str());
+    std.panic.assert(first.as_str() != smaller.as_str());
 }

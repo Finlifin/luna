@@ -11,7 +11,7 @@ use keys.{MonoKey, PhysicalCodegenKey}
 use lower_drop.InstanceDrop;
 use luna_base.ExtraSlice;
 use luna_base.{DeclId, Digest128, Digest256, ItemRelSpan, ModuleId, PackageId, SymId}
-use luna_body_ir.PatternStore;
+use luna_body_ir.{PatId, PatternStore, RawPatOp}
 use luna_body_ir.{RuntimeDelivery, RuntimeEnvParam, pack2}
 use luna_pool.{EffectRowId, ErrorRowId, RuntimeEnvId, TermId, TypeId, TypeRef}
 use payloads.{InstList, Operands}
@@ -394,6 +394,9 @@ where
 
     pub fn inst_count(*self) -> usize = self.hot.len();
     pub fn ops_slice(*self) -> &self.hot_view() Slice<RawIirOp> = self.hot.col(.op);
+    pub fn pattern_op(*self, id: PatId) -> ?RawPatOp = self.patterns.hot.col_get(.op, id.index());
+    pub fn pattern_data(*self, id: PatId) -> ?u64 = self.patterns.hot.col_get(.data, id.index());
+    pub fn pattern_word(*self, i: usize) -> ?u32 = self.patterns.extra.get(i);
     pub fn op_of(*self, id: IirInstId) -> ?RawIirOp = self.hot.col_get(.op, id.index());
     pub fn raw_data_of(*self, id: IirInstId) -> ?u64 = self.hot.col_get(.data, id.index());
     pub fn ty_of(*self, id: IirInstId) -> ?TypeId = self.hot.col_get(.ty, id.index());
