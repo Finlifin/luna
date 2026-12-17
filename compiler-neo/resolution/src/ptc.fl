@@ -8,7 +8,7 @@
       绝不伪装为 `refuted`（负命题）或 `blocked`（待输入）。
     - 学习结论带 scoped activation guard，候选回滚后绝不泄露到外围上下文。
 -}
-use congruence.prove_guarded;
+use congruence.Active;
 use luna_base.{DeclId, ExtraSlice, StagePhase}
 use luna_pool.{SemanticPool, TermId, TypeRef}
 use overlay.WaitKey;
@@ -17,6 +17,7 @@ use std.prelude.*;
 
 pub enum PtcUnknownReason {
     budget_exhausted,
+    allocation_failed,
     unsupported_fragment,
     unprovable,
 }
@@ -43,6 +44,14 @@ pub enum PtcOutcome {
 
 derive Clone, Copy, Eq, Debug for PtcOutcome;
 
+struct Evidence {
+    outcome: PtcOutcome,
+    remaining: u32,
+    representative: ?TermId,
+}
+
+derive Clone, Copy for Evidence;
+
 pub struct PtcMark {
     pub scope_depth: u32,
     pub prop_len: usize,
@@ -66,6 +75,7 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
+    active: Active<A, allocator>,
     scope_depth: u32,
     args: Vec<TypeRef, .A = A, .allocator = allocator>,
     assumptions: Vec<Assertion, .A = A, .allocator = allocator>,
@@ -79,6 +89,7 @@ where
 {
     pub fn new() -> Self {
         Self {
+            active: Active<A, alloc>.new(),
             scope_depth: 0u32,
             args: Vec<TypeRef, .A = A, .allocator = alloc>.new(),
             assumptions: Vec<Assertion, .A = A, .allocator = alloc>.new(),
@@ -128,7 +139,11 @@ where
         r
     }
 
+    fn prove_in(*self, prop: PtcProp, pool: ?*SemanticPool<>, fuel: u32) -> Evidence {
+        self.active.prove(self.assumptions.as_slice(), self.args.as_slice(), self.scope_depth.*, prop, pool, fuel)
+    }
+
     pub fn prove(*self, prop: PtcProp, .pool: ?*SemanticPool<> = null, .fuel: u32 = 65536u32) -> PtcOutcome {
-        prove_guarded(self.assumptions.as_slice(), self.args.as_slice(), self.scope_depth.*, prop, pool, fuel)
+        self.prove_in(prop, pool, fuel).outcome
     }
 }
