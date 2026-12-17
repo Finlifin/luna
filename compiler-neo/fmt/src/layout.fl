@@ -37,6 +37,7 @@ struct Layout where A :- Allocator, quote alloc: lift *A {
     after_block: bool = false,
     prev_import: bool = false,
     prev_constant: bool = false,
+    prev_inline: bool = false,
     prev_public: bool = false,
     after_attribute: bool = false,
     off_start: ?u64 = null,
@@ -122,14 +123,23 @@ impl Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
         let between = is_open(prev.token) or is_close(kind);
         when {
             self.after_comment.* and self.lines.current.*.is_none() => .tight,
-            mark.top and mark.import and self.prev_import.* and self.prev_public.* == (kind == TokenKind.kw_pub) => .line,
+            mark.top and mark.import and self.prev_import.* => self.line_gap(mark),
+            mark.inline_item and self.prev_inline.* and (mark.top or frame == Frame.block) => self.line_gap(mark),
             mark.top and mark.constant and self.prev_constant.* => self.line_gap(mark),
             mark.top => .paragraph,
-            self.after_attribute.* => .line,
+            self.after_attribute.* or mark.line_before => .line,
+            prev.token == TokenKind.punct_comma and i > 0usize and self.mark(i - 1usize).parameter_comma => .space,
+            prev.token == TokenKind.kw_comptime and kind == TokenKind.punct_dot => .space,
+            self.after_block.*
+                and (kind matches .punct_dot or .punct_lparen)
+                and self.last_end.* < self.start(i)
+                and self.slice(self.last_end.*, self.start(i)).contains("\n") => .line,
+            (prev.token matches .lit_str_plain or .lit_str_end) and (kind matches .lit_str_plain or .lit_str_start) => .line,
             mark.after_turnstile => .space,
             mark.member and frame == Frame.block and prev.token == TokenKind.punct_rbrace => .paragraph,
+            mark.field and frame == Frame.block and (prev.token matches .punct_comma or .punct_semi) => self.line_gap(mark),
             (mark.member or mark.statement) and frame == Frame.block => self.line_gap(mark),
-            mark.outcome and self.clauses.* => .line,
+
             frame == Frame.short_block and kind == TokenKind.punct_rbrace => .space,
             prev.token == TokenKind.punct_semi => .line,
             is_open(prev.token) and is_close(kind) => .tight,
@@ -148,6 +158,13 @@ impl Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
             kind == TokenKind.punct_lbrace and self.clauses.* and not mark.compact => .line,
             self.after_block.* and not follows_block(kind) => .line,
             self.after_comment.* => .space,
+            prev.token == TokenKind.punct_colon
+                and i >= 2usize
+                and (self.kind(i - 2usize) matches .kw_impl or .kw_derive or .kw_for or .kw_while or .kw_break or .kw_continue) => .tight,
+            prev.token == TokenKind.punct_eq
+                and i >= 3usize
+                and self.kind(i - 2usize) == TokenKind.punct_dot
+                and self.kind(i - 3usize) == TokenKind.punct_dot => .tight,
             mark.projection => .chain,
             else => prev.before(edge, self.last_end.* == self.start(i)),
         }
@@ -175,12 +192,70 @@ impl Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 self.lines.indent.* = deeper;
             }
         }
+        if mark.member or mark.top {
+            self.prev_inline.* = mark.inline_item;
+        }
         if mark.top {
             self.prev_import.* = mark.import;
             self.prev_constant.* = mark.constant;
             self.prev_public.* = kind == TokenKind.kw_pub;
         }
         self.after_comment.* = false;
+    }
+
+    -- A line introduced by an enclosing continuation is owned through
+    -- the final token of its expression, including every nested block.
+    fn break_group(*self, i: usize, mark: Mark, gap: Gap) -> !FormatErr Gap {
+        if mark.header_open is open? do {
+            let header = self.mark(open);
+            let before = self.mark(i - 1usize);
+            let width = header.flat.saturating_sub(before.flat);
+            if width > self.scope.style.max_width.*.as(usize).saturating_sub(self.lines.column.*) {
+                self.indent.* = self.nested_indent()!;
+                self.marks.*[open - 1usize].outdent.* += 1usize;
+                self.marks.*[open].line_before.* = true;
+                return .line;
+            }
+        }
+        if mark.pattern_start is first? do {
+            if self.mark(first).arm_end is last? do {
+                let end = self.mark(last);
+                let begin = self.mark(first - 1usize);
+                let width = end.flat.saturating_sub(begin.flat);
+                if end.barriers != begin.barriers or width >= self.scope.style.max_width.*.as(usize).saturating_sub(self.indent.*) {
+                    return .line;
+                }
+            }
+        }
+        if mark.projection and mark.chain.is_some() {
+            let root = mark.chain.unwrap();
+            let start = self.mark(root);
+            if start.chain_split {
+                if not start.chain_indented {
+                    self.marks.*[root].chain_indented.* = true;
+                    self.indent.* = self.nested_indent()!;
+                    self.marks.*[start.chain_end].outdent.* += 1usize;
+                }
+                return .line;
+            }
+        }
+        let last? = mark.hang_end else { return gap; }
+        return gap while i == 0usize or self.lines.current.*.is_none() or mark.verbatim;
+        let before = self.mark(i - 1usize);
+        let end = self.mark(last);
+        let width = end.flat.saturating_sub(before.flat);
+        let suffix = if last + 1usize < self.marks.*.len() and (self.kind(last + 1usize) matches .punct_semi or .punct_comma) {
+            1usize
+        } else {
+            0usize
+        }
+        let available = self.scope.style.max_width.*.as(usize).saturating_sub(self.lines.column.*);
+        return gap while not mark.line_before and end.barriers == before.barriers and width.saturating_add(suffix) <= available;
+        if not mark.outcome {
+            self.indent.* = self.nested_indent()!;
+            self.marks.*[last].outdent.* += 1usize;
+        }
+        Gap.line
     }
 
     fn print_token(*self, i: usize) -> ![AllocErr, FormatErr] usize {
@@ -202,17 +277,36 @@ impl Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 }
             }
         }
+        gap = self.break_group(i, mark, gap)!;
         self.begin_token(mark, gap)!;
         let keep = self.scope.keep_next.*;
         self.scope.keep_next.* = Keep.format;
         if keep != Keep.format or mark.verbatim {
-            self.verbatim(i, self.slice(self.start(i), self.end(mark.end)), gap, keep)!;
+            let raw = self.slice(self.start(i), self.end(mark.end));
+            if mark.verbatim and raw.contains("\n") and self.lines.current.*.is_none() {
+                self.lines.indent.* = 0usize;
+            }
+            self.verbatim(i, raw, gap, keep)!;
             self.last.* = self.mark(mark.end).edge(false);
             self.last_end.* = self.end(mark.end);
             return mark.end;
         }
         if mark.context_open or is_open(mark.kind) {
-            let frame = groups.frame(mark, self.scope.style.*, self.lines.column.*);
+            var frame = groups.frame(mark, self.scope.style.*, self.lines.column.*);
+            if mark.else_open is second? do {
+                let width = self.scope.style.max_width.*.as(usize);
+                let fits =
+                    self.scope.style.use_small_heuristics.* == .max_heur
+                        and not mark.multiline
+                        and mark.width < width.saturating_sub(self.lines.column.*);
+                self.marks.*[second].short_block.* = fits;
+                if fits {
+                    frame = Frame.short_block;
+                }
+            }
+            if mark.then_open.is_some() and mark.short_block {
+                frame = Frame.short_block;
+            }
             self.enter(frame)!;
         }
         let text = self.slice(self.start(i), self.end(i));
@@ -220,7 +314,7 @@ impl Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
         if not clause {
             self.lines.literal(text, gap)!;
         }
-        if mark.kind == TokenKind.punct_comma and self.lines.active_list(self.stack.len()).is_some() {
+        if mark.kind == TokenKind.punct_comma and not mark.parameter_comma and self.lines.active_list(self.stack.len()).is_some() {
             self.lines.list_item()!;
         }
         if mark.list_end is end? do {
@@ -287,6 +381,9 @@ impl Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
         let end = if self.scope.off.* { self.disabled_token(i, mark)! } else { self.print_token(i)! }
         let last = self.mark(end);
         self.trivia(self.pieces.*.slice(last.trailing, last.after).unwrap())!;
+        if last.outdent > 0usize {
+            self.indent.* = self.indent.*.saturating_sub(last.outdent * self.scope.style.tab_spaces.*.as(usize));
+        }
         end + 1usize
     }
 

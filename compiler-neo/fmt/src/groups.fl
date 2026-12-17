@@ -95,7 +95,7 @@ fn measure(marks: *Vec<Mark>, input: str) {
                 marks.get_ref(i).unwrap().path.* = true;
             }
         }
-        if mark.commented or mark.verbatim {
+        if mark.leading_comment or mark.verbatim {
             barriers += 1usize;
         }
         end = mark.end_byte;
@@ -111,15 +111,31 @@ fn measure(marks: *Vec<Mark>, input: str) {
             head.list_end.* = i;
             head.list.* = open.commas != 0usize;
             head.multiline.* = barriers != open.barriers or (previous.is_some() and previous.unwrap().token == TokenKind.punct_comma);
-            if head.multiline.* or (head.kind.* == TokenKind.punct_lbrace and not head.compact.* and not head.path.*) {
+            if head.multiline.* {
+                if head.chain.* is first? do {
+                    marks.get_ref(first).unwrap().chain_split.* = true;
+                }
+            }
+            if head.then_open.* is first? do {
+                let other = marks.get_ref(first).unwrap();
+                other.width.* = other.width.*.saturating_add(6usize).saturating_add(head.width.*);
+                other.multiline.* = other.multiline.* or head.multiline.*;
+            }
+            let body = head.kind.* == TokenKind.punct_lbrace and not head.compact.* and not head.path.*;
+            if head.multiline.* or (body and head.then_open.*.is_none() and head.else_open.*.is_none() and not head.short_block.*) {
                 barriers += 1usize;
             }
+        }
+        if mark.commented and not mark.leading_comment {
+            barriers += 1usize;
         }
         if mark.where_start is first? do {
             let head = marks.get_ref(first).unwrap();
             head.multiline.* = head.width.* != barriers;
             head.width.* = 0usize;
         }
+        marks.get_ref(i).unwrap().flat.* = column;
+        marks.get_ref(i).unwrap().barriers.* = barriers;
         previous = edge;
     }
 }

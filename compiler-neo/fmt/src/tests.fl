@@ -274,3 +274,36 @@ test collection_and_parameter_groups_align_their_own_closers {
     std.panic.assert(code.contains("let b = [\n        alpha + b,\n        c + d\n    ];"));
     std.panic.assert(code.contains("let c = Point {\n        x: alpha + b,\n        y: c + d\n    };"));
 }
+
+test two_branches_share_the_fit_decision {
+    let short = formatted("--% .max_width 44, .use_small_heuristics .max\nfn choose(p:bool){let x=if p {1} else {2} x}");
+    std.panic.assert(short.contains("    let x = if p { 1 } else { 2 }\n    x\n"));
+    let long = formatted("--% .max_width 44, .use_small_heuristics .max\nfn choose(p:bool){if p { 1 } else { a_long_name_for_a_large_alternative }}");
+    std.panic.assert(long.contains("    if p {\n        1\n    } else {\n        a_long_name_for_a_large_alternative\n    }"));
+    let nested = formatted("--% .use_small_heuristics .max\nfn f(){if x {first} else if y {second} else {third}}");
+    std.panic.assert(nested.contains("} else if y {\n        second\n    } else {\n        third"));
+}
+
+test expanded_chain_restores_the_surrounding_indent {
+    let code =
+        formatted(
+            "--% .max_width 44, .use_small_heuristics .max\nimpl:writer W {fn call(*self){let x=self.stream.write(argument_number_one,argument_number_two,); next(x);}}",
+        );
+    std.panic.assert(code.contains("impl:writer W {"));
+    std
+        .panic
+        .assert(
+            code.contains("let x =\n            self\n                .stream\n                .write(\n                    argument_number_one,"),
+        );
+    std.panic.assert(code.contains("                );\n        next(x);"));
+}
+
+test wide_headers_and_pattern_alternatives_have_distinct_indents {
+    let header =
+        formatted("--% .max_width 44, .use_small_heuristics .max\nfn flag(x:u32){if first(x) or second(x) or third(x) or last(x){accept(x);}}");
+    std.panic.assert(header.contains("    if\n        first(x)\n            or second(x)"));
+    std.panic.assert(header.contains("or last(x)\n    {\n        accept(x);"));
+    let alt = formatted("--% .max_width 44\nfn on(v:u32){v match {1u32 or 2u32 or 3u32 or 4u32 or 5u32=>123u32,6u32..=8u32=>0u32,}}");
+    std.panic.assert(alt.contains("        1u32\n        or 2u32\n        or 3u32"));
+    std.panic.assert(alt.contains("6u32..=8u32 => 0u32"));
+}

@@ -154,7 +154,7 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
                     let split = self.docs.nest(step, self.docs.line()!)!;
                     let before = self.docs.concat(left, split)!;
                     self.infix.try_push(InfixGroup { expr: expr, before: before })!;
-                    self.column.* = self.indent.*.saturating_add(step);
+                    self.column.* = self.column.*.saturating_add(1usize);
                 },
                 .space => self.append(self.docs.try_text(" ")!)!,
                 .soft or .path_comma => self.append(self.docs.nest(step, self.docs.line()!)!)!,

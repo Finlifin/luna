@@ -17,6 +17,7 @@ impl:order_imports Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
         let mark = self.mark(i);
         return false while not mark.top or not mark.import or self.kind(i) == TokenKind.punct_caret;
         return false while self.kind(i) != self.kind(first);
+        return false while i != first and self.line_gap(mark) == .paragraph;
         if mark.commented {
             return false while i != first;
             for idx in mark.leading..mark.after {
