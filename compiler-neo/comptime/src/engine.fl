@@ -154,7 +154,9 @@ pub fn eval_tier0(
     let mut_args = values(args);
     var vm = kernel.Vm.new(pool, budget.*);
     var scratch = bytecode.create(body.owner.*);
-    let result = tier0.run(vm.ref, body, scratch.ref, mut_args.as_slice())#!;
+    let evaluated = tier0.run(vm.ref, body, scratch.ref, mut_args.as_slice())#;
+    budget.max_steps.* -= vm.spent;
+    let result = evaluated!;
     vm.ref.arena.freeze_to_term(pool, result, ty.core)
 }
 
@@ -166,7 +168,9 @@ pub fn eval_bytecode(
 ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr TermId {
     let mut_args = values(args);
     var vm = kernel.Vm.new(pool, budget.*);
-    let result = tier1.run(vm.ref, bc, mut_args.as_slice())#!;
+    let evaluated = tier1.run(vm.ref, bc, mut_args.as_slice())#;
+    budget.max_steps.* -= vm.spent;
+    let result = evaluated!;
     vm.ref.arena.freeze_to_term(pool, result, bc.consts.get(0usize).unwrap())
 }
 

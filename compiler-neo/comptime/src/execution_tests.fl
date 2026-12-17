@@ -518,3 +518,30 @@ test assign_index_updates_the_owner_and_checks_bounds {
         }
     }
 }
+
+test direct_and_bytecode_debit_the_shared_budget_on_success_and_error {
+    var pool = SemanticPool<>.new();
+    let good = binary(RawOp.INT_ADD, 22u64, 20u64);
+    let bad = binary(RawOp.INT_DIV_TRUNC, 22u64, 0u64);
+    let code = compile_body_to_bc(good.ref).unwrap();
+    let fault = compile_body_to_bc(bad.ref).unwrap();
+    let input = Slice<TermId>.empty();
+    var a = VmBudget.default_budget();
+    var b = a;
+    let initial = a.max_steps;
+    let sum = run_tier0(pool.ref, good.ref, input, a.ref).unwrap();
+    std.panic.assert_eq(sum, run_bytecode(pool.ref, code.ref, input, b.ref).unwrap());
+    std.panic.assert(a.max_steps < initial);
+    std.panic.assert_eq(a.max_steps, b.max_steps);
+    let left = a.max_steps;
+    std.panic.assert(run_tier0(pool.ref, bad.ref, input, a.ref) matches error ComptimeErr.DivideByZero);
+    std.panic.assert(run_bytecode(pool.ref, fault.ref, input, b.ref) matches error ComptimeErr.DivideByZero);
+    std.panic.assert(a.max_steps < left);
+    std.panic.assert_eq(a.max_steps, b.max_steps);
+    a.max_steps = 1u64;
+    b.max_steps = 1u64;
+    std.panic.assert(run_tier0(pool.ref, good.ref, input, a.ref) matches error ComptimeErr.StepBudgetExhausted);
+    std.panic.assert(run_bytecode(pool.ref, code.ref, input, b.ref) matches error ComptimeErr.StepBudgetExhausted);
+    std.panic.assert_eq(a.max_steps, 0u64);
+    std.panic.assert_eq(b.max_steps, 0u64);
+}
