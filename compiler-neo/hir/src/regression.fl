@@ -514,3 +514,16 @@ test anonymous_parameter_modes_and_jump_guard_hashes {
     let guard = owner_for("fn f(x: bool) { return while x; }", "f");
     std.panic.assert(plain.body_hash != guard.body_hash);
 }
+
+test local_container_bodies_keep_their_member_identity {
+    let one = owner_for("pub fn f() { impl T { fn a() { 1 } fn b() { 2 } } }", "f");
+    let reordered = owner_for("pub fn f() { impl T { fn b() { 2 } fn a() { 1 } } }", "f");
+    let swapped = owner_for("pub fn f() { impl T { fn a() { 2 } fn b() { 1 } } }", "f");
+    std.panic.assert_eq(one.header_hash, swapped.header_hash);
+    std.panic.assert_eq(one.body_hash, reordered.body_hash);
+    std.panic.assert(one.body_hash != swapped.body_hash);
+    let a = owner_for("pub fn f() { mod m { impl T { fn a() { 1 } } } }", "f");
+    let b = owner_for("pub fn f() { mod m { impl T { fn a() { 2 } } } }", "f");
+    std.panic.assert_eq(a.header_hash, b.header_hash);
+    std.panic.assert(a.body_hash != b.body_hash);
+}
