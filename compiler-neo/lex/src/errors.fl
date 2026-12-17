@@ -11,3 +11,44 @@ pub enum LexErr {
 }
 
 derive Clone, Copy, Eq, Debug for LexErr;
+
+-- Recoverable lexical errors use Stage-0's E1001..E1010 diagnostic codes.
+enum LexicalErr {
+    UnterminatedString,
+    UnterminatedInterpolation,
+    UnterminatedChar,
+    UnterminatedComment,
+    DeprecatedMacro,
+    InvalidEscape,
+    InvalidNumber,
+    MixedHexCase,
+    UppercasePrefix,
+    MissingDecimalPoint,
+    UnexpectedChar,
+    EmptyChar,
+    InvalidChar,
+    LongOperator,
+}
+
+derive Clone, Copy, Eq, Debug for LexicalErr;
+
+impl LexicalErr {
+    fn describe(self) -> Tuple<u16, str> {
+        self match {
+            .UnterminatedString => (1001u16, "Unterminated string literal"),
+            .UnterminatedInterpolation => (1001u16, "Unterminated string interpolation, expected '}'"),
+            .UnterminatedChar => (1002u16, "Unterminated character literal"),
+            .UnterminatedComment => (1003u16, "Unterminated block comment, expected '-}'"),
+            .DeprecatedMacro => (1004u16, "Deprecated macro form, use @path { ... }"),
+            .InvalidEscape => (1005u16, "Invalid escape or Unicode scalar"),
+            .InvalidNumber => (1006u16, "Expected digits in the selected radix, with separators only between digits"),
+            .MixedHexCase => (1006u16, "Hexadecimal digits must use uniformly lowercase or uppercase letters"),
+            .UppercasePrefix => (1006u16, "Radix prefixes must be lowercase"),
+            .MissingDecimalPoint => (1006u16, "Scientific notation requires a complete decimal before the exponent"),
+            .UnexpectedChar => (1007u16, "Unexpected character"),
+            .EmptyChar => (1008u16, "Empty character literal"),
+            .InvalidChar => (1009u16, "Character literal must contain exactly one Unicode scalar"),
+            .LongOperator => (1010u16, "Operator postfix exceeds four characters"),
+        }
+    }
+}

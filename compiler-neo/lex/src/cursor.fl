@@ -1,0 +1,133 @@
+{-
+    A cursor over an immutable UTF-8 snapshot. Offsets always refer to the
+    original bytes, even across BOM, escaped scalars and recovery. The
+    scanner owns interpolation state and output allocation separately.
+-}
+use ascii.Run;
+use builtin.text.{decode_utf8_char, decode_utf8_char_back, is_unicode_whitespace}
+use bytes.{is_ascii_ident_continue, is_ascii_ident_start}
+use std.prelude.*;
+use token.{TokenKind, lookup_keyword}
+use unicode_kit.{Unicode, UnicodeProperties}
+
+struct Cursor {
+    text: str,
+    pos: usize,
+    previous: ?TokenKind,
+    operand: bool,
+
+    impl use @comments.trivia_scan;
+    impl use @scanner.scan;
+    impl use @numbers.numeric_scan;
+    impl use @literals.literal_scan;
+    impl use @operators.punctuation_scan;
+}
+
+impl AsCell for Cursor {
+    spec fn as_cell(self) -> MemoryView = self.text;
+}
+
+impl Cursor {
+    fn new(text: str) -> &text Self {
+        Self { text: text, pos: 0usize, previous: null, operand: false }
+    }
+
+    fn at_end(*self) -> bool = self.pos.* >= self.text.*.len();
+    fn peek(*self) -> ?u8 = self.text.*.byte(self.pos.*.as(u64));
+
+    fn here(*self) -> ?char {
+        let (ch, _)? = decode_utf8_char(self.text.*, self.pos.*.as(u64)) else { return null; }
+        ch
+    }
+
+    fn following(*self) -> ?char {
+        let (_, next)? = decode_utf8_char(self.text.*, self.pos.*.as(u64)) else { return null; }
+        let (ch, _)? = decode_utf8_char(self.text.*, next) else { return null; }
+        ch
+    }
+
+    fn preceded_by_space(*self) -> bool {
+        let (ch, _)? = decode_utf8_char_back(self.text.*, self.pos.*.as(u64)) else { return false; }
+        is_unicode_whitespace(ch)
+    }
+
+    fn at_space(*self) -> bool {
+        let ch? = self.here() else { return false; }
+        is_unicode_whitespace(ch)
+    }
+
+    fn advance(*self) -> ?char {
+        let (ch, next)? = decode_utf8_char(self.text.*, self.pos.*.as(u64)) else { return null; }
+        self.pos.* = next.as(usize);
+        ch
+    }
+
+    fn eat(*self, ch: char) -> bool {
+        return false while self.here() != ch;
+        self.advance();
+        true
+    }
+
+    fn run(*self, family: Run) {
+        self.pos.* = family.end(self.text.*, self.pos.*);
+    }
+
+    fn since(*self, start: usize) -> &self.text.* str {
+        self.text.*.slice(start.as(u64), self.pos.*.as(u64)).unwrap()
+    }
+
+    fn starts_identifier(*self) -> bool {
+        let b? = self.peek() else { return false; }
+        return is_ascii_ident_start(b) while b < 0x80u8;
+        let db = Unicode {}
+        db.is_xid_start(self.here().unwrap())
+    }
+
+    fn continues_identifier(*self) -> bool {
+        let b? = self.peek() else { return false; }
+        return is_ascii_ident_continue(b) while b < 0x80u8;
+        let db = Unicode {}
+        db.is_xid_continue(self.here().unwrap())
+    }
+
+    fn identifier(*self) -> TokenKind {
+        let start = self.pos.*;
+        while true {
+            self.run(.ident);
+            let next? = self.peek() else { break; }
+            break while next < 0x80u8 or not self.continues_identifier();
+            self.advance();
+        }
+        lookup_keyword(self.since(start)).unwrap_or(TokenKind.ident)
+    }
+
+    fn remember(*self, kind: TokenKind) {
+        self.operand.* = kind match {
+            .ident
+            or .wildcard
+            or .lit_int_dec
+            or .lit_int_bin
+            or .lit_int_oct
+            or .lit_int_hex
+            or .lit_real
+            or .lit_real_sci
+            or .lit_char
+            or .lit_str_plain
+            or .lit_str_end
+            or .kw_true
+            or .kw_false
+            or .kw_null
+            or .kw_undefined
+            or .kw_self_lower
+            or .kw_self_cap
+            or .kw_itself
+            or .punct_rparen
+            or .punct_rbracket
+            or .punct_rbrace => true,
+            .punct_bang or .punct_question or .punct_hash or .punct_gt => self.operand.*,
+            .punct_star or .kw_ref or .kw_await => self.previous.* == TokenKind.punct_dot,
+            _ => false,
+        }
+        self.previous.* = kind;
+    }
+}

@@ -1,0 +1,202 @@
+{-
+    Strings use one cursor pass per segment. Opening/closing quotes belong
+    to the first/last text token, interpolation delimiters to separate
+    tokens. Character literals and decoded strings share the escape parser.
+-}
+use cursor.Cursor;
+use errors.LexicalErr;
+use luna_base.deliver_domain_alloc;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.prelude.*;
+use token.TokenKind;
+
+impl:literal_scan Cursor {
+    fn unicode_scalar(*self) -> !LexicalErr char {
+        return error LexicalErr.InvalidEscape while not self.eat('{');
+        var code = 0u32;
+        for i in 0usize..7usize {
+            if self.eat('}') {
+                return error LexicalErr.InvalidEscape while i == 0usize;
+                return char.from_u32(code).ok_or(LexicalErr.InvalidEscape);
+            }
+            let ch? = self.here() else { break; }
+            let digit? = ch.to_digit(16u32) else { break; }
+            code = code * 16u32 + digit;
+            self.advance();
+        }
+        error LexicalErr.InvalidEscape
+    }
+
+    fn escaped(*self) -> !LexicalErr char {
+        let ch? = self.advance() else { return error LexicalErr.InvalidEscape; }
+        ch match {
+            'n' => '\n',
+            't' => '\t',
+            'r' => '\r',
+            '0' => '\0',
+            '\\' or '\'' or '"' or '$' => ch,
+            'x' => self.unicode_scalar()!,
+            _ => return error LexicalErr.InvalidEscape,
+        }
+    }
+
+    fn interpolating(*self) -> bool {
+        self.pos.* += 1usize;
+        let starts = self.here() == '{' or self.starts_identifier();
+        self.pos.* -= 1usize;
+        starts
+    }
+
+    fn quoted_run(*self) {
+        while true {
+            self.run(.string_text);
+            let b? = self.peek() else { break; }
+            if b >= 0x80u8 {
+                self.advance();
+                continue;
+            }
+            break while self.here() != '$' or self.interpolating();
+            self.advance();
+        }
+    }
+
+    fn string_segment(*self, opening: bool) -> !LexicalErr TokenKind {
+        let start = self.pos.*;
+        if opening {
+            self.advance();
+        }
+        while true {
+            self.quoted_run();
+            self.here() match {
+                '"'? => {
+                    self.advance();
+                    return opening.select(TokenKind.lit_str_plain, TokenKind.lit_str_end);
+                },
+                '\\'? => {
+                    self.advance();
+                    self.escaped()!;
+                },
+                '$'? => return self.interpolation(start, opening),
+                _ => return error LexicalErr.UnterminatedString,
+            }
+        }
+    }
+
+    fn interpolation(*self, start: usize, opening: bool) -> TokenKind {
+        return .lit_str_start while opening;
+        return .lit_str_part while start < self.pos.*;
+        self.advance();
+        return .interp_start while self.eat('{');
+        self.identifier();
+        .interp_ident
+    }
+
+    fn skip_invalid_literal(*self, delimiter: char) {
+        while true {
+            break while self.here() matches '\n'? or '\r'?;
+            let ch? = self.advance() else { break; }
+            break while ch == delimiter;
+            if ch == '\\' {
+                self.advance();
+            }
+        }
+    }
+
+    fn requires_character(*self) -> bool {
+        let prev? = self.previous.* else { return false; }
+        prev match {
+            .punct_eq
+            or .kw_return
+            or .punct_plus_eq
+            or .punct_minus_eq
+            or .punct_star_eq
+            or .punct_slash_eq
+            or .punct_percent_eq
+            or .punct_eq_eq
+            or .punct_bang_eq
+            or .punct_lt_eq
+            or .punct_gt_eq => true,
+            _ => prev.is_separated_op(),
+        }
+    }
+
+    fn character(*self) -> !LexicalErr TokenKind {
+        let start = self.pos.*;
+        self.advance();
+        if self.operand.* and self.previous.* != TokenKind.punct_rbrace {
+            return .punct_quote;
+        }
+        if self.eat('\\') {
+            self.escaped()!;
+            return .lit_char while self.eat('\'');
+            return error LexicalErr.UnterminatedChar;
+        }
+        if self.here() != '\'' and self.following() == '\'' {
+            self.advance();
+            self.advance();
+            return .lit_char;
+        }
+        return .punct_quote while self.operand.*;
+        return error LexicalErr.EmptyChar while self.eat('\'');
+        while self.at_space() {
+            self.advance();
+        }
+        if self.eat('{') {
+            return error LexicalErr.DeprecatedMacro;
+        }
+        if self.starts_identifier() {
+            self.identifier();
+            return error LexicalErr.InvalidChar while self.eat('\'');
+            return error LexicalErr.UnterminatedChar while self.requires_character();
+        } else {
+            return error LexicalErr.UnterminatedChar while not (self.here() matches '('? or '['? or '<'? or null);
+        }
+        self.pos.* = start + 1usize;
+        .punct_quote
+    }
+}
+
+pub enum LiteralErr {
+    InvalidString,
+    Interpolation,
+    InvalidEscape,
+}
+
+derive Clone, Copy, Eq, Debug for LiteralErr;
+
+private fn decode_alloc(text: str) -> ![AllocErr, LiteralErr] String<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var cur = Cursor.new(text);
+    return error LiteralErr.InvalidString while not cur.eat('"');
+    var result = String<.A = A, .allocator = alloc>.new();
+    while true {
+        let start = cur.pos;
+        cur.quoted_run();
+        result.try_push_str(cur.since(start))!;
+        cur.advance() match {
+            '"'? if cur.at_end() => return result,
+            '$'? => return error LiteralErr.Interpolation,
+            '\\'? => {
+                let ch = cur.escaped()! {
+                    _ => return error LiteralErr.InvalidEscape,
+                }
+                result.try_push_char(ch)!;
+            },
+            _ => return error LiteralErr.InvalidString,
+        }
+    }
+}
+
+-- Decode exactly one lit_str_plain token including its two quotes.
+pub fn decode_string_literal(text: str) -> !DecideAllocErr(allocator) !LiteralErr String<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    deliver_domain_alloc<allocator>(LiteralErr, decode_alloc<A, allocator>(text))
+}

@@ -1,0 +1,89 @@
+{-
+    Punctuation and separated operators. The suffix is only claimed once
+    both space boundaries are proven. TokenStream stores its validated
+    bytes separately from the token kind.
+-}
+use cursor.Cursor;
+use errors.LexicalErr;
+use luna_base.is_valid_op_postfix_byte;
+use std.prelude.*;
+use token.TokenKind;
+
+impl:punctuation_scan Cursor {
+    fn separated(*self, kind: TokenKind) -> !LexicalErr ?TokenKind {
+        return null while not self.preceded_by_space();
+        let first = self.pos.*;
+        self.advance();
+        while true {
+            let b? = self.peek() else { break; }
+            break while not is_valid_op_postfix_byte(b);
+            self.pos.* += 1usize;
+        }
+        if not self.at_space() {
+            self.pos.* = first;
+            return null;
+        }
+        return error LexicalErr.LongOperator while self.pos.* - first > 5usize;
+        kind
+    }
+
+    fn operator(*self, spaced: TokenKind, plain: TokenKind, assignment: TokenKind) -> !LexicalErr TokenKind {
+        let op = self.separated(spaced)!;
+        if op is found? do {
+            return found;
+        }
+        self.advance();
+        self.eat('=').select(assignment, plain)
+    }
+
+    fn punctuation(*self) -> !LexicalErr TokenKind {
+        let ch = self.here().unwrap();
+        ch match {
+            '-' if self.following() == '>' => {
+                self.pos.* += 2usize;
+                return .punct_arrow;
+            },
+            '<' if self.following() == ':' => {
+                self.pos.* += 2usize;
+                return .punct_subtype;
+            },
+            '+' => return self.operator(.sep_plus, .punct_plus, .punct_plus_eq),
+            '-' => return self.operator(.sep_minus, .punct_minus, .punct_minus_eq),
+            '*' => return self.operator(.sep_star, .punct_star, .punct_star_eq),
+            '/' => return self.operator(.sep_slash, .punct_slash, .punct_slash_eq),
+            '%' => return self.operator(.sep_percent, .punct_percent, .punct_percent_eq),
+            '<' => return self.operator(.sep_lt, .punct_lt, .punct_lt_eq),
+            '>' => return self.operator(.sep_gt, .punct_gt, .punct_gt_eq),
+            _ => {},
+        }
+        self.advance();
+        ch match {
+            '=' if self.eat('=') => self.eat('>').select(TokenKind.punct_implies, TokenKind.punct_eq_eq),
+            '=' => self.eat('>').select(TokenKind.punct_fat_arrow, TokenKind.punct_eq),
+            '!' => self.eat('=').select(TokenKind.punct_bang_eq, TokenKind.punct_bang),
+            '~' => self.eat('>').select(TokenKind.punct_tilde_gt, TokenKind.punct_tilde),
+            '|' => self.eat('>').select(TokenKind.punct_pipe_gt, TokenKind.punct_pipe),
+            '.' => .punct_dot,
+            ':' if self.eat(':') => .punct_colon_colon,
+            ':' if self.eat('~') => .punct_colon_tilde,
+            ':' if self.eat('-') => .punct_colon_minus,
+            ':' => .punct_colon,
+            '#' => .punct_hash,
+            '?' => .punct_question,
+            '&' => .punct_amp,
+            '^' => .punct_caret,
+            '@' => .punct_at,
+            '$' => .punct_dollar,
+            '\\' => .punct_backslash,
+            '(' => .punct_lparen,
+            ')' => .punct_rparen,
+            '[' => .punct_lbracket,
+            ']' => .punct_rbracket,
+            '{' => .punct_lbrace,
+            '}' => .punct_rbrace,
+            ',' => .punct_comma,
+            ';' => .punct_semi,
+            _ => return error LexicalErr.UnexpectedChar,
+        }
+    }
+}

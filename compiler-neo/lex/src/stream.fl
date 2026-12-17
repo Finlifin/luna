@@ -10,11 +10,13 @@
         与 `trivia`、`postfixes` 侧表分离，编译器热路径不触碰 trivia 页。
     - 词法错误通过 `#emit_diag` 报告并写入 `TokenKind.invalid` 后恢复继续扫描，绝不首错即停。
 -}
+impl use @columns.tokenize;
+
 use errors.LexErr;
-use luna_base.{ExtraSlice, OpPostfix, StringPool, SymId, emit_diag}
+use luna_base.{ExtraSlice, OpPostfix, StringPool, SymId, deliver_domain_alloc, emit_diag}
 use soa_kit.{SoaRecord, SoaVec}
 use source_map.{FileId, SourceMap, SourceSpan}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
 use token.{TokenId, TokenKind}
 use trivia.TriviaPiece;
@@ -74,12 +76,7 @@ where
     }
 
     pub fn empty() -> Self {
-        Self {
-            hot: SoaVec<TokenHotRow, .A = A, .allocator = alloc>.new(),
-            trivia_ranges: SoaVec<TokenTriviaRangeRow, .A = A, .allocator = alloc>.new(),
-            trivia: Vec<TriviaPiece, .A = A, .allocator = alloc>.new(),
-            postfixes: Vec<OpPostfix, .A = A, .allocator = alloc>.new(),
-        }
+        empty_stream<map, file, A, alloc>()
     }
 
     pub fn len(*self) -> usize = self.hot.len();
@@ -130,8 +127,22 @@ where
     }
 }
 
--- TODO(luna-impl): 实现完整无损扫描器（BOM 跳过、Simd<u8, 16> ASCII 快扫、discrete_tag 分类、
--- 嵌套 {- -} 与 --/---/--% trivia 附着、有状态 ' 消歧、${...}/$id 模式栈、#emit_diag 恢复）。
+fn empty_stream() -> TokenStream<map, file, .A = A, .allocator = allocator>
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    A: Type,
+    requires A :- Allocator,
+    quote allocator: lift *A,
+{
+    TokenStream<map, file, .A = A, .allocator = allocator> {
+        hot: SoaVec<TokenHotRow, .A = A, .allocator = allocator>.new(),
+        trivia_ranges: SoaVec<TokenTriviaRangeRow, .A = A, .allocator = allocator>.new(),
+        trivia: Vec<TriviaPiece, .A = A, .allocator = allocator>.new(),
+        postfixes: Vec<OpPostfix, .A = A, .allocator = allocator>.new(),
+    }
+}
+
 pub fn tokenize_file(
     strings: *StringPool<.A = SA, .allocator = salloc>,
     .max_interp_depth: usize = 32usize,
@@ -145,8 +156,15 @@ where
     SA: Type,
     requires SA :- Allocator,
     quote salloc: lift *SA,
+    outcomes
+        modify(strings, A.as(Allocator).alloc_state_view(allocator), SA.as(Allocator).alloc_state_view(salloc))
+            and read(map.buffer(), .external)
+            and write(.external)
+            and kill(strings.buffer(), strings.meta_view(), .heap)
+            and system(),
 {
-    let _ = strings;
-    let _ = max_interp_depth;
-    builtin.control.runtime_abort()
+    let text? = map.text(file) else { return error LexErr.UnknownFile; }
+    var stream = empty_stream<map, file, A, allocator>();
+    deliver_domain_alloc<allocator>(LexErr, stream.scan(text, strings, max_interp_depth)#)!;
+    stream
 }

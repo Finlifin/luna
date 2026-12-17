@@ -1,0 +1,120 @@
+{-
+    One transition consumes either a token or a single trivia piece.
+    String modes share the normal token scanner inside interpolation.
+    Incomplete modes at EOF are unwound once, even for zero-length errors.
+-}
+use bytes.AsciiByte;
+use cursor.Cursor;
+use errors.{LexErr, LexicalErr}
+use luna_base.{CompilerDiag, DiagCode, DiagSpan, emit_diag}
+use source_map.FileId;
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+use stream.LexMode;
+use token.TokenKind;
+use trivia.TriviaKind;
+
+enum Step {
+    token(TokenKind),
+    trivia(TriviaKind),
+}
+
+derive Clone, Copy for Step;
+
+impl:scan Cursor {
+    fn next_step(*self, mode: LexMode) -> !LexicalErr Step {
+        return Step.token(self.string_segment(false)!) while mode == LexMode.in_string;
+        if self.at_end() {
+            return error LexicalErr.UnterminatedInterpolation while mode != LexMode.normal;
+            return Step.token(.eof);
+        }
+        let b = self.peek().unwrap();
+        let class = AsciiByte.try_from(b);
+        class match {
+            .quote_double? => return Step.token(self.string_segment(true)!),
+            .quote_single? => return Step.token(self.character()!),
+            .digit? => return Step.token(self.number()!),
+            _ => {},
+        }
+        return Step.token(self.identifier()) while self.starts_identifier();
+        let trivia = self.next_trivia()!;
+        if trivia is piece? do {
+            return Step.trivia(piece);
+        }
+        let kind = self.punctuation()!;
+        if kind == TokenKind.punct_rbrace and (mode matches .in_interp { brace_depth: 0u32 }) {
+            return Step.token(.interp_end);
+        }
+        Step.token(kind)
+    }
+
+    fn recover(*self, fault: LexicalErr, start: usize, mode: LexMode) {
+        fault match {
+            .InvalidNumber or .UppercasePrefix or .MixedHexCase or .MissingDecimalPoint => {
+                while self.continues_identifier() {
+                    self.advance();
+                }
+            },
+            .InvalidEscape => {
+                let was_string = mode == LexMode.in_string or self.text.*.byte(start.as(u64)) == 0x22u8;
+                self.skip_invalid_literal(was_string.select('"', '\''));
+            },
+            _ => {},
+        }
+    }
+
+    fn read_step(*self, mode: LexMode, file: FileId) -> #emit_diag Step {
+        let start = self.pos.*;
+        self.next_step(mode)! {
+            _ as fault => {
+                self.recover(fault, start, mode);
+                let (number, msg) = fault.describe();
+                let span = DiagSpan.new(file, start.as(u32), (self.pos.* - start).as(u32));
+                emit_diag(CompilerDiag<>.new(DiagCode.new(number), .error_sev, span, msg))#;
+                Step.token(.invalid)
+            },
+        }
+    }
+}
+
+-- A frame represents one suspended string. On entering its expression
+-- the same frame changes role to count unmatched ordinary braces.
+fn update_modes(stack: *Vec<LexMode, .A = A, .allocator = alloc>, kind: TokenKind, limit: usize) -> ![AllocErr, LexErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    if kind == TokenKind.lit_str_start {
+        return error LexErr.InterpolationDepthExceeded while stack.len() >= limit;
+        stack.try_push(.in_string)!;
+        return;
+    }
+    let top? = stack.last() else { return; }
+    let last = stack.len() - 1usize;
+    top match {
+        .in_string => {
+            if kind == TokenKind.interp_start {
+                stack.set(last, LexMode.in_interp { brace_depth: 0u32 });
+            }
+            if kind == TokenKind.lit_str_end or kind == TokenKind.invalid {
+                stack.pop();
+            }
+        },
+        .in_interp { brace_depth } => {
+            kind match {
+                .interp_end => {
+                    stack.set(last, LexMode.in_string);
+                },
+                .punct_lbrace => {
+                    stack.set(last, LexMode.in_interp { brace_depth: brace_depth + 1u32 });
+                },
+                .punct_rbrace => {
+                    stack.set(last, LexMode.in_interp { brace_depth: brace_depth - 1u32 });
+                },
+                _ => {},
+            }
+        },
+        .normal => {},
+    }
+}

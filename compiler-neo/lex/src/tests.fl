@@ -42,3 +42,41 @@ test token_stream_binds_snapshot {
     let stream = TokenStream<map.ref, file>.empty();
     std.panic.assert(stream.is_empty());
 }
+
+use literals.{LiteralErr, decode_string_literal}
+
+test decode_exact_string_literal {
+    let text = decode_string_literal("\"hello\\x{1F326}\\n\"")! {
+        _ => std.panic.panic("decode"),
+    }
+    std.panic.assert_eq(text.as_str(), "hello🌦\n");
+    std.panic.assert(decode_string_literal("\"\\x{D800}\"").contains_err(LiteralErr.InvalidEscape));
+    std.panic.assert(decode_string_literal("\"\$name\"").contains_err(LiteralErr.Interpolation));
+    std.panic.assert(decode_string_literal("\"a\" extra").contains_err(LiteralErr.InvalidString));
+}
+
+use luna_base.{StringPool, emit_diag}
+use stream.tokenize_file;
+
+use errors.LexErr;
+use source_map.FileId;
+
+fn read_tokens(strings: *StringPool<>) -> !LexErr TokenStream<map, file> where quote map: *SourceMap, quote file: FileId {
+    tokenize_file<map, file>(strings)# {
+        emit_diag(_) => std.panic.panic("unexpected lexical error"),
+    }
+}
+
+test identifiers_symbols_and_trivia {
+    var map = SourceMap<>.new();
+    let file = map.add("sample.fl", "--- file\nfn 你好(abc) {}")! {
+        _ => std.panic.panic("add"),
+    }
+    var strings = StringPool<>.new();
+    let tokens = read_tokens<map.ref, file>(strings.ref)! {
+        _ => std.panic.panic("lex"),
+    }
+    std.panic.assert_eq(tokens.len(), 8usize);
+    std.panic.assert_eq(tokens.kind(TokenId.new(0u32).unwrap()), TokenKind.kw_fn);
+    std.panic.assert_eq(strings.get(tokens.sym(TokenId.new(1u32).unwrap()).unwrap()), "你好");
+}

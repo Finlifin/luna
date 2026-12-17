@@ -1,0 +1,165 @@
+{-
+    Reconstruct the snapshot from ordered trivia and token byte intervals.
+    Check adjacency as well as content so duplicate or missing equal-looking
+    pieces cannot pass. Exercise both the default and arena-backed paths.
+-}
+use errors.LexErr;
+use luna_base.{DiagCode, DiagSpan, StringPool, emit_diag}
+use source_map.{FileId, SourceMap}
+use std.mem.{Allocator, ArenaAllocator, DecideAllocErr}
+use std.prelude.*;
+use stream.{TokenStream, tokenize_file}
+use tests.read_tokens;
+use token.{TokenId, TokenKind}
+use trivia.{TriviaKind, TriviaPiece}
+
+fn append_pieces(out: *String<>, source: str, pieces: Slice<TriviaPiece>) {
+    for i in 0usize..pieces.len() {
+        let piece = pieces[i].*;
+        std.panic.assert_eq(out.len(), piece.start.as(usize));
+        out.push_str(source.slice(piece.start.as(u64), piece.end().as(u64)).unwrap());
+    }
+}
+
+fn roundtrip(tokens: *TokenStream<map, file, .A = A, .allocator = alloc>)
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let source = map.text(file).unwrap();
+    var out = String<>.new();
+    for i in 0usize..tokens.len() {
+        let id = TokenId.new(i.as(u32)).unwrap();
+        append_pieces(out.ref, source, tokens.leading_trivia(id));
+        let span = tokens.span(id).unwrap();
+        std.panic.assert_eq(out.len(), span.start_offset().as(usize));
+        out.push_str(span.text().unwrap());
+        append_pieces(out.ref, source, tokens.trailing_trivia(id));
+        std.panic.assert_eq(tokens.kind(id).unwrap().is_eof(), i + 1usize == tokens.len());
+    }
+    std.panic.assert_eq(out.as_str(), source);
+}
+
+fn with_arena(strings: *StringPool<.A = A, .allocator = alloc>) -> !DecideAllocErr(alloc) !LexErr TokenStream<map, file, .A = A, .allocator = alloc>
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    tokenize_file<map, file, .A = A, .allocator = alloc>(strings)# {
+        emit_diag(_) => std.panic.panic("unexpected lexical error"),
+    }
+}
+
+test bom_and_lossless_trivia_with_arena {
+    let source = "\x{FEFF}--- doc\r\n--% .skip\n{- outer {- inner -} -} 你好\t -- inline\n  π\x{301} -- eof\n";
+    var map = SourceMap<>.new();
+    let file = map.add("trivia.fl", source)! {
+        _ => std.panic.panic("source"),
+    }
+    var arena = ArenaAllocator<>.new();
+    var strings = StringPool<.A = ArenaAllocator<>, .allocator = arena.ref>.new()! {
+        _ => std.panic.panic("pool"),
+    }
+    let tokens = with_arena<map.ref, file>(strings.ref)! {
+        _ => std.panic.panic("lex"),
+    }
+    roundtrip(tokens.ref);
+    std.panic.assert_eq(tokens.len(), 3usize);
+    let first = TokenId.new(0u32).unwrap();
+    let second = TokenId.new(1u32).unwrap();
+    let eof = TokenId.new(2u32).unwrap();
+    std.panic.assert_eq(strings.get(tokens.sym(second).unwrap()), "π\x{301}");
+    let leading = tokens.leading_trivia(first);
+    std.panic.assert_eq(leading.len(), 7usize);
+    std.panic.assert_eq(leading[0usize].kind.*, TriviaKind.whitespace);
+    std.panic.assert_eq(leading[1usize].kind.*, TriviaKind.doc_comment);
+    std.panic.assert_eq(leading[2usize].len.*, 2u32);
+    std.panic.assert_eq(leading[3usize].kind.*, TriviaKind.fmt_directive);
+    std.panic.assert_eq(leading[5usize].kind.*, TriviaKind.block_comment);
+    std.panic.assert_eq(tokens.trailing_trivia(first)[1usize].kind.*, TriviaKind.line_comment);
+    std.panic.assert_eq(tokens.leading_trivia(second)[0usize].kind.*, TriviaKind.newline);
+    std.panic.assert_eq(tokens.trailing_trivia(second).len(), 0usize);
+    std.panic.assert_eq(tokens.leading_trivia(eof).len(), 3usize);
+}
+
+fn check_file(path: str) {
+    var map = SourceMap<>.new();
+    let file = map.load(path)! {
+        _ => std.panic.panic("load sample"),
+    }
+    var strings = StringPool<>.new();
+    let tokens = read_tokens<map.ref, file>(strings.ref)! {
+        _ => std.panic.panic("lex"),
+    }
+    roundtrip(tokens.ref);
+}
+
+test real_source_roundtrip {
+    check_file("library/std/text/utf8.fl");
+    check_file("compiler-neo/base/src/modifiers.fl");
+    check_file("compiler-neo/lex/src/literals.fl");
+}
+
+struct Observed {
+    code: DiagCode,
+    primary: DiagSpan,
+}
+
+fn collect(
+    strings: *StringPool<>,
+    diags: *Vec<Observed>,
+    .limit: usize = 32usize,
+) -> !LexErr TokenStream<map, file> where quote map: *SourceMap, quote file: FileId {
+    tokenize_file<map, file>(strings, .max_interp_depth = limit)# {
+        emit_diag(d) => diags.push(Observed { code: d.code, primary: d.primary }),
+    }
+}
+
+test errors_continue_to_eof {
+    let source = "0B1 0xAb 0b2 12_ 1e6 \"\\q\" '' 'ab' 🐟 a ++++++ b; {- missing";
+    var map = SourceMap<>.new();
+    let file = map.add("bad.fl", source)! {
+        _ => std.panic.panic("source"),
+    }
+    var strings = StringPool<>.new();
+    var diags = Vec<Observed>.new();
+    let tokens = collect<map.ref, file>(strings.ref, diags.ref)! {
+        _ => std.panic.panic("lex"),
+    }
+    roundtrip(tokens.ref);
+    let codes = [1006u16, 1006u16, 1006u16, 1006u16, 1006u16, 1005u16, 1008u16, 1009u16, 1007u16, 1010u16, 1003u16];
+    std.panic.assert_eq(diags.len(), codes.as_slice().len());
+    var count = 0usize;
+    for i in 0usize..tokens.len() {
+        let id = TokenId.new(i.as(u32)).unwrap();
+        continue while tokens.kind(id) != TokenKind.invalid;
+        let diagnostic = diags.get_ref(count).unwrap();
+        std.panic.assert_eq(diagnostic.code.number.*, codes[count].*);
+        std.panic.assert_eq(diagnostic.primary.start.*.as(u64), tokens.span(id).unwrap().start_offset());
+        count += 1usize;
+    }
+    std.panic.assert_eq(count, diags.len());
+    std.panic.assert(strings.lookup("b").is_some());
+}
+
+test interpolation_depth_budget {
+    let source = "\"\${\"\${x}\"}\"";
+    var map = SourceMap<>.new();
+    let file = map.add("depth.fl", source)! {
+        _ => std.panic.panic("source"),
+    }
+    var strings = StringPool<>.new();
+    var diags = Vec<Observed>.new();
+    std.panic.assert(collect<map.ref, file>(strings.ref, diags.ref, .limit = 1usize).contains_err(LexErr.InterpolationDepthExceeded));
+    let tokens = collect<map.ref, file>(strings.ref, diags.ref, .limit = 2usize)! {
+        _ => std.panic.panic("lex"),
+    }
+    roundtrip(tokens.ref);
+    std.panic.assert(diags.is_empty());
+}

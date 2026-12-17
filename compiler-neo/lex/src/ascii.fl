@@ -1,0 +1,63 @@
+{-
+    Contiguous ASCII runs. Each SIMD mask names the lanes we can consume.
+    Stop before any non-ASCII byte for scalar UTF-8 classification. A short
+    suffix always uses the same scalar predicate as a short input.
+-}
+use bytes.is_ascii_ident_continue;
+use luna_base.str_as_bytes;
+use std.prelude.*;
+use std.simd.{Mask, Simd}
+
+enum Run {
+    horizontal,
+    ident,
+    string_text,
+}
+
+derive Clone, Copy for Run;
+
+typealias Block = Simd<u8, 16>;
+
+impl Run {
+    fn accepts(self, b: u8) -> bool {
+        self match {
+            .horizontal => b == 0x20u8 or b == 0x09u8,
+            .ident => is_ascii_ident_continue(b),
+            .string_text => b < 0x80u8 and b != 0x22u8 and b != 0x24u8 and b != 0x5Cu8 and b != 0x0Au8 and b != 0x0Du8,
+        }
+    }
+
+    fn lanes(self, v: Block) -> Mask<16> {
+        self match {
+            .horizontal => v.eq(Block.splat(0x20u8)).bit_or(v.eq(Block.splat(0x09u8))),
+            .ident => {
+                let letters = v.bit_or(Block.splat(0x20u8));
+                let alpha = letters.ge(Block.splat(0x61u8)).bit_and(letters.le(Block.splat(0x7Au8)));
+                let digit = v.ge(Block.splat(0x30u8)).bit_and(v.le(Block.splat(0x39u8)));
+                alpha.bit_or(digit).bit_or(v.eq(Block.splat(0x5Fu8)))
+            },
+            .string_text => {
+                let quotes = v.eq(Block.splat(0x22u8)).bit_or(v.eq(Block.splat(0x5Cu8))).bit_or(v.eq(Block.splat(0x24u8)));
+                let lines = v.eq(Block.splat(0x0Au8)).bit_or(v.eq(Block.splat(0x0Du8)));
+                quotes.bit_or(lines).bit_or(v.msb_mask()).invert()
+            },
+        }
+    }
+
+    fn end(self, text: str, start: usize) -> usize {
+        let bytes = str_as_bytes(text);
+        let n = bytes.len();
+        var pos = start;
+        while n - pos >= 16usize {
+            let chunk = Block.from_slice(bytes.slice(pos, n).unwrap()).unwrap();
+            if self.lanes(chunk).invert().first_set() is stop? do {
+                return pos + stop;
+            }
+            pos += 16usize;
+        }
+        for i in pos..n {
+            return i while not self.accepts(bytes[i].*);
+        }
+        n
+    }
+}

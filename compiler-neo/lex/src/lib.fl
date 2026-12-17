@@ -3,8 +3,11 @@
 -}
 pub use bytes.{AsciiByte, is_ascii_ident_continue, is_ascii_ident_start, is_ascii_ws}
 pub use errors.LexErr;
+pub use literals.{LiteralErr, decode_string_literal}
 pub use stream.{LexMode, TokenHotRow, TokenStream, TokenTriviaRangeRow, tokenize_file}
-pub use token.{TokenId, TokenKind, lookup_keyword}
+pub use token.{TokenId, TokenKind, lookup_keyword, token_symbol_name}
 pub use trivia.{TriviaKind, TriviaPiece}
 
+use lexemes;
+use roundtrip;
 use tests;

@@ -1,0 +1,65 @@
+{-
+    Consume one trivia piece at a time. CRLF is a single newline. Block
+    comments use an iterative nesting counter and never enter literal or
+    interpolation modes. An unclosed block is a recoverable invalid token.
+-}
+use cursor.Cursor;
+use errors.LexicalErr;
+use std.prelude.*;
+use trivia.TriviaKind;
+
+impl:trivia_scan Cursor {
+    fn next_trivia(*self) -> !LexicalErr ?TriviaKind {
+        if self.pos.* == 0usize and self.text.*.starts_with("\x{FEFF}") {
+            self.pos.* = 3usize;
+            return .whitespace;
+        }
+        self.here() match {
+            '\r'? => {
+                self.advance();
+                self.eat('\n');
+                .newline
+            },
+            '\n'? => {
+                self.advance();
+                .newline
+            },
+            '-'? if self.following() == '-' => self.line_comment(),
+            '{'? if self.following() == '-' => self.block_comment()!,
+            _ if self.at_space() => {
+                self.advance();
+                self.run(.horizontal);
+                .whitespace
+            },
+            _ => null,
+        }
+    }
+
+    fn line_comment(*self) -> TriviaKind {
+        self.pos.* += 2usize;
+        let kind: TriviaKind = self.here() match {
+            '-'? => .doc_comment,
+            '%'? => .fmt_directive,
+            _ => .line_comment,
+        }
+        while not self.at_end() {
+            break while self.here() matches '\n'? or '\r'?;
+            self.advance();
+        }
+        kind
+    }
+
+    fn block_comment(*self) -> !LexicalErr TriviaKind {
+        self.pos.* += 2usize;
+        var depth = 1usize;
+        while not self.at_end() {
+            self.advance() match {
+                '{'? if self.eat('-') => depth += 1usize,
+                '-'? if self.eat('}') => depth -= 1usize,
+                _ => {},
+            }
+            return .block_comment while depth == 0usize;
+        }
+        error LexicalErr.UnterminatedComment
+    }
+}

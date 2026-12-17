@@ -1,0 +1,74 @@
+{-
+    Numeric spelling validation, independent of value conversion and suffix
+    resolution. Delay consuming a dot or e/E until there is an unambiguous
+    numeric continuation. Invalid runs stop before structural punctuation.
+-}
+use cursor.Cursor;
+use errors.LexicalErr;
+use std.prelude.*;
+use token.TokenKind;
+
+impl:numeric_scan Cursor {
+    fn digits(*self, radix: u32) -> !LexicalErr void {
+        let start = self.pos.*;
+        var uppercase: ?bool = null;
+        var separated = false;
+        while true {
+            let ch? = self.here() else { break; }
+            if ch == '_' {
+                return error LexicalErr.InvalidNumber while self.pos.* == start;
+                separated = true;
+                self.advance();
+                continue;
+            }
+            let value? = ch.to_digit(radix) else {
+                return error LexicalErr.InvalidNumber while ch.is_ascii_digit();
+                break;
+            }
+            if value >= 10u32 {
+                let upper = ch.is_ascii_uppercase();
+                return error LexicalErr.MixedHexCase while uppercase.is_some() and uppercase != upper;
+                uppercase = upper;
+            }
+            self.advance();
+            separated = false;
+        }
+        return error LexicalErr.InvalidNumber while self.pos.* == start or separated;
+    }
+
+    fn prefixed(*self, radix: u32, integer: TokenKind, bits: TokenKind) -> !LexicalErr TokenKind {
+        self.pos.* += 2usize;
+        return bits while not self.continues_identifier();
+        self.digits(radix)!;
+        integer
+    }
+
+    fn number(*self) -> !LexicalErr TokenKind {
+        if self.here() == '0' {
+            self.following() match {
+                'b'? => return self.prefixed(2u32, .lit_int_bin, .lit_bit_bin_prefix),
+                'o'? => return self.prefixed(8u32, .lit_int_oct, .lit_bit_oct_prefix),
+                'x'? => return self.prefixed(16u32, .lit_int_hex, .lit_bit_hex_prefix),
+                'B'? or 'O'? or 'X'? => return error LexicalErr.UppercasePrefix,
+                _ => {},
+            }
+        }
+        self.digits(10u32)!;
+        var kind = TokenKind.lit_int_dec;
+        if self.here() == '.' and self.following().is_some_and(|c| c.is_ascii_digit()) {
+            self.advance();
+            self.digits(10u32)!;
+            kind = .lit_real;
+        }
+        return kind while not (self.here() matches 'e'? or 'E'?);
+        let ch? = self.following() else { return kind; }
+        return kind while not ch.is_ascii_digit() and ch != '+' and ch != '-' and ch != '_';
+        self.advance();
+        if ch == '+' or ch == '-' {
+            self.advance();
+        }
+        self.digits(10u32)!;
+        return error LexicalErr.MissingDecimalPoint while kind == TokenKind.lit_int_dec;
+        .lit_real_sci
+    }
+}
