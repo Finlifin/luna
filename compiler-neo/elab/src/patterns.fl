@@ -1,10 +1,11 @@
 use exprs.{Expressions, encoded, ty}
 use literals.{character, int_info, integer}
 use luna_base.{DeclId, SymId}
-use luna_body_ir.{BodyOperand, ExprId, MatchArm, PatId, RawOp, RawPatOp, VariantDomain, pack2, pack_sub}
+use luna_body_ir.{BodyOperand, ExprId, MatchArm, PatId, RawOp, RawPatOp, VariantDomain, WitnessIdx, pack2, pack_sub}
 use luna_fcu.Fcu;
 use luna_hir.{HirExprTag, HirNode, HirNodeId, HirPatTag}
 use luna_pool.{RawTermTag, TermId, TypeRef}
+use luna_resolution.{normalize_assoc_type, observe_pattern_view}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
@@ -18,13 +19,14 @@ impl:patterns Expressions<fc> where quote fc: *Fcu {
 
     fn variant(*self, value: TypeRef, name: SymId) -> !ElabErr Tuple<DeclId, u32, HirNode, u32> {
         let decl? = self.nominal(value.core) else { return error ElabErr.InvalidPattern; }
-        let owner? = self.input.*.owner(decl) else { return error ElabErr.UnknownName; }
-        let root = self.node(owner.node);
+        let scope? = self.input.*.for_decl(decl) else { return error ElabErr.UnknownName; }
+        let owner = scope.owner(decl).unwrap();
+        let root = scope.hir.node(owner.node).unwrap();
         var count = 0u32;
         var index = 0u32;
         var found: ?HirNode = null;
         for i in 0usize..root.children.len_usize() {
-            let child = self.node(self.child(root, i)!);
+            let child = scope.hir.node(scope.hir.child(owner.node, i).unwrap()).unwrap();
             continue while not (child.element matches .clause(.enum_variant));
             if child.name == name {
                 index = count;
@@ -36,17 +38,88 @@ impl:patterns Expressions<fc> where quote fc: *Fcu {
         (decl, index, variant, count)
     }
 
+    -- The selected view and its associated tag type belong to the
+    -- same overlay. Share its witness across all rows of this matrix.
+    fn pattern_tag_type(*self, subject: TypeRef, iface: DeclId) -> !ElabErr TypeRef {
+        let u = self.unit.*;
+        let scope? = self.input.*.for_decl(iface) else { return error ElabErr.InvalidDeclaration; }
+        let owner = scope.owner(iface).unwrap();
+        let root = scope.hir.node(owner.node).unwrap();
+        let name = if self.phase() == .comptime_phase { "TagComptime" } else { "Tag" }
+        var index = 0u16;
+        for i in 0usize..root.children.len_usize() {
+            let id = scope.hir.child(owner.node, i).unwrap();
+            let .item(item) = scope.hir.element(id).unwrap() else { continue; }
+            let entry = scope.hir.owner(item).unwrap();
+            continue while entry.item_tag != .assoc_decl;
+            if fc.strings.get(entry.name) == name {
+                let resolved = normalize_assoc_type(self.pt.*, subject, iface, index, self.phase(), u.overlay, u.inf, u.ptc);
+                let .normalized(t) = resolved else { return error ElabErr.InvalidPattern; }
+                return t;
+            }
+            index += 1u16;
+        }
+        error ElabErr.InvalidPattern
+    }
+
+    fn variant_domain(*self, subject: TypeRef, domains: *Vec<VariantDomain>) -> !ElabErr Tuple<TypeRef, ?WitnessIdx, bool> {
+        if self.nominal(subject.core) is decl? do {
+            if self.input.*.for_decl(decl) is source? do {
+                if source.owner(decl).unwrap().item_tag == .enum_def {
+                    return (subject, null, true);
+                }
+            }
+        }
+        let u = self.unit.*;
+        for i in 0usize..domains.len() {
+            let d = domains.get(i).unwrap();
+            let slot? = d.witness else { continue; }
+            let w = u.body.body.witness_of(slot).unwrap();
+            if w.subject == subject {
+                return (self.pattern_tag_type(subject, w.trait_decl)!, d.witness, d.stable);
+            }
+        }
+        let plans = self.delivery(subject)!;
+        let index = u.body.body.witnesses_slice().len().as(u32);
+        let outcome =
+            observe_pattern_view(
+                self.pt.*,
+                subject,
+                .variant_view,
+                self.phase(),
+                u.overlay,
+                u.inf,
+                u.ptc,
+                .builder = u.body,
+                .delivery = plans.as_slice(),
+            );
+        let .resolved(view) = outcome else { return error ElabErr.InvalidPattern; }
+        let tags = self.pattern_tag_type(subject, view.witness.trait_decl)!;
+        (tags, WitnessIdx.new(index), view.is_stable)
+    }
+
     fn variant_pattern(*self, n: HirNode, kind: HirPatTag, subject: TypeRef, domains: *Vec<VariantDomain>) -> !ElabErr PatId {
         let head = if kind == .symbol { n } else { self.node(self.child(n, 0usize)!) }
         let name? = head.name else { return error ElabErr.InvalidPattern; }
-        let (decl, index, v, count) = self.variant(subject, name)!;
-        domains.push(VariantDomain { decl: decl, tag_count: count });
+        let (tags, witness, stable) = self.variant_domain(subject, domains)!;
+        let (decl, index, v, count) = self.variant(tags, name)!;
+        var found = false;
+        for i in 0usize..domains.len() {
+            let domain = domains.get(i).unwrap();
+            continue while domain.decl != decl;
+            return error ElabErr.InvalidPattern while domain.witness != witness;
+            found = true;
+        }
+        if not found {
+            domains.push(VariantDomain { decl: decl, tag_count: count, witness: witness, stable: stable });
+        }
+        let source = self.input.*.for_decl(decl).unwrap();
         var args = Vec<PatId>.new();
         for i in 1usize..n.children.len_usize() {
-            let field = self.child(v, i - 1usize)!;
-            let description = self.node(field);
-            let type_node = if description.element matches .clause(.field) { self.child(description, 0usize)! } else { field }
-            let field_type = sigs.resolve_type(fc, self.input.*, decl, type_node)!;
+            let field = source.hir.edge(v.children, i - 1usize).ok_or(ElabErr.InvalidPattern)!;
+            let description = source.hir.node(field).unwrap();
+            let type_node = if description.element matches .clause(.field) { source.hir.child(field, 0usize).unwrap() } else { field }
+            let field_type = sigs.resolve_type(fc, source, decl, type_node)!;
             let child = self.child(n, i)!;
             let p = self.pattern(child, ty(field_type), domains)!;
             args.push(p);

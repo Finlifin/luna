@@ -101,11 +101,14 @@ test bidirectional_literal_bounds_and_lifting {
     std.panic.assert(unrelated matches error ElabErr.TypeMismatch);
 }
 
-fn program(text: str, code: *u16) -> !ElabErr BodyIr<> {
+fn program(text: str, code: *u16, .builtin_protocols: bool = false) -> !ElabErr BodyIr<> {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let hir = frontend(text, fc.ref.strings);
     let range = fc.ref.decls.register_hir(hir.ref);
-    let input = UnitInput.new(hir.ref, range).unwrap();
+    var input = UnitInput.new(hir.ref, range).unwrap();
+    if builtin_protocols {
+        input.builtin_root = hir.module;
+    }
     literals.prepare_literals(fc.ref, input);
     do {
         var pt = PerThread<fc.ref>.new(0u8);
@@ -369,4 +372,20 @@ test late_block_local_overrides_only_its_lexical_scope {
     std.panic.assert_eq(w.len(), 2usize);
     std.panic.assert(w[0usize].kind.* matches .local_impl(_));
     std.panic.assert(w[1usize].kind.* matches .frozen_impl(_));
+}
+
+test enum_and_stable_variant_view_domains_are_reused {
+    var code = 0u16;
+    let direct = program("enum Flag { on, off, } fn is_on(x:Flag) -> bool { x match { .on => true, .off => false, } }", code.ref).unwrap();
+    std.panic.assert_eq(direct.witnesses_slice().len(), 0usize);
+    std.panic.assert(direct.match_plans_slice()[0usize].is_exhaustive.*);
+    let text =
+        "enum Flag { on, off, } struct Handle {} trait VariantPatternView { assoc Tag: Type; } unsafe trait StableVariantPatternView {} impl VariantPatternView for Handle { typealias Tag = Flag; } unsafe impl StableVariantPatternView for Handle {} fn is_on(x:Handle) -> bool { x match { .on => true, .off => false, } }";
+    let viewed = program(text, code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert_eq(viewed.witnesses_slice().len(), 1usize);
+    std.panic.assert(viewed.match_plans_slice()[0usize].is_exhaustive.*);
+    let partial =
+        "enum Flag { on, off, } struct Handle {} trait VariantPatternView { assoc Tag: Type; } impl VariantPatternView for Handle { typealias Tag = Flag; } fn is_on(x:Handle) -> bool { x match { .on => true, .off => false, } }";
+    let unstable = program(partial, code.ref, .builtin_protocols = true);
+    std.panic.assert(unstable matches error ElabErr.NotExhaustive);
 }
