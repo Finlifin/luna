@@ -59,6 +59,7 @@ struct Writer {
     impl use @emit_ops.ops;
     impl use @emit_control.control;
     impl use @emit_calls.calls;
+    impl use @emit_closures.closures;
 }
 
 impl Writer {
@@ -139,6 +140,18 @@ impl Writer {
         self.module.*.kind(self.core(id)!)
     }
 
+    fn allocate_locals(*self) -> !LlvmBackendErr void {
+        let unit = self.unit.*;
+        let module = self.module.*;
+        for i in 0usize..unit.locals.len() {
+            let t = unit.locals.get(i).unwrap().core;
+            let k = module.kind(t)!;
+            let ty = if k == .unit_type { LlvmTypeKind.integer(8u32) } else { k }
+            let address = self.instruction(.pointer, std.fmt.format("alloca {}, align 16", ty.name()));
+            self.locals.push(address.id);
+        }
+    }
+
     fn function(*self) -> !LlvmBackendErr void {
         let unit = self.unit.*;
         let module = self.module.*;
@@ -159,7 +172,8 @@ impl Writer {
         let ret = module.kind(result_type)!;
         self.returns.* = ret;
         module.entry(unit, name.as_str(), ret, cc)!;
-        std.fmt.format_into(self.text, "define {}{} @{}(", cc, ret.name(), name.as_str());
+        let weak = if link.is_weak { "weak " } else { "" }
+        std.fmt.format_into(self.text, "define {}{}{} @{}(", weak, cc, ret.name(), name.as_str());
         var args = Vec<Value>.new();
         var slots = Vec<usize>.new();
         for i in 0usize..unit.params.len() {
@@ -213,7 +227,16 @@ impl Writer {
             self.ctx.* = self.fresh();
             std.fmt.format_into(self.text, "ptr %v{}", self.ctx.*);
         }
+        if link.is_variadic {
+            if not args.is_empty() or needs_ctx {
+                self.text.push_str(", ");
+            }
+            self.text.push_str("...");
+        }
         self.text.push_str(")");
+        if link.is_cold {
+            self.text.push_str(" cold");
+        }
         let attrs = unit.behavior.*;
         if module.cfg.*.opt_size.* != 0u8 {
             self.text.push_str(" optsize");
@@ -241,13 +264,7 @@ impl Writer {
             }
         }
         self.text.push_str(" {\nentry:\n");
-        for i in 0usize..unit.locals.len() {
-            let t = unit.locals.get(i).unwrap().core;
-            let k = module.kind(t)!;
-            let ty = if k == .unit_type { LlvmTypeKind.integer(8u32) } else { k }
-            let address = self.instruction(.pointer, std.fmt.format("alloca {}, align 16", ty.name()));
-            self.locals.push(address.id);
-        }
+        self.allocate_locals()!;
         for i in 0usize..args.len() {
             self.store(self.slot(slots.get(i).unwrap())!, args.get(i).unwrap());
         }
@@ -341,6 +358,8 @@ impl Writer {
             },
             .error_wrap(e) => self.error_wrap(id, e)!,
             .error_elim(e) => self.error_elim(id, e)!,
+            .closure(c) => self.closure(id, c)!,
+            .call_indirect(c) => self.indirect(id, c)!,
             .call_direct(c) => self.direct(id, c)!,
             .effect_handle(h) => self.handle(id, h)!,
             .effect_request(r) => self.request(id, r)!,

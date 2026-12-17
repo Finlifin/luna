@@ -1,14 +1,13 @@
 use backend.LlvmBackendErr;
 use emit_fn.{Value, Writer, convention}
-use luna_iir.{Call, IirInstId}
+use luna_iir.{Call, IirInstId, Invocation}
 use luna_pool.RawTermTag;
 use std.prelude.*;
 
 impl:calls Writer {
-    fn direct(*self, id: IirInstId, c: Call) -> !LlvmBackendErr Value {
+    fn arguments(*self, id: IirInstId, call: Invocation) -> !LlvmBackendErr Vec<Value> {
         let u = self.unit.*;
         let module = self.module.*;
-        let call = u.direct_call(c).ok_or(LlvmBackendErr.VerificationFailed)!;
         var values = Vec<Value>.new();
         for i in 0usize..call.arguments.len() {
             values.push(Value.EMPTY);
@@ -26,17 +25,22 @@ impl:calls Writer {
             return error LlvmBackendErr.VerificationFailed while self.ctx.* == 0u32;
             values.push(Value { ty: .pointer, id: self.ctx.* });
         }
+        values
+    }
+
+    fn direct(*self, id: IirInstId, c: Call) -> !LlvmBackendErr Value {
+        let u = self.unit.*;
+        let module = self.module.*;
+        let call = u.direct_call(c).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let values = self.arguments(id, call)!;
         let key = u.callee_for(id);
         var cc = "";
         var name = String<>.new();
         var external = true;
         if key is k? do {
             name = module.symbol(k);
-            cc = "fastcc ";
-            if module.definition(k) is known? do {
-                cc = convention(known.link_attrs.call_conv.*);
-                external = false;
-            }
+            cc = convention(module.link(k).call_conv);
+            external = module.definition(k).is_none();
         } else {
             name.push_str(module.name(c.target));
         }

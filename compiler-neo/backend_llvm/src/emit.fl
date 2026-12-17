@@ -5,7 +5,7 @@
 use backend.LlvmBackendErr;
 use emit_fn.Writer;
 use luna_base.{DeclId, Sha256Hasher, str_as_bytes}
-use luna_iir.{CguUnit, CodegenConfig, IirUnit, PhysicalCodegenKey}
+use luna_iir.{CguUnit, CodegenConfig, FunctionLinkAttrs, IirUnit, PhysicalCodegenKey}
 use luna_pool.{PoolLayoutWorld, SemanticPool, TermId}
 use std.prelude.*;
 use types.LlvmTypeKind;
@@ -49,16 +49,26 @@ impl Program {
         info.strings.*.get(entry.name).unwrap_or("")
     }
 
+    fn link(*self, key: PhysicalCodegenKey) -> FunctionLinkAttrs {
+        if self.definition(key) is def? do {
+            return def.link_attrs.*;
+        }
+        if self.decl(key.decl) is d? do {
+            if d.link is link? do {
+                return link;
+            }
+        }
+        FunctionLinkAttrs.default_internal()
+    }
+
     -- FL3's compact name view has a byte-counted terminal and a
     -- 160-bit base32 suffix. Include both instance digests and the
     -- environment ABI, which distinguish otherwise identical paths.
     fn symbol(*self, key: PhysicalCodegenKey) -> String<> {
         let name = self.name(key.decl);
-        if self.definition(key) is local? do {
-            let link = local.link_attrs.*;
-            if link.no_mangle or link.export_c {
-                return String<>.from_str(name);
-            }
+        let link = self.link(key);
+        if link.no_mangle or link.export_c {
+            return String<>.from_str(name);
         }
         var result = String<>.from_str("_FL3FZ");
         var simple = not name.is_empty() and name.len() <= 190usize;

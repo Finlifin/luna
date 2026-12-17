@@ -66,6 +66,7 @@ pub struct CodegenDecl {
     pub fields: ExtraSlice,
     pub value: ?TermId,
     pub signature: ?TermId,
+    pub link: ?unit.FunctionLinkAttrs = null,
 }
 
 derive Clone, Copy for CodegenDecl;

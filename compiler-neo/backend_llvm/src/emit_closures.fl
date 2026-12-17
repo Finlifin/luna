@@ -1,0 +1,120 @@
+{-
+    A closure owns its capture image. The callee receives a pointer to
+    that image only for the duration of a call. A captureless closure is
+    represented by a plain function pointer.
+-}
+use backend.LlvmBackendErr;
+use emit_fn.{Value, Writer}
+use luna_iir.{Closure, IirInstId, Indirect}
+use luna_pool.{RawTermTag, TermId}
+use std.prelude.*;
+use types.LlvmTypeKind;
+
+impl:closures Writer {
+    fn function_offset(*self, core: TermId) -> !LlvmBackendErr u32 {
+        let p = self.module.*.pool.*;
+        if p.tag_of(core) == RawTermTag.CONTEXTUAL_CLOSURE {
+            return self.field_offset(core, 1usize);
+        }
+        0u32
+    }
+
+    fn capture_offset(*self, core: TermId, at: usize) -> !LlvmBackendErr u32 {
+        let m = self.module.*;
+        let tag = m.pool.*.tag_of(core);
+        if tag == RawTermTag.CLOSURE_QUALIFIED {
+            return self.field_offset(core, at + 1usize);
+        }
+        return error LlvmBackendErr.VerificationFailed while tag != RawTermTag.CONTEXTUAL_CLOSURE;
+        self.field_offset(m.child(core, 0usize)!, at)
+    }
+
+    fn closure(*self, id: IirInstId, c: Closure) -> !LlvmBackendErr Value {
+        let core = self.core(id)!;
+        let k = self.kind(id)!;
+        let u = self.unit.*;
+        let m = self.module.*;
+        let base = c.parameters.start_usize();
+        let n = u.extra_slice()[base].*.as(usize);
+        let captures = u.extra_slice()[base + 1usize + n].*.as(usize);
+        let serial = m.serial();
+        let result = self.kind(c.body)!;
+        let code = self.instruction(.pointer, std.fmt.format("freeze ptr @.lambda{}", serial));
+        var image = if k == .pointer { code } else { self.put(self.number(k, 0u64), code, self.function_offset(core)!, false)! }
+        var child = Writer.new(u, m);
+        child.returns = result;
+        std.fmt.format_into(child.text.ref, "define internal fastcc {} @.lambda{}(", result.name(), serial);
+        var context = 0u32;
+        if k != .pointer {
+            context = child.fresh();
+            std.fmt.format_into(child.text.ref, "ptr %v{}", context);
+        }
+        var values = Vec<Value>.new();
+        var first = context == 0u32;
+        for i in 0usize..n {
+            let slot = u.extra_slice()[base + 1usize + i].*.as(usize);
+            let t = u.locals.get(slot).ok_or(LlvmBackendErr.VerificationFailed)!.core;
+            let ty = m.kind(t)!;
+            let v = Value { ty: ty, id: child.fresh() }
+            values.push(v);
+            continue while ty == .unit_type;
+            if not first {
+                child.text.push_str(", ");
+            }
+            first = false;
+            std.fmt.format_into(child.text.ref, "{} %v{}", ty.name(), v.id);
+        }
+        if m.pool.*.tag_of(self.core(c.body)!) == RawTermTag.EFFECT_QUALIFIED {
+            if not first {
+                child.text.push_str(", ");
+            }
+            child.ctx = child.fresh();
+            std.fmt.format_into(child.text.ref, "ptr %v{}", child.ctx);
+        }
+        child.text.push_str(") {\nentry:\n");
+        child.allocate_locals()!;
+        for i in 0usize..n {
+            let slot = u.extra_slice()[base + 1usize + i].*.as(usize);
+            child.store(child.slot(slot)!, values.get(i).unwrap());
+        }
+        for j in 0usize..captures {
+            let capture = u.capture_slot(c, j).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let local = capture.local.index();
+            let value = if capture.initial is init? do { self.visit(init)! } else { self.load(m.kind(capture.ty.core)!, self.slot(local)!) }
+            let offset = self.capture_offset(core, j)!;
+            image = self.put(image, value, offset, false)!;
+            let ptr = child.instruction(.pointer, std.fmt.format("getelementptr i8, ptr %v{}, i32 {}", context, offset / 8u32));
+            child.locals.set(local, ptr.id);
+        }
+        let value = child.visit(c.body)!;
+        child.finish(value);
+        child.text.push_str("}\n");
+        m.globals.push_str(child.text.as_str());
+        image
+    }
+
+    fn indirect(*self, id: IirInstId, c: Indirect) -> !LlvmBackendErr Value {
+        let k = self.kind(id)!;
+        let core = self.core(c.callee)!;
+        let ty = self.kind(c.callee)!;
+        let call = self.unit.*.indirect_call(c).ok_or(LlvmBackendErr.VerificationFailed)!;
+        var prefix = String<>.new();
+        let code = if ty == .pointer {
+            self.visit(c.callee)!
+        } else {
+            let context = self.address(c.callee)!;
+            std.fmt.format_into(prefix.ref, "ptr %v{}", context.id);
+            self.take(self.load(ty, context.id), self.function_offset(core)!, .pointer)!
+        }
+        let values = self.arguments(id, call)!;
+        for i in 0usize..values.len() {
+            let v = values.get(i).unwrap();
+            continue while v.ty == .unit_type;
+            if not prefix.is_empty() {
+                prefix.push_str(", ");
+            }
+            std.fmt.format_into(prefix.ref, "{} %v{}", v.ty.name(), v.id);
+        }
+        self.instruction(k, std.fmt.format("call fastcc {} %v{}({})", k.name(), code.id, prefix.as_str()))
+    }
+}
