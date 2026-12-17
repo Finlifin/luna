@@ -3,6 +3,28 @@
     Slot and local references are copied only after validating their niche.
 -}
 use body.BodyIr;
+use view_reader.Reader;
+use view_types.{
+    AggregateExpr,
+    ArithmeticExpr,
+    CallExpr,
+    CaptureExpr,
+    CaptureIdx,
+    ClosureExpr,
+    ConstantExpr,
+    ControlExpr,
+    EffectExpr,
+    ErrorExpr,
+    LocalWriteExpr,
+    MemoryExpr,
+    QuoteExpr,
+    ReflectionExpr,
+    SpecExpr,
+    SpliceExpr,
+    TypeExpr,
+    WitnessCall,
+}
+
 use body_ids.{ExprId, LocalIdx, RawOp, WitnessIdx}
 use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
@@ -35,25 +57,30 @@ pub enum BodyExprViewTag {
 
 derive Clone, Copy, Eq, Debug for BodyExprViewTag;
 
-pub struct BodyExprFamily {
-    pub op: RawOp,
-    pub data: u64,
-}
-
-derive Clone, Copy, Eq, Debug for BodyExprFamily;
-
-impl BodyExprFamily {
-    pub pure fn low(self) -> u32 = self.data'bitvec[0..32].as(u32);
-    pub pure fn high(self) -> u32 = self.data'bitvec[32..64].as(u32);
-}
-
 pub pure comptime fn BodyExprViewPayload(tag: Symbol) -> Type {
     tag match {
         .unit_val or .invalid => void,
+        .constant => ConstantExpr,
         .local_read => LocalIdx,
-        .call_witness => WitnessIdx,
-        .other => RawOp,
-        _ => BodyExprFamily,
+        .local_write => LocalWriteExpr,
+        .capture => CaptureExpr,
+        .control_flow => ControlExpr,
+        .call_witness => WitnessCall,
+        .call => CallExpr,
+        .error_op => ErrorExpr,
+        .effect_op => EffectExpr,
+        .closure => ClosureExpr,
+        .quote_op => QuoteExpr,
+        .splice => SpliceExpr,
+        .arithmetic => ArithmeticExpr,
+        .aggregate => AggregateExpr,
+        .memory => MemoryExpr,
+        .type_op => TypeExpr,
+        .reflection => ReflectionExpr,
+        .spec_op => SpecExpr,
+        .residual => ExprId,
+        .take_view => ExprId,
+        _ => RawOp,
     }
 }
 
@@ -81,6 +108,29 @@ impl Copy
         .A = A,
         .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote body: *BodyIr<.A = A, .allocator = alloc> {}
 
+impl BodyExprView<
+    .body = body,
+    .A = A,
+    .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote body: *BodyIr<.A = A, .allocator = alloc> {
+    fn reader(*self) -> &body.extra.buffer() Reader {
+        let bits = body.raw_data_of(self.id.*).unwrap_or(0u64);
+        let x = bits'bitvec[0..32].as(u32);
+        let y = bits'bitvec[32..64].as(u32);
+        Reader {
+            op: body.op_of(self.id.*).unwrap_or(RawOp.UNIT),
+            x: x,
+            y: y,
+            at: y.as(usize),
+            extra: body.extra_slice(),
+            exprs: body.expr_count(),
+            locals: body.locals_slice().len(),
+            patterns: body.pat_count(),
+            plans: body.match_plans_slice().len(),
+            witnesses: body.witnesses_slice().len(),
+        }
+    }
+}
+
 impl VariantPatternView
     for BodyExprView<
         .body = body,
@@ -91,45 +141,13 @@ impl VariantPatternView
 
     fn variant_pattern_view_tag(*self) -> BodyExprViewTag {
         let op? = body.op_of(self.id.*) else { return .invalid; }
-        if op == RawOp.LOCAL_READ or op == RawOp.CALL_TRAIT_WITNESS {
-            let data? = body.raw_data_of(self.id.*) else { return .invalid; }
-            return .invalid while data'bitvec[0..32].as(u32) == u32.MAX;
-        }
-        op.raw match {
-            0u8 => .unit_val,
-            1u8..=12u8 or 14u8..=19u8 => .constant,
-            13u8 => .local_read,
-            20u8 or 161u8 or 162u8 => .error_op,
-            21u8..=25u8 or 163u8 or 167u8 => .effect_op,
-            28u8..=31u8 => .local_write,
-            26u8 or 27u8 or 32u8..=39u8 or 166u8 => .control_flow,
-            40u8..=44u8 or 57u8..=61u8 => .call,
-            45u8..=55u8 => .aggregate,
-            56u8 => .closure,
-            63u8..=99u8 => .arithmetic,
-            100u8..=106u8 or 158u8..=160u8 => .memory,
-            107u8..=117u8 => .type_op,
-            62u8 or 118u8..=143u8 => .reflection,
-            144u8..=152u8 => .spec_op,
-            153u8 => .quote_op,
-            154u8 => .splice,
-            155u8 => .call_witness,
-            156u8 or 157u8 => .capture,
-            164u8 => .take_view,
-            165u8 => .residual,
-            _ => .other,
-        }
+        let r = self.reader();
+        checked_tag(r)
     }
 
     fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
-        let bits = body.raw_data_of(self.id.*).unwrap_or(0u64);
-        inline when {
-            tag == .unit_val or tag == .invalid => (),
-            tag == .local_read => LocalIdx.new(bits'bitvec[0..32].as(u32)).unwrap(),
-            tag == .call_witness => WitnessIdx.new(bits'bitvec[0..32].as(u32)).unwrap(),
-            tag == .other => body.op_of(self.id.*).unwrap_or(RawOp.UNIT),
-            else => BodyExprFamily { op: body.op_of(self.id.*).unwrap(), data: bits },
-        }
+        let r = self.reader();
+        payload(r, tag)
     }
 }
 
@@ -138,3 +156,110 @@ unsafe impl StableVariantPatternView
         .body = body,
         .A = A,
         .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote body: *BodyIr<.A = A, .allocator = alloc> {}
+
+fn checked_tag(r: Reader) -> BodyExprViewTag {
+    let op = r.op;
+    op.raw match {
+        0u8 => .unit_val,
+        1u8..=12u8 or 14u8..=19u8 => if r.constant().is_some() { BodyExprViewTag.constant } else { BodyExprViewTag.invalid },
+        13u8 => if r.local_read().is_some() { BodyExprViewTag.local_read } else { BodyExprViewTag.invalid },
+        20u8 or 161u8 or 162u8 => if r.error_op().is_some() { BodyExprViewTag.error_op } else { BodyExprViewTag.invalid },
+        21u8..=25u8 or 163u8 or 167u8 => if r.effect_op().is_some() { BodyExprViewTag.effect_op } else { BodyExprViewTag.invalid },
+        28u8..=31u8 => if r.local_write().is_some() { BodyExprViewTag.local_write } else { BodyExprViewTag.invalid },
+        26u8 or 27u8 or 32u8..=39u8 or 166u8 => if r.control_flow().is_some() { BodyExprViewTag.control_flow } else { BodyExprViewTag.invalid },
+        40u8..=44u8 or 57u8..=61u8 => if r.call().is_some() { BodyExprViewTag.call } else { BodyExprViewTag.invalid },
+        45u8..=55u8 => if r.aggregate().is_some() { BodyExprViewTag.aggregate } else { BodyExprViewTag.invalid },
+        56u8 => if r.closure().is_some() { BodyExprViewTag.closure } else { BodyExprViewTag.invalid },
+        63u8..=99u8 => if r.arithmetic().is_some() { BodyExprViewTag.arithmetic } else { BodyExprViewTag.invalid },
+        100u8..=106u8 or 158u8..=160u8 => if r.memory().is_some() { BodyExprViewTag.memory } else { BodyExprViewTag.invalid },
+        107u8..=117u8 => if r.type_op().is_some() { BodyExprViewTag.type_op } else { BodyExprViewTag.invalid },
+        62u8 or 118u8..=143u8 => if r.reflection().is_some() { BodyExprViewTag.reflection } else { BodyExprViewTag.invalid },
+        144u8..=152u8 => if r.spec_op().is_some() { BodyExprViewTag.spec_op } else { BodyExprViewTag.invalid },
+        153u8 => if r.quote_op().is_some() { BodyExprViewTag.quote_op } else { BodyExprViewTag.invalid },
+        154u8 => if r.splice().is_some() { BodyExprViewTag.splice } else { BodyExprViewTag.invalid },
+        155u8 => if r.call_witness().is_some() { BodyExprViewTag.call_witness } else { BodyExprViewTag.invalid },
+        156u8 or 157u8 => if r.capture().is_some() { BodyExprViewTag.capture } else { BodyExprViewTag.invalid },
+        164u8 => if r.take_view().is_some() { BodyExprViewTag.take_view } else { BodyExprViewTag.invalid },
+        165u8 => if r.residual().is_some() { BodyExprViewTag.residual } else { BodyExprViewTag.invalid },
+        _ => .other,
+    }
+}
+
+fn payload(r: Reader, comptime tag: Symbol) -> BodyExprViewPayload(tag) {
+    inline when {
+        tag == .unit_val or tag == .invalid => (),
+        tag == .constant => r.constant().unwrap(),
+        tag == .local_read => r.local_read().unwrap(),
+        tag == .local_write => r.local_write().unwrap(),
+        tag == .capture => r.capture().unwrap(),
+        tag == .control_flow => r.control_flow().unwrap(),
+        tag == .call_witness => r.call_witness().unwrap(),
+        tag == .call => r.call().unwrap(),
+        tag == .error_op => r.error_op().unwrap(),
+        tag == .effect_op => r.effect_op().unwrap(),
+        tag == .closure => r.closure().unwrap(),
+        tag == .quote_op => r.quote_op().unwrap(),
+        tag == .splice => r.splice().unwrap(),
+        tag == .arithmetic => r.arithmetic().unwrap(),
+        tag == .aggregate => r.aggregate().unwrap(),
+        tag == .memory => r.memory().unwrap(),
+        tag == .type_op => r.type_op().unwrap(),
+        tag == .reflection => r.reflection().unwrap(),
+        tag == .spec_op => r.spec_op().unwrap(),
+        tag == .residual => r.residual().unwrap(),
+        tag == .take_view => r.take_view().unwrap(),
+        else => r.op,
+    }
+}
+
+{-
+    The input contains one BIR4 payload in host word order. The caller
+    resolves disk handles before lookup. No graph or cache is allocated.
+-}
+pub struct FrozenBodyExprView {
+    row: Reader,
+}
+
+impl FrozenBodyExprView {
+    pub fn from_words(words: Slice<u32>, id: ExprId) -> &words ?Self {
+        return null while words.len() < 32usize or words[0usize].* != 0x42495234u32;
+        let n = words[6usize].*.as(usize);
+        let env = words[7usize].*.as(usize);
+        let len = words[8usize].*.as(usize);
+        return null while id.index() >= n or (env != 0usize and env != n);
+        let at = 32usize + n * 6usize + env;
+        let strides = [5usize, 1usize, 4usize, 4usize, 3usize, 10usize, 8usize, 9usize, 4usize];
+        var count = at + len;
+        for i in 0usize..strides.len() {
+            count += strides[i].* * words[9usize + i].*.as(usize);
+        }
+        return null while count != words.len();
+        let code = words[32usize + id.index()].*;
+        return null while code > 255u32;
+        let data = 32usize + n + id.index() * 2usize;
+        let y = words[data + 1usize].*;
+        let r = Reader {
+            op: RawOp { raw: code.as(u8) },
+            x: words[data].*,
+            y: y,
+            at: y.as(usize),
+            exprs: n,
+            extra: words.slice(at, at + len)?,
+            locals: words[11usize].*.as(usize),
+            patterns: words[9usize].*.as(usize),
+            witnesses: words[14usize].*.as(usize),
+            plans: words[15usize].*.as(usize),
+        }
+        Self { row: r }
+    }
+}
+
+impl VariantPatternView for FrozenBodyExprView {
+    assoc Tag: Type = BodyExprViewTag;
+    assoc View: pure comptime fn(Symbol) -> Type = BodyExprViewPayload;
+
+    fn variant_pattern_view_tag(*self) -> BodyExprViewTag = checked_tag(self.row.*);
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) = payload(self.row.*, tag);
+}
+
+unsafe impl StableVariantPatternView for FrozenBodyExprView {}

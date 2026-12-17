@@ -1,0 +1,182 @@
+{-
+    Ephemeral, typed projections. ExtraSlice names a validated range in
+    BodyIr.extra, never a copy. Packet counts exclude their own headers.
+-}
+use body_ids.{ExprId, LocalIdx, MatchPlanIdx, PatId, RawOp, WitnessIdx}
+use luna_base.{DeclId, ExtraSlice, SymId}
+use luna_pool.{TermId, TypeRef}
+use std.prelude.*;
+
+pub enum ConstantExpr {
+    boolean(bool),
+    character(u32),
+    float_bits { op: RawOp, bits: u64 },
+    signed(i64),
+    unsigned(u64),
+    text(SymId),
+    symbol(SymId),
+    term(TermId),
+    pending { flags: u8, spelling: SymId },
+    function(DeclId),
+    typed { op: RawOp, value: TypeRef },
+    present(ExprId),
+    absent,
+}
+
+pub enum LocalWriteExpr {
+    bind { local: LocalIdx, value: ExprId },
+    pattern { pattern: PatId, value: ExprId, guard: ?ExprId, otherwise: ?ExprId },
+    assign { local: LocalIdx, value: ExprId },
+    place { local: LocalIdx, fields: ExtraSlice, value: ExprId },
+}
+
+pub struct CaptureIdx {
+    pub index: u32,
+}
+
+pub enum CaptureExpr {
+    load(CaptureIdx),
+    store { capture: CaptureIdx, value: ExprId },
+}
+
+pub enum ControlExpr {
+    block { op: RawOp, statements: ExtraSlice, result: ?ExprId },
+    branch { condition: ExprId, yes: ExprId, no: ?ExprId },
+    select_arm { scrutinee: ExprId, plan: MatchPlanIdx, arms: ExtraSlice },
+    cycle { label: LocalIdx, body: ExprId },
+    leave { label: LocalIdx, value: ?ExprId },
+    repeat(LocalIdx),
+    ret(?ExprId),
+    scope { op: RawOp, child: ExprId },
+}
+
+pub struct WitnessCall {
+    pub witness: WitnessIdx,
+    pub arguments: ExtraSlice,
+}
+
+pub enum CallExpr {
+    simple { callee: ExprId, arguments: ExtraSlice },
+    general { callee: ExprId, arguments: ExtraSlice, environments: ExtraSlice, bindings: ExtraSlice },
+    intrinsic { family: DeclId, variant: u32, checked_op: ?u32, inputs: ExtraSlice },
+    dyn_cast { value: ExprId, iface: DeclId, subject: TypeRef, by_pointer: bool, env_args: ExtraSlice, env_terms: ExtraSlice },
+    dyn_call { receiver: ExprId, iface: DeclId, member: DeclId, by_value: bool, arguments: ExtraSlice, bindings: ExtraSlice },
+    function { decl: DeclId, arguments: u32 },
+    method { member: DeclId, iface: DeclId, subject: TypeRef, interface_arguments: u32, method_arguments: ?u32 },
+    comptime_call { decl: DeclId, statements: ExtraSlice, arguments: ExtraSlice, observations: ExtraSlice },
+    planned { decl: DeclId, has_plan: bool, arguments: ExtraSlice },
+}
+
+pub enum ErrorExpr {
+    convert { conversion: u8, value: ExprId },
+    propagate(ExprId),
+    handle { value: ExprId, pre: ?PatId, before: ?ExprId, post: ?PatId, after: ?ExprId, handlers: ExtraSlice },
+}
+
+pub enum EffectExpr {
+    resume_with(ExprId),
+    computation { body: ExprId, effects: ExtraSlice },
+    run { computation: ExprId, slots: ExtraSlice },
+    request { abi: u8, allowed_index: u32, operation: DeclId, operation_arguments: u32, signature: TypeRef, arguments: ExtraSlice },
+    handle { computation: ExprId, handlers: ExtraSlice, outer: ExtraSlice },
+    propagate(ExprId),
+    async_op(ExprId),
+}
+
+pub struct ClosureExpr {
+    pub body: ExprId,
+    pub parameters: ExtraSlice,
+    pub captures: ExtraSlice,
+}
+
+pub struct QuoteExpr {
+    pub fragment: u32,
+    pub ports: ExtraSlice,
+}
+
+pub struct SpliceExpr {
+    pub code: ExprId,
+    pub ports: ExtraSlice,
+}
+
+pub enum ArithmeticExpr {
+    unary { op: RawOp, value: ExprId },
+    binary { op: RawOp, left: ExprId, right: ExprId },
+    convert { conversion: u8, value: ExprId },
+    slice_bits { op: RawOp, value: ExprId, start: u32, end: u32 },
+    store_bits { value: ExprId, storage: TypeRef, local: LocalIdx, fields: ExtraSlice, start: u32, end: u32 },
+    update_bits { value: ExprId, storage: TypeRef, local: LocalIdx, fields: ExtraSlice, selections: ExtraSlice },
+    write_pointer { pointer: ExprId, value: ExprId, selections: ExtraSlice },
+}
+
+pub enum AggregateExpr {
+    sequence { op: RawOp, items: ExtraSlice },
+    record { decl: DeclId, fields: ExtraSlice },
+    object { fields: ExtraSlice },
+    variant { decl: DeclId, index: u32, fields: ExtraSlice },
+    field { op: RawOp, value: ExprId, index: u32 },
+    named { value: ExprId, name: SymId },
+}
+
+pub enum MemoryExpr {
+    unary { op: RawOp, value: ExprId },
+    constant { decl: DeclId, value: ExprId },
+    address(DeclId),
+    write { pointer: ExprId, value: ExprId },
+    field { op: RawOp, pointer: ExprId, index: u32 },
+    index { value: ExprId, index: ExprId },
+    store_index { local: LocalIdx, index: ExprId, value: ExprId },
+    store_field { local: LocalIdx, field: u32, value: ExprId },
+}
+
+pub enum TypeExpr {
+    unary { kind: u8, value: ExprId },
+    trait_object { iface: DeclId, arguments: ExtraSlice },
+    closure { signature: ExprId, environment: ExtraSlice },
+    signature { is_comptime: bool, flags: ExtraSlice, parameters: ExtraSlice },
+    binary { op: RawOp, left: ExprId, right: ExprId },
+    nominal { decl: DeclId, flags: u32, preparations: ExtraSlice, bindings: ExtraSlice, order: ExtraSlice, arguments: ExtraSlice, body: ?ExprId },
+    inputs { body: ExprId, projections: ExtraSlice, preparations: ExtraSlice, parameters: ExtraSlice, arguments: ExtraSlice },
+    normal_form { head: DeclId, has_plan: bool, arguments: ExtraSlice },
+    apply { callee: ExprId, has_plan: bool, inputs: ExtraSlice, arguments: ExtraSlice },
+}
+
+pub enum ReflectionExpr {
+    metadata { selector: ExprId, owner: u64, entries: ExtraSlice },
+    query { op: RawOp, selector: u8, operand: ExprId },
+    unary { op: RawOp, value: ExprId },
+    binary { op: RawOp, left: ExprId, right: ExprId },
+    projection { op: RawOp, subject: ExprId, variant: ExprId, field: ExprId },
+    entry { value: ExprId, field: ExprId, ty: ExprId },
+    publish { declaration: DeclId, captures: ExtraSlice },
+}
+
+pub enum SpecExpr {
+    condition_check { role: u8, condition: ExprId },
+    root { empty: bool, kind: u32 },
+    unary { kind: u8, operand: ExprId },
+    cell { target: ExprId, range: ?ExprId },
+    union_views(ExtraSlice),
+    atomic_effect { kind: u8, view: ?ExprId, target: ?ExprId },
+    binary { op: RawOp, left: ExprId, right: ExprId },
+    reachable { value: ExprId, targets: ExtraSlice },
+}
+
+derive Clone, Copy, Eq, Debug for ConstantExpr;
+derive Clone, Copy, Eq, Debug for LocalWriteExpr;
+derive Clone, Copy, Eq, Debug for CaptureIdx;
+derive Clone, Copy, Eq, Debug for CaptureExpr;
+derive Clone, Copy, Eq, Debug for ControlExpr;
+derive Clone, Copy, Eq, Debug for WitnessCall;
+derive Clone, Copy, Eq, Debug for CallExpr;
+derive Clone, Copy, Eq, Debug for ErrorExpr;
+derive Clone, Copy, Eq, Debug for EffectExpr;
+derive Clone, Copy, Eq, Debug for ClosureExpr;
+derive Clone, Copy, Eq, Debug for QuoteExpr;
+derive Clone, Copy, Eq, Debug for SpliceExpr;
+derive Clone, Copy, Eq, Debug for ArithmeticExpr;
+derive Clone, Copy, Eq, Debug for AggregateExpr;
+derive Clone, Copy, Eq, Debug for MemoryExpr;
+derive Clone, Copy, Eq, Debug for TypeExpr;
+derive Clone, Copy, Eq, Debug for ReflectionExpr;
+derive Clone, Copy, Eq, Debug for SpecExpr;

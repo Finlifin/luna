@@ -5,13 +5,12 @@ use std.prelude.*;
 use tier0.{Loop, Walk}
 
 impl:control Walk<A, a> where A :- Allocator, quote a: lift *A {
-    fn control_op(*self, i: Inst) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
+    fn control_op(*self, i: Inst, statements: luna_base.ExtraSlice, other: u32) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
         let op = i.op;
-        let start = i.y.as(usize);
+
         if op == 26u8 or op == 27u8 {
-            let count = self.extra(start)!.as(usize);
-            for j in 0usize..count {
-                let stmt = self.extra(start + 1usize + j)!;
+            for j in statements.start_usize()..statements.end_usize() {
+                let stmt = self.extra(j)!;
                 self.visit(stmt)#!;
                 return while self.flow.* != 0u8;
             }
@@ -22,12 +21,12 @@ impl:control Walk<A, a> where A :- Allocator, quote a: lift *A {
             self.visit(i.x)#!;
             return while self.flow.* != 0u8;
             let yes = when {
-                op == 32u8 => self.extra(start)!,
+                op == 32u8 => i.y,
                 op == 89u8 => i.y,
                 else => i.x,
             }
             let no = when {
-                op == 32u8 => self.extra(start + 1usize)!,
+                op == 32u8 => other,
                 op == 90u8 => i.y,
                 else => i.x,
             }
@@ -88,7 +87,7 @@ impl:control Walk<A, a> where A :- Allocator, quote a: lift *A {
             let scope = self.loops.get(depth).unwrap();
             continue while scope.label != i.x;
             if op == 35u8 {
-                let src = if i.y == 0u32 { u32.MAX } else { i.y - 1u32 }
+                let src = i.y;
                 self.visit(src)#!;
                 self.copy(scope.reg, src)!;
             }

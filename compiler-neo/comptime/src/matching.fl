@@ -22,7 +22,7 @@ impl:decisions Walk<A, a> where A :- Allocator, quote a: lift *A {
         }
         return while self.flow.* != 0u8;
         let b = self.body.*;
-        let id? = MatchPlanIdx.new(self.extra(i.y.as(usize))!) else { return error ComptimeErr.InvalidBody; }
+        let id? = MatchPlanIdx.new(i.y) else { return error ComptimeErr.InvalidBody; }
         let plan? = b.plan_of(id) else { return error ComptimeErr.InvalidBody; }
         return error ComptimeErr.InvalidBody while not b.validate_plan(plan);
         let nodes = b.decisions_slice();

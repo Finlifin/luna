@@ -24,6 +24,26 @@ pub use display.{BodyIrDisplay, dump_body_ir, render_body_ir}
 pub use match_plan.{DecisionIdx, DecisionKind, DecisionNode, MatchArm, VariantDomain}
 pub use operands.BodyOperand;
 pub use projection.Projection;
-pub use views.{BodyExprFamily, BodyExprView, BodyExprViewPayload, BodyExprViewTag}
+pub use view_types.{
+    AggregateExpr,
+    ArithmeticExpr,
+    CallExpr,
+    CaptureExpr,
+    CaptureIdx,
+    ClosureExpr,
+    ConstantExpr,
+    ControlExpr,
+    EffectExpr,
+    ErrorExpr,
+    LocalWriteExpr,
+    MemoryExpr,
+    QuoteExpr,
+    ReflectionExpr,
+    SpecExpr,
+    SpliceExpr,
+    TypeExpr,
+    WitnessCall,
+}
+pub use views.{BodyExprView, BodyExprViewPayload, BodyExprViewTag, FrozenBodyExprView}
 pub use wire.BodyWordSink;
 use tests;

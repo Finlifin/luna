@@ -69,7 +69,7 @@ impl:errors Walk<A, a> where A :- Allocator, quote a: lift *A {
                 } else {
                     skip = self.jump(FALSE_JUMP, i.dst, 0u32)!;
                 }
-                self.dispatch(Inst { op: 162u8, dst: i.dst, x: i.x, y: (p + 1usize).as(u32), ty: i.ty }, .fallback = fallback)#!;
+                self.dispatch(Inst { op: 162u8, dst: i.dst, x: i.x, y: self.extra(p + 1usize)!, ty: i.ty }, .fallback = fallback)#!;
                 if self.vm.is_some() {
                     finished = true;
                     break;

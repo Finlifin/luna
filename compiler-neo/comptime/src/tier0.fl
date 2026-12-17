@@ -186,16 +186,15 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
         return while self.flow.* != 0u8 or reg == u32.MAX;
         let id? = ExprId.new(reg) else { return error ComptimeErr.InvalidBody; }
         let b = self.body.*;
-        let op? = b.op_of(id) else { return error ComptimeErr.InvalidBody; }
+
         return error ComptimeErr.InvalidBody while self.depth.* >= 1024u32;
         self.depth.* += 1u32;
-        let data = b.raw_data_of(id).unwrap();
-        let ty = b.ty_of(id).unwrap().core;
-        let x = data'bitvec[0..32].as(u32);
-        let y = data'bitvec[32..64].as(u32);
+        let projection = lower.lower(b, id)!;
+        let i = projection.instruction;
+        let ty = i.ty;
         var source = ty;
-        if op == RawOp.UNARY_CONV or (op.raw >= 63u8 and op.raw <= 74u8) {
-            let index? = ExprId.new(if op == RawOp.UNARY_CONV { y } else { x }) else { return error ComptimeErr.InvalidBody; }
+        if i.op == RawOp.UNARY_CONV.raw or (i.op >= 63u8 and i.op <= 74u8) {
+            let index? = ExprId.new(if i.op == RawOp.UNARY_CONV.raw { i.y } else { i.x }) else { return error ComptimeErr.InvalidBody; }
             let original? = b.ty_of(index) else { return error ComptimeErr.InvalidBody; }
             source = original.core;
         }
@@ -207,14 +206,13 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
             self.bc.*.cold_spans.push(b.spans_slice()[id.index()].*);
             return error ComptimeErr.InvalidBody while self.bc.*.code.len() >= 16777216usize;
         }
-        let i = Inst { op: op.raw, dst: reg, x: x, y: y, ty: ty }
-        op.raw match {
+        i.op match {
             161u8 or 162u8 => self.error_control(i)#!,
-            153u8 or 154u8 => self.quoted(i)#!,
-            56u8 => self.closure(i)#!,
+            153u8 or 154u8 => self.quoted(i, projection.inputs)#!,
+            56u8 => self.closure(i, projection.inputs, projection.captures)#!,
             33u8 => self.dispatch(i)#!,
-            26u8 or 27u8 or 32u8 or 34u8..=37u8 or 89u8 or 90u8 => self.control_op(i)#!,
-            _ => self.operands(i)#!,
+            26u8 or 27u8 or 32u8 or 34u8..=37u8 or 89u8 or 90u8 => self.control_op(i, projection.inputs, projection.other)#!,
+            _ => self.operands(i, projection.inputs, projection.other)#!,
         }
         self.depth.* -= 1u32;
     }

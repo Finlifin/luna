@@ -1,0 +1,267 @@
+{-
+    Convert typed BodyIr projections to the VM register convention. Only
+    scalar literals need splitting. Neither executor interprets node bits.
+-}
+use bytecode.{Inst, PHASE}
+use engine.ComptimeErr;
+use luna_base.ExtraSlice;
+use luna_body_ir.{BodyExprView, BodyIr, ExprId, RawOp}
+use std.mem.Allocator;
+use std.prelude.*;
+
+struct Step {
+    instruction: Inst,
+    inputs: ExtraSlice = ExtraSlice.EMPTY,
+    captures: ExtraSlice = ExtraSlice.EMPTY,
+    other: u32 = u32.MAX,
+}
+
+derive Clone, Copy for Step;
+
+fn register(arg: ?ExprId) -> u32 {
+    if arg is id? do {
+        return id.raw_u32();
+    }
+    u32.MAX
+}
+
+fn lower(b: *BodyIr<.A = A, .allocator = a>, id: ExprId) -> !ComptimeErr Step where A :- Allocator, quote a: lift *A {
+    let op? = b.op_of(id) else { return error ComptimeErr.InvalidBody; }
+    let ty? = b.ty_of(id) else { return error ComptimeErr.InvalidBody; }
+    var i = Inst { op: op.raw, dst: id.raw_u32(), ty: ty.core }
+    if (op.raw >= 99u8 and op.raw <= 106u8) or op.raw == 133u8 or op.raw == 139u8 {
+        i.op = PHASE;
+        return Step { instruction: i }
+    }
+    var args = ExtraSlice.EMPTY;
+    var captures = ExtraSlice.EMPTY;
+    var other = u32.MAX;
+    let view = BodyExprView<.A = A, .allocator = a, .body = b> { id: id }
+    view match {
+        .invalid => return error ComptimeErr.InvalidBody,
+        .unit_val => {},
+        .local_read(local) => i.x = local.raw_u32(),
+        .constant(
+            value,
+        ) =>
+            value match {
+                .boolean(flag) => i.x = flag.select(1u32, 0u32),
+                .character(ch) => i.x = ch,
+                .signed(n) => {
+                    i.x = n'bitvec[0..32].as(u32);
+                    i.y = n'bitvec[32..64].as(u32);
+                },
+                .float_bits { op: _, bits } or .unsigned(bits) => {
+                    i.x = bits'bitvec[0..32].as(u32);
+                    i.y = bits'bitvec[32..64].as(u32);
+                },
+                .symbol(s) or .text(s) => i.x = s.raw_u32(),
+                .typed { op: _, value: t } => {
+                    return error ComptimeErr.EscapingReference while t.has_runtime_env();
+                    i.x = t.core.raw_u32();
+                },
+                .function(decl) => i.x = decl.raw_u32(),
+                .term(t) => i.x = t.raw_u32(),
+                .present(e) => i.x = e.raw_u32(),
+                .absent => {},
+                .pending { flags: _, spelling: _ } => return error ComptimeErr.InvalidBody,
+            },
+        .arithmetic(
+            aop,
+        ) =>
+            aop match {
+                .binary { op: _, left, right } => {
+                    i.x = left.raw_u32();
+                    i.y = right.raw_u32();
+                },
+                .unary { op: _, value } => i.x = value.raw_u32(),
+                .convert { conversion, value } => {
+                    i.x = conversion.as(u32);
+                    i.y = value.raw_u32();
+                },
+                .slice_bits { op: _, value, start, end } => {
+                    i.x = value.raw_u32();
+                    i.y = start;
+                    other = end;
+                },
+                _ => return error ComptimeErr.UnsupportedOp,
+            },
+        .control_flow(
+            flow,
+        ) =>
+            flow match {
+                .block { op: _, statements, result } => {
+                    args = statements;
+                    i.x = register(result);
+                },
+                .branch { condition, yes, no } => {
+                    i.x = condition.raw_u32();
+                    i.y = yes.raw_u32();
+                    other = register(no);
+                },
+                .select_arm { scrutinee, plan, arms: _ } => {
+                    i.x = scrutinee.raw_u32();
+                    i.y = plan.raw_u32();
+                },
+                .cycle { label, body } => {
+                    i.x = label.raw_u32();
+                    i.y = body.raw_u32();
+                },
+                .leave { label, value } => {
+                    i.x = label.raw_u32();
+                    i.y = register(value);
+                },
+                .repeat(label) => i.x = label.raw_u32(),
+                .ret(value) => i.x = register(value),
+                .scope { op: _, child } => i.x = child.raw_u32(),
+            },
+        .call(
+            c,
+        ) =>
+            c match {
+                .general { callee, arguments, environments: _, bindings: _ } or .simple { callee, arguments } => {
+                    i.x = callee.raw_u32();
+                    args = arguments;
+                },
+                .method { member, iface: _, subject: _, interface_arguments: _, method_arguments: _ } => i.x = member.raw_u32(),
+                .function { decl, arguments: _ }
+                or .planned { decl, has_plan: _, arguments: _ }
+                or .comptime_call { decl, statements: _, arguments: _, observations: _ } => i.x = decl.raw_u32(),
+                _ => return error ComptimeErr.UnsupportedOp,
+            },
+        .call_witness(c) => {
+            i.x = c.witness.raw_u32();
+            args = c.arguments;
+        },
+        .local_write(
+            w,
+        ) =>
+            w match {
+                .bind { local, value } or .assign { local, value } => {
+                    i.x = local.raw_u32();
+                    i.y = value.raw_u32();
+                },
+                .place { local, fields, value } => {
+                    i.x = value.raw_u32();
+                    i.y = local.raw_u32();
+                    args = fields;
+                },
+                _ => return error ComptimeErr.UnsupportedOp,
+            },
+        .capture(
+            c,
+        ) =>
+            c match {
+                .load(slot) => i.x = slot.index,
+                .store { capture, value } => {
+                    i.x = capture.index;
+                    i.y = value.raw_u32();
+                },
+            },
+        .closure(c) => {
+            i.x = c.body.raw_u32();
+            args = c.parameters;
+            captures = c.captures;
+        },
+        .quote_op(q) => {
+            i.x = q.fragment;
+            args = q.ports;
+        },
+        .splice(s) => {
+            i.x = s.code.raw_u32();
+            args = s.ports;
+        },
+        .residual(e) => i.x = e.raw_u32(),
+        .memory(
+            m,
+        ) =>
+            m match {
+                .index { value, index } => {
+                    i.x = value.raw_u32();
+                    i.y = index.raw_u32();
+                },
+                _ => return error ComptimeErr.UnsupportedOp,
+            },
+        .error_op(
+            err,
+        ) =>
+            err match {
+                .convert { conversion, value } => {
+                    i.x = conversion.as(u32);
+                    i.y = value.raw_u32();
+                },
+                .propagate(value) => i.x = value.raw_u32(),
+                .handle { value, pre: _, before: _, post: _, after: _, handlers } => {
+                    i.x = value.raw_u32();
+                    i.y = handlers.start - 5u32;
+                    args = handlers;
+                },
+            },
+        .aggregate(
+            v,
+        ) =>
+            v match {
+                .record { decl, fields } => {
+                    i.x = decl.raw_u32();
+                    args = fields;
+                },
+                .sequence { op: _, items } => {
+                    i.x = items.len;
+                    args = items;
+                },
+                .object { fields } => {
+                    i.x = fields.len / 2u32;
+                    args = fields;
+                },
+                .field { op: _, value, index } => {
+                    i.x = value.raw_u32();
+                    i.y = index;
+                },
+                .named { value, name } => {
+                    i.x = value.raw_u32();
+                    i.y = name.raw_u32();
+                },
+                .variant { decl, index, fields } => {
+                    i.x = decl.raw_u32();
+                    i.y = index;
+                    args = fields;
+                },
+            },
+        .reflection(
+            q,
+        ) =>
+            q match {
+                .binary { op: _, left, right } => {
+                    i.x = left.raw_u32();
+                    i.y = right.raw_u32();
+                },
+                .query { op: _, selector, operand } => {
+                    i.x = selector.as(u32);
+                    i.y = operand.raw_u32();
+                },
+                .unary { op: _, value } => i.x = value.raw_u32(),
+                .projection { op: _, subject, variant, field } => {
+                    i.x = subject.raw_u32();
+                    i.y = variant.raw_u32();
+                    other = field.raw_u32();
+                },
+                .publish { declaration, captures: fields } => {
+                    i.x = declaration.raw_u32();
+                    args = fields;
+                },
+                _ => return error ComptimeErr.UnsupportedOp,
+            },
+        .type_op(
+            t,
+        ) =>
+            t match {
+                .binary { op: _, left, right } => {
+                    i.x = left.raw_u32();
+                    i.y = right.raw_u32();
+                },
+                _ => return error ComptimeErr.UnsupportedOp,
+            },
+        _ => return error ComptimeErr.UnsupportedOp,
+    }
+    Step { instruction: i, inputs: args, captures: captures, other: other }
+}

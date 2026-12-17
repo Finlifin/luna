@@ -78,13 +78,13 @@ impl CodeWitness {
 }
 
 impl:quotes Walk<A, a> where A :- Allocator, quote a: lift *A {
-    fn quoted(*self, i: Inst) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
+    fn quoted(*self, i: Inst, ports: luna_base.ExtraSlice) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
         if i.op == 154u8 {
             self.visit(i.x)#!;
         }
         let body = self.body.*;
-        let at = i.y.as(usize);
-        let count = self.extra(at)!.as(usize);
+        let at = ports.start_usize();
+        let count = ports.len_usize() / 2usize;
         let locals = body.locals_slice();
         var tail = Vec<u32>.new();
         tail.push(body.owner.*.raw_u32());
@@ -100,7 +100,7 @@ impl:quotes Walk<A, a> where A :- Allocator, quote a: lift *A {
         }
         tail.push(result);
         for j in 0usize..count {
-            let offset = at + 1usize + j * 2usize;
+            let offset = at + j * 2usize;
             let name = self.extra(offset)!;
             let raw = self.extra(offset + 1usize)!;
             return error ComptimeErr.InvalidQuote while raw.as(usize) >= locals.len();

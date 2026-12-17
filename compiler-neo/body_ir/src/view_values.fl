@@ -1,0 +1,143 @@
+use body_ids.{ExprId, LocalIdx, MatchPlanIdx, PatId, RawOp, WitnessIdx}
+use luna_base.{DeclId, ExtraSlice, SymId}
+use luna_pool.{RuntimeEnvId, TermId, TypeRef}
+use std.prelude.*;
+use view_reader.Reader;
+use view_types.{
+    AggregateExpr,
+    ArithmeticExpr,
+    CallExpr,
+    CaptureExpr,
+    CaptureIdx,
+    ClosureExpr,
+    ConstantExpr,
+    ControlExpr,
+    EffectExpr,
+    ErrorExpr,
+    LocalWriteExpr,
+    MemoryExpr,
+    QuoteExpr,
+    ReflectionExpr,
+    SpecExpr,
+    SpliceExpr,
+    TypeExpr,
+    WitnessCall,
+}
+
+impl:values Reader {
+    fn selections(*self, start: usize, n: usize) -> ?ExtraSlice {
+        var at = start;
+        for i in 0usize..n {
+            let form = self.word(at)?;
+            at += form match {
+                0u32 => 3usize,
+                1u32 => 2usize,
+                2u32 => 4usize,
+                _ => return null,
+            }
+        }
+        self.span(start, at - start)
+    }
+
+    fn arithmetic(*self) -> ?ArithmeticExpr {
+        let x = self.x.*;
+        let y = self.y.*;
+        let op = self.op.*;
+        op.raw match {
+            63u8 or 75u8 or 88u8 => .unary { op: op, value: self.expr(x)? },
+            91u8 => .convert { conversion: self.sub()?, value: self.expr(y)? },
+            94u8 => .slice_bits { op: op, value: self.expr(x)?, start: y'bitvec[0..16].as(u32), end: y'bitvec[16..32].as(u32) },
+            95u8 or 96u8 => .slice_bits { op: op, value: self.expr(x)?, start: self.word(0usize)?, end: self.word(1usize)? },
+            97u8 =>
+                .store_bits {
+                    value: self.expr(x)?,
+                    storage: self.ty(0usize)?,
+                    local: self.local(self.word(4usize)?)?,
+                    fields: self.span(6usize, self.count(5usize)? * 2usize)?,
+                    start: self.word(2usize)?,
+                    end: self.word(3usize)?,
+                },
+            98u8 => {
+                let n = self.count(3usize)? * 2usize;
+                .update_bits {
+                    value: self.expr(x)?,
+                    storage: self.ty(0usize)?,
+                    local: self.local(self.word(2usize)?)?,
+                    fields: self.span(5usize, n)?,
+                    selections: self.selections(5usize + n, self.count(4usize)?)?,
+                }
+            },
+            99u8 =>
+                .write_pointer {
+                    pointer: self.expr(x)?,
+                    value: self.expr(self.word(0usize)?)?,
+                    selections: self.selections(2usize, self.count(1usize)?)?,
+                },
+            _ => .binary { op: op, left: self.expr(x)?, right: self.expr(y)? },
+        }
+    }
+
+    fn aggregate(*self) -> ?AggregateExpr {
+        let x = self.x.*;
+        let y = self.y.*;
+        let op = self.op.*;
+        op.raw match {
+            45u8..=47u8 or 49u8 => .sequence { op: op, items: self.series(0usize, x.as(usize))? },
+            48u8 => .record { decl: DeclId.new(x)?, fields: self.series(1usize, self.count(0usize)?)? },
+            50u8 => {
+                let fields = self.span(0usize, x.as(usize) * 2usize)?;
+                for j in 0usize..x.as(usize) {
+                    let _ = self.expr(self.word(1usize + 2usize * j)?)?;
+                }
+                .object { fields: fields }
+            },
+            51u8 => .variant { decl: DeclId.new(x)?, index: y, fields: ExtraSlice.EMPTY },
+            52u8 => .variant { decl: DeclId.new(x)?, index: self.word(0usize)?, fields: self.series(2usize, self.count(1usize)?)? },
+            53u8 or 54u8 => .field { op: op, value: self.expr(x)?, index: y },
+            55u8 => .named { value: self.expr(x)?, name: SymId.new(y)? },
+            _ => null,
+        }
+    }
+
+    fn memory(*self) -> ?MemoryExpr {
+        let x = self.x.*;
+        let y = self.y.*;
+        let op = self.op.*;
+        op.raw match {
+            100u8 or 103u8 => .unary { op: op, value: self.expr(x)? },
+            101u8 => .constant { decl: DeclId.new(x)?, value: self.expr(y)? },
+            102u8 => .address(DeclId.new(x)?),
+            104u8 => .write { pointer: self.expr(x)?, value: self.expr(y)? },
+            105u8 or 106u8 => .field { op: op, pointer: self.expr(x)?, index: y },
+            158u8 => .index { value: self.expr(x)?, index: self.expr(y)? },
+            159u8 => .store_index { local: self.local(x)?, index: self.expr(self.word(0usize)?)?, value: self.expr(self.word(1usize)?)? },
+            160u8 => .store_field { local: self.local(x)?, field: self.word(0usize)?, value: self.expr(self.word(1usize)?)? },
+            _ => null,
+        }
+    }
+
+    fn reflection(*self) -> ?ReflectionExpr {
+        let x = self.x.*;
+        let y = self.y.*;
+        let op = self.op.*;
+        op.raw match {
+            62u8 => {
+                let a = self.word(0usize)?;
+                let b = self.word(1usize)?;
+                .metadata {
+                    selector: self.expr(x)?,
+                    owner: (b'bitvec ++ a'bitvec).as(u64),
+                    entries: self.span(3usize, 4usize * self.count(2usize)?)?,
+                }
+            },
+            118u8..=126u8 or 142u8 => .query { op: op, selector: self.sub()?, operand: self.expr(y)? },
+            135u8 or 140u8 or 141u8 => .unary { op: op, value: self.expr(x)? },
+            137u8
+            or 139u8 =>
+                .projection { op: op, subject: self.expr(x)?, variant: self.expr(self.word(0usize)?)?, field: self.expr(self.word(1usize)?)? },
+            138u8 => .entry { value: self.expr(x)?, field: self.expr(self.word(0usize)?)?, ty: self.expr(self.word(1usize)?)? },
+            143u8 => .publish { declaration: DeclId.new(x)?, captures: self.span(1usize, 2usize * self.count(0usize)?)? },
+            _ => .binary { op: op, left: self.expr(x)?, right: self.expr(y)? },
+        }
+    }
+}

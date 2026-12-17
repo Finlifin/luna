@@ -1,0 +1,222 @@
+use body_ids.{ExprId, LocalIdx, MatchPlanIdx, PatId, RawOp, WitnessIdx}
+use luna_base.{DeclId, ExtraSlice, SymId}
+use luna_pool.{RuntimeEnvId, TermId, TypeRef}
+use std.prelude.*;
+use view_reader.Reader;
+use view_types.{
+    AggregateExpr,
+    ArithmeticExpr,
+    CallExpr,
+    CaptureExpr,
+    CaptureIdx,
+    ClosureExpr,
+    ConstantExpr,
+    ControlExpr,
+    EffectExpr,
+    ErrorExpr,
+    LocalWriteExpr,
+    MemoryExpr,
+    QuoteExpr,
+    ReflectionExpr,
+    SpecExpr,
+    SpliceExpr,
+    TypeExpr,
+    WitnessCall,
+}
+
+impl:compound Reader {
+    fn call_witness(*self) -> ?WitnessCall {
+        let w = WitnessIdx.new(self.x.*)?;
+        return null while w.index() >= self.witnesses.*;
+        WitnessCall { witness: w, arguments: self.series(1usize, self.count(0usize)?)? }
+    }
+
+    fn args(*self, offset: usize, n: usize) -> ?ExtraSlice {
+        let range = self.span(offset, n * 2usize)?;
+        for j in 0usize..n {
+            let at = offset + j * 2usize;
+            let flags = self.word(at)?;
+            return null while (flags / 256u32).as(usize) >= n;
+            let _ = self.expr(self.word(at + 1usize)?)?;
+        }
+        range
+    }
+
+    fn call(*self) -> ?CallExpr {
+        let x = self.x.*;
+        let y = self.y.*;
+        self.op.raw.* match {
+            40u8 => {
+                let n = self.count(0usize)?;
+                let env = self.count(1usize)?;
+                let start = 3usize + 2usize * n;
+                .general {
+                    callee: self.expr(x)?,
+                    arguments: self.args(3usize, n)?,
+                    environments: self.span(start, env)?,
+                    bindings: self.span(start + env, self.count(2usize)?)?,
+                }
+            },
+            41u8 => .simple { callee: self.expr(x)?, arguments: self.series(1usize, self.count(0usize)?)? },
+            42u8 => {
+                let flag: ?u32 = if x == u32.MAX { null } else { x }
+                CallExpr.intrinsic {
+                    family: DeclId.new(self.word(0usize)?)?,
+                    variant: self.word(1usize)?,
+                    checked_op: flag,
+                    inputs: self.series(3usize, self.count(2usize)?)?,
+                }
+            },
+            43u8 => {
+                let n = self.count(5usize)?;
+                .dyn_cast {
+                    value: self.expr(x)?,
+                    iface: DeclId.new(self.word(0usize)?)?,
+                    subject: self.ty(2usize)?,
+                    by_pointer: self.word(4usize)? != 0u32,
+                    env_args: self.span(6usize, n)?,
+                    env_terms: self.span(6usize + n, n)?,
+                }
+            },
+            44u8 => {
+                let n = self.count(4usize)?;
+                .dyn_call {
+                    receiver: self.expr(x)?,
+                    iface: DeclId.new(self.word(0usize)?)?,
+                    member: DeclId.new(self.word(2usize)?)?,
+                    by_value: self.word(3usize)? != 0u32,
+                    arguments: self.args(6usize, n)?,
+                    bindings: self.span(6usize + 2usize * n, self.count(5usize)?)?,
+                }
+            },
+            57u8 => .function { decl: DeclId.new(x)?, arguments: y },
+            58u8 or 59u8 => {
+                let method = self.op.raw.* == 58u8;
+                let m: ?u32 = if method { self.word(2usize)? } else { null }
+                CallExpr.method {
+                    member: DeclId.new(x)?,
+                    iface: DeclId.new(self.word(0usize)?)?,
+                    subject: self.ty(if method { 3usize } else { 2usize })?,
+                    interface_arguments: self.word(1usize)?,
+                    method_arguments: m,
+                }
+            },
+            60u8 => {
+                let before = self.count(0usize)?;
+                let n = self.count(1usize)?;
+                .comptime_call {
+                    decl: DeclId.new(x)?,
+                    statements: self.series(3usize, before)?,
+                    arguments: self.series(3usize + before, n)?,
+                    observations: self.span(3usize + before + n, 2usize * self.count(2usize)?)?,
+                }
+            },
+            61u8 => .planned { decl: DeclId.new(x)?, has_plan: self.word(0usize)? != 0u32, arguments: self.nf_args(2usize, self.count(1usize)?)? },
+            _ => null,
+        }
+    }
+
+    fn error_op(*self) -> ?ErrorExpr {
+        let x = self.x.*;
+        return .convert { conversion: self.sub()?, value: self.expr(self.y.*)? } while self.op.raw.* == 20u8;
+        return .propagate(self.expr(x)?) while self.op.raw.* == 161u8;
+        for j in 0usize..2usize {
+            let index = 2usize * j;
+            let p = self.word(index)?;
+            let e = self.word(index + 1usize)?;
+            return null while p == u32.MAX != (e == u32.MAX);
+            if p != u32.MAX {
+                let _ = self.pat(p)?;
+                let _ = self.expr(e)?;
+            }
+        }
+        let n = self.count(4usize)?;
+        let range = self.span(5usize, n * 2usize)?;
+        for j in 0usize..n {
+            let _ = TermId.from_raw(self.word(5usize + j * 2usize)?)?;
+            let plan = self.word(6usize + j * 2usize)?;
+            return null while plan != u32.MAX and plan.as(usize) >= self.plans.*;
+        }
+        .handle {
+            value: self.expr(x)?,
+            pre: self.pat(self.word(0usize)?),
+            before: self.expr(self.word(1usize)?),
+            post: self.pat(self.word(2usize)?),
+            after: self.expr(self.word(3usize)?),
+            handlers: range,
+        }
+    }
+
+    fn effect_op(*self) -> ?EffectExpr {
+        let x = self.x.*;
+        self.op.raw.* match {
+            21u8 => .resume_with(self.expr(x)?),
+            22u8 => .computation { body: self.expr(x)?, effects: self.span(1usize, 2usize * self.count(0usize)?)? },
+            23u8 => .run { computation: self.expr(x)?, slots: self.span(1usize, self.count(0usize)?)? },
+            24u8 =>
+                .request {
+                    abi: x'bitvec[0..8].as(u8),
+                    allowed_index: x'bitvec[8..32].as(u32),
+                    operation: DeclId.new(self.word(0usize)?)?,
+                    operation_arguments: self.word(1usize)?,
+                    signature: self.ty(2usize)?,
+                    arguments: self.series(5usize, self.count(4usize)?)?,
+                },
+            25u8 => {
+                let n = self.count(0usize)?;
+                var offset = 2usize;
+                for j in 0usize..n {
+                    let _ = DeclId.new(self.word(offset)?)?;
+                    let _ = self.ty(offset + 4usize)?;
+                    offset += 7usize + 3usize * self.count(offset + 6usize)?;
+                }
+                .handle {
+                    computation: self.expr(x)?,
+                    handlers: self.span(2usize, offset - 2usize)?,
+                    outer: self.span(offset, self.count(1usize)? * 2usize)?,
+                }
+            },
+            163u8 => .propagate(self.expr(x)?),
+            167u8 => .async_op(self.expr(x)?),
+            _ => null,
+        }
+    }
+
+    fn closure(*self) -> ?ClosureExpr {
+        let args = self.count(0usize)?;
+        let captured = self.count(1usize)?;
+        let parameters = self.span(2usize, args)?;
+        let captures = self.span(2usize + args, captured * 4usize)?;
+        for j in 0usize..args {
+            let _ = self.local(self.word(2usize + j)?)?;
+        }
+        for j in 0usize..captured {
+            let at = 2usize + args + j * 4usize;
+            let _ = self.local(self.word(at)?)?;
+            let _ = self.ty(at + 1usize)?;
+            let init = self.word(at + 3usize)?;
+            return null while init != u32.MAX and self.expr(init).is_none();
+        }
+        ClosureExpr { body: self.expr(self.x.*)?, parameters: parameters, captures: captures }
+    }
+
+    fn ports(*self) -> ?ExtraSlice {
+        let n = self.count(0usize)?;
+        let span = self.span(1usize, n * 2usize)?;
+        for j in 0usize..n {
+            let _ = SymId.new(self.word(1usize + 2usize * j)?)?;
+            let l = self.word(2usize + 2usize * j)?;
+            return null while l != u32.MAX and self.local(l).is_none();
+        }
+        span
+    }
+
+    fn quote_op(*self) -> ?QuoteExpr {
+        return null while self.x.* == u32.MAX;
+        QuoteExpr { fragment: self.x.*, ports: self.ports()? }
+    }
+
+    fn splice(*self) -> ?SpliceExpr {
+        SpliceExpr { code: self.expr(self.x.*)?, ports: self.ports()? }
+    }
+}

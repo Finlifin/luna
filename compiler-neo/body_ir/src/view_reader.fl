@@ -1,0 +1,187 @@
+use body_ids.{ExprId, LocalIdx, MatchPlanIdx, PatId, RawOp, WitnessIdx}
+use luna_base.{DeclId, ExtraSlice, SymId}
+use luna_pool.{RuntimeEnvId, TermId, TypeRef}
+use std.prelude.*;
+use view_types.{
+    AggregateExpr,
+    ArithmeticExpr,
+    CallExpr,
+    CaptureExpr,
+    CaptureIdx,
+    ClosureExpr,
+    ConstantExpr,
+    ControlExpr,
+    EffectExpr,
+    ErrorExpr,
+    LocalWriteExpr,
+    MemoryExpr,
+    QuoteExpr,
+    ReflectionExpr,
+    SpecExpr,
+    SpliceExpr,
+    TypeExpr,
+    WitnessCall,
+}
+
+struct Reader {
+    op: RawOp,
+    x: u32,
+    y: u32,
+    at: usize,
+    extra: Slice<u32>,
+    exprs: usize,
+    locals: usize,
+    patterns: usize,
+    plans: usize,
+    witnesses: usize,
+
+    impl use @view_effects.compound;
+    impl use @view_values.values;
+    impl use @view_types_extra.forms;
+}
+
+derive Clone, Copy for Reader;
+
+impl Reader {
+    fn expr(*self, raw: u32) -> ?ExprId {
+        return null while raw.as(usize) >= self.exprs.*;
+        ExprId.new(raw)
+    }
+
+    fn local(*self, raw: u32) -> ?LocalIdx {
+        return null while raw.as(usize) >= self.locals.*;
+        LocalIdx.new(raw)
+    }
+
+    fn pat(*self, raw: u32) -> ?PatId {
+        return null while raw.as(usize) >= self.patterns.*;
+        PatId.new(raw)
+    }
+
+    fn word(*self, offset: usize) -> ?u32 {
+        let data = self.extra.*;
+        let at = self.at.* + offset;
+        return null while at >= data.len();
+        data[at].*
+    }
+
+    fn count(*self, offset: usize) -> ?usize {
+        let n = self.word(offset)?;
+        n.as(usize)
+    }
+
+    fn ty(*self, offset: usize) -> ?TypeRef {
+        let core = TermId.from_raw(self.word(offset)?)?;
+        let env = RuntimeEnvId.new(self.word(offset + 1usize)?)?;
+        TypeRef.with_env(core, env)
+    }
+
+    fn sub(*self) -> ?u8 {
+        return null while self.x.* > 255u32;
+        self.x.*.as(u8)
+    }
+
+    fn span(*self, offset: usize, n: usize) -> ?ExtraSlice {
+        let start = self.at.* + offset;
+        return null while start > u32.MAX.as(usize) or n > u32.MAX.as(usize) or start + n > self.extra.*.len();
+        ExtraSlice.new(start.as(u32), n.as(u32))
+    }
+
+    fn series(*self, offset: usize, n: usize) -> ?ExtraSlice {
+        let range = self.span(offset, n)?;
+        for j in 0usize..n {
+            let _ = self.expr(self.word(offset + j)?)?;
+        }
+        range
+    }
+
+    fn constant(*self) -> ?ConstantExpr {
+        let x = self.x.*;
+        let y = self.y.*;
+        let bits = (y'bitvec ++ x'bitvec).as(u64);
+        self.op.raw.* match {
+            1u8 if bits < 2u64 => .boolean(x == 1u32),
+            2u8 if bits <= 0x10ffffu64 and (x < 0xd800u32 or x > 0xdfffu32) => .character(x),
+            3u8..=6u8 => .float_bits { op: self.op.*, bits: bits },
+            7u8 => .signed(bits'bitvec.as(i64)),
+            8u8 => .unsigned(bits),
+            9u8 => .text(SymId.new(x)?),
+            10u8 => .symbol(SymId.new(x)?),
+            11u8 => .term(TermId.from_raw(x)?),
+            12u8 => .pending { flags: self.sub()?, spelling: SymId.new(y)? },
+            14u8 => .function(DeclId.new(x)?),
+            15u8..=17u8 => .typed { op: self.op.*, value: TypeRef.with_env(TermId.from_raw(x)?, RuntimeEnvId.new(y)?) },
+            18u8 => .present(self.expr(x)?),
+            19u8 => .absent,
+            _ => null,
+        }
+    }
+
+    fn local_read(*self) -> ?LocalIdx = self.local(self.x.*);
+
+    fn local_write(*self) -> ?LocalWriteExpr {
+        let x = self.x.*;
+        let y = self.y.*;
+        self.op.raw.* match {
+            28u8 => .bind { local: self.local(x)?, value: self.expr(y)? },
+            29u8 => {
+                let g = self.word(1usize)?;
+                let other = self.word(2usize)?;
+                return null while g != u32.MAX and self.expr(g).is_none();
+                return null while other != u32.MAX and self.expr(other).is_none();
+                .pattern { pattern: self.pat(x)?, value: self.expr(self.word(0usize)?)?, guard: self.expr(g), otherwise: self.expr(other) }
+            },
+            30u8 => .assign { local: self.local(x)?, value: self.expr(y)? },
+            31u8 => .place { local: self.local(self.word(0usize)?)?, fields: self.span(2usize, 2usize * self.count(1usize)?)?, value: self.expr(x)? },
+            _ => null,
+        }
+    }
+
+    fn capture(*self) -> ?CaptureExpr {
+        return null while self.x.* == u32.MAX;
+        let key = CaptureIdx { index: self.x.* }
+        return .load(key) while self.op.raw.* == 156u8;
+        .store { capture: key, value: self.expr(self.y.*)? }
+    }
+
+    fn control_flow(*self) -> ?ControlExpr {
+        let x = self.x.*;
+        let y = self.y.*;
+        let op = self.op.*;
+        op.raw match {
+            26u8 or 27u8 => {
+                return null while x != u32.MAX and self.expr(x).is_none();
+                .block { op: op, statements: self.series(1usize, self.count(0usize)?)?, result: self.expr(x) }
+            },
+            32u8 => {
+                let no = self.word(1usize)?;
+                return null while no != u32.MAX and self.expr(no).is_none();
+                .branch { condition: self.expr(x)?, yes: self.expr(self.word(0usize)?)?, no: self.expr(no) }
+            },
+            33u8 => {
+                let p = MatchPlanIdx.new(self.word(0usize)?)?;
+                return null while p.index() >= self.plans.*;
+                let arms = self.span(2usize, 3usize * self.count(1usize)?)?;
+                .select_arm { scrutinee: self.expr(x)?, plan: p, arms: arms }
+            },
+            34u8 => .cycle { label: self.local(x)?, body: self.expr(y)? },
+            35u8 => {
+                var value: ?ExprId = null;
+                if y != 0u32 {
+                    value = self.expr(y - 1u32)?;
+                }
+                .leave { label: self.local(x)?, value: value }
+            },
+            36u8 => .repeat(self.local(x)?),
+            37u8 => {
+                return null while x != u32.MAX and self.expr(x).is_none();
+                .ret(self.expr(x))
+            },
+            38u8 or 39u8 or 166u8 => .scope { op: op, child: self.expr(x)? },
+            _ => null,
+        }
+    }
+
+    fn take_view(*self) -> ?ExprId = self.expr(self.x.*);
+    fn residual(*self) -> ?ExprId = self.expr(self.x.*);
+}

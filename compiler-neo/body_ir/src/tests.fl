@@ -34,9 +34,13 @@ test body_ir_niches_lazy_env_and_pattern_view {
     std.panic.assert_eq(col.get(1usize), TypeRef.with_env(TermId.TY_U8, env1));
 
     -- StableVariantPatternView over BodyIr
-    var body = BodyIr<>.new(DeclId.new(1u32).unwrap());
-    let l0 = LocalIdx.new(3u32).unwrap();
-    let e = body.push_expr(RawOp.LOCAL_READ, l0.raw_u32().as(u64), TypeRef.pure_core(TermId.TY_I32), ItemRelSpan.SYNTHETIC);
+    var builder = BodyIrBuilder<>.new(owner());
+    let l0 =
+        builder
+            .push_local(LocalMeta { name: SymId.EMPTY, ty: num(), is_mutable: false, is_env_param: false, is_comptime: false, is_param: true })
+            .unwrap();
+    let e = builder.local_read(l0).unwrap();
+    let body = builder.finish(e).unwrap();
     let view = BodyExprView<.body = body.ref> { id: e }
     let ok = view match {
         .local_read(idx) => idx == l0,
@@ -159,7 +163,7 @@ test transactions_restore_all_rows {
         .panic
         .assert(
             witness_view match {
-                .call_witness(id) => id == slot,
+                .call_witness(call) => call.witness == slot and call.arguments.len == 2u32,
                 _ => false,
             },
         );
@@ -241,7 +245,13 @@ test arena_builder_and_view {
         .panic
         .assert(
             view match {
-                .arithmetic(x) => x.op == RawOp.INT_ADD and x.low() == first.raw_u32() and x.high() == second.raw_u32(),
+                .arithmetic(
+                    payload,
+                ) =>
+                    payload match {
+                        .binary { op, left, right } => op == RawOp.INT_ADD and left == first and right == second,
+                        _ => false,
+                    },
                 _ => false,
             },
         );
@@ -407,7 +417,27 @@ test typed_packets_validate_ids_and_relocate_cold_references {
         .panic
         .assert(
             view match {
-                .effect_op(x) => x.low() == 2u32 and x.high() == 0u32,
+                .effect_op(
+                    payload,
+                ) =>
+                    payload match {
+                        .request {
+                            abi,
+                            allowed_index,
+                            operation,
+                            operation_arguments,
+                            signature,
+                            arguments,
+                        } =>
+                            abi == 2u8
+                                and allowed_index == 0u32
+                                and operation == owner()
+                                and operation_arguments == 0u32
+                                and signature == open_ty()
+                                and arguments.start == 5u32
+                                and arguments.len == 1u32,
+                        _ => false,
+                    },
                 _ => false,
             },
         );
@@ -562,5 +592,158 @@ test direct_passing_does_not_require_a_captured_continuation {
         let req = b.packet_expr(RawOp.EFFECT_REQUEST, .word(abi), args.as_slice(), num()).unwrap();
         let body = b.finish(req).unwrap();
         std.panic.assert_eq(body.flags.has_capturing_effect, abi == 2u32 or abi == 3u32);
+    }
+}
+
+struct ResidentWords {
+    words: Vec<u32>,
+}
+
+impl BodyWordSink for ResidentWords {
+    assoc Err: Type = BodyErr;
+
+    fn put(*self, word: u32) -> !BodyErr void {
+        self.words.push(word);
+    }
+
+    fn put_term(*self, term: TermId) -> !BodyErr void = self.put(term.raw_u32());
+    fn put_decl(*self, decl: DeclId) -> !BodyErr void = self.put(decl.raw_u32());
+    fn put_env(*self, env: RuntimeEnvId) -> !BodyErr void = self.put(env.raw_u32());
+}
+
+test hot_and_frozen_views_decode_typed_packets {
+    var b = BodyIrBuilder<>.new(owner());
+    let arg =
+        b.push_local(LocalMeta { name: SymId.EMPTY, ty: num(), is_mutable: false, is_env_param: false, is_comptime: true, is_param: true }).unwrap();
+    let x = b.local_read(arg).unwrap();
+    let add = b.binary(RawOp.INT_ADD, x, x, num()).unwrap();
+    let yes = b.push_expr(RawOp.LIT_BOOL, 1u64, TypeRef.pure_core(TermId.TY_BOOL));
+    let pair = [BodyOperand.expr(add), .expr(x)];
+    let branch = b.packet_expr(RawOp.IF, .expr(yes), pair.as_slice(), num()).unwrap();
+    let params = [BodyOperand.word(1u32), .word(0u32), .local(arg)];
+    let closure = b.packet_expr(RawOp.CLOSURE, .expr(branch), params.as_slice(), num()).unwrap();
+    let args = [x];
+    let call = b.call(closure, args.as_slice(), num()).unwrap();
+    let fields = b.packet_expr(RawOp.ARRAY, .word(2u32), pair.as_slice(), num()).unwrap();
+    let pkt = [BodyOperand.decl(owner()), .word(0u32), .ty(open_ty()), .word(1u32), .expr(call)];
+    let req = b.packet_expr(RawOp.EFFECT_REQUEST, .word(258u32), pkt.as_slice(), num()).unwrap();
+    let ir = b.finish(req).unwrap();
+    let body = ir.ref;
+    var sink = ResidentWords { words: Vec<u32>.new() }
+    body.write_words(sink.ref).unwrap();
+    let words = sink.words.as_slice();
+    let active = BodyExprView<.body = body> { id: branch }
+    let loaded = views.FrozenBodyExprView.from_words(words, branch).unwrap();
+    let expected = view_types.ControlExpr.branch { condition: yes, yes: add, no: x }
+    std
+        .panic
+        .assert(
+            active match {
+                .control_flow(v) => v == expected,
+                _ => false,
+            },
+        );
+    std
+        .panic
+        .assert(
+            loaded match {
+                .control_flow(v) => v == expected,
+                _ => false,
+            },
+        );
+    let sum = views.FrozenBodyExprView.from_words(words, add).unwrap();
+    std
+        .panic
+        .assert(
+            sum match {
+                .arithmetic(v) => v == view_types.ArithmeticExpr.binary { op: RawOp.INT_ADD, left: x, right: x },
+                _ => false,
+            },
+        );
+    let invocation = views.FrozenBodyExprView.from_words(words, call).unwrap();
+    std
+        .panic
+        .assert(
+            invocation match {
+                .call(
+                    v,
+                ) =>
+                    v match {
+                        .simple {
+                            callee,
+                            arguments,
+                        } => callee == closure and arguments.len == 1u32 and body.extra_slice()[arguments.start_usize()].* == x.raw_u32(),
+                        _ => false,
+                    },
+                _ => false,
+            },
+        );
+    let fnval = views.FrozenBodyExprView.from_words(words, closure).unwrap();
+    std
+        .panic
+        .assert(
+            fnval match {
+                .closure(v) => v.body == branch and v.parameters.len == 1u32 and v.captures.is_empty(),
+                _ => false,
+            },
+        );
+    let array = views.FrozenBodyExprView.from_words(words, fields).unwrap();
+    std
+        .panic
+        .assert(
+            array match {
+                .aggregate(
+                    v,
+                ) =>
+                    v match {
+                        .sequence { op, items } => op == RawOp.ARRAY and items.len == 2u32,
+                        _ => false,
+                    },
+                _ => false,
+            },
+        );
+    let request = views.FrozenBodyExprView.from_words(words, req).unwrap();
+    std
+        .panic
+        .assert(
+            request match {
+                .effect_op(
+                    v,
+                ) =>
+                    v match {
+                        .request {
+                            abi,
+                            allowed_index,
+                            operation,
+                            operation_arguments,
+                            signature,
+                            arguments,
+                        } => abi == 2u8 and allowed_index == 1u32 and operation == owner() and signature == open_ty() and arguments.len == 1u32,
+                        _ => false,
+                    },
+                _ => false,
+            },
+        );
+    std.panic.assert(views.FrozenBodyExprView.from_words(words.slice(0usize, words.len() - 1usize).unwrap(), req).is_none());
+}
+
+test view_rejects_invalid_ids_and_truncated_packets {
+    var b = BodyIrBuilder<>.new(owner());
+    let x = b.push_expr(RawOp.LOCAL_READ, 1u64, num());
+    let broken = b.push_expr(RawOp.IF, pack2(x.raw_u32(), 0u32), num());
+    let invalid = b.push_expr(RawOp.INT_ADD, pack2(x.raw_u32(), u32.MAX), num());
+    let dangling = b.push_expr(RawOp.CALL_TRAIT_WITNESS, 0u64, num());
+    let body = b.body.ref;
+    let ids = [x, broken, invalid, dangling];
+    for j in 0usize..ids.len() {
+        let v = BodyExprView<.body = body> { id: ids[j].* }
+        std
+            .panic
+            .assert(
+                v match {
+                    .invalid => true,
+                    _ => false,
+                },
+            );
     }
 }

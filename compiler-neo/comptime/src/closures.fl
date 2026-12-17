@@ -16,15 +16,20 @@ use tier0.{Loop, Walk}
 use val.ComptimeVal;
 
 impl:closures Walk<A, a> where A :- Allocator, quote a: lift *A {
-    fn closure(*self, inst: Inst) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
-        let start = inst.y.as(usize);
-        let params = self.extra(start)!;
-        let captures = self.extra(start + 1usize)!;
-        let mutables = start + 2usize + params.as(usize);
+    fn closure(
+        *self,
+        inst: Inst,
+        parameters: luna_base.ExtraSlice,
+        caps: luna_base.ExtraSlice,
+    ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
+        let start = parameters.start_usize();
+        let params = parameters.len;
+        let captures = caps.len / 4u32;
+        let mutables = caps.start_usize();
         var tail = Vec<u32>.new();
         tail.push(self.body.*.owner.*.raw_u32());
         for i in 0usize..params.as(usize) {
-            tail.push(self.extra(start + 2usize + i)!);
+            tail.push(self.extra(start + i)!);
         }
         for i in 0usize..captures.as(usize) {
             let at = mutables + 4usize * i;
