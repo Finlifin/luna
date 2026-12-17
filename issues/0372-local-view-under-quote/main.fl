@@ -1,0 +1,33 @@
+use std.prelude.*;
+
+struct Read where quote source: *u32 {
+    offset: u32,
+}
+
+enum FieldTag {
+    value,
+}
+
+derive Clone, Copy, Eq for FieldTag;
+
+impl VariantPatternView for Read<source> where quote source: *u32 {
+    assoc Tag: Type = FieldTag;
+    assoc View: pure comptime fn(Symbol) -> Type = |t: Symbol| -> Type { u32 }
+
+    fn variant_pattern_view_tag(*self) -> FieldTag = .value;
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) = source.* + self.offset.*;
+}
+
+fn read(source: *u32) -> u32 where quote increment: *u32 {
+    let v = Read<source> { offset: increment.* }
+    v match {
+        .value(n) => n,
+        _ => 0u32,
+    }
+}
+
+test project {
+    var a = 40u32;
+    var b = 2u32;
+    std.panic.assert_eq(read<b.ref>(a.ref), 42u32);
+}
