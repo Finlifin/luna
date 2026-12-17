@@ -40,6 +40,7 @@ struct Layout where A :- Allocator, quote alloc: lift *A {
     prev_public: bool = false,
     after_attribute: bool = false,
     off_start: ?u64 = null,
+    off_depth: usize = 0usize,
     after_comment: bool = false,
 
     impl use @comments.render_trivia;
@@ -84,7 +85,11 @@ impl Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
     }
 
     fn enter(*self, frame: Frame) -> ![AllocErr, FormatErr] void {
-        self.stack.try_push(Block { scope: self.scope.*, indent: self.indent.*, frame: self.frame.*, clauses: self.clauses.* })!;
+        -- A disabled interval has one owner. Its end must never be
+        -- undone by popping an inner frame after an explicit .on.
+        var saved = self.scope.*;
+        saved.off = false;
+        self.stack.try_push(Block { scope: saved, indent: self.indent.*, frame: self.frame.*, clauses: self.clauses.* })!;
         if frame.breaks() {
             self.indent.* = self.nested_indent()!;
         }
@@ -116,7 +121,7 @@ impl Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
         let frame = self.frame.*;
         let between = is_open(prev.token) or is_close(kind);
         when {
-            self.after_comment.* => .space,
+            self.after_comment.* and self.lines.current.*.is_none() => .tight,
             mark.top and mark.import and self.prev_import.* and self.prev_public.* == (kind == TokenKind.kw_pub) => .line,
             mark.top and mark.constant and self.prev_constant.* => self.line_gap(mark),
             mark.top => .paragraph,
@@ -140,6 +145,7 @@ impl Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
             prev.token == TokenKind.kw_where and self.clauses.* => .line,
             kind == TokenKind.punct_lbrace and self.clauses.* and not mark.compact => .line,
             self.after_block.* and not follows_block(kind) => .line,
+            self.after_comment.* => .space,
             else => prev.before(edge, self.last_end.* == self.start(i)),
         }
     }
@@ -210,9 +216,43 @@ impl Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
         self.trivia(self.pieces.*.slice(mark.leading, mark.trailing).unwrap())
     }
 
+    -- Track delimiters while copying source. An explicit .on may occur
+    -- inside an inner block, before the matching closing delimiter.
+    fn disabled_token(*self, i: usize, mark: Mark) -> ![AllocErr, FormatErr] usize {
+        if mark.context_open or is_open(mark.kind) {
+            self.enter(groups.frame(mark, self.scope.style.*, 0usize))!;
+        }
+        if mark.context_close or is_close(mark.kind) {
+            self.leave()!;
+            self.scope.off.* = true;
+        }
+        self.last.* = mark.edge(self.after_dot());
+        self.last_end.* = self.end(i);
+        i
+    }
+
+    fn resume_at_brace(*self, i: usize) -> ![AllocErr, FormatErr] void {
+        let start = self.off_start.*.unwrap();
+        let end = self.start(i);
+        let raw = self.slice(start, end);
+        let (_, tail) = raw.rsplit_once("\n").unwrap_or(("", raw));
+        if tail.trim().is_empty() {
+            self.lines.raw(self.slice(start, end - tail.byte_length()))!;
+        } else {
+            self.lines.raw(raw)!;
+            self.lines.output.try_push_str(self.lines.newline())!;
+        }
+        self.off_start.* = null;
+        self.scope.off.* = false;
+    }
+
     fn single(*self, i: usize) -> ![AllocErr, FormatErr] usize {
-        return i + 1usize while self.scope.off.* or self.kind(i).is_eof();
-        let end = self.print_token(i)!;
+        return i + 1usize while self.kind(i).is_eof();
+        let mark = self.mark(i);
+        if self.scope.off.* and mark.kind == TokenKind.punct_rbrace and self.stack.len() <= self.off_depth.* {
+            self.resume_at_brace(i)!;
+        }
+        let end = if self.scope.off.* { self.disabled_token(i, mark)! } else { self.print_token(i)! }
         let last = self.mark(end);
         self.trivia(self.pieces.*.slice(last.trailing, last.after).unwrap())!;
         end + 1usize

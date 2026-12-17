@@ -217,3 +217,24 @@ test compound_initializer_and_statement_arm {
     std.panic.assert(text.contains("false => {\n            state = 1;\n        },"));
     std.panic.assert(text.contains("true => { state },"));
 }
+
+test comments_keep_statement_and_item_boundaries {
+    let t = formatted("fn f(){let x=1; {- c -}\nlet y=2;} {- tail -}\nfn g(){}");
+    std.panic.assert(t.contains("let x = 1; {- c -}\n    let y = 2;"));
+    std.panic.assert(t.contains("} {- tail -}\n\nfn g() {}"));
+    let u = formatted("pub use .abi;\nuse .something;");
+    std.panic.assert(u.contains("pub use .abi;"));
+    std.panic.assert(u.contains("use .something;"));
+}
+
+test disabled_region_ends_at_its_own_brace {
+    let t = formatted("fn f() { --% .off\n let   x = 1;\n if true { call(  x ); }\n  }\nfn g(a:u32)->u32{a}");
+    std.panic.assert(t.contains("\n let   x = 1;\n if true { call(  x ); }\n}\n\nfn g(a: u32) -> u32 {"));
+    let r = formatted("fn f(){\n--% .off\n if true {\n--% .on\nlet y=2;\n}\nlet z=3;}");
+    std.panic.assert(r.contains(" if true {\n--% .on\n        let y = 2;\n    }\n    let z = 3;"));
+}
+
+test separated_generic_closers_balance_frames {
+    let text = formatted("pure comptime fn Head<\nT: Type\n> -> Type = Wrap<\nT\n> ; fn g(){a > b}");
+    std.panic.assert(text.contains("fn g() {\n    a > b\n}"));
+}

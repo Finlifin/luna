@@ -178,6 +178,15 @@ fn plan(
             }
         }
     }
+
+    -- A single separated angle may close an NF head, pattern or
+    -- application. Keep its original spacing class in the fingerprint.
+    for i in 0usize..marks.len() {
+        let m = marks.get_ref(i).unwrap();
+        if m.kind.* == TokenKind.sep_gt and not m.binary.* and m.end_byte.* - m.start_byte.* == 1u32 {
+            m.context_close.* = true;
+        }
+    }
     let items = tree.top_levels();
     for i in 0usize..items.len() {
         let item = items[i].*;
