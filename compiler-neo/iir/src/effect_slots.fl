@@ -1,0 +1,90 @@
+{-
+    Handler records are variable-sized. The provider points into the
+    instruction's own cold packet. Guards and bodies are operand indices
+    after the computation, never expression ids in a released BodyIr.
+-}
+use luna_base.{DeclId, ExtraSlice}
+use luna_body_ir.{PatId, RawPatOp}
+use luna_pool.{RuntimeEnvId, TermId, TypeRef}
+use payloads.{EffectAbi, Handler}
+use std.mem.Allocator;
+use std.prelude.*;
+use unit.{IirInstId, IirUnit}
+
+pub struct EffectSlot {
+    pub operation: DeclId,
+    pub operation_arguments: u32,
+    pub abi: EffectAbi,
+    pub fallback: ?u32,
+    pub signature: TypeRef,
+    pub arms: ExtraSlice,
+}
+
+derive Clone, Copy, Eq, Debug for EffectSlot;
+
+pub struct EffectArm {
+    pub pattern: PatId,
+    pub guard: ?IirInstId,
+    pub body: IirInstId,
+}
+
+derive Clone, Copy, Eq, Debug for EffectArm;
+
+impl:slots IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn handler_slot(*self, handler: Handler, index: usize) -> ?EffectSlot {
+        let words = handler.slots;
+        return null while words.len < 2u32 or words.end_usize() > self.extra.len();
+        let start = words.start_usize();
+        let count = self.extra.get(start)?.as(usize);
+        let forwarded = self.extra.get(start + 1usize)?.as(usize);
+        return null while index >= count or count * 7usize + forwarded * 2usize + 2usize > words.len_usize();
+        let end = words.end_usize() - forwarded * 2usize;
+        var at = start + 2usize;
+        for j in 0usize..count {
+            return null while at + 7usize > end;
+            let n = self.extra.get(at + 6usize)?.as(usize);
+            let next = at + 7usize + n * 3usize;
+            return null while next > end or (j + 1usize == count and next != end);
+            if index == j {
+                let decl = DeclId.new(self.extra.get(at)?)?;
+                let abi = EffectAbi.decode(self.extra.get(at + 2usize)?)?;
+                let fallback = self.extra.get(at + 3usize)?;
+                let core = TermId.from_raw(self.extra.get(at + 4usize)?)?;
+                let env = RuntimeEnvId.new(self.extra.get(at + 5usize)?)?;
+                return EffectSlot {
+                    operation: decl,
+                    operation_arguments: self.extra.get(at + 1usize)?,
+                    abi: abi,
+                    fallback: if fallback == u32.MAX { null } else { fallback },
+                    signature: TypeRef.with_env(core, env),
+                    arms: ExtraSlice.new((at + 7usize).as(u32), (3usize * n).as(u32))?,
+                }
+            }
+            at = next;
+        }
+        null
+    }
+
+    pub fn handler_arm(*self, handler: Handler, slot: EffectSlot, index: usize) -> ?EffectArm {
+        let section = slot.arms;
+        return null while index >= section.len_usize() / 3usize or section.end_usize() > self.extra.len();
+        let at = section.start_usize() + 3usize * index;
+        let pat = PatId.new(self.extra.get(at)?)?;
+        return null while pat.index() >= self.patterns.hot.len();
+        let branch = self.extra.get(at + 2usize)?;
+        let check_index = self.extra.get(at + 1usize)?;
+        return null while branch == 0u32 or check_index == 0u32;
+        var condition: ?IirInstId = null;
+        if check_index != u32.MAX {
+            condition = self.input(handler.handlers, check_index.as(usize) - 1usize)?;
+        }
+        EffectArm { pattern: pat, guard: condition, body: self.input(handler.handlers, branch.as(usize) - 1usize)? }
+    }
+
+    fn matches_nullary(*self, pattern: PatId) -> bool {
+        let op? = self.patterns.hot.col_get(.op, pattern.index()) else { return false; }
+        return true while op == RawPatOp.WILD or op == RawPatOp.UNIT;
+        let data = self.patterns.hot.col_get(.data, pattern.index()).unwrap();
+        op == RawPatOp.TUPLE and data'bitvec[0..32].as(u32) == 0u32
+    }
+}

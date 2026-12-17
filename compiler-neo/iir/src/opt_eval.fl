@@ -31,15 +31,37 @@ fn logical_width(pool: *SemanticPool<>, ty: TermId) -> ?u32 {
 fn only_handler(unit: *IirUnit<.A = A, .allocator = alloc>, h: Handler) -> ?IirInstId where A :- Allocator, quote alloc: lift *A {
     -- One unguarded nullary arm, no forwarded slots, no continuation.
     return null while h.handlers.len() != 1usize or h.slots.len != 12u32;
-    let m = h.slots.start_usize();
-    let words = unit.extra_slice();
-    return null while words[m].* != 1u32 or words[m + 1usize].* != 0u32 or words[m + 8usize].* != 1u32 or words[m + 10usize].* != u32.MAX;
-    let head = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: h.computation }
-    let .effect_request(req) = head else { return null; }
-    return null while not req.arguments.is_empty() or req.operation.raw_u32() != words[m + 2usize].*;
-    let abi = words[m + 4usize].*;
-    return null while abi > 1u32 or abi == 1u32 != (req.abi == .direct_passing) or req.abi == .capturing or req.abi == .async_request;
-    unit.input(h.handlers, 0usize)
+    let slot = unit.handler_slot(h, 0usize)?;
+    let arm = unit.handler_arm(h, slot, 0usize)?;
+    return null while slot.abi == .capturing
+        or slot.abi == .async_request
+        or slot.fallback.is_some()
+        or arm.guard.is_some()
+        or not unit.matches_nullary(arm.pattern);
+    var operand = h.computation;
+    for _ in 0usize..32usize {
+        let head = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: operand }
+        head match {
+            .effect_computation(c) => {
+                let start = c.slots.start_usize();
+                return null while c.slots.len != 2u32
+                    or unit.extra.get(start) != slot.operation.raw_u32()
+                    or unit.extra.get(start + 1usize) != slot.operation_arguments;
+                operand = c.computation;
+            },
+            .block(block) if block.has_result and block.statements.len() == 1usize => operand = unit.input(block.statements, 0usize)?,
+            .effect_request(req) => {
+                return null while not req.arguments.is_empty()
+                    or req.operation != slot.operation
+                    or req.operation_arguments != slot.operation_arguments
+                    or req.abi != slot.abi
+                    or req.signature != slot.signature;
+                return arm.body;
+            },
+            _ => return null,
+        }
+    }
+    null
 }
 
 pub fn evaluate(

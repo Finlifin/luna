@@ -51,3 +51,4 @@ pub use lower.lower_body;
 pub use mono.{Instance, MonoErr, MonoQueue}
 use lower_tests;
 pub use dispatch.{BranchDecision, IirDecision, TagTarget}
+pub use effect_slots.{EffectArm, EffectSlot}

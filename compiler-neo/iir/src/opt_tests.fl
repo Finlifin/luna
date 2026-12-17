@@ -2,7 +2,8 @@
     Independent baselines check the semantics retained by each pass,
     including failed recognition and a second no-change iteration.
 -}
-use luna_body_ir.RawOp;
+use luna_base.DeclId;
+use luna_body_ir.{PatHotRow, RawOp, RawPatOp}
 use luna_pool.{RawTermTag, RuntimeEnvId, SemanticPool, TermId, TypeId, TypeRef}
 use opt_bitvec.fold_bitvec;
 use opt_eval.evaluate;
@@ -28,16 +29,26 @@ test direct_effect_inlining_and_capturing_boundary {
     var pool = SemanticPool<>.new();
     let ty = TypeId.from_term(pool.ref, TermId.TY_U32).unwrap();
     var ir = empty(ty);
-    let direct = [7u32, 1u32];
-    let capturing = [7u32, 2u32];
+    ir.patterns.hot.push(PatHotRow { op: RawPatOp.TUPLE, data: 0u64 });
+    ir.patterns.spans.push(origin());
+    let function = [ty.term().raw_u32(), 0u32];
+    let sig = pool.intern(RawTermTag.FUNCTION, 0u32, function.as_slice()).raw_u32();
+    let direct = [7u32, 1u32, 0u32, 0u32, sig, 0u32];
+    let capturing = [7u32, 2u32, 0u32, 0u32, sig, 0u32];
     let req = emit(ir.ref, RawIirOp.EFFECT_REQUEST, Slice<IirInstId>.empty(), direct.as_slice(), ty);
     let suspend = emit(ir.ref, RawIirOp.EFFECT_REQUEST, Slice<IirInstId>.empty(), capturing.as_slice(), ty);
     let arm = literal(ir.ref, RawIirOp.LIT_U64, 42u64, ty);
-    let slots = [1u32, 0u32, 7u32, 0u32, 1u32, u32.MAX, 0u32, 0u32, 1u32, 0u32, u32.MAX, 1u32];
-    let first = [req, arm];
+    let slots = [1u32, 0u32, 7u32, 0u32, 1u32, u32.MAX, sig, 0u32, 1u32, 0u32, u32.MAX, 1u32];
+    let boundary = [1u32, 0u32, 7u32, 0u32, 2u32, u32.MAX, sig, 0u32, 1u32, 0u32, u32.MAX, 1u32];
+    let row = [7u32, 0u32];
+    let target = pool.effect_result(ty.term(), DeclId.new(7u32).unwrap(), Slice<TermId>.empty());
+    let computation = TypeId.from_term(pool.ref, target).unwrap();
+    let body = [req];
+    let child = emit(ir.ref, RawIirOp.EFFECT_COMPUTATION, body.as_slice(), row.as_slice(), computation);
+    let first = [child, arm];
     let second = [suspend, arm];
     let id = emit(ir.ref, RawIirOp.EFFECT_HANDLE, first.as_slice(), slots.as_slice(), ty);
-    let untouched = emit(ir.ref, RawIirOp.EFFECT_HANDLE, second.as_slice(), slots.as_slice(), ty);
+    let untouched = emit(ir.ref, RawIirOp.EFFECT_HANDLE, second.as_slice(), boundary.as_slice(), ty);
     ir.root = id;
     let before = evaluate(ir.ref, pool.ref, id).unwrap();
     std.panic.assert_eq(before.value, 42u64);

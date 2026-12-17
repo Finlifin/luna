@@ -1,10 +1,10 @@
 {-
-    Fold direct nullary requests with one constant, non-resuming arm.
+    Inline direct nullary requests with one non-resuming arm.
     A known function reference can be devirtualized without dropping
     callee evaluation. Arguments and environment bindings keep order.
 -}
 use luna_pool.{SemanticPool, TermId}
-use opt_eval.evaluate;
+use opt_eval.{evaluate, only_handler}
 use std.mem.Allocator;
 use std.prelude.*;
 use unit.{IirInstId, IirUnit, RawIirOp}
@@ -26,11 +26,25 @@ where
         let id = IirInstId.new(i.as(u32)).unwrap();
         let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: id }
         view match {
-            .effect_handle(_) => {
-                let proof? = evaluate(unit, pool, id) else { continue; }
-                let ty = unit.ty_of(id).unwrap().term();
-                let op = if ty == TermId.TY_BOOL { RawIirOp.LIT_BOOL } else { RawIirOp.LIT_U64 }
-                unit.rewrite(id, op, proof.value);
+            .effect_handle(h) => {
+                if evaluate(unit, pool, id) is proof? do {
+                    let ty = unit.ty_of(id).unwrap().term();
+                    let op = if ty == TermId.TY_BOOL { RawIirOp.LIT_BOOL } else { RawIirOp.LIT_U64 }
+                    unit.rewrite(id, op, proof.value);
+                } else {
+                    -- With eagerly evaluated arguments absent, the only
+                    -- remaining work is the handler expression itself.
+                    let target? = only_handler(unit, h) else { continue; }
+                    continue while unit.ty_of(target) != unit.ty_of(id) or unit.env_of(id) != unit.env_of(target);
+                    let arm = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: target }
+                    continue while not (arm matches .local(_) or .field(_) or .anon_field(_) or .lit_term(_) or .static_addr(_) or .fn_ref(_));
+                    let inputs = [target];
+                    let meta = [1u32];
+                    let packet = unit.try_encode(inputs.as_slice(), meta.as_slice())! {
+                        _ => continue,
+                    }
+                    unit.rewrite(id, RawIirOp.BLOCK, packet);
+                }
                 changed += 1usize;
             },
             .call_indirect(call) => {

@@ -158,7 +158,7 @@ pub fn verify_iir_unit(
         types.check(TypeRef.with_env(ty, env))!;
         let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: id }
         if view matches .invalid {
-            return error IirVerifyErr.ErrorEffectAbiMismatch while op == RawIirOp.EFFECT_REQUEST or op == RawIirOp.ERROR_WRAP;
+            return error IirVerifyErr.ErrorEffectAbiMismatch while op.raw >= 67u8 and op.raw <= 73u8;
             return error IirVerifyErr.InvalidControlTarget;
         }
         if unit.operands(id) is packet? do {
@@ -214,7 +214,31 @@ pub fn verify_iir_unit(
                     or b.kind != .error_payload;
                 return error IirVerifyErr.ErrorEffectAbiMismatch while site.propagates and unit.ty_of(site.success).unwrap().term() != ty;
             },
-            .effect_request(_) => return error IirVerifyErr.ErrorEffectAbiMismatch while tag == RawTermTag.EFFECT_QUALIFIED,
+            .effect_request(req) => {
+                types.check(req.signature)!;
+                let signature = req.signature.core;
+                return error IirVerifyErr.ErrorEffectAbiMismatch while tag == RawTermTag.EFFECT_QUALIFIED
+                    or pool.tag_of(signature) != RawTermTag.FUNCTION
+                    or pool.extra_word(signature, 0usize) != ty.raw_u32()
+                    or (req.abi == .direct_passing and not req.arguments.is_empty());
+            },
+            .effect_handle(handler) => {
+                let first = handler.slots.start_usize();
+                let n = unit.extra.get(first).unwrap().as(usize);
+                let outer = unit.extra.get(first + 1usize).unwrap().as(usize);
+                return error IirVerifyErr.ErrorEffectAbiMismatch while n == 0usize and 2usize + outer * 2usize != handler.slots.len_usize();
+                for k in 0usize..n {
+                    let slot = unit.handler_slot(handler, k).ok_or(IirVerifyErr.ErrorEffectAbiMismatch)!;
+                    types.check(slot.signature)!;
+                    return error IirVerifyErr.ErrorEffectAbiMismatch while pool.tag_of(slot.signature.core) != RawTermTag.FUNCTION;
+                    for j in 0usize..slot.arms.len_usize() / 3usize {
+                        let arm = unit.handler_arm(handler, slot, j).ok_or(IirVerifyErr.InvalidControlTarget)!;
+                        if arm.guard is cond? do {
+                            return error IirVerifyErr.InvalidControlTarget while unit.ty_of(cond).unwrap().term() != TermId.TY_BOOL;
+                        }
+                    }
+                }
+            },
             .drop_call(site) or .drop_trait_object(site) => {
                 return error IirVerifyErr.InvalidControlTarget while site.local.index() >= unit.locals.len();
                 return error IirVerifyErr.DanglingRuntimeEnv while site.deliveries.end_usize() > unit.deliveries.len();

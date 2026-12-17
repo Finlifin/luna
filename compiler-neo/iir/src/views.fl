@@ -5,7 +5,7 @@
 -}
 use luna_base.{DeclId, ExtraSlice, SymId}
 use luna_body_ir.{LocalIdx, PatId}
-use luna_pool.TermId;
+use luna_pool.{RuntimeEnvId, TermId, TypeRef}
 use payloads.{
     Binary,
     BitSlice,
@@ -279,15 +279,6 @@ impl Reader {
     fn decl(self) -> DeclId = DeclId.new(self.aux(0usize)).unwrap();
     fn local(self) -> LocalIdx = LocalIdx.new(self.aux(0usize)).unwrap();
 
-    fn effect_abi(self) -> EffectAbi {
-        self.aux(1usize) match {
-            0u32 => .direct,
-            1u32 => .direct_passing,
-            2u32 => .capturing,
-            _ => .async_request,
-        }
-    }
-
     fn error_kind(self) -> ErrorKind {
         self.aux(0usize) match {
             0u32 => .error_new,
@@ -331,7 +322,8 @@ impl Reader {
             26u8 => n <= 1usize,
             27u8 or 28u8 or 43u8 or 45u8 or 49u8 or 60u8 or 61u8 or 65u8 or 73u8 => n == 1usize,
             29u8 or 31u8..=33u8 or 38u8 or 39u8 or 81u8 => index,
-            30u8 or 42u8 or 69u8..=70u8 or 72u8 => n >= 1usize,
+            30u8 or 42u8 or 69u8..=70u8 => n >= 1usize,
+            72u8 => n >= 1usize and m >= 2usize and self.aux(0usize).as(usize) * 7usize + self.aux(1usize).as(usize) * 2usize + 2usize <= m,
             74u8 => n >= 2usize and m < n,
             34u8 or 35u8 or 37u8 => true,
             36u8 => index and (m == 1usize or self.packed().is_some()),
@@ -343,7 +335,13 @@ impl Reader {
             59u8 => n >= 2usize,
             67u8 => n == 1usize and m == 2usize and self.aux(0usize) <= 3u32 and self.aux(1usize) <= 2u32,
             68u8 => n >= 3usize and ((m == 1usize and self.aux(0usize) == 0u32 and n == 3usize) or (m >= 4usize and self.aux(0usize) == 1u32)),
-            71u8 => m >= 2usize and index and self.aux(1usize) <= 3u32,
+            71u8 =>
+                m == 6usize
+                    and index
+                    and self.aux(1usize) <= 3u32
+                    and self.aux(2usize) <= 0x00FFFFFFu32
+                    and TermId.from_raw(self.aux(4usize)).is_some()
+                    and RuntimeEnvId.new(self.aux(5usize)).is_some(),
             75u8
             or 76u8
             or 79u8 =>
@@ -520,7 +518,17 @@ fn payload(r: Reader, comptime tag: Symbol) -> IirInstViewPayload(tag) {
         tag == .effect_computation
             or tag == .effect_run
             or tag == .effect_handle => Handler { computation: r.first(), handlers: r.parts.inputs.tail(), slots: r.parts.aux },
-        tag == .effect_request => EffectRequest { operation: r.decl(), abi: r.effect_abi(), arguments: r.parts.inputs, bindings: r.parts.aux },
+        tag
+            == .effect_request =>
+            EffectRequest {
+                operation: r.decl(),
+                abi: EffectAbi.decode(r.aux(1usize)).unwrap(),
+                allowed_index: r.aux(2usize),
+                operation_arguments: r.aux(3usize),
+                signature: TypeRef.with_env(TermId.from_raw(r.aux(4usize)).unwrap(), RuntimeEnvId.new(r.aux(5usize)).unwrap()),
+                arguments: r.parts.inputs,
+                bindings: r.parts.aux,
+            },
         tag == .cleanup_scope => Cleanup { value: r.first(), drops: r.parts.inputs.tail(), unwind: InstList { range: r.parts.aux } },
         tag == .drop_call
             or tag

@@ -4,6 +4,7 @@
 -}
 use luna_base.{DeclId, ExtraSlice}
 use luna_body_ir.{LocalIdx, PatId}
+use luna_pool.TypeRef;
 use std.prelude.*;
 use unit.IirInstId;
 
@@ -12,6 +13,18 @@ pub enum EffectAbi {
     direct,
     capturing,
     async_request,
+}
+
+impl EffectAbi {
+    pub fn decode(raw: u32) -> ?Self {
+        raw match {
+            0u32 => .direct,
+            1u32 => .direct_passing,
+            2u32 => .capturing,
+            3u32 => .async_request,
+            _ => null,
+        }
+    }
 }
 
 pub enum ErrorKind {
@@ -242,6 +255,9 @@ pub struct Handler {
 derive Clone, Copy, Eq, Debug for Handler;
 
 pub struct EffectRequest {
+    pub allowed_index: u32,
+    pub operation_arguments: u32,
+    pub signature: TypeRef,
     pub operation: DeclId,
     pub abi: EffectAbi,
     pub arguments: InstList,
