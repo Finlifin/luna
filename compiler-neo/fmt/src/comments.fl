@@ -37,7 +37,7 @@ impl:render_trivia Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 p.kind == TriviaKind.fmt_directive and (at_line or self.after_opener()) => self.directive(p, text)!,
                 self.scope.off.* => {},
                 p.kind == TriviaKind.block_comment => self.block_comment(text, at_line)!,
-                else => self.comment(text, p.kind, at_line)!,
+                else => self.comment(text, p, at_line)!,
             }
             self.after_comment.* = at_line or p.kind == TriviaKind.block_comment;
             at_line = false;
@@ -91,7 +91,8 @@ impl:render_trivia Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
         }
     }
 
-    fn comment(*self, text: str, kind: TriviaKind, standalone: bool) -> ![AllocErr, FormatErr] void {
+    fn comment(*self, text: str, piece: TriviaPiece, standalone: bool) -> ![AllocErr, FormatErr] void {
+        let kind = piece.kind;
         let prefix = if kind == TriviaKind.doc_comment { "---" } else { "--" }
         let body = text.strip_prefix(prefix).unwrap_or(text);
         var normalized = String<.A = A, .allocator = alloc>.new();
@@ -104,6 +105,9 @@ impl:render_trivia Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
         }
         let content = if normalized.is_empty() { text } else { normalized.as_str() }
         if not standalone and self.lines.current.*.is_some() {
+            let before = self.slice(0u64, piece.start.as(u64));
+            let (_, row) = before.rsplit_once("\n").unwrap_or(("", before));
+            self.lines.comment_column.* = unicode_kit.display_width(row);
             return self.lines.finish(content);
         }
         self.lines.finish("")!;

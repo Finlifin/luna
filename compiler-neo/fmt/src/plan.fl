@@ -21,6 +21,9 @@ struct Mark {
     prefix: bool = false,
     binary: ?Binary = null,
     projection: bool = false,
+    wrapper: bool = false,
+    suffix_end: ?usize = null,
+    binding_start: ?usize = null,
 
     -- A chain owns its dots across all nested postfix AST nodes. Hard
     -- breaks inside its argument lists propagate to the entire chain.
@@ -61,6 +64,10 @@ struct Mark {
     parameter_comma: bool = false,
     pattern_start: ?usize = null,
     arm_end: ?usize = null,
+    condition_end: ?usize = null,
+    guarded: bool = false,
+    array_value: bool = false,
+    break_depth: usize = 0usize,
     header_open: ?usize = null,
     line_before: bool = false,
 }
@@ -177,6 +184,12 @@ fn plan(
         if tag == AstTag.aux_attribute {
             marks.get_ref(end.index()).unwrap().attribute_end.* = true;
         }
+        if tag == AstTag.expr_paren or tag == AstTag.pat_paren {
+            mark.wrapper.* = mark.kind.* == TokenKind.punct_lparen;
+        }
+        if tag matches .item_impl or .item_impl_trait or .item_extend or .item_extend_trait {
+            impl_header(tree, id, tag, marks);
+        }
         if tag == AstTag.expr_binary or tag == AstTag.expr_sep_binary or tag == AstTag.expr_matches {
             if tree.focus_token(id) is op? do {
                 let operator = marks.get_ref(op.index()).unwrap();
@@ -197,6 +210,7 @@ fn plan(
                 or tag == AstTag.expr_refer
                 or tag == AstTag.expr_await
                 or tag == AstTag.expr_type_cast
+                or tag == AstTag.expr_handler_use
                 or tag == AstTag.expr_dyn_cast
         {
             let receiver? = tree.child(id, 0usize) else { continue; }
@@ -230,11 +244,27 @@ fn plan(
                 marks.get_ref(op.index()).unwrap().pattern_start.* = start.index();
             }
         }
-        if tag == AstTag.aux_match_arm or tag == AstTag.aux_catch_arm {
+        if tag == AstTag.aux_match_arm or tag == AstTag.aux_catch_arm or tag == AstTag.aux_cond_arm {
             let count = tree.child_count(id);
+            if count > 1usize and tag == AstTag.aux_cond_arm {
+                let condition = tree.child(id, 0usize).unwrap();
+                mark.condition_end.* = tree.last_token(condition).unwrap().index();
+            }
             if count > 0usize {
                 let body = tree.child(id, count - 1usize).unwrap();
                 mark.arm_end.* = if tree.tag(body) == .expr_block { tree.first_token(body).unwrap().index() } else { end.index() }
+            }
+        }
+        if tag == AstTag.aux_match_arm and tree.child_count(id) > 1usize {
+            let pattern = tree.child(id, 0usize).unwrap();
+            if tree.tag(pattern) == .pat_guard {
+                let at = tree.focus_token(pattern).unwrap().index();
+                let last = tree.last_token(pattern).unwrap().index();
+                let guard = marks.get_ref(at).unwrap();
+                guard.guarded.* = true;
+                guard.hang_end.* = last;
+                guard.suffix_end.* = mark.arm_end.*;
+                mark.arm_end.* = at - 1usize;
             }
         }
         if tag == AstTag.aux_enum_variant or tag == AstTag.aux_union_variant or tag == AstTag.aux_field_def {
@@ -259,18 +289,36 @@ fn plan(
                 }
             }
         }
+        if tag == AstTag.expr_return and tree.child_count(id) == 2usize {
+            let expr = tree.child(id, 0usize).unwrap();
+            let value = if tree.tag(expr) == .expr_error_new { tree.child(expr, 0usize).unwrap() } else { expr }
+            let root = tree.first_token(value).unwrap().index();
+            let end_value = tree.last_token(value).unwrap().index();
+            let right = marks.get_ref(root).unwrap();
+            if right.chain_end.* == end_value {
+                right.suffix_end.* = end.index();
+            }
+        }
         if tag == AstTag.expr_if {
             conditional_plan(tree, id, start.index(), marks);
         }
         if mark.member.* {
             mark.inline_item.* = tag match {
-                .item_derive or .item_typealias or .item_newtype or .item_const or .item_static or .item_mod_stmt or .item_assoc => true,
+                .item_effect
+                or .item_impl_use
+                or .item_derive
+                or .item_typealias
+                or .item_newtype
+                or .item_const
+                or .item_static
+                or .item_mod_stmt
+                or .item_assoc => true,
                 .item_fn
                 or .item_nf_head => tree.child_count(id) == 0usize or tree.tag(tree.child(id, tree.child_count(id) - 1usize).unwrap()) != .expr_block,
                 _ => false,
             }
         }
-        if tag == AstTag.expr_block or tag == AstTag.expr_unsafe_block {
+        if tag >= AstTag.expr_block and tag <= AstTag.expr_async_block {
             block_plan(tree, id, tag, start.index(), marks);
         }
         if tag == AstTag.expr_let or tag == AstTag.expr_var or tag == AstTag.expr_const_stmt {
@@ -283,6 +331,11 @@ fn plan(
         }
         if tag == AstTag.expr_ext_call or tag == AstTag.pat_ext_app {
             if tree.child(id, 0usize) is callee? do {
+                if tree.tag(callee) == .expr_nf_call {
+                    if tree.focus_token(callee) is bracket? do {
+                        marks.get_ref(bracket.index()).unwrap().suffix_end.* = end.index();
+                    }
+                }
                 let after? = tree.last_token(callee) else { continue; }
                 let open? = marks.get_ref(after.index() + 1usize) else { continue; }
                 open.compact.* = true;
@@ -314,10 +367,14 @@ fn block_plan(tree: *AstTree<map, file>, id: AstId, tag: AstTag, first: usize, m
         marks.get_ref(token.index()).unwrap().statement.* = true;
     }
     return while tree.child_count(id) != 1usize;
-    let open = if tag == AstTag.expr_unsafe_block { first + 1usize } else { first }
+    let open = if tag == AstTag.expr_block { first } else { first + 1usize }
     return while open == 0usize;
     let prefix = marks.get(open - 1usize).unwrap().kind;
-    return while prefix != TokenKind.punct_fat_arrow and prefix != TokenKind.kw_unsafe;
+    return while tag == AstTag.expr_block and prefix != TokenKind.punct_fat_arrow;
+    let item = tree.child(id, 0usize).unwrap();
+    let value = tree.tag(item).unwrap();
+    return while value == AstTag.expr_assign or value == AstTag.expr_assign_op;
+    return while value >= AstTag.expr_if and value <= AstTag.expr_const_stmt;
     let end = tree.last_token(id).unwrap().index();
     return while end == 0usize or marks.get(end - 1usize).unwrap().kind == TokenKind.punct_semi;
     marks.get_ref(open).unwrap().short_block.* = true;
@@ -340,7 +397,9 @@ fn guard_plan(tree: *AstTree<map, file>, id: AstId, marks: *Vec<Mark>) where quo
         let tag = tree.tag(init).unwrap();
         return while tag != AstTag.expr_object and tag != AstTag.expr_ext_call;
     }
-    marks.get_ref(start).unwrap().short_block.* = true;
+    let head = marks.get_ref(start).unwrap();
+    head.short_block.* = true;
+    head.binding_start.* = tree.first_token(id).unwrap().index();
 }
 
 -- Couple the two braces of a value conditional. Never shorten a nested
@@ -405,7 +464,53 @@ fn continuation_plan(tree: *AstTree<map, file>, id: AstId, tag: AstTag, marks: *
         return while prior != TokenKind.punct_eq;
         return while tag != AstTag.item_fn and marks.get(last).unwrap().kind == TokenKind.punct_rbrace;
         return while tree.tag(value).unwrap() matches .expr_tuple or .expr_paren;
-        return while tree.tag(value) == .expr_list and (last == 0usize or marks.get(last - 1usize).unwrap().kind != TokenKind.punct_comma);
+        target.array_value.* = tree.tag(value) == .expr_list;
     }
     target.hang_end.* = last;
+}
+
+-- An impl header, its target generics and the following where group each
+-- get to test the complete suffix before choosing their own break.
+fn impl_header(tree: *AstTree<map, file>, id: AstId, tag: AstTag, marks: *Vec<Mark>) where quote map: *SourceMap, quote file: FileId {
+    let trait_impl = tag == AstTag.item_impl_trait or tag == AstTag.item_extend_trait;
+    let pos = if trait_impl { 1usize } else { 0usize }
+    let target? = tree.child(id, pos) else { return; }
+    let last = tree.last_token(target).unwrap().index();
+    let suffix = last + 1usize;
+    return while suffix >= marks.len() or marks.get(suffix).unwrap().kind != TokenKind.kw_where;
+    let count = tree.child_count(id);
+    var open = suffix + 1usize;
+    var bounded = false;
+    for j in (pos + 1usize)..count {
+        let clause = tree.child(id, j).unwrap();
+        let kind = tree.tag(clause).unwrap();
+        break while kind < AstTag.clause_requires or kind > AstTag.clause_param;
+
+        -- Contract clauses already force a separate where group.
+        return while kind != AstTag.clause_param;
+        if tree.focus_token(clause) is name? do {
+            if marks.get(name.index() + 1usize) is next? do {
+                if next.kind == TokenKind.punct_colon_minus {
+                    return while bounded;
+                    bounded = true;
+                }
+            }
+        }
+        open = tree.last_token(clause).unwrap().index() + 1usize;
+    }
+    if open < marks.len() and marks.get(open).unwrap().kind == TokenKind.punct_comma {
+        open += 1usize;
+    }
+    return while open >= marks.len() or marks.get(open).unwrap().kind != TokenKind.punct_lbrace;
+    if trait_impl {
+        let first = tree.first_token(target).unwrap().index();
+        let op = marks.get_ref(first - 1usize).unwrap();
+        op.hang_end.* = last;
+        op.suffix_end.* = open;
+    }
+    if tree.tag(target) == .expr_nf_call {
+        if tree.focus_token(target) is token? do {
+            marks.get_ref(token.index()).unwrap().suffix_end.* = open;
+        }
+    }
 }

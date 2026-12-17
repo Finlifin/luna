@@ -14,6 +14,7 @@ enum Frame {
     file,
     block,
     short_block,
+    wrapper,
     object,
     path,
     list,
@@ -56,7 +57,7 @@ fn start_where(marks: *Vec<Mark>, start: usize, barriers: usize) {
     var i = start + 1usize;
     while i < marks.len() {
         let clause = marks.get(i).unwrap();
-        if not clause.clause {
+        if not clause.clause or clause.kind == TokenKind.kw_outcomes {
             head.multiline.* = true;
             return;
         }
@@ -82,21 +83,30 @@ fn measure(marks: *Vec<Mark>, input: str) {
         let dot = previous.is_some() and previous.unwrap().token == TokenKind.punct_dot;
         let edge = mark.edge(dot);
         if previous is left? do {
-            if left.before(edge, end == mark.start_byte) != Gap.tight {
+            let range_end =
+                left.token == TokenKind.punct_eq
+                    and i >= 3usize
+                    and marks.get(i - 2usize).unwrap().kind == TokenKind.punct_dot
+                    and marks.get(i - 3usize).unwrap().kind == TokenKind.punct_dot;
+            if not range_end and left.before(edge, end == mark.start_byte) != Gap.tight {
                 column = column.saturating_add(1usize);
             }
         }
         if mark.kind == TokenKind.kw_where {
             start_where(marks, i, barriers);
         }
+        if
+            mark.leading_comment
+                or mark.verbatim
+                or (mark.kind == TokenKind.lit_str_plain and previous.is_some() and previous.unwrap().token == TokenKind.lit_str_plain)
+        {
+            barriers += 1usize;
+        }
         if mark.context_open or is_open(mark.kind) {
             stack.push(Group { start: i, column: column, barriers: barriers, commas: 0usize });
             if dot and mark.kind == TokenKind.punct_lbrace {
                 marks.get_ref(i).unwrap().path.* = true;
             }
-        }
-        if mark.leading_comment or mark.verbatim {
-            barriers += 1usize;
         }
         end = mark.end_byte;
         let spelling = input.slice(mark.start_byte.as(u64), end.as(u64)).unwrap();
@@ -111,6 +121,9 @@ fn measure(marks: *Vec<Mark>, input: str) {
             head.list_end.* = i;
             head.list.* = open.commas != 0usize;
             head.multiline.* = barriers != open.barriers or (previous.is_some() and previous.unwrap().token == TokenKind.punct_comma);
+            if head.wrapper.* and head.multiline.* {
+                head.chain_split.* = true;
+            }
             if head.multiline.* {
                 if head.chain.* is first? do {
                     marks.get_ref(first).unwrap().chain_split.* = true;
@@ -143,6 +156,7 @@ fn measure(marks: *Vec<Mark>, input: str) {
 fn frame(mark: Mark, style: FormatConfig, column: usize) -> Frame {
     let brace = mark.kind == TokenKind.punct_lbrace;
     let width = style.max_width.as(usize);
+    return .wrapper while mark.wrapper;
     if brace and not mark.compact and not mark.path {
         return .short_block while mark.short_block and not mark.multiline and mark.width < width.saturating_sub(column);
         return .block;

@@ -307,3 +307,55 @@ test wide_headers_and_pattern_alternatives_have_distinct_indents {
     std.panic.assert(alt.contains("        1u32\n        or 2u32\n        or 3u32"));
     std.panic.assert(alt.contains("6u32..=8u32 => 0u32"));
 }
+
+test generic_impl_pressure_stops_at_hard_where_boundaries {
+    let code =
+        formatted("--% .max_width 74, .use_small_heuristics .max\nimpl Convert for Value<.A=A,.allocator=a> where A:-Allocator,quote a:lift *A {}");
+    std
+        .panic
+        .assert(code.contains("impl Convert\n    for Value<\n        .A = A,\n        .allocator = a> where A :- Allocator, quote a: lift *A {}"));
+    let bounds = formatted("--% .max_width 52, .use_small_heuristics .max\nimpl Try<A,B> where A :- First,B :- Second, {}");
+    std.panic.assert(bounds.contains("impl Try<A, B>\nwhere\n    A :- First,\n    B :- Second,\n{}"));
+}
+
+test nested_delimiters_keep_their_own_separators {
+    let code =
+        formatted(
+            "--% .max_width 74, .use_small_heuristics .max\nfn f(){a.b().sort_by(|left,right| left.cmp_ref(right));}\nfn p(x:*Slice<u32>){x.*[0usize].*}",
+        );
+    std.panic.assert(code.contains("a.b().sort_by(|left, right| left.cmp_ref(right));"));
+    std.panic.assert(code.contains("x.*[0usize].*"));
+}
+
+test guarded_arms_count_the_tail_and_terminator {
+    let code =
+        formatted(
+            "--% .max_width 74, .use_small_heuristics .max\nfn guard(v:u32){v match {1u32 if yes(v) and yes(v) and yes(v)=>choose(v,one,two,three),_=>0u32,}}",
+        );
+    std.panic.assert(code.contains("1u32\n            if yes(v) and yes(v) and yes(v) => choose(v, one, two, three),"));
+}
+
+test nested_left_operand_uses_the_parent_indentation_once {
+    let code =
+        formatted(
+            "--% .max_width 52, .use_small_heuristics .max\nfn conditional(){first_check and ((very_long_left_value and very_long_right_value) or (other_left and other_right))}",
+        );
+    std
+        .panic
+        .assert(code.contains("and ((very_long_left_value\n            and very_long_right_value)\n            or (other_left and other_right))"));
+}
+
+test outcomes_keep_their_continuation_through_expanded_calls {
+    let code =
+        formatted(
+            "--% .max_width 52, .use_small_heuristics .max\nfn check(v:u32) where outcomes modify(v) and kill(first_state(),second_state(),third_state(),) and system(), {}",
+        );
+    std.panic.assert(code.contains("    outcomes\n        modify(v)\n            and kill(\n                first_state(),"));
+    std.panic.assert(code.contains("                third_state(),\n            )\n            and system(),\n{}"));
+}
+
+test aligned_run_is_independent_of_the_preceding_comment {
+    let source = "fn comments() {\n    let x = 1; -- independent\n    let wide = 2; -- first\n    let a = 3;    -- second\n}\n";
+    let code = formatted(source);
+    std.panic.assert_eq(code.as_str(), source);
+}

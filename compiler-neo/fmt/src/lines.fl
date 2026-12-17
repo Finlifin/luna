@@ -13,6 +13,7 @@ use unicode_kit.display_width;
 struct AnnotatedLine where A :- Allocator, quote alloc: lift *A {
     code: String<.A = A, .allocator = alloc>,
     column: usize,
+    source_column: usize,
     suffix: String<.A = A, .allocator = alloc>,
     newline: str,
 }
@@ -55,12 +56,13 @@ where
     lists: Vec<ListGroup, .A = A, .allocator = allocator>,
     current: ?Doc,
     pending: Vec<AnnotatedLine<A, allocator>, .A = A, .allocator = allocator>,
-    widest: usize,
+    comment_column: usize,
     column: usize,
     indent: usize,
     style: FormatConfig,
     crlf: bool,
     has_chain: bool = false,
+    continued: bool = false,
 }
 
 impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
@@ -72,7 +74,7 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
             lists: Vec<ListGroup, .A = A, .allocator = alloc>.new(),
             infix: Vec<InfixGroup, .A = A, .allocator = alloc>.new(),
             pending: Vec<AnnotatedLine<A, alloc>, .A = A, .allocator = alloc>.new(),
-            widest: 0usize,
+            comment_column: 0usize,
             column: 0usize,
             indent: 0usize,
             style: style,
@@ -93,18 +95,37 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
         self.drain_comments()
     }
 
-    fn drain_comments(*self) -> !AllocErr void {
-        self.pending.reverse();
-        while self.pending.pop() is line? do {
-            self.output.try_push_str(line.code.as_str())!;
-            for _ in 0usize..(self.widest.* - line.column + 1usize) {
-                self.output.try_push_str(" ")!;
-            }
-            self.output.try_push_str(line.suffix.as_str())!;
-            self.output.try_push_str(line.newline)!;
-        }
+    fn aligned_pair(*self, i: usize) -> bool {
+        i + 1usize < self.pending.len()
+            and self.pending.get_ref(i).unwrap().source_column.* == self.pending.get_ref(i + 1usize).unwrap().source_column.*
+    }
 
-        self.widest.* = 0usize;
+    -- Preserve the boundary of an aligned run. Unaligned neighbours can
+    -- align with one another without shifting a deliberate source column.
+    fn drain_comments(*self) -> !AllocErr void {
+        var i = 0usize;
+        while i < self.pending.len() {
+            let aligned = self.aligned_pair(i);
+            var widest = self.pending.get_ref(i).unwrap().column.*;
+            var end = i + 1usize;
+            while end < self.pending.len() {
+                break while aligned and not self.aligned_pair(end - 1usize);
+                break while not aligned and self.aligned_pair(end);
+                widest = widest.max(self.pending.get_ref(end).unwrap().column.*);
+                end += 1usize;
+            }
+            while i < end {
+                let column = self.pending.get_ref(i).unwrap().column.*;
+                self.output.try_push_str(self.pending.get_ref(i).unwrap().code.as_str())!;
+                for _ in 0usize..(widest - column + 1usize) {
+                    self.output.try_push_str(" ")!;
+                }
+                self.output.try_push_str(self.pending.get_ref(i).unwrap().suffix.as_str())!;
+                self.output.try_push_str(self.pending.get_ref(i).unwrap().newline.*)!;
+                i += 1usize;
+            }
+        }
+        self.pending.clear();
     }
 
     fn append(*self, part: Doc) -> !AllocErr void {
@@ -151,7 +172,11 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
             gap match {
                 .continuation(expr) => {
                     let left = self.operand(expr)!;
-                    let split = self.docs.nest(step, self.docs.line()!)!;
+
+                    -- A guard after an expanded callee already begins one
+                    -- level deeper. Do not stack the same indent twice.
+                    let offset = if self.continued.* and self.infix.is_empty() { 0usize } else { step }
+                    let split = self.docs.nest(offset, self.docs.line()!)!;
                     let before = self.docs.concat(left, split)!;
                     self.infix.try_push(InfixGroup { expr: expr, before: before })!;
                     self.column.* = self.column.*.saturating_add(1usize);
@@ -197,6 +222,12 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
             if not chain {
                 body = self.docs.group(body)!;
                 if self.infix.len() > base {
+                    -- If the next operator encloses this left operand and
+                    -- is itself nested, it owns the continuation indent.
+                    if next is outer? do {
+                        let parent = self.infix.get(self.infix.len() - 1usize).unwrap().expr;
+                        continue while parent.first < outer.first and outer.last <= parent.last and outer.first <= top.expr.first;
+                    }
                     body = self.docs.nest(self.style.tab_spaces.*.as(usize), body)!;
                 }
             }
@@ -347,13 +378,16 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
         if code.contains("\n") {
             self.drain()!;
         }
-        self.widest.* = self.widest.*.max(width);
         self
             .pending
             .try_push(
-                AnnotatedLine<
-                    A,
-                    alloc> { code: line, column: width, suffix: String<.A = A, .allocator = alloc>.try_from_str(comment)!, newline: newline },
+                AnnotatedLine<A, alloc> {
+                    code: line,
+                    column: width,
+                    source_column: self.comment_column.*,
+                    suffix: String<.A = A, .allocator = alloc>.try_from_str(comment)!,
+                    newline: newline,
+                },
             )!;
     }
 
