@@ -13,6 +13,7 @@ pub const PACKAGE = {
     description: "Concrete high-level IirUnit, IIR optimization passes, CguPlan and backend-agnostic CodegenBackend trait",
     dependencies: {
         std: { namespace: "lang.flurry" },
+        crypto_hash: { path: "../../packages/crypto_hash" },
         luna_base: { path: "../base" },
         luna_pool: { path: "../pool" },
         luna_body_ir: { path: "../body_ir" },

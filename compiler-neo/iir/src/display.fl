@@ -1,0 +1,112 @@
+use builtin.fmt.{ByteWriter, Display}
+use cgu.CguPlan;
+use luna_pool.SemanticPool;
+use std.prelude.*;
+use unit.{IirInstId, IirUnit, RawIirOp}
+
+pub struct IirDisplay {
+    pub unit: *IirUnit<>,
+    pub pool: *SemanticPool<>,
+}
+
+impl Display for IirDisplay {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        let text = dump_iir(self.unit.*, self.pool.*);
+        output.write_str(text.as_str())
+    }
+}
+
+-- Structural hashes keep the output independent of worker-local pool lanes.
+pub fn dump_iir(unit: *IirUnit<>, pool: *SemanticPool<>) -> String<> {
+    let key = unit.physical_key.*;
+    let attributes = unit.behavior.*;
+    var out =
+        std
+            .fmt
+            .format(
+                "(iir (decl {}) (env-abi {}) (env-slots {}) (behavior {})",
+                key.decl.raw_u32(),
+                key.env_abi_kind'tag_name,
+                unit.env_params.len(),
+                attributes'bitvec.as(u8),
+            );
+    out
+        .push_str(
+            std
+                .fmt
+                .format(
+                    " (return {}) (error-row {}) (effect-row {})",
+                    pool.content_hash(unit.return_ty.*.term()),
+                    pool.content_hash(unit.error_row.*.term()),
+                    pool.content_hash(unit.effect_row.*.term()),
+                )
+                .as_str(),
+        );
+    if unit.root.* is id? do {
+        out.push_str(std.fmt.format(" (root {})", id.raw_u32()).as_str());
+    }
+    for i in 0usize..unit.params.len() {
+        let param = unit.params[i].*;
+        out.push_str(std.fmt.format("\n  (param {} (ty {}) (move {}))", i, pool.content_hash(param.ty.term()), param.by_move).as_str());
+    }
+    for i in 0usize..unit.inst_count() {
+        let id = IirInstId.new(i.as(u32)).unwrap();
+        let op = unit.op_of(id).unwrap();
+        out.push_str(std.fmt.format("\n  ({} {} (ty {})", op.name(), i, pool.content_hash(unit.ty_of(id).unwrap().term())).as_str());
+        let env = unit.env_of(id).unwrap();
+        if pool.env_len(env) > 0usize {
+            out.push_str(" (env");
+            for j in 0usize..pool.env_len(env) {
+                let atom = pool.env_atom(env, j).unwrap();
+                out.push_str(std.fmt.format(" ({} {} {})", atom.kind'tag_name, atom.payload_a, atom.payload_b).as_str());
+            }
+            out.push_str(")");
+        }
+        if unit.operands(id) is args? do {
+            out.push_str(" (inputs");
+            for j in 0usize..args.inputs.len() {
+                out.push_str(std.fmt.format(" {}", unit.input(args.inputs, j).unwrap().raw_u32()).as_str());
+            }
+            out.push_str(") (aux");
+            for j in args.aux.start_usize()..args.aux.end_usize() {
+                out.push_str(std.fmt.format(" {}", unit.aux_value(pool, op, args.aux, j - args.aux.start_usize())).as_str());
+            }
+            out.push_str(")");
+        } else {
+            let data = unit.raw_data_of(id).unwrap();
+            if op == RawIirOp.LIT_TERM {
+                let term = luna_pool.TermId.from_raw(data.as(u32)).unwrap();
+                out.push_str(std.fmt.format(" (term {})", pool.content_hash(term)).as_str());
+            } else {
+                out.push_str(std.fmt.format(" (data {})", data).as_str());
+            }
+        }
+        let span = unit.span_of(id).unwrap();
+        out.push_str(std.fmt.format(" (span {} {}))", span.rel_start, span.rel_len).as_str());
+    }
+    out.push_str(")");
+    out
+}
+
+pub fn dump_cgu_plan(plan: *CguPlan) -> String<> {
+    var out = String<>.from_str("(cgu-plan");
+    for i in 0usize..plan.groups.len() {
+        let group = plan.groups[i];
+        let k = group.kind.*;
+        out.push_str(std.fmt.format("\n  ({}", k'tag_name).as_str());
+        k match {
+            .library_module { pkg, module, shard } => out.push_str(std.fmt.format(" {} {} {}", pkg.index(), module.index(), shard).as_str()),
+            .test_shard { pkg, shard } => out.push_str(std.fmt.format(" {} {}", pkg.index(), shard).as_str()),
+            .continuation_runtime => {},
+        }
+        let bytes = group.cache_key.*.bytes;
+        let hex = crypto_hash.to_hex(bytes.as_slice());
+        out.push_str(std.fmt.format(" (cache-key \"{}\") (decls", hex.as_str()).as_str());
+        for j in 0usize..group.units.len() {
+            out.push_str(std.fmt.format(" {}", group.units[j].key.decl.*.raw_u32()).as_str());
+        }
+        out.push_str("))");
+    }
+    out.push_str(")");
+    out
+}

@@ -104,3 +104,30 @@ test seven_instance_invariants {
     ir.root = trap;
     must_reject(ir.ref, pool.ref, .MissingDiagnosticSpan);
 }
+
+use luna_base.Digest256;
+
+fn local_signature_hash(pool: *SemanticPool<>) -> Digest256 {
+    let ty = TypeId.from_term(pool, TermId.TY_U64).unwrap();
+    let words = [ty.term().raw_u32(), 0u32];
+    let sig = pool.intern(RawTermTag.FUNCTION, 0u32, words.as_slice());
+    let req = [1u32, 0u32, 0u32, 0u32, sig.raw_u32(), 0u32];
+    var ir = empty(ty);
+    let packet = ir.encode(Slice<IirInstId>.empty(), req.as_slice());
+    let id = ir.append(RawIirOp.EFFECT_REQUEST, packet, ty, RuntimeEnvId.EMPTY, origin());
+    ir.root = id;
+    let aux = ir.operands(id).unwrap().aux;
+    std.panic.assert_eq(ir.aux_value(pool, RawIirOp.EFFECT_REQUEST, aux, 4usize), pool.content_hash(sig));
+    verify_iir_unit(ir.ref, pool).unwrap();
+    ir.refresh_hash(pool);
+    ir.content_hash
+}
+
+test worker_local_signatures_do_not_perturb_cache_keys {
+    var first = SemanticPool<>.new();
+    var second = SemanticPool<>.new();
+    let _ = second.alloc_term(RawTermTag.NOMINAL_NULLARY, 909u32);
+    let a = local_signature_hash(first.ref);
+    let b = local_signature_hash(second.ref);
+    std.panic.assert_eq(a, b);
+}

@@ -1,0 +1,54 @@
+use cgu.CguPlan;
+use display.dump_cgu_plan;
+use luna_base.{DeclId, Digest128, ModuleId, TargetSpec}
+use luna_pool.TypeId;
+use pipeline.CodegenConfig;
+use std.prelude.*;
+use unit.IirUnit;
+
+fn configured(level: u8) -> CodegenConfig {
+    CodegenConfig {
+        target: TargetSpec.host_x86_64_linux(),
+        opt_level: level,
+        lto: .none,
+        debug: .none,
+        separate_debug: false,
+        artifact: .native_object,
+    }
+}
+
+fn plan(reverse: bool, level: u8) -> String<> {
+    var units = Vec<IirUnit<>>.new();
+    let order = [1u32, 2u32, 257u32, 2u32, 300u32, 3u32];
+    var pool = luna_pool.SemanticPool<>.new();
+    let ty = TypeId.from_term(pool.ref, luna_pool.TermId.TY_U32).unwrap();
+    for i in 0usize..6usize {
+        let raw = order[if reverse { 5usize - i } else { i }].*;
+        var unit = tests.empty(ty);
+        let id = DeclId.new(raw).unwrap();
+        unit.key.decl = id;
+        unit.physical_key.decl = id;
+        unit.physical_key.dispatch_hash = Digest128.hash_bytes(raw.to_le_bytes().as_slice());
+        unit.owner_module = ModuleId.new(raw % 2u32).unwrap();
+        unit.link_attrs.is_test = raw == 300u32;
+        var behavior = unit.behavior;
+        behavior.has_capturing_effect = raw == 257u32;
+        unit.behavior = behavior;
+        unit.refresh_hash(pool.ref);
+        units.push(unit);
+    }
+    let result = CguPlan.build(units, configured(level));
+    std.panic.assert_eq(result.groups.len(), 5usize);
+    std.panic.assert(result.groups[3usize].kind.* matches .test_shard { pkg: _, shard: _ });
+    std.panic.assert_eq(result.groups[4usize].kind.*, .continuation_runtime);
+    std.panic.assert_eq(result.groups[0usize].units.len(), 1usize);
+    dump_cgu_plan(result.ref)
+}
+
+test cgu_keys_ignore_discovery_order_and_preserve_target_configuration {
+    let first = plan(true, 2u8);
+    let second = plan(false, 2u8);
+    let other = plan(false, 3u8);
+    std.panic.assert_eq(first.as_str(), second.as_str());
+    std.panic.assert(first.as_str() != other.as_str());
+}

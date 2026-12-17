@@ -1,0 +1,121 @@
+{-
+    Shards depend on declaration identity, never scheduling or discovery
+    order. Group only after every logical instance has passed both gates.
+    Pop in ascending order so moving owning units requires no cloning.
+-}
+use luna_base.{Blake3Hasher, Digest128, Digest256}
+use pipeline.{CguKind, CguUnit, CodegenConfig}
+use std.prelude.*;
+use unit.IirUnit;
+
+pub struct CguPlan {
+    pub groups: Vec<CguUnit<>>,
+}
+
+fn kind(unit: *IirUnit<>) -> CguKind {
+    let link = unit.link_attrs.*;
+    let shard = (unit.key.decl.*.index() / 256usize % 65536usize).as(u16);
+    if link.is_test {
+        return .test_shard { pkg: unit.owner_pkg.*, shard: shard }
+    }
+    .library_module { pkg: unit.owner_pkg.*, module: unit.owner_module.*, shard: shard }
+}
+
+fn compare(a: *IirUnit<>, b: *IirUnit<>) -> Order {
+    let x = a.physical_key.*;
+    let y = b.physical_key.*;
+    let ax = a.link_attrs.*;
+    let bx = b.link_attrs.*;
+    when {
+        ax.is_test != bx.is_test => if ax.is_test { .greater } else { .less },
+        a.owner_pkg.* != b.owner_pkg.* => a.owner_pkg.*.index().cmp(b.owner_pkg.*.index().ref),
+        not ax.is_test and a.owner_module.* != b.owner_module.* => a.owner_module.*.index().cmp(b.owner_module.*.index().ref),
+        x.decl != y.decl => x.decl.raw_u32().cmp(y.decl.raw_u32().ref),
+        x.erased_abi_args != y.erased_abi_args => x.erased_abi_args.cmp(y.erased_abi_args.ref),
+        x.env_abi_kind != y.env_abi_kind => x.env_abi_kind.cmp(y.env_abi_kind.ref),
+        x.dispatch_hash != y.dispatch_hash => x.dispatch_hash.cmp(y.dispatch_hash.ref),
+        else => a.content_hash.*.cmp(b.content_hash),
+    }
+}
+
+fn digest(group: *CguUnit<>, cfg: CodegenConfig, backend: Digest128) -> Digest256 {
+    var hash = Blake3Hasher.new();
+    hash.write_str("luna.cgu.v1");
+    let abi = backend.bytes;
+    hash.write_bytes(abi.as_slice());
+    let target = cfg.target;
+    hash.write_str(target.arch'tag_name);
+    hash.write_str(target.os'tag_name);
+    hash.write_str(target.env'tag_name);
+    hash.write_str(target.object_format'tag_name);
+    hash.write_str(target.endian'tag_name);
+    hash.write_u32(target.pointer_bits.as(u32));
+    hash.write_u32(cfg.opt_level.as(u32));
+    hash.write_str(cfg.lto'tag_name);
+    hash.write_str(cfg.debug'tag_name);
+    hash.write_str(cfg.artifact'tag_name);
+    hash.write_u32(cfg.separate_debug.select(1u32, 0u32));
+    let key = group.kind.*;
+    hash.write_str(key'tag_name);
+    key match {
+        .library_module { pkg, module, shard } => {
+            hash.write_u32(pkg.index().as(u32));
+            hash.write_u32(module.raw_u32());
+            hash.write_u32(shard.as(u32));
+        },
+        .test_shard { pkg, shard } => {
+            hash.write_u32(pkg.index().as(u32));
+            hash.write_u32(shard.as(u32));
+        },
+        .continuation_runtime => {},
+    }
+    hash.write_u32(group.uses_capturing_continuations.*.select(1u32, 0u32));
+    hash.write_u64(group.units.len().as(u64));
+    for i in 0usize..group.units.len() {
+        let unit = group.units.get_ref(i).unwrap();
+        let body = unit.content_hash.*.bytes;
+        let signature = unit.abi_sig_hash.*.bytes;
+        let proof = unit.verified_hash.*.bytes;
+        hash.write_bytes(body.as_slice());
+        hash.write_bytes(signature.as_slice());
+        hash.write_bytes(proof.as_slice());
+    }
+    hash.finish_256()
+}
+
+fn empty(key: CguKind) -> CguUnit<> {
+    CguUnit<> { kind: key, cache_key: Digest256.ZERO, uses_capturing_continuations: false, units: Vec<IirUnit<>>.new() }
+}
+
+impl CguPlan {
+    pub fn build(units: Vec<IirUnit<>>, cfg: CodegenConfig, .backend: Digest128 = Digest128.ZERO) -> &units Self {
+        var sorted = units;
+        sorted.as_slice().sort_unstable_by(|a, b| compare(b, a));
+        var groups = Vec<CguUnit<>>.new();
+        var continuation = false;
+        while not sorted.is_empty() {
+            let key = kind(sorted[sorted.len() - 1usize]);
+            var group = empty(key);
+            while not sorted.is_empty() and kind(sorted[sorted.len() - 1usize]) == key {
+                let unit = sorted.pop().unwrap();
+                let n = group.units.len();
+                continue while n > 0usize and group.units[n - 1usize].physical_key.* == unit.physical_key;
+                let flags = unit.behavior;
+                if flags.has_capturing_effect {
+                    continuation = true;
+                    group.uses_capturing_continuations = true;
+                }
+                group.units.push(unit);
+            }
+            groups.push(group);
+        }
+        if continuation {
+            groups.push(empty(.continuation_runtime));
+        }
+        for i in 0usize..groups.len() {
+            let value = digest(groups[i], cfg, backend);
+            groups[i].cache_key.* = value;
+        }
+        Self { groups: groups }
+    }
+}
