@@ -43,6 +43,27 @@ fn static_target(body: *BodyIr<>, id: ExprId, witness: bool) -> !ElabErr ?DeclId
     null
 }
 
+-- A computed receiver needs its own slot for the duration of a
+-- comptime call. Projections of a caller's place must instead keep
+-- their original root so a mutation can reach the calling frame.
+fn temporary_receiver(body: *BodyIr<>, id: ExprId) -> !ElabErr bool {
+    var current = id;
+    while true {
+        let view = BodyExprView<.body = body> { id: current }
+        let base = view match {
+            .local_read(_) or .capture(_) => return false,
+            .aggregate(.field { op: _, value, index: _ }) => value,
+            .aggregate(.named { value, name: _ }) => value,
+            .memory(.index { value, index: _ }) => value,
+            .invalid or .other(_) => return error ElabErr.InvalidCall,
+            _ => return true,
+        }
+        return error ElabErr.InvalidCall while base.raw_u32() >= current.raw_u32();
+        current = base;
+    }
+    error ElabErr.InvalidCall
+}
+
 fn parameter_at(items: Slice<Argument>, index: usize) -> bool {
     for i in 0usize..items.len() {
         return true while items[i].index.* == index;
@@ -241,6 +262,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 _ => return error ElabErr.InvalidCall,
             }
         }
+        var steps = Vec<ExprId>.new();
         var data = Vec<BodyOperand>.new();
         data.push(.word(args.len().as(u32)));
         data.push(.word(delivery.len().as(u32)));
@@ -248,14 +270,21 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         for i in 0usize..args.len() {
             let a = args[i].*;
             data.push(.word(a.index.as(u32) * 256u32 + a.defaulted.select(4u32, 0u32) + a.by_ref.select(1u32, 0u32)));
-            data.push(.expr(a.value.unwrap()));
+            let original = a.value.unwrap();
+            let value = if a.by_ref and (temporary_receiver(self.unit.*.body.body, original)!) {
+                self.materialize(n, original, .mutable = true, .is_comptime = true)!.append(steps.ref)
+            } else {
+                original
+            }
+            data.push(.expr(value));
         }
         for i in 0usize..delivery.len() {
             data.push(.expr(delivery[i].*));
         }
-        self.unit.*.body.packet_expr(RawOp.CALL, .expr(callee), data.as_slice(), result, .span = n.span)! {
+        let call = self.unit.*.body.packet_expr(RawOp.CALL, .expr(callee), data.as_slice(), result, .span = n.span)! {
             _ => return error ElabErr.InvalidCall,
         }
+        self.finish_steps(n, steps.as_slice(), call)
     }
 
     fn call(*self, n: HirNode, want: ?TypeRef, trailing: ?HirNodeId) -> !ElabErr ExprId {

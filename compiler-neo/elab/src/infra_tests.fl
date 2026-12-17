@@ -567,3 +567,20 @@ test dynamic_normal_form_application_retains_the_opaque_head {
     std.panic.assert_eq(p.extra_word(result, 0usize), input.decl(0usize).unwrap().raw_u32());
     std.panic.assert_eq(p.extra_word(result, 2usize), TermId.TY_BOOL.raw_u32());
 }
+
+test nested_comptime_calls_materialize_only_the_temporary_receiver {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "struct Cell { item: Type, } impl Cell { pub comptime fn read(self) -> Type { self.item } pub comptime fn set(self, t: Type) { self.item = t; } } comptime fn make() -> Cell { Cell { item: u16 } } comptime fn First() -> Type { make().read() } comptime fn Second() -> Type { var c = make(); c.set(bool); c.read() } typealias A = First(); typealias B = Second();",
+            fc.ref.strings,
+        );
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    literals.prepare_literals(fc.ref, input);
+    var pt = PerThread<fc.ref>.new(0u8);
+    register(input, pt.ref);
+    let a = fc.ref.decls.signature(find(fc.ref, input, "A")).unwrap().term();
+    let b = fc.ref.decls.signature(find(fc.ref, input, "B")).unwrap().term();
+    std.panic.assert_eq(a, TermId.TY_U16);
+    std.panic.assert_eq(b, TermId.TY_BOOL);
+}
