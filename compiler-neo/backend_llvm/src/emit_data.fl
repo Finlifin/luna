@@ -186,7 +186,7 @@ impl:data Writer {
         Value.EMPTY
     }
 
-    fn string_value(*self, id: IirInstId, s: SymId) -> !LlvmBackendErr Value {
+    fn string_image(*self, ty: LlvmTypeKind, s: SymId) -> !LlvmBackendErr Value {
         let m = self.module.*;
         let info = m.cfg.*.info.*.ok_or(LlvmBackendErr.VerificationFailed)!;
         let owner = String<>.from_str(info.strings.*.get(s).ok_or(LlvmBackendErr.VerificationFailed)!);
@@ -205,7 +205,7 @@ impl:data Writer {
         m.globals.push_str("\"\n");
         let addr = self.instruction(.pointer, std.fmt.format("freeze ptr @.s{}", serial));
         let len = self.number(.integer(m.bits()), bytes.len().as(u64));
-        let ptr = self.put(self.number(self.kind(id)!, 0u64), addr, 0u32, false)!;
+        let ptr = self.put(self.number(ty, 0u64), addr, 0u32, false)!;
         self.put(ptr, len, m.bits(), false)
     }
 }

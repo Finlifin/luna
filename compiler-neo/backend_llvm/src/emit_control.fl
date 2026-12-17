@@ -87,7 +87,18 @@ impl:control Writer {
                 },
                 .guard { condition, yes, no } => self.branch(self.visit(condition)!, base + yes.index().as(u32), base + no.index().as(u32)),
                 .test_literal { literal, yes, no } => {
-                    let cond = self.instruction(.integer(1u32), std.fmt.format("icmp eq {} %v{}, {}", input.ty.name(), input.id, literal));
+                    let pat = d.pattern.ok_or(LlvmBackendErr.VerificationFailed)!;
+                    let pattern_kind = unit.pattern_op(pat).ok_or(LlvmBackendErr.VerificationFailed)!;
+                    let value = when {
+                        -- The low word identifies the literal family, the high word is its payload.
+                        pattern_kind == luna_body_ir.RawPatOp.LIT_INLINE => self.number(input.ty, literal'bitvec[32..64].as(u64)),
+                        pattern_kind == luna_body_ir.RawPatOp.LIT_TERM => {
+                            let t = luna_pool.TermId.from_raw(literal.as(u32)).ok_or(LlvmBackendErr.VerificationFailed)!;
+                            self.frozen(t, core, 0u32)!
+                        },
+                        else => return error LlvmBackendErr.VerificationFailed,
+                    }
+                    let cond = self.instruction(.integer(1u32), std.fmt.format("icmp eq {} %v{}, %v{}", input.ty.name(), input.id, value.id));
                     self.branch(cond, base + yes.index().as(u32), base + no.index().as(u32));
                 },
                 .bind { local_pattern, next } => {

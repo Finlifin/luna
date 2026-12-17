@@ -52,6 +52,8 @@ struct Writer {
     error_return: ?TermId = null,
 
     impl use @emit_errors.errors;
+    impl use @emit_effects.effects;
+    impl use @emit_const.constants;
     impl use @emit_data.data;
     impl use @emit_tag.tagged;
     impl use @emit_ops.ops;
@@ -279,7 +281,8 @@ impl Writer {
                 let k = self.kind(id)!;
                 self.instruction(k, std.fmt.format("bitcast i{} {} to {}", k.width(64u32), bits, k.name()))
             },
-            .lit_str(s) => self.string_value(id, s)!,
+            .lit_term(t) => self.frozen(t, self.core(id)!, 0u32)!,
+            .lit_str(s) => self.string_image(self.kind(id)!, s)!,
             .lit_sym(s) => self.number(self.kind(id)!, s.raw_u32().as(u64)),
             .optional_absent => self.optional(id, null)!,
             .optional_present(arg) => self.optional(id, arg)!,
@@ -339,6 +342,8 @@ impl Writer {
             .error_wrap(e) => self.error_wrap(id, e)!,
             .error_elim(e) => self.error_elim(id, e)!,
             .call_direct(c) => self.direct(id, c)!,
+            .effect_handle(h) => self.handle(id, h)!,
+            .effect_request(r) => self.request(id, r)!,
             .effect_run(h) or .effect_computation(h) => self.visit(h.computation)!,
             .runtime_check(c) => {
                 let ok = self.visit(c.condition)!;

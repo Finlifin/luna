@@ -1,0 +1,241 @@
+{-
+    Explicit evidence chain. Each binding stores the previous head, a
+    full operation key, the arm thunk or installed result, local slots
+    and the outer execution context. No handler state is thread-local.
+    Direct passing evaluates its zero-argument arm exactly once.
+-}
+use backend.LlvmBackendErr;
+use emit_fn.{Value, Writer}
+use luna_body_ir.{PatId, RawPatOp}
+use luna_iir.{EffectAbi, EffectRequest, EffectSlot, Handler, IirInstId}
+use std.prelude.*;
+use types.LlvmTypeKind;
+
+fn lookup_ir() -> str {
+@builtin.str.raw {
+    define internal ptr @flurry_find_operation(ptr %ctx, i64 %key) nounwind {
+    entry:
+        %slot = getelementptr i8, ptr %ctx, i64 48
+        %first = load ptr, ptr %slot
+        br label %test
+    test:
+        %p = phi ptr [%first, %entry], [%prev, %next]
+        %empty = icmp eq ptr %p, null
+        br i1 %empty, label %fail, label %compare
+    compare:
+        %kp = getelementptr i8, ptr %p, i64 8
+        %candidate = load i64, ptr %kp
+        %ok = icmp eq i64 %key, %candidate
+        br i1 %ok, label %found, label %next
+    next:
+        %prev = load ptr, ptr %p
+        br label %test
+    found:
+        ret ptr %p
+    fail:
+        call void @llvm.trap()
+        unreachable
+    }
+    }
+}
+
+fn key(operation: u32, args: u32) -> u64 = (operation'bitvec ++ args'bitvec).as(u64);
+
+impl:effects Writer {
+    fn at_offset(*self, base: u32, index: u32) -> u32 {
+        self.instruction(.pointer, std.fmt.format("getelementptr i8, ptr %v{}, i64 {}", base, index)).id
+    }
+
+    fn effect_array(*self, n: usize) -> u32 {
+        self.instruction(.pointer, std.fmt.format("alloca i64, i64 {}, align 16", n.max(1usize))).id
+    }
+
+    fn capture_frame(*self) -> u32 {
+        let frame = self.effect_array(self.locals.len());
+        for i in 0usize..self.locals.len() {
+            let ptr = self.at_offset(frame, i.as(u32) * 8u32);
+            self.store(ptr, Value { ty: .pointer, id: self.locals.get(i).unwrap() });
+        }
+        frame
+    }
+
+    fn recover_frame(*self, frame: u32) {
+        for i in 0usize..self.unit.*.locals.len() {
+            let slot = self.at_offset(frame, i.as(u32) * 8u32);
+            let ptr = self.load(.pointer, slot);
+            self.locals.push(ptr.id);
+        }
+    }
+
+    fn pack_args(*self, req: EffectRequest) -> !LlvmBackendErr u32 {
+        let args = self.effect_array(req.arguments.len());
+        for i in 0usize..req.arguments.len() {
+            let child = self.unit.*.input(req.arguments, i).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let val = self.visit(child)!;
+            let ptr = if val.ty == .unit_type { self.effect_array(1usize) } else { self.result_slot(val.ty) }
+            self.store(ptr, val);
+            let pos = self.at_offset(args, i.as(u32) * 8u32);
+            self.store(pos, Value { ty: .pointer, id: ptr });
+        }
+        args
+    }
+
+    fn request(*self, id: IirInstId, req: EffectRequest) -> !LlvmBackendErr Value {
+        return error LlvmBackendErr.VerificationFailed while self.ctx.* == 0u32;
+        let result = self.kind(id)!;
+        let args = self.pack_args(req)!;
+        let tag = key(req.operation.raw_u32(), req.operation_arguments);
+        if req.abi == .capturing or req.abi == .async_request {
+            self.module.*.declare("declare void @flurry_cont_yield(ptr, ptr, ptr, i64, i64)");
+            let answer = if result == .unit_type { self.effect_array(1usize) } else { self.result_slot(result) }
+            let size = (result.width(self.module.*.bits()) + 7u32) / 8u32;
+            std
+                .fmt
+                .format_into(
+                    self.text,
+                    "  call void @flurry_cont_yield(ptr %v{}, ptr %v{}, ptr %v{}, i64 {}, i64 {})\n",
+                    self.ctx.*,
+                    args,
+                    answer,
+                    size,
+                    tag,
+                );
+            return self.load(result, answer);
+        }
+        self.module.*.declare("declare void @llvm.trap()");
+        self.module.*.declare(lookup_ir());
+        let binding = self.instruction(.pointer, std.fmt.format("call ptr @flurry_find_operation(ptr %v{}, i64 {})", self.ctx.*, tag));
+        let entry = self.load(.pointer, self.at_offset(binding.id, 16u32));
+        return self.load(result, entry.id) while req.abi == .direct_passing;
+        let env = self.load(.pointer, self.at_offset(binding.id, 24u32));
+        let prev = self.load(.pointer, self.at_offset(binding.id, 32u32));
+        self
+            .instruction(
+                result,
+                std.fmt.format("call {} %v{}(ptr %v{}, ptr %v{}, ptr %v{}, ptr null)", result.name(), entry.id, env.id, prev.id, args),
+            )
+    }
+
+    fn match_argument(*self, pat: PatId, ty: LlvmTypeKind, address: u32, failed: u32) -> !LlvmBackendErr void {
+        let u = self.unit.*;
+        var p = pat;
+        for _ in 0usize..64usize {
+            let op = u.pattern_op(p).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let raw = u.pattern_data(p).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let lo = raw'bitvec[0..32].as(u32);
+            let hi = raw'bitvec[32..64].as(u32);
+            return while op == RawPatOp.WILD or op == RawPatOp.UNIT;
+            if op == RawPatOp.BINDING {
+                let dest = self.slot(lo.as(usize))!;
+                self.store(dest, self.load(ty, address));
+                p = PatId.new(hi).ok_or(LlvmBackendErr.VerificationFailed)!;
+                continue;
+            }
+            if op == RawPatOp.LIT_INLINE and ty matches .integer(_) {
+                let arg = self.load(ty, address);
+                let equality = self.instruction(.integer(1u32), std.fmt.format("icmp eq {} %v{}, {}", ty.name(), arg.id, hi));
+                let next = self.fresh();
+                self.branch(equality, next, failed);
+                self.mark(next);
+                return;
+            }
+            return error LlvmBackendErr.UnsupportedIirOp;
+        }
+        error LlvmBackendErr.VerificationFailed
+    }
+
+    fn match_params(*self, p: PatId, slot: EffectSlot, args: u32, failed: u32) -> !LlvmBackendErr void {
+        let u = self.unit.*;
+        let raw = u.pattern_data(p).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let count = raw'bitvec[0..32].as(usize);
+        let start = raw'bitvec[32..64].as(usize);
+        return error LlvmBackendErr.VerificationFailed while u.pattern_op(p) != RawPatOp.TUPLE;
+        for i in 0usize..count {
+            let field = u.pattern_word(start + i).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let arg = PatId.new(field).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let ty = self.module.*.kind(self.module.*.child(slot.signature.core, 2usize + i)!)!;
+            let cell = self.at_offset(args, i.as(u32) * 8u32);
+            let value = self.load(.pointer, cell);
+            self.match_argument(arg, ty, value.id, failed)!;
+        }
+    }
+
+    fn emit_arm(*self, h: Handler, slot: EffectSlot, ret: LlvmTypeKind) -> !LlvmBackendErr u32 {
+        let number = self.module.*.serial();
+        var arm = Writer.new(self.unit.*, self.module.*);
+        arm.next = 5u32;
+        arm.ctx = 2u32;
+        arm.returns = ret;
+        std.fmt.format_into(arm.text.ref, "define internal {} @flurry_arm_{}(ptr %v1, ptr %v2, ptr %v3, ptr %v4) nounwind ", ret.name(), number);
+        arm.text.push_str("{\nentry:\n");
+        arm.recover_frame(1u32);
+        for j in 0usize..slot.arms.len_usize() / 3usize {
+            let row = self.unit.*.handler_arm(h, slot, j).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let failed = arm.fresh();
+            arm.match_params(row.pattern, slot, 3u32, failed)!;
+            if row.guard is condition? do {
+                let yes = arm.fresh();
+                arm.branch(arm.visit(condition)!, yes, failed);
+                arm.mark(yes);
+            }
+            let result = arm.visit(row.body)!;
+            if not arm.terminated {
+                return error LlvmBackendErr.VerificationFailed while result.ty != ret;
+                arm.finish(result);
+            }
+            arm.mark(failed);
+        }
+        arm.trap();
+        arm.text.push_str("}\n");
+        self.module.*.globals.push_str(arm.text.as_str());
+        number
+    }
+
+    fn root_context(*self) -> u32 {
+        let ctx = self.effect_array(8usize);
+        std.fmt.format_into(self.text, "  store i512 0, ptr %v{}, align 16\n", ctx);
+        ctx
+    }
+
+    fn handle(*self, id: IirInstId, h: Handler) -> !LlvmBackendErr Value {
+        let size = self.unit.*.extra_slice().get(h.slots.start_usize()).ok_or(LlvmBackendErr.VerificationFailed)!.as(usize);
+        let saved = self.ctx.*;
+        let parent = if saved == 0u32 { self.root_context() } else { saved }
+        let ctx = self.effect_array(8usize);
+        self.store(ctx, self.load(.aggregate(512u32), parent));
+        let frame = self.capture_frame();
+        let head = self.at_offset(ctx, 48u32);
+        for i in 0usize..size {
+            let slot = self.unit.*.handler_slot(h, i).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let result = self.module.*.kind(self.module.*.child(slot.signature.core, 0usize)!)!;
+            return error LlvmBackendErr.UnsupportedIirOp while slot.abi == .capturing or slot.abi == .async_request;
+            let name = self.emit_arm(h, slot, result)!;
+            let code = if slot.abi == .direct_passing {
+                let val =
+                    self
+                        .instruction(
+                            result,
+                            std.fmt.format("call {} @flurry_arm_{}(ptr %v{}, ptr %v{}, ptr null, ptr null)", result.name(), name, frame, parent),
+                        );
+                let addr = if result == .unit_type { self.effect_array(1usize) } else { self.result_slot(result) }
+                self.store(addr, val);
+                addr
+            } else {
+                self.instruction(.pointer, std.fmt.format("freeze ptr @flurry_arm_{}", name)).id
+            }
+            let binding = self.effect_array(5usize);
+            self.store(binding, self.load(.pointer, head));
+            let tag = key(slot.operation.raw_u32(), slot.operation_arguments);
+            self.store(self.at_offset(binding, 8u32), self.number(.integer(64u32), tag));
+            self.store(self.at_offset(binding, 16u32), Value { ty: .pointer, id: code });
+            self.store(self.at_offset(binding, 24u32), Value { ty: .pointer, id: frame });
+            self.store(self.at_offset(binding, 32u32), Value { ty: .pointer, id: parent });
+            self.store(head, Value { ty: .pointer, id: binding });
+        }
+        self.ctx.* = ctx;
+        let value = self.visit(h.computation)!;
+        self.ctx.* = saved;
+        return error LlvmBackendErr.VerificationFailed while not self.terminated.* and self.kind(id)! != value.ty;
+        value
+    }
+}

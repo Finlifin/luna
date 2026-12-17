@@ -14,13 +14,17 @@ use types.LlvmTypeKind;
 impl:tagged Writer {
     fn optional(*self, id: IirInstId, payload: ?IirInstId) -> !LlvmBackendErr Value {
         let core = self.core(id)!;
-        let k = self.kind(id)!;
+        let value: ?Value = if payload is arg? do { self.visit(arg)! } else { null }
+        self.optional_image(core, value)
+    }
+
+    fn optional_image(*self, core: TermId, payload: ?Value) -> !LlvmBackendErr Value {
+        let k = self.module.*.kind(core)!;
         let m = self.module.*;
         let child = TermId.from_raw(m.pool.*.data_of(core)).ok_or(LlvmBackendErr.VerificationFailed)!;
         let inner = m.layout(child)!;
         let niche = inner.niche;
-        if payload is arg? do {
-            let value = self.visit(arg)!;
+        if payload is value? do {
             return self.cast(value, k, false, false) while niche != .none;
             return self.put(self.number(k, 1u64), value, inner.align * 8u32, false);
         }
