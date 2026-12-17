@@ -1,0 +1,17 @@
+use std.prelude.*;
+
+fn render(items: Slice<bool>) -> String<> {
+    var out = String<>.new();
+    for i in 0usize..items.len() {
+        items[i].* match {
+            true => out.push_str(std.fmt.format("{}", 1u32).as_str()),
+            false => out.push_str(std.fmt.format("{}", 2u32).as_str()),
+        }
+    }
+    out
+}
+
+pub fn main() {
+    let items = [true];
+    std.panic.assert_eq(render(items.as_slice()).as_str(), "1");
+}
