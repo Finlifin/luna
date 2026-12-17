@@ -43,6 +43,12 @@ fn snapshot(fc: *Fcu<>, units: Slice<luna_iir.IirUnit<>>) -> &fc !DriverErr Code
             hash.write_u64(fc.pool.content_hash(field));
         }
         var row = CodegenDecl { name: meta.name, kind: meta.kind, niche: niche, fields: range, value: null, signature: null }
+        if meta.abi is convention? do {
+            let abi = fc.strings.get(convention).ok_or(DriverErr.CacheCorrupted)!;
+            var link = luna_iir.FunctionLinkAttrs.default_internal();
+            link.call_conv = luna_iir.CallConv.from_abi(abi).ok_or(DriverErr.InvalidRequest)!;
+            row.link = link;
+        }
         hash.write_u32(signature.is_some().select(1u32, 0u32));
         if signature is sig? do {
             row.signature = sig.term();

@@ -1,0 +1,7 @@
+^attrs.abi(.win64)
+fn calculate(value: i32) -> i32;
+
+pub fn main() -> i32 {
+    let f = calculate;
+    calculate(f(21i32))
+}

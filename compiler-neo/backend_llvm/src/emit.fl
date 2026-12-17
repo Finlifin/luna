@@ -50,6 +50,15 @@ impl Program {
         info.strings.*.get(entry.name).unwrap_or("")
     }
 
+    fn import_convention(*self, id: DeclId) -> luna_iir.CallConv {
+        if self.decl(id) is d? do {
+            if d.link is link? do {
+                return link.call_conv;
+            }
+        }
+        .c_abi
+    }
+
     fn link(*self, key: PhysicalCodegenKey) -> FunctionLinkAttrs {
         if self.definition(key) is def? do {
             return def.link_attrs.*;

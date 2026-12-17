@@ -291,6 +291,20 @@ pub enum CallConv {
 
 derive Clone, Copy, Eq, Debug for CallConv;
 
+impl CallConv {
+    pub pure fn from_abi(name: str) -> ?Self {
+        name match {
+            "C" or "c" => .c_abi,
+            "system" => .system_abi,
+            "stdcall" => .stdcall,
+            "win64" => .win64,
+            "sysv64" => .sysv64,
+            "cold" => .cold_cc,
+            _ => null,
+        }
+    }
+}
+
 pub struct FunctionLinkAttrs {
     pub call_conv: CallConv,
     pub is_cold: bool,

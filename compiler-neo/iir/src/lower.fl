@@ -199,15 +199,7 @@ impl Lower {
         self.out.*.symbol.* = meta.name;
         if meta.abi is key? do {
             let name = self.fc.*.strings.get(key).ok_or(IirVerifyErr.MalformedTypeRef)!;
-            self.out.*.link_attrs.call_conv.* = name match {
-                "C" or "c" => .c_abi,
-                "system" => .system_abi,
-                "stdcall" => .stdcall,
-                "win64" => .win64,
-                "sysv64" => .sysv64,
-                "cold" => .cold_cc,
-                _ => return error IirVerifyErr.MalformedTypeRef,
-            }
+            self.out.*.link_attrs.call_conv.* = unit.CallConv.from_abi(name).ok_or(IirVerifyErr.MalformedTypeRef)!;
         }
         let flags = summary.flags;
         let body_flags = body.flags.*;

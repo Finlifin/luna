@@ -42,6 +42,7 @@ impl:calls Writer {
             conv = module.link(k).call_conv;
             external = module.definition(k).is_none();
         } else {
+            conv = module.import_convention(c.target);
             name.push_str(module.name(c.target));
         }
         return error LlvmBackendErr.UnsupportedIirOp while name.is_empty();
@@ -137,6 +138,7 @@ impl:references Writer {
             conv = m.link(key).call_conv;
             external = m.definition(key).is_none();
         } else {
+            conv = m.import_convention(decl);
             name.push_str(m.name(decl));
         }
         return error LlvmBackendErr.VerificationFailed while name.is_empty();

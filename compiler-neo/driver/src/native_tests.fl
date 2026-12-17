@@ -110,3 +110,12 @@ test quote_storage_uses_exactly_the_non_global_parameters {
     std.panic.assert_eq(mismatch.exit_code, 1i32);
     std.panic.assert_eq(mismatch.diagnostics[0usize].code.*.number, 5101u16);
 }
+
+test external_declarations_share_the_definition_calling_convention {
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let request = SemanticRequest { path: "compiler-neo/driver/fixtures/wave5/callconv.fl", sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
+    let dump = engine.execute_semantic(.dump_cmd(.llvm), request).unwrap();
+    std.panic.assert_eq(dump.exit_code, 0i32);
+    std.panic.assert(dump.payload.as_str().contains("declare win64cc i32 @calculate"));
+    std.panic.assert(dump.payload.as_str().contains("call win64cc i32 @calculate"));
+}
