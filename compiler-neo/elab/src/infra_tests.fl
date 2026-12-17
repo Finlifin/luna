@@ -478,3 +478,34 @@ test unavailable_member_body_preserves_the_nested_source_diagnostic {
     std.panic.assert_eq(count, 1usize);
     std.panic.assert_eq(code, 4101u16);
 }
+
+test generic_inherent_call_specializes_reordered_receiver_arguments {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "struct Cell where A, B {} impl Cell<Y, X> where X, Y { pub comptime fn read(self, v: X) -> X { v } } comptime fn pick(c: Cell<bool,u32>, x: u32) -> u32 { c.read(x) }",
+            fc.ref.strings,
+        );
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    let d = find(fc.ref, input, "pick");
+    var pt = PerThread<fc.ref>.new(0u8);
+    let body = freeze.elaborate_fn_body(pt.ref, input, d)# {
+        emit_diag(_) => std.panic.panic("receiver instantiation failed"),
+    }
+    let frozen = body.unwrap();
+    std.panic.assert_eq(frozen.ref.ty_of(frozen.root.unwrap()).unwrap().core, TermId.TY_U32);
+}
+
+test trusted_comptime_sequence_binding_preserves_the_declared_element_domain {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "pub const Elements: pure comptime fn<T: Type> -> Type = .List'builtin; comptime fn Choose() -> Type { let items: Elements<Type> = [u16, bool]; items[0] } typealias First = Choose();",
+            fc.ref.strings,
+        );
+    var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    std.panic.assert(ingest.compiler_symbol(input, input.decl(0usize).unwrap()).is_none());
+    input.sysroot_count = 1usize;
+    let result = registered_signature(fc.ref, input, "First");
+    std.panic.assert_eq(result, TermId.TY_U16);
+}

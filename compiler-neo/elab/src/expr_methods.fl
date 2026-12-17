@@ -210,6 +210,18 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         picked
     }
 
+    fn inherent_signature(*self, d: DeclId, t: TypeRef) -> !ElabErr TermId {
+        let sig = self.signature(d)!;
+        return sig while self.phase() != .comptime_phase;
+        let scope? = self.input.*.for_decl(d) else { return sig; }
+        let row = scope.owner(d).unwrap();
+        let parent? = scope.relocate(row.lexical_parent.ok_or(ElabErr.InvalidDeclaration)!) else { return sig; }
+        var owner = Binder.open(fc, scope, parent)!;
+        let inputs = infra_inherent.receiver_inputs(owner.ref, t)!;
+        return sig while inputs.is_empty();
+        self.member_signature(sig, parent, t, inputs.as_slice())
+    }
+
     fn method(*self, n: HirNode) -> !ElabErr Invocation {
         let origin = self.child(n, 0usize)!;
         let source = self.check(origin, null)!;
@@ -223,7 +235,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             picked = infra_inherent.tentative(binder.ref, t.core, name)!;
         }
         if picked is id? do {
-            let sig = self.signature(id)!;
+            let sig = self.inherent_signature(id, t)!;
             let method = self.emit(n, RawOp.FUNCTION, id.raw_u32().as(u64), ty(sig));
             let by_ref = self.input.*.for_decl(id).unwrap().owner(id).unwrap().modifiers.is_comptime;
             return Invocation { callee: method, receiver: receiver, by_ref: by_ref }

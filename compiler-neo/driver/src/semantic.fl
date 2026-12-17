@@ -63,7 +63,8 @@ fn compile_resolved(
     var attrs_root: ?ModuleId = null;
     var builtin_root: ?ModuleId = null;
     var standard: ?luna_base.PackageId = null;
-    for i in 0usize..project.sysroot_count.* {
+    let sysroot_count = project.sysroot_count.*;
+    for i in 0usize..sysroot_count {
         let pkg = project.packages[i];
         let name = fc.strings.get(pkg.name.*).unwrap_or("");
         name match {
@@ -103,6 +104,7 @@ fn compile_resolved(
         inputs[i].links.* = links.ref;
         inputs[i].files.* = files.as_slice();
         inputs[i].ranges.* = ranges.as_slice();
+        inputs[i].sysroot_count.* = sysroot_count;
         inputs[i].builtin_root.* = builtin_root;
         inputs[i].attrs_root.* = attrs_root;
         inputs[i].package_names.* = names.as_slice();

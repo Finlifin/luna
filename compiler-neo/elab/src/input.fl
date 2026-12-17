@@ -12,6 +12,7 @@ pub struct UnitInput {
     pub range: ExtraSlice,
     pub attrs_root: ?ModuleId = null,
     pub builtin_root: ?ModuleId = null,
+    pub sysroot_count: usize = 0usize,
     pub package_name: ?SymId = null,
     pub module_name: ?SymId = null,
     pub package_names: ?Slice<SymId> = null,

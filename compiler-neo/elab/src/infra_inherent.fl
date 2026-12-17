@@ -86,15 +86,7 @@ fn applicable(b: *Binder, proven: Evidence, candidate: TermId) -> bool {
             return false while infra_reflect.head(fc, ty) != head;
         },
         .category(kind) => {
-            let file? = b.input.*.for_decl(head) else { return false; }
-            return false while ingest.builtin_package(file) != file.hir.pkg.*;
-            let owner? = file.owner(head) else { return false; }
-            let body? = owner.body else { return false; }
-            let binding = file.hir.node(body).unwrap();
-            let view? = binding.view else { return false; }
-            return false while view.kind != .builtin_sym;
-            let argument? = file.hir.child(body, 0usize) else { return false; }
-            let symbol? = file.hir.node(argument).unwrap().name else { return false; }
+            let symbol? = ingest.compiler_symbol(b.input.*, head) else { return false; }
             return false while infra_eval.builtin_kind(fc.strings.get(symbol).unwrap_or("")) != kind;
         },
     }
@@ -163,4 +155,44 @@ fn tentative(b: *Binder, receiver: TermId, key: SymId) -> !ElabErr ?DeclId {
         .UnknownName => return null,
         err => return error err,
     }
+}
+
+-- An impl can reorder its parameters. Solve the actual
+-- receiver against its declared subject rather than assuming parameter
+-- order is the same as constructor order.
+fn receiver_inputs(b: *Binder, t: luna_pool.TypeRef) -> !ElabErr Vec<luna_pool.TypeRef> {
+    let fc = b.fc.*;
+    let row = b.owner.*;
+    let file = b.input.*;
+    let hir = file.hir;
+    var inputs = Vec<luna_pool.TypeRef>.new();
+    var arena = luna_pool.InferenceArena<>.new();
+    var formals = Vec<luna_pool.InferTermId>.new();
+    for j in 0usize..hir.node(row.node).unwrap().children.len_usize() {
+        let node = b.child(row.node, j)!;
+        let item = hir.node(node).unwrap();
+        continue while not (item.element matches .clause(.clause_parameter));
+        let sort = b.domain_sort(node, item);
+        continue while sort == 2u32;
+        let kind: luna_pool.Sort = if sort == 0u32 { .ty } else { .comptime_val }
+        let m = arena.ref.fresh_meta(kind, item.span);
+        formals.push(arena.ref.try_intern_term(.meta(m)).unwrap());
+    }
+    return inputs while formals.is_empty();
+    let formal = b.receiver()!;
+    let receiver_pattern = arena.ref.try_instantiate(formal, t.env, formals.as_slice()).unwrap();
+    let actual = arena.ref.try_intern_term(.frozen(t)).unwrap();
+    let ok = arena.ref.unify_in(fc.pool, receiver_pattern, actual)! {
+        _ => return error ElabErr.TypeMismatch,
+    }
+    return error ElabErr.TypeMismatch while not ok;
+    for i in 0usize..formals.len() {
+        inputs
+            .push(
+                arena.ref.freeze_to_type_ref(fc.pool, formals.get(i).unwrap(), 0u32)! {
+                    _ => return error ElabErr.UnresolvedMandatoryObligation,
+                },
+            );
+    }
+    inputs
 }

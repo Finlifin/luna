@@ -4,7 +4,7 @@
     Builtin protocol spellings are interpreted only in the package identified by the supplied root.
 -}
 use input.UnitInput;
-use luna_base.{DeclId, ExtraSlice, PackageId}
+use luna_base.{DeclId, ExtraSlice, PackageId, SymId}
 use luna_fcu.Fcu;
 use luna_hir.FileHir;
 use luna_resolution.{ImplOverlay, Protocol}
@@ -30,21 +30,31 @@ fn builtin_package(input: UnitInput) -> ?PackageId {
 
 -- Resolve the compiler symbol on the defining take-view. Reexports and
 -- aliases therefore cannot choose a different binding by spelling alone.
+fn compiler_symbol(input: UnitInput, id: DeclId) -> ?SymId {
+    let file = input.for_decl(id)?;
+    let pkg = file.hir.pkg.*;
+    if input.sysroot_count == 0usize {
+        return null while builtin_package(input) != pkg;
+    } else {
+        return null while pkg.index() >= input.sysroot_count;
+    }
+    let owner = file.owner(id)?;
+    return null while owner.lexical_parent.is_some() or not (owner.item_tag matches .const_def or .typealias_def);
+    let hir = file.hir;
+    let body = owner.body?;
+    let view = hir.node(body)?.view?;
+    return null while view.kind != .builtin_sym;
+    hir.node(hir.child(body, 0usize)?)?.name
+}
+
 fn builtin_binding(fc: *Fcu<>, input: UnitInput, name: str) -> ?DeclId {
-    let pkg = builtin_package(input)?;
+    let symbol = fc.strings.lookup(name)?;
     var found: ?DeclId = null;
-    for i in 0usize..fc.decls.len() {
-        let id = DeclId.new(fc.decls.first_local() + i.as(u32))?;
-        let source? = fc.decls.source(id) else { continue; }
-        continue while source.owner.lexical_parent.is_some() or not (source.owner.item_tag matches .const_def or .typealias_def);
-        let body? = source.owner.body else { continue; }
-        let file? = input.for_decl(id) else { continue; }
-        let hir = file.hir;
-        continue while hir.pkg.* != pkg;
-        let view? = hir.node(body)?.view else { continue; }
-        continue while view.kind != .builtin_sym;
-        let key = hir.node(hir.child(body, 0usize)?)?.name?;
-        continue while fc.strings.get(key) != name;
+    let start = fc.decls.first_local();
+    let count = fc.decls.len();
+    for i in 0usize..count {
+        let id = DeclId.new(start + i.as(u32))?;
+        continue while compiler_symbol(input, id) != symbol;
         return null while found.is_some();
         found = id;
     }
