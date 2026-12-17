@@ -6,7 +6,7 @@
 use luna_base.{ExtraSlice, StagePhase}
 use luna_fcu.ImplRequirement;
 use luna_pool.{TermId, TypeRef}
-use ptc.PtcProp;
+use ptc.{Evidence, PtcProp}
 use search.{Query, Search, TrialErr}
 use std.mem.Allocator;
 use std.prelude.*;
@@ -20,15 +20,35 @@ where
     PA :- Allocator,
     quote pa: lift *PA,
 {
-    fn discharge(*self, prop: PtcProp) -> !TrialErr void {
+    fn prove(*self, prop: PtcProp) -> Evidence {
+        let result = self.ptc.*.prove_in(prop, self.unit.*.pool, self.fuel.*);
+        self.fuel.* = result.remaining;
+        result
+    }
+
+    fn constructor_of(*self, term: TermId) -> !TrialErr ?TermId {
+        let proof = self.prove(.ty_eq(term, term));
+        proof.outcome match {
+            .proved(_) => proof.representative,
+            .refuted(_) => error TrialErr.Rejected,
+            .blocked { wait_key, observed_gen } => error TrialErr.Pending(wait_key, observed_gen),
+            .unknown(.budget_exhausted) => error TrialErr.Budget,
+            .unknown(.allocation_failed) => error TrialErr.Allocation,
+            .unknown(reason) => error TrialErr.Failed(.unresolved_requirement(reason)),
+        }
+    }
+
+    fn discharge(*self, prop: PtcProp, .matching: bool = false) -> !TrialErr void {
         self.spend()!;
-        let verdict = self.ptc.*.prove(prop, .pool = self.unit.*.pool, .fuel = self.fuel.*);
+        let verdict = self.prove(prop).outcome;
         verdict match {
             .proved(_) => {},
             .refuted(_) => return error TrialErr.Rejected,
             .blocked { wait_key, observed_gen } => return error TrialErr.Pending(wait_key, observed_gen),
             .unknown(.budget_exhausted) => return error TrialErr.Budget,
-            .unknown(_) => return error TrialErr.Rejected,
+            .unknown(.allocation_failed) => return error TrialErr.Allocation,
+            .unknown(.unprovable) if matching => return error TrialErr.Rejected,
+            .unknown(reason) => return error TrialErr.Failed(.unresolved_requirement(reason)),
         }
     }
 
@@ -56,13 +76,15 @@ where
                 let empty = Vec<TypeRef>.new();
                 let query = Query { subject: subject, trait_decl: id, args: empty.as_slice(), phase: phase }
                 let proof = PtcProp.trait_sat { subject: subject, trait_decl: id, args: ExtraSlice.EMPTY, phase: phase }
-                let oracle = self.ptc.*.prove(proof, .pool = pool, .fuel = self.fuel.*);
+                let oracle = self.prove(proof).outcome;
                 oracle match {
                     .proved(_) => return,
                     .blocked { wait_key, observed_gen } => return error TrialErr.Pending(wait_key, observed_gen),
                     .unknown(.budget_exhausted) => return error TrialErr.Budget,
                     .unknown(.unprovable) => {},
-                    _ => return error TrialErr.Rejected,
+                    .unknown(.allocation_failed) => return error TrialErr.Allocation,
+                    .unknown(reason) => return error TrialErr.Failed(.unresolved_requirement(reason)),
+                    .refuted(_) => return error TrialErr.Rejected,
                 }
                 let result = self.choose(query, depth + 1u32);
                 result.outcome match {
@@ -71,7 +93,8 @@ where
                     .blocked { wait_key, observed_gen, ... } => return error TrialErr.Pending(wait_key, observed_gen),
                     .invalid_image(err) => return error TrialErr.InvalidImage(err),
                     .allocation_failed => return error TrialErr.Allocation,
-                    _ => return error TrialErr.Rejected,
+                    .no_matching_impl => return error TrialErr.Rejected,
+                    failure => return error TrialErr.Failed(failure),
                 }
                 proof
             },

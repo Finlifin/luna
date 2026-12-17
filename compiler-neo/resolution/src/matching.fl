@@ -5,7 +5,7 @@
 -}
 use luna_base.ItemRelSpan;
 use luna_pool.{MetaId, RawTermTag, TermId, TypeRef, data_is_term}
-use overlay.Candidate;
+use overlay.{Candidate, abstract_head}
 use precision.Shape;
 use ptc.PtcProp;
 use search.{Query, Search, TrialErr}
@@ -29,14 +29,7 @@ where
         }
         let arena = self.inf.*;
         let pool = self.unit.*.pool;
-        let empty = Vec<TypeRef>.new();
-        let ty = if value.has_runtime_env() {
-            pool.try_instantiate(value, empty.as_slice())! {
-                _ => return error TrialErr.Allocation,
-            }
-        } else {
-            value
-        }
+        let ty = self.projected(value)!;
         if slots.get(index).unwrap() is meta? do {
             let old = self.bound_value(meta)!;
             return self.equivalent(old, ty);
@@ -65,15 +58,26 @@ where
         ty
     }
 
-    fn equivalent(*self, pattern: TypeRef, value: TypeRef) -> !TrialErr void {
+    fn projected(*self, subject: TypeRef) -> !TrialErr TypeRef {
+        return subject while not subject.has_runtime_env();
+        let empty = Vec<TypeRef>.new();
+        self.unit.*.pool.try_instantiate(subject, empty.as_slice())! {
+            _ => return error TrialErr.Allocation,
+        }
+    }
+
+    fn equivalent(*self, a: TypeRef, b: TypeRef) -> !TrialErr void {
+        let pattern = self.projected(a)!;
+        let value = self.projected(b)!;
         return while pattern == value;
+        return error TrialErr.Rejected while self.unit.*.pool.sort(pattern.core) != self.unit.*.pool.sort(value.core);
         return error TrialErr.Rejected while pattern.env != value.env;
         let prop: PtcProp = self.unit.*.pool.sort(pattern.core) match {
             .ty => .ty_eq(pattern.core, value.core),
             .comptime_val => .val_eq(pattern.core, value.core),
             .runtime_val => return error TrialErr.Rejected,
         }
-        self.discharge(prop)
+        self.discharge(prop, .matching = true)
     }
 
     fn visit(*self, slots: *Vec<?MetaId>, pattern: TypeRef, value: TypeRef, binders: u32, depth: u32) -> !TrialErr void {
@@ -88,6 +92,12 @@ where
             return error TrialErr.Rejected while pool.sort(a) != pool.sort(b);
             return self.capture(slots, index, value) while level == binders;
         }
+        if abstract_head(pool.tag_of(b)) and not abstract_head(tag) {
+            if self.constructor_of(b)! is rep? do {
+                let child = self.projected(TypeRef.with_env(rep, value.env))!;
+                return self.visit(slots, pattern, child, binders, depth + 1u32);
+            }
+        }
         return self.equivalent(pattern, value) while tag != pool.tag_of(b);
         let next = depth + 1u32;
         if data_is_term(tag) {
@@ -96,25 +106,15 @@ where
             return self.visit(slots, TypeRef.with_env(x, pattern.env), TypeRef.with_env(y, value.env), binders, next);
         }
         let n = pool.extra_slice(a).len_usize();
-        if n == 0usize {
-            if tag == RawTermTag.HOLE {
-                let empty = Vec<TypeRef>.new();
-                let x = pool.try_instantiate(pattern, empty.as_slice())! {
-                    _ => return error TrialErr.Allocation,
-                }
-                let y = pool.try_instantiate(value, empty.as_slice())! {
-                    _ => return error TrialErr.Allocation,
-                }
-                return self.equivalent(x, y);
-            }
-            return self.equivalent(TypeRef.pure_core(a), TypeRef.pure_core(b));
-        }
+        return self.equivalent(pattern, value) while n == 0usize;
         return error TrialErr.Rejected while n != pool.extra_slice(b).len_usize();
         let inner = binders + (tag == RawTermTag.FUNCTION).select(1u32, 0u32);
         for i in 0usize..n {
             let x = pool.extra_word(a, i).unwrap();
             let y = pool.extra_word(b, i).unwrap();
-            if not pool.extra_is_term(a, i) {
+            let term = pool.extra_is_term(a, i);
+            return error TrialErr.Rejected while term != pool.extra_is_term(b, i);
+            if not term {
                 return error TrialErr.Rejected while x != y;
                 continue;
             }

@@ -6,8 +6,8 @@
 use flimg.{FlimgErr, FlimgSectionId}
 use flimg_reader.{MappedFlimg, key_at}
 use flimg_writer.Section;
-use luna_base.{DeclId, DiskHandle}
-use luna_pool.{RawTermTag, ReadonlyLane, SemanticPool, TermId, data_is_decl, data_is_term}
+use luna_base.{DeclId, DiskHandle, StringPool, SymId}
+use luna_pool.{RawTermTag, ReadonlyLane, SemanticPool, TermId, data_is_decl, data_is_symbol, data_is_term}
 use luna_pool.{TermProbe, term_capacity}
 use mmap_kit.Mapping;
 use ordered_map.OrderedMap;
@@ -29,6 +29,7 @@ struct TermPlan {
     positions: OrderedMap<TermId, u32>,
     external: OrderedMap<TermId, u32>,
     decls: OrderedMap<u32, u32>,
+    symbols: OrderedMap<u32, u32>,
     local_base: u32,
 }
 
@@ -47,8 +48,10 @@ impl TermPlan {
             positions: OrderedMap<TermId, u32>.new(),
             external: OrderedMap<TermId, u32>.new(),
             decls: OrderedMap<u32, u32>.new(),
+            symbols: OrderedMap<u32, u32>.new(),
             local_base: local_base,
         }
+        let _ = plan.symbol(0u32)!;
         for i in 0u32..64u32 {
             plan.ref.order.push(TermId.from_raw(i).unwrap());
         }
@@ -175,6 +178,21 @@ impl TermPlan {
         handle.to_u32()
     }
 
+    -- Assign image-local ordinals only to symbols actually referenced by
+    -- this package. Unrelated imported strings never enter the new image.
+    fn symbol(*self, raw: u32) -> !FlimgErr u32
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.symbols.buffer(), .heap) and system(),
+    {
+        return error FlimgErr.InvalidHandle while SymId.new(raw).is_none();
+        if self.symbols.get(raw) is slot? do {
+            return slot;
+        }
+        let slot = self.symbols.len().as(u32);
+        let _ = self.symbols.insert(raw, slot);
+        slot
+    }
+
     fn decl(*self, raw: u32) -> !FlimgErr u32
     where
         outcomes modify(self) and read(.heap) and write(.heap) and kill(self.decls.buffer(), .heap) and system(),
@@ -212,6 +230,7 @@ impl TermPlan {
                 len != 0u32 => offset,
                 data_is_term(tag) => plan.term(TermId.from_raw(raw).ok_or(FlimgErr.InvalidHandle)!)!,
                 data_is_decl(tag) => plan.decl(raw)!,
+                data_is_symbol(tag) => plan.symbol(raw)!,
                 else => raw,
             }
             if i >= 64usize and len == 0u32 {
@@ -238,6 +257,7 @@ impl TermPlan {
                 let word = when {
                     pool.extra_is_term(id, j) => plan.term(TermId.from_raw(raw).ok_or(FlimgErr.InvalidHandle)!)!,
                     pool.extra_is_decl(id, j) => plan.decl(raw)!,
+                    pool.extra_is_symbol(id, j) => plan.symbol(raw)!,
                     else => raw,
                 }
                 key.push_disk(word);
@@ -297,7 +317,7 @@ fn resolve_import(data: mmap_kit.ReadView, offset: usize, images: Slice<MappedFl
     error FlimgErr.MissingImport
 }
 
-fn mapped_lane(file: *File, image: *MappedFlimg, images: Slice<MappedFlimg>, decl_base: u32) -> !FlimgErr ReadonlyLane {
+fn mapped_lane(file: *File, image: *MappedFlimg, images: Slice<MappedFlimg>, decl_base: u32, strings: *StringPool<>) -> !FlimgErr ReadonlyLane {
     let record = image.section(.import_table);
     let data = image.view(.import_table, 0usize, record.byte_len.as(usize))!;
     return error FlimgErr.InvalidRecord while data.len() < 8usize;
@@ -338,6 +358,7 @@ fn mapped_lane(file: *File, image: *MappedFlimg, images: Slice<MappedFlimg>, dec
     let mapped = unsafe { Mapping.file(file, d.offset, size) }! {
         _ => return error FlimgErr.IoFailed,
     }
+    let symbols = image.map_symbols(strings)!;
     ReadonlyLane
         .new(
             mapped,
@@ -348,6 +369,7 @@ fn mapped_lane(file: *File, image: *MappedFlimg, images: Slice<MappedFlimg>, dec
             .decl_base = decl_base,
             .decl_count = image.section(.decl_table).entry_count.as(usize),
             .decl_imports = decl_imports,
+            .symbol_remap = symbols,
         )! {
         _ => return error FlimgErr.InvalidTerm,
     }

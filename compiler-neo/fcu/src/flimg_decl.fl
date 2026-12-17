@@ -4,7 +4,8 @@
     handles except image-local symbol and module indices. The cold source
     record carries header and body digests independently.
 -}
-use decl_table.{DeclMeta, DenseDeclTable}
+use decl_columns.DeclColumns;
+use decl_table.DeclMeta;
 use flimg.FlimgErr;
 use flimg_reader.{MappedFlimg, uint}
 use flimg_swiss.{Swiss, export_hash}
@@ -52,25 +53,47 @@ fn append_layout(out: *Section, layout: ?TypeLayout) {
     out.word(l.is_zst.select(1u32, 0u32));
 }
 
-fn exports(table: *DenseDeclTable, strings: *StringPool<>) -> !FlimgErr Section {
+fn exports(table: *DeclColumns, strings: *StringPool<>, plan: *TermPlan) -> !FlimgErr Section {
     var swiss = Swiss.new(table.len())!;
     for i in 0usize..table.len() {
         let row = table.meta.get(i).unwrap();
         continue while not row.exported;
         let name? = strings.get(row.name) else { return error FlimgErr.InvalidHandle; }
-        swiss.insert(export_hash(row.module, name), row.module, row.name.raw_u32(), ExtraSlice.new(i.as(u32), 1u32).unwrap())!;
+        swiss
+            .insert(
+                export_hash(row.module, name),
+                row.module,
+                plan.symbols.get(row.name.raw_u32()).ok_or(FlimgErr.InvalidHandle)!,
+                ExtraSlice.new(i.as(u32), 1u32).unwrap(),
+            )!;
     }
     swiss.encode(.export_swiss_table)
 }
 
-fn declarations(table: *DenseDeclTable, input: TermPlan) -> !FlimgErr Tuple<TermPlan, Section> {
+fn declarations(table: *DeclColumns, input: TermPlan) -> !FlimgErr Tuple<TermPlan, Section> {
     var plan = input;
     var out = Section.new(.decl_table, table.len());
-    let field_end = table.fields.len().as(u32);
-    let assoc_end = field_end.checked_add(table.associated.len().as(u32)).ok_or(FlimgErr.ImageTooLarge)!;
+
+    -- Repack live ranges by DeclId. Worker publication order and obsolete
+    -- storage from earlier generations must never affect the image.
+    var field_end = 0u32;
+    var assoc_len = 0u32;
+    var offset_end = 0u32;
     for i in 0usize..table.len() {
         let row = table.meta.get(i).unwrap();
-        out.word(row.name.raw_u32());
+        field_end = field_end.checked_add(row.fields.len).ok_or(FlimgErr.ImageTooLarge)!;
+        assoc_len = assoc_len.checked_add(row.associated.len).ok_or(FlimgErr.ImageTooLarge)!;
+        if table.layouts.get(i).unwrap() is layout? do {
+            offset_end = offset_end.checked_add(layout.fields.len).ok_or(FlimgErr.ImageTooLarge)!;
+        }
+    }
+    let assoc_end = field_end.checked_add(assoc_len).ok_or(FlimgErr.ImageTooLarge)!;
+    var fields = 0u32;
+    var items = 0u32;
+    var offsets = 0u32;
+    for i in 0usize..table.len() {
+        let row = table.meta.get(i).unwrap();
+        out.word(plan.symbol(row.name.raw_u32())!);
         out.word(row.module);
         out.word(row.exported.select(1u32, 0u32));
         let sig = table.signatures.get(i).unwrap();
@@ -82,29 +105,47 @@ fn declarations(table: *DenseDeclTable, input: TermPlan) -> !FlimgErr Tuple<Term
                 },
             );
         out.word(role(row.kind));
-        out.word(row.fields.start);
+        out.word(fields);
+        fields += row.fields.len;
         out.word(row.fields.len);
-        out.word(row.associated.start);
+        out.word(items);
+        items += row.associated.len;
         out.word(row.associated.len);
         out.word(row.transparent.select(1u32, 0u32));
-        append_layout(out.ref, table.layouts.get(i).unwrap());
+        if table.layouts.get(i).unwrap() is layout? do {
+            var disk = layout;
+            disk.fields.start = offsets;
+            offsets += disk.fields.len;
+            append_layout(out.ref, disk);
+        } else {
+            append_layout(out.ref, null);
+        }
         out.word(field_end);
         out.word(assoc_end);
-        out.word(table.offsets.len().as(u32));
+        out.word(offset_end);
     }
-    for i in 0usize..table.fields.len() {
-        out.word(plan.term(table.fields.get(i).unwrap())!);
+    for i in 0usize..table.len() {
+        let span = table.meta.get(i).unwrap().fields;
+        for j in span.start_usize()..span.end_usize() {
+            out.word(plan.term(table.fields.get(j).unwrap())!);
+        }
     }
-    for i in 0usize..table.associated.len() {
-        out.word(plan.decl(table.associated.get(i).unwrap().raw_u32())!);
+    for i in 0usize..table.len() {
+        let span = table.meta.get(i).unwrap().associated;
+        for j in span.start_usize()..span.end_usize() {
+            out.word(plan.decl(table.associated.get(j).unwrap().raw_u32())!);
+        }
     }
-    for i in 0usize..table.offsets.len() {
-        out.wide(table.offsets.get(i).unwrap());
+    for i in 0usize..table.len() {
+        let layout? = table.layouts.get(i).unwrap() else { continue; }
+        for j in layout.fields.start_usize()..layout.fields.end_usize() {
+            out.wide(table.offsets.get(j).unwrap());
+        }
     }
     (plan, out)
 }
 
-fn cold_meta(table: *DenseDeclTable, pkg: u32) -> Section {
+fn cold_meta(table: *DeclColumns, pkg: u32) -> Section {
     var out = Section.new(.cold_meta, table.len());
     out.word(pkg);
     for i in 0usize..table.len() {
@@ -137,7 +178,7 @@ impl:decl_access MappedFlimg {
         v
     }
 
-    pub fn metadata(*self, index: u32) -> !FlimgErr DeclMeta {
+    pub fn metadata(*self, pool: *SemanticPool<.A = A, .allocator = a>, index: u32) -> !FlimgErr DeclMeta where A :- Allocator, quote a: lift *A {
         let v = self.decl_view(index)!;
         let kind: NominalKind = col(v, 4usize) match {
             0u32 => .structure,
@@ -147,7 +188,7 @@ impl:decl_access MappedFlimg {
             _ => return error FlimgErr.InvalidRecord,
         }
         DeclMeta {
-            name: SymId.new(col(v, 0usize)).ok_or(FlimgErr.InvalidHandle)!,
+            name: pool.mapped_symbol(self.lane.*, col(v, 0usize)).ok_or(FlimgErr.InvalidHandle)!,
             module: col(v, 1usize),
             exported: col(v, 2usize) == 1u32,
             transparent: col(v, 9usize) == 1u32,
@@ -170,7 +211,7 @@ impl:decl_access MappedFlimg {
         index: u32,
         i: usize,
     ) -> !FlimgErr TermId where A :- Allocator, quote a: lift *A {
-        let r = self.metadata(index)!.fields;
+        let r = self.metadata(pool, index)!.fields;
         return error FlimgErr.InvalidHandle while i >= r.len_usize();
         let start = self.section(.decl_table).entry_count.as(usize) * STRIDE;
         let raw = self.word(.decl_table, start + (r.start_usize() + i) * 4usize)!;
@@ -183,7 +224,7 @@ impl:decl_access MappedFlimg {
         index: u32,
         i: usize,
     ) -> !FlimgErr DeclId where A :- Allocator, quote a: lift *A {
-        let r = self.metadata(index)!.associated;
+        let r = self.metadata(pool, index)!.associated;
         return error FlimgErr.InvalidHandle while i >= r.len_usize();
         let v = self.decl_view(index)!;
         let start = self.section(.decl_table).entry_count.as(usize) * STRIDE + col(v, 17usize).as(usize) * 4usize;

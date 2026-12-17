@@ -94,7 +94,8 @@ fn open_image(pool: *SemanticPool<>, images: Slice<MappedFlimg>, path: str) -> !
     }
     var image = MappedFlimg.open(file.ref, Digest128.hash_str("terms"))!;
     image.decl_base = images.len().as(u32) * 2u32;
-    let lane = mapped_lane(file.ref, image.ref, images, image.decl_base)!;
+    var strings = luna_base.StringPool<>.new();
+    let lane = mapped_lane(file.ref, image.ref, images, image.decl_base, strings.ref)!;
     image.lane = 128u8 + images.len().as(u8);
     pool.mount_readonly_lane(image.lane, lane)! {
         _ => return error FlimgErr.InvalidTerm,

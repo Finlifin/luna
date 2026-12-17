@@ -4,8 +4,9 @@
     in the anonymous trait, blanket or inherent lookup paths.
 -}
 use luna_base.{DeclId, ExtraSlice, SymId}
-use luna_pool.TermId;
+use luna_pool.{RawTermTag, SemanticPool, TermId}
 use ordered_map.OrderedMap;
+use std.mem.Allocator;
 use std.prelude.*;
 
 pub enum ImplPhase {
@@ -45,23 +46,63 @@ derive Clone, Copy, Eq, Debug for ImplRequirement;
 
 pub const BLANKET: u32 = u32.MAX;
 pub const NAMED: u32 = 0xFFFF_FFFEu32;
-const INHERENT: u32 = 0x8000_0000u32;
 
-fn bucket_key(key: u32, head: u32) -> u64 = (key'bitvec ++ head'bitvec).as(u64);
+-- Keep the complete declaration handle and its namespace separate.
+-- The high bit of a disk declaration is already its import selector.
+struct Bucket {
+    owner: u32,
+    family: u32,
+    head: u32,
+}
+
+derive Clone, Copy, Eq, Ord, Hash for Bucket;
+
+struct Head {
+    tag: u32,
+    decl: ?DeclId = null,
+}
+
+derive Clone, Copy for Head;
+
+impl Head {
+    fn of(pool: *SemanticPool<.A = A, .allocator = a>, core: TermId) -> ?Self where A :- Allocator, quote a: lift *A {
+        return null while not pool.contains(core);
+        let tag = pool.tag_of(core);
+        let raw = when {
+            tag == RawTermTag.NOMINAL_NULLARY or tag == RawTermTag.TRAIT_OBJECT_NULLARY => pool.data_of(core),
+            tag == RawTermTag.NOMINAL
+                or tag == RawTermTag.TRAIT_OBJECT
+                or tag == RawTermTag.NORMAL_FORM_TYPE
+                or tag == RawTermTag.NORMAL_FORM_VALUE
+                or tag == RawTermTag.NORMAL_FORM_RUNTIME => pool.extra_word(core, 0usize)?,
+            tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE => return Self { tag: BLANKET },
+            else => return Self { tag: tag.raw.as(u32) },
+        }
+        Self { tag: tag.raw.as(u32), decl: DeclId.new(raw)? }
+    }
+
+    fn bucket(self, owner: u32, inherent: bool) -> Bucket {
+        let space = inherent.select(256u32, 0u32);
+        let parent = inherent.select(0u32, owner);
+        if self.decl is id? do {
+            return Bucket { owner: parent, family: space + self.tag, head: id.raw_u32() }
+        }
+        Bucket { owner: parent, family: space, head: self.tag }
+    }
+}
 
 struct Candidate {
-    head: u32,
+    head: Head,
     entry: ImplEntry,
 }
 
 derive Clone, Copy for Candidate;
 
 impl Candidate {
-    fn key(self) -> u64 {
+    fn key(self) -> Bucket {
         let e = self.entry;
-        return bucket_key(e.impl_decl.raw_u32(), NAMED) while e.name matches _?;
-        return bucket_key(0u32, INHERENT + self.head) while e.inherent;
-        bucket_key(e.trait_decl.raw_u32(), self.head)
+        return Bucket { owner: e.impl_decl.raw_u32(), family: 0u32, head: NAMED } while e.name matches _?;
+        self.head.bucket(e.trait_decl.raw_u32(), e.inherent)
     }
 }
 
@@ -72,7 +113,7 @@ pub struct ImplIndexBuilder {
 }
 
 pub struct FrozenImplIndex {
-    buckets: OrderedMap<u64, ExtraSlice>,
+    buckets: OrderedMap<Bucket, ExtraSlice>,
     rows: Vec<Candidate>,
     terms: Vec<TermId>,
     obligations: Vec<ImplRequirement>,
@@ -105,8 +146,33 @@ impl ImplIndexBuilder {
     where
         outcomes modify(self) and read(.heap) and write(.heap) and kill(self.candidates.buffer(), .heap) and system(),
     {
-        return false while head > 255u32 and head != BLANKET or e.lane != 0u8;
-        return false while e.inherent and head == BLANKET;
+        return false while head > 255u32 and head != BLANKET;
+
+        -- A tag alone cannot select a declaration-backed constructor.
+        return false while head >= 11u32 and head <= 17u32;
+        self.insert(Head { tag: head }, e)
+    }
+
+    pub fn add_for(*self, pool: *SemanticPool<.A = A, .allocator = a>, e: ImplEntry) -> bool
+    where
+        A :- Allocator,
+        quote a: lift *A,
+        outcomes
+            modify(self, pool)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.candidates.buffer(), .heap, .external)
+                and system(),
+    {
+        let head? = Head.of(pool, e.subject) else { return false; }
+        self.insert(head, e)
+    }
+
+    fn insert(*self, head: Head, e: ImplEntry) -> bool
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.candidates.buffer(), .heap) and system(),
+    {
+        return false while e.lane != 0u8 or (e.inherent and head.tag == BLANKET);
         return false while e.args.end_usize() > self.terms.len()
             or e.assoc_types.end_usize() > self.terms.len()
             or e.constraints.end_usize() > self.obligations.len();
@@ -134,7 +200,7 @@ impl ImplIndexBuilder {
                         }
                     },
             );
-        var buckets = OrderedMap<u64, ExtraSlice>.new();
+        var buckets = OrderedMap<Bucket, ExtraSlice>.new();
         var i = 0usize;
         while i < rows.len() {
             let key = rows.get(i).unwrap().key();
@@ -154,18 +220,22 @@ impl FrozenImplIndex {
 
     pub fn bucket(*self, trait_decl: DeclId, head: u32) -> ExtraSlice {
         return ExtraSlice.EMPTY while head > 255u32 and head != BLANKET;
-        self.buckets.get(bucket_key(trait_decl.raw_u32(), head)).unwrap_or(ExtraSlice.EMPTY)
+        self.buckets.get(Head { tag: head }.bucket(trait_decl.raw_u32(), false)).unwrap_or(ExtraSlice.EMPTY)
+    }
+
+    fn lookup(*self, owner: u32, head: Head, inherent: bool) -> ExtraSlice {
+        self.buckets.get(head.bucket(owner, inherent)).unwrap_or(ExtraSlice.EMPTY)
     }
 
     pub fn blanket(*self, trait_decl: DeclId) -> ExtraSlice = self.bucket(trait_decl, BLANKET);
 
     pub fn inherent(*self, head: u32) -> ExtraSlice {
         return ExtraSlice.EMPTY while head > 255u32;
-        self.buckets.get(bucket_key(0u32, INHERENT + head)).unwrap_or(ExtraSlice.EMPTY)
+        self.buckets.get(Head { tag: head }.bucket(0u32, true)).unwrap_or(ExtraSlice.EMPTY)
     }
 
     pub fn named(*self, decl: DeclId) -> ExtraSlice {
-        self.buckets.get(bucket_key(decl.raw_u32(), NAMED)).unwrap_or(ExtraSlice.EMPTY)
+        self.buckets.get(Bucket { owner: decl.raw_u32(), family: 0u32, head: NAMED }).unwrap_or(ExtraSlice.EMPTY)
     }
 
     pub fn entry(*self, index: usize) -> ?ImplEntry {

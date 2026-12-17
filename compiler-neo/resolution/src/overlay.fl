@@ -6,10 +6,10 @@
       统一按「块局部 impl -> 显式挂载具名 impl:name -> 调用者 trait 假设 -> `Fcu.FrozenImplIndex`」
       顺序构建候选世界，绝不允许任何下游 pass 绕过 overlay 直接查全局桶。
 -}
-use luna_base.{DeclId, StagePhase}
+use luna_base.{DeclId, ExtraSlice, StagePhase}
 use luna_body_ir.WitnessKind;
 use luna_fcu.{BLANKET, Fcu, FlimgErr, ImplEntry, ImplPhase, NAMED}
-use luna_pool.{MetaId, RuntimeEnvId, TypeRef}
+use luna_pool.{MetaId, RawTermTag, RuntimeEnvId, TermId, TypeRef}
 use protocols.{Protocol, Registration}
 use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
@@ -148,7 +148,33 @@ where
         null
     }
 
-    fn collect(*self, fcu: *Fcu<>, id: DeclId, head: ?u32) -> !FlimgErr Vec<Candidate> {
+    fn collect(*self, fcu: *Fcu<>, id: DeclId, head: ?TermId) -> !FlimgErr Vec<Candidate> {
+        let parallel? = self.lookup(.comptime_trait(id)) else { return self.candidates(fcu, id, head); }
+
+        -- Distinct trait declarations share the ordered visibility layers.
+        -- A more precise runtime head must still block a comptime blanket.
+        let ordinary = self.candidates(fcu, id, head)!;
+        let staged = self.candidates(fcu, parallel, head)!;
+        var output = Vec<Candidate>.new();
+        for layer in 0u8..4u8 {
+            for i in 0usize..ordinary.len() {
+                var c = ordinary.get(i).unwrap();
+                continue while c.layer != layer;
+                c.entry.phase = ImplPhase.runtime;
+                output.push(c);
+            }
+            for i in 0usize..staged.len() {
+                var c = staged.get(i).unwrap();
+                continue while c.layer != layer;
+                c.entry.phase = ImplPhase.compile_time;
+                c.track = id;
+                output.push(c);
+            }
+        }
+        output
+    }
+
+    fn candidates(*self, fcu: *Fcu<>, id: DeclId, head: ?TermId) -> !FlimgErr Vec<Candidate> {
         var output = Vec<Candidate>.new();
         for i in 0usize..self.local_count() {
             let e = self.local_impls.get(self.local_count() - i - 1usize).unwrap();
@@ -160,7 +186,8 @@ where
         for i in 0usize..self.mounted_count() {
             let name = self.mounted_named.get(i).unwrap();
             for j in 0usize..=fcu.mounted_image_count() {
-                add_bucket(output.ref, fcu, lane(j), id, name, NAMED)!;
+                let r = fcu.impl_bucket(lane(j), name, NAMED)!;
+                add_range(output.ref, fcu, lane(j), id, name, r)!;
             }
         }
         for i in 0usize..self.assumption_count() {
@@ -171,14 +198,22 @@ where
             output.push(Candidate { entry: header, kind: .caller_assumption(a.assumption_id), env: a.subject.env, layer: 2u8 });
         }
         for j in 0usize..=fcu.mounted_image_count() {
-            if head is tag? do {
-                add_bucket(output.ref, fcu, lane(j), id, id, tag)!;
-            } else {
-                for tag in 0u32..72u32 {
-                    add_bucket(output.ref, fcu, lane(j), id, id, tag)!;
+            let source = lane(j);
+            if head is core? do {
+                if not abstract_head(fcu.pool.tag_of(core)) {
+                    let exact = fcu.impl_bucket_for(source, id, core)!;
+                    add_range(output.ref, fcu, source, id, null, exact)!;
+                    let blanket = fcu.impl_bucket(source, id, BLANKET)!;
+                    add_range(output.ref, fcu, source, id, null, blanket)!;
+                    continue;
                 }
             }
-            add_bucket(output.ref, fcu, lane(j), id, id, BLANKET)!;
+
+            -- A PTC equality can expose any constructor, including a
+            -- nominal head in an imported declaration namespace.
+            let count = fcu.impl_count(source)!;
+            let all = ExtraSlice.new(0u32, count.as(u32)).ok_or(FlimgErr.InvalidRecord)!;
+            add_range(output.ref, fcu, source, id, null, all)!;
         }
         output
     }
@@ -189,20 +224,28 @@ struct Candidate {
     kind: WitnessKind,
     env: RuntimeEnvId,
     layer: u8,
+    track: ?DeclId = null,
 }
 
 derive Clone, Copy for Candidate;
 
 fn lane(i: usize) -> u8 = if i == 0usize { 0u8 } else { (127usize + i).as(u8) }
 
-fn add_bucket(out: *Vec<Candidate>, fcu: *Fcu<>, source: u8, trait_decl: DeclId, key: DeclId, head: u32) -> !FlimgErr void {
-    let range = fcu.impl_bucket(source, key, head)!;
+fn abstract_head(tag: RawTermTag) -> bool {
+    tag == RawTermTag.RIGID_TYPE
+        or tag == RawTermTag.ASSOCIATED_TYPE
+        or tag == RawTermTag.ASSOCIATED_TYPE_CALL
+        or tag == RawTermTag.BOUND
+        or tag == RawTermTag.BOUND_LARGE
+}
+
+fn add_range(out: *Vec<Candidate>, fcu: *Fcu<>, source: u8, trait_decl: DeclId, name: ?DeclId, range: ExtraSlice) -> !FlimgErr void {
     for i in range.start_usize()..range.end_usize() {
         let entry = fcu.impl_entry(source, i)!;
         continue while entry.trait_decl != trait_decl or entry.inherent;
-        let named = head == NAMED;
-        continue while named != entry.name.is_some() or (named and key != entry.impl_decl);
-        let kind: WitnessKind = if named { .mounted_named_impl(key) } else { .frozen_impl(entry.impl_decl) }
+        let named = name.is_some();
+        continue while named != entry.name.is_some() or (named and name != entry.impl_decl);
+        let kind: WitnessKind = if named { .mounted_named_impl(entry.impl_decl) } else { .frozen_impl(entry.impl_decl) }
         out.push(Candidate { entry: entry, kind: kind, env: RuntimeEnvId.EMPTY, layer: named.select(1u8, 3u8) });
     }
 }

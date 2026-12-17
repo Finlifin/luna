@@ -7,7 +7,7 @@ use flimg.FlimgErr;
 use flimg_reader.{MappedFlimg, uint}
 use flimg_terms.TermPlan;
 use flimg_writer.Section;
-use luna_base.DeclId;
+use luna_base.{DeclId, SymId}
 use luna_body_ir.{BodyIr, BodyWordSink}
 use luna_pool.{RuntimeAtom, RuntimeAtomKind, RuntimeEnvId, SemanticPool, TermId, TypeRef}
 use mmap_kit.ReadView;
@@ -36,6 +36,11 @@ impl BodyWordSink for BodySection {
     fn put_decl(*self, decl: DeclId) -> !FlimgErr void {
         let value = self.plan.decl(decl.raw_u32())!;
         self.data.word(value);
+    }
+
+    fn put_symbol(*self, sym: SymId) -> !FlimgErr void {
+        let code = self.plan.symbol(sym.raw_u32())!;
+        self.data.word(code);
     }
 
     fn put_env(*self, env: RuntimeEnvId) -> !FlimgErr void {
@@ -92,23 +97,29 @@ impl BodySection {
         }
         let stream = self.data.bytes.len() - start;
         let n = self.envs.len();
-        var atoms = 0usize;
+        var atoms = Vec<RuntimeAtom>.new();
         for i in 0usize..n {
             let env = self.envs.get(i).unwrap();
             let len = pool.env_len(env);
             return error FlimgErr.InvalidRecord while len == 0usize;
-            self.data.word((n * 2usize + atoms * 3usize).as(u32));
+            let offset = n * 2usize + atoms.len() * 3usize;
+            return error FlimgErr.ImageTooLarge while offset + len * 3usize > u32.MAX.as(usize) / 4usize;
+            self.data.word(offset.as(u32));
             self.data.word(len.as(u32));
-            atoms += len;
-        }
-        for i in 0usize..n {
-            let env = self.envs.get(i).unwrap();
-            for j in 0usize..pool.env_len(env) {
-                let atom = pool.env_atom(env, j).unwrap();
-                self.data.word(atom_code(atom.kind));
-                self.data.word(atom.payload_a);
-                self.data.word(atom.payload_b);
+            for j in 0usize..len {
+                atoms.push(pool.env_atom(env, j).unwrap());
             }
+        }
+        for i in 0usize..atoms.len() {
+            let atom = atoms.get(i).unwrap();
+            self.data.word(atom_code(atom.kind));
+            if atom.kind == RuntimeAtomKind.rigid_param {
+                let owner? = DeclId.new(atom.payload_a) else { return error FlimgErr.InvalidHandle; }
+                self.put_decl(owner)!;
+            } else {
+                self.data.word(atom.payload_a);
+            }
+            self.data.word(atom.payload_b);
         }
         let len = self.data.bytes.len() - start;
         return error FlimgErr.ImageTooLarge while len > u32.MAX.as(usize);
@@ -146,6 +157,24 @@ impl MappedBody {
         n.as(usize)
     }
 
+    pub fn symbol(self, pool: *SemanticPool<.A = A, .allocator = a>, index: usize) -> !FlimgErr SymId where A :- Allocator, quote a: lift *A {
+        pool.mapped_symbol(self.lane, self.word(index)!).ok_or(FlimgErr.InvalidHandle)
+    }
+
+    pub fn local_name(self, pool: *SemanticPool<.A = A, .allocator = a>, index: usize) -> !FlimgErr SymId where A :- Allocator, quote a: lift *A {
+        let count = self.word(11usize)!.as(usize);
+        return error FlimgErr.InvalidHandle while index >= count;
+        let n = self.expr_count()!;
+        let envs = self.word(7usize)!.as(usize);
+        return error FlimgErr.InvalidRecord while envs != 0usize and envs != n;
+        let extra = self.word(8usize)!.as(usize);
+        let pats = self.word(9usize)!.as(usize);
+        let pat_extra = self.word(10usize)!.as(usize);
+        let first = 32usize + 6usize * n + envs + extra + 5usize * pats + pat_extra;
+        return error FlimgErr.InvalidRecord while first + count * 4usize > self.words.len() / 4usize;
+        self.symbol(pool, first + index * 4usize)
+    }
+
     fn bind_env(self, id: u32, pool: *SemanticPool<.A = A, .allocator = a>) -> !FlimgErr RuntimeEnvId
     where
         A :- Allocator,
@@ -177,7 +206,12 @@ impl MappedBody {
             }
             let x = uint(self.dictionary, offset + 4usize, 4usize).as(u32);
             let y = uint(self.dictionary, offset + 8usize, 4usize).as(u32);
-            atoms.push(RuntimeAtom { kind: kind, payload_a: x, payload_b: y });
+            let payload = if kind == RuntimeAtomKind.rigid_param {
+                pool.mapped_decl(self.lane, x).ok_or(FlimgErr.InvalidHandle)!.raw_u32()
+            } else {
+                x
+            }
+            atoms.push(RuntimeAtom { kind: kind, payload_a: payload, payload_b: y });
         }
         pool.intern_env(atoms.as_slice())! {
             _ => return error FlimgErr.ImageTooLarge,

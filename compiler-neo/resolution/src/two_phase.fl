@@ -21,7 +21,10 @@ fn complementary(unit: *Fcu<>, x: Candidate, y: Candidate) -> !FlimgErr bool {
     let a = x.entry;
     let b = y.entry;
     return false while a.phase == b.phase or a.phase == .two_phase or b.phase == .two_phase;
-    return false while x.env != y.env or a.subject != b.subject or a.trait_decl != b.trait_decl or a.params != b.params;
+    return false while x.env != y.env
+        or a.subject != b.subject
+        or x.track.unwrap_or(a.trait_decl) != y.track.unwrap_or(b.trait_decl)
+        or a.params != b.params;
     return false while a.args.len != b.args.len or a.constraints.len != b.constraints.len;
     for i in 0usize..a.args.len_usize() {
         let l = unit.impl_term(a.lane, a.args.start_usize() + i)!;

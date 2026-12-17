@@ -12,7 +12,7 @@ use protocols.ResourceKind;
 use ptc.PtcSolver;
 use search.{Query, Search}
 use solver.{ResourceTraits, SelectOutcome}
-use std.mem.{Allocator, DefaultAllocator}
+use std.mem.Allocator;
 use std.prelude.*;
 
 pub enum ResourceErr {
@@ -28,6 +28,7 @@ derive Clone, Copy, Eq, Debug for ResourceErr;
 
 struct Aggregate {
     owns: bool = false,
+    unresolved_layout: bool = false,
     must_consume: bool = false,
     drop_fields: bool = false,
     copy: bool = true,
@@ -47,12 +48,28 @@ impl Aggregate {
     }
 }
 
-struct Classifier where OA :- Allocator, quote oa: lift *OA {
-    search: Search<OA, oa, DefaultAllocator, DefaultAllocator.default, DefaultAllocator, DefaultAllocator.default>,
+struct Classifier
+where
+    OA :- Allocator,
+    quote oa: lift *OA,
+    IA :- Allocator,
+    quote ia: lift *IA,
+    PA :- Allocator,
+    quote pa: lift *PA,
+{
+    search: Search<OA, oa, IA, ia, PA, pa>,
     path: Vec<TypeRef>,
 }
 
-impl Classifier<OA, oa> where OA :- Allocator, quote oa: lift *OA {
+impl Classifier<OA, oa, IA, ia, PA, pa>
+where
+    OA :- Allocator,
+    quote oa: lift *OA,
+    IA :- Allocator,
+    quote ia: lift *IA,
+    PA :- Allocator,
+    quote pa: lift *PA,
+{
     fn evidence(*self, subject: TypeRef, key: ResourceKind) -> !ResourceErr bool {
         let id? = self.search.world.*.lookup(.resource(key)) else { return false; }
         let empty = Vec<TypeRef>.new();
@@ -81,6 +98,7 @@ impl Classifier<OA, oa> where OA :- Allocator, quote oa: lift *OA {
         let n = pool.extra_slice(subject.core).len_usize();
         let raw = if tag == RawTermTag.NOMINAL_NULLARY { pool.data_of(subject.core) } else { pool.extra_word(subject.core, 0usize).unwrap() }
         let decl? = DeclId.new(raw) else { return error ResourceErr.MissingLayout; }
+        let normal = tag == RawTermTag.NORMAL_FORM_TYPE;
         let meta = unit.metadata(decl)! {
             _ => return error ResourceErr.MissingLayout,
         }
@@ -91,6 +109,19 @@ impl Classifier<OA, oa> where OA :- Allocator, quote oa: lift *OA {
             inputs.push(arg);
             if meta.kind == NominalKind.product {
                 self.include_product(acc.ref, arg)!;
+            }
+        }
+        if normal and meta.fields.len == 0u32 and meta.kind != NominalKind.product and meta.kind != NominalKind.array {
+            -- A missing representation does not identify a unit struct.
+            -- Do not grant structural auto traits or unfold the NF body.
+            -- Retain possible obligations carried by linear type inputs.
+            acc.unresolved_layout = true;
+            acc.owns = false;
+            for i in 0usize..inputs.len() {
+                let input = inputs.get(i).unwrap();
+                continue while pool.sort(input.core) != .ty;
+                let field = self.walk(input)!;
+                acc.must_consume = acc.must_consume or field.is_linear;
             }
         }
         if meta.kind == NominalKind.array {
@@ -110,13 +141,13 @@ impl Classifier<OA, oa> where OA :- Allocator, quote oa: lift *OA {
 
     fn include_product(*self, acc: *Aggregate, arg: TypeRef) -> !ResourceErr void {
         let pool = self.search.unit.*.pool;
-        if pool.tag_of(arg.core) != RawTermTag.VAL_NOMINAL {
-            acc.include(self.walk(arg)!);
-            return;
+        let items = pool.product_items(arg.core)! {
+            _ => return error ResourceErr.MissingLayout,
         }
-        let n = pool.extra_slice(arg.core).len_usize();
-        for j in 3usize..n {
-            let field = self.child(arg, j)!;
+        let empty = Vec<TypeRef>.new();
+        for j in 0usize..items.len() {
+            let item = TypeRef.with_env(items.get(j).unwrap(), arg.env);
+            let field = pool.try_instantiate(item, empty.as_slice()).unwrap();
             acc.include(self.walk(field)!);
         }
     }
@@ -132,14 +163,23 @@ impl Classifier<OA, oa> where OA :- Allocator, quote oa: lift *OA {
                 let payload = TermId.from_raw(pool.data_of(subject.core)).unwrap();
                 acc.include(self.walk(TypeRef.with_env(payload, subject.env))!);
             },
-            19u8 or 23u8 or 24u8 or 25u8 or 26u8 => {
+            13u8 or 14u8 or 30u8 or 32u8 or 37u8..=39u8 => {
+                acc.owns = false;
+                acc.unresolved_layout = true;
+            },
+            19u8 or 22u8 or 23u8 or 24u8 or 25u8 or 26u8 => {
                 for i in 0usize..n {
                     continue while not pool.extra_is_term(subject.core, i);
                     let field = self.child(subject, i)!;
+
+                    -- Signature references describe calls, not stored captures.
+                    if tag == RawTermTag.CONTEXTUAL_CLOSURE and pool.tag_of(field.core) == RawTermTag.FUNCTION {
+                        continue;
+                    }
                     acc.include(self.walk(field)!);
                 }
             },
-            21u8 or 22u8 or 58u8 => {
+            21u8 or 58u8 => {
                 let payload = self.child(subject, 0usize)!;
                 acc.include(self.walk(payload)!);
             },
@@ -171,7 +211,7 @@ impl Classifier<OA, oa> where OA :- Allocator, quote oa: lift *OA {
             is_clone: clone,
             is_linear: linear,
             is_once: not linear and (once or self.search.world.*.lookup(.resource(.once)).is_none()),
-            needs_drop: custom or fields.drop_fields,
+            needs_drop: custom or fields.drop_fields or (fields.unresolved_layout and not copy and not linear),
             has_custom_drop: custom,
             is_send: send or (fields.owns and fields.send),
             is_sync: sync or (fields.owns and fields.sync),
@@ -183,17 +223,20 @@ pub fn classify_resource_traits(
     pt: *PerThread<fcu>,
     ty: TypeRef,
     overlay: *ImplOverlay<.A = OA, .allocator = oa>,
+    inf: *InferenceArena<.A = IA, .allocator = ia>,
+    ptc: *PtcSolver<.A = PA, .allocator = pa>,
     .fuel: u32 = 65536u32,
-) -> !ResourceErr ResourceTraits where quote fcu: *Fcu, OA :- Allocator, quote oa: lift *OA {
-    var inf = InferenceArena<>.new();
-    var ptc = PtcSolver<>.new();
-    let search = Search<
-        OA,
-        oa,
-        DefaultAllocator,
-        DefaultAllocator.default,
-        DefaultAllocator,
-        DefaultAllocator.default> { unit: fcu, world: overlay, inf: inf.ref, ptc: ptc.ref, fuel: fuel }
-    var classifier = Classifier<OA, oa> { search: search, path: Vec<TypeRef>.new() }
+) -> !ResourceErr ResourceTraits
+where
+    quote fcu: *Fcu,
+    OA :- Allocator,
+    quote oa: lift *OA,
+    IA :- Allocator,
+    quote ia: lift *IA,
+    PA :- Allocator,
+    quote pa: lift *PA,
+{
+    let search = Search<OA, oa, IA, ia, PA, pa> { unit: fcu, world: overlay, inf: inf, ptc: ptc, fuel: fuel }
+    var classifier = Classifier<OA, oa, IA, ia, PA, pa> { search: search, path: Vec<TypeRef>.new() }
     classifier.walk(ty)
 }

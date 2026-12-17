@@ -20,6 +20,7 @@ pub enum ResourceKind {
 derive Clone, Copy, Eq, Debug for ResourceKind;
 
 pub enum Protocol {
+    comptime_trait(DeclId),
     pattern(PatternProtoKind),
     stable(PatternProtoKind),
     capability(CapabilityKind),
@@ -57,25 +58,34 @@ pub fn observe_pattern_view(
     proto: PatternProtoKind,
     phase: StagePhase,
     overlay: *ImplOverlay<.A = OA, .allocator = oa>,
+    inf: *InferenceArena<.A = IA, .allocator = ia>,
+    ptc: *PtcSolver<.A = PA, .allocator = pa>,
     .args: ?Slice<TypeRef> = null,
     .builder: ?*BodyIrBuilder<> = null,
     .delivery: ?Slice<RuntimeDelivery> = null,
-) -> PatternOutcome where quote fcu: *Fcu, OA :- Allocator, quote oa: lift *OA {
+) -> PatternOutcome
+where
+    quote fcu: *Fcu,
+    OA :- Allocator,
+    quote oa: lift *OA,
+    IA :- Allocator,
+    quote ia: lift *IA,
+    PA :- Allocator,
+    quote pa: lift *PA,
+{
     let iface? = overlay.lookup(.pattern(proto)) else { return .rejected(.no_matching_impl); }
-    var inf = InferenceArena<>.new();
-    var ptc = PtcSolver<>.new();
     let empty = Vec<TypeRef>.new();
     let inputs = args.unwrap_or(empty.as_slice());
     var stable = false;
     if overlay.lookup(.stable(proto)) is marker? do {
-        let status = select_trait_impl(pt, scrutinee, marker, inputs, phase, overlay, inf.ref, ptc.ref);
+        let status = select_trait_impl(pt, scrutinee, marker, inputs, phase, overlay, inf, ptc);
         status match {
             .selected(_) => stable = true,
             .no_matching_impl => {},
             _ => return .rejected(status),
         }
     }
-    let hit = select_trait_impl(pt, scrutinee, iface, inputs, phase, overlay, inf.ref, ptc.ref, .builder = builder, .delivery = delivery);
+    let hit = select_trait_impl(pt, scrutinee, iface, inputs, phase, overlay, inf, ptc, .builder = builder, .delivery = delivery);
     let .selected(w) = hit else { return .rejected(hit); }
     PatternOutcome.resolved(PatternViewWitness { witness: w, is_stable: stable })
 }
@@ -86,11 +96,22 @@ pub fn resolve_pattern_view(
     proto: PatternProtoKind,
     phase: StagePhase,
     overlay: *ImplOverlay<.A = OA, .allocator = oa>,
+    inf: *InferenceArena<.A = IA, .allocator = ia>,
+    ptc: *PtcSolver<.A = PA, .allocator = pa>,
     .args: ?Slice<TypeRef> = null,
     .builder: ?*BodyIrBuilder<> = null,
     .delivery: ?Slice<RuntimeDelivery> = null,
-) -> ?PatternViewWitness where quote fcu: *Fcu, OA :- Allocator, quote oa: lift *OA {
-    let result = observe_pattern_view(pt, scrutinee, proto, phase, overlay, .args = args, .builder = builder, .delivery = delivery);
+) -> ?PatternViewWitness
+where
+    quote fcu: *Fcu,
+    OA :- Allocator,
+    quote oa: lift *OA,
+    IA :- Allocator,
+    quote ia: lift *IA,
+    PA :- Allocator,
+    quote pa: lift *PA,
+{
+    let result = observe_pattern_view(pt, scrutinee, proto, phase, overlay, inf, ptc, .args = args, .builder = builder, .delivery = delivery);
     let .resolved(w) = result else { return null; }
     w
 }
@@ -101,24 +122,22 @@ pub fn resolve_capability(
     cap: CapabilityKind,
     phase: StagePhase,
     overlay: *ImplOverlay<.A = OA, .allocator = oa>,
+    inf: *InferenceArena<.A = IA, .allocator = ia>,
+    ptc: *PtcSolver<.A = PA, .allocator = pa>,
     .args: ?Slice<TypeRef> = null,
     .builder: ?*BodyIrBuilder<> = null,
     .delivery: ?Slice<RuntimeDelivery> = null,
-) -> SelectOutcome where quote fcu: *Fcu, OA :- Allocator, quote oa: lift *OA {
+) -> SelectOutcome
+where
+    quote fcu: *Fcu,
+    OA :- Allocator,
+    quote oa: lift *OA,
+    IA :- Allocator,
+    quote ia: lift *IA,
+    PA :- Allocator,
+    quote pa: lift *PA,
+{
     let iface? = overlay.lookup(.capability(cap)) else { return .no_matching_impl; }
     let empty = Vec<TypeRef>.new();
-    var inf = InferenceArena<>.new();
-    var ptc = PtcSolver<>.new();
-    select_trait_impl(
-        pt,
-        subject,
-        iface,
-        args.unwrap_or(empty.as_slice()),
-        phase,
-        overlay,
-        inf.ref,
-        ptc.ref,
-        .builder = builder,
-        .delivery = delivery,
-    )
+    select_trait_impl(pt, subject, iface, args.unwrap_or(empty.as_slice()), phase, overlay, inf, ptc, .builder = builder, .delivery = delivery)
 }

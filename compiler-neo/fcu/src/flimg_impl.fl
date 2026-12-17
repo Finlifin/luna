@@ -7,8 +7,8 @@ use flimg_reader.{MappedFlimg, uint}
 use flimg_swiss.{Swiss, impl_hash}
 use flimg_terms.TermPlan;
 use flimg_writer.Section;
-use impl_index.{BLANKET, FrozenImplIndex, INHERENT, ImplEntry, ImplPhase, ImplRequirement, NAMED}
-use luna_base.{DeclId, DiskHandle, ExtraSlice, SymId}
+use impl_index.{BLANKET, FrozenImplIndex, Head, ImplEntry, ImplPhase, ImplRequirement, NAMED}
+use luna_base.{DeclId, ExtraSlice, SymId}
 use luna_pool.{SemanticPool, TermId}
 use mmap_kit.ReadView;
 use std.mem.Allocator;
@@ -35,14 +35,15 @@ fn encode_impls(index: *FrozenImplIndex, source: TermPlan) -> !FlimgErr Tuple<Te
         let impl_id = plan.decl(e.impl_decl.raw_u32())!;
         let trait_id = plan.decl(e.trait_decl.raw_u32())!;
         let span = index.buckets.get(row.key()).unwrap();
+        let bucket = row.key();
+        let head = if e.name.is_none() and row.head.decl.is_some() { plan.decl(bucket.head)! } else { bucket.head }
         if span.start_usize() == i {
-            let head = row.key()'bitvec[0..32].as(u32);
             let key = when {
-                head == NAMED => impl_id,
+                e.name.is_some() => impl_id,
                 e.inherent => 0u32,
                 else => trait_id,
             }
-            table.insert(impl_hash(key, head), key, head, span)!;
+            table.insert(impl_hash(key, head, .family = bucket.family), key, head, span, .family = bucket.family)!;
         }
         slab.word(impl_id);
         slab.word(trait_id);
@@ -60,12 +61,12 @@ fn encode_impls(index: *FrozenImplIndex, source: TermPlan) -> !FlimgErr Tuple<Te
         slab
             .word(
                 e.name match {
-                    x? => x.raw_u32(),
+                    x? => plan.symbol(x.raw_u32())!,
                     null => u32.MAX,
                 },
             );
         slab.word(e.inherent.select(1u32, 0u32));
-        slab.word(row.head);
+        slab.word(row.head.tag);
     }
     for i in 0usize..index.terms.len() {
         slab.word(plan.term(index.term(i).unwrap())!);
@@ -116,19 +117,22 @@ impl:impl_access MappedFlimg {
         Slabs { rows: first, terms: second, reqs: third, entries: n, params: m, constraints: k }
     }
 
-    fn disk_decl(*self, pool: *SemanticPool<.A = A, .allocator = a>, id: DeclId) -> !FlimgErr ?u32 where A :- Allocator, quote a: lift *A {
-        let raw = id.raw_u32();
-        if raw >= self.decl_base.* {
-            let local = raw - self.decl_base.*;
-            return null while local.as(u64) >= self.section(.decl_table).entry_count;
-            return local;
+    fn lookup(
+        *self,
+        pool: *SemanticPool<.A = A, .allocator = a>,
+        owner: u32,
+        head: Head,
+        inherent: bool,
+    ) -> !FlimgErr ExtraSlice where A :- Allocator, quote a: lift *A {
+        let key = head.bucket(owner, inherent);
+        var word = key.head;
+        if head.decl is decl? do {
+            let disk? = pool.disk_decl(self.lane.*, decl) else { return ExtraSlice.EMPTY; }
+            word = disk;
         }
-        let n = self.word(.import_table, 4usize)!;
-        for i in 0u32..n {
-            let handle = DiskHandle.imported(i).ok_or(FlimgErr.InvalidHandle)!.to_u32();
-            return handle while pool.mapped_decl(self.lane.*, handle) == id;
-        }
-        null
+        let range? = self.impl_bucket(key.owner, word, .family = key.family)! else { return ExtraSlice.EMPTY; }
+        return error FlimgErr.InvalidRecord while range.end_usize() > self.slabs()!.entries;
+        range
     }
 
     pub fn find_impls(
@@ -138,14 +142,14 @@ impl:impl_access MappedFlimg {
         head: u32,
     ) -> !FlimgErr ExtraSlice where A :- Allocator, quote a: lift *A {
         return ExtraSlice.EMPTY while head > 255u32 and head != BLANKET and head != NAMED;
-        let key? = self.disk_decl(pool, id)! else { return ExtraSlice.EMPTY; }
+        let key? = pool.disk_decl(self.lane.*, id) else { return ExtraSlice.EMPTY; }
         let r = self.impl_bucket(key, head)!;
         r.unwrap_or(ExtraSlice.EMPTY)
     }
 
     pub fn find_inherent(*self, head: u32) -> !FlimgErr ExtraSlice {
         return ExtraSlice.EMPTY while head > 255u32;
-        let r = self.impl_bucket(0u32, INHERENT + head)!;
+        let r = self.impl_bucket(0u32, head, .family = 256u32)!;
         r.unwrap_or(ExtraSlice.EMPTY)
     }
 
@@ -175,7 +179,7 @@ impl:impl_access MappedFlimg {
             args: bounds(data, 7usize, layout.params)!,
             assoc_types: bounds(data, 9usize, layout.params)!,
             constraints: bounds(data, 11usize, layout.constraints)!,
-            name: SymId.new(get(data, 13usize)),
+            name: if get(data, 13usize) == u32.MAX { null } else { pool.mapped_symbol(lane, get(data, 13usize)).ok_or(FlimgErr.InvalidHandle)! },
             inherent: get(data, 14usize) == 1u32,
             lane: lane,
         }

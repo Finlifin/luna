@@ -27,9 +27,7 @@ test blocked_distinguishes_blanket_and_wrong_head {
     let other = pool.application(RawTermTag.NOMINAL, id(3u32), specialized.as_slice());
     let iface = id(2u32);
     var index = ImplIndexBuilder.new();
-    std
-        .panic
-        .assert(index.add(RawTermTag.NOMINAL.raw.as(u32), ImplEntry { impl_decl: id(9u32), trait_decl: iface, subject: other, phase: .runtime }));
+    std.panic.assert(index.add_for(pool, ImplEntry { impl_decl: id(9u32), trait_decl: iface, subject: other, phase: .runtime }));
     std.panic.assert(index.add(BLANKET, ImplEntry { impl_decl: id(10u32), trait_decl: id(4u32), subject: t, phase: .runtime, params: 1u32 }));
     unit.ref.impl_index.* = index.freeze();
     var overlay = ImplOverlay<>.new();
@@ -105,6 +103,8 @@ test protocols_follow_the_same_overlay {
     var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
     var pt = PerThread<unit.ref>.new(0u8);
     var overlay = ImplOverlay<>.new();
+    var inf = InferenceArena<>.new();
+    var ptc = PtcSolver<>.new();
     let subject = ty(TermId.TY_I32);
     let patterns =
         [
@@ -120,14 +120,14 @@ test protocols_follow_the_same_overlay {
         let kind = patterns[i].*;
         bind(overlay.ref, .pattern(kind), id(i.as(u32)), subject);
         let marker = overlay.checkpoint();
-        let original = resolve_pattern_view(pt.ref, subject, kind, .runtime_phase, overlay.ref).unwrap();
+        let original = resolve_pattern_view(pt.ref, subject, kind, .runtime_phase, overlay.ref, inf.ref, ptc.ref).unwrap();
         std.panic.assert(not original.is_stable);
         bind(overlay.ref, .stable(kind), id(20u32 + i.as(u32)), subject);
-        let stable = resolve_pattern_view(pt.ref, subject, kind, .runtime_phase, overlay.ref).unwrap();
+        let stable = resolve_pattern_view(pt.ref, subject, kind, .runtime_phase, overlay.ref, inf.ref, ptc.ref).unwrap();
         std.panic.assert(stable.is_stable);
         std.panic.assert_eq(stable.witness, original.witness);
         overlay.rollback(marker);
-        std.panic.assert(not resolve_pattern_view(pt.ref, subject, kind, .runtime_phase, overlay.ref).unwrap().is_stable);
+        std.panic.assert(not resolve_pattern_view(pt.ref, subject, kind, .runtime_phase, overlay.ref, inf.ref, ptc.ref).unwrap().is_stable);
     }
     let caps =
         [
@@ -144,7 +144,7 @@ test protocols_follow_the_same_overlay {
         let kind = caps[i].*;
         let iface = id(60u32 + i.as(u32));
         bind(overlay.ref, .capability(kind), iface, subject);
-        let result = resolve_capability(pt.ref, subject, kind, .runtime_phase, overlay.ref);
+        let result = resolve_capability(pt.ref, subject, kind, .runtime_phase, overlay.ref, inf.ref, ptc.ref);
         let .selected(w) = result else { std.panic.panic("expected capability"); }
         std.panic.assert_eq(w.trait_decl, iface);
     }
@@ -166,7 +166,7 @@ test resource_evidence_propagates_through_owned_fields {
     std.panic.assert(tables.set_fields(outer, fields.as_slice(), .kind = .enumeration));
     let none = Vec<TermId>.new();
     std.panic.assert(tables.set_fields(product, none.as_slice(), .kind = .product));
-    let items = [0u32, 0u32, 1u32, wrapper.raw_u32()];
+    let items = [TermId.TY_TYPE.raw_u32(), u32.MAX, 1u32, wrapper.raw_u32()];
     let list = pool.intern(RawTermTag.VAL_NOMINAL, 0u32, items.as_slice());
     let packed = [list];
     let tuple = pool.application(RawTermTag.NORMAL_FORM_TYPE, product, packed.as_slice());
@@ -179,22 +179,24 @@ test resource_evidence_propagates_through_owned_fields {
     unit.ref.impl_index.* = index.freeze();
     var pt = PerThread<unit.ref>.new(0u8);
     var overlay = ImplOverlay<>.new();
+    var inf = InferenceArena<>.new();
+    var ptc = PtcSolver<>.new();
     overlay.register(.resource(.once), once);
-    let plain = classify_resource_traits(pt.ref, ty(wrapper), overlay.ref).unwrap();
+    let plain = classify_resource_traits(pt.ref, ty(wrapper), overlay.ref, inf.ref, ptc.ref).unwrap();
     std.panic.assert(plain.is_once and not plain.is_copy and not plain.is_clone and not plain.needs_drop);
     let base = overlay.checkpoint();
     bind(overlay.ref, .resource(.drop), id(9u32), ty(file));
-    let direct = classify_resource_traits(pt.ref, ty(file), overlay.ref).unwrap();
+    let direct = classify_resource_traits(pt.ref, ty(file), overlay.ref, inf.ref, ptc.ref).unwrap();
     std.panic.assert(direct.has_custom_drop and direct.needs_drop);
-    let inherited = classify_resource_traits(pt.ref, ty(optional), overlay.ref).unwrap();
+    let inherited = classify_resource_traits(pt.ref, ty(optional), overlay.ref, inf.ref, ptc.ref).unwrap();
     std.panic.assert(inherited.needs_drop and not inherited.has_custom_drop and not inherited.is_copy);
-    let ptr = classify_resource_traits(pt.ref, ty(pointer), overlay.ref).unwrap();
+    let ptr = classify_resource_traits(pt.ref, ty(pointer), overlay.ref, inf.ref, ptc.ref).unwrap();
     std.panic.assert(not ptr.needs_drop and not ptr.is_send and not ptr.is_sync);
     bind(overlay.ref, .resource(.linear), id(10u32), ty(file));
-    std.panic.assert(classify_resource_traits(pt.ref, ty(file), overlay.ref) matches error ResourceErr.LinearConflict);
+    std.panic.assert(classify_resource_traits(pt.ref, ty(file), overlay.ref, inf.ref, ptc.ref) matches error ResourceErr.LinearConflict);
     overlay.rollback(base);
     bind(overlay.ref, .resource(.linear), id(10u32), ty(file));
-    let obligation = classify_resource_traits(pt.ref, ty(optional), overlay.ref).unwrap();
+    let obligation = classify_resource_traits(pt.ref, ty(optional), overlay.ref, inf.ref, ptc.ref).unwrap();
     std.panic.assert(obligation.is_linear and not obligation.is_once and not obligation.needs_drop);
     overlay.rollback(base);
     let scalar = ty(TermId.TY_U8);
@@ -202,7 +204,7 @@ test resource_evidence_propagates_through_owned_fields {
     bind(overlay.ref, .resource(.clone), id(12u32), scalar);
     bind(overlay.ref, .resource(.send), id(13u32), scalar);
     bind(overlay.ref, .resource(.sync), id(14u32), scalar);
-    let safe = classify_resource_traits(pt.ref, scalar, overlay.ref).unwrap();
+    let safe = classify_resource_traits(pt.ref, scalar, overlay.ref, inf.ref, ptc.ref).unwrap();
     std.panic.assert(safe.is_copy and safe.is_clone and safe.is_send and safe.is_sync);
 }
 
@@ -217,7 +219,7 @@ test witness_delivery_is_explicit_and_transactional {
     let iface = id(5u32);
     var index = ImplIndexBuilder.new();
     let entry = ImplEntry { impl_decl: id(88u32), trait_decl: iface, subject: app(pool, t), phase: .two_phase, params: 1u32 }
-    std.panic.assert(index.add(RawTermTag.NOMINAL.raw.as(u32), entry));
+    std.panic.assert(index.add_for(pool, entry));
     unit.ref.impl_index.* = index.freeze();
     var arena = ArenaAllocator<>.new();
     var pt = PerThread<unit.ref>.new(0u8);

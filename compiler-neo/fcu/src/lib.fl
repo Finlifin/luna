@@ -22,7 +22,7 @@ pub use wait_graph.WaitGraph;
 pub use engine.DiagnosticBatch;
 pub use images.{compiler_abi_hash, flimg_path}
 use tests;
-pub use decl_table.{DeclMeta, DeclSource, DenseDeclTable}
+pub use decl_table.{BodyRead, DeclMeta, DeclSource, DenseDeclTable}
 pub use flimg_reader.MappedFlimg;
 use flimg_terms;
 use image_tests;
@@ -30,3 +30,4 @@ use term_tests;
 pub use flimg_body.MappedBody;
 pub use impl_index.{BLANKET, FrozenImplIndex, ImplEntry, ImplIndexBuilder, ImplPhase, ImplRequirement, NAMED}
 use concurrency_tests;
+use relocation_tests;

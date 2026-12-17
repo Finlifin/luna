@@ -18,7 +18,7 @@ use luna_fcu.{Fcu, PerThread}
 use luna_pool.{FreezeErr, InferTermId}
 use luna_pool.{InferenceArena, TermId, TypeRef}
 use overlay.{ImplOverlay, WaitKey}
-use ptc.PtcSolver;
+use ptc.{PtcSolver, PtcUnknownReason}
 use search.{Query, Search}
 use std.mem.AllocErr;
 use std.mem.Allocator;
@@ -77,6 +77,7 @@ pub enum SelectOutcome {
     ambiguous { candidate_count: u16 },
     missing_phase { impl_decl: DeclId, expected: StagePhase },
     no_matching_impl,
+    unresolved_requirement(PtcUnknownReason),
     invalid_image(FlimgErr),
     invalid_witness(BodyErr),
     allocation_failed,

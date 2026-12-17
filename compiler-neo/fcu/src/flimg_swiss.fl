@@ -1,11 +1,12 @@
 {-
     Static 7-bit control fingerprints with a mirrored final SIMD group.
-    The two keys identify an export or an impl bucket. The value is a
+    Impl slots add a family word to the two export key words. The value is a
     local decl id or a first/count range into the trailing record slab.
     A matching control byte is only a filter, never an equality proof.
 -}
 use flimg.{FlimgErr, FlimgSectionId}
 use flimg_reader.MappedFlimg;
+use flimg_terms.TermPlan;
 use flimg_writer.Section;
 use luna_base.{DeclId, ExtraSlice, StableHasher, StringPool, SymId, str_as_bytes}
 use mmap_kit.ReadView;
@@ -30,6 +31,23 @@ fn encode_strings(strings: *StringPool<.A = A, .allocator = alloc>) -> !FlimgErr
     result
 }
 
+fn encode_symbols(strings: *StringPool<>, plan: *TermPlan) -> !FlimgErr Section {
+    var out = Section.new(.string_pool, plan.symbols.len());
+    var pos = 0u32;
+    out.word(pos);
+    for i in 0usize..plan.symbols.len() {
+        let id = SymId.new(plan.symbols.key_at(i).unwrap()).unwrap();
+        let name? = strings.get(id) else { return error FlimgErr.InvalidHandle; }
+        pos = pos.checked_add(name.len().as(u32)).ok_or(FlimgErr.ImageTooLarge)!;
+        out.word(pos);
+    }
+    for i in 0usize..plan.symbols.len() {
+        let id = SymId.new(plan.symbols.key_at(i).unwrap()).unwrap();
+        out.ref.bytes.extend_from_slice(str_as_bytes(strings.get(id).unwrap()));
+    }
+    out
+}
+
 fn export_hash(module: u32, name: str) -> u64 {
     var h = StableHasher.new();
     h.write_u32(module);
@@ -37,8 +55,9 @@ fn export_hash(module: u32, name: str) -> u64 {
     h.finish()
 }
 
-fn impl_hash(trait_key: u32, head: u32) -> u64 {
+fn impl_hash(trait_key: u32, head: u32, .family: u32 = 0u32) -> u64 {
     var h = StableHasher.new();
+    h.write_u32(family);
     h.write_u32(trait_key);
     h.write_u32(head);
     h.finish()
@@ -50,6 +69,7 @@ struct Slot {
     key: u32,
     secondary: u32,
     value: ExtraSlice,
+    family: u32 = 0u32,
 }
 
 derive Clone, Copy for Slot;
@@ -76,18 +96,18 @@ impl Swiss {
         Self { ctrl: ctrl, slots: slots, filled: 0usize }
     }
 
-    fn insert(*self, hash: u64, key: u32, secondary: u32, value: ExtraSlice) -> !FlimgErr void {
+    fn insert(*self, hash: u64, key: u32, secondary: u32, value: ExtraSlice, .family: u32 = 0u32) -> !FlimgErr void {
         let cap = self.ctrl.len();
         var i = hash.as(usize) % cap;
         for _ in 0usize..cap {
             if self.ctrl[i].* == EMPTY {
                 self.ctrl[i].* = fingerprint(hash);
-                self.slots[i].* = Slot { key: key, secondary: secondary, value: value }
+                self.slots[i].* = Slot { key: key, secondary: secondary, value: value, family: family }
                 self.filled.* += 1usize;
                 return;
             }
             let slot = self.slots[i].*;
-            return error FlimgErr.InvalidRecord while slot.key == key and slot.secondary == secondary;
+            return error FlimgErr.InvalidRecord while slot.key == key and slot.secondary == secondary and slot.family == family;
             i = (i + 1usize) % cap;
         }
         error FlimgErr.ImageTooLarge
@@ -105,6 +125,9 @@ impl Swiss {
             result.word(slot.secondary);
             result.word(slot.value.start);
             result.word(slot.value.len);
+            if id == FlimgSectionId.impl_swiss_table {
+                result.word(slot.family);
+            }
         }
         result
     }
@@ -119,6 +142,8 @@ fn matches_name(view: ReadView, name: str) -> bool {
     true
 }
 
+fn stride(id: FlimgSectionId) -> usize = (id == FlimgSectionId.impl_swiss_table).select(20usize, 16usize);
+
 impl:swiss_access MappedFlimg {
     pub fn symbol_bytes(*self, sym: u32) -> &self !FlimgErr ReadView {
         let desc = self.section(.string_pool);
@@ -131,20 +156,49 @@ impl:swiss_access MappedFlimg {
         self.view(.string_pool, base + start, end - start)
     }
 
+    fn map_symbols(*self, strings: *StringPool<>) -> !FlimgErr Vec<SymId> {
+        let desc = self.section(.string_pool);
+        let count = desc.entry_count;
+        var symbols = Vec<SymId>.new();
+        return symbols while count == 0u64 and desc.byte_len == 0u64;
+        return error FlimgErr.InvalidRecord while count == 0u64 or count > u32.MAX.as(u64);
+        let base = (count + 1u64) * 4u64;
+        return error FlimgErr.InvalidRecord while base > desc.byte_len or self.word(.string_pool, 0usize)! != 0u32;
+        return error FlimgErr.InvalidRecord while base + self.word(.string_pool, count.as(usize) * 4usize)!.as(u64) != desc.byte_len;
+        var scratch = Vec<u8>.new();
+        for i in 0u32..count.as(u32) {
+            let view = self.symbol_bytes(i)!;
+            return error FlimgErr.InvalidRecord while i == 0u32 != (view.len() == 0usize);
+            scratch.truncate(0usize);
+            for j in 0usize..view.len() {
+                scratch.push(view.get(j).unwrap());
+            }
+            let bytes = scratch.as_slice();
+            let name = std.text.from_utf8(bytes.ref)! {
+                _ => return error FlimgErr.InvalidRecord,
+            }
+            let id = strings.intern(name)! {
+                _ => return error FlimgErr.ImageTooLarge,
+            }
+            symbols.push(id);
+        }
+        symbols
+    }
+
     fn capacity(*self, id: FlimgSectionId) -> !FlimgErr usize {
         let desc = self.section(id);
         let cap = self.word(id, 0usize)!.as(usize);
         return error FlimgErr.InvalidRecord while cap < 16usize or builtin.math.bit_and(cap, cap - 1usize) != 0usize;
-        return error FlimgErr.InvalidRecord while desc.entry_count > cap.as(u64) or 20u64 + cap.as(u64) * 17u64 > desc.byte_len;
+        return error FlimgErr.InvalidRecord while desc.entry_count > cap.as(u64) or 20u64 + cap.as(u64) * (1u64 + stride(id).as(u64)) > desc.byte_len;
         cap
     }
 
     pub fn impl_payload_start(*self) -> !FlimgErr usize {
         let capacity = self.capacity(.impl_swiss_table)!;
-        20usize + 17usize * capacity
+        20usize + (1usize + stride(.impl_swiss_table)) * capacity
     }
 
-    fn probe(*self, id: FlimgSectionId, hash: u64, key: u32, second: u32, name: str) -> !FlimgErr ?ExtraSlice {
+    fn probe(*self, id: FlimgSectionId, hash: u64, key: u32, second: u32, name: str, family: u32) -> !FlimgErr ?ExtraSlice {
         let cap = self.capacity(id)!;
         let ctrl = fingerprint(hash);
         var pos = hash.as(usize) % cap;
@@ -159,8 +213,8 @@ impl:swiss_access MappedFlimg {
             let first = group.eq(Group.splat(ctrl)).first_set().unwrap_or(16usize);
             for j in first.min(end)..end {
                 continue while lane[j].* != ctrl;
-                let offset = 20usize + cap + (pos + j) % cap * 16usize;
-                continue while not (self.matches_slot(id, offset, key, second, name)!);
+                let offset = 20usize + cap + (pos + j) % cap * stride(id);
+                continue while not (self.matches_slot(id, offset, key, second, name, family)!);
                 let start = self.word(id, offset + 8usize)!;
                 let count = self.word(id, offset + 12usize)!;
                 return ExtraSlice.new(start, count).ok_or(FlimgErr.InvalidRecord)!;
@@ -171,23 +225,25 @@ impl:swiss_access MappedFlimg {
         null
     }
 
-    fn matches_slot(*self, id: FlimgSectionId, off: usize, key: u32, second: u32, name: str) -> !FlimgErr bool {
+    fn matches_slot(*self, id: FlimgSectionId, off: usize, key: u32, second: u32, name: str, family: u32) -> !FlimgErr bool {
         let k = self.word(id, off)!;
         return false while k != key;
         let s = self.word(id, off + 4usize)!;
-        return s == second while id == FlimgSectionId.impl_swiss_table;
+        if id == FlimgSectionId.impl_swiss_table {
+            return s == second and self.word(id, off + 16usize)! == family;
+        }
         let view = self.symbol_bytes(s)!;
         matches_name(view, name)
     }
 
     pub fn lookup_export(*self, module: u32, name: str) -> !FlimgErr ?DeclId {
-        let found? = self.probe(.export_swiss_table, export_hash(module, name), module, 0u32, name)! else { return null; }
+        let found? = self.probe(.export_swiss_table, export_hash(module, name), module, 0u32, name, 0u32)! else { return null; }
         return error FlimgErr.InvalidHandle while found.len != 1u32 or found.start.as(u64) >= self.section(.decl_table).entry_count;
         let raw = self.decl_base.*.checked_add(found.start).ok_or(FlimgErr.InvalidHandle)!;
         DeclId.new(raw).ok_or(FlimgErr.InvalidHandle)!
     }
 
-    pub fn impl_bucket(*self, trait_key: u32, head: u32) -> !FlimgErr ?ExtraSlice {
-        self.probe(.impl_swiss_table, impl_hash(trait_key, head), trait_key, head, "")
+    pub fn impl_bucket(*self, trait_key: u32, head: u32, .family: u32 = 0u32) -> !FlimgErr ?ExtraSlice {
+        self.probe(.impl_swiss_table, impl_hash(trait_key, head, .family = family), trait_key, head, "", family)
     }
 }

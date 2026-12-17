@@ -1,0 +1,238 @@
+{-
+    Distinct packages deliberately allocate equal local symbols. The same
+    declaration can also appear in several namespaces and in different
+    orders. Resolve every handle in a fresh session.
+-}
+use fcu.Fcu;
+use flimg.FlimgErr;
+use impl_index.{ImplEntry, ImplIndexBuilder, NAMED}
+use luna_base.{DeclId, Digest256, PackageId, SymId, TargetSpec}
+use luna_body_ir.{BodyIrBuilder, LocalMeta}
+use luna_pool.{RawTermTag, RuntimeAtom, TermId, TypeRef}
+use std.prelude.*;
+
+fn record(fc: *Fcu<>, name: SymId) -> TermId {
+    let row = [1u32, name.raw_u32(), TermId.TY_I32.raw_u32()];
+    fc.pool.intern(RawTermTag.RECORD, 0u32, row.as_slice())
+}
+
+fn save(path: str, field: str) -> !FlimgErr Digest256 {
+    var source = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let _ = source.ref.strings.intern("not exported").unwrap();
+    let name = source.ref.strings.intern(field).unwrap();
+    let owner = source.ref.decls.add(.name = name, .exported = true);
+    let core = record(source.ref, name);
+    let values = [source.ref.pool.alloc_term(RawTermTag.VAL_STR, name.raw_u32()), source.ref.pool.alloc_term(RawTermTag.VAL_SYMBOL, name.raw_u32())];
+    std.panic.assert(source.ref.decls.set_signature(owner, core));
+    std.panic.assert(source.ref.decls.set_fields(owner, values.as_slice()));
+    var index = ImplIndexBuilder.new();
+    let entry = ImplEntry { impl_decl: owner, trait_decl: owner, name: name, subject: core, phase: .runtime }
+    std.panic.assert(index.add_for(source.ref.pool, entry));
+    source.impl_index = index.freeze();
+    source.export_flimg(PackageId.new(0u16).unwrap(), path)
+}
+
+fn check_name(fc: *Fcu<>, lane: u8, text: str) -> !FlimgErr TermId {
+    let symbol = fc.strings.lookup(text).unwrap();
+    let image = fc.image(lane).unwrap();
+    std.panic.assert_eq(image.section(.string_pool).entry_count, 2u64);
+    let owner = image.lookup_export(0u32, text)!.unwrap();
+    let ty = fc.signature(owner)!.unwrap();
+    let meta = fc.metadata(owner)!;
+    std.panic.assert_eq(meta.name, symbol);
+    std.panic.assert_eq(fc.pool.extra_word(ty, 1usize), symbol.raw_u32());
+    std.panic.assert_eq(ty, record(fc, symbol));
+    let str_val = fc.field_type(owner, 0usize).unwrap();
+    let sym_val = fc.field_type(owner, 1usize).unwrap();
+    std.panic.assert_eq(fc.pool.data_of(str_val), symbol.raw_u32());
+    std.panic.assert_eq(fc.pool.data_of(sym_val), symbol.raw_u32());
+    std.panic.assert_eq(fc.pool.alloc_term(RawTermTag.VAL_STR, symbol.raw_u32()), str_val);
+    std.panic.assert_eq(fc.pool.alloc_term(RawTermTag.VAL_SYMBOL, symbol.raw_u32()), sym_val);
+    let range = fc.impl_bucket(lane, owner, NAMED)!;
+    std.panic.assert_eq(range.len, 1u32);
+    let entry = fc.impl_entry(lane, range.start_usize())!;
+    std.panic.assert_eq(entry.name, symbol);
+    ty
+}
+
+test scoped_symbols_are_interned_by_utf8_content {
+    let a = std.fmt.format("/tmp/luna-symbol-a-{}.flimg", std.process.id());
+    let b = std.fmt.format("/tmp/luna-symbol-b-{}.flimg", std.process.id());
+    let key_a = save(a.as_str(), "x").unwrap();
+    let key_b = save(b.as_str(), "列").unwrap();
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let _ = fc.ref.strings.intern("reserved").unwrap();
+    let _ = fc.ref.strings.intern("列").unwrap();
+    fc.mount_upstream_flimg(a.as_str(), key_a).unwrap();
+    fc.mount_upstream_flimg(b.as_str(), key_b).unwrap();
+    let x = check_name(fc.ref, 128u8, "x").unwrap();
+    let y = check_name(fc.ref, 129u8, "列").unwrap();
+    std.panic.assert(x != y);
+    std.panic.assert_eq(fc.ref.pool.local_term_count(), 64usize);
+    std.panic.assert(fc.ref.strings.lookup("not exported").is_none());
+    std.fs.remove_file(a.as_str()).unwrap();
+    std.fs.remove_file(b.as_str()).unwrap();
+}
+
+fn check_heads(fc: *Fcu<>, lane: u8, iface: DeclId, first: TermId, second: TermId, nf: TermId) -> !FlimgErr void {
+    let heads = [first, second, nf];
+    std.panic.assert_eq(fc.impl_count(lane)!, 6usize);
+    for i in 0usize..heads.as_slice().len() {
+        let core = heads[i].*;
+        let bucket = fc.impl_bucket_for(lane, iface, core)!;
+        let inherent = fc.inherent_bucket_for(lane, core)!;
+        std.panic.assert_eq(bucket.len, 1u32);
+        std.panic.assert_eq(inherent.len, 1u32);
+        let imp = fc.impl_entry(lane, bucket.start_usize())!;
+        let own = fc.impl_entry(lane, inherent.start_usize())!;
+        std.panic.assert(not imp.inherent and own.inherent);
+        std.panic.assert_eq(imp.subject, core);
+        std.panic.assert_eq(own.subject, core);
+    }
+}
+
+fn extend_image(path: str, key: Digest256, output: str) -> !FlimgErr Digest256 {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    fc.mount_upstream_flimg(path, key)!;
+    let upstream = fc.image(128u8).unwrap().lookup_export(0u32, "Box")!.unwrap();
+    let iface = fc.ref.decls.add();
+    let local = fc.ref.decls.add();
+    let entry = fc.ref.decls.add();
+    let arg = [TermId.TY_U8];
+    let first = fc.ref.pool.application(RawTermTag.NOMINAL, upstream, arg.as_slice());
+    let second = fc.ref.pool.application(RawTermTag.NOMINAL, local, arg.as_slice());
+    let nf = fc.ref.pool.application(RawTermTag.NORMAL_FORM_TYPE, local, arg.as_slice());
+    let heads = [first, second, nf];
+    var index = ImplIndexBuilder.new();
+    for i in 0usize..heads.as_slice().len() {
+        let mut_entry = ImplEntry { impl_decl: entry, trait_decl: iface, subject: heads[i].*, phase: .two_phase }
+        std.panic.assert(index.add_for(fc.ref.pool, mut_entry));
+        var own = mut_entry;
+        own.inherent = true;
+        std.panic.assert(index.add_for(fc.ref.pool, own));
+    }
+    fc.impl_index = index.freeze();
+    check_heads(fc.ref, 0u8, iface, first, second, nf)!;
+    std.panic.assert(fc.ref.decls.set_fields(iface, heads.as_slice()));
+
+    let atoms =
+        [
+            RuntimeAtom { kind: .rigid_param, payload_a: upstream.raw_u32(), payload_b: 4u32 },
+            RuntimeAtom { kind: .rigid_param, payload_a: local.raw_u32(), payload_b: 8u32 },
+            RuntimeAtom.local_slot(9u32),
+        ];
+    let ty = TypeRef.with_env(second, fc.ref.pool.intern_env(atoms.as_slice()));
+    let name = fc.ref.strings.intern("arg").unwrap();
+    var builder = BodyIrBuilder<>.new(entry);
+    let param =
+        builder.push_local(LocalMeta { name: name, ty: ty, is_mutable: false, is_comptime: false, is_param: true, is_env_param: false }).unwrap();
+    let root = builder.local_read(param).unwrap();
+    std.panic.assert(fc.ref.decls.set_body(entry, builder.finish(root).unwrap(), .transparent = true));
+    fc.export_flimg(PackageId.new(7u16).unwrap(), output)
+}
+
+test nominal_keys_and_environment_imports_survive_lane_changes {
+    let a = std.fmt.format("/tmp/luna-head-a-{}.flimg", std.process.id());
+    let b = std.fmt.format("/tmp/luna-head-b-{}.flimg", std.process.id());
+    let c = std.fmt.format("/tmp/luna-head-c-{}.flimg", std.process.id());
+    let key_a = save(a.as_str(), "Box").unwrap();
+    let key_b = extend_image(a.as_str(), key_a, b.as_str()).unwrap();
+    let key_c = save(c.as_str(), "Other").unwrap();
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    fc.mount_upstream_flimg(c.as_str(), key_c).unwrap();
+    fc.mount_upstream_flimg(a.as_str(), key_a).unwrap();
+    fc.mount_upstream_flimg(b.as_str(), key_b).unwrap();
+    let iface = DeclId.new(2u32).unwrap();
+    let first = fc.field_type(iface, 0usize).unwrap();
+    let second = fc.field_type(iface, 1usize).unwrap();
+    let nf = fc.field_type(iface, 2usize).unwrap();
+    check_heads(fc.ref, 130u8, iface, first, second, nf).unwrap();
+    let body = fc.image(130u8).unwrap().body(2u32).unwrap().unwrap();
+    std.panic.assert_eq(body.local_name(fc.ref.pool, 0usize).unwrap(), fc.ref.strings.lookup("arg").unwrap());
+    std.panic.assert(body.local_name(fc.ref.pool, 1usize) matches error FlimgErr.InvalidHandle);
+    let ty = body.expr_type(fc.ref.pool, 0usize).unwrap();
+    std.panic.assert_eq(ty.core, second);
+    std.panic.assert_eq(fc.ref.pool.env_atom(ty.env, 0usize).unwrap().payload_a, 1u32);
+    std.panic.assert_eq(fc.ref.pool.env_atom(ty.env, 1usize).unwrap().payload_a, 3u32);
+    std.panic.assert_eq(fc.ref.pool.env_atom(ty.env, 1usize).unwrap().payload_b, 8u32);
+    std.panic.assert_eq(fc.ref.pool.env_atom(ty.env, 2usize), RuntimeAtom.local_slot(9u32));
+    std.fs.remove_file(a.as_str()).unwrap();
+    std.fs.remove_file(b.as_str()).unwrap();
+    std.fs.remove_file(c.as_str()).unwrap();
+}
+
+use luna_base.ExtraSlice;
+use luna_pool.TypeLayout;
+use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
+use std.sync.Send;
+use verify_summary.FnVerificationSummary;
+
+struct Publish {
+    fc: *Fcu<>,
+    i: u32,
+}
+
+-- The FCU outlives the joined group. Declaration guards protect each
+-- publish operation, including growth of all variable-length slabs.
+impl Send for Publish {}
+
+impl Task for Publish {
+    fn run(self, worker: usize) -> Control {
+        let table = self.fc.decls;
+        let id = DeclId.new(self.i).unwrap();
+        let item = DeclId.new(63u32 - self.i).unwrap();
+        let core = (self.i % 2u32 == 0u32).select(TermId.TY_U8, TermId.TY_U32);
+        let fields = [core];
+        let assoc_items = [item];
+        let offsets = [self.i.as(u64)];
+        let layout = TypeLayout { size: 128u64, align: 1u32, niche: .none, fields: ExtraSlice.new(0u32, 1u32).unwrap(), is_zst: false }
+        std.panic.assert(table.set_signature(id, core));
+        std.panic.assert(table.set_fields(id, fields.as_slice()));
+        std.panic.assert(table.set_layout(id, layout, offsets.as_slice()));
+        std.panic.assert(table.set_associated(id, assoc_items.as_slice()));
+        let words = [self.i, item.raw_u32()];
+        var cert = FnVerificationSummary.new(TermId.VAL_EMPTY_ERROR_ROW, TermId.VAL_EMPTY_EFFECT_ROW);
+        cert.cleanup_sites = table.append_extra(words.as_slice());
+        let sealed = table.seal_summary(self.fc.pool, cert).unwrap();
+        std.panic.assert(table.set_summary(id, sealed));
+        std.panic.assert_eq(table.summary_word(sealed.cleanup_sites, 0usize), self.i);
+        std.panic.assert_eq(table.signature(id), core);
+        std.panic.assert_eq(table.field_type(id, 0usize), core);
+        std.panic.assert_eq(table.associated(id, 0usize), item);
+        std.panic.assert_eq(table.layout_offset(table.layout(id).unwrap(), 0usize), self.i.as(u64));
+        Control.proceed
+    }
+}
+
+fn publish_columns(path: str, workers: usize) -> Digest256 {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var threads = ThreadPool<Publish>.new(workers)! {
+        _ => std.panic.panic("worker startup"),
+    }
+    var group = TaskGroup<Publish>.new();
+    for i in 0u32..64u32 {
+        std.panic.assert_eq(fc.ref.decls.add().raw_u32(), i);
+        group.push(Publish { fc: fc.ref, i: (workers == 1usize).select(i, 63u32 - i) });
+    }
+    std.panic.assert_eq(threads.run(group).unwrap().completed(), 64usize);
+    fc.export_flimg(PackageId.new(4u16).unwrap(), path).unwrap()
+}
+
+test parallel_publication_keeps_ordered_slabs {
+    let path = std.fmt.format("/tmp/luna-slabs-{}.flimg", std.process.id());
+    let serial = publish_columns(path.as_str(), 1usize);
+    let parallel = publish_columns(path.as_str(), 4usize);
+    std.panic.assert_eq(serial, parallel);
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    fc.mount_upstream_flimg(path.as_str(), parallel).unwrap();
+    for i in 0u32..64u32 {
+        let id = DeclId.new(i).unwrap();
+        let cert = fc.summary(id).unwrap().unwrap();
+        let image = fc.image(128u8).unwrap();
+        std.panic.assert_eq(image.summary_extra(cert.cleanup_sites).unwrap().get(0usize), i.as(u8));
+        std.panic.assert_eq(image.layout_offset(i, 0usize).unwrap(), i.as(u64));
+        std.panic.assert_eq(fc.associated(id, 0usize).unwrap(), DeclId.new(63u32 - i).unwrap());
+        std.panic.assert_eq(fc.field_type(id, 0usize), fc.signature(id).unwrap());
+    }
+    std.fs.remove_file(path.as_str()).unwrap();
+}

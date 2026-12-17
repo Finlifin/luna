@@ -6,7 +6,7 @@
 -}
 use luna_base.{DeclId, ExtraSlice}
 use luna_pool.{InferTermId, MetaId, RawTermTag, TermId, TypeRef, data_is_term}
-use precision.Shape;
+use overlay.abstract_head;
 use search.{Search, TrialErr}
 use solver.SelectOutcome;
 use std.mem.Allocator;
@@ -76,6 +76,16 @@ where
         }
         let node? = self.expand(value, binders)! else { return .requires_input; }
         let actual = node.core;
+        if abstract_head(pool.tag_of(actual)) {
+            if self.constructor_of(actual)! is rep? do {
+                return self.fits(pattern, Open { core: rep }, binders, depth + 1u32);
+            }
+            self.discharge(.ty_eq(pattern, actual), .matching = true)! {
+                .Rejected => return .rejected,
+                e => return error e,
+            }
+            return .wildcard;
+        }
         return .rejected while tag != pool.tag_of(actual);
         if data_is_term(tag) {
             let next = TermId.from_raw(pool.data_of(pattern)).unwrap();
@@ -90,7 +100,9 @@ where
         for i in 0usize..n {
             let x = pool.extra_word(pattern, i).unwrap();
             let y = pool.extra_word(actual, i).unwrap();
-            if not pool.extra_is_term(pattern, i) {
+            let term = pool.extra_is_term(pattern, i);
+            return .rejected while term != pool.extra_is_term(actual, i);
+            if not term {
                 return .rejected while x != y;
                 continue;
             }
@@ -107,9 +119,8 @@ where
     fn pending_choice(*self, subject: InferTermId, iface: DeclId, args: Slice<TypeRef>, pending_meta: MetaId) -> !TrialErr SelectOutcome {
         let raw = self.inspect(subject)!;
         let root = self.expand(raw, 0u32)!;
-        let pool = self.unit.*.pool;
-        let head: ?u32 = root match {
-            x? => pool.tag_of(x.core).raw.as(u32),
+        let head: ?TermId = root match {
+            x? => x.core,
             null => null,
         }
         let choices = self.world.*.collect(self.unit.*, iface, head)! {
@@ -136,8 +147,7 @@ where
                 excluded = excluded or self.fits(param, actual, 0u32, 0u32)! == .rejected;
             }
             continue while excluded;
-            var shape = Shape {}
-            return error TrialErr.Budget while not shape.count(pool, entry.subject, 0u32, 0u32, self.fuel);
+            let shape = self.precision(entry)!;
             matched = true;
             if fit == .requires_input {
                 pending_depth = pending_depth.max(shape.depth());
@@ -156,6 +166,9 @@ where
     fn inspect_open(*self, subject: InferTermId, iface: DeclId, args: Slice<TypeRef>, pending_meta: MetaId) -> SelectOutcome {
         self.pending_choice(subject, iface, args, pending_meta)! {
             .Rejected => .no_matching_impl,
+            .Failed(outcome) => outcome,
+            .Pending(wait, gen) => .blocked { wait_key: wait, observed_gen: gen, higher_precision_pending: true },
+            .Allocation => .allocation_failed,
             .InvalidImage(e) => .invalid_image(e),
             _ => .budget_exceeded,
         }

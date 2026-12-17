@@ -45,12 +45,11 @@ test deferred_specialization_and_committed_substitution {
     let mut_t = pool.try_bound(0u32, 0u32, 0u32).unwrap();
     let generic = app(pool, mut_t);
     let concrete = app(pool, TermId.TY_I32);
-    let mut_head = RawTermTag.NOMINAL.raw.as(u32);
     var index = ImplIndexBuilder.new();
     let wide = ImplEntry { impl_decl: id(10u32), trait_decl: iface, subject: generic, phase: .two_phase, params: 1u32 }
     let exact = ImplEntry { impl_decl: id(11u32), trait_decl: iface, subject: concrete, phase: .runtime }
-    std.panic.assert(index.add(mut_head, wide));
-    std.panic.assert(index.add(mut_head, exact));
+    std.panic.assert(index.add_for(pool, wide));
+    std.panic.assert(index.add_for(pool, exact));
     unit.ref.impl_index.* = index.freeze();
     var inf = InferenceArena<>.new();
     let unknown = inf.fresh_meta(.ty, ItemRelSpan.SYNTHETIC);

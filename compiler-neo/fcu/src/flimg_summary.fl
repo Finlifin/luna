@@ -14,7 +14,7 @@ use std.mem.Allocator;
 use std.prelude.*;
 use verify_summary.{FnVerificationSummary, VerifyFlags}
 
-fn append_summary(input: Section, plan: *TermPlan, summary: ?FnVerificationSummary) -> !FlimgErr Section {
+fn append_summary(input: Section, plan: *TermPlan, summary: ?FnVerificationSummary, .base: u32 = 0u32) -> !FlimgErr Section {
     var out = input;
     let s? = summary else {
         for _ in 0usize..24usize {
@@ -31,9 +31,11 @@ fn append_summary(input: Section, plan: *TermPlan, summary: ?FnVerificationSumma
     out.word(s.stack_bound_kind.as(u32));
     out.word(err_row);
     out.word(eff_row);
+    var cursor = base;
     for i in 0usize..7usize {
         let span = s.range(i).unwrap();
-        out.word(span.start);
+        out.word(cursor);
+        cursor = cursor.checked_add(span.len).ok_or(FlimgErr.ImageTooLarge)!;
         out.word(span.len);
     }
     out

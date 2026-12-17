@@ -14,11 +14,13 @@ pub use solver.{
     select_trait_impl,
 }
 
-use ptc_tests;
-use tests;
-
 pub use associated.normalize_assoc_type;
 pub use precision.structural_precision;
 pub use protocols.{PatternOutcome, Protocol, ResourceKind, observe_pattern_view, resolve_capability, resolve_pattern_view}
 pub use resources.{ResourceErr, classify_resource_traits}
+
+use obligations_tests;
 use protocol_tests;
+use ptc_tests;
+use regression;
+use tests;
