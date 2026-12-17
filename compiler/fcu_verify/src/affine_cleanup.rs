@@ -20,6 +20,16 @@ use crate::codec::{
 };
 use crate::provider::{CalleeOracle, VerifyBodyProvider, type_is_pointer};
 
+/// `EnvParam` footprint from an implicit `Drop.drop(*self)` that must be relocated
+/// through `component_ty`'s runtime-environment bindings in `verify_memory_effects`.
+#[derive(Clone, Debug)]
+pub struct DropEnvFootprint {
+    pub footprint: FootprintEntry,
+    pub component_ty: TermId,
+    pub root_ty: TermId,
+    pub drop_site: Option<(LocalIdx, ExprId)>,
+}
+
 /// Output produced by Sub-Verifier 1 (`affine_cleanup`).
 #[derive(Clone, Debug)]
 pub struct AffineCleanupOutput {
@@ -51,6 +61,8 @@ pub struct AffineCleanupOutput {
     pub drop_footprints: Vec<FootprintEntry>,
     /// Diagnostic provenance for implicit `DropGlue` footprints: `(entry, dropped_ty, local_drop_site)`.
     pub drop_footprint_sources: Vec<(FootprintEntry, TermId, Option<(LocalIdx, ExprId)>)>,
+    /// `EnvParam` footprints from `Drop.drop(*self)` pending caller-env relocation.
+    pub drop_env_footprints: Vec<DropEnvFootprint>,
     /// First implicit `DropGlue` whose purity tier falls below P4 (for precise `E7501` spans).
     pub impure_drop_site: Option<(TermId, Option<(LocalIdx, ExprId)>)>,
     /// True iff at least one live droppable local spans an effect request, effect handle, or
@@ -83,6 +95,7 @@ impl Default for AffineCleanupOutput {
             drop_has_text_provenance: false,
             drop_footprints: Vec::new(),
             drop_footprint_sources: Vec::new(),
+            drop_env_footprints: Vec::new(),
             impure_drop_site: None,
             has_drop_across_unwind_point: false,
             has_implicit_drop: false,
@@ -5966,9 +5979,21 @@ pub fn verify_affine_and_cleanup(
                     }
                     for fp in drop_summary.footprint {
                         // `Param(0)` of `Drop.drop(*self)` accesses the dropped local's own private
-                        // storage slot, NOT parameter 0 of the enclosing caller! Only non-param
-                        // footprints (`system()`, `alloc(.heap)`, global static accesses, etc.) escape.
+                        // storage slot, NOT parameter 0 of the enclosing caller!
                         if fp.root_kind == crate::codec::FootprintRootKind::Param {
+                            continue;
+                        }
+                        // `EnvParam(k)` of `Drop.drop(*self)` refers to the `k`-th `quote`
+                        // runtime parameter of `impl Drop`, NOT `caller.env_params[k]`.
+                        // Defer it to `verify_memory_effects` where `component`'s bindings and
+                        // the dropped local's `TypeRef.env` are relocated soundly.
+                        if fp.root_kind == crate::codec::FootprintRootKind::EnvParam {
+                            out.drop_env_footprints.push(DropEnvFootprint {
+                                footprint: fp,
+                                component_ty: component,
+                                root_ty: ty,
+                                drop_site,
+                            });
                             continue;
                         }
                         out.drop_footprint_sources.push((fp.clone(), ty, drop_site));

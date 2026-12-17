@@ -393,6 +393,29 @@ fn verify_drop_glue_claimed(
             };
             CalleeContractView::from_published(pt.fcu, summary)
         };
+        let mut relocated_footprint = Vec::with_capacity(drop_view.footprint.len());
+        for mut fp in drop_view.footprint {
+            if fp.root_kind == crate::codec::FootprintRootKind::EnvParam
+                && let Some(actual) = crate::provider::drop_env_param_term(pt.fcu, ty, fp.slot)
+                && let semantic_pool::TermData::RuntimeGlobal(gid) = pt.fcu.pool.view(actual)
+            {
+                match pt.fcu.runtime_origins.origin(gid) {
+                    Some(fcu::GlobalRuntimeOrigin::DefaultAllocator) => continue,
+                    Some(fcu::GlobalRuntimeOrigin::StaticAddr(decl)) => {
+                        fp.root_kind = crate::codec::FootprintRootKind::GlobalStatic;
+                        fp.slot = decl.0;
+                    }
+                    Some(fcu::GlobalRuntimeOrigin::ConstAddr { .. }) => {}
+                    None => {
+                        if let Some(info) = pt.fcu.pool.global_runtime_info(gid) {
+                            fp.root_kind = crate::codec::FootprintRootKind::GlobalStatic;
+                            fp.slot = info.owner.0;
+                        }
+                    }
+                }
+            }
+            relocated_footprint.push(fp);
+        }
         let mut draft = SummaryDraft {
             flags: drop_view.flags.with(VerifyFlags::AFFINE_ONCE_VERIFIED),
             safety_level: drop_view.safety_level,
@@ -403,7 +426,7 @@ fn verify_drop_glue_claimed(
             stack_bound_kind: drop_view.stack_bound_kind,
             error_row: TermId::EMPTY_ROW,
             effect_row: TermId::EMPTY_ROW,
-            footprint: drop_view.footprint,
+            footprint: relocated_footprint,
             reachability: Vec::new(),
             param_contracts: drop_view.param_contracts,
             separated_pairs: Vec::new(),

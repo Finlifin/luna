@@ -15,7 +15,7 @@ use fcu::{
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
-use crate::affine_cleanup::AffineCleanupOutput;
+use crate::affine_cleanup::{AffineCleanupOutput, DropEnvFootprint};
 use crate::codec::{
     CallsiteBehaviorEntry, CallsiteBehaviorFlags, CleanupAction, DepStrength, FootprintEntry,
     FootprintKind, FootprintRootKind, ParamContractEntry, PointerParamAttrs, Projection,
@@ -1457,6 +1457,8 @@ struct MemoryVerifier<'a, 'fcu> {
     param_written: Vec<bool>,
     param_indirect: Vec<PointerParamAttrs>,
     drop_receivers: &'a FxHashMap<TermId, PointerParamAttrs>,
+    drop_env_footprints: &'a [DropEnvFootprint],
+    relocated_drop_envs: FxHashSet<(TermId, semantic_pool::RuntimeEnvId)>,
     param_captured: Vec<bool>,
     /// Set of `(exit_expr, local)` pairs where Sub-Verifier 1 scheduled a drop cleanup.
     scheduled_drops: FxHashMap<(ExprId, LocalIdx), SmallVec<[PointerParamAttrs; 2]>>,
@@ -2305,6 +2307,275 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         } else if self.drop_receivers.contains_key(&ty) {
             let deps = state.local_deps[idx].clone();
             self.apply_drop_effects(state, ty, &deps, site_expr);
+        }
+        if !self.drop_env_footprints.is_empty() {
+            self.apply_drop_env_footprints_for(state, ty, env_id, site_expr, Some(local));
+        }
+    }
+
+    fn relocate_drop_env_global(
+        &mut self,
+        state: &TwoGraphState,
+        gid: fcu::GlobalRuntimeId,
+        fp: &FootprintEntry,
+        site: FootprintSite,
+    ) {
+        match self.pt.fcu.runtime_origins.origin(gid) {
+            Some(fcu::GlobalRuntimeOrigin::DefaultAllocator) => {}
+            Some(fcu::GlobalRuntimeOrigin::ConstAddr { .. }) => {
+                self.check_constant_access(fp.kind, site.expr);
+            }
+            Some(fcu::GlobalRuntimeOrigin::StaticAddr(decl)) => {
+                let mut relocated = fp.clone();
+                relocated.root_kind = FootprintRootKind::GlobalStatic;
+                relocated.slot = decl.0;
+                self.record_footprint_guarded(relocated, &state.path_facts, site);
+            }
+            None => {
+                if let Some(info) = self.pt.fcu.pool.global_runtime_info(gid) {
+                    let mut relocated = fp.clone();
+                    relocated.root_kind = FootprintRootKind::GlobalStatic;
+                    relocated.slot = info.owner.0;
+                    self.record_footprint_guarded(relocated, &state.path_facts, site);
+                }
+            }
+        }
+    }
+
+    fn relocate_drop_env_atom(
+        &mut self,
+        state: &TwoGraphState,
+        env_id: semantic_pool::RuntimeEnvId,
+        atom_idx: u32,
+        fp: &FootprintEntry,
+        field: Projection,
+        site: FootprintSite,
+        depth: u32,
+    ) {
+        if depth > 16 || env_id == semantic_pool::RuntimeEnvId::EMPTY {
+            return;
+        }
+        let atoms = self.pt.fcu.pool.env_atoms(env_id);
+        let Some(&atom) = atoms.get(atom_idx as usize) else {
+            return;
+        };
+        match atom.as_entry() {
+            semantic_pool::RuntimeAtomKind::Global(gid) => {
+                let mut adj = fp.clone();
+                adj.field_or_target = field;
+                self.relocate_drop_env_global(state, gid, &adj, site);
+            }
+            semantic_pool::RuntimeAtomKind::Rigid(decl) => {
+                if let Some(caller_slot) = self.rigid_env_slot(decl) {
+                    let mut relocated = fp.clone();
+                    relocated.root_kind = FootprintRootKind::EnvParam;
+                    relocated.slot = caller_slot;
+                    relocated.field_or_target = field;
+                    self.record_footprint_guarded(relocated, &state.path_facts, site);
+                }
+            }
+            semantic_pool::RuntimeAtomKind::Local { slot, .. } => {
+                let idx = slot as usize;
+                let param_count =
+                    (self.body.header.param_count as usize).min(self.body.locals.len());
+                if let Some(carried) = state.local_deps.get(idx).cloned()
+                    && !carried.is_empty()
+                {
+                    for dep in &carried {
+                        let eff_field = dep.field.project(&field);
+                        self.record_access_for_dep_at(state, dep, fp.kind, eff_field, site.clone());
+                    }
+                    if idx < param_count {
+                        return;
+                    }
+                }
+                if let Some(&nid) = state.local_nodes.get(idx)
+                    && let Some(node) = state.nodes.get(nid.0 as usize)
+                {
+                    let dep = ViewDep {
+                        node: nid,
+                        generation: node.generation,
+                        interior_generation: None,
+                        nested: false,
+                        rebind_generation: Some(node.rebind_generation),
+                        layout_epoch: node.layout_epoch,
+                        field: FootprintEntry::WHOLE_SLOT,
+                        strength: DepStrength::Alive,
+                        origin_expr: site.expr,
+                        indirect_deref: false,
+                        from_connect: false,
+                        loaded_ptr: false,
+                    };
+                    self.record_access_for_dep_at(state, &dep, fp.kind, field, site);
+                }
+            }
+            semantic_pool::RuntimeAtomKind::Field {
+                base_index,
+                field_index,
+            } => {
+                let projected = Projection::Field(field_index).project(&field);
+                self.relocate_drop_env_atom(
+                    state,
+                    env_id,
+                    base_index,
+                    fp,
+                    projected,
+                    site,
+                    depth + 1,
+                );
+            }
+            semantic_pool::RuntimeAtomKind::Bound { .. } => {}
+        }
+    }
+
+    fn apply_drop_env_footprints_for(
+        &mut self,
+        state: &TwoGraphState,
+        root_ty: TermId,
+        env_id: semantic_pool::RuntimeEnvId,
+        site_expr: ExprId,
+        drop_local: Option<LocalIdx>,
+    ) {
+        self.relocated_drop_envs.insert((root_ty, env_id));
+        let matching: SmallVec<[DropEnvFootprint; 4]> = self
+            .drop_env_footprints
+            .iter()
+            .filter(|d| d.root_ty == root_ty)
+            .cloned()
+            .collect();
+        for defp in matching {
+            let site = FootprintSite {
+                expr: site_expr,
+                callee: None,
+                drop_local,
+                drop_ty: Some(root_ty),
+            };
+            let Some(actual) = crate::provider::drop_env_param_term(
+                self.pt.fcu,
+                defp.component_ty,
+                defp.footprint.slot,
+            ) else {
+                continue;
+            };
+            match self.pt.fcu.pool.view(actual) {
+                semantic_pool::TermData::RuntimeGlobal(gid) => {
+                    self.relocate_drop_env_global(state, gid, &defp.footprint, site);
+                }
+                semantic_pool::TermData::Rigid {
+                    decl,
+                    sort: fcu::Sort::Runtime,
+                } => {
+                    if let Some(caller_slot) = self.rigid_env_slot(decl) {
+                        let mut relocated = defp.footprint.clone();
+                        relocated.root_kind = FootprintRootKind::EnvParam;
+                        relocated.slot = caller_slot;
+                        self.record_footprint_guarded(relocated, &state.path_facts, site);
+                    }
+                }
+                semantic_pool::TermData::Hole {
+                    index: hole,
+                    sort: fcu::Sort::Runtime,
+                } => {
+                    self.relocate_drop_env_atom(
+                        state,
+                        env_id,
+                        hole as u32,
+                        &defp.footprint,
+                        defp.footprint.field_or_target.clone(),
+                        site,
+                        0,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn flush_remaining_drop_env_footprints(
+        &mut self,
+        state: &TwoGraphState,
+        affine: &AffineCleanupOutput,
+    ) {
+        if self.drop_env_footprints.is_empty() {
+            return;
+        }
+        let entries: Vec<DropEnvFootprint> = self.drop_env_footprints.to_vec();
+        for defp in &entries {
+            let (fallback_expr, fallback_local) = match defp.drop_site {
+                Some((loc, expr)) => (expr, Some(loc)),
+                None => (self.body.root, None),
+            };
+            let Some(actual) = crate::provider::drop_env_param_term(
+                self.pt.fcu,
+                defp.component_ty,
+                defp.footprint.slot,
+            ) else {
+                continue;
+            };
+            match self.pt.fcu.pool.view(actual) {
+                semantic_pool::TermData::RuntimeGlobal(_)
+                | semantic_pool::TermData::Rigid { .. } => {
+                    let already_covered = self
+                        .relocated_drop_envs
+                        .iter()
+                        .any(|(rt, _)| *rt == defp.root_ty);
+                    if !already_covered {
+                        self.apply_drop_env_footprints_for(
+                            state,
+                            defp.root_ty,
+                            semantic_pool::RuntimeEnvId::EMPTY,
+                            fallback_expr,
+                            fallback_local,
+                        );
+                    }
+                }
+                semantic_pool::TermData::Hole { .. } => {
+                    // Cover partial field drops whose `site.drop_ty == defp.root_ty`.
+                    for site in &affine.cleanup_sites {
+                        if site.drop_ty == defp.root_ty
+                            && let Some(meta) = self.body.locals.get(site.local.index())
+                            && meta.ty.env != semantic_pool::RuntimeEnvId::EMPTY
+                            && !self
+                                .relocated_drop_envs
+                                .contains(&(defp.root_ty, meta.ty.env))
+                        {
+                            self.apply_drop_env_footprints_for(
+                                state,
+                                defp.root_ty,
+                                meta.ty.env,
+                                ExprId(site.expr_id),
+                                Some(site.local),
+                            );
+                        }
+                    }
+                    // Cover discarded temporaries and pointer-overwrite targets whose
+                    // `TypeRef.env` was never attached to a scheduled local drop.
+                    for i in 0..self.body.node_count() {
+                        let eid = ExprId::new(i as u32);
+                        let tref = self.body.ty(eid);
+                        if tref.env == semantic_pool::RuntimeEnvId::EMPTY {
+                            continue;
+                        }
+                        let matches_root = tref.core == defp.root_ty
+                            || matches!(
+                                self.pt.fcu.pool.view(tref.core),
+                                semantic_pool::TermData::Pointer(inner) if inner == defp.root_ty
+                            );
+                        if matches_root
+                            && !self.relocated_drop_envs.contains(&(defp.root_ty, tref.env))
+                        {
+                            self.apply_drop_env_footprints_for(
+                                state,
+                                defp.root_ty,
+                                tref.env,
+                                eid,
+                                None,
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -3336,6 +3607,24 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         site_expr: ExprId,
         callee: Option<DeclId>,
     ) {
+        let site = FootprintSite {
+            expr: site_expr,
+            callee,
+            drop_local: None,
+            drop_ty: None,
+        };
+        self.record_access_for_dep_at(state, dep, kind, field_or_target, site);
+    }
+
+    fn record_access_for_dep_at(
+        &mut self,
+        state: &TwoGraphState,
+        dep: &ViewDep,
+        kind: FootprintKind,
+        field_or_target: Projection,
+        site: FootprintSite,
+    ) {
+        let site_expr = site.expr;
         let Some(node) = state.nodes.get(dep.node.0 as usize) else {
             return;
         };
@@ -3357,12 +3646,6 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 Vec::new(),
             );
         }
-        let site = FootprintSite {
-            expr: site_expr,
-            callee,
-            drop_local: None,
-            drop_ty: None,
-        };
         // LLVM `memory(argmem: read)` / `memory(argmem: readwrite)` ONLY covers direct
         // parameter pointers (`GEP(param_ptr, offset)`). Any access through a pointer loaded
         // from memory (`dep.indirect_deref`), a deref projection, or an interior heap buffer
@@ -12731,6 +13014,8 @@ pub fn verify_memory_effects(
         param_read: vec![false; param_count],
         param_written: vec![false; param_count],
         drop_receivers: &affine.drop_receivers,
+        drop_env_footprints: &affine.drop_env_footprints,
+        relocated_drop_envs: FxHashSet::default(),
         param_indirect: vec![PointerParamAttrs::empty(); param_count],
         param_captured: vec![false; param_count],
         scheduled_drops,
@@ -12928,6 +13213,7 @@ pub fn verify_memory_effects(
             verifier.output.clears_terminates = true;
         }
     }
+    verifier.flush_remaining_drop_env_footprints(&state, affine);
     if let Some(sig) = verifier.pt.fcu.decls.sigs.get(body.header.decl.0) {
         let mut sig_ty = sig.sig;
         for _ in 0..4 {

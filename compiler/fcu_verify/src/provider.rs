@@ -2056,6 +2056,23 @@ pub(crate) fn nominal_drop_method(
         })
 }
 
+/// Resolve the actual runtime-environment term supplied by `ty` for the `env_slot`-th
+/// logical `quote` runtime parameter of `impl Drop for ty`.
+pub(crate) fn drop_env_param_term(fcu: &Fcu, ty: TermId, env_slot: u32) -> Option<TermId> {
+    if !matches!(fcu.pool.view(ty), TermData::Nominal { .. }) {
+        return None;
+    }
+    let (imp, subst) =
+        fcu.find_matching_trait_impl_with_subst(fcu.protocols.drop_trait?, ty, &[], &[])?;
+    let hdr = fcu.decls.impls.get(imp.0)?;
+    let (param_idx, _) = fcu_tyres::decode_param_decls(&fcu.pool, hdr.type_params)
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.sort == fcu::Sort::Runtime)
+        .nth(env_slot as usize)?;
+    subst.get(param_idx).copied().flatten()
+}
+
 /// Lightweight O(|nodes|) scan of all direct `DeclId` callees and function-value references
 /// in `body`. Used by Tarjan SCC discovery (`scc.rs`) over same-module private functions.
 pub fn collect_direct_callees(body: BodyIrRef<'_>) -> Vec<DeclId> {

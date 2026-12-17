@@ -221,7 +221,7 @@ where
                 and write(.heap)
                 and kill(.heap)
                 and system()
-                and modify(next_projection)
+                and modify(next_projection'cell)
                 and kill(self.inputs.buffer())
                 and kill(self.entries.buffer())
                 and kill(self.dirty.buffer()),
@@ -239,7 +239,7 @@ where
                 and write(.heap)
                 and kill(.heap)
                 and system()
-                and modify(next_projection)
+                and modify(next_projection'cell)
                 and kill(self.inputs.buffer())
                 and kill(self.entries.buffer())
                 and kill(self.dirty.buffer()),
@@ -257,7 +257,7 @@ where
                 and write(.heap)
                 and kill(.heap)
                 and system()
-                and modify(next_projection)
+                and modify(next_projection'cell)
                 and kill(self.inputs.buffer())
                 and kill(self.entries.buffer())
                 and kill(self.dirty.buffer()),
@@ -275,7 +275,7 @@ where
                 and write(.heap)
                 and kill(.heap)
                 and system()
-                and modify(next_projection)
+                and modify(next_projection'cell)
                 and kill(self.inputs.buffer())
                 and kill(self.entries.buffer())
                 and kill(self.dirty.buffer()),
@@ -300,7 +300,7 @@ where
                 and write(.heap)
                 and kill(.heap)
                 and system()
-                and modify(next_projection)
+                and modify(next_projection'cell)
                 and kill(self.inputs.buffer())
                 and kill(self.entries.buffer())
                 and kill(self.dirty.buffer()),
@@ -326,7 +326,7 @@ where
                 and write(.heap)
                 and kill(.heap)
                 and system()
-                and modify(next_projection)
+                and modify(next_projection'cell)
                 and kill(self.cells.buffer())
                 and kill(self.entries.buffer())
                 and kill(self.dirty.buffer()),
@@ -424,7 +424,7 @@ where
                 and write(.heap)
                 and kill(.heap)
                 and system()
-                and modify(next_projection),
+                and modify(next_projection'cell),
     {
         let theme = app.theme();
         var root = container;

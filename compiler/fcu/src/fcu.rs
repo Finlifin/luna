@@ -750,6 +750,37 @@ impl Fcu {
         res
     }
 
+    /// Resolve a matching trait `impl` for closed concrete/generic type `ty` and return
+    /// both the matched `impl` declaration and its positional parameter bindings from
+    /// matching `hdr.subject` against `ty`.
+    pub fn find_matching_trait_impl_with_subst(
+        &self,
+        trait_decl: DeclId,
+        ty: TermId,
+        proven_copy_rigids: &[TermId],
+        proven_linear_rigids: &[TermId],
+    ) -> Option<(DeclId, smallvec::SmallVec<[Option<TermId>; 4]>)> {
+        let mut visited = smallvec::SmallVec::<[(DeclId, DeclId); 8]>::new();
+        let (decl, subst) = self.resolve_trait_impl_rec(
+            trait_decl,
+            EnvBinding::Closed(ty),
+            &[],
+            proven_copy_rigids,
+            proven_linear_rigids,
+            0,
+            &mut visited,
+        )?;
+        let terms = subst
+            .into_iter()
+            .map(|binding| {
+                binding.map(|b| match b {
+                    EnvBinding::Closed(t) | EnvBinding::InEnv(t, _) => t,
+                })
+            })
+            .collect();
+        Some((decl, terms))
+    }
+
     /// Returns `true` iff concrete type `ty` satisfies `trait_decl` (with zero trait args),
     /// verifying structural subject unification and recursive `hdr.clauses` constraints, plus
     /// builtin `Copy` / `Linear` base cases when `trait_decl` matches `protocols.copy_trait` /

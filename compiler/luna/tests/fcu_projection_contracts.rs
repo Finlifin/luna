@@ -466,4 +466,96 @@ where outcomes read(p.b)
             ],
         );
     }
+
+    // Relocating `EnvParam` footprints of implicit `Drop.drop(*self)`:
+    // 1. DefaultAllocator is stateless and must never leak `EnvParam(0)` onto an unrelated local.
+    // 2. Custom `quote` runtime allocator on a caller stack local stays internal.
+    // 3. Custom `quote` runtime allocator on a caller parameter relocates to `Param(alloc)`.
+    let drop_env_ok = r#"
+use std.prelude.*;
+
+pub struct Counter {
+    drops: i32,
+}
+
+pub struct Guard
+where
+    quote alloc: lift *Counter,
+{
+    tag: i32,
+}
+
+impl Drop for Guard<.alloc = alloc>
+where
+    quote alloc: lift *Counter,
+{
+    fn drop(*self) {
+        alloc.drops.* = alloc.drops.* + 1i32;
+    }
+}
+
+pub fn drop_default_vec(x: i32) -> i32
+where
+    outcomes read(.heap) and write(.heap) and kill(.heap) and system(),
+{
+    let unrelated = x + 1i32;
+    var items = Vec<i32>.new();
+    items.push(unrelated);
+    items.len().as(i32)
+}
+
+pub fn drop_local_env() -> i32
+where
+    outcomes empty_effect(),
+{
+    var local_counter = Counter { drops: 0i32 };
+    let guard = Guard<.alloc = local_counter.ref> { tag: 1i32 };
+    guard.tag
+}
+
+pub fn drop_param_env_ok(alloc: *Counter) -> i32
+where
+    outcomes modify(alloc),
+{
+    let guard = Guard<.alloc = alloc> { tag: 2i32 };
+    guard.tag
+}
+"#;
+    check("drop_env_relocation_ok", drop_env_ok, 0, &[]);
+
+    let drop_env_missing = r#"
+pub struct Counter {
+    drops: i32,
+}
+
+pub struct Guard
+where
+    quote alloc: lift *Counter,
+{
+    tag: i32,
+}
+
+impl Drop for Guard<.alloc = alloc>
+where
+    quote alloc: lift *Counter,
+{
+    fn drop(*self) {
+        alloc.drops.* = alloc.drops.* + 1i32;
+    }
+}
+
+pub fn drop_param_env_bad(alloc: *Counter) -> i32
+where
+    outcomes empty_effect(),
+{
+    let guard = Guard<.alloc = alloc> { tag: 3i32 };
+    guard.tag
+}
+"#;
+    check(
+        "drop_env_relocation_bad",
+        drop_env_missing,
+        2,
+        &["[E7301]", "read(alloc.drops)", "write(alloc.drops)"],
+    );
 }
