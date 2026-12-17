@@ -159,6 +159,8 @@ pub struct UnitElab<'pt, 'fcu, 'bump> {
     pub staged_synth: StagedSynthDefs,
     pub comptime_closures: Vec<comptime_vm::LiveClosure>,
     pub body: BodyIrBuilder,
+    /// Interface selected by each value projection in the checked open body.
+    pub trait_sources: rustc_hash::FxHashMap<(SourceRange, SymId), DeclId>,
 
     // ── Dense 32B/slot local variable table & 100% unit-local speculative undo log ──────────
     pub locals: LocalTable,
@@ -291,6 +293,7 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
             staged_synth,
             comptime_closures: Vec::new(),
             body,
+            trait_sources: Default::default(),
             locals: LocalTable::new(),
             undo: LocalUndoLog::new(),
             norm_cont: NormContState::new(),
@@ -463,6 +466,9 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
         }
         if flags.contains(LocalSlotFlags::PATTERN_OBSERVE) {
             body_flags |= LocalFlags::PATTERN_OBSERVE;
+        }
+        if flags.contains(LocalSlotFlags::LEXICAL_STORAGE) {
+            body_flags |= LocalFlags::LEXICAL_STORAGE;
         }
         if flags.contains(LocalSlotFlags::STACK_POOL_GUARD) {
             body_flags |= LocalFlags::STACK_POOL_GUARD;

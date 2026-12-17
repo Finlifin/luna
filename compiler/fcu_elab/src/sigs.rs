@@ -732,6 +732,151 @@ pub fn elaborate_decl_sig(
     Ok(decl.0)
 }
 
+// After collecting the complete where-clause, check that a type
+// parameter projection has a unique source, including trait arguments.
+// Keep the unqualified FieldType term for dependent equality constraints
+// and defer reduction until instantiation.
+// Value parameter fields belong to dependent expression elaboration.
+fn resolve_projection(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    sym: fcu::SymId,
+    mut pending: Vec<(DeclId, Vec<TermId>, Vec<DeclId>)>,
+) -> Result<(DeclId, DeclId, Vec<TermId>), String> {
+    let pool = &pt.fcu.pool;
+    let mut seen = std::collections::HashSet::new();
+    let mut selected = None;
+    while let Some((interface, args, mut ancestry)) = pending.pop() {
+        if ancestry.contains(&interface) {
+            continue;
+        }
+        ancestry.push(interface);
+        if !seen.insert((interface, args.clone())) {
+            continue;
+        }
+        let Ok(tr) = pt.ensure_trait_header(interface, exec).copied() else {
+            return Err("cannot resolve trait header for associated member".into());
+        };
+        if let Some(member) = fcu_tyres::decode_decl_slice(pool, tr.members)
+            .into_iter()
+            .find(|&id| {
+                pt.fcu.decls.meta(id).is_some_and(|m| {
+                    m.name == sym && matches!(m.kind, DeclKind::AssocType | DeclKind::AssocConst)
+                })
+            })
+        {
+            let projection = (interface, member, args);
+            if selected.as_ref().is_some_and(|old| *old != projection) {
+                return Err(format!(
+                    "ambiguous associated member `{}`",
+                    pool.sym_str(sym)
+                ));
+            }
+            selected = Some(projection);
+            continue;
+        }
+        for cap in fcu_tyres::decode_clauses(pool, tr.super_capabilities) {
+            if let ClauseItem::TraitBound {
+                subject: base,
+                trait_id,
+                trait_args,
+            } = cap
+                && base == tr.self_param
+            {
+                pending.push((
+                    trait_id,
+                    trait_args
+                        .iter()
+                        .map(|&a| semantic_pool::subst_term(pool, pt.tid, a, 0, &args))
+                        .collect(),
+                    ancestry.clone(),
+                ));
+            }
+        }
+    }
+    selected.ok_or_else(|| {
+        format!(
+            "no trait bound supplies associated member `{}`",
+            pool.sym_str(sym)
+        )
+    })
+}
+
+fn projection_source(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    ty: TermId,
+    capabilities: &[ClauseItem],
+    depth: u32,
+) -> Result<TermId, String> {
+    let pool = &pt.fcu.pool;
+    if ty.is_preinterned() || capabilities.is_empty() {
+        return Ok(ty);
+    }
+    if let TermData::FieldType { subject, field } = pool.view(ty)
+        && let TermData::Bound {
+            depth: d,
+            index,
+            sort: Sort::Type,
+        } = pool.view(subject)
+        && d == depth
+        && let TermData::ValSymbol(sym) = pool.view(field)
+    {
+        let mut pending = Vec::new();
+        for cap in capabilities {
+            if let ClauseItem::TraitBound {
+                subject: root,
+                trait_id,
+                trait_args,
+            } = cap
+                && matches!(pool.view(*root), TermData::Bound { depth: 0, index: i, sort: Sort::Type } if i == index)
+            {
+                pending.push((*trait_id, trait_args.to_vec(), Vec::<DeclId>::new()));
+            }
+        }
+        if pending.is_empty() {
+            return Ok(ty);
+        }
+        let (interface, member, args) = resolve_projection(exec, pt, sym, pending)?;
+        let args: Vec<_> = args
+            .into_iter()
+            .map(|arg| semantic_pool::shift_bound(pool, pt.tid, arg, depth as i32, 0))
+            .collect();
+        return Ok(pool.intern_term(
+            pt.tid,
+            &TermKey::AssociatedType {
+                interface,
+                member,
+                subject,
+                args: &args,
+            },
+        ));
+    }
+    Ok(ty)
+}
+
+fn check_signature_projections(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    ty: TermId,
+    capabilities: &[ClauseItem],
+    depth: u32,
+) -> Result<(), String> {
+    if ty.is_preinterned() || capabilities.is_empty() {
+        return Ok(());
+    }
+    projection_source(exec, pt, ty, capabilities, depth)?;
+    let pool = &pt.fcu.pool;
+    let mut result = Ok(());
+    semantic_pool::runtime_env::map_term_children(pool, pt.tid, ty, |child, extra| {
+        if result.is_ok() {
+            result = check_signature_projections(exec, pt, child, capabilities, depth + extra);
+        }
+        child
+    });
+    result
+}
+
 #[allow(clippy::too_many_arguments)]
 fn elaborate_fn_sig_data(
     exec: &FcuElabExecutor,
@@ -818,11 +963,21 @@ fn elaborate_fn_sig_data(
         }
     }
 
-    let is_c_variadic_decl = pt
-        .fcu
-        .decls
-        .meta(decl)
-        .is_some_and(|m| m.flags.contains(DeclFlags::C_VARIADIC));
+    if attrs.contains(DeclAttrBits::ABI_C)
+        && matches!(&item.kind, OwnedItemKind::FnDeclaration(_))
+        && fn_sig
+            .params
+            .last()
+            .is_some_and(|p| matches!(p.ty.kind, OwnedTyParamKind::Variadic(..)))
+    {
+        attrs |= DeclAttrBits::ABI_VARIADIC;
+    }
+    let is_c_variadic_decl = attrs.contains(DeclAttrBits::ABI_VARIADIC)
+        || pt
+            .fcu
+            .decls
+            .meta(decl)
+            .is_some_and(|m| m.flags.contains(DeclFlags::C_VARIADIC));
 
     for (idx, p) in fn_sig.params.iter().enumerate() {
         if is_c_variadic_decl
@@ -998,8 +1153,26 @@ fn elaborate_fn_sig_data(
         }
         None => TermId::VOID,
     };
+    // A projected capability describes a particular interface's member.
+    // Preserve that identity when matching method receivers in open bodies.
+    for i in 0..capabilities.len() {
+        if let ClauseItem::TraitBound { subject, .. } = capabilities[i] {
+            let bound = projection_source(exec, pt, subject, &capabilities, 0)
+                .map_err(|message| sig_error(pt.fcu, sig_unit, item_file, item.span, message))?;
+            if let ClauseItem::TraitBound { subject, .. } = &mut capabilities[i] {
+                *subject = bound;
+            }
+        }
+    }
+    for (i, spec) in param_specs.iter().enumerate() {
+        check_signature_projections(exec, pt, spec.ty, &capabilities, 1).map_err(|message| {
+            sig_error(pt.fcu, sig_unit, item_file, fn_sig.params[i].span, message)
+        })?;
+    }
+    check_signature_projections(exec, pt, result_ty, &capabilities, 1)
+        .map_err(|message| sig_error(pt.fcu, sig_unit, item_file, item.span, message))?;
     if pt.fcu.decls.meta(decl).is_some_and(|m| {
-        m.flags.intersects(
+        attrs.function_flags(m.flags).intersects(
             DeclFlags::C_ABI
                 | DeclFlags::SYSTEM_ABI
                 | DeclFlags::WIN64_ABI
@@ -1143,6 +1316,17 @@ fn elaborate_fn_sig_data(
     let mut outcome_words = Vec::new();
     let mut guarantee_words: Vec<u32> = Vec::new();
     let param_names: SmallVec<[&str; 8]> = fn_sig.params.iter().map(|p| p.name.as_str()).collect();
+    let trait_members = pt
+        .fcu
+        .decls
+        .meta(decl)
+        .and_then(|m| m.parent.get())
+        .and_then(|id| file.decl_to_item.get(&id))
+        .and_then(|&idx| match &file.items[idx as usize].kind {
+            OwnedItemKind::Trait(def) => Some(def.items.as_slice()),
+            _ => None,
+        })
+        .unwrap_or_default();
     let mut collect_accesses = |pt: &mut PerThread<'_>, expr| {
         if let Some(words) = &mut accesses
             && !collect_sig_accesses(
@@ -1153,6 +1337,7 @@ fn elaborate_fn_sig_data(
                 &param_names,
                 &param_domains,
                 &type_params,
+                trait_members,
                 words,
             )
         {
@@ -2042,6 +2227,21 @@ pub fn eval_type_expr(
         }
         OwnedExprKind::TyClosure(ctx_e, sig_e) => {
             let context = eval_type_expr(exec, pt, file, *ctx_e, scope)?;
+            if matches!(
+                pool.view(context),
+                TermData::Bound { .. } | TermData::Rigid { .. }
+            ) && let Some((_, _, _, domain, sort)) =
+                scope.params.iter().rev().find(|p| p.2 == context)
+                && (*sort != Sort::ComptimeValue || !is_closure_domain(pool, *domain))
+            {
+                return Err(sig_error(
+                    pt.fcu,
+                    pt.active_unit,
+                    file.file_id,
+                    file.expr(*ctx_e).span,
+                    "expected a closure environment parameter of domain `Type.vars.Closure`",
+                ));
+            }
             let signature = eval_type_expr(exec, pt, file, *sig_e, scope)?;
             Ok(pool.intern_term(tid, &TermKey::ContextualClosure { context, signature }))
         }
@@ -2728,6 +2928,7 @@ pub fn eval_type_expr(
                 } else {
                     *head
                 };
+            let clause_count = raw_args.len();
             for a in args {
                 match a {
                     OwnedArg::Property(_, e) => {
@@ -2780,7 +2981,108 @@ pub fn eval_type_expr(
                     }
                 }
             }
-            if let Some(decl) = resolve_expr_to_decl(pt, file, effective_head) {
+            let resolved = resolve_expr_to_decl(pt, file, effective_head);
+            // A leaf lookup can name an associated declaration, but only
+            // the projected receiver determines the bound function value.
+            let projected_call = matches!(expr.kind, OwnedExprKind::Application(..))
+                && matches!(
+                    file.expr(effective_head).kind,
+                    OwnedExprKind::Projection(..)
+                )
+                && resolved.is_none_or(|id| {
+                    pt.fcu.decls.meta(id).is_some_and(|m| {
+                        matches!(m.kind, DeclKind::AssocType | DeclKind::AssocConst)
+                    })
+                });
+            if projected_call {
+                let head = eval_type_expr(exec, pt, file, effective_head, scope)?;
+                if matches!(
+                    pool.view(head),
+                    TermData::FieldType { .. } | TermData::AssociatedType { .. }
+                ) && !term_contains_symbolic(pool, head, 0)
+                    && !term_contains_any_marker(pool, head, 0)
+                    && let TermData::ValFunction { decl, args } =
+                        pool.view(normalize_deferred_error_result(exec, pt, head))
+                {
+                    let bound: SmallVec<[_; 8]> = args
+                        .into_iter()
+                        .map(|t| RawTypeArg::Positional(t, expr.span))
+                        .collect();
+                    if let Some(result) = eval_applied_comptime_fn(
+                        exec,
+                        pt,
+                        decl,
+                        &bound,
+                        &raw_args,
+                        file.file_id,
+                        expr.span,
+                    )? {
+                        return Ok(result);
+                    }
+                    let mut all = bound;
+                    all.extend_from_slice(&raw_args);
+                    return resolve_decl_as_type_with_raw_args(
+                        exec,
+                        pt,
+                        decl,
+                        &all,
+                        true,
+                        scope.self_ty,
+                        file.file_id,
+                        expr.span,
+                    );
+                }
+            }
+            if let Some(decl) = resolved {
+                // Applying only the clause group to a comptime function that
+                // takes ordinary inputs creates a function value. Preserve the
+                // environment for substitution when projecting an assoc item.
+                if matches!(expr.kind, OwnedExprKind::NFApplication(..))
+                    && let Some(meta) = pt.fcu.decls.meta(decl).copied()
+                    && meta.kind == DeclKind::Function
+                    && meta.flags.contains(DeclFlags::IS_COMPTIME)
+                    && let data = *pt.ensure_decl_sig(decl, exec)?
+                    && !data.param_domains.is_empty()
+                {
+                    let params = fcu_tyres::decode_param_decls(pool, data.type_params);
+                    let bound = bind_type_inputs(
+                        pt,
+                        &params,
+                        &raw_args,
+                        file.file_id,
+                        expr.span,
+                        pool.sym_str(meta.name),
+                        meta.kind,
+                    )?;
+                    for (i, param) in params.iter().enumerate() {
+                        let domain =
+                            semantic_pool::subst_term(pool, tid, param.domain, 0, &bound[..i]);
+                        validate_term_matches_domain(
+                            pt,
+                            file.file_id,
+                            expr.span,
+                            pt.active_unit,
+                            bound[i],
+                            domain,
+                        )?;
+                    }
+                    return Ok(pool.intern_term(tid, &TermKey::ValFunction { decl, args: &bound }));
+                }
+                if matches!(expr.kind, OwnedExprKind::Application(..)) {
+                    let (clauses, ordinary) = raw_args.split_at(clause_count);
+                    check_symbolic_call_domains(exec, pt, scope, decl, ordinary, file.file_id)?;
+                    if let Some(value) = eval_applied_comptime_fn(
+                        exec,
+                        pt,
+                        decl,
+                        clauses,
+                        ordinary,
+                        file.file_id,
+                        expr.span,
+                    )? {
+                        return Ok(value);
+                    }
+                }
                 return resolve_decl_as_type_with_raw_args(
                     exec,
                     pt,
@@ -2895,7 +3197,7 @@ pub fn eval_type_expr(
             let head_term = eval_type_expr(exec, pt, file, effective_head, scope)?;
             Ok(head_term)
         }
-        OwnedExprKind::Lit(lit) => eval_type_level_lit(pool, tid, lit),
+        OwnedExprKind::Lit(lit) => eval_type_level_lit(pt, file.file_id, expr.span, lit),
         OwnedExprKind::Range {
             start,
             end,
@@ -3132,13 +3434,16 @@ pub fn eval_type_expr(
                     pt.fcu.decls.meta(cd).is_some_and(|m| {
                         m.parent.get() == Some(parent_decl)
                             && m.name == sym
-                            && matches!(
+                            && (matches!(
                                 m.kind,
                                 DeclKind::Struct
                                     | DeclKind::Enum
                                     | DeclKind::Newtype
                                     | DeclKind::TypeAlias
-                            )
+                            ) || (pargs.is_empty()
+                                && m.kind == DeclKind::Const
+                                && (m.flags.contains(DeclFlags::IS_PUBLIC)
+                                    || m.module == file.module)))
                     })
                 });
                 if let Some(child_decl) = nested_child {
@@ -3166,33 +3471,13 @@ pub fn eval_type_expr(
         OwnedExprKind::Unary(op, inner) => {
             let v = eval_type_expr(exec, pt, file, *inner, scope)?;
             match (op, pool.view(v)) {
-                (crate::hir_repr::OwnedUnOp::Neg, TermData::ValInt(bi)) => {
-                    let to_i128 = |b: &semantic_pool::BigIntData| -> Option<i128> {
-                        if b.limbs.is_empty() {
-                            return Some(0);
-                        }
-                        if b.limbs.len() == 1 {
-                            let v = i128::from(b.limbs[0]);
-                            return Some(if b.negative { -v } else { v });
-                        }
-                        None
-                    };
-                    if let Some(n) = to_i128(&bi) {
-                        let neg = n.wrapping_neg();
-                        if let Ok(i32_v) = i32::try_from(neg) {
-                            return Ok(pool.intern_term(tid, &TermKey::ValIntI32(i32_v)));
-                        }
-                        let big = semantic_pool::BigIntData::from_i128(neg);
-                        return Ok(pool.intern_term(
-                            tid,
-                            &TermKey::ValIntBig {
-                                negative: big.negative,
-                                limbs: &big.limbs,
-                            },
-                        ));
-                    }
-                    Ok(TermId::ANY_TYPE)
-                }
+                (crate::hir_repr::OwnedUnOp::Neg, TermData::ValInt(bi)) => Ok(pool.intern_term(
+                    tid,
+                    &TermKey::ValIntBig {
+                        negative: !bi.negative,
+                        limbs: &bi.limbs,
+                    },
+                )),
                 (crate::hir_repr::OwnedUnOp::Not, TermData::ValBool(b)) => Ok(if !b {
                     TermId::VAL_TRUE
                 } else {
@@ -3205,6 +3490,21 @@ pub fn eval_type_expr(
             let lv = eval_type_expr(exec, pt, file, *lhs, scope)?;
             let rv = eval_type_expr(exec, pt, file, *rhs, scope)?;
             use crate::hir_repr::OwnedBinOp as B;
+            // Nested type equalities in disjunctions are not independent
+            // clause items. Fold only closed identities, preserving open
+            // terms (including runtime holes) for constraint solving.
+            if matches!(op, B::Eq | B::Ne)
+                && pool.sort(lv) == Sort::Type
+                && pool.sort(rv) == Sort::Type
+                && crate::exprs::is_closed_concrete_term_rec(pool, lv, 0, false)
+                && crate::exprs::is_closed_concrete_term_rec(pool, rv, 0, false)
+            {
+                return Ok(if (lv == rv) == matches!(op, B::Eq) {
+                    TermId::VAL_TRUE
+                } else {
+                    TermId::VAL_FALSE
+                });
+            }
             match (pool.view(lv), pool.view(rv)) {
                 (TermData::ValInt(lbi), TermData::ValInt(rbi)) => {
                     let to_i128 = |b: &semantic_pool::BigIntData| -> Option<i128> {
@@ -3472,22 +3772,18 @@ pub(crate) fn validate_term_matches_domain(
         TermData::Primitive(Primitive::Bool) => {
             !matches!(pt.fcu.pool.view(arg), TermData::ValBool(_))
         }
-        TermData::Primitive(
-            Primitive::I8
-            | Primitive::I16
-            | Primitive::I32
-            | Primitive::I64
-            | Primitive::I128
-            | Primitive::Isize
-            | Primitive::U8
-            | Primitive::U16
-            | Primitive::U32
-            | Primitive::U64
-            | Primitive::U128
-            | Primitive::SizedInt { .. }
-            | Primitive::Usize
-            | Primitive::Integer,
-        ) => !matches!(pt.fcu.pool.view(arg), TermData::ValInt(_)),
+        TermData::Primitive(Primitive::Integer) => {
+            !matches!(pt.fcu.pool.view(arg), TermData::ValInt(_))
+        }
+        TermData::Primitive(p)
+            if p.fixed_integer_layout().is_some()
+                || matches!(p, Primitive::Isize | Primitive::Usize) =>
+        {
+            let (signed, width) = p
+                .fixed_integer_layout()
+                .unwrap_or((p == Primitive::Isize, pt.fcu.target_pointer_bits));
+            !matches!(pt.fcu.pool.view(arg), TermData::ValInt(n) if n.fits_integer(signed, width))
+        }
         TermData::Primitive(Primitive::Str) => {
             !matches!(pt.fcu.pool.view(arg), TermData::ValString(_))
         }
@@ -4280,6 +4576,276 @@ pub fn resolve_decl_as_type_with_named_in_scope(
     )
 }
 
+fn bind_type_inputs(
+    pt: &PerThread<'_>,
+    tparams: &[ParamDecl],
+    raw_args: &[RawTypeArg],
+    file: fcu::FileId,
+    app_span: SourceSpan,
+    name: &str,
+    kind: DeclKind,
+) -> ElabResult<SmallVec<[TermId; 8]>> {
+    let pool = &pt.fcu.pool;
+    let tid = pt.tid;
+    let kind = match kind {
+        DeclKind::AssocType => "associated type family",
+        DeclKind::TypeAlias => "alias",
+        DeclKind::Function => "comptime function",
+        _ => "nominal",
+    };
+    // Bind in source order. A named input reserves its formal
+    // slot before the next positional input is considered.
+    let mut slots: SmallVec<[Option<TermId>; 8]> = smallvec::smallvec![None; tparams.len()];
+    let mut cursor = 0usize;
+
+    let reject = |span, code, reason: String| {
+        ElabError::Failed(pt.fcu.diags.emit(
+            pt.active_unit,
+            file,
+            span,
+            Severity::Error,
+            Some(code),
+            format!("{reason} in {kind} application `{name}`"),
+        ))
+    };
+    for &arg in raw_args {
+        let (idx, value, span) = match arg {
+            RawTypeArg::Named(sym, value, span) => {
+                let idx = tparams
+                    .iter()
+                    .position(|pd| pd.name.get() == Some(sym))
+                    .ok_or_else(|| {
+                        reject(
+                            span,
+                            2266,
+                            format!("unknown named parameter `.{}`", pool.sym_str(sym)),
+                        )
+                    })?;
+                (idx, value, span)
+            }
+            RawTypeArg::Positional(value, span) | RawTypeArg::Expand(value, span) => {
+                while cursor < slots.len() && slots[cursor].is_some() {
+                    cursor += 1;
+                }
+                if cursor == slots.len() {
+                    return Err(reject(span, 2267, "too many positional arguments".into()));
+                }
+                (cursor, value, span)
+            }
+        };
+        if slots[idx].replace(value).is_some() {
+            return Err(reject(span, 2266, "duplicate argument".into()));
+        }
+    }
+    let mut full_args = SmallVec::<[TermId; 8]>::new();
+    for (idx, pd) in tparams.iter().enumerate() {
+        if let Some(v) = slots[idx] {
+            full_args.push(v);
+        } else if pd.default_val != TermId::ANY_TYPE {
+            full_args.push(semantic_pool::subst_term(
+                pool,
+                tid,
+                pd.default_val,
+                0,
+                &full_args,
+            ));
+        } else {
+            return Err(reject(app_span, 2267, "missing required argument".into()));
+        }
+    }
+    Ok(full_args)
+}
+
+// A suspended type computation still has to accept its lexical inputs.
+// Check disjoint scalar domains now, leaving value-dependent range checks
+// and unresolved projections for instantiation.
+fn check_symbolic_call_domains(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    scope: &TypeEvalScope,
+    decl: DeclId,
+    args: &[RawTypeArg],
+    file: fcu::FileId,
+) -> ElabResult<()> {
+    let pool = &pt.fcu.pool;
+    if !pt.fcu.decls.meta(decl).is_some_and(|m| {
+        m.kind == DeclKind::Function && m.flags.contains(DeclFlags::IS_COMPTIME)
+    }) || !args.iter().any(|a| {
+        matches!(*a, RawTypeArg::Positional(t, _) if matches!(pool.view(t), TermData::Bound { .. } | TermData::Rigid { .. }))
+    }) {
+        return Ok(());
+    }
+    let sig = *pt.ensure_decl_sig(decl, exec)?;
+    if sig
+        .attrs
+        .intersects(DeclAttrBits::HAS_VARIADIC_PARAM | DeclAttrBits::HAS_OPTIONAL_OR_IMPLICIT_PARAM)
+    {
+        return Ok(());
+    }
+    let domains = pool.term_slice(sig.param_domains);
+    for (arg, expected) in args.iter().zip(domains) {
+        let RawTypeArg::Positional(term, span) = *arg else {
+            break;
+        };
+        if !matches!(
+            pool.view(term),
+            TermData::Bound { .. } | TermData::Rigid { .. }
+        ) {
+            continue;
+        }
+        let Some(&(_, _, _, actual, _)) = scope.params.iter().rev().find(|p| p.2 == term) else {
+            continue;
+        };
+        let (TermData::Primitive(want), TermData::Primitive(have)) =
+            (pool.view(expected), pool.view(actual))
+        else {
+            continue;
+        };
+        let scalar = |p: Primitive| {
+            matches!(
+                p,
+                Primitive::Bool | Primitive::Str | Primitive::Char | Primitive::Symbol
+            )
+        };
+        let numeric = |p: Primitive| {
+            p.fixed_integer_layout().is_some()
+                || matches!(
+                    p,
+                    Primitive::Isize
+                        | Primitive::Usize
+                        | Primitive::Integer
+                        | Primitive::Float
+                        | Primitive::F16
+                        | Primitive::Bf16
+                        | Primitive::F32
+                        | Primitive::F64
+                )
+        };
+        if want != have
+            && ((scalar(want) && (numeric(have) || scalar(have)))
+                || (numeric(want) && scalar(have)))
+        {
+            let exp = crate::type_display::format_term(pt.fcu, expected);
+            let got = crate::type_display::format_term(pt.fcu, actual);
+            return Err(ElabError::Failed(pt.fcu.diags.emit(
+                pt.active_unit,
+                file,
+                span,
+                Severity::Error,
+                Some(2202),
+                format!("type mismatch in comptime argument: expected `{exp}`, found `{got}`"),
+            )));
+        }
+    }
+    Ok(())
+}
+
+// Type expressions retain two argument lists. A free comptime body with
+// ordinary parameters receives its clause inputs by specialization, while
+// a clause-only body exposes those inputs as VM parameters.
+fn eval_applied_comptime_fn(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    decl: DeclId,
+    clauses: &[RawTypeArg],
+    ordinary: &[RawTypeArg],
+    file: fcu::FileId,
+    span: SourceSpan,
+) -> ElabResult<Option<TermId>> {
+    let Some(meta) = pt.fcu.decls.meta(decl).copied() else {
+        return Ok(None);
+    };
+    if meta.kind != DeclKind::Function
+        || !meta.flags.contains(DeclFlags::IS_COMPTIME)
+        || meta.parent.get().is_some()
+    {
+        return Ok(None);
+    }
+    let Some((_, item)) = exec.load_decl_hir(pt.fcu, decl) else {
+        return Ok(None);
+    };
+    let OwnedItemKind::Fn(sig, _) = &item.kind else {
+        return Ok(None);
+    };
+    if sig.clause_params.is_empty()
+        || sig
+            .clause_params
+            .iter()
+            .any(|p| matches!(p.kind, crate::hir_repr::OwnedClauseParamKind::Variadic(_)))
+    {
+        return Ok(None);
+    }
+    let data = *pt.ensure_decl_sig(decl, exec)?;
+    let pool = &pt.fcu.pool;
+    let params = fcu_tyres::decode_param_decls(pool, data.type_params);
+    let bound = bind_type_inputs(
+        pt,
+        &params,
+        clauses,
+        file,
+        span,
+        pool.sym_str(meta.name),
+        meta.kind,
+    )?;
+    for (i, param) in params.iter().enumerate() {
+        let domain = semantic_pool::subst_term(pool, pt.tid, param.domain, 0, &bound[..i]);
+        validate_call_input(exec, pt, file, span, bound[i], domain, i)?;
+    }
+    let domains = pool.term_slice(data.param_domains);
+    let formals: SmallVec<[ParamDecl; 8]> = sig
+        .params
+        .iter()
+        .zip(domains)
+        .map(|(p, domain)| ParamDecl {
+            name: fcu::OptSymId::some(pool.intern_sym(pt.tid, &p.name)),
+            domain,
+            ..ParamDecl::ty()
+        })
+        .collect();
+    let inputs = bind_type_inputs(
+        pt,
+        &formals,
+        ordinary,
+        file,
+        span,
+        pool.sym_str(meta.name),
+        meta.kind,
+    )?;
+    for (i, p) in formals.iter().enumerate() {
+        let domain = semantic_pool::subst_term(pool, pt.tid, p.domain, 1, &bound);
+        let domain = semantic_pool::subst_term(pool, pt.tid, domain, 0, &inputs[..i]);
+        validate_call_input(exec, pt, file, span, inputs[i], domain, i)?;
+    }
+    if bound
+        .iter()
+        .chain(&inputs)
+        .any(|&arg| term_contains_any_marker(pool, arg, 0) || term_contains_symbolic(pool, arg, 0))
+    {
+        return Ok(None);
+    }
+    if !data.capabilities.is_empty() {
+        let mut all = bound.clone();
+        all.extend_from_slice(&inputs);
+        check_nominal_formation(exec, pt, data.capabilities, &all)
+            .map_err(|msg| sig_error(pt.fcu, pt.active_unit, file, span, msg))?;
+    }
+    let args = if inputs.is_empty() { &bound } else { &inputs };
+    let vm_args: SmallVec<[_; 8]> = args.iter().copied().map(comptime_vm::VmVal::term).collect();
+    if inputs.is_empty() {
+        return exec.eval_comptime_call(pt, decl, &vm_args).map(Some);
+    }
+    let Some(body) = exec.elaborate_specialized_fn_body(pt, decl, &bound, false)? else {
+        return Err(sig_error(
+            pt.fcu,
+            pt.active_unit,
+            file,
+            span,
+            "missing specialized comptime body",
+        ));
+    };
+    exec.eval_comptime_body(pt, decl, &body, &vm_args).map(Some)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_decl_as_type_with_raw_args(
     exec: &FcuElabExecutor,
@@ -4291,21 +4857,14 @@ pub(crate) fn resolve_decl_as_type_with_raw_args(
     file: fcu::FileId,
     app_span: SourceSpan,
 ) -> ElabResult<TermId> {
-    let mut pos_args: SmallVec<[TermId; 8]> = SmallVec::with_capacity(raw_args.len());
-    let mut named_args: SmallVec<[(semantic_pool::SymId, TermId); 4]> = SmallVec::new();
-    let mut flat_args: SmallVec<[TermId; 8]> = SmallVec::with_capacity(raw_args.len());
-    for &a in raw_args {
-        match a {
-            RawTypeArg::Positional(v, _) | RawTypeArg::Expand(v, _) => {
-                pos_args.push(v);
-                flat_args.push(v);
-            }
-            RawTypeArg::Named(sym, v, _) => {
-                named_args.push((sym, v));
-                flat_args.push(v);
-            }
-        }
-    }
+    let flat_args: SmallVec<[TermId; 8]> = raw_args
+        .iter()
+        .map(|arg| match *arg {
+            RawTypeArg::Positional(v, _)
+            | RawTypeArg::Expand(v, _)
+            | RawTypeArg::Named(_, v, _) => v,
+        })
+        .collect();
     let args: &[TermId] = &flat_args;
     let pool = &pt.fcu.pool;
     let tid = pt.tid;
@@ -4314,6 +4873,41 @@ pub(crate) fn resolve_decl_as_type_with_raw_args(
     };
 
     if meta.kind == DeclKind::AssocType {
+        // A family is applied against its public parameter list. The
+        // closure's local binders can have entirely different names.
+        let mut family_args = None;
+        if has_explicit_app
+            && let Some((source, item)) = exec.load_decl_hir(pt.fcu, decl)
+            && let OwnedItemKind::Associated(assoc) = &item.kind
+        {
+            let mut scope = TypeEvalScope::new();
+            scope.self_ty = self_ty;
+            let params = extract_nf_const_param_decls(exec, pt, &source, assoc.ty, &scope)?;
+            if !params.is_empty() {
+                let bound = bind_type_inputs(
+                    pt,
+                    &params,
+                    raw_args,
+                    file,
+                    app_span,
+                    pool.sym_str(meta.name),
+                    meta.kind,
+                )?;
+                for (i, param) in params.iter().enumerate() {
+                    let domain = semantic_pool::subst_term(pool, tid, param.domain, 0, &bound[..i]);
+                    validate_term_matches_domain(
+                        pt,
+                        file,
+                        app_span,
+                        pt.active_unit,
+                        bound[i],
+                        domain,
+                    )?;
+                }
+                family_args = Some(bound);
+            }
+        }
+        let args = family_args.as_deref().unwrap_or(args);
         if !args.is_empty() {
             if let Some(reduced) = eval_assoc_type_closure_app(exec, pt, decl, args, self_ty)? {
                 return Ok(reduced);
@@ -4364,10 +4958,35 @@ pub(crate) fn resolve_decl_as_type_with_raw_args(
     match meta.kind {
         DeclKind::TypeAlias => {
             let alias = pt.ensure_alias_def(decl, exec)?;
-            let substituted = if args.is_empty() {
+            let substituted = if !has_explicit_app && raw_args.is_empty() {
                 alias.target_ty
             } else {
-                semantic_pool::subst_term(pool, tid, alias.target_ty, 0, args)
+                let sig = pt.ensure_decl_sig(decl, exec)?;
+                let params = fcu_tyres::decode_param_decls(pool, sig.type_params);
+                let bound = bind_type_inputs(
+                    pt,
+                    &params,
+                    raw_args,
+                    file,
+                    app_span,
+                    pool.sym_str(meta.name),
+                    meta.kind,
+                )?;
+                for (i, param) in params.iter().enumerate() {
+                    if param.sort != Sort::Runtime {
+                        let domain =
+                            semantic_pool::subst_term(pool, tid, param.domain, 0, &bound[..i]);
+                        validate_term_matches_domain(
+                            pt,
+                            file,
+                            app_span,
+                            pt.active_unit,
+                            bound[i],
+                            domain,
+                        )?;
+                    }
+                }
+                semantic_pool::subst_term(pool, tid, alias.target_ty, 0, &bound)
             };
             Ok(normalize_deferred_error_result(exec, pt, substituted))
         }
@@ -4401,49 +5020,20 @@ pub(crate) fn resolve_decl_as_type_with_raw_args(
                     )
                 });
             if !sig_in_progress {
-                if let Ok(sig_data) = pt.ensure_decl_sig(decl, exec) {
+                if let Ok(sig_data) = pt.ensure_decl_sig(decl, exec).copied() {
                     let tparams = fcu_tyres::decode_param_decls(pool, sig_data.type_params);
-                    if !named_args.is_empty() && !tparams.is_empty() {
-                        let mut slots: SmallVec<[Option<TermId>; 8]> =
-                            smallvec::smallvec![None; tparams.len()];
-                        for (pi, &v) in pos_args.iter().enumerate() {
-                            if pi < slots.len() {
-                                slots[pi] = Some(v);
-                            }
-                        }
-                        let mut unmatched: SmallVec<[TermId; 4]> = SmallVec::new();
-                        for &(sym, v) in &named_args {
-                            if let Some(idx) =
-                                tparams.iter().position(|pd| pd.name.get() == Some(sym))
-                            {
-                                slots[idx] = Some(v);
-                            } else {
-                                unmatched.push(v);
-                            }
-                        }
-                        let mut aligned: SmallVec<[TermId; 8]> =
-                            SmallVec::with_capacity(tparams.len());
-                        for (i, pd) in tparams.iter().enumerate() {
-                            if let Some(v) = slots[i] {
-                                aligned.push(v);
-                            } else if pd.default_val != TermId::ANY_TYPE {
-                                let def_term = semantic_pool::subst_term(
-                                    pool,
-                                    tid,
-                                    pd.default_val,
-                                    0,
-                                    &aligned,
-                                );
-                                aligned.push(def_term);
-                            } else if let Some(u) = unmatched.first().copied() {
-                                unmatched.remove(0);
-                                aligned.push(u);
-                            } else {
-                                break;
-                            }
-                        }
-                        aligned.extend_from_slice(&unmatched);
-                        full_args = aligned;
+                    // An explicit application (including <>) must bind every
+                    // required input. A bare head can still await inference.
+                    if has_explicit_app {
+                        full_args = bind_type_inputs(
+                            pt,
+                            &tparams,
+                            raw_args,
+                            file,
+                            app_span,
+                            pool.sym_str(meta.name),
+                            meta.kind,
+                        )?;
                     }
                     let active_file = pt
                         .fcu
@@ -4494,6 +5084,29 @@ pub(crate) fn resolve_decl_as_type_with_raw_args(
                                 break;
                             }
                         }
+                    }
+                    // A complete closed application forms a type here, even
+                    // when it occurs only in a field or a function signature.
+                    // Open binders and runtime holes still require substitution.
+                    let capabilities = sig_data.capabilities;
+                    if !capabilities.is_empty()
+                        && full_args.len() == tparams.len()
+                        && full_args.iter().all(|&arg| {
+                            crate::exprs::is_closed_concrete_term_rec(pool, arg, 0, false)
+                        })
+                    {
+                        check_nominal_formation(exec, pt, capabilities, &full_args).map_err(
+                            |msg| {
+                                ElabError::Failed(pt.fcu.diags.emit(
+                                    pt.active_unit,
+                                    file,
+                                    app_span,
+                                    Severity::Error,
+                                    Some(2237),
+                                    msg,
+                                ))
+                            },
+                        )?;
                     }
                 }
             }
@@ -4611,13 +5224,14 @@ pub(crate) fn resolve_decl_as_type_with_raw_args(
                         .map_or(fcu::FileId(0), |m| m.file);
                     for (i, p) in params.iter().enumerate() {
                         if let Some(&arg) = args.get(i) {
-                            validate_term_matches_domain(
+                            validate_call_input(
+                                exec,
                                 pt,
                                 active_file,
                                 SourceSpan::DUMMY,
-                                pt.active_unit,
                                 arg,
                                 p.ty,
+                                i,
                             )?;
                         }
                     }
@@ -4673,9 +5287,9 @@ pub(crate) fn resolve_decl_as_type_with_raw_args(
     }
 }
 
-/// `Type.vars.Any` can survive signature substitution as a nested field
-/// projection. Only the projection rooted at Type denotes this domain.
-pub(crate) fn is_any_domain(pool: &semantic_pool::SemanticPool, term: TermId) -> bool {
+// A domain may survive substitution as an unnormalized projection.
+// Only a projection rooted at Type denotes the corresponding marker.
+fn is_type_var(pool: &semantic_pool::SemanticPool, term: TermId, name: &str) -> bool {
     fn base(pool: &semantic_pool::SemanticPool, term: TermId, name: &str) -> Option<TermId> {
         let TermData::FieldType { subject, field } = pool.view(term) else {
             return None;
@@ -4685,8 +5299,85 @@ pub(crate) fn is_any_domain(pool: &semantic_pool::SemanticPool, term: TermId) ->
         };
         (pool.sym_str(sym) == name).then_some(subject)
     }
-    term == TermId::ANY_TYPE
-        || base(pool, term, "Any").and_then(|t| base(pool, t, "vars")) == Some(TermId::TYPE)
+    base(pool, term, name).and_then(|t| base(pool, t, "vars")) == Some(TermId::TYPE)
+}
+
+fn is_closure_domain(pool: &semantic_pool::SemanticPool, term: TermId) -> bool {
+    term == TermId::CLOSURE_CONTEXT_TYPE || is_type_var(pool, term, "Closure")
+}
+
+pub(crate) fn is_any_domain(pool: &semantic_pool::SemanticPool, term: TermId) -> bool {
+    term == TermId::ANY_TYPE || is_type_var(pool, term, "Any")
+}
+
+fn check_global_quote(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    value: TermId,
+    domain: TermId,
+    name: &str,
+) -> Result<(), String> {
+    let pool = &pt.fcu.pool;
+    if let TermData::RuntimeGlobal(gid) = pool.view(value)
+        && let TermData::Lift(expected) = pool.view(domain)
+        && !is_any_domain(pool, expected)
+    {
+        let actual = match pt.fcu.runtime_origins.origin(gid) {
+            Some(fcu::GlobalRuntimeOrigin::ConstAddr { ty, .. }) => ty,
+            Some(fcu::GlobalRuntimeOrigin::StaticAddr(d)) => {
+                let ty = pt
+                    .ensure_decl_sig(d, exec)
+                    .map_err(|_| "cannot load static type")?
+                    .sig;
+                pool.intern_term(pt.tid, &TermKey::Pointer(ty))
+            }
+            Some(fcu::GlobalRuntimeOrigin::DefaultAllocator) => {
+                let d = pt
+                    .fcu
+                    .protocols
+                    .default_allocator_decl
+                    .ok_or("missing default allocator binding")?;
+                let ty = resolve_decl_as_type(exec, pt, d, &[])
+                    .map_err(|_| "cannot resolve default allocator type")?;
+                pool.intern_term(pt.tid, &TermKey::Pointer(ty))
+            }
+            None => return Err(format!("unknown runtime origin for `{name}`")),
+        };
+        if actual != expected {
+            let expected = crate::type_display::format_term(pt.fcu, expected);
+            let actual = crate::type_display::format_term(pt.fcu, actual);
+            return Err(format!(
+                "quoted argument `{name}` expects `{expected}`, found `{actual}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_call_input(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    file: fcu::FileId,
+    span: SourceSpan,
+    value: TermId,
+    domain: TermId,
+    index: usize,
+) -> ElabResult<()> {
+    if matches!(pt.fcu.pool.view(value), TermData::RuntimeGlobal(_))
+        && !term_contains_symbolic(&pt.fcu.pool, domain, 0)
+    {
+        check_global_quote(exec, pt, value, domain, &format!("#{index}")).map_err(|msg| {
+            ElabError::Failed(pt.fcu.diags.emit(
+                pt.active_unit,
+                file,
+                span,
+                Severity::Error,
+                Some(2202),
+                msg,
+            ))
+        })?;
+    }
+    validate_term_matches_domain(pt, file, span, pt.active_unit, value, domain)
 }
 
 /// Finish a nominal application only after the VM has evaluated every explicit
@@ -4747,39 +5438,7 @@ pub(crate) fn form_nominal_type(
             return Err(format!("invalid argument for nominal parameter `{name}`"));
         }
         if param.sort == Sort::Runtime {
-            if let TermData::RuntimeGlobal(gid) = pool.view(value)
-                && let TermData::Lift(expected) = pool.view(domain)
-                && !is_any_domain(pool, expected)
-            {
-                let actual = match pt.fcu.runtime_origins.origin(gid) {
-                    Some(fcu::GlobalRuntimeOrigin::ConstAddr { ty, .. }) => ty,
-                    Some(fcu::GlobalRuntimeOrigin::StaticAddr(d)) => {
-                        let ty = pt
-                            .ensure_decl_sig(d, exec)
-                            .map_err(|_| "cannot load static type")?
-                            .sig;
-                        pool.intern_term(pt.tid, &TermKey::Pointer(ty))
-                    }
-                    Some(fcu::GlobalRuntimeOrigin::DefaultAllocator) => {
-                        let d = pt
-                            .fcu
-                            .protocols
-                            .default_allocator_decl
-                            .ok_or("missing default allocator binding")?;
-                        let ty = resolve_decl_as_type(exec, pt, d, &[])
-                            .map_err(|_| "cannot resolve default allocator type")?;
-                        pool.intern_term(pt.tid, &TermKey::Pointer(ty))
-                    }
-                    None => return Err(format!("unknown runtime origin for `{name}`")),
-                };
-                if actual != expected {
-                    let expected = crate::type_display::format_term(pt.fcu, expected);
-                    let actual = crate::type_display::format_term(pt.fcu, actual);
-                    return Err(format!(
-                        "quoted argument `{name}` expects `{expected}`, found `{actual}`"
-                    ));
-                }
-            }
+            check_global_quote(exec, pt, value, domain, &name)?;
         } else {
             let file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
             validate_term_matches_domain(
@@ -5475,7 +6134,7 @@ pub(crate) fn normalize_error_result_rec(
                 ty
             }
         }
-        TermData::FieldType { .. } => normalize_assoc_field_type(exec, pt, ty),
+        TermData::FieldType { .. } => normalize_field_at_depth(exec, pt, ty, depth),
         TermData::AssociatedType {
             interface,
             member,
@@ -5487,8 +6146,10 @@ pub(crate) fn normalize_error_result_rec(
             for a in args {
                 norm_args.push(normalize_error_result_rec(exec, pt, a, depth + 1));
             }
-            normalize_associated_type_term(exec, pt, interface, member, norm_subj, &norm_args)
-                .unwrap_or(ty)
+            normalize_associated_type_term(
+                exec, pt, interface, member, norm_subj, &norm_args, depth,
+            )
+            .unwrap_or(ty)
         }
         _ => ty,
     }
@@ -5555,6 +6216,52 @@ pub(crate) fn extract_subject_clause_args(
     }
 }
 
+// Defaults belong to the trait, so their lexical names and inputs come
+// from its declaration. Evaluate only after an implementation is selected.
+pub(crate) fn associated_type_default(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    member: DeclId,
+    subject: TermId,
+    args: &[TermId],
+) -> Option<TermId> {
+    let meta = pt.fcu.decls.meta(member)?;
+    if meta.kind != DeclKind::AssocType {
+        return None;
+    }
+    let interface = meta.parent.get()?;
+    let (file, item) = exec.load_decl_hir(pt.fcu, member)?;
+    let OwnedItemKind::Associated(a) = &item.kind else {
+        return None;
+    };
+    let expr = a.default?;
+    let OwnedItemKind::Trait(tr) = &file.items[*file.decl_to_item.get(&interface)? as usize].kind
+    else {
+        return None;
+    };
+    let header = pt.ensure_trait_header(interface, exec).ok()?.type_params;
+    let params = fcu_tyres::decode_param_decls(&pt.fcu.pool, header);
+    let mut scope = TypeEvalScope::new();
+    scope.self_ty = Some(subject);
+    let mut inputs = Vec::new();
+    for (i, (cp, pd)) in tr.clause_params.iter().zip(params).enumerate() {
+        let value = args.get(i).copied().unwrap_or_else(|| {
+            semantic_pool::subst_term(&pt.fcu.pool, pt.tid, pd.default_val, 0, &inputs)
+        });
+        if value == TermId::ANY_TYPE {
+            return None;
+        }
+        inputs.push(value);
+        scope
+            .params
+            .push((cp.name.clone(), cp.def_id, value, pd.domain, pd.sort));
+    }
+    if eval_type_expr(exec, pt, &file, a.ty, &scope).ok()? != TermId::TYPE {
+        return None;
+    }
+    eval_type_expr(exec, pt, &file, expr, &scope).ok()
+}
+
 fn normalize_associated_type_term(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
@@ -5562,6 +6269,7 @@ fn normalize_associated_type_term(
     member: DeclId,
     subject: TermId,
     trait_args: &[TermId],
+    depth: u32,
 ) -> Option<TermId> {
     let member_name = pt.fcu.decls.meta(member)?.name;
     let subj_inner = match pt.fcu.pool.view(subject) {
@@ -5644,6 +6352,13 @@ fn normalize_associated_type_term(
             &matched_bindings
         };
         let assoc_decls = fcu_tyres::decode_decl_slice(&pt.fcu.pool, hdr.assoc_recipes);
+        if !assoc_decls
+            .iter()
+            .any(|&id| pt.fcu.decls.meta(id).is_some_and(|m| m.name == member_name))
+        {
+            let value = associated_type_default(exec, pt, member, subj_inner, trait_args)?;
+            return Some(normalize_error_result_rec(exec, pt, value, depth + 1));
+        }
         for a_decl in assoc_decls {
             if pt
                 .fcu
@@ -5663,7 +6378,7 @@ fn normalize_associated_type_term(
                             );
                         }
                         if val != TermId::ANY_TYPE {
-                            return Some(normalize_error_result_rec(exec, pt, val, 0));
+                            return Some(normalize_error_result_rec(exec, pt, val, depth + 1));
                         }
                     }
                 }
@@ -5681,13 +6396,22 @@ pub(crate) fn normalize_assoc_field_type(
     pt: &mut PerThread<'_>,
     elem: TermId,
 ) -> TermId {
+    normalize_field_at_depth(exec, pt, elem, 0)
+}
+
+fn normalize_field_at_depth(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    elem: TermId,
+    depth: u32,
+) -> TermId {
     let TermData::FieldType { subject, field } = pt.fcu.pool.view(elem) else {
         return elem;
     };
     let TermData::ValSymbol(field_sym) = pt.fcu.pool.view(field) else {
         return elem;
     };
-    let subject = normalize_error_result_rec(exec, pt, subject, 0);
+    let subject = normalize_error_result_rec(exec, pt, subject, depth + 1);
     let subj_inner = match pt.fcu.pool.view(subject) {
         TermData::Pointer(inner) => inner,
         _ => subject,
@@ -5749,6 +6473,38 @@ pub(crate) fn normalize_assoc_field_type(
                         &matched_bindings
                     };
                     let assoc_decls = fcu_tyres::decode_decl_slice(&pt.fcu.pool, hdr.assoc_recipes);
+                    if !assoc_decls
+                        .iter()
+                        .any(|&id| pt.fcu.decls.meta(id).is_some_and(|m| m.name == field_sym))
+                        && let Some(tr) = pt.fcu.decls.traits.get(trait_id.0)
+                        && let Some(member) = fcu_tyres::decode_decl_slice(&pt.fcu.pool, tr.members)
+                            .into_iter()
+                            .find(|&id| {
+                                pt.fcu.decls.meta(id).is_some_and(|m| {
+                                    m.name == field_sym && m.kind == DeclKind::AssocType
+                                })
+                            })
+                    {
+                        let clauses = fcu_tyres::decode_impl_clauses(&pt.fcu.pool, hdr.clauses);
+                        let args: Vec<_> = clauses
+                            .trait_args
+                            .iter()
+                            .map(|&t| {
+                                semantic_pool::subst_term(
+                                    &pt.fcu.pool,
+                                    pt.tid,
+                                    t,
+                                    0,
+                                    effective_args,
+                                )
+                            })
+                            .collect();
+                        if let Some(value) =
+                            associated_type_default(exec, pt, member, subj_inner, &args)
+                        {
+                            return normalize_error_result_rec(exec, pt, value, depth + 1);
+                        }
+                    }
                     for a_decl in assoc_decls {
                         if pt
                             .fcu
@@ -5768,7 +6524,12 @@ pub(crate) fn normalize_assoc_field_type(
                                         );
                                     }
                                     if val != TermId::ANY_TYPE {
-                                        return normalize_error_result_rec(exec, pt, val, 0);
+                                        return normalize_error_result_rec(
+                                            exec,
+                                            pt,
+                                            val,
+                                            depth + 1,
+                                        );
                                     }
                                 }
                             }
@@ -5788,7 +6549,7 @@ pub(crate) fn normalize_assoc_field_type(
     {
         if let Some(val) = eval_inherent_comptime_method_call(exec, pt, subj_inner, field_sym, &[])
         {
-            return normalize_error_result_rec(exec, pt, val, 0);
+            return normalize_error_result_rec(exec, pt, val, depth + 1);
         }
     }
     elem
@@ -6320,10 +7081,13 @@ fn collect_effect_row_ops(
 }
 
 fn eval_type_level_lit(
-    pool: &semantic_pool::SemanticPool,
-    tid: ThreadId,
+    pt: &PerThread<'_>,
+    file: fcu::FileId,
+    span: SourceSpan,
     lit: &OwnedLit,
 ) -> ElabResult<TermId> {
+    let pool = &pt.fcu.pool;
+    let tid = pt.tid;
     Ok(match lit {
         OwnedLit::Bool(b) => pool.intern_term(tid, &TermKey::ValBool(*b)),
         OwnedLit::Char(c) => pool.intern_term(tid, &TermKey::ValChar(*c)),
@@ -6336,45 +7100,34 @@ fn eval_type_level_lit(
             pool.intern_term(tid, &TermKey::ValSymbol(sym))
         }
         OwnedLit::Integer(s) => {
-            let clean = s.replace('_', "");
-            let (neg, body) = match clean.strip_prefix('-') {
-                Some(rest) => (true, rest),
-                None => (false, clean.as_str()),
+            let (text, _) = crate::exprs::split_numeric_suffix(s);
+            let digits = text
+                .strip_prefix('-')
+                .unwrap_or(text)
+                .replace('_', "")
+                .to_ascii_lowercase();
+            let mut budget = comptime_runtime::Budget {
+                steps: 1_000_000,
+                max_limbs: 4096,
             };
-            let (radix, digits) = if let Some(h) =
-                body.strip_prefix("0x").or_else(|| body.strip_prefix("0X"))
-            {
-                (16, h)
-            } else if let Some(b) = body.strip_prefix("0b").or_else(|| body.strip_prefix("0B")) {
-                (2, b)
-            } else if let Some(o) = body.strip_prefix("0o").or_else(|| body.strip_prefix("0O")) {
-                (8, o)
-            } else {
-                (10, body)
-            };
-            if let Ok(mag) = u128::from_str_radix(digits, radix) {
-                if !neg && mag <= i32::MAX as u128 {
-                    pool.intern_term(tid, &TermKey::ValIntI32(mag as i32))
-                } else if neg && mag <= (i32::MAX as u128) + 1 {
-                    pool.intern_term(tid, &TermKey::ValIntI32((-(mag as i128)) as i32))
-                } else {
-                    let mut limbs = SmallVec::<[u32; 4]>::new();
-                    let mut rem = mag;
-                    while rem > 0 {
-                        limbs.push((rem & 0xFFFF_FFFF) as u32);
-                        rem >>= 32;
-                    }
-                    pool.intern_term(
-                        tid,
-                        &TermKey::ValIntBig {
-                            negative: neg,
-                            limbs: &limbs,
-                        },
-                    )
-                }
-            } else {
-                TermId::VAL_INT_0
-            }
+            let value =
+                comptime_runtime::Integer::parse_literal(&digits, &mut budget).map_err(|err| {
+                    ElabError::Failed(pt.fcu.diags.emit(
+                        pt.active_unit,
+                        file,
+                        span,
+                        Severity::Error,
+                        Some(2238),
+                        format!("cannot evaluate integer literal: {err:?}"),
+                    ))
+                })?;
+            pool.intern_term(
+                tid,
+                &TermKey::ValIntBig {
+                    negative: text.starts_with('-'),
+                    limbs: value.limbs(),
+                },
+            )
         }
         OwnedLit::Float(s) => {
             let (digits, suffix_ty) = crate::exprs::split_float_suffix(s);
@@ -6937,101 +7690,6 @@ pub fn elaborate_impl_header(
             }
         }
     }
-    // Enforce `spec fn` trait method modifier parity AND completeness of explicit `impl Trait for Type`.
-    if trait_decl != DeclId(u32::MAX) && matches!(item.kind, OwnedItemKind::Impl(_)) {
-        if let Ok(th) = pt.ensure_trait_header(trait_decl, exec) {
-            let trait_members = fcu_tyres::decode_decl_slice(&pt.fcu.pool, th.members);
-            for &m_decl in &methods {
-                let Some(m_meta) = pt.fcu.decls.meta(m_decl) else {
-                    continue;
-                };
-                if !m_meta.flags.contains(DeclFlags::IS_SPEC) {
-                    let matching_spec_trait_member = trait_members.iter().any(|&tm| {
-                        pt.fcu.decls.meta(tm).is_some_and(|tmm| {
-                            tmm.name == m_meta.name && tmm.flags.contains(DeclFlags::IS_SPEC)
-                        })
-                    });
-                    if matching_spec_trait_member {
-                        let impl_file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
-                        let m_span = file
-                            .decl_to_item
-                            .get(&m_decl)
-                            .and_then(|&idx| file.items.get(idx as usize))
-                            .map_or(item.span, |it| it.span);
-                        return Err(sig_error(
-                            pt.fcu,
-                            AnalUnit::impl_header(decl),
-                            impl_file,
-                            m_span,
-                            format!(
-                                "trait method `{}` is declared `spec` and must be implemented as `spec fn`",
-                                pt.fcu.pool.sym_str(m_meta.name)
-                            ),
-                        ));
-                    }
-                }
-            }
-            let trait_is_comptime_only = pt
-                .fcu
-                .decls
-                .meta(trait_decl)
-                .is_some_and(|m| m.flags.contains(DeclFlags::IS_COMPTIME));
-            let impl_file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
-            let trait_name = pt
-                .fcu
-                .decls
-                .meta(trait_decl)
-                .map(|m| pt.fcu.pool.sym_str(m.name).to_string())
-                .unwrap_or_else(|| format!("trait#{}", trait_decl.0));
-            for &tm in &trait_members {
-                let Some(tm_meta) = pt.fcu.decls.meta(tm).copied() else {
-                    continue;
-                };
-                let Some((tm_file, tm_item)) = exec.load_decl_hir(pt.fcu, tm) else {
-                    continue;
-                };
-                let member_is_comptime_phase = tm_file
-                    .decl_to_item
-                    .get(&tm)
-                    .and_then(|item_idx| tm_file.item_attrs.get(item_idx))
-                    .is_some_and(|attrs| {
-                        attrs.iter().any(|a| {
-                            a.expression.contains("comptime_phase")
-                                || a.config_key.as_deref() == Some("comptime_phase")
-                        })
-                    });
-                if !trait_is_comptime_only && member_is_comptime_phase != is_comptime_phase {
-                    continue;
-                }
-                let is_required = match &tm_item.kind {
-                    OwnedItemKind::FnDeclaration(_) => true,
-                    OwnedItemKind::Associated(a) => a.default.is_none(),
-                    _ => false,
-                };
-                if !is_required {
-                    continue;
-                }
-                let implemented = methods.iter().chain(assoc_recipes.iter()).any(|&m| {
-                    pt.fcu
-                        .decls
-                        .meta(m)
-                        .is_some_and(|mm| mm.name == tm_meta.name)
-                });
-                if !implemented {
-                    let mname = pt.fcu.pool.sym_str(tm_meta.name).to_string();
-                    return Err(sig_error(
-                        pt.fcu,
-                        AnalUnit::impl_header(decl),
-                        impl_file,
-                        item.span,
-                        format!(
-                            "missing required member `{mname}` in implementation of trait `{trait_name}`"
-                        ),
-                    ));
-                }
-            }
-        }
-    }
     // For `derive Trait.use(strategy) for Type` AND default `derive Trait for Type`, link the
     // matching `Deriver`'s generated methods directly into `ImplHeaderData.methods` so calls
     // resolve to the deriver's real method implementations rather than bodiless trait declarations!
@@ -7165,10 +7823,8 @@ pub fn elaborate_impl_header(
             // Default deriver lookup (`derive SoaRecord for Particle;` / `derive FormatLabel<.json> for Tagged;`):
             // locate all matching `DeclKind::CodeGenerator` targeting `trait_decl` with compatible
             // trait arguments, checking for ambiguity and unmatched parametric targets!
-            let trait_pkg = pt.fcu.decls.meta(trait_decl).map(|m| m.pkg);
             let impl_file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
-            let mut best_score = 0u8;
-            let mut best_cands: SmallVec<[DeclId; 4]> = SmallVec::new();
+            let mut defaults: SmallVec<[DeclId; 4]> = SmallVec::new();
             for raw_id in 0..pt.fcu.decls.decl_count() {
                 let cand = DeclId(raw_id);
                 let Some(m) = pt.fcu.decls.meta(cand).copied() else {
@@ -7180,17 +7836,16 @@ pub fn elaborate_impl_header(
                 let Ok(csig) = pt.ensure_decl_sig(cand, exec) else {
                     continue;
                 };
-                let (targets_trait, args_match, exact_args) = match pt.fcu.pool.view(csig.sig) {
+                let args_match = match pt.fcu.pool.view(csig.sig) {
                     TermData::TraitObject {
                         interface: td,
                         args: cand_args,
                     } if td == trait_decl => {
                         let cvec: SmallVec<[TermId; 4]> = cand_args.into_iter().collect();
                         if cvec.len() != derive_trait_args.len() {
-                            (true, false, false)
+                            false
                         } else {
                             let mut all_ok = true;
-                            let mut all_exact = true;
                             for (&ca, &da) in cvec.iter().zip(derive_trait_args.iter()) {
                                 if ca == da {
                                     continue;
@@ -7200,71 +7855,43 @@ pub fn elaborate_impl_header(
                                     TermData::Bound { .. } | TermData::Rigid { .. }
                                 ) || ca == TermId::ANY_TYPE
                                 {
-                                    all_exact = false;
+                                    continue;
                                 } else {
                                     all_ok = false;
                                     break;
                                 }
                             }
-                            (true, all_ok, all_exact)
+                            all_ok
                         }
                     }
-                    _ => (false, false, false),
+                    _ => false,
                 };
-                if !targets_trait || !args_match {
+                if !args_match {
                     continue;
                 }
                 let is_default_marked = csig.attrs.contains(fcu::DeclAttrBits::DERIVE_STRATEGY)
                     || pt
                         .ensure_decl_attrs(cand, exec)
                         .is_ok_and(|bits| bits.contains(fcu::DeclAttrBits::DERIVE_STRATEGY));
-                // Only `^attrs.derivation.default` strategies (or same-package strategies when
-                // no default marker exists) participate in default derivation.
-                if !is_default_marked && trait_pkg != Some(m.pkg) {
-                    continue;
-                }
-                let mut score = 1u8;
-                if trait_pkg == Some(m.pkg) {
-                    score += 1;
-                }
                 if is_default_marked {
-                    score += 2;
-                }
-                if exact_args && !derive_trait_args.is_empty() {
-                    score += 2;
-                }
-                if score > best_score {
-                    best_score = score;
-                    best_cands.clear();
-                    best_cands.push(cand);
-                } else if score == best_score {
-                    best_cands.push(cand);
+                    defaults.push(cand);
                 }
             }
-            if best_cands.len() > 1 {
+            let message = match defaults.len() {
+                0 => Some("no default derivation strategy matches trait"),
+                1 => None,
+                _ => Some("ambiguous default derivation strategies for trait"),
+            };
+            if let Some(message) = message {
                 return Err(sig_error(
                     pt.fcu,
                     AnalUnit::impl_header(decl),
                     impl_file,
                     item.span,
-                    "ambiguous default derivation strategies for trait",
+                    message,
                 ));
             }
-            if best_cands.is_empty() {
-                let trait_has_members = pt
-                    .ensure_trait_header(trait_decl, exec)
-                    .is_ok_and(|th| !th.members.is_empty());
-                if trait_has_members {
-                    return Err(sig_error(
-                        pt.fcu,
-                        AnalUnit::impl_header(decl),
-                        impl_file,
-                        item.span,
-                        "no default derivation strategy matches trait",
-                    ));
-                }
-            }
-            best_cands.first().copied()
+            defaults.first().copied()
         } else {
             None
         };
@@ -7421,6 +8048,101 @@ pub fn elaborate_impl_header(
         }
     }
 
+    // Enforce `spec fn` trait method modifier parity AND completeness after attaching generated methods.
+    if trait_decl != DeclId(u32::MAX) {
+        if let Ok(th) = pt.ensure_trait_header(trait_decl, exec) {
+            let trait_members = fcu_tyres::decode_decl_slice(&pt.fcu.pool, th.members);
+            for &m_decl in &methods {
+                let Some(m_meta) = pt.fcu.decls.meta(m_decl) else {
+                    continue;
+                };
+                if !m_meta.flags.contains(DeclFlags::IS_SPEC) {
+                    let matching_spec_trait_member = trait_members.iter().any(|&tm| {
+                        pt.fcu.decls.meta(tm).is_some_and(|tmm| {
+                            tmm.name == m_meta.name && tmm.flags.contains(DeclFlags::IS_SPEC)
+                        })
+                    });
+                    if matching_spec_trait_member {
+                        let impl_file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
+                        let m_span = file
+                            .decl_to_item
+                            .get(&m_decl)
+                            .and_then(|&idx| file.items.get(idx as usize))
+                            .map_or(item.span, |it| it.span);
+                        return Err(sig_error(
+                            pt.fcu,
+                            AnalUnit::impl_header(decl),
+                            impl_file,
+                            m_span,
+                            format!(
+                                "trait method `{}` is declared `spec` and must be implemented as `spec fn`",
+                                pt.fcu.pool.sym_str(m_meta.name)
+                            ),
+                        ));
+                    }
+                }
+            }
+            let trait_is_comptime_only = pt
+                .fcu
+                .decls
+                .meta(trait_decl)
+                .is_some_and(|m| m.flags.contains(DeclFlags::IS_COMPTIME));
+            let impl_file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
+            let trait_name = pt
+                .fcu
+                .decls
+                .meta(trait_decl)
+                .map(|m| pt.fcu.pool.sym_str(m.name).to_string())
+                .unwrap_or_else(|| format!("trait#{}", trait_decl.0));
+            for &tm in &trait_members {
+                let Some(tm_meta) = pt.fcu.decls.meta(tm).copied() else {
+                    continue;
+                };
+                let Some((tm_file, tm_item)) = exec.load_decl_hir(pt.fcu, tm) else {
+                    continue;
+                };
+                let member_is_comptime_phase = tm_file
+                    .decl_to_item
+                    .get(&tm)
+                    .and_then(|item_idx| tm_file.item_attrs.get(item_idx))
+                    .is_some_and(|attrs| {
+                        attrs.iter().any(|a| {
+                            a.expression.contains("comptime_phase")
+                                || a.config_key.as_deref() == Some("comptime_phase")
+                        })
+                    });
+                if !trait_is_comptime_only && member_is_comptime_phase != is_comptime_phase {
+                    continue;
+                }
+                let is_required = match &tm_item.kind {
+                    OwnedItemKind::FnDeclaration(_) => true,
+                    OwnedItemKind::Associated(a) => a.default.is_none(),
+                    _ => false,
+                };
+                if !is_required {
+                    continue;
+                }
+                let implemented = methods.iter().chain(assoc_recipes.iter()).any(|&m| {
+                    pt.fcu
+                        .decls
+                        .meta(m)
+                        .is_some_and(|mm| mm.name == tm_meta.name)
+                });
+                if !implemented {
+                    let mname = pt.fcu.pool.sym_str(tm_meta.name).to_string();
+                    return Err(sig_error(
+                        pt.fcu,
+                        AnalUnit::impl_header(decl),
+                        impl_file,
+                        item.span,
+                        format!(
+                            "missing required member `{mname}` in implementation of trait `{trait_name}`"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
     let phase = if is_comptime_phase {
         ImplPhase::Comptime
     } else {
@@ -7597,6 +8319,26 @@ pub fn elaborate_trait_assoc(
         }
         _ => None,
     };
+
+    if let Some(eq) = eq_term
+        && let Some(imp) = pt.fcu.decls.impls.get(parent_impl.0)
+        && pt
+            .fcu
+            .decls
+            .meta(decl)
+            .is_some_and(|m| m.kind == DeclKind::AssocType)
+    {
+        let bounds = fcu_tyres::decode_impl_clauses(&pt.fcu.pool, imp.clauses);
+        check_signature_projections(exec, pt, eq, &bounds.requirements, 0).map_err(|message| {
+            sig_error(
+                pt.fcu,
+                AnalUnit::trait_assoc(decl),
+                file.file_id,
+                item.span,
+                message,
+            )
+        })?;
+    }
 
     pt.fcu.decls.assoc_recipes.publish(
         decl.0,
@@ -8240,6 +8982,19 @@ pub fn eval_item_attr_bits(
         let pairs: SmallVec<[(fcu::SymId, TermId); 8]> = entries.into_iter().collect();
         for (ksym, vterm) in pairs {
             match pt.fcu.pool.sym_str(ksym) {
+                "__flurry_abi" => {
+                    if let TermData::ValSymbol(sym) = pt.fcu.pool.view(vterm) {
+                        let convention = match pt.fcu.pool.sym_str(sym) {
+                            "c" => DeclAttrBits::empty(),
+                            "system" => DeclAttrBits::ABI_SYSTEM,
+                            "stdcall" => DeclAttrBits::ABI_STDCALL,
+                            "win64" => DeclAttrBits::ABI_WIN64,
+                            "sysv64" => DeclAttrBits::ABI_SYSV64,
+                            _ => continue,
+                        };
+                        bits |= DeclAttrBits::ABI_C | convention;
+                    }
+                }
                 "__flurry_value_receiver" => {
                     if matches!(pt.fcu.pool.view(vterm), TermData::ValBool(true)) {
                         bits |= DeclAttrBits::VALUE_RECEIVER;
@@ -9060,10 +9815,41 @@ fn sig_access_path(
     if expr.is_none() {
         return None;
     }
-    // A nullary receiver view can access the entire receiver, just
-    // as collect_spec_view_roots widens the inputs of a spec call.
+    // An integer index carries no independent pointer provenance.
+    // Publish the whole receiver for such views, keeping the access mode.
+    // Other inputs may supply additional storage and cannot be dropped.
+    let integer = |p: Primitive| {
+        p.fixed_integer_layout().is_some() || matches!(p, Primitive::Isize | Primitive::Usize)
+    };
+    let is_index = |arg: &OwnedArg| {
+        let OwnedArg::Positional(index) = arg else {
+            return false;
+        };
+        if index.is_none() {
+            return false;
+        }
+        match &file.expr(*index).kind {
+            OwnedExprKind::Lit(OwnedLit::Integer(_)) => true,
+            OwnedExprKind::LiteralConversion { literal, suffix } => {
+                !literal.is_none()
+                    && matches!(
+                        file.expr(*literal).kind,
+                        OwnedExprKind::Lit(OwnedLit::Integer(_))
+                    )
+                    && crate::ingest::builtin_name_to_primitive(suffix).is_some_and(integer)
+            }
+            OwnedExprKind::UnresolvedIdent(_)
+            | OwnedExprKind::ResolvedFnParam(..)
+            | OwnedExprKind::ResolvedLocal(..) => sig_expr_root_param(file, *index, params)
+                .and_then(|slot| domains.get(slot as usize))
+                .is_some_and(
+                    |&ty| matches!(pt.fcu.pool.view(ty), TermData::Primitive(p) if integer(p)),
+                ),
+            _ => false,
+        }
+    };
     if let OwnedExprKind::Application(head, args) = &file.expr(expr).kind
-        && args.is_empty()
+        && args.iter().all(is_index)
         && let OwnedExprKind::Projection(receiver, _) = file.expr(*head).kind
         && let Some((slot, _)) = sig_param_path(exec, pt, file, receiver, params, domains)
     {
@@ -9152,6 +9938,58 @@ fn sig_env_view(
         .map(|i| i as u32)
 }
 
+// Keep the member relative to its trait. No session-local DeclId enters
+// the signature image, and the implementation can refine the view later.
+fn trait_receiver_view(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    file: &OwnedFileHir,
+    expr: OwnedExprId,
+    members: &[DeclId],
+    params: &[&str],
+) -> Option<(u32, u32)> {
+    if members.is_empty() || expr.is_none() {
+        return None;
+    }
+    let OwnedExprKind::Application(head, args) = &file.expr(expr).kind else {
+        return None;
+    };
+    let OwnedExprKind::Projection(base, name) = &file.expr(*head).kind else {
+        return None;
+    };
+    let [OwnedArg::Positional(receiver)] = args.as_slice() else {
+        return None;
+    };
+    if !matches!(file.expr(*base).kind, OwnedExprKind::TySelf)
+        || !matches!(file.expr(*receiver).kind, OwnedExprKind::SelfValue)
+    {
+        return None;
+    }
+    let slot = sig_expr_root_param(file, *receiver, params)?;
+    let index = members.iter().position(|&member| {
+        pt.fcu.decls.meta(member).is_some_and(|m| {
+            m.flags.contains(DeclFlags::IS_SPEC) && pt.fcu.pool.sym_str(m.name) == name.as_str()
+        })
+    })?;
+    let item = &file.items[*file.decl_to_item.get(&members[index])? as usize];
+    let (OwnedItemKind::Fn(sig, _) | OwnedItemKind::FnDeclaration(sig)) = &item.kind else {
+        return None;
+    };
+    if sig.params.len() != 1
+        || !matches!(
+            sig.params[0].ty.kind,
+            OwnedTyParamKind::Itself { is_ref: true }
+        )
+    {
+        return None;
+    }
+    let signature = pt.ensure_decl_sig(members[index], exec).ok()?.sig;
+    if extract_fn_ret_ty(&pt.fcu.pool, signature) != TermId::MEMORY_VIEW {
+        return None;
+    }
+    Some((slot, index as u32))
+}
+
 fn collect_sig_accesses(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
@@ -9160,6 +9998,7 @@ fn collect_sig_accesses(
     params: &[&str],
     domains: &[TermId],
     clauses: &[ParamDecl],
+    members: &[DeclId],
     out: &mut Vec<u32>,
 ) -> bool {
     if expr.is_none() {
@@ -9167,8 +10006,8 @@ fn collect_sig_accesses(
     }
     match &file.expr(expr).kind {
         OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::And, l, r) => {
-            collect_sig_accesses(exec, pt, file, *l, params, domains, clauses, out)
-                && collect_sig_accesses(exec, pt, file, *r, params, domains, clauses, out)
+            collect_sig_accesses(exec, pt, file, *l, params, domains, clauses, members, out)
+                && collect_sig_accesses(exec, pt, file, *r, params, domains, clauses, members, out)
         }
         OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args) => {
             if matches!(
@@ -9203,6 +10042,16 @@ fn collect_sig_accesses(
                     }
                     if write {
                         SignatureGuarantee::WriteRegion(root).encode(out);
+                    }
+                    continue;
+                }
+                if let Some((slot, view)) = trait_receiver_view(exec, pt, file, ae, members, params)
+                {
+                    if read {
+                        SignatureGuarantee::ReadView(slot, view).encode(out);
+                    }
+                    if write {
+                        SignatureGuarantee::WriteView(slot, view).encode(out);
                     }
                     continue;
                 }
@@ -9289,7 +10138,7 @@ fn storage_receiver(
                         .is_some_and(|m| pt.fcu.pool.sym_str(m.name) == "Output")
                 })?;
             (
-                normalize_associated_type_term(exec, pt, tr, member, ty, &[TermId::USIZE])?,
+                normalize_associated_type_term(exec, pt, tr, member, ty, &[TermId::USIZE], 0)?,
                 true,
             )
         }

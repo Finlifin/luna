@@ -731,3 +731,333 @@ test generic_nonnull_niche_and_param_trait_impls {
         test_path_fcu(&source, &sysroot, &cache, &out, FcuBuildOptions::default()).unwrap();
     assert_eq!((report.passed_tests, report.failed_tests), (1, 0));
 }
+
+#[test]
+fn cached_field_reader_tracks_pointee_layout_across_modules() {
+    let work = fresh_temp_dir("pointee_layout");
+    let cache = work.join("cache");
+    let exe = work.join("app");
+    let entry = work.join("main.fl");
+    fs::write(
+        &entry,
+        r#"
+use reader;
+use model.Record;
+pub fn main() -> i32 {
+    let r = Record { prefix: 0, answer: 42, tail: 19 }
+    reader.get(r.ref)
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        work.join("reader.fl"),
+        r#"
+use model.Record;
+pub fn get(r: *Record) -> i32 { r.answer.* }
+"#,
+    )
+    .unwrap();
+
+    // The reader source and pointer ABI never change. The offset does.
+    for (prefix, reused) in [("i32", false), ("i64", false), ("i64", true), ("i32", true)] {
+        fs::write(
+            work.join("model.fl"),
+            format!("pub struct Record {{ prefix: {prefix}, answer: i32, tail: i32, }}"),
+        )
+        .unwrap();
+        let report = build_path_fcu(
+            &entry,
+            &sysroot_dir(),
+            &cache,
+            &exe,
+            FcuBuildOptions::default(),
+        )
+        .expect("build field reader");
+        assert_eq!(
+            Command::new(&exe).status().unwrap().code(),
+            Some(42),
+            "{prefix}"
+        );
+        if reused {
+            assert!(report.codegen.cache_hits >= report.cgu_count);
+        }
+    }
+}
+
+#[test]
+fn native_char_conversion_checks_scalar_boundaries() {
+    let work = fresh_temp_dir("char_conversion");
+    let exe = work.join("app");
+    let entry = work.join("main.fl");
+    fs::write(
+        &entry,
+        r#"
+fn valid(code: u32) -> bool {
+    let ch? = char.from_u32(code) else { return false; }
+    ch.as_u32() == code
+}
+pub fn main() -> i32 {
+    if not valid(0) or not valid(55295) or valid(55296) or valid(57343) { return 1; }
+    if not valid(57344) or not valid(1114111) or valid(1114112) { return 2; }
+    if valid(4294967295u32) { return 3; }
+    0
+}
+"#,
+    )
+    .unwrap();
+    build_path_fcu(
+        &entry,
+        &sysroot_dir(),
+        &work.join("cache"),
+        &exe,
+        FcuBuildOptions::default(),
+    )
+    .expect("build checked char conversion");
+    assert_eq!(Command::new(&exe).status().unwrap().code(), Some(0));
+}
+
+#[test]
+fn native_equality_injects_the_complete_optional_operand() {
+    let work = fresh_temp_dir("optional_equality");
+    let exe = work.join("app");
+    let entry = work.join("main.fl");
+    fs::write(
+        &entry,
+        r#"
+fn same(x: ?i32, y: i32) -> bool = x == y;
+fn different(x: ?usize, y: usize) -> bool = x != y;
+fn nested(x: ??i32, y: ?i32) -> bool = x == y;
+pub fn main() -> i32 {
+    if not same(42, 42) or same(null, 0) or same(1, 2) { return 1; }
+    if different(2, 2) or not different(null, 0) { return 2; }
+    let missing: ?i32 = null;
+    if nested(null, missing) or not nested(missing, missing) { return 3; }
+    0
+}
+"#,
+    )
+    .unwrap();
+    build_path_fcu(
+        &entry,
+        &sysroot_dir(),
+        &work.join("cache"),
+        &exe,
+        FcuBuildOptions::default(),
+    )
+    .expect("build optional equality");
+    assert_eq!(Command::new(&exe).status().unwrap().code(), Some(0));
+}
+
+#[test]
+fn cached_global_address_preserves_its_referent() {
+    let work = fresh_temp_dir("global_address");
+    let exe = work.join("app");
+    let entry = work.join("main.fl");
+    for kind in ["const", "static"] {
+        for n in [42, 17, 42] {
+            fs::write(
+                &entry,
+                format!(
+                    r#"
+{kind} N: i32 = {n};
+const P: *i32 = N.ref;
+fn read() -> *i32 = P;
+pub fn main() -> i32 = read().*;
+"#
+                ),
+            )
+            .unwrap();
+            build_path_fcu(
+                &entry,
+                &sysroot_dir(),
+                &work.join("cache"),
+                &exe,
+                FcuBuildOptions::default(),
+            )
+            .expect("build global address");
+            assert_eq!(
+                Command::new(&exe).status().unwrap().code(),
+                Some(n),
+                "{kind}"
+            );
+        }
+    }
+}
+
+#[test]
+fn global_address_checks_type_and_resolves_associated_storage() {
+    let work = fresh_temp_dir("associated_global_address");
+    let exe = work.join("app");
+    let entry = work.join("main.fl");
+    let cache = work.join("cache");
+    fs::write(
+        &entry,
+        r#"
+const N: i32 = 42;
+const P: *u32 = N.ref;
+pub fn main() -> i32 = P.*.as(i32);
+"#,
+    )
+    .unwrap();
+    let report = luna::fcu_driver::check_path_fcu(&entry, &sysroot_dir(), &cache, 2).unwrap();
+    assert!(report.error_count > 0, "{:?}", report.diagnostics);
+    fs::write(
+        &entry,
+        r#"
+struct Values {
+    const N: i32 = 42;
+    pub const ptr: *i32 = N.ref;
+}
+pub fn main() -> i32 = Values.ptr.*;
+"#,
+    )
+    .unwrap();
+    build_path_fcu(
+        &entry,
+        &sysroot_dir(),
+        &cache,
+        &exe,
+        FcuBuildOptions::default(),
+    )
+    .expect("build address of associated storage");
+    assert_eq!(Command::new(&exe).status().unwrap().code(), Some(42));
+}
+
+#[test]
+fn global_address_quote_uses_the_declared_storage() {
+    let work = fresh_temp_dir("constant_quote");
+    let exe = work.join("app");
+    let entry = work.join("main.fl");
+    fs::write(
+        &entry,
+        r#"
+const N: i32 = 21;
+const P: *i32 = N.ref;
+fn get() -> i32 where quote p: lift *i32 = p.*;
+fn relay() -> i32 where quote q: lift *i32 = get<q>();
+pub fn main() -> i32 = get<P>() + relay<P>();
+"#,
+    )
+    .unwrap();
+    build_path_fcu(
+        &entry,
+        &sysroot_dir(),
+        &work.join("cache"),
+        &exe,
+        FcuBuildOptions::default(),
+    )
+    .expect("build global quote");
+    assert_eq!(Command::new(&exe).status().unwrap().code(), Some(42));
+}
+
+#[test]
+fn global_address_default_resolves_through_a_type_alias() {
+    let work = fresh_temp_dir("alias_global_quote");
+    let exe = work.join("app");
+    let entry = work.join("main.fl");
+    fs::write(
+        &entry,
+        r#"
+struct Owner {
+    const STORAGE: Owner = Owner { amount: 40 }
+    pub const default: *Owner = STORAGE.ref;
+    amount: i32,
+}
+typealias Provider = Owner;
+struct Ticket where quote .p: lift *Owner = Provider.default { n: i32 }
+impl Ticket<p> where quote p: lift *Owner {
+    fn get(self) -> i32 = p.amount.* + self.n;
+}
+fn main() -> i32 {
+    let x = Ticket { n: 2 }
+    x.get()
+}
+"#,
+    )
+    .unwrap();
+    build_path_fcu(
+        &entry,
+        &sysroot_dir(),
+        &work.join("cache"),
+        &exe,
+        FcuBuildOptions::default(),
+    )
+    .expect("resolve the associated constant after alias expansion");
+    assert_eq!(Command::new(&exe).status().unwrap().code(), Some(42));
+}
+
+#[test]
+fn global_address_checks_constant_writes_through_aliases() {
+    let work = fresh_temp_dir("global_address_write");
+    let entry = work.join("main.fl");
+    let cache = work.join("cache");
+    for (helper, write) in [
+        ("", "P.* = 17;"),
+        ("", "unsafe { P.* = 17; }"),
+        ("fn set(p: *i32) { p.* = 17; }", "let f = set; f(P);"),
+        ("", "let p = P; p.* = 17;"),
+        ("fn set(p: *i32) { p.* = 17; }", "set(P);"),
+        ("fn ptr() -> *i32 = P;", "ptr().* = 17;"),
+        (
+            "fn set() where quote p: lift *i32 { p.* = 17; }",
+            "set<P>();",
+        ),
+        (
+            "fn set() where quote p: lift *i32 { p.* = 17; }
+             fn relay() where quote a: lift *i32, quote b: lift *i32 { set<b>(); }",
+            "let x = 0; relay<x.ref, P>();",
+        ),
+    ] {
+        let src = format!(
+            "const N: i32 = 42; const P: *i32 = N.ref; {helper} pub fn main() -> i32 {{ {write} P.* }}"
+        );
+        fs::write(&entry, &src).unwrap();
+        let report = luna::fcu_driver::check_path_fcu(&entry, &sysroot_dir(), &cache, 2).unwrap();
+        assert!(
+            report
+                .diagnostics
+                .join("\n")
+                .contains("cannot mutate read-only constant storage"),
+            "{src}: {:?}",
+            report.diagnostics
+        );
+    }
+    fs::write(
+        &entry,
+        "static N: i32 = 42; const P: *i32 = N.ref; pub fn main() -> i32 { P.* = 17; P.* }",
+    )
+    .unwrap();
+    let exe = work.join("app");
+    build_path_fcu(
+        &entry,
+        &sysroot_dir(),
+        &cache,
+        &exe,
+        FcuBuildOptions::default(),
+    )
+    .expect("write static");
+    assert_eq!(Command::new(&exe).status().unwrap().code(), Some(17));
+}
+
+#[test]
+fn static_initializer_checks_type_and_propagates_vm_errors() {
+    let work = fresh_temp_dir("static_init");
+    let entry = work.join("main.fl");
+    let cache = work.join("cache");
+    for (source, expected) in [
+        ("static X: i32 = true;", "[E2202]"),
+        ("static A: i32 = 1; static X: i32 = A;", "[E2503]"),
+    ] {
+        fs::write(&entry, format!("{source} fn main() -> i32 {{ X }}")).unwrap();
+        let report = luna::fcu_driver::check_path_fcu(&entry, &sysroot_dir(), &cache, 2).unwrap();
+        assert!(
+            report.diagnostics.join("\n").contains(expected),
+            "{source}: {:?}",
+            report.diagnostics
+        );
+    }
+    fs::write(&entry, "static X: i32 = 42; fn main() -> i32 { X }").unwrap();
+    let report = luna::fcu_driver::check_path_fcu(&entry, &sysroot_dir(), &cache, 2).unwrap();
+    assert_eq!(report.error_count, 0, "{:?}", report.diagnostics);
+}

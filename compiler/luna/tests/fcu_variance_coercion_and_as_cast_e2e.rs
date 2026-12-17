@@ -95,6 +95,33 @@ fn build_and_run_opt(name: &str, src: &str, opt: OptimizationLevel) -> i32 {
 }
 
 #[test]
+fn inferred_optional_join_uses_the_payload_layout() {
+    let source = r#"
+struct Entry { a: i32, b: i32, c: i32 }
+fn make() -> Entry { Entry { a: 40, b: 1, c: 1 } }
+fn value(a: bool, b: bool) -> ?Entry {
+    let x = if a { null } else if b { null } else { make() }
+    x
+}
+fn read(a: bool, b: bool) -> i32 {
+    let x? = value(a, b) else { return 1; }
+    x.a + x.b + x.c
+}
+fn main() -> i32 {
+    read(false, false) + read(false, true) + read(true, false)
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("optional_join", source, opt), 44);
+    }
+    assert_check_rejects(
+        "wrong_optional_join",
+        &source.replace("-> ?Entry", "-> ?bool"),
+        &["E2202"],
+    );
+}
+
+#[test]
 fn issue_0024_function_variance_and_wrapper_coercion_rejected() {
     // V24-A1: Reversed parameter covariance `fn(*i32) -> i32` assigned to `fn(?*i32) -> i32`.
     assert_check_rejects(

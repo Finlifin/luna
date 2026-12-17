@@ -341,6 +341,31 @@ pub enum DeclKind {
     Union = 24,
 }
 
+/// Shared classification vocabulary for proposition solving and VM calls.
+pub fn type_kind_query(name: &str) -> Option<body_ir::TypeKindQuery> {
+    use body_ir::TypeKindQuery as Query;
+    match name {
+        "is_bool" | "is_boolean" => Some(Query::Boolean),
+        "is_char" => Some(Query::Char),
+        "is_symbol" => Some(Query::Symbol),
+        "is_int" | "is_integer" => Some(Query::Integer),
+        "is_signed" | "is_signed_int" | "is_signed_integer" => Some(Query::SignedInteger),
+        "is_unsigned" | "is_unsigned_int" | "is_unsigned_integer" => Some(Query::UnsignedInteger),
+        "is_float" | "is_floating_point" => Some(Query::FloatingPoint),
+        "is_record" | "is_anonymous_record" => Some(Query::Record),
+        "is_module" => Some(Query::Module),
+        "is_tuple" => Some(Query::Tuple),
+        "is_pointer" => Some(Query::Pointer),
+        "is_fn" | "is_function" => Some(Query::Function),
+        _ => nominal_predicate_kind(name).map(|kind| match kind {
+            NominalKind::Struct => Query::NominalStruct,
+            NominalKind::Enum => Query::NominalEnum,
+            NominalKind::Newtype => Query::NominalNewtype,
+            NominalKind::Union => Query::Union,
+        }),
+    }
+}
+
 /// Nominal axis queried by a `Type.predicates` method, before or after specialization.
 pub fn nominal_predicate_kind(name: &str) -> Option<NominalKind> {
     match name {
@@ -495,10 +520,34 @@ bitflags! {
         /// The declared preconditions include value expressions which
         /// require concrete comptime arguments before they can be folded.
         const DEFERRED_PREDICATE = 1 << 27;
+        const ABI_C = 1 << 28;
+        const ABI_SYSTEM = 1 << 29;
+        const ABI_STDCALL = 1 << 30;
+        const ABI_WIN64 = 1 << 31;
+        const ABI_SYSV64 = 1 << 32;
+        const ABI_VARIADIC = 1 << 33;
     }
 }
 
 impl DeclAttrBits {
+    /// Combine evaluated source attributes with flags supplied by synthetic
+    /// declarations or imported metadata before inspecting the function ABI.
+    pub fn function_flags(self, mut flags: DeclFlags) -> DeclFlags {
+        for (attr, flag) in [
+            (Self::ABI_C, DeclFlags::C_ABI),
+            (Self::ABI_SYSTEM, DeclFlags::SYSTEM_ABI),
+            (Self::ABI_STDCALL, DeclFlags::STDCALL_ABI),
+            (Self::ABI_WIN64, DeclFlags::WIN64_ABI),
+            (Self::ABI_SYSV64, DeclFlags::SYSV64_ABI),
+            (Self::ABI_VARIADIC, DeclFlags::C_VARIADIC),
+        ] {
+            if self.contains(attr) {
+                flags |= flag;
+            }
+        }
+        flags
+    }
+
     /// Returns the strictest explicit `^attrs.purity.{p0..p5}` tier declared on this item, if any.
     #[inline]
     pub const fn declared_purity_tier(self) -> Option<crate::summary::PurityTier> {
@@ -581,6 +630,9 @@ pub enum SignatureGuarantee<'a> {
     KillRegion(u32),
     ReadEnv(u32),
     WriteEnv(u32),
+    /// Parameter slot and view member ordinal within the declaring trait.
+    ReadView(u32, u32),
+    WriteView(u32, u32),
 }
 
 impl<'a> SignatureGuarantee<'a> {
@@ -592,6 +644,8 @@ impl<'a> SignatureGuarantee<'a> {
             Self::KillRegion(root) => out.extend([20, root]),
             Self::ReadEnv(slot) => out.extend([21, slot]),
             Self::WriteEnv(slot) => out.extend([22, slot]),
+            Self::ReadView(slot, view) => out.extend([25, slot, view]),
+            Self::WriteView(slot, view) => out.extend([26, slot, view]),
             Self::System => out.push(2),
             Self::Kill(slot) => out.extend([3, slot]),
             Self::Reach(slot, []) => out.extend([4, slot]),
@@ -644,6 +698,8 @@ impl<'a> SignatureGuarantee<'a> {
                         6 => Self::KillInterior(slot),
                         23 => Self::KillAllocation(slot),
                         24 => Self::ReachNested(slot),
+                        25 => Self::ReadView(slot, *words.split_off_first()?),
+                        26 => Self::WriteView(slot, *words.split_off_first()?),
                         7 => Self::ReachDeref(slot, &[]),
                         12 => Self::Connect(slot, *words.split_off_first()?),
                         15 => Self::GhostWritable(slot),

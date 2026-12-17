@@ -1932,7 +1932,30 @@ pub(crate) fn eval_attr_list_to_object(
                 _ => vt,
             };
             if let TermData::ValRecord(entries) = pt.fcu.pool.view(rec_term) {
-                merged.extend(entries);
+                for (key, value) in entries {
+                    if pt.fcu.pool.sym_str(key) == "__flurry_intrinsic_enum" {
+                        let is_enum = owner_decl
+                            .and_then(|d| pt.fcu.decls.meta(d))
+                            .is_some_and(|meta| meta.kind == DeclKind::Enum);
+                        let message = if !is_enum {
+                            Some("intrinsic_enum is only valid on enum declarations")
+                        } else if !matches!(pt.fcu.pool.view(value), TermData::ValBool(_)) {
+                            Some("intrinsic_enum requires a bool value")
+                        } else {
+                            None
+                        };
+                        if let Some(message) = message {
+                            return Err(crate::sigs::sig_error(
+                                pt.fcu,
+                                pt.active_unit,
+                                file.file_id,
+                                attr.span,
+                                message,
+                            ));
+                        }
+                    }
+                    merged.push((key, value));
+                }
             }
         }
     }

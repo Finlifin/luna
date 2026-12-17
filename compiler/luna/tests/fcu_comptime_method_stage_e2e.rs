@@ -106,3 +106,39 @@ fn main() -> i32 {
     ))
     .run();
 }
+
+#[test]
+fn comptime_defaults_check_stage_before_call_site_overrides() {
+    let p = Program::new(
+        r#"
+fn bad(n: i32, comptime .k: i32 = n) -> i32 = k;
+fn unused(n: i32, comptime .k: i32 = n + 1) -> i32 = k;
+fn valid(comptime n: i32, comptime .k: i32 = n) -> i32 = k;
+fn late(n: i32, .k: i32 = n) -> i32 = k;
+fn main() -> i32 = bad(1, .k = 2) + valid(3) + late(4);
+"#,
+    );
+    let r = check_path_fcu(&p.0.join("main.fl"), &sysroot(), &p.0.join("cache"), 2).unwrap();
+    let errors = r.diagnostics.join("\n");
+    assert_eq!(errors.matches("E2268").count(), 2, "{errors}");
+    assert_eq!(r.error_count, 2, "{errors}");
+}
+
+#[test]
+fn named_inputs_preserve_the_parameter_stage_in_runtime_functions() {
+    let p = Program::new(
+        r#"
+fn add(x: i32, implicit comptime y: i32) -> i32 = x + y;
+fn optional(x: i32, comptime .y: i32 = 2) -> i32 = x + y;
+fn runtime(x: i32, implicit y: i32) -> i32 = x + y;
+fn first(z: i32) -> i32 = add(40, .y = z);
+fn second(z: i32) -> i32 = optional(40, .y = z + 1);
+fn valid(z: i32) -> i32 = runtime(40, .y = z) + add(z, .y = 2);
+fn main() -> i32 = 0;
+"#,
+    );
+    let report = check_path_fcu(&p.0.join("main.fl"), &sysroot(), &p.0.join("cache"), 2).unwrap();
+    let errors = report.diagnostics.join("\n");
+    assert_eq!(errors.matches("E2268").count(), 2, "{errors}");
+    assert_eq!(report.error_count, 2, "{errors}");
+}

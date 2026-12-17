@@ -646,10 +646,7 @@ impl FcuElabExecutor {
         // Fast path for runtime global singleton pointer constants (`pub const default: *Alloc = GLOBAL.ref;`).
         if matches!(item.kind, OwnedItemKind::Const { .. })
             && matches!(pt.fcu.pool.view(declared_ty), TermData::Pointer(_))
-            && matches!(
-                file.expr(*init).kind,
-                crate::hir_repr::OwnedExprKind::Ref(_)
-            )
+            && let OwnedExprKind::Ref(place) = file.expr(*init).kind
         {
             let is_default_alloc = item.name == "default"
                 && pt
@@ -665,10 +662,57 @@ impl FcuElabExecutor {
             let origin = if is_default_alloc {
                 fcu::GlobalRuntimeOrigin::DefaultAllocator
             } else {
-                fcu::GlobalRuntimeOrigin::ConstAddr {
-                    decl,
-                    ty: declared_ty,
+                // A pointer binding names its referent, not an extra object
+                // containing a pointer. Aliases of one object must agree.
+                let span = file.expr(place).span;
+                let invalid = "expected an addressable constant or static";
+                let target = crate::sigs::resolve_expr_to_decl(pt, &file, place)
+                    .or_else(|| {
+                        let OwnedExprKind::UnresolvedIdent(name) = &file.expr(place).kind else {
+                            return None;
+                        };
+                        file.items
+                            .iter()
+                            .find(|member| {
+                                member.parent_decl == item.parent_decl && &member.name == name
+                            })
+                            .map(|member| member.decl_id)
+                    })
+                    .ok_or_else(|| {
+                        crate::sigs::sig_error(pt.fcu, unit, file.file_id, span, invalid)
+                    })?;
+                let (origin, ty) = match pt.fcu.decls.meta(target).map(|m| m.kind) {
+                    Some(fcu::DeclKind::Static) => (
+                        GlobalRuntimeOrigin::StaticAddr(target),
+                        pt.ensure_static_decl(target, self)?.ty,
+                    ),
+                    Some(fcu::DeclKind::Const | fcu::DeclKind::AssocConst) => (
+                        GlobalRuntimeOrigin::ConstAddr {
+                            decl: target,
+                            ty: declared_ty,
+                        },
+                        pt.ensure_const_val(target, self)?.ty,
+                    ),
+                    _ => {
+                        return Err(crate::sigs::sig_error(
+                            pt.fcu,
+                            unit,
+                            file.file_id,
+                            span,
+                            invalid,
+                        ));
+                    }
+                };
+                if pt.fcu.pool.intern_term(pt.tid, &TermKey::Pointer(ty)) != declared_ty {
+                    return Err(crate::sigs::sig_error(
+                        pt.fcu,
+                        unit,
+                        file.file_id,
+                        span,
+                        "global address does not match the declared pointer type",
+                    ));
                 }
+                origin
             };
             let gid = pt.fcu.runtime_origins.get_or_intern(origin);
             let val = pt
@@ -844,17 +888,22 @@ impl FcuElabExecutor {
                     ContractBoundary::Private,
                     UnitElab::to_range(item.span),
                 );
-                let (root, _) = elaborate_expr(
-                    self,
-                    &mut elab,
-                    &file,
-                    *init_expr,
-                    Some(TypeRef::from_closed(static_ty)),
-                )?;
+                let expected = TypeRef::from_closed(static_ty);
+                let (root, actual) =
+                    elaborate_expr(self, &mut elab, &file, *init_expr, Some(expected))?;
                 let _ = elab.drive_comptime_continuations(self);
                 if let Some(diag) = elab.had_body_error {
                     return Err(ElabError::Failed(diag));
                 }
+                let span = file.expr(*init_expr).span;
+                let (root, actual) = crate::exprs::coerce_to_expected_wrapper(
+                    &mut elab,
+                    root,
+                    actual,
+                    Some(expected),
+                    UnitElab::to_range(span),
+                );
+                crate::exprs::unify_expected(&mut elab, actual, expected, span)?;
                 elab.validate_and_emit_freeze_boundary()?;
                 let staged = std::mem::replace(
                     &mut elab.staged_synth,
@@ -871,7 +920,31 @@ impl FcuElabExecutor {
                 &mut staged,
                 &mut diags,
             );
-            vm.eval_body(&ct_body, &[]).unwrap_or(TermId::VAL_UNIT)
+            let value = vm.eval_body(&ct_body, &[]).map_err(|err| {
+                let message = crate::type_display::format_vm_error(pt.fcu, &err);
+                ElabError::Failed(pt.fcu.diags.emit(
+                    unit,
+                    file.file_id,
+                    file.expr(*init_expr).span,
+                    Severity::Error,
+                    Some(2503),
+                    format!(
+                        "static initialization failed for `{}`: {message}",
+                        item.name
+                    ),
+                ))
+            })?;
+            let committed = staged.commit_to_fcu(pt.fcu, pt.tid);
+            if committed.staged_to_committed.is_empty() {
+                value
+            } else {
+                remap_staged_decls_in_term(
+                    &pt.fcu.pool,
+                    pt.tid,
+                    value,
+                    &committed.staged_to_committed,
+                )
+            }
         } else {
             // `TermId::ANY_TYPE` marks a `static` declared without an initializer (`static S: T;`).
             TermId::ANY_TYPE
@@ -1299,6 +1372,17 @@ impl FcuElabExecutor {
             for (idx, fp) in fn_sig.params.iter().enumerate() {
                 if let crate::hir_repr::OwnedTyParamKind::Optional(_, _, def_expr) = &fp.ty.kind {
                     if !def_expr.is_none() {
+                        // Omitted arguments must obey the same stage boundary as
+                        // explicit arguments, even when all local calls override them.
+                        if fp.ty.is_comptime()
+                            && crate::exprs::expr_uses_runtime_local(&elab, &file, *def_expr)
+                        {
+                            return Err(ElabError::Failed(elab.emit_error(
+                                file.expr(*def_expr).span,
+                                Some(2268),
+                                "comptime parameter default reads a runtime value",
+                            )));
+                        }
                         let raw_pty = param_tys.get(idx).copied().unwrap_or(TermId::ANY_TYPE);
                         let pty = if rigid_terms.is_empty() {
                             raw_pty
@@ -2861,6 +2945,27 @@ impl FcuElabExecutor {
             UnitElab::to_range(item.span),
         );
 
+        // Re-elaboration can refine an open trait call to an implementation.
+        // The concrete receiver may have *additional* members of the same name.
+        let checked = elab.pt.fcu.decls.bodies.get(decl.0);
+        if checked.is_live()
+            && let Some(body) = elab.pt.fcu.body_store.get(checked)
+        {
+            for (i, &op) in body.ops.iter().enumerate() {
+                if op != body_ir::RawOp::TRAIT_METHOD {
+                    continue;
+                }
+                let span = body.spans[i];
+                if let body_ir::ExprView::TraitMethod {
+                    interface, member, ..
+                } = body.expr_view(ExprId(i as u32))
+                    && let Some(meta) = elab.pt.fcu.decls.meta(member)
+                {
+                    elab.trait_sources.insert((span, meta.name), interface);
+                }
+            }
+        }
+
         if fn_sig.modifiers.is_spec {
             elab.modal.insert(crate::undo::UnitModalFlags::IN_SPEC);
         }
@@ -3057,6 +3162,24 @@ impl FcuElabExecutor {
             elab.clause_scope
                 .push((sym, cp.def_id, bound_term, inst_dom));
             concrete_clauses.push(bound_term);
+        }
+
+        // The checked default body selects siblings through Self's trait
+        // evidence. Retain it when realizing the same calls on a concrete
+        // receiver, including selections inherited from a supertrait.
+        if let Some((_, subject)) = trait_self_rigid_subst
+            && let Some(interface) = meta.and_then(|m| m.parent.get())
+        {
+            elab.capabilities.push(fcu_tyres::TraitGoal::new(
+                TypeRef::from_closed(subject),
+                interface,
+                concrete_clauses
+                    .iter()
+                    .take(parent_clauses.len())
+                    .copied()
+                    .collect(),
+                fcu_tyres::QueryPhase::Runtime,
+            ));
         }
 
         for (ci, &ct) in concrete_clauses.iter().enumerate() {

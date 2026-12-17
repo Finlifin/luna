@@ -368,6 +368,7 @@ fn resolve_external_decl_spec(fcu: &Fcu, key: MonoKey) -> ResolvedCalleeSpec {
         .map(|s| s.attrs)
         .unwrap_or_else(DeclAttrBits::empty);
 
+    let flags = attrs.function_flags(flags);
     let is_c = flags.contains(DeclFlags::C_ABI)
         || flags.contains(DeclFlags::SYSTEM_ABI)
         || flags.contains(DeclFlags::STDCALL_ABI)

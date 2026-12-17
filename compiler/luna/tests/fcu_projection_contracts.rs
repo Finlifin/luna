@@ -27,6 +27,329 @@ fn projection_contracts_preserve_the_root_and_every_field() {
         }
     };
 
+    let globals = r#"
+static first: i32 = 1;
+static second: i32 = 2;
+fn fetch() -> i32
+where outcomes read(.global)
+{
+    first
+}
+fn update()
+where outcomes write(.global)
+{
+    second = 42;
+}
+"#;
+    check("global_root", globals, 0, &[]);
+    check(
+        "global_root_wrong",
+        &globals
+            .replace("read(.global)", "read(second'cell)")
+            .replace("write(.global)", "read(.global)"),
+        2,
+        &["read(first'cell)", "write(second'cell)"],
+    );
+
+    let storage = r#"use std.prelude.*;
+pub fn pack(...xs: Slice<i32>) -> &xs Slice<i32> { xs }
+fn main() -> i32 { let xs = pack(1, 2); xs.len().as(i32) }
+"#;
+    check("variadic_storage", storage, 0, &[]);
+    check(
+        "variadic_storage_escape",
+        &format!("{storage}fn escape() -> Slice<i32> {{ pack(1, 2) }}"),
+        1,
+        &["cannot return"],
+    );
+
+    let qualified = r#"
+trait State {
+    spec fn region(*self) -> MemoryView { self }
+    fn ptr(*self) -> &Self.as(State).region(self) *i32;
+}
+struct Data { n: i32, m: i32 }
+impl State for Data {
+    spec fn region(*self) -> MemoryView { self.n'refcell }
+    fn ptr(*self) -> &Self.as(State).region(self) *i32 { self.m }
+}
+pub fn fetch(p: *A) -> &A.as(State).region(p) *i32 where A :- State { p.ptr() }
+fn main() -> i32 { let d = Data { n: 42, m: 0 } fetch(d.ref).* }
+"#;
+    check("qualified_return", qualified, 1, &["self.m"]);
+    check(
+        "qualified_return_ok",
+        &qualified.replace("{ self.m }", "{ self.n }"),
+        0,
+        &[],
+    );
+
+    let capacity = r#"
+struct Buffer { len: usize, cap: usize }
+impl Buffer {
+    spec fn length(*self) -> usize = self.len.*;
+    spec fn capacity(*self) -> usize = self.cap.*;
+    pub fn grow(*self, additional: usize) -> i32
+    where outcomes
+        case:fits self.length() + additional <= self.capacity() => read(self),
+        case:grow else => modify(self),
+    {
+        let size = self.len.*;
+        if size + additional <= self.cap.* { self.cap.* = 0usize; 41 } else { self.cap.* = size + additional; 42 }
+    }
+}
+fn main() -> i32 { var buf = Buffer { len: 1usize, cap: 2usize } buf.grow(2usize) }
+"#;
+    check("write_in_read_case", capacity, 1, &["[E7301]", "case:fits"]);
+    check(
+        "write_in_else",
+        &capacity.replace("self.cap.* = 0usize; ", ""),
+        0,
+        &[],
+    );
+
+    let nested = capacity
+        .replace("struct Buffer { len: usize,", "struct Size { len: usize } impl Size { spec fn get(*self) -> usize = self.len.*; } struct Buffer { size: Size,")
+        .replace("length(*self) -> usize = self.len.*", "length(*self) -> usize = self.size.get()")
+        .replace("let size = self.len.*", "let size = self.size.len.*")
+        .replace("len: 1usize", "size: Size { len: 1usize }");
+    check("nested_read_case", &nested, 1, &["[E7301]", "case:fits"]);
+    check(
+        "nested_write_case",
+        &nested.replace("self.cap.* = 0usize; ", ""),
+        0,
+        &[],
+    );
+
+    let after_join = capacity.replace(
+        "if size + additional <= self.cap.* { self.cap.* = 0usize; 41 } else { self.cap.* = size + additional; 42 }",
+        "let result = if size + additional <= self.cap.* { 41 } else { 42 } self.cap.* = size; result",
+    );
+    check(
+        "write_after_join",
+        &after_join,
+        1,
+        &["[E7301]", "case:fits"],
+    );
+
+    let indexed = r#"
+struct Buffer { data: *i32 }
+impl Buffer {
+    spec fn at(*self, index: usize) -> MemoryView { self.data.*'refcell(index) }
+    spec fn sub(*self, start: usize, end: usize) -> MemoryView { self.data.*'refcell(start..end) }
+    pub fn get(*self, i: usize) -> i32 where outcomes read(self.at(i), self.sub(0usize, 2usize)) { 42 }
+}
+pub fn relay(i: usize, b: *Buffer) -> i32 where outcomes read(b.at(i), b.sub(0usize, 2usize)) { b.get(i) }
+"#;
+    check("indexed_read", indexed, 0, &[]);
+    check(
+        "indexed_write",
+        &indexed.replace("read(self.at", "write(self.at"),
+        1,
+        &["[E7301]", "write(b)"],
+    );
+
+    let scalar = r#"
+struct Size { n: usize }
+impl Size {
+    spec fn length(*self) -> usize { self.n.* }
+    pub fn get(*self) -> usize where outcomes read(self, self.length()) { self.n.* }
+}
+"#;
+    check("scalar_spec", scalar, 1, &["[E2202]", "AsCell"]);
+    check(
+        "field_view",
+        &scalar.replace("self.length()", "self.n"),
+        0,
+        &[],
+    );
+    check(
+        "generic_view",
+        "pub fn f(x: T) where T :- AsCell, outcomes read(x) {}",
+        0,
+        &[],
+    );
+
+    check(
+        "scalar_view_result",
+        "spec fn scalar(p: *i32) -> i32 { 2 } spec fn view(p: *i32) -> MemoryView { scalar(p) }",
+        1,
+        &["[E2202]", "AsCell"],
+    );
+    check(
+        "bound_view_result",
+        "spec fn view(x: T) -> MemoryView where T :- AsCell { x }",
+        0,
+        &[],
+    );
+
+    let helper = r#"
+struct Data { n: i32, m: i32 }
+spec fn project(p: *Data) -> &p *i32 { p.n }
+impl Data {
+    pub spec fn region(*self) -> MemoryView { project(self)'refcell }
+    pub fn get(*self) -> i32 where outcomes read(self.region()) { self.n.* }
+}
+fn main() -> i32 { let d = Data { n: 42, m: 0 } d.get() }
+"#;
+    check("pointer_projection", helper, 0, &[]);
+    check(
+        "pointer_projection_sibling",
+        &helper.replace("self.n.*", "self.m.*"),
+        1,
+        &["[E7301]", "read(self.m)"],
+    );
+
+    let trait_view = r#"
+trait State {
+    spec fn region(*self) -> MemoryView { self }
+    fn get(*self) -> i32 where outcomes read(Self.region(self));
+}
+struct Data { n: i32, m: i32 }
+impl State for Data {
+    spec fn region(*self) -> MemoryView { self.n'refcell }
+    fn get(*self) -> i32 { self.n.* }
+}
+fn fetch(p: *A) -> i32
+where A: Type, requires A :- State, outcomes read(A.as(State).region(p))
+{ p.get() }
+fn main() -> i32 { let d = Data { n: 42, m: 0 } fetch(d.ref) }
+"#;
+    check("trait_view", trait_view, 0, &[]);
+    check(
+        "trait_view_sibling",
+        &trait_view.replace("self.n.*", "self.m.*"),
+        1,
+        &["[E7308]", "read(self.m)"],
+    );
+
+    let union = trait_view.replace(
+        "self.n'refcell",
+        "union_view(self.n'refcell, self.m'refcell)",
+    );
+    check(
+        "trait_union",
+        &union.replace("self.n.*", "self.m.*"),
+        0,
+        &[],
+    );
+    check(
+        "trait_union_sibling",
+        &union
+            .replace("m: i32", "m: i32, z: i32")
+            .replace("m: 0", "m: 0, z: 1")
+            .replace("self.n.*", "self.z.*"),
+        1,
+        &["[E7308]", "read(self.z)"],
+    );
+
+    let method = r#"
+trait Inspect {
+    fn inspect(*self, other: *i32) -> i32 where outcomes read(self) and write(other);
+}
+struct Data { n: i32 }
+impl Inspect for Data {
+    fn inspect(*self, dst: *i32) -> i32 { dst.* = 1; self.n.* }
+}
+fn main() -> i32 { let d = Data { n: 42 } let x = 0; d.inspect(x.ref) }
+"#;
+    check("trait_access", method, 0, &[]);
+    check(
+        "trait_access_write",
+        &method.replace("dst.* = 1", "self.n.* = 1"),
+        1,
+        &["[E7308]", "write(self.n)", "revise the trait method"],
+    );
+    check(
+        "trait_access_read",
+        &method.replace("self.n.*", "dst.*"),
+        1,
+        &["[E7308]", "read(dst)"],
+    );
+    check(
+        "trait_empty",
+        &method
+            .replace("read(self) and write(other)", "empty_effect()")
+            .replace("dst.* = 1; ", ""),
+        1,
+        &["[E7308]", "read(self.n)"],
+    );
+
+    let quoted = r#"
+trait State {
+    spec fn region(*self) -> MemoryView;
+    fn get(*self) -> i32
+    where outcomes read(Self.region(self));
+}
+struct Wrap where T, requires T :- State, quote p: lift *T, quote q: lift *T { x: i32 }
+impl Wrap<T, p, q> where T, requires T :- State, quote p: lift *T, quote q: lift *T {
+    spec fn region(*self) -> MemoryView { union_view(self, T.region(q)) }
+    fn test_value(*self) -> i32
+    where outcomes read(self.region())
+    {
+        q.get()
+    }
+}
+"#;
+    check("quoted", quoted, 0, &[]);
+    check(
+        "quoted_other",
+        &quoted.replace("q.get()", "p.get()"),
+        1,
+        &["[E7301]", "read(env #0)"],
+    );
+
+    let union = r#"
+struct Data { n: i32, m: i32, z: i32 }
+spec fn pair(a: *Data, b: *Data) -> MemoryView {
+    union_view(a.n'refcell, union_view(empty_view(), b.m'refcell))
+}
+impl Data {
+    spec fn region(*self) -> MemoryView { pair(self, self) }
+    pub fn get(*self) -> i32
+    where outcomes read(self.region())
+    {
+        self.n.* + self.m.*
+    }
+}
+"#;
+    check("union", union, 0, &[]);
+    check(
+        "union_sibling",
+        &union.replace("self.m.*", "self.z.*"),
+        1,
+        &["[E7301]", "read(self.z)"],
+    );
+
+    let named_view = r#"
+struct Leaf { n: i32, m: i32 }
+impl Leaf {
+    pub fn get(*self) -> i32
+    where outcomes read(self.value_view())
+    {
+        self.n.*
+    }
+    pub spec fn value_view(*self) -> MemoryView { self.n'refcell }
+}
+"#;
+    let value_view = named_view
+        .replace("value_view(*self)", "value_view(self)")
+        .replace("self.n'refcell", "self.n'cell");
+    check("value_view", &value_view, 0, &[]);
+    check(
+        "value_view_sibling",
+        &value_view.replace("self.n.*", "self.m.*"),
+        1,
+        &["[E7301]", "read(self.m)"],
+    );
+    check("named_view", named_view, 0, &[]);
+    check(
+        "named_view_sibling",
+        &named_view.replace("self.n.*", "self.m.*"),
+        1,
+        &["[E7301]", "read(self.m)"],
+    );
+
     check(
         "nested",
         r#"struct Leaf { tag: i32, number: i32 }

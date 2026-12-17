@@ -1,0 +1,89 @@
+use backend;
+use body;
+use derivation;
+use fl3;
+use frontend;
+use lexer;
+use manifest;
+use namespace;
+use native;
+use sources;
+use staging;
+use std.prelude.*;
+
+fn report(message: str) -> i32 {
+    std.io.write_all_str(2i32, message)! {
+        _ => return 2i32,
+    }
+    1i32
+}
+
+pub fn main() -> i32 {
+    let args = std.env.args()! {
+        _ => return report("cannot read arguments\n"),
+    }
+    if args.len() < 3usize {
+        return usage();
+    }
+    let action = args[1usize].as_str();
+    let checking = action == "check";
+    let running = action == "run";
+    if not checking and not running and action != "build" {
+        return usage();
+    }
+    let default_root = std.env.env_var("LUNA_SYSROOT")! {
+        _ => String.from_str("library"),
+    }
+    var sysroot = default_root.as_str();
+    var output_index: ?usize = null;
+    var object = false;
+    var i = 3usize;
+    while i < args.len() {
+        if i + 1usize >= args.len() {
+            return usage();
+        }
+        let flag = args[i].as_str();
+        if flag == "--sysroot" {
+            sysroot = args[i + 1usize].as_str();
+        } else if action != "build" {
+            return usage();
+        } else if flag == "-o" or flag == "--output" {
+            output_index = i + 1usize;
+        } else if flag == "--emit" {
+            let mode = args[i + 1usize].as_str();
+            if mode != "object" and mode != "executable" {
+                return usage();
+            }
+            object = mode == "object";
+        } else {
+            return usage();
+        }
+        i += 2usize;
+    }
+    if action == "build" and output_index.is_none() {
+        return usage();
+    }
+    let pkg = manifest.load(args[2usize].as_str(), object)! {
+        _ => return report("cannot load package\n"),
+    }
+    let project = sources.load(pkg, sysroot)! {
+        _ => return report("cannot read source\n"),
+    }
+    let (modules, program) = frontend.check(project.ref);
+    return 0i32 while checking;
+    let output: native.Output = output_index match {
+        index? => if object { native.Output.object(args[index].as_str()) } else { native.Output.executable(args[index].as_str()) },
+        null => .run,
+    }
+    backend.compile(modules.as_slice(), program.ref, project.packages.as_slice(), output)! {
+        native.LinkErr.Failed => return report("linker failed\n"),
+        _ => return report("native build or execution failed\n"),
+    }
+}
+
+fn usage() -> i32 {
+    std.io.write_all_str(2i32, "usage: luna check INPUT | run INPUT | build INPUT [--emit object|executable] -o OUTPUT [--sysroot DIR]\n")! {
+        _ => return 2i32,
+    }
+    2i32
+}

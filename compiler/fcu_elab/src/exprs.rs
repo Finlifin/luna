@@ -983,6 +983,16 @@ pub fn elaborate_expr(
     let res = elaborate_expr_guarded(exec, elab, file, expr_id, expected);
     elab.or_pat_bindings = enclosing_alternatives;
     elab.expr_depth -= 1;
+    // Specification expressions still owe AsCell at a view boundary.
+    // Check before the enclosing block erases the source type, including
+    // individual branch results and explicit returns.
+    if expected.is_some_and(|ty| ty.core == TermId::MEMORY_VIEW)
+        && elab.body.header.safety() == Some(SafetyLevel::Spec)
+        && let Ok((_, actual)) = res
+        && !matches!(actual.core, TermId::MEMORY_VIEW | TermId::NEVER)
+    {
+        check_view_argument(exec, elab, actual, file.expr(expr_id).span)?;
+    }
     res
 }
 
@@ -1172,7 +1182,7 @@ fn elaborate_expr_guarded(
             let e = elab.body.emit_unit(ty, range);
             Ok((e, ty))
         }
-        OwnedExprKind::Lit(lit) => elaborate_literal(exec, elab, lit, expected, range),
+        OwnedExprKind::Lit(lit) => elaborate_literal(exec, elab, lit, expected, span),
         OwnedExprKind::LiteralConversion { literal, suffix } => {
             let lit_kind_is_int = matches!(
                 file.expr(*literal).kind,
@@ -2894,32 +2904,38 @@ fn elaborate_expr_guarded(
         }
         OwnedExprKind::List(items) => {
             let mut ir_items = SmallVec::<[ExprId; 8]>::with_capacity(items.len());
-            let mut elem_ty = expected.and_then(|exp| match elab.pool().view(exp.core) {
-                TermData::NormalForm { head, args, .. }
-                    if elab.pt.fcu.decls.meta(head).is_some_and(|m| {
-                        let n = elab.pool().sym_str(m.name);
-                        n == "Array" || n == "List"
-                    }) =>
+            // Literal context comes from the registered constructor, including
+            // aliases. A user declaration with the same name has no such role.
+            use semantic_pool::NormalFormRole;
+            let mut elem_ty = None;
+            if let Some(exp) = expected
+                && let TermData::NormalForm { head, args, .. } = elab.pool().view(exp.core)
+                && let Some(role @ (NormalFormRole::Array | NormalFormRole::List)) =
+                    exec.comptime_services.normal_form_role(head)
+            {
+                if role == NormalFormRole::Array
+                    && let Some(&length) = args.get(1)
+                    && let TermData::ValInt(n) = elab.pool().view(length)
+                    && n.to_u64() != Some(items.len() as u64)
                 {
-                    args.into_iter().next().map(TypeRef::from_closed)
+                    let ty = elab.format_type_ref(exp);
+                    let diag = elab.emit_error(
+                        span,
+                        Some(2202),
+                        format!(
+                            "array length mismatch: expected `{ty}`, found {} elements",
+                            items.len()
+                        ),
+                    );
+                    return Err(ElabError::Failed(diag));
                 }
-                TermData::Nominal { decl, args }
-                    if elab
-                        .pt
-                        .fcu
-                        .decls
-                        .meta(decl)
-                        .is_some_and(|m| elab.pool().sym_str(m.name) == "List") =>
-                {
-                    args.into_iter().next().map(TypeRef::from_closed)
-                }
-                _ => None,
-            });
+                elem_ty = args.first().copied().map(TypeRef::from_closed);
+            }
             let explicit_elem_ty = elem_ty;
             for &it in items {
                 let (raw_ie, raw_ity) = elaborate_expr(exec, elab, file, it, elem_ty)?;
                 let (ie, ity) = coerce_to_expected_wrapper(elab, raw_ie, raw_ity, elem_ty, range);
-                if let Some(exp_el) = explicit_elem_ty
+                if let Some(exp_el) = elem_ty
                     && exp_el.core != TermId::ANY_TYPE
                     && ity.core != TermId::ANY_TYPE
                     && ity.core != TermId::NEVER
@@ -2931,56 +2947,15 @@ fn elaborate_expr_guarded(
                 }
                 ir_items.push(ie);
             }
-            let exp_is_list_or_array =
-                expected.is_some_and(|exp| match elab.pool().view(exp.core) {
-                    TermData::NormalForm { head, .. } => {
-                        elab.pt.fcu.decls.meta(head).is_some_and(|m| {
-                            let n = elab.pool().sym_str(m.name);
-                            n == "Array" || n == "List"
-                        })
-                    }
-                    TermData::Nominal { decl, .. } => elab
-                        .pt
-                        .fcu
-                        .decls
-                        .meta(decl)
-                        .is_some_and(|m| elab.pool().sym_str(m.name) == "List"),
-                    _ => false,
-                });
-            let arr_ty = if exp_is_list_or_array {
+            let arr_ty = if explicit_elem_ty.is_some() {
                 expected.unwrap()
             } else if !elab.modal.contains(UnitModalFlags::IN_COMPTIME)
                 && elem_ty.is_some_and(|t| t.core != TermId::TYPE)
             {
                 let et = elem_ty.map_or(TermId::ANY_TYPE, |t| t.core);
-                let arr_sym = elab.intern_sym("Array");
-                let arr_decl = crate::sigs::lookup_module_or_prelude_export(
-                    elab.pt,
-                    elab.module,
-                    elab.pkg,
-                    arr_sym,
-                )
-                .or_else(|| {
-                    (0..elab.pt.fcu.decls.decl_count())
-                        .map(DeclId)
-                        .find(|&cand| {
-                            elab.pt.fcu.decls.meta(cand).is_some_and(|m| {
-                                m.name == arr_sym
-                                    && matches!(
-                                        m.kind,
-                                        DeclKind::NormalFormHead
-                                            | DeclKind::Struct
-                                            | DeclKind::Const
-                                    )
-                                    && elab
-                                        .pt
-                                        .fcu
-                                        .protocols
-                                        .builtin_implementation_packages
-                                        .contains(&m.pkg)
-                            })
-                        })
-                });
+                let arr_decl = exec
+                    .comptime_services
+                    .normal_form_head(NormalFormRole::Array);
                 if let Some(ad) = arr_decl {
                     let len_term = if let Ok(i32v) = i32::try_from(items.len()) {
                         elab.pool()
@@ -3010,34 +2985,9 @@ fn elaborate_expr_guarded(
                 }
             } else {
                 let et = elem_ty.map_or(TermId::ANY_TYPE, |t| t.core);
-                let list_sym = elab.intern_sym("List");
-                let list_decl = crate::sigs::lookup_module_or_prelude_export(
-                    elab.pt,
-                    elab.module,
-                    elab.pkg,
-                    list_sym,
-                )
-                .or_else(|| {
-                    (0..elab.pt.fcu.decls.decl_count())
-                        .map(DeclId)
-                        .find(|&cand| {
-                            elab.pt.fcu.decls.meta(cand).is_some_and(|m| {
-                                m.name == list_sym
-                                    && matches!(
-                                        m.kind,
-                                        DeclKind::NormalFormHead
-                                            | DeclKind::Struct
-                                            | DeclKind::Const
-                                    )
-                                    && elab
-                                        .pt
-                                        .fcu
-                                        .protocols
-                                        .builtin_implementation_packages
-                                        .contains(&m.pkg)
-                            })
-                        })
-                });
+                let list_decl = exec
+                    .comptime_services
+                    .normal_form_head(NormalFormRole::List);
                 if let Some(ld) = list_decl {
                     TypeRef::from_closed(elab.pool().intern_term(
                         elab.tid(),
@@ -4278,8 +4228,9 @@ fn elaborate_literal(
     elab: &mut UnitElab<'_, '_, '_>,
     lit: &OwnedLit,
     expected: Option<TypeRef>,
-    range: SourceRange,
+    span: SourceSpan,
 ) -> ElabResult<(ExprId, TypeRef)> {
+    let range = UnitElab::to_range(span);
     match lit {
         OwnedLit::Bool(b) => {
             let ty = TypeRef::from_closed(TermId::BOOL);
@@ -4321,6 +4272,7 @@ fn elaborate_literal(
                                         decode_nominal_variants(elab.pool(), hdr.variants);
                                     if let Some(vidx) = variants.iter().position(|v| v.name == sym)
                                     {
+                                        check_variant_arity(elab, &variants[vidx], 0, span)?;
                                         let e = elab.body.emit_variant(
                                             decl,
                                             vidx as u32,
@@ -5789,12 +5741,16 @@ fn elaborate_if_expr(
             if !matches!(file.expr(el_id).kind, OwnedExprKind::If(..)) {
                 elab.modal.remove(UnitModalFlags::IN_INLINE_CONTROL);
             }
-            let else_expected = expected.or_else(|| {
-                if then_ty.core != TermId::NEVER && then_ty.core != TermId::ANY_TYPE {
-                    Some(then_ty)
-                } else {
-                    None
-                }
+            // A bare null constrains the wrapper but has no payload layout.
+            // Let the other branch infer its own payload, including nested
+            // conditionals, before coercing either side to a common type.
+            let concrete_expected = expected
+                .filter(|e| e.core != TermId::ANY_TYPE && !is_optional_any(elab.pool(), e.core));
+            let else_expected = concrete_expected.or_else(|| {
+                (then_ty.core != TermId::NEVER
+                    && then_ty.core != TermId::ANY_TYPE
+                    && !is_optional_any(elab.pool(), then_ty.core))
+                .then_some(then_ty)
             });
             let else_res = elaborate_expr(exec, elab, file, el_id, else_expected);
             elab.modal = prev_else_modal;
@@ -5814,48 +5770,48 @@ fn elaborate_if_expr(
                                 .copied()
                                 .collect()
                         };
-                    let join_ty = expected
-                        .filter(|e| e.core != TermId::ANY_TYPE)
-                        .unwrap_or_else(|| {
-                            if then_ty.core == TermId::NEVER {
-                                ety
-                            } else if ety.core == TermId::NEVER {
-                                then_ty
-                            } else if matches!(elab.pool().view(ety.core), TermData::Optional(_))
-                                && !matches!(elab.pool().view(then_ty.core), TermData::Optional(_))
-                                && can_coerce_payload(elab, then_ty, ety, true)
-                            {
-                                if matches!(
-                                    elab.pool().view(ety.core),
-                                    TermData::Optional(inner) if inner == TermId::ANY_TYPE
-                                ) {
-                                    TypeRef::from_closed(elab.pool().intern_term(
-                                        elab.tid(),
-                                        &TermKey::Optional(then_ty.core),
-                                    ))
-                                } else {
-                                    ety
-                                }
-                            } else if matches!(elab.pool().view(then_ty.core), TermData::Optional(inner) if inner == TermId::ANY_TYPE)
-                                && !matches!(elab.pool().view(ety.core), TermData::Optional(_))
-                            {
+                    let join_ty = concrete_expected.unwrap_or_else(|| {
+                        if then_ty.core == TermId::NEVER {
+                            ety
+                        } else if ety.core == TermId::NEVER {
+                            then_ty
+                        } else if matches!(elab.pool().view(ety.core), TermData::Optional(_))
+                            && !matches!(elab.pool().view(then_ty.core), TermData::Optional(_))
+                            && can_coerce_payload(elab, then_ty, ety, true)
+                        {
+                            if matches!(
+                                elab.pool().view(ety.core),
+                                TermData::Optional(inner) if inner == TermId::ANY_TYPE
+                            ) {
                                 TypeRef::from_closed(
                                     elab.pool()
-                                        .intern_term(elab.tid(), &TermKey::Optional(ety.core)),
+                                        .intern_term(elab.tid(), &TermKey::Optional(then_ty.core)),
                                 )
-                            } else if matches!(
-                                elab.pool().view(ety.core),
-                                TermData::ErrorResult { .. }
-                            ) && !matches!(
-                                elab.pool().view(then_ty.core),
-                                TermData::ErrorResult { .. }
-                            ) && can_coerce_payload(elab, then_ty, ety, true)
-                            {
+                            } else {
+                                ety
+                            }
+                        } else if is_optional_any(elab.pool(), then_ty.core) {
+                            if matches!(elab.pool().view(ety.core), TermData::Optional(_)) {
                                 ety
                             } else {
-                                then_ty
+                                TypeRef::new(
+                                    elab.pool()
+                                        .intern_term(elab.tid(), &TermKey::Optional(ety.core)),
+                                    ety.env,
+                                )
                             }
-                        });
+                        } else if matches!(elab.pool().view(ety.core), TermData::ErrorResult { .. })
+                            && !matches!(
+                                elab.pool().view(then_ty.core),
+                                TermData::ErrorResult { .. }
+                            )
+                            && can_coerce_payload(elab, then_ty, ety, true)
+                        {
+                            ety
+                        } else {
+                            then_ty
+                        }
+                    });
                     let (cthen, cthen_ty) =
                         coerce_to_expected_wrapper(elab, then_e, then_ty, Some(join_ty), range);
                     let (celse, celse_ty) =
@@ -10938,6 +10894,118 @@ fn elaborate_index_expr(
     Ok((e, res_ty))
 }
 
+fn check_variant_arity(
+    elab: &mut UnitElab<'_, '_, '_>,
+    variant: &comptime_vm::SynthVariantSpec,
+    supplied: usize,
+    span: SourceSpan,
+) -> ElabResult<()> {
+    if supplied != variant.fields.len() {
+        let name = elab.pool().sym_str(variant.name);
+        let message = format!(
+            "variant `{name}` expects {} arguments, found {supplied}",
+            variant.fields.len()
+        );
+        return Err(ElabError::Failed(elab.emit_error(
+            span,
+            Some(2270),
+            message,
+        )));
+    }
+    Ok(())
+}
+
+// Qualified and contextual constructors must agree on the payload stored in IR.
+// An expected type guides elaboration but does not itself validate the result.
+#[allow(clippy::too_many_arguments)]
+fn elaborate_variant_payload(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    variant: &comptime_vm::SynthVariantSpec,
+    args: &[OwnedArg],
+    types: &mut [TermId],
+    env: &mut fcu::RuntimeEnvId,
+    span: SourceSpan,
+) -> ElabResult<SmallVec<[ExprId; 4]>> {
+    check_variant_arity(elab, variant, args.len(), span)?;
+    let range = UnitElab::to_range(span);
+    let mut ordered = SmallVec::<[Option<OwnedExprId>; 4]>::from_elem(None, args.len());
+    for (i, arg) in args.iter().enumerate() {
+        let (slot, id) = match arg {
+            OwnedArg::Named(name, id) | OwnedArg::Property(name, id) => {
+                let sym = elab.intern_sym(name);
+                let Some(slot) = variant.fields.iter().position(|f| f.name == sym) else {
+                    return Err(ElabError::Failed(elab.emit_error(
+                        file.expr(*id).span,
+                        Some(2270),
+                        format!("unknown variant field `{name}`"),
+                    )));
+                };
+                (slot, *id)
+            }
+            OwnedArg::Positional(id)
+            | OwnedArg::Implicit(id)
+            | OwnedArg::Expand(id)
+            | OwnedArg::PostLambda(id) => (i, *id),
+        };
+        if ordered[slot].replace(id).is_some() {
+            return Err(ElabError::Failed(elab.emit_error(
+                file.expr(id).span,
+                Some(2270),
+                "duplicate variant field argument".to_string(),
+            )));
+        }
+    }
+    let mut payload = SmallVec::new();
+    for (field, id) in variant.fields.iter().zip(ordered) {
+        let id = id.expect("arity and unique field slots checked");
+        let instantiate = |elab: &UnitElab<'_, '_, '_>, types: &[TermId], env| {
+            let core = if types.is_empty() {
+                field.ty
+            } else {
+                subst_term(elab.pool(), elab.tid(), field.ty, 0, types)
+            };
+            TypeRef::new(
+                core,
+                if term_contains_hole(elab.pool(), core, 0) {
+                    env
+                } else {
+                    fcu::RuntimeEnvId::EMPTY
+                },
+            )
+        };
+        let hint = instantiate(elab, types, *env);
+        let (value, found) = elaborate_expr(
+            exec,
+            elab,
+            file,
+            id,
+            (hint.core != TermId::ANY_TYPE).then_some(hint),
+        )?;
+        if types.contains(&TermId::ANY_TYPE) {
+            infer_struct_eff_args(elab, field.ty, found.core, types, 0);
+            if env.is_empty()
+                && !found.env.is_empty()
+                && term_contains_hole(elab.pool(), found.core, 0)
+            {
+                *env = found.env;
+            }
+        }
+        let expected = instantiate(elab, types, *env);
+        let (value, actual) = coerce_to_expected_wrapper(elab, value, found, Some(expected), range);
+        if !elab.undo.in_speculative_probe()
+            && actual.core != TermId::ANY_TYPE
+            && (has_optional_any_mismatch(elab.pt.fcu, actual.core, expected.core, 0)
+                || !crate::sigs::term_contains_any_marker(elab.pool(), expected.core, 0))
+        {
+            unify_expected(elab, actual, expected, file.expr(id).span)?;
+        }
+        payload.push(value);
+    }
+    Ok(payload)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn elaborate_call_expr(
     exec: &FcuElabExecutor,
@@ -11043,6 +11111,91 @@ fn elaborate_call_expr(
                     explicit_named_clauses.push((n.as_str(), *ae));
                 }
                 OwnedArg::PostLambda(_) => {}
+            }
+        }
+    }
+
+    // Match the complete contextual path before treating the prefix of
+    // a grouped variant as a method receiver. A group has no value.
+    let shorthand_vname: Option<String> = match &file.expr(actual_callee).kind {
+        OwnedExprKind::Lit(OwnedLit::Symbol(vname)) => Some(vname.clone()),
+        OwnedExprKind::Projection(..) => {
+            let mut segs: SmallVec<[&str; 4]> = SmallVec::new();
+            let mut cur = actual_callee;
+            while let OwnedExprKind::Projection(inner, seg) = &file.expr(cur).kind {
+                segs.push(seg.as_str());
+                cur = *inner;
+            }
+            if let OwnedExprKind::Lit(OwnedLit::Symbol(root_sym)) = &file.expr(cur).kind {
+                segs.push(root_sym.as_str());
+                segs.reverse();
+                Some(segs.join("."))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    if let Some(vname) = shorthand_vname {
+        if let Some(mut exp_tr) = expected {
+            let vsym = elab.intern_sym(&vname);
+            for _ in 0..4 {
+                match elab.pool().view(exp_tr.core) {
+                    TermData::Optional(inner)
+                    | TermData::ErrorResult { result: inner, .. }
+                    | TermData::DeferredErrorResult { result: inner, .. }
+                    | TermData::Computation { result: inner, .. } => {
+                        exp_tr = TypeRef::new(inner, exp_tr.env);
+                    }
+                    TermData::Nominal {
+                        decl: enum_decl,
+                        args: enum_args,
+                    } => {
+                        let mut enum_args_vec: SmallVec<[TermId; 8]> =
+                            enum_args.into_iter().collect();
+                        if let Ok(hdr) = elab.pt.ensure_nominal_header(enum_decl, exec).copied() {
+                            if matches!(hdr.kind, DeclKind::Enum | DeclKind::SyntheticEnum) {
+                                let variants = decode_nominal_variants(elab.pool(), hdr.variants);
+                                if let Some((vidx, v)) =
+                                    variants.iter().enumerate().find(|(_, v)| v.name == vsym)
+                                {
+                                    let mut payload_exprs = elaborate_variant_payload(
+                                        exec,
+                                        elab,
+                                        file,
+                                        v,
+                                        args,
+                                        &mut enum_args_vec,
+                                        &mut exp_tr.env,
+                                        span,
+                                    )?;
+                                    let prep_stmts = hoist_partial_eval_operands(
+                                        elab,
+                                        &mut payload_exprs,
+                                        range,
+                                    );
+                                    let e = elab.body.emit_variant(
+                                        enum_decl,
+                                        vidx as u32,
+                                        &payload_exprs,
+                                        exp_tr,
+                                        range,
+                                    );
+                                    let e = wrap_call_prep_if_needed(
+                                        elab,
+                                        &prep_stmts,
+                                        e,
+                                        exp_tr,
+                                        range,
+                                    );
+                                    return Ok((e, exp_tr));
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    _ => break,
+                }
             }
         }
     }
@@ -11733,235 +11886,16 @@ fn elaborate_call_expr(
                                 target_ty,
                                 expected,
                             )?;
-                            let has_named = args
-                                .iter()
-                                .any(|a| matches!(a, OwnedArg::Named(..) | OwnedArg::Property(..)));
-                            let mut payload_exprs = SmallVec::<[ExprId; 4]>::with_capacity(
-                                variant.fields.len().max(args.len()),
-                            );
-                            if has_named && !variant.fields.is_empty() {
-                                for f in &variant.fields {
-                                    let fname = elab.pool().sym_str(f.name).to_string();
-                                    let f_exp = {
-                                        let inst_ty = if enum_args_vec.is_empty() {
-                                            f.ty
-                                        } else {
-                                            subst_term(
-                                                elab.pool(),
-                                                elab.tid(),
-                                                f.ty,
-                                                0,
-                                                &enum_args_vec,
-                                            )
-                                        };
-                                        let f_env = if !enum_env.is_empty()
-                                            && term_contains_hole(elab.pool(), inst_ty, 0)
-                                        {
-                                            enum_env
-                                        } else {
-                                            fcu::RuntimeEnvId::EMPTY
-                                        };
-                                        TypeRef::new(inst_ty, f_env)
-                                    };
-                                    if let Some(ae) = args.iter().find_map(|a| match a {
-                                        OwnedArg::Named(n, e) | OwnedArg::Property(n, e)
-                                            if *n == fname =>
-                                        {
-                                            Some(*e)
-                                        }
-                                        _ => None,
-                                    }) {
-                                        let exp_opt = if f_exp.core == TermId::ANY_TYPE {
-                                            None
-                                        } else {
-                                            Some(f_exp)
-                                        };
-                                        let (ir_a, fty) =
-                                            elaborate_expr(exec, elab, file, ae, exp_opt)?;
-                                        let had_any_before =
-                                            enum_args_vec.contains(&TermId::ANY_TYPE);
-                                        infer_struct_eff_args(
-                                            elab,
-                                            f.ty,
-                                            fty.core,
-                                            &mut enum_args_vec,
-                                            0,
-                                        );
-                                        if had_any_before
-                                            && enum_env.is_empty()
-                                            && !fty.env.is_empty()
-                                            && term_contains_hole(elab.pool(), fty.core, 0)
-                                        {
-                                            enum_env = fty.env;
-                                        }
-                                        let eff_f_exp = if !enum_args_vec.is_empty()
-                                            && (f_exp.core == TermId::ANY_TYPE
-                                                || crate::sigs::term_contains_any_marker(
-                                                    elab.pool(),
-                                                    f_exp.core,
-                                                    0,
-                                                )) {
-                                            let fc = subst_term(
-                                                elab.pool(),
-                                                elab.tid(),
-                                                f.ty,
-                                                0,
-                                                &enum_args_vec,
-                                            );
-                                            let fe = if !enum_env.is_empty()
-                                                && term_contains_hole(elab.pool(), fc, 0)
-                                            {
-                                                enum_env
-                                            } else {
-                                                fcu::RuntimeEnvId::EMPTY
-                                            };
-                                            TypeRef::new(fc, fe)
-                                        } else {
-                                            f_exp
-                                        };
-                                        let (ir_a, coerced_fty) = coerce_to_expected_wrapper(
-                                            elab,
-                                            ir_a,
-                                            fty,
-                                            Some(eff_f_exp),
-                                            range,
-                                        );
-                                        let opt_mismatch = has_optional_any_mismatch(
-                                            elab.pt.fcu,
-                                            coerced_fty.core,
-                                            eff_f_exp.core,
-                                            0,
-                                        );
-                                        if !elab.undo.in_speculative_probe()
-                                            && eff_f_exp.core != TermId::ANY_TYPE
-                                            && coerced_fty.core != TermId::ANY_TYPE
-                                            && coerced_fty.core != TermId::NEVER
-                                            && (opt_mismatch
-                                                || !crate::sigs::term_contains_any_marker(
-                                                    elab.pool(),
-                                                    eff_f_exp.core,
-                                                    0,
-                                                ))
-                                            && !matches!(
-                                                elab.pool().view(coerced_fty.core),
-                                                TermData::Primitive(
-                                                    Primitive::Integer | Primitive::Float
-                                                )
-                                            )
-                                        {
-                                            unify_expected(
-                                                elab,
-                                                coerced_fty,
-                                                eff_f_exp,
-                                                file.expr(ae).span,
-                                            )?;
-                                        }
-                                        payload_exprs.push(ir_a);
-                                    }
-                                }
-                            } else {
-                                for (ai, a) in args.iter().enumerate() {
-                                    let ae = match a {
-                                        OwnedArg::Positional(e)
-                                        | OwnedArg::Named(_, e)
-                                        | OwnedArg::Property(_, e)
-                                        | OwnedArg::Implicit(e)
-                                        | OwnedArg::Expand(e)
-                                        | OwnedArg::PostLambda(e) => *e,
-                                    };
-                                    let f_exp = variant.fields.get(ai).map(|f| {
-                                        let inst_ty = if enum_args_vec.is_empty() {
-                                            f.ty
-                                        } else {
-                                            subst_term(
-                                                elab.pool(),
-                                                elab.tid(),
-                                                f.ty,
-                                                0,
-                                                &enum_args_vec,
-                                            )
-                                        };
-                                        let f_env = if !enum_env.is_empty()
-                                            && term_contains_hole(elab.pool(), inst_ty, 0)
-                                        {
-                                            enum_env
-                                        } else {
-                                            fcu::RuntimeEnvId::EMPTY
-                                        };
-                                        TypeRef::new(inst_ty, f_env)
-                                    });
-                                    let exp_opt = f_exp.filter(|fe| fe.core != TermId::ANY_TYPE);
-                                    let (ir_a, fty) =
-                                        elaborate_expr(exec, elab, file, ae, exp_opt)?;
-                                    if let Some(f) = variant.fields.get(ai) {
-                                        let had_any_before =
-                                            enum_args_vec.contains(&TermId::ANY_TYPE);
-                                        infer_struct_eff_args(
-                                            elab,
-                                            f.ty,
-                                            fty.core,
-                                            &mut enum_args_vec,
-                                            0,
-                                        );
-                                        if had_any_before
-                                            && enum_env.is_empty()
-                                            && !fty.env.is_empty()
-                                            && term_contains_hole(elab.pool(), fty.core, 0)
-                                        {
-                                            enum_env = fty.env;
-                                        }
-                                    }
-                                    let eff_f_exp = variant.fields.get(ai).map(|f| {
-                                        let fc = if enum_args_vec.is_empty() {
-                                            f.ty
-                                        } else {
-                                            subst_term(
-                                                elab.pool(),
-                                                elab.tid(),
-                                                f.ty,
-                                                0,
-                                                &enum_args_vec,
-                                            )
-                                        };
-                                        let fe = if !enum_env.is_empty()
-                                            && term_contains_hole(elab.pool(), fc, 0)
-                                        {
-                                            enum_env
-                                        } else {
-                                            fcu::RuntimeEnvId::EMPTY
-                                        };
-                                        TypeRef::new(fc, fe)
-                                    });
-                                    let (ir_a, coerced_fty) = coerce_to_expected_wrapper(
-                                        elab, ir_a, fty, eff_f_exp, range,
-                                    );
-                                    if !elab.undo.in_speculative_probe()
-                                        && let Some(fe) = eff_f_exp
-                                        && fe.core != TermId::ANY_TYPE
-                                        && coerced_fty.core != TermId::ANY_TYPE
-                                        && coerced_fty.core != TermId::NEVER
-                                        && (has_optional_any_mismatch(
-                                            elab.pt.fcu,
-                                            coerced_fty.core,
-                                            fe.core,
-                                            0,
-                                        ) || !crate::sigs::term_contains_any_marker(
-                                            elab.pool(),
-                                            fe.core,
-                                            0,
-                                        ))
-                                        && !matches!(
-                                            elab.pool().view(coerced_fty.core),
-                                            TermData::Primitive(
-                                                Primitive::Integer | Primitive::Float
-                                            )
-                                        )
-                                    {
-                                        unify_expected(elab, coerced_fty, fe, file.expr(ae).span)?;
-                                    }
-                                    payload_exprs.push(ir_a);
-                                }
-                            }
+                            let mut payload_exprs = elaborate_variant_payload(
+                                exec,
+                                elab,
+                                file,
+                                variant,
+                                args,
+                                &mut enum_args_vec,
+                                &mut enum_env,
+                                span,
+                            )?;
                             let final_enum_core = if enum_args_vec.is_empty() {
                                 target_ty
                             } else {
@@ -12224,9 +12158,17 @@ fn elaborate_call_expr(
                     return Ok((blk_e, opt_tr));
                 }
             }
-            let mut target_method = inherent_method
-                .or_else(|| find_trait_method_for_receiver(exec, elab, target_inf, method_sym))
-                .or(inherent_any_phase);
+            let mut target_method = match inherent_method {
+                Some(m) => Some(m),
+                None => resolve_trait_member(
+                    exec,
+                    elab,
+                    target_inf,
+                    method_sym,
+                    Some((target_ty, span)),
+                )?
+                .or(inherent_any_phase),
+            };
             // Lexical capability lookup for generic type parameters (`T.decode_json_raw(...)`
             // where `requires T :- JsonDecode`): resolve associated methods on bounded traits!
             let mut rigid_self_override: Option<TermId> = None;
@@ -12236,31 +12178,9 @@ fn elaborate_call_expr(
                     TermData::Rigid { .. } | TermData::Bound { .. } | TermData::Hole { .. }
                 )
             {
-                if let Ok(owner_sig) = elab.pt.ensure_decl_sig(elab.owner_decl, exec).copied() {
-                    let rigids: SmallVec<[TermId; 8]> =
-                        elab.clause_scope.iter().map(|c| c.2).collect();
-                    let caps = fcu_tyres::decode_clauses(elab.pool(), owner_sig.capabilities);
-                    for cap in caps {
-                        if let fcu_tyres::ClauseItem::TraitBound {
-                            subject, trait_id, ..
-                        } = cap
-                        {
-                            let inst_subj = if rigids.is_empty() {
-                                subject
-                            } else {
-                                subst_term(elab.pool(), elab.tid(), subject, 0, &rigids)
-                            };
-                            if inst_subj == target_ty {
-                                if let Some(m) = find_member_in_trait_hierarchy(
-                                    exec, elab.pt, trait_id, method_sym, 0,
-                                ) {
-                                    target_method = Some(m);
-                                    rigid_self_override = Some(target_ty);
-                                    break;
-                                }
-                            }
-                        }
-                    }
+                target_method = lexical_trait_member(exec, elab, target_ty, method_sym, span)?;
+                if target_method.is_some() {
+                    rigid_self_override = Some(target_ty);
                 }
                 if target_method.is_none() {
                     let is_tuple_by_ptc = {
@@ -12634,9 +12554,8 @@ fn elaborate_call_expr(
                                 span,
                             )?;
                         }
-                        target_method = find_member_in_trait_hierarchy(
-                            exec, elab.pt, trait_decl, method_sym, 0,
-                        );
+                        target_method =
+                            find_member_in_trait_hierarchy(exec, elab.pt, trait_decl, method_sym);
                     }
                     if let Some(method_decl) = target_method {
                         let (adapted_e, adapted_ty) = adapt_method_receiver_for_subject(
@@ -12730,7 +12649,50 @@ fn elaborate_call_expr(
         let mut search_ty = recv_ty.core;
         let mut target_method = None;
         let mut wrong_phase_inherent: Option<(DeclId, TermId)> = None;
+        let source = elab.trait_sources.get(&(range, method_sym)).copied();
+        if let Some(interface) = source {
+            let phase = if elab.modal.contains(UnitModalFlags::IN_COMPTIME) {
+                QueryPhase::Comptime
+            } else {
+                QueryPhase::Runtime
+            };
+            let caps = build_lexical_capability_env(exec, elab, phase).expand_super_traits(elab.pt);
+            for _ in 0..4 {
+                if let Some((_, goal, _)) = caps
+                    .iter()
+                    .find(|(_, g, _)| g.trait_id == interface && g.subject.core == search_ty)
+                {
+                    let receiver = elab.inf.frozen(TypeRef::from_closed(search_ty));
+                    let inputs: SmallVec<[_; 4]> = goal
+                        .trait_args
+                        .iter()
+                        .map(|&ty| elab.inf.frozen(TypeRef::from_closed(ty)))
+                        .collect();
+                    target_method = find_specific_trait_method_for_receiver(
+                        exec, elab, receiver, interface, &inputs, method_sym,
+                    );
+                    if target_method.is_none() {
+                        return Err(ElabError::Failed(elab.emit_error(
+                            span,
+                            Some(2237),
+                            "cannot realize selected trait member",
+                        )));
+                    }
+                    break;
+                }
+                match elab.pool().view(search_ty) {
+                    TermData::Pointer(inner) | TermData::Lift(inner) => search_ty = inner,
+                    _ => break,
+                }
+            }
+            if target_method.is_none() {
+                search_ty = recv_ty.core;
+            }
+        }
         for _ in 0..4 {
+            if target_method.is_some() {
+                break;
+            }
             // Inside a trait default method, `Self` is `Rigid { decl: trait_decl }`: resolve
             // sibling & supertrait methods directly on `trait_decl`!
             if let TermData::Rigid {
@@ -12745,7 +12707,7 @@ fn elaborate_call_expr(
                     .is_some_and(|m| m.kind == DeclKind::Trait)
                 {
                     if let Some(m) =
-                        find_member_in_trait_hierarchy(exec, elab.pt, trait_decl, method_sym, 0)
+                        find_member_in_trait_hierarchy(exec, elab.pt, trait_decl, method_sym)
                     {
                         target_method = Some(m);
                         break;
@@ -12817,7 +12779,7 @@ fn elaborate_call_expr(
             };
             if let Some(interface) = dyn_iface_opt {
                 if let Some(m) =
-                    find_member_in_trait_hierarchy(exec, elab.pt, interface, method_sym, 0)
+                    find_member_in_trait_hierarchy(exec, elab.pt, interface, method_sym)
                 {
                     target_method = Some(m);
                     break;
@@ -12840,39 +12802,18 @@ fn elaborate_call_expr(
                 target_method = Some(sibling);
                 break;
             }
-            if let Some(m) = find_trait_method_for_receiver(exec, elab, search_inf, method_sym) {
+            if let Some(m) =
+                resolve_trait_member(exec, elab, search_inf, method_sym, Some((search_ty, span)))?
+            {
                 target_method = Some(m);
                 break;
             }
             // Lexical capability lookup for generic / bounded value receivers
             // (`err.eq(target)` where `requires E :- Eq`, `value.encode_json(...)` where
             // `requires T :- JsonEncode`, `sink.write_raw_bytes(...)` where `requires S :- JsonSink`):
-            if let Ok(owner_sig) = elab.pt.ensure_decl_sig(elab.owner_decl, exec).copied() {
-                let rigids: SmallVec<[TermId; 8]> = elab.clause_scope.iter().map(|c| c.2).collect();
-                let caps = fcu_tyres::decode_clauses(elab.pool(), owner_sig.capabilities);
-                for cap in caps {
-                    if let fcu_tyres::ClauseItem::TraitBound {
-                        subject, trait_id, ..
-                    } = cap
-                    {
-                        let inst_subj = if rigids.is_empty() {
-                            subject
-                        } else {
-                            subst_term(elab.pool(), elab.tid(), subject, 0, &rigids)
-                        };
-                        if inst_subj == search_ty {
-                            if let Some(m) = find_member_in_trait_hierarchy(
-                                exec, elab.pt, trait_id, method_sym, 0,
-                            ) {
-                                target_method = Some(m);
-                                break;
-                            }
-                        }
-                    }
-                }
-                if target_method.is_some() {
-                    break;
-                }
+            target_method = lexical_trait_member(exec, elab, search_ty, method_sym, span)?;
+            if target_method.is_some() {
+                break;
             }
             match elab.pool().view(search_ty) {
                 TermData::Pointer(inner) | TermData::Lift(inner) => search_ty = inner,
@@ -13919,174 +13860,7 @@ fn elaborate_call_expr(
         );
     }
 
-    // 3. Indirect / closure / function-value call (plus contextual enum variant shorthand `.found(x)`
-    // or grouped `.surrogate.high(...)`).
-    let shorthand_vname: Option<String> = match &file.expr(actual_callee).kind {
-        OwnedExprKind::Lit(OwnedLit::Symbol(vname)) => Some(vname.clone()),
-        OwnedExprKind::Projection(..) => {
-            let mut segs: SmallVec<[&str; 4]> = SmallVec::new();
-            let mut cur = actual_callee;
-            while let OwnedExprKind::Projection(inner, seg) = &file.expr(cur).kind {
-                segs.push(seg.as_str());
-                cur = *inner;
-            }
-            if let OwnedExprKind::Lit(OwnedLit::Symbol(root_sym)) = &file.expr(cur).kind {
-                segs.push(root_sym.as_str());
-                segs.reverse();
-                Some(segs.join("."))
-            } else {
-                None
-            }
-        }
-        _ => None,
-    };
-    if let Some(vname) = shorthand_vname {
-        if let Some(mut exp_tr) = expected {
-            let vsym = elab.intern_sym(&vname);
-            for _ in 0..4 {
-                match elab.pool().view(exp_tr.core) {
-                    TermData::Optional(inner)
-                    | TermData::ErrorResult { result: inner, .. }
-                    | TermData::DeferredErrorResult { result: inner, .. }
-                    | TermData::Computation { result: inner, .. } => {
-                        exp_tr = TypeRef::new(inner, exp_tr.env);
-                    }
-                    TermData::Nominal {
-                        decl: enum_decl,
-                        args: enum_args,
-                    } => {
-                        let enum_args_vec: SmallVec<[TermId; 8]> = enum_args.into_iter().collect();
-                        if let Ok(hdr) = elab.pt.ensure_nominal_header(enum_decl, exec).copied() {
-                            if matches!(hdr.kind, DeclKind::Enum | DeclKind::SyntheticEnum) {
-                                let variants = decode_nominal_variants(elab.pool(), hdr.variants);
-                                if let Some((vidx, v)) =
-                                    variants.iter().enumerate().find(|(_, v)| v.name == vsym)
-                                {
-                                    let has_named = args.iter().any(|a| {
-                                        matches!(a, OwnedArg::Named(..) | OwnedArg::Property(..))
-                                    });
-                                    let mut payload_exprs = SmallVec::<[ExprId; 4]>::with_capacity(
-                                        v.fields.len().max(args.len()),
-                                    );
-                                    if has_named && !v.fields.is_empty() {
-                                        for f in &v.fields {
-                                            let fname = elab.pool().sym_str(f.name).to_string();
-                                            let f_exp = {
-                                                let fc = if enum_args_vec.is_empty() {
-                                                    f.ty
-                                                } else {
-                                                    subst_term(
-                                                        elab.pool(),
-                                                        elab.tid(),
-                                                        f.ty,
-                                                        0,
-                                                        &enum_args_vec,
-                                                    )
-                                                };
-                                                let fe = if !exp_tr.env.is_empty()
-                                                    && term_contains_hole(elab.pool(), fc, 0)
-                                                {
-                                                    exp_tr.env
-                                                } else {
-                                                    fcu::RuntimeEnvId::EMPTY
-                                                };
-                                                TypeRef::new(fc, fe)
-                                            };
-                                            if let Some(ae) = args.iter().find_map(|a| match a {
-                                                OwnedArg::Named(n, e)
-                                                | OwnedArg::Property(n, e)
-                                                    if *n == fname =>
-                                                {
-                                                    Some(*e)
-                                                }
-                                                _ => None,
-                                            }) {
-                                                let (fe, fty) = elaborate_expr(
-                                                    exec,
-                                                    elab,
-                                                    file,
-                                                    ae,
-                                                    Some(f_exp),
-                                                )?;
-                                                let (fe, _) = coerce_to_expected_wrapper(
-                                                    elab,
-                                                    fe,
-                                                    fty,
-                                                    Some(f_exp),
-                                                    range,
-                                                );
-                                                payload_exprs.push(fe);
-                                            }
-                                        }
-                                    } else {
-                                        for (ai, a) in args.iter().enumerate() {
-                                            let ae = match a {
-                                                OwnedArg::Positional(e)
-                                                | OwnedArg::Named(_, e)
-                                                | OwnedArg::Property(_, e)
-                                                | OwnedArg::Implicit(e)
-                                                | OwnedArg::Expand(e)
-                                                | OwnedArg::PostLambda(e) => *e,
-                                            };
-                                            let f_exp = v.fields.get(ai).map(|f| {
-                                                let fc = if enum_args_vec.is_empty() {
-                                                    f.ty
-                                                } else {
-                                                    subst_term(
-                                                        elab.pool(),
-                                                        elab.tid(),
-                                                        f.ty,
-                                                        0,
-                                                        &enum_args_vec,
-                                                    )
-                                                };
-                                                let fe = if !exp_tr.env.is_empty()
-                                                    && term_contains_hole(elab.pool(), fc, 0)
-                                                {
-                                                    exp_tr.env
-                                                } else {
-                                                    fcu::RuntimeEnvId::EMPTY
-                                                };
-                                                TypeRef::new(fc, fe)
-                                            });
-                                            let (fe, fty) =
-                                                elaborate_expr(exec, elab, file, ae, f_exp)?;
-                                            let (fe, _) = coerce_to_expected_wrapper(
-                                                elab, fe, fty, f_exp, range,
-                                            );
-                                            payload_exprs.push(fe);
-                                        }
-                                    }
-                                    let prep_stmts = hoist_partial_eval_operands(
-                                        elab,
-                                        &mut payload_exprs,
-                                        range,
-                                    );
-                                    let e = elab.body.emit_variant(
-                                        enum_decl,
-                                        vidx as u32,
-                                        &payload_exprs,
-                                        exp_tr,
-                                        range,
-                                    );
-                                    let e = wrap_call_prep_if_needed(
-                                        elab,
-                                        &prep_stmts,
-                                        e,
-                                        exp_tr,
-                                        range,
-                                    );
-                                    return Ok((e, exp_tr));
-                                }
-                            }
-                        }
-                        break;
-                    }
-                    _ => break,
-                }
-            }
-        }
-    }
+    // 3. Indirect / closure / function-value call.
     let (callee_e, callee_ty) = elaborate_expr(exec, elab, file, callee_id, None)?;
     let (callee_is_abi_variadic, callee_unwrapped_for_safety) =
         match elab.pool().view(callee_ty.core) {
@@ -15075,6 +14849,9 @@ fn finish_decl_call_with_positionals(
             }
         } else {
             // Ordinary named optional value parameter (e.g. `.format = field_fmt`, `.max_depth = 64usize`, `.align = 1`).
+            // Stage depends on the parameter slot even if its dependent
+            // type cannot supply a contextual type yet.
+            let mut named_slot = None;
             let named_exp = exec
                 .with_decl_hir(elab.pt.fcu, decl, |_, item| {
                     let csig = match &item.kind {
@@ -15084,6 +14861,7 @@ fn finish_decl_call_with_positionals(
                         _ => return None,
                     };
                     let p_idx = csig.params.iter().position(|p| p.name.as_str() == name)?;
+                    named_slot = Some(p_idx);
                     let &pt = param_tys.get(p_idx)?;
                     if pt == TermId::ANY_TYPE {
                         return None;
@@ -15114,11 +14892,11 @@ fn finish_decl_call_with_positionals(
                         .params
                         .iter()
                         .position(|&(psym, _)| elab.pool().sym_str(psym) == name)?;
+                    named_slot = Some(p_idx);
                     let pt = sm.params[p_idx].1;
                     (pt != TermId::ANY_TYPE).then_some(TypeRef::from_closed(pt))
                 });
-            if check_call_stage
-                && callee_is_comptime_fn
+            if named_slot.map_or(check_call_stage && callee_is_comptime_fn, requires_constant)
                 && expr_uses_runtime_local(elab, file, expr_id)
             {
                 return Err(stage_error(elab, file.expr(expr_id).span));
@@ -15220,7 +14998,10 @@ fn finish_decl_call_with_positionals(
         } else {
             (pt, 1u32)
         };
-        if is_variadic_slot && variadic_is_collector(elab.pool(), pt_dep) {
+        // A view argument keeps its own type until AsCell selection.
+        if is_variadic_slot
+            && (pt_dep == TermId::MEMORY_VIEW || variadic_is_collector(elab.pool(), pt_dep))
+        {
             return None;
         }
         let raw_tr = if clause_metas.is_empty() {
@@ -15914,7 +15695,15 @@ fn finish_decl_call_with_positionals(
 
     // Pack variadic arguments (`...varargs: T`) into a single tuple argument AND fill named /
     // defaulted optional ordinary parameters (`.format: str = ""`, `.max_depth: usize = 64`).
-    let is_c_variadic_callee = meta.is_some_and(|m| m.flags.contains(DeclFlags::C_VARIADIC));
+    let is_c_variadic_callee = meta.is_some_and(|m| {
+        sig_data
+            .attrs
+            .function_flags(m.flags)
+            .contains(DeclFlags::C_VARIADIC)
+    });
+    // Only implicitly collected packs need collector-specific validation.
+    // Named whole packs and fixed inputs after them are ordinary arguments.
+    let mut collected_slots = SmallVec::<[usize; 2]>::new();
     let mut handled_positional_interleave = false;
     struct FallibleVariadicBinding {
         collect_expr: ExprId,
@@ -16457,6 +16246,21 @@ fn finish_decl_call_with_positionals(
                      -> ElabResult<(ExprId, TypeRef)> {
                         let target_ty_opt =
                             resolve_var_param_ty(elab, v_idx, &dep_param_vals, has_dep_param_val);
+                        // The packed tuple is checked as a collector below. A
+                        // MemoryView target applies to each input before packing.
+                        if target_ty_opt == Some(TermId::MEMORY_VIEW) {
+                            for &(expr, ty) in pos_tail {
+                                if let body_ir::ExprView::LitSym(sym) = elab.body.expr_view(expr)
+                                    && body_ir::MemoryRootKind::from_symbol(
+                                        elab.pool().sym_str(sym),
+                                    )
+                                    .is_some()
+                                {
+                                    continue;
+                                }
+                                check_view_argument(exec, elab, ty, span)?;
+                            }
+                        }
                         let tail_exprs: SmallVec<[ExprId; 8]> =
                             pos_tail.iter().map(|&(e, _)| e).collect();
                         let tail_tys: SmallVec<[TermId; 8]> =
@@ -16696,6 +16500,11 @@ fn finish_decl_call_with_positionals(
                             .find(|&&(n, _, _)| n == csig.params[idx].name.as_str())
                             .map(|&(_, e, t)| (e, t))
                     };
+                    for &idx in &variadic_indices {
+                        if supplied(idx).is_none() {
+                            collected_slots.push(idx);
+                        }
+                    }
                     let first = supplied(first_v_idx);
                     let last = supplied(*variadic_indices.last().unwrap());
                     if (first.is_some() && !tail.is_empty())
@@ -17184,6 +16993,23 @@ fn finish_decl_call_with_positionals(
                 TypeRef::from_closed(TermId::ANY_TYPE)
             }
         };
+        // Validate the solved value before specialization can truncate it
+        // to the runtime representation. This covers named, positional,
+        // inferred and defaulted inputs at the same binding boundary.
+        if pd.sort == Sort::ComptimeValue && !elab.undo.in_speculative_probe() {
+            if tr.core == TermId::ANY_TYPE {
+                let diag = elab.emit_error(
+                    span,
+                    Some(2202),
+                    format!("cannot infer required comptime input #{}", idx + 1),
+                );
+                return Err(ElabError::Failed(diag));
+            }
+            let domain = subst_term(elab.pool(), elab.tid(), pd.domain, 0, &frozen_core_inputs);
+            crate::sigs::validate_term_matches_domain(
+                elab.pt, elab.file, span, elab.unit, tr.core, domain,
+            )?;
+        }
         frozen_decl_inputs.push(tr);
         frozen_core_inputs.push(tr.core);
     }
@@ -17194,9 +17020,11 @@ fn finish_decl_call_with_positionals(
     if !elab.undo.in_speculative_probe() {
         let arg_start = if has_method_receiver { 1 } else { 0 };
         for arg_idx in arg_start..pre_args.len() {
-            if variadic_param_idx.is_some_and(|v_idx| arg_idx >= v_idx) {
-                if variadic_param_idx == Some(arg_idx)
-                    && let Some(&v_pt) = param_tys.get(arg_idx)
+            if is_c_variadic_callee && variadic_param_idx.is_some_and(|idx| arg_idx >= idx) {
+                break;
+            }
+            if collected_slots.contains(&arg_idx) {
+                if let Some(&v_pt) = param_tys.get(arg_idx)
                     && v_pt != TermId::ANY_TYPE
                 {
                     let mut inst_vpt = if frozen_core_inputs.is_empty() {
@@ -17223,7 +17051,7 @@ fn finish_decl_call_with_positionals(
                         span,
                     )?;
                 }
-                break;
+                continue;
             }
             let Some(&pt) = param_tys.get(arg_idx) else {
                 continue;
@@ -18373,7 +18201,7 @@ fn finish_decl_call_with_positionals(
             // A nested element can depend on the very same allocator
             // as its container. Bind at most one direct clause to each carried slot
             // (matching `executor.rs` where a carried slot is claimed at most once).
-            let mut claimed_carried: SmallVec<[u32; 4]> = SmallVec::new();
+            let mut claimed_carried: SmallVec<[(u32, ExprId); 4]> = SmallVec::new();
             for &(ci, _, _, expr) in &explicit_runtime_deps {
                 if let Some(&arg) = mono_args.get(ci)
                     && let TermData::Hole {
@@ -18381,9 +18209,9 @@ fn finish_decl_call_with_positionals(
                         sort: Sort::Runtime,
                     } = elab.pool().view(arg)
                     && holes.iter().any(|&(h, _)| h == u32::from(index))
-                    && !claimed_carried.contains(&u32::from(index))
+                    && !claimed_carried.iter().any(|&(h, _)| h == u32::from(index))
                 {
-                    claimed_carried.push(u32::from(index));
+                    claimed_carried.push((u32::from(index), expr));
                     if let Some(pos) = env_arg_exprs.iter().position(|&e| e == expr) {
                         env_arg_exprs.remove(pos);
                     }
@@ -18398,6 +18226,15 @@ fn finish_decl_call_with_positionals(
                         .iter()
                         .find_map(|&(_, ty)| elab.pool().env_atoms(ty.env).get(idx).copied())
                 });
+                // A rigid quote in the open body need not have a physical
+                // local. Preserve the actual expression in canonical slot
+                // order so effect relocation sees the caller's parameter.
+                if let Some(semantic_pool::RuntimeAtomKind::Rigid(_)) = atom.map(|a| a.as_entry())
+                    && let Some(&(_, expr)) = claimed_carried.iter().find(|&&(h, _)| h == hole)
+                {
+                    carried_exprs.push(expr);
+                    continue;
+                }
                 let loc = match atom.map(|a| a.as_entry()) {
                     Some(semantic_pool::RuntimeAtomKind::Local { owner, slot })
                         if owner == elab.owner_decl.0
@@ -18686,7 +18523,7 @@ fn invoke_runtime_variadic_collector(
     };
     let tmp_loc = elab.alloc_local(
         eff_init_ty,
-        LocalSlotFlags::SYNTHETIC,
+        LocalSlotFlags::SYNTHETIC | LocalSlotFlags::LEXICAL_STORAGE,
         crate::locals::NO_HIR_LOCAL,
         OptSymId::NONE,
     );
@@ -18714,7 +18551,9 @@ fn invoke_runtime_variadic_collector(
         None,
         span,
     )?;
-    let blk = elab.body.emit_block(&[let_tmp], coll_e, coll_ty, range);
+    // Initialize at the argument's evaluation point. A collector may lend
+    // this storage to the result, so its lifetime spans the caller's block.
+    let blk = elab.body.emit_call_prep(&[let_tmp], coll_e, coll_ty, range);
     Ok(Some((blk, coll_ty)))
 }
 
@@ -19615,6 +19454,95 @@ fn runtime_env_for_type_inputs(
     Ok(elab.intern_runtime_env(&physical))
 }
 
+/// Hole substitution erases the source operation. Check the carrier while
+/// both the source path and the instantiated nominal domains are available.
+/// A pointer-shaped environment slot alone cannot establish pointee equality.
+fn check_local_carriers(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    inputs: &[OwnedExprId],
+    ty: TypeRef,
+) -> ElabResult<()> {
+    if inputs.is_empty() || ty.env.is_empty() {
+        return Ok(());
+    }
+    let pool = &elab.pt.fcu.pool;
+    let atoms = pool.env_atoms(ty.env);
+    let mut pending: SmallVec<[TermId; 8]> = smallvec::smallvec![ty.core];
+    let mut seen = rustc_hash::FxHashSet::default();
+    while let Some(term) = pending.pop() {
+        if term.is_preinterned() || !seen.insert(term) {
+            continue;
+        }
+        semantic_pool::runtime_env::map_term_children(pool, elab.tid(), term, |child, _| {
+            pending.push(child);
+            child
+        });
+        let TermData::Nominal { decl, args } = pool.view(term) else {
+            continue;
+        };
+        if !args.iter().any(|&arg| pool.sort(arg) == Sort::Runtime) {
+            continue;
+        }
+        let sig = elab.pt.ensure_decl_sig(decl, exec)?;
+        let params = decode_param_decls(pool, sig.type_params);
+        for (pd, &arg) in params.iter().zip(&args) {
+            let TermData::Hole {
+                index,
+                sort: Sort::Runtime,
+            } = pool.view(arg)
+            else {
+                continue;
+            };
+            let Some(&origin) = atoms.get(index as usize) else {
+                continue;
+            };
+            let domain = subst_term(pool, elab.tid(), pd.domain, 0, &args);
+            let TermData::Lift(expected) = pool.view(domain) else {
+                continue;
+            };
+            if !is_closed_concrete_term(pool, expected) || expected == TermId::ANY_TYPE {
+                continue;
+            }
+            for &input in inputs {
+                let (target, address) = quote_path(file, input);
+                let Some(loc) = lookup_local_from_expr(elab, file, target) else {
+                    continue;
+                };
+                let atom = elab
+                    .locals
+                    .extra(loc)
+                    .and_then(|e| e.runtime_atom)
+                    .unwrap_or_else(|| RuntimeAtom::local(elab.owner_decl.0, loc.0));
+                if atom != origin {
+                    continue;
+                }
+                let value = elab.locals.slots[loc.index()].ty.core;
+                let actual = if address {
+                    pool.intern_term(elab.tid(), &TermKey::Pointer(value))
+                } else {
+                    value
+                };
+                if actual != expected && is_closed_concrete_term(pool, actual) {
+                    if elab.undo.in_speculative_probe() {
+                        return Err(ElabError::TransitiveFail);
+                    }
+                    let want = crate::type_display::format_term(elab.pt.fcu, expected);
+                    let got = crate::type_display::format_term(elab.pt.fcu, actual);
+                    let msg = format!("quoted argument expects `{want}`, found `{got}`");
+                    return Err(ElabError::Failed(elab.emit_error(
+                        file.expr(input).span,
+                        Some(2202),
+                        msg,
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn eval_scoped_type_inputs(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
@@ -19627,6 +19555,7 @@ fn eval_scoped_type_inputs(
     let mut bound = (!inputs.is_empty()).then(|| scope.clone());
     let env = runtime_env_for_type_inputs(elab, file, &inputs, None, bound.as_mut())?;
     let core = eval_type_expr(exec, elab.pt, file, expr, bound.as_ref().unwrap_or(scope))?;
+    check_local_carriers(exec, elab, file, &inputs, TypeRef::new(core, env))?;
     Ok(if term_contains_hole(elab.pool(), core, 0) {
         TypeRef::new(core, env)
     } else {
@@ -19648,6 +19577,7 @@ fn extract_type_expr_runtime_env(
     let mut ce_hir = SmallVec::<[OwnedExprId; 4]>::new();
     collect_type_expr_runtime_args(exec, elab, file, ty_expr, &mut ce_hir);
     let env = runtime_env_for_type_inputs(elab, file, &ce_hir, expected, None)?;
+    check_local_carriers(exec, elab, file, &ce_hir, TypeRef::new(ty_core, env))?;
     if !env.is_empty() {
         return Ok(env);
     }
@@ -19866,7 +19796,13 @@ fn elaborate_projection_inner(
         chain_segs.push(inner_seg.as_str());
         chain_root = *inner_base;
     }
-    if chain_segs.len() > 1 {
+    // In `.group.leaf` the first segment is the symbol root itself.
+    if chain_segs.len() > 1
+        || matches!(
+            file.expr(chain_root).kind,
+            OwnedExprKind::Lit(OwnedLit::Symbol(_))
+        )
+    {
         if let Some(root_ty) = try_eval_type_receiver(exec, elab, file, chain_root)?
             && let TermData::Nominal { decl, .. } = elab.pool().view(root_ty)
             && let Ok(hdr) = elab.pt.ensure_nominal_header(decl, exec).copied()
@@ -19880,6 +19816,7 @@ fn elaborate_projection_inner(
                 let res_env =
                     extract_type_expr_runtime_env(exec, elab, file, chain_root, root_ty, expected)?;
                 let res_ty = TypeRef::new(root_ty, res_env);
+                check_variant_arity(elab, &variants[idx], 0, span)?;
                 let e = elab.body.emit_variant(decl, idx as u32, &[], res_ty, range);
                 return Ok((e, res_ty));
             }
@@ -19918,6 +19855,7 @@ fn elaborate_projection_inner(
                         {
                             let variants = decode_nominal_variants(elab.pool(), hdr.variants);
                             if let Some(idx) = variants.iter().position(|v| v.name == dotted_sym) {
+                                check_variant_arity(elab, &variants[idx], 0, span)?;
                                 let e =
                                     elab.body.emit_variant(decl, idx as u32, &[], exp_tr, range);
                                 return Ok((e, exp_tr));
@@ -19941,6 +19879,7 @@ fn elaborate_projection_inner(
                                 exec, elab, file, base_id, target_ty, expected,
                             )?;
                             let res_ty = TypeRef::new(target_ty, res_env);
+                            check_variant_arity(elab, &variants[idx], 0, span)?;
                             let e = elab.body.emit_variant(decl, idx as u32, &[], res_ty, range);
                             return Ok((e, res_ty));
                         }
@@ -19950,8 +19889,12 @@ fn elaborate_projection_inner(
         }
         let target_inf = elab.inf.frozen(TypeRef::from_closed(target_ty));
         let inherent = inherent_members(elab, target_inf, field_sym);
-        let assoc_decl = select_inherent_member(exec, elab, &inherent, target_ty, span)?
-            .or_else(|| find_trait_method_for_receiver(exec, elab, target_inf, field_sym));
+        let assoc_decl = match select_inherent_member(exec, elab, &inherent, target_ty, span)? {
+            Some(m) => Some(m),
+            None => {
+                resolve_trait_member(exec, elab, target_inf, field_sym, Some((target_ty, span)))?
+            }
+        };
         if let Some(member_decl) = assoc_decl {
             return elaborate_decl_ref(exec, elab, member_decl, expected, span);
         }
@@ -20164,6 +20107,7 @@ fn elaborate_projection_inner(
                 let variants = decode_nominal_variants(elab.pool(), hdr.variants);
                 for (idx, v) in variants.iter().enumerate() {
                     if v.name == field_sym {
+                        check_variant_arity(elab, &variants[idx], 0, span)?;
                         let e = elab
                             .body
                             .emit_variant(decl, idx as u32, &[], base_ty, range);
@@ -20207,9 +20151,7 @@ fn elaborate_projection_inner(
             TermData::Primitive(Primitive::Type | Primitive::Object | Primitive::Never)
             | TermData::DomainMarker(_)
             | TermData::RefinedTrait { .. }
-            | TermData::FieldType { .. }
             | TermData::VariantFieldType { .. }
-            | TermData::AssociatedType { .. }
             | TermData::AssociatedTypeCall { .. }
             | TermData::ComptimeCall { .. }
             | TermData::Hole { .. } => false,
@@ -20225,7 +20167,10 @@ fn elaborate_projection_inner(
                 .decls
                 .meta(head)
                 .is_some_and(|m| matches!(m.kind, DeclKind::NormalFormHead | DeclKind::Const)),
-            TermData::Bound { .. } | TermData::Rigid { .. } => {
+            TermData::Bound { .. }
+            | TermData::Rigid { .. }
+            | TermData::FieldType { .. }
+            | TermData::AssociatedType { .. } => {
                 let in_deriver = elab
                     .pt
                     .fcu
@@ -21106,19 +21051,21 @@ fn elaborate_decl_ref(
             Ok((e, ty))
         }
         _ => {
-            let mut sig = elab.pt.ensure_decl_sig(decl, exec)?.sig;
+            let data = *elab.pt.ensure_decl_sig(decl, exec)?;
+            let mut sig = data.sig;
             if let Some(m) = elab.pt.fcu.decls.meta(decl)
                 && !matches!(elab.pool().view(sig), TermData::AbiFunction { .. })
             {
-                let abi_opt = if m.flags.contains(DeclFlags::STDCALL_ABI) {
+                let flags = data.attrs.function_flags(m.flags);
+                let abi_opt = if flags.contains(DeclFlags::STDCALL_ABI) {
                     Some(semantic_pool::AbiKind::Stdcall)
-                } else if m.flags.contains(DeclFlags::WIN64_ABI) {
+                } else if flags.contains(DeclFlags::WIN64_ABI) {
                     Some(semantic_pool::AbiKind::Win64)
-                } else if m.flags.contains(DeclFlags::SYSV64_ABI) {
+                } else if flags.contains(DeclFlags::SYSV64_ABI) {
                     Some(semantic_pool::AbiKind::Sysv64)
-                } else if m.flags.contains(DeclFlags::SYSTEM_ABI) {
+                } else if flags.contains(DeclFlags::SYSTEM_ABI) {
                     Some(semantic_pool::AbiKind::System)
-                } else if m.flags.contains(DeclFlags::C_ABI) {
+                } else if flags.contains(DeclFlags::C_ABI) {
                     Some(semantic_pool::AbiKind::C)
                 } else {
                     None
@@ -21128,7 +21075,7 @@ fn elaborate_decl_ref(
                         elab.tid(),
                         &TermKey::AbiFunction {
                             abi,
-                            variadic: m.flags.contains(DeclFlags::C_VARIADIC),
+                            variadic: flags.contains(DeclFlags::C_VARIADIC),
                             inner: sig,
                         },
                     );
@@ -24220,7 +24167,7 @@ fn check_binary_op_types(
                 let expanded = elab.capabilities.expand_super_traits(elab.pt);
                 let has_cap = expanded.iter().any(|(_, goal, _)| {
                     goal.subject.core == ty
-                        && (find_member_in_trait_hierarchy(exec, elab.pt, goal.trait_id, op_sym, 0)
+                        && (find_member_in_trait_hierarchy(exec, elab.pt, goal.trait_id, op_sym)
                             .is_some()
                             || elab.pt.fcu.decls.meta(goal.trait_id).is_some_and(|m| {
                                 matches!(
@@ -24793,7 +24740,7 @@ fn elaborate_binary_expr(
                                 })
                         })
                         .or_else(|| {
-                            find_member_in_trait_hierarchy(exec, elab.pt, ord_trait, m_sym, 0)
+                            find_member_in_trait_hierarchy(exec, elab.pt, ord_trait, m_sym)
                         });
                     if let Some(method_decl) = m_decl {
                         let (l_recv, l_recv_ty) = adapt_method_receiver_for_subject(
@@ -24875,6 +24822,13 @@ fn elaborate_binary_expr(
     }
 
     check_binary_op_types(exec, elab, op, l_ty, r_ty, span)?;
+    // Equality checks the right operand against the left type. Materialize
+    // any accepted wrapper injection before comparing their representations.
+    let r_e = if matches!(op, OwnedBinOp::Eq | OwnedBinOp::Ne) {
+        coerce_to_expected_wrapper(elab, r_e, r_ty, Some(l_ty), range).0
+    } else {
+        r_e
+    };
     let res_ty = if l_ty.core == TermId::MEMORY_EFFECT || r_ty.core == TermId::MEMORY_EFFECT {
         TypeRef::from_closed(TermId::MEMORY_EFFECT)
     } else if is_cmp || (is_logical && !lhs_is_bitvec) {
@@ -25178,7 +25132,7 @@ fn try_elaborate_binary_op_via_protocol(
         };
         if !matches!(outcome, fcu_tyres::CapabilityOutcome::Unsatisfied) {
             if let Some(method_decl) =
-                find_member_in_trait_hierarchy(exec, elab.pt, trait_decl, method_sym, 0)
+                find_member_in_trait_hierarchy(exec, elab.pt, trait_decl, method_sym)
             {
                 let (adapted_l, adapted_l_ty) =
                     adapt_method_receiver(exec, elab, method_decl, l_e, l_ty, range)?;
@@ -25830,7 +25784,7 @@ fn local_requires_runtime(elab: &UnitElab<'_, '_, '_>, loc: LocalIdx) -> bool {
 
 /// Returns `true` if `expr_id` reads a runtime (non-comptime, non-env) local/parameter value
 /// in a value position (i.e. not inside `x'type` or a type-level normal form application).
-fn expr_uses_runtime_local(
+pub(crate) fn expr_uses_runtime_local(
     elab: &UnitElab<'_, '_, '_>,
     file: &OwnedFileHir,
     expr_id: OwnedExprId,
@@ -26219,8 +26173,8 @@ fn try_elaborate_comptime_clause_call(
         return Ok(None);
     }
 
-    // Only engage this dynamic source-order path when there are non-Type clause parameters
-    // (value/variadic clause inputs) OR side-effectful/named clause arguments.
+    // A Type-valued local can still depend on the current VM frame. Reading
+    // it as a static type term would leak a rigid parameter into the result.
     let has_value_clause = type_param_decls.iter().any(|pd| pd.domain != TermId::TYPE);
     let has_dynamic_clause_arg = explicit_clause_hir.iter().any(|a| {
         let ae = match a {
@@ -26231,7 +26185,9 @@ fn try_elaborate_comptime_clause_call(
             | OwnedArg::Implicit(e)
             | OwnedArg::PostLambda(e) => *e,
         };
-        matches!(a, OwnedArg::Named(..)) || expr_has_comptime_side_effects(file, ae, 0)
+        matches!(a, OwnedArg::Named(..))
+            || lookup_local_from_expr(elab, file, ae).is_some()
+            || expr_has_comptime_side_effects(file, ae, 0)
     });
     if !has_value_clause && !has_dynamic_clause_arg {
         return Ok(None);
@@ -27331,7 +27287,7 @@ fn iteration_method(
             return Ok(Some(member));
         }
     }
-    find_member_in_trait_hierarchy(exec, elab.pt, trait_id, sym, 0)
+    find_member_in_trait_hierarchy(exec, elab.pt, trait_id, sym)
         .map(Some)
         .ok_or_else(|| {
             iteration_error(
@@ -28345,6 +28301,43 @@ pub(crate) fn unify_binding_type(
     span: SourceSpan,
 ) -> ElabResult<()> {
     unify_expected_inner(elab, found, expected, span, false)
+}
+
+fn check_view_argument(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    ty: TypeRef,
+    span: fcu::SourceSpan,
+) -> ElabResult<()> {
+    if ty.core == TermId::MEMORY_VIEW {
+        return Ok(());
+    }
+    if let Some(protocol) = elab.pt.fcu.protocols.as_cell_trait {
+        let caps = build_lexical_capability_env(exec, elab, QueryPhase::Runtime);
+        let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls);
+        let mut world = FcuPtcWorld::new(elab.pt.fcu);
+        let mut adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
+        let goal = fcu_tyres::TraitGoal::new(ty, protocol, SmallVec::new(), QueryPhase::Runtime);
+        if matches!(
+            fcu_tyres::discharge_trait_goal(
+                elab.pt,
+                Some(exec),
+                &qctx,
+                &caps,
+                &goal,
+                &mut adapter,
+                &mut TyBudget::default(),
+            ),
+            fcu_tyres::CapabilityOutcome::Satisfied(_)
+        ) {
+            return Ok(());
+        }
+    }
+    Err(ElabError::Failed(elab.emit_error(
+        span,
+        Some(2202),
+        "expected MemoryView or an AsCell implementation; use 'cell for a storage slot",
+    )))
 }
 
 fn unify_expected_inner(
@@ -30051,6 +30044,12 @@ pub(crate) fn build_lexical_capability_env(
                 } else {
                     subst_term(elab.pool(), elab.tid(), subject, 0, &rigids)
                 };
+                let inst_subj =
+                    if matches!(elab.pool().view(inst_subj), TermData::AssociatedType { .. }) {
+                        crate::sigs::normalize_error_result_rec(exec, elab.pt, inst_subj, 0)
+                    } else {
+                        inst_subj
+                    };
                 let inst_args: SmallVec<[TermId; 4]> = trait_args
                     .iter()
                     .map(|&a| {
@@ -30079,6 +30078,81 @@ pub(crate) fn find_trait_method_for_receiver(
     recv_inf: semantic_pool::InferTermId,
     method_sym: fcu::SymId,
 ) -> Option<DeclId> {
+    resolve_trait_member(exec, elab, recv_inf, method_sym, None)
+        .ok()
+        .flatten()
+}
+
+fn ambiguous_trait_member(
+    elab: &mut UnitElab<'_, '_, '_>,
+    method_sym: fcu::SymId,
+    span: SourceSpan,
+    winners: &[DeclId],
+) -> ElabError {
+    let mut names: Vec<_> = winners
+        .iter()
+        .filter_map(|&id| elab.pt.fcu.decls.meta(id))
+        .map(|meta| elab.pool().sym_str(meta.name))
+        .collect();
+    names.sort_unstable();
+    let message = format!(
+        "ambiguous trait member `{}` from {}: select an explicit trait view",
+        elab.pool().sym_str(method_sym),
+        names.join(", ")
+    );
+    ElabError::Failed(elab.emit_error(span, Some(2266), message))
+}
+
+// A rigid receiver can have lexical evidence without a concrete impl.
+// Multiple paths to the same inherited declaration are a single source.
+fn lexical_trait_member(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    receiver: TermId,
+    method_sym: fcu::SymId,
+    span: SourceSpan,
+) -> ElabResult<Option<DeclId>> {
+    let Ok(sig) = elab.pt.ensure_decl_sig(elab.owner_decl, exec).copied() else {
+        return Ok(None);
+    };
+    let rigids: SmallVec<[TermId; 8]> = elab.clause_scope.iter().map(|c| c.2).collect();
+    let mut members = SmallVec::<[DeclId; 2]>::new();
+    let mut sources = SmallVec::<[DeclId; 2]>::new();
+    for cap in fcu_tyres::decode_clauses(elab.pool(), sig.capabilities) {
+        let fcu_tyres::ClauseItem::TraitBound {
+            subject, trait_id, ..
+        } = cap
+        else {
+            continue;
+        };
+        let ty = if rigids.is_empty() {
+            subject
+        } else {
+            subst_term(elab.pool(), elab.tid(), subject, 0, &rigids)
+        };
+        if ty != receiver {
+            continue;
+        }
+        for (source, member) in trait_member_sources(exec, elab.pt, trait_id, method_sym) {
+            if !members.contains(&member) {
+                members.push(member);
+                sources.push(source);
+            }
+        }
+    }
+    if members.len() > 1 {
+        return Err(ambiguous_trait_member(elab, method_sym, span, &sources));
+    }
+    Ok(members.first().copied())
+}
+
+fn resolve_trait_member(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    recv_inf: semantic_pool::InferTermId,
+    method_sym: fcu::SymId,
+    projection: Option<(TermId, SourceSpan)>,
+) -> ElabResult<Option<DeclId>> {
     // Collect ONLY candidate traits that declare a member named `method_sym`, preserving
     // lexical priority (`owner_sig.capabilities` -> current module chain -> all exported traits).
     let mut traits: SmallVec<[DeclId; 8]> = SmallVec::new();
@@ -30155,7 +30229,7 @@ pub(crate) fn find_trait_method_for_receiver(
         }
     }
     if traits.is_empty() {
-        return None;
+        return Ok(None);
     }
     let phase = if elab.modal.contains(UnitModalFlags::IN_COMPTIME) {
         QueryPhase::Comptime
@@ -30164,154 +30238,208 @@ pub(crate) fn find_trait_method_for_receiver(
     };
     let caps = build_lexical_capability_env(exec, elab, phase);
 
-    for trait_id in traits {
-        let Ok(tr_hdr) = elab.pt.ensure_trait_header(trait_id, exec) else {
+    // Protocol probes do not select a source for an unqualified projection.
+    let Some((receiver, span)) = projection else {
+        return Ok(traits.into_iter().find_map(|id| {
+            probe_trait_member(exec, elab, recv_inf, method_sym, id, phase, &caps)
+        }));
+    };
+    if traits.len() == 1 {
+        return Ok(probe_trait_member(
+            exec, elab, recv_inf, method_sym, traits[0], phase, &caps,
+        ));
+    }
+
+    // Source priority is independent of registry and import order. Each
+    // candidate gets the same inference state. Replay only a unique winner.
+    let mut best = (false, false);
+    let mut winners = SmallVec::<[DeclId; 2]>::new();
+    for id in traits {
+        let priority = (
+            phase == QueryPhase::Comptime && fcu_tyres::is_pure_comptime_trait(elab.pt, id),
+            caps.assumptions()
+                .iter()
+                .any(|goal| goal.trait_id == id && goal.subject.core == receiver),
+        );
+        if priority < best {
             continue;
-        };
-        let tr_params = decode_param_decls(elab.pool(), tr_hdr.type_params);
-        let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls);
-        let mut world = FcuPtcWorld::new(elab.pt.fcu);
-        let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
-        let mut budget = TyBudget::default();
-        // First try 0 trait args (covers non-parameterized traits AND traits with defaulted
-        // params like `Eq where .Rhs = Self` where `impl Eq for T` has 0 explicit trait args).
-        let mut used_fresh_trait_args = false;
-        let mut sel = select_impl_driving(
+        }
+        let cp = elab.inf.checkpoint();
+        let found = probe_trait_member(exec, elab, recv_inf, method_sym, id, phase, &caps);
+        elab.inf.rollback(cp);
+        if found.is_none() {
+            continue;
+        }
+        if priority > best {
+            winners.clear();
+            best = priority;
+        }
+        winners.push(id);
+    }
+    match winners.as_slice() {
+        [] => Ok(None),
+        [id] => Ok(probe_trait_member(
+            exec, elab, recv_inf, method_sym, *id, phase, &caps,
+        )),
+        _ => Err(ambiguous_trait_member(elab, method_sym, span, &winners)),
+    }
+}
+
+fn probe_trait_member(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    recv_inf: semantic_pool::InferTermId,
+    method_sym: fcu::SymId,
+    trait_id: DeclId,
+    phase: QueryPhase,
+    caps: &CapabilityEnv,
+) -> Option<DeclId> {
+    let Ok(tr_hdr) = elab.pt.ensure_trait_header(trait_id, exec) else {
+        return None;
+    };
+    let tr_params = decode_param_decls(elab.pool(), tr_hdr.type_params);
+    let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls);
+    let mut world = FcuPtcWorld::new(elab.pt.fcu);
+    let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
+    let mut budget = TyBudget::default();
+    // First try 0 trait args (covers non-parameterized traits AND traits with defaulted
+    // params like `Eq where .Rhs = Self` where `impl Eq for T` has 0 explicit trait args).
+    let mut used_fresh_trait_args = false;
+    let mut sel = select_impl_driving(
+        elab.pt,
+        exec,
+        &mut elab.inf,
+        &qctx,
+        caps,
+        trait_id,
+        recv_inf,
+        &[],
+        phase,
+        &mut ptc_adapter,
+        &mut budget,
+    );
+    if matches!(sel, ImplSelection::NotFound) && !tr_params.is_empty() {
+        // Parameterized traits with required trait args (`ErrorResultOps<T, E>`,
+        // `OptionalOps<T>`, etc.): retry with fresh inference metas for each trait param.
+        let mut query_trait_args: SmallVec<[semantic_pool::InferTermId; 4]> =
+            SmallVec::with_capacity(tr_params.len());
+        for pd in &tr_params {
+            let m = elab.fresh_meta(pd.sort, false);
+            query_trait_args.push(elab.inf.meta_term(m));
+        }
+        let qctx2 = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls);
+        let mut world2 = FcuPtcWorld::new(elab.pt.fcu);
+        let mut ptc_adapter2 = FcuPtcAdapter::new(&elab.ptc, &mut world2, elab.tid());
+        let mut budget2 = TyBudget::default();
+        sel = select_impl_driving(
             elab.pt,
             exec,
             &mut elab.inf,
-            &qctx,
-            &caps,
+            &qctx2,
+            caps,
             trait_id,
             recv_inf,
-            &[],
+            &query_trait_args,
             phase,
-            &mut ptc_adapter,
-            &mut budget,
+            &mut ptc_adapter2,
+            &mut budget2,
         );
-        if matches!(sel, ImplSelection::NotFound) && !tr_params.is_empty() {
-            // Parameterized traits with required trait args (`ErrorResultOps<T, E>`,
-            // `OptionalOps<T>`, etc.): retry with fresh inference metas for each trait param.
-            let mut query_trait_args: SmallVec<[semantic_pool::InferTermId; 4]> =
-                SmallVec::with_capacity(tr_params.len());
-            for pd in &tr_params {
-                let m = elab.fresh_meta(pd.sort, false);
-                query_trait_args.push(elab.inf.meta_term(m));
+        used_fresh_trait_args = true;
+    }
+    let selected_impl = match sel {
+        ImplSelection::Selected(s) => Some(s.impl_decl),
+        ImplSelection::Pending { .. } if used_fresh_trait_args => {
+            // Method-call syntax (`res.contains_err(...)`) leaves parameterized trait args
+            // (`ErrorResultOps<T, E>`, `OptionalOps<T>`, etc.) as unconstrained fresh metas,
+            // causing `select_impl_driving` to return `Pending` on those metas even when the
+            // receiver subject uniquely selects an impl. Match `hdr.subject` directly against
+            // `recv_inf` for phase-compatible candidates!
+            let head = fcu_tyres::type_head_key_of_infer(&elab.inf, elab.pool(), recv_inf);
+            let mut cands = elab.pt.fcu.impl_index.lookup_bucket(trait_id, head);
+            cands.extend(elab.local_impl_overlay.candidates(trait_id, head));
+            if cands.is_empty() {
+                cands = elab.pt.fcu.impl_index.lookup_blankets(trait_id);
             }
-            let qctx2 = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls);
-            let mut world2 = FcuPtcWorld::new(elab.pt.fcu);
-            let mut ptc_adapter2 = FcuPtcAdapter::new(&elab.ptc, &mut world2, elab.tid());
-            let mut budget2 = TyBudget::default();
-            sel = select_impl_driving(
-                elab.pt,
-                exec,
-                &mut elab.inf,
-                &qctx2,
-                &caps,
-                trait_id,
-                recv_inf,
-                &query_trait_args,
-                phase,
-                &mut ptc_adapter2,
-                &mut budget2,
-            );
-            used_fresh_trait_args = true;
-        }
-        let selected_impl = match sel {
-            ImplSelection::Selected(s) => Some(s.impl_decl),
-            ImplSelection::Pending { .. } if used_fresh_trait_args => {
-                // Method-call syntax (`res.contains_err(...)`) leaves parameterized trait args
-                // (`ErrorResultOps<T, E>`, `OptionalOps<T>`, etc.) as unconstrained fresh metas,
-                // causing `select_impl_driving` to return `Pending` on those metas even when the
-                // receiver subject uniquely selects an impl. Match `hdr.subject` directly against
-                // `recv_inf` for phase-compatible candidates!
-                let head = fcu_tyres::type_head_key_of_infer(&elab.inf, elab.pool(), recv_inf);
-                let mut cands = elab.pt.fcu.impl_index.lookup_bucket(trait_id, head);
-                cands.extend(elab.local_impl_overlay.candidates(trait_id, head));
-                if cands.is_empty() {
-                    cands = elab.pt.fcu.impl_index.lookup_blankets(trait_id);
-                }
-                let mut matched = None;
-                for impl_decl in cands {
-                    let Ok(hdr) = elab.pt.ensure_impl_header(impl_decl, exec) else {
-                        continue;
-                    };
-                    if !phase.satisfied_by(hdr.phase) {
-                        continue;
-                    }
-                    let impl_params = decode_param_decls(elab.pool(), hdr.type_params);
-                    let cp = elab.inf.checkpoint();
-                    let mut p_metas: SmallVec<[semantic_pool::InferTermId; 4]> =
-                        SmallVec::with_capacity(impl_params.len());
-                    for ip in &impl_params {
-                        let m = elab.fresh_meta(ip.sort, false);
-                        p_metas.push(elab.inf.meta_term(m));
-                    }
-                    let inst_subj = if p_metas.is_empty() {
-                        elab.inf.frozen(TypeRef::from_closed(hdr.subject))
-                    } else {
-                        elab.inf
-                            .instantiate(hdr.subject, fcu::RuntimeEnvId::EMPTY, &p_metas)
-                    };
-                    let pool = elab.pool();
-                    let tid = elab.tid();
-                    let mut w2 = FcuPtcWorld::new(elab.pt.fcu);
-                    let mut p2 = FcuPtcAdapter::new(&elab.ptc, &mut w2, tid);
-                    let mut b2 = TyBudget::default();
-                    let ok = unify_with_ptc(
-                        &mut elab.inf,
-                        pool,
-                        tid,
-                        inst_subj,
-                        recv_inf,
-                        &mut p2,
-                        UnifyOptions::default(),
-                        &mut b2,
-                    )
-                    .is_ok();
-                    elab.inf.rollback(cp);
-                    if ok {
-                        matched = Some(impl_decl);
-                        break;
-                    }
-                }
-                matched
-            }
-            _ => None,
-        };
-        if let Some(impl_decl) = selected_impl {
-            if let Ok(hdr) = elab.pt.ensure_impl_header(impl_decl, exec) {
-                // Do NOT let an unconstrained blanket `impl Trait for T` steal a `*T` pointer
-                // receiver before the auto-deref loop gets a chance to check specific `impl Trait for T`
-                // on the pointee `T` (e.g. `(*i64).encode_json` must select `impl JsonEncode for i64`
-                // rather than the blanket `impl JsonEncode for T where T :- Serialize`)!
-                if fcu_tyres::type_head_key_of_infer(&elab.inf, elab.pool(), recv_inf)
-                    == fcu::TypeHeadKey::pointer()
-                    && matches!(
-                        elab.pool().view(hdr.subject),
-                        TermData::Bound { index: 0, .. }
-                    )
-                {
+            let mut matched = None;
+            for impl_decl in cands {
+                let Ok(hdr) = elab.pt.ensure_impl_header(impl_decl, exec) else {
+                    continue;
+                };
+                if !phase.satisfied_by(hdr.phase) {
                     continue;
                 }
-                let methods = decode_decl_slice(elab.pool(), hdr.methods);
-                for m_decl in methods
-                    .into_iter()
-                    .chain(decode_decl_slice(elab.pool(), hdr.assoc_recipes))
-                {
-                    if let Some(meta) = elab.pt.fcu.decls.meta(m_decl) {
-                        if meta.name == method_sym {
-                            return Some(m_decl);
-                        }
-                    }
+                let impl_params = decode_param_decls(elab.pool(), hdr.type_params);
+                let cp = elab.inf.checkpoint();
+                let mut p_metas: SmallVec<[semantic_pool::InferTermId; 4]> =
+                    SmallVec::with_capacity(impl_params.len());
+                for ip in &impl_params {
+                    let m = elab.fresh_meta(ip.sort, false);
+                    p_metas.push(elab.inf.meta_term(m));
+                }
+                let inst_subj = if p_metas.is_empty() {
+                    elab.inf.frozen(TypeRef::from_closed(hdr.subject))
+                } else {
+                    elab.inf
+                        .instantiate(hdr.subject, fcu::RuntimeEnvId::EMPTY, &p_metas)
+                };
+                let pool = elab.pool();
+                let tid = elab.tid();
+                let mut w2 = FcuPtcWorld::new(elab.pt.fcu);
+                let mut p2 = FcuPtcAdapter::new(&elab.ptc, &mut w2, tid);
+                let mut b2 = TyBudget::default();
+                let ok = unify_with_ptc(
+                    &mut elab.inf,
+                    pool,
+                    tid,
+                    inst_subj,
+                    recv_inf,
+                    &mut p2,
+                    UnifyOptions::default(),
+                    &mut b2,
+                )
+                .is_ok();
+                elab.inf.rollback(cp);
+                if ok {
+                    matched = Some(impl_decl);
+                    break;
                 }
             }
-            // Fall back to default trait method when the selected impl inherits it.
-            for m_decl in decode_decl_slice(elab.pool(), tr_hdr.members) {
+            matched
+        }
+        _ => None,
+    };
+    if let Some(impl_decl) = selected_impl {
+        if let Ok(hdr) = elab.pt.ensure_impl_header(impl_decl, exec) {
+            // Do NOT let an unconstrained blanket `impl Trait for T` steal a `*T` pointer
+            // receiver before the auto-deref loop gets a chance to check specific `impl Trait for T`
+            // on the pointee `T` (e.g. `(*i64).encode_json` must select `impl JsonEncode for i64`
+            // rather than the blanket `impl JsonEncode for T where T :- Serialize`)!
+            if fcu_tyres::type_head_key_of_infer(&elab.inf, elab.pool(), recv_inf)
+                == fcu::TypeHeadKey::pointer()
+                && matches!(
+                    elab.pool().view(hdr.subject),
+                    TermData::Bound { index: 0, .. }
+                )
+            {
+                return None;
+            }
+            let methods = decode_decl_slice(elab.pool(), hdr.methods);
+            for m_decl in methods
+                .into_iter()
+                .chain(decode_decl_slice(elab.pool(), hdr.assoc_recipes))
+            {
                 if let Some(meta) = elab.pt.fcu.decls.meta(m_decl) {
                     if meta.name == method_sym {
                         return Some(m_decl);
                     }
+                }
+            }
+        }
+        // Fall back to default trait method when the selected impl inherits it.
+        for m_decl in decode_decl_slice(elab.pool(), tr_hdr.members) {
+            if let Some(meta) = elab.pt.fcu.decls.meta(m_decl) {
+                if meta.name == method_sym {
+                    return Some(m_decl);
                 }
             }
         }
@@ -30673,15 +30801,7 @@ fn argument_identity(elab: &UnitElab<'_, '_, '_>, ir_expr: ExprId) -> Option<Typ
     }
 }
 
-/// A quote names a fixed environment, not a future read of a reassignable
-/// slot. Taking a slot's address fixes its location without reading its value.
-/// Check at the point that still knows the source path: a RuntimeAtom alone
-/// cannot distinguish the two operations.
-fn checked_quote_local(
-    elab: &mut UnitElab<'_, '_, '_>,
-    file: &OwnedFileHir,
-    arg: OwnedExprId,
-) -> ElabResult<Option<LocalIdx>> {
+fn quote_path(file: &OwnedFileHir, arg: OwnedExprId) -> (OwnedExprId, bool) {
     let mut path = arg;
     loop {
         match file.expr(path).kind {
@@ -30700,10 +30820,22 @@ fn checked_quote_local(
             _ => break,
         }
     }
-    let (target, by_address) = match file.expr(path).kind {
+    match file.expr(path).kind {
         OwnedExprKind::Ref(inner) => (inner, true),
         _ => (path, false),
-    };
+    }
+}
+
+/// A quote names a fixed environment, not a future read of a reassignable
+/// slot. Taking a slot's address fixes its location without reading its value.
+/// Check at the point that still knows the source path: a RuntimeAtom alone
+/// cannot distinguish the two operations.
+fn checked_quote_local(
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    arg: OwnedExprId,
+) -> ElabResult<Option<LocalIdx>> {
+    let (target, by_address) = quote_path(file, arg);
     let span = file.expr(arg).span;
     let message = if let Some(loc) = lookup_local_from_expr(elab, file, target) {
         let slot = &elab.locals.slots[loc.index()];
@@ -32255,39 +32387,54 @@ pub(crate) fn is_closed_concrete_term_rec(
     }
 }
 
+// Supertraits are a conjunction. A diamond reaching the same declaration
+// is one source, but a different declaration is never a fallback by order.
+fn trait_member_sources(
+    exec: &FcuElabExecutor,
+    pt: &mut fcu::PerThread<'_>,
+    root: DeclId,
+    method_sym: fcu::SymId,
+) -> SmallVec<[(DeclId, DeclId); 2]> {
+    let mut result = SmallVec::new();
+    let mut pending: SmallVec<[DeclId; 8]> = smallvec::smallvec![root];
+    let mut seen = SmallVec::<[DeclId; 8]>::new();
+    while let Some(id) = pending.pop() {
+        if seen.contains(&id) {
+            continue;
+        }
+        seen.push(id);
+        let Ok(header) = pt.ensure_trait_header(id, exec).copied() else {
+            continue;
+        };
+        for decl in decode_decl_slice(&pt.fcu.pool, header.members) {
+            if pt
+                .fcu
+                .decls
+                .meta(decl)
+                .is_some_and(|m| m.name == method_sym)
+            {
+                result.push((id, decl));
+            }
+        }
+        for cap in fcu_tyres::decode_clauses(&pt.fcu.pool, header.super_capabilities) {
+            if let fcu_tyres::ClauseItem::TraitBound { trait_id, .. } = cap {
+                pending.push(trait_id);
+            }
+        }
+    }
+    result
+}
+
 fn find_member_in_trait_hierarchy(
     exec: &FcuElabExecutor,
     pt: &mut fcu::PerThread<'_>,
     trait_decl: DeclId,
     method_sym: fcu::SymId,
-    depth: u32,
 ) -> Option<DeclId> {
-    if depth > 8 {
-        return None;
+    match trait_member_sources(exec, pt, trait_decl, method_sym).as_slice() {
+        [(_, member)] => Some(*member),
+        _ => None,
     }
-    let hdr = *pt.ensure_trait_header(trait_decl, exec).ok()?;
-    let members = decode_decl_slice(&pt.fcu.pool, hdr.members);
-    for m_decl in members {
-        if pt
-            .fcu
-            .decls
-            .meta(m_decl)
-            .is_some_and(|m| m.name == method_sym)
-        {
-            return Some(m_decl);
-        }
-    }
-    let supers = fcu_tyres::decode_clauses(&pt.fcu.pool, hdr.super_capabilities);
-    for cap in supers {
-        if let fcu_tyres::ClauseItem::TraitBound { trait_id, .. } = cap {
-            if let Some(m) =
-                find_member_in_trait_hierarchy(exec, pt, trait_id, method_sym, depth + 1)
-            {
-                return Some(m);
-            }
-        }
-    }
-    None
 }
 
 /// Infer the concrete return type of a specialized gradual `Any`-returning open instance body,

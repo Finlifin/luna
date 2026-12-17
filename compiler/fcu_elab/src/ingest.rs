@@ -278,10 +278,6 @@ pub fn ingest_packages_into(
                     }
 
                     let mut c_abi_owners: FxHashSet<u32> = FxHashSet::default();
-                    let mut system_abi_owners: FxHashSet<u32> = FxHashSet::default();
-                    let mut stdcall_abi_owners: FxHashSet<u32> = FxHashSet::default();
-                    let mut win64_abi_owners: FxHashSet<u32> = FxHashSet::default();
-                    let mut sysv64_abi_owners: FxHashSet<u32> = FxHashSet::default();
                     let mut volatile_owners: FxHashSet<u32> = FxHashSet::default();
                     let mut direct_passing_owners: FxHashSet<u32> = FxHashSet::default();
                     for attr in &file_in.hir.definition_attributes {
@@ -298,18 +294,6 @@ pub fn ingest_packages_into(
                                 || s.contains("export_c")
                             {
                                 c_abi_owners.insert(def_ow.def_id.raw());
-                                if s.contains(".system") {
-                                    system_abi_owners.insert(def_ow.def_id.raw());
-                                }
-                                if s.contains(".stdcall") {
-                                    stdcall_abi_owners.insert(def_ow.def_id.raw());
-                                }
-                                if s.contains(".win64") {
-                                    win64_abi_owners.insert(def_ow.def_id.raw());
-                                }
-                                if s.contains(".sysv64") {
-                                    sysv64_abi_owners.insert(def_ow.def_id.raw());
-                                }
                             }
                             if s.contains("attrs.mem.volatile") || s.contains("attrs.volatile") {
                                 volatile_owners.insert(def_ow.def_id.raw());
@@ -410,28 +394,14 @@ pub fn ingest_packages_into(
                         {
                             flags |= DeclFlags::IS_LOCAL_IMPL;
                         }
-                        if c_abi_owners.contains(&ow.def_id.raw()) {
-                            flags |= DeclFlags::C_ABI;
-                        }
-                        if system_abi_owners.contains(&ow.def_id.raw()) {
-                            flags |= DeclFlags::SYSTEM_ABI;
-                        }
-                        if stdcall_abi_owners.contains(&ow.def_id.raw()) {
-                            flags |= DeclFlags::STDCALL_ABI;
-                        }
-                        if win64_abi_owners.contains(&ow.def_id.raw()) {
-                            flags |= DeclFlags::WIN64_ABI;
-                        }
-                        if sysv64_abi_owners.contains(&ow.def_id.raw()) {
-                            flags |= DeclFlags::SYSV64_ABI;
-                        }
-                        if flags.contains(DeclFlags::C_ABI)
-                            && let hir::ItemKind::FnDeclaration(fn_sig) = &item.kind
-                            && fn_sig.params.last().is_some_and(|p| {
-                                matches!(p.ty.kind, hir::common::TyParamKind::Varadic(..))
-                            })
+                        // Function conventions are determined by the evaluated
+                        // attribute object when the signature is published.
+                        if !matches!(
+                            item.kind,
+                            hir::ItemKind::Fn(..) | hir::ItemKind::FnDeclaration(_)
+                        ) && c_abi_owners.contains(&ow.def_id.raw())
                         {
-                            flags |= DeclFlags::C_VARIADIC;
+                            flags |= DeclFlags::C_ABI;
                         }
                         if volatile_owners.contains(&ow.def_id.raw()) {
                             flags |= DeclFlags::VOLATILE;
@@ -1524,6 +1494,9 @@ pub(crate) fn register_protocol_if_match(
         ("meta", "ComptimeIntoIterator", DeclKind::Trait) => {
             fcu.protocols.comptime_into_iterator_trait = Some(decl)
         }
+        ("builtin", "union_view", DeclKind::Function) => fcu.protocols.union_view = Some(decl),
+        ("builtin", "empty_view", DeclKind::Function) => fcu.protocols.empty_view = Some(decl),
+        ("builtin", "AsCell", DeclKind::Trait) => fcu.protocols.as_cell_trait = Some(decl),
         ("builtin", "Copy", DeclKind::Trait) => fcu.protocols.copy_trait = Some(decl),
         ("builtin", "Clone", DeclKind::Trait) => fcu.protocols.clone_trait = Some(decl),
         ("builtin", "Drop", DeclKind::Trait) => fcu.protocols.drop_trait = Some(decl),

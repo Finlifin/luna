@@ -124,7 +124,7 @@ fn impl_clauses(fcu: &Fcu, slice: fcu::ExtraSlice) -> Digest {
     node("clauses", &items)
 }
 
-fn layout(ty: &Phys) -> Digest {
+pub(crate) fn layout(ty: &Phys) -> Digest {
     match ty {
         Phys::Void => empty("void"),
         Phys::Int(w) => node("int", &[atom(w.to_string())]),

@@ -2873,7 +2873,7 @@ fn collect_primary_exported_fn_decls(
             .get(decl.0)
             .map(|s| s.attrs)
             .unwrap_or_else(fcu::DeclAttrBits::empty);
-        let is_exported = meta.flags.contains(DeclFlags::C_ABI)
+        let is_exported = attrs.function_flags(meta.flags).contains(DeclFlags::C_ABI)
             || attrs.contains(fcu::DeclAttrBits::EXPORT_C)
             || attrs.contains(fcu::DeclAttrBits::NO_MANGLE);
         if !is_exported {
@@ -3216,7 +3216,13 @@ fn lower_reachable_mono_units(
         ) {
             return Ok(None);
         }
-        if meta.flags.contains(DeclFlags::C_ABI)
+        let attrs = fcu
+            .decls
+            .sigs
+            .get(target_decl.0)
+            .map(|s| s.attrs)
+            .unwrap_or_default();
+        if attrs.function_flags(meta.flags).contains(DeclFlags::C_ABI)
             && !meta.flags.contains(DeclFlags::HAS_CASE_BODY)
             && exec
                 .with_decl_hir(fcu, target_decl, |_, item| {

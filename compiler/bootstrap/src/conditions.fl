@@ -1,0 +1,92 @@
+use body.Body;
+use specification.{entry_load, stable_source}
+use std.prelude.*;
+
+pub struct Case {
+    pos: usize,
+    condition: ?usize,
+    first: usize,
+    end: usize,
+    ambient: u32,
+}
+
+derive Clone, Copy for Case;
+
+pub struct Limit {
+    branch: Case,
+    active: Vec<bool>,
+    accesses: Vec<usize>,
+}
+
+fn same(body: *Body, value: usize, guard: *Body, index: usize) -> bool {
+    let id? = stable_source(body, value) else { return false; }
+    return false while body.types[id].* != guard.types[index].*;
+    (body.ops[id].*, guard.ops[index].*) match {
+        (.param(x, _), .param(y, _)) => x == y,
+        (.integer(x, _), .integer(y, _)) => x == y,
+        (.field_address(x, a, _, _), .field_address(y, b, _, _)) => a == b and same(body, x, guard, y),
+        (.deref(x, _), .deref(y, _)) => entry_load(body, id) and same(body, x, guard, y),
+        (.compare(p, a, b), .compare(q, x, y)) => p == q and same(body, a, guard, x) and same(body, b, guard, y),
+        (.add(a, b), .add(x, y)) => same(body, a, guard, x) and same(body, b, guard, y),
+        (.sub(a, b), .sub(x, y)) => same(body, a, guard, x) and same(body, b, guard, y),
+        (.mul(a, b), .mul(x, y)) => same(body, a, guard, x) and same(body, b, guard, y),
+        _ => false,
+    }
+}
+
+-- Earlier guards are false, the selected guard is true. An empty
+-- expression denotes else. Unknown tests keep both edges feasible.
+fn truth(body: *Body, value: usize, guards: Slice<Body>) -> ?bool {
+    let source? = stable_source(body, value) else { return null; }
+    body.ops[source].* match {
+        .boolean(flag) => return flag,
+        _ => {},
+    }
+    for i in 0usize..guards.len() {
+        let guard = guards[i];
+        continue while guard.ops.is_empty();
+        return i + 1usize == guards.len() while same(body, source, guard, guard.ops.len() - 1usize);
+    }
+    null
+}
+
+impl Limit {
+    pub fn new(body: *Body, branch: Case, guards: Slice<Body>) -> Self {
+        let active = Vec<bool>.new();
+        for i in 0usize..body.ops.len() {
+            active.push(false);
+        }
+        let seen = Vec<bool>.new();
+        for i in 0usize..body.blocks.len() {
+            seen.push(false);
+        }
+        let work = Vec<usize>.new();
+        if not body.blocks.is_empty() {
+            work.push(0usize);
+        }
+        while true {
+            let id? = work.pop() else { break; }
+            continue while seen[id].*;
+            seen[id].* = true;
+            let block = body.blocks[id].*;
+            let end = if id + 1usize < body.blocks.len() { body.blocks[id + 1usize].first.* } else { body.ops.len() }
+            for j in block.first..end {
+                active[j].* = true;
+            }
+            block.exit match {
+                .branch(value, yes, no)? => {
+                    let fact = truth(body, value, guards);
+                    if fact != false {
+                        work.push(yes);
+                    }
+                    if fact != true {
+                        work.push(no);
+                    }
+                },
+                .jump(next)? => work.push(next),
+                _ => {},
+            }
+        }
+        Limit { branch: branch, active: active, accesses: Vec<usize>.new() }
+    }
+}

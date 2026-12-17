@@ -358,6 +358,27 @@ impl BigIntData {
         }
     }
 
+    /// Check mathematical magnitude before conversion to a machine integer.
+    pub fn fits_integer(&self, signed: bool, width: u32) -> bool {
+        let limbs = trim_zero_limbs(&self.limbs);
+        let Some((&high, rest)) = limbs.split_last() else {
+            return true;
+        };
+        if self.negative && !signed {
+            return false;
+        }
+        let bits = rest.len() * 32 + (32 - high.leading_zeros()) as usize;
+        if !signed {
+            return bits <= width as usize;
+        }
+        // The one extra negative value is exactly -2^(width - 1).
+        bits < width as usize
+            || (self.negative
+                && bits == width as usize
+                && high.is_power_of_two()
+                && rest.iter().all(|&x| x == 0))
+    }
+
     /// Try converting this integer to an `i32` (for the zero-extra `ValIntI32` fast path).
     pub fn to_i32(&self) -> Option<i32> {
         let trimmed = trim_zero_limbs(&self.limbs);

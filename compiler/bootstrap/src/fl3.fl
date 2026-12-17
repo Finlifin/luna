@@ -1,0 +1,1020 @@
+use body.{IntegerKind, ValueType}
+use crypto_hash.Sha256;
+use frontend.Program;
+use lexer.identifier;
+use manifest.Package;
+use mono;
+use namespace.{Argument, Namespace, Origin}
+use sources.Source;
+use std.prelude.*;
+
+pub typealias Digest = Array<u8, 32>;
+
+fn byte(h: *Sha256, value: u8) {
+    let buf: Array<u8, 1> = [value];
+    h.update(buf.as_slice());
+}
+
+fn length(h: *Sha256, size: usize) {
+    var n = size;
+    while n >= 128usize {
+        byte(h, (n % 128usize).as(u8) + 128u8);
+        n = n / 128usize;
+    }
+    byte(h, n.as(u8));
+}
+
+fn atom(text: str) -> Digest {
+    let h = Sha256.new();
+    byte(h.ref, 0u8);
+    length(h.ref, text.len());
+    h.update_str(text);
+    h.finalize()
+}
+
+fn header(tag: str, count: usize) -> Sha256 {
+    let h = Sha256.new();
+    byte(h.ref, 1u8);
+    length(h.ref, tag.len());
+    h.update_str(tag);
+    length(h.ref, count);
+    h
+}
+
+fn unit(tag: str) -> Digest = header(tag, 0usize).finalize();
+
+fn node(tag: str, children: Array<Digest, N>) -> Digest where N: usize {
+    let h = header(tag, N);
+    for i in 0usize..N {
+        h.update(children[i].as_slice());
+    }
+    h.finalize()
+}
+
+-- Canonical inline terms use the semantic pool's fixed-seed word hash.
+fn mix(x: u64) -> u64 {
+    let a = builtin.math.bit_xor(x, x.wrapping_shr(30u32)).wrapping_mul(0xbf58476d1ce4e5b9u64);
+    let b = builtin.math.bit_xor(a, a.wrapping_shr(27u32)).wrapping_mul(0x94d049bb133111ebu64);
+    builtin.math.bit_xor(b, b.wrapping_shr(31u32))
+}
+
+fn fold(a: u64, b: u64) -> u64 {
+    let (low, high) = a.widening_mul(b);
+    builtin.math.bit_xor(low, high)
+}
+
+fn inline_term(tag: u8, data: u32) -> Digest {
+    let h = Sha256.new();
+    primitive(h.ref, tag, data);
+    h.finalize()
+}
+
+fn primitive(h: *Sha256, tag: u8, data: u32) {
+    pool_term(h, tag, [data]);
+}
+
+fn pool_term(h: *Sha256, tag: u8, words: Array<u32, N>) where N: usize {
+    let s0 = 0x2d358dccaa6c78a5u64;
+    let s1 = 0x8bb84b93962eacc9u64;
+    let s2 = 0x4b33a62ed433d4a3u64;
+    let s3 = 0x4d5a2da51de1aa47u64;
+    let domain = 0x5445524d0001u64;
+    let seed = builtin.math.bit_xor(0x9e3779b97f4a7c15u64, mix(builtin.math.bit_xor(domain, s0)));
+    var state = fold(builtin.math.bit_xor(seed, s1.wrapping_add(tag.as(u64))), builtin.math.bit_xor(s2, 1u64));
+    for i in 0usize..N {
+        state = fold(builtin.math.bit_xor(state, s1.wrapping_add(words[i].*.as(u64))), builtin.math.bit_xor(s2, i.as(u64) + 2u64));
+    }
+    let stable = fold(builtin.math.bit_xor(state, s3), builtin.math.bit_xor(N.as(u64) + 1u64, s0));
+    byte(h, 1u8);
+    let bytes = stable.to_le_bytes();
+    h.update(bytes.as_slice());
+}
+
+fn canonical_text(h: *Sha256, text: str) {
+    let size = text.len().as(u64).to_le_bytes();
+    h.update(size.as_slice());
+    h.update_str(text);
+}
+
+-- Arguments are concatenated into the canonical term stream, not hashed
+-- independently. Each nominal head uses its own declaration owner.
+pub fn representation(scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, id: usize, physical: Digest) -> Digest {
+    let h = Sha256.new();
+    nominal_term(h.ref, scope, files, packages, id);
+    node("repr", [h.finalize(), physical])
+}
+
+fn declaration(
+    h: *Sha256,
+    scope: *Namespace,
+    files: Slice<Source>,
+    packages: Slice<Package>,
+    owner: usize,
+    name: str,
+    kind: u8,
+    .parent: ?usize = null,
+    .interface: ?usize = null,
+    .group: ?usize = null,
+) {
+    let file = files[owner];
+    let package = packages[file.unit.*];
+    let pkg = package.name.as_str();
+    let version = package.version.as_str();
+    let path = file.path.as_str();
+    byte(h, 3u8); -- package-qualified declaration
+    canonical_text(h, pkg);
+    canonical_text(h, version);
+    var count = 0u32;
+    if not path.is_empty() {
+        for part in path.split(".") {
+            count += 1u32;
+        }
+    }
+    let n = count.to_le_bytes();
+    h.update(n.as_slice());
+    if count != 0u32 {
+        for part in path.split(".") {
+            canonical_text(h, part);
+        }
+    }
+    byte(h, 1u8);
+    byte(h, kind);
+    canonical_text(h, name);
+    parent match {
+        id? => {
+            let decl = scope.templates[id];
+            byte(h, 1u8);
+            byte(h, decl.kind());
+            canonical_text(h, decl.name.as_str());
+        },
+        null => {},
+    }
+    group match {
+        id? => {
+            byte(h, 1u8);
+            byte(h, 13u8);
+            canonical_text(h, scope.groups[id].name.as_str());
+        },
+        null => {},
+    }
+    interface match {
+        id? => {
+            byte(h, 1u8);
+            byte(h, 7u8);
+            canonical_text(h, scope.interfaces[id].name.as_str());
+        },
+        null => {},
+    }
+    byte(h, 0u8);
+}
+
+fn nominal_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, id: usize) {
+    let args = scope.definitions[id].args;
+    let kind = scope.definitions[id].origin.*;
+    if kind.callable() {
+        let .function(is_pure, is_unsafe, row) = kind else { std.process.abort(); }
+        if is_unsafe {
+            byte(h, 54u8);
+        }
+        if is_pure {
+            byte(h, 29u8);
+        }
+        byte(h, 28u8);
+        let n = args.len() - 1usize;
+        let count = n.as(u32).to_le_bytes();
+        h.update(count.as_slice());
+        for i in 0usize..n {
+            byte(h, 2u8); -- Runtime sort
+            type_term(h, scope, files, packages, args[i].*);
+        }
+        row match {
+            id? => effect_prefix(h, scope, files, packages, id),
+            null => {},
+        }
+        type_term(h, scope, files, packages, args[n].*);
+        return;
+    }
+    if scope.definitions[id].origin.* == Origin.product {
+        let fields = scope.definitions[id].fields;
+        byte(h, 12u8);
+        let count = fields.len().as(u32).to_le_bytes();
+        h.update(count.as_slice());
+        for i in 0usize..fields.len() {
+            type_term(h, scope, files, packages, fields[i].*);
+        }
+        return;
+    }
+    if scope.definitions[id].origin.* == Origin.fallible {
+        byte(h, 16u8);
+        let order = ordered_members(scope, files, packages, id, false);
+        let count = order.len().as(u32).to_le_bytes();
+        h.update(count.as_slice());
+        for i in 0usize..order.len() {
+            h.update(order[i].hash.as_slice());
+        }
+        type_term(h, scope, files, packages, args[0usize].*);
+        return;
+    }
+    if scope.definitions[id].origin.* == Origin.pointer {
+        byte(h, 13u8);
+        type_term(h, scope, files, packages, args[0usize].*);
+        return;
+    }
+    if scope.definitions[id].origin.* == Origin.optional {
+        byte(h, 14u8);
+        type_term(h, scope, files, packages, args[0usize].*);
+        return;
+    }
+    let decl = scope.declaration(id);
+    let nf = decl.storage.* != namespace.Storage.ordinary;
+    byte(h, if nf { 11u8 } else { 10u8 });
+    declaration(h, scope, files, packages, decl.owner.*, decl.name.as_str(), decl.kind());
+    if nf {
+        byte(h, 0u8);
+    }
+    let actual = scope.definitions[id].arguments;
+    let count = actual.len().as(u32).to_le_bytes();
+    h.update(count.as_slice());
+    for i in 0usize..actual.len() {
+        actual[i].* match {
+            .runtime(.hole(index), _) => primitive(h, 36u8, 131072u32 + index.as(u32)),
+            .runtime(_, _) => primitive(h, 36u8, 131072u32 + i.as(u32)),
+            value => argument_term(h, scope, files, packages, value),
+        }
+    }
+}
+
+fn argument_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, value: Argument) {
+    value match {
+        .text(id) => {
+            byte(h, 21u8);
+            canonical_text(h, scope.texts[id].as_str());
+        },
+        .symbol(owner, pos) => {
+            var p = pos;
+            byte(h, 20u8);
+            canonical_text(h, identifier(files[owner].input(), p.ref));
+        },
+        .global(id, ty) => {
+            let item = scope.constants[id].*.unwrap();
+            var p = item.name;
+            let name = identifier(files[item.owner].input(), p.ref);
+            byte(h, 31u8);
+            byte(h, 3u8);
+            declaration(h, scope, files, packages, item.owner, name, 11u8, .parent = item.parent);
+            type_term(h, scope, files, packages, ty);
+        },
+        .runtime(.hole(index), _) => primitive(h, 36u8, 131072u32 + index.as(u32)),
+        .runtime(_, _) => std.process.abort(),
+        .environment(
+            context,
+        ) =>
+            context match {
+                (header, slot)? => bound(h, slot, 1u32),
+                null => {
+                    byte(h, 36u8);
+                    let size = 0u32.to_le_bytes();
+                    h.update(size.as_slice());
+                },
+            },
+        .abstract_quote(_, slot) => bound(h, slot, 2u32),
+        .variable(_, slot, .pointer(_)) => bound(h, slot, 2u32),
+        .variable(_, slot, _) => bound(h, slot, 1u32),
+        .type_value(ty) => type_term(h, scope, files, packages, ty),
+        .boolean(b) => primitive(h, 46u8, b.as(u32)),
+        .integer(n, negative) => integer_term(h, n, negative),
+    }
+}
+
+fn integer_term(h: *Sha256, value: u64, negative: bool) {
+    let sign = if negative { 2147483648u32 } else { 0u32 }
+    let lo = value.as(u32);
+    let hi = value.wrapping_shr(32u32).as(u32);
+    if hi != 0u32 {
+        pool_term(h, 53u8, [sign + 2u32, lo, hi]);
+    } else if lo > 2147483647u32 + negative.as(u32) {
+        pool_term(h, 53u8, [sign + 1u32, lo]);
+    } else {
+        primitive(h, 52u8, if negative { 0u32.wrapping_sub(lo) } else { lo });
+    }
+}
+
+pub fn constant(value: mono.Operand, strings: Slice<String>, ty: ValueType) -> Digest {
+    let h = Sha256.new();
+    value match {
+        .runtime(_) => std.process.abort(),
+        .boolean(b) => primitive(h.ref, 46u8, b.as(u32)),
+        .integer(bits) => {
+            -- Signed inputs are sign-extended to the full operand width.
+            -- Symbol identity hashes the mathematical value.
+            let kind? = ty.integer_kind() else { std.process.abort(); }
+            let negative = kind.signed() and bits > 9223372036854775807u64;
+            integer_term(h.ref, if negative { 0u64.wrapping_sub(bits) } else { bits }, negative);
+        },
+        .text(index) => {
+            byte(h.ref, 21u8);
+            canonical_text(h.ref, strings[index].as_str());
+        },
+    }
+    h.finalize()
+}
+
+-- Fixed primitive IDs from semantic_pool::Primitive.
+fn integer_id(kind: IntegerKind) -> u32 {
+    kind match {
+        .signed8 => 14u32,
+        .signed16 => 15u32,
+        .signed32 => 16u32,
+        .signed64 => 17u32,
+        .unsigned8 => 19u32,
+        .unsigned16 => 20u32,
+        .unsigned32 => 21u32,
+        .unsigned64 => 22u32,
+        .signed_size => 24u32,
+        .unsigned_size => 25u32,
+    }
+}
+
+pub fn argument(scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, value: Argument) -> Digest {
+    let h = Sha256.new();
+    argument_term(h.ref, scope, files, packages, value);
+    h.finalize()
+}
+
+fn type_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, ty: ValueType) {
+    ty match {
+        .contextual(_) => std.process.abort(),
+        .deferred(_) => std.process.abort(),
+        .associated(_, _, _) => std.process.abort(),
+        .unresolved_null => std.process.abort(),
+        .variable(_, slot) => bound(h, slot, 0u32),
+        .product(child) => nominal_term(h, scope, files, packages, child),
+        .fallible(child) => nominal_term(h, scope, files, packages, child),
+        .function(child) => nominal_term(h, scope, files, packages, child),
+        .pointer(child) => nominal_term(h, scope, files, packages, child),
+        .optional(child) => nominal_term(h, scope, files, packages, child),
+        .nominal(child) => nominal_term(h, scope, files, packages, child),
+        .unit => primitive(h, 0u8, 9u32),
+        .integer(kind) => primitive(h, 0u8, integer_id(kind)),
+        .boolean => primitive(h, 0u8, 2u32),
+        .text => primitive(h, 0u8, 4u32),
+    }
+}
+
+struct Member {
+    index: usize,
+    hash: Digest,
+}
+
+derive Clone, Copy for Member;
+
+-- Type terms sort member digests as bytes. The runtime tag ABI sorts
+-- four little-endian words, starting with the low word of the digest.
+fn before(a: *Digest, b: *Digest, words: bool) -> bool {
+    for i in 0usize..32usize {
+        let j = if words { i / 8usize * 8usize + (7usize - i % 8usize) } else { i }
+        return a[j].* < b[j].* while a[j].* != b[j].*;
+    }
+    false
+}
+
+fn ordered_members(scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, id: usize, words: bool) -> Vec<Member> {
+    let args = scope.definitions[id].args;
+    let order = Vec<Member>.new();
+    for i in 1usize..args.len() {
+        let h = Sha256.new();
+        type_term(h.ref, scope, files, packages, args[i].*);
+        let member = Member { index: i, hash: h.finalize() }
+        var j = order.len();
+        order.push(member);
+        while j > 0usize and before(member.hash.ref, order[j - 1usize].hash, words) {
+            order[j].* = order[j - 1usize].*;
+            j -= 1usize;
+        }
+        order[j].* = member;
+    }
+    order
+}
+
+pub fn error_tags(scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, id: usize) -> Vec<u64> {
+    let order = ordered_members(scope, files, packages, id, true);
+    let tags = Vec<u64>.new();
+    tags.push(0u64);
+    for i in 0usize..order.len() {
+        tags.push(0u64);
+    }
+    for i in 0usize..order.len() {
+        tags[order[i].index.*].* = i.as(u64) + 1u64;
+    }
+    tags
+}
+
+pub fn error_row(scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, id: usize) -> Digest {
+    let order = ordered_members(scope, files, packages, id, true);
+    return order[0usize].hash.* while order.len() == 1usize;
+    let h = Sha256.new();
+    byte(h.ref, 12u8);
+    let count = order.len().as(u32).to_le_bytes();
+    h.update(count.as_slice());
+    for i in 0usize..order.len() {
+        type_term(h.ref, scope, files, packages, scope.definitions[id].args[order[i].index.*].*);
+    }
+    h.finalize()
+}
+
+pub fn union_layout(tag: u32, width: u32, count: u64) -> Digest {
+    let length = std.fmt.format("{}", count);
+    node("struct", [tag_layout(tag), node("array", [atom(length.as_str()), tag_layout(width)])])
+}
+
+pub fn pointer_layout() -> Digest = unit("ptr");
+
+pub fn tag_layout(width: u32) -> Digest {
+    let bits = std.fmt.format("{}", width);
+    node("int", [atom(bits.as_str())])
+}
+
+fn text_layout() -> Digest {
+    let width = inline if build.target.is_64_bit() { "64" } else { "32" }
+    node("struct", [unit("ptr"), node("int", [atom(width)])])
+}
+
+pub fn sequence(vector: bool, length: u64, element: Digest) -> Digest {
+    node(if vector { "vec" } else { "array" }, [atom(std.fmt.format("{}", length).as_str()), element])
+}
+
+pub fn structure(fields: Slice<ValueType>, layouts: Slice<?Digest>) -> Digest {
+    let h = header("struct", fields.len());
+    for i in 0usize..fields.len() {
+        let field = physical(fields[i].*, layouts);
+        h.update(field.as_slice());
+    }
+    h.finalize()
+}
+
+pub fn physical(ty: ValueType, layouts: Slice<?Digest>) -> Digest {
+    ty match {
+        .contextual(_) => std.process.abort(),
+        .deferred(_) => std.process.abort(),
+        .associated(_, _, _) => std.process.abort(),
+        .unresolved_null => std.process.abort(),
+        .variable(_, _) => std.process.abort(),
+        .product(id) => layouts[id].*.unwrap(),
+        .fallible(id) => layouts[id].*.unwrap(),
+        .function(_) => unit("fnptr"),
+        .pointer(_) => unit("ptr"),
+        .optional(id) => layouts[id].*.unwrap(),
+        .nominal(id) => layouts[id].*.unwrap(),
+        .boolean => tag_layout(1u32),
+        .unit => unit("struct"),
+        .integer(kind) => tag_layout(kind.width()),
+        .text => text_layout(),
+    }
+}
+
+fn direct(ty: ValueType, nominal: Slice<?Digest>) -> Digest {
+    let repr = ty match {
+        .contextual(_) => std.process.abort(),
+        .deferred(_) => std.process.abort(),
+        .associated(_, _, _) => std.process.abort(),
+        .unresolved_null => std.process.abort(),
+        .variable(_, _) => std.process.abort(),
+        .product(id) => nominal[id].*.unwrap(),
+        .fallible(id) => nominal[id].*.unwrap(),
+        .function(id) => nominal[id].*.unwrap(),
+        .pointer(id) => nominal[id].*.unwrap(),
+        .optional(id) => nominal[id].*.unwrap(),
+        .nominal(id) => nominal[id].*.unwrap(),
+        .text => node("repr", [inline_term(0u8, 4u32), text_layout()]),
+        .unit => unit("void"),
+        .integer(kind) => {
+            if kind.native() {
+                node("repr", [inline_term(0u8, integer_id(kind)), tag_layout(kind.width())])
+            } else {
+                let width = std.fmt.format("{}", kind.width());
+                node(if kind.signed() { "i" } else { "u" }, [atom(width.as_str())])
+            }
+        },
+        -- RawTag.PRIMITIVE and Primitive.Bool's canonical fixed id.
+        .boolean => node("repr", [inline_term(0u8, 2u32), node("int", [atom("1")])]),
+    }
+    node("direct", [repr])
+}
+
+-- Canonical depth-zero bound terms have a 14-bit index and a two-bit sort.
+fn bound(h: *Sha256, slot: usize, sort: u32) {
+    if slot < 16384usize {
+        primitive(h, 37u8, slot.as(u32) + sort * 1073741824u32);
+    } else {
+        pool_term(h, 38u8, [0u32, slot.as(u32), sort]);
+    }
+}
+
+fn impl_header(scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, index: usize) -> Tuple<Digest, Digest> {
+    let params = scope.headers[index].params;
+    let h = header("params", params.len());
+    for i in 0usize..params.len() {
+        let name = node("name", [atom(params[i].name.as_str())]);
+        let ty = scope.value_slot(index, i);
+        let runtime = ty match {
+            (_, .pointer(_))? => true,
+            _ => false,
+        }
+        let sort =
+            atom(
+                if runtime {
+                    "\x{2}"
+                } else if ty.is_some() {
+                    "\x{1}"
+                } else {
+                    "\0"
+                },
+            );
+        let domain = ty match {
+            (_, t)? => {
+                let key = Sha256.new();
+                if runtime {
+                    byte(key.ref, 15u8);
+                }
+                type_term(key.ref, scope, files, packages, t);
+                key.finalize()
+            },
+            null => inline_term(0u8, 0u32),
+        }
+
+        -- Missing defaults use DomainMarker.Any, independent of its pool index.
+        let item = node("param", [sort, domain, inline_term(2u8, 4u32), name]);
+        h.update(item.as_slice());
+    }
+    let clauses = Vec<Digest>.new();
+    for i in 0usize..scope.requirements.len() {
+        let req = scope.requirements[i];
+        continue while req.header.* != index;
+        let id = req.contract.interface(scope, files, scope.headers[index].owner.*);
+        let t = scope.interfaces[id];
+        let key = Sha256.new();
+        declaration(key.ref, scope, files, packages, t.owner.*, t.name.as_str(), 7u8);
+        let subject = Sha256.new();
+        bound(subject.ref, req.slot.*, 0u32);
+        clauses.push(node("trait-bound", [subject.finalize(), key.finalize(), unit("args")]));
+    }
+    let c = header("clauses", clauses.len());
+    for i in 0usize..clauses.len() {
+        c.update(clauses[i].as_slice());
+    }
+    (h.finalize(), c.finalize())
+}
+
+pub fn implementation(scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, id: usize, interface: ?usize, clause: ?usize) -> Digest {
+    let origin = interface match {
+        index? => {
+            let t = scope.interfaces[index];
+            let key = Sha256.new();
+            declaration(key.ref, scope, files, packages, t.owner.*, t.name.as_str(), 7u8);
+            key.finalize()
+        },
+        null => unit("inherent"),
+    }
+    let h = Sha256.new();
+    nominal_term(h.ref, scope, files, packages, id);
+    let (params, clauses) = clause match {
+        index? => impl_header(scope, files, packages, index),
+        null => (unit("params"), unit("clauses")),
+    }
+    node("impl", [atom("<impl>"), h.finalize(), origin, atom("\0"), unit("anonymous"), params, clauses])
+}
+
+pub fn trait_owner(name: str) -> Digest = node("type", [atom(name), atom("\x{07}")]);
+
+-- Generated methods belong to the strategy declaration. Their Self
+-- specialization is a type argument, independent of the strategy name.
+pub fn generator(name: str) -> Digest = node("type", [atom(name), atom("\x{10}")]);
+
+pub fn specialization(scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, id: usize) -> Digest {
+    let h = Sha256.new();
+    nominal_term(h.ref, scope, files, packages, id);
+    h.finalize()
+}
+
+fn owner_path(pkg: str, path: str) -> String {
+    let package_part = segment("P", pkg);
+    if not path.is_empty() {
+        for part in path.split(".") {
+            package_part.push_str(segment("M", part).as_str());
+        }
+    }
+    package_part
+}
+
+pub fn preview(scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, ty: ValueType) -> String {
+    let out = String.new();
+    ty match {
+        .pointer(id) => {
+            out.push_str("p");
+            out.push_str(preview(scope, files, packages, scope.definitions[id].args[0usize].*).as_str());
+        },
+        .optional(id) => {
+            out.push_str("q");
+            out.push_str(preview(scope, files, packages, scope.definitions[id].args[0usize].*).as_str());
+        },
+        .nominal(id) => {
+            let decl = scope.declaration(id);
+            let file = files[decl.owner.*];
+            out.push_str("d");
+            let path = owner_path(packages[file.unit.*].name.as_str(), file.path.as_str());
+            out.push_str(path.as_str());
+            out.push_str(segment("N", decl.name.as_str()).as_str());
+            let args = scope.definitions[id].arguments;
+            out.push_str(std.fmt.format("G{}_", args.len()).as_str());
+            for i in 0usize..args.len() {
+                args[i].* match {
+                    .type_value(ty) => {
+                        out.push_str("t");
+                        out.push_str(preview(scope, files, packages, ty).as_str());
+                    },
+                    .global(_, _) => out.push_str("e"),
+                    .runtime(_, _) => out.push_str("e"),
+                    _ => out.push_str("k"),
+                }
+                break while out.len() > 202usize;
+            }
+        },
+        .integer(kind) => {
+            if kind.native() {
+                out.push_str(if kind.signed() { "j" } else { "w" });
+            } else {
+                out.push_str(kind.name());
+                out.push_str("_");
+            }
+        },
+        .boolean => out.push_str("b"),
+        .text => out.push_str("s"),
+        .unit => out.push_str("v"),
+        _ => out.push_str("x"),
+    }
+    out
+}
+
+fn arguments(scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, id: usize) -> String {
+    let out = String.from_str("G1_t");
+    out.push_str(preview(scope, files, packages, .nominal(id)).as_str());
+    out
+}
+
+fn link_target() -> Digest {
+    let endian = inline if build.target.is_little_endian() { "le" } else { "be" }
+    let pointer_bits = inline if build.target.is_64_bit() { "64" } else { "32" }
+    let target = node("target", [atom(build.target.triple()), atom(endian), atom(pointer_bits), atom("flurry-1")]);
+    target
+}
+
+fn owner_parts(pkg: str, version: str, sysroot: bool, path: str) -> Vec<Digest> {
+    let release = if version.is_empty() { unit("unversioned") } else { node("version", [atom(version)]) }
+    let owner_pkg = node("package", [atom(pkg), release, if sysroot { unit("sysroot") } else { unit("root") }, unit("config")]);
+    let parts = Vec<Digest>.new();
+    parts.push(owner_pkg);
+    if not path.is_empty() {
+        for part in path.split(".") {
+            parts.push(node("module", [atom(part)]));
+        }
+    }
+    parts
+}
+
+fn hash_owner(parts: Slice<Digest>) -> Digest {
+    let owner_hash = header("owner", parts.len());
+    for i in 0usize..parts.len() {
+        owner_hash.update(parts[i].as_slice());
+    }
+    let owner = owner_hash.finalize();
+    owner
+}
+
+fn link_digest(root: Digest) -> Digest {
+    let h = Sha256.new();
+    h.update_str("flurry.link.v3\0");
+    h.update(root.as_slice());
+    h.finalize()
+}
+
+-- The effect term commits to the result as well as the operation. The
+-- hidden ABI slot uses a separate key for dispatch by applied arguments.
+fn effect_prefix(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, id: usize) {
+    let slot = scope.effect_slots[id];
+    let op = scope.operations[slot.operation.*];
+    var p = op.start.*;
+    let name = identifier(files[op.owner.*].input(), p.ref);
+    let member = Sha256.new();
+    declaration(member.ref, scope, files, packages, op.owner.*, name, 14u8, .group = op.group.*);
+    let count = slot.inputs.len().as(u32).to_le_bytes();
+    member.update(count.as_slice());
+    for j in 0usize..slot.inputs.len() {
+        argument_term(member.ref, scope, files, packages, slot.inputs[j].*);
+    }
+    byte(h, 17u8);
+    let size = 1u32.to_le_bytes();
+    h.update(size.as_slice());
+    let hash = member.finalize();
+    h.update(hash.as_slice());
+}
+
+pub fn evidence(scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, id: usize, result: ValueType) -> Tuple<Digest, Digest> {
+    let slot = scope.effect_slots[id];
+    let op = scope.operations[slot.operation.*];
+    var p = op.start.*;
+    let name = identifier(files[op.owner.*].input(), p.ref);
+    let identity = Sha256.new();
+    declaration(identity.ref, scope, files, packages, op.owner.*, name, 14u8, .group = op.group.*);
+    let count = slot.inputs.len().as(u32).to_le_bytes();
+    let args = Sha256.new();
+    args.update_str("FLURRY_EFFECT_ARGUMENTS_V1");
+    args.update(count.as_slice());
+    for j in 0usize..slot.inputs.len() {
+        argument_term(args.ref, scope, files, packages, slot.inputs[j].*);
+    }
+    var key = 0u64;
+    if not slot.inputs.is_empty() {
+        let digest = args.finalize();
+        for i in 0usize..8usize {
+            key = key * 256u64 + digest[7usize - i].*.as(u64);
+        }
+    }
+    let hidden = node("evidence", [identity.finalize(), atom(std.fmt.format("{}", key).as_str()), atom("\0")]);
+    let row = Sha256.new();
+    effect_prefix(row.ref, scope, files, packages, id);
+    type_term(row.ref, scope, files, packages, result);
+    (node("effects", [row.finalize()]), hidden)
+}
+
+-- Trait dispatch contributes to the caller's physical identity even
+-- though the selected body has its own separately mangled symbol.
+pub fn choices(program: *Program, files: Slice<Source>, packages: Slice<Package>, function_id: usize) -> Digest {
+    let h = Sha256.new();
+    h.update_str("FLURRY_DISPATCH_HASH_V1");
+    var empty = true;
+    let ops = program.bodies[function_id].ops;
+    let base = program.decls.len() - program.requests.len();
+    for i in 0usize..ops.len() {
+        let .call(target, _, _, _, _) = ops[i].* else { continue; }
+        let d = program.decls[target].*;
+        continue while not d.is_default;
+        let api = d.interface.unwrap();
+        var p = d.start;
+        let name = identifier(files[d.owner].input(), p.ref);
+        empty = false;
+        h.update_str("TRAIT_CALL");
+        declaration(h.ref, program.scope, files, packages, d.owner, program.scope.interfaces[api].name.as_str(), 7u8);
+        declaration(h.ref, program.scope, files, packages, d.owner, name, 1u8, .interface = api);
+        let args = program.requests[target - base].inputs;
+        for j in 0usize..args.len() {
+            argument_term(h.ref, program.scope, files, packages, args[j].*);
+        }
+    }
+    if empty { unit("choices") } else { node("choices", [h.finalize()]) }
+}
+
+fn contract(
+    dispatch: Digest,
+    effects: Digest,
+    env: Digest,
+    hidden: Digest,
+    deliveries: usize,
+    pkg: str,
+    version: str,
+    sysroot: bool,
+    path: str,
+    name: str,
+    inputs: Slice<ValueType>,
+    result: ValueType,
+    nominal: Slice<?Digest>,
+    errors: ?Digest,
+    method: ?Digest,
+    specialization: Slice<Digest>,
+) -> Digest {
+    let target = link_target();
+    let parts = owner_parts(pkg, version, sysroot, path);
+    method match {
+        parent? => {
+            parts.push(parent);
+            parts.push(node("method", [atom(name)]));
+        },
+        null => parts.push(node("function", [atom(name)])),
+    }
+    let owner = hash_owner(parts.as_slice());
+    let visible = inputs.len() - deliveries;
+    let params = header("params", visible);
+    for i in 0usize..visible {
+        let ty = direct(inputs[i].*, nominal);
+        params.update(ty.as_slice());
+    }
+    let call =
+        node(
+            "call",
+            [
+                unit("fast"),
+                unit("fixed"),
+                params.finalize(),
+                node("result", [direct(result, nominal)]),
+                env,
+                errors match {
+                    member? => node("errors", [member]),
+                    null => unit("errors"),
+                },
+                effects,
+                hidden,
+            ],
+        );
+    let hash = header("args", specialization.len());
+    for i in 0usize..specialization.len() {
+        hash.update(specialization[i].as_slice());
+    }
+    let args = hash.finalize();
+    let root = node("link", [target, if method.is_some() { unit("method") } else { unit("fn") }, owner, args, call, dispatch]);
+    link_digest(root)
+}
+
+pub fn storage(
+    scope: *Namespace,
+    parent: ?usize,
+    pkg: str,
+    version: str,
+    sysroot: bool,
+    path: str,
+    name: str,
+    ty: ValueType,
+    nominal: Slice<?Digest>,
+) -> String {
+    let parts = owner_parts(pkg, version, sysroot, path);
+    let owner = owner_path(pkg, path);
+    parent match {
+        id? => {
+            let decl = scope.templates[id];
+            let label = decl.name.as_str();
+            parts
+                .push(
+                    node(
+                        "type",
+                        [
+                            atom(label),
+                            atom(
+                                if decl.wrapper.* {
+                                    "\x{5}"
+                                } else if decl.record.* {
+                                    "\x{3}"
+                                } else {
+                                    "\x{4}"
+                                },
+                            ),
+                        ],
+                    ),
+                );
+            owner.push_str(segment("T", label).as_str());
+        },
+        null => {},
+    }
+    parts.push(node("static", [atom(name)]));
+    let root = node("link", [link_target(), hash_owner(parts.as_slice()), direct(ty, nominal), atom("\0")]);
+    finish("_FL3S", owner.as_str(), name, "G0_", link_digest(root))
+}
+
+fn plain(text: str) -> bool {
+    for b in text.bytes() {
+        if b != 95u8 and not (b >= 48u8 and b <= 57u8) and not (b >= 65u8 and b <= 90u8) and not (b >= 97u8 and b <= 122u8) {
+            return false;
+        }
+    }
+    true
+}
+
+fn segment(tag: str, text: str) -> String {
+    if plain(text) {
+        return std.fmt.format("{}{}_{}", tag, text.len(), text);
+    }
+    let bytes = Vec<u8>.new();
+    for b in text.bytes() {
+        bytes.push(b);
+    }
+    let hex = crypto_hash.to_hex(bytes.as_slice());
+    std.fmt.format("{}x{}_{}", tag, text.len(), hex.as_str())
+}
+
+fn suffix(out: *String, digest: Digest) {
+    let bytes = digest.as_slice();
+    let prefix? = bytes.slice(0usize, 20usize) else { std.process.abort(); }
+    let encoded = codec_base.encode_base32(prefix);
+    for ch in encoded.as_str().chars() {
+        out.push_char(ch.to_ascii_lowercase());
+    }
+}
+
+pub fn function(
+    dispatch: Digest,
+    slot: ?Tuple<Digest, Digest>,
+    carriers: Slice<Argument>,
+    pkg: str,
+    version: str,
+    sysroot: bool,
+    path: str,
+    name: str,
+    inputs: Slice<ValueType>,
+    result: ValueType,
+    nominal: Slice<?Digest>,
+    errors: ?Digest,
+    method: ?Digest,
+    subject: str,
+    generated: bool,
+    specialization: Slice<Digest>,
+    arguments: str,
+) -> Tuple<String, Digest> {
+    let env = header("env", carriers.len());
+    let hidden = header("hidden", carriers.len() + slot.is_some().as(usize));
+    for i in 0usize..carriers.len() {
+        let .runtime(.hole(id), ty) = carriers[i].* else { std.process.abort(); }
+        let index = atom(std.fmt.format("{}", i).as_str());
+
+        -- The physical environment erases pointer carriers to *void.
+        -- Hidden parameters retain the declared pointer representation.
+        let carrier = Sha256.new();
+        byte(carrier.ref, 13u8);
+        primitive(carrier.ref, 0u8, 9u32);
+        let key = carrier.finalize();
+        let slot = node("runtime-pointer", [index, key, index]);
+        env.update(slot.as_slice());
+        let delivered = if i == id { direct(ty, nominal) } else { node("direct", [node("repr", [key, pointer_layout()])]) }
+        let delivery = node("delivery", [index, delivered]);
+        hidden.update(delivery.as_slice());
+    }
+    var effects = unit("effects");
+    slot match {
+        (row, item)? => {
+            effects = row;
+            hidden.update(item.as_slice());
+        },
+        null => {},
+    }
+    let digest =
+        contract(
+            dispatch,
+            effects,
+            env.finalize(),
+            hidden.finalize(),
+            carriers.len(),
+            pkg,
+            version,
+            sysroot,
+            path,
+            name,
+            inputs,
+            result,
+            nominal,
+            errors,
+            method,
+            specialization,
+        );
+    let package_part = owner_path(pkg, path);
+    if method.is_some() {
+        package_part.push_str(segment(if generated { "T" } else { "I" }, subject).as_str());
+    }
+    (finish(if method.is_some() { "_FL3M" } else { "_FL3F" }, package_part.as_str(), name, arguments, digest), digest)
+}
+
+pub fn handler(
+    scope: *Namespace,
+    files: Slice<Source>,
+    packages: Slice<Package>,
+    owner: usize,
+    name: str,
+    parent: Digest,
+    args: str,
+    site: mono.Site,
+) -> Tuple<String, Digest> {
+    let file = files[owner];
+    let path = owner_path(packages[file.unit.*].name.as_str(), file.path.as_str());
+    path.push_str(segment("L", name).as_str());
+    path.push_str(segment("L", std.fmt.format("direct-handler{}", site.ordinal).as_str()).as_str());
+    let ty = Sha256.new();
+    type_term(ty.ref, scope, files, packages, site.result);
+    let ordinal = std.fmt.format("{}", site.ordinal);
+    let digest = link_digest(node("direct-handler", [parent, atom("0"), atom(ordinal.as_str()), ty.finalize()]));
+    (finish("_FL3E", path.as_str(), "effect", args, digest), digest)
+}
+
+fn finish(prefix: str, package_part: str, name: str, arguments: str, digest: Digest) -> String {
+    let leaf = segment("N", name);
+    let out = String.from_str(prefix);
+    let size = package_part.len() + leaf.len();
+    if size >= 202usize {
+        out.push_str("Z");
+        if leaf.len() + 1usize < 202usize {
+            out.push_str(leaf.as_str());
+        }
+        out.push_str("X");
+    } else {
+        out.push_str(package_part);
+        out.push_str(leaf.as_str());
+        out.push_str(if size + arguments.len() > 202usize { "X" } else { arguments });
+    }
+    out.push_str("H");
+    suffix(out.ref, digest);
+    out
+}

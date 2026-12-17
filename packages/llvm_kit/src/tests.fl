@@ -25,7 +25,7 @@ fn exercise() -> !LlvmErr void {
     expect(module.verify() matches error LlvmErr.Malformed);
     let x = f.parameter(0u32)!;
     let y = f.parameter(1u32)!;
-    let scaled = b.mul(x, f.constant(3u64))!;
+    let scaled = b.mul(x, f.constant(3u64)!)!;
     let sum = b.add(scaled, y)!;
     b.ret(sum)!;
     expect(b.ret(sum) matches error LlvmErr.Terminated);
@@ -89,7 +89,15 @@ test reject_mismatched_owners {
         _ => fail(),
     }
     let builder = f.entry().builder();
-    expect(builder.ret(g.constant(1u64)) matches error LlvmErr.FunctionMismatch);
+    expect(
+        builder
+            .ret(
+                g.constant(1u64)! {
+                    _ => fail(),
+                },
+            )
+            matches error LlvmErr.FunctionMismatch,
+    );
 }
 
 -- Destroy the builder before the caller consumes its instructions.
@@ -130,6 +138,402 @@ fn verify_lifetimes() -> !LlvmErr void {
 
 test values_outlive_the_emitting_builder {
     verify_lifetimes()! {
+        _ => fail(),
+    };
+}
+
+fn direct_calls() -> !LlvmErr void {
+    let lib = Llvm.system_library()!;
+    let api = unsafe { Llvm.load(lib.ref) }!;
+    let ctx = Context.new(api.ref);
+    let m = ctx.module("calls")!;
+    let other = ctx.module("other")!;
+    let word = ctx.integer(32u32)!;
+    let f = m.function("caller", word, 1u32)!;
+    let g = m.function("callee", word, 1u32, .convention = .fast)!;
+    let wide = m.function("wide", ctx.integer(64u32)!, 1u32)!;
+    let foreign = other.function("callee", word, 1u32)!;
+    let zero = m.function("zero", word, 0u32)!;
+    let args: Array<Value, 1> = [f.parameter(0u32)!];
+    let bad: Array<Value, 1> = [g.parameter(0u32)!];
+    let b = f.entry().builder();
+    expect(b.call(g, bad.as_slice()) matches error LlvmErr.FunctionMismatch);
+    expect(f.function_address(foreign) matches error LlvmErr.FunctionMismatch);
+    expect(b.call(foreign, args.as_slice()) matches error LlvmErr.FunctionMismatch);
+    expect(b.call(wide, args.as_slice()) matches error LlvmErr.Width);
+    expect(b.call(zero, args.as_slice()) matches error LlvmErr.Parameter);
+    let wide_zero = m.function("wide_zero", ctx.integer(64u32)!, 0u32)!;
+    let empty = Vec<Value>.new();
+    let wider = b.call(wide_zero, empty.as_slice())!;
+    expect(b.add(wider, f.constant(1u64)!) matches error LlvmErr.Width);
+    expect(b.ret(wider) matches error LlvmErr.Width);
+    let apply = m.declare("apply", word, [ctx.pointer(), word].as_slice())!;
+    let entry = apply.entry().builder();
+    let ptr = apply.parameter(0u32)!;
+    let inputs = [apply.parameter(1u32)!];
+    let output = unsafe { entry.call_indirect(ptr, inputs.as_slice(), word, .fast) }!;
+    entry.ret(output)!;
+    let result = b.call(g, args.as_slice())!;
+    b.ret(result)!;
+    expect(b.call(g, args.as_slice()) matches error LlvmErr.Terminated);
+    m.verify()!;
+    let message = m.ir();
+    expect(message.as_str()!.contains("call fastcc i32 @callee"));
+    expect(message.as_str()!.contains("call fastcc i32 %0(i32 %1)"));
+}
+
+test checked_direct_calls {
+    direct_calls()! {
+        _ => fail(),
+    };
+}
+
+fn control_flow() -> !LlvmErr void {
+    let lib = Llvm.system_library()!;
+    let api = unsafe { Llvm.load(lib.ref) }!;
+    let ctx = Context.new(api.ref);
+    let m = ctx.module("control")!;
+    let word = ctx.integer(32u32)!;
+    let f = m.function("absolute", word, 1u32)!;
+    let g = m.function("other", word, 0u32)!;
+    let negative = f.block();
+    let positive = f.block();
+    let join = f.block();
+    let b = f.entry().builder();
+    let x = f.parameter(0u32)!;
+    let zero = f.constant(0u64)!;
+    let less = b.compare(.slt, x, zero)!;
+    expect(b.compare(.eq, x, less) matches error LlvmErr.Width);
+    expect(b.cond_branch(x, negative, positive) matches error LlvmErr.Width);
+    expect(b.branch(g.entry()) matches error LlvmErr.FunctionMismatch);
+    let other_zero = g.constant(0u64)!;
+    g.entry().builder().ret(other_zero)!;
+    let condition = b.compare(.eq, less, f.boolean(true))!;
+    b.cond_branch(condition, negative, positive)!;
+    expect(b.branch(join) matches error LlvmErr.Terminated);
+    let neg = negative.builder();
+    let abs = neg.sub(zero, x)!;
+    neg.branch(join)!;
+    positive.builder().branch(join)!;
+    let end = join.builder();
+    expect(end.phi_pair(negative, abs, positive, less) matches error LlvmErr.Width);
+    let result = end.phi_pair(negative, abs, positive, x)!;
+    end.ret(result)!;
+    m.verify()!;
+    let message = m.ir();
+    let text = message.as_str()!;
+    expect(text.contains("icmp slt i32"));
+    expect(text.contains("br i1"));
+    expect(text.contains("phi i32"));
+}
+
+test checked_control_flow {
+    control_flow()! {
+        _ => fail(),
+    };
+}
+
+fn local_storage() -> !LlvmErr void {
+    let lib = Llvm.system_library()!;
+    let api = unsafe { Llvm.load(lib.ref) }!;
+    let ctx = Context.new(api.ref);
+    let other = Context.new(api.ref);
+    let m = ctx.module("storage")!;
+    let word = ctx.integer(32u32)!;
+    let f = m.function("local", word, 1u32)!;
+    let g = m.function("other", word, 0u32)!;
+    expect(f.stack_slot(other.integer(32u32)!) matches error LlvmErr.ContextMismatch);
+    let slot = f.stack_slot(word)!;
+    let b = f.entry().builder();
+    let x = f.parameter(0u32)!;
+    expect(b.store(slot, f.boolean(true)) matches error LlvmErr.Width);
+    let other_zero = g.constant(0u64)!;
+    expect(b.store(slot, other_zero) matches error LlvmErr.FunctionMismatch);
+    b.store(slot, x)!;
+    let next = f.block();
+    b.branch(next)!;
+    expect(b.load(slot) matches error LlvmErr.Terminated);
+    expect(f.stack_slot(word) matches error LlvmErr.Terminated);
+    let finish = next.builder();
+    finish.ret(finish.load(slot)!)!;
+    let other_builder = g.entry().builder();
+    expect(other_builder.load(slot) matches error LlvmErr.FunctionMismatch);
+    other_builder.ret(other_zero)!;
+    m.verify()!;
+}
+
+test checked_stack_slots {
+    local_storage()! {
+        _ => fail(),
+    };
+}
+
+fn mixed_signature() -> !LlvmErr void {
+    let lib = Llvm.system_library()!;
+    let api = unsafe { Llvm.load(lib.ref) }!;
+    let ctx = Context.new(api.ref);
+    let other = Context.new(api.ref);
+    let m = ctx.module("signature")!;
+    let word = ctx.integer(32u32)!;
+    let flag = ctx.integer(1u32)!;
+    let types = [flag, word];
+    let foreign = [other.integer(32u32)!];
+    expect(m.declare("test", word, foreign.as_slice()) matches error LlvmErr.ContextMismatch);
+    let callee = m.declare("test", word, types.as_slice())!;
+    let f = m.function("caller", word, 0u32)!;
+    let b = f.entry().builder();
+    expect(f.constant_of(foreign[0usize].*, 0u64) matches error LlvmErr.ContextMismatch);
+    let wrong = [f.constant(9u64)!, f.boolean(true)];
+    expect(b.call(callee, wrong.as_slice()) matches error LlvmErr.Width);
+    let args = [f.constant_of(flag, 1u64)!, f.constant(9u64)!];
+    let result = b.call(callee, args.as_slice())!;
+    let wide = m.function("many", word, 33u32)!;
+    let many = Array<Value, 33>.from_repeat(result);
+    b.ret(b.call(wide, many.as_slice())!)!;
+    m.verify()!;
+}
+
+test mixed_signature_and_large_arity {
+    mixed_signature()! {
+        _ => fail(),
+    };
+}
+
+fn aggregates() -> !LlvmErr void {
+    let lib = Llvm.system_library()!;
+    let api = unsafe { Llvm.load(lib.ref) }!;
+    let ctx = Context.new(api.ref);
+    let other = Context.new(api.ref);
+    let m = ctx.module("aggregate")!;
+    let word = ctx.integer(64u32)!;
+    let fields = [ctx.pointer(), word];
+    let foreign = [other.pointer(), word];
+    expect(ctx.structure(foreign.as_slice()) matches error LlvmErr.ContextMismatch);
+    let pair = ctx.structure(fields.as_slice())!;
+    let f = m.function("make", pair, 0u32)!;
+    expect(f.constant(0u64) matches error LlvmErr.Width);
+    let data = f.global_bytes("a\0é");
+    let parts = [data, f.constant_of(word, 4u64)!];
+    let literal = f.constant_struct(parts.as_slice())!;
+    let b = f.entry().builder();
+    expect(b.add(literal, literal) matches error LlvmErr.Width);
+    expect(b.compare(.eq, data, data) matches error LlvmErr.Width);
+    expect(b.extract(literal, 2u32) matches error LlvmErr.Parameter);
+    b.ret(literal)!;
+    let inputs = [pair];
+    let g = m.declare("size", word, inputs.as_slice())!;
+    let arg = g.parameter(0u32)!;
+    let nonconstant = [arg];
+    expect(g.constant_struct(nonconstant.as_slice()) matches error LlvmErr.Parameter);
+    let builder = g.entry().builder();
+    let address = builder.extract(arg, 0u32)!;
+    let size = builder.extract(arg, 1u32)!;
+    let values = [address, size];
+    let wrong = [address, address];
+    expect(builder.aggregate(g, word, values.as_slice()) matches error LlvmErr.Parameter);
+    expect(builder.aggregate(g, pair, nonconstant.as_slice()) matches error LlvmErr.Parameter);
+    expect(builder.aggregate(g, pair, wrong.as_slice()) matches error LlvmErr.Width);
+    expect(builder.aggregate(g, pair, parts.as_slice()) matches error LlvmErr.FunctionMismatch);
+    expect(g.zero(other.pointer()) matches error LlvmErr.ContextMismatch);
+    let empty = g.zero(pair)!;
+    let empty_size = builder.extract(empty, 1u32)!;
+    let storage = ctx.array(word, 2u64)!;
+    expect(builder.aggregate(g, storage, values.as_slice()) matches error LlvmErr.Width);
+    expect(builder.aggregate(g, storage, nonconstant.as_slice()) matches error LlvmErr.Parameter);
+    let lengths = [size, empty_size];
+    let array = builder.aggregate(g, storage, lengths.as_slice())!;
+    expect(builder.extract(array, 2u32) matches error LlvmErr.Parameter);
+    let recovered = [address, builder.extract(array, 0u32)!];
+    let rebuilt = builder.aggregate(g, pair, recovered.as_slice())!;
+    builder.ret(builder.add(builder.extract(rebuilt, 1u32)!, empty_size)!)!;
+    expect(builder.aggregate(g, pair, values.as_slice()) matches error LlvmErr.Terminated);
+    m.verify()!;
+    let ir = m.ir();
+    expect(ir.as_str()!.contains("private unnamed_addr constant [5 x i8]"));
+}
+
+test checked_aggregates {
+    aggregates()! {
+        _ => fail(),
+    };
+}
+
+fn static_storage() -> !LlvmErr void {
+    let lib = Llvm.system_library()!;
+    let api = unsafe { Llvm.load(lib.ref) }!;
+    let ctx = Context.new(api.ref);
+    let module = ctx.module("storage")!;
+    let foreign = ctx.module("foreign")!;
+    let word = ctx.integer(32u32)!;
+    let f = module.function("first", word, 1u32)!;
+    let g = module.function("second", word, 0u32)!;
+    let other = foreign.function("other", word, 0u32)!;
+    let value = f.constant(42u64)!;
+    expect(foreign.global_constant(value) matches error LlvmErr.FunctionMismatch);
+    expect(module.global_constant(f.parameter(0u32)!) matches error LlvmErr.Parameter);
+    let global = module.global_constant(value)!;
+    let shared = module.global_constant(value, .symbol = "shared")!;
+    let counter = module.global_variable(value, .symbol = "counter")!;
+    expect(module.global_variable(f.parameter(0u32)!) matches error LlvmErr.Parameter);
+    expect(foreign.global_variable(value) matches error LlvmErr.FunctionMismatch);
+    expect(module.global_variable(value, .symbol = "shared") matches error LlvmErr.Duplicate);
+    expect(module.global_constant(value, .symbol = "counter") matches error LlvmErr.Duplicate);
+    expect(module.global_constant(value, .symbol = "shared") matches error LlvmErr.Duplicate);
+    expect(module.global_constant(value, .symbol = "first") matches error LlvmErr.Duplicate);
+    expect(module.global_constant(value, .symbol = "bad\0name") matches error LlvmErr.InvalidName);
+    expect(module.function("shared", word, 0u32) matches error LlvmErr.Duplicate);
+    expect(other.global_address(global) matches error LlvmErr.FunctionMismatch);
+    for function in [f, g] {
+        let b = function.entry().builder();
+        let address = function.global_address(global)!;
+
+        -- The initializer fixes the pointee type and the load is read-only.
+        let source = unsafe { b.indirect(address, word) }!;
+        let target = unsafe { b.indirect(function.global_address(counter)!, word) }!;
+        b.store(target, b.load(source)!)!;
+        b.ret(b.load(target)!)!;
+    }
+    module.verify()!;
+    let ir = module.ir();
+    expect(ir.as_str()!.contains("@counter = weak_odr global i32 42"));
+    expect(ir.as_str()!.contains("load i32, ptr @counter"));
+    expect(ir.as_str()!.contains("@shared = weak_odr constant i32 42"));
+    expect(ir.as_str()!.contains("@constant = private constant i32 42"));
+    expect(ir.as_str()!.contains("load i32, ptr @constant"));
+}
+
+test shared_read_only_storage {
+    static_storage()! {
+        _ => fail(),
+    };
+}
+
+fn address_projection() -> !LlvmErr void {
+    let lib = Llvm.system_library()!;
+    let api = unsafe { Llvm.load(lib.ref) }!;
+    let context = Context.new(api.ref);
+    let m = context.module("address")!;
+    let word = context.integer(32u32)!;
+    let members = [context.integer(1u32)!, word];
+    let pair = context.structure(members.as_slice())!;
+    let f = m.function("update", word, 0u32)!;
+    let local = f.stack_slot(pair)!;
+    let b = f.entry().builder();
+    let ptr = local.address();
+    let base = unsafe { b.indirect(ptr, pair) }!;
+    expect(b.field_address(base, 2u32) matches error LlvmErr.Parameter);
+    let field = b.field_address(base, 1u32)!;
+    expect(b.field_address(field, 0u32) matches error LlvmErr.Parameter);
+    expect(b.store(field, f.boolean(true)) matches error LlvmErr.Width);
+    let value = f.constant(42u64)!;
+    expect(unsafe { b.indirect(value, word) } matches error LlvmErr.Parameter);
+    b.store(field, value)!;
+    b.ret(b.load(field)!)!;
+    m.verify()!;
+}
+
+test project_checked_field_address {
+    address_projection()! {
+        _ => fail(),
+    };
+}
+
+fn procedures() -> !LlvmErr void {
+    let lib = Llvm.system_library()!;
+    let api = unsafe { Llvm.load(lib.ref) }!;
+    let ctx = Context.new(api.ref);
+    let m = ctx.module("procedures")!;
+    let word = ctx.integer(32u32)!;
+    let p = m.procedure("sink", [word].as_slice(), .convention = .fast)!;
+    p.make_private();
+    let b = p.entry().builder();
+    expect(b.ret(p.parameter(0u32)!) matches error LlvmErr.Width);
+    b.ret_void()!;
+    expect(b.ret_void() matches error LlvmErr.Terminated);
+    let f = m.function("caller", word, 1u32)!;
+    let caller = f.entry().builder();
+    let arg = f.parameter(0u32)!;
+    expect(caller.ret_void() matches error LlvmErr.Width);
+    expect(caller.call(p, [arg].as_slice()) matches error LlvmErr.Width);
+    expect(caller.call_void(f, [arg].as_slice()) matches error LlvmErr.Width);
+    expect(caller.call_void(p, [f.boolean(false)].as_slice()) matches error LlvmErr.Width);
+    caller.call_void(p, [arg].as_slice())!;
+    let address = f.function_address(p)!;
+    expect(unsafe { caller.call_indirect_void(arg, [arg].as_slice(), .fast) } matches error LlvmErr.Parameter);
+    let foreign = [p.parameter(0u32)!];
+    expect(unsafe { caller.call_indirect_void(address, foreign.as_slice(), .fast) } matches error LlvmErr.FunctionMismatch);
+    unsafe { caller.call_indirect_void(address, [arg].as_slice(), .fast) }!;
+    caller.ret(arg)!;
+    m.verify()!;
+    let ir = m.ir();
+    expect(ir.as_str()!.contains("define private fastcc void @sink"));
+    expect(ir.as_str()!.contains("call fastcc void @sink"));
+}
+
+test checked_procedures {
+    procedures()! {
+        _ => fail(),
+    };
+}
+
+fn array_layout() -> !LlvmErr void {
+    let lib = Llvm.system_library()!;
+    let api = unsafe { Llvm.load(lib.ref) }!;
+    let ctx = Context.new(api.ref);
+    let other = Context.new(api.ref);
+    let machine = TargetMachine.host(api.ref)!;
+    let word = ctx.integer(32u32)!;
+    expect(other.array(word, 1u64) matches error LlvmErr.ContextMismatch);
+    let storage = ctx.array(word, 3u64)!;
+    expect(other.vector(word, 4u32) matches error LlvmErr.ContextMismatch);
+    expect(ctx.vector(word, 0u32) matches error LlvmErr.Parameter);
+    expect(ctx.vector(storage, 4u32) matches error LlvmErr.Parameter);
+    let lanes = ctx.vector(word, 4u32)!;
+    expect(ctx.vector(lanes, 2u32) matches error LlvmErr.Parameter);
+    let vector = machine.layout(lanes)!;
+    expect(vector.size == 16u64 and vector.alignment == 16u32);
+    let array = machine.layout(storage)!;
+    expect(array.size == 12u64 and array.alignment == 4u32);
+    let fields = [ctx.integer(8u32)!, storage];
+    let tagged = machine.layout(ctx.structure(fields.as_slice())!)!;
+    expect(tagged.size == 16u64 and tagged.alignment == 4u32);
+}
+
+test native_aggregate_layout {
+    array_layout()! {
+        _ => fail(),
+    };
+}
+
+fn integer_casts() -> !LlvmErr void {
+    let lib = Llvm.system_library()!;
+    let api = unsafe { Llvm.load(lib.ref) }!;
+    let ctx = Context.new(api.ref);
+    let other = Context.new(api.ref);
+    let module = ctx.module("casts")!;
+    let byte = ctx.integer(8u32)!;
+    let word = ctx.integer(32u32)!;
+    let f = module.function("cast", byte, 1u32)!;
+    let b = f.entry().builder();
+    let x = f.parameter(0u32)!;
+    expect(b.integer_cast(x, other.integer(32u32)!, false) matches error LlvmErr.ContextMismatch);
+    expect(b.integer_cast(x, ctx.pointer(), true) matches error LlvmErr.Width);
+    expect(b.integer_cast(f.global_bytes("x"), word, true) matches error LlvmErr.Width);
+    let a = b.integer_cast(x, word, true)!;
+    let c = b.integer_cast(x, word, false)!;
+    let y = b.integer_cast(b.add(a, c)!, byte, false)!;
+    b.ret(b.integer_cast(y, byte, true)!)!;
+    expect(b.integer_cast(x, word, false) matches error LlvmErr.Terminated);
+    module.verify()!;
+    let message = module.ir();
+    let ir = message.as_str()!;
+    expect(ir.contains("sext i8"));
+    expect(ir.contains("zext i8"));
+    expect(ir.contains("trunc i32"));
+}
+
+test checked_integer_casts {
+    integer_casts()! {
         _ => fail(),
     };
 }

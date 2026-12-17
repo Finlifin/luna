@@ -1,0 +1,1755 @@
+use body.{IntegerKind, ValueType}
+use lexer.{Input, expect, identifier, integer_token, next, skip, string_literal, take}
+use namespace.{Access, Argument, Constant, Namespace, Prefix, Target, TypeUse}
+use sources.Source;
+use std.prelude.*;
+
+-- Keep locations in the defining module. Evaluation can then resolve
+-- references after all declarations and imports have been collected.
+enum Kind {
+    quoted(?ValueType),
+    enumeration(usize),
+    record(usize),
+    object,
+    symbol,
+    boolean,
+    text,
+    literal(bool),
+    integer(IntegerKind),
+    type_value,
+    absent,
+}
+
+derive Clone, Copy, Eq for Kind;
+
+impl Kind {
+    fn runtime_type(self) -> ?ValueType {
+        self match {
+            .enumeration(id) => ValueType.nominal(id),
+            .record(id) => ValueType.nominal(id),
+            .boolean => ValueType.boolean,
+            .integer(k) => ValueType.integer(k),
+            _ => null,
+        }
+    }
+}
+
+struct Value {
+    identity: ?Argument,
+    represented: ?ValueType,
+    kind: Kind,
+    optional: bool,
+    owner: usize,
+    pos: usize,
+    bits: u64,
+}
+
+derive Clone, Copy for Value;
+
+fn scalar_kind(s: Input, pos: usize, ty: ValueType) -> Kind {
+    ty match {
+        .text => Kind.text,
+        .boolean => Kind.boolean,
+        .integer(k) => Kind.integer(k),
+        _ => s.reject(pos, "unsupported comptime scalar"),
+    }
+}
+
+impl Value {
+    fn quoted(owner: usize, pos: usize, input: Argument) -> Self {
+        let carrier: ?ValueType = input match {
+            .variable(_, _, ty) => ty,
+            .runtime(_, ty) => ty,
+            .global(_, ty) => ty,
+            .abstract_quote(_, _) => null,
+            _ => std.process.abort(),
+        }
+        var result = Value.new(.quoted(carrier), owner, pos);
+        result.identity = input;
+        result
+    }
+
+    fn from_argument(s: Input, owner: usize, pos: usize, input: Argument) -> Self {
+        if input.is_pointer_input() {
+            return Value.quoted(owner, pos, input);
+        }
+        input match {
+            .abstract_quote(_, _) => Value.quoted(owner, pos, input),
+            .variable(_, _, ty) => Value.new(scalar_kind(s, pos, ty), owner, pos),
+            .text(id) => Value.new(.text, owner, pos, .bits = id.as(u64)),
+            .symbol(file, start) => Value.new(.symbol, file, start),
+            .type_value(t) => Value.type_input(owner, pos, t),
+            .boolean(b) => Value.new(.boolean, owner, pos, .bits = b.as(u64)),
+            .integer(n, negative) => Value.new(.literal(negative), owner, pos, .bits = n),
+            _ => s.reject(pos, "unsupported comptime input"),
+        }
+    }
+
+    fn new(kind: Kind, owner: usize, pos: usize, .bits: u64 = 0u64) -> Self =
+        Value { identity: null, represented: null, kind: kind, optional: false, owner: owner, pos: pos, bits: bits }
+
+    fn type_input(owner: usize, pos: usize, ty: ValueType) -> Self {
+        var result = Value.new(.type_value, owner, pos);
+        result.represented = ty;
+        result
+    }
+
+    fn coerce(self, s: Input, pos: usize, kind: Kind, optional: bool) -> Value {
+        if self.kind == Kind.absent and optional {
+            return self;
+        }
+        self.kind match {
+            .quoted(_) => {
+                return self while kind == Kind.quoted(null) and not optional;
+            },
+            .literal(negative) => {
+                let .integer(k) = kind else { s.reject(pos, "expected integer domain"); }
+                Argument.integer(self.bits, negative).check_integer(s, pos, k);
+                var number = self;
+                number.kind = kind;
+                number.optional = optional;
+                if negative {
+                    number.bits = 0u64.wrapping_sub(self.bits);
+                }
+                return number;
+            },
+            _ => {},
+        }
+        if self.kind != kind or (self.optional and not optional) {
+            s.reject(pos, "invalid comptime argument or result");
+        }
+        var result = self;
+        result.optional = optional;
+        result
+    }
+}
+
+struct Store {
+    objects: Vec<Vec<Property>>,
+    initializers: Vec<Vec<u64>>,
+}
+
+struct Property {
+    name: String,
+    value: Value,
+}
+
+struct Formal {
+    quoted: bool,
+    variadic: bool,
+    receiver: bool,
+    name: usize,
+    domain: usize,
+    fallback: ?usize,
+}
+
+derive Clone, Copy for Formal;
+
+pub struct Definition {
+    writable: bool,
+    result_name: ?usize,
+    guarantees: Vec<usize>,
+    clause: ?usize,
+    parent: ?usize,
+    name: usize,
+    owner: usize,
+    callable: bool,
+    params: Vec<Formal>,
+    result: ?usize,
+    body: usize,
+    end: usize,
+}
+
+struct Local {
+    pos: usize,
+    value: Value,
+}
+
+derive Clone, Copy for Local;
+
+pub enum Site {
+    record(usize),
+    function(usize),
+    strategy(usize),
+    enumeration(usize),
+}
+
+derive Clone, Copy for Site;
+
+struct Attachment {
+    owner: usize,
+    pos: usize,
+    site: Site,
+}
+
+-- Attribute objects remain attached to the original lexical declaration.
+-- Multiple specializations share its source position and metadata.
+pub struct Metadata {
+    objects: Vec<Vec<Property>>,
+    functions: Vec<Tuple<usize, usize, usize>>,
+}
+
+impl Metadata {
+    fn c_abi(*self, owner: usize, start: usize) -> bool {
+        for i in 0usize..self.functions.len() {
+            let (file, at, obj) = self.functions[i].*;
+            continue while owner != file or start != at;
+            let fields = self.objects[obj];
+            for j in 0usize..fields.len() {
+                return true while fields[j].name.as_str() == "__flurry_abi";
+            }
+        }
+        false
+    }
+
+    fn new() -> Self = Metadata { objects: Vec<Vec<Property>>.new(), functions: Vec<Tuple<usize, usize, usize>>.new() }
+}
+
+pub struct Table {
+    attachments: Vec<Attachment>,
+}
+
+-- Locate the end without doing name lookup, including for forward
+-- references. The evaluator must consume the entire recorded expression.
+fn balanced(s: Input, p: *usize, close: str) {
+    var depth = 0usize;
+    while true {
+        let token = next(s, p);
+        return while depth == 0usize and token == close;
+        if token == "{" or token == "(" or token == "[" {
+            depth += 1usize;
+        } else if token == "}" or token == ")" or token == "]" {
+            if depth == 0usize {
+                s.reject(p.*, "unexpected closing delimiter");
+            }
+            depth -= 1usize;
+        }
+    }
+}
+
+fn path(s: Input, p: *usize) -> String {
+    let out = String.from_str(identifier(s, p));
+    while take(s, p, ".") {
+        out.push_str(".");
+        out.push_str(identifier(s, p));
+    }
+    out
+}
+
+pub fn scan(s: Input, p: *usize, .depth: usize = 0usize, .guard: bool = false) {
+    scan_operand(s, p, depth, guard);
+    while true {
+        var look = p.*;
+        break while not (take(s, look.ref, "*")
+            or take(s, look.ref, "==")
+            or take(s, look.ref, "!=")
+            or take(s, look.ref, "and")
+            or take(s, look.ref, "or"));
+        p.* = look;
+        scan_operand(s, p, depth, guard);
+    }
+}
+
+fn scan_operand(s: Input, p: *usize, depth: usize, guard: bool) {
+    if depth > 128usize {
+        s.reject(p.*, "expression nesting limit");
+    }
+    if take(s, p, "(") {
+        balanced(s, p, ")");
+        return;
+    }
+    if take(s, p, "not") {
+        scan_operand(s, p, depth + 1usize, guard);
+        return;
+    }
+    if take(s, p, "if") {
+        scan(s, p, .depth = depth + 1usize, .guard = true);
+        expect(s, p, "{");
+        balanced(s, p, "}");
+        expect(s, p, "else");
+        scan(s, p, .depth = depth + 1usize);
+        return;
+    }
+    if take(s, p, "{") {
+        balanced(s, p, "}");
+        return;
+    }
+    let head = next(s, p);
+    if head == "-" {
+        let _ = next(s, p);
+        return;
+    }
+    if head == "." {
+        let _ = identifier(s, p);
+    }
+    while take(s, p, ".") {
+        let _ = identifier(s, p);
+    }
+    if take(s, p, "(") {
+        balanced(s, p, ")");
+    } else if not guard and take(s, p, "{") {
+        balanced(s, p, "}");
+    }
+}
+
+fn annotation(s: Input, p: *usize) -> usize {
+    let pos = p.*;
+    let _ = TypeUse.parse(s, p);
+    pos
+}
+
+impl Table {
+    fn new() -> Self = Table { attachments: Vec<Attachment>.new() }
+
+    fn attach(*self, owner: usize, pos: usize, site: Site) {
+        self.attachments.push(Attachment { owner: owner, pos: pos, site: site });
+    }
+
+    fn declare(
+        *self,
+        scope: *Namespace,
+        s: Input,
+        start: usize,
+        owner: usize,
+        access: Access,
+        callable: bool,
+        .parent: ?usize = null,
+        .method: bool = false,
+        .writable: bool = false,
+    ) -> usize {
+        var cursor = start;
+        let p = cursor.ref;
+        let name = identifier(s, p);
+        if not method {
+            let target = if writable { Target.storage(scope.staged.len()) } else { Target.staged(scope.staged.len()) }
+            scope.insert(owner, name, target, access, start, .parent = parent);
+        }
+        let params = Vec<Formal>.new();
+        var result: ?usize = null;
+        var result_name: ?usize = null;
+        let guarantees = Vec<usize>.new();
+        if callable {
+            expect(s, p, "(");
+            while not take(s, p, ")") {
+                -- Ordinary inputs of a comptime definition are already
+                -- evaluated in this stage, including explicitly marked ones.
+                let quoted = take(s, p, "quote");
+                if not quoted {
+                    let _ = take(s, p, "comptime");
+                }
+                let variadic = take(s, p, "...");
+                let optional = not variadic and take(s, p, ".");
+                let pos = p.*;
+                let label = identifier(s, p);
+                for k in 0usize..params.len() {
+                    var at = params[k].name.*;
+                    if identifier(s, at.ref) == label {
+                        s.reject(pos, "duplicate comptime parameter");
+                    }
+                }
+                if method and label == "self" {
+                    if quoted or variadic or optional or not params.is_empty() {
+                        s.reject(pos, "expected leading self parameter");
+                    }
+                    params.push(Formal { quoted: false, variadic: false, receiver: true, name: pos, domain: pos, fallback: null });
+                    break while take(s, p, ")");
+                    expect(s, p, ",");
+                    continue;
+                }
+                expect(s, p, ":");
+                if quoted {
+                    expect(s, p, "lift");
+                }
+                let domain = annotation(s, p);
+                var fallback: ?usize = null;
+                if optional {
+                    expect(s, p, "=");
+                    fallback = p.*;
+                    scan(s, p);
+                }
+                params.push(Formal { quoted: quoted, variadic: variadic, receiver: false, name: pos, domain: domain, fallback: fallback });
+                break while take(s, p, ")");
+                expect(s, p, ",");
+            }
+            expect(s, p, "->");
+            var probe = p.*;
+            let _ = next(s, probe.ref);
+            if take(s, probe.ref, ":") {
+                result_name = p.*;
+                let _ = identifier(s, p);
+                expect(s, p, ":");
+            }
+            result = annotation(s, p);
+        } else if take(s, p, ":") {
+            result = annotation(s, p);
+        }
+        if writable and result.is_none() {
+            s.reject(start, "static requires an explicit type");
+        }
+        var clause: ?usize = null;
+        if callable and take(s, p, "where") {
+            var look = p.*;
+            if not take(s, look.ref, "ensures") {
+                let (header, after) = scope.clauses(s, p.*, owner, .function = true, .defaults = true);
+                clause = header;
+                p.* = after;
+                for i in 0usize..scope.generic_count(header) {
+                    let item = scope.headers[header].params[i];
+                    for j in 0usize..params.len() {
+                        var at = params[j].name.*;
+                        if identifier(s, at.ref) == item.name.as_str() {
+                            s.reject(item.pos.*, "duplicate comptime parameter");
+                        }
+                    }
+                }
+            }
+            while take(s, p, "ensures") {
+                guarantees.push(p.*);
+                scan(s, p, .guard = true);
+                break while not take(s, p, ",");
+            }
+        }
+        var body = p.*;
+        var end = body;
+        if callable and take(s, p, "{") {
+            body = p.*;
+            balanced(s, p, "}");
+            end = p.* - 1usize;
+        } else {
+            expect(s, p, "=");
+            body = p.*;
+            scan(s, p);
+            end = p.*;
+            if not take(s, p, ";") and s.text.byte((end - 1usize).as(u64)) != 125u8 {
+                s.reject(end, "expected ';'");
+            }
+        }
+        scope
+            .staged
+            .push(
+                Definition {
+                    writable: writable,
+                    guarantees: guarantees,
+                    result_name: result_name,
+                    clause: clause,
+                    parent: parent,
+                    name: start,
+                    owner: owner,
+                    callable: callable,
+                    params: params,
+                    result: result,
+                    body: body,
+                    end: end,
+                },
+            );
+        cursor
+    }
+}
+
+struct Actual {
+    label: ?String,
+    value: Value,
+}
+
+fn classify(scope: *Namespace, s: Input, pos: usize, query: str, ty: ValueType) -> bool {
+    return ty == ValueType.boolean while query == "is_bool" or query == "is_boolean";
+    let kind = ty.integer_kind();
+    return kind.is_some() while query == "is_int" or query == "is_integer";
+    if query == "is_signed" or query == "is_signed_int" or query == "is_signed_integer" {
+        return kind.is_some() and kind.unwrap().signed();
+    }
+    if query == "is_unsigned" or query == "is_unsigned_int" or query == "is_unsigned_integer" {
+        return kind.is_some() and not kind.unwrap().signed();
+    }
+    if query == "is_struct" or query == "is_enum" or query == "is_newtype" {
+        let .nominal(id) = ty else { return false; }
+        let decl = scope.declaration(id);
+        return decl.wrapper.* while query == "is_newtype";
+        if query == "is_struct" {
+            return decl.record.*;
+        }
+        return decl.enumeration();
+    }
+    if query == "is_pointer" {
+        let .pointer(_) = ty else { return false; }
+        return true;
+    }
+    if query == "is_tuple" {
+        let .product(_) = ty else { return false; }
+        return true;
+    }
+    if query == "is_function" or query == "is_fn" {
+        let .function(_) = ty else { return false; }
+        return true;
+    }
+    s.reject(pos, "unsupported type predicate")
+}
+
+-- Validate an open requirement with symbolic inputs. Its truth is
+-- determined at application, in the declaring module's lexical scope.
+pub fn test_predicate(scope: *Namespace, files: Slice<Source>, header: usize, start: usize, end: usize, args: Slice<Argument>, open: bool) -> bool {
+    let owner = scope.headers[header].owner.*;
+    let s = files[owner].input();
+    let locals = Vec<Local>.new();
+    for j in 0usize..scope.generic_count(header) {
+        let input = args[j].*;
+        input match {
+            .environment(_) => continue,
+            _ => {},
+        }
+        let pos = scope.headers[header].params[j].pos.*;
+        var value = Value.from_argument(s, owner, pos, input);
+        scope.value_slot(header, j) match {
+            (_, .pointer(_))? => {},
+            (_, ty)? => value = value.coerce(s, pos, scalar_kind(s, pos, ty), false),
+            null => {},
+        }
+        locals.push(Local { pos: pos, value: value });
+    }
+    let eval = Eval { boundary: (owner, end), files: files, scope: scope, definitions: scope.staged.as_slice(), active: scope.evaluating.as_slice() }
+    let store = Store { objects: Vec<Vec<Property>>.new(), initializers: Vec<Vec<u64>>.new() }
+    let (value, after) = eval.expression(store.ref, owner, start, locals.as_slice(), open, 0usize);
+    var actual = after;
+    var limit = end;
+    skip(s, actual.ref);
+    skip(s, limit.ref);
+    if value.kind != Kind.boolean or value.optional or actual != limit {
+        s.reject(start, "expected boolean comptime requirement");
+    }
+    open or value.bits != 0u64
+}
+
+struct Eval {
+    boundary: ?Tuple<usize, usize>,
+    files: Slice<Source>,
+    scope: *Namespace,
+    definitions: Slice<Definition>,
+    active: Slice<bool>,
+}
+
+derive Clone, Copy for Eval;
+
+impl Eval {
+    fn nominal_domain(self, s: Input, pos: usize, id: usize) -> Kind {
+        let decl = self.scope.declaration(id);
+        if not decl.record.* and not decl.enumeration() {
+            s.reject(pos, "unsupported comptime storage value");
+        }
+        return .record(id) while decl.record.*;
+        for i in 0usize..decl.arities.len() {
+            if decl.arities[i].* != 0usize {
+                s.reject(pos, "unsupported comptime enum payload");
+            }
+        }
+        .enumeration(id)
+    }
+
+    fn convert(self, s: Input, pos: usize, value: Value, kind: Kind, optional: bool) -> Value {
+        if value.kind == Kind.symbol {
+            kind match {
+                .enumeration(id) => {
+                    let source = self.files[value.owner].input();
+                    var p = value.pos;
+                    if take(source, p.ref, ".") {
+                        let key = path(source, p.ref);
+                        let tag = self.scope.declaration(id).variant(source, value.pos, key.as_str());
+                        let result = Value.new(kind, value.owner, value.pos, .bits = tag.as(u64));
+                        return result.coerce(s, pos, kind, optional);
+                    }
+                },
+                _ => {},
+            }
+        }
+        value.coerce(s, pos, kind, optional)
+    }
+
+    fn domain(self, owner: usize, offset: usize) -> Tuple<Kind, bool> {
+        let s = self.files[owner].input();
+        var pos = offset;
+        let optional = take(s, pos.ref, "?");
+        if take(s, pos.ref, "*") {
+            s.reject(offset, "pointer in comptime domain");
+        }
+        let start = pos;
+        let name = path(s, pos.ref);
+        if take(s, pos.ref, "<") {
+            pos = start;
+            let expression = TypeUse.parse(s, pos.ref);
+            let .nominal(id) = expression.resolve(self.scope, self.files, owner) else { s.reject(offset, "expected nominal type"); }
+            return (self.nominal_domain(s, offset, id), optional);
+        }
+        let resolved = self.scope.find(self.files, owner, name.as_str(), offset) match {
+            .binding(file, start)? => {
+                var at = start;
+                String.from_str(identifier(self.files[file].input(), at.ref))
+            },
+            .type_head(_)? => {
+                let id = self.scope.nominal(self.files, owner, name.as_str(), offset);
+                return (self.nominal_domain(s, offset, id), optional);
+            },
+            null => name,
+            _ => s.reject(offset, "expected a comptime domain"),
+        }
+        let key = resolved.as_str();
+        let kind = if key == "Object" {
+            Kind.object
+        } else if key == "Symbol" {
+            Kind.symbol
+        } else if key == "bool" {
+            Kind.boolean
+        } else if IntegerKind.parse(key).is_some() {
+            Kind.integer(IntegerKind.parse(key).unwrap())
+        } else if key == "str" {
+            Kind.text
+        } else if key == "Type" {
+            Kind.type_value
+        } else {
+            s.reject(offset, "unsupported comptime domain")
+        }
+        return (kind, optional);
+    }
+
+    -- An address initializer denotes runtime storage. It never enters the
+    -- comptime value domain, even when its referent is a constant.
+    fn address(self, id: usize) -> ?Constant {
+        let def = self.definitions[id];
+        return null while def.callable.* or def.writable.*;
+        let owner = def.owner.*;
+        let s = self.files[owner].input();
+        let offset? = def.result.* else { return null; }
+        var p = offset;
+        return null while not take(s, p.ref, "*");
+        let (domain, optional) = self.domain(owner, p);
+        let pointee? = domain.runtime_type() else { s.reject(offset, "unsupported global pointer type"); }
+        p = def.body.*;
+        let name = path(s, p.ref);
+        let path_name? = name.as_str().strip_suffix(".ref") else { s.reject(p, "expected address initializer"); }
+        let associated = def.parent.* match {
+            parent? => self.scope.associated(self.files, owner, parent, path_name, p),
+            null => null,
+        }
+        let binding = associated match {
+            i? => self.scope.entries[i].target.*,
+            null => self.scope.target(self.files, owner, path_name, p),
+        }
+        let index = binding match {
+            .staged(i) => i,
+            .storage(i) => i,
+            _ => s.reject(p, "expected global storage"),
+        }
+        let target = self.definitions[index];
+        let annotation? = target.result.* else { s.reject(p, "expected typed storage"); }
+        let (actual, nullable) = self.domain(target.owner.*, annotation);
+        if optional or nullable or p != def.end.* or target.callable.* or actual != domain {
+            s.reject(p, "incompatible address initializer");
+        }
+        let ty = ValueType.pointer(self.scope.wrapper(.pointer, pointee));
+        Constant { parent: def.parent.*, owner: owner, name: def.name.*, ty: ty, bits: index.as(u64) }
+    }
+
+    fn invoke(
+        self,
+        records: *Store,
+        id: usize,
+        inputs: Slice<Actual>,
+        open: bool,
+        depth: usize,
+        .applied: ?Slice<Argument> = null,
+        .signature_only: bool = false,
+    ) -> Value {
+        let def = self.definitions[id];
+        let owner = def.owner.*;
+        let s = self.files[owner].input();
+        if depth > 128usize or self.active[id].* {
+            s.reject(def.body.*, "recursive comptime evaluation");
+        }
+        self.active[id].* = true;
+        let locals = Vec<Local>.new();
+        let args = Vec<Argument>.new();
+        def.clause.* match {
+            header? => {
+                if open {
+                    let vars = self.scope.variables(header);
+                    for j in 0usize..vars.len() {
+                        args.push(vars[j].*);
+                    }
+                } else {
+                    for j in 0usize..self.scope.generic_count(header) {
+                        let input = applied match {
+                            values? => values[j].*,
+                            null => {
+                                let value? = self.scope.default_input(self.files, header, j, args.as_slice()) else {
+                                    s.reject(def.name.*, "missing comptime clause input");
+                                }
+                                value
+                            },
+                        }
+                        args.push(input);
+                    }
+                    self.scope.check_bounds(self.files, s, def.name.*, header, args.as_slice());
+                }
+                for j in 0usize..args.len() {
+                    let pos = self.scope.headers[header].params[j].pos.*;
+                    var value = Value.from_argument(s, owner, pos, args[j].*);
+                    self.scope.value_slot(header, j) match {
+                        (_, .pointer(_))? => {},
+                        (_, ty)? => value = value.coerce(s, pos, scalar_kind(s, pos, ty), false),
+                        null => {},
+                    }
+                    locals.push(Local { pos: pos, value: value });
+                }
+            },
+            null => {},
+        }
+        let slots = Vec<?Value>.new();
+        for j in 0usize..def.params.len() {
+            slots.push(null);
+        }
+        let tail = Vec<Value>.new();
+        var next_pos = 0usize;
+        for i in 0usize..inputs.len() {
+            let slot_index = inputs[i].label match {
+                label? => {
+                    var slot = 0usize;
+                    while slot < slots.len() {
+                        var at = def.params[slot].name.*;
+                        break while identifier(s, at.ref) == label.as_str();
+                        slot += 1usize;
+                    }
+                    slot
+                },
+                null => {
+                    while next_pos < slots.len() {
+                        break while def.params[next_pos].variadic.* or slots[next_pos].*.is_none();
+                        next_pos += 1usize;
+                    }
+                    if next_pos < slots.len() and def.params[next_pos].variadic.* {
+                        tail.push(inputs[i].value.*);
+                        continue;
+                    }
+                    next_pos
+                },
+            }
+            if slot_index >= slots.len() or slots[slot_index].*.is_some() {
+                s.reject(def.body.*, "unknown or duplicate comptime input");
+            }
+            slots[slot_index].* = inputs[i].value.*;
+        }
+        for i in 0usize..def.params.len() {
+            let param = def.params[i].*;
+            let (kind, optional) = if param.quoted {
+                var at = param.domain;
+                let ty = TypeUse.parse(s, at.ref);
+                if ty.any_carrier() {
+                    (Kind.quoted(null), false)
+                } else {
+                    let carrier = ty.resolve_in(self.scope, self.files, owner, def.clause.*, args.as_slice(), null);
+                    let .pointer(_) = carrier else { s.reject(at, "unsupported quote carrier"); }
+                    (Kind.quoted(carrier), false)
+                }
+            } else if param.receiver {
+                let empty = Vec<Argument>.new();
+                let record = self.scope.instantiate(self.files, def.parent.*.unwrap(), empty.as_slice(), 0usize);
+                (Kind.record(record), false)
+            } else {
+                self.domain(owner, param.domain)
+            }
+            var supplied = slots[i].*;
+            if param.variadic and not (open and depth == 0usize) {
+                if supplied.is_some() and not tail.is_empty() {
+                    s.reject(param.name, "conflicting variadic inputs");
+                }
+                if supplied.is_none() {
+                    s.reject(param.name, "missing comptime variadic collector");
+                }
+            }
+            if supplied.is_none() {
+                param.fallback match {
+                    start? => {
+                        let (value, _) = self.expression(records, owner, start, locals.as_slice(), open, depth + 1usize);
+                        supplied = self.convert(s, start, value, kind, optional);
+                    },
+                    null => {},
+                }
+            }
+
+            -- Only a definition check synthesizes formal values. Calls
+            -- inside it still bind and check the supplied operands.
+            let value = if open and depth == 0usize {
+                kind match {
+                    .type_value => Value.type_input(owner, param.name, self.scope.rigid_type(s, owner, param.name)),
+                    .quoted(carrier) => {
+                        let header = self.scope.callable_binder(owner);
+                        let arg = carrier match {
+                            ty? => Argument.variable(header, 0usize, ty),
+                            null => Argument.abstract_quote(header, 0usize),
+                        }
+                        Value.quoted(owner, param.name, arg)
+                    },
+                    _ => Value.new(kind, owner, param.name),
+                }
+            } else {
+                let arg? = supplied else { s.reject(param.name, "missing comptime argument"); }
+                arg
+            }
+            locals.push(Local { pos: param.name, value: self.convert(s, param.name, value, kind, optional) });
+        }
+        if signature_only {
+            let pos? = def.result.* else { s.reject(def.name.*, "expected type result"); }
+            let (kind, optional) = self.domain(owner, pos);
+            if kind != Kind.type_value or optional {
+                s.reject(pos, "expected type result");
+            }
+            self.active[id].* = false;
+            return Value.new(kind, owner, pos);
+        }
+        let formal_count = locals.len();
+        var p = def.body.*;
+        while take(s, p.ref, "let") {
+            let start = p;
+            let _ = identifier(s, p.ref);
+            expect(s, p.ref, "=");
+            let (value, after) = self.expression(records, owner, p, locals.as_slice(), open, depth + 1usize);
+            p = after;
+            let _ = take(s, p.ref, ";");
+            locals.push(Local { pos: start, value: value });
+        }
+        var hint = IntegerKind.unsigned_size;
+        def.result.* match {
+            offset? => {
+                let (kind, _) = self.domain(owner, offset);
+                kind match {
+                    .integer(k) => hint = k,
+                    _ => {},
+                }
+            },
+            null => {},
+        }
+        let (result, after) = self.expression(records, owner, p, locals.as_slice(), open, depth + 1usize, .hint = hint);
+        p = after;
+        if p < def.end.* {
+            let _ = take(s, p.ref, ";");
+            skip(s, p.ref);
+        }
+        if p != def.end.* {
+            s.reject(p, "unexpected comptime expression suffix");
+        }
+        let output = def.result.* match {
+            offset? => {
+                let (kind, optional) = self.domain(owner, offset);
+                self.convert(s, offset, result, kind, optional)
+            },
+            null => result,
+        }
+
+        -- Body-local names do not escape to the postcondition scope.
+        locals.truncate(formal_count);
+        def.result_name.* match {
+            pos? => locals.push(Local { pos: pos, value: output }),
+            null => {},
+        }
+        for i in 0usize..def.guarantees.len() {
+            let start = def.guarantees[i].*;
+            let (condition, _) = self.expression(records, owner, start, locals.as_slice(), open, depth + 1usize);
+            if condition.kind != Kind.boolean or condition.optional {
+                s.reject(start, "expected boolean postcondition");
+            }
+            if not open and condition.bits == 0u64 {
+                s.reject(start, "comptime postcondition violated");
+            }
+        }
+        self.active[id].* = false;
+        output
+    }
+
+    -- Evaluate in source order, then store the operands in layout order.
+    fn record_value(
+        self,
+        records: *Store,
+        owner: usize,
+        offset: usize,
+        locals: Slice<Local>,
+        open: bool,
+        depth: usize,
+        id: usize,
+    ) -> Tuple<Value, usize> {
+        let s = self.files[owner].input();
+        let count = self.scope.definitions[id].fields.len();
+        let fields = Vec<?u64>.new();
+        for j in 0usize..count {
+            fields.push(null);
+        }
+        var p = offset;
+        while not take(s, p.ref, "}") {
+            let pos = p;
+            let label = identifier(s, p.ref);
+            let index = self.scope.declaration(id).field(self.files, owner, pos, label);
+            if fields[index].*.is_some() {
+                s.reject(pos, "duplicate constant field");
+            }
+            expect(s, p.ref, ":");
+            let ty = self.scope.definitions[id].fields[index].*;
+            let hint = ty match {
+                .integer(k) => k,
+                _ => IntegerKind.unsigned_size,
+            }
+            let (value, end) = self.expression(records, owner, p, locals, open, depth + 1usize, .hint = hint);
+            let value = ty match {
+                .nominal(id) => self.convert(s, pos, value, self.nominal_domain(s, pos, id), false),
+                _ => value,
+            }
+            if value.optional or value.kind.runtime_type() != ty {
+                s.reject(pos, "constant field type mismatch");
+            }
+            fields[index].* = value.bits;
+            p = end;
+            break while take(s, p.ref, "}");
+            expect(s, p.ref, ",");
+        }
+        let values = Vec<u64>.new();
+        for i in 0usize..count {
+            let bits? = fields[i].* else { s.reject(offset, "missing constant field"); }
+            values.push(bits);
+        }
+        let key = records.initializers.len();
+        records.initializers.push(values);
+        (Value.new(.record(id), owner, offset, .bits = key.as(u64)), p)
+    }
+
+    fn product(
+        self,
+        records: *Store,
+        owner: usize,
+        offset: usize,
+        locals: Slice<Local>,
+        open: bool,
+        depth: usize,
+        hint: ?IntegerKind,
+    ) -> Tuple<Value, usize> {
+        let (first, end) = self.primary(records, owner, offset, locals, open, depth, .hint = hint);
+        let s = self.files[owner].input();
+        var left = first;
+        var p = end;
+        while true {
+            var look = p;
+            break while not take(s, look.ref, "*");
+            p = look;
+            let (right, after) = self.primary(records, owner, p, locals, open, depth + 1usize, .hint = hint);
+            let kind = left.kind match {
+                .integer(k) => k,
+                _ =>
+                    right.kind match {
+                        .integer(k) => k,
+                        _ => s.reject(p, "expected a fixed integer domain"),
+                    },
+            }
+            let a = left.coerce(s, p, .integer(kind), false);
+            let b = right.coerce(s, p, .integer(kind), false);
+            left = Value.new(.integer(kind), owner, offset);
+            if not open {
+                let x = kind.signed() and a.bits.wrapping_shr(63u32) != 0u64;
+                let y = kind.signed() and b.bits.wrapping_shr(63u32) != 0u64;
+                let m = if x { 0u64.wrapping_sub(a.bits) } else { a.bits }
+                let n = if y { 0u64.wrapping_sub(b.bits) } else { b.bits }
+                if m != 0u64 and n > 18446744073709551615u64 / m {
+                    s.reject(p, "comptime multiplication overflow");
+                }
+                left = Value.new(.literal(x != y), owner, offset, .bits = m * n).coerce(s, p, .integer(kind), false);
+            }
+            p = after;
+        }
+        (left, p)
+    }
+
+    fn expression(
+        self,
+        records: *Store,
+        owner: usize,
+        offset: usize,
+        locals: Slice<Local>,
+        open: bool,
+        depth: usize,
+        .hint: ?IntegerKind = null,
+        .conjunction: bool = false,
+    ) -> Tuple<Value, usize> {
+        let s = self.files[owner].input();
+        let (first, end) = self.equality(records, owner, offset, locals, open, depth, .hint = hint);
+        var result = first;
+        var cursor = end;
+        while true {
+            var p = cursor;
+            let both = take(s, p.ref, "and");
+            break while not both and (conjunction or not take(s, p.ref, "or"));
+            if result.kind != Kind.boolean or result.optional {
+                s.reject(cursor, "expected boolean logical operand");
+            }
+            let short = not open and result.bits != 0u64 != both;
+
+            -- Check the skipped operand in the open phase. Its value cannot
+            -- affect the result and its arithmetic must not execute.
+            let (right, after) = if both {
+                self.equality(records, owner, p, locals, open or short, depth + 1usize)
+            } else {
+                self.expression(records, owner, p, locals, open or short, depth + 1usize, .conjunction = true)
+            }
+            if right.kind != Kind.boolean or right.optional {
+                s.reject(p, "expected boolean logical operand");
+            }
+            if not short {
+                result = right;
+            }
+            cursor = after;
+        }
+        (result, cursor)
+    }
+
+    fn equality(
+        self,
+        records: *Store,
+        owner: usize,
+        offset: usize,
+        locals: Slice<Local>,
+        open: bool,
+        depth: usize,
+        .hint: ?IntegerKind = null,
+    ) -> Tuple<Value, usize> {
+        let (left, end) = self.product(records, owner, offset, locals, open, depth, hint);
+        let s = self.files[owner].input();
+        var p = end;
+        let equal = take(s, p.ref, "==");
+        if not equal and not take(s, p.ref, "!=") {
+            return (left, end);
+        }
+        let (right, after) = self.product(records, owner, p, locals, open, depth + 1usize, null);
+        if left.kind != Kind.type_value {
+            let kind = left.kind match {
+                .literal(_) => right.kind,
+                _ => left.kind,
+            }
+            kind match {
+                .integer(_) => {},
+                .boolean => {},
+                _ => s.reject(end, "unsupported equality domain"),
+            }
+            let a = left.coerce(s, end, kind, false);
+            let b = right.coerce(s, end, kind, false);
+            return (Value.new(.boolean, owner, offset, .bits = (a.bits == b.bits == equal).as(u64)), after);
+        }
+        let a? = left.represented else { s.reject(end, "expected type equality operands"); }
+        let b? = right.represented else { s.reject(end, "expected type equality operands"); }
+        if left.optional or right.optional or (not open and (self.scope.open_type(a) or self.scope.open_type(b))) {
+            s.reject(end, "unresolved type equality");
+        }
+        (Value.new(.boolean, owner, offset, .bits = (a == b == equal).as(u64)), after)
+    }
+
+    fn primary(
+        self,
+        records: *Store,
+        owner: usize,
+        offset: usize,
+        locals: Slice<Local>,
+        open: bool,
+        depth: usize,
+        .hint: ?IntegerKind = null,
+    ) -> Tuple<Value, usize> {
+        var cursor = offset;
+        let p = cursor.ref;
+        let s = self.files[owner].input();
+        let start = p.*;
+        if depth > 128usize {
+            s.reject(start, "comptime expression nesting limit");
+        }
+        if take(s, p, "(") {
+            let (value, end) = self.expression(records, owner, p.*, locals, open, depth + 1usize, .hint = hint);
+            p.* = end;
+            expect(s, p, ")");
+            return (value, cursor);
+        }
+        if take(s, p, "not") {
+            let (value, end) = self.primary(records, owner, p.*, locals, open, depth + 1usize);
+            if value.kind != Kind.boolean or value.optional {
+                s.reject(start, "expected boolean operand");
+            }
+            return (Value.new(.boolean, owner, start, .bits = (value.bits == 0u64).as(u64)), end);
+        }
+        if take(s, p, "if") {
+            let (condition, after) = self.expression(records, owner, p.*, locals, open, depth + 1usize);
+            if condition.kind != Kind.boolean or condition.optional {
+                s.reject(start, "expected comptime boolean");
+            }
+            p.* = after;
+            var result: ?Value = null;
+            for i in 0usize..2usize {
+                if i == 1usize {
+                    expect(s, p, "else");
+                }
+                let block = take(s, p, "{");
+                if not block {
+                    var look = p.*;
+                    if i == 0usize or not take(s, look.ref, "if") {
+                        s.reject(p.*, "expected conditional block");
+                    }
+                }
+                let selected = if condition.bits != 0u64 { 0usize } else { 1usize }
+                if not open and i != selected {
+                    if block {
+                        balanced(s, p, "}");
+                    } else {
+                        scan(s, p);
+                    }
+                    continue;
+                }
+                let (value, end) = self.expression(records, owner, p.*, locals, open, depth + 1usize, .hint = hint);
+                p.* = end;
+                if block {
+                    expect(s, p, "}");
+                }
+                result match {
+                    previous? => {
+                        if previous.kind != value.kind or previous.optional != value.optional {
+                            s.reject(start, "inconsistent comptime branch types");
+                        }
+                    },
+                    null => result = value,
+                }
+            }
+            return (result.unwrap(), cursor);
+        }
+        if take(s, p, "{") {
+            let fields = Vec<Property>.new();
+            while not take(s, p, "}") {
+                let name = identifier(s, p);
+                for i in 0usize..fields.len() {
+                    if fields[i].name.as_str() == name {
+                        s.reject(p.*, "duplicate object field");
+                    }
+                }
+                expect(s, p, ":");
+                let (value, after) = self.expression(records, owner, p.*, locals, open, depth + 1usize);
+                p.* = after;
+                fields.push(Property { name: String.from_str(name), value: value });
+                break while take(s, p, "}");
+                expect(s, p, ",");
+            }
+            let index = records.objects.len();
+            records.objects.push(fields);
+            return (Value.new(.object, owner, start, .bits = index.as(u64)), cursor);
+        }
+        if take(s, p, ".") {
+            let _ = path(s, p);
+            return (Value.new(.symbol, owner, start), cursor);
+        }
+        var probe = p.*;
+        let token = next(s, probe.ref);
+        if token.starts_with("\"") {
+            let text = string_literal(s, p);
+            let .text(id) = self.scope.intern_text(text.as_str()) else { std.process.abort(); }
+            return (Value.new(.text, owner, start, .bits = id.as(u64)), cursor);
+        }
+        if token == "true" or token == "false" or token == "null" {
+            p.* = probe;
+            return (Value.new(.absent, owner, start), cursor) while token == "null";
+            return (Value.new(.boolean, owner, start, .bits = (token == "true").as(u64)), cursor);
+        }
+        let negative = token == "-";
+        let digits = if negative { next(s, probe.ref) } else { token }
+        integer_token(s, digits, start) match {
+            (n, explicit)? => {
+                p.* = probe;
+                let literal = Value.new(.literal(negative), owner, start, .bits = n);
+                let domain = if explicit.is_some() { explicit } else { hint }
+                let kind? = domain else { return (literal, cursor); }
+                return (literal.coerce(s, start, .integer(kind), false), cursor);
+            },
+            null =>
+                if negative {
+                    s.reject(start, "expected integer literal");
+                },
+        }
+        var look = start;
+        if token != "?" and token != "*" {
+            let _ = path(s, look.ref);
+        }
+        if token == "?" or token == "*" or take(s, look.ref, "<") {
+            let ty = TypeUse.parse(s, p);
+            for j in 0usize..ty.nodes.len() {
+                let node = ty.nodes[j];
+                continue while node.prefix.* != Prefix.plain or node.arity.* != 0usize;
+                var k = locals.len();
+                while k > 0usize {
+                    k -= 1usize;
+                    var at = locals[k].pos.*;
+                    continue while identifier(s, at.ref) != node.path.as_str();
+                    let input = locals[k].value.*;
+                    input.identity match {
+                        arg? => {
+                            node.prefix.* = .captured(arg);
+                            break;
+                        },
+                        null => {},
+                    }
+                    let t? = input.represented else { s.reject(node.pos.*, "expected type argument"); }
+                    if input.optional {
+                        s.reject(node.pos.*, "expected non-optional type");
+                    }
+                    node.prefix.* = .captured(.type_value(t));
+                    break;
+                }
+            }
+            let resolved = ty.resolve(self.scope, self.files, owner);
+            return (Value.type_input(owner, start, resolved), cursor);
+        }
+        let root = identifier(s, p);
+        var i = locals.len();
+        while i > 0usize {
+            i -= 1usize;
+            var pos = locals[i].pos.*;
+            continue while identifier(s, pos.ref) != root;
+            var value = locals[i].value.*;
+            while take(s, p, ".") {
+                let field = p.*;
+                let member = identifier(s, p);
+                let .record(record) = value.kind else { s.reject(field, "expected comptime record"); }
+                if value.optional {
+                    s.reject(field, "expected non-optional record");
+                }
+                var peek = p.*;
+                if take(s, peek.ref, "(") {
+                    let .declared(parent) = self.scope.definitions[record].origin.* else { std.process.abort(); }
+                    let slot? = self.scope.associated(self.files, owner, parent, member, field) else { s.reject(field, "unknown comptime method"); }
+                    let .staged(id) = self.scope.entries[slot].target.* else { s.reject(field, "expected comptime method"); }
+                    let params = self.definitions[id].params;
+                    if params.is_empty() or not params[0usize].receiver.* {
+                        s.reject(field, "expected comptime receiver");
+                    }
+                    return self.invoke_at(records, owner, p.*, locals, open, depth, id, value);
+                }
+                let index = self.scope.declaration(record).field(self.files, owner, field, member);
+                let kind = self.scope.definitions[record].fields[index].* match {
+                    .integer(k) => Kind.integer(k),
+                    .boolean => Kind.boolean,
+                    .nominal(id) => self.nominal_domain(s, field, id),
+                    _ => s.reject(field, "unsupported comptime field"),
+                }
+                let bits = if open { 0u64 } else { records.initializers[value.bits.as(usize)][index].* }
+                value = Value.new(kind, owner, field, .bits = bits);
+            }
+            if not take(s, p, "match") {
+                return (value, cursor);
+            }
+            if not value.optional and value.kind != Kind.absent {
+                s.reject(start, "expected optional subject");
+            }
+            expect(s, p, "{");
+            var present: ?Value = null;
+            var absent: ?Value = null;
+            for arm in 0usize..2usize {
+                if take(s, p, "null") {
+                    expect(s, p, "=>");
+                    if not open and value.kind != Kind.absent {
+                        scan(s, p);
+                    } else {
+                        let (arm_value, after) = self.expression(records, owner, p.*, locals, open, depth + 1usize);
+                        absent = arm_value;
+                        p.* = after;
+                    }
+                } else {
+                    let binding = p.*;
+                    let _ = identifier(s, p);
+                    expect(s, p, "?");
+                    expect(s, p, "=>");
+                    let env = Vec<Local>.new();
+                    for j in 0usize..locals.len() {
+                        env.push(locals[j].*);
+                    }
+                    var payload = value;
+                    payload.optional = false;
+                    env.push(Local { pos: binding, value: payload });
+                    if not open and value.kind == Kind.absent {
+                        scan(s, p);
+                    } else {
+                        let (arm_value, after) = self.expression(records, owner, p.*, env.as_slice(), open, depth + 1usize);
+                        present = arm_value;
+                        p.* = after;
+                    }
+                }
+                if arm == 0usize {
+                    expect(s, p, ",");
+                }
+            }
+            let _ = take(s, p, ",");
+            expect(s, p, "}");
+            if open {
+                let a? = present else { s.reject(start, "missing present arm"); }
+                let b? = absent else { s.reject(start, "missing null arm"); }
+                if a.kind != b.kind or a.optional != b.optional {
+                    s.reject(start, "comptime match result mismatch");
+                }
+            }
+            let selected = if value.kind == Kind.absent { absent } else { present }
+            let result? = selected else { s.reject(start, "missing match arm"); }
+            return (result, cursor);
+        }
+        p.* = start;
+        let name = path(s, p);
+        name.as_str().strip_prefix("Type.predicates.") match {
+            query? => {
+                expect(s, p, "(");
+                let (operand, end) = self.expression(records, owner, p.*, locals, open, depth + 1usize);
+                p.* = end;
+                expect(s, p, ")");
+                let subject? = operand.represented else { s.reject(start, "expected type predicate operand"); }
+                if operand.optional {
+                    s.reject(start, "expected type predicate operand");
+                }
+                let answer = classify(self.scope, s, start, query, subject);
+                if not open and self.scope.open_type(subject) {
+                    s.reject(start, "unresolved type predicate operand");
+                }
+                return (Value.new(.boolean, owner, start, .bits = answer.as(u64)), cursor);
+            },
+            null => {},
+        }
+        IntegerKind.parse(name.as_str()) match {
+            kind? => return (Value.type_input(owner, start, .integer(kind)), cursor),
+            null => {},
+        }
+        return (Value.type_input(owner, start, .boolean), cursor) while name.as_str() == "bool";
+        return (Value.type_input(owner, start, .text), cursor) while name.as_str() == "str";
+        let terminal = self.boundary match {
+            (unit, end)? => owner == unit and p.* >= end and start < end,
+            null => false,
+        }
+        if not terminal and take(s, p, "{") {
+            let id = self.scope.nominal(self.files, owner, name.as_str(), start);
+            if not self.scope.declaration(id).record.* {
+                s.reject(start, "expected a record constructor");
+            }
+            return self.record_value(records, owner, p.*, locals, open, depth, id);
+        }
+        self.scope.variant_path(self.files, owner, name.as_str(), start, null) match {
+            (id, tag)? => {
+                let kind = self.nominal_domain(s, start, id);
+                return (Value.new(kind, owner, start, .bits = tag.as(u64)), cursor);
+            },
+            null => {},
+        }
+        let id = self.scope.target(self.files, owner, name.as_str(), start) match {
+            .type_head(_) => {
+                let ty = TypeUse.simple(name.as_str(), start);
+                return (Value.type_input(owner, start, ty.resolve(self.scope, self.files, owner)), cursor);
+            },
+            .staged(id) => id,
+            .binding(_, _) => return (Value.new(.type_value, owner, start), cursor),
+            _ => s.reject(start, "expected comptime value"),
+        }
+        self.scope.constants[id].* match {
+            item? => {
+                let .pointer(_) = item.ty else { return self.invoke_at(records, owner, p.*, locals, open, depth, id, null); }
+                return (Value.quoted(owner, start, .global(item.bits.as(usize), item.ty)), cursor);
+            },
+            null => {},
+        }
+        self.invoke_at(records, owner, p.*, locals, open, depth, id, null)
+    }
+
+    fn invoke_at(
+        self,
+        records: *Store,
+        owner: usize,
+        offset: usize,
+        locals: Slice<Local>,
+        open: bool,
+        depth: usize,
+        id: usize,
+        receiver: ?Value,
+    ) -> Tuple<Value, usize> {
+        let s = self.files[owner].input();
+        var cursor = offset;
+        let p = cursor.ref;
+        let args = Vec<Actual>.new();
+        receiver match {
+            v? => args.push(Actual { label: null, value: v }),
+            null => {},
+        }
+        if self.definitions[id].callable.* {
+            expect(s, p, "(");
+            while not take(s, p, ")") {
+                var at = p.*;
+                var label: ?String = null;
+                if take(s, at.ref, ".") {
+                    let key = identifier(s, at.ref);
+                    if take(s, at.ref, "=") {
+                        label = String.from_str(key);
+                        p.* = at;
+                    }
+                }
+                let (value, after) = self.expression(records, owner, p.*, locals, open, depth + 1usize);
+                p.* = after;
+                args.push(Actual { label: label, value: value });
+                break while take(s, p, ")");
+                expect(s, p, ",");
+            }
+        }
+        return (self.invoke(records, id, args.as_slice(), open and self.definitions[id].callable.*, depth + 1usize), cursor);
+    }
+}
+
+impl Table {
+    fn check(*self, scope: *Namespace, files: Slice<Source>) -> Vec<usize> {
+        for i in 0usize..scope.staged.len() {
+            scope.evaluating.push(false);
+            scope.constants.push(null);
+        }
+        let records = Store { objects: Vec<Vec<Property>>.new(), initializers: Vec<Vec<u64>>.new() }
+        let evaluator = Eval { boundary: null, files: files, scope: scope, definitions: scope.staged.as_slice(), active: scope.evaluating.as_slice() }
+        let args = Vec<Actual>.new();
+        let locals = Vec<Local>.new();
+        for i in 0usize..scope.staged.len() {
+            let def = scope.staged[i];
+            var entry = evaluator.address(i);
+            if entry.is_none() {
+                let value = evaluator.invoke(records.ref, i, args.as_slice(), def.callable.*, 0usize);
+                if not def.callable.* and not value.optional and def.result.*.is_some() {
+                    value.kind.runtime_type() match {
+                        t? => entry = Constant { parent: def.parent.*, owner: def.owner.*, name: def.name.*, ty: t, bits: value.bits },
+                        null => {},
+                    }
+                }
+            }
+            if def.writable.* and entry.is_none() {
+                files[def.owner.*].input().reject(def.name.*, "unsupported static initializer");
+            }
+            scope.constants[i].* = entry;
+        }
+        let defaults = Vec<usize>.new();
+        let functions = Vec<Tuple<usize, usize, usize>>.new();
+        for i in 0usize..self.attachments.len() {
+            let attachment = self.attachments[i];
+            let owner = attachment.owner.*;
+            let s = files[owner].input();
+            let pos = attachment.pos.*;
+            let (obj, _) = evaluator.expression(records.ref, owner, pos, locals.as_slice(), false, 0usize);
+            if obj.kind != Kind.object or obj.optional {
+                s.reject(pos, "expected attribute object");
+            }
+            let fields = records.objects[obj.bits.as(usize)];
+            attachment.site.* match {
+                .function(start) => functions.push((owner, start, obj.bits.as(usize))),
+                _ => {},
+            }
+            for j in 0usize..fields.len() {
+                let key = fields[j].name.as_str();
+                let value = fields[j].value.*;
+                continue while not key.starts_with("__flurry_");
+                if key == "__flurry_abi" {
+                    attachment.site.* match {
+                        .function(_) => {},
+                        .record(index) => scope.templates[index].c_abi.* = true,
+                        _ => s.reject(pos, "unsupported ABI target"),
+                    }
+                    if value.kind != Kind.symbol or value.optional {
+                        s.reject(pos, "expected ABI symbol");
+                    }
+                    let source = files[value.owner].input();
+                    var at = value.pos;
+                    let _ = take(source, at.ref, ".");
+                    if path(source, at.ref).as_str() != "c" {
+                        s.reject(pos, "unsupported calling convention");
+                    }
+                    continue;
+                }
+                if value.kind != Kind.boolean or value.optional {
+                    s.reject(pos, "expected boolean attribute");
+                }
+                let enabled = value.bits != 0u64;
+                attachment.site.* match {
+                    .function(_) => {
+                        if key != "__flurry_experimental" and key != "__flurry_stable" {
+                            s.reject(pos, "unsupported function attribute");
+                        }
+                    },
+                    .strategy(index) => {
+                        if key != "__flurry_derivation_default" {
+                            s.reject(pos, "unsupported strategy attribute");
+                        }
+                        if enabled {
+                            defaults.push(index);
+                        }
+                    },
+                    .record(_) => s.reject(pos, "unsupported record attribute"),
+                    .enumeration(index) => {
+                        if key != "__flurry_intrinsic_enum" {
+                            s.reject(pos, "unsupported enum attribute");
+                        }
+                        scope.templates[index].intrinsic.* = enabled;
+                    },
+                }
+            }
+        }
+        scope.metadata.* = Metadata { functions: functions, objects: records.objects }
+        scope.initializers.* = records.initializers;
+        defaults
+    }
+}
+
+-- Parentheses invoke a comptime body. Angle brackets retain the
+-- declaration identity of a normal form or nominal application.
+-- A suspended call keeps declaration and binder identities. No sample
+-- value is evaluated to choose a result while a required input is open.
+pub struct Deferred {
+    owner: usize,
+    pos: usize,
+    index: usize,
+    clauses: Vec<Argument>,
+    labels: Vec<?usize>,
+    values: Vec<Argument>,
+}
+
+impl Deferred {
+    fn intern(
+        scope: *Namespace,
+        files: Slice<Source>,
+        owner: usize,
+        pos: usize,
+        index: usize,
+        clauses: Slice<Argument>,
+        labels: Slice<?usize>,
+        values: Slice<Argument>,
+    ) -> ValueType {
+        let s = files[owner].input();
+        for i in 0usize..scope.delayed.len() {
+            let item = scope.delayed[i];
+            continue while item.index.* != index or item.values.len() != values.len() or item.clauses.len() != clauses.len();
+            var same = true;
+            for j in 0usize..clauses.len() {
+                if item.clauses[j].* != clauses[j].* {
+                    same = false;
+                    break;
+                }
+            }
+            for j in 0usize..values.len() {
+                if item.values[j].* != values[j].* or labels[j].*.is_some() != item.labels[j].*.is_some() {
+                    same = false;
+                    break;
+                }
+                let at? = labels[j].* else { continue; }
+                var a = at;
+                var b = item.labels[j].*.unwrap();
+                if identifier(s, a.ref) != identifier(files[item.owner.*].input(), b.ref) {
+                    same = false;
+                    break;
+                }
+            }
+            return .deferred(i) while same;
+        }
+        let item = Deferred {
+            owner: owner,
+            pos: pos,
+            index: index,
+            clauses: Vec<Argument>.new(),
+            labels: Vec<?usize>.new(),
+            values: Vec<Argument>.new(),
+        }
+        for i in 0usize..clauses.len() {
+            item.clauses.push(clauses[i].*);
+        }
+        for i in 0usize..values.len() {
+            item.labels.push(labels[i].*);
+            item.values.push(values[i].*);
+        }
+        let id = scope.delayed.len();
+        scope.delayed.push(item);
+        .deferred(id)
+    }
+
+    fn resolve(*self, scope: *Namespace, files: Slice<Source>, bindings: Slice<?Argument>) -> ?ValueType {
+        let values = Vec<Argument>.new();
+        for j in 0usize..self.values.len() {
+            let argument = self.values[j].*;
+            argument match {
+                .abstract_quote(_, slot) => {
+                    let value? = bindings[slot].* else { return null; }
+                    values.push(value);
+                },
+                .variable(_, slot, _) => {
+                    let value? = bindings[slot].* else { return null; }
+                    values.push(value);
+                },
+                _ => values.push(argument),
+            }
+        }
+        let owner = self.owner.*;
+        let pos = self.pos.*;
+        let result =
+            apply(
+                scope,
+                files,
+                self.owner.*,
+                self.pos.*,
+                self.index.*,
+                self.clauses.as_slice(),
+                self.labels.as_slice(),
+                values.as_slice(),
+                .delayed = true,
+            );
+        result.as_type(files[owner].input(), pos)
+    }
+}
+
+fn call(
+    scope: *Namespace,
+    files: Slice<Source>,
+    owner: usize,
+    pos: usize,
+    index: usize,
+    count: usize,
+    labels: Slice<?usize>,
+    values: Slice<Argument>,
+    .delayed: bool = false,
+) -> Argument {
+    let s = files[owner].input();
+    if not scope.staged[index].callable.* {
+        s.reject(pos, "constant is not callable");
+    }
+    let clauses = Vec<Argument>.new();
+    scope.staged[index].clause.* match {
+        header? => {
+            let names? = labels.slice(0usize, count) else { std.process.abort(); }
+            let order = scope.headers[header].order(s, pos, names);
+            for i in 0usize..order.len() {
+                let value = order[i].* match {
+                    j? => values[j].*,
+                    null => {
+                        let arg? = scope.default_input(files, header, i, clauses.as_slice()) else { s.reject(pos, "missing comptime clause input"); }
+                        arg
+                    },
+                }
+                clauses.push(value);
+            }
+        },
+        null => {
+            if count != 0usize {
+                s.reject(pos, "unexpected comptime clause input");
+            }
+        },
+    }
+    apply(
+        scope,
+        files,
+        owner,
+        pos,
+        index,
+        clauses.as_slice(),
+        labels.slice(count, labels.len()).unwrap(),
+        values.slice(count, values.len()).unwrap(),
+        .delayed = delayed,
+    )
+}
+
+fn apply(
+    scope: *Namespace,
+    files: Slice<Source>,
+    owner: usize,
+    pos: usize,
+    index: usize,
+    clauses: Slice<Argument>,
+    labels: Slice<?usize>,
+    values: Slice<Argument>,
+    .delayed: bool = false,
+) -> Argument {
+    let s = files[owner].input();
+    var pending = false;
+    let args = Vec<Actual>.new();
+    for i in 0usize..values.len() {
+        let label: ?String = labels[i].* match {
+            at? => {
+                var p = at;
+                String.from_str(identifier(s, p.ref))
+            },
+            null => null,
+        }
+        let input = values[i].*;
+        input match {
+            .abstract_quote(_, _) => pending = true,
+            .variable(_, _, _) => {
+                if not delayed {
+                    s.reject(pos, "unavailable comptime input");
+                }
+                pending = true;
+            },
+            _ => {},
+        }
+        let value = Value.from_argument(s, owner, pos, input);
+        args.push(Actual { label: label, value: value });
+    }
+    let eval = Eval { boundary: null, files: files, scope: scope, definitions: scope.staged.as_slice(), active: scope.evaluating.as_slice() }
+    let store = Store { objects: Vec<Vec<Property>>.new(), initializers: Vec<Vec<u64>>.new() }
+    let result = eval.invoke(store.ref, index, args.as_slice(), false, 0usize, .applied = clauses, .signature_only = pending);
+    if pending {
+        return .type_value(Deferred.intern(scope, files, owner, pos, index, clauses, labels, values));
+    }
+    if result.optional {
+        s.reject(pos, "unexpected optional comptime result");
+    }
+    result.kind match {
+        .type_value => {
+            let t? = result.represented else { s.reject(pos, "unresolved type result"); }
+            Argument.type_value(t)
+        },
+        .text => Argument.text(result.bits.as(usize)),
+        .boolean => Argument.boolean(result.bits != 0u64),
+        .integer(k) => {
+            let negative = k.signed() and result.bits.wrapping_shr(63u32) != 0u64;
+            Argument.integer(if negative { 0u64.wrapping_sub(result.bits) } else { result.bits }, negative)
+        },
+        _ => s.reject(pos, "expected a type-level argument"),
+    }
+}
+
+-- A function-valued associated item separates the callable's ordinary
+-- domains from the clause inputs captured by its defining expression.
+pub struct Callable {
+    owner: usize,
+    params: Vec<usize>,
+    result: usize,
+}
+
+impl Callable {
+    fn parse(s: Input, p: *usize, owner: usize) -> Self {
+        expect(s, p, "pure");
+        expect(s, p, "comptime");
+        expect(s, p, "fn");
+        expect(s, p, "(");
+        let params = Vec<usize>.new();
+        while not take(s, p, ")") {
+            params.push(annotation(s, p));
+            break while take(s, p, ")");
+            expect(s, p, ",");
+        }
+        expect(s, p, "->");
+        let result = annotation(s, p);
+        Callable { owner: owner, params: params, result: result }
+    }
+
+    fn check(*self, scope: *Namespace, files: Slice<Source>, other: *Callable, index: usize) {
+        let eval = Eval { boundary: null, files: files, scope: scope, definitions: scope.staged.as_slice(), active: scope.evaluating.as_slice() }
+        let source = files[other.owner.*].input();
+        let def = scope.staged[index];
+        let output? = def.result.* else { source.reject(other.result.*, "missing comptime result"); }
+        if not def.callable.* or def.params.len() != self.params.len() or other.params.len() != self.params.len() {
+            source.reject(other.result.*, "incompatible associated function arity");
+        }
+        let expected = eval.domain(self.owner.*, self.result.*);
+        if expected != eval.domain(other.owner.*, other.result.*) or expected != eval.domain(def.owner.*, output) {
+            source.reject(other.result.*, "incompatible associated function result");
+        }
+        for i in 0usize..self.params.len() {
+            let input = eval.domain(self.owner.*, self.params[i].*);
+            if input != eval.domain(other.owner.*, other.params[i].*) or input != eval.domain(def.owner.*, def.params[i].domain.*) {
+                source.reject(other.params[i].*, "incompatible associated function input");
+            }
+        }
+    }
+}

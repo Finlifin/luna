@@ -1,0 +1,216 @@
+use lexer.{Input, expect, identifier, take}
+use namespace.{Access, Namespace, Target, TypeUse, visible}
+use sources.Source;
+use std.prelude.*;
+
+-- A strategy supplies method templates. Each application reuses their
+-- lexical source and gets its own implementation and concrete Self.
+pub struct Instance {
+    clause: ?usize,
+    subject: usize,
+    interface: ?usize,
+    strategy: ?usize,
+}
+
+derive Clone, Copy for Instance;
+
+pub struct FunctionSource {
+    default_of: ?usize,
+    signature: usize,
+    implementation: ?usize,
+}
+
+derive Clone, Copy for FunctionSource;
+
+fn register(
+    scope: *Namespace,
+    files: Slice<Source>,
+    instances: *Vec<Instance>,
+    owner: usize,
+    pos: usize,
+    subject: usize,
+    interface: ?usize,
+    strategy: ?usize,
+    clause: ?usize,
+    marked: bool,
+) {
+    let requires_unsafe = interface match {
+        id? => scope.interfaces[id].is_unsafe.*,
+        null => false,
+    }
+    if requires_unsafe and not marked {
+        files[owner].input().reject(pos, if strategy.is_some() { "expected unsafe derive" } else { "expected unsafe impl" });
+    }
+    if marked and not requires_unsafe and strategy.is_none() {
+        files[owner].input().reject(pos, "unsafe impl requires an unsafe trait");
+    }
+    let unit = files[owner].unit.*;
+    let local = files[scope.declaration(subject).owner.*].unit.* == unit;
+    let s = files[owner].input();
+    interface match {
+        id? => {
+            scope.witness(subject, id, clause);
+            if not local and files[scope.interfaces[id].owner.*].unit.* != unit {
+                s.reject(pos, "foreign trait and subject");
+            }
+            for i in 0usize..instances.len() {
+                let other = instances[i].*;
+                if other.interface == id and scope.conflicts(other.subject, subject) {
+                    s.reject(pos, "overlapping implementations");
+                }
+            }
+        },
+        null => {
+            if not local {
+                s.reject(pos, "foreign inherent implementation");
+            }
+        },
+    }
+    instances.push(Instance { clause: clause, subject: subject, interface: interface, strategy: strategy });
+}
+
+struct Strategy {
+    access: Access,
+    owner: usize,
+    start: usize,
+    automatic: bool,
+    contract: TypeUse,
+    methods: Vec<usize>,
+}
+
+struct Selection {
+    pos: usize,
+    contract: String,
+    explicit: ?String,
+}
+
+struct Request {
+    clause: ?usize,
+    marked: bool,
+    owner: usize,
+    subject: TypeUse,
+    selections: Vec<Selection>,
+}
+
+pub struct Derivations {
+    strategies: Vec<Strategy>,
+    requests: Vec<Request>,
+}
+
+impl Derivations {
+    fn new() -> Self = Self { strategies: Vec<Strategy>.new(), requests: Vec<Request>.new() }
+
+    fn declare_strategy(*self, scope: *Namespace, s: Input, owner: usize, p: *usize, access: Access) -> usize {
+        let start = p.*;
+        let name = identifier(s, p);
+        let id = self.strategies.len();
+        scope.insert(owner, name, Target.strategy(id), access, start);
+        expect(s, p, "for");
+        let contract = TypeUse.parse(s, p);
+        expect(s, p, "{");
+        self
+            .strategies
+            .push(Strategy { access: access, owner: owner, start: start, automatic: false, contract: contract, methods: Vec<usize>.new() });
+        id
+    }
+
+    fn method(*self, strategy: usize, signature: usize) {
+        self.strategies[strategy].methods.push(signature);
+    }
+
+    fn request(*self, scope: *Namespace, s: Input, owner: usize, p: *usize, marked: bool) {
+        let selections = Vec<Selection>.new();
+        while true {
+            let pos = p.*;
+            let path = String.from_str(identifier(s, p));
+            var explicit: ?String = null;
+            while take(s, p, ".") {
+                let name = identifier(s, p);
+                if name == "use" and take(s, p, "(") {
+                    let strategy = String.from_str(identifier(s, p));
+                    while take(s, p, ".") {
+                        strategy.push_str(".");
+                        strategy.push_str(identifier(s, p));
+                    }
+                    expect(s, p, ")");
+                    explicit = strategy;
+                    break;
+                }
+                path.push_str(".");
+                path.push_str(name);
+            }
+            selections.push(Selection { pos: pos, contract: path, explicit: explicit });
+            break while take(s, p, "for");
+            expect(s, p, ",");
+            break while take(s, p, "for");
+        }
+        let subject = TypeUse.parse(s, p);
+        var clause: ?usize = null;
+        if take(s, p, "where") {
+            let (header, end) = scope.clauses(s, p.*, owner);
+            clause = header;
+            p.* = end;
+        }
+        expect(s, p, ";");
+        self.requests.push(Request { clause: clause, marked: marked, owner: owner, subject: subject, selections: selections });
+    }
+
+    fn expand(*self, scope: *Namespace, files: Slice<Source>, instances: *Vec<Instance>, functions: *Vec<FunctionSource>) {
+        let targets = Vec<usize>.new();
+        for i in 0usize..self.strategies.len() {
+            let strategy = self.strategies[i];
+            let owner = strategy.owner.*;
+            let id = strategy.contract.interface(scope, files, owner);
+            if strategy.automatic.* and files[owner].unit.* != files[scope.interfaces[id].owner.*].unit.* {
+                files[owner].input().reject(strategy.start.*, "foreign default strategy");
+            }
+            targets.push(id);
+        }
+        for i in 0usize..self.requests.len() {
+            let request = self.requests[i];
+            let owner = request.owner.*;
+            let s = files[owner].input();
+            let subject = scope.implementation_subject(files, owner, request.selections[0usize].pos.*, request.subject, request.clause.*);
+            for j in 0usize..request.selections.len() {
+                let selection = request.selections[j];
+                let pos = selection.pos.*;
+                let id = scope.target(files, owner, selection.contract.as_str(), pos) match {
+                    .interface(id) => id,
+                    _ => s.reject(pos, "expected trait"),
+                }
+                var chosen: ?usize = null;
+                selection.explicit match {
+                    name? => {
+                        let index = scope.target(files, owner, name.as_str(), pos) match {
+                            .strategy(index) => index,
+                            _ => s.reject(pos, "expected derivation strategy"),
+                        }
+                        if targets[index].* != id {
+                            s.reject(pos, "strategy belongs to another trait");
+                        }
+                        chosen = index;
+                    },
+                    null => {
+                        for k in 0usize..targets.len() {
+                            let candidate = self.strategies[k];
+                            continue while targets[k].* != id
+                                or not candidate.automatic.*
+                                or not visible(files, candidate.access.*, candidate.owner.*, owner);
+                            if chosen.is_some() {
+                                s.reject(pos, "ambiguous default strategy");
+                            }
+                            chosen = k;
+                        }
+                    },
+                }
+                let index? = chosen else { s.reject(pos, "missing default strategy"); }
+                let strategy = self.strategies[index];
+                let instance = instances.len();
+                register(scope, files, instances, owner, pos, subject, id, strategy.start.*, request.clause.*, request.marked.*);
+                for k in 0usize..strategy.methods.len() {
+                    functions.push(FunctionSource { default_of: null, signature: strategy.methods[k].*, implementation: instance });
+                }
+            }
+        }
+    }
+}

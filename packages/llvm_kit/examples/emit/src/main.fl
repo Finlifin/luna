@@ -4,7 +4,7 @@ use std.io.IoErr;
 -- The caller can finish the function with a fresh builder.
 fn scale(f: Function, x: Value) -> &x !LlvmErr Value {
     let builder = f.entry().builder();
-    builder.mul(x, f.constant(3u64))
+    builder.mul(x, f.constant(3u64)!)
 }
 
 fn emit() -> ![LlvmErr, IoErr] void {

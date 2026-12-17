@@ -605,6 +605,7 @@ pub struct FunctionLinkAttrs {
 
 impl FunctionLinkAttrs {
     pub fn from_decl(flags: DeclFlags, attrs: DeclAttrBits, is_test: bool) -> Self {
+        let flags = attrs.function_flags(flags);
         let abi = if flags.contains(DeclFlags::STDCALL_ABI) {
             CallConv::Stdcall
         } else if flags.contains(DeclFlags::WIN64_ABI) {
@@ -2673,6 +2674,18 @@ impl IirUnit {
         h.update_u32(self.statics.len() as u32);
         for &st in &self.statics {
             hash_decl_stable(fcu, st, &mut h);
+            // Each referencing CGU emits a definition with its initializer.
+            if let Some(cv) = fcu.decls.consts.get(st.0) {
+                h.update_u8(1);
+                crate::mono::hash_term_canonical(fcu, cv.ty, &mut h);
+                crate::mono::hash_term_canonical(fcu, cv.val, &mut h);
+            } else if let Some(data) = fcu.decls.statics.get(st.0) {
+                h.update_u8(2);
+                crate::mono::hash_term_canonical(fcu, data.ty, &mut h);
+                crate::mono::hash_term_canonical(fcu, data.init, &mut h);
+            } else {
+                h.update_u8(0);
+            }
         }
 
         self.content_hash = h.finalize();

@@ -27,6 +27,41 @@ use crate::provider::{
     type_is_enum, type_is_pointer,
 };
 
+#[derive(Clone, Copy)]
+enum ViewRoot<T> {
+    Input(T),
+    Env(u32),
+}
+
+type ViewInputs = Vec<(ViewRoot<usize>, Projection)>;
+
+type ViewMemo = FxHashMap<DeclId, Option<ViewInputs>>;
+
+fn view_call_args(body: BodyIrRef<'_>, expr: ExprId) -> Vec<(usize, ExprId)> {
+    match body.expr_view(expr) {
+        ExprView::CallSimple { arguments, .. } => arguments.iter().enumerate().collect(),
+        ExprView::Call { arguments, .. } => arguments
+            .iter()
+            .map(|a| (a.parameter as usize, a.value))
+            .collect(),
+        _ => unreachable!(),
+    }
+}
+
+fn footprint_subsumed(actual: &FootprintEntry, allowed: &[FootprintEntry]) -> bool {
+    allowed.iter().any(|a| {
+        a.kind == actual.kind
+            && ((a.root_kind == actual.root_kind
+                && a.slot == actual.slot
+                && a.field_or_target.covers(&actual.field_or_target))
+                || (a.root_kind == FootprintRootKind::RootRegion
+                    && (a.slot == MemoryRootKind::External as u32
+                        || (a.slot == MemoryRootKind::Global as u32
+                            && actual.root_kind == FootprintRootKind::GlobalStatic
+                            && a.field_or_target == Projection::Whole))))
+    })
+}
+
 /// Output produced by Sub-Verifier 2 (`memory_effects`).
 #[derive(Clone, Debug)]
 pub struct MemoryEffectOutput {
@@ -798,8 +833,15 @@ fn reanchor_valid_deps(
     deps
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PathFact {
+    Local(LocalIdx),
+    Entry(ExprId),
+}
+
 #[derive(Clone, Debug)]
 struct TwoGraphState {
+    env_param_nodes: Vec<ResourceNodeId>,
     nodes: Vec<ResourceNode>,
     /// Per-local dependency sets in $G_D$ carried by the local's value.
     local_deps: Vec<DepSet>,
@@ -813,6 +855,7 @@ struct TwoGraphState {
     local_callable_borrows: Vec<SmallVec<[u32; 4]>>,
     /// Lexical scope stack tracking locals declared in each block (for scope-exit kills).
     scopes: Vec<SmallVec<[LocalIdx; 8]>>,
+    prep_scopes: SmallVec<[usize; 4]>,
     /// Parallel scope stack tracking block/loop-iteration-scoped synthetic stack nodes
     /// (e.g., by-value `x.dyn(Trait)` backing slots) killed at scope exit after local dropck.
     scoped_nodes: Vec<SmallVec<[ResourceNodeId; 4]>>,
@@ -829,7 +872,7 @@ struct TwoGraphState {
     constant_node: ResourceNodeId,
     /// Path-sensitive boolean facts established by dominating `if` conditions (and surviving
     /// early-return guards), invalidated on reassignment of the tracked local.
-    path_facts: SmallVec<[(LocalIdx, bool); 4]>,
+    path_facts: SmallVec<[(PathFact, bool); 4]>,
     diverged: bool,
 }
 
@@ -906,8 +949,21 @@ impl TwoGraphState {
             ));
         }
 
-        let mut env_param_nodes = Vec::with_capacity(env_count);
-        for i in 0..env_count {
+        // Open quote parameters may have rigid terms but no physical
+        // locals. Keep their resource identities across branch snapshots.
+        let logical_count = fcu
+            .decls
+            .sigs
+            .get(body.header.decl.0)
+            .map(|sig| {
+                fcu_tyres::decode_param_decls(&fcu.pool, sig.type_params)
+                    .iter()
+                    .filter(|p| p.sort == fcu::Sort::Runtime)
+                    .count()
+            })
+            .unwrap_or(0);
+        let mut env_param_nodes = Vec::with_capacity(env_count.max(logical_count));
+        for i in 0..env_count.max(logical_count) {
             env_param_nodes.push(alloc_node(
                 &mut nodes,
                 ResourceOrigin::EnvParam(i as u32),
@@ -974,9 +1030,11 @@ impl TwoGraphState {
 
         Self {
             nodes,
+            env_param_nodes,
             local_deps,
             local_slot_layout_deps,
             local_callable_borrows: vec![SmallVec::new(); body.locals.len()],
+            prep_scopes: SmallVec::new(),
             scopes: vec![SmallVec::new()],
             scoped_nodes: vec![SmallVec::new()],
             local_nodes,
@@ -1227,7 +1285,15 @@ impl TwoGraphState {
     }
 
     fn declare_local(&mut self, local: LocalIdx, decl_expr: ExprId) {
-        if let Some(top) = self.scopes.last_mut() {
+        self.declare_at(local, decl_expr, false);
+    }
+
+    fn declare_at(&mut self, local: LocalIdx, decl_expr: ExprId, lexical: bool) {
+        let mut depth = self.scopes.len();
+        while lexical && depth > 1 && self.prep_scopes.contains(&depth) {
+            depth -= 1;
+        }
+        if let Some(top) = self.scopes[..depth].last_mut() {
             if !top.contains(&local) {
                 top.push(local);
             }
@@ -1311,7 +1377,7 @@ impl TwoGraphState {
         self.path_facts.retain(|f| other.path_facts.contains(f));
     }
 
-    fn set_path_fact(&mut self, local: LocalIdx, value: bool) {
+    fn set_path_fact(&mut self, local: PathFact, value: bool) {
         if let Some(slot) = self.path_facts.iter_mut().find(|(l, _)| *l == local) {
             slot.1 = value;
         } else {
@@ -1320,7 +1386,8 @@ impl TwoGraphState {
     }
 
     fn clear_path_fact(&mut self, local: LocalIdx) {
-        self.path_facts.retain(|(l, _)| *l != local);
+        self.path_facts
+            .retain(|(l, _)| *l != PathFact::Local(local));
     }
 }
 
@@ -1399,8 +1466,9 @@ struct MemoryVerifier<'a, 'fcu> {
     view_protocol_traits: SmallVec<[DeclId; 4]>,
     /// Footprints paired with the active boolean `path_facts` at the point they occurred,
     /// used to verify conditional `outcomes case <cond> => ...` contracts path-sensitively.
-    guarded_footprints: Vec<(FootprintEntry, SmallVec<[(LocalIdx, bool); 4]>)>,
+    guarded_footprints: Vec<(FootprintEntry, SmallVec<[(PathFact, bool); 4]>)>,
     /// First source expression / drop / callee provenance for each recorded `FootprintEntry`.
+    matched_conditions: FxHashSet<ExprId>,
     footprint_sites: FxHashMap<FootprintEntry, FootprintSite>,
     /// First `(return_expr, dep_origin_expr)` recorded for each `ReachabilityEdge`.
     reach_sites: FxHashMap<ReachabilityEdge, (ExprId, ExprId)>,
@@ -1504,7 +1572,7 @@ struct LoopFixpointSnapshot {
         )>,
     >,
     initialized_statics: Vec<DeclId>,
-    path_facts: Vec<(LocalIdx, bool)>,
+    path_facts: Vec<(PathFact, bool)>,
 }
 
 impl LoopFixpointSnapshot {
@@ -1561,7 +1629,7 @@ impl LoopFixpointSnapshot {
         let mut initialized_statics: Vec<DeclId> =
             state.initialized_statics.iter().copied().collect();
         initialized_statics.sort();
-        let mut path_facts: Vec<(LocalIdx, bool)> = state.path_facts.iter().copied().collect();
+        let mut path_facts: Vec<(PathFact, bool)> = state.path_facts.iter().copied().collect();
         path_facts.sort();
 
         Self {
@@ -1919,6 +1987,25 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         edges
     }
 
+    fn may_store_in(&self, storage: TermId, destination: TermId, value: TermId) -> bool {
+        let fcu = self.pt.fcu;
+        storage == TermId::ANY_TYPE
+            || is_opaque_type_param(fcu, storage)
+            || is_opaque_type_param(fcu, destination)
+            || container_can_contain_value_type(fcu, storage, value, &self.view_protocol_traits)
+            || container_can_contain_value_type_inner(
+                fcu,
+                storage,
+                destination,
+                0,
+                &mut ContainmentSearch {
+                    exclusion_budget: Some(4096),
+                    ..Default::default()
+                },
+                None,
+            )
+    }
+
     /// Issue 0050: expand the transitive closure of target resource nodes reachable from `seeds`
     /// through `state.local_deps` (with cycle protection via `visited`), stopping at non-view
     /// locals so `Connect(src, dst)` relocation updates every transitively reachable local slot
@@ -2239,6 +2326,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
     /// `RuntimeAtom` referenced in the local's `TypeRef.env`; Issue 0023) still target live
     /// storage, then kill the local's resource node.
     fn exit_top_scope_with_dropck(&mut self, state: &mut TwoGraphState, exit_expr: ExprId) {
+        if state.prep_scopes.last() == Some(&state.scopes.len()) {
+            state.prep_scopes.pop();
+        }
         let Some(frame) = state.scopes.pop() else {
             return;
         };
@@ -2876,17 +2966,17 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         });
     }
 
-    fn extract_bool_fact(&self, expr: ExprId) -> Option<(LocalIdx, bool)> {
+    fn extract_bool_fact(&self, expr: ExprId) -> Option<(PathFact, bool)> {
         if expr.is_none() || expr.index() >= self.body.node_count() {
             return None;
         }
         match self.body.expr_view(expr) {
-            ExprView::Local(l) => Some((l, true)),
+            ExprView::Local(l) => Some((PathFact::Local(l), true)),
             ExprView::Not(inner) => self.extract_bool_fact(inner).map(|(l, v)| (l, !v)),
             ExprView::ScalarEq(lhs, rhs) => {
                 match (self.body.expr_view(lhs), self.body.expr_view(rhs)) {
                     (ExprView::Local(l), ExprView::LitBool(b))
-                    | (ExprView::LitBool(b), ExprView::Local(l)) => Some((l, b)),
+                    | (ExprView::LitBool(b), ExprView::Local(l)) => Some((PathFact::Local(l), b)),
                     _ => None,
                 }
             }
@@ -2897,10 +2987,167 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
     }
 
+    fn unary_call(body: BodyIrRef<'_>, expr: ExprId) -> Option<(DeclId, ExprId)> {
+        let (callee, receiver) = match body.expr_view(expr) {
+            ExprView::CallSimple { callee, arguments } if arguments.iter().count() == 1 => {
+                (callee, arguments.iter().next()?)
+            }
+            ExprView::Call {
+                callee, arguments, ..
+            } if arguments.iter().count() == 1 => (callee, arguments.iter().next()?.value),
+            _ => return None,
+        };
+        let decl = extract_direct_callee_decl(body, callee)?;
+        // A trait default can be overridden by the selected implementation.
+        if matches!(body.expr_view(callee), ExprView::TraitMethod { .. }) {
+            return None;
+        }
+        Some((decl, receiver))
+    }
+
+    // Compose local scalar observations only along structural projections
+    // of input zero. Following a loaded pointer would change the allocation.
+    fn observation(&mut self, expr: ExprId) -> Option<(usize, Projection)> {
+        let (mut decl, receiver) = Self::unary_call(self.body, expr)?;
+        let mut memo = ViewMemo::default();
+        let (slot, mut base) = self.input_projection(self.body, receiver, &mut memo)?;
+        let mut seen = FxHashSet::default();
+        while seen.len() < 128 && seen.insert(decl) {
+            let meta = self.pt.fcu.decls.meta(decl)?;
+            if meta.module != self.caller_module
+                || !meta.flags.contains(DeclFlags::IS_SPEC)
+                || decl == self.body.header.decl
+            {
+                return None;
+            }
+            let spec = self
+                .provider
+                .body_for(self.pt, VerifyKey::Decl(decl))
+                .ok()??;
+            let body = spec.as_ref().as_ref();
+            let mut root = spec.root;
+            loop {
+                if root.is_none() {
+                    return None;
+                }
+                match body.expr_view(root) {
+                    ExprView::Return(e) => root = e,
+                    ExprView::Block { statements, result } if statements.is_empty() => {
+                        root = result
+                    }
+                    ExprView::ReadPtr(pointer) => {
+                        let (0, path) = self.input_projection(body, pointer, &mut memo)? else {
+                            return None;
+                        };
+                        return Some((slot, base.project(&path)));
+                    }
+                    _ => {
+                        let (next, receiver) = Self::unary_call(body, root)?;
+                        let (0, path) = self.input_projection(body, receiver, &mut memo)? else {
+                            return None;
+                        };
+                        base = base.project(&path);
+                        decl = next;
+                        break;
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn matches_entry(
+        &mut self,
+        state: &TwoGraphState,
+        actual: ExprId,
+        expected: ExprId,
+        fuel: &mut usize,
+    ) -> bool {
+        if actual.is_none()
+            || expected.is_none()
+            || *fuel == 0
+            || self.body.ty(actual) != self.body.ty(expected)
+        {
+            return false;
+        }
+        *fuel -= 1;
+        let operands = match (self.body.expr_view(actual), self.body.expr_view(expected)) {
+            (ExprView::Local(local), _)
+                if local.index() >= self.body.header.param_count as usize =>
+            {
+                if self.body.locals[local.index()]
+                    .flags
+                    .contains(body_ir::LocalFlags::MUTABLE)
+                {
+                    return false;
+                }
+                let decl = state.nodes[state.local_nodes[local.index()].0 as usize].decl_expr;
+                if decl.is_none() {
+                    return false;
+                }
+                let ExprView::Let { binding, value } = self.body.expr_view(decl) else {
+                    return false;
+                };
+                return binding == local && self.matches_entry(state, value, expected, fuel);
+            }
+            (ExprView::Local(a), ExprView::Local(b)) => return a == b,
+            (ExprView::LitI64(a), ExprView::LitI64(b)) => return a == b,
+            (ExprView::LitU64(a), ExprView::LitU64(b)) => return a == b,
+            (ExprView::ReadPtr(ptr), _) => {
+                let Some(origin) = self.input_projection(self.body, ptr, &mut FxHashMap::default())
+                else {
+                    return false;
+                };
+                return self.observation(expected) == Some(origin);
+            }
+            (ExprView::ScalarLe(a, b), ExprView::ScalarLe(x, y))
+            | (ExprView::ScalarLt(a, b), ExprView::ScalarLt(x, y))
+            | (ExprView::ScalarGe(a, b), ExprView::ScalarGe(x, y))
+            | (ExprView::ScalarGt(a, b), ExprView::ScalarGt(x, y))
+            | (ExprView::ScalarEq(a, b), ExprView::ScalarEq(x, y)) => (a, b, x, y),
+            (
+                ExprView::IntBinary { op, left, right },
+                ExprView::IntBinary {
+                    op: rhs_op,
+                    left: x,
+                    right: y,
+                },
+            ) if op == rhs_op => (left, right, x, y),
+            _ => return false,
+        };
+        let (a, b, x, y) = operands;
+        self.matches_entry(state, a, x, fuel) && self.matches_entry(state, b, y, fuel)
+    }
+
+    fn branch_fact(&mut self, state: &TwoGraphState, expr: ExprId) -> Option<(PathFact, bool)> {
+        if let Some(fact) = self.extract_bool_fact(expr) {
+            return Some(fact);
+        }
+        let CompactOutcomesRef::Conditional { cases, .. } = self.body.contracts.outcomes? else {
+            return None;
+        };
+        if self.suppress_loop_diags
+            || self
+                .output
+                .footprint
+                .iter()
+                .any(|fp| fp.kind != FootprintKind::Read)
+        {
+            return None;
+        }
+        for case in cases {
+            if self.matches_entry(state, expr, case.condition, &mut 128) {
+                self.matched_conditions.insert(case.condition);
+                return Some((PathFact::Entry(case.condition), true));
+            }
+        }
+        None
+    }
+
     fn record_footprint_guarded(
         &mut self,
         entry: FootprintEntry,
-        facts: &[(LocalIdx, bool)],
+        facts: &[(PathFact, bool)],
         site: FootprintSite,
     ) {
         self.record_footprint(entry.clone());
@@ -3092,6 +3339,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         let Some(node) = state.nodes.get(dep.node.0 as usize) else {
             return;
         };
+        if node.origin == ResourceOrigin::Constant {
+            self.check_constant_access(kind, site_expr);
+        }
         if matches!(
             kind,
             FootprintKind::Write | FootprintKind::Kill | FootprintKind::Move
@@ -3652,32 +3902,96 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
     }
 
+    // Materialized comptime addresses must retain the same provenance as
+    // direct address expressions, including through calls and return summaries.
+    fn storage_address(
+        &mut self,
+        state: &mut TwoGraphState,
+        expr: ExprId,
+        writable_static: Option<DeclId>,
+    ) -> DepSet {
+        let nid = if let Some(decl) = writable_static {
+            if self.classify_static_read(decl) == StaticReadKind::Volatile {
+                self.output.clears_no_sync = true;
+                self.output.memory_effect = MemoryEffect::Unknown;
+                self.output.purity_tier = PurityTier::P0;
+            }
+            state.get_or_alloc_static(decl)
+        } else {
+            state.constant_node
+        };
+        Self::address_dependency(state, expr, nid)
+    }
+
+    fn address_dependency(state: &TwoGraphState, expr: ExprId, nid: ResourceNodeId) -> DepSet {
+        let node = &state.nodes[nid.0 as usize];
+        let mut out = DepSet::new();
+        insert_dep(
+            &mut out,
+            ViewDep {
+                node: nid,
+                generation: node.generation,
+                interior_generation: None,
+                nested: false,
+                rebind_generation: None,
+                layout_epoch: node.layout_epoch,
+                field: FootprintEntry::WHOLE_SLOT,
+                strength: DepStrength::Alive,
+                origin_expr: expr,
+                indirect_deref: false,
+                from_connect: false,
+                loaded_ptr: false,
+            },
+        );
+        out
+    }
+
+    fn check_constant_access(&mut self, kind: FootprintKind, expr: ExprId) {
+        if matches!(
+            kind,
+            FootprintKind::Write | FootprintKind::Kill | FootprintKind::Move
+        ) && self.try_mark_reported(diag_code::LOCAL_REACHABILITY_VIOLATION, expr, u32::MAX)
+        {
+            self.emit_error_with_notes(
+                expr,
+                None,
+                diag_code::LOCAL_REACHABILITY_VIOLATION,
+                "cannot mutate read-only constant storage",
+                Vec::new(),
+            );
+        }
+    }
+
     fn eval_expr(&mut self, state: &mut TwoGraphState, expr: ExprId) -> DepSet {
         if expr.is_none() || expr.index() >= self.body.node_count() || state.diverged {
             return DepSet::new();
         }
         let out = match self.body.expr_view(expr) {
             // ── Literals & Constants ────────────────────────────────────────
-            ExprView::LitStr(_) => {
-                let mut deps = DepSet::new();
-                insert_dep(
-                    &mut deps,
-                    ViewDep {
-                        node: state.constant_node,
-                        generation: 0,
-                        interior_generation: None,
-                        nested: false,
-                        rebind_generation: None,
-                        layout_epoch: 0,
-                        field: FootprintEntry::WHOLE_SLOT,
-                        strength: DepStrength::Alive,
-                        origin_expr: expr,
-                        indirect_deref: false,
-                        from_connect: false,
-                        loaded_ptr: false,
-                    },
-                );
-                deps
+            ExprView::LitStr(_) => self.storage_address(state, expr, None),
+            ExprView::ComptimeValue(tr) | ExprView::StagedValue(tr) => {
+                match self.pt.fcu.pool.view(tr.core) {
+                    semantic_pool::TermData::RuntimeGlobal(gid) => {
+                        match self.pt.fcu.runtime_origins.origin(gid) {
+                            Some(fcu::GlobalRuntimeOrigin::ConstAddr { .. }) => {
+                                self.storage_address(state, expr, None)
+                            }
+                            Some(fcu::GlobalRuntimeOrigin::StaticAddr(decl)) => {
+                                self.storage_address(state, expr, Some(decl))
+                            }
+                            _ => DepSet::new(),
+                        }
+                    }
+                    semantic_pool::TermData::Rigid {
+                        decl,
+                        sort: fcu::Sort::Runtime,
+                    } => self
+                        .rigid_env_slot(decl)
+                        .and_then(|slot| state.env_param_nodes.get(slot as usize))
+                        .map(|&nid| Self::address_dependency(state, expr, nid))
+                        .unwrap_or_default(),
+                    _ => DepSet::new(),
+                }
             }
             ExprView::Unit
             | ExprView::LitBool(_)
@@ -3692,8 +4006,6 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             | ExprView::LitTerm(_)
             | ExprView::LitPendingNum { .. }
             | ExprView::TypeValue(_)
-            | ExprView::ComptimeValue(_)
-            | ExprView::StagedValue(_)
             | ExprView::OptionalAbsent
             | ExprView::VariantUnit { .. }
             | ExprView::AssociatedValue { .. }
@@ -3784,6 +4096,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             // ── Control flow & blocks ───────────────────────────────────────
             ExprView::Block { statements, result } | ExprView::CallPrep { statements, result } => {
                 state.push_scope();
+                if matches!(self.body.expr_view(expr), ExprView::CallPrep { .. }) {
+                    state.prep_scopes.push(state.scopes.len());
+                }
                 let saved_temps = std::mem::take(&mut state.stmt_temps);
                 for stmt in statements.iter() {
                     self.eval_expr(state, stmt);
@@ -3806,7 +4121,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             ExprView::Let { binding, value } => {
                 let val_deps = self.eval_expr(state, value);
                 if !state.diverged {
-                    state.declare_local(binding, expr);
+                    state.declare_at(
+                        binding,
+                        expr,
+                        self.body.locals[binding.index()]
+                            .flags
+                            .contains(body_ir::LocalFlags::LEXICAL_STORAGE),
+                    );
                     let dst_depth = Self::local_scope_depth(state, binding);
                     let dst_desc = self.describe_resource(ResourceOrigin::Local(binding));
                     self.check_scoped_stack_escape(state, &val_deps, dst_depth, expr, &dst_desc);
@@ -4059,7 +4380,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 }
                 let mut then_state = state.clone();
                 let mut else_state = state.clone();
-                if let Some((cond_local, cond_val)) = self.extract_bool_fact(condition) {
+                if let Some((cond_local, cond_val)) = self.branch_fact(state, condition) {
                     then_state.set_path_fact(cond_local, cond_val);
                     else_state.set_path_fact(cond_local, !cond_val);
                 }
@@ -4459,55 +4780,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
 
             ExprView::ConstAddress { value, .. } => {
                 self.eval_expr(state, value);
-                let mut out = DepSet::new();
-                insert_dep(
-                    &mut out,
-                    ViewDep {
-                        node: state.constant_node,
-                        generation: 0,
-                        interior_generation: None,
-                        nested: false,
-                        rebind_generation: None,
-                        layout_epoch: 0,
-                        field: FootprintEntry::WHOLE_SLOT,
-                        strength: DepStrength::Alive,
-                        origin_expr: expr,
-                        indirect_deref: false,
-                        from_connect: false,
-                        loaded_ptr: false,
-                    },
-                );
-                out
+                self.storage_address(state, expr, None)
             }
 
-            ExprView::StaticAddress(decl) => {
-                if self.classify_static_read(decl) == StaticReadKind::Volatile {
-                    self.output.clears_no_sync = true;
-                    self.output.memory_effect = MemoryEffect::Unknown;
-                    self.output.purity_tier = PurityTier::P0;
-                }
-                let nid = state.get_or_alloc_static(decl);
-                let node = &state.nodes[nid.0 as usize];
-                let mut out = DepSet::new();
-                insert_dep(
-                    &mut out,
-                    ViewDep {
-                        node: nid,
-                        generation: node.generation,
-                        interior_generation: None,
-                        nested: false,
-                        rebind_generation: None,
-                        layout_epoch: node.layout_epoch,
-                        field: FootprintEntry::WHOLE_SLOT,
-                        strength: DepStrength::Alive,
-                        origin_expr: expr,
-                        indirect_deref: false,
-                        from_connect: false,
-                        loaded_ptr: false,
-                    },
-                );
-                out
-            }
+            ExprView::StaticAddress(decl) => self.storage_address(state, expr, Some(decl)),
 
             ExprView::ReadPtr(pointer) => {
                 let ptr_deps = self.eval_expr(state, pointer);
@@ -4661,6 +4937,31 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     ) && (self.provider.needs_drop_type(self.pt, ptr_pointee_ty)
                         || type_may_own_drop_resource(self.pt.fcu, ptr_pointee_ty, 0)));
                 let write_span = self.expr_span(expr);
+                // A pointer into an owned element buffer also carries the
+                // views of existing elements. Preserve them for validity
+                // checks, but distinguish them from possible store targets.
+                let mut element_owners = SmallVec::<[ResourceNodeId; 4]>::new();
+                if ptr_deps.len() > 1 && !val_deps.is_empty() {
+                    for dest in &ptr_deps {
+                        if let ResourceOrigin::Local(loc) = state.nodes[dest.node.0 as usize].origin
+                            && let Some(meta) = self.body.locals.get(loc.index())
+                            && has_owned_storage(self.pt.fcu, meta.ty.core, 0)
+                            && container_owns_buffer_of_elem(
+                                self.pt.fcu,
+                                meta.ty.core,
+                                ptr_pointee_ty,
+                                &[],
+                                0,
+                            )
+                        {
+                            for carried in &state.local_deps[loc.index()] {
+                                if !element_owners.contains(&carried.node) {
+                                    element_owners.push(carried.node);
+                                }
+                            }
+                        }
+                    }
+                }
                 for dep in &ptr_deps {
                     self.check_dep_valid(state, dep, expr);
                     // Safe overwrite lowers to DropCallPtr on the old pointee before
@@ -4868,6 +5169,16 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                         // storage (`Param(d_idx)` with `s_idx != d_idx`, `GlobalStatic`,
                                         // or `RootRegion`) creates a cross-boundary `connect(src, dst)`
                                         // dependency edge and captures `Param(s_idx)` (Issue 0022).
+                                        if let ResourceOrigin::Param(dst) = origin
+                                            && element_owners.contains(&dep.node)
+                                            && !self.may_store_in(
+                                                self.body.locals[dst as usize].ty.core,
+                                                ptr_pointee_ty,
+                                                val_ty,
+                                            )
+                                        {
+                                            continue;
+                                        }
                                         let connect_target = match origin {
                                             ResourceOrigin::Param(d_idx) if d_idx != s_idx => {
                                                 Some(Projection::ConnectTarget(d_idx))
@@ -7621,7 +7932,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
     }
 
     fn rigid_env_slot(&self, decl: DeclId) -> Option<u32> {
-        let owner = self.body.header.decl;
+        self.rigid_env_slot_for(self.body.header.decl, decl)
+    }
+
+    fn rigid_env_slot_for(&self, owner: DeclId, decl: DeclId) -> Option<u32> {
         let sig = self.pt.fcu.decls.sigs.get(owner.0)?;
         fcu_tyres::decode_param_decls(&self.pt.fcu.pool, sig.type_params)
             .iter()
@@ -7634,7 +7948,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
     // The open definition has symbolic quote parameters. Callee holes can
     // be numbered from zero again, so recover their identities by matching
     // the declared domain against the argument carrying the dependency.
-    fn carried_rigid_slot(&self, formal: TermId, actual: TermId, index: usize) -> Option<u32> {
+    fn carried_rigid_slot(
+        &self,
+        owner: DeclId,
+        formal: TermId,
+        actual: TermId,
+        index: usize,
+    ) -> Option<u32> {
         use semantic_pool::TermData::*;
         let pool = &self.pt.fcu.pool;
         match (pool.view(formal), pool.view(actual)) {
@@ -7648,14 +7968,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     decl,
                     sort: fcu::Sort::Runtime,
                 },
-            ) if i as usize == index => self.rigid_env_slot(decl),
+            ) if i as usize == index => self.rigid_env_slot_for(owner, decl),
             (Pointer(a), Pointer(b)) | (Lift(a), Lift(b)) | (Optional(a), Optional(b)) => {
-                self.carried_rigid_slot(a, b, index)
+                self.carried_rigid_slot(owner, a, b, index)
             }
             (Nominal { decl: a, args: x }, Nominal { decl: b, args: y }) if a == b => x
                 .iter()
                 .zip(y.iter())
-                .find_map(|(&t, &v)| self.carried_rigid_slot(t, v, index)),
+                .find_map(|(&t, &v)| self.carried_rigid_slot(owner, t, v, index)),
             _ => None,
         }
     }
@@ -7839,6 +8159,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     };
                     for adep in deps {
                         writes.opaque_arg(adep);
+                        // An opaque call's conservative clobber set is not
+                        // evidence of an actual store. The contract of an
+                        // unsafe function pointer may specify a read-only
+                        // input. Keep the clobber for flow analysis.
+                        if state.nodes[adep.node.0 as usize].origin == ResourceOrigin::Constant
+                            && crate::provider::inspect_fn_signature(self.pt.fcu, callee_ty).4
+                        {
+                            continue;
+                        }
                         // Issue 0128: passing a mutable pointer/view parameter (`Param(p)`) whose
                         // pointee may own a `Drop` resource or `enum` (`*Vec<i32>`, `*Box<T>`,
                         // generic `*T`) to an impure opaque closure parameter (`fn run(v: *Vec<i32>,
@@ -8854,6 +9183,24 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         && let Some(&term) = pool.term_slice(arguments).get(index)
                     {
                         match pool.view(term) {
+                            semantic_pool::TermData::Rigid {
+                                decl,
+                                sort: fcu::Sort::Runtime,
+                            } => {
+                                if let Some(slot) = self.rigid_env_slot(decl) {
+                                    relocated.slot = slot;
+                                    self.record_footprint_guarded(
+                                        relocated,
+                                        &state.path_facts,
+                                        FootprintSite {
+                                            expr: call_expr,
+                                            callee: Some(callee_decl),
+                                            ..Default::default()
+                                        },
+                                    );
+                                    continue;
+                                }
+                            }
                             semantic_pool::TermData::Hole {
                                 index: hole,
                                 sort: fcu::Sort::Runtime,
@@ -8866,6 +9213,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                     if let Some(slot) =
                                         formals.iter().zip(arg_exprs).find_map(|(&formal, &arg)| {
                                             self.carried_rigid_slot(
+                                                self.body.header.decl,
                                                 formal,
                                                 self.body.ty(arg).core,
                                                 index,
@@ -8880,10 +9228,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 // A stateless singleton has no mutable environment storage.
                                 match self.pt.fcu.runtime_origins.origin(gid) {
                                     Some(fcu::GlobalRuntimeOrigin::DefaultAllocator) => continue,
-                                    Some(
-                                        fcu::GlobalRuntimeOrigin::StaticAddr(decl)
-                                        | fcu::GlobalRuntimeOrigin::ConstAddr { decl, .. },
-                                    ) => {
+                                    Some(fcu::GlobalRuntimeOrigin::ConstAddr { .. }) => {
+                                        self.check_constant_access(fp.kind, call_expr);
+                                        continue;
+                                    }
+                                    Some(fcu::GlobalRuntimeOrigin::StaticAddr(decl)) => {
                                         relocated.root_kind = FootprintRootKind::GlobalStatic;
                                         relocated.slot = decl.0;
                                     }
@@ -9101,7 +9450,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         dst_arg_pointee_ty,
                         other_arg_ty,
                         0,
-                        &mut SmallVec::new(),
+                        &mut ContainmentSearch::default(),
                         None,
                     )
                     && container_can_contain_value_type_inner(
@@ -9109,7 +9458,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         dst_arg_pointee_ty,
                         inner,
                         0,
-                        &mut SmallVec::new(),
+                        &mut ContainmentSearch::default(),
                         None,
                     ) {
                     for d in other_deps {
@@ -9136,6 +9485,23 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     else {
                         continue;
                     };
+                    // A receiver and the owners of its existing views can
+                    // both appear in the destination closure (including in
+                    // the seeds for a borrowed temporary). Only infer a
+                    // concrete store into a typed target that could itself
+                    // contain the value or the destination. Explicit Connect
+                    // edges above still follow all reachable storage.
+                    let storage = match dnode_origin {
+                        ResourceOrigin::Local(loc) => self.body.locals.get(loc.index()),
+                        ResourceOrigin::Param(i) => self.body.locals.get(i as usize),
+                        _ => None,
+                    };
+                    if store_kind == ContainerStoreKind::ConcreteView
+                        && let Some(meta) = storage
+                        && !self.may_store_in(meta.ty.core, dst_arg_pointee_ty, other_arg_ty)
+                    {
+                        continue;
+                    }
                     match dnode_origin {
                         ResourceOrigin::Local(loc) => {
                             let loc_ty = self
@@ -10706,7 +11072,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
 
     /// Collect allowed `FootprintEntry`s from an explicit `outcomes` clause expression.
     fn collect_allowed_outcomes(
-        &self,
+        &mut self,
         state: &TwoGraphState,
         expr: ExprId,
         out: &mut Vec<FootprintEntry>,
@@ -10928,8 +11294,259 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
     }
 
-    fn collect_spec_view_roots(
+    // A local spec may expose a structural view. Only follow checked
+    // projections of an input, never a pointer loaded from that input.
+    // A view may refer to a quote without touching any storage of its
+    // receiver. Relocate that logical slot through this call's type inputs.
+    fn view_environment(
         &self,
+        caller: BodyIrRef<'_>,
+        call: ExprId,
+        callee: ExprId,
+        args: &[(usize, ExprId)],
+        slot: u32,
+    ) -> Option<ViewRoot<ExprId>> {
+        let ExprView::FunctionInstance {
+            declaration,
+            arguments,
+        } = caller.expr_view(callee)
+        else {
+            return None;
+        };
+        let fcu = self.pt.fcu;
+        let sig = fcu.decls.sigs.get(declaration.0)?;
+        let (index, _) = fcu_tyres::decode_param_decls(&fcu.pool, sig.type_params)
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.sort == fcu::Sort::Runtime)
+            .nth(slot as usize)?;
+        let term = *fcu.pool.term_slice(arguments).get(index)?;
+        match fcu.pool.view(term) {
+            semantic_pool::TermData::Rigid {
+                decl,
+                sort: fcu::Sort::Runtime,
+            } => self
+                .rigid_env_slot_for(caller.header.decl, decl)
+                .map(ViewRoot::Env),
+            semantic_pool::TermData::Hole {
+                index: hole,
+                sort: fcu::Sort::Runtime,
+            } => {
+                if let ExprView::Call { env_arguments, .. } = caller.expr_view(call)
+                    && let Some(actual) = env_arguments.iter().nth(hole as usize)
+                {
+                    return Some(ViewRoot::Input(actual));
+                }
+                let formals = crate::provider::inspect_fn_signature(fcu, sig.sig).0;
+                args.iter()
+                    .find_map(|&(i, e)| {
+                        self.carried_rigid_slot(
+                            caller.header.decl,
+                            *formals.get(i)?,
+                            caller.ty(e).core,
+                            index,
+                        )
+                    })
+                    .map(ViewRoot::Env)
+            }
+            _ => None,
+        }
+    }
+
+    fn view_arguments(
+        &mut self,
+        caller: BodyIrRef<'_>,
+        call: ExprId,
+        callee: ExprId,
+        arguments: &[(usize, ExprId)],
+        memo: &mut ViewMemo,
+    ) -> Option<Vec<(ViewRoot<ExprId>, Projection)>> {
+        let decl = extract_direct_callee_decl(caller, callee)?;
+        let protocols = &self.pt.fcu.protocols;
+        if Some(decl) == protocols.empty_view {
+            return Some(Vec::new());
+        }
+        if Some(decl) == protocols.union_view {
+            // The variadic pack is represented by a single tuple.
+            let [(_, pack)] = arguments else { return None };
+            let ExprView::Tuple(items) = caller.expr_view(*pack) else {
+                return None;
+            };
+            return Some(
+                items
+                    .iter()
+                    .map(|e| (ViewRoot::Input(e), Projection::Whole))
+                    .collect(),
+            );
+        }
+        self.local_spec_projection(caller, callee, memo)?
+            .into_iter()
+            .map(|(slot, path)| {
+                let actual = match slot {
+                    ViewRoot::Input(i) => {
+                        ViewRoot::Input(arguments.iter().find(|(j, _)| *j == i)?.1)
+                    }
+                    ViewRoot::Env(i) => {
+                        self.view_environment(caller, call, callee, arguments, i)?
+                    }
+                };
+                Some((actual, path))
+            })
+            .collect()
+    }
+
+    fn local_spec_projection(
+        &mut self,
+        caller: BodyIrRef<'_>,
+        callee: ExprId,
+        memo: &mut ViewMemo,
+    ) -> Option<ViewInputs> {
+        // A trait method may be overridden. Only follow statically selected bodies.
+        let decl = match caller.expr_view(callee) {
+            ExprView::Function(d) | ExprView::FunctionInstance { declaration: d, .. } => d,
+            _ => return None,
+        };
+        if let Some(known) = memo.get(&decl) {
+            return known.clone();
+        }
+        // Bound the work of a single expansion. Recursive or opaque calls
+        // retain the same conservative treatment as other unknown views.
+        if memo.len() >= 128 {
+            return None;
+        }
+        memo.insert(decl, None);
+        let meta = self.pt.fcu.decls.meta(decl)?;
+        if meta.module != self.caller_module
+            || !meta.flags.contains(DeclFlags::IS_SPEC)
+            || decl == self.body.header.decl
+        {
+            return None;
+        }
+        let body = self
+            .provider
+            .body_for(self.pt, VerifyKey::Decl(decl))
+            .ok()??;
+        let projection = self.input_projections(body.as_ref().as_ref(), body.root, memo);
+        memo.insert(decl, projection.clone());
+        projection
+    }
+
+    fn input_projection(
+        &mut self,
+        body: BodyIrRef<'_>,
+        e: ExprId,
+        memo: &mut ViewMemo,
+    ) -> Option<(usize, Projection)> {
+        let mut inputs = self.input_projections(body, e, memo)?;
+        if inputs.len() != 1 {
+            return None;
+        }
+        let (ViewRoot::Input(slot), path) = inputs.pop()? else {
+            return None;
+        };
+        Some((slot, path))
+    }
+
+    fn input_projections(
+        &mut self,
+        body: BodyIrRef<'_>,
+        root: ExprId,
+        memo: &mut ViewMemo,
+    ) -> Option<ViewInputs> {
+        let mut inputs = Vec::new();
+        let mut work = vec![(root, Projection::Whole, false)];
+        let mut seen = FxHashSet::default();
+        while let Some((e, path, cell)) = work.pop() {
+            if e.is_none() || e.index() >= body.node_count() {
+                return None;
+            }
+            if !seen.insert((e, path.clone(), cell)) {
+                continue;
+            }
+            match body.expr_view(e) {
+                ExprView::Block { statements, result } if statements.is_empty() => {
+                    work.push((result, path, cell))
+                }
+                ExprView::Return(value) => work.push((value, path, cell)),
+                ExprView::MemSpecUnary {
+                    op: MemSpecUnaryOp::CellView,
+                    operand,
+                } => work.push((operand, path, true)),
+                // Never follow the target of a loaded pointer field as if
+                // the target were part of the field's own storage.
+                ExprView::Field { value, index, .. } | ExprView::AnonField { value, index, .. }
+                    if cell =>
+                {
+                    work.push((value, Projection::Field(index).project(&path), cell))
+                }
+                ExprView::MemRefCellView { target, range } if range.is_none() => {
+                    work.push((target, path, cell))
+                }
+                ExprView::PtrField { pointer, index, .. }
+                | ExprView::PtrAnonField { pointer, index, .. } => {
+                    work.push((pointer, Projection::Field(index).project(&path), cell))
+                }
+                ExprView::MemViewUnion(items) => {
+                    work.extend(items.iter().map(|item| (item, path.clone(), cell)))
+                }
+                ExprView::CallSimple { callee, .. } | ExprView::Call { callee, .. } => {
+                    let args = view_call_args(body, e);
+                    // A symbolic trait observation of a quote supplies an
+                    // environment root. It cannot prove a field projection
+                    // or a pointer origin within that opaque view.
+                    if let ExprView::TraitMethod { subject, .. } = body.expr_view(callee)
+                        && body.ty(e).core == TermId::MEMORY_VIEW
+                        && matches!(
+                            self.pt.fcu.pool.view(subject.core),
+                            semantic_pool::TermData::Rigid { .. }
+                        )
+                        && let [(0, actual)] = args.as_slice()
+                        && matches!(body.expr_view(*actual), ExprView::ComptimeValue(_))
+                        && path == Projection::Whole
+                        && !cell
+                    {
+                        work.push((*actual, path, cell));
+                        continue;
+                    }
+                    for (actual, prefix) in self.view_arguments(body, e, callee, &args, memo)? {
+                        let combined = prefix.project(&path);
+                        match actual {
+                            ViewRoot::Input(arg) => work.push((arg, combined, cell)),
+                            ViewRoot::Env(slot) => inputs.push((ViewRoot::Env(slot), combined)),
+                        }
+                    }
+                }
+                ExprView::Local(slot) if slot.index() < body.header.param_count as usize => {
+                    inputs.push((ViewRoot::Input(slot.index()), path))
+                }
+                ExprView::Local(slot)
+                    if slot.index()
+                        < body.header.param_count as usize
+                            + body.header.env_param_count as usize =>
+                {
+                    inputs.push((ViewRoot::Env(slot.0 - body.header.param_count as u32), path))
+                }
+                ExprView::ComptimeValue(value) => {
+                    let semantic_pool::TermData::Rigid {
+                        decl,
+                        sort: fcu::Sort::Runtime,
+                    } = self.pt.fcu.pool.view(value.core)
+                    else {
+                        return None;
+                    };
+                    inputs.push((
+                        ViewRoot::Env(self.rigid_env_slot_for(body.header.decl, decl)?),
+                        path,
+                    ));
+                }
+                _ => return None,
+            }
+        }
+        Some(inputs)
+    }
+
+    fn collect_spec_view_roots(
+        &mut self,
         state: &TwoGraphState,
         expr: ExprId,
         out: &mut Vec<(FootprintRootKind, u32, Projection)>,
@@ -10979,19 +11596,36 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     self.collect_spec_view_roots(state, v, out);
                 }
             }
-            ExprView::CallSimple { arguments, .. } => {
-                let start = out.len();
-                for a in arguments.iter() {
-                    self.collect_spec_view_roots(state, a, out);
+            ExprView::CallSimple { callee, .. } | ExprView::Call { callee, .. } => {
+                let args = view_call_args(self.body, expr);
+                if self.body.ty(expr).core == TermId::MEMORY_VIEW
+                    && let Some(items) = self.view_arguments(
+                        self.body,
+                        expr,
+                        callee,
+                        &args,
+                        &mut ViewMemo::default(),
+                    )
+                {
+                    for (root, path) in items {
+                        let actual = match root {
+                            ViewRoot::Input(actual) => actual,
+                            ViewRoot::Env(slot) => {
+                                out.push((FootprintRootKind::EnvParam, slot, path));
+                                continue;
+                            }
+                        };
+                        let start = out.len();
+                        self.collect_spec_view_roots(state, actual, out);
+                        for entry in &mut out[start..] {
+                            entry.2 = entry.2.project(&path);
+                        }
+                    }
+                    return;
                 }
-                for entry in &mut out[start..] {
-                    entry.2 = FootprintEntry::WHOLE_SLOT;
-                }
-            }
-            ExprView::Call { arguments, .. } => {
                 let start = out.len();
-                for a in arguments.iter() {
-                    self.collect_spec_view_roots(state, a.value, out);
+                for (_, actual) in args {
+                    self.collect_spec_view_roots(state, actual, out);
                 }
                 for entry in &mut out[start..] {
                     entry.2 = FootprintEntry::WHOLE_SLOT;
@@ -11124,7 +11758,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             let cname = self.decl_short_name(callee);
             self.push_help(&mut notes, format!("callee `{cname}` requires `{fp_text}`"));
         }
-        if site.drop_local.is_some() {
+        if code == diag_code::TRAIT_CONTRACT_VIOLATION {
+            self.push_help(
+                &mut notes,
+                format!("help: avoid `{fp_text}` or revise the trait method's `outcomes` bound"),
+            );
+        } else if site.drop_local.is_some() {
             self.push_help(
                 &mut notes,
                 format!(
@@ -11159,6 +11798,146 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         // all non-volatile `static` reads as `Mutable` (at most `P3`, rejected in `pure fn`);
         // compile-time `const` and `MemoryRootKind::Constant` remain `P4`/`P5` pure.
         StaticReadKind::Mutable
+    }
+
+    fn trait_view_accesses(
+        &mut self,
+        ordinal: u32,
+        access: &FootprintEntry,
+    ) -> Option<Vec<FootprintEntry>> {
+        let fcu = self.pt.fcu;
+        let parent = fcu.decls.meta(self.body.header.decl)?.parent.get()?;
+        let imp = fcu.decls.impls.get(parent.0)?;
+        let header = fcu.decls.traits.get(imp.trait_decl.0)?;
+        let member = DeclId(*fcu.pool.extra_slice(header.members).get(ordinal as usize)?);
+        let name = fcu.decls.meta(member)?.name;
+        let decl = fcu
+            .pool
+            .extra_slice(imp.methods)
+            .iter()
+            .copied()
+            .map(DeclId)
+            .find(|&m| fcu.decls.meta(m).is_some_and(|meta| meta.name == name))
+            .unwrap_or(member);
+        let meta = fcu.decls.meta(decl)?;
+        if meta.module != self.caller_module || !meta.flags.contains(DeclFlags::IS_SPEC) {
+            return None;
+        }
+        let body = self
+            .provider
+            .body_for(self.pt, VerifyKey::Decl(decl))
+            .ok()??;
+        let body = body.as_ref().as_ref();
+        let mut work = vec![body.root];
+        let mut result = Vec::new();
+        while let Some(e) = work.pop() {
+            if e.is_none() {
+                return None;
+            }
+            let mut entry = access.clone();
+            match body.expr_view(e) {
+                ExprView::Block { statements, result } if statements.is_empty() => {
+                    work.push(result)
+                }
+                ExprView::Return(value) => work.push(value),
+                ExprView::MemViewUnion(views) | ExprView::Tuple(views) => work.extend(views.iter()),
+                ExprView::CallSimple { arguments, .. }
+                    if body.ty(e).core == TermId::MEMORY_VIEW =>
+                {
+                    work.extend(arguments.iter())
+                }
+                ExprView::Call { arguments, .. } if body.ty(e).core == TermId::MEMORY_VIEW => {
+                    work.extend(arguments.iter().map(|a| a.value))
+                }
+                ExprView::ComptimeValue(v) => {
+                    let semantic_pool::TermData::Rigid {
+                        decl: rigid,
+                        sort: fcu::Sort::Runtime,
+                    } = fcu.pool.view(v.core)
+                    else {
+                        return None;
+                    };
+                    entry.root_kind = FootprintRootKind::EnvParam;
+                    entry.slot = self.rigid_env_slot_for(decl, rigid)?;
+                    result.push(entry);
+                }
+                _ => {
+                    let (0, projection) =
+                        self.input_projection(body, e, &mut FxHashMap::default())?
+                    else {
+                        return None;
+                    };
+                    entry.field_or_target = projection;
+                    result.push(entry);
+                }
+            }
+        }
+        Some(result)
+    }
+
+    // A method's own outcomes do not replace the guarantees visible to
+    // generic callers. Use parameter slots, not implementation names.
+    fn check_trait_accesses(&mut self) {
+        let Some(member) =
+            crate::flow_behavior::resolve_impl_trait_member(self.pt.fcu, self.body.header.decl)
+        else {
+            return;
+        };
+        let Some(sig) = self.provider.resolve_decl_sig(self.pt, member) else {
+            return;
+        };
+        let Some(contract) = self.provider.resolve_contract(self.pt, member) else {
+            return;
+        };
+        if contract.outcomes.is_empty() {
+            return;
+        }
+        let words = self.pt.fcu.pool.extra_slice(sig.result_guarantees);
+        let empty =
+            SignatureGuarantee::decode(words).any(|g| matches!(g, SignatureGuarantee::Empty));
+        let system =
+            SignatureGuarantee::decode(words).any(|g| matches!(g, SignatureGuarantee::System));
+        let mut allowed = Vec::new();
+        let mut precise = empty;
+        for g in SignatureGuarantee::decode(words) {
+            let Some(access) = FootprintEntry::from_guarantee(g) else {
+                continue;
+            };
+            precise |= matches!(access.kind, FootprintKind::Read | FootprintKind::Write);
+            if let SignatureGuarantee::ReadView(_, ordinal)
+            | SignatureGuarantee::WriteView(_, ordinal) = g
+                && let Some(roots) = self.trait_view_accesses(ordinal, &access)
+            {
+                allowed.extend(roots);
+            } else {
+                allowed.push(access);
+            }
+        }
+        if !precise {
+            return;
+        }
+        for actual in self.output.footprint.clone() {
+            if actual.kind == FootprintKind::Read
+                && actual.root_kind == FootprintRootKind::RootRegion
+                && actual.slot == MemoryRootKind::Constant as u32
+            {
+                continue;
+            }
+            let covered = match actual.kind {
+                FootprintKind::Read | FootprintKind::Write => footprint_subsumed(&actual, &allowed),
+                FootprintKind::System => system,
+                // Kill and connect may have only partial signature projections.
+                _ => !empty,
+            };
+            if !covered {
+                self.emit_outcome_violation(
+                    diag_code::TRAIT_CONTRACT_VIOLATION,
+                    actual,
+                    body_ir::SourceRange::DUMMY,
+                    None,
+                );
+            }
+        }
     }
 
     /// Enforce `ContractBoundary` (`Private | Public | CaseDef | TraitMethod`), `pure fn`
@@ -11305,19 +12084,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
         }
 
+        self.check_trait_accesses();
         // 2. Explicit `outcomes` upper-bound check (enforced on ALL boundaries when present!).
         if let Some(outcomes) = self.body.contracts.outcomes {
-            let footprint_subsumed =
-                |actual: &FootprintEntry, allowed: &[FootprintEntry]| -> bool {
-                    allowed.iter().any(|a| {
-                        a.kind == actual.kind
-                            && ((a.root_kind == actual.root_kind
-                                && a.slot == actual.slot
-                                && a.field_or_target.covers(&actual.field_or_target))
-                                || (a.root_kind == FootprintRootKind::RootRegion
-                                    && a.slot == MemoryRootKind::External as u32))
-                    })
-                };
             let code = if self.boundary == ContractBoundary::TraitMethod {
                 diag_code::TRAIT_CONTRACT_VIOLATION
             } else {
@@ -11344,7 +12113,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 CompactOutcomesRef::Conditional { cases, source } => {
                     let mut case_entries: SmallVec<
                         [(
-                            Option<(LocalIdx, bool)>,
+                            Option<(PathFact, bool)>,
                             bool,
                             Vec<FootprintEntry>,
                             Option<String>,
@@ -11357,7 +12126,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         let cond_fact = if is_else {
                             None
                         } else {
-                            self.extract_bool_fact(c.condition)
+                            self.extract_bool_fact(c.condition).or_else(|| {
+                                self.matched_conditions
+                                    .contains(&c.condition)
+                                    .then_some((PathFact::Entry(c.condition), true))
+                            })
                         };
                         if cond_fact.is_some() {
                             has_tracked_bool_cond = true;
@@ -11554,8 +12327,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
         }
 
-        // 3. Public / CaseDef / TraitMethod `&r T` return reachability check (`reachability.md`).
-        if self.boundary != ContractBoundary::Private {
+        // 3. Private bodies infer omitted reachability, but explicit targets
+        // constrain them just as they constrain public declarations.
+        if self.boundary != ContractBoundary::Private
+            || !self.body.contracts.result_reachability.is_empty()
+        {
             let mut declared: Vec<(u32, Projection)> = Vec::new();
             let mut existing_reach_spans: SmallVec<[body_ir::SourceRange; 4]> = SmallVec::new();
             // Custom `case` pattern views implicitly project views out of `*self` (param 0).
@@ -11602,7 +12378,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         }
                         _ => None,
                     };
+                    // A signature can conservatively export a whole slot for
+                    // an opaque call. Do not erase a precise local projection
+                    // when checking the implementation of that same contract.
                     if let Some((slot, path)) = entry
+                        && !(path == Projection::Whole && declared.iter().any(|(s, _)| *s == slot))
                         && !declared.iter().any(|(s, p)| *s == slot && *p == path)
                     {
                         declared.push((slot, path));
@@ -11942,6 +12722,7 @@ pub fn verify_memory_effects(
         proven_copy_rigids: affine.proven_copy_rigids.clone(),
         view_protocol_traits,
         guarded_footprints: Vec::new(),
+        matched_conditions: FxHashSet::default(),
         footprint_sites: FxHashMap::default(),
         reach_sites: FxHashMap::default(),
         impure_call_site: None,
@@ -13868,26 +14649,49 @@ fn match_tparam_subst(
     }
 }
 
+#[derive(Default)]
+struct ContainmentSearch {
+    path: SmallVec<[TermId; 16]>,
+    exclusion_budget: Option<usize>,
+    examined: FxHashSet<TermId>,
+}
+
+// Capture inference looks for a positive structural match. Excluding a
+// possible destination instead requires a negative proof, so unresolved
+// storage and recursion limits must keep that destination in the graph.
 fn container_can_contain_value_type_inner(
     fcu: &fcu::Fcu,
     container_ty: TermId,
     value_ty: TermId,
     depth: u32,
-    visited: &mut SmallVec<[TermId; 16]>,
+    visited: &mut ContainmentSearch,
     env_args: Option<&[TermId]>,
 ) -> bool {
     use semantic_pool::TermData;
-    if depth > 10 {
-        return false;
-    }
-    if container_ty == value_ty {
-        return true;
-    }
-    if env_args.is_none() {
-        if visited.contains(&container_ty) {
+    let keep_unknown = visited.exclusion_budget.is_some();
+    if let Some(remaining) = &mut visited.exclusion_budget {
+        // A single exclusion query has a fixed destination. Repeated fields
+        // can reach the same closed type along exponentially many paths.
+        // Explore it once, including when a back edge reaches an active node.
+        // Open fields must still be checked under each substitution.
+        if env_args.is_none() && !visited.examined.insert(container_ty) {
             return false;
         }
-        visited.push(container_ty);
+        if depth > 24 || *remaining == 0 {
+            return true;
+        }
+        *remaining -= 1;
+    } else if depth > 10 {
+        return false;
+    }
+    if container_ty == value_ty || (keep_unknown && container_ty == TermId::ANY_TYPE) {
+        return true;
+    }
+    if !keep_unknown && env_args.is_none() {
+        if visited.path.contains(&container_ty) {
+            return false;
+        }
+        visited.path.push(container_ty);
     }
     let res = match fcu.pool.view(container_ty) {
         TermData::TraitObject { .. } => true,
@@ -13947,6 +14751,9 @@ fn container_can_contain_value_type_inner(
             let mut found = resolved_args.iter().any(|&a| {
                 container_can_contain_value_type_inner(fcu, a, value_ty, depth + 1, visited, None)
             });
+            if keep_unknown && fcu.decls.nominals.get(decl.0).is_none() {
+                found = true;
+            }
             if !found && let Some(hdr) = fcu.decls.nominals.get(decl.0) {
                 if !hdr.fields.is_empty() {
                     let words = fcu.pool.extra_slice(hdr.fields);
@@ -14009,13 +14816,14 @@ fn container_can_contain_value_type_inner(
                     None,
                 )
             } else {
-                false
+                keep_unknown
             }
         }
+        TermData::Rigid { .. } | TermData::DeferredErrorResult { .. } => keep_unknown,
         _ => false,
     };
-    if env_args.is_none() {
-        visited.pop();
+    if !keep_unknown && env_args.is_none() {
+        visited.path.pop();
     }
     res
 }
@@ -14026,7 +14834,7 @@ fn container_can_contain_value_type(
     value_ty: TermId,
     view_traits: &[DeclId],
 ) -> bool {
-    let mut visited = SmallVec::<[TermId; 16]>::new();
+    let mut visited = ContainmentSearch::default();
     if container_can_contain_value_type_inner(fcu, container_ty, value_ty, 0, &mut visited, None) {
         return true;
     }
@@ -14036,7 +14844,7 @@ fn container_can_contain_value_type(
         semantic_pool::TermData::Optional(inner) | semantic_pool::TermData::Pointer(inner)
             if type_can_hold_concrete_pointer_or_view(fcu, inner, 0, view_traits) =>
         {
-            visited.clear();
+            visited.path.clear();
             container_can_contain_value_type_inner(fcu, container_ty, inner, 0, &mut visited, None)
         }
         _ => false,
@@ -14125,6 +14933,16 @@ fn classify_container_store(
                 }
             }
         }
+    }
+    // Specialization can replace the shared type parameter in both
+    // positions with the actual element type. Preserve the same possible
+    // transfer when a complete input value is an element of the applied
+    // destination type, even if no Bound terms remain in the signature.
+    if let TermData::Nominal { args, .. } = fcu.pool.view(dst_pointee_ty)
+        && args.contains(&other_arg_ty)
+        && type_can_hold_concrete_pointer_or_view(fcu, other_arg_ty, 0, view_traits)
+    {
+        return ContainerStoreKind::ConcreteView;
     }
     // Concrete stores across a checked interface require a connect
     // clause. That edge has already been relocated above. A declared

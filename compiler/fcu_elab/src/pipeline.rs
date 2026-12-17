@@ -832,14 +832,109 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
             }
         }
 
-        // 4. Trait impl method signature conformance (arity, receiver, parameter types, return type).
-        let is_derive = exec.load_decl_hir(fcu, impl_decl).is_some_and(|(_, it)| {
-            matches!(it.kind, crate::hir_repr::OwnedItemKind::Derive { .. })
-        });
-        if is_derive {
+        let trait_members = decode_decl_slice(&fcu.pool, trait_hdr.members);
+        let mut equations = assoc_decls.clone();
+        for &member in &trait_members {
+            let Some(meta) = fcu.decls.meta(member) else {
+                continue;
+            };
+            if meta.kind != DeclKind::AssocType
+                || assoc_decls
+                    .iter()
+                    .any(|&id| fcu.decls.meta(id).is_some_and(|m| m.name == meta.name))
+            {
+                continue;
+            }
+            if let Some(default) = crate::sigs::associated_type_default(
+                exec,
+                &mut pt,
+                member,
+                subject,
+                &impl_clauses.trait_args,
+            ) {
+                assoc_map.insert(meta.name, default);
+                equations.push(member);
+            }
+        }
+
+        // Collect dependencies on this implementation's own associated
+        // types, including projections nested beneath type constructors.
+        let mut dependencies = HashMap::new();
+        for &ad in &equations {
+            let Some(meta) = fcu.decls.meta(ad) else {
+                continue;
+            };
+            if meta.kind != DeclKind::AssocType {
+                continue;
+            }
+            let Some(&root) = assoc_map.get(&meta.name) else {
+                continue;
+            };
+            let mut work = vec![(root, 0)];
+            let mut seen = HashSet::new();
+            let mut names = HashSet::new();
+            while let Some((term, depth)) = work.pop() {
+                if !seen.insert((term, depth)) {
+                    continue;
+                }
+                let same_subject = |base| {
+                    base == semantic_pool::shift_bound(&fcu.pool, pt.tid, subject, depth as i32, 0)
+                };
+                match fcu.pool.view(term) {
+                    TermData::FieldType {
+                        subject: base,
+                        field,
+                    } if same_subject(base) => {
+                        if let TermData::ValSymbol(name) = fcu.pool.view(field) {
+                            names.insert(name);
+                        }
+                    }
+                    TermData::AssociatedType {
+                        interface,
+                        member,
+                        subject: base,
+                        args,
+                    } if interface == trait_decl && same_subject(base) && args.is_empty() => {
+                        if let Some(m) = fcu.decls.meta(member) {
+                            names.insert(m.name);
+                        }
+                    }
+                    _ => {}
+                }
+                semantic_pool::runtime_env::map_term_children(
+                    &fcu.pool,
+                    pt.tid,
+                    term,
+                    |child, extra| {
+                        work.push((child, depth + extra));
+                        child
+                    },
+                );
+            }
+            dependencies.insert(meta.name, names);
+        }
+        // Remove leaves until only cycles and their dependants remain.
+        loop {
+            let old = dependencies.len();
+            let keys: HashSet<_> = dependencies.keys().copied().collect();
+            dependencies.retain(|_, edges| edges.iter().any(|m| keys.contains(m)));
+            if dependencies.len() == old {
+                break;
+            }
+        }
+        if !dependencies.is_empty() {
+            fcu.diags.emit(
+                unit,
+                impl_file,
+                impl_span,
+                Severity::Error,
+                Some(2202),
+                format!("cyclic associated type equations in impl of `{trait_name}`"),
+            );
             continue;
         }
-        let trait_members = decode_decl_slice(&fcu.pool, trait_hdr.members);
+
+        // 4. Trait impl method signature conformance (arity, receiver, parameter types, return type).
         let impl_methods = decode_decl_slice(&fcu.pool, impl_hdr.methods);
 
         fn unwrap_fn_sig(
@@ -1160,6 +1255,45 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
             else {
                 continue;
             };
+            // Generated methods are declared under the strategy, whose
+            // first binder is Self. Substitute the construction inputs and
+            // rebase only the method's own binders into the impl context.
+            let mut strategy_args = smallvec::SmallVec::<[TermId; 4]>::new();
+            let mut inherited = 0;
+            let mut parent_params = impl_params.len();
+            if let Some(parent) = im_meta.parent.get()
+                && fcu
+                    .decls
+                    .meta(parent)
+                    .is_some_and(|m| m.kind == DeclKind::CodeGenerator)
+            {
+                let Ok(strategy) = pt.ensure_decl_sig(parent, exec) else {
+                    continue;
+                };
+                parent_params = decode_param_decls(&fcu.pool, strategy.type_params).len();
+                strategy_args.push(subject);
+                for index in 1..parent_params {
+                    strategy_args.push(
+                        effective_trait_args
+                            .get(index - 1)
+                            .copied()
+                            .unwrap_or(TermId::ANY_TYPE),
+                    );
+                }
+                // Strategy preconditions are checked at construction. Only
+                // requirements declared by the generated method are callable
+                // obligations. Signatures store parent clauses first.
+                inherited = fcu_tyres::decode_clauses(&fcu.pool, strategy.capabilities).len();
+            }
+            let method_subst = TraitSubstitution {
+                args: &strategy_args,
+                impl_params: if strategy_args.is_empty() {
+                    0
+                } else {
+                    impl_params.len() as u32
+                },
+                ..impl_subst
+            };
             let tm_meta = fcu.decls.meta(tm);
             let (Some((im_params, im_ret)), Some((tm_params, tm_ret))) = (
                 unwrap_fn_sig(&fcu.pool, im_sig.sig),
@@ -1228,16 +1362,12 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
             //    An impl method may NOT impose extra constraints beyond those already declared
             //    on the `impl` header or the trait method itself (unless globally satisfied).
             if !im_sig.capabilities.is_empty() {
-                let im_reqs: smallvec::SmallVec<[fcu_tyres::ClauseItem; 4]> =
-                    fcu_tyres::decode_clauses(&fcu.pool, im_sig.capabilities)
-                        .into_iter()
-                        .filter(|c| !matches!(c, fcu_tyres::ClauseItem::TraitArg(_)))
-                        .collect();
-                if !im_reqs.is_empty() {
-                    let subst_t = |t: TermId| trait_subst.apply(t, 0);
-                    let tm_reqs_subst: smallvec::SmallVec<[fcu_tyres::ClauseItem; 4]> =
-                        fcu_tyres::decode_clauses(&fcu.pool, tm_sig.capabilities)
+                let requirements =
+                    |sig: &fcu::DeclSigData, subst: &TraitSubstitution<'_>, skip: usize| {
+                        let subst_t = |t: TermId| subst.apply(t, 0);
+                        fcu_tyres::decode_clauses(&fcu.pool, sig.capabilities)
                             .into_iter()
+                            .skip(skip)
                             .filter_map(|c| match c {
                                 fcu_tyres::ClauseItem::TraitArg(_) => None,
                                 fcu_tyres::ClauseItem::TraitBound {
@@ -1283,7 +1413,11 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
                                     })
                                 }
                             })
-                            .collect();
+                            .collect::<smallvec::SmallVec<[fcu_tyres::ClauseItem; 4]>>()
+                    };
+                let im_reqs = requirements(im_sig, &method_subst, inherited);
+                if !im_reqs.is_empty() {
+                    let tm_reqs_subst = requirements(tm_sig, &trait_subst, 0);
                     for req in &im_reqs {
                         if impl_clauses
                             .requirements
@@ -1388,8 +1522,8 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
             let tm_tparams = decode_param_decls(&fcu.pool, tm_sig.type_params);
             if im_tparams
                 .iter()
-                .skip(impl_params.len())
-                .map(|p| (p.sort, impl_subst.apply(p.domain, 0)))
+                .skip(parent_params)
+                .map(|p| (p.sort, method_subst.apply(p.domain, 0)))
                 .ne(tm_tparams
                     .iter()
                     .skip(trait_tparams.len())
@@ -1405,7 +1539,7 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
             // An impl binder is universally quantified, never a wildcard.
             let mut signature_types = |required, provided| {
                 let expected = trait_subst.apply(required, 1);
-                let actual = impl_subst.apply(provided, 1);
+                let actual = method_subst.apply(provided, 1);
                 if expected == actual {
                     return (expected, actual);
                 }

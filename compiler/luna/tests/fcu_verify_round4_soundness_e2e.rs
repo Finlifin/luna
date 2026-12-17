@@ -55,6 +55,114 @@ fn build_and_run_case(dir: &PathBuf, name: &str, src: &str, opt_level: Optimizat
 }
 
 #[test]
+fn interface_write_does_not_store_into_every_owner_of_a_view() {
+    let dir = fresh_temp_dir("container-owner");
+    let source = r#"struct Parent { p: *i32 }
+impl Drop for Parent { fn drop(*self) { let _ = self.p.*.*; } }
+struct Child { p: *Parent }
+struct Link { p: *Child }
+derive Clone, Copy for Link;
+struct Holder { link: Link }
+pub fn observe(h: *Holder, x: Link) { let _ = h.link.*; let _ = x; }
+fn main() -> i32 {
+    let n = 42;
+    let parent = Parent { p: n.ref }
+    let child = Child { p: parent.ref }
+    let link = Link { p: child.ref }
+    let h = Holder { link: link }
+    observe(h.ref, link);
+    42
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "owner", source);
+    assert_eq!(errors, 0, "{diagnostics}");
+
+    let temporary = source.replace(
+        "observe(h.ref, link);",
+        "observe(Holder { link: link }.ref, link);",
+    );
+    let (errors, diagnostics) = check_case(&dir, "temporary", &temporary);
+    assert_eq!(errors, 0, "{diagnostics}");
+}
+
+#[test]
+fn repeated_owner_fields_do_not_turn_local_writes_into_connections() {
+    let dir = fresh_temp_dir("repeated-owner");
+    let mut source = String::from("use std.prelude.*;\nstruct Node0 { value: i32 }\n");
+    for n in 1..=10 {
+        let prev = n - 1;
+        source.push_str(&format!(
+            "struct Node{n} {{ a: *Node{prev}, b: *Node{prev} }}\n"
+        ));
+    }
+    source.push_str(
+        r#"struct Link { left: *Node10, right: *i32 }
+derive Clone, Copy for Link;
+pub fn collect(a: *Node10, b: *i32) {
+    let items = Vec<?Link>.new();
+    items.push(null);
+    var i = 0;
+    while i < 2 {
+        items[0usize].* = Link { left: a, right: b }
+        i += 1;
+    }
+}
+"#,
+    );
+    let (errors, diagnostics) = check_case(&dir, "shared", &source);
+    assert_eq!(errors, 0, "{diagnostics}");
+
+    // A later field can still reach the destination after a shared subtree.
+    let external = source.replace("b: *Node9", "b: *?Link").replace(
+        "items[0usize].* =",
+        "let slot = if i == 0 { items[0usize] } else { a.b.* }\n        slot.* =",
+    );
+    let (errors, diagnostics) = check_case(&dir, "external", &external);
+    assert!(
+        errors > 0 && diagnostics.contains("E7301") && diagnostics.contains("connect(b, a)"),
+        "{diagnostics}"
+    );
+}
+
+#[test]
+fn indexed_overwrite_preserves_view_sources_without_connecting_their_owners() {
+    let dir = fresh_temp_dir("element-owner");
+    let local = r#"use std.prelude.*;
+struct Link { left: *i32, right: *i32 }
+derive Clone, Copy for Link;
+pub fn collect(a: *i32, b: *i32) -> i32 {
+    let items = Vec<?Link>.new();
+    items.push(null);
+    var i = 0;
+    while i < 2 {
+        items[0usize].* = Link { left: a, right: b }
+        i += 1;
+    }
+    42
+}
+fn main() -> i32 { let x = 1; let y = 2; collect(x.ref, y.ref) }
+"#;
+    let (errors, diagnostics) = check_case(&dir, "local", local);
+    assert_eq!(errors, 0, "{diagnostics}");
+
+    let external = r#"use std.prelude.*;
+struct Link { left: *i32, right: *i32 }
+derive Clone, Copy for Link;
+pub fn collect(a: *i32, b: *i32, dest: *?Link, local: bool) {
+    let items = Vec<?Link>.new();
+    items.push(null);
+    let slot = if local { items[0usize] } else { dest }
+    slot.* = Link { left: a, right: b }
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "external", external);
+    assert!(
+        errors > 0 && diagnostics.contains("E7301") && diagnostics.contains("connect(a, dest)"),
+        "{diagnostics}"
+    );
+}
+
+#[test]
 fn issue_0050_multihop_pointer_and_connect_soundness() {
     let dir = fresh_temp_dir("issue0050");
 

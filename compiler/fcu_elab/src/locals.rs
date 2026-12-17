@@ -40,6 +40,7 @@ bitflags! {
         const CONTEXT_PORT     = 1 << 15;
         const QUOTE_CAPTURE    = 1 << 16;
         const NEEDS_INPUT      = 1 << 17;
+        const LEXICAL_STORAGE  = 1 << 18;
     }
 }
 

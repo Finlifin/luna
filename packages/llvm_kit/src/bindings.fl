@@ -65,6 +65,132 @@ typealias LLVMBuildSubFn =
 typealias LLVMBuildMulFn =
     ^attrs.abi(.c)
     unsafe fn(Handle, Handle, Handle, *u8) -> Handle;
+typealias LLVMGlobalGetValueTypeFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> Handle;
+typealias LLVMTypeOfFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> Handle;
+typealias LLVMBuildCall2Fn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, *Handle, u32, *u8) -> Handle;
+typealias LLVMSetFunctionCallConvFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, u32) -> void;
+typealias LLVMSetInstructionCallConvFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, u32) -> void;
+typealias LLVMBuildICmpFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, i32, Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildCondBrFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, Handle) -> Handle;
+typealias LLVMBuildBrFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle) -> Handle;
+typealias LLVMBuildPhiFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, *u8) -> Handle;
+typealias LLVMAddIncomingFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, *Handle, *Handle, u32) -> void;
+typealias LLVMGetIntTypeWidthFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> u32;
+typealias LLVMBuildAllocaFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildLoad2Fn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildStoreFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle) -> Handle;
+typealias LLVMGetTypeKindFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> i32;
+typealias LLVMPointerTypeInContextFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, u32) -> Handle;
+typealias LLVMStructTypeInContextFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, *Handle, u32, i32) -> Handle;
+typealias LLVMConstStringInContext2Fn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, *u8, usize, i32) -> Handle;
+typealias LLVMAddGlobalFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, *u8) -> Handle;
+typealias LLVMSetInitializerFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle) -> void;
+typealias LLVMSetGlobalConstantFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, i32) -> void;
+typealias LLVMSetLinkageFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, i32) -> void;
+typealias LLVMSetUnnamedAddressFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, i32) -> void;
+typealias LLVMIsConstantFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> i32;
+typealias LLVMConstStructInContextFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, *Handle, u32, i32) -> Handle;
+typealias LLVMCountStructElementTypesFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> u32;
+typealias LLVMBuildExtractValueFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, u32, *u8) -> Handle;
+typealias LLVMGetUndefFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> Handle;
+typealias LLVMStructGetTypeAtIndexFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, u32) -> Handle;
+typealias LLVMBuildInsertValueFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, u32, *u8) -> Handle;
+typealias LLVMConstNullFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> Handle;
+typealias LLVMBuildStructGEP2Fn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, u32, *u8) -> Handle;
+typealias LLVMVoidTypeInContextFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> Handle;
+typealias LLVMBuildRetVoidFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> Handle;
+typealias LLVMArrayType2Fn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, u64) -> Handle;
+typealias LLVMABISizeOfTypeFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle) -> u64;
+typealias LLVMABIAlignmentOfTypeFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle) -> u32;
+typealias LLVMBuildIntCast2Fn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, i32, *u8) -> Handle;
+typealias LLVMGetNamedGlobalFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, *u8) -> ?Handle;
+typealias LLVMVectorTypeFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, u32) -> Handle;
+typealias LLVMGetArrayLength2Fn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> u64;
+typealias LLVMGetElementTypeFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> Handle;
 typealias LLVMBuildRetFn =
     ^attrs.abi(.c)
     unsafe fn(Handle, Handle) -> Handle;
@@ -149,6 +275,48 @@ pub struct Llvm {
     LLVMBuildAdd: Binding<LLVMBuildAddFn>,
     LLVMBuildSub: Binding<LLVMBuildSubFn>,
     LLVMBuildMul: Binding<LLVMBuildMulFn>,
+    LLVMGlobalGetValueType: Binding<LLVMGlobalGetValueTypeFn>,
+    LLVMTypeOf: Binding<LLVMTypeOfFn>,
+    LLVMBuildCall2: Binding<LLVMBuildCall2Fn>,
+    LLVMSetFunctionCallConv: Binding<LLVMSetFunctionCallConvFn>,
+    LLVMSetInstructionCallConv: Binding<LLVMSetInstructionCallConvFn>,
+    LLVMBuildICmp: Binding<LLVMBuildICmpFn>,
+    LLVMBuildCondBr: Binding<LLVMBuildCondBrFn>,
+    LLVMBuildBr: Binding<LLVMBuildBrFn>,
+    LLVMBuildPhi: Binding<LLVMBuildPhiFn>,
+    LLVMAddIncoming: Binding<LLVMAddIncomingFn>,
+    LLVMGetIntTypeWidth: Binding<LLVMGetIntTypeWidthFn>,
+    LLVMBuildAlloca: Binding<LLVMBuildAllocaFn>,
+    LLVMBuildLoad2: Binding<LLVMBuildLoad2Fn>,
+    LLVMBuildStore: Binding<LLVMBuildStoreFn>,
+    LLVMGetTypeKind: Binding<LLVMGetTypeKindFn>,
+    LLVMPointerTypeInContext: Binding<LLVMPointerTypeInContextFn>,
+    LLVMStructTypeInContext: Binding<LLVMStructTypeInContextFn>,
+    LLVMConstStringInContext2: Binding<LLVMConstStringInContext2Fn>,
+    LLVMAddGlobal: Binding<LLVMAddGlobalFn>,
+    LLVMSetInitializer: Binding<LLVMSetInitializerFn>,
+    LLVMSetGlobalConstant: Binding<LLVMSetGlobalConstantFn>,
+    LLVMSetLinkage: Binding<LLVMSetLinkageFn>,
+    LLVMSetUnnamedAddress: Binding<LLVMSetUnnamedAddressFn>,
+    LLVMIsConstant: Binding<LLVMIsConstantFn>,
+    LLVMConstStructInContext: Binding<LLVMConstStructInContextFn>,
+    LLVMCountStructElementTypes: Binding<LLVMCountStructElementTypesFn>,
+    LLVMBuildExtractValue: Binding<LLVMBuildExtractValueFn>,
+    LLVMGetUndef: Binding<LLVMGetUndefFn>,
+    LLVMStructGetTypeAtIndex: Binding<LLVMStructGetTypeAtIndexFn>,
+    LLVMBuildInsertValue: Binding<LLVMBuildInsertValueFn>,
+    LLVMConstNull: Binding<LLVMConstNullFn>,
+    LLVMBuildStructGEP2: Binding<LLVMBuildStructGEP2Fn>,
+    LLVMVoidTypeInContext: Binding<LLVMVoidTypeInContextFn>,
+    LLVMBuildRetVoid: Binding<LLVMBuildRetVoidFn>,
+    LLVMArrayType2: Binding<LLVMArrayType2Fn>,
+    LLVMABISizeOfType: Binding<LLVMABISizeOfTypeFn>,
+    LLVMABIAlignmentOfType: Binding<LLVMABIAlignmentOfTypeFn>,
+    LLVMBuildIntCast2: Binding<LLVMBuildIntCast2Fn>,
+    LLVMGetNamedGlobal: Binding<LLVMGetNamedGlobalFn>,
+    LLVMVectorType: Binding<LLVMVectorTypeFn>,
+    LLVMGetArrayLength2: Binding<LLVMGetArrayLength2Fn>,
+    LLVMGetElementType: Binding<LLVMGetElementTypeFn>,
     LLVMBuildRet: Binding<LLVMBuildRetFn>,
     LLVMVerifyModule: Binding<LLVMVerifyModuleFn>,
     LLVMPrintModuleToString: Binding<LLVMPrintModuleToStringFn>,
@@ -249,6 +417,132 @@ impl Llvm {
                 _ => return error LlvmErr.Symbol,
             },
             LLVMBuildMul: lib.require("LLVMBuildMul", LLVMBuildMulFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGlobalGetValueType: lib.require("LLVMGlobalGetValueType", LLVMGlobalGetValueTypeFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMTypeOf: lib.require("LLVMTypeOf", LLVMTypeOfFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildCall2: lib.require("LLVMBuildCall2", LLVMBuildCall2Fn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMSetFunctionCallConv: lib.require("LLVMSetFunctionCallConv", LLVMSetFunctionCallConvFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMSetInstructionCallConv: lib.require("LLVMSetInstructionCallConv", LLVMSetInstructionCallConvFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildICmp: lib.require("LLVMBuildICmp", LLVMBuildICmpFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildCondBr: lib.require("LLVMBuildCondBr", LLVMBuildCondBrFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildBr: lib.require("LLVMBuildBr", LLVMBuildBrFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildPhi: lib.require("LLVMBuildPhi", LLVMBuildPhiFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMAddIncoming: lib.require("LLVMAddIncoming", LLVMAddIncomingFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetIntTypeWidth: lib.require("LLVMGetIntTypeWidth", LLVMGetIntTypeWidthFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildAlloca: lib.require("LLVMBuildAlloca", LLVMBuildAllocaFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildLoad2: lib.require("LLVMBuildLoad2", LLVMBuildLoad2Fn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildStore: lib.require("LLVMBuildStore", LLVMBuildStoreFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetTypeKind: lib.require("LLVMGetTypeKind", LLVMGetTypeKindFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMPointerTypeInContext: lib.require("LLVMPointerTypeInContext", LLVMPointerTypeInContextFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMStructTypeInContext: lib.require("LLVMStructTypeInContext", LLVMStructTypeInContextFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMConstStringInContext2: lib.require("LLVMConstStringInContext2", LLVMConstStringInContext2Fn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMAddGlobal: lib.require("LLVMAddGlobal", LLVMAddGlobalFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMSetInitializer: lib.require("LLVMSetInitializer", LLVMSetInitializerFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMSetGlobalConstant: lib.require("LLVMSetGlobalConstant", LLVMSetGlobalConstantFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMSetLinkage: lib.require("LLVMSetLinkage", LLVMSetLinkageFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMSetUnnamedAddress: lib.require("LLVMSetUnnamedAddress", LLVMSetUnnamedAddressFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMIsConstant: lib.require("LLVMIsConstant", LLVMIsConstantFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMConstStructInContext: lib.require("LLVMConstStructInContext", LLVMConstStructInContextFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMCountStructElementTypes: lib.require("LLVMCountStructElementTypes", LLVMCountStructElementTypesFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildExtractValue: lib.require("LLVMBuildExtractValue", LLVMBuildExtractValueFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetUndef: lib.require("LLVMGetUndef", LLVMGetUndefFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMStructGetTypeAtIndex: lib.require("LLVMStructGetTypeAtIndex", LLVMStructGetTypeAtIndexFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildInsertValue: lib.require("LLVMBuildInsertValue", LLVMBuildInsertValueFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMConstNull: lib.require("LLVMConstNull", LLVMConstNullFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildStructGEP2: lib.require("LLVMBuildStructGEP2", LLVMBuildStructGEP2Fn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMVoidTypeInContext: lib.require("LLVMVoidTypeInContext", LLVMVoidTypeInContextFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildRetVoid: lib.require("LLVMBuildRetVoid", LLVMBuildRetVoidFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMArrayType2: lib.require("LLVMArrayType2", LLVMArrayType2Fn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMABISizeOfType: lib.require("LLVMABISizeOfType", LLVMABISizeOfTypeFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMABIAlignmentOfType: lib.require("LLVMABIAlignmentOfType", LLVMABIAlignmentOfTypeFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildIntCast2: lib.require("LLVMBuildIntCast2", LLVMBuildIntCast2Fn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetNamedGlobal: lib.require("LLVMGetNamedGlobal", LLVMGetNamedGlobalFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMVectorType: lib.require("LLVMVectorType", LLVMVectorTypeFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetArrayLength2: lib.require("LLVMGetArrayLength2", LLVMGetArrayLength2Fn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetElementType: lib.require("LLVMGetElementType", LLVMGetElementTypeFn)! {
                 _ => return error LlvmErr.Symbol,
             },
             LLVMBuildRet: lib.require("LLVMBuildRet", LLVMBuildRetFn)! {

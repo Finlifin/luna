@@ -495,3 +495,51 @@ fn main() -> i32 {
         assert_eq!(exit, 42, "0042 valid C ABI at {opt:?}");
     }
 }
+
+#[test]
+fn contextual_grouped_variants_keep_the_complete_path() {
+    let src = r#"
+enum Event { a.{ ready, inner.{ data(i32) } }, ab.{ ready }, stop }
+fn read(e: Event) -> i32 = e match {
+    .a.inner.data(n) => n,
+    .a.ready => 1,
+    .ab => 2,
+    .stop => 0,
+}
+fn main() -> i32 = read(.a.inner.data(39)) + read(.a.ready) + read(.ab.ready);
+"#;
+    assert_eq!(
+        build_and_run_exit_code("contextual_group", src, OptimizationLevel::O0),
+        42
+    );
+}
+
+#[test]
+fn intrinsic_marker_checks_the_evaluated_object_and_attachment() {
+    let good = check_source(
+        "intrinsic_alias",
+        "use attrs.compilation.intrinsic_enum as tags; ^tags enum Ops { a, b }",
+    );
+    assert_eq!(good.error_count, 0, "{:?}", good.diagnostics);
+    for (src, reason) in [
+        (
+            "^attrs.compilation.intrinsic_enum struct Bad { x: i32 }",
+            "only valid on enum",
+        ),
+        (
+            "use attrs.compilation.intrinsic_enum as tags; ^tags fn bad() {}",
+            "only valid on enum",
+        ),
+        (
+            "^{ __flurry_intrinsic_enum: 1 } enum Bad { a, b }",
+            "requires a bool",
+        ),
+    ] {
+        let report = check_source("invalid_marker", src);
+        assert!(
+            report.diagnostics.join("\n").contains(reason),
+            "{src}: {:?}",
+            report.diagnostics
+        );
+    }
+}

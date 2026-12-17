@@ -675,3 +675,279 @@ pub fn main() -> i32 { Type.size_of(BAD).as(i32) }
         &["formation constraint"],
     );
 }
+
+#[test]
+fn nominal_application_checks_direct_signature_and_constructor_slots() {
+    assert_check_rejects(
+        "missing_trailing",
+        "struct Pair where A, B { a: A, b: B } fn ignore(x: Pair<i32>) {}",
+        &["E2267"],
+    );
+    for (name, args, code) in [
+        ("empty", "", "E2267"),
+        ("many", "i32, bool", "E2267"),
+        ("duplicate", "i32, .T = bool", "E2266"),
+        ("unknown", ".Other = i32", "E2266"),
+    ] {
+        let decl = "struct Wrap where T: Type { item: T }";
+        let signature =
+            format!("{decl}\nfn get(x: Wrap<{args}>) -> i32 = 0;\npub fn main() -> i32 = 0;");
+        assert_check_rejects(name, &signature, &[code]);
+        let constructor =
+            format!("{decl}\npub fn main() -> i32 = Wrap<{args}> {{ item: 42 }}.item;");
+        assert_check_rejects(name, &constructor, &[code]);
+    }
+}
+
+#[test]
+fn comptime_result_predicates_classify_concrete_heads() {
+    for (name, ty) in [
+        ("is_bool", "bool"),
+        ("is_signed_integer", "i32"),
+        ("is_unsigned_integer", "usize"),
+        ("is_integer", "u8"),
+        ("is_fn", "fn(i32) -> i32"),
+        ("is_tuple", "Tuple<i32, bool>"),
+    ] {
+        let src = format!(
+            "pure comptime fn Select() -> R: Type where ensures Type.predicates.{name}(R), {{ {ty} }}\n\
+             fn consume(v: Select()) {{}}"
+        );
+        let (errors, diagnostics) = check_source(name, &src);
+        assert_eq!(errors, 0, "{name}: {diagnostics}");
+    }
+    assert_check_rejects(
+        "false_ensures",
+        "pure comptime fn Select() -> R: Type where ensures Type.predicates.is_bool(R), { i32 } fn consume(v: Select()) {}",
+        &["postcondition violated"],
+    );
+}
+
+#[test]
+fn comptime_calls_check_global_quote_carriers() {
+    for (signature, call) in [
+        ("(quote x: lift *bool) -> Type", "Pick(P)"),
+        ("(quote x: lift *T) -> Type where T", "Pick<bool>(P)"),
+    ] {
+        let src = format!(
+            "const N: i32 = 42; const P: *i32 = N.ref;\n\
+             pure comptime fn Pick{signature} {{ i32 }}\n\
+             fn get(v: {call}) -> i32 {{ v }}"
+        );
+        assert_check_rejects("quote_domain", &src, &["E2202", "*bool", "*i32"]);
+    }
+}
+
+#[test]
+fn deferred_calls_reject_incompatible_symbolic_domains_before_use() {
+    for (formal, input) in [("bool", "i32"), ("u32", "bool"), ("str", "char")] {
+        let src = format!(
+            "pure comptime fn Select(flag: {formal}) -> Type {{ i32 }}\n\
+             fn keep(v: defer Select(x)) where x: {input} {{}}"
+        );
+        assert_check_rejects("symbolic_domain", &src, &["E2202"]);
+    }
+}
+
+#[test]
+fn named_variadic_packs_use_instantiated_parameter_types() {
+    for (case, args) in [
+        ("wrong_pack", ".args = true"),
+        ("wrong_following", ".args = Pack { n: 42 }, .extra = true"),
+    ] {
+        let src = format!(
+            "struct Pack {{ n: i32 }}\n\
+             fn read(...args: Pack, .extra: i32 = 0) -> i32 {{ args.n + extra }}\n\
+             fn main() -> i32 {{ read({args}) }}"
+        );
+        assert_check_rejects(case, &src, &["E2202"]);
+    }
+}
+
+#[test]
+fn enum_payloads_require_instantiated_field_types_and_exact_arity() {
+    for (case, value) in [
+        ("context", ".some(false)"),
+        ("qualified", "Item<i32>.some(false)"),
+        ("missing", ".some"),
+        ("qualified_missing", "Item<i32>.some"),
+        ("empty", ".some()"),
+        ("extra", ".some(1, 2)"),
+        ("unit", "Item<i32>.empty(1)"),
+    ] {
+        let src =
+            format!("enum Item where T {{ empty, some(T) }} fn make() -> Item<i32> = {value};");
+        assert_check_rejects(case, &src, &[]);
+    }
+    let (errors, diagnostics) = check_source(
+        "lift",
+        "enum Item where T { empty, some(T) } fn make() -> Item<?i32> = .some(42);",
+    );
+    assert_eq!(errors, 0, "{diagnostics}");
+}
+
+#[test]
+fn nominal_value_arguments_respect_integer_domains() {
+    for (domain, valid, invalid) in [
+        ("u8", "255", "256"),
+        ("u8", "0", "-1"),
+        ("i8", "-128", "-129"),
+        ("i8", "127", "128"),
+        ("i64", "-9223372036854775808", "-9223372036854775809"),
+        (
+            "u128",
+            "340282366920938463463374607431768211455",
+            "340282366920938463463374607431768211456",
+        ),
+    ] {
+        let source = |n: &str| {
+            format!(
+                "struct Key where N: {domain} {{ n: i32 }} fn read(x: Key<{n}>) -> i32 = x.n; fn main() -> i32 = 0;"
+            )
+        };
+        let (count, diagnostics) = check_source("index_valid", &source(valid));
+        assert_eq!(count, 0, "{domain} {valid}: {diagnostics}");
+        assert_check_rejects("index_invalid", &source(invalid), &["E2202", domain]);
+    }
+}
+
+#[test]
+fn alias_application_binds_before_substitution() {
+    let decl = "typealias First<A: Type, B: Type> = A;";
+    for (args, code) in [
+        ("bool, i32, u8", "E2267"),
+        ("bool", "E2267"),
+        ("bool, .A = i32", "E2266"),
+        (".C = i32, bool", "E2266"),
+        ("bool, 1", "E2202"),
+    ] {
+        let source = format!("{decl} fn read(x: First<{args}>) -> bool = x;");
+        assert_check_rejects("invalid_alias", &source, &[code]);
+    }
+    let source = format!("{decl} fn read(x: First<.B = i32, .A = bool>) -> bool = x;");
+    let (errors, diagnostics) = check_source("named_alias", &source);
+    assert_eq!(errors, 0, "{diagnostics}");
+}
+
+#[test]
+fn function_value_clauses_respect_their_integer_domain() {
+    for (domain, valid, invalid) in [
+        ("u8", "255", "256"),
+        ("i8", "-128", "-129"),
+        ("usize", "0", "-1"),
+    ] {
+        let source = |arg: &str| {
+            format!(
+                "fn value() -> {domain} where N: {domain} = N; fn main() -> i32 = value<{arg}>().as(i32);"
+            )
+        };
+        let (count, diagnostics) = check_source("clause_valid", &source(valid));
+        assert_eq!(count, 0, "{domain} {valid}: {diagnostics}");
+        for arg in [invalid.to_owned(), format!(".N = {invalid}")] {
+            assert_check_rejects("clause_invalid", &source(&arg), &["E2202", domain]);
+        }
+    }
+}
+
+#[test]
+fn closed_nominal_formation_in_declarations() {
+    let header = "trait Tag {} struct Cell where T, requires T :- Tag { value: T }";
+    for (case, item) in [
+        ("signature", "fn read(c: Cell<i32>) -> i32 = c.value;"),
+        ("field", "struct Bad { c: Cell<i32> }"),
+        ("alias", "typealias Bad = Cell<i32>;"),
+    ] {
+        assert_check_rejects(
+            case,
+            &format!("{header} {item} fn main() -> i32 = 42;"),
+            &["Tag", "i32"],
+        );
+    }
+    let (errors, diagnostics) = check_source(
+        "closed_forward_evidence",
+        &format!(
+            "{header} struct Leaf {{ n: i32 }} struct Good {{ c: Cell<Leaf> }}
+            fn read(c: Cell<Leaf>) -> i32 = c.value.n;
+            impl Tag for Leaf {{}}
+            fn main() -> i32 = 42;"
+        ),
+    );
+    assert_eq!(errors, 0, "{diagnostics}");
+}
+
+#[test]
+fn local_quote_checks_the_substituted_nominal_carrier() {
+    for (name, input) in [("address", "a.ref"), ("snapshot", "ptr")] {
+        let src = format!(
+            r#"
+struct Ticket where T, quote owner: lift *T {{ bias: i32 }}
+fn main() -> i32 {{
+    let a = 1i32;
+    let ptr = a.ref;
+    let token = Ticket<u32, {input}> {{ bias: 42 }}
+    token.bias
+}}
+"#
+        );
+        assert_check_rejects(name, &src, &["quoted argument", "u32", "i32"]);
+        let (errors, diagnostics) = check_source(name, &src.replace("Ticket<u32", "Ticket<i32"));
+        assert_eq!(errors, 0, "{diagnostics}");
+    }
+}
+
+#[test]
+fn fixed_array_literals_check_length_and_declaration_identity() {
+    for (name, src) in [
+        (
+            "array_short",
+            "fn main() -> i32 { let a: Array<i32, 2> = [42]; 42 }",
+        ),
+        (
+            "array_long",
+            "typealias Empty = Array<i32, 0>; fn main() -> i32 { let a: Empty = [42]; 42 }",
+        ),
+        (
+            "array_nested",
+            "fn main() -> i32 { let a: Array<Array<i32, 2>, 1> = [[42]]; 42 }",
+        ),
+    ] {
+        assert_check_rejects(name, src, &["array length mismatch"]);
+    }
+    assert_check_rejects(
+        "array_mixed",
+        "fn main() -> i32 { let a = [42, false]; 42 }",
+        &["type mismatch"],
+    );
+    assert_check_rejects(
+        "array_shadow",
+        "pure comptime fn Array<T, N: usize> -> Type { T } fn main() -> i32 { let a: Array<i32, 2> = [40, 2]; 42 }",
+        &["type mismatch"],
+    );
+    assert_runs_same_at_o0_and_o2(
+        "array_exact",
+        "fn main() -> i32 { let a: Array<i32, 2> = [40, 2]; a[0].* + a[1].* }",
+        42,
+    );
+}
+
+#[test]
+fn closed_type_disjunctions_preserve_nominal_identity() {
+    let src = r#"
+newtype Token = i32;
+typealias Scalar = i32;
+fn accept(x: T) -> i32 where T, requires T == Scalar or T == bool and T != i32 { 42 }
+fn main() -> i32 { accept(0) }
+"#;
+    for (name, input) in [("left", "0"), ("right", "true")] {
+        let (errors, diagnostics) =
+            check_source(name, &src.replace("accept(0)", &format!("accept({input})")));
+        assert_eq!(errors, 0, "{diagnostics}");
+    }
+    for (name, input) in [("unsigned", "0u64"), ("wrapped", "0.as(Token)")] {
+        assert_check_rejects(
+            name,
+            &src.replace("accept(0)", &format!("accept({input})")),
+            &["[E2237]"],
+        );
+    }
+}

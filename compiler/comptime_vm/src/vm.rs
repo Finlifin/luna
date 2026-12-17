@@ -5861,19 +5861,14 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         let tid = self.host.tid();
         if let Some(kind) = bname
             .strip_prefix("type_predicate_")
-            .and_then(fcu::decl_table::nominal_predicate_kind)
+            .and_then(fcu::decl_table::type_kind_query)
         {
             let [subject] = args else {
                 return Err(VmError::InvalidOperation(format!(
                     "{bname} expects one type argument"
                 )));
             };
-            return crate::reflection::eval_nominal_kind(
-                self.host,
-                self.staged_synth,
-                kind,
-                *subject,
-            );
+            return eval_type_kind(self.host, self.staged_synth, kind, *subject);
         }
         match bname {
             "struct_field_type" => {
@@ -6661,14 +6656,11 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 let res = args.len() >= 2 && args[0] == args[1];
                 Ok(self.pool().intern_term(tid, &TermKey::ValBool(res)))
             }
-            "type_predicate_is_optional"
-            | "type_predicate_is_error"
-            | "type_predicate_is_pointer"
-            | "type_predicate_is_record"
-            | "type_predicate_is_anonymous_record"
-            | "type_predicate_is_tuple" => {
-                let Some(t) = args.first().copied() else {
-                    return Ok(self.pool().intern_term(tid, &TermKey::ValBool(false)));
+            "type_predicate_is_optional" | "type_predicate_is_error" => {
+                let &[t] = args else {
+                    return Err(VmError::InvalidOperation(format!(
+                        "{bname} expects one type argument"
+                    )));
                 };
                 if matches!(
                     self.pool().view(t),
@@ -6692,24 +6684,6 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                         self.pool().view(t),
                         TermData::ErrorResult { .. } | TermData::DeferredErrorResult { .. }
                     ),
-                    "type_predicate_is_pointer" => {
-                        matches!(self.pool().view(t), TermData::Pointer(_))
-                    }
-                    "type_predicate_is_tuple" => match self.pool().view(t) {
-                        TermData::Tuple(_) => true,
-                        TermData::NormalForm { head, .. } => {
-                            self.host.normal_form_role(head)
-                                == Some(semantic_pool::NormalFormRole::Tuple)
-                                || self
-                                    .host
-                                    .fcu()
-                                    .is_some_and(|f| f.protocols.tuple_nf_decl == Some(head))
-                        }
-                        _ => false,
-                    },
-                    "type_predicate_is_record" | "type_predicate_is_anonymous_record" => {
-                        matches!(self.pool().view(t), TermData::Record(_))
-                    }
                     _ => false,
                 };
                 Ok(self.pool().intern_term(tid, &TermKey::ValBool(res)))

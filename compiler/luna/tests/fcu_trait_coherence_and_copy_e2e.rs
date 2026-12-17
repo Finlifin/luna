@@ -591,3 +591,477 @@ fn main() -> i32 {
     let code = build_and_run_exit_code("0029_legal_copy_run", legal_copy, OptimizationLevel::O0);
     assert_eq!(code, 30);
 }
+
+#[test]
+fn unqualified_member_requires_a_unique_trait_source() {
+    let left = "trait Left { fn get(*self) -> i32; } impl Left for Count { fn get(*self) -> i32 = self.n.*; }";
+    let right =
+        "trait Right { fn get(*self) -> i32; } impl Right for Count { fn get(*self) -> i32 = 1; }";
+    for (a, b) in [(left, right), (right, left)] {
+        let src = format!(
+            "struct Count {{ n: i32 }} {a} {b} fn main() -> i32 {{ let x = Count {{ n: 42 }} x.get() }}"
+        );
+        let report = check_source("ambiguous", &src);
+        let diagnostics = report.diagnostics.join("\n");
+        assert!(
+            diagnostics.contains("ambiguous trait member `get` from Left, Right"),
+            "{diagnostics}"
+        );
+        let qualified = src.replace("x.get()", "x.as(Left).get()");
+        assert_eq!(
+            build_and_run_exit_code("qualified", &qualified, OptimizationLevel::O0),
+            42
+        );
+    }
+}
+
+#[test]
+fn derivation_requires_a_registered_strategy_and_complete_output() {
+    let source = r#"
+trait Read { fn get(*self) -> i32; }
+struct Count { n: i32 }
+derive fn by_field for Read { fn get(*self) -> i32 = self.n.*; }
+derive Read for Count;
+pub fn main() -> i32 = 0;
+"#;
+    let explicit = source.replace("derive Read for", "derive Read.use(by_field) for");
+    let valid = check_source("explicit", &explicit);
+    assert_eq!(valid.error_count, 0, "{:?}", valid.diagnostics);
+    for (label, src, message) in [
+        ("unmarked", source.to_owned(), "no default derivation"),
+        (
+            "empty",
+            explicit.replace("fn get(*self) -> i32 = self.n.*;", ""),
+            "missing required member",
+        ),
+        (
+            "marker",
+            "trait Marker {} struct Count {} derive Marker for Count;".to_owned(),
+            "no default derivation",
+        ),
+    ] {
+        let report = check_source(label, &src);
+        assert!(
+            report.diagnostics.join("\n").contains(message),
+            "{label}: {:?}",
+            report.diagnostics
+        );
+    }
+}
+
+#[test]
+fn generated_signatures_are_checked_even_without_a_call() {
+    let source = r#"
+trait Read { fn get(*self, n: i32) -> i32; }
+struct Count { n: i32 }
+derive fn by_field for Read { fn get(*self, n: i32) -> i32 = self.n.* + n; }
+derive Read.use(by_field) for Count;
+pub fn main() -> i32 = 0;
+"#;
+    let valid = check_source("valid_generated", source);
+    assert_eq!(valid.error_count, 0, "{:?}", valid.diagnostics);
+    for (label, method, message) in [
+        (
+            "return",
+            "fn get(*self, n: i32) -> bool = false;",
+            "return type",
+        ),
+        (
+            "argument",
+            "fn get(*self, n: bool) -> i32 = 0;",
+            "parameter 2",
+        ),
+        ("arity", "fn get(*self) -> i32 = 0;", "parameter(s)"),
+    ] {
+        let src = source.replace("fn get(*self, n: i32) -> i32 = self.n.* + n;", method);
+        let report = check_source(label, &src);
+        assert!(
+            report.diagnostics.join("\n").contains(message),
+            "{label}: {:?}",
+            report.diagnostics
+        );
+    }
+}
+
+#[test]
+fn specialization_keeps_the_bound_member_source() {
+    let src = r#"
+trait Read { fn get(*self) -> i32; }
+struct Count { n: i32 }
+impl Read for Count { fn get(*self) -> i32 = self.n.*; }
+impl Count { fn get(*self) -> i32 = 1; }
+fn read(x: T, y: Count) -> i32 where T :- Read = x.get() + y.get();
+fn main() -> i32 = read(Count { n: 41 }, Count { n: 0 });
+"#;
+    assert_eq!(
+        build_and_run_exit_code("bound_origin", src, OptimizationLevel::O0),
+        42
+    );
+}
+
+#[test]
+fn specialization_keeps_the_default_method_source() {
+    let src = r#"
+trait Read { fn get(*self) -> i32; fn twice(*self) -> i32 { self.get() + self.get() } }
+struct Count { n: i32 }
+impl Read for Count { fn get(*self) -> i32 = self.n.*; }
+impl Count { fn get(*self) -> i32 = 1; }
+fn main() -> i32 { let a = Count { n: 21 }; a.twice() }
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_exit_code("default_origin", src, opt), 42);
+    }
+}
+
+#[test]
+fn lexical_bounds_require_a_unique_member_source() {
+    let src = r#"
+trait Read { fn get(*self) -> i32; }
+trait Other { fn get(*self) -> i32; }
+struct Count { n: i32 }
+impl Read for Count { fn get(*self) -> i32 = self.n.*; }
+impl Other for Count { fn get(*self) -> i32 = 0; }
+fn read(x: T) -> i32 where T :- Read + Other = x.get();
+fn main() -> i32 = read(Count { n: 42 });
+"#;
+    for bounds in ["Read + Other", "Other + Read"] {
+        let report = check_source("bound_collision", &src.replace("Read + Other", bounds));
+        assert!(
+            report
+                .diagnostics
+                .join("\n")
+                .contains("ambiguous trait member `get` from Other, Read"),
+            "{:?}",
+            report.diagnostics
+        );
+    }
+    let inherited = src.replace("T :- Read + Other", "T :- Both");
+    for bounds in ["Read + Other", "Other + Read"] {
+        let code = format!("{inherited} trait Both :- {bounds} {{}} impl Both for Count {{}}");
+        let report = check_source("inherited_collision", &code);
+        assert!(
+            report
+                .diagnostics
+                .join("\n")
+                .contains("ambiguous trait member `get` from Other, Read"),
+            "{:?}",
+            report.diagnostics
+        );
+    }
+    let diamond = format!(
+        "{inherited} trait Left :- Read {{}} trait Right :- Read {{}} trait Both :- Left + Right {{}} impl Left for Count {{}} impl Right for Count {{}} impl Both for Count {{}}"
+    );
+    assert_eq!(
+        build_and_run_exit_code("diamond", &diamond, OptimizationLevel::O0),
+        42
+    );
+    let explicit = src.replace("x.get()", "x.as(Read).get()");
+    assert_eq!(
+        build_and_run_exit_code("bound_explicit", &explicit, OptimizationLevel::O0),
+        42
+    );
+}
+
+#[test]
+fn associated_family_binds_declared_inputs_before_reduction() {
+    let source = r#"
+trait Family {
+    assoc Out: for<S: Type, T: Type> Type = |x: Type, y: Type| -> Type { x }
+}
+struct Data {}
+impl Family for Data {}
+fn take(n: Data.Out<.T = bool, .S = i32>) -> i32 { n }
+fn main() -> i32 { take(42) }
+"#;
+    assert_eq!(
+        build_and_run_exit_code("family_named", source, OptimizationLevel::O0),
+        42
+    );
+    for (label, args) in [
+        ("extra", "i32, bool, i32"),
+        ("missing", "i32"),
+        ("unknown", "i32, .x = bool"),
+        ("duplicate", "i32, .S = i32"),
+        ("domain", "i32, 42"),
+    ] {
+        let report = check_source(label, &source.replace(".T = bool, .S = i32", args));
+        assert!(report.error_count > 0, "accepted {args}");
+    }
+}
+
+#[test]
+fn associated_equations_reject_cycles_before_use() {
+    let used = r#"
+trait Source {
+    assoc Item: Type;
+    fn get(*self) -> Self.Item;
+}
+struct Data { n: i32 }
+impl Source for Data {
+    assoc Item: Type = Self.Item;
+    fn get(*self) -> i32 { self.n.* }
+}
+fn fetch(p: *A) -> A.Item
+where A :- Source
+{ p.get() }
+fn main() -> i32 { let d = Data { n: 42 } fetch(d.ref) }
+"#;
+    let report = check_source("used_cycle", used);
+    assert!(
+        report
+            .diagnostics
+            .join("\n")
+            .contains("cyclic associated type"),
+        "{:?}",
+        report.diagnostics
+    );
+
+    for equation in ["Self.Item", "Self.Other"] {
+        let src = format!(
+            r#"
+trait Source {{ assoc Item: Type; assoc Other: Type; }}
+struct Data {{}}
+impl Source for Data {{
+    assoc Item: Type = {equation};
+    assoc Other: Type = ?Self.Item;
+}}
+fn main() -> i32 = 0;
+"#
+        );
+        let report = check_source("assoc_cycle", &src);
+        assert!(
+            report
+                .diagnostics
+                .join("\n")
+                .contains("cyclic associated type"),
+            "{:?}",
+            report.diagnostics
+        );
+    }
+}
+
+#[test]
+fn associated_defaults_follow_the_selected_implementation() {
+    let src = r#"
+trait Source {
+    assoc Item: Type = i32;
+    fn get(*self) -> Self.Item;
+}
+struct Data { n: i32 }
+impl Source for Data {
+    fn get(*self) -> i32 { self.n.* }
+}
+fn fetch(p: *A) -> A.Item
+where A :- Source
+{ p.get() }
+fn main() -> i32 { let d = Data { n: 42 } fetch(d.ref) }
+"#;
+    assert_eq!(
+        build_and_run_exit_code("default_type", src, OptimizationLevel::O0),
+        42
+    );
+    let overridden = src.replace("Type = i32", "Type = bool").replace(
+        "impl Source for Data {",
+        "impl Source for Data { assoc Item: Type = i32;",
+    );
+    assert_eq!(
+        build_and_run_exit_code("override_type", &overridden, OptimizationLevel::O0),
+        42
+    );
+}
+
+#[test]
+fn signature_projection_requires_a_unique_member() {
+    let src = r#"
+trait Source { assoc Item: Type; }
+trait Other { assoc Item: Type; }
+fn pass(x: *T.Item) -> &x *T.Item where T :- Source { x }
+"#;
+    for (case, source, msg) in [
+        ("valid", src.to_owned(), ""),
+        (
+            "missing",
+            src.replace("T.Item", "T.Missing"),
+            "no trait bound supplies associated member",
+        ),
+        (
+            "ambiguous",
+            src.replace("T :- Source", "T :- Source + Other"),
+            "ambiguous associated member",
+        ),
+    ] {
+        let report = check_source(case, &source);
+        assert_eq!(
+            report.error_count == 0,
+            msg.is_empty(),
+            "{:?}",
+            report.diagnostics
+        );
+        assert!(
+            report.diagnostics.join("\n").contains(msg),
+            "{:?}",
+            report.diagnostics
+        );
+    }
+}
+
+#[test]
+fn projected_receiver_requires_a_stable_source() {
+    let src = r#"
+trait Source {
+    assoc Item: Type;
+    fn get(self) -> Self.Item;
+}
+trait Read { fn read(self) -> i32; }
+struct Entry { n: i32 }
+impl Read for Entry { fn read(self) -> i32 { self.n } }
+impl Entry { fn read(self) -> i32 { 1 } }
+struct Data { value: Entry }
+impl Source for Data {
+    assoc Item: Type = Entry;
+    fn get(self) -> Entry { self.value }
+}
+fn fetch(p: A) -> i32
+where A :- Source, requires A.Item :- Read
+{ p.get().read() }
+fn main() -> i32 { fetch(Data { value: Entry { n: 42 } }) }
+"#;
+    let report = check_source(
+        "missing_projected_bound",
+        &src.replace(", requires A.Item :- Read", ""),
+    );
+    assert!(
+        report.diagnostics.join("\n").contains("no field `read`"),
+        "{:?}",
+        report.diagnostics
+    );
+    assert_eq!(
+        build_and_run_exit_code("projected_bound", src, OptimizationLevel::O0),
+        42
+    );
+}
+
+#[test]
+fn closure_qualifier_checks_parameter_domain() {
+    let src = r#"
+fn add(x: i32) -> i32 { x + 1 }
+fn apply(f: %c fn(i32) -> i32, x: i32) -> i32
+where c: Type.vars.Closure
+{ f(x) }
+fn main() -> i32 { apply(add, 41) }
+"#;
+    let valid = check_source("closure_domain", src);
+    assert_eq!(valid.error_count, 0, "{:?}", valid.diagnostics);
+    for domain in ["Type", "bool", "usize"] {
+        let bad = check_source(
+            "bad_closure_domain",
+            &src.replace("Type.vars.Closure", domain),
+        );
+        assert!(
+            bad.diagnostics
+                .join("\n")
+                .contains("expected a closure environment parameter"),
+            "{:?}",
+            bad.diagnostics
+        );
+    }
+}
+
+#[test]
+fn staged_clause_groups_bind_before_signature_evaluation() {
+    let src = r#"
+pure comptime fn Choose(t: Type) -> Type where V: Type { V }
+pure comptime fn Default() -> Type where .V: Type = i32 { V }
+fn read(x: Choose<i32>(bool)) -> Default() { x }
+fn main() -> i32 { read(42) }
+"#;
+    assert_eq!(
+        build_and_run_exit_code("staged_groups", src, OptimizationLevel::O0),
+        42
+    );
+    for bad in [
+        "Choose<i32>()",
+        "Choose<i32>(1)",
+        "Choose<.Missing = i32>(bool)",
+    ] {
+        let report = check_source("bad_group", &src.replace("Choose<i32>(bool)", bad));
+        assert!(report.error_count > 0, "{bad}");
+    }
+    let report = check_source(
+        "bad_bound",
+        r#"
+trait Flag {}
+struct A {}
+pure comptime fn Choose() -> Type where V :- Flag { i32 }
+fn read(x: Choose<A>()) -> i32 { x }
+fn main() -> i32 { read(42) }
+"#,
+    );
+    assert!(report.error_count > 0);
+}
+
+#[test]
+fn associated_comptime_calls_bind_the_selected_recipe() {
+    let source = r#"
+trait Mapper {
+    assoc Output: pure comptime fn(Symbol) -> Type;
+}
+struct Number {}
+struct Flag {}
+pure comptime fn Choose(key: Symbol) -> Type where V: Type { V }
+impl Mapper for Number {
+    assoc Output: pure comptime fn(Symbol) -> Type = Choose<i32>;
+}
+impl Mapper for Flag {
+    assoc Output: pure comptime fn(Symbol) -> Type = Choose<bool>;
+}
+fn read(x: Number.Output(.value)) -> i32 { x }
+fn flag(x: Flag.Output(.value)) -> bool { x }
+fn main() -> i32 { if flag(true) { read(42) } else { 0 } }
+"#;
+    assert_eq!(
+        build_and_run_exit_code("assoc_function", source, OptimizationLevel::O0),
+        42
+    );
+    for bad in [
+        "Number.Output()",
+        "Number.Output(.x, .y)",
+        "Flag.Output(.x)",
+    ] {
+        let report = check_source("wrong_assoc", &source.replace("Number.Output(.value)", bad));
+        assert!(report.error_count > 0, "{bad}");
+    }
+}
+
+#[test]
+fn required_comptime_inputs_cannot_become_unknown_literals() {
+    for src in [
+        "fn get() -> i32 where n: i32 { n } fn main() -> i32 { get() }",
+        "struct Data {} impl Data { fn get(*self) -> i32 where n: i32 { n } } fn main() -> i32 { let a = Data {}; a.get() }",
+    ] {
+        let report = check_source("missing_input", src);
+        assert!(
+            report
+                .diagnostics
+                .join("\n")
+                .contains("cannot infer required comptime input"),
+            "{:?}",
+            report.diagnostics
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn required_comptime_inputs_forward_through_unix_write() {
+    let src = r#"
+fn main() -> i32 {
+    let written = std.os.unix.write<"abc">(1, 1u64)! { _ => return 1, }
+    written.as(i32)
+}
+"#;
+    assert_eq!(
+        build_and_run_exit_code("text_forward", src, OptimizationLevel::O0),
+        2
+    );
+}

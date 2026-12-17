@@ -163,17 +163,24 @@ impl CalleeContractView {
         let guarantees = sig
             .map(|s| fcu.pool.extra_slice(s.result_guarantees))
             .unwrap_or_default();
-        let precise_accesses = SignatureGuarantee::decode(guarantees).any(|g| {
+        let abstract_views = SignatureGuarantee::decode(guarantees).any(|g| {
             matches!(
                 g,
-                SignatureGuarantee::Read(..)
-                    | SignatureGuarantee::Write(..)
-                    | SignatureGuarantee::ReadRegion(_)
-                    | SignatureGuarantee::WriteRegion(_)
-                    | SignatureGuarantee::ReadEnv(_)
-                    | SignatureGuarantee::WriteEnv(_)
+                SignatureGuarantee::ReadView(..) | SignatureGuarantee::WriteView(..)
             )
         });
+        let precise_accesses = abstract_views
+            || SignatureGuarantee::decode(guarantees).any(|g| {
+                matches!(
+                    g,
+                    SignatureGuarantee::Read(..)
+                        | SignatureGuarantee::Write(..)
+                        | SignatureGuarantee::ReadRegion(_)
+                        | SignatureGuarantee::WriteRegion(_)
+                        | SignatureGuarantee::ReadEnv(_)
+                        | SignatureGuarantee::WriteEnv(_)
+                )
+            });
         let mut footprint = Vec::new();
         let mut param_contracts = Vec::with_capacity(param_tys.len());
         let mut has_ptr_param = false;
@@ -307,19 +314,20 @@ impl CalleeContractView {
             // Only emit `ArgMemRead`/`ArgMemReadWrite` when every non-connect footprint
             // directly accesses a flat pointer parameter (no nested pointer deref, no
             // interior buffer kill, and no non-param root; Issue 0032).
-            let all_direct_param_mem = footprint.iter().all(|fp| {
-                fp.kind == FootprintKind::Connect
-                    || (fp.root_kind == FootprintRootKind::Param
-                        && !fp.field_or_target.is_deref_value()
-                        && fp.field_or_target != crate::codec::Projection::Interior
-                        && param_tys.get(fp.slot as usize).is_some_and(|&pt| {
-                            matches!(
-                                fcu.pool.view(pt),
-                                TermData::Pointer(inner)
-                                    if !matches!(fcu.pool.view(inner), TermData::Pointer(_))
-                            )
-                        }))
-            });
+            let all_direct_param_mem = !abstract_views
+                && footprint.iter().all(|fp| {
+                    fp.kind == FootprintKind::Connect
+                        || (fp.root_kind == FootprintRootKind::Param
+                            && !fp.field_or_target.is_deref_value()
+                            && fp.field_or_target != crate::codec::Projection::Interior
+                            && param_tys.get(fp.slot as usize).is_some_and(|&pt| {
+                                matches!(
+                                    fcu.pool.view(pt),
+                                    TermData::Pointer(inner)
+                                        if !matches!(fcu.pool.view(inner), TermData::Pointer(_))
+                                )
+                            }))
+                });
             let all_reads = precise_accesses
                 && footprint
                     .iter()
@@ -757,7 +765,10 @@ pub trait VerifyBodyProvider: Sync {
             VerifyKey::Decl(d) => {
                 if let Some(meta) = fcu.decls.meta(d) {
                     !meta.flags.intersects(
+                        // Local verification can still need the checked view
+                        // projection after the spec itself has been verified.
                         DeclFlags::IS_TRANSPARENT
+                            | DeclFlags::IS_SPEC
                             | DeclFlags::IS_COMPTIME
                             | DeclFlags::IS_INLINE
                             | DeclFlags::IS_GENERIC

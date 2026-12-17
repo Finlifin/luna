@@ -1,0 +1,227 @@
+use body.ValueType;
+use lexer.{Input, expect, identifier, take}
+use namespace.{Access, Argument, Namespace, Prefix, Target, TypeUse}
+use sources.Source;
+use std.prelude.*;
+
+pub struct EffectGroup {
+    name: String,
+    first: usize,
+    count: usize,
+}
+
+impl EffectGroup {
+    fn declare(scope: *Namespace, s: Input, start: usize, owner: usize, access: Access) -> usize {
+        var p = start;
+        let name = identifier(s, p.ref);
+        let id = scope.groups.len();
+        let first = scope.operations.len();
+        scope.insert(owner, name, Target.effect_group(id), access, start);
+        expect(s, p.ref, "{");
+        while not take(s, p.ref, "}") {
+            let asynchronous = take(s, p.ref, "async");
+            let is_inline = take(s, p.ref, "inline");
+            p = Operation.declare(scope, s, p, owner, access, is_inline, .group = id, .asynchronous = asynchronous);
+            break while take(s, p.ref, "}");
+            expect(s, p.ref, ",");
+        }
+        scope.groups.push(EffectGroup { name: String.from_str(name), first: first, count: scope.operations.len() - first });
+        p
+    }
+}
+
+-- Operations have a typed payload and response, but no ordinary body
+-- or function address. A direct handler supplies the response.
+pub struct Operation {
+    group: ?usize,
+    asynchronous: bool,
+    owner: usize,
+    start: usize,
+    is_inline: bool,
+    clause: ?usize,
+    inputs: Vec<TypeUse>,
+    output: ?TypeUse,
+    params: Vec<ValueType>,
+    result: ValueType,
+}
+
+impl Operation {
+    fn declare(
+        scope: *Namespace,
+        s: Input,
+        offset: usize,
+        owner: usize,
+        access: Access,
+        is_inline: bool,
+        .group: ?usize = null,
+        .asynchronous: bool = false,
+    ) -> usize {
+        var p = offset;
+        let name = identifier(s, p.ref);
+        scope.insert(owner, name, Target.operation(scope.operations.len()), access, offset, .group = group);
+        expect(s, p.ref, "(");
+        let names = Vec<usize>.new();
+        let inputs = Vec<TypeUse>.new();
+        while not take(s, p.ref, ")") {
+            let pos = p;
+            let param = identifier(s, p.ref);
+            for j in 0usize..names.len() {
+                var at = names[j].*;
+                if identifier(s, at.ref) == param {
+                    s.reject(pos, "duplicate operation parameter");
+                }
+            }
+            names.push(pos);
+            expect(s, p.ref, ":");
+            inputs.push(TypeUse.parse(s, p.ref));
+            break while take(s, p.ref, ")");
+            expect(s, p.ref, ",");
+        }
+        var output: ?TypeUse = null;
+        if take(s, p.ref, "->") and not take(s, p.ref, "void") {
+            output = TypeUse.parse(s, p.ref);
+        }
+        var clause: ?usize = null;
+        if group.is_none() and take(s, p.ref, "where") {
+            let (id, end) = scope.clauses(s, p, owner, .function = true);
+            clause = id;
+            p = end;
+        }
+        if group.is_none() {
+            expect(s, p.ref, ";");
+        }
+        scope
+            .operations
+            .push(
+                Operation {
+                    group: group,
+                    asynchronous: asynchronous,
+                    owner: owner,
+                    start: offset,
+                    is_inline: is_inline,
+                    clause: clause,
+                    inputs: inputs,
+                    output: output,
+                    params: Vec<ValueType>.new(),
+                    result: .unit,
+                },
+            );
+        p
+    }
+
+    fn bind(*self, scope: *Namespace, files: Slice<Source>) {
+        let vars = scope.variables(self.clause.*);
+        for j in 0usize..self.inputs.len() {
+            let ty = self.inputs[j].resolve_in(scope, files, self.owner.*, self.clause.*, vars.as_slice(), null);
+            self.params.push(ty);
+        }
+        let output? = self.output else { return; }
+        self.result.* = output.resolve_in(scope, files, self.owner.*, self.clause.*, vars.as_slice(), null);
+    }
+}
+
+-- A slot is identified by both the declaration and its applied arguments.
+pub struct EffectSlot {
+    operation: usize,
+    inputs: Vec<Argument>,
+    params: Vec<ValueType>,
+    result: ValueType,
+}
+
+impl EffectSlot {
+    fn intern(scope: *Namespace, files: Slice<Source>, s: Input, pos: usize, id: usize, inputs: Vec<Argument>) -> usize {
+        for i in 0usize..scope.effect_slots.len() {
+            let slot = scope.effect_slots[i];
+            continue while slot.operation.* != id;
+            var same = true;
+            for j in 0usize..inputs.len() {
+                if slot.inputs[j].* != inputs[j].* {
+                    same = false;
+                    break;
+                }
+            }
+            return i while same;
+        }
+        let op = scope.operations[id];
+        if op.asynchronous.* {
+            s.reject(pos, "async operations require task delivery");
+        }
+        op.clause.* match {
+            header? => scope.check_bounds(files, s, pos, header, inputs.as_slice()),
+            null => {},
+        }
+        let args = Vec<?Argument>.new();
+        for i in 0usize..inputs.len() {
+            args.push(inputs[i].*);
+        }
+        let params = Vec<ValueType>.new();
+        for i in 0usize..op.params.len() {
+            let ty? = scope.substitute(files, op.params[i].*, args.as_slice()) else { s.reject(pos, "unresolved operation input"); }
+            params.push(ty);
+        }
+        let result? = scope.substitute(files, op.result.*, args.as_slice()) else { s.reject(pos, "unresolved operation result"); }
+        let index = scope.effect_slots.len();
+        scope.effect_slots.push(EffectSlot { operation: id, inputs: inputs, params: params, result: result });
+        index
+    }
+
+    fn bind(scope: *Namespace, files: Slice<Source>, owner: usize, clause: ?usize, env: Slice<Argument>, subject: ?usize, row: *TypeUse) -> usize {
+        let root = row.nodes[row.nodes.len() - 1usize];
+        let pos = root.pos.*;
+        let s = files[owner].input();
+        if root.prefix.* != Prefix.plain {
+            s.reject(pos, "expected operation name");
+        }
+        let id = scope.target(files, owner, root.path.as_str(), pos) match {
+            .operation(i) => i,
+            .effect_group(i) => {
+                if scope.groups[i].count.* != 1usize {
+                    s.reject(pos, "expected a single operation row");
+                }
+                scope.groups[i].first.*
+            },
+            _ => s.reject(pos, "expected operation"),
+        }
+        let inputs = Vec<Argument>.new();
+        scope.operations[id].clause.* match {
+            header? => {
+                let bindings = row.explicit(scope, files, owner, clause, env, subject, header);
+                for i in 0usize..bindings.len() {
+                    let arg? = bindings[i].* else { s.reject(pos, "missing operation argument"); }
+                    inputs.push(arg);
+                }
+            },
+            null => {
+                if root.arity.* != 0usize {
+                    s.reject(pos, "unexpected operation argument");
+                }
+            },
+        }
+        EffectSlot.intern(scope, files, s, pos, id, inputs)
+    }
+
+    fn apply(scope: *Namespace, files: Slice<Source>, s: Input, pos: usize, row: ?usize, bindings: Slice<?Argument>) -> ?usize {
+        let index? = row else { return null; }
+        return index while bindings.is_empty();
+        let inputs = Vec<Argument>.new();
+        for i in 0usize..scope.effect_slots[index].inputs.len() {
+            let arg = scope.effect_slots[index].inputs[i].*;
+            arg match {
+                .type_value(t) => {
+                    let ty? = scope.substitute(files, t, bindings) else { s.reject(pos, "unresolved effect argument"); }
+                    inputs.push(.type_value(ty));
+                },
+                .variable(_, slot, _) => inputs.push(bindings[slot].*.unwrap()),
+                _ => inputs.push(arg),
+            }
+        }
+        EffectSlot.intern(scope, files, s, pos, scope.effect_slots[index].operation.*, inputs)
+    }
+}
+
+pub struct Handler {
+    slot: usize,
+    start: usize,
+    body: usize,
+    names: Vec<usize>,
+}
