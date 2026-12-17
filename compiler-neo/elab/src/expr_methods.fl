@@ -1,0 +1,141 @@
+{-
+    Only the resolution package selects a trait implementation. A method
+    probe records no durable state until the unique trait wins. The first
+    operand of a witness call is its typed method reference. Remaining
+    operands are the actuals, including the receiver when present.
+-}
+use exprs.{Expressions, ty}
+use luna_base.{DeclId, StagePhase, SymId, emit_diag}
+use luna_body_ir.{BodyOperand, BodyWitnessRecord, ExprId, RawOp, RuntimeDelivery, WitnessIdx}
+use luna_comptime.comptime_side_effect;
+use luna_fcu.Fcu;
+use luna_hir.{HirNode, HirNodeId}
+use luna_pool.{EnvDeliverySource, TermId, TypeRef}
+use luna_resolution.{SelectOutcome, select_trait_impl}
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+struct Invocation {
+    callee: ExprId,
+    receiver: ?ExprId = null,
+    witness: ?WitnessIdx = null,
+    by_ref: bool = false,
+}
+
+derive Copy, Clone for Invocation;
+
+impl:methods Expressions<fc> where quote fc: *Fcu {
+    fn phase(*self) -> StagePhase {
+        let owner = self.input.*.owner(self.unit.*.owner.*).unwrap();
+        if owner.modifiers.is_comptime or owner.item_tag == .const_def { .comptime_phase } else { .runtime_phase }
+    }
+
+    fn method_id(*self, d: DeclId, name: SymId) -> ?DeclId {
+        let owner = self.input.*.owner(d)?;
+        let root = self.node(owner.node);
+        for i in 0usize..root.children.len_usize() {
+            let id = self.input.hir.*.edge(root.children, i)?;
+            let .item(item) = self.node(id).element else { continue; }
+            let member = self.input.hir.*.owner(item)?;
+            if member.name == name and (member.item_tag == .fn_def or member.item_tag == .fn_decl) {
+                return self.input.*.decl(item.index());
+            }
+        }
+        null
+    }
+
+    fn delivery(*self, t: TypeRef) -> !ElabErr Vec<RuntimeDelivery> {
+        var plans = Vec<RuntimeDelivery>.new();
+        for i in 0usize..fc.pool.env_len(t.env) {
+            let a = fc.pool.env_atom(t.env, i).unwrap();
+            let source: EnvDeliverySource = a.kind match {
+                .rigid_param => .from_env_param(a.payload_b.as(u16)),
+                .local_slot => .from_local_value(a.payload_a),
+                _ => return error ElabErr.InvalidType,
+            }
+            plans.push(RuntimeDelivery { target_hole: i.as(u16), source: source });
+        }
+        plans
+    }
+
+    fn trial_method(*self, t: TypeRef, iface: DeclId, commit: bool) -> !ElabErr ?BodyWitnessRecord {
+        let stage = self.phase();
+        let pt = self.pt.*;
+        let u = self.unit.*;
+        let plans = self.delivery(t)!;
+        let items = plans.as_slice();
+        let trial = u.probe(commit) do || -> #[emit_diag, comptime_side_effect] ?SelectOutcome {
+            let empty = Vec<TypeRef>.new();
+            select_trait_impl(pt, t, iface, empty.as_slice(), stage, u.overlay, u.inf, u.ptc, .builder = u.body, .delivery = items)
+        }
+        let .succeeded(result) = trial! else { return error ElabErr.UnresolvedMandatoryObligation; }
+        result match {
+            .selected(w) => w,
+            .no_matching_impl => null,
+            .budget_exceeded => error ElabErr.BudgetExhausted,
+            .ambiguous { candidate_count: _ } => error ElabErr.Ambiguous,
+            .blocked { wait_key: _, observed_gen: _, higher_precision_pending: _ } => error ElabErr.UnresolvedMandatoryObligation,
+            _ => error ElabErr.InvalidCall,
+        }
+    }
+
+    fn trait_method(*self, n: HirNode, t: TypeRef, name: SymId, receiver: ?ExprId) -> !ElabErr Invocation {
+        var selected: ?DeclId = null;
+        for i in 0usize..self.input.range.len_usize() {
+            let iface = self.input.*.decl(i).unwrap();
+            let owner = self.input.*.owner(iface).unwrap();
+            continue while owner.item_tag != .trait_def;
+            continue while self.method_id(iface, name).is_none();
+            let result = self.trial_method(t, iface, false)!;
+            continue while result.is_none();
+            return error ElabErr.Ambiguous while selected.is_some();
+            selected = iface;
+        }
+        let iface? = selected else { return error ElabErr.UnknownName; }
+        let index = self.unit.*.body.body.witnesses_slice().len().as(u32);
+        let slot = WitnessIdx.new(index).unwrap();
+        let record? = self.trial_method(t, iface, true)! else { return error ElabErr.InvalidCall; }
+        let owner = record.kind match {
+            .frozen_impl(d) or .mounted_named_impl(d) => d,
+            .local_impl(i) => DeclId.new(i).unwrap(),
+            _ => iface,
+        }
+        let d? = self.method_id(owner, name) else { return error ElabErr.UnknownName; }
+        let sig = self.signature(d)!;
+        let words = [BodyOperand.decl(iface), BodyOperand.word(0u32), BodyOperand.word(0u32), BodyOperand.ty(t)];
+        let method = self.packet(n, RawOp.TRAIT_METHOD, .decl(d), words.as_slice(), ty(sig))!;
+        Invocation { callee: method, receiver: receiver, witness: slot }
+    }
+
+    fn method(*self, n: HirNode) -> !ElabErr Invocation {
+        let origin = self.child(n, 0usize)!;
+        let source = self.check(origin, null)!;
+        let static_call = self.value_type(source).core == TermId.TY_TYPE;
+        let t = if static_call { ty(self.type_at(origin)!) } else { self.value_type(source) }
+        let receiver: ?ExprId = if static_call { null } else { source }
+        let name = n.name.ok_or(ElabErr.InvalidCall)!;
+        var picked: ?DeclId = null;
+        if self.nominal(t.core) is d? do {
+            picked = self.method_id(d, name);
+        }
+        let group = fc.inherent_bucket_for(0u8, t.core)! {
+            _ => return error ElabErr.InvalidCall,
+        }
+        for i in group.start_usize()..group.end_usize() {
+            let entry = fc.impl_entry(0u8, i)! {
+                _ => return error ElabErr.InvalidCall,
+            }
+            continue while entry.subject != t.core;
+            let id? = self.method_id(entry.impl_decl, name) else { continue; }
+            return error ElabErr.Ambiguous while picked.is_some();
+            picked = id;
+        }
+        if picked is id? do {
+            let sig = self.signature(id)!;
+            let method = self.emit(n, RawOp.FUNCTION, id.raw_u32().as(u64), ty(sig));
+            let by_ref = self.input.*.owner(id).unwrap().modifiers.is_comptime;
+            return Invocation { callee: method, receiver: receiver, by_ref: by_ref }
+        }
+        self.trait_method(n, t, name, receiver)
+    }
+}

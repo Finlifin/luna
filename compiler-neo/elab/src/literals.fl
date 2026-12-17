@@ -1,12 +1,37 @@
 use builtin.text.{parse_bf16, parse_char, parse_f16, parse_f32, parse_f64}
 use exprs.{Expressions, ty}
+use input.UnitInput;
 use luna_body_ir.{ExprId, RawOp}
 use luna_fcu.Fcu;
-use luna_hir.{HirExprTag, HirNode}
+use luna_hir.{HirExprTag, HirNode, HirNodeId}
 use luna_lex.decode_string_literal;
 use luna_pool.{RawTermTag, TermId, TypeRef}
 use std.prelude.*;
 use unit_elab.ElabErr;
+
+-- Decode while the driver still owns the string pool exclusively.
+-- A malformed literal is diagnosed at its expression site by the worker.
+pub fn prepare_literals(fc: *Fcu<>, input: UnitInput)
+where
+    outcomes
+        modify(fc) and kill(fc.strings.buffer(), fc.strings.meta_view(), .heap) and read(.heap, .external) and write(.heap, .external) and system(),
+{
+    let _ = fc.strings.intern("self")! {
+        _ => return,
+    }
+    for i in 0usize..input.hir.node_count() {
+        let node = input.hir.node(HirNodeId.new(i).unwrap()).unwrap();
+        let token? = node.token else { continue; }
+        let text? = fc.strings.get(token) else { continue; }
+        continue while not text.starts_with("\"");
+        let decoded = decode_string_literal(text)! {
+            _ => continue,
+        }
+        let _ = fc.strings.intern(decoded.as_str())! {
+            _ => return,
+        }
+    }
+}
 
 fn integer(text: str) -> !ElabErr u128 {
     var i = 0u64;
@@ -188,9 +213,7 @@ impl:literals Expressions<fc> where quote fc: *Fcu {
             let decoded = decode_string_literal(raw)! {
                 _ => return error ElabErr.InvalidExpression,
             }
-            let key = fc.strings.intern(decoded.as_str())! {
-                _ => return error ElabErr.InvalidExpression,
-            }
+            let key? = fc.strings.lookup(decoded.as_str()) else { return error ElabErr.InvalidExpression; }
             return self.emit(n, RawOp.LIT_STR, key.raw_u32().as(u64), ty(TermId.TY_STR));
         }
         self.number(n, want, false)

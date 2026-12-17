@@ -6,7 +6,7 @@ use exprs.elaborate_body;
 use input.UnitInput;
 use luna_base.{PackageId, StringPool, TargetSpec, emit_diag}
 use luna_body_ir.{BodyIr, RawOp}
-use luna_fcu.{Fcu, PerThread}
+use luna_fcu.{Fcu, ImplIndexBuilder, PerThread}
 use luna_hir.{FileHir, lower_file_to_hir}
 use luna_lex.{TokenStream, tokenize_file}
 use luna_pool.TermId;
@@ -45,6 +45,7 @@ fn generate(text: str, expected: TermId, code: *u16) -> !ElabErr BodyIr<> {
     let hir = frontend(text, fc.ref.strings);
     let range = fc.ref.decls.register_hir(hir.ref);
     let input = UnitInput.new(hir.ref, range).unwrap();
+    literals.prepare_literals(fc.ref, input);
     var pt = PerThread<fc.ref>.new(0u8);
     var unit = UnitElab<>.new(input.decl(0usize).unwrap());
     unit.expected = expected;
@@ -105,16 +106,28 @@ fn program(text: str, code: *u16) -> !ElabErr BodyIr<> {
     let hir = frontend(text, fc.ref.strings);
     let range = fc.ref.decls.register_hir(hir.ref);
     let input = UnitInput.new(hir.ref, range).unwrap();
-    var pt = PerThread<fc.ref>.new(0u8);
-    for i in 0usize..range.len_usize() {
-        let decl = input.decl(i).unwrap();
-        let sig = infra_headers.elaborate_decl_sig(pt.ref, input, decl)# {
-            emit_diag(d) => {
-                code.* = d.code.number;
-            },
+    literals.prepare_literals(fc.ref, input);
+    do {
+        var pt = PerThread<fc.ref>.new(0u8);
+        for i in 0usize..range.len_usize() {
+            let decl = input.decl(i).unwrap();
+            let sig = infra_headers.elaborate_decl_sig(pt.ref, input, decl)# {
+                emit_diag(d) => {
+                    code.* = d.code.number;
+                },
+            }
+            std.panic.assert(fc.ref.decls.set_signature(decl, sig!));
         }
-        std.panic.assert(fc.ref.decls.set_signature(decl, sig!));
     }
+    var candidates = ImplIndexBuilder.new();
+    let built = infra_impls.collect_impls(fc.ref, input, candidates.ref)# {
+        emit_diag(d) => {
+            code.* = d.code.number;
+        },
+    }
+    built!;
+    fc.ref.impl_index.* = candidates.freeze();
+    var pt = PerThread<fc.ref>.new(0u8);
     var unit = UnitElab<>.new(input.decl(range.len_usize() - 1usize).unwrap());
     sigs.bind_parameters<fc.ref>(input, unit.ref)!;
     let expr = elaborate_body(pt.ref, input, unit.ref)# {
@@ -191,4 +204,35 @@ test installed_effect_uses_direct_passing_slot {
         }
     }
     std.panic.assert_eq(count, 1usize);
+}
+
+test field_paths_and_constructor_order {
+    var code = 0u16;
+    let body = program("struct Pt { x:u32, y:u32, } fn run() -> u32 { var p = Pt { y: 1, x: 2 }; p.x += p.y; p.x }", code.ref).unwrap();
+    std.panic.assert(contains(body.ref, RawOp.RECORD));
+    std.panic.assert(contains(body.ref, RawOp.ASSIGN_PLACE));
+    std.panic.assert(contains(body.ref, RawOp.FIELD));
+    let immutable = program("struct Pt { x: u32, } fn run(p: Pt) -> u32 { p.x = 1u32; p.x }", code.ref);
+    std.panic.assert(immutable matches error ElabErr.InvalidExpression);
+}
+
+test inherent_and_trait_methods_store_only_the_winning_witness {
+    var code = 0u16;
+    let body =
+        program(
+            "struct Pt { x:u32, y:u32, } trait Score { fn score(self) -> u32; } impl Score for Pt { fn score(self) -> u32 { self.x + self.y } } impl Pt { fn dot(self,n:u32) -> u32 { self.x * n } } fn run() -> u32 { let p = Pt { x: 2, y: 4 }; p.dot(p.score()) }",
+            code.ref,
+        )
+            .unwrap();
+    std.panic.assert(contains(body.ref, RawOp.TRAIT_METHOD));
+    std.panic.assert(contains(body.ref, RawOp.CALL_TRAIT_WITNESS));
+    std.panic.assert(contains(body.ref, RawOp.CALL_SIMPLE));
+    std.panic.assert_eq(body.witnesses_slice().len(), 1usize);
+    std.panic.assert(body.witnesses_slice()[0usize].kind.* matches .frozen_impl(_));
+}
+
+test decoded_strings_are_looked_up_without_mutating_shared_storage {
+    var code = 0u16;
+    let body = program("fn run() -> str { \"first\\nsecond\" }", code.ref).unwrap();
+    std.panic.assert(contains(body.ref, RawOp.LIT_STR));
 }

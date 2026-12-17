@@ -1,0 +1,192 @@
+{-
+    Constructor operands are stored in declaration order. A permutation
+    introduces local temporaries in source order to avoid reordering effects.
+    A projected place carries its path once and never copies its receiver.
+-}
+use exprs.{Expressions, ty}
+use luna_base.{DeclId, SymId}
+use luna_body_ir.{BodyOperand, ExprId, LocalIdx, RawOp, pack2}
+use luna_fcu.Fcu;
+use luna_hir.{HirExprTag, HirNode, HirNodeId}
+use luna_pool.{RawTermTag, TermId, TypeRef}
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+struct Field {
+    index: usize,
+    decl: ?DeclId,
+    t: TypeRef,
+}
+
+derive Copy, Clone for Field;
+
+impl:values Expressions<fc> where quote fc: *Fcu {
+    fn nominal_arguments(*self, t: TypeRef) -> !ElabErr Vec<TypeRef> {
+        var args = Vec<TypeRef>.new();
+        let core = t.core;
+        if fc.pool.tag_of(core) == RawTermTag.NOMINAL {
+            let count = fc.pool.extra_word(core, 1usize).unwrap().as(usize);
+            let empty = Vec<TypeRef>.new();
+            for i in 0usize..count {
+                let child = self.signature_term(core, i + 2usize)!;
+                args.push(fc.pool.try_instantiate(TypeRef.with_env(child, t.env), empty.as_slice()).unwrap());
+            }
+        }
+        args
+    }
+
+    fn field(*self, t: TypeRef, name: SymId) -> !ElabErr Field {
+        if fc.pool.tag_of(t.core) == RawTermTag.RECORD {
+            let count = fc.pool.extra_word(t.core, 0usize).unwrap().as(usize);
+            for i in 0usize..count {
+                if fc.pool.extra_word(t.core, i * 2usize + 1usize) == name.raw_u32() {
+                    return Field { index: i, decl: null, t: TypeRef.with_env(self.signature_term(t.core, i * 2usize + 2usize)!, t.env) }
+                }
+            }
+            return error ElabErr.UnknownName;
+        }
+        let decl? = self.nominal(t.core) else { return error ElabErr.InvalidType; }
+        let owner? = self.input.*.owner(decl) else { return error ElabErr.InvalidDeclaration; }
+        let root = self.node(owner.node);
+        var index = 0usize;
+        for i in 0usize..root.children.len_usize() {
+            let entry = self.node(self.child(root, i)!);
+            continue while not (entry.element matches .clause(.field));
+            if entry.name == name {
+                let field_type? = fc.field_type(decl, index) else { return error ElabErr.InvalidType; }
+                let args = self.nominal_arguments(t)!;
+                let kind = fc.pool.try_instantiate(TypeRef.with_env(field_type, t.env), args.as_slice()).unwrap();
+                return Field { index: index, decl: decl, t: kind }
+            }
+            index += 1usize;
+        }
+        error ElabErr.UnknownName
+    }
+
+    fn projection(*self, n: HirNode) -> !ElabErr ExprId {
+        let id = self.child(n, 0usize)!;
+        let name? = n.name else { return error ElabErr.InvalidExpression; }
+        let base = self.check(id, null)!;
+        let t = self.value_type(base);
+        if t.core == TermId.TY_TYPE {
+            let item = ty(self.type_at(id)!);
+            return self.constructor(n, item, name, null);
+        }
+        let field = self.field(t, name)!;
+        let op = if field.decl.is_some() { RawOp.FIELD } else { RawOp.ANON_FIELD }
+        self.emit(n, op, pack2(base.raw_u32(), field.index.as(u32)), field.t)
+    }
+
+    fn product(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
+        let annotation = self.type_at(self.child(n, 0usize)!)!;
+        let t = if want is required? do {
+            if required.core == annotation { required } else { ty(annotation) }
+        } else {
+            ty(annotation)
+        }
+        let decl? = self.nominal(t.core) else { return error ElabErr.InvalidType; }
+        let count = fc.field_count(decl);
+        var values = Vec<?ExprId>.new();
+        var order = Vec<usize>.new();
+        for i in 0usize..count {
+            values.push(null);
+        }
+        var permuted = false;
+        for i in 1usize..n.children.len_usize() {
+            let prop = self.node(self.child(n, i)!);
+            let name? = prop.name else { return error ElabErr.InvalidExpression; }
+            let f = self.field(t, name)!;
+            return error ElabErr.InvalidExpression while f.index >= count or values.get(f.index).unwrap().is_some();
+            permuted = permuted or f.index != order.len();
+            let v = self.check(self.child(prop, 0usize)!, f.t)!;
+            values.set(f.index, v);
+            order.push(f.index);
+        }
+        return error ElabErr.InvalidExpression while count != order.len();
+        var steps = Vec<ExprId>.new();
+        if permuted {
+            let mark = self.unit.*.slots.len();
+            for i in 0usize..count {
+                let index = order.get(i).unwrap();
+                let value = values.get(index).unwrap().unwrap();
+                let local = self.declare(SymId.EMPTY, self.value_type(value), false, false)!;
+                steps.push(self.emit(n, RawOp.LET, pack2(local.raw_u32(), value.raw_u32()), ty(TermId.TY_VOID)));
+                let e = self.unit.*.body.local_read(local, .span = n.span).unwrap();
+                values.set(index, e);
+            }
+            self.unit.*.slots.truncate(mark);
+        }
+        var words = Vec<BodyOperand>.new();
+        words.push(.word(count.as(u32)));
+        for i in 0usize..count {
+            words.push(.expr(values.get(i).unwrap().unwrap()));
+        }
+        let record = self.packet(n, RawOp.RECORD, .decl(decl), words.as_slice(), t)!;
+        return record while not permuted;
+        self.unit.*.body.block(steps.as_slice(), record, t, .span = n.span)! {
+            _ => return error ElabErr.InvalidExpression,
+        }
+    }
+
+    fn object_literal(*self, n: HirNode) -> !ElabErr ExprId {
+        var words = Vec<u32>.new();
+        var fields = Vec<BodyOperand>.new();
+        words.push(n.children.len);
+        for i in 0usize..n.children.len_usize() {
+            let prop = self.node(self.child(n, i)!);
+            let name? = prop.name else { return error ElabErr.InvalidExpression; }
+            for j in 0usize..i {
+                return error ElabErr.InvalidExpression while words.get(1usize + j * 2usize) == name.raw_u32();
+            }
+            let v = self.check(self.child(prop, 0usize)!, null)!;
+            let t = self.value_type(v);
+            return error ElabErr.Unsupported while t.has_runtime_env();
+            fields.push(.expr(v));
+            words.push(name.raw_u32());
+            words.push(t.core.raw_u32());
+        }
+        let core = fc.pool.intern(RawTermTag.RECORD, 0u32, words.as_slice());
+        self.packet(n, RawOp.ANON_RECORD, .word(n.children.len), fields.as_slice(), ty(core))
+    }
+
+    fn place_root(*self, id: HirNodeId, steps: *Vec<Field>) -> !ElabErr Tuple<LocalIdx, TypeRef> {
+        let node = self.node(id);
+        if self.kind(id) == .projection {
+            let (root, t) = self.place_root(self.child(node, 0usize)!, steps)!;
+            let field = self.field(t, node.name.ok_or(ElabErr.InvalidExpression)!)!;
+            steps.push(field);
+            return (root, field.t);
+        }
+        let is_self = self.kind(id) == .self_value;
+        let name = if is_self { fc.strings.lookup("self").ok_or(ElabErr.InvalidDeclaration)! } else { node.name.ok_or(ElabErr.InvalidExpression)! }
+        let root? = self.local(name) else { return error ElabErr.UnknownName; }
+        let meta = self.unit.*.body.body.locals_slice()[root.index()].*;
+        let owner = self.input.*.owner(self.unit.*.owner.*).unwrap();
+        return error ElabErr.InvalidExpression while not meta.is_mutable and not (is_self and owner.modifiers.is_comptime);
+        (root, meta.ty)
+    }
+
+    fn assign_place(*self, n: HirNode, tag: HirExprTag) -> !ElabErr ExprId {
+        let id = self.child(n, 0usize)!;
+        var steps = Vec<Field>.new();
+        let (slot, t) = self.place_root(id, steps.ref)!;
+        var value = self.check(self.child(n, 1usize)!, t)!;
+        if tag == .assign_op {
+            let prev = self.check(id, t)!;
+            value = self.apply_binary(n, prev, value)!;
+        }
+        var words = Vec<BodyOperand>.new();
+        words.push(.local(slot));
+        words.push(.word(steps.len().as(u32)));
+        for i in 0usize..steps.len() {
+            let f = steps.get(i).unwrap();
+            if f.decl is decl? do {
+                words.push(.decl(decl));
+            } else {
+                words.push(.absent);
+            }
+            words.push(.word(f.index.as(u32)));
+        }
+        self.packet(n, RawOp.ASSIGN_PLACE, .expr(value), words.as_slice(), ty(TermId.TY_VOID))
+    }
+}

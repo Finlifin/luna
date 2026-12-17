@@ -34,6 +34,8 @@ struct Expressions where quote fc: *Fcu {
 
     impl use @closures.closures;
     impl use @effects.effects;
+    impl use @expr_values.values;
+    impl use @expr_methods.methods;
     impl use @expr_errors.errors;
 
     depth: usize = 0usize,
@@ -90,7 +92,11 @@ impl Expressions<fc> where quote fc: *Fcu {
     }
 
     fn reference(*self, id: HirNodeId, n: HirNode) -> !ElabErr ExprId {
-        let name = n.name.unwrap_or(SymId.EMPTY);
+        let name = if self.kind(id) == .self_value {
+            fc.strings.lookup("self").ok_or(ElabErr.InvalidDeclaration)!
+        } else {
+            n.name.unwrap_or(SymId.EMPTY)
+        }
         if self.local(name) is slot? do {
             if self.capture(slot) is index? do {
                 let t = self.unit.*.body.body.locals_slice()[slot.index()].ty.*;
@@ -149,6 +155,9 @@ impl Expressions<fc> where quote fc: *Fcu {
             .error_new => self.failure_value(n, want)!,
             .error_prop => self.propagate(n)!,
             .error_handle => self.error_handler(n)!,
+            .ext_call => self.product(n, want)!,
+            .projection => self.projection(n)!,
+            .object_expr => self.object_literal(n)!,
             .effect_req => self.effect_request(n)!,
             .effect_handle => self.handler(n)!,
             .call => self.call(n, want, null)!,

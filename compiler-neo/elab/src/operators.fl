@@ -102,6 +102,9 @@ impl:operators Expressions<fc> where quote fc: *Fcu {
     }
 
     fn assign(*self, n: HirNode, tag: HirExprTag) -> !ElabErr ExprId {
+        if self.kind(self.child(n, 0usize)!) == .projection {
+            return self.assign_place(n, tag);
+        }
         let place = self.node(self.child(n, 0usize)!);
         let name? = place.name else { return error ElabErr.InvalidExpression; }
         let local? = self.local(name) else { return error ElabErr.UnknownName; }

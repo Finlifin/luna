@@ -3,6 +3,7 @@
     The inference arena owns every open argument. Only substitutions which
     freeze successfully cross into call or witness packets.
 -}
+use expr_methods.Invocation;
 use exprs.{Expressions, ty}
 use luna_base.{DeclId, SymId}
 use luna_body_ir.{BodyOperand, ExprId, RawOp}
@@ -19,6 +20,7 @@ struct Argument {
     source: HirNodeId,
     index: usize,
     defaulted: bool = false,
+    by_ref: bool = false,
     value: ?ExprId = null,
 }
 
@@ -129,14 +131,24 @@ impl:calls Expressions<fc> where quote fc: *Fcu {
         }
     }
 
-    fn emit_call(*self, n: HirNode, callee: ExprId, args: Slice<Argument>, result: TypeRef) -> !ElabErr ExprId {
+    fn emit_call(*self, n: HirNode, invoke: Invocation, args: Slice<Argument>, result: TypeRef) -> !ElabErr ExprId {
+        let callee = invoke.callee;
         var direct = true;
         var ordered = Vec<ExprId>.new();
+        if invoke.witness.is_some() {
+            ordered.push(callee);
+        }
         for i in 0usize..args.len() {
             let arg = args[i].*;
-            direct = direct and not arg.defaulted and arg.index == i;
+            direct = direct and not arg.defaulted and not arg.by_ref and arg.index == i;
             let value? = arg.value else { return error ElabErr.InvalidCall; }
             ordered.push(value);
+        }
+        if invoke.witness is slot? do {
+            return error ElabErr.InvalidCall while not direct;
+            return self.unit.*.body.call_witness(slot, ordered.as_slice(), result, .span = n.span)! {
+                _ => return error ElabErr.InvalidCall,
+            }
         }
         if direct {
             return self.unit.*.body.call(callee, ordered.as_slice(), result, .span = n.span)! {
@@ -149,7 +161,7 @@ impl:calls Expressions<fc> where quote fc: *Fcu {
         data.push(.word(0u32));
         for i in 0usize..args.len() {
             let a = args[i].*;
-            data.push(.word(a.index.as(u32) * 256u32 + a.defaulted.select(4u32, 0u32)));
+            data.push(.word(a.index.as(u32) * 256u32 + a.defaulted.select(4u32, 0u32) + a.by_ref.select(1u32, 0u32)));
             data.push(.expr(a.value.unwrap()));
         }
         self.unit.*.body.packet_expr(RawOp.CALL, .expr(callee), data.as_slice(), result, .span = n.span)! {
@@ -162,14 +174,15 @@ impl:calls Expressions<fc> where quote fc: *Fcu {
         let head = self.node(candidate);
         let explicit = self.kind(candidate) == .nf_call;
         let target = if explicit { self.child(head, 0usize)! } else { candidate }
-        let callee = self.check(target, null)!;
+        let invoke = if self.kind(target) == .projection { self.method(self.node(target))! } else { Invocation { callee: self.check(target, null)! } }
+        let callee = invoke.callee;
         let sig? = self.callable(self.value_type(callee).core) else { return error ElabErr.InvalidCall; }
         let count = fc.pool.extra_word(sig, 1usize).unwrap().as(usize);
         let result = self.signature_term(sig, 0usize)!;
         var params = Vec<HirNodeId>.new();
         var metas = Vec<InferTermId>.new();
         var args = Vec<Argument>.new();
-        if self.unit.*.body.body.op_of(callee) == RawOp.FUNCTION {
+        if self.unit.*.body.body.op_of(callee) == RawOp.FUNCTION or invoke.witness.is_some() {
             let decl = DeclId.new(self.unit.*.body.body.raw_data_of(callee).unwrap().as(u32)).unwrap();
             self.call_parameters(decl, params.ref, metas.ref)!;
         }
@@ -184,6 +197,12 @@ impl:calls Expressions<fc> where quote fc: *Fcu {
                 return error ElabErr.InvalidType while not ok;
             }
         }
+        if invoke.receiver is receiver? do {
+            return error ElabErr.InvalidCall while count == 0usize;
+            let formal = self.signature_term(sig, 2usize)!;
+            self.infer_argument(formal, self.value_type(receiver), metas.as_slice())!;
+            args.push(Argument { source: target, index: 0usize, value: receiver, by_ref: invoke.by_ref });
+        }
         if trailing is closure? do {
             return error ElabErr.InvalidCall while count == 0usize;
             args.push(Argument { source: closure, index: count - 1usize });
@@ -195,7 +214,7 @@ impl:calls Expressions<fc> where quote fc: *Fcu {
         }
         self.check_args(sig, metas.as_slice(), args.ref, 0usize)!;
         let out? = self.apply_type(result, metas.as_slice()) else { return error ElabErr.UnresolvedMandatoryObligation; }
-        self.emit_call(n, callee, args.as_slice(), out)
+        self.emit_call(n, invoke, args.as_slice(), out)
     }
 
     fn producer(*self, metas: Slice<InferTermId>) -> ?MetaId {
