@@ -76,6 +76,11 @@ where
     pub namespace: ?String<.A = A, .allocator = allocator>,
     pub version: ?String<.A = A, .allocator = allocator>,
     pub entry: String<.A = A, .allocator = allocator>,
+    pub description: ?String<.A = A, .allocator = allocator>,
+    pub license: ?String<.A = A, .allocator = allocator>,
+    pub authors: Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    pub default_features: Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    pub explicit_prelude: bool,
     pub bin: ?String<.A = A, .allocator = allocator>,
     pub bins: Vec<NamedTarget<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
     pub examples: Vec<NamedTarget<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
@@ -110,6 +115,9 @@ where
     pub root_dir: String<.A = A, .allocator = allocator>,
     pub entry_file: String<.A = A, .allocator = allocator>,
     pub is_sysroot: bool,
+    pub selected_root: bool,
+    pub default_member: bool,
+    pub dep_dev: Vec<bool, .A = A, .allocator = allocator>,
     pub auto_prelude: bool,
     pub builtin_impl_exempt: bool,
     pub dep_ids: Vec<PackageId, .A = A, .allocator = allocator>,
@@ -123,8 +131,15 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     pub packages: Vec<ResolvedPackage<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+
+    -- Only an explicitly requested manifest-only empty umbrella has no primary.
     pub primary_index: usize,
+    pub umbrella_file: ?String<.A = A, .allocator = allocator>,
     pub sysroot_count: usize,
+}
+
+impl WorkspaceGraph<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn canonical_path(path: str) -> !ManifestErr String<> = paths.canonical(path);
 }
 
 -- 6 个内置包的规范加载拓扑序（attrs < builtin < meta < build < std < verification）
@@ -175,6 +190,7 @@ pub fn resolve_workspace_graph(
     input_path: str,
     sysroot: ?str,
     .include_dev: bool = false,
+    .manifest_only: bool = false,
     .standalone: bool = false,
     .member: ?str = null,
     .workspace_all: bool = false,
@@ -186,6 +202,8 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     var graph = Graph.new();
+    graph.manifest_only = manifest_only;
+    return error ManifestErr.ParseFailed while manifest_only and (standalone or sysroot.is_some());
     if sysroot is path? do {
         graph.load_sysroot(path)!;
     }
@@ -197,6 +215,8 @@ where
     } else {
         graph.discover(input_path, member, workspace_all)!
     }
-    graph.connect(primary, include_dev)!;
+    if not graph.nodes.is_empty() {
+        graph.connect(primary, include_dev)!;
+    }
     deliver_domain_alloc<allocator>(ManifestErr, graph.freeze<A, allocator>(primary, cycle_path))
 }

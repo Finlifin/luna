@@ -110,6 +110,8 @@ impl:workspace_graph Graph {
         for i in 0usize..defaults.len() {
             let dir = defaults.at(i).unwrap();
             return error ManifestErr.MissingMember while not self.roots.contains(dir) or skip.contains(dir);
+            let idx = self.roots.get(dir).unwrap();
+            self.nodes[idx].default_member.* = true;
         }
         defaults
     }
@@ -119,11 +121,15 @@ impl:workspace_graph Graph {
             let sym? = self.strings.lookup(name) else { return error ManifestErr.MissingMember; }
             return self.members.get(sym).ok_or(ManifestErr.MissingMember);
         }
+        if self.manifest_only.* and self.members.is_empty() and self.nodes.is_empty() {
+            return 0usize;
+        }
         var best = preferred;
         for i in 0usize..self.members.len() {
             let idx = self.members.value_at(i).unwrap().*;
             continue while not all and not defaults.is_empty() and not defaults.contains(self.nodes[idx].root.*);
             if all or preferred.is_none() {
+                self.nodes[idx].selected_root.* = true;
                 self.select_node(idx);
             }
             continue while preferred.is_some();
@@ -154,9 +160,10 @@ impl:workspace_graph Graph {
                 if not doc.is_package or doc.field(doc.root, "members").is_some() {
                     let decoder = Decoder<DefaultAllocator, DefaultAllocator.default> { doc: doc.ref, root: dir.as_str() }
                     let ws = deliver_domain_alloc<DefaultAllocator.default>(ManifestErr, decoder.umbrella())!;
+                    self.umbrella_file.* = self.intern(path.as_str())!;
                     let root = self.intern(dir.as_str())!;
                     let defaults = self.workspace(root, ws, doc.is_package)!;
-                    if doc.is_package and nearest.is_none() {
+                    if doc.is_package and nearest.is_none() and defaults.is_empty() {
                         nearest = self.roots.get(root);
                     }
                     return self.choose(member, all, defaults.ref, nearest);
@@ -168,8 +175,11 @@ impl:workspace_graph Graph {
             let up? = Path.new(dir.as_str()).parent() else { break; }
             dir = String.from_str(up.as_str());
         }
-        return error ManifestErr.MissingMember while member.is_some();
-        nearest.ok_or(ManifestErr.MissingMember)
+        let primary = nearest.ok_or(ManifestErr.MissingMember)!;
+        if member is name? do {
+            return error ManifestErr.MissingMember while self.text(self.nodes[primary].name.*) != name;
+        }
+        primary
     }
 }
 
@@ -188,4 +198,27 @@ test glob_checks_symlinks_before_traversing_them {
         _ => std.panic.panic("glob"),
     }
     std.panic.assert(paths.len() >= 1usize);
+}
+
+test project_metadata_keeps_manifest_fields_and_workspace_selection {
+    let graph = manifest.resolve_workspace_graph("compiler-neo", null, .workspace_all = true, .manifest_only = true).unwrap();
+    std.panic.assert_eq(graph.sysroot_count, 0usize);
+    std.panic.assert(graph.umbrella_file.is_some());
+    var members = 0usize;
+    for i in 0usize..graph.packages.len() {
+        let pkg = graph.packages[i];
+        if pkg.selected_root.* {
+            members += 1usize;
+        }
+        std.panic.assert_eq(pkg.dep_ids.len(), pkg.dep_dev.len());
+    }
+    std.panic.assert_eq(members, 17usize);
+    let selection = manifest.resolve_workspace_graph("compiler-neo/luna", "library").unwrap();
+    std.panic.assert_eq(selection.packages[selection.primary_index].name.as_str(), "luna");
+    let manifest_text =
+        "const INFO = { authors: [\"Ada\"], description: \"text\" } pub const PACKAGE = { ...INFO, default_features: [\"foo\"], license: \"MPL\" }";
+    let parsed = manifest.parse_package_manifest(manifest_text, "package.fl").unwrap();
+    std.panic.assert_eq(parsed.authors[0usize].as_str(), "Ada");
+    std.panic.assert_eq(parsed.default_features[0usize].as_str(), "foo");
+    std.panic.assert(not parsed.explicit_prelude);
 }

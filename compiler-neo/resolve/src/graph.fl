@@ -42,6 +42,8 @@ struct Node {
     requests: Vec<Request>,
     edges: Vec<Edge>,
     selected: bool,
+    selected_root: bool = false,
+    default_member: bool = false,
     id: ?PackageId,
 }
 
@@ -71,6 +73,8 @@ struct Graph {
     members: OrderedMap<SymId, usize>,
     shared: OrderedMap<SymId, Request>,
     umbrella: ?SymId,
+    umbrella_file: ?SymId = null,
+    manifest_only: bool = false,
     sysroot_count: usize,
     pending: Vec<usize>,
     disk: Vfs<>,
@@ -189,7 +193,7 @@ impl Graph {
         self.load(sibling.as_str())
     }
 
-    fn resolve(*self, dir: SymId, request: Request) -> !ManifestErr usize {
+    fn resolve(*self, dir: SymId, request: Request) -> !ManifestErr ?usize {
         var req = request;
         var root = dir;
         if request.inherited {
@@ -203,6 +207,10 @@ impl Graph {
                 root = self.umbrella.ok_or(ManifestErr.MissingMember)!;
             }
         }
+
+        -- std is recorded as a symbolic edge in project metadata and locks.
+        -- Compilation still requires a real sysroot package and ID.
+        return null while self.manifest_only.* and self.text(req.name) == "std" and req.path.is_none();
         let target = self.target(root, req)!;
         let found = self.nodes[target];
         return error ManifestErr.ForbiddenImplicitBuiltinDep while is_implicit_prelude_sysroot_pkg(self.text(found.name.*));
@@ -227,6 +235,7 @@ impl Graph {
     }
 
     fn connect(*self, primary: usize, dev: bool) -> !ManifestErr void {
+        self.nodes[primary].selected_root.* = true;
         self.select_node(primary);
         while not self.pending.is_empty() {
             let idx = self.pending.pop().unwrap();
@@ -234,8 +243,8 @@ impl Graph {
             let count = self.nodes[idx].requests.len();
             for i in 0usize..count {
                 let request = self.nodes[idx].requests[i].*;
-                continue while request.dev and (idx != primary or not dev);
-                let target = self.resolve(dir, request)!;
+                continue while request.dev and (not self.nodes[idx].selected_root.* or not dev);
+                let target? = self.resolve(dir, request)! else { continue; }
                 self.select_node(target);
                 self.nodes[idx].edges.push(Edge { alias: request.alias, to: target, dev: request.dev });
             }
@@ -321,10 +330,12 @@ impl Graph {
         for i in 0usize..order.len() {
             let src = self.nodes[order[i].*];
             var ids = Vec<PackageId, .A = A, .allocator = alloc>.new();
+            var dev = Vec<bool, .A = A, .allocator = alloc>.new();
             var aliases = Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new();
             for j in 0usize..src.edges.len() {
                 let edge = src.edges[j].*;
                 ids.try_push(self.nodes[edge.to].id.*.unwrap())!;
+                dev.try_push(edge.dev)!;
                 aliases.try_push(String<.A = A, .allocator = alloc>.try_from_str(self.text(edge.alias))!)!;
             }
             packages
@@ -335,6 +346,9 @@ impl Graph {
                         root_dir: String<.A = A, .allocator = alloc>.try_from_str(self.text(src.root.*))!,
                         entry_file: String<.A = A, .allocator = alloc>.try_from_str(self.text(src.entry.*))!,
                         is_sysroot: src.sysroot.*,
+                        selected_root: src.selected_root.*,
+                        default_member: src.default_member.*,
+                        dep_dev: dev,
                         builtin_impl_exempt: src.sysroot.*,
                         auto_prelude: src.implicit_prelude.*,
                         dep_ids: ids,
@@ -342,8 +356,13 @@ impl Graph {
                     },
                 )!;
         }
+        var file: ?String<.A = A, .allocator = alloc> = null;
+        if self.umbrella_file.* is path? do {
+            file = String<.A = A, .allocator = alloc>.try_from_str(self.text(path))!;
+        }
+        let index = if packages.is_empty() { 0usize } else { self.nodes[primary].id.*.unwrap().index() }
         WorkspaceGraph<
             .A = A,
-            .allocator = alloc> { packages: packages, primary_index: self.nodes[primary].id.*.unwrap().index(), sysroot_count: self.sysroot_count.* }
+            .allocator = alloc> { packages: packages, primary_index: index, sysroot_count: self.sysroot_count.*, umbrella_file: file }
     }
 }
