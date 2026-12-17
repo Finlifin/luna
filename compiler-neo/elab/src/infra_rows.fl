@@ -24,6 +24,20 @@ impl:rows Binder {
         1u32
     }
 
+    fn formal_term(*self, index: u32, sort: u32) -> !ElabErr TermId {
+        let pool = self.fc.*.pool;
+        if self.alias_args.* is args? do {
+            return error ElabErr.InvalidCall while index.as(usize) >= args.len();
+            let argument = args[index.as(usize)].*.core;
+            return pool.try_lift_under_binders(argument, self.frames.*)! {
+                _ => return error ElabErr.BudgetExhausted,
+            }
+        }
+        pool.try_bound(self.frames.*, index, sort)! {
+            _ => return error ElabErr.BudgetExhausted,
+        }
+    }
+
     -- Where-binders precede explicit compile-time formals. Their numbers
     -- must remain stable even if a runtime parameter is inserted.
     fn formal(*self, name: SymId) -> !ElabErr TermId {
@@ -42,11 +56,9 @@ impl:rows Binder {
             let edge = self.child(owner.node, i)!;
             let node = hir.node(edge).unwrap();
             continue while not (node.element matches .clause(.parameter));
-            continue while not owner.modifiers.is_comptime and not has(node.flags, 3u16);
+            continue while owner.item_tag != .typealias_def and not owner.modifiers.is_comptime and not has(node.flags, 3u16);
             if node.name == name {
-                return self.fc.*.pool.try_bound(self.frames.*, index, self.domain_sort(edge, node))! {
-                    _ => return error ElabErr.BudgetExhausted,
-                }
+                return self.formal_term(index, self.domain_sort(edge, node));
             }
             index += 1u32;
         }

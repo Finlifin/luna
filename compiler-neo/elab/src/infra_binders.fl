@@ -93,8 +93,8 @@ impl:binders Binder {
     fn apply(*self, id: HirNodeId, node: HirNode) -> !ElabErr TermId {
         let input = self.input.*;
         let fc = self.fc.*;
-        let head = input.hir.node(self.child(id, 0usize)!).unwrap();
-        let decl? = reference(fc, input, self.child(id, 0usize)!, head.name.unwrap_or(SymId.EMPTY)) else { return error ElabErr.UnknownName; }
+        let callee = self.child(id, 0usize)!;
+        let head = input.hir.node(callee).unwrap();
         var args = Vec<TermId>.new();
         var names = Vec<SymId>.new();
         var named = Vec<TermId>.new();
@@ -110,6 +110,14 @@ impl:binders Binder {
                 _ => args.push(self.resolve(edge)!),
             }
         }
+        if head.view is view? do {
+            if view.kind == .builtin_sym {
+                return error ElabErr.InvalidCall while not names.is_empty();
+                let key = input.hir.node(self.child(callee, 0usize)!).unwrap().name.ok_or(ElabErr.InvalidCall)!;
+                return self.primitive_application(id, key, args.as_slice());
+            }
+        }
+        let decl? = reference(fc, input, callee, head.name.unwrap_or(SymId.EMPTY)) else { return error ElabErr.UnknownName; }
         self.apply_terms(decl, args.as_slice(), names.as_slice(), named.as_slice())
     }
 
@@ -193,8 +201,10 @@ impl:binders Binder {
             }
             return error ElabErr.InvalidCall while used != names.len() or at != args.len();
             if entry.item_tag == .typealias_def {
-                let alias_core = binder.resolve(entry.body.ok_or(ElabErr.InvalidType)!)!;
-                return fc.pool.subst_term(alias_core, substitutions.as_slice()).core;
+                -- Resolve the transparent body with actuals in scope. A constructor
+                -- can then inspect closed arguments before interning the result.
+                binder.alias_args = substitutions.as_slice();
+                return binder.resolve(entry.body.ok_or(ElabErr.InvalidType)!);
             }
         } else {
             return error ElabErr.InvalidCall while not names.is_empty();

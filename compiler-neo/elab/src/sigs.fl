@@ -95,6 +95,7 @@ struct Binder {
     owner: HirOwnerRecord,
     depth: u32,
     frames: u32 = 0u32,
+    alias_args: ?Slice<TypeRef> = null,
 
     impl use @infra_types.types;
     impl use @infra_rows.rows;

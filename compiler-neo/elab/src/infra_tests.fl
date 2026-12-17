@@ -164,3 +164,41 @@ test requirements_enter_only_their_own_semantic_domain {
     std.panic.assert_eq(effects.contracts.outcomes_exprs.len, 1u32);
     std.panic.assert_eq(effects.contracts.requires_exprs.len, 0u32);
 }
+
+test primitive_constructor_is_bound_at_its_declaration_and_aliases_reduce_after_substitution {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let hir =
+        frontend(
+            "pub typealias Bits<n: Integer> = .BitVec'builtin<n>; typealias Alias<w: Integer> = Bits<w>; struct BitVec where T { x:T, } struct Packet { a:Alias<8>, b:Bits<17>, c:BitVec<u32>, }",
+            fc.ref.strings,
+        );
+    var input = UnitInput.new(hir.ref, ingest_file(fc.ref, hir.ref)).unwrap();
+    let d = find(fc.ref, input, "Packet");
+    let primitive = find(fc.ref, input, "Bits");
+    let user = find(fc.ref, input, "BitVec");
+    input.builtin_root = hir.module;
+    var pt = PerThread<fc.ref>.new(0u8);
+    register(input, pt.ref);
+    std.panic.assert_eq(fc.ref.pool.tag_of(fc.signature(primitive).unwrap().unwrap()), RawTermTag.COMPTIME_CALL);
+    std.panic.assert_eq(fc.field_type(d, 0usize), TermId.TY_BV8);
+    let b = fc.field_type(d, 1usize).unwrap();
+    std.panic.assert_eq(fc.ref.pool.tag_of(b), RawTermTag.PRIMITIVE_BITVEC);
+    std.panic.assert_eq(fc.ref.pool.data_of(b), 17u32);
+    let c = fc.field_type(d, 2usize).unwrap();
+    std.panic.assert_eq(fc.ref.pool.tag_of(c), RawTermTag.NOMINAL);
+    std.panic.assert_eq(fc.ref.pool.extra_word(c, 0usize), user.raw_u32());
+}
+
+test primitive_constructor_rejects_foreign_binding_and_non_integer_width {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let hir = frontend("typealias Bits<n: Integer> = .BitVec'builtin<n>; typealias Bad = Bits<true>;", fc.ref.strings);
+    var input = UnitInput.new(hir.ref, ingest_file(fc.ref, hir.ref)).unwrap();
+    let binding = find(fc.ref, input, "Bits");
+    let bad = find(fc.ref, input, "Bad");
+    var foreign = sigs.Binder.open(fc.ref, input, binding).unwrap();
+    let root = input.owner(binding).unwrap().body.unwrap();
+    std.panic.assert(foreign.resolve(root) matches error unit_elab.ElabErr.InvalidDeclaration);
+    input.builtin_root = hir.module;
+    var invalid = sigs.Binder.open(fc.ref, input, bad).unwrap();
+    std.panic.assert(invalid.resolve(input.owner(bad).unwrap().body.unwrap()) matches error unit_elab.ElabErr.InvalidType);
+}

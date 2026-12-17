@@ -128,10 +128,7 @@ impl:types Binder {
             }
             if child.name == name {
                 let sort = self.domain_sort(hir.child(owner, i).unwrap(), child);
-                let bound = self.fc.*.pool.try_bound(self.frames.*, position, sort)! {
-                    _ => return error ElabErr.BudgetExhausted,
-                }
-                return bound;
+                return self.formal_term(position, sort)!;
             }
             position += 1u32;
         }

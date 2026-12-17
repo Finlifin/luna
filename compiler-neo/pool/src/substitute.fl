@@ -104,6 +104,11 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
         self.try_intern(RawTermTag.BOUND_LARGE, 0u32, words.as_slice())
     }
 
+    -- An argument entering a nested function type must skip its binders.
+    pub fn try_lift_under_binders(*self, id: TermId, amount: u32) -> !AllocErr TermId {
+        self.shift_bound(id, amount, 0u32)
+    }
+
     fn shift_bound(*self, id: TermId, amount: u32, depth: u32) -> !AllocErr TermId {
         return id while amount == 0u32;
         let tag = self.tag_of(id);
