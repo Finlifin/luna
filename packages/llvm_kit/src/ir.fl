@@ -292,6 +292,7 @@ impl Module {
 
 pub struct Function {
     impl use @arithmetic.constants;
+    impl use @memory.allocation;
 
     module: *Module,
     raw: Handle,
@@ -440,6 +441,7 @@ impl Function {
 pub struct Builder {
     impl use @arithmetic.arithmetic;
     impl use @instructions.instructions;
+    impl use @memory.memory;
 
     raw: Handle,
     block: BasicBlock,
@@ -761,20 +763,8 @@ impl Builder {
         self.check_open()
     }
 
-    pub fn load(*self, slot: StackSlot) -> &slot !LlvmErr Value {
-        self.check_slot(slot)!;
-        let raw = unsafe { slot.module.context.*.api.*.LLVMBuildLoad2.get()(self.raw.*, slot.ty, slot.raw, "\0".ptr()) }
-        Value { module: slot.module, function: slot.function, raw: raw }
-    }
-
-    pub fn store(*self, slot: StackSlot, value: Value) -> !LlvmErr void {
-        self.check_slot(slot)!;
-        self.check(value)!;
-        let api = slot.module.context.*.api.*;
-        let ty = unsafe { api.LLVMTypeOf.get()(value.raw) }
-        return error LlvmErr.Width while slot.ty != ty;
-        let _ = unsafe { api.LLVMBuildStore.get()(self.raw.*, value.raw, slot.raw) }
-    }
+    pub fn load(*self, slot: StackSlot) -> &slot !LlvmErr Value = self.load_with(slot, memory.Access {});
+    pub fn store(*self, slot: StackSlot, value: Value) -> !LlvmErr void = self.store_with(slot, value, memory.Access {});
 }
 
 impl StackSlot {

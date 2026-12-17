@@ -1,0 +1,255 @@
+{-
+    A StackSlot retains the source element type through opaque-pointer
+    operations. All memory effects here build IR in the current function.
+    Executing generated memory accesses requires valid storage, lifetimes
+    and alignment on the target.
+-}
+use bindings.{Handle, Llvm}
+use ir.{Builder, Function, LlvmErr, LlvmType, StackSlot, Value, require_integer}
+use std.prelude.*;
+
+pub enum Ordering {
+    plain,
+    unordered,
+    monotonic,
+    acquire,
+    release,
+    acq_rel,
+    seq_cst,
+}
+
+pub enum Rmw {
+    exchange,
+    add,
+    sub,
+    bit_and,
+    nand,
+    bit_or,
+    bit_xor,
+    max,
+    min,
+    umax,
+    umin,
+}
+
+pub struct Access {
+    pub alignment: u32 = 0u32,
+    pub is_volatile: bool = false,
+    pub order: Ordering = .plain,
+}
+
+derive Clone, Copy, Eq for Ordering;
+derive Clone, Copy, Eq for Rmw;
+derive Clone, Copy for Access;
+
+impl Ordering {
+    fn code(self) -> i32 {
+        self match {
+            .plain => 0i32,
+            .unordered => 1i32,
+            .monotonic => 2i32,
+            .acquire => 4i32,
+            .release => 5i32,
+            .acq_rel => 6i32,
+            .seq_cst => 7i32,
+        }
+    }
+
+    fn failure_allowed(self, failure: Self) -> bool {
+        failure match {
+            .monotonic => self.code() >= 2i32,
+            .acquire => self == .acquire or self == .acq_rel or self == .seq_cst,
+            .seq_cst => self == .seq_cst,
+            _ => false,
+        }
+    }
+}
+
+impl Rmw {
+    fn code(self) -> i32 {
+        self match {
+            .exchange => 0i32,
+            .add => 1i32,
+            .sub => 2i32,
+            .bit_and => 3i32,
+            .nand => 4i32,
+            .bit_or => 5i32,
+            .bit_xor => 6i32,
+            .max => 7i32,
+            .min => 8i32,
+            .umax => 9i32,
+            .umin => 10i32,
+        }
+    }
+}
+
+fn check_alignment(align: u32) -> !LlvmErr void {
+    return error LlvmErr.Parameter while align != 0u32 and not align.as(usize).is_power_of_two();
+}
+
+fn atomic_width(api: *Llvm, ty: Handle) -> !LlvmErr void {
+    let kind = unsafe { api.LLVMGetTypeKind.get()(ty) }
+    return while kind == 12i32 or arithmetic.real(kind);
+    require_integer(api, ty)!;
+    let width = unsafe { api.LLVMGetIntTypeWidth.get()(ty) }
+    return error LlvmErr.Width while width < 8u32 or not width.as(usize).is_power_of_two();
+}
+
+impl Access {
+    fn check(self, slot: StackSlot, store: bool) -> !LlvmErr void {
+        check_alignment(self.alignment)!;
+        return while self.order == .plain;
+        return error LlvmErr.Parameter while self.order == .acq_rel or self.order == (if store { Ordering.acquire } else { Ordering.release });
+        atomic_width(slot.module.context.*.api.*, slot.ty)
+    }
+
+    fn apply(self, api: *Llvm, inst: Handle) {
+        unsafe {
+            if self.alignment != 0u32 {
+                api.LLVMSetAlignment.get()(inst, self.alignment);
+            }
+            if self.is_volatile {
+                api.LLVMSetVolatile.get()(inst, 1i32);
+            }
+            if self.order != .plain {
+                api.LLVMSetOrdering.get()(inst, self.order.code());
+            }
+        }
+    }
+}
+
+impl:allocation Function {
+    pub fn aligned_slot(self, ty: LlvmType, alignment: u32) -> &self !LlvmErr StackSlot {
+        check_alignment(alignment)!;
+        let slot = self.stack_slot(ty)!;
+        if alignment != 0u32 {
+            unsafe { self.module.context.*.api.*.LLVMSetAlignment.get()(slot.raw, alignment) }
+        }
+        slot
+    }
+}
+
+impl:memory Builder {
+    pub fn load_with(*self, slot: StackSlot, access: Access) -> &slot !LlvmErr Value {
+        self.check_slot(slot)!;
+        access.check(slot, false)!;
+        let api = slot.module.context.*.api.*;
+        let raw = unsafe { api.LLVMBuildLoad2.get()(self.raw.*, slot.ty, slot.raw, "\0".ptr()) }
+        access.apply(api, raw);
+        Value { module: slot.module, function: slot.function, raw: raw }
+    }
+
+    pub fn store_with(*self, slot: StackSlot, value: Value, access: Access) -> !LlvmErr void {
+        self.check_storage(slot, value)!;
+        access.check(slot, true)!;
+        let api = slot.module.context.*.api.*;
+        let raw = unsafe { api.LLVMBuildStore.get()(self.raw.*, value.raw, slot.raw) }
+        access.apply(api, raw);
+    }
+
+    fn check_storage(*self, slot: StackSlot, value: Value) -> !LlvmErr void {
+        self.check_slot(slot)!;
+        self.check(value)!;
+        let ty = unsafe { slot.module.context.*.api.*.LLVMTypeOf.get()(value.raw) }
+        return error LlvmErr.Width while slot.ty != ty;
+    }
+
+    -- A single index advances by the pointee stride. An array projection
+    -- first selects the array, then addresses the requested element.
+    pub fn gep(*self, base: StackSlot, index: Value, .element: bool = false) -> &base !LlvmErr StackSlot {
+        self.check_slot(base)!;
+        self.check(index)!;
+        let api = base.module.context.*.api.*;
+        require_integer(api, unsafe { api.LLVMTypeOf.get()(index.raw) })!;
+        var ty = base.ty;
+        let indices = Vec<Handle>.with_capacity(2usize);
+        if element {
+            return error LlvmErr.Parameter while unsafe { api.LLVMGetTypeKind.get()(ty) } != 11i32;
+            let zero = unsafe { api.LLVMConstInt.get()(api.LLVMIntTypeInContext.get()(base.module.context.*.raw.*, 32u32), 0u64, 0i32) }
+            indices.push(zero);
+            ty = unsafe { api.LLVMGetElementType.get()(ty) }
+        }
+        indices.push(index.raw);
+        let raw = unsafe { api.LLVMBuildGEP2.get()(self.raw.*, base.ty, base.raw, indices.as_ptr(), indices.len().as(u32), "\0".ptr()) }
+        StackSlot { module: base.module, function: base.function, raw: raw, ty: ty }
+    }
+
+    pub fn atomic_rmw(*self, op: Rmw, slot: StackSlot, value: Value, order: Ordering) -> &slot !LlvmErr Value {
+        self.check_storage(slot, value)!;
+        let api = slot.module.context.*.api.*;
+        return error LlvmErr.Parameter while order.code() < 2i32;
+        atomic_width(api, slot.ty)!;
+        let kind = unsafe { api.LLVMGetTypeKind.get()(slot.ty) }
+        return error LlvmErr.Width while kind != 8i32 and op != .exchange;
+        let raw = unsafe { api.LLVMBuildAtomicRMW.get()(self.raw.*, op.code(), slot.raw, value.raw, order.code(), 0i32) }
+        Value { module: slot.module, function: slot.function, raw: raw }
+    }
+
+    pub fn cmpxchg(
+        *self,
+        slot: StackSlot,
+        expected: Value,
+        desired: Value,
+        success: Ordering,
+        failure: Ordering,
+        .weak: bool = false,
+    ) -> &slot !LlvmErr Value {
+        self.check_storage(slot, expected)!;
+        self.check_storage(slot, desired)!;
+        let api = slot.module.context.*.api.*;
+        return error LlvmErr.Parameter while not success.failure_allowed(failure);
+        atomic_width(api, slot.ty)!;
+        let kind = unsafe { api.LLVMGetTypeKind.get()(slot.ty) }
+        return error LlvmErr.Width while kind != 8i32 and kind != 12i32;
+        let raw = unsafe {
+            let pair = api.LLVMBuildAtomicCmpXchg.get()(self.raw.*, slot.raw, expected.raw, desired.raw, success.code(), failure.code(), 0i32);
+            if weak {
+                api.LLVMSetWeak.get()(pair, 1i32);
+            }
+            pair
+        }
+        Value { module: slot.module, function: slot.function, raw: raw }
+    }
+
+    pub fn fence(*self, order: Ordering) -> !LlvmErr void {
+        self.check_open()!;
+        return error LlvmErr.Parameter while order.code() < 4i32;
+        let _ = unsafe { self.block.*.module.context.*.api.*.LLVMBuildFence.get()(self.raw.*, order.code(), 0i32, "\0".ptr()) }
+    }
+
+    pub fn copy_bytes(
+        *self,
+        dst: StackSlot,
+        src: StackSlot,
+        len: Value,
+        .overlap: bool = false,
+        .dst_align: u32 = 1u32,
+        .src_align: u32 = 1u32,
+    ) -> !LlvmErr void {
+        self.check_slot(dst)!;
+        self.check_slot(src)!;
+        self.check(len)!;
+        check_alignment(dst_align)!;
+        check_alignment(src_align)!;
+        let api = dst.module.context.*.api.*;
+        require_integer(api, unsafe { api.LLVMTypeOf.get()(len.raw) })!;
+        if overlap {
+            let _ = unsafe { api.LLVMBuildMemMove.get()(self.raw.*, dst.raw, dst_align, src.raw, src_align, len.raw) }
+        } else {
+            let _ = unsafe { api.LLVMBuildMemCpy.get()(self.raw.*, dst.raw, dst_align, src.raw, src_align, len.raw) }
+        }
+    }
+
+    pub fn fill_bytes(*self, dst: StackSlot, byte: Value, len: Value, .alignment: u32 = 1u32) -> !LlvmErr void {
+        self.check_slot(dst)!;
+        self.check(byte)!;
+        self.check(len)!;
+        check_alignment(alignment)!;
+        let api = dst.module.context.*.api.*;
+        require_integer(api, unsafe { api.LLVMTypeOf.get()(len.raw) })!;
+        let ty = unsafe { api.LLVMTypeOf.get()(byte.raw) }
+        require_integer(api, ty)!;
+        return error LlvmErr.Width while unsafe { api.LLVMGetIntTypeWidth.get()(ty) } != 8u32;
+        let _ = unsafe { api.LLVMBuildMemSet.get()(self.raw.*, dst.raw, byte.raw, len.raw, alignment) }
+    }
+}

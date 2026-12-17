@@ -631,3 +631,44 @@ test switch_and_n_way_joins {
     exit.ret(result).unwrap();
     m.verify().unwrap();
 }
+
+use memory.Access;
+
+test atomics_and_aligned_memory {
+    let lib = Llvm.system_library().unwrap();
+    let api = unsafe { Llvm.load(lib.ref) }.unwrap();
+    let ctx = Context.new(api.ref);
+    let m = ctx.module("memory").unwrap();
+    let word = ctx.integer(32u32).unwrap();
+    let array = ctx.array(word, 4u64).unwrap();
+    let f = m.function("atomics", word, 1u32).unwrap();
+    let b = f.entry().builder();
+    expect(f.aligned_slot(array, 3u32) matches error LlvmErr.Parameter);
+    let dst = f.aligned_slot(array, 16u32).unwrap();
+    let src = f.aligned_slot(array, 16u32).unwrap();
+    let zero = f.constant_of(ctx.integer(8u32).unwrap(), 0u64).unwrap();
+    let size = f.constant(16u64).unwrap();
+    b.fill_bytes(src, zero, size).unwrap();
+    b.copy_bytes(dst, src, size).unwrap();
+    b.copy_bytes(dst, dst, size, .overlap = true).unwrap();
+    let cell = b.gep(dst, f.constant(1u64).unwrap(), .element = true).unwrap();
+    let one = f.constant(1u64).unwrap();
+    expect(b.store_with(cell, one, Access { order: .acquire }) matches error LlvmErr.Parameter);
+    expect(b.load_with(cell, Access { order: .release }) matches error LlvmErr.Parameter);
+    b.store_with(cell, one, Access { order: .release, alignment: 4u32 }).unwrap();
+    let old = b.load_with(cell, Access { order: .acquire, alignment: 4u32, is_volatile: true }).unwrap();
+    let original = b.atomic_rmw(.add, cell, f.parameter(0u32).unwrap(), .monotonic).unwrap();
+    expect(b.cmpxchg(cell, old, original, .release, .acquire) matches error LlvmErr.Parameter);
+    let pair = b.cmpxchg(cell, old, original, .acq_rel, .acquire, .weak = true).unwrap();
+    expect(b.fence(.unordered) matches error LlvmErr.Parameter);
+    b.fence(.seq_cst).unwrap();
+    b.ret(b.extract(pair, 0u32).unwrap()).unwrap();
+    m.verify().unwrap();
+    let ir = m.ir();
+    let text = ir.as_str().unwrap();
+    expect(text.contains("cmpxchg weak") and text.contains("atomicrmw add") and text.contains("fence seq_cst"));
+    expect(text.contains("llvm.memcpy") and text.contains("llvm.memset") and text.contains("llvm.memmove"));
+    expect(text.contains("load atomic volatile") and text.contains("getelementptr"));
+    let target = TargetMachine.host(api.ref).unwrap();
+    expect(target.emit(m.ref).unwrap().bytes().len() > 32usize);
+}

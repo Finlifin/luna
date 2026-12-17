@@ -5,3 +5,4 @@ pub use text.Message;
 use tests;
 pub use arithmetic.{Arithmetic, Cast, FloatKind, RealPredicate}
 pub use dynlib.{Library as SystemLibrary}
+pub use memory.{Access, Ordering, Rmw}

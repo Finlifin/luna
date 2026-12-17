@@ -416,9 +416,54 @@ typealias LLVMBuildFPTruncFn =
     ^attrs.abi(.c)
     unsafe fn(Handle, Handle, Handle, *u8) -> Handle;
 
+typealias LLVMSetAlignmentFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, u32) -> void;
+typealias LLVMSetWeakFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, i32) -> void;
+typealias LLVMSetVolatileFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, i32) -> void;
+typealias LLVMSetOrderingFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, i32) -> void;
+typealias LLVMBuildGEP2Fn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, *Handle, u32, *u8) -> Handle;
+typealias LLVMBuildAtomicRMWFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, i32, Handle, Handle, i32, i32) -> Handle;
+typealias LLVMBuildAtomicCmpXchgFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, Handle, i32, i32, i32) -> Handle;
+typealias LLVMBuildFenceFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, i32, i32, *u8) -> Handle;
+typealias LLVMBuildMemCpyFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, u32, Handle, u32, Handle) -> Handle;
+typealias LLVMBuildMemMoveFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, u32, Handle, u32, Handle) -> Handle;
+typealias LLVMBuildMemSetFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, Handle, u32) -> Handle;
+
 -- Raw LLVM-C functions borrow the same dynamic library throughout.
 pub struct Llvm {
     owner: *Library,
+    LLVMSetAlignment: Binding<LLVMSetAlignmentFn>,
+    LLVMSetWeak: Binding<LLVMSetWeakFn>,
+    LLVMSetVolatile: Binding<LLVMSetVolatileFn>,
+    LLVMSetOrdering: Binding<LLVMSetOrderingFn>,
+    LLVMBuildGEP2: Binding<LLVMBuildGEP2Fn>,
+    LLVMBuildAtomicRMW: Binding<LLVMBuildAtomicRMWFn>,
+    LLVMBuildAtomicCmpXchg: Binding<LLVMBuildAtomicCmpXchgFn>,
+    LLVMBuildFence: Binding<LLVMBuildFenceFn>,
+    LLVMBuildMemCpy: Binding<LLVMBuildMemCpyFn>,
+    LLVMBuildMemMove: Binding<LLVMBuildMemMoveFn>,
+    LLVMBuildMemSet: Binding<LLVMBuildMemSetFn>,
     LLVMHalfTypeInContext: Binding<LLVMHalfTypeInContextFn>,
     LLVMFloatTypeInContext: Binding<LLVMFloatTypeInContextFn>,
     LLVMDoubleTypeInContext: Binding<LLVMDoubleTypeInContextFn>,
@@ -585,6 +630,39 @@ impl Llvm {
     pub unsafe fn load(lib: *Library) -> &lib !LlvmErr Self {
         Llvm {
             owner: lib,
+            LLVMSetAlignment: lib.require("LLVMSetAlignment", LLVMSetAlignmentFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMSetWeak: lib.require("LLVMSetWeak", LLVMSetWeakFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMSetVolatile: lib.require("LLVMSetVolatile", LLVMSetVolatileFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMSetOrdering: lib.require("LLVMSetOrdering", LLVMSetOrderingFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildGEP2: lib.require("LLVMBuildGEP2", LLVMBuildGEP2Fn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildAtomicRMW: lib.require("LLVMBuildAtomicRMW", LLVMBuildAtomicRMWFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildAtomicCmpXchg: lib.require("LLVMBuildAtomicCmpXchg", LLVMBuildAtomicCmpXchgFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildFence: lib.require("LLVMBuildFence", LLVMBuildFenceFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildMemCpy: lib.require("LLVMBuildMemCpy", LLVMBuildMemCpyFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildMemMove: lib.require("LLVMBuildMemMove", LLVMBuildMemMoveFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildMemSet: lib.require("LLVMBuildMemSet", LLVMBuildMemSetFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
             LLVMHalfTypeInContext: lib.require("LLVMHalfTypeInContext", LLVMHalfTypeInContextFn)! {
                 _ => return error LlvmErr.Symbol,
             },
