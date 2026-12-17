@@ -1,7 +1,7 @@
 {-
     Build this file with luna build, then run it with the Stage-1 executable
-    path as argv[1]. Every request goes through real stdio pipes. All buffers
-    in the test are virtual, including the one with no backing file.
+    path as argv[1] at the repository root. Every request goes through real
+    stdio pipes, with both virtual buffers and a two-file package.
 -}
 use std.prelude.*;
 use std.process.Command;
@@ -87,6 +87,46 @@ fn editor(program: str) {
     std.panic.assert(messages[7usize].contains("\"id\":3,\"result\":null"));
 }
 
+fn project_request(stream: *String<>, id: u32, method: str, extra: str) {
+    let cwd = std.env.current_dir().unwrap();
+    let file = cwd.join("compiler-neo/driver/fixtures/wave6_query/src/lib.fl");
+    var body = String<>.from_str("{\"jsonrpc\":\"2.0\",\"id\":");
+    std.fmt.format_into(body.ref, "{}", id);
+    body.push_str(",\"method\":\"textDocument/");
+    body.push_str(method);
+    body.push_str("\",\"params\":{\"textDocument\":{\"uri\":\"file://");
+    body.push_str(file.as_str());
+    body.push_str("\"},\"position\":{\"line\":5,\"character\":6}");
+    body.push_str(extra);
+    body.push_str("}}");
+    frame(stream, body.as_str());
+}
+
+fn project(program: str) {
+    var stream = String<>.new();
+    frame(stream.ref, "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\"}");
+    frame(stream.ref, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}");
+    project_request(stream.ref, 1u32, "hover", "");
+    project_request(stream.ref, 2u32, "definition", "");
+    project_request(stream.ref, 3u32, "references", ",\"context\":{\"includeDeclaration\":true}");
+    project_request(stream.ref, 4u32, "rename", ",\"newName\":\"fetch\"");
+    frame(stream.ref, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"shutdown\"}");
+    frame(stream.ref, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
+    let messages = run(program, "lsp", stream.ref);
+    std.panic.assert_eq(messages.len(), 6usize);
+    std.panic.assert(messages[1usize].contains("\"value\":\"fn(u32) -> u32\""));
+    std.panic.assert(messages[2usize].contains("/api.fl\"") and messages[2usize].contains("\"line\":0,\"character\":7"));
+    std.panic.assert(messages[3usize].contains("/lib.fl\"") and messages[3usize].contains("/api.fl\""));
+    let edits = messages[4usize].as_str();
+    std.panic.assert(edits.contains("\"changes\":") and edits.contains("/api.fl\"") and edits.contains("/lib.fl\""));
+    var rest = edits;
+    for _ in 0usize..3usize {
+        let (_, tail) = rest.split_once("\"newText\":\"fetch\"").unwrap();
+        rest = tail;
+    }
+    std.panic.assert(not rest.contains("\"newText\":"));
+}
+
 fn tools(program: str) {
     var stream = String<>.from_str("bad json\n");
     stream.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n");
@@ -135,6 +175,7 @@ pub fn main() -> i32 {
     let args = std.env.args().unwrap();
     let program = args.get_ref(1usize).unwrap().as_str();
     editor(program);
+    project(program);
     tools(program);
     direct(program);
     0i32
