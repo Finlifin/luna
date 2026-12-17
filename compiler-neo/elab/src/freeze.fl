@@ -1,0 +1,171 @@
+{-
+    The only path from a live inference region to a publishable body.
+    Walk logical operands using the body wire schema so relocatable cold
+    fields receive the same checks as expression types. No image is built.
+-}
+use infra_headers.diagnostic;
+use input.UnitInput;
+use luna_base.{DeclId, SymId, emit_diag}
+use luna_body_ir.{BodyIr, BodyWordSink, ExprId, RawOp, RawPatOp}
+use luna_comptime.StagedSynthDefs;
+use luna_fcu.{Fcu, PerThread, SynthDeclKey}
+use luna_pool.{MetaId, RawTermTag, RuntimeEnvId, SemanticPool, TermId, data_is_term}
+use std.collections.HashSet;
+use std.prelude.*;
+use unit_elab.{ElabErr, UnitElab}
+
+struct Audit {
+    fc: *Fcu<>,
+    seen: HashSet<TermId>,
+    scope: usize,
+    count: usize = 0usize,
+}
+
+impl Audit {
+    fn term(*self, id: TermId, depth: u32) -> !ElabErr void {
+        return while self.seen.contains(id);
+        return error ElabErr.BudgetExhausted while depth >= 256u32;
+        let pool = self.fc.*.pool;
+        return error ElabErr.FreezeFailed while not pool.contains(id);
+        let tag = pool.tag_of(id);
+        return error ElabErr.FreezeFailed while tag == RawTermTag.VAL_STORE_HANDLE;
+        if data_is_term(tag) {
+            self.term(TermId.from_raw(pool.data_of(id)).ok_or(ElabErr.FreezeFailed)!, depth + 1u32)!;
+        }
+        for j in 0usize..pool.extra_slice(id).len_usize() {
+            continue while not pool.extra_is_term(id, j);
+            let raw = pool.extra_word(id, j).ok_or(ElabErr.FreezeFailed)!;
+            self.term(TermId.from_raw(raw).ok_or(ElabErr.FreezeFailed)!, depth + 1u32)!;
+        }
+        let _ = self.seen.insert(id);
+    }
+}
+
+impl BodyWordSink for Audit {
+    assoc Err: Type = ElabErr;
+
+    fn put(*self, word: u32) -> !ElabErr void {
+        self.count.* += 1usize;
+    }
+
+    fn put_term(*self, id: TermId) -> !ElabErr void {
+        self.term(id, 0u32)!;
+        self.put(id.raw_u32())
+    }
+
+    fn put_env(*self, env: RuntimeEnvId) -> !ElabErr void {
+        let pool = self.fc.*.pool;
+        return error ElabErr.FreezeFailed while not pool.has_env(env);
+        for j in 0usize..pool.env_len(env) {
+            let atom = pool.env_atom(env, j).unwrap();
+            if atom.kind == .local_slot or atom.kind == .field_proj {
+                return error ElabErr.FreezeFailed while atom.payload_a.as(usize) >= self.scope.*;
+            }
+        }
+        self.put(env.raw_u32())
+    }
+
+    fn put_decl(*self, id: DeclId) -> !ElabErr void {
+        let fc = self.fc.*;
+        return error ElabErr.FreezeFailed while fc.decls.local_index(id).is_none() and fc.upstream(id).is_none();
+        self.put(id.raw_u32())
+    }
+
+    fn put_symbol(*self, id: SymId) -> !ElabErr void {
+        return error ElabErr.FreezeFailed while id != SymId.EMPTY and self.fc.*.strings.get(id).is_none();
+        self.put(id.raw_u32())
+    }
+}
+
+fn validate(body: *BodyIr<>) -> !ElabErr void where quote fc: *Fcu {
+    let root? = body.root.* else { return error ElabErr.FreezeFailed; }
+    return error ElabErr.FreezeFailed while root.index() >= body.expr_count();
+    for i in 0usize..body.expr_count() {
+        return error ElabErr.FreezeFailed while body.ops_slice()[i].* == RawOp.LIT_PENDING_NUM;
+    }
+    for i in 0usize..body.pat_count() {
+        return error ElabErr.FreezeFailed while body.pat_ops_slice()[i].* == RawPatOp.LIT_PENDING;
+    }
+    for i in 0usize..body.match_plans_slice().len() {
+        let plan = body.match_plans_slice()[i].*;
+        return error ElabErr.InvalidPattern while not body.validate_plan(plan);
+    }
+    var audit = Audit { fc: fc, scope: body.locals_slice().len(), seen: HashSet<TermId>.new() }
+    body.write_words(audit.ref)! {
+        _ => return error ElabErr.FreezeFailed,
+    }
+    return error ElabErr.FreezeFailed while audit.count != body.word_count();
+}
+
+fn close_region(unit: *UnitElab<>) -> !ElabErr void where quote fc: *Fcu {
+    return error ElabErr.FreezeFailed while unit.trial_depth.* != 0u32 or unit.ptc.scope_depth() != 0u32;
+    unit.scheduler.drain()! {
+        .BudgetExhausted => return error ElabErr.BudgetExhausted,
+        _ => return error ElabErr.UnresolvedMandatoryObligation,
+    }
+    return error ElabErr.FreezeFailed while unit.scheduler.pending() != 0usize or unit.scheduler.active_slots() != 0usize;
+    let scope = unit.body.body.locals_slice().len().as(u32);
+    for i in 0usize..unit.inf.meta_count() {
+        let meta = MetaId.new(i.as(u32)).unwrap();
+        let solved? = unit.inf.solution(meta) else { return error ElabErr.UnresolvedMandatoryObligation; }
+        let _ = unit.inf.freeze_to_type_ref(fc.pool, solved, scope)! {
+            _ => return error ElabErr.FreezeFailed,
+        }
+    }
+}
+
+struct Frozen {
+    body: BodyIr<>,
+    keys: Vec<SynthDeclKey>,
+}
+
+fn snapshot(defs: *StagedSynthDefs) -> Vec<SynthDeclKey> {
+    var keys = Vec<SynthDeclKey>.new();
+    for i in 0usize..defs.len() {
+        keys.push(defs.get(i).unwrap());
+    }
+    keys
+}
+
+fn freeze(unit: UnitElab<>, root: ExprId) -> !ElabErr Frozen where quote fc: *Fcu {
+    close_region<fc>(unit.ref)!;
+    let keys = snapshot(unit.ref.staged);
+    let body = unit.body.finish(root)! {
+        _ => return error ElabErr.FreezeFailed,
+    }
+    validate<fc>(body.ref)!;
+    Frozen { body: body, keys: keys }
+}
+
+fn elaborate(pt: *PerThread<fc>, input: UnitInput, decl: DeclId) -> #emit_diag !ElabErr Frozen where quote fc: *Fcu {
+    let owner? = input.owner(decl) else { return error ElabErr.InvalidDeclaration; }
+    var unit = UnitElab<>.new(decl);
+    sigs.bind_parameters<fc>(input, unit.ref)!;
+    let root = exprs.elaborate_body(pt, input, unit.ref)#!;
+    freeze<fc>(unit, root)! {
+        err => {
+            let message = err match {
+                .UnresolvedMandatoryObligation => "unresolved inference variable or local dependency",
+                .BudgetExhausted => "local elaboration budget exhausted",
+                _ => "body contains invalid or transient semantic data",
+            }
+            diagnostic(input, owner.node, 5210u16, message)#;
+            return error err;
+        },
+    }
+}
+
+pub fn elaborate_fn_body(pt: *PerThread<fc>, input: UnitInput, decl: DeclId) -> #emit_diag !ElabErr BodyIr<> where quote fc: *Fcu {
+    let frozen = elaborate(pt, input, decl)#!;
+    return error ElabErr.FreezeFailed while not frozen.keys.is_empty();
+    frozen.body
+}
+
+pub fn elaborate_and_publish_body(pt: *PerThread<fc>, input: UnitInput, decl: DeclId) -> #emit_diag !ElabErr void where quote fc: *Fcu {
+    let owner? = input.owner(decl) else { return error ElabErr.InvalidDeclaration; }
+    let Frozen { body, keys } = elaborate(pt, input, decl)#!;
+    if not fc.decls.set_frozen_body(decl, body, keys.as_slice(), .transparent = owner.is_transparent_body) {
+        diagnostic(input, owner.node, 5211u16, "conflicting synthesized declaration or body publication")#;
+        return error ElabErr.FreezeFailed;
+    }
+}

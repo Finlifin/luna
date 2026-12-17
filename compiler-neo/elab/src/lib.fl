@@ -3,6 +3,7 @@
 -}
 pub use candidate.{CandidateOutcome, TrialTx, probe_candidate}
 pub use env.{ElabEnv, ThreadView}
+pub use freeze.{elaborate_and_publish_body, elaborate_fn_body}
 pub use infra_headers.{elaborate_decl_sig, elaborate_impl_header, elaborate_nominal_header, elaborate_trait_header, elaborate_typealias}
 pub use infra_impls.collect_impls;
 pub use ingest.ingest_file;
@@ -11,5 +12,6 @@ pub use scheduler.{GoalStep, LocalScheduler, ScheduleErr, WakeOutcome, await_fac
 pub use unit_elab.{ElabErr, UnitBudgets, UnitElab}
 
 use exprs;
+use infra_freeze_tests;
 use infra_tests;
 use tests;

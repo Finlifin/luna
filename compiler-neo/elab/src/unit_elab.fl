@@ -1,6 +1,7 @@
 use candidate.{LocalMark, TrialTx}
 use luna_base.{DeclId, TargetSpec, emit_diag}
 use luna_body_ir.{BodyIr, BodyIrBuilder, LocalIdx}
+use luna_comptime.StagedSynthDefs;
 use luna_fcu.{Fcu, PerThread}
 use luna_pool.{InferenceArena, TermId, TypeRef}
 use luna_resolution.{ImplOverlay, PtcSolver}
@@ -62,6 +63,7 @@ where
     pub scheduler: LocalScheduler,
     pub budgets: UnitBudgets,
     pub trial_depth: u32,
+    pub staged: StagedSynthDefs,
     pub body: BodyIrBuilder<.A = A, .allocator = allocator>,
 }
 
@@ -84,6 +86,7 @@ where
             scheduler: LocalScheduler.new(),
             budgets: UnitBudgets { steps: 10000000u64, trials: 65536u32, depth: 256u32 },
             trial_depth: 0u32,
+            staged: StagedSynthDefs.new(),
             body: BodyIrBuilder<.A = A, .allocator = alloc>.new(owner),
         }
     }
@@ -101,6 +104,7 @@ where
                 expected: self.expected.*,
                 result: self.result.*,
                 schedule: self.scheduler.checkpoint(),
+                synth: self.staged.checkpoint(),
                 depth: self.trial_depth.*,
             },
         }
@@ -118,6 +122,7 @@ where
                     self.slots.buffer(),
                     self.uninitialized.buffer(),
                     self.scheduler.state_view(),
+                    self.staged.state_view(),
                 )
                 and read(.heap)
                 and write(.heap)
@@ -128,6 +133,7 @@ where
         std.panic.assert_eq(self.trial_depth.*, locals.depth);
         self.trial_depth.* -= 1u32;
         self.scheduler.rollback(locals.schedule);
+        self.staged.rollback(locals.synth);
         self.slots.truncate(locals.slots);
         self.uninitialized.truncate(locals.uninitialized);
         self.expected.* = locals.expected;

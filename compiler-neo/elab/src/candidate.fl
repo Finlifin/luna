@@ -25,6 +25,7 @@ pub struct LocalMark {
     pub expected: ?TermId,
     pub result: ?TypeRef,
     pub schedule: ScheduleMark,
+    pub synth: usize,
     pub depth: u32,
 }
 
