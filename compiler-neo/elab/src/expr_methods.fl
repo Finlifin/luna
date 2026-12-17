@@ -9,9 +9,11 @@ use luna_base.{DeclId, StagePhase, SymId, emit_diag}
 use luna_body_ir.{BodyOperand, BodyWitnessRecord, ExprId, RawOp, RuntimeDelivery, WitnessIdx}
 use luna_comptime.comptime_side_effect;
 use luna_fcu.Fcu;
+use luna_fcu.ImplIndexBuilder;
 use luna_hir.{HirNode, HirNodeId}
-use luna_pool.{EnvDeliverySource, TermId, TypeRef}
-use luna_resolution.{SelectOutcome, select_trait_impl}
+use luna_pool.{EnvDeliverySource, RawTermTag, RuntimeEnvId, TermId, TypeRef}
+use luna_resolution.{LocalImplEntry, SelectOutcome, select_trait_impl}
+use sigs.Binder;
 use std.prelude.*;
 use unit_elab.ElabErr;
 
@@ -25,6 +27,29 @@ struct Invocation {
 derive Copy, Clone for Invocation;
 
 impl:methods Expressions<fc> where quote fc: *Fcu {
+    fn local_implementation(*self, id: HirNodeId) -> !ElabErr bool {
+        let .item(item) = self.node(id).element else { return false; }
+        let input = self.input.*;
+        let row = input.hir.owner(item).unwrap();
+        return false while row.item_tag != .impl_trait_def;
+        let decl = input.decl(item.index()).ok_or(ElabErr.InvalidDeclaration)!;
+        var binder = Binder.open(fc, input, decl)!;
+        var aux = ImplIndexBuilder.new();
+        let entry = infra_impls.entry_for(binder.ref, aux.ref)!;
+
+        -- Global header slices cannot name this transient builder's storage.
+        return error ElabErr.Unsupported while not entry.args.is_empty() or not entry.constraints.is_empty() or not entry.assoc_types.is_empty();
+        let stage: StagePhase = if row.modifiers.is_comptime { .comptime_phase } else { .runtime_phase }
+        self
+            .unit
+            .*
+            .overlay
+            .push_local_impl(
+                LocalImplEntry { local_id: decl.raw_u32(), trait_decl: entry.trait_decl, subject: ty(entry.subject), phase: stage, header: entry },
+            );
+        true
+    }
+
     fn phase(*self) -> StagePhase {
         return .comptime_phase while self.staging.*;
         let owner = self.input.*.owner(self.unit.*.owner.*).unwrap();
@@ -32,14 +57,15 @@ impl:methods Expressions<fc> where quote fc: *Fcu {
     }
 
     fn method_id(*self, d: DeclId, name: SymId) -> ?DeclId {
-        let owner = self.input.*.owner(d)?;
-        let root = self.node(owner.node);
+        let input = self.input.*.for_decl(d)?;
+        let owner = input.owner(d)?;
+        let root = input.hir.node(owner.node)?;
         for i in 0usize..root.children.len_usize() {
-            let id = self.input.hir.*.edge(root.children, i)?;
-            let .item(item) = self.node(id).element else { continue; }
-            let member = self.input.hir.*.owner(item)?;
+            let id = input.hir.edge(root.children, i)?;
+            let .item(item) = input.hir.element(id)? else { continue; }
+            let member = input.hir.owner(item)?;
             if member.name == name and (member.item_tag == .fn_def or member.item_tag == .fn_decl) {
-                return self.input.*.decl(item.index());
+                return input.decl(item.index());
             }
         }
         null
@@ -80,12 +106,61 @@ impl:methods Expressions<fc> where quote fc: *Fcu {
         }
     }
 
+    fn witness_inputs(*self, w: BodyWitnessRecord) -> !ElabErr Vec<TypeRef> {
+        let words = self.unit.*.body.body.extra_slice();
+        var out = Vec<TypeRef>.new();
+        let at = w.impl_subst.start_usize();
+        for i in 0usize..w.impl_subst.len_usize() / 2usize {
+            let core = TermId.from_raw(words[at + i * 2usize].*).ok_or(ElabErr.InvalidType)!;
+            let env = RuntimeEnvId.new(words[at + i * 2usize + 1usize].*).ok_or(ElabErr.InvalidType)!;
+            out.push(TypeRef.with_env(core, env));
+        }
+        out
+    }
+
+    fn member_signature(*self, original: TermId, iface: DeclId, t: TypeRef, args: Slice<TypeRef>) -> !ElabErr TermId {
+        let sig? = self.callable(original) else { return error ElabErr.InvalidCall; }
+        let count = fc.pool.extra_word(sig, 1usize).unwrap().as(usize);
+        var words = Vec<u32>.new();
+        var changed = false;
+        for i in 0usize..fc.pool.extra_slice(sig).len_usize() {
+            let raw = fc.pool.extra_word(sig, i).unwrap();
+            var word = raw;
+            if i == 0usize or (i >= 2usize and i < count + 2usize) {
+                let part = TermId.from_raw(raw).ok_or(ElabErr.InvalidType)!;
+                let actual = if fc.pool.tag_of(part) == RawTermTag.RIGID_TYPE and fc.pool.data_of(part) == iface.raw_u32() {
+                    t
+                } else {
+                    fc.pool.try_instantiate(TypeRef.with_env(part, t.env), args).unwrap()
+                }
+                word = actual.core.raw_u32();
+                changed = changed or raw != word;
+            }
+            words.push(word);
+        }
+        return original while not changed;
+        let rebuilt = fc.pool.intern(RawTermTag.FUNCTION, 0u32, words.as_slice());
+        self.wrap_signature(original, rebuilt)
+    }
+
+    fn wrap_signature(*self, original: TermId, sig: TermId) -> !ElabErr TermId {
+        let tag = fc.pool.tag_of(original);
+        return sig while tag == RawTermTag.FUNCTION;
+        return error ElabErr.InvalidType while tag.raw < RawTermTag.COMPTIME_FUNCTION.raw or tag.raw > RawTermTag.NF_FUNCTION.raw;
+        let child = TermId.from_raw(fc.pool.data_of(original)).ok_or(ElabErr.InvalidType)!;
+        let wrapped = self.wrap_signature(child, sig)!;
+        fc.pool.alloc_term(tag, wrapped.raw_u32())
+    }
+
     fn trait_method(*self, n: HirNode, t: TypeRef, name: SymId, receiver: ?ExprId) -> !ElabErr Invocation {
         var selected: ?DeclId = null;
-        for i in 0usize..self.input.range.len_usize() {
-            let iface = self.input.*.decl(i).unwrap();
-            let owner = self.input.*.owner(iface).unwrap();
+        let start = fc.decls.first_local().as(usize);
+        for i in start..start + fc.decls.len() {
+            let iface = DeclId.new(i.as(u32)).unwrap();
+            let scope? = self.input.*.for_decl(iface) else { continue; }
+            let owner = scope.owner(iface).unwrap();
             continue while owner.item_tag != .trait_def;
+            continue while sigs.lookup(fc, self.input.*, owner.name) != iface;
             continue while self.method_id(iface, name).is_none();
             let result = self.trial_method(t, iface, false)!;
             continue while result.is_none();
@@ -102,7 +177,9 @@ impl:methods Expressions<fc> where quote fc: *Fcu {
             _ => iface,
         }
         let d? = self.method_id(owner, name) else { return error ElabErr.UnknownName; }
-        let sig = self.signature(d)!;
+        let original = self.signature(d)!;
+        let inputs = self.witness_inputs(record)!;
+        let sig = self.member_signature(original, iface, t, inputs.as_slice())!;
         let words = [BodyOperand.decl(iface), BodyOperand.word(0u32), BodyOperand.word(0u32), BodyOperand.ty(t)];
         let method = self.packet(n, RawOp.TRAIT_METHOD, .decl(d), words.as_slice(), ty(sig))!;
         Invocation { callee: method, receiver: receiver, witness: slot }
@@ -134,7 +211,7 @@ impl:methods Expressions<fc> where quote fc: *Fcu {
         if picked is id? do {
             let sig = self.signature(id)!;
             let method = self.emit(n, RawOp.FUNCTION, id.raw_u32().as(u64), ty(sig));
-            let by_ref = self.input.*.owner(id).unwrap().modifiers.is_comptime;
+            let by_ref = self.input.*.for_decl(id).unwrap().owner(id).unwrap().modifiers.is_comptime;
             return Invocation { callee: method, receiver: receiver, by_ref: by_ref }
         }
         self.trait_method(n, t, name, receiver)

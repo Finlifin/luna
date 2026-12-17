@@ -16,6 +16,7 @@ impl:control Expressions<fc> where quote fc: *Fcu {
         var out = ty(TermId.TY_VOID);
         for i in 0usize..n.children.len_usize() {
             let id = self.child(n, i)!;
+            continue while self.local_implementation(id)!;
             let tail = i + 1usize == n.children.len_usize() and n.flags == 0u16;
             let expected = if tail { want } else { null }
             let e = self.check(id, expected)!;

@@ -140,7 +140,11 @@ fn program(text: str, code: *u16) -> !ElabErr BodyIr<> {
             published!;
         }
     }
-    var unit = UnitElab<>.new(input.decl(range.len_usize() - 1usize).unwrap());
+    var target = range.len_usize() - 1usize;
+    while target > 0usize and hir.owners_slice()[target].lexical_parent.*.is_some() {
+        target -= 1usize;
+    }
+    var unit = UnitElab<>.new(input.decl(target).unwrap());
     sigs.bind_parameters<fc.ref>(input, unit.ref)!;
     let expr = elaborate_body(pt.ref, input, unit.ref)# {
         emit_diag(d) => {
@@ -334,4 +338,35 @@ test default_global_and_distinct_quote_arguments {
             code.ref,
         );
     std.panic.assert(mixed matches error ElabErr.TypeMismatch);
+}
+
+test trait_call_specializes_blanket_receiver_and_selects_concrete_impl {
+    var code = 0u16;
+    let b =
+        program(
+            "trait Mark { fn score(self)->u32; } impl Mark for T where T { fn score(self)->u32 { 0 } } impl Mark for i32 { fn score(self)->u32 { 1 } } fn run(a: u64,b:i32)->u32 { a.score() + b.score() }",
+            code.ref,
+        )
+            .unwrap();
+    let chosen = b.witnesses_slice();
+    std.panic.assert_eq(chosen.len(), 2usize);
+    std.panic.assert_eq(chosen[0usize].subject.core.*, TermId.TY_U64);
+    std.panic.assert_eq(chosen[1usize].subject.core.*, TermId.TY_I32);
+    std.panic.assert_eq(chosen[0usize].impl_subst.len.*, 2u32);
+    std.panic.assert_eq(chosen[1usize].impl_subst.len.*, 0u32);
+    std.panic.assert(chosen[0usize].kind.* != chosen[1usize].kind.*);
+}
+
+test late_block_local_overrides_only_its_lexical_scope {
+    var code = 0u16;
+    let b =
+        program(
+            "trait Mark { fn score(self)->u32; } impl Mark for i32 { fn score(self)->u32 { 1 } } fn run(x:i32,b:bool)->u32 { if b { impl Mark for i32 { fn score(self)->u32 { 2 } } x.score() } else { x.score() } }",
+            code.ref,
+        )
+            .unwrap();
+    let w = b.witnesses_slice();
+    std.panic.assert_eq(w.len(), 2usize);
+    std.panic.assert(w[0usize].kind.* matches .local_impl(_));
+    std.panic.assert(w[1usize].kind.* matches .frozen_impl(_));
 }
