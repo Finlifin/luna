@@ -3135,6 +3135,24 @@ impl FcuElabExecutor {
             concrete_clauses.push(bound_term);
         }
 
+        // The checked default body selects siblings through Self's trait
+        // evidence. Retain it when realizing the same calls on a concrete
+        // receiver, including selections inherited from a supertrait.
+        if let Some((_, subject)) = trait_self_rigid_subst
+            && let Some(interface) = meta.and_then(|m| m.parent.get())
+        {
+            elab.capabilities.push(fcu_tyres::TraitGoal::new(
+                TypeRef::from_closed(subject),
+                interface,
+                concrete_clauses
+                    .iter()
+                    .take(parent_clauses.len())
+                    .copied()
+                    .collect(),
+                fcu_tyres::QueryPhase::Runtime,
+            ));
+        }
+
         for (ci, &ct) in concrete_clauses.iter().enumerate() {
             if crate::exprs::term_contains_hole(elab.pool(), ct, 0)
                 && !own_env_clause_indices.contains(&(ci as u32))

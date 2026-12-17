@@ -700,6 +700,20 @@ fn main() -> i32 = read(Count { n: 41 }, Count { n: 0 });
 }
 
 #[test]
+fn specialization_keeps_the_default_method_source() {
+    let src = r#"
+trait Read { fn get(*self) -> i32; fn twice(*self) -> i32 { self.get() + self.get() } }
+struct Count { n: i32 }
+impl Read for Count { fn get(*self) -> i32 = self.n.*; }
+impl Count { fn get(*self) -> i32 = 1; }
+fn main() -> i32 { let a = Count { n: 21 }; a.twice() }
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_exit_code("default_origin", src, opt), 42);
+    }
+}
+
+#[test]
 fn lexical_bounds_require_a_unique_member_source() {
     let src = r#"
 trait Read { fn get(*self) -> i32; }
