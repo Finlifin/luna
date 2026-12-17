@@ -2829,7 +2829,7 @@ impl Resolver {
 
     fn function_value(*self, s: Input, decls: Slice<Declaration>, target: usize) -> usize {
         let d = decls[target].*;
-        if d.c_abi or d.clause.is_some() or d.view.is_some() {
+        if d.clause.is_some() or d.view.is_some() {
             s.reject(self.p.*, "function value requires a closed signature without return views");
         }
         let types = Vec<ValueType>.new();
@@ -2841,7 +2841,7 @@ impl Resolver {
             types.push(self.params[d.first + j].*);
         }
         types.push(d.result);
-        let ty = self.scope.*.function_type(types, d.is_pure, d.is_unsafe, d.row);
+        let ty = self.scope.*.function_type(types, d.is_pure, d.is_unsafe, d.row, d.c_abi);
         let .function(id) = ty else { std.process.abort(); }
         self.body.emit(.function(target, id))
     }
@@ -2854,7 +2854,7 @@ impl Resolver {
 
     fn indirect(*self, s: Input, decls: Slice<Declaration>, value: usize, depth: usize) -> usize {
         let id? = self.scope.*.callable_signature(self.body.types[value].*) else { s.reject(self.p.*, "expected a function value"); }
-        let .function(_, dangerous, row) = self.scope.*.definitions[id].origin.* else { std.process.abort(); }
+        let .function(_, dangerous, row, _) = self.scope.*.definitions[id].origin.* else { std.process.abort(); }
         self.check_safety(s, dangerous);
         let count = self.scope.*.definitions[id].args.len() - 1usize;
         let args = Vec<usize>.new();
@@ -5765,8 +5765,12 @@ pub fn c_layout(scope: *Namespace, ty: ValueType) -> ?Tuple<usize, usize> {
     }
 }
 
-fn c_input(scope: *Namespace, ty: ValueType) -> bool {
+pub fn c_input(scope: *Namespace, ty: ValueType) -> bool {
     ty match {
+        .function(id) => {
+            let .function(_, _, _, foreign) = scope.definitions[id].origin.* else { return false; }
+            foreign
+        },
         .integer(kind) => kind.width() >= 32u32,
         .pointer(_) => true,
         .nominal(_) => {
@@ -5845,7 +5849,7 @@ fn check_purity(
                 },
                 .indirect(value, _, _, _) => {
                     let id? = scope.callable_signature(body.types[value].*) else { std.process.abort(); }
-                    let .function(is_pure, _, _) = scope.definitions[id].origin.* else { std.process.abort(); }
+                    let .function(is_pure, _, _, _) = scope.definitions[id].origin.* else { std.process.abort(); }
                     if not is_pure {
                         s.reject(d.start, "indirect call lacks purity guarantee");
                     }
@@ -6213,7 +6217,7 @@ fn check_outcomes(
                     },
                     .indirect(value, start, n, _) => {
                         let id? = scope.callable_signature(body.types[value].*) else { std.process.abort(); }
-                        let .function(clean, dangerous, _) = scope.definitions[id].origin.* else { std.process.abort(); }
+                        let .function(clean, dangerous, _, _) = scope.definitions[id].origin.* else { std.process.abort(); }
                         continue while clean;
                         changed = merge_effects(ambient[i], UNKNOWN, s, limits, j) or changed;
 

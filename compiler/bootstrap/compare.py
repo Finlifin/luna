@@ -373,6 +373,13 @@ fn relay(f: fn(i32) -> #ask i32) -> #ask i32 { f(21)# }
 fn main() -> i32 { relay(produce)# { ask(x) => x + x, } }
 """
 
+C_CALLBACK = """typealias Callback = ^attrs.abi(.c) unsafe fn(i32) -> i32;
+^attrs.abi(.c)
+pub unsafe fn bump(n: i32) -> i32 { n + 2 }
+fn apply(f: Callback) -> i32 { unsafe { f(40) } }
+fn main() -> i32 { apply(bump) }
+"""
+
 SUBJECT_BOUND = """trait Marker {}
 struct Box where T { n: T }
 impl Marker for Box<i32> {}
@@ -1697,6 +1704,10 @@ fn relay(x: U) -> U where U { pick(x) } fn main() -> i32 { relay(42) }
 """, None),
     "predicate_guard_domain": (GUARDED.replace("-> bool { T == i32 }", "-> i32 { 42 }").replace("pick(42)", "42"), None),
     "predicate_product_overflow": ("pure comptime fn scale(x: u8) -> u8 { x * 2u8 } const A: u8 = scale(128u8); fn main() -> i32 { A.as(i32) }", None),
+    "c_callback_scalar": (C_CALLBACK, 42),
+    "c_callback_unsafe": (C_CALLBACK.replace("unsafe { f(40) }", "f(40)"), None),
+    "c_callback_abi": (C_CALLBACK.replace("^attrs.abi(.c) unsafe fn(i32)", "unsafe fn(i32)"), None),
+    "c_callback_native": (C_CALLBACK.replace("^attrs.abi(.c)\npub", "pub"), None),
     "subject_bound_concrete": (SUBJECT_BOUND, 42),
     "subject_bound_wrong": (SUBJECT_BOUND.replace("pick(0)", "pick(true)"), None),
     "subject_bound_missing": (SUBJECT_BOUND.replace("impl Marker for Box<i32> {}", ""), None),
@@ -2403,6 +2414,48 @@ def compare(reference, candidate, work):
         print(f"{name}: {'rejected' if expected is None else expected}")
 
 
+def check_c_peer(reference, candidate, work, source, peer):
+    for label, compiler in (("rust", reference), ("flurry", candidate)):
+        obj = work / f"{source.stem}-{label}.o"
+        exe = obj.with_suffix(".exe")
+        flags = ["--cache-dir", work / "cache"] if label == "rust" else []
+        run(compiler, "build", source, "--sysroot", "library", "--emit", "object", "-o", obj, *flags).check_returncode()
+        run("clang", "-O2", obj, peer, "-o", exe).check_returncode()
+        result = run(exe)
+        if result.returncode != 42:
+            raise RuntimeError(f"{label}: {source.stem} C interop failed: {result}")
+
+
+def check_c_callbacks(reference, candidate, work):
+    source = work / "callbacks.fl"
+    source.write_text("""^attrs.abi(.c)
+pub struct Pair { tag: u8, n: i32 }
+typealias Callback = ^attrs.abi(.c) unsafe fn(Pair) -> Pair;
+^attrs.abi(.c)
+pub unsafe fn advance(x: Pair) -> Pair { Pair { tag: x.tag, n: x.n + 1 } }
+^attrs.abi(.c)
+unsafe fn exchange(f: Callback) -> Callback;
+fn main() -> i32 {
+    let f = unsafe { exchange(advance) }
+    let result = unsafe { f(Pair { tag: 7u8, n: 40 }) }
+    if result.tag == 8u8 { result.n } else { 1 }
+}
+""")
+    peer = work / "exchange.c"
+    peer.write_text("""#include <stdint.h>
+typedef struct { uint8_t tag; int32_t n; } Pair;
+typedef Pair (*Callback)(Pair);
+static Callback saved;
+static Pair relay(Pair p) {
+    if (p.tag != 7 || p.n != 40) return (Pair){0};
+    Pair q = saved(p);
+    return (Pair){q.tag + 1, q.n + 1};
+}
+Callback exchange(Callback f) { saved = f; return relay; }
+""")
+    check_c_peer(reference, candidate, work, source, peer)
+
+
 def check_c_array(reference, candidate, work):
     source = work / "arrays.fl"
     source.write_text("""^attrs.abi(.c)
@@ -2419,15 +2472,7 @@ int32_t inspect(const int32_t (*data)[3]) {
     return (*data)[0] == 40 && (*data)[1] == 41 ? (*data)[2] : 1;
 }
 """)
-    for label, compiler in (("rust", reference), ("flurry", candidate)):
-        obj = work / f"arrays-{label}.o"
-        exe = obj.with_suffix(".exe")
-        flags = ["--cache-dir", work / "cache"] if label == "rust" else []
-        run(compiler, "build", source, "--sysroot", "library", "--emit", "object", "-o", obj, *flags).check_returncode()
-        run("clang", "-O2", obj, peer, "-o", exe).check_returncode()
-        result = run(exe)
-        if result.returncode != 42:
-            raise RuntimeError(f"{label}: array layout mismatch: {result}")
+    check_c_peer(reference, candidate, work, source, peer)
 
 
 def check_c_records(reference, candidate, work):
@@ -2455,15 +2500,7 @@ Record relay(Record r) {
     return (Record){reply.tag + 1, reply.number + 1};
 }
 """)
-    for label, compiler in (("rust", reference), ("flurry", candidate)):
-        obj = work / f"records-{label}.o"
-        exe = obj.with_suffix(".exe")
-        flags = ["--cache-dir", work / "cache"] if label == "rust" else []
-        run(compiler, "build", source, "--sysroot", "library", "--emit", "object", "-o", obj, *flags).check_returncode()
-        run("clang", "-O2", obj, peer, "-o", exe).check_returncode()
-        result = run(exe)
-        if result.returncode != 42:
-            raise RuntimeError(f"{label}: C record round trip failed: {result}")
+    check_c_peer(reference, candidate, work, source, peer)
 
 
 def check_provider(candidate, work):
@@ -2540,6 +2577,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
         compare(args.reference.resolve(), args.candidate.resolve(), Path(directory))
+        check_c_callbacks(args.reference.resolve(), args.candidate.resolve(), Path(directory))
         check_c_array(args.reference.resolve(), args.candidate.resolve(), Path(directory))
         check_c_records(args.reference.resolve(), args.candidate.resolve(), Path(directory))
         check_provider(args.candidate.resolve(), Path(directory))

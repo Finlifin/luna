@@ -1,6 +1,7 @@
 use associated.Table as AssociatedTable;
 use body.{IntegerKind, ValueType}
 use effects.{EffectGroup, EffectSlot, Handler, Operation}
+use frontend;
 use lexer.{Input, expect, fail, identifier, next, number, string_literal, take}
 use sources.{Source, qualify}
 use staging;
@@ -202,7 +203,7 @@ pub enum Prefix {
     associated(usize),
     invocation(usize),
     captured(Argument),
-    function(bool, bool, ?usize),
+    function(bool, bool, ?usize, ?usize),
     negative,
     literal,
     fallible,
@@ -222,7 +223,7 @@ enum TypeHead {
     contextual(usize),
     associated(?usize, usize),
     invocation(usize, usize),
-    function(bool, bool, ?usize),
+    function(bool, bool, ?usize, ?usize),
     literal(Argument),
     fallible,
     pointer,
@@ -247,7 +248,7 @@ impl TypeNode {
             .projected_call(id) => return .projected_call(id),
             .associated(id) => return .associated(null, id),
             .captured(value) => return .literal(value),
-            .function(is_pure, is_unsafe, row) => return .function(is_pure, is_unsafe, row),
+            .function(is_pure, is_unsafe, row, attribute) => return .function(is_pure, is_unsafe, row, attribute),
             _ => {},
         }
         return .fallible while self.prefix.* == Prefix.fallible;
@@ -445,10 +446,15 @@ impl TypeUse {
             self.nodes.push(TypeNode { labels: Vec<?usize>.new(), pos: offset, path: String.from_str(name), arity: 1usize, prefix: .contextual });
             return p;
         }
+        var attribute: ?usize = null;
+        if take(s, p.ref, "^") {
+            attribute = p;
+            staging.scan(s, p.ref, .guard = true);
+        }
         let is_pure = take(s, p.ref, "pure");
         let is_unsafe = take(s, p.ref, "unsafe");
-        if is_pure or is_unsafe or take(s, p.ref, "fn") {
-            if is_pure or is_unsafe {
+        if attribute.is_some() or is_pure or is_unsafe or take(s, p.ref, "fn") {
+            if attribute.is_some() or is_pure or is_unsafe {
                 expect(s, p.ref, "fn");
             }
             expect(s, p.ref, "(");
@@ -484,7 +490,13 @@ impl TypeUse {
             self
                 .nodes
                 .push(
-                    TypeNode { labels: Vec<?usize>.new(), pos: offset, path: String.new(), arity: arity, prefix: .function(is_pure, is_unsafe, row) },
+                    TypeNode {
+                        labels: Vec<?usize>.new(),
+                        pos: offset,
+                        path: String.new(),
+                        arity: arity,
+                        prefix: .function(is_pure, is_unsafe, row, attribute),
+                    },
                 );
             return p;
         }
@@ -711,7 +723,7 @@ impl TypeUse {
                         _ => Argument.type_value(scope.contextual(context, inner)),
                     }
                 },
-                .function(is_pure, is_unsafe, row) => {
+                .function(is_pure, is_unsafe, row, attribute) => {
                     let signature = Vec<ValueType>.new();
                     for j in base..stack.len() {
                         signature.push(stack[j].*.as_type(s, node.pos.*));
@@ -728,7 +740,23 @@ impl TypeUse {
                         },
                         null => null,
                     }
-                    Argument.type_value(scope.function_type(signature, is_pure, is_unsafe, slot))
+                    let foreign = attribute match {
+                        at? => staging.callback_abi(scope, files, owner, at),
+                        null => false,
+                    }
+                    if foreign {
+                        if slot.is_some() {
+                            s.reject(node.pos.*, "unsupported effectful C callback");
+                        }
+                        for j in 0usize..signature.len() {
+                            let ty = signature[j].*;
+                            continue while j + 1usize == signature.len() and ty == ValueType.unit;
+                            if not frontend.c_input(scope, ty) {
+                                s.reject(node.pos.*, "unsupported C callback ABI");
+                            }
+                        }
+                    }
+                    Argument.type_value(scope.function_type(signature, is_pure, is_unsafe, slot, foreign))
                 },
                 .optional => Argument.type_value(.optional(scope.wrapper(Origin.optional, stack[base].*.as_type(s, node.pos.*)))),
                 .pointer => Argument.type_value(.pointer(scope.wrapper(Origin.pointer, stack[base].*.as_type(s, node.pos.*)))),
@@ -894,7 +922,7 @@ fn pascal(name: str) -> bool {
 
 pub enum Origin {
     contextual(usize, usize),
-    function(bool, bool, ?usize),
+    function(bool, bool, ?usize, bool),
     product,
     fallible,
     pointer,
@@ -907,15 +935,15 @@ derive Clone, Copy, Eq for Origin;
 impl Origin {
     fn callable(self) -> bool {
         self match {
-            .function(_, _, _) => true,
+            .function(_, _, _, _) => true,
             _ => false,
         }
     }
 
     fn accepts(self, source: Origin) -> bool {
-        let .function(required, guarded, row) = self else { return false; }
-        let .function(provided, dangerous, actual) = source else { return false; }
-        row == actual and (not required or provided) and (guarded or not dangerous)
+        let .function(required, guarded, row, abi) = self else { return false; }
+        let .function(provided, dangerous, actual, other) = source else { return false; }
+        abi == other and row == actual and (not required or provided) and (guarded or not dangerous)
     }
 }
 
@@ -2491,8 +2519,8 @@ impl Namespace {
     }
 
     -- Store inputs in order followed by the single result, including void.
-    fn function_type(*self, args: Vec<ValueType>, is_pure: bool, is_unsafe: bool, row: ?usize) -> ValueType {
-        let kind = Origin.function(is_pure, is_unsafe, row);
+    fn function_type(*self, args: Vec<ValueType>, is_pure: bool, is_unsafe: bool, row: ?usize, foreign: bool) -> ValueType {
+        let kind = Origin.function(is_pure, is_unsafe, row, foreign);
         for i in 0usize..self.definitions.len() {
             let d = self.definitions[i];
             continue while d.origin.* != kind or d.args.len() != args.len();
@@ -2774,7 +2802,7 @@ impl Namespace {
                     let ty? = self.substitute(files, self.definitions[id].args[j].*, bindings) else { return null; }
                     args.push(ty);
                 }
-                let .function(is_pure, is_unsafe, row) = self.definitions[id].origin.* else { std.process.abort(); }
+                let .function(is_pure, is_unsafe, row, foreign) = self.definitions[id].origin.* else { std.process.abort(); }
                 let applied = row match {
                     index? => {
                         let op = self.operations[self.effect_slots[index].operation.*];
@@ -2782,7 +2810,7 @@ impl Namespace {
                     },
                     null => null,
                 }
-                self.function_type(args, is_pure, is_unsafe, applied)
+                self.function_type(args, is_pure, is_unsafe, applied, foreign)
             },
             .pointer(id) => {
                 let inner? = self.substitute(files, self.definitions[id].args[0usize].*, bindings) else { return null; }

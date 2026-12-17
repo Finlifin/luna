@@ -2,7 +2,7 @@ use body.{Body, Predicate, ValueType}
 use fl3;
 use frontend.{Program, c_layout}
 use lexer.identifier;
-use llvm_kit.{BasicBlock, Context, Function, IntPredicate, Llvm, LlvmErr, StackSlot, TargetMachine, Value}
+use llvm_kit.{BasicBlock, CallingConvention, Context, Function, IntPredicate, Llvm, LlvmErr, StackSlot, TargetMachine, Value}
 use manifest.Package;
 use mono.{Operand, Plan}
 use namespace.{Origin, Storage}
@@ -148,13 +148,11 @@ fn lower(
         blocks.push(f.block());
     }
     var scratch: ?StackSlot = null;
-    if c_abi or not instance.calls.is_empty() {
-        for i in 0usize..body.types.len() {
-            let .nominal(id) = body.types[i].* else { continue; }
-            if layout.words[id].*.is_some() {
-                scratch = f.stack_slot(layout.integers[3usize].*)!;
-                break;
-            }
+    for i in 0usize..body.types.len() {
+        let .nominal(id) = body.types[i].* else { continue; }
+        if layout.words[id].*.is_some() {
+            scratch = f.stack_slot(layout.integers[3usize].*)!;
+            break;
         }
     }
     let slots = Vec<StackSlot>.new();
@@ -343,25 +341,27 @@ fn lower(
                 .indirect(index, first, count, result) => {
                     let ptr = values[index].*.unwrap();
                     let args = Vec<Value>.new();
-                    for j in 0usize..count {
-                        args.push(values[body.args[first + j].*].*.unwrap());
-                    }
-
                     let signature? = program.scope.callable_signature(body.types[index].*) else { return error LlvmErr.Malformed; }
-                    let .function(_, _, row) = program.scope.definitions[signature].origin.* else { return error LlvmErr.Malformed; }
+                    let .function(_, _, row, foreign) = program.scope.definitions[signature].origin.* else { return error LlvmErr.Malformed; }
+                    let convention = if foreign { CallingConvention.c } else { CallingConvention.fast }
+                    for j in 0usize..count {
+                        let arg = body.args[first + j].*;
+                        let input = values[arg].*.unwrap();
+                        args.push(if foreign { layout.transfer(builder.ref, scratch, body.types[arg].*, input, true)! } else { input });
+                    }
                     if row.is_some() {
                         args.push(f.parameter(offset)!);
                         args.push(f.parameter(offset + 1u32)!);
                     }
 
                     -- The resolver checked each operand against the function type.
-                    -- All first-class targets use the same runtime fastcc ABI.
                     if result == ValueType.unit {
-                        unsafe { builder.call_indirect_void(ptr, args.as_slice(), .fast) }!;
+                        unsafe { builder.call_indirect_void(ptr, args.as_slice(), convention) }!;
                         values.push(null);
                         continue;
                     }
-                    unsafe { builder.call_indirect(ptr, args.as_slice(), layout.get(result), .fast) }!
+                    let raw = unsafe { builder.call_indirect(ptr, args.as_slice(), layout.boundary(result, foreign), convention) }!;
+                    if foreign { layout.transfer(builder.ref, scratch, result, raw, false)! } else { raw }
                 },
                 .zero(ty) => f.zero(layout.get(ty))!,
                 .returned(_, _) => builder.load(returned.unwrap())!,

@@ -1396,6 +1396,37 @@ impl Eval {
     }
 }
 
+fn check_abi(files: Slice<Source>, s: Input, pos: usize, value: Value) {
+    if value.kind != Kind.symbol or value.optional {
+        s.reject(pos, "expected ABI symbol");
+    }
+    let source = files[value.owner].input();
+    var at = value.pos;
+    let _ = take(source, at.ref, ".");
+    if path(source, at.ref).as_str() != "c" {
+        s.reject(pos, "unsupported calling convention");
+    }
+}
+
+pub fn callback_abi(scope: *Namespace, files: Slice<Source>, owner: usize, pos: usize) -> bool {
+    let s = files[owner].input();
+    let eval = Eval { boundary: null, files: files, scope: scope, definitions: scope.staged.as_slice(), active: scope.evaluating.as_slice() }
+    let records = Store { objects: Vec<Vec<Property>>.new(), initializers: Vec<Vec<u64>>.new() }
+    let locals = Vec<Local>.new();
+    let (obj, _) = eval.expression(records.ref, owner, pos, locals.as_slice(), false, 0usize);
+    if obj.kind != Kind.object or obj.optional {
+        s.reject(pos, "expected callback ABI object");
+    }
+    let fields = records.objects[obj.bits.as(usize)];
+    for i in 0usize..fields.len() {
+        if fields[i].name.as_str() == "__flurry_abi" {
+            check_abi(files, s, pos, fields[i].value.*);
+            return true;
+        }
+    }
+    s.reject(pos, "missing callback ABI")
+}
+
 impl Table {
     fn check(*self, scope: *Namespace, files: Slice<Source>) -> Vec<usize> {
         for i in 0usize..scope.staged.len() {
@@ -1449,15 +1480,7 @@ impl Table {
                         .record(index) => scope.templates[index].c_abi.* = true,
                         _ => s.reject(pos, "unsupported ABI target"),
                     }
-                    if value.kind != Kind.symbol or value.optional {
-                        s.reject(pos, "expected ABI symbol");
-                    }
-                    let source = files[value.owner].input();
-                    var at = value.pos;
-                    let _ = take(source, at.ref, ".");
-                    if path(source, at.ref).as_str() != "c" {
-                        s.reject(pos, "unsupported calling convention");
-                    }
+                    check_abi(files, s, pos, value);
                     continue;
                 }
                 if value.kind != Kind.boolean or value.optional {
