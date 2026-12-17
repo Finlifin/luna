@@ -8,7 +8,10 @@ use luna_base.{DeclId, SymId}
 use luna_body_ir.{BodyOperand, ExprId, RawOp}
 use luna_fcu.Fcu;
 use luna_hir.{HirNode, HirNodeId}
+use luna_pool.InferenceArena;
 use luna_pool.{InferTermId, MetaId, RawTermTag, TermId, TypeRef}
+use luna_resolution.WaitKey;
+use scheduler.{GoalStep, await_fact}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
@@ -26,6 +29,16 @@ fn parameter_at(items: Slice<Argument>, index: usize) -> bool {
         return true while items[i].index.* == index;
     }
     false
+}
+
+-- A blocked closure needs the producer's actual solution. Observe again
+-- on the captured stack after resumption and hand back the resolved term.
+fn await_solution(inf: *InferenceArena<>, meta: MetaId, key: WaitKey, seen: u64) -> #await_fact GoalStep {
+    if inf.solution(meta).is_none() {
+        let .changed(_) = await_fact(key, seen)# else { return .aborted; }
+    }
+    let _? = inf.solution(meta) else { return .aborted; }
+    .completed
 }
 
 impl:calls Expressions<fc> where quote fc: *Fcu {
@@ -84,7 +97,7 @@ impl:calls Expressions<fc> where quote fc: *Fcu {
     }
 
     fn order_args(*self, n: HirNode, count: usize, params: Slice<HirNodeId>, args: *Vec<Argument>) -> !ElabErr void {
-        var next = args.len();
+        var next = 0usize;
         for i in 1usize..n.children.len_usize() {
             var source = self.child(n, i)!;
             let arg = self.node(source);
@@ -144,13 +157,13 @@ impl:calls Expressions<fc> where quote fc: *Fcu {
         }
     }
 
-    fn call(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
+    fn call(*self, n: HirNode, want: ?TypeRef, trailing: ?HirNodeId) -> !ElabErr ExprId {
         let candidate = self.child(n, 0usize)!;
         let head = self.node(candidate);
         let explicit = self.kind(candidate) == .nf_call;
         let target = if explicit { self.child(head, 0usize)! } else { candidate }
         let callee = self.check(target, null)!;
-        let sig? = sigs.function_core(fc, self.value_type(callee).core) else { return error ElabErr.InvalidCall; }
+        let sig? = self.callable(self.value_type(callee).core) else { return error ElabErr.InvalidCall; }
         let count = fc.pool.extra_word(sig, 1usize).unwrap().as(usize);
         let result = self.signature_term(sig, 0usize)!;
         var params = Vec<HirNodeId>.new();
@@ -171,22 +184,71 @@ impl:calls Expressions<fc> where quote fc: *Fcu {
                 return error ElabErr.InvalidType while not ok;
             }
         }
+        if trailing is closure? do {
+            return error ElabErr.InvalidCall while count == 0usize;
+            args.push(Argument { source: closure, index: count - 1usize });
+        }
         self.order_args(n, count, params.as_slice(), args.ref)!;
         if not metas.is_empty() and want.is_some() {
             let expected = want.unwrap();
             self.infer_argument(result, expected, metas.as_slice())!;
         }
-        for i in 0usize..args.len() {
+        self.check_args(sig, metas.as_slice(), args.ref, 0usize)!;
+        let out? = self.apply_type(result, metas.as_slice()) else { return error ElabErr.UnresolvedMandatoryObligation; }
+        self.emit_call(n, callee, args.as_slice(), out)
+    }
+
+    fn producer(*self, metas: Slice<InferTermId>) -> ?MetaId {
+        for i in 0usize..metas.len() {
+            let .meta(m) = self.unit.*.inf.term(metas[i].*).unwrap() else { continue; }
+            return m while self.unit.*.inf.solution(m).is_none();
+        }
+        null
+    }
+
+    fn check_args(*self, sig: TermId, metas: Slice<InferTermId>, args: *Vec<Argument>, start: usize) -> !ElabErr void {
+        for i in start..args.len() {
             let a = args.get(i).unwrap();
+            continue while a.value.is_some();
             let formal = self.signature_term(sig, 2usize + a.index)!;
-            let expected = self.apply_type(formal, metas.as_slice());
+            var expected = self.apply_type(formal, metas);
+            if expected.is_none() and self.kind(a.source) == .closure {
+                let m? = self.producer(metas) else { return error ElabErr.UnresolvedMandatoryObligation; }
+                let key = WaitKey.meta_var(m);
+                let schedule = self.unit.*.scheduler;
+                let seen = schedule.generation(key);
+                let inf = self.unit.*.inf;
+                schedule.submit(|| -> #await_fact GoalStep { await_solution(inf, m, key, seen)# })! {
+                    _ => return error ElabErr.BudgetExhausted,
+                }
+                self.check_args(sig, metas, args, i + 1usize)! {
+                    err => {
+                        schedule.producer_failed(key)! {
+                            _ => schedule.cancel(),
+                        }
+                        return error err;
+                    },
+                }
+                if inf.solution(m).is_none() {
+                    schedule.producer_failed(key)! {
+                        _ => schedule.cancel(),
+                    }
+                    return error ElabErr.UnresolvedMandatoryObligation;
+                }
+                schedule.publish(key)! {
+                    _ => {
+                        schedule.cancel();
+                        return error ElabErr.UnresolvedMandatoryObligation;
+                    },
+                }
+                return error ElabErr.UnresolvedMandatoryObligation while inf.solution(m).is_none();
+                expected = self.apply_type(formal, metas);
+            }
             let value = self.check(a.source, expected)!;
             if expected.is_none() {
-                self.infer_argument(formal, self.value_type(value), metas.as_slice())!;
+                self.infer_argument(formal, self.value_type(value), metas)!;
             }
             args[i].value.* = value;
         }
-        let out? = self.apply_type(result, metas.as_slice()) else { return error ElabErr.UnresolvedMandatoryObligation; }
-        self.emit_call(n, callee, args.as_slice(), out)
     }
 }

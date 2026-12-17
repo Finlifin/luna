@@ -1,0 +1,129 @@
+use exprs.{Expressions, ty}
+use luna_base.SymId;
+use luna_body_ir.{BodyOperand, ExprId, LocalIdx, RawOp}
+use luna_fcu.Fcu;
+use luna_hir.HirNode;
+use luna_pool.{RawTermTag, TermId, TypeRef}
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+struct Frame {
+    base: usize,
+    captures: Vec<LocalIdx>,
+}
+
+impl Frame {
+    fn intern(*self, local: LocalIdx) -> u32 {
+        for i in 0usize..self.captures.len() {
+            return i.as(u32) while self.captures.get(i) == local;
+        }
+        let index = self.captures.len().as(u32);
+        self.captures.push(local);
+        index
+    }
+}
+
+impl:closures Expressions<fc> where quote fc: *Fcu {
+    fn capture(*self, slot: LocalIdx) -> ?u32 {
+        var captured: ?u32 = null;
+        for i in 0usize..self.frames.len() {
+            let frame = self.frames.get_ref(i).unwrap();
+            continue while slot.index() >= frame.base.*;
+            captured = frame.intern(slot);
+        }
+        captured
+    }
+
+    fn callable(*self, t: TermId) -> ?TermId {
+        let kind = fc.pool.tag_of(t);
+        if kind == RawTermTag.CONTEXTUAL_CLOSURE or kind == RawTermTag.CLOSURE_QUALIFIED {
+            return sigs.function_core(fc, TermId.from_raw(fc.pool.extra_word(t, 0usize)?)?);
+        }
+        sigs.function_core(fc, t)
+    }
+
+    fn closure(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
+        let mark = self.unit.*.slots.len();
+        let outer_result = self.returns.*;
+        let outer_loop = self.label.*;
+        self.label.* = null;
+        let base = self.unit.*.body.body.locals_slice().len();
+        self.frames.push(Frame { base: base, captures: Vec<LocalIdx>.new() });
+        let signature: ?TermId = if want is required? do { self.callable(required.core) } else { null }
+        var result: ?TypeRef = null;
+        var count = 0usize;
+        if signature is sig? do {
+            result = ty(self.signature_term(sig, 0usize)!);
+            count = fc.pool.extra_word(sig, 1usize).unwrap().as(usize);
+        }
+        var locals = Vec<LocalIdx>.new();
+        var words = Vec<u32>.new();
+        words.push(0u32);
+        words.push(0u32);
+        return error ElabErr.InvalidExpression while n.children.is_empty();
+        let last = n.children.len_usize() - 1usize;
+        for i in 0usize..last {
+            let id = self.child(n, i)!;
+            let param = self.node(id);
+            if not (param.element matches .clause(.parameter)) {
+                let announced = ty(self.type_at(id)!);
+                return error ElabErr.TypeMismatch while result.is_some() and result != announced;
+                result = announced;
+                continue;
+            }
+            var kind: ?TypeRef = null;
+            if signature is sig? do {
+                return error ElabErr.InvalidCall while i >= count;
+                kind = ty(self.signature_term(sig, i + 2usize)!);
+            }
+            if param.children.len != 0u32 {
+                let given = ty(self.type_at(self.child(param, 0usize)!)!);
+                return error ElabErr.TypeMismatch while kind.is_some() and kind != given;
+                kind = given;
+            }
+            let t? = kind else { return error ElabErr.UnresolvedMandatoryObligation; }
+            let local = self.declare(param.name.unwrap_or(SymId.EMPTY), t, false, false)!;
+            locals.push(local);
+            words.push(t.core.raw_u32());
+        }
+        return error ElabErr.InvalidCall while signature.is_some() and count != locals.len();
+        self.returns.* = result;
+        let body = self.check(self.child(n, last)!, result)!;
+        self.returns.* = outer_result;
+        self.label.* = outer_loop;
+        self.unit.*.slots.truncate(mark);
+        let frame = self.frames.pop().unwrap();
+        var packet = Vec<BodyOperand>.new();
+        packet.push(.word(locals.len().as(u32)));
+        packet.push(.word(frame.captures.len().as(u32)));
+        for i in 0usize..locals.len() {
+            packet.push(.local(locals.get(i).unwrap()));
+        }
+        var context = Vec<u32>.new();
+        context.push(frame.captures.len().as(u32));
+        for j in 0usize..frame.captures.len() {
+            let local = frame.captures.get(j).unwrap();
+            let t = self.unit.*.body.body.locals_slice()[local.index()].ty.*;
+            packet.push(.local(local));
+            packet.push(.ty(t));
+            packet.push(.absent);
+            context.push(t.core.raw_u32());
+        }
+        words.set(0usize, result.unwrap_or(self.value_type(body)).core.raw_u32());
+        words.set(1usize, locals.len().as(u32));
+        for i in 0usize..(locals.len() + 15usize) / 16usize {
+            let fields = (locals.len() - i * 16usize).min(16usize);
+            words.push(0xaaaa_aaaau32.wrapping_shr((16usize - fields).as(u32) * 2u32));
+        }
+        var fn_type = fc.pool.intern(RawTermTag.FUNCTION, 0u32, words.as_slice());
+        if not frame.captures.is_empty() {
+            let captures = fc.pool.intern(RawTermTag.CLOSURE_CONTEXT_VALUE, 0u32, context.as_slice());
+            let both = [fn_type.raw_u32(), captures.raw_u32()];
+            fn_type = fc.pool.intern(RawTermTag.CONTEXTUAL_CLOSURE, 0u32, both.as_slice());
+        }
+        let out = want.unwrap_or(ty(fn_type));
+        self.unit.*.body.packet_expr(RawOp.CLOSURE, .expr(body), packet.as_slice(), out, .span = n.span)! {
+            _ => return error ElabErr.InvalidExpression,
+        }
+    }
+}

@@ -3,6 +3,7 @@
     order. Only typed postorder rows are written to the body. All local
     identities, obligations and the active candidate scope live on the unit.
 -}
+use closures.Frame;
 use input.UnitInput;
 use luna_base.{CompilerDiag, DeclId, DiagCode, ItemRelSpan, SymId, emit_diag}
 use luna_body_ir.{ExprId, LocalIdx, LocalMeta, RawOp}
@@ -28,6 +29,10 @@ struct Expressions where quote fc: *Fcu {
     label: ?LocalIdx = null,
     break_type: ?TypeRef = null,
     unreachable: Vec<HirNodeId>,
+    frames: Vec<Frame>,
+
+    impl use @closures.closures;
+
     depth: usize = 0usize,
 
     impl use @coercions.coercions;
@@ -84,6 +89,10 @@ impl Expressions<fc> where quote fc: *Fcu {
     fn reference(*self, id: HirNodeId, n: HirNode) -> !ElabErr ExprId {
         let name = n.name.unwrap_or(SymId.EMPTY);
         if self.local(name) is slot? do {
+            if self.capture(slot) is index? do {
+                let t = self.unit.*.body.body.locals_slice()[slot.index()].ty.*;
+                return self.emit(n, RawOp.CAPTURE_READ, index.as(u64), t);
+            }
             return self.unit.*.body.local_read(slot, .span = n.span)! {
                 _ => return error ElabErr.UnknownName,
             }
@@ -134,7 +143,9 @@ impl Expressions<fc> where quote fc: *Fcu {
             .return_expr or .continue_expr or .break_expr => self.jump(n, tag)!,
             .binary or .unary or .cast_expr or .refer or .deref => self.operator(n, tag, want)!,
             .match_expr or .matches_expr => self.match_node(n, tag, want)!,
-            .call => self.call(n, want)!,
+            .call => self.call(n, want, null)!,
+            .post_lambda => self.call(self.node(self.child(n, 0usize)!), want, self.child(n, 1usize)!)!,
+            .closure => self.closure(n, want)!,
             .attributed or .inline_control => self.check(self.child(n, n.children.len_usize().saturating_sub(1usize))!, want)!,
             .ty_ptr or .ty_fn or .ty_self or .ty_opt or .ty_lift or .ty_err or .ty_eff or .nf_call => {
                 let term = self.type_at(id)!;
@@ -163,11 +174,16 @@ fn failure(err: ElabErr) -> Tuple<u16, str> {
 fn elaborate_body(pt: *PerThread<fc>, input: UnitInput, unit: *UnitElab<>) -> #emit_diag !ElabErr ExprId where quote fc: *Fcu {
     let owner? = input.owner(unit.owner.*) else { return error ElabErr.InvalidDeclaration; }
     let id? = owner.body else { return error ElabErr.InvalidDeclaration; }
-    let result: ?TypeRef = unit.expected.* match {
-        t? => ty(t),
-        null => null,
+    let result: ?TypeRef = unit.result.* match {
+        t? => t,
+        null =>
+            unit.expected.* match {
+                t? => ty(t),
+                null => null,
+            },
     }
-    var state = Expressions<fc> { pt: pt, input: input, unit: unit, returns: result, site: id, unreachable: Vec<HirNodeId>.new() }
+    var state = Expressions<
+        fc> { pt: pt, input: input, unit: unit, returns: result, site: id, unreachable: Vec<HirNodeId>.new(), frames: Vec<Frame>.new() }
     let value = state.check(id, result)! {
         err => {
             let (code, message) = failure(err);

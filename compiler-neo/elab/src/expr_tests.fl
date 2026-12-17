@@ -99,3 +99,49 @@ test bidirectional_literal_bounds_and_lifting {
     let unrelated = generate("fn f() -> bool { 1i32 + 2i32 }", TermId.TY_BOOL, code.ref);
     std.panic.assert(unrelated matches error ElabErr.TypeMismatch);
 }
+
+fn program(text: str, code: *u16) -> !ElabErr BodyIr<> {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let hir = frontend(text, fc.ref.strings);
+    let range = fc.ref.decls.register_hir(hir.ref);
+    let input = UnitInput.new(hir.ref, range).unwrap();
+    var pt = PerThread<fc.ref>.new(0u8);
+    for i in 0usize..range.len_usize() {
+        let decl = input.decl(i).unwrap();
+        let sig = infra_headers.elaborate_decl_sig(pt.ref, input, decl)# {
+            emit_diag(d) => {
+                code.* = d.code.number;
+            },
+        }
+        std.panic.assert(fc.ref.decls.set_signature(decl, sig!));
+    }
+    var unit = UnitElab<>.new(input.decl(range.len_usize() - 1usize).unwrap());
+    sigs.bind_parameters<fc.ref>(input, unit.ref)!;
+    let expr = elaborate_body(pt.ref, input, unit.ref)# {
+        emit_diag(d) => {
+            code.* = d.code.number;
+        },
+    }
+    std.panic.assert_eq(unit.ref.scheduler.pending(), 0usize);
+    std.panic.assert_eq(unit.ref.scheduler.active_slots(), 0usize);
+    let root = expr!;
+    unit.body.finish(root).unwrap()
+}
+
+test closure_captures_and_parameter_remapping {
+    var code = 0u16;
+    let b = program("fn run(x: u32) -> u32 { let cb = |y: u32| -> u32 { x + y }; cb(3) }", code.ref).unwrap();
+    std.panic.assert(contains(b.ref, RawOp.CLOSURE));
+    std.panic.assert(contains(b.ref, RawOp.CAPTURE_READ));
+    let d = program("fn sum(a: u32, b: u32 = 1u32) -> u32 { a + b } fn run() -> u32 { sum(4u32) + sum(.b = 2u32, .a = 1u32) }", code.ref).unwrap();
+    std.panic.assert(contains(d.ref, RawOp.CALL));
+}
+
+test sibling_lambda_waits_for_generic_argument {
+    var code = 0u16;
+    let b = program("fn apply(cb: fn(T) -> T, x: T) -> T where T { cb(x) } fn run() -> i32 { let n = apply(|x| x + 1, 2i32); n }", code.ref).unwrap();
+    std.panic.assert_eq(b.ty_of(b.root.unwrap()).unwrap().core, TermId.TY_I32);
+    std.panic.assert(contains(b.ref, RawOp.CLOSURE));
+    let invalid = program("fn apply(cb: fn(T) -> T, x: T) -> T where T { cb(x) } fn run() -> i32 { let n = apply(|x| x + 1, unknown); n }", code.ref);
+    std.panic.assert(invalid matches error ElabErr.UnknownName);
+}
