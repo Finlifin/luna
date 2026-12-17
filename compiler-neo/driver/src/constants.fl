@@ -64,8 +64,9 @@ fn initializers(fc: *Fcu<>, inputs: Slice<UnitInput>, fuel: u64) -> !DriverErr v
         for j in 0usize..input.range.len_usize() {
             state.push(0u8);
             files.push(i);
-            let tag = input.hir.owners_slice()[j].item_tag.*;
-            if tag matches .const_def or .static_def {
+            let row = input.hir.owners_slice()[j].*;
+            let method = row.item_tag == .fn_def and row.lexical_parent.is_some() and row.modifiers.is_comptime;
+            if method or (row.item_tag matches .const_def or .static_def) {
                 stack.push(Work { id: input.decl(j).unwrap() });
             }
         }

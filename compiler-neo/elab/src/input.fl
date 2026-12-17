@@ -3,7 +3,7 @@
     are local to the resolver session, while the FCU may already own a
     mounted prefix. Only dense IDs can escape into semantic products.
 -}
-use luna_base.{DeclId, DiagSpan, ExtraSlice, ModuleId}
+use luna_base.{DeclId, DiagSpan, ExtraSlice, ModuleId, SymId}
 use luna_hir.{FileHir, HirItemId, HirNodeId, HirOwnerRecord}
 use std.prelude.*;
 
@@ -12,6 +12,10 @@ pub struct UnitInput {
     pub range: ExtraSlice,
     pub attrs_root: ?ModuleId = null,
     pub builtin_root: ?ModuleId = null,
+    pub package_name: ?SymId = null,
+    pub module_name: ?SymId = null,
+    pub package_names: ?Slice<SymId> = null,
+    pub module_names: ?Slice<SymId> = null,
     pub files: ?Slice<FileHir<>> = null,
     pub ranges: ?Slice<ExtraSlice> = null,
     pub links: ?*Vec<?DeclId> = null,
@@ -29,7 +33,9 @@ impl UnitInput {
     -- to skip them without losing the owner of the first declaration.
     pub fn for_decl(self, id: DeclId) -> &self &self.files ?Self {
         let idx = id.index();
-        return self while idx >= self.range.start_usize() and idx < self.range.end_usize();
+        if idx >= self.range.start_usize() and idx < self.range.end_usize() {
+            return self.with_names(id);
+        }
         let files = self.files?;
         let ranges = self.ranges?;
         return null while ranges.len() != files.len();
@@ -47,7 +53,25 @@ impl UnitInput {
         var result = self;
         result.hir = files[low];
         result.range = ranges[low].*;
-        result
+        result.with_names(id)
+    }
+
+    fn with_names(self, id: DeclId) -> Self {
+        var view = self;
+        if self.package_names is names? do {
+            let index = self.hir.pkg.*.index();
+            if index < names.len() {
+                view.package_name = names[index].*;
+            }
+        }
+        if self.module_names is paths? do {
+            if self.owner(id) is owner? do {
+                if owner.module.index() < paths.len() {
+                    view.module_name = paths[owner.module.index()].*;
+                }
+            }
+        }
+        view
     }
 
     pub pure fn decl(self, index: usize) -> ?DeclId {

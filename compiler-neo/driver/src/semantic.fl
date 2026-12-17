@@ -1,12 +1,33 @@
 use frontend.has_errors;
 use jobs.analyze;
-use luna_base.{CompilerDiag, DeclId, DiagCode, DiagSpan, ModuleId}
+use luna_base.{CompilerDiag, DeclId, DiagCode, DiagSpan, ModuleId, SymId}
 use luna_elab.{UnitInput, ingest_file}
 use luna_fcu.{Fcu, mount_cache_entry, publish_cache_entry}
 use project.{Project, link_owners, lower_inputs, read_project, resolve_inputs}
 use requests.{DriverCommand, DriverErr, DriverResponse, SemanticRequest, SessionOptions}
 use source_map.SourceMap;
 use std.prelude.*;
+
+fn module_paths(fc: *Fcu<>) -> !DriverErr Vec<SymId> where quote scope: *luna_resolve.ResolvedPackageSet<> {
+    var paths = Vec<SymId>.new();
+    for i in 0usize..scope.tree.modules.len() {
+        let node = scope.tree.modules.get(i).unwrap();
+        var path = String<>.new();
+        if node.parent is parent? do {
+            let prefix = paths.get(parent.index()).ok_or(DriverErr.CompilationFailed)!;
+            path.push_str(fc.strings.get(prefix).unwrap());
+            path.push_str(".");
+        }
+        path.push_str(fc.strings.get(node.name).unwrap());
+        paths
+            .push(
+                fc.strings.intern(path.as_str())! {
+                    _ => return error DriverErr.CompilationFailed,
+                },
+            );
+    }
+    paths
+}
 
 fn compile(
     fc: *Fcu<>,
@@ -31,6 +52,11 @@ fn compile(
         }
     }
     let primary = project.primary.*;
+    var names = Vec<SymId>.new();
+    for i in 0usize..project.packages.len() {
+        names.push(project.packages[i].name.*);
+    }
+    let paths = module_paths<scope.ref>(fc)!;
     var selected: ?DeclId = null;
     var links = Vec<?DeclId>.new();
     var ranges = Vec<luna_base.ExtraSlice>.new();
@@ -57,6 +83,10 @@ fn compile(
         inputs[i].ranges.* = ranges.as_slice();
         inputs[i].builtin_root.* = builtin_root;
         inputs[i].attrs_root.* = attrs_root;
+        inputs[i].package_names.* = names.as_slice();
+        inputs[i].module_names.* = paths.as_slice();
+        inputs[i].package_name.* = names.get(files[i].pkg.*.index());
+        inputs[i].module_name.* = paths.get(files[i].module.*.index());
     }
     analyze(fc, inputs.as_slice(), jobs, fuel)!;
     selected
