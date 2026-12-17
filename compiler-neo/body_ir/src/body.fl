@@ -353,7 +353,7 @@ where
             op == RawOp.RESIDUAL_COMPTIME => flags.has_residual_comptime = true,
             op == RawOp.INLINE_CONTROL => flags.has_inline_control = true,
             op == RawOp.ASYNC_EFFECT => flags.has_async_effect = true,
-            op == RawOp.EFFECT_REQUEST and data'bitvec[0..8].as(u8) != 0u8 => flags.has_capturing_effect = true,
+            op == RawOp.EFFECT_REQUEST and data'bitvec[0..8].as(u8) >= 2u8 => flags.has_capturing_effect = true,
             else => {},
         }
         self.flags.* = flags;

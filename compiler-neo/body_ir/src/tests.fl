@@ -397,7 +397,7 @@ test typed_packets_validate_ids_and_relocate_cold_references {
     std.panic.assert(b.packet_expr(RawOp.IF, .expr(value), invalid.as_slice(), num()) matches error BodyErr.InvalidExpression);
     std.panic.assert(b.checkpoint() == before);
     let args = [BodyOperand.decl(owner()), BodyOperand.word(0u32), BodyOperand.ty(open_ty()), BodyOperand.word(1u32), BodyOperand.expr(value)];
-    let request = b.packet_expr(RawOp.EFFECT_REQUEST, .word(1u32), args.as_slice(), num()).unwrap();
+    let request = b.packet_expr(RawOp.EFFECT_REQUEST, .word(2u32), args.as_slice(), num()).unwrap();
     let pattern = [BodyOperand.word(1u32), BodyOperand.pat(b.push_pattern(RawPatOp.WILD, 0u64))];
     let _ = b.packet_pattern(RawPatOp.RECORD, .decl(owner()), pattern.as_slice()).unwrap();
     let body = b.finish(request).unwrap();
@@ -407,7 +407,7 @@ test typed_packets_validate_ids_and_relocate_cold_references {
         .panic
         .assert(
             view match {
-                .effect_op(x) => x.low() == 1u32 and x.high() == 0u32,
+                .effect_op(x) => x.low() == 2u32 and x.high() == 0u32,
                 _ => false,
             },
         );
@@ -553,4 +553,14 @@ test symbol_relocations_cover_empty_and_nonempty_body_names {
     std.panic.assert_eq(sink.words.get(37usize).unwrap(), 40_003u32);
     std.panic.assert_eq(sink.words.get(40usize).unwrap(), 40_003u32);
     std.panic.assert_eq(sink.words.get(50usize).unwrap(), 40_003u32);
+}
+
+test direct_passing_does_not_require_a_captured_continuation {
+    for abi in 0u32..4u32 {
+        var b = BodyIrBuilder<>.new(owner());
+        let args = [BodyOperand.decl(owner()), BodyOperand.word(0u32), BodyOperand.ty(num()), BodyOperand.word(0u32)];
+        let req = b.packet_expr(RawOp.EFFECT_REQUEST, .word(abi), args.as_slice(), num()).unwrap();
+        let body = b.finish(req).unwrap();
+        std.panic.assert_eq(body.flags.has_capturing_effect, abi == 2u32 or abi == 3u32);
+    }
 }
