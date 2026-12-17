@@ -983,6 +983,16 @@ pub fn elaborate_expr(
     let res = elaborate_expr_guarded(exec, elab, file, expr_id, expected);
     elab.or_pat_bindings = enclosing_alternatives;
     elab.expr_depth -= 1;
+    // Specification expressions still owe AsCell at a view boundary.
+    // Check before the enclosing block erases the source type, including
+    // individual branch results and explicit returns.
+    if expected.is_some_and(|ty| ty.core == TermId::MEMORY_VIEW)
+        && elab.body.header.safety() == Some(SafetyLevel::Spec)
+        && let Ok((_, actual)) = res
+        && !matches!(actual.core, TermId::MEMORY_VIEW | TermId::NEVER)
+    {
+        check_view_argument(exec, elab, actual, file.expr(expr_id).span)?;
+    }
     res
 }
 

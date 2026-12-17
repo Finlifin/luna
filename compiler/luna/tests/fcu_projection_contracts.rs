@@ -133,6 +133,19 @@ impl Size {
         &[],
     );
 
+    check(
+        "scalar_view_result",
+        "spec fn scalar(p: *i32) -> i32 { 2 } spec fn view(p: *i32) -> MemoryView { scalar(p) }",
+        1,
+        &["[E2202]", "AsCell"],
+    );
+    check(
+        "bound_view_result",
+        "spec fn view(x: T) -> MemoryView where T :- AsCell { x }",
+        0,
+        &[],
+    );
+
     let helper = r#"
 struct Data { n: i32, m: i32 }
 spec fn project(p: *Data) -> &p *i32 { p.n }
