@@ -58,7 +58,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
     }
 
-    fn method_id(*self, d: DeclId, name: SymId) -> ?DeclId {
+    fn method_id(*self, d: DeclId, name: SymId, .constant: bool = false) -> ?DeclId {
         let input = self.input.*.for_decl(d)?;
         let owner = input.owner(d)?;
         let root = input.hir.node(owner.node)?;
@@ -66,7 +66,10 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             let id = input.hir.edge(root.children, i)?;
             let .item(item) = input.hir.element(id)? else { continue; }
             let member = input.hir.owner(item)?;
-            if member.name == name and (member.item_tag == .fn_def or member.item_tag == .fn_decl) {
+            continue while member.name != name;
+            if constant {
+                return input.decl(item.index()) while member.item_tag == .const_def;
+            } else if member.item_tag matches .fn_def or .fn_decl {
                 return input.decl(item.index());
             }
         }
@@ -187,16 +190,10 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         Invocation { callee: method, receiver: receiver, witness: slot }
     }
 
-    fn method(*self, n: HirNode) -> !ElabErr Invocation {
-        let origin = self.child(n, 0usize)!;
-        let source = self.check(origin, null)!;
-        let static_call = self.value_type(source).core == TermId.TY_TYPE;
-        let t = if static_call { ty(self.type_at(origin)!) } else { self.value_type(source) }
-        let receiver: ?ExprId = if static_call { null } else { source }
-        let name = n.name.ok_or(ElabErr.InvalidCall)!;
+    fn inherent_member(*self, t: TypeRef, name: SymId, constant: bool) -> !ElabErr ?DeclId {
         var picked: ?DeclId = null;
         if self.nominal(t.core) is d? do {
-            picked = self.method_id(d, name);
+            picked = self.method_id(d, name, .constant = constant);
         }
         let group = fc.inherent_bucket_for(0u8, t.core)! {
             _ => return error ElabErr.InvalidCall,
@@ -206,10 +203,21 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 _ => return error ElabErr.InvalidCall,
             }
             continue while entry.subject != t.core;
-            let id? = self.method_id(entry.impl_decl, name) else { continue; }
+            let id? = self.method_id(entry.impl_decl, name, .constant = constant) else { continue; }
             return error ElabErr.Ambiguous while picked.is_some();
             picked = id;
         }
+        picked
+    }
+
+    fn method(*self, n: HirNode) -> !ElabErr Invocation {
+        let origin = self.child(n, 0usize)!;
+        let source = self.check(origin, null)!;
+        let static_call = self.value_type(source).core == TermId.TY_TYPE;
+        let t = if static_call { ty(self.type_at(origin)!) } else { self.value_type(source) }
+        let receiver: ?ExprId = if static_call { null } else { source }
+        let name = n.name.ok_or(ElabErr.InvalidCall)!;
+        let picked = self.inherent_member(t, name, false)!;
         if picked is id? do {
             let sig = self.signature(id)!;
             let method = self.emit(n, RawOp.FUNCTION, id.raw_u32().as(u64), ty(sig));

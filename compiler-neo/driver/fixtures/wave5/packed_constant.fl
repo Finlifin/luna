@@ -1,0 +1,15 @@
+^attrs.packed.bit
+struct Flags {
+    a: bool,
+    b: bool,
+}
+
+impl Flags {
+    const EMPTY: Self = Self { a: false, b: false }
+}
+
+pub fn main() -> u32 {
+    var f = Flags.EMPTY;
+    f.a = true;
+    if f.a and not Flags.EMPTY.a { 42u32 } else { 0u32 }
+}

@@ -26,6 +26,15 @@ impl:types Binder {
         let fc = self.fc.*;
         let pool = fc.pool;
         let ty = input.hir.expr_tag(e).unwrap();
+        if self.runtime_scope.* is scope? do {
+            if ty matches .resolved_local or .resolved_param or .path {
+                if node.name is key? do {
+                    if scope.origin(pool, key)! is hole? do {
+                        return hole;
+                    }
+                }
+            }
+        }
         ty match {
             .path or .resolved_def or .resolved_clause_param or .resolved_param or .projection or .symbol => {
                 let name? = node.name else { return error ElabErr.InvalidType; }

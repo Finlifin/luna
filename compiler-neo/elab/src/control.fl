@@ -58,7 +58,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         return error ElabErr.InvalidDeclaration while end < 2usize or end > 3usize;
         var annotation: ?TypeRef = null;
         if end == 3usize {
-            annotation = ty(self.type_at(self.child(n, 1usize)!)!);
+            annotation = self.local_type(self.child(n, 1usize)!)!;
         }
         let value = self.check(self.child(n, end - 1usize)!, annotation)!;
         let t = self.value_type(value);

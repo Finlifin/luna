@@ -108,6 +108,19 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         s.ok_or(ElabErr.UnknownName)!.term()
     }
 
+    fn constant_value(*self, n: HirNode, d: DeclId, sig: TermId) -> !ElabErr ?ExprId {
+        let saved = fc.const_value(d)! {
+            _ => return error ElabErr.InvalidDeclaration,
+        }
+        if saved is value? do {
+            if value is .static_address(g) do {
+                return self.emit(n, RawOp.STATIC_ADDRESS, fc.pool.data_of(g.term()).as(u64), ty(sig));
+            }
+            return self.emit(n, RawOp.COMPTIME_VALUE, value.term().raw_u32().as(u64), ty(sig));
+        }
+        null
+    }
+
     fn reference(*self, id: HirNodeId, n: HirNode) -> !ElabErr ExprId {
         let name = if self.kind(id) == .self_value {
             fc.strings.lookup("self").ok_or(ElabErr.InvalidDeclaration)!
@@ -128,14 +141,8 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             if sigs.function_core(fc, sig).is_some() {
                 return self.emit(n, RawOp.FUNCTION, d.raw_u32().as(u64), ty(sig));
             }
-            let saved = fc.const_value(d)! {
-                _ => return error ElabErr.InvalidDeclaration,
-            }
-            if saved is value? do {
-                if value is .static_address(g) do {
-                    return self.emit(n, RawOp.STATIC_ADDRESS, fc.pool.data_of(g.term()).as(u64), ty(sig));
-                }
-                return self.emit(n, RawOp.COMPTIME_VALUE, value.term().raw_u32().as(u64), ty(sig));
+            if self.constant_value(n, d, sig)! is value? do {
+                return value;
             }
         }
         let term = self.type_at(id)! {
@@ -181,7 +188,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             .error_new => self.failure_value(n, want)!,
             .error_prop => self.propagate(n)!,
             .error_handle => self.error_handler(n)!,
-            .ext_call => self.product(n, want)!,
+            .ext_call => self.product(n)!,
             .projection => self.projection(n)!,
             .object_expr => self.object_literal(n, want)!,
             .list_expr or .tuple_expr => self.sequence_literal(n, tag == .list_expr, want)!,

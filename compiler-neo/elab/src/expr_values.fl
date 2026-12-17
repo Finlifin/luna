@@ -71,6 +71,9 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let t = self.value_type(base);
         if t.core == TermId.TY_TYPE {
             let item = ty(self.type_at(id)!);
+            if self.inherent_member(item, name, true)! is member? do {
+                return self.constant_value(n, member, self.signature(member)!)!.ok_or(ElabErr.InvalidDeclaration)!;
+            }
             return self.constructor(n, item, name, null);
         }
         let field = self.field(t, name)!;
@@ -101,15 +104,9 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         keys
     }
 
-    fn product(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
-        let annotation = self.type_at(self.child(n, 0usize)!)!;
-        var target = ty(annotation);
-        if self.operand_type(want) is expected? do {
-            if expected.core == annotation {
-                target = expected;
-            }
-        }
-        self.record(n, 1usize, target)
+    fn product(*self, n: HirNode) -> !ElabErr ExprId {
+        let annotation = self.local_type(self.child(n, 0usize)!)!;
+        self.record(n, 1usize, annotation)
     }
 
     fn object_literal(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {

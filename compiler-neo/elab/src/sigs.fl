@@ -96,6 +96,7 @@ struct Binder {
     depth: u32,
     frames: u32 = 0u32,
     alias_args: ?Slice<TypeRef> = null,
+    runtime_scope: ?*expr_runtime.RuntimeScope = null,
 
     impl use @infra_types.types;
     impl use @infra_rows.rows;

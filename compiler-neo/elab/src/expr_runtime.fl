@@ -14,6 +14,34 @@ use luna_pool.{EnvDeliverySource, InferTermId, RawTermTag, RuntimeAtom, RuntimeE
 use std.prelude.*;
 use unit_elab.ElabErr;
 
+-- A local origin may occur several times in nested type applications.
+-- Keep formal slots first, then append referenced immutable locals. The
+-- pool normalizes the result to just the holes present in the final core.
+struct RuntimeScope {
+    slots: Slice<LocalIdx>,
+    locals: Slice<luna_body_ir.LocalMeta>,
+    atoms: Vec<RuntimeAtom> = Vec<RuntimeAtom>.new(),
+    carriers: Vec<TermId> = Vec<TermId>.new(),
+}
+
+impl RuntimeScope {
+    fn origin(*self, pool: *luna_pool.SemanticPool<>, name: SymId) -> !ElabErr ?TermId {
+        var i = self.slots.len();
+        while i != 0usize {
+            i -= 1usize;
+            let slot = self.slots[i].*;
+            let entry = self.locals[slot.index()].*;
+            continue while entry.name != name or entry.is_env_param or entry.is_comptime;
+            return error ElabErr.InvalidType while entry.is_mutable or self.atoms.len() > u16.MAX.as(usize);
+            let hole = pool.runtime_hole(self.atoms.len().as(u16));
+            self.atoms.push(RuntimeAtom.local_slot(slot.raw_u32()));
+            self.carriers.push(entry.ty.core);
+            return hole;
+        }
+        null
+    }
+}
+
 struct Clauses {
     params: Vec<HirNodeId>,
     metas: Vec<InferTermId>,
@@ -29,6 +57,22 @@ impl Clauses {
 }
 
 impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
+    fn local_type(*self, id: HirNodeId) -> !ElabErr TypeRef {
+        let slots = self.unit.*.slots.as_slice();
+        let body = self.unit.*.body.body;
+        var scope = RuntimeScope { slots: slots.slice(self.scope_start.*, slots.len()).unwrap(), locals: body.locals_slice() }
+        let formals = body.env_params_slice();
+        for i in 0usize..formals.len() {
+            scope.atoms.push(RuntimeAtom { kind: .rigid_param, payload_a: self.unit.*.owner.*.raw_u32(), payload_b: i.as(u32) });
+            scope.carriers.push(formals[i].ty.*);
+        }
+        var binder = sigs.Binder.open(fc, self.input.*, self.unit.*.owner.*)!;
+        binder.runtime_scope = scope.ref;
+        let core = binder.resolve(id)!;
+        let env = fc.pool.intern_env(scope.atoms.as_slice());
+        fc.pool.try_instantiate(TypeRef.with_env(core, env), Slice<TypeRef>.empty()).unwrap()
+    }
+
     fn runtime_identity(
         *self,
         decl: DeclId,

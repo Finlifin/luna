@@ -194,6 +194,19 @@ impl:binders Binder {
                 let actual = chosen.unwrap();
                 if has(parameter.flags, 1u16) {
                     return error ElabErr.InvalidType while fc.pool.sort(actual) != .runtime_val;
+                    if self.runtime_scope.* is live? do {
+                        if fc.pool.tag_of(actual) == RawTermTag.HOLE {
+                            let ordinal = fc.pool.data_of(actual)'bitvec[0..16].as(usize);
+                            let carrier = live.carriers.get(ordinal).ok_or(ElabErr.InvalidType)!;
+                            let formal = fc.pool.subst_term(binder.parameter(edge)!, substitutions.as_slice()).core;
+                            let raw = if fc.pool.tag_of(formal) == RawTermTag.LIFT {
+                                TermId.from_raw(fc.pool.data_of(formal)).unwrap()
+                            } else {
+                                formal
+                            }
+                            return error ElabErr.TypeMismatch while carrier != raw;
+                        }
+                    }
                 } else {
                     substitutions.push(TypeRef.pure_core(actual));
                 }

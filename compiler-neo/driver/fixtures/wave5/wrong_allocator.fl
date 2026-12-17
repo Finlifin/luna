@@ -1,0 +1,27 @@
+struct Arena {
+    bias: u32,
+}
+
+static backing: Arena = Arena { bias: 17u32 }
+const default: *Arena = backing.ref;
+
+struct Buffer where T, quote .allocator: lift *Arena = default {
+    value: T,
+}
+
+fn measure(x: Buffer<u32, .allocator = allocator>) -> u32 where quote .allocator: lift *Arena = default {
+    x.value + allocator.*.bias
+}
+
+pub fn main() -> u32
+where
+    outcomes read(backing'cell),
+{
+    var a = Arena { bias: 20u32 }
+    let p = a.ref;
+    var b = Arena { bias: 2u32 }
+    let q = b.ref;
+    let x = Buffer<u32, .allocator = p> { value: 2u32 }
+    let y = Buffer<u32, .allocator = default> { value: 3u32 }
+    measure<.allocator = q>(x) + measure(y)
+}
