@@ -22,3 +22,7 @@ use memory_tests;
 use tests;
 pub use engine.{eval_bytecode, eval_tier0}
 use execution_tests;
+pub use luna_fcu.{SynthDeclKey, SynthDeclKind}
+pub use memo.{ComptimeMemo, eval_memoized}
+pub use synth.StagedSynthDefs;
+use memo_tests;

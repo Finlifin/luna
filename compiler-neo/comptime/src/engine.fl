@@ -121,6 +121,7 @@ pub enum HostObserveReply {
 pub enum ComptimeSideEffect {
     emit_compile_err { span: ItemRelSpan, msg: SymId },
     emit_compile_warn { span: ItemRelSpan, msg: SymId },
+    stage_synth_def(luna_fcu.SynthDeclKey),
     stage_synth_struct { owner_unit_id: u32, site_seq: u32, canonical_hash: Digest128 },
     read_build_input(SymId),
 }
@@ -172,7 +173,8 @@ pub fn eval_body_comptime(
     args: Slice<TermId>,
     budget: *VmBudget,
 ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr TermId where A :- Allocator, quote a: lift *A {
-    if body.flags.has_loops.* or body.expr_count() > 64usize {
+    let flags = body.flags.*;
+    if flags.has_loops or body.expr_count() > 64usize {
         let bc = compile_body_to_bc(body)!;
         return eval_bytecode(pool, bc.ref, args, budget)#;
     }

@@ -24,6 +24,7 @@ struct Vm {
     regs: Vec<ComptimeVal>,
     depth: u32 = 0u32,
     spent: u64 = 0u64,
+    replayable: bool = true,
 
     impl use @arithmetic.arithmetic;
     impl use @matching.tests;
@@ -129,6 +130,7 @@ impl Vm {
     }
 
     fn external(*self, id: DeclId, args: Slice<ComptimeVal>) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
+        self.replayable.* = false;
         let reply = comptime_host_observe(.ensure_body(id))#;
         reply match {
             .bytecode(bc) => {
@@ -205,6 +207,7 @@ impl Vm {
                 let operand = self.get(f, y)!;
                 let id? = operand.as_term_id() else { return error ComptimeErr.InvalidValue; }
                 let req: HostObserveReq = if op == 123u8 { .type_layout(id) } else { .reflect_type(id) }
+                self.replayable.* = false;
                 let .ready(v) = comptime_host_observe(req)# else { return error ComptimeErr.HostFailed; }
                 v
             },
@@ -215,6 +218,7 @@ impl Vm {
                 } else {
                     .emit_compile_warn { span: ItemRelSpan.SYNTHETIC, msg: msg }
                 }
+                self.replayable.* = false;
                 let out = comptime_side_effect(event)#!;
                 return error ComptimeErr.CompileErrorEmitted while op == 140u8;
                 out

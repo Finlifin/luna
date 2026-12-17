@@ -1,0 +1,84 @@
+use engine.{ComptimeErr, VmBudget, comptime_host_observe, comptime_side_effect}
+use luna_base.{Digest128, TargetSpec}
+use luna_body_ir.{BodyIr, RawOp}
+use luna_fcu.{AnalUnit, Fcu, Observation, PerThread, UnitResult}
+use luna_pool.TermId;
+use memo.{ComptimeMemo, eval_memoized}
+use std.prelude.*;
+use val.ComptimeVal;
+
+fn evaluate(
+    cache: *ComptimeMemo,
+    pt: *PerThread<fc>,
+    body: *BodyIr<>,
+    budget: VmBudget,
+    dep: Observation,
+    count: *u32,
+) -> !ComptimeErr Tuple<TermId, u64> where quote fc: *Fcu {
+    let edges = [dep];
+    var cap = budget;
+    let args = Vec<TermId>.new();
+    let outcome = eval_memoized(cache, pt, body, args.as_slice(), cap.ref, Digest128.hash_str("call"), edges.as_slice())# {
+        comptime_host_observe(_req, _k) => std.panic.panic("unexpected host observation"),
+        comptime_side_effect(_op) => {
+            count.* += 1u32;
+            ComptimeVal.UNIT
+        },
+    }
+    return (outcome!, cap.max_steps);
+}
+
+test memo_hit_replays_budget_and_hidden_observations {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var pt = PerThread<fc.ref>.new(0u8);
+    var table = ComptimeMemo.new();
+    let body = execution_tests.binary(RawOp.INT_ADD, 9u64, 11u64);
+    let dep = Observation.new(.src_body_hash, 42u64, Digest128.hash_str("one"));
+    let changed = [Observation.new(.src_body_hash, 42u64, Digest128.hash_str("two"))];
+    var events = 0u32;
+    var budget = VmBudget.default_budget();
+    budget.max_steps = 3u64;
+    let (value, remaining) = evaluate(table.ref, pt.ref, body.ref, budget, dep, events.ref).unwrap();
+    std.panic.assert_eq(remaining, 0u64);
+    std.panic.assert_eq(table.len(), 1usize);
+    budget.max_steps = 2u64;
+    std.panic.assert(evaluate(table.ref, pt.ref, body.ref, budget, dep, events.ref) matches error ComptimeErr.StepBudgetExhausted);
+    let cache = table.ref;
+    let counter = events.ref;
+    let src = body.ref;
+    let unit = AnalUnit.of(.const_val, 8u32);
+    let out =
+        pt
+            .ensure_unit(
+                unit,
+                |current, _key|
+                    do {
+                        var limits = VmBudget.default_budget();
+                        limits.max_steps = 3u64;
+                        let (hit, left) = evaluate(cache, current, src, limits, dep, counter).unwrap();
+                        std.panic.assert_eq(left, 0u64);
+                        UnitResult { handle: hit.raw_u32(), digest: dep.digest }
+                    },
+            )
+            .unwrap();
+    std.panic.assert_eq(out.handle, value.raw_u32());
+    std.panic.assert(not fc.ref.deps.verify_or_invalidate(unit, changed.as_slice()));
+    std.panic.assert_eq(table.len(), 1usize);
+}
+
+test memo_never_swallows_diagnostics {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var pt = PerThread<fc.ref>.new(0u8);
+    var table = ComptimeMemo.new();
+    var b = execution_tests.builder();
+    let root = b.push_expr(RawOp.EMIT_DIAGNOSTIC, 0u64, execution_tests.ty(TermId.TY_UNIT));
+    let body = b.finish(root).unwrap();
+    var events = 0u32;
+    var budget = VmBudget.default_budget();
+    let dep = Observation.new(.src_body_hash, 42u64, Digest128.hash_str("one"));
+    for _ in 0usize..2usize {
+        let _ = evaluate(table.ref, pt.ref, body.ref, budget, dep, events.ref).unwrap();
+    }
+    std.panic.assert_eq(events, 2u32);
+    std.panic.assert_eq(table.len(), 0usize);
+}

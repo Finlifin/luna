@@ -1,0 +1,233 @@
+{-
+    Called only for a pure declaration by its semantic provider. Bodies
+    reading untracked host state, including transitive calls without
+    observed digests, cannot enter this table. Never hold a guard while
+    running user code or handling a host effect.
+-}
+use engine.{ComptimeErr, VmBudget, compile_body_to_bc, comptime_host_observe, comptime_side_effect, values}
+use kernel.Vm;
+use luna_base.{DeclId, Digest128, StableHasher}
+use luna_body_ir.BodyIr;
+use luna_fcu.{Fcu, Observation, PerThread}
+use luna_pool.{RawTermTag, SemanticPool, TermId}
+use std.collections.HashMap;
+use std.prelude.*;
+use std.sync.{RwLock, Send, Sync}
+
+struct MemoizedCall {
+    session: u64,
+    decl: DeclId,
+    revision: Digest128,
+    args: Vec<TermId>,
+    deps: Vec<Observation>,
+    result: TermId,
+    steps: u64,
+    limits: VmBudget,
+    next: ?usize,
+}
+
+struct Entries {
+    heads: HashMap<u64, usize>,
+    calls: Vec<MemoizedCall>,
+}
+
+impl Send for Entries {}
+
+impl Sync for Entries {}
+
+pub struct ComptimeMemo {
+    entries: RwLock<Entries>,
+}
+
+impl Send for ComptimeMemo {}
+
+impl Sync for ComptimeMemo {}
+
+impl ComptimeMemo {
+    pub fn new() -> Self = Self { entries: RwLock<Entries>.new(Entries { heads: HashMap<u64, usize>.new(), calls: Vec<MemoizedCall>.new() }) }
+
+    pub fn len(*self) -> usize {
+        let guard = self.entries.read();
+        count_entries(guard.as_ptr())
+    }
+}
+
+fn count_entries(storage: *Entries) -> usize = storage.calls.len();
+
+struct Query {
+    session: u64,
+    decl: DeclId,
+    revision: Digest128,
+    args: Slice<TermId>,
+    deps: Slice<Observation>,
+    limits: VmBudget,
+}
+
+impl Query {
+    fn hash(*self) -> u64 {
+        let args = self.args.*;
+        var h = StableHasher.new();
+        h.write_u64(self.session.*);
+        h.write_u32(self.decl.*.raw_u32());
+        for i in 0usize..args.len() {
+            h.write_u32(args[i].*.raw_u32());
+        }
+        h.finish()
+    }
+
+    fn same(*self, entry: *MemoizedCall) -> bool {
+        let args = self.args.*;
+        let deps = self.deps.*;
+        return false while self.session.* != entry.session.* or self.decl.* != entry.decl.* or self.revision.* != entry.revision.*;
+        let cap = entry.limits.*;
+        let here = self.limits.*;
+        return false while cap.max_arena_bytes != here.max_arena_bytes
+            or cap.max_call_depth != here.max_call_depth
+            or cap.max_ref_path_depth != here.max_ref_path_depth
+            or cap.max_synth_defs != here.max_synth_defs;
+        return false while args.len() != entry.args.len() or deps.len() != entry.deps.len();
+        for i in 0usize..args.len() {
+            return false while args[i].* != entry.args.get(i).unwrap();
+        }
+        for i in 0usize..deps.len() {
+            return false while deps[i].* != entry.deps.get(i).unwrap();
+        }
+        true
+    }
+
+    fn find(*self, storage: *Entries, hash: u64) -> ?usize {
+        var slot = storage.heads.get(hash);
+        while slot is current? do {
+            let entry = storage.calls.get_ref(current).unwrap();
+            return current while self.same(entry);
+            slot = entry.next.*;
+        }
+        null
+    }
+
+    fn lookup(*self, storage: *Entries, hash: u64) -> ?Tuple<TermId, u64> {
+        let i = self.find(storage, hash)?;
+        let entry = storage.calls.get_ref(i).unwrap();
+        (entry.result.*, entry.steps.*)
+    }
+
+    fn publish(*self, cache: *ComptimeMemo, hash: u64, result: TermId, steps: u64) {
+        let guard = cache.entries.write();
+        self.insert(guard.as_ptr(), hash, result, steps)
+    }
+
+    fn insert(*self, storage: *Entries, hash: u64, result: TermId, steps: u64) {
+        return while self.find(storage, hash).is_some();
+        let mut_args = self.args.*;
+        let mut_deps = self.deps.*;
+        var args = Vec<TermId>.new();
+        args.extend_from_slice(mut_args);
+        var deps = Vec<Observation>.new();
+        deps.extend_from_slice(mut_deps);
+        let n = storage.calls.len();
+        let prev = storage.heads.insert(hash, n);
+        storage
+            .calls
+            .push(
+                MemoizedCall {
+                    session: self.session.*,
+                    decl: self.decl.*,
+                    revision: self.revision.*,
+                    args: args,
+                    deps: deps,
+                    limits: self.limits.*,
+                    result: result,
+                    steps: steps,
+                    next: prev,
+                },
+            );
+    }
+}
+
+fn closed(pool: *SemanticPool<>, term: TermId, depth: usize) -> bool {
+    return false while depth > 128usize or not pool.contains(term);
+    let tag = pool.tag_of(term);
+    return false while tag == RawTermTag.VAL_STORE_HANDLE or tag == RawTermTag.COMPTIME_CALL or (tag.raw >= 36u8 and tag.raw <= 41u8);
+    if luna_pool.data_is_term(tag) {
+        return closed(pool, TermId.from_raw(pool.data_of(term)).unwrap(), depth + 1usize);
+    }
+    for j in 0usize..pool.extra_slice(term).len_usize() {
+        continue while not pool.extra_is_term(term, j);
+        return false while not closed(pool, TermId.from_raw(pool.extra_word(term, j).unwrap()).unwrap(), depth + 1usize);
+    }
+    true
+}
+
+pub fn eval_memoized(
+    cache: *ComptimeMemo,
+    pt: *PerThread<fcu>,
+    body: *BodyIr<>,
+    args: Slice<TermId>,
+    budget: *VmBudget,
+    revision: Digest128,
+    deps: Slice<Observation>,
+) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr TermId
+where
+    quote fcu: *Fcu,
+    outcomes
+        modify(cache, pt, fcu, body, budget.max_steps)
+            and read(budget)
+            and read(args, deps, .heap, .external)
+            and write(.heap, .external)
+            and kill(pt.scratch(), cache.entries, .heap, .external)
+            and system(),
+{
+    for i in 0usize..deps.len() {
+        pt.observe(deps[i].*);
+    }
+    compute(cache, fcu.pool, body, args, budget, revision, deps)#
+}
+
+fn compute(
+    cache: *ComptimeMemo,
+    pool: *SemanticPool<>,
+    body: *BodyIr<>,
+    args: Slice<TermId>,
+    budget: *VmBudget,
+    revision: Digest128,
+    deps: Slice<Observation>,
+) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr TermId {
+    let root? = body.root.* else { return error ComptimeErr.InvalidBody; }
+    let ty? = body.ty_of(root) else { return error ComptimeErr.InvalidBody; }
+    let flags = body.flags.*;
+    var eligible = not flags.has_runtime_envs and not ty.has_runtime_env();
+    for i in 0usize..args.len() {
+        eligible = eligible and closed(pool, args[i].*, 0usize);
+    }
+    let key = Query { session: pool.session_id(), decl: body.owner.*, revision: revision, args: args, deps: deps, limits: budget.* }
+    let hash = key.hash();
+    if eligible {
+        let guard = cache.entries.read();
+        if key.lookup(guard.as_ptr(), hash) is hit? do {
+            let (result, cost) = hit;
+            if budget.max_steps.* < cost {
+                budget.max_steps.* = 0u64;
+                return error ComptimeErr.StepBudgetExhausted;
+            }
+            budget.max_steps.* -= cost;
+            return result;
+        }
+    }
+
+    var vm = Vm.new(pool, budget.*);
+    let argv = values(args);
+    var code = bytecode.create(body.owner.*);
+    let output = if flags.has_loops or body.expr_count() > 64usize {
+        code = compile_body_to_bc(body)!;
+        tier1.run(vm.ref, code.ref, argv.as_slice())#
+    } else {
+        tier0.run(vm.ref, body, code.ref, argv.as_slice())#
+    }
+    budget.max_steps.* -= vm.spent;
+    let v = output!;
+    let term = vm.ref.arena.freeze_to_term(pool, v, ty.core)!;
+    if eligible and vm.replayable and closed(pool, term, 0usize) {
+        key.publish(cache, hash, term, vm.spent);
+    }
+    term
+}
