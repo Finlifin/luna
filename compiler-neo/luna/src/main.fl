@@ -2,7 +2,7 @@
     `luna` — 纯 Flurry 自举编译器单二进制入口（薄协议适配层，全部语义与构建由 `luna_driver` 统一承载）。
 -}
 use cli.{CliAction, EXIT_FAIL, EXIT_OK, EXIT_USAGE, LUNA_VERSION, classify_top_command, help_text}
-use luna_driver.{DriverEngine, SessionOptions}
+use file_args.dispatch;
 use std.prelude.*;
 
 fn emit_out(msg: str) -> i32 {
@@ -32,8 +32,10 @@ pub fn main() -> i32 {
     action match {
         .show_help => emit_out(help_text()),
         .show_version => emit_out(LUNA_VERSION),
-        .run_driver(_cmd) => {
-            let _eng = DriverEngine<>.new(SessionOptions.default_options());
+        .run_driver(cmd) => {
+            if cmd matches .format_cmd or .dump_cmd(_) {
+                return dispatch(cmd, args.ref);
+            }
             emit_err("luna: command dispatch wired; implementation waves pending", EXIT_FAIL)
         },
         .run_serve(_proto) => emit_err("luna: resident protocol server wired; implementation waves pending", EXIT_FAIL),

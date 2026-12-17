@@ -8,10 +8,11 @@
     - `luna test` 共享依赖库 `libflurry_deps_<hash16>.so` 复用 + 子进程隔离测试运行；
     - 跨平台链接驱动（Linux/macOS `lld`/`cc` + `-Wl,-z,now`、Windows `zig cc`、Wasm）。
 -}
+use frontend.{FormatMode, process_file}
 use luna_backend_llvm.LlvmBackend;
-use luna_base.Digest256;
+use luna_base.{CompilerDiag, deliver_domain_alloc}
 use requests.{DriverCommand, DriverErr, DriverResponse, SessionOptions}
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
 
 pub enum LockDriftKind {
@@ -47,11 +48,37 @@ where
         Self { options: options, backend: LlvmBackend.new(), cache_dir: null, sysroot_dir: null }
     }
 
-    -- TODO(luna-impl): 接通 18 种 DriverCommand 全链路执行、热会话复用与增量失效
     pub fn execute(*self, cmd: DriverCommand, input_path: str) -> !DecideAllocErr(alloc) !DriverErr DriverResponse<.A = A, .allocator = alloc> {
-        let _ = cmd;
-        let _ = input_path;
-        builtin.control.runtime_abort()
+        self.execute_file(cmd, input_path, .stdout)
+    }
+
+    pub fn execute_file(
+        *self,
+        cmd: DriverCommand,
+        input_path: str,
+        mode: FormatMode,
+    ) -> !DecideAllocErr(alloc) !DriverErr DriverResponse<.A = A, .allocator = alloc> {
+        deliver_domain_alloc<alloc>(DriverErr, self.try_execute_file(cmd, input_path, mode))
+    }
+
+    -- Snapshot storage is request-local. Copy out only the durable response
+    -- using the caller's allocator before releasing syntax and token columns.
+    fn try_execute_file(
+        *self,
+        cmd: DriverCommand,
+        input_path: str,
+        mode: FormatMode,
+    ) -> ![AllocErr, DriverErr] DriverResponse<.A = A, .allocator = alloc> {
+        var result = process_file(cmd, input_path, mode)!;
+        var diags = Vec<CompilerDiag<>, .A = A, .allocator = alloc>.new();
+        diags.try_append(result.ref.diagnostics)!;
+        DriverResponse<
+            .A = A,
+            .allocator = alloc> {
+            exit_code: result.exit_code,
+            payload: String<.A = A, .allocator = alloc>.try_from_str(result.payload.as_str())!,
+            diagnostics: diags,
+        }
     }
 
     -- TODO(luna-impl): 文件变更推送（驱动 LSP / serve rpc 沿五级增量漏斗标脏）

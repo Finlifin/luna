@@ -1,0 +1,54 @@
+use frontend.FormatMode;
+use luna_base.CompilerDiag;
+use luna_fmt.{FormatConfig, FormatSettings, format_source}
+use requests.{DriverErr, DriverResponse}
+use std.prelude.*;
+
+-- Match ignores relative to the directory of the nearest configuration.
+fn configuration(path: str) -> !DriverErr ?FormatConfig {
+    let cwd = std.env.current_dir()! {
+        _ => return error DriverErr.IoFailed,
+    }
+    let full = cwd.join(path);
+    var directory = full.parent();
+    while directory is dir? do {
+        let config = dir.join("flurryfmt.fl");
+        if std.fs.path_exists(config.as_str()) {
+            let text = std.fs.read_to_string(config.as_str())! {
+                _ => return error DriverErr.IoFailed,
+            }
+            let settings = FormatSettings<>.parse(text.as_str())! {
+                _ => return error DriverErr.ManifestError,
+            }
+            let relative = full.as_str().strip_prefix(dir.as_str()).unwrap().trim_start_matches(|ch| ch == '/');
+            return null while settings.is_ignored(relative);
+            return settings.style;
+        }
+        directory = dir.parent();
+    }
+    FormatConfig.default_config()
+}
+
+fn response(text: String<>, code: i32) -> DriverResponse<> {
+    DriverResponse<> { exit_code: code, payload: text, diagnostics: Vec<CompilerDiag<>>.new() }
+}
+
+fn format_file(path: str, source: str, mode: FormatMode) -> !DriverErr DriverResponse<> {
+    let style? = configuration(path)! else {
+        if mode == .stdout {
+            return response(String<>.from_str(source), 0i32);
+        }
+        return response(String<>.new(), 0i32);
+    }
+    let formatted = format_source(source, style.ref)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    return response(formatted.text, 0i32) while mode == .stdout;
+    return response(String<>.new(), 0i32) while not formatted.changed;
+    if mode == .check {
+        return response(formatted.unified(source, path), 1i32);
+    }
+    var label = String<>.from_str(path);
+    label.push_str("\n");
+    response(label, 1i32)
+}

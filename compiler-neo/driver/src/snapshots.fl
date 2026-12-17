@@ -1,0 +1,98 @@
+{-
+    One source crosses the public package boundaries. Snapshot the lossless
+    stream separately so a change in trivia ownership cannot hide behind
+    equivalent ASTs or normalized formatting.
+-}
+use builtin.fmt.Debug;
+use frontend.{dump, scan}
+use luna_base.{CompilerDiag, StringPool}
+use luna_fmt.{FormatConfig, format_source}
+use luna_lex.{TokenId, TriviaPiece, token_symbol_name}
+use requests.DumpStage;
+use snapshot_test.Snapshot;
+use source_map.SourceMap;
+use std.prelude.*;
+
+const SOURCE: str = "-- 增量\npub fn inc(x:u32)->u32 { (x + 1u32) }\n";
+
+fn assert_snapshot(name: str, actual: str, implicit __file__: str) {
+    let (dir, _)? = __file__.rsplit_once("/") else { std.panic.panic("no source directory"); }
+    var path = String<>.from_str(dir);
+    path.push_str("/../fixtures/");
+    path.push_str(name);
+    let snapshot = Snapshot<>.from_file(path.as_str(), actual)! {
+        _ => std.panic.panic("read snapshot"),
+    }
+    if not snapshot.matches_snapshot() {
+        let diff = snapshot.unified();
+        eprintln("{}", diff.as_str())! {
+            _ => std.panic.panic("write diff"),
+        }
+        std.panic.panic("snapshot mismatch");
+    }
+}
+
+fn trivia(out: *String<>, pieces: Slice<TriviaPiece>, side: str) {
+    for i in 0usize..pieces.len() {
+        let piece = pieces[i].*;
+        out.push_str(side);
+        out.push_str(piece.kind'tag_name);
+        out.push_str(" ");
+        SOURCE.slice(piece.start.as(u64), piece.end().as(u64)).unwrap().write_debug(out)! {
+            _ => std.panic.panic("trivia"),
+        }
+        out.push_str("\n");
+    }
+}
+
+test lex_snapshot {
+    var map = SourceMap<>.new();
+    let file = map.add("inc.fl", SOURCE)! {
+        _ => std.panic.panic("map"),
+    }
+    var pool = StringPool<>.new();
+    var diagnostics = Vec<CompilerDiag<>>.new();
+    let tokens = scan<map.ref, file>(pool.ref, diagnostics.ref)! {
+        _ => std.panic.panic("tokens"),
+    }
+    std.panic.assert(diagnostics.is_empty());
+    var out = String<>.new();
+    for i in 0usize..tokens.len() {
+        let id = TokenId.new(i.as(u32)).unwrap();
+        trivia(out.ref, tokens.leading_trivia(id), "< ");
+        out.push_str(token_symbol_name(tokens.kind(id).unwrap()));
+        out.push_str(" ");
+        tokens.span(id).unwrap().text().unwrap().write_debug(out.ref)! {
+            _ => std.panic.panic("token"),
+        }
+        out.push_str("\n");
+        trivia(out.ref, tokens.trailing_trivia(id), "> ");
+    }
+    assert_snapshot("inc.lex.snap", out.as_str());
+}
+
+test syntax_snapshot {
+    let result = dump("inc.fl", SOURCE, DumpStage.ast)! {
+        _ => std.panic.panic("AST"),
+    }
+    std.panic.assert_eq(result.exit_code, 0i32);
+    assert_snapshot("inc.ast.snap", result.payload.as_str());
+}
+
+test format_snapshot {
+    let style = FormatConfig.default_config();
+    let result = format_source(SOURCE, style.ref)! {
+        _ => std.panic.panic("format"),
+    }
+    std.panic.assert(result.changed);
+    assert_snapshot("inc.fmt.snap", result.text.as_str());
+}
+
+test recover_diagnostics_and_later_items {
+    let result = dump("errors.fl", "fn bad() { let x = ; }\nconst next = 0xAa;\nconst last = 4;", DumpStage.ast)! {
+        _ => std.panic.panic("recovery failed"),
+    }
+    std.panic.assert_eq(result.exit_code, 1i32);
+    std.panic.assert(result.diagnostics.len() >= 2usize);
+    std.panic.assert(result.payload.as_str().contains("(item_const (name \"last\")"));
+}

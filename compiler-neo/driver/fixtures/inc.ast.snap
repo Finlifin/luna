@@ -1,0 +1,1 @@
+(file_scope (item_fn (name "inc") (visibility "public") (param_node (name "x") (expr_ident (name "u32"))) (expr_ident (name "u32")) (expr_block (expr_paren (expr_sep_binary (token "+") (expr_ident (name "x")) (expr_lit (name "u32") (token "1")))))))

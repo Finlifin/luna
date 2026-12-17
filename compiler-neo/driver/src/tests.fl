@@ -9,3 +9,22 @@ test driver_engine_default_options {
     let eng = DriverEngine<>.new(opts);
     std.panic.assert_eq(eng.backend.llvm_major_version, 19u32);
 }
+
+use requests.{DriverCommand, DriverErr}
+use std.mem.ArenaAllocator;
+
+test driver_snapshot_response_ownership {
+    var arena = ArenaAllocator<>.new();
+    var engine = DriverEngine<.A = ArenaAllocator<>, .allocator = arena.ref>.new(SessionOptions.default_options());
+    let path = "compiler-neo/base/src/lib.fl";
+    let ast = engine.execute(DriverCommand.dump_cmd(.ast), path)! {
+        _ => std.panic.panic("file dump"),
+    }
+    let checked = engine.execute_file(.format_cmd, path, .check)! {
+        _ => std.panic.panic("file check"),
+    }
+    std.panic.assert(checked.exit_code == 0i32 and checked.payload.is_empty());
+    std.panic.assert(ast.exit_code == 0i32 and ast.diagnostics.is_empty());
+    std.panic.assert(ast.payload.as_str().starts_with("(file_scope (item_use"));
+    std.panic.assert(engine.execute(.format_cmd, "compiler-neo/driver/fixtures/missing.fl") matches error DriverErr.IoFailed);
+}

@@ -1,0 +1,78 @@
+{-
+    Single-file front-end requests share a snapshot and collect diagnostics
+    across both recovery passes. A dump of a recovered tree still exits 1.
+-}
+use luna_base.{CompilerDiag, StringPool, emit_diag}
+use luna_lex.{LexErr, TokenStream, tokenize_file}
+use luna_syntax.{AstTree, dump_ast_sexpr, parse_file}
+use requests.{DriverCommand, DriverErr, DriverResponse, DumpStage}
+use source_map.{FileId, SourceMap}
+use std.prelude.*;
+
+pub enum FormatMode {
+    stdout,
+    check,
+    list,
+}
+
+derive Clone, Copy, Eq, Debug for FormatMode;
+
+fn record(diagnostics: *Vec<CompilerDiag<>>, diag: CompilerDiag<>) {
+    diagnostics.push(diag);
+}
+
+fn scan(pool: *StringPool<>, diagnostics: *Vec<CompilerDiag<>>) -> !LexErr TokenStream<map, file> where quote map: *SourceMap, quote file: FileId {
+    tokenize_file<map, file>(pool)# {
+        emit_diag(diag) => record(diagnostics, diag),
+    }
+}
+
+fn parse(
+    tokens: *TokenStream<map, file>,
+    pool: *StringPool<>,
+    diagnostics: *Vec<CompilerDiag<>>,
+) -> AstTree<map, file> where quote map: *SourceMap, quote file: FileId {
+    parse_file(tokens, pool)# {
+        emit_diag(diag) => record(diagnostics, diag),
+    }
+}
+
+fn dump(path: str, source: str, stage: DumpStage) -> !DriverErr DriverResponse<> {
+    var map = SourceMap<>.new();
+    let file = map.add(path, source)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    var pool = StringPool<>.new();
+    var diagnostics = Vec<CompilerDiag<>>.new();
+    var tokens = scan<map.ref, file>(pool.ref, diagnostics.ref)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    var tree = parse(tokens.ref, pool.ref, diagnostics.ref);
+    var out = String<>.new();
+    stage match {
+        .ast =>
+            dump_ast_sexpr(tree.ref, tokens.ref, pool.ref, out.ref)! {
+                _ => return error DriverErr.CompilationFailed,
+            },
+        _ => return error DriverErr.InvalidRequest,
+    }
+    out.push_str("\n");
+    var code = 0i32;
+    for i in 0usize..diagnostics.len() {
+        if diagnostics.get_ref(i).unwrap().severity.* == .error_sev {
+            code = 1i32;
+        }
+    }
+    DriverResponse<> { exit_code: code, payload: out, diagnostics: diagnostics }
+}
+
+fn process_file(cmd: DriverCommand, path: str, mode: FormatMode) -> !DriverErr DriverResponse<> {
+    let source = std.fs.read_to_string(path)! {
+        _ => return error DriverErr.IoFailed,
+    }
+    cmd match {
+        .dump_cmd(stage) => dump(path, source.as_str(), stage),
+        .format_cmd => formatting.format_file(path, source.as_str(), mode),
+        _ => error DriverErr.InvalidRequest,
+    }
+}

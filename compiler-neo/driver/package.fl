@@ -27,6 +27,8 @@ pub const PACKAGE = {
         luna_verify: { path: "../verify" },
         luna_iir: { path: "../iir" },
         luna_backend_llvm: { path: "../backend_llvm" },
+        source_map: { path: "../../packages/source_map" },
+        snapshot_test: { path: "../../packages/snapshot_test" },
         vfs_kit: { path: "../../packages/vfs_kit" },
         crypto_hash: { path: "../../packages/crypto_hash" },
         parallel_kit: { path: "../../packages/parallel_kit" },
