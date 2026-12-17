@@ -112,6 +112,7 @@ impl Draft {
 }
 
 struct Oracle {
+    final_round: bool = true,
     indices: HashMap<DeclId, usize> = HashMap<DeclId, usize>.new(),
     table: Vec<Draft> = Vec<Draft>.new(),
 }

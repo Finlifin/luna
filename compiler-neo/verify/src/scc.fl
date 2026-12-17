@@ -4,6 +4,7 @@
     verifier stack. Components are returned in callee-first order.
 -}
 use calls.Call;
+use cfg.Cfg;
 use contracts.boundary;
 use graph_kit.{Csr, Graph}
 use luna_base.DeclId;
@@ -109,7 +110,7 @@ struct PrivateGroup {
     order: Vec<Component>,
 }
 
-fn private_group(fc: *Fcu<>, bodies: Slice<*BodyIr<>>) -> !VerifyErr PrivateGroup {
+fn private_group(fc: *Fcu<>, bodies: Slice<*BodyIr<>>, graphs: Slice<*Cfg>) -> !VerifyErr PrivateGroup {
     var indices = HashMap<DeclId, usize>.new();
     var graph = Graph<DeclId, ExprId>.new();
     var owners = Vec<DeclId>.new();
@@ -128,6 +129,10 @@ fn private_group(fc: *Fcu<>, bodies: Slice<*BodyIr<>>) -> !VerifyErr PrivateGrou
         let body = bodies[i].*;
         for j in 0usize..body.expr_count() {
             let id = ExprId.new(j.as(u32)).unwrap();
+
+            -- Constructing a closure does not call its body. Neither its
+            -- own calls nor unreachable suffixes prove a recursive edge.
+            continue while not graphs[i].*.reachable(id);
             let call = Call.read(body, id)!;
             let site? = call else { continue; }
             let callee? = site.callee else { continue; }

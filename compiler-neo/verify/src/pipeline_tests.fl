@@ -115,3 +115,49 @@ test pure_declaration_rejects_reads_from_mutable_storage {
     }
     std.panic.assert(result matches error VerifyErr.PurityViolation(_));
 }
+
+use luna_body_ir.BodyContracts;
+
+fn private_precondition(alias: bool) -> !VerifyErr void {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let check = fc.decls.add();
+    let caller = fc.decls.add();
+    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.POINTER, TermId.TY_U32.raw_u32()));
+    let view = TypeRef.pure_core(TermId.TY_MEMORY_VIEW);
+    var b = BodyIrBuilder<>.new(check);
+    let x = b.push_local(param(ptr)).unwrap();
+    let y = b.push_local(param(ptr)).unwrap();
+    let rx = b.local_read(x).unwrap();
+    let ry = b.local_read(y).unwrap();
+    let vx = b.push_expr(RawOp.MEM_REF_CELL_VIEW, pack2(rx.raw_u32(), u32.MAX), view);
+    let vy = b.push_expr(RawOp.MEM_REF_CELL_VIEW, pack2(ry.raw_u32(), u32.MAX), view);
+    let pre = b.push_expr(RawOp.MEM_SEPARATED, pack2(vx.raw_u32(), vy.raw_u32()), TypeRef.pure_core(TermId.TY_BOOL));
+    var contract = BodyContracts.EMPTY;
+    contract.requires_exprs = b.push_exprs([pre].as_slice()).unwrap();
+    b.set_contracts(contract).unwrap();
+    let one = b.push_expr(RawOp.LIT_U64, 1u64, u32_ty());
+    let target = b.finish(one).unwrap();
+    var a = BodyIrBuilder<>.new(caller);
+    let p = a.push_local(param(u32_ty())).unwrap();
+    let q = a.push_local(param(u32_ty())).unwrap();
+    let n = a.local_read(p).unwrap();
+    let m = a.local_read(if alias { p } else { q }).unwrap();
+    let left = a.push_expr(RawOp.ADDRESS_OF, n.raw_u32().as(u64), ptr);
+    let right = a.push_expr(RawOp.ADDRESS_OF, m.raw_u32().as(u64), ptr);
+    let head = a.push_expr(RawOp.FUNCTION, check.raw_u32().as(u64), u32_ty());
+    let call = a.call(head, [left, right].as_slice(), u32_ty()).unwrap();
+    let source = a.finish(call).unwrap();
+    let bodies = [source.ref, target.ref];
+    var overlay = ImplOverlay<>.new();
+    var pt = PerThread<fc>.new(0u8);
+    let result = verify_group(pt.ref, bodies.as_slice(), overlay.ref)# {
+        emit_diag(_) => std.panic.panic("isolated body has no file"),
+    }
+    let _ = result!;
+}
+
+test private_summary_preserves_separation_even_for_empty_implementations {
+    private_precondition(false).unwrap();
+    std.panic.assert(private_precondition(true) matches error VerifyErr.SeparationUnproven(_));
+}

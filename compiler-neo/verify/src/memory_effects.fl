@@ -217,6 +217,12 @@ impl Analysis {
         return while f.action == .empty;
         let from = self.origins(graph, site, id, f.place)!;
         let to = self.origins(graph, site, id, f.target)!;
+
+        -- A recursive return may still lack its draft origins. Once the
+        -- component stabilizes every separation claim must be justified.
+        if f.action == .separated and (from.is_empty() or to.is_empty()) and self.oracle.*.final_round.* {
+            return error VerifyErr.SeparationUnproven(id);
+        }
         for i in 0usize..from.len() {
             let p = from.get(i).unwrap();
             if f.action == .returned {
@@ -245,8 +251,13 @@ impl Analysis {
         } else {
             Draft { behavior: Behavior { purity: 0u8, stack: null }, default_bound: true }
         }
-        self.output.calls.absorb(d.behavior);
-        self.output.callsite_behaviors.set(id.index(), d.behavior.flags.bits());
+        var behavior = d.behavior;
+        var flags = behavior.flags;
+        flags.has_dynamic_call = flags.has_dynamic_call or site.dynamic or site.callee.is_none();
+        flags.conservative_fallback = flags.conservative_fallback or d.default_bound;
+        behavior.flags = flags;
+        self.output.calls.absorb(behavior);
+        self.output.callsite_behaviors.set(id.index(), flags.bits());
         if d.default_bound {
             self.output.resources.record(Fact { action: .system_event, place: Place.EXTERNAL }, id)!;
             for i in 0usize..site.count() {
@@ -406,6 +417,15 @@ fn analyze(fc: *Fcu<>, body: *BodyIr<>, cfg: *Cfg, oracle: *Oracle, sites: Slice
         interface: boundary(fc, id),
         pure_call: sig.pure_call.*,
         trait_method: trait_method,
+    }
+
+    -- Inferred private footprints still carry their preconditions.
+    -- Copy the formal facts into the draft before joining SCC rounds.
+    for i in 0usize..resources.obligations.len() {
+        let f = resources.obligations.get(i).unwrap();
+        if f.action == .separated {
+            resources.facts.push(f);
+        }
     }
     for i in 0usize..sig.returns.len() {
         resources.obligations.push(Fact { action: .returned, place: sig.returns.get(i).unwrap() });

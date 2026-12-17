@@ -77,12 +77,14 @@ fn encoded_facts(out: *Vec<u32>, facts: Slice<Fact>, reach: bool) -> !VerifyErr 
     ExtraSlice.new(start.as(u32), (out.len() - start).as(u32)).ok_or(VerifyErr.CfgMalformed)
 }
 
-fn params(body: *BodyIr<>, facts: Slice<Fact>) -> Vec<u32> {
+fn params(body: *BodyIr<>, facts: Slice<Fact>, unknown_escape: bool) -> Vec<u32> {
     var words = Vec<u32>.new();
     let locals = body.locals_slice();
     for i in 0usize..locals.len() {
         if locals[i].is_param.* and not locals[i].is_env_param.* {
-            words.push(0u32);
+            -- An opaque callee may retain an argument. Do not promise
+            -- nocapture to IIR unless all transfers were understood.
+            words.push(unknown_escape.select(4u32, 0u32));
         }
     }
     for i in 0usize..facts.len() {
@@ -129,7 +131,7 @@ fn publish(fc: *Fcu<>, body: *BodyIr<>, proof: *LocalEvidence, result: *Certifie
     var words = Vec<u32>.new();
     header.footprint = encoded_facts(words.ref, facts, false)!;
     header.reachability = encoded_facts(words.ref, facts, true)!;
-    let parameters = params(body, facts);
+    let parameters = params(body, facts, f.has_dynamic_call or f.conservative_fallback);
     header.param_contracts = append_words(words.ref, parameters.as_slice())!;
     var sites = Vec<CleanupSite>.new();
     let start = words.len();
@@ -210,8 +212,6 @@ pub fn verify_group(
     bodies: Slice<*BodyIr<>>,
     overlay: *ImplOverlay<>,
 ) -> #emit_diag !VerifyErr Vec<VerifyOutput<>> where quote fc: *Fcu {
-    let groups = private_group(fc, bodies)!;
-    var oracle = Oracle { indices: groups.indices }
     var proofs = Vec<LocalEvidence>.new();
     var recursive = Vec<bool>.new();
     for i in 0usize..bodies.len() {
@@ -221,6 +221,14 @@ pub fn verify_group(
         }
         proofs.push(evidence);
         recursive.push(false);
+    }
+    var graphs = Vec<*Cfg>.new();
+    for i in 0usize..proofs.len() {
+        graphs.push(proofs[i].cfg);
+    }
+    let groups = private_group(fc, bodies, graphs.as_slice())!;
+    var oracle = Oracle { indices: groups.indices, final_round: false }
+    for _ in 0usize..bodies.len() {
         oracle.table.push(Draft.seed());
     }
     for i in 0usize..groups.order.len() {
@@ -232,6 +240,7 @@ pub fn verify_group(
             }
         }
     }
+    oracle.final_round = true;
     var outputs = Vec<VerifyOutput<>>.new();
     for i in 0usize..bodies.len() {
         let body = bodies[i].*;
