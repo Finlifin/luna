@@ -489,3 +489,81 @@ test static_lookup_relocates_anchors_and_canonicalizes_existing_prefix {
             );
     }
 }
+
+test mixed_template_equations_and_scoped_variables {
+    var pool = SemanticPool<>.new();
+    var inf = InferenceArena<>.new();
+    let m = inf.fresh_meta(.ty, ItemRelSpan.SYNTHETIC);
+    let unknown = inf.try_intern_term(.meta(m)).unwrap();
+    let bound = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let args = [bound, bound];
+    let decl = DeclId.new(7u32).unwrap();
+    let generic = pool.application(RawTermTag.NORMAL_FORM_TYPE, decl, args.as_slice());
+    let inputs = [unknown];
+    let open = inf.try_instantiate(generic, RuntimeEnvId.EMPTY, inputs.as_slice()).unwrap();
+    let mismatched = [TermId.TY_I8, TermId.TY_I32];
+    let bad = pool.application(RawTermTag.NORMAL_FORM_TYPE, decl, mismatched.as_slice());
+    let wrong = inf.try_intern_term(.frozen(TypeRef.pure_core(bad))).unwrap();
+    std.panic.assert(not inf.unify_in(pool.ref, open, wrong).unwrap());
+    std.panic.assert(inf.solution(m).is_none());
+    std.panic.assert_eq(inf.generation(m), 0u32);
+    let same = [TermId.TY_I32, TermId.TY_I32];
+    let expected = pool.application(RawTermTag.NORMAL_FORM_TYPE, decl, same.as_slice());
+    let closed = inf.try_intern_term(.frozen(TypeRef.pure_core(expected))).unwrap();
+    let mark = inf.checkpoint();
+    let frozen_input = inf.try_intern_term(.frozen(TypeRef.pure_core(TermId.TY_I32))).unwrap();
+    let values = [frozen_input];
+    let concrete = inf.try_instantiate(generic, RuntimeEnvId.EMPTY, values.as_slice()).unwrap();
+    std.panic.assert(inf.unify_in(pool.ref, open, concrete).unwrap());
+    std.panic.assert_eq(inf.freeze_to_type_ref(pool.ref, unknown, 0u32).unwrap().core, TermId.TY_I32);
+    inf.rollback(mark);
+    std.panic.assert(inf.unify_in(pool.ref, closed, open).unwrap());
+    std.panic.assert_eq(inf.freeze_to_type_ref(pool.ref, unknown, 0u32).unwrap().core, TermId.TY_I32);
+    std.panic.assert_eq(inf.freeze_to_type_ref(pool.ref, open, 0u32).unwrap().core, expected);
+    inf.rollback(mark);
+    let inner = pool.try_bound(1u32, 0u32, 0u32).unwrap();
+    let f = [inner.raw_u32(), 0u32];
+    let g = [bound.raw_u32(), 0u32];
+    let fn_open = pool.intern(RawTermTag.FUNCTION, 0u32, f.as_slice());
+    let capture = pool.intern(RawTermTag.FUNCTION, 0u32, g.as_slice());
+    let x = inf.try_instantiate(fn_open, RuntimeEnvId.EMPTY, inputs.as_slice()).unwrap();
+    let y = inf.try_intern_term(.frozen(TypeRef.pure_core(capture))).unwrap();
+    std.panic.assert(not inf.unify_in(pool.ref, x, y).unwrap());
+    std.panic.assert(inf.solution(m).is_none());
+    let value = inf.try_intern_term(.frozen(TypeRef.pure_core(TermId.VAL_TRUE))).unwrap();
+    std.panic.assert(not inf.unify_in(pool.ref, unknown, value).unwrap());
+}
+
+test projection_keeps_only_the_child_environment {
+    var scratch = ArenaAllocator<>.new();
+    var pool = SemanticPool<>.new();
+    var inf = InferenceArena<.A = ArenaAllocator<>, .allocator = scratch.ref>.new();
+    let m = inf.try_fresh_meta(.runtime_val, ItemRelSpan.SYNTHETIC).unwrap();
+    let unknown = inf.try_intern_term(.meta(m)).unwrap();
+    let param = pool.try_bound(0u32, 0u32, 2u32).unwrap();
+    let decl = DeclId.new(8u32).unwrap();
+    let shape = [pool.runtime_hole(0u16), param];
+    let templ = pool.application(RawTermTag.NOMINAL, decl, shape.as_slice());
+    let fields = [pool.runtime_hole(0u16), pool.runtime_hole(1u16)];
+    let actual = pool.application(RawTermTag.NOMINAL, decl, fields.as_slice());
+    let both = [RuntimeAtom.local_slot(2u32), RuntimeAtom.local_slot(6u32)];
+    let prefix = pool.intern_env(both.as_slice().slice(0usize, 1usize).unwrap());
+    let env = pool.intern_env(both.as_slice());
+    let args = [unknown];
+    let lhs = inf.try_instantiate(templ, prefix, args.as_slice()).unwrap();
+    let rhs = inf.try_intern_term(.frozen(TypeRef.with_env(actual, env))).unwrap();
+    let matched = inf.unify_in(pool.ref, lhs, rhs)! {
+        _ => std.panic.panic("project child"),
+    }
+    std.panic.assert(matched);
+    let part = inf.freeze_to_type_ref(pool.ref, unknown, 7u32)! {
+        _ => std.panic.panic("solution"),
+    }
+    std.panic.assert_eq(pool.env_len(part.env), 1usize);
+    std.panic.assert_eq(pool.env_atom(part.env, 0usize), RuntimeAtom.local_slot(6u32));
+    std.panic.assert_eq(part.core, pool.runtime_hole(0u16));
+    let result = inf.freeze_to_type_ref(pool.ref, lhs, 7u32)! {
+        _ => std.panic.panic("recompose"),
+    }
+    std.panic.assert_eq(result, TypeRef.with_env(actual, env));
+}

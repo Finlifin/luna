@@ -50,7 +50,7 @@ where
         let rhs = arena.try_intern_term(.frozen(ty))! {
             _ => return error TrialErr.Allocation,
         }
-        let solved = arena.try_unify(lhs, rhs)! {
+        let solved = arena.try_unify_in(pool, lhs, rhs)! {
             AllocErr.OutOfMemory => return error TrialErr.Allocation,
             _ => return error TrialErr.Rejected,
         }

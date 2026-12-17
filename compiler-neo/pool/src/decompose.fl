@@ -1,0 +1,143 @@
+{-
+    Project a frozen argument through an open template without interning
+    inference variables. Work items carry the active binder depth. Only
+    referenced parameters create equations. A normal-form head, every
+    scalar word and every declaration key remain rigid.
+-}
+use encoding.data_is_term;
+use inference.{FreezeErr, InferTerm, InferTermId, InferenceArena}
+use luna_base.ExtraSlice;
+use pool.SemanticPool;
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+use term_ids.{RawTermTag, TermId, TypeRef}
+
+struct Pair {
+    pattern: TermId,
+    value: TermId,
+    depth: u32 = 0u32,
+}
+
+derive Clone, Copy for Pair;
+
+-- Lower a projected value out of enclosing binders. A bound index
+-- referring to one of those binders would escape in a meta solution.
+fn project(
+    pool: *SemanticPool<.A = P, .allocator = pa>,
+    value: TermId,
+    amount: u32,
+    depth: u32,
+) -> !AllocErr ?TermId where P :- Allocator, quote pa: lift *P {
+    return value while amount == 0u32;
+    let tag = pool.tag_of(value);
+    if tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE {
+        let (level, index, sort) = pool.bound_parts(value);
+        return value while level < depth;
+        return null while level - depth < amount;
+        return pool.try_bound(level - amount, index, sort)!;
+    }
+    if data_is_term(tag) {
+        let child = TermId.from_raw(pool.data_of(value)).unwrap();
+        let lowered? = project(pool, child, amount, depth)! else { return null; }
+        return value while child == lowered;
+        return pool.try_alloc_term(tag, lowered.raw_u32())!;
+    }
+    let n = pool.extra_slice(value).len_usize();
+    return value while n == 0usize;
+    let inner = depth + (tag == RawTermTag.FUNCTION).select(1u32, 0u32);
+    var data = Vec<u32, .A = P, .allocator = pa>.try_with_capacity(n)!;
+    var changed = false;
+    for i in 0usize..n {
+        let raw = pool.extra_word(value, i).unwrap();
+        if pool.extra_is_term(value, i) {
+            let old = TermId.from_raw(raw).unwrap();
+            let item? = project(pool, old, amount, inner)! else { return null; }
+            changed = changed or item != old;
+            data.try_push(item.raw_u32())!;
+        } else {
+            data.try_push(raw)!;
+        }
+    }
+    return value while not changed;
+    pool.try_intern(tag, 0u32, data.as_slice())!
+}
+
+impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn operand(
+        *self,
+        pool: *SemanticPool<.A = P, .allocator = pa>,
+        id: InferTermId,
+    ) -> ![AllocErr, FreezeErr] InferTerm where P :- Allocator, quote pa: lift *P {
+        let term = self.term(id).unwrap();
+        if (term matches .instantiate { ... }) {
+            let ty = self.try_freeze_to_type_ref(pool, id, u32.MAX);
+            return term while ty matches error FreezeErr.UnresolvedMeta(_);
+            return InferTerm.frozen(ty!);
+        }
+        term
+    }
+
+    fn decompose(
+        *self,
+        pool: *SemanticPool<.A = P, .allocator = pa>,
+        pattern: TypeRef,
+        args: ExtraSlice,
+        actual: TypeRef,
+        equations: *Vec<Tuple<InferTermId, InferTermId>, .A = A, .allocator = alloc>,
+    ) -> ![AllocErr, FreezeErr] bool where P :- Allocator, quote pa: lift *P {
+        return error FreezeErr.InvalidReference while not pool.contains(pattern.core) or not pool.contains(actual.core);
+        return error FreezeErr.InvalidReference while not pool.has_env(pattern.env) or not pool.has_env(actual.env);
+        var stack = Vec<Pair, .A = A, .allocator = alloc>.new();
+        stack.try_push(Pair { pattern: pattern.core, value: actual.core })!;
+        let empty = Vec<TypeRef, .A = A, .allocator = alloc>.new();
+        while stack.pop() is pair? do {
+            let a = pair.pattern;
+            let b = pair.value;
+            let tag = pool.tag_of(a);
+            if tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE {
+                let (level, index, sort) = pool.bound_parts(a);
+                if level == pair.depth and not args.is_empty() {
+                    let param? = self.arg(args, index.as(usize)) else { return error FreezeErr.InvalidReference; }
+                    let lowered? = project(pool, b, pair.depth, 0u32)! else { return false; }
+                    return false while pool.sort(lowered) != pool.sort(a);
+                    let projected = TypeRef.with_env(lowered, actual.env);
+                    let rhs = if projected.has_runtime_env() { pool.try_instantiate(projected, empty.as_slice())! } else { projected }
+                    let id = self.try_intern_term(.frozen(rhs))!;
+                    equations.try_push((param, id))!;
+                    continue;
+                }
+                let expected = if level > pair.depth and not args.is_empty() { pool.try_bound(level - 1u32, index, sort)! } else { a }
+                return false while b != expected;
+                continue;
+            }
+            if tag == RawTermTag.HOLE or pool.tag_of(b) == RawTermTag.HOLE {
+                let left = pool.try_instantiate(TypeRef.with_env(a, pattern.env), empty.as_slice())!;
+                let right = pool.try_instantiate(TypeRef.with_env(b, actual.env), empty.as_slice())!;
+                return false while left != right;
+                continue;
+            }
+            return false while tag != pool.tag_of(b);
+            if data_is_term(tag) {
+                let x = TermId.from_raw(pool.data_of(a)).unwrap();
+                let y = TermId.from_raw(pool.data_of(b)).unwrap();
+                stack.try_push(Pair { pattern: x, value: y, depth: pair.depth })!;
+                continue;
+            }
+            let n = pool.extra_slice(a).len_usize();
+            return false while n != pool.extra_slice(b).len_usize();
+            return false while n == 0usize and a != b;
+            let depth = pair.depth + (tag == RawTermTag.FUNCTION).select(1u32, 0u32);
+            for i in 0usize..n {
+                let x = pool.extra_word(a, i).unwrap();
+                let y = pool.extra_word(b, i).unwrap();
+                if pool.extra_is_term(a, i) {
+                    return false while not pool.extra_is_term(b, i);
+                    stack.try_push(Pair { pattern: TermId.from_raw(x).unwrap(), value: TermId.from_raw(y).unwrap(), depth: depth })!;
+                } else {
+                    return false while x != y or pool.extra_is_term(b, i);
+                }
+            }
+        }
+        true
+    }
+}

@@ -4,8 +4,10 @@
 -}
 use inference.{FreezeErr, InferTerm, InferTermId, InferenceArena, MetaId}
 use luna_base.deliver_domain_alloc;
+use pool.SemanticPool;
 use std.mem.{AllocErr, Allocator, DecideAllocErr}
 use std.prelude.*;
+use term_ids.TypeRef;
 
 struct Visit {
     id: InferTermId,
@@ -138,16 +140,39 @@ impl:walk InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote
         true
     }
 
-    fn solve(*self, left: InferTermId, right: InferTermId) -> ![AllocErr, FreezeErr] bool {
+    fn solve(
+        *self,
+        left: InferTermId,
+        right: InferTermId,
+        context: ?*SemanticPool<.A = P, .allocator = pa>,
+    ) -> ![AllocErr, FreezeErr] bool where P :- Allocator, quote pa: lift *P {
         var todo = Vec<Tuple<InferTermId, InferTermId>, .A = A, .allocator = alloc>.new();
         todo.try_push((left, right))!;
         while todo.pop() is (l, r)? do {
             let a = self.resolve_shallow(l)!;
             let b = self.resolve_shallow(r)!;
             continue while a == b;
-            let x = self.term(a).unwrap();
-            let y = self.term(b).unwrap();
+            let x = if context is pool? do { self.operand(pool, a)! } else { self.term(a).unwrap() }
+            let y = if context is pool? do { self.operand(pool, b)! } else { self.term(b).unwrap() }
             continue while x == y;
+            if context is pool? do {
+                if x is .meta(m) and y is .frozen(t) do {
+                    return error FreezeErr.InvalidReference while not pool.contains(t.core);
+                    return false while self.metas.get(m.index()).unwrap().sort != pool.sort(t.core);
+                }
+                if y is .meta(m) and x is .frozen(t) do {
+                    return error FreezeErr.InvalidReference while not pool.contains(t.core);
+                    return false while self.metas.get(m.index()).unwrap().sort != pool.sort(t.core);
+                }
+                if x is .instantiate { core_template, env, args } and y is .frozen(t) do {
+                    return false while not (self.decompose(pool, TypeRef.with_env(core_template, env), args, t, todo.ref)!);
+                    continue;
+                }
+                if y is .instantiate { core_template, env, args } and x is .frozen(t) do {
+                    return false while not (self.decompose(pool, TypeRef.with_env(core_template, env), args, t, todo.ref)!);
+                    continue;
+                }
+            }
             if x is .meta(m) do {
                 return false while not (self.bind(m, b)!);
                 continue;
@@ -166,6 +191,58 @@ impl:walk InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote
             }
         }
         true
+    }
+
+    -- Mixed template / frozen equations require the pool supplying
+    -- the template schema. Neither operand loses its runtime environment.
+    pub fn unify_in(
+        *self,
+        pool: *SemanticPool<.A = P, .allocator = pa>,
+        left: InferTermId,
+        right: InferTermId,
+    ) -> !DecideAllocErr(alloc) !DecideAllocErr(pa) !FreezeErr bool
+    where
+        P :- Allocator,
+        quote pa: lift *P,
+        outcomes
+            modify(self, pool, A.as(Allocator).alloc_state_view(alloc), P.as(Allocator).alloc_state_view(pa))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.state_view(), pool.bindings_view(), .heap, .external)
+                and system(),
+    {
+        inline if std.mem.Id<alloc> == std.mem.Id<std.mem.DefaultAllocator.default> {
+            deliver_domain_alloc<pa>(FreezeErr, self.try_unify_in(pool, left, right))
+        } else {
+            self.try_unify_in(pool, left, right)
+        }
+    }
+
+    pub fn try_unify_in(*self, pool: *SemanticPool<.A = P, .allocator = pa>, left: InferTermId, right: InferTermId) -> ![AllocErr, FreezeErr] bool
+    where
+        P :- Allocator,
+        quote pa: lift *P,
+        outcomes
+            modify(self, pool, A.as(Allocator).alloc_state_view(alloc), P.as(Allocator).alloc_state_view(pa))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.state_view(), pool.bindings_view(), .heap, .external)
+                and system(),
+    {
+        let mark = self.checkpoint();
+
+        -- A pre-existing cycle in an assigned meta could otherwise
+        -- regenerate the same equation indefinitely during projection.
+        if (self.term(left) matches .instantiate { ... }?) or (self.term(right) matches .instantiate { ... }?) {
+            let _ = self.order(left, false, null)!;
+            let _ = self.order(right, false, null)!;
+        }
+        let context: ?*SemanticPool<.A = P, .allocator = pa> = pool;
+        let result = self.solve(left, right, context);
+        if not (result matches true!) {
+            self.rollback(mark);
+        }
+        result
     }
 
     pub fn unify(*self, left: InferTermId, right: InferTermId) -> !DecideAllocErr(alloc) !FreezeErr bool
@@ -190,7 +267,8 @@ impl:walk InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote
                 and system(),
     {
         let mark = self.checkpoint();
-        let result = self.solve(left, right);
+        let absent: ?*SemanticPool<.A = A, .allocator = alloc> = null;
+        let result = self.solve(left, right, absent);
         if not (result matches true!) {
             self.rollback(mark);
         }
