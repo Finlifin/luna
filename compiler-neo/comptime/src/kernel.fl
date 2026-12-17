@@ -123,6 +123,24 @@ impl Vm {
         values
     }
 
+    -- The head is part of type identity. Applying a normal form never
+    -- loads its executable body. Only the evaluated arguments are frozen.
+    fn application(*self, f: Frame, i: Inst, tail: Slice<u32>) -> !ComptimeErr ComptimeVal {
+        return error ComptimeErr.InvalidBody while i.ty != TermId.TY_TYPE or tail.len() % 2usize != 0usize;
+        let head = if i.op == RawOp.APPLY_NORMAL_FORM.raw { self.callable(f, i)! } else { DeclId.new(i.x).ok_or(ComptimeErr.InvalidBody)! }
+        let pool = self.pool.*;
+        var args = Vec<TermId>.new();
+        for j in 0usize..tail.len() / 2usize {
+            let v = self.get(f, tail[j * 2usize].*)!;
+            let domain = TermId.from_raw(tail[j * 2usize + 1usize].*).ok_or(ComptimeErr.InvalidBody)!;
+            let value = self.arena.freeze_to_term(pool, v, domain)!;
+            return error ComptimeErr.InvalidValue while domain == TermId.TY_TYPE and pool.sort(value) != .ty;
+            args.push(value);
+        }
+        let kind = if i.op == RawOp.NOMINAL_TYPE.raw { RawTermTag.NOMINAL } else { RawTermTag.NORMAL_FORM_TYPE }
+        ComptimeVal.from_term_id(pool.application(kind, head, args.as_slice()))
+    }
+
     fn callable(*self, f: Frame, inst: Inst) -> !ComptimeErr DeclId {
         if inst.op == RawOp.CALL_TRAIT_WITNESS.raw {
             let decl? = DeclId.new(inst.x) else { return error ComptimeErr.InvalidBody; }
@@ -132,10 +150,14 @@ impl Vm {
         if v.as_term_id() is id? do {
             let tag = self.pool.*.tag_of(id);
             if tag == RawTermTag.VAL_FN_NULLARY {
-                return DeclId.new(self.pool.*.data_of(id)).unwrap();
+                return DeclId.new(self.pool.*.data_of(id)).ok_or(ComptimeErr.InvalidValue);
             }
             if tag == RawTermTag.VAL_FN {
-                return DeclId.new(self.pool.*.extra_word(id, 0usize).unwrap()).unwrap();
+                if inst.op == RawOp.APPLY_NORMAL_FORM.raw {
+                    return error ComptimeErr.UnsupportedOp while self.pool.*.extra_word(id, 1usize) != 0u32;
+                }
+                let raw = self.pool.*.extra_word(id, 0usize).ok_or(ComptimeErr.InvalidValue)!;
+                return DeclId.new(raw).ok_or(ComptimeErr.InvalidValue);
             }
         }
         let obj = self.arena.row(v)!;
@@ -237,6 +259,7 @@ impl Vm {
             20u8 => self.error_result(f, i, tail),
             233u8 or 234u8 => self.error_test(f, i),
             18u8 or 31u8 or 45u8..=55u8 or 127u8..=129u8 or 158u8..=160u8 => self.collection(f, i, tail),
+            112u8 or 115u8 or 116u8 => self.application(f, i, tail),
             118u8..=126u8 or 130u8..=132u8 or 134u8 or 137u8 => self.reflect(f, i, tail)#,
             140u8 or 141u8 => self.diagnostic(f, i, tail)#,
             142u8 or 143u8 => self.build(f, i, tail)#,

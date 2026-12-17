@@ -545,3 +545,67 @@ test direct_and_bytecode_debit_the_shared_budget_on_success_and_error {
     std.panic.assert_eq(a.max_steps, 0u64);
     std.panic.assert_eq(b.max_steps, 0u64);
 }
+
+fn application_body(op: RawOp, head: DeclId) -> BodyIr<> {
+    var b = builder();
+    let t = ty(TermId.TY_TYPE);
+    let element = b.push_expr(RawOp.TYPE_VALUE, TermId.TY_U32.raw_u32().as(u64), t);
+    let value = b.push_expr(RawOp.LIT_U64, 17u64, ty(TermId.TY_USIZE));
+    let direct_head = BodyOperand.decl(head);
+    var extra = Vec<BodyOperand>.new();
+    extra.push(.word(0u32));
+    if op == RawOp.NOMINAL_TYPE {
+        extra.push(.word(0u32));
+        extra.push(.word(0u32));
+        extra.push(.word(0u32));
+    }
+    if op == RawOp.APPLY_NORMAL_FORM {
+        extra.push(.word(0u32));
+    }
+    extra.push(.word(2u32));
+    extra.push(.word(0u32));
+    extra.push(.expr(element));
+    extra.push(.word(0u32));
+    extra.push(.expr(value));
+    let operand = if op == RawOp.APPLY_NORMAL_FORM {
+        BodyOperand.expr(b.push_expr(RawOp.FUNCTION, head.raw_u32().as(u64), ty(TermId.TY_ANY)))
+    } else {
+        direct_head
+    }
+    let root = b.packet_expr(op, operand, extra.as_slice(), t).unwrap();
+    b.finish(root).unwrap()
+}
+
+test computed_types_retain_the_head_and_ordinary_value_arguments_in_both_tiers {
+    var pool = SemanticPool<>.new();
+    let budget = VmBudget.default_budget();
+    let head = DeclId.new(8u32).unwrap();
+    let nominal = application_body(RawOp.NOMINAL_TYPE, head);
+    let nf = application_body(RawOp.NORMAL_FORM_TYPE, head);
+    let applied = application_body(RawOp.APPLY_NORMAL_FORM, head);
+    let number = pool.alloc_term(luna_pool.RawTermTag.VAL_INT, 17u32);
+    let values = [TermId.TY_U32, number];
+    let expected = pool.application(luna_pool.RawTermTag.NORMAL_FORM_TYPE, head, values.as_slice());
+    let concrete = pool.application(luna_pool.RawTermTag.NOMINAL, head, values.as_slice());
+    std.panic.assert(expected != TermId.TY_U32 and expected != concrete);
+    for i in 0usize..2usize {
+        std.panic.assert_eq(eval(pool.ref, nf.ref, i == 1usize, budget).unwrap(), expected);
+        std.panic.assert_eq(eval(pool.ref, applied.ref, i == 1usize, budget).unwrap(), expected);
+        std.panic.assert_eq(eval(pool.ref, nominal.ref, i == 1usize, budget).unwrap(), concrete);
+    }
+}
+
+test application_rejects_values_masquerading_as_types {
+    var pool = SemanticPool<>.new();
+    let budget = VmBudget.default_budget();
+    let t = ty(TermId.TY_TYPE);
+    var b = builder();
+    let literal = b.push_expr(RawOp.LIT_U64, 2u64, t);
+    let head = BodyOperand.decl(DeclId.new(6u32).unwrap());
+    let fields = [BodyOperand.word(0u32), .word(1u32), .word(0u32), .expr(literal)];
+    let root = b.packet_expr(RawOp.NORMAL_FORM_TYPE, head, fields.as_slice(), t).unwrap();
+    let bad = b.finish(root).unwrap();
+    for i in 0usize..2usize {
+        std.panic.assert(eval(pool.ref, bad.ref, i == 1usize, budget) matches error ComptimeErr.InvalidValue);
+    }
+}

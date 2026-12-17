@@ -94,6 +94,26 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
                     tail.push(child);
                 }
             },
+            112u8 or 115u8 or 116u8 => {
+                if op == RawOp.APPLY_NORMAL_FORM.raw {
+                    self.visit(x)#!;
+                }
+
+                -- Resolved arguments are values in source evaluation order.
+                -- Keep their domains so freezing preserves non-type arguments.
+                var cursor = start;
+                while cursor < inputs.end_usize() {
+                    return error ComptimeErr.UnsupportedOp while self.extra(cursor)! != 0u32;
+                    let reg = self.extra(cursor + 1usize)!;
+                    let child = ExprId.new(reg).ok_or(ComptimeErr.InvalidBody)!;
+                    let domain = self.body.*.ty_of(child).ok_or(ComptimeErr.InvalidBody)!;
+                    return error ComptimeErr.EscapingReference while domain.has_runtime_env();
+                    self.visit(reg)#!;
+                    tail.push(reg);
+                    tail.push(domain.core.raw_u32());
+                    cursor += 2usize;
+                }
+            },
             137u8 => {
                 self.visit(x)#!;
                 self.visit(y)#!;

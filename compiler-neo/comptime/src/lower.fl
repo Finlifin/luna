@@ -289,6 +289,26 @@ fn lower(b: *BodyIr<.A = A, .allocator = a>, id: ExprId) -> !ComptimeErr Step wh
                     i.x = left.raw_u32();
                     i.y = right.raw_u32();
                 },
+                .nominal { decl, flags, preparations, bindings, order, arguments, body } => {
+                    return error ComptimeErr.UnsupportedOp while op != RawOp.NOMINAL_TYPE
+                        or flags != 0u32
+                        or body.is_some()
+                        or preparations.len != 0u32
+                        or bindings.len != 0u32
+                        or order.len != 0u32;
+                    i.x = decl.raw_u32();
+                    args = arguments;
+                },
+                .normal_form { head, has_plan, arguments } => {
+                    return error ComptimeErr.UnsupportedOp while has_plan;
+                    i.x = head.raw_u32();
+                    args = arguments;
+                },
+                .apply { callee, has_plan, inputs, arguments } => {
+                    return error ComptimeErr.UnsupportedOp while has_plan or inputs.len != 0u32;
+                    i.x = callee.raw_u32();
+                    args = arguments;
+                },
                 _ => return error ComptimeErr.UnsupportedOp,
             },
         _ => return error ComptimeErr.UnsupportedOp,
