@@ -51,3 +51,30 @@ test named_and_anonymous_spread_respect_field_identity {
     let dup = program("fn run() -> u32 { let a = { x: 1u32 }; let b = { ...a, x: 2u32 }; b.x }", code.ref);
     std.panic.assert(dup matches error ElabErr.InvalidExpression);
 }
+
+test index_store_preserves_mutability_and_single_evaluation {
+    var code = 0u16;
+    let b =
+        program(
+            "pub const Array: pure comptime fn<T: Type, N: usize> -> Type = .Array'builtin; fn next() -> usize { 0 } fn run() -> u32 { var a=[1u32,2u32]; a[next()] += 2; a[1] = a[0]; a[1] }",
+            code.ref,
+            .builtin_protocols = true,
+        )
+            .unwrap();
+    std.panic.assert(contains(b.ref, RawOp.ASSIGN_INDEX));
+    let ops = b.ops_slice();
+    var count = 0usize;
+    for i in 0usize..ops.len() {
+        if ops[i].* == RawOp.CALL_SIMPLE {
+            count += 1usize;
+        }
+    }
+    std.panic.assert_eq(count, 1usize);
+    let bad =
+        program(
+            "pub const Array: pure comptime fn<T: Type, N: usize> -> Type = .Array'builtin; fn run() -> u32 { let a=[1u32]; a[0] = 3; a[0] }",
+            code.ref,
+            .builtin_protocols = true,
+        );
+    std.panic.assert(bad matches error ElabErr.InvalidExpression);
+}

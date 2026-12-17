@@ -1,6 +1,7 @@
+use expr_values.Field;
 use exprs.{Expressions, ty}
 use literals.{int_info, is_float}
-use luna_body_ir.{ExprId, RawOp, pack2, pack_sub}
+use luna_body_ir.{BodyOperand, ExprId, RawOp, pack2, pack_sub}
 use luna_fcu.Fcu;
 use luna_hir.{HirExprTag, HirNode}
 use luna_pool.{RawTermTag, TermId, TypeRef}
@@ -101,7 +102,41 @@ impl:operators Expressions<fc> where quote fc: *Fcu {
         self.emit(n, op, value.raw_u32().as(u64), t)
     }
 
+    fn assign_index(*self, n: HirNode, tag: HirExprTag) -> !ElabErr ExprId {
+        let place = self.node(self.child(n, 0usize)!);
+        return error ElabErr.InvalidCall while place.children.len != 2u32;
+        var path = Vec<Field>.new();
+        let (slot, t) = self.place_root(self.child(place, 0usize)!, path.ref)!;
+        return error ElabErr.Unsupported while not path.is_empty();
+        let shape = self.shape(t)!;
+        let item = shape.element.ok_or(ElabErr.InvalidType)!;
+        var at = self.check(self.child(place, 1usize)!, ty(TermId.TY_USIZE))!;
+        if self.unit.*.body.body.op_of(at) == RawOp.LIT_U64 {
+            let offset = self.unit.*.body.body.raw_data_of(at).unwrap();
+            return error ElabErr.InvalidExpression while offset >= shape.len.as(u64);
+        }
+        var steps = Vec<ExprId>.new();
+        var prior: ?ExprId = null;
+        if tag == .assign_op {
+            at = self.materialize(place, at, steps.ref)!;
+            let base = self.unit.*.body.local_read(slot, .span = place.span)! {
+                _ => return error ElabErr.InvalidExpression,
+            }
+            prior = self.emit(place, RawOp.INDEX, pack2(base.raw_u32(), at.raw_u32()), item);
+        }
+        var value = self.check(self.child(n, 1usize)!, item)!;
+        if prior is prev? do {
+            value = self.apply_binary(n, prev, value)!;
+        }
+        let operands = [BodyOperand.expr(at), BodyOperand.expr(value)];
+        let store = self.packet(n, RawOp.ASSIGN_INDEX, .local(slot), operands.as_slice(), ty(TermId.TY_VOID))!;
+        self.finish_steps(n, steps.as_slice(), store)
+    }
+
     fn assign(*self, n: HirNode, tag: HirExprTag) -> !ElabErr ExprId {
+        if self.kind(self.child(n, 0usize)!) == .index_expr {
+            return self.assign_index(n, tag);
+        }
         if self.kind(self.child(n, 0usize)!) == .projection {
             return self.assign_place(n, tag);
         }
