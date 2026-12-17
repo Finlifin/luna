@@ -1,0 +1,86 @@
+{-
+    Deterministic graph dump. Each node references only earlier rows.
+    Escaped symbols belong to the shared interner. The file and source
+    map may be released before the dump is produced.
+-}
+use builtin.fmt.{ByteWriter, Debug}
+use graph.{HirNode, HirNodeId}
+use ir.FileHir;
+use luna_base.StringPool;
+use std.mem.Allocator;
+use std.prelude.*;
+
+fn field(out: *W, key: str, value: str) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    out.write_str(" (")!;
+    out.write_str(key)!;
+    out.write_str(" ")!;
+    value.write_debug(out)!;
+    out.write_str(")")
+}
+
+pub fn dump_hir_sexpr(
+    hir: *FileHir<.A = A, .allocator = alloc>,
+    strings: *StringPool<.A = SA, .allocator = salloc>,
+    out: *W,
+) -> !W.as(ByteWriter).Err void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    SA: Type,
+    requires SA :- Allocator,
+    quote salloc: lift *SA,
+    W: Type,
+    requires W :- ByteWriter,
+{
+    out.write_str("(file-hir")!;
+    for i in 0usize..hir.node_count() {
+        let id = HirNodeId.new(i).unwrap();
+        let node = hir.node(id).unwrap();
+        out.write_str(" (")!;
+        out.write_str(hir.kind_name(id))!;
+        out.write_str(" ")!;
+        i.write_debug(out)!;
+        if node.name is name? do {
+            field(out, "name", strings.get(name).unwrap_or(""))!;
+        }
+        if node.token is key? do {
+            field(out, "token", strings.get(key).unwrap_or(""))!;
+        }
+        if node.flags != 0u16 {
+            out.write_str(" (flags ")!;
+            node.flags.write_debug(out)!;
+            out.write_str(")")!;
+        }
+        if node.element is .item(item) do {
+            let owner = hir.owner(item).unwrap();
+            field(out, "visibility", owner.visibility'tag_name)!;
+            if owner.is_transparent_body {
+                out.write_str(" (transparent)")!;
+            }
+            if owner.body is body? do {
+                out.write_str(" (body ")!;
+                body.index().write_debug(out)!;
+                out.write_str(")")!;
+            }
+        }
+        if node.view is view? do {
+            if view.called {
+                out.write_str(" (called)")!;
+            }
+            if view.output.is_some() {
+                out.write_str(" (explicit-output)")!;
+            }
+        }
+        if not node.children.is_empty() {
+            out.write_str(" (children")!;
+            for j in 0usize..node.children.len_usize() {
+                out.write_str(" ")!;
+                hir.edge(node.children, j).unwrap().index().write_debug(out)!;
+            }
+            out.write_str(")")!;
+        }
+        out.write_str(")")!;
+    }
+    out.write_str(")")
+}

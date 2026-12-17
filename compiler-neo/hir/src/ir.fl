@@ -10,6 +10,7 @@
       `tag'intrinsic(args).as(T)` 的显式输出类型在 lowering 时保持邻接融合。
     - 分离 Stage-5 `header_hash` 与 `body_hash` 并在 `is_transparent_body` 标记不透明/透明体分流。
 -}
+use graph.{HirNode, HirNodeId}
 use luna_base.{DeclId, Digest128, ExtraSlice, FnModifiers, ItemRelSpan, ModuleId, PackageId, SymId, Visibility}
 use soa_kit.{SoaRecord, SoaVec}
 use source_map.FileId;
@@ -134,6 +135,18 @@ pub enum HirItemTag {
     const_def,
     static_def,
     predicate_def,
+    fn_template,
+    test_template,
+    test_def,
+    nf_head,
+    extend_def,
+    impl_trait_def,
+    extend_trait_def,
+    mod_decl,
+    axiom_def,
+    macro_def,
+    macro_use,
+    macro_call,
 }
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for HirItemTag;
@@ -144,6 +157,7 @@ pub enum HirExprTag {
     -- Bindings & paths
     path,
     resolved_def,
+    resolved_module,
     resolved_local,
     resolved_param,
     resolved_clause_param,
@@ -229,6 +243,24 @@ pub enum HirExprTag {
     -- Take view & attributes
     take_view,
     attributed,
+    symbol,
+    wildcard,
+    interpolated,
+    str_concat,
+    itself_expr,
+    async_block,
+    atomic_block,
+    post_lambda,
+    matches_expr,
+    opt_handle,
+    var_stmt,
+    const_stmt,
+    ty_forall,
+    ty_for,
+    ty_exists,
+    code_subst,
+    token_buffer,
+    macro_call,
 }
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for HirExprTag;
@@ -262,6 +294,12 @@ pub enum HirPatTag {
     bitvec_pat,
     async_pat,
     code_splice,
+    symbol,
+    list_rest,
+    struct_rest,
+    property,
+    as_bind,
+    expr_as,
 }
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for HirPatTag;
@@ -269,6 +307,8 @@ derive Clone, Copy, Eq, Ord, Hash, Debug for HirPatTag;
 pub struct HirOwnerRecord {
     pub decl_id: DeclId,
     pub item_id: HirItemId,
+    pub node: HirNodeId,
+    pub body: ?HirNodeId,
     pub item_tag: HirItemTag,
     pub name: SymId,
     pub module: ModuleId,
@@ -305,9 +345,13 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
+    impl use @graph.node_access;
+
     pub pkg: PackageId,
     pub file: FileId,
     pub module: ModuleId,
+    root: ?HirNodeId,
+    nodes: Vec<HirNode, .A = A, .allocator = allocator>,
     owners: Vec<HirOwnerRecord, .A = A, .allocator = allocator>,
     exprs: SoaVec<HirExprRow, .A = A, .allocator = allocator>,
     pats: SoaVec<HirPatRow, .A = A, .allocator = allocator>,
@@ -335,6 +379,8 @@ where
             pkg: pkg,
             file: file,
             module: module,
+            root: null,
+            nodes: Vec<HirNode, .A = A, .allocator = alloc>.new(),
             owners: Vec<HirOwnerRecord, .A = A, .allocator = alloc>.new(),
             exprs: SoaVec<HirExprRow, .A = A, .allocator = alloc>.new(),
             pats: SoaVec<HirPatRow, .A = A, .allocator = alloc>.new(),
@@ -382,5 +428,27 @@ where
                 and system(),
     {
         deliver_alloc<alloc>(self.try_push_expr(tag, data, span))
+    }
+}
+
+impl HirTakeViewKind {
+    -- Stable packed payload consumed by HirExprView. Independent of the
+    -- host enum layout and the order in which this enum is extended.
+    pub pure fn code(self) -> u8 {
+        self match {
+            .builtin_sym => 0u8,
+            .take_old => 1u8,
+            .take_cell => 2u8,
+            .take_ref_cell => 3u8,
+            .take_tuple_enumerate => 4u8,
+            .take_tuple_indexed => 5u8,
+            .take_intrinsic => 6u8,
+            .take_attribute => 7u8,
+            .take_tag_name => 8u8,
+            .take_bitvec => 9u8,
+            .type_of => 10u8,
+            .multi_deref => 11u8,
+            .dst_deref => 12u8,
+        }
     }
 }

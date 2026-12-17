@@ -1,0 +1,123 @@
+{-
+    A file owns a postorder stream of typed links. Expression and pattern
+    dispatch stay in SoA hot columns. Ordered edges, spelling and source
+    metadata are cold. No link retains the syntax tree or a source pointer.
+-}
+use ir.{FileHir, HirExprId, HirItemId, HirOwnerRecord, HirPatId, HirPatTag, HirTakeViewKind}
+use luna_base.{ExtraSlice, ItemRelSpan, SymId}
+use std.mem.Allocator;
+use std.prelude.*;
+
+pub struct HirNodeId {
+    raw: u32,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for HirNodeId;
+
+unsafe impl OptionCase for HirNodeId {
+    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+    unsafe fn option_case_null() -> Self = HirNodeId { raw: u32.MAX }
+}
+
+impl HirNodeId {
+    pub pure fn new(index: usize) -> ?Self {
+        return null while index >= u32.MAX.as(usize);
+        Self { raw: index.as(u32) }
+    }
+
+    pub pure fn index(self) -> usize = self.raw.as(usize);
+    pub pure fn raw_u32(self) -> u32 = self.raw;
+}
+
+pub enum HirClauseTag {
+    requires_clause,
+    ensures_clause,
+    outcomes_clause,
+    outcome_case,
+    clause_parameter,
+    parameter,
+    field,
+    enum_variant,
+    union_variant,
+    match_arm,
+    arm_import,
+    cond_arm,
+    catch_arm,
+    property,
+    configuration,
+    import_path,
+    named_argument,
+    expand_argument,
+    attribute,
+    buffer_token,
+    buffer_dollar,
+    buffer_interp,
+}
+
+derive Clone, Copy, Eq, Debug for HirClauseTag;
+
+pub enum HirElement {
+    file_scope,
+    item(HirItemId),
+    expr(HirExprId),
+    pattern(HirPatId),
+    clause(HirClauseTag),
+}
+
+derive Clone, Copy, Eq, Debug for HirElement;
+
+pub struct HirTakeView {
+    pub kind: HirTakeViewKind,
+    pub operand: HirExprId,
+    pub called: bool,
+    pub output: ?HirExprId,
+}
+
+derive Clone, Copy, Eq, Debug for HirTakeView;
+
+pub struct HirNode {
+    pub element: HirElement,
+    pub children: ExtraSlice,
+    pub name: ?SymId,
+    pub token: ?SymId,
+    pub flags: u16,
+    pub view: ?HirTakeView,
+    pub span: ItemRelSpan,
+}
+
+derive Clone, Copy, Eq, Debug for HirNode;
+
+impl:node_access FileHir<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn root_id(*self) -> ?HirNodeId = self.root.*;
+    pub fn node_count(*self) -> usize = self.nodes.len();
+    pub fn node(*self, id: HirNodeId) -> ?HirNode = self.nodes.get(id.index());
+    pub fn owner(*self, id: HirItemId) -> ?HirOwnerRecord = self.owners.get(id.index());
+    pub fn pat_count(*self) -> usize = self.pats.len();
+    pub fn pat_tag(*self, id: HirPatId) -> ?HirPatTag = self.pats.col_get(.tag, id.index());
+    pub fn pat_span(*self, id: HirPatId) -> ?ItemRelSpan = self.pat_spans.get(id.index());
+    pub fn expr_span(*self, id: HirExprId) -> ?ItemRelSpan = self.expr_spans.get(id.index());
+
+    pub fn child(*self, id: HirNodeId, index: usize) -> ?HirNodeId {
+        let node = self.node(id)?;
+        self.edge(node.children, index)
+    }
+
+    pub fn edge(*self, range: ExtraSlice, index: usize) -> ?HirNodeId {
+        return null while index >= range.len_usize();
+        HirNodeId.new(self.extra.get(range.start_usize() + index)?.as(usize))
+    }
+
+    pub fn kind_name(*self, id: HirNodeId) -> str {
+        let node? = self.node(id) else { return "invalid"; }
+        if node.view is view? do {
+            return view.kind'tag_name;
+        }
+        node.element match {
+            .file_scope => "file_hir",
+            .item(item) => self.owner(item).unwrap().item_tag'tag_name,
+            .expr(e) => self.expr_tag(e).unwrap()'tag_name,
+            .pattern(p) => self.pat_tag(p).unwrap()'tag_name,
+            .clause(c) => c'tag_name,
+        }
+    }
+}

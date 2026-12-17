@@ -1,0 +1,411 @@
+{-
+    Exercise the public front-end pipeline on one immutable source
+    snapshot. The HIR must remain usable after the source and AST drop.
+-}
+use display.dump_hir_sexpr;
+use graph.{HirElement, HirNodeId}
+use ir.{FileHir, HirExprTag, HirItemTag, HirOwnerRecord, HirTakeViewKind}
+use lower.lower_file_to_hir;
+use luna_base.{PackageId, StringPool, SymId, Visibility, emit_diag}
+use luna_lex.{LexErr, TokenStream, tokenize_file}
+use luna_resolve.{ResolvedPackageSet, resolve_file}
+use luna_syntax.{AstTree, parse_file}
+use source_map.{FileId, SourceMap}
+use std.prelude.*;
+
+fn scan(strings: *StringPool<>) -> !LexErr TokenStream<map, file> where quote map: *SourceMap, quote file: FileId {
+    tokenize_file<map, file>(strings)# {
+        emit_diag(_) => std.panic.panic("unexpected lexical error"),
+    }
+}
+
+fn parse(tokens: *TokenStream<map, file>, strings: *StringPool<>) -> AstTree<map, file> where quote map: *SourceMap, quote file: FileId {
+    parse_file(tokens, strings)# {
+        emit_diag(_) => std.panic.panic("unexpected syntax error"),
+    }
+}
+
+fn resolve(ast: *AstTree<map, file>, strings: *StringPool<>, pkg: PackageId) -> ResolvedPackageSet<> where quote map: *SourceMap, quote file: FileId {
+    let root = strings.intern("dump")! {
+        _ => std.panic.panic("package"),
+    }
+    let result = resolve_file(ast, strings, pkg, root)# {
+        emit_diag(d) => std.panic.assert_eq(d.code.number, 4005u16),
+    }
+    result! {
+        _ => std.panic.panic("unexpected resolution error"),
+    }
+}
+
+fn reduce_file(ast: *AstTree<map, file>, strings: *StringPool<>, failures: *usize) -> FileHir<> where quote map: *SourceMap, quote file: FileId {
+    let pkg = PackageId.new(0u16).unwrap();
+    var scope = resolve(ast, strings, pkg);
+    let module = scope.tree.module_for_file(file).unwrap();
+    lower_file_to_hir(ast, scope.ref, strings, pkg, module)# {
+        emit_diag(_) => {
+            failures.* += 1usize;
+        },
+    }
+}
+
+fn build(text: str, strings: *StringPool<>, .expected: usize = 0usize) -> FileHir<> {
+    var map = SourceMap<>.new();
+    let file = map.add("dump.fl", text)! {
+        _ => std.panic.panic("map"),
+    }
+    var tokens = scan<map.ref, file>(strings)! {
+        _ => std.panic.panic("lex"),
+    }
+    var tree = parse(tokens.ref, strings);
+    var failures = 0usize;
+    let hir = reduce_file(tree.ref, strings, failures.ref);
+    std.panic.assert_eq(failures, expected);
+    hir
+}
+
+fn dump(hir: *FileHir<>, strings: *StringPool<>) -> String<> {
+    var out = String<>.new();
+    dump_hir_sexpr(hir, strings, out.ref)! {
+        _ => std.panic.panic("dump"),
+    }
+    out
+}
+
+test single_owner {
+    var strings = StringPool<>.new();
+    let hir = build("pub fn inc(x: u32) -> u32 { (x + 1u32) }", strings.ref);
+    std.panic.assert_eq(hir.owner_count(), 1usize);
+    let owner = hir.owners_slice()[0usize].*;
+    std.panic.assert_eq(owner.item_tag, HirItemTag.fn_def);
+    std.panic.assert_eq(owner.visibility, Visibility.public);
+    std.panic.assert(not owner.is_transparent_body);
+    std.panic.assert(owner.body.is_some());
+    let out = dump(hir.ref, strings.ref);
+    std.panic.assert(out.as_str().contains("(resolved_param "));
+    std.panic.assert(out.as_str().contains("(binary "));
+}
+
+use views.HirExprView;
+
+fn view_count(hir: *FileHir<>, kind: HirTakeViewKind) -> usize {
+    var seen = 0usize;
+    for i in 0usize..hir.node_count() {
+        let node = hir.node(HirNodeId.new(i).unwrap()).unwrap();
+        let view? = node.view else { continue; }
+        continue while view.kind != kind;
+        let .expr(expr) = node.element else { std.panic.panic("expected view expression"); }
+        let handle = HirExprView<hir> { id: expr }
+        std.panic.assert_eq(hir.expr_tag(expr), HirExprTag.take_view);
+        std.panic.assert_eq(handle.variant_pattern_view_tag(), views.HirExprViewTag.take_view);
+        let .take_view { kind_raw, operand } = handle else { std.panic.panic("view payload"); }
+        std.panic.assert_eq(kind_raw, kind.code());
+        std.panic.assert_eq(operand, view.operand);
+        seen += 1usize;
+    }
+    seen
+}
+
+test dedicated_view_kinds {
+    var pool = StringPool<>.new();
+    let source =
+        "fn sample(x: T) { (x'old, x'cell, x'refcell, x'refcell(0..3), x'tuple_enumerate, x'tuple_indexed, "
+        "x'attribute, x'tag_name, x'bitvec'type, x'multi_deref, x'dst_deref) }";
+    let hir = build(source, pool.ref);
+    let kinds =
+        [
+            HirTakeViewKind.take_old,
+            HirTakeViewKind.take_cell,
+            HirTakeViewKind.take_tuple_enumerate,
+            HirTakeViewKind.take_tuple_indexed,
+            HirTakeViewKind.take_attribute,
+            HirTakeViewKind.take_tag_name,
+            HirTakeViewKind.take_bitvec,
+            HirTakeViewKind.type_of,
+            HirTakeViewKind.multi_deref,
+            HirTakeViewKind.dst_deref,
+        ];
+    for i in 0usize..kinds.as_slice().len() {
+        std.panic.assert_eq(view_count(hir.ref, kinds[i].*), 1usize);
+    }
+    std.panic.assert_eq(view_count(hir.ref, .take_ref_cell), 2usize);
+}
+
+fn read(path: str) -> String<> {
+    std.fs.read_to_string(path)! {
+        _ => std.panic.panic("read source"),
+    }
+}
+
+test sysroot_view_kinds {
+    var pool = StringPool<>.new();
+    let bindings = read("library/builtin/primitives.fl");
+    let hir = build(bindings.as_str(), pool.ref);
+    std.panic.assert(view_count(hir.ref, .builtin_sym) > 0usize);
+    let controls = read("library/builtin/control.fl");
+    let native = build(controls.as_str(), pool.ref);
+    std.panic.assert(view_count(native.ref, .take_intrinsic) >= 2usize);
+    var outputs = 0usize;
+    for i in 0usize..native.node_count() {
+        let node = native.node(HirNodeId.new(i).unwrap()).unwrap();
+        let view? = node.view else { continue; }
+        continue while view.kind != HirTakeViewKind.take_intrinsic;
+        std.panic.assert(view.called);
+        let result? = view.output else { continue; }
+        let last = native.edge(node.children, node.children.len_usize() - 1usize).unwrap();
+        std.panic.assert_eq(native.node(last).unwrap().element, HirElement.expr(result));
+        outputs += 1usize;
+    }
+    std.panic.assert(outputs >= 2usize);
+}
+
+test invalid_views_recover {
+    var pool = StringPool<>.new();
+    let hir = build("fn f(x: T) { x'unknown; x'refcell(0, 1); x'old }", pool.ref, .expected = 2usize);
+    std.panic.assert_eq(view_count(hir.ref, .take_old), 1usize);
+}
+
+fn owner_for(text: str, name: str) -> HirOwnerRecord {
+    var pool = StringPool<>.new();
+    let hir = build(text, pool.ref);
+    let key = pool.lookup(name).unwrap();
+    for i in 0usize..hir.owner_count() {
+        let owner = hir.owners_slice()[i].*;
+        return owner while owner.name == key;
+    }
+    std.panic.panic("owner not found")
+}
+
+test stable_definition_identity {
+    let a = owner_for("mod values { pub struct A {} pub struct B {} } use values.A as First; pub fn f(x: First) -> First { x }", "f");
+    let b = owner_for("use values.A as Second; mod values { pub struct B {} pub struct A {} } pub fn f(x: Second) -> Second { (x) }", "f");
+    let c = owner_for("mod values { pub struct A {} pub struct B {} } use values.B as First; pub fn f(x: First) -> First { x }", "f");
+    std.panic.assert_eq(a.header_hash, b.header_hash);
+    std.panic.assert_eq(a.body_hash, b.body_hash);
+    std.panic.assert(a.header_hash != c.header_hash);
+}
+
+test early_cutoff {
+    let a = owner_for("pub fn f() -> u32 { 1u32 }", "f");
+    let b = owner_for("-- comment\npub fn f() -> u32 { 2u32 }", "f");
+    let generic = owner_for("pub fn f(x: T) -> T where T { x }", "f");
+    let ct = owner_for("pub pure comptime fn f() -> u32 { 2u32 }", "f");
+    std.panic.assert_eq(a.header_hash, b.header_hash);
+    std.panic.assert(a.body_hash != b.body_hash);
+    std.panic.assert(not b.is_transparent_body);
+    std.panic.assert(ct.is_transparent_body and generic.is_transparent_body);
+    std.panic.assert(ct.modifiers.is_pure and ct.modifiers.is_comptime);
+}
+
+test owner_metadata {
+    var pool = StringPool<>.new();
+    let hir = build("^attrs.compilation.cold pub impl:show X { .field true, pub fn f(x: T) -> T { x } } derive:copy Clone for X;", pool.ref);
+    std.panic.assert_eq(hir.owner_count(), 3usize);
+    let method = hir.owners_slice()[0usize].*;
+    let container = hir.owners_slice()[1usize].*;
+    let derived = hir.owners_slice()[2usize].*;
+    std.panic.assert_eq(method.lexical_parent.unwrap(), container.decl_id);
+    std.panic.assert_eq(container.named_impl_or_derive, pool.lookup("show"));
+    std.panic.assert_eq(derived.named_impl_or_derive, pool.lookup("copy"));
+    std.panic.assert_eq(container.attrs.len, 1u32);
+    std.panic.assert_eq(container.configs.len, 1u32);
+    std.panic.assert_eq(container.visibility, Visibility.public);
+}
+
+{-
+    Project the Stage-0 dump of compiler-neo/base/src/errors.fl onto
+    source-owned rows. The package's synthetic "dump" owner is a module
+    wrapper, represented here by the file root.
+-}
+test stage_zero_owner_projection {
+    var pool = StringPool<>.new();
+    let text = read("compiler-neo/base/src/errors.fl");
+    let hir = build(text.as_str(), pool.ref);
+    let root = hir.root_id().unwrap();
+    let kinds =
+        [
+            HirItemTag.use_stmt,
+            HirItemTag.use_stmt,
+            HirItemTag.enum_def,
+            HirItemTag.derive_def,
+            HirItemTag.enum_def,
+            HirItemTag.derive_def,
+            HirItemTag.fn_def,
+        ];
+    let names = ["", "", "BudgetErr", "", "BaseErr", "", "deliver_domain_alloc"];
+    std.panic.assert_eq(hir.node(root).unwrap().children.len_usize(), kinds.as_slice().len());
+    for i in 0usize..kinds.as_slice().len() {
+        let node = hir.child(root, i).unwrap();
+        let .item(item) = hir.node(node).unwrap().element else { std.panic.panic("expected declaration"); }
+        let owner = hir.owner(item).unwrap();
+        std.panic.assert_eq(owner.item_tag, kinds[i].*);
+        std.panic.assert_eq(owner.node, node);
+        std.panic.assert(owner.lexical_parent.is_none());
+        std.panic.assert_eq(owner.module, hir.module);
+        if not names[i].*.is_empty() {
+            std.panic.assert_eq(pool.get(owner.name).unwrap(), names[i].*);
+        }
+        if owner.item_tag == HirItemTag.fn_def {
+            std.panic.assert_eq(hir.kind_name(owner.body.unwrap()), "block_expr");
+        }
+    }
+    let first = dump(hir.ref, pool.ref);
+    let second = dump(hir.ref, pool.ref);
+    std.panic.assert_eq(first.as_str(), second.as_str());
+}
+
+use std.mem.{Allocator, ArenaAllocator, DecideAllocErr}
+
+fn in_arena(
+    tree: *AstTree<map, file>,
+    strings: *StringPool<>,
+) -> !DecideAllocErr(
+    alloc,
+) FileHir<.A = A, .allocator = alloc> where quote map: *SourceMap, quote file: FileId, A :- Allocator, quote alloc: lift *A {
+    let pkg = PackageId.new(0u16).unwrap();
+    var scope = resolve(tree, strings, pkg);
+    let module = scope.tree.module_for_file(file).unwrap();
+    lower_file_to_hir<map, file, .A = A, .allocator = alloc>(tree, scope.ref, strings, pkg, module)# {
+        emit_diag(_) => std.panic.panic("unexpected HIR diagnostic"),
+    }
+}
+
+test arena_and_escaping {
+    var map = SourceMap<>.new();
+    let file = map.add("dump.fl", "const MSG = \"中\\\"()\\n\";")! {
+        _ => std.panic.panic("map"),
+    }
+    var strings = StringPool<>.new();
+    var tokens = scan<map.ref, file>(strings.ref)! {
+        _ => std.panic.panic("lex"),
+    }
+    var tree = parse(tokens.ref, strings.ref);
+    var arena = ArenaAllocator<>.new();
+    let hir = in_arena<map.ref, file, ArenaAllocator<>, arena.ref>(tree.ref, strings.ref)! {
+        _ => std.panic.panic("allocation"),
+    }
+    var out = String<>.new();
+    dump_hir_sexpr(hir.ref, strings.ref, out.ref)! {
+        _ => std.panic.panic("dump"),
+    }
+    std.panic.assert(out.as_str().contains("\\\"中"));
+    std.panic.assert(out.as_str().contains("()\\\\n"));
+}
+
+test lexical_scopes_and_views {
+    var pool = StringPool<>.new();
+    let source =
+        "pub fn sum(x: T) -> T where T { let y = x; let x = y; "
+        "for a in x { a; } if y is b? do { b; } else { x; } "
+        "x match { c if c > y => c + y, _ => y, } }";
+    let hir = build(source, pool.ref);
+    let mutables = ["a", "b", "c"];
+    var found = [0usize, 0usize, 0usize];
+    var binary = 0usize;
+    var params = 0usize;
+    var clauses = 0usize;
+    for i in 0usize..hir.node_count() {
+        let node = hir.node(HirNodeId.new(i).unwrap()).unwrap();
+        let .expr(expr) = node.element else { continue; }
+        let handle = HirExprView<hir.ref> { id: expr }
+        if handle is .binary { kind, children } do {
+            std.panic.assert_eq(kind, HirExprTag.binary);
+            std.panic.assert_eq(hir.edge(children, 0usize), hir.edge(node.children, 0usize));
+            std.panic.assert_eq(children.len, 2u32);
+            binary += 1usize;
+        }
+        let .local { kind, slot } = handle else { continue; }
+        if kind == HirExprTag.resolved_param {
+            params += 1usize;
+        }
+        if kind == HirExprTag.resolved_clause_param {
+            clauses += 1usize;
+        }
+        continue while kind != HirExprTag.resolved_local;
+        std.panic.assert(slot >= 2u32);
+        for j in 0usize..3usize {
+            if node.name == pool.lookup(mutables[j].*) {
+                found[j].* += 1usize;
+            }
+        }
+    }
+    std.panic.assert_eq(found[0usize].*, 1usize);
+    std.panic.assert_eq(found[1usize].*, 1usize);
+    std.panic.assert_eq(found[2usize].*, 2usize);
+    std.panic.assert_eq(params, 1usize);
+    std.panic.assert_eq(clauses, 2usize);
+    std.panic.assert_eq(binary, 2usize);
+}
+
+test semantic_hash_boundaries {
+    let upper = owner_for("pub fn f() -> T { ..1 }", "f");
+    let lower = owner_for("pub fn f() -> T { 1.. }", "f");
+    let full = owner_for("pub fn f() -> T { 1..2 }", "f");
+    let inclusive = owner_for("pub fn f() -> T { 1..=2 }", "f");
+    std.panic.assert(upper.body_hash != lower.body_hash);
+    std.panic.assert(full.body_hash != inclusive.body_hash);
+    let module = owner_for("mod values { pub struct A {} } use values as left; pub fn f(x: left.A) -> left.A { x }", "f");
+    let alias = owner_for("mod values { pub struct A {} } use values as right; pub fn f(x: right.A) -> right.A { x }", "f");
+    std.panic.assert_eq(module.header_hash, alias.header_hash);
+    let a = owner_for("mod m { pub fn a() {} pub fn b() {} }", "m");
+    let b = owner_for("mod m { pub fn b() {} pub fn a() {} }", "m");
+    std.panic.assert_eq(a.header_hash, b.header_hash);
+    let concrete = owner_for("private fn f() -> T { 1 }", "f");
+    let inferred = owner_for("private fn f() { 1 }", "f");
+    std.panic.assert(not concrete.is_transparent_body);
+    std.panic.assert(inferred.is_transparent_body);
+}
+
+test qualified_references {
+    let alias = owner_for("mod values { pub struct A {} } use values.A as Value; pub fn f(x: Value) -> Value { x }", "f");
+    let path = owner_for("mod values { pub struct A {} } pub fn f(x: values.A) -> values.A { x }", "f");
+    std.panic.assert_eq(alias.header_hash, path.header_hash);
+    var pool = StringPool<>.new();
+    let rejected = build("mod values { private struct A {} } pub fn f() { values.A }", pool.ref, .expected = 1usize);
+    let out = dump(rejected.ref, pool.ref);
+    std.panic.assert(out.as_str().contains("(invalid "));
+}
+
+test clause_and_layout_hashes {
+    let plain = owner_for("pub fn f(x: T) -> T { x }", "f");
+    let staged = owner_for("pub fn f(comptime x: T) -> T { x }", "f");
+    std.panic.assert(plain.header_hash != staged.header_hash);
+    std.panic.assert(staged.is_transparent_body);
+    let a = owner_for("pub struct S { pub left: T, right: T, }", "S");
+    let b = owner_for("pub struct S { right: T, pub left: T, }", "S");
+    let c = owner_for("pub struct S { left: T, right: T, }", "S");
+    std.panic.assert(a.header_hash != b.header_hash);
+    std.panic.assert(a.header_hash != c.header_hash);
+}
+
+test import_order_and_target {
+    let a = owner_for("mod values { pub struct A {} pub struct B {} } use values.{A as First, B}", "");
+    let b = owner_for("mod values { pub struct A {} pub struct B {} } use values.{B, A as Second}", "");
+    let c = owner_for("mod values { pub struct A {} pub struct B {} } use values.*;", "");
+    std.panic.assert_eq(a.header_hash, b.header_hash);
+    std.panic.assert(a.header_hash != c.header_hash);
+}
+
+test only_adjacent_intrinsics_fuse {
+    var pool = StringPool<>.new();
+    let text = "fn f(x: T) { tag'intrinsic(x).as(T); (tag'intrinsic(x)).as(T); tag'intrinsic(x) }";
+    let hir = build(text, pool.ref);
+    var calls = 0usize;
+    var explicit = 0usize;
+    var casts = 0usize;
+    for i in 0usize..hir.node_count() {
+        let id = HirNodeId.new(i).unwrap();
+        if hir.kind_name(id) == "cast_expr" {
+            casts += 1usize;
+        }
+        let view? = hir.node(id).unwrap().view else { continue; }
+        std.panic.assert_eq(view.kind, HirTakeViewKind.take_intrinsic);
+        std.panic.assert(view.called);
+        calls += 1usize;
+        if view.output.is_some() {
+            explicit += 1usize;
+        }
+    }
+    std.panic.assert_eq(calls, 3usize);
+    std.panic.assert_eq(explicit, 1usize);
+    std.panic.assert_eq(casts, 1usize);
+}

@@ -2,13 +2,19 @@
     `luna_hir.views` — `HirExprView<hir>` 的 `StableVariantPatternView` 零拷贝模式解构视图。
 -}
 use ir.{FileHir, HirExprId, HirExprTag, HirTakeViewKind}
-use luna_base.DeclId;
+use luna_base.{DeclId, ExtraSlice, SymId}
 use std.prelude.*;
 
 pub enum HirExprViewTag {
     invalid,
     resolved_def,
     take_view,
+    path,
+    local,
+    call,
+    binary,
+    literal,
+    block,
     other,
 }
 
@@ -21,11 +27,28 @@ pub struct HirTakeViewData {
 
 derive Clone, Copy, Eq, Debug for HirTakeViewData;
 
+pub struct HirExprFamily {
+    pub kind: HirExprTag,
+    pub children: ExtraSlice,
+}
+
+derive Clone, Copy, Eq, Debug for HirExprFamily;
+
+pub struct HirLocalRef {
+    pub kind: HirExprTag,
+    pub slot: u32,
+}
+
+derive Clone, Copy, Eq, Debug for HirLocalRef;
+
 pub pure comptime fn HirExprViewPayload(tag: Symbol) -> Type {
     tag match {
         .invalid => void,
         .resolved_def => DeclId,
         .take_view => HirTakeViewData,
+        .path => SymId,
+        .local => HirLocalRef,
+        .call or .binary or .literal or .block => HirExprFamily,
         .other => HirExprTag,
         _ => NoReturn,
     }
@@ -51,6 +74,12 @@ impl VariantPatternView for HirExprView<hir> where quote hir: *FileHir {
             .invalid => .invalid,
             .resolved_def => .resolved_def,
             .take_view => .take_view,
+            .path => .path,
+            .resolved_param or .resolved_local or .resolved_clause_param => .local,
+            .call or .ext_call or .nf_call or .index_expr => .call,
+            .binary => .binary,
+            .lit or .lit_conv => .literal,
+            .block_expr or .unsafe_block or .async_block or .atomic_block or .comptime_block => .block,
             _ => .other,
         }
     }
@@ -63,6 +92,17 @@ impl VariantPatternView for HirExprView<hir> where quote hir: *FileHir {
             tag
                 == .take_view =>
                 HirTakeViewData { kind_raw: bits'bitvec[0..8].as(u8), operand: HirExprId.new(bits'bitvec[32..64].as(u32)).unwrap_or(self.id.*) },
+            tag == .path => SymId.new(bits.as(u32)).unwrap(),
+            tag == .local => HirLocalRef { kind: hir.expr_tag(self.id.*).unwrap(), slot: bits.as(u32) },
+            tag == .call
+                or tag == .binary
+                or tag == .literal
+                or tag
+                    == .block =>
+                HirExprFamily {
+                    kind: hir.expr_tag(self.id.*).unwrap(),
+                    children: ExtraSlice.new(bits'bitvec[0..32].as(u32), bits'bitvec[32..64].as(u32)).unwrap(),
+                },
             tag == .other => hir.expr_tag(self.id.*).unwrap_or(HirExprTag.invalid),
             else => builtin.control.runtime_abort(),
         }

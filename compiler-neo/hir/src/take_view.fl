@@ -1,0 +1,94 @@
+{-
+    Inspect only adjacent postfix operations. A direct intrinsic call
+    owns its arguments and optional explicit result. Any intervening
+    grouping or projection ends the fusion. Arity errors are recoverable.
+-}
+use ir.HirTakeViewKind;
+use lower.Builder;
+use luna_syntax.{AstId, AstTag}
+use source_map.{FileId, SourceMap}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+struct ViewPlan {
+    kind: HirTakeViewKind,
+    operand: AstId,
+    call: ?AstId,
+    output: ?AstId,
+}
+
+derive Clone, Copy for ViewPlan;
+
+pure fn kind_of(text: str) -> ?HirTakeViewKind {
+    text match {
+        "builtin" => .builtin_sym,
+        "old" => .take_old,
+        "cell" => .take_cell,
+        "refcell" => .take_ref_cell,
+        "tuple_enumerate" => .take_tuple_enumerate,
+        "tuple_indexed" => .take_tuple_indexed,
+        "intrinsic" => .take_intrinsic,
+        "attribute" => .take_attribute,
+        "tag_name" => .take_tag_name,
+        "bitvec" => .take_bitvec,
+        "type" => .type_of,
+        "multi_deref" => .multi_deref,
+        "dst_deref" => .dst_deref,
+        _ => null,
+    }
+}
+
+impl:view_plans Builder<A, alloc, map, file, AA, aalloc, RA, ralloc, SA, salloc>
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    quote map: *SourceMap,
+    quote file: FileId,
+    AA :- Allocator,
+    quote aalloc: lift *AA,
+    RA :- Allocator,
+    quote ralloc: lift *RA,
+    SA :- Allocator,
+    quote salloc: lift *SA,
+{
+    fn view_plan(*self, node: AstId) -> ?ViewPlan {
+        let ast = self.ast.*;
+        let cast = ast.tag(node) == AstTag.expr_type_cast;
+        let target = if cast { ast.child(node, 0usize)? } else { node }
+        let called = ast.tag(target) == AstTag.expr_call;
+        return null while cast and not called;
+        let view = if called { ast.child(target, 0usize)? } else { target }
+        return null while ast.tag(view) != AstTag.expr_take_view;
+        let text = ast.token_text(ast.focus_token(view)?)?;
+        let kind = kind_of(text)?;
+        return null while cast and kind != HirTakeViewKind.take_intrinsic;
+        return null while called and kind != HirTakeViewKind.take_intrinsic and kind != HirTakeViewKind.take_ref_cell;
+        ViewPlan {
+            kind: kind,
+            operand: ast.child(view, 0usize)?,
+            call: if called { target } else { null },
+            output: if cast { ast.child(node, 1usize) } else { null },
+        }
+    }
+
+    fn nth_child(*self, node: AstId, plan: ?ViewPlan, i: usize) -> ?AstId {
+        let view? = plan else { return self.ast.*.child(node, i); }
+        return view.operand while i == 0usize;
+        let call = view.call?;
+        return view.output while i == self.ast.*.child_count(call);
+        self.ast.*.child(call, i)
+    }
+
+    fn check_view(*self, plan: ViewPlan, node: AstId) -> !AllocErr void {
+        let ast = self.ast.*;
+        if plan.kind == HirTakeViewKind.builtin_sym and ast.tag(plan.operand) != AstTag.expr_symbol {
+            return self.complain(node, "expected a symbol before 'builtin");
+        }
+        return while plan.kind != HirTakeViewKind.take_ref_cell;
+        let call? = plan.call else { return; }
+        let arg? = ast.child(call, 1usize) else { return; }
+        if ast.child_count(call) != 2usize or (ast.tag(arg) matches .aux_opt_arg? or .aux_expand_arg?) {
+            self.complain(node, "'refcell expects at most one positional index or range")!;
+        }
+    }
+}

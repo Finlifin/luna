@@ -1,0 +1,153 @@
+{-
+    Translate declarations and imports. Owner identity comes from
+    resolution, including declarations with no directly exported name.
+-}
+use ir.HirItemTag;
+use luna_lex.{TokenId, TokenKind}
+use luna_syntax.{AstId, AstTag}
+use std.prelude.*;
+
+pure fn item_kind(tag: AstTag, body: bool) -> ?HirItemTag {
+    tag match {
+        .item_fn if body => .fn_def,
+        .item_fn => .fn_decl,
+        .item_nf_head => .nf_head,
+        .item_effect => .effect_def,
+        .item_effect_enum => .effect_group,
+        .item_struct => .struct_def,
+        .item_enum => .enum_def,
+        .item_union => .union_def,
+        .item_trait => .trait_def,
+        .item_assoc => .assoc_decl,
+        .item_impl => .impl_def,
+        .item_impl_trait => .impl_trait_def,
+        .item_extend => .extend_def,
+        .item_extend_trait => .extend_trait_def,
+        .item_derive => .derive_def,
+        .item_deriver => .deriver_def,
+        .item_case => .case_def,
+        .item_typealias => .typealias_def,
+        .item_newtype => .newtype_def,
+        .item_const => .const_def,
+        .item_static => .static_def,
+        .item_mod => .mod_def,
+        .item_mod_stmt => .mod_decl,
+        .item_use => .use_stmt,
+        .item_impl_use => .impl_use_stmt,
+        .item_test => .test_def,
+        .item_fn_template => .fn_template,
+        .item_test_template => .test_template,
+        .item_fn_template_inst => .fn_template_inst,
+        .item_test_template_inst => .test_template_inst,
+        .item_predicate => .predicate_def,
+        .item_axiom => .axiom_def,
+        .item_macro_define => .macro_def,
+        .item_macro_use => .macro_use,
+        .item_macro_call => .macro_call,
+        _ => null,
+    }
+}
+
+use graph.{HirClauseTag, HirElement, HirNodeId}
+use ir.{HirItemId, HirOwnerRecord}
+use lower.{Builder, Frame}
+use luna_base.{Digest128, ExtraSlice, SymId, Visibility}
+use source_map.{FileId, SourceMap}
+use std.mem.{AllocErr, Allocator}
+
+impl:owners Builder<A, alloc, map, file, AA, aalloc, RA, ralloc, SA, salloc>
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    quote map: *SourceMap,
+    quote file: FileId,
+    AA :- Allocator,
+    quote aalloc: lift *AA,
+    RA :- Allocator,
+    quote ralloc: lift *RA,
+    SA :- Allocator,
+    quote salloc: lift *SA,
+{
+    fn owner_edges(*self, range: ExtraSlice, filter: HirClauseTag) -> !AllocErr ExtraSlice {
+        let start = self.hir.*.extra.len();
+        for i in 0usize..range.len_usize() {
+            let child = self.hir.*.edge(range, i).unwrap();
+            let node = self.hir.*.node(child).unwrap();
+            continue while node.element != HirElement.clause(filter);
+            return error AllocErr.OutOfMemory while self.hir.*.extra.len() >= u32.MAX.as(usize);
+            self.hir.*.extra.try_push(child.raw_u32())!;
+        }
+        ExtraSlice.new(start.as(u32), (self.hir.*.extra.len() - start).as(u32)).unwrap()
+    }
+
+    fn infers_signature(*self, id: AstId) -> bool {
+        let ast = self.ast.*;
+        let body = ast.body(id);
+        var result = false;
+        for i in 0usize..ast.child_count(id) {
+            let child = ast.child(id, i).unwrap();
+            continue while body == child;
+            if ast.tag(child) == AstTag.param_node {
+                return true while ast.child_count(child) == 0usize;
+            }
+            let first = ast.first_token(child).unwrap();
+            continue while first.index() == 0usize;
+            let before = TokenId.new(first.raw_u32() - 1u32).unwrap();
+            if ast.token_kind(before) == TokenKind.punct_arrow {
+                result = true;
+            }
+        }
+        not result
+    }
+
+    fn add_owner(*self, frame: Frame, kind: HirItemTag, id: HirNodeId, children: ExtraSlice) -> !AllocErr HirItemId {
+        let ast = self.ast.*;
+        let item? = HirItemId.new(self.hir.*.owners.len().as(u32)) else { return error AllocErr.OutOfMemory; }
+        let key = ast.symbol(frame.node);
+        let named = kind match {
+            .impl_def or .impl_trait_def or .derive_def => key,
+            _ => null,
+        }
+        let flags = ast.fn_modifiers(frame.node);
+        let vis = ast.visibility(frame.node);
+        let body = if ast.body(frame.node).is_some() and not children.is_empty() {
+            self.hir.*.edge(children, children.len_usize() - 1usize)
+        } else {
+            null
+        }
+        let transparent = kind match {
+            .fn_def
+            or .test_def
+            or .case_def => flags.is_transparent_body() or frame.generic or (vis != Visibility.public and self.infers_signature(frame.node)),
+            .fn_decl => flags.is_transparent_body() or frame.generic,
+            _ => body.is_some(),
+        }
+        let attrs = self.owner_edges(children, .attribute)!;
+        let configs = self.owner_edges(children, .configuration)!;
+        self
+            .hir
+            .*
+            .owners
+            .try_push(
+                HirOwnerRecord {
+                    decl_id: frame.decl.unwrap(),
+                    item_id: item,
+                    item_tag: kind,
+                    node: id,
+                    body: body,
+                    name: key.unwrap_or(SymId.EMPTY),
+                    module: frame.module,
+                    lexical_parent: frame.parent,
+                    visibility: vis,
+                    modifiers: flags,
+                    named_impl_or_derive: named,
+                    is_transparent_body: transparent,
+                    header_hash: Digest128.ZERO,
+                    body_hash: Digest128.ZERO,
+                    attrs: attrs,
+                    configs: configs,
+                },
+            )!;
+        item
+    }
+}

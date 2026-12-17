@@ -1,7 +1,6 @@
 {-
     `luna_hir.lower` — 单文件 AST -> FileHir 降级、Stage-5 双 HIR Hash 与上下文无关 S-expr 导出。
 -}
-use builtin.fmt.ByteWriter;
 use ir.FileHir;
 use luna_base.{ModuleId, PackageId, StringPool, emit_diag}
 use luna_resolve.ResolvedPackageSet;
@@ -10,7 +9,14 @@ use source_map.{FileId, SourceMap}
 use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
 
--- TODO(luna-impl): 将单个 AstTree 降级为扁平 SoA FileHir（13 种 Take View 专用节点 + 融合 intrinsic .as(T)）
+use graph.HirNodeId;
+use ir.HirExprTag;
+use lower_item.item_kind;
+use luna_base.{BaseErr, CompilerDiag, DeclId, DiagCode, DiagSpan, Digest128, ExtraSlice, ItemRelSpan, SymId}
+use luna_syntax.{AstId, AstTag}
+use std.mem.{AllocErr, deliver_alloc}
+use take_view.ViewPlan;
+
 pub fn lower_file_to_hir(
     ast: *AstTree<map, file, .A = AA, .allocator = aalloc>,
     resolved: *ResolvedPackageSet<.A = RA, .allocator = ralloc>,
@@ -34,32 +40,225 @@ where
     requires SA :- Allocator,
     quote salloc: lift *SA,
 {
-    let _ = ast;
-    let _ = resolved;
-    let _ = strings;
-    let _ = pkg;
-    let _ = module;
-    builtin.control.runtime_abort()
+    var hir = FileHir<.A = A, .allocator = allocator>.new(pkg, file, module);
+    deliver_alloc<allocator>(lower_into(hir.ref, ast, resolved, strings)#)!;
+    hir
 }
 
--- TODO(luna-impl): 输出上下文无关的确定性 HIR S-expression（对拍 `luna dump --emit hir`）
-pub fn dump_hir_sexpr(
-    hir: *FileHir<.A = A, .allocator = alloc>,
+fn lower_into(
+    hir: *FileHir<.A = A, .allocator = allocator>,
+    ast: *AstTree<map, file, .A = AA, .allocator = aalloc>,
+    resolved: *ResolvedPackageSet<.A = RA, .allocator = ralloc>,
     strings: *StringPool<.A = SA, .allocator = salloc>,
-    out: *W,
-) -> !W.as(ByteWriter).Err void
+) -> #emit_diag !AllocErr void
 where
+    quote map: *SourceMap,
+    quote file: FileId,
     A: Type,
     requires A :- Allocator,
-    quote alloc: lift *A,
+    quote allocator: lift *A,
+    AA: Type,
+    requires AA :- Allocator,
+    quote aalloc: lift *AA,
+    RA: Type,
+    requires RA :- Allocator,
+    quote ralloc: lift *RA,
     SA: Type,
     requires SA :- Allocator,
     quote salloc: lift *SA,
-    W: Type,
-    requires W :- ByteWriter,
 {
-    let _ = hir;
-    let _ = strings;
-    let _ = out;
-    builtin.control.runtime_abort()
+    var builder = Builder<A, allocator, map, file, AA, aalloc, RA, ralloc, SA, salloc> {
+        ast: ast,
+        resolved: resolved,
+        strings: strings,
+        hir: hir,
+        pending: Vec<HirNodeId, .A = A, .allocator = allocator>.new(),
+        stack: Vec<Frame, .A = A, .allocator = allocator>.new(),
+        issues: Vec<CompilerDiag<>, .A = A, .allocator = allocator>.new(),
+        locals: Vec<Local, .A = A, .allocator = allocator>.new(),
+        digests: Vec<Digest128, .A = A, .allocator = allocator>.new(),
+        origin: 0u32,
+    }
+    builder.walk()!;
+    for issue in builder.issues {
+        emit_diag(issue)#;
+    }
+}
+
+struct Frame {
+    node: AstId,
+    tag: AstTag,
+    module: ModuleId,
+    scope: ModuleId,
+    parent: ?DeclId,
+    decl: ?DeclId,
+    view: ?ViewPlan,
+    next: usize,
+    start: usize,
+    saved: usize,
+    generic: bool,
+}
+
+derive Clone, Copy for Frame;
+
+struct Local {
+    name: SymId,
+    tag: HirExprTag,
+}
+
+derive Clone, Copy for Local;
+
+struct Builder
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    quote map: *SourceMap,
+    quote file: FileId,
+    AA :- Allocator,
+    quote aalloc: lift *AA,
+    RA :- Allocator,
+    quote ralloc: lift *RA,
+    SA :- Allocator,
+    quote salloc: lift *SA,
+{
+    impl use @take_view.view_plans;
+    impl use @lower_item.owners;
+    impl use @lower_clause.parameter_modes;
+    impl use @hash.hash_steps;
+    impl use @names.bindings;
+    impl use @materialize.lower_nodes;
+
+    ast: *AstTree<map, file, .A = AA, .allocator = aalloc>,
+    resolved: *ResolvedPackageSet<.A = RA, .allocator = ralloc>,
+    strings: *StringPool<.A = SA, .allocator = salloc>,
+    hir: *FileHir<.A = A, .allocator = alloc>,
+    pending: Vec<HirNodeId, .A = A, .allocator = alloc>,
+    stack: Vec<Frame, .A = A, .allocator = alloc>,
+    issues: Vec<CompilerDiag<>, .A = A, .allocator = alloc>,
+    locals: Vec<Local, .A = A, .allocator = alloc>,
+    digests: Vec<Digest128, .A = A, .allocator = alloc>,
+    origin: u32,
+}
+
+impl Builder<A, alloc, map, file, AA, aalloc, RA, ralloc, SA, salloc>
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    quote map: *SourceMap,
+    quote file: FileId,
+    AA :- Allocator,
+    quote aalloc: lift *AA,
+    RA :- Allocator,
+    quote ralloc: lift *RA,
+    SA :- Allocator,
+    quote salloc: lift *SA,
+{
+    fn complain(*self, node: AstId, message: str) -> !AllocErr void {
+        let span = self.ast.*.rel_span(node).unwrap_or(ItemRelSpan.SYNTHETIC);
+        let loc = DiagSpan.new(file, self.origin.*.saturating_add(span.rel_start), span.rel_len);
+        self.issues.try_push(CompilerDiag<>.new(DiagCode.new(3001u16), .error_sev, loc, message))
+    }
+
+    fn intern(*self, text: str) -> !AllocErr SymId {
+        self.strings.*.try_intern(text)! {
+            BaseErr.SymbolTableOverflow or BaseErr.InvalidUtf8Slice or BaseErr.BufferOverflow => return error AllocErr.OutOfMemory,
+        }
+    }
+
+    -- An explicit stack also handles left-associated chains whose AST
+    -- depth is independent of the parser's recursion budget.
+    fn walk(*self) -> !AllocErr void {
+        let root? = self.ast.*.root_id() else { return; }
+        self.enter(root, self.hir.*.module.*, null, false)!;
+        while self.stack.len() != 0usize {
+            let top = self.stack.len() - 1usize;
+            let frame = self.stack.get(top).unwrap();
+            if self.nth_child(frame.node, frame.view, frame.next) is child? do {
+                self.bind_for_child(frame)!;
+                self.stack[top].next.* += 1usize;
+                if frame.tag == AstTag.file_scope and frame.next < self.ast.*.top_levels().len() {
+                    self.origin.* = self.ast.*.top_levels()[frame.next].byte_start.*;
+                }
+                self.enter(child, frame.scope, frame.decl.or_opt(frame.parent), frame.generic)!;
+                continue;
+            }
+            self.stack.truncate(top);
+            self.leave(frame)!;
+        }
+        self.hir.*.root.* = self.pending.pop();
+    }
+
+    fn enter(*self, node: AstId, module: ModuleId, parent: ?DeclId, inherited: bool) -> !AllocErr void {
+        let ast = self.ast.*;
+        let tag = ast.tag(node).unwrap_or(AstTag.invalid);
+        let view = self.view_plan(node);
+        let saved = self.locals.len();
+        var scope = module;
+        var decl: ?DeclId = null;
+        var generic = inherited;
+        if item_kind(tag, ast.body(node).is_some()).is_some() {
+            decl = self.resolved.*.tree.decl_for_item(file, ast.first_token(node).unwrap());
+            if decl.is_none() {
+                self.complain(node, "declaration absent from the resolved source snapshot")!;
+            }
+            if tag == AstTag.item_mod {
+                scope = self.inner_module(node, module);
+            }
+        }
+        if view is plan? do {
+            self.check_view(plan, node)!;
+        }
+        if tag == AstTag.expr_take_view and view.is_none() {
+            self.complain(node, "unknown take view")!;
+        }
+        if decl.is_some() or tag == AstTag.expr_lambda or tag == AstTag.expr_ty_fn {
+            let polymorphic = self.bind_parameters(node)!;
+            generic = generic or polymorphic;
+        }
+        self
+            .stack
+            .try_push(
+                Frame {
+                    node: node,
+                    tag: tag,
+                    module: module,
+                    scope: scope,
+                    parent: parent,
+                    decl: decl,
+                    view: view,
+                    next: 0usize,
+                    start: self.pending.len(),
+                    saved: saved,
+                    generic: generic,
+                },
+            )
+    }
+
+    fn leave(*self, frame: Frame) -> !AllocErr void {
+        self.locals.truncate(frame.saved);
+        if frame.tag == AstTag.expr_paren or frame.tag == AstTag.pat_paren {
+            return while self.pending.len() == frame.start + 1usize;
+        }
+        let children = self.edges(frame.start)!;
+        let id? = HirNodeId.new(self.hir.*.nodes.len()) else { return error AllocErr.OutOfMemory; }
+        let node = self.materialize(frame, children, id)!;
+        self.hir.*.nodes.try_push(node)!;
+        self.digest(id, node)!;
+        self.pending.truncate(frame.start);
+        self.pending.try_push(id)!;
+        if frame.tag matches .expr_let or .expr_var or .expr_const_stmt or .expr_attributed {
+            self.bind_statement(id)!;
+        }
+    }
+
+    fn edges(*self, start: usize) -> !AllocErr ExtraSlice {
+        let count = self.pending.len() - start;
+        let offset = self.hir.*.extra.len();
+        return error AllocErr.OutOfMemory while count > u32.MAX.as(usize) - offset;
+        self.hir.*.extra.try_reserve(count)!;
+        for i in start..self.pending.len() {
+            self.hir.*.extra.try_push(self.pending.get(i).unwrap().raw_u32())!;
+        }
+        ExtraSlice.new(offset.as(u32), count.as(u32)).unwrap()
+    }
 }

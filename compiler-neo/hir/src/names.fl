@@ -1,0 +1,164 @@
+{-
+    Lexical binders shadow imported declarations. Introduce let bindings
+    only after their initializer. Leave unresolved, type-directed names
+    as paths rather than selecting a member by its spelling.
+-}
+use graph.{HirElement, HirNodeId}
+use ir.{HirExprId, HirExprTag, HirPatTag}
+use lower.{Builder, Frame, Local}
+use luna_base.{ModuleId, SymId}
+use luna_resolve.BindingTarget;
+use luna_syntax.{AstId, AstTag}
+use source_map.{FileId, SourceMap}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+impl:bindings Builder<A, alloc, map, file, AA, aalloc, RA, ralloc, SA, salloc>
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    quote map: *SourceMap,
+    quote file: FileId,
+    AA :- Allocator,
+    quote aalloc: lift *AA,
+    RA :- Allocator,
+    quote ralloc: lift *RA,
+    SA :- Allocator,
+    quote salloc: lift *SA,
+{
+    fn inner_module(*self, id: AstId, module: ModuleId) -> ModuleId {
+        let name? = self.ast.*.symbol(id) else { return module; }
+        let entry? = self.resolved.*.tree.local(module, name) else { return module; }
+        let .module_ref(child) = entry.target else { return module; }
+        child
+    }
+
+    fn bind_parameters(*self, node: AstId) -> !AllocErr bool {
+        let ast = self.ast.*;
+        var generic = false;
+        for i in 0usize..ast.child_count(node) {
+            let child = ast.child(node, i).unwrap();
+            let tag = ast.tag(child) match {
+                .clause_param? => HirExprTag.resolved_clause_param,
+                .param_node? => HirExprTag.resolved_param,
+                _ => continue,
+            }
+            let mode = self.parameter_mode(child);
+            generic = generic or tag == .resolved_clause_param or mode.is_comptime or mode.is_quote;
+            let name? = ast.symbol(child) else { continue; }
+            self.locals.try_push(Local { name: name, tag: tag })!;
+        }
+        generic
+    }
+
+    -- Guard expressions, sequential patterns and arm bodies see only
+    -- bindings established to their left. An else branch sees none.
+    fn bind_for_child(*self, frame: Frame) -> !AllocErr void {
+        let index = frame.next;
+        let slot = frame.tag match {
+            .aux_match_arm or .aux_catch_arm or .pat_guard or .pat_and_is or .pat_handler_bind if index == 1usize => 0usize,
+            .expr_for if index == 2usize => 0usize,
+            .expr_for if index == 3usize => 2usize,
+            .expr_if or .expr_while if index == 2usize => 1usize,
+            .expr_if if index == 3usize => {
+                self.locals.truncate(frame.saved);
+                return;
+            },
+            _ => return,
+        }
+        let id? = self.pending.get(frame.start + slot) else { return; }
+        self.bind_pattern(id)
+    }
+
+    fn bind_statement(*self, id: HirNodeId) -> !AllocErr void {
+        var current = id;
+        while true {
+            let node = self.hir.*.node(current).unwrap();
+            let .expr(e) = node.element else { return; }
+            return while node.children.is_empty();
+            self.hir.*.expr_tag(e) match {
+                .attributed? => current = self.hir.*.edge(node.children, node.children.len_usize() - 1usize).unwrap(),
+                .let_stmt? or .var_stmt? or .const_stmt? => return self.bind_pattern(self.hir.*.edge(node.children, 0usize).unwrap()),
+                _ => return,
+            }
+        }
+    }
+
+    fn bind_pattern(*self, id: HirNodeId) -> !AllocErr void {
+        let start = self.pending.len();
+        self.pending.try_push(id)!;
+        while self.pending.len() > start {
+            let node = self.hir.*.node(self.pending.pop().unwrap()).unwrap();
+            if node.element is .expr(expr) do {
+                if self.hir.*.expr_tag(expr) == HirExprTag.attributed and not node.children.is_empty() {
+                    self.pending.try_push(self.hir.*.edge(node.children, node.children.len_usize() - 1usize).unwrap())!;
+                }
+                continue;
+            }
+            let .pattern(pat) = node.element else { continue; }
+            let tag = self.hir.*.pat_tag(pat).unwrap();
+            if tag == HirPatTag.binding or tag == HirPatTag.as_bind {
+                let name? = node.name else { continue; }
+                self.locals.try_push(Local { name: name, tag: .resolved_local })!;
+            }
+            if tag == HirPatTag.or_pat {
+                if self.hir.*.edge(node.children, 0usize) is left? do {
+                    self.pending.try_push(left)!;
+                }
+                continue;
+            }
+            continue while tag == HirPatTag.not_pat;
+            let first = tag match {
+                .app_tuple or .app_struct or .nf_pat or .projection => 1usize,
+                _ => 0usize,
+            }
+            var i = node.children.len_usize();
+            while i > first {
+                i -= 1usize;
+                self.pending.try_push(self.hir.*.edge(node.children, i).unwrap())!;
+            }
+        }
+    }
+
+    fn reference(*self, frame: Frame, name: SymId) -> !AllocErr Tuple<HirExprTag, u64> {
+        var i = self.locals.len();
+        while i > 0usize {
+            i -= 1usize;
+            let local = self.locals.get(i).unwrap();
+            if local.name == name {
+                return (local.tag, i.as(u64));
+            }
+        }
+        self.static_name(frame, name, null)
+    }
+
+    fn qualifier(*self, id: HirExprId) -> ?ModuleId {
+        return null while self.hir.*.expr_tag(id) != HirExprTag.resolved_module;
+        ModuleId.new(self.hir.*.expr_raw_data(id)?.as(u32))
+    }
+
+    fn static_name(*self, frame: Frame, name: SymId, module: ?ModuleId) -> !AllocErr Tuple<HirExprTag, u64> {
+        let result = if module is scope? do {
+            self.resolved.*.tree.try_member(frame.module, scope, name)
+        } else {
+            self.resolved.*.tree.try_lookup(frame.module, name)
+        }
+        let target = result! {
+            AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+            AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+            _ => {
+                self.complain(frame.node, "ambiguous or inaccessible declaration")!;
+                return (HirExprTag.invalid, 0u64);
+            },
+        }
+        target match {
+            .module_ref(child)? => (HirExprTag.resolved_module, child.raw_u32().as(u64)),
+            .decl(decl)? or .named_impl(decl)? or .named_derive(decl)? or .macro_def(decl)? => (HirExprTag.resolved_def, decl.raw_u32().as(u64)),
+            _ if module.is_some() => {
+                self.complain(frame.node, "missing module member")!;
+                (HirExprTag.invalid, 0u64)
+            },
+            _ => (HirExprTag.path, name.raw_u32().as(u64)),
+        }
+    }
+}

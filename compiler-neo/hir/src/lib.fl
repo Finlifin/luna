@@ -1,8 +1,12 @@
 {-
     `luna_hir` — 单文件 SoA HIR 显式导出入口。
 -}
+pub use display.dump_hir_sexpr;
+pub use graph.{HirClauseTag, HirElement, HirNode, HirNodeId, HirTakeView}
 pub use ir.{FileHir, HirExprId, HirExprRow, HirExprTag, HirItemId, HirItemTag, HirOwnerRecord, HirPatId, HirPatRow, HirPatTag, HirTakeViewKind}
-pub use lower.{dump_hir_sexpr, lower_file_to_hir}
-pub use views.{HirExprView, HirExprViewPayload, HirExprViewTag, HirTakeViewData}
+pub use lower.lower_file_to_hir;
+pub use lower_clause.ParameterFlags;
+pub use views.{HirExprFamily, HirExprView, HirExprViewPayload, HirExprViewTag, HirLocalRef, HirTakeViewData}
 
+use regression;
 use tests;

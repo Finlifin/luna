@@ -1,0 +1,173 @@
+{-
+    Non-expression edges keep their semantic role. A named argument,
+    a declaration parameter and a record field remain distinct nodes.
+-}
+use graph.HirClauseTag;
+use luna_syntax.{AstId, AstTag}
+use std.prelude.*;
+
+pure fn clause_kind(tag: AstTag) -> ?HirClauseTag {
+    tag match {
+        .clause_requires => .requires_clause,
+        .clause_ensures => .ensures_clause,
+        .clause_outcomes => .outcomes_clause,
+        .clause_outcome_case => .outcome_case,
+        .clause_param => .clause_parameter,
+        .param_node => .parameter,
+        .aux_field_def => .field,
+        .aux_enum_variant => .enum_variant,
+        .aux_union_variant => .union_variant,
+        .aux_match_arm => .match_arm,
+        .aux_arm_import => .arm_import,
+        .aux_cond_arm => .cond_arm,
+        .aux_catch_arm => .catch_arm,
+        .aux_property => .property,
+        .aux_configuration => .configuration,
+        .aux_path => .import_path,
+        .aux_opt_arg => .named_argument,
+        .aux_expand_arg => .expand_argument,
+        .aux_attribute => .attribute,
+        .aux_buffer_token => .buffer_token,
+        .aux_buffer_dollar => .buffer_dollar,
+        .aux_buffer_interp => .buffer_interp,
+        _ => null,
+    }
+}
+
+use lower.{Builder, Frame}
+use luna_lex.{TokenId, TokenKind}
+use source_map.{FileId, SourceMap}
+use std.mem.{AllocErr, Allocator}
+
+^attrs.packed.bit
+pub struct ParameterFlags {
+    pub is_quote: bool,
+    pub is_comptime: bool,
+    pub is_implicit: bool,
+    pub is_catch: bool,
+    pub is_lambda: bool,
+    pub is_assoc: bool,
+    pub is_error: bool,
+    pub is_optional: bool,
+    pub is_variadic: bool,
+    pub by_pointer: bool,
+    pub trait_bound: bool,
+    reserved: u5,
+}
+
+impl:parameter_modes Builder<A, alloc, map, file, AA, aalloc, RA, ralloc, SA, salloc>
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    quote map: *SourceMap,
+    quote file: FileId,
+    AA :- Allocator,
+    quote aalloc: lift *AA,
+    RA :- Allocator,
+    quote ralloc: lift *RA,
+    SA :- Allocator,
+    quote salloc: lift *SA,
+{
+    fn flags(*self, frame: Frame) -> !AllocErr u16 {
+        let ast = self.ast.*;
+        if frame.tag == AstTag.expr_ty_fn or frame.decl.is_some() {
+            return ast.fn_modifiers(frame.node).to_u16();
+        }
+        frame.tag match {
+            .expr_range or .pat_range => self.range_flags(frame.node),
+            .param_node or .clause_param => {
+                let mode = self.parameter_mode(frame.node);
+                mode'bitvec.as(u16)
+            },
+            .aux_field_def
+            or .aux_union_variant =>
+                ast.visibility(frame.node) match {
+                    .public => 1u16,
+                    .private_vis => 2u16,
+                    .package => 0u16,
+                },
+            .aux_enum_variant => self.variant_shape(frame.node),
+            .expr_block
+            or .expr_do_block
+            or .expr_comptime_block
+            or .expr_unsafe_block
+            or .expr_async_block
+            or .expr_atomic_block => self.trailing_semi(frame.node),
+            _ => 0u16,
+        }
+    }
+
+    fn variant_shape(*self, id: AstId) -> u16 {
+        let name? = self.ast.*.focus_token(id) else { return 0u16; }
+        let suffix? = TokenId.new(name.raw_u32() + 1u32) else { return 0u16; }
+        self.ast.*.token_kind(suffix) match {
+            .punct_dot? => 1u16,
+            .punct_lbrace? => 2u16,
+            .punct_lparen? => 3u16,
+            .punct_colon? => 4u16,
+            .punct_eq? => 5u16,
+            _ => 0u16,
+        }
+    }
+
+    fn trailing_semi(*self, id: AstId) -> u16 {
+        let end? = self.ast.*.last_token(id) else { return 0u16; }
+        return 0u16 while end.index() == 0usize;
+        let token = TokenId.new(end.raw_u32() - 1u32).unwrap();
+        (self.ast.*.token_kind(token) == TokenKind.punct_semi).select(1u16, 0u16)
+    }
+
+    -- Bit 0 indicates a lower endpoint. Bit 1 includes the upper
+    -- endpoint. An absent upper endpoint follows from the edge count.
+    fn range_flags(*self, id: AstId) -> u16 {
+        let ast = self.ast.*;
+        let first = ast.first_token(id).unwrap();
+        let child? = ast.child(id, 0usize) else { return 0u16; }
+        let lower = ast.first_token(child) == first;
+        let dot = if lower { ast.last_token(child).unwrap().raw_u32() + 1u32 } else { first.raw_u32() }
+        let upper? = TokenId.new(dot + 2u32) else { return 0u16; }
+        let inclusive = ast.token_kind(upper) == TokenKind.punct_eq;
+        lower.select(1u16, 0u16) + inclusive.select(2u16, 0u16)
+    }
+
+    fn parameter_mode(*self, id: AstId) -> ParameterFlags {
+        let ast = self.ast.*;
+        var mode = ParameterFlags {
+            is_quote: false,
+            is_comptime: false,
+            is_implicit: false,
+            is_catch: false,
+            is_lambda: false,
+            is_assoc: false,
+            is_error: false,
+            is_optional: false,
+            is_variadic: false,
+            by_pointer: false,
+            trait_bound: false,
+            reserved: 0u5,
+        }
+        let focus? = ast.focus_token(id) else { return mode; }
+        let after? = TokenId.new(focus.raw_u32() + 1u32) else { return mode; }
+        mode.trait_bound = ast.token_kind(after) == TokenKind.punct_colon_minus;
+        let first = ast.first_token(id).unwrap().index();
+        for n in 0usize..focus.index() - first {
+            let token = TokenId.new((focus.index() - 1usize - n).as(u32)).unwrap();
+            ast.token_kind(token) match {
+                .kw_quote? => mode.is_quote = true,
+                .kw_comptime? => mode.is_comptime = true,
+                .kw_implicit? => mode.is_implicit = true,
+                .kw_catch? => mode.is_catch = true,
+                .kw_lambda? => mode.is_lambda = true,
+                .kw_assoc? => mode.is_assoc = true,
+                .kw_error? => mode.is_error = true,
+                .punct_dot? => {
+                    mode.is_variadic = mode.is_optional or mode.is_variadic;
+                    mode.is_optional = not mode.is_variadic;
+                },
+                .punct_star? => mode.by_pointer = true,
+                _ => break,
+            }
+        }
+        mode
+    }
+}

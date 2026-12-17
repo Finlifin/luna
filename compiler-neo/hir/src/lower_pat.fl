@@ -1,0 +1,46 @@
+{-
+    Preserve the phase and shape of pattern operations. The graph stores
+    child order for guards, projections, ranges and sequential bindings.
+    Match compilation and exhaustiveness are later responsibilities.
+-}
+use ir.HirPatTag;
+use luna_syntax.AstTag;
+use std.prelude.*;
+
+pure fn pattern_kind(tag: AstTag) -> ?HirPatTag {
+    tag match {
+        .pat_wild => .wild,
+        .pat_ident => .binding,
+        .pat_lit => .const_pat,
+        .pat_symbol => .symbol,
+        .pat_tuple => .tuple_pat,
+        .pat_list => .list_pat,
+        .pat_list_rest => .list_rest,
+        .pat_struct => .struct_pat,
+        .pat_struct_rest => .struct_rest,
+        .pat_app => .app_tuple,
+        .pat_ext_app => .app_struct,
+        .pat_nf_app => .nf_pat,
+        .pat_opt_some => .opt_some,
+        .pat_opt_null => .opt_null,
+        .pat_err_ok => .err_ok,
+        .pat_err_err => .err_err,
+        .pat_or => .or_pat,
+        .pat_concat => .concat_pat,
+        .pat_range => .range_pat,
+        .pat_guard => .guard_pat,
+        .pat_and_is => .then_pat,
+        .pat_as_bind => .as_bind,
+        .pat_handler_bind => .handler_bind,
+        .pat_ref => .ref_pat,
+        .pat_not => .not_pat,
+        .pat_bitvec => .bitvec_pat,
+        .pat_async => .async_pat,
+        .pat_type_bind => .typed_pat,
+        .pat_splice => .code_splice,
+        .pat_expr_as => .expr_as,
+        .pat_projection => .projection,
+        .pat_property => .property,
+        _ => null,
+    }
+}

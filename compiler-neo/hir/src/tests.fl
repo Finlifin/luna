@@ -21,7 +21,7 @@ test hir_ids_and_variant_view {
         .resolved_def(d) => d == target_decl,
         .take_view { kind_raw: _, operand: _ } => false,
         .invalid => false,
-        .other(_) => false,
+        .path(_) or .local(_) or .call(_) or .binary(_) or .literal(_) or .block(_) or .other(_) => false,
     }
     std.panic.assert(ok);
 }

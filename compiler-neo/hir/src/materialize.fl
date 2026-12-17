@@ -1,0 +1,172 @@
+{-
+    A reduction produces one graph node, plus a typed hot row for an
+    expression or pattern. Intern spelling before releasing the syntax
+    snapshot. Invalid input still contributes a traversable error node.
+-}
+use graph.{HirElement, HirNode, HirNodeId, HirTakeView}
+use ir.{HirExprId, HirExprTag, HirPatId, HirPatRow, HirPatTag}
+use lower.{Builder, Frame}
+use lower_clause.clause_kind;
+use lower_expr.expression_kind;
+use lower_item.item_kind;
+use lower_pat.pattern_kind;
+use luna_base.{ExtraSlice, ItemRelSpan, SymId}
+use luna_lex.{TokenId, TokenKind}
+use luna_syntax.{AstId, AstTag}
+use source_map.{FileId, SourceMap}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+use take_view.ViewPlan;
+
+impl:lower_nodes Builder<A, alloc, map, file, AA, aalloc, RA, ralloc, SA, salloc>
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    quote map: *SourceMap,
+    quote file: FileId,
+    AA :- Allocator,
+    quote aalloc: lift *AA,
+    RA :- Allocator,
+    quote ralloc: lift *RA,
+    SA :- Allocator,
+    quote salloc: lift *SA,
+{
+    fn child_expr(*self, children: ExtraSlice, i: usize) -> ?HirExprId {
+        let child = self.hir.*.edge(children, i)?;
+        let .expr(expr) = self.hir.*.node(child)?.element else { return null; }
+        expr
+    }
+
+    fn fused(*self, plan: ViewPlan, children: ExtraSlice) -> ?HirTakeView {
+        let operand = self.child_expr(children, 0usize)?;
+        var output: ?HirExprId = null;
+        if plan.output.is_some() {
+            output = self.child_expr(children, children.len_usize() - 1usize)?;
+        }
+        HirTakeView { kind: plan.kind, operand: operand, called: plan.call.is_some(), output: output }
+    }
+
+    fn expression(*self, frame: Frame, node: HirNode) -> !AllocErr Tuple<HirExprTag, u64> {
+        if node.view is take? do {
+            let code = take.kind.code().as(u32);
+            return (HirExprTag.take_view, (take.operand.raw_u32()'bitvec ++ code'bitvec).as(u64));
+        }
+        if frame.tag == AstTag.expr_ident and node.name.is_some() {
+            if self.stack.last().is_some_and(|parent| parent.tag == AstTag.aux_path) {
+                return (HirExprTag.path, node.name.unwrap().raw_u32().as(u64));
+            }
+            return self.reference(frame, node.name.unwrap());
+        }
+        if frame.tag == AstTag.expr_projection and node.name.is_some() {
+            if self.child_expr(node.children, 0usize) is source? do {
+                if self.qualifier(source) is module? do {
+                    return self.static_name(frame, node.name.unwrap(), module);
+                }
+            }
+        }
+        let tag = frame.tag match {
+            .expr_lit if node.name.is_some() => HirExprTag.lit_conv,
+            .expr_ty_fn if self.normal_form(frame.node) => HirExprTag.ty_nf_fn,
+            _ => expression_kind(frame.tag),
+        }
+        let data = (node.children.len'bitvec ++ node.children.start'bitvec).as(u64);
+        (tag, data)
+    }
+
+    fn normal_form(*self, id: AstId) -> bool {
+        let focus? = self.ast.*.focus_token(id) else { return false; }
+        let next? = TokenId.new(focus.raw_u32() + 1u32) else { return false; }
+        self.ast.*.token_kind(next) == TokenKind.punct_lt
+    }
+
+    fn add_pattern(*self, kind: HirPatTag, node: HirNode) -> !AllocErr HirElement {
+        let pat? = HirPatId.new(self.hir.*.pats.len().as(u32)) else { return error AllocErr.OutOfMemory; }
+        let data = (node.children.len'bitvec ++ node.children.start'bitvec).as(u64);
+        self.hir.*.pats.try_push(HirPatRow { tag: kind, data: data })!;
+        self.hir.*.pat_spans.try_push(node.span)!;
+        HirElement.pattern(pat)
+    }
+
+    -- A path keeps its relative prefix and wildcard. Individual names
+    -- and a possible rename are separate edges of the import tree.
+    fn path_marks(*self, id: AstId) -> !AllocErr ?SymId {
+        let ast = self.ast.*;
+        var marks = String<.A = A, .allocator = alloc>.new();
+        let first = ast.first_token(id).unwrap();
+        let last = ast.last_token(id).unwrap();
+        for i in first.index()..=last.index() {
+            let tok = TokenId.new(i.as(u32)).unwrap();
+            ast.token_kind(tok) match {
+                .punct_dot? => marks.try_push_str(".")!,
+                .punct_at? => marks.try_push_str("@")!,
+                _ => break,
+            }
+        }
+        if ast.token_kind(last) == TokenKind.punct_star {
+            marks.try_push_str("*")!;
+        }
+        return null while marks.as_str().is_empty();
+        self.intern(marks.as_str())!
+    }
+
+    fn token(*self, frame: Frame) -> !AllocErr ?SymId {
+        let ast = self.ast.*;
+        if frame.tag == AstTag.aux_path {
+            return self.path_marks(frame.node);
+        }
+        let tok = frame.tag match {
+            .expr_lit
+            or .pat_lit
+            or .expr_unary
+            or .expr_binary
+            or .expr_sep_binary
+            or .expr_assign_op
+            or .expr_projection
+            or .expr_symbol
+            or .pat_projection
+            or .pat_symbol
+            or .aux_buffer_token
+            or .pat_bitvec => ast.focus_token(frame.node).or_opt(ast.first_token(frame.node)),
+            _ => null,
+        }
+        let id? = tok else { return null; }
+        let text? = ast.token_text(id) else { return null; }
+        self.intern(text)!
+    }
+
+    fn materialize(*self, frame: Frame, edges: ExtraSlice, id: HirNodeId) -> !AllocErr HirNode {
+        let ast = self.ast.*;
+        let span = ast.rel_span(frame.node).unwrap_or(ItemRelSpan.SYNTHETIC);
+        var node = HirNode {
+            element: .file_scope,
+            children: edges,
+            name: ast.symbol(frame.node),
+            token: self.token(frame)!,
+            span: span,
+            view: null,
+            flags: self.flags(frame)!,
+        }
+        if frame.view is plan? do {
+            node.view = self.fused(plan, edges);
+            node.name = null;
+        }
+        node.element = self.element(frame, node, id)!;
+        node
+    }
+
+    fn element(*self, frame: Frame, node: HirNode, id: HirNodeId) -> !AllocErr HirElement {
+        return .file_scope while frame.tag == AstTag.file_scope;
+        if frame.decl.is_some() {
+            let kind = item_kind(frame.tag, self.ast.*.body(frame.node).is_some()).unwrap();
+            return HirElement.item(self.add_owner(frame, kind, id, node.children)!);
+        }
+        if clause_kind(frame.tag) is clause? do {
+            return HirElement.clause(clause);
+        }
+        if pattern_kind(frame.tag) is pat? do {
+            return self.add_pattern(pat, node);
+        }
+        let (tag, data) = self.expression(frame, node)!;
+        HirElement.expr(self.hir.*.try_push_expr(tag, data, node.span)!)
+    }
+}
