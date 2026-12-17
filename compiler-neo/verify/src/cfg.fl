@@ -16,6 +16,8 @@ pub enum EdgeKind {
     yes,
     no,
     arm(u32),
+    guard_miss(u32),
+    handler(u32),
     back,
 }
 
@@ -28,12 +30,23 @@ pub struct Edge {
 
 derive Clone, Copy, Eq, Debug for Edge;
 
+-- A lambda creation evaluates only its capture initializers. Its body has
+-- an independent entry, parameter state and exit, even when nested.
+pub struct Region {
+    pub root: ExprId,
+    pub entry: ExprId,
+    pub closure: ?ExprId = null,
+}
+
+derive Clone, Copy, Eq, Debug for Region;
+
 pub struct Cfg {
     pub entry: ExprId,
     offsets: Vec<usize>,
     edges: Vec<Edge>,
     parents: Vec<?ExprId>,
-    visited: Vec<bool>,
+    owner: Vec<?usize>,
+    pub regions: Vec<Region>,
 }
 
 impl Cfg {
@@ -44,20 +57,44 @@ impl Cfg {
 
     pub fn parent(*self, id: ExprId) -> ?ExprId = self.parents[id.index()].*;
 
-    pub fn reachable(*self, id: ExprId) -> bool = self.visited[id.index()].*;
+    pub fn reachable(*self, id: ExprId) -> bool = self.owner[id.index()].* == 0usize;
 
-    fn visit(*self) {
-        var work = Worklist<>.new(self.visited.len());
-        self.visited[self.entry.*.index()].* = true;
-        let _ = work.schedule(self.entry.*.index()).unwrap();
-        while work.pop() is i? do {
-            let list = self.outgoing(ExprId.new(i.as(u32)).unwrap());
-            for j in 0usize..list.len() {
-                let to = list[j].to.*.index();
-                continue while self.visited[to].*;
-                self.visited[to].* = true;
-                let _ = work.schedule(to).unwrap();
+    pub fn reachable_including_closures(*self, id: ExprId) -> bool = self.owner[id.index()].*.is_some();
+
+    pub fn active(*self, id: ExprId, region: Region) -> bool {
+        let index? = self.owner[id.index()].* else { return false; }
+        self.regions[index].closure.* == region.closure
+    }
+
+    fn visit(*self, body: *BodyIr<>, first: Slice<ExprId>) -> !VerifyErr void {
+        var work = Worklist<>.new(self.owner.len());
+        var r = 0usize;
+        while r < self.regions.len() {
+            let region = self.regions[r].*;
+            let entry = region.entry.index();
+            return error VerifyErr.CfgMalformed while self.owner[entry].*.is_some();
+            self.owner[entry].* = r;
+            let _ = work.schedule(entry).unwrap();
+            while work.pop() is i? do {
+                let id = ExprId.new(i.as(u32)).unwrap();
+                if body.op_of(id) == RawOp.CLOSURE {
+                    let v = BodyExprView<.body = body> { id: id }
+                    let .closure(c) = v else { return error VerifyErr.CfgMalformed; }
+                    return error VerifyErr.CfgMalformed while c.body.index() >= i;
+                    self.regions.push(Region { root: c.body, entry: first[c.body.index()].*, closure: id });
+                }
+                let list = self.outgoing(id);
+                for j in 0usize..list.len() {
+                    let to = list[j].to.*.index();
+                    if self.owner[to].* is prior? do {
+                        return error VerifyErr.CfgMalformed while prior != r;
+                        continue;
+                    }
+                    self.owner[to].* = r;
+                    let _ = work.schedule(to).unwrap();
+                }
             }
+            r += 1usize;
         }
     }
 }
@@ -151,7 +188,7 @@ impl Builder {
             self.link(source, first, .arm(i.as(u32)));
             self.link(arm.body, self.current.*, .normal);
             for j in 0usize..guards.len() {
-                self.link(guards[j].*, first, .no);
+                self.link(guards[j].*, first, .guard_miss(i.as(u32)));
             }
             if arm.guard is g? do {
                 guards.push(g);
@@ -161,6 +198,34 @@ impl Builder {
             self.link(source, self.current.*, .no);
             for j in 0usize..guards.len() {
                 self.link(guards[j].*, self.current.*, .no);
+            }
+        }
+    }
+
+    -- A selected effect arm has an argument pattern, an optional guard
+    -- and a body. Both guarded and unguarded bodies must be verified even
+    -- when the enclosing expression also has a normal continuation.
+    fn handlers(*self, body: *BodyIr<>, source: ExprId, packet: ExtraSlice) -> !VerifyErr void {
+        let words = body.extra_slice();
+        var p = packet.start_usize();
+        while p < packet.end_usize() {
+            return error VerifyErr.CfgMalformed while packet.end_usize() - p < 7usize;
+            let count = words[p + 6usize].*.as(usize);
+            p += 7usize;
+            return error VerifyErr.CfgMalformed while count > (packet.end_usize() - p) / 3usize;
+            for _ in 0usize..count {
+                return error VerifyErr.CfgMalformed while words[p].*.as(usize) >= body.pat_count();
+                let arm = ExprId.new(words[p + 2usize].*).ok_or(VerifyErr.CfgMalformed)!;
+                let entry = self.child(arm)!;
+                var first = entry;
+                if ExprId.new(words[p + 1usize].*) is guard? do {
+                    first = self.child(guard)!;
+                    self.link(guard, entry, .yes);
+                    self.link(guard, self.current.*, .no);
+                }
+                self.link(source, first, .handler(p.as(u32)));
+                self.link(arm, self.current.*, .normal);
+                p += 3usize;
             }
         }
     }
@@ -356,9 +421,12 @@ impl Builder {
                         signature: _,
                         arguments,
                     } => self.series(body, arguments, 1usize)!,
+                    .handle { computation: inner, handlers, outer: _ } => {
+                        self.append(inner)!;
+                        self.handlers(body, inner, handlers)!;
+                    },
                     .computation { body: inner, effects: _ }
                     or .run { computation: inner, slots: _ }
-                    or .handle { computation: inner, handlers: _, outer: _ }
                     or .propagate(inner)
                     or .async_op(inner)
                     or .resume_with(inner) => self.append(inner)!,
@@ -403,12 +471,12 @@ pub fn build_cfg(body: *BodyIr<>) -> !VerifyErr Cfg {
         loops: Vec<?LocalIdx>.new(),
     }
     var offsets = Vec<usize>.new();
-    var visited = Vec<bool>.new();
+    var owner = Vec<?usize>.new();
     offsets.push(0usize);
     for i in 0usize..n {
         b.instruction(body, ExprId.new(i.as(u32)).unwrap())!;
         offsets.push(0usize);
-        visited.push(false);
+        owner.push(null);
     }
     b.resolve_jumps()!;
     var edges = Vec<Edge>.new();
@@ -432,8 +500,11 @@ pub fn build_cfg(body: *BodyIr<>) -> !VerifyErr Cfg {
         offsets[i].* = offsets[i + 1usize].*;
     }
     offsets[n].* = edges.len();
-    var result = Cfg { entry: b.first[root.index()].*, offsets: offsets, edges: edges, parents: b.parent, visited: visited }
-    result.visit();
+    let entry = b.first[root.index()].*;
+    var regions = Vec<Region>.new();
+    regions.push(Region { root: root, entry: entry });
+    var result = Cfg { entry: entry, offsets: offsets, edges: edges, parents: b.parent, owner: owner, regions: regions }
+    result.visit(body, b.first.as_slice())!;
     result
 }
 

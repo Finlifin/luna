@@ -196,7 +196,7 @@ impl Analysis {
                 }
             }
         }
-        return frame while kind != EdgeKind.yes and kind != EdgeKind.no;
+        return frame while kind != EdgeKind.yes and kind != EdgeKind.no and not (kind matches .guard_miss(_));
         let yes = kind == EdgeKind.yes;
         let fact = self.facts[id.index()].*;
         if body.ty_of(id).unwrap().core == TermId.TY_BOOL and fact.single() and yes != fact.nonzero() {
@@ -347,7 +347,7 @@ pub fn verify_scalar_flow(pool: *SemanticPool<>, body: *BodyIr<>, graph: *Cfg) -
     var count = 0usize;
     for i in 0usize..n {
         let id = ExprId.new(i.as(u32)).unwrap();
-        continue while not graph.reachable(id);
+        continue while not graph.reachable_including_closures(id);
         count += 1usize;
         let edges = graph.outgoing(id);
         for j in 0usize..edges.len() {
@@ -359,10 +359,12 @@ pub fn verify_scalar_flow(pool: *SemanticPool<>, body: *BodyIr<>, graph: *Cfg) -
             }
         }
     }
-    let entry = graph.entry.*.index();
-    return error VerifyErr.CfgMalformed while degree[entry].* != 0usize;
-    a.frames[entry].* = EMPTY;
-    let _ = a.work.schedule(entry).unwrap();
+    for k in 0usize..graph.regions.len() {
+        let entry = graph.regions[k].entry.*.index();
+        return error VerifyErr.CfgMalformed while degree[entry].* != 0usize;
+        a.frames[entry].* = EMPTY;
+        let _ = a.work.schedule(entry).unwrap();
+    }
     while a.work.pop() is i? do {
         count -= 1usize;
         let id = ExprId.new(i.as(u32)).unwrap();

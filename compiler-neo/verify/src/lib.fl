@@ -1,5 +1,5 @@
 {- Frozen BodyIr verification and pure accessors to persisted verification plans. -}
-pub use cfg.{Cfg, Edge, EdgeKind, build_cfg}
+pub use cfg.{Cfg, Edge, EdgeKind, Region, build_cfg}
 pub use passes.{CleanupKind, CleanupSite, MAX_SCC_FIXPOINT_ROUNDS, VerifyErr, VerifyOutput, cleanup_site}
 use places;
 use tests;

@@ -163,10 +163,13 @@ impl Machine {
                 let edge = edges[j].*;
                 let k = edge.to.index();
                 var incoming = outgoing;
-                if edge.kind is .arm(index) do {
-                    if slot.life.arm == index {
-                        incoming = State.live;
-                    }
+                if slot.life.guard == id and edge.kind != .yes {
+                    incoming = State.absent;
+                }
+                edge.kind match {
+                    .arm(index) or .guard_miss(index) if slot.life.arm == index => incoming = State.live,
+                    .handler(offset) if slot.life.handler == offset => incoming = State.live,
+                    _ => {},
                 }
                 let previous = self.states[k].*;
                 continue while previous == State.conditional or previous == incoming;

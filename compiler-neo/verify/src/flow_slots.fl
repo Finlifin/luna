@@ -37,6 +37,8 @@ struct Lifetime {
     scope: ExprId,
     pattern_at: ?ExprId = null,
     arm: ?u32 = null,
+    handler: ?u32 = null,
+    guard: ?ExprId = null,
     observed: bool = false,
 }
 
@@ -88,7 +90,10 @@ fn nonreturning(fc: *Fcu<>, row: EffectRowId) -> bool {
         return true while pool.tag_of(op) != RawTermTag.NOMINAL;
         let name? = pool.extra_word(op, 0usize) else { return true; }
         let decl? = DeclId.new(name) else { return true; }
-        return true while fc.decls.effect_abi(decl) != 1u8;
+        let meta = fc.metadata(decl)! {
+            _ => return true,
+        }
+        return true while meta.operation_abi != 1u8;
     }
     false
 }
@@ -205,6 +210,21 @@ impl Program {
                 }
                 error VerifyErr.CfgMalformed
             },
+            .effect_op(.handle { handlers, ... }) => {
+                let words = body.extra_slice();
+                var p = handlers.start_usize();
+                while p < handlers.end_usize() {
+                    let count = words[p + 6usize].*.as(usize);
+                    p += 7usize;
+                    for _ in 0usize..count {
+                        let scope = ExprId.new(words[p + 2usize].*).ok_or(VerifyErr.CfgMalformed)!;
+                        let life = Lifetime { scope: scope, handler: p.as(u32), guard: ExprId.new(words[p + 1usize].*) }
+                        self.bindings(body, words[p].*, body.pat_count(), life, 0usize)!;
+                        p += 3usize;
+                    }
+                }
+                Event {}
+            },
             .error_op(.propagate(_)) => Event { error_exit: true },
             _ => Event { barrier: effectful(fc, body, id)! },
         }
@@ -220,7 +240,7 @@ impl Program {
         for i in 0usize..arms.len() {
             let arm = arms[i].*;
             continue while not arm.reachable or not graph.reachable(arm.body);
-            let life = Lifetime { scope: arm.body, arm: i.as(u32) }
+            let life = Lifetime { scope: arm.body, arm: i.as(u32), guard: arm.guard }
             program.bindings(body, arm.pattern.raw_u32(), body.pat_count(), life, 0usize)!;
         }
         for i in 0usize..body.expr_count() {
