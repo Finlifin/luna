@@ -3,13 +3,15 @@
     are local to the resolver session, while the FCU may already own a
     mounted prefix. Only dense IDs can escape into semantic products.
 -}
-use luna_base.{DeclId, DiagSpan, ExtraSlice}
+use luna_base.{DeclId, DiagSpan, ExtraSlice, ModuleId}
 use luna_hir.{FileHir, HirItemId, HirNodeId, HirOwnerRecord}
 use std.prelude.*;
 
 pub struct UnitInput {
     pub hir: *FileHir<>,
     pub range: ExtraSlice,
+    pub builtin_root: ?ModuleId = null,
+    pub links: ?*Vec<?DeclId> = null,
 }
 
 derive Clone, Copy for UnitInput;
@@ -33,7 +35,16 @@ impl UnitInput {
         self.hir.owner(HirItemId.new(raw - self.range.start)?)
     }
 
+    pub fn resolved(self, node: HirNodeId) -> ?DeclId {
+        let .expr(e) = self.hir.element(node)? else { return null; }
+        return null while self.hir.expr_tag(e) != .resolved_def;
+        self.relocate(DeclId.new(self.hir.expr_raw_data(e)?.as(u32))?)
+    }
+
     pub fn relocate(self, source: DeclId) -> ?DeclId {
+        if self.links is table? do {
+            return table.get(source.index())?;
+        }
         for i in 0usize..self.range.len_usize() {
             return self.decl(i) while self.hir.owners_slice()[i].decl_id.* == source;
         }

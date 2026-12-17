@@ -295,7 +295,9 @@ fn copy_base(base: *PackageSetBase<>) -> ModuleTree<> {
     out.files = deliver_alloc<DefaultAllocator.default>(src.files.try_clone());
     out.providers = deliver_alloc<DefaultAllocator.default>(src.providers.try_clone());
     out.globs = deliver_alloc<DefaultAllocator.default>(src.globs.try_clone());
-    out.negative_deps = deliver_alloc<DefaultAllocator.default>(src.negative_deps.try_clone());
+    for i in 0usize..src.negative_deps.len() {
+        let _ = out.negative_deps.insert(src.negative_deps.key_at(i).unwrap(), true);
+    }
     for i in 0usize..src.roots.len() {
         let id = src.roots.key_at(i).unwrap();
         let _ = out.roots.insert(id, src.roots.get(id).unwrap());

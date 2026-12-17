@@ -1,0 +1,305 @@
+{-
+    Resolve the selected dependency closure against one set of snapshots.
+    Only the evaluator adds an overlay, and only to the primary entry.
+    Traversal order never contributes to symbol IDs or the cache key.
+-}
+use frontend.{has_errors, parse, record, scan}
+use luna_base.{Blake3Hasher, CompilerDiag, DeclId, DiagCode, DiagSpan, Digest256, PackageId, StringPool, emit_diag}
+use luna_elab.UnitInput;
+use luna_fcu.compiler_abi_hash;
+use luna_hir.FileHir;
+use luna_resolve.{PackageSources, ResolvedPackage, ResolvedPackageSet, build_package_set_base, resolve_workspace_graph}
+use requests.{DriverErr, SemanticRequest, SessionOptions}
+use source_map.{FileId, SourceMap}
+use std.path.{Path, join_paths}
+use std.prelude.*;
+use vfs_kit.Vfs;
+
+struct Project {
+    primary: PackageId,
+    sysroot_count: usize,
+    packages: Vec<PackageSources>,
+    key: Digest256,
+    eval_name: String<>,
+    original_files: usize,
+}
+
+fn directory(root: str, paths: *Vec<String<>>, depth: usize) -> !DriverErr void {
+    return error DriverErr.ManifestError while depth > 128usize;
+    let entries = std.fs.read_dir(root)! {
+        _ => return error DriverErr.IoFailed,
+    }
+    for i in 0usize..entries.len() {
+        let entry = entries.get_ref(i).unwrap();
+        let name = entry.file_name();
+        continue while entry.is_symlink() or name.starts_with(".");
+        let path = join_paths(root, name);
+        if entry.is_dir() {
+            directory(path.as_str(), paths, depth + 1usize)!;
+        } else {
+            if name.ends_with(".fl") and (depth > 0usize or (name != "package.fl" and name != "umbrella.fl")) {
+                paths.push(path.into_string());
+            }
+        }
+    }
+}
+
+fn feed(hash: *Blake3Hasher, text: str) {
+    hash.write_u64(text.len().as(u64));
+    hash.write_str(text);
+}
+
+fn overlay(fs: *Vfs<>, entry: str, expr: str, name: *String<>) -> !DriverErr void {
+    var text = if entry == "<eval>" {
+        String<>.new()
+    } else {
+        fs.read_text(entry)! {
+            _ => return error DriverErr.IoFailed,
+        }
+    }
+    name.push_str("__luna_eval");
+    while text.as_str().contains(name.as_str()) or expr.contains(name.as_str()) {
+        name.push_str("_");
+    }
+    text.push_str("\nconst ");
+    text.push_str(name.as_str());
+    text.push_str(" = (");
+    text.push_str(expr);
+    text.push_str("\n);\n");
+    fs.set_text(entry, text.as_str())! {
+        _ => return error DriverErr.IoFailed,
+    }
+}
+
+fn load_package(
+    pkg: *ResolvedPackage<>,
+    single: bool,
+    eval: str,
+    eval_name: *String<>,
+    map: *SourceMap<>,
+    strings: *StringPool<>,
+    hash: *Blake3Hasher,
+) -> !DriverErr PackageSources {
+    var fs = Vfs<>.new();
+    let entry = String<>.from_str(pkg.entry_file.as_str());
+    if not eval.is_empty() {
+        overlay(fs.ref, entry.as_str(), eval, eval_name)!;
+    }
+    var owned = Vec<String<>>.new();
+    if single {
+        owned.push(String<>.from_str(entry.as_str()));
+    } else {
+        let root? = Path.new(entry.as_str()).parent() else { return error DriverErr.ManifestError; }
+        directory(root.as_str(), owned.ref, 0usize)!;
+        owned.as_slice().sort_unstable_by(|a, b| a.cmp_ref(b));
+    }
+    var files = Vec<str>.new();
+    for i in 0usize..owned.len() {
+        files.push(owned[i].as_str());
+    }
+    let snap = fs.snapshot(files.as_slice())! {
+        _ => return error DriverErr.IoFailed,
+    }
+    feed(hash, pkg.name.as_str());
+    feed(hash, entry.as_str());
+    hash.write_u32(pkg.auto_prelude.*.select(1u32, 0u32));
+    hash.write_u64(pkg.dep_ids.len().as(u64));
+    for i in 0usize..pkg.dep_ids.len() {
+        hash.write_u32(pkg.dep_ids[i].*.raw_u16().as(u32));
+        feed(hash, pkg.dep_aliases[i].as_str());
+    }
+    hash.write_u64(snap.len().as(u64));
+    for i in 0usize..snap.len() {
+        let path? = snap.path(i) else { return error DriverErr.IoFailed; }
+        feed(hash, path);
+        let text = snap.text(path)! {
+            _ => return error DriverErr.IoFailed,
+        }
+        feed(hash, text);
+    }
+    PackageSources.from_package(pkg, snap.ref, map, strings)! {
+        _ => return error DriverErr.ManifestError,
+    }
+}
+
+fn read_project(req: SemanticRequest, opts: SessionOptions, map: *SourceMap<>, strings: *StringPool<>) -> !DriverErr Project {
+    let leaf = Path.new(req.path).file_name().unwrap_or("");
+    let single = req.path.is_empty() or (leaf.ends_with(".fl") and leaf != "package.fl" and leaf != "umbrella.fl");
+    let path = if req.path.is_empty() { "<eval>" } else { req.path }
+    let sysroot: ?str = if opts.no_sysroot or req.sysroot.is_empty() { null } else { req.sysroot }
+    let member: ?str = if req.member.is_empty() { null } else { req.member }
+    let graph = resolve_workspace_graph(path, sysroot, .member = member, .workspace_all = opts.workspace_all, .standalone = single)! {
+        .MissingSysroot => return error DriverErr.SysrootNotFound,
+        _ => return error DriverErr.ManifestError,
+    }
+    var hash = Blake3Hasher.new();
+    hash.write_str("semantic-input/v1");
+    let abi = compiler_abi_hash(opts.target).bytes;
+    hash.write_bytes(abi.as_slice());
+    hash.write_u64(graph.primary_index.as(u64));
+    hash.write_u64(graph.sysroot_count.as(u64));
+    hash.write_u64(graph.packages.len().as(u64));
+    hash.write_u64(req.fuel);
+    feed(hash.ref, opts.build_mode'tag_name);
+    var inputs = Vec<PackageSources>.new();
+    var name = String<>.new();
+    for i in 0usize..graph.packages.len() {
+        let selected = i == graph.primary_index;
+        let expr = if selected { req.expression } else { "" }
+        let pkg = graph.packages.get_ref(i).unwrap();
+        var input = load_package(pkg, single and selected, expr, name.ref, map, strings, hash.ref)!;
+        for j in 0usize..graph.sysroot_count {
+            let dep = graph.packages.get_ref(j).unwrap();
+            continue while i == j or (dep.name.as_str() == "std" and not pkg.is_sysroot.* and not single);
+            let alias = strings.intern(dep.name.as_str())! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+            input.add_dependency(alias, dep.id.*);
+        }
+        inputs.push(input);
+    }
+    Project {
+        primary: graph.packages[graph.primary_index].id.*,
+        sysroot_count: graph.sysroot_count,
+        packages: inputs,
+        key: hash.finish_256(),
+        eval_name: name,
+        original_files: map.len(),
+    }
+}
+
+fn resolve_inputs(project: *Project, map: *SourceMap<>, pool: *StringPool<>, diags: *Vec<CompilerDiag<>>) -> !DriverErr ResolvedPackageSet<> {
+    let attempt = build_package_set_base(project.packages.as_slice(), map, pool)# {
+        emit_diag(d) => record(diags, d),
+    }
+    let base = attempt! {
+        err => {
+            if not has_errors(diags) {
+                let primary = project.packages[project.primary.*.index()].entry.*;
+                let message = std.fmt.format("package resolution failed ({})", err'tag_name);
+                diags.push(CompilerDiag<>.new(DiagCode.new(4001u16), .error_sev, DiagSpan.new(primary, 0u32, 0u32), message.as_str()));
+            }
+            return error DriverErr.CompilationFailed;
+        },
+    }
+    ResolvedPackageSet<> { tree: base.tree, upstream_decl_end: 0u32 }
+}
+
+fn lower_inputs(
+    project: *Project,
+    scope: *ResolvedPackageSet<>,
+    sources: *SourceMap<>,
+    pool: *StringPool<>,
+    diags: *Vec<CompilerDiag<>>,
+) -> !DriverErr Vec<FileHir<>> {
+    var files = Vec<FileHir<>>.new();
+    for i in 0usize..project.original_files.* {
+        let raw = FileId.from_raw(i.as(u32)).unwrap();
+        let file = scope.tree.expanded_file(raw);
+        let module? = scope.tree.module_for_file(file) else { return error DriverErr.CompilationFailed; }
+        let pkg = scope.tree.get(module).unwrap().pkg;
+        var tokens = scan<sources, file>(pool, diags)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+        var tree = parse(tokens.ref, pool, diags);
+        files.push(lowering.lower(tree.ref, scope, pool, pkg, module, diags));
+    }
+    return error DriverErr.CompilationFailed while has_errors(diags);
+    files
+}
+
+-- The table translates every resolver declaration once, before workers
+-- receive immutable inputs. Different files may have equal local spellings.
+fn link_owners(input: UnitInput, links: *Vec<?DeclId>) -> !DriverErr void {
+    for i in 0usize..input.range.len_usize() {
+        let source = input.hir.owners_slice()[i].decl_id.*.index();
+        while links.len() <= source {
+            links.push(null);
+        }
+        return error DriverErr.CompilationFailed while links.get(source).unwrap().is_some();
+        links[source].* = input.decl(i);
+    }
+}
+
+test evaluation_overlay_is_in_memory_and_part_of_the_key {
+    var map = SourceMap<>.new();
+    var pool = StringPool<>.new();
+    var diags = Vec<CompilerDiag<>>.new();
+    let opts = SessionOptions.default_options();
+    var input = read_project(SemanticRequest { path: "", expression: "2u32 + 4u32" }, opts, map.ref, pool.ref).unwrap();
+    var scope = resolve_inputs(input.ref, map.ref, pool.ref, diags.ref).unwrap();
+    var files = lower_inputs(input.ref, scope.ref, map.ref, pool.ref, diags.ref).unwrap();
+    std.panic.assert_eq(files.len(), 1usize);
+    std.panic.assert_eq(files[0usize].owner_count(), 1usize);
+    std.panic.assert_eq(files[0usize].owners_slice()[0usize].name.*, pool.lookup(input.eval_name.as_str()).unwrap());
+    var more = SourceMap<>.new();
+    let changed = read_project(SemanticRequest { path: "", expression: "3u32 + 4u32" }, opts, more.ref, pool.ref).unwrap();
+    std.panic.assert(changed.key != input.key);
+}
+
+fn package_fixture() -> !std.io.IoErr String<> {
+    let root = std.fmt.format("/tmp/neo-project-{}", std.process.id());
+    std.fs.create_dir(root.as_str())!;
+    std.fs.create_dir_all(std.fmt.format("{}/dep/src", root.as_str()).as_str())!;
+    std.fs.create_dir_all(std.fmt.format("{}/app/src", root.as_str()).as_str())!;
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/dep/package.fl", root.as_str()).as_str(),
+            "pub const PACKAGE = { name: \"numbers\", version: \"1.0.0\", entry: \"src/lib.fl\" }",
+        )!;
+    std.fs.write_str(std.fmt.format("{}/dep/src/lib.fl", root.as_str()).as_str(), "pub mod nested;")!;
+    std.fs.write_str(std.fmt.format("{}/dep/src/nested.fl", root.as_str()).as_str(), "pub const size = 31u32;")!;
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/app/package.fl", root.as_str()).as_str(),
+            "pub const PACKAGE = { name: \"app\", version: \"1.0.0\", entry: \"src/lib.fl\", dependencies: { numbers: { path: \"../dep\" } } }",
+        )!;
+    std.fs.write_str(std.fmt.format("{}/app/src/lib.fl", root.as_str()).as_str(), "use numbers.nested.size; pub fn get() -> u32 { size }")!;
+    root
+}
+
+test project_walks_source_directories_and_links_packages_before_lowering {
+    let root = package_fixture().unwrap();
+    let app = std.fmt.format("{}/app", root.as_str());
+    let request = SemanticRequest { path: app.as_str() }
+    var map = SourceMap<>.new();
+    var pool = StringPool<>.new();
+    var diags = Vec<CompilerDiag<>>.new();
+    var input = read_project(request, SessionOptions.default_options(), map.ref, pool.ref).unwrap();
+    std.panic.assert_eq(input.packages.len(), 2usize);
+    var scope = resolve_inputs(input.ref, map.ref, pool.ref, diags.ref).unwrap();
+    let files = lower_inputs(input.ref, scope.ref, map.ref, pool.ref, diags.ref).unwrap();
+    std.panic.assert_eq(files.len(), 3usize);
+    std.panic.assert_eq(files[2usize].pkg.*, input.primary);
+    var fc = luna_fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let _ = fc.ref.decls.add();
+    var links = Vec<?DeclId>.new();
+    var inputs = Vec<UnitInput>.new();
+    for i in 0usize..files.len() {
+        let range = fc.ref.decls.register_hir(files[i]);
+        let source = UnitInput.new(files[i], range).unwrap();
+        link_owners(source, links.ref).unwrap();
+        inputs.push(source);
+    }
+    var consumer = inputs.get(2usize).unwrap();
+    consumer.links = links.ref;
+    var found = false;
+    for j in 0usize..consumer.hir.node_count() {
+        let id? = consumer.resolved(luna_hir.HirNodeId.new(j).unwrap()) else { continue; }
+        std.panic.assert_eq(id, inputs.get(1usize).unwrap().decl(0usize).unwrap());
+        found = true;
+    }
+    std.panic.assert(found);
+    std.panic.assert(diags.is_empty());
+    let paths = ["dep/package.fl", "dep/src/lib.fl", "dep/src/nested.fl", "app/package.fl", "app/src/lib.fl"];
+    for i in 0usize..paths.as_slice().len() {
+        std.fs.remove_file(std.fmt.format("{}/{}", root.as_str(), paths[i].*).as_str()).unwrap();
+    }
+    let dirs = ["dep/src", "app/src", "dep", "app"];
+    for i in 0usize..dirs.as_slice().len() {
+        std.fs.remove_dir(std.fmt.format("{}/{}", root.as_str(), dirs[i].*).as_str()).unwrap();
+    }
+    std.fs.remove_dir(root.as_str()).unwrap();
+}

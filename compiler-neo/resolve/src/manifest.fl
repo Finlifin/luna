@@ -14,7 +14,7 @@
 -}
 use decode.Decoder;
 use evaluate.evaluate;
-use graph.Graph;
+use graph.{Graph, Node}
 use luna_base.{BuildMode, PackageId, deliver_domain_alloc}
 use paths.parent;
 use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
@@ -175,6 +175,7 @@ pub fn resolve_workspace_graph(
     input_path: str,
     sysroot: ?str,
     .include_dev: bool = false,
+    .standalone: bool = false,
     .member: ?str = null,
     .workspace_all: bool = false,
     .cycle_path: ?*String = null,
@@ -188,7 +189,14 @@ where
     if sysroot is path? do {
         graph.load_sysroot(path)!;
     }
-    let primary = graph.discover(input_path, member, workspace_all)!;
+    let primary = if standalone {
+        return error ManifestErr.MissingMember while member.is_some() or workspace_all;
+        let path = graph.intern(input_path)!;
+        let name = graph.intern("standalone")!;
+        graph.insert(Node.new(name, path, path))!
+    } else {
+        graph.discover(input_path, member, workspace_all)!
+    }
     graph.connect(primary, include_dev)!;
     deliver_domain_alloc<allocator>(ManifestErr, graph.freeze<A, allocator>(primary, cycle_path))
 }

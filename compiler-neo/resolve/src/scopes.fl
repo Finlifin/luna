@@ -146,7 +146,7 @@ where
     files: Vec<FileId, .A = A, .allocator = allocator>,
     providers: Vec<Provider, .A = A, .allocator = allocator>,
     pub expansions: Vec<ExpansionRecord, .A = A, .allocator = allocator>,
-    pub negative_deps: Vec<NegativeExportDep, .A = A, .allocator = allocator>,
+    pub negative_deps: OrderedMap<NegativeExportDep, bool, .A = A, .allocator = allocator>,
 }
 
 impl ModuleTree<.A = A, .allocator = alloc>
@@ -166,7 +166,7 @@ where
             files: Vec<FileId, .A = A, .allocator = alloc>.new(),
             providers: Vec<Provider, .A = A, .allocator = alloc>.new(),
             expansions: Vec<ExpansionRecord, .A = A, .allocator = alloc>.new(),
-            negative_deps: Vec<NegativeExportDep, .A = A, .allocator = alloc>.new(),
+            negative_deps: OrderedMap<NegativeExportDep, bool, .A = A, .allocator = alloc>.new(),
         }
     }
 
@@ -385,7 +385,7 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
             if not candidate.is_some_and(|entry| self.visible(scope, edge.source, entry)) {
                 let watch = NegativeExportDep { subscriber: caller, watched: edge.source, absent_name: name }
                 if not self.negative_deps.contains(watch) {
-                    self.negative_deps.try_push(watch)!;
+                    let _ = self.negative_deps.try_insert(watch, true)!;
                 }
                 continue;
             }
@@ -404,7 +404,18 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
             let meta? = self.get(scope) else { return error ResolveErr.UnknownModule; }
             let found = self.lookup_one(caller, scope, name)!;
             return found while found.is_some();
-            let parent? = meta.parent else { return null; }
+            let parent? = meta.parent else {
+                -- A qualified path can name the current package. An explicit
+                -- lexical binding always wins, including at the root.
+                return null while meta.name != name;
+                let root = ExportEntry {
+                    target: .package_ref(meta.pkg),
+                    decl_vis: .package,
+                    entry_vis: .package,
+                    entry_scope: self.scope_id(scope).unwrap(),
+                }
+                return Slot { entry: root, owner: scope }
+            }
             scope = parent;
         }
     }

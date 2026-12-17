@@ -150,3 +150,17 @@ where
     pub sources: SourceMap<>,
     pub diagnostics: Vec<CompilerDiag<>, .A = A, .allocator = allocator>,
 }
+
+-- Borrow CLI strings for the duration of one request. SessionOptions
+-- carries only the scalar settings shared with resident clients.
+pub struct SemanticRequest {
+    pub path: str,
+    pub sysroot: str = "",
+    pub cache_dir: str = "",
+    pub entry: str = "",
+    pub expression: str = "",
+    pub member: str = "",
+    pub fuel: u64 = 10_000_000u64,
+}
+
+derive Clone, Copy for SemanticRequest;

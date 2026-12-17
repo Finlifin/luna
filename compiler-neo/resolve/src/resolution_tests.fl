@@ -514,3 +514,17 @@ test real_attrs_package_links_across_files {
     let origin = base.tree.local(ctors, abi).unwrap().target;
     std.panic.assert_eq(base.tree.local(prelude, abi).unwrap().target, origin);
 }
+
+test own_package_is_a_qualified_anchor_when_no_lexical_binding_shadows_it {
+    var map = SourceMap<>.new();
+    var pool = StringPool<>.new();
+    let file = map.add("lib.fl", "pub mod service { pub const symbol = 1; } mod user { use provider.service.symbol; }");
+    let pkg = PackageId.new(0u16).unwrap();
+    let inputs = [PackageSources.new(pkg, sym(pool.ref, "provider"), file)];
+    var base = build(inputs.as_slice(), map.ref, pool.ref).unwrap();
+    let root = base.tree.package_root(pkg).unwrap();
+    let service = child(base.ref.tree, root, sym(pool.ref, "service"));
+    let user = child(base.ref.tree, root, sym(pool.ref, "user"));
+    let symbol = sym(pool.ref, "symbol");
+    std.panic.assert_eq(base.tree.local(service, symbol).unwrap().target, base.tree.local(user, symbol).unwrap().target);
+}
