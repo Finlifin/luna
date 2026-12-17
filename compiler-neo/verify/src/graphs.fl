@@ -13,6 +13,7 @@ struct ResourceGraph {
     obligations: Vec<Fact> = Vec<Fact>.new(),
     explicit: bool = false,
     interface: bool = false,
+    explicit_return: bool = false,
     pure_call: bool = false,
     trait_method: bool = false,
 }
@@ -25,7 +26,7 @@ impl ResourceGraph {
         return error VerifyErr.StackEscape(id) while fact.action == .connect and p.private_storage() and not fact.target.private_storage();
         return while fact.action == .connect and fact.target.private_storage();
         return while p.private_storage() or (p.root == .constant and fact.action == .read);
-        if fact.action == .returned and self.interface.* and (p.root matches .param or .env_param) {
+        if fact.action == .returned and (self.interface.* or self.explicit_return.*) and (p.root matches .param or .env_param) {
             return error VerifyErr.UndeclaredReachability(id) while not fact.permits(self.obligations.as_slice());
         }
         if self.explicit.* and not (fact.action matches .returned or .separated or .empty) and not fact.permits(self.obligations.as_slice()) {

@@ -7,8 +7,25 @@ use std.prelude.*;
 use unit_elab.ElabErr;
 
 impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
+    -- Reachability constrains the origin of a returned value. The
+    -- signature retains every path for verification. Operand checking
+    -- must still check the entire underlying type, including its env.
+    fn value_operand(*self, t: TypeRef) -> ?TypeRef {
+        var item = t;
+        for _ in 0usize..128usize {
+            return item while fc.pool.tag_of(item.core) != RawTermTag.REACHABILITY_QUALIFIED;
+
+            -- REFINED shares the physical tag. Its predicate is part of
+            -- the checked type and must never be erased by this view.
+            return item while fc.pool.extra_slice(item.core).len != 3u32 or fc.pool.extra_word(item.core, 1usize) != TermId.TY_REACHABILITY.raw_u32();
+            let base = TermId.from_raw(fc.pool.extra_word(item.core, 0usize)?)?;
+            item = TypeRef.with_env(base, item.env);
+        }
+        null
+    }
+
     fn operand_type(*self, expected: ?TypeRef) -> ?TypeRef {
-        let t? = expected else { return null; }
+        let t = self.value_operand(expected?)?;
         let kind = fc.pool.tag_of(t.core);
         if kind == RawTermTag.OPTIONAL {
             return TypeRef.with_env(TermId.from_raw(fc.pool.data_of(t.core))?, t.env);
@@ -19,8 +36,9 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         t
     }
 
-    fn coerce(*self, n: HirNode, e: ExprId, target: TypeRef) -> !ElabErr ExprId {
-        let actual = self.value_type(e);
+    fn coerce(*self, n: HirNode, e: ExprId, expected: TypeRef) -> !ElabErr ExprId {
+        let target = self.value_operand(expected).ok_or(ElabErr.InvalidType)!;
+        let actual = self.value_operand(self.value_type(e)).ok_or(ElabErr.InvalidType)!;
         return e while actual == target or actual.core == TermId.TY_NORETURN;
         let head = fc.pool.tag_of(target.core);
         if head == RawTermTag.OPTIONAL or head == RawTermTag.ERROR_QUALIFIED {
@@ -43,10 +61,18 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     }
 
     fn joined(*self, a: ExprId, b: ExprId) -> !ElabErr TypeRef {
-        let x = self.value_type(a);
-        let y = self.value_type(b);
+        let x = self.value_operand(self.value_type(a)).ok_or(ElabErr.InvalidType)!;
+        let y = self.value_operand(self.value_type(b)).ok_or(ElabErr.InvalidType)!;
         return y while x.core == TermId.TY_NORETURN;
         return x while y.core == TermId.TY_NORETURN or x == y;
         error ElabErr.TypeMismatch
     }
+}
+
+test return_origin_qualification_checks_the_underlying_value {
+    var code = 0u16;
+    let _ = expr_tests.program("pub fn borrow(p:*u32) -> &p *u32 { p }", code.ref).unwrap();
+    let _ = expr_tests.program("pub fn borrow(p:*u32, q:*u32, b:bool) -> &p &q *u32 { if b { p } else { q } }", code.ref).unwrap();
+    let wrong = expr_tests.program("pub fn wrong(p:*u32) -> &p *u64 { p }", code.ref);
+    std.panic.assert(wrong matches error ElabErr.TypeMismatch);
 }

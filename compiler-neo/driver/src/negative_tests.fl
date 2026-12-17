@@ -106,3 +106,8 @@ test connect_cannot_publish_local_storage_to_the_caller {
         "pub fn save(a:*u32,b:**u32) where outcomes connect(a,b) {} fn good(a:*u32,p:*u32) { save(a,p.ref); }",
     );
 }
+
+test explicit_return_roots_are_checked_after_operand_typing {
+    repair(7304u16, "pub fn borrow(p:*u32,q:*u32) -> &p *u32 { q }", "pub fn borrow(p:*u32,q:*u32) -> &q *u32 { q }");
+    repair(7304u16, "fn borrow(p:*u32,q:*u32) -> &p *u32 { q }", "fn borrow(p:*u32,q:*u32,b:bool) -> &p &q *u32 { if b { p } else { q } }");
+}

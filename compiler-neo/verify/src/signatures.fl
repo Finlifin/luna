@@ -119,7 +119,9 @@ impl Signature {
                         at += n + 2usize;
                     }
                 },
-                tag == RawTermTag.REACHABILITY_QUALIFIED => {
+                tag == RawTermTag.REACHABILITY_QUALIFIED
+                    and pool.extra_slice(t).len == 3u32
+                    and pool.extra_word(t, 1usize) == TermId.TY_REACHABILITY.raw_u32() => {
                     let root = return_root(pool, term(pool, t, 2usize)!)!;
                     if root is p? do {
                         self.returns.push(p);

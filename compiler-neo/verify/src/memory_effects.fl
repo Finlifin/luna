@@ -43,9 +43,13 @@ fn borrowed(pool: *SemanticPool<>, ty: TermId) -> bool {
             t = TermId.from_raw(pool.data_of(t)).unwrap();
             continue;
         }
+        if tag == RawTermTag.REFINED {
+            let word? = pool.extra_word(t, 0usize) else { return true; }
+            t = TermId.from_raw(word).unwrap();
+            continue;
+        }
         return t == TermId.TY_STR
             or tag == RawTermTag.POINTER
-            or tag == RawTermTag.REACHABILITY_QUALIFIED
             or tag == RawTermTag.CONTEXTUAL_CLOSURE
             or tag == RawTermTag.TRAIT_OBJECT
             or tag == RawTermTag.TRAIT_OBJECT_NULLARY;
@@ -481,6 +485,7 @@ fn analyze(fc: *Fcu<>, body: *BodyIr<>, cfg: *Cfg, oracle: *Oracle, sites: Slice
         obligations: bounds,
         explicit: not body.contracts.outcomes_exprs.*.is_empty(),
         interface: boundary(fc, id),
+        explicit_return: not sig.returns.is_empty(),
         pure_call: sig.pure_call.*,
         trait_method: trait_method,
     }
