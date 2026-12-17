@@ -1,0 +1,164 @@
+{-
+    Emit typed LLVM assembly into a single module buffer. The owning
+    session parses and verifies this buffer with LLVM-C in its own context.
+-}
+use backend.LlvmBackendErr;
+use emit_fn.Writer;
+use luna_base.{DeclId, Sha256Hasher, str_as_bytes}
+use luna_iir.{CguUnit, CodegenConfig, IirUnit, PhysicalCodegenKey}
+use luna_pool.{PoolLayoutWorld, SemanticPool, TermId}
+use std.prelude.*;
+use types.LlvmTypeKind;
+
+struct Program {
+    cgu: *CguUnit<>,
+    pool: *SemanticPool<>,
+    cfg: *CodegenConfig,
+    world: *PoolLayoutWorld<>,
+    globals: String<> = String<>.new(),
+    imports: Vec<String<>> = Vec<String<>>.new(),
+    sequence: u32 = 0u32,
+
+    impl use @types.types;
+}
+
+impl Program {
+    fn serial(*self) -> u32 {
+        self.sequence.* += 1u32;
+        self.sequence.*
+    }
+
+    fn declare(*self, text: str) {
+        for i in 0usize..self.imports.len() {
+            return while self.imports[i].as_str() == text;
+        }
+        self.imports.push(String<>.from_str(text));
+    }
+
+    fn definition(*self, key: PhysicalCodegenKey) -> &self ?*IirUnit<> {
+        for i in 0usize..self.cgu.*.units.len() {
+            let other = self.cgu.*.units[i];
+            return other while other.physical_key.* == key;
+        }
+        null
+    }
+
+    fn name(*self, id: DeclId) -> &self str {
+        let info? = self.cfg.*.info.* else { return ""; }
+        let entry? = info.declarations.get(id.index()) else { return ""; }
+        info.strings.*.get(entry.name).unwrap_or("")
+    }
+
+    -- FL3's compact name view has a byte-counted terminal and a
+    -- 160-bit base32 suffix. Include both instance digests and the
+    -- environment ABI, which distinguish otherwise identical paths.
+    fn symbol(*self, key: PhysicalCodegenKey) -> String<> {
+        let name = self.name(key.decl);
+        if self.definition(key) is local? do {
+            let link = local.link_attrs.*;
+            if link.no_mangle or link.export_c {
+                return String<>.from_str(name);
+            }
+        }
+        var result = String<>.from_str("_FL3FZ");
+        var simple = not name.is_empty() and name.len() <= 190usize;
+        let bytes = str_as_bytes(name);
+        for i in 0usize..bytes.len() {
+            let b = bytes[i].*;
+            if not ((b >= 65u8 and b <= 90u8) or (b >= 97u8 and b <= 122u8) or (b >= 48u8 and b <= 57u8) or b == 95u8) {
+                simple = false;
+            }
+        }
+        if simple {
+            std.fmt.format_into(result.ref, "N{}_{}", name.len(), name);
+        }
+        result.push_str("XH");
+        var hash = Sha256Hasher.new();
+        hash.write_str("FL3.function");
+        hash.write_str(name);
+        let stamp = std.fmt.format(".{}.{}", key.decl.raw_u32(), key.env_abi_kind'tag_name);
+        hash.write_str(stamp.as_str());
+        let args = key.erased_abi_args.bytes;
+        let dispatch = key.dispatch_hash.bytes;
+        hash.write_bytes(args.as_slice());
+        hash.write_bytes(dispatch.as_slice());
+        let data = hash.finish_256().bytes;
+        let chars = "abcdefghijklmnopqrstuvwxyz234567";
+        var acc = 0u32;
+        var n = 0u32;
+        for i in 0usize..20usize {
+            acc = acc * 256u32 + data[i].*.as(u32);
+            n += 8u32;
+            while n >= 5u32 {
+                n -= 5u32;
+                let at = acc.wrapping_shr(n).as(u64);
+                result.push_str(chars.slice(at, at + 1u64).unwrap());
+                acc = acc % 1u32.wrapping_shl(n);
+            }
+        }
+        result
+    }
+
+    fn entry(*self, unit: *IirUnit<>, name: str, ret: LlvmTypeKind, cc: str) -> !LlvmBackendErr void {
+        return while self.cfg.*.entry.* != unit.key.decl.*;
+        return error LlvmBackendErr.UnsupportedIirOp while not unit.params.is_empty()
+            or not unit.env_params.is_empty()
+            or unit.effect_row.*.term() != TermId.VAL_EMPTY_EFFECT_ROW;
+        self.globals.push_str("define i32 @main() {\nentry:\n  ");
+        if ret != .unit_type {
+            self.globals.push_str("%status = ");
+        }
+        std.fmt.format_into(self.globals, "call {}{} @{}()\n", cc, ret.name(), name);
+        when {
+            ret == .unit_type => self.globals.push_str("  ret i32 0\n"),
+            unit.error_row.*.term() != TermId.VAL_EMPTY_ERROR_ROW => {
+                let width = ret.width(self.bits());
+                if width > 8u32 {
+                    std.fmt.format_into(self.globals, "  %tag = trunc i{} %status to i8\n  %fail = icmp ne i8 %tag, 0\n", width);
+                } else {
+                    std.fmt.format_into(self.globals, "  %fail = icmp ne i{} %status, 0\n", width);
+                }
+                self.globals.push_str("  %exit = zext i1 %fail to i32\n  ret i32 %exit\n");
+            },
+            ret == .integer(32u32) => self.globals.push_str("  ret i32 %status\n"),
+            ret matches .integer(_) => {
+                let width = ret.width(self.bits());
+                let cast = if width > 32u32 { "trunc" } else { "zext" }
+                std.fmt.format_into(self.globals, "  %exit = {} i{} %status to i32\n  ret i32 %exit\n", cast, width);
+            },
+            else => return error LlvmBackendErr.UnsupportedIirOp,
+        }
+        self.globals.push_str("}\n");
+    }
+}
+
+fn render(cgu: *CguUnit<>, pool: *SemanticPool<>, cfg: *CodegenConfig) -> !LlvmBackendErr String<> {
+    return error LlvmBackendErr.UnsupportedTarget while cfg.target.endian.* != .little;
+    var world = PoolLayoutWorld<>.new(pool, .pointer_bytes = cfg.target.*.pointer_bytes().as(u32));
+    if cfg.info.* is info? do {
+        for j in 0usize..info.declarations.len() {
+            let definition = info.declarations.get(j).unwrap();
+            let range = definition.fields;
+            let all_fields = info.fields.as_slice();
+            let fields = all_fields.slice(range.start_usize(), range.end_usize()).ok_or(LlvmBackendErr.VerificationFailed)!;
+            world.register(DeclId.new(j.as(u32)).unwrap(), definition.kind, fields, .niche = definition.niche);
+        }
+    }
+    var module = Program { cgu: cgu, pool: pool, cfg: cfg, world: world.ref }
+    var out = String<>.from_str("source_filename = \"luna\"\n");
+    for i in 0usize..cgu.units.len() {
+        let unit = cgu.units[i];
+        luna_iir.verify_iir_unit(unit, pool)! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+        var writer = Writer.new(unit, module.ref);
+        writer.function()!;
+        out.push_str(writer.text.as_str());
+    }
+    out.push_str(module.globals.as_str());
+    for i in 0usize..module.imports.len() {
+        out.push_str(module.imports[i].as_str());
+        out.push_str("\n");
+    }
+    out
+}

@@ -1,0 +1,59 @@
+{-
+    The library reference belongs to the backend. Every compilation has
+    an independent context, module and PIC machine. Copy the final bytes
+    while the LLVM-owned message or memory buffer is still alive.
+-}
+use llvm_kit.{Context, Llvm, LlvmErr, TargetMachine}
+use luna_base.{TargetSpec, str_as_bytes}
+use luna_iir.CodegenConfig;
+use std.prelude.*;
+
+-- LLVM 23 removed Os and Oz from PassBuilder's level grammar. The size
+-- policy is carried by optsize/minsize on the definitions in this case.
+fn level(cfg: *CodegenConfig, major: u32) -> !LlvmErr str {
+    return error LlvmErr.Unsupported while cfg.opt_level.* > 3u8;
+    cfg.opt_size.* match {
+        1u8 => if major >= 23u32 { "O2" } else { "Os" },
+        2u8 => if major >= 23u32 { "O2" } else { "Oz" },
+        0u8 =>
+            cfg.opt_level.* match {
+                0u8 => "O0",
+                1u8 => "O1",
+                2u8 => "O2",
+                _ => "O3",
+            },
+        _ => error LlvmErr.Unsupported,
+    }
+}
+
+fn compile(api: *Llvm, text: str, cfg: *CodegenConfig) -> !LlvmErr Vec<u8> {
+    return error LlvmErr.Unsupported while cfg.target.* != TargetSpec.host_x86_64_linux();
+    let machine = TargetMachine.host(api)!;
+    let context = Context.new(api);
+    let module = context.parse_ir(text)!;
+    machine.configure(module.ref)!;
+    module.verify()!;
+    let (major, _, _) = api.version();
+    let passes = std.fmt.format("{}<{}>", if cfg.lto.* == .thin_lto { "thinlto-pre-link" } else { "default" }, level(cfg, major)!);
+    machine.optimize(module.ref, passes.as_str())!;
+    var bytes = Vec<u8>.new();
+    cfg.artifact.* match {
+        .llvm_ir_text => {
+            let message = module.ir();
+            bytes.extend_from_slice(str_as_bytes(message.as_str()!));
+        },
+        .target_asm => {
+            let assembly = machine.assembly(module.ref)!;
+            bytes.extend_from_slice(assembly.bytes());
+        },
+        .thinlto_bitcode => {
+            let bitcode = module.bitcode()!;
+            bytes.extend_from_slice(bitcode.bytes());
+        },
+        .native_object => {
+            let obj = machine.emit(module.ref)!;
+            bytes.extend_from_slice(obj.bytes());
+        },
+    }
+    bytes
+}

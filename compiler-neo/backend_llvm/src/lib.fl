@@ -4,3 +4,7 @@
 pub use backend.{AbiClass, CAbiParamPlan, LLVM_BACKEND_ABI_VERSION, LlvmBackend, LlvmBackendErr}
 
 use tests;
+
+use emit;
+pub use abi.plan_abi;
+pub use types.LlvmTypeKind;

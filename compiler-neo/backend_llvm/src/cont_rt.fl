@@ -1,0 +1,194 @@
+{-
+    A context belongs to an activation, never to the OS thread. The pool
+    vtable is copied into the live frame before the first stack switch.
+    Slots are protected by a guard page at both ends. The bounded cache
+    exchanges one entire slot at a time and never reads a stale next link.
+-}
+use backend.LlvmBackendErr;
+use luna_base.TargetSpec;
+use std.prelude.*;
+
+fn runtime(target: TargetSpec) -> !LlvmBackendErr String<> {
+    return error LlvmBackendErr.UnsupportedTarget while target != TargetSpec.host_x86_64_linux();
+    var ir = String<>.from_str(switch_amd64());
+    ir.push_str(pool());
+    ir
+}
+
+-- Stack record at the switch point, in increasing address order:
+-- MXCSR and x87 CW, r15, r14, r13, r12, rbx, rbp, continuation PC.
+-- Returning through the synthetic PC leaves RSP aligned before call.
+fn switch_amd64() -> str {
+@builtin.str.raw {
+    source_filename = "flurry_cont_rt"
+    module asm ".text"
+    module asm ".p2align 4"
+    module asm ".globl flurry_ctx_switch"
+    module asm ".hidden flurry_ctx_switch"
+    module asm ".type flurry_ctx_switch,@function"
+    module asm "flurry_ctx_switch:"
+    module asm "pushq %rbp"
+    module asm "pushq %rbx"
+    module asm "pushq %r12"
+    module asm "pushq %r13"
+    module asm "pushq %r14"
+    module asm "pushq %r15"
+    module asm "subq $8,%rsp"
+    module asm "stmxcsr (%rsp)"
+    module asm "fnstcw 4(%rsp)"
+    module asm "movq %rsp,(%rdi)"
+    module asm "movq %rsi,%rsp"
+    module asm "ldmxcsr (%rsp)"
+    module asm "fldcw 4(%rsp)"
+    module asm "addq $8,%rsp"
+    module asm "popq %r15"
+    module asm "popq %r14"
+    module asm "popq %r13"
+    module asm "popq %r12"
+    module asm "popq %rbx"
+    module asm "popq %rbp"
+    module asm "retq"
+    module asm ".size flurry_ctx_switch,.-flurry_ctx_switch"
+    module asm ".p2align 4"
+    module asm ".globl flurry_ctx_seed"
+    module asm ".hidden flurry_ctx_seed"
+    module asm ".type flurry_ctx_seed,@function"
+    module asm "flurry_ctx_seed:"
+    module asm "stmxcsr (%rdi)"
+    module asm "fnstcw 4(%rdi)"
+    module asm "movq %rsi,24(%rdi)"
+    module asm "movq %rdx,32(%rdi)"
+    module asm "leaq flurry_ctx_trampoline(%rip),%rax"
+    module asm "movq %rax,56(%rdi)"
+    module asm "retq"
+    module asm ".size flurry_ctx_seed,.-flurry_ctx_seed"
+    module asm ".p2align 4"
+    module asm ".hidden flurry_ctx_trampoline"
+    module asm ".type flurry_ctx_trampoline,@function"
+    module asm "flurry_ctx_trampoline:"
+    module asm "movq %r13,%rdi"
+    module asm "callq *%r12"
+    module asm "ud2"
+    module asm ".size flurry_ctx_trampoline,.-flurry_ctx_trampoline"
+
+    declare hidden void @flurry_ctx_switch(ptr, ptr) nounwind
+    declare hidden void @flurry_ctx_seed(ptr, ptr, ptr) nounwind
+    }
+}
+
+fn pool() -> str {
+@builtin.str.raw {
+    %pool = type { ptr, ptr, ptr }
+    %ctx = type { ptr, ptr, ptr, i32, i32, ptr, i64, ptr, ptr }
+    %node = type { ptr, ptr, ptr, i32, i32 }
+    @slots = internal global [16 x ptr] zeroinitializer, align 64
+    declare i32 @getpagesize() nounwind
+    declare ptr @mmap(ptr, i64, i32, i32, i32, i64) nounwind
+    declare i32 @mprotect(ptr, i64, i32) nounwind
+    declare i32 @munmap(ptr, i64) nounwind
+    declare void @llvm.trap() cold noreturn nounwind
+    declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1 immarg) nounwind
+    declare void @llvm.memset.p0.i64(ptr, i8, i64, i1 immarg) nounwind
+
+    define ptr @flurry_cont_swap_pool(ptr %ctx, ptr %pool) nounwind {
+        %p = getelementptr %ctx, ptr %ctx, i32 0, i32 2
+        %old = load ptr, ptr %p
+        store ptr %pool, ptr %p
+        ret ptr %old
+    }
+
+    define ptr @flurry_stack_acquire(ptr %table, i64 %request, ptr %out_n) nounwind {
+    entry:
+        %zero = icmp eq i64 %request, 0
+        %n = select i1 %zero, i64 262144, i64 %request
+        %custom = icmp ne ptr %table, null
+        br i1 %custom, label %invoke, label %system
+    invoke:
+        %alloc = load ptr, ptr %table
+        %p = getelementptr %pool, ptr %table, i32 0, i32 2
+        %owner = load ptr, ptr %p
+        %mem = call ptr %alloc(ptr %owner, i64 %n, ptr %out_n)
+        ret ptr %mem
+    system:
+        %huge = icmp ugt i64 %n, 9223372036854775807
+        br i1 %huge, label %failed, label %round
+    round:
+        %ps = call i32 @getpagesize()
+        %page = zext i32 %ps to i64
+        %mask = sub i64 0, %page
+        %end = add i64 %n, %page
+        %last = sub i64 %end, 1
+        %size = and i64 %last, %mask
+        store i64 %size, ptr %out_n
+        %cache = icmp eq i64 %size, 262144
+        br i1 %cache, label %probe, label %new
+    probe:
+        %i = phi i64 [0, %round], [%j, %next]
+        %slot = getelementptr ptr, ptr @slots, i64 %i
+        %old = atomicrmw xchg ptr %slot, ptr null acquire
+        %found = icmp ne ptr %old, null
+        br i1 %found, label %hit, label %next
+    hit:
+        ret ptr %old
+    next:
+        %j = add i64 %i, 1
+        %more = icmp ult i64 %j, 16
+        br i1 %more, label %probe, label %new
+    new:
+        %guards = shl i64 %page, 1
+        %len = add i64 %size, %guards
+        %base = call ptr @mmap(ptr null, i64 %len, i32 0, i32 34, i32 -1, i64 0)
+        %bad = icmp eq ptr %base, inttoptr (i64 -1 to ptr)
+        br i1 %bad, label %failed, label %protect
+    protect:
+        %lo = getelementptr i8, ptr %base, i64 %page
+        %status = call i32 @mprotect(ptr %lo, i64 %size, i32 3)
+        %ok = icmp eq i32 %status, 0
+        br i1 %ok, label %ready, label %undo
+    ready:
+        ret ptr %lo
+    undo:
+        %ignored = call i32 @munmap(ptr %base, i64 %len)
+        br label %failed
+    failed:
+        ret ptr null
+    }
+
+    define void @flurry_stack_release(ptr %table, ptr %stack, i64 %size) nounwind {
+    entry:
+        %custom = icmp ne ptr %table, null
+        br i1 %custom, label %invoke, label %system
+    invoke:
+        %p = getelementptr %pool, ptr %table, i32 0, i32 1
+        %q = getelementptr %pool, ptr %table, i32 0, i32 2
+        %release = load ptr, ptr %p
+        %owner = load ptr, ptr %q
+        call void %release(ptr %owner, ptr %stack, i64 %size)
+        ret void
+    system:
+        %cache = icmp eq i64 %size, 262144
+        br i1 %cache, label %probe, label %drop
+    probe:
+        %i = phi i64 [0, %system], [%j, %next]
+        %slot = getelementptr ptr, ptr @slots, i64 %i
+        %pair = cmpxchg ptr %slot, ptr null, ptr %stack release monotonic
+        %ok = extractvalue {ptr, i1} %pair, 1
+        br i1 %ok, label %done, label %next
+    next:
+        %j = add i64 %i, 1
+        %more = icmp ult i64 %j, 16
+        br i1 %more, label %probe, label %drop
+    drop:
+        %ps = call i32 @getpagesize()
+        %page = zext i32 %ps to i64
+        %neg = sub i64 0, %page
+        %base = getelementptr i8, ptr %stack, i64 %neg
+        %guards = shl i64 %page, 1
+        %len = add i64 %size, %guards
+        %ignored = call i32 @munmap(ptr %base, i64 %len)
+        br label %done
+    done:
+        ret void
+    }
+    }
+}

@@ -7,7 +7,7 @@ test driver_engine_default_options {
     std.panic.assert_eq(opts.opt_level, 0u8);
     std.panic.assert_eq(opts.format, OutputFormat.text);
     let eng = DriverEngine<>.new(opts);
-    std.panic.assert_eq(eng.backend.llvm_major_version, 19u32);
+    std.panic.assert_eq(eng.backend.llvm_major_version, 0u32);
 }
 
 use requests.{DriverCommand, DriverErr}

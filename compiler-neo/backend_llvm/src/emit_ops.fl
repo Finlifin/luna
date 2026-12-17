@@ -1,0 +1,123 @@
+use backend.LlvmBackendErr;
+use emit_fn.{Value, Writer}
+use luna_iir.{Binary, IirInstId, IirInstView}
+use std.prelude.*;
+use types.LlvmTypeKind;
+
+impl:ops Writer {
+    fn number(*self, k: LlvmTypeKind, bits: u64) -> Value {
+        return Value.EMPTY while k == .unit_type;
+        self.instruction(k, std.fmt.format("freeze {} {}", k.name(), bits))
+    }
+
+    fn require_true(*self, check: Value) {
+        let yes = self.fresh();
+        let no = self.fresh();
+        self.branch(check, yes, no);
+        self.mark(no);
+        self.trap();
+        self.mark(yes);
+    }
+
+    fn address(*self, id: IirInstId) -> !LlvmBackendErr Value {
+        let unit = self.unit.*;
+        let view = IirInstView<.unit = unit> { id: id }
+        view match {
+            .local(slot) => Value { ty: .pointer, id: self.slot(slot.index())! },
+            .read_ptr(ptr) => self.visit(ptr)!,
+            _ => {
+                let value = self.visit(id)!;
+                return error LlvmBackendErr.UnsupportedIirOp while value.ty == .unit_type;
+                let addr = self.instruction(.pointer, std.fmt.format("alloca {}, align 16", value.ty.name()));
+                self.store(addr.id, value);
+                addr
+            },
+        }
+    }
+
+    fn negate(*self, id: IirInstId, float_op: bool) -> !LlvmBackendErr Value {
+        let a = self.visit(id)!;
+        if float_op {
+            return self.instruction(a.ty, std.fmt.format("fneg {} %v{}", a.ty.name(), a.id));
+        }
+        self.instruction(a.ty, std.fmt.format("sub {} 0, %v{}", a.ty.name(), a.id))
+    }
+
+    fn cast(*self, v: Value, k: LlvmTypeKind, signed: bool, result_signed: bool) -> !LlvmBackendErr Value {
+        return v while v.ty == k;
+        let f = v.ty;
+        let width = self.module.*.bits();
+        let a = f.width(width);
+        let b = k.width(width);
+        return error LlvmBackendErr.UnsupportedIirOp while a == 0u32 or b == 0u32;
+        let op = when {
+            f == .pointer => "ptrtoint",
+            k == .pointer => "inttoptr",
+            f.floating() and k.floating() => if a < b { "fpext" } else { "fptrunc" },
+            f.floating() => if result_signed { "fptosi" } else { "fptoui" },
+            k.floating() => if signed { "sitofp" } else { "uitofp" },
+            a == b => return Value { id: v.id, ty: k },
+            a > b => "trunc",
+            signed => "sext",
+            else => "zext",
+        }
+        self.instruction(k, std.fmt.format("{} {} %v{} to {}", op, f.name(), v.id, k.name()))
+    }
+
+    fn binary(*self, id: IirInstId, b: Binary) -> !LlvmBackendErr Value {
+        let a = self.visit(b.left)!;
+        let other = self.visit(b.right)!;
+        let k = self.kind(id)!;
+        let signed = self.module.*.signed(self.core(b.left)!);
+        let floating = a.ty.floating();
+        let op = b.code match {
+            64u32 => "add",
+            65u32 => "sub",
+            66u32 => "mul",
+            67u32 => if signed { "sdiv" } else { "udiv" },
+            68u32 => if signed { "srem" } else { "urem" },
+            76u32 => "fadd",
+            77u32 => "fsub",
+            78u32 => "fmul",
+            79u32 => "fdiv",
+            80u32 => "frem",
+            69u32 or 81u32 or 82u32 or 87u32 => if floating { "fcmp oeq" } else { "icmp eq" },
+            70u32 => if floating { "fcmp une" } else { "icmp ne" },
+            71u32
+            or 84u32 =>
+                when {
+                    floating => "fcmp olt",
+                    signed => "icmp slt",
+                    else => "icmp ult",
+                },
+            72u32
+            or 83u32 =>
+                when {
+                    floating => "fcmp ole",
+                    signed => "icmp sle",
+                    else => "icmp ule",
+                },
+            73u32
+            or 85u32 =>
+                when {
+                    floating => "fcmp ogt",
+                    signed => "icmp sgt",
+                    else => "icmp ugt",
+                },
+            74u32
+            or 86u32 =>
+                when {
+                    floating => "fcmp oge",
+                    signed => "icmp sge",
+                    else => "icmp uge",
+                },
+            _ => return error LlvmBackendErr.UnsupportedIirOp,
+        }
+        if b.code == 67u32 or b.code == 68u32 {
+            if not b.check_elided {
+                self.require_true(self.instruction(.integer(1u32), std.fmt.format("icmp ne {} %v{}, 0", other.ty.name(), other.id)));
+            }
+        }
+        self.instruction(k, std.fmt.format("{} {} %v{}, %v{}", op, a.ty.name(), a.id, other.id))
+    }
+}

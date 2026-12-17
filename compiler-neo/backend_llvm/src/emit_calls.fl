@@ -1,0 +1,67 @@
+use backend.LlvmBackendErr;
+use emit_fn.{Value, Writer, convention}
+use luna_iir.{Call, IirInstId}
+use luna_pool.RawTermTag;
+use std.prelude.*;
+
+impl:calls Writer {
+    fn direct(*self, id: IirInstId, c: Call) -> !LlvmBackendErr Value {
+        let u = self.unit.*;
+        let module = self.module.*;
+        let call = u.direct_call(c).ok_or(LlvmBackendErr.VerificationFailed)!;
+        var values = Vec<Value>.new();
+        for i in 0usize..call.arguments.len() {
+            values.push(Value.EMPTY);
+        }
+        for i in 0usize..call.arguments.len() {
+            let arg = u.argument(call, i).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let value = if arg.passing == .value { self.visit(arg.value)! } else { self.address(arg.value)! }
+            values.set(arg.parameter.as(usize), value);
+        }
+        for i in 0usize..call.environments.len() {
+            let arg = u.input(call.environments, i).ok_or(LlvmBackendErr.VerificationFailed)!;
+            values.push(self.visit(arg)!);
+        }
+        if module.pool.*.tag_of(self.core(id)!) == RawTermTag.EFFECT_QUALIFIED {
+            return error LlvmBackendErr.VerificationFailed while self.ctx.* == 0u32;
+            values.push(Value { ty: .pointer, id: self.ctx.* });
+        }
+        let key = u.callee_for(id);
+        var cc = "";
+        var name = String<>.new();
+        var external = true;
+        if key is k? do {
+            name = module.symbol(k);
+            cc = "fastcc ";
+            if module.definition(k) is known? do {
+                cc = convention(known.link_attrs.call_conv.*);
+                external = false;
+            }
+        } else {
+            name.push_str(module.name(c.target));
+        }
+        return error LlvmBackendErr.UnsupportedIirOp while name.is_empty();
+        let k = self.kind(id)!;
+        var prefix = std.fmt.format("{}{} @{}(", cc, k.name(), name.as_str());
+        var expr = std.fmt.format("call {}", prefix.as_str());
+        var first = true;
+        for i in 0usize..values.len() {
+            let val = values.get(i).unwrap();
+            continue while val.ty == .unit_type;
+            if not first {
+                prefix.push_str(", ");
+                expr.push_str(", ");
+            }
+            first = false;
+            prefix.push_str(val.ty.name().as_str());
+            std.fmt.format_into(expr.ref, "{} %v{}", val.ty.name(), val.id);
+        }
+        prefix.push_str(")");
+        expr.push_str(")");
+        if external {
+            let prototype = std.fmt.format("declare {}", prefix.as_str());
+            module.declare(prototype.as_str());
+        }
+        self.instruction(k, expr)
+    }
+}

@@ -1,0 +1,134 @@
+{-
+    SSA values with an aggregate representation carry their complete
+    storage image. Only the layout provider supplies padding and offsets.
+    LLVM never infers a struct layout for packed Flurry records.
+-}
+use backend.LlvmBackendErr;
+use emit.Program;
+use luna_base.DeclId;
+use luna_iir.CodegenDecl;
+use luna_pool.{RawTermTag, TermId, TypeLayout}
+use std.prelude.*;
+
+pub enum LlvmTypeKind {
+    unit_type,
+    integer(u32),
+    half,
+    bfloat,
+    single,
+    double,
+    pointer,
+    aggregate(u32),
+}
+
+derive Clone, Copy, Eq, Debug for LlvmTypeKind;
+
+impl LlvmTypeKind {
+    fn name(self) -> String<> {
+        self match {
+            .unit_type => String<>.from_str("void"),
+            .integer(bits) or .aggregate(bits) => std.fmt.format("i{}", bits),
+            .half => String<>.from_str("half"),
+            .bfloat => String<>.from_str("bfloat"),
+            .single => String<>.from_str("float"),
+            .double => String<>.from_str("double"),
+            .pointer => String<>.from_str("ptr"),
+        }
+    }
+
+    fn width(self, bits: u32) -> u32 {
+        self match {
+            .unit_type => 0u32,
+            .integer(n) or .aggregate(n) => n,
+            .half or .bfloat => 16u32,
+            .single => 32u32,
+            .double => 64u32,
+            .pointer => bits,
+        }
+    }
+
+    fn floating(self) -> bool = self matches .single or .half or .double or .bfloat;
+}
+
+impl:types Program {
+    fn bits(*self) -> u32 = self.cfg.*.target.pointer_bits.*.as(u32);
+
+    fn decl(*self, id: DeclId) -> ?CodegenDecl {
+        let info? = self.cfg.*.info.* else { return null; }
+        info.declarations.get(id.index())
+    }
+
+    fn nominal(*self, t: TermId) -> ?CodegenDecl {
+        let p = self.pool.*;
+        let raw = p.tag_of(t).raw match {
+            11u8 => p.data_of(t),
+            12u8 or 15u8 => p.extra_word(t, 0usize)?,
+            _ => return null,
+        }
+        self.decl(DeclId.new(raw)?)
+    }
+
+    fn layout(*self, t: TermId) -> !LlvmBackendErr TypeLayout {
+        self.world.*.layout_of(t)! {
+            _ => return error LlvmBackendErr.UnsupportedIirOp,
+        }
+    }
+
+    fn storage(*self, t: TermId) -> !LlvmBackendErr LlvmTypeKind {
+        let size = self.layout(t)!.size;
+        return .unit_type while size == 0u64;
+        return error LlvmBackendErr.UnsupportedIirOp while size >= 1048576u64;
+        .aggregate(size.as(u32) * 8u32)
+    }
+
+    fn kind(*self, t: TermId) -> !LlvmBackendErr LlvmTypeKind {
+        let p = self.pool.*;
+        return error LlvmBackendErr.VerificationFailed while not p.contains(t);
+        if p.integer_shape(t) is integer? do {
+            return .integer(integer.width.as(u32));
+        }
+        let data = p.data_of(t);
+        p.tag_of(t).raw match {
+            0u8 =>
+                data match {
+                    2u32 => .integer(1u32),
+                    3u32 or 5u32 => .integer(32u32),
+                    4u32 => .aggregate(self.bits() * 2u32),
+                    8u32..=10u32 => .unit_type,
+                    11u32 => .pointer,
+                    24u32 or 25u32 => .integer(self.bits()),
+                    26u32 => .half,
+                    27u32 => .bfloat,
+                    28u32 => .single,
+                    29u32 => .double,
+                    _ => error LlvmBackendErr.UnsupportedIirOp,
+                },
+            1u8 => if data == 0u32 { .unit_type } else { .integer(data) },
+            3u8 => {
+                let child = TermId.from_raw(data).ok_or(LlvmBackendErr.VerificationFailed)!;
+                let inner = self.layout(child)!;
+                if inner.niche == .non_zero and self.kind(child)! == .pointer {
+                    return .pointer;
+                }
+                self.storage(t)!
+            },
+            4u8 or 6u8..=10u8 or 18u8 => .pointer,
+            5u8 => self.kind(TermId.from_raw(data).ok_or(LlvmBackendErr.VerificationFailed)!)!,
+            21u8 or 44u8 or 58u8 => self.kind(self.child(t, 0usize)!)!,
+            22u8 or 23u8 => .aggregate(self.bits() * 2u32),
+            _ => self.storage(t)!,
+        }
+    }
+
+    fn child(*self, t: TermId, at: usize) -> !LlvmBackendErr TermId {
+        let raw = self.pool.*.extra_word(t, at).ok_or(LlvmBackendErr.VerificationFailed)!;
+        TermId.from_raw(raw).ok_or(LlvmBackendErr.VerificationFailed)
+    }
+
+    fn signed(*self, t: TermId) -> bool {
+        if self.pool.*.integer_shape(t) is shape? do {
+            return shape.signed;
+        }
+        t == TermId.TY_ISIZE
+    }
+}

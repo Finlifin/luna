@@ -1,0 +1,37 @@
+use backend.{AbiClass, CAbiParamPlan}
+use luna_base.TargetSpec;
+use luna_pool.TypeLayout;
+use std.prelude.*;
+use types.LlvmTypeKind;
+
+-- Scalar inputs retain their native class. Larger aggregate returns
+-- receive caller-owned storage. Values passed indirectly use byval.
+pub fn plan_abi(target: TargetSpec, kind: LlvmTypeKind, layout: TypeLayout, returning: bool) -> CAbiParamPlan {
+    let size = layout.size;
+    let direct = when {
+        not (kind matches .aggregate(_)) => true,
+        target.arch == .x86_64 and target.os == .windows => size == 1u64 or size == 2u64 or size == 4u64 or size == 8u64,
+        target.arch == .aarch64 or target.arch == .x86_64 => size <= 16u64,
+        else => size <= target.pointer_bytes().as(u64),
+    }
+    let class: AbiClass = when {
+        size == 0u64 => .ignore_zst,
+        direct => .direct_reg,
+        returning => .indirect_sret,
+        else => .indirect_byval,
+    }
+    CAbiParamPlan { class: class, byte_size: size, align: layout.align }
+}
+
+test aggregate_abi_and_register_boundaries {
+    let shape = TypeLayout { size: 12u64, align: 4u32, niche: .none, fields: luna_base.ExtraSlice.EMPTY, is_zst: false }
+    var t = TargetSpec.host_x86_64_linux();
+    std.panic.assert_eq(plan_abi(t, .aggregate(96u32), shape, true).class, AbiClass.direct_reg);
+    t.os = .windows;
+    std.panic.assert_eq(plan_abi(t, .aggregate(96u32), shape, true).class, AbiClass.indirect_sret);
+    t.arch = .aarch64;
+    std.panic.assert_eq(plan_abi(t, .aggregate(96u32), shape, true).class, AbiClass.direct_reg);
+    t.arch = .x86;
+    t.pointer_bits = 32u8;
+    std.panic.assert_eq(plan_abi(t, .aggregate(96u32), shape, false).class, AbiClass.indirect_byval);
+}
