@@ -37,6 +37,7 @@ fn compile(
     jobs: u16,
     fuel: u64,
     entry: str,
+    discard: bool,
 ) -> !DriverErr ?DeclId {
     let scope = resolve_inputs(project, sources, fc.strings, diags)!;
     let files = lower_inputs(project, scope.ref, sources, fc.strings, diags)!;
@@ -88,7 +89,7 @@ fn compile(
         inputs[i].package_name.* = names.get(files[i].pkg.*.index());
         inputs[i].module_name.* = paths.get(files[i].module.*.index());
     }
-    analyze(fc, inputs.as_slice(), jobs, fuel)!;
+    analyze(fc, inputs.as_slice(), jobs, fuel, discard)!;
     selected
 }
 
@@ -106,7 +107,7 @@ fn process(cmd: DriverCommand, req: SemanticRequest, opts: SessionOptions) -> !D
     }
     var code = 0i32;
     let entry: str = if req.expression.is_empty() { req.entry } else { project.eval_name.as_str() }
-    let selected = compile(fc.ref, project.ref, sources.ref, diags.ref, opts.jobs, req.fuel, entry)! {
+    let selected = compile(fc.ref, project.ref, sources.ref, diags.ref, opts.jobs, req.fuel, entry, cmd == .check_cmd)! {
         .CompilationFailed => {
             code = 1i32;
             null

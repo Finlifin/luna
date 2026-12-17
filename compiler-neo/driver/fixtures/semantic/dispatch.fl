@@ -21,7 +21,8 @@ impl Pt {
 
 fn run() -> u32 {
     let p = Pt { x: 2, y: 4 }
-    p.dot(p.score())
+    let score = Pt { x: 2, y: 4 }.score();
+    p.dot(score)
 }
 
 fn apply(cb: fn(T) -> T, x: T) -> T where T {

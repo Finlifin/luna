@@ -25,6 +25,14 @@ struct Job {
     stage: Stage,
 }
 
+struct Pending {
+    source: usize,
+    module: usize,
+    decl: DeclId,
+}
+
+derive Clone, Copy for Pending;
+
 impl Send for Job {}
 
 impl Task for Job {
@@ -45,7 +53,7 @@ impl Task for Job {
     }
 }
 
-fn run_stage(fc: *Fcu<>, inputs: Slice<UnitInput>, threads: *ThreadPool<Job>, stage: Stage) -> !DriverErr void {
+fn signatures(fc: *Fcu<>, inputs: Slice<UnitInput>, threads: *ThreadPool<Job>) -> !DriverErr void {
     var submitted = Vec<DeclId>.new();
     var group = TaskGroup<Job>.new();
     for i in 0usize..inputs.len() {
@@ -53,16 +61,9 @@ fn run_stage(fc: *Fcu<>, inputs: Slice<UnitInput>, threads: *ThreadPool<Job>, st
         for j in 0usize..source.range.len_usize() {
             let owner = source.hir.owners_slice()[j].*;
             let tag = owner.item_tag;
-            stage match {
-                .signatures => {
-                    continue while kind_for(tag).is_none() or tag == .const_def or tag == .static_def;
-                },
-                .bodies => {
-                    continue while owner.body.is_none() or not (tag matches .fn_def or .test_def or .case_def or .predicate_def);
-                },
-            }
+            continue while kind_for(tag).is_none() or tag == .const_def or tag == .static_def;
             submitted.push(source.decl(j).unwrap());
-            group.push(Job { root: fc, source: source, decl: source.decl(j).unwrap(), stage: stage });
+            group.push(Job { root: fc, source: source, decl: source.decl(j).unwrap(), stage: .signatures });
         }
     }
     let _ = threads.run(group)! {
@@ -70,11 +71,7 @@ fn run_stage(fc: *Fcu<>, inputs: Slice<UnitInput>, threads: *ThreadPool<Job>, st
     }
     for i in 0usize..submitted.len() {
         let id = submitted.get(i).unwrap();
-        let ready = stage match {
-            .signatures => fc.decls.signature(id).is_some(),
-            .bodies => fc.decls.body(id).is_some(),
-        }
-        return error DriverErr.CompilationFailed while not ready;
+        return error DriverErr.CompilationFailed while fc.decls.signature(id).is_none();
     }
 }
 
@@ -97,15 +94,81 @@ fn index_impls(fc: *Fcu<>, inputs: Slice<UnitInput>) -> !DriverErr void {
     fc.impl_index.* = builder.freeze();
 }
 
-fn analyze(fc: *Fcu<>, inputs: Slice<UnitInput>, jobs: u16, fuel: u64) -> !DriverErr void {
+fn analyze(fc: *Fcu<>, inputs: Slice<UnitInput>, jobs: u16, fuel: u64, discard: bool) -> !DriverErr void {
     let workers = (jobs == 0u16).select(1usize, jobs.as(usize));
     return error DriverErr.InvalidRequest while workers > 128usize;
     var threads = ThreadPool<Job>.new(workers)! {
         _ => return error DriverErr.CompilationFailed,
     }
 
-    run_stage(fc, inputs, threads.ref, .signatures)!;
+    signatures(fc, inputs, threads.ref)!;
     index_impls(fc, inputs)!;
     constants.initializers(fc, inputs, fuel)!;
-    run_stage(fc, inputs, threads.ref, .bodies)!;
+    var pt = PerThread<fc>.new(0u8);
+    var local = Vec<Pending>.new();
+    var interfaces = Vec<Pending>.new();
+    for i in 0usize..inputs.len() {
+        let input = inputs[i].*;
+        for j in 0usize..input.range.len_usize() {
+            let owner = input.hir.owners_slice()[j].*;
+            continue while not (owner.item_tag matches .fn_def or .fn_decl or .test_def or .case_def or .predicate_def);
+            let id = input.decl(j).unwrap();
+            verification.register(pt.ref, input, id)!;
+            continue while owner.body.is_none() or owner.item_tag == .fn_decl;
+            let job = Pending { source: i, module: input.hir.module.*.index(), decl: id }
+            if luna_verify.boundary(fc, id) {
+                interfaces.push(job);
+            } else {
+                local.push(job);
+            }
+        }
+    }
+    local
+        .as_slice()
+        .sort_unstable_by(
+            |a, b|
+                do {
+                    let left = a.module.*;
+                    let right = b.module.*;
+                    if left == right { a.decl.*.raw_u32().cmp(b.decl.*.raw_u32().ref) } else { left.cmp(right.ref) }
+                },
+        );
+    let locals = local.as_slice();
+    let public_jobs = interfaces.as_slice();
+    var start = 0usize;
+    while start < local.len() {
+        let module = local[start].module.*;
+        var end = start + 1usize;
+        while end < local.len() and local[end].module.* == module {
+            end += 1usize;
+        }
+        let batch = locals.slice(start, end).unwrap();
+        elaborate(fc, inputs, threads.ref, batch)!;
+        verification.publish(pt.ref, inputs, batch, true, discard)!;
+        start = end;
+    }
+    start = 0usize;
+    while start < interfaces.len() {
+        let end = (start + workers).min(interfaces.len());
+        elaborate(fc, inputs, threads.ref, public_jobs.slice(start, end).unwrap())!;
+        for i in start..end {
+            verification.publish(pt.ref, inputs, public_jobs.slice(i, i + 1usize).unwrap(), false, discard)!;
+        }
+        start = end;
+    }
+}
+
+fn elaborate(fc: *Fcu<>, inputs: Slice<UnitInput>, threads: *ThreadPool<Job>, batch: Slice<Pending>) -> !DriverErr void {
+    var group = TaskGroup<Job>.new();
+    for i in 0usize..batch.len() {
+        let item = batch[i].*;
+        group.push(Job { root: fc, source: inputs[item.source].*, decl: item.decl, stage: .bodies });
+    }
+    let _ = threads.run(group)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    for i in 0usize..batch.len() {
+        let job = batch[i].*;
+        return error DriverErr.CompilationFailed while fc.decls.body(job.decl).is_none();
+    }
 }

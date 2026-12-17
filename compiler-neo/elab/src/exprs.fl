@@ -255,3 +255,28 @@ fn check_in_phase(
     }
     value
 }
+
+-- The declaration barrier must be usable for abstract methods too.
+-- Never visit an implementation just to answer a caller's footprint query.
+pub fn elaborate_contract(pt: *PerThread<fc>, input: UnitInput, unit: *UnitElab<>) -> #emit_diag !ElabErr void where quote fc: *Fcu {
+    let owner = input.owner(unit.owner.*).ok_or(ElabErr.InvalidDeclaration)!;
+    sigs.bind_parameters<fc>(input, unit)!;
+    var state = Expressions<
+        fc,
+        RuntimeOwner> {
+        pt: pt,
+        input: input,
+        unit: unit,
+        returns: unit.result.*,
+        site: owner.node,
+        unreachable: Vec<HirNodeId>.new(),
+        frames: Vec<Frame>.new(),
+    }
+    infra_contracts.lower(state.ref, owner)! {
+        err => {
+            let (code, message) = failure(err);
+            emit_diag(CompilerDiag<>.new(DiagCode.new(code), .error_sev, input.span(state.site), message))#;
+            return error err;
+        },
+    }
+}

@@ -76,3 +76,10 @@ test evaluate_initializer_dependencies_and_reject_cycles {
     std.panic.assert_eq(exhausted.exit_code, 1i32);
     std.panic.assert_eq(exhausted.diagnostics[0usize].code.*.number, 5223u16);
 }
+
+test receiver_move_is_checked_before_arguments {
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let bad = engine.execute(.check_cmd, "compiler-neo/driver/fixtures/wave4/receiver_move.fl").unwrap();
+    std.panic.assert_eq(bad.exit_code, 1i32);
+    std.panic.assert_eq(bad.diagnostics[0usize].code.*.number, 7402u16);
+}

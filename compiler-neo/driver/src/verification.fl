@@ -1,0 +1,120 @@
+{-
+    The declaration barrier publishes interface footprints even for methods
+    without an implementation. A worker can consult any interface while its
+    body is still unstarted. Private components share one publication barrier.
+-}
+use jobs.Pending;
+use luna_base.{DeclId, emit_diag}
+use luna_body_ir.BodyIr;
+use luna_elab.{UnitElab, UnitInput}
+use luna_fcu.{AnalUnit, BodyRead, Fcu, PerThread, QueryErr, UnitResult, VerificationRecord}
+use luna_verify.VerifyOutput;
+use requests.DriverErr;
+use std.prelude.*;
+
+fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void where quote fc: *Fcu {
+    let owner = input.owner(id).unwrap();
+    let h = input.hir;
+    for i in 0usize..h.node(owner.node).unwrap().children.len_usize() {
+        let child = h.child(owner.node, i).unwrap();
+        continue while not (h.node(child).unwrap().element matches .clause(.outcomes_clause) or .clause(.requires_clause));
+        var unit = UnitElab<>.new(id);
+        let checked = luna_elab.elaborate_contract(pt, input, unit.ref)# {
+            emit_diag(d) => fc.report(d),
+        }
+        checked! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+        let words = luna_verify.public_contract(unit.ref.body.body)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+        return error DriverErr.CompilationFailed while not fc.decls.set_contract(id, words.as_slice());
+        break;
+    }
+}
+
+-- All read guards end before the declaration-table write lock is acquired.
+fn certify(
+    pt: *PerThread<fc>,
+    inputs: Slice<UnitInput>,
+    batch: Slice<Pending>,
+    private_group: bool,
+) -> #emit_diag !QueryErr Vec<VerifyOutput<>> where quote fc: *Fcu {
+    var guards = Vec<BodyRead>.new();
+    for i in 0usize..batch.len() {
+        let job = batch[i];
+        let id = job.decl.*;
+        let _ = providers.ensure_fn_body(pt, inputs[job.source.*].*, id)!;
+        guards.push(fc.decls.body(id).ok_or(QueryErr.Failed)!);
+    }
+    var bodies = Vec<*BodyIr<>>.new();
+    for i in 0usize..guards.len() {
+        bodies.push(guards[i].view());
+    }
+    var overlay = luna_elab.protocol_overlay<fc>(inputs[batch[0usize].source.*].*);
+    if private_group {
+        let checked = luna_verify.verify_group(pt, bodies.as_slice(), overlay.ref)#;
+        return checked! {
+            _ => return error QueryErr.Failed,
+        }
+    }
+    let checked = luna_verify.verify_fn_unit(pt, batch[0usize].decl.*, bodies.get(0usize).unwrap(), overlay.ref)#;
+    var outputs = Vec<VerifyOutput<>>.new();
+    outputs
+        .push(
+            checked! {
+                _ => return error QueryErr.Failed,
+            },
+        );
+    outputs
+}
+
+fn provide(pt: *PerThread<fc>, inputs: Slice<UnitInput>, batch: Slice<Pending>, private_group: bool) -> !QueryErr UnitResult where quote fc: *Fcu {
+    let candidate = certify(pt, inputs, batch, private_group)# {
+        emit_diag(d) => fc.report(d),
+    }
+    let results = candidate!;
+    var records = Vec<VerificationRecord>.new();
+    for i in 0usize..results.len() {
+        let result = results.get_ref(i).unwrap();
+        records.push(VerificationRecord { decl: batch[i].decl.*, summary: result.summary.*, words: result.extra_words.as_slice() });
+    }
+    return error QueryErr.Failed while not fc.decls.publish_verified(fc.pool, records.as_slice());
+    UnitResult { handle: batch[0usize].decl.*.raw_u32(), digest: results[0usize].summary.summary_hash.* }
+}
+
+fn publish(
+    pt: *PerThread<fc>,
+    inputs: Slice<UnitInput>,
+    batch: Slice<Pending>,
+    private_group: bool,
+    discard: bool,
+) -> !DriverErr void where quote fc: *Fcu {
+    let first = batch[0usize].decl.*;
+    let leader = AnalUnit.of(.fn_verify, first.raw_u32());
+    let _ = pt.ensure_unit(leader, |worker, key| provide(worker, inputs, batch, private_group))! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    for i in 1usize..batch.len() {
+        let id = batch[i].decl.*;
+        let _ = pt
+            .ensure_unit(
+                AnalUnit.of(.fn_verify, id.raw_u32()),
+                |worker, key|
+                    do {
+                        let _ = worker.ensure_fn_verify(first).ok_or(QueryErr.Failed)!;
+                        let result = fc.decls.summary(id).ok_or(QueryErr.Failed)!;
+                        UnitResult { handle: key.id, digest: result.summary_hash }
+                    },
+            )! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+    }
+    if discard {
+        for i in 0usize..batch.len() {
+            let id = batch[i].decl.*;
+            continue while fc.decls.metadata(id).unwrap().transparent;
+            return error DriverErr.CompilationFailed while not fc.decls.discard_body(id);
+        }
+    }
+}

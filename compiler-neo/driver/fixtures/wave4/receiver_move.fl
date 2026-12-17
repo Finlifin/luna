@@ -1,0 +1,25 @@
+struct Pt {
+    x: u32,
+    y: u32,
+}
+
+trait Score {
+    fn score(self) -> u32;
+}
+
+impl Score for Pt {
+    fn score(self) -> u32 {
+        self.x + self.y
+    }
+}
+
+impl Pt {
+    fn dot(self, n: u32) -> u32 {
+        self.x * n
+    }
+}
+
+fn run() -> u32 {
+    let p = Pt { x: 2, y: 4 }
+    p.dot(p.score())
+}
