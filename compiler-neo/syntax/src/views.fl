@@ -327,8 +327,7 @@ where
                     first: tree.child(self.id.*, 0usize),
                     count: tree.child_count(self.id.*),
                 },
-            tag == .other => tree.tag(self.id.*).unwrap_or(AstTag.invalid),
-            else => builtin.control.runtime_abort(),
+            else => tree.tag(self.id.*).unwrap_or(AstTag.invalid),
         }
     }
 }

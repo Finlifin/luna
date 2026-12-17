@@ -32,8 +32,14 @@ pub fn deliver_domain_alloc(
 ) -> !DecideAllocErr(allocator) !D T where quote allocator: lift Type.vars.Any, T: Type {
     inline if Id<allocator> == Id<DefaultAllocator.default> {
         result! {
-            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
-            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            AllocErr.OutOfMemory => {
+                let failure: !AllocErr T = error AllocErr.OutOfMemory;
+                std.mem.deliver_alloc<allocator>(failure)
+            },
+            AllocErr.InvalidLayout => {
+                let failure: !AllocErr T = error AllocErr.InvalidLayout;
+                std.mem.deliver_alloc<allocator>(failure)
+            },
         }
     } else {
         result

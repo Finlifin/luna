@@ -122,8 +122,7 @@ impl VariantPatternView
                     kind: hir.expr_tag(self.id.*).unwrap(),
                     children: ExtraSlice.new(bits'bitvec[0..32].as(u32), bits'bitvec[32..64].as(u32)).unwrap(),
                 },
-            tag == .other => hir.expr_tag(self.id.*).unwrap_or(HirExprTag.invalid),
-            else => builtin.control.runtime_abort(),
+            else => hir.expr_tag(self.id.*).unwrap_or(HirExprTag.invalid),
         }
     }
 }
