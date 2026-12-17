@@ -89,17 +89,47 @@ cache=$(mktemp -d)
   `choose` 在泛型阶段保留条件清理，`entry` 调用的 `u32` 实例可以消去这些清理。
 - `dump iir` 显示优化前后两份 IIR 和 CGU 缓存键。`--entry` 限定可达实例，省略时从默认根集合出发。
   `relay` 展示实际交付的运行时环境槽。对 `handler.fl` 使用 `--opt-level 0` 保留处理器，
-  级别 1 至 3 会将单次转发的结果直接连到原实参。此阶段只规划代码生成，尚未接通原生后端。
+  级别 1 至 3 会将单次转发的结果直接连到原实参。原生后端消费同一份经过校验的 IIR。
 - 上述示例以独立源码模式运行。自举 CLI 显式传入 `--sysroot library` 时，
   部分内置包声明的签名仍会触发 E5200，包括 `builtin.mem.array` 中的高阶关联项应用。
   下方构建和测试使用 Stage-0 加载完整 sysroot。
+
+## 原生产物和测试
+
+`/tmp/luna-neo` 在 Linux x86-64 上通过 `llvm_kit` 加载 LLVM-C。可执行文件由系统
+`cc`、`clang` 或 `gcc` 驱动链接。指定 `--linker` 时传入兼容的编译器驱动路径。
+以下命令在仓库根目录运行，前两个程序的预期退出码都是 42。
+
+```sh
+examples=compiler-neo/driver/fixtures/wave5
+/tmp/luna-neo build "$examples/app" --release -j 4 -o /tmp/luna-app
+/tmp/luna-app
+/tmp/luna-neo run "$examples/allocator_buffer.fl" -O0
+/tmp/luna-neo test "$examples/tests.fl" --filter succeeds
+/tmp/luna-neo build "$examples/capture.fl" --emit object -o /tmp/capture.o
+/tmp/luna-neo dump llvm "$examples/main.fl" --release
+/tmp/luna-neo dump asm "$examples/main.fl" -O0
+```
+
+- `test` 按名称子串过滤，每个用例运行在独立进程中。去掉上例中的过滤器可观察一个退出码为 7 的失败用例和后续成功用例。
+- `build --emit` 可选 `object`、`bitcode`、`llvm`、`asm`，每次生成单个文件。独立产物按需嵌入续体运行时。
+  可执行文件按 CGU 并行编译。用 `--cache-dir DIR` 选择缓存位置，`--no-cache` 禁用缓存。
+  驱动用内容摘要核验 `.flobj` 和 `.flbc`，通过临时目录链接后再替换目标。
+- `--release` 对应 `-O2`。LLVM 23 使用 `-O2` 配合 `optsize` 或 `minsize` 表达 `-Os` 和 `-Oz`。
+  `--lto=thin` 需要与 LLVM 动态库版本匹配的 `opt`、`llvm-bcanalyzer` 以及可配合 lld 的 clang。
+  `-L`、`-l` 和 `--link-arg` 按原顺序传给链接驱动。
+- `packed.fl`、`packed_constant.fl` 和 `array.fl` 使用隔离的 `--sysroot "$examples/sysroot"`。
+  这里的最小绑定用于验证布局和构造器身份。完整标准库的前端限制仍见上文。
+- 动态方法表、内建操作和栈池回调目前有后端级用例。自举前端还没有完整的动态表、内建操作表
+  和显式栈池选择接线。调试元数据暂未覆盖逐指令真实源位置和局部变量。
 
 ## 快速验证命令
 
 在仓库根目录执行（默认缓存不可写时传 `--cache-dir /tmp/luna-neo-cache`）：
 
 ```sh
-./target/release/luna fmt --check compiler-neo
+./target/release/luna test packages/llvm_kit --sysroot library --cache-dir /tmp/luna-neo-llvm-cache
+./target/release/luna fmt --check compiler-neo packages/llvm_kit
 ./target/release/luna check compiler-neo --workspace --sysroot library --cache-dir /tmp/luna-neo-cache
 ./target/release/luna test compiler-neo --workspace --sysroot library --cache-dir /tmp/luna-neo-cache
 ./target/release/luna build compiler-neo/luna --sysroot library --cache-dir /tmp/luna-neo-cache -o /tmp/luna-neo
@@ -124,4 +154,4 @@ cache=$(mktemp -d)
   分别记录条件取出错误限定值载荷和循环分支内临时字符串清理时的原生崩溃。
 - 冷缓存首次检查 `source_map` 依赖可能触发 [issues/0356-source-map-cold-cache-view-diagnostics.md](../issues/0356-source-map-cold-cache-view-diagnostics.md)（同缓存二次运行或先 build `compiler-neo/luna` 可绕过）。
 - 当前 `packages/fast_num` 与 `packages/cli_kit` 在本机 Stage-0 基线上有既有检查失败，`driver` 与 `luna` 暂未在 `package.fl` 中挂接 `json_kit_neo` 与 `cli_kit`，待上游修复后再接入。
-- `packages/llvm_kit` 当前覆盖 82/202 个 LLVM-C 符号，Phase 4 需在 `packages/llvm_kit` 增量补齐约 120 个 C-API 包装（严禁在 `compiler-neo/` 中绕过 `llvm_kit` 私写裸 `dlopen`）。
+- [0376](../issues/0376-raw-string-const/README.md) 记录 Stage-0 格式化原始字符串常量时丢失分号的问题。
