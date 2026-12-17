@@ -1,0 +1,244 @@
+{-
+    Pratt parser for expressions. Explicitly inherited boundaries constrain
+    each unclosed right operand. Arguments, grouping and collection elements
+    restart unrestricted parsing. Names are captured before advancing.
+-}
+use ast.AstTag;
+use cursor.Cursor;
+use luna_lex.{TokenId, TokenKind}
+use parser.{ParseBoundary, ParseCheckpoint}
+use source_map.{FileId, SourceMap}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+impl:parse_expr_methods Cursor<map, file, A, alloc>
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn expr(*self, floor: u8, boundary: ParseBoundary) -> !AllocErr void {
+        let entered = self.enter()!;
+        return while not entered;
+        let cp = self.mark();
+        self.prefix(boundary)!;
+        while true {
+            let op = self.peek();
+            let bp = self.precedence(op, boundary);
+            break while bp == 0u8 or bp < floor;
+            if bp >= 100u8 {
+                self.postfix(cp, boundary)!;
+            } else {
+                self.infix(cp, op, bp, boundary)!;
+            }
+        }
+        self.leave();
+    }
+
+    fn precedence(*self, op: TokenKind, b: ParseBoundary) -> u8 {
+        op match {
+            .punct_implies => 10u8,
+            .kw_or => 20u8,
+            .kw_and => 30u8,
+            .punct_pipe_gt => 35u8,
+            .punct_lt_eq
+            or .punct_gt_eq
+            or .punct_eq_eq
+            or .punct_bang_eq
+            or .punct_colon
+            or .punct_colon_minus
+            or .punct_subtype
+            or .kw_matches => 40u8,
+            .punct_arrow => 50u8,
+            .sep_gt if b == ParseBoundary.stop_before_angle => 0u8,
+            .sep_lt or .sep_gt => (self.at(self.pos.*).len == 1u32).select(40u8, 55u8),
+            .sep_minus if b == ParseBoundary.stop_before_turnstile and self.text().starts_with("-|") => 0u8,
+            .sep_plus or .sep_minus => 60u8,
+            .sep_star or .sep_slash or .sep_percent => 70u8,
+            .punct_pipe => (b == ParseBoundary.stop_before_pipe).select(0u8, 80u8),
+            .punct_lbrace => (b == ParseBoundary.unrestricted).select(100u8, 0u8),
+            .punct_bang or .punct_question or .punct_hash if b == ParseBoundary.qualifier_operand => 0u8,
+            .punct_lparen or .punct_lbracket or .punct_lt or .kw_match or .kw_do or .punct_bang or .punct_question or .punct_hash => 100u8,
+            .punct_dot
+                if b == ParseBoundary.attribute_operand
+                    and self.ahead(1usize) == TokenKind.ident
+                    and self.ahead(2usize) == TokenKind.punct_colon => 0u8,
+            .punct_dot if self.ahead(1usize) == TokenKind.punct_dot => 38u8,
+            .punct_dot or .punct_quote => 110u8,
+            .lit_str_plain or .lit_str_start if self.prev() == TokenKind.lit_str_plain or self.prev() == TokenKind.lit_str_end => 100u8,
+            _ => 0u8,
+        }
+    }
+
+    fn infix(*self, cp: ParseCheckpoint, op: TokenKind, bp: u8, b: ParseBoundary) -> !AllocErr void {
+        let focus = self.tok();
+        if op == TokenKind.punct_lt_eq or op == TokenKind.punct_gt_eq {
+            let current = self.at(self.pos.*);
+            if self.at(self.pos.* - 1usize).end() == current.start or self.at(self.pos.* + 1usize).start == current.end() {
+                self.complain("comparison operator needs whitespace on both sides", .code = 2005u16)!;
+            }
+        }
+        self.bump();
+        op match {
+            .kw_matches => {
+                self.pattern(0u8, b)!;
+                self.finish(cp, .expr_matches, .focus = focus)
+            },
+            .punct_dot => self.range_tail(cp, focus, b),
+            _ => {
+                let next = (op == TokenKind.punct_arrow).select(bp, bp + 1u8);
+                self.expr(next, b)!;
+                let tag = op.is_separated_op().select(AstTag.expr_sep_binary, AstTag.expr_binary);
+                self.finish(cp, tag, .focus = focus)
+            },
+        }
+    }
+
+    fn range_tail(*self, cp: ParseCheckpoint, focus: TokenId, b: ParseBoundary) -> !AllocErr void {
+        self.require(.punct_dot)!;
+        let inclusive = self.eat(.punct_eq);
+        let open_end = self.peek() match {
+            .punct_comma or .punct_semi or .punct_rparen or .punct_rbracket or .punct_rbrace or .punct_fat_arrow or .eof => true,
+            .punct_lbrace if b == ParseBoundary.stop_before_outer_block => true,
+            _ => false,
+        }
+        if inclusive or not open_end {
+            self.expr(39u8, b)!;
+        }
+        self.finish(cp, .expr_range, .focus = focus)
+    }
+
+    fn prefix(*self, b: ParseBoundary) -> !AllocErr void {
+        let cp = self.mark();
+        self.peek() match {
+            .ident => self.leaf(.expr_ident),
+            .punct_caret => {
+                self.attrs()!;
+                self.expr(50u8, b)!;
+                self.finish(cp, .expr_attributed)
+            },
+            .wildcard => self.leaf(.expr_wildcard),
+            .kw_self_cap => self.leaf(.expr_self_cap),
+            .kw_self_lower => self.leaf(.expr_self_lower),
+            .kw_itself => self.leaf(.expr_itself),
+            .kw_null => self.leaf(.expr_null),
+            .kw_undefined => self.leaf(.expr_undef),
+            .kw_true or .kw_false => self.leaf(.expr_lit),
+            .lit_char
+            or .lit_int_dec
+            or .lit_int_hex
+            or .lit_int_bin
+            or .lit_int_oct
+            or .lit_real
+            or .lit_real_sci
+            or .lit_str_plain => self.literal(.expr_lit),
+            .lit_str_start => self.interpolated(),
+            .punct_dot => {
+                self.bump();
+                return self.range_tail(cp, cp.first_token, b) while self.peek() == TokenKind.punct_dot;
+                self.member(cp, .expr_symbol)
+            },
+            .punct_minus or .kw_not or .kw_error or .kw_defer => {
+                let tag = self.peek() match {
+                    .kw_error => AstTag.expr_error_new,
+                    .kw_defer => AstTag.expr_ty_defer,
+                    _ => AstTag.expr_unary,
+                }
+                self.bump();
+                self.expr(90u8, b)!;
+                self.finish(cp, tag, .focus = cp.first_token)
+            },
+            .punct_lparen or .punct_lbracket => self.collection(),
+            .punct_lbrace if self.double_brace(.punct_lbrace) => self.token_buffer(),
+            .punct_lbrace => self.collection(),
+            .punct_pipe => self.closure(b),
+            .punct_at or .punct_dollar => self.macro_call(cp, .expr_macro_call),
+            .punct_tilde or .punct_quote => self.code_quote(false),
+            .kw_async or .kw_do or .kw_atomic => self.block_prefix(),
+            .kw_unsafe or .kw_comptime if self.ahead(1usize) == TokenKind.punct_lbrace => self.block_prefix(),
+            .kw_for if self.ahead(1usize) == TokenKind.punct_lt => self.type_prefix(b),
+            .kw_inline if not self.anonymous_signature(1usize) => self.control(b),
+            .kw_if or .kw_while or .kw_when or .kw_for or .kw_return or .kw_resume or .kw_break or .kw_continue => self.control(b),
+            .punct_star
+            or .punct_hash
+            or .punct_amp
+            or .punct_percent
+            or .punct_bang
+            or .punct_question
+            or .kw_dyn
+            or .kw_lift
+            or .kw_refines
+            or .kw_forall
+            or .kw_exists
+            or .kw_comptime
+            or .kw_unsafe
+            or .kw_verified
+            or .kw_spec
+            or .kw_pure
+            or .kw_fn
+            or .kw_inline
+            or .punct_lt
+            or .sep_lt => self.type_prefix(b),
+            _ => self.invalid_node("expected an expression"),
+        }
+    }
+
+    fn member(*self, cp: ParseCheckpoint, tag: AstTag) -> !AllocErr void {
+        let focus = self.tok();
+        let name = self.sym();
+        self.peek() match {
+            .ident
+            or .kw_self_cap
+            or .kw_self_lower
+            or .kw_opaque
+            or .kw_static
+            or .kw_extend
+            or .kw_ghost
+            or .kw_lemma
+            or .kw_axiom
+            or .kw_opens
+            or .kw_fn_cap => self.bump(),
+            _ => self.complain("expected a member name")!,
+        }
+        self.finish(cp, tag, .name = name, .focus = focus)
+    }
+
+    fn literal(*self, tag: AstTag) -> !AllocErr void {
+        let cp = self.mark();
+        let last = self.at(self.pos.*).end();
+        self.bump();
+        if self.peek() == TokenKind.ident and self.at(self.pos.*).start == last {
+            let suffix = self.sym();
+            self.bump();
+            return self.finish(cp, tag, .name = suffix, .focus = cp.first_token);
+        }
+        self.finish(cp, tag, .focus = cp.first_token)
+    }
+
+    fn interpolated(*self) -> !AllocErr void {
+        let cp = self.mark();
+        self.leaf(.expr_lit)!;
+        while true {
+            self.peek() match {
+                .interp_ident => self.leaf(.expr_ident)!,
+                .lit_str_part => self.leaf(.expr_lit)!,
+                .interp_start => {
+                    self.bump();
+                    self.expr(0u8, .unrestricted)!;
+                    self.require(.interp_end)!;
+                },
+                .lit_str_end => {
+                    self.literal(.expr_lit)!;
+                    break;
+                },
+                _ => {
+                    self.complain("expected interpolation or closing string")!;
+                    break;
+                },
+            }
+        }
+        self.finish(cp, .expr_str_interp)
+    }
+}

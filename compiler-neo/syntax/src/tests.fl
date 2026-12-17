@@ -23,7 +23,7 @@ test ast_id_niche_and_variant_pattern_view {
 
     let lhs = tree.push_node(AstTag.expr_ident, sym_a.raw_u32().as(u64), ItemRelSpan.SYNTHETIC, t0, t0);
     let rhs = tree.push_node(AstTag.expr_ident, sym_b.raw_u32().as(u64), ItemRelSpan.SYNTHETIC, t0, t0);
-    let packed_bin = lhs.raw_u32().as(u64) + (rhs.raw_u32().as(u64) * 4294967296u64);
+    let packed_bin = (rhs.raw_u32()'bitvec ++ lhs.raw_u32()'bitvec).as(u64);
     let bin = tree.push_node(AstTag.expr_binary, packed_bin, ItemRelSpan.SYNTHETIC, t0, t0);
 
     let view = AstNodeView<map.ref, file, tree.ref> { id: bin }
@@ -33,6 +33,52 @@ test ast_id_niche_and_variant_pattern_view {
         .paren_expr(_) => false,
         .invalid => false,
         .other(_) => false,
+        .item(_) or .expr(_) or .pattern(_) or .take_view(_) or .call(_) or .paren_pat(_) => false,
     }
     std.panic.assert(matched);
+}
+
+use luna_base.{StringPool, emit_diag}
+use luna_lex.{LexErr, TokenStream, tokenize_file}
+use parser.parse_file;
+use source_map.FileId;
+
+fn scan(strings: *StringPool<>) -> !LexErr TokenStream<map, file> where quote map: *SourceMap, quote file: FileId {
+    tokenize_file<map, file>(strings)# {
+        emit_diag(_) => std.panic.panic("unexpected lexical diagnostic"),
+    }
+}
+
+fn parse(tokens: *TokenStream<map, file>, strings: *StringPool<>) -> AstTree<map, file> where quote map: *SourceMap, quote file: FileId {
+    parse_file(tokens, strings)# {
+        emit_diag(_) => std.panic.panic("unexpected syntax diagnostic"),
+    }
+}
+
+test parse_simple_decl {
+    var map = SourceMap<>.new();
+    let file = map.add("expr.fl", "pub fn f(x: u32) -> u32 { x + 1u32 }")! {
+        _ => std.panic.panic("add"),
+    }
+    var strings = StringPool<>.new();
+    var tokens = scan<map.ref, file>(strings.ref)! {
+        _ => std.panic.panic("lex"),
+    }
+    let tree = parse(tokens.ref, strings.ref);
+    std.panic.assert_eq(tree.top_levels().len(), 1usize);
+    let item = tree.top_levels()[0usize].*.node;
+    std.panic.assert_eq(tree.tag(item), AstTag.item_fn);
+    std.panic.assert_eq(tree.symbol(item), strings.lookup("f"));
+    std.panic.assert_eq(tree.tag(tree.body(item).unwrap()), AstTag.expr_block);
+    let view = AstNodeView<map.ref, file, tree.ref> { id: item }
+    let .item { kind, name, visibility, body } = view else { std.panic.panic("expected item view"); }
+    std.panic.assert_eq(kind, AstTag.item_fn);
+    std.panic.assert_eq(name, strings.lookup("f"));
+    std.panic.assert_eq(visibility, luna_base.Visibility.public);
+    std.panic.assert_eq(body, tree.body(item));
+    var out = String<>.new();
+    display.dump_ast_sexpr(tree.ref, tokens.ref, strings.ref, out.ref)! {
+        _ => std.panic.panic("dump"),
+    }
+    std.panic.assert(out.as_str().starts_with("(file_scope (item_fn"));
 }

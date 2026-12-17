@@ -9,17 +9,22 @@
     - 每个节点在首个 token（含 `pub`/`private`/`^attr`）捕获 `ParseCheckpoint`，彻底修复 Stage-0 span 偏差。
     - 所有解析错误通过 `#emit_diag` 发射并在同步点恢复，确保返回可供 `fmt`/`lsp` 使用的 `AstTree`。
 -}
-use ast.{AstTree, TopLevelEntry}
-use builtin.fmt.ByteWriter;
-use luna_base.{StringPool, emit_diag}
+use ast.AstTree;
+use cursor.{Cursor, Issue}
+use luna_base.{CompilerDiag, DiagCode, StringPool, emit_diag}
 use luna_lex.{TokenId, TokenStream}
 use source_map.{FileId, SourceMap}
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 
 pub enum ParseBoundary {
     unrestricted,
     stop_before_outer_block,
+    stop_before_pipe,
+    stop_before_angle,
+    stop_before_turnstile,
+    qualifier_operand,
+    attribute_operand,
 }
 
 derive Clone, Copy, Eq, Debug for ParseBoundary;
@@ -45,7 +50,13 @@ pub struct ParseCheckpoint {
 
 derive Clone, Copy, Eq, Debug for ParseCheckpoint;
 
--- TODO(luna-impl): 实现完整递归下降 + Pratt 运算符优先级解析器（含完整宏语法、predicate、outcomes、<:`、==>`）
+fn emit_issues(issues: Slice<Issue>) -> #emit_diag void {
+    for i in 0usize..issues.len() {
+        let issue = issues[i].*;
+        emit_diag(CompilerDiag<>.new(DiagCode.new(issue.code), .error_sev, issue.span, issue.message))#;
+    }
+}
+
 pub fn parse_file(
     tokens: *TokenStream<map, file, .A = TA, .allocator = talloc>,
     strings: *StringPool<.A = SA, .allocator = salloc>,
@@ -64,15 +75,16 @@ where
     requires SA :- Allocator,
     quote salloc: lift *SA,
 {
-    let _ = tokens;
-    let _ = strings;
-    let _ = config;
-    builtin.control.runtime_abort()
+    var cursor = Cursor<map, file, A, allocator>.new(config);
+    deliver_alloc<allocator>(cursor.load(tokens))!;
+    deliver_alloc<allocator>(cursor.complete())!;
+    emit_issues(cursor.ref.issues.as_slice())#;
+    cursor.tree
 }
 
--- TODO(luna-impl): 实现 Stage-3 局部重 parse（改动落在括号平衡的单顶层项内时复用其余顶层项）
+-- The previous snapshot can belong to a different FileId or SourceMap.
 pub fn reparse_top_level_range(
-    prev: *AstTree<map, file, .A = A, .allocator = alloc>,
+    prev: *AstTree<old_map, old_file, .A = A, .allocator = alloc>,
     new_tokens: *TokenStream<map, file, .A = TA, .allocator = talloc>,
     strings: *StringPool<.A = SA, .allocator = salloc>,
     dirty_start: u32,
@@ -90,57 +102,12 @@ where
     SA: Type,
     requires SA :- Allocator,
     quote salloc: lift *SA,
+    quote old_map: *SourceMap,
+    quote old_file: FileId,
 {
-    let _ = prev;
-    let _ = new_tokens;
-    let _ = strings;
-    let _ = dirty_start;
-    let _ = dirty_end;
-    builtin.control.runtime_abort()
-}
-
--- TODO(luna-impl): 计算 Stage-4 HeaderAstHash 与 BodyAstHash（严格剥离空白、注释与绝对字节偏移）
-pub fn compute_top_level_hashes(tree: *AstTree<map, file, .A = A, .allocator = alloc>, strings: *StringPool<.A = SA, .allocator = salloc>)
-where
-    quote map: *SourceMap,
-    quote file: FileId,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-    SA: Type,
-    requires SA :- Allocator,
-    quote salloc: lift *SA,
-{
-    let _ = tree;
-    let _ = strings;
-    builtin.control.runtime_abort()
-}
-
--- TODO(luna-impl): 输出确定性、括号平衡、已转义的 AST S-expression（对拍 `luna dump --emit ast`）
-pub fn dump_ast_sexpr(
-    tree: *AstTree<map, file, .A = A, .allocator = alloc>,
-    tokens: *TokenStream<map, file, .A = TA, .allocator = talloc>,
-    strings: *StringPool<.A = SA, .allocator = salloc>,
-    out: *W,
-) -> !W.as(ByteWriter).Err void
-where
-    quote map: *SourceMap,
-    quote file: FileId,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-    TA: Type,
-    requires TA :- Allocator,
-    quote talloc: lift *TA,
-    SA: Type,
-    requires SA :- Allocator,
-    quote salloc: lift *SA,
-    W: Type,
-    requires W :- ByteWriter,
-{
-    let _ = tree;
-    let _ = tokens;
-    let _ = strings;
-    let _ = out;
-    builtin.control.runtime_abort()
+    var cursor = Cursor<map, file, A, alloc>.new(ParseConfig.default_config());
+    deliver_alloc<alloc>(cursor.load(new_tokens))!;
+    deliver_alloc<alloc>(cursor.incremental(prev, dirty_start, dirty_end))!;
+    emit_issues(cursor.ref.issues.as_slice())#;
+    cursor.tree
 }

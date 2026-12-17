@@ -1,0 +1,117 @@
+{-
+    Buffer diagnostics so allocation failures stay on the ordinary error row.
+    The owner of a closing delimiter consumes it. On non-progress the
+    enclosing list skips to a separator, block end or declaration starter.
+-}
+use cursor.{Cursor, Issue}
+use luna_base.{DiagSpan, SymId}
+use luna_lex.TokenKind;
+use source_map.{FileId, SourceMap}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+impl:recovery_methods Cursor<map, file, A, alloc>
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn complain(*self, message: str, .code: u16 = 2002u16) -> !AllocErr void {
+        let tok = self.at(self.pos.*);
+        self.issues.try_push(Issue { code: code, span: DiagSpan.new(file, tok.start, tok.len), message: message })
+    }
+
+    fn require(*self, kind: TokenKind) -> !AllocErr void {
+        return while self.eat(kind);
+        kind match {
+            .punct_semi => self.complain("expected a semicolon between statements", .code = 2004u16),
+            .punct_rparen => self.complain("expected closing ')'", .code = 2003u16),
+            .punct_rbrace => self.complain("expected closing '}'", .code = 2003u16),
+            .punct_rbracket => self.complain("expected closing ']'", .code = 2003u16),
+            .punct_gt => self.complain("expected closing '>'", .code = 2003u16),
+            .punct_lbrace => self.complain("expected '{' to open a block", .code = 2001u16),
+            .punct_eq => self.complain("expected '=' before initializer", .code = 2001u16),
+            .punct_fat_arrow => self.complain("expected '=>' after arm", .code = 2001u16),
+            .ident => self.complain("expected an identifier", .code = 2001u16),
+            _ => self.complain("expected a delimiter or keyword", .code = 2001u16),
+        }
+    }
+
+    fn name(*self) -> !AllocErr ?SymId {
+        let sym = self.sym();
+        self.require(.ident)!;
+        sym
+    }
+
+    fn invalid_node(*self, message: str) -> !AllocErr void {
+        self.complain(message)!;
+        let cp = self.mark();
+        self.synchronize();
+        self.finish(cp, .invalid)
+    }
+
+    fn enter(*self) -> !AllocErr bool {
+        if self.depth.* >= self.config.max_depth.* {
+            self.invalid_node("parser depth budget exhausted")!;
+            return false;
+        }
+        self.depth.* += 1usize;
+        true
+    }
+
+    fn leave(*self) {
+        self.depth.* -= 1usize;
+    }
+
+    fn synchronize(*self) {
+        while true {
+            self.peek() match {
+                .eof or .punct_semi or .punct_rbrace or .punct_rparen or .punct_rbracket or .punct_comma => return,
+                .kw_pub or .kw_private or .kw_fn or .kw_struct or .kw_enum or .kw_mod or .kw_const or .kw_impl or .kw_trait or .kw_use => return,
+                _ => self.bump(),
+            }
+        }
+    }
+
+    fn progress(*self, before: usize) -> !AllocErr void {
+        return while self.pos.* != before or self.peek() == TokenKind.eof;
+        self.complain("unexpected token", .code = 2001u16)!;
+        self.bump();
+    }
+
+    {- A mismatched closing delimiter belongs to an outer production.
+       A declaration starter is also a safe place to insert a missing
+       delimiter without discarding the next item. -}
+    fn list_end(*self, close: TokenKind) -> bool {
+        return true while self.peek() == close;
+        self.peek() match {
+            .eof or .punct_semi or .punct_rparen or .punct_rbrace or .punct_rbracket => true,
+            .kw_pub or .kw_private or .kw_struct or .kw_enum or .kw_mod or .kw_const or .kw_impl or .kw_trait => true,
+            _ => false,
+        }
+    }
+
+    fn comma(*self, before: usize, closing: TokenKind) -> !AllocErr void {
+        return while self.peek() == closing or self.eat(.punct_comma);
+        self.complain("expected comma between elements", .code = 2004u16)!;
+        self.progress(before)
+    }
+
+    fn semi(*self) -> !AllocErr void {
+        -- Preserve a redundant statement separator from the input.
+        if self.prev() == TokenKind.punct_rbrace {
+            self.eat(.punct_semi);
+            return;
+        }
+        self.peek() match {
+            .punct_plus
+            or .punct_minus
+            or .punct_star
+            or .punct_slash
+            or .punct_percent => self.complain("binary operator needs whitespace on both sides", .code = 2005u16),
+            _ => self.require(.punct_semi),
+        }
+    }
+}

@@ -1,0 +1,214 @@
+{-
+    Macro invocations retain the balanced input range; only AST forms
+    parse argument syntax here. Template substitution and external input
+    tracking belong to macro expansion, outside this package.
+-}
+use ast.{AstTag, Header}
+use cursor.Cursor;
+use luna_base.SymId;
+use luna_lex.TokenKind;
+use parser.ParseCheckpoint;
+use source_map.{FileId, SourceMap}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+use builtin.text.FromStr;
+
+enum Capture {
+    named,
+    fixed(usize),
+    repeated(usize),
+}
+
+derive Clone, Copy for Capture;
+
+impl:parse_macro_methods Cursor<map, file, A, alloc>
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn define_macro(*self, cp: ParseCheckpoint, header: Header) -> !AllocErr void {
+        let focus = self.tok();
+        let key = self.name()!;
+        let capture = self.capture_spec()!;
+        if key is sym? do {
+            self.templates.try_insert(sym, capture)!;
+        }
+        if self.peek() == TokenKind.punct_lbrace {
+            self.buffer()!;
+        } else {
+            self.invalid_node("expected a template body")!;
+        }
+        self.finish(cp, .item_macro_define, .name = key, .focus = focus, .header = header)
+    }
+
+    fn capture_spec(*self) -> !AllocErr Capture {
+        if self.eat(.punct_lparen) {
+            self.parameters(.punct_rparen, false)!;
+            return .named;
+        }
+        let count = usize.as(FromStr).from_str(self.text())! {
+            _ => {
+                self.complain("expected a template capture count")!;
+                return .named;
+            },
+        }
+        self.require(.lit_int_dec)!;
+        return Capture.fixed(count) while not self.dots();
+        self.pos.* += 3usize;
+        if count == 0usize {
+            self.complain("repeating captures need a positive group size")!;
+            return .named;
+        }
+        Capture.repeated(count)
+    }
+
+    fn capture(*self, name: ?SymId) -> !AllocErr void {
+        let key? = name else { return; }
+        let shape? = self.templates.get(key) else { return self.complain("template must be defined before use"); }
+        let cp = self.mark();
+        shape match {
+            .named => {
+                if self.peek() != TokenKind.punct_lparen {
+                    return self.complain("expected parenthesized template arguments");
+                }
+                return self.buffer();
+            },
+            .fixed(n) => {
+                for _ in 0usize..n {
+                    if self.peek() == TokenKind.eof {
+                        return self.complain("not enough tokens for template");
+                    }
+                    self.bump();
+                }
+            },
+            .repeated(size) => {
+                while self.peek() != TokenKind.punct_dollar and self.peek() != TokenKind.eof {
+                    self.bump();
+                }
+                if (self.pos.* - cp.first_token.index()) % size != 0usize {
+                    self.complain("incomplete template capture group")!;
+                }
+                self.require(.punct_dollar)!;
+            },
+        }
+        if cp.first_token.index() != self.pos.* {
+            self.finish(cp, .expr_token_buffer)!;
+        }
+    }
+
+    fn macro_call(*self, cp: ParseCheckpoint, tag: AstTag) -> !AllocErr void {
+        let template_call = self.peek() == TokenKind.punct_dollar;
+        self.bump();
+        let focus = self.tok();
+        let name = self.name()!;
+        if template_call {
+            self.capture(name)!;
+        } else {
+            while self.eat(.punct_dot) {
+                self.member(self.mark(), .expr_ident)!;
+            }
+            self.peek() match {
+                .punct_lbrace => self.buffer()!,
+                .punct_lparen => {
+                    self.bump();
+                    self.arguments(.punct_lparen)!;
+                },
+                _ => self.complain("expected macro arguments or balanced block")!,
+            }
+        }
+        if tag == AstTag.item_macro_call {
+            self.eat(.punct_semi);
+        }
+        self.finish(cp, tag, .name = name, .focus = focus)
+    }
+
+    fn adjacent(*self) -> bool {
+        self.at(self.pos.*).end() == self.at(self.pos.* + 1usize).start
+    }
+
+    fn double_brace(*self, brace: TokenKind) -> bool {
+        self.peek() == brace and self.ahead(1usize) == brace and self.adjacent()
+    }
+
+    {- Literal token buffers preserve raw tokens, including unmatched
+       parentheses. Only the outer double brace closes the literal.
+       Interpolated expressions start a fresh expression boundary. -}
+    fn token_buffer(*self) -> !AllocErr void {
+        let cp = self.mark();
+        self.pos.* += 2usize;
+        var depth = 0usize;
+        while self.peek() != TokenKind.eof {
+            if depth == 0usize and self.double_brace(.punct_rbrace) {
+                self.pos.* += 2usize;
+                return self.finish(cp, .expr_token_buffer);
+            }
+            self.peek() match {
+                .punct_dollar => {
+                    self.buffer_interpolation()!;
+                    continue;
+                },
+                .punct_lbrace => depth += 1usize,
+                .punct_rbrace => depth = depth.saturating_sub(1usize),
+                _ => {},
+            }
+            self.leaf(.aux_buffer_token)!;
+        }
+        self.complain("expected adjacent closing braces for token buffer", .code = 2003u16)!;
+        self.finish(cp, .expr_token_buffer)
+    }
+
+    fn buffer_interpolation(*self) -> !AllocErr void {
+        let cp = self.mark();
+        let adjacent = self.adjacent();
+        self.bump();
+        let op = self.peek();
+        op match {
+            .punct_dollar if adjacent => {
+                self.bump();
+                return self.finish(cp, .aux_buffer_dollar);
+            },
+            .ident if adjacent => self.leaf(.expr_ident)!,
+            .kw_self_lower if adjacent => self.leaf(.expr_self_lower)!,
+            .punct_lbrace or .punct_lparen if adjacent => {
+                self.bump();
+                self.expr(0u8, .unrestricted)!;
+                self.require((op == TokenKind.punct_lbrace).select(TokenKind.punct_rbrace, TokenKind.punct_rparen))!;
+            },
+            _ => {
+                self.complain("expected an interpolation or escaped dollar in token buffer")!;
+                return self.finish(cp, .invalid);
+            },
+        }
+        self.finish(cp, .aux_buffer_interp)
+    }
+
+    fn buffer(*self) -> !AllocErr void {
+        let cp = self.mark();
+        self.balanced()!;
+        self.finish(cp, .expr_token_buffer)
+    }
+
+    fn balanced(*self) -> !AllocErr void {
+        let entered = self.enter()!;
+        return while not entered;
+        let close = self.peek() match {
+            .punct_lparen => TokenKind.punct_rparen,
+            .punct_lbracket => TokenKind.punct_rbracket,
+            _ => TokenKind.punct_rbrace,
+        }
+        self.bump();
+        while true {
+            self.peek() match {
+                .punct_lbrace or .punct_lbracket or .punct_lparen => self.balanced()!,
+                .punct_rbrace or .punct_rbracket or .punct_rparen or .eof => break,
+                _ => self.bump(),
+            }
+        }
+        self.require(close)!;
+        self.leave();
+    }
+}

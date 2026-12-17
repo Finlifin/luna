@@ -1,0 +1,214 @@
+{-
+    Blocks, local bindings, assignments and jump guards. Match and
+    elimination arms use comma separation independent of their RHS shape.
+    Control conditions propagate the stop-before-body boundary to patterns.
+-}
+use ast.AstTag;
+use cursor.Cursor;
+use luna_lex.TokenKind;
+use parser.{ParseBoundary, ParseCheckpoint}
+use source_map.{FileId, SourceMap}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+impl:parse_stmt_methods Cursor<map, file, A, alloc>
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn starts_body_block(*self) -> bool {
+        return false while self.peek() != TokenKind.punct_lbrace or self.double_brace(.punct_lbrace);
+        return true while self.ahead(1usize) != TokenKind.ident;
+        self.ahead(2usize) != TokenKind.punct_colon and self.ahead(2usize) != TokenKind.punct_comma
+    }
+
+    fn block(*self) -> !AllocErr void {
+        let cp = self.mark();
+        self.members(.expr_block)!;
+        self.finish(cp, .expr_block)
+    }
+
+    fn block_prefix(*self) -> !AllocErr void {
+        let cp = self.mark();
+        let tag = self.peek() match {
+            .kw_unsafe => AstTag.expr_unsafe_block,
+            .kw_atomic => AstTag.expr_atomic_block,
+            .kw_comptime => AstTag.expr_comptime_block,
+            .kw_async => AstTag.expr_async_block,
+            _ => AstTag.expr_do_block,
+        }
+        self.bump();
+        if tag == AstTag.expr_atomic_block and self.eat(.punct_lparen) {
+            self.arguments(.punct_lparen)!;
+        }
+        self.members(.expr_block)!;
+        self.finish(cp, tag)
+    }
+
+    fn statement(*self, cp: ParseCheckpoint, arm: bool) -> !AllocErr void {
+        let attr = self.pending.len() > cp.extra_len;
+        let start = self.mark();
+        let op = self.peek();
+        op match {
+            .kw_let or .kw_var or .kw_const => self.local(start, op)!,
+            .kw_asserts or .kw_assumes or .kw_decreases or .kw_invariant => {
+                let tag = op match {
+                    .kw_decreases => AstTag.clause_decreases,
+                    .kw_invariant => AstTag.clause_invariant,
+                    .kw_asserts => AstTag.clause_asserts,
+                    _ => AstTag.clause_assumes,
+                }
+                self.bump();
+                let label = if self.eat(.punct_colon) { self.name()! } else { null }
+                self.expr(0u8, .unrestricted)!;
+                self.finish(start, tag, .name = label)!;
+            },
+            _ => self.assignment(start)!,
+        }
+        if attr {
+            self.finish(cp, .expr_attributed)!;
+        }
+        return while arm or self.peek() == TokenKind.punct_rbrace;
+        self.semi()
+    }
+
+    fn local(*self, cp: ParseCheckpoint, op: TokenKind) -> !AllocErr void {
+        self.bump();
+        self.pattern(0u8, .unrestricted)!;
+        if self.eat(.punct_colon) {
+            self.expr(0u8, .unrestricted)!;
+        }
+        self.require(.punct_eq)!;
+        self.expr(0u8, .unrestricted)!;
+        if self.eat(.kw_else) {
+            self.block()!;
+        }
+        let tag = op match {
+            .kw_let => AstTag.expr_let,
+            .kw_var => AstTag.expr_var,
+            _ => AstTag.expr_const_stmt,
+        }
+        self.finish(cp, tag)
+    }
+
+    fn assignment(*self, cp: ParseCheckpoint) -> !AllocErr void {
+        self.expr(0u8, .unrestricted)!;
+        let tag = self.peek() match {
+            .punct_eq => AstTag.expr_assign,
+            .punct_plus_eq or .punct_minus_eq or .punct_star_eq or .punct_slash_eq or .punct_percent_eq => AstTag.expr_assign_op,
+            _ => return,
+        }
+        let focus = self.tok();
+        self.bump();
+        self.expr(0u8, .unrestricted)!;
+        self.finish(cp, tag, .focus = focus)
+    }
+
+    fn control(*self, b: ParseBoundary) -> !AllocErr void {
+        let cp = self.mark();
+        let op = self.peek();
+        self.bump();
+        op match {
+            .kw_if or .kw_while or .kw_for => self.conditional(cp, op),
+            .kw_when => {
+                self.arms(.aux_cond_arm)!;
+                self.finish(cp, .expr_when)
+            },
+            .kw_inline => {
+                self.expr(90u8, b)!;
+                self.finish(cp, .expr_inline_stmt)
+            },
+            _ => self.jump(cp, op, b),
+        }
+    }
+
+    fn conditional(*self, cp: ParseCheckpoint, op: TokenKind) -> !AllocErr void {
+        let tag = op match {
+            .kw_for => AstTag.expr_for,
+            .kw_if => AstTag.expr_if,
+            _ => AstTag.expr_while,
+        }
+        let label = if op != TokenKind.kw_if and self.eat(.punct_colon) { self.name()! } else { null }
+        if op == TokenKind.kw_for {
+            self.pattern(0u8, .stop_before_outer_block)!;
+            self.require(.kw_in)!;
+        }
+        self.expr(0u8, .stop_before_outer_block)!;
+        if self.eat(.kw_is) {
+            if self.eat(.kw_do) {
+                self.arms(.aux_match_arm)!;
+                return self.finish(cp, tag, .name = label);
+            }
+            self.pattern(0u8, .stop_before_outer_block)!;
+            self.require(.kw_do)!;
+        }
+        self.block()!;
+        if op == TokenKind.kw_if and self.eat(.kw_else) {
+            if self.peek() == TokenKind.kw_if {
+                self.expr(90u8, .unrestricted)!;
+            } else {
+                self.block()!;
+            }
+        }
+        self.finish(cp, tag, .name = label)
+    }
+
+    fn jump(*self, cp: ParseCheckpoint, op: TokenKind, b: ParseBoundary) -> !AllocErr void {
+        let tag = op match {
+            .kw_break => AstTag.expr_break,
+            .kw_continue => AstTag.expr_continue,
+            .kw_resume => AstTag.expr_resume,
+            _ => AstTag.expr_return,
+        }
+        self.peek() match {
+            .punct_comma or .punct_rbrace or .punct_semi or .kw_while or .eof => {},
+            _ => self.expr(0u8, b)!,
+        }
+        if self.eat(.kw_while) {
+            self.expr(0u8, b)!;
+        }
+        self.finish(cp, tag)
+    }
+
+    fn arms(*self, family: AstTag) -> !AllocErr void {
+        if self.peek() != TokenKind.punct_lbrace {
+            return self.require(.punct_lbrace);
+        }
+        self.bump();
+        while not self.list_end(.punct_rbrace) {
+            let cp = self.mark();
+            self.attrs()!;
+            self.arm(cp, family)!;
+            self.comma(cp.first_token.index(), .punct_rbrace)!;
+        }
+        self.require(.punct_rbrace)
+    }
+
+    fn arm(*self, cp: ParseCheckpoint, family: AstTag) -> !AllocErr void {
+        if self.eat(.kw_use) {
+            self.expr(0u8, .unrestricted)!;
+            return self.finish(cp, .aux_arm_import);
+        }
+        var tag = family;
+        if family == AstTag.aux_cond_arm {
+            if not self.eat(.kw_else) {
+                self.expr(0u8, .unrestricted)!;
+            }
+        } else {
+            if self.eat(.kw_catch) {
+                tag = AstTag.aux_catch_arm;
+            }
+            self.pattern(0u8, .unrestricted)!;
+        }
+        self.require(.punct_fat_arrow)!;
+        if self.starts_body_block() {
+            self.block()!;
+        } else {
+            self.statement(self.mark(), true)!;
+        }
+        self.finish(cp, tag)
+    }
+}

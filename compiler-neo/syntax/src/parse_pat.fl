@@ -1,0 +1,227 @@
+{-
+    Patterns use a separate Pratt table. A condition boundary is inherited
+    by unclosed pattern operands, while parenthesized patterns and argument
+    lists are always unrestricted. Bit segments preserve lexical spelling.
+-}
+use ast.AstTag;
+use cursor.Cursor;
+use luna_lex.TokenKind;
+use parser.{ParseBoundary, ParseCheckpoint}
+use source_map.{FileId, SourceMap}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+impl:parse_pat_methods Cursor<map, file, A, alloc>
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn pattern(*self, floor: u8, b: ParseBoundary) -> !AllocErr void {
+        let entered = self.enter()!;
+        return while not entered;
+        let cp = self.mark();
+        self.pat_prefix(b)!;
+        while true {
+            let bp = self.pat_bp(b);
+            break while bp == 0u8 or bp < floor;
+            self.pat_tail(cp, bp, b)!;
+        }
+        self.leave();
+    }
+
+    fn pat_bp(*self, b: ParseBoundary) -> u8 {
+        self.peek() match {
+            .kw_if or .kw_and => 10u8,
+            .kw_handles => 15u8,
+            .kw_as => 20u8,
+            .kw_or => 30u8,
+            .sep_plus if self.text() == "++" => 35u8,
+            .punct_dot if self.ahead(1usize) == TokenKind.punct_dot => 36u8,
+            .punct_bang or .punct_question => 40u8,
+            .punct_lbrace if b == ParseBoundary.stop_before_outer_block => 0u8,
+            .punct_lparen or .punct_lbrace or .punct_lt => 80u8,
+            .punct_dot => 90u8,
+            _ => 0u8,
+        }
+    }
+
+    fn pat_prefix(*self, b: ParseBoundary) -> !AllocErr void {
+        let cp = self.mark();
+        self.peek() match {
+            .ident => self.leaf(.pat_ident),
+            .wildcard => self.leaf(.pat_wild),
+            .kw_null => self.leaf(.pat_opt_null),
+            .kw_true or .kw_false => self.leaf(.pat_lit),
+            .punct_minus => {
+                self.bump();
+                self.literal(.pat_lit)!;
+                self.finish(cp, .pat_lit, .focus = cp.first_token)
+            },
+            .lit_int_dec or .lit_char or .lit_real or .lit_real_sci or .lit_str_plain => self.literal(.pat_lit),
+            .lit_int_bin or .lit_int_hex or .lit_int_oct or .lit_bit_bin_prefix or .lit_bit_oct_prefix or .lit_bit_hex_prefix => self.bit_pattern(cp),
+            .kw_not or .kw_ref or .kw_async or .kw_error => {
+                let tag = self.peek() match {
+                    .kw_not => AstTag.pat_not,
+                    .kw_ref => AstTag.pat_ref,
+                    .kw_async => AstTag.pat_async,
+                    _ => AstTag.pat_err_err,
+                }
+                self.bump();
+                self.pattern(40u8, b)!;
+                self.finish(cp, tag)
+            },
+            .punct_tilde => self.code_quote(true),
+            .punct_quote => {
+                self.bump();
+                self.member(cp, .pat_expr_as)
+            },
+            .punct_dot => {
+                self.bump();
+                if self.eat(.punct_dot) {
+                    return self.pat_range_tail(cp, b);
+                }
+                self.member(cp, .pat_symbol)
+            },
+            .punct_lparen or .punct_lbracket or .punct_lbrace => {
+                let op = self.peek();
+                self.bump();
+                let comma = self.pat_list(op)!;
+                let tag = op match {
+                    .punct_lbracket => AstTag.pat_list,
+                    .punct_lbrace => AstTag.pat_struct,
+                    _ if not comma and self.pending.len() == cp.extra_len + 1usize => AstTag.pat_paren,
+                    _ => AstTag.pat_tuple,
+                }
+                self.finish(cp, tag)
+            },
+            _ => self.invalid_node("expected a pattern"),
+        }
+    }
+
+    fn pat_range_tail(*self, cp: ParseCheckpoint, b: ParseBoundary) -> !AllocErr void {
+        let inclusive = self.eat(.punct_eq);
+        let open_end = self.peek() match {
+            .punct_comma or .punct_fat_arrow or .punct_rbrace or .punct_rparen or .punct_rbracket or .kw_or => true,
+            .punct_lbrace if b == ParseBoundary.stop_before_outer_block => true,
+            _ => false,
+        }
+        if inclusive or not open_end {
+            self.pattern(37u8, b)!;
+        }
+        self.finish(cp, .pat_range)
+    }
+
+    fn pat_tail(*self, cp: ParseCheckpoint, bp: u8, b: ParseBoundary) -> !AllocErr void {
+        let op = self.peek();
+        let focus = self.tok();
+        self.bump();
+        let tag = op match {
+            .punct_bang => AstTag.pat_err_ok,
+            .punct_question => AstTag.pat_opt_some,
+            .punct_dot if self.eat(.punct_dot) => return self.pat_range_tail(cp, b),
+            .punct_dot => return self.member(cp, .pat_projection),
+            .kw_as => return self.member(cp, .pat_as_bind),
+            .kw_if or .kw_handles or .kw_and => {
+                self.expr(0u8, b)!;
+                if op == TokenKind.kw_and {
+                    self.require(.kw_is)!;
+                    self.pattern(bp + 1u8, b)!;
+                    return self.finish(cp, .pat_and_is, .focus = focus);
+                }
+                (op == TokenKind.kw_if).select(AstTag.pat_guard, AstTag.pat_handler_bind)
+            },
+            .kw_or or .sep_plus => {
+                self.pattern(bp + 1u8, b)!;
+                (op == TokenKind.kw_or).select(AstTag.pat_or, AstTag.pat_concat)
+            },
+            _ => {
+                self.pat_list(op)!;
+                op match {
+                    .punct_lbrace => AstTag.pat_ext_app,
+                    .punct_lt => AstTag.pat_nf_app,
+                    _ => AstTag.pat_app,
+                }
+            },
+        }
+        self.finish(cp, tag, .focus = focus)
+    }
+
+    fn pat_list(*self, op: TokenKind) -> !AllocErr bool {
+        let close = op match {
+            .punct_lbrace => TokenKind.punct_rbrace,
+            .punct_lbracket => TokenKind.punct_rbracket,
+            .punct_lt => TokenKind.punct_gt,
+            _ => TokenKind.punct_rparen,
+        }
+        var comma = false;
+        var rest = false;
+        while not self.list_end(close) {
+            let cp = self.mark();
+            self.attrs()!;
+            if rest {
+                self.complain("a rest pattern must come last")!;
+            }
+            rest = self.pat_element(cp, op)!;
+            if self.peek() == TokenKind.punct_comma {
+                comma = true;
+            }
+            self.comma(cp.first_token.index(), close)!;
+        }
+        self.require(close)!;
+        comma
+    }
+
+    fn pat_element(*self, cp: ParseCheckpoint, op: TokenKind) -> !AllocErr bool {
+        if self.dots() {
+            self.pos.* += 3usize;
+            let tag = (op == TokenKind.punct_lbracket).select(AstTag.pat_list_rest, AstTag.pat_struct_rest);
+            if self.peek() == TokenKind.ident or self.peek() == TokenKind.wildcard {
+                self.pattern(0u8, .unrestricted)!;
+            }
+            self.finish(cp, tag)!;
+            return true;
+        }
+        if self.peek() == TokenKind.ident and self.ahead(1usize) == TokenKind.punct_colon {
+            let key = self.sym();
+            self.pos.* += 2usize;
+            self.pattern(0u8, .unrestricted)!;
+            let tag = (op == TokenKind.punct_lt).select(AstTag.pat_type_bind, AstTag.pat_property);
+            self.finish(cp, tag, .name = key)!;
+            return false;
+        }
+        let attr = self.pending.len() != cp.extra_len;
+        self.pattern(0u8, .unrestricted)!;
+        if attr {
+            self.finish(cp, .expr_attributed)!;
+        }
+        false
+    }
+
+    fn bit_pattern(*self, cp: ParseCheckpoint) -> !AllocErr void {
+        self.bump();
+        while true {
+            self.peek() match {
+                .ident or .lit_int_dec => self.leaf(.pat_lit)!,
+                .punct_lt => {
+                    self.bump();
+                    self.expr(0u8, .stop_before_angle)!;
+                    self.angle_end()!;
+                },
+                .punct_lparen => {
+                    let segment = self.mark();
+                    self.bump();
+                    self.pattern(0u8, .unrestricted)!;
+                    self.require(.punct_colon)!;
+                    self.expr(0u8, .unrestricted)!;
+                    self.require(.punct_rparen)!;
+                    self.finish(segment, .pat_type_bind)!;
+                },
+                _ => break,
+            }
+        }
+        self.finish(cp, .pat_bitvec, .focus = cp.first_token)
+    }
+}

@@ -15,7 +15,7 @@
     - 由 `StableVariantPatternView` 授权编译器合成单次 tag 观察的 jump-table 决策 DAG 与穷尽性证明。
 -}
 use ast.{AstId, AstTag, AstTree}
-use luna_base.SymId;
+use luna_base.{SymId, Visibility}
 use source_map.{FileId, SourceMap}
 use std.prelude.*;
 
@@ -24,6 +24,12 @@ pub enum AstViewTag {
     ident,
     paren_expr,
     binary,
+    item,
+    expr,
+    pattern,
+    paren_pat,
+    take_view,
+    call,
     other,
 }
 
@@ -36,12 +42,33 @@ pub struct AstBinaryView {
 
 derive Clone, Copy, Eq, Debug for AstBinaryView;
 
+pub struct AstItemView {
+    pub kind: AstTag,
+    pub name: ?SymId,
+    pub visibility: Visibility,
+    pub body: ?AstId,
+}
+
+derive Clone, Copy, Eq, Debug for AstItemView;
+
+pub struct AstFamilyView {
+    pub kind: AstTag,
+    pub name: ?SymId,
+    pub first: ?AstId,
+    pub count: usize,
+}
+
+derive Clone, Copy, Eq, Debug for AstFamilyView;
+
 pub pure comptime fn AstViewPayload(tag: Symbol) -> Type {
     tag match {
         .invalid => void,
         .ident => SymId,
         .paren_expr => AstId,
         .binary => AstBinaryView,
+        .item => AstItemView,
+        .paren_pat => AstId,
+        .expr or .pattern or .take_view or .call => AstFamilyView,
         .other => AstTag,
         _ => NoReturn,
     }
@@ -67,7 +94,154 @@ impl VariantPatternView for AstNodeView<map, file, tree> where quote map: *Sourc
             .invalid => .invalid,
             .expr_ident => .ident,
             .expr_paren => .paren_expr,
-            .expr_binary => .binary,
+            .expr_binary or .expr_sep_binary => .binary,
+            .expr_take_view => .take_view,
+            .expr_call or .expr_nf_call or .expr_ext_call or .expr_index_call => .call,
+            .pat_paren => .paren_pat,
+            .item_fn
+            or .item_nf_head
+            or .item_effect
+            or .item_effect_enum
+            or .item_struct
+            or .item_enum
+            or .item_union
+            or .item_trait
+            or .item_assoc
+            or .item_impl
+            or .item_impl_trait
+            or .item_extend
+            or .item_extend_trait
+            or .item_derive
+            or .item_deriver
+            or .item_case
+            or .item_typealias
+            or .item_newtype
+            or .item_const
+            or .item_static
+            or .item_mod
+            or .item_mod_stmt
+            or .item_use
+            or .item_impl_use
+            or .item_test
+            or .item_fn_template
+            or .item_test_template
+            or .item_fn_template_inst
+            or .item_test_template_inst
+            or .item_predicate
+            or .item_axiom
+            or .item_macro_define
+            or .item_macro_use
+            or .item_macro_call => .item,
+            .pat_wild
+            or .pat_ident
+            or .pat_lit
+            or .pat_symbol
+            or .pat_tuple
+            or .pat_list
+            or .pat_list_rest
+            or .pat_struct
+            or .pat_struct_rest
+            or .pat_app
+            or .pat_ext_app
+            or .pat_nf_app
+            or .pat_opt_some
+            or .pat_opt_null
+            or .pat_err_ok
+            or .pat_err_err
+            or .pat_or
+            or .pat_concat
+            or .pat_range
+            or .pat_guard
+            or .pat_and_is
+            or .pat_as_bind
+            or .pat_handler_bind
+            or .pat_ref
+            or .pat_not
+            or .pat_bitvec
+            or .pat_async
+            or .pat_type_bind
+            or .pat_splice
+            or .pat_expr_as
+            or .pat_projection
+            or .pat_property => .pattern,
+            .expr_lit
+            or .expr_str_interp
+            or .expr_str_concat
+            or .expr_symbol
+            or .expr_wildcard
+            or .expr_self_lower
+            or .expr_self_cap
+            or .expr_itself
+            or .expr_null
+            or .expr_undef
+            or .expr_unit
+            or .expr_block
+            or .expr_do_block
+            or .expr_unsafe_block
+            or .expr_comptime_block
+            or .expr_async_block
+            or .expr_atomic_block
+            or .expr_tuple
+            or .expr_list
+            or .expr_object
+            or .expr_lambda
+            or .expr_unary
+            or .expr_range
+            or .expr_assign
+            or .expr_assign_op
+            or .expr_projection
+            or .expr_deref
+            or .expr_refer
+            or .expr_await
+            or .expr_type_cast
+            or .expr_dyn_cast
+            or .expr_handler_use
+            or .expr_post_match
+            or .expr_post_lambda
+            or .expr_effect_prop
+            or .expr_error_prop
+            or .expr_opt_prop
+            or .expr_effect_elim
+            or .expr_error_elim
+            or .expr_opt_elim
+            or .expr_error_new
+            or .expr_if
+            or .expr_when
+            or .expr_while
+            or .expr_for
+            or .expr_return
+            or .expr_resume
+            or .expr_break
+            or .expr_continue
+            or .expr_let
+            or .expr_var
+            or .expr_const_stmt
+            or .expr_inline_stmt
+            or .expr_ty_opt
+            or .expr_ty_ptr
+            or .expr_ty_err
+            or .expr_ty_eff
+            or .expr_ty_reach
+            or .expr_ty_closure
+            or .expr_ty_dyn
+            or .expr_ty_lift
+            or .expr_ty_fn
+            or .expr_ty_forall
+            or .expr_ty_for
+            or .expr_ty_refined
+            or .expr_ty_defer
+            or .expr_ty_ctx_expr
+            or .expr_ty_ctx_pat
+            or .expr_quote_expr
+            or .expr_quote_pat
+            or .expr_splice_expr
+            or .expr_splice_pat
+            or .expr_code_subst
+            or .expr_attributed
+            or .expr_token_buffer
+            or .expr_macro_call
+            or .expr_matches
+            or .expr_exists => .expr,
             _ => .other,
         }
     }
@@ -77,13 +251,32 @@ impl VariantPatternView for AstNodeView<map, file, tree> where quote map: *Sourc
         inline when {
             tag == .invalid => (),
             tag == .ident => SymId.new(bits'bitvec[0..32].as(u32)).unwrap_or(SymId.EMPTY),
-            tag == .paren_expr => AstId.new(bits'bitvec[0..32].as(u32)).unwrap_or(self.id.*),
+            tag == .paren_expr or tag == .paren_pat => AstId.new(bits'bitvec[0..32].as(u32)).unwrap_or(self.id.*),
             tag
                 == .binary =>
                 do {
                     let l = AstId.new(bits'bitvec[0..32].as(u32)).unwrap_or(self.id.*);
                     let r = AstId.new(bits'bitvec[32..64].as(u32)).unwrap_or(self.id.*);
                     AstBinaryView { lhs: l, rhs: r }
+                },
+            tag
+                == .item =>
+                AstItemView {
+                    kind: tree.tag(self.id.*).unwrap(),
+                    name: tree.symbol(self.id.*),
+                    visibility: tree.visibility(self.id.*),
+                    body: tree.body(self.id.*),
+                },
+            tag == .expr
+                or tag == .pattern
+                or tag == .take_view
+                or tag
+                    == .call =>
+                AstFamilyView {
+                    kind: tree.tag(self.id.*).unwrap(),
+                    name: tree.symbol(self.id.*),
+                    first: tree.child(self.id.*, 0usize),
+                    count: tree.child_count(self.id.*),
                 },
             tag == .other => tree.tag(self.id.*).unwrap_or(AstTag.invalid),
             else => builtin.control.runtime_abort(),

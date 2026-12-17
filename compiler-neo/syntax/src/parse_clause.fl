@@ -1,0 +1,148 @@
+{-
+    Parameter lists, where clauses and conditional outcomes. Delimited
+    parameter types use their own local expression boundary. A declaration
+    result and undelimited constraints stop before the body brace.
+-}
+use ast.AstTag;
+use cursor.Cursor;
+use luna_lex.TokenKind;
+use parser.{ParseBoundary, ParseCheckpoint}
+use source_map.{FileId, SourceMap}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+impl:parse_clause_methods Cursor<map, file, A, alloc>
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn parameters(*self, close: TokenKind, type_only: bool) -> !AllocErr void {
+        while not self.list_end(close) {
+            let cp = self.mark();
+            self.attrs()!;
+            self.parameter(cp, close, type_only)!;
+            self.comma(cp.first_token.index(), close)!;
+        }
+        self.require(close)
+    }
+
+    fn parameter(*self, cp: ParseCheckpoint, close: TokenKind, type_only: bool) -> !AllocErr void {
+        while true {
+            self.peek() match {
+                .kw_quote or .kw_catch or .kw_lambda or .kw_implicit or .kw_error or .kw_assoc => self.bump(),
+                .kw_comptime if not type_only or self.ahead(1usize) != TokenKind.kw_fn => self.bump(),
+                _ => break,
+            }
+        }
+        if self.eat(.kw_case) {
+            self.pattern(0u8, .unrestricted)!;
+            return self.finish(cp, .param_node);
+        }
+        let b = (close == TokenKind.punct_pipe).select(ParseBoundary.stop_before_pipe, ParseBoundary.unrestricted);
+        if type_only and not self.dots() and self.peek() != TokenKind.punct_dot and self.ahead(1usize) != TokenKind.punct_colon {
+            self.expr(0u8, b)!;
+            return self.finish(cp, .param_node);
+        }
+        if self.dots() {
+            self.pos.* += 3usize;
+        } else {
+            self.eat(.punct_dot);
+        }
+        if self.peek() == TokenKind.punct_star and self.ahead(1usize) == TokenKind.kw_self_lower {
+            self.bump();
+        }
+        let focus = self.tok();
+        let key = self.sym();
+        self.peek() match {
+            .ident or .kw_self_lower or .kw_itself or .wildcard => self.bump(),
+            _ => self.complain("expected a parameter name")!,
+        }
+        if self.eat(.punct_colon) or self.eat(.punct_colon_minus) {
+            self.expr(0u8, b)!;
+        }
+        if self.eat(.punct_eq) {
+            self.expr(0u8, b)!;
+        }
+        self.finish(cp, .param_node, .name = key, .focus = focus)
+    }
+
+    fn result_and_clauses(*self) -> !AllocErr void {
+        if self.eat(.punct_arrow) {
+            self.expr(0u8, .stop_before_outer_block)!;
+        }
+        self.clauses()
+    }
+
+    fn clauses(*self) -> !AllocErr void {
+        return while not self.eat(.kw_where);
+        while true {
+            let cp = self.mark();
+            self.attrs()!;
+            let tag = self.peek() match {
+                .kw_requires => AstTag.clause_requires,
+                .kw_ensures => AstTag.clause_ensures,
+                .kw_decreases => AstTag.clause_decreases,
+                .kw_outcomes => AstTag.clause_outcomes,
+                _ => AstTag.clause_param,
+            }
+            if tag == AstTag.clause_param {
+                self.decl_clause(cp)!;
+            } else {
+                self.bump();
+                let label = if tag != AstTag.clause_outcomes and self.eat(.punct_colon) { self.name()! } else { null }
+                if tag == AstTag.clause_outcomes and self.peek() == TokenKind.kw_case {
+                    self.outcome_cases()!;
+                } else {
+                    self.expr(0u8, .stop_before_outer_block)!;
+                }
+                self.finish(cp, tag, .name = label)!;
+            }
+            break while not self.eat(.punct_comma);
+            self.peek() match {
+                .punct_lbrace or .punct_semi or .punct_eq or .eof => break,
+                _ => {},
+            }
+        }
+    }
+
+    fn decl_clause(*self, cp: ParseCheckpoint) -> !AllocErr void {
+        self.eat(.kw_quote);
+        let optional = if self.dots() {
+            self.pos.* += 3usize;
+            false
+        } else {
+            self.eat(.punct_dot)
+        }
+        let focus = self.tok();
+        let name = self.name()!;
+        if self.eat(.punct_colon) or self.eat(.punct_colon_minus) {
+            self.expr(0u8, .stop_before_outer_block)!;
+        }
+
+        -- A mandatory last clause leaves "=" for the function body.
+        if optional {
+            self.require(.punct_eq)!;
+            self.expr(0u8, .stop_before_outer_block)!;
+        }
+        self.finish(cp, .clause_param, .name = name, .focus = focus)
+    }
+
+    fn outcome_cases(*self) -> !AllocErr void {
+        while true {
+            let cp = self.mark();
+            self.require(.kw_case)!;
+            let name = if self.eat(.punct_colon) { self.name()! } else { null }
+            if not self.eat(.kw_else) {
+                self.expr(0u8, .stop_before_outer_block)!;
+            }
+            self.require(.punct_fat_arrow)!;
+            self.expr(0u8, .stop_before_outer_block)!;
+            self.finish(cp, .clause_outcome_case, .name = name)!;
+            break while self.peek() != TokenKind.punct_comma or self.ahead(1usize) != TokenKind.kw_case;
+            self.bump();
+        }
+    }
+}

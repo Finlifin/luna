@@ -1,0 +1,81 @@
+{-
+    Stage 4 hashes a length-framed stream of significant token spellings
+    and postorder node shapes. A callable's complete body, including an
+    expression body's "=" and terminator, goes to the body digest even
+    inside an impl. No source coordinates or interner indices are hashed.
+-}
+use ast.{AstId, AstTree}
+use luna_base.{Blake3Hasher, StringPool}
+use luna_lex.TokenId;
+use source_map.{FileId, SourceMap}
+use std.mem.Allocator;
+use std.prelude.*;
+
+fn write_atom(h: *Blake3Hasher, kind: str, spelling: str) {
+    h.write_u32(kind.len().as(u32));
+    h.write_str(kind);
+    h.write_u32(spelling.len().as(u32));
+    h.write_str(spelling);
+}
+
+fn write_shape(h: *Blake3Hasher, tag: str, count: usize) {
+    h.write_u32(tag.len().as(u32));
+    h.write_str(tag);
+    h.write_u32(count.as(u32));
+}
+
+pub fn compute_top_level_hashes(tree: *AstTree<map, file, .A = A, .allocator = alloc>, strings: *StringPool<.A = SA, .allocator = salloc>)
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    SA: Type,
+    requires SA :- Allocator,
+    quote salloc: lift *SA,
+{
+    for i in 0usize..tree.top_levels.len() {
+        hash_entry(tree, i);
+    }
+}
+
+fn hash_entry(tree: *AstTree<map, file, .A = A, .allocator = alloc>, i: usize)
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let first_node = if i == 0usize { 0usize } else { tree.top_levels.get(i - 1usize).unwrap().node.index() + 1usize }
+    var entry = tree.top_levels.get(i).unwrap();
+    var header = Blake3Hasher.new();
+    var body = Blake3Hasher.new();
+    header.write_str("luna.ast.header");
+    body.write_str("luna.ast.body");
+    for idx in entry.token_start.index()..entry.token_end.index() + 1usize {
+        let tok = TokenId.new(idx.as(u32)).unwrap();
+        let atom? = tree.atoms.get(idx) else { continue; }
+        let text = tree.token_text(tok).unwrap_or("");
+        let kind = atom.kind'tag_name;
+        if atom.in_body {
+            write_atom(body.ref, kind, text);
+        } else {
+            write_atom(header.ref, kind, text);
+        }
+    }
+    for idx in first_node..entry.node.index() + 1usize {
+        let id = AstId.new(idx.as(u32)).unwrap();
+        let tag = tree.tag(id).unwrap();
+        let atom? = tree.atoms.get(tree.first_token(id).unwrap().index()) else { continue; }
+        if atom.in_body {
+            write_shape(body.ref, tag'tag_name, tree.child_count(id));
+        } else {
+            write_shape(header.ref, tag'tag_name, tree.child_count(id));
+        }
+    }
+    entry.header_hash = header.finish_128();
+    entry.body_hash = body.finish_128();
+    tree.top_levels[i].* = entry;
+}

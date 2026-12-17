@@ -1,0 +1,466 @@
+{-
+    Parse complete immutable snapshots through the public lexer. Verify
+    zero syntax diagnostics on real source and inspection of recovered
+    siblings after invalid input, independent of message localization.
+-}
+use ast.{AstId, AstTag, AstTree, TopLevelEntry}
+use display.dump_ast_sexpr;
+use luna_base.{StringPool, emit_diag}
+use luna_lex.TokenStream;
+use parser.{ParseConfig, parse_file, reparse_top_level_range}
+use source_map.{FileId, SourceMap}
+use std.mem.{Allocator, ArenaAllocator, DecideAllocErr}
+use std.prelude.*;
+use tests.{parse, scan}
+
+fn collect(
+    tokens: *TokenStream<map, file>,
+    strings: *StringPool<>,
+    count: *usize,
+    config: ParseConfig,
+) -> AstTree<map, file> where quote map: *SourceMap, quote file: FileId {
+    parse_file(tokens, strings, .config = config)# {
+        emit_diag(_) => {
+            count.* += 1usize;
+        },
+    }
+}
+
+fn check_file(path: str) {
+    var map = SourceMap<>.new();
+    let file = map.load(path)! {
+        _ => std.panic.panic("load source"),
+    }
+    var strings = StringPool<>.new();
+    var tokens = scan<map.ref, file>(strings.ref)! {
+        _ => std.panic.panic("scan"),
+    }
+    var count = 0usize;
+    let tree = collect(tokens.ref, strings.ref, count.ref, ParseConfig.default_config());
+    if count != 0usize {
+        std.fmt.eprintln("{} diagnostics in {}", count, path)! {
+            _ => std.panic.panic("write"),
+        }
+    }
+    std.panic.assert_eq(tree.tag(tree.root_id().unwrap()), AstTag.file_scope);
+    std.panic.assert_eq(count, 0usize);
+}
+
+test real_source_files {
+    check_file("compiler-neo/base/src/modifiers.fl");
+    check_file("compiler-neo/base/src/ids.fl");
+    check_file("compiler-neo/base/src/span.fl");
+    check_file("compiler-neo/base/src/strings.fl");
+    check_file("compiler-neo/base/src/hash.fl");
+    check_file("compiler-neo/lex/src/bytes.fl");
+    check_file("compiler-neo/syntax/src/ast.fl");
+    check_file("compiler-neo/syntax/src/parse_expr.fl");
+    check_file("library/std/text/utf8.fl");
+    check_file("library/builtin/types/error_result_ops.fl");
+    check_file("library/builtin/types/optional_ops.fl");
+    check_file("library/std/collections/hash_map.fl");
+    check_file("library/std/fmt/parse.fl");
+    check_file("library/std/sync/channel.fl");
+    check_file("library/std/sync/locks.fl");
+    check_file("library/std/sync/stm.fl");
+    check_file("library/std/sync/thread.fl");
+}
+
+fn reparse(
+    prev: *AstTree<map, old_file>,
+    tokens: *TokenStream<map, file>,
+    strings: *StringPool<>,
+    lo: u32,
+    hi: u32,
+) -> AstTree<map, file> where quote map: *SourceMap, quote old_file: FileId, quote file: FileId {
+    reparse_top_level_range(prev, tokens, strings, lo, hi)# {
+        emit_diag(_) => std.panic.panic("unexpected diagnostic during local reparse"),
+    }
+}
+
+test changed_body_reuses_neighbors {
+    var map = SourceMap<>.new();
+    let old_file = map.add("example.fl", "let A = 2; pub fn f(x: u32) -> u32 { x } fn g() { f(A) }")! {
+        _ => std.panic.panic("source"),
+    }
+    let file = map.add("example.fl", "let A = 2; pub fn f(x: u32) -> u32 { (x + 10u32) } fn g() { f(A) }")! {
+        _ => std.panic.panic("source"),
+    }
+    var strings = StringPool<>.new();
+    var before = scan<map.ref, old_file>(strings.ref)! {
+        _ => std.panic.panic("lex"),
+    }
+    var after = scan<map.ref, file>(strings.ref)! {
+        _ => std.panic.panic("lex"),
+    }
+    var prev = parse(before.ref, strings.ref);
+    let old_function = prev.top_levels()[1usize].*;
+    let local = reparse(prev.ref, after.ref, strings.ref, old_function.byte_end - 3u32, old_function.byte_end - 2u32);
+    let full = parse(after.ref, strings.ref);
+    std.panic.assert_eq(local.reused_count(), 2usize);
+    std.panic.assert_eq(local.len(), full.len());
+    std.panic.assert_eq(local.top_levels().len(), full.top_levels().len());
+    for i in 0usize..local.top_levels().len() {
+        std.panic.assert_eq(local.top_levels()[i].*, full.top_levels()[i].*);
+    }
+    for idx in 0usize..local.len() {
+        let id = AstId.new(idx.as(u32)).unwrap();
+        std.panic.assert_eq(local.rel_span(id), full.rel_span(id));
+        std.panic.assert_eq(local.first_token(id), full.first_token(id));
+        std.panic.assert_eq(local.last_token(id), full.last_token(id));
+    }
+    let changed = local.top_levels()[1usize].*;
+    std.panic.assert_eq(old_function.header_hash, changed.header_hash);
+    std.panic.assert(old_function.body_hash != changed.body_hash);
+    var a = String<>.new();
+    var b = String<>.new();
+    dump_ast_sexpr(local.ref, after.ref, strings.ref, a.ref)! {
+        _ => std.panic.panic("dump"),
+    }
+    dump_ast_sexpr(full.ref, after.ref, strings.ref, b.ref)! {
+        _ => std.panic.panic("dump"),
+    }
+    std.panic.assert_eq(a.as_str(), b.as_str());
+}
+
+fn signature(source: str) -> TopLevelEntry {
+    var map = SourceMap<>.new();
+    let file = map.add("sample.fl", source)! {
+        _ => std.panic.panic("source"),
+    }
+    var strings = StringPool<>.new();
+    var tokens = scan<map.ref, file>(strings.ref)! {
+        _ => std.panic.panic("lex"),
+    }
+    let tree = parse(tokens.ref, strings.ref);
+    tree.top_levels()[0usize].*
+}
+
+test header_ignores_trivia_and_nested_method_bodies {
+    let base = signature("impl Foo { pub fn read(*self) -> u32 = 3; }");
+    let moved = signature("\n-- note\nimpl Foo { pub fn read(*self) -> u32 = {- note -} 3; }");
+    let changed = signature("impl Foo { pub fn read(*self) -> u32 { 42 } }");
+    let renamed = signature("impl Bar { pub fn read(*self) -> u32 = 3; }");
+    std.panic.assert(base.byte_start != moved.byte_start);
+    std.panic.assert_eq(base.header_hash, moved.header_hash);
+    std.panic.assert_eq(base.body_hash, moved.body_hash);
+    std.panic.assert_eq(base.header_hash, changed.header_hash);
+    std.panic.assert(base.body_hash != changed.body_hash);
+    std.panic.assert(base.header_hash != renamed.header_hash);
+}
+
+fn count_tag(tree: *AstTree<map, file>, tag: AstTag) -> usize where quote map: *SourceMap, quote file: FileId {
+    var count = 0usize;
+    let tags = tree.tags_slice();
+    for i in 0usize..tags.len() {
+        if tags[i].* == tag {
+            count += 1usize;
+        }
+    }
+    count
+}
+
+fn check_tags(text: str, expected: Slice<AstTag>) {
+    var map = SourceMap<>.new();
+    let file = map.add("family.fl", text)! {
+        _ => std.panic.panic("source"),
+    }
+    var strings = StringPool<>.new();
+    var tokens = scan<map.ref, file>(strings.ref)! {
+        _ => std.panic.panic("lex"),
+    }
+    var count = 0usize;
+    let tree = collect(tokens.ref, strings.ref, count.ref, ParseConfig.default_config());
+    std.panic.assert_eq(count, 0usize);
+    for i in 0usize..expected.len() {
+        std.panic.assert(count_tag(tree.ref, expected[i].*) > 0usize);
+    }
+}
+
+test outer_braces_remain_owned_by_the_condition {
+    let source =
+        "^attrs.compilation.cold ^{ key: 1 } pub pure fn f(x: T) -> bool { if x matches .v { true } else if (x "
+        "matches (.v { a: _ })) { false } else { true } }";
+    var map = SourceMap<>.new();
+    let file = map.add("condition.fl", source)! {
+        _ => std.panic.panic("source"),
+    }
+    var strings = StringPool<>.new();
+    var tokens = scan<map.ref, file>(strings.ref)! {
+        _ => std.panic.panic("lex"),
+    }
+    let tree = parse(tokens.ref, strings.ref);
+    let entry = tree.top_levels()[0usize].*;
+    std.panic.assert_eq(entry.byte_start, 0u32);
+    std.panic.assert_eq(entry.byte_end.as(usize), source.len());
+    std.panic.assert_eq(tree.visibility(entry.node), luna_base.Visibility.public);
+    std.panic.assert(tree.fn_modifiers(entry.node).is_pure);
+    var rendered = String<>.new();
+    display.dump_ast_sexpr(tree.ref, tokens.ref, strings.ref, rendered.ref)! {
+        _ => std.panic.panic("dump"),
+    }
+    std.panic.assert(rendered.as_str().contains("(modifiers 1)"));
+    std.panic.assert_eq(count_tag(tree.ref, .aux_attribute), 2usize);
+    std.panic.assert_eq(count_tag(tree.ref, .expr_matches), 2usize);
+    std.panic.assert_eq(count_tag(tree.ref, .pat_paren), 1usize);
+    std.panic.assert_eq(count_tag(tree.ref, .expr_paren), 1usize);
+    std.panic.assert_eq(count_tag(tree.ref, .pat_ext_app), 1usize);
+    std.panic.assert_eq(count_tag(tree.ref, .expr_block), 4usize);
+}
+
+test declaration_families {
+    let source =
+        "pure comptime fn Head<T: Type> -> Type = T; effect log(x: str); effect enum Env { now() -> u32, } struct S "
+        "{ x: u8, } enum E { group.{ a, b }, c(u32), d { x: u8 }, } union U { a: u8, } trait P { assoc Out: Type; } "
+        "impl X {} impl:show P for S { assoc Out: Type = u8; } derive:copy Clone, Copy for X; derive fn format() for "
+        "Display {} case value(*self) -> bool { true } typealias N = u8; newtype Number = u8; const A = 2; static B: "
+        "u32 = 3; mod m {} mod n; use a.{b, c as d} impl use @a.show; test a {} template fn add(x: u32) -> u32; "
+        "template test check where body: <|- void> {} fn main use add {} test demo use check {} predicate "
+        "positive(x: u32) { x > 0 } axiom reflexive(x: T);";
+    let expected =
+        [
+            AstTag.item_nf_head,
+            AstTag.item_effect,
+            AstTag.item_effect_enum,
+            AstTag.item_struct,
+            AstTag.item_enum,
+            AstTag.item_union,
+            AstTag.item_trait,
+            AstTag.item_assoc,
+            AstTag.item_impl,
+            AstTag.item_impl_trait,
+            AstTag.item_derive,
+            AstTag.item_deriver,
+            AstTag.item_case,
+            AstTag.item_typealias,
+            AstTag.item_newtype,
+            AstTag.item_const,
+            AstTag.item_static,
+            AstTag.item_mod,
+            AstTag.item_mod_stmt,
+            AstTag.item_use,
+            AstTag.item_impl_use,
+            AstTag.item_test,
+            AstTag.item_fn_template,
+            AstTag.item_test_template,
+            AstTag.item_fn_template_inst,
+            AstTag.item_test_template_inst,
+            AstTag.item_predicate,
+            AstTag.item_axiom,
+        ];
+    check_tags(source, expected.as_slice());
+}
+
+test postfix_type_and_contextual_families {
+    let source =
+        "fn f(t: < x: T |- R >, p: < T -| x: T >) -> #E !SomeErr *T where requires T <: U ==> true, outcomes "
+        "case:one true => system(), case:two else => read(t) { let a = '<.v>; let b = ~<t>; g<*T>(x).map() do |v: "
+        "u32| v; x'bitvec[0..8].as(u8); f().ref.*.dyn(T).use(h).await?#; }";
+    let expected =
+        [
+            AstTag.expr_ty_ctx_expr,
+            AstTag.expr_ty_ctx_pat,
+            AstTag.expr_ty_eff,
+            AstTag.expr_ty_err,
+            AstTag.expr_ty_ptr,
+            AstTag.clause_requires,
+            AstTag.clause_outcomes,
+            AstTag.clause_outcome_case,
+            AstTag.expr_quote_pat,
+            AstTag.expr_splice_expr,
+            AstTag.expr_nf_call,
+            AstTag.expr_post_lambda,
+            AstTag.expr_take_view,
+            AstTag.expr_index_call,
+            AstTag.expr_type_cast,
+            AstTag.expr_refer,
+            AstTag.expr_deref,
+            AstTag.expr_dyn_cast,
+            AstTag.expr_handler_use,
+            AstTag.expr_await,
+            AstTag.expr_opt_prop,
+            AstTag.expr_effect_prop,
+        ];
+    check_tags(source, expected.as_slice());
+}
+
+test attributed_function_type_and_closure_environment {
+    let source =
+        "fn f(callback: ^attrs.abi(.c) unsafe fn(usize) -> usize, "
+        "worker: %{ name: str, i: usize = 0 } fn(usize) -> usize) {}";
+    let expected = [AstTag.expr_attributed, AstTag.aux_attribute, AstTag.expr_ty_closure, AstTag.expr_ty_fn];
+    check_tags(source, expected.as_slice());
+}
+
+test anonymous_signature_at_statement_boundary {
+    let source =
+        "comptime fn Callback() -> Type { fn(u32) -> u32 } "
+        "comptime fn Factory() -> Type { pure comptime fn(Type) -> Type } "
+        "comptime fn Intrinsic() -> Type { pure comptime fn<Type> -> Type } "
+        "comptime fn Procedure() -> Type { inline unsafe fn(usize) -> usize }";
+    let expected = [AstTag.item_fn, AstTag.expr_ty_fn];
+    check_tags(source, expected.as_slice());
+}
+
+test labelled_contracts_and_expression_body {
+    let first = signature("fn f(x: T) -> T where T: Type = x;");
+    let second = signature("fn f(x: T) -> T where T: Type = g(x);");
+    std.panic.assert_eq(first.header_hash, second.header_hash);
+    std.panic.assert(first.body_hash != second.body_hash);
+    let source =
+        "verified fn f(x: T) where T: Type, requires:valid allowed(x), ensures:done true "
+        "{ asserts:bound true; assumes:ok true; invariant:stable true; decreases:limit 1; }";
+    let expected =
+        [
+            AstTag.clause_requires,
+            AstTag.clause_ensures,
+            AstTag.clause_asserts,
+            AstTag.clause_assumes,
+            AstTag.clause_invariant,
+            AstTag.clause_decreases,
+        ];
+    check_tags(source, expected.as_slice());
+}
+
+test pattern_families {
+    let source =
+        "fn f(x: T) { let h handles E = x; x match { 0b10(a: BitVec<2>) => a, 1..=3 or 5 => 1, xs ++ ys if true => "
+        "2, ref a and a is .ok(x) => 3, not null => 4, async Foo<A: t> => 5, [a, ...rest] => 6, .value { key: _ } => "
+        "7, } }";
+    let expected =
+        [
+            AstTag.pat_handler_bind,
+            AstTag.pat_bitvec,
+            AstTag.pat_range,
+            AstTag.pat_or,
+            AstTag.pat_concat,
+            AstTag.pat_guard,
+            AstTag.pat_ref,
+            AstTag.pat_and_is,
+            AstTag.pat_not,
+            AstTag.pat_async,
+            AstTag.pat_nf_app,
+            AstTag.pat_type_bind,
+            AstTag.pat_list_rest,
+            AstTag.pat_ext_app,
+        ];
+    check_tags(source, expected.as_slice());
+}
+
+test token_buffer_parts_and_object_bodies {
+    let source =
+        "fn f(x: T) { let b = {{ { x: \$x, y: \$(x + 1), z: \$\$, t: \$self, q: \${x} } }} "
+        "let a = { { key: 1 }, { key: 2 } } use_value() do { name: x } }";
+    let expected =
+        [
+            AstTag.expr_token_buffer,
+            AstTag.aux_buffer_token,
+            AstTag.aux_buffer_interp,
+            AstTag.aux_buffer_dollar,
+            AstTag.expr_sep_binary,
+            AstTag.expr_self_lower,
+            AstTag.expr_object,
+            AstTag.expr_post_lambda,
+        ];
+    check_tags(source, expected.as_slice());
+}
+
+test macro_families {
+    let source =
+        "define fixed 2 { fn \$0() { \$1 } } \$fixed one 1 define many 2 ... { const \$0 = \$1; } \$many A 1 B 2 \$ define wrap(x) { (\$x) } \$wrap(1 + 2) @use m.*; @path(1, 2); @path { {x} [y] } fn f() { let buf = {{ abc (\$x) }} let data = @builtin.include_str(\"input.fl\"); }";
+    let expected = [AstTag.item_macro_define, AstTag.item_macro_use, AstTag.item_macro_call, AstTag.expr_token_buffer, AstTag.expr_macro_call];
+    check_tags(source, expected.as_slice());
+}
+
+test missing_delimiters_preserve_following_declarations {
+    var map = SourceMap<>.new();
+    let file = map.add("broken.fl", "fn f(a: u32; struct Bad pub const AFTER = 1;")! {
+        _ => std.panic.panic("source"),
+    }
+    var strings = StringPool<>.new();
+    var tokens = scan<map.ref, file>(strings.ref)! {
+        _ => std.panic.panic("lex"),
+    }
+    var count = 0usize;
+    let tree = collect(tokens.ref, strings.ref, count.ref, ParseConfig.default_config());
+    std.panic.assert(count >= 2usize);
+    std.panic.assert_eq(tree.top_levels().len(), 3usize);
+    let tail = tree.top_levels()[2usize].*;
+    std.panic.assert_eq(tree.symbol(tail.node), strings.lookup("AFTER"));
+}
+
+test recovery_and_budgets {
+    var map = SourceMap<>.new();
+    let file = map.add("broken.fl", "const A = ; const B = ; ^one ^two ^three fn deep() { (((((1))))) } pub const END = 42;")! {
+        _ => std.panic.panic("source"),
+    }
+    var strings = StringPool<>.new();
+    var tokens = scan<map.ref, file>(strings.ref)! {
+        _ => std.panic.panic("lex"),
+    }
+    var count = 0usize;
+    let tree = collect(tokens.ref, strings.ref, count.ref, ParseConfig { max_depth: 4usize, max_attr_chain: 2usize });
+    std.panic.assert(count >= 4usize);
+    std.panic.assert(count_tag(tree.ref, .invalid) >= 3usize);
+    let tail = tree.top_levels()[tree.top_levels().len() - 1usize].*;
+    std.panic.assert_eq(tree.symbol(tail.node), strings.lookup("END"));
+}
+
+fn in_arena(tokens: *TokenStream<map, file>, strings: *StringPool<>) -> !DecideAllocErr(alloc) AstTree<map, file, .A = A, .allocator = alloc>
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    parse_file<map, file, .A = A, .allocator = alloc>(tokens, strings)# {
+        emit_diag(_) => std.panic.panic("unexpected syntax diagnostic"),
+    }
+}
+
+test arena_and_escaped_dump {
+    var map = SourceMap<>.new();
+    let file = map.add("escaped.fl", "const MSG = \"中\\\"()\\n\";")! {
+        _ => std.panic.panic("source"),
+    }
+    var strings = StringPool<>.new();
+    var tokens = scan<map.ref, file>(strings.ref)! {
+        _ => std.panic.panic("lex"),
+    }
+    var arena = ArenaAllocator<>.new();
+    let tree = in_arena<map.ref, file, ArenaAllocator<>, arena.ref>(tokens.ref, strings.ref)! {
+        _ => std.panic.panic("allocation"),
+    }
+    var out = String<>.new();
+    dump_ast_sexpr(tree.ref, tokens.ref, strings.ref, out.ref)! {
+        _ => std.panic.panic("dump"),
+    }
+    std.panic.assert(out.as_str().contains("\\\"中"));
+    std.panic.assert(out.as_str().contains("()\\\\n"));
+    std.panic.assert(out.as_str().ends_with("))))"));
+}
+
+test modifiers_belong_to_their_own_signature {
+    let source = "pub struct Hooks { plain: fn(u32) -> u32, build: pure comptime fn(Type) -> Type, }";
+    var map = SourceMap<>.new();
+    let file = map.add("hooks.fl", source)! {
+        _ => std.panic.panic("source"),
+    }
+    var strings = StringPool<>.new();
+    var tokens = scan<map.ref, file>(strings.ref)! {
+        _ => std.panic.panic("lex"),
+    }
+    let tree = parse(tokens.ref, strings.ref);
+    let item = tree.top_levels()[0usize].node.*;
+    let first = tree.child(item, 0usize).unwrap();
+    let second = tree.child(item, 1usize).unwrap();
+    std.panic.assert_eq(tree.fn_modifiers(first).to_u16(), 0u16);
+    std.panic.assert_eq(tree.fn_modifiers(second).to_u16(), 0u16);
+    let plain = tree.child(first, 0usize).unwrap();
+    let build = tree.child(second, 0usize).unwrap();
+    std.panic.assert_eq(tree.fn_modifiers(plain).to_u16(), 0u16);
+    let flags = tree.fn_modifiers(build);
+    std.panic.assert(flags.is_pure and flags.is_comptime);
+    std.panic.assert_eq(flags.to_u16(), 3u16);
+}

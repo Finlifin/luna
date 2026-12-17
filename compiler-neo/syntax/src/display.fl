@@ -1,0 +1,82 @@
+{-
+    Stream S-expressions into a generic ByteWriter. Parent and ordinal
+    links replace a recursive display stack even for long postfix chains.
+    Debug for str escapes quotes, controls and backslashes.
+-}
+use ast.{AstTag, AstTree}
+use builtin.fmt.{ByteWriter, Debug}
+use luna_base.StringPool;
+use luna_lex.TokenStream;
+use source_map.{FileId, SourceMap}
+use std.mem.Allocator;
+use std.prelude.*;
+
+fn write_label(out: *W, key: str, value: str) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    out.write_str(" (")!;
+    out.write_str(key)!;
+    out.write_str(" ")!;
+    value.write_debug(out)!;
+    out.write_str(")")
+}
+
+pub fn dump_ast_sexpr(
+    tree: *AstTree<map, file, .A = A, .allocator = alloc>,
+    tokens: *TokenStream<map, file, .A = TA, .allocator = talloc>,
+    strings: *StringPool<.A = SA, .allocator = salloc>,
+    out: *W,
+) -> !W.as(ByteWriter).Err void
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    TA: Type,
+    requires TA :- Allocator,
+    quote talloc: lift *TA,
+    SA: Type,
+    requires SA :- Allocator,
+    quote salloc: lift *SA,
+    W: Type,
+    requires W :- ByteWriter,
+{
+    let root? = tree.root_id() else { return out.write_str("(file_scope)"); }
+    var id = root;
+    var index = 0usize;
+    while true {
+        if index == 0usize {
+            let tag = tree.tag(id).unwrap_or(AstTag.invalid);
+            out.write_str("(")!;
+            out.write_str(tag'tag_name)!;
+            if tree.symbol(id) is name? do {
+                write_label(out, "name", strings.get(name).unwrap_or(""))!;
+            }
+            if tree.header(id) is info? do {
+                write_label(out, "visibility", info.vis'tag_name)!;
+                let modifiers = info.flags.to_u16();
+                if modifiers != 0u16 {
+                    out.write_str(" (modifiers ")!;
+                    modifiers.write_debug(out)!;
+                    out.write_str(")")!;
+                }
+            }
+            if tree.focus_token(id) is tok? do {
+                if tree.symbol(id).is_none() or tag == AstTag.expr_lit or tag == AstTag.pat_lit {
+                    let text = tree.token_text(tok).unwrap_or("");
+                    write_label(out, "token", text)!;
+                }
+            }
+        }
+        if tree.child(id, index) is child? do {
+            out.write_str(" ")!;
+            id = child;
+            index = 0usize;
+            continue;
+        }
+        out.write_str(")")!;
+        let links = tree.links(id);
+        let parent? = links.parent else { break; }
+        index = links.ordinal.as(usize) + 1usize;
+        id = parent;
+    }
+}

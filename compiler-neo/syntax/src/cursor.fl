@@ -1,0 +1,231 @@
+{-
+    Significant-token cursor and bottom-up node builder. The suffix of
+    pending starting at a checkpoint is precisely the immediate children
+    of that production. Reducing it never revisits the completed subtrees.
+    Every item resets the byte origin. Source and trivia remain borrowed.
+-}
+use ast.{AstId, AstLinks, AstTag, AstTree, Atom, Header, TopLevelEntry, empty_tree}
+use hash.hash_entry;
+use luna_base.{DiagSpan, Digest128, ExtraSlice, ItemRelSpan, SymId}
+use luna_lex.{TokenId, TokenKind, TokenStream}
+use parse_macro.Capture;
+use parser.{ParseCheckpoint, ParseConfig}
+use source_map.{FileId, SourceMap}
+use std.collections.HashMap;
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+struct Issue {
+    code: u16,
+    span: DiagSpan,
+    message: str,
+}
+
+derive Clone, Copy for Issue;
+
+struct Cursor
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    A: Type,
+    quote alloc: lift *A,
+    requires A :- Allocator,
+{
+    tree: AstTree<map, file, .A = A, .allocator = alloc>,
+    pending: Vec<AstId, .A = A, .allocator = alloc>,
+    issues: Vec<Issue, .A = A, .allocator = alloc>,
+    templates: HashMap<SymId, Capture, .A = A, .allocator = alloc>,
+    config: ParseConfig,
+    pos: usize,
+    origin: u32,
+    depth: usize,
+}
+
+impl Cursor<map, file, A, alloc>
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn new(config: ParseConfig) -> Self {
+        Self {
+            tree: empty_tree<map, file, A, alloc>(),
+            pending: Vec<AstId, .A = A, .allocator = alloc>.new(),
+            issues: Vec<Issue, .A = A, .allocator = alloc>.new(),
+            templates: HashMap<SymId, Capture, .A = A, .allocator = alloc>.new(),
+            config: config,
+            pos: 0usize,
+            origin: 0u32,
+            depth: 0usize,
+        }
+    }
+
+    fn load(*self, tokens: *TokenStream<map, file, .A = TA, .allocator = talloc>) -> !AllocErr void
+    where
+        TA: Type,
+        requires TA :- Allocator,
+        quote talloc: lift *TA,
+    {
+        self.tree.atoms.try_reserve(tokens.len())!;
+        for i in 0usize..tokens.len() {
+            let id = TokenId.new(i.as(u32)).unwrap();
+            let span = tokens.span(id).unwrap();
+            self
+                .tree
+                .atoms
+                .try_push(
+                    Atom {
+                        kind: tokens.kind(id).unwrap(),
+                        in_body: false,
+                        sym: tokens.sym(id),
+                        start: span.start_offset().as(u32),
+                        len: span.len_bytes().as(u32),
+                    },
+                )!;
+        }
+    }
+
+    fn at(*self, pos: usize) -> Atom {
+        let atom? = self.tree.atoms.get(pos) else {
+            let end = map.text(file).unwrap_or("").len().as(u32);
+            return Atom { kind: .eof, sym: null, in_body: false, start: end, len: 0u32 }
+        }
+        atom
+    }
+
+    fn tok(*self) -> TokenId = TokenId.new(self.pos.*.as(u32)).unwrap();
+    fn peek(*self) -> TokenKind = self.at(self.pos.*).kind;
+    fn ahead(*self, n: usize) -> TokenKind = self.at(self.pos.* + n).kind;
+    fn prev(*self) -> TokenKind = self.at(self.pos.*.saturating_sub(1usize)).kind;
+    fn sym(*self) -> ?SymId = self.at(self.pos.*).sym;
+    fn text(*self) -> &map.buffer() str = self.tree.token_text(self.tok()).unwrap_or("");
+
+    fn bump(*self) {
+        if self.peek() != TokenKind.eof {
+            self.pos.* += 1usize;
+        }
+    }
+
+    fn eat(*self, kind: TokenKind) -> bool {
+        return false while self.peek() != kind;
+        self.bump();
+        true
+    }
+
+    fn mark(*self) -> ParseCheckpoint {
+        ParseCheckpoint { first_token: self.tok(), node_count: self.tree.len(), extra_len: self.pending.len() }
+    }
+
+    fn last_id(*self) -> AstId = self.pending.get(self.pending.len() - 1usize).unwrap();
+
+    fn pack_children(*self, tag: AstTag, start: usize, links: *AstLinks) -> !AllocErr u64 {
+        let count = self.pending.len() - start;
+        tag match {
+            .expr_ident => return links.name.*.unwrap_or(SymId.EMPTY).raw_u32().as(u64),
+            .expr_paren or .pat_paren if count == 1usize => return self.last_id().raw_u32().as(u64),
+            .expr_binary or .expr_sep_binary if count == 2usize => {
+                let left = self.pending.get(start).unwrap().raw_u32();
+                let right = self.last_id().raw_u32();
+                return (right'bitvec ++ left'bitvec).as(u64);
+            },
+            _ => {},
+        }
+        let off = self.tree.extra.len();
+        return error AllocErr.OutOfMemory while count > u32.MAX.as(usize) - off;
+        let range = ExtraSlice.new(off.as(u32), count.as(u32)).unwrap();
+        links.children.* = range;
+        self.tree.extra.try_reserve(count)!;
+        for idx in start..self.pending.len() {
+            self.tree.extra.try_push(self.pending.get(idx).unwrap().raw_u32())!;
+        }
+        (range.len'bitvec ++ range.start'bitvec).as(u64)
+    }
+
+    fn finish(*self, cp: ParseCheckpoint, tag: AstTag, .name: ?SymId = null, .focus: ?TokenId = null, .header: ?Header = null) -> !AllocErr void {
+        let first = cp.first_token;
+        let end = self.pos.*.saturating_sub(1usize);
+        let last = TokenId.new(end.max(first.index()).as(u32)).unwrap();
+        let lo = self.at(first.index()).start;
+        let hi = self.at(last.index()).end();
+        let span = ItemRelSpan.direct(lo - self.origin.*, hi - lo).unwrap();
+        var links = AstLinks { name: name, focus: focus, parent: null, ordinal: 0u32, children: ExtraSlice.EMPTY, header: null }
+        if header is info? do {
+            links.header = self.tree.modifiers.len().as(u32);
+            self.tree.modifiers.try_push(info)!;
+        }
+        let data = self.pack_children(tag, cp.extra_len, links.ref)!;
+        let id = self.tree.try_push_node(tag, data, span, first, last)!;
+        self.tree.cold.col_set(.links, id.index(), links);
+        for idx in cp.extra_len..self.pending.len() {
+            let child = self.pending.get(idx).unwrap();
+            var edge = self.tree.links(child);
+            edge.parent = id;
+            edge.ordinal = (idx - cp.extra_len).as(u32);
+            self.tree.cold.col_set(.links, child.index(), edge);
+        }
+        self.pending.truncate(cp.extra_len);
+        self.pending.try_push(id)
+    }
+
+    fn leaf(*self, tag: AstTag) -> !AllocErr void {
+        let cp = self.mark();
+        let name = self.sym();
+        self.bump();
+        self.finish(cp, tag, .name = name, .focus = cp.first_token)
+    }
+
+    fn parse_top(*self) -> !AllocErr void {
+        let start = self.tok();
+        self.origin.* = self.at(self.pos.*).start;
+        self.element(.file_scope)!;
+        self.progress(start.index())!;
+        self.record_item(start)!;
+        hash_entry(self.tree, self.tree.top_levels.len() - 1usize);
+    }
+
+    fn complete(*self) -> !AllocErr void {
+        while self.peek() != TokenKind.eof {
+            self.parse_top()!;
+        }
+        self.origin.* = 0u32;
+        let cp = ParseCheckpoint { first_token: TokenId.new(0u32).unwrap(), node_count: 0usize, extra_len: 0usize }
+        self.finish(cp, .file_scope)!;
+        self.tree.set_root(self.last_id());
+        self.tree.had_errors.* = not self.issues.is_empty();
+    }
+
+    fn record_item(*self, start: TokenId, .header: Digest128 = Digest128.ZERO, .body: Digest128 = Digest128.ZERO) -> !AllocErr void {
+        let node = self.last_id();
+
+        -- Top-level statements consume their separator outside the expression.
+        let last = TokenId.new(self.pos.*.saturating_sub(1usize).as(u32)).unwrap();
+        self
+            .tree
+            .top_levels
+            .try_push(
+                TopLevelEntry {
+                    node: node,
+                    token_start: start,
+                    token_end: last,
+                    byte_start: self.at(start.index()).start,
+                    byte_end: self.at(last.index()).end(),
+                    header_hash: header,
+                    body_hash: body,
+                },
+            )
+    }
+}
+
+impl use recovery.recovery_methods;
+impl use parse_expr.parse_expr_methods;
+impl use parse_postfix.parse_postfix_methods;
+impl use parse_clause.parse_clause_methods;
+impl use parse_item.parse_item_methods;
+impl use parse_members.parse_members_methods;
+impl use parse_stmt.parse_stmt_methods;
+impl use parse_pat.parse_pat_methods;
+impl use parse_type.parse_type_methods;
+impl use parse_macro.parse_macro_methods;
+impl use incremental.incremental_methods;

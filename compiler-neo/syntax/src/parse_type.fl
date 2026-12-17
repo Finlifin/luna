@@ -1,0 +1,186 @@
+{-
+    Prefix type combinations and contextual code. A qualifier's first
+    operand leaves !, # and ? for the next layer. The subject admits a
+    function arrow but stops before comparison and proposition operators.
+-}
+use ast.{AstTag, Header}
+use cursor.Cursor;
+use luna_lex.TokenKind;
+use parser.{ParseBoundary, ParseCheckpoint}
+use source_map.{FileId, SourceMap}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+impl:parse_type_methods Cursor<map, file, A, alloc>
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn type_prefix(*self, b: ParseBoundary) -> !AllocErr void {
+        let cp = self.mark();
+        let op = self.peek();
+        let tag = op match {
+            .punct_star => AstTag.expr_ty_ptr,
+            .punct_question => AstTag.expr_ty_opt,
+            .punct_percent => AstTag.expr_ty_closure,
+            .punct_hash => AstTag.expr_ty_eff,
+            .punct_bang => AstTag.expr_ty_err,
+            .punct_amp => AstTag.expr_ty_reach,
+            .kw_dyn => AstTag.expr_ty_dyn,
+            .kw_lift => AstTag.expr_ty_lift,
+            .kw_refines => AstTag.expr_ty_refined,
+            .kw_for => AstTag.expr_ty_for,
+            .kw_forall or .kw_exists => return self.quantifier(cp, b),
+            .sep_lt or .punct_lt => return self.contextual(cp),
+            _ => return self.fn_type(cp, b),
+        }
+        self.bump();
+        let floor = op match {
+            .punct_percent if self.peek() == TokenKind.punct_lbrace => {
+                let ctx = self.mark();
+                self.bump();
+                self.parameters(.punct_rbrace, false)!;
+                self.finish(ctx, .expr_object)!;
+                50u8
+            },
+            .punct_amp or .punct_hash or .punct_bang or .punct_percent => {
+                self.expr(90u8, .qualifier_operand)!;
+                50u8
+            },
+            .kw_for => {
+                self.require(.punct_lt)!;
+                self.parameters(.punct_gt, true)!;
+                50u8
+            },
+            .kw_refines => {
+                self.require(.punct_lbrace)!;
+                self.expr(0u8, .unrestricted)!;
+                self.require(.punct_rbrace)!;
+                50u8
+            },
+            _ => 90u8,
+        }
+        self.expr(floor, b)!;
+        self.finish(cp, tag, .focus = cp.first_token)
+    }
+
+    fn fn_type(*self, cp: ParseCheckpoint, b: ParseBoundary) -> !AllocErr void {
+        let header = Header.new(.package, self.modifiers());
+        let focus = self.tok();
+        self.require(.kw_fn)!;
+        if self.eat(.punct_lt) {
+            self.parameters(.punct_gt, true)!;
+        } else {
+            self.require(.punct_lparen)!;
+            self.parameters(.punct_rparen, true)!;
+        }
+        if self.eat(.punct_arrow) {
+            self.expr(50u8, b)!;
+        }
+        self.finish(cp, .expr_ty_fn, .focus = focus, .header = header)
+    }
+
+    fn quantifier(*self, cp: ParseCheckpoint, b: ParseBoundary) -> !AllocErr void {
+        let tag = (self.peek() == TokenKind.kw_forall).select(AstTag.expr_ty_forall, AstTag.expr_exists);
+        self.bump();
+        self.parameters(.punct_fat_arrow, false)!;
+        self.expr(0u8, b)!;
+        self.finish(cp, tag)
+    }
+
+    fn closure(*self, b: ParseBoundary) -> !AllocErr void {
+        let cp = self.mark();
+        self.bump();
+        self.parameters(.punct_pipe, false)!;
+        if self.eat(.punct_arrow) {
+            self.expr(0u8, .stop_before_outer_block)!;
+        }
+        if self.starts_body_block() {
+            self.block()!;
+        } else {
+            self.expr(0u8, b)!;
+        }
+        self.finish(cp, .expr_lambda)
+    }
+
+    fn angle_end(*self) -> !AllocErr void {
+        return while self.eat(.punct_gt);
+        self.require(.sep_gt)
+    }
+
+    fn contextual(*self, cp: ParseCheckpoint) -> !AllocErr void {
+        let empty_context = self.text() == "<|-";
+        self.bump();
+        let bindings = self.peek() == TokenKind.ident and self.ahead(1usize) == TokenKind.punct_colon;
+        if empty_context or bindings or self.peek() == TokenKind.punct_pipe {
+            if not empty_context {
+                self.parameters(.punct_pipe, false)!;
+                if not self.eat(.punct_minus) {
+                    self.require(.sep_minus)!;
+                }
+            }
+            self.expr(0u8, .stop_before_angle)!;
+            self.angle_end()!;
+            return self.finish(cp, .expr_ty_ctx_expr);
+        }
+        self.expr(0u8, .stop_before_turnstile)!;
+        if self.text() == "-|>" {
+            self.bump();
+            return self.finish(cp, .expr_ty_ctx_pat);
+        }
+        if self.text() == "-|" {
+            self.bump();
+        } else {
+            self.require(.punct_minus)!;
+            self.require(.punct_pipe)!;
+        }
+        while self.peek() != TokenKind.punct_gt and self.peek() != TokenKind.sep_gt and self.peek() != TokenKind.eof {
+            let binding = self.mark();
+            let key = self.name()!;
+            self.require(.punct_colon)!;
+            self.expr(0u8, .stop_before_angle)!;
+            self.finish(binding, .param_node, .name = key)!;
+            break while not self.eat(.punct_comma);
+        }
+        self.angle_end()!;
+        self.finish(cp, .expr_ty_ctx_pat)
+    }
+
+    fn code_quote(*self, pattern: bool) -> !AllocErr void {
+        let cp = self.mark();
+        let quote_code = self.peek() == TokenKind.punct_quote;
+        self.bump();
+        if self.eat(.punct_lbracket) {
+            while self.peek() == TokenKind.ident {
+                let binding = self.mark();
+                let key = self.name()!;
+                self.require(.punct_eq)!;
+                self.member(self.mark(), .expr_ident)!;
+                self.finish(binding, .expr_code_subst, .name = key)!;
+                break while not self.eat(.punct_comma);
+            }
+            self.require(.punct_rbracket)!;
+        }
+        if quote_code and self.eat(.punct_lparen) {
+            self.expr(0u8, .unrestricted)!;
+            self.require(.punct_rparen)!;
+            return self.finish(cp, .expr_quote_expr);
+        }
+        self.require(.punct_lt)!;
+        if quote_code {
+            self.pattern(0u8, .unrestricted)!;
+        } else {
+            self.expr(0u8, .stop_before_angle)!;
+        }
+        self.angle_end()!;
+        let tag = when {
+            quote_code => AstTag.expr_quote_pat,
+            pattern => AstTag.pat_splice,
+            else => AstTag.expr_splice_expr,
+        }
+        self.finish(cp, tag)
+    }
+}

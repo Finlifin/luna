@@ -1,0 +1,168 @@
+{-
+    Container member lists dispatch to declarations, fields, variants
+    or statements. Visibility and attributes always precede the payload.
+    Nested variants establish a fresh list and consume their own brace.
+-}
+use ast.{AstTag, Header}
+use cursor.Cursor;
+use luna_base.Visibility;
+use luna_lex.TokenKind;
+use parser.ParseCheckpoint;
+use source_map.{FileId, SourceMap}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+impl:parse_members_methods Cursor<map, file, A, alloc>
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn members(*self, scope: AstTag) -> !AllocErr void {
+        let entered = self.enter()!;
+        return while not entered;
+        if self.peek() != TokenKind.punct_lbrace {
+            self.leave();
+            return self.require(.punct_lbrace);
+        }
+        self.bump();
+        while self.peek() != TokenKind.punct_rbrace and self.peek() != TokenKind.eof {
+            let before = self.pos.*;
+            self.element(scope)!;
+            self.progress(before)!;
+        }
+        self.require(.punct_rbrace)!;
+        self.leave();
+    }
+
+    fn element(*self, scope: AstTag) -> !AllocErr void {
+        let cp = self.mark();
+        self.attrs()!;
+        let vis = when {
+            self.eat(.kw_pub) => Visibility.public,
+            self.eat(.kw_private) => Visibility.private_vis,
+            else => Visibility.package,
+        }
+        if self.peek() == TokenKind.punct_caret {
+            self.attrs()!;
+        }
+        let block = scope == AstTag.expr_block;
+        if self.is_item() and not (block and self.peek() == TokenKind.kw_const) {
+            return self.item(cp, vis);
+        }
+        if self.peek() == TokenKind.punct_at and self.ahead(1usize) == TokenKind.kw_use {
+            self.pos.* += 2usize;
+            return self.import_item(cp, Header.plain(vis), .item_macro_use);
+        }
+        if not block and (self.peek() == TokenKind.punct_at or self.peek() == TokenKind.punct_dollar) {
+            return self.macro_call(cp, .item_macro_call);
+        }
+        if not block and self.peek() == TokenKind.punct_dot and self.ahead(1usize) == TokenKind.ident {
+            self.bump();
+            let key = self.name()!;
+            self.expr(0u8, .unrestricted)!;
+            self.eat(.punct_comma);
+            return self.finish(cp, .aux_configuration, .name = key);
+        }
+        scope match {
+            .item_enum => self.variant(cp)!,
+            .item_effect_enum => self.effect_variant(cp)!,
+            .item_struct or .item_union
+                if self.peek() == TokenKind.ident and self.ahead(1usize) == TokenKind.punct_colon => self.field(cp, vis, scope)!,
+            _ => return self.statement(cp, false),
+        }
+        self.comma(cp.first_token.index(), .punct_rbrace)
+    }
+
+    fn field(*self, cp: ParseCheckpoint, vis: Visibility, scope: AstTag) -> !AllocErr void {
+        let focus = self.tok();
+        let key = self.name()!;
+        self.require(.punct_colon)!;
+        self.expr(0u8, .unrestricted)!;
+        if self.eat(.punct_eq) {
+            self.expr(0u8, .unrestricted)!;
+        }
+        let info = Header.plain(vis);
+        let tag = (scope == AstTag.item_union).select(AstTag.aux_union_variant, AstTag.aux_field_def);
+        self.finish(cp, tag, .name = key, .focus = focus, .header = info)
+    }
+
+    fn variant(*self, cp: ParseCheckpoint) -> !AllocErr void {
+        let focus = self.tok();
+        let key = self.name()!;
+        self.peek() match {
+            .punct_dot => {
+                self.bump();
+                self.members(.item_enum)!;
+            },
+            .punct_lbrace => self.members(.item_struct)!,
+            .punct_lparen => {
+                self.bump();
+                self.arguments(.punct_lparen)!;
+            },
+            .punct_colon => {
+                self.bump();
+                self.pattern(0u8, .unrestricted)!;
+            },
+            .punct_eq => {
+                self.bump();
+                self.expr(0u8, .unrestricted)!;
+            },
+            _ => {},
+        }
+        self.finish(cp, .aux_enum_variant, .name = key, .focus = focus)
+    }
+
+    fn effect_variant(*self, cp: ParseCheckpoint) -> !AllocErr void {
+        let info = Header.new(.package, self.modifiers());
+        let focus = self.tok();
+        let key = self.name()!;
+        self.require(.punct_lparen)!;
+        self.parameters(.punct_rparen, false)!;
+        self.result_and_clauses()!;
+        self.finish(cp, .item_effect, .name = key, .focus = focus, .header = info)
+    }
+
+    fn import_item(*self, cp: ParseCheckpoint, header: Header, tag: AstTag) -> !AllocErr void {
+        self.path()!;
+        self.semi()!;
+        self.finish(cp, tag, .header = header)
+    }
+
+    fn path(*self) -> !AllocErr void {
+        let entered = self.enter()!;
+        return while not entered;
+        let cp = self.mark();
+        self.eat(.punct_at);
+        while self.eat(.punct_dot) {}
+        let root = self.name()!;
+        while self.eat(.punct_dot) {
+            if self.eat(.punct_star) {
+                break;
+            }
+            if self.eat(.punct_lbrace) {
+                self.paths()!;
+                break;
+            }
+            self.member(self.mark(), .expr_ident)!;
+        }
+        if self.eat(.kw_as) {
+            let alias = self.mark();
+            let name = self.name()!;
+            self.finish(alias, .aux_opt_arg, .name = name)!;
+        }
+        self.finish(cp, .aux_path, .name = root)!;
+        self.leave();
+    }
+
+    fn paths(*self) -> !AllocErr void {
+        while self.peek() != TokenKind.punct_rbrace and self.peek() != TokenKind.eof {
+            let start = self.pos.*;
+            self.path()!;
+            self.comma(start, .punct_rbrace)!;
+        }
+        self.require(.punct_rbrace)
+    }
+}

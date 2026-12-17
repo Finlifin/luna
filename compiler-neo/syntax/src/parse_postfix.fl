@@ -1,0 +1,177 @@
+{-
+    Postfix chain, collection elements, calls and multi prefixes. Commas
+    distinguish single-element tuples from explicit parentheses.
+-}
+use ast.AstTag;
+use cursor.Cursor;
+use luna_lex.TokenKind;
+use parser.{ParseBoundary, ParseCheckpoint}
+use source_map.{FileId, SourceMap}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+impl:parse_postfix_methods Cursor<map, file, A, alloc>
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn postfix(*self, cp: ParseCheckpoint, b: ParseBoundary) -> !AllocErr void {
+        let focus = self.tok();
+        let op = self.peek();
+        self.bump();
+        op match {
+            .punct_dot => self.dot(cp),
+            .punct_quote => self.member(cp, .expr_take_view),
+            .punct_lbrace or .punct_lparen or .punct_lbracket or .punct_lt => {
+                self.arguments(op)!;
+                let tag = op match {
+                    .punct_lbrace => AstTag.expr_ext_call,
+                    .punct_lparen => AstTag.expr_call,
+                    .punct_lbracket => AstTag.expr_index_call,
+                    _ => AstTag.expr_nf_call,
+                }
+                self.finish(cp, tag, .focus = focus)
+            },
+            .kw_match => {
+                self.arms(.aux_match_arm)!;
+                self.finish(cp, .expr_post_match, .focus = focus)
+            },
+            .kw_do => {
+                if self.starts_body_block() {
+                    self.block()!;
+                } else {
+                    self.expr(0u8, b)!;
+                }
+                self.finish(cp, .expr_post_lambda, .focus = focus)
+            },
+            .punct_bang or .punct_hash or .punct_question => {
+                let elim = self.peek() == TokenKind.punct_lbrace and op != TokenKind.punct_question;
+                if elim {
+                    self.arms(.aux_match_arm)!;
+                }
+                let tag = op match {
+                    .punct_bang => elim.select(AstTag.expr_error_elim, AstTag.expr_error_prop),
+                    .punct_hash => elim.select(AstTag.expr_effect_elim, AstTag.expr_effect_prop),
+                    _ => AstTag.expr_opt_prop,
+                }
+                self.finish(cp, tag, .focus = focus)
+            },
+            .lit_str_plain or .lit_str_start => {
+                self.pos.* = focus.index();
+                self.prefix(b)!;
+                self.finish(cp, .expr_str_concat)
+            },
+            _ => self.complain("expected postfix operator"),
+        }
+    }
+
+    fn dot(*self, cp: ParseCheckpoint) -> !AllocErr void {
+        let focus = self.tok();
+        let tag = self.peek() match {
+            .punct_star => AstTag.expr_deref,
+            .kw_ref => AstTag.expr_refer,
+            .kw_await => AstTag.expr_await,
+            .kw_as => AstTag.expr_type_cast,
+            .kw_dyn => AstTag.expr_dyn_cast,
+            .kw_use if self.ahead(1usize) == TokenKind.punct_lparen => AstTag.expr_handler_use,
+            _ => return self.member(cp, .expr_projection),
+        }
+        self.bump();
+        if tag == AstTag.expr_type_cast or tag == AstTag.expr_dyn_cast or tag == AstTag.expr_handler_use {
+            self.require(.punct_lparen)!;
+            self.expr(0u8, .unrestricted)!;
+            self.require(.punct_rparen)!;
+        }
+        self.finish(cp, tag, .focus = focus)
+    }
+
+    fn attrs(*self) -> !AllocErr void {
+        var count = 0usize;
+        while self.peek() == TokenKind.punct_caret {
+            let cp = self.mark();
+            if count >= self.config.max_attr_chain.* {
+                self.complain("attribute prefix budget exhausted")!;
+                self.synchronize();
+                break;
+            }
+            self.bump();
+            self.expr(90u8, .attribute_operand)!;
+            self.finish(cp, .aux_attribute)!;
+            count += 1usize;
+        }
+    }
+
+    fn dots(*self) -> bool {
+        self.peek() == TokenKind.punct_dot and self.ahead(1usize) == TokenKind.punct_dot and self.ahead(2usize) == TokenKind.punct_dot
+    }
+
+    fn collection(*self) -> !AllocErr void {
+        let cp = self.mark();
+        let op = self.peek();
+        self.bump();
+        let comma = self.arguments(op)!;
+        let count = self.pending.len() - cp.extra_len;
+        let tag = op match {
+            .punct_lbrace => AstTag.expr_object,
+            .punct_lbracket => AstTag.expr_list,
+            _ if count == 0usize => AstTag.expr_unit,
+            _ if count == 1usize and not comma => AstTag.expr_paren,
+            _ => AstTag.expr_tuple,
+        }
+        self.finish(cp, tag)
+    }
+
+    fn arguments(*self, op: TokenKind) -> !AllocErr bool {
+        let close = op match {
+            .punct_lbrace => TokenKind.punct_rbrace,
+            .punct_lbracket => TokenKind.punct_rbracket,
+            .punct_lt => TokenKind.punct_gt,
+            _ => TokenKind.punct_rparen,
+        }
+        var comma = false;
+        while not self.list_end(close) {
+            let cp = self.mark();
+            self.attrs()!;
+            let attrs = self.pending.len() != cp.extra_len;
+            self.argument(op == TokenKind.punct_lbrace)!;
+            if attrs {
+                self.finish(cp, .expr_attributed)!;
+            }
+            if self.peek() == TokenKind.punct_comma {
+                comma = true;
+            }
+            self.comma(cp.first_token.index(), close)!;
+        }
+        self.require(close)!;
+        comma
+    }
+
+    fn argument(*self, object: bool) -> !AllocErr void {
+        let cp = self.mark();
+        when {
+            self.dots() => {
+                self.pos.* += 3usize;
+                self.expr(0u8, .unrestricted)!;
+                self.finish(cp, .aux_expand_arg)
+            },
+            object and self.peek() == TokenKind.ident and self.ahead(1usize) == TokenKind.punct_colon => {
+                let key = self.sym();
+                self.pos.* += 2usize;
+                self.expr(0u8, .unrestricted)!;
+                self.finish(cp, .aux_property, .name = key, .focus = cp.first_token)
+            },
+            self.peek() == TokenKind.punct_dot and self.ahead(1usize) == TokenKind.ident and self.ahead(2usize) == TokenKind.punct_eq => {
+                self.bump();
+                let key = self.sym();
+                let focus = self.tok();
+                self.pos.* += 2usize;
+                self.expr(0u8, .unrestricted)!;
+                self.finish(cp, .aux_opt_arg, .name = key, .focus = focus)
+            },
+            else => self.expr(0u8, .unrestricted),
+        }
+    }
+}

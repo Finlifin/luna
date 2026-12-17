@@ -10,8 +10,8 @@
          `predicate_def`、`outcomes_c`、`<:`、`==>`，消灭 `fmt/bridge.rs` 字节补丁；
       5. 冷侧表分离 `ItemRelSpan` 与 `token_bounds`，守住 Stage-4 AST Hash 稳定性。
 -}
-use luna_base.{Digest128, ExtraSlice, FnModifiers, ItemRelSpan, SymId}
-use luna_lex.TokenId;
+use luna_base.{Digest128, ExtraSlice, FnModifiers, ItemRelSpan, SymId, Visibility}
+use luna_lex.{TokenId, TokenKind}
 use soa_kit.{SoaRecord, SoaVec}
 use source_map.{FileId, SourceMap}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
@@ -235,6 +235,15 @@ pub enum AstTag {
     aux_path,
     aux_opt_arg,
     aux_expand_arg,
+    aux_attribute,
+    expr_matches,
+    expr_itself,
+    expr_exists,
+    pat_projection,
+    pat_property,
+    aux_buffer_token,
+    aux_buffer_dollar,
+    aux_buffer_interp,
 }
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for AstTag;
@@ -262,9 +271,64 @@ pub struct AstHotRow {
 
 derive Clone, Copy, Eq, Debug, SoaRecord for AstHotRow;
 
+{-
+    The child list is always in source order. A reference to the sparse
+    declaration table is present only for a definition. The focus token is
+    the operator, suffix, or name within the complete syntactic range.
+-}
+pub struct AstLinks {
+    pub children: ExtraSlice,
+    pub name: ?SymId,
+    pub header: ?u32,
+    pub focus: ?TokenId,
+    pub parent: ?AstId,
+    pub ordinal: u32,
+}
+
+derive Clone, Copy, Eq, Debug for AstLinks;
+
+impl AstLinks {
+    pub const EMPTY: Self = Self { children: ExtraSlice.EMPTY, name: null, header: null, focus: null, parent: null, ordinal: 0u32 }
+}
+
+struct Header {
+    vis: Visibility,
+    flags: FnModifiers,
+    body: ?AstId,
+}
+
+derive Clone, Copy for Header;
+
+impl Header {
+    fn plain(vis: Visibility) -> Self {
+        let flags = FnModifiers.NONE;
+        Self.new(vis, flags)
+    }
+
+    fn new(vis: Visibility, flags: FnModifiers) -> Self {
+        Self { vis: vis, flags: flags, body: null }
+    }
+}
+
+-- Retain significant token provenance only. Trivia stays in TokenStream.
+struct Atom {
+    kind: TokenKind,
+    in_body: bool,
+    sym: ?SymId,
+    start: u32,
+    len: u32,
+}
+
+derive Clone, Copy for Atom;
+
+impl Atom {
+    fn end(self) -> u32 = self.start + self.len;
+}
+
 pub struct AstColdRow {
     pub rel_span: ItemRelSpan,
     pub token_bounds: u64,
+    pub links: AstLinks = AstLinks.EMPTY,
 }
 
 derive Clone, Copy, Eq, Debug, SoaRecord for AstColdRow;
@@ -280,9 +344,12 @@ where
     hot: SoaVec<AstHotRow, .A = A, .allocator = allocator>,
     cold: SoaVec<AstColdRow, .A = A, .allocator = allocator>,
     extra: Vec<u32, .A = A, .allocator = allocator>,
-    modifiers: Vec<FnModifiers, .A = A, .allocator = allocator>,
+    atoms: Vec<Atom, .A = A, .allocator = allocator>,
+    modifiers: Vec<Header, .A = A, .allocator = allocator>,
     top_levels: Vec<TopLevelEntry, .A = A, .allocator = allocator>,
     root: ?AstId,
+    reused: usize,
+    had_errors: bool,
 }
 
 impl AstTree<map, file, .A = A, .allocator = alloc>
@@ -305,18 +372,10 @@ where
         self.top_levels.buffer()
     }
 
-    pub fn new() -> Self {
-        Self {
-            hot: SoaVec<AstHotRow, .A = A, .allocator = alloc>.new(),
-            cold: SoaVec<AstColdRow, .A = A, .allocator = alloc>.new(),
-            extra: Vec<u32, .A = A, .allocator = alloc>.new(),
-            modifiers: Vec<FnModifiers, .A = A, .allocator = alloc>.new(),
-            top_levels: Vec<TopLevelEntry, .A = A, .allocator = alloc>.new(),
-            root: null,
-        }
-    }
+    pub fn new() -> Self = empty_tree<map, file, A, alloc>();
 
     pub fn len(*self) -> usize = self.hot.len();
+    pub fn reused_count(*self) -> usize = self.reused.*;
     pub fn root_id(*self) -> ?AstId = self.root.*;
 
     pub fn set_root(*self, id: AstId) {
@@ -337,6 +396,84 @@ where
         self.top_levels.as_slice()
     }
 
+    pub fn first_token(*self, id: AstId) -> ?TokenId {
+        let bits? = self.cold.col_get(.token_bounds, id.index()) else { return null; }
+        TokenId.new(bits'bitvec[0..32].as(u32))
+    }
+
+    pub fn last_token(*self, id: AstId) -> ?TokenId {
+        let bits? = self.cold.col_get(.token_bounds, id.index()) else { return null; }
+        TokenId.new(bits'bitvec[32..64].as(u32))
+    }
+
+    fn links(*self, id: AstId) -> AstLinks = self.cold.col_get(.links, id.index()).unwrap_or(AstLinks.EMPTY);
+
+    pub fn focus_token(*self, id: AstId) -> ?TokenId = self.links(id).focus;
+
+    pub fn token_kind(*self, tok: TokenId) -> ?TokenKind {
+        let atom? = self.atoms.get(tok.index()) else { return null; }
+        atom.kind
+    }
+
+    pub fn token_text(*self, tok: TokenId) -> &map.buffer() ?str {
+        let atom? = self.atoms.get(tok.index()) else { return null; }
+        map.slice_bytes(file, atom.start.as(usize), atom.end().as(usize))
+    }
+
+    pub fn symbol(*self, id: AstId) -> ?SymId {
+        if self.tag(id) == AstTag.expr_ident {
+            let data? = self.raw_data(id) else { return null; }
+            return SymId.new(data'bitvec[0..32].as(u32));
+        }
+        self.links(id).name
+    }
+
+    pub fn child_count(*self, id: AstId) -> usize {
+        self.tag(id) match {
+            .expr_binary? or .expr_sep_binary? => 2usize,
+            .expr_paren? or .pat_paren? => 1usize,
+            _ => self.links(id).children.len_usize(),
+        }
+    }
+
+    pub fn child(*self, id: AstId, idx: usize) -> ?AstId {
+        let tag? = self.tag(id) else { return null; }
+        tag match {
+            .expr_binary or .expr_sep_binary or .expr_paren or .pat_paren => {
+                return null while idx >= self.child_count(id);
+                let data? = self.raw_data(id) else { return null; }
+                return AstId.new(data'bitvec[0..32].as(u32)) while idx == 0usize;
+                AstId.new(data'bitvec[32..64].as(u32))
+            },
+            _ => {
+                let range = self.links(id).children;
+                return null while idx >= range.len_usize();
+                let raw? = self.extra.get(range.start_usize() + idx) else { return null; }
+                AstId.new(raw)
+            },
+        }
+    }
+
+    fn header(*self, id: AstId) -> ?Header {
+        let idx? = self.links(id).header else { return null; }
+        self.modifiers.get(idx.as(usize))
+    }
+
+    pub fn fn_modifiers(*self, id: AstId) -> FnModifiers {
+        let info? = self.header(id) else { return FnModifiers.NONE; }
+        info.flags
+    }
+
+    pub fn visibility(*self, id: AstId) -> Visibility {
+        let info? = self.header(id) else { return .package; }
+        info.vis
+    }
+
+    pub fn body(*self, id: AstId) -> ?AstId {
+        let info? = self.header(id) else { return null; }
+        info.body
+    }
+
     pub fn try_push_node(*self, tag: AstTag, data: u64, span: ItemRelSpan, first_tok: TokenId, last_tok: TokenId) -> !AllocErr AstId
     where
         outcomes
@@ -347,10 +484,11 @@ where
                 and system(),
     {
         let idx = self.hot.len();
+        return error AllocErr.OutOfMemory while idx >= u32.MAX.as(usize);
         let id? = AstId.new(idx.as(u32)) else { return error AllocErr.OutOfMemory; }
-        let packed_toks = first_tok.raw_u32().as(u64) + (last_tok.raw_u32().as(u64) * 4294967296u64);
+        let packed_toks = (last_tok.raw_u32()'bitvec ++ first_tok.raw_u32()'bitvec).as(u64);
         self.hot.try_push(AstHotRow { tag: tag, data: data })!;
-        self.cold.try_push(AstColdRow { rel_span: span, token_bounds: packed_toks })! {
+        self.cold.try_push(AstColdRow { rel_span: span, token_bounds: packed_toks, links: AstLinks.EMPTY })! {
             _ as e => {
                 self.hot.truncate(idx);
                 return error e;
@@ -369,5 +507,26 @@ where
                 and system(),
     {
         deliver_alloc<alloc>(self.try_push_node(tag, data, span, first_tok, last_tok))
+    }
+}
+
+fn empty_tree() -> AstTree<map, file, .A = A, .allocator = alloc>
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    AstTree<map, file, .A = A, .allocator = alloc> {
+        hot: SoaVec<AstHotRow, .A = A, .allocator = alloc>.new(),
+        cold: SoaVec<AstColdRow, .A = A, .allocator = alloc>.new(),
+        extra: Vec<u32, .A = A, .allocator = alloc>.new(),
+        atoms: Vec<Atom, .A = A, .allocator = alloc>.new(),
+        modifiers: Vec<Header, .A = A, .allocator = alloc>.new(),
+        top_levels: Vec<TopLevelEntry, .A = A, .allocator = alloc>.new(),
+        root: null,
+        reused: 0usize,
+        had_errors: false,
     }
 }
