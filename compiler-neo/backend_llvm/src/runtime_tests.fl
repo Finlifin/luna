@@ -257,3 +257,110 @@ test arm64_runtime_preserves_aapcs64_switch_frame {
     let text = String<>.from_utf8_vec(backend.compile_cont_runtime(cfg.ref).unwrap()).unwrap();
     std.panic.assert(text.as_str().contains("stp d14,d15") and text.as_str().contains("ldp x29,x30") and text.as_str().contains("msr fpcr"));
 }
+
+use std.process.Command;
+use std.runtime.BoundedStackPool;
+use std.runtime.{StackPool, StackSlot}
+
+typealias Pool = BoundedStackPool<65536usize>;
+
+-- Mirror the opaque three-word ABI of the sysroot's package-private
+-- StackPoolReceipt using only the public StackPool and StackSlot API.
+struct StackPoolReceipt {
+    top: usize,
+    owner: u64,
+    token: usize,
+}
+
+^attrs.abi(.c)
+unsafe fn bounded_acquire(pool: *Pool, wanted: usize, capacity: *usize, receipt: *StackPoolReceipt) -> *u8 {
+    let slot = pool.as(StackPool).acquire_stack(if wanted == 0usize { pool.as(StackPool).slot_capacity_bytes().unwrap() } else { wanted })! {
+        _ => return builtin.mem.null_ptr(u8),
+    }
+    receipt.* = StackPoolReceipt { top: slot.top_addr(), owner: slot.owner_pool_id(), token: slot.raw_token() }
+    capacity.* = slot.size_bytes();
+    builtin.mem.raw_ptr(u8, slot.base_addr())
+}
+
+^attrs.abi(.c)
+unsafe fn bounded_release(pool: *Pool, base: *u8, capacity: usize, receipt: *StackPoolReceipt) {
+    let restored = StackSlot.from_raw_parts(builtin.mem.ptr_addr(base), receipt.top.*, capacity, receipt.owner.*, receipt.token.*);
+    pool.as(StackPool).release_stack(restored);
+}
+
+typealias Acquire =
+    ^attrs.abi(.c)
+    unsafe fn(*Pool, usize, *usize, *StackPoolReceipt) -> *u8;
+
+typealias Release =
+    ^attrs.abi(.c)
+    unsafe fn(*Pool, *u8, usize, *StackPoolReceipt) -> void;
+
+typealias Probe =
+    ^attrs.abi(.c)
+    unsafe fn(Acquire, Release, *Pool) -> i32;
+
+fn probe() -> str {
+@builtin.str.raw {
+    define i32 @flurry_probe(ptr %acquire, ptr %release, ptr %pool) {
+        %ctx = alloca [8 x ptr], align 64
+        store [8 x ptr] zeroinitializer, ptr %ctx
+        %table = alloca [3 x ptr]
+        %rp = getelementptr ptr, ptr %table, i32 1
+        %pp = getelementptr ptr, ptr %table, i32 2
+        store ptr %acquire, ptr %table
+        store ptr %release, ptr %rp
+        store ptr %pool, ptr %pp
+        %old = call ptr @flurry_cont_swap_pool(ptr %ctx, ptr %table)
+        %success = call i1 @stress(ptr %ctx)
+        %out = alloca i32
+        %large = call ptr @flurry_cap_start(ptr @body, ptr null, ptr %out, ptr %ctx, i64 131072, i64 4)
+        %failed = icmp eq ptr %large, inttoptr (i64 1 to ptr)
+        %pending = call ptr @flurry_cap_start(ptr @shell, ptr null, ptr %out, ptr %ctx, i64 0, i64 4)
+        %restore = call ptr @flurry_cont_swap_pool(ptr %ctx, ptr %old)
+        store [3 x ptr] zeroinitializer, ptr %table
+        call void @flurry_cont_abort(ptr %pending, ptr %ctx)
+        %trace = load i32, ptr @trace
+        %lifo = icmp eq i32 %trace, 213
+        %test1 = and i1 %success, %failed
+        %test2 = and i1 %test1, %lifo
+        %result = select i1 %test2, i32 42, i32 1
+        ret i32 %result
+    }
+    }
+}
+
+test bounded_stack_pool_callbacks_hold_the_original_receipt {
+    let backend = LlvmBackend.open().unwrap();
+    var pool = Pool.new(4usize).unwrap();
+    for mode in 0u8..2u8 {
+        let cfg = config(2u8 * mode, .native_object);
+        let support = cont_rt.runtime(cfg.target).unwrap();
+        var entry = String<>.from_str(harness());
+        entry.push_str(probe());
+        let bytes = backend.compile(entry.as_str(), cfg.ref, .runtime = support.as_str()).unwrap();
+        let dir = std.fmt.format("/tmp/luna-cont-{}-{}", std.process.id(), mode);
+        std.fs.create_dir(dir.as_str()).unwrap();
+        let obj = std.fmt.format("{}/probe.o", dir.as_str());
+        let name = std.fmt.format("{}/probe.so", dir.as_str());
+        std.fs.write_slice(obj.as_str(), bytes.as_slice()).unwrap();
+        var cc = Command<>.new("cc");
+        let _ = cc.arg("-shared");
+        let _ = cc.arg("-Wl,-Bsymbolic");
+        let _ = cc.arg(obj.as_str());
+        let _ = cc.arg("-o");
+        let _ = cc.arg(name.as_str());
+        std.panic.assert(cc.status().unwrap().success());
+
+        -- The probe and the two callback definitions above share the
+        -- C ABI. Keep the module and pool alive through every handoff.
+        let lib = unsafe { llvm_kit.SystemLibrary.open(name.as_str()) }.unwrap();
+        let symbol = unsafe { lib.require("flurry_probe", Probe) }.unwrap();
+        let status = unsafe { symbol.get()(bounded_acquire, bounded_release, pool.ref) }
+        std.panic.assert_eq(status, 42i32);
+        std.panic.assert_eq(pool.active_slots(), 0usize);
+        std.fs.remove_file(obj.as_str()).unwrap();
+        std.fs.remove_file(name.as_str()).unwrap();
+        std.fs.remove_dir(dir.as_str()).unwrap();
+    }
+}
