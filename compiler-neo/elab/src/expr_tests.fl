@@ -1,0 +1,101 @@
+{-
+    Start at actual source snapshots so HIR argument modes, lexical names,
+    typed body edges and matrix diagnostics are checked together.
+-}
+use exprs.elaborate_body;
+use input.UnitInput;
+use luna_base.{PackageId, StringPool, TargetSpec, emit_diag}
+use luna_body_ir.{BodyIr, RawOp}
+use luna_fcu.{Fcu, PerThread}
+use luna_hir.{FileHir, lower_file_to_hir}
+use luna_lex.{TokenStream, tokenize_file}
+use luna_pool.TermId;
+use luna_resolve.resolve_file;
+use luna_syntax.{AstTree, parse_file}
+use source_map.{FileId, SourceMap}
+use std.prelude.*;
+use unit_elab.{ElabErr, UnitElab}
+
+fn frontend(text: str, strings: *StringPool<>) -> FileHir<> {
+    var sources = SourceMap<>.new();
+    let file = sources.add("expression.fl", text)! {
+        _ => std.panic.panic("source"),
+    }
+    let tokens = tokenize_file<sources.ref, file>(strings)# {
+        emit_diag(_) => std.panic.panic("lex"),
+    }
+    var stream = tokens.unwrap();
+    var tree = parse_file(stream.ref, strings)# {
+        emit_diag(_) => std.panic.panic("parse"),
+    }
+    let package = PackageId.new(0u16).unwrap();
+    let root = strings.intern("expr").unwrap();
+    let resolved = resolve_file(tree.ref, strings, package, root)# {
+        emit_diag(_) => std.panic.panic("resolve"),
+    }
+    var scope = resolved.unwrap();
+    let module = scope.tree.module_for_file(file).unwrap();
+    lower_file_to_hir(tree.ref, scope.ref, strings, package, module)# {
+        emit_diag(_) => std.panic.panic("lower"),
+    }
+}
+
+fn generate(text: str, expected: TermId, code: *u16) -> !ElabErr BodyIr<> {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let hir = frontend(text, fc.ref.strings);
+    let range = fc.ref.decls.register_hir(hir.ref);
+    let input = UnitInput.new(hir.ref, range).unwrap();
+    var pt = PerThread<fc.ref>.new(0u8);
+    var unit = UnitElab<>.new(input.decl(0usize).unwrap());
+    unit.expected = expected;
+    let expr = elaborate_body(pt.ref, input, unit.ref)# {
+        emit_diag(d) => {
+            code.* = d.code.number;
+        },
+    }
+    let root = expr!;
+    unit.body.finish(root).unwrap()
+}
+
+fn contains(body: *BodyIr<>, op: RawOp) -> bool {
+    let ops = body.ops_slice();
+    for i in 0usize..ops.len() {
+        return true while ops[i].* == op;
+    }
+    false
+}
+
+test typed_loop_edges_and_conditionals_from_real_hir {
+    var code = 0u16;
+    let example = "fn f() -> u32 { var n = 8u32; var a = 0u32; while n > 0u32 { a += n; n -= 1u32; } if a > 0 { a } else { 0 } }";
+    let body = generate(example, TermId.TY_U32, code.ref).unwrap();
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(contains(body.ref, RawOp.INT_ADD));
+    std.panic.assert(contains(body.ref, RawOp.ASSIGN_LOCAL));
+    std.panic.assert(contains(body.ref, RawOp.LOOP));
+    std.panic.assert(contains(body.ref, RawOp.BREAK));
+    std.panic.assert_eq(body.ty_of(body.root.unwrap()).unwrap().core, TermId.TY_U32);
+}
+
+test typed_matrix_rejects_missing_arms_and_warns_about_shadowing {
+    var code = 0u16;
+    let invalid = generate("fn f() -> u32 { true match { true => 3, } }", TermId.TY_U32, code.ref);
+    std.panic.assert(invalid matches error ElabErr.NotExhaustive);
+    std.panic.assert_eq(code, 5104u16);
+    let good = generate("fn f() -> u32 { false match { true => 1, false => 2, _ => 3, } }", TermId.TY_U32, code.ref).unwrap();
+    std.panic.assert_eq(code, 5109u16);
+    std.panic.assert_eq(good.match_plans_slice().len(), 1usize);
+    std.panic.assert(good.match_plans_slice()[0usize].is_exhaustive.*);
+    std.panic.assert(not good.arms_slice()[2usize].reachable.*);
+}
+
+test bidirectional_literal_bounds_and_lifting {
+    var code = 0u16;
+    let body = generate("fn f() -> ?u8 { 255 }", TermId.TY_OPT_U8, code.ref).unwrap();
+    std.panic.assert(contains(body.ref, RawOp.OPTIONAL_PRESENT));
+    let too_large = generate("fn f() -> u8 { 256 }", TermId.TY_U8, code.ref);
+    std.panic.assert(too_large matches error ElabErr.TypeMismatch);
+    std.panic.assert_eq(code, 5101u16);
+    let unrelated = generate("fn f() -> bool { 1i32 + 2i32 }", TermId.TY_BOOL, code.ref);
+    std.panic.assert(unrelated matches error ElabErr.TypeMismatch);
+}

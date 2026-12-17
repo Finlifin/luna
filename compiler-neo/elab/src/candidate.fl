@@ -14,7 +14,7 @@ use luna_base.{CompilerDiag, emit_diag}
 use luna_body_ir.BodyMark;
 use luna_comptime.{ComptimeErr, ComptimeSideEffect, ComptimeVal, comptime_side_effect}
 use luna_pool.InferMark;
-use luna_pool.TermId;
+use luna_pool.{TermId, TypeRef}
 use luna_resolution.{OverlayMark, PtcMark, WaitKey}
 use scheduler.ScheduleMark;
 use std.prelude.*;
@@ -23,6 +23,7 @@ pub struct LocalMark {
     pub slots: usize,
     pub uninitialized: usize,
     pub expected: ?TermId,
+    pub result: ?TypeRef,
     pub schedule: ScheduleMark,
     pub depth: u32,
 }

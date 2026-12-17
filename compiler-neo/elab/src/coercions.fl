@@ -1,0 +1,47 @@
+use exprs.{Expressions, ty}
+use luna_body_ir.{ExprId, RawOp, pack_sub}
+use luna_fcu.Fcu;
+use luna_hir.HirNode;
+use luna_pool.{RawTermTag, TermId, TypeRef}
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+impl:coercions Expressions<fc> where quote fc: *Fcu {
+    fn operand_type(*self, expected: ?TypeRef) -> ?TypeRef {
+        let t? = expected else { return null; }
+        let kind = fc.pool.tag_of(t.core);
+        if kind == RawTermTag.OPTIONAL {
+            return TypeRef.with_env(TermId.from_raw(fc.pool.data_of(t.core))?, t.env);
+        }
+        if kind == RawTermTag.ERROR_QUALIFIED or kind == RawTermTag.EFFECT_QUALIFIED {
+            return TypeRef.with_env(TermId.from_raw(fc.pool.extra_word(t.core, 0usize)?)?, t.env);
+        }
+        t
+    }
+
+    fn coerce(*self, n: HirNode, e: ExprId, target: TypeRef) -> !ElabErr ExprId {
+        let actual = self.value_type(e);
+        return e while actual == target or actual.core == TermId.TY_NORETURN;
+        let head = fc.pool.tag_of(target.core);
+        if head == RawTermTag.OPTIONAL or head == RawTermTag.ERROR_QUALIFIED {
+            let child? = self.operand_type(target) else { return error ElabErr.InvalidType; }
+            let inner = self.coerce(n, e, child)!;
+            if head == RawTermTag.OPTIONAL {
+                return self.emit(n, RawOp.OPTIONAL_PRESENT, inner.raw_u32().as(u64), target);
+            }
+            return self.emit(n, RawOp.ERROR_CONVERT, pack_sub(0u8, inner.raw_u32()), target);
+        }
+        if target.env == actual.env and self.unit.*.ptc.prove(.ty_eq(actual.core, target.core), .pool = fc.pool) matches .proved(_) {
+            return e;
+        }
+        error ElabErr.TypeMismatch
+    }
+
+    fn joined(*self, a: ExprId, b: ExprId) -> !ElabErr TypeRef {
+        let x = self.value_type(a);
+        let y = self.value_type(b);
+        return y while x.core == TermId.TY_NORETURN;
+        return x while y.core == TermId.TY_NORETURN or x == y;
+        error ElabErr.TypeMismatch
+    }
+}

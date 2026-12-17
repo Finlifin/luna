@@ -1,0 +1,183 @@
+use luna_base.{DeclId, FnModifiers, SymId}
+use luna_hir.{HirNode, HirNodeId}
+use luna_pool.{RawTermTag, TermId, TypeRef}
+use sigs.{Binder, reference}
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+fn has(flags: u16, mask: u16) -> bool = builtin.math.bit_and(flags, mask) != 0u16;
+
+impl:binders Binder {
+    fn parameter(*self, id: HirNodeId) -> !ElabErr TermId {
+        let hir = self.input.hir.*;
+        if hir.child(id, 0usize) is ty? do {
+            return self.resolve(ty);
+        }
+        let node = hir.node(id).unwrap();
+        return error ElabErr.InvalidType while node.name.is_some();
+        let inner = self.receiver()!;
+        if has(node.flags, 512u16) { self.fc.*.pool.alloc_term(RawTermTag.POINTER, inner.raw_u32()) } else { inner }
+    }
+
+    fn function(*self, id: HirNodeId, flags: FnModifiers, nf: bool) -> !ElabErr TermId {
+        let hir = self.input.hir.*;
+        let pool = self.fc.*.pool;
+        var words = Vec<u32>.new();
+        var sorts = Vec<u32>.new();
+        words.push(TermId.TY_VOID.raw_u32());
+        words.push(0u32);
+        for i in 0usize..hir.node(id).unwrap().children.len_usize() {
+            let child = hir.child(id, i).unwrap();
+            let node = hir.node(child).unwrap();
+            continue while not (node.element matches .clause(.parameter));
+            let index = words.len() - 2usize;
+            let term = self.parameter(child)!;
+            let sort = when {
+                term == TermId.TY_TYPE => 0u32,
+                has(node.flags, 2u16) or flags.is_comptime or nf => 1u32,
+                else => 2u32,
+            }
+            if index % 16usize == 0usize {
+                sorts.push(0u32);
+            }
+            let j = index / 16usize;
+            let bits = sort.wrapping_shl((index % 16usize * 2usize).as(u32));
+            sorts.set(j, builtin.math.bit_or(sorts.get(j).unwrap(), bits));
+            words.push(term.raw_u32());
+        }
+        if self.expression(id, 0usize) is ret? do {
+            words.set(0usize, self.resolve(ret)!.raw_u32());
+        }
+        words.set(1usize, words.len().as(u32) - 2u32);
+        words.extend_from_slice(sorts.as_slice());
+        var sig = pool.intern(RawTermTag.FUNCTION, 0u32, words.as_slice());
+        if flags.is_comptime {
+            sig = pool.alloc_term(RawTermTag.COMPTIME_FUNCTION, sig.raw_u32());
+        }
+        if flags.is_unsafe {
+            sig = pool.alloc_term(RawTermTag.UNSAFE_FUNCTION, sig.raw_u32());
+        }
+        if flags.is_pure {
+            sig = pool.alloc_term(RawTermTag.PURE_FUNCTION, sig.raw_u32());
+        }
+        if nf {
+            sig = pool.alloc_term(RawTermTag.NF_FUNCTION, sig.raw_u32());
+        }
+        sig
+    }
+
+    fn expand(*self, value: TermId, out: *Vec<TermId>) -> !ElabErr void {
+        let pool = self.fc.*.pool;
+        let tag = pool.tag_of(value);
+        return error ElabErr.InvalidType while tag != RawTermTag.VAL_NOMINAL and tag != RawTermTag.VAL_LIST_CONCAT;
+        let start = (tag == RawTermTag.VAL_NOMINAL).select(3usize, 2usize);
+        for i in start..pool.extra_slice(value).len_usize() {
+            let child = TermId.from_raw(pool.extra_word(value, i).unwrap()).unwrap();
+            if tag == RawTermTag.VAL_LIST_CONCAT {
+                self.expand(child, out)!;
+            } else {
+                out.push(child);
+            }
+        }
+    }
+
+    fn apply(*self, id: HirNodeId, node: HirNode) -> !ElabErr TermId {
+        let input = self.input.*;
+        let fc = self.fc.*;
+        let head = input.hir.node(self.child(id, 0usize)!).unwrap();
+        let decl? = reference(fc, input, self.child(id, 0usize)!, head.name.unwrap_or(SymId.EMPTY)) else { return error ElabErr.UnknownName; }
+        var args = Vec<TermId>.new();
+        var names = Vec<SymId>.new();
+        var named = Vec<TermId>.new();
+        for i in 1usize..node.children.len_usize() {
+            let edge = self.child(id, i)!;
+            let arg = input.hir.node(edge).unwrap();
+            arg.element match {
+                .clause(.named_argument) => {
+                    names.push(arg.name.ok_or(ElabErr.InvalidCall)!);
+                    named.push(self.resolve(self.child(edge, 0usize)!)!);
+                },
+                .clause(.expand_argument) => self.expand(self.resolve(self.child(edge, 0usize)!)!, args.ref)!,
+                _ => args.push(self.resolve(edge)!),
+            }
+        }
+        var values = Vec<TypeRef>.new();
+        var tag = RawTermTag.NORMAL_FORM_TYPE;
+        if input.owner(decl) is entry? do {
+            var binder = self.nested(decl)!;
+            let nominal = entry.item_tag matches .struct_def or .enum_def or .union_def or .newtype_def;
+            if nominal {
+                tag = RawTermTag.NOMINAL;
+            }
+            var at = 0usize;
+            var used = 0usize;
+            let member = input.hir.node(entry.node).unwrap();
+            for i in 0usize..member.children.len_usize() {
+                let edge = input.hir.child(entry.node, i).unwrap();
+                let parameter = input.hir.node(edge).unwrap();
+                let relevant = parameter.element match {
+                    .clause(.clause_parameter) => true,
+                    .clause(.parameter) => not nominal,
+                    _ => false,
+                }
+                continue while not relevant;
+                var chosen: ?TermId = null;
+                for j in 0usize..names.len() {
+                    continue while parameter.name != names.get(j);
+                    return error ElabErr.InvalidCall while chosen.is_some();
+                    chosen = named.get(j);
+                    used += 1usize;
+                }
+                if chosen.is_none() {
+                    chosen = when {
+                        has(parameter.flags, 256u16) => {
+                            let result = binder.parameter(edge)!;
+                            var words = Vec<u32>.new();
+                            words.push(result.raw_u32());
+                            words.push(u32.MAX);
+                            words.push((args.len() - at).as(u32));
+                            while at < args.len() {
+                                words.push(args.get(at).unwrap().raw_u32());
+                                at += 1usize;
+                            }
+                            fc.pool.intern(RawTermTag.VAL_NOMINAL, 0u32, words.as_slice())
+                        },
+                        not has(parameter.flags, 128u16) and at < args.len() => {
+                            at += 1usize;
+                            args.get(at - 1usize).unwrap()
+                        },
+                        has(parameter.flags, 128u16) and parameter.children.len >= 2u32 => {
+                            let default_node = input.hir.child(edge, 1usize).unwrap();
+                            let value = binder.resolve(default_node)!;
+                            fc.pool.subst_term(value, values.as_slice()).core
+                        },
+                        else => return error ElabErr.InvalidCall,
+                    }
+                }
+                values.push(TypeRef.pure_core(chosen.unwrap()));
+            }
+            return error ElabErr.InvalidCall while used != names.len() or at != args.len();
+            if entry.item_tag == .typealias_def {
+                let alias_core = binder.resolve(entry.body.ok_or(ElabErr.InvalidType)!)!;
+                return fc.pool.subst_term(alias_core, values.as_slice()).core;
+            }
+        } else {
+            return error ElabErr.InvalidCall while not names.is_empty();
+            let header = self.named(decl)!;
+            let head_tag = fc.pool.tag_of(header);
+            if head_tag == RawTermTag.NOMINAL or head_tag == RawTermTag.NOMINAL_NULLARY {
+                tag = RawTermTag.NOMINAL;
+            }
+            for i in 0usize..args.len() {
+                values.push(TypeRef.pure_core(args.get(i).unwrap()));
+            }
+        }
+        var words = Vec<u32>.new();
+        words.push(decl.raw_u32());
+        words.push(values.len().as(u32));
+        for i in 0usize..values.len() {
+            words.push(values.get(i).unwrap().core.raw_u32());
+        }
+        fc.pool.intern(tag, 0u32, words.as_slice())
+    }
+}

@@ -1,0 +1,245 @@
+{-
+    Declaration signatures use the same canonical constructors as
+    expression checking. Local owner indices never become nominal IDs.
+-}
+use input.UnitInput;
+use luna_base.{DeclId, SymId}
+use luna_fcu.Fcu;
+use luna_hir.{HirNodeId, HirOwnerRecord}
+use luna_pool.{RawTermTag, TermId}
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+fn primitive(name: str) -> ?TermId {
+    name match {
+        "Type" => TermId.TY_TYPE,
+        "Object" => TermId.TY_OBJECT,
+        "bool" => TermId.TY_BOOL,
+        "char" => TermId.TY_CHAR,
+        "str" => TermId.TY_STR,
+        "Symbol" => TermId.TY_SYMBOL,
+        "Integer" => TermId.TY_INTEGER,
+        "Float" => TermId.TY_FLOAT,
+        "unit" => TermId.TY_UNIT,
+        "void" => TermId.TY_VOID,
+        "noreturn" => TermId.TY_NORETURN,
+        "Continuation" => TermId.TY_CONTINUATION,
+        "MemoryView" => TermId.TY_MEMORY_VIEW,
+        "MemoryEffect" => TermId.TY_MEMORY_EFFECT,
+        "i8" => TermId.TY_I8,
+        "i16" => TermId.TY_I16,
+        "i32" => TermId.TY_I32,
+        "i64" => TermId.TY_I64,
+        "i128" => TermId.TY_I128,
+        "u8" => TermId.TY_U8,
+        "u16" => TermId.TY_U16,
+        "u32" => TermId.TY_U32,
+        "u64" => TermId.TY_U64,
+        "u128" => TermId.TY_U128,
+        "isize" => TermId.TY_ISIZE,
+        "usize" => TermId.TY_USIZE,
+        "f16" => TermId.TY_F16,
+        "bf16" => TermId.TY_BF16,
+        "f32" => TermId.TY_F32,
+        "f64" => TermId.TY_F64,
+        "Reachability" => TermId.TY_REACHABILITY,
+        "EffectRow" => TermId.TY_EFFECT_ROW,
+        "ErrorRow" => TermId.TY_ERROR_ROW,
+        _ => null,
+    }
+}
+
+fn lookup(fc: *Fcu<>, input: UnitInput, name: SymId) -> ?DeclId {
+    return null while name == SymId.EMPTY;
+    for i in 0usize..input.range.len_usize() {
+        let o = input.hir.owners_slice()[i].*;
+        return input.decl(i) while o.name == name and o.lexical_parent.is_none();
+    }
+    var found: ?DeclId = null;
+    let boundary = fc.decls.first_local().as(usize);
+    for i in 0usize..boundary + fc.decls.len() {
+        let id = DeclId.new(i.as(u32))?;
+        continue while input.owner(id).is_some();
+        let row = fc.metadata(id)! {
+            _ => continue,
+        }
+        continue while row.name != name;
+        if i >= boundary {
+            let source? = fc.decls.source(id) else { continue; }
+            continue while source.owner.lexical_parent.is_some();
+            return id while row.module == input.hir.module.*.raw_u32();
+        }
+        continue while not row.exported;
+        return null while found.is_some();
+        found = id;
+    }
+    found
+}
+
+fn function_core(fc: *Fcu<>, sig: TermId) -> ?TermId {
+    var t = sig;
+    while true {
+        let tag = fc.pool.tag_of(t);
+        return t while tag == RawTermTag.FUNCTION;
+        return null while tag.raw < 6u8 or tag.raw > 10u8;
+        let raw = if tag == RawTermTag.NF_FUNCTION_COLLECTED { fc.pool.extra_word(t, 0usize)? } else { fc.pool.data_of(t) }
+        t = TermId.from_raw(raw)?;
+    }
+    null
+}
+
+struct Binder {
+    fc: *Fcu<>,
+    input: UnitInput,
+    decl: DeclId,
+    owner: HirOwnerRecord,
+    depth: u32,
+
+    impl use @infra_types.types;
+    impl use @infra_binders.binders;
+}
+
+impl Binder {
+    fn open(fc: *Fcu<>, input: UnitInput, decl: DeclId) -> !ElabErr Self {
+        let owner? = input.owner(decl) else { return error ElabErr.InvalidDeclaration; }
+        Self { fc: fc, input: input, decl: decl, owner: owner, depth: 0u32 }
+    }
+
+    fn child(*self, id: HirNodeId, i: usize) -> !ElabErr HirNodeId {
+        self.input.hir.*.child(id, i).ok_or(ElabErr.InvalidType)
+    }
+
+    fn parent(*self) -> ?DeclId = self.input.*.relocate(self.owner.lexical_parent.*?);
+
+    fn nested(*self, decl: DeclId) -> !ElabErr Self {
+        var child = Self.open(self.fc.*, self.input.*, decl)!;
+        child.depth = self.depth.* + 1u32;
+        return error ElabErr.BudgetExhausted while child.depth >= 128u32;
+        child
+    }
+
+    fn expression(*self, item: HirNodeId, index: usize) -> ?HirNodeId {
+        let hir = self.input.hir.*;
+        let row = hir.node(item)?;
+        var remaining = index;
+        for i in 0usize..row.children.len_usize() {
+            let id = hir.child(item, i)?;
+            continue while self.owner.body.* == id;
+            continue while not (hir.element(id)? matches .expr(_));
+            return id while remaining == 0usize;
+            remaining -= 1usize;
+        }
+        null
+    }
+}
+
+fn resolve_type(fc: *Fcu<>, input: UnitInput, owner: DeclId, node: HirNodeId) -> !ElabErr TermId {
+    var binder = Binder.open(fc, input, owner)!;
+    binder.resolve(node)
+}
+
+fn reference(fc: *Fcu<>, input: UnitInput, id: HirNodeId, name: SymId) -> ?DeclId {
+    if input.resolved(id) is target? do {
+        return target;
+    }
+    lookup(fc, input, name)
+}
+
+use infra_binders.has;
+use luna_body_ir.{LocalMeta, RuntimeEnvParam}
+use luna_fcu.PerThread;
+use luna_pool.{RuntimeAtom, TypeRef}
+use unit_elab.UnitElab;
+
+fn bind_parameters(input: UnitInput, unit: *UnitElab<>) -> !ElabErr void where quote fc: *Fcu {
+    let decl = unit.owner.*;
+    var binder = Binder.open(fc, input, decl)!;
+    let item = binder.owner;
+    let hir = input.hir;
+    let root = hir.node(item.node).unwrap();
+    ingest.register_protocols<fc>(input, unit);
+    let saved = fc.signature(decl)! {
+        _ => return error ElabErr.InvalidDeclaration,
+    }
+    let constant = item.item_tag matches .const_def or .static_def;
+    if constant {
+        if binder.expression(item.node, 0usize) is expected? do {
+            unit.expected.* = binder.resolve(expected)!;
+            unit.result.* = TypeRef.pure_core(unit.expected.*.unwrap());
+        }
+        return;
+    }
+    let sig = if saved is value? do { value } else { binder.function(item.node, item.modifiers, item.item_tag == .nf_head)! }
+    let core? = function_core(fc, sig) else { return error ElabErr.InvalidType; }
+    let ret = TermId.from_raw(fc.pool.extra_word(core, 0usize).unwrap()).unwrap();
+    unit.expected.* = ret;
+    var at = 0usize;
+    var atoms = Vec<RuntimeAtom>.new();
+    for i in 0usize..root.children.len_usize() {
+        let node = hir.node(hir.child(item.node, i).unwrap()).unwrap();
+        if (node.element matches .clause(.clause_parameter)) and has(node.flags, 1u16) {
+            atoms.push(RuntimeAtom { kind: .rigid_param, payload_a: decl.raw_u32(), payload_b: atoms.len().as(u32) });
+        }
+    }
+    let env = fc.pool.intern_env(atoms.as_slice());
+    let empty_args = Vec<TypeRef>.new();
+    unit.result.* = fc.pool.try_instantiate(TypeRef.with_env(ret, env), empty_args.as_slice()).unwrap();
+    for i in 0usize..root.children.len_usize() {
+        let id = hir.child(item.node, i).unwrap();
+        let node = hir.node(id).unwrap();
+        continue while not (node.element matches .clause(.parameter));
+        let t = TermId.from_raw(fc.pool.extra_word(core, at + 2usize).ok_or(ElabErr.InvalidDeclaration)!).unwrap();
+        let name = if node.name is key? do {
+            key
+        } else {
+            fc.strings.intern("self")! {
+                _ => return error ElabErr.InvalidDeclaration,
+            }
+        }
+        let empty = Vec<TypeRef>.new();
+        let ty = fc.pool.try_instantiate(TypeRef.with_env(t, env), empty.as_slice()).unwrap();
+        let local = unit
+            .body
+            .push_local(
+                LocalMeta {
+                    name: name,
+                    ty: ty,
+                    is_mutable: false,
+                    is_comptime: item.modifiers.is_comptime or has(node.flags, 2u16),
+                    is_param: true,
+                    is_env_param: false,
+                },
+            )! {
+            _ => return error ElabErr.InvalidDeclaration,
+        }
+        unit.slots.push(local);
+        at += 1usize;
+    }
+    var slot = 0u16;
+    for i in 0usize..root.children.len_usize() {
+        let id = hir.child(item.node, i).unwrap();
+        let node = hir.node(id).unwrap();
+        continue while not (node.element matches .clause(.clause_parameter)) or not has(node.flags, 1u16);
+        var param_binder = Binder.open(fc, input, decl)!;
+        let ty = param_binder.parameter(id)!;
+        let local = unit
+            .body
+            .push_local(
+                LocalMeta {
+                    name: node.name.unwrap_or(SymId.EMPTY),
+                    ty: TypeRef.pure_core(ty),
+                    is_mutable: false,
+                    is_comptime: false,
+                    is_param: false,
+                    is_env_param: true,
+                },
+            )! {
+            _ => return error ElabErr.InvalidDeclaration,
+        }
+        unit.slots.push(local);
+        unit.body.push_env_param(RuntimeEnvParam { local: local, hole_index: slot, by_pointer: has(node.flags, 512u16), ty: ty })! {
+            _ => return error ElabErr.InvalidDeclaration,
+        }
+        slot += 1u16;
+    }
+}

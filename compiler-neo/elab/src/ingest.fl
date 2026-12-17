@@ -1,0 +1,79 @@
+{-
+    The driver resolves the package root before registration. Keep source
+    declarations in that order so relocated IDs are independent of workers.
+    Builtin protocol spellings are interpreted only in the supplied root.
+-}
+use input.UnitInput;
+use luna_base.{DeclId, ExtraSlice}
+use luna_fcu.Fcu;
+use luna_hir.FileHir;
+use luna_resolution.Protocol;
+use std.prelude.*;
+use unit_elab.UnitElab;
+
+pub fn ingest_file(fc: *Fcu<>, hir: *FileHir<>) -> ExtraSlice
+where
+    outcomes modify(fc, hir) and read(.heap, .external) and write(.heap, .external) and kill(fc.decls, .heap, .external) and system(),
+{
+    fc.decls.register_hir(hir)
+}
+
+fn protocol(name: str) -> ?Protocol {
+    name match {
+        "ListPatternView" => .pattern(.list_view),
+        "ListPatternViewEndless" => .pattern(.list_view_endless),
+        "RangePatternView" => .pattern(.range_view),
+        "ConcatPatternView" => .pattern(.concat_view),
+        "MapPatternView" => .pattern(.map_view),
+        "StructPatternView" => .pattern(.struct_view),
+        "VariantPatternView" => .pattern(.variant_view),
+        "StableListPatternView" => .stable(.list_view),
+        "StableListPatternViewEndless" => .stable(.list_view_endless),
+        "StableRangePatternView" => .stable(.range_view),
+        "StableConcatPatternView" => .stable(.concat_view),
+        "StableMapPatternView" => .stable(.map_view),
+        "StableStructPatternView" => .stable(.struct_view),
+        "StableVariantPatternView" => .stable(.variant_view),
+        "HandleError" => .capability(.handle_error),
+        "HandleEffect" => .capability(.handle_effect),
+        "HandleCapturingEffect" => .capability(.handle_capturing_effect),
+        "Await" => .capability(.await_cap),
+        "AsyncRuntime" => .capability(.async_runtime),
+        "ImplicitPassing" => .capability(.implicit_passing),
+        "VariadicCollector" => .capability(.variadic_collector),
+        "LiteralInto" => .capability(.literal_into),
+        "Copy" => .resource(.copy),
+        "Clone" => .resource(.clone),
+        "Once" => .resource(.once),
+        "Linear" => .resource(.linear),
+        "Drop" => .resource(.drop),
+        "Send" => .resource(.send),
+        "Sync" => .resource(.sync),
+        _ => null,
+    }
+}
+
+fn register_protocols(input: UnitInput, unit: *UnitElab<>) where quote fc: *Fcu {
+    let root? = input.builtin_root else { return; }
+    for i in 0usize..fc.decls.len() {
+        let id = DeclId.new(fc.decls.first_local() + i.as(u32)).unwrap();
+        let source? = fc.decls.source(id) else { continue; }
+        continue while source.owner.module != root or source.owner.item_tag != .trait_def;
+        let name? = fc.strings.get(source.owner.name) else { continue; }
+        if protocol(name) is key? do {
+            unit.overlay.register(key, id);
+        }
+        if name.starts_with("Comptime") and source.owner.modifiers.is_comptime {
+            let ordinary? = name.slice(8u64, name.byte_length()) else { continue; }
+            for j in 0usize..fc.decls.len() {
+                let other = DeclId.new(fc.decls.first_local() + j.as(u32)).unwrap();
+                let row? = fc.decls.source(other) else { continue; }
+                continue while row.owner.module != root or row.owner.item_tag != .trait_def;
+                if fc.strings.get(row.owner.name) == ordinary {
+                    unit.overlay.register(.comptime_trait(other), id);
+                    break;
+                }
+            }
+        }
+    }
+}

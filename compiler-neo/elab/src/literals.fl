@@ -1,0 +1,198 @@
+use builtin.text.{parse_bf16, parse_char, parse_f16, parse_f32, parse_f64}
+use exprs.{Expressions, ty}
+use luna_body_ir.{ExprId, RawOp}
+use luna_fcu.Fcu;
+use luna_hir.{HirExprTag, HirNode}
+use luna_lex.decode_string_literal;
+use luna_pool.{RawTermTag, TermId, TypeRef}
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+fn integer(text: str) -> !ElabErr u128 {
+    var i = 0u64;
+    var radix = 10u128;
+    when {
+        text.starts_with("0x") or text.starts_with("0X") => {
+            radix = 16u128;
+            i = 2u64;
+        },
+        text.starts_with("0o") or text.starts_with("0O") => {
+            radix = 8u128;
+            i = 2u64;
+        },
+        text.starts_with("0b") or text.starts_with("0B") => {
+            radix = 2u128;
+            i = 2u64;
+        },
+        else => {},
+    }
+    var value = 0u128;
+    var digits = 0usize;
+    while i < text.len().as(u64) {
+        let b = text.byte(i).unwrap();
+        i += 1u64;
+        continue while b == 95u8;
+        let digit = b match {
+            48u8..=57u8 => b - 48u8,
+            65u8..=70u8 => b - 55u8,
+            97u8..=102u8 => b - 87u8,
+            _ => return error ElabErr.InvalidExpression,
+        }
+        return error ElabErr.InvalidExpression while digit.as(u128) >= radix;
+        let product? = value.checked_mul(radix) else { return error ElabErr.InvalidExpression; }
+        value = product.checked_add(digit.as(u128)).ok_or(ElabErr.InvalidExpression)!;
+        digits += 1usize;
+    }
+    return error ElabErr.InvalidExpression while digits == 0usize;
+    value
+}
+
+fn int_info(core: TermId) -> ?Tuple<u32, bool> {
+    core.raw_u32() match {
+        14u32 => (8u32, true),
+        15u32 => (16u32, true),
+        16u32 => (32u32, true),
+        17u32 or 24u32 => (64u32, true),
+        18u32 => (128u32, true),
+        19u32 => (8u32, false),
+        20u32 => (16u32, false),
+        21u32 => (32u32, false),
+        22u32 or 25u32 => (64u32, false),
+        23u32 => (128u32, false),
+        6u32 => (128u32, true),
+        _ => null,
+    }
+}
+
+fn is_float(t: TermId) -> bool = t == TermId.TY_FLOAT or (t.raw_u32() >= 26u32 and t.raw_u32() <= 29u32);
+
+fn float_bits(raw: str, t: TermId) -> !ElabErr Tuple<RawOp, u64> {
+    var cleaned = String<>.new();
+    for i in 0u64..raw.len().as(u64) {
+        let b = raw.byte(i).unwrap();
+        if b != 95u8 {
+            cleaned.push_char(char.from_u32(b.as(u32)).unwrap());
+        }
+    }
+    let text = cleaned.as_str();
+    t.raw_u32() match {
+        26u32 => {
+            let f = parse_f16(text)! {
+                _ => return error ElabErr.InvalidExpression,
+            }
+            return (RawOp.LIT_F16, f.to_bits().as(u64));
+        },
+        27u32 => {
+            let f = parse_bf16(text)! {
+                _ => return error ElabErr.InvalidExpression,
+            }
+            return (RawOp.LIT_BF16, f.to_bits().as(u64));
+        },
+        28u32 => {
+            let f = parse_f32(text)! {
+                _ => return error ElabErr.InvalidExpression,
+            }
+            return (RawOp.LIT_F32, f.to_bits().as(u64));
+        },
+        29u32 or 7u32 => {
+            let f = parse_f64(text)! {
+                _ => return error ElabErr.InvalidExpression,
+            }
+            return (RawOp.LIT_F64, f.to_bits());
+        },
+        _ => return error ElabErr.TypeMismatch,
+    }
+}
+
+fn character(raw: str) -> !ElabErr u32 {
+    return error ElabErr.InvalidExpression while raw.len() < 3usize;
+    let contents = raw.slice(1u64, raw.len().as(u64) - 1u64).unwrap();
+    if contents == "\"" {
+        return 34u32;
+    }
+    let text = std.fmt.format("\"{}\"", contents);
+    let decoded = decode_string_literal(text.as_str())! {
+        _ => return error ElabErr.InvalidExpression,
+    }
+    let ch = parse_char(decoded.as_str())! {
+        _ => return error ElabErr.InvalidExpression,
+    }
+    ch.as(u32)
+}
+
+impl:literals Expressions<fc> where quote fc: *Fcu {
+    fn number(*self, n: HirNode, want: ?TypeRef, negative: bool) -> !ElabErr ExprId {
+        let sym? = n.token else { return error ElabErr.InvalidExpression; }
+        let raw = fc.strings.get(sym).unwrap();
+        let float = raw.contains(".") or (not raw.starts_with("0x") and (raw.contains("e") or raw.contains("E")));
+        var target = if float { TermId.TY_FLOAT } else { TermId.TY_INTEGER }
+        if n.name is name? do {
+            target = sigs.primitive(fc.strings.get(name).unwrap()).ok_or(ElabErr.InvalidType)!;
+        } else {
+            if self.operand_type(want) is t? do {
+                target = t.core;
+            }
+        }
+        if float or is_float(target) {
+            let (op, bits) = float_bits(raw, target)!;
+            let e = self.emit(n, op, bits, ty(target));
+            return self.emit(n, RawOp.FLOAT_NEG, e.raw_u32().as(u64), ty(target)) while negative;
+            return e;
+        }
+        let (width, signed)? = int_info(target) else { return error ElabErr.TypeMismatch; }
+        let magnitude = integer(raw)!;
+        return error ElabErr.TypeMismatch while not signed and negative;
+        if signed {
+            let limit = 1u128.wrapping_shl(width - 1u32);
+            return error ElabErr.TypeMismatch while magnitude > limit or (magnitude == limit and not negative);
+        } else {
+            return error ElabErr.TypeMismatch while width < 128u32 and magnitude >= 1u128.wrapping_shl(width);
+        }
+        if (signed and magnitude > i64.MAX.as(u128) + negative.select(1u128, 0u128)) or magnitude > u64.MAX.as(u128) {
+            var limbs = Vec<u32>.new();
+            limbs.push(0u32);
+            var value = magnitude;
+            while value > 0u128 {
+                limbs.push(value'bitvec[0..32].as(u32));
+                value = value.wrapping_shr(32u32);
+            }
+            limbs.set(0usize, (limbs.len() - 1usize).as(u32) + negative.select(0x8000_0000u32, 0u32));
+            let term = fc.pool.intern(RawTermTag.VAL_INT_BIG, 0u32, limbs.as_slice());
+            return self.emit(n, RawOp.LIT_TERM, term.raw_u32().as(u64), ty(target));
+        }
+        let bits = if negative { 0u64.wrapping_sub(magnitude.as(u64)) } else { magnitude.as(u64) }
+        let op = if signed { RawOp.LIT_I64 } else { RawOp.LIT_U64 }
+        self.emit(n, op, bits, ty(target))
+    }
+
+    fn literal(*self, n: HirNode, tag: HirExprTag, want: ?TypeRef) -> !ElabErr ExprId {
+        if tag == .null_val {
+            let t? = want else { return error ElabErr.TypeMismatch; }
+            return error ElabErr.TypeMismatch while fc.pool.tag_of(t.core) != RawTermTag.OPTIONAL;
+            return self.emit(n, RawOp.OPTIONAL_ABSENT, 0u64, t);
+        }
+        if tag == .symbol {
+            let sym? = n.name else { return error ElabErr.InvalidExpression; }
+            return self.emit(n, RawOp.LIT_SYM, sym.raw_u32().as(u64), ty(TermId.TY_SYMBOL));
+        }
+        let sym? = n.token else { return error ElabErr.InvalidExpression; }
+        let raw = fc.strings.get(sym).unwrap();
+        if raw == "false" or raw == "true" {
+            return self.emit(n, RawOp.LIT_BOOL, (raw == "true").select(1u64, 0u64), ty(TermId.TY_BOOL));
+        }
+        if raw.starts_with("'") {
+            let scalar = character(raw)!;
+            return self.emit(n, RawOp.LIT_CHAR, scalar.as(u64), ty(TermId.TY_CHAR));
+        }
+        if raw.starts_with("\"") {
+            let decoded = decode_string_literal(raw)! {
+                _ => return error ElabErr.InvalidExpression,
+            }
+            let key = fc.strings.intern(decoded.as_str())! {
+                _ => return error ElabErr.InvalidExpression,
+            }
+            return self.emit(n, RawOp.LIT_STR, key.raw_u32().as(u64), ty(TermId.TY_STR));
+        }
+        self.number(n, want, false)
+    }
+}

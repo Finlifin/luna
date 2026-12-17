@@ -1,0 +1,175 @@
+use exprs.{Expressions, encoded, ty}
+use luna_base.SymId;
+use luna_body_ir.{BodyOperand, ExprId, LocalIdx, RawOp, pack2}
+use luna_fcu.Fcu;
+use luna_hir.{HirExprTag, HirNode, HirNodeId, HirPatTag}
+use luna_pool.{TermId, TypeRef}
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+impl:control Expressions<fc> where quote fc: *Fcu {
+    fn block(*self, n: HirNode, tag: HirExprTag, want: ?TypeRef) -> !ElabErr ExprId {
+        let mark = self.unit.*.slots.len();
+        let overlay = self.unit.*.overlay.checkpoint();
+        var statements = Vec<ExprId>.new();
+        var result: ?ExprId = null;
+        var out = ty(TermId.TY_VOID);
+        for i in 0usize..n.children.len_usize() {
+            let id = self.child(n, i)!;
+            let tail = i + 1usize == n.children.len_usize() and n.flags == 0u16;
+            let expected = if tail { want } else { null }
+            let e = self.check(id, expected)!;
+            if tail {
+                result = e;
+                out = self.value_type(e);
+            } else {
+                statements.push(e);
+                if self.value_type(e).core == TermId.TY_NORETURN {
+                    out = ty(TermId.TY_NORETURN);
+                }
+            }
+        }
+        self.unit.*.slots.truncate(mark);
+        self.unit.*.overlay.rollback(overlay);
+        let block = self.unit.*.body.block(statements.as_slice(), result, out, .span = n.span)! {
+            _ => return error ElabErr.InvalidExpression,
+        }
+        if tag == .unsafe_block {
+            return self.emit(n, RawOp.UNSAFE_SCOPE, block.raw_u32().as(u64), out);
+        }
+        if tag == .comptime_block {
+            return self.emit(n, RawOp.RESIDUAL_COMPTIME, block.raw_u32().as(u64), out);
+        }
+        block
+    }
+
+    fn bind(*self, n: HirNode, tag: HirExprTag) -> !ElabErr ExprId {
+        let pattern = self.child(n, 0usize)!;
+        let binder = self.node(pattern);
+        let .pattern(pat) = binder.element else { return error ElabErr.InvalidPattern; }
+        let kind = self.input.hir.*.pat_tag(pat).unwrap();
+        var end = n.children.len_usize();
+        var otherwise: ?ExprId = null;
+        if end > 2usize and kind != HirPatTag.binding and self.kind(self.child(n, end - 1usize)!) == .block_expr {
+            end -= 1usize;
+            otherwise = self.check(self.child(n, end)!, null)!;
+        }
+        return error ElabErr.InvalidDeclaration while end < 2usize or end > 3usize;
+        var annotation: ?TypeRef = null;
+        if end == 3usize {
+            annotation = ty(self.type_at(self.child(n, 1usize)!)!);
+        }
+        let value = self.check(self.child(n, end - 1usize)!, annotation)!;
+        let t = self.value_type(value);
+        let void_ty = ty(TermId.TY_VOID);
+        if kind == .wild {
+            return self.emit(n, RawOp.DISCARD, value.raw_u32().as(u64), void_ty);
+        }
+        if kind == .binding {
+            let name? = binder.name else { return error ElabErr.InvalidPattern; }
+            let idx = self.declare(name, t, tag == .var_stmt, tag == .const_stmt)!;
+            return self.emit(n, RawOp.LET, pack2(idx.raw_u32(), value.raw_u32()), void_ty);
+        }
+        self.bind_pattern(n, pattern, value, otherwise)
+    }
+
+    fn branch(*self, n: HirNode, condition: ExprId, yes: ExprId, no: ?ExprId) -> !ElabErr ExprId {
+        let result = if no is e? do { self.joined(yes, e)! } else { ty(TermId.TY_VOID) }
+        let items = [BodyOperand.expr(yes), BodyOperand.word(encoded(no))];
+        self.unit.*.body.packet_expr(RawOp.IF, .expr(condition), items.as_slice(), result, .span = n.span)! {
+            _ => return error ElabErr.InvalidExpression,
+        }
+    }
+
+    fn conditional(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
+        let condition_id = self.child(n, 0usize)!;
+        let success = self.child(n, 1usize)!;
+        if self.node(success).element matches .pattern(_) {
+            return self.pattern_if(n, want)!;
+        }
+        let condition = self.check(condition_id, ty(TermId.TY_BOOL))!;
+        let two = n.children.len_usize() == 3usize;
+        let expected = if two { want } else { null }
+        let yes = self.check(success, expected)!;
+        var no: ?ExprId = null;
+        if two {
+            var other = want;
+            let a = self.value_type(yes);
+            if other.is_none() and a.core != TermId.TY_NORETURN {
+                other = a;
+            }
+            no = self.check(self.child(n, 2usize)!, other)!;
+        }
+        self.branch(n, condition, yes, no)
+    }
+
+    fn when_node(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
+        var result: ?ExprId = null;
+        var i = n.children.len_usize();
+        while i > 0usize {
+            i -= 1usize;
+            let arm = self.node(self.child(n, i)!);
+            if arm.children.len == 1u32 {
+                return error ElabErr.InvalidControlFlow while result.is_some();
+                result = self.check(self.child(arm, 0usize)!, want)!;
+                continue;
+            }
+            let condition = self.check(self.child(arm, 0usize)!, ty(TermId.TY_BOOL))!;
+            let yes = self.check(self.child(arm, 1usize)!, want)!;
+            result = self.branch(arm, condition, yes, result)!;
+        }
+        result.ok_or(ElabErr.InvalidControlFlow)
+    }
+
+    fn jump(*self, n: HirNode, tag: HirExprTag) -> !ElabErr ExprId {
+        let never = ty(TermId.TY_NORETURN);
+        if tag == .return_expr {
+            var value: ?ExprId = null;
+            if n.children.len > 0u32 {
+                value = self.check(self.child(n, 0usize)!, self.returns.*)!;
+            } else {
+                if self.returns.* is required? do {
+                    return error ElabErr.TypeMismatch while required.core != TermId.TY_VOID;
+                }
+            }
+            return self.emit(n, RawOp.RETURN, encoded(value).as(u64), never);
+        }
+        let label? = self.label.* else { return error ElabErr.InvalidControlFlow; }
+        if tag == .continue_expr {
+            return self.emit(n, RawOp.CONTINUE, label.raw_u32().as(u64), never);
+        }
+        var high = 0u32;
+        var out = ty(TermId.TY_VOID);
+        if n.children.len > 0u32 {
+            let e = self.check(self.child(n, 0usize)!, self.break_type.*)!;
+            high = e.raw_u32() + 1u32;
+            out = self.value_type(e);
+        }
+        if self.break_type.* is known? do {
+            return error ElabErr.TypeMismatch while out != known;
+        }
+        self.break_type.* = out;
+        self.emit(n, RawOp.BREAK, pack2(label.raw_u32(), high), never)
+    }
+
+    fn loop_node(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
+        let mark = self.unit.*.slots.len();
+        let outer = self.label.*;
+        let outer_ty = self.break_type.*;
+        let label = self.declare(SymId.EMPTY, ty(TermId.TY_VOID), false, false)!;
+        self.label.* = label;
+        let cond = self.check(self.child(n, 0usize)!, ty(TermId.TY_BOOL))!;
+        let forever = self.unit.*.body.body.op_of(cond) == RawOp.LIT_BOOL and self.unit.*.body.body.raw_data_of(cond) == 1u64;
+        self.break_type.* = if forever { want } else { ty(TermId.TY_VOID) }
+        var body = self.check(self.child(n, 1usize)!, null)!;
+        if not forever {
+            let stop = self.emit(n, RawOp.BREAK, label.raw_u32().as(u64), ty(TermId.TY_NORETURN));
+            body = self.branch(n, cond, body, stop)!;
+        }
+        let result = self.break_type.*.unwrap_or(ty(TermId.TY_NORETURN));
+        self.label.* = outer;
+        self.break_type.* = outer_ty;
+        self.unit.*.slots.truncate(mark);
+        self.emit(n, RawOp.LOOP, pack2(label.raw_u32(), body.raw_u32()), result)
+    }
+}

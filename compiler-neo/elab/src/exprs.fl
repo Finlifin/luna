@@ -1,0 +1,184 @@
+{-
+    Bidirectional elaboration visits a borrowed HIR once in execution
+    order. Only typed postorder rows are written to the body. All local
+    identities, obligations and the active candidate scope live on the unit.
+-}
+use input.UnitInput;
+use luna_base.{CompilerDiag, DeclId, DiagCode, ItemRelSpan, SymId, emit_diag}
+use luna_body_ir.{ExprId, LocalIdx, LocalMeta, RawOp}
+use luna_fcu.{Fcu, PerThread}
+use luna_hir.{HirExprTag, HirNode, HirNodeId}
+use luna_pool.{RawTermTag, TermId, TypeRef}
+use std.prelude.*;
+use unit_elab.{ElabErr, UnitElab}
+
+fn ty(core: TermId) -> TypeRef = TypeRef.pure_core(core);
+fn encoded(value: ?ExprId) -> u32 =
+    value match {
+        e? => e.raw_u32(),
+        null => u32.MAX,
+    }
+
+struct Expressions where quote fc: *Fcu {
+    pt: *PerThread<fc>,
+    input: UnitInput,
+    unit: *UnitElab<>,
+    returns: ?TypeRef,
+    site: HirNodeId,
+    label: ?LocalIdx = null,
+    break_type: ?TypeRef = null,
+    unreachable: Vec<HirNodeId>,
+    depth: usize = 0usize,
+
+    impl use @coercions.coercions;
+    impl use @control.control;
+    impl use @literals.literals;
+    impl use @operators.operators;
+    impl use @patterns.patterns;
+    impl use @calls.calls;
+}
+
+impl Expressions<fc> where quote fc: *Fcu {
+    fn node(*self, id: HirNodeId) -> HirNode = self.input.hir.*.node(id).unwrap();
+    fn child(*self, n: HirNode, i: usize) -> !ElabErr HirNodeId = self.input.hir.*.edge(n.children, i).ok_or(ElabErr.InvalidExpression);
+
+    fn kind(*self, id: HirNodeId) -> HirExprTag {
+        let .expr(e) = self.node(id).element else { return .invalid; }
+        self.input.hir.*.expr_tag(e).unwrap()
+    }
+
+    fn type_at(*self, id: HirNodeId) -> !ElabErr TermId = sigs.resolve_type(fc, self.input.*, self.unit.*.owner.*, id);
+    fn value_type(*self, e: ExprId) -> TypeRef = self.unit.*.body.body.ty_of(e).unwrap();
+
+    fn emit(*self, n: HirNode, op: RawOp, data: u64, result: TypeRef) -> ExprId {
+        self.unit.*.body.push_expr(op, data, result, .span = n.span)
+    }
+
+    fn local(*self, name: SymId) -> ?LocalIdx {
+        var i = self.unit.*.slots.len();
+        while i != 0usize {
+            i -= 1usize;
+            let idx = self.unit.*.slots.get(i).unwrap();
+            let meta = self.unit.*.body.body.locals_slice()[idx.index()].*;
+            return idx while meta.name == name;
+        }
+        null
+    }
+
+    fn declare(*self, name: SymId, t: TypeRef, mutable: bool, is_ct: bool) -> !ElabErr LocalIdx {
+        let meta = LocalMeta { name: name, ty: t, is_mutable: mutable, is_comptime: is_ct, is_param: false, is_env_param: false }
+        let id = self.unit.*.body.push_local(meta)! {
+            _ => return error ElabErr.InvalidDeclaration,
+        }
+        self.unit.*.slots.push(id);
+        id
+    }
+
+    fn signature(*self, d: DeclId) -> !ElabErr TermId {
+        let s = fc.signature(d)! {
+            _ => return error ElabErr.InvalidDeclaration,
+        }
+        s.ok_or(ElabErr.UnknownName)
+    }
+
+    fn reference(*self, id: HirNodeId, n: HirNode) -> !ElabErr ExprId {
+        let name = n.name.unwrap_or(SymId.EMPTY);
+        if self.local(name) is slot? do {
+            return self.unit.*.body.local_read(slot, .span = n.span)! {
+                _ => return error ElabErr.UnknownName,
+            }
+        }
+        if sigs.reference(fc, self.input.*, id, name) is d? do {
+            let sig = self.signature(d)!;
+            if sigs.function_core(fc, sig).is_some() {
+                return self.emit(n, RawOp.FUNCTION, d.raw_u32().as(u64), ty(sig));
+            }
+            let saved = fc.const_value(d)! {
+                _ => return error ElabErr.InvalidDeclaration,
+            }
+            if saved is value? do {
+                return self.emit(n, RawOp.COMPTIME_VALUE, value.raw_u32().as(u64), ty(sig));
+            }
+        }
+        let term = self.type_at(id)! {
+            _ => return error ElabErr.UnknownName,
+        }
+        self.emit(n, RawOp.TYPE_VALUE, term.raw_u32().as(u64), ty(TermId.TY_TYPE))
+    }
+
+    fn check(*self, id: HirNodeId, want: ?TypeRef) -> !ElabErr ExprId {
+        self.site.* = id;
+        self.unit.*.budgets.spend(1u64)!;
+        return error ElabErr.BudgetExhausted while self.depth.* >= 256usize;
+        self.depth.* += 1usize;
+        let value = self.synth(id, want)!;
+        self.depth.* -= 1usize;
+        self.site.* = id;
+        let required? = want else { return value; }
+        self.coerce(self.node(id), value, required)
+    }
+
+    fn synth(*self, id: HirNodeId, want: ?TypeRef) -> !ElabErr ExprId {
+        let n = self.node(id);
+        let tag = self.kind(id);
+        tag match {
+            .unit_val => self.emit(n, RawOp.UNIT, 0u64, ty(TermId.TY_UNIT)),
+            .lit or .lit_conv or .symbol or .null_val => self.literal(n, tag, want)!,
+            .resolved_param or .resolved_local or .resolved_clause_param or .resolved_def or .path or .self_value => self.reference(id, n)!,
+            .block_expr or .comptime_block or .unsafe_block => self.block(n, tag, want)!,
+            .var_stmt or .let_stmt or .const_stmt => self.bind(n, tag)!,
+            .assign or .assign_op => self.assign(n, tag)!,
+            .if_expr => self.conditional(n, want)!,
+            .when_expr => self.when_node(n, want)!,
+            .loop_expr => self.loop_node(n, want)!,
+            .return_expr or .continue_expr or .break_expr => self.jump(n, tag)!,
+            .binary or .unary or .cast_expr or .refer or .deref => self.operator(n, tag, want)!,
+            .match_expr or .matches_expr => self.match_node(n, tag, want)!,
+            .call => self.call(n, want)!,
+            .attributed or .inline_control => self.check(self.child(n, n.children.len_usize().saturating_sub(1usize))!, want)!,
+            .ty_ptr or .ty_fn or .ty_self or .ty_opt or .ty_lift or .ty_err or .ty_eff or .nf_call => {
+                let term = self.type_at(id)!;
+                self.emit(n, RawOp.TYPE_VALUE, term.raw_u32().as(u64), ty(TermId.TY_TYPE))
+            },
+            _ => error ElabErr.Unsupported,
+        }
+    }
+}
+
+fn failure(err: ElabErr) -> Tuple<u16, str> {
+    err match {
+        .UnknownName => (4101u16, "unknown value or type name"),
+        .TypeMismatch => (5101u16, "expression does not have the required type"),
+        .InvalidCall => (5102u16, "arguments do not match the callable signature"),
+        .InvalidPattern => (5103u16, "pattern does not match the scrutinee type"),
+        .NotExhaustive => (5104u16, "non-exhaustive match"),
+        .InvalidControlFlow => (5105u16, "invalid control flow target"),
+        .BudgetExhausted => (5106u16, "expression elaboration budget exhausted"),
+        .Unsupported => (5107u16, "unsupported expression in this elaboration context"),
+        .Ambiguous => (5108u16, "ambiguous implementation"),
+        _ => (5100u16, "could not elaborate this expression"),
+    }
+}
+
+fn elaborate_body(pt: *PerThread<fc>, input: UnitInput, unit: *UnitElab<>) -> #emit_diag !ElabErr ExprId where quote fc: *Fcu {
+    let owner? = input.owner(unit.owner.*) else { return error ElabErr.InvalidDeclaration; }
+    let id? = owner.body else { return error ElabErr.InvalidDeclaration; }
+    let result: ?TypeRef = unit.expected.* match {
+        t? => ty(t),
+        null => null,
+    }
+    var state = Expressions<fc> { pt: pt, input: input, unit: unit, returns: result, site: id, unreachable: Vec<HirNodeId>.new() }
+    let value = state.check(id, result)! {
+        err => {
+            let (code, message) = failure(err);
+            let span = input.span(state.site);
+            emit_diag(CompilerDiag<>.new(DiagCode.new(code), .error_sev, span, message))#;
+            return error err;
+        },
+    }
+    for i in 0usize..state.unreachable.len() {
+        let span = input.span(state.unreachable.get(i).unwrap());
+        emit_diag(CompilerDiag<>.new(DiagCode.new(5109u16), .warning, span, "unreachable pattern"))#;
+    }
+    value
+}

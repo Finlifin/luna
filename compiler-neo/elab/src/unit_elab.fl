@@ -2,7 +2,7 @@ use candidate.{LocalMark, TrialTx}
 use luna_base.{DeclId, TargetSpec, emit_diag}
 use luna_body_ir.{BodyIr, BodyIrBuilder, LocalIdx}
 use luna_fcu.{Fcu, PerThread}
-use luna_pool.{InferenceArena, TermId}
+use luna_pool.{InferenceArena, TermId, TypeRef}
 use luna_resolution.{ImplOverlay, PtcSolver}
 use scheduler.LocalScheduler;
 use std.mem.{Allocator, DefaultAllocator}
@@ -58,6 +58,7 @@ where
     pub slots: Vec<LocalIdx, .A = A, .allocator = allocator>,
     pub uninitialized: Vec<LocalIdx, .A = A, .allocator = allocator>,
     pub expected: ?TermId,
+    pub result: ?TypeRef,
     pub scheduler: LocalScheduler,
     pub budgets: UnitBudgets,
     pub trial_depth: u32,
@@ -79,6 +80,7 @@ where
             slots: Vec<LocalIdx, .A = A, .allocator = alloc>.new(),
             uninitialized: Vec<LocalIdx, .A = A, .allocator = alloc>.new(),
             expected: null,
+            result: null,
             scheduler: LocalScheduler.new(),
             budgets: UnitBudgets { steps: 10000000u64, trials: 65536u32, depth: 256u32 },
             trial_depth: 0u32,
@@ -97,6 +99,7 @@ where
                 slots: self.slots.len(),
                 uninitialized: self.uninitialized.len(),
                 expected: self.expected.*,
+                result: self.result.*,
                 schedule: self.scheduler.checkpoint(),
                 depth: self.trial_depth.*,
             },
@@ -128,6 +131,7 @@ where
         self.slots.truncate(locals.slots);
         self.uninitialized.truncate(locals.uninitialized);
         self.expected.* = locals.expected;
+        self.result.* = locals.result;
         self.inf.rollback(infer_mark);
         self.ptc.rollback(ptc_mark);
         self.body.rollback(body_mark);

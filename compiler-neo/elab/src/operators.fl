@@ -1,0 +1,121 @@
+use exprs.{Expressions, ty}
+use literals.{int_info, is_float}
+use luna_body_ir.{ExprId, RawOp, pack2, pack_sub}
+use luna_fcu.Fcu;
+use luna_hir.{HirExprTag, HirNode}
+use luna_pool.{RawTermTag, TermId, TypeRef}
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+fn operation(symbol: str, t: TermId) -> !ElabErr RawOp {
+    let fp = is_float(t);
+    let integral = int_info(t).is_some();
+    let numeric = integral or fp;
+    symbol match {
+        "+" or "+=" if numeric => if fp { RawOp.FLOAT_ADD } else { RawOp.INT_ADD },
+        "-" or "-=" if numeric => if fp { RawOp.FLOAT_SUB } else { RawOp.INT_SUB },
+        "*" or "*=" if numeric => if fp { RawOp.FLOAT_MUL } else { RawOp.INT_MUL },
+        "/" or "/=" if numeric => if fp { RawOp.FLOAT_DIV } else { RawOp.INT_DIV_TRUNC },
+        "%" or "%=" if numeric => if fp { RawOp.FLOAT_REM } else { RawOp.INT_REM_TRUNC },
+        "==" or "!=" if integral => if symbol == "==" { RawOp.INT_EQ } else { RawOp.INT_NE },
+        "==" or "!=" if fp or t == TermId.TY_BOOL or t == TermId.TY_CHAR or t == TermId.TY_STR or t == TermId.TY_SYMBOL => RawOp.SCALAR_EQ,
+        "==" or "!=" if t == TermId.TY_TYPE => RawOp.TYPE_EQUAL,
+        "<" if numeric or t == TermId.TY_CHAR => if integral { RawOp.INT_LT } else { RawOp.SCALAR_LT },
+        ">" if numeric or t == TermId.TY_CHAR => if integral { RawOp.INT_GT } else { RawOp.SCALAR_GT },
+        "<=" if numeric or t == TermId.TY_CHAR => if integral { RawOp.INT_LE } else { RawOp.SCALAR_LE },
+        ">=" if numeric or t == TermId.TY_CHAR => if integral { RawOp.INT_GE } else { RawOp.SCALAR_GE },
+        "and" if t == TermId.TY_BOOL => RawOp.AND,
+        "or" if t == TermId.TY_BOOL => RawOp.OR,
+        _ => error ElabErr.TypeMismatch,
+    }
+}
+
+impl:operators Expressions<fc> where quote fc: *Fcu {
+    fn apply_binary(*self, n: HirNode, a: ExprId, b: ExprId) -> !ElabErr ExprId {
+        let t = self.value_type(a);
+        return error ElabErr.TypeMismatch while t != self.value_type(b);
+        let symbol = fc.strings.get(n.token.unwrap_or(SymId.EMPTY)).unwrap_or("");
+        let op = operation(symbol, t.core)!;
+        let out = symbol match {
+            "==" or "!=" or ">" or "<" or "<=" or ">=" => ty(TermId.TY_BOOL),
+            _ => t,
+        }
+        let e = self.emit(n, op, pack2(a.raw_u32(), b.raw_u32()), out);
+        if symbol == "!=" and op != RawOp.INT_NE {
+            return self.emit(n, RawOp.NOT, e.raw_u32().as(u64), out);
+        }
+        e
+    }
+
+    fn operator(*self, n: HirNode, tag: HirExprTag, want: ?TypeRef) -> !ElabErr ExprId {
+        let a = self.child(n, 0usize)!;
+        if tag == .binary {
+            let b = self.child(n, 1usize)!;
+            let context: ?TypeRef = fc.strings.get(n.token.unwrap_or(SymId.EMPTY)).unwrap_or("") match {
+                ">" or "<" or "<=" or ">=" or "==" or "!=" => null,
+                "and" or "or" => ty(TermId.TY_BOOL),
+                _ => self.operand_type(want),
+            }
+            if self.kind(a) == .lit and self.kind(b) != .lit {
+                let right = self.check(b, context)!;
+                let left = self.check(a, self.value_type(right))!;
+                return self.apply_binary(n, left, right);
+            }
+            let left = self.check(a, context)!;
+            let right = self.check(b, self.value_type(left))!;
+            return self.apply_binary(n, left, right);
+        }
+        if tag == .cast_expr {
+            let value = self.check(a, null)!;
+            let t = self.type_at(self.child(n, 1usize)!)!;
+            let src = self.value_type(value).core;
+            let allow_from = int_info(src).is_some() or is_float(src) or src == TermId.TY_CHAR or src == TermId.TY_BOOL;
+            let allow_to = int_info(t).is_some() or is_float(t) or t == TermId.TY_CHAR;
+            return value while src == t;
+            return error ElabErr.TypeMismatch while not allow_from or not allow_to;
+            return self.emit(n, RawOp.UNARY_CONV, pack_sub(6u8, value.raw_u32()), ty(t));
+        }
+        if tag == .refer or tag == .deref {
+            let value = self.check(a, null)!;
+            let source = self.value_type(value);
+            if tag == .refer {
+                let ptr = fc.pool.alloc_term(RawTermTag.POINTER, source.core.raw_u32());
+                return self.emit(n, RawOp.ADDRESS_OF, value.raw_u32().as(u64), TypeRef.with_env(ptr, source.env));
+            }
+            return error ElabErr.TypeMismatch while fc.pool.tag_of(source.core) != RawTermTag.POINTER;
+            let child = TermId.from_raw(fc.pool.data_of(source.core)).unwrap();
+            return self.emit(n, RawOp.READ_PTR, value.raw_u32().as(u64), TypeRef.with_env(child, source.env));
+        }
+        let negative = fc.strings.get(n.token.unwrap_or(SymId.EMPTY)) == "-";
+        if negative and (self.kind(a) == .lit or self.kind(a) == .lit_conv) {
+            return self.number(self.node(a), want, true);
+        }
+        let value = self.check(a, self.operand_type(want))!;
+        let t = self.value_type(value);
+        let op = when {
+            negative and is_float(t.core) => RawOp.FLOAT_NEG,
+            negative and int_info(t.core).is_some() => RawOp.INT_NEG,
+            t.core == TermId.TY_BOOL and fc.strings.get(n.token.unwrap_or(SymId.EMPTY)) == "not" => RawOp.NOT,
+            else => return error ElabErr.TypeMismatch,
+        }
+        self.emit(n, op, value.raw_u32().as(u64), t)
+    }
+
+    fn assign(*self, n: HirNode, tag: HirExprTag) -> !ElabErr ExprId {
+        let place = self.node(self.child(n, 0usize)!);
+        let name? = place.name else { return error ElabErr.InvalidExpression; }
+        let local? = self.local(name) else { return error ElabErr.UnknownName; }
+        let meta = self.unit.*.body.body.locals_slice()[local.index()].*;
+        return error ElabErr.InvalidExpression while not meta.is_mutable;
+        var value = self.check(self.child(n, 1usize)!, meta.ty)!;
+        if tag == .assign_op {
+            let read = self.unit.*.body.local_read(local, .span = place.span)! {
+                _ => return error ElabErr.UnknownName,
+            }
+            value = self.apply_binary(n, read, value)!;
+        }
+        self.emit(n, RawOp.ASSIGN_LOCAL, pack2(local.raw_u32(), value.raw_u32()), ty(TermId.TY_VOID))
+    }
+}
+
+use luna_base.SymId;
