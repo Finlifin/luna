@@ -702,3 +702,29 @@ test debug_sessions_finalize_before_passes {
         expect(target.emit(m.ref).unwrap().bytes().len() > 128usize);
     }
 }
+
+use machine.TargetOptions;
+
+test machine_specific_abi_and_code_emission {
+    let lib = Llvm.system_library().unwrap();
+    let api = unsafe { Llvm.load(lib.ref) }.unwrap();
+    let ctx = Context.new(api.ref);
+    let m = ctx.parse_ir("define i32 @triple(i32 %x) { %y = mul i32 %x, 3 ret i32 %y }").unwrap();
+    expect(TargetMachine.create(api.ref, TargetOptions { opt_level: 4u8 }) matches error LlvmErr.Parameter);
+    expect(TargetMachine.create(api.ref, TargetOptions { cpu: "bad\0name" }) matches error LlvmErr.InvalidName);
+    expect(TargetMachine.create(api.ref, TargetOptions { triple: "unknown-linux" }) matches error LlvmErr.Unsupported);
+    let triples = ["x86_64-pc-windows-msvc", "i686-pc-linux-gnu", "aarch64-unknown-linux-gnu"];
+    for i in 0usize..triples.as_slice().len() {
+        let machine = TargetMachine.create(api.ref, TargetOptions { triple: triples[i].*, opt_level: 0u8 }).unwrap();
+        let width = machine.layout(ctx.pointer()).unwrap().size;
+        expect(width == (if i == 1usize { 4u64 } else { 8u64 }));
+        machine.configure(m.ref).unwrap();
+        let ir = m.ir();
+        expect(ir.as_str().unwrap().contains(triples[i].*));
+        let object = machine.emit(m.ref).unwrap();
+        expect(object.bytes().len() > 64usize);
+        if i == 2usize {
+            expect(object.bytes()[18usize].* == 183u8);
+        }
+    }
+}

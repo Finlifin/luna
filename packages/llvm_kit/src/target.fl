@@ -2,12 +2,6 @@ use bindings.{Handle, Llvm, MessagePtr}
 use ir.{LlvmErr, LlvmType, Module}
 use std.ffi.with_cstr;
 use std.prelude.*;
-use std.sync.atomics.{AtomicU32, static_atomic_u32}
-use text.Message;
-
--- LLVM registration is global within each loaded shared library. Serialize
--- its idempotent entry points even for users loading different libraries.
-static registry: AtomicU32 = static_atomic_u32(0u32);
 
 struct PassOptions {
     api: *Llvm,
@@ -37,6 +31,8 @@ pub struct AbiLayout {
 derive Clone, Copy for AbiLayout;
 
 pub struct TargetMachine {
+    impl use @machine.machine;
+
     api: *Llvm,
     raw: Handle,
 }
@@ -73,46 +69,6 @@ impl ObjectEmitter {
 }
 
 impl TargetMachine {
-    pub fn host(api: *Llvm) -> &api !LlvmErr Self {
-        let raw = Self.create_native(api)!;
-        TargetMachine { api: api, raw: raw }
-    }
-
-    fn create_native(api: *Llvm) -> !LlvmErr Handle {
-        inline if not (build.target.is_arch(.x86_64) or build.target.is_arch(.x86)) {
-            return error LlvmErr.Unsupported;
-        }
-
-        -- Register the x86 object backend, then use LLVM's native triple.
-        while registry.swap(1u32, .acquire) != 0u32 {}
-        let triple = unsafe {
-            api.LLVMInitializeX86TargetInfo.get()();
-            api.LLVMInitializeX86Target.get()();
-            api.LLVMInitializeX86TargetMC.get()();
-            api.LLVMInitializeX86AsmPrinter.get()();
-            api.LLVMInitializeX86AsmParser.get()();
-            Message.take(api, api.LLVMGetDefaultTargetTriple.get()())
-        }
-        registry.store(0u32, .release);
-        Self.lookup(api, triple.ref)
-    }
-
-    fn lookup(api: *Llvm, triple: *Message) -> !LlvmErr Handle {
-        var target: ?Handle = null;
-        var diagnostic: ?MessagePtr = null;
-
-        -- Triple is NUL-terminated. LLVM writes only to the two out slots.
-        let status = unsafe { api.LLVMGetTargetFromTriple.get()(triple.c_str(), target.ref, diagnostic.ref) }
-        Message.dispose(api, diagnostic);
-        return error LlvmErr.Target while status != 0i32;
-        let backend? = target else { return error LlvmErr.Target; }
-
-        -- LLVMCodeGenLevelDefault, LLVMRelocPIC and LLVMCodeModelDefault.
-        let machine = unsafe { api.LLVMCreateTargetMachine.get()(backend, triple.c_str(), "generic\0".ptr(), "\0".ptr(), 2i32, 2i32, 0i32) }
-        let raw? = machine else { return error LlvmErr.Target; }
-        raw
-    }
-
     pub fn layout(*self, ty: LlvmType) -> !LlvmErr AbiLayout {
         let api = self.api.*;
         return error LlvmErr.ContextMismatch while api != ty.context.api.*;

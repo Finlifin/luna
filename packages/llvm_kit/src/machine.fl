@@ -1,0 +1,150 @@
+{-
+    Build each machine from the requested triple. Architecture-specific
+    registration functions are optional for LLVM builds which omit that
+    target. Resolve them from the same library as the rest of LLVM-C.
+-}
+use bindings.{Handle, Llvm, MessagePtr}
+use ir.LlvmErr;
+use std.ffi.{CString, c}
+use std.prelude.*;
+use std.sync.atomics.{AtomicU32, static_atomic_u32}
+use target.TargetMachine;
+use text.Message;
+
+pub enum Relocation {
+    standard,
+    absolute,
+    pic,
+    dynamic_no_pic,
+}
+
+pub enum CodeModel {
+    standard,
+    small,
+    kernel,
+    medium,
+    large,
+}
+
+derive Clone, Copy, Eq for Relocation;
+derive Clone, Copy, Eq for CodeModel;
+
+pub struct TargetOptions {
+    pub triple: str = "",
+    pub cpu: str = "generic",
+    pub features: str = "",
+    pub opt_level: u8 = 2u8,
+    pub relocation: Relocation = .pic,
+    pub model: CodeModel = .standard,
+}
+
+derive Clone, Copy for TargetOptions;
+
+impl Relocation {
+    fn code(self) -> i32 {
+        self match {
+            .standard => 0i32,
+            .absolute => 1i32,
+            .pic => 2i32,
+            .dynamic_no_pic => 3i32,
+        }
+    }
+}
+
+impl CodeModel {
+    fn code(self) -> i32 {
+        self match {
+            .standard => 0i32,
+            .small => 3i32,
+            .kernel => 4i32,
+            .medium => 5i32,
+            .large => 6i32,
+        }
+    }
+}
+
+typealias Register =
+    ^attrs.abi(.c)
+    unsafe fn() -> void;
+
+fn register(api: *Llvm, arch: str) -> !LlvmErr void {
+    if arch == "X86" {
+        unsafe {
+            api.LLVMInitializeX86TargetInfo.get()();
+            api.LLVMInitializeX86Target.get()();
+            api.LLVMInitializeX86TargetMC.get()();
+            api.LLVMInitializeX86AsmPrinter.get()();
+            api.LLVMInitializeX86AsmParser.get()();
+        }
+        return;
+    }
+    let suffixes = ["TargetInfo", "Target", "TargetMC", "AsmPrinter", "AsmParser"];
+    for i in 0usize..suffixes.as_slice().len() {
+        let name = std.fmt.format("LLVMInitialize{}{}", arch, suffixes[i].*);
+        let binding = unsafe { api.owner.*.require(name.as_str(), Register) }! {
+            _ => return error LlvmErr.Unsupported,
+        }
+        unsafe { binding.get()() }
+    }
+}
+
+-- LLVM's target registry is global within one shared library. Serialize
+-- registration and lookup. Never keep a process-wide flag that survives
+-- unloading the library or hides independently opened LLVM versions.
+static registry: AtomicU32 = static_atomic_u32(0u32);
+
+fn lookup(api: *Llvm, arch: str, triple: c.ConstPtr<u8>) -> !LlvmErr Handle {
+    register(api, arch)!;
+    var target: ?Handle = null;
+    var diagnostic: ?MessagePtr = null;
+    let status = unsafe { api.LLVMGetTargetFromTriple.get()(triple, target.ref, diagnostic.ref) }
+    Message.dispose(api, diagnostic);
+    return error LlvmErr.Target while status != 0i32;
+    target.ok_or(LlvmErr.Target)
+}
+
+impl:machine TargetMachine {
+    pub fn host(api: *Llvm) -> &api !LlvmErr Self = Self.create(api, TargetOptions {});
+
+    pub fn create(api: *Llvm, options: TargetOptions) -> &api !LlvmErr Self {
+        return error LlvmErr.Parameter while options.opt_level > 3u8;
+        let host = unsafe { Message.take(api, api.LLVMGetDefaultTargetTriple.get()()) }
+        let name = if options.triple.is_empty() { host.as_str()! } else { options.triple }
+        let arch = when {
+            name.starts_with("x86_64-")
+                or name.starts_with("i386-")
+                or name.starts_with("i486-")
+                or name.starts_with("i586-")
+                or name.starts_with("i686-") => "X86",
+            name.starts_with("aarch64-") or name.starts_with("arm64-") => "AArch64",
+            name.starts_with("arm") or name.starts_with("thumb") => "ARM",
+            name.starts_with("riscv32-") or name.starts_with("riscv64-") => "RISCV",
+            name.starts_with("wasm32-") or name.starts_with("wasm64-") => "WebAssembly",
+            else => return error LlvmErr.Unsupported,
+        }
+        return error LlvmErr.Unsupported while arch != "X86" and (options.model == .kernel or options.model == .medium);
+        return error LlvmErr.Unsupported while arch != "X86" and arch != "AArch64" and options.model == .large;
+        let triple = CString<>.new(name)! {
+            _ => return error LlvmErr.InvalidName,
+        }
+        let cpu = CString<>.new(options.cpu)! {
+            _ => return error LlvmErr.InvalidName,
+        }
+        let features = CString<>.new(options.features)! {
+            _ => return error LlvmErr.InvalidName,
+        }
+        let pointer = c.ConstPtr<u8>.from_flurry_ptr(triple.as_ptr());
+        while registry.swap(1u32, .acquire) != 0u32 {}
+        let result = lookup(api, arch, pointer);
+        registry.store(0u32, .release);
+        let backend = result!;
+        let raw? = unsafe {
+            api
+                .LLVMCreateTargetMachine
+                .get()(backend, pointer, cpu.as_ptr(), features.as_ptr(), options.opt_level.as(i32), options.relocation.code(), options.model.code())
+        } else {
+            return error LlvmErr.Target;
+        }
+        TargetMachine { api: api, raw: raw }
+    }
+}
