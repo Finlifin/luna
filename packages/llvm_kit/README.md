@@ -20,6 +20,7 @@ handles or mutate the module through foreign calls while using safe wrappers.
 `Function.global_bytes` copies UTF-8 bytes including embedded zeros into a
 private constant and appends a terminator. `Module.global_constant` gives a
 same-module constant initializer distinct, address-significant storage.
+`Module.global_variable` uses the same initializer checks for writable storage.
 An explicit `.symbol` selects weak ODR linkage. All definitions with that
 name must agree across modules. The default linkage is private.
 Use `Function.global_address` in each function that refers to that global.

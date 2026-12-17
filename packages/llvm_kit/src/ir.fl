@@ -205,13 +205,24 @@ impl Module {
     -- A source-level constant can have observable identity. Keep its
     -- address significant even when the initializer is shared.
     pub fn global_constant(*self, initializer: Value, .symbol: ?str = null) -> &self !LlvmErr Global {
+        self.define_global(initializer, symbol, true)
+    }
+
+    pub fn global_variable(*self, initializer: Value, .symbol: ?str = null) -> &self !LlvmErr Global {
+        self.define_global(initializer, symbol, false)
+    }
+
+    fn define_global(*self, initializer: Value, symbol: ?str, readonly: bool) -> &self !LlvmErr Global {
         return error LlvmErr.FunctionMismatch while initializer.module != self;
         let api = self.context.*.api.*;
         let constant = unsafe { api.LLVMIsConstant.get()(initializer.raw) }
         return error LlvmErr.Parameter while constant == 0i32;
         let ty = unsafe { api.LLVMTypeOf.get()(initializer.raw) }
         let raw = symbol match {
-            null => unsafe { api.LLVMAddGlobal.get()(self.raw.*, ty, "constant\0".ptr()) },
+            null => {
+                let label = if readonly { "constant\0" } else { "variable\0" }
+                unsafe { api.LLVMAddGlobal.get()(self.raw.*, ty, label.ptr()) }
+            },
             name? => {
                 return error LlvmErr.InvalidName while name.is_empty();
                 let added = with_cstr(
@@ -235,7 +246,7 @@ impl Module {
         }
         unsafe {
             api.LLVMSetInitializer.get()(raw, initializer.raw);
-            api.LLVMSetGlobalConstant.get()(raw, 1i32);
+            api.LLVMSetGlobalConstant.get()(raw, readonly.as(i32));
 
             -- LLVMWeakODRLinkage for shared definitions, LLVMPrivateLinkage otherwise.
             api.LLVMSetLinkage.get()(raw, if symbol.is_some() { 6i32 } else { 9i32 });

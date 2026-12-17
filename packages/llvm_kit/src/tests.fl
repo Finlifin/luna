@@ -366,6 +366,11 @@ fn static_storage() -> !LlvmErr void {
     expect(module.global_constant(f.parameter(0u32)!) matches error LlvmErr.Parameter);
     let global = module.global_constant(value)!;
     let shared = module.global_constant(value, .symbol = "shared")!;
+    let counter = module.global_variable(value, .symbol = "counter")!;
+    expect(module.global_variable(f.parameter(0u32)!) matches error LlvmErr.Parameter);
+    expect(foreign.global_variable(value) matches error LlvmErr.FunctionMismatch);
+    expect(module.global_variable(value, .symbol = "shared") matches error LlvmErr.Duplicate);
+    expect(module.global_constant(value, .symbol = "counter") matches error LlvmErr.Duplicate);
     expect(module.global_constant(value, .symbol = "shared") matches error LlvmErr.Duplicate);
     expect(module.global_constant(value, .symbol = "first") matches error LlvmErr.Duplicate);
     expect(module.global_constant(value, .symbol = "bad\0name") matches error LlvmErr.InvalidName);
@@ -377,10 +382,14 @@ fn static_storage() -> !LlvmErr void {
 
         -- The initializer fixes the pointee type and the load is read-only.
         let source = unsafe { b.indirect(address, word) }!;
-        b.ret(b.load(source)!)!;
+        let target = unsafe { b.indirect(function.global_address(counter)!, word) }!;
+        b.store(target, b.load(source)!)!;
+        b.ret(b.load(target)!)!;
     }
     module.verify()!;
     let ir = module.ir();
+    expect(ir.as_str()!.contains("@counter = weak_odr global i32 42"));
+    expect(ir.as_str()!.contains("load i32, ptr @counter"));
     expect(ir.as_str()!.contains("@shared = weak_odr constant i32 42"));
     expect(ir.as_str()!.contains("@constant = private constant i32 42"));
     expect(ir.as_str()!.contains("load i32, ptr @constant"));
