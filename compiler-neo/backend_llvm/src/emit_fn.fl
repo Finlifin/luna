@@ -49,6 +49,9 @@ struct Writer {
     depth: u32 = 0u32,
     returns: LlvmTypeKind = .unit_type,
 
+    error_return: ?TermId = null,
+
+    impl use @emit_errors.errors;
     impl use @emit_data.data;
     impl use @emit_tag.tagged;
     impl use @emit_ops.ops;
@@ -141,7 +144,17 @@ impl Writer {
         let link = unit.link_attrs.*;
         let cc = convention(link.call_conv);
         let root = unit.root.*.ok_or(LlvmBackendErr.VerificationFailed)!;
-        let ret = if unit.error_row.*.term() == TermId.VAL_EMPTY_ERROR_ROW { module.kind(unit.return_ty.*.term())! } else { self.kind(root)! }
+        var result_type = unit.return_ty.*.term();
+        let errors = unit.error_row.*.term();
+        if errors != TermId.VAL_EMPTY_ERROR_ROW {
+            var labels = Vec<TermId>.new();
+            for i in 1usize..module.pool.*.extra_slice(errors).len_usize() {
+                labels.push(module.child(errors, i)!);
+            }
+            result_type = module.pool.*.error_result(result_type, labels.as_slice());
+            self.error_return.* = result_type;
+        }
+        let ret = module.kind(result_type)!;
         self.returns.* = ret;
         module.entry(unit, name.as_str(), ret, cc)!;
         std.fmt.format_into(self.text, "define {}{} @{}(", cc, ret.name(), name.as_str());
@@ -323,6 +336,8 @@ impl Writer {
                 self.store(ptr.id, value);
                 Value.EMPTY
             },
+            .error_wrap(e) => self.error_wrap(id, e)!,
+            .error_elim(e) => self.error_elim(id, e)!,
             .call_direct(c) => self.direct(id, c)!,
             .effect_run(h) or .effect_computation(h) => self.visit(h.computation)!,
             .runtime_check(c) => {

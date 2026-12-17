@@ -1,0 +1,210 @@
+{-
+    A checked error row has one success variant and one variant per
+    normalized error label. Coercions translate the discriminant using
+    type identity and copy only the corresponding active payload.
+-}
+use backend.LlvmBackendErr;
+use emit_fn.{Value, Writer}
+use luna_base.ExtraSlice;
+use luna_body_ir.{PatId, RawPatOp}
+use luna_iir.{Catch, ErrorTransfer, IirInstId, Switch}
+use luna_pool.{RawTermTag, TermId}
+use std.prelude.*;
+use types.LlvmTypeKind;
+
+impl:errors Writer {
+    fn error_tag(*self, row: TermId, payload: TermId) -> !LlvmBackendErr u32 {
+        let m = self.module.*;
+        for i in 2usize..m.pool.*.extra_slice(row).len_usize() {
+            return i.as(u32) - 1u32 while m.child(row, i)! == payload;
+        }
+        error LlvmBackendErr.VerificationFailed
+    }
+
+    fn tag_width(*self, row: TermId) -> u32 {
+        let n = self.module.*.pool.*.extra_slice(row).len_usize() - 1usize;
+        when {
+            n <= 256usize => 8u32,
+            n <= 65536usize => 16u32,
+            else => 32u32,
+        }
+    }
+
+    fn pack_error(*self, row: TermId, tag: u32, payload: Value) -> !LlvmBackendErr Value {
+        let m = self.module.*;
+        let k = m.kind(row)!;
+        let offset = m.layout(row)!.align * 8u32;
+        self.put(self.number(k, tag.as(u64)), payload, offset, false)
+    }
+
+    fn unpack_error(*self, source: Value, row: TermId, payload: TermId) -> !LlvmBackendErr Value {
+        let m = self.module.*;
+        self.take(source, m.layout(row)!.align * 8u32, m.kind(payload)!)
+    }
+
+    fn error_wrap(*self, id: IirInstId, e: ErrorTransfer) -> !LlvmBackendErr Value {
+        let source = self.visit(e.source)!;
+        let t = self.core(id)!;
+        let ty = self.core(e.source)!;
+        e.kind match {
+            .error_new => self.pack_error(t, self.error_tag(t, ty)!, source)!,
+            .error_check => {
+                let tag = self.take(source, 0u32, .integer(self.tag_width(ty)))!;
+                self.instruction(.integer(1u32), std.fmt.format("icmp ne {} %v{}, 0", tag.ty.name(), tag.id))
+            },
+            .error_payload => self.unpack_error(source, ty, t)!,
+            .error_coerce => {
+                if e.conversion == 0u32 {
+                    return self.pack_error(t, 0u32, source);
+                }
+                return source while t == ty;
+                self.retag(source, ty, t, true)!
+            },
+        }
+    }
+
+    fn retag(*self, source: Value, row: TermId, to: TermId, success: bool) -> !LlvmBackendErr Value {
+        let m = self.module.*;
+        let k = m.kind(to)!;
+        let choice = self.take(source, 0u32, .integer(self.tag_width(row)))!;
+        var result = self.number(k, 0u64);
+        if success {
+            let ok = m.child(row, 0usize)!;
+            let v = self.unpack_error(source, row, ok)!;
+            result = self.pack_error(to, 0u32, v)!;
+        }
+        for i in 2usize..m.pool.*.extra_slice(row).len_usize() {
+            let payload = m.child(row, i)!;
+            let rebuilt = self.pack_error(to, self.error_tag(to, payload)!, self.unpack_error(source, row, payload)!)!;
+            let yes = self.instruction(.integer(1u32), std.fmt.format("icmp eq {} %v{}, {}", choice.ty.name(), choice.id, i - 1usize));
+            result = self.instruction(k, std.fmt.format("select i1 %v{}, {} %v{}, {} %v{}", yes.id, k.name(), rebuilt.id, k.name(), result.id));
+        }
+        result
+    }
+
+    fn bind_error(*self, id: u32, source: Value) -> !LlvmBackendErr void {
+        let u = self.unit.*;
+        let pat = PatId.new(id).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let op = u.pattern_op(pat).ok_or(LlvmBackendErr.VerificationFailed)!;
+        return while op == RawPatOp.WILD;
+        return error LlvmBackendErr.UnsupportedIirOp while op != RawPatOp.BINDING;
+        let data = u.pattern_data(pat).ok_or(LlvmBackendErr.VerificationFailed)!;
+        self.store(self.slot(data'bitvec[0..32].as(usize))!, source);
+    }
+
+    fn error_elim(*self, id: IirInstId, e: Catch) -> !LlvmBackendErr Value {
+        let u = self.unit.*;
+        let source = self.visit(e.source)!;
+        let row = self.core(e.source)!;
+        let k = self.kind(id)!;
+        let slot = self.result_slot(k);
+        let tag = self.take(source, 0u32, .integer(self.tag_width(row)))!;
+        let end = self.fresh();
+        let ok = self.fresh();
+        let failed = self.fresh();
+        let check = self.instruction(.integer(1u32), std.fmt.format("icmp eq {} %v{}, 0", tag.ty.name(), tag.id));
+        self.branch(check, ok, failed);
+        self.mark(ok);
+        let success = self.unpack_error(source, row, self.core(e.success)!)!;
+        if slot != 0u32 {
+            self.store(slot, success);
+        }
+        self.jump(end);
+        self.mark(failed);
+        if e.propagates {
+            let target = self.error_return.*.ok_or(LlvmBackendErr.VerificationFailed)!;
+            let out = if target == row { source } else { self.retag(source, row, target, false)! }
+            self.finish(out);
+        } else {
+            let base = e.patterns.start_usize();
+            let before = u.extra_slice().get(base + 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let after = u.extra_slice().get(base + 2usize).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let count = u.extra_slice().get(base + 3usize).ok_or(LlvmBackendErr.VerificationFailed)!;
+            if before != u32.MAX {
+                self.bind_error(before, source)!;
+                let _ = self.visit(u.input(e.handlers, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!)!;
+            }
+            let suffix = self.fresh();
+            var cursor = base + 4usize;
+            for i in 0usize..count.as(usize) {
+                let payload =
+                    TermId.from_raw(u.extra_slice().get(cursor).ok_or(LlvmBackendErr.VerificationFailed)!).ok_or(LlvmBackendErr.VerificationFailed)!;
+                let len = u.extra_slice().get(cursor + 2usize).ok_or(LlvmBackendErr.VerificationFailed)!;
+                cursor += 3usize;
+                let arm = self.fresh();
+                let next = self.fresh();
+                let index = self.error_tag(row, payload)!;
+                let matched = self.instruction(.integer(1u32), std.fmt.format("icmp eq {} %v{}, {}", tag.ty.name(), tag.id, index));
+                self.branch(matched, arm, next);
+                self.mark(arm);
+                let inner = self.unpack_error(source, row, payload)!;
+                let miss = self.fresh();
+                if len != 0u32 {
+                    let range = ExtraSlice.new(cursor.as(u32), len).ok_or(LlvmBackendErr.VerificationFailed)!;
+                    return error LlvmBackendErr.VerificationFailed while range.end_usize() > e.patterns.end_usize();
+                    let tree = Switch {
+                        scrutinee: e.source,
+                        root: u.extra_slice()[cursor].*,
+                        decisions: range,
+                        branches: u.operands(id).unwrap().inputs,
+                    }
+                    let finish = if after != u32.MAX { suffix } else { end }
+                    self.decision_tree(tree, inner, payload, if after != u32.MAX { 0u32 } else { slot }, finish, miss)!;
+                    cursor = range.end_usize();
+                } else {
+                    self.jump(miss);
+                }
+                self.mark(miss);
+                if after != u32.MAX {
+                    self.jump(suffix);
+                } else if len != 0u32 and u.extra_slice()[cursor - len.as(usize) + 2usize].* == 1u32 {
+                    self.trap();
+                } else {
+                    let target = self.error_return.*.ok_or(LlvmBackendErr.VerificationFailed)!;
+                    let out = self.pack_error(target, self.error_tag(target, payload)!, inner)!;
+                    self.finish(out);
+                }
+                self.mark(next);
+            }
+            self.trap();
+            self.mark(suffix);
+            if after != u32.MAX {
+                self.bind_error(after, source)!;
+                return error LlvmBackendErr.VerificationFailed while e.handlers.is_empty();
+                let last = u.input(e.handlers, e.handlers.len() - 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
+                let v = self.visit(last)!;
+                if slot != 0u32 {
+                    self.store(slot, v);
+                }
+                self.jump(end);
+            } else {
+                self.trap();
+            }
+        }
+        self.mark(end);
+        self.load(k, slot)
+    }
+}
+
+use luna_base.ItemRelSpan;
+use luna_iir.RawIirOp;
+use luna_pool.{RuntimeEnvId, SemanticPool, TypeId}
+
+test success_payload_survives_row_injection {
+    var pool = SemanticPool<>.new();
+    var unit = emit_data.test_unit(pool.ref);
+    let labels = [TermId.TY_BOOL];
+    let row = pool.error_result(unit.return_ty.term(), labels.as_slice());
+    let output = TypeId.from_term(pool.ref, row).unwrap();
+    let origin = ItemRelSpan.direct(1u32, 1u32).unwrap();
+    let value = unit.append(RawIirOp.LIT_U64, 19u64, unit.return_ty, RuntimeEnvId.EMPTY, origin);
+    let inputs = [value];
+    let aux = [3u32, 0u32];
+    let packet = unit.encode(inputs.as_slice(), aux.as_slice());
+    let src = unit.append(RawIirOp.ERROR_WRAP, packet, output, RuntimeEnvId.EMPTY, origin);
+    let operands = [src];
+    let select = [2u32, 0u32];
+    let pick = unit.encode(operands.as_slice(), select.as_slice());
+    unit.root = unit.append(RawIirOp.ERROR_WRAP, pick, unit.return_ty, RuntimeEnvId.EMPTY, origin);
+    emit_data.execute(pool.ref, unit, 19i32);
+}
