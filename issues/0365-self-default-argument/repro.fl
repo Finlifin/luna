@@ -1,0 +1,16 @@
+use std.prelude.*;
+
+struct Window {
+    cap: usize,
+}
+
+impl Window {
+    pub const DEFAULT_CAP: usize = 43usize;
+    pub fn new(.size: usize = Self.DEFAULT_CAP) -> Self {
+        Self { cap: size }
+    }
+}
+
+test defaults {
+    std.panic.assert_eq(Window.new().cap, Window.DEFAULT_CAP);
+}
