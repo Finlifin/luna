@@ -1239,6 +1239,13 @@ struct Method {
     target: usize,
 }
 
+struct SubjectBound {
+    header: usize,
+    subject: TypeUse,
+    contracts: Vec<TypeUse>,
+    pattern: ?ValueType,
+}
+
 struct PredicateBound {
     compound: bool,
     call: TypeUse,
@@ -1293,6 +1300,7 @@ pub struct Namespace {
     evaluating: Vec<bool>,
     initializers: Vec<Vec<u64>>,
     constants: Vec<?Constant>,
+    subjects: Vec<SubjectBound>,
     predicates: Vec<PredicateBound>,
     requirements: Vec<Requirement>,
     evidence: Vec<Evidence>,
@@ -1348,6 +1356,7 @@ impl Namespace {
             evaluating: Vec<bool>.new(),
             initializers: Vec<Vec<u64>>.new(),
             constants: Vec<?Constant>.new(),
+            subjects: Vec<SubjectBound>.new(),
             predicates: Vec<PredicateBound>.new(),
             requirements: Vec<Requirement>.new(),
             evidence: Vec<Evidence>.new(),
@@ -1403,7 +1412,25 @@ impl Namespace {
             if take(s, p, "requires") {
                 let start = p.*;
                 var look = start;
-                let grouped = take(s, look.ref, "(") or take(s, look.ref, "not");
+                let parentheses = take(s, look.ref, "(");
+                if parentheses {
+                    staging.balanced(s, look.ref, ")");
+                    if take(s, look.ref, ":") {
+                        let id? = header else { s.reject(start, "missing bound subject binder"); }
+                        let subject = TypeUse.parse(s, p);
+                        expect(s, p, ":");
+                        expect(s, p, "-");
+                        let contracts = Vec<TypeUse>.new();
+                        while true {
+                            contracts.push(TypeUse.parse(s, p));
+                            break while not take(s, p, "+");
+                        }
+                        self.subjects.push(SubjectBound { header: id, subject: subject, contracts: contracts, pattern: null });
+                        break while not take(s, p, ",");
+                        continue;
+                    }
+                }
+                let grouped = parentheses or take(s, look.ref, "not");
                 if not grouped {
                     let _ = staging.path(s, look.ref);
                 }
@@ -1564,6 +1591,19 @@ impl Namespace {
     }
 
     fn satisfies(*self, files: Slice<Source>, ty: ValueType, interface: usize) -> bool {
+        -- Rigid variables carry the lexical binder in their identity.
+        -- Never use a closed assumption as global implementation evidence.
+        if self.open_type(ty) {
+            for j in 0usize..self.subjects.len() {
+                let bound = self.subjects[j];
+                continue while bound.pattern.* != ty;
+                let owner = self.headers[bound.header.*].owner.*;
+                for k in 0usize..bound.contracts.len() {
+                    let id = bound.contracts[k].interface(self, files, owner);
+                    return true while self.interfaces[id].includes(interface);
+                }
+            }
+        }
         ty match {
             .nominal(id) => {
                 for i in 0usize..self.evidence.len() {
@@ -1679,6 +1719,16 @@ impl Namespace {
     }
 
     fn test_predicates(*self, files: Slice<Source>, header: usize, types: Slice<Argument>) -> bool {
+        for i in 0usize..self.subjects.len() {
+            let id = self.subjects[i].header.*;
+            continue while id != header and self.headers[header].parent.* != id;
+            let owner = self.headers[id].owner.*;
+            let ty = self.subjects[i].subject.resolve_in(self, files, owner, id, types, null);
+            for j in 0usize..self.subjects[i].contracts.len() {
+                let api = self.subjects[i].contracts[j].interface(self, files, owner);
+                return false while not self.satisfies(files, ty, api);
+            }
+        }
         for i in 0usize..self.predicates.len() {
             let bound = self.predicates[i];
             let id = bound.header.*;
@@ -1968,6 +2018,11 @@ impl Namespace {
             inputs.push(vars[offset + j].*);
         }
         return inputs while method == implementation;
+        for j in 0usize..self.subjects.len() {
+            if self.subjects[j].header.* == header {
+                s.reject(pos, "additional method bound");
+            }
+        }
         for j in 0usize..self.predicates.len() {
             if self.predicates[j].header.* == header {
                 s.reject(pos, "additional method predicate");
@@ -2194,6 +2249,16 @@ impl Namespace {
             var p = pos;
             let name = identifier(files[owner].input(), p.ref);
             item.member.* = self.associated_member(files, item.header.*, item.slot.*, pos, name);
+        }
+        for i in 0usize..self.subjects.len() {
+            let id = self.subjects[i].header.*;
+            let owner = self.headers[id].owner.*;
+            let vars = self.variables(id);
+            let ty = self.subjects[i].subject.resolve_in(self, files, owner, id, vars.as_slice(), null);
+            self.subjects[i].pattern.* = ty;
+            for j in 0usize..self.subjects[i].contracts.len() {
+                let _ = self.subjects[i].contracts[j].interface(self, files, owner);
+            }
         }
         let empty = Vec<Argument>.new();
         let marks = Vec<u8>.new();
@@ -3074,7 +3139,7 @@ impl Namespace {
     }
 
     fn prove_bounds(*self, files: Slice<Source>, header: usize, bindings: Slice<?Argument>) -> bool {
-        if not self.predicates.is_empty() {
+        if not self.predicates.is_empty() or not self.subjects.is_empty() {
             let types = Vec<Argument>.new();
             for j in 0usize..bindings.len() {
                 let input? = bindings[j].* else { return false; }
