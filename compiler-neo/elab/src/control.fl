@@ -132,6 +132,10 @@ impl:control Expressions<fc> where quote fc: *Fcu {
                     return error ElabErr.TypeMismatch while required.core != TermId.TY_VOID;
                 }
             }
+            if self.template_exit.* is target? do {
+                let raw = if value is v? do { v.raw_u32() + 1u32 } else { 0u32 }
+                return self.emit(n, RawOp.BREAK, pack2(target.raw_u32(), raw), never);
+            }
             return self.emit(n, RawOp.RETURN, encoded(value).as(u64), never);
         }
         let label? = self.label.* else { return error ElabErr.InvalidControlFlow; }

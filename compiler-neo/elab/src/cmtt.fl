@@ -1,0 +1,212 @@
+{-
+    Context interfaces are ordered bindings. An expression fragment consumes
+    its ports, a pattern fragment produces them. Runtime binding identity is
+    separate from the names in the structural code type.
+-}
+use luna_hir.{HirExprTag, HirNodeId}
+use luna_pool.{RawTermTag, TermId, TypeRef}
+use sigs.Binder;
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+fn contextual_type(binder: *Binder, id: HirNodeId, kind: HirExprTag) -> !ElabErr TermId {
+    let hir = binder.input.hir.*;
+    let count = hir.node(id).unwrap().children.len_usize();
+    return error ElabErr.InvalidType while count == 0usize;
+    let pattern_code = kind == .ctx_pat_ty;
+    let at = pattern_code.select(0usize, count - 1usize);
+    let value = binder.resolve(binder.child(id, at)!)!;
+    var words = Vec<u32>.new();
+    words.push(value.raw_u32());
+    words.push(count.as(u32) - 1u32);
+    for i in 0usize..count {
+        continue while i == at;
+        let source = binder.child(id, i)!;
+        let key? = hir.node(source).unwrap().name else { return error ElabErr.InvalidType; }
+        for j in 0usize..(words.len() - 2usize) / 2usize {
+            return error ElabErr.InvalidType while words.get(2usize + j * 2usize) == key.raw_u32();
+        }
+        let port = binder.resolve(binder.child(source, 0usize)!)!;
+        words.push(key.raw_u32());
+        words.push(port.raw_u32());
+    }
+    let tag = if pattern_code { RawTermTag.CODE_PATTERN } else { RawTermTag.CONTEXTUAL_CODE }
+    binder.fc.*.pool.intern(tag, 0u32, words.as_slice())
+}
+
+use calls.Argument;
+use exprs.{Expressions, ty}
+use luna_base.{DeclId, SymId}
+use luna_body_ir.{BodyOperand, ExprId, LocalIdx, RawOp, VariantDomain, pack2}
+use luna_fcu.Fcu;
+use luna_hir.HirNode;
+
+impl:code Expressions<fc> where quote fc: *Fcu {
+    fn runtime_port(*self, t: TermId) -> !ElabErr TypeRef {
+        let k = fc.pool.tag_of(t);
+        return error ElabErr.InvalidType while k == RawTermTag.CONTEXTUAL_CODE or k == RawTermTag.CODE_PATTERN or k == RawTermTag.COMPTIME_FUNCTION;
+        return error ElabErr.InvalidType while t == TermId.TY_TYPE or t == TermId.TY_INTEGER or t == TermId.TY_FLOAT;
+        ty(t)
+    }
+
+    fn port_name(*self, t: TermId, i: usize) -> !ElabErr SymId {
+        let word? = fc.pool.extra_word(t, 2usize + i * 2usize) else { return error ElabErr.InvalidType; }
+        SymId.new(word).ok_or(ElabErr.InvalidType)
+    }
+
+    fn substitutions(*self, n: HirNode, core: TermId) -> !ElabErr Vec<SymId> {
+        let count = fc.pool.extra_word(core, 1usize).unwrap().as(usize);
+        var source = Vec<SymId>.new();
+        for i in 0usize..count {
+            source.push(self.port_name(core, i)!);
+        }
+        for j in 0usize..n.children.len_usize() - 1usize {
+            let sub = self.node(self.child(n, j)!);
+            let key = sub.name.ok_or(ElabErr.InvalidExpression)!;
+            for h in 0usize..j {
+                return error ElabErr.InvalidExpression while self.node(self.child(n, h)!).name == key;
+            }
+            var found = false;
+            for i in 0usize..count {
+                continue while self.port_name(core, i)! != key;
+                let rhs = self.node(self.child(sub, 0usize)!);
+                source.set(i, rhs.name.ok_or(ElabErr.InvalidExpression)!);
+                found = true;
+                break;
+            }
+            return error ElabErr.UnknownName while not found;
+        }
+        source
+    }
+
+    fn quote_code(*self, n: HirNode, pattern: bool, want: ?TypeRef) -> !ElabErr ExprId {
+        return error ElabErr.InvalidExpression while self.phase() != .comptime_phase;
+        let tag = if pattern { RawTermTag.CODE_PATTERN } else { RawTermTag.CONTEXTUAL_CODE }
+        let mark = self.unit.*.slots.len();
+        let base = self.scope_start.*;
+        let outer_holes = self.holes.*;
+        self.scope_start.* = mark;
+        self.holes.* = 0u8;
+        let source = self.child(n, n.children.len_usize() - 1usize)!;
+        var words = Vec<BodyOperand>.new();
+        var target: ?TypeRef = null;
+        var ports = Vec<SymId>.new();
+        if want is expected? do {
+            let core = expected.core;
+            return error ElabErr.TypeMismatch while fc.pool.tag_of(core) != tag;
+            ports = self.substitutions(n, core)!;
+            target = self.runtime_port(self.signature_term(core, 0usize)!)!;
+            words.push(.word(ports.len().as(u32)));
+            if not pattern {
+                for i in 0usize..ports.len() {
+                    let name = ports.get(i).unwrap();
+                    return error ElabErr.InvalidExpression while self.local(name).is_some();
+                    let t = self.runtime_port(self.signature_term(core, 3usize + i * 2usize)!)!;
+                    let local = self.declare(name, t, false, false)!;
+                    words.push(.symbol(self.port_name(core, i)!));
+                    words.push(.local(local));
+                }
+            }
+        } else {
+            return error ElabErr.InvalidType while n.children.len != 1u32 or pattern;
+            words.push(.word(0u32));
+        }
+        var context = want;
+        let head: BodyOperand = if pattern {
+            var domains = Vec<VariantDomain>.new();
+            let p = self.pattern(source, target.unwrap(), domains.ref)!;
+            let core = want.unwrap().core;
+            for i in 0usize..ports.len() {
+                let binding? = self.local(ports.get(i).unwrap()) else { return error ElabErr.InvalidPattern; }
+                let t = self.runtime_port(self.signature_term(core, 3usize + i * 2usize)!)!;
+                return error ElabErr.TypeMismatch while self.unit.*.body.body.locals_slice()[binding.index()].ty.* != t;
+                words.push(.symbol(self.port_name(core, i)!));
+                words.push(.local(binding));
+            }
+            BodyOperand.pat(p)
+        } else {
+            let value = self.check(source, target)!;
+            if want.is_none() {
+                let t = self.runtime_port(self.value_type(value).core)!;
+                let data = [t.core.raw_u32(), 0u32];
+                context = ty(fc.pool.intern(tag, 0u32, data.as_slice()));
+            }
+            BodyOperand.expr(value)
+        }
+        self.holes.* = outer_holes;
+        self.scope_start.* = base;
+        self.unit.*.slots.truncate(mark);
+        self.packet(n, RawOp.QUOTE_EXPR, head, words.as_slice(), context.unwrap())
+    }
+
+    fn hole(*self) -> !ElabErr void {
+        if self.holes.* is count? do {
+            return error ElabErr.InvalidExpression while count != 0u8;
+            self.holes.* = 1u8;
+        }
+    }
+
+    fn splice_code(*self, n: HirNode) -> !ElabErr ExprId {
+        self.hole()!;
+        let at = self.child(n, n.children.len_usize() - 1usize)!;
+        let before = self.staging.*;
+        self.staging.* = true;
+        let code = self.check(at, null)!;
+        self.staging.* = before;
+        let t = self.value_type(code);
+        return error ElabErr.TypeMismatch while fc.pool.tag_of(t.core) != RawTermTag.CONTEXTUAL_CODE;
+        let ports = self.substitutions(n, t.core)!;
+        var words = Vec<BodyOperand>.new();
+        words.push(.word(ports.len().as(u32)));
+        for i in 0usize..ports.len() {
+            let slot? = self.local(ports.get(i).unwrap()) else { return error ElabErr.UnknownName; }
+            let actual = self.unit.*.body.body.locals_slice()[slot.index()].ty.*;
+            let formal = self.runtime_port(self.signature_term(t.core, 3usize + i * 2usize)!)!;
+            return error ElabErr.TypeMismatch while formal != actual;
+            words.push(.symbol(self.port_name(t.core, i)!));
+            words.push(.local(slot));
+        }
+        let result = self.runtime_port(self.signature_term(t.core, 0usize)!)!;
+        self.packet(n, RawOp.SPLICE_EXPR, .expr(code), words.as_slice(), result)
+    }
+
+    fn instantiate_quote(*self, n: HirNode, decl: DeclId, params: Slice<HirNodeId>, args: Slice<Argument>, result: TypeRef) -> !ElabErr ExprId {
+        self.hole()!;
+        let entry = self.input.*.owner(decl).unwrap();
+        let source? = entry.body else { return error ElabErr.InvalidDeclaration; }
+        let mark = self.unit.*.slots.len();
+        let old_scope = self.scope_start.*;
+        let old_return = self.returns.*;
+        let old_loop = self.label.*;
+        let old_exit = self.template_exit.*;
+        let old_holes = self.holes.*;
+        self.scope_start.* = mark;
+        self.returns.* = result;
+        self.label.* = null;
+        self.holes.* = 0u8;
+        let exit = self.declare(SymId.EMPTY, ty(TermId.TY_VOID), false, false)!;
+        self.template_exit.* = exit;
+        var steps = Vec<ExprId>.new();
+        for i in 0usize..args.len() {
+            let arg = args[i].*;
+            let value = arg.value.unwrap();
+            return error ElabErr.InvalidCall while arg.index >= params.len();
+            let param = self.node(params[arg.index].*);
+            let name = param.name.unwrap_or(SymId.EMPTY);
+            let local = self.declare(name, self.value_type(value), false, false)!;
+            steps.push(self.emit(n, RawOp.LET, pack2(local.raw_u32(), value.raw_u32()), ty(TermId.TY_VOID)));
+        }
+        let body = self.check(source, result)!;
+        let jump = self.emit(n, RawOp.BREAK, pack2(exit.raw_u32(), body.raw_u32() + 1u32), ty(TermId.TY_NORETURN));
+        let joined = self.emit(n, RawOp.LOOP, pack2(exit.raw_u32(), jump.raw_u32()), result);
+        self.returns.* = old_return;
+        self.scope_start.* = old_scope;
+        self.label.* = old_loop;
+        self.template_exit.* = old_exit;
+        self.holes.* = old_holes;
+        self.unit.*.slots.truncate(mark);
+        self.unit.*.body.block(steps.as_slice(), joined, result, .span = n.span)! {
+            _ => return error ElabErr.InvalidExpression,
+        }
+    }
+}

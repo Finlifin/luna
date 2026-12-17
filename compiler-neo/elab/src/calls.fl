@@ -214,6 +214,14 @@ impl:calls Expressions<fc> where quote fc: *Fcu {
         }
         self.check_args(sig, metas.as_slice(), args.ref, 0usize)!;
         let out? = self.apply_type(result, metas.as_slice()) else { return error ElabErr.UnresolvedMandatoryObligation; }
+        if self.unit.*.body.body.op_of(callee) == RawOp.FUNCTION {
+            let decl = DeclId.new(self.unit.*.body.body.raw_data_of(callee).unwrap().as(u32)).unwrap();
+            if self.input.*.owner(decl) is item? do {
+                if item.modifiers.is_quote {
+                    return self.instantiate_quote(n, decl, params.as_slice(), args.as_slice(), out);
+                }
+            }
+        }
         self.emit_call(n, invoke, args.as_slice(), out)
     }
 

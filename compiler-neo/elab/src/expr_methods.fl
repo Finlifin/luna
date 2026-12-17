@@ -26,6 +26,7 @@ derive Copy, Clone for Invocation;
 
 impl:methods Expressions<fc> where quote fc: *Fcu {
     fn phase(*self) -> StagePhase {
+        return .comptime_phase while self.staging.*;
         let owner = self.input.*.owner(self.unit.*.owner.*).unwrap();
         if owner.modifiers.is_comptime or owner.item_tag == .const_def { .comptime_phase } else { .runtime_phase }
     }

@@ -42,6 +42,7 @@ impl:types Binder {
                 self.named(decl)
             },
             .ty_self => self.receiver(),
+            .ctx_expr_ty or .ctx_pat_ty => cmtt.contextual_type(self, id, ty),
             .ty_ptr or .ty_opt or .ty_lift => {
                 let inner = self.resolve(self.child(id, 0usize)!)!;
                 let tag = ty match {

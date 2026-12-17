@@ -236,3 +236,34 @@ test decoded_strings_are_looked_up_without_mutating_shared_storage {
     let body = program("fn run() -> str { \"first\\nsecond\" }", code.ref).unwrap();
     std.panic.assert(contains(body.ref, RawOp.LIT_STR));
 }
+
+test quote_ports_and_runtime_binding_substitution {
+    var code = 0u16;
+    let expr = program("comptime fn twice() -> <x: u32 |- u32> { '(x + x) }", code.ref).unwrap();
+    std.panic.assert(contains(expr.ref, RawOp.QUOTE_EXPR));
+    std.panic.assert_eq(expr.locals_slice().len(), 1usize);
+    let quoted = program("comptime fn variable() -> <u32 -| y: u32> { '<y> }", code.ref).unwrap();
+    std.panic.assert(contains(quoted.ref, RawOp.QUOTE_EXPR));
+    std.panic.assert(quoted.pat_count() > 0usize);
+    let spliced = program("comptime fn twice() -> <x: u32 |- u32> { '(x + x) } fn run(n:u32) -> u32 { ~[x = n]<twice()> }", code.ref).unwrap();
+    std.panic.assert(contains(spliced.ref, RawOp.SPLICE_EXPR));
+    let missing = program("comptime fn twice() -> <x: u32 |- u32> { '(x + x) } fn run(n:bool) -> u32 { ~[x = n]<twice()> }", code.ref);
+    std.panic.assert(missing matches error ElabErr.TypeMismatch);
+    let bad = program("fn runtime() -> <|- u32> { '(0u32) }", code.ref);
+    std.panic.assert(bad matches error ElabErr.InvalidExpression);
+}
+
+test quote_template_materializes_actual_once {
+    var code = 0u16;
+    let b = program("quote fn twice(x:u32) -> u32 { x + x } fn input() -> u32 { 21u32 } fn run() -> u32 { twice(input()) }", code.ref).unwrap();
+    let ops = b.ops_slice();
+    var count = 0usize;
+    for i in 0usize..ops.len() {
+        if ops[i].* == RawOp.CALL_SIMPLE {
+            count += 1usize;
+        }
+    }
+    std.panic.assert_eq(count, 1usize);
+    std.panic.assert(contains(b.ref, RawOp.LET));
+    std.panic.assert(contains(b.ref, RawOp.INT_ADD));
+}

@@ -31,6 +31,12 @@ struct Expressions where quote fc: *Fcu {
     break_type: ?TypeRef = null,
     unreachable: Vec<HirNodeId>,
     frames: Vec<Frame>,
+    scope_start: usize = 0usize,
+    holes: ?u8 = null,
+    staging: bool = false,
+    template_exit: ?LocalIdx = null,
+
+    impl use @cmtt.code;
 
     impl use @closures.closures;
     impl use @effects.effects;
@@ -66,7 +72,7 @@ impl Expressions<fc> where quote fc: *Fcu {
 
     fn local(*self, name: SymId) -> ?LocalIdx {
         var i = self.unit.*.slots.len();
-        while i != 0usize {
+        while i > self.scope_start.* {
             i -= 1usize;
             let idx = self.unit.*.slots.get(i).unwrap();
             let meta = self.unit.*.body.body.locals_slice()[idx.index()].*;
@@ -163,6 +169,9 @@ impl Expressions<fc> where quote fc: *Fcu {
             .call => self.call(n, want, null)!,
             .post_lambda => self.call(self.node(self.child(n, 0usize)!), want, self.child(n, 1usize)!)!,
             .closure => self.closure(n, want)!,
+            .code_quote => self.quote_code(n, false, want)!,
+            .code_pat_quote => self.quote_code(n, true, want)!,
+            .code_splice => self.splice_code(n)!,
             .attributed or .inline_control => self.check(self.child(n, n.children.len_usize().saturating_sub(1usize))!, want)!,
             .ty_ptr or .ty_fn or .ty_self or .ty_opt or .ty_lift or .ty_err or .ty_eff or .nf_call => {
                 let term = self.type_at(id)!;
