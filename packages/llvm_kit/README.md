@@ -65,6 +65,13 @@ earlier views of the module's functions, blocks, instructions and globals.
 `Module.bitcode` and `TargetMachine.assembly` return independently owned
 buffers with the same interface as object output.
 
+For ThinLTO, run the requested `thinlto-pre-link` pipeline, then call
+`Module.thin_bitcode`. The ordinary LLVM-C bitcode writer omits the global
+summary index. This method pipes the bitcode through `opt -module-summary
+-module-hash` and checks both records with `llvm-bcanalyzer`. Both tools
+must match the loaded LLVM release. The method returns an error on a
+version mismatch, a failed tool, or a missing record.
+
 `TargetMachine.create` accepts `TargetOptions` for the triple, CPU, features,
 optimization level, relocation mode and code model. An empty triple selects
 the host. The x86 family, ARM, AArch64, RISC-V and WebAssembly require their

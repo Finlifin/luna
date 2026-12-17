@@ -1,0 +1,93 @@
+{-
+    LLVMWriteBitcodeToMemoryBuffer serializes IR without a ThinLTO summary.
+    LLVM-C does not expose the summary writer. Use an opt from the active
+    LLVM release and require both index and hash records in the output.
+    Pipes avoid shared temporary paths and keep CGU bytes deterministic.
+-}
+use bindings.Llvm;
+use ir.{LlvmErr, Module}
+use std.prelude.*;
+use std.process.{Command, Output}
+
+fn compatible(program: str, expected: str) -> bool {
+    var probe = Command<>.new(program);
+    let _ = probe.arg("--version");
+    let report = probe.output()! {
+        _ => return false,
+    }
+    return false while not report.status.success();
+    let version = report.stdout_str()! {
+        _ => return false,
+    }
+    version.contains(expected)
+}
+
+fn tool(api: *Llvm, name: str) -> !LlvmErr String<> {
+    let (major, minor, patch) = api.version();
+    let expected = std.fmt.format("LLVM version {}.{}.{}\n", major, minor, patch);
+    return String<>.from_str(name) while compatible(name, expected.as_str());
+    let versioned = std.fmt.format("{}-{}", name, major);
+    return error LlvmErr.Unsupported while not compatible(versioned.as_str(), expected.as_str());
+    versioned
+}
+
+fn run(program: str, args: Slice<str>, data: Slice<u8>) -> !LlvmErr Output<> {
+    var command = Command<>.new(program);
+    let _ = command.args(args).stdin(.piped).stdout(.piped).stderr(.piped);
+    var child = command.spawn()! {
+        _ => return error LlvmErr.Emit,
+    }
+    var input = child.take_stdin().ok_or(LlvmErr.Emit)!;
+    input.write_all_slice(data)! {
+        _ => return error LlvmErr.Emit,
+    }
+    input.close()! {
+        _ => return error LlvmErr.Emit,
+    }
+    let output = child.wait_with_output()! {
+        _ => return error LlvmErr.Emit,
+    }
+    return error LlvmErr.Emit while not output.status.success();
+    output
+}
+
+fn check_summary(analyzer: str, data: Slice<u8>) -> !LlvmErr void {
+    -- The default histogram summarizes record names without dumping the IR.
+    let report = run(analyzer, Slice<str>.empty(), data)!;
+    let histogram = report.stdout_str()! {
+        _ => return error LlvmErr.Encoding,
+    }
+    return error LlvmErr.Malformed while not histogram.contains("(GLOBALVAL_SUMMARY_BLOCK)") or not histogram.contains(" HASH\n");
+}
+
+impl:thin Module {
+    pub fn thin_bitcode(*self) -> !LlvmErr Vec<u8> {
+        let api = self.context.*.api.*;
+        let opt = tool(api, "opt")!;
+        let analyzer = tool(api, "llvm-bcanalyzer")!;
+        let source = self.bitcode()!;
+        let args = ["-module-summary", "-module-hash", "-o", "-"];
+        let output = run(opt.as_str(), args.as_slice(), source.bytes())!;
+        check_summary(analyzer.as_str(), output.stdout_bytes())!;
+        output.stdout
+    }
+}
+
+test thin_bitcode_requires_a_summary_and_module_hash {
+    let lib = Llvm.system_library().unwrap();
+    let api = unsafe { Llvm.load(lib.ref) }.unwrap();
+    let ctx = ir.Context.new(api.ref);
+    let module = ctx.parse_ir("define i32 @answer() { ret i32 42 }").unwrap();
+    let machine = target.TargetMachine.host(api.ref).unwrap();
+    machine.optimize(module.ref, "thinlto-pre-link<O2>").unwrap();
+    let analyzer = tool(api.ref, "llvm-bcanalyzer").unwrap();
+    let ordinary = module.bitcode().unwrap();
+    std.panic.assert(check_summary(analyzer.as_str(), ordinary.bytes()) matches error LlvmErr.Malformed);
+    let encoded = module.thin_bitcode().unwrap();
+    let repeated = module.thin_bitcode().unwrap();
+    std.panic.assert_eq(encoded.as_slice(), repeated.as_slice());
+    let flags = ["--dump"];
+    let dump = run(analyzer.as_str(), flags.as_slice(), encoded.as_slice()).unwrap();
+    let trace = dump.stdout_str().unwrap();
+    std.panic.assert(trace.contains("<GLOBALVAL_SUMMARY_BLOCK ") and trace.contains("<HASH op0="));
+}
