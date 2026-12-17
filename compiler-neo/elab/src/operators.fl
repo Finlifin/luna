@@ -111,8 +111,7 @@ impl:operators Expressions<fc> where quote fc: *Fcu {
         let shape = self.shape(t)!;
         let item = shape.element.ok_or(ElabErr.InvalidType)!;
         var at = self.check(self.child(place, 1usize)!, ty(TermId.TY_USIZE))!;
-        if self.unit.*.body.body.op_of(at) == RawOp.LIT_U64 {
-            let offset = self.unit.*.body.body.raw_data_of(at).unwrap();
+        if literals.literal_index(self.unit.*.body.body, at) is offset? do {
             return error ElabErr.InvalidExpression while offset >= shape.len.as(u64);
         }
         var steps = Vec<ExprId>.new();

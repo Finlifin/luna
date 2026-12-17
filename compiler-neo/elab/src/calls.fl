@@ -9,7 +9,7 @@ use exprs.{Expressions, ty}
 use infra_binders.has;
 use input.UnitInput;
 use luna_base.{DeclId, SymId}
-use luna_body_ir.{BodyOperand, ExprId, RawOp}
+use luna_body_ir.{BodyExprView, BodyIr, BodyOperand, ExprId, RawOp}
 use luna_fcu.Fcu;
 use luna_hir.{HirNode, HirNodeId}
 use luna_pool.RuntimeEnvId;
@@ -30,6 +30,18 @@ struct Argument {
 }
 
 derive Clone, Copy for Argument;
+
+fn static_target(body: *BodyIr<>, id: ExprId, witness: bool) -> !ElabErr ?DeclId {
+    let view = BodyExprView<.body = body> { id: id }
+    view match {
+        .constant(.function(d)) if not witness => return d,
+        .call(.method { member, iface: _, subject: _, interface_arguments: _, method_arguments: _ }) if witness => return member,
+        .invalid or .other(_) => return error ElabErr.InvalidCall,
+        _ => {},
+    }
+    return error ElabErr.InvalidCall while witness;
+    null
+}
 
 fn parameter_at(items: Slice<Argument>, index: usize) -> bool {
     for i in 0usize..items.len() {
@@ -254,17 +266,13 @@ impl:calls Expressions<fc> where quote fc: *Fcu {
         let invoke = if self.kind(target) == .projection { self.method(self.node(target))! } else { Invocation { callee: self.check(target, null)! } }
         let callee = invoke.callee;
         let core = self.value_type(callee).core;
-        let sig = if self.unit.*.body.body.op_of(callee) == RawOp.FUNCTION or invoke.witness.is_some() {
-            self.callable(core).ok_or(ElabErr.InvalidCall)!
-        } else {
-            self.callable_signature(core)!
-        }
+        let target_decl = static_target(self.unit.*.body.body, callee, invoke.witness.is_some())!;
+        let sig = if target_decl.is_some() { self.callable(core).ok_or(ElabErr.InvalidCall)! } else { self.callable_signature(core)! }
         let count = fc.pool.extra_word(sig, 1usize).unwrap().as(usize);
         let result = self.signature_term(sig, 0usize)!;
         var clauses = Clauses.new(self.input.*);
         var args = Vec<Argument>.new();
-        if self.unit.*.body.body.op_of(callee) == RawOp.FUNCTION or invoke.witness.is_some() {
-            let decl = DeclId.new(self.unit.*.body.body.raw_data_of(callee).unwrap().as(u32)).unwrap();
+        if target_decl is decl? do {
             let supplied: ?HirNode = if explicit { head } else { null }
             self.call_parameters(decl, supplied, clauses.ref)!;
         } else {
@@ -326,14 +334,14 @@ impl:calls Expressions<fc> where quote fc: *Fcu {
                 let product = self.argument_tuple(n, steps.as_slice(), values.as_slice())!;
                 self.collect_arguments(n, collector, product)!
             } else {
-                let d = DeclId.new(self.unit.*.body.body.raw_data_of(callee).unwrap().as(u32)).unwrap();
+                let d = target_decl.ok_or(ElabErr.InvalidCall)!;
                 self.implicit_argument(n, target_type, param.name.ok_or(ElabErr.InvalidCall)!, d)!
             }
             args[i].value.* = value;
         }
         let out? = self.apply_type(result, metas, env) else { return error ElabErr.UnresolvedMandatoryObligation; }
-        if self.unit.*.body.body.op_of(callee) == RawOp.FUNCTION {
-            let decl = DeclId.new(self.unit.*.body.body.raw_data_of(callee).unwrap().as(u32)).unwrap();
+        if target_decl.is_some() and invoke.witness.is_none() {
+            let decl = target_decl.unwrap();
             if self.input.*.owner(decl) is item? do {
                 if item.modifiers.is_quote {
                     return self.instantiate_quote(n, decl, params, args.as_slice(), out);

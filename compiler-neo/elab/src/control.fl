@@ -164,7 +164,7 @@ impl:control Expressions<fc> where quote fc: *Fcu {
         let label = self.declare(SymId.EMPTY, ty(TermId.TY_VOID), false, false)!;
         self.label.* = label;
         let cond = self.check(self.child(n, 0usize)!, ty(TermId.TY_BOOL))!;
-        let forever = self.unit.*.body.body.op_of(cond) == RawOp.LIT_BOOL and self.unit.*.body.body.raw_data_of(cond) == 1u64;
+        let forever = literals.is_true(self.unit.*.body.body, cond);
         self.break_type.* = if forever { want } else { ty(TermId.TY_VOID) }
         var body = self.check(self.child(n, 1usize)!, null)!;
         if not forever {

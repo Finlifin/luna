@@ -125,9 +125,8 @@ impl:sequences Expressions<fc> where quote fc: *Fcu {
         let base = self.check(self.child(n, 0usize)!, null)!;
         let shape = self.shape(self.value_type(base))!;
         let index = self.check(self.child(n, 1usize)!, ty(TermId.TY_USIZE))!;
-        let t = if self.unit.*.body.body.op_of(index) == RawOp.LIT_U64 {
-            let position = self.unit.*.body.body.raw_data_of(index).unwrap().as(usize);
-            shape.ref.at(position).ok_or(ElabErr.InvalidExpression)!
+        let t = if literals.literal_index(self.unit.*.body.body, index) is position? do {
+            shape.ref.at(position.as(usize)).ok_or(ElabErr.InvalidExpression)!
         } else {
             shape.element.ok_or(ElabErr.InvalidType)!
         }

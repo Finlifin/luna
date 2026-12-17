@@ -148,13 +148,7 @@ impl:patterns Expressions<fc> where quote fc: *Fcu {
                 let bits = width - signed.select(1u32, 0u32);
                 return error ElabErr.InvalidPattern while bits < 128u32 and mag >= 1u128.wrapping_shl(bits);
                 if mag > u32.MAX.as(u128) {
-                    let v = self.number(n, subject, false)!;
-                    let data = self.unit.*.body.body.raw_data_of(v).unwrap();
-                    if self.unit.*.body.body.op_of(v) == RawOp.LIT_TERM {
-                        return self.unit.*.body.push_pattern(RawPatOp.LIT_TERM, data, .span = n.span);
-                    }
-                    let words = [2u32, data'bitvec[0..32].as(u32), data'bitvec[32..64].as(u32)];
-                    let value = fc.pool.intern(RawTermTag.VAL_INT_BIG, 0u32, words.as_slice());
+                    let value = literals.wide_integer(fc, mag, false);
                     return self.unit.*.body.push_pattern(RawPatOp.LIT_TERM, value.raw_u32().as(u64), .span = n.span);
                 }
                 pack_sub(signed.select(5u8, 6u8), mag.as(u32))

@@ -1,7 +1,7 @@
 use builtin.text.{parse_bf16, parse_char, parse_f16, parse_f32, parse_f64}
 use exprs.{Expressions, ty}
 use input.UnitInput;
-use luna_body_ir.{ExprId, RawOp}
+use luna_body_ir.{BodyExprView, BodyIr, ExprId, RawOp}
 use luna_fcu.Fcu;
 use luna_hir.{HirExprTag, HirNode, HirNodeId}
 use luna_lex.decode_string_literal;
@@ -70,6 +70,31 @@ fn integer(text: str) -> !ElabErr u128 {
     }
     return error ElabErr.InvalidExpression while digits == 0usize;
     value
+}
+
+fn wide_integer(fc: *Fcu<>, magnitude: u128, negative: bool) -> TermId {
+    var limbs = Vec<u32>.new();
+    limbs.push(0u32);
+    var value = magnitude;
+    while value > 0u128 {
+        limbs.push(value'bitvec[0..32].as(u32));
+        value = value.wrapping_shr(32u32);
+    }
+    limbs.set(0usize, (limbs.len() - 1usize).as(u32) + negative.select(0x8000_0000u32, 0u32));
+    fc.pool.intern(RawTermTag.VAL_INT_BIG, 0u32, limbs.as_slice())
+}
+
+fn literal_index(body: *BodyIr<>, id: ExprId) -> ?u64 {
+    let view = BodyExprView<.body = body> { id: id }
+    view match {
+        .constant(.unsigned(n)) => n,
+        _ => null,
+    }
+}
+
+fn is_true(body: *BodyIr<>, id: ExprId) -> bool {
+    let view = BodyExprView<.body = body> { id: id }
+    view matches .constant(.boolean(true))
 }
 
 fn int_info(core: TermId) -> ?Tuple<u32, bool> {
@@ -174,15 +199,7 @@ impl:literals Expressions<fc> where quote fc: *Fcu {
             return error ElabErr.TypeMismatch while width < 128u32 and magnitude >= 1u128.wrapping_shl(width);
         }
         if (signed and magnitude > i64.MAX.as(u128) + negative.select(1u128, 0u128)) or magnitude > u64.MAX.as(u128) {
-            var limbs = Vec<u32>.new();
-            limbs.push(0u32);
-            var value = magnitude;
-            while value > 0u128 {
-                limbs.push(value'bitvec[0..32].as(u32));
-                value = value.wrapping_shr(32u32);
-            }
-            limbs.set(0usize, (limbs.len() - 1usize).as(u32) + negative.select(0x8000_0000u32, 0u32));
-            let term = fc.pool.intern(RawTermTag.VAL_INT_BIG, 0u32, limbs.as_slice());
+            let term = wide_integer(fc, magnitude, negative);
             return self.emit(n, RawOp.LIT_TERM, term.raw_u32().as(u64), ty(target));
         }
         let bits = if negative { 0u64.wrapping_sub(magnitude.as(u64)) } else { magnitude.as(u64) }
