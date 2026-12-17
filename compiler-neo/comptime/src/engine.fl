@@ -107,6 +107,7 @@ pub enum HostObserveReq {
     type_layout(TermId),
     trait_check { subject: TypeRef, trait_decl: DeclId, args: ExtraSlice },
     reflect_type(TermId),
+    reflect { op: u8, selector: u32, subject: TermId, key: u32, variant: u32 },
     ensure_body(DeclId),
 }
 
@@ -114,6 +115,7 @@ derive Clone, Copy, Eq, Debug for HostObserveReq;
 
 pub enum HostObserveReply {
     ready(ComptimeVal),
+    items(Vec<ComptimeVal>),
     bytecode(ComptimeBc<>),
     failed(DiagCode),
 }

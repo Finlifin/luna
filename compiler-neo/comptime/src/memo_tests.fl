@@ -71,7 +71,8 @@ test memo_never_swallows_diagnostics {
     var pt = PerThread<fc.ref>.new(0u8);
     var table = ComptimeMemo.new();
     var b = execution_tests.builder();
-    let root = b.push_expr(RawOp.EMIT_DIAGNOSTIC, 0u64, execution_tests.ty(TermId.TY_UNIT));
+    let message = b.push_expr(RawOp.LIT_STR, 0u64, execution_tests.ty(TermId.TY_STR));
+    let root = b.push_expr(RawOp.EMIT_DIAGNOSTIC, message.raw_u32().as(u64), execution_tests.ty(TermId.TY_UNIT));
     let body = b.finish(root).unwrap();
     var events = 0u32;
     var budget = VmBudget.default_budget();

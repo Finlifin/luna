@@ -3,6 +3,7 @@
     observations via the active worker. Neither the FCU read guard nor
     any synthesized identity may survive an unsuccessful evaluation.
 -}
+use input.UnitInput;
 use luna_base.{DeclId, DiagCode, DiagSpan, ItemRelSpan, SymId}
 use luna_body_ir.BodyIr;
 use luna_comptime.{
@@ -20,7 +21,7 @@ use luna_comptime.{
     eval_memoized,
 }
 use luna_fcu.{Fcu, Observation, PerThread}
-use luna_pool.{PoolLayoutWorld, RawTermTag, TermId, TypeRef}
+use luna_pool.{TermId, TypeRef}
 use luna_resolution.select_trait_impl;
 use source_map.FileId;
 use std.prelude.*;
@@ -36,38 +37,10 @@ fn load_body(fc: *Fcu<>, id: DeclId) -> HostObserveReply {
     return HostObserveReply.bytecode(bc);
 }
 
-fn layout(fc: *Fcu<>, id: TermId) -> ?u64 {
-    return null while not fc.pool.contains(id);
-    let tag = fc.pool.tag_of(id);
-    if tag == RawTermTag.NOMINAL_NULLARY {
-        let head = DeclId.new(fc.pool.data_of(id))?;
-        let cached = fc.layout(head)! {
-            _ => return null,
-        }
-        if cached is value? do {
-            return value.size;
-        }
-    }
-    let target = fc.target.*;
-    var world = PoolLayoutWorld<>.new(fc.pool, .pointer_bytes = target.pointer_bytes().as(u32));
-    for i in 0usize..fc.decls.first_local().as(usize) + fc.decls.len() {
-        let decl = DeclId.new(i.as(u32))?;
-        let md = fc.metadata(decl)! {
-            _ => return null,
-        }
-        var fields = Vec<TermId>.new();
-        for j in 0usize..md.fields.len_usize() {
-            fields.push(fc.field_type(decl, j)?);
-        }
-        world.register(decl, md.kind, fields.as_slice());
-    }
-    let answer = world.try_layout_of(id)! {
-        _ => return null,
-    }
-    answer.size
-}
-
-fn observe(req: HostObserveReq) -> HostObserveReply where quote fc: *Fcu, quote pt: *PerThread<fc>, quote unit: *UnitElab<>, quote body: *BodyIr<> {
+fn observe(
+    req: HostObserveReq,
+    input: ?UnitInput,
+) -> HostObserveReply where quote fc: *Fcu, quote pt: *PerThread<fc>, quote unit: *UnitElab<>, quote body: *BodyIr<> {
     req match {
         .ensure_body(id) => {
             let src? = fc.decls.source(id) else { return failed(); }
@@ -79,12 +52,13 @@ fn observe(req: HostObserveReq) -> HostObserveReply where quote fc: *Fcu, quote 
             let t? = pt.ensure_decl_sig(id) else { return failed(); }
             .ready(ComptimeVal.from_term_id(t))
         },
+        .reflect { op, selector, subject, key, variant } => infra_reflect.query(pt, op, selector, subject, key, variant, input),
         .reflect_type(t) => {
             return failed() while not fc.pool.contains(t);
             .ready(ComptimeVal.from_term_id(t))
         },
         .type_layout(t) => {
-            let size? = layout(fc, t) else { return failed(); }
+            let size? = infra_reflect.layout(fc, t, 0u32, u32.MAX) else { return failed(); }
             let n? = ComptimeVal.from_u64(size, .size = true) else { return failed(); }
             .ready(n)
         },
@@ -195,12 +169,13 @@ fn run(
     args: Slice<TermId>,
     memo: ?*ComptimeMemo,
     events: *Vec<Event>,
+    input: ?UnitInput,
 ) -> !ComptimeErr TermId where quote fc: *Fcu, quote pt: *PerThread<fc>, quote unit: *UnitElab<>, quote body: *BodyIr<>, quote budget: *VmBudget {
     var cap = budget.*;
     let limit = cap.max_synth_defs;
     let outcome = execute(pt, body, args, cap.ref, memo)# {
         comptime_host_observe(req, k) => {
-            let response = observe<fc, pt, unit, body>(req);
+            let response = observe<fc, pt, unit, body>(req, input);
             resume response;
         },
         comptime_side_effect(op) => side_effect(unit, events, limit, op),

@@ -1,0 +1,276 @@
+use arena.ArenaObjKind;
+use bytecode.Inst;
+use engine.{ComptimeErr, ComptimeSideEffect, HostObserveReq, comptime_host_observe, comptime_side_effect}
+use kernel.{Frame, Vm}
+use luna_base.{Blake3Hasher, ItemRelSpan, SymId}
+use luna_fcu.{SynthDeclKey, SynthDeclKind}
+use luna_pool.{PoolTypeIdWorld, RawTermTag, TermId, TypeRef}
+use std.prelude.*;
+use val.ComptimeVal;
+
+struct Staged {
+    key: ComptimeVal,
+    payload: ComptimeVal,
+}
+
+derive Clone, Copy for Staged;
+
+impl:reflection Vm {
+    fn index_of(*self, v: ComptimeVal) -> !ComptimeErr u32 {
+        if self.arena.int_value(v) is n? do {
+            return error ComptimeErr.IndexOutOfBounds while n < 0i128 or n >= u32.MAX.as(i128);
+            return n.as(u32);
+        }
+        if v.as_term_id() is t? do {
+            let tag = self.pool.*.tag_of(t);
+            return self.pool.*.data_of(t) while tag == RawTermTag.VAL_STR or tag == RawTermTag.VAL_SYMBOL;
+            return error ComptimeErr.InvalidValue;
+        }
+        let row = self.arena.row(v)!;
+        return error ComptimeErr.InvalidValue while row.kind != ArenaObjKind.SYMBOL and row.kind != ArenaObjKind.STR;
+        row.aux
+    }
+
+    fn named(*self, v: ComptimeVal, name: u32) -> !ComptimeErr ?ComptimeVal {
+        let object = self.object(v)!;
+        let row = self.arena.row(object)!;
+        return error ComptimeErr.InvalidValue while row.width != row.count;
+        for j in 0usize..row.count {
+            return self.arena.field(object, j)! while self.arena.data.get(row.words + j) == name;
+        }
+        null
+    }
+
+    fn packet(*self, f: Frame, i: Inst, tail: Slice<u32>) -> !ComptimeErr ComptimeVal {
+        let n = i.x.as(usize);
+        let anon = i.op == 49u8;
+        return error ComptimeErr.InvalidBody while tail.len() != (if anon { n } else { n * 2usize });
+        let pool = self.pool.*;
+        return error ComptimeErr.InvalidBody while anon and (pool.tag_of(i.ty) != RawTermTag.RECORD or pool.extra_word(i.ty, 0usize) != i.x);
+        let out = self.arena.allocate(if anon { ArenaObjKind.ANON_RECORD } else { ArenaObjKind.OBJECT }, i.ty, 0u32, n, n)!;
+        let row = self.arena.row(out)!;
+        for j in 0usize..n {
+            let field = if anon { pool.extra_word(i.ty, 1usize + j * 2usize).unwrap() } else { tail[j * 2usize].* }
+            let reg = if anon { tail[j].* } else { tail[j * 2usize + 1usize].* }
+            let value = self.get(f, reg)!;
+            self.arena.data[row.words + j].* = field;
+            self.arena.replace(out, j, value)!;
+        }
+        out
+    }
+
+    fn metadata(*self, ty: TermId, subject: TermId, names: bool) -> !ComptimeErr ComptimeVal {
+        let pool = self.pool.*;
+        let n = pool.extra_word(subject, 0usize).unwrap().as(usize);
+        let out = self.arena.allocate(ArenaObjKind.LIST, ty, u32.MAX, n, 0usize)!;
+        for j in 0usize..n {
+            let item = if names {
+                self.arena.allocate(ArenaObjKind.SYMBOL, TermId.TY_SYMBOL, pool.extra_word(subject, 1usize + 2usize * j).unwrap(), 0usize, 0usize)!
+            } else {
+                ComptimeVal.from_term_id(TermId.from_raw(pool.extra_word(subject, 2usize + 2usize * j).unwrap()).unwrap())
+            }
+            self.arena.replace(out, j, item)!;
+        }
+        out
+    }
+
+    fn reflect(*self, f: Frame, i: Inst, tail: Slice<u32>) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
+        let unary = i.op <= 126u8;
+        let input = self.get(f, if unary { i.y } else { i.x })!;
+        let selector = if unary { i.x } else { 0u32 }
+        let mut_input = if input.as_abstract_param().is_some() {
+            var resolved = ComptimeVal.UNINIT;
+            for j in 0usize..self.staged.len() {
+                let d = self.staged.get(j).unwrap();
+                if d.key == input {
+                    resolved = d.payload;
+                    break;
+                }
+            }
+            return error ComptimeErr.InvalidValue while resolved == ComptimeVal.UNINIT;
+            resolved
+        } else {
+            input
+        }
+        var key = u32.MAX;
+        var variant = u32.MAX;
+        if i.op == 137u8 {
+            return error ComptimeErr.InvalidBody while tail.len() != 2usize;
+            variant = self.index_of(self.get(f, tail[0usize].*)!)!;
+            key = self.index_of(self.get(f, tail[1usize].*)!)!;
+        }
+        if i.op >= 130u8 and i.op <= 134u8 {
+            key = self.index_of(self.get(f, i.y)!)!;
+        }
+        if i.op == 118u8 and (selector <= 1u32 or selector == 13u32 or selector == 21u32 or selector == 22u32) {
+            let obj = self.object(mut_input)!;
+            let r = self.arena.row(obj)!;
+            return self.arena.unsigned(r.count.as(u64), i.ty) while selector <= 1u32;
+            return error ComptimeErr.InvalidValue while r.kind != ArenaObjKind.ENUM;
+            return self.arena.unsigned(r.aux.as(u64), i.ty) while selector != 22u32;
+            let values = self.arena.allocate(ArenaObjKind.LIST, i.ty, u32.MAX, r.count, 0usize)!;
+            for j in 0usize..r.count {
+                let field = self.arena.field(obj, j)!;
+                self.arena.replace(values, j, field)!;
+            }
+            return values;
+        }
+        if i.op == 134u8 or input.as_abstract_param().is_some() {
+            let found = self.named(mut_input, key)!;
+            return ComptimeVal.from_bool(found.is_some()) while i.op == 130u8;
+            let field? = found else { return error ComptimeErr.IndexOutOfBounds; }
+            return self.unpack(field, i.ty);
+        }
+        let subject? = mut_input.as_term_id() else { return error ComptimeErr.InvalidValue; }
+        let pool = self.pool.*;
+        return error ComptimeErr.InvalidValue while not pool.contains(subject);
+        if pool.tag_of(subject) == RawTermTag.RECORD {
+            if i.op == 118u8 and (selector == 8u32 or selector == 9u32) {
+                return self.metadata(i.ty, subject, selector == 9u32);
+            }
+            if i.op == 130u8 or i.op == 131u8 or i.op == 132u8 {
+                let n = pool.extra_word(subject, 0usize).unwrap().as(usize);
+                for j in 0usize..n {
+                    continue while pool.extra_word(subject, 1usize + j * 2usize) != key;
+                    return ComptimeVal.TRUE while i.op == 130u8;
+                    return ComptimeVal.from_term_id(TermId.from_raw(pool.extra_word(subject, 2usize + j * 2usize).unwrap()).unwrap());
+                }
+                return ComptimeVal.FALSE while i.op == 130u8;
+                return error ComptimeErr.IndexOutOfBounds;
+            }
+        }
+        self.replayable.* = false;
+        let req: HostObserveReq = if i.op == 123u8 and selector == 0u32 {
+            .type_layout(subject)
+        } else {
+            .reflect { op: i.op, selector: selector, subject: subject, key: key, variant: variant }
+        }
+        let answer = comptime_host_observe(req)#;
+        answer match {
+            .ready(v) => {
+                return error ComptimeErr.EscapingReference while v.is_arena_handle() or v.as_slot_ref().is_some() or v.as_code().is_some();
+                v
+            },
+            .items(values) => {
+                for j in 0usize..values.len() {
+                    let v = values.get(j).unwrap();
+                    return error ComptimeErr.EscapingReference while v.is_arena_handle() or v.as_slot_ref().is_some() or v.as_code().is_some();
+                }
+                self.arena.aggregate(ArenaObjKind.LIST, i.ty, u32.MAX, values.as_slice())
+            },
+            _ => error ComptimeErr.HostFailed,
+        }
+    }
+
+    fn diagnostic(*self, f: Frame, i: Inst, tail: Slice<u32>) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
+        return error ComptimeErr.InvalidBody while tail.len() != 2usize;
+        let operand = self.get(f, i.x)!;
+        let n = self.index_of(operand)!;
+        let msg? = SymId.new(n) else { return error ComptimeErr.InvalidValue; }
+        let span = ItemRelSpan { rel_start: tail[0usize].*, rel_len: tail[1usize].* }
+        let event: ComptimeSideEffect = if i.op == 140u8 {
+            .emit_compile_err { span: span, msg: msg }
+        } else {
+            .emit_compile_warn { span: span, msg: msg }
+        }
+        self.replayable.* = false;
+        let result = comptime_side_effect(event)#!;
+        return error ComptimeErr.CompileErrorEmitted while i.op == 140u8;
+        result
+    }
+
+    fn build(*self, f: Frame, i: Inst, tail: Slice<u32>) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
+        return error ComptimeErr.SynthDefLimitExceeded while self.staged.len() >= self.budget.max_synth_defs.*.as(usize);
+        let local = i.op == 143u8;
+        let kind: SynthDeclKind = if local {
+            .local_fn
+        } else {
+            i.x match {
+                0u32 => .structure,
+                1u32 => .new_type,
+                2u32 => .enumeration,
+                _ => return error ComptimeErr.InvalidBody,
+            }
+        }
+        let mut_value = if local {
+            let captures = self.arguments(f, tail)!;
+            self.arena.aggregate(ArenaObjKind.LIST, i.ty, u32.MAX, captures.as_slice())!
+        } else {
+            self.get(f, i.y)!
+        }
+        let value = self.object(mut_value)!;
+        let row = self.arena.row(value)!;
+        return error ComptimeErr.InvalidValue while row.kind != ArenaObjKind.OBJECT
+            and row.kind != ArenaObjKind.ANON_RECORD
+            and row.kind != ArenaObjKind.LIST
+            and row.kind != ArenaObjKind.STRUCT;
+        if row.kind == ArenaObjKind.OBJECT or row.kind == ArenaObjKind.ANON_RECORD {
+            for j in 0usize..row.width {
+                let name = self.arena.data.get(row.words + j).unwrap();
+                return error ComptimeErr.InvalidValue while name == u32.MAX;
+                for k in 0usize..j {
+                    return error ComptimeErr.InvalidValue while self.arena.data.get(row.words + k) == name;
+                }
+            }
+        }
+        let pool = self.pool.*;
+        let frozen = self.arena.freeze_to_term(pool, value, row.ty)!;
+        var world = PoolTypeIdWorld<>.new(pool);
+        let hash = world.abi_type_id(TypeRef.pure_core(frozen))! {
+            _ => return error ComptimeErr.InvalidValue,
+        }
+        var h = Blake3Hasher.new();
+        h.write_str("luna.comptime.synth.v1");
+        h.write_u32(i.x);
+        let bytes = hash.bytes;
+        h.write_bytes(bytes.as_slice());
+        let key = SynthDeclKey { owner_unit_id: self.owner.*, site_seq: self.staged.len().as(u32), kind: kind, canonical_hash: h.finish_128() }
+        self.replayable.* = false;
+        let handle = comptime_side_effect(.stage_synth_def(key))#!;
+        return error ComptimeErr.InvalidValue while handle.as_abstract_param().is_none();
+        self.staged.push(Staged { key: handle, payload: value });
+        handle
+    }
+}
+
+fn staged_query(
+    pool: *luna_pool.SemanticPool<>,
+    body: *luna_body_ir.BodyIr<>,
+    table: *synth.StagedSynthDefs,
+    budget: VmBudget,
+) -> !ComptimeErr TermId {
+    let argv = Vec<TermId>.new();
+    engine.eval_body_comptime(pool, body, argv.as_slice(), budget.ref)# {
+        comptime_host_observe(_req, _k) => error ComptimeErr.HostFailed,
+        comptime_side_effect(op) => {
+            let id = table.stage(op, budget.max_synth_defs)!;
+            ComptimeVal.from_abstract_param(id)
+        },
+    }
+}
+
+test staged_field_metadata_is_visible_inside_a_generator {
+    var table = synth.StagedSynthDefs.new();
+    var pool = luna_pool.SemanticPool<>.new();
+    var b = execution_tests.builder();
+    let t = TypeRef.pure_core(TermId.TY_TYPE);
+    let sym = SymId.new(5u32).unwrap();
+    let key = b.push_expr(luna_body_ir.RawOp.LIT_SYM, 5u64, TypeRef.pure_core(TermId.TY_SYMBOL));
+    let component = b.push_expr(luna_body_ir.RawOp.TYPE_VALUE, TermId.TY_U64.raw_u32().as(u64), t);
+    let words = [luna_body_ir.BodyOperand.symbol(sym), .expr(component)];
+    let fields = b.packet_expr(luna_body_ir.RawOp.OBJECT, .word(1u32), words.as_slice(), TypeRef.pure_core(TermId.TY_OBJECT)).unwrap();
+    let staged = b.push_expr(luna_body_ir.RawOp.BUILD_NOMINAL, luna_body_ir.pack2(0u32, fields.raw_u32()), t);
+    let check = b.binary(luna_body_ir.RawOp.TYPE_FIELD_TYPE, staged, key, t).unwrap();
+    let body = b.finish(check).unwrap();
+    var budget = engine.VmBudget.default_budget();
+    let result = staged_query(pool.ref, body.ref, table.ref, budget).unwrap();
+    std.panic.assert_eq(result, TermId.TY_U64);
+    std.panic.assert_eq(table.len(), 1usize);
+    let first = table.get(0usize).unwrap();
+    std.panic.assert(first.canonical_hash != luna_base.Digest128.ZERO);
+    table.rollback(0usize);
+    let _ = staged_query(pool.ref, body.ref, table.ref, budget).unwrap();
+    std.panic.assert_eq(first, table.get(0usize).unwrap());
+    budget.max_synth_defs = 0u32;
+    std.panic.assert(staged_query(pool.ref, body.ref, table.ref, budget) matches error ComptimeErr.SynthDefLimitExceeded);
+}

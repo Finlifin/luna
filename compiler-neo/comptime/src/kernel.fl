@@ -25,9 +25,12 @@ struct Vm {
     regs: Vec<ComptimeVal>,
     depth: u32 = 0u32,
     spent: u64 = 0u64,
+    staged: Vec<reflection.Staged>,
+    owner: u32 = u32.MAX,
     replayable: bool = true,
 
     impl use @errors.error_values;
+    impl use @reflection.reflection;
     impl use @cmtt.code;
     impl use @closures.environment;
     impl use @floating.floating;
@@ -45,6 +48,7 @@ impl Vm {
             slots: ComptimeSlots<>.new(),
             budget: budget,
             regs: Vec<ComptimeVal>.new(),
+            staged: Vec<reflection.Staged>.new(),
         }
     }
 
@@ -216,26 +220,9 @@ impl Vm {
             20u8 => self.error_result(f, i, tail),
             233u8 or 234u8 => self.error_test(f, i),
             18u8 or 31u8 or 45u8..=55u8 or 127u8..=129u8 or 158u8 => self.collection(f, i, tail),
-            118u8..=126u8 => {
-                let operand = self.get(f, y)!;
-                let id? = operand.as_term_id() else { return error ComptimeErr.InvalidValue; }
-                let req: HostObserveReq = if op == 123u8 { .type_layout(id) } else { .reflect_type(id) }
-                self.replayable.* = false;
-                let .ready(v) = comptime_host_observe(req)# else { return error ComptimeErr.HostFailed; }
-                v
-            },
-            140u8 or 141u8 => {
-                let msg? = SymId.new(x) else { return error ComptimeErr.InvalidBody; }
-                let event: ComptimeSideEffect = if op == 140u8 {
-                    .emit_compile_err { span: ItemRelSpan.SYNTHETIC, msg: msg }
-                } else {
-                    .emit_compile_warn { span: ItemRelSpan.SYNTHETIC, msg: msg }
-                }
-                self.replayable.* = false;
-                let out = comptime_side_effect(event)#!;
-                return error ComptimeErr.CompileErrorEmitted while op == 140u8;
-                out
-            },
+            118u8..=126u8 or 130u8..=132u8 or 134u8 or 137u8 => self.reflect(f, i, tail)#,
+            140u8 or 141u8 => self.diagnostic(f, i, tail)#,
+            142u8 or 143u8 => self.build(f, i, tail)#,
             99u8..=106u8 or 133u8 or 139u8 => error ComptimeErr.PhaseMismatch,
             _ => error ComptimeErr.UnsupportedOp,
         }

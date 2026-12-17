@@ -57,6 +57,9 @@ fn run(
     if vm is machine? do {
         return error ComptimeErr.InvalidBody while args.len() > body.param_count.*.as(usize)
             or (expression.is_none() and args.len() != body.param_count.*.as(usize));
+        if machine.depth.* == 0u32 {
+            machine.owner.* = body.owner.*.raw_u32();
+        }
         f = machine.enter(n)!;
     } else {
         bc.num_regs.* = n.min(255usize).as(u8);

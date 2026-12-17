@@ -69,7 +69,7 @@ where
     var unit = UnitElab<>.new(body.owner.*);
     let span = initial_span(fc, body.owner.*);
     var events = Vec<Event>.new();
-    let outcome = run<fc, pt, unit.ref, body, budget>(args, memo, events.ref);
+    let outcome = run<fc, pt, unit.ref, body, budget>(args, memo, events.ref, null);
     let result = send<fc>(events.ref, span, outcome)#!;
     var keys = Vec<SynthDeclKey>.new();
     publish(fc, unit.ref, keys.ref)!;
@@ -90,7 +90,7 @@ where
     var unit = UnitElab<>.new(decl);
     ingest.register_protocols<fc>(input, unit.ref);
     var events = Vec<Event>.new();
-    let outcome = run<fc, pt, unit.ref, body.ref, budget.ref>(args.as_slice(), null, events.ref);
+    let outcome = run<fc, pt, unit.ref, body.ref, budget.ref>(args.as_slice(), null, events.ref, input);
     let result = send<fc>(events.ref, input.span(owner.node), outcome)#!;
     publish(fc, unit.ref, keys.ref)!;
     result

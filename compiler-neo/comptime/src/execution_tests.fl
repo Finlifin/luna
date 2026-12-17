@@ -261,8 +261,10 @@ test host_resume_preserves_effect_order_and_self_mutation {
     let token = b.local_read(local).unwrap();
     let one = b.push_expr(RawOp.LIT_U64, 41u64, t);
     let init = b.push_expr(RawOp.LET, pack2(local.raw_u32(), one.raw_u32()), unit);
-    let pre = b.push_expr(RawOp.EMIT_DIAGNOSTIC, 22u64, unit);
-    let post = b.push_expr(RawOp.EMIT_DIAGNOSTIC, 27u64, unit);
+    let m1 = b.push_expr(RawOp.LIT_STR, 22u64, ty(TermId.TY_STR));
+    let pre = b.push_expr(RawOp.EMIT_DIAGNOSTIC, m1.raw_u32().as(u64), unit);
+    let m2 = b.push_expr(RawOp.LIT_STR, 27u64, ty(TermId.TY_STR));
+    let post = b.push_expr(RawOp.EMIT_DIAGNOSTIC, m2.raw_u32().as(u64), unit);
     let fun = b.push_expr(RawOp.FUNCTION, 5u64, ty(TermId.TY_ANY));
     let args = [BodyOperand.word(1u32), .word(0u32), .word(0u32), .word(1u32), .expr(token)];
     let call = b.packet_expr(RawOp.CALL, .expr(fun), args.as_slice(), unit).unwrap();

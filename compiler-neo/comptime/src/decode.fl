@@ -23,7 +23,7 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
                 let ty? = self.body.*.ty_of(child) else { return error ComptimeErr.InvalidBody; }
                 tail.push(ty.core.raw_u32());
             },
-            28u8 or 30u8 or 91u8 or 118u8..=126u8 or 157u8 => self.visit(y)#!,
+            28u8 or 30u8 or 91u8 or 118u8..=126u8 or 142u8 or 157u8 => self.visit(y)#!,
             31u8 => {
                 self.visit(x)#!;
                 i.y = self.extra(start)!;
@@ -81,12 +81,39 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
                 }
             },
             45u8..=47u8 or 49u8 => count = x.as(usize),
+            50u8 => {
+                for j in 0usize..x.as(usize) {
+                    let pos = start + j * 2usize;
+                    tail.push(self.extra(pos)!);
+                    let child = self.extra(pos + 1usize)!;
+                    self.visit(child)#!;
+                    tail.push(child);
+                }
+            },
+            137u8 => {
+                self.visit(x)#!;
+                count = 2usize;
+            },
+            140u8 or 141u8 => {
+                self.visit(x)#!;
+                let span = self.body.*.spans_slice()[i.dst.as(usize)].*;
+                tail.push(span.rel_start);
+                tail.push(span.rel_len);
+            },
+            143u8 => {
+                let n = self.extra(start)!.as(usize);
+                for j in 0usize..n {
+                    let child = self.extra(start + 2usize + 2usize * j)!;
+                    self.visit(child)#!;
+                    tail.push(child);
+                }
+            },
             52u8 => {
                 i.y = self.extra(start)!;
                 count = self.extra(start + 1usize)!.as(usize);
                 start += 2usize;
             },
-            64u8..=74u8 or 76u8..=87u8 or 117u8 or 127u8..=129u8 or 158u8 => {
+            64u8..=74u8 or 76u8..=87u8 or 117u8 or 127u8..=132u8 or 134u8 or 158u8 => {
                 self.visit(x)#!;
                 self.visit(y)#!;
             },

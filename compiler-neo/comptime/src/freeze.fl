@@ -194,13 +194,13 @@ impl:boundary ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, qu
             10u8 => return pool.alloc_term(RawTermTag.VAL_STR, obj.aux),
             25u8 => return pool.alloc_term(RawTermTag.VAL_SYMBOL, obj.aux),
             26u8 => return pool.alloc_term(RawTermTag.VAL_FN_NULLARY, obj.aux),
-            11u8..=13u8 or 15u8 or 16u8 => {
+            11u8..=13u8 or 15u8 => {
                 words.push(mut_ty.raw_u32());
                 words.push(obj.aux);
                 words.push(obj.count.as(u32));
                 RawTermTag.VAL_NOMINAL
             },
-            14u8 => {
+            14u8 or 16u8 => {
                 return error ComptimeErr.InvalidValue while obj.width != obj.count;
                 words.push(obj.count.as(u32));
                 RawTermTag.VAL_RECORD
