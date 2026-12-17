@@ -1039,3 +1039,25 @@ fn global_address_checks_constant_writes_through_aliases() {
     .expect("write static");
     assert_eq!(Command::new(&exe).status().unwrap().code(), Some(17));
 }
+
+#[test]
+fn static_initializer_checks_type_and_propagates_vm_errors() {
+    let work = fresh_temp_dir("static_init");
+    let entry = work.join("main.fl");
+    let cache = work.join("cache");
+    for (source, expected) in [
+        ("static X: i32 = true;", "[E2202]"),
+        ("static A: i32 = 1; static X: i32 = A;", "[E2503]"),
+    ] {
+        fs::write(&entry, format!("{source} fn main() -> i32 {{ X }}")).unwrap();
+        let report = luna::fcu_driver::check_path_fcu(&entry, &sysroot_dir(), &cache, 2).unwrap();
+        assert!(
+            report.diagnostics.join("\n").contains(expected),
+            "{source}: {:?}",
+            report.diagnostics
+        );
+    }
+    fs::write(&entry, "static X: i32 = 42; fn main() -> i32 { X }").unwrap();
+    let report = luna::fcu_driver::check_path_fcu(&entry, &sysroot_dir(), &cache, 2).unwrap();
+    assert_eq!(report.error_count, 0, "{:?}", report.diagnostics);
+}

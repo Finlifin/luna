@@ -888,17 +888,22 @@ impl FcuElabExecutor {
                     ContractBoundary::Private,
                     UnitElab::to_range(item.span),
                 );
-                let (root, _) = elaborate_expr(
-                    self,
-                    &mut elab,
-                    &file,
-                    *init_expr,
-                    Some(TypeRef::from_closed(static_ty)),
-                )?;
+                let expected = TypeRef::from_closed(static_ty);
+                let (root, actual) =
+                    elaborate_expr(self, &mut elab, &file, *init_expr, Some(expected))?;
                 let _ = elab.drive_comptime_continuations(self);
                 if let Some(diag) = elab.had_body_error {
                     return Err(ElabError::Failed(diag));
                 }
+                let span = file.expr(*init_expr).span;
+                let (root, actual) = crate::exprs::coerce_to_expected_wrapper(
+                    &mut elab,
+                    root,
+                    actual,
+                    Some(expected),
+                    UnitElab::to_range(span),
+                );
+                crate::exprs::unify_expected(&mut elab, actual, expected, span)?;
                 elab.validate_and_emit_freeze_boundary()?;
                 let staged = std::mem::replace(
                     &mut elab.staged_synth,
@@ -915,7 +920,31 @@ impl FcuElabExecutor {
                 &mut staged,
                 &mut diags,
             );
-            vm.eval_body(&ct_body, &[]).unwrap_or(TermId::VAL_UNIT)
+            let value = vm.eval_body(&ct_body, &[]).map_err(|err| {
+                let message = crate::type_display::format_vm_error(pt.fcu, &err);
+                ElabError::Failed(pt.fcu.diags.emit(
+                    unit,
+                    file.file_id,
+                    file.expr(*init_expr).span,
+                    Severity::Error,
+                    Some(2503),
+                    format!(
+                        "static initialization failed for `{}`: {message}",
+                        item.name
+                    ),
+                ))
+            })?;
+            let committed = staged.commit_to_fcu(pt.fcu, pt.tid);
+            if committed.staged_to_committed.is_empty() {
+                value
+            } else {
+                remap_staged_decls_in_term(
+                    &pt.fcu.pool,
+                    pt.tid,
+                    value,
+                    &committed.staged_to_committed,
+                )
+            }
         } else {
             // `TermId::ANY_TYPE` marks a `static` declared without an initializer (`static S: T;`).
             TermId::ANY_TYPE
