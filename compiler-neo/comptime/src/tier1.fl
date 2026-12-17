@@ -65,9 +65,14 @@ fn execute(vm: *Vm, bc: *ComptimeBc<>, f: Frame, start: usize) -> #[comptime_hos
             },
             op == HALT => return result,
             op == 40u8 or op == 41u8 or op == 155u8 => {
-                let target = vm.callable(f, inst)!;
+                let closure = vm.is_closure(f, inst)!;
                 let argv = vm.arguments(f, tail.as_slice())!;
-                let ret = if target == bc.owner.* { run(vm, bc, argv.as_slice())#! } else { vm.external(target, argv.as_slice())#! }
+                let ret = if closure is value? do {
+                    vm.enter_closure(bc, value, argv.as_slice())#!
+                } else {
+                    let target = vm.callable(f, inst)!;
+                    if target == bc.owner.* { run(vm, bc, argv.as_slice())#! } else { vm.external(target, argv.as_slice())#! }
+                }
                 for i in 0usize..argv.len() {
                     let arg = argv.get(i).unwrap();
                     if arg.as_slot_ref().is_some() {

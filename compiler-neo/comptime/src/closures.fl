@@ -1,0 +1,201 @@
+{-
+    A closure owns captures in the arena and refers to executable code by
+    declaration plus expression index. Crossing a call cannot retain a frame
+    or a pointer to either tier's instruction storage.
+-}
+use arena.{ArenaObjKind, Object}
+use bytecode.{HALT, Inst, JUMP, RET, raw}
+use engine.{ComptimeBc, ComptimeErr, comptime_host_observe, comptime_side_effect}
+use kernel.{Frame, Vm}
+use luna_base.DeclId;
+use luna_body_ir.RawOp;
+use luna_pool.TermId;
+use std.mem.Allocator;
+use std.prelude.*;
+use tier0.{Loop, Walk}
+use val.ComptimeVal;
+
+impl:closures Walk<A, a> where A :- Allocator, quote a: lift *A {
+    fn closure(*self, inst: Inst) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
+        let start = inst.y.as(usize);
+        let params = self.extra(start)!;
+        let captures = self.extra(start + 1usize)!;
+        let mutables = start + 2usize + params.as(usize);
+        var tail = Vec<u32>.new();
+        tail.push(self.body.*.owner.*.raw_u32());
+        for i in 0usize..params.as(usize) {
+            tail.push(self.extra(start + 2usize + i)!);
+        }
+        for i in 0usize..captures.as(usize) {
+            let at = mutables + 4usize * i;
+            tail.push(self.extra(at)!);
+            let reg = self.extra(at + 3usize)!;
+            self.visit(reg)#!;
+            tail.push(reg);
+        }
+        var code = inst;
+        code.y = params;
+        if self.vm.*.is_none() {
+            let skip = self.jump(JUMP, 0u32, 0u32)!;
+            code.x = self.pos();
+            var sub = Walk<A, a> {
+                body: self.body.*,
+                vm: null,
+                bc: self.bc.*,
+                frame: self.frame.*,
+                loops: Vec<Loop>.new(),
+                exits: Vec<Tuple<u32, u32>>.new(),
+                returns: Vec<u32>.new(),
+                depth: self.depth.*,
+            }
+            sub.visit(inst.x)#!;
+            sub.finish(inst.x)!;
+            for j in 0usize..sub.returns.len() {
+                sub.patch(sub.returns.get(j).unwrap())!;
+            }
+            let _ = sub.jump(HALT, 0u32, 0u32)!;
+            self.patch(skip)!;
+        }
+        self.issue(code, tail.as_slice())#
+    }
+
+    fn invoke_closure(
+        *self,
+        vm: *Vm,
+        closure: ComptimeVal,
+        args: Slice<ComptimeVal>,
+    ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
+        let owner = vm.closure_owner(closure)!;
+        if owner != self.body.*.owner.* {
+            return vm.foreign_closure(owner, closure, args)#;
+        }
+        let reg = vm.arena.row(closure)!.aux;
+        let locals = self.body.*.locals_slice();
+        var f = vm.enter(self.frame.count.*)!;
+        f.closure = closure;
+        for i in 0usize..locals.len() {
+            vm.local(locals[i].ty.core.*, ComptimeVal.UNINIT)!;
+        }
+        let _ = vm.bind(f, args)!;
+        var sub = Walk<A, a> {
+            body: self.body.*,
+            vm: vm,
+            bc: self.bc.*,
+            frame: f,
+            loops: Vec<Loop>.new(),
+            exits: Vec<Tuple<u32, u32>>.new(),
+            returns: Vec<u32>.new(),
+            depth: self.depth.*,
+        }
+        sub.visit(reg)#!;
+        if sub.flow == 0u8 {
+            sub.finish(reg)!;
+        }
+        return error ComptimeErr.InvalidBody while sub.flow != RET;
+        vm.leave(f);
+        sub.result
+    }
+}
+
+impl:environment Vm {
+    fn capture_source(*self, f: Frame, local: u32) -> !ComptimeErr ComptimeVal {
+        if f.closure != ComptimeVal.UNINIT {
+            let upper = self.arena.row(f.closure)!;
+            for i in 0usize..upper.count {
+                if self.arena.data.get(upper.words + upper.width - upper.count + i) == local {
+                    return self.arena.field(f.closure, i);
+                }
+            }
+        }
+        self.slots.read(f.base + local.as(usize))
+    }
+
+    fn capture(*self, f: Frame, inst: Inst, tail: Slice<u32>) -> !ComptimeErr ComptimeVal {
+        let fixed = inst.y.as(usize) + 1usize;
+        return error ComptimeErr.InvalidBody while tail.len() < fixed or (tail.len() - fixed) % 2usize != 0usize;
+        let n = (tail.len() - fixed) / 2usize;
+        let v = self.arena.allocate(ArenaObjKind.CLOSURE, inst.ty, inst.x, n, fixed + 1usize + n)!;
+        let r = self.arena.row(v)!;
+        self.arena.data[r.words].* = inst.dst;
+        for i in 0usize..fixed {
+            self.arena.data[r.words + 1usize + i].* = tail[i].*;
+        }
+        for i in 0usize..n {
+            let source = tail[fixed + 2usize * i].*;
+            self.arena.data[r.words + 1usize + fixed + i].* = source;
+            let reg = tail[fixed + 2usize * i + 1usize].*;
+            let value = if reg == u32.MAX { self.capture_source(f, source)! } else { self.get(f, reg)! }
+            self.arena.replace(v, i, value)!;
+        }
+        v
+    }
+
+    fn is_closure(*self, f: Frame, i: Inst) -> !ComptimeErr ?ComptimeVal {
+        return null while i.op == RawOp.CALL_TRAIT_WITNESS.raw;
+        let fnval = self.get(f, i.x)!;
+        return fnval while fnval.arena_kind() == ArenaObjKind.CLOSURE.raw;
+        null
+    }
+
+    fn closure_owner(*self, v: ComptimeVal) -> !ComptimeErr DeclId {
+        let r = self.arena.row(v)!;
+        return error ComptimeErr.InvalidValue while r.kind != ArenaObjKind.CLOSURE or r.width < 2usize + r.count;
+        let id? = DeclId.new(self.arena.data.get(r.words + 1usize).unwrap()) else { return error ComptimeErr.InvalidBody; }
+        id
+    }
+
+    fn bind(*self, f: Frame, args: Slice<ComptimeVal>) -> !ComptimeErr u32 {
+        let r = self.arena.row(f.closure)!;
+        return error ComptimeErr.InvalidBody while r.width != 2usize + args.len() + r.count;
+        for j in 0usize..args.len() {
+            let local = self.arena.data.get(r.words + 2usize + j).unwrap();
+            let slot = f.base + local.as(usize);
+            let cell? = self.slots.cells.get(slot) else { return error ComptimeErr.InvalidBody; }
+            let val = self.unpack(args[j].*, cell.ty)!;
+            self.slots.cells[slot].val.* = val;
+        }
+        self.arena.data.get(r.words).unwrap()
+    }
+
+    fn foreign_closure(
+        *self,
+        id: DeclId,
+        v: ComptimeVal,
+        args: Slice<ComptimeVal>,
+    ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
+        self.replayable.* = false;
+        let .bytecode(bc) = comptime_host_observe(.ensure_body(id))# else { return error ComptimeErr.HostFailed; }
+        return error ComptimeErr.HostFailed while bc.owner != id;
+        self.enter_closure(bc.ref, v, args)#
+    }
+
+    fn enter_closure(
+        *self,
+        bc: *ComptimeBc<>,
+        v: ComptimeVal,
+        args: Slice<ComptimeVal>,
+    ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
+        let owner = self.closure_owner(v)!;
+        if owner != bc.owner.* {
+            return self.foreign_closure(owner, v, args)#;
+        }
+        var f = self.enter(bc.num_regs.*.as(usize) + bc.spill_slots.*.as(usize))!;
+        f.closure = v;
+        for i in 1usize..bc.consts.len() {
+            self.local(bc.consts.get(i).unwrap(), ComptimeVal.UNINIT)!;
+        }
+        let expr = self.bind(f, args)!;
+        var pc = 1usize;
+        while pc + 5usize <= bc.code.len() {
+            let inst = bc.code.get(pc).unwrap();
+            if inst.op == RawOp.CLOSURE.raw and inst.payload.as(u32) == expr {
+                let entry = raw(bc.code.get(pc + 1usize).unwrap()).as(usize);
+                let result = tier1.execute(self, bc, f, entry)#!;
+                self.leave(f);
+                return result;
+            }
+            pc += 5usize + raw(bc.code.get(pc + 4usize).unwrap()).as(usize);
+        }
+        error ComptimeErr.InvalidBody
+    }
+}
