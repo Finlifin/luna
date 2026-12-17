@@ -1,0 +1,329 @@
+{-
+    Produce the same upstream package under two schedules. No producer
+    arena, declaration table or worker survives the call to produce().
+    The consumer has only the public layer interfaces and the image path.
+-}
+use luna_base.{DeclId, DiagCode, DiagSpan, Digest128, Digest256, PackageId, SymId, TargetSpec, render_diag_to_writer}
+use luna_body_ir.{BodyIrBuilder, LocalMeta, RawOp, WitnessIdx}
+use luna_fcu.{AnalUnit, Fcu, FlimgErr, FnVerificationSummary, ImplEntry, ImplIndexBuilder, Observation, PerThread, QueryErr, UnitResult, VerifyFlags}
+use luna_pool.{InferenceArena, PoolLayoutWorld, PoolLocal, PoolTypeIdWorld, RawTermTag, TermId, TypeRef}
+use luna_resolution.{ImplOverlay, PtcSolver, normalize_assoc_type, select_trait_impl}
+use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
+use source_map.{FileId, SourceMap}
+use std.prelude.*;
+use std.sync.{AtomicU64, Send}
+
+struct SignatureJob {
+    root: *Fcu<>,
+    calls: *AtomicU64,
+    record: DeclId,
+    member: DeclId,
+    file: FileId,
+}
+
+-- Joined before changing the frozen inputs. Workers use the shared query
+-- table, the sharded term pool and an atomic invocation counter only.
+impl Send for SignatureJob {}
+
+impl Task for SignatureJob {
+    fn run(self, worker: usize) -> Control {
+        let fcu = self.root;
+        let calls = self.calls;
+        let decl = self.record;
+        let file = self.file;
+        let unit = AnalUnit.of(.decl_sig, self.member.raw_u32());
+        var pt = PerThread<fcu>.new(worker.as(u8));
+        let result = pt
+            .ensure_unit(
+                unit,
+                |current, key|
+                    do {
+                        let _ = calls.fetch_add(1u64, .acq_rel);
+                        let span = DiagSpan.new(file, key.id, 1u32);
+                        fcu.emit_diagnostic(DiagCode.new(4100u16), span, "checked signature");
+                        current.observe(Observation.new(.src_header_hash, key.id.as(u64), Digest128.hash_str("fn(Frame) -> Frame")));
+                        let local = PoolLocal.new(current.tid.*).unwrap();
+                        let empty = Vec<u32>.new();
+                        let frame = fcu.pool.intern(RawTermTag.NOMINAL_NULLARY, decl.raw_u32(), empty.as_slice(), .local = local);
+                        let words = [frame.raw_u32(), 1u32, frame.raw_u32(), 0u32];
+                        let signature = fcu.pool.intern(RawTermTag.FUNCTION, 0u32, words.as_slice(), .local = local);
+                        let digest = Digest128.hash_bytes(fcu.pool.content_hash(signature).to_le_bytes().as_slice());
+                        UnitResult { handle: signature.raw_u32(), digest: digest }
+                    },
+            )! {
+            _ => std.panic.panic("signature query"),
+        }
+        let sig = TermId.from_raw(result.handle).unwrap();
+        std.panic.assert_eq(fcu.pool.tag_of(sig), RawTermTag.FUNCTION);
+        Control.proceed
+    }
+}
+
+fn schedule(fcu: *Fcu<>, calls: *AtomicU64, file: FileId, record: DeclId, functions: Slice<DeclId>, workers: usize) {
+    var threads = ThreadPool<SignatureJob>.new(workers)! {
+        _ => std.panic.panic("thread pool"),
+    }
+    var group = TaskGroup<SignatureJob>.new();
+    for i in 0usize..64usize {
+        group.push(SignatureJob { root: fcu, calls: calls, file: file, record: record, member: functions[i % functions.len()].* });
+    }
+    let stats = threads.run(group).unwrap();
+    std.panic.assert_eq(stats.completed(), 64usize);
+    std.panic.assert_eq(calls.load(.acquire), functions.len().as(u64));
+    var pt = PerThread<fcu>.new(0u8);
+    for i in 0usize..functions.len() {
+        let id = functions[i].*;
+        let hit = pt.ensure_unit(AnalUnit.of(.decl_sig, id.raw_u32()), |_pt, _key| error QueryErr.Failed)! {
+            _ => std.panic.panic("lost completed slot"),
+        }
+        std.panic.assert(fcu.decls.set_signature(id, TermId.from_raw(hit.handle).unwrap()));
+    }
+}
+
+fn produce(path: str, workers: usize) -> !FlimgErr Tuple<Digest256, Digest128, Digest128, String<>> {
+    var producer = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let record_name = producer.ref.strings.intern("Frame").unwrap();
+    let trait_name = producer.ref.strings.intern("Pass").unwrap();
+    let fn_name = producer.ref.strings.intern("forward").unwrap();
+    let record = producer.ref.decls.add(.name = record_name, .exported = true);
+    let proto = producer.ref.decls.add(.name = trait_name, .exported = true);
+    let implementation = producer.ref.decls.add();
+    let member = producer.ref.decls.add(.name = fn_name, .exported = true);
+    let hidden = producer.ref.decls.add();
+    let functions = [member, hidden];
+    var calls = AtomicU64.new(0u64);
+    var sources = SourceMap<>.new();
+    let file = sources.add("frames.fl", "fn forward(value: Frame) -> Frame { value }")! {
+        _ => std.panic.panic("sources"),
+    }
+    schedule(producer.ref, calls.ref, file, record, functions.as_slice(), workers);
+    let diags = producer.take_diagnostics().sorted(sources.ref);
+    std.panic.assert_eq(diags.len(), functions.len());
+    var rendered = String<>.new();
+    for i in 0usize..diags.len() {
+        std.panic.assert_eq(diags[i].primary.start.*, functions[i].*.raw_u32());
+        render_diag_to_writer(diags[i], sources.ref, rendered.ref, .color = .never)! {
+            _ => std.panic.panic("render"),
+        }
+    }
+    let frame = producer.ref.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, record.raw_u32());
+    let ty = TypeRef.pure_core(frame);
+    std.panic.assert(producer.ref.decls.set_signature(record, frame));
+    let fields = [TermId.TY_U8, TermId.TY_U32];
+    std.panic.assert(producer.ref.decls.set_fields(record, fields.as_slice()));
+    var layouts = PoolLayoutWorld<>.new(producer.ref.pool);
+    layouts.register(record, .structure, fields.as_slice());
+    let layout = layouts.layout_of(frame).unwrap();
+    let offsets = [layouts.field_offset(layout, 0usize).unwrap(), layouts.field_offset(layout, 1usize).unwrap()];
+    std.panic.assert(producer.ref.decls.set_layout(record, layout, offsets.as_slice()));
+    var ids = PoolTypeIdWorld<>.new(producer.ref.pool);
+    ids.bind_decl(record, Digest128.hash_str("frames.Frame"));
+    let stable = ids.abi_type_id(ty).unwrap();
+
+    var index = ImplIndexBuilder.new();
+    let types = [TermId.TY_U32];
+    let associated = index.terms(types.as_slice());
+    let entry = ImplEntry {
+        impl_decl: implementation,
+        trait_decl: proto,
+        subject: frame,
+        phase: .two_phase,
+        precision: 1u32,
+        assoc_types: associated,
+    }
+    std.panic.assert(index.add(RawTermTag.NOMINAL_NULLARY.raw.as(u32), entry));
+    producer.impl_index = index.freeze();
+
+    var builder = BodyIrBuilder<>.new(member);
+    let arg =
+        builder
+            .push_local(LocalMeta { name: SymId.EMPTY, ty: ty, is_mutable: false, is_comptime: false, is_param: true, is_env_param: false })
+            .unwrap();
+    let root = builder.local_read(arg).unwrap();
+    std.panic.assert(producer.ref.decls.set_body(member, builder.finish(root).unwrap(), .transparent = true));
+    var certificate = FnVerificationSummary.new(TermId.VAL_EMPTY_ERROR_ROW, TermId.VAL_EMPTY_EFFECT_ROW);
+    let footprint = [1u32, 4u32];
+    certificate.footprint = producer.ref.decls.append_extra(footprint.as_slice());
+    certificate.flags = VerifyFlags.from_bits(1u32);
+    certificate.stack_bytes = 16u32;
+    let sealed = certificate.seal(producer.ref.pool, producer.ref.decls.summary_words()).unwrap();
+    std.panic.assert(producer.ref.decls.set_summary(member, sealed));
+    let key = producer.export_flimg(PackageId.new(1u16).unwrap(), path)!;
+    (key, stable, sealed.summary_hash, rendered)
+}
+
+fn consume(path: str, key: Digest256, stable: Digest128, summary_hash: Digest128) -> !FlimgErr void {
+    var consumer = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    consumer.mount_upstream_flimg(path, key)!;
+    let image = consumer.image(128u8).unwrap();
+    let record = image.lookup_export(0u32, "Frame")!.unwrap();
+    let proto = image.lookup_export(0u32, "Pass")!.unwrap();
+    let member = image.lookup_export(0u32, "forward")!.unwrap();
+    let caller = AnalUnit.of(.decl_sig, member.raw_u32());
+    let edges = image.dependency_range(caller)!.unwrap();
+    std.panic.assert_eq(edges.len, 1u32);
+    let input = image.dependency(edges.start_usize())!;
+    std.panic.assert_eq(input, Observation.new(.src_header_hash, member.raw_u32().as(u64), Digest128.hash_str("fn(Frame) -> Frame")));
+    let frame = consumer.signature(record)!.unwrap();
+    let signature = consumer.signature(member)!.unwrap();
+    std.panic.assert_eq(frame.lane(), 128u8);
+    std.panic.assert_eq(consumer.ref.pool.extra_word(signature, 0usize).unwrap(), frame.raw_u32());
+    let ty = TypeRef.pure_core(frame);
+    var ids = PoolTypeIdWorld<>.new(consumer.ref.pool);
+    ids.bind_decl(record, Digest128.hash_str("frames.Frame"));
+    std.panic.assert_eq(ids.abi_type_id(ty).unwrap(), stable);
+    let fields = [consumer.field_type(record, 0usize).unwrap(), consumer.field_type(record, 1usize).unwrap()];
+    var layouts = PoolLayoutWorld<>.new(consumer.ref.pool);
+    layouts.register(record, .structure, fields.as_slice());
+    let layout = layouts.layout_of(frame).unwrap();
+    let stored = consumer.layout(record)!.unwrap();
+    std.panic.assert_eq(layout.size, 8u64);
+    std.panic.assert_eq(stored.size, layout.size);
+    std.panic.assert_eq(image.layout_offset(record.raw_u32(), 1usize)!, 4u64);
+    let summary = consumer.summary(member)!.unwrap();
+    std.panic.assert_eq(summary.summary_hash, summary_hash);
+    std.panic.assert_eq(summary.stack_bytes, 16u32);
+    std.panic.assert_eq(summary.error_row, TermId.VAL_EMPTY_ERROR_ROW);
+    std.panic.assert_eq(summary.effect_row, TermId.VAL_EMPTY_EFFECT_ROW);
+    let payload = image.summary_extra(summary.footprint)!;
+    std.panic.assert_eq(payload.get(4usize).unwrap(), 4u8);
+
+    let first = image.section(.import_table).offset;
+    let body_chunk = (image.section(.body_index_and_ir).offset - first) / 65536u64;
+    let cold_chunk = (image.section(.cold_meta).offset - first) / 65536u64;
+    let hot = image.verified_chunks();
+    std.panic.assert(not image.is_verified(body_chunk.as(usize)));
+    std.panic.assert(not image.is_verified(cold_chunk.as(usize)));
+    let caller_decl = consumer.ref.decls.add();
+    var witness_owner = BodyIrBuilder<>.new(caller_decl);
+    var pt = PerThread<consumer.ref>.new(0u8);
+    var overlay = ImplOverlay<>.new();
+    var arena = InferenceArena<>.new();
+    var ptc = PtcSolver<>.new();
+    let args = Vec<TypeRef>.new();
+    let chosen =
+        select_trait_impl(pt.ref, ty, proto, args.as_slice(), .comptime_phase, overlay.ref, arena.ref, ptc.ref, .builder = witness_owner.ref);
+    let actual = witness_owner.ref.body.witness_of(WitnessIdx.new(0u32).unwrap()).unwrap();
+    std.panic.assert_eq(chosen, .selected(actual));
+    std.panic.assert_eq(actual.trait_decl, proto);
+    std.panic.assert_eq(actual.subject, ty);
+    std.panic.assert(actual.kind matches .frozen_impl(_));
+    let normalized = normalize_assoc_type(pt.ref, ty, proto, 0u16, .runtime_phase, overlay.ref, arena.ref, ptc.ref);
+    std.panic.assert_eq(normalized, .normalized(TypeRef.pure_core(TermId.TY_U32)));
+    let image = consumer.image(128u8).unwrap();
+    std.panic.assert_eq(image.verified_chunks(), hot);
+
+    let body = image.body(member.raw_u32())!.unwrap();
+    std.panic.assert_eq(body.expr_count()!, 1usize);
+    std.panic.assert_eq(body.word(32usize)!, RawOp.LOCAL_READ.raw.as(u32));
+    std.panic.assert_eq(body.expr_type(consumer.ref.pool, 0usize)!, ty);
+    let observed = consumer.image(128u8).unwrap();
+    std.panic.assert_eq(observed.verified_chunks(), hot + 1usize);
+    std.panic.assert(observed.is_verified(body_chunk.as(usize)));
+    std.panic.assert(not observed.is_verified(cold_chunk.as(usize)));
+    let vacant = observed.body(record.raw_u32())!;
+    std.panic.assert(vacant matches null);
+    std.panic.assert_eq(consumer.ref.pool.local_term_count(), 64usize);
+}
+
+test single_flight_to_upstream_witness_and_transparent_body {
+    let path = std.fmt.format("/tmp/luna-layer-{}.flimg", std.process.id());
+    let (first, id, summary, diagnostics) = produce(path.as_str(), 1usize).unwrap();
+    let one = std.fs.read_str(path.as_str()).unwrap();
+    let (second, id2, summary2, other) = produce(path.as_str(), 4usize).unwrap();
+    let many = std.fs.read_str(path.as_str()).unwrap();
+    std.panic.assert_eq(first, second);
+    std.panic.assert(diagnostics.as_str().contains("checked signature"));
+    std.panic.assert_eq(diagnostics.as_str(), other.as_str());
+    std.panic.assert_eq(id, id2);
+    std.panic.assert_eq(summary, summary2);
+    std.panic.assert_eq(one.len(), many.len());
+    for i in 0usize..one.len() {
+        std.panic.assert_eq(one[i].*, many[i].*);
+    }
+    consume(path.as_str(), second, id2, summary2)! {
+        _ => std.panic.panic("downstream lookup"),
+    }
+    std.fs.remove_file(path.as_str()).unwrap();
+}
+
+-- A second package implements a trait imported from the first image.
+-- Its associated type and one of its fields are also in the first image.
+fn extend_package(source: str, key: Digest256, output: str) -> !FlimgErr Digest256 {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    fc.mount_upstream_flimg(source, key)!;
+    let upstream = fc.image(128u8).unwrap();
+    let iface = upstream.lookup_export(0u32, "Pass")!.unwrap();
+    let record = upstream.lookup_export(0u32, "Frame")!.unwrap();
+    let original = fc.signature(record)!.unwrap();
+    let symbol = fc.ref.strings.intern("Batch").unwrap();
+    let owner = fc.ref.decls.add(.name = symbol, .exported = true);
+    let impl_id = fc.ref.decls.add();
+    let batch = fc.ref.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, owner.raw_u32());
+    let fields = [TermId.TY_U8, original];
+    std.panic.assert(fc.ref.decls.set_fields(owner, fields.as_slice()));
+    std.panic.assert(fc.ref.decls.set_signature(owner, batch));
+    var index = ImplIndexBuilder.new();
+    let types = [original];
+    let assoc_types = index.terms(types.as_slice());
+    let entry = ImplEntry { impl_decl: impl_id, trait_decl: iface, subject: batch, phase: .runtime, precision: 1u32, assoc_types: assoc_types }
+    std.panic.assert(index.add(RawTermTag.NOMINAL_NULLARY.raw.as(u32), entry));
+    fc.impl_index = index.freeze();
+    fc.export_flimg(PackageId.new(2u16).unwrap(), output)
+}
+
+fn check_chain(source: str, key: Digest256, extension: str, child: Digest256, prefix: str) -> !FlimgErr void {
+    -- Move every original lane and declaration id by mounting a third
+    -- unrelated package first. Failed imports must publish nothing.
+    let unrelated = do {
+        var sibling = Fcu<>.new(TargetSpec.host_x86_64_linux());
+        let _ = sibling.ref.decls.add();
+        sibling.export_flimg(PackageId.new(3u16).unwrap(), prefix)!
+    }
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    fc.mount_upstream_flimg(prefix, unrelated)!;
+    std.panic.assert(fc.mount_upstream_flimg(extension, child) matches error FlimgErr.MissingImport);
+    std.panic.assert_eq(fc.mounted_image_count(), 1usize);
+    std.panic.assert_eq(fc.ref.decls.first_local(), 1u32);
+    fc.mount_upstream_flimg(source, key)!;
+    fc.mount_upstream_flimg(extension, child)!;
+    fc.mount_upstream_flimg(source, key)!;
+    std.panic.assert_eq(fc.mounted_image_count(), 3usize);
+    let a = fc.image(129u8).unwrap();
+    let b = fc.image(130u8).unwrap();
+    let iface = a.lookup_export(0u32, "Pass")!.unwrap();
+    let record = a.lookup_export(0u32, "Frame")!.unwrap();
+    let owner = b.lookup_export(0u32, "Batch")!.unwrap();
+    let frame = fc.signature(record)!.unwrap();
+    let batch = fc.signature(owner)!.unwrap();
+    std.panic.assert_eq(frame.lane(), 129u8);
+    std.panic.assert_eq(batch.lane(), 130u8);
+    std.panic.assert_eq(fc.ref.pool.data_of(batch), owner.raw_u32());
+    std.panic.assert_eq(fc.field_type(owner, 1usize), frame);
+    std.panic.assert_eq(fc.ref.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, owner.raw_u32()), batch);
+    var pt = PerThread<fc.ref>.new(0u8);
+    var overlay = ImplOverlay<>.new();
+    var arena = InferenceArena<>.new();
+    var ptc = PtcSolver<>.new();
+    let args = Vec<TypeRef>.new();
+    let subject = TypeRef.pure_core(batch);
+    let projection = normalize_assoc_type(pt.ref, subject, iface, 0u16, .runtime_phase, overlay.ref, arena.ref, ptc.ref);
+    std.panic.assert_eq(projection, .normalized(TypeRef.pure_core(frame)));
+    let missing = select_trait_impl(pt.ref, subject, iface, args.as_slice(), .comptime_phase, overlay.ref, arena.ref, ptc.ref);
+    std.panic.assert(missing matches .missing_phase { expected: .comptime_phase, ... });
+    std.panic.assert_eq(fc.ref.pool.local_term_count(), 64usize);
+}
+
+test mapped_impl_with_imported_trait_and_associated_type {
+    let path = std.fmt.format("/tmp/luna-upstream-{}.flimg", std.process.id());
+    let next = std.fmt.format("/tmp/luna-extension-{}.flimg", std.process.id());
+    let prefix = std.fmt.format("/tmp/luna-prefix-{}.flimg", std.process.id());
+    let (key, _, _, _) = produce(path.as_str(), 4usize).unwrap();
+    let child = extend_package(path.as_str(), key, next.as_str()).unwrap();
+    check_chain(path.as_str(), key, next.as_str(), child, prefix.as_str())! {
+        _ => std.panic.panic("import remap"),
+    }
+    std.fs.remove_file(path.as_str()).unwrap();
+    std.fs.remove_file(next.as_str()).unwrap();
+    std.fs.remove_file(prefix.as_str()).unwrap();
+}

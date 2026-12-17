@@ -6,5 +6,7 @@ pub use frontend.FormatMode;
 pub use luna_iir.ArtifactKind;
 pub use requests.{DriverCommand, DriverErr, DriverResponse, DumpStage, EvalMode, InspectKind, OutputFormat, PkgOpKind, QueryKind, SessionOptions}
 
+use hir_units;
+use layer_tests;
 use snapshots;
 use tests;

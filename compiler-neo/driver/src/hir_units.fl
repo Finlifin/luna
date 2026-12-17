@@ -1,0 +1,73 @@
+{-
+    Exercise the normal single-file frontend. Only compact declaration
+    metadata and the signature product survive registration. A body-only
+    edit may invalidate body consumers without invalidating this signature.
+-}
+use frontend.{parse, scan}
+use lowering.{lower, resolve}
+use luna_base.{CompilerDiag, DeclId, PackageId, TargetSpec}
+use luna_fcu.{AnalUnit, Fcu, Observation, PerThread}
+use luna_hir.{HirItemTag, HirOwnerRecord}
+use luna_pool.{RawTermTag, TermId}
+use source_map.SourceMap;
+use std.prelude.*;
+
+fn register(fc: *Fcu<>, source: str) -> DeclId {
+    var map = SourceMap<>.new();
+    let file = map.add("advance.fl", source)! {
+        _ => std.panic.panic("add source"),
+    }
+    var diagnostics = Vec<CompilerDiag<>>.new();
+    var tokens = scan<map.ref, file>(fc.strings, diagnostics.ref)! {
+        _ => std.panic.panic("scan"),
+    }
+    var tree = parse(tokens.ref, fc.strings, diagnostics.ref);
+    let package = PackageId.new(0u16).unwrap();
+    let name = fc.strings.intern("steps").unwrap();
+    var resolved = resolve(tree.ref, fc.strings, package, name, diagnostics.ref)! {
+        _ => std.panic.panic("resolve"),
+    }
+    let module = resolved.tree.module_for_file(file).unwrap();
+    let hir = lower(tree.ref, resolved.ref, fc.strings, package, module, diagnostics.ref);
+    std.panic.assert(diagnostics.is_empty());
+    let range = fc.decls.register_hir(hir.ref);
+    std.panic.assert_eq(range.len, 1u32);
+    let id = DeclId.new(range.start).unwrap();
+    let source_info = fc.decls.source(id).unwrap();
+    std.panic.assert_eq(source_info.file, file);
+    std.panic.assert_eq(source_info.owner.item_tag, HirItemTag.fn_def);
+    std.panic.assert_eq(source_info.owner.header_hash, hir.owners_slice()[0usize].header_hash.*);
+    std.panic.assert_eq(source_info.owner.body_hash, hir.owners_slice()[0usize].body_hash.*);
+    id
+}
+
+fn changed_owner(text: str) -> HirOwnerRecord {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let id = register(fc.ref, text);
+    fc.ref.decls.source(id).unwrap().owner
+}
+
+test source_header_and_body_hashes_drive_different_units {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let id = register(fc.ref, "pub fn advance(x: u32) -> u32 { x + 1u32 }");
+    let saved = fc.ref.decls.source(id).unwrap().owner;
+    std.panic.assert_eq(fc.ref.strings.get(saved.name).unwrap(), "advance");
+    std.panic.assert(fc.metadata(id).unwrap().exported);
+    let body_edit = changed_owner("pub fn advance(x: u32) -> u32 { x + 2u32 }");
+    let type_edit = changed_owner("pub fn advance(x: u64) -> u64 { x + 2u64 }");
+    std.panic.assert_eq(body_edit.header_hash, saved.header_hash);
+    std.panic.assert(body_edit.body_hash != saved.body_hash);
+    std.panic.assert(type_edit.header_hash != saved.header_hash);
+    let words = [TermId.TY_U32.raw_u32(), 1u32, TermId.TY_U32.raw_u32(), 0u32];
+    let sig = fc.ref.pool.intern(RawTermTag.FUNCTION, 0u32, words.as_slice());
+    std.panic.assert(fc.ref.decls.set_signature(id, sig));
+    var pt = PerThread<fc.ref>.new(0u8);
+    std.panic.assert_eq(pt.ensure_decl_sig(id), sig);
+    let unit = AnalUnit.of(.decl_sig, id.raw_u32());
+    let changed = [Observation.new(.src_body_hash, id.raw_u32().as(u64), body_edit.body_hash)];
+    std.panic.assert(fc.verify_or_invalidate(unit, changed.as_slice()));
+    std.panic.assert_eq(fc.ref.units.status(unit), .done);
+    let more = [Observation.new(.src_header_hash, id.raw_u32().as(u64), type_edit.header_hash)];
+    std.panic.assert(not fc.verify_or_invalidate(unit, more.as_slice()));
+    std.panic.assert_eq(fc.ref.units.status(unit), .unstarted);
+}
