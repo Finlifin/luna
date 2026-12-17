@@ -1,0 +1,165 @@
+{-
+    Position-independent key for the static FLIM term table. A reference
+    to the structural prefix or an import may be redirected to a sibling
+    image at mount time. Use a common marker for such operands, then
+    compare every candidate with its fully relocated payload. Declaration
+    anchors and their transitive children retain the local disk ordinal.
+-}
+use encoding.{PoolErr, Roles, Word, data_is_decl, data_is_term}
+use luna_base.StableHasher;
+use readonly.ReadonlyLane;
+use std.prelude.*;
+use std.simd.Simd;
+use term_ids.{RawTermTag, TermId}
+
+typealias Group = Simd<u8, 16>;
+const EMPTY: u8 = 0x80u8;
+
+pub struct TermProbe {
+    state: StableHasher,
+    fields: Roles,
+    inline_data: bool,
+    structural_end: u32,
+    index: usize = 0usize,
+}
+
+impl TermProbe {
+    pub fn new(tag: RawTermTag, len: u32, structural_end: u32) -> Self {
+        var h = StableHasher.new();
+        h.write_u8(tag.raw);
+        h.write_u32(len);
+        Self { state: h, fields: Roles { tag: tag }, inline_data: len == 0u32, structural_end: structural_end }
+    }
+
+    fn kind(*self, word: u32) -> Word {
+        let tag = self.fields.tag.*;
+        if self.inline_data.* {
+            return when {
+                data_is_term(tag) => .term,
+                data_is_decl(tag) => .decl,
+                else => .scalar,
+            }
+        }
+        let i = self.index.*;
+        self.index.* += 1usize;
+        self.fields.step(i, word)
+    }
+
+    fn feed(*self, kind: Word, word: u32) {
+        let bits = kind match {
+            .term if word >= 64u32 and (word < self.structural_end.* or word >= 0x8000_0000u32) => 64u32,
+            .decl if word >= 0x8000_0000u32 => u32.MAX,
+            _ => word,
+        }
+        self.state.write_u32(bits);
+    }
+
+    pub fn push_disk(*self, disk: u32) {
+        let k = self.kind(disk);
+        self.feed(k, disk);
+    }
+
+    fn push_live(*self, lane: u8, image: *ReadonlyLane, live: u32) {
+        let k = self.kind(live);
+        let word = k match {
+            .term if live >= 64u32 => {
+                let id = TermId.from_raw(live).unwrap();
+                (id.lane() == lane).select(id.local_idx(), u32.MAX)
+            },
+            .decl => {
+                let base = image.decl_base.*;
+                if live >= base and (live - base).as(usize) < image.decl_count.* { live - base } else { u32.MAX }
+            },
+            _ => live,
+        }
+        self.feed(k, word);
+    }
+
+    pub fn finish(*self) -> u64 = self.state.finish();
+}
+
+pub fn term_capacity(count: usize) -> usize {
+    var cap = 16usize;
+    while count > cap - cap / 8usize {
+        cap *= 2usize;
+    }
+    cap
+}
+
+impl:probe ReadonlyLane {
+    fn probe_disk(*self, i: usize) -> u64 {
+        let row = self.raw(i);
+        var probe = TermProbe.new(row.tag, row.len, self.structural_end.*);
+        if row.len == 0u32 {
+            probe.push_disk(row.data);
+        }
+        for j in 0usize..row.len.as(usize) {
+            probe.push_disk(self.raw_extra(row, j));
+        }
+        probe.finish()
+    }
+
+    fn checked_slot(*self, slot: usize) -> !PoolErr void {
+        let cap = self.capacity.*;
+        let first = self.controls.*;
+        let ctrl = self.bytes.get(first + slot).unwrap();
+        return error PoolErr.InvalidMapping while slot < 16usize and self.bytes.get(first + cap + slot) != ctrl;
+        return while ctrl == EMPTY;
+        let i = self.word(first + cap + 16usize + 4usize * slot).as(usize);
+        return error PoolErr.InvalidMapping while i < 64usize or i >= self.count.*;
+        let hash = self.probe_disk(i);
+        return error PoolErr.InvalidMapping while hash'bitvec[57..64].as(u8) != ctrl;
+        var start = hash.as(usize) % cap;
+        while start != slot {
+            return error PoolErr.InvalidMapping while self.bytes.get(first + start) == EMPTY;
+            return error PoolErr.InvalidMapping while self.word(first + cap + 16usize + 4usize * start).as(usize) == i;
+            start = (start + 1usize) % cap;
+        }
+    }
+
+    fn check_index(*self) -> !PoolErr void {
+        var filled = 0usize;
+        for i in 0usize..self.capacity.* {
+            self.checked_slot(i)!;
+            if self.bytes.get(self.controls.* + i) != EMPTY {
+                filled += 1usize;
+            }
+        }
+        return error PoolErr.InvalidMapping while filled != self.count.* - 64usize;
+    }
+
+    fn probe(*self, lane: u8, tag: RawTermTag, data: u32, words: Slice<u32>) -> ?TermId {
+        var key = TermProbe.new(tag, words.len().as(u32), self.structural_end.*);
+        if words.is_empty() {
+            key.push_live(lane, self, data);
+        }
+        for i in 0usize..words.len() {
+            key.push_live(lane, self, words[i].*);
+        }
+        let hash = key.finish();
+        let ctrl = hash'bitvec[57..64].as(u8);
+        let cap = self.capacity.*;
+        let first = self.controls.*;
+        var pos = hash.as(usize) % cap;
+        for _ in 0usize..cap / 16usize {
+            var bytes = Array<u8, 16usize>.from_repeat(0u8);
+            for i in 0usize..16usize {
+                bytes[i].* = self.bytes.get(first + pos + i).unwrap();
+            }
+            let group = Group.from_slice(bytes.as_slice()).unwrap();
+            let end = group.eq(Group.splat(EMPTY)).first_set().unwrap_or(16usize);
+            let start = group.eq(Group.splat(ctrl)).first_set().unwrap_or(16usize);
+            for j in start.min(end)..end {
+                continue while bytes[j].* != ctrl;
+                let slot = (pos + j) % cap;
+                let i = self.word(first + cap + 16usize + 4usize * slot);
+                if self.candidate(lane, i, tag, data, words) is id? do {
+                    return id;
+                }
+            }
+            return null while end < 16usize;
+            pos = (pos + 16usize) % cap;
+        }
+        null
+    }
+}

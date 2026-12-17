@@ -6,6 +6,7 @@
 use encoding.{Info, PoolErr, Roles, Word, data_is_decl, data_is_term, valid_shape}
 use luna_base.DeclId;
 use mmap_kit.Mapping;
+use probe.term_capacity;
 use std.prelude.*;
 use term_ids.{RawTermTag, TermId}
 
@@ -21,6 +22,12 @@ pub struct ReadonlyLane {
     decl_base: u32,
     decl_count: usize,
     decl_imports: Vec<DeclId>,
+    structural_end: u32,
+    structural_remap: Vec<TermId>,
+    controls: usize,
+    capacity: usize,
+
+    impl use @probe.probe;
 }
 
 impl ReadonlyLane {
@@ -29,6 +36,7 @@ impl ReadonlyLane {
         count: usize,
         extra_count: usize,
         imports: Vec<TermId>,
+        .indexed_prefix: ?u32 = null,
         .decl_base: u32 = 0u32,
         .decl_count: usize = 2_147_483_648usize,
         .decl_imports: Vec<DeclId> = Vec<DeclId>.new(),
@@ -39,7 +47,17 @@ impl ReadonlyLane {
         let hashes = len + count * 4usize;
         let extra = hashes + count * 8usize;
         return error PoolErr.InvalidMapping while extra + extra_count * 4usize > bytes.len();
-        let lane = Self {
+        let controls = extra + extra_count * 4usize;
+        let cap = if indexed_prefix.is_some() { term_capacity(count - 64usize) } else { 0usize }
+        if indexed_prefix is boundary? do {
+            return error PoolErr.InvalidMapping while boundary < 64u32 or boundary.as(usize) > count;
+            return error PoolErr.InvalidMapping while controls + 16usize + cap * 5usize + 4usize != bytes.len();
+        }
+        var lane = Self {
+            controls: controls,
+            capacity: cap,
+            structural_end: indexed_prefix.unwrap_or(64u32),
+            structural_remap: Vec<TermId>.new(),
             bytes: bytes,
             count: count,
             data: data,
@@ -54,8 +72,38 @@ impl ReadonlyLane {
         }
         for i in 64usize..count {
             lane.validate(i)!;
+            let anchor = lane.anchored(i);
+            if indexed_prefix is boundary? do {
+                return error PoolErr.InvalidMapping while anchor != (i >= boundary.as(usize));
+            } else {
+                if i == lane.structural_end.as(usize) and not anchor {
+                    lane.structural_end += 1u32;
+                }
+            }
+        }
+        if cap != 0usize {
+            return error PoolErr.InvalidMapping while lane.word(lane.bytes.len() - 4usize) != lane.structural_end;
+            lane.check_index()!;
         }
         lane
+    }
+
+    fn anchored(*self, i: usize) -> bool {
+        let r = self.raw(i);
+        if data_is_decl(r.tag) {
+            return r.data < 0x8000_0000u32;
+        }
+        if data_is_term(r.tag) {
+            return r.data >= self.structural_end.* and r.data < 0x8000_0000u32;
+        }
+        var roles = Roles { tag: r.tag }
+        for j in 0usize..r.len.as(usize) {
+            let w = self.raw_extra(r, j);
+            let role = roles.step(j, w);
+            continue while w >= 0x8000_0000u32;
+            return true while role == .decl or (role == .term and w >= self.structural_end.*);
+        }
+        false
     }
 
     pub fn term_count(*self) -> usize = self.count.*;
@@ -135,6 +183,11 @@ impl ReadonlyLane {
 
     fn remap(*self, lane: u8, word: u32) -> u32 {
         return word while word < 64u32;
+        if word < self.structural_end.* {
+            if self.structural_remap.get((word - 64u32).as(usize)) is alias? do {
+                return alias.raw_u32();
+            }
+        }
         return TermId.pack(lane, word).unwrap().raw_u32() while word < 0x8000_0000u32;
         self.imports.get((word - 0x8000_0000u32).as(usize)).unwrap().raw_u32()
     }
@@ -163,28 +216,29 @@ impl ReadonlyLane {
         }
     }
 
-    -- Import handles are resolved at comparison time. Persisted hashes can
-    -- be based on a different package numbering, so do not reject a record
-    -- solely because its hash differs from the receiving session's key.
+    fn candidate(*self, lane: u8, i: u32, tag: RawTermTag, data: u32, words: Slice<u32>) -> ?TermId {
+        return null while self.bytes.get(i.as(usize)) != tag.raw;
+        let id = TermId.pack(lane, i).unwrap();
+        let r = self.lookup(id).unwrap();
+        return null while r.len.as(usize) != words.len();
+        return null while words.is_empty() and r.data != data;
+        var fields = Roles { tag: tag }
+        for j in 0usize..words.len() {
+            let w = words[j].*;
+            let kind = fields.step(j, w);
+            return null while self.read(id, j, kind) != w;
+        }
+        TermId.from_raw(self.remap(lane, i))
+    }
+
     fn find(*self, lane: u8, tag: RawTermTag, data: u32, words: Slice<u32>) -> ?TermId {
+        return self.probe(lane, tag, data, words) while self.capacity.* != 0usize;
+
+        -- Raw in-memory lane providers may omit the on-disk index.
         for i in 64usize..self.count.* {
-            continue while self.bytes.get(i) != tag.raw;
-            let id = TermId.pack(lane, i.as(u32)).unwrap();
-            let r = self.lookup(id).unwrap();
-            continue while r.len.as(usize) != words.len();
-            if words.is_empty() {
-                return id while r.data == data;
-                continue;
+            if self.candidate(lane, i.as(u32), tag, data, words) is id? do {
+                return id;
             }
-            var fields = Roles { tag: tag }
-            var same = true;
-            for j in 0usize..words.len() {
-                let w = words[j].*;
-                let kind = fields.step(j, w);
-                same = self.read(id, j, kind) == w;
-                break while not same;
-            }
-            return id while same;
         }
         null
     }

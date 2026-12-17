@@ -238,8 +238,8 @@ fn put_word(out: Slice<u8>, off: usize, value: u32) {
 }
 
 -- 66 u8 tags, padded to 68, then data, length, hash and payload columns.
-fn image(child: u32) -> Mapping {
-    let pages = Mapping.anonymous(1136usize).unwrap();
+fn image(child: u32, .length: usize = 1136usize) -> Mapping {
+    let pages = Mapping.anonymous(length).unwrap();
     let data = pages.writable().unwrap();
     data[64usize].* = RawTermTag.OPTIONAL.raw;
     data[65usize].* = RawTermTag.NORMAL_FORM_TYPE.raw;
@@ -278,6 +278,7 @@ test mapped_lane_relocation_and_deduplication {
         p.mount_readonly_lane(129u8, second)! {
             _ => std.panic.panic("mount"),
         }
+        std.panic.assert_eq(p.mapped_term(129u8, 64u32).unwrap(), opt);
         let imported = p.mapped_term(129u8, 65u32).unwrap();
         std.panic.assert_eq(p.extra_word(imported, 2usize).unwrap(), ty.raw_u32());
         std.panic.assert(ReadonlyLane.new(image(65u32), 66usize, 3usize, Vec<TermId>.new()) matches error PoolErr.InvalidReference);
@@ -424,4 +425,67 @@ test arena_worlds_and_inference {
         _ => std.panic.panic("abi"),
     }
     std.panic.assert_eq(abi.cached_count(), 1usize);
+}
+
+use probe.TermProbe;
+
+fn mapped_slot(data: Slice<u8>, hash: u64, id: u32) {
+    var i = hash.as(usize) % 16usize;
+    while data[1136usize + i].* != 0x80u8 {
+        i = (i + 1usize) % 16usize;
+    }
+    data[1136usize + i].* = hash'bitvec[57..64].as(u8);
+    data[1152usize + i].* = data[1136usize + i].*;
+    put_word(data, 1168usize + i * 4usize, id);
+}
+
+fn indexed_image() -> Mapping {
+    let bytes = image(64u32, .length = 1236usize);
+    let data = bytes.writable().unwrap();
+    for i in 1136usize..1168usize {
+        data[i].* = 0x80u8;
+    }
+    var opt = TermProbe.new(RawTermTag.OPTIONAL, 0u32, 65u32);
+    opt.push_disk(TermId.TY_I32.raw_u32());
+    mapped_slot(data, opt.finish(), 64u32);
+    var named = TermProbe.new(RawTermTag.NORMAL_FORM_TYPE, 3u32, 65u32);
+    named.push_disk(3u32);
+    named.push_disk(1u32);
+    named.push_disk(64u32);
+    mapped_slot(data, named.finish(), 65u32);
+    put_word(data, 1232usize, 65u32);
+    bytes
+}
+
+test static_lookup_relocates_anchors_and_canonicalizes_existing_prefix {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        var pool = SemanticPool<>.new();
+        let opt = pool.alloc_term(RawTermTag.OPTIONAL, TermId.TY_I32.raw_u32());
+        for i in 0u8..2u8 {
+            let base = (1u32 + i.as(u32)) * 10u32;
+            let lane = 128u8 + i;
+            let mapping =
+                ReadonlyLane
+                    .new(indexed_image(), 66usize, 3usize, Vec<TermId>.new(), .indexed_prefix = 65u32, .decl_base = base, .decl_count = 10usize)
+                    .unwrap();
+            pool.mount_readonly_lane(lane, mapping)! {
+                _ => std.panic.panic("mount indexed lane"),
+            }
+            std.panic.assert_eq(pool.mapped_term(lane, 64u32).unwrap(), opt);
+            let ty = pool.mapped_term(lane, 65u32).unwrap();
+            let args = [opt];
+            let found = pool.application(RawTermTag.NORMAL_FORM_TYPE, DeclId.new(base + 3u32).unwrap(), args.as_slice());
+            std.panic.assert_eq(found, ty);
+            std.panic.assert_eq(pool.extra_word(ty, 2usize).unwrap(), opt.raw_u32());
+        }
+        std.panic.assert_eq(pool.local_term_count(), 65usize);
+        let broken = indexed_image();
+        broken.writable().unwrap()[1152usize].* = 255u8;
+        std.panic.assert(ReadonlyLane.new(broken, 66usize, 3usize, Vec<TermId>.new(), .indexed_prefix = 65u32) matches error PoolErr.InvalidMapping);
+        std
+            .panic
+            .assert(
+                ReadonlyLane.new(indexed_image(), 66usize, 3usize, Vec<TermId>.new(), .indexed_prefix = 66u32) matches error PoolErr.InvalidMapping,
+            );
+    }
 }

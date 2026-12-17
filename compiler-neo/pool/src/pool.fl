@@ -97,7 +97,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         image.term_count()
     }
 
-    pub fn mount_readonly_lane(*self, lane: u8, image: ReadonlyLane) -> ![AllocErr, PoolErr] void
+    pub fn mount_readonly_lane(*self, lane: u8, incoming: ReadonlyLane) -> ![AllocErr, PoolErr] void
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -107,15 +107,66 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
                 and system(),
     {
         return error PoolErr.InvalidLane while lane < 128u8 or lane == 255u8;
+        var image = incoming;
         for i in 0usize..image.imports.len() {
-            return error PoolErr.InvalidReference while not self.contains(image.imports.get(i).unwrap());
+            let id = image.imports.get(i).unwrap();
+            return error PoolErr.InvalidReference while not self.contains(id);
+            if id.is_mmap_lane() {
+                image.ref.imports[i].* = self.mapped_term(id.lane(), id.local_idx()).unwrap();
+            }
         }
+        self.canonicalize_prefix(lane, image.ref)!;
         let slot = (lane - 128u8).as(usize);
         let guard = self.mounts.write();
         return error PoolErr.LaneOccupied while self.mount_index[slot].* != 255u8;
         let idx = self.mounted.len().as(u8);
         self.mounted.try_push(image)!;
         self.mount_index[slot].* = idx;
+    }
+
+    -- Images are installed between compilations. Only the small structural
+    -- prefix can have an equivalent term in a sibling package. Anchored
+    -- rows are addressed directly in the mapping even after relocation.
+    fn canonicalize_prefix(*self, lane: u8, image: *ReadonlyLane) -> !AllocErr void {
+        let n = image.structural_end.*.as(usize);
+        var words = Vec<u32, .A = A, .allocator = alloc>.new();
+        for i in 64usize..n {
+            let id = TermId.pack(lane, i.as(u32)).unwrap();
+            let row = image.lookup(id).unwrap();
+            words.clear();
+            var roles = Roles { tag: row.tag }
+            for j in 0usize..row.len.as(usize) {
+                let kind = roles.step(j, image.raw_extra(row, j));
+                words.try_push(image.read(id, j, kind).unwrap())!;
+            }
+            let canonical = self.existing_term(row.tag, row.data, words.as_slice(), lane).unwrap_or(id);
+            image.structural_remap.try_push(canonical)!;
+        }
+    }
+
+    fn existing_term(*self, tag: RawTermTag, data: u32, words: Slice<u32>, current: u8) -> ?TermId {
+        if words.is_empty() {
+            if reserved_id(tag, data) is known? do {
+                return known;
+            }
+            if data_is_term(tag) and TermId.from_raw(data).unwrap().lane() == current {
+                return null;
+            }
+        }
+        var roles = Roles { tag: tag }
+        for i in 0usize..words.len() {
+            let w = words[i].*;
+            return null while roles.step(i, w) == .term and TermId.from_raw(w).unwrap().lane() == current;
+        }
+        let hash = self.hash_key(tag, data, words);
+        let shard = self.shards.get_ref((hash % 64u64).as(usize)).unwrap();
+        let guard = shard.lock.lock();
+        var cursor = shard.heads.get(hash);
+        while cursor is id? do {
+            return id while self.matches_key(id, tag, data, words);
+            cursor = self.lanes.get_ref(id.lane().as(usize)).unwrap().next(id);
+        }
+        self.mounted_term(tag, data, words)
     }
 
     fn lookup(*self, id: TermId) -> ?Info {
