@@ -44,7 +44,28 @@ struct Value {
 
 derive Clone, Copy for Value;
 
+fn scalar_kind(s: Input, pos: usize, ty: ValueType) -> Kind {
+    ty match {
+        .text => Kind.text,
+        .boolean => Kind.boolean,
+        .integer(k) => Kind.integer(k),
+        _ => s.reject(pos, "unsupported comptime scalar"),
+    }
+}
+
 impl Value {
+    fn from_argument(s: Input, owner: usize, pos: usize, input: Argument) -> Self {
+        input match {
+            .variable(_, _, ty) => Value.new(scalar_kind(s, pos, ty), owner, pos),
+            .text(id) => Value.new(.text, owner, pos, .bits = id.as(u64)),
+            .symbol(file, start) => Value.new(.symbol, file, start),
+            .type_value(t) => Value.type_input(owner, pos, t),
+            .boolean(b) => Value.new(.boolean, owner, pos, .bits = b.as(u64)),
+            .integer(n, negative) => Value.new(.literal(negative), owner, pos, .bits = n),
+            _ => s.reject(pos, "unsupported comptime input"),
+        }
+    }
+
     fn new(kind: Kind, owner: usize, pos: usize, .bits: u64 = 0u64) -> Self =
         Value { represented: null, kind: kind, optional: false, owner: owner, pos: pos, bits: bits }
 
@@ -563,8 +584,12 @@ impl Eval {
                 }
                 for j in 0usize..args.len() {
                     let pos = self.scope.headers[header].params[j].pos.*;
-                    let ty = args[j].*.as_type(s, pos);
-                    locals.push(Local { pos: pos, value: Value.type_input(owner, pos, ty) });
+                    var value = Value.from_argument(s, owner, pos, args[j].*);
+                    self.scope.value_slot(header, j) match {
+                        (_, ty)? => value = value.coerce(s, pos, scalar_kind(s, pos, ty), false),
+                        null => {},
+                    }
+                    locals.push(Local { pos: pos, value: value });
                 }
             },
             null => {},
@@ -854,8 +879,9 @@ impl Eval {
         var probe = p.*;
         let token = next(s, probe.ref);
         if token.starts_with("\"") {
-            let _ = string_literal(s, p);
-            return (Value.new(.text, owner, start), cursor);
+            let text = string_literal(s, p);
+            let .text(id) = self.scope.intern_text(text.as_str()) else { std.process.abort(); }
+            return (Value.new(.text, owner, start, .bits = id.as(u64)), cursor);
         }
         if token == "true" or token == "false" or token == "null" {
             p.* = probe;
@@ -1350,25 +1376,17 @@ fn apply(
             },
             null => null,
         }
-        let value = values[i].* match {
-            .variable(_, _, ty) => {
+        let input = values[i].*;
+        input match {
+            .variable(_, _, _) => {
                 if not delayed {
                     s.reject(pos, "unavailable comptime input");
                 }
                 pending = true;
-                let kind = ty match {
-                    .boolean => Kind.boolean,
-                    .integer(k) => Kind.integer(k),
-                    _ => s.reject(pos, "unsupported deferred input"),
-                }
-                Value.new(kind, owner, pos)
             },
-            .symbol(file, start) => Value.new(.symbol, file, start),
-            .type_value(t) => Value.type_input(owner, pos, t),
-            .boolean(b) => Value.new(.boolean, owner, pos, .bits = b.as(u64)),
-            .integer(n, negative) => Value.new(.literal(negative), owner, pos, .bits = n),
-            _ => s.reject(pos, "unsupported comptime input"),
+            _ => {},
         }
+        let value = Value.from_argument(s, owner, pos, input);
         args.push(Actual { label: label, value: value });
     }
     let eval = Eval { files: files, scope: scope, definitions: scope.staged.as_slice(), active: scope.evaluating.as_slice() }
@@ -1385,6 +1403,7 @@ fn apply(
             let t? = result.represented else { s.reject(pos, "unresolved type result"); }
             Argument.type_value(t)
         },
+        .text => Argument.text(result.bits.as(usize)),
         .boolean => Argument.boolean(result.bits != 0u64),
         .integer(k) => {
             let negative = k.signed() and result.bits.wrapping_shr(63u32) != 0u64;

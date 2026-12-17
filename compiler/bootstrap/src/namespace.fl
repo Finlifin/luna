@@ -1,7 +1,7 @@
 use associated.Table as AssociatedTable;
 use body.{IntegerKind, ValueType}
 use effects.{EffectSlot, Handler, Operation}
-use lexer.{Input, expect, fail, identifier, next, number, take}
+use lexer.{Input, expect, fail, identifier, next, number, string_literal, take}
 use sources.{Source, qualify}
 use staging;
 use std.prelude.*;
@@ -84,6 +84,7 @@ pub enum Identity {
 derive Clone, Copy, Eq for Identity;
 
 pub enum Argument {
+    text(usize),
     symbol(usize, usize),
     environment(?Tuple<usize, usize>),
     global(usize, ValueType),
@@ -97,6 +98,7 @@ pub enum Argument {
 derive Clone, Copy, Eq for Argument;
 
 enum Domain {
+    text,
     environment,
     runtime(ValueType),
     type_value,
@@ -113,6 +115,7 @@ impl Domain {
             .environment => null,
             .type_value => null,
             .integer(k) => ValueType.integer(k),
+            .text => ValueType.text,
             .boolean => ValueType.boolean,
         }
     }
@@ -132,6 +135,7 @@ impl Argument {
 
     fn check(self, s: Input, pos: usize, domain: Domain) {
         let valid = self match {
+            .text(_) => domain == Domain.text,
             .symbol(_, _) => false,
             .environment(_) => domain == Domain.environment,
             .global(_, ty) => domain.value_type() == ty,
@@ -171,6 +175,7 @@ impl Argument {
 }
 
 pub enum Prefix {
+    text,
     symbol,
     projected_call(usize),
     contextual,
@@ -190,6 +195,7 @@ pub enum Prefix {
 derive Clone, Copy, Eq for Prefix;
 
 enum TypeHead {
+    text,
     symbol,
     family,
     projected_call(?usize),
@@ -216,6 +222,7 @@ impl TypeNode {
             return .literal(.integer(value, value != 0u64 and self.prefix.* == Prefix.negative));
         }
         self.prefix.* match {
+            .text => return .text,
             .symbol => return .symbol,
             .projected_call(id) => return .projected_call(id),
             .associated(id) => return .associated(null, id),
@@ -446,6 +453,11 @@ impl TypeUse {
         let negative = take(s, p.ref, "-");
         var end = p;
         let token = next(s, end.ref);
+        if not negative and token.starts_with("\"") {
+            let value = string_literal(s, p.ref);
+            self.nodes.push(TypeNode { labels: Vec<?usize>.new(), pos: offset, path: value, arity: 0usize, prefix: .text });
+            return p;
+        }
         let first? = token.byte(0u64) else { s.reject(p, "expected argument"); }
         let numeric = first >= 48u8 and first <= 57u8;
         if negative and not numeric {
@@ -674,6 +686,7 @@ impl TypeUse {
                     }
                     args[j].*
                 },
+                .text => scope.intern_text(node.path.as_str()),
                 .symbol => scope.symbol(files, owner, node.pos.*),
                 .projected_call(qualified) => {
                     let (id, member) = qualified match {
@@ -1120,6 +1133,7 @@ derive Clone, Copy for Constant;
 pub struct Namespace {
     delayed: Vec<staging.Deferred>,
     metadata: staging.Metadata,
+    texts: Vec<String>,
     symbols: Vec<Tuple<usize, usize>>,
     operations: Vec<Operation>,
     effect_slots: Vec<EffectSlot>,
@@ -1145,6 +1159,15 @@ pub struct Namespace {
 }
 
 impl Namespace {
+    fn intern_text(*self, value: str) -> Argument {
+        for i in 0usize..self.texts.len() {
+            return .text(i) while self.texts[i].as_str() == value;
+        }
+        let index = self.texts.len();
+        self.texts.push(String.from_str(value));
+        .text(index)
+    }
+
     -- Keep one representative spelling so equal symbol arguments have
     -- equal identities even when they originate in different modules.
     fn symbol(*self, files: Slice<Source>, owner: usize, pos: usize) -> Argument {
@@ -1163,6 +1186,7 @@ impl Namespace {
         Namespace {
             delayed: Vec<staging.Deferred>.new(),
             metadata: staging.Metadata.new(),
+            texts: Vec<String>.new(),
             symbols: Vec<Tuple<usize, usize>>.new(),
             operations: Vec<Operation>.new(),
             effect_slots: Vec<EffectSlot>.new(),
@@ -1274,6 +1298,8 @@ impl Namespace {
                 Domain.type_value
             } else if take(s, p, "bool") {
                 Domain.boolean
+            } else if take(s, p, "str") {
+                Domain.text
             } else {
                 let kind? = IntegerKind.parse(identifier(s, p)) else { s.reject(p.*, "unsupported parameter domain"); }
                 Domain.integer(kind)

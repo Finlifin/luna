@@ -2822,6 +2822,7 @@ impl Resolver {
                 let negative = kind.signed() and n > 9223372036854775807u64;
                 Argument.integer(if negative { 0u64.wrapping_sub(n) } else { n }, negative)
             },
+            .literal(index) => self.scope.intern_text(self.body.strings[index].as_str()),
             .clause(index, _) => self.env[index].*,
             .param(index, _) => {
                 let capture? = self.parameters[self.first.* + index].capture.* else { s.reject(self.p.*, "unresolved comptime parameter"); }
@@ -3816,6 +3817,11 @@ fn resolve(
                     .integer(n, negative) => {
                         let kind? = ty.integer_kind() else { s.reject(pos, "expected integer clause"); }
                         body.emit(.integer(if negative { 0u64.wrapping_sub(n) } else { n }, kind))
+                    },
+                    .text(id) => {
+                        let index = body.strings.len();
+                        body.strings.push(String.from_str(scope.texts[id].as_str()));
+                        body.emit(.literal(index))
                     },
                     .boolean(b) => body.emit(.boolean(b)),
                     .symbol(_, _) => s.reject(pos, "expected runtime clause"),

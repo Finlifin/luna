@@ -219,6 +219,10 @@ fn nominal_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: S
 
 fn argument_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, value: Argument) {
     value match {
+        .text(id) => {
+            byte(h, 21u8);
+            canonical_text(h, scope.texts[id].as_str());
+        },
         .symbol(owner, pos) => {
             var p = pos;
             byte(h, 20u8);
