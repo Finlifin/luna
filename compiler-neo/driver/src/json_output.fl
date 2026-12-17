@@ -35,3 +35,47 @@ test quote_json_controls_without_altering_utf8 {
     json_quote(out.ref, "东\n\0\t\\\"");
     std.panic.assert_eq(out.as_str(), "\"东\\n\\u0000\\t\\\\\\\"\"");
 }
+
+fn strings(out: *String<>, values: *Vec<String<>>) {
+    out.push_char('[');
+    for i in 0usize..values.len() {
+        if i != 0usize {
+            out.push_char(',');
+        }
+        json_quote(out, values[i].as_str());
+    }
+    out.push_char(']');
+}
+
+-- Attach the original byte spans to machine-readable diagnostics. LSP
+-- locations use UTF-16 separately and never replace the compiler spans.
+pub fn diagnostic_details(map: *source_map.SourceMap<>, d: *luna_base.CompilerDiag<>) -> String<> {
+    var result = String<>.new();
+    do {
+        let out = result.ref;
+        if d.primary.expansion.* is id? do {
+            std.fmt.format_into(out, ",\"expansion\":{}", id.raw_u32());
+        }
+        out.push_str(",\"labels\":[");
+        for i in 0usize..d.labels.len() {
+            if i != 0usize {
+                out.push_char(',');
+            }
+            let span = d.labels[i].span.*;
+            out.push_str("{\"path\":");
+            json_quote(out, map.name(span.file).unwrap_or(""));
+            std.fmt.format_into(out, ",\"start\":{},\"length\":{},\"primary\":{}", span.start, span.len, d.labels[i].is_primary.*);
+            if span.expansion is id? do {
+                std.fmt.format_into(out, ",\"expansion\":{}", id.raw_u32());
+            }
+            out.push_str(",\"message\":");
+            json_quote(out, d.labels[i].message.as_str());
+            out.push_char('}');
+        }
+        out.push_str("],\"notes\":");
+        strings(out, d.notes);
+        out.push_str(",\"helps\":");
+        strings(out, d.helps);
+    }
+    result
+}

@@ -192,6 +192,39 @@ fn diagnostics(reply: *DriverResponse<>, only_file: ?str, limit: usize) -> Strin
         }
         std.fmt.format_into(out.ref, ",\"source\":\"luna\",\"severity\":{},\"code\":\"E{}\",\"message\":", level, d.code.number.*);
         json_quote(out.ref, d.message.as_str());
+        if only_file.is_none() {
+            out.push_str(json_output.diagnostic_details(map, d).as_str());
+        } else {
+            if d.notes.len() != 0usize or d.helps.len() != 0usize or d.labels.len() != 0usize or span.expansion.is_some() {
+                out.push_str(",\"data\":{\"start\":");
+                std.fmt.format_into(out.ref, "{},\"length\":{}", span.start, span.len);
+                out.push_str(json_output.diagnostic_details(map, d).as_str());
+                out.push_char('}');
+            }
+            if not d.labels.is_empty() {
+                out.push_str(",\"relatedInformation\":[");
+                var written = false;
+                for j in 0usize..d.labels.len() {
+                    let label = d.labels[j];
+                    let pos = label.span.*;
+                    let file? = map.name(pos.file) else { continue; }
+                    let from? = byte_to_utf16(map, pos.file, pos.start.as(usize)) else { continue; }
+                    let to? = byte_to_utf16(map, pos.file, pos.end().as(usize)) else { continue; }
+                    if written {
+                        out.push_char(',');
+                    }
+                    written = true;
+                    out.push_str("{\"location\":{\"uri\":");
+                    json_quote(out.ref, uri(file).as_str());
+                    out.push_str(",\"range\":");
+                    range(out.ref, from, to);
+                    out.push_str("},\"message\":");
+                    json_quote(out.ref, label.message.as_str());
+                    out.push_char('}');
+                }
+                out.push_char(']');
+            }
+        }
         out.push_str("}");
         count += 1usize;
     }
@@ -211,4 +244,29 @@ test rpc_edits_are_sequential_and_respect_utf16 {
     std.panic.assert(offset("a😃", Position { line: 0usize, column: 2usize }).is_none());
     std.panic.assert_eq(path(uri("/dir/中文 x%.fl").as_str()).unwrap().as_str(), "/dir/中文 x%.fl");
     std.panic.assert(path("file:///bad%00path").is_none());
+}
+
+test diagnostics_keep_secondary_files_byte_offsets_and_utf16_ranges {
+    var map = SourceMap<>.new();
+    let a = map.add("/a.fl", "let");
+    let b = map.add("/b B.fl", "a😃x");
+    let span = luna_base.DiagSpan.new(a, 0u32, 3u32);
+    let related = luna_base.DiagSpan.new(b, 5u32, 1u32, .expansion = luna_base.ExpansionId.new(3u32));
+    var d = luna_base.CompilerDiag<>.new(luna_base.DiagCode.new(5210u16), .error_sev, span, "conflict");
+    d.try_add_label(related, "the \"other\" name").unwrap();
+    d.try_add_note("a\nb").unwrap();
+    d.try_add_help("choose another name").unwrap();
+    var ds = Vec<luna_base.CompilerDiag<>>.new();
+    ds.push(d);
+    let reply = DriverResponse<> { exit_code: 1i32, sources: map, diagnostics: ds, payload: String<>.new() }
+    let wire = diagnostics(reply.ref, "/a.fl", 1usize);
+    std.panic.assert(Json.parse(wire.as_str()).is_some());
+    std.panic.assert(wire.as_str().contains("\"relatedInformation\":[{\"location\":{\"uri\":\"file:///b%20B.fl\""));
+    std.panic.assert(wire.as_str().contains("\"start\":{\"line\":0,\"character\":3}"));
+    std.panic.assert(wire.as_str().contains("\"notes\":[\"a\\nb\"]"));
+    let agent = diagnostics(reply.ref, null, 1usize);
+    std.panic.assert(Json.parse(agent.as_str()).is_some());
+    std.panic.assert(agent.as_str().contains("\"start\":5,\"length\":1,\"primary\":false,\"expansion\":3"));
+    std.panic.assert(agent.as_str().contains("\"helps\":[\"choose another name\"]"));
+    std.panic.assert_eq(diagnostics(reply.ref, "/b B.fl", 1usize).as_str(), "[]");
 }

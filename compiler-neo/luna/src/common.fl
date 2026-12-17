@@ -147,6 +147,7 @@ fn diagnostic(result: *DriverResponse<>, i: usize, concise: bool) -> String<> {
             span.len,
         );
     json_quote(out.ref, diag.message.as_str());
+    out.push_str(luna_driver.diagnostic_details(result.sources, diag).as_str());
     out.push_char('}');
     out
 }

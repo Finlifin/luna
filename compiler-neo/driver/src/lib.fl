@@ -3,7 +3,7 @@
 -}
 pub use engine.{DriverEngine, LockDriftKind}
 pub use frontend.FormatMode;
-pub use json_output.json_quote;
+pub use json_output.{diagnostic_details, json_quote}
 pub use luna_iir.ArtifactKind;
 pub use package_options.{InitKind, PackageOptions}
 pub use requests.{
