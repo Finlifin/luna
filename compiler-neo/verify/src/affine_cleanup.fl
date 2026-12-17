@@ -307,20 +307,29 @@ fn holds_operands(body: *BodyIr<>, parent: ExprId) -> bool {
     }
 }
 
+struct Classification {
+    traits: ResourceTraits,
+    declared_linear: bool,
+}
+
+derive Clone, Copy for Classification;
+
 struct Evidence {
-    known: HashMap<TypeRef, ResourceTraits> = HashMap<TypeRef, ResourceTraits>.new(),
+    known: HashMap<TypeRef, Classification> = HashMap<TypeRef, Classification>.new(),
     inf: InferenceArena<> = InferenceArena<>.new(),
     ptc: PtcSolver<> = PtcSolver<>.new(),
 }
 
 impl Evidence {
-    fn get(*self, pt: *PerThread<fc>, overlay: *ImplOverlay<>, ty: TypeRef) -> !VerifyErr ResourceTraits where quote fc: *Fcu {
+    fn get(*self, pt: *PerThread<fc>, overlay: *ImplOverlay<>, ty: TypeRef) -> !VerifyErr Classification where quote fc: *Fcu {
         if self.known.get(ty) is prior? do {
             return prior;
         }
-        let r = classify_resource_traits(pt, ty, overlay, self.inf, self.ptc)! {
+        var declared = false;
+        let traits = classify_resource_traits(pt, ty, overlay, self.inf, self.ptc, .declared_linear = declared.ref)! {
             _ => return error VerifyErr.MissingWitness,
         }
+        let r = Classification { traits: traits, declared_linear: declared }
         let _ = self.known.insert(ty, r);
         r
     }
@@ -386,7 +395,8 @@ pub fn verify_affine_cleanup(
             let unused = discarded(body, graph, id);
             continue while not unused and not holds_operands(body, consumer);
             let ty = body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!;
-            let r = evidence.get(pt, overlay, ty)!;
+            let info = evidence.get(pt, overlay, ty)!;
+            let r = info.traits;
             continue while not r.is_linear and not r.needs_drop;
             let item = Temporary { id: id, ty: ty, traits: r }
             if unused {
@@ -402,7 +412,8 @@ pub fn verify_affine_cleanup(
             let meta = locals[i].*;
             let life = program.locals.get(i).unwrap();
             continue while meta.is_comptime or meta.is_env_param or life.observed or not life.active;
-            let r = evidence.get(pt, overlay, meta.ty)!;
+            let info = evidence.get(pt, overlay, meta.ty)!;
+            let r = info.traits;
             continue while r.is_copy;
             let local = LocalIdx.new(i.as(u32)).unwrap();
             let fields = resource_fields(fc, meta.ty)! {
@@ -414,14 +425,14 @@ pub fn verify_affine_cleanup(
             if contextual {
                 for k in 0usize..fields.len() {
                     let cap = evidence.get(pt, overlay, fields.get(k).unwrap())!;
-                    reusable = reusable and ownership.after(life, k, cap.is_copy) == State.live;
+                    reusable = reusable and ownership.after(life, k, cap.traits.is_copy) == State.live;
                 }
             }
             let root = Slot {
                 local: local,
                 ty: meta.ty,
                 life: life,
-                linear: r.is_linear,
+                linear: info.declared_linear or (fields.is_empty() and r.is_linear),
                 copy: r.is_copy,
                 param: life.param,
                 retained: if reusable { State.live } else { State.absent },
@@ -438,7 +449,8 @@ pub fn verify_affine_cleanup(
                 j -= 1usize;
                 return error VerifyErr.CfgMalformed while j > u16.MAX.as(usize);
                 let ty = fields.get(j).unwrap();
-                let member = evidence.get(pt, overlay, ty)!;
+                let fact = evidence.get(pt, overlay, ty)!;
+                let member = fact.traits;
                 let slot = Slot {
                     local: local,
                     ty: ty,

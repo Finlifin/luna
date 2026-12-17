@@ -415,3 +415,27 @@ test indirect_effect_row_must_guarantee_normal_return_for_linear_state {
         std.panic.assert(good);
     }
 }
+
+test inherited_linear_responsibility_ends_when_its_field_is_transferred {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let item = unit.ref.decls.add();
+    let owner = unit.ref.decls.add();
+    let token = typed(unit.ref.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, item.raw_u32()));
+    let wrapped = typed(unit.ref.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, owner.raw_u32()));
+    std.panic.assert(unit.ref.decls.set_fields(owner, [token.core].as_slice()));
+    var pt = PerThread<unit.ref>.new(0u8);
+    var ov = ImplOverlay<>.new();
+    let iface = id(4u32);
+    ov.register(.resource(.linear), iface);
+    ov.push_local_impl(local_impl(token, iface));
+    var b = BodyIrBuilder<>.new(id(1u32));
+    let slot = b.push_local(param(wrapped)).unwrap();
+    let x = b.local_read(slot).unwrap();
+    let root = b.push_expr(RawOp.FIELD, pack2(x.raw_u32(), 0u32), token);
+    let body = b.finish(root).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    let plan = verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref).unwrap();
+    std.panic.assert(plan.sites.is_empty());
+    ov.push_local_impl(local_impl(wrapped, iface));
+    std.panic.assert(verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref) matches error VerifyErr.UnconsumedLinear(_));
+}

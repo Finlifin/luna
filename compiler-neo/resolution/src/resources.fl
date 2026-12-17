@@ -60,6 +60,7 @@ where
     search: Search<OA, oa, IA, ia, PA, pa>,
     path: Vec<TypeRef>,
     custom_drops: ?*Vec<TypeRef>,
+    declared_linear: bool = false,
 }
 
 impl Classifier<OA, oa, IA, ia, PA, pa>
@@ -166,7 +167,11 @@ where
         self.path.push(subject);
         let fields = self.aggregate(subject)!;
         let _ = self.path.pop().unwrap();
-        let linear = self.evidence(subject, .linear)! or fields.must_consume;
+
+        -- The root is visited last. Keep its own obligation distinct
+        -- from aggregate obligations discharged by consuming fields.
+        self.declared_linear.* = self.evidence(subject, .linear)!;
+        let linear = self.declared_linear.* or fields.must_consume;
         let custom = self.evidence(subject, .drop)!;
         if custom {
             if self.custom_drops.* is out? do {
@@ -201,6 +206,7 @@ pub fn classify_resource_traits(
     ptc: *PtcSolver<.A = PA, .allocator = pa>,
     .fuel: u32 = 65536u32,
     .custom_drops: ?*Vec<TypeRef> = null,
+    .declared_linear: ?*bool = null,
 ) -> !ResourceErr ResourceTraits
 where
     quote fcu: *Fcu,
@@ -213,5 +219,9 @@ where
 {
     let search = Search<OA, oa, IA, ia, PA, pa> { unit: fcu, world: overlay, inf: inf, ptc: ptc, fuel: fuel }
     var classifier = Classifier<OA, oa, IA, ia, PA, pa> { search: search, path: Vec<TypeRef>.new(), custom_drops: custom_drops }
-    classifier.walk(ty)
+    let result = classifier.walk(ty)!;
+    if declared_linear is output? do {
+        output.* = classifier.declared_linear;
+    }
+    result
 }
