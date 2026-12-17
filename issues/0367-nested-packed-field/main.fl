@@ -1,0 +1,25 @@
+use std.prelude.*;
+
+^attrs.packed.bit
+struct Flags {
+    enabled: bool,
+    ready: bool,
+    count: u6,
+}
+
+impl Clone for Flags {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Flags {}
+
+struct Row {
+    flags: Flags,
+}
+
+fn ready(row: *Row) -> bool = row.flags.ready.*;
+
+test nested_packed_load {
+    let row = Row { flags: Flags { enabled: false, ready: true, count: 2u6 } }
+    std.panic.assert(ready(row.ref));
+}
