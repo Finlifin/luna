@@ -801,3 +801,18 @@ test sized_integers_keep_sign_and_bitvector_identity {
     var world = PoolLayoutWorld<>.new(pool.ref);
     std.panic.assert_eq(world.layout_of(unsigned).unwrap().size, world.layout_of(vector).unwrap().size);
 }
+
+test closure_context_includes_capture_padding_before_callable {
+    var pool = SemanticPool<>.new();
+    let fields = [2u32, TermId.TY_U8.raw_u32(), TermId.TY_U32.raw_u32()];
+    let context = pool.intern(RawTermTag.CLOSURE_CONTEXT_VALUE, 0u32, fields.as_slice());
+    let words = [TermId.TY_I32.raw_u32(), 0u32];
+    let sig = pool.intern(RawTermTag.FUNCTION, 0u32, words.as_slice());
+    let pair = [context.raw_u32(), sig.raw_u32()];
+    let closure = pool.intern(RawTermTag.CONTEXTUAL_CLOSURE, 0u32, pair.as_slice());
+    var wide = PoolLayoutWorld<>.new(pool.ref);
+    var narrow = PoolLayoutWorld<>.new(pool.ref, .pointer_bytes = 4u32);
+    std.panic.assert_eq(wide.layout_of(context).unwrap().size, 8u64);
+    std.panic.assert_eq(wide.layout_of(closure).unwrap().size, 16u64);
+    std.panic.assert_eq(narrow.layout_of(closure).unwrap().size, 12u64);
+}
