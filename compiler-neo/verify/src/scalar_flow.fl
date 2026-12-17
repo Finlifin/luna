@@ -1,0 +1,474 @@
+{-
+    A frame is a persistent list of local refinements. An edge carries a
+    frame index, so straight-line evaluation does not copy the local table
+    for each expression. Different incoming frames widen to unknown. A loop
+    resets its facts at the backedge. Only the stabilized certificates may
+    be consumed by lowering.
+-}
+use cfg.{Cfg, EdgeKind, build_cfg}
+use dataflow.Worklist;
+use luna_base.{DeclId, SymId}
+use luna_body_ir.{BodyExprView, BodyIr, BodyIrBuilder, BodyOperand, ExprId, LocalIdx, LocalMeta, MatchArm, PatId, RawOp, RawPatOp, VariantDomain}
+use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef}
+use passes.VerifyErr;
+use std.prelude.*;
+
+pub struct ScalarFlow {
+    pub elisions: Vec<u32>,
+}
+
+impl ScalarFlow {
+    pub fn proven(*self, id: ExprId) -> bool {
+        let i = id.index() / 32usize;
+        i < self.elisions.len() and builtin.math.bit_and(self.elisions[i].*, mask(id)) != 0u32
+    }
+}
+
+fn mask(id: ExprId) -> u32 = 1u32.wrapping_shl(id.raw_u32() % 32u32);
+
+struct Fact {
+    lo: i128 = i128.MIN,
+    hi: i128 = i128.MAX,
+    excludes_zero: bool = false,
+    tag: ?u32 = null,
+    length: ?u32 = null,
+}
+
+derive Clone, Copy, Eq for Fact;
+
+impl Fact {
+    fn exact(n: i128) -> Self = Self { lo: n, hi: n }
+    fn single(self) -> bool = self.lo == self.hi;
+    fn nonzero(self) -> bool = self.excludes_zero or self.lo > 0i128 or self.hi < 0i128;
+    fn within(self, limit: Self) -> bool = self.lo >= limit.lo and self.hi <= limit.hi;
+}
+
+fn limits(pool: *SemanticPool<>, core: TermId) -> ?Fact {
+    return Fact { lo: 0i128, hi: 1i128 } while core == TermId.TY_BOOL;
+    let shape = pool.integer_shape(core)?;
+    return null while shape.width > 128u16 or (not shape.signed and shape.width == 128u16);
+    let width = shape.width.as(u32) - shape.signed.select(1u32, 0u32);
+    let ceiling = i128.MAX.wrapping_shr(127u32 - width);
+    Fact { lo: if shape.signed { -ceiling - 1i128 } else { 0i128 }, hi: ceiling }
+}
+
+struct Binding {
+    local: LocalIdx,
+    fact: Fact,
+    parent: usize,
+}
+
+derive Clone, Copy for Binding;
+
+const EMPTY: usize = usize.MAX;
+const UNSEEN: usize = usize.MAX - 1usize;
+
+struct Analysis {
+    frames: Vec<usize>,
+    facts: Vec<Fact>,
+    history: Vec<Binding>,
+    safe: Vec<bool>,
+    invalid: Vec<bool>,
+    work: Worklist<>,
+}
+
+fn multiply(a: Fact, b: Fact) -> ?Fact {
+    let aa = a.lo.checked_mul(b.lo)?;
+    let ab = a.lo.checked_mul(b.hi)?;
+    let ba = a.hi.checked_mul(b.lo)?;
+    let bb = a.hi.checked_mul(b.hi)?;
+    Fact { lo: aa.min(ab).min(ba).min(bb), hi: aa.max(ab).max(ba).max(bb) }
+}
+
+fn calculate(op: RawOp, a: Fact, b: Fact) -> ?Fact {
+    op.raw match {
+        63u8 => Fact { lo: 0i128.checked_sub(a.hi)?, hi: 0i128.checked_sub(a.lo)? },
+        64u8 => Fact { lo: a.lo.checked_add(b.lo)?, hi: a.hi.checked_add(b.hi)? },
+        65u8 => Fact { lo: a.lo.checked_sub(b.hi)?, hi: a.hi.checked_sub(b.lo)? },
+        66u8 => multiply(a, b),
+        67u8 if a.single() and b.single() => Fact.exact(a.lo.checked_div(b.lo)?),
+        68u8 if a.single() and b.single() => Fact.exact(a.lo.checked_rem(b.lo)?),
+        _ => null,
+    }
+}
+
+fn compare(op: RawOp, a: Fact, b: Fact) -> ?bool {
+    let disjoint = a.hi < b.lo or b.hi < a.lo or a.nonzero() and b.single() and b.lo == 0i128 or b.nonzero() and a.single() and a.lo == 0i128;
+    op.raw match {
+        69u8 or 70u8 or 81u8 => {
+            return op == RawOp.INT_NE while disjoint;
+            return op != RawOp.INT_NE while a.single() and b.single();
+        },
+        71u8 or 84u8 => {
+            return true while a.hi < b.lo;
+            return false while a.lo >= b.hi;
+        },
+        72u8 or 83u8 => {
+            return true while a.hi <= b.lo;
+            return false while a.lo > b.hi;
+        },
+        73u8 or 85u8 => {
+            return true while a.lo > b.hi;
+            return false while a.hi <= b.lo;
+        },
+        74u8 or 86u8 => {
+            return true while a.lo >= b.hi;
+            return false while a.hi < b.lo;
+        },
+        _ => {},
+    }
+    null
+}
+
+fn restrict(a: Fact, op: RawOp, v: i128, yes: bool) -> ?Fact {
+    var result = a;
+    op.raw match {
+        69u8 or 70u8 or 81u8 => {
+            if yes != (op == RawOp.INT_NE) {
+                return Fact.exact(v);
+            }
+            if v == 0i128 {
+                result.excludes_zero = true;
+            }
+            if a.lo == v {
+                result.lo = v.checked_add(1i128)?;
+            }
+            if a.hi == v {
+                result.hi = v.checked_sub(1i128)?;
+            }
+        },
+        71u8 or 74u8 or 84u8 or 86u8 => {
+            if yes == (op == RawOp.INT_LT or op == RawOp.SCALAR_LT) {
+                result.hi = result.hi.min(v.checked_sub(1i128)?);
+            } else {
+                result.lo = result.lo.max(v);
+            }
+        },
+        72u8 or 73u8 or 83u8 or 85u8 => {
+            if yes == (op == RawOp.INT_LE or op == RawOp.SCALAR_LE) {
+                result.hi = result.hi.min(v);
+            } else {
+                result.lo = result.lo.max(v.checked_add(1i128)?);
+            }
+        },
+        _ => return null,
+    }
+    return null while result.lo > result.hi;
+    result
+}
+
+fn discriminant(body: *BodyIr<>, ordinal: u32) -> ?u32 {
+    let arms = body.arms_slice();
+    return null while ordinal.as(usize) >= arms.len();
+    let pat = arms[ordinal.as(usize)].pattern.*;
+    let op = body.pat_op(pat)?;
+    return 0u32 while op == RawPatOp.OPTIONAL_ABSENT;
+    return 1u32 while op == RawPatOp.OPTIONAL_PRESENT;
+    let data = body.pat_data(pat)?;
+    let high = data'bitvec[32..64].as(u32);
+    return high while op == RawPatOp.VARIANT_UNIT;
+    let extra = body.pat_extra_slice();
+    return null while op != RawPatOp.VARIANT or high.as(usize) >= extra.len();
+    extra[high.as(usize)].*
+}
+
+impl Analysis {
+    fn local(*self, frame: usize, idx: LocalIdx, fallback: Fact) -> Fact {
+        var cursor = frame;
+        while cursor != EMPTY {
+            let binding = self.history[cursor].*;
+            return binding.fact while binding.local == idx;
+            cursor = binding.parent;
+        }
+        fallback
+    }
+
+    fn bind(*self, frame: usize, idx: LocalIdx, fact: Fact) -> usize {
+        self.history.push(Binding { local: idx, fact: fact, parent: frame });
+        self.history.len() - 1usize
+    }
+
+    fn on_edge(*self, body: *BodyIr<>, id: ExprId, kind: EdgeKind, frame: usize) -> ?usize {
+        if kind is .arm(index) do {
+            if self.facts[id.index()].tag.* is tag? do {
+                if discriminant(body, index) is required? do {
+                    return null while tag != required;
+                }
+            }
+        }
+        return frame while kind != EdgeKind.yes and kind != EdgeKind.no;
+        let yes = kind == EdgeKind.yes;
+        let fact = self.facts[id.index()].*;
+        if body.ty_of(id).unwrap().core == TermId.TY_BOOL and fact.single() and yes != fact.nonzero() {
+            return null;
+        }
+        let cond = BodyExprView<.body = body> { id: id }
+        if cond is .arithmetic(.binary { op, left, right }) do {
+            let lhs = BodyExprView<.body = body> { id: left }
+            let rhs = BodyExprView<.body = body> { id: right }
+            if lhs is .local_read(local) do {
+                let b = self.facts[right.index()].*;
+                if b.single() and rhs matches .constant(_) {
+                    if restrict(self.facts[left.index()].*, op, b.lo, yes) is adjusted? do {
+                        return self.bind(frame, local, adjusted);
+                    }
+                }
+            }
+        }
+        frame
+    }
+
+    fn numeric(*self, pool: *SemanticPool<>, body: *BodyIr<>, id: ExprId, op: RawOp, left: ExprId, rhs: ?ExprId) -> Fact {
+        let a = self.facts[left.index()].*;
+        let b = self.facts[rhs.unwrap_or(left).index()].*;
+        let ty = body.ty_of(id).unwrap().core;
+        let index = id.index();
+        if op == RawOp.BIT_INDEX or op == RawOp.INDEX {
+            var length = a.length;
+            let source = body.ty_of(left).unwrap().core;
+            if op == RawOp.BIT_INDEX and pool.tag_of(source) == RawTermTag.PRIMITIVE_BITVEC {
+                length = pool.data_of(source);
+            }
+            if length is size? do {
+                self.safe[index].* = b.lo >= 0i128 and b.hi < size.as(i128);
+                self.invalid[index].* = b.hi < 0i128 or b.lo >= size.as(i128);
+            }
+            return Fact {}
+        }
+        if op.raw >= 69u8 and op.raw <= 86u8 and limits(pool, body.ty_of(left).unwrap().core).is_none() {
+            return Fact {}
+        }
+        if compare(op, a, b) is known? do {
+            return Fact.exact(known.select(1i128, 0i128));
+        }
+        let range? = limits(pool, ty) else { return Fact {} }
+        if op.raw < 63u8 or op.raw > 68u8 {
+            return range;
+        }
+        if op == RawOp.INT_DIV_TRUNC or op == RawOp.INT_REM_TRUNC {
+            let overflow = range.lo < 0i128 and a.lo <= range.lo and b.lo <= -1i128 and b.hi >= -1i128;
+            self.safe[index].* = b.nonzero() and not overflow;
+            self.invalid[index].* = b.single() and (b.lo == 0i128 or a.single() and overflow);
+            return calculate(op, a, b).unwrap_or(range);
+        }
+        if calculate(op, a, b) is r? do {
+            self.safe[index].* = r.within(range);
+            self.invalid[index].* = r.lo > range.hi or r.hi < range.lo;
+            if r.within(range) {
+                return r;
+            }
+        } else {
+            self.invalid[index].* = a.single() and b.single();
+        }
+        range
+    }
+
+    fn step(*self, pool: *SemanticPool<>, body: *BodyIr<>, id: ExprId) -> usize {
+        let i = id.index();
+        var frame = self.frames[i].*;
+        let range = limits(pool, body.ty_of(id).unwrap().core).unwrap_or(Fact {});
+        self.safe[i].* = false;
+        self.invalid[i].* = false;
+        var result = range;
+        let view = BodyExprView<.body = body> { id: id }
+        view match {
+            .constant(
+                c,
+            ) =>
+                c match {
+                    .signed(n) => result = Fact.exact(n.as(i128)),
+                    .unsigned(n) => result = Fact.exact(n.as(i128)),
+                    .boolean(v) => result = Fact.exact(v.select(1i128, 0i128)),
+                    .present(_) => result.tag = 1u32,
+                    .absent => result.tag = 0u32,
+                    _ => {},
+                },
+            .local_read(local) => result = self.local(frame, local, range),
+            .local_write(
+                w,
+            ) =>
+                w match {
+                    .bind { local, value } or .assign { local, value } => frame = self.bind(frame, local, self.facts[value.index()].*),
+                    _ => frame = EMPTY,
+                },
+            .control_flow(.block { op: _, statements: _, result: value? }) => result = self.facts[value.index()].*,
+            .aggregate(.sequence { op: _, items }) => result.length = items.len,
+            .aggregate(.variant { decl: _, index, fields: _ }) => result.tag = index,
+            .arithmetic(
+                op,
+            ) =>
+                op match {
+                    .binary { op, left, right } => result = self.numeric(pool, body, id, op, left, right),
+                    .unary { op, value } => result = self.numeric(pool, body, id, op, value, null),
+                    .store_bits { value: _, storage: _, local: _, fields: _, start: _, end: _ }
+                    or .update_bits { value: _, storage: _, local: _, fields: _, selections: _ }
+                    or .write_pointer { pointer: _, value: _, selections: _ } => frame = EMPTY,
+                    _ => {},
+                },
+            .memory(.index { value, index }) => result = self.numeric(pool, body, id, RawOp.INDEX, value, index),
+            .memory(_) or .call(_) or .call_witness(_) or .effect_op(_) => frame = EMPTY,
+            .spec_op(.condition_check { role: _, condition }) => {
+                let proof = self.facts[condition.index()].*;
+                self.safe[i].* = proof.nonzero();
+                self.invalid[i].* = proof.single() and proof.lo == 0i128;
+            },
+            _ => {},
+        }
+        self.facts[i].* = result;
+        frame
+    }
+}
+
+pub fn verify_scalar_flow(pool: *SemanticPool<>, body: *BodyIr<>, graph: *Cfg) -> !VerifyErr ScalarFlow {
+    let n = body.expr_count();
+    var a = Analysis {
+        frames: Vec<usize>.new(),
+        facts: Vec<Fact>.new(),
+        history: Vec<Binding>.new(),
+        safe: Vec<bool>.new(),
+        invalid: Vec<bool>.new(),
+        work: Worklist<>.new(n),
+    }
+    for i in 0usize..n {
+        a.frames.push(UNSEEN);
+        a.facts.push(Fact {});
+        a.safe.push(false);
+        a.invalid.push(false);
+    }
+
+    -- Wait for every forward predecessor, including those proven dead.
+    -- A later incoming assignment must not leave a stale proof downstream.
+    var degree = Vec<usize>.new();
+    var loop_header = Vec<bool>.new();
+    for i in 0usize..n {
+        degree.push(0usize);
+        loop_header.push(false);
+    }
+    var count = 0usize;
+    for i in 0usize..n {
+        let id = ExprId.new(i.as(u32)).unwrap();
+        continue while not graph.reachable(id);
+        count += 1usize;
+        let edges = graph.outgoing(id);
+        for j in 0usize..edges.len() {
+            let edge = edges[j].*;
+            if edge.kind == EdgeKind.back {
+                loop_header[edge.to.index()].* = true;
+            } else {
+                degree[edge.to.index()].* += 1usize;
+            }
+        }
+    }
+    let entry = graph.entry.*.index();
+    return error VerifyErr.CfgMalformed while degree[entry].* != 0usize;
+    a.frames[entry].* = EMPTY;
+    let _ = a.work.schedule(entry).unwrap();
+    while a.work.pop() is i? do {
+        count -= 1usize;
+        let id = ExprId.new(i.as(u32)).unwrap();
+        let live = a.frames[i].* != UNSEEN;
+        if loop_header[i].* {
+            a.frames[i].* = EMPTY;
+        }
+        let frame = if live { a.step(pool, body, id) } else { EMPTY }
+        let edges = graph.outgoing(id);
+        for j in 0usize..edges.len() {
+            let edge = edges[j].*;
+            continue while edge.kind == EdgeKind.back;
+            let k = edge.to.index();
+            if live {
+                if a.on_edge(body, id, edge.kind, frame) is next? do {
+                    let old = a.frames[k].*;
+                    a.frames[k].* = if old == UNSEEN or old == next { next } else { EMPTY }
+                }
+            }
+            degree[k].* -= 1usize;
+            if degree[k].* == 0usize {
+                let _ = a.work.schedule(k).unwrap();
+            }
+        }
+    }
+    return error VerifyErr.CfgMalformed while count != 0usize;
+    var words = Vec<u32>.new();
+    for i in 0usize..n {
+        let id = ExprId.new(i.as(u32)).unwrap();
+        return error VerifyErr.InvalidArithmetic(id) while a.invalid[i].*;
+        if i % 32usize == 0usize {
+            words.push(0u32);
+        }
+        if a.safe[i].* {
+            let j = i / 32usize;
+            words[j].* = builtin.math.bit_or(words[j].*, mask(id));
+        }
+    }
+    ScalarFlow { elisions: words }
+}
+
+test flow_nonzero_requires_dominating_true_branch {
+    var b = BodyIrBuilder<>.new(DeclId.new(0u32).unwrap());
+    let ty = TypeRef.pure_core(TermId.TY_U32);
+    let p =
+        b.push_local(LocalMeta { name: SymId.EMPTY, ty: ty, is_param: true, is_mutable: false, is_env_param: false, is_comptime: false }).unwrap();
+    let x = b.local_read(p).unwrap();
+    let zero = b.push_expr(RawOp.LIT_U64, 0u64, ty);
+    let test_expr = b.binary(RawOp.INT_NE, x, zero, TypeRef.pure_core(TermId.TY_BOOL)).unwrap();
+    let n = b.push_expr(RawOp.LIT_U64, 21u64, ty);
+    let y = b.local_read(p).unwrap();
+    let div = b.binary(RawOp.INT_DIV_TRUNC, n, y, ty).unwrap();
+    let other = b.push_expr(RawOp.LIT_U64, 4u64, ty);
+    let arms = [BodyOperand.expr(div), BodyOperand.expr(other)];
+    let branch = b.packet_expr(RawOp.IF, .expr(test_expr), arms.as_slice(), ty).unwrap();
+    let z = b.local_read(p).unwrap();
+    let root = b.binary(RawOp.INT_DIV_TRUNC, branch, z, ty).unwrap();
+    let body = b.finish(root).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    let pool = SemanticPool<>.new();
+    let flow = verify_scalar_flow(pool.ref, body.ref, graph.ref).unwrap();
+    std.panic.assert(flow.proven(div));
+    std.panic.assert(not flow.proven(root));
+}
+
+test flow_rejects_overflow_divide_by_zero_and_bit_index {
+    let operations = [RawOp.INT_ADD, RawOp.INT_DIV_TRUNC, RawOp.BIT_INDEX];
+    for i in 0usize..operations.len() {
+        var b = BodyIrBuilder<>.new(DeclId.new(1u32).unwrap());
+        let ty = TypeRef.pure_core(TermId.TY_U8);
+        let lhs = if i == 2usize { TypeRef.pure_core(TermId.TY_BV8) } else { ty }
+        let x = b.push_expr(RawOp.LIT_U64, 255u64, lhs);
+        let y = b.push_expr(RawOp.LIT_U64, [1u64, 0u64, 8u64][i].*, ty);
+        let root = b.binary(operations[i].*, x, y, ty).unwrap();
+        let body = b.finish(root).unwrap();
+        let graph = build_cfg(body.ref).unwrap();
+        let pool = SemanticPool<>.new();
+        let rejected = verify_scalar_flow(pool.ref, body.ref, graph.ref) match {
+            error VerifyErr.InvalidArithmetic(id) => id == root,
+            _ => false,
+        }
+        std.panic.assert(rejected);
+    }
+}
+
+test flow_follows_only_possible_discriminants {
+    let decl = DeclId.new(1u32).unwrap();
+    var b = BodyIrBuilder<>.new(decl);
+    let ty = TypeRef.pure_core(TermId.TY_I32);
+    let value = b.push_expr(RawOp.VARIANT_UNIT, luna_body_ir.pack2(decl.raw_u32(), 0u32), ty);
+    let a = b.variant_pattern(decl, 0u32, Slice<PatId>.empty()).unwrap();
+    let c = b.variant_pattern(decl, 1u32, Slice<PatId>.empty()).unwrap();
+    let left = b.push_expr(RawOp.LIT_I64, 5u64, ty);
+    let right = b.push_expr(RawOp.LIT_I64, 7u64, ty);
+    let add = b.binary(RawOp.INT_ADD, left, right, ty).unwrap();
+    let one = b.push_expr(RawOp.LIT_I64, 1u64, ty);
+    let zero = b.push_expr(RawOp.LIT_I64, 0u64, ty);
+    let bad = b.binary(RawOp.INT_DIV_TRUNC, one, zero, ty).unwrap();
+    let variants = [VariantDomain { decl: decl, tag_count: 2u32 }];
+    let arms = [MatchArm { pattern: a, body: add }, MatchArm { pattern: c, body: bad }];
+    let plan = b.compile_match(ty, arms.as_slice(), .domains = variants.as_slice()).unwrap();
+    let root = b.match_expr(value, plan, ty).unwrap();
+    let body = b.finish(root).unwrap();
+    let pool = SemanticPool<>.new();
+    let graph = build_cfg(body.ref).unwrap();
+    let proof = verify_scalar_flow(pool.ref, body.ref, graph.ref).unwrap();
+    std.panic.assert(proof.proven(add));
+    std.panic.assert(not proof.proven(bad));
+}

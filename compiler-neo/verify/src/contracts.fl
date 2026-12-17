@@ -10,7 +10,7 @@ use passes.VerifyErr;
 use places.{Action, Fact, Place, Root}
 use std.prelude.*;
 
-fn boundary(fc: *Fcu<>, decl: DeclId) -> bool {
+pub fn boundary(fc: *Fcu<>, decl: DeclId) -> bool {
     let meta? = fc.decls.metadata(decl) else { return true; }
     return true while meta.exported;
     let source? = fc.decls.source(decl) else { return false; }

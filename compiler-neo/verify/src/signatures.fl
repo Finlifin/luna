@@ -1,0 +1,161 @@
+{-
+    Decode signature wrappers once. A qualified return contributes a
+    separate error or effect row, while &r paths constrain return roots.
+    The declaration lookup never demands a callee verification unit.
+-}
+use luna_base.DeclId;
+use luna_fcu.Fcu;
+use luna_pool.{EffectRowId, ErrorRowId, RawTermTag, SemanticPool, TermId}
+use passes.VerifyErr;
+use places.Place;
+use std.prelude.*;
+
+struct Signature {
+    pure_call: bool = false,
+    is_unsafe: bool = false,
+    comptime_phase: bool = false,
+    result: ?TermId = null,
+    errors: ErrorRowId = ErrorRowId.EMPTY,
+    effects: EffectRowId = EffectRowId.EMPTY,
+    returns: Vec<Place>,
+}
+
+fn term(pool: *SemanticPool<>, id: TermId, index: usize) -> !VerifyErr TermId {
+    let raw = pool.extra_word(id, index).ok_or(VerifyErr.CfgMalformed)!;
+    let item = TermId.from_raw(raw).ok_or(VerifyErr.CfgMalformed)!;
+    return error VerifyErr.CfgMalformed while not pool.contains(item);
+    item
+}
+
+fn return_root(pool: *SemanticPool<>, path: TermId) -> !VerifyErr ?Place {
+    var current = path;
+    for _ in 0usize..128usize {
+        let tag = pool.tag_of(current);
+        if tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE {
+            let (_, index, _) = pool.bound_parts(current);
+            return Place { root: .param, ordinal: index }
+        }
+        return null while tag != RawTermTag.RUNTIME_FIELD;
+        current = term(pool, current, 0usize)!;
+    }
+    error VerifyErr.CfgMalformed
+}
+
+fn make_row(pool: *SemanticPool<>, tag: RawTermTag, items: *Vec<u32>) -> TermId {
+    items.set(0usize, items.len().as(u32) - 1u32);
+    pool.intern(tag, 0u32, items.as_slice())
+}
+
+impl Signature {
+    fn empty() -> Self = Self { returns: Vec<Place>.new() }
+
+    fn read(fc: *Fcu<>, id: DeclId) -> !VerifyErr Self {
+        let found = fc.signature(id)! {
+            _ => return error VerifyErr.CfgMalformed,
+        }
+        let ty? = found else { return Self.empty(); }
+        Self.decode(fc.pool, ty.term())
+    }
+
+    fn decode(pool: *SemanticPool<>, ty: TermId) -> !VerifyErr Self {
+        var info = Self.empty();
+        var t = ty;
+        for _ in 0usize..128usize {
+            let tag = pool.tag_of(t);
+            if tag == RawTermTag.FUNCTION {
+                info.read_result(pool, term(pool, t, 0usize)!)!;
+                return info;
+            }
+            if tag == RawTermTag.NF_FUNCTION_COLLECTED {
+                t = term(pool, t, 0usize)!;
+                continue;
+            }
+            return info while tag != RawTermTag.UNSAFE_FUNCTION
+                and tag != RawTermTag.PURE_FUNCTION
+                and tag != RawTermTag.COMPTIME_FUNCTION
+                and tag != RawTermTag.NF_FUNCTION;
+            info.pure_call = info.pure_call or tag == RawTermTag.PURE_FUNCTION;
+            info.is_unsafe = info.is_unsafe or tag == RawTermTag.UNSAFE_FUNCTION;
+            info.comptime_phase = info.comptime_phase or tag == RawTermTag.COMPTIME_FUNCTION;
+            t = TermId.from_raw(pool.data_of(t)).ok_or(VerifyErr.CfgMalformed)!;
+        }
+        error VerifyErr.CfgMalformed
+    }
+
+    fn read_result(*self, pool: *SemanticPool<>, result: TermId) -> !VerifyErr void {
+        var errors = Vec<u32>.new();
+        var effects = Vec<u32>.new();
+        errors.push(0u32);
+        effects.push(0u32);
+        var t = result;
+        for _ in 0usize..128usize {
+            let tag = pool.tag_of(t);
+            when {
+                tag == RawTermTag.ERROR_QUALIFIED => {
+                    for i in 2usize..pool.extra_slice(t).len_usize() {
+                        errors.push(term(pool, t, i)!.raw_u32());
+                    }
+                },
+                tag == RawTermTag.DEFERRED_ERROR_RESULT => {
+                    errors.push(term(pool, t, 0usize)!.raw_u32());
+                    t = term(pool, t, 1usize)!;
+                    continue;
+                },
+                tag == RawTermTag.EFFECT_QUALIFIED => {
+                    var at = 2usize;
+                    let end = pool.extra_slice(t).len_usize();
+                    while at < end {
+                        let n = pool.extra_word(t, at + 1usize).ok_or(VerifyErr.CfgMalformed)!.as(usize);
+                        return error VerifyErr.CfgMalformed while n + 2usize > end - at;
+                        var operation = Vec<u32>.new();
+                        for j in at..at + 2usize + n {
+                            operation.push(pool.extra_word(t, j).unwrap());
+                        }
+                        effects.push(pool.intern(RawTermTag.NOMINAL, 0u32, operation.as_slice()).raw_u32());
+                        at += n + 2usize;
+                    }
+                },
+                tag == RawTermTag.REACHABILITY_QUALIFIED => {
+                    let root = return_root(pool, term(pool, t, 2usize)!)!;
+                    if root is p? do {
+                        self.returns.push(p);
+                    }
+                },
+                else => {
+                    self.result.* = t;
+                    if errors.len() > 1usize {
+                        let row = make_row(pool, RawTermTag.ERROR_ROW, errors.ref);
+                        self.errors.* = ErrorRowId.from_term(pool, row).ok_or(VerifyErr.CfgMalformed)!;
+                    }
+                    if effects.len() > 1usize {
+                        let row = make_row(pool, RawTermTag.EFFECT_ROW, effects.ref);
+                        self.effects.* = EffectRowId.from_term(pool, row).ok_or(VerifyErr.CfgMalformed)!;
+                    }
+                    return;
+                },
+            }
+            t = term(pool, t, 0usize)!;
+        }
+        error VerifyErr.CfgMalformed
+    }
+}
+
+test qualified_result_has_disjoint_rows_and_borrow_root {
+    var pool = SemanticPool<>.new();
+    let p = pool.ref;
+    let formal = p.try_bound(0u32, 3u32, 2u32).unwrap();
+    let rw = [TermId.TY_STR.raw_u32(), TermId.TY_REACHABILITY.raw_u32(), formal.raw_u32()];
+    let view = p.intern(RawTermTag.REACHABILITY_QUALIFIED, 0u32, rw.as_slice());
+    let members = [TermId.TY_U32];
+    let errors = p.error_result(view, members.as_slice());
+    let effects = p.effect_result(errors, DeclId.new(2u32).unwrap(), members.as_slice());
+    let words = [effects.raw_u32(), 0u32];
+    let sig = p.intern(RawTermTag.FUNCTION, 0u32, words.as_slice());
+    let s = Signature.decode(p, sig).unwrap();
+    std.panic.assert_eq(s.result.unwrap(), TermId.TY_STR);
+    std.panic.assert_eq(s.returns.get(0usize).unwrap(), Place { root: .param, ordinal: 3u32 });
+    std.panic.assert_eq(p.tag_of(s.errors.term()), RawTermTag.ERROR_ROW);
+    std.panic.assert_eq(p.tag_of(s.effects.term()), RawTermTag.EFFECT_ROW);
+    std.panic.assert_eq(p.extra_word(s.errors.term(), 1usize).unwrap(), TermId.TY_U32.raw_u32());
+    std.panic.assert_eq(p.extra_word(s.effects.term(), 0usize).unwrap(), 1u32);
+}

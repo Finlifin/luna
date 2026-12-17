@@ -1,0 +1,70 @@
+{-
+    The projection keeps the argument evaluation order stored by BodyIr.
+    Lookup of a formal uses the binder ordinal, never the evaluation index.
+-}
+use contracts.extra_expr;
+use luna_base.{DeclId, ExtraSlice}
+use luna_body_ir.{BodyExprView, BodyIr, ExprId, WitnessIdx}
+use passes.VerifyErr;
+use std.prelude.*;
+
+struct Call {
+    callee: ?DeclId = null,
+    witness: ?WitnessIdx = null,
+    receiver: ?ExprId = null,
+    arguments: ExtraSlice,
+    environments: ExtraSlice = ExtraSlice.EMPTY,
+    indexed: bool = false,
+    dynamic: bool = false,
+}
+
+derive Clone, Copy, Eq, Debug for Call;
+
+fn target(body: *BodyIr<>, expr: ExprId) -> ?DeclId {
+    let v = BodyExprView<.body = body> { id: expr }
+    v match {
+        .constant(.function(d)) or .call(.function { decl: d, arguments: _ }) => d,
+        .call(.method { member, iface: _, subject: _, interface_arguments: _, method_arguments: _ }) => member,
+        _ => null,
+    }
+}
+
+impl Call {
+    fn read(body: *BodyIr<>, id: ExprId) -> !VerifyErr ?Self {
+        let v = BodyExprView<.body = body> { id: id }
+        v match {
+            .call(.simple { callee, arguments }) => Self { callee: target(body, callee), arguments: arguments },
+            .call(
+                .general { callee, arguments, environments, bindings: _ },
+            ) => Self { callee: target(body, callee), arguments: arguments, environments: environments, indexed: true },
+            .call(.planned { decl, has_plan: _, arguments }) => Self { callee: decl, arguments: arguments },
+            .call(
+                .dyn_call { receiver, iface: _, member, by_value: _, arguments, bindings: _ },
+            ) => Self { callee: member, receiver: receiver, arguments: arguments, indexed: true, dynamic: true },
+            .call_witness(w) => {
+                let head = extra_expr(body, w.arguments, 0usize)!;
+                let args = ExtraSlice.new(w.arguments.start + 1u32, w.arguments.len - 1u32).ok_or(VerifyErr.CfgMalformed)!;
+                Self { callee: target(body, head), witness: w.witness, arguments: args }
+            },
+            .invalid or .other(_) => return error VerifyErr.CfgMalformed,
+            _ => null,
+        }
+    }
+
+    fn count(self) -> usize = self.arguments.len_usize() / self.indexed.select(2usize, 1usize) + self.receiver.is_some().select(1usize, 0usize);
+
+    fn argument(self, body: *BodyIr<>, ordinal: usize) -> !VerifyErr ExprId {
+        var index = ordinal;
+        if self.receiver is r? do {
+            return r while index == 0usize;
+            index -= 1usize;
+        }
+        return extra_expr(body, self.arguments, index) while not self.indexed;
+        let words = body.extra_slice();
+        for j in 0usize..self.arguments.len_usize() / 2usize {
+            let flag = words[self.arguments.start_usize() + 2usize * j].*;
+            return extra_expr(body, self.arguments, 2usize * j + 1usize) while flag'bitvec[8..32].as(usize) == index;
+        }
+        error VerifyErr.CfgMalformed
+    }
+}

@@ -1,0 +1,175 @@
+{-
+    Build only same-module private call edges. Iterative Tarjan uses
+    heap-backed DFS frames so large or cyclic modules do not consume
+    verifier stack. Components are returned in callee-first order.
+-}
+use calls.Call;
+use contracts.boundary;
+use graph_kit.{Csr, Graph}
+use luna_base.DeclId;
+use luna_body_ir.{BodyIr, ExprId}
+use luna_fcu.Fcu;
+use passes.VerifyErr;
+use std.collections.HashMap;
+use std.prelude.*;
+
+struct Component {
+    members: Vec<usize>,
+    cyclic: bool,
+}
+
+struct Frame {
+    node: usize,
+    next: usize = 0usize,
+}
+
+derive Clone, Copy for Frame;
+
+struct Search {
+    low: Vec<usize> = Vec<usize>.new(),
+    number: Vec<usize> = Vec<usize>.new(),
+    pending: Vec<bool> = Vec<bool>.new(),
+    stack: Vec<usize> = Vec<usize>.new(),
+    frames: Vec<Frame> = Vec<Frame>.new(),
+    next: usize = 1usize,
+}
+
+impl Search {
+    fn visit(*self, node: usize) {
+        self.number.set(node, self.next.*);
+        self.low.set(node, self.next.*);
+        self.next.* += 1usize;
+        self.pending.set(node, true);
+        self.stack.push(node);
+        self.frames.push(Frame { node: node });
+    }
+
+    fn component(*self, graph: *Csr<>, root: usize, owners: Slice<DeclId>) -> Component {
+        var members = Vec<usize>.new();
+        while self.stack.pop() is x? do {
+            self.pending.set(x, false);
+            var i = members.len();
+            members.push(x);
+            while i > 0usize {
+                let prev = members.get(i - 1usize).unwrap();
+                break while owners[prev].*.raw_u32() < owners[x].*.raw_u32();
+                members.set(i, prev);
+                i -= 1usize;
+            }
+            members.set(i, x);
+            break while x == root;
+        }
+        var cyclic = members.len() > 1usize;
+        for j in 0usize..graph.degree(root).unwrap() {
+            cyclic = cyclic or graph.neighbor(root, j).unwrap() == root;
+        }
+        Component { members: members, cyclic: cyclic }
+    }
+}
+
+fn components(graph: *Csr<>, owners: Slice<DeclId>) -> Vec<Component> {
+    var dfs = Search {}
+    var result = Vec<Component>.new();
+    for _ in 0usize..graph.len() {
+        dfs.low.push(0usize);
+        dfs.number.push(0usize);
+        dfs.pending.push(false);
+    }
+    for root in 0usize..graph.len() {
+        continue while dfs.number.get(root).unwrap() != 0usize;
+        dfs.visit(root);
+        while dfs.frames.pop() is frame? do {
+            let v = frame.node;
+            if graph.neighbor(v, frame.next) is w? do {
+                dfs.frames.push(Frame { node: v, next: frame.next + 1usize });
+                if dfs.number.get(w).unwrap() == 0usize {
+                    dfs.visit(w);
+                } else {
+                    if dfs.pending.get(w).unwrap() {
+                        dfs.low.set(v, dfs.low.get(v).unwrap().min(dfs.number.get(w).unwrap()));
+                    }
+                }
+                continue;
+            }
+            let low = dfs.low.get(v).unwrap();
+            if low == dfs.number.get(v).unwrap() {
+                result.push(dfs.component(graph, v, owners));
+            }
+            if not dfs.frames.is_empty() {
+                let p = dfs.frames.get(dfs.frames.len() - 1usize).unwrap().node;
+                dfs.low.set(p, dfs.low.get(p).unwrap().min(low));
+            }
+        }
+    }
+    result
+}
+
+struct PrivateGroup {
+    indices: HashMap<DeclId, usize>,
+    order: Vec<Component>,
+}
+
+fn private_group(fc: *Fcu<>, bodies: Slice<BodyIr<>>) -> !VerifyErr PrivateGroup {
+    var indices = HashMap<DeclId, usize>.new();
+    var graph = Graph<DeclId, ExprId>.new();
+    var owners = Vec<DeclId>.new();
+    var module: ?u32 = null;
+    for i in 0usize..bodies.len() {
+        let id = bodies[i].owner.*;
+        return error VerifyErr.CfgMalformed while boundary(fc, id);
+        let m = fc.decls.metadata(id).ok_or(VerifyErr.CfgMalformed)!.module;
+        return error VerifyErr.CfgMalformed while module.is_some() and module != m;
+        module = m;
+        return error VerifyErr.CfgMalformed while indices.insert(id, i).is_some();
+        owners.push(id);
+        let _ = graph.add_node(id);
+    }
+    for i in 0usize..bodies.len() {
+        let body = bodies[i];
+        for j in 0usize..body.expr_count() {
+            let id = ExprId.new(j.as(u32)).unwrap();
+            let call = Call.read(body, id)!;
+            let site? = call else { continue; }
+            let callee? = site.callee else { continue; }
+            let next? = indices.get(callee) else { continue; }
+            let _ = graph.add_edge(i, next, id)! {
+                _ => return error VerifyErr.CfgMalformed,
+            }
+        }
+    }
+    let frozen = graph.csr();
+    PrivateGroup { indices: indices, order: components(frozen.ref, owners.as_slice()) }
+}
+
+test tarjan_orders_private_cycles_and_self_edges {
+    var graph = Graph<usize, u8>.new();
+    var owners = Vec<DeclId>.new();
+    for i in 0usize..7usize {
+        let _ = graph.add_node(i);
+        owners.push(DeclId.new(7u32 - i.as(u32)).unwrap());
+    }
+    let edges =
+        [
+            (0usize, 1usize),
+            (1usize, 2usize),
+            (2usize, 1usize),
+            (2usize, 3usize),
+            (3usize, 4usize),
+            (4usize, 5usize),
+            (5usize, 3usize),
+            (5usize, 6usize),
+            (6usize, 6usize),
+        ];
+    for i in 0usize..edges.len() {
+        let (a, b) = edges[i].*;
+        let _ = graph.add_edge(a, b, 0u8).unwrap();
+    }
+    let csr = graph.csr();
+    let order = components(csr.ref, owners.as_slice());
+    std.panic.assert_eq(order.len(), 4usize);
+    std.panic.assert(order[0usize].cyclic.*);
+    std.panic.assert_eq(order[1usize].members.len(), 3usize);
+    std.panic.assert_eq(order[1usize].members.get(0usize).unwrap(), 5usize);
+    std.panic.assert_eq(order[2usize].members.len(), 2usize);
+    std.panic.assert(not order[3usize].cyclic.*);
+}
