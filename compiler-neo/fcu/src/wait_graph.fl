@@ -6,10 +6,11 @@
 -}
 use anal_unit.AnalUnit;
 use luna_base.{CompilerDiag, DiagCode, DiagSpan}
+use ready.Scheduler;
 use slot.{QueryErr, UnitSlot, UnitTable, decode, epoch, owner, state}
 use source_map.FileId;
 use std.prelude.*;
-use std.sync.{Condvar, Mutex}
+use std.sync.Mutex;
 
 struct Blocked {
     tid: u8,
@@ -19,7 +20,6 @@ struct Blocked {
 
 pub struct WaitGraph {
     lock: Mutex<u8>,
-    ready: Condvar,
     blocked: Vec<Blocked>,
     cycles: Vec<Vec<AnalUnit>>,
     emitted: usize = 0usize,
@@ -41,12 +41,12 @@ fn rotate(path: *Vec<AnalUnit>) -> Vec<AnalUnit> {
 
 impl WaitGraph {
     pub fn new() -> Self {
-        Self { lock: Mutex<u8>.new(0u8), ready: Condvar.new(), blocked: Vec<Blocked>.new(), cycles: Vec<Vec<AnalUnit>>.new() }
+        Self { lock: Mutex<u8>.new(0u8), blocked: Vec<Blocked>.new(), cycles: Vec<Vec<AnalUnit>>.new() }
     }
 
-    fn wake(*self) {
+    fn wake(*self, slot: *UnitSlot) {
         let guard = self.lock.lock();
-        self.ready.notify_all();
+        slot.ready.notify_all();
     }
 
     fn locate(*self, tid: u8) -> ?usize {
@@ -88,19 +88,37 @@ impl WaitGraph {
             let slot = units.lookup(path.get(i).unwrap()).unwrap();
             let word = slot.load();
             slot.word.store(state(3u3, epoch(word), 0u32), .release);
+            slot.ready.notify_all();
         }
         self.cycles.push(path);
-        self.ready.notify_all();
     }
 
-    fn wait(*self, units: *UnitTable, tid: u8, stack: Slice<AnalUnit>, target: AnalUnit, slot: *UnitSlot, word: u64) -> !QueryErr void {
-        let waiting = self.subscribe(units, tid, stack, target, slot, word)!;
-        return while not waiting;
+    fn prompt(*self, units: *UnitTable) {
+        let guard = self.lock.lock();
+        for i in 0usize..self.blocked.len() {
+            let slot? = units.lookup(self.blocked[i].wanted.*) else { continue; }
+            if slot.status() == .in_progress {
+                slot.ready.notify_one();
+                return;
+            }
+        }
+    }
 
-        -- Publication between subscription and parking is seen by the
-        -- predicate after reacquiring the same condition-variable lock.
-        let held = self.ready.wait_while(self.lock.lock(), |_lock| slot.status() == .in_progress);
+    fn wait(
+        *self,
+        units: *UnitTable,
+        tid: u8,
+        stack: Slice<AnalUnit>,
+        target: AnalUnit,
+        slot: *UnitSlot,
+        word: u64,
+        scheduler: *Scheduler,
+    ) -> !QueryErr bool {
+        let waiting = self.subscribe(units, tid, stack, target, slot, word)!;
+        return false while not waiting;
+        let held = slot.ready.wait_while(self.lock.lock(), |_lock| slot.status() == .in_progress and not scheduler.has_work());
         let _ = self.blocked.swap_remove(self.locate(tid).unwrap());
+        slot.status() == .in_progress
     }
 
     fn subscribe(*self, units: *UnitTable, tid: u8, stack: Slice<AnalUnit>, target: AnalUnit, slot: *UnitSlot, word: u64) -> !QueryErr bool {

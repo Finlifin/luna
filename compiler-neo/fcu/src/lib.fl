@@ -31,3 +31,4 @@ pub use flimg_body.MappedBody;
 pub use impl_index.{BLANKET, FrozenImplIndex, ImplEntry, ImplIndexBuilder, ImplPhase, ImplRequirement, NAMED}
 use concurrency_tests;
 use relocation_tests;
+pub use ready.ReadyRoot;

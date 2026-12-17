@@ -142,6 +142,7 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
         *self,
         unit: AnalUnit,
         compute: %c fn(*PerThread<fcu>, AnalUnit) -> !QueryErr UnitResult,
+        .claim_only: bool = false,
     ) -> !QueryErr UnitResult where c: Type.vars.Closure {
         return error QueryErr.InvalidUnit while unit.kind >= 24u16 or self.tid.* >= 128u8;
         let slot = fcu.units.at(unit);
@@ -160,7 +161,12 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
                 .done if fcu.deps.maybe_dirty(unit) => {
                     let _ = slot.reset_if(observed);
                 },
-                .in_progress => fcu.wait_graph.wait(fcu.units, self.tid.*, self.stack.as_slice(), unit, slot, observed)!,
+                .in_progress if claim_only => return error QueryErr.Busy,
+                .in_progress => {
+                    if (fcu.wait_graph.wait(fcu.units, self.tid.*, self.stack.as_slice(), unit, slot, observed, fcu.scheduler)!) {
+                        let _ = self.run_ready();
+                    }
+                },
                 _ => return slot.result(observed),
             }
         }

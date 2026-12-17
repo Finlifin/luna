@@ -1,0 +1,104 @@
+{-
+    Ready roots have their dependency observations already available.
+    They can read and publish declaration products, but receive no
+    query stack that could wait on the work they interrupted. Workers
+    prefer their own lane and steal from peers only if it is empty.
+-}
+use anal_unit.{AnalUnit, AnalUnitKind}
+use decl_table.DenseDeclTable;
+use dep_graph.Observation;
+use fcu.{Fcu, PerThread}
+use slot.{QueryErr, UnitResult}
+use std.collections.VecDeque;
+use std.mem.Allocator;
+use std.prelude.*;
+use std.sync.{AtomicUsize, Mutex, Send}
+
+pub struct ReadyRoot {
+    pub unit: AnalUnit,
+    pub inputs: Vec<Observation>,
+    pub compute: fn(*DenseDeclTable, AnalUnit) -> !QueryErr UnitResult,
+}
+
+-- Owned observations and a noncapturing function can move between workers.
+impl Send for ReadyRoot {}
+
+struct Scheduler {
+    lanes: Vec<Mutex<VecDeque<ReadyRoot>>>,
+    pending: AtomicUsize,
+}
+
+impl Scheduler {
+    fn new() -> Self {
+        var lanes = Vec<Mutex<VecDeque<ReadyRoot>>>.with_capacity(128usize);
+        for _ in 0usize..128usize {
+            lanes.push(Mutex<VecDeque<ReadyRoot>>.new(VecDeque<ReadyRoot>.new()));
+        }
+        Self { lanes: lanes, pending: AtomicUsize.new(0usize) }
+    }
+
+    fn has_work(*self) -> bool = self.pending.load(.acquire) != 0usize;
+
+    fn take(*self, tid: u8) -> ?ReadyRoot {
+        return null while not self.has_work();
+        for i in 0usize..128usize {
+            let guard = self.lanes[(tid.as(usize) + i) % 128usize].lock();
+            let selection = if i == 0usize { guard.as_ptr().pop_back() } else { guard.as_ptr().pop_front() }
+            let job? = selection else { continue; }
+            let _ = self.pending.fetch_sub(1usize, .acq_rel);
+            return job;
+        }
+        null
+    }
+
+    fn push(*self, tid: u8, job: ReadyRoot) {
+        let guard = self.lanes[tid.as(usize)].lock();
+        guard.as_ptr().push_back(job);
+        let _ = self.pending.fetch_add(1usize, .release);
+    }
+}
+
+impl:enqueue Fcu<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
+    pub fn schedule_root(*self, lane: u8, job: ReadyRoot) -> !QueryErr void
+    where
+        outcomes
+            modify(self, job'cell)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and connect(job'cell, self)
+                and kill(self.scheduler, .heap, .external)
+                and system(),
+    {
+        return error QueryErr.InvalidUnit while lane >= 128u8;
+        let kind? = AnalUnitKind.from_code(job.unit.kind) else { return error QueryErr.InvalidUnit; }
+        return error QueryErr.InvalidUnit while not (kind matches .fn_body or .fn_verify or .codegen_unit);
+        self.scheduler.push(lane, job);
+        self.wait_graph.prompt(self.units);
+    }
+}
+
+impl:stealing PerThread<fcu> where quote fcu: *Fcu {
+    -- Never wait on a stolen root. The winner owns the same single-flight
+    -- guard as an ordinary request. Finish restores the paused stack
+    -- without recording the root as a dependency of its host.
+    pub fn run_ready(*self) -> bool
+    where
+        outcomes modify(self) and read(.heap, .external) and write(.heap, .external) and kill(self.scratch(), .heap, .external) and system(),
+    {
+        return false while self.tid.* >= 128u8;
+        let job? = fcu.scheduler.take(self.tid.*) else { return false; }
+        let ReadyRoot { unit, inputs, compute } = job;
+        let _ =
+            self
+                .dispatch(
+                    unit,
+                    |worker, item|
+                        do {
+                            worker.observed.extend_from_slice(inputs.as_slice());
+                            compute(fcu.decls, item)
+                        },
+                    .claim_only = true,
+                );
+        true
+    }
+}

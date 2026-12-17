@@ -10,7 +10,7 @@ use luna_base.Digest128;
 use ordered_map.OrderedMap;
 use std.mem.Box;
 use std.prelude.*;
-use std.sync.{AtomicU64, RwLock}
+use std.sync.{AtomicU64, Condvar, RwLock}
 
 pub enum UnitState {
     unstarted,
@@ -64,12 +64,13 @@ fn decode(word: u64) -> UnitState {
 }
 
 pub struct UnitSlot {
+    ready: Condvar,
     word: AtomicU64,
     digest: Digest128,
 }
 
 impl UnitSlot {
-    fn new() -> Self = Self { word: AtomicU64.new(0u64), digest: Digest128.ZERO }
+    fn new() -> Self = Self { ready: Condvar.new(), word: AtomicU64.new(0u64), digest: Digest128.ZERO }
     fn load(*self) -> u64 = self.word.load(.acquire);
     pub fn status(*self) -> UnitState = decode(self.load());
     pub fn generation(*self) -> u32 = epoch(self.load());
@@ -181,7 +182,7 @@ impl InFlightGuard<fcu> where quote fcu: *Fcu {
             slot.word.compare_exchange(old, final_word, .acq_rel, .acquire) match {
                 _! => {
                     if waiter(old) {
-                        fcu.wait_graph.wake();
+                        fcu.wait_graph.wake(slot);
                     }
                     return true;
                 },
