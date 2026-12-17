@@ -1,0 +1,7 @@
+effect ask(x: u32) -> u32;
+
+pub fn forward(v: u32) -> u32 {
+    ask(v)# {
+        ask(x) => x,
+    }
+}

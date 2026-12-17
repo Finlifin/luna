@@ -115,8 +115,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         self.check(id, required)
     }
 
-    fn request(*self, n: HirNode, call: HirNode, op: Operation) -> !ElabErr ExprId {
-        let slot = self.slot_for(op.id)!;
+    fn request(*self, n: HirNode, call: HirNode, op: Operation, slot: u32) -> !ElabErr ExprId {
         return error ElabErr.InvalidCall while slot > 0x00ff_ffffu32;
         let count = op.count - op.catch_index.is_some().select(1usize, 0usize);
         return error ElabErr.InvalidCall while call.children.len_usize() != count + 1usize;
@@ -137,19 +136,21 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         self.packet(n, RawOp.EFFECT_REQUEST, .word(slot * 256u32 + op.abi), words.as_slice(), out)
     }
 
+    fn called_operation(*self, source: HirNodeId) -> !ElabErr ?Operation {
+        return null while self.kind(source) != .call;
+        let head = self.child(self.node(source), 0usize)!;
+        let name = self.node(head).name.unwrap_or(SymId.EMPTY);
+        return null while self.local(name).is_some();
+        let d? = sigs.reference(fc, self.input.*, head, name) else { return null; }
+        let owner? = self.input.*.owner(d) else { return null; }
+        return null while owner.item_tag != .effect_def;
+        self.operation(d)!
+    }
+
     fn effect_request(*self, n: HirNode) -> !ElabErr ExprId {
         let source = self.child(n, 0usize)!;
-        if self.kind(source) == .call {
-            let call = self.node(source);
-            let head = self.child(call, 0usize)!;
-            let name = self.node(head).name.unwrap_or(SymId.EMPTY);
-            if sigs.reference(fc, self.input.*, head, name) is d? do {
-                if self.input.*.owner(d) is owner? do {
-                    if owner.item_tag == .effect_def {
-                        return self.request(n, call, self.operation(d)!);
-                    }
-                }
-            }
+        if self.called_operation(source)! is op? do {
+            return self.request(n, self.node(source), op, self.slot_for(op.id)!);
         }
         let value = self.check(source, null)!;
         let row = self.value_type(value);
@@ -189,8 +190,22 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         self.unit.*.slots.truncate(mark);
     }
 
+    fn handled_computation(*self, source: HirNodeId) -> !ElabErr ExprId {
+        let op? = self.called_operation(source)! else { return self.check(source, null)!; }
+
+        -- An immediately handled operation introduces a singleton row.
+        -- Only the request targets its slot. Arm expressions still see
+        -- the surrounding handler environment.
+        let call = self.node(source);
+        let value = self.request(call, call, op, 0u32)!;
+        let result = self.value_type(value);
+        let row = TypeRef { core: fc.pool.effect_result(result.core, op.id, Slice<TermId>.empty()), env: result.env }
+        let packet = [BodyOperand.word(1u32), BodyOperand.decl(op.id), BodyOperand.word(0u32)];
+        self.packet(call, RawOp.EFFECT_COMPUTATION, .expr(value), packet.as_slice(), row)
+    }
+
     fn handler(*self, n: HirNode) -> !ElabErr ExprId {
-        let value = self.check(self.child(n, 0usize)!, null)!;
+        let value = self.handled_computation(self.child(n, 0usize)!)!;
         let row = self.value_type(value);
         let slots = self.operations(row)!;
         let result = self.operand_type(row).unwrap();

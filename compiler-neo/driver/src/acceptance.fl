@@ -114,6 +114,22 @@ test verified_codegen_is_demand_driven_and_stable_across_workers {
     std.panic.assert(entry.as_str().contains("(effect_request ") and not entry.as_str().contains("(env-abi pointer_slots)"));
 }
 
+test an_immediate_request_reaches_the_iir_inliner {
+    for level in 0u8..4u8 {
+        var opts = SessionOptions.default_options();
+        opts.opt_level = level;
+        var engine = DriverEngine<>.new(opts);
+        let dump = engine.execute(.dump_cmd(.iir), "compiler-neo/driver/fixtures/wave4/handler.fl").unwrap();
+        std.panic.assert_eq(dump.exit_code, 0i32);
+        let (before, after) = dump.payload.as_str().split_once("(after ").unwrap();
+        std.panic.assert(before.contains("(effect_request ") and before.contains("(effect_handle "));
+        std.panic.assert_eq(after.contains("(effect_handle "), level == 0u8);
+        if level != 0u8 {
+            std.panic.assert(after.contains("(inputs 0) (aux 1)"));
+        }
+    }
+}
+
 test mounted_certificate_matches_cold_cleanup_and_scalar_facts {
     let stamp = std.time.SystemTime.now().duration_since(std.time.UNIX_EPOCH).unwrap().subsec_nanos();
     let dir = std.fmt.format("/tmp/luna-neo-certificate-{}-{}", std.process.id(), stamp);

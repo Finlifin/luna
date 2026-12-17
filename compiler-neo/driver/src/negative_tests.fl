@@ -30,6 +30,14 @@ test pointer_read_requires_a_declared_footprint {
     repair(7301u16, "pub fn peek(p:*u32) -> u32 where outcomes empty() { p.* }", "pub fn peek(p:*u32) -> u32 where outcomes read(p) { p.* }");
 }
 
+test immediate_handler_arm_requests_use_the_outer_row {
+    repair(
+        5102u16,
+        "effect ask(x: u32) -> u32; pub fn entry(v: u32) -> u32 { ask(v)# { ask(x) => ask(x)#, } }",
+        "effect ask(x: u32) -> u32; pub fn entry(v: u32) -> #ask u32 { ask(v)# { ask(x) => ask(x)#, } }",
+    );
+}
+
 test possible_kill_across_a_join_invalidates_only_overlapping_views {
     repair(
         7302u16,
