@@ -615,35 +615,41 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
         let base = program.decls.len() - program.requests.len();
         d.subject match {
             id? => {
-                d.strategy match {
-                    start? => {
-                        var at = start;
-                        let strategy = identifier(files[d.owner].input(), at.ref);
-                        subject.push_str(strategy);
-                        method = fl3.generator(strategy);
-                        specialization.push(fl3.specialization(program.scope, files, packages, id));
-                        arguments = fl3.arguments(program.scope, files, packages, id);
-                    },
-                    null => {
-                        let source = if instance.function.* >= base {
-                            program.requests[instance.function.* - base].source.*
-                        } else {
-                            instance.function.*
-                        }
-                        let original = program.decls[source].*;
-                        let pattern = original.subject.unwrap();
-                        let header: ?usize = if program.scope.open_definition(pattern) {
-                            let inner = original.clause.unwrap();
-                            program.scope.headers[inner].parent.* match {
-                                parent? => parent,
-                                null => inner,
+                if d.is_default {
+                    let name = program.scope.interfaces[d.interface.unwrap()].name.as_str();
+                    subject.push_str(name);
+                    method = fl3.trait_owner(name);
+                } else {
+                    d.strategy match {
+                        start? => {
+                            var at = start;
+                            let strategy = identifier(files[d.owner].input(), at.ref);
+                            subject.push_str(strategy);
+                            method = fl3.generator(strategy);
+                            specialization.push(fl3.specialization(program.scope, files, packages, id));
+                            arguments = fl3.arguments(program.scope, files, packages, id);
+                        },
+                        null => {
+                            let source = if instance.function.* >= base {
+                                program.requests[instance.function.* - base].source.*
+                            } else {
+                                instance.function.*
                             }
-                        } else {
-                            null
-                        }
-                        method = fl3.implementation(program.scope, files, packages, pattern, d.interface, header);
-                        subject.push_str(program.scope.declaration(id).name.as_str());
-                    },
+                            let original = program.decls[source].*;
+                            let pattern = original.subject.unwrap();
+                            let header: ?usize = if program.scope.open_definition(pattern) {
+                                let inner = original.clause.unwrap();
+                                program.scope.headers[inner].parent.* match {
+                                    parent? => parent,
+                                    null => inner,
+                                }
+                            } else {
+                                null
+                            }
+                            method = fl3.implementation(program.scope, files, packages, pattern, d.interface, header);
+                            subject.push_str(program.scope.declaration(id).name.as_str());
+                        },
+                    }
                 }
             },
             null => {},
@@ -713,6 +719,7 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
         let (symbol, digest) =
             fl3
                 .function(
+                    fl3.choices(program, files, packages, instance.function.*),
                     slot,
                     carriers.as_slice(),
                     pkg.name.as_str(),
@@ -726,7 +733,7 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
                     errors,
                     method,
                     subject.as_str(),
-                    d.strategy.is_some(),
+                    d.strategy.is_some() or d.is_default,
                     specialization.as_slice(),
                     arguments.as_str(),
                 );

@@ -663,6 +663,15 @@ def quote_effect(bound, body="b.* = 17;", helper=""):
     )
 
 
+TRAIT_DEFAULT = """trait Read {
+    fn get(*self) -> i32;
+    fn twice(*self) -> i32 { self.get() + self.get() }
+}
+struct A { n: i32 }
+impl Read for A { fn get(*self) -> i32 { self.n.* } }
+fn main() -> i32 { let a = A { n: 21 }; a.twice() }
+"""
+
 CASES = {
     "value_spec_read": (SPEC_VIEW.replace("value_view(*self)", "value_view(self)").replace("self.n'refcell", "self.n'cell"), 42),
     "value_spec_sibling": (SPEC_VIEW.replace("value_view(*self)", "value_view(self)").replace("self.n'refcell", "self.n'cell").replace("self.n.*", "self.m.*"), None),
@@ -1395,6 +1404,23 @@ fn main() -> i32 { take(42, .flag = false) }
     "ct_post_multiple": (ensured("is_integer", "i32").replace(", {", ", ensures Type.predicates.is_unsigned(R), {"), None),
     "ct_text_staged": (staged_clause("pure comptime fn Choose() -> Type where k: str { let v = k; i32 }", 'Choose<"a">()'), 42),
     "ct_text_bool": (staged_clause("pure comptime fn Choose() -> Type where b: bool { if b { i32 } else { bool } }", "Choose<true>()"), 42),
+    "trait_default_static": ("trait Read { fn answer() -> i32 = 42; } struct A {} impl Read for A {} fn main() -> i32 { A.answer() }", 42),
+    "trait_default_generic_impl": ("trait Read { fn get(*self) -> i32 = 42; } struct A where T { n: T } impl Read for A<T> where T {} fn main() -> i32 { let a = A<bool> { n: true }; a.get() }", 42),
+    "trait_default_lexical": (TRAIT_DEFAULT.replace("fn main()", "impl A { fn get(*self) -> i32 { 1 } } fn main()"), 42),
+    "trait_default_generic": (
+        "trait Pick { fn pick(self, x: T) -> T where T = x; } struct A {} impl Pick for A {} fn main() -> i32 { let a = A {}; a.pick(42) }", 42),
+    "trait_default_associated": (
+        "trait Pick { assoc Out: Type; fn pick(self, x: Out) -> Out { x } } struct A {} impl Pick for A { assoc Out: Type = i32; } fn main() -> i32 { let a = A {}; a.pick(42) }", 42),
+    "trait_default_inherited": (TRAIT_DEFAULT.replace("    fn twice", "} trait Twice :- Read { fn twice").replace("fn main()", "impl Twice for A {} fn main()"), 42),
+    "trait_default_two_calls": (TRAIT_DEFAULT.replace("a.twice()", "a.twice() + a.twice()"), 84),
+    "trait_default_two_types": (TRAIT_DEFAULT.replace("fn main()", "struct B {} impl Read for B { fn get(*self) -> i32 { 1 } } fn main()").replace("a.twice()", "let b = B {}; a.twice() + b.twice()"), 44),
+    "trait_default_basic": (TRAIT_DEFAULT, 42),
+    "trait_default_override": (TRAIT_DEFAULT.replace("self.n.* } }", "self.n.* } fn twice(*self) -> i32 { 9 } }"), 9),
+    "trait_default_required": (TRAIT_DEFAULT.replace("fn get(*self) -> i32 { self.n.* }", ""), None),
+    "trait_default_field": (TRAIT_DEFAULT.replace("self.get() + self.get()", "self.n.*"), None),
+    "trait_default_unused": (TRAIT_DEFAULT.split("struct A")[0].replace("self.get() + self.get()", "self.missing()"), None),
+    "trait_default_short": (TRAIT_DEFAULT.replace("{ self.get() + self.get() }", "= self.get() + self.get();"), 42),
+    "trait_default_bound": (TRAIT_DEFAULT.replace("fn main()", "fn read(r: T) -> i32 where T :- Read { r.twice() } fn main()").replace("a.twice()", "read(a)"), 42),
     "ct_text_clause": ('fn key() -> str where k: str { k } fn main() -> i32 { let s = key<"é">(); 42 }', 42),
     "ct_text_default": ('fn get() -> i32 where .k: str = "a" { 21 } fn main() -> i32 { get() + get<.k = "b">() }', 42),
     "ct_text_wrong": ('fn get() -> i32 where k: str { 42 } fn main() -> i32 { get<false>() }', None),

@@ -1502,6 +1502,17 @@ impl Namespace {
         id
     }
 
+    -- Check a default method once against the declaring trait, even
+    -- when no implementation currently needs its body.
+    fn trait_binder(*self, api: usize, pos: usize) -> usize {
+        let interface = self.interfaces[api];
+        let contract = TypeUse.simple(interface.name.as_str(), pos);
+        let header = self.callable_binder(interface.owner.*);
+        self.headers[header].params.push(Parameter { name: String.from_str("Self"), pos: pos, domain: .type_value, carrier: null, fallback: null });
+        self.requirements.push(Requirement { projection: null, member: null, header: header, slot: 0usize, contract: contract });
+        header
+    }
+
     fn rigid_type(*self, s: Input, owner: usize, pos: usize) -> ValueType {
         let id = self.headers.len();
         let params = Vec<Parameter>.new();

@@ -1,5 +1,6 @@
 use body.{IntegerKind, ValueType}
 use crypto_hash.Sha256;
+use frontend.Program;
 use lexer.identifier;
 use manifest.Package;
 use mono;
@@ -112,6 +113,7 @@ fn declaration(
     name: str,
     kind: u8,
     .parent: ?usize = null,
+    .interface: ?usize = null,
 ) {
     let file = files[owner];
     let package = packages[file.unit.*];
@@ -143,6 +145,14 @@ fn declaration(
             byte(h, 1u8);
             byte(h, if decl.record.* { 3u8 } else { 4u8 });
             canonical_text(h, decl.name.as_str());
+        },
+        null => {},
+    }
+    interface match {
+        id? => {
+            byte(h, 1u8);
+            byte(h, 7u8);
+            canonical_text(h, scope.interfaces[id].name.as_str());
         },
         null => {},
     }
@@ -552,6 +562,8 @@ pub fn implementation(scope: *Namespace, files: Slice<Source>, packages: Slice<P
     node("impl", [atom("<impl>"), h.finalize(), origin, atom("\0"), unit("anonymous"), params, clauses])
 }
 
+pub fn trait_owner(name: str) -> Digest = node("type", [atom(name), atom("\x{07}")]);
+
 -- Generated methods belong to the strategy declaration. Their Self
 -- specialization is a type argument, independent of the strategy name.
 pub fn generator(name: str) -> Digest = node("type", [atom(name), atom("\x{10}")]);
@@ -701,7 +713,35 @@ pub fn evidence(scope: *Namespace, files: Slice<Source>, packages: Slice<Package
     (node("effects", [row.finalize()]), hidden)
 }
 
+-- Trait dispatch contributes to the caller's physical identity even
+-- though the selected body has its own separately mangled symbol.
+pub fn choices(program: *Program, files: Slice<Source>, packages: Slice<Package>, function_id: usize) -> Digest {
+    let h = Sha256.new();
+    h.update_str("FLURRY_DISPATCH_HASH_V1");
+    var empty = true;
+    let ops = program.bodies[function_id].ops;
+    let base = program.decls.len() - program.requests.len();
+    for i in 0usize..ops.len() {
+        let .call(target, _, _, _, _) = ops[i].* else { continue; }
+        let d = program.decls[target].*;
+        continue while not d.is_default;
+        let api = d.interface.unwrap();
+        var p = d.start;
+        let name = identifier(files[d.owner].input(), p.ref);
+        empty = false;
+        h.update_str("TRAIT_CALL");
+        declaration(h.ref, program.scope, files, packages, d.owner, program.scope.interfaces[api].name.as_str(), 7u8);
+        declaration(h.ref, program.scope, files, packages, d.owner, name, 1u8, .interface = api);
+        let args = program.requests[target - base].inputs;
+        for j in 0usize..args.len() {
+            argument_term(h.ref, program.scope, files, packages, args[j].*);
+        }
+    }
+    if empty { unit("choices") } else { node("choices", [h.finalize()]) }
+}
+
 fn contract(
+    dispatch: Digest,
     effects: Digest,
     env: Digest,
     hidden: Digest,
@@ -756,7 +796,7 @@ fn contract(
         hash.update(specialization[i].as_slice());
     }
     let args = hash.finalize();
-    let root = node("link", [target, if method.is_some() { unit("method") } else { unit("fn") }, owner, args, call, unit("choices")]);
+    let root = node("link", [target, if method.is_some() { unit("method") } else { unit("fn") }, owner, args, call, dispatch]);
     link_digest(root)
 }
 
@@ -818,6 +858,7 @@ fn suffix(out: *String, digest: Digest) {
 }
 
 pub fn function(
+    dispatch: Digest,
     slot: ?Tuple<Digest, Digest>,
     carriers: Slice<Argument>,
     pkg: str,
@@ -863,6 +904,7 @@ pub fn function(
     }
     let digest =
         contract(
+            dispatch,
             effects,
             env.finalize(),
             hidden.finalize(),

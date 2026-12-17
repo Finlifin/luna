@@ -11,6 +11,7 @@ use staging;
 use std.prelude.*;
 
 pub struct Declaration {
+    is_default: bool,
     captures: usize,
     c_abi: bool,
     imported: bool,
@@ -243,6 +244,8 @@ fn prepare_default(
 }
 
 struct Signature {
+    default_target: ?usize,
+    default_header: ?usize,
     imported: bool,
     cases: ?Tuple<usize, usize>,
     row: ?TypeUse,
@@ -388,7 +391,10 @@ fn verify_contracts(
         for i in 0usize..instances.len() {
             let instance = instances[i].*;
             continue while instance.interface != id;
-            var provided = 0usize;
+            let provided = Vec<bool>.new();
+            for j in 0usize..requirements.len() {
+                provided.push(false);
+            }
             for k in 0usize..functions.len() {
                 continue while functions[k].implementation.* != i;
                 let sig = signatures[functions[k].signature.*];
@@ -425,10 +431,14 @@ fn verify_contracts(
                         source.reject(actual.start, "incompatible trait parameter");
                     }
                 }
-                provided += 1usize;
+                provided[index].* = true;
             }
-            if provided != requirements.len() {
-                s.reject(requirements[0usize].start.*, "missing required trait method");
+            for j in 0usize..requirements.len() {
+                continue while provided[j].*;
+                let req = requirements[j];
+                let target? = req.default_target.* else { s.reject(req.start.*, "missing required trait method"); }
+                let name = scope.interfaces[id].members[j].as_str();
+                scope.register_method(instance.clause, id, files, owner, instance.subject, name, req.access.*, req.receiver.*, target, req.start.*);
             }
         }
     }
@@ -969,6 +979,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 null => null,
             }
             let quote_effects = Vec<usize>.new();
+            var method_clause: ?usize = null;
             var cases: ?Tuple<usize, usize> = null;
             var effect_bound: ?u32 = null;
             if not is_test and take(s, p.ref, "where") {
@@ -977,6 +988,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 }
                 var peek = p;
                 if not take(s, peek.ref, "outcomes") {
+                    method_clause = p;
                     let (head, end) = scope.clauses(s, p, owner, .parent = clause, .defaults = not nested, .function = true);
                     clause = head;
                     p = end;
@@ -1048,18 +1060,19 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                     effect_bound = mask;
                 }
             }
-            let shorthand = not is_test and contract.is_none() and take(s, p.ref, "=");
+            let shorthand = not is_test and take(s, p.ref, "=");
             let imported = not nested and not is_test and not shorthand and take(s, p.ref, ";");
-            if contract.is_some() {
-                expect(s, p.ref, ";");
-            } else if not shorthand and not imported {
+            let required = contract.is_some() and not shorthand and take(s, p.ref, ";");
+            if not required and not shorthand and not imported {
                 expect(s, p.ref, "{");
             }
             let count = names.len() - first;
             if count > 4294967295usize {
                 s.reject(p, "too many parameters");
             }
-            let signature = Signature {
+            var signature = Signature {
+                default_target: null,
+                default_header: null,
                 imported: imported,
                 cases: cases,
                 row: row,
@@ -1089,13 +1102,27 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                         s.reject(start, "duplicate trait method");
                     }
                     scope.interfaces[id].members.push(String.from_str(name));
+                    if not required {
+                        -- Keep the public method clause independent of Self.
+                        -- The body has a second binder with Self in slot zero.
+                        let parent = scope.trait_binder(id, start);
+                        signature.default_header = method_clause match {
+                            pos? => {
+                                let (header, _) = scope.clauses(s, pos, owner, .parent = parent, .function = true);
+                                header
+                            },
+                            null => parent,
+                        }
+                        signature.default_target = functions.len();
+                        functions.push(FunctionSource { default_of: id, signature: members.len(), implementation: null });
+                    }
                     members.push(signature);
-                    continue;
+                    continue while required;
                 },
                 null => {
                     strategy match {
                         id? => derivations.method(id, signatures.len()),
-                        null => functions.push(FunctionSource { signature: signatures.len(), implementation: implementation }),
+                        null => functions.push(FunctionSource { default_of: null, signature: signatures.len(), implementation: implementation }),
                     }
                     signatures.push(signature);
                 },
@@ -1293,11 +1320,36 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
     let parameters = Vec<Parameter>.new();
     let decls = Vec<Declaration>.new();
     for i in 0usize..functions.len() {
-        let sig = signatures[functions[i].signature.*];
+        let source = functions[i].*;
+        let sig = source.default_of match {
+            api? => contracts[api][source.signature],
+            null => signatures[source.signature],
+        }
         var clause = sig.clause.*;
+        var rigid: ?ValueType = null;
+        source.default_of match {
+            api? => {
+                let header = sig.default_header.*.unwrap();
+                clause = header;
+                let parent = scope.headers[header].parent.* match {
+                    index? => index,
+                    null => header,
+                }
+                rigid = ValueType.variable(parent, 0usize);
+                let input = files[sig.owner.*].input();
+                for j in sig.first.*..sig.first.* + sig.count.* {
+                    scope.items.qualify(input, api, types[j]);
+                }
+                sig.result match {
+                    output? => scope.items.qualify(input, api, output),
+                    null => {},
+                }
+            },
+            null => {},
+        }
         var strategy: ?usize = null;
         var subject: ?usize = null;
-        var interface: ?usize = null;
+        var interface = source.default_of;
         functions[i].implementation.* match {
             index? => {
                 let s = files[sig.owner.*].input();
@@ -1327,7 +1379,8 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
             },
             null => {},
         }
-        let variables = scope.variables(sig.clause.*);
+        let binder = if rigid.is_some() { clause } else { sig.clause.* }
+        let variables = scope.variables(binder);
         let first = params.len();
         let indices = Vec<IndexInput>.new();
         let captures = Vec<?usize>.new();
@@ -1335,7 +1388,10 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
         for j in sig.first.*..sig.first.* + sig.count.* {
             capture_inputs(s, types[j], sig.owner.*, scope.ref, clause.ref, names.as_slice(), sig.first.*, indices.as_slice(), captures.as_slice());
             captures.push(null);
-            let ty = types[j].resolve_in(scope.ref, files, sig.owner.*, sig.clause.*, variables.as_slice(), subject);
+            let ty = rigid match {
+                t? => types[j].contract_type(scope.ref, files, sig.owner.*, t, binder, variables.as_slice()),
+                null => types[j].resolve_in(scope.ref, files, sig.owner.*, binder, variables.as_slice(), subject),
+            }
             indices.push(IndexInput { name: names[j].name.*, ty: ty });
         }
         sig.result match {
@@ -1360,7 +1416,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                         ty,
                         pending.as_slice(),
                         names[j].effects.*,
-                        sig.clause.*,
+                        binder,
                         variables.as_slice(),
                         subject,
                         indices.as_slice(),
@@ -1401,8 +1457,8 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
         var logical = 0usize;
         for j in 0usize..variables.len() {
             let .variable(_, _, .pointer(_)) = variables[j].* else { continue; }
-            let (pos, ty) = scope.value_slot(sig.clause.*.unwrap(), j).unwrap();
-            let head = if sig.quote_effects.is_empty() { 0usize } else { sig.quote_effects[j].* }
+            let (pos, ty) = scope.value_slot(binder.unwrap(), j).unwrap();
+            let head = if sig.quote_effects.is_empty() { 0usize } else { sig.quote_effects[j - rigid.is_some().as(usize)].* }
             let effects =
                 paths
                     .bind_effects(
@@ -1412,7 +1468,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                         ty,
                         pending.as_slice(),
                         head,
-                        sig.clause.*,
+                        binder,
                         variables.as_slice(),
                         subject,
                         indices.as_slice(),
@@ -1422,7 +1478,11 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
             logical += 1usize;
         }
         let result = sig.result match {
-            ty? => ty.resolve_in(scope.ref, files, sig.owner.*, sig.clause.*, variables.as_slice(), subject),
+            ty? =>
+                rigid match {
+                    t? => ty.contract_type(scope.ref, files, sig.owner.*, t, binder, variables.as_slice()),
+                    null => ty.resolve_in(scope.ref, files, sig.owner.*, binder, variables.as_slice(), subject),
+                },
             null => ValueType.unit,
         }
         let view = paths.bind_returns(scope.ref, files, sig, indices.as_slice(), variables.as_slice(), subject);
@@ -1451,6 +1511,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
         decls
             .push(
                 Declaration {
+                    is_default: rigid.is_some(),
                     cases: sig.cases.*,
                     row: sig.row match {
                         row? => EffectSlot.bind(scope.ref, files, sig.owner.*, sig.clause.*, variables.as_slice(), subject, row),
@@ -1516,6 +1577,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 let slot = scope.effect_slots[arm.slot.*];
                 var callback = original;
                 callback.handler = true;
+                callback.is_default = false;
                 callback.captures = 0usize;
                 callback.row = null;
                 callback.first = params.len();
@@ -1560,6 +1622,10 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 concrete.first = params.len();
                 concrete.logical = 0usize;
                 let s = files[original.owner].input();
+                if original.is_default {
+                    let .type_value(.nominal(id)) = env[0usize].* else { s.reject(original.start, "expected nominal Self"); }
+                    concrete.subject = id;
+                }
                 original.subject match {
                     id? => {
                         let .nominal(index)? = scope.substitute(files, .nominal(id), bindings.as_slice()) else {
@@ -1625,7 +1691,11 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                     concrete.count += 1usize;
                 }
                 let result? = scope.substitute(files, original.result, bindings.as_slice()) else { s.reject(original.start, "unresolved result"); }
-                let sig = signatures[functions[request.source.*].signature.*];
+                let source = functions[request.source.*].*;
+                let sig = source.default_of match {
+                    api? => contracts[api][source.signature],
+                    null => signatures[source.signature],
+                }
                 if original.explicit_view {
                     concrete.view = paths.bind_returns(scope.ref, files, sig, indices.as_slice(), env.as_slice(), concrete.subject);
                 }
@@ -2584,6 +2654,11 @@ impl Resolver {
     }
 
     fn method_inputs(*self, s: Input, d: Declaration, subject: usize) -> Vec<?Argument> {
+        if d.is_default {
+            let inputs = Vec<?Argument>.new();
+            inputs.push(Argument.type_value(.nominal(subject)));
+            return inputs;
+        }
         let id? = d.subject else { s.reject(self.p.*, "missing implementation subject"); }
         let bindings? = self.scope.*.match_subject(id, subject, d.clause) else { s.reject(self.p.*, "implementation mismatch"); }
         bindings
@@ -3285,7 +3360,16 @@ impl Resolver {
                                         } else {
                                             let callee = self.scope.*.callable(self.files.*, self.owner.*, path.as_str(), start, self.subject.*);
                                             if take(s, self.p, "(") {
-                                                self.invoke(s, decls, callee, null, depth, Vec<?Argument>.new())
+                                                let bindings = if decls[callee].is_default.* {
+                                                    let (prefix, _)? = path.as_str().rsplit_once(".") else {
+                                                        s.reject(start, "missing method subject");
+                                                    }
+                                                    let id = self.nominal(s, prefix, start);
+                                                    self.method_inputs(s, decls[callee].*, id)
+                                                } else {
+                                                    Vec<?Argument>.new()
+                                                }
+                                                self.invoke(s, decls, callee, null, depth, bindings)
                                             } else {
                                                 self.function_value(s, decls, callee)
                                             }
