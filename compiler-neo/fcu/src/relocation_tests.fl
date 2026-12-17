@@ -191,7 +191,7 @@ impl Task for Publish {
         std.panic.assert(table.set_layout(id, layout, offsets.as_slice()));
         std.panic.assert(table.set_associated(id, assoc_items.as_slice()));
         let words = [self.i, item.raw_u32()];
-        var cert = FnVerificationSummary.new(TermId.VAL_EMPTY_ERROR_ROW, TermId.VAL_EMPTY_EFFECT_ROW);
+        var cert = FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
         cert.cleanup_sites = table.append_extra(words.as_slice());
         let sealed = table.seal_summary(self.fc.pool, cert).unwrap();
         std.panic.assert(table.set_summary(id, sealed));

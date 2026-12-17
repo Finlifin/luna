@@ -9,7 +9,7 @@
     - 错误行 `error_row` 与效应行 `effect_row` 严格分离（`AGENTS.md` §5）。
 -}
 use luna_base.{Digest128, ExtraSlice}
-use luna_pool.{RawTermTag, TermId}
+use luna_pool.{EffectRowId, ErrorRowId, RawTermTag}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -79,8 +79,8 @@ pub struct FnVerificationSummary {
     pub stack_bytes: u32,
     pub stack_bound_kind: u8,
     pub _pad0: Array<u8, 3usize>,
-    pub error_row: TermId,
-    pub effect_row: TermId,
+    pub error_row: ErrorRowId,
+    pub effect_row: EffectRowId,
     pub footprint: ExtraSlice,
     pub reachability: ExtraSlice,
     pub param_contracts: ExtraSlice,
@@ -137,7 +137,7 @@ pub enum SummaryErr {
 derive Clone, Copy, Eq, Debug for SummaryErr;
 
 impl FnVerificationSummary {
-    pub fn new(error_row: TermId, effect_row: TermId) -> Self {
+    pub fn new(error_row: ErrorRowId, effect_row: EffectRowId) -> Self {
         Self {
             summary_hash: Digest128.ZERO,
             flags: VerifyFlags.from_bits(0u32),
@@ -189,17 +189,17 @@ impl FnVerificationSummary {
         pool: *SemanticPool<.A = A, .allocator = alloc>,
         extra: Slice<u32>,
     ) -> !SummaryErr Self where A :- Allocator, quote alloc: lift *A {
-        return error SummaryErr.InvalidRow while not pool.contains(self.error_row) or not pool.contains(self.effect_row);
-        return error SummaryErr.InvalidRow while pool.tag_of(self.error_row) != RawTermTag.ERROR_ROW
-            or pool.tag_of(self.effect_row) != RawTermTag.EFFECT_ROW;
+        return error SummaryErr.InvalidRow while not pool.contains(self.error_row.term()) or not pool.contains(self.effect_row.term());
+        return error SummaryErr.InvalidRow while pool.tag_of(self.error_row.term()) != RawTermTag.ERROR_ROW
+            or pool.tag_of(self.effect_row.term()) != RawTermTag.EFFECT_ROW;
         var hash = Blake3Hasher.new();
         hash.write_str("FLIM4.fn-summary");
         hash.write_u32(self.flags.bits());
         hash.write_u32(self.attributes());
         hash.write_u32(self.stack_bytes);
         hash.write_u32(self.stack_bound_kind.as(u32));
-        hash.write_u64(pool.content_hash(self.error_row));
-        hash.write_u64(pool.content_hash(self.effect_row));
+        hash.write_u64(pool.content_hash(self.error_row.term()));
+        hash.write_u64(pool.content_hash(self.effect_row.term()));
         for i in 0usize..7usize {
             let data? = self.words(extra, i) else { return error SummaryErr.InvalidRange; }
             hash.write_u32(data.len().as(u32));

@@ -168,7 +168,7 @@ fn produce(path: str, workers: usize) -> !FlimgErr Tuple<Digest256, Digest128, D
         builder.push_local(LocalMeta { name: fn_name, ty: ty, is_mutable: false, is_comptime: false, is_param: true, is_env_param: false }).unwrap();
     let root = builder.local_read(arg).unwrap();
     std.panic.assert(producer.ref.decls.set_body(member, builder.finish(root).unwrap(), .transparent = true));
-    var certificate = FnVerificationSummary.new(TermId.VAL_EMPTY_ERROR_ROW, TermId.VAL_EMPTY_EFFECT_ROW);
+    var certificate = FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
     let footprint = [1u32, 4u32];
     certificate.footprint = producer.ref.decls.append_extra(footprint.as_slice());
     certificate.flags = VerifyFlags.from_bits(1u32);
@@ -213,8 +213,8 @@ fn consume(path: str, key: Digest256, stable: Digest128, summary_hash: Digest128
     let summary = consumer.summary(member)!.unwrap();
     std.panic.assert_eq(summary.summary_hash, summary_hash);
     std.panic.assert_eq(summary.stack_bytes, 16u32);
-    std.panic.assert_eq(summary.error_row, TermId.VAL_EMPTY_ERROR_ROW);
-    std.panic.assert_eq(summary.effect_row, TermId.VAL_EMPTY_EFFECT_ROW);
+    std.panic.assert_eq(summary.error_row, luna_pool.ErrorRowId.EMPTY);
+    std.panic.assert_eq(summary.effect_row, luna_pool.EffectRowId.EMPTY);
     let payload = image.summary_extra(summary.footprint)!;
     std.panic.assert_eq(payload.get(4usize).unwrap(), 4u8);
 

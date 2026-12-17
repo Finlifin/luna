@@ -47,7 +47,8 @@ fn provide_header(pt: *PerThread<fc>, input: UnitInput, id: DeclId, kind: AnalUn
     let sig = result! {
         _ => return error QueryErr.Failed,
     }
-    return error QueryErr.Failed while not fc.decls.set_signature(id, sig);
+    let signature? = luna_pool.TypeId.from_term(fc.pool, sig) else { return error QueryErr.Failed; }
+    return error QueryErr.Failed while not fc.decls.set_signature(id, signature.term());
     product(fc, sig)
 }
 
@@ -134,7 +135,8 @@ fn ensure_const_val(pt: *PerThread<fc>, input: UnitInput, id: DeclId, fuel: u64)
                     let value = result! {
                         _ => return error QueryErr.Failed,
                     }
-                    return error QueryErr.Failed while not fc.decls.set_const_value(id, value);
+                    let frozen? = luna_pool.FrozenConstant.from_term(fc.pool, value) else { return error QueryErr.Failed; }
+                    return error QueryErr.Failed while not fc.decls.set_const_value(id, frozen);
                     product(fc, value)
                 },
         )

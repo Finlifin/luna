@@ -23,7 +23,7 @@ fn save(pool: *SemanticPool<>, images: Slice<MappedFlimg>, root: TermId, path: s
     let start = TermPlan.make(pool, 0u32)!;
     let (plan, terms) = start.encode(pool)!;
     let disk = plan.term(root)!;
-    var cert = FnVerificationSummary.new(TermId.VAL_EMPTY_ERROR_ROW, TermId.VAL_EMPTY_EFFECT_ROW);
+    var cert = FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
     cert.flags = VerifyFlags.from_bits(0x4001u32);
     cert.stack_bytes = 64u32;
     cert.footprint = ExtraSlice.new(0u32, 2u32).unwrap();
@@ -126,8 +126,8 @@ fn exercise(a: str, b: str, other: str) -> !FlimgErr void {
         let s? = img.summary(pool.ref, 0u32)! else { return error FlimgErr.InvalidRecord; }
         std.panic.assert_eq(s.stack_bytes, 64u32);
         std.panic.assert_eq(s.flags.bits(), 0x4001u32);
-        std.panic.assert_eq(s.error_row, TermId.VAL_EMPTY_ERROR_ROW);
-        std.panic.assert_eq(s.effect_row, TermId.VAL_EMPTY_EFFECT_ROW);
+        std.panic.assert_eq(s.error_row, luna_pool.ErrorRowId.EMPTY);
+        std.panic.assert_eq(s.effect_row, luna_pool.EffectRowId.EMPTY);
         std.panic.assert(s.summary_hash != Digest128.ZERO);
         let extra = img.summary_extra(s.footprint)!;
         std.panic.assert_eq(extra.get(4usize).unwrap(), 15u8);
@@ -264,7 +264,7 @@ test constant_product_is_relocated_independently_of_its_signature {
         let id = source.ref.decls.add(.name = name, .exported = true);
         let value = source.ref.pool.alloc_term(RawTermTag.VAL_STR, name.raw_u32());
         std.panic.assert(source.ref.decls.set_signature(id, TermId.TY_STR));
-        std.panic.assert(source.ref.decls.set_const_value(id, value));
+        std.panic.assert(source.ref.decls.set_const_value(id, luna_pool.FrozenConstant.from_term(source.ref.pool, value).unwrap()));
         std.panic.assert_eq(source.const_value(id).unwrap(), value);
         (source.export_flimg(PackageId.new(0u16).unwrap(), path.as_str()).unwrap(), id)
     }
@@ -275,7 +275,7 @@ test constant_product_is_relocated_independently_of_its_signature {
     std.panic.assert_eq(reader.signature(owner).unwrap(), TermId.TY_STR);
     std.panic.assert_eq(reader.ref.pool.tag_of(v), RawTermTag.VAL_STR);
     std.panic.assert_eq(reader.ref.pool.data_of(v), reader.ref.strings.lookup("answer").unwrap().raw_u32());
-    std.panic.assert(not reader.ref.decls.set_const_value(owner, TermId.VAL_FALSE));
+    std.panic.assert(not reader.ref.decls.set_const_value(owner, luna_pool.FrozenConstant.from_term(reader.ref.pool, TermId.VAL_FALSE).unwrap()));
     let local = reader.ref.decls.add();
     std.panic.assert(reader.const_value(local).unwrap().is_none());
     std.fs.remove_file(path.as_str()).unwrap();

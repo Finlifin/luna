@@ -59,9 +59,9 @@ test distinct_rows_and_summary_slices {
     let fcu = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let values = [2u32, 3u32, 2u32, 3u32];
     let rows = values.as_slice();
-    let wrong = FnVerificationSummary.new(TermId.VAL_EMPTY_EFFECT_ROW, TermId.VAL_EMPTY_ERROR_ROW);
-    std.panic.assert(wrong.seal(fcu.ref.pool, rows) matches error SummaryErr.InvalidRow);
-    var cert = FnVerificationSummary.new(TermId.VAL_EMPTY_ERROR_ROW, TermId.VAL_EMPTY_EFFECT_ROW);
+    std.panic.assert(luna_pool.ErrorRowId.from_term(fcu.ref.pool, TermId.VAL_EMPTY_EFFECT_ROW).is_none());
+    std.panic.assert(luna_pool.EffectRowId.from_term(fcu.ref.pool, TermId.VAL_EMPTY_ERROR_ROW).is_none());
+    var cert = FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
     cert.footprint = ExtraSlice.new(0u32, 2u32).unwrap();
     let a = cert.seal(fcu.ref.pool, rows).unwrap();
     cert.footprint = ExtraSlice.new(2u32, 2u32).unwrap();
