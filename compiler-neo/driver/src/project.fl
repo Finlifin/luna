@@ -276,19 +276,26 @@ test project_walks_source_directories_and_links_packages_before_lowering {
     var fc = luna_fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
     let _ = fc.ref.decls.add();
     var links = Vec<?DeclId>.new();
+    var ranges = Vec<luna_base.ExtraSlice>.new();
     var inputs = Vec<UnitInput>.new();
     for i in 0usize..files.len() {
         let range = fc.ref.decls.register_hir(files[i]);
+        ranges.push(range);
         let source = UnitInput.new(files[i], range).unwrap();
         link_owners(source, links.ref).unwrap();
         inputs.push(source);
     }
     var consumer = inputs.get(2usize).unwrap();
     consumer.links = links.ref;
+    consumer.files = files.as_slice();
+    consumer.ranges = ranges.as_slice();
     var found = false;
     for j in 0usize..consumer.hir.node_count() {
         let id? = consumer.resolved(luna_hir.HirNodeId.new(j).unwrap()) else { continue; }
         std.panic.assert_eq(id, inputs.get(1usize).unwrap().decl(0usize).unwrap());
+        let other = consumer.for_decl(id).unwrap();
+        std.panic.assert_eq(other.owner(id).unwrap().item_tag, luna_hir.HirItemTag.const_def);
+        std.panic.assert(other.for_decl(DeclId.new(0u32).unwrap()).is_none());
         found = true;
     }
     std.panic.assert(found);

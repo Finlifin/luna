@@ -29,6 +29,7 @@ fn compile(
     let primary = project.primary.*;
     var selected: ?DeclId = null;
     var links = Vec<?DeclId>.new();
+    var ranges = Vec<luna_base.ExtraSlice>.new();
     var inputs = Vec<UnitInput>.new();
     for i in 0usize..files.len() {
         let range = ingest_file(fc, files[i]);
@@ -43,10 +44,13 @@ fn compile(
                 selected = input.decl(j);
             }
         }
+        ranges.push(range);
         inputs.push(input);
     }
     for i in 0usize..inputs.len() {
         inputs[i].links.* = links.ref;
+        inputs[i].files.* = files.as_slice();
+        inputs[i].ranges.* = ranges.as_slice();
         inputs[i].builtin_root.* = builtin_root;
     }
     analyze(fc, inputs.as_slice(), jobs, fuel)!;

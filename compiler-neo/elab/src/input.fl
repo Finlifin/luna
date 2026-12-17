@@ -11,6 +11,8 @@ pub struct UnitInput {
     pub hir: *FileHir<>,
     pub range: ExtraSlice,
     pub builtin_root: ?ModuleId = null,
+    pub files: ?Slice<FileHir<>> = null,
+    pub ranges: ?Slice<ExtraSlice> = null,
     pub links: ?*Vec<?DeclId> = null,
 }
 
@@ -20,6 +22,31 @@ impl UnitInput {
     pub fn new(hir: *FileHir<>, range: ExtraSlice) -> &hir ?Self {
         return null while range.len_usize() != hir.owner_count();
         Self { hir: hir, range: range }
+    }
+
+    -- Empty files share the start of the next interval. Search by end
+    -- to skip them without losing the owner of the first declaration.
+    pub fn for_decl(self, id: DeclId) -> &self &self.files ?Self {
+        let idx = id.index();
+        return self while idx >= self.range.start_usize() and idx < self.range.end_usize();
+        let files = self.files?;
+        let ranges = self.ranges?;
+        return null while ranges.len() != files.len();
+        var low = 0usize;
+        var high = ranges.len();
+        while low < high {
+            let mid = low + (high - low) / 2usize;
+            if ranges[mid].*.end_usize() <= idx {
+                low = mid + 1usize;
+            } else {
+                high = mid;
+            }
+        }
+        return null while low == ranges.len() or ranges[low].*.start_usize() > idx;
+        var result = self;
+        result.hir = files[low];
+        result.range = ranges[low].*;
+        result
     }
 
     pub pure fn decl(self, index: usize) -> ?DeclId {
