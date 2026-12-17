@@ -1,6 +1,6 @@
 use associated.Table as AssociatedTable;
 use body.{IntegerKind, ValueType}
-use effects.{EffectSlot, Handler, Operation}
+use effects.{EffectGroup, EffectSlot, Handler, Operation}
 use lexer.{Input, expect, fail, identifier, next, number, string_literal, take}
 use sources.{Source, qualify}
 use staging;
@@ -15,6 +15,7 @@ pub enum Access {
 derive Clone, Copy, Eq for Access;
 
 pub enum Target {
+    effect_group(usize),
     storage(usize),
     memory_effect(usize),
     primitive_effect(u8),
@@ -32,6 +33,7 @@ pub enum Target {
 derive Clone, Copy, Eq for Target;
 
 struct Entry {
+    group: ?usize,
     parent: ?usize,
     owner: usize,
     name: String,
@@ -1162,6 +1164,7 @@ pub struct Namespace {
     metadata: staging.Metadata,
     texts: Vec<String>,
     symbols: Vec<Tuple<usize, usize>>,
+    groups: Vec<EffectGroup>,
     operations: Vec<Operation>,
     effect_slots: Vec<EffectSlot>,
     handlers: Vec<Handler>,
@@ -1215,6 +1218,7 @@ impl Namespace {
             metadata: staging.Metadata.new(),
             texts: Vec<String>.new(),
             symbols: Vec<Tuple<usize, usize>>.new(),
+            groups: Vec<EffectGroup>.new(),
             operations: Vec<Operation>.new(),
             effect_slots: Vec<EffectSlot>.new(),
             handlers: Vec<Handler>.new(),
@@ -2448,10 +2452,10 @@ impl Namespace {
         }
     }
 
-    fn insert(*self, owner: usize, name: str, target: Target, access: Access, pos: usize, .parent: ?usize = null) {
+    fn insert(*self, owner: usize, name: str, target: Target, access: Access, pos: usize, .parent: ?usize = null, .group: ?usize = null) {
         for i in 0usize..self.entries.len() {
             let e = self.entries[i];
-            if e.owner.* == owner and e.parent.* == parent and e.name.as_str() == name {
+            if e.owner.* == owner and e.group.* == group and e.parent.* == parent and e.name.as_str() == name {
                 if e.target.* != target {
                     fail(pos, "duplicate name");
                 }
@@ -2461,7 +2465,7 @@ impl Namespace {
                 return;
             }
         }
-        self.entries.push(Entry { parent: parent, owner: owner, name: String.from_str(name), target: target, access: access });
+        self.entries.push(Entry { group: group, parent: parent, owner: owner, name: String.from_str(name), target: target, access: access });
     }
 
     fn import_path(*self, s: Input, pos: usize, owner: usize, prefix: str, access: Access, depth: usize, .up: usize = 0usize) -> usize {
@@ -2510,7 +2514,7 @@ impl Namespace {
         -- A definite entry shadows all wildcard sources at this scope.
         for i in 0usize..self.entries.len() {
             let e = self.entries[i];
-            continue while e.parent.*.is_some() or e.owner.* != scope or e.name.as_str() != part;
+            continue while e.group.*.is_some() or e.parent.*.is_some() or e.owner.* != scope or e.name.as_str() != part;
             if not visible(files, e.access.*, scope, caller) {
                 files[caller].input().reject(pos, "private name");
             }
@@ -2533,7 +2537,7 @@ impl Namespace {
                 var definite = false;
                 for i in 0usize..self.entries.len() {
                     let e = self.entries[i];
-                    continue while e.parent.*.is_some() or e.owner.* != glob.target or e.name.as_str() != part;
+                    continue while e.group.*.is_some() or e.parent.*.is_some() or e.owner.* != glob.target or e.name.as_str() != part;
                     definite = true;
                     continue while not visible(files, e.access.*, glob.target, current) or not visible(files, e.access.*, glob.target, caller);
                     result match {
@@ -2612,6 +2616,16 @@ impl Namespace {
                 let index? = found else { return null; }
                 scope = self.entries[index].target.* match {
                     .module(id) => id,
+                    .effect_group(group) => {
+                        found = null;
+                        for j in 0usize..self.entries.len() {
+                            let entry = self.entries[j];
+                            continue while entry.group.* != group or entry.name.as_str() != part;
+                            found = j;
+                            break;
+                        }
+                        continue;
+                    },
                     .type_head(header) => {
                         return null while modules_only;
                         let parent? = self.associated_parent(files, header) else { return null; }

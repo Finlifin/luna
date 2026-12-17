@@ -4,9 +4,37 @@ use namespace.{Access, Argument, Namespace, Prefix, Target, TypeUse}
 use sources.Source;
 use std.prelude.*;
 
+pub struct EffectGroup {
+    name: String,
+    first: usize,
+    count: usize,
+}
+
+impl EffectGroup {
+    fn declare(scope: *Namespace, s: Input, start: usize, owner: usize, access: Access) -> usize {
+        var p = start;
+        let name = identifier(s, p.ref);
+        let id = scope.groups.len();
+        let first = scope.operations.len();
+        scope.insert(owner, name, Target.effect_group(id), access, start);
+        expect(s, p.ref, "{");
+        while not take(s, p.ref, "}") {
+            let asynchronous = take(s, p.ref, "async");
+            let is_inline = take(s, p.ref, "inline");
+            p = Operation.declare(scope, s, p, owner, access, is_inline, .group = id, .asynchronous = asynchronous);
+            break while take(s, p.ref, "}");
+            expect(s, p.ref, ",");
+        }
+        scope.groups.push(EffectGroup { name: String.from_str(name), first: first, count: scope.operations.len() - first });
+        p
+    }
+}
+
 -- Operations have a typed payload and response, but no ordinary body
 -- or function address. A direct handler supplies the response.
 pub struct Operation {
+    group: ?usize,
+    asynchronous: bool,
     owner: usize,
     start: usize,
     is_inline: bool,
@@ -18,10 +46,19 @@ pub struct Operation {
 }
 
 impl Operation {
-    fn declare(scope: *Namespace, s: Input, offset: usize, owner: usize, access: Access, is_inline: bool) -> usize {
+    fn declare(
+        scope: *Namespace,
+        s: Input,
+        offset: usize,
+        owner: usize,
+        access: Access,
+        is_inline: bool,
+        .group: ?usize = null,
+        .asynchronous: bool = false,
+    ) -> usize {
         var p = offset;
         let name = identifier(s, p.ref);
-        scope.insert(owner, name, Target.operation(scope.operations.len()), access, offset);
+        scope.insert(owner, name, Target.operation(scope.operations.len()), access, offset, .group = group);
         expect(s, p.ref, "(");
         let names = Vec<usize>.new();
         let inputs = Vec<TypeUse>.new();
@@ -45,16 +82,20 @@ impl Operation {
             output = TypeUse.parse(s, p.ref);
         }
         var clause: ?usize = null;
-        if take(s, p.ref, "where") {
+        if group.is_none() and take(s, p.ref, "where") {
             let (id, end) = scope.clauses(s, p, owner, .function = true);
             clause = id;
             p = end;
         }
-        expect(s, p.ref, ";");
+        if group.is_none() {
+            expect(s, p.ref, ";");
+        }
         scope
             .operations
             .push(
                 Operation {
+                    group: group,
+                    asynchronous: asynchronous,
                     owner: owner,
                     start: offset,
                     is_inline: is_inline,
@@ -102,6 +143,9 @@ impl EffectSlot {
             return i while same;
         }
         let op = scope.operations[id];
+        if op.asynchronous.* {
+            s.reject(pos, "async operations require task delivery");
+        }
         op.clause.* match {
             header? => scope.check_bounds(files, s, pos, header, inputs.as_slice()),
             null => {},
@@ -128,7 +172,16 @@ impl EffectSlot {
         if root.prefix.* != Prefix.plain {
             s.reject(pos, "expected operation name");
         }
-        let .operation(id) = scope.target(files, owner, root.path.as_str(), pos) else { s.reject(pos, "expected operation"); }
+        let id = scope.target(files, owner, root.path.as_str(), pos) match {
+            .operation(i) => i,
+            .effect_group(i) => {
+                if scope.groups[i].count.* != 1usize {
+                    s.reject(pos, "expected a single operation row");
+                }
+                scope.groups[i].first.*
+            },
+            _ => s.reject(pos, "expected operation"),
+        }
         let inputs = Vec<Argument>.new();
         scope.operations[id].clause.* match {
             header? => {

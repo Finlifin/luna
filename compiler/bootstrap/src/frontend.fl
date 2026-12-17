@@ -1,7 +1,7 @@
 use body.{Body, IntegerKind, Op, Predicate, ValueType}
 use conditions.{Case, Limit}
 use derivation.{Derivations, FunctionSource, Instance, register}
-use effects.{EffectSlot, Handler, Operation}
+use effects.{EffectGroup, EffectSlot, Handler, Operation}
 use lexer.{Input, expect, fail, identifier, next, number, skip, string_literal, take}
 use memory;
 use memory.{KILL, READ, WRITE}
@@ -848,10 +848,18 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
 
             -- Ordinary inline functions retain their callable identity,
             -- including when recursive or taken as a function value.
+            let asynchronous = not nested and not is_test and not is_pure and take(s, p.ref, "async");
             let is_inline = not is_test and take(s, p.ref, "inline");
             if not nested and not is_test and not is_pure and take(s, p.ref, "effect") {
-                p = Operation.declare(scope.ref, s, p, owner, access, is_inline);
+                if not asynchronous and not is_inline and take(s, p.ref, "enum") {
+                    p = EffectGroup.declare(scope.ref, s, p, owner, access);
+                } else {
+                    p = Operation.declare(scope.ref, s, p, owner, access, is_inline, .asynchronous = asynchronous);
+                }
                 continue;
+            }
+            if asynchronous {
+                s.reject(p, "expected async effect");
             }
             let is_unsafe = not is_test and take(s, p.ref, "unsafe");
             if not is_test {
@@ -3361,6 +3369,7 @@ impl Resolver {
                                         break;
                                     },
                                     .module(_)? => {},
+                                    .effect_group(_)? => {},
                                     .type_head(_)? => {},
                                     _ => {
                                         while take(s, self.p, ".") {

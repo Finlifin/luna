@@ -114,6 +114,7 @@ fn declaration(
     kind: u8,
     .parent: ?usize = null,
     .interface: ?usize = null,
+    .group: ?usize = null,
 ) {
     let file = files[owner];
     let package = packages[file.unit.*];
@@ -145,6 +146,14 @@ fn declaration(
             byte(h, 1u8);
             byte(h, if decl.record.* { 3u8 } else { 4u8 });
             canonical_text(h, decl.name.as_str());
+        },
+        null => {},
+    }
+    group match {
+        id? => {
+            byte(h, 1u8);
+            byte(h, 13u8);
+            canonical_text(h, scope.groups[id].name.as_str());
         },
         null => {},
     }
@@ -684,9 +693,9 @@ pub fn evidence(scope: *Namespace, files: Slice<Source>, packages: Slice<Package
     var p = op.start.*;
     let name = identifier(files[op.owner.*].input(), p.ref);
     let identity = Sha256.new();
-    declaration(identity.ref, scope, files, packages, op.owner.*, name, 14u8);
+    declaration(identity.ref, scope, files, packages, op.owner.*, name, 14u8, .group = op.group.*);
     let member = Sha256.new();
-    declaration(member.ref, scope, files, packages, op.owner.*, name, 14u8);
+    declaration(member.ref, scope, files, packages, op.owner.*, name, 14u8, .group = op.group.*);
     let count = slot.inputs.len().as(u32).to_le_bytes();
     member.update(count.as_slice());
     let args = Sha256.new();

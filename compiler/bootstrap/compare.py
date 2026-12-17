@@ -354,6 +354,18 @@ fn flag(x: Flag.Output(.value)) -> bool { x }
 fn main() -> i32 { if flag(true) { read(42) } else { 0 } }
 """
 
+GROUPED_EFFECT = """effect enum Request {
+    ask(value: i32) -> i32,
+    reset(),
+}
+fn produce(value: i32) -> #Request.ask i32 { Request.ask(value)# }
+fn main() -> i32 {
+    produce(21)# {
+        Request.ask(x) => x + x,
+    }
+}
+"""
+
 DIRECT_EFFECT = """inline effect ask(value: i32) -> i32;
 fn produce(value: i32) -> #ask i32 { ask(value)# }
 fn main() -> i32 {
@@ -905,6 +917,13 @@ fn main() -> i32 { choose(false).* = 42; a }
     "staged_clause_domain": (staged_clause("pure comptime fn Choose(t: Type) -> Type where V: Type { V }", "Choose<i32>(1)"), None),
     "staged_clause_reorder": (staged_clause("pure comptime fn Choose() -> Type where K, V { V }", "Choose<.V = i32, .K = bool>()"), 42),
     "direct_effect": (DIRECT_EFFECT, 42),
+    "group_operation": (GROUPED_EFFECT, 42),
+    "group_operation_whole": (GROUPED_EFFECT.replace("    reset(),", "").replace("#Request.ask", "#Request"), 42),
+    "group_operation_same_name": ("effect enum Other { ask(value: i32) -> i32, } " + GROUPED_EFFECT.replace("Request.ask(x)", "Other.ask(x)"), None),
+    "group_operation_async_peer": (GROUPED_EFFECT.replace("reset()", "async reset()"), 42),
+    "group_operation_alias": ("use Request.ask as query; " + GROUPED_EFFECT.replace("Request.ask", "query"), 42),
+    "group_operation_wrong": (GROUPED_EFFECT.replace("Request.ask(x)", "Request.reset(x)"), None),
+    "group_operation_payload": (GROUPED_EFFECT.replace("Request.ask(value)", "Request.ask(true)"), None),
     "direct_effect_return": (RETURN_EFFECT, 42),
     "direct_effect_return_forward": (RETURN_EFFECT.replace("fn main", "fn relay(x: i32) -> #ask i32 { produce(x)# + 1 } fn main").replace("produce(21)", "relay(21)"), 42),
     "direct_effect_return_branch": (RETURN_EFFECT.replace("produce(21)", "if true { produce(21)").replace(" + 3", " + 3 } else { 0 }"), 42),

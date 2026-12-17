@@ -379,6 +379,10 @@ The fastcc function receives a callback pointer and an environment
 pointer. Operations call the callback using the C convention, then
 check the direct abort flag before continuing. A handler can return a
 non-pointer value from the enclosing function across these calls.
+Grouped operations retain the declaring effect group in their FL3
+identity. A direct row can name one member or a singleton group. Async
+declarations retain their own mode and signature. Async task delivery
+and awaiting responses remain open.
 The slot identity includes the operation's applied arguments. Ordinary
 lifted handlers have FL3 helper symbols. Inline operations use private
 callbacks when passed across calls.
