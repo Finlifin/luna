@@ -24,3 +24,4 @@ use protocol_tests;
 use ptc_tests;
 use regression;
 use tests;
+pub use fields.resource_fields;

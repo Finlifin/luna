@@ -1,0 +1,74 @@
+{-
+    Both cleanup order and auto traits use these substituted, owned
+    representation fields. A normal-form head never unfolds here.
+-}
+use luna_base.DeclId;
+use luna_fcu.Fcu;
+use luna_pool.{NominalKind, RawTermTag, TermId, TypeRef}
+use resources.ResourceErr;
+use std.prelude.*;
+
+struct Representation {
+    kind: NominalKind,
+    unresolved: bool,
+    owned: Vec<TypeRef>,
+}
+
+fn representation(fc: *Fcu<>, subject: TypeRef) -> !ResourceErr Representation {
+    let pool = fc.pool;
+    let tag = pool.tag_of(subject.core);
+    let n = pool.extra_slice(subject.core).len_usize();
+    let raw = if tag == RawTermTag.NOMINAL_NULLARY {
+        pool.data_of(subject.core)
+    } else {
+        pool.extra_word(subject.core, 0usize).ok_or(ResourceErr.MissingLayout)!
+    }
+    let decl = DeclId.new(raw).ok_or(ResourceErr.MissingLayout)!;
+    let meta = fc.metadata(decl)! {
+        _ => return error ResourceErr.MissingLayout,
+    }
+    var inputs = Vec<TypeRef>.new();
+    var owned = Vec<TypeRef>.new();
+    let empty = Vec<TypeRef>.new();
+    for i in 2usize..n.max(2usize) {
+        let core = TermId.from_raw(pool.extra_word(subject.core, i).unwrap()).ok_or(ResourceErr.MissingLayout)!;
+        let arg = pool.try_instantiate(TypeRef.with_env(core, subject.env), empty.as_slice()).unwrap();
+        inputs.push(arg);
+        continue while meta.kind != .product;
+        let items = pool.product_items(arg.core)! {
+            _ => return error ResourceErr.MissingLayout,
+        }
+        for j in 0usize..items.len() {
+            let item = TypeRef.with_env(items.get(j).unwrap(), arg.env);
+            owned.push(pool.try_instantiate(item, empty.as_slice()).unwrap());
+        }
+    }
+    if tag == RawTermTag.NORMAL_FORM_TYPE and meta.fields.is_empty() and meta.kind != .product and meta.kind != .array {
+        return Representation { kind: meta.kind, unresolved: true, owned: inputs }
+    }
+    if meta.kind == .array {
+        let element = inputs.get(0usize).ok_or(ResourceErr.MissingLayout)!;
+        let size = inputs.get(1usize).ok_or(ResourceErr.MissingLayout)!;
+        if pool.tag_of(size.core) != RawTermTag.VAL_INT or pool.data_of(size.core) != 0u32 {
+            owned.push(element);
+        }
+    }
+    for i in 0usize..meta.fields.len_usize() {
+        let field = fc.field_type(decl, i).ok_or(ResourceErr.MissingLayout)!;
+        owned.push(pool.subst_term(field, inputs.as_slice()));
+    }
+    Representation { kind: meta.kind, unresolved: false, owned: owned }
+}
+
+pub fn resource_fields(fc: *Fcu<>, ty: TypeRef) -> !ResourceErr Vec<TypeRef>
+where
+    outcomes modify(fc) and kill(fc.pool.bindings_view(), .heap, .external) and read(.heap, .external) and write(.heap, .external) and system(),
+{
+    let tag = fc.pool.tag_of(ty.core);
+    if tag != RawTermTag.NOMINAL_NULLARY and tag != RawTermTag.NOMINAL and tag != RawTermTag.NORMAL_FORM_TYPE {
+        return Vec<TypeRef>.new();
+    }
+    let rep = representation(fc, ty)!;
+    return Vec<TypeRef>.new() while rep.unresolved or (rep.kind matches .enumeration or .array or .shared_storage);
+    rep.owned
+}

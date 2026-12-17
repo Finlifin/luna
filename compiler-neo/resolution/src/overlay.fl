@@ -139,7 +139,7 @@ where
         self.bindings.push(Registration { key: key, decl: decl })
     }
 
-    fn lookup(*self, key: Protocol) -> ?DeclId {
+    pub fn lookup(*self, key: Protocol) -> ?DeclId {
         let n = self.bindings.len();
         for i in 0usize..n {
             let binding = self.bindings.get(n - 1usize - i).unwrap();

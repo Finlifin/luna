@@ -59,6 +59,7 @@ where
 {
     search: Search<OA, oa, IA, ia, PA, pa>,
     path: Vec<TypeRef>,
+    custom_drops: ?*Vec<TypeRef>,
 }
 
 impl Classifier<OA, oa, IA, ia, PA, pa>
@@ -91,65 +92,20 @@ where
         pool.try_instantiate(TypeRef.with_env(id, subject.env), empty.as_slice()).unwrap()
     }
 
-    fn fields(*self, subject: TypeRef) -> !ResourceErr Aggregate {
-        let unit = self.search.unit.*;
-        let pool = unit.pool;
-        let tag = pool.tag_of(subject.core);
-        let n = pool.extra_slice(subject.core).len_usize();
-        let raw = if tag == RawTermTag.NOMINAL_NULLARY { pool.data_of(subject.core) } else { pool.extra_word(subject.core, 0usize).unwrap() }
-        let decl? = DeclId.new(raw) else { return error ResourceErr.MissingLayout; }
-        let normal = tag == RawTermTag.NORMAL_FORM_TYPE;
-        let meta = unit.metadata(decl)! {
-            _ => return error ResourceErr.MissingLayout,
-        }
-        var acc = Aggregate { owns: true }
-        var inputs = Vec<TypeRef>.new();
-        for i in 2usize..n.max(2usize) {
-            let arg = self.child(subject, i)!;
-            inputs.push(arg);
-            if meta.kind == NominalKind.product {
-                self.include_product(acc.ref, arg)!;
-            }
-        }
-        if normal and meta.fields.len == 0u32 and meta.kind != NominalKind.product and meta.kind != NominalKind.array {
-            -- A missing representation does not identify a unit struct.
-            -- Do not grant structural auto traits or unfold the NF body.
-            -- Retain possible obligations carried by linear type inputs.
-            acc.unresolved_layout = true;
-            acc.owns = false;
-            for i in 0usize..inputs.len() {
-                let input = inputs.get(i).unwrap();
-                continue while pool.sort(input.core) != .ty;
-                let field = self.walk(input)!;
+    fn nominal_fields(*self, subject: TypeRef) -> !ResourceErr Aggregate {
+        let repr = fields.representation(self.search.unit.*, subject)!;
+        var acc = Aggregate { owns: not repr.unresolved, unresolved_layout: repr.unresolved }
+        for i in 0usize..repr.owned.len() {
+            let item = repr.owned.get(i).unwrap();
+            if repr.unresolved {
+                continue while self.search.unit.*.pool.sort(item.core) != .ty;
+                let field = self.walk(item)!;
                 acc.must_consume = acc.must_consume or field.is_linear;
+            } else {
+                acc.include(self.walk(item)!);
             }
-        }
-        if meta.kind == NominalKind.array {
-            let element? = inputs.get(0usize) else { return error ResourceErr.MissingLayout; }
-            let size? = inputs.get(1usize) else { return error ResourceErr.MissingLayout; }
-            if pool.tag_of(size.core) != RawTermTag.VAL_INT or pool.data_of(size.core) != 0u32 {
-                acc.include(self.walk(element)!);
-            }
-        }
-        for i in 0usize..meta.fields.len_usize() {
-            let field? = unit.field_type(decl, i) else { return error ResourceErr.MissingLayout; }
-            let sub = pool.subst_term(field, inputs.as_slice());
-            acc.include(self.walk(sub)!);
         }
         acc
-    }
-
-    fn include_product(*self, acc: *Aggregate, arg: TypeRef) -> !ResourceErr void {
-        let pool = self.search.unit.*.pool;
-        let items = pool.product_items(arg.core)! {
-            _ => return error ResourceErr.MissingLayout,
-        }
-        let empty = Vec<TypeRef>.new();
-        for j in 0usize..items.len() {
-            let item = TypeRef.with_env(items.get(j).unwrap(), arg.env);
-            let field = pool.try_instantiate(item, empty.as_slice()).unwrap();
-            acc.include(self.walk(field)!);
-        }
     }
 
     fn aggregate(*self, subject: TypeRef) -> !ResourceErr Aggregate {
@@ -158,7 +114,7 @@ where
         let n = pool.extra_slice(subject.core).len_usize();
         var acc = Aggregate { owns: true }
         tag.raw match {
-            11u8 or 12u8 or 15u8 => return self.fields(subject),
+            11u8 or 12u8 or 15u8 => return self.nominal_fields(subject),
             3u8 or 5u8 => {
                 let payload = TermId.from_raw(pool.data_of(subject.core)).unwrap();
                 acc.include(self.walk(TypeRef.with_env(payload, subject.env))!);
@@ -199,6 +155,11 @@ where
         let _ = self.path.pop().unwrap();
         let linear = self.evidence(subject, .linear)! or fields.must_consume;
         let custom = self.evidence(subject, .drop)!;
+        if custom {
+            if self.custom_drops.* is out? do {
+                out.push(subject);
+            }
+        }
         let copy = self.evidence(subject, .copy)!;
         let clone = self.evidence(subject, .clone)!;
         return error ResourceErr.LinearConflict while linear and (custom or copy or clone);
@@ -226,6 +187,7 @@ pub fn classify_resource_traits(
     inf: *InferenceArena<.A = IA, .allocator = ia>,
     ptc: *PtcSolver<.A = PA, .allocator = pa>,
     .fuel: u32 = 65536u32,
+    .custom_drops: ?*Vec<TypeRef> = null,
 ) -> !ResourceErr ResourceTraits
 where
     quote fcu: *Fcu,
@@ -237,6 +199,6 @@ where
     quote pa: lift *PA,
 {
     let search = Search<OA, oa, IA, ia, PA, pa> { unit: fcu, world: overlay, inf: inf, ptc: ptc, fuel: fuel }
-    var classifier = Classifier<OA, oa, IA, ia, PA, pa> { search: search, path: Vec<TypeRef>.new() }
+    var classifier = Classifier<OA, oa, IA, ia, PA, pa> { search: search, path: Vec<TypeRef>.new(), custom_drops: custom_drops }
     classifier.walk(ty)
 }
