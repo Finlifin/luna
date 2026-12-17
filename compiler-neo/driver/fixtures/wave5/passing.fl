@@ -1,0 +1,12 @@
+^attrs.effects.direct_passing
+effect current() -> u32;
+
+fn read() -> #current u32 {
+    current()# + current()#
+}
+
+pub fn main() -> u32 {
+    read()# {
+        current() => 21u32,
+    }
+}

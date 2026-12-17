@@ -1,0 +1,11 @@
+effect ask(x: u32) -> u32;
+
+fn request(x: u32) -> #ask u32 {
+    ask(x)#
+}
+
+pub fn main() -> u32 {
+    request(40u32)# {
+        ask(x) => x + 2u32,
+    }
+}

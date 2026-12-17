@@ -1,0 +1,1 @@
+pub const PACKAGE = { name: "numbers", version: "0.1.0", namespace: "sample", entry: "lib.fl" }

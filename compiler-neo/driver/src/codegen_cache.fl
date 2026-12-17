@@ -27,7 +27,10 @@ fn directory(requested: str, disabled: bool) -> !DriverErr String<> {
     return String<>.new() while root.is_empty();
     let path = if requested.is_empty() { std.fmt.format("{}/luna/objects", root.as_str()) } else { root }
     std.fs.create_dir_all(path.as_str())! {
-        _ => return error DriverErr.IoFailed,
+        _ => {
+            return String<>.new() while requested.is_empty();
+            return error DriverErr.IoFailed;
+        },
     }
     path
 }

@@ -86,6 +86,8 @@ pub struct SessionOptions {
     pub target: TargetSpec,
     pub build_mode: BuildMode,
     pub opt_level: u8,
+    pub opt_size: u8 = 0u8,
+    pub thin_lto: bool = false,
     pub debug: DebugLevel,
     pub separate_debug: bool,
     pub workspace_all: bool,
@@ -160,6 +162,12 @@ pub struct SemanticRequest {
     pub entry: str = "",
     pub expression: str = "",
     pub member: str = "",
+    pub output: str = "",
+    pub emit_only: bool = false,
+    pub filter: str = "",
+    pub link_args: ?Slice<str> = null,
+    pub run_args: ?Slice<str> = null,
+    pub linker: str = "",
     pub fuel: u64 = 10_000_000u64,
 }
 

@@ -1,0 +1,78 @@
+use engine.DriverEngine;
+use requests.{DriverErr, SemanticRequest, SessionOptions}
+use std.prelude.*;
+
+const FIXTURES: str = "compiler-neo/driver/fixtures/wave5";
+
+fn native(path: str, expected: i32) {
+    let full = std.fmt.format("{}/{}", FIXTURES, path);
+    let req = SemanticRequest { path: full.as_str() }
+    for j in 0u8..2u8 {
+        var options = SessionOptions.default_options();
+        options.no_cache = true;
+        options.jobs = if j == 0u8 { 1u16 } else { 4u16 }
+        options.opt_level = j * 2u8;
+        var engine = DriverEngine<>.new(options);
+        let reply = engine.execute_semantic(.run_cmd, req).unwrap();
+        std.panic.assert(reply.diagnostics.is_empty());
+        std.panic.assert_eq(reply.exit_code, expected);
+    }
+}
+
+test native_control_data_and_cross_package_abi {
+    native("main.fl", 42i32);
+    native("loop.fl", 120i32);
+    native("abi.fl", 35i32);
+    native("app", 42i32);
+    native("allocator.fl", 18i32);
+    native("point.fl", 2i32);
+    native("closure.fl", 38i32);
+}
+
+test native_errors_optional_and_effects {
+    native("error.fl", 9i32);
+    native("error2.fl", 42i32);
+    native("optional.fl", 13i32);
+    native("direct.fl", 42i32);
+    native("dresume.fl", 42i32);
+    native("passing.fl", 42i32);
+    native("capture.fl", 42i32);
+    native("nested.fl", 42i32);
+    native("nabort.fl", 42i32);
+    native("abort.fl", 42i32);
+}
+
+test isolate_native_test_processes_and_filter_before_linking {
+    var options = SessionOptions.default_options();
+    options.jobs = 4u16;
+    options.no_cache = true;
+    var engine = DriverEngine<>.new(options);
+    var req = SemanticRequest { path: "compiler-neo/driver/fixtures/wave5/tests.fl" }
+    let both = engine.execute_semantic(.test_cmd, req).unwrap();
+    std.panic.assert_eq(both.exit_code, 1i32);
+    std.panic.assert(both.payload.as_str().contains("exit code 7"));
+    std.panic.assert(both.payload.as_str().contains("test succeeds ... ok"));
+    std.panic.assert(both.payload.as_str().contains("1 passed; 1 failed; 0 filtered out"));
+    req.filter = "suc";
+    let one = engine.execute_semantic(.test_cmd, req).unwrap();
+    std.panic.assert_eq(one.exit_code, 0i32);
+    std.panic.assert(one.payload.as_str().contains("1 passed; 0 failed; 1 filtered out"));
+    std.panic.assert(not one.payload.as_str().contains("test failing"));
+}
+
+test failed_link_keeps_prior_executable_and_input {
+    var options = SessionOptions.default_options();
+    options.no_cache = true;
+    var engine = DriverEngine<>.new(options);
+    let out = std.fmt.format("/tmp/luna-retain-{}", std.process.id());
+    var req = SemanticRequest { path: "compiler-neo/driver/fixtures/wave5/main.fl", output: out.as_str(), linker: "/nonexistent-luna-linker" }
+    std.fs.write_str(req.output, "previous output").unwrap();
+    let report = engine.execute_semantic(.build_cmd(.native_object), req).unwrap();
+    std.panic.assert_eq(report.exit_code, 1i32);
+    std.panic.assert(report.payload.as_str().contains("unable to start"));
+    let data = std.fs.read_str(req.output).unwrap();
+    std.panic.assert_eq(String<>.from_utf8(data.as_slice()).unwrap().as_str(), "previous output");
+    std.fs.remove_file(req.output).unwrap();
+    req.output = "compiler-neo/driver/fixtures/wave5/./main.fl";
+    std.panic.assert(native_build.destination(req, ".o") matches error DriverErr.InvalidRequest);
+}

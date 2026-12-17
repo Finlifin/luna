@@ -1,0 +1,9 @@
+pub fn main() -> i32 {
+    var x = 1i32;
+    var n = 5i32;
+    while n > 0i32 {
+        x = x * n;
+        n = n - 1i32;
+    }
+    x
+}

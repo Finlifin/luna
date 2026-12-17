@@ -17,6 +17,7 @@ use std.prelude.*;
 pub struct Discovered {
     pub keys: Vec<PhysicalCodegenKey>,
     indices: Vec<u32>,
+    refs: Vec<Tuple<ExprId, unit.IirInstId>> = Vec<Tuple<ExprId, unit.IirInstId>>.new(),
 }
 
 impl Discovered {
@@ -151,6 +152,29 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
         let child = guard.view();
         let next = self.enqueue(child, args.as_slice(), env, .caller = body)!;
         out.push(next.physical);
+    }
+
+    -- Raw generic heads can be superseded during elaboration. Schedule
+    -- only the function values actually emitted, after lowering releases
+    -- its borrows of the queue's argument and runtime carrier storage.
+    pub fn discover_references(*self, parent: Instance, body: *BodyIr<>, ir: *unit.IirUnit<>, edges: *Discovered) -> !MonoErr void
+    where
+        outcomes
+            modify(self, ir)
+                and read(body, edges, .heap, .external)
+                and write(.heap, .external)
+                and kill(self.storage(), ir.callees.buffer(), ir.callee_sites.buffer(), .heap, .external)
+                and system(),
+    {
+        for i in 0usize..edges.refs.len() {
+            let (source, site) = edges.refs.get(i).unwrap();
+            let t = target(body, source)!.ok_or(MonoErr.InvalidArgument)!;
+            let before = ir.callees.len();
+            self.add_call(parent, body, t.ref, ir.callees)!;
+            if ir.callees.len() != before {
+                ir.callee_sites.push(site);
+            }
+        }
     }
 
     -- A generic drop obligation can select a method only once its

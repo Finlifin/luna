@@ -1,0 +1,13 @@
+fn target() -> u32 where quote .a: lift *u32 = default, quote .b: lift *u32 = default {
+    9u32
+}
+
+pub fn caller(x: *u32, y: *u32) -> u32 {
+    target<.a = x, .b = x>() + target<.a = x, .b = y>()
+}
+
+pub fn main() -> u32 {
+    var x = 1u32;
+    var y = 2u32;
+    caller(x.ref, y.ref)
+}

@@ -60,6 +60,7 @@ fn digest(group: *CguUnit<>, cfg: CodegenConfig, backend: Digest128) -> Digest25
     hash.write_str(cfg.debug'tag_name);
     hash.write_str(cfg.artifact'tag_name);
     hash.write_u32(cfg.separate_debug.select(1u32, 0u32));
+    hash.write_u32(cfg.include_runtime.select(1u32, 0u32));
     let key = group.kind.*;
     hash.write_str(key'tag_name);
     key match {
@@ -94,7 +95,7 @@ fn empty(key: CguKind) -> CguUnit<> {
 }
 
 impl CguPlan {
-    pub fn build(units: Vec<IirUnit<>>, cfg: CodegenConfig, .backend: Digest128 = Digest128.ZERO) -> &units Self {
+    pub fn build(units: Vec<IirUnit<>>, cfg: CodegenConfig, .backend: Digest128 = Digest128.ZERO, .single_module: bool = false) -> &units Self {
         var sorted = units;
         sorted.as_slice().sort_unstable_by(|a, b| compare(b, a));
         var groups = Vec<CguUnit<>>.new();
@@ -102,7 +103,7 @@ impl CguPlan {
         while not sorted.is_empty() {
             let key = kind(sorted[sorted.len() - 1usize]);
             var group = empty(key);
-            while not sorted.is_empty() and kind(sorted[sorted.len() - 1usize]) == key {
+            while not sorted.is_empty() and (single_module or kind(sorted[sorted.len() - 1usize]) == key) {
                 let unit = sorted.pop().unwrap();
                 let n = group.units.len();
                 continue while n > 0usize and group.units[n - 1usize].physical_key.* == unit.physical_key;
@@ -115,7 +116,7 @@ impl CguPlan {
             }
             groups.push(group);
         }
-        if continuation {
+        if continuation and not cfg.include_runtime {
             groups.push(empty(.continuation_runtime));
         }
         for i in 0usize..groups.len() {

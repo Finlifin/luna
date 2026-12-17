@@ -1,0 +1,128 @@
+{-
+    Link inside a private staging directory on the output filesystem.
+    A failed link never replaces the last working program. Use the system
+    compiler driver to select crt objects, unwind support and libc.
+-}
+use requests.{DriverErr, SemanticRequest}
+use std.path.{Path, join_paths}
+use std.prelude.*;
+use std.process.{Command, ExitStatus}
+
+struct Scratch {
+    path: String<>,
+}
+
+impl Scratch {
+    fn create(parent: str) -> !DriverErr Self {
+        for i in 0usize..128usize {
+            let name = std.fmt.format(".luna-{}-{}", std.process.id(), i);
+            let path = join_paths(parent, name.as_str());
+            std.fs.mkdir(path.as_str(), .mode = 448u32)! {
+                .Os(17i64) => continue,
+                _ => return error DriverErr.IoFailed,
+            }
+            return Self { path: path.into_string() }
+        }
+        error DriverErr.IoFailed
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(*self) {
+        let entries = std.fs.read_dir(self.path.as_str())! {
+            _ => return,
+        }
+        for i in 0usize..entries.len() {
+            let input = join_paths(self.path.as_str(), entries[i].file_name());
+            std.fs.remove_file(input.as_str())! {
+                _ => {},
+            }
+        }
+        std.fs.remove_dir(self.path.as_str())! {
+            _ => {},
+        }
+    }
+}
+
+fn exit_code(status: ExitStatus) -> i32 = status.code().unwrap_or(128i32 + status.signal().unwrap_or(0i32));
+
+fn driver_name(req: SemanticRequest, thin: bool) -> !DriverErr String<> {
+    return String<>.from_str(req.linker) while not req.linker.is_empty();
+    let choices = ["cc", "clang", "gcc"];
+    for i in 0usize..choices.as_slice().len() {
+        let name = choices[i].*;
+        continue while thin and name != "clang";
+        var probe = Command<>.new(name);
+        let _ = probe.arg("--version");
+        let report = probe.output()! {
+            _ => continue,
+        }
+        return String<>.from_str(name) while report.status.success();
+    }
+    error DriverErr.LinkFailed
+}
+
+fn link(req: SemanticRequest, objects: *Vec<Vec<u8>>, thin: bool, folder: str, log: *String<>) -> !DriverErr String<> {
+    let program = driver_name(req, thin)! {
+        _ => {
+            log.push_str("luna: no compiler driver for native linking\n");
+            return error DriverErr.LinkFailed;
+        },
+    }
+    var command = Command<>.new(program.as_str());
+    let result = join_paths(folder, "program");
+    let _ = command.arg("-o").arg(result.as_str());
+    if thin {
+        let _ = command.arg("-flto=thin").arg("-fuse-ld=lld");
+    }
+    for i in 0usize..objects.len() {
+        let path = std.fmt.format("{}/{}.{}", folder, i, if thin { "bc" } else { "o" });
+        std.fs.write_slice(path.as_str(), objects[i].as_slice())! {
+            _ => return error DriverErr.IoFailed,
+        }
+        let _ = command.arg(path.as_str());
+    }
+    if req.link_args is flags? do {
+        let _ = command.args(flags);
+    }
+    let report = command.output()! {
+        _ => {
+            std.fmt.format_into(log, "luna: unable to start {}\n", program.as_str());
+            return error DriverErr.LinkFailed;
+        },
+    }
+    if not report.status.success() {
+        std.fmt.format_into(log, "luna: {} failed to link (exit {})\n", program.as_str(), exit_code(report.status));
+        log
+            .push_str(
+                report.stderr_str()! {
+                    _ => "linker emitted invalid UTF-8\n",
+                },
+            );
+        return error DriverErr.LinkFailed;
+    }
+    result.into_string()
+}
+
+fn publish(req: SemanticRequest, objects: *Vec<Vec<u8>>, thin: bool, output: str, log: *String<>) -> !DriverErr void {
+    let parent = Path.new(output).parent().unwrap_or(Path.new("."));
+    let scratch = Scratch.create(if parent.is_empty() { "." } else { parent.as_str() })!;
+    let path = link(req, objects, thin, scratch.path.as_str(), log)!;
+    std.fs.rename(path.as_str(), output)! {
+        _ => return error DriverErr.IoFailed,
+    }
+}
+
+fn execute(req: SemanticRequest, objects: *Vec<Vec<u8>>, thin: bool, log: *String<>) -> !DriverErr i32 {
+    let base = std.env.temp_dir();
+    let scratch = Scratch.create(base.as_str())!;
+    let path = link(req, objects, thin, scratch.path.as_str(), log)!;
+    var command = Command<>.new(path.as_str());
+    if req.run_args is args? do {
+        let _ = command.args(args);
+    }
+    let status = command.status()! {
+        _ => return error DriverErr.IoFailed,
+    }
+    exit_code(status)
+}

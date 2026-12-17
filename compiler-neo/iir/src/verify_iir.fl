@@ -347,6 +347,7 @@ pub fn verify_iir_unit(
         let _ = seen.insert(id);
         let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: id }
         let target: ?DeclId = view match {
+            .fn_ref(d) => d,
             .call_direct(c) => c.target,
             .drop_call(d) or .drop_trait_object(d) => d.witness,
             .drop_call_ptr(d) => d.witness,

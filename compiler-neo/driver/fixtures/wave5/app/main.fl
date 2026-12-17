@@ -1,0 +1,5 @@
+use numbers.answer;
+
+pub fn main() -> u32 {
+    answer(21u32)
+}

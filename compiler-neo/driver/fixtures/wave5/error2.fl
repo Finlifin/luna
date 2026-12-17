@@ -1,0 +1,13 @@
+enum ParseErr {
+    Bad(u32),
+}
+
+fn run() -> !ParseErr u32 {
+    error ParseErr.Bad(42u32)
+}
+
+pub fn main() -> u32 {
+    run()! {
+        ParseErr.Bad(x) => x,
+    }
+}

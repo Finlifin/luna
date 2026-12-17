@@ -1,0 +1,14 @@
+fn choose(x: T, y: T, pick: bool) -> T where T {
+    pick match {
+        true => x,
+        false => y,
+    }
+}
+
+fn twice(x: i32) -> i32 {
+    x + x
+}
+
+pub fn main() -> i32 {
+    twice(choose(19i32, 12i32, true)) + 4i32
+}

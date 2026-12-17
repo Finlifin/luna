@@ -1,0 +1,31 @@
+effect inner(x: u32, catch k: Continuation) -> u32;
+effect outer(x: u32, catch k: Continuation) -> u32;
+
+fn both() -> #[inner, outer] u32 {
+    inner(13u32)# + outer(29u32)#
+}
+
+fn forward() -> #outer u32 {
+    both()# {
+        inner(
+            x,
+            k,
+        ) =>
+            do {
+                resume x;
+            },
+    }
+        + 1u32
+}
+
+pub fn main() -> u32 {
+    forward()# {
+        outer(
+            x,
+            k,
+        ) =>
+            do {
+                resume x - 1u32;
+            },
+    }
+}

@@ -1,0 +1,17 @@
+enum ReadErr {
+    Empty,
+}
+
+fn run() -> !ReadErr u32 {
+    error ReadErr.Empty
+}
+
+fn forward() -> !ReadErr u32 {
+    run()!
+}
+
+pub fn main() -> u32 {
+    forward()! {
+        ReadErr.Empty => 9,
+    }
+}

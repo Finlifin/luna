@@ -1,0 +1,75 @@
+{-
+    Copy stable declarations once after the instance queue drains.
+    The borrowed interned strings outlive all joined code generation jobs.
+-}
+use luna_base.{Blake3Hasher, DeclId, ExtraSlice}
+use luna_fcu.Fcu;
+use luna_iir.{CodegenDecl, CodegenInfo}
+use luna_pool.{NicheKind, TermId}
+use requests.DriverErr;
+use std.prelude.*;
+
+fn snapshot(fc: *Fcu<>, units: Slice<luna_iir.IirUnit<>>) -> &fc !DriverErr CodegenInfo {
+    var decls = Vec<CodegenDecl>.new();
+    var fields = Vec<TermId>.new();
+    var hash = Blake3Hasher.new();
+    hash.write_str("luna.codegen.inputs.v1");
+    for i in 0usize..fc.decls.first_local().as(usize) + fc.decls.len() {
+        let id = DeclId.new(i.as(u32)).ok_or(DriverErr.CompilationFailed)!;
+        let meta = fc.metadata(id)! {
+            _ => return error DriverErr.CacheCorrupted,
+        }
+        let layout = fc.layout(id)! {
+            _ => return error DriverErr.CacheCorrupted,
+        }
+        let signature = fc.signature(id)! {
+            _ => return error DriverErr.CacheCorrupted,
+        }
+        let value = fc.const_value(id)! {
+            _ => return error DriverErr.CacheCorrupted,
+        }
+        let niche = if layout is l? do { l.niche } else { NicheKind.none }
+        let name = fc.strings.get(meta.name).unwrap_or("");
+        hash.write_u64(name.byte_length());
+        hash.write_str(name);
+        hash.write_str(meta.kind'tag_name);
+        hash.write_str(niche'tag_name);
+        let count = fc.field_count(id);
+        let range = ExtraSlice.new(fields.len().as(u32), count.as(u32)).ok_or(DriverErr.CompilationFailed)!;
+        hash.write_u64(count.as(u64));
+        for j in 0usize..count {
+            let field = fc.field_type(id, j).ok_or(DriverErr.CacheCorrupted)!;
+            fields.push(field);
+            hash.write_u64(fc.pool.content_hash(field));
+        }
+        var row = CodegenDecl { name: meta.name, kind: meta.kind, niche: niche, fields: range, value: null, signature: null }
+        hash.write_u32(signature.is_some().select(1u32, 0u32));
+        if signature is sig? do {
+            row.signature = sig.term();
+            hash.write_u64(fc.pool.content_hash(sig.term()));
+        }
+        hash.write_u32(value.is_some().select(1u32, 0u32));
+        if value is v? do {
+            row.value = v.term();
+            hash.write_u64(fc.pool.content_hash(v.term()));
+        }
+        decls.push(row);
+    }
+    for i in 0usize..units.len() {
+        let decl = units[i].key.decl.*.index();
+        decls[decl].link.* = units[i].link_attrs.*;
+    }
+    for i in 0usize..decls.len() {
+        let link? = decls[i].link.* else { continue; }
+        continue while link == luna_iir.FunctionLinkAttrs.default_internal();
+        hash.write_u64(i.as(u64));
+        hash.write_str(link.call_conv'tag_name);
+        hash.write_u32(link.export_c.select(1u32, 0u32));
+        hash.write_u32(link.no_mangle.select(1u32, 0u32));
+        hash.write_u32(link.is_cold.select(1u32, 0u32));
+        hash.write_u32(link.is_weak.select(1u32, 0u32));
+        hash.write_u32(link.is_variadic.select(1u32, 0u32));
+        hash.write_u32(link.is_test.select(1u32, 0u32));
+    }
+    CodegenInfo { strings: fc.strings, declarations: decls, fields: fields, digest: hash.finish_256() }
+}

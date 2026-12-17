@@ -1,0 +1,11 @@
+effect ask(x: u32, catch k: Continuation) -> u32;
+
+fn request(x: u32) -> #ask u32 {
+    ask(x)# + ask(2u32)#
+}
+
+pub fn main() -> u32 {
+    request(40u32)# {
+        ask(x, _) => x + 2u32,
+    }
+}

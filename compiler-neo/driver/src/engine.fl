@@ -49,6 +49,11 @@ where
     pub fn execute(*self, cmd: DriverCommand, input_path: str) -> !DecideAllocErr(alloc) !DriverErr DriverResponse<.A = A, .allocator = alloc> {
         cmd match {
             .check_cmd
+            or .build_cmd(_)
+            or .run_cmd
+            or .test_cmd
+            or .dump_cmd(.llvm)
+            or .dump_cmd(.asm)
             or .dump_cmd(.iir)
             or .comptime_cmd =>
                 self.execute_semantic(cmd, SemanticRequest { path: input_path, entry: if cmd == .comptime_cmd { "main" } else { "" } }),
@@ -62,7 +67,7 @@ where
         cmd: DriverCommand,
         request: SemanticRequest,
     ) -> !DecideAllocErr(alloc) !DriverErr DriverResponse<.A = A, .allocator = alloc> {
-        let response = semantic.process(cmd, request, self.options.*)!;
+        let response = semantic.process(cmd, request, self.options.*, .backend = self.backend)!;
         deliver_domain_alloc<alloc>(DriverErr, self.try_response(response))
     }
 

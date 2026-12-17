@@ -34,8 +34,13 @@ pub fn main() -> i32 {
         .show_version => emit_out(LUNA_VERSION),
         .run_driver(cmd) => {
             if args.get_ref(2usize) is sub? do {
-                if (cmd matches .dump_cmd(_)) and sub.as_str() == "iir" {
-                    return semantic_args.dispatch_semantic(.dump_cmd(.iir), args.ref);
+                if cmd matches .dump_cmd(_) {
+                    sub.as_str() match {
+                        "iir" => return semantic_args.dispatch_semantic(.dump_cmd(.iir), args.ref),
+                        "llvm" => return semantic_args.dispatch_semantic(.dump_cmd(.llvm), args.ref),
+                        "asm" => return semantic_args.dispatch_semantic(.dump_cmd(.asm), args.ref),
+                        _ => {},
+                    }
                 }
                 if (cmd matches .inspect_cmd(_)) and sub.as_str() == "summary" {
                     return semantic_args.dispatch_semantic(.inspect_cmd(.verify_insp), args.ref);
@@ -44,7 +49,7 @@ pub fn main() -> i32 {
             if cmd matches .format_cmd or .dump_cmd(_) {
                 return dispatch(cmd, args.ref);
             }
-            if cmd matches .check_cmd or .comptime_cmd or .inspect_cmd(_) or .eval_cmd(_) {
+            if cmd matches .check_cmd or .build_cmd(_) or .run_cmd or .test_cmd or .comptime_cmd or .inspect_cmd(_) or .eval_cmd(_) {
                 return semantic_args.dispatch_semantic(cmd, args.ref);
             }
             emit_err("luna: command unavailable in the self-hosted compiler", EXIT_FAIL)

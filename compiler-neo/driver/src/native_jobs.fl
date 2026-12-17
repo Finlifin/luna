@@ -1,0 +1,116 @@
+{-
+    Each task owns its compiler session and publishes to one private
+    slot. The parent collects in CGU order after all workers join.
+-}
+use luna_backend_llvm.{LlvmBackend, LlvmBackendErr}
+use luna_fcu.Fcu;
+use luna_iir.{CguPlan, CguUnit, CodegenBackend, CodegenConfig}
+use luna_pool.SemanticPool;
+use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
+use requests.DriverErr;
+use std.prelude.*;
+use std.sync.{Mutex, Send}
+
+struct Product {
+    bytes: Vec<u8> = Vec<u8>.new(),
+    fault: ?LlvmBackendErr = null,
+    write_failed: bool = false,
+}
+
+impl Send for Product {}
+
+struct Batch {
+    host: *LlvmBackend,
+    config: *CodegenConfig,
+    pool: *SemanticPool<>,
+    plan: *CguPlan,
+    slots: Vec<Mutex<Product>>,
+    dir: str,
+}
+
+struct Compile {
+    batch: *Batch,
+    index: usize,
+}
+
+-- The pool and frozen CGU are borrowed until ThreadPool.run joins.
+impl Send for Compile {}
+
+impl Task for Compile {
+    fn run(self, worker: usize) -> Control {
+        let view = self.batch;
+        let unit = view.plan.*.groups[self.index];
+        let guard = view.slots[view.slots.len() - 1usize - self.index].lock();
+        let product = guard.as_ptr();
+        let key = unit.cache_key.*;
+        let path = codegen_cache.location(view.dir.*, key, view.config.*.artifact.*);
+        if codegen_cache.read(path.as_str(), key) is hit? do {
+            product.bytes.* = hit;
+            return Control.proceed;
+        }
+        let generated = unit.kind.* match {
+            .continuation_runtime => view.host.*.compile_cont_runtime(view.config.*),
+            _ => view.host.*.compile_cgu(unit, view.pool.*, view.config.*),
+        }
+        let bytes = generated! {
+            e => {
+                product.fault.* = e;
+                return Control.proceed;
+            },
+        }
+        codegen_cache.publish(path.as_str(), key, bytes.ref)! {
+            _ => product.write_failed.* = true,
+        }
+        product.bytes.* = bytes;
+        Control.proceed
+    }
+}
+
+fn compile_all(
+    host: *LlvmBackend,
+    fc: *Fcu<>,
+    plan: *CguPlan,
+    cfg: *CodegenConfig,
+    dir: str,
+    jobs: u16,
+    explicit_cache: bool,
+) -> !DriverErr Vec<Vec<u8>> {
+    let count = plan.groups.len();
+    return error DriverErr.InvalidRequest while count == 0usize;
+    let workers = jobs.as(usize).max(1usize).min(count);
+    var slots = Vec<Mutex<Product>>.with_capacity(count);
+    for _ in 0usize..count {
+        slots.push(Mutex<Product>.new(Product {}));
+    }
+    var work = Batch { host: host, config: cfg, pool: fc.pool, plan: plan, slots: slots, dir: dir }
+    dispatch(work.ref, workers)!;
+    var outputs = Vec<Vec<u8>>.with_capacity(count);
+    for i in 0usize..count {
+        let product = work.slots.pop().unwrap().into_inner();
+        if product.fault is fault? do {
+            let group = plan.groups[i];
+            if not group.units.is_empty() {
+                return error codegen.failure(fc, group.units[0usize].key.decl.*, "native code generation", fault'tag_name);
+            }
+            return error DriverErr.CompilationFailed;
+        }
+        return error DriverErr.IoFailed while (explicit_cache and product.write_failed) or product.bytes.is_empty();
+        outputs.push(product.bytes);
+    }
+    outputs
+}
+
+fn dispatch(work: *Batch, workers: usize) -> !DriverErr void {
+    let count = work.slots.len();
+    var threads = ThreadPool<Compile>.new(workers)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    var batch = TaskGroup<Compile>.new();
+    for i in 0usize..count {
+        batch.push(Compile { batch: work, index: i });
+    }
+    let stats = threads.run(batch)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    return error DriverErr.CompilationFailed while stats.completed() != count;
+}

@@ -84,6 +84,7 @@ pub struct CodegenConfig {
     pub lto: LtoMode,
     pub debug: DebugLevel,
     pub separate_debug: bool,
+    pub include_runtime: bool = false,
     pub artifact: ArtifactKind,
     pub entry: ?DeclId = null,
     pub opt_size: u8 = 0u8,

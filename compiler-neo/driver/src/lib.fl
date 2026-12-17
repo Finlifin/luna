@@ -27,5 +27,6 @@ use project;
 
 use acceptance;
 use codegen_cache;
+use native_tests;
 use negative_tests;
 use semantic;

@@ -1,0 +1,1 @@
+pub const PACKAGE = { name: "app", version: "0.1.0", namespace: "sample", entry: "main.fl", dependencies: { numbers: { path: "../numbers" } } }

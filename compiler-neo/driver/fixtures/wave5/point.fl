@@ -1,0 +1,13 @@
+struct Point {
+    a: u32,
+    b: u32,
+}
+
+fn at(v: Point) -> u32 {
+    v.a
+}
+
+pub fn main() -> u32 {
+    let v = Point { a: 2u32, b: 3u32 }
+    at(v)
+}

@@ -1,0 +1,147 @@
+{-
+    All command modes share the verified instance queue. The entry wrapper
+    belongs to the owning group. A file emission request asks for one
+    module; executable builds retain the independently cached partitions.
+-}
+use codegen.Bindings;
+use luna_backend_llvm.LlvmBackend;
+use luna_base.{DeclId, Digest128, PackageId}
+use luna_fcu.Fcu;
+use luna_iir.{ArtifactKind, CguPlan, CodegenBackend, CodegenConfig}
+use requests.{DriverCommand, DriverErr, SemanticRequest, SessionOptions}
+use std.path.Path;
+use std.prelude.*;
+
+struct Native {
+    host: *LlvmBackend,
+    pkg: PackageId,
+    req: SemanticRequest,
+    options: SessionOptions,
+    bindings: *Bindings,
+    cache: str,
+    abi: Digest128,
+}
+
+fn find_main(fc: *Fcu<>, pkg: PackageId) -> !DriverErr ?DeclId {
+    var result: ?DeclId = null;
+    for i in 0usize..fc.decls.len() {
+        let id = DeclId.new(fc.decls.first_local() + i.as(u32)).unwrap();
+        let src? = fc.decls.source(id) else { continue; }
+        continue while src.pkg != pkg or src.owner.item_tag != .fn_def or src.owner.lexical_parent.is_some() or src.owner.modifiers.is_comptime;
+        continue while fc.strings.get(src.owner.name) != "main";
+        return error codegen.failure(fc, id, "entry selection", "ambiguous main") while result.is_some();
+        result = id;
+    }
+    result
+}
+
+impl Native {
+    fn products(*self, selected: ?DeclId, entry: ?DeclId, kind: ArtifactKind, single: bool) -> !DriverErr Vec<Vec<u8>> where quote fc: *Fcu {
+        let opts = self.options.*;
+        let units = codegen.instances<fc>(self.pkg.*, selected, opts, self.bindings.*, null)!;
+        let info = codegen_inputs.snapshot(fc, units.as_slice())!;
+        let cfg = CodegenConfig {
+            target: opts.target,
+            opt_level: opts.opt_level,
+            opt_size: opts.opt_size,
+            lto: if opts.thin_lto { .thin_lto } else { .none },
+            debug: opts.debug,
+            separate_debug: opts.separate_debug,
+            include_runtime: single,
+            artifact: kind,
+            entry: entry,
+            info: info.ref,
+        }
+        let plan = CguPlan.build(units, cfg, .backend = self.abi.*, .single_module = single);
+        native_jobs.compile_all(self.host.*, fc, plan.ref, cfg.ref, self.cache.*, opts.jobs, not self.req.cache_dir.is_empty())
+    }
+
+    fn objects(*self, id: DeclId) -> !DriverErr Vec<Vec<u8>> where quote fc: *Fcu {
+        self.products<fc>(id, id, if self.options.thin_lto.* { .thinlto_bitcode } else { .native_object }, false)
+    }
+}
+
+fn destination(req: SemanticRequest, suffix: str) -> !DriverErr String<> {
+    var name = String<>.from_str(req.output);
+    if name.is_empty() {
+        name.push_str(Path.new(req.path).file_stem().unwrap_or("a"));
+        if name.is_empty() or name.as_str() == "." {
+            name = String<>.from_str("a");
+        }
+        name.push_str(suffix);
+    }
+    return error DriverErr.InvalidRequest while name.as_str() == req.path or same_file(req.path, name.as_str());
+    name
+}
+
+fn same_file(input: str, output: str) -> bool {
+    let source = std.fs.metadata(input)! {
+        _ => return false,
+    }
+    let dest = std.fs.metadata(output)! {
+        _ => return false,
+    }
+    source.dev() == dest.dev() and source.inode() == dest.inode()
+}
+
+fn file_kind(cmd: DriverCommand) -> !DriverErr Tuple<ArtifactKind, str> {
+    cmd match {
+        .build_cmd(.native_object) => (.native_object, ".o"),
+        .build_cmd(.thinlto_bitcode) => (.thinlto_bitcode, ".bc"),
+        .build_cmd(.llvm_ir_text) or .dump_cmd(.llvm) => (.llvm_ir_text, ".ll"),
+        .build_cmd(.target_asm) or .dump_cmd(.asm) => (.target_asm, ".s"),
+        _ => error DriverErr.InvalidRequest,
+    }
+}
+
+fn execute(
+    host: *LlvmBackend,
+    pkg: PackageId,
+    selected: ?DeclId,
+    cmd: DriverCommand,
+    req: SemanticRequest,
+    opts: SessionOptions,
+    bindings: *Bindings,
+    log: *String<>,
+) -> !DriverErr i32 where quote fc: *Fcu {
+    let abi = host.backend_abi_id();
+    if abi == Digest128.ZERO {
+        log.push_str("luna: failed to initialize the native backend\n");
+        return error DriverErr.CompilationFailed;
+    }
+    let cache = codegen_cache.directory(req.cache_dir, opts.no_cache or (cmd matches .dump_cmd(_)))!;
+    let build = Native { host: host, pkg: pkg, req: req, options: opts, bindings: bindings, cache: cache.as_str(), abi: abi }
+    return test_runner.run<fc>(build.ref, log) while cmd == .test_cmd;
+    let main = find_main(fc, pkg)!;
+    if req.emit_only or (cmd matches .dump_cmd(_) or .build_cmd(.thinlto_bitcode) or .build_cmd(.llvm_ir_text) or .build_cmd(.target_asm)) {
+        let (kind, suffix) = file_kind(cmd)!;
+        let wrapper = if selected.is_none() or main == selected { main } else { null }
+        let bytes = build.products<fc>(selected, wrapper, kind, true)!;
+        if cmd matches .dump_cmd(_) {
+            for i in 0usize..bytes.len() {
+                let text = String<>.from_utf8(bytes[i].as_slice())! {
+                    _ => return error DriverErr.CompilationFailed,
+                }
+                log.push_str(text.as_str());
+            }
+        } else {
+            let path = destination(req, suffix)!;
+            luna_fcu.publish_artifact(path.as_str(), bytes[0usize])! {
+                _ => return error DriverErr.IoFailed,
+            }
+        }
+        return 0i32;
+    }
+    let entry = if selected.is_some() { selected } else { main }
+    let id? = entry else {
+        log.push_str("luna: executable requires a main function or --entry NAME\n");
+        return error DriverErr.CompilationFailed;
+    }
+    let bytes = build.objects<fc>(id)!;
+    if cmd == .run_cmd {
+        return linker.execute(req, bytes.ref, opts.thin_lto, log);
+    }
+    let output = destination(req, "")!;
+    linker.publish(req, bytes.ref, opts.thin_lto, output.as_str(), log)!;
+    0i32
+}

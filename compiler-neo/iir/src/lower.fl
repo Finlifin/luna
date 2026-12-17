@@ -148,7 +148,13 @@ impl Lower {
         self.depth.* += 1usize;
         let raw = self.lower_expr(frame)!;
         self.depth.* -= 1usize;
-        self.bind_target(id.index(), raw)!;
+        if self.out.*.op_of(raw) == RawIirOp.FN_REF {
+            if self.edges.* is table? do {
+                table.refs.push((id, raw));
+            }
+        } else {
+            self.bind_target(id.index(), raw)!;
+        }
         let result = self.cleanup(frame, raw)!;
         self.emitted.set(id.index(), result);
         result
@@ -261,7 +267,7 @@ pub fn lower_body(
 ) -> !IirVerifyErr IirUnit<>
 where
     outcomes
-        modify(fc)
+        modify(fc, edges)
             and kill(fc.pool.bindings_view(), .heap, .external)
             and read(body, summary, words, type_args, carried, overlay, edges, .heap, .external)
             and write(.heap, .external)
