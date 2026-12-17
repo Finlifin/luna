@@ -1,0 +1,32 @@
+use std.prelude.*;
+
+enum Phase {
+    early,
+    late,
+}
+
+derive Clone, Copy, Eq for Phase;
+
+struct Frame where quote seed: *u32, at: Phase {
+    offset: u32,
+}
+
+impl Frame<seed, at> where quote seed: *u32, at: Phase {
+    fn phase(*self) -> Phase = at;
+    fn read(*self) -> u32 = if self.phase() == .early { seed.* + self.offset.* } else { seed.* }
+}
+
+fn choose(seed: *u32, early: bool) -> u32 {
+    if early {
+        let f = Frame<seed, Phase.early> { offset: 2u32 }
+        return f.ref.read();
+    }
+    let f = Frame<seed, Phase.late> { offset: 2u32 }
+    f.ref.read()
+}
+
+test phases {
+    var seed = 40u32;
+    std.panic.assert_eq(choose(seed.ref, true), 42u32);
+    std.panic.assert_eq(choose(seed.ref, false), 40u32);
+}
