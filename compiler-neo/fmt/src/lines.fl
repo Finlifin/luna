@@ -24,6 +24,22 @@ struct InfixGroup {
 
 derive Clone, Copy for InfixGroup;
 
+-- A delimiter owns a sequence of expressions. Suspend the outer operator
+-- stack and chain so an argument cannot consume the callee or its siblings.
+struct ListGroup {
+    prefix: Doc,
+    parts: ?Doc = null,
+    outer_chain: bool,
+    base: usize,
+    depth: usize,
+    end: usize,
+    padded: bool,
+    clause: bool,
+    forced: bool,
+}
+
+derive Clone, Copy for ListGroup;
+
 struct Lines
 where
     .A: Type = std.mem.DefaultAllocator,
@@ -36,6 +52,7 @@ where
     region_width: usize = 0usize,
     region_crlf: bool = false,
     infix: Vec<InfixGroup, .A = A, .allocator = allocator>,
+    lists: Vec<ListGroup, .A = A, .allocator = allocator>,
     current: ?Doc,
     pending: Vec<AnnotatedLine<A, allocator>, .A = A, .allocator = allocator>,
     widest: usize,
@@ -52,6 +69,7 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
             output: String<.A = A, .allocator = alloc>.new(),
             docs: Docs<.A = A, .allocator = alloc>.new(),
             current: null,
+            lists: Vec<ListGroup, .A = A, .allocator = alloc>.new(),
             infix: Vec<InfixGroup, .A = A, .allocator = alloc>.new(),
             pending: Vec<AnnotatedLine<A, alloc>, .A = A, .allocator = alloc>.new(),
             widest: 0usize,
@@ -157,16 +175,17 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
     -- in a left-associative chain share a group. A comparison inside a
     -- disjunction, for example, can still fit when the disjunction breaks.
     fn operand(*self, next: ?Binary) -> !AllocErr Doc {
+        let base = if self.lists.is_empty() { 0usize } else { self.lists.get(self.lists.len() - 1usize).unwrap().base }
         var body = self.current.*.unwrap();
         self.current.* = null;
         if self.has_chain.* {
             body = self.docs.group(body)!;
             self.has_chain.* = false;
-            if not self.infix.is_empty() {
+            if self.infix.len() > base {
                 body = self.docs.nest(self.style.tab_spaces.*.as(usize), body)!;
             }
         }
-        while not self.infix.is_empty() {
+        while self.infix.len() > base {
             let top = self.infix.get(self.infix.len() - 1usize).unwrap();
             var chain = false;
             if next is op? do {
@@ -177,7 +196,7 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
             body = self.docs.concat(top.before, body)!;
             if not chain {
                 body = self.docs.group(body)!;
-                if not self.infix.is_empty() {
+                if self.infix.len() > base {
                     body = self.docs.nest(self.style.tab_spaces.*.as(usize), body)!;
                 }
             }
@@ -185,7 +204,71 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
         body
     }
 
+    fn start_list(*self, depth: usize, end: usize, padded: bool, clause: bool, forced: bool) -> !AllocErr void {
+        let prefix = self.current.*.unwrap();
+        self
+            .lists
+            .try_push(
+                ListGroup {
+                    prefix: prefix,
+                    outer_chain: self.has_chain.*,
+                    base: self.infix.len(),
+                    depth: depth,
+                    end: end,
+                    padded: padded,
+                    clause: clause,
+                    forced: forced,
+                },
+            )!;
+        self.has_chain.* = false;
+        self.current.* = self.docs.try_text("")!;
+    }
+
+    fn active_list(*self, depth: usize) -> ?ListGroup {
+        return null while self.lists.is_empty();
+        let item = self.lists.get(self.lists.len() - 1usize).unwrap();
+        if item.depth == depth { item } else { null }
+    }
+
+    fn list_item(*self) -> !AllocErr void {
+        let part = self.operand(null)!;
+        let top = self.lists.get(self.lists.len() - 1usize).unwrap();
+        let gap = when {
+            top.forced => self.docs.hard_line()!,
+            top.padded or top.parts.is_some() => self.docs.line()!,
+            else => self.docs.soft_line()!,
+        }
+        let next = self.docs.concat(gap, part)!;
+        let combined = if top.parts is prev? do { self.docs.concat(prev, next)! } else { next }
+        self.lists.get_ref(self.lists.len() - 1usize).unwrap().parts.* = combined;
+        self.current.* = self.docs.try_text("")!;
+    }
+
+    fn end_list(*self, trailing: bool) -> !AllocErr void {
+        self.list_item()!;
+        let top = self.lists.pop().unwrap();
+        var items = self.docs.nest(self.style.tab_spaces.*.as(usize), top.parts.unwrap())!;
+        if top.clause {
+            let head = self.docs.concat(self.docs.line()!, self.docs.try_text("where")!)!;
+            items = self.docs.concat(head, items)!;
+        }
+        if trailing {
+            let gap = when {
+                top.forced => self.docs.hard_line()!,
+                top.padded => self.docs.line()!,
+                else => self.docs.soft_line()!,
+            }
+            items = self.docs.concat(items, gap)!;
+        }
+        self.has_chain.* = top.outer_chain;
+        self.current.* = self.docs.concat(top.prefix, self.docs.group(items)!)!;
+    }
+
     fn queue(*self) -> !AllocErr void {
+        -- A verbatim region or hard line may terminate a document early.
+        while not self.lists.is_empty() {
+            self.end_list(false)!;
+        }
         let row = self.docs.group(self.operand(null)!)!;
         let hard = self.docs.hard_line()!;
         let block = self.docs.nest(self.indent.*, self.docs.concat(hard, row)!)!;

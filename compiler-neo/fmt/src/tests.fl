@@ -254,3 +254,23 @@ test import_group_breaks_include_both_braces {
     let short = formatted("--% .max_width 36\npub use effects.{A, B};");
     std.panic.assert(short.contains("pub use effects.{A, B};"));
 }
+
+test argument_groups_isolate_infix_and_nested_lists {
+    let call = formatted("--% .max_width 20, .use_small_heuristics .max\nfn f(){foo(a + b, c + d)}");
+    std.panic.assert(call.contains("    foo(\n        a + b,\n        c + d\n    )"));
+    let nested = formatted("--% .max_width 24, .use_small_heuristics .max\nfn f(){outer(inner(one, two), x + y)}");
+    std.panic.assert(nested.contains("    outer(\n        inner(one, two),\n        x + y\n    )"));
+    let signature = formatted("--% .max_width 28\nfn f(x:T)->T where T,requires T :- Eq { x }");
+    std.panic.assert(signature.contains("-> T\nwhere\n    T,\n    requires T :- Eq\n{"));
+}
+
+test collection_and_parameter_groups_align_their_own_closers {
+    let code =
+        formatted(
+            "--% .max_width 25, .use_small_heuristics .max\nfn sample(alpha: Alpha,beta:Beta) {let a=(alpha + b,c + d);let b=[alpha + b,c + d];let c=Point {x: alpha + b, y: c + d};}",
+        );
+    std.panic.assert(code.contains("fn sample(\n    alpha: Alpha,\n    beta: Beta\n) {"));
+    std.panic.assert(code.contains("let a = (\n        alpha + b,\n        c + d\n    );"));
+    std.panic.assert(code.contains("let b = [\n        alpha + b,\n        c + d\n    ];"));
+    std.panic.assert(code.contains("let c = Point {\n        x: alpha + b,\n        y: c + d\n    };"));
+}

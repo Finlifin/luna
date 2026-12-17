@@ -28,6 +28,7 @@ struct Mark {
     constant: bool = false,
     clause: bool = false,
     where_start: ?usize = null,
+    list_end: ?usize = null,
     attribute_end: bool = false,
     path: bool = false,
     multiline: bool = false,

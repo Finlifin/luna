@@ -184,13 +184,24 @@ impl Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
     }
 
     fn print_token(*self, i: usize) -> ![AllocErr, FormatErr] usize {
-        var mark = self.mark(i);
-        if mark.kind == TokenKind.kw_where {
-            let remaining = self.scope.style.max_width.*.as(usize).saturating_sub(self.lines.column.*);
-            mark.multiline = mark.multiline or mark.width.saturating_add(3usize) > remaining;
-        }
+        let mark = self.mark(i);
         let edge = mark.edge(self.after_dot());
-        let gap = self.separator(edge, i, mark);
+        var gap = self.separator(edge, i, mark);
+        if self.lines.active_list(self.stack.len()) is group? do {
+            if group.end == i {
+                let trailing = if group.clause { mark.kind == TokenKind.punct_lbrace } else { mark.kind != TokenKind.punct_gt }
+                self.lines.end_list(trailing)!;
+                if trailing {
+                    gap = Gap.tight;
+                }
+            } else {
+                if self.last.* is left? do {
+                    if is_open(left.token) or left.token == TokenKind.punct_comma or (group.clause and left.token == TokenKind.kw_where) {
+                        gap = Gap.tight;
+                    }
+                }
+            }
+        }
         self.begin_token(mark, gap)!;
         let keep = self.scope.keep_next.*;
         self.scope.keep_next.* = Keep.format;
@@ -205,7 +216,25 @@ impl Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
             self.enter(frame)!;
         }
         let text = self.slice(self.start(i), self.end(i));
-        self.lines.literal(text, gap)!;
+        let clause = mark.kind == TokenKind.kw_where and not mark.multiline and mark.list_end.is_some() and self.lines.current.*.is_some();
+        if not clause {
+            self.lines.literal(text, gap)!;
+        }
+        if mark.kind == TokenKind.punct_comma and self.lines.active_list(self.stack.len()).is_some() {
+            self.lines.list_item()!;
+        }
+        if mark.list_end is end? do {
+            let ordinary =
+                (self.frame.* == Frame.list or self.frame.* == Frame.object)
+                    and is_open(mark.kind)
+                    and not mark.context_open
+                    and not self.mark(end).context_close;
+            if end > i + 1usize and (clause or ordinary) {
+                self
+                    .lines
+                    .start_list(self.stack.len(), end, clause or self.frame.* == Frame.object, clause, groups.force_break(mark, self.scope.style.*))!;
+            }
+        }
         self.last.* = edge;
         self.last_end.* = self.end(i);
         if mark.kind == TokenKind.kw_where {
