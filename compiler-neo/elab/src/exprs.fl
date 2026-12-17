@@ -39,6 +39,7 @@ struct Expressions where quote fc: *Fcu {
     impl use @cmtt.code;
     impl use @expr_stage.staged;
     impl use @expr_runtime.runtime;
+    impl use @expr_sequences.sequences;
 
     impl use @closures.closures;
     impl use @effects.effects;
@@ -170,7 +171,9 @@ impl Expressions<fc> where quote fc: *Fcu {
             .error_handle => self.error_handler(n)!,
             .ext_call => self.product(n, want)!,
             .projection => self.projection(n)!,
-            .object_expr => self.object_literal(n)!,
+            .object_expr => self.object_literal(n, want)!,
+            .list_expr or .tuple_expr => self.sequence_literal(n, tag == .list_expr, want)!,
+            .index_expr => self.index(n)!,
             .effect_req => self.effect_request(n)!,
             .effect_handle => self.handler(n)!,
             .call => self.call(n, want, null)!,

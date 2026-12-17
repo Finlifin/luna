@@ -1,0 +1,207 @@
+{-
+    Literal syntax supplies arguments to the ordinary NF binder. The
+    physical array/product view is selected by the declaration which
+    binds the builtin, never by an identifier at the use site.
+-}
+use exprs.{Expressions, ty}
+use ingest.builtin_binding;
+use luna_base.{DeclId, SymId}
+use luna_body_ir.{BodyOperand, ExprId, RawOp, pack2}
+use luna_fcu.Fcu;
+use luna_hir.{HirNode, HirNodeId}
+use luna_pool.{RawTermTag, RuntimeEnvId, TermId, TypeRef}
+use sigs.Binder;
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+struct Sequence {
+    len: usize,
+    element: ?TypeRef = null,
+    fields: Vec<TypeRef>,
+}
+
+impl Sequence {
+    fn at(*self, i: usize) -> ?TypeRef {
+        return null while i >= self.len.*;
+        if self.element.* is t? do {
+            return t;
+        }
+        self.fields.get(i)
+    }
+}
+
+impl:sequences Expressions<fc> where quote fc: *Fcu {
+    fn materialize(*self, n: HirNode, v: ExprId, steps: *Vec<ExprId>) -> !ElabErr ExprId {
+        let temp = self.declare(SymId.EMPTY, self.value_type(v), false, false)!;
+        let _ = self.unit.*.slots.pop();
+        steps.push(self.emit(n, RawOp.LET, pack2(temp.raw_u32(), v.raw_u32()), ty(TermId.TY_VOID)));
+        self.unit.*.body.local_read(temp, .span = n.span)! {
+            _ => return error ElabErr.InvalidExpression,
+        }
+    }
+
+    fn finish_steps(*self, n: HirNode, steps: Slice<ExprId>, value: ExprId) -> !ElabErr ExprId {
+        return value while steps.is_empty();
+        self.unit.*.body.block(steps, value, self.value_type(value), .span = n.span)! {
+            _ => return error ElabErr.InvalidExpression,
+        }
+    }
+
+    fn has_spread(*self, n: HirNode) -> !ElabErr bool {
+        for i in 0usize..n.children.len_usize() {
+            let part = self.node(self.child(n, i)!);
+            return true while part.element matches .clause(.expand_argument);
+        }
+        false
+    }
+
+    fn component(*self, parent: TypeRef, t: TermId) -> TypeRef {
+        return ty(t) while not parent.has_runtime_env();
+        let empty = Vec<TypeRef>.new();
+        fc.pool.try_instantiate(TypeRef.with_env(t, parent.env), empty.as_slice()).unwrap()
+    }
+
+    fn shape(*self, t: TypeRef) -> !ElabErr Sequence {
+        let core = t.core;
+        return error ElabErr.InvalidType while fc.pool.tag_of(core) != RawTermTag.NORMAL_FORM_TYPE;
+        let decl = DeclId.new(fc.pool.extra_word(core, 0usize).unwrap()).ok_or(ElabErr.InvalidType)!;
+        let mut_fields = Vec<TypeRef>.new();
+        var shape = Sequence { len: 0usize, fields: mut_fields }
+        if builtin_binding(fc, self.input.*, "Array") == decl {
+            return error ElabErr.InvalidType while fc.pool.extra_word(core, 1usize) != 2u32;
+            let n = self.signature_term(core, 3usize)!;
+            return error ElabErr.InvalidType while fc.pool.tag_of(n) != RawTermTag.VAL_INT;
+            shape.len = fc.pool.data_of(n).as(usize);
+            shape.element = self.component(t, self.signature_term(core, 2usize)!);
+            return shape;
+        }
+        return error ElabErr.InvalidType while builtin_binding(fc, self.input.*, "Tuple") != decl;
+        for i in 2usize..fc.pool.extra_slice(core).len_usize() {
+            let arg = self.signature_term(core, i)!;
+            let fields = fc.pool.product_items(arg)! {
+                _ => return error ElabErr.InvalidType,
+            }
+            for j in 0usize..fields.len() {
+                let field = self.component(t, fields.get(j).unwrap());
+                shape.fields.push(field);
+            }
+        }
+        shape.len = shape.fields.len();
+        shape
+    }
+
+    fn share_environment(*self, types: Slice<TypeRef>, cores: *Vec<TermId>) -> RuntimeEnvId {
+        var pure_values = true;
+        for i in 0usize..types.len() {
+            pure_values = pure_values and not types[i].*.has_runtime_env();
+        }
+        if pure_values {
+            for i in 0usize..types.len() {
+                cores.push(types[i].core.*);
+            }
+            return RuntimeEnvId.EMPTY;
+        }
+        let ordinary = Vec<?TypeRef>.new();
+        let empty = Vec<TypeRef>.new();
+        let (key, env) = fc.pool.canonicalize_open_key(self.unit.*.owner.*, types, ordinary.as_slice(), ty(TermId.TY_VOID), empty.as_slice());
+        for i in 0usize..types.len() {
+            cores.push(fc.pool.key_term(key.decl_inputs, i).unwrap());
+        }
+        env
+    }
+
+    fn literal_instance(*self, head: DeclId, types: Slice<TypeRef>) -> !ElabErr TypeRef {
+        var values = Vec<TermId>.new();
+        let env = self.share_environment(types, values.ref);
+        var binder = Binder.open(fc, self.input.*, self.unit.*.owner.*)!;
+        let names = Vec<SymId>.new();
+        let named = Vec<TermId>.new();
+        let core = binder.apply_terms(head, values.as_slice(), names.as_slice(), named.as_slice())!;
+        TypeRef.with_env(core, env)
+    }
+
+    fn index(*self, n: HirNode) -> !ElabErr ExprId {
+        return error ElabErr.InvalidCall while n.children.len != 2u32;
+        let base = self.check(self.child(n, 0usize)!, null)!;
+        let shape = self.shape(self.value_type(base))!;
+        let index = self.check(self.child(n, 1usize)!, ty(TermId.TY_USIZE))!;
+        let t = if self.unit.*.body.body.op_of(index) == RawOp.LIT_U64 {
+            let position = self.unit.*.body.body.raw_data_of(index).unwrap().as(usize);
+            shape.ref.at(position).ok_or(ElabErr.InvalidExpression)!
+        } else {
+            shape.element.ok_or(ElabErr.InvalidType)!
+        }
+        self.emit(n, RawOp.INDEX, pack2(base.raw_u32(), index.raw_u32()), t)
+    }
+
+    fn expand_sequence(*self, n: HirNode, spread: ExprId, values: *Vec<ExprId>) -> !ElabErr void {
+        let seq = self.shape(self.value_type(spread))!;
+        self.unit.*.budgets.spend(seq.len.as(u64))!;
+        for i in 0usize..seq.len {
+            let t = seq.ref.at(i).unwrap();
+            let at = self.emit(n, RawOp.LIT_U64, i.as(u64), ty(TermId.TY_USIZE));
+            values.push(self.emit(n, RawOp.INDEX, pack2(spread.raw_u32(), at.raw_u32()), t));
+        }
+    }
+
+    fn sequence_literal(*self, n: HirNode, array: bool, want: ?TypeRef) -> !ElabErr ExprId {
+        let binding = if array { "Array" } else { "Tuple" }
+        let head = builtin_binding(fc, self.input.*, binding).ok_or(ElabErr.UnknownName)!;
+        var expected = Sequence { len: 0usize, fields: Vec<TypeRef>.new() }
+        let target = self.operand_type(want);
+        if target is t? do {
+            expected = self.shape(t)!;
+            return error ElabErr.TypeMismatch while expected.element.is_some() != array;
+        }
+        let expanded = self.has_spread(n)!;
+        var steps = Vec<ExprId>.new();
+        var values = Vec<ExprId>.new();
+        for i in 0usize..n.children.len_usize() {
+            let id = self.child(n, i)!;
+            let v = self.node(id);
+            if v.element matches .clause(.expand_argument) {
+                let arg = self.check(self.child(v, 0usize)!, null)!;
+                let temp = self.materialize(v, arg, steps.ref)!;
+                self.expand_sequence(v, temp, values.ref)!;
+                continue;
+            }
+            var hint = expected.ref.at(values.len());
+            if hint.is_none() and array and not values.is_empty() {
+                hint = self.value_type(values.get(0usize).unwrap());
+            }
+            let value = self.check(id, hint)!;
+            if expanded {
+                values.push(self.materialize(v, value, steps.ref)!);
+            } else {
+                values.push(value);
+            }
+        }
+        return error ElabErr.TypeMismatch while target.is_some() and values.len() != expected.len;
+        var terms = Vec<TypeRef>.new();
+        var fields = Vec<BodyOperand>.new();
+        for i in 0usize..values.len() {
+            let value = values.get(i).unwrap();
+            let t = self.value_type(value);
+            if expected.ref.at(i) is known? do {
+                return error ElabErr.TypeMismatch while known != t;
+            }
+            if array and i != 0usize {
+                return error ElabErr.TypeMismatch while terms.get(0usize) != t;
+            } else {
+                terms.push(t);
+            }
+            fields.push(.expr(value));
+        }
+        if array {
+            if terms.is_empty() {
+                terms.push(expected.element.ok_or(ElabErr.UnresolvedMandatoryObligation)!);
+            }
+            let n = fc.pool.alloc_term(RawTermTag.VAL_INT, values.len().as(u32));
+            terms.push(ty(n));
+        }
+        let t = self.literal_instance(head, terms.as_slice())!;
+        let op = if array { RawOp.ARRAY } else { RawOp.TUPLE }
+        let value = self.packet(n, op, .word(fields.len().as(u32)), fields.as_slice(), t)!;
+        self.finish_steps(n, steps.as_slice(), value)
+    }
+}

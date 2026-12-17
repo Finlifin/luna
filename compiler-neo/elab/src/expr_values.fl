@@ -40,17 +40,18 @@ impl:values Expressions<fc> where quote fc: *Fcu {
             let count = fc.pool.extra_word(t.core, 0usize).unwrap().as(usize);
             for i in 0usize..count {
                 if fc.pool.extra_word(t.core, i * 2usize + 1usize) == name.raw_u32() {
-                    return Field { index: i, decl: null, t: TypeRef.with_env(self.signature_term(t.core, i * 2usize + 2usize)!, t.env) }
+                    return Field { index: i, decl: null, t: self.component(t, self.signature_term(t.core, i * 2usize + 2usize)!) }
                 }
             }
             return error ElabErr.UnknownName;
         }
         let decl? = self.nominal(t.core) else { return error ElabErr.InvalidType; }
-        let owner? = self.input.*.owner(decl) else { return error ElabErr.InvalidDeclaration; }
-        let root = self.node(owner.node);
+        let input? = self.input.*.for_decl(decl) else { return error ElabErr.InvalidDeclaration; }
+        let owner = input.owner(decl).unwrap();
+        let root = input.hir.node(owner.node).unwrap();
         var index = 0usize;
         for i in 0usize..root.children.len_usize() {
-            let entry = self.node(self.child(root, i)!);
+            let entry = input.hir.node(input.hir.child(owner.node, i).unwrap()).unwrap();
             continue while not (entry.element matches .clause(.field));
             if entry.name == name {
                 let field_type? = fc.field_type(decl, index) else { return error ElabErr.InvalidType; }
@@ -77,76 +78,147 @@ impl:values Expressions<fc> where quote fc: *Fcu {
         self.emit(n, op, pack2(base.raw_u32(), field.index.as(u32)), field.t)
     }
 
-    fn product(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
-        let annotation = self.type_at(self.child(n, 0usize)!)!;
-        let t = if want is required? do {
-            if required.core == annotation { required } else { ty(annotation) }
-        } else {
-            ty(annotation)
-        }
-        let decl? = self.nominal(t.core) else { return error ElabErr.InvalidType; }
-        let count = fc.field_count(decl);
-        var values = Vec<?ExprId>.new();
-        var order = Vec<usize>.new();
-        for i in 0usize..count {
-            values.push(null);
-        }
-        var permuted = false;
-        for i in 1usize..n.children.len_usize() {
-            let prop = self.node(self.child(n, i)!);
-            let name? = prop.name else { return error ElabErr.InvalidExpression; }
-            let f = self.field(t, name)!;
-            return error ElabErr.InvalidExpression while f.index >= count or values.get(f.index).unwrap().is_some();
-            permuted = permuted or f.index != order.len();
-            let v = self.check(self.child(prop, 0usize)!, f.t)!;
-            values.set(f.index, v);
-            order.push(f.index);
-        }
-        return error ElabErr.InvalidExpression while count != order.len();
-        var steps = Vec<ExprId>.new();
-        if permuted {
-            let mark = self.unit.*.slots.len();
+    fn field_names(*self, t: TypeRef) -> !ElabErr Vec<SymId> {
+        var keys = Vec<SymId>.new();
+        if fc.pool.tag_of(t.core) == RawTermTag.RECORD {
+            let count = fc.pool.extra_word(t.core, 0usize).unwrap().as(usize);
             for i in 0usize..count {
-                let index = order.get(i).unwrap();
-                let value = values.get(index).unwrap().unwrap();
-                let local = self.declare(SymId.EMPTY, self.value_type(value), false, false)!;
-                steps.push(self.emit(n, RawOp.LET, pack2(local.raw_u32(), value.raw_u32()), ty(TermId.TY_VOID)));
-                let e = self.unit.*.body.local_read(local, .span = n.span).unwrap();
-                values.set(index, e);
+                let raw = fc.pool.extra_word(t.core, 1usize + i * 2usize).unwrap();
+                keys.push(SymId.new(raw).ok_or(ElabErr.InvalidType)!);
             }
-            self.unit.*.slots.truncate(mark);
+            return keys;
         }
-        var words = Vec<BodyOperand>.new();
-        words.push(.word(count.as(u32)));
-        for i in 0usize..count {
-            words.push(.expr(values.get(i).unwrap().unwrap()));
+        let decl = self.nominal(t.core).ok_or(ElabErr.InvalidType)!;
+        let input = self.input.*.for_decl(decl).ok_or(ElabErr.InvalidDeclaration)!;
+        let owner = input.owner(decl).unwrap();
+        return error ElabErr.InvalidType while owner.item_tag != .struct_def;
+        let root = input.hir.node(owner.node).unwrap();
+        for i in 0usize..root.children.len_usize() {
+            let field = input.hir.node(input.hir.child(owner.node, i).unwrap()).unwrap();
+            continue while not (field.element matches .clause(.field));
+            keys.push(field.name.ok_or(ElabErr.InvalidType)!);
         }
-        let record = self.packet(n, RawOp.RECORD, .decl(decl), words.as_slice(), t)!;
-        return record while not permuted;
-        self.unit.*.body.block(steps.as_slice(), record, t, .span = n.span)! {
-            _ => return error ElabErr.InvalidExpression,
-        }
+        keys
     }
 
-    fn object_literal(*self, n: HirNode) -> !ElabErr ExprId {
-        var words = Vec<u32>.new();
-        var fields = Vec<BodyOperand>.new();
-        words.push(n.children.len);
-        for i in 0usize..n.children.len_usize() {
-            let prop = self.node(self.child(n, i)!);
-            let name? = prop.name else { return error ElabErr.InvalidExpression; }
-            for j in 0usize..i {
-                return error ElabErr.InvalidExpression while words.get(1usize + j * 2usize) == name.raw_u32();
+    fn product(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
+        let annotation = self.type_at(self.child(n, 0usize)!)!;
+        var target = ty(annotation);
+        if self.operand_type(want) is expected? do {
+            if expected.core == annotation {
+                target = expected;
             }
-            let v = self.check(self.child(prop, 0usize)!, null)!;
-            let t = self.value_type(v);
-            return error ElabErr.Unsupported while t.has_runtime_env();
-            fields.push(.expr(v));
-            words.push(name.raw_u32());
-            words.push(t.core.raw_u32());
         }
-        let core = fc.pool.intern(RawTermTag.RECORD, 0u32, words.as_slice());
-        self.packet(n, RawOp.ANON_RECORD, .word(n.children.len), fields.as_slice(), ty(core))
+        self.record(n, 1usize, target)
+    }
+
+    fn object_literal(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
+        self.record(n, 0usize, self.operand_type(want))
+    }
+
+    fn record(*self, n: HirNode, start: usize, target: ?TypeRef) -> !ElabErr ExprId {
+        let dynamic_object = target == ty(TermId.TY_OBJECT);
+        var keys = Vec<SymId>.new();
+        var values = Vec<ExprId>.new();
+        var steps = Vec<ExprId>.new();
+        let spread = self.has_spread(n)!;
+        for i in start..n.children.len_usize() {
+            let child = self.node(self.child(n, i)!);
+            if child.element matches .clause(.expand_argument) {
+                let source = self.check(self.child(child, 0usize)!, null)!;
+                let t = self.value_type(source);
+                let names = self.field_names(t)!;
+                let temp = self.materialize(child, source, steps.ref)!;
+                for j in 0usize..names.len() {
+                    let name = names.get(j).unwrap();
+                    let field = self.field(t, name)!;
+                    let op = if field.decl.is_some() { RawOp.FIELD } else { RawOp.ANON_FIELD }
+                    let v = self.emit(child, op, pack2(temp.raw_u32(), field.index.as(u32)), field.t);
+                    keys.push(name);
+                    values.push(v);
+                }
+                continue;
+            }
+            let key = child.name.ok_or(ElabErr.InvalidExpression)!;
+            var expected: ?TypeRef = null;
+            if target is t? do {
+                if not dynamic_object {
+                    expected = self.field(t, key)!.t;
+                }
+            }
+            var value = self.check(self.child(child, 0usize)!, expected)!;
+            if spread {
+                value = self.materialize(child, value, steps.ref)!;
+            }
+            values.push(value);
+            keys.push(key);
+        }
+        for i in 0usize..keys.len() {
+            for j in 0usize..i {
+                return error ElabErr.InvalidExpression while keys.get(i) == keys.get(j);
+            }
+        }
+        let count = values.len();
+        var packet = Vec<BodyOperand>.new();
+        let value = when {
+            dynamic_object => {
+                for i in 0usize..count {
+                    packet.push(.symbol(keys.get(i).unwrap()));
+                    packet.push(.expr(values.get(i).unwrap()));
+                }
+                self.packet(n, RawOp.OBJECT, .word(count.as(u32)), packet.as_slice(), ty(TermId.TY_OBJECT))!
+            },
+            target.is_some() => {
+                let t = target.unwrap();
+                let decl = self.nominal(t.core);
+                let expected = self.field_names(t)!;
+                return error ElabErr.InvalidExpression while count != expected.len();
+                var ordered = Vec<?ExprId>.new();
+                var permuted = false;
+                for i in 0usize..count {
+                    ordered.push(null);
+                    permuted = permuted or expected.get(i) != keys.get(i);
+                }
+                for i in 0usize..count {
+                    let f = self.field(t, keys.get(i).unwrap())!;
+                    var v = self.coerce(n, values.get(i).unwrap(), f.t)!;
+                    if permuted and not spread {
+                        v = self.materialize(n, v, steps.ref)!;
+                    }
+                    ordered.set(f.index, v);
+                }
+                if decl.is_some() {
+                    packet.push(.word(count.as(u32)));
+                }
+                for i in 0usize..count {
+                    packet.push(.expr(ordered.get(i).unwrap().unwrap()));
+                }
+                if decl is d? do {
+                    self.packet(n, RawOp.RECORD, .decl(d), packet.as_slice(), t)!
+                } else {
+                    self.packet(n, RawOp.ANON_RECORD, .word(count.as(u32)), packet.as_slice(), t)!
+                }
+            },
+            else => {
+                var types = Vec<TypeRef>.new();
+                for i in 0usize..count {
+                    let v = values.get(i).unwrap();
+                    types.push(self.value_type(v));
+                    packet.push(.expr(v));
+                }
+                var cores = Vec<TermId>.new();
+                let env = self.share_environment(types.as_slice(), cores.ref);
+                var words = Vec<u32>.new();
+                words.push(count.as(u32));
+                for i in 0usize..count {
+                    words.push(keys.get(i).unwrap().raw_u32());
+                    words.push(cores.get(i).unwrap().raw_u32());
+                }
+                let core = fc.pool.intern(RawTermTag.RECORD, 0u32, words.as_slice());
+                self.packet(n, RawOp.ANON_RECORD, .word(count.as(u32)), packet.as_slice(), TypeRef.with_env(core, env))!
+            },
+        }
+        self.finish_steps(n, steps.as_slice(), value)
     }
 
     fn place_root(*self, id: HirNodeId, steps: *Vec<Field>) -> !ElabErr Tuple<LocalIdx, TypeRef> {
