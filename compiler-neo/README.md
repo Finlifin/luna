@@ -50,12 +50,18 @@ Layer 4 — 统一请求引擎与单二进制入口
 ```
 
 - 语法分析器沿用手写 PEG 风格，以有序选择和前瞻区分声明与语句，用 Pratt 分别解析表达式与模式。
-  解析诊断会随可恢复的树一起返回。跨项编辑或无法验证旧边界时，局部重解析可回退到重解析后缀或全量解析。
+  解析诊断会随可恢复的树一起返回。复用顶层项前同时校验后继 token，避免漏掉新接入的 `else` 或后缀。
+  跨项编辑或无法验证旧边界时，局部重解析可回退到重解析后缀或全量解析。
+- `DriverResponse.sources` 保留产生诊断时的源码快照。CLI 按文件、起点、长度和错误码排序，
+  再用字节跨度渲染行列、源码、多标签、注记与帮助。`diagnostic.Label.half_open` 可表示文件起点的空区间。
 - 格式化读取最近的 `flurryfmt.fl`，按配置文件目录匹配忽略路径。输出前重新分词和解析，
-  核对结构指纹及注释数量。空行、长表达式换行和尾逗号的布局与 Stage-0 仍有差异。
+  核对结构指纹及注释数量。方法链、二元表达式和导入列表用嵌套文档计算折行。
+  独占一行或紧随左花括号的 `--% .off` 保留后续原文，直到 `--% .on`、所属右花括号或文件末尾。
+  空行、长表达式换行和尾逗号的布局与 Stage-0 仍有差异。
 - 清单的 PACKAGE、UMBRELLA 和依赖对象分别允许 21、5 和 8 个字段。`tier` 单独拒绝。
+  清单对象的显式字段优先于展开的默认值，重复显式字段报错。工作区成员逐段检查规范路径是否仍在根目录内。
   模块树可以从 VFS 快照构建。包级解析要求导入全部解析，单文件分析允许报告缺失导入后继续。
-  当前宏展开覆盖包含文件和 `define` 模板，尚未接通二类构造宏的 PEG 求值。
+  当前宏展开覆盖包含文件和 `define` 模板，包括具名、定长和重复捕获的嵌套调用。尚未接通二类构造宏的 PEG 求值。
 - `dump --emit hir` 按单文件建立包根与作用域，并将声明、局部绑定、模式和 13 种 Take View 降级到扁平 HIR。
   限定名只查询目标模块可见成员。命令行尚未载入外部包，遇到缺失模块或导入时报告 E4002 或 E4005，
   输出可用的本地 HIR 并返回 1。词法或语法出错时可用 `--emit ast` 查看恢复后的树。
@@ -77,12 +83,18 @@ Layer 4 — 统一请求引擎与单二进制入口
 
 ## 已知上游与 Stage-0 边界记录
 
+- `AstNodeView<map, file, .tree = tree>` 和 `HirExprView<.hir = hir>` 用具名实参指定所属树。
+  使用 Arena 时同时传入与树一致的 `.A` 和 `.allocator`。诊断和源码映射可分别使用不同的分配器。
+- `resolve/src/assemble.fl` 的 `build_package_set_base`、`extend_package_set` 和 `resolve_file` 仍使用默认分配器。
+  后续需要同时贯通源文件计划、导入链接、冻结树复制和分配错误传播，并以自定义分配器验证构建和扩展。
 - [0357](../issues/0357-quote-argument-identity/README.md)、[0358](../issues/0358-local-quote-effect-row/README.md) 和
   [0360](../issues/0360-local-quote-in-allocator-scope/README.md) 涉及运行时依赖身份、局部效应行和原生调用。
   格式化内部分析快照使用默认分配器，布局、返回文本与 diff 使用调用方分配器。
+  驱动内部的源码映射与单条诊断仍使用默认分配器，响应文本和诊断列表使用调用方分配器。
 - [0359](../issues/0359-enum-array-context/README.md) 记录泛型数组实参的枚举元素类型与 ABI 偏差。
 - [0361](../issues/0361-packed-associated-constant/README.md) 记录打包结构关联常量的值方法读取偏差。
 - [0362](../issues/0362-string-array-iteration/README.md) 记录遍历字符串数组触发的 E7305 诊断。
+- [0363](../issues/0363-manifest-object-spread.md) 记录 Stage-0 对清单对象展开的解析和字段覆盖偏差。
 - 冷缓存首次检查 `source_map` 依赖可能触发 [issues/0356-source-map-cold-cache-view-diagnostics.md](../issues/0356-source-map-cold-cache-view-diagnostics.md)（同缓存二次运行或先 build `compiler-neo/luna` 可绕过）。
 - 当前 `packages/fast_num` 与 `packages/cli_kit` 在本机 Stage-0 基线上有既有检查失败，`driver` 与 `luna` 暂未在 `package.fl` 中挂接 `json_kit_neo` 与 `cli_kit`，待上游修复后再接入。
 - `packages/llvm_kit` 当前覆盖 82/202 个 LLVM-C 符号，Phase 4 需在 `packages/llvm_kit` 增量补齐约 120 个 C-API 包装（严禁在 `compiler-neo/` 中绕过 `llvm_kit` 私写裸 `dlopen`）。
