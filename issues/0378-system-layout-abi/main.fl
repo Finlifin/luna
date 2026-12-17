@@ -1,0 +1,10 @@
+^attrs.abi(.system)
+pub struct Packet {
+    id: usize,
+    flags: i16,
+}
+
+pub fn main() -> i32 {
+    let packet = Packet { id: 1usize, flags: 0i16 }
+    packet.flags.as(i32)
+}
