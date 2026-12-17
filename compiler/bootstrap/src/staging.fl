@@ -818,7 +818,7 @@ impl Eval {
         while not take(s, p.ref, "}") {
             let pos = p;
             let label = identifier(s, p.ref);
-            let index = self.scope.declaration(id).index(s, pos, label);
+            let index = self.scope.declaration(id).field(self.files, owner, pos, label);
             if fields[index].*.is_some() {
                 s.reject(pos, "duplicate constant field");
             }
@@ -1046,7 +1046,7 @@ impl Eval {
                     }
                     return self.invoke_at(records, owner, p.*, locals, open, depth, id, value);
                 }
-                let index = self.scope.declaration(record).index(s, field, member);
+                let index = self.scope.declaration(record).field(self.files, owner, field, member);
                 let kind = self.scope.definitions[record].fields[index].* match {
                     .integer(k) => Kind.integer(k),
                     .boolean => Kind.boolean,

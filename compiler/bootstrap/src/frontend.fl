@@ -2106,6 +2106,7 @@ impl Resolver {
         let values = Vec<usize>.new();
         for i in 0usize..spans.len() {
             let span? = spans[i].* else { s.reject(end, "missing field initializer"); }
+            self.scope.*.declaration(id).check_field(self.files.*, self.owner.*, span.start, i);
             self.p.* = span.start;
             let ty = self.scope.*.definitions[id].fields[i].*;
             let value = self.expression(s, decls, 1usize, depth, .expected = ty);
@@ -2213,7 +2214,7 @@ impl Resolver {
             s.reject(pos, "expected struct");
         }
         let name = identifier(s, self.p);
-        let index = decl.index(s, pos, name);
+        let index = decl.field(self.files.*, self.owner.*, pos, name);
         let ty = self.scope.*.definitions[id].fields[index].*;
         if subject != base_type {
             let pointer = self.scope.*.wrapper(Origin.pointer, ty);
@@ -4726,7 +4727,7 @@ impl Paths {
         self.parts[index].* match {
             .indirect(pos, selector) => {
                 let s = files[v.owner].input();
-                let (actual, fields) = project_fields(scope, s, pos, ty);
+                let (actual, fields) = project_fields(scope, files, v.owner, pos, ty);
                 let .pointer(_) = actual else { s.reject(pos, "refcell requires a pointer"); }
                 self.region(scope, files, v, ty, fields, selector, values)
             },
@@ -4782,7 +4783,7 @@ impl Paths {
                 let api = item.contract.interface(scope, files, v.owner);
                 var at = item.member.*;
                 let name = identifier(s, at.ref);
-                let (actual, fields) = project_fields(scope, s, argument, ty);
+                let (actual, fields) = project_fields(scope, files, v.owner, argument, ty);
                 let items = self.trait_paths(scope, files, v.owner, argument, api, name, receiver, actual, depth);
                 while not fields.is_empty() {
                     let field? = fields.pop() else { break; }
@@ -4850,9 +4851,9 @@ impl Paths {
         selector match {
             range? => {
                 let s = files[v.owner].input();
-                let start = range.first.bind(scope, s, ty, v.pointer_receiver, values);
+                let start = range.first.bind(scope, files, v.owner, ty, v.pointer_receiver, values);
                 let end: ?Index = range.end match {
-                    i? => i.bind(scope, s, ty, v.pointer_receiver, values),
+                    i? => i.bind(scope, files, v.owner, ty, v.pointer_receiver, values),
                     null => null,
                 }
 
@@ -5024,7 +5025,7 @@ impl Paths {
         if view.owner != owner {
             s.reject(pos, "abstract specification value");
         }
-        let (result, fields) = project_fields(scope, s, self.observations[observation].start.*, ty);
+        let (result, fields) = project_fields(scope, files, owner, self.observations[observation].start.*, ty);
         (index, id, result, fields)
     }
 
@@ -5404,7 +5405,7 @@ impl Paths {
             if not decl.record.* {
                 s.reject(p, "expected record view");
             }
-            let field = decl.index(s, pos, name);
+            let field = decl.field(files, owner, pos, name);
             fields.push(field);
             current = scope.definitions[id].fields[field].*;
         }

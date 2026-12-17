@@ -354,6 +354,12 @@ fn flag(x: Flag.Output(.value)) -> bool { x }
 fn main() -> i32 { if flag(true) { read(42) } else { 0 } }
 """
 
+FIELD_PROVIDER = """
+pub struct Data { private x: i32, pub y: i32 }
+pub fn make() -> Data { Data { x: 40, y: 2 } }
+pub fn read(p: *Data) -> i32 { p.x.* + p.y.* }
+"""
+
 GROUPED_EFFECT = """effect enum Request {
     ask(value: i32) -> i32,
     reset(),
@@ -917,6 +923,15 @@ fn main() -> i32 { choose(false).* = 42; a }
     "staged_clause_domain": (staged_clause("pure comptime fn Choose(t: Type) -> Type where V: Type { V }", "Choose<i32>(1)"), None),
     "staged_clause_reorder": (staged_clause("pure comptime fn Choose() -> Type where K, V { V }", "Choose<.V = i32, .K = bool>()"), 42),
     "direct_effect": (DIRECT_EFFECT, 42),
+    "field_access_public": ({"data.fl": FIELD_PROVIDER, "main.fl": "fn main() -> i32 { let a = data.make(); a.y + 40 }"}, 42),
+    "field_access_child": ({"data.fl": FIELD_PROVIDER + "pub mod child { pub fn sum(p: *Data) -> i32 { p.x.* + p.y.* } }", "main.fl": "fn main() -> i32 { let a = data.make(); data.child.sum(a.ref) }"}, 42),
+    "field_access_owner": ({"data.fl": FIELD_PROVIDER, "main.fl": "fn main() -> i32 { let a = data.make(); data.read(a.ref) }"}, 42),
+    "field_access_package": ({"data.fl": FIELD_PROVIDER.replace("private ", ""), "main.fl": "fn main() -> i32 { let a = data.make(); a.x + a.y }"}, 42),
+    "field_access_private": ({"data.fl": FIELD_PROVIDER, "main.fl": "fn main() -> i32 { let a = data.make(); a.x + a.y }"}, None),
+    "field_access_pointer": ({"data.fl": FIELD_PROVIDER, "main.fl": "fn main() -> i32 { let a = data.make(); a.ref.x.* }"}, None),
+    "field_access_construct": ({"data.fl": FIELD_PROVIDER, "main.fl": "fn main() -> i32 { let a = data.Data { x: 1, y: 2 }; a.y }"}, None),
+    "field_access_staged": ({"data.fl": FIELD_PROVIDER, "main.fl": "const A: data.Data = data.Data { x: 40, y: 2 }; fn main() -> i32 { A.y }"}, None),
+    "field_access_contract": ({"data.fl": FIELD_PROVIDER, "main.fl": "fn read(p: *data.Data) -> i32 where outcomes read(p.x) { 42 } fn main() -> i32 { 42 }"}, None),
     "group_operation": (GROUPED_EFFECT, 42),
     "group_operation_whole": (GROUPED_EFFECT.replace("    reset(),", "").replace("#Request.ask", "#Request"), 42),
     "group_operation_same_name": ("effect enum Other { ask(value: i32) -> i32, } " + GROUPED_EFFECT.replace("Request.ask(x)", "Other.ask(x)"), None),

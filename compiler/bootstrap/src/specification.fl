@@ -37,7 +37,7 @@ impl Observation {
         let args = scope.variables(clause);
         let expected = self.result.resolve_in(scope, files, owner, clause, args.as_slice(), subject);
         let ptr = scope.wrapper(.pointer, .nominal(subject));
-        let (actual, _) = project_fields(scope, s, self.start.*, .pointer(ptr));
+        let (actual, _) = project_fields(scope, files, owner, self.start.*, .pointer(ptr));
         if actual != expected {
             s.reject(self.start.*, "incorrect specification result");
         }
@@ -55,7 +55,7 @@ pub enum Endpoint {
 derive Clone, Copy for Endpoint;
 
 impl Endpoint {
-    fn bind(self, scope: *Namespace, s: Input, receiver: ValueType, by_pointer: bool, values: ?Slice<Index>) -> ?Index {
+    fn bind(self, scope: *Namespace, files: Slice<Source>, owner: usize, receiver: ValueType, by_pointer: bool, values: ?Slice<Index>) -> ?Index {
         self match {
             .literal(n) => Index.fixed(n),
             .slot(i) => {
@@ -63,11 +63,12 @@ impl Endpoint {
                 args[i].*
             },
             .field(pos, load, offset) => {
+                let s = files[owner].input();
                 let .pointer(ptr) = receiver else { s.reject(pos, "expected view receiver"); }
                 let .nominal(id) = scope.definitions[ptr].args[0usize].* else { s.reject(pos, "expected record"); }
                 let record = scope.declaration(id);
                 var at = pos;
-                let member = record.index(s, pos, identifier(s, at.ref));
+                let member = record.field(files, owner, pos, identifier(s, at.ref));
                 if not record.record.* or load != by_pointer or scope.definitions[id].fields[member].* != ValueType.integer(.unsigned_size) {
                     s.reject(pos, "expected usize field value");
                 }
@@ -290,13 +291,14 @@ fn fields(s: Input, p: *usize) -> bool {
     false
 }
 
-pub fn project_fields(scope: *Namespace, s: Input, start: usize, input: ValueType) -> Tuple<ValueType, Vec<usize>> {
+pub fn project_fields(scope: *Namespace, files: Slice<Source>, owner: usize, start: usize, input: ValueType) -> Tuple<ValueType, Vec<usize>> {
     let indices = Vec<usize>.new();
-    let ty = project(scope, s, start, input, indices.ref);
+    let ty = project(scope, files, owner, start, input, indices.ref);
     (ty, indices)
 }
 
-fn project(scope: *Namespace, s: Input, start: usize, input: ValueType, indices: *Vec<usize>) -> ValueType {
+fn project(scope: *Namespace, files: Slice<Source>, owner: usize, start: usize, input: ValueType, indices: *Vec<usize>) -> ValueType {
+    let s = files[owner].input();
     let .pointer(id) = input else { s.reject(start, "expected pointer projection"); }
     var current = scope.definitions[id].args[0usize].*;
     var p = start;
@@ -307,7 +309,7 @@ fn project(scope: *Namespace, s: Input, start: usize, input: ValueType, indices:
         if not decl.record.* {
             s.reject(p, "expected record projection");
         }
-        let index = decl.index(s, p, identifier(s, p.ref));
+        let index = decl.field(files, owner, p, identifier(s, p.ref));
         indices.push(index);
         current = scope.definitions[record].fields[index].*;
     }
@@ -355,7 +357,7 @@ impl Projection {
         let result = self.result.resolve_in(scope, files, self.owner.*, self.clause.*, values.as_slice(), null);
         let indices = Vec<usize>.new();
         let .pointer(_) = result else { s.reject(self.pos.*, "expected pointer projection result"); }
-        if project(scope, s, self.start.*, ty, indices.ref) != result {
+        if project(scope, files, self.owner.*, self.start.*, ty, indices.ref) != result {
             s.reject(self.pos.*, "incorrect specification result");
         }
         ty
@@ -394,7 +396,7 @@ impl Application {
         let root = self.callee.nodes[self.callee.nodes.len() - 1usize];
         let pos = root.pos.*;
         let indices = Vec<usize>.new();
-        let actual = project(scope, s, self.argument.*, ty, indices.ref);
+        let actual = project(scope, files, owner, self.argument.*, ty, indices.ref);
         if self.load.* {
             s.reject(pos, "indirect projection requires a storage origin");
         }
@@ -442,7 +444,7 @@ impl Application {
                     s.reject(pos, "incorrect specification argument");
                 },
         }
-        let _ = project(scope, s, item.start.*, actual, indices.ref);
+        let _ = project(scope, files, item.owner.*, item.start.*, actual, indices.ref);
         indices
     }
 }

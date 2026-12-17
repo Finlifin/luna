@@ -806,6 +806,7 @@ struct VariantGroup {
 }
 
 pub struct Template {
+    visibility: Vec<Access>,
     c_abi: bool,
     intrinsic: bool,
     groups: Vec<VariantGroup>,
@@ -948,6 +949,10 @@ impl Template {
                     p.* = stage.declare(scope, s, probe, self.owner.*, access, false, .parent = scope.templates.len());
                     continue;
                 }
+                if self.record.* {
+                    self.visibility.push(access);
+                    p.* = probe;
+                }
             }
             let path = qualify(prefix, identifier(s, p));
             for i in 0usize..self.members.len() {
@@ -1029,6 +1034,18 @@ impl Template {
             s.reject(pos, "expected enum");
         }
         self.index(s, pos, name)
+    }
+
+    fn check_field(*self, files: Slice<Source>, caller: usize, pos: usize, field: usize) {
+        if not self.record.* or not visible(files, self.visibility[field].*, self.owner.*, caller) {
+            files[caller].input().reject(pos, "inaccessible record field");
+        }
+    }
+
+    fn field(*self, files: Slice<Source>, caller: usize, pos: usize, name: str) -> usize {
+        let index = self.index(files[caller].input(), pos, name);
+        self.check_field(files, caller, pos, index);
+        index
     }
 
     fn index(*self, s: Input, pos: usize, name: str) -> usize {
@@ -1811,6 +1828,7 @@ impl Namespace {
         }
         self.headers.push(Header { parent: null, owner: owner, params: params, body: TypeBody.nominal(self.templates.len()) });
         let decl = Template {
+            visibility: Vec<Access>.new(),
             c_abi: false,
             intrinsic: false,
             groups: Vec<VariantGroup>.new(),
