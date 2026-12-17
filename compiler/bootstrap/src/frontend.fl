@@ -947,7 +947,34 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
             let explicit = not is_test and take(s, p.ref, "->");
             var view: ?usize = null;
             let returns = Vec<ReturnInput>.new();
-            while explicit and take(s, p.ref, "&") {
+            var row: ?TypeUse = null;
+            var has_row = false;
+            let errors = Vec<Tuple<usize, usize>>.new();
+            let output = TypeUse.empty();
+            while explicit {
+                let start = p;
+                if take(s, p.ref, "!") {
+                    let (arity, end) = output.error_inputs(s, p, errors.len());
+                    errors.push((start, arity));
+                    p = end;
+                    continue;
+                }
+                if take(s, p.ref, "#") {
+                    if contract.is_some() or strategy.is_some() or is_pure or has_row or not errors.is_empty() {
+                        s.reject(p, "unsupported effect contract");
+                    }
+                    has_row = true;
+                    let list = take(s, p.ref, "[");
+                    if not list or not take(s, p.ref, "]") {
+                        row = TypeUse.parse(s, p.ref);
+                        if list {
+                            let _ = take(s, p.ref, ",");
+                            expect(s, p.ref, "]");
+                        }
+                    }
+                    continue;
+                }
+                break while not take(s, p.ref, "&");
                 let grouped = take(s, p.ref, "(");
                 while true {
                     let pos = p;
@@ -989,23 +1016,10 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                     break while take(s, p.ref, ")");
                 }
             }
-            var row: ?TypeUse = null;
-            if explicit and take(s, p.ref, "#") {
-                if contract.is_some() or strategy.is_some() or is_pure {
-                    s.reject(p, "unsupported effect contract");
-                }
-                let list = take(s, p.ref, "[");
-                if not list or not take(s, p.ref, "]") {
-                    row = TypeUse.parse(s, p.ref);
-                    if list {
-                        let _ = take(s, p.ref, ",");
-                        expect(s, p.ref, "]");
-                    }
-                }
-            }
             var result: ?TypeUse = null;
-            if explicit and not take(s, p.ref, "void") {
-                result = TypeUse.parse(s, p.ref);
+            if explicit and (not errors.is_empty() or not take(s, p.ref, "void")) {
+                p = output.finish_result(s, p, errors.ref);
+                result = output;
             }
             var clause: ?usize = implementation match {
                 index? => implementations[index].clause.*,

@@ -391,6 +391,40 @@ impl TypeUse {
         ty
     }
 
+    fn empty() -> Self = TypeUse { delayed: false, nodes: Vec<TypeNode>.new() }
+
+    fn error_inputs(*self, s: Input, start: usize, depth: usize) -> Tuple<usize, usize> {
+        var p = start;
+        var arity = 1usize;
+        if take(s, p.ref, "[") {
+            while not take(s, p.ref, "]") {
+                p = self.expression(s, p, depth + 1usize);
+                arity += 1usize;
+                break while take(s, p.ref, "]");
+                expect(s, p.ref, ",");
+            }
+        } else {
+            p = self.expression(s, p, depth + 1usize);
+            arity += 1usize;
+        }
+        (arity, p)
+    }
+
+    fn finish_result(*self, s: Input, start: usize, errors: *Vec<Tuple<usize, usize>>) -> usize {
+        var p = start;
+        if take(s, p.ref, "void") {
+            self.nodes.push(TypeNode { labels: Vec<?usize>.new(), pos: p, path: String.new(), arity: 0usize, prefix: .unit });
+        } else {
+            self.delayed.* = take(s, p.ref, "defer");
+            p = self.expression(s, p, errors.len());
+        }
+        while not errors.is_empty() {
+            let (pos, arity) = errors.pop().unwrap();
+            self.nodes.push(TypeNode { labels: Vec<?usize>.new(), pos: pos, path: String.new(), arity: arity, prefix: .fallible });
+        }
+        p
+    }
+
     fn expression(*self, s: Input, offset: usize, depth: usize, .callee: bool = false) -> usize {
         if depth > 128usize {
             s.reject(offset, "type nesting limit");
@@ -436,18 +470,8 @@ impl TypeUse {
             return p;
         }
         if take(s, p.ref, "!") {
-            var arity = 1usize;
-            if take(s, p.ref, "[") {
-                while not take(s, p.ref, "]") {
-                    p = self.expression(s, p, depth + 1usize);
-                    arity += 1usize;
-                    break while take(s, p.ref, "]");
-                    expect(s, p.ref, ",");
-                }
-            } else {
-                p = self.expression(s, p, depth + 1usize);
-                arity += 1usize;
-            }
+            let (arity, after) = self.error_inputs(s, p, depth);
+            p = after;
             if take(s, p.ref, "void") {
                 self.nodes.push(TypeNode { labels: Vec<?usize>.new(), pos: p, path: String.new(), arity: 0usize, prefix: .unit });
             } else {

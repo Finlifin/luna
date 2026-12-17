@@ -360,6 +360,15 @@ pub fn make() -> Data { Data { x: 40, y: 2 } }
 pub fn read(p: *Data) -> i32 { p.x.* + p.y.* }
 """
 
+ERROR_VIEW = """enum ReadErr { Empty, Invalid }
+pub fn wrap(p: *i32) -> !ReadErr &p *i32 { p }
+fn main() -> i32 {
+    let a = 42;
+    let x = wrap(a.ref)! { _ => return 1, }
+    x.*
+}
+"""
+
 GROUPED_EFFECT = """effect enum Request {
     ask(value: i32) -> i32,
     reset(),
@@ -932,6 +941,11 @@ fn main() -> i32 { choose(false).* = 42; a }
     "field_access_construct": ({"data.fl": FIELD_PROVIDER, "main.fl": "fn main() -> i32 { let a = data.Data { x: 1, y: 2 }; a.y }"}, None),
     "field_access_staged": ({"data.fl": FIELD_PROVIDER, "main.fl": "const A: data.Data = data.Data { x: 40, y: 2 }; fn main() -> i32 { A.y }"}, None),
     "field_access_contract": ({"data.fl": FIELD_PROVIDER, "main.fl": "fn read(p: *data.Data) -> i32 where outcomes read(p.x) { 42 } fn main() -> i32 { 42 }"}, None),
+    "error_view_inner": (ERROR_VIEW, 42),
+    "error_view_outer": (ERROR_VIEW.replace("!ReadErr &p", "&p !ReadErr"), 42),
+    "error_view_row": (ERROR_VIEW.replace("!ReadErr &p", "![ReadErr] &p"), 42),
+    "error_view_wrong": (ERROR_VIEW.replace("&p", "&other"), None),
+    "error_view_missing": (ERROR_VIEW.replace("&p ", ""), None),
     "group_operation": (GROUPED_EFFECT, 42),
     "group_operation_whole": (GROUPED_EFFECT.replace("    reset(),", "").replace("#Request.ask", "#Request"), 42),
     "group_operation_same_name": ("effect enum Other { ask(value: i32) -> i32, } " + GROUPED_EFFECT.replace("Request.ask(x)", "Other.ask(x)"), None),
