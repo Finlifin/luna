@@ -1,0 +1,251 @@
+{-
+    Transient typed projections over IIR operands. Arrays of references
+    are accessed via unit.input, with no second instruction graph.
+-}
+use luna_base.{DeclId, ExtraSlice}
+use luna_body_ir.{LocalIdx, PatId}
+use std.prelude.*;
+use unit.IirInstId;
+
+pub enum EffectAbi {
+    direct_passing,
+    direct,
+    capturing,
+    async_request,
+}
+
+pub enum ErrorKind {
+    error_new,
+    error_check,
+    error_payload,
+    error_coerce,
+}
+
+derive Clone, Copy, Eq, Debug for EffectAbi;
+derive Clone, Copy, Eq, Debug for ErrorKind;
+
+pub struct InstList {
+    range: ExtraSlice,
+}
+
+derive Clone, Copy, Eq, Debug for InstList;
+
+impl InstList {
+    pub fn len(self) -> usize = self.range.len_usize();
+    pub fn is_empty(self) -> bool = self.range.is_empty();
+
+    fn tail(self) -> Self {
+        Self { range: ExtraSlice.new(self.range.start + 1u32, self.range.len - 1u32).unwrap() }
+    }
+}
+
+pub struct Operands {
+    pub inputs: InstList,
+    pub aux: ExtraSlice,
+}
+
+derive Clone, Copy, Eq, Debug for Operands;
+
+pub struct ConstAddress {
+    pub decl: DeclId,
+    pub value: IirInstId,
+}
+
+derive Clone, Copy, Eq, Debug for ConstAddress;
+
+pub struct Block {
+    pub statements: InstList,
+    pub has_result: bool,
+}
+
+derive Clone, Copy, Eq, Debug for Block;
+
+pub struct Store {
+    pub target: LocalIdx,
+    pub value: IirInstId,
+    pub path: ExtraSlice,
+}
+
+derive Clone, Copy, Eq, Debug for Store;
+
+pub struct PatternBind {
+    pub pat: PatId,
+    pub inputs: InstList,
+}
+
+derive Clone, Copy, Eq, Debug for PatternBind;
+
+pub struct Branch {
+    pub condition: IirInstId,
+    pub yes: IirInstId,
+    pub no: ?IirInstId,
+}
+
+derive Clone, Copy, Eq, Debug for Branch;
+
+pub struct Switch {
+    pub scrutinee: IirInstId,
+    pub root: u32,
+    pub decisions: ExtraSlice,
+    pub branches: InstList,
+}
+
+derive Clone, Copy, Eq, Debug for Switch;
+
+pub struct Loop {
+    pub label: LocalIdx,
+    pub body: IirInstId,
+    pub vector_width: u32,
+}
+
+derive Clone, Copy, Eq, Debug for Loop;
+
+pub struct Leave {
+    pub label: LocalIdx,
+    pub result: ?IirInstId,
+}
+
+derive Clone, Copy, Eq, Debug for Leave;
+
+pub struct Call {
+    pub target: DeclId,
+    pub arguments: InstList,
+    pub bindings: ExtraSlice,
+}
+
+derive Clone, Copy, Eq, Debug for Call;
+
+pub struct Indirect {
+    pub callee: IirInstId,
+    pub arguments: InstList,
+    pub bindings: ExtraSlice,
+}
+
+derive Clone, Copy, Eq, Debug for Indirect;
+
+pub struct Construct {
+    pub decl: DeclId,
+    pub fields: InstList,
+    pub shape: ExtraSlice,
+}
+
+derive Clone, Copy, Eq, Debug for Construct;
+
+pub struct Project {
+    pub base: IirInstId,
+    pub index: u32,
+}
+
+derive Clone, Copy, Eq, Debug for Project;
+
+pub struct Closure {
+    pub body: IirInstId,
+    pub captures: InstList,
+    pub parameters: ExtraSlice,
+}
+
+derive Clone, Copy, Eq, Debug for Closure;
+
+pub struct Binary {
+    pub left: IirInstId,
+    pub right: IirInstId,
+    pub code: u32,
+    pub check_elided: bool,
+}
+
+derive Clone, Copy, Eq, Debug for Binary;
+
+pub struct Convert {
+    pub source: IirInstId,
+    pub kind: u32,
+}
+
+derive Clone, Copy, Eq, Debug for Convert;
+
+pub struct BitSlice {
+    pub source: IirInstId,
+    pub start: u32,
+    pub end: u32,
+}
+
+derive Clone, Copy, Eq, Debug for BitSlice;
+
+pub struct BitWindow {
+    pub source: IirInstId,
+    pub start: IirInstId,
+    pub end: IirInstId,
+}
+
+derive Clone, Copy, Eq, Debug for BitWindow;
+
+pub struct BitStore {
+    pub local: LocalIdx,
+    pub source: IirInstId,
+    pub selections: ExtraSlice,
+}
+
+derive Clone, Copy, Eq, Debug for BitStore;
+
+pub struct BitWrite {
+    pub pointer: IirInstId,
+    pub source: IirInstId,
+    pub selections: ExtraSlice,
+}
+
+derive Clone, Copy, Eq, Debug for BitWrite;
+
+pub struct ErrorTransfer {
+    pub kind: ErrorKind,
+    pub source: IirInstId,
+    pub conversion: u32,
+}
+
+derive Clone, Copy, Eq, Debug for ErrorTransfer;
+
+pub struct Catch {
+    pub source: IirInstId,
+    pub handlers: InstList,
+    pub patterns: ExtraSlice,
+}
+
+derive Clone, Copy, Eq, Debug for Catch;
+
+pub struct Handler {
+    pub computation: IirInstId,
+    pub handlers: InstList,
+    pub slots: ExtraSlice,
+}
+
+derive Clone, Copy, Eq, Debug for Handler;
+
+pub struct EffectRequest {
+    pub operation: DeclId,
+    pub abi: EffectAbi,
+    pub arguments: InstList,
+    pub bindings: ExtraSlice,
+}
+
+derive Clone, Copy, Eq, Debug for EffectRequest;
+
+pub struct Cleanup {
+    pub value: IirInstId,
+    pub drops: InstList,
+}
+
+derive Clone, Copy, Eq, Debug for Cleanup;
+
+pub struct DropSite {
+    pub local: LocalIdx,
+    pub field: u32,
+    pub unwind: bool,
+    pub witness: ?DeclId,
+}
+
+derive Clone, Copy, Eq, Debug for DropSite;
+
+pub struct Check {
+    pub condition: IirInstId,
+    pub role: u32,
+}
+
+derive Clone, Copy, Eq, Debug for Check;

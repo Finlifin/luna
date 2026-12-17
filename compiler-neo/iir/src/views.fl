@@ -1,0 +1,496 @@
+{-
+    Each packet begins with its instruction-reference count. Scalar
+    immediates and the schema-specific metadata never alias child ids.
+    Invalid encodings have their own tag and no readable payload.
+-}
+use luna_base.{DeclId, ExtraSlice, SymId}
+use luna_body_ir.{LocalIdx, PatId}
+use luna_pool.TermId;
+use payloads.{
+    Binary,
+    BitSlice,
+    BitStore,
+    BitWindow,
+    BitWrite,
+    Block,
+    Branch,
+    Call,
+    Catch,
+    Check,
+    Cleanup,
+    Closure,
+    ConstAddress,
+    Construct,
+    Convert,
+    DropSite,
+    EffectAbi,
+    EffectRequest,
+    ErrorKind,
+    ErrorTransfer,
+    Handler,
+    Indirect,
+    InstList,
+    Leave,
+    Loop,
+    Operands,
+    PatternBind,
+    Project,
+    Store,
+    Switch,
+}
+use std.mem.{Allocator, DefaultAllocator}
+use std.prelude.*;
+use unit.{IirInstId, IirUnit, RawIirOp}
+
+pub enum IirInstViewTag {
+    invalid,
+    unit_op,
+    lit_bool,
+    lit_char,
+    lit_f16,
+    lit_bf16,
+    lit_f32,
+    lit_f64,
+    lit_i64,
+    lit_u64,
+    lit_str,
+    lit_sym,
+    lit_term,
+    local,
+    fn_ref,
+    static_addr,
+    const_addr,
+    block,
+    let_local,
+    let_pattern,
+    assign_local,
+    assign_place,
+    if_op,
+    match_op,
+    loop_op,
+    break_op,
+    continue_op,
+    return_op,
+    discard,
+    unsafe_scope,
+    call_direct,
+    call_indirect,
+    intrinsic,
+    dyn_cast,
+    dyn_call,
+    tuple_value,
+    array_value,
+    record_value,
+    anon_record,
+    variant_unit,
+    variant_value,
+    field,
+    anon_field,
+    closure,
+    int_neg,
+    int_binary,
+    float_neg,
+    float_binary,
+    scalar_cmp,
+    bit_eq,
+    logical_not,
+    and_op,
+    or_op,
+    unary_conv,
+    bit_index,
+    bit_concat,
+    bit_slice,
+    bit_window,
+    bit_assign,
+    bit_update,
+    bit_write_ptr,
+    address_of,
+    read_ptr,
+    write_ptr,
+    ptr_field,
+    ptr_anon_field,
+    optional_present,
+    optional_absent,
+    error_wrap,
+    error_elim,
+    effect_computation,
+    effect_run,
+    effect_request,
+    effect_handle,
+    effect_resume,
+    cleanup_scope,
+    drop_call,
+    drop_trait_object,
+    runtime_check,
+    abort_oom,
+    drop_call_ptr,
+    ptr_elem,
+    union_init,
+}
+
+derive Clone, Copy, Eq, Debug for IirInstViewTag;
+
+pub pure comptime fn IirInstViewPayload(tag: Symbol) -> Type {
+    tag match {
+        .invalid => void,
+        .unit_op or .optional_absent or .abort_oom => void,
+        .lit_bool => bool,
+        .lit_char => u32,
+        .lit_f16 or .lit_bf16 or .lit_f32 or .lit_f64 or .lit_u64 => u64,
+        .lit_i64 => i64,
+        .lit_str or .lit_sym => SymId,
+        .lit_term => TermId,
+        .local => LocalIdx,
+        .fn_ref or .static_addr => DeclId,
+        .const_addr => ConstAddress,
+        .block => Block,
+        .let_local or .assign_local or .assign_place => Store,
+        .let_pattern => PatternBind,
+        .if_op => Branch,
+        .match_op => Switch,
+        .loop_op => Loop,
+        .break_op => Leave,
+        .continue_op => LocalIdx,
+        .return_op => ?IirInstId,
+        .discard
+        or .unsafe_scope
+        or .int_neg
+        or .float_neg
+        or .logical_not
+        or .address_of
+        or .read_ptr
+        or .optional_present
+        or .effect_resume => IirInstId,
+        .call_direct or .intrinsic or .dyn_cast or .dyn_call => Call,
+        .call_indirect => Indirect,
+        .tuple_value or .array_value => InstList,
+        .record_value or .variant_unit or .variant_value or .union_init => Construct,
+        .anon_record => Operands,
+        .field or .anon_field or .ptr_field or .ptr_anon_field => Project,
+        .closure => Closure,
+        .int_binary or .float_binary or .scalar_cmp or .bit_eq or .and_op or .or_op or .bit_index or .bit_concat or .write_ptr or .ptr_elem => Binary,
+        .unary_conv => Convert,
+        .bit_slice => BitSlice,
+        .bit_window => BitWindow,
+        .bit_assign or .bit_update => BitStore,
+        .bit_write_ptr => BitWrite,
+        .error_wrap => ErrorTransfer,
+        .error_elim => Catch,
+        .effect_computation or .effect_run or .effect_handle => Handler,
+        .effect_request => EffectRequest,
+        .cleanup_scope => Cleanup,
+        .drop_call or .drop_trait_object or .drop_call_ptr => DropSite,
+        .runtime_check => Check,
+        _ => NoReturn,
+    }
+}
+
+pub struct IirInstView
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+    quote unit: *IirUnit<.A = A, .allocator = allocator>,
+{
+    pub id: IirInstId,
+}
+
+impl Clone
+    for IirInstView<
+        .unit = unit,
+        .A = A,
+        .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote unit: *IirUnit<.A = A, .allocator = alloc> {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy
+    for IirInstView<
+        .unit = unit,
+        .A = A,
+        .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote unit: *IirUnit<.A = A, .allocator = alloc> {}
+
+impl IirInstView<
+    .unit = unit,
+    .A = A,
+    .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote unit: *IirUnit<.A = A, .allocator = alloc> {
+    fn reader(*self) -> &unit.extra.buffer() ?Reader {
+        let id = self.id.*;
+        let op = unit.op_of(id)?;
+        let data = unit.raw_data_of(id)?;
+        var parts = Operands { inputs: InstList { range: ExtraSlice.EMPTY }, aux: ExtraSlice.EMPTY }
+        if op.is_packet() {
+            parts = unit.operands(id)?;
+        }
+        Reader { op: op, data: data, parts: parts, words: unit.extra_slice(), count: unit.inst_count() }
+    }
+}
+
+impl VariantPatternView
+    for IirInstView<
+        .unit = unit,
+        .A = A,
+        .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote unit: *IirUnit<.A = A, .allocator = alloc> {
+    assoc Tag: Type = IirInstViewTag;
+    assoc View: pure comptime fn(Symbol) -> Type = IirInstViewPayload;
+
+    fn variant_pattern_view_tag(*self) -> IirInstViewTag {
+        let r? = self.reader() else { return .invalid; }
+        r.tag()
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline when {
+            tag == .invalid => (),
+            else => payload(self.reader().unwrap(), tag),
+        }
+    }
+}
+
+unsafe impl StableVariantPatternView
+    for IirInstView<
+        .unit = unit,
+        .A = A,
+        .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote unit: *IirUnit<.A = A, .allocator = alloc> {}
+
+struct Reader {
+    op: RawIirOp,
+    data: u64,
+    parts: Operands,
+    words: Slice<u32>,
+    count: usize,
+}
+
+derive Clone, Copy for Reader;
+
+impl Reader {
+    fn child(self, i: usize) -> ?IirInstId {
+        return null while i >= self.parts.inputs.len();
+        let id = IirInstId.new(self.words[self.parts.inputs.range.start_usize() + i].*)?;
+        return null while id.index() >= self.count;
+        id
+    }
+
+    fn first(self) -> IirInstId = self.child(0usize).unwrap();
+    fn aux(self, i: usize) -> u32 = self.words[self.parts.aux.start_usize() + i].*;
+    fn decl(self) -> DeclId = DeclId.new(self.aux(0usize)).unwrap();
+    fn local(self) -> LocalIdx = LocalIdx.new(self.aux(0usize)).unwrap();
+
+    fn effect_abi(self) -> EffectAbi {
+        self.aux(1usize) match {
+            0u32 => .direct_passing,
+            1u32 => .direct,
+            2u32 => .capturing,
+            _ => .async_request,
+        }
+    }
+
+    fn error_kind(self) -> ErrorKind {
+        self.aux(0usize) match {
+            0u32 => .error_new,
+            1u32 => .error_check,
+            2u32 => .error_payload,
+            _ => .error_coerce,
+        }
+    }
+
+    fn valid(self) -> bool {
+        let n = self.parts.inputs.len();
+        let m = self.parts.aux.len_usize();
+        for i in 0usize..n {
+            return false while self.child(i).is_none();
+        }
+        let index = m > 0usize and self.aux(0usize) != u32.MAX;
+        self.op.raw match {
+            0u8 or 66u8 or 78u8 => self.data == 0u64,
+            1u8 => self.data <= 1u64,
+            2u8 or 9u8 or 10u8 or 12u8..=14u8 => self.data < u32.MAX.as(u64),
+            3u8..=8u8 => true,
+            11u8 => self.data <= u32.MAX.as(u64) and TermId.from_raw(self.data.as(u32)).is_some(),
+            15u8 or 17u8 or 19u8 or 20u8 or 40u8 or 41u8 or 52u8 or 57u8 or 58u8 or 63u8 or 64u8 or 77u8 => n == 1usize and index,
+            16u8 => m >= 1usize and self.aux(0usize) <= 1u32 and n >= self.aux(0usize).as(usize),
+            18u8 or 22u8 => n >= 1usize and index,
+            21u8 => n == 2usize or n == 3usize,
+            23u8 => n == 1usize and m >= 2usize and index,
+            24u8 => n <= 1usize and index,
+            25u8 => n == 0usize and index,
+            26u8 => n <= 1usize,
+            27u8 or 28u8 or 43u8 or 45u8 or 49u8 or 60u8 or 61u8 or 65u8 or 73u8 => n == 1usize,
+            29u8 or 31u8..=33u8 or 36u8 or 38u8 or 39u8 or 81u8 => index,
+            30u8 or 42u8 or 68u8..=70u8 or 72u8 or 74u8 => n >= 1usize,
+            34u8 or 35u8 or 37u8 => true,
+            44u8 or 46u8..=48u8 or 50u8 or 51u8 or 53u8 or 54u8 or 62u8 or 80u8 => n == 2usize and m >= 2usize,
+            55u8 => n == 1usize and m == 2usize and self.aux(0usize) < self.aux(1usize),
+            56u8 => n == 3usize,
+            59u8 => n == 2usize,
+            67u8 => n == 1usize and m >= 2usize and self.aux(0usize) <= 3u32,
+            71u8 => m >= 2usize and index and self.aux(1usize) <= 3u32,
+            75u8 or 76u8 or 79u8 => n == 0usize and m >= 4usize and index,
+            _ => false,
+        }
+    }
+
+    fn tag(self) -> IirInstViewTag {
+        return .invalid while not self.valid();
+        self.op.raw match {
+            0u8 => .unit_op,
+            1u8 => .lit_bool,
+            2u8 => .lit_char,
+            3u8 => .lit_f16,
+            4u8 => .lit_bf16,
+            5u8 => .lit_f32,
+            6u8 => .lit_f64,
+            7u8 => .lit_i64,
+            8u8 => .lit_u64,
+            9u8 => .lit_str,
+            10u8 => .lit_sym,
+            11u8 => .lit_term,
+            12u8 => .local,
+            13u8 => .fn_ref,
+            14u8 => .static_addr,
+            15u8 => .const_addr,
+            16u8 => .block,
+            17u8 => .let_local,
+            18u8 => .let_pattern,
+            19u8 => .assign_local,
+            20u8 => .assign_place,
+            21u8 => .if_op,
+            22u8 => .match_op,
+            23u8 => .loop_op,
+            24u8 => .break_op,
+            25u8 => .continue_op,
+            26u8 => .return_op,
+            27u8 => .discard,
+            28u8 => .unsafe_scope,
+            29u8 => .call_direct,
+            30u8 => .call_indirect,
+            31u8 => .intrinsic,
+            32u8 => .dyn_cast,
+            33u8 => .dyn_call,
+            34u8 => .tuple_value,
+            35u8 => .array_value,
+            36u8 => .record_value,
+            37u8 => .anon_record,
+            38u8 => .variant_unit,
+            39u8 => .variant_value,
+            40u8 => .field,
+            41u8 => .anon_field,
+            42u8 => .closure,
+            43u8 => .int_neg,
+            44u8 => .int_binary,
+            45u8 => .float_neg,
+            46u8 => .float_binary,
+            47u8 => .scalar_cmp,
+            48u8 => .bit_eq,
+            49u8 => .logical_not,
+            50u8 => .and_op,
+            51u8 => .or_op,
+            52u8 => .unary_conv,
+            53u8 => .bit_index,
+            54u8 => .bit_concat,
+            55u8 => .bit_slice,
+            56u8 => .bit_window,
+            57u8 => .bit_assign,
+            58u8 => .bit_update,
+            59u8 => .bit_write_ptr,
+            60u8 => .address_of,
+            61u8 => .read_ptr,
+            62u8 => .write_ptr,
+            63u8 => .ptr_field,
+            64u8 => .ptr_anon_field,
+            65u8 => .optional_present,
+            66u8 => .optional_absent,
+            67u8 => .error_wrap,
+            68u8 => .error_elim,
+            69u8 => .effect_computation,
+            70u8 => .effect_run,
+            71u8 => .effect_request,
+            72u8 => .effect_handle,
+            73u8 => .effect_resume,
+            74u8 => .cleanup_scope,
+            75u8 => .drop_call,
+            76u8 => .drop_trait_object,
+            77u8 => .runtime_check,
+            78u8 => .abort_oom,
+            79u8 => .drop_call_ptr,
+            80u8 => .ptr_elem,
+            81u8 => .union_init,
+            _ => .invalid,
+        }
+    }
+}
+
+fn payload(r: Reader, comptime tag: Symbol) -> IirInstViewPayload(tag) {
+    inline when {
+        tag == .unit_op or tag == .optional_absent or tag == .abort_oom => (),
+        tag == .lit_bool => r.data == 1u64,
+        tag == .lit_char => r.data.as(u32),
+        tag == .lit_f16 or tag == .lit_bf16 or tag == .lit_f32 or tag == .lit_f64 or tag == .lit_u64 => r.data,
+        tag == .lit_i64 => r.data'bitvec.as(i64),
+        tag == .lit_str or tag == .lit_sym => SymId.new(r.data.as(u32)).unwrap(),
+        tag == .lit_term => TermId.from_raw(r.data.as(u32)).unwrap(),
+        tag == .local => LocalIdx.new(r.data.as(u32)).unwrap(),
+        tag == .fn_ref or tag == .static_addr => DeclId.new(r.data.as(u32)).unwrap(),
+        tag == .const_addr => ConstAddress { decl: r.decl(), value: r.first() },
+        tag == .block => Block { statements: r.parts.inputs, has_result: r.aux(0usize) != 0u32 },
+        tag == .let_local or tag == .assign_local or tag == .assign_place => Store { target: r.local(), value: r.first(), path: r.parts.aux },
+        tag == .let_pattern => PatternBind { pat: PatId.new(r.aux(0usize)).unwrap(), inputs: r.parts.inputs },
+        tag == .if_op => Branch { condition: r.first(), yes: r.child(1usize).unwrap(), no: r.child(2usize) },
+        tag == .match_op => Switch { scrutinee: r.first(), root: r.aux(0usize), decisions: r.parts.aux, branches: r.parts.inputs },
+        tag == .loop_op => Loop { label: r.local(), body: r.first(), vector_width: r.aux(1usize) },
+        tag == .break_op => Leave { label: r.local(), result: r.child(0usize) },
+        tag == .continue_op => r.local(),
+        tag == .return_op => r.child(0usize),
+        tag == .discard
+            or tag == .unsafe_scope
+            or tag == .int_neg
+            or tag == .float_neg
+            or tag == .logical_not
+            or tag == .address_of
+            or tag == .read_ptr
+            or tag == .optional_present
+            or tag == .effect_resume => r.first(),
+        tag == .call_direct
+            or tag == .intrinsic
+            or tag == .dyn_cast
+            or tag == .dyn_call => Call { target: r.decl(), arguments: r.parts.inputs, bindings: r.parts.aux },
+        tag == .call_indirect => Indirect { callee: r.first(), arguments: r.parts.inputs.tail(), bindings: r.parts.aux },
+        tag == .tuple_value or tag == .array_value => r.parts.inputs,
+        tag == .record_value
+            or tag == .variant_unit
+            or tag == .variant_value
+            or tag == .union_init => Construct { decl: r.decl(), fields: r.parts.inputs, shape: r.parts.aux },
+        tag == .anon_record => r.parts,
+        tag == .field or tag == .anon_field or tag == .ptr_field or tag == .ptr_anon_field => Project { base: r.first(), index: r.aux(0usize) },
+        tag == .closure => Closure { body: r.first(), captures: r.parts.inputs.tail(), parameters: r.parts.aux },
+        tag == .int_binary
+            or tag == .float_binary
+            or tag == .scalar_cmp
+            or tag == .bit_eq
+            or tag == .and_op
+            or tag == .or_op
+            or tag == .bit_index
+            or tag == .bit_concat
+            or tag == .write_ptr
+            or tag
+                == .ptr_elem => Binary { left: r.first(), right: r.child(1usize).unwrap(), code: r.aux(0usize), check_elided: r.aux(1usize) != 0u32 },
+        tag == .unary_conv => Convert { source: r.first(), kind: r.aux(0usize) },
+        tag == .bit_slice => BitSlice { source: r.first(), start: r.aux(0usize), end: r.aux(1usize) },
+        tag == .bit_window => BitWindow { source: r.first(), start: r.child(1usize).unwrap(), end: r.child(2usize).unwrap() },
+        tag == .bit_assign or tag == .bit_update => BitStore { local: r.local(), source: r.first(), selections: r.parts.aux },
+        tag == .bit_write_ptr => BitWrite { pointer: r.first(), source: r.child(1usize).unwrap(), selections: r.parts.aux },
+        tag == .error_wrap => ErrorTransfer { kind: r.error_kind(), source: r.first(), conversion: r.aux(1usize) },
+        tag == .error_elim => Catch { source: r.first(), handlers: r.parts.inputs.tail(), patterns: r.parts.aux },
+        tag == .effect_computation
+            or tag == .effect_run
+            or tag == .effect_handle => Handler { computation: r.first(), handlers: r.parts.inputs.tail(), slots: r.parts.aux },
+        tag == .effect_request => EffectRequest { operation: r.decl(), abi: r.effect_abi(), arguments: r.parts.inputs, bindings: r.parts.aux },
+        tag == .cleanup_scope => Cleanup { value: r.first(), drops: r.parts.inputs.tail() },
+        tag == .drop_call
+            or tag == .drop_trait_object
+            or tag
+                == .drop_call_ptr =>
+            DropSite { local: r.local(), field: r.aux(1usize), unwind: r.aux(2usize) != 0u32, witness: DeclId.new(r.aux(3usize)) },
+        tag == .runtime_check => Check { condition: r.first(), role: r.aux(0usize) },
+        else => (),
+    }
+}

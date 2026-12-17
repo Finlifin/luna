@@ -8,3 +8,48 @@ test iir_compact_layouts {
     std.panic.assert_eq(Type.size_of(PointerParamAttrs), 1usize);
     std.panic.assert_eq(Type.size_of(BehaviorAttributes), 1usize);
 }
+
+use keys.{MonoKey, PhysicalCodegenKey}
+use luna_base.{DeclId, Digest128, ExtraSlice, ItemRelSpan}
+use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
+use unit.{IirUnit, RawIirOp}
+use views.{IirInstView, IirInstViewTag}
+
+fn empty(ty: TypeId) -> IirUnit<> {
+    let owner = DeclId.new(0u32).unwrap();
+    IirUnit<>
+        .new(
+            MonoKey { decl: owner, type_args: ExtraSlice.EMPTY, env_shape: RuntimeEnvShapeId.EMPTY },
+            PhysicalCodegenKey { decl: owner, erased_abi_args: Digest128.ZERO, env_abi_kind: .zero_default_alloc, dispatch_hash: Digest128.ZERO },
+            ty,
+        )
+}
+
+fn origin() -> ItemRelSpan = ItemRelSpan.direct(1u32, 5u32).unwrap();
+
+test checked_inst_payloads {
+    var pool = SemanticPool<>.new();
+    let ty = TypeId.from_term(pool.ref, TermId.TY_U64).unwrap();
+    var ir = empty(ty);
+    let x = ir.append(RawIirOp.LIT_U64, 42u64, ty, RuntimeEnvId.EMPTY, origin());
+    let args = [x, x];
+    let mode = [64u32, 0u32];
+    let data = ir.encode(args.as_slice(), mode.as_slice());
+    let sum = ir.append(RawIirOp.INT_BINARY, data, ty, RuntimeEnvId.EMPTY, origin());
+    let view = IirInstView<.unit = ir.ref> { id: sum }
+    let .int_binary(b) = view else {
+        std.panic.assert(false);
+        return;
+    }
+    std.panic.assert_eq(b.left, x);
+    std.panic.assert_eq(b.right, x);
+    std.panic.assert(not b.check_elided);
+    let invalid = ir.append(RawIirOp.INT_BINARY, u64.MAX, ty, RuntimeEnvId.EMPTY, origin());
+    let broken = IirInstView<.unit = ir.ref> { id: invalid }
+    std.panic.assert(broken matches .invalid);
+    std.panic.assert_eq(Type.size_of(?TypeId), 4usize);
+    for i in 0usize..82usize {
+        let op = RawIirOp { raw: i.as(u8) }
+        std.panic.assert(op.name() != "invalid");
+    }
+}

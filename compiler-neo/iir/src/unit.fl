@@ -8,10 +8,13 @@
     - 零 LLVM 类型或句柄依赖，保证任何后端（LLVM / 原生机器码 / 投影设备后端）可直接消费。
 -}
 use keys.{MonoKey, PhysicalCodegenKey}
+use luna_base.ExtraSlice;
 use luna_base.{DeclId, Digest128, Digest256, ItemRelSpan, ModuleId, PackageId, SymId}
 use luna_body_ir.{CompactMatchPlan, PatternStore}
-use luna_pool.TermId;
+use luna_body_ir.{RuntimeDelivery, RuntimeEnvParam, pack2}
+use luna_pool.{EffectRowId, ErrorRowId, RuntimeEnvId, TermId, TypeId, TypeRef}
 use luna_verify.CleanupSite;
+use payloads.{InstList, Operands}
 use soa_kit.{SoaRecord, SoaVec}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
@@ -49,29 +52,183 @@ pub struct RawIirOp {
 derive Clone, Copy, Eq, Ord, Hash, Debug for RawIirOp;
 
 impl RawIirOp {
-    pub const UNIT: Self = Self { raw: 0x00u8 }
-    pub const LIT_INT: Self = Self { raw: 0x01u8 }
-    pub const LIT_FLOAT: Self = Self { raw: 0x02u8 }
-    pub const LIT_STR: Self = Self { raw: 0x03u8 }
-    pub const LOCAL: Self = Self { raw: 0x08u8 }
-    pub const BLOCK: Self = Self { raw: 0x10u8 }
-    pub const IF_OP: Self = Self { raw: 0x11u8 }
-    pub const MATCH_OP: Self = Self { raw: 0x12u8 }
-    pub const LOOP_OP: Self = Self { raw: 0x13u8 }
-    pub const RETURN_OP: Self = Self { raw: 0x14u8 }
-    pub const CALL_DIRECT: Self = Self { raw: 0x20u8 }
-    pub const CALL_INDIRECT: Self = Self { raw: 0x21u8 }
-    pub const INTRINSIC: Self = Self { raw: 0x22u8 }
-    pub const DYN_CALL: Self = Self { raw: 0x23u8 }
-    pub const BIT_CONCAT: Self = Self { raw: 0x30u8 }
-    pub const BIT_SLICE: Self = Self { raw: 0x31u8 }
-    pub const ERROR_WRAP: Self = Self { raw: 0x40u8 }
-    pub const ERROR_ELIM: Self = Self { raw: 0x41u8 }
-    pub const EFFECT_REQUEST: Self = Self { raw: 0x44u8 }
-    pub const EFFECT_HANDLE: Self = Self { raw: 0x45u8 }
-    pub const EFFECT_RESUME: Self = Self { raw: 0x46u8 }
-    pub const DROP_CALL: Self = Self { raw: 0x4Cu8 }
-    pub const ABORT_OOM: Self = Self { raw: 0x51u8 }
+    pub const UNIT: Self = Self { raw: 0u8 }
+    pub const LIT_BOOL: Self = Self { raw: 1u8 }
+    pub const LIT_CHAR: Self = Self { raw: 2u8 }
+    pub const LIT_F16: Self = Self { raw: 3u8 }
+    pub const LIT_BF16: Self = Self { raw: 4u8 }
+    pub const LIT_F32: Self = Self { raw: 5u8 }
+    pub const LIT_F64: Self = Self { raw: 6u8 }
+    pub const LIT_I64: Self = Self { raw: 7u8 }
+    pub const LIT_U64: Self = Self { raw: 8u8 }
+    pub const LIT_STR: Self = Self { raw: 9u8 }
+    pub const LIT_SYM: Self = Self { raw: 10u8 }
+    pub const LIT_TERM: Self = Self { raw: 11u8 }
+    pub const LOCAL: Self = Self { raw: 12u8 }
+    pub const FN_REF: Self = Self { raw: 13u8 }
+    pub const STATIC_ADDR: Self = Self { raw: 14u8 }
+    pub const CONST_ADDR: Self = Self { raw: 15u8 }
+    pub const BLOCK: Self = Self { raw: 16u8 }
+    pub const LET_LOCAL: Self = Self { raw: 17u8 }
+    pub const LET_PATTERN: Self = Self { raw: 18u8 }
+    pub const ASSIGN_LOCAL: Self = Self { raw: 19u8 }
+    pub const ASSIGN_PLACE: Self = Self { raw: 20u8 }
+    pub const IF_OP: Self = Self { raw: 21u8 }
+    pub const MATCH_OP: Self = Self { raw: 22u8 }
+    pub const LOOP_OP: Self = Self { raw: 23u8 }
+    pub const BREAK_OP: Self = Self { raw: 24u8 }
+    pub const CONTINUE_OP: Self = Self { raw: 25u8 }
+    pub const RETURN_OP: Self = Self { raw: 26u8 }
+    pub const DISCARD: Self = Self { raw: 27u8 }
+    pub const UNSAFE_SCOPE: Self = Self { raw: 28u8 }
+    pub const CALL_DIRECT: Self = Self { raw: 29u8 }
+    pub const CALL_INDIRECT: Self = Self { raw: 30u8 }
+    pub const INTRINSIC: Self = Self { raw: 31u8 }
+    pub const DYN_CAST: Self = Self { raw: 32u8 }
+    pub const DYN_CALL: Self = Self { raw: 33u8 }
+    pub const TUPLE: Self = Self { raw: 34u8 }
+    pub const ARRAY: Self = Self { raw: 35u8 }
+    pub const RECORD: Self = Self { raw: 36u8 }
+    pub const ANON_RECORD: Self = Self { raw: 37u8 }
+    pub const VARIANT_UNIT: Self = Self { raw: 38u8 }
+    pub const VARIANT: Self = Self { raw: 39u8 }
+    pub const FIELD: Self = Self { raw: 40u8 }
+    pub const ANON_FIELD: Self = Self { raw: 41u8 }
+    pub const CLOSURE: Self = Self { raw: 42u8 }
+    pub const INT_NEG: Self = Self { raw: 43u8 }
+    pub const INT_BINARY: Self = Self { raw: 44u8 }
+    pub const FLOAT_NEG: Self = Self { raw: 45u8 }
+    pub const FLOAT_BINARY: Self = Self { raw: 46u8 }
+    pub const SCALAR_CMP: Self = Self { raw: 47u8 }
+    pub const BIT_EQ: Self = Self { raw: 48u8 }
+    pub const NOT_OP: Self = Self { raw: 49u8 }
+    pub const AND_OP: Self = Self { raw: 50u8 }
+    pub const OR_OP: Self = Self { raw: 51u8 }
+    pub const UNARY_CONV: Self = Self { raw: 52u8 }
+    pub const BIT_INDEX: Self = Self { raw: 53u8 }
+    pub const BIT_CONCAT: Self = Self { raw: 54u8 }
+    pub const BIT_SLICE: Self = Self { raw: 55u8 }
+    pub const BIT_WINDOW: Self = Self { raw: 56u8 }
+    pub const BIT_ASSIGN: Self = Self { raw: 57u8 }
+    pub const BIT_UPDATE: Self = Self { raw: 58u8 }
+    pub const BIT_WRITE_PTR: Self = Self { raw: 59u8 }
+    pub const ADDRESS_OF: Self = Self { raw: 60u8 }
+    pub const READ_PTR: Self = Self { raw: 61u8 }
+    pub const WRITE_PTR: Self = Self { raw: 62u8 }
+    pub const PTR_FIELD: Self = Self { raw: 63u8 }
+    pub const PTR_ANON_FIELD: Self = Self { raw: 64u8 }
+    pub const OPTIONAL_PRESENT: Self = Self { raw: 65u8 }
+    pub const OPTIONAL_ABSENT: Self = Self { raw: 66u8 }
+    pub const ERROR_WRAP: Self = Self { raw: 67u8 }
+    pub const ERROR_ELIM: Self = Self { raw: 68u8 }
+    pub const EFFECT_COMPUTATION: Self = Self { raw: 69u8 }
+    pub const EFFECT_RUN: Self = Self { raw: 70u8 }
+    pub const EFFECT_REQUEST: Self = Self { raw: 71u8 }
+    pub const EFFECT_HANDLE: Self = Self { raw: 72u8 }
+    pub const EFFECT_RESUME: Self = Self { raw: 73u8 }
+    pub const CLEANUP_SCOPE: Self = Self { raw: 74u8 }
+    pub const DROP_CALL: Self = Self { raw: 75u8 }
+    pub const DROP_TRAIT_OBJECT: Self = Self { raw: 76u8 }
+    pub const RUNTIME_CHECK: Self = Self { raw: 77u8 }
+    pub const ABORT_OOM: Self = Self { raw: 78u8 }
+    pub const DROP_CALL_PTR: Self = Self { raw: 79u8 }
+    pub const PTR_ELEM: Self = Self { raw: 80u8 }
+    pub const UNION_INIT: Self = Self { raw: 81u8 }
+
+    pub pure fn name(self) -> str {
+        self.raw match {
+            0u8 => "unit",
+            1u8 => "lit_bool",
+            2u8 => "lit_char",
+            3u8 => "lit_f16",
+            4u8 => "lit_bf16",
+            5u8 => "lit_f32",
+            6u8 => "lit_f64",
+            7u8 => "lit_i64",
+            8u8 => "lit_u64",
+            9u8 => "lit_str",
+            10u8 => "lit_sym",
+            11u8 => "lit_term",
+            12u8 => "local",
+            13u8 => "fn_ref",
+            14u8 => "static_addr",
+            15u8 => "const_addr",
+            16u8 => "block",
+            17u8 => "let_local",
+            18u8 => "let_pattern",
+            19u8 => "assign_local",
+            20u8 => "assign_place",
+            21u8 => "if",
+            22u8 => "match",
+            23u8 => "loop",
+            24u8 => "break",
+            25u8 => "continue",
+            26u8 => "return",
+            27u8 => "discard",
+            28u8 => "unsafe_scope",
+            29u8 => "call_direct",
+            30u8 => "call_indirect",
+            31u8 => "intrinsic",
+            32u8 => "dyn_cast",
+            33u8 => "dyn_call",
+            34u8 => "tuple",
+            35u8 => "array",
+            36u8 => "record",
+            37u8 => "anon_record",
+            38u8 => "variant_unit",
+            39u8 => "variant",
+            40u8 => "field",
+            41u8 => "anon_field",
+            42u8 => "closure",
+            43u8 => "int_neg",
+            44u8 => "int_binary",
+            45u8 => "float_neg",
+            46u8 => "float_binary",
+            47u8 => "scalar_cmp",
+            48u8 => "bit_eq",
+            49u8 => "not",
+            50u8 => "and",
+            51u8 => "or",
+            52u8 => "unary_conv",
+            53u8 => "bit_index",
+            54u8 => "bit_concat",
+            55u8 => "bit_slice",
+            56u8 => "bit_window",
+            57u8 => "bit_assign",
+            58u8 => "bit_update",
+            59u8 => "bit_write_ptr",
+            60u8 => "address_of",
+            61u8 => "read_ptr",
+            62u8 => "write_ptr",
+            63u8 => "ptr_field",
+            64u8 => "ptr_anon_field",
+            65u8 => "optional_present",
+            66u8 => "optional_absent",
+            67u8 => "error_wrap",
+            68u8 => "error_elim",
+            69u8 => "effect_computation",
+            70u8 => "effect_run",
+            71u8 => "effect_request",
+            72u8 => "effect_handle",
+            73u8 => "effect_resume",
+            74u8 => "cleanup_scope",
+            75u8 => "drop_call",
+            76u8 => "drop_trait_object",
+            77u8 => "runtime_check",
+            78u8 => "abort_oom",
+            79u8 => "drop_call_ptr",
+            80u8 => "ptr_elem",
+            81u8 => "union_init",
+            _ => "invalid",
+        }
+    }
+
+    pub pure fn is_packet(self) -> bool {
+        self.raw match {
+            15u8..=65u8 or 67u8..=77u8 or 79u8..=81u8 => true,
+            _ => false,
+        }
+    }
 }
 
 ^attrs.packed.bit
@@ -153,7 +310,8 @@ impl FunctionLinkAttrs {
 }
 
 pub struct IirParam {
-    pub ty: TermId,
+    pub ty: TypeId,
+    pub env: RuntimeEnvId,
     pub ptr_attrs: PointerParamAttrs,
     pub by_move: bool,
 }
@@ -163,7 +321,7 @@ derive Clone, Copy, Debug for IirParam;
 pub struct IirHotRow {
     pub op: RawIirOp,
     pub data: u64,
-    pub ty: TermId,
+    pub ty: TypeId,
 }
 
 derive Clone, Copy, Eq, Debug, SoaRecord for IirHotRow;
@@ -181,15 +339,20 @@ where
     pub symbol: SymId,
     pub content_hash: Digest256,
     pub abi_sig_hash: Digest128,
-    pub return_ty: TermId,
-    pub error_row: TermId,
-    pub effect_row: TermId,
+    pub return_ty: TypeId,
+    pub return_env: RuntimeEnvId,
+    pub error_row: ErrorRowId,
+    pub effect_row: EffectRowId,
     pub behavior: BehaviorAttributes,
     pub link_attrs: FunctionLinkAttrs,
     pub root: ?IirInstId,
     pub params: Vec<IirParam, .A = A, .allocator = allocator>,
     hot: SoaVec<IirHotRow, .A = A, .allocator = allocator>,
     extra: Vec<u32, .A = A, .allocator = allocator>,
+    envs: Vec<RuntimeEnvId, .A = A, .allocator = allocator>,
+    pub locals: Vec<TypeRef, .A = A, .allocator = allocator>,
+    pub env_params: Vec<RuntimeEnvParam, .A = A, .allocator = allocator>,
+    pub deliveries: Vec<RuntimeDelivery, .A = A, .allocator = allocator>,
     patterns: PatternStore<.A = A, .allocator = allocator>,
     match_plans: Vec<CompactMatchPlan, .A = A, .allocator = allocator>,
     cleanup_sites: Vec<CleanupSite, .A = A, .allocator = allocator>,
@@ -213,66 +376,149 @@ where
     pub fn ops_slice(*self) -> &self.hot_view() Slice<RawIirOp> = self.hot.col(.op);
     pub fn op_of(*self, id: IirInstId) -> ?RawIirOp = self.hot.col_get(.op, id.index());
     pub fn raw_data_of(*self, id: IirInstId) -> ?u64 = self.hot.col_get(.data, id.index());
-    pub fn ty_of(*self, id: IirInstId) -> ?TermId = self.hot.col_get(.ty, id.index());
-}
+    pub fn ty_of(*self, id: IirInstId) -> ?TypeId = self.hot.col_get(.ty, id.index());
 
-pub enum IirInstViewTag {
-    unit_op,
-    error_wrap,
-    effect_request,
-    abort_oom,
-    other,
-}
-
-derive Clone, Copy, Eq, Debug for IirInstViewTag;
-
-pub pure comptime fn IirInstViewPayload(tag: Symbol) -> Type {
-    tag match {
-        .unit_op => void,
-        .error_wrap => IirInstId,
-        .effect_request => DeclId,
-        .abort_oom => void,
-        .other => RawIirOp,
-        _ => NoReturn,
-    }
-}
-
-pub struct IirInstView where quote unit: *IirUnit {
-    pub id: IirInstId,
-}
-
-impl Clone for IirInstView<unit> where quote unit: *IirUnit {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for IirInstView<unit> where quote unit: *IirUnit {}
-
-impl VariantPatternView for IirInstView<unit> where quote unit: *IirUnit {
-    assoc Tag: Type = IirInstViewTag;
-    assoc View: pure comptime fn(Symbol) -> Type = IirInstViewPayload;
-
-    fn variant_pattern_view_tag(*self) -> IirInstViewTag {
-        let op = unit.op_of(self.id.*).unwrap_or(RawIirOp.UNIT);
-        when {
-            op == RawIirOp.UNIT => .unit_op,
-            op == RawIirOp.ERROR_WRAP => .error_wrap,
-            op == RawIirOp.EFFECT_REQUEST => .effect_request,
-            op == RawIirOp.ABORT_OOM => .abort_oom,
-            else => .other,
+    pub fn new(key: MonoKey, physical: PhysicalCodegenKey, ret: TypeId) -> Self {
+        Self {
+            key: key,
+            physical_key: physical,
+            owner_pkg: PackageId.new(0u16).unwrap(),
+            owner_module: ModuleId.new(0u32).unwrap(),
+            symbol: SymId.EMPTY,
+            content_hash: Digest256.ZERO,
+            abi_sig_hash: Digest128.ZERO,
+            return_ty: ret,
+            return_env: RuntimeEnvId.EMPTY,
+            error_row: ErrorRowId.EMPTY,
+            effect_row: EffectRowId.EMPTY,
+            behavior: BehaviorAttributes.CONSERVATIVE,
+            link_attrs: FunctionLinkAttrs.default_internal(),
+            root: null,
+            params: Vec<IirParam, .A = A, .allocator = alloc>.new(),
+            hot: SoaVec<IirHotRow, .A = A, .allocator = alloc>.new(),
+            extra: Vec<u32, .A = A, .allocator = alloc>.new(),
+            envs: Vec<RuntimeEnvId, .A = A, .allocator = alloc>.new(),
+            locals: Vec<TypeRef, .A = A, .allocator = alloc>.new(),
+            env_params: Vec<RuntimeEnvParam, .A = A, .allocator = alloc>.new(),
+            deliveries: Vec<RuntimeDelivery, .A = A, .allocator = alloc>.new(),
+            patterns: PatternStore<.A = A, .allocator = alloc>.new(),
+            match_plans: Vec<CompactMatchPlan, .A = A, .allocator = alloc>.new(),
+            cleanup_sites: Vec<CleanupSite, .A = A, .allocator = alloc>.new(),
+            spans: Vec<ItemRelSpan, .A = A, .allocator = alloc>.new(),
+            callees: Vec<PhysicalCodegenKey, .A = A, .allocator = alloc>.new(),
+            nominals: Vec<TermId, .A = A, .allocator = alloc>.new(),
+            statics: Vec<DeclId, .A = A, .allocator = alloc>.new(),
         }
     }
 
-    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
-        let bits = unit.raw_data_of(self.id.*).unwrap_or(0u64);
-        inline when {
-            tag == .unit_op => (),
-            tag == .error_wrap => IirInstId.new(bits'bitvec[0..32].as(u32)).unwrap_or(self.id.*),
-            tag == .effect_request => DeclId.new(bits'bitvec[0..32].as(u32)).unwrap(),
-            tag == .abort_oom => (),
-            tag == .other => unit.op_of(self.id.*).unwrap_or(RawIirOp.UNIT),
-            else => builtin.control.runtime_abort(),
+    pub fn span_of(*self, id: IirInstId) -> ?ItemRelSpan = self.spans.get(id.index());
+
+    pub fn env_of(*self, id: IirInstId) -> ?RuntimeEnvId {
+        return null while id.index() >= self.inst_count();
+        self.envs.get(id.index()).unwrap_or(RuntimeEnvId.EMPTY)
+    }
+
+    pub fn extra_slice(*self) -> &self.extra.buffer() Slice<u32> = self.extra.as_slice();
+
+    pub fn try_append(*self, op: RawIirOp, data: u64, ty: TypeId, env: RuntimeEnvId, span: ItemRelSpan) -> !AllocErr IirInstId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.hot.buffer(), self.envs.buffer(), self.spans.buffer(), .heap)
+                and system(),
+    {
+        let i = self.inst_count();
+        return error AllocErr.InvalidLayout while i >= u32.MAX.as(usize);
+        self.hot.try_reserve(1usize)!;
+        self.spans.try_reserve(1usize)!;
+        if not env.is_empty() or not self.envs.is_empty() {
+            self.envs.try_reserve(i + 1usize - self.envs.len())!;
+            while self.envs.len() < i {
+                self.envs.try_push(RuntimeEnvId.EMPTY)!;
+            }
+            self.envs.try_push(env)!;
         }
+        self.hot.try_push(IirHotRow { op: op, data: data, ty: ty })!;
+        self.spans.try_push(span)!;
+        IirInstId.new(i.as(u32)).unwrap()
+    }
+
+    pub fn append(*self, op: RawIirOp, data: u64, ty: TypeId, env: RuntimeEnvId, span: ItemRelSpan) -> !DecideAllocErr(alloc) IirInstId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.hot.buffer(), self.envs.buffer(), self.spans.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_append(op, data, ty, env, span))
+    }
+
+    pub fn packet(*self, id: IirInstId) -> ?ExtraSlice {
+        let op = self.op_of(id)?;
+        return null while not op.is_packet();
+        let data = self.raw_data_of(id)?;
+        let slice = ExtraSlice.new(data'bitvec[0..32].as(u32), data'bitvec[32..64].as(u32))?;
+        return null while slice.is_empty() or slice.end_usize() > self.extra.len();
+        slice
+    }
+
+    pub fn operands(*self, id: IirInstId) -> ?Operands {
+        let slice = self.packet(id)?;
+        let n = self.extra.get(slice.start_usize())?;
+        return null while n >= slice.len;
+        let ids = ExtraSlice.new(slice.start + 1u32, n)?;
+        let aux = ExtraSlice.new(slice.start + 1u32 + n, slice.len - n - 1u32)?;
+        Operands { inputs: InstList { range: ids }, aux: aux }
+    }
+
+    pub fn input(*self, inputs: InstList, index: usize) -> ?IirInstId {
+        return null while index >= inputs.range.len_usize();
+        let id = IirInstId.new(self.extra.get(inputs.range.start_usize() + index)?)?;
+        return null while id.index() >= self.inst_count();
+        id
+    }
+
+    fn rewrite(*self, id: IirInstId, op: RawIirOp, data: u64) {
+        std.panic.assert(self.hot.col_set(.op, id.index(), op));
+        std.panic.assert(self.hot.col_set(.data, id.index(), data));
+    }
+
+    fn try_encode(*self, inputs: Slice<IirInstId>, aux: Slice<u32>) -> !AllocErr u64
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(inputs, aux, .heap)
+                and write(.heap)
+                and kill(self.extra.buffer(), .heap)
+                and system(),
+    {
+        let start = self.extra.len();
+        let count = 1usize + inputs.len() + aux.len();
+        return error AllocErr.InvalidLayout while count + start > u32.MAX.as(usize);
+        self.extra.try_reserve(count)!;
+        self.extra.try_push(inputs.len().as(u32))!;
+        for i in 0usize..inputs.len() {
+            self.extra.try_push(inputs[i].*.raw_u32())!;
+        }
+        for i in 0usize..aux.len() {
+            self.extra.try_push(aux[i].*)!;
+        }
+        pack2(start.as(u32), count.as(u32))
+    }
+
+    pub fn encode(*self, inputs: Slice<IirInstId>, aux: Slice<u32>) -> !DecideAllocErr(alloc) u64
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(inputs, aux, .heap)
+                and write(.heap)
+                and kill(self.extra.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_encode(inputs, aux))
     }
 }
-
-unsafe impl StableVariantPatternView for IirInstView<unit> where quote unit: *IirUnit {}

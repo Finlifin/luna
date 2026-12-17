@@ -14,19 +14,39 @@ pub use pipeline.{
     run_iir_opt_passes,
     verify_iir_unit,
 }
-pub use unit.{
-    BehaviorAttributes,
-    CallConv,
-    FunctionLinkAttrs,
-    IirHotRow,
-    IirInstId,
-    IirInstView,
-    IirInstViewPayload,
-    IirInstViewTag,
-    IirParam,
-    IirUnit,
-    PointerParamAttrs,
-    RawIirOp,
-}
+pub use unit.{BehaviorAttributes, CallConv, FunctionLinkAttrs, IirHotRow, IirInstId, IirParam, IirUnit, PointerParamAttrs, RawIirOp}
 
 use tests;
+pub use payloads.{
+    Binary,
+    BitSlice,
+    BitStore,
+    BitWindow,
+    BitWrite,
+    Block,
+    Branch,
+    Call,
+    Catch,
+    Check,
+    Cleanup,
+    Closure,
+    ConstAddress,
+    Construct,
+    Convert,
+    DropSite,
+    EffectAbi,
+    EffectRequest,
+    ErrorKind,
+    ErrorTransfer,
+    Handler,
+    Indirect,
+    InstList,
+    Leave,
+    Loop,
+    Operands,
+    PatternBind,
+    Project,
+    Store,
+    Switch,
+}
+pub use views.{IirInstView, IirInstViewPayload, IirInstViewTag}
