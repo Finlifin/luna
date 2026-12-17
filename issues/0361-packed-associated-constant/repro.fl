@@ -1,0 +1,24 @@
+use std.prelude.*;
+
+^attrs.packed.bit
+struct Flags {
+    active: bool,
+    pad: u7,
+}
+
+impl Flags {
+    const NONE: Self = Self { active: false, pad: 0u7 }
+    pure fn bits(self) -> u8 = self'bitvec.as(u8);
+}
+
+test constant_bits {
+    var f = Flags.NONE;
+    f.active = true;
+    let set = f.bits();
+    let empty = Flags.NONE.bits();
+    println("{} {}", set, empty)! {
+        _ => std.panic.panic("io"),
+    }
+    std.panic.assert_eq(set, 1u8);
+    std.panic.assert_eq(empty, 0u8);
+}

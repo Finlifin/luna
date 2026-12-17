@@ -1,0 +1,30 @@
+use std.prelude.*;
+
+struct Stream where quote map: *u32, quote file: u32 {
+    count: u32,
+}
+
+enum ReadErr {
+    BadFile,
+}
+
+effect diagnostic(code: u32);
+
+fn parse() -> #diagnostic !ReadErr Stream<map, file> where quote map: *u32, quote file: u32 {
+    if file > map.* {
+        diagnostic(file)#;
+        return error ReadErr.BadFile;
+    }
+    Stream<map, file> { count: file }
+}
+
+test local_quoted_effect_result {
+    var map = 2u32;
+    let file = 1u32;
+    let stream = (parse<map.ref, file>()# {
+        diagnostic(_) => std.panic.panic("unexpected diagnostic"),
+    })! {
+        _ => std.panic.panic("unexpected error"),
+    }
+    std.panic.assert_eq(stream.count, file);
+}

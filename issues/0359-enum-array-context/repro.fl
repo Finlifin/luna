@@ -1,0 +1,16 @@
+use std.prelude.*;
+
+enum Kind {
+    first,
+    second,
+}
+
+derive Clone, Copy, Eq, Debug for Kind;
+
+fn take(values: Array<Kind, N>) where N: usize {
+    std.panic.assert_eq(values[0usize].*, Kind.first);
+}
+
+test infer_array_element {
+    take([.first, .second]);
+}

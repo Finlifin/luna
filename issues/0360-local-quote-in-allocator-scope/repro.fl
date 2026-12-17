@@ -1,0 +1,15 @@
+use std.mem.{Allocator, DefaultAllocator}
+use std.prelude.*;
+
+fn value() -> u8 where quote data: *u8 {
+    data.*
+}
+
+fn project() -> u8 where A :- Allocator, quote alloc: lift *A {
+    var n = 42u8;
+    value<n.ref>()
+}
+
+test quote_in_generic {
+    std.panic.assert_eq(project<DefaultAllocator, DefaultAllocator.default>(), 42u8);
+}

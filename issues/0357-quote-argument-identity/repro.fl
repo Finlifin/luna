@@ -1,0 +1,48 @@
+use std.mem.{Allocator, DefaultAllocator}
+
+struct Tree
+where
+    quote src: *u8,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    val: u8,
+}
+
+impl Tree<src, .A = A, .allocator = alloc>
+where
+    quote src: *u8,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn new() -> Self = Self { val: 0u8 }
+}
+
+struct Builder
+where
+    quote src: *u8,
+    A: Type,
+    quote alloc: lift *A,
+    requires A :- Allocator,
+{
+    tree: Tree<src, .A = A, .allocator = alloc>,
+}
+
+impl Builder<src, A, alloc>
+where
+    quote src: *u8,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn new() -> Self {
+        Self { tree: Tree<src, .A = A, .allocator = alloc>.new() }
+    }
+}
+
+test distinguish_source_allocator {
+    var b = 1u8;
+    let _ = Builder<b.ref, DefaultAllocator, DefaultAllocator.default>.new();
+}
