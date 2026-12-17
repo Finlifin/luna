@@ -1,4 +1,13 @@
 use comments;
+use cursor;
+use errors;
+use literals;
+use numbers;
+use scanner;
 use tests;
+use words;
 
-pub use comments.{LexErr, scan_comment}
+pub use comments.scan_comment;
+pub use errors.LexErr;
+pub use scanner.{Scanner, Token}
+pub use words.Kind;

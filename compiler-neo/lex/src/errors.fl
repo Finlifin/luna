@@ -1,0 +1,18 @@
+pub enum LexErr {
+    UnterminatedString,
+    UnterminatedChar,
+    DeprecatedMacroContent,
+    InvalidEscape,
+    InvalidNumber,
+    UnexpectedChar,
+    EmptyChar,
+    InvalidChar,
+    InvalidOperatorPostfix,
+    NestingLimit,
+    UnknownFile,
+    InvalidOffset,
+    SpanOverflow,
+    UnterminatedComment,
+}
+
+derive Clone, Copy, Eq, Debug for LexErr;

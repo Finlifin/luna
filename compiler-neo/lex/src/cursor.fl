@@ -1,0 +1,48 @@
+{-
+    扫描内部游标。pos 总在 UTF-8 边界；仅 ASCII 分隔符可以直接推进一个字节。
+    对外由 Scanner 绑定快照，内部借用仅存活于一次 next 调用。
+-}
+use builtin.text.decode_utf8_char;
+use std.prelude.*;
+
+struct Cursor {
+    text: str,
+    pos: usize,
+}
+
+impl Cursor {
+    fn peek(*self) -> ?char {
+        let (ch, _)? = decode_utf8_char(self.text.*, self.pos.*.as(u64)) else { return null; }
+        ch
+    }
+
+    fn bump(*self) -> ?char {
+        let (ch, end)? = decode_utf8_char(self.text.*, self.pos.*.as(u64)) else { return null; }
+        self.pos.* = end.as(usize);
+        ch
+    }
+
+    fn eat(*self, expected: char) -> bool {
+        return false while not self.peek().contains(expected);
+        self.bump();
+        true
+    }
+
+    fn spaces(*self) -> bool {
+        let before = self.pos.*;
+        while self.peek() is ch? do {
+            break while not ch.is_whitespace();
+            self.bump();
+        }
+        before != self.pos.*
+    }
+
+    fn spelling(*self, start: usize) -> &self str = self.text.*.slice(start.as(u64), self.pos.*.as(u64)).unwrap();
+
+    fn word_tail(*self) {
+        while self.peek() is ch? do {
+            break while ch != '_' and not ch.is_alphanumeric();
+            self.bump();
+        }
+    }
+}

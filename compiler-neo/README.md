@@ -1,8 +1,8 @@
 # umbrala
 
 纯 Flurry 自举编译器。当前由 Rust Stage-0 luna 构建。入口支持帮助和版本，
-其余参数返回 2。尚不能编译 Flurry。独立的 [lex](lex/src/comments.fl) 包已能按文件快照
-扫描行注释与嵌套块注释，尚未接入驱动。见 [语言契约](docs/research/language.md)、
+其余参数返回 2。尚不能编译 Flurry。独立的 [lex](lex/src/scanner.fl) 包已能按文件快照
+扫描单词、标点、空白敏感算符、注释和含插值的字面量，尚未接入驱动。见 [语言契约](docs/research/language.md)、
 [依赖选择](docs/research/packages.md) 和 [行为对照](docs/research/stage0.md)。
 
 在仓库根目录执行，默认缓存不可写时给 check、test 和 build 追加

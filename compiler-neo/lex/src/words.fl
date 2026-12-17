@@ -1,0 +1,120 @@
+{-
+    Token 的种类与原始拼写共同确定其语义。分离算符保留整个后缀，
+    关键字与保留字分开，允许解析器在限定路径中处理成员名。
+-}
+pub enum Kind {
+    identifier,
+    keyword,
+    reserved,
+    wildcard,
+    integer,
+    binary,
+    octal,
+    hex,
+    bit_prefix,
+    real,
+    scientific,
+    string,
+    character,
+    punctuation,
+    separated,
+    comment,
+    eof,
+}
+
+derive Clone, Copy, Eq, Debug for Kind;
+
+fn word(text: str) -> Kind {
+    text match {
+        "_" => .wildcard,
+        "Fn" or "axiom" or "default" or "extend" or "ghost" or "lemma" or "move" or "opaque" or "opens" or "static" => .reserved,
+        "assoc"
+        or "case"
+        or "const"
+        or "define"
+        or "derive"
+        or "effect"
+        or "enum"
+        or "fn"
+        or "impl"
+        or "mod"
+        or "newtype"
+        or "private"
+        or "pub"
+        or "struct"
+        or "template"
+        or "test"
+        or "trait"
+        or "typealias"
+        or "union"
+        or "use" => .keyword,
+        "catch" or "implicit" or "itself" or "Itself" or "lambda" or "let" or "quote" or "self" or "Self" or "var" => .keyword,
+        "as"
+        or "async"
+        or "await"
+        or "break"
+        or "continue"
+        or "do"
+        or "else"
+        or "error"
+        or "for"
+        or "handles"
+        or "if"
+        or "in"
+        or "is"
+        or "match"
+        or "matches"
+        or "ref"
+        or "resume"
+        or "return"
+        or "when"
+        or "while" => .keyword,
+        "atomic" or "comptime" or "defer" or "inline" or "pure" or "spec" or "unsafe" or "verified" => .keyword,
+        "asserts"
+        or "assumes"
+        or "decreases"
+        or "dyn"
+        or "ensures"
+        or "exists"
+        or "forall"
+        or "invariant"
+        or "lift"
+        or "outcomes"
+        or "predicate"
+        or "refines"
+        or "requires"
+        or "where" => .keyword,
+        "and" or "false" or "not" or "null" or "or" or "true" or "undefined" => .keyword,
+        _ => .identifier,
+    }
+}
+
+enum Context {
+    initial,
+    operand,
+    brace,
+    dot,
+    operator,
+}
+
+derive Clone, Copy, Eq for Context;
+
+impl Context {
+    fn after(self, kind: Kind, spelling: str) -> Self {
+        kind match {
+            .comment => self,
+            .identifier or .wildcard or .integer or .binary or .octal or .hex or .real or .scientific or .character or .string => .operand,
+            .separated => .operator,
+            _ =>
+                spelling match {
+                    "true" or "false" or "null" or "undefined" or "self" or "Self" or "itself" or "Itself" or ")" or "]" => .operand,
+                    "}" => .brace,
+                    "." => .dot,
+                    "!" or "?" or "#" or ">" => if self == .operand or self == .brace { .operand } else { .initial },
+                    "*" or "ref" or "await" => if self == .dot { .operand } else { .initial },
+                    "=" or "return" or "+=" or "-=" or "*=" or "/=" or "%=" or "==" or "!=" or "<=" or ">=" => .operator,
+                    _ => .initial,
+                },
+        }
+    }
+}

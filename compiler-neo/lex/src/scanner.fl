@@ -1,0 +1,108 @@
+{-
+    每次 next 读取一个带快照身份的 token，保留注释，忽略空白。
+    EOF 可重复读取。失败后 offset 指向出错 token 的起点，调用者负责诊断。
+-}
+use comments.comment_end;
+use cursor.Cursor;
+use errors.LexErr;
+use literals.{quoted, string_literal}
+use numbers.number;
+use source_map.{FileId, SourceMap, SourceSpan}
+use std.prelude.*;
+use words.{Context, Kind, word}
+
+pub struct Token where quote map: *SourceMap, quote file: FileId {
+    pub kind: Kind,
+    pub span: SourceSpan<map, file>,
+}
+
+pub struct Scanner where quote map: *SourceMap, quote file: FileId {
+    pos: usize,
+    context: Context,
+}
+
+impl Scanner<map, file> where quote map: *SourceMap, quote file: FileId {
+    pub fn new() -> Self {
+        Self { pos: 0usize, context: .initial }
+    }
+
+    pub fn offset(*self) -> usize = self.pos.*;
+
+    pub fn next(*self) -> !LexErr Token<map, file> {
+        let text? = map.text(file) else { return error LexErr.UnknownFile; }
+        var c = Cursor { text: text, pos: self.pos.* }
+        if c.pos == 0usize {
+            c.eat('\x{feff}');
+        }
+        let spaced = c.spaces();
+        self.pos.* = c.pos;
+        let kind = scan(c.ref, self.context.*, spaced, 64usize)!;
+        let span? = SourceSpan<map, file>.from_raw(self.pos.*, c.pos - self.pos.*) else { return error LexErr.SpanOverflow; }
+        self.context.* = self.context.*.after(kind, c.spelling(self.pos.*));
+        self.pos.* = c.pos;
+        Token<map, file> { kind: kind, span: span }
+    }
+}
+
+fn scan(c: *Cursor, context: Context, spaced: bool, budget: usize) -> !LexErr Kind {
+    let ch? = c.peek() else { return .eof; }
+    let start = c.pos.*;
+    if ch == '-' or ch == '{' {
+        if (comment_end(c.text.*, start)!) is end? do {
+            c.pos.* = end;
+            return .comment;
+        }
+    }
+    return number(c) while ch.is_ascii_digit();
+    c.bump();
+    if ch == '_' or ch.is_alphabetic() {
+        c.word_tail();
+        return word(c.spelling(start));
+    }
+    ch match {
+        '"' => string_literal(c, budget),
+        '\'' => quoted(c, context),
+        '+' or '-' or '*' or '/' or '%' or '<' or '>' => operator(c, ch, spaced),
+        '=' or '!' or ':' or '~' or '|' => compound(c, ch),
+        '^' or '.' or '@' or '\\' or '(' or ')' or '[' or ']' or '{' or '}' or ',' or ';' or '#' or '\$' or '?' or '&' => .punctuation,
+        _ => error LexErr.UnexpectedChar,
+    }
+}
+
+fn compound(c: *Cursor, head: char) -> Kind {
+    head match {
+        '=' => {
+            c.eat('=');
+            c.eat('>');
+        },
+        '!' => {
+            c.eat('=');
+        },
+        ':' => {
+            if c.peek() matches ':'? or '~'? or '-'? {
+                c.bump();
+            }
+        },
+        _ => {
+            c.eat('>');
+        },
+    }
+    Kind.punctuation
+}
+
+fn operator(c: *Cursor, head: char, spaced: bool) -> !LexErr Kind {
+    return .punctuation while head == '-' and c.eat('>');
+    return .punctuation while c.eat('=');
+    return .punctuation while not spaced;
+    let tail = c.pos.*;
+    while c.peek() is ch? do {
+        if ch.is_whitespace() {
+            return error LexErr.InvalidOperatorPostfix while c.pos.* - tail > 4usize;
+            return .separated;
+        }
+        break while not (ch matches '<' or '>' or '-' or '+' or '/' or '*' or '%' or '^' or '&' or '!' or '#' or '.' or '|');
+        c.bump();
+    }
+    c.pos.* = tail;
+    .punctuation
+}

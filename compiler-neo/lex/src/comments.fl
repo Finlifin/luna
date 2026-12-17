@@ -6,12 +6,7 @@
 use source_map.{FileId, SourceMap, SourceSpan}
 use std.prelude.*;
 
-pub enum LexErr {
-    UnknownFile,
-    InvalidOffset,
-    SpanOverflow,
-    UnterminatedComment,
-}
+use errors.LexErr;
 
 ^attrs.layout.base_type(u8)
 ^attrs.layout.width(8)
@@ -61,6 +56,12 @@ fn block_end(text: str, pos: usize) -> !LexErr usize {
 
 pub fn scan_comment(start: usize) -> !LexErr ?SourceSpan<map, file> where quote map: *SourceMap, quote file: FileId {
     let text? = map.text(file) else { return error LexErr.UnknownFile; }
+    let end? = comment_end(text, start)! else { return null; }
+    let span? = SourceSpan<map, file>.from_raw(start, end - start) else { return error LexErr.SpanOverflow; }
+    span
+}
+
+fn comment_end(text: str, start: usize) -> !LexErr ?usize {
     return error LexErr.InvalidOffset while start > text.len();
     return null while text.len() - start < 2usize;
     return null while not (marker(text, start + 1usize) matches .dash?);
@@ -69,6 +70,5 @@ pub fn scan_comment(start: usize) -> !LexErr ?SourceSpan<map, file> where quote 
         .left? => block_end(text, start + 2usize)!,
         _ => return null,
     }
-    let span? = SourceSpan<map, file>.from_raw(start, end - start) else { return error LexErr.SpanOverflow; }
-    span
+    end
 }
