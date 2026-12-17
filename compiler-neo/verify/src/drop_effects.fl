@@ -139,15 +139,18 @@ fn implicit_drop(
     let w = records[wi.index()].*;
     let selected = drop_method(fc, w)!;
     let decl? = selected else { return; }
-    let local = site.kind match {
-        .drop_local(x) or .drop_trait_object(x) or .drop_field { local: x, field_idx: _ } => x,
+    let (base, env_source) = site.kind match {
+        .drop_local(x) or .drop_trait_object(x) or .drop_field { local: x, field_idx: _ } => {
+            return error VerifyErr.CfgMalformed while x.index() >= body.locals_slice().len();
+            (Place { root: .stack, ordinal: x.raw_u32() }, body.locals_slice()[x.index()].ty.env.*)
+        },
+        .drop_temporary(id) => (Place { root: .temporary, ordinal: id.raw_u32() }, body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!.env),
     }
-    return error VerifyErr.CfgMalformed while local.index() >= body.locals_slice().len();
-    var address = Place { root: .stack, ordinal: local.raw_u32() }
+    var address = base;
     if site.kind is .drop_field { local: _, field_idx } do {
         address = address.project(field_idx.as(u32), site.site_expr)!;
     }
-    let env = if w.subject.env.is_empty() { body.locals_slice()[local.index()].ty.env.* } else { w.subject.env }
+    let env = if w.subject.env.is_empty() { env_source } else { w.subject.env }
     let binding = DropTarget { slot: address, witness: w, env: env, at: site.site_expr }
     let result = oracle.resolve(fc, body.owner.*, decl)!;
     behavior.absorb(result.behavior);

@@ -12,13 +12,7 @@ use luna_base.DeclId;
 use luna_body_ir.{BodyExprView, BodyIr, ExprId, LocalIdx, RawOp, RawPatOp, WitnessIdx}
 use luna_fcu.{Fcu, PerThread}
 use luna_pool.{InferenceArena, RawTermTag, TermId, TypeRef}
-use luna_resolution.{
-    ImplOverlay,
-    PtcSolver,
-    ResourceTraits,
-    classify_resource_traits,
-    resource_fields,
-}
+use luna_resolution.{ImplOverlay, PtcSolver, ResourceTraits, classify_resource_traits, resource_fields}
 use passes.{CleanupKind, CleanupSite, VerifyErr}
 use std.collections.HashMap;
 use std.prelude.*;
@@ -91,35 +85,31 @@ impl Slot {
 }
 
 impl CleanupPlan {
+    fn save(*self, site: CleanupSite, ty: TermId) {
+        self.sites.push(site);
+        self.has_drop_across_unwind.* = self.has_drop_across_unwind.* or site.runs_on_unwind;
+        for i in 0usize..self.drop_glue_roots.len() {
+            return while self.drop_glue_roots[i].* == ty;
+        }
+        self.drop_glue_roots.push(ty);
+    }
+
+    fn temporary(*self, body: *BodyIr<>, overlay: *ImplOverlay<>, item: Temporary, at: ExprId, unwind: bool) -> !VerifyErr void {
+        return while not item.traits.needs_drop;
+        let slot = witness(body, overlay, item.ty, item.traits.has_custom_drop)!;
+        let site = CleanupSite { site_expr: at, kind: .drop_temporary(item.id), runs_on_unwind: unwind, witness: slot }
+        self.save(site, item.ty.core);
+    }
+
     fn append(*self, slot: Slot, id: ExprId, state: State, unwind: bool) {
         return while not slot.drop;
         let kind = when {
-            slot
-                .field
-                .is_some() =>
-                CleanupKind.drop_field {
-                    local: slot.local,
-                    field_idx: slot.field.unwrap(),
-                },
+            slot.field.is_some() => CleanupKind.drop_field { local: slot.local, field_idx: slot.field.unwrap() },
             slot.dynamic => CleanupKind.drop_trait_object(slot.local),
             else => CleanupKind.drop_local(slot.local),
         }
-        self
-            .sites
-            .push(
-                CleanupSite {
-                    site_expr: id,
-                    kind: kind,
-                    runs_on_unwind: unwind,
-                    conditional: state == State.conditional,
-                    witness: slot.witness,
-                },
-            );
-        self.has_drop_across_unwind.* = self.has_drop_across_unwind.* or unwind;
-        for i in 0usize..self.drop_glue_roots.len() {
-            return while self.drop_glue_roots[i].* == slot.ty.core;
-        }
-        self.drop_glue_roots.push(slot.ty.core);
+        let site = CleanupSite { site_expr: id, kind: kind, runs_on_unwind: unwind, conditional: state == State.conditional, witness: slot.witness }
+        self.save(site, slot.ty.core);
     }
 
     fn check(*self, slot: Slot, id: ExprId, event: Event, before: State) -> !VerifyErr void {
@@ -180,11 +170,7 @@ impl Machine {
                 }
                 let previous = self.states[k].*;
                 continue while previous == State.conditional or previous == incoming;
-                self.states[k].* = if previous == State.unseen {
-                    incoming
-                } else {
-                    State.conditional
-                }
+                self.states[k].* = if previous == State.unseen { incoming } else { State.conditional }
                 let _ = self.work.schedule(k).unwrap();
             }
         }
@@ -194,15 +180,75 @@ impl Machine {
         for i in 0usize..self.states.len() {
             let before = self.states[i].*;
             continue while before == State.unseen;
-            self
-                .plan
-                .check(
-                    slot,
-                    ExprId.new(i.as(u32)).unwrap(),
-                    program.events[i].*,
-                    before,
-                )!;
+            self.plan.check(slot, ExprId.new(i.as(u32)).unwrap(), program.events[i].*, before)!;
         }
+    }
+}
+
+struct Temporary {
+    id: ExprId,
+    ty: TypeRef,
+    traits: ResourceTraits,
+}
+
+derive Clone, Copy for Temporary;
+
+-- Actuals are evaluated in source order. A move into an earlier argument
+-- transfers responsibility into a temporary until the call takes ownership.
+-- A later argument can abort or suspend before that transfer is complete.
+impl Machine {
+    fn awaiting(
+        *self,
+        body: *BodyIr<>,
+        graph: *Cfg,
+        program: *Program,
+        overlay: *ImplOverlay<>,
+        item: Temporary,
+        consume: ExprId,
+    ) -> !VerifyErr void {
+        let mut_next = graph.outgoing(item.id);
+        return while mut_next.len() == 1usize and mut_next[0usize].to.* == consume;
+        for i in 0usize..self.states.len() {
+            self.states[i].* = State.unseen;
+        }
+        let _ = self.work.schedule(item.id.index()).unwrap();
+        self.states[item.id.index()].* = State.live;
+        while self.work.pop() is i? do {
+            let id = ExprId.new(i.as(u32)).unwrap();
+            if id != item.id {
+                let event = program.events[i].*;
+                if event.barrier or event.error_exit or event.returns or event.loop_exit.is_some() {
+                    return error VerifyErr.LinearAcrossEffect(id) while item.traits.is_linear and event.barrier;
+                    return error VerifyErr.UnconsumedLinear(id) while item.traits.is_linear;
+                    self.plan.temporary(body, overlay, item, id, event.barrier or event.error_exit)!;
+                    continue while event.returns or event.loop_exit.is_some();
+                }
+            }
+            let edges = graph.outgoing(id);
+            for j in 0usize..edges.len() {
+                let target = edges[j].to.*;
+                continue while target == consume or self.states[target.index()].* != State.unseen;
+                self.states[target.index()].* = State.live;
+                let _ = self.work.schedule(target.index()).unwrap();
+            }
+        }
+    }
+}
+
+fn holds_operands(body: *BodyIr<>, parent: ExprId) -> bool {
+    let view = BodyExprView<.body = body> { id: parent }
+    view match {
+        .call(.simple { ... })
+        or .call(.general { ... })
+        or .call(.intrinsic { ... })
+        or .call(.dyn_call { ... })
+        or .call_witness(_)
+        or .effect_op(.request { ... })
+        or .aggregate(.sequence { ... })
+        or .aggregate(.record { ... })
+        or .aggregate(.variant { ... })
+        or .aggregate(.object { ... }) => true,
+        _ => false,
     }
 }
 
@@ -213,12 +259,7 @@ struct Evidence {
 }
 
 impl Evidence {
-    fn get(
-        *self,
-        pt: *PerThread<fc>,
-        overlay: *ImplOverlay<>,
-        ty: TypeRef,
-    ) -> !VerifyErr ResourceTraits where quote fc: *Fcu {
+    fn get(*self, pt: *PerThread<fc>, overlay: *ImplOverlay<>, ty: TypeRef) -> !VerifyErr ResourceTraits where quote fc: *Fcu {
         if self.known.get(ty) is prior? do {
             return prior;
         }
@@ -230,17 +271,9 @@ impl Evidence {
     }
 }
 
-fn witness(
-    body: *BodyIr<>,
-    overlay: *ImplOverlay<>,
-    ty: TypeRef,
-    custom: bool,
-) -> !VerifyErr ?WitnessIdx {
+fn witness(body: *BodyIr<>, overlay: *ImplOverlay<>, ty: TypeRef, custom: bool) -> !VerifyErr ?WitnessIdx {
     return null while not custom;
-    let trait_id =
-        overlay
-            .lookup(.resource(.drop))
-            .ok_or(VerifyErr.MissingWitness)!;
+    let trait_id = overlay.lookup(.resource(.drop)).ok_or(VerifyErr.MissingWitness)!;
     let records = body.witnesses_slice();
     var found: ?WitnessIdx = null;
     for i in 0usize..records.len() {
@@ -256,9 +289,7 @@ fn witness(
 }
 
 fn discarded(body: *BodyIr<>, graph: *Cfg, id: ExprId) -> bool {
-    let parent? = graph.parent(id) else {
-        return false;
-    }
+    let parent? = graph.parent(id) else { return false; }
     let view = BodyExprView<.body = body> { id: parent }
     view match {
         .control_flow(.scope { op, child: _ }) => op == RawOp.DISCARD,
@@ -278,17 +309,28 @@ pub fn verify_affine_cleanup(
     let program = Program.new(fc, body, graph)!;
     let locals = body.locals_slice();
     var evidence = Evidence {}
-    var m = Machine {
-        states: Vec<State>.new(),
-        work: Worklist<>.new(n),
-    }
+    var m = Machine { states: Vec<State>.new(), work: Worklist<>.new(n) }
     for i in 0usize..n {
         m.states.push(State.unseen);
-        let id = ExprId.new(i.as(u32)).unwrap();
-        continue while not graph.reachable(id) or not discarded(body, graph, id);
+    }
+    var cursor = n;
+    while cursor > 0usize {
+        cursor -= 1usize;
+        let id = ExprId.new(cursor.as(u32)).unwrap();
+        continue while not graph.reachable(id);
+        let consumer? = graph.parent(id) else { continue; }
+        let unused = discarded(body, graph, id);
+        continue while not unused and not holds_operands(body, consumer);
         let ty = body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!;
         let r = evidence.get(pt, overlay, ty)!;
-        return error VerifyErr.UnconsumedLinear(id) while r.is_linear;
+        continue while not r.is_linear and not r.needs_drop;
+        let item = Temporary { id: id, ty: ty, traits: r }
+        if unused {
+            return error VerifyErr.UnconsumedLinear(id) while r.is_linear;
+            m.plan.temporary(body, overlay, item, id, false)!;
+        } else {
+            m.awaiting(body, graph, program.ref, overlay, item, consumer)!;
+        }
     }
     var i = locals.len();
     while i > 0usize {

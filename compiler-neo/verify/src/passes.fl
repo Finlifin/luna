@@ -45,6 +45,7 @@ pub enum CleanupKind {
     drop_local(LocalIdx),
     drop_field { local: LocalIdx, field_idx: u16 },
     drop_trait_object(LocalIdx),
+    drop_temporary(ExprId),
 }
 
 derive Clone, Copy, Eq, Debug for CleanupKind;
@@ -76,13 +77,14 @@ impl CleanupSite {
 
     fn encode(self, words: *Vec<u32>) {
         let (tag, local, field) = self.kind match {
-            .drop_local(idx) => (0u32, idx, 0u32),
-            .drop_field { local: idx, field_idx: field } => (1u32, idx, field.as(u32)),
-            .drop_trait_object(idx) => (2u32, idx, 0u32),
+            .drop_local(idx) => (0u32, idx.raw_u32(), 0u32),
+            .drop_field { local: idx, field_idx: field } => (1u32, idx.raw_u32(), field.as(u32)),
+            .drop_trait_object(idx) => (2u32, idx.raw_u32(), 0u32),
+            .drop_temporary(id) => (3u32, id.raw_u32(), 0u32),
         }
         words.push(self.site_expr.raw_u32());
         words.push(tag);
-        words.push(local.raw_u32());
+        words.push(local);
         words.push(field);
         words.push(self.runs_on_unwind.select(1u32, 0u32) + self.conditional.select(2u32, 0u32));
         words.push(if self.witness is w? do { w.raw_u32() } else { u32.MAX });
@@ -94,12 +96,13 @@ pub fn cleanup_site(words: Slice<u32>, index: usize) -> ?CleanupSite {
     return null while words.len() % CleanupSite.WORDS != 0usize or index >= words.len() / CleanupSite.WORDS;
     let start = index * CleanupSite.WORDS;
     let id = ExprId.new(words[start].*)?;
-    let local = LocalIdx.new(words[start + 2usize].*)?;
+    let raw = words[start + 2usize].*;
     let field = words[start + 3usize].*;
     let kind = words[start + 1usize].* match {
-        0u32 if field == 0u32 => CleanupKind.drop_local(local),
-        1u32 if field <= u16.MAX.as(u32) => CleanupKind.drop_field { local: local, field_idx: field.as(u16) },
-        2u32 if field == 0u32 => CleanupKind.drop_trait_object(local),
+        0u32 if field == 0u32 => CleanupKind.drop_local(LocalIdx.new(raw)?),
+        1u32 if field <= u16.MAX.as(u32) => CleanupKind.drop_field { local: LocalIdx.new(raw)?, field_idx: field.as(u16) },
+        2u32 if field == 0u32 => CleanupKind.drop_trait_object(LocalIdx.new(raw)?),
+        3u32 if field == 0u32 => CleanupKind.drop_temporary(ExprId.new(raw)?),
         _ => return null,
     }
     let unwind = words[start + 4usize].*;
@@ -115,9 +118,15 @@ pub fn cleanup_site(words: Slice<u32>, index: usize) -> ?CleanupSite {
 
 test summary_cleanup_roundtrip_rejects_malformed_sites {
     let local = LocalIdx.new(8u32).unwrap();
-    let kinds = [CleanupKind.drop_local(local), .drop_field { local: local, field_idx: 17u16 }, .drop_trait_object(local)];
+    let kinds =
+        [
+            CleanupKind.drop_local(local),
+            .drop_field { local: local, field_idx: 17u16 },
+            .drop_trait_object(local),
+            .drop_temporary(ExprId.new(7u32).unwrap()),
+        ];
     var words = Vec<u32>.new();
-    for i in 0usize..3usize {
+    for i in 0usize..4usize {
         let site = CleanupSite {
             site_expr: ExprId.new(100u32).unwrap(),
             kind: kinds[i].*,

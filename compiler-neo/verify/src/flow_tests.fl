@@ -121,3 +121,75 @@ test destructor_precedes_fields_and_requires_frozen_witness {
         std.panic.assert_eq(plan.drop_glue_roots.len(), 2usize);
     }
 }
+
+test call_actual_retains_ownership_until_all_arguments_are_ready {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let inner = unit.ref.decls.add();
+    let token = typed(unit.ref.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, inner.raw_u32()));
+    var pt = PerThread<unit.ref>.new(0u8);
+    let iface = id(4u32);
+    let num = typed(TermId.TY_I32);
+    let formal = [num.core.raw_u32(), 2u32, token.core.raw_u32(), num.core.raw_u32()];
+    let func = typed(unit.ref.pool.intern(RawTermTag.FUNCTION, 0u32, formal.as_slice()));
+    var b = BodyIrBuilder<>.new(id(3u32));
+    let slot = b.push_local(param(token)).unwrap();
+    let chosen = b.push_witness(record(token, iface)).unwrap();
+    let target = b.push_expr(RawOp.FUNCTION, 4u64, func);
+    let actual = b.local_read(slot).unwrap();
+    let packet = [BodyOperand.decl(id(6u32)), .word(0u32), .ty(num), .word(0u32)];
+    let request = b.packet_expr(RawOp.EFFECT_REQUEST, .word(2u32), packet.as_slice(), num).unwrap();
+    let args = [actual, request];
+    let root = b.call(target, args.as_slice(), num).unwrap();
+    let body = b.finish(root).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    var ov = ImplOverlay<>.new();
+    ov.register(.resource(.drop), iface);
+    ov.push_local_impl(local_impl(token, iface));
+    let plan = verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref).unwrap();
+    std.panic.assert(plan.has_drop_across_unwind);
+    std.panic.assert_eq(plan.sites.len(), 1usize);
+    let cleanup = plan.sites.get(0usize).unwrap();
+    std.panic.assert_eq(cleanup.site_expr, request);
+    std.panic.assert_eq(cleanup.kind, CleanupKind.drop_temporary(actual));
+    std.panic.assert_eq(cleanup.witness, chosen);
+    std.panic.assert(cleanup.runs_on_unwind);
+    var linear = ImplOverlay<>.new();
+    linear.register(.resource(.linear), id(5u32));
+    linear.push_local_impl(local_impl(token, id(5u32)));
+    let rejected = verify_affine_cleanup(pt.ref, body.ref, graph.ref, linear.ref) match {
+        error VerifyErr.LinearAcrossEffect(at) => at == request,
+        _ => false,
+    }
+    std.panic.assert(rejected);
+}
+
+test dropped_return_and_path_sensitive_cleanup_do_not_double_destroy {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let inner = unit.ref.decls.add();
+    let token = typed(unit.ref.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, inner.raw_u32()));
+    var pt = PerThread<unit.ref>.new(0u8);
+    let iface = id(4u32);
+    var ov = ImplOverlay<>.new();
+    ov.register(.resource(.drop), iface);
+    ov.push_local_impl(local_impl(token, iface));
+    var b = BodyIrBuilder<>.new(id(3u32));
+    let slot = b.push_local(param(token)).unwrap();
+    let condition = b.push_local(param(typed(TermId.TY_BOOL))).unwrap();
+    let _ = b.push_witness(record(token, iface)).unwrap();
+    let test_arg = b.local_read(condition).unwrap();
+    let value = b.local_read(slot).unwrap();
+    let void_ty = typed(TermId.TY_VOID);
+    let discard = b.push_expr(RawOp.DISCARD, value.raw_u32().as(u64), void_ty);
+    let arms = [BodyOperand.expr(discard), BodyOperand.absent];
+    let root = b.packet_expr(RawOp.IF, .expr(test_arg), arms.as_slice(), void_ty).unwrap();
+    let body = b.finish(root).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    let plan = verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref).unwrap();
+    std.panic.assert_eq(plan.sites.len(), 2usize);
+    let temporary = plan.sites.get(0usize).unwrap();
+    std.panic.assert_eq(temporary.kind, CleanupKind.drop_temporary(value));
+    std.panic.assert(not temporary.conditional);
+    let local = plan.sites.get(1usize).unwrap();
+    std.panic.assert_eq(local.kind, CleanupKind.drop_local(slot));
+    std.panic.assert(local.conditional);
+}
