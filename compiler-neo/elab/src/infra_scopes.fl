@@ -206,6 +206,73 @@ impl:scopes Binder {
         self.associated(base, name)
     }
 
+    -- Resolve field ordinals from declaration syntax, independent of
+    -- whether another worker has finished publishing nominal layouts.
+    fn reach_path(*self, id: HirNodeId, depth: u32) -> !ElabErr Tuple<TermId, TermId> {
+        return error ElabErr.BudgetExhausted while depth >= 128u32;
+        let h = self.input.*.hir;
+        let pool = self.fc.*.pool;
+        let row = h.node(id).unwrap();
+        let .expr(e) = row.element else { return error ElabErr.InvalidType; }
+        if h.expr_tag(e) != .projection {
+            let root = self.reach(id)!;
+            let tag = pool.tag_of(root);
+            return error ElabErr.InvalidType while tag != RawTermTag.BOUND and tag != RawTermTag.BOUND_LARGE;
+            let (_, slot, _) = pool.bound_parts(root);
+            let item = self.owner.node.*;
+            var index = 0u32;
+            for i in 0usize..h.node(item).unwrap().children.len_usize() {
+                let child = self.child(item, i)!;
+                continue while not (h.element(child).unwrap() matches .clause(.parameter));
+                return (root, self.parameter(child)!) while index == slot;
+                index += 1u32;
+            }
+            return error ElabErr.InvalidType;
+        }
+        let (base, declared) = self.reach_path(self.child(id, 0usize)!, depth + 1u32)!;
+        let key = row.name.ok_or(ElabErr.InvalidType)!;
+        var ty = declared;
+        if pool.tag_of(ty) == RawTermTag.POINTER {
+            ty = TermId.from_raw(pool.data_of(ty)).ok_or(ElabErr.InvalidType)!;
+        }
+        let tag = pool.tag_of(ty);
+        if tag == RawTermTag.RECORD {
+            for i in 0usize..pool.extra_word(ty, 0usize).unwrap().as(usize) {
+                continue while pool.extra_word(ty, i * 2usize + 1usize) != key.raw_u32();
+                let field = TermId.from_raw(pool.extra_word(ty, i * 2usize + 2usize).unwrap()).ok_or(ElabErr.InvalidType)!;
+                let pair = [base.raw_u32(), i.as(u32)];
+                return (pool.intern(RawTermTag.RUNTIME_FIELD, 0u32, pair.as_slice()), field);
+            }
+            return error ElabErr.UnknownName;
+        }
+        return error ElabErr.InvalidType while tag != RawTermTag.NOMINAL and tag != RawTermTag.NOMINAL_NULLARY;
+        let head = if tag == RawTermTag.NOMINAL { pool.extra_word(ty, 0usize).unwrap() } else { pool.data_of(ty) }
+        var inner = self.nested(DeclId.new(head).ok_or(ElabErr.InvalidType)!)!;
+        let node = inner.owner.node;
+        let scope = inner.input.hir;
+        var position = 0u32;
+        for i in 0usize..scope.node(node).unwrap().children.len_usize() {
+            let child = inner.child(node, i)!;
+            let entry = scope.node(child).unwrap();
+            continue while not (entry.element matches .clause(.field));
+            if entry.name == key {
+                let field = inner.resolve(inner.child(child, 0usize)!)!;
+                let pair = [base.raw_u32(), position];
+                let path = pool.intern(RawTermTag.RUNTIME_FIELD, 0u32, pair.as_slice());
+                var args = Vec<luna_pool.TypeRef>.new();
+                if tag == RawTermTag.NOMINAL {
+                    for j in 2usize..pool.extra_slice(ty).len_usize() {
+                        let t = TermId.from_raw(pool.extra_word(ty, j).unwrap()).ok_or(ElabErr.InvalidType)!;
+                        args.push(luna_pool.TypeRef.pure_core(t));
+                    }
+                }
+                return (path, pool.subst_term(field, args.as_slice()).core);
+            }
+            position += 1u32;
+        }
+        error ElabErr.UnknownName
+    }
+
     fn reach(*self, id: HirNodeId) -> !ElabErr TermId {
         let file = self.input.*;
         let h = file.hir;
@@ -215,10 +282,8 @@ impl:scopes Binder {
         let fc = self.fc.*;
         return self.recipe(id, true) while kind == .call;
         if kind == .projection {
-            let base = self.reach(self.child(id, 0usize)!)!;
-            let field = row.name.ok_or(ElabErr.InvalidType)!;
-            let pair = [base.raw_u32(), field.raw_u32()];
-            return fc.pool.intern(RawTermTag.RUNTIME_FIELD, 0u32, pair.as_slice());
+            let (path, _) = self.reach_path(id, 0u32)!;
+            return path;
         }
         if kind == .resolved_param or kind == .self_value or kind == .path {
             let item = self.owner.node.*;

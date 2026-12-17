@@ -111,3 +111,16 @@ test explicit_return_roots_are_checked_after_operand_typing {
     repair(7304u16, "pub fn borrow(p:*u32,q:*u32) -> &p *u32 { q }", "pub fn borrow(p:*u32,q:*u32) -> &q *u32 { q }");
     repair(7304u16, "fn borrow(p:*u32,q:*u32) -> &p *u32 { q }", "fn borrow(p:*u32,q:*u32,b:bool) -> &p &q *u32 { if b { p } else { q } }");
 }
+
+test declared_reachability_keeps_field_ordinals {
+    repair(
+        7304u16,
+        "struct P { a:*u32, b:*u32, } pub fn take(p:P) -> &p.a *u32 { p.b }",
+        "struct P { a:*u32, b:*u32, } pub fn take(p:P) -> &p.a *u32 { p.a }",
+    );
+    repair(
+        7304u16,
+        "struct P { a:*u32, b:*u32, } struct Outer { p:P, } pub fn take(v:Outer) -> &v.p.a *u32 { v.p.b }",
+        "struct P { a:*u32, b:*u32, } struct Outer { p:P, } pub fn take(v:Outer) -> &v.p.b *u32 { v.p.b }",
+    );
+}

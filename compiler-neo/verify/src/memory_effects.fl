@@ -57,6 +57,31 @@ fn borrowed(pool: *SemanticPool<>, ty: TermId) -> bool {
     true
 }
 
+-- A parameter may carry a borrow through any number of owned fields.
+-- Retain its root until the actual projection chooses a field.
+fn carries_view(fc: *Fcu<>, ty: luna_pool.TypeRef, depth: u32) -> bool
+where
+    outcomes modify(fc) and kill(fc.pool.bindings_view(), .heap, .external) and read(.heap, .external) and write(.heap, .external) and system(),
+{
+    return true while borrowed(fc.pool, ty.core) or depth >= 64u32;
+    let tag = fc.pool.tag_of(ty.core);
+    if tag == RawTermTag.RECORD {
+        for i in 0usize..fc.pool.extra_word(ty.core, 0usize).unwrap().as(usize) {
+            let member = TermId.from_raw(fc.pool.extra_word(ty.core, i * 2usize + 2usize).unwrap()).unwrap();
+            return true while carries_view(fc, luna_pool.TypeRef.with_env(member, ty.env), depth + 1u32);
+        }
+        return false;
+    }
+    return false while tag != RawTermTag.NOMINAL and tag != RawTermTag.NOMINAL_NULLARY and tag != RawTermTag.NORMAL_FORM_TYPE;
+    let fields = luna_resolution.resource_fields(fc, ty)! {
+        _ => return true,
+    }
+    for i in 0usize..fields.len() {
+        return true while carries_view(fc, fields.get(i).unwrap(), depth + 1u32);
+    }
+    false
+}
+
 fn address(body: *BodyIr<>, id: ExprId, depth: u32) -> !VerifyErr Place {
     return error VerifyErr.MemoryBudgetExceeded(id) while depth > 128u32;
     let v = BodyExprView<.body = body> { id: id }
@@ -191,7 +216,7 @@ impl Analysis {
             .constant(.text(_)) or .memory(.constant { decl: _, value: _ }) => graph.depend(reg, Place { root: .constant, ordinal: 0u32 }),
             .memory(.index { value, index: _ }) => self.pointers(graph, id, value, null, false)!,
             .aggregate(.field { op: _, value, index }) => {
-                if borrowed(self.fc.*.pool, body.ty_of(id).unwrap().core) {
+                if carries_view(self.fc.*, body.ty_of(id).unwrap(), 0u32) {
                     graph.transfer(.register(value), reg, id, .project = index)!;
                 }
             },
@@ -347,24 +372,24 @@ fn initial(ctx: *Analysis, region: Region) -> !VerifyErr DependencyGraph {
         ctx.captures.* = c.captures;
         for i in 0usize..c.parameters.len_usize() {
             let slot = LocalIdx.new(body.extra_slice()[c.parameters.start_usize() + i].*).ok_or(VerifyErr.CfgMalformed)!;
-            return error VerifyErr.CfgMalformed while slot.index() >= locals.len();
-            if borrowed(fc.pool, locals[slot.index()].ty.core.*) {
+            return error VerifyErr.CfgMalformed while slot.index() >= body.locals_slice().len();
+            if carries_view(fc, body.locals_slice()[slot.index()].ty.*, 0u32) {
                 start.depend(.local(slot), Place { root: .param, ordinal: i.as(u32) });
             }
         }
         for i in 0usize..c.captures.len_usize() / 4usize {
             let slot = ctx.capture(i.as(u32))!;
-            return error VerifyErr.CfgMalformed while slot.index() >= locals.len();
-            if borrowed(fc.pool, locals[slot.index()].ty.core.*) {
+            return error VerifyErr.CfgMalformed while slot.index() >= body.locals_slice().len();
+            if carries_view(fc, body.locals_slice()[slot.index()].ty.*, 0u32) {
                 start.depend(.local(slot), Place { root: .env_param, ordinal: i.as(u32) });
             }
         }
         return start;
     }
     for i in 0usize..locals.len() {
-        let slot = locals[i].*;
+        let slot = body.locals_slice()[i].*;
         continue while not slot.is_param and not slot.is_env_param;
-        continue while not slot.is_env_param and not borrowed(fc.pool, slot.ty.core);
+        continue while not slot.is_env_param and not carries_view(fc, slot.ty, 0u32);
         let l = LocalIdx.new(i.as(u32)).unwrap();
         start.depend(.local(l), Place.local(body, l)!);
     }

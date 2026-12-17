@@ -29,13 +29,19 @@ fn term(pool: *SemanticPool<>, id: TermId, index: usize) -> !VerifyErr TermId {
 
 fn return_root(pool: *SemanticPool<>, path: TermId) -> !VerifyErr ?Place {
     var current = path;
+    var depth = 0u32;
+    var fields = 0u32;
     for _ in 0usize..128usize {
         let tag = pool.tag_of(current);
         if tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE {
             let (_, index, _) = pool.bound_parts(current);
-            return Place { root: .param, ordinal: index }
+            return Place { root: .param, ordinal: index, depth: depth, path: fields }
         }
         return null while tag != RawTermTag.RUNTIME_FIELD;
+        let ordinal = pool.extra_word(current, 1usize).ok_or(VerifyErr.CfgMalformed)!;
+        return error VerifyErr.CfgMalformed while depth >= 4u32 or ordinal > 255u32;
+        fields += ordinal.wrapping_shl(depth * 8u32);
+        depth += 1u32;
         current = term(pool, current, 0usize)!;
     }
     error VerifyErr.CfgMalformed
