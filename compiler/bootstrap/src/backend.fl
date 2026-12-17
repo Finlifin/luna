@@ -107,7 +107,10 @@ impl Layouts {
 fn initializer(f: Function, program: *Program, layout: *Layouts, ty: ValueType, bits: u64) -> &f !LlvmErr Value {
     ty match {
         .nominal(id) => {
-            if not program.scope.declaration(id).record.* {
+            if program.scope.declaration(id).wrapper.* {
+                return initializer(f, program, layout, program.scope.definitions[id].fields[0usize].*, bits)!;
+            }
+            if program.scope.declaration(id).enumeration() {
                 if program.scope.definitions[id].fields.len() == 1usize {
                     return f.zero(layout.resolve(id))!;
                 }
@@ -545,7 +548,7 @@ pub fn compile(
             ctx.structure(pair.as_slice())!
         } else if instance.origin.* == Origin.pointer or instance.origin.*.callable() {
             ctx.pointer()
-        } else if width.is_none() {
+        } else if width.is_none() and not program.scope.transparent(id) {
             let members = Vec<llvm_kit.Type>.new();
             for j in 0usize..instance.fields.len() {
                 members.push(layout.get(instance.fields[j].*));
@@ -598,7 +601,7 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
             fl3.pointer_layout()
         } else if instance.origin.*.callable() {
             fl3.physical(ValueType.function(id), physical.as_slice())
-        } else if width.is_none() {
+        } else if width.is_none() and not program.scope.transparent(id) {
             fl3.structure(instance.fields.as_slice(), physical.as_slice())
         } else if instance.fields.len() == 1usize {
             fl3.physical(instance.fields[0usize].*, physical.as_slice())

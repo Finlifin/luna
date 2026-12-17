@@ -741,6 +741,10 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 p = scope.type_alias(s, p, owner, access, project.packages[files[root].unit.*].sysroot.*);
                 continue;
             }
+            if not nested and take(s, p.ref, "newtype") {
+                p = scope.definition(stage.ref, s, p, owner, access, false, .wrapper = true);
+                continue;
+            }
             let record = not nested and take(s, p.ref, "struct");
             if record or (not nested and take(s, p.ref, "enum")) {
                 p = scope.definition(stage.ref, s, p, owner, access, record);
@@ -2519,7 +2523,7 @@ impl Resolver {
             .nominal(index) => index,
             _ => s.reject(self.p.*, "expected enum subject"),
         }
-        if self.scope.*.declaration(id).record.* {
+        if not self.scope.*.declaration(id).enumeration() {
             s.reject(self.p.*, "expected enum subject");
         }
         expect(s, self.p, "{");
@@ -3543,6 +3547,10 @@ impl Resolver {
                         let target = ty.resolve_in(self.scope.*, self.files.*, self.owner.*, self.clause.*, self.env.*, self.subject.*);
                         let source = self.body.types[lhs].*;
                         continue while source == target;
+                        if self.scope.*.wraps(source, target) or self.scope.*.wraps(target, source) {
+                            lhs = self.body.emit(.retype(lhs, target));
+                            continue;
+                        }
                         let kind? = target.integer_kind() else { s.reject(look, "unsupported conversion target"); }
                         if source.integer_kind() == null and source != ValueType.boolean {
                             s.reject(look, "invalid integer conversion");

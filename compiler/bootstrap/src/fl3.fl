@@ -144,7 +144,7 @@ fn declaration(
         id? => {
             let decl = scope.templates[id];
             byte(h, 1u8);
-            byte(h, if decl.record.* { 3u8 } else { 4u8 });
+            byte(h, decl.kind());
             canonical_text(h, decl.name.as_str());
         },
         null => {},
@@ -223,7 +223,7 @@ fn nominal_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: S
     }
     let decl = scope.declaration(id);
     byte(h, 10u8);
-    declaration(h, scope, files, packages, decl.owner.*, decl.name.as_str(), if decl.record.* { 3u8 } else { 4u8 });
+    declaration(h, scope, files, packages, decl.owner.*, decl.name.as_str(), decl.kind());
     let actual = scope.definitions[id].arguments;
     let count = actual.len().as(u32).to_le_bytes();
     h.update(count.as_slice());
@@ -827,7 +827,24 @@ pub fn storage(
         id? => {
             let decl = scope.templates[id];
             let label = decl.name.as_str();
-            parts.push(node("type", [atom(label), atom(if decl.record.* { "\x{3}" } else { "\x{4}" })]));
+            parts
+                .push(
+                    node(
+                        "type",
+                        [
+                            atom(label),
+                            atom(
+                                if decl.wrapper.* {
+                                    "\x{5}"
+                                } else if decl.record.* {
+                                    "\x{3}"
+                                } else {
+                                    "\x{4}"
+                                },
+                            ),
+                        ],
+                    ),
+                );
             owner.push_str(segment("T", label).as_str());
         },
         null => {},

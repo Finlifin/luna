@@ -439,9 +439,11 @@ fn classify(scope: *Namespace, s: Input, pos: usize, query: str, ty: ValueType) 
     if query == "is_unsigned" or query == "is_unsigned_int" or query == "is_unsigned_integer" {
         return kind.is_some() and not kind.unwrap().signed();
     }
-    if query == "is_struct" or query == "is_enum" {
+    if query == "is_struct" or query == "is_enum" or query == "is_newtype" {
         let .nominal(id) = ty else { return false; }
-        return scope.declaration(id).record.* == (query == "is_struct");
+        let decl = scope.declaration(id);
+        return decl.wrapper.* while query == "is_newtype";
+        return not decl.wrapper.* and decl.record.* == (query == "is_struct");
     }
     if query == "is_pointer" {
         let .pointer(_) = ty else { return false; }
@@ -470,6 +472,9 @@ derive Clone, Copy for Eval;
 impl Eval {
     fn nominal_domain(self, s: Input, pos: usize, id: usize) -> Kind {
         let decl = self.scope.declaration(id);
+        if decl.wrapper.* {
+            s.reject(pos, "unsupported comptime newtype value");
+        }
         return .record(id) while decl.record.*;
         for i in 0usize..decl.arities.len() {
             if decl.arities[i].* != 0usize {

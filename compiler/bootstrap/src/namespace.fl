@@ -830,6 +830,7 @@ struct VariantGroup {
 }
 
 pub struct Template {
+    wrapper: bool,
     visibility: Vec<Access>,
     c_abi: bool,
     intrinsic: bool,
@@ -947,6 +948,13 @@ impl Header {
 }
 
 impl Template {
+    pub fn kind(*self) -> u8 {
+        return 5u8 while self.wrapper.*;
+        if self.record.* { 3u8 } else { 4u8 }
+    }
+
+    fn enumeration(*self) -> bool = not self.record.* and not self.wrapper.*;
+
     -- Depth-first declaration order assigns one index per leaf. A group
     -- records a half-open interval and contributes no value or tag.
     fn read_members(*self, stage: *staging.Table, scope: *Namespace, s: Input, offset: usize, prefix: str, depth: usize) -> usize {
@@ -1054,7 +1062,7 @@ impl Template {
     }
 
     fn variant(*self, s: Input, pos: usize, name: str) -> usize {
-        if self.record.* {
+        if not self.enumeration() {
             s.reject(pos, "expected enum");
         }
         self.index(s, pos, name)
@@ -1836,14 +1844,28 @@ impl Namespace {
         p
     }
 
-    fn definition(*self, stage: *staging.Table, s: Input, offset: usize, owner: usize, access: Access, record: bool) -> usize {
+    fn definition(
+        *self,
+        stage: *staging.Table,
+        s: Input,
+        offset: usize,
+        owner: usize,
+        access: Access,
+        record: bool,
+        .wrapper: bool = false,
+    ) -> usize {
         var cursor = offset;
         let p = cursor.ref;
         let start = p.*;
         let name = identifier(s, p);
         let header = self.headers.len();
         self.insert(owner, name, Target.type_head(header), access, start);
-        let params = if take(s, p, "where") {
+        let params = if wrapper and take(s, p, "<") {
+            let (inputs, end) = self.parameters(s, p.*, .header = header);
+            p.* = end;
+            expect(s, p, ">");
+            inputs
+        } else if not wrapper and take(s, p, "where") {
             let (inputs, end) = self.parameters(s, p.*, .header = header);
             p.* = end;
             inputs
@@ -1852,6 +1874,7 @@ impl Namespace {
         }
         self.headers.push(Header { parent: null, owner: owner, params: params, body: TypeBody.nominal(self.templates.len()) });
         let decl = Template {
+            wrapper: wrapper,
             visibility: Vec<Access>.new(),
             c_abi: false,
             intrinsic: false,
@@ -1866,8 +1889,15 @@ impl Namespace {
             name: String.from_str(name),
             members: Vec<String>.new(),
         }
-        p.* = decl.read_members(stage, self, s, p.*, "", 0usize);
-        if not record and decl.members.is_empty() {
+        if wrapper {
+            expect(s, p, "=");
+            decl.pending.push(TypeUse.parse(s, p));
+            decl.arities.push(1usize);
+            expect(s, p, ";");
+        } else {
+            p.* = decl.read_members(stage, self, s, p.*, "", 0usize);
+        }
+        if decl.enumeration() and decl.members.is_empty() {
             s.reject(start, "empty enum has no tag layout");
         }
         self.templates.push(decl);
@@ -2447,13 +2477,24 @@ impl Namespace {
         }
     }
 
+    fn wraps(*self, ty: ValueType, inner: ValueType) -> bool {
+        let .nominal(id) = ty else { return false; }
+        self.declaration(id).wrapper.* and self.definitions[id].fields[0usize].* == inner
+    }
+
     fn tagged(*self, id: usize) -> bool {
         let def = self.definitions[id];
         def.origin.* match {
             .fallible => true,
-            .declared(head) => not self.templates[head].record.* and def.fields.len() > 1usize and not self.templates[head].pending.is_empty(),
+            .declared(head) => self.templates[head].enumeration() and def.fields.len() > 1usize and not self.templates[head].pending.is_empty(),
             _ => false,
         }
+    }
+
+    fn transparent(*self, id: usize) -> bool {
+        let def = self.definitions[id];
+        let .declared(head) = def.origin.* else { return false; }
+        not self.templates[head].record.* and def.fields.len() == 1usize
     }
 
     fn tag_width(*self, id: usize) -> ?u32 {
@@ -2462,7 +2503,7 @@ impl Namespace {
             _ => return null,
         }
         let decl = self.declaration(id);
-        if decl.record.* { null } else { decl.width() }
+        if decl.enumeration() { decl.width() } else { null }
     }
 
     fn nominal(*self, files: Slice<Source>, owner: usize, path: str, pos: usize) -> usize {
@@ -3004,7 +3045,7 @@ impl Namespace {
                 }
             }
             let decl = self.declaration(id);
-            return null while decl.record.*;
+            return null while not decl.enumeration();
             for i in 0usize..decl.members.len() {
                 return (id, i) while decl.members[i].as_str() == name;
             }
