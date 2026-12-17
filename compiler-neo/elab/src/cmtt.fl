@@ -42,7 +42,7 @@ use luna_comptime.CodePort;
 use luna_fcu.Fcu;
 use luna_hir.HirNode;
 
-impl:code Expressions<fc> where quote fc: *Fcu {
+impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn runtime_port(*self, t: TermId) -> !ElabErr TypeRef {
         let k = fc.pool.tag_of(t);
         return error ElabErr.InvalidType while k == RawTermTag.CONTEXTUAL_CODE or k == RawTermTag.CODE_PATTERN or k == RawTermTag.COMPTIME_FUNCTION;

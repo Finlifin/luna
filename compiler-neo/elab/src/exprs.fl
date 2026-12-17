@@ -20,7 +20,13 @@ fn encoded(value: ?ExprId) -> u32 =
         null => u32.MAX,
     }
 
-struct Expressions where quote fc: *Fcu {
+-- Choose once from the owning declaration. Looking up a default
+-- argument may switch the active input file, never the owner's phase.
+struct ComptimeOwner {}
+
+struct RuntimeOwner {}
+
+struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     pt: *PerThread<fc>,
     input: UnitInput,
     unit: *UnitElab<>,
@@ -58,7 +64,7 @@ struct Expressions where quote fc: *Fcu {
     impl use @expr_protocol_calls.protocol_calls;
 }
 
-impl Expressions<fc> where quote fc: *Fcu {
+impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn node(*self, id: HirNodeId) -> HirNode = self.input.hir.*.node(id).unwrap();
     fn child(*self, n: HirNode, i: usize) -> !ElabErr HirNodeId = self.input.hir.*.edge(n.children, i).ok_or(ElabErr.InvalidExpression);
 
@@ -139,8 +145,9 @@ impl Expressions<fc> where quote fc: *Fcu {
         self.unit.*.budgets.spend(1u64)!;
         return error ElabErr.BudgetExhausted while self.depth.* >= 256usize;
         self.depth.* += 1usize;
-        let value = self.synth(id, want)!;
+        let result = self.synth(id, want);
         self.depth.* -= 1usize;
+        let value = result!;
         self.site.* = id;
         let required? = want else { return value; }
         self.coerce(self.node(id), value, required)
@@ -210,6 +217,18 @@ fn failure(err: ElabErr) -> Tuple<u16, str> {
 
 fn elaborate_body(pt: *PerThread<fc>, input: UnitInput, unit: *UnitElab<>) -> #emit_diag !ElabErr ExprId where quote fc: *Fcu {
     let owner? = input.owner(unit.owner.*) else { return error ElabErr.InvalidDeclaration; }
+    if owner.modifiers.is_comptime or owner.item_tag == .const_def {
+        return check_in_phase<fc, ComptimeOwner>(pt, input, unit, owner)#;
+    }
+    check_in_phase<fc, RuntimeOwner>(pt, input, unit, owner)#
+}
+
+fn check_in_phase(
+    pt: *PerThread<fc>,
+    input: UnitInput,
+    unit: *UnitElab<>,
+    owner: HirOwnerRecord,
+) -> #emit_diag !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     let id? = owner.body else { return error ElabErr.InvalidDeclaration; }
     let result: ?TypeRef = unit.result.* match {
         t? => t,
@@ -220,7 +239,8 @@ fn elaborate_body(pt: *PerThread<fc>, input: UnitInput, unit: *UnitElab<>) -> #e
             },
     }
     var state = Expressions<
-        fc> { pt: pt, input: input, unit: unit, returns: result, site: id, unreachable: Vec<HirNodeId>.new(), frames: Vec<Frame>.new() }
+        fc,
+        OwnerPhase> { pt: pt, input: input, unit: unit, returns: result, site: id, unreachable: Vec<HirNodeId>.new(), frames: Vec<Frame>.new() }
     let value = state.check_owner(owner, id, result)! {
         err => {
             let (code, message) = failure(err);

@@ -9,7 +9,7 @@ use luna_resolution.{normalize_assoc_type, observe_pattern_view}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
-impl:patterns Expressions<fc> where quote fc: *Fcu {
+impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn nominal(*self, value: TermId) -> ?DeclId {
         let head = fc.pool.tag_of(value);
         return DeclId.new(fc.pool.data_of(value)) while head == RawTermTag.NOMINAL_NULLARY;

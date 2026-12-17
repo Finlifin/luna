@@ -23,7 +23,7 @@ struct Operation {
 
 derive Copy, Clone for Operation;
 
-impl:effects Expressions<fc> where quote fc: *Fcu {
+impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn operation(*self, id: DeclId) -> !ElabErr Operation {
         let item? = self.input.*.owner(id) else { return error ElabErr.InvalidDeclaration; }
         return error ElabErr.InvalidCall while item.item_tag != .effect_def;

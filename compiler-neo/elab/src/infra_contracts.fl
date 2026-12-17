@@ -91,7 +91,7 @@ fn bind(unit: *UnitElab<>, file: UnitInput, decl: DeclId) -> !ElabErr void where
     }
 }
 
-fn view(state: *Expressions<fc>, id: HirNodeId) -> !ElabErr ExprId where quote fc: *Fcu {
+fn view(state: *Expressions<fc, OwnerPhase>, id: HirNodeId) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     let row = state.node(id);
     let m = ty(TermId.TY_MEMORY_VIEW);
     if state.kind(id) == .symbol {
@@ -114,7 +114,13 @@ fn view(state: *Expressions<fc>, id: HirNodeId) -> !ElabErr ExprId where quote f
     state.emit(row, RawOp.MEM_SPEC_UNARY, pack_sub(0u8, value.raw_u32()), m)
 }
 
-fn atomic_effect(state: *Expressions<fc>, id: HirNodeId, kind: u32, x: u32, y: u32) -> !ElabErr ExprId where quote fc: *Fcu {
+fn atomic_effect(
+    state: *Expressions<fc, OwnerPhase>,
+    id: HirNodeId,
+    kind: u32,
+    x: u32,
+    y: u32,
+) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     let operands = [BodyOperand.word(x), .word(y)];
     state
         .unit
@@ -125,7 +131,7 @@ fn atomic_effect(state: *Expressions<fc>, id: HirNodeId, kind: u32, x: u32, y: u
     }
 }
 
-fn effect_word(state: *Expressions<fc>, id: HirNodeId, depth: u32) -> !ElabErr ExprId where quote fc: *Fcu {
+fn effect_word(state: *Expressions<fc, OwnerPhase>, id: HirNodeId, depth: u32) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     return error ElabErr.BudgetExhausted while depth >= 128u32;
     let n = state.node(id);
     let result = ty(TermId.TY_MEMORY_EFFECT);
@@ -179,7 +185,7 @@ fn effect_word(state: *Expressions<fc>, id: HirNodeId, depth: u32) -> !ElabErr E
     state.emit(n, RawOp.MEM_EFFECT_JOIN, pack2(start.raw_u32(), write.raw_u32()), result)
 }
 
-fn lower(state: *Expressions<fc>, owner: HirOwnerRecord) -> !ElabErr void where quote fc: *Fcu {
+fn lower(state: *Expressions<fc, OwnerPhase>, owner: HirOwnerRecord) -> !ElabErr void where quote fc: *Fcu, OwnerPhase: Type {
     let file = state.input.*;
     let h = file.hir;
     var pre = Vec<ExprId>.new();

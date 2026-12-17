@@ -6,7 +6,7 @@ use luna_pool.{RawTermTag, TermId, TypeRef}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
-impl:coercions Expressions<fc> where quote fc: *Fcu {
+impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn operand_type(*self, expected: ?TypeRef) -> ?TypeRef {
         let t? = expected else { return null; }
         let kind = fc.pool.tag_of(t.core);

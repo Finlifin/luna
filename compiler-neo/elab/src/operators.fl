@@ -31,7 +31,7 @@ fn operation(symbol: str, t: TermId) -> !ElabErr RawOp {
     }
 }
 
-impl:operators Expressions<fc> where quote fc: *Fcu {
+impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn apply_binary(*self, n: HirNode, a: ExprId, b: ExprId) -> !ElabErr ExprId {
         let t = self.value_type(a);
         return error ElabErr.TypeMismatch while t != self.value_type(b);
@@ -117,7 +117,7 @@ impl:operators Expressions<fc> where quote fc: *Fcu {
         var steps = Vec<ExprId>.new();
         var prior: ?ExprId = null;
         if tag == .assign_op {
-            at = self.materialize(place, at, steps.ref)!;
+            at = self.materialize(place, at)!.append(steps.ref);
             let base = self.unit.*.body.local_read(slot, .span = place.span)! {
                 _ => return error ElabErr.InvalidExpression,
             }

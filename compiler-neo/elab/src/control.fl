@@ -7,7 +7,7 @@ use luna_pool.{TermId, TypeRef}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
-impl:control Expressions<fc> where quote fc: *Fcu {
+impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn block(*self, n: HirNode, tag: HirExprTag, want: ?TypeRef) -> !ElabErr ExprId {
         let mark = self.unit.*.slots.len();
         let overlay = self.unit.*.overlay.checkpoint();

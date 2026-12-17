@@ -21,7 +21,7 @@ struct ProtocolCall {
 
 derive Clone, Copy for ProtocolCall;
 
-impl:protocol_calls Expressions<fc> where quote fc: *Fcu {
+impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn protocol_call(*self, t: TypeRef, cap: CapabilityKind, phase: StagePhase, params: Slice<TypeRef>) -> !ElabErr ProtocolCall {
         let u = self.unit.*;
         let plans = self.delivery(t)!;
@@ -104,7 +104,7 @@ impl:protocol_calls Expressions<fc> where quote fc: *Fcu {
         let none = Vec<ExprId>.new();
         let tmp = self.protocol_apply(n, call, init, none.as_slice())!;
         var steps = Vec<ExprId>.new();
-        let scratch = self.materialize(n, tmp, steps.ref, .mutable = true)!;
+        let scratch = self.materialize(n, tmp, .mutable = true)!.append(steps.ref);
         let base = self.value_type(scratch);
         let ptr = fc.pool.alloc_term(RawTermTag.POINTER, base.core.raw_u32());
         let address = self.emit(n, RawOp.ADDRESS_OF, scratch.raw_u32().as(u64), TypeRef.with_env(ptr, base.env));

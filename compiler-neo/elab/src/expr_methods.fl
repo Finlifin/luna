@@ -26,7 +26,7 @@ struct Invocation {
 
 derive Copy, Clone for Invocation;
 
-impl:methods Expressions<fc> where quote fc: *Fcu {
+impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn local_implementation(*self, id: HirNodeId) -> !ElabErr bool {
         let .item(item) = self.node(id).element else { return false; }
         let input = self.input.*;
@@ -52,8 +52,10 @@ impl:methods Expressions<fc> where quote fc: *Fcu {
 
     fn phase(*self) -> StagePhase {
         return .comptime_phase while self.staging.*;
-        let owner = self.input.*.owner(self.unit.*.owner.*).unwrap();
-        if owner.modifiers.is_comptime or owner.item_tag == .const_def { .comptime_phase } else { .runtime_phase }
+        inline when {
+            OwnerPhase == exprs.ComptimeOwner => .comptime_phase,
+            else => .runtime_phase,
+        }
     }
 
     fn method_id(*self, d: DeclId, name: SymId) -> ?DeclId {

@@ -28,7 +28,7 @@ fn evaluate(
     }
 }
 
-impl:staged Expressions<fc> where quote fc: *Fcu {
+impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn generator(*self, root: ExprId) -> !ElabErr CodeWitness {
         var budget = VmBudget.default_budget();
         budget.max_steps = self.unit.*.budgets.steps.*;

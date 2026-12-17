@@ -60,7 +60,7 @@ fn await_solution(inf: *InferenceArena<>, meta: MetaId, key: WaitKey, seen: u64)
     .completed
 }
 
-impl:calls Expressions<fc> where quote fc: *Fcu {
+impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn signature_term(*self, sig: TermId, slot: usize) -> !ElabErr TermId {
         let raw? = fc.pool.extra_word(sig, slot) else { return error ElabErr.InvalidCall; }
         TermId.from_raw(raw).ok_or(ElabErr.InvalidType)
@@ -297,7 +297,7 @@ impl:calls Expressions<fc> where quote fc: *Fcu {
             let expected = want.unwrap();
             self.infer_argument(result, expected, metas, env)!;
         }
-        self.check_args(sig, metas, env, clauses.input, args.ref, 0usize)!;
+        args = self.check_args(sig, metas, env, clauses.input, args, 0usize)!;
 
         -- Let ordinary arguments solve the collector and implicit target types first.
         for i in 0usize..args.len() {
@@ -320,13 +320,13 @@ impl:calls Expressions<fc> where quote fc: *Fcu {
                     let item = self.node(id);
                     if item.element matches .clause(.expand_argument) {
                         let value = self.check(self.child(item, 0usize)!, null)!;
-                        let one = self.materialize(item, value, steps.ref)!;
+                        let one = self.materialize(item, value)!.append(steps.ref);
                         self.expand_sequence(item, one, values.ref)!;
                         continue;
                     }
                     let value = self.check(id, null)!;
                     if spread {
-                        values.push(self.materialize(item, value, steps.ref)!);
+                        values.push(self.materialize(item, value)!.append(steps.ref));
                     } else {
                         values.push(value);
                     }
@@ -365,9 +365,10 @@ impl:calls Expressions<fc> where quote fc: *Fcu {
         metas: Slice<InferTermId>,
         env: RuntimeEnvId,
         input: UnitInput,
-        args: *Vec<Argument>,
+        supplied: Vec<Argument>,
         start: usize,
-    ) -> !ElabErr void {
+    ) -> !ElabErr Vec<Argument> {
+        var args = supplied;
         for i in start..args.len() {
             let a = args.get(i).unwrap();
             continue while a.value.is_some() or a.via_protocol;
@@ -382,7 +383,7 @@ impl:calls Expressions<fc> where quote fc: *Fcu {
                 schedule.submit(|| -> #await_fact GoalStep { await_solution(inf, m, key, seen)# })! {
                     _ => return error ElabErr.BudgetExhausted,
                 }
-                self.check_args(sig, metas, env, input, args, i + 1usize)! {
+                args = self.check_args(sig, metas, env, input, args, i + 1usize)! {
                     err => {
                         schedule.producer_failed(key)! {
                             _ => schedule.cancel(),
@@ -409,12 +410,14 @@ impl:calls Expressions<fc> where quote fc: *Fcu {
             if a.defaulted {
                 self.input.* = input;
             }
-            let value = self.check(a.source, expected)!;
+            let result = self.check(a.source, expected);
             self.input.* = previous;
+            let value = result!;
             if expected.is_none() {
                 self.infer_argument(formal, self.value_type(value), metas, env)!;
             }
             args[i].value.* = value;
         }
+        args
     }
 }

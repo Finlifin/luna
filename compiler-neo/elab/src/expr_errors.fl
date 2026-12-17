@@ -14,7 +14,7 @@ use luna_pool.{RawTermTag, TermId, TypeRef}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
-impl:errors Expressions<fc> where quote fc: *Fcu {
+impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn accepts_error(*self, row: ?TypeRef, t: TermId) -> bool {
         let result? = row else { return false; }
         return false while fc.pool.tag_of(result.core) != RawTermTag.ERROR_QUALIFIED;

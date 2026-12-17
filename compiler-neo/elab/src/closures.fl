@@ -23,7 +23,7 @@ impl Frame {
     }
 }
 
-impl:closures Expressions<fc> where quote fc: *Fcu {
+impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn capture(*self, slot: LocalIdx) -> ?u32 {
         var captured: ?u32 = null;
         for i in 0usize..self.frames.len() {

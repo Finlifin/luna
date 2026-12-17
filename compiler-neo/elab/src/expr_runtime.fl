@@ -28,7 +28,7 @@ impl Clauses {
     }
 }
 
-impl:runtime Expressions<fc> where quote fc: *Fcu {
+impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn runtime_identity(
         *self,
         decl: DeclId,

@@ -170,7 +170,7 @@ fn character(raw: str) -> !ElabErr u32 {
     ch.as(u32)
 }
 
-impl:literals Expressions<fc> where quote fc: *Fcu {
+impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn number(*self, n: HirNode, want: ?TypeRef, negative: bool) -> !ElabErr ExprId {
         let sym? = n.token else { return error ElabErr.InvalidExpression; }
         let raw = fc.strings.get(sym).unwrap();
