@@ -1,0 +1,158 @@
+{-
+    Each recursive component reads the previous round's drafts. A private
+    callee outside this table is consulted only within its own module.
+    Public, imported and method declarations use signature data alone.
+-}
+use contracts.boundary;
+use luna_base.DeclId;
+use luna_fcu.{Fcu, VerifyFlags}
+use passes.VerifyErr;
+use places.{Fact, Place}
+use signatures.Signature;
+use std.collections.HashMap;
+use std.prelude.*;
+
+struct Behavior {
+    purity: u8 = 5u8,
+    flags: VerifyFlags = VerifyFlags.EMPTY,
+    stack: ?u32 = 0u32,
+}
+
+derive Clone, Copy, Eq for Behavior;
+
+impl Behavior {
+    fn identity() -> Self {
+        var f = VerifyFlags.EMPTY;
+        f.terminates = true;
+        f.no_trap_or_unwind = true;
+        f.no_free = true;
+        f.no_sync = true;
+        Self { flags: f }
+    }
+
+    fn absorb(*self, other: Self) {
+        self.purity.* = self.purity.*.min(other.purity);
+        var f = self.flags.*;
+        f.terminates = f.terminates and other.flags.terminates;
+        f.no_trap_or_unwind = f.no_trap_or_unwind and other.flags.no_trap_or_unwind;
+        f.no_free = f.no_free and other.flags.no_free;
+        f.no_sync = f.no_sync and other.flags.no_sync;
+        f.has_text_provenance = f.has_text_provenance or other.flags.has_text_provenance;
+        f.may_abort_oom = f.may_abort_oom or other.flags.may_abort_oom;
+        f.has_non_direct_effect = f.has_non_direct_effect or other.flags.has_non_direct_effect;
+        f.has_dynamic_call = f.has_dynamic_call or other.flags.has_dynamic_call;
+        f.conservative_fallback = f.conservative_fallback or other.flags.conservative_fallback;
+        self.flags.* = f;
+        if self.stack.* is n? do {
+            let m? = other.stack else {
+                self.stack.* = null;
+                return;
+            }
+            self.stack.* = n.max(m);
+        }
+    }
+
+    fn recurse(*self) {
+        self.stack.* = null;
+        self.purity.* = self.purity.*.min(4u8);
+        var f = self.flags.*;
+        f.terminates = false;
+        self.flags.* = f;
+    }
+}
+
+struct Draft {
+    behavior: Behavior,
+    facts: Vec<Fact> = Vec<Fact>.new(),
+    default_bound: bool = false,
+}
+
+impl Draft {
+    fn seed() -> Self = Self { behavior: Behavior.identity() }
+
+    fn join(*self, next: *Self) -> bool {
+        let old = self.behavior.*;
+        self.behavior.absorb(next.behavior.*);
+        var changed = old != self.behavior.*;
+        for i in 0usize..next.facts.len() {
+            let item = next.facts.get(i).unwrap();
+            continue while item.permits(self.facts.as_slice());
+            self.facts.push(item);
+            changed = true;
+        }
+        changed
+    }
+
+    fn decode(*self, words: Slice<u32>) -> !VerifyErr void {
+        return error VerifyErr.CfgMalformed while words.len() % Fact.WIDTH != 0usize;
+        for i in 0usize..words.len() / Fact.WIDTH {
+            self.facts.push(Fact.decode(words, i * Fact.WIDTH).ok_or(VerifyErr.CfgMalformed)!);
+        }
+    }
+
+    fn from_declaration(fc: *Fcu<>, id: DeclId) -> !VerifyErr Self {
+        let sig = Signature.read(fc, id)!;
+        var d = Self { behavior: Behavior { purity: sig.pure_call.select(4u8, 0u8), stack: null } }
+        if fc.decls.contract_words(id) is words? do {
+            d.decode(words.as_slice())!;
+        }
+        var explicit = false;
+        for i in 0usize..d.facts.len() {
+            explicit = explicit or d.facts.get(i).unwrap().action != .separated;
+        }
+        d.default_bound = not explicit and not sig.pure_call;
+        for i in 0usize..sig.returns.len() {
+            d.facts.push(Fact { action: .returned, place: sig.returns.get(i).unwrap() });
+        }
+        d
+    }
+}
+
+struct Oracle {
+    indices: HashMap<DeclId, usize> = HashMap<DeclId, usize>.new(),
+    table: Vec<Draft> = Vec<Draft>.new(),
+}
+
+impl Oracle {
+    fn resolve(*self, fc: *Fcu<>, caller: DeclId, id: DeclId) -> !VerifyErr Draft {
+        if self.indices.get(id) is idx? do {
+            let item = self.table.get_ref(idx).ok_or(VerifyErr.CfgMalformed)!;
+            var d = Draft { behavior: item.behavior.* }
+            d.facts.extend_from_slice(item.facts.as_slice());
+            return d;
+        }
+        if not boundary(fc, id) {
+            let a = fc.decls.metadata(caller).ok_or(VerifyErr.CfgMalformed)!;
+            let b = fc.decls.metadata(id).ok_or(VerifyErr.CfgMalformed)!;
+            if a.module == b.module {
+                let cert = fc.certificate(id)! {
+                    _ => return error VerifyErr.CfgMalformed,
+                }
+                if cert is value? do {
+                    let s = value.summary;
+                    let bytes: ?u32 = if s.stack_bound_kind != 0u8 { s.stack_bytes } else { null }
+                    var d = Draft { behavior: Behavior { purity: s.purity, flags: s.flags, stack: bytes } }
+                    d.decode(s.words(value.words.as_slice(), 0usize).ok_or(VerifyErr.CfgMalformed)!)!;
+                    d.decode(s.words(value.words.as_slice(), 1usize).ok_or(VerifyErr.CfgMalformed)!)!;
+                    return d;
+                }
+            }
+        }
+        Draft.from_declaration(fc, id)
+    }
+}
+
+test monotone_summary_join_does_not_grant_recursive_termination {
+    var a = Draft.seed();
+    var b = Draft.seed();
+    b.behavior.recurse();
+    b.facts.push(Fact { action: .write, place: Place { root: .param, ordinal: 0u32 } });
+    std.panic.assert(a.join(b.ref));
+    std.panic.assert(not a.join(b.ref));
+    var empty = Draft.seed();
+    std.panic.assert(not a.join(empty.ref));
+    std.panic.assert(not a.behavior.flags.terminates);
+    std.panic.assert_eq(a.facts.len(), 1usize);
+    std.panic.assert_eq(a.behavior.purity, 4u8);
+    std.panic.assert(a.behavior.stack.is_none());
+}

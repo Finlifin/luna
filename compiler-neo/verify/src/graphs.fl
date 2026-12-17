@@ -1,0 +1,215 @@
+{-
+    A resource edge records an observable operation on storage. A
+    dependency edge relates a value to the generation of storage it
+    borrows. Joins retain all incoming origins and invalidations.
+-}
+use luna_body_ir.{ExprId, LocalIdx}
+use passes.VerifyErr;
+use places.{Action, Fact, Place, Root}
+use std.prelude.*;
+
+struct ResourceGraph {
+    facts: Vec<Fact> = Vec<Fact>.new(),
+    obligations: Vec<Fact> = Vec<Fact>.new(),
+    explicit: bool = false,
+    interface: bool = false,
+    pure_call: bool = false,
+    trait_method: bool = false,
+}
+
+impl ResourceGraph {
+    fn record(*self, fact: Fact, id: ExprId) -> !VerifyErr void {
+        let p = fact.place;
+        return error VerifyErr.ReadOnlyWrite(id) while p.root == .constant and (fact.action matches .write or .move or .kill);
+        return error VerifyErr.StackEscape(id) while fact.action == .returned and p.private_storage();
+        return error VerifyErr.StackEscape(id) while fact.action == .connect and not p.private_storage() and fact.target.private_storage();
+        return while p.private_storage() or (p.root == .constant and fact.action == .read);
+        if fact.action == .returned and self.interface.* and (p.root matches .param or .env_param) {
+            return error VerifyErr.UndeclaredReachability(id) while not fact.permits(self.obligations.as_slice());
+        }
+        if self.explicit.* and not (fact.action matches .returned or .separated or .empty) and not fact.permits(self.obligations.as_slice()) {
+            return error VerifyErr.TraitContract(id) while self.trait_method.*;
+            return error VerifyErr.FootprintExceeded(id);
+        }
+        if self.interface.* and not self.explicit.* and not self.pure_call.* {
+            if p.root == .global or p.root == .tls {
+                return error VerifyErr.FootprintExceeded(id) while fact.action != .returned;
+            }
+        }
+        return while fact.permits(self.facts.as_slice());
+        return error VerifyErr.MemoryBudgetExceeded(id) while self.facts.len() >= 65536usize;
+        self.facts.push(fact);
+    }
+
+    fn require_separation(*self, a: Place, b: Place, id: ExprId) -> !VerifyErr void {
+        return while a.disjoint(b);
+        let f = Fact { action: .separated, place: a, target: b }
+        let g = Fact { action: .separated, place: b, target: a }
+        return while f.permits(self.obligations.as_slice()) or g.permits(self.obligations.as_slice());
+        return error VerifyErr.SeparationUnproven(id);
+    }
+
+    fn kind(*self) -> u8 {
+        var read = false;
+        var general = false;
+        var modifies = false;
+        for i in 0usize..self.facts.len() {
+            let f = self.facts.get(i).unwrap();
+            continue while f.action matches .returned or .empty or .separated;
+            return 4u8 while f.action == .system_event;
+            read = true;
+            general = general or not (f.place.root matches .param or .env_param);
+            modifies = modifies or f.action != .read;
+        }
+        when {
+            not read => 0u8,
+            general => modifies.select(4u8, 3u8),
+            else => modifies.select(2u8, 1u8),
+        }
+    }
+}
+
+enum Slot {
+    register(ExprId),
+    local(LocalIdx),
+}
+
+derive Clone, Copy, Eq, Debug for Slot;
+
+struct Link {
+    slot: Slot,
+    place: Place,
+    layout_dependent: bool = false,
+    killed: bool = false,
+    invalidated: bool = false,
+}
+
+derive Clone, Copy, Eq, Debug for Link;
+
+struct DependencyGraph {
+    edges: Vec<Link> = Vec<Link>.new(),
+}
+
+impl DependencyGraph {
+    fn copy(*self) -> Self {
+        var edges = Vec<Link>.new();
+        edges.extend_from_slice(self.edges.as_slice());
+        Self { edges: edges }
+    }
+
+    fn insert(*self, link: Link) -> bool {
+        for i in 0usize..self.edges.len() {
+            let existing = self.edges.get(i).unwrap();
+            continue while existing.slot != link.slot or existing.place != link.place;
+            var merged = existing;
+            merged.layout_dependent = existing.layout_dependent or link.layout_dependent;
+            merged.killed = existing.killed or link.killed;
+            merged.invalidated = existing.invalidated or link.invalidated;
+            return false while merged == existing;
+            self.edges.set(i, merged);
+            return true;
+        }
+        self.edges.push(link);
+        true
+    }
+
+    fn join(*self, incoming: *Self) -> bool {
+        var changed = false;
+        for i in 0usize..incoming.edges.len() {
+            changed = self.insert(incoming.edges.get(i).unwrap()) or changed;
+        }
+        changed
+    }
+
+    fn reset(*self, slot: Slot) {
+        var i = self.edges.len();
+        while i != 0usize {
+            i -= 1usize;
+            if self.edges.get(i).unwrap().slot == slot {
+                let _ = self.edges.swap_remove(i);
+            }
+        }
+    }
+
+    fn depend(*self, slot: Slot, place: Place, .layout: bool = false) {
+        let _ = self.insert(Link { slot: slot, place: place, layout_dependent: layout });
+    }
+
+    fn transfer(*self, source: Slot, target: Slot, id: ExprId, .project: ?u32 = null, .layout: bool = false) -> !VerifyErr void {
+        for i in 0usize..self.edges.len() {
+            let link = self.edges.get(i).unwrap();
+            continue while link.slot != source;
+            return error VerifyErr.UseAfterKill(id) while link.killed;
+            return error VerifyErr.LayoutInvalidated(id) while link.invalidated;
+            let p = if project is idx? do { link.place.project(idx, id)! } else { link.place }
+            self.depend(target, p, .layout = link.layout_dependent or layout);
+        }
+    }
+
+    fn origins(*self, source: Slot, id: ExprId) -> !VerifyErr Vec<Place> {
+        var list = Vec<Place>.new();
+        for i in 0usize..self.edges.len() {
+            let link = self.edges.get(i).unwrap();
+            continue while link.slot != source;
+            return error VerifyErr.UseAfterKill(id) while link.killed;
+            return error VerifyErr.LayoutInvalidated(id) while link.invalidated;
+            list.push(link.place);
+        }
+        list
+    }
+
+    fn invalidate(*self, p: Place, .layout_only: bool = false) {
+        for i in 0usize..self.edges.len() {
+            var link = self.edges.get(i).unwrap();
+            continue while not p.overlaps(link.place);
+            if layout_only {
+                link.invalidated = link.invalidated or (link.layout_dependent and p.covers(link.place));
+            } else {
+                link.killed = true;
+            }
+            self.edges.set(i, link);
+        }
+    }
+}
+
+test two_graph_contract_diagnostics_distinguish_footprint_escape_and_alias {
+    var graph = ResourceGraph { explicit: true, interface: true }
+    let x = Place { root: .param, ordinal: 0u32 }
+    let y = Place { root: .param, ordinal: 1u32 }
+    let local = Place { root: .stack, ordinal: 0u32 }
+    let immutable = Place { root: .constant, ordinal: 0u32 }
+    let id = ExprId.new(0u32).unwrap();
+    let write = Fact { action: .write, place: x }
+    std.panic.assert(graph.record(write, id) matches error VerifyErr.FootprintExceeded(_));
+    graph.obligations.push(write);
+    graph.record(write, id).unwrap();
+    std.panic.assert(graph.record(Fact { action: .returned, place: x }, id) matches error VerifyErr.UndeclaredReachability(_));
+    std.panic.assert(graph.record(Fact { action: .write, place: immutable }, id) matches error VerifyErr.ReadOnlyWrite(_));
+    std.panic.assert(graph.record(Fact { action: .returned, place: local }, id) matches error VerifyErr.StackEscape(_));
+    std.panic.assert(graph.record(Fact { action: .connect, place: x, target: local }, id) matches error VerifyErr.StackEscape(_));
+    std.panic.assert(graph.require_separation(x, y, id) matches error VerifyErr.SeparationUnproven(_));
+    graph.obligations.push(Fact { action: .separated, place: x, target: y });
+    graph.require_separation(y, x, id).unwrap();
+    graph.trait_method = true;
+    std.panic.assert(graph.record(Fact { action: .kill, place: x }, id) matches error VerifyErr.TraitContract(_));
+}
+
+test join_preserves_kill_and_layout_dependencies_without_invalidating_siblings {
+    let id = ExprId.new(0u32).unwrap();
+    let a = Slot.local(LocalIdx.new(1u32).unwrap());
+    let b = Slot.local(LocalIdx.new(2u32).unwrap());
+    let parent = Place { root: .param, ordinal: 0u32 }
+    let left = parent.project(0u32, id).unwrap();
+    let right = parent.project(1u32, id).unwrap();
+    var flow = DependencyGraph {}
+    flow.depend(a, left, .layout = true);
+    flow.depend(b, right);
+    var incoming = flow.copy();
+    incoming.invalidate(left, .layout_only = true);
+    std.panic.assert(flow.join(incoming.ref));
+    std.panic.assert(not flow.join(incoming.ref));
+    std.panic.assert(flow.origins(a, id) matches error VerifyErr.LayoutInvalidated(_));
+    std.panic.assert_eq(flow.origins(b, id).unwrap().get(0usize).unwrap(), right);
+    flow.invalidate(parent);
+    std.panic.assert(flow.transfer(b, .register(id), id) matches error VerifyErr.UseAfterKill(_));
+}

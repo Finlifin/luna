@@ -53,6 +53,7 @@ pub struct CleanupSite {
     pub site_expr: ExprId,
     pub kind: CleanupKind,
     pub runs_on_unwind: bool,
+    pub conditional: bool = false,
 }
 
 derive Clone, Copy, Eq, Debug for CleanupSite;
@@ -82,7 +83,7 @@ impl CleanupSite {
         words.push(tag);
         words.push(local.raw_u32());
         words.push(field);
-        words.push(self.runs_on_unwind.select(1u32, 0u32));
+        words.push(self.runs_on_unwind.select(1u32, 0u32) + self.conditional.select(2u32, 0u32));
     }
 }
 
@@ -100,8 +101,8 @@ pub fn cleanup_site(words: Slice<u32>, index: usize) -> ?CleanupSite {
         _ => return null,
     }
     let unwind = words[start + 4usize].*;
-    return null while unwind > 1u32;
-    CleanupSite { site_expr: id, kind: kind, runs_on_unwind: unwind == 1u32 }
+    return null while unwind > 3u32;
+    CleanupSite { site_expr: id, kind: kind, runs_on_unwind: unwind % 2u32 == 1u32, conditional: unwind >= 2u32 }
 }
 
 test summary_cleanup_roundtrip_rejects_malformed_sites {
@@ -109,7 +110,7 @@ test summary_cleanup_roundtrip_rejects_malformed_sites {
     let kinds = [CleanupKind.drop_local(local), .drop_field { local: local, field_idx: 17u16 }, .drop_trait_object(local)];
     var words = Vec<u32>.new();
     for i in 0usize..3usize {
-        let site = CleanupSite { site_expr: ExprId.new(100u32).unwrap(), kind: kinds[i].*, runs_on_unwind: i != 0usize }
+        let site = CleanupSite { site_expr: ExprId.new(100u32).unwrap(), kind: kinds[i].*, runs_on_unwind: i != 0usize, conditional: i == 2usize }
         site.encode(words.ref);
         std.panic.assert_eq(cleanup_site(words.as_slice(), i).unwrap(), site);
     }

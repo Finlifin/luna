@@ -6,4 +6,6 @@ use tests;
 pub use contracts.{boundary, public_contract}
 use signatures;
 pub use scalar_flow.{ScalarFlow, verify_scalar_flow}
+use graphs;
+use oracle;
 use scc;
