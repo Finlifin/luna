@@ -27,6 +27,30 @@ fn projection_contracts_preserve_the_root_and_every_field() {
         }
     };
 
+    let globals = r#"
+static first: i32 = 1;
+static second: i32 = 2;
+fn fetch() -> i32
+where outcomes read(.global)
+{
+    first
+}
+fn update()
+where outcomes write(.global)
+{
+    second = 42;
+}
+"#;
+    check("global_root", globals, 0, &[]);
+    check(
+        "global_root_wrong",
+        &globals
+            .replace("read(.global)", "read(second'cell)")
+            .replace("write(.global)", "read(.global)"),
+        2,
+        &["read(first'cell)", "write(second'cell)"],
+    );
+
     let storage = r#"use std.prelude.*;
 pub fn pack(...xs: Slice<i32>) -> &xs Slice<i32> { xs }
 fn main() -> i32 { let xs = pack(1, 2); xs.len().as(i32) }

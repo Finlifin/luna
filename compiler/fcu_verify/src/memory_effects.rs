@@ -55,7 +55,10 @@ fn footprint_subsumed(actual: &FootprintEntry, allowed: &[FootprintEntry]) -> bo
                 && a.slot == actual.slot
                 && a.field_or_target.covers(&actual.field_or_target))
                 || (a.root_kind == FootprintRootKind::RootRegion
-                    && a.slot == MemoryRootKind::External as u32))
+                    && (a.slot == MemoryRootKind::External as u32
+                        || (a.slot == MemoryRootKind::Global as u32
+                            && actual.root_kind == FootprintRootKind::GlobalStatic
+                            && a.field_or_target == Projection::Whole))))
     })
 }
 
