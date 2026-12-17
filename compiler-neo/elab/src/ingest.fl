@@ -97,7 +97,10 @@ pub fn protocol_overlay(input: UnitInput) -> ImplOverlay<> where quote fc: *Fcu 
 }
 
 fn bind_protocols(input: UnitInput, overlay: *ImplOverlay<>) where quote fc: *Fcu {
-    let pkg? = builtin_package(input) else { return; }
+    let pkg? = builtin_package(input) else {
+        overlay.use_standalone_primitives();
+        return;
+    }
     for i in 0usize..fc.decls.len() {
         let id = DeclId.new(fc.decls.first_local() + i.as(u32)).unwrap();
         let source? = fc.decls.source(id) else { continue; }

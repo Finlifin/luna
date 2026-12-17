@@ -59,6 +59,7 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
+    standalone: bool = false,
     bindings: Vec<Registration, .A = A, .allocator = allocator>,
     local_impls: Vec<LocalImplEntry, .A = A, .allocator = allocator>,
     mounted_named: Vec<DeclId, .A = A, .allocator = allocator>,
@@ -78,6 +79,11 @@ where
             mounted_named: Vec<DeclId, .A = A, .allocator = alloc>.new(),
             assumptions: Vec<CallerAssumption, .A = A, .allocator = alloc>.new(),
         }
+    }
+
+    -- Explicit mode for source checks without a builtin package.
+    pub fn use_standalone_primitives(*self) {
+        self.standalone.* = true;
     }
 
     pub fn checkpoint(*self) -> OverlayMark {

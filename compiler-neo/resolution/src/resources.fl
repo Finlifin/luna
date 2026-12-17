@@ -72,7 +72,25 @@ where
     quote pa: lift *PA,
 {
     fn evidence(*self, subject: TypeRef, key: ResourceKind) -> !ResourceErr bool {
-        let id? = self.search.world.*.lookup(.resource(key)) else { return false; }
+        let id? = self.search.world.*.lookup(.resource(key)) else {
+            -- In standalone mode the builtin package is absent. Supply only
+            -- its primitive descriptor contracts. No aggregate derives Copy
+            -- from its fields or Once, and a registered trait always wins.
+            return false while not self.search.world.*.standalone.* or not (key matches .copy or .clone);
+            let pool = self.search.unit.*.pool;
+            let t = subject.core;
+            return pool.integer_shape(t).is_some()
+                or pool.tag_of(t) == RawTermTag.POINTER
+                or t == TermId.TY_BOOL
+                or t == TermId.TY_CHAR
+                or t == TermId.TY_STR
+                or t == TermId.TY_SYMBOL
+                or t == TermId.TY_VOID
+                or t == TermId.TY_ISIZE
+                or t == TermId.TY_USIZE
+                or t == TermId.TY_F32
+                or t == TermId.TY_F64;
+        }
         let empty = Vec<TypeRef>.new();
         let query = Query { subject: subject, trait_decl: id, args: empty.as_slice(), phase: .runtime_phase }
         let result = self.search.choose(query, 0u32);

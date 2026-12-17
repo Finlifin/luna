@@ -314,3 +314,18 @@ test guarded_obligation_cannot_promote_a_blanket {
     std.panic.assert_eq(witness(fallback), wide.impl_decl);
     std.panic.assert_eq(inf.meta_count(), 0usize);
 }
+
+test standalone_resource_contracts_respect_explicit_protocols {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var pt = PerThread<unit.ref>.new(0u8);
+    var overlay = ImplOverlay<>.new();
+    var inf = InferenceArena<>.new();
+    var ptc = PtcSolver<>.new();
+    let x = ty(TermId.TY_U32);
+    std.panic.assert(not classify_resource_traits(pt.ref, x, overlay.ref, inf.ref, ptc.ref).unwrap().is_copy);
+    overlay.use_standalone_primitives();
+    let primitive = classify_resource_traits(pt.ref, x, overlay.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(primitive.is_copy and primitive.is_clone);
+    overlay.register(.resource(.copy), id(4u32));
+    std.panic.assert(not classify_resource_traits(pt.ref, x, overlay.ref, inf.ref, ptc.ref).unwrap().is_copy);
+}
