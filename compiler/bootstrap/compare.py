@@ -682,6 +682,24 @@ impl Read for A { fn get(*self) -> i32 { self.n.* } }
 fn main() -> i32 { let a = A { n: 21 }; a.twice() }
 """
 
+STATIC_COUNT = """
+static counter: i32 = 40;
+fn bump()
+where outcomes modify(.global)
+{
+    counter += 2;
+}
+fn main() -> i32 { bump(); counter }
+"""
+
+STATIC_RECORD = """
+struct Counter { n: i32 }
+pure comptime fn make(x: i32) -> Counter { Counter { n: x } }
+static first: Counter = make(40);
+fn bump(p: *Counter) { p.n.* += 2; }
+fn main() -> i32 { bump(first.ref); first.n }
+"""
+
 QUOTED_REGION = """
 trait State {
     spec fn region(*self) -> MemoryView;
@@ -726,6 +744,35 @@ fn main() -> i32 { let d = Data { n: 12, m: 30, z: 1 } d.get() }
 """
 
 CASES = {
+    "static_count": (STATIC_COUNT, 42),
+    "static_assign": (STATIC_COUNT.replace("counter += 2", "counter = 42"), 42),
+    "static_wrong_mask": (STATIC_COUNT.replace("modify", "write"), None),
+    "static_wrong_root": (STATIC_COUNT.replace(".global", ".heap"), None),
+    "static_record": (STATIC_RECORD, 42),
+    "static_field": (STATIC_RECORD.replace("bump(first.ref)", "first.n += 2"), 42),
+    "static_address": (STATIC_RECORD.replace("bump(first.ref)", "first.n.ref.* += 2"), 42),
+    "static_destination_once": ("""
+static calls: i32 = 0;
+static value: i32 = 39;
+fn target() -> *i32 { calls += 1; value.ref }
+fn main() -> i32 { target().* += 2; calls + value }
+""", 42),
+    "static_mixed_storage": ("""
+const N: i32 = 1;
+const P: *i32 = N.ref;
+static a: i32 = 3;
+fn choose(flag: bool) -> *i32 { if flag { a.ref } else { P } }
+fn main() -> i32 { choose(false).* = 42; a }
+""", None),
+    "static_shadow": ("static n: i32 = 3; fn main() -> i32 { var n = 22i32; n *= 2; n -= 2; n }", 42),
+    "static_distinct": ("static a: i32 = 1; static b: i32 = 1; fn main() -> i32 { a = 41; a + b }", 42),
+    "static_pure": ("static a: i32 = 42; pure fn main() -> i32 { a }", None),
+    "static_alias": ("static a: i32 = 40; const P: *i32 = a.ref; fn main() -> i32 { P.* += 2; a }", 42),
+    "static_phase_init": ("static a: i32 = 1; static b: i32 = a; fn main() -> i32 { b }", None),
+    "static_phase": ("static a: i32 = 42; const B: i32 = a; fn main() -> i32 { B }", None),
+    "static_bad_value": ("static a: i32 = true; fn main() -> i32 { a }", None),
+    "static_bad_assign": ("static a: i32 = 42; fn main() -> i32 { a = true; a }", None),
+    "static_bad_update": ("static a: bool = true; fn main() -> i32 { a += true; 42 }", None),
     "quoted_region": (QUOTED_REGION, 42),
     "quoted_region_explicit": (QUOTED_REGION.replace("T.region(q)", "T.as(State).region(q)"), 42),
     "quoted_region_first": (QUOTED_REGION.replace("T.region(q)", "T.region(p)").replace("q.get()", "p.get()"), 3),

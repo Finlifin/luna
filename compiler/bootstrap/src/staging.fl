@@ -146,6 +146,7 @@ struct Formal {
 derive Clone, Copy for Formal;
 
 pub struct Definition {
+    writable: bool,
     result_name: ?usize,
     guarantees: Vec<usize>,
     clause: ?usize,
@@ -291,12 +292,14 @@ impl Table {
         callable: bool,
         .parent: ?usize = null,
         .method: bool = false,
+        .writable: bool = false,
     ) -> usize {
         var cursor = start;
         let p = cursor.ref;
         let name = identifier(s, p);
         if not method {
-            scope.insert(owner, name, Target.staged(scope.staged.len()), access, start, .parent = parent);
+            let target = if writable { Target.storage(scope.staged.len()) } else { Target.staged(scope.staged.len()) }
+            scope.insert(owner, name, target, access, start, .parent = parent);
         }
         let params = Vec<Formal>.new();
         var result: ?usize = null;
@@ -357,6 +360,9 @@ impl Table {
         } else if take(s, p, ":") {
             result = annotation(s, p);
         }
+        if writable and result.is_none() {
+            s.reject(start, "static requires an explicit type");
+        }
         var clause: ?usize = null;
         if callable and take(s, p, "where") {
             var look = p.*;
@@ -399,6 +405,7 @@ impl Table {
             .staged
             .push(
                 Definition {
+                    writable: writable,
                     guarantees: guarantees,
                     result_name: result_name,
                     clause: clause,
@@ -540,7 +547,7 @@ impl Eval {
     -- comptime value domain, even when its referent is a constant.
     fn address(self, id: usize) -> ?Constant {
         let def = self.definitions[id];
-        return null while def.callable.*;
+        return null while def.callable.* or def.writable.*;
         let owner = def.owner.*;
         let s = self.files[owner].input();
         let offset? = def.result.* else { return null; }
@@ -559,7 +566,11 @@ impl Eval {
             i? => self.scope.entries[i].target.*,
             null => self.scope.target(self.files, owner, path_name, p),
         }
-        let .staged(index) = binding else { s.reject(p, "expected constant"); }
+        let index = binding match {
+            .staged(i) => i,
+            .storage(i) => i,
+            _ => s.reject(p, "expected global storage"),
+        }
         let target = self.definitions[index];
         let annotation? = target.result.* else { s.reject(p, "expected typed storage"); }
         let (actual, nullable) = self.domain(target.owner.*, annotation);
@@ -1222,6 +1233,9 @@ impl Table {
                         null => {},
                     }
                 }
+            }
+            if def.writable.* and entry.is_none() {
+                files[def.owner.*].input().reject(def.name.*, "unsupported static initializer");
             }
             scope.constants[i].* = entry;
         }

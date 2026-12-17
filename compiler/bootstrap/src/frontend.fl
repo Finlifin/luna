@@ -48,6 +48,8 @@ pub struct Declaration {
 
 derive Clone, Copy for Declaration;
 
+fn assignment(token: str) -> bool = token == "=" or token == "+=" or token == "-=" or token == "*=";
+
 fn precedence(token: str) -> usize {
     return 20usize while token == "or";
     return 30usize while token == "and";
@@ -604,6 +606,10 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 Access.local
             } else {
                 Access.package_scope
+            }
+            if not nested and attribute.is_none() and take(s, p.ref, "static") {
+                p = stage.declare(scope.ref, s, p, owner, access, false, .writable = true);
+                continue;
             }
             if not nested and attribute.is_none() and take(s, p.ref, "const") {
                 p = stage.declare(scope.ref, s, p, owner, access, false);
@@ -2140,6 +2146,32 @@ impl Resolver {
         }
     }
 
+    fn assigned_value(*self, s: Input, decls: Slice<Declaration>, ty: ValueType, op: str, previous: ?usize, depth: usize) -> usize {
+        let value = self.expression(s, decls, 1usize, depth + 1usize, .expected = ty);
+        if self.body.types[value].* != ty {
+            s.reject(self.p.*, "assignment type mismatch");
+        }
+        let old? = previous else { return value; }
+        if ty.integer_kind().is_none() {
+            s.reject(self.p.*, "expected integer for compound assignment");
+        }
+        return self.body.emit(.add(old, value)) while op == "+=";
+        return self.body.emit(.sub(old, value)) while op == "-=";
+        self.body.emit(.mul(old, value))
+    }
+
+    fn assign_pointer(*self, s: Input, decls: Slice<Declaration>, lhs: usize, depth: usize, op: str) -> usize {
+        let look = self.p.*;
+        let .pointer(ptr) = self.body.types[lhs].* else { s.reject(look, "expected pointer"); }
+        let ty = self.scope.*.definitions[ptr].args[0usize].*;
+        if affine(self.scope.*, ty) or contains_pointer(self.scope.*, ty) {
+            s.reject(look, "pointer store requires an independent Copy value");
+        }
+        let old: ?usize = if op == "=" { null } else { self.read_pointer(s, lhs) }
+        let value = self.assigned_value(s, decls, ty, op, old, depth);
+        self.body.emit(.write_pointer(lhs, value))
+    }
+
     fn read_pointer(*self, s: Input, value: usize) -> usize {
         let id = self.body.types[value].* match {
             .pointer(id) => id,
@@ -3306,12 +3338,17 @@ impl Resolver {
                             },
                         null => {
                             let path = String.from_str(token);
+                            var storage: ?usize = null;
                             var constant: ?usize = null;
                             var operation: ?usize = null;
                             while true {
                                 self.scope.*.find(self.files.*, self.owner.*, path.as_str(), start) match {
                                     .operation(index)? => {
                                         operation = index;
+                                        break;
+                                    },
+                                    .storage(index)? => {
+                                        storage = index;
                                         break;
                                     },
                                     .staged(index)? => {
@@ -3334,6 +3371,39 @@ impl Resolver {
                             }
                             if operation.is_some() {
                                 self.perform(s, decls, operation.unwrap(), depth)
+                            } else if storage.is_some() {
+                                let id = storage.unwrap();
+                                let item = self.scope.*.constants[id].*.unwrap();
+                                let ptr = self.scope.*.wrapper(.pointer, item.ty);
+                                var address = self.body.emit(.global(id, ptr));
+                                var by_address = false;
+                                while true {
+                                    var at = self.p.*;
+                                    break while not take(s, at.ref, ".");
+                                    if take(s, at.ref, "ref") {
+                                        self.p.* = at;
+                                        by_address = true;
+                                        break;
+                                    }
+                                    let field = at;
+                                    let _ = identifier(s, at.ref);
+                                    if take(s, at.ref, "(") {
+                                        by_address = true;
+                                        break;
+                                    }
+                                    self.p.* = field;
+                                    address = self.project(s, address);
+                                }
+                                var probe = self.p.*;
+                                let op = next(s, probe.ref);
+                                if by_address {
+                                    address
+                                } else if statement and assignment(op) {
+                                    self.p.* = probe;
+                                    return self.assign_pointer(s, decls, address, depth, op);
+                                } else {
+                                    self.read_pointer(s, address)
+                                }
                             } else if constant.is_some() {
                                 let item? = self.scope.*.constants[constant.unwrap()].* else { s.reject(start, "expected runtime constant"); }
                                 item.ty match {
@@ -3416,17 +3486,11 @@ impl Resolver {
             if op == "." {
                 self.p.* = look;
                 if take(s, self.p, "*") {
-                    if statement and take(s, self.p, "=") {
-                        let .pointer(ptr) = self.body.types[lhs].* else { s.reject(look, "expected pointer"); }
-                        let ty = self.scope.*.definitions[ptr].args[0usize].*;
-                        if affine(self.scope.*, ty) or contains_pointer(self.scope.*, ty) {
-                            s.reject(look, "pointer store requires an independent Copy value");
-                        }
-                        let value = self.expression(s, decls, 1usize, depth + 1usize, .expected = ty);
-                        if self.body.types[value].* != ty {
-                            s.reject(look, "pointer assignment type mismatch");
-                        }
-                        return self.body.emit(.write_pointer(lhs, value));
+                    var at = self.p.*;
+                    let update = next(s, at.ref);
+                    if statement and assignment(update) {
+                        self.p.* = at;
+                        return self.assign_pointer(s, decls, lhs, depth, update);
                     }
                     lhs = self.read_pointer(s, lhs);
                     continue;
@@ -3854,7 +3918,8 @@ impl Resolver {
             let start = self.p.*;
             var look = start;
             let name = next(s, look.ref);
-            if not take(s, look.ref, "=") {
+            let update = next(s, look.ref);
+            if not assignment(update) or lookup(s, self.locals.as_slice(), name).is_none() {
                 let expr = self.expression(s, decls, 1usize, depth, .expected = expected, .statement = true);
                 continue while take(s, self.p, ";");
                 var after = self.p.*;
@@ -3874,11 +3939,9 @@ impl Resolver {
                 },
             }
             self.p.* = look;
-            let value = self.expression(s, decls, 1usize, depth, .expected = self.body.slots[slot].*);
+            let old: ?usize = if update == "=" { null } else { self.body.emit(.load(slot, start, false)) }
+            let value = self.assigned_value(s, decls, self.body.slots[slot].*, update, old, depth);
             separator(s, start, self.p);
-            if self.body.slots[slot].* != self.body.types[value].* {
-                s.reject(self.p.*, "assignment type mismatch");
-            }
             self.retain(value, index);
             let stored = self.body.emit(.store(slot, value));
         }
@@ -4335,6 +4398,7 @@ struct Paths {
     parts: Vec<ViewPart>,
     traits: Vec<TraitView>,
     specs: Vec<SpecView>,
+    static_result: Vec<bool>,
     constant_result: Vec<bool>,
     bounds: Vec<usize>,
     accesses: Vec<AccessNode>,
@@ -4356,6 +4420,7 @@ impl Paths {
             parts: Vec<ViewPart>.new(),
             traits: Vec<TraitView>.new(),
             specs: Vec<SpecView>.new(),
+            static_result: Vec<bool>.new(),
             constant_result: Vec<bool>.new(),
             bounds: Vec<usize>.new(),
             accesses: Vec<AccessNode>.new(),
@@ -5488,7 +5553,7 @@ fn roots(scope: *Namespace, body: *Body, paths: *Paths, value: usize, .access: b
                 }
             },
             .call(callee, first, count, _, _) => {
-                if paths.constant_result[callee].* {
+                if paths.constant_result[callee].* or paths.static_result[callee].* {
                     origins.push(Root { source: id, path: path });
                 }
                 var cursor = paths.dependencies[callee].*;
@@ -5628,6 +5693,7 @@ fn check_views(
 ) {
     for i in 0usize..decls.len() {
         let d = decls[i].*;
+        paths.static_result.push(false);
         paths.constant_result.push(false);
         paths.dependencies.push(if d.boundary or d.interface.is_some() { d.view } else { null });
     }
@@ -5665,7 +5731,18 @@ fn check_views(
                         },
                         .address(_, _, _) => files[d.owner].input().reject(d.start, "local address escapes function"),
                         _ => {
-                            if not paths.constant_result[i].* {
+                            -- A join may reach both writable and immutable
+                            -- globals. Neither capability cancels the other.
+                            let (writable, readonly) = body.ops[sources[k].source.*].* match {
+                                .global(id, _) => (scope.staged[id].writable.*, not scope.staged[id].writable.*),
+                                .call(target, _, _, _, _) => (paths.static_result[target].*, paths.constant_result[target].*),
+                                _ => (false, true),
+                            }
+                            if writable and not paths.static_result[i].* {
+                                paths.static_result[i].* = true;
+                                changed = true;
+                            }
+                            if readonly and not paths.constant_result[i].* {
                                 paths.constant_result[i].* = true;
                                 changed = true;
                             }
@@ -6041,7 +6118,11 @@ fn check_outcomes(
                                     }
                                 },
                                 .address(_, _, _) => {},
-                                .global(_, _) => {
+                                .global(id, _) => {
+                                    if scope.staged[id].writable.* {
+                                        changed = merge_effects(ambient[i], root_access(s, d.start, "global", mask), s, limits, j) or changed;
+                                        continue;
+                                    }
                                     if writing {
                                         files[d.owner].input().reject(d.start, "write to constant storage");
                                     }
@@ -6049,8 +6130,11 @@ fn check_outcomes(
                                         changed = merge_effects(ambient[i], UNKNOWN, s, limits, j) or changed;
                                     }
                                 },
-                                .call(_, _, _, _, _) => {
-                                    if writing {
+                                .call(target, _, _, _, _) => {
+                                    if paths.static_result[target].* {
+                                        changed = merge_effects(ambient[i], root_access(s, d.start, "global", mask), s, limits, j) or changed;
+                                    }
+                                    if writing and paths.constant_result[target].* {
                                         files[d.owner].input().reject(d.start, "result may point to constant storage");
                                     }
                                 },

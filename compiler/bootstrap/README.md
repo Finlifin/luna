@@ -50,8 +50,15 @@ declarations via `N.ref`. The compiler keeps this binding outside the
 comptime value domain. Reachable address uses share a read-only LLVM
 global named after the referent. Constants can also belong to a
 non-generic record or enum, including
-through a transparent alias. Array initializers
-and mutable statics are still pending in this frontend.
+through a transparent alias.
+
+Module-level `static` declarations with explicit types and supported
+comptime initializers use writable LLVM globals. Each address, including
+one held by a pointer constant, refers to the same storage across functions.
+Reads and writes contribute to the global memory root. Integer compound
+assignments on locals, static places and dereferenced pointers evaluate
+their destination once. Uninitialized storage, array initializers, TLS,
+volatile accesses and per-static outcome bounds remain open.
 
 A `quote p: lift *T` clause can bind a local address or immutable
 pointer. The caller tracks identity in nominal type arguments and loans.

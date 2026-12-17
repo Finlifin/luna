@@ -809,7 +809,11 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
                         nominal.as_slice(),
                     );
             let data = initializer(main, program, layout, item.ty, item.bits)!;
-            globals[id].* = module.global_constant(data, .symbol = symbol.as_str())!;
+            globals[id].* = if program.scope.staged[id].writable.* {
+                module.global_variable(data, .symbol = symbol.as_str())!
+            } else {
+                module.global_constant(data, .symbol = symbol.as_str())!
+            }
         }
         lower(program, globals.as_slice(), functions.as_slice(), i, body, layout, plan.ref)!;
     }
