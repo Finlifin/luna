@@ -6,13 +6,19 @@
 use exprs.{Expressions, ty}
 use ingest.builtin_binding;
 use luna_base.{DeclId, SymId}
-use luna_body_ir.{BodyOperand, ExprId, RawOp, pack2}
+use luna_body_ir.{BodyExprView, BodyOperand, ExprId, RawOp, pack2}
 use luna_fcu.Fcu;
 use luna_hir.{HirNode, HirNodeId}
 use luna_pool.{RawTermTag, RuntimeEnvId, TermId, TypeRef}
 use sigs.Binder;
 use std.prelude.*;
 use unit_elab.ElabErr;
+
+fn type_argument(body: *luna_body_ir.BodyIr<>, id: ExprId) -> !ElabErr TypeRef {
+    let view = BodyExprView<.body = body> { id: id }
+    let .constant(.type_value(t)) = view else { return error ElabErr.UnresolvedMandatoryObligation; }
+    t
+}
 
 struct Sequence {
     len: usize,
@@ -143,6 +149,36 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         return null while fc.strings.get(symbol) != "List" or fc.pool.extra_word(t.core, 1usize) != 1u32;
         let domain = TermId.from_raw(fc.pool.extra_word(t.core, 2usize)?)?;
         self.component(t, domain)
+    }
+
+    -- Only the defining compiler symbol authorizes the intrinsic. Instantiate
+    -- its declared domains with the checked type argument before giving any
+    -- collection literal a contextual type.
+    fn collection_call(*self, n: HirNode, decl: DeclId, sig: TermId, args: Slice<calls.Argument>) -> !ElabErr ?ExprId {
+        let symbol? = ingest.compiler_symbol(self.input.*, decl) else { return null; }
+        let name = fc.strings.get(symbol).unwrap_or("");
+        let length = name == "list_length";
+        return null while not length and name != "list_concat";
+        return error ElabErr.InvalidCall while self.phase() != .comptime_phase or args.len() != length.select(2usize, 3usize);
+        return error ElabErr.InvalidType while self.signature_term(sig, 2usize)! != TermId.TY_TYPE;
+        for i in 0usize..args.len() {
+            return error ElabErr.InvalidCall while args[i].index.* != i or args[i].defaulted.* or args[i].via_protocol.*;
+        }
+        let domain = self.check(args[0usize].source.*, ty(TermId.TY_TYPE))!;
+        let t = type_argument(self.unit.*.body.body, domain)!;
+        let subst = [t];
+        let seq = fc.pool.subst_term(self.signature_term(sig, 3usize)!, subst.as_slice());
+        return error ElabErr.InvalidType while self.list_element(seq) != t;
+        let result = fc.pool.subst_term(self.signature_term(sig, 0usize)!, subst.as_slice());
+        let left = self.check(args[1usize].source.*, seq)!;
+        if length {
+            return error ElabErr.InvalidType while result != ty(TermId.TY_INTEGER);
+            return self.emit(n, RawOp.REFLECT_UNARY, pack2(0u32, left.raw_u32()), result);
+        }
+        let second = fc.pool.subst_term(self.signature_term(sig, 4usize)!, subst.as_slice());
+        return error ElabErr.InvalidType while seq != result or seq != second;
+        let right = self.check(args[2usize].source.*, second)!;
+        self.emit(n, RawOp.LIST_CONCAT, pack2(left.raw_u32(), right.raw_u32()), result)
     }
 
     fn index(*self, n: HirNode) -> !ElabErr ExprId {

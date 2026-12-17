@@ -322,6 +322,11 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
         var items = Vec<HirNodeId>.new();
         self.order_args(n, count, clauses.input, params, args.ref, items.ref)!;
+        if target_decl is decl? do {
+            if self.collection_call(n, decl, sig, args.as_slice())! is value? do {
+                return value;
+            }
+        }
         if not metas.is_empty() and want.is_some() {
             let expected = want.unwrap();
             self.infer_argument(result, expected, metas, env)!;

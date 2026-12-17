@@ -127,6 +127,10 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let input = self.input.*.for_decl(d).ok_or(ElabErr.UnknownName)!;
         var binder = sigs.Binder.open(fc, input, d)!;
         let row = binder.owner;
+        if row.item_tag == .const_def {
+            let annotation = binder.ref.expression(row.node, 0usize).ok_or(ElabErr.UnknownName)!;
+            return binder.ref.resolve(annotation);
+        }
         return error ElabErr.UnknownName while not row.modifiers.is_comptime or not (row.item_tag matches .fn_def or .fn_decl);
         binder.ref.function(row.node, row.modifiers, false)
     }

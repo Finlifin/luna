@@ -236,12 +236,19 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             steps.push(field);
             return (root, field.t);
         }
+        self.writable_local(id)
+    }
+
+    fn writable_local(*self, id: HirNodeId) -> !ElabErr Tuple<LocalIdx, TypeRef> {
+        let node = self.node(id);
         let is_self = self.kind(id) == .self_value;
         let name = if is_self { fc.strings.lookup("self").ok_or(ElabErr.InvalidDeclaration)! } else { node.name.ok_or(ElabErr.InvalidExpression)! }
         let root? = self.local(name) else { return error ElabErr.UnknownName; }
         let meta = self.unit.*.body.body.locals_slice()[root.index()].*;
-        let owner = self.input.*.owner(self.source_owner()).unwrap();
-        return error ElabErr.InvalidExpression while not meta.is_mutable and not (is_self and owner.modifiers.is_comptime);
+        if not meta.is_mutable {
+            let owner = self.input.*.owner(self.source_owner()).ok_or(ElabErr.InvalidDeclaration)!;
+            return error ElabErr.InvalidExpression while not is_self or not owner.modifiers.is_comptime;
+        }
         (root, meta.ty)
     }
 

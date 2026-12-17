@@ -155,14 +155,11 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         if self.kind(self.child(n, 0usize)!) == .projection {
             return self.assign_place(n, tag);
         }
-        let place = self.node(self.child(n, 0usize)!);
-        let name? = place.name else { return error ElabErr.InvalidExpression; }
-        let local? = self.local(name) else { return error ElabErr.UnknownName; }
-        let meta = self.unit.*.body.body.locals_slice()[local.index()].*;
-        return error ElabErr.InvalidExpression while not meta.is_mutable;
-        var value = self.check(self.child(n, 1usize)!, meta.ty)!;
+        let id = self.child(n, 0usize)!;
+        let (local, target) = self.writable_local(id)!;
+        var value = self.check(self.child(n, 1usize)!, target)!;
         if tag == .assign_op {
-            let read = self.unit.*.body.local_read(local, .span = place.span)! {
+            let read = self.unit.*.body.local_read(local, .span = self.node(id).span)! {
                 _ => return error ElabErr.UnknownName,
             }
             value = self.apply_binary(n, read, value)!;
