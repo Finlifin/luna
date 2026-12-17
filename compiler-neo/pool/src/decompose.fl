@@ -1,5 +1,5 @@
 {-
-    Project a frozen argument through an open template without interning
+    Project frozen or open arguments through templates without interning
     inference variables. Work items carry the active binder depth. Only
     referenced parameters create equations. A normal-form head, every
     scalar word and every declaration key remain rigid.
@@ -27,18 +27,27 @@ fn project(
     value: TermId,
     amount: u32,
     depth: u32,
+    open: bool,
+    slots: *Vec<u32, .A = P, .allocator = pa>,
 ) -> !AllocErr ?TermId where P :- Allocator, quote pa: lift *P {
-    return value while amount == 0u32;
+    return value while not open and amount == 0u32;
     let tag = pool.tag_of(value);
     if tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE {
         let (level, index, sort) = pool.bound_parts(value);
         return value while level < depth;
         return null while level - depth < amount;
+        if open and level - depth == amount {
+            for i in 0usize..slots.len() {
+                return pool.try_bound(depth, i.as(u32), sort)! while slots.get(i) == index;
+            }
+            slots.try_push(index)!;
+            return pool.try_bound(depth, (slots.len() - 1usize).as(u32), sort)!;
+        }
         return pool.try_bound(level - amount, index, sort)!;
     }
     if data_is_term(tag) {
         let child = TermId.from_raw(pool.data_of(value)).unwrap();
-        let lowered? = project(pool, child, amount, depth)! else { return null; }
+        let lowered? = project(pool, child, amount, depth, open, slots)! else { return null; }
         return value while child == lowered;
         return pool.try_alloc_term(tag, lowered.raw_u32())!;
     }
@@ -51,7 +60,7 @@ fn project(
         let raw = pool.extra_word(value, i).unwrap();
         if pool.extra_is_term(value, i) {
             let old = TermId.from_raw(raw).unwrap();
-            let item? = project(pool, old, amount, inner)! else { return null; }
+            let item? = project(pool, old, amount, inner, open, slots)! else { return null; }
             changed = changed or item != old;
             data.try_push(item.raw_u32())!;
         } else {
@@ -77,12 +86,56 @@ impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocat
         term
     }
 
+    fn parameter(
+        *self,
+        pool: *SemanticPool<.A = P, .allocator = pa>,
+        id: TermId,
+        args: ExtraSlice,
+        depth: u32,
+    ) -> !FreezeErr ?InferTermId where P :- Allocator, quote pa: lift *P {
+        let tag = pool.tag_of(id);
+        return null while args.is_empty() or (tag != RawTermTag.BOUND and tag != RawTermTag.BOUND_LARGE);
+        let (level, index, _) = pool.bound_parts(id);
+        return null while level != depth;
+        self.arg(args, index.as(usize)).ok_or(FreezeErr.InvalidReference)!
+    }
+
+    -- A nested solution depends on exactly the arguments it mentions.
+    -- Retaining all arguments of the parent would invent occurs cycles.
+    fn capture(
+        *self,
+        pool: *SemanticPool<.A = P, .allocator = pa>,
+        ty: TypeRef,
+        args: ExtraSlice,
+        depth: u32,
+    ) -> ![AllocErr, FreezeErr] ?InferTermId where P :- Allocator, quote pa: lift *P {
+        var slots = Vec<u32, .A = P, .allocator = pa>.new();
+        let open = not args.is_empty();
+        let lower? = project(pool, ty.core, depth, 0u32, open, slots.ref)! else { return null; }
+        var core = lower;
+        if open and slots.is_empty() {
+            core = project(pool, lower, 1u32, 0u32, false, slots.ref)!.unwrap();
+        }
+        let raw = TypeRef.with_env(core, ty.env);
+        let empty = Vec<TypeRef, .A = A, .allocator = alloc>.new();
+        let child = if raw.has_runtime_env() { pool.try_instantiate(raw, empty.as_slice())! } else { raw }
+        return self.try_intern_term(.frozen(child))! while slots.is_empty();
+        var used = Vec<InferTermId, .A = A, .allocator = alloc>.try_with_capacity(slots.len())!;
+        for i in 0usize..slots.len() {
+            let j = slots.get(i).unwrap();
+            let id? = self.arg(args, j.as(usize)) else { return error FreezeErr.InvalidReference; }
+            used.try_push(id)!;
+        }
+        self.try_instantiate(child.core, child.env, used.as_slice())!
+    }
+
     fn decompose(
         *self,
         pool: *SemanticPool<.A = P, .allocator = pa>,
         pattern: TypeRef,
         args: ExtraSlice,
         actual: TypeRef,
+        other: ExtraSlice,
         equations: *Vec<Tuple<InferTermId, InferTermId>, .A = A, .allocator = alloc>,
     ) -> ![AllocErr, FreezeErr] bool where P :- Allocator, quote pa: lift *P {
         return error FreezeErr.InvalidReference while not pool.contains(pattern.core) or not pool.contains(actual.core);
@@ -94,20 +147,27 @@ impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocat
             let a = pair.pattern;
             let b = pair.value;
             let tag = pool.tag_of(a);
-            if tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE {
-                let (level, index, sort) = pool.bound_parts(a);
-                if level == pair.depth and not args.is_empty() {
-                    let param? = self.arg(args, index.as(usize)) else { return error FreezeErr.InvalidReference; }
-                    let lowered? = project(pool, b, pair.depth, 0u32)! else { return false; }
-                    return false while pool.sort(lowered) != pool.sort(a);
-                    let projected = TypeRef.with_env(lowered, actual.env);
-                    let rhs = if projected.has_runtime_env() { pool.try_instantiate(projected, empty.as_slice())! } else { projected }
-                    let id = self.try_intern_term(.frozen(rhs))!;
-                    equations.try_push((param, id))!;
-                    continue;
+            let left_arg = self.parameter(pool, a, args, pair.depth)!;
+            let right_arg = self.parameter(pool, b, other, pair.depth)!;
+            if left_arg.is_some() or right_arg.is_some() {
+                return false while pool.sort(a) != pool.sort(b);
+                let x? = if left_arg.is_some() { left_arg } else { self.capture(pool, TypeRef.with_env(a, pattern.env), args, pair.depth)! } else {
+                    return false;
                 }
-                let expected = if level > pair.depth and not args.is_empty() { pool.try_bound(level - 1u32, index, sort)! } else { a }
-                return false while b != expected;
+                let y? = if right_arg.is_some() { right_arg } else { self.capture(pool, TypeRef.with_env(b, actual.env), other, pair.depth)! } else {
+                    return false;
+                }
+                equations.try_push((x, y))!;
+                continue;
+            }
+            if tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE {
+                let rhs = pool.tag_of(b);
+                return false while rhs != RawTermTag.BOUND and rhs != RawTermTag.BOUND_LARGE;
+                let (level, index, sort) = pool.bound_parts(a);
+                let (rlevel, rindex, rsort) = pool.bound_parts(b);
+                let l = level - (level > pair.depth and not args.is_empty()).select(1u32, 0u32);
+                let r = rlevel - (rlevel > pair.depth and not other.is_empty()).select(1u32, 0u32);
+                return false while index != rindex or sort != rsort or l != r;
                 continue;
             }
             if tag == RawTermTag.HOLE or pool.tag_of(b) == RawTermTag.HOLE {

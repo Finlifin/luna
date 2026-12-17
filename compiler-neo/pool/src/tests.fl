@@ -567,3 +567,35 @@ test projection_keeps_only_the_child_environment {
     }
     std.panic.assert_eq(result, TypeRef.with_env(actual, env));
 }
+
+test different_open_templates_project_only_referenced_arguments {
+    var pool = SemanticPool<>.new();
+    var inf = InferenceArena<>.new();
+    let a = inf.fresh_meta(.ty, ItemRelSpan.SYNTHETIC);
+    let b = inf.fresh_meta(.ty, ItemRelSpan.SYNTHETIC);
+    let x = inf.try_intern_term(.meta(a)).unwrap();
+    let y = inf.try_intern_term(.meta(b)).unwrap();
+    let args = [x, y];
+    let first = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let second = pool.try_bound(0u32, 1u32, 0u32).unwrap();
+    let head = DeclId.new(12u32).unwrap();
+    let params = [first, second];
+    let l = pool.application(RawTermTag.NORMAL_FORM_TYPE, head, params.as_slice());
+    let lhs = inf.try_instantiate(l, RuntimeEnvId.EMPTY, args.as_slice()).unwrap();
+    let cyclic = [pool.alloc_term(RawTermTag.OPTIONAL, first.raw_u32()), TermId.TY_I32];
+    let c = pool.application(RawTermTag.NORMAL_FORM_TYPE, head, cyclic.as_slice());
+    let cycle = inf.try_instantiate(c, RuntimeEnvId.EMPTY, args.as_slice()).unwrap();
+    std.panic.assert(inf.unify_in(pool.ref, lhs, cycle) matches error FreezeErr.CycleDetected);
+    std.panic.assert(inf.solution(a).is_none() and inf.solution(b).is_none());
+
+    -- F<X,Y> == F<?Y,i32>. The equation for X must not retain X itself.
+    let fields = [pool.alloc_term(RawTermTag.OPTIONAL, second.raw_u32()), TermId.TY_I32];
+    let r = pool.application(RawTermTag.NORMAL_FORM_TYPE, head, fields.as_slice());
+    let rhs = inf.try_instantiate(r, RuntimeEnvId.EMPTY, args.as_slice()).unwrap();
+    std.panic.assert(inf.unify_in(pool.ref, lhs, rhs).unwrap());
+    let expected = pool.alloc_term(RawTermTag.OPTIONAL, TermId.TY_I32.raw_u32());
+    std.panic.assert_eq(inf.freeze_to_type_ref(pool.ref, x, 0u32).unwrap().core, expected);
+    std.panic.assert_eq(inf.freeze_to_type_ref(pool.ref, y, 0u32).unwrap().core, TermId.TY_I32);
+    let left = inf.freeze_to_type_ref(pool.ref, lhs, 0u32).unwrap();
+    std.panic.assert_eq(inf.freeze_to_type_ref(pool.ref, rhs, 0u32).unwrap(), left);
+}

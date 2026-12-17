@@ -3,7 +3,7 @@
     and leave frames implement DFS without consuming the native stack.
 -}
 use inference.{FreezeErr, InferTerm, InferTermId, InferenceArena, MetaId}
-use luna_base.deliver_domain_alloc;
+use luna_base.{ExtraSlice, deliver_domain_alloc}
 use pool.SemanticPool;
 use std.mem.{AllocErr, Allocator, DecideAllocErr}
 use std.prelude.*;
@@ -164,12 +164,16 @@ impl:walk InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote
                     return error FreezeErr.InvalidReference while not pool.contains(t.core);
                     return false while self.metas.get(m.index()).unwrap().sort != pool.sort(t.core);
                 }
+                if x is .instantiate { core_template: ca, env: ea, args: aa } and y is .instantiate { core_template: cb, env: eb, args: ab } do {
+                    return false while not (self.decompose(pool, TypeRef.with_env(ca, ea), aa, TypeRef.with_env(cb, eb), ab, todo.ref)!);
+                    continue;
+                }
                 if x is .instantiate { core_template, env, args } and y is .frozen(t) do {
-                    return false while not (self.decompose(pool, TypeRef.with_env(core_template, env), args, t, todo.ref)!);
+                    return false while not (self.decompose(pool, TypeRef.with_env(core_template, env), args, t, ExtraSlice.EMPTY, todo.ref)!);
                     continue;
                 }
                 if y is .instantiate { core_template, env, args } and x is .frozen(t) do {
-                    return false while not (self.decompose(pool, TypeRef.with_env(core_template, env), args, t, todo.ref)!);
+                    return false while not (self.decompose(pool, TypeRef.with_env(core_template, env), args, t, ExtraSlice.EMPTY, todo.ref)!);
                     continue;
                 }
             }
@@ -193,7 +197,7 @@ impl:walk InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote
         true
     }
 
-    -- Mixed template / frozen equations require the pool supplying
+    -- Structural equations require the pool supplying
     -- the template schema. Neither operand loses its runtime environment.
     pub fn unify_in(
         *self,
