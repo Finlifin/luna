@@ -76,6 +76,23 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote allo
             let local = self.locals.get(i).unwrap();
             ty(h.ref, pool, local.core, local.env);
         }
+        h.write_u64(self.c_barriers.len().as(u64));
+        for i in 0usize..self.c_barriers.len() {
+            h.write_u32(self.c_barriers.get(i).unwrap().raw_u32());
+        }
+        h.write_u64(self.deliveries.len().as(u64));
+        for i in 0usize..self.deliveries.len() {
+            let item = self.deliveries.get(i).unwrap();
+            h.write_u32(item.target_hole.as(u32));
+            h.write_str(item.source'tag_name);
+            let source = item.source match {
+                .omitted_default_global => 0u32,
+                .from_local_addr(x) or .from_local_value(x) => x,
+                .from_env_param(x) => x.as(u32),
+                .from_global_static(x) => x.raw_u32(),
+            }
+            h.write_u32(source);
+        }
         h.write_u64(self.inst_count().as(u64));
         for i in 0usize..self.inst_count() {
             let id = IirInstId.new(i.as(u32)).unwrap();

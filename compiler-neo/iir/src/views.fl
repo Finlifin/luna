@@ -319,7 +319,8 @@ impl Reader {
             26u8 => n <= 1usize,
             27u8 or 28u8 or 43u8 or 45u8 or 49u8 or 60u8 or 61u8 or 65u8 or 73u8 => n == 1usize,
             29u8 or 31u8..=33u8 or 36u8 or 38u8 or 39u8 or 81u8 => index,
-            30u8 or 42u8 or 68u8..=70u8 or 72u8 or 74u8 => n >= 1usize,
+            30u8 or 42u8 or 68u8..=70u8 or 72u8 => n >= 1usize,
+            74u8 => n >= 2usize and m < n,
             34u8 or 35u8 or 37u8 => true,
             44u8 or 46u8..=48u8 or 50u8 or 51u8 or 53u8 or 54u8 or 62u8 or 80u8 => n == 2usize and m >= 2usize,
             55u8 => n == 1usize and m == 2usize and self.aux(0usize) < self.aux(1usize),
@@ -328,7 +329,15 @@ impl Reader {
             59u8 => n >= 2usize,
             67u8 => n == 1usize and m >= 2usize and self.aux(0usize) <= 3u32,
             71u8 => m >= 2usize and index and self.aux(1usize) <= 3u32,
-            75u8 or 76u8 or 79u8 => n == 0usize and m >= 7usize and index,
+            75u8
+            or 76u8
+            or 79u8 =>
+                n == 0usize
+                    and m == 7usize
+                    and index
+                    and self.aux(2usize) <= 1u32
+                    and self.aux(4usize) <= 1u32
+                    and ExtraSlice.new(self.aux(5usize), self.aux(6usize)).is_some(),
             _ => false,
         }
     }
@@ -488,7 +497,7 @@ fn payload(r: Reader, comptime tag: Symbol) -> IirInstViewPayload(tag) {
             or tag == .effect_run
             or tag == .effect_handle => Handler { computation: r.first(), handlers: r.parts.inputs.tail(), slots: r.parts.aux },
         tag == .effect_request => EffectRequest { operation: r.decl(), abi: r.effect_abi(), arguments: r.parts.inputs, bindings: r.parts.aux },
-        tag == .cleanup_scope => Cleanup { value: r.first(), drops: r.parts.inputs.tail() },
+        tag == .cleanup_scope => Cleanup { value: r.first(), drops: r.parts.inputs.tail(), unwind: InstList { range: r.parts.aux } },
         tag == .drop_call
             or tag
                 == .drop_trait_object =>

@@ -65,7 +65,20 @@ impl:calls Lower {
             p.word(0u32);
             p.word(0u32);
         }
-        self.emit(f, op, p.ref)
+        let call = self.emit(f, op, p.ref);
+        if op == RawIirOp.CALL_DIRECT {
+            let target = DeclId.new(p.aux.get(0usize).unwrap()).ok_or(IirVerifyErr.InvalidControlTarget)!;
+            let meta = self.fc.*.metadata(target)! {
+                _ => return error IirVerifyErr.InvalidControlTarget,
+            }
+            if meta.abi is sym? do {
+                let abi = self.fc.*.strings.get(sym).ok_or(IirVerifyErr.ErrorEffectAbiMismatch)!;
+                if abi != "cold" {
+                    self.out.*.c_barriers.push(call);
+                }
+            }
+        }
+        call
     }
 
     fn call(*self, f: Frame, call: CallExpr) -> !IirVerifyErr IirInstId {

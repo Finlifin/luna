@@ -208,7 +208,11 @@ impl:control Lower {
             d.word(base);
             d.word(len);
             let data = self.out.*.encode(d.inputs.as_slice(), d.aux.as_slice());
-            scope.push(self.out.*.append(op, data, mut_ty, RuntimeEnvId.EMPTY, frame.span));
+            let action = self.out.*.append(op, data, mut_ty, RuntimeEnvId.EMPTY, frame.span);
+            scope.push(action);
+            if site.runs_on_unwind {
+                scope.word(action.raw_u32());
+            }
         }
         self.emit(frame, RawIirOp.CLEANUP_SCOPE, scope.ref)
     }

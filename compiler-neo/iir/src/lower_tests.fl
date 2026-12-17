@@ -48,6 +48,9 @@ test specialized_flow_and_cleanup_retain_order {
         return;
     }
     std.panic.assert_eq(scope.drops.len(), 2usize);
+    std.panic.assert(ir.needs_drop_frame());
+    std.panic.assert_eq(scope.unwind.len(), 1usize);
+    std.panic.assert_eq(ir.input(scope.unwind, 0usize), ir.input(scope.drops, 0usize));
     let sum = IirInstView<.unit = ir.ref> { id: scope.value }
     let .int_binary(a) = sum else {
         std.panic.assert(false);
@@ -102,6 +105,7 @@ test global_substitution_eliminates_quote_slot {
     let env = fc.pool.intern_env(defaulted.as_slice());
     let ir = lower_body(fc.ref, body.ref, summary.ref, empty, logical(decl), physical(decl), args, .runtime = env).unwrap();
     std.panic.assert(ir.env_params.is_empty());
+    std.panic.assert(not ir.needs_drop_frame());
     std.panic.assert(ir.return_env.is_empty());
     let t = TermId.from_raw(fc.pool.extra_word(ir.return_ty.term(), 2usize).unwrap()).unwrap();
     std.panic.assert_eq(fc.pool.tag_of(t), RawTermTag.RUNTIME_GLOBAL);

@@ -146,6 +146,10 @@ pub fn verify_iir_unit(
         }
         return error IirVerifyErr.DanglingRuntimeEnv while not valid;
     }
+    for i in 0usize..unit.c_barriers.len() {
+        let call = unit.c_barriers.get(i).unwrap();
+        return error IirVerifyErr.InvalidControlTarget while unit.op_of(call) != RawIirOp.CALL_DIRECT;
+    }
     for i in 0usize..unit.inst_count() {
         let id = IirInstId.new(i.as(u32)).unwrap();
         let op = unit.op_of(id).unwrap();
@@ -197,13 +201,20 @@ pub fn verify_iir_unit(
                 return error IirVerifyErr.DanglingRuntimeEnv while temp.deliveries.end_usize() > unit.deliveries.len();
             },
             .cleanup_scope(scope) => {
+                var live = 0usize;
                 for j in 0usize..scope.drops.len() {
                     let drop = unit.input(scope.drops, j).unwrap();
-                    let kind = unit.op_of(drop).unwrap();
-                    return error IirVerifyErr.InvalidControlTarget while kind != RawIirOp.DROP_CALL
-                        and kind != RawIirOp.DROP_CALL_PTR
-                        and kind != RawIirOp.DROP_TRAIT_OBJECT;
+                    let action = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: drop }
+                    let on_unwind = action match {
+                        .drop_call(d) or .drop_trait_object(d) => d.unwind,
+                        .drop_call_ptr(d) => d.unwind,
+                        _ => return error IirVerifyErr.InvalidControlTarget,
+                    }
+                    continue while not on_unwind;
+                    return error IirVerifyErr.InvalidControlTarget while unit.input(scope.unwind, live) != drop;
+                    live += 1usize;
                 }
+                return error IirVerifyErr.InvalidControlTarget while live != scope.unwind.len();
             },
             _ => {},
         }

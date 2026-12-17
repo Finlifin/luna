@@ -230,6 +230,10 @@ derive Clone, Copy, Eq, Debug for EffectRequest;
 pub struct Cleanup {
     pub value: IirInstId,
     pub drops: InstList,
+
+    -- Ordered live subset for the cold OSDCU thunk. On normal exit
+    -- only non-unwind entries in drops execute.
+    pub unwind: InstList,
 }
 
 derive Clone, Copy, Eq, Debug for Cleanup;
