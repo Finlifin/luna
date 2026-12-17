@@ -1336,7 +1336,8 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
         let ty = scope.wrapper(.pointer, .nominal(instances[j].subject.*));
         v.observation match {
             index? => {
-                paths.observations[index].check(scope.ref, files, v.owner, v.clause, instances[j].subject.*);
+                let (actual, _) = paths.expand_observation(scope.ref, files, i, instances[j].subject.*);
+                paths.observations[index].check(scope.ref, files, v.owner, v.clause, instances[j].subject.*, actual);
                 continue;
             },
             null => {},
@@ -5104,6 +5105,30 @@ impl Paths {
         result
     }
 
+    fn expand_observation(*self, scope: *Namespace, files: Slice<Source>, first: usize, subject: usize) -> Tuple<ValueType, Vec<usize>> {
+        let fields = Vec<usize>.new();
+        let seen = Vec<Tuple<usize, usize>>.new();
+        var index = first;
+        var receiver = subject;
+        while true {
+            let view = self.specs[index].*;
+            let s = files[view.owner].input();
+            let observation? = view.observation else { s.reject(view.pos, "expected specification value"); }
+            for j in 0usize..seen.len() {
+                let (method, id) = seen[j].*;
+                if method == index and id == receiver {
+                    s.reject(view.pos, "cyclic specification read");
+                }
+            }
+            seen.push((index, receiver));
+            let (result, next) = self.observations[observation].step(scope, files, view.owner, receiver, fields.ref);
+            let target? = next else { return (result, fields); }
+            let .nominal(id) = result else { s.reject(view.pos, "expected specification receiver"); }
+            receiver = id;
+            index = target;
+        }
+    }
+
     fn observation(
         *self,
         scope: *Namespace,
@@ -5121,11 +5146,11 @@ impl Paths {
         expect(s, p, ")");
         let index = scope.method(files, owner, id, name, pos, true, .is_spec = true);
         let view = self.specs[index].*;
-        let observation? = view.observation else { s.reject(pos, "expected specification value"); }
+        let _? = view.observation else { s.reject(pos, "expected specification value"); }
         if view.owner != owner {
             s.reject(pos, "abstract specification value");
         }
-        let (result, fields) = project_fields(scope, files, owner, self.observations[observation].start.*, ty);
+        let (result, fields) = self.expand_observation(scope, files, index, id);
         (index, id, result, fields)
     }
 

@@ -26,20 +26,46 @@ impl Observation {
     fn parse(s: Input, p: *usize, result: TypeUse) -> Self {
         expect(s, p, "self");
         let start = p.*;
-        if not fields(s, p) {
-            s.reject(start, "expected field load");
+        while true {
+            expect(s, p, ".");
+            break while take(s, p, "*");
+            let _ = identifier(s, p);
+            if take(s, p, "(") {
+                expect(s, p, ")");
+                break;
+            }
         }
         Observation { result: result, start: start }
     }
 
-    fn check(*self, scope: *Namespace, files: Slice<Source>, owner: usize, clause: ?usize, subject: usize) {
+    fn check(*self, scope: *Namespace, files: Slice<Source>, owner: usize, clause: ?usize, subject: usize, actual: ValueType) {
         let s = files[owner].input();
         let args = scope.variables(clause);
         let expected = self.result.resolve_in(scope, files, owner, clause, args.as_slice(), subject);
-        let ptr = scope.wrapper(.pointer, .nominal(subject));
-        let (actual, _) = project_fields(scope, files, owner, self.start.*, .pointer(ptr));
         if actual != expected {
             s.reject(self.start.*, "incorrect specification result");
+        }
+    }
+
+    -- Follow fields in the lexical module that owns each specification.
+    -- A final method gives the caller another observation to expand.
+    fn step(*self, scope: *Namespace, files: Slice<Source>, owner: usize, subject: usize, indices: *Vec<usize>) -> Tuple<ValueType, ?usize> {
+        let s = files[owner].input();
+        var current = ValueType.nominal(subject);
+        var p = self.start.*;
+        while true {
+            expect(s, p.ref, ".");
+            return (current, null) while take(s, p.ref, "*");
+            let pos = p;
+            let name = identifier(s, p.ref);
+            let .nominal(record) = current else { s.reject(pos, "expected nominal projection"); }
+            if take(s, p.ref, "(") {
+                let method = scope.method(files, owner, record, name, pos, true, .is_spec = true);
+                return (current, method);
+            }
+            let index = scope.declaration(record).field(files, owner, pos, name);
+            indices.push(index);
+            current = scope.definitions[record].fields[index].*;
         }
     }
 }

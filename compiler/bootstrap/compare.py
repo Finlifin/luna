@@ -224,6 +224,13 @@ impl Buffer {
 fn main() -> i32 { var buf = Buffer { len: 1usize, cap: 2usize } buf.grow(2usize) }
 """
 
+WRAPPED_CAPACITY = (
+    CAPACITY.replace("struct Buffer { len: usize, cap: usize }", "struct Size { len: usize } impl Size { spec fn get(*self) -> usize = self.len.*; } struct Buffer { size: Size, cap: usize }")
+    .replace("length(*self) -> usize = self.len.*", "length(*self) -> usize = self.size.get()")
+    .replace("let size = self.len.*", "let size = self.size.len.*")
+    .replace("len: 1usize", "size: Size { len: 1usize }")
+)
+
 COND = """pub fn change(p: *i32, flag: bool) -> i32
 where outcomes
     case:readonly flag => read(p),
@@ -912,6 +919,10 @@ fn main() -> i32 { choose(false).* = 42; a }
     "indexed_missing": (INDEX_VIEW.replace("sub(0usize, 2usize)", "sub(0usize)"), None),
     "indexed_type": (INDEX_VIEW.replace("at(0usize)", "at(true)"), None),
     "indexed_pointer": (INDEX_VIEW.replace("data: *i32", "data: i32").replace("data: n.ref", "data: n"), None),
+    "observe_nested_guard": (WRAPPED_CAPACITY, 42),
+    "observe_nested_missing": (WRAPPED_CAPACITY.replace("self.size.get()", "self.size.other()"), None),
+    "observe_nested_result": (WRAPPED_CAPACITY.replace("length(*self) -> usize", "length(*self) -> bool"), None),
+    "observe_nested_write": (WRAPPED_CAPACITY.replace("{ 41 }", "{ self.cap.* = 0usize; 41 }"), None),
     "observe_field": (OBSERVE, 42),
     "observe_missing": (OBSERVE.replace("self.n", "self.unknown"), None),
     "observe_type": (OBSERVE.replace("-> usize", "-> bool"), None),
