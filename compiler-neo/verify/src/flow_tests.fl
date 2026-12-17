@@ -439,3 +439,55 @@ test inherited_linear_responsibility_ends_when_its_field_is_transferred {
     ov.push_local_impl(local_impl(wrapped, iface));
     std.panic.assert(verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref) matches error VerifyErr.UnconsumedLinear(_));
 }
+
+test partial_move_depends_on_the_destructor_receiver_footprint {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let item = fc.decls.add();
+    let owner = fc.decls.add();
+    let iface = fc.decls.add();
+    let requirement = fc.decls.add(.exported = true);
+    let implementation = fc.decls.add();
+    let destructor = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_associated(iface, [requirement].as_slice()));
+    std.panic.assert(fc.decls.set_associated(implementation, [destructor].as_slice()));
+    let token = typed(fc.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, item.raw_u32()));
+    let wrapped = typed(fc.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, owner.raw_u32()));
+    std.panic.assert(fc.decls.set_fields(owner, [token.core, token.core].as_slice()));
+    var pt = PerThread<unit.ref>.new(0u8);
+    var ov = ImplOverlay<>.new();
+    ov.register(.resource(.drop), iface);
+    ov.push_local_impl(local_impl(wrapped, iface));
+    var words = Vec<u32>.new();
+    let target = places.Place { root: .param, ordinal: 0u32, depth: 1u32, path: 1u32 }
+    let read = places.Fact { action: .read, place: target }
+    read.encode(words.ref);
+    std.panic.assert(fc.decls.set_contract(destructor, words.as_slice()));
+    for i in 0u32..3u32 {
+        var b = BodyIrBuilder<>.new(id(1u32));
+        let slot = b.push_local(param(wrapped)).unwrap();
+        var w = record(wrapped, iface);
+        w.kind = .frozen_impl(implementation);
+        let _ = b.push_witness(w).unwrap();
+        let x = b.local_read(slot).unwrap();
+        let moved = b.push_expr(RawOp.FIELD, pack2(x.raw_u32(), i.min(1u32)), token);
+        let root = if i == 2u32 {
+            let source = b.push_local(param(token)).unwrap();
+            let replacement = b.local_read(source).unwrap();
+            let packet = [BodyOperand.word(1u32), .expr(replacement)];
+            let empty = typed(TermId.TY_VOID);
+            let assign = b.packet_expr(RawOp.ASSIGN_FIELD, .local(slot), packet.as_slice(), empty).unwrap();
+            b.block([moved, assign].as_slice(), null, empty).unwrap()
+        } else {
+            moved
+        }
+        let body = b.finish(root).unwrap();
+        let graph = build_cfg(body.ref).unwrap();
+        let good = verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref) match {
+            error VerifyErr.UseAfterMove(at) => i == 1u32 and at == root,
+            error _ => false,
+            _ => i != 1u32,
+        }
+        std.panic.assert(good);
+    }
+}
