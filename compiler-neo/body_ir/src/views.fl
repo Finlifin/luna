@@ -1,0 +1,140 @@
+{-
+    Body expression projections use allocator ownership from the body.
+    Slot and local references are copied only after validating their niche.
+-}
+use body.BodyIr;
+use body_ids.{ExprId, LocalIdx, RawOp, WitnessIdx}
+use std.mem.{Allocator, DefaultAllocator}
+use std.prelude.*;
+
+pub enum BodyExprViewTag {
+    unit_val,
+    local_read,
+    call_witness,
+    invalid,
+    constant,
+    local_write,
+    capture,
+    control_flow,
+    call,
+    error_op,
+    effect_op,
+    closure,
+    quote_op,
+    splice,
+    residual,
+    take_view,
+    arithmetic,
+    aggregate,
+    memory,
+    type_op,
+    reflection,
+    spec_op,
+    other,
+}
+
+derive Clone, Copy, Eq, Debug for BodyExprViewTag;
+
+pub struct BodyExprFamily {
+    pub op: RawOp,
+    pub data: u64,
+}
+
+derive Clone, Copy, Eq, Debug for BodyExprFamily;
+
+impl BodyExprFamily {
+    pub pure fn low(self) -> u32 = self.data'bitvec[0..32].as(u32);
+    pub pure fn high(self) -> u32 = self.data'bitvec[32..64].as(u32);
+}
+
+pub pure comptime fn BodyExprViewPayload(tag: Symbol) -> Type {
+    tag match {
+        .unit_val or .invalid => void,
+        .local_read => LocalIdx,
+        .call_witness => WitnessIdx,
+        .other => RawOp,
+        _ => BodyExprFamily,
+    }
+}
+
+pub struct BodyExprView
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+    quote body: *BodyIr<.A = A, .allocator = allocator>,
+{
+    pub id: ExprId,
+}
+
+impl Clone
+    for BodyExprView<
+        .body = body,
+        .A = A,
+        .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote body: *BodyIr<.A = A, .allocator = alloc> {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy
+    for BodyExprView<
+        .body = body,
+        .A = A,
+        .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote body: *BodyIr<.A = A, .allocator = alloc> {}
+
+impl VariantPatternView
+    for BodyExprView<
+        .body = body,
+        .A = A,
+        .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote body: *BodyIr<.A = A, .allocator = alloc> {
+    assoc Tag: Type = BodyExprViewTag;
+    assoc View: pure comptime fn(Symbol) -> Type = BodyExprViewPayload;
+
+    fn variant_pattern_view_tag(*self) -> BodyExprViewTag {
+        let op? = body.op_of(self.id.*) else { return .invalid; }
+        if op == RawOp.LOCAL_READ or op == RawOp.CALL_TRAIT_WITNESS {
+            let data? = body.raw_data_of(self.id.*) else { return .invalid; }
+            return .invalid while data'bitvec[0..32].as(u32) == u32.MAX;
+        }
+        op.raw match {
+            0u8 => .unit_val,
+            1u8..=12u8 or 14u8..=19u8 => .constant,
+            13u8 => .local_read,
+            20u8 or 161u8 or 162u8 => .error_op,
+            21u8..=25u8 or 163u8 or 167u8 => .effect_op,
+            28u8..=31u8 => .local_write,
+            26u8 or 27u8 or 32u8..=39u8 or 166u8 => .control_flow,
+            40u8..=44u8 or 57u8..=61u8 => .call,
+            45u8..=55u8 => .aggregate,
+            56u8 => .closure,
+            63u8..=99u8 => .arithmetic,
+            100u8..=106u8 or 158u8..=160u8 => .memory,
+            107u8..=117u8 => .type_op,
+            62u8 or 118u8..=143u8 => .reflection,
+            144u8..=152u8 => .spec_op,
+            153u8 => .quote_op,
+            154u8 => .splice,
+            155u8 => .call_witness,
+            156u8 or 157u8 => .capture,
+            164u8 => .take_view,
+            165u8 => .residual,
+            _ => .other,
+        }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        let bits = body.raw_data_of(self.id.*).unwrap_or(0u64);
+        inline when {
+            tag == .unit_val or tag == .invalid => (),
+            tag == .local_read => LocalIdx.new(bits'bitvec[0..32].as(u32)).unwrap(),
+            tag == .call_witness => WitnessIdx.new(bits'bitvec[0..32].as(u32)).unwrap(),
+            tag == .other => body.op_of(self.id.*).unwrap_or(RawOp.UNIT),
+            else => BodyExprFamily { op: body.op_of(self.id.*).unwrap(), data: bits },
+        }
+    }
+}
+
+unsafe impl StableVariantPatternView
+    for BodyExprView<
+        .body = body,
+        .A = A,
+        .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote body: *BodyIr<.A = A, .allocator = alloc> {}

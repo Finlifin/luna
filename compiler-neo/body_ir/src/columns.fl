@@ -1,0 +1,56 @@
+{-
+    Column views and live-byte accounting for lowering, dumps and image
+    writers. Hot storage is counted by element stride of each column,
+    never by the padded size of its scatter/gather row.
+-}
+use body.{BodyIr, BodyWitnessRecord, CompactMatchPlan, LocalMeta, RuntimeDelivery, RuntimeEnvParam}
+use body_ids.{MatchPlanIdx, PatId, RawOp, RawPatOp}
+use luna_base.ItemRelSpan;
+use luna_pool.{RuntimeEnvId, TermId}
+use match_plan.{DecisionNode, MatchArm}
+use std.mem.Allocator;
+use std.prelude.*;
+
+impl:columns BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn has_envs_allocated(*self) -> bool = self.envs.capacity() != 0usize;
+    pub fn env_bytes(*self) -> usize = self.envs.len() * Type.size_of(RuntimeEnvId);
+    pub fn pat_count(*self) -> usize = self.patterns.hot.len();
+    pub fn pat_op(*self, id: PatId) -> ?RawPatOp = self.patterns.hot.col_get(.op, id.index());
+    pub fn pat_data(*self, id: PatId) -> ?u64 = self.patterns.hot.col_get(.data, id.index());
+    pub fn plan_of(*self, id: MatchPlanIdx) -> ?CompactMatchPlan = self.match_plans.get(id.index());
+
+    pub fn data_slice(*self) -> &self.hot_view() Slice<u64> = self.hot.col(.data);
+    pub fn cores_slice(*self) -> &self.hot_view() Slice<TermId> = self.hot.col(.core_ty);
+    pub fn pat_ops_slice(*self) -> &self.patterns.hot.buffer() Slice<RawPatOp> = self.patterns.hot.col(.op);
+    pub fn pat_data_slice(*self) -> &self.patterns.hot.buffer() Slice<u64> = self.patterns.hot.col(.data);
+    pub fn envs_slice(*self) -> &self.envs.buffer() Slice<RuntimeEnvId> = self.envs.as_slice();
+    pub fn spans_slice(*self) -> &self.spans.buffer() Slice<ItemRelSpan> = self.spans.as_slice();
+    pub fn extra_slice(*self) -> &self.extra.buffer() Slice<u32> = self.extra.as_slice();
+    pub fn pat_spans_slice(*self) -> &self.patterns.spans.buffer() Slice<ItemRelSpan> = self.patterns.spans.as_slice();
+    pub fn pat_extra_slice(*self) -> &self.patterns.extra.buffer() Slice<u32> = self.patterns.extra.as_slice();
+    pub fn locals_slice(*self) -> &self.locals.buffer() Slice<LocalMeta> = self.locals.as_slice();
+    pub fn env_params_slice(*self) -> &self.env_params.buffer() Slice<RuntimeEnvParam> = self.env_params.as_slice();
+    pub fn deliveries_slice(*self) -> &self.deliveries.buffer() Slice<RuntimeDelivery> = self.deliveries.as_slice();
+    pub fn witnesses_slice(*self) -> &self.witnesses.buffer() Slice<BodyWitnessRecord> = self.witnesses.as_slice();
+    pub fn match_plans_slice(*self) -> &self.match_plans.buffer() Slice<CompactMatchPlan> = self.match_plans.as_slice();
+    pub fn decisions_slice(*self) -> &self.decisions.buffer() Slice<DecisionNode> = self.decisions.as_slice();
+    pub fn arms_slice(*self) -> &self.arms.buffer() Slice<MatchArm> = self.arms.as_slice();
+
+    pub fn estimated_bytes(*self) -> usize {
+        var live = self.hot.len() * (Type.size_of(RawOp) + Type.size_of(u64) + Type.size_of(TermId));
+        live += self.patterns.hot.len() * (Type.size_of(RawPatOp) + Type.size_of(u64));
+        live += self.envs.len() * Type.size_of(RuntimeEnvId);
+        live += self.spans.len() * Type.size_of(ItemRelSpan);
+        live += self.extra.len() * Type.size_of(u32);
+        live += self.patterns.spans.len() * Type.size_of(ItemRelSpan);
+        live += self.patterns.extra.len() * Type.size_of(u32);
+        live += self.locals.len() * Type.size_of(LocalMeta);
+        live += self.env_params.len() * Type.size_of(RuntimeEnvParam);
+        live += self.deliveries.len() * Type.size_of(RuntimeDelivery);
+        live += self.witnesses.len() * Type.size_of(BodyWitnessRecord);
+        live += self.match_plans.len() * Type.size_of(CompactMatchPlan);
+        live += self.decisions.len() * Type.size_of(DecisionNode);
+        live += self.arms.len() * Type.size_of(MatchArm);
+        live
+    }
+}

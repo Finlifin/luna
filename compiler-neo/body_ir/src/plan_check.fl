@@ -1,0 +1,71 @@
+{-
+    Reverse edges are forbidden. Every target is a strictly earlier node
+    of the same plan, every interval is checked before dereferencing.
+-}
+use body.{BodyIr, CompactMatchPlan}
+use match_plan.{DecisionIdx, DecisionKind}
+use std.mem.Allocator;
+use std.prelude.*;
+
+fn edge_valid(id: ?DecisionIdx, base: usize, end: usize) -> bool {
+    let target? = id else { return true; }
+    target.index() >= base and target.index() < end
+}
+
+impl:plan_check BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn validate_plan(*self, plan: CompactMatchPlan) -> bool {
+        let begin = plan.nodes.start_usize();
+        let end = plan.nodes.end_usize();
+        let first = plan.arms.start_usize();
+        let limit = plan.arms.end_usize();
+        return false while plan.root_decision.as(usize) < begin
+            or plan.root_decision.as(usize) >= end
+            or end > self.decisions.len()
+            or limit > self.arms.len();
+        var failure = false;
+        for i in begin..end {
+            let node = self.decisions.get(i).unwrap();
+            return false while node.path.end_usize() > self.extra.len() or not edge_valid(node.yes, begin, i) or not edge_valid(node.no, begin, i);
+            if node.witness is w? do {
+                return false while self.witness_of(w).is_none();
+            }
+            if node.pattern is p? do {
+                return false while p.index() >= self.pat_count();
+            }
+            node.kind match {
+                .fail => {
+                    failure = true;
+                    return false while node.yes.is_some() or node.no.is_some();
+                },
+                .leaf_arm => {
+                    return false while node.yes.is_some() or node.no.is_some() or node.value.as(usize) < first or node.value.as(usize) >= limit;
+                    return false while not self.arms.get(node.value.as(usize)).unwrap().reachable;
+                },
+                .test_literal => return false while node.yes.is_none() or node.pattern.is_none(),
+                .guard => return false while node.yes.is_none() or node.no.is_none() or node.value.as(usize) >= self.expr_count(),
+                .bind_and_jump => return false while node.yes.is_none() or node.no.is_some() or node.pattern.is_none(),
+                .switch_tag => {
+                    let start = node.value'bitvec[0..32].as(usize);
+                    let count = node.value'bitvec[32..64].as(usize);
+                    return false while node.yes.is_some() or count == 0usize or count % 2usize != 0usize or start + count > self.extra.len();
+                    for j in 0usize..(count / 2usize) {
+                        let pos = start + j * 2usize;
+                        let child = self.extra.get(pos + 1usize).unwrap().as(usize);
+                        return false while child < begin or child >= i;
+                        for k in 0usize..j {
+                            return false while self.extra.get(start + k * 2usize) == self.extra.get(pos);
+                        }
+                    }
+                },
+            }
+        }
+        for i in first..limit {
+            let arm = self.arms.get(i).unwrap();
+            return false while arm.body.index() >= self.expr_count() or arm.pattern.index() >= self.pat_count();
+            if arm.guard is g? do {
+                return false while g.index() >= self.expr_count();
+            }
+        }
+        plan.is_exhaustive != failure
+    }
+}

@@ -1,0 +1,138 @@
+{-
+    Extra words have no in-band type tags. During export only, classify
+    handle positions from their owning op rather than guessing from bits.
+    This byte mask is scratch in the caller's allocator, never serialized.
+-}
+use body.BodyIr;
+use body_ids.RawPatOp;
+use builder.BodyErr;
+use match_plan.DecisionKind;
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+enum Word {
+    raw,
+    term,
+    decl,
+    env,
+    ty,
+}
+
+derive Clone, Copy, Eq for Word;
+
+fn mark(words: Slice<Word>, index: usize, kind: Word) -> !BodyErr void {
+    return error BodyErr.InvalidWireData while index >= words.len();
+    if kind == Word.ty {
+        mark(words, index, .term)!;
+        return mark(words, index + 1usize, .env);
+    }
+    let old = words[index].*;
+    return error BodyErr.InvalidWireData while old != Word.raw and old != kind;
+    words[index].* = kind;
+}
+
+fn series(words: Slice<Word>, start: usize, n: usize, stride: usize, kind: Word) -> !BodyErr void {
+    for i in 0usize..n {
+        mark(words, start + stride * i, kind)!;
+    }
+}
+
+impl:wire_tags BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn number(*self, pos: usize) -> !BodyErr usize {
+        let n? = self.extra.get(pos) else { return error BodyErr.InvalidWireData; }
+        n.as(usize)
+    }
+
+    fn extra_tags(*self) -> ![AllocErr, BodyErr] Vec<Word, .A = A, .allocator = alloc> {
+        let n = self.extra.len();
+        let size = n + self.patterns.extra.len();
+        var storage = Vec<Word, .A = A, .allocator = alloc>.try_with_capacity(size)!;
+        for i in 0usize..size {
+            storage.try_push(Word.raw)!;
+        }
+        let slice = storage.as_slice();
+        let tags = slice.slice(0usize, n).unwrap();
+        let pat = slice.subslice_from(n).unwrap();
+        for i in 0usize..self.expr_count() {
+            let op = self.hot.col_get(.op, i).unwrap();
+            let data = self.hot.col_get(.data, i).unwrap();
+            let at = data'bitvec[32..64].as(usize);
+            op.raw match {
+                22u8 => series(tags, at + 1usize, self.number(at)!, 2usize, .decl)!,
+                24u8 or 43u8 or 59u8 => {
+                    mark(tags, at, .decl)!;
+                    mark(tags, at + 2usize, .ty)!;
+                    if op.raw == 43u8 {
+                        let env = self.number(at + 5usize)!;
+                        series(tags, at + 6usize + env, env, 1usize, .term)!;
+                    }
+                },
+                25u8 => {
+                    let handlers = self.number(at)!;
+                    let outer = self.number(at + 1usize)!;
+                    var pos = at + 2usize;
+                    for j in 0usize..handlers {
+                        mark(tags, pos, .decl)!;
+                        mark(tags, pos + 4usize, .ty)!;
+                        pos += 7usize + 3usize * self.number(pos + 6usize)!;
+                    }
+                    series(tags, pos, outer, 2usize, .decl)!;
+                },
+                31u8 => series(tags, at + 2usize, self.number(at + 1usize)!, 2usize, .decl)!,
+                42u8 => mark(tags, at, .decl)!,
+                44u8 => {
+                    mark(tags, at, .decl)!;
+                    mark(tags, at + 2usize, .decl)!;
+                },
+                56u8 => series(tags, at + 3usize + self.number(at)!, self.number(at + 1usize)!, 4usize, .ty)!,
+                58u8 => {
+                    mark(tags, at, .decl)!;
+                    mark(tags, at + 3usize, .ty)!;
+                },
+                60u8 => series(tags, at + 4usize + self.number(at)! + self.number(at + 1usize)!, self.number(at + 2usize)!, 2usize, .term)!,
+                62u8 => series(tags, at + 6usize, self.number(at + 2usize)!, 4usize, .term)!,
+                97u8 => {
+                    mark(tags, at, .ty)!;
+                    series(tags, at + 6usize, self.number(at + 5usize)!, 2usize, .decl)!;
+                },
+                98u8 => {
+                    mark(tags, at, .ty)!;
+                    series(tags, at + 5usize, self.number(at + 3usize)!, 2usize, .decl)!;
+                },
+                113u8 => {
+                    -- Projections encode [slot, path_len, components...].
+                    -- Each preparation is a (before, expression) pair.
+                    let projections = self.number(at)!;
+                    let prep = self.number(at + 1usize)!;
+                    let params = self.number(at + 2usize)!;
+                    var cursor = at + 4usize;
+                    for j in 0usize..projections {
+                        cursor += 2usize + self.number(cursor + 1usize)!;
+                    }
+                    series(tags, cursor + 2usize * prep, params, 1usize, .decl)!;
+                },
+                116u8 => series(tags, at + 3usize, self.number(at + 1usize)!, 1usize, .decl)!,
+                _ => {},
+            }
+        }
+        for i in 0usize..self.pat_count() {
+            if self.patterns.hot.col_get(.op, i).unwrap() == RawPatOp.CODE_EVIDENCE {
+                let data = self.patterns.hot.col_get(.data, i).unwrap();
+                series(pat, data'bitvec[32..64].as(usize) + 1usize, data'bitvec[0..32].as(usize), 3usize, .ty)!;
+            }
+        }
+        for i in 0usize..self.witnesses.len() {
+            let subst = self.witnesses.get(i).unwrap().impl_subst;
+            series(tags, subst.start_usize(), subst.len_usize() / 2usize, 2usize, .ty)!;
+        }
+        for i in 0usize..self.decisions.len() {
+            let node = self.decisions.get(i).unwrap();
+            if node.kind == DecisionKind.switch_tag and node.pattern.is_some() {
+                if self.pat_op(node.pattern.unwrap()) == RawPatOp.ERROR_RESULT {
+                    series(tags, node.value'bitvec[0..32].as(usize), node.value'bitvec[32..64].as(usize) / 2usize, 2usize, .term)!;
+                }
+            }
+        }
+        storage
+    }
+}

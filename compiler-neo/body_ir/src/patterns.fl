@@ -1,0 +1,97 @@
+{-
+    Pattern constructors own their separate extra column. Append the row
+    only after checking child indices and reserving all payload space.
+-}
+use body_ids.{LocalIdx, PatId, RawPatOp}
+use builder.{BodyErr, BodyIrBuilder, pack2, room}
+use luna_base.{DeclId, ItemRelSpan}
+use std.mem.{Allocator, DecideAllocErr}
+use std.prelude.*;
+
+impl:pat_builder BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn bind_pattern(
+        *self,
+        local: LocalIdx,
+        inner: PatId,
+        .observe: bool = false,
+        .span: ItemRelSpan = ItemRelSpan.SYNTHETIC,
+    ) -> !DecideAllocErr(alloc) !BodyErr PatId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and kill(self.body.state_view(), .heap)
+                and read(.heap)
+                and write(.heap)
+                and system(),
+    {
+        return error BodyErr.InvalidLocal while local.index() >= self.body.locals.len();
+        return error BodyErr.InvalidPattern while inner.index() >= self.body.pat_count();
+        let op = if observe { RawPatOp.OBSERVE } else { RawPatOp.BINDING }
+        self.push_pattern(op, pack2(local.raw_u32(), inner.raw_u32()), .span = span)!
+    }
+
+    pub fn variant_pattern(
+        *self,
+        decl: DeclId,
+        tag: u32,
+        fields: Slice<PatId>,
+        .span: ItemRelSpan = ItemRelSpan.SYNTHETIC,
+    ) -> !DecideAllocErr(alloc) !BodyErr PatId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and kill(self.body.state_view(), .heap)
+                and read(fields, .heap)
+                and write(.heap)
+                and system(),
+    {
+        if fields.is_empty() {
+            return self.push_pattern(RawPatOp.VARIANT_UNIT, pack2(decl.raw_u32(), tag), .span = span)!;
+        }
+        self.pattern_list(RawPatOp.VARIANT, decl.raw_u32(), tag, fields, span)
+    }
+
+    pub fn tuple_pattern(*self, fields: Slice<PatId>, .span: ItemRelSpan = ItemRelSpan.SYNTHETIC) -> !DecideAllocErr(alloc) !BodyErr PatId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and kill(self.body.state_view(), .heap)
+                and read(fields, .heap)
+                and write(.heap)
+                and system(),
+    {
+        self.pattern_list(RawPatOp.TUPLE, fields.len().as(u32), null, fields, span)
+    }
+
+    pub fn or_pattern(*self, choices: Slice<PatId>, .span: ItemRelSpan = ItemRelSpan.SYNTHETIC) -> !DecideAllocErr(alloc) !BodyErr PatId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and kill(self.body.state_view(), .heap)
+                and read(choices, .heap)
+                and write(.heap)
+                and system(),
+    {
+        return error BodyErr.InvalidPattern while choices.is_empty();
+        self.pattern_list(RawPatOp.OR, choices.len().as(u32), null, choices, span)
+    }
+
+    fn pattern_list(*self, op: RawPatOp, head: u32, tag: ?u32, fields: Slice<PatId>, span: ItemRelSpan) -> !DecideAllocErr(alloc) !BodyErr PatId {
+        let words = self.body.patterns.extra;
+        let count = fields.len().saturating_add(tag.is_some().select(2usize, 0usize));
+        let range = room(words.len(), count)!;
+        for i in 0usize..fields.len() {
+            return error BodyErr.InvalidPattern while fields[i].*.index() >= self.body.pat_count();
+        }
+        words.reserve(count)!;
+        let id = self.push_pattern(op, pack2(head, range.start), .span = span)!;
+        if tag is index? do {
+            words.push(index)!;
+            words.push(fields.len().as(u32))!;
+        }
+        for i in 0usize..fields.len() {
+            words.push(fields[i].*.raw_u32())!;
+        }
+        id
+    }
+}

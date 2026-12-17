@@ -1,0 +1,83 @@
+{-
+    Body construction is append-only outside the header. Rollback restores
+    the header and every live length, including lazy allocation state.
+    Retained reserve capacity in other columns is reusable scratch space.
+-}
+use body.{BodyIr, BodyMark}
+use luna_pool.RuntimeEnvId;
+use std.mem.Allocator;
+use std.prelude.*;
+
+impl:transaction BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn checkpoint(*self) -> BodyMark {
+        BodyMark {
+            expr_len: self.hot.len(),
+            extra_len: self.extra.len(),
+            pat_len: self.patterns.hot.len(),
+            local_len: self.locals.len(),
+            witness_len: self.witnesses.len(),
+            env_len: self.envs.len(),
+            span_len: self.spans.len(),
+            pat_extra_len: self.patterns.extra.len(),
+            pat_span_len: self.patterns.spans.len(),
+            env_param_len: self.env_params.len(),
+            delivery_len: self.deliveries.len(),
+            plan_len: self.match_plans.len(),
+            decision_len: self.decisions.len(),
+            arm_len: self.arms.len(),
+            flags: self.flags.*,
+            root: self.root.*,
+            param_count: self.param_count.*,
+            env_param_count: self.env_param_count.*,
+            contracts: self.contracts.*,
+        }
+    }
+
+    pub spec fn state_view(*self) -> MemoryView {
+        union_view(
+            self.hot.buffer(),
+            self.envs.buffer(),
+            self.spans.buffer(),
+            self.extra.buffer(),
+            self.patterns.hot.buffer(),
+            self.patterns.spans.buffer(),
+            self.locals.buffer(),
+            self.witnesses.buffer(),
+            self.patterns.extra.buffer(),
+            self.env_params.buffer(),
+            self.deliveries.buffer(),
+            self.match_plans.buffer(),
+            self.decisions.buffer(),
+            self.arms.buffer(),
+        )
+    }
+
+    pub fn rollback(*self, mark: BodyMark)
+    where
+        outcomes modify(self) and kill(self.state_view()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    {
+        self.hot.truncate(mark.expr_len);
+        if mark.env_len == 0usize and self.envs.capacity() != 0usize {
+            self.envs.* = Vec<RuntimeEnvId, .A = A, .allocator = alloc>.new();
+        } else {
+            self.envs.truncate(mark.env_len);
+        }
+        self.spans.truncate(mark.span_len);
+        self.extra.truncate(mark.extra_len);
+        self.patterns.hot.truncate(mark.pat_len);
+        self.patterns.spans.truncate(mark.pat_span_len);
+        self.patterns.extra.truncate(mark.pat_extra_len);
+        self.locals.truncate(mark.local_len);
+        self.env_params.truncate(mark.env_param_len);
+        self.deliveries.truncate(mark.delivery_len);
+        self.witnesses.truncate(mark.witness_len);
+        self.match_plans.truncate(mark.plan_len);
+        self.decisions.truncate(mark.decision_len);
+        self.arms.truncate(mark.arm_len);
+        self.root.* = mark.root;
+        self.flags.* = mark.flags;
+        self.param_count.* = mark.param_count;
+        self.env_param_count.* = mark.env_param_count;
+        self.contracts.* = mark.contracts;
+    }
+}

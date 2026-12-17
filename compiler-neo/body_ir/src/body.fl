@@ -8,9 +8,9 @@
     - `BodyIrBudget` 以 64 MiB 默认上限对 `build`/`test` 模式施加流式背压，防止大工程内存膨胀。
 -}
 use body_ids.{BodyFlags, ExprId, LocalIdx, MatchPlanIdx, PatId, RawOp, RawPatOp, WitnessIdx}
-use builtin.fmt.ByteWriter;
 use luna_base.{DeclId, ExtraSlice, ItemRelSpan, StagePhase, SymId}
-use luna_pool.{EnvDeliverySource, RuntimeEnvId, SemanticPool, TermId, TypeRef}
+use luna_pool.{EnvDeliverySource, RuntimeEnvId, TermId, TypeRef}
+use match_plan.{DecisionNode, MatchArm}
 use soa_kit.{SoaRecord, SoaVec}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
@@ -36,7 +36,9 @@ where
     }
 
     pub fn len(*self) -> usize = self.cores.len();
-    pub fn has_envs_allocated(*self) -> bool = self.envs.len() > 0usize;
+    pub fn has_envs_allocated(*self) -> bool = self.envs.capacity() != 0usize;
+
+    pub fn env_bytes(*self) -> usize = self.envs.len() * Type.size_of(RuntimeEnvId);
 
     pub fn get(*self, idx: usize) -> ?TypeRef {
         let core? = self.cores.get(idx) else { return null; }
@@ -53,17 +55,18 @@ where
                 and kill(self.cores.buffer(), self.envs.buffer(), .heap)
                 and system(),
     {
-        if ty.has_runtime_env() and self.envs.len() == 0usize {
-            let prev = self.cores.len();
-            self.envs.try_reserve(prev + 1usize)!;
-            for _ in 0usize..prev {
+        -- Reserve both columns before changing either length. The first
+        -- nonempty env can occur at index zero, with nothing to backfill.
+        let dense = ty.has_runtime_env() or not self.envs.is_empty();
+        self.cores.try_reserve(1usize)!;
+        if dense {
+            self.envs.try_reserve(self.cores.len() + 1usize - self.envs.len())!;
+            while self.envs.len() < self.cores.len() {
                 self.envs.try_push(RuntimeEnvId.EMPTY)!;
             }
-        }
-        self.cores.try_push(ty.core)!;
-        if self.envs.len() > 0usize {
             self.envs.try_push(ty.env)!;
         }
+        self.cores.try_push(ty.core)
     }
 
     pub fn push(*self, ty: TypeRef) -> !DecideAllocErr(alloc) void
@@ -83,9 +86,11 @@ where
         outcomes modify(self) and kill(self.cores.buffer(), self.envs.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
     {
         self.cores.truncate(n);
-        if self.envs.len() > n {
-            self.envs.truncate(n);
+        self.envs.truncate(n);
+        for i in 0usize..self.envs.len() {
+            return while not self.envs.get(i).unwrap().is_empty();
         }
+        self.envs.* = Vec<RuntimeEnvId, .A = A, .allocator = alloc>.new();
     }
 }
 
@@ -126,6 +131,8 @@ pub enum WitnessKind {
 
 derive Clone, Copy, Eq, Debug for WitnessKind;
 
+-- impl_subst points at (core, env) word pairs in extra. env_deliveries
+-- indexes delivery records. The subject identity never encodes its access path.
 pub struct BodyWitnessRecord {
     pub kind: WitnessKind,
     pub trait_decl: DeclId,
@@ -138,6 +145,7 @@ pub struct BodyWitnessRecord {
 derive Clone, Copy, Eq, Debug for BodyWitnessRecord;
 
 pub struct CompactMatchPlan {
+    pub scrutinee_ty: TypeRef,
     pub root_decision: u32,
     pub nodes: ExtraSlice,
     pub arms: ExtraSlice,
@@ -211,9 +219,23 @@ pub struct BodyMark {
     pub pat_len: usize,
     pub local_len: usize,
     pub witness_len: usize,
+    pub env_len: usize,
+    pub span_len: usize,
+    pub pat_extra_len: usize,
+    pub pat_span_len: usize,
+    pub env_param_len: usize,
+    pub delivery_len: usize,
+    pub plan_len: usize,
+    pub decision_len: usize,
+    pub arm_len: usize,
+    pub flags: BodyFlags,
+    pub root: ?ExprId,
+    pub param_count: u16,
+    pub env_param_count: u16,
+    pub contracts: BodyContracts,
 }
 
-derive Clone, Copy, Eq, Debug for BodyMark;
+derive Clone, Copy, Eq for BodyMark;
 
 pub struct BodyIr
 where
@@ -239,8 +261,16 @@ where
     deliveries: Vec<RuntimeDelivery, .A = A, .allocator = allocator>,
     witnesses: Vec<BodyWitnessRecord, .A = A, .allocator = allocator>,
     match_plans: Vec<CompactMatchPlan, .A = A, .allocator = allocator>,
+    decisions: Vec<DecisionNode, .A = A, .allocator = allocator>,
+    arms: Vec<MatchArm, .A = A, .allocator = allocator>,
     pub contracts: BodyContracts,
     spans: Vec<ItemRelSpan, .A = A, .allocator = allocator>,
+
+    impl use @wire.write_body;
+    impl use @wire_tags.wire_tags;
+    impl use @columns.columns;
+    impl use @plan_check.plan_check;
+    impl use @transaction.transaction;
 }
 
 impl BodyIr<.A = A, .allocator = alloc>
@@ -269,6 +299,8 @@ where
             deliveries: Vec<RuntimeDelivery, .A = A, .allocator = alloc>.new(),
             witnesses: Vec<BodyWitnessRecord, .A = A, .allocator = alloc>.new(),
             match_plans: Vec<CompactMatchPlan, .A = A, .allocator = alloc>.new(),
+            decisions: Vec<DecisionNode, .A = A, .allocator = alloc>.new(),
+            arms: Vec<MatchArm, .A = A, .allocator = alloc>.new(),
             contracts: BodyContracts.EMPTY,
             spans: Vec<ItemRelSpan, .A = A, .allocator = alloc>.new(),
         }
@@ -288,45 +320,6 @@ where
 
     pub fn witness_of(*self, idx: WitnessIdx) -> ?BodyWitnessRecord = self.witnesses.get(idx.index());
 
-    pub fn checkpoint(*self) -> BodyMark {
-        BodyMark {
-            expr_len: self.hot.len(),
-            extra_len: self.extra.len(),
-            pat_len: self.patterns.hot.len(),
-            local_len: self.locals.len(),
-            witness_len: self.witnesses.len(),
-        }
-    }
-
-    pub spec fn state_view(*self) -> MemoryView {
-        union_view(
-            self.hot.buffer(),
-            self.envs.buffer(),
-            self.spans.buffer(),
-            self.extra.buffer(),
-            self.patterns.hot.buffer(),
-            self.patterns.spans.buffer(),
-            self.locals.buffer(),
-            self.witnesses.buffer(),
-        )
-    }
-
-    pub fn rollback(*self, mark: BodyMark)
-    where
-        outcomes modify(self) and kill(self.state_view()) and read(.heap) and write(.heap) and kill(.heap) and system(),
-    {
-        self.hot.truncate(mark.expr_len);
-        if self.envs.len() > mark.expr_len {
-            self.envs.truncate(mark.expr_len);
-        }
-        self.spans.truncate(mark.expr_len);
-        self.extra.truncate(mark.extra_len);
-        self.patterns.hot.truncate(mark.pat_len);
-        self.patterns.spans.truncate(mark.pat_len);
-        self.locals.truncate(mark.local_len);
-        self.witnesses.truncate(mark.witness_len);
-    }
-
     pub fn try_push_expr(*self, op: RawOp, data: u64, ty: TypeRef, span: ItemRelSpan) -> !AllocErr ExprId
     where
         outcomes
@@ -337,24 +330,33 @@ where
                 and system(),
     {
         let idx = self.hot.len();
-        let id? = ExprId.new(idx.as(u32)) else { return error AllocErr.OutOfMemory; }
-        if ty.has_runtime_env() {
-            var f = self.flags.*;
-            f.has_runtime_envs = true;
-            self.flags.* = f;
-            if self.envs.len() == 0usize {
-                self.envs.try_reserve(idx + 1usize)!;
-                for _ in 0usize..idx {
-                    self.envs.try_push(RuntimeEnvId.EMPTY)!;
-                }
+        return error AllocErr.InvalidLayout while idx >= u32.MAX.as(usize);
+        let dense = ty.has_runtime_env() or not self.envs.is_empty();
+        self.spans.try_reserve(1usize)!;
+        self.hot.try_reserve(1usize)!;
+        if dense {
+            self.envs.try_reserve(idx + 1usize - self.envs.len())!;
+            while self.envs.len() < idx {
+                self.envs.try_push(RuntimeEnvId.EMPTY)!;
             }
-        }
-        self.hot.try_push(BodyHotRow { op: op, data: data, core_ty: ty.core })!;
-        if self.envs.len() > 0usize {
             self.envs.try_push(ty.env)!;
         }
+        self.hot.try_push(BodyHotRow { op: op, data: data, core_ty: ty.core })!;
         self.spans.try_push(span)!;
-        id
+        var flags = self.flags.*;
+        flags.has_runtime_envs = dense;
+        when {
+            op == RawOp.LOOP => flags.has_loops = true,
+            op == RawOp.LIT_STR => flags.mentions_str = true,
+            op == RawOp.UNSAFE_SCOPE => flags.has_unsafe = true,
+            op == RawOp.RESIDUAL_COMPTIME => flags.has_residual_comptime = true,
+            op == RawOp.INLINE_CONTROL => flags.has_inline_control = true,
+            op == RawOp.ASYNC_EFFECT => flags.has_async_effect = true,
+            op == RawOp.EFFECT_REQUEST and data'bitvec[0..8].as(u8) != 0u8 => flags.has_capturing_effect = true,
+            else => {},
+        }
+        self.flags.* = flags;
+        ExprId.new(idx.as(u32)).unwrap()
     }
 
     pub fn push_expr(*self, op: RawOp, data: u64, ty: TypeRef, span: ItemRelSpan) -> !DecideAllocErr(alloc) ExprId
@@ -368,81 +370,4 @@ where
     {
         deliver_alloc<alloc>(self.try_push_expr(op, data, ty, span))
     }
-
-    pub fn estimated_bytes(*self) -> usize {
-        (self.hot.len() * 21usize) + (self.extra.len() * 4usize) + (self.locals.len() * 24usize)
-    }
-}
-
-pub enum BodyExprViewTag {
-    unit_val,
-    local_read,
-    call_witness,
-    other,
-}
-
-derive Clone, Copy, Eq, Debug for BodyExprViewTag;
-
-pub pure comptime fn BodyExprViewPayload(tag: Symbol) -> Type {
-    tag match {
-        .unit_val => void,
-        .local_read => LocalIdx,
-        .call_witness => WitnessIdx,
-        .other => RawOp,
-        _ => NoReturn,
-    }
-}
-
-pub struct BodyExprView where quote body: *BodyIr {
-    pub id: ExprId,
-}
-
-impl Clone for BodyExprView<body> where quote body: *BodyIr {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for BodyExprView<body> where quote body: *BodyIr {}
-
-impl VariantPatternView for BodyExprView<body> where quote body: *BodyIr {
-    assoc Tag: Type = BodyExprViewTag;
-    assoc View: pure comptime fn(Symbol) -> Type = BodyExprViewPayload;
-
-    fn variant_pattern_view_tag(*self) -> BodyExprViewTag {
-        let op = body.op_of(self.id.*).unwrap_or(RawOp.UNIT);
-        when {
-            op == RawOp.UNIT => .unit_val,
-            op == RawOp.LOCAL_READ => .local_read,
-            op == RawOp.CALL_TRAIT_WITNESS => .call_witness,
-            else => .other,
-        }
-    }
-
-    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
-        let bits = body.raw_data_of(self.id.*).unwrap_or(0u64);
-        inline when {
-            tag == .unit_val => (),
-            tag == .local_read => LocalIdx.new(bits'bitvec[0..32].as(u32)).unwrap(),
-            tag == .call_witness => WitnessIdx.new(bits'bitvec[0..32].as(u32)).unwrap(),
-            tag == .other => body.op_of(self.id.*).unwrap_or(RawOp.UNIT),
-            else => builtin.control.runtime_abort(),
-        }
-    }
-}
-
-unsafe impl StableVariantPatternView for BodyExprView<body> where quote body: *BodyIr {}
-
--- 64 MiB 默认流式 BodyIr 内存背压预算
-pub struct BodyIrBudget {
-    pub cap_bytes: usize,
-    pub in_flight_bytes: usize,
-}
-
-impl BodyIrBudget {
-    pub const DEFAULT_CAP_BYTES: usize = 67_108_864usize;
-
-    pub pure fn new(.cap_bytes: usize = Self.DEFAULT_CAP_BYTES) -> Self {
-        Self { cap_bytes: cap_bytes, in_flight_bytes: 0usize }
-    }
-
-    pub fn is_over_budget(*self) -> bool = self.in_flight_bytes.* >= self.cap_bytes.*;
 }

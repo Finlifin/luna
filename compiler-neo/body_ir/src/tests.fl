@@ -1,8 +1,19 @@
-use body.{BodyExprView, BodyIr, TypeRefColumn}
+use body.{BodyContracts, BodyIr, BodyWitnessRecord, LocalMeta, RuntimeDelivery, RuntimeEnvParam, TypeRefColumn}
+use body_ids.RawPatOp;
 use body_ids.{BodyFlags, ExprId, LocalIdx, MatchPlanIdx, PatId, RawOp, WitnessIdx}
+use budget.BodyIrBudget;
+use builder.{BodyErr, BodyIrBuilder, pack_sub}
+use display.dump_body_ir;
 use luna_base.{DeclId, ItemRelSpan}
+use luna_base.{ExtraSlice, SymId}
+use luna_pool.SemanticPool;
 use luna_pool.{RuntimeEnvId, TermId, TypeRef}
+use match_plan.{DecisionKind, MatchArm, VariantDomain}
+use operands.BodyOperand;
+use std.mem.{AllocErr, ArenaAllocator, PoolAllocator}
 use std.prelude.*;
+use views.BodyExprView;
+use wire.BodyWordSink;
 
 test body_ir_niches_lazy_env_and_pattern_view {
     std.panic.assert_eq(Type.size_of(?ExprId), 4usize);
@@ -26,12 +37,383 @@ test body_ir_niches_lazy_env_and_pattern_view {
     var body = BodyIr<>.new(DeclId.new(1u32).unwrap());
     let l0 = LocalIdx.new(3u32).unwrap();
     let e = body.push_expr(RawOp.LOCAL_READ, l0.raw_u32().as(u64), TypeRef.pure_core(TermId.TY_I32), ItemRelSpan.SYNTHETIC);
-    let view = BodyExprView<body.ref> { id: e }
+    let view = BodyExprView<.body = body.ref> { id: e }
     let ok = view match {
         .local_read(idx) => idx == l0,
         .unit_val => false,
         .call_witness(_) => false,
         .other(_) => false,
+        _ => false,
     }
     std.panic.assert(ok);
+}
+
+fn owner() -> DeclId = DeclId.new(1u32).unwrap();
+fn num() -> TypeRef = TypeRef.pure_core(TermId.TY_I32);
+fn open_ty() -> TypeRef = TypeRef.with_env(TermId.TY_U8, RuntimeEnvId.new(2u32).unwrap());
+
+fn implementation() -> BodyWitnessRecord {
+    BodyWitnessRecord {
+        kind: .frozen_impl(owner()),
+        trait_decl: DeclId.new(3u32).unwrap(),
+        phase: .runtime_phase,
+        subject: open_ty(),
+        impl_subst: ExtraSlice.EMPTY,
+        env_deliveries: ExtraSlice.EMPTY,
+    }
+}
+
+test first_open_type_and_backpressure {
+    var col = TypeRefColumn<>.new();
+    col.push(open_ty());
+    std.panic.assert_eq(col.env_bytes(), 4usize);
+    std.panic.assert_eq(col.get(0usize), open_ty());
+    col.truncate(0usize);
+    std.panic.assert(not col.has_envs_allocated());
+    var b = BodyIrBuilder<>.new(owner());
+    let e = b.push_expr(RawOp.RESIDUAL_COMPTIME, 0u64, open_ty());
+    std.panic.assert_eq(b.body.ty_of(e), open_ty());
+    std.panic.assert_eq(b.body.estimated_bytes(), 25usize);
+    std.panic.assert(b.body.flags.has_residual_comptime);
+    var budget = BodyIrBudget.new();
+    std.panic.assert_eq(budget.capacity(), 64usize * 1024usize * 1024usize);
+    let size = b.body.estimated_bytes();
+    std.panic.assert(budget.acquire(size));
+    std.panic.assert(budget.should_spill(.incoming = budget.capacity()));
+    std.panic.assert(not budget.acquire(budget.capacity()));
+    std.panic.assert_eq(budget.in_flight_bytes(), size);
+    std.panic.assert(budget.acquire(budget.capacity() - size));
+    std.panic.assert(budget.should_spill());
+    std.panic.assert(budget.release(size));
+    std.panic.assert(not budget.should_spill());
+    std.panic.assert(not budget.release(budget.capacity()));
+    std.panic.assert_eq(budget.peak_bytes(), budget.capacity());
+}
+
+test matrix_guard_and_stable_tag {
+    var b = BodyIrBuilder<>.new(owner());
+    let one = b.push_expr(RawOp.LIT_I64, 1u64, num());
+    let two = b.push_expr(RawOp.LIT_I64, 2u64, num());
+    let cond = b.push_expr(RawOp.LIT_BOOL, 1u64, TypeRef.pure_core(TermId.TY_BOOL));
+    let wild = b.push_pattern(RawPatOp.WILD, 0u64);
+    let a = b.variant_pattern(owner(), 0u32, Slice<PatId>.empty()).unwrap();
+    let f = [wild];
+    let c = b.variant_pattern(owner(), 1u32, f.as_slice()).unwrap();
+    let w = b.push_witness(implementation()).unwrap();
+    let variants = [VariantDomain { decl: owner(), tag_count: 2u32, witness: w }];
+    let guarded = MatchArm { pattern: a, body: one, guard: cond }
+    let plain = MatchArm { pattern: c, body: two }
+    let missing = [guarded, plain];
+    let partial = b.compile_match(num(), missing.as_slice(), .domains = variants.as_slice()).unwrap();
+    let p = b.body.plan_of(partial).unwrap();
+    std.panic.assert(not p.is_exhaustive);
+    std.panic.assert(b.body.validate_plan(p));
+    std.panic.assert_eq(b.body.decisions.get(p.root_decision.as(usize)).unwrap().witness, w);
+
+    let covered = [guarded, plain, MatchArm { pattern: a, body: two }, MatchArm { pattern: wild, body: one }];
+    let full = b.compile_match(num(), covered.as_slice(), .domains = variants.as_slice()).unwrap();
+    let plan = b.body.plan_of(full).unwrap();
+    std.panic.assert(plan.is_exhaustive);
+    std.panic.assert(not b.body.arms.get(plan.arms.end_usize() - 1usize).unwrap().reachable);
+    var switches = 0usize;
+    for i in plan.nodes.start_usize()..plan.nodes.end_usize() {
+        if b.body.decisions.get(i).unwrap().kind == DecisionKind.switch_tag {
+            switches += 1usize;
+        }
+    }
+    std.panic.assert_eq(switches, 1usize);
+    let expr = b.match_expr(one, full, num()).unwrap();
+    let result = b.finish(expr).unwrap();
+    std.panic.assert_eq(result.root, expr);
+}
+
+test transactions_restore_all_rows {
+    var b = BodyIrBuilder<>.new(owner());
+    let value = b.push_expr(RawOp.LIT_I64, 42u64, num());
+    let start = b.checkpoint();
+    let original_size = b.body.estimated_bytes();
+    std.panic.assert(not b.body.has_envs_allocated());
+    std.panic.assert_eq(b.body.env_bytes(), 0usize);
+    let l =
+        b
+            .push_local(LocalMeta { name: SymId.EMPTY, ty: open_ty(), is_mutable: false, is_comptime: false, is_param: true, is_env_param: true })
+            .unwrap();
+    b.push_env_param(RuntimeEnvParam { local: l, hole_index: 1u16, by_pointer: true, ty: TermId.TY_U8 }).unwrap();
+    let reads = b.local_read(l).unwrap();
+    std.panic.assert_eq(b.body.ty_of(value), num());
+    std.panic.assert_eq(b.body.ty_of(reads), open_ty());
+    std.panic.assert_eq(b.body.env_bytes(), 8usize);
+    let checkpoint = b.checkpoint();
+    let size = b.body.estimated_bytes();
+    let subst = [open_ty(), num()];
+    let plans = [RuntimeDelivery { target_hole: 0u16, source: .from_env_param(0u16) }];
+    let slot = b.install_witness(implementation(), subst.as_slice(), plans.as_slice()).unwrap();
+    let record = b.body.witness_of(slot).unwrap();
+    std.panic.assert_eq(record.impl_subst.len, 4u32);
+    std.panic.assert_eq(record.env_deliveries.len, 1u32);
+    let args = [reads, value];
+    let call = b.call_witness(slot, args.as_slice(), num()).unwrap();
+    let ptr = b.body.ref;
+    let witness_view = BodyExprView<.body = ptr> { id: call }
+    std
+        .panic
+        .assert(
+            witness_view match {
+                .call_witness(id) => id == slot,
+                _ => false,
+            },
+        );
+    let range = b.push_exprs(args.as_slice()).unwrap();
+    var contracts = BodyContracts.EMPTY;
+    contracts.requires_exprs = range;
+    contracts.decreases_expr = value;
+    b.set_contracts(contracts).unwrap();
+    let no = b.push_pattern(RawPatOp.LIT_INLINE, pack_sub(0u8, 0u32));
+    let yes = b.push_pattern(RawPatOp.LIT_INLINE, pack_sub(0u8, 1u32));
+    let both = [no, yes];
+    let choice = b.or_pattern(both.as_slice()).unwrap();
+    let members = [choice];
+    let tuple = b.tuple_pattern(members.as_slice()).unwrap();
+    let bind = b.bind_pattern(l, tuple).unwrap();
+    let arms = [MatchArm { pattern: bind, body: value }];
+    let pre = b.checkpoint();
+    let exhausted = b.compile_match(num(), arms.as_slice(), .fuel = 2usize) match {
+        error e => e == BodyErr.DecisionBudgetExceeded,
+        _! => false,
+    }
+    std.panic.assert(exhausted);
+    std.panic.assert(b.checkpoint() == pre);
+    let plan_id = b.compile_match(num(), arms.as_slice()).unwrap();
+    let plan = b.body.plan_of(plan_id).unwrap();
+    std.panic.assert(plan.is_exhaustive);
+    std.panic.assert_eq(b.body.decisions.get(plan.root_decision.as(usize)).unwrap().path.len, 1u32);
+    var invalid = plan;
+    invalid.root_decision = u32.MAX;
+    std.panic.assert(not b.body.validate_plan(invalid));
+    let branch = b.match_expr(value, plan_id, num()).unwrap();
+    let _ = b.push_expr(RawOp.LOOP, branch.raw_u32().as(u64), num());
+    std.panic.assert(b.body.flags.has_loops);
+    std.panic.assert(b.body.estimated_bytes() > size);
+    b.rollback(checkpoint);
+    std.panic.assert(b.checkpoint() == checkpoint);
+    std.panic.assert_eq(b.body.estimated_bytes(), size);
+    b.rollback(start);
+    std.panic.assert(b.checkpoint() == start);
+    std.panic.assert_eq(b.body.estimated_bytes(), original_size);
+    std.panic.assert(not b.body.has_envs_allocated());
+}
+
+test arena_builder_and_view {
+    var arena = ArenaAllocator<>.new();
+    var b = BodyIrBuilder<.A = ArenaAllocator<>, .allocator = arena.ref>.new(owner());
+    let first = b.push_expr(RawOp.LIT_I64, 12u64, num()).unwrap();
+    let second = b.push_expr(RawOp.LIT_I64, 9u64, num()).unwrap();
+    let add = b.binary(RawOp.INT_ADD, first, second, num()) match {
+        id! => id,
+        error _ => std.panic.panic("binary failed"),
+    }
+    let wild = b.push_pattern(RawPatOp.WILD, 0u64).unwrap();
+    let arms = [MatchArm { pattern: wild, body: add }];
+    let plan = b.compile_match(num(), arms.as_slice()) match {
+        id! => id,
+        error _ => std.panic.panic("compile_match failed"),
+    }
+    let root = b.match_expr(add, plan, num()) match {
+        id! => id,
+        error _ => std.panic.panic("match_expr failed"),
+    }
+    let body = b.finish(root).unwrap();
+    var pool = SemanticPool<.A = ArenaAllocator<>, .allocator = arena.ref>.try_new().unwrap();
+    var text = String<>.new();
+    dump_body_ir(body.ref, pool.ref, text.ref) match {
+        _! => {},
+        error _ => std.panic.panic("arena dump failed"),
+    }
+    std.panic.assert(text.as_str().contains("(children 0 1)"));
+    var out = Words { words: Vec<u32>.new() }
+    body.write_words(out.ref) match {
+        _! => {},
+        error _ => std.panic.panic("arena wire export failed"),
+    }
+    std.panic.assert_eq(body.word_count(), out.words.len());
+    let view = BodyExprView<.body = body.ref, .A = ArenaAllocator<>, .allocator = arena.ref> { id: add }
+    std
+        .panic
+        .assert(
+            view match {
+                .arithmetic(x) => x.op == RawOp.INT_ADD and x.low() == first.raw_u32() and x.high() == second.raw_u32(),
+                _ => false,
+            },
+        );
+}
+
+test refused_second_reservation_keeps_all_lengths {
+    -- A fixed-size slot fits the first span reserve but not the hot block.
+    var pool = PoolAllocator<Array<u64, 8>>.new();
+    var b = BodyIrBuilder<.A = PoolAllocator<Array<u64, 8>>, .allocator = pool.ref>.new(owner());
+    let before = b.checkpoint();
+    let failed = b.body.try_push_expr(RawOp.LOOP, 0u64, open_ty(), ItemRelSpan.SYNTHETIC) match {
+        error e => e == AllocErr.InvalidLayout,
+        _! => false,
+    }
+    std.panic.assert(failed);
+    std.panic.assert(b.body.spans.capacity() > 0usize);
+    std.panic.assert(not b.body.has_envs_allocated());
+    std.panic.assert(before == b.checkpoint());
+    let refused = b.try_push_pattern(RawPatOp.WILD, 0u64, ItemRelSpan.SYNTHETIC) match {
+        error e => e == AllocErr.InvalidLayout,
+        _! => false,
+    }
+    std.panic.assert(refused);
+    std.panic.assert(b.body.patterns.spans.capacity() > 0usize);
+    std.panic.assert(before == b.checkpoint());
+}
+
+struct Words {
+    words: Vec<u32>,
+}
+
+impl BodyWordSink for Words {
+    assoc Err: Type = BodyErr;
+
+    fn put(*self, word: u32) -> !BodyErr void {
+        self.words.push(word);
+    }
+
+    fn put_term(*self, term: TermId) -> !BodyErr void {
+        self.put(10_000u32 + term.raw_u32())
+    }
+
+    fn put_decl(*self, decl: DeclId) -> !BodyErr void {
+        self.put(20_000u32 + decl.raw_u32())
+    }
+
+    fn put_env(*self, env: RuntimeEnvId) -> !BodyErr void {
+        self.put(30_000u32 + env.raw_u32())
+    }
+}
+
+test word_layout_and_relocations {
+    var b = BodyIrBuilder<>.new(owner());
+    let inputs = [open_ty()];
+    let slot = b.install_witness(implementation(), inputs.as_slice(), Slice<RuntimeDelivery>.empty()).unwrap();
+    let t = b.push_expr(RawOp.LIT_TERM, TermId.VAL_UNIT.raw_u32().as(u64), num());
+    let args = [t];
+    let root = b.call_witness(slot, args.as_slice(), open_ty()).unwrap();
+    let body = b.finish(root).unwrap();
+    var out = Words { words: Vec<u32>.new() }
+    body.write_words(out.ref).unwrap();
+    let words = out.words.as_slice();
+    std.panic.assert_eq(words.len(), body.word_count());
+    std.panic.assert_eq(words[0usize].*, 0x42495234u32);
+    std.panic.assert_eq(words[1usize].*, 20_001u32);
+    std.panic.assert_eq(words[2usize].*, root.raw_u32());
+    std.panic.assert_eq(words[6usize].*, 2u32);
+    std.panic.assert_eq(words[7usize].*, 2u32);
+    std.panic.assert_eq(words[33usize].*, RawOp.CALL_TRAIT_WITNESS.raw.as(u32));
+    std.panic.assert_eq(words[34usize].*, TermId.VAL_UNIT.raw_u32() + 10_000u32);
+    std.panic.assert_eq(words[38usize].*, TermId.TY_I32.raw_u32() + 10_000u32);
+    std.panic.assert_eq(words[41usize].*, 30_002u32);
+    std.panic.assert_eq(words[46usize].*, TermId.TY_U8.raw_u32() + 10_000u32);
+    std.panic.assert_eq(words[47usize].*, 30_002u32);
+    std.panic.assert_eq(words[51usize].*, 20_001u32);
+}
+
+test dump_is_deterministic {
+    var pool = SemanticPool<>.new();
+    var b = BodyIrBuilder<>.new(owner());
+    let i = b.push_expr(RawOp.LIT_I64, 12u64, num());
+    let j = b.binary(RawOp.INT_ADD, i, i, num()).unwrap();
+    let wild = b.push_pattern(RawPatOp.WILD, 0u64);
+    let arms = [MatchArm { pattern: wild, body: j }];
+    let plan = b.compile_match(num(), arms.as_slice()).unwrap();
+    let m = b.match_expr(i, plan, num()).unwrap();
+    let slot = b.push_witness(implementation()).unwrap();
+    let args = [m];
+    let root = b.call_witness(slot, args.as_slice(), open_ty()).unwrap();
+    let body = b.finish(root).unwrap();
+    var a = String<>.new();
+    var c = String<>.new();
+    dump_body_ir(body.ref, pool.ref, a.ref) match {
+        _! => {},
+        error _ => std.panic.panic("first dump failed"),
+    }
+    dump_body_ir(body.ref, pool.ref, c.ref) match {
+        _! => {},
+        error _ => std.panic.panic("second dump failed"),
+    }
+    let text = a.as_str();
+    std.panic.assert_eq(text, c.as_str());
+    std.panic.assert(text.contains("(body-ir"));
+    std.panic.assert(text.contains("(witness 0 (trait 3)"));
+    std.panic.assert(text.contains("(children 0 0)"));
+    std.panic.assert(text.contains("(leaf_arm 0"));
+    std.panic.assert(text.contains("(root 3)"));
+}
+
+test stable_tag_is_remembered_across_different_projection_orders {
+    var b = BodyIrBuilder<>.new(owner());
+    let one = b.push_expr(RawOp.LIT_I64, 1u64, num());
+    let wild = b.push_pattern(RawPatOp.WILD, 0u64);
+    let yes = b.push_pattern(RawPatOp.LIT_INLINE, pack_sub(0u8, 1u32));
+    let a = b.variant_pattern(owner(), 0u32, Slice<PatId>.empty()).unwrap();
+    let c = b.variant_pattern(owner(), 1u32, Slice<PatId>.empty()).unwrap();
+    let first = [wild, a];
+    let next = [yes, a];
+    let last = [wild, c];
+    let rows =
+        [
+            MatchArm { pattern: b.tuple_pattern(first.as_slice()).unwrap(), body: one },
+            MatchArm { pattern: b.tuple_pattern(next.as_slice()).unwrap(), body: one },
+            MatchArm { pattern: b.tuple_pattern(last.as_slice()).unwrap(), body: one },
+        ];
+    let slot = b.push_witness(implementation()).unwrap();
+    let domain = [VariantDomain { decl: owner(), tag_count: 2u32, witness: slot }];
+    let index = b.compile_match(num(), rows.as_slice(), .domains = domain.as_slice()).unwrap();
+    let plan = b.body.plan_of(index).unwrap();
+    std.panic.assert(plan.is_exhaustive);
+    std.panic.assert(not b.body.arms.get(1usize).unwrap().reachable);
+    var stable_switches = 0usize;
+    for i in plan.nodes.start_usize()..plan.nodes.end_usize() {
+        if b.body.decisions.get(i).unwrap().kind == DecisionKind.switch_tag {
+            stable_switches += 1usize;
+        }
+    }
+    std.panic.assert_eq(stable_switches, 1usize);
+    let unstable = [VariantDomain { decl: owner(), tag_count: 2u32, witness: slot, stable: false }];
+    let other = b.compile_match(num(), rows.as_slice(), .domains = unstable.as_slice()).unwrap();
+    let retry = b.body.plan_of(other).unwrap();
+    std.panic.assert(not retry.is_exhaustive);
+    std.panic.assert(b.body.arms.get(retry.arms.start_usize() + 1usize).unwrap().reachable);
+}
+
+test typed_packets_validate_ids_and_relocate_cold_references {
+    var b = BodyIrBuilder<>.new(owner());
+    let value = b.push_expr(RawOp.LIT_I64, 5u64, num());
+    let before = b.checkpoint();
+    let invalid = [BodyOperand.expr(ExprId.new(9u32).unwrap())];
+    std.panic.assert(b.packet_expr(RawOp.IF, .expr(value), invalid.as_slice(), num()) matches error BodyErr.InvalidExpression);
+    std.panic.assert(b.checkpoint() == before);
+    let args = [BodyOperand.decl(owner()), BodyOperand.word(0u32), BodyOperand.ty(open_ty()), BodyOperand.word(1u32), BodyOperand.expr(value)];
+    let request = b.packet_expr(RawOp.EFFECT_REQUEST, .word(1u32), args.as_slice(), num()).unwrap();
+    let pattern = [BodyOperand.word(1u32), BodyOperand.pat(b.push_pattern(RawPatOp.WILD, 0u64))];
+    let _ = b.packet_pattern(RawPatOp.RECORD, .decl(owner()), pattern.as_slice()).unwrap();
+    let body = b.finish(request).unwrap();
+    std.panic.assert(body.flags.has_capturing_effect);
+    let view = BodyExprView<.body = body.ref> { id: request }
+    std
+        .panic
+        .assert(
+            view match {
+                .effect_op(x) => x.low() == 1u32 and x.high() == 0u32,
+                _ => false,
+            },
+        );
+    var sink = Words { words: Vec<u32>.new() }
+    body.write_words(sink.ref).unwrap();
+    let words = sink.words.as_slice();
+    std.panic.assert_eq(words[44usize].*, 20_001u32);
+    std.panic.assert_eq(words[46usize].*, TermId.TY_U8.raw_u32() + 10_000u32);
+    std.panic.assert_eq(words[47usize].*, 30_002u32);
+    std.panic.assert_eq(words.len(), body.word_count());
 }

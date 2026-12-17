@@ -1,0 +1,127 @@
+{-
+    Typed operands for the variable-width packets in chapter 03.
+    No packet descriptors survive publication. A TypeRef contributes
+    exactly two words and all other operands contribute one.
+-}
+use body_ids.{ExprId, LocalIdx, MatchPlanIdx, PatId, RawOp, RawPatOp, WitnessIdx}
+use builder.{BodyErr, BodyIrBuilder, pack2, room}
+use luna_base.{DeclId, ExtraSlice, ItemRelSpan, SymId}
+use luna_pool.{TermId, TypeRef}
+use std.mem.{Allocator, DecideAllocErr}
+use std.prelude.*;
+
+pub enum BodyOperand {
+    word(u32),
+    absent,
+    symbol(SymId),
+    decl(DeclId),
+    term(TermId),
+    ty(TypeRef),
+    expr(ExprId),
+    pat(PatId),
+    local(LocalIdx),
+    witness(WitnessIdx),
+    plan(MatchPlanIdx),
+}
+
+derive Clone, Copy, Eq, Debug for BodyOperand;
+
+impl BodyOperand {
+    fn low(self) -> u32 {
+        self match {
+            .word(i) => i,
+            .absent => u32.MAX,
+            .symbol(i) => i.raw_u32(),
+            .decl(i) => i.raw_u32(),
+            .term(i) => i.raw_u32(),
+            .ty(t) => t.core.raw_u32(),
+            .expr(i) => i.raw_u32(),
+            .pat(i) => i.raw_u32(),
+            .local(i) => i.raw_u32(),
+            .witness(i) => i.raw_u32(),
+            .plan(i) => i.raw_u32(),
+        }
+    }
+}
+
+impl:operands BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn check_operand(*self, operand: BodyOperand) -> !BodyErr void {
+        operand match {
+            .expr(i) => return error BodyErr.InvalidExpression while i.index() >= self.body.expr_count(),
+            .pat(i) => return error BodyErr.InvalidPattern while i.index() >= self.body.pat_count(),
+            .local(i) => return error BodyErr.InvalidLocal while i.index() >= self.body.locals.len(),
+            .witness(i) => return error BodyErr.InvalidWitness while i.index() >= self.body.witnesses.len(),
+            .plan(i) => return error BodyErr.InvalidPlan while i.index() >= self.body.match_plans.len(),
+            _ => {},
+        }
+    }
+
+    fn packet_range(*self, head: BodyOperand, start: usize, items: Slice<BodyOperand>) -> !BodyErr ExtraSlice {
+        return error BodyErr.InvalidWireData while head matches .ty(_);
+        self.check_operand(head)!;
+        var count = items.len();
+        for i in 0usize..items.len() {
+            let operand = items[i].*;
+            self.check_operand(operand)!;
+            if operand is .ty(_) do {
+                count += 1usize;
+            }
+        }
+        room(start, count)
+    }
+
+    fn append_packet(*self, target: *Vec<u32, .A = A, .allocator = alloc>, items: Slice<BodyOperand>) -> !DecideAllocErr(alloc) void {
+        for i in 0usize..items.len() {
+            let operand = items[i].*;
+            target.push(operand.low())!;
+            if operand is .ty(t) do {
+                target.push(t.env.raw_u32())!;
+            }
+        }
+    }
+
+    pub fn packet_expr(
+        *self,
+        op: RawOp,
+        head: BodyOperand,
+        items: Slice<BodyOperand>,
+        ty: TypeRef,
+        .span: ItemRelSpan = ItemRelSpan.SYNTHETIC,
+    ) -> !DecideAllocErr(alloc) !BodyErr ExprId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and kill(self.body.state_view(), .heap)
+                and read(items, .heap)
+                and write(.heap)
+                and system(),
+    {
+        let range = self.packet_range(head, self.body.extra.len(), items)!;
+        self.body.extra.reserve(range.len_usize())!;
+        let id = self.body.push_expr(op, pack2(head.low(), range.start), ty, span)!;
+        self.append_packet(self.body.extra, items)!;
+        id
+    }
+
+    pub fn packet_pattern(
+        *self,
+        op: RawPatOp,
+        head: BodyOperand,
+        items: Slice<BodyOperand>,
+        .span: ItemRelSpan = ItemRelSpan.SYNTHETIC,
+    ) -> !DecideAllocErr(alloc) !BodyErr PatId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and kill(self.body.state_view(), .heap)
+                and read(items, .heap)
+                and write(.heap)
+                and system(),
+    {
+        let range = self.packet_range(head, self.body.patterns.extra.len(), items)!;
+        self.body.patterns.extra.reserve(range.len_usize())!;
+        let id = self.push_pattern(op, pack2(head.low(), range.start), .span = span)!;
+        self.append_packet(self.body.patterns.extra, items)!;
+        id
+    }
+}

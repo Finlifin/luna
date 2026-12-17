@@ -1,0 +1,202 @@
+{-
+    Specialize the selected column. Switches store their complete dispatch
+    table, so lowering performs one stable tag observation per decision.
+    Leaf and failure continuations are shared within this plan.
+-}
+use body_ids.RawPatOp;
+use builder.{BodyErr, pack2, room}
+use luna_base.ExtraSlice;
+use match_plan.{DecisionIdx, DecisionKind, DecisionNode}
+use matrix.{Matrix, Observation, Probe, Row}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
+    fn emit(*self, node: DecisionNode) -> ![AllocErr, BodyErr] DecisionIdx {
+        let nodes = self.body.*.decisions;
+        for i in self.base.*..nodes.len() {
+            if nodes.get(i).unwrap() == node {
+                return DecisionIdx.new(i).unwrap();
+            }
+        }
+        let id? = DecisionIdx.new(nodes.len()) else { return error BodyErr.IndexOverflow; }
+        nodes.try_push(node)!;
+        id
+    }
+
+    fn same_column(*self, a: Probe, b: Probe) -> bool {
+        return false while not a.stable
+            or not b.stable
+            or b.choice
+            or a.kind != b.kind
+            or a.domain != b.domain
+            or a.witness != b.witness
+            or a.path.len != b.path.len;
+        if a.kind == DecisionKind.test_literal {
+            let p? = a.pattern else { return false; }
+            let q? = b.pattern else { return false; }
+            return false while self.body.*.pat_op(p) != self.body.*.pat_op(q);
+        }
+        let words = self.body.*.extra;
+        for i in 0usize..a.path.len_usize() {
+            return false while words.get(a.path.start_usize() + i) != words.get(b.path.start_usize() + i);
+        }
+        true
+    }
+
+    fn branch(*self, rows: Slice<Row>, column: Probe, key: ?u64, depth: usize) -> ![AllocErr, BodyErr] DecisionIdx {
+        var selected = Vec<Row, .A = A, .allocator = alloc>.new();
+        for i in 0usize..rows.len() {
+            var row = rows[i].*;
+            if row.head is index? do {
+                let probe = self.probes.get(index).unwrap();
+                if i == 0usize or self.same_column(column, probe) {
+                    if key != probe.value {
+                        continue;
+                    }
+                    row.head = probe.next;
+                }
+            }
+            selected.try_push(row)!;
+        }
+        if not column.stable {
+            return self.compile(selected.as_slice(), depth + 1usize);
+        }
+        self.known.try_push(Observation { column: column, key: key })!;
+        let child = self.compile(selected.as_slice(), depth + 1usize)!;
+        let _ = self.known.pop();
+        child
+    }
+
+    fn dispatch(*self, rows: Slice<Row>, column: Probe, depth: usize) -> ![AllocErr, BodyErr] DecisionIdx {
+        var cases = Vec<Probe, .A = A, .allocator = alloc>.new();
+        var targets = Vec<DecisionIdx, .A = A, .allocator = alloc>.new();
+
+        -- Rows may reach the same projection in different orders. Include
+        -- keys hidden beyond another column or disjunction, and propagate
+        -- this observation through all subsequent specializations.
+        for i in 0usize..self.known.len() {
+            let prior = self.known.get(i).unwrap();
+            if self.same_column(column, prior.column) {
+                return self.branch(rows, column, prior.key, depth);
+            }
+        }
+        let limit = if column.stable { self.probes.len() } else { 0usize }
+        for i in 0usize..(limit + 1usize) {
+            let probe = if i == 0usize { column } else { self.probes.get(i - 1usize).unwrap() }
+            if i != 0usize and not self.same_column(column, probe) {
+                continue;
+            }
+            var duplicate = false;
+            for j in 0usize..cases.len() {
+                if cases.get(j).unwrap().value == probe.value {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if duplicate {
+                continue;
+            }
+            let target = self.branch(rows, column, probe.value, depth)!;
+            cases.try_push(probe)!;
+            targets.try_push(target)!;
+        }
+        var fallback: ?DecisionIdx = null;
+        if column.count == 0u32 or cases.len() != column.count.as(usize) {
+            fallback = self.branch(rows, column, null, depth)!;
+        }
+        if column.kind == DecisionKind.switch_tag {
+            let words = self.body.*.extra;
+            let table = room(words.len(), cases.len() * 2usize)!;
+            for i in 0usize..cases.len() {
+                words.try_push(cases.get(i).unwrap().value.as(u32))!;
+                words.try_push(targets.get(i).unwrap().index().as(u32))!;
+            }
+            return self
+                .emit(
+                    DecisionNode {
+                        kind: .switch_tag,
+                        path: column.path,
+                        pattern: column.pattern,
+                        value: pack2(table.start, table.len),
+                        no: fallback,
+                        witness: column.witness,
+                    },
+                );
+        }
+        var n = cases.len();
+        while n > 0usize {
+            n -= 1usize;
+            let probe = cases.get(n).unwrap();
+            fallback =
+                self
+                    .emit(
+                        DecisionNode {
+                            kind: .test_literal,
+                            path: probe.path,
+                            pattern: probe.pattern,
+                            value: probe.value,
+                            yes: targets.get(n).unwrap(),
+                            no: fallback,
+                        },
+                    )!;
+        }
+        fallback.unwrap()
+    }
+
+    fn compile(*self, rows: Slice<Row>, depth: usize) -> ![AllocErr, BodyErr] DecisionIdx {
+        self.burn(depth)!;
+        if rows.is_empty() {
+            self.exhaustive.* = false;
+            return self.emit(DecisionNode { kind: .fail });
+        }
+        let first = rows[0usize].*;
+        let index? = first.head else {
+            let arm = self.body.*.arms.get_ref(first.arm.as(usize)).unwrap();
+            arm.reachable.* = true;
+            return self.emit(DecisionNode { kind: .leaf_arm, value: first.arm.as(u64) });
+        }
+
+        -- Expand alternatives only when they reach the head of a row.
+        for i in 0usize..rows.len() {
+            let cell? = rows[i].head.* else { break; }
+            let p = self.probes.get(cell).unwrap();
+            if p.choice {
+                var expanded = Vec<Row, .A = A, .allocator = alloc>.new();
+                for j in 0usize..rows.len() {
+                    let row = rows[j].*;
+                    if j == i {
+                        expanded.try_push(Row { arm: row.arm, head: p.next })!;
+                        expanded.try_push(Row { arm: row.arm, head: p.alternative })!;
+                    } else {
+                        expanded.try_push(row)!;
+                    }
+                }
+                return self.compile(expanded.as_slice(), depth + 1usize);
+            }
+        }
+        let probe = self.probes.get(index).unwrap();
+        if probe.kind == DecisionKind.switch_tag or probe.kind == DecisionKind.test_literal {
+            return self.dispatch(rows, probe, depth);
+        }
+        var next = Vec<Row, .A = A, .allocator = alloc>.new();
+        next.try_push(Row { arm: first.arm, head: probe.next })!;
+        for i in 1usize..rows.len() {
+            next.try_push(rows[i].*)!;
+        }
+        let yes = self.compile(next.as_slice(), depth + 1usize)!;
+        var no: ?DecisionIdx = null;
+        if probe.kind == DecisionKind.guard {
+            var start = 1usize;
+
+            -- Arm guards run after the alternative has committed.
+            if probe.pattern.is_none() {
+                while start < rows.len() and rows[start].arm.* == first.arm {
+                    start += 1usize;
+                }
+            }
+            no = self.compile(rows.subslice_from(start).unwrap(), depth + 1usize)!;
+        }
+        self.emit(DecisionNode { kind: probe.kind, pattern: probe.pattern, path: probe.path, value: probe.value, yes: yes, no: no })
+    }
+}

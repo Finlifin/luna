@@ -1,0 +1,177 @@
+{-
+    Encode typed expression edges in the chapter 03 layouts. The checked
+    convenience methods only link earlier rows. Raw op construction remains
+    available for the reflection, code and spec instruction families.
+-}
+use body_ids.{ExprId, LocalIdx, MatchPlanIdx, RawOp, WitnessIdx}
+use builder.{BodyErr, BodyIrBuilder, pack2, room}
+use luna_base.ItemRelSpan;
+use luna_pool.TypeRef;
+use std.mem.{Allocator, DecideAllocErr}
+use std.prelude.*;
+
+impl:expr_builder BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn local_read(*self, local: LocalIdx, .span: ItemRelSpan = ItemRelSpan.SYNTHETIC) -> !DecideAllocErr(alloc) !BodyErr ExprId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and kill(self.body.state_view(), .heap)
+                and read(.heap)
+                and write(.heap)
+                and system(),
+    {
+        let meta? = self.body.locals.get(local.index()) else { return error BodyErr.InvalidLocal; }
+        self.body.push_expr(RawOp.LOCAL_READ, local.raw_u32().as(u64), meta.ty, span)!
+    }
+
+    pub fn binary(
+        *self,
+        op: RawOp,
+        left: ExprId,
+        right: ExprId,
+        ty: TypeRef,
+        .span: ItemRelSpan = ItemRelSpan.SYNTHETIC,
+    ) -> !DecideAllocErr(alloc) !BodyErr ExprId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and kill(self.body.state_view(), .heap)
+                and read(.heap)
+                and write(.heap)
+                and system(),
+    {
+        let allowed = op.raw match {
+            64u8..=74u8
+            or 76u8..=87u8
+            or 89u8
+            or 90u8
+            or 92u8
+            or 93u8
+            or 104u8
+            or 111u8
+            or 117u8
+            or 127u8..=134u8
+            or 136u8
+            or 150u8
+            or 151u8
+            or 158u8 => true,
+            _ => false,
+        }
+        return error BodyErr.InvalidExpression while not allowed or left.index() >= self.body.expr_count() or right.index() >= self.body.expr_count();
+        self.body.push_expr(op, pack2(left.raw_u32(), right.raw_u32()), ty, span)!
+    }
+
+    fn expr_list(*self, op: RawOp, key: u32, args: Slice<ExprId>, ty: TypeRef, span: ItemRelSpan) -> !DecideAllocErr(alloc) !BodyErr ExprId {
+        let range = room(self.body.extra.len(), args.len().saturating_add(1usize))!;
+        for i in 0usize..args.len() {
+            return error BodyErr.InvalidExpression while args[i].*.index() >= self.body.expr_count();
+        }
+        self.body.extra.reserve(range.len_usize())!;
+        let id = self.body.push_expr(op, pack2(key, range.start), ty, span)!;
+        self.body.extra.push(args.len().as(u32))!;
+        for i in 0usize..args.len() {
+            self.body.extra.push(args[i].*.raw_u32())!;
+        }
+        id
+    }
+
+    pub fn block(
+        *self,
+        stmts: Slice<ExprId>,
+        result: ?ExprId,
+        ty: TypeRef,
+        .span: ItemRelSpan = ItemRelSpan.SYNTHETIC,
+    ) -> !DecideAllocErr(alloc) !BodyErr ExprId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and kill(self.body.state_view(), .heap)
+                and read(stmts, .heap)
+                and write(.heap)
+                and system(),
+    {
+        var key = u32.MAX;
+        if result is e? do {
+            return error BodyErr.InvalidExpression while e.index() >= self.body.expr_count();
+            key = e.raw_u32();
+        }
+        self.expr_list(RawOp.BLOCK, key, stmts, ty, span)
+    }
+
+    pub fn call(
+        *self,
+        callee: ExprId,
+        args: Slice<ExprId>,
+        ty: TypeRef,
+        .span: ItemRelSpan = ItemRelSpan.SYNTHETIC,
+    ) -> !DecideAllocErr(alloc) !BodyErr ExprId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and kill(self.body.state_view(), .heap)
+                and read(args, .heap)
+                and write(.heap)
+                and system(),
+    {
+        return error BodyErr.InvalidExpression while callee.index() >= self.body.expr_count();
+        self.expr_list(RawOp.CALL_SIMPLE, callee.raw_u32(), args, ty, span)
+    }
+
+    pub fn call_witness(
+        *self,
+        slot: WitnessIdx,
+        args: Slice<ExprId>,
+        ty: TypeRef,
+        .span: ItemRelSpan = ItemRelSpan.SYNTHETIC,
+    ) -> !DecideAllocErr(alloc) !BodyErr ExprId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and kill(self.body.state_view(), .heap)
+                and read(args, .heap)
+                and write(.heap)
+                and system(),
+    {
+        return error BodyErr.InvalidWitness while self.body.witness_of(slot).is_none();
+        self.expr_list(RawOp.CALL_TRAIT_WITNESS, slot.raw_u32(), args, ty, span)
+    }
+
+    pub fn match_expr(
+        *self,
+        value: ExprId,
+        plan: MatchPlanIdx,
+        ty: TypeRef,
+        .span: ItemRelSpan = ItemRelSpan.SYNTHETIC,
+    ) -> !DecideAllocErr(alloc) !BodyErr ExprId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and kill(self.body.state_view(), .heap)
+                and read(.heap)
+                and write(.heap)
+                and system(),
+    {
+        let record? = self.body.plan_of(plan) else { return error BodyErr.InvalidPlan; }
+        return error BodyErr.InvalidExpression while self.body.ty_of(value) != record.scrutinee_ty;
+        let range = room(self.body.extra.len(), 2usize + 3usize * record.arms.len_usize())!;
+        self.body.extra.reserve(range.len_usize())!;
+        let id = self.body.push_expr(RawOp.MATCH, pack2(value.raw_u32(), range.start), ty, span)!;
+        self.body.extra.push(plan.raw_u32())!;
+        self.body.extra.push(record.arms.len)!;
+        for i in record.arms.start_usize()..record.arms.end_usize() {
+            let arm = self.body.arms.get(i).unwrap();
+            self.body.extra.push(arm.pattern.raw_u32())!;
+            self
+                .body
+                .extra
+                .push(
+                    arm.guard match {
+                        g? => g.raw_u32(),
+                        null => u32.MAX,
+                    },
+                )!;
+            self.body.extra.push(arm.body.raw_u32())!;
+        }
+        id
+    }
+}

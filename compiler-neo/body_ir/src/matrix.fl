@@ -1,0 +1,317 @@
+{-
+    The matrix is temporary. A row points into an immutable list of tests.
+    Disjunctions share their continuation. Specialization partitions rows
+    in source order and drops a tested column only when it is stable.
+    A view without a stability proof may observe a different tag on retry.
+-}
+use body.{BodyIr, CompactMatchPlan}
+use body_ids.{MatchPlanIdx, PatId, RawPatOp, WitnessIdx}
+use builder.{BodyErr, BodyIrBuilder, pack2, room}
+use luna_base.{ExtraSlice, deliver_domain_alloc}
+use luna_pool.TypeRef;
+use match_plan.{DecisionIdx, DecisionKind, DecisionNode, MatchArm, VariantDomain}
+use std.mem.{AllocErr, Allocator, DecideAllocErr}
+use std.prelude.*;
+
+struct Probe {
+    kind: DecisionKind,
+    path: ExtraSlice,
+    pattern: ?PatId = null,
+    value: u64 = 0u64,
+    next: ?usize = null,
+    alternative: ?usize = null,
+    choice: bool = false,
+    witness: ?WitnessIdx = null,
+    stable: bool = true,
+    domain: u32 = 0u32,
+    count: u32 = 0u32,
+}
+
+derive Clone, Copy for Probe;
+
+struct Observation {
+    column: Probe,
+    key: ?u64,
+}
+
+derive Clone, Copy for Observation;
+
+struct Row {
+    arm: u32,
+    head: ?usize,
+}
+
+derive Clone, Copy for Row;
+
+struct Matrix where A :- Allocator, quote alloc: lift *A {
+    body: *BodyIr<.A = A, .allocator = alloc>,
+    probes: Vec<Probe, .A = A, .allocator = alloc>,
+    domains: Slice<VariantDomain>,
+    known: Vec<Observation, .A = A, .allocator = alloc>,
+    base: usize,
+    fuel: usize,
+    exhaustive: bool,
+
+    impl use @specialize.specialize;
+}
+
+impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
+    fn burn(*self, depth: usize) -> !BodyErr void {
+        return error BodyErr.DecisionBudgetExceeded while depth > 256usize or self.fuel.* == 0usize;
+        self.fuel.* -= 1usize;
+    }
+
+    fn cons(*self, probe: Probe) -> !AllocErr usize {
+        let index = self.probes.len();
+        self.probes.try_push(probe)!;
+        index
+    }
+
+    fn descend(*self, path: ExtraSlice, field: u32) -> ![AllocErr, BodyErr] ExtraSlice {
+        let words = self.body.*.extra;
+        let range = room(words.len(), path.len_usize() + 1usize)!;
+        words.try_reserve(range.len_usize())!;
+        for i in path.start_usize()..path.end_usize() {
+            let word = words.get(i).unwrap();
+            words.try_push(word)!;
+        }
+        words.try_push(field)!;
+        range
+    }
+
+    fn word(*self, offset: usize) -> !BodyErr u32 {
+        let word? = self.body.*.patterns.extra.get(offset) else { return error BodyErr.InvalidPattern; }
+        word
+    }
+
+    fn lower(*self, raw: u32, limit: usize, path: ExtraSlice, tail: ?usize, depth: usize) -> ![AllocErr, BodyErr] ?usize {
+        self.burn(depth)!;
+        let idx = raw.as(usize);
+        return error BodyErr.InvalidPattern while idx >= limit;
+        let pat = PatId.new(raw).unwrap();
+        let op = self.body.*.pat_op(pat).unwrap();
+        let data = self.body.*.pat_data(pat).unwrap();
+        let lo = data'bitvec[0..32].as(u32);
+        let hi = data'bitvec[32..64].as(u32);
+        var probe = Probe { kind: .test_literal, path: path, pattern: pat, value: data, next: tail }
+        when {
+            op == RawPatOp.WILD or op == RawPatOp.UNIT => return tail,
+            op == RawPatOp.GUARD => {
+                return error BodyErr.InvalidExpression while hi.as(usize) >= self.body.*.expr_count();
+                probe.kind = .guard;
+                probe.value = hi.as(u64);
+                let guard = self.cons(probe)!;
+                return self.lower(lo, idx, path, guard, depth + 1usize);
+            },
+            op == RawPatOp.BINDING or op == RawPatOp.OBSERVE => {
+                return error BodyErr.InvalidLocal while lo.as(usize) >= self.body.*.locals.len();
+                probe.kind = .bind_and_jump;
+                probe.value = lo.as(u64);
+                let bind = self.cons(probe)!;
+                return self.lower(hi, idx, path, bind, depth + 1usize);
+            },
+            op == RawPatOp.OR => {
+                return error BodyErr.InvalidPattern while lo == 0u32;
+                var i = lo.as(usize);
+                var branch: ?usize = null;
+                while i != 0usize {
+                    i -= 1usize;
+                    let item = self.word(hi.as(usize) + i)!;
+                    let entry = self.lower(item, idx, path, tail, depth + 1usize)!;
+                    if i + 1usize == lo.as(usize) {
+                        branch = entry;
+                    } else {
+                        probe.choice = true;
+                        probe.next = entry;
+                        probe.alternative = branch;
+                        branch = self.cons(probe)!;
+                    }
+                }
+                return branch;
+            },
+            op == RawPatOp.OPTIONAL_ABSENT or op == RawPatOp.OPTIONAL_PRESENT or op == RawPatOp.ERROR_RESULT => {
+                probe.kind = .switch_tag;
+                probe.domain = u32.MAX;
+                probe.count = if op == RawPatOp.ERROR_RESULT { 0u32 } else { 2u32 }
+                probe.value = if op == RawPatOp.ERROR_RESULT { hi.as(u64) } else { (op == RawPatOp.OPTIONAL_PRESENT).select(1u64, 0u64) }
+                if op != RawPatOp.OPTIONAL_ABSENT {
+                    let inner = self.descend(path, 0u32)!;
+                    probe.next = self.lower(lo, idx, inner, tail, depth + 1usize)!;
+                }
+            },
+            op == RawPatOp.LIT_INLINE => {
+                if lo == 0u32 {
+                    return error BodyErr.InvalidPattern while hi > 1u32;
+                    probe.count = 2u32;
+                }
+            },
+            op == RawPatOp.LIT_TERM or op == RawPatOp.LIT_PENDING => {},
+            op == RawPatOp.THEN => {
+                let value = self.word(hi.as(usize))!;
+                let next = self.word(hi.as(usize) + 1usize)!;
+                return error BodyErr.InvalidExpression while value.as(usize) >= self.body.*.expr_count();
+                probe.kind = .bind_and_jump;
+                probe.value = value.as(u64);
+                let projected = self.descend(path, u32.MAX)!;
+                let subject = self.descend(projected, value)!;
+                probe.next = self.lower(next, idx, subject, tail, depth + 1usize)!;
+                let step = self.cons(probe)!;
+                return self.lower(lo, idx, path, step, depth + 1usize);
+            },
+            op == RawPatOp.REMAP or op == RawPatOp.CODE_EVIDENCE => {
+                let remap = op == RawPatOp.REMAP;
+                let n = if remap { self.word(hi.as(usize))! } else { lo }
+                let first = hi.as(usize) + remap.select(1usize, 0usize);
+                for i in 0usize..n.as(usize) {
+                    let pos = first + i * remap.select(2usize, 3usize);
+                    let from = self.word(pos)!;
+                    let to = self.word(pos + 1usize)!;
+                    return error BodyErr.InvalidLocal while from.as(usize) >= self.body.*.locals.len()
+                        or (remap and to.as(usize) >= self.body.*.locals.len());
+                    if not remap {
+                        let _ = self.word(pos + 2usize)!;
+                    }
+                }
+                probe.kind = .bind_and_jump;
+                if remap {
+                    let step = self.cons(probe)!;
+                    return self.lower(lo, idx, path, step, depth + 1usize);
+                }
+            },
+            else => {
+                let variant = op == RawPatOp.VARIANT or op == RawPatOp.VARIANT_UNIT;
+                let named = op == RawPatOp.ANON_RECORD;
+                let nominal = op == RawPatOp.NOMINAL_TYPE or op == RawPatOp.NORMAL_FORM;
+                var pos = hi.as(usize);
+                var count = lo.as(usize);
+                var tag = hi;
+                when {
+                    op == RawPatOp.VARIANT_UNIT => count = 0usize,
+                    op == RawPatOp.VARIANT => {
+                        tag = self.word(pos)!;
+                        count = self.word(pos + 1usize)!.as(usize);
+                        pos += 2usize;
+                    },
+                    op == RawPatOp.RECORD or nominal => {
+                        count = self.word(pos)!.as(usize);
+                        pos += 1usize;
+                    },
+                    op == RawPatOp.TUPLE or op == RawPatOp.TYPE_TUPLE or named => {},
+                    else => return error BodyErr.InvalidPattern,
+                }
+                while count > 0usize {
+                    count -= 1usize;
+                    let offset = pos + count * named.select(2usize, 1usize);
+                    let field = if named { self.word(offset)! } else { count.as(u32) }
+                    let inner = self.word(offset + named.select(1usize, 0usize))!;
+                    let child = self.descend(path, field)!;
+                    probe.next = self.lower(inner, idx, child, probe.next, depth + 1usize)!;
+                }
+                if variant {
+                    probe.kind = .switch_tag;
+                    probe.value = tag.as(u64);
+                    probe.domain = lo;
+                    let domains = self.domains.*;
+                    for i in 0usize..domains.len() {
+                        let d = domains[i].*;
+                        if d.decl.raw_u32() == lo {
+                            return error BodyErr.InvalidPattern while d.tag_count != 0u32 and tag >= d.tag_count;
+                            probe.count = d.tag_count;
+                            probe.witness = d.witness;
+                            probe.stable = d.stable;
+                        }
+                    }
+                } else {
+                    return probe.next while not nominal;
+                    probe.value = lo.as(u64);
+                }
+            },
+        }
+        self.cons(probe)!
+    }
+}
+
+impl:matrix BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn try_compile(*self, subject: TypeRef, arms: Slice<MatchArm>, domains: Slice<VariantDomain>, fuel: usize) -> ![AllocErr, BodyErr] MatchPlanIdx {
+        let slot = room(self.body.match_plans.len(), 1usize)!;
+        let range = room(self.body.arms.len(), arms.len())!;
+        let base = self.body.decisions.len();
+        var matrix = Matrix<A, alloc> {
+            body: self.body,
+            probes: Vec<Probe, .A = A, .allocator = alloc>.new(),
+            domains: domains,
+            known: Vec<Observation, .A = A, .allocator = alloc>.new(),
+            base: base,
+            fuel: fuel,
+            exhaustive: true,
+        }
+        var rows = Vec<Row, .A = A, .allocator = alloc>.new();
+        for i in 0usize..domains.len() {
+            let domain = domains[i].*;
+            if domain.witness is w? do {
+                return error BodyErr.InvalidWitness while self.body.witness_of(w).is_none();
+            }
+            for j in 0usize..i {
+                return error BodyErr.InvalidPattern while domains[j].decl.* == domain.decl;
+            }
+        }
+        for i in 0usize..arms.len() {
+            var arm = arms[i].*;
+            arm.reachable = false;
+            return error BodyErr.InvalidExpression while arm.body.index() >= self.body.expr_count();
+            var tail: ?usize = null;
+            if arm.guard is guard? do {
+                return error BodyErr.InvalidExpression while guard.index() >= self.body.expr_count();
+                tail = matrix.cons(Probe { kind: .guard, path: ExtraSlice.EMPTY, value: guard.raw_u32().as(u64) })!;
+            }
+            let head = matrix.lower(arm.pattern.raw_u32(), self.body.pat_count(), ExtraSlice.EMPTY, tail, 0usize)!;
+            rows.try_push(Row { arm: range.start + i.as(u32), head: head })!;
+            self.body.arms.try_push(arm)!;
+        }
+        let root = matrix.compile(rows.as_slice(), 0usize)!;
+        let plan = CompactMatchPlan {
+            scrutinee_ty: subject,
+            root_decision: root.index().as(u32),
+            nodes: room(base, self.body.decisions.len() - base)!,
+            arms: range,
+            is_exhaustive: matrix.exhaustive,
+        }
+        return error BodyErr.InvalidPlan while not self.body.validate_plan(plan);
+        self.body.match_plans.try_push(plan)!;
+        MatchPlanIdx.new(slot.start).unwrap()
+    }
+
+    fn try_compile_checked(
+        *self,
+        subject: TypeRef,
+        arms: Slice<MatchArm>,
+        domains: Slice<VariantDomain>,
+        fuel: usize,
+    ) -> ![AllocErr, BodyErr] MatchPlanIdx {
+        let mark = self.checkpoint();
+        let result = self.try_compile(subject, arms, domains, fuel);
+        result match {
+            _! => {},
+            error _ => self.rollback(mark),
+        }
+        result
+    }
+
+    pub fn compile_match(
+        *self,
+        subject: TypeRef,
+        arms: Slice<MatchArm>,
+        .domains: Slice<VariantDomain> = Slice<VariantDomain>.empty(),
+        .fuel: usize = 1_000_000usize,
+    ) -> !DecideAllocErr(alloc) !BodyErr MatchPlanIdx
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and kill(self.body.state_view(), .heap)
+                and read(arms, domains, .heap)
+                and write(.heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(BodyErr, self.try_compile_checked(subject, arms, domains, fuel))
+    }
+}

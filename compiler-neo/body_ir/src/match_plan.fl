@@ -1,0 +1,54 @@
+{-
+    Decisions are postordered in a body-local table. Switches carry
+    (tag, target) pairs in extra. Paths are field indices starting at
+    the scrutinee. Each successful leaf names exactly one source arm.
+-}
+use body_ids.{ExprId, PatId, WitnessIdx}
+use index_vec.Idx;
+use luna_base.{DeclId, ExtraSlice}
+use std.prelude.*;
+
+pub struct DecisionSlot {}
+
+pub typealias DecisionIdx = Idx<DecisionSlot>;
+
+pub enum DecisionKind {
+    switch_tag,
+    test_literal,
+    guard,
+    bind_and_jump,
+    leaf_arm,
+    fail,
+}
+
+derive Clone, Copy, Eq, Debug for DecisionKind;
+
+pub struct DecisionNode {
+    pub kind: DecisionKind,
+    pub pattern: ?PatId = null,
+    pub path: ExtraSlice = ExtraSlice.EMPTY,
+    pub value: u64 = 0u64,
+    pub yes: ?DecisionIdx = null,
+    pub no: ?DecisionIdx = null,
+    pub witness: ?WitnessIdx = null,
+}
+
+derive Clone, Copy, Eq, Debug for DecisionNode;
+
+pub struct MatchArm {
+    pub pattern: PatId,
+    pub body: ExprId,
+    pub guard: ?ExprId = null,
+    pub reachable: bool = false,
+}
+
+derive Clone, Copy, Eq, Debug for MatchArm;
+
+pub struct VariantDomain {
+    pub decl: DeclId,
+    pub tag_count: u32,
+    pub witness: ?WitnessIdx = null,
+    pub stable: bool = true,
+}
+
+derive Clone, Copy, Eq, Debug for VariantDomain;

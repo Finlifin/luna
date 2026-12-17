@@ -1,0 +1,369 @@
+{-
+    A topological S-expression. Each definition appears once. Child edges
+    refer to earlier expression or pattern IDs, so shared subexpressions
+    never cause exponential output. Keep the raw words alongside named
+    fields for image-level diagnostics and unrecognized instructions.
+-}
+use body.{BodyIr, RuntimeDelivery, WitnessKind}
+use body_ids.{ExprId, RawOp}
+use builtin.fmt.{ByteWriter, Display}
+use luna_base.ExtraSlice;
+use luna_pool.SemanticPool;
+use match_plan.{DecisionIdx, DecisionKind}
+use pretty_print.{Doc, Docs, LayoutErr}
+use std.fmt.format_into;
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.prelude.*;
+
+pub struct BodyIrDisplay
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    text: String<.A = A, .allocator = allocator>,
+}
+
+impl Display for BodyIrDisplay<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        output.write_str(self.text.as_str())
+    }
+}
+
+struct Print where A :- Allocator, quote alloc: lift *A {
+    docs: Docs<.A = A, .allocator = alloc>,
+    sections: Vec<Doc, .A = A, .allocator = alloc>,
+    items: Vec<Doc, .A = A, .allocator = alloc>,
+    line: String<.A = A, .allocator = alloc>,
+    body: *BodyIr<.A = A, .allocator = alloc>,
+}
+
+fn expr_id(id: ?ExprId) -> u32 =
+    id match {
+        x? => x.raw_u32(),
+        null => u32.MAX,
+    }
+fn decision_id(id: ?DecisionIdx) -> u32 =
+    id match {
+        x? => x.index().as(u32),
+        null => u32.MAX,
+    }
+
+impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
+    fn begin(*self, name: str) -> !DecideAllocErr(alloc) void {
+        self.items.clear();
+        self.items.push(self.docs.text(name)!)!;
+    }
+
+    fn flush(*self) -> !DecideAllocErr(alloc) void {
+        self.line.push_str(")")!;
+        let item = self.docs.text(self.line.as_str())!;
+        self.items.push(item)!;
+        self.line.clear();
+    }
+
+    fn finish(*self) -> !DecideAllocErr(alloc) void {
+        let section = self.docs.sexpr(self.items.as_slice())!;
+        self.sections.push(section)!;
+    }
+
+    fn interval(*self, label: str, r: ExtraSlice) -> !DecideAllocErr(alloc) void {
+        format_into(self.line, " ({} {} {})", label, r.start, r.len)
+    }
+
+    fn header(*self) -> !DecideAllocErr(alloc) void {
+        let body = self.body.*;
+        self.sections.push(self.docs.text("body-ir")!)!;
+        self.begin("header")!;
+        format_into(self.line, "(owner {}", body.owner.*.raw_u32())!;
+        self.flush()!;
+        format_into(self.line, "(root {}", expr_id(body.root.*))!;
+        self.flush()!;
+        format_into(self.line, "(flags {}", body.flags.*'bitvec.as(u8))!;
+        self.flush()!;
+        format_into(self.line, "(params {} {}", body.param_count.*, body.env_param_count.*)!;
+        self.flush()!;
+        self.finish()!;
+        self.begin("contracts")!;
+        self.line.push_str("(extra")!;
+        let c = body.contracts.*;
+        self.interval("requires", c.requires_exprs)!;
+        self.interval("ensures", c.ensures_exprs)!;
+        self.interval("outcomes", c.outcomes_exprs)!;
+        self.flush()!;
+        if c.decreases_expr is e? do {
+            format_into(self.line, "(decreases {}", e.raw_u32())!;
+            self.flush()!;
+        }
+        self.finish()
+    }
+
+    fn source(*self, delivery: RuntimeDelivery) -> !DecideAllocErr(alloc) void {
+        let source = delivery.source;
+        format_into(self.line, " ({} ", source'tag_name)!;
+        source match {
+            .omitted_default_global => self.line.push_str(")")!,
+            .from_env_param(i) => format_into(self.line, "{})", i)!,
+            .from_local_addr(i) or .from_local_value(i) => format_into(self.line, "{})", i)!,
+            .from_global_static(id) => format_into(self.line, "{})", id.raw_u32())!,
+        }
+    }
+
+    fn locals_and_witnesses(*self) -> !DecideAllocErr(alloc) void {
+        let body = self.body.*;
+        self.begin("locals")!;
+        for i in 0usize..body.locals.len() {
+            let l = body.locals.get(i).unwrap();
+            format_into(self.line, "(local {} (name {}) (type {} {})", i, l.name.raw_u32(), l.ty.core.raw_u32(), l.ty.env.raw_u32())!;
+            if l.is_mutable {
+                self.line.push_str(" mutable")!;
+            }
+            if l.is_comptime {
+                self.line.push_str(" comptime")!;
+            }
+            if l.is_param {
+                self.line.push_str(" param")!;
+            }
+            if l.is_env_param {
+                self.line.push_str(" env-param")!;
+            }
+            self.flush()!;
+        }
+        self.finish()!;
+        self.begin("env-params")!;
+        for i in 0usize..body.env_params.len() {
+            let p = body.env_params.get(i).unwrap();
+            format_into(self.line, "(param {} (local {}) (hole {}) (type {})", i, p.local.raw_u32(), p.hole_index, p.ty.raw_u32())!;
+            if p.by_pointer {
+                self.line.push_str(" by-pointer")!;
+            }
+            self.flush()!;
+        }
+        self.finish()!;
+        self.begin("deliveries")!;
+        for i in 0usize..body.deliveries.len() {
+            let d = body.deliveries.get(i).unwrap();
+            format_into(self.line, "(delivery {} (hole {})", i, d.target_hole)!;
+            self.source(d)!;
+            self.flush()!;
+        }
+        self.finish()!;
+        self.begin("witnesses")!;
+        for i in 0usize..body.witnesses.len() {
+            let w = body.witnesses.get(i).unwrap();
+            format_into(self.line, "(witness {} (trait {}) {}", i, w.trait_decl.raw_u32(), w.phase'tag_name)!;
+            let kind = w.kind;
+            let id = kind match {
+                .frozen_impl(d) or .mounted_named_impl(d) => d.raw_u32(),
+                .caller_assumption(j) or .local_impl(j) => j,
+                .builtin_canonical(j) => j.as(u32),
+            }
+            format_into(self.line, " ({} {}) (subject {} {})", kind'tag_name, id, w.subject.core.raw_u32(), w.subject.env.raw_u32())!;
+            self.interval("impl-subst", w.impl_subst)!;
+            self.interval("env-deliveries", w.env_deliveries)!;
+            self.flush()!;
+        }
+        self.finish()
+    }
+
+    fn edges(*self, op: RawOp, lo: u32, hi: u32) -> !DecideAllocErr(alloc) void {
+        let words = self.body.*.extra;
+        let start = hi.as(usize);
+        op.raw match {
+            13u8 => format_into(self.line, " (local {})", lo)!,
+            18u8
+            or 21u8..=23u8
+            or 25u8
+            or 31u8
+            or 37u8..=39u8
+            or 56u8
+            or 63u8
+            or 75u8
+            or 88u8
+            or 100u8
+            or 103u8
+            or 154u8 => format_into(self.line, " (child {})", lo)!,
+            20u8 or 91u8 or 101u8 or 107u8 or 118u8..=121u8 or 142u8 or 144u8 or 146u8 => format_into(self.line, " (child {})", hi)!,
+            28u8 or 30u8 or 34u8 => format_into(self.line, " (local {}) (child {})", lo, hi)!,
+            32u8 => {
+                let yes = words.get(start).unwrap_or(u32.MAX);
+                let no = words.get(start + 1usize).unwrap_or(u32.MAX);
+                format_into(self.line, " (condition {}) (then {}) (else {})", lo, yes, no)!;
+            },
+            33u8 => format_into(self.line, " (scrutinee {}) (plan {})", lo, words.get(start).unwrap_or(u32.MAX))!,
+            26u8 or 27u8 or 40u8 or 41u8 or 155u8 => {
+                when {
+                    op == RawOp.CALL_TRAIT_WITNESS => format_into(self.line, " (witness {})", lo)!,
+                    op == RawOp.CALL_SIMPLE or op == RawOp.CALL => format_into(self.line, " (callee {})", lo)!,
+                    lo != u32.MAX => format_into(self.line, " (result {})", lo)!,
+                    else => {},
+                }
+                let count = words.get(start).unwrap_or(0u32).as(usize);
+                self.line.push_str(" (children")!;
+                for j in 0usize..count {
+                    let pos = if op == RawOp.CALL { start + 4usize + j * 2usize } else { start + 1usize + j }
+                    let child? = words.get(pos) else { break; }
+                    format_into(self.line, " {}", child)!;
+                }
+                self.line.push_str(")")!;
+            },
+            64u8..=74u8
+            or 76u8..=87u8
+            or 89u8
+            or 90u8
+            or 92u8
+            or 93u8
+            or 104u8
+            or 111u8
+            or 117u8
+            or 127u8..=134u8
+            or 136u8
+            or 150u8
+            or 151u8
+            or 158u8 => format_into(self.line, " (children {} {})", lo, hi)!,
+            _ => {},
+        }
+    }
+
+    fn expressions(*self, pool: *SemanticPool<.A = P, .allocator = pa>) -> !DecideAllocErr(alloc) void where P :- Allocator, quote pa: lift *P {
+        let body = self.body.*;
+        self.begin("exprs")!;
+        for i in 0usize..body.expr_count() {
+            let id = ExprId.new(i.as(u32)).unwrap();
+            let ty = body.ty_of(id).unwrap();
+            let op = body.op_of(id).unwrap();
+            let data = body.raw_data_of(id).unwrap();
+            let lo = data'bitvec[0..32].as(u32);
+            let hi = data'bitvec[32..64].as(u32);
+            let span = body.spans.get(i).unwrap();
+            format_into(self.line, "({} {} (type {} {}", op.name(), i, ty.core.raw_u32(), ty.env.raw_u32())!;
+            if pool.contains(ty.core) {
+                format_into(self.line, " (tag {})", pool.tag_of(ty.core).raw)!;
+            }
+            format_into(self.line, ") (span {} {}) (data {} {})", span.rel_start, span.rel_len, lo, hi)!;
+            self.edges(op, lo, hi)!;
+            self.flush()!;
+        }
+        self.finish()
+    }
+
+    fn patterns(*self) -> !DecideAllocErr(alloc) void {
+        let body = self.body.*;
+        self.begin("patterns")!;
+        for i in 0usize..body.pat_count() {
+            let op = body.patterns.hot.col_get(.op, i).unwrap();
+            let data = body.patterns.hot.col_get(.data, i).unwrap();
+            let span = body.patterns.spans.get(i).unwrap();
+            format_into(self.line, "({} {} (span {} {})", op.name(), i, span.rel_start, span.rel_len)!;
+            format_into(self.line, " (data {} {})", data'bitvec[0..32].as(u32), data'bitvec[32..64].as(u32))!;
+            self.flush()!;
+        }
+        self.finish()!;
+        self.begin("match-plans")!;
+        for i in 0usize..body.match_plans.len() {
+            let p = body.match_plans.get(i).unwrap();
+            format_into(self.line, "(plan {} (type {} {})", i, p.scrutinee_ty.core.raw_u32(), p.scrutinee_ty.env.raw_u32())!;
+            format_into(self.line, " (root {}) (exhaustive {})", p.root_decision, p.is_exhaustive)!;
+            self.interval("nodes", p.nodes)!;
+            self.interval("arms", p.arms)!;
+            self.flush()!;
+        }
+        self.finish()!;
+        self.begin("arms")!;
+        for i in 0usize..body.arms.len() {
+            let arm = body.arms.get(i).unwrap();
+            format_into(self.line, "(arm {} (pattern {}) (body {})", i, arm.pattern.raw_u32(), arm.body.raw_u32())!;
+            if arm.guard is g? do {
+                format_into(self.line, " (guard {})", g.raw_u32())!;
+            }
+            if arm.reachable {
+                self.line.push_str(" reachable")!;
+            }
+            self.flush()!;
+        }
+        self.finish()!;
+        self.begin("decisions")!;
+        for i in 0usize..body.decisions.len() {
+            let node = body.decisions.get(i).unwrap();
+            format_into(self.line, "({} {} (value {})", node.kind'tag_name, i, node.value)!;
+            self.interval("path", node.path)!;
+            if node.pattern is p? do {
+                format_into(self.line, " (pattern {})", p.raw_u32())!;
+            }
+            if node.witness is w? do {
+                format_into(self.line, " (witness {})", w.raw_u32())!;
+            }
+            if node.yes.is_some() {
+                format_into(self.line, " (yes {})", decision_id(node.yes))!;
+            }
+            if node.no.is_some() {
+                format_into(self.line, " (no {})", decision_id(node.no))!;
+            }
+            if node.kind == DecisionKind.switch_tag {
+                let offset = node.value'bitvec[0..32].as(usize);
+                let count = node.value'bitvec[32..64].as(usize) / 2usize;
+                for j in 0usize..count {
+                    let pos = offset + j * 2usize;
+                    format_into(self.line, " (case {} {})", body.extra.get(pos).unwrap(), body.extra.get(pos + 1usize).unwrap())!;
+                }
+            }
+            self.flush()!;
+        }
+        self.finish()
+    }
+
+    fn words(*self, name: str, data: Slice<u32>) -> !DecideAllocErr(alloc) void {
+        self.begin(name)!;
+        for i in 0usize..data.len() {
+            format_into(self.line, "{}", data[i].*)!;
+            self.items.push(self.docs.text(self.line.as_str())!)!;
+            self.line.clear();
+        }
+        self.finish()
+    }
+}
+
+pub fn render_body_ir(
+    body: *BodyIr<.A = A, .allocator = alloc>,
+    pool: *SemanticPool<.A = P, .allocator = pa>,
+    .width: usize = 100usize,
+) -> !DecideAllocErr(alloc) !LayoutErr BodyIrDisplay<.A = A, .allocator = alloc>
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    P :- Allocator,
+    quote pa: lift *P,
+{
+    var printer = Print<A, alloc> {
+        docs: Docs<.A = A, .allocator = alloc>.new(),
+        sections: Vec<Doc, .A = A, .allocator = alloc>.new(),
+        items: Vec<Doc, .A = A, .allocator = alloc>.new(),
+        line: String<.A = A, .allocator = alloc>.new(),
+        body: body,
+    }
+    printer.header()!;
+    printer.locals_and_witnesses()!;
+    printer.expressions(pool)!;
+    printer.patterns()!;
+    printer.words("extra", body.extra_slice())!;
+    printer.words("pat-extra", body.pat_extra_slice())!;
+    let all = printer.docs.sexpr(printer.sections.as_slice())!;
+    let result = printer.docs.render(all, width)!;
+    BodyIrDisplay<.A = A, .allocator = alloc> { text: result }
+}
+
+pub fn dump_body_ir(
+    body: *BodyIr<.A = A, .allocator = alloc>,
+    pool: *SemanticPool<.A = P, .allocator = pa>,
+    out: *W,
+) -> !DecideAllocErr(alloc) !LayoutErr !W.as(ByteWriter).Err void
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    P :- Allocator,
+    quote pa: lift *P,
+    W :- ByteWriter,
+{
+    let display = render_body_ir(body, pool)!;
+    display.as(Display).fmt(out)!
+}
