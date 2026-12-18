@@ -9817,22 +9817,49 @@ fn collect_sig_outcome_guarantees(
                                     | OwnedExprKind::SelfValue
                             );
                             if is_bare_param {
-                                SignatureGuarantee::Kill(slot)
-                            } else if storage_depth(
-                                exec,
-                                pt,
-                                file,
-                                ae,
-                                params,
-                                domains,
-                                &mut Vec::new(),
-                            ) == Some(StorageDepth::Direct)
-                            {
-                                SignatureGuarantee::KillAllocation(slot)
+                                SignatureGuarantee::Kill(slot).encode(out);
                             } else {
-                                SignatureGuarantee::KillInterior(slot)
+                                let kill_prefix = match &file.expr(inner).kind {
+                                    OwnedExprKind::Application(head, _) => {
+                                        if let OwnedExprKind::Projection(recv, _) =
+                                            &file.expr(*head).kind
+                                        {
+                                            sig_param_path(exec, pt, file, *recv, params, domains)
+                                                .filter(|(s, _)| *s == slot)
+                                                .map(|(_, p)| p)
+                                                .unwrap_or_default()
+                                        } else {
+                                            SmallVec::new()
+                                        }
+                                    }
+                                    _ => sig_param_path(exec, pt, file, inner, params, domains)
+                                        .filter(|(s, _)| *s == slot)
+                                        .map(|(_, p)| p)
+                                        .unwrap_or_default(),
+                                };
+                                let is_direct_alloc = storage_depth(
+                                    exec,
+                                    pt,
+                                    file,
+                                    ae,
+                                    params,
+                                    domains,
+                                    &mut Vec::new(),
+                                ) == Some(StorageDepth::Direct);
+                                if kill_prefix.is_empty() {
+                                    if is_direct_alloc {
+                                        SignatureGuarantee::KillAllocation(slot).encode(out);
+                                    } else {
+                                        SignatureGuarantee::KillInterior(slot).encode(out);
+                                    }
+                                } else if is_direct_alloc {
+                                    SignatureGuarantee::KillAllocationPath(slot, &kill_prefix)
+                                        .encode(out);
+                                } else {
+                                    SignatureGuarantee::KillInteriorPath(slot, &kill_prefix)
+                                        .encode(out);
+                                }
                             }
-                            .encode(out);
                             *has_kill = true;
                         }
                     }

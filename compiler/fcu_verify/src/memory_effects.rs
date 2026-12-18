@@ -3275,8 +3275,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 let base = self.param_name(entry.slot);
                 if entry.field_or_target == FootprintEntry::WHOLE_SLOT {
                     base
-                } else if entry.field_or_target == INTERIOR_SUBVIEW_FIELD {
-                    format!("{base}.buffer()")
+                } else if entry.field_or_target.is_interior() {
+                    let prefix = entry.field_or_target.interior_prefix();
+                    if prefix == Projection::Whole {
+                        format!("{base}.buffer()")
+                    } else {
+                        format!("{}.buffer()", self.format_param_view(entry.slot, &prefix))
+                    }
                 } else {
                     self.format_param_view(entry.slot, &entry.field_or_target)
                 }
@@ -3751,7 +3756,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         // (Issue 0032).
         let is_indirect_mem = dep.indirect_deref
             || field_or_target.is_deref_value()
-            || field_or_target == INTERIOR_SUBVIEW_FIELD;
+            || field_or_target.is_interior();
         if is_indirect_mem {
             match kind {
                 FootprintKind::Read => {
@@ -5431,16 +5436,23 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             // container via pointer (`bp.* = Box.new(...)`, `vp.* = Vec.new()`,
                             // `ap.* = Arena.new()`, or generic `p.* = v`) drops and frees the
                             // old heap buffer; bump `interior_generation` & `rebind_generation`
-                            // AND record `FootprintKind::Kill(INTERIOR_SUBVIEW_FIELD)` so callers
+                            // AND record `FootprintKind::Kill(write_kill_proj)` so callers
                             // of `fn replace_box(pb: *Box<i32>)` / `fn replace<T>(p: *T, v: T)`
                             // invalidate active interior views (`E7302`)!
+                            let write_kill_proj = if !dep.loaded_ptr
+                                && !matches!(dep.field, Projection::DerefPath(_))
+                            {
+                                dep.field.with_interior()
+                            } else {
+                                INTERIOR_SUBVIEW_FIELD
+                            };
                             state.bump_interior_generation(dep.node, expr);
                             state.bump_rebind_generation(dep.node, expr);
                             self.record_access_for_dep_with_field(
                                 state,
                                 dep,
                                 FootprintKind::Kill,
-                                INTERIOR_SUBVIEW_FIELD,
+                                write_kill_proj.clone(),
                                 expr,
                                 None,
                             );
@@ -5449,7 +5461,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                     kind: FootprintKind::Kill,
                                     root_kind: FootprintRootKind::Param,
                                     slot: p_idx,
-                                    field_or_target: INTERIOR_SUBVIEW_FIELD,
+                                    field_or_target: write_kill_proj,
                                 };
                                 if !self.write_ptr_param_kills.contains(&entry) {
                                     self.write_ptr_param_kills.push(entry);
@@ -9436,20 +9448,30 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 );
                             }
                             if fp.kind == FootprintKind::Kill {
-                                let is_interior = fp.field_or_target == INTERIOR_SUBVIEW_FIELD;
+                                let is_interior = fp.field_or_target.is_interior();
                                 if is_interior {
                                     let is_direct = adep.interior_generation.is_none()
                                         && !adep.indirect_deref
                                         && SignatureGuarantee::decode(guarantees).any(|g| {
-                                            matches!(g, SignatureGuarantee::KillAllocation(slot) if slot == fp.slot)
+                                            matches!(
+                                                g,
+                                                SignatureGuarantee::KillAllocation(slot)
+                                                    | SignatureGuarantee::KillAllocationPath(slot, _)
+                                                    if slot == fp.slot
+                                            )
                                         })
                                         && !SignatureGuarantee::decode(guarantees).any(|g| {
-                                            matches!(g, SignatureGuarantee::KillInterior(_) | SignatureGuarantee::Kill(_))
+                                            matches!(
+                                                g,
+                                                SignatureGuarantee::KillInterior(_)
+                                                    | SignatureGuarantee::KillInteriorPath(_, _)
+                                                    | SignatureGuarantee::Kill(_)
+                                            )
                                         });
                                     let kill_proj = if !adep.loaded_ptr
                                         && !matches!(adep.field, Projection::DerefPath(_))
                                     {
-                                        adep.field.clone()
+                                        adep.field.project(&fp.field_or_target.interior_prefix())
                                     } else {
                                         Projection::Whole
                                     };
@@ -10321,18 +10343,21 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             // A direct slot reborrow from inline storage has no buffer
                             // generation of its own. Never erase a generation already
                             // carried by the input, including one borrowed from a container.
+                            let is_direct_inline_root = addr_root_local.is_some_and(|l| {
+                                state.local_nodes.get(l.index()) == Some(&adep.node)
+                            }) || state.nodes.get(adep.node.0 as usize).is_some_and(|n| {
+                                matches!(n.origin, ResourceOrigin::Param(_))
+                            });
                             let slot_only = edge.field_index == Projection::Whole
                                 && edge.strength == DepStrength::Alive
                                 && adep.strength == DepStrength::Alive
-                                && adep.field == Projection::Whole
+                                && !matches!(adep.field, Projection::DerefPath(_))
                                 && adep.interior_generation.is_none()
                                 && adep.rebind_generation.is_none()
                                 && !adep.indirect_deref
                                 && !adep.loaded_ptr
                                 && !adep.from_connect
-                                && addr_root_local.is_some_and(|l| {
-                                    state.local_nodes.get(l.index()) == Some(&adep.node)
-                                })
+                                && is_direct_inline_root
                                 && ptr_ty.is_some_and(|ptr| {
                                     is_inline_slot_reborrow(
                                         self.pt,
@@ -10341,6 +10366,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                         &self.view_protocol_traits,
                                     )
                                 });
+                            if slot_only
+                                && let Some(ptr) = ptr_ty
+                                && let semantic_pool::TermData::Pointer(slot_ty) =
+                                    self.pt.fcu.pool.view(ptr)
+                                && type_may_own_drop_resource(self.pt.fcu, slot_ty, 0)
+                                && let Some(node) = state.nodes.get(adep.node.0 as usize)
+                            {
+                                propagated.rebind_generation = Some(node.rebind_generation);
+                            }
                             if !slot_only
                                 && (arg_is_ptr || edge.field_index.is_deref_value())
                                 && edge.field_index != PARAMETRIC_ELEM_PROVENANCE_FIELD
@@ -11537,11 +11571,17 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         }
                         let mut views = Vec::new();
                         let mut all_subview = true;
+                        let is_kill_call = matches!(name, "kill" | "mem_kill_eff");
                         for a in arguments.iter() {
                             if matches!(self.body.expr_view(a.value), ExprView::Local(_)) {
                                 all_subview = false;
                             }
-                            self.collect_spec_view_roots(state, a.value, &mut views);
+                            self.collect_spec_view_roots_inner(
+                                state,
+                                a.value,
+                                is_kill_call,
+                                &mut views,
+                            );
                         }
                         self.push_named_outcome_effect(name, &views, all_subview, out);
                     }
@@ -11575,11 +11615,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         }
                         let mut views = Vec::new();
                         let mut all_subview = true;
+                        let is_kill_call = matches!(name, "kill" | "mem_kill_eff");
                         for a in arguments.iter() {
                             if matches!(self.body.expr_view(a), ExprView::Local(_)) {
                                 all_subview = false;
                             }
-                            self.collect_spec_view_roots(state, a, &mut views);
+                            self.collect_spec_view_roots_inner(state, a, is_kill_call, &mut views);
                         }
                         self.push_named_outcome_effect(name, &views, all_subview, out);
                     }
@@ -11606,7 +11647,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         AtomicMemoryEffectKind::Empty => return,
                     };
                     let mut views = Vec::new();
-                    self.collect_spec_view_roots(state, view, &mut views);
+                    self.collect_spec_view_roots_inner(
+                        state,
+                        view,
+                        fk == FootprintKind::Kill,
+                        &mut views,
+                    );
                     let is_subview = !matches!(self.body.expr_view(view), ExprView::Local(_));
                     let target_slot = if target.is_some() {
                         self.resolve_param_slot(state, target)
@@ -11626,7 +11672,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 && rk == FootprintRootKind::Param
                                 && is_subview
                             {
-                                INTERIOR_SUBVIEW_FIELD
+                                field_idx.with_interior()
                             } else {
                                 field_idx
                             },
@@ -11697,7 +11743,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         root_kind: rk,
                         slot,
                         field_or_target: if rk == FootprintRootKind::Param && kill_is_subview {
-                            INTERIOR_SUBVIEW_FIELD
+                            field_idx.with_interior()
                         } else {
                             field_idx.clone()
                         },
@@ -11973,6 +12019,16 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         expr: ExprId,
         out: &mut Vec<(FootprintRootKind, u32, Projection)>,
     ) {
+        self.collect_spec_view_roots_inner(state, expr, false, out);
+    }
+
+    fn collect_spec_view_roots_inner(
+        &mut self,
+        state: &TwoGraphState,
+        expr: ExprId,
+        preserve_subview_proj: bool,
+        out: &mut Vec<(FootprintRootKind, u32, Projection)>,
+    ) {
         if expr.is_none() || expr.index() >= self.body.node_count() {
             return;
         }
@@ -12015,7 +12071,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
             ExprView::MemViewUnion(views) | ExprView::Tuple(views) => {
                 for v in views.iter() {
-                    self.collect_spec_view_roots(state, v, out);
+                    self.collect_spec_view_roots_inner(state, v, preserve_subview_proj, out);
                 }
             }
             ExprView::CallSimple { callee, .. } | ExprView::Call { callee, .. } => {
@@ -12038,7 +12094,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             }
                         };
                         let start = out.len();
-                        self.collect_spec_view_roots(state, actual, out);
+                        self.collect_spec_view_roots_inner(
+                            state,
+                            actual,
+                            preserve_subview_proj,
+                            out,
+                        );
                         for entry in &mut out[start..] {
                             entry.2 = entry.2.project(&path);
                         }
@@ -12046,36 +12107,41 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     return;
                 }
                 let start = out.len();
+                let keep_receiver_proj = preserve_subview_proj
+                    && self.body.ty(expr).core == TermId::MEMORY_VIEW
+                    && args.len() == 1;
                 for (_, actual) in args {
-                    self.collect_spec_view_roots(state, actual, out);
+                    self.collect_spec_view_roots_inner(state, actual, preserve_subview_proj, out);
                 }
-                for entry in &mut out[start..] {
-                    entry.2 = FootprintEntry::WHOLE_SLOT;
+                if !keep_receiver_proj {
+                    for entry in &mut out[start..] {
+                        entry.2 = FootprintEntry::WHOLE_SLOT;
+                    }
                 }
             }
             ExprView::PtrField { pointer, index, .. }
             | ExprView::PtrAnonField { pointer, index, .. } => {
                 let start = out.len();
-                self.collect_spec_view_roots(state, pointer, out);
+                self.collect_spec_view_roots_inner(state, pointer, preserve_subview_proj, out);
                 for entry in &mut out[start..] {
                     entry.2 = entry.2.project(&Projection::Field(index));
                 }
             }
             ExprView::Field { value, index, .. } | ExprView::AnonField { value, index, .. } => {
                 let start = out.len();
-                self.collect_spec_view_roots(state, value, out);
+                self.collect_spec_view_roots_inner(state, value, preserve_subview_proj, out);
                 for entry in &mut out[start..] {
                     entry.2 = entry.2.project(&Projection::Field(index));
                 }
             }
             ExprView::NamedField { value, .. } | ExprView::ReadPtr(value) => {
-                self.collect_spec_view_roots(state, value, out);
+                self.collect_spec_view_roots_inner(state, value, preserve_subview_proj, out);
             }
             ExprView::MemSpecUnary { operand, .. } => {
-                self.collect_spec_view_roots(state, operand, out);
+                self.collect_spec_view_roots_inner(state, operand, preserve_subview_proj, out);
             }
             ExprView::MemRefCellView { target, .. } => {
-                self.collect_spec_view_roots(state, target, out);
+                self.collect_spec_view_roots_inner(state, target, preserve_subview_proj, out);
             }
             // Variadic view arguments may be elaborated before the
             // contextual MemoryView conversion is available.
@@ -13777,8 +13843,103 @@ fn is_inline_slot_reborrow(
     let mut budget = 256;
     inline_slot_shape(pt, slot, ptr, 0, &mut budget) == Some(false)
         && !type_may_carry_view(pt.fcu, slot, view_traits)
-        && !type_may_own_drop_resource(pt.fcu, slot, 0)
+        && !slot_owns_self_typed_container(pt.fcu, slot)
         && inline_slot_shape(pt, result, ptr, 0, &mut budget) == Some(true)
+}
+
+/// Returns `true` if `slot` transitively references its own type inside any nominal
+/// type argument or field (e.g. recursive containers `struct Node { children: Vec<Node> }`),
+/// which could allow a `&self` method returning `*Slot` to point into an owned heap buffer
+/// rather than the inline slot itself.
+fn slot_owns_self_typed_container(fcu: &fcu::Fcu, slot: TermId) -> bool {
+    fn contains_target(
+        fcu: &fcu::Fcu,
+        ty: TermId,
+        target: TermId,
+        depth: u32,
+        visited: &mut SmallVec<[TermId; 16]>,
+    ) -> bool {
+        if depth > 16 {
+            return true;
+        }
+        if ty == target {
+            return true;
+        }
+        if visited.contains(&ty) {
+            return false;
+        }
+        visited.push(ty);
+        match fcu.pool.view(ty) {
+            semantic_pool::TermData::Optional(inner)
+            | semantic_pool::TermData::Pointer(inner)
+            | semantic_pool::TermData::Lift(inner)
+            | semantic_pool::TermData::Computation { result: inner, .. }
+            | semantic_pool::TermData::TypeCore { body: inner, .. }
+            | semantic_pool::TermData::RefinedTrait { base: inner, .. } => {
+                contains_target(fcu, inner, target, depth + 1, visited)
+            }
+            semantic_pool::TermData::Tuple(elems) => elems
+                .iter()
+                .any(|&e| contains_target(fcu, e, target, depth + 1, visited)),
+            semantic_pool::TermData::Record(fields) => fields
+                .iter()
+                .any(|&(_, fty)| contains_target(fcu, fty, target, depth + 1, visited)),
+            semantic_pool::TermData::Nominal { decl, args } => {
+                if args
+                    .iter()
+                    .any(|&a| contains_target(fcu, a, target, depth + 1, visited))
+                {
+                    return true;
+                }
+                let Some(hdr) = fcu.decls.nominals.get(decl.0) else {
+                    return false;
+                };
+                if !hdr.fields.is_empty() {
+                    let words = fcu.pool.extra_slice(hdr.fields);
+                    for pair in words.chunks_exact(2) {
+                        let fty = TermId(pair[1]);
+                        if contains_target(fcu, fty, target, depth + 1, visited) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    let mut visited = SmallVec::<[TermId; 16]>::new();
+    match fcu.pool.view(slot) {
+        semantic_pool::TermData::Nominal { decl, args } => {
+            if args
+                .iter()
+                .any(|&a| contains_target(fcu, a, slot, 0, &mut visited))
+            {
+                return true;
+            }
+            let Some(hdr) = fcu.decls.nominals.get(decl.0) else {
+                return true;
+            };
+            if !hdr.fields.is_empty() {
+                let words = fcu.pool.extra_slice(hdr.fields);
+                for pair in words.chunks_exact(2) {
+                    let fty = TermId(pair[1]);
+                    if contains_target(fcu, fty, slot, 0, &mut visited) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        semantic_pool::TermData::Tuple(elems) => elems
+            .iter()
+            .any(|&e| contains_target(fcu, e, slot, 0, &mut visited)),
+        semantic_pool::TermData::Record(fields) => fields
+            .iter()
+            .any(|&(_, fty)| contains_target(fcu, fty, slot, 0, &mut visited)),
+        _ => false,
+    }
 }
 
 /// Some(false) means plain inline data, Some(true) also includes at least

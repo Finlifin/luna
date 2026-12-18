@@ -620,6 +620,8 @@ pub enum SignatureGuarantee<'a> {
     Empty,
     KillInterior(u32),
     KillAllocation(u32),
+    KillInteriorPath(u32, &'a [u32]),
+    KillAllocationPath(u32, &'a [u32]),
     ReachNested(u32),
     ReachDeref(u32, &'a [u32]),
     Read(u32, &'a [u32]),
@@ -653,6 +655,16 @@ impl<'a> SignatureGuarantee<'a> {
             Self::KillAllocation(slot) => out.extend([23, slot]),
             Self::ReachNested(slot) => out.extend([24, slot]),
             Self::KillInterior(slot) => out.extend([6, slot]),
+            Self::KillInteriorPath(slot, []) => out.extend([6, slot]),
+            Self::KillAllocationPath(slot, []) => out.extend([23, slot]),
+            Self::KillInteriorPath(slot, path) | Self::KillAllocationPath(slot, path) => {
+                let tag = match self {
+                    Self::KillInteriorPath(..) => 27,
+                    _ => 28,
+                };
+                out.extend([tag, slot, path.len() as u32]);
+                out.extend_from_slice(path);
+            }
             Self::ReachDeref(slot, []) => out.extend([7, slot]),
             Self::Connect(src, dst) => out.extend([12, src, dst]),
             Self::GhostWritable(a) => out.extend([15, a]),
@@ -707,14 +719,16 @@ impl<'a> SignatureGuarantee<'a> {
                         17 => Self::GhostAlignment(slot, *words.split_off_first()?),
                         13 => Self::ReachStatic(slot),
                         14 => Self::ReachSubset(slot, *words.split_off_first()?),
-                        8..=11 => {
+                        8..=11 | 27 | 28 => {
                             let n = *words.split_off_first()? as usize;
                             let path = words.split_off(..n)?;
                             match tag {
                                 8 => Self::Reach(slot, path),
                                 9 => Self::Read(slot, path),
                                 10 => Self::Write(slot, path),
-                                _ => Self::ReachDeref(slot, path),
+                                11 => Self::ReachDeref(slot, path),
+                                27 => Self::KillInteriorPath(slot, path),
+                                _ => Self::KillAllocationPath(slot, path),
                             }
                         }
                         _ => return None,

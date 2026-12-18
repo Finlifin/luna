@@ -987,3 +987,194 @@ impl Queue {
         same_bad.error_count
     );
 }
+
+#[test]
+fn issue_0386_projected_kill_and_rwlock_guard_push_soundness() {
+    let dir = fresh_temp_dir("issue-0386-projected-kill");
+    let sysroot = repo_root().join("library");
+    let fresh_cache = dir.join("cache");
+    fs::create_dir_all(&fresh_cache).unwrap();
+
+    // 1. Projected kill through helper method call (both private and `pub` boundary):
+    //    `append` declares `kill(self.items.buffer(), .heap)`, which is disjoint from `self.gate`.
+    let repro_ok_src = r#"use std.prelude.*;
+use std.sync.Mutex;
+
+pub struct Queue {
+    gate: Mutex<u8>,
+    items: Vec<u32>,
+}
+
+impl Queue {
+    fn append(*self, value: u32)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.items.buffer(), .heap) and system(),
+    {
+        self.items.push(value);
+    }
+
+    pub fn append_pub(*self, value: u32)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.items.buffer(), .heap) and system(),
+    {
+        self.items.push(value);
+    }
+
+    pub fn send(*self, value: u32)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.items.buffer(), .heap) and system(),
+    {
+        let guard = self.gate.lock();
+        self.append(value);
+        self.append_pub(value);
+    }
+}
+"#;
+    let repro_path = dir.join("repro_ok.fl");
+    fs::write(&repro_path, repro_ok_src).unwrap();
+    for label in ["cold", "warm"] {
+        let rep = check_path_fcu(&repro_path, &sysroot, &fresh_cache, 1).expect("repro check");
+        assert_eq!(
+            rep.error_count,
+            0,
+            "Issue 0386 repro ({label}) must accept projected kill through call, got:\n{}",
+            rep.diagnostics.join("\n")
+        );
+    }
+
+    // 2. Pushing to a Vec inside an inline RwLock via its write guard (`guard.as_ptr().push(n)`).
+    let guard_ok_src = r#"use std.prelude.*;
+use std.sync.RwLock;
+
+pub struct Store {
+    data: RwLock<Vec<u32>>,
+}
+
+impl Store {
+    fn append(*self, n: u32) {
+        let guard = self.data.write();
+        guard.as_ptr().push(n);
+        guard.as_ptr().push(n + 1u32);
+    }
+}
+"#;
+    let guard_path = dir.join("guard_ok.fl");
+    fs::write(&guard_path, guard_ok_src).unwrap();
+    let guard_rep = check_path_fcu(&guard_path, &sysroot, &fresh_cache, 1).expect("guard check");
+    assert_eq!(
+        guard_rep.error_count,
+        0,
+        "Issue 0386 guard.fl must allow Vec.push through RwLockWriteGuard, got:\n{}",
+        guard_rep.diagnostics.join("\n")
+    );
+
+    // 3. Negative soundness: projected kill through `self.append(value)` STILL invalidates
+    //    views into the SAME field `self.items` (`E7302`).
+    let bad_proj_same_src = r#"use std.prelude.*;
+use std.sync.Mutex;
+
+pub struct Queue {
+    gate: Mutex<u8>,
+    items: Vec<u32>,
+}
+
+impl Queue {
+    pub fn append(*self, value: u32)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.items.buffer(), .heap) and system(),
+    {
+        self.items.push(value);
+    }
+
+    pub fn bad_same(*self, value: u32) -> usize
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.items.buffer(), .heap) and system(),
+    {
+        let s = self.items.as_slice();
+        self.append(value);
+        s.len()
+    }
+}
+"#;
+    let bad_proj_path = dir.join("bad_proj_same.fl");
+    fs::write(&bad_proj_path, bad_proj_same_src).unwrap();
+    let rep = check_path_fcu(&bad_proj_path, &sysroot, &fresh_cache, 1).expect("bad proj check");
+    let diag = rep.diagnostics.join("\n");
+    assert!(
+        rep.error_count > 0 && diag.contains("E7302"),
+        "projected kill through call must still invalidate same-field slice (E7302), got:\n{diag}"
+    );
+
+    // 4. Negative soundness: holding a slice into `guard.as_ptr()` across `guard.as_ptr().push(n)`
+    //    MUST still emit `E7302`.
+    let bad_guard_slice_src = r#"use std.prelude.*;
+use std.sync.RwLock;
+
+pub struct Store {
+    data: RwLock<Vec<u32>>,
+}
+
+impl Store {
+    fn bad_slice(*self, n: u32) -> usize {
+        let guard = self.data.write();
+        let s = guard.as_ptr().as_slice();
+        guard.as_ptr().push(n);
+        s.len()
+    }
+}
+"#;
+    let bad_gs_path = dir.join("bad_guard_slice.fl");
+    fs::write(&bad_gs_path, bad_guard_slice_src).unwrap();
+    let rep = check_path_fcu(&bad_gs_path, &sysroot, &fresh_cache, 1).expect("bad guard slice");
+    let diag = rep.diagnostics.join("\n");
+    assert!(
+        rep.error_count > 0 && diag.contains("E7302"),
+        "slice into RwLock<Vec> across push must still emit E7302, got:\n{diag}"
+    );
+
+    // 5. Negative soundness: RwLock stored INSIDE a Vec buffer — reallocating the Vec while
+    //    holding a write guard MUST still emit `E7302`.
+    let bad_rwlock_in_vec_src = r#"use std.prelude.*;
+use std.sync.RwLock;
+
+pub fn bad_rwlock_in_vec(v: *Vec<RwLock<u8>>, extra: RwLock<u8>)
+where
+    outcomes modify(v) and read(.heap) and write(.heap) and kill(v.buffer(), .heap) and system(),
+{
+    let guard = v.as_ptr().write();
+    v.push(extra);
+}
+"#;
+    let bad_rv_path = dir.join("bad_rwlock_in_vec.fl");
+    fs::write(&bad_rv_path, bad_rwlock_in_vec_src).unwrap();
+    let rep = check_path_fcu(&bad_rv_path, &sysroot, &fresh_cache, 1).expect("bad rwlock in vec");
+    let diag = rep.diagnostics.join("\n");
+    assert!(
+        rep.error_count > 0 && diag.contains("E7302"),
+        "RwLock inside Vec buffer across push must still emit E7302, got:\n{diag}"
+    );
+
+    // 6. Negative soundness: overwriting the RwLock slot itself while holding a write guard
+    //    MUST still emit `E7302`.
+    let bad_overwrite_lock_src = r#"use std.prelude.*;
+use std.sync.RwLock;
+
+pub struct Store {
+    data: RwLock<Vec<u32>>,
+}
+
+pub fn bad_overwrite(fresh: RwLock<Vec<u32>>, init: RwLock<Vec<u32>>) {
+    var st = Store { data: init };
+    let guard = st.data.write();
+    st.data = fresh;
+}
+"#;
+    let bad_ow_path = dir.join("bad_overwrite_lock.fl");
+    fs::write(&bad_ow_path, bad_overwrite_lock_src).unwrap();
+    let rep = check_path_fcu(&bad_ow_path, &sysroot, &fresh_cache, 1).expect("bad overwrite lock");
+    let diag = rep.diagnostics.join("\n");
+    assert!(
+        rep.error_count > 0 && diag.contains("E7302"),
+        "overwriting RwLock<Vec> slot while write guard is live must still emit E7302, got:\n{diag}"
+    );
+}

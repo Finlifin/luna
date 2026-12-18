@@ -43,8 +43,8 @@ use smallvec::SmallVec;
 
 use crate::ingest::{IngestReport, register_protocol_if_match};
 
-/// v34 persists `PatternEnumVariantSpec.ranges` for integer range/or/not pattern enums (`FSM9`).
-pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4979; // "FCU_FLIy"
+/// v35 persists projected interior kill guarantees (`KillInteriorPath`/`KillAllocationPath`) and `Projection::InteriorPath`.
+pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_497A; // "FCU_FLIz"
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the package's
 /// full semantic metadata table (`FSM8`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.

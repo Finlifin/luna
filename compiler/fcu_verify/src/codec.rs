@@ -155,6 +155,7 @@ pub enum Projection {
     Field(u32),
     Path(std::sync::Arc<[u32]>),
     Interior,
+    InteriorPath(std::sync::Arc<[u32]>),
     DerefValue,
     DerefPath(std::sync::Arc<[u32]>),
     ParametricElement,
@@ -175,6 +176,38 @@ impl Projection {
         match indices {
             [] => Self::DerefValue,
             path => Self::DerefPath(path.into()),
+        }
+    }
+
+    pub fn interior_fields(indices: &[u32]) -> Self {
+        match indices {
+            [] => Self::Interior,
+            path => Self::InteriorPath(path.into()),
+        }
+    }
+
+    pub fn is_interior(&self) -> bool {
+        matches!(self, Self::Interior | Self::InteriorPath(_))
+    }
+
+    /// Structural inline field prefix targeted by an interior kill (`Interior` -> `Whole`,
+    /// `InteriorPath([1])` -> `Field(1)`).
+    pub fn interior_prefix(&self) -> Self {
+        match self {
+            Self::InteriorPath(path) => Self::fields(path),
+            _ => Self::Whole,
+        }
+    }
+
+    /// Promote a direct inline projection into an interior kill of that field path.
+    /// Dereferenced/loaded paths conservatively collapse to whole-node `Interior`.
+    pub fn with_interior(&self) -> Self {
+        match self {
+            Self::Whole => Self::Interior,
+            Self::Field(i) => Self::InteriorPath(std::sync::Arc::from([*i])),
+            Self::Path(path) => Self::InteriorPath(path.clone()),
+            Self::Interior | Self::InteriorPath(_) => self.clone(),
+            _ => Self::Interior,
         }
     }
 
@@ -199,6 +232,23 @@ impl Projection {
         if *self == Self::Whole {
             return suffix.clone();
         }
+        if *suffix == Self::Interior {
+            return self.with_interior();
+        }
+        if let Self::InteriorPath(b) = suffix {
+            return match self {
+                Self::Field(i) => {
+                    let combined: std::sync::Arc<[u32]> =
+                        std::iter::once(*i).chain(b.iter().copied()).collect();
+                    Self::InteriorPath(combined)
+                }
+                Self::Path(a) => {
+                    let combined: std::sync::Arc<[u32]> = a.iter().chain(b.iter()).copied().collect();
+                    Self::InteriorPath(combined)
+                }
+                _ => Self::Interior,
+            };
+        }
         match (self.indices(), suffix.indices()) {
             (Some(a), Some(b)) => {
                 let combined: std::sync::Arc<[u32]> = a.iter().chain(b).copied().collect();
@@ -214,9 +264,18 @@ impl Projection {
     }
 
     pub fn covers(&self, actual: &Self) -> bool {
-        match (self.indices(), actual.indices()) {
-            (Some(a), Some(b)) => b.starts_with(a),
-            _ => self == actual || *self == Self::Whole,
+        if *self == Self::Whole {
+            return true;
+        }
+        match (self, actual) {
+            (Self::Interior, Self::Interior | Self::InteriorPath(_)) => true,
+            (Self::InteriorPath(a), Self::InteriorPath(b)) => b.starts_with(a),
+            (Self::Field(i), Self::InteriorPath(b)) => b.first() == Some(i),
+            (Self::Path(a), Self::InteriorPath(b)) => b.starts_with(a),
+            _ => match (self.indices(), actual.indices()) {
+                (Some(a), Some(b)) => b.starts_with(a),
+                _ => self == actual,
+            },
         }
     }
 
@@ -231,6 +290,8 @@ impl Projection {
 
     const DEREF_PATH: u32 = 1 << 30;
 
+    const INTERIOR_PATH: u32 = 1 << 29;
+
     fn encode(&self, tag: u32, slot: u32, out: &mut Vec<u32>) {
         let field = match self {
             Self::Whole => u32::MAX,
@@ -239,6 +300,11 @@ impl Projection {
             Self::ParametricValue => u32::MAX - 3,
             Self::ConnectTarget(slot) => *slot,
             Self::Field(i) if *i < u32::MAX - 3 => *i,
+            Self::InteriorPath(path) => {
+                out.extend([tag | Self::INTERIOR_PATH, slot, path.len() as u32]);
+                out.extend_from_slice(path);
+                return;
+            }
             Self::DerefPath(path) => {
                 out.extend([tag | Self::DEREF_PATH, slot, path.len() as u32]);
                 out.extend_from_slice(path);
@@ -260,7 +326,11 @@ impl Projection {
     fn decode(words: &mut &[u32], reach: bool) -> Option<(u32, u32, Self)> {
         let (&[tag, slot, field], rest) = words.split_first_chunk::<3>()?;
         *words = rest;
-        let projection = if tag & Self::DEREF_PATH != 0 {
+        let projection = if tag & Self::INTERIOR_PATH != 0 {
+            let (path, rest) = rest.split_at_checked(field as usize)?;
+            *words = rest;
+            Self::interior_fields(path)
+        } else if tag & Self::DEREF_PATH != 0 {
             let (path, rest) = rest.split_at_checked(field as usize)?;
             *words = rest;
             Self::deref_fields(path)
@@ -285,7 +355,7 @@ impl Projection {
         } else {
             Self::Field(field)
         };
-        Some((tag & !(Self::PATH | Self::DEREF_PATH), slot, projection))
+        Some((tag & !(Self::PATH | Self::DEREF_PATH | Self::INTERIOR_PATH), slot, projection))
     }
 }
 
@@ -302,6 +372,13 @@ impl fmt::Display for Projection {
                 f.write_str(")")
             }
             Self::Interior => f.write_str("interior"),
+            Self::InteriorPath(path) => {
+                f.write_str("(interior-path")?;
+                for i in path.iter() {
+                    write!(f, " {i}")?;
+                }
+                f.write_str(")")
+            }
             Self::DerefValue => f.write_str("deref-value"),
             Self::DerefPath(path) => {
                 f.write_str("(deref-path")?;
@@ -367,6 +444,10 @@ impl FootprintEntry {
             SignatureGuarantee::Kill(slot) => (FootprintKind::Kill, slot, Projection::Whole),
             SignatureGuarantee::KillInterior(slot) | SignatureGuarantee::KillAllocation(slot) => {
                 (FootprintKind::Kill, slot, Projection::Interior)
+            }
+            SignatureGuarantee::KillInteriorPath(slot, path)
+            | SignatureGuarantee::KillAllocationPath(slot, path) => {
+                (FootprintKind::Kill, slot, Projection::interior_fields(path))
             }
             SignatureGuarantee::Connect(src, dst) => (
                 FootprintKind::Connect,
