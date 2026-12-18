@@ -310,6 +310,7 @@ impl RawOp {
     pub const RESIDUAL_COMPTIME: Self = Self { raw: 0xA5u8 }
     pub const INLINE_CONTROL: Self = Self { raw: 0xA6u8 }
     pub const ASYNC_EFFECT: Self = Self { raw: 0xA7u8 }
+    pub const FIELD_OFFSET_OF: Self = Self { raw: 0xA9u8 }
     pub const EFFECT_USING: Self = Self { raw: 0xA8u8 }
 
     -- Existing opcode family spellings, all aliases of the wire codes.
@@ -499,6 +500,7 @@ impl RawOp {
             166u8 => "inline_control",
             167u8 => "async_effect",
             168u8 => "effect_using",
+            169u8 => "field_offset_of",
             _ => "unknown",
         }
     }

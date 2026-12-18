@@ -107,7 +107,7 @@ impl:reflection Vm {
             variant = self.index_of(self.get(f, tail[0usize].*)!)!;
             key = self.index_of(self.get(f, tail[1usize].*)!)!;
         }
-        if i.op >= 130u8 and i.op <= 134u8 {
+        if (i.op >= 130u8 and i.op <= 134u8) or i.op == luna_body_ir.RawOp.FIELD_OFFSET_OF.raw {
             key = self.index_of(self.get(f, i.y)!)!;
         }
         if i.op == 118u8 and (selector <= 1u32 or selector == 13u32 or selector == 21u32 or selector == 22u32) {

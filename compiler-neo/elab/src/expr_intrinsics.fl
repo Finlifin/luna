@@ -84,7 +84,7 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
     -- while a runtime caller receives only the frozen result.
     fn query_type(*self, n: HirNode, query: type_members.TypeMember) -> !ElabErr ExprId {
         let mark = self.unit.*.body.checkpoint();
-        let count = if query == .has_field { 3usize } else { 2usize }
+        let count = if query == .has_field or query == .field_offset { 3usize } else { 2usize }
         return error ElabErr.InvalidCall while n.children.len_usize() != count;
         let operand = self.check(self.child(n, 1usize)!, ty(TermId.TY_TYPE))!;
         let value = query match {
@@ -94,9 +94,11 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                 let axis = if selector < 16u32 { selector } else { selector - 16u32 }
                 self.emit(n, op, luna_body_ir.pack_sub(axis.as(u8), operand.raw_u32()), ty(TermId.TY_BOOL))
             },
-            .has_field => {
+            .has_field or .field_offset => {
                 let key = self.check(self.child(n, 2usize)!, ty(TermId.TY_SYMBOL))!;
-                self.emit(n, RawOp.TYPE_HAS_FIELD, luna_body_ir.pack2(operand.raw_u32(), key.raw_u32()), ty(TermId.TY_BOOL))
+                let op = if query == .has_field { RawOp.TYPE_HAS_FIELD } else { RawOp.FIELD_OFFSET_OF }
+                let result = if query == .has_field { TermId.TY_BOOL } else { TermId.TY_USIZE }
+                self.emit(n, op, luna_body_ir.pack2(operand.raw_u32(), key.raw_u32()), ty(result))
             },
         }
         if self.phase() == .runtime_phase { self.fold_call(n, value, mark) } else { value }

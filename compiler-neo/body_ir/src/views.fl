@@ -173,7 +173,7 @@ fn checked_tag(r: Reader) -> BodyExprViewTag {
         63u8..=99u8 => if r.arithmetic().is_some() { BodyExprViewTag.arithmetic } else { BodyExprViewTag.invalid },
         100u8..=106u8 or 158u8..=160u8 => if r.memory().is_some() { BodyExprViewTag.memory } else { BodyExprViewTag.invalid },
         107u8..=117u8 => if r.type_op().is_some() { BodyExprViewTag.type_op } else { BodyExprViewTag.invalid },
-        62u8 or 118u8..=143u8 => if r.reflection().is_some() { BodyExprViewTag.reflection } else { BodyExprViewTag.invalid },
+        62u8 or 118u8..=143u8 or 169u8 => if r.reflection().is_some() { BodyExprViewTag.reflection } else { BodyExprViewTag.invalid },
         144u8..=152u8 => if r.spec_op().is_some() { BodyExprViewTag.spec_op } else { BodyExprViewTag.invalid },
         153u8 => if r.quote_op().is_some() { BodyExprViewTag.quote_op } else { BodyExprViewTag.invalid },
         154u8 => if r.splice().is_some() { BodyExprViewTag.splice } else { BodyExprViewTag.invalid },

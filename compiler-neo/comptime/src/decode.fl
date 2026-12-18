@@ -215,7 +215,7 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
                 }
                 tail.push(other);
             },
-            92u8 or 93u8 or 64u8..=74u8 or 76u8..=87u8 or 117u8 or 127u8..=132u8 or 134u8 or 136u8 or 158u8 => {
+            92u8 or 93u8 or 64u8..=74u8 or 76u8..=87u8 or 117u8 or 127u8..=132u8 or 134u8 or 136u8 or 158u8 or 169u8 => {
                 self.visit(x)#!;
                 self.visit(y)#!;
             },

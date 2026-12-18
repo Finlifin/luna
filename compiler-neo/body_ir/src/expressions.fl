@@ -51,6 +51,7 @@ impl:expr_builder BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator
             or 111u8
             or 117u8
             or 127u8..=134u8
+            or 169u8
             or 136u8
             or 150u8
             or 151u8

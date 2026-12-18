@@ -217,3 +217,27 @@ test generic_calls_keep_distinct_arguments_on_reused_bytecode {
         }
     }
 }
+
+test field_offsets_resolve_symbols_before_reading_target_layouts {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "struct Packet { lead:u8, payload:u64, tail:u8, } const pos:usize = Type.field_offset_of(Packet,.payload); const last:usize = Type.field_offset_of(Packet,.tail); const missing:usize = Type.field_offset_of(Packet,.other);",
+            fc.ref.strings,
+        );
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    var pt = PerThread<fc.ref>.new(0u8);
+    register(input, pt.ref);
+    let names = ["pos", "last", "missing"];
+    for i in 0usize..names.len() {
+        let id = infra_tests.find(fc.ref, input, names[i].*);
+        let result = elaborate_const_val(pt.ref, input, id)# {
+            emit_diag(_) => {},
+        }
+        if i == 2usize {
+            std.panic.assert(result matches error _);
+        } else {
+            std.panic.assert_eq(result.unwrap(), fc.ref.pool.alloc_term(RawTermTag.VAL_INT, (1u32 + i.as(u32)) * 8u32));
+        }
+    }
+}

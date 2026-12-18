@@ -190,11 +190,16 @@ fn query(pt: *PerThread<fc>, op: u8, selector: u32, t: TermId, key: u32, variant
         return failed() while b.is_none();
         return HostObserveReply.ready(ComptimeVal.from_bool(b.unwrap()));
     }
-    if op == RawOp.TYPE_HAS_FIELD.raw or op == RawOp.TYPE_FIELD_TYPE.raw or op == RawOp.STRUCT_FIELD_TYPE.raw {
+    if op == RawOp.TYPE_HAS_FIELD.raw or op == RawOp.TYPE_FIELD_TYPE.raw or op == RawOp.STRUCT_FIELD_TYPE.raw or op == RawOp.FIELD_OFFSET_OF.raw {
         let names? = members(fc, t, true, input) else { return failed(); }
         for i in 0usize..names.len() {
             let sym = names.get(i).unwrap().as_term_id().unwrap();
             continue while fc.pool.data_of(sym) != key;
+            if op == RawOp.FIELD_OFFSET_OF.raw {
+                let offset? = layout(fc, t, 4u32, i.as(u32)) else { return failed(); }
+                let value? = ComptimeVal.from_u64(offset, .size = true) else { return failed(); }
+                return HostObserveReply.ready(value);
+            }
             return HostObserveReply.ready(ComptimeVal.TRUE) while op == RawOp.TYPE_HAS_FIELD.raw;
             let fields? = members(fc, t, false, input) else { return failed(); }
             return HostObserveReply.ready(fields.get(i).unwrap());
