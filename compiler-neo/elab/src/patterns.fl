@@ -373,6 +373,41 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
 
     -- Resolve bindings in source order, then arrange the projected children
     -- by physical field ordinal. A field name is never a layout index.
+    fn head_pattern(*self, n: HirNode, subject: TypeRef, domains: *Vec<VariantDomain>) -> !ElabErr PatId {
+        return error ElabErr.InvalidPattern while subject.core != TermId.ty_type
+            or self.phase() != .comptime_phase;
+        let head = self.child(n, 0usize)!;
+        let name = self.node(head).name.ok_or(ElabErr.InvalidPattern)!;
+        let decl = sigs.reference(fc, self.input.*, head, name).ok_or(ElabErr.UnknownName)!;
+        var source = self.input.*.for_decl(decl).ok_or(ElabErr.InvalidDeclaration)!;
+        source.default_owner = decl;
+
+        var binder = sigs.Binder.open(fc, source, decl)!;
+        var params = Vec<HirNodeId>.new();
+        let (_, nominal) = expr_type_app.application_head(binder.ref, params.ref)!;
+        return error ElabErr.InvalidPattern while params.len() + 1usize != n.children.len_usize();
+
+        var words = Vec<BodyOperand>.new();
+        words.push(.word(params.len().as(u32)));
+        for i in 0usize..params.len() {
+            let edge = params.get(i).unwrap();
+            let formal = source.hir.node(edge).unwrap();
+            let domain = if binder.ref.domain_sort(edge, formal) == 0u32 {
+                TermId.ty_type
+            } else {
+                binder.ref.parameter(edge)!
+            }
+
+            let inner = self.pattern(self.child(n, i + 1usize)!, ty(domain), domains)!;
+            words.push(.pat(inner));
+        }
+
+        let op = if nominal { RawPatOp.nominal_type } else { RawPatOp.normal_form }
+        self.unit.*.body.packet_pattern(op, .decl(decl), words.as_slice(), .span = n.span)! {
+            _ => return error ElabErr.InvalidPattern,
+        }
+    }
+
     fn record_pattern(
         *self,
         node: HirNode,
@@ -655,6 +690,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             .code_splice => self.splice_pattern(n, subject)!,
             .const_pat => self.constant_pattern(n, subject)!,
             .projection => { self.variant_pattern(n, .symbol, subject, domains)! },
+            .nf_pat => self.head_pattern(n, subject, domains)!,
             .tuple_pat => self.tuple_pattern(n, subject, domains)!,
             .struct_pat => self.record_pattern(n, subject, false, domains)!,
             .app_struct => {

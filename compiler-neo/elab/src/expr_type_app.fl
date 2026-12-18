@@ -15,6 +15,32 @@ use sigs.{Binder, reference}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
+-- Construction and observation must agree on the declaration and the
+-- order of its retained inputs. Ordinary factories have no visible head.
+fn application_head(binder: *Binder, params: *Vec<HirNodeId>) -> !ElabErr Tuple<HirNodeId, bool> {
+    let source = binder.input.*;
+    let row = binder.owner.*;
+    let nominal = row.item_tag matches .struct_def or .union_def or .enum_def or .newtype_def;
+    var owner = row.node;
+
+    if row.item_tag == .const_def {
+        owner = binder.expression(row.node, 0usize).ok_or(ElabErr.InvalidCall)!;
+        let .expr(e) = source.hir.element(owner).unwrap() else { return error ElabErr.InvalidCall; }
+        return error ElabErr.InvalidCall while source.hir.expr_tag(e) != .ty_nf_fn;
+    } else {
+        return error ElabErr.Unsupported while not nominal and row.item_tag != .nf_head;
+    }
+
+    for i in 0usize..source.hir.node(owner).unwrap().children.len_usize() {
+        let edge = binder.child(owner, i)!;
+        let formal = source.hir.node(edge).unwrap();
+        continue while not (formal.element matches .clause(.clause_parameter) or .clause(.parameter));
+        return error ElabErr.Unsupported while has(formal.flags, 1u16);
+        params.push(edge);
+    }
+    (owner, nominal)
+}
+
 impl:type_app Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn computed_input(*self, id: HirNodeId, depth: u32) -> !ElabErr bool {
         return error ElabErr.BudgetExhausted while depth > 128u32;
@@ -51,27 +77,8 @@ impl:type_app Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         source.default_owner = decl;
 
         var binder = Binder.open(fc, source, decl)!;
-        let row = binder.owner;
-        let nominal = row.item_tag matches .struct_def or .union_def or .enum_def or .newtype_def;
-        var owner = row.node;
-
-        if row.item_tag == .const_def {
-            owner = binder.ref.expression(row.node, 0usize).ok_or(ElabErr.InvalidCall)!;
-            let .expr(e) = source.hir.element(owner).unwrap() else { return error ElabErr.InvalidCall; }
-            return error ElabErr.InvalidCall while source.hir.expr_tag(e) != .ty_nf_fn;
-        } else {
-            return error ElabErr.Unsupported while not nominal and row.item_tag != .nf_head;
-        }
-
         var params = Vec<HirNodeId>.new();
-        for i in 0usize..source.hir.node(owner).unwrap().children.len_usize() {
-            let edge = binder.ref.child(owner, i)!;
-            let formal = source.hir.node(edge).unwrap();
-            continue while not (formal.element matches .clause(.clause_parameter) or .clause(.parameter));
-            return error ElabErr.Unsupported while has(formal.flags, 1u16);
-            params.push(edge);
-        }
-
+        let (owner, nominal) = application_head(binder.ref, params.ref)!;
         var args = Vec<Argument>.new();
         var collected = Vec<HirNodeId>.new();
         self.order_args(n, params.len(), source, params.as_slice(), args.ref, collected.ref)!;

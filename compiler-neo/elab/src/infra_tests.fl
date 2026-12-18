@@ -1520,3 +1520,37 @@ test method_domains_wait_for_the_full_index_and_reject_missing_evidence {
         std.panic.assert_eq(done matches _!, i == 0usize);
     }
 }
+
+test type_patterns_bind_retained_arguments_only_under_the_selected_head {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "struct Wrapper where T {} struct Other where T {} "
+            "pure comptime fn Inner(t: Type) -> Type { t match { "
+            "'Wrapper<'Other<X>> => X, 'Wrapper<_> => bool, _ => u8, } } "
+            "typealias Nested = Inner(Wrapper<Other<u64>>); "
+            "typealias Different = Inner(Wrapper<u32>); typealias Miss = Inner(Other<u64>);",
+            fc.ref.strings,
+        );
+    var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    literals.prepare_literals(fc.ref, input);
+    std.panic.assert_eq(registered_signature(fc.ref, input, "Nested"), TermId.ty_u64);
+    std.panic.assert_eq(registered_signature(fc.ref, input, "Different"), TermId.ty_bool);
+    std.panic.assert_eq(registered_signature(fc.ref, input, "Miss"), TermId.ty_u8);
+}
+
+test normal_form_pattern_exposes_arguments_without_expanding_the_head {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "pub const Elements: pure comptime fn<T: Type> -> Type = .List'builtin; "
+            "pure comptime fn Item(t: Type) -> Type { t match { 'Elements<X> => X, _ => u8, } } "
+            "typealias Hit = Item(Elements<bool>); typealias Miss = Item(bool);",
+            fc.ref.strings,
+        );
+    var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    input.sysroot_count = 1usize;
+    literals.prepare_literals(fc.ref, input);
+    std.panic.assert_eq(registered_signature(fc.ref, input, "Hit"), TermId.ty_bool);
+    std.panic.assert_eq(registered_signature(fc.ref, input, "Miss"), TermId.ty_u8);
+}

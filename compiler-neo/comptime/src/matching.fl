@@ -220,8 +220,20 @@ impl:tests Vm {
         return error ComptimeErr.InvalidBody while tail.len() < 3usize;
         var v = self.get(f, i.x)!;
         for j in 3usize..tail.len() {
+            let index = tail[j].*.as(usize);
+            if v.as_term_id() is term? do {
+                let tag = self.pool.*.tag_of(term);
+                if tag matches .nominal or .normal_form_type {
+                    let count = self.pool.*.extra_word(term, 1usize).ok_or(ComptimeErr.InvalidBody)!;
+                    return error ComptimeErr.InvalidBody while index >= count.as(usize);
+                    let word = self.pool.*.extra_word(term, index + 2usize).ok_or(ComptimeErr.InvalidBody)!;
+                    v = ComptimeVal.from_term_id(TermId.from_raw(word).ok_or(ComptimeErr.InvalidBody)!);
+                    continue;
+                }
+            }
+
             let obj = self.object(v)!;
-            v = self.arena.field(obj, tail[j].*.as(usize))!;
+            v = self.arena.field(obj, index)!;
         }
 
         let opcode = tail[0usize].*;
@@ -259,13 +271,15 @@ impl:tests Vm {
             let term? = value.as_term_id() else { return ComptimeVal.FALSE; }
             let tag = self.pool.*.tag_of(term);
 
-            return ComptimeVal
-                .from_bool(self.pool.*.data_of(term) == raw) while tag == RawTermTag.nominal_nullary;
-            return ComptimeVal
-                .from_bool(
-                    self.pool.*.extra_word(term, 0usize) == raw,
-                ) while (tag matches .nominal or .normal_form_type);
-            return ComptimeVal.FALSE;
+            if op == RawPatOp.nominal_type and tag == RawTermTag.nominal_nullary {
+                return ComptimeVal.from_bool(self.pool.*.data_of(term) == raw);
+            }
+            let expected = if op == RawPatOp.nominal_type {
+                RawTermTag.nominal
+            } else {
+                RawTermTag.normal_form_type
+            }
+            return ComptimeVal.from_bool(tag == expected and self.pool.*.extra_word(term, 0usize) == raw);
         }
 
         return ComptimeVal.from_bool(i.y == 0u32) while value.imm_subtag() == ComptimeVal.IMM_NULL;
