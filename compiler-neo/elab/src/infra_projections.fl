@@ -70,7 +70,7 @@ impl:projections Binder {
             }
         }
         var args = Vec<TermId>.new();
-        let iface = trait_head(self, bound, args.ref)!;
+        let iface = trait_head(self, bound, args.ref, .subject = base)!;
         self.interface_member(iface, args.as_slice(), base, name)
     }
 

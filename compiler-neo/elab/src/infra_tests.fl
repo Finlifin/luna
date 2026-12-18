@@ -843,3 +843,45 @@ test trait_headers_bind_named_operands_and_self_defaults_in_declaration_order {
     std.panic.assert_eq(fc.ref.pool.data_of(key), fc.ref.strings.lookup("cfg").unwrap().raw_u32());
     std.panic.assert_eq(fc.ref.pool.data_of(index.term(first + 2usize).unwrap()), 2u32);
 }
+
+test applied_trait_bounds_are_checked_after_impl_substitution {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "trait Supports where .For: Type = Self {} trait Use {} struct Boxed where T {} impl Supports<.For = i32> for u8 {} impl Use for Boxed<T> where T, requires u8 :- Supports<.For = T> {}",
+            fc.ref.strings,
+        );
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    var builder = ImplIndexBuilder.new();
+    let done = collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected parameterized requirement diagnostic"),
+    }
+    done.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    let iface = find(fc.ref, input, "Use");
+    let head = find(fc.ref, input, "Boxed");
+    var pt = PerThread<fc.ref>.new(0u8);
+    var unit = UnitElab<>.new(iface);
+    let choices = [TermId.TY_I32, TermId.TY_U32];
+    for i in 0usize..choices.len() {
+        let args = [choices[i].*];
+        let subject = luna_pool.TypeRef.pure_core(fc.ref.pool.application(RawTermTag.NOMINAL, head, args.as_slice()));
+        let result =
+            luna_resolution
+                .select_trait_impl(
+                    pt.ref,
+                    subject,
+                    iface,
+                    Slice<luna_pool.TypeRef>.empty(),
+                    .runtime_phase,
+                    unit.ref.overlay,
+                    unit.ref.inf,
+                    unit.ref.ptc,
+                );
+        if i == 0usize {
+            std.panic.assert(result matches .selected(_));
+        } else {
+            std.panic.assert(result matches .no_matching_impl);
+        }
+    }
+}

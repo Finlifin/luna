@@ -152,7 +152,7 @@ impl:rows Binder {
                     if recv_tag == .cast_expr {
                         let subject = self.resolve(self.child(base, 0usize)!)!;
                         types.push(subject);
-                        let iface = infra_impls.trait_head(self, self.child(base, 1usize)!, types.ref)!;
+                        let iface = infra_impls.trait_head(self, self.child(base, 1usize)!, types.ref, .subject = subject)!;
                         decl = self.member(iface, name).ok_or(ElabErr.UnknownName)!;
                     } else if recv_tag != .resolved_module {
                         let (path, declared) = self.reach_path(base, 0u32)!;
