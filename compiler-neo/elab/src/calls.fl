@@ -153,18 +153,27 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     -- Entering a first-class callable consumes its innermost binder.
     -- Shift outer references through nested applications without rewriting
     -- binders belonging to a deeper function type.
-    fn open_slot(*self, t: TermId, depth: u32) -> !ElabErr TermId {
+    fn open_slot(*self, t: TermId, depth: u32, .positions: ?Slice<?TermId> = null, .first: usize = 0usize) -> !ElabErr TermId {
         self.unit.*.budgets.spend(1u64)!;
         let tag = fc.pool.tag_of(t);
         if tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE {
             let (level, index, sort) = fc.pool.bound_parts(t);
             return t while level < depth;
+            if positions is bindings? do {
+                return t while level != depth or sort != 0u32 or index.as(usize) < first;
+                let pos = index.as(usize) - first;
+                return t while pos >= bindings.len();
+                let bound? = bindings[pos].* else { return error ElabErr.UnresolvedMandatoryObligation; }
+                return fc.pool.try_lift_under_binders(bound, depth + (first > 0usize).select(1u32, 0u32))! {
+                    _ => return error ElabErr.BudgetExhausted,
+                }
+            }
             return error ElabErr.UnresolvedMandatoryObligation while level == depth;
             return fc.pool.try_bound(level - 1u32, index, sort).unwrap();
         }
         if data_is_term(tag) {
             let raw = fc.pool.data_of(t);
-            let sub = self.open_slot(TermId.from_raw(raw).unwrap(), depth)!;
+            let sub = self.open_slot(TermId.from_raw(raw).unwrap(), depth, .positions = positions, .first = first)!;
             return t while sub.raw_u32() == raw;
             return fc.pool.alloc_term(tag, sub.raw_u32());
         }
@@ -175,7 +184,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let old = fc.pool.extra_word(t, i).unwrap();
             var word = old;
             if fc.pool.extra_is_term(t, i) {
-                word = self.open_slot(TermId.from_raw(old).unwrap(), next)!.raw_u32();
+                word = self.open_slot(TermId.from_raw(old).unwrap(), next, .positions = positions, .first = first)!.raw_u32();
                 changed = changed or word != old;
             }
             words.push(word);
@@ -184,16 +193,54 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         fc.pool.intern(tag, 0u32, words.as_slice())
     }
 
+    -- Type-valued parameters share the binder with the where clause.
+    -- Index them in declaration order even for a named or method call.
+    -- Ordinary values consume a comptime position but cannot stand in
+    -- for a type. The call packet retains the original evaluation order.
+    fn positional_signature(*self, sig: TermId, source: UnitInput, args: Slice<Argument>, params: Slice<HirNodeId>, first: usize) -> !ElabErr TermId {
+        let decl? = source.default_owner else { return sig; }
+        let owner = source.owner(decl).ok_or(ElabErr.InvalidDeclaration)!;
+        var positions = Vec<?TermId>.new();
+        var any = false;
+        let count = fc.pool.extra_word(sig, 1usize).ok_or(ElabErr.InvalidCall)!.as(usize);
+        for i in 0usize..params.len().min(count) {
+            let p = source.hir.node(params[i].*).unwrap();
+            continue while not owner.modifiers.is_comptime and not has(p.flags, 3u16);
+            var actual: ?TermId = null;
+            if self.signature_term(sig, 2usize + i)! == TermId.TY_TYPE {
+                any = true;
+                for j in 0usize..args.len() {
+                    let a = args[j].*;
+                    continue while a.index != i or a.via_protocol;
+                    let resolved = if a.defaulted { sigs.resolve_type(fc, source, decl, a.source) } else { self.type_at(a.source) }
+                    let t = resolved! {
+                        _ => break,
+                    }
+                    break while fc.pool.sort(t) != .ty;
+                    actual = t;
+                    break;
+                }
+            }
+            positions.push(actual);
+        }
+        return sig while not any;
+        self.rewrite_signature(sig, count, positions.as_slice(), first)
+    }
+
     fn callable_signature(*self, core: TermId) -> !ElabErr TermId {
         let sig? = self.callable(core) else { return error ElabErr.InvalidCall; }
         let count = fc.pool.extra_word(sig, 1usize).unwrap().as(usize);
+        self.rewrite_signature(sig, count, null, 0usize)
+    }
+
+    fn rewrite_signature(*self, sig: TermId, count: usize, positions: ?Slice<?TermId>, first: usize) -> !ElabErr TermId {
         var words = Vec<u32>.new();
         var changed = false;
         for i in 0usize..fc.pool.extra_slice(sig).len_usize() {
             let old = fc.pool.extra_word(sig, i).unwrap();
             var raw = old;
             if i == 0usize or (i >= 2usize and i < count + 2usize) {
-                raw = self.open_slot(TermId.from_raw(old).unwrap(), 0u32)!.raw_u32();
+                raw = self.open_slot(TermId.from_raw(old).unwrap(), 0u32, .positions = positions, .first = first)!.raw_u32();
                 changed = changed or raw != old;
             }
             words.push(raw);
@@ -392,9 +439,8 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let callee = invoke.callee;
         let core = self.value_type(callee).core;
         let target_decl = static_target(self.unit.*.body.body, callee, invoke.witness.is_some())!;
-        let sig = if target_decl.is_some() { self.callable(core).ok_or(ElabErr.InvalidCall)! } else { self.callable_signature(core)! }
+        var sig = if target_decl.is_some() { self.callable(core).ok_or(ElabErr.InvalidCall)! } else { self.callable_signature(core)! }
         let count = fc.pool.extra_word(sig, 1usize).unwrap().as(usize);
-        let result = self.signature_term(sig, 0usize)!;
         var clauses = Clauses.new(self.input.*);
         var args = Vec<Argument>.new();
         if target_decl is decl? do {
@@ -430,6 +476,10 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 return value;
             }
         }
+        if target_decl.is_some() {
+            sig = self.positional_signature(sig, clauses.input, args.as_slice(), params, metas.len())!;
+        }
+        let result = self.signature_term(sig, 0usize)!;
         if not metas.is_empty() and want.is_some() {
             let expected = want.unwrap();
             self.infer_argument(result, expected, metas, env)!;
@@ -602,4 +652,23 @@ test witness_arguments_retain_quote_delivery_and_reference_flags {
     let by_ref = witness_call(ref_body.ref);
     std.panic.assert(by_ref.indexed);
     std.panic.assert_eq(ref_body.extra_slice()[by_ref.actuals().unwrap().start_usize()].*, 1u32);
+}
+
+test positional_type_arguments_bind_the_signature_in_declaration_order {
+    var code = 0u16;
+    let simple = "pure comptime fn absent(index:usize, comptime T:Type) -> ?T { null } comptime fn select() -> ?bool { absent(0usize,bool) }";
+    let wrapped = "comptime fn wrap(comptime T:Type, value:T) -> ?T { value } comptime fn take() -> ?u16 { wrap(u16, 9u16) }";
+    let method =
+        "struct Data {} impl Data { pure comptime fn absent(self, index:usize, comptime T:Type) -> ?T { null } } comptime fn select(d:Data) -> ?bool { d.absent(0usize,bool) }";
+    let unrelated = "comptime fn wrap(comptime T:Type, value:T) -> ?T { value } comptime fn take() -> ?u16 { wrap(bool, 9u16) }";
+    let _ = expr_tests.program(simple, code.ref)! {
+        _ => std.panic.panic("missing type at position 1, {}", code),
+    }
+    let _ = expr_tests.program(wrapped, code.ref)! {
+        _ => std.panic.panic("type expected from earlier argument, {}", code),
+    }
+    let _ = expr_tests.program(method, code.ref)! {
+        _ => std.panic.panic("receiver position lost, {}", code),
+    }
+    std.panic.assert(expr_tests.program(unrelated, code.ref) matches error ElabErr.TypeMismatch);
 }
