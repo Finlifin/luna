@@ -1178,3 +1178,225 @@ pub fn bad_overwrite(fresh: RwLock<Vec<u32>>, init: RwLock<Vec<u32>>) {
         "overwriting RwLock<Vec> slot while write guard is live must still emit E7302, got:\n{diag}"
     );
 }
+
+#[test]
+fn issue_0387_0388_0389_condvar_aggregate_overwrite_and_sibling_vec_guard() {
+    let dir = fresh_temp_dir("issue-0387-0389");
+    let sysroot = repo_root().join("library");
+    let fresh_cache = dir.join("cache");
+    fs::create_dir_all(&fresh_cache).unwrap();
+
+    // 1. Issue 0387 positive (cold + warm): generic `Mutex<T>` through `Condvar.wait_while`.
+    let repro_0387 = r#"use std.sync.{Condvar, Mutex, Send}
+
+struct Gate where T :- Send {
+    state: Mutex<T>,
+    ready: Condvar,
+}
+
+impl Gate<T> where T :- Send {
+    fn wait(*self) {
+        let guard = self.ready.wait_while(self.state.lock(), |value| false);
+        let state = guard.as_ptr();
+    }
+}
+"#;
+    let p_0387 = dir.join("repro_0387.fl");
+    fs::write(&p_0387, repro_0387).unwrap();
+    for label in ["cold", "warm"] {
+        let rep = check_path_fcu(&p_0387, &sysroot, &fresh_cache, 1).expect("0387 check");
+        assert_eq!(
+            rep.error_count,
+            0,
+            "Issue 0387 ({label}) must accept returned generic Condvar guard, got:\n{}",
+            rep.diagnostics.join("\n")
+        );
+    }
+
+    // 2. Issue 0387 negative soundness: using a pointer obtained BEFORE `wait_while` MUST fail `E7302`.
+    let bad_0387 = r#"use std.sync.{Condvar, Mutex, Send}
+
+struct Gate where T :- Send {
+    state: Mutex<T>,
+    ready: Condvar,
+}
+
+impl Gate<T> where T :- Send {
+    fn bad_stale_ptr(*self) -> *T {
+        let g0 = self.state.lock();
+        let stale = g0.as_ptr();
+        let _g1 = self.ready.wait_while(g0, |value| false);
+        stale
+    }
+}
+"#;
+    let p_bad_0387 = dir.join("bad_0387.fl");
+    fs::write(&p_bad_0387, bad_0387).unwrap();
+    let rep = check_path_fcu(&p_bad_0387, &sysroot, &fresh_cache, 1).expect("bad 0387 check");
+    let diag = rep.diagnostics.join("\n");
+    assert!(
+        rep.error_count > 0 && diag.contains("E7302"),
+        "Issue 0387 must still reject pre-wait_while pointer with E7302, got:\n{diag}"
+    );
+
+    // 3. Issue 0388 positive (cold + warm): whole-aggregate overwrite satisfies per-field kill outcomes.
+    let repro_0388 = r#"use std.prelude.*;
+
+struct Pair {
+    left: Vec<u32>,
+    right: Vec<u32>,
+}
+
+impl Pair {
+    pub fn reset(*self)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.left.buffer(), self.right.buffer(), .heap) and system(),
+    {
+        self.* = Pair { left: Vec<u32>.new(), right: Vec<u32>.new() }
+    }
+}
+"#;
+    let p_0388 = dir.join("repro_0388.fl");
+    fs::write(&p_0388, repro_0388).unwrap();
+    let rep = check_path_fcu(&p_0388, &sysroot, &fresh_cache, 1).expect("0388 check");
+    assert_eq!(
+        rep.error_count,
+        0,
+        "Issue 0388 must accept per-field kill outcomes on aggregate overwrite, got:\n{}",
+        rep.diagnostics.join("\n")
+    );
+
+    // 4. Issue 0388 negative A: missing `self.right.buffer()` MUST still fail `E7301`.
+    let bad_0388_missing = r#"use std.prelude.*;
+
+struct Pair {
+    left: Vec<u32>,
+    right: Vec<u32>,
+}
+
+impl Pair {
+    pub fn reset(*self)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.left.buffer(), .heap) and system(),
+    {
+        self.* = Pair { left: Vec<u32>.new(), right: Vec<u32>.new() }
+    }
+}
+"#;
+    let p_bad_0388_m = dir.join("bad_0388_missing.fl");
+    fs::write(&p_bad_0388_m, bad_0388_missing).unwrap();
+    let rep = check_path_fcu(&p_bad_0388_m, &sysroot, &fresh_cache, 1).expect("bad 0388 missing");
+    let diag = rep.diagnostics.join("\n");
+    assert!(
+        rep.error_count > 0 && diag.contains("E7301") && diag.contains("right"),
+        "Issue 0388 missing field kill must emit E7301 mentioning right, got:\n{diag}"
+    );
+
+    // 5. Issue 0388 negative B: pre-existing buffer slice across aggregate overwrite MUST fail `E7302`.
+    let bad_0388_stale = r#"use std.prelude.*;
+
+struct Pair {
+    left: Vec<u32>,
+    right: Vec<u32>,
+}
+
+impl Pair {
+    pub fn bad_reset(*self) -> usize
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.left.buffer(), self.right.buffer(), .heap) and system(),
+    {
+        let s = self.left.as_slice();
+        self.* = Pair { left: Vec<u32>.new(), right: Vec<u32>.new() };
+        s.len()
+    }
+}
+"#;
+    let p_bad_0388_s = dir.join("bad_0388_stale.fl");
+    fs::write(&p_bad_0388_s, bad_0388_stale).unwrap();
+    let rep = check_path_fcu(&p_bad_0388_s, &sysroot, &fresh_cache, 1).expect("bad 0388 stale");
+    let diag = rep.diagnostics.join("\n");
+    assert!(
+        rep.error_count > 0 && diag.contains("E7302"),
+        "Issue 0388 slice across aggregate overwrite must emit E7302, got:\n{diag}"
+    );
+
+    // 6. Issue 0389 positive: lock borrowed from `self.gates` buffer via `get_ref().unwrap().lock()`
+    //    is disjoint from `self.items.push(value)`.
+    let repro_0389 = r#"use std.prelude.*;
+use std.sync.Mutex;
+
+struct Store {
+    gates: Vec<Mutex<u32>>,
+    items: Vec<u32>,
+}
+
+impl Store {
+    fn append(*self, value: u32) {
+        let gate = self.gates.get_ref(0usize).unwrap();
+        let guard = gate.lock();
+        self.items.push(value);
+    }
+}
+"#;
+    let p_0389 = dir.join("repro_0389.fl");
+    fs::write(&p_0389, repro_0389).unwrap();
+    let rep = check_path_fcu(&p_0389, &sysroot, &fresh_cache, 1).expect("0389 check");
+    assert_eq!(
+        rep.error_count,
+        0,
+        "Issue 0389 repro must accept sibling Vec push while holding element lock guard, got:\n{}",
+        rep.diagnostics.join("\n")
+    );
+
+    // 7. Issue 0389 negative A (`same.fl`): pushing to `self.gates` while holding a guard from
+    //    `self.gates` MUST fail `E7302`.
+    let same_0389 = r#"use std.prelude.*;
+use std.sync.Mutex;
+
+struct Store {
+    gates: Vec<Mutex<u32>>,
+    items: Vec<u32>,
+}
+
+impl Store {
+    fn append(*self, value: u32) {
+        let gate = self.gates.get_ref(0usize).unwrap();
+        let guard = gate.lock();
+        self.gates.push(Mutex<u32>.new(value));
+    }
+}
+"#;
+    let p_same_0389 = dir.join("same_0389.fl");
+    fs::write(&p_same_0389, same_0389).unwrap();
+    let rep = check_path_fcu(&p_same_0389, &sysroot, &fresh_cache, 1).expect("same 0389 check");
+    let diag = rep.diagnostics.join("\n");
+    assert!(
+        rep.error_count > 0 && diag.contains("E7302"),
+        "Issue 0389 same.fl must still reject push on same Vec with E7302, got:\n{diag}"
+    );
+
+    // 8. Issue 0389 negative B: loaded pointer fields (`PairPtr { a: *Vec<Mutex<u32>>, b: *Vec<u32> }`)
+    //    may alias and MUST still reject with `E7302`.
+    let bad_0389_alias = r#"use std.prelude.*;
+use std.sync.Mutex;
+
+struct PairPtr {
+    a: *Vec<Mutex<u32>>,
+    b: *Vec<u32>,
+}
+
+fn bad_alias(p: *PairPtr, value: u32) {
+    let gate = p.a.*.get_ref(0usize).unwrap();
+    let guard = gate.lock();
+    p.b.*.push(value);
+}
+"#;
+    let p_bad_0389_a = dir.join("bad_0389_alias.fl");
+    fs::write(&p_bad_0389_a, bad_0389_alias).unwrap();
+    let rep = check_path_fcu(&p_bad_0389_a, &sysroot, &fresh_cache, 1).expect("bad 0389 alias");
+    let diag = rep.diagnostics.join("\n");
+    assert!(
+        rep.error_count > 0 && diag.contains("E7302"),
+        "Issue 0389 aliased pointer fields must still emit E7302, got:\n{diag}"
+    );
+}

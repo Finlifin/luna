@@ -674,7 +674,9 @@ impl ResourceNode {
         if ig == self.view_generation(dep) {
             return None;
         }
-        let can_use_field = !dep.loaded_ptr && !matches!(dep.field, Projection::DerefPath(_));
+        let can_use_field = !dep.field_aliased
+            && !dep.from_connect
+            && !matches!(dep.field, Projection::DerefPath(_));
         let matched = self
             .interior_kills
             .iter()
@@ -753,6 +755,13 @@ struct ViewDep {
     /// direct sub-field address (`pt.x.ref` or `p.x` on `p: *Point`). Disjoint container fields
     /// do NOT imply disjoint target pointees in `verify_separated` (Issue 0178).
     loaded_ptr: bool,
+    /// `true` iff this dependency was loaded from a stored pointer/view field or opaque
+    /// call whose provenance may alias a disjoint sibling inline field of `node`.
+    /// Unlike `loaded_ptr` (which also guards `verify_separated` against same-container
+    /// index aliasing such as `v.get_ref(i).unwrap()` vs `v.get_ref(j).unwrap()`), passing
+    /// an already-derived container interior view through `.unwrap()` or `.lock()` does
+    /// NOT introduce cross-field aliasing with disjoint sibling inline fields.
+    field_aliased: bool,
 }
 
 type DepSet = SmallVec<[ViewDep; 4]>;
@@ -831,6 +840,7 @@ fn insert_dep(set: &mut DepSet, dep: ViewDep) {
         existing.indirect_deref |= dep.indirect_deref;
         existing.from_connect &= dep.from_connect;
         existing.loaded_ptr |= dep.loaded_ptr;
+        existing.field_aliased |= dep.field_aliased;
         return;
     }
     set.push(dep);
@@ -1060,7 +1070,7 @@ impl TwoGraphState {
                             origin_expr: body.root,
                             indirect_deref: false,
                             from_connect: false,
-                            loaded_ptr: false,
+                            loaded_ptr: false, field_aliased: false,
                         },
                     );
                 }
@@ -1080,7 +1090,7 @@ impl TwoGraphState {
                         origin_expr: body.root,
                         indirect_deref: false,
                         from_connect: false,
-                        loaded_ptr: false,
+                        loaded_ptr: false, field_aliased: false,
                     },
                 );
             }
@@ -1633,6 +1643,7 @@ struct LoopFixpointSnapshot {
             bool,
             bool,
             bool,
+            bool,
         )>,
     >,
     local_slot_layout_deps: Vec<
@@ -1640,6 +1651,7 @@ struct LoopFixpointSnapshot {
             ResourceOrigin,
             Projection,
             DepStrength,
+            bool,
             bool,
             bool,
             bool,
@@ -1693,6 +1705,7 @@ impl LoopFixpointSnapshot {
                                 lay_stale,
                                 d.indirect_deref,
                                 d.loaded_ptr,
+                                d.field_aliased,
                             ))
                         })
                         .collect();
@@ -1967,7 +1980,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             origin_expr,
                             indirect_deref: false,
                             from_connect: false,
-                            loaded_ptr: false,
+                            loaded_ptr: false, field_aliased: false,
                         },
                     );
                 }
@@ -2169,7 +2182,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             origin_expr: expr,
             indirect_deref: false,
             from_connect: false,
-            loaded_ptr: false,
+            loaded_ptr: false, field_aliased: false,
         };
         for (set, suspended) in &mut self.effect_comp_dep_sets {
             if *suspended {
@@ -2479,7 +2492,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         origin_expr: site.expr,
                         indirect_deref: false,
                         from_connect: false,
-                        loaded_ptr: false,
+                        loaded_ptr: false, field_aliased: false,
                     };
                     self.record_access_for_dep_at(state, &dep, fp.kind, field, site);
                 }
@@ -4323,7 +4336,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 origin_expr: expr,
                 indirect_deref: false,
                 from_connect: false,
-                loaded_ptr: false,
+                loaded_ptr: false, field_aliased: false,
             },
         );
         out
@@ -4456,7 +4469,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         origin_expr: expr,
                         indirect_deref: false,
                         from_connect: false,
-                        loaded_ptr: false,
+                        loaded_ptr: false, field_aliased: false,
                     },
                 );
                 deps
@@ -5116,7 +5129,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             origin_expr: expr,
                             indirect_deref: false,
                             from_connect: false,
-                            loaded_ptr: false,
+                            loaded_ptr: false, field_aliased: false,
                         },
                     );
                     self.record_comp_deps(&out);
@@ -5148,7 +5161,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 origin_expr: expr,
                                 indirect_deref: false,
                                 from_connect: false,
-                                loaded_ptr: false,
+                                loaded_ptr: false, field_aliased: false,
                             },
                         );
                         union_deps(&mut out, &inner_deps);
@@ -5268,6 +5281,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             let mut propagated = dep.clone();
                             propagated.indirect_deref = true;
                             propagated.loaded_ptr = true;
+                            propagated.field_aliased = true;
                             insert_dep(&mut loaded_deps, propagated);
                         }
                     }
@@ -5432,39 +5446,54 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 }
                             }
                         } else if write_owns_drop {
-                            // Issue 0089 Defect A & Issue 0126: overwriting a `Drop`-owning
-                            // container via pointer (`bp.* = Box.new(...)`, `vp.* = Vec.new()`,
-                            // `ap.* = Arena.new()`, or generic `p.* = v`) drops and frees the
-                            // old heap buffer; bump `interior_generation` & `rebind_generation`
-                            // AND record `FootprintKind::Kill(write_kill_proj)` so callers
-                            // of `fn replace_box(pb: *Box<i32>)` / `fn replace<T>(p: *T, v: T)`
-                            // invalidate active interior views (`E7302`)!
-                            let write_kill_proj = if !dep.loaded_ptr
-                                && !matches!(dep.field, Projection::DerefPath(_))
-                            {
-                                dep.field.with_interior()
-                            } else {
-                                INTERIOR_SUBVIEW_FIELD
-                            };
+                            // Issue 0089 Defect A, Issue 0126, Issue 0388: overwriting a
+                            // `Drop`-owning value via pointer (`bp.* = Box.new(...)`,
+                            // `self.* = Pair { left: ..., right: ... }`) drops and frees the
+                            // old owned storage; bump `interior_generation` & `rebind_generation`
+                            // AND record per-field projected interior kills for non-Drop
+                            // aggregates so declared `kill(self.left.buffer(), self.right.buffer())`
+                            // bounds match while missing fields still emit `E7301` and prior
+                            // buffer views still emit `E7302`.
+                            let mut write_kill_projs: SmallVec<[Projection; 4]> = SmallVec::new();
+                            if !dep.loaded_ptr && !matches!(dep.field, Projection::DerefPath(_)) {
+                                self.collect_drop_kill_projections(
+                                    ptr_pointee_ty,
+                                    &dep.field,
+                                    0,
+                                    &mut write_kill_projs,
+                                );
+                            }
+                            if write_kill_projs.is_empty() {
+                                let fallback = if !dep.loaded_ptr
+                                    && !matches!(dep.field, Projection::DerefPath(_))
+                                {
+                                    dep.field.with_interior()
+                                } else {
+                                    INTERIOR_SUBVIEW_FIELD
+                                };
+                                write_kill_projs.push(fallback);
+                            }
                             state.bump_interior_generation(dep.node, expr);
                             state.bump_rebind_generation(dep.node, expr);
-                            self.record_access_for_dep_with_field(
-                                state,
-                                dep,
-                                FootprintKind::Kill,
-                                write_kill_proj.clone(),
-                                expr,
-                                None,
-                            );
-                            if let ResourceOrigin::Param(p_idx) = origin {
-                                let entry = FootprintEntry {
-                                    kind: FootprintKind::Kill,
-                                    root_kind: FootprintRootKind::Param,
-                                    slot: p_idx,
-                                    field_or_target: write_kill_proj,
-                                };
-                                if !self.write_ptr_param_kills.contains(&entry) {
-                                    self.write_ptr_param_kills.push(entry);
+                            for write_kill_proj in write_kill_projs {
+                                self.record_access_for_dep_with_field(
+                                    state,
+                                    dep,
+                                    FootprintKind::Kill,
+                                    write_kill_proj.clone(),
+                                    expr,
+                                    None,
+                                );
+                                if let ResourceOrigin::Param(p_idx) = origin {
+                                    let entry = FootprintEntry {
+                                        kind: FootprintKind::Kill,
+                                        root_kind: FootprintRootKind::Param,
+                                        slot: p_idx,
+                                        field_or_target: write_kill_proj,
+                                    };
+                                    if !self.write_ptr_param_kills.contains(&entry) {
+                                        self.write_ptr_param_kills.push(entry);
+                                    }
                                 }
                             }
                         }
@@ -6183,6 +6212,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         }
                         dep.indirect_deref = true;
                         dep.loaded_ptr = true;
+                        dep.field_aliased = true;
                     }
                     ret_deps
                 } else {
@@ -6585,7 +6615,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             origin_expr: expr,
                             indirect_deref: false,
                             from_connect: false,
-                            loaded_ptr: false,
+                            loaded_ptr: false, field_aliased: false,
                         },
                     );
                     return out;
@@ -7035,7 +7065,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                         origin_expr: arm.body,
                                         indirect_deref: false,
                                         from_connect: false,
-                                        loaded_ptr: false,
+                                        loaded_ptr: false, field_aliased: false,
                                     };
                                     if let Some(slot_deps) =
                                         arm_state.local_deps.get_mut(ploc.index())
@@ -7423,7 +7453,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 origin_expr: expr,
                                 indirect_deref: false,
                                 from_connect: false,
-                                loaded_ptr: false,
+                                loaded_ptr: false, field_aliased: false,
                             },
                         );
                     }
@@ -7442,7 +7472,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 origin_expr: expr,
                                 indirect_deref: false,
                                 from_connect: false,
-                                loaded_ptr: false,
+                                loaded_ptr: false, field_aliased: false,
                             },
                         );
                     }
@@ -7693,6 +7723,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         // field (`pr.a` on `pr: Pair`) loads an indirect pointer value rather than
                         // taking the address of field slot `index`.
                         d.loaded_ptr = true;
+                        d.field_aliased = true;
                     }
                 }
                 deps
@@ -7770,7 +7801,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 origin_expr: expr,
                                 indirect_deref: false,
                                 from_connect: false,
-                                loaded_ptr: false,
+                                loaded_ptr: false, field_aliased: false,
                             };
                             if let Some(slot_deps) = closure_state.local_deps.get_mut(ploc.index())
                             {
@@ -8013,7 +8044,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             origin_expr: expr,
                             indirect_deref: false,
                             from_connect: false,
-                            loaded_ptr: false,
+                            loaded_ptr: false, field_aliased: false,
                         },
                     );
                     self.record_comp_deps(&deps);
@@ -8770,6 +8801,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     }
                     dep.indirect_deref = true;
                     dep.loaded_ptr = true;
+                    dep.field_aliased = true;
                 }
                 return ret_deps;
             }
@@ -10255,7 +10287,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 && matches!(node.origin, ResourceOrigin::Param(_))
                                 && node.interior_gen_bump_expr == call_expr
                                 && SignatureGuarantee::decode(guarantees).any(|g| {
-                                    matches!(g, SignatureGuarantee::KillInterior(slot) | SignatureGuarantee::KillAllocation(slot) if slot == edge.param_slot)
+                                    matches!(
+                                        g,
+                                        SignatureGuarantee::KillInterior(slot)
+                                            | SignatureGuarantee::KillAllocation(slot)
+                                            | SignatureGuarantee::KillInteriorPath(slot, _)
+                                            | SignatureGuarantee::KillAllocationPath(slot, _)
+                                            if slot == edge.param_slot
+                                    )
                                 })
                             {
                                 propagated.interior_generation = None;
@@ -10283,7 +10322,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 && let Some(node) = state.nodes.get(adep.node.0 as usize)
                                 && node.interior_gen_bump_expr == call_expr
                                 && SignatureGuarantee::decode(guarantees).any(|g| {
-                                    matches!(g, SignatureGuarantee::KillInterior(slot) if slot == edge.param_slot)
+                                    matches!(
+                                        g,
+                                        SignatureGuarantee::KillInterior(slot)
+                                            | SignatureGuarantee::KillInteriorPath(slot, _)
+                                            if slot == edge.param_slot
+                                    )
                                 })
                             {
                                 propagated.interior_generation = Some(node.view_generation(adep));
@@ -10427,6 +10471,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             propagated.loaded_ptr |= is_parametric
                                 || edge.field_index != ReachabilityEdge::WHOLE_SLOT
                                 || !arg_is_ptr;
+                            if (is_parametric
+                                || edge.field_index != ReachabilityEdge::WHOLE_SLOT
+                                || !arg_is_ptr)
+                                && adep.interior_generation.is_none()
+                            {
+                                propagated.field_aliased = true;
+                            }
                             // Reachability alone cannot prove that a returned pointer
                             // still lies within the input object's bounds.
                             if self.value_receiver
@@ -10455,7 +10506,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             origin_expr: call_expr,
                             indirect_deref: false,
                             from_connect: false,
-                            loaded_ptr: false,
+                            loaded_ptr: false, field_aliased: false,
                         },
                     );
                 }
@@ -10476,7 +10527,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             origin_expr: call_expr,
                             indirect_deref: false,
                             from_connect: false,
-                            loaded_ptr: false,
+                            loaded_ptr: false, field_aliased: false,
                         },
                     );
                 }
@@ -10496,7 +10547,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             origin_expr: call_expr,
                             indirect_deref: false,
                             from_connect: false,
-                            loaded_ptr: false,
+                            loaded_ptr: false, field_aliased: false,
                         },
                     );
                 }
@@ -10516,6 +10567,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 || edge.field_index.is_deref_value()
                             {
                                 propagated.loaded_ptr = true;
+                                propagated.field_aliased = true;
                                 propagated.indirect_deref = true;
                             }
                             insert_dep(&mut ret_deps, propagated);
@@ -10546,7 +10598,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         origin_expr: call_expr,
                         indirect_deref: false,
                         from_connect: false,
-                        loaded_ptr: false,
+                        loaded_ptr: false, field_aliased: false,
                     },
                 );
             }
@@ -11206,7 +11258,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             origin_expr: site,
                             indirect_deref: false,
                             from_connect: false,
-                            loaded_ptr: false,
+                            loaded_ptr: false, field_aliased: false,
                         };
                         insert_dep(&mut slot_layout_deps, layout_dep.clone());
                         if scrutinee_is_ptr {
@@ -12011,6 +12063,110 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
         }
         Some(inputs)
+    }
+
+    /// Decompose a `Drop`-owning overwritten value into the structural inline field paths
+    /// that actually own drop resources (Issue 0388). Structs/newtypes/tuples without a
+    /// direct `impl Drop` expand into their drop-owning fields (`Pair` -> `left.buffer()`,
+    /// `right.buffer()`), while types with a direct `impl Drop`, enums, `dyn`, or unknown
+    /// generic parameters stop conservatively at `prefix.with_interior()`.
+    fn collect_drop_kill_projections(
+        &mut self,
+        ty: TermId,
+        prefix: &Projection,
+        depth: u32,
+        out: &mut SmallVec<[Projection; 4]>,
+    ) {
+        let is_copy = crate::affine_cleanup::is_copy_with_proven_rigids(
+            self.pt,
+            ty,
+            self.provider,
+            &self.proven_copy_rigids,
+            0,
+        );
+        if is_copy {
+            return;
+        }
+        let needs_drop = self.provider.needs_drop_type(self.pt, ty)
+            || type_may_own_drop_resource(self.pt.fcu, ty, 0);
+        if !needs_drop {
+            return;
+        }
+        let push_unique = |out: &mut SmallVec<[Projection; 4]>, p: Projection| {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        };
+        if depth >= 8 {
+            push_unique(out, prefix.with_interior());
+            return;
+        }
+        match self.pt.fcu.pool.view(ty) {
+            semantic_pool::TermData::Nominal { decl, args } => {
+                let has_direct_drop = self.pt.fcu.protocols.drop_trait.is_some_and(|tr| {
+                    !self
+                        .pt
+                        .fcu
+                        .impl_index
+                        .lookup_bucket(tr, fcu::TypeHeadKey::nominal(decl))
+                        .is_empty()
+                });
+                if !has_direct_drop
+                    && let Some(hdr) = self.pt.fcu.decls.nominals.get(decl.0).copied()
+                    && matches!(
+                        hdr.kind,
+                        fcu::DeclKind::Struct
+                            | fcu::DeclKind::SyntheticStruct
+                            | fcu::DeclKind::Newtype
+                    )
+                    && !hdr.fields.is_empty()
+                {
+                    let field_tys: SmallVec<[TermId; 8]> = self
+                        .pt
+                        .fcu
+                        .pool
+                        .extra_slice(hdr.fields)
+                        .chunks_exact(2)
+                        .map(|pair| {
+                            let raw_fty = TermId(pair[1]);
+                            if args.is_empty() {
+                                raw_fty
+                            } else {
+                                semantic_pool::subst_term(
+                                    &self.pt.fcu.pool,
+                                    self.pt.tid,
+                                    raw_fty,
+                                    0,
+                                    &args,
+                                )
+                            }
+                        })
+                        .collect();
+                    for (idx, fty) in field_tys.into_iter().enumerate() {
+                        let field_proj = prefix.project(&Projection::Field(idx as u32));
+                        self.collect_drop_kill_projections(fty, &field_proj, depth + 1, out);
+                    }
+                    return;
+                }
+                push_unique(out, prefix.with_interior());
+            }
+            semantic_pool::TermData::Tuple(elems) => {
+                let elem_tys: SmallVec<[TermId; 8]> = elems.iter().copied().collect();
+                for (idx, ety) in elem_tys.into_iter().enumerate() {
+                    let field_proj = prefix.project(&Projection::Field(idx as u32));
+                    self.collect_drop_kill_projections(ety, &field_proj, depth + 1, out);
+                }
+            }
+            semantic_pool::TermData::Record(fields) => {
+                let field_tys: SmallVec<[TermId; 8]> =
+                    fields.iter().map(|&(_, fty)| fty).collect();
+                for (idx, fty) in field_tys.into_iter().enumerate() {
+                    let field_proj = prefix.project(&Projection::Field(idx as u32));
+                    self.collect_drop_kill_projections(fty, &field_proj, depth + 1, out);
+                }
+            }
+            _ => push_unique(out, prefix.with_interior()),
+        }
     }
 
     fn collect_spec_view_roots(
