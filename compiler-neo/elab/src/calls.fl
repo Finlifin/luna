@@ -934,7 +934,22 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let output = self.value_operand(TypeRef.with_env(result, env)).ok_or(ElabErr.InvalidType)!;
             let context = fc.pool.tag_of(expected.core);
             let shape = fc.pool.tag_of(output.core);
-            if (context matches .optional or .error_qualified) and shape != context {
+            let error_context = context matches .error_qualified or .deferred_error_result;
+            if error_context and (shape matches .error_qualified or .deferred_error_result) {
+                -- Exact rows can determine an error parameter. A wider
+                -- context only constrains the success payload. Discard
+                -- speculative bindings before trying the latter equation.
+                let mark = self.unit.*.inf.checkpoint();
+                self.infer_argument(output.core, expected, metas, env)! {
+                    .TypeMismatch => {
+                        self.unit.*.inf.rollback(mark);
+                        let success = self.operand_type(output).ok_or(ElabErr.InvalidType)!;
+                        let hint = self.operand_type(expected).ok_or(ElabErr.InvalidType)!;
+                        self.infer_argument(success.core, hint, metas, success.env)!;
+                    },
+                    err => return error err,
+                }
+            } else if (context == RawTermTag.optional or error_context) and shape != context {
                 -- An argument may determine the payload before the caller
                 -- injects it, or it may already carry the entire wrapper.
                 if shape matches .bound or .bound_large {
@@ -1245,4 +1260,27 @@ test default_method_propagates_its_implementations_associated_error {
             )
             .unwrap();
     std.panic.assert(expr_tests.contains(body.ref, RawOp.error_propagate));
+}
+
+test generic_call_infers_success_before_error_row_embedding {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "enum RetryErr { Busy, } enum LimitErr { Large, } "
+                "fn one(x:T) -> !RetryErr T where T { x } "
+                "fn run(x:u32) -> ![RetryErr, LimitErr] u32 { one(x) }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.error_convert));
+    let bad =
+        expr_tests
+            .program(
+                "enum RetryErr { Busy, } enum LimitErr { Large, } "
+                "fn one(x:T) -> !RetryErr T where T { x } "
+                "fn run(x:u32) -> !LimitErr u32 { one<u32>(x) }",
+                code.ref,
+            );
+    std.panic.assert(bad matches error ElabErr.TypeMismatch);
 }
