@@ -542,7 +542,7 @@ derive Clone, Copy for Classification;
 struct Evidence {
     known: HashMap<TypeRef, Classification> = HashMap<TypeRef, Classification>.new(),
     inf: InferenceArena<> = InferenceArena<>.new(),
-    ptc: PtcSolver<> = PtcSolver<>.new(),
+    ptc: *PtcSolver<>,
 }
 
 impl Evidence {
@@ -562,7 +562,7 @@ impl Evidence {
             ty,
             overlay,
             self.inf,
-            self.ptc,
+            self.ptc.*,
             .declared_linear = declared.ref,
             .custom_drops = custom.ref,
         )! {
@@ -636,9 +636,9 @@ impl Shape {
         overlay: *ImplOverlay<>,
         t: TypeRef,
         offset: usize,
+        evidence: *Evidence,
     ) -> !VerifyErr Self where quote fc: *Fcu {
         var result = Self {}
-        var evidence = Evidence {}
         var pending = Vec<Pending>.new();
         pending.push(Pending { ty: t });
 
@@ -753,7 +753,9 @@ pub fn concrete_cleanup(
     overlay: *ImplOverlay<>,
     ty: TypeRef,
 ) -> !VerifyErr ConcreteCleanup where quote fc: *Fcu {
-    let tree = Shape.expand(pt, overlay, ty, 0usize)!;
+    var fresh = PtcSolver<>.new();
+    var evidence = Evidence { ptc: fresh.ref }
+    let tree = Shape.expand(pt, overlay, ty, 0usize, evidence.ref)!;
     var steps = Vec<ConcreteDrop>.new();
     for i in 0usize..tree.nodes.len() {
         let piece = tree.nodes.get(i).unwrap();
@@ -794,10 +796,18 @@ fn check_locals(
     graph: *Cfg,
     overlay: *ImplOverlay<>,
     private_group: bool,
+    .assumptions: ?*luna_resolution.BodyAssumptions = null,
 ) -> !VerifyErr CleanupPlan where quote fc: *Fcu {
     let n = body.expr_count();
     let locals = body.locals_slice();
-    var evidence = Evidence {}
+    var fresh = PtcSolver<>.new();
+    var active = overlay;
+    var evidence = Evidence { ptc: fresh.ref }
+    if assumptions is scope? do {
+        return error VerifyErr.CfgMalformed while scope.owner.* != body.owner.*;
+        active = scope.overlay;
+        evidence.ptc = scope.ptc;
+    }
     var m = Machine {
         states: Vec<State>.new(),
         detached: Vec<?ExprId>.new(),
@@ -860,12 +870,12 @@ fn check_locals(
             continue while not unused and not holds_operands(body, consumer);
 
             let ty = body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!;
-            let info = evidence.get(pt, overlay, ty)!;
+            let info = evidence.get(pt, active, ty)!;
             let r = info.traits;
             continue while not r.is_linear and not r.needs_drop;
 
             let item = Temporary { id: id, ty: ty, traits: r }
-            var shape = Shape.expand(pt, overlay, ty, m.plan.paths.len())!;
+            var shape = Shape.expand(pt, active, ty, m.plan.paths.len(), evidence.ref)!;
             m.plan.paths.extend_from_slice(shape.stack.as_slice());
 
             if unused {
@@ -876,15 +886,7 @@ fn check_locals(
                             == id =>
                         m
                             .plan
-                            .temporary(
-                                body,
-                                overlay,
-                                item,
-                                consumer,
-                                false,
-                                shape.ref,
-                                .pattern = pattern,
-                            )!,
+                            .temporary(body, active, item, consumer, false, shape.ref, .pattern = pattern)!,
                     .control_flow(.select_arm { plan, scrutinee, ... }) => {
                         continue while id != scrutinee;
 
@@ -896,7 +898,7 @@ fn check_locals(
                                 .plan
                                 .temporary(
                                     body,
-                                    overlay,
+                                    active,
                                     item,
                                     arm.body,
                                     false,
@@ -906,10 +908,10 @@ fn check_locals(
                         }
                     },
 
-                    _ => m.plan.temporary(body, overlay, item, id, false, shape.ref)!,
+                    _ => m.plan.temporary(body, active, item, id, false, shape.ref)!,
                 }
             } else {
-                m.awaiting(body, graph, program.ref, overlay, item, consumer, shape.ref)!;
+                m.awaiting(body, graph, program.ref, active, item, consumer, shape.ref)!;
             }
         }
 
@@ -929,12 +931,12 @@ fn check_locals(
                 }
             }
 
-            let info = evidence.get(pt, overlay, meta.ty)!;
+            let info = evidence.get(pt, active, meta.ty)!;
             let r = info.traits;
             continue while r.is_copy;
 
             let local = LocalIdx.new(i.as(u32)).unwrap();
-            var shape = Shape.expand(pt, overlay, meta.ty, m.plan.paths.len())!;
+            var shape = Shape.expand(pt, active, meta.ty, m.plan.paths.len(), evidence.ref)!;
             m.plan.paths.extend_from_slice(shape.stack.as_slice());
 
             let tag = fc.pool.tag_of(meta.ty.core);
@@ -958,7 +960,7 @@ fn check_locals(
                 let member = part.info.traits;
                 let root = part.path.is_empty();
                 let outer = if root { 0u32 } else { m.plan.paths[part.path.start_usize()].* }
-                part.witness = witness(body, overlay, part.ty, member.has_custom_drop)! {
+                part.witness = witness(body, active, part.ty, member.has_custom_drop)! {
                     _ =>
                         return error VerifyErr
                             .MissingCleanup(OwnershipIssue { id: life.scope, local: local }),

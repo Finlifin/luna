@@ -17,6 +17,19 @@ use std.collections.HashMap;
 use std.prelude.*;
 use unit_elab.{ElabErr, UnitElab}
 
+-- Rebind only the enclosing declarations, exactly as at parameter
+-- binding. Local impls and assumptions from expression trials never
+-- become evidence for another function in a verification component.
+pub fn body_assumptions(
+    input: UnitInput,
+    owner: DeclId,
+) -> !ElabErr luna_resolution.BodyAssumptions where quote fc: *Fcu {
+    var unit = UnitElab<>.new(owner);
+    ingest.register_protocols<fc>(input, unit.ref);
+    bind<fc>(unit.ref, input, owner)!;
+    luna_resolution.BodyAssumptions { owner: owner, overlay: unit.overlay, ptc: unit.ptc }
+}
+
 fn op(file: UnitInput, node: HirNodeId) -> str where quote fc: *Fcu {
     let token? = file.hir.node(node).unwrap().token else { return ""; }
     fc.strings.get(token).unwrap_or("")

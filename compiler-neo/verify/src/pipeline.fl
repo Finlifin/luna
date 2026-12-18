@@ -12,7 +12,7 @@ use luna_body_ir.{BodyIr, ExprId}
 use luna_fcu.{Fcu, FnVerificationSummary, PerThread}
 use luna_hir.FileHir;
 use luna_pool.TermId;
-use luna_resolution.ImplOverlay;
+use luna_resolution.{BodyAssumptions, ImplOverlay}
 use memory_effects.{MemoryEffects, analyze}
 use oracle.{Behavior, Draft, Oracle}
 use passes.{CleanupSite, MAX_SCC_FIXPOINT_ROUNDS, VerifyErr, VerifyOutput}
@@ -44,13 +44,16 @@ fn prepare(
     body: *BodyIr<>,
     overlay: *ImplOverlay<>,
     .private_group: bool = false,
+    .assumptions: ?*BodyAssumptions = null,
 ) -> !VerifyErr LocalEvidence where quote fc: *Fcu {
     let sig = Signature.read(fc, body.owner.*)!;
     let graph = build_cfg(body)!;
     purity_stack.safety(fc, body, graph.ref, sig.ref)!;
     let scalar = verify_scalar_flow(fc.pool, body, graph.ref)!;
     let text = verify_text_regions(fc.pool, body, graph.ref)!;
-    let cleanup = affine_cleanup.check_locals(pt, body, graph.ref, overlay, private_group)!;
+    let cleanup =
+        affine_cleanup
+            .check_locals(pt, body, graph.ref, overlay, private_group, .assumptions = assumptions)!;
     LocalEvidence { cfg: graph, scalar: scalar, text: text, cleanup: cleanup, sig: sig }
 }
 
@@ -217,9 +220,10 @@ pub fn verify_fn_unit(
     body: *BodyIr<>,
     overlay: *ImplOverlay<>,
     .hir: ?*FileHir<> = null,
+    .assumptions: ?*BodyAssumptions = null,
 ) -> #emit_diag !VerifyErr VerifyOutput<> where quote fc: *Fcu {
     return error VerifyErr.CfgMalformed while body.owner.* != decl;
-    let proof = prepare(pt, body, overlay)! {
+    let proof = prepare(pt, body, overlay, .assumptions = assumptions)! {
         e => return error diagnostic(fc, body, e, hir)#,
     }
     var oracle = Oracle {}
@@ -290,12 +294,17 @@ pub fn verify_group(
     overlay: *ImplOverlay<>,
     .hir: ?*FileHir<> = null,
     .checks: ?*callbacks.CallbackChecks = null,
+    .assumptions: ?Slice<BodyAssumptions> = null,
 ) -> #emit_diag !VerifyErr Vec<VerifyOutput<>> where quote fc: *Fcu {
+    if assumptions is scopes? do {
+        return error VerifyErr.CfgMalformed while scopes.len() != bodies.len();
+    }
     var proofs = Vec<LocalEvidence>.new();
     var recursive = Vec<bool>.new();
     for i in 0usize..bodies.len() {
         let body = bodies[i].*;
-        let evidence = prepare(pt, body, overlay, .private_group = true)! {
+        let facts = if assumptions is scopes? do { scopes[i] } else { null }
+        let evidence = prepare(pt, body, overlay, .private_group = true, .assumptions = facts)! {
             e => return error diagnostic(fc, body, e, hir)#,
         }
 

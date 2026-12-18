@@ -105,7 +105,18 @@ fn certify(
     }
 
     var bodies = Vec<*BodyIr<>>.new();
+    var scopes = Vec<luna_resolution.BodyAssumptions>.new();
     for i in 0usize..guards.len() {
+        let job = batch[i].*;
+        let input = inputs[job.source].*;
+        let facts = luna_elab.body_assumptions<fc>(input, job.decl)! {
+            err => {
+                let row = input.owner(job.decl).ok_or(QueryErr.Failed)!;
+                emit_diag(err.diagnostic(input.span(row.node)))#;
+                return error QueryErr.Failed;
+            },
+        }
+        scopes.push(facts);
         bodies.push(guards[i].view());
     }
 
@@ -113,7 +124,15 @@ fn certify(
     let hir = inputs[batch[0usize].source.*].*.hir;
     if private_group {
         let checked =
-            luna_verify.verify_group(pt, bodies.as_slice(), overlay.ref, .hir = hir, .checks = checks)#;
+            luna_verify
+                .verify_group(
+                    pt,
+                    bodies.as_slice(),
+                    overlay.ref,
+                    .hir = hir,
+                    .checks = checks,
+                    .assumptions = scopes.as_slice(),
+                )#;
 
         return checked! {
             _ => return error QueryErr.Failed,
@@ -128,6 +147,7 @@ fn certify(
                 bodies.get(0usize).unwrap(),
                 overlay.ref,
                 .hir = hir,
+                .assumptions = scopes.get_ref(0usize),
             )#;
     var outputs = Vec<VerifyOutput<>>.new();
     outputs

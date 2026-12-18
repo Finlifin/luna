@@ -1,7 +1,7 @@
 {-
     `luna_resolution` — 单一权威 Trait Resolution 与 PTC 显式导出入口。
 -}
-pub use overlay.{CallerAssumption, ImplOverlay, LocalImplEntry, OverlayMark, WaitKey}
+pub use overlay.{BodyAssumptions, CallerAssumption, ImplOverlay, LocalImplEntry, OverlayMark, WaitKey}
 pub use ptc.{PtcMark, PtcOutcome, PtcProp, PtcSolver, PtcUnknownReason}
 pub use solver.{
     AssocOutcome,

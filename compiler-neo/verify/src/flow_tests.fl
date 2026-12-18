@@ -871,3 +871,59 @@ test symbolic_array_cleanup_keeps_the_whole_responsibility {
         }
     }
 }
+
+test owner_scoped_cleanup_uses_only_its_declaration_constraints {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let nominal = fc.decls.add();
+    let owner = fc.decls.add();
+    let iface = fc.decls.add();
+    let implementation = fc.decls.add();
+    let bound = fc.pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let subject = fc.pool.application(RawTermTag.nominal, nominal, [bound].as_slice());
+    std.panic.assert(fc.decls.set_fields(nominal, Slice<TermId>.empty()));
+    var index = luna_fcu.ImplIndexBuilder.new();
+    let req = [luna_fcu.ImplRequirement.equal(bound, TermId.ty_u32)];
+    let clause = index.requirements(req.as_slice());
+    let entry = luna_fcu.ImplEntry {
+        impl_decl: implementation,
+        trait_decl: iface,
+        subject: subject,
+        phase: .runtime,
+        params: 1u32,
+        constraints: clause,
+    }
+    std.panic.assert(index.add_for(fc.pool, entry));
+    fc.impl_index.* = index.freeze();
+    var pt = PerThread<unit.ref>.new(0u8);
+    var ov = ImplOverlay<>.new();
+    ov.register(.resource(.clone), iface);
+    var b = BodyIrBuilder<>.new(owner);
+    let _ = b.push_local(param(typed(subject))).unwrap();
+    let root = b.push_expr(RawOp.unit, 0u64, typed(TermId.ty_unit));
+    let body = b.finish(root).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    let absent = verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref);
+    std.panic.assert(absent matches error VerifyErr.MissingWitness);
+    var ptc = luna_resolution.PtcSolver<>.new();
+    var inf = luna_pool.InferenceArena<>.new();
+    ptc.assume(.ty_eq(bound, TermId.ty_u32));
+    let got =
+        luna_resolution.classify_resource_traits(pt.ref, typed(subject), ov.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(got.is_clone and not got.is_copy);
+    var scope = luna_resolution.BodyAssumptions { owner: owner, overlay: ImplOverlay<>.new(), ptc: ptc }
+    scope.overlay.register(.resource(.clone), iface);
+    let checked =
+        affine_cleanup.check_locals(pt.ref, body.ref, graph.ref, ov.ref, true, .assumptions = scope.ref);
+    std.panic.assert(checked.unwrap().sites.is_empty());
+    scope.owner = implementation;
+    let foreign =
+        affine_cleanup.check_locals(pt.ref, body.ref, graph.ref, ov.ref, true, .assumptions = scope.ref);
+    std.panic.assert(foreign matches error VerifyErr.CfgMalformed);
+    std
+        .panic
+        .assert(
+            verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref)
+                matches error VerifyErr.MissingWitness,
+        );
+}

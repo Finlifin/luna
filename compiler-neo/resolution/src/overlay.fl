@@ -61,6 +61,14 @@ pub struct OverlayMark {
 
 derive Clone, Copy, Eq, Debug for OverlayMark;
 
+-- A fresh declaration scope, kept only for one verification pass.
+-- No inference arena, trial state or value-level predicate crosses phases.
+pub struct BodyAssumptions {
+    pub owner: DeclId,
+    pub overlay: ImplOverlay<>,
+    pub ptc: ptc.PtcSolver<>,
+}
+
 pub struct ImplOverlay
 where
     .A: Type = DefaultAllocator,
