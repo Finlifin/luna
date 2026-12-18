@@ -37,6 +37,10 @@ mod raster_port;
 mod controls;
 pub mod desktop;
 pub mod viewport;
+pub mod scroll;
+
+pub use scroll.{ScrollAxis, ScrollBar, ScrollGeometry, ScrollInput, ScrollState, ScrollStyle, ScrollView}
+
 pub mod canvas_view;
 
 pub use canvas_view.{CanvasConfig, CanvasEvent, CanvasFrame, CanvasSurface, CanvasView}

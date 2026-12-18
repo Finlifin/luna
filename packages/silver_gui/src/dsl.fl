@@ -114,6 +114,9 @@ where
 
 -- ── Declarative UI Tree & Zero-Macro Variadic Collectors ─────────────────────
 pub enum UiNodeKind {
+    scroll_vertical,
+    scroll_horizontal,
+    scroll_track,
     canvas,
     framebuffer,
     container,
@@ -178,6 +181,7 @@ pub struct UiProps {
     font_px: u16,
     tag: ?u32,
     progress_value: f32,
+    scroll_range: scroll.ScrollRange,
     spring_slot: ?u32,
     clip_children: bool,
 }
@@ -206,6 +210,7 @@ impl UiProps {
             font_px: 14u16,
             tag: null,
             progress_value: 0.0f32,
+            scroll_range: scroll.ScrollRange { target: 0.0f32, limit: 0.0f32 },
             spring_slot: null,
             clip_children: false,
         }

@@ -2160,20 +2160,55 @@ impl SilverApp {
         best
     }
 
-    pub fn hit_test_tag(*self, point: Vec2) -> ?u32 {
+    fn hit_node(*self, point: Vec2) -> ?NodeId {
         let root = self.root_node.* match {
             r? => r,
             null => return null,
         }
-        let candidate = if self.raster.gpu.* and self.stream.spring_count() > 0usize {
-            self.hit_presented(root, point)
-        } else {
-            self.scene.hit_test(root, point)
+        if self.raster.gpu.* and self.stream.spring_count() > 0usize { self.hit_presented(root, point) } else { self.scene.hit_test(root, point) }
+    }
+
+    fn track_at(*self, point: Vec2) -> ?Tuple<u32, Vec2> {
+        let id? = self.hit_node(point) else { return null; }
+        return null while self.mounted[id.index()].kind.* != UiNodeKind.scroll_track;
+        let owner? = self.scene.parent_of(id) else { return null; }
+        let tag? = self.mounted[owner.index()].props.tag.* else { return null; }
+        let rect? = self.scene.computed_rect(owner) else { return null; }
+        (tag, Vec2.new(rect.x, rect.y))
+    }
+
+    fn scroll_parent(*self, start: ?NodeId) -> ?NodeId {
+        var next = start;
+        while next is id? do {
+            let kind = self.mounted[id.index()].kind.*;
+            if kind == UiNodeKind.scroll_vertical or kind == UiNodeKind.scroll_horizontal {
+                if self.mounted[id.index()].props.tag.* matches _? {
+                    return id;
+                }
+            }
+            next = self.scene.parent_of(id);
         }
-        let hit = candidate match {
-            id? => id,
-            null => return null,
+        null
+    }
+
+    fn scroll_key(*self, key: silver_window.native.DesktopKey) -> ?u32 {
+        if self.focused.* is focused? do {
+            return null while self.mounted[focused.index()].props.editing.* matches _?;
         }
+        let id? = self.scroll_parent(self.focused.*) else { return null; }
+        let item = self.mounted[id.index()];
+        let vertical = item.kind.* == UiNodeKind.scroll_vertical;
+        let accept = key match {
+            .home or .end or .page_up or .page_down => true,
+            .up or .down => vertical,
+            .left or .right => not vertical,
+            _ => false,
+        }
+        if accept { item.props.tag.* } else { null }
+    }
+
+    pub fn hit_test_tag(*self, point: Vec2) -> ?u32 {
+        let hit? = self.hit_node(point) else { return null; }
         var node = hit;
         while node.index() < self.mounted.len() {
             if self.mounted[node.index()].props.*.tag is tag? do {

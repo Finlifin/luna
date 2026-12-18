@@ -94,3 +94,22 @@ slots.elem_ptr(0usize).set_text(app, String.from_str("完成"))!;
   画布以外的工具栏等组件不受清除操作影响。
 
 当前同步软件路径支持单个无重叠的矩形画布。独立渲染线程和 GPU 外部视频源继续使用各自的提交路径。
+
+## 滚动容器
+
+`ScrollState` 保存单轴的内容长度、可视长度、当前位置和动画目标。尺寸与输入均用逻辑像素。
+`scroll_to`、`scroll_by` 和 `ensure_visible` 默认立即生效，传 `.animate = true` 可平滑滚动。
+`scroll_by` 返回越过边界的剩余距离。
+
+- 普通内容用 `ScrollView.new(.vertical, size, content_height)` 创建持久状态，
+  组合时调用 `view.wrap(tag, child, ink)`。横向改用 `.horizontal` 和内容宽度。
+- 虚拟列表在可视区内自行定位子项，调用 `view.layer(tag, children, ink)` 添加裁剪和滑块。
+  `VirtualGrid.scroll_view` 按固定单元格尺寸建立视图，`apply_scroll` 在跨过单元格边界时才重新绑定。
+- 需要单独留出轨道的布局可用 `view.bar.node(tag, view.state, ink)`。
+  `ScrollStyle` 分开设置命中宽度、常态和悬停宽度、延时与淡出时间。
+
+使用唯一的 tag。桌面按命中路径派发 `WidgetEvent.scroll(tag, input)`，
+连续滚轮事件按目标位置累计，内层越界的距离交给父容器。轨道捕获与内容指针事件互斥。
+模型在 `receive` 内调用 `view.input(input)`，返回 true 时调用 `scope.refresh()`。
+在 `sample_inputs` 内调用 `view.tick(dt)`，仅在结果为 true 时刷新，返回
+`view.needs_frame()` 使动画在淡出后停止。布局变化时用 `view.resize(size, content_height)` 更新范围。
