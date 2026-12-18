@@ -153,9 +153,6 @@ impl:code Vm {
             and row.kind != ArenaObjKind.PATTERN;
         let ty = row.ty;
         let pool = self.pool.*;
-        let result? = TermId.from_raw(pool.extra_word(ty, 0usize).unwrap()) else {
-            return error ComptimeErr.InvalidQuote;
-        }
 
         let owner? = DeclId.new(self.arena.data.get(row.words).unwrap()) else {
             return error ComptimeErr.InvalidQuote;
@@ -164,6 +161,15 @@ impl:code Vm {
         let locals = self.arena.data.get(row.words + 1usize).unwrap().as(usize);
         return error ComptimeErr.InvalidQuote while row.width < 5usize
             or (row.width - 5usize) % 4usize != 0usize;
+
+        -- The fourth payload index is the checked root's actual type.
+        -- Retain it per value even when different fragments share Any.
+        let raw = if row.kind == ArenaObjKind.CODE {
+            self.arena.data.get(row.words + 4usize).unwrap()
+        } else {
+            pool.extra_word(ty, 0usize).ok_or(ComptimeErr.InvalidQuote)!
+        }
+        let result = TermId.from_raw(raw).ok_or(ComptimeErr.InvalidQuote)!;
         let exposed = pool.extra_word(ty, 1usize).ok_or(ComptimeErr.InvalidQuote)!.as(usize);
         return error ComptimeErr.InvalidQuote while exposed > (row.width - 5usize) / 4usize;
 
@@ -242,8 +248,14 @@ impl:code Vm {
             or ((not quoted or pattern) and exposed != count);
         if quoted {
             return error ComptimeErr.InvalidQuote while pattern and root >= tail[3usize].*;
-            return error ComptimeErr.InvalidQuote while not pattern
-                and (root >= tail[2usize].* or pool.extra_word(ty, 0usize) != tail[4usize].*);
+            if not pattern {
+                let expected = pool.extra_word(ty, 0usize).ok_or(ComptimeErr.InvalidQuote)!;
+                let actual = TermId.from_raw(tail[4usize].*).ok_or(ComptimeErr.InvalidQuote)!;
+                return error ComptimeErr.InvalidQuote while root >= tail[2usize].*
+                    or not pool.contains(actual)
+                    or pool.sort(actual) != .ty
+                    or (expected != TermId.ty_any.raw_u32() and expected != actual.raw_u32());
+            }
         }
 
         for j in 0usize..count {

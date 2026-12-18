@@ -216,7 +216,15 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
             BodyOperand.pat(p)
         } else {
-            let value = self.check(source, target)!;
+            -- A gradual result describes the code container. The fragment
+            -- still needs an independently inferred runtime type.
+            let gradual = target == ty(TermId.ty_any);
+            let value = self.check(source, if gradual { null } else { target })!;
+            if gradual {
+                let actual = self.value_type(value);
+                let _ = self.runtime_port(actual.core)!;
+                return error ElabErr.InvalidType while actual.core == TermId.ty_any;
+            }
 
             if want.is_none() {
                 let t = self.runtime_port(self.value_type(value).core)!;
@@ -373,4 +381,23 @@ test quoted_generator_data_is_frozen_and_runtime_ports_take_precedence {
     std.panic.assert_eq(shadowed.locals_slice().len(), 1usize);
     let absent = expr_tests.program("comptime fn emit() -> <|-bool> { '(unbound) }", code.ref);
     std.panic.assert(absent matches error ElabErr.UnknownName);
+}
+
+test gradual_quotes_keep_the_result_of_the_selected_fragment {
+    var code = 0u16;
+    let valid =
+        expr_tests
+            .program(
+                "comptime fn emit() -> <|- Type.vars.Any> { '(42u32) } fn run() -> u32 { ~<emit()> }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert_eq(valid.ty_of(valid.root.unwrap()).unwrap().core, TermId.ty_u32);
+    let invalid =
+        expr_tests
+            .program(
+                "comptime fn emit() -> <|- Type.vars.Any> { '(true) } fn run() -> u32 { ~<emit()> }",
+                code.ref,
+            );
+    std.panic.assert(invalid matches error ElabErr.TypeMismatch);
 }
