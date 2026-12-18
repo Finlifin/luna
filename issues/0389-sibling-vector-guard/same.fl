@@ -1,0 +1,15 @@
+use std.prelude.*;
+use std.sync.Mutex;
+
+struct Store {
+    gates: Vec<Mutex<u32>>,
+    items: Vec<u32>,
+}
+
+impl Store {
+    fn append(*self, value: u32) {
+        let gate = self.gates.get_ref(0usize).unwrap();
+        let guard = gate.lock();
+        self.gates.push(Mutex<u32>.new(value));
+    }
+}
