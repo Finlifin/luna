@@ -22,6 +22,7 @@ pub struct DeclMeta {
     pub kind: NominalKind = .structure,
     pub abi: ?SymId = null,
     pub c_variadic: bool = false,
+    pub intrinsic_enum: bool = false,
     pub comptime_phase: bool = false,
     pub value_receiver: bool = false,
     pub operation_abi: ?u8 = null,
@@ -169,6 +170,15 @@ impl DenseDeclTable {
         let cols = guard.as_ptr();
         let i? = cols.local_index(id) else { return false; }
         cols.meta[i].c_variadic.* = true;
+        true
+    }
+
+    pub fn mark_intrinsic_enum(*self, id: DeclId) -> bool {
+        let guard = self.storage.write();
+        let cols = guard.as_ptr();
+        let i? = cols.local_index(id) else { return false; }
+        return false while cols.meta[i].kind.* != .enumeration;
+        cols.meta[i].intrinsic_enum.* = true;
         true
     }
 
