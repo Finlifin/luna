@@ -1,0 +1,32 @@
+struct Holder {
+    value: u32,
+}
+
+trait Sink {
+    spec fn bound(*self) -> MemoryEffect {
+        read(self)
+    }
+
+    fn mutate(*self)
+    where
+        outcomes Self.as(Sink).bound(self);
+}
+
+impl Sink for Holder {
+    spec fn bound(*self) -> MemoryEffect {
+        modify(self)
+    }
+
+    fn mutate(*self)
+    where
+        outcomes Self.as(Sink).bound(self),
+    {
+        self.value.* = 9u32;
+    }
+}
+
+test associated_effect {
+    var x = Holder { value: 1u32 }
+    x.as(Sink).mutate();
+    std.panic.assert_eq(x.value, 9u32);
+}
