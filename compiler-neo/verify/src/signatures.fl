@@ -17,6 +17,7 @@ struct Signature {
     result: ?TermId = null,
     errors: ErrorRowId = ErrorRowId.EMPTY,
     effects: EffectRowId = EffectRowId.EMPTY,
+    declares_reach: bool = false,
     returns: Vec<Place>,
     missing: Vec<Place> = Vec<Place>.new(),
 }
@@ -63,7 +64,20 @@ fn make_row(pool: *SemanticPool<>, tag: RawTermTag, items: *Vec<u32>) -> TermId 
 impl Signature {
     fn empty() -> Self = Self { returns: Vec<Place>.new() }
 
+    -- An implementation can narrow its result dependencies. Only a
+    -- syntactically absent qualifier inherits the requirement. A spec
+    -- expression that has no direct Place must not grant extra roots.
     fn read(fc: *Fcu<>, id: DeclId) -> !VerifyErr Self {
+        var sig = Self.declared(fc, id)!;
+        return sig while sig.declares_reach or sig.result.is_none();
+        let method? = conformance.requirement(fc, id)! else { return sig; }
+        let requirement = Self.declared(fc, method)!;
+        sig.declares_reach = requirement.declares_reach;
+        sig.returns.extend_from_slice(requirement.returns.as_slice());
+        sig
+    }
+
+    fn declared(fc: *Fcu<>, id: DeclId) -> !VerifyErr Self {
         let found = fc.signature(id)! {
             _ => return error VerifyErr.CfgMalformed,
         }
@@ -146,6 +160,7 @@ impl Signature {
                 tag == RawTermTag.refinement
                     and pool.extra_slice(t).len == 3u32
                     and pool.extra_word(t, 1usize) == TermId.ty_reachability.raw_u32() => {
+                    self.declares_reach.* = true;
                     let root = return_root(pool, term(pool, t, 2usize)!)!;
 
                     if root is p? do {

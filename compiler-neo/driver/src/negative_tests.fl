@@ -454,6 +454,34 @@ test inferred_locals_track_actual_borrows_without_importing_formal_paths {
     );
 }
 
+test trait_return_dependencies_are_inherited_only_when_omitted {
+    let inherited =
+        "struct Item { part:u32, } trait Data { fn field(*self, x:*u32) -> &self *u32; } "
+        "impl Data for Item { fn field(*self, x:*u32) -> *u32 { self.part } }";
+    repair(
+        7304u16,
+        "struct Item { part:u32, } trait Data { fn field(*self, x:*u32) -> &self *u32; } "
+        "impl Data for Item { fn field(*self, x:*u32) -> *u32 { x } }",
+        inherited,
+    );
+    repair(
+        7304u16,
+        "struct Item { part:u32, } trait Data { fn field(*self, x:*u32) -> &self &x *u32; } "
+        "impl Data for Item { fn field(*self, x:*u32) -> &self *u32 { x } }",
+        "struct Item { part:u32, } trait Data { fn field(*self, x:*u32) -> &self &x *u32; } "
+        "impl Data for Item { fn field(*self, x:*u32) -> *u32 { x } }",
+    );
+    repair(
+        7304u16,
+        "struct Item { part:u32, } trait Data { fn field(*self) -> &self *u32; } "
+        "impl Data for Item { fn field(*self) -> *u32 { self.part } } "
+        "pub fn get(a:*Item) -> *u32 { Item.as(Data).field(a) }",
+        "struct Item { part:u32, } trait Data { fn field(*self) -> &self *u32; } "
+        "impl Data for Item { fn field(*self) -> *u32 { self.part } } "
+        "pub fn get(a:*Item) -> &a *u32 { Item.as(Data).field(a) }",
+    );
+}
+
 test forwarding_reachable_views_keeps_the_carrier_and_checks_external_capture {
     let pointer =
         "pub fn helper(x:*u8) {} pub fn borrow(x:*u8) -> &x *u8 { x } "
