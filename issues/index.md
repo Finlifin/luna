@@ -1769,3 +1769,18 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 - `cargo test -p fcu_verify`（16 个 memory/soundness 测试目标）：全部通过。
 - `cargo test -p luna --test fcu_verify_round4_soundness_e2e -- issue_038 --test-threads=1`：3/3 通过；`cargo test -p luna --test soundness_wave8_e2e -- --test-threads=1`：2/2 通过。
 - 使用刷新后的 `./target/release/luna` 实测 `issues/0387/repro.fl`、`issues/0388/repro.fl`、`issues/0389/repro.fl` 在冷缓存、热缓存与 `--no-cache` 下全部退出 0，`issues/0389/same.fl` 三种模式全部退出 1（`E7302`）。
+
+### 2026-12-18 · @Astra · #0390、#0391、#0392 Stage-0 修复与 release 分发
+
+`dev` 已提交 `4915530de`（`fix(fcu_verify): track buffer nesting depth, preserve carried guard provenance, and allow unrelated pointer columns`），并已刷新 `./target/release/luna`（`28,992,072` bytes，SHA-256 `a4399b911fae4f28f90269ba1126ce097505108be7065099f02f7fdeacfaa457`），可直接继续自举构建与测试。
+
+根因与变更：
+- **#0390（外层向量元素锁保护内层向量扩容）**：将 `ResourceNode::interior_kills` 从布尔 `affects_nested` 泛化为分配深度区间 `[min_depth..=max_depth]` 并配合 `ViewDep::buffer_depth` 追踪。通过 `self.lanes[i].lock()` 或 `self.lanes.get_ref(i).unwrap().lock()` 取得的深度 1 锁凭证在执行 `guard.as_ptr().push(value)`（仅重分配深度 2 内层缓冲区）时不再被误伤，而深度 2 切片（`guard.as_ptr().as_slice()`）及外层向量扩容（`self.lanes.push(...)`、`issues/0389/same.fl`）仍全部报 `E7302`。
+- **#0391（条件变量交还内联锁凭证后扩容独立字段）**：按值传递已携带内联锁来源的凭证（如 `ready.wait_while(self.lock.lock(), ...)`）时保持 `interior_generation == None` 与 `field_aliased == false`，返回凭证不再误标跨字段别名；兄弟字段 `self.items.push(1u32)` 通过，等待前取得的旧指针仍报 `E7302`。
+- **#0392（写锁保护的聚合体含无关指针列）**：在 `is_inline_slot_reborrow` 中用精确的 `slot_may_alias_self_ptr` 替代粗粒度的 `!type_may_carry_view(slot)`，允许 `RwLock<Rows>` 含无关具体指针列（如 `other: Vec<*u32>`），同时继续拒绝自类型容器、无类型/多态指针（`*void`/`*dyn`/`*T`）及视图协议载体，且跨扩容的切片视图仍报 `E7302`。
+- **端到端回归测试**（`compiler/luna/tests/fcu_verify_round4_soundness_e2e.rs`）：新增 `issue_0390_0391_0392_nested_guard_condvar_sibling_and_ptr_column`，覆盖三条正例与四项健全性负例。
+
+验证：
+- `cargo test -p fcu_verify`（16 个 memory/soundness 测试目标）：全部通过。
+- `cargo test -p luna --test fcu_verify_round4_soundness_e2e -- issue_03 --test-threads=1`：4/4 通过；`cargo test -p luna --test soundness_wave8_e2e -- --test-threads=1`：2/2 通过。
+- 使用刷新后的 `./target/release/luna` 实测 `issues/0390/repro.fl`、`issues/0391/repro.fl`、`issues/0392/repro.fl` 在冷缓存、热缓存与 `--no-cache` 下全部退出 0，`issues/0389/same.fl` 三种模式全部退出 1（`E7302`）。
