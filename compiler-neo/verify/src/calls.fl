@@ -84,3 +84,35 @@ impl Call {
         error VerifyErr.CfgMalformed
     }
 }
+
+use luna_body_ir.{BodyIrBuilder, BodyOperand, RawOp}
+use luna_pool.{TermId, TypeRef}
+
+test dynamic_arguments_are_numbered_after_the_receiver {
+    let owner = DeclId.new(0u32).unwrap();
+    var b = BodyIrBuilder<>.new(owner);
+    let t = TypeRef.pure_core(TermId.TY_U32);
+    let recv = b.push_expr(RawOp.LIT_U64, 17u64, t);
+    let first = b.push_expr(RawOp.LIT_U64, 3u64, t);
+    let second = b.push_expr(RawOp.LIT_U64, 22u64, t);
+    let packet =
+        [
+            BodyOperand.word(1u32),
+            BodyOperand.word(0u32),
+            BodyOperand.word(2u32),
+            BodyOperand.word(0u32),
+            BodyOperand.word(2u32),
+            BodyOperand.word(0u32),
+            BodyOperand.word(256u32),
+            BodyOperand.expr(second),
+            BodyOperand.word(0u32),
+            BodyOperand.expr(first),
+        ];
+    let id = b.packet_expr(RawOp.DYN_CALL, .expr(recv), packet.as_slice(), t).unwrap();
+    let body = b.finish(id).unwrap();
+    let site = Call.read(body.ref, id).unwrap().unwrap();
+    std.panic.assert_eq(site.count(), 3usize);
+    std.panic.assert_eq(site.argument(body.ref, 0usize).unwrap(), recv);
+    std.panic.assert_eq(site.argument(body.ref, 1usize).unwrap(), first);
+    std.panic.assert_eq(site.argument(body.ref, 2usize).unwrap(), second);
+}
