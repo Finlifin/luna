@@ -370,13 +370,19 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 return self.typed_record(n, start, t);
             }
         }
-        let dynamic_object = target == ty(TermId.TY_OBJECT);
-        var keys = Vec<SymId>.new();
+
+        -- An unannotated object constructed at comptime is an ordered
+        -- sequence of typed entries. Only runtime anonymous records need
+        -- a unique name for every field.
+        let dynamic_object = self.phase() == .comptime_phase;
+        return error ElabErr.InvalidType while not dynamic_object and target == ty(TermId.TY_OBJECT);
+        var keys = Vec<?SymId>.new();
         var values = Vec<ExprId>.new();
         var steps = Vec<ExprId>.new();
         let spread = self.has_spread(n)!;
         for i in start..n.children.len_usize() {
-            let child = self.node(self.child(n, i)!);
+            let item = self.child(n, i)!;
+            let child = self.node(item);
             if child.element matches .clause(.expand_argument) {
                 let source = self.check(self.child(child, 0usize)!, null)!;
                 let t = self.value_type(source);
@@ -392,8 +398,11 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 }
                 continue;
             }
-            let key = child.name.ok_or(ElabErr.InvalidExpression)!;
-            var value = self.check(self.child(child, 0usize)!, null)!;
+            let named = child.element matches .clause(.property);
+            return error ElabErr.InvalidExpression while not named and not dynamic_object;
+            let key: ?SymId = if named { child.name.ok_or(ElabErr.InvalidExpression)! } else { null }
+            let expression = if named { self.child(child, 0usize)! } else { item }
+            var value = self.check(expression, null)!;
             if spread {
                 value = self.materialize(child, value)!.append(steps.ref);
             }
@@ -401,6 +410,7 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             keys.push(key);
         }
         for i in 0usize..keys.len() {
+            break while dynamic_object;
             for j in 0usize..i {
                 return error ElabErr.InvalidExpression while keys.get(i) == keys.get(j);
             }
@@ -409,7 +419,11 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         var packet = Vec<BodyOperand>.new();
         let value = if dynamic_object {
             for i in 0usize..count {
-                packet.push(.symbol(keys.get(i).unwrap()));
+                if keys.get(i).unwrap() is name? do {
+                    packet.push(.symbol(name));
+                } else {
+                    packet.push(.absent);
+                }
                 packet.push(.expr(values.get(i).unwrap()));
             }
             self.packet(n, RawOp.OBJECT, .word(count.as(u32)), packet.as_slice(), ty(TermId.TY_OBJECT))!
@@ -425,7 +439,7 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             var words = Vec<u32>.new();
             words.push(count.as(u32));
             for i in 0usize..count {
-                words.push(keys.get(i).unwrap().raw_u32());
+                words.push(keys.get(i).unwrap().unwrap().raw_u32());
                 words.push(cores.get(i).unwrap().raw_u32());
             }
             let core = fc.pool.intern(RawTermTag.RECORD, 0u32, words.as_slice());
@@ -558,4 +572,29 @@ test generic_field_defaults_use_the_constructed_instance {
     std.panic.assert(missing matches error ElabErr.InvalidExpression);
     let cycle = expr_tests.program("struct Nested { n:u32 = Nested {}.n, } fn bad() -> Nested { Nested {} }", code.ref);
     std.panic.assert(cycle matches error ElabErr.InvalidExpression);
+}
+
+test comptime_object_entries_keep_their_order_names_and_types {
+    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file = expr_tests.frontend("pub const sample = { k:true, 8u32, k:{ nested:.tag } }", fc.ref.strings);
+    let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    literals.prepare_literals(fc.ref, input);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    infra_tests.register(input, pt.ref);
+    let id = input.decl(0usize).unwrap();
+    let evaluated = infra_eval.elaborate_const_val(pt.ref, input, id)# {
+        luna_base.emit_diag(_) => std.panic.panic("unexpected Object diagnostic"),
+    }
+    let pool = fc.ref.pool;
+    let value = evaluated.unwrap();
+    std.panic.assert_eq(fc.ref.decls.signature(id).unwrap().term(), TermId.TY_OBJECT);
+    std.panic.assert_eq(pool.tag_of(value), RawTermTag.VAL_RECORD);
+    std.panic.assert_eq(pool.extra_word(value, 0usize), 3u32);
+    std.panic.assert_eq(pool.extra_word(value, 1usize), pool.extra_word(value, 5usize));
+    std.panic.assert_eq(pool.extra_word(value, 3usize), u32.MAX);
+    std.panic.assert_eq(pool.extra_word(value, 7usize), TermId.TY_BOOL.raw_u32());
+    std.panic.assert_eq(pool.extra_word(value, 8usize), TermId.TY_U32.raw_u32());
+    std.panic.assert_eq(pool.extra_word(value, 9usize), TermId.TY_OBJECT.raw_u32());
+    let nested = TermId.from_raw(pool.extra_word(value, 6usize).unwrap()).unwrap();
+    std.panic.assert_eq(pool.extra_word(nested, 3usize), TermId.TY_SYMBOL.raw_u32());
 }
