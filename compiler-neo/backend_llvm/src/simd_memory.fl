@@ -1,0 +1,50 @@
+use emit_fn.Writer;
+use emit_simd.{extract, insert, lane_index}
+use ir_helpers.{Operand, addr_of}
+use luna_iir.IntrinsicOperation;
+use std.prelude.*;
+use types.VectorShape;
+
+fn access(w: *Writer, op: IntrinsicOperation, shape: VectorShape, args: Slice<Operand>) -> Operand {
+    let ir = w.ir;
+    var address = addr_of(ir.convert(.inttoptr, args[0usize].*, .pointer));
+    let stride = shape.width / 8u32;
+    if op matches .simd_load_aligned or .simd_store_aligned {
+        address.alignment = (stride * shape.lanes).min(64u32);
+    }
+    if op matches .simd_load_aligned or .simd_load_unaligned {
+        return ir.load(.vector(shape), address);
+    }
+    if op matches .simd_store_aligned or .simd_store_unaligned {
+        ir.store(address, args[1usize].*);
+        return null;
+    }
+
+    -- Inactive addresses need not exist. Branch before forming the GEP.
+    let load = op == .simd_masked_load;
+    let mask = args[1usize].*;
+    let value = args[2usize].*;
+    let output = ir.alloc_slot(if load { .vector(shape) } else { .unit_type });
+    if load {
+        ir.store_slot(output, value);
+    }
+    for i in 0u32..shape.lanes {
+        let bit = ir.number(.integer(64u32), 1u64.wrapping_shl(i));
+        let active = ir.cmp(.eq, ir.math(.bit_and, mask, bit), bit);
+        let yes = w.fresh();
+        let after = w.fresh();
+        w.branch(active, yes, after);
+        w.mark(yes);
+        let at = lane_index(ir, i);
+        let ptr = ir.at_offset(address, i * stride);
+        if load {
+            let item = ir.load(shape.lane(), ptr);
+            ir.store_slot(output, insert(ir, ir.load_slot(output), at, item));
+        } else {
+            ir.store(ptr, extract(ir, value, at, shape));
+        }
+        w.jump(after);
+        w.mark(after);
+    }
+    ir.load_slot(output)
+}

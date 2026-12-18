@@ -1,0 +1,62 @@
+use backend.LlvmBackendErr;
+use emit_simd.{extract, insert, lane_index}
+use ir_helpers.{IrEmit, Operand, kind_of, retype}
+use std.prelude.*;
+use types.{LlvmTypeKind, VectorShape}
+
+fn real(ir: *IrEmit, ty: LlvmTypeKind, x: f64) -> Operand {
+    ir.keep(ty, ir.f.*.constant_real(ir.ty(ty), x).unwrap())
+}
+
+fn test_real(ir: *IrEmit, pred: llvm_kit.RealPredicate, a: Operand, b: Operand) -> Operand {
+    let bit = ir.builder.compare_real(pred, ir.resolve_value(a), ir.resolve_value(b)).unwrap();
+    ir.keep(.integer(1u32), bit)
+}
+
+-- Saturating float-to-int. Powers of two are exactly representable in
+-- both supported source formats. Select a safe input before conversion,
+-- including for NaN and both infinities.
+fn saturate(ir: *IrEmit, value: Operand, dest: VectorShape) -> Operand {
+    let ty = kind_of(value);
+    let width = if dest.signed { dest.width - 1u32 } else { dest.width }
+    let bound = 1u64.wrapping_shl(width - 1u32).as(f64) * 2.0f64;
+    let top = if width == 64u32 { u64.MAX } else { 1u64.wrapping_shl(width) - 1u64 }
+    let bottom = if dest.signed { 1u64.wrapping_shl(width) } else { 0u64 }
+    let high = test_real(ir, .oge, value, real(ir, ty, bound));
+    let low = test_real(ir, .ole, value, real(ir, ty, if dest.signed { -bound } else { 0.0f64 }));
+    let nan = test_real(ir, .uno, value, value);
+    let invalid = ir.math(.bit_or, nan, ir.math(.bit_or, high, low));
+    let clean = ir.choose(invalid, real(ir, ty, 0.0f64), value);
+    let x = ir.convert(if dest.signed { .fptosi } else { .fptoui }, clean, dest.lane());
+    let y = ir.choose(low, ir.number(dest.lane(), bottom), x);
+    ir.choose(high, ir.number(dest.lane(), top), y)
+}
+
+fn convert(
+    ir: *IrEmit,
+    value: Operand,
+    source: VectorShape,
+    output: LlvmTypeKind,
+) -> !LlvmBackendErr Operand {
+    let .vector(dest) = output else { return error LlvmBackendErr.VerificationFailed; }
+    return error LlvmBackendErr.VerificationFailed while source.lanes != dest.lanes;
+    if source.real and not dest.real {
+        var result = ir.number(output, 0u64);
+        for i in 0u32..source.lanes {
+            let at = lane_index(ir, i);
+            let elem = extract(ir, value, at, source);
+            result = insert(ir, result, at, saturate(ir, elem, dest));
+        }
+        return result;
+    }
+
+    let op: llvm_kit.Cast = when {
+        dest.real and not source.real => if source.signed { .sitofp } else { .uitofp },
+        source.width == dest.width => return retype(value, output),
+        source.real => if source.width < dest.width { .fpext } else { .fptrunc },
+        source.width > dest.width => .trunc,
+        source.signed => .sext,
+        else => .zext,
+    }
+    ir.convert(op, value, output)
+}

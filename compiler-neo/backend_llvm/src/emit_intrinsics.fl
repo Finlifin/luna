@@ -63,6 +63,7 @@ struct IntrinsicCall {
     arguments: Slice<Operand>,
 
     impl use @emit_scalar.scalar;
+    impl use @emit_simd.vectors;
     impl use @emit_text.text_intrinsics;
     impl use @emit_atomic.atomic_intrinsics;
     impl use @emit_memory.memory_intrinsics;
@@ -80,6 +81,7 @@ impl IntrinsicCall {
 
     fn emit(*self) -> !LlvmBackendErr Operand {
         let op = self.op.*;
+        return self.vector_operation() while op.simd_signature().is_some();
         op match {
             .abort => {
                 self.writer.*.trap();

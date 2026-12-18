@@ -105,7 +105,10 @@ impl IrEmit {
         let repr = if ty == .unit_type { LlvmTypeKind.integer(8u32) } else { ty }
         let width = repr.width(self.bits.*);
         var alignment = 1u32;
-        while alignment < 16u32 and alignment * 8u32 < width {
+
+        -- A vector can also be nested in an aggregate's byte image.
+        let limit = if repr matches .vector(_) or .aggregate(_) { 64u32 } else { 16u32 }
+        while alignment < limit and alignment * 8u32 < width {
             alignment *= 2u32;
         }
         let slot = self.f.*.aligned_slot(self.ty(repr), alignment).unwrap();
@@ -192,7 +195,7 @@ impl IrEmit {
 
     fn number(*self, k: LlvmTypeKind, bits: u64) -> Operand {
         return null while k == .unit_type;
-        if k == .pointer or k.floating() {
+        if k == .pointer or k.floating() or (k matches .vector(_)) {
             let raw = self.number(.integer(k.width(self.bits.*)), bits);
             return self.convert(if k == .pointer { .inttoptr } else { .bitcast }, raw, k);
         }
@@ -221,6 +224,10 @@ impl IrEmit {
         let a = f.width(width);
         let b = k.width(width);
         return error LlvmBackendErr.UnsupportedIirOp while a == 0u32 or b == 0u32;
+        if (f matches .vector(_)) or (k matches .vector(_)) {
+            return error LlvmBackendErr.UnsupportedIirOp while a != b or f == .pointer or k == .pointer;
+            return self.convert(.bitcast, v, k);
+        }
         let op: llvm_kit.Cast = when {
             f == .pointer => .ptrtoint,
             k == .pointer => .inttoptr,

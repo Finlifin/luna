@@ -1,0 +1,165 @@
+use backend.LlvmBackendErr;
+use emit_fn.Writer;
+use emit_simd.{extract, lane_index, splat}
+use ir_helpers.{IrEmit, Operand, kind_of}
+use luna_iir.IntrinsicOperation;
+use std.prelude.*;
+use types.{LlvmTypeKind, VectorShape}
+
+fn invoke(w: *Writer, which: llvm_kit.Intrinsic, args: Slice<Operand>) -> !LlvmBackendErr Operand {
+    let kind = kind_of(args[0usize].*);
+    let module = w.frame.module.*;
+    let target = module.ir.*.intrinsic(which, w.ir.ty(kind))! {
+        _ => return error LlvmBackendErr.UnsupportedIirOp,
+    }
+    var inputs = w.operands(args);
+    if which matches .abs or .ctlz or .cttz {
+        -- Both abs(INT_MIN) and the zero counts have defined results.
+        inputs.push(w.ir.f.*.boolean(false));
+    }
+    let result = w.ir.builder.call(target, inputs.as_slice())! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    w.ir.keep(kind, result)
+}
+
+fn extrema(shape: VectorShape, minimum: bool) -> llvm_kit.Intrinsic {
+    when {
+        shape.real => if minimum { .minnum } else { .maxnum },
+        shape.signed => if minimum { .smin } else { .smax },
+        else => if minimum { .umin } else { .umax },
+    }
+}
+
+fn native(op: IntrinsicOperation, shape: VectorShape) -> !LlvmBackendErr llvm_kit.Intrinsic {
+    op match {
+        .simd_abs => if shape.real { .fabs } else { .abs },
+        .simd_min or .simd_max => extrema(shape, op == .simd_min),
+        .simd_sat_add => if shape.signed { .sadd_sat } else { .uadd_sat },
+        .simd_sat_sub => if shape.signed { .ssub_sat } else { .usub_sat },
+        .simd_sqrt => .sqrt,
+        .simd_fma => .fma,
+        .simd_floor => .floor,
+        .simd_ceil => .ceil,
+        .simd_trunc => .trunc,
+        .simd_round => .roundeven,
+        .simd_bswap => .bswap,
+        .simd_ctpop => .ctpop,
+        .simd_ctlz => .ctlz,
+        .simd_cttz => .cttz,
+        _ => error LlvmBackendErr.UnsupportedIirOp,
+    }
+}
+
+fn binary(op: IntrinsicOperation, shape: VectorShape) -> !LlvmBackendErr llvm_kit.Arithmetic {
+    op match {
+        .simd_add or .simd_reduce_add => if shape.real { .fadd } else { .add },
+        .simd_mul or .simd_reduce_mul => if shape.real { .fmul } else { .mul },
+        .simd_sub => if shape.real { .fsub } else { .sub },
+        .simd_div =>
+            when {
+                shape.real => .fdiv,
+                shape.signed => .sdiv,
+                else => .udiv,
+            },
+        .simd_rem =>
+            when {
+                shape.real => .frem,
+                shape.signed => .srem,
+                else => .urem,
+            },
+        .simd_and or .simd_reduce_and => .bit_and,
+        .simd_or or .simd_reduce_or => .bit_or,
+        .simd_xor or .simd_reduce_xor => .bit_xor,
+        _ => error LlvmBackendErr.UnsupportedIirOp,
+    }
+}
+
+fn reduce(
+    w: *Writer,
+    op: IntrinsicOperation,
+    shape: VectorShape,
+    vector: Operand,
+) -> !LlvmBackendErr Operand {
+    let ir = w.ir;
+    var value = extract(ir, vector, lane_index(ir, 0u32), shape);
+    if shape.real and (op matches .simd_reduce_add or .simd_reduce_mul) {
+        let init = if op == .simd_reduce_add { -0.0f64 } else { 1.0f64 }
+        let seed = ir.keep(shape.lane(), ir.f.*.constant_real(ir.ty(shape.lane()), init).unwrap());
+        value = ir.math(binary(op, shape)!, seed, value);
+    }
+    for i in 1u32..shape.lanes {
+        let next = extract(ir, vector, lane_index(ir, i), shape);
+        if op matches .simd_reduce_min or .simd_reduce_max {
+            let which = extrema(shape, op == .simd_reduce_min);
+            let pair = [value, next];
+            value = invoke(w, which, pair.as_slice())!;
+        } else {
+            value = ir.math(binary(op, shape)!, value, next);
+        }
+    }
+    value
+}
+
+fn negate(ir: *IrEmit, shape: VectorShape, value: Operand) -> !LlvmBackendErr Operand {
+    if not shape.real {
+        return ir.math(.sub, ir.number(kind_of(value), 0u64), value);
+    }
+
+    -- Flip just the sign to preserve signed zero and NaN payloads.
+    let ints = VectorShape { width: shape.width, lanes: shape.lanes }
+    let sign = ir.number(ints.lane(), 1u64.wrapping_shl(shape.width - 1u32));
+    let raw = ir.reinterpret(value, .vector(ints))!;
+    ir.reinterpret(ir.math(.bit_xor, raw, splat(ir, ints, sign)), kind_of(value))
+}
+
+fn arithmetic(
+    w: *Writer,
+    op: IntrinsicOperation,
+    shape: VectorShape,
+    args: Slice<Operand>,
+) -> !LlvmBackendErr Operand {
+    let ir = w.ir;
+    let x = args[0usize].*;
+    return x while op == .simd_abs and not shape.real and not shape.signed;
+    return x while op == .simd_bswap and shape.width == 8u32;
+
+    op match {
+        .simd_add
+        or .simd_sub
+        or .simd_mul
+        or .simd_div
+        or .simd_rem
+        or .simd_and
+        or .simd_or
+        or .simd_xor => {
+            let y = args[1usize].*;
+            if not shape.real and (op matches .simd_div or .simd_rem) {
+                simd_compare.check_divisor(w, shape, x, y);
+            }
+            ir.math(binary(op, shape)!, x, y)
+        },
+        .simd_neg => negate(ir, shape, x),
+        .simd_not or .simd_andnot => {
+            let all = splat(ir, shape, ir.number(shape.lane(), u64.MAX));
+            let inv = ir.math(.bit_xor, x, all);
+            return inv while op == .simd_not;
+            ir.math(.bit_and, inv, args[1usize].*)
+        },
+        .simd_shl or .simd_shr => {
+            let mask = ir.number(shape.lane(), (shape.width - 1u32).as(u64));
+            let shift = ir.math(.bit_and, args[1usize].*, splat(ir, shape, mask));
+            let which: llvm_kit.Arithmetic = when {
+                op == .simd_shl => .shl,
+                shape.signed => .ashr,
+                else => .lshr,
+            }
+            ir.math(which, x, shift)
+        },
+        .simd_rotl or .simd_rotr => {
+            let inputs = [x, x, args[1usize].*];
+            invoke(w, if op == .simd_rotl { .fshl } else { .fshr }, inputs.as_slice())
+        },
+        _ => invoke(w, native(op, shape)!, args),
+    }
+}

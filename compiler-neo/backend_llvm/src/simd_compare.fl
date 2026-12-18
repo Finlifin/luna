@@ -1,0 +1,88 @@
+use backend.LlvmBackendErr;
+use emit_fn.Writer;
+use emit_simd.splat;
+use ir_helpers.{IrEmit, Operand, kind_of}
+use luna_iir.IntrinsicOperation;
+use std.prelude.*;
+use types.{LlvmTypeKind, VectorShape}
+
+fn integer_test(
+    ir: *IrEmit,
+    shape: VectorShape,
+    pred: llvm_kit.IntPredicate,
+    a: Operand,
+    b: Operand,
+) -> Operand {
+    let bits = ir.builder.compare(pred, ir.resolve_value(a), ir.resolve_value(b)).unwrap();
+    ir.keep(shape.flags(), bits)
+}
+
+fn real_predicate(op: IntrinsicOperation) -> !LlvmBackendErr llvm_kit.RealPredicate {
+    op match {
+        .simd_eq => .oeq,
+        .simd_ne => .une,
+        .simd_lt => .olt,
+        .simd_le => .ole,
+        .simd_gt => .ogt,
+        .simd_ge => .oge,
+        _ => error LlvmBackendErr.VerificationFailed,
+    }
+}
+
+fn integer_predicate(op: IntrinsicOperation, signed: bool) -> !LlvmBackendErr llvm_kit.IntPredicate {
+    op match {
+        .simd_eq => .eq,
+        .simd_ne => .ne,
+        .simd_lt => if signed { .slt } else { .ult },
+        .simd_le => if signed { .sle } else { .ule },
+        .simd_gt => if signed { .sgt } else { .ugt },
+        .simd_ge => if signed { .sge } else { .uge },
+        _ => error LlvmBackendErr.VerificationFailed,
+    }
+}
+
+fn mask(
+    ir: *IrEmit,
+    op: IntrinsicOperation,
+    shape: VectorShape,
+    args: Slice<Operand>,
+) -> !LlvmBackendErr Operand {
+    let a = args[0usize].*;
+    let flags = when {
+        op == .simd_msb_mask => integer_test(ir, shape, .slt, a, ir.number(kind_of(a), 0u64)),
+        shape.real => {
+            let pred = real_predicate(op)!;
+            let av = ir.resolve_value(a);
+            let bv = ir.resolve_value(args[1usize].*);
+            ir.keep(shape.flags(), ir.builder.compare_real(pred, av, bv).unwrap())
+        },
+        else => integer_test(ir, shape, integer_predicate(op, shape.signed)!, a, args[1usize].*),
+    }
+    let bits = ir.convert(.bitcast, flags, .integer(shape.lanes));
+    ir.cast(bits, .integer(64u32), false, false)
+}
+
+fn blend(ir: *IrEmit, shape: VectorShape, args: Slice<Operand>) -> !LlvmBackendErr Operand {
+    let bits = ir.cast(args[0usize].*, .integer(shape.lanes), false, false)!;
+    let flags = ir.convert(.bitcast, bits, shape.flags());
+    let int_ty = LlvmTypeKind.vector(VectorShape { width: shape.width, lanes: shape.lanes });
+    let expanded = ir.convert(.sext, flags, int_ty);
+    let a = ir.reinterpret(args[1usize].*, int_ty)!;
+    let b = ir.reinterpret(args[2usize].*, int_ty)!;
+    let diff = ir.math(.bit_and, expanded, ir.math(.bit_xor, a, b));
+    ir.reinterpret(ir.math(.bit_xor, b, diff), .vector(shape))
+}
+
+-- Guard before emitting an instruction that could introduce LLVM poison.
+fn check_divisor(w: *Writer, shape: VectorShape, a: Operand, b: Operand) {
+    let ir = w.ir;
+    var bad = integer_test(ir, shape, .eq, b, ir.number(kind_of(b), 0u64));
+    if shape.signed {
+        let sign = ir.number(shape.lane(), 1u64.wrapping_shl(shape.width - 1u32));
+        let min = integer_test(ir, shape, .eq, a, splat(ir, shape, sign));
+        let neg = integer_test(ir, shape, .eq, b, splat(ir, shape, ir.number(shape.lane(), u64.MAX)));
+        bad = ir.math(.bit_or, bad, ir.math(.bit_and, min, neg));
+    }
+    let bits = ir.convert(.bitcast, bad, .integer(shape.lanes));
+    w.emit_cond_trap(ir.cmp(.eq, bits, ir.number(kind_of(bits), 0u64)));
+}
