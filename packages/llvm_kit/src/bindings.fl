@@ -538,6 +538,33 @@ typealias LLVMCreateEnumAttributeFn =
 typealias LLVMCreateTypeAttributeFn =
     ^attrs.abi(.c)
     unsafe fn(Handle, u32, Handle) -> Handle;
+typealias LLVMPositionBuilderBeforeFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle) -> void;
+typealias LLVMSetModuleInlineAsm2Fn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, *u8, usize) -> void;
+typealias LLVMAddCallSiteAttributeFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, u32, Handle) -> void;
+typealias LLVMGetOperandFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, u32) -> Handle;
+typealias LLVMIsAPHINodeFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> ?Handle;
+typealias LLVMIsFunctionVarArgFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> i32;
+typealias LLVMGetFunctionCallConvFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> u32;
+typealias LLVMBuildFNegFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, *u8) -> Handle;
+typealias LLVMConstArray2Fn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, *Handle, u64) -> Handle;
 typealias LLVMAddAttributeAtIndexFn =
     ^attrs.abi(.c)
     unsafe fn(Handle, u32, Handle) -> void;
@@ -604,6 +631,15 @@ pub struct Llvm {
     LLVMGetEnumAttributeKindForName: Binding<LLVMGetEnumAttributeKindForNameFn>,
     LLVMCreateEnumAttribute: Binding<LLVMCreateEnumAttributeFn>,
     LLVMCreateTypeAttribute: Binding<LLVMCreateTypeAttributeFn>,
+    LLVMPositionBuilderBefore: Binding<LLVMPositionBuilderBeforeFn>,
+    LLVMSetModuleInlineAsm2: Binding<LLVMSetModuleInlineAsm2Fn>,
+    LLVMAddCallSiteAttribute: Binding<LLVMAddCallSiteAttributeFn>,
+    LLVMGetOperand: Binding<LLVMGetOperandFn>,
+    LLVMIsAPHINode: Binding<LLVMIsAPHINodeFn>,
+    LLVMIsFunctionVarArg: Binding<LLVMIsFunctionVarArgFn>,
+    LLVMGetFunctionCallConv: Binding<LLVMGetFunctionCallConvFn>,
+    LLVMBuildFNeg: Binding<LLVMBuildFNegFn>,
+    LLVMConstArray2: Binding<LLVMConstArray2Fn>,
     LLVMAddAttributeAtIndex: Binding<LLVMAddAttributeAtIndexFn>,
     LLVMSetVisibility: Binding<LLVMSetVisibilityFn>,
     LLVMSetThreadLocalMode: Binding<LLVMSetThreadLocalModeFn>,
@@ -848,6 +884,33 @@ impl Llvm {
                 _ => return error LlvmErr.Symbol,
             },
             LLVMCreateTypeAttribute: lib.require("LLVMCreateTypeAttribute", LLVMCreateTypeAttributeFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMPositionBuilderBefore: lib.require("LLVMPositionBuilderBefore", LLVMPositionBuilderBeforeFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMSetModuleInlineAsm2: lib.require("LLVMSetModuleInlineAsm2", LLVMSetModuleInlineAsm2Fn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMAddCallSiteAttribute: lib.require("LLVMAddCallSiteAttribute", LLVMAddCallSiteAttributeFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetOperand: lib.require("LLVMGetOperand", LLVMGetOperandFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMIsAPHINode: lib.require("LLVMIsAPHINode", LLVMIsAPHINodeFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMIsFunctionVarArg: lib.require("LLVMIsFunctionVarArg", LLVMIsFunctionVarArgFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetFunctionCallConv: lib.require("LLVMGetFunctionCallConv", LLVMGetFunctionCallConvFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildFNeg: lib.require("LLVMBuildFNeg", LLVMBuildFNegFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMConstArray2: lib.require("LLVMConstArray2", LLVMConstArray2Fn)! {
                 _ => return error LlvmErr.Symbol,
             },
             LLVMAddAttributeAtIndex: lib.require("LLVMAddAttributeAtIndex", LLVMAddAttributeAtIndexFn)! {

@@ -127,6 +127,7 @@ impl Context {
 
 pub struct Module {
     impl use @linker.linker;
+    impl use @sites.module_ops;
     impl use @target.bitstream;
     impl use @thin.thin;
     impl use @intrinsics.intrinsics;
@@ -146,6 +147,10 @@ impl Drop for Module {
 pub enum CallingConvention {
     c,
     fast,
+    cold,
+    stdcall,
+    win64,
+    sysv64,
 }
 
 derive Clone, Copy for CallingConvention;
@@ -155,6 +160,10 @@ impl CallingConvention {
         self match {
             .c => 0u32,
             .fast => 8u32,
+            .cold => 9u32,
+            .stdcall => 64u32,
+            .win64 => 79u32,
+            .sysv64 => 78u32,
         }
     }
 }
@@ -184,13 +193,28 @@ impl Module {
     }
 
     -- Keep void out of storable LlvmType values.
-    pub fn procedure(*self, name: str, inputs: Slice<LlvmType>, .convention: CallingConvention = .c) -> &self !LlvmErr Function {
+    pub fn procedure(
+        *self,
+        name: str,
+        inputs: Slice<LlvmType>,
+        .convention: CallingConvention = .c,
+        .variadic: bool = false,
+        .reuse: bool = false,
+    ) -> &self !LlvmErr Function {
         let ctx = self.context.*;
         let result = unsafe { ctx.api.*.LLVMVoidTypeInContext.get()(ctx.raw.*) }
-        self.declare(name, LlvmType { context: ctx, raw: result }, inputs, .convention = convention)
+        self.declare(name, LlvmType { context: ctx, raw: result }, inputs, .convention = convention, .variadic = variadic, .reuse = reuse)
     }
 
-    pub fn declare(*self, name: str, ty: LlvmType, inputs: Slice<LlvmType>, .convention: CallingConvention = .c) -> &(self, ty) !LlvmErr Function {
+    pub fn declare(
+        *self,
+        name: str,
+        ty: LlvmType,
+        inputs: Slice<LlvmType>,
+        .convention: CallingConvention = .c,
+        .variadic: bool = false,
+        .reuse: bool = false,
+    ) -> &(self, ty) !LlvmErr Function {
         return error LlvmErr.ContextMismatch while ty.context.raw.* != self.context.*.raw.*;
         return error LlvmErr.InvalidName while name.is_empty();
         return error LlvmErr.Parameter while inputs.len() > 4294967295usize;
@@ -201,19 +225,24 @@ impl Module {
             return error LlvmErr.ContextMismatch while param.context.raw.* != self.context.*.raw.*;
             params.push(param.raw);
         }
+        let sig = unsafe { self.context.*.api.*.LLVMFunctionType.get()(ty.raw, params.as_ptr(), arity, variadic.as(i32)) }
         let raw = with_cstr(
             name,
             |p| {
                 -- The parameter array covers the checked arity. LLVM copies the list and name.
                 unsafe {
-                    if
-                        self.context.*.api.*.LLVMGetNamedFunction.get()(self.raw.*, p).is_some()
-                            or self.context.*.api.*.LLVMGetNamedGlobal.get()(self.raw.*, p).is_some()
-                    {
+                    let api = self.context.*.api.*;
+                    let existing = api.LLVMGetNamedFunction.get()(self.raw.*, p);
+                    if existing is f? do {
+                        return existing while reuse
+                            and api.LLVMGlobalGetValueType.get()(f) == sig
+                            and api.LLVMGetFunctionCallConv.get()(f) == convention.code();
+                    }
+                    if existing.is_some() or api.LLVMGetNamedGlobal.get()(self.raw.*, p).is_some() {
                         let duplicate: ?Handle = null;
                         return duplicate;
                     }
-                    let sig = self.context.*.api.*.LLVMFunctionType.get()(ty.raw, params.as_ptr(), arity, 0i32);
+
                     let added: ?Handle = self.context.*.api.*.LLVMAddFunction.get()(self.raw.*, p, sig);
                     added
                 }
@@ -300,6 +329,7 @@ pub struct Function {
     impl use @attributes.function_properties;
     impl use @arithmetic.constants;
     impl use @memory.allocation;
+    impl use @sites.data;
 
     module: *Module,
     raw: Handle,
@@ -448,6 +478,7 @@ impl Function {
 pub struct Builder {
     impl use @arithmetic.arithmetic;
     impl use @instructions.instructions;
+    impl use @sites.sites;
     impl use @memory.memory;
     impl use @intrinsics.assembly;
     impl use @debug_info.location;
@@ -464,6 +495,21 @@ impl Drop for Builder {
 }
 
 impl BasicBlock {
+    -- Use a separate insertion point to leave the caller's builder untouched.
+    fn head(self, before_phis: bool) -> &self Builder {
+        let builder = self.builder();
+        let api = self.module.context.*.api.*;
+        var current = unsafe { api.LLVMGetFirstInstruction.get()(self.raw) }
+        while current is inst? do {
+            if before_phis or unsafe { api.LLVMIsAPHINode.get()(inst) }.is_none() {
+                unsafe { api.LLVMPositionBuilderBefore.get()(builder.raw, inst) }
+                break;
+            }
+            current = unsafe { api.LLVMGetNextInstruction.get()(inst) }
+        }
+        builder
+    }
+
     pub fn builder(self) -> &self Builder {
         -- Both handles come from this module and share one context.
         let raw = unsafe {
@@ -506,16 +552,23 @@ impl Builder {
         convention: CallingConvention,
     ) -> &pointer !LlvmErr Value {
         return error LlvmErr.ContextMismatch while pointer.module.context.*.raw.* != result.context.raw.*;
-        let raw = self.emit_indirect(pointer, args, result.raw, convention)!;
+        let raw = self.emit_indirect(pointer, args, result.raw, convention, null)!;
         Value { module: pointer.module, function: pointer.function, raw: raw }
     }
 
     pub unsafe fn call_indirect_void(*self, pointer: Value, args: Slice<Value>, convention: CallingConvention) -> !LlvmErr void {
         let ctx = pointer.module.context.*;
-        let _ = self.emit_indirect(pointer, args, ctx.api.*.LLVMVoidTypeInContext.get()(ctx.raw.*), convention)!;
+        let _ = self.emit_indirect(pointer, args, ctx.api.*.LLVMVoidTypeInContext.get()(ctx.raw.*), convention, null)!;
     }
 
-    unsafe fn emit_indirect(*self, pointer: Value, args: Slice<Value>, result: Handle, convention: CallingConvention) -> !LlvmErr Handle {
+    unsafe fn emit_indirect(
+        *self,
+        pointer: Value,
+        args: Slice<Value>,
+        result: Handle,
+        convention: CallingConvention,
+        fixed: ?u32,
+    ) -> !LlvmErr Handle {
         self.check(pointer)!;
         let api = pointer.module.context.*.api.*;
         return error LlvmErr.Parameter while api.LLVMGetTypeKind.get()(api.LLVMTypeOf.get()(pointer.raw)) != 12i32;
@@ -529,7 +582,8 @@ impl Builder {
             values.push(arg.raw);
         }
         let count = args.len().as(u32);
-        let sig = api.LLVMFunctionType.get()(result, types.as_ptr(), count, 0i32);
+        return error LlvmErr.Parameter while fixed.unwrap_or(count) > count;
+        let sig = api.LLVMFunctionType.get()(result, types.as_ptr(), fixed.unwrap_or(count), fixed.is_some().as(i32));
         let call = api.LLVMBuildCall2.get()(self.raw.*, sig, pointer.raw, values.as_ptr(), count, "\0".ptr());
         api.LLVMSetInstructionCallConv.get()(call, convention.code());
         call
@@ -539,7 +593,12 @@ impl Builder {
         self.check_open()!;
         let caller = self.block.*;
         return error LlvmErr.FunctionMismatch while caller.module != callee.module;
-        return error LlvmErr.Parameter while args.len() != callee.arity.as(usize);
+        let variadic = unsafe {
+            caller.module.context.*.api.*.LLVMIsFunctionVarArg.get()(caller.module.context.*.api.*.LLVMGlobalGetValueType.get()(callee.raw)) != 0i32
+        }
+        return error LlvmErr.Parameter while args.len() > u32.MAX.as(usize)
+            or args.len() < callee.arity.as(usize)
+            or (not variadic and args.len() != callee.arity.as(usize));
 
         -- Function creation bounds the arity. Check every argument before
         -- LLVM sees the call, including type identity across functions.
@@ -550,6 +609,10 @@ impl Builder {
         for i in 0usize..args.len() {
             let arg? = args.get(i) else { return error LlvmErr.Parameter; }
             self.check(arg)!;
+            if i >= callee.arity.as(usize) {
+                params.push(arg.raw);
+                continue;
+            }
             let expected = callee.parameter(i.as(u32))!;
             let same = unsafe { api.LLVMTypeOf.get()(arg.raw) == api.LLVMTypeOf.get()(expected.raw) }
             return error LlvmErr.Width while not same;
@@ -557,7 +620,7 @@ impl Builder {
         }
         let raw = unsafe {
             let sig = api.LLVMGlobalGetValueType.get()(callee.raw);
-            let call = api.LLVMBuildCall2.get()(self.raw.*, sig, callee.raw, params.as_ptr(), callee.arity, "\0".ptr());
+            let call = api.LLVMBuildCall2.get()(self.raw.*, sig, callee.raw, params.as_ptr(), args.len().as(u32), "\0".ptr());
             api.LLVMSetInstructionCallConv.get()(call, callee.convention.code());
             call
         }
@@ -651,7 +714,8 @@ impl Builder {
     pub fn compare(*self, pred: IntPredicate, lhs: Value, rhs: Value) -> &lhs !LlvmErr Value {
         self.check_pair(lhs, rhs)!;
         let api = lhs.module.context.*.api.*;
-        require_integer(api, unsafe { api.LLVMTypeOf.get()(lhs.raw) })!;
+        let lane = arithmetic.Shape.read(api, unsafe { api.LLVMTypeOf.get()(lhs.raw) }).kind;
+        return error LlvmErr.Width while lane != 8i32 and lane != 12i32;
         let raw = unsafe { lhs.module.context.*.api.*.LLVMBuildICmp.get()(self.raw.*, pred.code(), lhs.raw, rhs.raw, "\0".ptr()) }
         Value { module: lhs.module, function: lhs.function, raw: raw }
     }
@@ -732,8 +796,9 @@ impl Builder {
         let api = a.module.context.*.api.*;
         let values: Array<Handle, 2> = [a.raw, b.raw];
         let blocks: Array<Handle, 2> = [left.raw, right.raw];
+        let head = self.block.*.head(true);
         let raw = unsafe {
-            let phi = api.LLVMBuildPhi.get()(self.raw.*, api.LLVMTypeOf.get()(a.raw), "\0".ptr());
+            let phi = api.LLVMBuildPhi.get()(head.raw, api.LLVMTypeOf.get()(a.raw), "\0".ptr());
             api.LLVMAddIncoming.get()(phi, values.as_mut_ptr(), blocks.as_mut_ptr(), 2u32);
             phi
         }
@@ -759,8 +824,7 @@ impl AsCell for StackSlot {
 impl Function {
     pub fn stack_slot(self, ty: LlvmType) -> &self !LlvmErr StackSlot {
         return error LlvmErr.ContextMismatch while ty.context.raw.* != self.module.context.*.raw.*;
-        let builder = self.entry().builder();
-        builder.check_open()!;
+        let builder = self.entry().head(false);
         let raw = unsafe { self.module.context.*.api.*.LLVMBuildAlloca.get()(builder.raw, ty.raw, "\0".ptr()) }
         StackSlot { module: self.module, function: self.raw, ty: ty.raw, raw: raw }
     }

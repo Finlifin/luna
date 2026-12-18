@@ -2,7 +2,7 @@
     LLVMWriteBitcodeToMemoryBuffer serializes IR without a ThinLTO summary.
     LLVM-C does not expose the summary writer. Use an opt from the active
     LLVM release and require both index and hash records in the output.
-    Pipes avoid shared temporary paths and keep CGU bytes deterministic.
+    Use private input files so writing input cannot race full output pipes.
 -}
 use bindings.Llvm;
 use ir.{LlvmErr, Module}
@@ -31,20 +31,47 @@ fn tool(api: *Llvm, name: str) -> !LlvmErr String<> {
     versioned
 }
 
+struct ToolInput {
+    directory: String<>,
+    path: String<>,
+}
+
+impl ToolInput {
+    fn create() -> !LlvmErr Self {
+        let base = std.env.temp_dir();
+        for i in 0usize..1024usize {
+            let name = std.fmt.format(".llvm-kit-{}-{}", std.process.id(), i);
+            let dir = std.path.join_paths(base.as_str(), name.as_str());
+            std.fs.mkdir(dir.as_str(), .mode = 448u32)! {
+                .Os(17i64) => continue,
+                _ => return error LlvmErr.Emit,
+            }
+            let path = std.path.join_paths(dir.as_str(), "input.bc");
+            return Self { directory: dir.into_string(), path: path.into_string() }
+        }
+        error LlvmErr.Emit
+    }
+}
+
+impl Drop for ToolInput {
+    fn drop(*self) {
+        std.fs.remove_file(self.path.as_str())! {
+            _ => {},
+        }
+        std.fs.remove_dir(self.directory.as_str())! {
+            _ => {},
+        }
+    }
+}
+
 fn run(program: str, args: Slice<str>, data: Slice<u8>) -> !LlvmErr Output<> {
+    let input = ToolInput.create()!;
+    std.fs.write_slice(input.path.as_str(), data)! {
+        _ => return error LlvmErr.Emit,
+    }
     var command = Command<>.new(program);
-    let _ = command.args(args).stdin(.piped).stdout(.piped).stderr(.piped);
-    var child = command.spawn()! {
-        _ => return error LlvmErr.Emit,
-    }
-    var input = child.take_stdin().ok_or(LlvmErr.Emit)!;
-    input.write_all_slice(data)! {
-        _ => return error LlvmErr.Emit,
-    }
-    input.close()! {
-        _ => return error LlvmErr.Emit,
-    }
-    let output = child.wait_with_output()! {
+    let _ = command.args(args).arg(input.path.as_str());
+    let output = command.output()! {
         _ => return error LlvmErr.Emit,
     }
     return error LlvmErr.Emit while not output.status.success();

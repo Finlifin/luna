@@ -1,0 +1,114 @@
+-- Keep void call instructions addressable for ABI attributes, without
+-- exposing their handles as usable SSA results.
+use bindings.Handle;
+use ir.{BasicBlock, Builder, Function, LlvmErr, LlvmType, Module, Value}
+use std.prelude.*;
+
+pub struct CallSite {
+    instruction: Value,
+    count: u32,
+}
+
+derive Clone, Copy for CallSite;
+
+impl AsCell for CallSite {
+    spec fn as_cell(self) -> builtin.MemoryView = self.instruction;
+}
+
+impl CallSite {
+    pub fn result(self) -> &self !LlvmErr Value {
+        let api = self.instruction.module.context.*.api.*;
+        return error LlvmErr.Width while unsafe { api.LLVMGetTypeKind.get()(api.LLVMTypeOf.get()(self.instruction.raw)) } == 0i32;
+        self.instruction
+    }
+
+    pub fn parameter_attribute(self, index: u32, attr: attributes.ParameterAttribute) -> !LlvmErr void {
+        return error LlvmErr.Parameter while index >= self.count;
+        let v = self.instruction;
+        let ctx = v.module.context.*;
+        let api = ctx.api.*;
+        let param = unsafe { api.LLVMGetOperand.get()(v.raw, index) }
+        let result = unsafe { api.LLVMTypeOf.get()(v.raw) }
+        let value = attributes.parameter(ctx, param, result, index, attr)!;
+        unsafe { api.LLVMAddCallSiteAttribute.get()(v.raw, index + 1u32, value) }
+    }
+}
+
+impl:sites Builder {
+    pub fn call_site(*self, callee: Function, args: Slice<Value>) -> &callee !LlvmErr CallSite {
+        let discard = unsafe { callee.module.context.*.api.*.LLVMGetTypeKind.get()(callee.ty) == 0i32 }
+        let raw = self.emit_call(callee, args, discard)!;
+        CallSite { instruction: Value { module: callee.module, function: self.block.*.function, raw: raw }, count: args.len().as(u32) }
+    }
+
+    -- The caller supplies the exact ABI of the opaque function pointer.
+    pub unsafe fn indirect_site(
+        *self,
+        pointer: Value,
+        args: Slice<Value>,
+        result: ?LlvmType,
+        convention: ir.CallingConvention,
+        .fixed: ?u32 = null,
+    ) -> &pointer !LlvmErr CallSite {
+        let ctx = pointer.module.context.*;
+        var ty = ctx.api.*.LLVMVoidTypeInContext.get()(ctx.raw.*);
+        if result is value? do {
+            return error LlvmErr.ContextMismatch while ctx.raw.* != value.context.raw.*;
+            ty = value.raw;
+        }
+        let raw = self.emit_indirect(pointer, args, ty, convention, fixed)!;
+        CallSite { instruction: Value { module: pointer.module, function: pointer.function, raw: raw }, count: args.len().as(u32) }
+    }
+
+    pub fn fneg(*self, input: Value) -> &input !LlvmErr Value {
+        self.check(input)!;
+        let api = input.module.context.*.api.*;
+        return error LlvmErr.Width while not arithmetic.real(arithmetic.Shape.read(api, unsafe { api.LLVMTypeOf.get()(input.raw) }).kind);
+        let raw = unsafe { api.LLVMBuildFNeg.get()(self.raw.*, input.raw, "\0".ptr()) }
+        Value { module: input.module, function: input.function, raw: raw }
+    }
+
+    -- Complete a loop PHI after emitting the backedge.
+    pub fn incoming(*self, phi: Value, block: BasicBlock, value: Value) -> !LlvmErr void {
+        let api = phi.module.context.*.api.*;
+        return error LlvmErr.FunctionMismatch while block.module != phi.module
+            or block.function != phi.function
+            or phi.module != value.module
+            or phi.function != value.function
+            or self.block.function.* != phi.function;
+        return error LlvmErr.Parameter while unsafe { api.LLVMIsAPHINode.get()(phi.raw) }.is_none();
+        return error LlvmErr.Width while unsafe { api.LLVMTypeOf.get()(value.raw) != api.LLVMTypeOf.get()(phi.raw) }
+        var v = value.raw;
+        var b = block.raw;
+        unsafe { api.LLVMAddIncoming.get()(phi.raw, v.ref, b.ref, 1u32) }
+    }
+}
+
+impl:module_ops Module {
+    pub fn set_inline_asm(*self, assembly: str) {
+        unsafe { self.context.*.api.*.LLVMSetModuleInlineAsm2.get()(self.raw.*, assembly.ptr(), assembly.len()) }
+    }
+}
+
+impl:data Function {
+    pub fn constant_bytes(self, bytes: Slice<u8>) -> &self Value {
+        let ctx = self.module.context.*;
+        let raw = unsafe { ctx.api.*.LLVMConstStringInContext2.get()(ctx.raw.*, bytes.as_ptr(), bytes.len(), 1i32) }
+        Value { module: self.module, function: self.raw, raw: raw }
+    }
+
+    pub fn constant_array(self, ty: LlvmType, items: Slice<Value>) -> &self !LlvmErr Value {
+        let ctx = self.module.context.*;
+        return error LlvmErr.ContextMismatch while ty.context.raw.* != ctx.raw.*;
+        let api = ctx.api.*;
+        var data = Vec<Handle>.new();
+        for i in 0usize..items.len() {
+            let item = items[i].*;
+            return error LlvmErr.FunctionMismatch while item.module != self.module;
+            return error LlvmErr.Parameter while unsafe { api.LLVMIsConstant.get()(item.raw) == 0i32 or api.LLVMTypeOf.get()(item.raw) != ty.raw }
+            data.push(item.raw);
+        }
+        let raw = unsafe { api.LLVMConstArray2.get()(ty.raw, data.as_ptr(), data.len().as(u64)) }
+        Value { module: self.module, function: self.raw, raw: raw }
+    }
+}

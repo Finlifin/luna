@@ -9,6 +9,8 @@ use std.ffi.{c, with_cstr}
 use std.prelude.*;
 
 pub enum FunctionAttribute {
+    optsize,
+    minsize,
     nofree,
     nosync,
     nounwind,
@@ -129,6 +131,11 @@ fn kind(api: *Llvm, name: str) -> !LlvmErr u32 {
 }
 
 impl:global_properties Global {
+    pub fn alignment(self, bytes: u32) -> !LlvmErr void {
+        memory.check_alignment(bytes)!;
+        unsafe { self.module.context.*.api.*.LLVMSetAlignment.get()(self.raw, bytes) }
+    }
+
     pub fn symbol(self, linkage: Linkage, .visibility: Visibility = .normal) -> !LlvmErr void {
         attributes.symbol(self.module.context.*.api.*, self.raw, linkage, visibility)
     }
@@ -183,37 +190,42 @@ impl:function_properties Function {
         let param = self.parameter(index)!;
         let ctx = self.module.context.*;
         let api = ctx.api.*;
-        return error LlvmErr.Parameter while unsafe { api.LLVMGetTypeKind.get()(api.LLVMTypeOf.get()(param.raw)) } != 12i32;
-        let slot = index + 1u32;
-        attr match {
-            .sret(ty) or .byval(ty) => {
-                return error LlvmErr.ContextMismatch while ty.context.raw.* != ctx.raw.*;
-                if attr matches .sret(_) {
-                    return error LlvmErr.Parameter while index > 1u32 or unsafe { api.LLVMGetTypeKind.get()(self.ty) } != 0i32;
-                }
-                let code = kind(api, attr'tag_name)!;
-                unsafe {
-                    let value = api.LLVMCreateTypeAttribute.get()(ctx.raw.*, code, ty.raw);
-                    api.LLVMAddAttributeAtIndex.get()(self.raw, slot, value);
-                }
-            },
-            .nocapture => {
-                let captures = "captures";
-                let code = kind(api, captures)! {
-                    _ => 0u32,
-                }
-                self.enum_attr(slot, if code == 0u32 { "nocapture" } else { captures }, 0u64)!;
-            },
-            .align(alignment) => {
-                return error LlvmErr.Parameter while alignment == 0u32;
-                memory.check_alignment(alignment)!;
-                self.enum_attr(slot, "align", alignment.as(u64))!;
-            },
-            .dereferenceable(bytes) => {
-                return error LlvmErr.Parameter while bytes == 0u64;
-                self.enum_attr(slot, "dereferenceable", bytes)!;
-            },
-            _ => self.enum_attr(slot, attr'tag_name, 0u64)!,
-        }
+        let value = parameter(ctx, param.raw, self.ty, index, attr)!;
+        unsafe { api.LLVMAddAttributeAtIndex.get()(self.raw, index + 1u32, value) }
     }
+}
+
+fn parameter(ctx: *ir.Context, param: Handle, result: Handle, index: u32, attr: ParameterAttribute) -> !LlvmErr Handle {
+    let api = ctx.api.*;
+    return error LlvmErr.Parameter while unsafe { api.LLVMGetTypeKind.get()(api.LLVMTypeOf.get()(param)) } != 12i32;
+    var name = attr'tag_name;
+    var bits = 0u64;
+    attr match {
+        .sret(ty) or .byval(ty) => {
+            return error LlvmErr.ContextMismatch while ty.context.raw.* != ctx.raw.*;
+            if attr matches .sret(_) {
+                return error LlvmErr.Parameter while index > 1u32 or unsafe { api.LLVMGetTypeKind.get()(result) } != 0i32;
+            }
+            let code = kind(api, name)!;
+            return unsafe { api.LLVMCreateTypeAttribute.get()(ctx.raw.*, code, ty.raw) }
+        },
+        .nocapture => {
+            let (major, _, _) = api.version();
+            if major >= 21u32 {
+                name = "captures";
+            }
+        },
+        .align(alignment) => {
+            return error LlvmErr.Parameter while alignment == 0u32;
+            memory.check_alignment(alignment)!;
+            bits = alignment.as(u64);
+        },
+        .dereferenceable(bytes) => {
+            return error LlvmErr.Parameter while bytes == 0u64;
+            bits = bytes;
+        },
+        _ => {},
+    }
+    let code = kind(api, name)!;
+    unsafe { api.LLVMCreateEnumAttribute.get()(ctx.raw.*, code, bits) }
 }
