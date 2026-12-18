@@ -520,14 +520,32 @@ test capture_writes_use_the_closure_slot {
     std.panic.assert(not contains(body.ref, RawOp.ASSIGN_LOCAL));
 }
 
-test comptime_receiver_writes_require_a_mutable_root {
+test comptime_receiver_rebinding_requires_a_mutable_root_but_field_updates_do_not {
     var code = 0u16;
-    let bad =
+    let fields =
         program(
             "struct Counter { n: u32, } impl Counter { comptime fn tick(self) { self.n += 1; } } comptime fn run() { let c = Counter { n: 0 }; c.tick(); }",
             code.ref,
         );
-    std.panic.assert(bad matches error ElabErr.InvalidExpression);
+    let _ = fields.unwrap();
+    let direct =
+        program(
+            "struct Counter { n: u32, } impl Counter { comptime fn reset(self) { self = Counter { n: 0u32 }; } } comptime fn run() { let c = Counter { n: 1u32 }; c.reset(); }",
+            code.ref,
+        );
+    std.panic.assert(direct matches error ElabErr.InvalidExpression);
+    let nested =
+        program(
+            "struct Counter { n: u32, } impl Counter { comptime fn reset(self) { self = Counter { n: 0u32 }; } comptime fn clear(self) { self.reset(); } } comptime fn run() { let c = Counter { n: 1u32 }; c.clear(); }",
+            code.ref,
+        );
+    std.panic.assert(nested matches error ElabErr.InvalidExpression);
+    let applied =
+        program(
+            "pure comptime trait Compare { comptime fn eq(self, other:Self) -> bool; } comptime fn run(x:T, y:T) -> bool where T :- Compare { x.as(Compare).eq(y) }",
+            code.ref,
+        );
+    std.panic.assert_eq(applied.unwrap().witnesses_slice().len(), 1usize);
     let good =
         program(
             "struct Counter { n: u32, } impl Counter { comptime fn read(self) -> u32 { self.n } } comptime fn run() -> u32 { let c = Counter { n: 4 }; c.read() }",

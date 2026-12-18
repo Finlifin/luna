@@ -61,15 +61,15 @@ fn temporary_receiver(body: *BodyIr<>, id: ExprId) -> !ElabErr bool {
     error ElabErr.InvalidCall
 }
 
--- A comptime receiver is a value reference. Require a writable root
--- when the method assigns that reference or any of its projections.
+-- A let receiver may update its fields, but not replace the binding.
+-- Qualifying self with a trait still refers to the same whole value.
 fn receiver_place(file: UnitInput, id: HirNodeId) -> bool {
     var cur = id;
     while true {
         let .expr(e) = file.hir.element(cur).unwrap() else { return false; }
         let tag = file.hir.expr_tag(e).unwrap();
         return true while tag == .self_value;
-        return false while tag != .projection and tag != .index_expr;
+        return false while tag != .cast_expr;
         let child? = file.hir.child(cur, 0usize) else { return false; }
         cur = child;
     }
@@ -119,30 +119,25 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         seen.push(id);
         let file = self.input.*.for_decl(id).ok_or(ElabErr.InvalidDeclaration)!;
         let owner = file.owner(id).unwrap();
-        let body? = owner.body else { return true; }
         let parent = if owner.lexical_parent is p? do { file.relocate(p) } else { null }
+        let body? = owner.body else {
+            -- A caller assumption has no concrete body yet. The receiver
+            -- loan carries the rebinding restriction through VM dispatch.
+            let iface? = parent else { return true; }
+            let enclosing? = file.owner(iface) else { return true; }
+            return enclosing.item_tag != .trait_def;
+        }
         self.mutates_receiver(file, body, parent, seen, depth)
     }
 
     fn require_writable_receiver(*self, receiver: ExprId, id: DeclId) -> !ElabErr void {
         let body = self.unit.*.body.body;
-        var place = receiver;
-        while true {
-            let view = BodyExprView<.body = body> { id: place }
-            place = view match {
-                .local_read(local) => {
-                    let meta = body.locals_slice()[local.index()].*;
-                    return while meta.is_mutable or (meta.is_param and meta.is_comptime and fc.strings.get(meta.name) == "self");
-                    var seen = Vec<DeclId>.new();
-                    return error ElabErr.InvalidExpression while self.writes_self(id, seen.ref, 0u32)!;
-                    return;
-                },
-                .aggregate(.field { op: _, value, index: _ })
-                or .aggregate(.named { value, name: _ })
-                or .memory(.index { value, index: _ }) => value,
-                _ => return,
-            }
-        }
+        let view = BodyExprView<.body = body> { id: receiver }
+        let .local_read(local) = view else { return; }
+        let meta = body.locals_slice()[local.index()].*;
+        return while meta.is_mutable or (meta.is_param and meta.is_comptime and fc.strings.get(meta.name) == "self");
+        var seen = Vec<DeclId>.new();
+        return error ElabErr.InvalidExpression while self.writes_self(id, seen.ref, 0u32)!;
     }
 
     fn signature_term(*self, sig: TermId, slot: usize) -> !ElabErr TermId {
