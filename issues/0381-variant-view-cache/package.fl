@@ -1,0 +1,1 @@
+pub const PACKAGE = { namespace: "case", name: "incremental", version: "0.1.0", entry: "src/main.fl" }

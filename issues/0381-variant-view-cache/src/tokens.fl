@@ -1,0 +1,29 @@
+pub enum TokenTag {
+    empty,
+    value,
+    other,
+}
+
+pub struct Token {
+    pub value: i32,
+}
+
+pub pure comptime fn Payload(tag: Symbol) -> Type {
+    if tag == .value { i32 } else { void }
+}
+
+impl VariantPatternView for Token {
+    assoc Tag: Type = TokenTag;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> TokenTag {
+        if self.value.* > 0i32 { .value } else { .empty }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline if tag == .value { self.value.* } else { () }
+    }
+}
+
+-- The observer reads only the unmodified integer stored in the value.
+unsafe impl StableVariantPatternView for Token {}
