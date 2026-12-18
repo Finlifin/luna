@@ -67,9 +67,9 @@ pure fn bits_to_char(bits: u128) -> char {
 
 ^attrs.derivation.default
 pub derive fn by_bitvec for BitVecUtil {
-    assoc BitsResult: for<r: Range<Integer>> Type = |r: Range<Integer>| -> Type { UnsignedInteger(r) }
-    assoc SignedBitsResult: for<r: Range<Integer>> Type = |r: Range<Integer>| -> Type { SignedInteger(r) }
-    assoc WidthResult: for<w: Integer> Type = |w: Integer| -> Type { UnsignedIntForWidth(w) }
+    assoc BitsResult: pure comptime fn(r: Range<Integer>) -> Type = |r: Range<Integer>| -> Type { UnsignedInteger(r) }
+    assoc SignedBitsResult: pure comptime fn(r: Range<Integer>) -> Type = |r: Range<Integer>| -> Type { SignedInteger(r) }
+    assoc WidthResult: pure comptime fn(w: Integer) -> Type = |w: Integer| -> Type { UnsignedIntForWidth(w) }
 
     fn bit_width(*self) -> usize {
         const w_usize: usize = bit_width_of(Self).to_usize();
@@ -134,7 +134,7 @@ pub derive fn by_bitvec for BitVecUtil {
         self.* = self.as(BitVecUtil).with_bit(index, not cur);
     }
 
-    fn bits(*self) -> BitsResult<range> where range: Range<Integer> {
+    fn bits(*self) -> BitsResult(range) where range: Range<Integer> {
         const total: Integer = bit_width_of(Self);
         inline if range.start < 0 or range.end <= range.start or range.end > total {
             const _ERR: bool = validate_bit_bounds(total, range.start, range.end);
@@ -196,7 +196,7 @@ pub derive fn by_bitvec for BitVecUtil {
         }
     }
 
-    fn sbits(*self) -> SignedBitsResult<range> where range: Range<Integer> {
+    fn sbits(*self) -> SignedBitsResult(range) where range: Range<Integer> {
         const total: Integer = bit_width_of(Self);
         inline if range.start < 0 or range.end <= range.start or range.end > total {
             const _ERR: bool = validate_bit_bounds(total, range.start, range.end);
@@ -221,7 +221,7 @@ pub derive fn by_bitvec for BitVecUtil {
         }
     }
 
-    fn with_bits(*self, value: BitsResult<range>) -> Self where range: Range<Integer> {
+    fn with_bits(*self, value: BitsResult(range)) -> Self where range: Range<Integer> {
         const total: Integer = bit_width_of(Self);
         inline if range.start < 0 or range.end <= range.start or range.end > total {
             const _ERR: bool = validate_bit_bounds(total, range.start, range.end);
@@ -255,7 +255,7 @@ pub derive fn by_bitvec for BitVecUtil {
         }
     }
 
-    fn set_bits_range(*self, value: BitsResult<range>) where range: Range<Integer> {
+    fn set_bits_range(*self, value: BitsResult(range)) where range: Range<Integer> {
         const total: Integer = bit_width_of(Self);
         inline if range.start < 0 or range.end <= range.start or range.end > total {
             const _ERR: bool = validate_bit_bounds(total, range.start, range.end);
@@ -289,7 +289,7 @@ pub derive fn by_bitvec for BitVecUtil {
         }
     }
 
-    fn low_bits(*self) -> WidthResult<W> where W: Integer {
+    fn low_bits(*self) -> WidthResult(W) where W: Integer {
         const total: Integer = bit_width_of(Self);
         inline if W <= 0 or W > total {
             const _ERR: bool = validate_bit_bounds(total, 0, W);
@@ -348,7 +348,7 @@ pub derive fn by_bitvec for BitVecUtil {
         }
     }
 
-    fn high_bits(*self) -> WidthResult<W> where W: Integer {
+    fn high_bits(*self) -> WidthResult(W) where W: Integer {
         const total: Integer = bit_width_of(Self);
         const bit_start: Integer = total - W;
         inline if W <= 0 or W > total {

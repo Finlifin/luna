@@ -437,9 +437,9 @@ impl FusedIterator for RevBitIndexIter {}
     - `x.lowest_set_bit()` / `x.clear_lowest_bit()` / `x.first_set_bit()` / `x.set_bits()` iterator
 -}
 pub trait BitVecUtil {
-    assoc BitsResult: for<r: Range<Integer>> Type = |r: Range<Integer>| -> Type { UnsignedInteger(r) }
-    assoc SignedBitsResult: for<r: Range<Integer>> Type = |r: Range<Integer>| -> Type { SignedInteger(r) }
-    assoc WidthResult: for<w: Integer> Type = |w: Integer| -> Type { UnsignedIntForWidth(w) }
+    assoc BitsResult: pure comptime fn(r: Range<Integer>) -> Type = |r: Range<Integer>| -> Type { UnsignedInteger(r) }
+    assoc SignedBitsResult: pure comptime fn(r: Range<Integer>) -> Type = |r: Range<Integer>| -> Type { SignedInteger(r) }
+    assoc WidthResult: pure comptime fn(w: Integer) -> Type = |w: Integer| -> Type { UnsignedIntForWidth(w) }
 
     fn bit_width(*self) -> usize;
 
@@ -449,12 +449,12 @@ pub trait BitVecUtil {
     fn clear_bit(*self, index: usize);
     fn toggle_bit(*self, index: usize);
 
-    fn bits(*self) -> BitsResult<range> where range: Range<Integer>;
-    fn sbits(*self) -> SignedBitsResult<range> where range: Range<Integer>;
-    fn with_bits(*self, value: BitsResult<range>) -> Self where range: Range<Integer>;
-    fn set_bits_range(*self, value: BitsResult<range>) where range: Range<Integer>;
-    fn low_bits(*self) -> WidthResult<W> where W: Integer;
-    fn high_bits(*self) -> WidthResult<W> where W: Integer;
+    fn bits(*self) -> BitsResult(range) where range: Range<Integer>;
+    fn sbits(*self) -> SignedBitsResult(range) where range: Range<Integer>;
+    fn with_bits(*self, value: BitsResult(range)) -> Self where range: Range<Integer>;
+    fn set_bits_range(*self, value: BitsResult(range)) where range: Range<Integer>;
+    fn low_bits(*self) -> WidthResult(W) where W: Integer;
+    fn high_bits(*self) -> WidthResult(W) where W: Integer;
 
     fn bit_and(*self, other: Self) -> Self;
     fn bit_or(*self, other: Self) -> Self;
