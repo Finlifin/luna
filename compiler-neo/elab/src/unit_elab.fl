@@ -29,6 +29,13 @@ pub enum ElabErr {
 
 derive Clone, Copy, Eq, Debug for ElabErr;
 
+impl ElabErr {
+    pub fn diagnostic(self, span: luna_base.DiagSpan) -> luna_base.CompilerDiag<> {
+        let (code, message) = exprs.failure(self);
+        luna_base.CompilerDiag<>.new(luna_base.DiagCode.new(code), .error_sev, span, message)
+    }
+}
+
 -- Budgets belong to the unit and deliberately do not enter any mark.
 pub struct UnitBudgets {
     pub steps: u64,

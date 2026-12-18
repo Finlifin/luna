@@ -50,11 +50,22 @@ fn provide_header(pt: *PerThread<fc>, input: UnitInput, id: DeclId, kind: AnalUn
     if owner.item_tag matches .const_def or .static_def {
         pt.observe(Observation.new(.src_body_hash, id.raw_u32().as(u64), owner.body_hash));
     }
+    var reported = false;
     let result = header(pt, input, id, kind)# {
-        emit_diag(d) => fc.report(d),
+        emit_diag(d) => {
+            if d.severity == .error_sev {
+                reported = true;
+            }
+            fc.report(d);
+        },
     }
     let sig = result! {
-        _ => return error QueryErr.Failed,
+        err => {
+            if not reported {
+                fc.report(err.diagnostic(input.span(owner.node)));
+            }
+            return error QueryErr.Failed;
+        },
     }
     let signature? = luna_pool.TypeId.from_term(fc.pool, sig) else { return error QueryErr.Failed; }
     return error QueryErr.Failed while not fc.decls.set_signature(id, signature);
@@ -85,11 +96,22 @@ fn ensure_fn_body(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !QueryErr
                 do {
                     let _ = ensure_decl_sig(worker, input, id)!;
                     worker.observe(Observation.new(.src_body_hash, key.id.as(u64), owner.body_hash));
+                    var reported = false;
                     let result = luna_elab.elaborate_and_publish_body(worker, input, id)# {
-                        emit_diag(d) => fc.report(d),
+                        emit_diag(d) => {
+                            if d.severity == .error_sev {
+                                reported = true;
+                            }
+                            fc.report(d);
+                        },
                     }
                     result! {
-                        _ => return error QueryErr.Failed,
+                        err => {
+                            if not reported {
+                                fc.report(err.diagnostic(input.span(owner.body.unwrap_or(owner.node))));
+                            }
+                            return error QueryErr.Failed;
+                        },
                     }
                     UnitResult { handle: key.id, digest: owner.body_hash }
                 },
@@ -148,11 +170,22 @@ fn ensure_const_val(pt: *PerThread<fc>, input: UnitInput, id: DeclId, fuel: u64)
                 do {
                     let _ = ensure_decl_sig(worker, input, id)!;
                     worker.observe(Observation.new(.src_body_hash, key.id.as(u64), owner.body_hash));
+                    var reported = false;
                     let result = luna_elab.elaborate_const_val(worker, input, id, .fuel = fuel)# {
-                        emit_diag(d) => fc.report(d),
+                        emit_diag(d) => {
+                            if d.severity == .error_sev {
+                                reported = true;
+                            }
+                            fc.report(d);
+                        },
                     }
                     let value = result! {
-                        _ => return error QueryErr.Failed,
+                        err => {
+                            if not reported {
+                                fc.report(err.diagnostic(input.span(owner.body.unwrap_or(owner.node))));
+                            }
+                            return error QueryErr.Failed;
+                        },
                     }
                     let frozen? = luna_pool.FrozenConstant.from_term(fc.pool, value) else { return error QueryErr.Failed; }
                     return error QueryErr.Failed while not fc.decls.set_const_value(id, frozen);
@@ -172,4 +205,21 @@ fn validate_signatures(fc: *Fcu<>, inputs: Slice<UnitInput>, pending: Slice<luna
     attempt! {
         _ => return error QueryErr.Failed,
     }
+}
+
+test initializer_failure_keeps_its_own_source_location {
+    let path = std.fmt.format("/tmp/luna-provider-{}.fl", std.process.id());
+    let req = requests.SemanticRequest { path: path.as_str() }
+    var compiler = engine.DriverEngine<>.new(requests.SessionOptions.default_options());
+    let prefix = "const base:u32 = 12u32;\nconst bad:*bool = ";
+    let text = std.fmt.format("{}base.ref;", prefix);
+    compiler.set_overlay(req.path, text.as_str()).unwrap();
+    let bad = compiler.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(bad.exit_code, 1i32);
+    std.panic.assert_eq(bad.diagnostics.len(), 1usize);
+    std.panic.assert_eq(bad.diagnostics[0usize].primary.start.*, prefix.len().as(u32));
+    compiler.set_overlay(req.path, "pub fn test_value() -> u32 { false }").unwrap();
+    let diagnosed = compiler.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(diagnosed.exit_code, 1i32);
+    std.panic.assert_eq(diagnosed.diagnostics.len(), 1usize);
 }
