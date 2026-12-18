@@ -388,6 +388,34 @@ fn representation_access(index_type: TermId) -> !VerifyErr u8 {
     facts.ref.memory_kind()
 }
 
+test checked_scalar_calls_preserve_purity_without_certifying_foreign_stack_use {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let t = TypeRef.pure_core(TermId.ty_u32);
+    let ops =
+        [
+            luna_body_ir.IntrinsicOperation.from_names("Scalar", "ctpop").unwrap(),
+            luna_body_ir.IntrinsicOperation.bit_or,
+            luna_body_ir.IntrinsicOperation.mem_raw_read,
+        ];
+    for i in 0usize..ops.len() {
+        let owner = fc.decls.add();
+        var b = BodyIrBuilder<>.new(owner);
+        let x = b.push_expr(RawOp.lit_u64, 3u64, t);
+        let packet = [BodyOperand.decl(owner), .word(5u32), .word(1u32), .expr(x)];
+        let call = b.packet_expr(RawOp.intrinsic_op, .word(ops[i].code()), packet.as_slice(), t).unwrap();
+        let root = b.push_expr(RawOp.unsafe_scope, call.raw_u32().as(u64), t);
+        let body = b.finish(root).unwrap();
+        let graph = build_cfg(body.ref).unwrap();
+        let flow = scalar_flow.verify_scalar_flow(fc.pool.ref, body.ref, graph.ref).unwrap();
+        let facts = verify_memory_effects(fc.ref, body.ref, graph.ref, Slice<CleanupSite>.empty()).unwrap();
+        let proof =
+            purity_stack.verify_purity_and_stack(fc.ref, body.ref, graph.ref, flow.ref, facts.ref).unwrap();
+        std.panic.assert_eq(proof.flags.is_pure, i == 0usize);
+        std.panic.assert(proof.bounded_stack_bytes.is_none());
+        std.panic.assert(not proof.flags.no_trap_or_unwind);
+    }
+}
+
 test representation_reads_are_observations_of_the_pointer_input {
     std.panic.assert_eq(representation_access(TermId.ty_usize).unwrap(), 1u8);
     std.panic.assert(representation_access(TermId.ty_bool) matches error VerifyErr.CfgMalformed);

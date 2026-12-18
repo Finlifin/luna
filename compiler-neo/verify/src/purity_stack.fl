@@ -110,6 +110,14 @@ fn frame_bytes(fc: *Fcu<>, body: *BodyIr<>) -> ?u32 {
     bytes.as(u32)
 }
 
+-- The checked operation is the resolved intrinsic identity. The
+-- declaration-local variant ordinal has no cross-enum meaning.
+fn scalar_operation(code: ?u32, count: usize) -> bool {
+    let raw? = code else { return false; }
+    let op? = luna_body_ir.IntrinsicOperation.from_code(raw) else { return false; }
+    op.family() == "Scalar" and op.arity() == count
+}
+
 fn controls(body: *BodyIr<>, graph: *Cfg, scalar: *ScalarFlow, behavior: *Behavior) -> !VerifyErr void {
     var flags = behavior.flags.*;
     for i in 0usize..body.expr_count() {
@@ -167,6 +175,15 @@ fn controls(body: *BodyIr<>, graph: *Cfg, scalar: *ScalarFlow, behavior: *Behavi
                 flags.has_non_direct_effect = true;
                 flags.terminates = false;
                 flags.no_trap_or_unwind = false;
+            },
+
+            -- Scalar operations are value computations. An implementation
+            -- may use a math library, so this grants neither a stack bound
+            -- nor a proof that the call cannot trap.
+            .call(.intrinsic { checked_op, inputs, ... })
+                if scalar_operation(checked_op, inputs.len_usize()) => {
+                flags.no_trap_or_unwind = false;
+                behavior.stack.* = null;
             },
 
             -- Memory analysis has recorded the read and checked its shape.
