@@ -37,19 +37,19 @@ impl Info {
 
 fn reserved(i: u32) -> Info {
     let tag = i match {
-        0u32..=29u32 => RawTermTag.PRIMITIVE,
-        30u32..=34u32 => RawTermTag.DOMAIN_MARKER,
-        35u32..=39u32 => RawTermTag.PRIMITIVE_BITVEC,
-        40u32 => RawTermTag.VAL_UNIT,
-        41u32 or 42u32 => RawTermTag.VAL_BOOL,
-        43u32..=45u32 => RawTermTag.VAL_INT,
-        46u32 => RawTermTag.VAL_STR,
-        47u32 => RawTermTag.ERROR_ROW,
-        48u32 => RawTermTag.CLOSURE_CONTEXT_VALUE,
-        49u32 => RawTermTag.EFFECT_ROW,
-        50u32 or 51u32 => RawTermTag.POINTER,
-        52u32..=54u32 => RawTermTag.OPTIONAL,
-        _ => RawTermTag.DOMAIN_MARKER,
+        0u32..=29u32 => RawTermTag.primitive,
+        30u32..=34u32 => RawTermTag.domain_marker,
+        35u32..=39u32 => RawTermTag.primitive_bitvec,
+        40u32 => RawTermTag.val_unit,
+        41u32 or 42u32 => RawTermTag.val_bool,
+        43u32..=45u32 => RawTermTag.val_int,
+        46u32 => RawTermTag.val_str,
+        47u32 => RawTermTag.error_row,
+        48u32 => RawTermTag.closure_context_value,
+        49u32 => RawTermTag.effect_row,
+        50u32 or 51u32 => RawTermTag.pointer,
+        52u32..=54u32 => RawTermTag.optional,
+        _ => RawTermTag.domain_marker,
     }
 
     let data = i match {
@@ -72,11 +72,11 @@ fn reserved(i: u32) -> Info {
 }
 
 fn reserved_id(tag: RawTermTag, d: u32) -> ?TermId {
-    let i = tag.raw match {
-        0u8 if d < 30u32 => d,
-        2u8 if d < 5u32 => d + 30u32,
-        2u8 if d >= 55u32 and d < 64u32 => d,
-        1u8 =>
+    let i = tag match {
+        .primitive if d < 30u32 => d,
+        .domain_marker if d < 5u32 => d + 30u32,
+        .domain_marker if d >= 55u32 and d < 64u32 => d,
+        .primitive_bitvec =>
             d match {
                 1u32 => 35u32,
                 8u32 => 36u32,
@@ -86,39 +86,51 @@ fn reserved_id(tag: RawTermTag, d: u32) -> ?TermId {
                 _ => return null,
             },
 
-        45u8 if d == 0u32 => 40u32,
-        46u8 if d < 2u32 => 41u32 + d,
-        52u8 if d < 2u32 => 43u32 + d,
-        52u8 if d == u32.MAX => 45u32,
-        56u8 if d == 0u32 => 46u32,
-        25u8 if d == 0u32 => 47u32,
-        24u8 if d == 0u32 => 48u32,
-        29u8 if d == 0u32 => 49u32,
-        4u8 if d == 19u32 => 50u32,
-        4u8 if d == 9u32 => 51u32,
-        3u8 if d == 25u32 => 52u32,
-        3u8 if d == 2u32 => 53u32,
-        3u8 if d == 19u32 => 54u32,
+        .val_unit if d == 0u32 => 40u32,
+        .val_bool if d < 2u32 => 41u32 + d,
+        .val_int if d < 2u32 => 43u32 + d,
+        .val_int if d == u32.MAX => 45u32,
+        .val_str if d == 0u32 => 46u32,
+        .error_row if d == 0u32 => 47u32,
+        .closure_context_value if d == 0u32 => 48u32,
+        .effect_row if d == 0u32 => 49u32,
+        .pointer if d == 19u32 => 50u32,
+        .pointer if d == 9u32 => 51u32,
+        .optional if d == 25u32 => 52u32,
+        .optional if d == 2u32 => 53u32,
+        .optional if d == 19u32 => 54u32,
         _ => return null,
     }
     TermId.from_raw(i)
 }
 
 pub pure fn data_is_term(tag: RawTermTag) -> bool {
-    tag.raw match {
-        3u8..=9u8 or 62u8 => true,
+    tag match {
+        .optional
+        or .pointer
+        or .lift_op
+        or .comptime_function
+        or .unsafe_function
+        or .pure_function
+        or .nf_function
+        or .val_opt_none => true,
         _ => false,
     }
 }
 
 pub pure fn data_is_decl(tag: RawTermTag) -> bool {
-    tag.raw match {
-        11u8 or 13u8 or 39u8..=41u8 or 66u8 => true,
+    tag match {
+        .nominal_nullary
+        or .trait_object_nullary
+        or .rigid_type
+        or .rigid_value
+        or .rigid_runtime
+        or .val_fn_nullary => true,
         _ => false,
     }
 }
 
-pub pure fn data_is_symbol(tag: RawTermTag) -> bool = tag.raw == 56u8 or tag.raw == 57u8;
+pub pure fn data_is_symbol(tag: RawTermTag) -> bool = (tag matches .val_str or .val_symbol);
 
 enum Word {
     scalar,
@@ -144,64 +156,76 @@ fn record_role(i: usize, count: u32, word: u32) -> Word {
 }
 
 fn role(tag: RawTermTag, i: usize, second: u32) -> Word {
-    let is_term = tag.raw match {
-        10u8 or 43u8 => i == 0usize,
-        12u8
-        or 14u8..=17u8
-        or 67u8
-        or 69u8 =>
+    let is_term = tag match {
+        .nf_function_collected or .runtime_field => i == 0usize,
+        .nominal
+        or .trait_object
+        or .normal_form_type
+        or .normal_form_value
+        or .normal_form_runtime
+        or .val_fn
+        or .val_closure_snap =>
             return when {
                 i == 0usize => .decl,
                 i >= 2usize => .term,
                 else => .scalar,
             },
 
-        18u8 or 44u8 => {
+        .function or .type_core => {
             -- An attributed function carries an optional ABI symbol after
             -- the unchanged return, parameters, and sort bitmap.
             let count = second.as(usize);
 
-            if tag.raw == 18u8 and i == count + 2usize + (count + 15usize) / 16usize {
+            if tag == RawTermTag.function and i == count + 2usize + (count + 15usize) / 16usize {
                 return .symbol;
             }
 
             i == 0usize or (i >= 2usize and i - 2usize < count)
         },
-        19u8 or 23u8 or 61u8 => i != 1usize,
-        20u8 or 22u8 or 27u8 or 28u8 or 58u8 or 63u8..=65u8 => true,
-        24u8 or 25u8 or 29u8 => i != 0usize,
-        26u8 =>
+        .error_qualified or .closure_qualified or .val_list_concat => i != 1usize,
+        .deferred_error_result
+        or .contextual_closure
+        or .field_type
+        or .variant_field_type
+        or .refinement
+        or .val_opt_some
+        or .val_err_success
+        or .val_err_label => true,
+        .closure_context_value or .error_row or .effect_row => i != 0usize,
+        .record =>
             return when {
                 i == 0usize => .scalar,
                 i % 2usize == 1usize => .symbol,
                 else => .term,
             },
 
-        30u8 or 31u8 or 32u8 or 68u8 => {
+        .associated_type or .associated_value or .associated_type_call or .val_method => {
             if i < 2usize {
                 return .decl;
             }
 
-            i == 2usize or i >= (if tag.raw < 32u8 { 4usize } else { 5usize })
+            i == 2usize
+                or i >= (if (tag matches .associated_type or .associated_value) { 4usize } else { 5usize })
         },
-        33u8 => {
+
+        .comptime_call => {
             if i == 0usize {
                 return .decl;
             }
 
             i == 1usize or i >= 4usize
         },
-        34u8
-        or 35u8 =>
+        .contextual_code
+        or .code_pattern =>
             return when {
                 i == 1usize => .scalar,
                 i == 0usize or i % 2usize == 1usize => .term,
                 else => .symbol,
             },
 
-        54u8 if i == 0usize => return .symbol,
-        60u8 or 70u8 => {
-            if i == 1usize and tag.raw == 70u8 {
+        .val_decimal if i == 0usize => return .symbol,
+        .val_nominal or .val_closure => {
+            if i == 1usize and tag == RawTermTag.val_closure {
                 return .symbol;
             }
 
@@ -222,7 +246,7 @@ struct Roles {
 
 impl Roles {
     fn step(*self, i: usize, word: u32) -> Word {
-        if self.tag.* == RawTermTag.VAL_RECORD {
+        if self.tag.* == RawTermTag.val_record {
             if i == 0usize {
                 self.record_count.* = word;
             }
@@ -231,7 +255,7 @@ impl Roles {
         if i == 1usize {
             self.second.* = word;
         }
-        return role(self.tag.*, i, self.second.*) while self.tag.* != RawTermTag.EFFECT_QUALIFIED;
+        return role(self.tag.*, i, self.second.*) while self.tag.* != RawTermTag.effect_qualified;
         let start = self.next_op.*;
         if i == start + 1usize {
             self.next_op.* = start + 2usize + word.as(usize);
@@ -248,33 +272,50 @@ impl Roles {
 fn valid_shape(tag: RawTermTag, n: usize, a: u32, b: u32, c: u32, d: u32, e: u32, last: u32) -> bool {
     let first = a.as(usize);
     let second = b.as(usize);
-    let expected = tag.raw match {
-        10u8 or 20u8 or 22u8 or 27u8 or 43u8 or 51u8 or 63u8 or 64u8 => 2usize,
-        12u8 or 14u8..=17u8 or 19u8 or 23u8 or 61u8 or 67u8 or 69u8 => second + 2usize,
-        18u8 or 44u8 => {
+    let expected = tag match {
+        .nf_function_collected
+        or .deferred_error_result
+        or .contextual_closure
+        or .field_type
+        or .runtime_field
+        or .val_f64
+        or .val_opt_some
+        or .val_err_success => 2usize,
+        .nominal
+        or .trait_object
+        or .normal_form_type
+        or .normal_form_value
+        or .normal_form_runtime
+        or .error_qualified
+        or .closure_qualified
+        or .val_list_concat
+        or .val_fn
+        or .val_closure_snap => second + 2usize,
+        .function or .type_core => {
             let size = second + 2usize + (second + 15usize) / 16usize;
 
             -- An optional scalar after the ABI symbol marks a C ellipsis.
             -- The fixed arity and sort bitmap do not include that marker.
             return n == size
-                or (tag.raw == 18u8 and (n == size + 1usize or (n == size + 2usize and last == 1u32)));
+                or (tag == RawTermTag.function
+                    and (n == size + 1usize or (n == size + 2usize and last == 1u32)));
         },
 
-        21u8 => return n >= 2usize and second <= (n - 2usize) / 2usize,
-        24u8 or 25u8 or 29u8 => return n == 0usize or n == first + 1usize,
-        26u8 => 1usize + first * 2usize,
-        59u8 => return n == 1usize + first * 2usize or n == 1usize + first * 3usize,
-        28u8 or 38u8 or 65u8 => 3usize,
-        30u8 or 31u8 => 4usize + d.as(usize),
-        32u8 or 68u8 => 5usize + d.as(usize) + e.as(usize),
-        33u8 => 4usize + c.as(usize) + d.as(usize),
-        34u8 or 35u8 => 2usize + second * 2usize,
-        53u8 => 1usize + a'bitvec[0..31].as(usize),
-        54u8 => 2usize + b'bitvec[0..30].as(usize),
-        55u8 => 1usize + (first + 31usize) / 32usize,
-        58u8 => return n == 2usize or (n == 3usize and b == TermId.TY_REACHABILITY.raw_u32()),
-        60u8 or 70u8 => 3usize + c.as(usize),
-        71u8 => 4usize,
+        .effect_qualified => return n >= 2usize and second <= (n - 2usize) / 2usize,
+        .closure_context_value or .error_row or .effect_row => return n == 0usize or n == first + 1usize,
+        .record => 1usize + first * 2usize,
+        .val_record => return n == 1usize + first * 2usize or n == 1usize + first * 3usize,
+        .variant_field_type or .bound_large or .val_err_label => 3usize,
+        .associated_type or .associated_value => 4usize + d.as(usize),
+        .associated_type_call or .val_method => 5usize + d.as(usize) + e.as(usize),
+        .comptime_call => 4usize + c.as(usize) + d.as(usize),
+        .contextual_code or .code_pattern => 2usize + second * 2usize,
+        .val_int_big => 1usize + a'bitvec[0..31].as(usize),
+        .val_decimal => 2usize + b'bitvec[0..30].as(usize),
+        .val_bitvec => 1usize + (first + 31usize) / 32usize,
+        .refinement => return n == 2usize or (n == 3usize and b == TermId.TY_REACHABILITY.raw_u32()),
+        .val_nominal or .val_closure => 3usize + c.as(usize),
+        .val_store_handle => 4usize,
         _ => 0usize,
     }
     n == expected

@@ -13,7 +13,7 @@ use std.prelude.*;
 
 fn record(fc: *Fcu<>, name: SymId) -> TermId {
     let row = [1u32, name.raw_u32(), TermId.TY_I32.raw_u32()];
-    fc.pool.intern(RawTermTag.RECORD, 0u32, row.as_slice())
+    fc.pool.intern(RawTermTag.record, 0u32, row.as_slice())
 }
 
 fn save(path: str, field: str) -> !FlimgErr Digest256 {
@@ -24,8 +24,8 @@ fn save(path: str, field: str) -> !FlimgErr Digest256 {
     let core = record(source.ref, name);
     let values =
         [
-            source.ref.pool.alloc_term(RawTermTag.VAL_STR, name.raw_u32()),
-            source.ref.pool.alloc_term(RawTermTag.VAL_SYMBOL, name.raw_u32()),
+            source.ref.pool.alloc_term(RawTermTag.val_str, name.raw_u32()),
+            source.ref.pool.alloc_term(RawTermTag.val_symbol, name.raw_u32()),
         ];
     std
         .panic
@@ -65,8 +65,8 @@ fn check_name(fc: *Fcu<>, lane: u8, text: str) -> !FlimgErr TermId {
     let sym_val = fc.field_type(owner, 1usize).unwrap();
     std.panic.assert_eq(fc.pool.data_of(str_val), symbol.raw_u32());
     std.panic.assert_eq(fc.pool.data_of(sym_val), symbol.raw_u32());
-    std.panic.assert_eq(fc.pool.alloc_term(RawTermTag.VAL_STR, symbol.raw_u32()), str_val);
-    std.panic.assert_eq(fc.pool.alloc_term(RawTermTag.VAL_SYMBOL, symbol.raw_u32()), sym_val);
+    std.panic.assert_eq(fc.pool.alloc_term(RawTermTag.val_str, symbol.raw_u32()), str_val);
+    std.panic.assert_eq(fc.pool.alloc_term(RawTermTag.val_symbol, symbol.raw_u32()), sym_val);
     let range = fc.impl_bucket(lane, owner, NAMED)!;
     std.panic.assert_eq(range.len, 1u32);
     let entry = fc.impl_entry(lane, range.start_usize())!;
@@ -125,9 +125,9 @@ fn extend_image(path: str, key: Digest256, output: str) -> !FlimgErr Digest256 {
     let local = fc.ref.decls.add();
     let entry = fc.ref.decls.add();
     let arg = [TermId.TY_U8];
-    let first = fc.ref.pool.application(RawTermTag.NOMINAL, upstream, arg.as_slice());
-    let second = fc.ref.pool.application(RawTermTag.NOMINAL, local, arg.as_slice());
-    let nf = fc.ref.pool.application(RawTermTag.NORMAL_FORM_TYPE, local, arg.as_slice());
+    let first = fc.ref.pool.application(RawTermTag.nominal, upstream, arg.as_slice());
+    let second = fc.ref.pool.application(RawTermTag.nominal, local, arg.as_slice());
+    let nf = fc.ref.pool.application(RawTermTag.normal_form_type, local, arg.as_slice());
     let heads = [first, second, nf];
     var index = ImplIndexBuilder.new();
 

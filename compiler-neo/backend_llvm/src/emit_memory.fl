@@ -194,7 +194,7 @@ test memory_intrinsics_distinguish_integer_addresses_and_typed_pointers {
     let env = RuntimeEnvId.EMPTY;
     let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
     var pool = SemanticPool<>.new();
-    let ty = pool.alloc_term(RawTermTag.POINTER, TermId.TY_U32.raw_u32());
+    let ty = pool.alloc_term(RawTermTag.pointer, TermId.TY_U32.raw_u32());
     let ptr_ty = TypeId.from_term(pool.ref, ty).unwrap();
     let void_ty = TypeId.from_term(pool.ref, TermId.TY_VOID).unwrap();
     let addr_ty = TypeId.from_term(pool.ref, TermId.TY_USIZE).unwrap();
@@ -213,20 +213,20 @@ test memory_intrinsics_distinguish_integer_addresses_and_typed_pointers {
     let dest = [0u32];
     let values = [initial];
     let bind = u.encode(values.as_slice(), dest.as_slice());
-    let start = u.append(RawIirOp.LET_LOCAL, bind, void_ty, env, span);
-    let loc = u.append(RawIirOp.LOCAL, 0u64, ret, env, span);
+    let start = u.append(RawIirOp.let_local, bind, void_ty, env, span);
+    let loc = u.append(RawIirOp.local, 0u64, ret, env, span);
     let local = [loc];
     let at = u.encode(local.as_slice(), Slice<u32>.empty());
-    let ptr = u.append(RawIirOp.ADDRESS_OF, at, ptr_ty, env, span);
+    let ptr = u.append(RawIirOp.address_of, at, ptr_ty, env, span);
     let ptrs = [ptr];
     let addr = emit_access(u.ref, info.ref, .mem_ptr_addr, addr_ty, ptrs.as_slice());
     let arg = [addr];
     let restored = emit_access(u.ref, info.ref, .mem_raw_ptr, ptr_ty, arg.as_slice());
-    let value = u.append(RawIirOp.LIT_U64, 15u64, ret, env, span);
+    let value = u.append(RawIirOp.lit_u64, 15u64, ret, env, span);
     let writes = [addr, value];
     let write = emit_access(u.ref, info.ref, .mem_volatile_write, void_ty, writes.as_slice());
-    let byte = u.append(RawIirOp.LIT_U64, 42u64, byte_ty, env, span);
-    let one = u.append(RawIirOp.LIT_U64, 1u64, addr_ty, env, span);
+    let byte = u.append(RawIirOp.lit_u64, 42u64, byte_ty, env, span);
+    let one = u.append(RawIirOp.lit_u64, 1u64, addr_ty, env, span);
     let fill = [addr, byte, one];
     let replace = emit_access(u.ref, info.ref, .fill_memory, void_ty, fill.as_slice());
     let read = emit_access(u.ref, info.ref, .mem_volatile_read, ret, arg.as_slice());
@@ -236,6 +236,6 @@ test memory_intrinsics_distinguish_integer_addresses_and_typed_pointers {
     let statements = [start, write, replace, store, result];
     let yield_result = [1u32];
     let block = u.encode(statements.as_slice(), yield_result.as_slice());
-    u.root = u.append(RawIirOp.BLOCK, block, ret, env, span);
+    u.root = u.append(RawIirOp.block, block, ret, env, span);
     emit_data.execute(pool.ref, u, 42i32, .info = info.ref);
 }

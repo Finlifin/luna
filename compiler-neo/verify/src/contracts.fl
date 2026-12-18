@@ -144,7 +144,7 @@ fn collect(body: *BodyIr<>, id: ExprId, out: *Vec<Fact>, depth: u32, requirement
             )!;
         },
 
-        .arithmetic(.binary { op, left, right }) if op == RawOp.AND and requirement => {
+        .arithmetic(.binary { op, left, right }) if op == RawOp.and_op and requirement => {
             collect(body, left, out, depth + 1u32, true)!;
             collect(body, right, out, depth + 1u32, true)!;
         },
@@ -153,8 +153,8 @@ fn collect(body: *BodyIr<>, id: ExprId, out: *Vec<Fact>, depth: u32, requirement
             .condition_check { role: _, condition },
         ) => collect(body, condition, out, depth + 1u32, requirement)!,
         .spec_op(.binary { op, left, right })
-            if op == RawOp.MEM_SEPARATED and requirement => action(body, id, .separated, left, right, out)!,
-        .spec_op(.binary { op, left, right }) if op == RawOp.MEM_EFFECT_JOIN => {
+            if op == RawOp.mem_separated and requirement => action(body, id, .separated, left, right, out)!,
+        .spec_op(.binary { op, left, right }) if op == RawOp.mem_effect_join => {
             collect(body, left, out, depth + 1u32, requirement)!;
             collect(body, right, out, depth + 1u32, requirement)!;
         },
@@ -219,21 +219,21 @@ test explicit_write_contract_decodes_formal_and_separation {
     let cell =
         b
             .push_expr(
-                RawOp.MEM_REF_CELL_VIEW,
+                RawOp.mem_ref_cell_view,
                 pack2(a.raw_u32(), u32.MAX),
                 TypeRef.pure_core(TermId.TY_MEMORY_VIEW),
             );
     let other =
         b
             .push_expr(
-                RawOp.MEM_REF_CELL_VIEW,
+                RawOp.mem_ref_cell_view,
                 pack2(c.raw_u32(), u32.MAX),
                 TypeRef.pure_core(TermId.TY_MEMORY_VIEW),
             );
     let separated =
         b
             .push_expr(
-                RawOp.MEM_SEPARATED,
+                RawOp.mem_separated,
                 pack2(cell.raw_u32(), other.raw_u32()),
                 TypeRef.pure_core(TermId.TY_BOOL),
             );
@@ -241,7 +241,7 @@ test explicit_write_contract_decodes_formal_and_separation {
     let write =
         b
             .packet_expr(
-                RawOp.MEM_EFFECT_ATOMIC,
+                RawOp.mem_effect_atomic,
                 .word(1u32),
                 words.as_slice(),
                 TypeRef.pure_core(TermId.TY_MEMORY_EFFECT),

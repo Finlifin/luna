@@ -26,7 +26,7 @@ impl:wide Vm {
     }
 
     fn literal(*self, v: ComptimeVal, ty: TermId) -> !ComptimeErr ComptimeVal {
-        let vector = self.pool.*.tag_of(ty) == RawTermTag.PRIMITIVE_BITVEC;
+        let vector = self.pool.*.tag_of(ty) == RawTermTag.primitive_bitvec;
         return v while not vector and not self.extended(ty);
         let num = self.big(v)!;
         if vector {
@@ -91,7 +91,7 @@ impl:wide Vm {
     }
 
     fn store_number(*self, n: *BigInt<>, ty: TermId) -> !ComptimeErr ComptimeVal {
-        if self.pool.*.tag_of(ty) == RawTermTag.PRIMITIVE_BITVEC {
+        if self.pool.*.tag_of(ty) == RawTermTag.primitive_bitvec {
             return self.bits(n, ty, self.pool.*.data_of(ty).as(usize));
         }
 

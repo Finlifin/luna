@@ -18,7 +18,7 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
 
         while true {
             let node = lower.lower(self.body.*, current)!.instruction;
-            if node.op == RawOp.LOCAL.raw {
+            if node.op == RawOp.local.code() {
                 inst.x = node.x;
 
                 let meta = self.body.*.locals_slice().get(node.x.as(usize)).ok_or(ComptimeErr.InvalidBody)!;
@@ -28,9 +28,9 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
                 break;
             }
 
-            if node.op == RawOp.CAPTURE_READ.raw {
+            if node.op == RawOp.capture_read.code() {
                 inst.y = 1u32;
-                chain.push(Inst { op: RawOp.FIELD.raw, dst: reg, y: node.x });
+                chain.push(Inst { op: RawOp.field.code(), dst: reg, y: node.x });
                 break;
             }
 
@@ -42,7 +42,7 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
 
         var path = Vec<u32>.new();
         while chain.pop() is node? do {
-            if node.op == RawOp.INDEX.raw {
+            if node.op == RawOp.index.code() {
                 self.visit(node.y)#!;
             }
 
@@ -209,7 +209,7 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
         return error ComptimeErr.InvalidBody while size == 0usize;
         let child? = ExprId.new(self.extra(start)!) else { return error ComptimeErr.InvalidBody; }
 
-        return error ComptimeErr.InvalidBody while self.body.*.op_of(child) != RawOp.TRAIT_METHOD;
+        return error ComptimeErr.InvalidBody while self.body.*.op_of(child) != RawOp.trait_method;
         let method = lower.lower(self.body.*, child)!;
         record.kind match {
             .frozen_impl(_) or .mounted_named_impl(_) or .local_impl(_) => i.x = method.instruction.x,
@@ -224,9 +224,9 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
                 -- A callable projection is resolved before evaluating arguments.
                 -- The ordinary call machinery still owns receiver loans.
                 var callee = method.instruction;
-                callee.op = RawOp.ASSOCIATED_VALUE.raw;
+                callee.op = RawOp.associated_value.code();
                 self.operands(callee, method.inputs, method.other)#!;
-                i.op = if indexed { RawOp.CALL.raw } else { RawOp.CALL_SIMPLE.raw }
+                i.op = if indexed { RawOp.call.code() } else { RawOp.call_simple.code() }
                 i.x = child.raw_u32();
                 i.y = 0u32;
             },
@@ -318,7 +318,7 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
         tail: *Vec<u32>,
     ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
         let start = inputs.start_usize();
-        if op == RawOp.APPLY_NORMAL_FORM.raw {
+        if op == RawOp.apply_normal_form.code() {
             self.visit(x)#!;
         }
 
@@ -416,15 +416,15 @@ fn exercise_loan(mutable: bool) {
                 },
             )
             .unwrap();
-    let forty = b.push_expr(RawOp.LIT_U64, 40u64, t);
+    let forty = b.push_expr(RawOp.lit_u64, 40u64, t);
 
-    let init = b.push_expr(RawOp.LET, luna_body_ir.pack2(local.raw_u32(), forty.raw_u32()), unit);
+    let init = b.push_expr(RawOp.let_op, luna_body_ir.pack2(local.raw_u32(), forty.raw_u32()), unit);
     let read = b.local_read(local).unwrap();
     let words = [luna_body_ir.BodyOperand.decl(iface), .word(0u32), .word(0u32), .ty(t)];
     let fun =
         b
             .packet_expr(
-                RawOp.TRAIT_METHOD,
+                RawOp.trait_method,
                 .decl(method.owner),
                 words.as_slice(),
                 execution_tests.ty(TermId.TY_ANY),
@@ -441,7 +441,7 @@ fn exercise_loan(mutable: bool) {
             .word(1u32),
             .expr(read),
         ];
-    let call = b.packet_expr(RawOp.CALL_TRAIT_WITNESS, .witness(slot), args.as_slice(), unit).unwrap();
+    let call = b.packet_expr(RawOp.call_trait_witness, .witness(slot), args.as_slice(), unit).unwrap();
     let stmts = [init, call, call];
     let root = b.block(stmts.as_slice(), read, t).unwrap();
     let body = b.finish(root).unwrap();

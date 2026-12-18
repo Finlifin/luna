@@ -189,7 +189,7 @@ test variadic_declarations_change_the_codegen_contract {
 fn collect_intrinsics(unit: *IirUnit<>, out: *Vec<CodegenIntrinsic>) -> !DriverErr void {
     for i in 0usize..unit.inst_count() {
         let id = IirInstId.new(i.as(u32)).unwrap();
-        continue while unit.op_of(id) != RawIirOp.INTRINSIC;
+        continue while unit.op_of(id) != RawIirOp.intrinsic_op;
 
         let view = IirInstView<.unit = unit> { id: id }
         let .intrinsic(call) = view else { return error DriverErr.CompilationFailed; }
@@ -238,7 +238,7 @@ test resolved_intrinsics_collapse_duplicates_and_reject_conflicting_bindings {
     var unit = IirUnit<>.new(key, physical, ty);
     let env = luna_pool.RuntimeEnvId.EMPTY;
     let span = luna_base.ItemRelSpan.direct(1u32, 1u32).unwrap();
-    let values = [unit.append(RawIirOp.LIT_U64, 47u64, ty, env, span)];
+    let values = [unit.append(RawIirOp.lit_u64, 47u64, ty, env, span)];
     let variants = [5u32, 2u32, 5u32, 5u32];
     for i in 0usize..variants.len() {
         let op = if i == 0usize or i == 2usize {
@@ -248,7 +248,7 @@ test resolved_intrinsics_collapse_duplicates_and_reject_conflicting_bindings {
         }
         let packet = [7u32, variants[i].*, op.code(), 0u32];
         let data = unit.encode(values.as_slice(), packet.as_slice());
-        unit.root = unit.append(RawIirOp.INTRINSIC, data, ty, env, span);
+        unit.root = unit.append(RawIirOp.intrinsic_op, data, ty, env, span);
         var rows = Vec<CodegenIntrinsic>.new();
         let result = collect_intrinsics(unit.ref, rows.ref);
         if i == 3usize {
@@ -305,7 +305,7 @@ fn collect_debug(
         hash.write_u32(at.line);
         hash.write_u32(at.column);
         table.positions.push(at);
-        continue while not full or unit.op_of(id) != RawIirOp.LET_LOCAL;
+        continue while not full or unit.op_of(id) != RawIirOp.let_local;
 
         let view = IirInstView<.unit = unit> { id: id }
         let .let_local(store) = view else { return error DriverErr.CompilationFailed; }

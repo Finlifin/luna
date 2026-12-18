@@ -34,11 +34,11 @@ impl:origins Analysis {
             },
 
             .memory(.unary { op, value })
-                if op == RawOp.READ_PTR => graph.transfer(.register(value), slot, target)!,
+                if op == RawOp.read_ptr => graph.transfer(.register(value), slot, target)!,
             .memory(.index { value, index }) => {
                 let ty = body.ty_of(value).ok_or(VerifyErr.CfgMalformed)!;
 
-                if self.fc.*.pool.tag_of(ty.core) == RawTermTag.POINTER {
+                if self.fc.*.pool.tag_of(ty.core) == RawTermTag.pointer {
                     graph.transfer(.register(value), slot, target)!;
                 } else {
                     self.address(graph, value, target, depth + 1u32)!;
@@ -185,7 +185,7 @@ impl:origins Analysis {
         let may_escape =
             unknown_contract
                 or (not receiver
-                    and self.fc.*.pool.tag_of(t.core) != RawTermTag.POINTER
+                    and self.fc.*.pool.tag_of(t.core) != RawTermTag.pointer
                     and t.core != luna_pool.TermId.TY_STR);
         let paths = graph.origins(.register(actual), id)!;
 
@@ -193,7 +193,7 @@ impl:origins Analysis {
             let p = paths.get(i).unwrap();
             self.output.resources.record(Fact { action: .read, place: p }, id)!;
 
-            if p.root != .constant or self.fc.*.pool.tag_of(t.core) == RawTermTag.POINTER {
+            if p.root != .constant or self.fc.*.pool.tag_of(t.core) == RawTermTag.pointer {
                 self.output.resources.record(Fact { action: .write, place: p }, id)!;
                 graph.invalidate(p, .layout_only = true);
             }
@@ -253,14 +253,14 @@ impl:origins Analysis {
 
         let destination = extra_expr(body, inputs, 0usize)!;
         let ty = body.ty_of(destination).ok_or(VerifyErr.CfgMalformed)!;
-        let writes = self.fc.*.pool.tag_of(ty.core) == RawTermTag.POINTER;
+        let writes = self.fc.*.pool.tag_of(ty.core) == RawTermTag.pointer;
         let n = inputs.len_usize();
         var snapshot = Vec<Link>.new();
 
         for i in 1usize..n {
             let actual = extra_expr(body, inputs, i)!;
             let arg = body.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
-            continue while self.fc.*.pool.tag_of(arg.core) != RawTermTag.POINTER;
+            continue while self.fc.*.pool.tag_of(arg.core) != RawTermTag.pointer;
             self.pointers(graph, id, actual, null, false)!;
 
             if writes and i == 1usize and n == 3usize {

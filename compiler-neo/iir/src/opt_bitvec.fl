@@ -70,7 +70,7 @@ where
 
         if view is .bit_update(store) do {
             let data? = fused_store(unit, pool, store) else { continue; }
-            unit.rewrite(id, RawIirOp.BIT_ASSIGN, data);
+            unit.rewrite(id, RawIirOp.bit_assign, data);
             changed += 1usize;
             continue;
         }
@@ -78,9 +78,9 @@ where
         continue while not (view matches .bit_slice(_) or .bit_concat(_) or .and_op(_) or .or_op(_));
         if evaluate(unit, pool, id) is known? do {
             let op = if unit.ty_of(id).unwrap().term() == TermId.TY_BOOL {
-                RawIirOp.LIT_BOOL
+                RawIirOp.lit_bool
             } else {
-                RawIirOp.LIT_U64
+                RawIirOp.lit_u64
             }
 
             unit.rewrite(id, op, known.value);
@@ -100,7 +100,7 @@ where
             _ => continue,
         }
 
-        unit.rewrite(id, RawIirOp.BIT_SLICE, data);
+        unit.rewrite(id, RawIirOp.bit_slice, data);
         changed += 1usize;
     }
     changed

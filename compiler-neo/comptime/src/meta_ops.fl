@@ -22,7 +22,7 @@ impl:session_ops Vm {
 
     fn name_id(*self, value: ComptimeVal, symbol: bool) -> !ComptimeErr SymId {
         if value.as_term_id() is term? do {
-            let tag = if symbol { RawTermTag.VAL_SYMBOL } else { RawTermTag.VAL_STR }
+            let tag = if symbol { RawTermTag.val_symbol } else { RawTermTag.val_str }
             return error ComptimeErr.InvalidValue while self.pool.*.tag_of(term) != tag;
         } else {
             let tag = if symbol { ArenaObjKind.SYMBOL } else { ArenaObjKind.STR }
@@ -72,7 +72,7 @@ impl:session_ops Vm {
         return error ComptimeErr.InvalidBody while if flag {
             ty != TermId.TY_BOOL
         } else {
-            self.pool.*.tag_of(ty) != RawTermTag.OPTIONAL
+            self.pool.*.tag_of(ty) != RawTermTag.optional
         }
 
         let missing = if flag { ComptimeVal.FALSE } else { ComptimeVal.null_of(ty) }
@@ -121,7 +121,7 @@ impl:session_ops Vm {
     ) -> #comptime_host_observe !ComptimeErr ComptimeVal {
         let pool = self.pool.*;
         let domain = target.as_term_id().ok_or(ComptimeErr.InvalidQuote)!;
-        return error ComptimeErr.InvalidBody while pool.tag_of(ty) != RawTermTag.OPTIONAL
+        return error ComptimeErr.InvalidBody while pool.tag_of(ty) != RawTermTag.optional
             or pool.data_of(ty) != domain.raw_u32();
         let slot = session.inputs.get(id.as(usize)).ok_or(ComptimeErr.InvalidQuote)!;
         let entry? = slot else { return ComptimeVal.null_of(ty); }

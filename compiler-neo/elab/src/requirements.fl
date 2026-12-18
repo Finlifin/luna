@@ -157,7 +157,7 @@ impl Requirements<fc> where quote fc: *Fcu {
     }
 
     fn normalize(*self, term: TypeRef) -> !ElabErr TypeRef {
-        return term while fc.pool.tag_of(term.core) != luna_pool.RawTermTag.ASSOCIATED_TYPE;
+        return term while fc.pool.tag_of(term.core) != luna_pool.RawTermTag.associated_type;
         infra_methods.resolve_projection_ref(self.binder.*, self.u.*, term, self.phase.*)
     }
 

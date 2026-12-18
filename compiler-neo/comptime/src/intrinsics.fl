@@ -47,7 +47,7 @@ impl:target_ops Vm {
         input: ComptimeVal,
         out: TermId,
     ) -> #[comptime_host_observe] !ComptimeErr ComptimeVal {
-        return error ComptimeErr.InvalidBody while self.pool.*.tag_of(out) != RawTermTag.OPTIONAL;
+        return error ComptimeErr.InvalidBody while self.pool.*.tag_of(out) != RawTermTag.optional;
         let dest =
             self
                 .layout_integer(
@@ -97,7 +97,7 @@ impl:target_ops Vm {
         let length = op == .str_byte_length or op == .symbol_byte_length;
         let dest = when {
             optional => {
-                return error ComptimeErr.InvalidBody while self.pool.*.tag_of(ty) != RawTermTag.OPTIONAL;
+                return error ComptimeErr.InvalidBody while self.pool.*.tag_of(ty) != RawTermTag.optional;
 
                 let inner = if op == .str_slice { TermId.TY_STR } else { TermId.TY_U8 }
                 return error ComptimeErr.InvalidBody while self.pool.*.data_of(ty) != inner.raw_u32();

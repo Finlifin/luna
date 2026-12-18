@@ -66,26 +66,27 @@ impl Types {
         let tag = pool.tag_of(id);
         let data = pool.data_of(id);
         when {
-            not tag.valid() => return error IirVerifyErr.MalformedTypeRef,
-            tag == RawTermTag.COMPTIME_CALL
-                or tag == RawTermTag.DEFERRED_ERROR_RESULT
-                or tag == RawTermTag.FIELD_TYPE
-                or tag == RawTermTag.VARIANT_FIELD_TYPE
-                or tag == RawTermTag.ASSOCIATED_TYPE_CALL => return error IirVerifyErr.PendingComptimeType,
-            tag == RawTermTag.ASSOCIATED_TYPE
-                or tag == RawTermTag.ASSOCIATED_VALUE
-                or tag == RawTermTag.VAL_STORE_HANDLE
-                or tag == RawTermTag.RIGID_TYPE
-                or tag == RawTermTag.RIGID_VALUE => return error IirVerifyErr.UnresolvedMetaOrEvidence,
-            tag == RawTermTag.HOLE => {
+            (tag
+                matches .comptime_call
+                or .deferred_error_result
+                or .field_type
+                or .variant_field_type
+                or .associated_type_call) => return error IirVerifyErr.PendingComptimeType,
+            (tag
+                matches .associated_type
+                or .associated_value
+                or .val_store_handle
+                or .rigid_type
+                or .rigid_value) => return error IirVerifyErr.UnresolvedMetaOrEvidence,
+            tag == RawTermTag.hole => {
                 return error IirVerifyErr.UnresolvedMetaOrEvidence while data / 65536u32 != 2u32;
 
                 let slot = data'bitvec[0..16].as(usize);
                 return error IirVerifyErr.DanglingRuntimeEnv while slot >= pool.env_len(ty.env);
             },
 
-            tag == RawTermTag.RIGID_RUNTIME => return error IirVerifyErr.DanglingRuntimeEnv,
-            tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE => {
+            tag == RawTermTag.rigid_runtime => return error IirVerifyErr.DanglingRuntimeEnv,
+            (tag matches .bound or .bound_large) => {
                 let (level, _, _) = pool.bound_parts(id);
                 return error IirVerifyErr.UnresolvedMetaOrEvidence while level >= binders;
             },
@@ -97,7 +98,7 @@ impl Types {
             else => {},
         }
 
-        let nested = if tag == RawTermTag.FUNCTION { binders + 1u32 } else { binders }
+        let nested = if tag == RawTermTag.function { binders + 1u32 } else { binders }
         for j in 0usize..pool.extra_slice(id).len_usize() {
             continue while not pool.extra_is_term(id, j);
 
@@ -113,8 +114,37 @@ impl Types {
 }
 
 fn origin_required(op: RawIirOp) -> bool {
-    op.raw match {
-        29u8..=33u8 or 43u8 or 44u8 or 53u8 or 55u8..=59u8 or 61u8 or 62u8 or 67u8..=80u8 or 82u8 => true,
+    op match {
+        .call_direct
+        or .call_indirect
+        or .intrinsic_op
+        or .dyn_cast
+        or .dyn_call
+        or .int_neg
+        or .int_binary
+        or .bit_index
+        or .bit_slice
+        or .bit_window
+        or .bit_assign
+        or .bit_update
+        or .bit_write_ptr
+        or .read_ptr
+        or .write_ptr
+        or .error_wrap
+        or .error_elim
+        or .effect_computation
+        or .effect_run
+        or .effect_request
+        or .effect_handle
+        or .effect_resume
+        or .cleanup_scope
+        or .drop_call
+        or .drop_trait_object
+        or .runtime_check
+        or .abort_oom
+        or .drop_call_ptr
+        or .ptr_elem
+        or .effect_using => true,
         _ => false,
     }
 }
@@ -133,12 +163,12 @@ fn pool_function(pool: *SemanticPool<>, core: TermId) -> !IirVerifyErr TermId {
     var t = core;
     for i in 0usize..32usize {
         let tag = pool.tag_of(t);
-        if tag == RawTermTag.FUNCTION {
+        if tag == RawTermTag.function {
             return error IirVerifyErr.ErrorEffectAbiMismatch while pool.extra_word(t, 1usize) != 4u32;
             return t;
         }
-        return error IirVerifyErr.ErrorEffectAbiMismatch while tag != RawTermTag.UNSAFE_FUNCTION
-            and tag != RawTermTag.PURE_FUNCTION;
+        return error IirVerifyErr.ErrorEffectAbiMismatch while tag != RawTermTag.unsafe_function
+            and tag != RawTermTag.pure_function;
         t = TermId.from_raw(pool.data_of(t)).ok_or(IirVerifyErr.MalformedTypeRef)!;
     }
     error IirVerifyErr.MalformedTypeRef
@@ -161,12 +191,12 @@ fn pool_callbacks(
     let bytes = pool_formal(pool, a, 0usize)!;
     let count = pool_formal(pool, a, 4usize)!;
     let receipt = pool_formal(pool, a, 5usize)!;
-    return error IirVerifyErr.ErrorEffectAbiMismatch while pool.tag_of(provider) != RawTermTag.POINTER
-        or pool.tag_of(bytes) != RawTermTag.POINTER
+    return error IirVerifyErr.ErrorEffectAbiMismatch while pool.tag_of(provider) != RawTermTag.pointer
+        or pool.tag_of(bytes) != RawTermTag.pointer
         or pool.data_of(bytes) != TermId.TY_U8.raw_u32()
-        or pool.tag_of(count) != RawTermTag.POINTER
+        or pool.tag_of(count) != RawTermTag.pointer
         or pool.data_of(count) != TermId.TY_USIZE.raw_u32()
-        or pool.tag_of(receipt) != RawTermTag.POINTER
+        or pool.tag_of(receipt) != RawTermTag.pointer
         or pool_formal(pool, a, 2usize)! != provider
         or pool_formal(pool, a, 3usize)! != TermId.TY_USIZE
         or pool_formal(pool, b, 0usize)! != TermId.TY_VOID
@@ -195,7 +225,7 @@ pub fn verify_iir_unit(
     let effects = unit.effect_row.*.term();
     return error IirVerifyErr.ErrorEffectAbiMismatch while ErrorRowId.from_term(pool, errors).is_none()
         or EffectRowId.from_term(pool, effects).is_none()
-        or pool.tag_of(unit.return_ty.*.term()) == RawTermTag.EFFECT_QUALIFIED;
+        or pool.tag_of(unit.return_ty.*.term()) == RawTermTag.effect_qualified;
     types.environment(unit.error_row_env.*)!;
     types.term(TypeRef.with_env(errors, unit.error_row_env.*), 0usize, 0u32)!;
     types.environment(unit.effect_row_env.*)!;
@@ -246,8 +276,8 @@ pub fn verify_iir_unit(
     for i in 0usize..unit.c_barriers.len() {
         let call = unit.c_barriers.get(i).unwrap();
         let op = unit.op_of(call);
-        return error IirVerifyErr.InvalidControlTarget while op != RawIirOp.CALL_DIRECT
-            and op != RawIirOp.CALL_INDIRECT;
+        return error IirVerifyErr.InvalidControlTarget while op != RawIirOp.call_direct
+            and op != RawIirOp.call_indirect;
     }
 
     check_instructions(unit, types)!;
@@ -269,10 +299,17 @@ fn check_instructions(
 
         let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: id }
         if view matches .invalid {
-            return error IirVerifyErr.ErrorEffectAbiMismatch while op.raw >= 67u8 and op.raw <= 73u8;
-
+            return error IirVerifyErr.ErrorEffectAbiMismatch while (op
+                matches .error_wrap
+                or .error_elim
+                or .effect_computation
+                or .effect_run
+                or .effect_request
+                or .effect_handle
+                or .effect_resume);
             return error IirVerifyErr.InvalidControlTarget;
         }
+
         if unit.operands(id) is packet? do {
             for j in 0usize..packet.inputs.len() {
                 let child = unit.input(packet.inputs, j).ok_or(IirVerifyErr.InvalidControlTarget)!;
@@ -444,23 +481,23 @@ fn check_transfer(
     pool: *SemanticPool<>,
 ) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
     let source = pool.tag_of(unit.ty_of(transfer.source).unwrap().term());
-    return error IirVerifyErr.ErrorEffectAbiMismatch while source == RawTermTag.EFFECT_QUALIFIED
-        or tag == RawTermTag.EFFECT_QUALIFIED;
+    return error IirVerifyErr.ErrorEffectAbiMismatch while source == RawTermTag.effect_qualified
+        or tag == RawTermTag.effect_qualified;
     let compatible = transfer.kind match {
-        .error_check => source == RawTermTag.ERROR_QUALIFIED and ty == TermId.TY_BOOL and env.is_empty(),
+        .error_check => source == RawTermTag.error_qualified and ty == TermId.TY_BOOL and env.is_empty(),
         .error_payload => {
             let target = unit.ty_of(transfer.source).unwrap().term();
-            source == RawTermTag.ERROR_QUALIFIED
+            source == RawTermTag.error_qualified
                 and pool.extra_word(target, 0usize) == ty.raw_u32()
                 and unit.env_of(transfer.source) == env
         },
-        .error_new => tag == RawTermTag.ERROR_QUALIFIED and transfer.conversion == 1u32,
+        .error_new => tag == RawTermTag.error_qualified and transfer.conversion == 1u32,
         .error_coerce =>
-            tag == RawTermTag.ERROR_QUALIFIED
+            tag == RawTermTag.error_qualified
                 and ((transfer.conversion == 0u32
                     and pool.extra_word(ty, 0usize)
                         == unit.ty_of(transfer.source).unwrap().term().raw_u32())
-                    or (transfer.conversion == 2u32 and source == RawTermTag.ERROR_QUALIFIED)),
+                    or (transfer.conversion == 2u32 and source == RawTermTag.error_qualified)),
     }
     return error IirVerifyErr.ErrorEffectAbiMismatch while not compatible;
 }
@@ -474,7 +511,7 @@ fn check_catch_site(
 ) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
     let source = unit.ty_of(site.source).unwrap().term();
     return error IirVerifyErr.ErrorEffectAbiMismatch while pool.tag_of(source)
-        != RawTermTag.ERROR_QUALIFIED;
+        != RawTermTag.error_qualified;
     let check = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: site.checked }
     let success = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: site.success }
     let .error_wrap(a) = check else { return error IirVerifyErr.ErrorEffectAbiMismatch; }
@@ -497,8 +534,8 @@ fn check_request(
     let pool = types.pool.*;
     types.check(req.signature)!;
     let signature = req.signature.core;
-    return error IirVerifyErr.ErrorEffectAbiMismatch while tag == RawTermTag.EFFECT_QUALIFIED
-        or pool.tag_of(signature) != RawTermTag.FUNCTION
+    return error IirVerifyErr.ErrorEffectAbiMismatch while tag == RawTermTag.effect_qualified
+        or pool.tag_of(signature) != RawTermTag.function
         or pool.extra_word(signature, 0usize) != ty.raw_u32()
         or (req.abi == .direct_passing and not req.arguments.is_empty());
 }
@@ -511,8 +548,8 @@ fn check_computation(
     pool: *SemanticPool<>,
 ) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
     if handler.stack_pool is scope? do {
-        return error IirVerifyErr.ErrorEffectAbiMismatch while unit.op_of(scope.acquire) != RawIirOp.FN_REF
-            or unit.op_of(scope.release) != RawIirOp.FN_REF
+        return error IirVerifyErr.ErrorEffectAbiMismatch while unit.op_of(scope.acquire) != RawIirOp.fn_ref
+            or unit.op_of(scope.release) != RawIirOp.fn_ref
             or unit.ty_of(handler.computation).unwrap().term() != ty
             or unit.env_of(handler.computation).unwrap() != env;
         pool_callbacks(
@@ -544,7 +581,7 @@ where
         let slot = unit.handler_slot(handler, k).ok_or(IirVerifyErr.ErrorEffectAbiMismatch)!;
         types.check(slot.signature)!;
         return error IirVerifyErr.ErrorEffectAbiMismatch while pool.tag_of(slot.signature.core)
-            != RawTermTag.FUNCTION;
+            != RawTermTag.function;
         for j in 0usize..slot.arms.len_usize() / 3usize {
             let arm = unit.handler_arm(handler, slot, j).ok_or(IirVerifyErr.InvalidControlTarget)!;
             if arm.guard is cond? do {

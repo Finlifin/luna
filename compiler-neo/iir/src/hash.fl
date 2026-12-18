@@ -48,8 +48,8 @@ fn term_pair(start: usize, index: usize) -> Role {
 -- append-only storage do not participate in either dumps or cache keys.
 fn role(op: RawIirOp, words: Slice<u32>, j: usize) -> Role {
     when {
-        op == RawIirOp.CALL_DIRECT or op == RawIirOp.CALL_INDIRECT => {
-            let base = (op == RawIirOp.CALL_DIRECT).select(1usize, 0usize);
+        (op matches .call_direct or .call_indirect) => {
+            let base = (op == RawIirOp.call_direct).select(1usize, 0usize);
             return .plain while words.len() < base + 3usize;
 
             let head = base + 3usize + words[base].*.as(usize) + words[base + 2usize].*.as(usize);
@@ -60,25 +60,23 @@ fn role(op: RawIirOp, words: Slice<u32>, j: usize) -> Role {
 
             if (j - head) % 2usize == 1usize { .term } else { .env }
         },
-        op == RawIirOp.DYN_CAST and j >= 6usize => {
+        op == RawIirOp.dyn_cast and j >= 6usize => {
             let end = 6usize + words[5usize].*.as(usize) * 2usize;
             return .term while j >= end;
 
             if j % 2usize == 0usize { .term } else { .env }
         },
-        op == RawIirOp.BIT_ASSIGN
-            or op == RawIirOp.BIT_UPDATE
-            or op == RawIirOp.DYN_CAST => term_pair(1usize, j),
-        op == RawIirOp.EFFECT_COMPUTATION and j % 2usize == 1usize and words[j].* != 0u32 => .term,
-        op == RawIirOp.EFFECT_REQUEST and j == 3usize and words[j].* != 0u32 => .term,
-        op == RawIirOp.EFFECT_REQUEST => term_pair(4usize, j),
-        op == RawIirOp.CLOSURE and not words.is_empty() => {
+        (op matches .bit_assign or .bit_update or .dyn_cast) => term_pair(1usize, j),
+        op == RawIirOp.effect_computation and j % 2usize == 1usize and words[j].* != 0u32 => .term,
+        op == RawIirOp.effect_request and j == 3usize and words[j].* != 0u32 => .term,
+        op == RawIirOp.effect_request => term_pair(4usize, j),
+        op == RawIirOp.closure and not words.is_empty() => {
             let start = words[0usize].*.as(usize) + 2usize;
             return .plain while j < start;
             term_pair(1usize, (j - start) % 4usize)
         },
 
-        op == RawIirOp.EFFECT_HANDLE and words.len() >= 2usize => {
+        op == RawIirOp.effect_handle and words.len() >= 2usize => {
             var at = 2usize;
             for _ in 0usize..words[0usize].*.as(usize) {
                 break while at + 7usize > words.len();
@@ -93,7 +91,7 @@ fn role(op: RawIirOp, words: Slice<u32>, j: usize) -> Role {
             .plain
         },
 
-        op == RawIirOp.ERROR_ELIM and words.len() >= 4usize => {
+        op == RawIirOp.error_elim and words.len() >= 4usize => {
             var at = 4usize;
             for _ in 0usize..words[3usize].*.as(usize) {
                 break while at + 3usize > words.len();
@@ -234,7 +232,7 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote allo
         for i in 0usize..self.inst_count() {
             let id = IirInstId.new(i.as(u32)).unwrap();
             let op = self.op_of(id).unwrap();
-            h.write_u32(op.raw.as(u32));
+            h.write_u32(op.code().as(u32));
             ty(h.ref, pool, self.ty_of(id).unwrap().term(), self.env_of(id).unwrap());
 
             let span = self.span_of(id).unwrap();
@@ -254,7 +252,7 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote allo
             } else {
                 let data = self.raw_data_of(id).unwrap();
 
-                if op == RawIirOp.LIT_TERM {
+                if op == RawIirOp.lit_term {
                     h.write_u64(pool.content_hash(TermId.from_raw(data.as(u32)).unwrap()));
                 } else {
                     h.write_u64(data);
@@ -268,9 +266,9 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote allo
             let value = self.patterns.hot.col_get(.data, i).unwrap();
             let lo = value'bitvec[0..32].as(u32);
             let hi = value'bitvec[32..64].as(u32);
-            h.write_u32(op.raw.as(u32));
-            h.write_u64(if op == RawPatOp.LIT_TERM { stable_term(pool, lo) } else { lo.as(u64) });
-            h.write_u64(if op == RawPatOp.ERROR_RESULT { stable_term(pool, hi) } else { hi.as(u64) });
+            h.write_u32(op.code().as(u32));
+            h.write_u64(if op == RawPatOp.lit_term { stable_term(pool, lo) } else { lo.as(u64) });
+            h.write_u64(if op == RawPatOp.error_result { stable_term(pool, hi) } else { hi.as(u64) });
         }
 
         h.write_u64(self.patterns.extra.len().as(u64));

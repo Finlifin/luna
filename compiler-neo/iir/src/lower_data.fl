@@ -37,7 +37,7 @@ impl:values Lower {
                     let storage = luna_base.DeclId.new(a.payload_a).ok_or(IirVerifyErr.MalformedTypeRef)!;
 
                     if self.fc.*.decls.signature(storage) == f.ty {
-                        let ptr = self.fc.*.pool.alloc_term(RawTermTag.POINTER, f.ty.term().raw_u32());
+                        let ptr = self.fc.*.pool.alloc_term(RawTermTag.pointer, f.ty.term().raw_u32());
                         var address = f;
                         address.ty =
                             luna_pool
@@ -46,15 +46,15 @@ impl:values Lower {
                                 .ok_or(IirVerifyErr.MalformedTypeRef)!;
                         self.out.*.statics.push(storage);
 
-                        let base = self.push(address, RawIirOp.STATIC_ADDR, storage.raw_u32().as(u64));
+                        let base = self.push(address, RawIirOp.static_addr, storage.raw_u32().as(u64));
                         var packet = Packet.new();
                         packet.push(base);
 
-                        return self.emit(f, RawIirOp.READ_PTR, packet.ref);
+                        return self.emit(f, RawIirOp.read_ptr, packet.ref);
                     }
-                    let t = self.fc.*.pool.alloc_term(RawTermTag.RUNTIME_GLOBAL, a.payload_a);
+                    let t = self.fc.*.pool.alloc_term(RawTermTag.runtime_global, a.payload_a);
 
-                    return self.push(f, RawIirOp.LIT_TERM, t.raw_u32().as(u64));
+                    return self.push(f, RawIirOp.lit_term, t.raw_u32().as(u64));
                 }
                 let mapped =
                     self
@@ -63,31 +63,34 @@ impl:values Lower {
                         .env_params
                         .get(a.payload_b.as(usize))
                         .ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
-                return self.push(f, RawIirOp.LOCAL, mapped.local.raw_u32().as(u64));
+                return self.push(f, RawIirOp.local, mapped.local.raw_u32().as(u64));
             }
 
             return error IirVerifyErr.DanglingRuntimeEnv;
         }
-        self.push(f, RawIirOp.LOCAL, slot.raw_u32().as(u64))
+        self.push(f, RawIirOp.local, slot.raw_u32().as(u64))
     }
 
     fn constant(*self, f: Frame, c: ConstantExpr) -> !IirVerifyErr IirInstId {
         c match {
-            .boolean(b) => self.push(f, RawIirOp.LIT_BOOL, b.select(1u64, 0u64)),
-            .character(x) => self.push(f, RawIirOp.LIT_CHAR, x.as(u64)),
-            .signed(x) => self.push(f, RawIirOp.LIT_I64, x'bitvec.as(u64)),
-            .unsigned(x) => self.push(f, RawIirOp.LIT_U64, x),
-            .float_bits { op, bits } => self.push(f, RawIirOp { raw: op.raw }, bits),
-            .text(x) => self.push(f, RawIirOp.LIT_STR, x.raw_u32().as(u64)),
-            .symbol(x) => self.push(f, RawIirOp.LIT_SYM, x.raw_u32().as(u64)),
-            .function(d) => self.push(f, RawIirOp.FN_REF, d.raw_u32().as(u64)),
-            .absent => self.push(f, RawIirOp.OPTIONAL_ABSENT, 0u64),
-            .present(x) => self.unary(f, RawIirOp.OPTIONAL_PRESENT, x),
-            .term(x) => self.push(f, RawIirOp.LIT_TERM, x.raw_u32().as(u64)),
+            .boolean(b) => self.push(f, RawIirOp.lit_bool, b.select(1u64, 0u64)),
+            .character(x) => self.push(f, RawIirOp.lit_char, x.as(u64)),
+            .signed(x) => self.push(f, RawIirOp.lit_i64, x'bitvec.as(u64)),
+            .unsigned(x) => self.push(f, RawIirOp.lit_u64, x),
+            .float_bits {
+                op,
+                bits,
+            } => self.push(f, RawIirOp.try_from(op.code()).ok_or(IirVerifyErr.MalformedTypeRef)!, bits),
+            .text(x) => self.push(f, RawIirOp.lit_str, x.raw_u32().as(u64)),
+            .symbol(x) => self.push(f, RawIirOp.lit_sym, x.raw_u32().as(u64)),
+            .function(d) => self.push(f, RawIirOp.fn_ref, d.raw_u32().as(u64)),
+            .absent => self.push(f, RawIirOp.optional_absent, 0u64),
+            .present(x) => self.unary(f, RawIirOp.optional_present, x),
+            .term(x) => self.push(f, RawIirOp.lit_term, x.raw_u32().as(u64)),
             .comptime_value(t) or .staged_value(t) => {
                 let x = self.specialize(t)!;
                 return error IirVerifyErr.DanglingRuntimeEnv while x.has_runtime_env();
-                self.push(f, RawIirOp.LIT_TERM, x.core.raw_u32().as(u64))
+                self.push(f, RawIirOp.lit_term, x.core.raw_u32().as(u64))
             },
             _ => error IirVerifyErr.PendingComptimeType,
         }
@@ -120,9 +123,9 @@ impl:values Lower {
                 p.push(self.visit(value)!);
 
                 if (store matches .bind { local: _, value: _ }) {
-                    RawIirOp.LET_LOCAL
+                    RawIirOp.let_local
                 } else {
-                    RawIirOp.ASSIGN_LOCAL
+                    RawIirOp.assign_local
                 }
             },
 
@@ -139,14 +142,14 @@ impl:values Lower {
                     p.push(self.visit(e)!);
                 }
 
-                RawIirOp.LET_PATTERN
+                RawIirOp.let_pattern
             },
             .place { local, fields, value } => {
                 p.word(local.raw_u32());
                 p.word(0u32);
                 self.fields(p.ref, fields)!;
                 p.push(self.visit(value)!);
-                RawIirOp.ASSIGN_PLACE
+                RawIirOp.assign_place
             },
         }
         self.emit(f, kind, p.ref)
@@ -156,24 +159,43 @@ impl:values Lower {
         var p = Packet.new();
         let operation = a match {
             .unary { op, value } => {
-                let kind = op.raw match {
-                    63u8 => RawIirOp.INT_NEG,
-                    75u8 => RawIirOp.FLOAT_NEG,
-                    _ => RawIirOp.NOT_OP,
+                let kind = op match {
+                    .int_neg => RawIirOp.int_neg,
+                    .float_neg => RawIirOp.float_neg,
+                    _ => RawIirOp.not_op,
                 }
 
                 return self.unary(f, kind, value);
             },
             .binary { op, left, right } => {
-                let kind = op.raw match {
-                    64u8..=68u8 => RawIirOp.INT_BINARY,
-                    69u8..=74u8 or 81u8..=86u8 => RawIirOp.SCALAR_CMP,
-                    76u8..=80u8 => RawIirOp.FLOAT_BINARY,
-                    87u8 => RawIirOp.BIT_EQ,
-                    89u8 => RawIirOp.AND_OP,
-                    90u8 => RawIirOp.OR_OP,
-                    92u8 => RawIirOp.BIT_INDEX,
-                    93u8 => RawIirOp.BIT_CONCAT,
+                let kind = op match {
+                    .int_add
+                    or .int_sub
+                    or .int_mul
+                    or .int_div_trunc
+                    or .int_rem_trunc => RawIirOp.int_binary,
+                    .int_eq
+                    or .int_ne
+                    or .int_lt
+                    or .int_le
+                    or .int_gt
+                    or .int_ge
+                    or .scalar_eq
+                    or .template_eq
+                    or .scalar_le
+                    or .scalar_lt
+                    or .scalar_gt
+                    or .scalar_ge => RawIirOp.scalar_cmp,
+                    .float_add
+                    or .float_sub
+                    or .float_mul
+                    or .float_div
+                    or .float_rem => RawIirOp.float_binary,
+                    .bit_eq => RawIirOp.bit_eq,
+                    .and_op => RawIirOp.and_op,
+                    .or_op => RawIirOp.or_op,
+                    .bit_index => RawIirOp.bit_index,
+                    .bit_concat => RawIirOp.bit_concat,
                     _ => return error IirVerifyErr.InvalidControlTarget,
                 }
 
@@ -187,20 +209,20 @@ impl:values Lower {
                     self.pack_fields(p.ref);
                 }
 
-                RawIirOp.UNARY_CONV
+                RawIirOp.unary_conv
             },
             .window { value, start, end } => {
                 p.push(self.visit(value)!);
                 p.push(self.visit(start)!);
                 p.push(self.visit(end)!);
-                RawIirOp.BIT_WINDOW
+                RawIirOp.bit_window
             },
 
             .slice_bits { value, start, end, op: _ } => {
                 p.push(self.visit(value)!);
                 p.word(start);
                 p.word(end);
-                RawIirOp.BIT_SLICE
+                RawIirOp.bit_slice
             },
 
             .store_bits { value, local, storage, fields, start, end } => {
@@ -211,7 +233,7 @@ impl:values Lower {
                 p.word(start);
                 p.word(end);
                 p.push(self.visit(value)!);
-                RawIirOp.BIT_ASSIGN
+                RawIirOp.bit_assign
             },
 
             .update_bits { value, local, storage, fields, selections } => {
@@ -221,14 +243,14 @@ impl:values Lower {
                 self.fields(p.ref, fields)!;
                 self.selections(p.ref, selections)!;
                 p.push(self.visit(value)!);
-                RawIirOp.BIT_UPDATE
+                RawIirOp.bit_update
             },
 
             .write_pointer { pointer, value, selections } => {
                 p.push(self.visit(pointer)!);
                 self.selections(p.ref, selections)!;
                 p.push(self.visit(value)!);
-                RawIirOp.BIT_WRITE_PTR
+                RawIirOp.bit_write_ptr
             },
         }
         self.emit(f, operation, p.ref)
@@ -273,38 +295,38 @@ impl:values Lower {
         var p = Packet.new();
         let operation = m match {
             .unary { op, value } => {
-                let kind = if op == RawOp.ADDRESS_OF { RawIirOp.ADDRESS_OF } else { RawIirOp.READ_PTR }
+                let kind = if op == RawOp.address_of { RawIirOp.address_of } else { RawIirOp.read_ptr }
 
                 return self.unary(f, kind, value);
             },
             .address(d) => {
                 self.out.*.statics.push(d);
 
-                return self.push(f, RawIirOp.STATIC_ADDR, d.raw_u32().as(u64));
+                return self.push(f, RawIirOp.static_addr, d.raw_u32().as(u64));
             },
             .constant { decl, value } => {
                 p.word(decl.raw_u32());
                 p.push(self.visit(value)!);
-                RawIirOp.CONST_ADDR
+                RawIirOp.const_addr
             },
 
             .write {
                 pointer,
                 value,
-            } => return self.binary(f, RawIirOp.WRITE_PTR, RawOp.WRITE_PTR, pointer, value),
+            } => return self.binary(f, RawIirOp.write_ptr, RawOp.write_ptr, pointer, value),
             .field { op, pointer, index } => {
                 p.push(self.visit(pointer)!);
                 p.word(index);
 
-                if op == RawOp.PTR_FIELD { RawIirOp.PTR_FIELD } else { RawIirOp.PTR_ANON_FIELD }
+                if op == RawOp.ptr_field { RawIirOp.ptr_field } else { RawIirOp.ptr_anon_field }
             },
-            .index { value, index } => return self.binary(f, RawIirOp.PTR_ELEM, RawOp.INDEX, value, index),
+            .index { value, index } => return self.binary(f, RawIirOp.ptr_elem, RawOp.index, value, index),
             .store_index { local, index, value } => {
                 p.word(local.raw_u32());
                 p.word(1u32);
                 p.push(self.visit(index)!);
                 p.push(self.visit(value)!);
-                RawIirOp.ASSIGN_PLACE
+                RawIirOp.assign_place
             },
 
             .store_field { local, field, value } => {
@@ -312,7 +334,7 @@ impl:values Lower {
                 p.word(2u32);
                 p.word(field);
                 p.push(self.visit(value)!);
-                RawIirOp.ASSIGN_PLACE
+                RawIirOp.assign_place
             },
         }
         self.emit(f, operation, p.ref)
@@ -323,10 +345,10 @@ impl:values Lower {
         let kind = a match {
             .sequence { op, items } => {
                 self.inputs(p.ref, items)!;
-                op.raw match {
-                    45u8 => RawIirOp.TUPLE,
-                    46u8 => RawIirOp.ARRAY,
-                    49u8 => RawIirOp.ANON_RECORD,
+                op match {
+                    .tuple => RawIirOp.tuple,
+                    .array => RawIirOp.array,
+                    .anon_record => RawIirOp.anon_record,
                     _ => return error IirVerifyErr.PendingComptimeType,
                 }
             },
@@ -344,7 +366,7 @@ impl:values Lower {
                     self.pack_fields(p.ref);
                 }
 
-                if m.kind == .shared_storage { RawIirOp.UNION_INIT } else { RawIirOp.RECORD }
+                if m.kind == .shared_storage { RawIirOp.union_init } else { RawIirOp.record }
             },
             .object { fields } => {
                 for i in 0usize..fields.len_usize() / 2usize {
@@ -353,7 +375,7 @@ impl:values Lower {
                     p.push(self.visit(self.edge(at + 1usize)!)!);
                 }
 
-                RawIirOp.ANON_RECORD
+                RawIirOp.anon_record
             },
             .variant { decl, index, fields } => {
                 self.out.*.nominals.push(f.ty.term());
@@ -361,18 +383,18 @@ impl:values Lower {
                 p.word(index);
                 self.inputs(p.ref, fields)!;
 
-                if fields.is_empty() { RawIirOp.VARIANT_UNIT } else { RawIirOp.VARIANT }
+                if fields.is_empty() { RawIirOp.variant_unit } else { RawIirOp.variant_op }
             },
             .field { op, value, index } => {
                 p.push(self.visit(value)!);
                 p.word(index);
 
-                if op == RawOp.FIELD { RawIirOp.FIELD } else { RawIirOp.ANON_FIELD }
+                if op == RawOp.field { RawIirOp.field } else { RawIirOp.anon_field }
             },
             .named { value, name } => {
                 p.push(self.visit(value)!);
                 p.word(name.raw_u32());
-                RawIirOp.ANON_FIELD
+                RawIirOp.anon_field
             },
         }
         self.emit(f, kind, p.ref)

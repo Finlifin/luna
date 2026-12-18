@@ -103,8 +103,8 @@ impl:errors Writer {
         let u = self.frame.unit.*;
         let pat = PatId.new(id).ok_or(LlvmBackendErr.VerificationFailed)!;
         let op = u.pattern_op(pat).ok_or(LlvmBackendErr.VerificationFailed)!;
-        return while op == RawPatOp.WILD;
-        return error LlvmBackendErr.UnsupportedIirOp while op != RawPatOp.BINDING;
+        return while op == RawPatOp.wild;
+        return error LlvmBackendErr.UnsupportedIirOp while op != RawPatOp.binding;
         let data = u.pattern_data(pat).ok_or(LlvmBackendErr.VerificationFailed)!;
         self.ir.store_slot(self.frame.slot(data'bitvec[0..32].as(usize))!, source);
     }
@@ -286,14 +286,14 @@ test success_payload_survives_row_injection {
     let row = pool.error_result(unit.return_ty.term(), labels.as_slice());
     let output = TypeId.from_term(pool.ref, row).unwrap();
     let origin = ItemRelSpan.direct(1u32, 1u32).unwrap();
-    let value = unit.append(RawIirOp.LIT_U64, 19u64, unit.return_ty, RuntimeEnvId.EMPTY, origin);
+    let value = unit.append(RawIirOp.lit_u64, 19u64, unit.return_ty, RuntimeEnvId.EMPTY, origin);
     let inputs = [value];
     let aux = [3u32, 0u32];
     let packet = unit.encode(inputs.as_slice(), aux.as_slice());
-    let src = unit.append(RawIirOp.ERROR_WRAP, packet, output, RuntimeEnvId.EMPTY, origin);
+    let src = unit.append(RawIirOp.error_wrap, packet, output, RuntimeEnvId.EMPTY, origin);
     let operands = [src];
     let select = [2u32, 0u32];
     let pick = unit.encode(operands.as_slice(), select.as_slice());
-    unit.root = unit.append(RawIirOp.ERROR_WRAP, pick, unit.return_ty, RuntimeEnvId.EMPTY, origin);
+    unit.root = unit.append(RawIirOp.error_wrap, pick, unit.return_ty, RuntimeEnvId.EMPTY, origin);
     emit_data.execute(pool.ref, unit, 19i32);
 }

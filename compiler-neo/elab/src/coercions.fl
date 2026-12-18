@@ -46,13 +46,13 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
 
     fn pointer_cell(*self, n: HirNode, e: ExprId) -> !ElabErr ExprId {
         let p = spec_views.referent(self, n, e)!;
-        self.emit(n, RawOp.MEM_REF_CELL_VIEW, pack2(p.raw_u32(), u32.MAX), ty(TermId.TY_MEMORY_VIEW))
+        self.emit(n, RawOp.mem_ref_cell_view, pack2(p.raw_u32(), u32.MAX), ty(TermId.TY_MEMORY_VIEW))
     }
 
     -- Do not enter receiver search here. An implementation on the
     -- pointee cannot authorize observing a different level of storage.
     fn adapt_memory_view(*self, n: HirNode, value: ExprId, t: TypeRef) -> !ElabErr ExprId {
-        let pointer = fc.pool.tag_of(t.core) == RawTermTag.POINTER;
+        let pointer = fc.pool.tag_of(t.core) == RawTermTag.pointer;
         if pointer and self.input.builtin_root.*.is_none() {
             return self.pointer_cell(n, value);
         }
@@ -94,7 +94,7 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     fn value_operand(*self, t: TypeRef) -> ?TypeRef {
         var item = t;
         for _ in 0usize..128usize {
-            return item while fc.pool.tag_of(item.core) != RawTermTag.REACHABILITY_QUALIFIED;
+            return item while fc.pool.tag_of(item.core) != RawTermTag.refinement;
 
             -- REFINED shares the physical tag. Its predicate is part of
             -- the checked type and must never be erased by this view.
@@ -109,21 +109,21 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     fn operand_type(*self, expected: ?TypeRef) -> ?TypeRef {
         let t = self.value_operand(expected?)?;
         let kind = fc.pool.tag_of(t.core);
-        if kind == RawTermTag.OPTIONAL {
+        if kind == RawTermTag.optional {
             return TypeRef.with_env(TermId.from_raw(fc.pool.data_of(t.core))?, t.env);
         }
-        if kind == RawTermTag.ERROR_QUALIFIED or kind == RawTermTag.EFFECT_QUALIFIED {
+        if kind == RawTermTag.error_qualified or kind == RawTermTag.effect_qualified {
             return TypeRef.with_env(TermId.from_raw(fc.pool.extra_word(t.core, 0usize)?)?, t.env);
         }
         t
     }
 
     fn pointer_to(*self, target: TypeRef) -> TypeRef {
-        TypeRef.with_env(fc.pool.alloc_term(RawTermTag.POINTER, target.core.raw_u32()), target.env)
+        TypeRef.with_env(fc.pool.alloc_term(RawTermTag.pointer, target.core.raw_u32()), target.env)
     }
 
     fn pointee(*self, t: TypeRef) -> ?TypeRef {
-        return null while fc.pool.tag_of(t.core) != RawTermTag.POINTER;
+        return null while fc.pool.tag_of(t.core) != RawTermTag.pointer;
         self.component(t, TermId.from_raw(fc.pool.data_of(t.core))?)
     }
 
@@ -148,7 +148,7 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         t = actual;
         for _ in 0usize..depth {
             t = self.pointee(t).unwrap();
-            read = self.emit(n, RawOp.READ_PTR, read.raw_u32().as(u64), t);
+            read = self.emit(n, RawOp.read_ptr, read.raw_u32().as(u64), t);
         }
         read
     }
@@ -159,13 +159,13 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let condition = self.component(target, raw);
         let tag = fc.pool.tag_of(condition.core);
 
-        if tag == RawTermTag.VAL_INT {
+        if tag == RawTermTag.val_int {
             let axis = fc.pool.data_of(condition.core);
             let shape = fc.pool.tag_of(subject.core);
-            return error ElabErr.UnresolvedMandatoryObligation while shape == RawTermTag.RIGID_TYPE
-                or shape == RawTermTag.BOUND
-                or shape == RawTermTag.BOUND_LARGE
-                or shape == RawTermTag.ASSOCIATED_TYPE;
+            return error ElabErr.UnresolvedMandatoryObligation while shape == RawTermTag.rigid_type
+                or shape == RawTermTag.bound
+                or shape == RawTermTag.bound_large
+                or shape == RawTermTag.associated_type;
             let result = if axis < 16u32 {
                 luna_resolution.type_qualifier(shape, axis)
             } else {
@@ -177,12 +177,12 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             return;
         }
 
-        return error ElabErr.InvalidType while tag != RawTermTag.NOMINAL
-            and tag != RawTermTag.NOMINAL_NULLARY;
+        return error ElabErr.InvalidType while tag != RawTermTag.nominal
+            and tag != RawTermTag.nominal_nullary;
         let iface = luna_resolution.nominal_head(fc, condition.core).ok_or(ElabErr.InvalidType)!;
         var args = Vec<TypeRef>.new();
 
-        if tag == RawTermTag.NOMINAL {
+        if tag == RawTermTag.nominal {
             for i in 2usize..fc.pool.extra_slice(condition.core).len_usize() {
                 let arg =
                     TermId
@@ -242,39 +242,39 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             return self.adapt_memory_view(n, e, actual);
         }
 
-        if fc.pool.tag_of(actual.core) == RawTermTag.POINTER and self.phase() == .runtime_phase {
+        if fc.pool.tag_of(actual.core) == RawTermTag.pointer and self.phase() == .runtime_phase {
             if self.read_target(n, e, actual, target)! is value? do {
                 return value;
             }
         }
 
         let head = fc.pool.tag_of(target.core);
-        if head == RawTermTag.REFINED and fc.pool.extra_slice(target.core).len == 2u32 {
+        if head == RawTermTag.refinement and fc.pool.extra_slice(target.core).len == 2u32 {
             return self.refine_value(n, e, target);
         }
 
-        if head == RawTermTag.OPTIONAL or head == RawTermTag.ERROR_QUALIFIED {
+        if head == RawTermTag.optional or head == RawTermTag.error_qualified {
             let child? = self.operand_type(target) else { return error ElabErr.InvalidType; }
             if
-                head == RawTermTag.ERROR_QUALIFIED
-                    and fc.pool.tag_of(actual.core) == RawTermTag.ERROR_QUALIFIED
+                head == RawTermTag.error_qualified
+                    and fc.pool.tag_of(actual.core) == RawTermTag.error_qualified
             {
                 self.accepts_row(target, actual)!;
                 return error ElabErr.TypeMismatch while self.operand_type(actual) != child;
 
-                return self.emit(n, RawOp.ERROR_CONVERT, pack_sub(2u8, e.raw_u32()), target);
+                return self.emit(n, RawOp.error_convert, pack_sub(2u8, e.raw_u32()), target);
             }
             let inner = self.coerce(n, e, child)!;
 
-            if head == RawTermTag.REFINED and fc.pool.extra_slice(target.core).len == 2u32 {
+            if head == RawTermTag.refinement and fc.pool.extra_slice(target.core).len == 2u32 {
                 return self.refine_value(n, e, target);
             }
 
-            if head == RawTermTag.OPTIONAL {
-                return self.emit(n, RawOp.OPTIONAL_PRESENT, inner.raw_u32().as(u64), target);
+            if head == RawTermTag.optional {
+                return self.emit(n, RawOp.optional_present, inner.raw_u32().as(u64), target);
             }
 
-            return self.emit(n, RawOp.ERROR_CONVERT, pack_sub(0u8, inner.raw_u32()), target);
+            return self.emit(n, RawOp.error_convert, pack_sub(0u8, inner.raw_u32()), target);
         }
         error ElabErr.TypeMismatch
     }
@@ -306,10 +306,10 @@ test proven_carrier_equality_precedes_optional_and_error_injection {
     var code = 0u16;
     let optional =
         expr_tests.program("fn cast(x:T) -> ?U where T, U, requires T == ?U { x }", code.ref).unwrap();
-    std.panic.assert(not expr_tests.contains(optional.ref, RawOp.OPTIONAL_PRESENT));
+    std.panic.assert(not expr_tests.contains(optional.ref, RawOp.optional_present));
     let fallible =
         expr_tests.program("fn cast(x:T) -> !E U where T,E,U, requires T == !E U { x }", code.ref).unwrap();
-    std.panic.assert(not expr_tests.contains(fallible.ref, RawOp.ERROR_CONVERT));
+    std.panic.assert(not expr_tests.contains(fallible.ref, RawOp.error_convert));
     let unrelated = expr_tests.program("fn cast(x:T) -> ?U where T,U { x }", code.ref);
     std.panic.assert(unrelated matches error ElabErr.TypeMismatch);
 }
@@ -324,7 +324,7 @@ test a_checked_local_annotation_preserves_the_proven_pattern_domain {
                 code.ref,
             )
             .unwrap();
-    std.panic.assert(not expr_tests.contains(optional.ref, RawOp.OPTIONAL_PRESENT));
+    std.panic.assert(not expr_tests.contains(optional.ref, RawOp.optional_present));
     let errors =
         expr_tests
             .program(
@@ -333,7 +333,7 @@ test a_checked_local_annotation_preserves_the_proven_pattern_domain {
                 code.ref,
             )
             .unwrap();
-    std.panic.assert(not expr_tests.contains(errors.ref, RawOp.ERROR_CONVERT));
+    std.panic.assert(not expr_tests.contains(errors.ref, RawOp.error_convert));
 }
 
 test refined_domain_preserves_the_requirement_and_proves_each_call {
@@ -342,7 +342,7 @@ test refined_domain_preserves_the_requirement_and_proves_each_call {
         "pub typealias Any = .Any'builtin; trait Display {} comptime fn domain() -> Type {let field = "
         "refines {Itself :- Display} Any; field}";
     let domain = expr_tests.program(text, code.ref, .builtin_protocols = true).unwrap();
-    std.panic.assert(expr_tests.contains(domain.ref, RawOp.TYPE_VALUE));
+    std.panic.assert(expr_tests.contains(domain.ref, RawOp.type_value));
     let good =
         "pub typealias Any = .Any'builtin; trait Ref where T {} impl Ref<bool> for u32 {} fn "
         "accept(v: refines {Itself :- Ref<bool> and Type.predicates.is_integer(Itself)} Any) {} fn "
@@ -400,8 +400,8 @@ test as_cell_observes_only_the_explicit_receiver_layer {
     let body = expr_tests.program(text, code.ref, .builtin_protocols = true)! {
         err => std.panic.panic("as_cell {} {}", code, err'tag_name),
     }
-    std.panic.assert(expr_tests.contains(body.ref, RawOp.MEM_REF_CELL_VIEW));
-    std.panic.assert(expr_tests.contains(body.ref, RawOp.CALL_TRAIT_WITNESS));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.mem_ref_cell_view));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.call_trait_witness));
     std.panic.assert_eq(body.witnesses_slice().len(), 1usize);
     let witness = body.witnesses_slice()[0usize].*;
     std.panic.assert(witness.kind matches .frozen_impl(_));
@@ -411,21 +411,21 @@ test as_cell_observes_only_the_explicit_receiver_layer {
     var projected = 0usize;
     for i in 0usize..body.expr_count() {
         let e = ExprId.new(i.as(u32)).unwrap();
-        if body.op_of(e) == RawOp.READ_PTR {
+        if body.op_of(e) == RawOp.read_ptr {
             std.panic.assert_eq(body.ty_of(e), witness.subject);
             reads += 1usize;
         }
-        if body.op_of(e) == RawOp.MEM_REF_CELL_VIEW {
+        if body.op_of(e) == RawOp.mem_ref_cell_view {
             cells += 1usize;
             let view = luna_body_ir.BodyExprView<.body = body.ref> { id: e }
             let .spec_op(.cell { target, ... }) = view else { std.panic.panic("missing referent"); }
-            if body.op_of(target) == RawOp.FIELD {
+            if body.op_of(target) == RawOp.field {
                 projected += 1usize;
                 let field = luna_body_ir.BodyExprView<.body = body.ref> { id: target }
                 let .aggregate(.field { value, index: 0u32, ... }) = field else {
                     std.panic.panic("missing data");
                 }
-                std.panic.assert_eq(body.op_of(value), RawOp.READ_PTR);
+                std.panic.assert_eq(body.op_of(value), RawOp.read_ptr);
             }
         }
     }
@@ -449,7 +449,7 @@ test as_cell_requires_the_builtin_protocol_and_a_spec_target {
         err => std.panic.panic("as_cell argument {} {}", code, err'tag_name),
     }
     std.panic.assert_eq(body.witnesses_slice().len(), 1usize);
-    std.panic.assert(expr_tests.contains(body.ref, RawOp.CALL_TRAIT_WITNESS));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.call_trait_witness));
     std.panic.assert(expr_tests.program(text, code.ref) matches error ElabErr.TypeMismatch);
     let runtime =
         "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } struct Slot { p:*u8, } "
@@ -487,6 +487,6 @@ test as_cell_respects_pointer_specialization {
         err => std.panic.panic("as_cell specialization {} {}", code, err'tag_name),
     }
     std.panic.assert_eq(body.witnesses_slice().len(), 1usize);
-    std.panic.assert(expr_tests.contains(body.ref, RawOp.CALL_TRAIT_WITNESS));
-    std.panic.assert(not expr_tests.contains(body.ref, RawOp.MEM_REF_CELL_VIEW));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.call_trait_witness));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.mem_ref_cell_view));
 }

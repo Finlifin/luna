@@ -85,11 +85,11 @@ impl:binding Walk<A, a> where A :- Allocator, quote a: lift *A {
         let hi = data'bitvec[32..64].as(u32);
         var at = hi.as(usize);
 
-        if op == RawPatOp.WILD or op == RawPatOp.UNIT {
+        if (op matches .wild or .unit) {
             return true;
         }
 
-        if op == RawPatOp.OR {
+        if op == RawPatOp.or_op {
             return error ComptimeErr.InvalidBody while lo == 0u32;
             var accepted = Vec<u32>.new();
             var rejected = Vec<u32>.new();
@@ -128,11 +128,11 @@ impl:binding Walk<A, a> where A :- Allocator, quote a: lift *A {
             return true;
         }
 
-        if op == RawPatOp.GUARD or op == RawPatOp.THEN {
+        if (op matches .guard or .then_op) {
             let success = self.try_binding(i, self.inner(id, lo)!, path, failures, depth + 1u32)#!;
             return false while not success;
 
-            if op == RawPatOp.GUARD {
+            if op == RawPatOp.guard {
                 self.visit(hi)#!;
                 return self.accept(hi, failures);
             }
@@ -153,31 +153,31 @@ impl:binding Walk<A, a> where A :- Allocator, quote a: lift *A {
 
             return self.try_binding(subject, next, next_path.ref, failures, depth + 1u32)#;
         }
-        let bind = op == RawPatOp.BINDING or op == RawPatOp.OBSERVE;
+        let bind = (op matches .binding or .observe);
 
         if bind {
             let ok = self.try_binding(i, self.inner(id, hi)!, path, failures, depth + 1u32)#!;
             return false while not ok;
         }
 
-        let variant = op == RawPatOp.VARIANT or op == RawPatOp.VARIANT_UNIT;
-        let payload = op == RawPatOp.OPTIONAL_PRESENT or op == RawPatOp.ERROR_RESULT;
-        let absent = op == RawPatOp.OPTIONAL_ABSENT;
-        let literal = op == RawPatOp.LIT_INLINE or op == RawPatOp.LIT_TERM;
-        let nominal = op == RawPatOp.NOMINAL_TYPE or op == RawPatOp.NORMAL_FORM;
+        let variant = (op matches .variant_op or .variant_unit);
+        let payload = (op matches .optional_present or .error_result);
+        let absent = op == RawPatOp.optional_absent;
+        let literal = (op matches .lit_inline or .lit_term);
+        let nominal = (op matches .nominal_type or .normal_form);
 
         if bind or variant or payload or absent or literal or nominal {
             let label = when {
                 op
-                    == RawPatOp.VARIANT =>
+                    == RawPatOp.variant_op =>
                     self.body.*.pat_extra_slice().get(at).ok_or(ComptimeErr.InvalidBody)!,
-                op == RawPatOp.OPTIONAL_PRESENT => 1u32,
+                op == RawPatOp.optional_present => 1u32,
                 absent => 0u32,
                 else => hi,
             }
 
             var operands = Vec<u32>.new();
-            operands.push(op.raw.as(u32));
+            operands.push(op.code().as(u32));
             operands.push(lo);
             operands.push(hi);
             operands.extend_from_slice(path.as_slice());
@@ -192,7 +192,7 @@ impl:binding Walk<A, a> where A :- Allocator, quote a: lift *A {
             self.issue(probe, operands.as_slice())#!;
             return true while bind;
             let ok = self.accept(i.dst, failures)!;
-            return ok while not ok or op == RawPatOp.VARIANT_UNIT or absent or literal;
+            return ok while not ok or op == RawPatOp.variant_unit or absent or literal;
         }
 
         if payload {
@@ -202,17 +202,17 @@ impl:binding Walk<A, a> where A :- Allocator, quote a: lift *A {
 
             return ok;
         }
-        let named = op == RawPatOp.ANON_RECORD;
+        let named = op == RawPatOp.anon_record;
         var count = lo;
 
-        if op == RawPatOp.RECORD or variant or nominal {
+        if op == RawPatOp.record or variant or nominal {
             at += variant.select(1usize, 0usize);
             count = self.body.*.pat_extra_slice().get(at).ok_or(ComptimeErr.InvalidBody)!;
             at += 1usize;
         } else {
             return error ComptimeErr.UnsupportedOp while not named
-                and op != RawPatOp.TUPLE
-                and op != RawPatOp.TYPE_TUPLE;
+                and op != RawPatOp.tuple
+                and op != RawPatOp.type_tuple;
         }
 
         for j in 0u32..count {

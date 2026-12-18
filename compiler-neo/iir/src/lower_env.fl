@@ -53,7 +53,7 @@ impl:carriers Lower {
 
         let owner = unit.locals.get(slot.as(usize)).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
         let ty = TypeId.from_term(pool, owner.core).ok_or(IirVerifyErr.MalformedTypeRef)!;
-        let read = unit.append(RawIirOp.LOCAL, slot.as(u64), ty, owner.env, frame.span);
+        let read = unit.append(RawIirOp.local, slot.as(u64), ty, owner.env, frame.span);
         return read while atom.kind == .rigid_param
             or (atom.kind == .local_slot and atom.payload_b == 0u32);
         var p = Packet.new();
@@ -65,7 +65,7 @@ impl:carriers Lower {
             projection.field_type(fc, owner, atom.payload_b).ok_or(IirVerifyErr.DanglingRuntimeEnv)!
         } else {
             return error IirVerifyErr.DanglingRuntimeEnv while atom.payload_b != 1u32;
-            TypeRef.with_env(pool.alloc_term(RawTermTag.POINTER, owner.core.raw_u32()), owner.env)
+            TypeRef.with_env(pool.alloc_term(RawTermTag.pointer, owner.core.raw_u32()), owner.env)
         }
 
         var f = frame;
@@ -73,9 +73,9 @@ impl:carriers Lower {
         f.env = item.env;
 
         let op = when {
-            not field => RawIirOp.ADDRESS_OF,
-            pool.tag_of(owner.core) == RawTermTag.RECORD => RawIirOp.ANON_FIELD,
-            else => RawIirOp.FIELD,
+            not field => RawIirOp.address_of,
+            pool.tag_of(owner.core) == RawTermTag.record => RawIirOp.anon_field,
+            else => RawIirOp.field,
         }
         self.emit(f, op, p.ref)
     }

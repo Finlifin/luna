@@ -194,8 +194,8 @@ impl FnVerificationSummary {
     ) -> !SummaryErr Self where A :- Allocator, quote alloc: lift *A {
         return error SummaryErr.InvalidRow while not pool.contains(self.error_row.term())
             or not pool.contains(self.effect_row.term());
-        return error SummaryErr.InvalidRow while pool.tag_of(self.error_row.term()) != RawTermTag.ERROR_ROW
-            or pool.tag_of(self.effect_row.term()) != RawTermTag.EFFECT_ROW;
+        return error SummaryErr.InvalidRow while pool.tag_of(self.error_row.term()) != RawTermTag.error_row
+            or pool.tag_of(self.effect_row.term()) != RawTermTag.effect_row;
         var hash = Blake3Hasher.new();
         hash.write_str("FLIM4.fn-summary");
         hash.write_u32(self.flags.bits());

@@ -111,7 +111,7 @@ impl:data Writer {
                 let m = self.frame.module.*;
                 let payload = self.member(stored, variant.as(usize))!;
                 let layout = m.layout(stored)!;
-                let offset = if m.pool.*.tag_of(payload) == RawTermTag.RECORD {
+                let offset = if m.pool.*.tag_of(payload) == RawTermTag.record {
                     self.field_offset(payload, p.index.as(usize))!
                 } else {
                     0u32
@@ -209,28 +209,28 @@ fn execute(pool: *SemanticPool<>, unit: IirUnit<>, expected: i32, .info: ?*luna_
 test record_field_uses_padded_offset {
     var pool = SemanticPool<>.new();
     let fields = [2u32, 0u32, TermId.TY_U8.raw_u32(), 1u32, TermId.TY_U32.raw_u32()];
-    let row = pool.intern(RawTermTag.RECORD, 0u32, fields.as_slice());
+    let row = pool.intern(RawTermTag.record, 0u32, fields.as_slice());
     let mut = TypeId.from_term(pool.ref, row).unwrap();
     let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
     var unit = test_unit(pool.ref);
     let a =
         unit
             .append(
-                RawIirOp.LIT_U64,
+                RawIirOp.lit_u64,
                 91u64,
                 TypeId.from_term(pool.ref, TermId.TY_U8).unwrap(),
                 RuntimeEnvId.EMPTY,
                 span,
             );
-    let b = unit.append(RawIirOp.LIT_U64, 42u64, unit.return_ty, RuntimeEnvId.EMPTY, span);
+    let b = unit.append(RawIirOp.lit_u64, 42u64, unit.return_ty, RuntimeEnvId.EMPTY, span);
     let inputs = [a, b];
     let fields_aux = [0u32, 1u32];
     let packet = unit.encode(inputs.as_slice(), fields_aux.as_slice());
-    let object = unit.append(RawIirOp.ANON_RECORD, packet, mut, RuntimeEnvId.EMPTY, span);
+    let object = unit.append(RawIirOp.anon_record, packet, mut, RuntimeEnvId.EMPTY, span);
     let operands = [object];
     let position = [1u32];
     let pick = unit.encode(operands.as_slice(), position.as_slice());
-    unit.root = unit.append(RawIirOp.ANON_FIELD, pick, unit.return_ty, RuntimeEnvId.EMPTY, span);
+    unit.root = unit.append(RawIirOp.anon_field, pick, unit.return_ty, RuntimeEnvId.EMPTY, span);
     execute(pool.ref, unit, 42i32);
 }
 
@@ -240,7 +240,7 @@ impl:indexing Writer {
     fn element_address(*self, core: TermId, ptr: PtrRef, index: IirInstId) -> !LlvmBackendErr PtrRef {
         let m = self.frame.module.*;
         let length = m.child(core, 3usize)!;
-        return error LlvmBackendErr.VerificationFailed while m.pool.*.tag_of(length) != RawTermTag.VAL_INT;
+        return error LlvmBackendErr.VerificationFailed while m.pool.*.tag_of(length) != RawTermTag.val_int;
         let n = m.pool.*.data_of(length);
         let item = m.child(core, 2usize)!;
         let size = m.layout(item)!.size;
@@ -312,36 +312,36 @@ test indexed_assignment_uses_array_layout_and_runtime_index {
             },
         );
     var pool = SemanticPool<>.new();
-    let dims = [TermId.TY_U32, pool.alloc_term(RawTermTag.VAL_INT, 2u32)];
-    let core = pool.application(RawTermTag.NORMAL_FORM_TYPE, DeclId.new(0u32).unwrap(), dims.as_slice());
+    let dims = [TermId.TY_U32, pool.alloc_term(RawTermTag.val_int, 2u32)];
+    let core = pool.application(RawTermTag.normal_form_type, DeclId.new(0u32).unwrap(), dims.as_slice());
     let a = TypeId.from_term(pool.ref, core).unwrap();
     let v = TypeId.from_term(pool.ref, TermId.TY_VOID).unwrap();
     let e = RuntimeEnvId.EMPTY;
     let s = ItemRelSpan.direct(1u32, 1u32).unwrap();
     var u = test_unit(pool.ref);
     u.locals.push(TypeRef.pure_core(core));
-    let left = u.append(RawIirOp.LIT_U64, 3u64, u.return_ty, e, s);
-    let right = u.append(RawIirOp.LIT_U64, 17u64, u.return_ty, e, s);
+    let left = u.append(RawIirOp.lit_u64, 3u64, u.return_ty, e, s);
+    let right = u.append(RawIirOp.lit_u64, 17u64, u.return_ty, e, s);
     let inputs = [left, right];
     let init = u.encode(inputs.as_slice(), Slice<u32>.empty());
-    let array = u.append(RawIirOp.ARRAY, init, a, e, s);
+    let array = u.append(RawIirOp.array, init, a, e, s);
     let local = [0u32];
     let first = [array];
     let bind = u.encode(first.as_slice(), local.as_slice());
-    let start = u.append(RawIirOp.LET_LOCAL, bind, v, e, s);
-    let at = u.append(RawIirOp.LIT_U64, 1u64, TypeId.from_term(pool.ref, TermId.TY_USIZE).unwrap(), e, s);
-    let value = u.append(RawIirOp.LIT_U64, 37u64, u.return_ty, e, s);
+    let start = u.append(RawIirOp.let_local, bind, v, e, s);
+    let at = u.append(RawIirOp.lit_u64, 1u64, TypeId.from_term(pool.ref, TermId.TY_USIZE).unwrap(), e, s);
+    let value = u.append(RawIirOp.lit_u64, 37u64, u.return_ty, e, s);
     let aux = [0u32, 1u32];
     let update = [at, value];
     let store = u.encode(update.as_slice(), aux.as_slice());
-    let write = u.append(RawIirOp.ASSIGN_PLACE, store, v, e, s);
-    let read = u.append(RawIirOp.LOCAL, 0u64, a, e, s);
+    let write = u.append(RawIirOp.assign_place, store, v, e, s);
+    let read = u.append(RawIirOp.local, 0u64, a, e, s);
     let operands = [read, at];
     let location = u.encode(operands.as_slice(), aux.as_slice());
-    let result = u.append(RawIirOp.PTR_ELEM, location, u.return_ty, e, s);
+    let result = u.append(RawIirOp.ptr_elem, location, u.return_ty, e, s);
     let nodes = [start, write, result];
     let yielded = [1u32];
     let block = u.encode(nodes.as_slice(), yielded.as_slice());
-    u.root = u.append(RawIirOp.BLOCK, block, u.return_ty, e, s);
+    u.root = u.append(RawIirOp.block, block, u.return_ty, e, s);
     execute(pool.ref, u, 37i32, .info = metadata.ref);
 }

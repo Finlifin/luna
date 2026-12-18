@@ -53,7 +53,7 @@ fn plan(pool: *SemanticPool<>, cfg: CodegenConfig) -> CguPlan {
     let id =
         unit
             .append(
-                RawIirOp.LIT_U64,
+                RawIirOp.lit_u64,
                 43u64,
                 ty,
                 RuntimeEnvId.EMPTY,
@@ -180,23 +180,23 @@ fn signed_operation(op: luna_body_ir.RawOp, x: i64, y: i64, expected: i32) {
     u.return_ty = TypeId.from_term(pool.ref, TermId.TY_I32).unwrap();
     u.behavior.terminates = true;
     let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
-    let a = u.append(RawIirOp.LIT_I64, x'bitvec.as(u64), u.return_ty, RuntimeEnvId.EMPTY, span);
-    let b = u.append(RawIirOp.LIT_I64, y'bitvec.as(u64), u.return_ty, RuntimeEnvId.EMPTY, span);
+    let a = u.append(RawIirOp.lit_i64, x'bitvec.as(u64), u.return_ty, RuntimeEnvId.EMPTY, span);
+    let b = u.append(RawIirOp.lit_i64, y'bitvec.as(u64), u.return_ty, RuntimeEnvId.EMPTY, span);
     let args = [a, b];
-    let flags = [op.raw.as(u32), 0u32];
+    let flags = [op.code().as(u32), 0u32];
     let data = u.encode(args.as_slice(), flags.as_slice());
-    u.root = u.append(RawIirOp.INT_BINARY, data, u.return_ty, RuntimeEnvId.EMPTY, span);
+    u.root = u.append(RawIirOp.int_binary, data, u.return_ty, RuntimeEnvId.EMPTY, span);
     emit_data.execute(pool.ref, u, expected);
 }
 
 test checked_integers_trap_at_both_optimization_levels {
-    let division = [luna_body_ir.RawOp.INT_DIV_TRUNC, luna_body_ir.RawOp.INT_REM_TRUNC];
+    let division = [luna_body_ir.RawOp.int_div_trunc, luna_body_ir.RawOp.int_rem_trunc];
     for op in division {
         signed_operation(op, 42i64, 0i64, 132i32);
         signed_operation(op, -2147483648i64, -1i64, 132i32);
     }
-    signed_operation(luna_body_ir.RawOp.INT_ADD, 2147483647i64, 1i64, 132i32);
-    signed_operation(luna_body_ir.RawOp.INT_SUB, -2147483648i64, 1i64, 132i32);
-    signed_operation(luna_body_ir.RawOp.INT_MUL, 1073741824i64, 2i64, 132i32);
-    signed_operation(luna_body_ir.RawOp.INT_DIV_TRUNC, -84i64, -2i64, 42i32);
+    signed_operation(luna_body_ir.RawOp.int_add, 2147483647i64, 1i64, 132i32);
+    signed_operation(luna_body_ir.RawOp.int_sub, -2147483648i64, 1i64, 132i32);
+    signed_operation(luna_body_ir.RawOp.int_mul, 1073741824i64, 2i64, 132i32);
+    signed_operation(luna_body_ir.RawOp.int_div_trunc, -84i64, -2i64, 42i32);
 }

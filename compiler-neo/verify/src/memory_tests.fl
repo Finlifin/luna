@@ -28,7 +28,7 @@ test caller_checks_declared_kill_without_verifying_public_body {
     let external = fc.decls.add(.exported = true);
     let caller = fc.decls.add();
     let num = TypeRef.pure_core(TermId.TY_U32);
-    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.POINTER, num.core.raw_u32()));
+    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, num.core.raw_u32()));
     var encoded = Vec<u32>.new();
     let kill = Fact { action: .kill, place: Place { root: .param, ordinal: 0u32 } }
     kill.encode(encoded.ref);
@@ -36,11 +36,11 @@ test caller_checks_declared_kill_without_verifying_public_body {
     var b = BodyIrBuilder<>.new(caller);
     let p = b.push_local(param(ptr)).unwrap();
     let arg = b.local_read(p).unwrap();
-    let target = b.push_expr(RawOp.FUNCTION, external.raw_u32().as(u64), num);
+    let target = b.push_expr(RawOp.function, external.raw_u32().as(u64), num);
     let xs = [arg];
     let call = b.call(target, xs.as_slice(), TypeRef.pure_core(TermId.TY_UNIT)).unwrap();
     let again = b.local_read(p).unwrap();
-    let read = b.push_expr(RawOp.READ_PTR, again.raw_u32().as(u64), num);
+    let read = b.push_expr(RawOp.read_ptr, again.raw_u32().as(u64), num);
     let pre = [call];
     let root = b.block(pre.as_slice(), read, num).unwrap();
     let body = b.finish(root).unwrap();
@@ -57,13 +57,13 @@ test caller_checks_declared_kill_without_verifying_public_body {
 fn escaping_address(k: u32) -> !VerifyErr usize {
     var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let fc = unit.ref;
-    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.POINTER, TermId.TY_U32.raw_u32()));
+    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, TermId.TY_U32.raw_u32()));
 
     let caller = fc.decls.add(.exported = k != 2u32);
     var b = BodyIrBuilder<>.new(caller);
     let p = b.push_local(param(ptr)).unwrap();
     let arg = b.local_read(p).unwrap();
-    let root = if k == 0u32 { b.push_expr(RawOp.ADDRESS_OF, arg.raw_u32().as(u64), ptr) } else { arg }
+    let root = if k == 0u32 { b.push_expr(RawOp.address_of, arg.raw_u32().as(u64), ptr) } else { arg }
     let body = b.finish(root).unwrap();
     let graph = build_cfg(body.ref).unwrap();
     let result = verify_memory_effects(fc, body.ref, graph.ref, Slice<CleanupSite>.empty())!;
@@ -86,12 +86,12 @@ test reject_write_through_constant_address {
     var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let fc = unit.ref;
     let caller = fc.decls.add();
-    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.POINTER, TermId.TY_U32.raw_u32()));
+    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, TermId.TY_U32.raw_u32()));
     var b = BodyIrBuilder<>.new(caller);
-    let x = b.push_expr(RawOp.LIT_U64, 123u64, TypeRef.pure_core(TermId.TY_U32));
-    let p = b.push_expr(RawOp.CONST_ADDRESS, pack2(caller.raw_u32(), x.raw_u32()), ptr);
+    let x = b.push_expr(RawOp.lit_u64, 123u64, TypeRef.pure_core(TermId.TY_U32));
+    let p = b.push_expr(RawOp.const_address, pack2(caller.raw_u32(), x.raw_u32()), ptr);
     let root =
-        b.push_expr(RawOp.WRITE_PTR, pack2(p.raw_u32(), x.raw_u32()), TypeRef.pure_core(TermId.TY_UNIT));
+        b.push_expr(RawOp.write_ptr, pack2(p.raw_u32(), x.raw_u32()), TypeRef.pure_core(TermId.TY_UNIT));
     let body = b.finish(root).unwrap();
     let graph = build_cfg(body.ref).unwrap();
     std
@@ -107,7 +107,7 @@ fn cross_alias(same: bool) -> !VerifyErr void {
     let fc = unit.ref;
     let external = fc.decls.add(.exported = true);
     let owner = fc.decls.add();
-    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.POINTER, TermId.TY_U32.raw_u32()));
+    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, TermId.TY_U32.raw_u32()));
     let p = Place { root: .param, ordinal: 0u32 }
     let q = Place { root: .param, ordinal: 1u32 }
     let clause = Fact { action: .separated, place: p, target: q }
@@ -121,10 +121,10 @@ fn cross_alias(same: bool) -> !VerifyErr void {
     let y = b.push_local(param(num)).unwrap();
     let x_read = b.local_read(x).unwrap();
     let y_read = b.local_read(if same { x } else { y }).unwrap();
-    let a = b.push_expr(RawOp.ADDRESS_OF, x_read.raw_u32().as(u64), ptr);
-    let c = b.push_expr(RawOp.ADDRESS_OF, y_read.raw_u32().as(u64), ptr);
+    let a = b.push_expr(RawOp.address_of, x_read.raw_u32().as(u64), ptr);
+    let c = b.push_expr(RawOp.address_of, y_read.raw_u32().as(u64), ptr);
     let args = [a, c];
-    let target = b.push_expr(RawOp.FUNCTION, external.raw_u32().as(u64), num);
+    let target = b.push_expr(RawOp.function, external.raw_u32().as(u64), num);
     let call = b.call(target, args.as_slice(), num).unwrap();
     let body = b.finish(call).unwrap();
     let graph = build_cfg(body.ref).unwrap();
@@ -146,40 +146,40 @@ fn lambda_escape(outer: bool, invalid: bool, .store: bool = false) -> !VerifyErr
     let fc = unit.ref;
     let owner = fc.decls.add();
     let num = TypeRef.pure_core(TermId.TY_U32);
-    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.POINTER, num.core.raw_u32()));
+    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, num.core.raw_u32()));
     let ret = if outer or not invalid { num } else { ptr }
     let words = [ret.core.raw_u32(), 1u32, num.core.raw_u32(), 2u32];
-    let sig = TypeRef.pure_core(fc.pool.intern(RawTermTag.FUNCTION, 0u32, words.as_slice()));
+    let sig = TypeRef.pure_core(fc.pool.intern(RawTermTag.function, 0u32, words.as_slice()));
     var b = BodyIrBuilder<>.new(owner);
     let x = b.push_local(param(num)).unwrap();
     let slot = b.push_local(param(ptr)).unwrap();
     let arg = b.push_local(param(num)).unwrap();
     let source = b.local_read(x).unwrap();
-    let initializer = b.push_expr(RawOp.ADDRESS_OF, source.raw_u32().as(u64), ptr);
-    let capture = b.push_expr(RawOp.CAPTURE_READ, 0u64, ptr);
+    let initializer = b.push_expr(RawOp.address_of, source.raw_u32().as(u64), ptr);
+    let capture = b.push_expr(RawOp.capture_read, 0u64, ptr);
     let value = b.local_read(arg).unwrap();
     let result = when {
         store => {
-            let addr = b.push_expr(RawOp.ADDRESS_OF, value.raw_u32().as(u64), ptr);
-            b.push_expr(RawOp.ASSIGN_CAPTURE, pack2(0u32, addr.raw_u32()), num)
+            let addr = b.push_expr(RawOp.address_of, value.raw_u32().as(u64), ptr);
+            b.push_expr(RawOp.assign_capture, pack2(0u32, addr.raw_u32()), num)
         },
 
-        outer => b.push_expr(RawOp.READ_PTR, capture.raw_u32().as(u64), num),
-        invalid => b.push_expr(RawOp.ADDRESS_OF, value.raw_u32().as(u64), ptr),
+        outer => b.push_expr(RawOp.read_ptr, capture.raw_u32().as(u64), num),
+        invalid => b.push_expr(RawOp.address_of, value.raw_u32().as(u64), ptr),
         else => value,
     }
 
     let closure = if outer {
         let packet =
             [BodyOperand.word(1u32), .word(1u32), .local(arg), .local(slot), .ty(ptr), .expr(initializer)];
-        b.packet_expr(RawOp.CLOSURE, .expr(result), packet.as_slice(), sig).unwrap()
+        b.packet_expr(RawOp.closure, .expr(result), packet.as_slice(), sig).unwrap()
     } else {
         let packet = [BodyOperand.word(1u32), .word(0u32), .local(arg)];
-        b.packet_expr(RawOp.CLOSURE, .expr(result), packet.as_slice(), sig).unwrap()
+        b.packet_expr(RawOp.closure, .expr(result), packet.as_slice(), sig).unwrap()
     }
 
     let root = if outer and not invalid {
-        let fixed = b.push_expr(RawOp.LIT_U64, 1u64, num);
+        let fixed = b.push_expr(RawOp.lit_u64, 1u64, num);
         b.block([closure].as_slice(), fixed, num).unwrap()
     } else {
         closure
@@ -203,9 +203,9 @@ fn interior_pointer(enum_payload: bool, replace: bool) -> !VerifyErr void {
     let unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let fc = unit.ref;
     let owner = fc.decls.add();
-    let record = fc.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, fc.decls.add().raw_u32());
-    let base = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.POINTER, record.raw_u32()));
-    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.POINTER, TermId.TY_U32.raw_u32()));
+    let record = fc.pool.alloc_term(RawTermTag.nominal_nullary, fc.decls.add().raw_u32());
+    let base = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, record.raw_u32()));
+    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, TermId.TY_U32.raw_u32()));
     let num = TypeRef.pure_core(TermId.TY_U32);
     let empty = TypeRef.pure_core(TermId.TY_VOID);
     var b = BodyIrBuilder<>.new(owner);
@@ -216,21 +216,21 @@ fn interior_pointer(enum_payload: bool, replace: bool) -> !VerifyErr void {
 
     let alias = b.push_local(local).unwrap();
     let read = b.local_read(p).unwrap();
-    let v = b.push_expr(RawOp.LIT_U64, 0u64, num);
-    let f = b.push_expr(RawOp.LIT_U64, 1u64, num);
+    let v = b.push_expr(RawOp.lit_u64, 0u64, num);
+    let f = b.push_expr(RawOp.lit_u64, 1u64, num);
     let field = if enum_payload {
         let packet = [BodyOperand.expr(v), .expr(f)];
-        b.packet_expr(RawOp.ENUM_VARIANT_FIELD_PTR, .expr(read), packet.as_slice(), ptr).unwrap()
+        b.packet_expr(RawOp.enum_variant_field_ptr, .expr(read), packet.as_slice(), ptr).unwrap()
     } else {
-        b.push_expr(RawOp.FIELD_PTR, pack2(read.raw_u32(), f.raw_u32()), ptr)
+        b.push_expr(RawOp.field_ptr, pack2(read.raw_u32(), f.raw_u32()), ptr)
     }
 
-    let bind = b.push_expr(RawOp.LET, pack2(alias.raw_u32(), field.raw_u32()), empty);
+    let bind = b.push_expr(RawOp.let_op, pack2(alias.raw_u32(), field.raw_u32()), empty);
     let again = b.local_read(p).unwrap();
     let replacement = b.local_read(new_value).unwrap();
-    let write = b.push_expr(RawOp.WRITE_PTR, pack2(again.raw_u32(), replacement.raw_u32()), empty);
+    let write = b.push_expr(RawOp.write_ptr, pack2(again.raw_u32(), replacement.raw_u32()), empty);
     let saved = b.local_read(alias).unwrap();
-    let result = b.push_expr(RawOp.READ_PTR, saved.raw_u32().as(u64), num);
+    let result = b.push_expr(RawOp.read_ptr, saved.raw_u32().as(u64), num);
     let root = if replace {
         b.block([bind, write].as_slice(), result, num).unwrap()
     } else {
@@ -255,12 +255,12 @@ fn branch_escape(which: u32) -> !VerifyErr void {
     let owner = fc.decls.add();
     var b = BodyIrBuilder<>.new(owner);
     let num = TypeRef.pure_core(TermId.TY_U32);
-    let ptr = TypeRef.pure_core(fc.ref.pool.alloc_term(RawTermTag.POINTER, num.core.raw_u32()));
+    let ptr = TypeRef.pure_core(fc.ref.pool.alloc_term(RawTermTag.pointer, num.core.raw_u32()));
     let slot = b.push_local(param(num)).unwrap();
     let x = b.local_read(slot).unwrap();
-    let addr = b.push_expr(RawOp.ADDRESS_OF, x.raw_u32().as(u64), ptr);
-    let wild = b.push_pattern(RawPatOp.WILD, 0u64);
-    let computation = b.push_expr(RawOp.LIT_U64, 1u64, num);
+    let addr = b.push_expr(RawOp.address_of, x.raw_u32().as(u64), ptr);
+    let wild = b.push_pattern(RawPatOp.wild, 0u64);
+    let computation = b.push_expr(RawOp.lit_u64, 1u64, num);
     let root = which match {
         0u32 => {
             var meta = param(ptr);
@@ -269,7 +269,7 @@ fn branch_escape(which: u32) -> !VerifyErr void {
             let alias = b.push_local(meta).unwrap();
             let pat = b.bind_pattern(alias, wild).unwrap();
             let words = [BodyOperand.expr(addr), .absent, .absent];
-            let bind = b.packet_expr(RawOp.LET_PATTERN, .pat(pat), words.as_slice(), num).unwrap();
+            let bind = b.packet_expr(RawOp.let_pattern, .pat(pat), words.as_slice(), num).unwrap();
             let read = b.local_read(alias).unwrap();
             b.block([bind].as_slice(), read, ptr).unwrap()
         },
@@ -278,16 +278,16 @@ fn branch_escape(which: u32) -> !VerifyErr void {
             let stop =
                 b
                     .push_expr(
-                        RawOp.BREAK,
+                        RawOp.break_op,
                         pack2(slot.raw_u32(), addr.raw_u32() + 1u32),
                         TypeRef.pure_core(TermId.TY_NORETURN),
                     );
-            b.push_expr(RawOp.LOOP, pack2(slot.raw_u32(), stop.raw_u32()), ptr)
+            b.push_expr(RawOp.loop_op, pack2(slot.raw_u32(), stop.raw_u32()), ptr)
         },
 
         2u32 => {
             let packet = [BodyOperand.absent, .absent, .pat(wild), .expr(addr), .word(0u32)];
-            b.packet_expr(RawOp.ERROR_ELIM, .expr(computation), packet.as_slice(), ptr).unwrap()
+            b.packet_expr(RawOp.error_elim, .expr(computation), packet.as_slice(), ptr).unwrap()
         },
 
         3u32 => {
@@ -305,16 +305,16 @@ fn branch_escape(which: u32) -> !VerifyErr void {
                     .absent,
                     .expr(addr),
                 ];
-            b.packet_expr(RawOp.EFFECT_HANDLE, .expr(computation), packet.as_slice(), ptr).unwrap()
+            b.packet_expr(RawOp.effect_handle, .expr(computation), packet.as_slice(), ptr).unwrap()
         },
 
         _ => {
             let words = [1u32, 2u32, ptr.core.raw_u32()];
-            let rec = TypeRef.pure_core(fc.ref.pool.intern(RawTermTag.RECORD, 0u32, words.as_slice()));
+            let rec = TypeRef.pure_core(fc.ref.pool.intern(RawTermTag.record, 0u32, words.as_slice()));
             let fields = [BodyOperand.expr(addr)];
-            let value = b.packet_expr(RawOp.ANON_RECORD, .word(1u32), fields.as_slice(), rec).unwrap();
+            let value = b.packet_expr(RawOp.anon_record, .word(1u32), fields.as_slice(), rec).unwrap();
             let d = fc.decls.add(.exported = true);
-            let target = b.push_expr(RawOp.FUNCTION, d.raw_u32().as(u64), num);
+            let target = b.push_expr(RawOp.function, d.raw_u32().as(u64), num);
             b.call(target, [value].as_slice(), num).unwrap()
         },
     }
@@ -349,11 +349,11 @@ test memory_intrinsics_cannot_write_readonly_storage {
     let owner = fc.decls.add();
     var b = BodyIrBuilder<>.new(owner);
     let num = TypeRef.pure_core(TermId.TY_U32);
-    let ptr = TypeRef.pure_core(fc.ref.pool.alloc_term(RawTermTag.POINTER, num.core.raw_u32()));
-    let x = b.push_expr(RawOp.LIT_U64, 1u64, num);
-    let constant = b.push_expr(RawOp.CONST_ADDRESS, pack2(owner.raw_u32(), x.raw_u32()), ptr);
+    let ptr = TypeRef.pure_core(fc.ref.pool.alloc_term(RawTermTag.pointer, num.core.raw_u32()));
+    let x = b.push_expr(RawOp.lit_u64, 1u64, num);
+    let constant = b.push_expr(RawOp.const_address, pack2(owner.raw_u32(), x.raw_u32()), ptr);
     let packet = [BodyOperand.decl(owner), .word(0u32), .word(3u32), .expr(constant), .expr(x), .expr(x)];
-    let fill = b.packet_expr(RawOp.INTRINSIC, .absent, packet.as_slice(), num).unwrap();
+    let fill = b.packet_expr(RawOp.intrinsic_op, .absent, packet.as_slice(), num).unwrap();
     let body = b.finish(fill).unwrap();
     let graph = build_cfg(body.ref).unwrap();
     std
@@ -369,15 +369,15 @@ test address_of_dereferenced_projection_preserves_the_borrowed_root {
     let owner = fc.decls.add();
     let num = TypeRef.pure_core(TermId.TY_U32);
     let words = [1u32, 2u32, num.core.raw_u32()];
-    let rec = TypeRef.pure_core(fc.ref.pool.intern(RawTermTag.RECORD, 0u32, words.as_slice()));
-    let base = TypeRef.pure_core(fc.ref.pool.alloc_term(RawTermTag.POINTER, rec.core.raw_u32()));
-    let ptr = TypeRef.pure_core(fc.ref.pool.alloc_term(RawTermTag.POINTER, num.core.raw_u32()));
+    let rec = TypeRef.pure_core(fc.ref.pool.intern(RawTermTag.record, 0u32, words.as_slice()));
+    let base = TypeRef.pure_core(fc.ref.pool.alloc_term(RawTermTag.pointer, rec.core.raw_u32()));
+    let ptr = TypeRef.pure_core(fc.ref.pool.alloc_term(RawTermTag.pointer, num.core.raw_u32()));
     var b = BodyIrBuilder<>.new(owner);
     let p = b.push_local(param(base)).unwrap();
     let read = b.local_read(p).unwrap();
-    let deref = b.push_expr(RawOp.READ_PTR, read.raw_u32().as(u64), rec);
-    let projection = b.push_expr(RawOp.FIELD, pack2(deref.raw_u32(), 0u32), num);
-    let root = b.push_expr(RawOp.ADDRESS_OF, projection.raw_u32().as(u64), ptr);
+    let deref = b.push_expr(RawOp.read_ptr, read.raw_u32().as(u64), rec);
+    let projection = b.push_expr(RawOp.field, pack2(deref.raw_u32(), 0u32), num);
+    let root = b.push_expr(RawOp.address_of, projection.raw_u32().as(u64), ptr);
     let body = b.finish(root).unwrap();
     let graph = build_cfg(body.ref).unwrap();
     let out = verify_memory_effects(fc.ref, body.ref, graph.ref, Slice<CleanupSite>.empty()).unwrap();
@@ -397,20 +397,20 @@ fn stored_projection(indexed: bool, target: u32) -> !VerifyErr void {
     let tag = fc.decls.add();
     let outer = fc.decls.add();
     let num = TypeRef.pure_core(TermId.TY_U32);
-    let payload = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, tag.raw_u32()));
+    let payload = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.nominal_nullary, tag.raw_u32()));
     let base = if indexed {
         std.panic.assert(fc.decls.set_fields(outer, Slice<TermId>.empty(), .kind = .array));
 
-        let dims = [payload.core, fc.pool.alloc_term(RawTermTag.VAL_INT, 2u32)];
-        fc.pool.application(RawTermTag.NORMAL_FORM_TYPE, outer, dims.as_slice())
+        let dims = [payload.core, fc.pool.alloc_term(RawTermTag.val_int, 2u32)];
+        fc.pool.application(RawTermTag.normal_form_type, outer, dims.as_slice())
     } else {
         std.panic.assert(fc.decls.set_fields(outer, [payload.core, payload.core].as_slice()));
-        fc.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, outer.raw_u32())
+        fc.pool.alloc_term(RawTermTag.nominal_nullary, outer.raw_u32())
     }
 
     std.panic.assert(fc.decls.set_fields(tag, [num.core, TermId.TY_UNIT].as_slice(), .kind = .enumeration));
-    let addr_ty = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.POINTER, payload.core.raw_u32()));
-    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.POINTER, num.core.raw_u32()));
+    let addr_ty = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, payload.core.raw_u32()));
+    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, num.core.raw_u32()));
     let empty = TypeRef.pure_core(TermId.TY_VOID);
     var b = BodyIrBuilder<>.new(owner);
     var holder = param(TypeRef.pure_core(base));
@@ -424,23 +424,23 @@ fn stored_projection(indexed: bool, target: u32) -> !VerifyErr void {
     let alias = b.push_local(saved).unwrap();
     let read = b.local_read(slot).unwrap();
     let field = if indexed {
-        let idx = b.push_expr(RawOp.LIT_U64, 0u64, num);
-        b.push_expr(RawOp.INDEX, pack2(read.raw_u32(), idx.raw_u32()), payload)
+        let idx = b.push_expr(RawOp.lit_u64, 0u64, num);
+        b.push_expr(RawOp.index, pack2(read.raw_u32(), idx.raw_u32()), payload)
     } else {
-        b.push_expr(RawOp.FIELD, pack2(read.raw_u32(), 0u32), payload)
+        b.push_expr(RawOp.field, pack2(read.raw_u32(), 0u32), payload)
     }
 
-    let addr = b.push_expr(RawOp.ADDRESS_OF, field.raw_u32().as(u64), addr_ty);
-    let which = b.push_expr(RawOp.LIT_U64, 0u64, num);
-    let item = b.push_expr(RawOp.LIT_U64, 0u64, num);
+    let addr = b.push_expr(RawOp.address_of, field.raw_u32().as(u64), addr_ty);
+    let which = b.push_expr(RawOp.lit_u64, 0u64, num);
+    let item = b.push_expr(RawOp.lit_u64, 0u64, num);
     let steps = [BodyOperand.expr(which), .expr(item)];
     let projection =
-        b.packet_expr(RawOp.ENUM_VARIANT_FIELD_PTR, .expr(addr), steps.as_slice(), ptr).unwrap();
-    let bind = b.push_expr(RawOp.LET, pack2(alias.raw_u32(), projection.raw_u32()), empty);
+        b.packet_expr(RawOp.enum_variant_field_ptr, .expr(addr), steps.as_slice(), ptr).unwrap();
+    let bind = b.push_expr(RawOp.let_op, pack2(alias.raw_u32(), projection.raw_u32()), empty);
     let replacement = b.local_read(input).unwrap();
-    let op = if indexed { RawOp.ASSIGN_INDEX } else { RawOp.ASSIGN_FIELD }
+    let op = if indexed { RawOp.assign_index } else { RawOp.assign_field }
     let selector = if indexed {
-        BodyOperand.expr(b.push_expr(RawOp.LIT_U64, target.as(u64), num))
+        BodyOperand.expr(b.push_expr(RawOp.lit_u64, target.as(u64), num))
     } else {
         BodyOperand.word(target)
     }
@@ -448,7 +448,7 @@ fn stored_projection(indexed: bool, target: u32) -> !VerifyErr void {
     let operands = [selector, BodyOperand.expr(replacement)];
     let write = b.packet_expr(op, .local(slot), operands.as_slice(), empty).unwrap();
     let old = b.local_read(alias).unwrap();
-    let value = b.push_expr(RawOp.READ_PTR, old.raw_u32().as(u64), num);
+    let value = b.push_expr(RawOp.read_ptr, old.raw_u32().as(u64), num);
     let root = b.block([bind, write].as_slice(), value, num).unwrap();
     let body = b.finish(root).unwrap();
     let graph = build_cfg(body.ref).unwrap();
@@ -467,8 +467,8 @@ fn copy_pointer_bytes(external: bool, escapes: bool) -> !VerifyErr void {
     let fc = unit.ref;
     let owner = fc.decls.add();
     let num = TypeRef.pure_core(TermId.TY_U32);
-    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.POINTER, num.core.raw_u32()));
-    let indirect = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.POINTER, ptr.core.raw_u32()));
+    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, num.core.raw_u32()));
+    let indirect = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, ptr.core.raw_u32()));
     let bytes = TypeRef.pure_core(TermId.TY_PTR_U8);
     let empty = TypeRef.pure_core(TermId.TY_VOID);
     var b = BodyIrBuilder<>.new(owner);
@@ -482,27 +482,27 @@ fn copy_pointer_bytes(external: bool, escapes: bool) -> !VerifyErr void {
     let dest = b.push_local(info).unwrap();
     let view = if escapes {
         let x = b.local_read(source).unwrap();
-        b.push_expr(RawOp.ADDRESS_OF, x.raw_u32().as(u64), ptr)
+        b.push_expr(RawOp.address_of, x.raw_u32().as(u64), ptr)
     } else {
         b.local_read(borrowed).unwrap()
     }
 
-    let bind = b.push_expr(RawOp.LET, pack2(saved.raw_u32(), view.raw_u32()), empty);
+    let bind = b.push_expr(RawOp.let_op, pack2(saved.raw_u32(), view.raw_u32()), empty);
     let target = if external {
         b.local_read(output).unwrap()
     } else {
         let storage = b.local_read(dest).unwrap();
-        let addr = b.push_expr(RawOp.ADDRESS_OF, storage.raw_u32().as(u64), indirect);
-        b.push_expr(RawOp.UNARY_CONV, pack2(0u32, addr.raw_u32()), bytes)
+        let addr = b.push_expr(RawOp.address_of, storage.raw_u32().as(u64), indirect);
+        b.push_expr(RawOp.unary_conv, pack2(0u32, addr.raw_u32()), bytes)
     }
 
     let storage = b.local_read(saved).unwrap();
-    let addr = b.push_expr(RawOp.ADDRESS_OF, storage.raw_u32().as(u64), indirect);
-    let from = b.push_expr(RawOp.UNARY_CONV, pack2(0u32, addr.raw_u32()), bytes);
-    let count = b.push_expr(RawOp.LIT_U64, 8u64, num);
+    let addr = b.push_expr(RawOp.address_of, storage.raw_u32().as(u64), indirect);
+    let from = b.push_expr(RawOp.unary_conv, pack2(0u32, addr.raw_u32()), bytes);
+    let count = b.push_expr(RawOp.lit_u64, 8u64, num);
     let packet =
         [BodyOperand.decl(owner), .word(0u32), .word(3u32), .expr(target), .expr(from), .expr(count)];
-    let copy = b.packet_expr(RawOp.INTRINSIC, .absent, packet.as_slice(), empty).unwrap();
+    let copy = b.packet_expr(RawOp.intrinsic_op, .absent, packet.as_slice(), empty).unwrap();
     let root = if external {
         b.block([bind, copy].as_slice(), null, empty).unwrap()
     } else {

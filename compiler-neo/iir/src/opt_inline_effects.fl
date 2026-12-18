@@ -29,7 +29,7 @@ where
             .effect_handle(h) => {
                 if evaluate(unit, pool, id) is proof? do {
                     let ty = unit.ty_of(id).unwrap().term();
-                    let op = if ty == TermId.TY_BOOL { RawIirOp.LIT_BOOL } else { RawIirOp.LIT_U64 }
+                    let op = if ty == TermId.TY_BOOL { RawIirOp.lit_bool } else { RawIirOp.lit_u64 }
                     unit.rewrite(id, op, proof.value);
                 } else {
                     -- The proof supplies the unique remaining expression:
@@ -51,7 +51,7 @@ where
                         _ => continue,
                     }
 
-                    unit.rewrite(id, RawIirOp.BLOCK, packet);
+                    unit.rewrite(id, RawIirOp.block, packet);
                 }
                 changed += 1usize;
             },
@@ -81,7 +81,7 @@ where
                     }
                 }
 
-                unit.rewrite(id, RawIirOp.CALL_DIRECT, packet);
+                unit.rewrite(id, RawIirOp.call_direct, packet);
                 changed += 1usize;
             },
 

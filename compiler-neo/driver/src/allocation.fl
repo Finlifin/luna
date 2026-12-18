@@ -13,7 +13,7 @@ use std.prelude.*;
 
 fn singleton(fc: *Fcu<>, file: UnitInput, alias: DeclId) -> ?GlobalRuntimeId {
     let ty = fc.decls.signature(alias)?.term();
-    return null while fc.pool.tag_of(ty) != RawTermTag.NOMINAL;
+    return null while fc.pool.tag_of(ty) != RawTermTag.nominal;
     let allocator = DeclId.new(fc.pool.extra_word(ty, 0usize)?)?;
     let input = file.for_decl(allocator)?;
     let root = input.owner(allocator)?.node;

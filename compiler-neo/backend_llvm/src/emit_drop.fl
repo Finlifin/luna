@@ -136,9 +136,9 @@ impl:drops Writer {
         for i in 0usize..u.inst_count() {
             let id = IirInstId.new(i.as(u32)).unwrap();
             let op = u.op_of(id).unwrap();
-            continue while op != RawIirOp.DROP_CALL
-                and op != RawIirOp.DROP_TRAIT_OBJECT
-                and op != RawIirOp.DROP_CALL_PTR;
+            continue while op != RawIirOp.drop_call
+                and op != RawIirOp.drop_trait_object
+                and op != RawIirOp.drop_call_ptr;
             let action = IirInstView<.unit = u> { id: id }
             let (subject, field, temporary, path) = action match {
                 .drop_call(d) or .drop_trait_object(d) => (d.local.raw_u32(), d.field, false, d.path),
@@ -446,7 +446,7 @@ impl:drops Writer {
         let target = selected.address;
         let current = selected.ty;
         let tag = m.pool.*.tag_of(current);
-        if dynamic or tag == RawTermTag.TRAIT_OBJECT or tag == RawTermTag.TRAIT_OBJECT_NULLARY {
+        if dynamic or tag == RawTermTag.trait_object or tag == RawTermTag.trait_object_nullary {
             let data = thunk.ir.load(.pointer, addr_of(target));
             let table = thunk.ir.load(.pointer, thunk.ir.at_offset(addr_of(target), m.bits() / 8u32));
             let code = thunk.ir.load(.pointer, addr_of(table));
@@ -489,28 +489,28 @@ impl:drops Writer {
             let index = self.drops.step_index(cell, i);
             let outer = m.pool.*.tag_of(current);
             if
-                outer == RawTermTag.CONTEXTUAL_CLOSURE
-                    or outer == RawTermTag.CLOSURE_QUALIFIED
-                    or outer == RawTermTag.CLOSURE_CONTEXT_VALUE
+                outer == RawTermTag.contextual_closure
+                    or outer == RawTermTag.closure_qualified
+                    or outer == RawTermTag.closure_context_value
             {
-                let offset = if outer == RawTermTag.CLOSURE_CONTEXT_VALUE {
+                let offset = if outer == RawTermTag.closure_context_value {
                     thunk.field_offset(current, index.as(usize))!
                 } else {
                     thunk.capture_offset(current, index.as(usize))!
                 }
                 return error LlvmBackendErr.UnsupportedIirOp while offset % 8u32 != 0u32;
                 target = pointer(thunk.ir.at_offset(addr_of(target), offset / 8u32));
-                let context = if outer == RawTermTag.CONTEXTUAL_CLOSURE {
+                let context = if outer == RawTermTag.contextual_closure {
                     m.child(current, 0usize)!
                 } else {
                     current
                 }
-                let first = (outer == RawTermTag.CLOSURE_QUALIFIED).select(2usize, 1usize);
+                let first = (outer == RawTermTag.closure_qualified).select(2usize, 1usize);
                 current = m.child(context, first + index.as(usize))!;
                 continue;
             }
 
-            if outer == RawTermTag.OPTIONAL {
+            if outer == RawTermTag.optional {
                 return error LlvmBackendErr.VerificationFailed while index != 0u32;
                 let tag = thunk.tag_value(thunk.ir.load(m.kind(current)!, addr_of(target)), current, 2u32)!;
                 thunk.expect_drop_tag(tag, 1u64, done);
@@ -523,7 +523,7 @@ impl:drops Writer {
                 continue;
             }
 
-            if outer == RawTermTag.ERROR_QUALIFIED {
+            if outer == RawTermTag.error_qualified {
                 let tag = thunk.ir.load(.integer(thunk.tag_width(current)), addr_of(target));
                 thunk.expect_drop_tag(tag, index.as(u64), done);
                 target = pointer(thunk.ir.at_offset(addr_of(target), m.layout(current)!.align));
@@ -531,12 +531,12 @@ impl:drops Writer {
                 continue;
             }
             if
-                outer == RawTermTag.LIFT
-                    or outer == RawTermTag.EFFECT_QUALIFIED
-                    or outer == RawTermTag.REFINED
+                outer == RawTermTag.lift_op
+                    or outer == RawTermTag.effect_qualified
+                    or outer == RawTermTag.refinement
             {
                 return error LlvmBackendErr.VerificationFailed while index != 0u32;
-                current = if outer == RawTermTag.LIFT {
+                current = if outer == RawTermTag.lift_op {
                     TermId.from_raw(m.pool.*.data_of(current)).ok_or(LlvmBackendErr.VerificationFailed)!
                 } else {
                     m.child(current, 0usize)!
@@ -680,29 +680,29 @@ test cleanup_calls_selected_method_once_with_runtime_dependency {
     var statements = Vec<IirInstId>.new();
     for i in 0u32..2u32 {
         u.locals.push(TypeRef.pure_core(TermId.TY_U32));
-        let val = u.append(RawIirOp.LIT_U64, if i == 0u32 { 40u64 } else { 2u64 }, u.return_ty, e, s);
+        let val = u.append(RawIirOp.lit_u64, if i == 0u32 { 40u64 } else { 2u64 }, u.return_ty, e, s);
         let source = [val];
         let slot = [i];
         let binding = u.encode(source.as_slice(), slot.as_slice());
-        statements.push(u.append(RawIirOp.LET_LOCAL, binding, v, e, s));
+        statements.push(u.append(RawIirOp.let_local, binding, v, e, s));
     }
     u.deliveries.push(RuntimeDelivery { target_hole: 0u16, source: .from_local_addr(1u32) });
     for i in 0u32..2u32 {
-        let nop = u.append(RawIirOp.UNIT, 0u64, v, e, s);
+        let nop = u.append(RawIirOp.unit, 0u64, v, e, s);
         let words = [0u32, u32.MAX, 1u32 - i, decl.raw_u32(), 0u32, 0u32, 1u32];
         let packet = u.encode(Slice<IirInstId>.empty(), words.as_slice());
-        let drop = u.append(RawIirOp.DROP_CALL, packet, v, e, s);
+        let drop = u.append(RawIirOp.drop_call, packet, v, e, s);
         u.bind_callee(drop, method);
         let input = [nop, drop];
         let cold = [drop.raw_u32()];
         let scope =
             u.encode(input.as_slice(), if i == 0u32 { cold.as_slice() } else { Slice<u32>.empty() });
-        statements.push(u.append(RawIirOp.CLEANUP_SCOPE, scope, v, e, s));
+        statements.push(u.append(RawIirOp.cleanup_scope, scope, v, e, s));
     }
-    statements.push(u.append(RawIirOp.LOCAL, 1u64, u.return_ty, e, s));
+    statements.push(u.append(RawIirOp.local, 1u64, u.return_ty, e, s));
     let yielded = [1u32];
     let block = u.encode(statements.as_slice(), yielded.as_slice());
-    u.root = u.append(RawIirOp.BLOCK, block, u.return_ty, e, s);
+    u.root = u.append(RawIirOp.block, block, u.return_ty, e, s);
     exercise_cleanup(pool.ref, u, method);
 }
 
@@ -776,12 +776,12 @@ test only_the_active_variant_drops_each_nested_array_element_once {
             },
         );
     var pool = SemanticPool<>.new();
-    let dims = [TermId.TY_U32, pool.alloc_term(RawTermTag.VAL_INT, 2u32)];
+    let dims = [TermId.TY_U32, pool.alloc_term(RawTermTag.val_int, 2u32)];
     let array_core =
-        pool.application(RawTermTag.NORMAL_FORM_TYPE, DeclId.new(0u32).unwrap(), dims.as_slice());
+        pool.application(RawTermTag.normal_form_type, DeclId.new(0u32).unwrap(), dims.as_slice());
     metadata.fields.push(array_core);
     metadata.fields.push(array_core);
-    let outer = pool.alloc_term(RawTermTag.NOMINAL_NULLARY, 1u32);
+    let outer = pool.alloc_term(RawTermTag.nominal_nullary, 1u32);
     let a = TypeId.from_term(pool.ref, array_core).unwrap();
     let t = TypeId.from_term(pool.ref, outer).unwrap();
     let e = RuntimeEnvId.EMPTY;
@@ -798,31 +798,31 @@ test only_the_active_variant_drops_each_nested_array_element_once {
     u.locals.push(TypeRef.pure_core(outer));
     u.locals.push(TypeRef.pure_core(TermId.TY_U32));
     u.deliveries.push(RuntimeDelivery { target_hole: 0u16, source: .from_local_addr(1u32) });
-    let first = u.append(RawIirOp.LIT_U64, 11u64, u.return_ty, e, span);
-    let second = u.append(RawIirOp.LIT_U64, 29u64, u.return_ty, e, span);
+    let first = u.append(RawIirOp.lit_u64, 11u64, u.return_ty, e, span);
+    let second = u.append(RawIirOp.lit_u64, 29u64, u.return_ty, e, span);
     let pair = u.encode([first, second].as_slice(), Slice<u32>.empty());
-    let array = u.append(RawIirOp.ARRAY, pair, a, e, span);
+    let array = u.append(RawIirOp.array, pair, a, e, span);
     let body = u.encode([array].as_slice(), [1u32, 1u32].as_slice());
-    let value = u.append(RawIirOp.VARIANT, body, t, e, span);
-    let out = u.append(RawIirOp.LIT_U64, 2u64, u.return_ty, e, span);
+    let value = u.append(RawIirOp.variant_op, body, t, e, span);
+    let out = u.append(RawIirOp.lit_u64, 2u64, u.return_ty, e, span);
     let lhs = u.encode([value].as_slice(), [0u32].as_slice());
     let rhs = u.encode([out].as_slice(), [1u32].as_slice());
-    let x = u.append(RawIirOp.LET_LOCAL, lhs, v, e, span);
-    let y = u.append(RawIirOp.LET_LOCAL, rhs, v, e, span);
+    let x = u.append(RawIirOp.let_local, lhs, v, e, span);
+    let y = u.append(RawIirOp.let_local, rhs, v, e, span);
     var cleanup = Vec<IirInstId>.new();
-    cleanup.push(u.append(RawIirOp.UNIT, 0u64, v, e, span));
+    cleanup.push(u.append(RawIirOp.unit, 0u64, v, e, span));
     for i in 0u32..4u32 {
         let variant = i / 2u32;
         let words = [0u32, variant, 0u32, decl.raw_u32(), 0u32, 0u32, 1u32, variant, 1u32 - i % 2u32];
         let packet = u.encode(Slice<IirInstId>.empty(), words.as_slice());
-        let drop = u.append(RawIirOp.DROP_CALL, packet, v, e, span);
+        let drop = u.append(RawIirOp.drop_call, packet, v, e, span);
         u.bind_callee(drop, method);
         cleanup.push(drop);
     }
     let frame = u.encode(cleanup.as_slice(), Slice<u32>.empty());
-    let scope = u.append(RawIirOp.CLEANUP_SCOPE, frame, v, e, span);
-    let result = u.append(RawIirOp.LOCAL, 1u64, u.return_ty, e, span);
+    let scope = u.append(RawIirOp.cleanup_scope, frame, v, e, span);
+    let result = u.append(RawIirOp.local, 1u64, u.return_ty, e, span);
     let block = u.encode([x, y, scope, result].as_slice(), [1u32].as_slice());
-    u.root = u.append(RawIirOp.BLOCK, block, u.return_ty, e, span);
+    u.root = u.append(RawIirOp.block, block, u.return_ty, e, span);
     exercise_cleanup(pool.ref, u, method, .info = metadata.ref);
 }

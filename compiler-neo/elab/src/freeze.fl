@@ -28,7 +28,7 @@ impl Audit {
         let pool = self.fc.*.pool;
         return error ElabErr.FreezeFailed while not pool.contains(id);
         let tag = pool.tag_of(id);
-        return error ElabErr.FreezeFailed while tag == RawTermTag.VAL_STORE_HANDLE;
+        return error ElabErr.FreezeFailed while tag == RawTermTag.val_store_handle;
         if data_is_term(tag) {
             self.term(TermId.from_raw(pool.data_of(id)).ok_or(ElabErr.FreezeFailed)!, depth + 1u32)!;
         }
@@ -118,7 +118,7 @@ fn validate(fc: *Fcu<>, body: *BodyIr<>) -> !ElabErr void {
     }
 
     for i in 0usize..body.pat_count() {
-        return error ElabErr.FreezeFailed while body.pat_ops_slice()[i].* == RawPatOp.LIT_PENDING;
+        return error ElabErr.FreezeFailed while body.pat_ops_slice()[i].* == RawPatOp.lit_pending;
     }
 
     for i in 0usize..body.match_plans_slice().len() {

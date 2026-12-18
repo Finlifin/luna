@@ -256,8 +256,8 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
         let ty = i.ty;
         var source = ty;
 
-        if i.op == RawOp.UNARY_CONV.raw or (i.op >= 63u8 and i.op <= 74u8) {
-            let index? = ExprId.new(if i.op == RawOp.UNARY_CONV.raw { i.y } else { i.x }) else {
+        if i.op == RawOp.unary_conv.code() or (i.op >= 63u8 and i.op <= 74u8) {
+            let index? = ExprId.new(if i.op == RawOp.unary_conv.code() { i.y } else { i.x }) else {
                 return error ComptimeErr.InvalidBody;
             }
 

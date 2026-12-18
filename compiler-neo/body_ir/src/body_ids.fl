@@ -4,8 +4,10 @@
     核心不变量（对齐 `03-body-ir-and-comptime.md`）：
     - 所有局部索引（`ExprId`/`PatId`/`LocalIdx`/`MatchPlanIdx`/`WitnessIdx`）均严格限定于单个 `BodyIr`
       内部，彻底解除跨函数全局递增计数器耦合，保证多线程与增量编译确定性。
-    - `RawOp(u8)` / `RawPatOp(u8)` 全 256 位模式合法，支持零拷贝 `.flimg` 映射。
+    - `RawOp(u8)` / `RawPatOp(u8)` 保留磁盘编号，映射边界用 `try_from` 校验编码。
 -}
+use builtin.fmt.{ByteWriter, Debug}
+use std.hash.{Hash, Hasher}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -144,439 +146,504 @@ impl WitnessIdx {
     pub pure fn index(self) -> usize = self.raw.as(usize);
 }
 
-pub struct RawOp {
-    pub raw: u8,
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum RawOp {
+    unit = 0,
+    lit_bool = 1,
+    lit_char = 2,
+    lit_f16 = 3,
+    lit_bf16 = 4,
+    lit_f32 = 5,
+    lit_f64 = 6,
+    lit_i64 = 7,
+    lit_u64 = 8,
+    lit_str = 9,
+    lit_sym = 10,
+    lit_term = 11,
+    lit_pending_num = 12,
+    local = 13,
+    function = 14,
+    type_value = 15,
+    comptime_value = 16,
+    staged_value = 17,
+    optional_present = 18,
+    optional_absent = 19,
+    error_convert = 20,
+    effect_resume = 21,
+    effect_computation = 22,
+    effect_run = 23,
+    effect_request = 24,
+    effect_handle = 25,
+    block = 26,
+    call_prep = 27,
+    let_op = 28,
+    let_pattern = 29,
+    assign_local = 30,
+    assign_place = 31,
+    if_op = 32,
+    match_op = 33,
+    loop_op = 34,
+    break_op = 35,
+    continue_op = 36,
+    return_op = 37,
+    discard_op = 38,
+    unsafe_scope = 39,
+    call = 40,
+    call_simple = 41,
+    intrinsic_op = 42,
+    dyn_cast = 43,
+    dyn_call = 44,
+    tuple = 45,
+    array = 46,
+    type_list = 47,
+    record = 48,
+    anon_record = 49,
+    object = 50,
+    variant_unit = 51,
+    variant_op = 52,
+    field = 53,
+    anon_field = 54,
+    named_field = 55,
+    closure = 56,
+    function_instance = 57,
+    trait_method = 58,
+    associated_value = 59,
+    comptime_fn_instance = 60,
+    planned_fn_instance = 61,
+    build_metadata = 62,
+    int_neg = 63,
+    int_add = 64,
+    int_sub = 65,
+    int_mul = 66,
+    int_div_trunc = 67,
+    int_rem_trunc = 68,
+    int_eq = 69,
+    int_ne = 70,
+    int_lt = 71,
+    int_le = 72,
+    int_gt = 73,
+    int_ge = 74,
+    float_neg = 75,
+    float_add = 76,
+    float_sub = 77,
+    float_mul = 78,
+    float_div = 79,
+    float_rem = 80,
+    scalar_eq = 81,
+    template_eq = 82,
+    scalar_le = 83,
+    scalar_lt = 84,
+    scalar_gt = 85,
+    scalar_ge = 86,
+    bit_eq = 87,
+    not_op = 88,
+    and_op = 89,
+    or_op = 90,
+    unary_conv = 91,
+    bit_index = 92,
+    bit_concat = 93,
+    bit_slice = 94,
+    bit_slice_wide = 95,
+    bit_window = 96,
+    bit_assign = 97,
+    bit_update = 98,
+    bit_write_ptr = 99,
+    address_of = 100,
+    const_address = 101,
+    static_address = 102,
+    read_ptr = 103,
+    write_ptr = 104,
+    ptr_field = 105,
+    ptr_anon_field = 106,
+    type_unary = 107,
+    trait_object_type = 108,
+    closure_type = 109,
+    function_type = 110,
+    function_result_type = 111,
+    nominal_type = 112,
+    with_type_inputs = 113,
+    check_type_alias = 114,
+    normal_form_type = 115,
+    apply_normal_form = 116,
+    type_equal = 117,
+    reflect_unary = 118,
+    implicit_query = 119,
+    enum_structure = 120,
+    type_kind = 121,
+    type_qualified = 122,
+    type_layout = 123,
+    object_edit = 124,
+    object_query = 125,
+    text_query = 126,
+    type_list_index = 127,
+    list_concat = 128,
+    tuple_append = 129,
+    type_has_field = 130,
+    type_field_type = 131,
+    struct_field_type = 132,
+    field_ptr = 133,
+    field_value = 134,
+    construct_struct = 135,
+    construct_enum = 136,
+    variant_field_type = 137,
+    comptime_field_entry = 138,
+    enum_variant_field_ptr = 139,
+    compile_error = 140,
+    emit_diagnostic = 141,
+    build_nominal = 142,
+    publish_local_def = 143,
+    predicate_op = 144,
+    mem_spec_nullary = 145,
+    mem_spec_unary = 146,
+    mem_ref_cell_view = 147,
+    mem_view_union = 148,
+    mem_effect_atomic = 149,
+    mem_effect_join = 150,
+    mem_separated = 151,
+    assert_reachability = 152,
+    quote_expr = 153,
+    splice_expr = 154,
+    call_trait_witness = 155,
+    capture_read = 156,
+    assign_capture = 157,
+    index = 158,
+    assign_index = 159,
+    assign_field = 160,
+    error_propagate = 161,
+    error_elim = 162,
+    effect_propagate = 163,
+    take_view = 164,
+    residual_comptime = 165,
+    inline_control = 166,
+    async_effect = 167,
+    effect_using = 168,
+    field_offset_of = 169,
 }
 
-pub struct RawPatOp {
-    pub raw: u8,
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum RawPatOp {
+    wild = 0,
+    unit = 1,
+    optional_absent = 2,
+    optional_present = 3,
+    binding = 4,
+    observe = 5,
+    error_result = 6,
+    lit_inline = 7,
+    lit_term = 8,
+    lit_pending = 9,
+    variant_unit = 10,
+    variant_op = 11,
+    record = 12,
+    anon_record = 13,
+    tuple = 14,
+    type_tuple = 15,
+    nominal_type = 16,
+    normal_form = 17,
+    or_op = 18,
+    guard = 19,
+    then_op = 20,
+    remap = 21,
+    code_evidence = 22,
 }
 
-derive Clone, Copy, Eq, Ord, Hash, Debug for RawOp;
+impl Clone for RawOp {
+    fn clone(*self) -> Self = self.*;
+}
 
-derive Clone, Copy, Eq, Ord, Hash, Debug for RawPatOp;
+impl Copy for RawOp {}
+
+impl Eq for RawOp {
+    fn eq(*self, other: *Self) -> bool = self.*.code() == other.*.code();
+}
+
+impl Ord for RawOp {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*.code();
+        let b = other.*.code();
+        a.cmp(b.ref)
+    }
+}
+
+impl Hash for RawOp {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u8(self.*.code());
+    }
+}
+
+impl Debug for RawOp {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("RawOp(")!;
+        let bits = self.*.code();
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+impl Clone for RawPatOp {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for RawPatOp {}
+
+impl Eq for RawPatOp {
+    fn eq(*self, other: *Self) -> bool = self.*.code() == other.*.code();
+}
+
+impl Ord for RawPatOp {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*.code();
+        let b = other.*.code();
+        a.cmp(b.ref)
+    }
+}
+
+impl Hash for RawPatOp {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u8(self.*.code());
+    }
+}
+
+impl Debug for RawPatOp {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("RawPatOp(")!;
+        let bits = self.*.code();
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
 
 impl RawOp {
-    pub const UNIT: Self = Self { raw: 0x00u8 }
-    pub const LIT_BOOL: Self = Self { raw: 0x01u8 }
-    pub const LIT_CHAR: Self = Self { raw: 0x02u8 }
-    pub const LIT_F16: Self = Self { raw: 0x03u8 }
-    pub const LIT_BF16: Self = Self { raw: 0x04u8 }
-    pub const LIT_F32: Self = Self { raw: 0x05u8 }
-    pub const LIT_F64: Self = Self { raw: 0x06u8 }
-    pub const LIT_I64: Self = Self { raw: 0x07u8 }
-    pub const LIT_U64: Self = Self { raw: 0x08u8 }
-    pub const LIT_STR: Self = Self { raw: 0x09u8 }
-    pub const LIT_SYM: Self = Self { raw: 0x0Au8 }
-    pub const LIT_TERM: Self = Self { raw: 0x0Bu8 }
-    pub const LIT_PENDING_NUM: Self = Self { raw: 0x0Cu8 }
-    pub const LOCAL: Self = Self { raw: 0x0Du8 }
-    pub const FUNCTION: Self = Self { raw: 0x0Eu8 }
-    pub const TYPE_VALUE: Self = Self { raw: 0x0Fu8 }
-    pub const COMPTIME_VALUE: Self = Self { raw: 0x10u8 }
-    pub const STAGED_VALUE: Self = Self { raw: 0x11u8 }
-    pub const OPTIONAL_PRESENT: Self = Self { raw: 0x12u8 }
-    pub const OPTIONAL_ABSENT: Self = Self { raw: 0x13u8 }
-    pub const ERROR_CONVERT: Self = Self { raw: 0x14u8 }
-    pub const EFFECT_RESUME: Self = Self { raw: 0x15u8 }
-    pub const EFFECT_COMPUTATION: Self = Self { raw: 0x16u8 }
-    pub const EFFECT_RUN: Self = Self { raw: 0x17u8 }
-    pub const EFFECT_REQUEST: Self = Self { raw: 0x18u8 }
-    pub const EFFECT_HANDLE: Self = Self { raw: 0x19u8 }
-    pub const BLOCK: Self = Self { raw: 0x1Au8 }
-    pub const CALL_PREP: Self = Self { raw: 0x1Bu8 }
-    pub const LET: Self = Self { raw: 0x1Cu8 }
-    pub const LET_PATTERN: Self = Self { raw: 0x1Du8 }
-    pub const ASSIGN_LOCAL: Self = Self { raw: 0x1Eu8 }
-    pub const ASSIGN_PLACE: Self = Self { raw: 0x1Fu8 }
-    pub const IF: Self = Self { raw: 0x20u8 }
-    pub const MATCH: Self = Self { raw: 0x21u8 }
-    pub const LOOP: Self = Self { raw: 0x22u8 }
-    pub const BREAK: Self = Self { raw: 0x23u8 }
-    pub const CONTINUE: Self = Self { raw: 0x24u8 }
-    pub const RETURN: Self = Self { raw: 0x25u8 }
-    pub const DISCARD: Self = Self { raw: 0x26u8 }
-    pub const UNSAFE_SCOPE: Self = Self { raw: 0x27u8 }
-    pub const CALL: Self = Self { raw: 0x28u8 }
-    pub const CALL_SIMPLE: Self = Self { raw: 0x29u8 }
-    pub const INTRINSIC: Self = Self { raw: 0x2Au8 }
-    pub const DYN_CAST: Self = Self { raw: 0x2Bu8 }
-    pub const DYN_CALL: Self = Self { raw: 0x2Cu8 }
-    pub const TUPLE: Self = Self { raw: 0x2Du8 }
-    pub const ARRAY: Self = Self { raw: 0x2Eu8 }
-    pub const TYPE_LIST: Self = Self { raw: 0x2Fu8 }
-    pub const RECORD: Self = Self { raw: 0x30u8 }
-    pub const ANON_RECORD: Self = Self { raw: 0x31u8 }
-    pub const OBJECT: Self = Self { raw: 0x32u8 }
-    pub const VARIANT_UNIT: Self = Self { raw: 0x33u8 }
-    pub const VARIANT: Self = Self { raw: 0x34u8 }
-    pub const FIELD: Self = Self { raw: 0x35u8 }
-    pub const ANON_FIELD: Self = Self { raw: 0x36u8 }
-    pub const NAMED_FIELD: Self = Self { raw: 0x37u8 }
-    pub const CLOSURE: Self = Self { raw: 0x38u8 }
-    pub const FUNCTION_INSTANCE: Self = Self { raw: 0x39u8 }
-    pub const TRAIT_METHOD: Self = Self { raw: 0x3Au8 }
-    pub const ASSOCIATED_VALUE: Self = Self { raw: 0x3Bu8 }
-    pub const COMPTIME_FN_INSTANCE: Self = Self { raw: 0x3Cu8 }
-    pub const PLANNED_FN_INSTANCE: Self = Self { raw: 0x3Du8 }
-    pub const BUILD_METADATA: Self = Self { raw: 0x3Eu8 }
-    pub const INT_NEG: Self = Self { raw: 0x3Fu8 }
-    pub const INT_ADD: Self = Self { raw: 0x40u8 }
-    pub const INT_SUB: Self = Self { raw: 0x41u8 }
-    pub const INT_MUL: Self = Self { raw: 0x42u8 }
-    pub const INT_DIV_TRUNC: Self = Self { raw: 0x43u8 }
-    pub const INT_REM_TRUNC: Self = Self { raw: 0x44u8 }
-    pub const INT_EQ: Self = Self { raw: 0x45u8 }
-    pub const INT_NE: Self = Self { raw: 0x46u8 }
-    pub const INT_LT: Self = Self { raw: 0x47u8 }
-    pub const INT_LE: Self = Self { raw: 0x48u8 }
-    pub const INT_GT: Self = Self { raw: 0x49u8 }
-    pub const INT_GE: Self = Self { raw: 0x4Au8 }
-    pub const FLOAT_NEG: Self = Self { raw: 0x4Bu8 }
-    pub const FLOAT_ADD: Self = Self { raw: 0x4Cu8 }
-    pub const FLOAT_SUB: Self = Self { raw: 0x4Du8 }
-    pub const FLOAT_MUL: Self = Self { raw: 0x4Eu8 }
-    pub const FLOAT_DIV: Self = Self { raw: 0x4Fu8 }
-    pub const FLOAT_REM: Self = Self { raw: 0x50u8 }
-    pub const SCALAR_EQ: Self = Self { raw: 0x51u8 }
-    pub const TEMPLATE_EQ: Self = Self { raw: 0x52u8 }
-    pub const SCALAR_LE: Self = Self { raw: 0x53u8 }
-    pub const SCALAR_LT: Self = Self { raw: 0x54u8 }
-    pub const SCALAR_GT: Self = Self { raw: 0x55u8 }
-    pub const SCALAR_GE: Self = Self { raw: 0x56u8 }
-    pub const BIT_EQ: Self = Self { raw: 0x57u8 }
-    pub const NOT: Self = Self { raw: 0x58u8 }
-    pub const AND: Self = Self { raw: 0x59u8 }
-    pub const OR: Self = Self { raw: 0x5Au8 }
-    pub const UNARY_CONV: Self = Self { raw: 0x5Bu8 }
-    pub const BIT_INDEX: Self = Self { raw: 0x5Cu8 }
-    pub const BIT_CONCAT: Self = Self { raw: 0x5Du8 }
-    pub const BIT_SLICE: Self = Self { raw: 0x5Eu8 }
-    pub const BIT_SLICE_WIDE: Self = Self { raw: 0x5Fu8 }
-    pub const BIT_WINDOW: Self = Self { raw: 0x60u8 }
-    pub const BIT_ASSIGN: Self = Self { raw: 0x61u8 }
-    pub const BIT_UPDATE: Self = Self { raw: 0x62u8 }
-    pub const BIT_WRITE_PTR: Self = Self { raw: 0x63u8 }
-    pub const ADDRESS_OF: Self = Self { raw: 0x64u8 }
-    pub const CONST_ADDRESS: Self = Self { raw: 0x65u8 }
-    pub const STATIC_ADDRESS: Self = Self { raw: 0x66u8 }
-    pub const READ_PTR: Self = Self { raw: 0x67u8 }
-    pub const WRITE_PTR: Self = Self { raw: 0x68u8 }
-    pub const PTR_FIELD: Self = Self { raw: 0x69u8 }
-    pub const PTR_ANON_FIELD: Self = Self { raw: 0x6Au8 }
-    pub const TYPE_UNARY: Self = Self { raw: 0x6Bu8 }
-    pub const TRAIT_OBJECT_TYPE: Self = Self { raw: 0x6Cu8 }
-    pub const CLOSURE_TYPE: Self = Self { raw: 0x6Du8 }
-    pub const FUNCTION_TYPE: Self = Self { raw: 0x6Eu8 }
-    pub const FUNCTION_RESULT_TYPE: Self = Self { raw: 0x6Fu8 }
-    pub const NOMINAL_TYPE: Self = Self { raw: 0x70u8 }
-    pub const WITH_TYPE_INPUTS: Self = Self { raw: 0x71u8 }
-    pub const CHECK_TYPE_ALIAS: Self = Self { raw: 0x72u8 }
-    pub const NORMAL_FORM_TYPE: Self = Self { raw: 0x73u8 }
-    pub const APPLY_NORMAL_FORM: Self = Self { raw: 0x74u8 }
-    pub const TYPE_EQUAL: Self = Self { raw: 0x75u8 }
-    pub const REFLECT_UNARY: Self = Self { raw: 0x76u8 }
+    pub pure fn code(self) -> u8 = self'bitvec.as(u8);
 
-    -- Reflective selectors have an expression operand except for a
-    -- declaration target, which needs relocation in a frozen body.
+    -- Reflection field selectors are operands, not opcodes.
     pub const TYPE_ATTRIBUTES: u32 = 26u32;
     pub const DECL_ATTRIBUTES: u32 = 27u32;
-    pub const IMPLICIT_QUERY: Self = Self { raw: 0x77u8 }
-    pub const ENUM_STRUCTURE: Self = Self { raw: 0x78u8 }
-    pub const TYPE_KIND: Self = Self { raw: 0x79u8 }
-    pub const TYPE_QUALIFIED: Self = Self { raw: 0x7Au8 }
-    pub const TYPE_LAYOUT: Self = Self { raw: 0x7Bu8 }
-    pub const OBJECT_EDIT: Self = Self { raw: 0x7Cu8 }
-    pub const OBJECT_QUERY: Self = Self { raw: 0x7Du8 }
-    pub const TEXT_QUERY: Self = Self { raw: 0x7Eu8 }
-    pub const TYPE_LIST_INDEX: Self = Self { raw: 0x7Fu8 }
-    pub const LIST_CONCAT: Self = Self { raw: 0x80u8 }
-    pub const TUPLE_APPEND: Self = Self { raw: 0x81u8 }
-    pub const TYPE_HAS_FIELD: Self = Self { raw: 0x82u8 }
-    pub const TYPE_FIELD_TYPE: Self = Self { raw: 0x83u8 }
-    pub const STRUCT_FIELD_TYPE: Self = Self { raw: 0x84u8 }
-    pub const FIELD_PTR: Self = Self { raw: 0x85u8 }
-    pub const FIELD_VALUE: Self = Self { raw: 0x86u8 }
-    pub const CONSTRUCT_STRUCT: Self = Self { raw: 0x87u8 }
-    pub const CONSTRUCT_ENUM: Self = Self { raw: 0x88u8 }
-    pub const VARIANT_FIELD_TYPE: Self = Self { raw: 0x89u8 }
-    pub const COMPTIME_FIELD_ENTRY: Self = Self { raw: 0x8Au8 }
-    pub const ENUM_VARIANT_FIELD_PTR: Self = Self { raw: 0x8Bu8 }
-    pub const COMPILE_ERROR: Self = Self { raw: 0x8Cu8 }
-    pub const EMIT_DIAGNOSTIC: Self = Self { raw: 0x8Du8 }
-    pub const BUILD_NOMINAL: Self = Self { raw: 0x8Eu8 }
-    pub const PUBLISH_LOCAL_DEF: Self = Self { raw: 0x8Fu8 }
-    pub const PREDICATE: Self = Self { raw: 0x90u8 }
-    pub const MEM_SPEC_NULLARY: Self = Self { raw: 0x91u8 }
-    pub const MEM_SPEC_UNARY: Self = Self { raw: 0x92u8 }
-    pub const MEM_REF_CELL_VIEW: Self = Self { raw: 0x93u8 }
-    pub const MEM_VIEW_UNION: Self = Self { raw: 0x94u8 }
-    pub const MEM_EFFECT_ATOMIC: Self = Self { raw: 0x95u8 }
-    pub const MEM_EFFECT_JOIN: Self = Self { raw: 0x96u8 }
-    pub const MEM_SEPARATED: Self = Self { raw: 0x97u8 }
-    pub const ASSERT_REACHABILITY: Self = Self { raw: 0x98u8 }
-    pub const QUOTE_EXPR: Self = Self { raw: 0x99u8 }
-    pub const SPLICE_EXPR: Self = Self { raw: 0x9Au8 }
-    pub const CALL_TRAIT_WITNESS: Self = Self { raw: 0x9Bu8 }
-    pub const CAPTURE_READ: Self = Self { raw: 0x9Cu8 }
-    pub const ASSIGN_CAPTURE: Self = Self { raw: 0x9Du8 }
-    pub const INDEX: Self = Self { raw: 0x9Eu8 }
-    pub const ASSIGN_INDEX: Self = Self { raw: 0x9Fu8 }
-    pub const ASSIGN_FIELD: Self = Self { raw: 0xA0u8 }
-    pub const ERROR_PROPAGATE: Self = Self { raw: 0xA1u8 }
-    pub const ERROR_ELIM: Self = Self { raw: 0xA2u8 }
-    pub const EFFECT_PROPAGATE: Self = Self { raw: 0xA3u8 }
-    pub const TAKE_VIEW: Self = Self { raw: 0xA4u8 }
-    pub const RESIDUAL_COMPTIME: Self = Self { raw: 0xA5u8 }
-    pub const INLINE_CONTROL: Self = Self { raw: 0xA6u8 }
-    pub const ASYNC_EFFECT: Self = Self { raw: 0xA7u8 }
-    pub const FIELD_OFFSET_OF: Self = Self { raw: 0xA9u8 }
-    pub const EFFECT_USING: Self = Self { raw: 0xA8u8 }
 
-    -- Existing opcode family spellings, all aliases of the wire codes.
-    pub const LOCAL_READ: Self = Self.LOCAL;
-    pub const LIT_INT: Self = Self.LIT_I64;
-    pub const LIT_FLOAT: Self = Self.LIT_F64;
-    pub const LIT_CONST_TERM: Self = Self.LIT_TERM;
-    pub const CALL_GENERAL: Self = Self.CALL;
-    pub const ERROR_WRAP: Self = Self.ERROR_CONVERT;
-    pub const QUOTE_FRAGMENT: Self = Self.QUOTE_EXPR;
-    pub const SPLICE_FRAGMENT: Self = Self.SPLICE_EXPR;
-    pub const IF_EXPR: Self = Self.IF;
-    pub const MATCH_EXPR: Self = Self.MATCH;
-    pub const LOOP_EXPR: Self = Self.LOOP;
-    pub const BREAK_EXPR: Self = Self.BREAK;
-    pub const CONTINUE_EXPR: Self = Self.CONTINUE;
-    pub const RETURN_EXPR: Self = Self.RETURN;
+    pub pure fn name(self) -> str {
+        self match {
+            .unit => "unit",
+            .lit_bool => "lit_bool",
+            .lit_char => "lit_char",
+            .lit_f16 => "lit_f16",
+            .lit_bf16 => "lit_bf16",
+            .lit_f32 => "lit_f32",
+            .lit_f64 => "lit_f64",
+            .lit_i64 => "lit_i64",
+            .lit_u64 => "lit_u64",
+            .lit_str => "lit_str",
+            .lit_sym => "lit_sym",
+            .lit_term => "lit_term",
+            .lit_pending_num => "lit_pending_num",
 
-    pub fn name(self) -> str {
-        self.raw match {
-            0u8 => "unit",
-            1u8 => "lit_bool",
-            2u8 => "lit_char",
-            3u8 => "lit_f16",
-            4u8 => "lit_bf16",
-            5u8 => "lit_f32",
-            6u8 => "lit_f64",
-            7u8 => "lit_i64",
-            8u8 => "lit_u64",
-            9u8 => "lit_str",
-            10u8 => "lit_sym",
-            11u8 => "lit_term",
-            12u8 => "lit_pending_num",
-            13u8 => "local",
-            14u8 => "function",
-            15u8 => "type_value",
-            16u8 => "comptime_value",
-            17u8 => "staged_value",
-            18u8 => "optional_present",
-            19u8 => "optional_absent",
-            20u8 => "error_convert",
-            21u8 => "effect_resume",
-            22u8 => "effect_computation",
-            23u8 => "effect_run",
-            24u8 => "effect_request",
-            25u8 => "effect_handle",
-            26u8 => "block",
-            27u8 => "call_prep",
-            28u8 => "let",
-            29u8 => "let_pattern",
-            30u8 => "assign_local",
-            31u8 => "assign_place",
-            32u8 => "if",
-            33u8 => "match",
-            34u8 => "loop",
-            35u8 => "break",
-            36u8 => "continue",
-            37u8 => "return",
-            38u8 => "discard",
-            39u8 => "unsafe_scope",
-            40u8 => "call",
-            41u8 => "call_simple",
-            42u8 => "intrinsic",
-            43u8 => "dyn_cast",
-            44u8 => "dyn_call",
-            45u8 => "tuple",
-            46u8 => "array",
-            47u8 => "type_list",
-            48u8 => "record",
-            49u8 => "anon_record",
-            50u8 => "object",
-            51u8 => "variant_unit",
-            52u8 => "variant",
-            53u8 => "field",
-            54u8 => "anon_field",
-            55u8 => "named_field",
-            56u8 => "closure",
-            57u8 => "function_instance",
-            58u8 => "trait_method",
-            59u8 => "associated_value",
-            60u8 => "comptime_fn_instance",
-            61u8 => "planned_fn_instance",
-            62u8 => "build_metadata",
-            63u8 => "int_neg",
-            64u8 => "int_add",
-            65u8 => "int_sub",
-            66u8 => "int_mul",
-            67u8 => "int_div_trunc",
-            68u8 => "int_rem_trunc",
-            69u8 => "int_eq",
-            70u8 => "int_ne",
-            71u8 => "int_lt",
-            72u8 => "int_le",
-            73u8 => "int_gt",
-            74u8 => "int_ge",
-            75u8 => "float_neg",
-            76u8 => "float_add",
-            77u8 => "float_sub",
-            78u8 => "float_mul",
-            79u8 => "float_div",
-            80u8 => "float_rem",
-            81u8 => "scalar_eq",
-            82u8 => "template_eq",
-            83u8 => "scalar_le",
-            84u8 => "scalar_lt",
-            85u8 => "scalar_gt",
-            86u8 => "scalar_ge",
-            87u8 => "bit_eq",
-            88u8 => "not",
-            89u8 => "and",
-            90u8 => "or",
-            91u8 => "unary_conv",
-            92u8 => "bit_index",
-            93u8 => "bit_concat",
-            94u8 => "bit_slice",
-            95u8 => "bit_slice_wide",
-            96u8 => "bit_window",
-            97u8 => "bit_assign",
-            98u8 => "bit_update",
-            99u8 => "bit_write_ptr",
-            100u8 => "address_of",
-            101u8 => "const_address",
-            102u8 => "static_address",
-            103u8 => "read_ptr",
-            104u8 => "write_ptr",
-            105u8 => "ptr_field",
-            106u8 => "ptr_anon_field",
-            107u8 => "type_unary",
-            108u8 => "trait_object_type",
-            109u8 => "closure_type",
-            110u8 => "function_type",
-            111u8 => "function_result_type",
-            112u8 => "nominal_type",
-            113u8 => "with_type_inputs",
-            114u8 => "check_type_alias",
-            115u8 => "normal_form_type",
-            116u8 => "apply_normal_form",
-            117u8 => "type_equal",
-            118u8 => "reflect_unary",
-            119u8 => "implicit_query",
-            120u8 => "enum_structure",
-            121u8 => "type_kind",
-            122u8 => "type_qualified",
-            123u8 => "type_layout",
-            124u8 => "object_edit",
-            125u8 => "object_query",
-            126u8 => "text_query",
-            127u8 => "type_list_index",
-            128u8 => "list_concat",
-            129u8 => "tuple_append",
-            130u8 => "type_has_field",
-            131u8 => "type_field_type",
-            132u8 => "struct_field_type",
-            133u8 => "field_ptr",
-            134u8 => "field_value",
-            135u8 => "construct_struct",
-            136u8 => "construct_enum",
-            137u8 => "variant_field_type",
-            138u8 => "comptime_field_entry",
-            139u8 => "enum_variant_field_ptr",
-            140u8 => "compile_error",
-            141u8 => "emit_diagnostic",
-            142u8 => "build_nominal",
-            143u8 => "publish_local_def",
-            144u8 => "predicate",
-            145u8 => "mem_spec_nullary",
-            146u8 => "mem_spec_unary",
-            147u8 => "mem_ref_cell_view",
-            148u8 => "mem_view_union",
-            149u8 => "mem_effect_atomic",
-            150u8 => "mem_effect_join",
-            151u8 => "mem_separated",
-            152u8 => "assert_reachability",
-            153u8 => "quote_expr",
-            154u8 => "splice_expr",
-            155u8 => "call_trait_witness",
-            156u8 => "capture_read",
-            157u8 => "assign_capture",
-            158u8 => "index",
-            159u8 => "assign_index",
-            160u8 => "assign_field",
-            161u8 => "error_propagate",
-            162u8 => "error_elim",
-            163u8 => "effect_propagate",
-            164u8 => "take_view",
-            165u8 => "residual_comptime",
-            166u8 => "inline_control",
-            167u8 => "async_effect",
-            168u8 => "effect_using",
-            169u8 => "field_offset_of",
-            _ => "unknown",
+            .local => "local",
+            .function => "function",
+            .type_value => "type_value",
+            .comptime_value => "comptime_value",
+            .staged_value => "staged_value",
+            .optional_present => "optional_present",
+            .optional_absent => "optional_absent",
+
+            .error_convert => "error_convert",
+            .effect_resume => "effect_resume",
+            .effect_computation => "effect_computation",
+            .effect_run => "effect_run",
+            .effect_request => "effect_request",
+            .effect_handle => "effect_handle",
+
+            .block => "block",
+            .call_prep => "call_prep",
+            .let_op => "let",
+            .let_pattern => "let_pattern",
+            .assign_local => "assign_local",
+            .assign_place => "assign_place",
+            .if_op => "if",
+            .match_op => "match",
+            .loop_op => "loop",
+            .break_op => "break",
+            .continue_op => "continue",
+            .return_op => "return",
+            .discard_op => "discard",
+            .unsafe_scope => "unsafe_scope",
+
+            .call => "call",
+            .call_simple => "call_simple",
+            .intrinsic_op => "intrinsic",
+            .dyn_cast => "dyn_cast",
+            .dyn_call => "dyn_call",
+
+            .tuple => "tuple",
+            .array => "array",
+            .type_list => "type_list",
+            .record => "record",
+            .anon_record => "anon_record",
+            .object => "object",
+            .variant_unit => "variant_unit",
+            .variant_op => "variant",
+            .field => "field",
+            .anon_field => "anon_field",
+            .named_field => "named_field",
+            .closure => "closure",
+
+            .function_instance => "function_instance",
+            .trait_method => "trait_method",
+            .associated_value => "associated_value",
+            .comptime_fn_instance => "comptime_fn_instance",
+            .planned_fn_instance => "planned_fn_instance",
+            .build_metadata => "build_metadata",
+
+            .int_neg => "int_neg",
+            .int_add => "int_add",
+            .int_sub => "int_sub",
+            .int_mul => "int_mul",
+            .int_div_trunc => "int_div_trunc",
+            .int_rem_trunc => "int_rem_trunc",
+            .int_eq => "int_eq",
+            .int_ne => "int_ne",
+            .int_lt => "int_lt",
+            .int_le => "int_le",
+            .int_gt => "int_gt",
+            .int_ge => "int_ge",
+
+            .float_neg => "float_neg",
+            .float_add => "float_add",
+            .float_sub => "float_sub",
+            .float_mul => "float_mul",
+            .float_div => "float_div",
+            .float_rem => "float_rem",
+            .scalar_eq => "scalar_eq",
+            .template_eq => "template_eq",
+            .scalar_le => "scalar_le",
+            .scalar_lt => "scalar_lt",
+            .scalar_gt => "scalar_gt",
+            .scalar_ge => "scalar_ge",
+            .bit_eq => "bit_eq",
+
+            .not_op => "not",
+            .and_op => "and",
+            .or_op => "or",
+            .unary_conv => "unary_conv",
+            .bit_index => "bit_index",
+            .bit_concat => "bit_concat",
+            .bit_slice => "bit_slice",
+            .bit_slice_wide => "bit_slice_wide",
+            .bit_window => "bit_window",
+            .bit_assign => "bit_assign",
+            .bit_update => "bit_update",
+            .bit_write_ptr => "bit_write_ptr",
+
+            .address_of => "address_of",
+            .const_address => "const_address",
+            .static_address => "static_address",
+            .read_ptr => "read_ptr",
+            .write_ptr => "write_ptr",
+            .ptr_field => "ptr_field",
+            .ptr_anon_field => "ptr_anon_field",
+
+            .type_unary => "type_unary",
+            .trait_object_type => "trait_object_type",
+            .closure_type => "closure_type",
+            .function_type => "function_type",
+            .function_result_type => "function_result_type",
+            .nominal_type => "nominal_type",
+            .with_type_inputs => "with_type_inputs",
+            .check_type_alias => "check_type_alias",
+            .normal_form_type => "normal_form_type",
+            .apply_normal_form => "apply_normal_form",
+            .type_equal => "type_equal",
+            .reflect_unary => "reflect_unary",
+            .implicit_query => "implicit_query",
+
+            .enum_structure => "enum_structure",
+            .type_kind => "type_kind",
+            .type_qualified => "type_qualified",
+            .type_layout => "type_layout",
+            .object_edit => "object_edit",
+            .object_query => "object_query",
+            .text_query => "text_query",
+            .type_list_index => "type_list_index",
+            .list_concat => "list_concat",
+            .tuple_append => "tuple_append",
+
+            .type_has_field => "type_has_field",
+            .type_field_type => "type_field_type",
+            .struct_field_type => "struct_field_type",
+            .field_ptr => "field_ptr",
+            .field_value => "field_value",
+            .construct_struct => "construct_struct",
+            .construct_enum => "construct_enum",
+            .variant_field_type => "variant_field_type",
+            .comptime_field_entry => "comptime_field_entry",
+            .enum_variant_field_ptr => "enum_variant_field_ptr",
+
+            .compile_error => "compile_error",
+            .emit_diagnostic => "emit_diagnostic",
+            .build_nominal => "build_nominal",
+            .publish_local_def => "publish_local_def",
+
+            .predicate_op => "predicate",
+            .mem_spec_nullary => "mem_spec_nullary",
+            .mem_spec_unary => "mem_spec_unary",
+            .mem_ref_cell_view => "mem_ref_cell_view",
+            .mem_view_union => "mem_view_union",
+            .mem_effect_atomic => "mem_effect_atomic",
+            .mem_effect_join => "mem_effect_join",
+            .mem_separated => "mem_separated",
+            .assert_reachability => "assert_reachability",
+            .quote_expr => "quote_expr",
+            .splice_expr => "splice_expr",
+            .call_trait_witness => "call_trait_witness",
+
+            .capture_read => "capture_read",
+            .assign_capture => "assign_capture",
+            .index => "index",
+            .assign_index => "assign_index",
+            .assign_field => "assign_field",
+            .error_propagate => "error_propagate",
+            .error_elim => "error_elim",
+            .effect_propagate => "effect_propagate",
+            .take_view => "take_view",
+            .residual_comptime => "residual_comptime",
+            .inline_control => "inline_control",
+            .async_effect => "async_effect",
+            .effect_using => "effect_using",
+            .field_offset_of => "field_offset_of",
         }
     }
 }
 
 impl RawPatOp {
-    pub const WILD: Self = Self { raw: 0x00u8 }
-    pub const UNIT: Self = Self { raw: 0x01u8 }
-    pub const OPTIONAL_ABSENT: Self = Self { raw: 0x02u8 }
-    pub const OPTIONAL_PRESENT: Self = Self { raw: 0x03u8 }
-    pub const BINDING: Self = Self { raw: 0x04u8 }
-    pub const OBSERVE: Self = Self { raw: 0x05u8 }
-    pub const ERROR_RESULT: Self = Self { raw: 0x06u8 }
-    pub const LIT_INLINE: Self = Self { raw: 0x07u8 }
-    pub const LIT_TERM: Self = Self { raw: 0x08u8 }
-    pub const LIT_PENDING: Self = Self { raw: 0x09u8 }
-    pub const VARIANT_UNIT: Self = Self { raw: 0x0Au8 }
-    pub const VARIANT: Self = Self { raw: 0x0Bu8 }
-    pub const RECORD: Self = Self { raw: 0x0Cu8 }
-    pub const ANON_RECORD: Self = Self { raw: 0x0Du8 }
-    pub const TUPLE: Self = Self { raw: 0x0Eu8 }
-    pub const TYPE_TUPLE: Self = Self { raw: 0x0Fu8 }
-    pub const NOMINAL_TYPE: Self = Self { raw: 0x10u8 }
-    pub const NORMAL_FORM: Self = Self { raw: 0x11u8 }
-    pub const OR: Self = Self { raw: 0x12u8 }
-    pub const GUARD: Self = Self { raw: 0x13u8 }
-    pub const THEN: Self = Self { raw: 0x14u8 }
-    pub const REMAP: Self = Self { raw: 0x15u8 }
-    pub const CODE_EVIDENCE: Self = Self { raw: 0x16u8 }
+    pub pure fn code(self) -> u8 = self'bitvec.as(u8);
 
-    pub fn name(self) -> str {
-        self.raw match {
-            0u8 => "wild",
-            1u8 => "unit",
-            2u8 => "optional_absent",
-            3u8 => "optional_present",
-            4u8 => "binding",
-            5u8 => "observe",
-            6u8 => "error_result",
-            7u8 => "lit_inline",
-            8u8 => "lit_term",
-            9u8 => "lit_pending",
-            10u8 => "variant_unit",
-            11u8 => "variant",
-            12u8 => "record",
-            13u8 => "anon_record",
-            14u8 => "tuple",
-            15u8 => "type_tuple",
-            16u8 => "nominal_type",
-            17u8 => "normal_form",
-            18u8 => "or",
-            19u8 => "guard",
-            20u8 => "then",
-            21u8 => "remap",
-            22u8 => "code_evidence",
-            _ => "unknown",
+    pub pure fn name(self) -> str {
+        self match {
+            .wild => "wild",
+            .unit => "unit",
+            .optional_absent => "optional_absent",
+            .optional_present => "optional_present",
+            .binding => "binding",
+            .observe => "observe",
+            .error_result => "error_result",
+            .lit_inline => "lit_inline",
+            .lit_term => "lit_term",
+            .lit_pending => "lit_pending",
+            .variant_unit => "variant_unit",
+            .variant_op => "variant",
+            .record => "record",
+            .anon_record => "anon_record",
+            .tuple => "tuple",
+            .type_tuple => "type_tuple",
+            .nominal_type => "nominal_type",
+            .normal_form => "normal_form",
+            .or_op => "or",
+            .guard => "guard",
+            .then_op => "then",
+            .remap => "remap",
+            .code_evidence => "code_evidence",
         }
     }
 }

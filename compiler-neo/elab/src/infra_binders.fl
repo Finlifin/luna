@@ -36,7 +36,7 @@ impl:binders Binder {
         return error ElabErr.InvalidType while node.name.is_some();
         let inner = self.receiver()!;
         if has(node.flags, 512u16) {
-            self.fc.*.pool.alloc_term(RawTermTag.POINTER, inner.raw_u32())
+            self.fc.*.pool.alloc_term(RawTermTag.pointer, inner.raw_u32())
         } else {
             inner
         }
@@ -152,26 +152,26 @@ impl:binders Binder {
             }
         }
 
-        var sig = pool.intern(RawTermTag.FUNCTION, 0u32, words.as_slice());
+        var sig = pool.intern(RawTermTag.function, 0u32, words.as_slice());
         if flags.is_comptime {
-            sig = pool.alloc_term(RawTermTag.COMPTIME_FUNCTION, sig.raw_u32());
+            sig = pool.alloc_term(RawTermTag.comptime_function, sig.raw_u32());
         }
 
         if flags.is_unsafe {
-            sig = pool.alloc_term(RawTermTag.UNSAFE_FUNCTION, sig.raw_u32());
+            sig = pool.alloc_term(RawTermTag.unsafe_function, sig.raw_u32());
         }
 
         if flags.is_pure {
-            sig = pool.alloc_term(RawTermTag.PURE_FUNCTION, sig.raw_u32());
+            sig = pool.alloc_term(RawTermTag.pure_function, sig.raw_u32());
         }
 
         if nf {
             if collector is slot? do {
                 let wrapper = [sig.raw_u32(), slot];
 
-                return pool.intern(RawTermTag.NF_FUNCTION_COLLECTED, 0u32, wrapper.as_slice());
+                return pool.intern(RawTermTag.nf_function_collected, 0u32, wrapper.as_slice());
             }
-            sig = pool.alloc_term(RawTermTag.NF_FUNCTION, sig.raw_u32());
+            sig = pool.alloc_term(RawTermTag.nf_function, sig.raw_u32());
         }
         sig
     }
@@ -179,12 +179,12 @@ impl:binders Binder {
     fn expand(*self, value: TermId, out: *Vec<TermId>) -> !ElabErr void {
         let pool = self.fc.*.pool;
         let tag = pool.tag_of(value);
-        return error ElabErr.InvalidType while tag != RawTermTag.VAL_NOMINAL
-            and tag != RawTermTag.VAL_LIST_CONCAT;
-        let start = (tag == RawTermTag.VAL_NOMINAL).select(3usize, 2usize);
+        return error ElabErr.InvalidType while tag != RawTermTag.val_nominal
+            and tag != RawTermTag.val_list_concat;
+        let start = (tag == RawTermTag.val_nominal).select(3usize, 2usize);
         for i in start..pool.extra_slice(value).len_usize() {
             let child = TermId.from_raw(pool.extra_word(value, i).unwrap()).unwrap();
-            if tag == RawTermTag.VAL_LIST_CONCAT {
+            if tag == RawTermTag.val_list_concat {
                 self.expand(child, out)!;
             } else {
                 out.push(child);
@@ -194,7 +194,7 @@ impl:binders Binder {
 
     fn address_carrier(*self, id: HirNodeId, value: TermId) -> !ElabErr ?TermId {
         let fc = self.fc.*;
-        return null while fc.pool.tag_of(value) != RawTermTag.RUNTIME_GLOBAL;
+        return null while fc.pool.tag_of(value) != RawTermTag.runtime_global;
         let hir = self.input.hir.*;
         let .expr(e) = hir.element(id).unwrap() else { return null; }
         return null while hir.expr_tag(e) != .refer;
@@ -213,7 +213,7 @@ impl:binders Binder {
                     .ok_or(ElabErr.UnresolvedMandatoryObligation)!;
             declaration.ref.resolve(annotation)!
         }
-        fc.pool.alloc_term(RawTermTag.POINTER, pointee.raw_u32())
+        fc.pool.alloc_term(RawTermTag.pointer, pointee.raw_u32())
     }
 
     fn actuals(
@@ -367,7 +367,7 @@ impl:binders Binder {
                             at += 1usize;
                         }
 
-                        fc.pool.intern(RawTermTag.VAL_NOMINAL, 0u32, words.as_slice())
+                        fc.pool.intern(RawTermTag.val_nominal, 0u32, words.as_slice())
                     },
                     not has(parameter.flags, 128u16) and at < args.len() => {
                         address = address_at(addresses, false, at);
@@ -390,7 +390,7 @@ impl:binders Binder {
                 return error ElabErr.InvalidType while fc.pool.sort(actual) != .runtime_val;
 
                 if self.runtime_scope.* is live? do {
-                    if fc.pool.tag_of(actual) == RawTermTag.HOLE {
+                    if fc.pool.tag_of(actual) == RawTermTag.hole {
                         let ordinal = fc.pool.data_of(actual)'bitvec[0..16].as(usize);
                         address = live.carriers.get(ordinal).ok_or(ElabErr.InvalidType)!;
                     }
@@ -398,7 +398,7 @@ impl:binders Binder {
 
                 if address is carrier? do {
                     let formal = fc.pool.subst_term(binder.parameter(edge)!, substitutions.as_slice()).core;
-                    let raw = if fc.pool.tag_of(formal) == RawTermTag.LIFT {
+                    let raw = if fc.pool.tag_of(formal) == RawTermTag.lift_op {
                         TermId.from_raw(fc.pool.data_of(formal)).unwrap()
                     } else {
                         formal
@@ -430,7 +430,7 @@ impl:binders Binder {
 
         var values = Vec<TypeRef>.new();
         var substitutions = Vec<TypeRef>.new();
-        var tag = RawTermTag.NORMAL_FORM_TYPE;
+        var tag = RawTermTag.normal_form_type;
 
         if input.for_decl(decl) is scope? do {
             let entry = scope.owner(decl).unwrap();
@@ -438,7 +438,7 @@ impl:binders Binder {
             let nominal = entry.item_tag matches .struct_def or .enum_def or .union_def or .newtype_def;
 
             if nominal {
-                tag = RawTermTag.NOMINAL;
+                tag = RawTermTag.nominal;
             }
 
             -- A const binding can supply a typed callable declaration
@@ -488,8 +488,8 @@ impl:binders Binder {
                 return error ElabErr.InvalidType while values.len() != substitutions.len();
                 return fc
                     .pool
-                    .alloc_term(RawTermTag.VAL_FN_NULLARY, decl.raw_u32()) while values.is_empty();
-                tag = RawTermTag.VAL_FN;
+                    .alloc_term(RawTermTag.val_fn_nullary, decl.raw_u32()) while values.is_empty();
+                tag = RawTermTag.val_fn;
             }
 
             if entry.item_tag == .typealias_def {
@@ -504,8 +504,8 @@ impl:binders Binder {
 
             let header = self.named(decl)!;
             let head_tag = fc.pool.tag_of(header);
-            if head_tag == RawTermTag.NOMINAL or head_tag == RawTermTag.NOMINAL_NULLARY {
-                tag = RawTermTag.NOMINAL;
+            if head_tag == RawTermTag.nominal or head_tag == RawTermTag.nominal_nullary {
+                tag = RawTermTag.nominal;
             }
 
             for i in 0usize..args.len() {

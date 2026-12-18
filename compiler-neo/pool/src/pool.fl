@@ -238,7 +238,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
 
     fn word_role(*self, id: TermId, r: Info, index: usize) -> Word {
         return .scalar while index >= r.len.as(usize);
-        if r.tag == RawTermTag.VAL_RECORD {
+        if r.tag == RawTermTag.val_record {
             return encoding
                 .record_role(
                     index,
@@ -246,7 +246,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
                     self.read_word(id, r, index, .scalar).unwrap(),
                 );
         }
-        if r.tag == RawTermTag.EFFECT_QUALIFIED {
+        if r.tag == RawTermTag.effect_qualified {
             var fields = Roles { tag: r.tag }
             for i in 0usize..=index {
                 let kind = fields.step(i, self.read_word(id, r, i, .scalar).unwrap());
@@ -350,7 +350,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
 
     fn hash_key(*self, tag: RawTermTag, data: u32, words: Slice<u32>) -> u64 {
         var hash = StableHasher.new();
-        hash.write_u8(tag.raw);
+        hash.write_u8(tag.code());
         hash.write_u64(words.len().as(u64));
         if words.is_empty() {
             if data_is_term(tag) {
@@ -439,11 +439,11 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
 
     pub fn try_application(*self, tag: RawTermTag, head: DeclId, args: Slice<TermId>) -> !AllocErr TermId {
         if args.is_empty() {
-            if tag == RawTermTag.NOMINAL {
-                return self.try_alloc_term(RawTermTag.NOMINAL_NULLARY, head.raw_u32());
+            if tag == RawTermTag.nominal {
+                return self.try_alloc_term(RawTermTag.nominal_nullary, head.raw_u32());
             }
-            if tag == RawTermTag.TRAIT_OBJECT {
-                return self.try_alloc_term(RawTermTag.TRAIT_OBJECT_NULLARY, head.raw_u32());
+            if tag == RawTermTag.trait_object {
+                return self.try_alloc_term(RawTermTag.trait_object_nullary, head.raw_u32());
             }
         }
         let mut_words = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(args.len() + 2usize)!;

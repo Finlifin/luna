@@ -106,8 +106,8 @@ impl Graph<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 .unsupported() while id == TermId.TY_MEMORY_VIEW
                 or id == TermId.TY_MEMORY_EFFECT
                 or id == TermId.TY_REACHABILITY
-                or tag == RawTermTag.VAL_STORE_HANDLE
-                or (tag == RawTermTag.REACHABILITY_QUALIFIED and n == 3usize);
+                or tag == RawTermTag.val_store_handle
+                or (tag == RawTermTag.refinement and n == 3usize);
             if data_is_term(tag) {
                 return false while not self.add(TermId.from_raw(pool.data_of(id)).unwrap());
             }
@@ -204,8 +204,56 @@ impl Graph<A, alloc> where A :- Allocator, quote alloc: lift *A {
 -- Free constructors are injective without unfolding any normal form.
 -- Projection, inference and deferred-call heads carry no such axiom.
 fn constructor(tag: RawTermTag) -> bool {
-    tag.raw match {
-        0u8..=19u8 or 21u8..=26u8 or 29u8 or 42u8 or 45u8..=57u8 or 59u8 or 60u8 or 62u8..=67u8 => true,
+    tag match {
+        .primitive
+        or .primitive_bitvec
+        or .domain_marker
+        or .optional
+        or .pointer
+        or .lift_op
+        or .comptime_function
+        or .unsafe_function
+        or .pure_function
+        or .nf_function
+        or .nf_function_collected
+        or .nominal_nullary
+        or .nominal
+        or .trait_object_nullary
+        or .trait_object
+        or .normal_form_type
+        or .normal_form_value
+        or .normal_form_runtime
+        or .function
+        or .error_qualified
+        or .effect_qualified
+        or .contextual_closure
+        or .closure_qualified
+        or .closure_context_value
+        or .error_row
+        or .record
+        or .effect_row
+        or .runtime_global
+        or .val_unit
+        or .val_bool
+        or .val_char
+        or .val_f16
+        or .val_bf16
+        or .val_f32
+        or .val_f64
+        or .val_int
+        or .val_int_big
+        or .val_decimal
+        or .val_bitvec
+        or .val_str
+        or .val_symbol
+        or .val_record
+        or .val_nominal
+        or .val_opt_none
+        or .val_opt_some
+        or .val_err_success
+        or .val_err_label
+        or .val_fn_nullary
+        or .val_fn => true,
         _ => false,
     }
 }

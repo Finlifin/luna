@@ -251,7 +251,7 @@ impl AssocScope {
         let pool = fc.pool;
         let tag = pool.tag_of(term);
 
-        if tag == luna_pool.RawTermTag.ASSOCIATED_TYPE {
+        if tag == luna_pool.RawTermTag.associated_type {
             let id = DeclId.new(pool.extra_word(term, 1usize).unwrap()).ok_or(ElabErr.InvalidDeclaration)!;
             if self.equations.get(id) is equation? do {
                 if term == pool.try_lift_under_binders(equation.projection, frames).unwrap() {
@@ -273,7 +273,7 @@ impl AssocScope {
             return self.visit(fc, unit, child, frames, depth + 1u32);
         }
 
-        let level = frames + (tag == luna_pool.RawTermTag.FUNCTION).select(1u32, 0u32);
+        let level = frames + (tag == luna_pool.RawTermTag.function).select(1u32, 0u32);
         for i in 0usize..pool.extra_slice(term).len_usize() {
             continue while not pool.extra_is_term(term, i);
 
@@ -297,8 +297,8 @@ fn collect_family_calls(
     unit.budgets.spend(1u64)!;
     let pool = b.fc.*.pool;
     let tag = pool.tag_of(term);
-    return while tag == luna_pool.RawTermTag.FUNCTION;
-    if tag == luna_pool.RawTermTag.ASSOCIATED_TYPE_CALL {
+    return while tag == luna_pool.RawTermTag.function;
+    if tag == luna_pool.RawTermTag.associated_type_call {
         if infra_impls.family_result(b, term)! is result? do {
             out.push(AssocEquation { projection: term, value: result });
         }
@@ -331,12 +331,12 @@ fn bind_associated(b: *Binder, unit: *UnitElab<>) -> !ElabErr void {
         continue while item.item_tag != .assoc_decl;
         let projection? = b.self_projection(item.name)! else { continue; }
 
-        if fc.pool.tag_of(projection) == luna_pool.RawTermTag.ASSOCIATED_VALUE {
+        if fc.pool.tag_of(projection) == luna_pool.RawTermTag.associated_value {
             families = true;
             continue;
         }
 
-        continue while fc.pool.tag_of(projection) != luna_pool.RawTermTag.ASSOCIATED_TYPE;
+        continue while fc.pool.tag_of(projection) != luna_pool.RawTermTag.associated_type;
         let value = infra_impls.implementation_value(b, item.name)!.ok_or(ElabErr.InvalidDeclaration)!;
         return error ElabErr.InvalidType while fc.pool.sort(value) != .ty;
 
@@ -520,32 +520,32 @@ fn explicit_cell(
         if role == .deref {
             let pointer = state.check(state.child(state.node(target), 0usize)!, null)!;
             return error ElabErr.TypeMismatch while fc.pool.tag_of(state.value_type(pointer).core)
-                != luna_pool.RawTermTag.POINTER;
-            return state.emit(row, RawOp.MEM_REF_CELL_VIEW, pack2(pointer.raw_u32(), u32.MAX), m);
+                != luna_pool.RawTermTag.pointer;
+            return state.emit(row, RawOp.mem_ref_cell_view, pack2(pointer.raw_u32(), u32.MAX), m);
         }
 
         if static_cell(state, target) is decl? do {
             let value = state.signature(decl)!;
-            let pointer = fc.pool.alloc_term(luna_pool.RawTermTag.POINTER, value.raw_u32());
+            let pointer = fc.pool.alloc_term(luna_pool.RawTermTag.pointer, value.raw_u32());
             let storage =
-                state.emit(state.node(target), RawOp.STATIC_ADDRESS, decl.raw_u32().as(u64), ty(pointer));
-            return state.emit(row, RawOp.MEM_SPEC_UNARY, pack_sub(0u8, storage.raw_u32()), m);
+                state.emit(state.node(target), RawOp.static_address, decl.raw_u32().as(u64), ty(pointer));
+            return state.emit(row, RawOp.mem_spec_unary, pack_sub(0u8, storage.raw_u32()), m);
         }
 
         let place = state.check(target, null)!;
-        return state.emit(row, RawOp.MEM_SPEC_UNARY, pack_sub(0u8, place.raw_u32()), m);
+        return state.emit(row, RawOp.mem_spec_unary, pack_sub(0u8, place.raw_u32()), m);
     }
 
     return error ElabErr.InvalidType while take.kind != .take_ref_cell;
     let p = spec_views.referent(state, row, state.check(target, null)!)!;
     return error ElabErr.InvalidType while fc.pool.tag_of(state.value_type(p).core)
-        != luna_pool.RawTermTag.POINTER;
+        != luna_pool.RawTermTag.pointer;
     var at = u32.MAX;
 
     if row.children.len == 2u32 {
         at = state.check(state.child(row, 1usize)!, ty(TermId.TY_USIZE))!.raw_u32();
     }
-    state.emit(row, RawOp.MEM_REF_CELL_VIEW, pack2(p.raw_u32(), at), m)
+    state.emit(row, RawOp.mem_ref_cell_view, pack2(p.raw_u32(), at), m)
 }
 
 fn predicate_view(
@@ -559,7 +559,7 @@ fn predicate_view(
     if state.kind(id) == .binary and op<fc>(state.input.*, id) == "and" {
         let left = predicate_view(state, state.child(n, 0usize)!, depth + 1u32)!;
         let right = predicate_view(state, state.child(n, 1usize)!, depth + 1u32)!;
-        return state.emit(n, RawOp.AND, pack2(left.raw_u32(), right.raw_u32()), expected);
+        return state.emit(n, RawOp.and_op, pack2(left.raw_u32(), right.raw_u32()), expected);
     }
     return state.check(id, expected) while state.kind(id) != .call;
     let head = state.child(n, 0usize)!;
@@ -567,7 +567,7 @@ fn predicate_view(
     return error ElabErr.InvalidCall while n.children.len != 3u32;
     let left = view(state, state.child(n, 1usize)!)!;
     let right = view(state, state.child(n, 2usize)!)!;
-    state.emit(n, RawOp.MEM_SEPARATED, pack2(left.raw_u32(), right.raw_u32()), expected)
+    state.emit(n, RawOp.mem_separated, pack2(left.raw_u32(), right.raw_u32()), expected)
 }
 
 fn view(
@@ -588,7 +588,7 @@ fn view(
             "external" => 5u32,
             _ => return error ElabErr.InvalidExpression,
         }
-        return state.emit(row, RawOp.MEM_SPEC_NULLARY, pack_sub(0u8, root), m);
+        return state.emit(row, RawOp.mem_spec_nullary, pack_sub(0u8, root), m);
     }
     spec_views.referent(state, row, state.check(id, m)!)!
 }
@@ -606,7 +606,7 @@ fn atomic_effect(
         .*
         .body
         .packet_expr(
-            RawOp.MEM_EFFECT_ATOMIC,
+            RawOp.mem_effect_atomic,
             .word(kind),
             operands.as_slice(),
             ty(TermId.TY_MEMORY_EFFECT),
@@ -629,7 +629,7 @@ fn effect_word(
         let a = effect_word(state, state.child(n, 0usize)!, depth + 1u32)!;
         let b = effect_word(state, state.child(n, 1usize)!, depth + 1u32)!;
 
-        return state.emit(n, RawOp.MEM_EFFECT_JOIN, pack2(a.raw_u32(), b.raw_u32()), result);
+        return state.emit(n, RawOp.mem_effect_join, pack2(a.raw_u32(), b.raw_u32()), result);
     }
     return state.check(id, result) while state.kind(id) != .call;
 
@@ -676,7 +676,7 @@ fn effect_word(
             .*
             .body
             .packet_expr(
-                RawOp.MEM_VIEW_UNION,
+                RawOp.mem_view_union,
                 .word(count.as(u32)),
                 views.as_slice(),
                 ty(TermId.TY_MEMORY_VIEW),
@@ -689,7 +689,7 @@ fn effect_word(
     let start = atomic_effect(state, id, kind, merged.raw_u32(), u32.MAX)!;
     return start while name != "modify";
     let write = atomic_effect(state, id, 1u32, merged.raw_u32(), u32.MAX)!;
-    state.emit(n, RawOp.MEM_EFFECT_JOIN, pack2(start.raw_u32(), write.raw_u32()), result)
+    state.emit(n, RawOp.mem_effect_join, pack2(start.raw_u32(), write.raw_u32()), result)
 }
 
 fn lower(
@@ -770,8 +770,8 @@ test pointee_cell_only_observes_the_address {
         expr_tests
             .program("struct Slot {} fn replace(p:*Slot) where outcomes kill(p.*'cell) {}", code.ref)
             .unwrap();
-    std.panic.assert(expr_tests.contains(body.ref, RawOp.MEM_REF_CELL_VIEW));
-    std.panic.assert(not expr_tests.contains(body.ref, RawOp.READ_PTR));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.mem_ref_cell_view));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.read_ptr));
     let bad = expr_tests.program("fn invalid(p:u32) where outcomes kill(p.*'cell) {}", code.ref);
     std.panic.assert(bad matches error ElabErr.TypeMismatch);
 }
@@ -788,9 +788,9 @@ test memory_contracts_preserve_explicit_cells_and_separation {
             .unwrap();
     std.panic.assert_eq(body.contracts.requires_exprs.len, 1u32);
     std.panic.assert_eq(body.contracts.outcomes_exprs.len, 1u32);
-    std.panic.assert(expr_tests.contains(body.ref, RawOp.MEM_SPEC_UNARY));
-    std.panic.assert(expr_tests.contains(body.ref, RawOp.MEM_REF_CELL_VIEW));
-    std.panic.assert(expr_tests.contains(body.ref, RawOp.MEM_SEPARATED));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.mem_spec_unary));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.mem_ref_cell_view));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.mem_separated));
     let bad = expr_tests.program("fn invalid(p:u32) where outcomes read(p'refcell) {}", code.ref);
     std.panic.assert(bad matches error ElabErr.InvalidType);
 }
@@ -805,8 +805,8 @@ test user_function_named_separated_remains_an_ordinary_call {
                 code.ref,
             )
             .unwrap();
-    std.panic.assert(not expr_tests.contains(body.ref, RawOp.MEM_SEPARATED));
-    std.panic.assert(expr_tests.contains(body.ref, RawOp.CALL_SIMPLE));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.mem_separated));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.call_simple));
 }
 
 test static_cell_retains_declaration_identity_and_respects_shadowing {
@@ -818,7 +818,7 @@ test static_cell_retains_declaration_identity_and_respects_shadowing {
                 code.ref,
             )
             .unwrap();
-    std.panic.assert(expr_tests.contains(body.ref, RawOp.STATIC_ADDRESS));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.static_address));
     let shadow =
         expr_tests
             .program(
@@ -826,7 +826,7 @@ test static_cell_retains_declaration_identity_and_respects_shadowing {
                 code.ref,
             )
             .unwrap();
-    std.panic.assert(not expr_tests.contains(shadow.ref, RawOp.STATIC_ADDRESS));
+    std.panic.assert(not expr_tests.contains(shadow.ref, RawOp.static_address));
 }
 
 test associated_equalities_are_not_runtime_field_predicates {
@@ -899,13 +899,13 @@ fn check_branch(
     let body = state.unit.*.body.body;
     let view = luna_body_ir.BodyExprView<.body = body> { id: condition }
     if view is .arithmetic(.unary { op, value }) do {
-        if op == RawOp.NOT {
+        if op == RawOp.not_op {
             return check_branch(state, value, not truth, item, want);
         }
     }
 
     if view is .reflection(.query { op, selector, operand }) do {
-        if truth and op == RawOp.TYPE_KIND and selector.as(u32) + 16u32 == type_members.PRODUCT {
+        if truth and op == RawOp.type_kind and selector.as(u32) + 16u32 == type_members.PRODUCT {
             let t? = compared_type(state, operand) else { return state.check(item, want); }
             let depth = state.tuple_domains.len();
             state.tuple_domains.push(t);
@@ -917,7 +917,7 @@ fn check_branch(
     }
 
     let .type_op(.binary { op, left, right }) = view else { return state.check(item, want); }
-    return state.check(item, want) while op != RawOp.TYPE_EQUAL;
+    return state.check(item, want) while op != RawOp.type_equal;
     let a? = compared_type(state, left) else { return state.check(item, want); }
     let b? = compared_type(state, right) else { return state.check(item, want); }
     let mark = state.unit.*.ptc.checkpoint();
@@ -1018,15 +1018,15 @@ test memory_protocol_uses_the_resolved_definition_through_import_aliases {
     let body = expr_tests.program(source, code.ref, .builtin_protocols = true)! {
         err => std.panic.panic("source {} {}", code, err'tag_name),
     }
-    std.panic.assert(expr_tests.contains(body.ref, RawOp.MEM_EFFECT_ATOMIC));
-    std.panic.assert(expr_tests.contains(body.ref, RawOp.MEM_SEPARATED));
-    std.panic.assert(expr_tests.contains(body.ref, RawOp.MEM_VIEW_UNION));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.mem_effect_atomic));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.mem_separated));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.mem_view_union));
     let shadow =
         "mod storage { pub spec fn ordinary(x: *u32) -> MemoryEffect; } use storage.ordinary as read; "
         "fn inspect(x:*u32) where outcomes read(x) {}";
     let other = expr_tests.program(shadow, code.ref, .builtin_protocols = true)! {
         err => std.panic.panic("shadow {} {}", code, err'tag_name),
     }
-    std.panic.assert(not expr_tests.contains(other.ref, RawOp.MEM_EFFECT_ATOMIC));
-    std.panic.assert(expr_tests.contains(other.ref, RawOp.CALL_SIMPLE));
+    std.panic.assert(not expr_tests.contains(other.ref, RawOp.mem_effect_atomic));
+    std.panic.assert(expr_tests.contains(other.ref, RawOp.call_simple));
 }

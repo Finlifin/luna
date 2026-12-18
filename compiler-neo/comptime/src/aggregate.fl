@@ -120,7 +120,7 @@ impl:aggregate Vm {
 
 impl:construction Vm {
     fn construct(*self, f: Frame, i: Inst) -> !ComptimeErr ComptimeVal {
-        let is_enum = i.op == luna_body_ir.RawOp.CONSTRUCT_ENUM.raw;
+        let is_enum = i.op == luna_body_ir.RawOp.construct_enum.code();
         let tag = if is_enum { self.index_of(self.get(f, i.x)!)! } else { u32.MAX }
         let fields = self.object(self.get(f, if is_enum { i.y } else { i.x })!)!;
         let row = self.arena.row(fields)!;
@@ -189,7 +189,7 @@ impl:construction Vm {
 
             return self.fixed_result(bits.ref, target, shape.signed);
         }
-        if pool.tag_of(target) == luna_pool.RawTermTag.PRIMITIVE_BITVEC {
+        if pool.tag_of(target) == luna_pool.RawTermTag.primitive_bitvec {
             return error ComptimeErr.InvalidValue while width != pool.data_of(target).as(usize);
 
             return source;
@@ -217,7 +217,7 @@ impl:construction Vm {
         let pool = self.pool.*;
         return v while i.ty == from;
         return error ComptimeErr.PhaseMismatch while pool.tag_of(i.ty)
-            != luna_pool.RawTermTag.PRIMITIVE_BITVEC;
+            != luna_pool.RawTermTag.primitive_bitvec;
         let width = pool.data_of(i.ty).as(usize);
 
         if pool.integer_shape(from) is shape? do {

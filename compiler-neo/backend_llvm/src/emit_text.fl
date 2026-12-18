@@ -100,38 +100,38 @@ test string_intrinsics_guard_utf8_boundaries_and_out_of_range_loads {
     info.intrinsics.push(CodegenIntrinsic { family: family, variant: 3u32, operation: .str_byte_length });
     for i in 0usize..4usize {
         var u = emit_data.test_unit(pool.ref);
-        let text = u.append(RawIirOp.LIT_STR, key.raw_u32().as(u64), text_id, env, span);
-        let index = u.append(RawIirOp.LIT_U64, if i == 0usize { 0u64 } else { 2u64 }, wide, env, span);
+        let text = u.append(RawIirOp.lit_str, key.raw_u32().as(u64), text_id, env, span);
+        let index = u.append(RawIirOp.lit_u64, if i == 0usize { 0u64 } else { 2u64 }, wide, env, span);
         let size_inputs = [text];
         let length_op = [1u32, 3u32, IntrinsicOperation.str_byte_length.code(), 0u32];
         let size_data = u.encode(size_inputs.as_slice(), length_op.as_slice());
-        let size = u.append(RawIirOp.INTRINSIC, size_data, wide, env, span);
+        let size = u.append(RawIirOp.intrinsic_op, size_data, wide, env, span);
         let slice = i > 1usize;
         let payload = if slice { TermId.TY_STR } else { TermId.TY_U8 }
         let opt =
-            TypeId.from_term(pool.ref, pool.alloc_term(RawTermTag.OPTIONAL, payload.raw_u32())).unwrap();
+            TypeId.from_term(pool.ref, pool.alloc_term(RawTermTag.optional, payload.raw_u32())).unwrap();
         let args = [text, if i == 1usize { size } else { index }, if i == 3usize { index } else { size }];
         let operation = if slice { IntrinsicOperation.str_slice } else { IntrinsicOperation.str_byte }
         let aux = [1u32, slice.select(2u32, 1u32), operation.code(), 0u32];
         let data =
             u.encode(args.as_slice().slice(0usize, slice.select(3usize, 2usize)).unwrap(), aux.as_slice());
-        let read = u.append(RawIirOp.INTRINSIC, data, opt, env, span);
+        let read = u.append(RawIirOp.intrinsic_op, data, opt, env, span);
         let wanted = if i == 0usize {
-            let byte = u.append(RawIirOp.LIT_U64, 97u64, byte_id, env, span);
+            let byte = u.append(RawIirOp.lit_u64, 97u64, byte_id, env, span);
             let field = [byte];
             let present = u.encode(field.as_slice(), Slice<u32>.empty());
-            u.append(RawIirOp.OPTIONAL_PRESENT, present, opt, env, span)
+            u.append(RawIirOp.optional_present, present, opt, env, span)
         } else {
-            u.append(RawIirOp.OPTIONAL_ABSENT, 0u64, opt, env, span)
+            u.append(RawIirOp.optional_absent, 0u64, opt, env, span)
         }
         let values = [read, wanted];
         let eq = [87u32, 0u32];
         let cmp = u.encode(values.as_slice(), eq.as_slice());
-        let equal = u.append(RawIirOp.SCALAR_CMP, cmp, bool_id, env, span);
+        let equal = u.append(RawIirOp.scalar_cmp, cmp, bool_id, env, span);
         let values_out = [equal];
         let conv = [6u32];
         let cast = u.encode(values_out.as_slice(), conv.as_slice());
-        u.root = u.append(RawIirOp.UNARY_CONV, cast, u.return_ty, env, span);
+        u.root = u.append(RawIirOp.unary_conv, cast, u.return_ty, env, span);
         emit_data.execute(pool.ref, u, 1i32, .info = info.ref);
     }
 }

@@ -33,9 +33,20 @@ fn lower(
 ) -> !ComptimeErr Step where A :- Allocator, quote a: lift *A {
     let op? = b.op_of(id) else { return error ComptimeErr.InvalidBody; }
     let ty? = b.ty_of(id) else { return error ComptimeErr.InvalidBody; }
-    var i = Inst { op: op.raw, dst: id.raw_u32(), ty: ty.core }
+    var i = Inst { op: op.code(), dst: id.raw_u32(), ty: ty.core }
 
-    if (op.raw >= 99u8 and op.raw <= 106u8) or op.raw == 133u8 or op.raw == 139u8 {
+    if
+        (op
+            matches .bit_write_ptr
+            or .address_of
+            or .const_address
+            or .static_address
+            or .read_ptr
+            or .write_ptr
+            or .ptr_field
+            or .ptr_anon_field)
+            or (op matches .field_ptr or .enum_variant_field_ptr)
+    {
         i.op = PHASE;
         return Step { instruction: i }
     }
@@ -250,7 +261,7 @@ fn lower_call(inst: Inst, op: RawOp, c: luna_body_ir.CallExpr) -> !ComptimeErr S
 
         .method { member, iface, subject, interface_arguments, method_arguments: _ } => {
             i.x = member.raw_u32();
-            if op == RawOp.ASSOCIATED_VALUE or op == RawOp.TRAIT_METHOD {
+            if (op matches .associated_value or .trait_method) {
                 return error ComptimeErr.PhaseMismatch while subject.has_runtime_env();
                 i.y = iface.raw_u32();
                 args = interface_arguments;
@@ -457,7 +468,7 @@ fn lower_type_op(inst: Inst, op: RawOp, t: luna_body_ir.TypeExpr) -> !ComptimeEr
         },
 
         .nominal { decl, flags, preparations, bindings, order, arguments, body } => {
-            return error ComptimeErr.UnsupportedOp while op != RawOp.NOMINAL_TYPE
+            return error ComptimeErr.UnsupportedOp while op != RawOp.nominal_type
                 or flags > 1u32
                 or body.is_some()
                 or preparations.len != 0u32
@@ -490,11 +501,11 @@ test predicate_gate_runs_at_the_statement_in_both_vm_tiers {
     for pass in 0usize..2usize {
         var b = execution_tests.builder();
         let condition =
-            b.push_expr(RawOp.LIT_BOOL, pass.as(u64), execution_tests.ty(luna_pool.TermId.TY_BOOL));
+            b.push_expr(RawOp.lit_bool, pass.as(u64), execution_tests.ty(luna_pool.TermId.TY_BOOL));
         let check =
             b
                 .push_expr(
-                    RawOp.PREDICATE,
+                    RawOp.predicate_op,
                     luna_body_ir
                         .pack_sub(luna_body_ir.PredicateRole.assumption.code(), condition.raw_u32()),
                     execution_tests.ty(luna_pool.TermId.TY_VOID),

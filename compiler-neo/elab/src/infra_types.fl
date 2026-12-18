@@ -74,7 +74,7 @@ impl:types Binder {
             let iface = infra_impls.trait_head(self, self.child(proposition, 1usize)!, args.ref)!;
 
             if args.is_empty() {
-                pool.alloc_term(RawTermTag.NOMINAL_NULLARY, iface.raw_u32())
+                pool.alloc_term(RawTermTag.nominal_nullary, iface.raw_u32())
             } else {
                 var words = Vec<u32>.new();
                 words.push(iface.raw_u32());
@@ -84,17 +84,17 @@ impl:types Binder {
                     words.push(args.get(i).unwrap().raw_u32());
                 }
 
-                pool.intern(RawTermTag.NOMINAL, 0u32, words.as_slice())
+                pool.intern(RawTermTag.nominal, 0u32, words.as_slice())
             }
         } else {
             let .test_type(axis)? = type_members.resolve(self, self.child(proposition, 0usize)!)! else {
                 return error ElabErr.Unsupported;
             }
 
-            pool.alloc_term(RawTermTag.VAL_INT, axis)
+            pool.alloc_term(RawTermTag.val_int, axis)
         }
         let parts = [base.raw_u32(), requirement.raw_u32()];
-        pool.intern(RawTermTag.REFINED, 0u32, parts.as_slice())
+        pool.intern(RawTermTag.refinement, 0u32, parts.as_slice())
     }
 
     fn resolve_node(*self, id: HirNodeId) -> !ElabErr TermId {
@@ -168,7 +168,7 @@ impl:types Binder {
                         return binding;
                     }
                 }
-                return pool.alloc_term(RawTermTag.VAL_SYMBOL, name.raw_u32()) while ty == .symbol;
+                return pool.alloc_term(RawTermTag.val_symbol, name.raw_u32()) while ty == .symbol;
 
                 -- A resolved source declaration owns its identity even
                 -- when its spelling also names a primitive in the prelude.
@@ -216,16 +216,16 @@ impl:types Binder {
                 let ctx = self.resolve(self.child(id, 0usize)!)!;
                 let sig = self.resolve(self.child(id, 1usize)!)!;
                 let words = [ctx.raw_u32(), sig.raw_u32()];
-                pool.intern(RawTermTag.CONTEXTUAL_CLOSURE, 0u32, words.as_slice())
+                pool.intern(RawTermTag.contextual_closure, 0u32, words.as_slice())
             },
 
             .ctx_expr_ty or .ctx_pat_ty => cmtt.contextual_type(self, id, ty),
             .ty_ptr or .ty_opt or .ty_lift => {
                 let inner = self.resolve(self.child(id, 0usize)!)!;
                 let tag = ty match {
-                    .ty_ptr => RawTermTag.POINTER,
-                    .ty_lift => RawTermTag.LIFT,
-                    _ => RawTermTag.OPTIONAL,
+                    .ty_ptr => RawTermTag.pointer,
+                    .ty_lift => RawTermTag.lift_op,
+                    _ => RawTermTag.optional,
                 }
 
                 pool.alloc_term(tag, inner.raw_u32())
@@ -272,17 +272,17 @@ impl:types Binder {
 
                 return pool
                     .alloc_term(
-                        RawTermTag.TRAIT_OBJECT_NULLARY,
+                        RawTermTag.trait_object_nullary,
                         pool.data_of(head),
-                    ) while tag == RawTermTag.NOMINAL_NULLARY;
-                return error ElabErr.InvalidType while tag != RawTermTag.NOMINAL;
+                    ) while tag == RawTermTag.nominal_nullary;
+                return error ElabErr.InvalidType while tag != RawTermTag.nominal;
 
                 var words = Vec<u32>.new();
                 for j in 0usize..pool.extra_slice(head).len_usize() {
                     words.push(pool.extra_word(head, j).unwrap());
                 }
 
-                pool.intern(RawTermTag.TRAIT_OBJECT, 0u32, words.as_slice())
+                pool.intern(RawTermTag.trait_object, 0u32, words.as_slice())
             },
             .ty_refined => {
                 let base = self.resolve(self.child(id, 1usize)!)!;
@@ -320,7 +320,7 @@ impl:types Binder {
 
         if not negative {
             if text == "true" or text == "false" {
-                return pool.alloc_term(RawTermTag.VAL_BOOL, (text == "true").select(1u32, 0u32));
+                return pool.alloc_term(RawTermTag.val_bool, (text == "true").select(1u32, 0u32));
             }
 
             if text.starts_with("\"") {
@@ -329,11 +329,11 @@ impl:types Binder {
                 }
 
                 let sym = fc.strings.lookup(decoded.as_str()).ok_or(ElabErr.InvalidType)!;
-                return pool.alloc_term(RawTermTag.VAL_STR, sym.raw_u32());
+                return pool.alloc_term(RawTermTag.val_str, sym.raw_u32());
             }
 
             if text.starts_with("'") {
-                return pool.alloc_term(RawTermTag.VAL_CHAR, literals.character(text)!);
+                return pool.alloc_term(RawTermTag.val_char, literals.character(text)!);
             }
         }
 
@@ -357,7 +357,7 @@ impl:types Binder {
         return literals.wide_integer(fc, value, negative) while value > bound;
         pool
             .alloc_term(
-                RawTermTag.VAL_INT,
+                RawTermTag.val_int,
                 if negative { 0u32.wrapping_sub(value.as(u32)) } else { value.as(u32) },
             )
     }
@@ -457,7 +457,7 @@ impl:types Binder {
             .impl_def or .impl_trait_def => self.subject(),
             .struct_def or .enum_def or .union_def or .newtype_def => self.nominal(self.decl.*),
             .trait_def
-            or .deriver_def => self.fc.*.pool.alloc_term(RawTermTag.RIGID_TYPE, self.decl.*.raw_u32()),
+            or .deriver_def => self.fc.*.pool.alloc_term(RawTermTag.rigid_type, self.decl.*.raw_u32()),
             _ => {
                 let id? = self.parent() else { return error ElabErr.InvalidType; }
                 var outer = self.nested(id)!;
@@ -488,9 +488,9 @@ impl:types Binder {
             let param? = self.binding(name)! else { return error ElabErr.InvalidType; }
             words.push(param.raw_u32());
         }
-        return fc.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, id.raw_u32()) while words.len() == 2usize;
+        return fc.pool.alloc_term(RawTermTag.nominal_nullary, id.raw_u32()) while words.len() == 2usize;
         words.set(1usize, words.len().as(u32) - 2u32);
-        fc.pool.intern(RawTermTag.NOMINAL, 0u32, words.as_slice())
+        fc.pool.intern(RawTermTag.nominal, 0u32, words.as_slice())
     }
 
     fn named(*self, id: DeclId) -> !ElabErr TermId {
@@ -500,7 +500,7 @@ impl:types Binder {
         -- have been evaluated by the constant provider.
         if fc.decls.source(id) is item? do {
             if item.owner.item_tag == .static_def {
-                return fc.pool.alloc_term(RawTermTag.RUNTIME_GLOBAL, id.raw_u32());
+                return fc.pool.alloc_term(RawTermTag.runtime_global, id.raw_u32());
             }
         }
 
@@ -560,7 +560,7 @@ impl:types Binder {
         row.item_tag match {
             .struct_def or .enum_def or .newtype_def or .union_def or .trait_def => other.nominal(id),
             .typealias_def => other.resolve(row.body.ok_or(ElabErr.InvalidType)!),
-            .static_def => fc.pool.alloc_term(RawTermTag.RUNTIME_GLOBAL, id.raw_u32()),
+            .static_def => fc.pool.alloc_term(RawTermTag.runtime_global, id.raw_u32()),
             _ => error ElabErr.InvalidType,
         }
     }
@@ -620,7 +620,7 @@ impl:types Binder {
         }
 
         if effects {
-            fc.pool.intern(RawTermTag.EFFECT_QUALIFIED, 0u32, words.as_slice())
+            fc.pool.intern(RawTermTag.effect_qualified, 0u32, words.as_slice())
         } else {
             fc.pool.error_result(inner, fields.as_slice())
         }
@@ -635,7 +635,7 @@ test open_clause_values_keep_their_declared_domain {
         "usize { n } } fn run() {}";
     let invalid = "pure comptime fn wrong() -> bool where n: usize { n }";
     let body = expr_tests.program(direct, code.ref).unwrap();
-    std.panic.assert(expr_tests.contains(body.ref, luna_body_ir.RawOp.COMPTIME_VALUE));
+    std.panic.assert(expr_tests.contains(body.ref, luna_body_ir.RawOp.comptime_value));
     std.panic.assert_eq(body.ty_of(body.root.unwrap()).unwrap().core, TermId.TY_USIZE);
     let _ = expr_tests.program(inherited, code.ref).unwrap();
     std.panic.assert(expr_tests.program(invalid, code.ref) matches error ElabErr.TypeMismatch);
@@ -647,6 +647,6 @@ test qualified_type_values_before_signature_publication {
     let alias = "pure comptime fn Select() -> Type { api.Item } pub mod api { pub typealias Item = u16; }";
     let record = expr_tests.generate(nominal, TermId.TY_TYPE, code.ref).unwrap();
     let scalar = expr_tests.generate(alias, TermId.TY_TYPE, code.ref).unwrap();
-    std.panic.assert(expr_tests.contains(record.ref, luna_body_ir.RawOp.TYPE_VALUE));
-    std.panic.assert(expr_tests.contains(scalar.ref, luna_body_ir.RawOp.TYPE_VALUE));
+    std.panic.assert(expr_tests.contains(record.ref, luna_body_ir.RawOp.type_value));
+    std.panic.assert(expr_tests.contains(scalar.ref, luna_body_ir.RawOp.type_value));
 }

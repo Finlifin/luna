@@ -12,14 +12,14 @@ test variadic_call_uses_one_witness_for_both_protocol_steps {
         "} } fn collect(...xs: Bag) -> u32 { 0 } fn run() -> u32 { let pair = (3u32,true); "
         "collect(1u32,...pair,false) + collect() }";
     let b = program(text, code.ref, .builtin_protocols = true).unwrap();
-    std.panic.assert(contains(b.ref, RawOp.INDEX));
-    std.panic.assert(contains(b.ref, RawOp.TUPLE));
-    std.panic.assert(contains(b.ref, RawOp.ADDRESS_OF));
+    std.panic.assert(contains(b.ref, RawOp.index));
+    std.panic.assert(contains(b.ref, RawOp.tuple));
+    std.panic.assert(contains(b.ref, RawOp.address_of));
     std.panic.assert_eq(b.witnesses_slice().len(), 2usize);
     let ops = b.ops_slice();
     var count = 0usize;
     for i in 0usize..ops.len() {
-        if ops[i].* == RawOp.CALL_TRAIT_WITNESS {
+        if ops[i].* == RawOp.call_trait_witness {
             count += 1usize;
         }
     }
@@ -52,9 +52,9 @@ test omitted_implicit_argument_runs_pass_and_splices_the_result {
         "chosen:u32) -> u32 { chosen } fn run() -> u32 { f() }";
     let b = program(text, code.ref, .builtin_protocols = true).unwrap();
     std.panic.assert_eq(b.witnesses_slice().len(), 1usize);
-    std.panic.assert(contains(b.ref, RawOp.LIT_U64));
-    std.panic.assert(not contains(b.ref, RawOp.CALL_TRAIT_WITNESS));
-    std.panic.assert(not contains(b.ref, RawOp.RECORD));
+    std.panic.assert(contains(b.ref, RawOp.lit_u64));
+    std.panic.assert(not contains(b.ref, RawOp.call_trait_witness));
+    std.panic.assert(not contains(b.ref, RawOp.record));
     let rejected = program("fn f(implicit missing:u32)->u32 { missing } fn run()->u32 { f() }", code.ref);
     std.panic.assert(rejected matches error ElabErr.InvalidCall);
 }

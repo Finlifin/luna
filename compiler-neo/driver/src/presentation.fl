@@ -105,19 +105,19 @@ fn render(fc: *Fcu<>, value: TermId, out: *String<>, depth: usize) -> !DriverErr
     let tag = fc.pool.tag_of(value);
     let data = fc.pool.data_of(value);
     when {
-        tag == RawTermTag.VAL_INT => std.fmt.format_into(out, "{}", data'bitvec.as(i32)),
-        tag == RawTermTag.VAL_INT_BIG => wide(fc, value, out),
-        tag == RawTermTag.VAL_BOOL => out.push_str(if data == 0u32 { "false" } else { "true" }),
-        tag == RawTermTag.VAL_UNIT => out.push_str("()"),
-        tag == RawTermTag.VAL_F32 => std.fmt.format_into(out, "{}", data'bitvec.as(f32)),
-        tag == RawTermTag.VAL_F64 => {
+        tag == RawTermTag.val_int => std.fmt.format_into(out, "{}", data'bitvec.as(i32)),
+        tag == RawTermTag.val_int_big => wide(fc, value, out),
+        tag == RawTermTag.val_bool => out.push_str(if data == 0u32 { "false" } else { "true" }),
+        tag == RawTermTag.val_unit => out.push_str("()"),
+        tag == RawTermTag.val_f32 => std.fmt.format_into(out, "{}", data'bitvec.as(f32)),
+        tag == RawTermTag.val_f64 => {
             let lo = fc.pool.extra_word(value, 0usize).unwrap().as(u64);
             let hi = fc.pool.extra_word(value, 1usize).unwrap().as(u64);
             let bits = hi.wrapping_shl(32u32) + lo;
             std.fmt.format_into(out, "{}", bits'bitvec.as(f64));
         },
 
-        tag == RawTermTag.VAL_STR or tag == RawTermTag.VAL_SYMBOL => {
+        (tag matches .val_str or .val_symbol) => {
             let sym = SymId.new(data).ok_or(DriverErr.CompilationFailed)!;
             let text = fc.strings.get(sym).ok_or(DriverErr.CompilationFailed)!;
             text.write_debug(out)! {
@@ -125,7 +125,7 @@ fn render(fc: *Fcu<>, value: TermId, out: *String<>, depth: usize) -> !DriverErr
             }
         },
         else => {
-            std.fmt.format_into(out, "(term {}", tag.raw);
+            std.fmt.format_into(out, "(term {}", tag.code());
 
             if data_is_term(tag) {
                 out.push_str(" ");

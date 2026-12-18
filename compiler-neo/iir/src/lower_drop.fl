@@ -35,12 +35,11 @@ fn drop_member(fc: *Fcu<>, owner: TypeRef, index: u32) -> ?TypeRef {
     let pool = fc.pool;
     let tag = pool.tag_of(owner.core);
     let raw = when {
-        (tag == RawTermTag.OPTIONAL or tag == RawTermTag.LIFT)
-            and index == 0u32 => pool.data_of(owner.core),
-        (tag == RawTermTag.EFFECT_QUALIFIED or tag == RawTermTag.REFINED)
+        ((tag matches .optional or .lift_op)) and index == 0u32 => pool.data_of(owner.core),
+        ((tag matches .effect_qualified or .refinement))
             and index == 0u32 => pool.extra_word(owner.core, 0usize)?,
         tag
-            == RawTermTag.ERROR_QUALIFIED =>
+            == RawTermTag.error_qualified =>
             pool.extra_word(owner.core, if index == 0u32 { 0usize } else { index.as(usize) + 1usize })?,
         else => return projection.field_type(fc, owner, index),
     }
@@ -113,7 +112,7 @@ impl:drops Lower {
         let tag = fc.pool.tag_of(actual.core);
 
         return Evidence {
-            dynamic: tag == RawTermTag.TRAIT_OBJECT or tag == RawTermTag.TRAIT_OBJECT_NULLARY,
+            dynamic: (tag matches .trait_object or .trait_object_nullary),
         } while not traits.has_custom_drop;
 
         let iface = world.lookup(.resource(.drop)).ok_or(IirVerifyErr.UnresolvedMetaOrEvidence)!;

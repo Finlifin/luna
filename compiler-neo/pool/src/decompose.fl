@@ -32,7 +32,7 @@ fn project(
 ) -> !AllocErr ?TermId where P :- Allocator, quote pa: lift *P {
     return value while not open and amount == 0u32;
     let tag = pool.tag_of(value);
-    if tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE {
+    if (tag matches .bound or .bound_large) {
         let (level, index, sort) = pool.bound_parts(value);
         return value while level < depth;
         return null while level - depth < amount;
@@ -58,7 +58,7 @@ fn project(
     let n = pool.extra_slice(value).len_usize();
     return value while n == 0usize;
 
-    let inner = depth + (tag == RawTermTag.FUNCTION).select(1u32, 0u32);
+    let inner = depth + (tag == RawTermTag.function).select(1u32, 0u32);
     var data = Vec<u32, .A = P, .allocator = pa>.try_with_capacity(n)!;
     var changed = false;
 
@@ -147,7 +147,7 @@ impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocat
         depth: u32,
     ) -> !FreezeErr ?InferTermId where P :- Allocator, quote pa: lift *P {
         let tag = pool.tag_of(id);
-        return null while args.is_empty() or (tag != RawTermTag.BOUND and tag != RawTermTag.BOUND_LARGE);
+        return null while args.is_empty() or (tag != RawTermTag.bound and tag != RawTermTag.bound_large);
         let (level, index, _) = pool.bound_parts(id);
         return null while level != depth;
         self.arg(args, index.as(usize)).ok_or(FreezeErr.InvalidReference)!
@@ -228,9 +228,9 @@ impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocat
                 continue;
             }
 
-            if tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE {
+            if (tag matches .bound or .bound_large) {
                 let rhs = pool.tag_of(b);
-                return false while rhs != RawTermTag.BOUND and rhs != RawTermTag.BOUND_LARGE;
+                return false while rhs != RawTermTag.bound and rhs != RawTermTag.bound_large;
 
                 let (level, index, sort) = pool.bound_parts(a);
                 let (rlevel, rindex, rsort) = pool.bound_parts(b);
@@ -240,7 +240,7 @@ impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocat
                 continue;
             }
 
-            if tag == RawTermTag.HOLE or pool.tag_of(b) == RawTermTag.HOLE {
+            if tag == RawTermTag.hole or pool.tag_of(b) == RawTermTag.hole {
                 let left = pool.try_instantiate(TypeRef.with_env(a, pattern.env), empty.as_slice())!;
                 let right = pool.try_instantiate(TypeRef.with_env(b, actual.env), empty.as_slice())!;
                 return false while left != right;
@@ -259,7 +259,7 @@ impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocat
             return false while n != pool.extra_slice(b).len_usize();
             return false while n == 0usize and a != b;
 
-            let depth = pair.depth + (tag == RawTermTag.FUNCTION).select(1u32, 0u32);
+            let depth = pair.depth + (tag == RawTermTag.function).select(1u32, 0u32);
             for i in 0usize..n {
                 let x = pool.extra_word(a, i).unwrap();
                 let y = pool.extra_word(b, i).unwrap();
@@ -293,9 +293,9 @@ test a_projected_signature_does_not_freeze_the_context_it_will_infer {
     let ctx = pool.try_bound(0u32, 0u32, 1u32).unwrap();
     let result = pool.try_bound(1u32, 1u32, 0u32).unwrap();
     let function = [result.raw_u32(), 0u32];
-    let sig = pool.intern(RawTermTag.FUNCTION, 0u32, function.as_slice());
+    let sig = pool.intern(RawTermTag.function, 0u32, function.as_slice());
     let closure = [ctx.raw_u32(), sig.raw_u32()];
-    let qualified = pool.intern(RawTermTag.CONTEXTUAL_CLOSURE, 0u32, closure.as_slice());
+    let qualified = pool.intern(RawTermTag.contextual_closure, 0u32, closure.as_slice());
     let actual = inf.try_freeze_application(pool.ref, TypeRef.pure_core(sig), args.as_slice(), 0u32)! {
         _ => std.panic.panic("cannot freeze projected application"),
     }

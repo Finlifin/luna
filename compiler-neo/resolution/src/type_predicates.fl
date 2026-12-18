@@ -6,8 +6,8 @@ use std.prelude.*;
 
 pub fn nominal_head(fc: *Fcu<>, id: TermId) -> ?DeclId {
     let tag = fc.pool.tag_of(id);
-    return DeclId.new(fc.pool.data_of(id)) while tag == RawTermTag.NOMINAL_NULLARY;
-    return null while tag != RawTermTag.NOMINAL and tag != RawTermTag.NORMAL_FORM_TYPE;
+    return DeclId.new(fc.pool.data_of(id)) while tag == RawTermTag.nominal_nullary;
+    return null while tag != RawTermTag.nominal and tag != RawTermTag.normal_form_type;
     DeclId.new(fc.pool.extra_word(id, 0usize)?)
 }
 
@@ -62,17 +62,17 @@ pub fn type_kind(fc: *Fcu<>, t: TermId, axis: u32) -> ?bool {
 
             return null;
         },
-        10u32 => tag == RawTermTag.RECORD,
-        14u32 => tag == RawTermTag.POINTER,
+        10u32 => tag == RawTermTag.record,
+        14u32 => tag == RawTermTag.pointer,
         15u32 => {
             var core = t;
 
             while true {
                 let k = fc.pool.tag_of(core);
-                return true while k == RawTermTag.FUNCTION;
-                return false while k.raw < RawTermTag.COMPTIME_FUNCTION.raw
-                    or k.raw > RawTermTag.NF_FUNCTION_COLLECTED.raw;
-                let word = if k == RawTermTag.NF_FUNCTION_COLLECTED {
+                return true while k == RawTermTag.function;
+                return false while k.code() < RawTermTag.comptime_function.code()
+                    or k.code() > RawTermTag.nf_function_collected.code();
+                let word = if k == RawTermTag.nf_function_collected {
                     fc.pool.extra_word(core, 0usize)?
                 } else {
                     fc.pool.data_of(core)
@@ -89,11 +89,11 @@ pub fn type_kind(fc: *Fcu<>, t: TermId, axis: u32) -> ?bool {
 
 pub fn type_qualifier(tag: RawTermTag, axis: u32) -> ?bool {
     axis match {
-        0u32 => tag == RawTermTag.OPTIONAL,
-        1u32 => tag == RawTermTag.ERROR_QUALIFIED or tag == RawTermTag.DEFERRED_ERROR_RESULT,
-        2u32 => tag == RawTermTag.EFFECT_QUALIFIED,
-        3u32 => tag == RawTermTag.CLOSURE_QUALIFIED or tag == RawTermTag.CONTEXTUAL_CLOSURE,
-        4u32 => tag == RawTermTag.LIFT,
+        0u32 => tag == RawTermTag.optional,
+        1u32 => (tag matches .error_qualified or .deferred_error_result),
+        2u32 => tag == RawTermTag.effect_qualified,
+        3u32 => (tag matches .closure_qualified or .contextual_closure),
+        4u32 => tag == RawTermTag.lift_op,
         _ => null,
     }
 }

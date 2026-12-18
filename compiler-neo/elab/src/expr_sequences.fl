@@ -58,7 +58,7 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     ) -> !ElabErr Temporary {
         let temp = self.declare(SymId.EMPTY, self.value_type(v), mutable, is_comptime)!;
         let _ = self.unit.*.slots.pop();
-        let binding = self.emit(n, RawOp.LET, pack2(temp.raw_u32(), v.raw_u32()), ty(TermId.TY_VOID));
+        let binding = self.emit(n, RawOp.let_op, pack2(temp.raw_u32(), v.raw_u32()), ty(TermId.TY_VOID));
         let value = self.unit.*.body.local_read(temp, .span = n.span)! {
             _ => return error ElabErr.InvalidExpression,
         }
@@ -88,7 +88,7 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
 
     fn shape(*self, t: TypeRef) -> !ElabErr Sequence {
         let core = t.core;
-        return error ElabErr.InvalidType while fc.pool.tag_of(core) != RawTermTag.NORMAL_FORM_TYPE;
+        return error ElabErr.InvalidType while fc.pool.tag_of(core) != RawTermTag.normal_form_type;
         let decl = DeclId.new(fc.pool.extra_word(core, 0usize).unwrap()).ok_or(ElabErr.InvalidType)!;
         let mut_fields = Vec<TypeRef>.new();
         var shape = Sequence { len: 0usize, fields: mut_fields }
@@ -96,7 +96,7 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         if builtin_binding(fc, self.input.*, "Array") == decl {
             return error ElabErr.InvalidType while fc.pool.extra_word(core, 1usize) != 2u32;
             let n = self.signature_term(core, 3usize)!;
-            return error ElabErr.InvalidType while fc.pool.tag_of(n) != RawTermTag.VAL_INT;
+            return error ElabErr.InvalidType while fc.pool.tag_of(n) != RawTermTag.val_int;
             shape.len = fc.pool.data_of(n).as(usize);
             shape.element = self.component(t, self.signature_term(core, 2usize)!);
 
@@ -166,7 +166,7 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     -- legal comptime type, including another collection.
     fn list_element(*self, t: TypeRef) -> ?TypeRef {
         return null while self.phase() != .comptime_phase
-            or fc.pool.tag_of(t.core) != RawTermTag.NORMAL_FORM_TYPE;
+            or fc.pool.tag_of(t.core) != RawTermTag.normal_form_type;
         let head = infra_reflect.head(fc, t.core)?;
         let symbol = ingest.compiler_symbol(self.input.*, head)?;
         return null while fc.strings.get(symbol) != "List" or fc.pool.extra_word(t.core, 1usize) != 1u32;
@@ -209,13 +209,13 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         if length {
             return error ElabErr.InvalidType while result != ty(TermId.TY_INTEGER);
 
-            return self.emit(n, RawOp.REFLECT_UNARY, pack2(0u32, left.raw_u32()), result);
+            return self.emit(n, RawOp.reflect_unary, pack2(0u32, left.raw_u32()), result);
         }
         let second = fc.pool.subst_term(self.signature_term(sig, 4usize)!, subst.as_slice());
         return error ElabErr.InvalidType while seq != result or seq != second;
 
         let right = self.check(args[2usize].source.*, second)!;
-        self.emit(n, RawOp.LIST_CONCAT, pack2(left.raw_u32(), right.raw_u32()), result)
+        self.emit(n, RawOp.list_concat, pack2(left.raw_u32(), right.raw_u32()), result)
     }
 
     fn index(*self, n: HirNode) -> !ElabErr ExprId {
@@ -226,7 +226,7 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         }
         if self.list_element(self.value_type(base)) is domain? do {
             let index = self.check(self.child(n, 1usize)!, ty(TermId.TY_INTEGER))!;
-            return self.emit(n, RawOp.INDEX, pack2(base.raw_u32(), index.raw_u32()), domain);
+            return self.emit(n, RawOp.index, pack2(base.raw_u32(), index.raw_u32()), domain);
         }
         let shape = self.shape(self.value_type(base))! {
             .InvalidType => return self.indexing_protocol(n, base, false),
@@ -238,7 +238,7 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         } else {
             shape.element.ok_or(ElabErr.InvalidType)!
         }
-        self.emit(n, RawOp.INDEX, pack2(base.raw_u32(), index.raw_u32()), t)
+        self.emit(n, RawOp.index, pack2(base.raw_u32(), index.raw_u32()), t)
     }
 
     fn expand_sequence(*self, n: HirNode, spread: ExprId, values: *Vec<ExprId>) -> !ElabErr void {
@@ -246,8 +246,8 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         self.unit.*.budgets.spend(seq.len.as(u64))!;
         for i in 0usize..seq.len {
             let t = seq.ref.at(i).unwrap();
-            let at = self.emit(n, RawOp.LIT_U64, i.as(u64), ty(TermId.TY_USIZE));
-            values.push(self.emit(n, RawOp.INDEX, pack2(spread.raw_u32(), at.raw_u32()), t));
+            let at = self.emit(n, RawOp.lit_u64, i.as(u64), ty(TermId.TY_USIZE));
+            values.push(self.emit(n, RawOp.index, pack2(spread.raw_u32(), at.raw_u32()), t));
         }
     }
 
@@ -322,7 +322,7 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 self
                     .packet(
                         n,
-                        RawOp.TYPE_LIST,
+                        RawOp.type_list,
                         .word(fields.len().as(u32)),
                         fields.as_slice(),
                         target.unwrap(),
@@ -337,12 +337,12 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 terms.push(expected.element.ok_or(ElabErr.UnresolvedMandatoryObligation)!);
             }
 
-            let n = fc.pool.alloc_term(RawTermTag.VAL_INT, values.len().as(u32));
+            let n = fc.pool.alloc_term(RawTermTag.val_int, values.len().as(u32));
             terms.push(ty(n));
         }
 
         let t = self.literal_instance(head, terms.as_slice())!;
-        let op = if array { RawOp.ARRAY } else { RawOp.TUPLE }
+        let op = if array { RawOp.array } else { RawOp.tuple }
         let value = self.packet(n, op, .word(fields.len().as(u32)), fields.as_slice(), t)!;
         self.finish_steps(n, steps.as_slice(), value)
     }

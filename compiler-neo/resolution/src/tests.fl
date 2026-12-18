@@ -28,7 +28,7 @@ fn ty(term: TermId) -> TypeRef = TypeRef.pure_core(term);
 
 fn app(pool: *SemanticPool<>, arg: TermId) -> TermId {
     let args = [arg];
-    pool.application(RawTermTag.NOMINAL, id(1u32), args.as_slice())
+    pool.application(RawTermTag.nominal, id(1u32), args.as_slice())
 }
 
 fn witness(answer: SelectOutcome) -> DeclId {
@@ -157,8 +157,8 @@ test uniform_precision_and_equal_rank_ambiguity {
     let nested = app(pool, t);
     let mixed = [nested, t];
     let deeper = [nested, TermId.TY_U8];
-    let shallow_pair = pool.application(RawTermTag.NOMINAL, id(3u32), mixed.as_slice());
-    let deep_pair = pool.application(RawTermTag.NOMINAL, id(3u32), deeper.as_slice());
+    let shallow_pair = pool.application(RawTermTag.nominal, id(3u32), mixed.as_slice());
+    let deep_pair = pool.application(RawTermTag.nominal, id(3u32), deeper.as_slice());
     std.panic.assert_eq(structural_precision(pool, t), 0u32);
     std.panic.assert_eq(structural_precision(pool, shallow_pair), 1u32);
     std.panic.assert_eq(structural_precision(pool, deep_pair), 2u32);
@@ -229,7 +229,7 @@ test overlay_precedence_mount_and_rollback {
         phase: .runtime,
         name: SymId.new(3u32).unwrap(),
     }
-    let head = unit.ref.pool.tag_of(sub.core).raw.as(u32);
+    let head = unit.ref.pool.tag_of(sub.core).code().as(u32);
     std.panic.assert(index.add(head, global));
     std.panic.assert(index.add(head, named));
     unit.ref.impl_index.* = index.freeze();
@@ -491,8 +491,8 @@ test paired_generic_constraints_use_the_candidate_phase_and_the_overlay {
     let iface = id(10u32);
     let staged = id(11u32);
     let t = pool.try_bound(0u32, 0u32, 0u32).unwrap();
-    let optional = pool.alloc_term(RawTermTag.OPTIONAL, t.raw_u32());
-    let nested = ty(pool.alloc_term(RawTermTag.OPTIONAL, TermId.TY_U32.raw_u32()));
+    let optional = pool.alloc_term(RawTermTag.optional, t.raw_u32());
+    let nested = ty(pool.alloc_term(RawTermTag.optional, TermId.TY_U32.raw_u32()));
     var index = ImplIndexBuilder.new();
     let normal = index.requirements([ImplRequirement.satisfies(t, iface)].as_slice());
     let dual = index.requirements([ImplRequirement.satisfies(t, staged)].as_slice());

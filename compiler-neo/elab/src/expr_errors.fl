@@ -17,7 +17,7 @@ use unit_elab.ElabErr;
 impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn accepts_error(*self, row: ?TypeRef, t: TermId) -> bool {
         let result? = row else { return false; }
-        return false while fc.pool.tag_of(result.core) != RawTermTag.ERROR_QUALIFIED;
+        return false while fc.pool.tag_of(result.core) != RawTermTag.error_qualified;
         for i in 2usize..fc.pool.extra_slice(result.core).len_usize() {
             return true while fc.pool.extra_word(result.core, i) == t.raw_u32();
         }
@@ -25,7 +25,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 
     fn accepts_row(*self, target: ?TypeRef, input: TypeRef) -> !ElabErr void {
-        return error ElabErr.InvalidType while fc.pool.tag_of(input.core) != RawTermTag.ERROR_QUALIFIED;
+        return error ElabErr.InvalidType while fc.pool.tag_of(input.core) != RawTermTag.error_qualified;
         for i in 2usize..fc.pool.extra_slice(input.core).len_usize() {
             let t = self.signature_term(input.core, i)!;
             return error ElabErr.TypeMismatch while not self.accepts_error(target, t);
@@ -36,7 +36,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let value = self.check(self.child(n, 0usize)!, null)!;
         let row = self.value_type(value);
         self.accepts_row(self.returns.*, row)!;
-        self.emit(n, RawOp.ERROR_PROPAGATE, value.raw_u32().as(u64), self.operand_type(row).unwrap())
+        self.emit(n, RawOp.error_propagate, value.raw_u32().as(u64), self.operand_type(row).unwrap())
     }
 
     fn constructor(*self, n: HirNode, t: TypeRef, name: SymId, args: ?HirNode) -> !ElabErr ExprId {
@@ -79,12 +79,12 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 words.push(.expr(values.get(i).unwrap().ok_or(ElabErr.InvalidCall)!));
             }
 
-            let value = self.packet(n, RawOp.VARIANT, .decl(id), words.as_slice(), t)!;
+            let value = self.packet(n, RawOp.variant_op, .decl(id), words.as_slice(), t)!;
             return self.finish_steps(n, steps.as_slice(), value);
         }
 
         return error ElabErr.InvalidCall while count != 0usize;
-        self.emit(n, RawOp.VARIANT_UNIT, pack2(id.raw_u32(), index), t)
+        self.emit(n, RawOp.variant_unit, pack2(id.raw_u32(), index), t)
     }
 
     fn failure_value(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
@@ -126,7 +126,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
         let result? = required else { return error ElabErr.TypeMismatch; }
         return error ElabErr.TypeMismatch while not self.accepts_error(result, err.core);
-        self.emit(n, RawOp.ERROR_CONVERT, pack_sub(1u8, value.raw_u32()), result)
+        self.emit(n, RawOp.error_convert, pack_sub(1u8, value.raw_u32()), result)
     }
 
     fn error_head(*self, id: HirNodeId) -> !ElabErr ?DeclId {
@@ -170,7 +170,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn error_handler(*self, n: HirNode) -> !ElabErr ExprId {
         let value = self.check(self.child(n, 0usize)!, null)!;
         let row = self.value_type(value);
-        return error ElabErr.InvalidType while fc.pool.tag_of(row.core) != RawTermTag.ERROR_QUALIFIED;
+        return error ElabErr.InvalidType while fc.pool.tag_of(row.core) != RawTermTag.error_qualified;
 
         let out = self.operand_type(row).unwrap();
         let end = n.children.len_usize();
@@ -247,7 +247,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 and post.is_none()
                 and not self.accepts_error(self.returns.*, error_type);
         }
-        self.packet(n, RawOp.ERROR_ELIM, .expr(value), packet.as_slice(), out)
+        self.packet(n, RawOp.error_elim, .expr(value), packet.as_slice(), out)
     }
 }
 
@@ -261,8 +261,8 @@ test error_value_calls_an_associated_constructor_or_reads_a_field {
                 code.ref,
             )
             .unwrap();
-    std.panic.assert(expr_tests.contains(body.ref, RawOp.CALL_SIMPLE));
-    std.panic.assert(expr_tests.contains(body.ref, RawOp.ERROR_CONVERT));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.call_simple));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.error_convert));
     let projection =
         expr_tests
             .program(
@@ -271,7 +271,7 @@ test error_value_calls_an_associated_constructor_or_reads_a_field {
                 code.ref,
             )
             .unwrap();
-    std.panic.assert(expr_tests.contains(projection.ref, RawOp.FIELD));
+    std.panic.assert(expr_tests.contains(projection.ref, RawOp.field));
     let mismatch =
         expr_tests
             .program(

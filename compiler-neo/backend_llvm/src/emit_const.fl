@@ -17,7 +17,7 @@ impl:constants Writer {
         let head = p.extra_word(t, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
         let n = p.extra_slice(t).len_usize() - 1usize;
         let width = k.width(self.frame.module.*.bits());
-        let integer = p.tag_of(t) == RawTermTag.VAL_INT_BIG;
+        let integer = p.tag_of(t) == RawTermTag.val_int_big;
         return error LlvmBackendErr.VerificationFailed while integer and n != head'bitvec[0..31].as(usize);
         return error LlvmBackendErr.VerificationFailed while not integer and head != width;
         var result = self.ir.number(k, 0u64);
@@ -43,27 +43,28 @@ impl:constants Writer {
         let tag = p.tag_of(t);
 
         let data = p.data_of(t);
-        tag.raw match {
-            42u8 =>
+        tag match {
+            .runtime_global =>
                 self
                     .global_ptr(
                         luna_base.GlobalRuntimeId.new(data).ok_or(LlvmBackendErr.VerificationFailed)!,
                     )!,
-            45u8 => null,
-            46u8 or 47u8 => self.ir.number(k, data.as(u64)),
-            48u8..=50u8 => self.ir.number(k, data.as(u64)),
-            51u8 => {
+            .val_unit => null,
+            .val_bool or .val_char => self.ir.number(k, data.as(u64)),
+            .val_f16 or .val_bf16 or .val_f32 => self.ir.number(k, data.as(u64)),
+            .val_f64 => {
                 let lo = p.extra_word(t, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
                 let hi = p.extra_word(t, 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
                 self.ir.number(k, (hi'bitvec ++ lo'bitvec).as(u64))
             },
 
-            52u8 => self.ir.signed_number(k, data'bitvec.as(i32).as(i64)),
-            53u8 or 55u8 => self.limbs(t, k)!,
-            56u8
-            or 57u8 => self.string_image(k, SymId.new(data).ok_or(LlvmBackendErr.VerificationFailed)!)!,
-            59u8 or 60u8 => {
-                let named = tag == RawTermTag.VAL_RECORD;
+            .val_int => self.ir.signed_number(k, data'bitvec.as(i32).as(i64)),
+            .val_int_big or .val_bitvec => self.limbs(t, k)!,
+            .val_str
+            or .val_symbol =>
+                self.string_image(k, SymId.new(data).ok_or(LlvmBackendErr.VerificationFailed)!)!,
+            .val_record or .val_nominal => {
+                let named = tag == RawTermTag.val_record;
                 let count =
                     p
                         .extra_word(t, if named { 0usize } else { 2usize })
@@ -75,7 +76,7 @@ impl:constants Writer {
                 }
                 let has_tag = variant != u32.MAX;
                 let mut = if has_tag { self.member(core, variant.as(usize))! } else { core }
-                let direct = has_tag and p.tag_of(mut) != RawTermTag.RECORD;
+                let direct = has_tag and p.tag_of(mut) != RawTermTag.record;
                 let base = if has_tag { m.layout(core)!.align * 8u32 } else { 0u32 }
                 var result = self.ir.number(k, if has_tag { variant.as(u64) } else { 0u64 });
                 for i in 0usize..count.as(usize) {
@@ -89,15 +90,15 @@ impl:constants Writer {
                 result
             },
 
-            62u8 => self.optional_image(core, null)!,
-            63u8 => {
+            .val_opt_none => self.optional_image(core, null)!,
+            .val_opt_some => {
                 let ty = TermId.from_raw(p.data_of(core)).ok_or(LlvmBackendErr.VerificationFailed)!;
                 let value = self.frozen(m.child(t, 1usize)!, ty, depth + 1u32)!;
                 self.optional_image(core, value)!
             },
 
-            64u8 or 65u8 => {
-                let ok = tag == RawTermTag.VAL_ERR_SUCCESS;
+            .val_err_success or .val_err_label => {
+                let ok = tag == RawTermTag.val_err_success;
                 let ty = if ok { m.child(core, 0usize)! } else { m.child(t, 1usize)! }
                 let child = m.child(t, if ok { 1usize } else { 2usize })!;
                 let value = self.frozen(child, ty, depth + 1u32)!;

@@ -26,7 +26,7 @@ impl:pat_builder BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator,
     {
         return error BodyErr.InvalidLocal while local.index() >= self.body.locals.len();
         return error BodyErr.InvalidPattern while inner.index() >= self.body.pat_count();
-        let op = if observe { RawPatOp.OBSERVE } else { RawPatOp.BINDING }
+        let op = if observe { RawPatOp.observe } else { RawPatOp.binding }
         self.push_pattern(op, pack2(local.raw_u32(), inner.raw_u32()), .span = span)!
     }
 
@@ -51,7 +51,7 @@ impl:pat_builder BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator,
         let words = self.body.patterns.extra;
         let pair = room(words.len(), 2usize)!;
         words.reserve(2usize)!;
-        let pat = self.push_pattern(RawPatOp.THEN, pack2(first.raw_u32(), pair.start), .span = span)!;
+        let pat = self.push_pattern(RawPatOp.then_op, pack2(first.raw_u32(), pair.start), .span = span)!;
         words.push(value.raw_u32())!;
         words.push(next.raw_u32())!;
         pat
@@ -73,9 +73,9 @@ impl:pat_builder BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator,
                 and system(),
     {
         if fields.is_empty() {
-            return self.push_pattern(RawPatOp.VARIANT_UNIT, pack2(decl.raw_u32(), tag), .span = span)!;
+            return self.push_pattern(RawPatOp.variant_unit, pack2(decl.raw_u32(), tag), .span = span)!;
         }
-        self.pattern_list(RawPatOp.VARIANT, decl.raw_u32(), tag, fields, span)
+        self.pattern_list(RawPatOp.variant_op, decl.raw_u32(), tag, fields, span)
     }
 
     pub fn tuple_pattern(
@@ -91,7 +91,7 @@ impl:pat_builder BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator,
                 and write(.heap)
                 and system(),
     {
-        self.pattern_list(RawPatOp.TUPLE, fields.len().as(u32), null, fields, span)
+        self.pattern_list(RawPatOp.tuple, fields.len().as(u32), null, fields, span)
     }
 
     pub fn record_pattern(
@@ -109,9 +109,9 @@ impl:pat_builder BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator,
                 and system(),
     {
         if decl is owner? do {
-            return self.pattern_list(RawPatOp.RECORD, owner.raw_u32(), null, fields, span);
+            return self.pattern_list(RawPatOp.record, owner.raw_u32(), null, fields, span);
         }
-        self.pattern_list(RawPatOp.ANON_RECORD, fields.len().as(u32), null, fields, span)
+        self.pattern_list(RawPatOp.anon_record, fields.len().as(u32), null, fields, span)
     }
 
     pub fn or_pattern(
@@ -128,7 +128,7 @@ impl:pat_builder BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator,
                 and system(),
     {
         return error BodyErr.InvalidPattern while choices.is_empty();
-        self.pattern_list(RawPatOp.OR, choices.len().as(u32), null, choices, span)
+        self.pattern_list(RawPatOp.or_op, choices.len().as(u32), null, choices, span)
     }
 
     fn pattern_list(
@@ -140,8 +140,8 @@ impl:pat_builder BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator,
         span: ItemRelSpan,
     ) -> !DecideAllocErr(alloc) !BodyErr PatId {
         let words = self.body.patterns.extra;
-        let record = op == RawPatOp.RECORD;
-        let anonymous = op == RawPatOp.ANON_RECORD;
+        let record = op == RawPatOp.record;
+        let anonymous = op == RawPatOp.anon_record;
         let prefix = tag.is_some().select(2usize, record.select(1usize, 0usize));
         let count =
             fields.len().saturating_add(anonymous.select(fields.len(), 0usize)).saturating_add(prefix);

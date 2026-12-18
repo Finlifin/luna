@@ -40,7 +40,7 @@ test memo_hit_replays_budget_and_hidden_observations {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     var pt = PerThread<fc.ref>.new(0u8);
     var table = ComptimeMemo.new();
-    let body = execution_tests.binary(RawOp.INT_ADD, 9u64, 11u64);
+    let body = execution_tests.binary(RawOp.int_add, 9u64, 11u64);
     let dep = Observation.new(.src_body_hash, 42u64, Digest128.hash_str("one"));
     let changed = [Observation.new(.src_body_hash, 42u64, Digest128.hash_str("two"))];
     var events = 0u32;
@@ -84,9 +84,9 @@ test memo_never_swallows_diagnostics {
     var pt = PerThread<fc.ref>.new(0u8);
     var table = ComptimeMemo.new();
     var b = execution_tests.builder();
-    let message = b.push_expr(RawOp.LIT_STR, 0u64, execution_tests.ty(TermId.TY_STR));
+    let message = b.push_expr(RawOp.lit_str, 0u64, execution_tests.ty(TermId.TY_STR));
     let root =
-        b.push_expr(RawOp.EMIT_DIAGNOSTIC, message.raw_u32().as(u64), execution_tests.ty(TermId.TY_UNIT));
+        b.push_expr(RawOp.emit_diagnostic, message.raw_u32().as(u64), execution_tests.ty(TermId.TY_UNIT));
     let body = b.finish(root).unwrap();
     var events = 0u32;
     var budget = VmBudget.default_budget();
@@ -102,7 +102,7 @@ test vm_recycles_slabs_after_success_and_failure_and_resets_the_limit {
     var cache = ComptimeMemo.new();
     var pool = luna_pool.SemanticPool<>.new();
     var b = execution_tests.builder();
-    let root = b.push_expr(RawOp.LIT_U64, u64.MAX, execution_tests.ty(TermId.TY_U64));
+    let root = b.push_expr(RawOp.lit_u64, u64.MAX, execution_tests.ty(TermId.TY_U64));
     let body = b.finish(root).unwrap();
     let bc = engine.compile_body_to_bc(body.ref).unwrap();
     let args = Slice<TermId>.empty();
@@ -125,7 +125,7 @@ test vm_recycles_slabs_after_success_and_failure_and_resets_the_limit {
         if i == 1usize {
             std.panic.assert(result matches error ComptimeErr.ArenaBudgetExhausted);
         } else {
-            std.panic.assert_eq(pool.tag_of(result.unwrap()), luna_pool.RawTermTag.VAL_INT_BIG);
+            std.panic.assert_eq(pool.tag_of(result.unwrap()), luna_pool.RawTermTag.val_int_big);
         }
         let idle = cache.acquire(128usize);
         std.panic.assert_eq(idle.live_bytes, 0usize);
@@ -144,7 +144,7 @@ fn nested_reply(req: engine.HostObserveReq, version: Digest128, value: u64) -> e
             std.panic.assert_eq(id, owner);
 
             var b = luna_body_ir.BodyIrBuilder<>.new(id);
-            let n = b.push_expr(RawOp.LIT_U64, value, execution_tests.ty(TermId.TY_U32));
+            let n = b.push_expr(RawOp.lit_u64, value, execution_tests.ty(TermId.TY_U32));
             let body = b.finish(n).unwrap();
             let code = engine.compile_body_to_bc(body.ref).unwrap();
             .observed_body { code: code, header: header, body: version }
@@ -189,7 +189,7 @@ test dynamic_callee_digest_replays_to_new_callers_and_invalidates_on_change {
     var pt = PerThread<fc.ref>.new(0u8);
     var cache = ComptimeMemo.new();
     var b = execution_tests.builder();
-    let fun = b.push_expr(RawOp.FUNCTION, 9u64, execution_tests.ty(TermId.TY_ANY));
+    let fun = b.push_expr(RawOp.function, 9u64, execution_tests.ty(TermId.TY_ANY));
     let call = b.call(fun, Slice<luna_body_ir.ExprId>.empty(), execution_tests.ty(TermId.TY_U32)).unwrap();
     let body = b.finish(call).unwrap();
     let old = Digest128.hash_str("before");

@@ -32,7 +32,7 @@ impl:calls Writer {
             let arg = u.input(call.environments, i).ok_or(LlvmBackendErr.VerificationFailed)!;
             values.push(self.visit(arg)!);
         }
-        if module.pool.*.tag_of(self.frame.core(id)!) == RawTermTag.EFFECT_QUALIFIED {
+        if module.pool.*.tag_of(self.frame.core(id)!) == RawTermTag.effect_qualified {
             return error LlvmBackendErr.VerificationFailed while self.rt.active.*.is_none();
             values.push(emit_fn.pointer(self.rt.active.*.unwrap()));
         }
@@ -263,9 +263,9 @@ impl:references Writer {
         var sig = core;
         for i in 0usize..32usize {
             let tag = p.tag_of(sig);
-            return sig while tag == RawTermTag.FUNCTION;
-            return error LlvmBackendErr.UnsupportedIirOp while tag != RawTermTag.PURE_FUNCTION
-                and tag != RawTermTag.UNSAFE_FUNCTION;
+            return sig while tag == RawTermTag.function;
+            return error LlvmBackendErr.UnsupportedIirOp while tag != RawTermTag.pure_function
+                and tag != RawTermTag.unsafe_function;
             sig = luna_pool.TermId.from_raw(p.data_of(sig)).ok_or(LlvmBackendErr.VerificationFailed)!;
         }
         error LlvmBackendErr.VerificationFailed
@@ -291,7 +291,7 @@ impl:references Writer {
         let ret = m.child(sig, 0usize)!;
         let k = m.kind(ret)!;
         let count = m.pool.*.extra_word(sig, 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
-        let ctx = m.pool.*.tag_of(ret) == RawTermTag.EFFECT_QUALIFIED;
+        let ctx = m.pool.*.tag_of(ret) == RawTermTag.effect_qualified;
         var inputs = Vec<LlvmTypeKind>.new();
 
         var wire = Vec<LlvmTypeKind>.new();

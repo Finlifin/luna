@@ -11,7 +11,7 @@ impl:numeric IntrinsicCall {
         let m = w.frame.module.*;
         let source = self.input_core(0usize)!;
         let core = w.frame.core(self.id.*)!;
-        return error LlvmBackendErr.VerificationFailed while m.pool.*.tag_of(core) != RawTermTag.OPTIONAL;
+        return error LlvmBackendErr.VerificationFailed while m.pool.*.tag_of(core) != RawTermTag.optional;
         let target = TermId.from_raw(m.pool.*.data_of(core)).ok_or(LlvmBackendErr.VerificationFailed)!;
         let narrowed = w.ir.cast(first, m.kind(target)!, m.signed(source), m.signed(target))!;
         let back = w.ir.cast(narrowed, kind_of(first), m.signed(target), m.signed(source))!;

@@ -65,7 +65,7 @@ fn scope_for(body: *BodyIr<>, graph: *Cfg, id: ExprId, root: ExprId) -> ExprId {
     var p = graph.parent(id);
     while p is node? do {
         let op = body.op_of(node).unwrap();
-        return node while op == RawOp.BLOCK or op == RawOp.CALL_PREP;
+        return node while (op matches .block or .call_prep);
         p = graph.parent(node);
     }
     root
@@ -89,7 +89,7 @@ fn projected(body: *BodyIr<>, graph: *Cfg, id: ExprId, local: LocalIdx, paths: *
                 continue;
             },
 
-            .memory(.unary { op, value: _ }) if op == RawOp.ADDRESS_OF => event.action = .borrow,
+            .memory(.unary { op, value: _ }) if op == RawOp.address_of => event.action = .borrow,
             .memory(.index { value, index: _ }) if at == value => event.action = .borrow,
             .take_view(_) => event.action = .borrow,
             .call(.dyn_call { receiver, by_value, ... })
@@ -111,7 +111,7 @@ fn nonreturning(fc: *Fcu<>, row: EffectRowId) -> bool {
     let n = pool.extra_slice(row.term()).len_usize();
     for i in 1usize..n.max(1usize) {
         let op? = TermId.from_raw(pool.extra_word(row.term(), i).unwrap()) else { return true; }
-        return true while pool.tag_of(op) != RawTermTag.NOMINAL;
+        return true while pool.tag_of(op) != RawTermTag.nominal;
         let name? = pool.extra_word(op, 0usize) else { return true; }
         let decl? = DeclId.new(name) else { return true; }
         let meta = fc.metadata(decl)! {
@@ -167,7 +167,7 @@ impl Program {
         let node = pattern_tree.Node.read(body, PatId.new(index).ok_or(VerifyErr.CfgMalformed)!)!;
         if node.local is local? do {
             self.locals[local.index()].* = life;
-            self.locals[local.index()].observed.* = node.op == RawPatOp.OBSERVE;
+            self.locals[local.index()].observed.* = node.op == RawPatOp.observe;
         }
         for i in 0usize..node.children {
             let child = node.child(body, i)!;
@@ -229,7 +229,7 @@ impl Program {
             },
 
             .local_write(.bind { local, value }) => {
-                if body.op_of(value) == RawOp.CLOSURE {
+                if body.op_of(value) == RawOp.closure {
                     self.locals[local.index()].literal.* = value;
                 }
 

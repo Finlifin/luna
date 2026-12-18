@@ -15,8 +15,8 @@ impl:packed_layout PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Alloca
         let pool = self.pool.*;
         return error LayoutErr.UnsupportedIncompleteType while not pool.contains(core);
         let tag = pool.tag_of(core);
-        return pool.data_of(core) while tag == RawTermTag.PRIMITIVE_BITVEC;
-        if tag == RawTermTag.PRIMITIVE {
+        return pool.data_of(core) while tag == RawTermTag.primitive_bitvec;
+        if tag == RawTermTag.primitive {
             if pool.integer_shape(core) is n? do {
                 return n.width.as(u32);
             }
@@ -30,8 +30,8 @@ impl:packed_layout PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Alloca
                 else => error LayoutErr.UnsizedType,
             }
         }
-        return error LayoutErr.UnsizedType while tag != RawTermTag.NOMINAL
-            and tag != RawTermTag.NOMINAL_NULLARY;
+        return error LayoutErr.UnsizedType while tag != RawTermTag.nominal
+            and tag != RawTermTag.nominal_nullary;
         let _ = self.compute(core)!;
         self.widths.get(core).ok_or(LayoutErr.UnsizedType)
     }
@@ -57,8 +57,8 @@ test nested_bit_records_have_logical_offsets_and_byte_records_have_no_padding {
     var pool = pool.SemanticPool<>.new();
     let inner = DeclId.new(0u32).unwrap();
     let outer = DeclId.new(1u32).unwrap();
-    let first = pool.alloc_term(RawTermTag.NOMINAL_NULLARY, inner.raw_u32());
-    let second = pool.alloc_term(RawTermTag.NOMINAL_NULLARY, outer.raw_u32());
+    let first = pool.alloc_term(RawTermTag.nominal_nullary, inner.raw_u32());
+    let second = pool.alloc_term(RawTermTag.nominal_nullary, outer.raw_u32());
     var world = PoolLayoutWorld<>.new(pool.ref);
     let bits = [TermId.TY_BOOL, pool.integer_type(5u16, false).unwrap()];
     world.register(inner, .packed_bit, bits.as_slice());
@@ -82,7 +82,7 @@ test nested_bit_records_have_logical_offsets_and_byte_records_have_no_padding {
 test transparent_nominals_preserve_the_raw_bit_width_and_niche {
     var pool = pool.SemanticPool<>.new();
     let inner = DeclId.new(0u32).unwrap();
-    let first = pool.alloc_term(RawTermTag.NOMINAL_NULLARY, inner.raw_u32());
+    let first = pool.alloc_term(RawTermTag.nominal_nullary, inner.raw_u32());
     var world = PoolLayoutWorld<>.new(pool.ref);
     let repr = [TermId.TY_BOOL];
     world.register(inner, .transparent, repr.as_slice());
@@ -94,7 +94,7 @@ test transparent_nominals_preserve_the_raw_bit_width_and_niche {
             },
             1u32,
         );
-    let opt = pool.alloc_term(RawTermTag.OPTIONAL, first.raw_u32());
+    let opt = pool.alloc_term(RawTermTag.optional, first.raw_u32());
     std.panic.assert_eq(world.layout_of(opt).unwrap().size, 1u64);
     world.register(inner, .structure, repr.as_slice());
     std.panic.assert(world.try_bit_width(first) matches error LayoutErr.UnsizedType);

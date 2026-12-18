@@ -219,9 +219,8 @@ impl Query {
 fn closed(pool: *SemanticPool<>, term: TermId, depth: usize) -> bool {
     return false while depth > 128usize or not pool.contains(term);
     let tag = pool.tag_of(term);
-    return false while tag == RawTermTag.VAL_STORE_HANDLE
-        or tag == RawTermTag.COMPTIME_CALL
-        or (tag.raw >= 36u8 and tag.raw <= 41u8);
+    return false while (tag matches .val_store_handle or .comptime_call)
+        or (tag matches .hole or .bound or .bound_large or .rigid_type or .rigid_value or .rigid_runtime);
     if luna_pool.data_is_term(tag) {
         return closed(pool, TermId.from_raw(pool.data_of(term)).unwrap(), depth + 1usize);
     }

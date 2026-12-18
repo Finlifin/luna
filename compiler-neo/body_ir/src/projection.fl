@@ -24,30 +24,26 @@ impl Projection {
     pub const ESCAPE: u32 = u32.MAX;
     pub const WIDTH: usize = 5usize;
 
-    pub fn width(self) -> usize = (self.op == RawPatOp.TUPLE).select(1usize, Self.WIDTH);
+    pub fn width(self) -> usize = (self.op == RawPatOp.tuple).select(1usize, Self.WIDTH);
 
-    fn has_decl(self) -> bool =
-        self.op == RawPatOp.VARIANT
-            or self.op == RawPatOp.RECORD
-            or self.op == RawPatOp.NOMINAL_TYPE
-            or self.op == RawPatOp.NORMAL_FORM;
+    fn has_decl(self) -> bool = (self.op matches .variant_op or .record or .nominal_type or .normal_form);
 
     fn valid(self, expressions: usize) -> bool {
         return false while self.field == Self.ESCAPE;
         when {
             self
                 .has_decl() =>
-                DeclId.new(self.owner).is_some() and (self.op == RawPatOp.VARIANT or self.tag == 0u32),
+                DeclId.new(self.owner).is_some() and (self.op == RawPatOp.variant_op or self.tag == 0u32),
             self.op
-                == RawPatOp.THEN =>
+                == RawPatOp.then_op =>
                 self.owner.as(usize) < expressions and self.tag == 0u32 and self.field == 0u32,
             self.owner != 0u32 => false,
-            self.op == RawPatOp.ANON_RECORD => self.tag == 0u32,
-            self.op == RawPatOp.OPTIONAL_PRESENT => self.tag == 1u32 and self.field == 0u32,
+            self.op == RawPatOp.anon_record => self.tag == 0u32,
+            self.op == RawPatOp.optional_present => self.tag == 1u32 and self.field == 0u32,
             self.op
-                == RawPatOp.ERROR_RESULT =>
+                == RawPatOp.error_result =>
                 self.field == 0u32 and (self.tag == u32.MAX or TermId.from_raw(self.tag).is_some()),
-            self.op == RawPatOp.TYPE_TUPLE or self.op == RawPatOp.TUPLE => self.tag == 0u32,
+            (self.op matches .type_tuple or .tuple) => self.tag == 0u32,
             else => false,
         }
     }
@@ -59,12 +55,12 @@ impl:projections BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote 
         return null while path.end_usize() > self.extra.len() or offset >= path.len_usize();
         let pos = path.start_usize() + offset;
         let field = self.extra.get(pos).unwrap();
-        return Projection { op: RawPatOp.TUPLE, field: field } while field != Projection.ESCAPE;
+        return Projection { op: RawPatOp.tuple, field: field } while field != Projection.ESCAPE;
         return null while path.len_usize() - offset < Projection.WIDTH;
         let op = self.extra.get(pos + 1usize).unwrap();
-        return null while op > u8.MAX.as(u32) or op == RawPatOp.TUPLE.raw.as(u32);
+        return null while op > u8.MAX.as(u32) or op == RawPatOp.tuple.code().as(u32);
         let part = Projection {
-            op: RawPatOp { raw: op.as(u8) },
+            op: RawPatOp.try_from(op.as(u8))?,
             owner: self.extra.get(pos + 2usize).unwrap(),
             tag: self.extra.get(pos + 3usize).unwrap(),
             field: self.extra.get(pos + 4usize).unwrap(),
@@ -75,7 +71,7 @@ impl:projections BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote 
 
     pub fn binding_local(*self, pat: PatId) -> ?LocalIdx {
         let op = self.pat_op(pat)?;
-        return null while op != RawPatOp.BINDING and op != RawPatOp.OBSERVE;
+        return null while op != RawPatOp.binding and op != RawPatOp.observe;
         let payload = self.pat_data(pat)?;
         let local = LocalIdx.new(payload'bitvec[0..32].as(u32))?;
         return null while local.index() >= self.locals_slice().len();

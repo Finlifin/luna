@@ -78,7 +78,7 @@ fn align(n: u64, a: u32) -> ?u64 {
 }
 
 fn layout(fc: *Fcu<>, world: *PoolLayoutWorld<>, t: TermId) -> ?TypeLayout {
-    if fc.pool.tag_of(t) == RawTermTag.NOMINAL_NULLARY {
+    if fc.pool.tag_of(t) == RawTermTag.nominal_nullary {
         let decl = DeclId.new(fc.pool.data_of(t))?;
         let registered = fc.layout(decl)! {
             _ => return null,
@@ -118,10 +118,8 @@ fn controls(body: *BodyIr<>, graph: *Cfg, scalar: *ScalarFlow, behavior: *Behavi
 
         let op = body.op_of(id).unwrap();
         if
-            (op.raw >= RawOp.INT_NEG.raw and op.raw <= RawOp.INT_REM_TRUNC.raw)
-                or op == RawOp.BIT_INDEX
-                or op == RawOp.BIT_WINDOW
-                or op == RawOp.INDEX
+            (op.code() >= RawOp.int_neg.code() and op.code() <= RawOp.int_rem_trunc.code())
+                or (op matches .bit_index or .bit_window or .index)
         {
             if not scalar.proven(id) {
                 flags.no_trap_or_unwind = false;

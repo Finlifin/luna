@@ -140,7 +140,7 @@ where
                 return error TrialErr
                     .Failed(
                         .unresolved_requirement(.unprovable),
-                    ) while overlay.abstract_head(tag) or tag == luna_pool.RawTermTag.COMPTIME_CALL;
+                    ) while overlay.abstract_head(tag) or tag == luna_pool.RawTermTag.comptime_call;
                 let axis = code % 0x80000000u32;
                 let verdict = if axis < 16u32 {
                     type_predicates.type_qualifier(tag, axis)
@@ -182,7 +182,7 @@ where
                         return error TrialErr
                             .InvalidImage(
                                 .InvalidRecord,
-                            ) while pool.tag_of(head) != luna_pool.RawTermTag.NOMINAL;
+                            ) while pool.tag_of(head) != luna_pool.RawTermTag.nominal;
                         let n = pool.extra_word(head, 1usize).ok_or(TrialErr.InvalidImage(.InvalidRecord))!;
                         return error TrialErr.InvalidImage(.InvalidRecord) while n == 0u32;
 

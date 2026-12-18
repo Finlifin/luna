@@ -76,9 +76,9 @@ impl:types Program {
 
     fn nominal(*self, t: TermId) -> ?CodegenDecl {
         let p = self.pool.*;
-        let raw = p.tag_of(t).raw match {
-            11u8 => p.data_of(t),
-            12u8 or 15u8 => p.extra_word(t, 0usize)?,
+        let raw = p.tag_of(t) match {
+            .nominal_nullary => p.data_of(t),
+            .nominal or .normal_form_type => p.extra_word(t, 0usize)?,
             _ => return null,
         }
         self.decl(DeclId.new(raw)?)
@@ -94,7 +94,7 @@ impl:types Program {
         let m = self;
         let pool = m.pool.*;
         let tag = pool.tag_of(core);
-        if tag == RawTermTag.RECORD {
+        if tag == RawTermTag.record {
             return m.child(core, index * 2usize + 2usize);
         }
 
@@ -118,7 +118,7 @@ impl:types Program {
         return error LlvmBackendErr.VerificationFailed while index >= d.fields.len_usize();
         let input =
             info.fields.get(d.fields.start_usize() + index).ok_or(LlvmBackendErr.VerificationFailed)!;
-        return input while tag == RawTermTag.NOMINAL_NULLARY;
+        return input while tag == RawTermTag.nominal_nullary;
         var args = Vec<TypeRef>.new();
 
         let count = pool.extra_word(core, 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
@@ -146,8 +146,8 @@ impl:types Program {
         }
 
         let data = p.data_of(t);
-        p.tag_of(t).raw match {
-            0u8 =>
+        p.tag_of(t) match {
+            .primitive =>
                 data match {
                     2u32 => .integer(1u32),
                     3u32 => .integer(32u32),
@@ -162,8 +162,8 @@ impl:types Program {
                     _ => error LlvmBackendErr.UnsupportedIirOp,
                 },
 
-            1u8 => if data == 0u32 { .unit_type } else { .integer(data) },
-            3u8 => {
+            .primitive_bitvec => if data == 0u32 { .unit_type } else { .integer(data) },
+            .optional => {
                 let child = TermId.from_raw(data).ok_or(LlvmBackendErr.VerificationFailed)!;
                 let inner = self.layout(child)!;
                 return self.kind(child) while inner.niche == .option_case_custom;
@@ -173,11 +173,16 @@ impl:types Program {
                 self.storage(t)!
             },
 
-            4u8 => if p.is_thin_pointer(t) { .pointer } else { self.storage(t)! },
-            6u8..=10u8 or 18u8 => .pointer,
-            5u8 => self.kind(TermId.from_raw(data).ok_or(LlvmBackendErr.VerificationFailed)!)!,
-            21u8 or 44u8 or 58u8 => self.kind(self.child(t, 0usize)!)!,
-            11u8 or 12u8 or 15u8 => {
+            .pointer => if p.is_thin_pointer(t) { .pointer } else { self.storage(t)! },
+            .comptime_function
+            or .unsafe_function
+            or .pure_function
+            or .nf_function
+            or .nf_function_collected
+            or .function => .pointer,
+            .lift_op => self.kind(TermId.from_raw(data).ok_or(LlvmBackendErr.VerificationFailed)!)!,
+            .effect_qualified or .type_core or .refinement => self.kind(self.child(t, 0usize)!)!,
+            .nominal_nullary or .nominal or .normal_form_type => {
                 if self.nominal(t) is d? do {
                     if d.kind == .transparent {
                         let _ = self.layout(t)!;

@@ -69,22 +69,22 @@ fn specialize_ref(
         changed = changed or value != prior;
     }
 
-    let rebuilt = if changed { fc.pool.intern(RawTermTag.FUNCTION, 0u32, words.as_slice()) } else { sig }
+    let rebuilt = if changed { fc.pool.intern(RawTermTag.function, 0u32, words.as_slice()) } else { sig }
     TypeRef.with_env(wrap_signature(fc, original.core, rebuilt)!, actual.env)
 }
 
 fn wrap_signature(fc: *Fcu<>, original: TermId, sig: TermId) -> !ElabErr TermId {
     let tag = fc.pool.tag_of(original);
-    return sig while tag == RawTermTag.FUNCTION;
-    if tag == RawTermTag.NF_FUNCTION_COLLECTED {
+    return sig while tag == RawTermTag.function;
+    if tag == RawTermTag.nf_function_collected {
         let raw = fc.pool.extra_word(original, 0usize).ok_or(ElabErr.InvalidType)!;
         let child = TermId.from_raw(raw).ok_or(ElabErr.InvalidType)!;
         let slot = fc.pool.extra_word(original, 1usize).ok_or(ElabErr.InvalidType)!;
         let wrapper = [wrap_signature(fc, child, sig)!.raw_u32(), slot];
         return fc.pool.intern(tag, 0u32, wrapper.as_slice());
     }
-    return error ElabErr.InvalidType while tag.raw < RawTermTag.COMPTIME_FUNCTION.raw
-        or tag.raw > RawTermTag.NF_FUNCTION.raw;
+    return error ElabErr.InvalidType while tag.code() < RawTermTag.comptime_function.code()
+        or tag.code() > RawTermTag.nf_function.code();
     let child = TermId.from_raw(fc.pool.data_of(original)).ok_or(ElabErr.InvalidType)!;
     let wrapped = wrap_signature(fc, child, sig)!;
     fc.pool.alloc_term(tag, wrapped.raw_u32())
@@ -167,7 +167,7 @@ impl Interface {
         let pool = self.scope.*.fc.*.pool;
         let tag = pool.tag_of(term);
 
-        if tag == RawTermTag.ASSOCIATED_TYPE or tag == RawTermTag.ASSOCIATED_VALUE {
+        if (tag matches .associated_type or .associated_value) {
             if self.evidence.* is facts? do {
                 let value = resolve_projection(self.scope.*, facts, term, self.phase.*)!;
                 return term while value == term;
@@ -192,7 +192,7 @@ impl Interface {
         let n = pool.extra_slice(term).len_usize();
         return term while n == 0usize;
 
-        let level = frames + (tag == RawTermTag.FUNCTION).select(1u32, 0u32);
+        let level = frames + (tag == RawTermTag.function).select(1u32, 0u32);
         var words = Vec<u32>.new();
         var changed = false;
 
@@ -259,7 +259,7 @@ fn row_contains(fc: *Fcu<>, declared: TermId, given: TermId, is_effect: bool) ->
 
 -- A refinement shares this physical tag but has no reachability sort.
 fn reachability(fc: *Fcu<>, term: TermId) -> bool {
-    fc.pool.tag_of(term) == RawTermTag.REACHABILITY_QUALIFIED
+    fc.pool.tag_of(term) == RawTermTag.refinement
         and fc.pool.extra_slice(term).len == 3u32
         and fc.pool.extra_word(term, 1usize) == TermId.TY_REACHABILITY.raw_u32()
 }
@@ -280,8 +280,8 @@ fn compatible_result(fc: *Fcu<>, contract: TermId, implementation: TermId) -> bo
             }
             continue;
         }
-        let is_effect = tag == RawTermTag.EFFECT_QUALIFIED;
-        return false while not is_effect and tag != RawTermTag.ERROR_QUALIFIED;
+        let is_effect = tag == RawTermTag.effect_qualified;
+        return false while not is_effect and tag != RawTermTag.error_qualified;
         if tag == pool.tag_of(given) {
             return false while not row_contains(fc, expected, given, is_effect);
             given = TermId.from_raw(pool.extra_word(given, 0usize).unwrap()).unwrap();
@@ -597,7 +597,7 @@ test associated_projection_inputs_keep_only_their_own_runtime_origins {
     let h0 = pool.runtime_hole(0u16);
     let h1 = pool.runtime_hole(1u16);
     let words = [2u32, 3u32, h0.raw_u32(), 1u32, h1.raw_u32()];
-    let term = pool.intern(RawTermTag.ASSOCIATED_TYPE, 0u32, words.as_slice());
+    let term = pool.intern(RawTermTag.associated_type, 0u32, words.as_slice());
     let t = TypeRef.with_env(term, pool.intern_env(atoms.as_slice()));
     let left = projection_input(fc.ref, t, 2usize).unwrap();
     let right = projection_input(fc.ref, t, 4usize).unwrap();

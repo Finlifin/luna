@@ -27,7 +27,7 @@ pub struct TermProbe {
 impl TermProbe {
     pub fn new(tag: RawTermTag, len: u32, structural_end: u32) -> Self {
         var h = StableHasher.new();
-        h.write_u8(tag.raw);
+        h.write_u8(tag.code());
         h.write_u32(len);
         Self {
             state: h,
@@ -93,7 +93,7 @@ pub fn term_capacity(count: usize) -> usize {
 
 impl:probe ReadonlyLane {
     fn probe_disk(*self, i: usize) -> u64 {
-        let row = self.raw(i);
+        let row = self.decode_row(i).unwrap();
         var probe = TermProbe.new(row.tag, row.len, self.structural_end.*);
         if row.len == 0u32 {
             probe.push_disk(row.data);

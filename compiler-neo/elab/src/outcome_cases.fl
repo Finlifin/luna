@@ -65,14 +65,14 @@ test outcome_case_conditions_stay_in_the_contract_region {
     std.panic.assert(body.root != root);
     let view = BodyExprView<.body = body.ref> { id: root }
     let .control_flow(.branch { condition, yes, no: next? }) = view else { std.panic.panic("first guard"); }
-    std.panic.assert_eq(body.op_of(condition), RawOp.LOCAL_READ);
-    std.panic.assert_eq(body.op_of(yes), RawOp.MEM_EFFECT_ATOMIC);
+    std.panic.assert_eq(body.op_of(condition), RawOp.local);
+    std.panic.assert_eq(body.op_of(yes), RawOp.mem_effect_atomic);
     let tail = BodyExprView<.body = body.ref> { id: next }
     let .control_flow(.branch { condition: late, yes: _, no: otherwise? }) = tail else {
         std.panic.panic("second guard");
     }
-    std.panic.assert_eq(body.op_of(late), RawOp.NOT);
-    std.panic.assert_eq(body.op_of(otherwise), RawOp.MEM_EFFECT_ATOMIC);
+    std.panic.assert_eq(body.op_of(late), RawOp.not_op);
+    std.panic.assert_eq(body.op_of(otherwise), RawOp.mem_effect_atomic);
     std
         .panic
         .assert(

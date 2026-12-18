@@ -19,14 +19,14 @@ fn describe(fc: *Fcu<>, core: TermId, out: *String<>, depth: usize) -> !DriverEr
     let pool = fc.pool;
     let tag = pool.tag_of(core);
     let word = pool.data_of(core);
-    let prefix = when {
-        tag == RawTermTag.POINTER => "*",
-        tag == RawTermTag.OPTIONAL => "?",
-        tag == RawTermTag.LIFT => "lift ",
-        tag == RawTermTag.PURE_FUNCTION => "pure ",
-        tag == RawTermTag.UNSAFE_FUNCTION => "unsafe ",
-        tag == RawTermTag.COMPTIME_FUNCTION => "comptime ",
-        else => "",
+    let prefix = tag match {
+        .pointer => "*",
+        .optional => "?",
+        .lift_op => "lift ",
+        .pure_function => "pure ",
+        .unsafe_function => "unsafe ",
+        .comptime_function => "comptime ",
+        _ => "",
     }
 
     if not prefix.is_empty() {
@@ -34,18 +34,12 @@ fn describe(fc: *Fcu<>, core: TermId, out: *String<>, depth: usize) -> !DriverEr
         return describe(fc, TermId.from_raw(word).ok_or(DriverErr.CompilationFailed)!, out, depth + 1usize);
     }
 
-    if
-        tag == RawTermTag.FUNCTION
-            or tag == RawTermTag.ERROR_QUALIFIED
-            or tag == RawTermTag.EFFECT_QUALIFIED
-    {
+    if (tag matches .function or .error_qualified or .effect_qualified) {
         return describe_signature(fc, core, out, depth);
     }
 
-    if
-        tag == RawTermTag.NOMINAL or tag == RawTermTag.NOMINAL_NULLARY or tag == RawTermTag.NORMAL_FORM_TYPE
-    {
-        let raw = if tag == RawTermTag.NOMINAL_NULLARY {
+    if (tag matches .nominal or .nominal_nullary or .normal_form_type) {
+        let raw = if tag == RawTermTag.nominal_nullary {
             word
         } else {
             pool.extra_word(core, 0usize).unwrap()
@@ -54,7 +48,7 @@ fn describe(fc: *Fcu<>, core: TermId, out: *String<>, depth: usize) -> !DriverEr
         let head = DeclId.new(raw).ok_or(DriverErr.CompilationFailed)!;
         let meta = fc.decls.metadata(head).ok_or(DriverErr.CompilationFailed)!;
         out.push_str(fc.strings.get(meta.name).unwrap_or(""));
-        return while tag == RawTermTag.NOMINAL_NULLARY;
+        return while tag == RawTermTag.nominal_nullary;
         out.push_str("<");
 
         for i in 2usize..pool.extra_slice(core).len_usize() {
@@ -106,8 +100,8 @@ fn describe_effect(
 fn describe_signature(fc: *Fcu<>, core: TermId, out: *String<>, depth: usize) -> !DriverErr void {
     let pool = fc.pool;
     let tag = pool.tag_of(core);
-    let function = tag == RawTermTag.FUNCTION;
-    let effects = tag == RawTermTag.EFFECT_QUALIFIED;
+    let function = tag == RawTermTag.function;
+    let effects = tag == RawTermTag.effect_qualified;
     let count = pool.extra_word(core, 1usize).ok_or(DriverErr.CompilationFailed)!.as(usize);
     out
         .push_str(

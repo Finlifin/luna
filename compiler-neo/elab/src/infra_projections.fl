@@ -35,7 +35,7 @@ impl:projections Binder {
 
         if self.member(iface, name) is member? do {
             let item = file.owner(member).ok_or(ElabErr.InvalidDeclaration)!;
-            var tag = RawTermTag.ASSOCIATED_VALUE;
+            var tag = RawTermTag.associated_value;
 
             if spec_method {
                 return null while not item.modifiers.is_spec
@@ -50,7 +50,7 @@ impl:projections Binder {
                 let type_member = not family and (declaration.resolve(annotation)!) == TermId.TY_TYPE;
 
                 if type_member {
-                    tag = RawTermTag.ASSOCIATED_TYPE;
+                    tag = RawTermTag.associated_type;
                 }
             }
 
@@ -235,7 +235,7 @@ impl:projections Binder {
         let key? = row.name else { return null; }
         let target? = self.binding(key)! else { return null; }
         let pool = self.fc.*.pool;
-        return null while pool.tag_of(target) != RawTermTag.ASSOCIATED_VALUE;
+        return null while pool.tag_of(target) != RawTermTag.associated_value;
 
         let member =
             DeclId.new(pool.extra_word(target, 1usize).unwrap()).ok_or(ElabErr.InvalidDeclaration)!;
@@ -277,6 +277,6 @@ impl:projections Binder {
         for i in 0usize..count {
             words.push(args[i].*.raw_u32());
         }
-        pool.intern(RawTermTag.ASSOCIATED_TYPE_CALL, 0u32, words.as_slice())
+        pool.intern(RawTermTag.associated_type_call, 0u32, words.as_slice())
     }
 }

@@ -253,13 +253,13 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         let element = self.extra(id, 2usize)!;
         let count = self.extra(id, 3usize)!;
         let pool = self.pool.*;
-        let length = pool.tag_of(count).raw match {
-            52u8 => {
+        let length = pool.tag_of(count) match {
+            .val_int => {
                 let n = pool.data_of(count);
                 return error LayoutErr.LayoutOverflow while n > i32.MAX.as(u32);
                 n.as(u64)
             },
-            53u8 => {
+            .val_int_big => {
                 let limbs = pool.extra_word(count, 0usize).ok_or(LayoutErr.UnsupportedIncompleteType)!;
                 return error LayoutErr.LayoutOverflow while limbs > 2u32;
                 let lo = pool.extra_word(count, 1usize).unwrap_or(0u32);
@@ -276,7 +276,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
 
     fn nominal(*self, id: TermId, tag: RawTermTag) -> ![AllocErr, LayoutErr] TypeLayout {
         let p = self.pool.*;
-        let zero = tag == RawTermTag.NOMINAL_NULLARY;
+        let zero = tag == RawTermTag.nominal_nullary;
         let head = if zero {
             p.data_of(id)
         } else {
@@ -341,7 +341,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         self
             .aggregate(
                 members.as_slice(),
-                if tag == RawTermTag.ERROR_QUALIFIED {
+                if tag == RawTermTag.error_qualified {
                     NominalKind.enumeration
                 } else {
                     NominalKind.structure
@@ -356,10 +356,10 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         let tag = p.tag_of(id);
         let d = p.data_of(id);
         let word = self.pointer_bytes.*;
-        tag.raw match {
-            0u8 => self.primitive(d),
-            1u8 => self.bitvec(d),
-            3u8 => {
+        tag match {
+            .primitive => self.primitive(d),
+            .primitive_bitvec => self.bitvec(d),
+            .optional => {
                 let child = TermId.from_raw(d).ok_or(LayoutErr.UnsupportedIncompleteType)!;
                 var inner = self.compute(child)!;
 
@@ -371,7 +371,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
                 inner
             },
 
-            4u8 => {
+            .pointer => {
                 -- A borrowed interface carries its own data and table addresses.
                 -- A pointer to that pair still points to ordinary storage.
                 let child = TermId.from_raw(d).ok_or(LayoutErr.UnsupportedIncompleteType)!;
@@ -379,13 +379,22 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
                 scalar(p.is_thin_pointer(id).select(1u64, 2u64) * word.as(u64), word, .niche = .non_zero)
             },
 
-            6u8..=10u8 or 18u8 => scalar(word.as(u64), word, .niche = .non_zero),
-            5u8 => self.compute(TermId.from_raw(d).ok_or(LayoutErr.UnsupportedIncompleteType)!),
-            11u8 or 12u8 or 15u8 => self.nominal(id, tag),
-            13u8 or 14u8 => scalar(word.as(u64) * 2u64, word),
-            19u8 or 22u8 or 23u8 or 24u8 or 26u8 => self.composite(id, tag),
-            21u8 or 44u8 or 58u8 => self.compute(self.extra(id, 0usize)!),
-            2u8 or 34u8 or 35u8 => error LayoutErr.UnsizedType,
+            .comptime_function
+            or .unsafe_function
+            or .pure_function
+            or .nf_function
+            or .nf_function_collected
+            or .function => scalar(word.as(u64), word, .niche = .non_zero),
+            .lift_op => self.compute(TermId.from_raw(d).ok_or(LayoutErr.UnsupportedIncompleteType)!),
+            .nominal_nullary or .nominal or .normal_form_type => self.nominal(id, tag),
+            .trait_object_nullary or .trait_object => scalar(word.as(u64) * 2u64, word),
+            .error_qualified
+            or .contextual_closure
+            or .closure_qualified
+            or .closure_context_value
+            or .record => self.composite(id, tag),
+            .effect_qualified or .type_core or .refinement => self.compute(self.extra(id, 0usize)!),
+            .domain_marker or .contextual_code or .code_pattern => error LayoutErr.UnsizedType,
             _ => error LayoutErr.UnsupportedIncompleteType,
         }
     }
@@ -464,8 +473,8 @@ impl:products SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quo
         return error LayoutErr.UnsupportedIncompleteType while depth >= 512usize or not self.contains(arg);
         let tag = self.tag_of(arg);
         let start = when {
-            tag == RawTermTag.VAL_LIST_CONCAT => 2usize,
-            tag == RawTermTag.VAL_NOMINAL and self.extra_word(arg, 1usize) == u32.MAX => 3usize,
+            tag == RawTermTag.val_list_concat => 2usize,
+            tag == RawTermTag.val_nominal and self.extra_word(arg, 1usize) == u32.MAX => 3usize,
             else => {
                 return error LayoutErr.UnsupportedIncompleteType while self.sort(arg) != Sort.ty;
                 out.try_push(arg)!;
@@ -480,7 +489,7 @@ impl:products SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quo
             let raw = self.extra_word(arg, i).ok_or(LayoutErr.UnsupportedIncompleteType)!;
             let child = TermId.from_raw(raw).ok_or(LayoutErr.UnsupportedIncompleteType)!;
 
-            if tag == RawTermTag.VAL_LIST_CONCAT {
+            if tag == RawTermTag.val_list_concat {
                 self.collect_product(child, out, depth + 1usize)!;
                 continue;
             }

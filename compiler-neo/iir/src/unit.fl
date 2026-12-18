@@ -7,6 +7,7 @@
       严格分离为两种独立 ABI，绝不合并。
     - 零 LLVM 类型或句柄依赖，保证任何后端（LLVM / 原生机器码 / 投影设备后端）可直接消费。
 -}
+use builtin.fmt.{ByteWriter, Debug}
 use keys.{MonoKey, PhysicalCodegenKey}
 use lower_drop.InstanceDrop;
 use luna_base.ExtraSlice;
@@ -16,6 +17,7 @@ use luna_body_ir.{RuntimeDelivery, RuntimeEnvParam, pack2}
 use luna_pool.{EffectRowId, ErrorRowId, RuntimeEnvId, TermId, TypeId, TypeRef}
 use payloads.{InstList, Operands}
 use soa_kit.{SoaRecord, SoaVec}
+use std.hash.{Hash, Hasher}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 use std.sync.{Send, Sync}
@@ -47,190 +49,311 @@ impl IirInstId {
     pub pure fn index(self) -> usize = self.raw.as(usize);
 }
 
-pub struct RawIirOp {
-    pub raw: u8,
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum RawIirOp {
+    unit = 0,
+    lit_bool = 1,
+    lit_char = 2,
+    lit_f16 = 3,
+    lit_bf16 = 4,
+    lit_f32 = 5,
+    lit_f64 = 6,
+    lit_i64 = 7,
+    lit_u64 = 8,
+    lit_str = 9,
+    lit_sym = 10,
+    lit_term = 11,
+    local = 12,
+    fn_ref = 13,
+    static_addr = 14,
+    const_addr = 15,
+    block = 16,
+    let_local = 17,
+    let_pattern = 18,
+    assign_local = 19,
+    assign_place = 20,
+    if_op = 21,
+    match_op = 22,
+    loop_op = 23,
+    break_op = 24,
+    continue_op = 25,
+    return_op = 26,
+    discard_op = 27,
+    unsafe_scope = 28,
+    call_direct = 29,
+    call_indirect = 30,
+    intrinsic_op = 31,
+    dyn_cast = 32,
+    dyn_call = 33,
+    tuple = 34,
+    array = 35,
+    record = 36,
+    anon_record = 37,
+    variant_unit = 38,
+    variant_op = 39,
+    field = 40,
+    anon_field = 41,
+    closure = 42,
+    int_neg = 43,
+    int_binary = 44,
+    float_neg = 45,
+    float_binary = 46,
+    scalar_cmp = 47,
+    bit_eq = 48,
+    not_op = 49,
+    and_op = 50,
+    or_op = 51,
+    unary_conv = 52,
+    bit_index = 53,
+    bit_concat = 54,
+    bit_slice = 55,
+    bit_window = 56,
+    bit_assign = 57,
+    bit_update = 58,
+    bit_write_ptr = 59,
+    address_of = 60,
+    read_ptr = 61,
+    write_ptr = 62,
+    ptr_field = 63,
+    ptr_anon_field = 64,
+    optional_present = 65,
+    optional_absent = 66,
+    error_wrap = 67,
+    error_elim = 68,
+    effect_computation = 69,
+    effect_run = 70,
+    effect_request = 71,
+    effect_handle = 72,
+    effect_resume = 73,
+    cleanup_scope = 74,
+    drop_call = 75,
+    drop_trait_object = 76,
+    runtime_check = 77,
+    abort_oom = 78,
+    drop_call_ptr = 79,
+    ptr_elem = 80,
+    union_init = 81,
+    effect_using = 82,
 }
 
-derive Clone, Copy, Eq, Ord, Hash, Debug for RawIirOp;
+impl Clone for RawIirOp {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for RawIirOp {}
+
+impl Eq for RawIirOp {
+    fn eq(*self, other: *Self) -> bool = self.*.code() == other.*.code();
+}
+
+impl Ord for RawIirOp {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*.code();
+        let b = other.*.code();
+        a.cmp(b.ref)
+    }
+}
+
+impl Hash for RawIirOp {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u8(self.*.code());
+    }
+}
+
+impl Debug for RawIirOp {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("RawIirOp(")!;
+        let bits = self.*.code();
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
 
 impl RawIirOp {
-    pub const UNIT: Self = Self { raw: 0u8 }
-    pub const LIT_BOOL: Self = Self { raw: 1u8 }
-    pub const LIT_CHAR: Self = Self { raw: 2u8 }
-    pub const LIT_F16: Self = Self { raw: 3u8 }
-    pub const LIT_BF16: Self = Self { raw: 4u8 }
-    pub const LIT_F32: Self = Self { raw: 5u8 }
-    pub const LIT_F64: Self = Self { raw: 6u8 }
-    pub const LIT_I64: Self = Self { raw: 7u8 }
-    pub const LIT_U64: Self = Self { raw: 8u8 }
-    pub const LIT_STR: Self = Self { raw: 9u8 }
-    pub const LIT_SYM: Self = Self { raw: 10u8 }
-    pub const LIT_TERM: Self = Self { raw: 11u8 }
-    pub const LOCAL: Self = Self { raw: 12u8 }
-    pub const FN_REF: Self = Self { raw: 13u8 }
-    pub const STATIC_ADDR: Self = Self { raw: 14u8 }
-    pub const CONST_ADDR: Self = Self { raw: 15u8 }
-    pub const BLOCK: Self = Self { raw: 16u8 }
-    pub const LET_LOCAL: Self = Self { raw: 17u8 }
-    pub const LET_PATTERN: Self = Self { raw: 18u8 }
-    pub const ASSIGN_LOCAL: Self = Self { raw: 19u8 }
-    pub const ASSIGN_PLACE: Self = Self { raw: 20u8 }
-    pub const IF_OP: Self = Self { raw: 21u8 }
-    pub const MATCH_OP: Self = Self { raw: 22u8 }
-    pub const LOOP_OP: Self = Self { raw: 23u8 }
-    pub const BREAK_OP: Self = Self { raw: 24u8 }
-    pub const CONTINUE_OP: Self = Self { raw: 25u8 }
-    pub const RETURN_OP: Self = Self { raw: 26u8 }
-    pub const DISCARD: Self = Self { raw: 27u8 }
-    pub const UNSAFE_SCOPE: Self = Self { raw: 28u8 }
-    pub const CALL_DIRECT: Self = Self { raw: 29u8 }
-    pub const CALL_INDIRECT: Self = Self { raw: 30u8 }
-    pub const INTRINSIC: Self = Self { raw: 31u8 }
-    pub const DYN_CAST: Self = Self { raw: 32u8 }
-    pub const DYN_CALL: Self = Self { raw: 33u8 }
-    pub const TUPLE: Self = Self { raw: 34u8 }
-    pub const ARRAY: Self = Self { raw: 35u8 }
-    pub const RECORD: Self = Self { raw: 36u8 }
-    pub const ANON_RECORD: Self = Self { raw: 37u8 }
-    pub const VARIANT_UNIT: Self = Self { raw: 38u8 }
-    pub const VARIANT: Self = Self { raw: 39u8 }
-    pub const FIELD: Self = Self { raw: 40u8 }
-    pub const ANON_FIELD: Self = Self { raw: 41u8 }
-    pub const CLOSURE: Self = Self { raw: 42u8 }
-    pub const INT_NEG: Self = Self { raw: 43u8 }
-    pub const INT_BINARY: Self = Self { raw: 44u8 }
-    pub const FLOAT_NEG: Self = Self { raw: 45u8 }
-    pub const FLOAT_BINARY: Self = Self { raw: 46u8 }
-    pub const SCALAR_CMP: Self = Self { raw: 47u8 }
-    pub const BIT_EQ: Self = Self { raw: 48u8 }
-    pub const NOT_OP: Self = Self { raw: 49u8 }
-    pub const AND_OP: Self = Self { raw: 50u8 }
-    pub const OR_OP: Self = Self { raw: 51u8 }
-    pub const UNARY_CONV: Self = Self { raw: 52u8 }
-    pub const BIT_INDEX: Self = Self { raw: 53u8 }
-    pub const BIT_CONCAT: Self = Self { raw: 54u8 }
-    pub const BIT_SLICE: Self = Self { raw: 55u8 }
-    pub const BIT_WINDOW: Self = Self { raw: 56u8 }
-    pub const BIT_ASSIGN: Self = Self { raw: 57u8 }
-    pub const BIT_UPDATE: Self = Self { raw: 58u8 }
-    pub const BIT_WRITE_PTR: Self = Self { raw: 59u8 }
-    pub const ADDRESS_OF: Self = Self { raw: 60u8 }
-    pub const READ_PTR: Self = Self { raw: 61u8 }
-    pub const WRITE_PTR: Self = Self { raw: 62u8 }
-    pub const PTR_FIELD: Self = Self { raw: 63u8 }
-    pub const PTR_ANON_FIELD: Self = Self { raw: 64u8 }
-    pub const OPTIONAL_PRESENT: Self = Self { raw: 65u8 }
-    pub const OPTIONAL_ABSENT: Self = Self { raw: 66u8 }
-    pub const ERROR_WRAP: Self = Self { raw: 67u8 }
-    pub const ERROR_ELIM: Self = Self { raw: 68u8 }
-    pub const EFFECT_COMPUTATION: Self = Self { raw: 69u8 }
-    pub const EFFECT_RUN: Self = Self { raw: 70u8 }
-    pub const EFFECT_REQUEST: Self = Self { raw: 71u8 }
-    pub const EFFECT_HANDLE: Self = Self { raw: 72u8 }
-    pub const EFFECT_RESUME: Self = Self { raw: 73u8 }
-    pub const CLEANUP_SCOPE: Self = Self { raw: 74u8 }
-    pub const DROP_CALL: Self = Self { raw: 75u8 }
-    pub const DROP_TRAIT_OBJECT: Self = Self { raw: 76u8 }
-    pub const RUNTIME_CHECK: Self = Self { raw: 77u8 }
-    pub const ABORT_OOM: Self = Self { raw: 78u8 }
-    pub const DROP_CALL_PTR: Self = Self { raw: 79u8 }
-    pub const PTR_ELEM: Self = Self { raw: 80u8 }
-    pub const UNION_INIT: Self = Self { raw: 81u8 }
-    pub const EFFECT_USING: Self = Self { raw: 82u8 }
+    pub pure fn code(self) -> u8 = self'bitvec.as(u8);
 
     pub pure fn name(self) -> str {
-        self.raw match {
-            0u8 => "unit",
-            1u8 => "lit_bool",
-            2u8 => "lit_char",
-            3u8 => "lit_f16",
-            4u8 => "lit_bf16",
-            5u8 => "lit_f32",
-            6u8 => "lit_f64",
-            7u8 => "lit_i64",
-            8u8 => "lit_u64",
-            9u8 => "lit_str",
-            10u8 => "lit_sym",
-            11u8 => "lit_term",
-            12u8 => "local",
-            13u8 => "fn_ref",
-            14u8 => "static_addr",
-            15u8 => "const_addr",
-            16u8 => "block",
-            17u8 => "let_local",
-            18u8 => "let_pattern",
-            19u8 => "assign_local",
-            20u8 => "assign_place",
-            21u8 => "if",
-            22u8 => "match",
-            23u8 => "loop",
-            24u8 => "break",
-            25u8 => "continue",
-            26u8 => "return",
-            27u8 => "discard",
-            28u8 => "unsafe_scope",
-            29u8 => "call_direct",
-            30u8 => "call_indirect",
-            31u8 => "intrinsic",
-            32u8 => "dyn_cast",
-            33u8 => "dyn_call",
-            34u8 => "tuple",
-            35u8 => "array",
-            36u8 => "record",
-            37u8 => "anon_record",
-            38u8 => "variant_unit",
-            39u8 => "variant",
-            40u8 => "field",
-            41u8 => "anon_field",
-            42u8 => "closure",
-            43u8 => "int_neg",
-            44u8 => "int_binary",
-            45u8 => "float_neg",
-            46u8 => "float_binary",
-            47u8 => "scalar_cmp",
-            48u8 => "bit_eq",
-            49u8 => "not",
-            50u8 => "and",
-            51u8 => "or",
-            52u8 => "unary_conv",
-            53u8 => "bit_index",
-            54u8 => "bit_concat",
-            55u8 => "bit_slice",
-            56u8 => "bit_window",
-            57u8 => "bit_assign",
-            58u8 => "bit_update",
-            59u8 => "bit_write_ptr",
-            60u8 => "address_of",
-            61u8 => "read_ptr",
-            62u8 => "write_ptr",
-            63u8 => "ptr_field",
-            64u8 => "ptr_anon_field",
-            65u8 => "optional_present",
-            66u8 => "optional_absent",
-            67u8 => "error_wrap",
-            68u8 => "error_elim",
-            69u8 => "effect_computation",
-            70u8 => "effect_run",
-            71u8 => "effect_request",
-            72u8 => "effect_handle",
-            73u8 => "effect_resume",
-            74u8 => "cleanup_scope",
-            75u8 => "drop_call",
-            76u8 => "drop_trait_object",
-            77u8 => "runtime_check",
-            78u8 => "abort_oom",
-            79u8 => "drop_call_ptr",
-            80u8 => "ptr_elem",
-            81u8 => "union_init",
-            82u8 => "effect_using",
-            _ => "invalid",
+        self match {
+            .unit => "unit",
+            .lit_bool => "lit_bool",
+            .lit_char => "lit_char",
+            .lit_f16 => "lit_f16",
+            .lit_bf16 => "lit_bf16",
+            .lit_f32 => "lit_f32",
+            .lit_f64 => "lit_f64",
+            .lit_i64 => "lit_i64",
+            .lit_u64 => "lit_u64",
+            .lit_str => "lit_str",
+            .lit_sym => "lit_sym",
+            .lit_term => "lit_term",
+            .local => "local",
+            .fn_ref => "fn_ref",
+            .static_addr => "static_addr",
+            .const_addr => "const_addr",
+
+            .block => "block",
+            .let_local => "let_local",
+            .let_pattern => "let_pattern",
+            .assign_local => "assign_local",
+            .assign_place => "assign_place",
+            .if_op => "if",
+            .match_op => "match",
+            .loop_op => "loop",
+            .break_op => "break",
+            .continue_op => "continue",
+            .return_op => "return",
+            .discard_op => "discard",
+            .unsafe_scope => "unsafe_scope",
+
+            .call_direct => "call_direct",
+            .call_indirect => "call_indirect",
+            .intrinsic_op => "intrinsic",
+            .dyn_cast => "dyn_cast",
+            .dyn_call => "dyn_call",
+
+            .tuple => "tuple",
+            .array => "array",
+            .record => "record",
+            .anon_record => "anon_record",
+            .variant_unit => "variant_unit",
+            .variant_op => "variant",
+            .field => "field",
+            .anon_field => "anon_field",
+            .closure => "closure",
+
+            .int_neg => "int_neg",
+            .int_binary => "int_binary",
+            .float_neg => "float_neg",
+            .float_binary => "float_binary",
+            .scalar_cmp => "scalar_cmp",
+            .bit_eq => "bit_eq",
+            .not_op => "not",
+            .and_op => "and",
+            .or_op => "or",
+            .unary_conv => "unary_conv",
+            .bit_index => "bit_index",
+            .bit_concat => "bit_concat",
+            .bit_slice => "bit_slice",
+            .bit_window => "bit_window",
+            .bit_assign => "bit_assign",
+            .bit_update => "bit_update",
+            .bit_write_ptr => "bit_write_ptr",
+
+            .address_of => "address_of",
+            .read_ptr => "read_ptr",
+            .write_ptr => "write_ptr",
+            .ptr_field => "ptr_field",
+            .ptr_anon_field => "ptr_anon_field",
+            .optional_present => "optional_present",
+            .optional_absent => "optional_absent",
+
+            .error_wrap => "error_wrap",
+            .error_elim => "error_elim",
+            .effect_computation => "effect_computation",
+            .effect_run => "effect_run",
+            .effect_request => "effect_request",
+            .effect_handle => "effect_handle",
+            .effect_resume => "effect_resume",
+
+            .cleanup_scope => "cleanup_scope",
+            .drop_call => "drop_call",
+            .drop_trait_object => "drop_trait_object",
+            .runtime_check => "runtime_check",
+            .abort_oom => "abort_oom",
+            .drop_call_ptr => "drop_call_ptr",
+            .ptr_elem => "ptr_elem",
+            .union_init => "union_init",
+            .effect_using => "effect_using",
         }
     }
 
     pub pure fn is_packet(self) -> bool {
-        self.raw match {
-            15u8..=65u8 or 67u8..=77u8 or 79u8..=82u8 => true,
-            _ => false,
+        self match {
+            .unit
+            or .lit_bool
+            or .lit_char
+            or .lit_f16
+            or .lit_bf16
+            or .lit_f32
+            or .lit_f64
+            or .lit_i64
+            or .lit_u64
+            or .lit_str
+            or .lit_sym
+            or .lit_term
+            or .local
+            or .fn_ref
+            or .static_addr
+            or .optional_absent
+            or .abort_oom => false,
+            .const_addr
+            or .block
+            or .let_local
+            or .let_pattern
+            or .assign_local
+            or .assign_place
+            or .if_op
+            or .match_op
+            or .loop_op
+            or .break_op
+            or .continue_op
+            or .return_op
+            or .discard_op
+            or .unsafe_scope
+            or .call_direct
+            or .call_indirect
+            or .intrinsic_op
+            or .dyn_cast
+            or .dyn_call
+            or .tuple
+            or .array
+            or .record
+            or .anon_record
+            or .variant_unit
+            or .variant_op
+            or .field
+            or .anon_field
+            or .closure
+            or .int_neg
+            or .int_binary
+            or .float_neg
+            or .float_binary
+            or .scalar_cmp
+            or .bit_eq
+            or .not_op
+            or .and_op
+            or .or_op
+            or .unary_conv
+            or .bit_index
+            or .bit_concat
+            or .bit_slice
+            or .bit_window
+            or .bit_assign
+            or .bit_update
+            or .bit_write_ptr
+            or .address_of
+            or .read_ptr
+            or .write_ptr
+            or .ptr_field
+            or .ptr_anon_field
+            or .optional_present
+            or .error_wrap
+            or .error_elim
+            or .effect_computation
+            or .effect_run
+            or .effect_request
+            or .effect_handle
+            or .effect_resume
+            or .cleanup_scope
+            or .drop_call
+            or .drop_trait_object
+            or .runtime_check
+            or .drop_call_ptr
+            or .ptr_elem
+            or .union_init
+            or .effect_using => true,
         }
     }
 }
@@ -414,7 +537,7 @@ where
     pub fn needs_drop_frame(*self) -> bool {
         for i in 0usize..self.inst_count() {
             let id = IirInstId.new(i.as(u32)).unwrap();
-            continue while self.op_of(id) != RawIirOp.CLEANUP_SCOPE;
+            continue while self.op_of(id) != RawIirOp.cleanup_scope;
             if self.operands(id) is packet? do {
                 return true while not packet.aux.is_empty();
             }

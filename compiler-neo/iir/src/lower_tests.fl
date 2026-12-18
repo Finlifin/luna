@@ -58,10 +58,10 @@ test specialized_flow_and_cleanup_retain_order {
             .unwrap();
     let aggregate = fc.decls.add();
     let dynamic = fc.decls.add();
-    let erased = fc.pool.alloc_term(RawTermTag.TRAIT_OBJECT_NULLARY, dynamic.raw_u32());
+    let erased = fc.pool.alloc_term(RawTermTag.trait_object_nullary, dynamic.raw_u32());
     let members = [TermId.TY_U32, erased, erased];
     std.panic.assert(fc.decls.set_fields(aggregate, members.as_slice()));
-    let holder = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, aggregate.raw_u32()));
+    let holder = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.nominal_nullary, aggregate.raw_u32()));
     let _ =
         b
             .push_local(
@@ -76,7 +76,7 @@ test specialized_flow_and_cleanup_retain_order {
             )
             .unwrap();
     let x = b.local_read(slot, .span = origin()).unwrap();
-    let total = b.binary(RawOp.INT_ADD, x, x, ty, .span = origin()).unwrap();
+    let total = b.binary(RawOp.int_add, x, x, ty, .span = origin()).unwrap();
     let body = b.finish(total).unwrap();
     var summary = certificate();
     summary.cleanup_sites = ExtraSlice.new(0u32, 18u32).unwrap();
@@ -170,7 +170,7 @@ test global_substitution_eliminates_quote_slot {
         .unwrap();
     let obj = fc.decls.add();
     let holes = [fc.pool.runtime_hole(0u16)];
-    let formal = fc.pool.application(RawTermTag.NOMINAL, obj, holes.as_slice());
+    let formal = fc.pool.application(RawTermTag.nominal, obj, holes.as_slice());
     let params = [RuntimeAtom { kind: .rigid_param, payload_a: decl.raw_u32(), payload_b: 0u32 }];
     let ty = TypeRef.with_env(formal, fc.pool.intern_env(params.as_slice()));
     let local =
@@ -209,7 +209,7 @@ test global_substitution_eliminates_quote_slot {
     std.panic.assert(not ir.needs_drop_frame());
     std.panic.assert(ir.return_env.is_empty());
     let t = TermId.from_raw(fc.pool.extra_word(ir.return_ty.term(), 2usize).unwrap()).unwrap();
-    std.panic.assert_eq(fc.pool.tag_of(t), RawTermTag.RUNTIME_GLOBAL);
+    std.panic.assert_eq(fc.pool.tag_of(t), RawTermTag.runtime_global);
     let open =
         lower_body(fc.ref, body.ref, summary.ref, empty, logical(decl), physical(decl), args).unwrap();
     std.panic.assert_eq(open.env_params.len(), 1usize);
@@ -222,7 +222,7 @@ test explicit_match_edges_and_guards {
     let decl = fc.decls.add();
     let domain = fc.decls.add();
     var b = BodyIrBuilder<>.new(decl);
-    let input = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, domain.raw_u32()));
+    let input = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.nominal_nullary, domain.raw_u32()));
     let ty = TypeRef.pure_core(TermId.TY_I32);
     let local =
         b
@@ -240,8 +240,8 @@ test explicit_match_edges_and_guards {
     let read = b.local_read(local).unwrap();
     let a = b.variant_pattern(domain, 0u32, Slice<PatId>.empty()).unwrap();
     let c = b.variant_pattern(domain, 1u32, Slice<PatId>.empty()).unwrap();
-    let x = b.push_expr(RawOp.LIT_I64, 3u64, ty);
-    let y = b.push_expr(RawOp.LIT_I64, 5u64, ty);
+    let x = b.push_expr(RawOp.lit_i64, 3u64, ty);
+    let y = b.push_expr(RawOp.lit_i64, 5u64, ty);
     let arms = [MatchArm { pattern: a, body: x }, MatchArm { pattern: c, body: y }];
     let variants = [VariantDomain { decl: domain, tag_count: 2u32 }];
     let plan = b.compile_match(input, arms.as_slice(), .domains = variants.as_slice()).unwrap();
@@ -266,7 +266,7 @@ test explicit_match_edges_and_guards {
     }
     std.panic.assert_eq(dispatch.branches.len(), 3usize);
     std.panic.assert(dispatch.root > 0u32);
-    std.panic.assert_eq(ir.op_of(dispatch.scrutinee), RawIirOp.LOCAL);
+    std.panic.assert_eq(ir.op_of(dispatch.scrutinee), RawIirOp.local);
     let node = ir.decision(dispatch, DecisionIdx.new(dispatch.root.as(usize)).unwrap()).unwrap();
     let .switch_tag { implementation: _, domain: size, targets, fallback } = node.action else {
         std.panic.assert(false);
@@ -287,9 +287,9 @@ test nested_packed_newtype_crosses_word_boundaries {
     let inner = fc.decls.add();
     let wrap = fc.decls.add();
     let outer = fc.decls.add();
-    let tiny = fc.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, inner.raw_u32());
-    let newtype_ty = fc.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, wrap.raw_u32());
-    let result_ty = fc.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, outer.raw_u32());
+    let tiny = fc.pool.alloc_term(RawTermTag.nominal_nullary, inner.raw_u32());
+    let newtype_ty = fc.pool.alloc_term(RawTermTag.nominal_nullary, wrap.raw_u32());
+    let result_ty = fc.pool.alloc_term(RawTermTag.nominal_nullary, outer.raw_u32());
     let nested = [TermId.TY_BOOL, TermId.TY_U64];
     let repr = [tiny];
     let combo = [newtype_ty, TermId.TY_BOOL];
@@ -297,22 +297,22 @@ test nested_packed_newtype_crosses_word_boundaries {
     std.panic.assert(fc.decls.set_fields(wrap, repr.as_slice()));
     std.panic.assert(fc.decls.set_fields(outer, combo.as_slice(), .kind = .packed_bit));
     var b = BodyIrBuilder<>.new(owner);
-    let flag = b.push_expr(RawOp.LIT_BOOL, 1u64, TypeRef.pure_core(TermId.TY_BOOL));
-    let full = b.push_expr(RawOp.LIT_U64, u64.MAX, TypeRef.pure_core(TermId.TY_U64));
+    let flag = b.push_expr(RawOp.lit_bool, 1u64, TypeRef.pure_core(TermId.TY_BOOL));
+    let full = b.push_expr(RawOp.lit_u64, u64.MAX, TypeRef.pure_core(TermId.TY_U64));
     let args = [BodyOperand.word(2u32), BodyOperand.expr(flag), BodyOperand.expr(full)];
     let child =
-        b.packet_expr(RawOp.RECORD, .decl(inner), args.as_slice(), TypeRef.pure_core(tiny)).unwrap();
+        b.packet_expr(RawOp.record, .decl(inner), args.as_slice(), TypeRef.pure_core(tiny)).unwrap();
     let converted =
         b
             .push_expr(
-                RawOp.UNARY_CONV,
+                RawOp.unary_conv,
                 pack_sub(1u8, child.raw_u32()),
                 TypeRef.pure_core(newtype_ty),
                 .span = origin(),
             );
     let items = [BodyOperand.word(2u32), BodyOperand.expr(converted), BodyOperand.expr(flag)];
     let result =
-        b.packet_expr(RawOp.RECORD, .decl(outer), items.as_slice(), TypeRef.pure_core(result_ty)).unwrap();
+        b.packet_expr(RawOp.record, .decl(outer), items.as_slice(), TypeRef.pure_core(result_ty)).unwrap();
     let body = b.finish(result).unwrap();
     let summary = certificate();
     let ir =
@@ -351,24 +351,24 @@ test error_transfer_has_one_source_and_two_lazy_projections {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let owner = fc.decls.add();
     let e = fc.decls.add();
-    let errors = [fc.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, e.raw_u32())];
+    let errors = [fc.pool.alloc_term(RawTermTag.nominal_nullary, e.raw_u32())];
     let qualified = fc.pool.error_result(TermId.TY_U32, errors.as_slice());
     let ty = TypeRef.pure_core(TermId.TY_U32);
     var b = BodyIrBuilder<>.new(owner);
-    let value = b.push_expr(RawOp.LIT_U64, 37u64, ty, .span = origin());
+    let value = b.push_expr(RawOp.lit_u64, 37u64, ty, .span = origin());
     let result =
         b
             .push_expr(
-                RawOp.ERROR_CONVERT,
+                RawOp.error_convert,
                 pack_sub(0u8, value.raw_u32()),
                 TypeRef.pure_core(qualified),
                 .span = origin(),
             );
-    let prop = b.push_expr(RawOp.ERROR_PROPAGATE, result.raw_u32().as(u64), ty, .span = origin());
+    let prop = b.push_expr(RawOp.error_propagate, result.raw_u32().as(u64), ty, .span = origin());
     let body = b.finish(prop).unwrap();
     let row = [1u32, errors[0usize].*.raw_u32()];
     var summary = certificate();
-    let row_id = fc.pool.intern(RawTermTag.ERROR_ROW, 0u32, row.as_slice());
+    let row_id = fc.pool.intern(RawTermTag.error_row, 0u32, row.as_slice());
     summary.error_row = ErrorRowId.from_term(fc.pool.ref, row_id).unwrap();
     let ir =
         lower_body(
@@ -421,7 +421,7 @@ fn check_handler(generic: bool) {
     let owner = fc.decls.add();
     let op = fc.decls.add();
     let fields = [TermId.TY_U32.raw_u32(), 0u32];
-    let signature = TypeRef.pure_core(fc.pool.intern(RawTermTag.FUNCTION, 0u32, fields.as_slice()));
+    let signature = TypeRef.pure_core(fc.pool.intern(RawTermTag.function, 0u32, fields.as_slice()));
     let ty = TypeRef.pure_core(TermId.TY_U32);
     let params = [fc.pool.try_bound(0u32, 0u32, 0u32).unwrap()];
     let args = if generic { params.as_slice() } else { Slice<TermId>.empty() }
@@ -446,12 +446,12 @@ fn check_handler(generic: bool) {
     let request =
         [BodyOperand.decl(op), BodyOperand.word(key), BodyOperand.ty(signature), BodyOperand.word(0u32)];
     let ask =
-        b.packet_expr(RawOp.EFFECT_REQUEST, .word(0u32), request.as_slice(), ty, .span = origin()).unwrap();
+        b.packet_expr(RawOp.effect_request, .word(0u32), request.as_slice(), ty, .span = origin()).unwrap();
     let effects = [BodyOperand.word(1u32), BodyOperand.decl(op), BodyOperand.word(key)];
     let saved =
         b
             .packet_expr(
-                RawOp.EFFECT_COMPUTATION,
+                RawOp.effect_computation,
                 .expr(ask),
                 effects.as_slice(),
                 suspended,
@@ -473,7 +473,7 @@ fn check_handler(generic: bool) {
             BodyOperand.expr(arm),
         ];
     let result =
-        b.packet_expr(RawOp.EFFECT_HANDLE, .expr(saved), slots.as_slice(), ty, .span = origin()).unwrap();
+        b.packet_expr(RawOp.effect_handle, .expr(saved), slots.as_slice(), ty, .span = origin()).unwrap();
     let body = b.finish(result).unwrap();
     let summary = certificate();
     let actual = [ty];
@@ -530,8 +530,8 @@ test allocator_decision_uses_decl_and_singleton_identities {
     let decider = fc.decls.add();
     let allocation = fc.decls.add();
     let domain = fc.decls.add();
-    let alloc_error = fc.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, allocation.raw_u32());
-    let domain_error = fc.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, domain.raw_u32());
+    let alloc_error = fc.pool.alloc_term(RawTermTag.nominal_nullary, allocation.raw_u32());
+    let domain_error = fc.pool.alloc_term(RawTermTag.nominal_nullary, domain.raw_u32());
     let policy = AllocationContract {
         decider: decider,
         default_allocator: GlobalRuntimeId.new(802u32).unwrap(),
@@ -545,15 +545,15 @@ test allocator_decision_uses_decl_and_singleton_identities {
     let env = fc.pool.intern_env(params.as_slice());
     let quote_hole = fc.pool.runtime_hole(0u16);
     let recipe = [decider.raw_u32(), TermId.TY_ERROR_ROW.raw_u32(), 0u32, 1u32, quote_hole.raw_u32()];
-    let delayed = fc.pool.intern(RawTermTag.COMPTIME_CALL, 0u32, recipe.as_slice());
+    let delayed = fc.pool.intern(RawTermTag.comptime_call, 0u32, recipe.as_slice());
     let pair = [delayed.raw_u32(), TermId.TY_U32.raw_u32()];
-    let deferred = fc.pool.intern(RawTermTag.DEFERRED_ERROR_RESULT, 0u32, pair.as_slice());
+    let deferred = fc.pool.intern(RawTermTag.deferred_error_result, 0u32, pair.as_slice());
     let member = [domain_error];
     let domain_result = fc.pool.error_result(deferred, member.as_slice());
     let known = [2u32, delayed.raw_u32(), domain_error.raw_u32()];
     let unknown = [1u32, delayed.raw_u32()];
-    let with_domain = fc.pool.intern(RawTermTag.ERROR_ROW, 0u32, known.as_slice());
-    let plain = fc.pool.intern(RawTermTag.ERROR_ROW, 0u32, unknown.as_slice());
+    let with_domain = fc.pool.intern(RawTermTag.error_row, 0u32, known.as_slice());
+    let plain = fc.pool.intern(RawTermTag.error_row, 0u32, unknown.as_slice());
 
     for i in 0usize..2usize {
         let call_result = if i == 0usize { deferred } else { domain_result }
@@ -581,7 +581,7 @@ test allocator_decision_uses_decl_and_singleton_identities {
         let err =
             b
                 .push_expr(
-                    RawOp.VARIANT_UNIT,
+                    RawOp.variant_unit,
                     pack2(allocation.raw_u32(), 0u32),
                     TypeRef.pure_core(alloc_error),
                     .span = origin(),
@@ -589,7 +589,7 @@ test allocator_decision_uses_decl_and_singleton_identities {
         let failure =
             b
                 .push_expr(
-                    RawOp.ERROR_CONVERT,
+                    RawOp.error_convert,
                     pack_sub(1u8, err.raw_u32()),
                     TypeRef.with_env(call_result, env),
                     .span = origin(),
@@ -629,8 +629,8 @@ test allocator_decision_uses_decl_and_singleton_identities {
         }
         let source = global.input(scope.statements, 0usize).unwrap();
         let stop = global.input(scope.statements, 1usize).unwrap();
-        std.panic.assert_eq(global.op_of(source), RawIirOp.VARIANT_UNIT);
-        std.panic.assert_eq(global.op_of(stop), RawIirOp.ABORT_OOM);
+        std.panic.assert_eq(global.op_of(source), RawIirOp.variant_unit);
+        std.panic.assert_eq(global.op_of(stop), RawIirOp.abort_oom);
 
         let other =
             lower_body(
@@ -645,7 +645,7 @@ test allocator_decision_uses_decl_and_singleton_identities {
                 .allocation = policy,
             )
                 .unwrap();
-        std.panic.assert_eq(other.op_of(other.root.unwrap()), RawIirOp.ERROR_WRAP);
+        std.panic.assert_eq(other.op_of(other.root.unwrap()), RawIirOp.error_wrap);
         std.panic.assert_eq(fc.pool.extra_word(other.error_row.term(), 0usize), i.as(u32) + 1u32);
 
         let dynamic =
@@ -661,7 +661,7 @@ test allocator_decision_uses_decl_and_singleton_identities {
             )
                 .unwrap();
         std.panic.assert_eq(dynamic.env_params.len(), 1usize);
-        std.panic.assert_eq(dynamic.op_of(dynamic.root.unwrap()), RawIirOp.ERROR_WRAP);
+        std.panic.assert_eq(dynamic.op_of(dynamic.root.unwrap()), RawIirOp.error_wrap);
         std.panic.assert_eq(fc.pool.extra_word(dynamic.error_row.term(), 0usize), i.as(u32) + 1u32);
 
         var unrelated = policy;
@@ -700,8 +700,8 @@ test instantiated_drop_uses_overlay_and_records_concrete_method {
     let binder = fc.pool.try_bound(0u32, 0u32, 0u32).unwrap();
     let params = [binder];
     let actual = [TermId.TY_U32];
-    let pattern = fc.pool.application(RawTermTag.NOMINAL, nominal, params.as_slice());
-    let subject = fc.pool.application(RawTermTag.NOMINAL, nominal, actual.as_slice());
+    let pattern = fc.pool.application(RawTermTag.nominal, nominal, params.as_slice());
+    let subject = fc.pool.application(RawTermTag.nominal, nominal, actual.as_slice());
     std.panic.assert(fc.decls.set_fields(nominal, params.as_slice()));
     var table = ImplIndexBuilder.new();
     let entry = ImplEntry {
@@ -729,7 +729,7 @@ test instantiated_drop_uses_overlay_and_records_concrete_method {
                 },
             )
             .unwrap();
-    let root = b.push_expr(RawOp.UNIT, 0u64, TypeRef.pure_core(TermId.TY_UNIT), .span = origin());
+    let root = b.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.TY_UNIT), .span = origin());
     let body = b.finish(root).unwrap();
     var summary = certificate();
     let words = [0u32, 0u32, 0u32, 0u32, 0u32, u32.MAX];
@@ -798,10 +798,10 @@ test call_targets_follow_emitted_instructions_across_reordering {
                 },
             )
             .unwrap();
-    let head = b.push_expr(RawOp.FUNCTION, callee.raw_u32().as(u64), ty, .span = origin());
+    let head = b.push_expr(RawOp.function, callee.raw_u32().as(u64), ty, .span = origin());
     let x = b.call(head, Slice<luna_body_ir.ExprId>.empty(), ty, .span = origin()).unwrap();
     let y = b.call(head, Slice<luna_body_ir.ExprId>.empty(), ty, .span = origin()).unwrap();
-    let total = b.binary(RawOp.INT_SUB, y, x, ty, .span = origin()).unwrap();
+    let total = b.binary(RawOp.int_sub, y, x, ty, .span = origin()).unwrap();
     let body = b.finish(total).unwrap();
     var edges = discovery.Discovered { keys: Vec<PhysicalCodegenKey>.new(), indices: Vec<u32>.new() }
     var first = physical(callee);
@@ -854,10 +854,10 @@ test quote_formals_are_separate_from_pointer_contracts_and_both_rows {
     let root = b.local_read(value).unwrap();
     let body = b.finish(root).unwrap();
     let holes = [fc.pool.runtime_hole(0u16)];
-    let op = fc.pool.application(RawTermTag.NOMINAL, fc.decls.add(), holes.as_slice());
+    let op = fc.pool.application(RawTermTag.nominal, fc.decls.add(), holes.as_slice());
     let row = [1u32, op.raw_u32()];
-    let error_terms = fc.pool.intern(RawTermTag.ERROR_ROW, 0u32, row.as_slice());
-    let effect_terms = fc.pool.intern(RawTermTag.EFFECT_ROW, 0u32, row.as_slice());
+    let error_terms = fc.pool.intern(RawTermTag.error_row, 0u32, row.as_slice());
+    let effect_terms = fc.pool.intern(RawTermTag.effect_row, 0u32, row.as_slice());
     var summary =
         FnVerificationSummary
             .new(
@@ -890,7 +890,7 @@ test projected_quote_carriers_precede_explicit_slots_and_preserve_aliases {
     let callee = fc.decls.add();
     var b = BodyIrBuilder<>.new(decl);
     let fields = [2u32, 1u32, TermId.TY_U32.raw_u32(), 2u32, TermId.TY_PTR_U8.raw_u32()];
-    let rec = TypeRef.pure_core(fc.pool.intern(RawTermTag.RECORD, 0u32, fields.as_slice()));
+    let rec = TypeRef.pure_core(fc.pool.intern(RawTermTag.record, 0u32, fields.as_slice()));
     var meta = LocalMeta {
         name: SymId.EMPTY,
         ty: rec,
@@ -905,21 +905,21 @@ test projected_quote_carriers_precede_explicit_slots_and_preserve_aliases {
     let base = b.local_read(s).unwrap();
     let val = b.local_read(n).unwrap();
     let field =
-        b.push_expr(RawOp.ANON_FIELD, pack2(base.raw_u32(), 1u32), TypeRef.pure_core(TermId.TY_PTR_U8));
-    let ptr = fc.pool.alloc_term(RawTermTag.POINTER, TermId.TY_U32.raw_u32());
-    let address = b.push_expr(RawOp.ADDRESS_OF, val.raw_u32().as(u64), TypeRef.pure_core(ptr));
+        b.push_expr(RawOp.anon_field, pack2(base.raw_u32(), 1u32), TypeRef.pure_core(TermId.TY_PTR_U8));
+    let ptr = fc.pool.alloc_term(RawTermTag.pointer, TermId.TY_U32.raw_u32());
+    let address = b.push_expr(RawOp.address_of, val.raw_u32().as(u64), TypeRef.pure_core(ptr));
     let a = RuntimeAtom { kind: .field_proj, payload_a: s.raw_u32(), payload_b: 1u32 }
     let c = RuntimeAtom { kind: .local_slot, payload_a: n.raw_u32(), payload_b: 1u32 }
     let frozen = fc.pool.intern_env([c, a].as_slice());
     let env = fc.pool.intern_env([a].as_slice());
     let open =
-        fc.pool.application(RawTermTag.NOMINAL, fc.decls.add(), [fc.pool.runtime_hole(0u16)].as_slice());
+        fc.pool.application(RawTermTag.nominal, fc.decls.add(), [fc.pool.runtime_hole(0u16)].as_slice());
     let ty = TypeRef.with_env(open, env);
     let args = [BodyOperand.word(1u32), .env(frozen), .ty(ty)];
-    let head = b.packet_expr(RawOp.FUNCTION_INSTANCE, .decl(callee), args.as_slice(), meta.ty).unwrap();
+    let head = b.packet_expr(RawOp.function_instance, .decl(callee), args.as_slice(), meta.ty).unwrap();
     let actual = [BodyOperand.word(0u32), .word(2u32), .word(0u32), .expr(address), .expr(field)];
     let root =
-        b.packet_expr(RawOp.CALL, .expr(head), actual.as_slice(), meta.ty, .span = origin()).unwrap();
+        b.packet_expr(RawOp.call, .expr(head), actual.as_slice(), meta.ty, .span = origin()).unwrap();
     let body = b.finish(root).unwrap();
     let summary = certificate();
     let ir =
@@ -940,8 +940,8 @@ test projected_quote_carriers_precede_explicit_slots_and_preserve_aliases {
     let x = ir.input(packet.environments, 0usize).unwrap();
     let y = ir.input(packet.environments, 1usize).unwrap();
     std.panic.assert_eq(ir.ty_of(x).unwrap().term(), TermId.TY_PTR_U8);
-    std.panic.assert_eq(ir.op_of(x), RawIirOp.ANON_FIELD);
-    std.panic.assert_eq(ir.op_of(y), RawIirOp.ADDRESS_OF);
+    std.panic.assert_eq(ir.op_of(x), RawIirOp.anon_field);
+    std.panic.assert_eq(ir.op_of(y), RawIirOp.address_of);
     var q = mono.MonoQueue<fc.ref>.new();
     std.panic.assert_eq(q.carrier(body.ref, null, a).unwrap(), TermId.TY_PTR_U8);
     std.panic.assert_eq(q.carrier(body.ref, null, c).unwrap(), ptr);
@@ -950,16 +950,16 @@ test projected_quote_carriers_precede_explicit_slots_and_preserve_aliases {
 test reflected_field_addresses_preserve_variant_guard {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let fields = [1u32, 7u32, TermId.TY_U32.raw_u32()];
-    let rec = fc.pool.intern(RawTermTag.RECORD, 0u32, fields.as_slice());
+    let rec = fc.pool.intern(RawTermTag.record, 0u32, fields.as_slice());
     let d = fc.decls.add();
     std.panic.assert(fc.decls.set_fields(d, [TermId.TY_UNIT, rec].as_slice(), .kind = .enumeration));
-    let sum = fc.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, d.raw_u32());
-    let child = fc.pool.alloc_term(RawTermTag.POINTER, TermId.TY_U32.raw_u32());
+    let sum = fc.pool.alloc_term(RawTermTag.nominal_nullary, d.raw_u32());
+    let child = fc.pool.alloc_term(RawTermTag.pointer, TermId.TY_U32.raw_u32());
     for variant in 0usize..2usize {
         let decl = fc.decls.add();
         var b = BodyIrBuilder<>.new(decl);
         let parent = if variant == 0usize { rec } else { sum }
-        let ty = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.POINTER, parent.raw_u32()));
+        let ty = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, parent.raw_u32()));
         let p =
             b
                 .push_local(
@@ -974,14 +974,14 @@ test reflected_field_addresses_preserve_variant_guard {
                 )
                 .unwrap();
         let base = b.local_read(p).unwrap();
-        let field = b.push_expr(RawOp.LIT_U64, 0u64, TypeRef.pure_core(TermId.TY_USIZE));
+        let field = b.push_expr(RawOp.lit_u64, 0u64, TypeRef.pure_core(TermId.TY_USIZE));
         let root = if variant == 0usize {
-            b.push_expr(RawOp.FIELD_PTR, pack2(base.raw_u32(), field.raw_u32()), TypeRef.pure_core(child))
+            b.push_expr(RawOp.field_ptr, pack2(base.raw_u32(), field.raw_u32()), TypeRef.pure_core(child))
         } else {
-            let tag = b.push_expr(RawOp.LIT_U64, 1u64, TypeRef.pure_core(TermId.TY_USIZE));
+            let tag = b.push_expr(RawOp.lit_u64, 1u64, TypeRef.pure_core(TermId.TY_USIZE));
             let terms = [BodyOperand.expr(tag), .expr(field)];
-            let opt = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.OPTIONAL, child.raw_u32()));
-            b.packet_expr(RawOp.ENUM_VARIANT_FIELD_PTR, .expr(base), terms.as_slice(), opt).unwrap()
+            let opt = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.optional, child.raw_u32()));
+            b.packet_expr(RawOp.enum_variant_field_ptr, .expr(base), terms.as_slice(), opt).unwrap()
         }
         let body = b.finish(root).unwrap();
         let summary = certificate();
@@ -1009,12 +1009,12 @@ test projected_drop_paths_survive_nonzero_certificate_offsets {
     let decl = fc.decls.add();
     let list = fc.decls.add();
     let container = fc.decls.add();
-    let erased = fc.pool.alloc_term(RawTermTag.TRAIT_OBJECT_NULLARY, fc.decls.add().raw_u32());
-    let dims = [erased, fc.pool.alloc_term(RawTermTag.VAL_INT, 2u32)];
-    let array = fc.pool.application(RawTermTag.NORMAL_FORM_TYPE, list, dims.as_slice());
+    let erased = fc.pool.alloc_term(RawTermTag.trait_object_nullary, fc.decls.add().raw_u32());
+    let dims = [erased, fc.pool.alloc_term(RawTermTag.val_int, 2u32)];
+    let array = fc.pool.application(RawTermTag.normal_form_type, list, dims.as_slice());
     std.panic.assert(fc.decls.set_fields(list, Slice<TermId>.empty(), .kind = .array));
     std.panic.assert(fc.decls.set_fields(container, [array].as_slice()));
-    let holder = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, container.raw_u32()));
+    let holder = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.nominal_nullary, container.raw_u32()));
     var b = BodyIrBuilder<>.new(decl);
     let _ =
         b
@@ -1029,7 +1029,7 @@ test projected_drop_paths_survive_nonzero_certificate_offsets {
                 },
             )
             .unwrap();
-    let root = b.push_expr(RawOp.UNIT, 0u64, TypeRef.pure_core(TermId.TY_UNIT), .span = origin());
+    let root = b.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.TY_UNIT), .span = origin());
     let body = b.finish(root).unwrap();
     var summary = certificate();
     summary.cleanup_sites = ExtraSlice.new(1u32, 10u32).unwrap();
@@ -1078,15 +1078,15 @@ test projected_drop_paths_survive_nonzero_certificate_offsets {
 test bit_views_preserve_operand_edges_and_target_types {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let owner = fc.decls.add();
-    let bits = fc.pool.alloc_term(RawTermTag.PRIMITIVE_BITVEC, 32u32);
+    let bits = fc.pool.alloc_term(RawTermTag.primitive_bitvec, 32u32);
     var b = BodyIrBuilder<>.new(owner);
-    let raw = b.push_expr(RawOp.LIT_F32, 0x80000000u64, TypeRef.pure_core(TermId.TY_F32));
+    let raw = b.push_expr(RawOp.lit_f32, 0x80000000u64, TypeRef.pure_core(TermId.TY_F32));
     let view =
-        b.push_expr(RawOp.TAKE_VIEW, raw.raw_u32().as(u64), TypeRef.pure_core(bits), .span = origin());
+        b.push_expr(RawOp.take_view, raw.raw_u32().as(u64), TypeRef.pure_core(bits), .span = origin());
     let converted =
         b
             .push_expr(
-                RawOp.UNARY_CONV,
+                RawOp.unary_conv,
                 pack_sub(0u8, view.raw_u32()),
                 TypeRef.pure_core(TermId.TY_U32),
                 .span = origin(),
@@ -1118,10 +1118,10 @@ test pool_installation_lowers_callbacks_and_computation_in_order {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let decl = fc.decls.add();
     var b = BodyIrBuilder<>.new(decl);
-    let owner = fc.pool.alloc_term(RawTermTag.POINTER, TermId.TY_U32.raw_u32());
-    let base = fc.pool.alloc_term(RawTermTag.POINTER, TermId.TY_U8.raw_u32());
-    let size = fc.pool.alloc_term(RawTermTag.POINTER, TermId.TY_USIZE.raw_u32());
-    let receipt = fc.pool.alloc_term(RawTermTag.POINTER, TermId.TY_U64.raw_u32());
+    let owner = fc.pool.alloc_term(RawTermTag.pointer, TermId.TY_U32.raw_u32());
+    let base = fc.pool.alloc_term(RawTermTag.pointer, TermId.TY_U8.raw_u32());
+    let size = fc.pool.alloc_term(RawTermTag.pointer, TermId.TY_USIZE.raw_u32());
+    let receipt = fc.pool.alloc_term(RawTermTag.pointer, TermId.TY_U64.raw_u32());
     let a =
         [
             base.raw_u32(),
@@ -1142,8 +1142,8 @@ test pool_installation_lowers_callbacks_and_computation_in_order {
             receipt.raw_u32(),
             10u32,
         ];
-    let acquire = TypeRef.pure_core(fc.pool.intern(RawTermTag.FUNCTION, 0u32, a.as_slice()));
-    let release = TypeRef.pure_core(fc.pool.intern(RawTermTag.FUNCTION, 0u32, r.as_slice()));
+    let acquire = TypeRef.pure_core(fc.pool.intern(RawTermTag.function, 0u32, a.as_slice()));
+    let release = TypeRef.pure_core(fc.pool.intern(RawTermTag.function, 0u32, r.as_slice()));
     let slot =
         b
             .push_local(
@@ -1158,13 +1158,13 @@ test pool_installation_lowers_callbacks_and_computation_in_order {
             )
             .unwrap();
     let provider = b.local_read(slot, .span = origin()).unwrap();
-    let first = b.push_expr(RawOp.FUNCTION, fc.decls.add().raw_u32().as(u64), acquire, .span = origin());
-    let second = b.push_expr(RawOp.FUNCTION, fc.decls.add().raw_u32().as(u64), release, .span = origin());
+    let first = b.push_expr(RawOp.function, fc.decls.add().raw_u32().as(u64), acquire, .span = origin());
+    let second = b.push_expr(RawOp.function, fc.decls.add().raw_u32().as(u64), release, .span = origin());
     let ty = TypeRef.pure_core(TermId.TY_U32);
-    let work = b.push_expr(RawOp.LIT_U64, 42u64, ty, .span = origin());
+    let work = b.push_expr(RawOp.lit_u64, 42u64, ty, .span = origin());
     let args = [BodyOperand.expr(provider), BodyOperand.expr(first), BodyOperand.expr(second)];
     let root =
-        b.packet_expr(RawOp.EFFECT_USING, .expr(work), args.as_slice(), ty, .span = origin()).unwrap();
+        b.packet_expr(RawOp.effect_using, .expr(work), args.as_slice(), ty, .span = origin()).unwrap();
     let body = b.finish(root).unwrap();
     let summary = certificate();
     let ir =
@@ -1184,9 +1184,9 @@ test pool_installation_lowers_callbacks_and_computation_in_order {
         return;
     }
     let scope = h.stack_pool.unwrap();
-    std.panic.assert_eq(ir.op_of(scope.pool), RawIirOp.LOCAL);
+    std.panic.assert_eq(ir.op_of(scope.pool), RawIirOp.local);
     std.panic.assert_eq(ir.ty_of(scope.acquire).unwrap().term(), acquire.core);
     std.panic.assert_eq(ir.ty_of(scope.release).unwrap().term(), release.core);
-    std.panic.assert_eq(ir.op_of(h.computation), RawIirOp.LIT_U64);
+    std.panic.assert_eq(ir.op_of(h.computation), RawIirOp.lit_u64);
     verify_iir_unit(ir.ref, fc.pool.ref).unwrap();
 }

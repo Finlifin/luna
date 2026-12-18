@@ -19,11 +19,11 @@ fn contextual(pool: *SemanticPool<>, sig: TypeRef, captures: Slice<TypeRef>) -> 
         fields.push(pool.try_bound(0u32, i.as(u32), 0u32).unwrap().raw_u32());
         inputs.push(captures[i].*);
     }
-    let context = pool.intern(RawTermTag.CLOSURE_CONTEXT_VALUE, 0u32, fields.as_slice());
+    let context = pool.intern(RawTermTag.closure_context_value, 0u32, fields.as_slice());
     let signature = pool.try_bound(0u32, inputs.len().as(u32), 0u32).unwrap();
     inputs.push(sig);
     let words = [context.raw_u32(), signature.raw_u32()];
-    let core = pool.intern(RawTermTag.CONTEXTUAL_CLOSURE, 0u32, words.as_slice());
+    let core = pool.intern(RawTermTag.contextual_closure, 0u32, words.as_slice());
     pool.subst_term(core, inputs.as_slice())
 }
 
@@ -56,8 +56,8 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
 
     fn callable(*self, t: TermId) -> ?TermId {
         let kind = fc.pool.tag_of(t);
-        if kind == RawTermTag.CONTEXTUAL_CLOSURE or kind == RawTermTag.CLOSURE_QUALIFIED {
-            let slot = (kind == RawTermTag.CONTEXTUAL_CLOSURE).select(1usize, 0usize);
+        if kind == RawTermTag.contextual_closure or kind == RawTermTag.closure_qualified {
+            let slot = (kind == RawTermTag.contextual_closure).select(1usize, 0usize);
             return sigs.function_core(fc, TermId.from_raw(fc.pool.extra_word(t, slot)?)?);
         }
         sigs.function_core(fc, t)
@@ -167,7 +167,7 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             words.push(0xaaaa_aaaau32.wrapping_shr((16usize - fields).as(u32) * 2u32));
         }
 
-        let fn_type = fc.pool.intern(RawTermTag.FUNCTION, 0u32, words.as_slice());
+        let fn_type = fc.pool.intern(RawTermTag.function, 0u32, words.as_slice());
         let inferred = fc.pool.subst_term(fn_type, components.as_slice());
         var out = contextual(fc.pool, inferred, context.as_slice());
 
@@ -175,16 +175,16 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             let head = fc.pool.tag_of(target.core);
             if infer_context {
                 out = contextual(fc.pool, target, context.as_slice());
-            } else if head == RawTermTag.CONTEXTUAL_CLOSURE {
+            } else if head == RawTermTag.contextual_closure {
                 let sig = self.component(target, self.signature_term(target.core, 1usize)!);
                 out = contextual(fc.pool, sig, context.as_slice());
-            } else if head != RawTermTag.CLOSURE_QUALIFIED {
+            } else if head != RawTermTag.closure_qualified {
                 return error ElabErr.TypeMismatch while not context.is_empty();
                 out = target;
             }
         }
 
-        self.unit.*.body.packet_expr(RawOp.CLOSURE, .expr(body), packet.as_slice(), out, .span = n.span)! {
+        self.unit.*.body.packet_expr(RawOp.closure, .expr(body), packet.as_slice(), out, .span = n.span)! {
             _ => return error ElabErr.InvalidExpression,
         }
     }
@@ -199,7 +199,7 @@ test plain_function_requires_an_empty_capture_context {
                 code.ref,
             )
             .unwrap();
-    std.panic.assert(expr_tests.contains(ok.ref, RawOp.CLOSURE));
+    std.panic.assert(expr_tests.contains(ok.ref, RawOp.closure));
     let invalid =
         expr_tests
             .program(
@@ -214,7 +214,7 @@ test plain_function_requires_an_empty_capture_context {
 test contextual_signature_follows_captures_with_shared_origins {
     var pool = SemanticPool<>.new();
     let words = [TermId.TY_U8.raw_u32(), 0u32];
-    let sig = ty(pool.intern(RawTermTag.FUNCTION, 0u32, words.as_slice()));
+    let sig = ty(pool.intern(RawTermTag.function, 0u32, words.as_slice()));
     let empty = contextual(pool.ref, sig, Slice<TypeRef>.empty());
     std.panic.assert_eq(empty, sig);
     let origin_a = [luna_pool.RuntimeAtom.local_slot(2u32)];
@@ -222,15 +222,15 @@ test contextual_signature_follows_captures_with_shared_origins {
     let hole = pool.runtime_hole(0u16);
     let decl = luna_base.DeclId.new(1u32).unwrap();
     let fields = [hole];
-    let nominal = pool.application(RawTermTag.NOMINAL, decl, fields.as_slice());
+    let nominal = pool.application(RawTermTag.nominal, decl, fields.as_slice());
     let a = TypeRef.with_env(nominal, pool.intern_env(origin_a.as_slice()));
     let b = TypeRef.with_env(nominal, pool.intern_env(origin_b.as_slice()));
     let items = [a, b, a];
     let result = contextual(pool.ref, sig, items.as_slice());
-    std.panic.assert_eq(pool.tag_of(result.core), RawTermTag.CONTEXTUAL_CLOSURE);
+    std.panic.assert_eq(pool.tag_of(result.core), RawTermTag.contextual_closure);
     std.panic.assert_eq(pool.extra_word(result.core, 1usize), sig.core.raw_u32());
     let ctx = TermId.from_raw(pool.extra_word(result.core, 0usize).unwrap()).unwrap();
-    std.panic.assert_eq(pool.tag_of(ctx), RawTermTag.CLOSURE_CONTEXT_VALUE);
+    std.panic.assert_eq(pool.tag_of(ctx), RawTermTag.closure_context_value);
     std.panic.assert_eq(pool.extra_word(ctx, 1usize), pool.extra_word(ctx, 3usize));
     std.panic.assert(pool.extra_word(ctx, 1usize) != pool.extra_word(ctx, 2usize));
     std.panic.assert_eq(pool.env_len(result.env), 2usize);
@@ -244,13 +244,13 @@ test inferred_closure_context_is_produced_after_its_signature {
         "run(n:u32) -> u32 { let answer = invoke(|x| x + n, 3u32); answer }";
     let body = expr_tests.program(delayed, code.ref, .resumed = resumed.ref).unwrap();
     std.panic.assert_eq(resumed, 1u64);
-    std.panic.assert(expr_tests.contains(body.ref, RawOp.CLOSURE));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.closure));
     let empty =
         "fn invoke(f:%c fn(u32) -> u32) -> u32 where c:Type.vars.Closure { f(1u32) } fn run() -> u32 "
         "{ invoke(|x| x) }";
     let direct = expr_tests.program(empty, code.ref, .resumed = resumed.ref).unwrap();
     std.panic.assert_eq(resumed, 0u64);
-    std.panic.assert(expr_tests.contains(direct.ref, RawOp.FUNCTION_INSTANCE));
+    std.panic.assert(expr_tests.contains(direct.ref, RawOp.function_instance));
     let repeated =
         "fn choose(f:%c fn(u32) -> u32, g:%c fn(u32) -> u32) -> u32 where c:Type.vars.Closure { "
         "f(g(1u32)) } fn run(n:u32) -> u32 { choose(|x| x + n, |y| y) }";
@@ -264,5 +264,5 @@ test comptime_closure_captures_match_an_open_method_signature {
         "pred:%c comptime fn(T) -> bool) -> bool where c:Type.vars.Closure { pred(self.value) } } "
         "comptime fn run(h:Holder<u32>, limit:u32) -> bool { h.accepts(|x| x < limit) }";
     let body = expr_tests.program(source, code.ref).unwrap();
-    std.panic.assert(expr_tests.contains(body.ref, RawOp.CLOSURE));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.closure));
 }

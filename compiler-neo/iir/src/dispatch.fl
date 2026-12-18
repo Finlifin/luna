@@ -96,7 +96,7 @@ impl:dispatch IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote al
             2u32 if no.is_none() => {
                 let kind = self.pattern_op(pat?)?;
 
-                if kind == RawPatOp.THEN {
+                if kind == RawPatOp.then_op {
                     return null while len != 1usize;
                     let source = self.input(dispatch.branches, self.extra.get(data)?.as(usize))?;
                     IirDecision.new_subject { value: source, next: yes? }
@@ -155,7 +155,7 @@ impl:dispatch IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote al
                     return false while j + Projection.WIDTH > mut_path.end_usize();
 
                     let kind = self.extra.get(j + 1usize).unwrap();
-                    if kind == RawPatOp.THEN.raw.as(u32) {
+                    if kind == RawPatOp.then_op.code().as(u32) {
                         let link = self.extra.get(j + 2usize).unwrap();
                         return false while link.as(usize) >= dispatch.branches.len();
                     }

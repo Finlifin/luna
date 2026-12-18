@@ -393,7 +393,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let pool = fc.pool;
         let tag = pool.tag_of(term);
 
-        if tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE {
+        if (tag matches .bound or .bound_large) {
             let (level, index, sort) = pool.bound_parts(term);
             return false while level != 0u32 or sort > 1u32;
 
@@ -418,7 +418,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
             return not slot.is_mutable and not slot.is_param;
         }
-        return false while tag == RawTermTag.FUNCTION;
+        return false while tag == RawTermTag.function;
 
         if luna_pool.data_is_term(tag) {
             return self.frame_dependent(TermId.from_raw(pool.data_of(term)).unwrap(), depth + 1u32);
@@ -496,7 +496,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         for i in 0usize..arguments.len() {
             words.push(.ty(arguments[i].*));
         }
-        let method = self.packet(n, RawOp.TRAIT_METHOD, .decl(d), words.as_slice(), sig)!;
+        let method = self.packet(n, RawOp.trait_method, .decl(d), words.as_slice(), sig)!;
         Invocation {
             callee: method,
             receiver: receiver,
@@ -764,11 +764,11 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
         if picked is member? do {
             let sig = self.inherent_signature(member.ref, t)!;
-            let method = self.emit(n, RawOp.FUNCTION, member.id.raw_u32().as(u64), sig);
+            let method = self.emit(n, RawOp.function, member.id.raw_u32().as(u64), sig);
             let by_ref = if self.input.*.for_decl(member.id) is f? do {
                 f.owner(member.id).unwrap().modifiers.is_comptime
             } else {
-                fc.pool.tag_of(sig.core) == RawTermTag.COMPTIME_FUNCTION
+                fc.pool.tag_of(sig.core) == RawTermTag.comptime_function
             }
 
             return Invocation { callee: method, receiver: receiver, by_ref: by_ref, subject: t }
@@ -789,7 +789,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 let inputs = infra_inherent.receiver_inputs(head.ref, t)!;
                 let member = Inherent { id: id, parent: parent, inputs: inputs }
                 let sig = self.inherent_signature(member.ref, t)!;
-                let method = self.emit(n, RawOp.FUNCTION, id.raw_u32().as(u64), sig);
+                let method = self.emit(n, RawOp.function, id.raw_u32().as(u64), sig);
 
                 return Invocation { callee: method, receiver: receiver, by_ref: true, subject: t }
             }
@@ -811,11 +811,11 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let actual = self.value_type(receiver);
         var call = invocation;
         if
-            fc.pool.tag_of(first) == RawTermTag.POINTER and fc.pool.data_of(first) == subject.core.raw_u32()
+            fc.pool.tag_of(first) == RawTermTag.pointer and fc.pool.data_of(first) == subject.core.raw_u32()
         {
             let target = self.pointer_to(subject);
             call.receiver = if actual == subject {
-                self.emit(n, RawOp.ADDRESS_OF, receiver.raw_u32().as(u64), target)
+                self.emit(n, RawOp.address_of, receiver.raw_u32().as(u64), target)
             } else {
                 self.coerce(n, receiver, target)!
             }
@@ -903,7 +903,7 @@ test a_type_parameter_dispatches_on_its_value_domain {
         "impl Type { pure comptime fn measured(self) -> usize { Type.size_of(self) } } comptime fn "
         "f(subject:Type) -> usize { subject.measured() }";
     let body = expr_tests.program(src, code.ref, .builtin_protocols = true).unwrap();
-    std.panic.assert(expr_tests.contains(body.ref, RawOp.CALL));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.call));
     let item =
         "struct S {} impl S { pure comptime fn measured() -> usize { 3usize } } comptime fn f() -> "
         "usize { S.measured() }";

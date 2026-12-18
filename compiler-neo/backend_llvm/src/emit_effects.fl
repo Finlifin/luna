@@ -149,15 +149,15 @@ impl:effects Writer {
             let raw = u.pattern_data(p).ok_or(LlvmBackendErr.VerificationFailed)!;
             let lo = raw'bitvec[0..32].as(u32);
             let hi = raw'bitvec[32..64].as(u32);
-            return while op == RawPatOp.WILD or op == RawPatOp.UNIT;
-            if op == RawPatOp.BINDING {
+            return while op == RawPatOp.wild or op == RawPatOp.unit;
+            if op == RawPatOp.binding {
                 let dest = self.frame.slot(lo.as(usize))!;
                 self.ir.store_slot(dest, self.ir.load(ty, address));
                 self.set_live(lo.as(usize), true);
                 p = PatId.new(hi).ok_or(LlvmBackendErr.VerificationFailed)!;
                 continue;
             }
-            if op == RawPatOp.LIT_INLINE and ty matches .integer(_) {
+            if op == RawPatOp.lit_inline and ty matches .integer(_) {
                 let arg = self.ir.load(ty, address);
                 let equality = self.ir.cmp(.eq, arg, self.ir.number(ty, hi.as(u64)));
                 let next = self.fresh();
@@ -182,7 +182,7 @@ impl:effects Writer {
 
         let count = raw'bitvec[0..32].as(usize);
         let start = raw'bitvec[32..64].as(usize);
-        return error LlvmBackendErr.VerificationFailed while u.pattern_op(p) != RawPatOp.TUPLE;
+        return error LlvmBackendErr.VerificationFailed while u.pattern_op(p) != RawPatOp.tuple;
         var ordinary = 0u32;
         for i in 0usize..count {
             let field = u.pattern_word(start + i).ok_or(LlvmBackendErr.VerificationFailed)!;

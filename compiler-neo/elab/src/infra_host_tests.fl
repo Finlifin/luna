@@ -46,7 +46,7 @@ test host_memo_is_pure_and_checks_budget {
         emit_diag(_) => std.panic.panic("unexpected diagnostic"),
     }
     let body = checked.unwrap();
-    let args = [fc.ref.pool.alloc_term(RawTermTag.VAL_INT, 6u32)];
+    let args = [fc.ref.pool.alloc_term(RawTermTag.val_int, 6u32)];
     var memo = ComptimeMemo.new();
     var cap = VmBudget.default_budget();
     let term = eval_frozen(pt.ref, body.ref, args.as_slice(), cap.ref, .memo = memo.ref)# {
@@ -111,7 +111,7 @@ test type_member_calls_use_the_vm_and_the_selected_target {
     let names = ["width", "yes", "has", "absent"];
     let expected =
         [
-            fc.ref.pool.alloc_term(RawTermTag.VAL_INT, 4u32),
+            fc.ref.pool.alloc_term(RawTermTag.val_int, 4u32),
             TermId.VAL_TRUE,
             TermId.VAL_TRUE,
             TermId.VAL_FALSE,
@@ -155,11 +155,11 @@ test checked_conversions_freeze_scalars_and_reject_invalid_ranges {
             .panic
             .assert_eq(
                 fc.ref.pool.tag_of(value),
-                if some { RawTermTag.VAL_OPT_SOME } else { RawTermTag.VAL_OPT_NONE },
+                if some { RawTermTag.val_opt_some } else { RawTermTag.val_opt_none },
             );
         if i == 0usize {
             let child = TermId.from_raw(fc.ref.pool.extra_word(value, 1usize).unwrap()).unwrap();
-            std.panic.assert_eq(child, fc.ref.pool.alloc_term(RawTermTag.VAL_CHAR, 1114111u32));
+            std.panic.assert_eq(child, fc.ref.pool.alloc_term(RawTermTag.val_char, 1114111u32));
         }
     }
 }
@@ -185,7 +185,7 @@ test wrapping_intrinsics_use_the_observed_target_pointer_width {
         emit_diag(d) => std.panic.panic("target operation failed {}", d.code.number),
     }
     let value = result.unwrap();
-    std.panic.assert_eq(fc.ref.pool.tag_of(value), RawTermTag.VAL_INT_BIG);
+    std.panic.assert_eq(fc.ref.pool.tag_of(value), RawTermTag.val_int_big);
     std.panic.assert_eq(fc.ref.pool.extra_word(value, 1usize).unwrap(), u32.MAX);
 }
 
@@ -254,10 +254,10 @@ test generic_calls_keep_distinct_arguments_on_reused_bytecode {
         }
         let value = result.unwrap();
         if i == 1usize {
-            std.panic.assert_eq(fc.ref.pool.tag_of(value), RawTermTag.VAL_INT_BIG);
+            std.panic.assert_eq(fc.ref.pool.tag_of(value), RawTermTag.val_int_big);
             std.panic.assert_eq(fc.ref.pool.extra_word(value, 1usize).unwrap(), u32.MAX);
         } else {
-            std.panic.assert_eq(value, fc.ref.pool.alloc_term(RawTermTag.VAL_INT, 255u32));
+            std.panic.assert_eq(value, fc.ref.pool.alloc_term(RawTermTag.val_int, 255u32));
         }
     }
 }
@@ -288,7 +288,7 @@ test field_offsets_resolve_symbols_before_reading_target_layouts {
                 .panic
                 .assert_eq(
                     result.unwrap(),
-                    fc.ref.pool.alloc_term(RawTermTag.VAL_INT, (1u32 + i.as(u32)) * 8u32),
+                    fc.ref.pool.alloc_term(RawTermTag.val_int, (1u32 + i.as(u32)) * 8u32),
                 );
         }
     }

@@ -41,7 +41,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let ct = self.phase() == .comptime_phase;
         let loop_index = self.loops.len() - 1usize;
         let scope = self.loops.get(loop_index).unwrap();
-        let z = if signed { RawOp.LIT_I64 } else { RawOp.LIT_U64 }
+        let z = if signed { RawOp.lit_i64 } else { RawOp.lit_u64 }
         let saved = if scope.history is existing? do {
             return error ElabErr.InvalidControlFlow while existing.site != id or existing.domain != t;
             existing
@@ -51,9 +51,9 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             let _ = self.unit.*.slots.pop();
             let _ = self.unit.*.slots.pop();
             let seed = self.emit(n, z, 0u64, t);
-            let no = self.emit(n, RawOp.LIT_BOOL, 0u64, boolean);
-            let a = self.emit(n, RawOp.LET, pack2(old.raw_u32(), seed.raw_u32()), void);
-            let b = self.emit(n, RawOp.LET, pack2(ready.raw_u32(), no.raw_u32()), void);
+            let no = self.emit(n, RawOp.lit_bool, 0u64, boolean);
+            let a = self.emit(n, RawOp.let_op, pack2(old.raw_u32(), seed.raw_u32()), void);
+            let b = self.emit(n, RawOp.let_op, pack2(ready.raw_u32(), no.raw_u32()), void);
             let setup = [a, b];
             let init = self.iteration_block(n, setup.as_slice())!;
             let history = Metric { site: id, domain: t, previous: old, ready: ready, init: init }
@@ -63,7 +63,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
         let slot = self.declare(SymId.EMPTY, t, false, ct)!;
         let _ = self.unit.*.slots.pop();
-        let binding = self.emit(n, RawOp.LET, pack2(slot.raw_u32(), value.raw_u32()), void);
+        let binding = self.emit(n, RawOp.let_op, pack2(slot.raw_u32(), value.raw_u32()), void);
         let ready = self.unit.*.body.local_read(saved.ready, .span = n.span)! {
             _ => return error ElabErr.InvalidExpression,
         }
@@ -76,11 +76,11 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             self
                 .emit(
                     n,
-                    RawOp.INT_LT,
+                    RawOp.int_lt,
                     pack2(self.metric_read(n, slot)!.raw_u32(), previous.raw_u32()),
                     boolean,
                 );
-        let yes = self.emit(n, RawOp.LIT_BOOL, 1u64, boolean);
+        let yes = self.emit(n, RawOp.lit_bool, 1u64, boolean);
         var valid = self.branch(n, ready, reduced, yes)!;
 
         if signed {
@@ -89,26 +89,27 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 self
                     .emit(
                         n,
-                        RawOp.INT_GE,
+                        RawOp.int_ge,
                         pack2(self.metric_read(n, slot)!.raw_u32(), zero.raw_u32()),
                         boolean,
                     );
-            valid = self.emit(n, RawOp.AND, pack2(nonnegative.raw_u32(), valid.raw_u32()), boolean);
+            valid = self.emit(n, RawOp.and_op, pack2(nonnegative.raw_u32(), valid.raw_u32()), boolean);
         }
 
         let role = luna_body_ir.PredicateRole.loop_decreases.code();
-        let test_expr = self.emit(n, RawOp.PREDICATE, luna_body_ir.pack_sub(role, valid.raw_u32()), void);
+        let test_expr =
+            self.emit(n, RawOp.predicate_op, luna_body_ir.pack_sub(role, valid.raw_u32()), void);
         let update =
             self
                 .emit(
                     n,
-                    RawOp.ASSIGN_LOCAL,
+                    RawOp.assign_local,
                     pack2(saved.previous.raw_u32(), self.metric_read(n, slot)!.raw_u32()),
                     void,
                 );
-        let present = self.emit(n, RawOp.LIT_BOOL, 1u64, boolean);
+        let present = self.emit(n, RawOp.lit_bool, 1u64, boolean);
         let entered =
-            self.emit(n, RawOp.ASSIGN_LOCAL, pack2(saved.ready.raw_u32(), present.raw_u32()), void);
+            self.emit(n, RawOp.assign_local, pack2(saved.ready.raw_u32(), present.raw_u32()), void);
         let instructions = [binding, test_expr, update, entered];
         self.iteration_block(n, instructions.as_slice())
     }
@@ -138,7 +139,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         self
             .emit(
                 n,
-                RawOp.PREDICATE,
+                RawOp.predicate_op,
                 luna_body_ir.pack_sub(role.code(), condition.raw_u32()),
                 ty(TermId.TY_VOID),
             )
@@ -183,7 +184,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             _ => return,
         }
 
-        return while fc.pool.tag_of(actual) != RawTermTag.COMPTIME_CALL
+        return while fc.pool.tag_of(actual) != RawTermTag.comptime_call
             or fc.pool.extra_word(actual, 0usize) != d.raw_u32()
             or fc.pool.extra_word(actual, 1usize) != TermId.TY_TYPE.raw_u32();
         var binder = sigs.Binder.open(fc, self.input.*, self.source_owner()).unwrap();
@@ -230,7 +231,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
 
         if tag == .unsafe_block {
-            return self.emit(n, RawOp.UNSAFE_SCOPE, block.raw_u32().as(u64), out);
+            return self.emit(n, RawOp.unsafe_scope, block.raw_u32().as(u64), out);
         }
         block
     }
@@ -264,14 +265,14 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let void_ty = ty(TermId.TY_VOID);
 
         if kind == .wild {
-            return self.emit(n, RawOp.DISCARD, value.raw_u32().as(u64), void_ty);
+            return self.emit(n, RawOp.discard_op, value.raw_u32().as(u64), void_ty);
         }
 
         if kind == .binding {
             let name? = binder.name else { return error ElabErr.InvalidPattern; }
             let idx = self.declare(name, t, tag == .var_stmt, tag == .const_stmt)!;
 
-            return self.emit(n, RawOp.LET, pack2(idx.raw_u32(), value.raw_u32()), void_ty);
+            return self.emit(n, RawOp.let_op, pack2(idx.raw_u32(), value.raw_u32()), void_ty);
         }
         self.bind_pattern(n, pattern, value, otherwise)
     }
@@ -283,7 +284,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             .unit
             .*
             .body
-            .packet_expr(RawOp.IF, .expr(condition), items.as_slice(), result, .span = n.span)! {
+            .packet_expr(RawOp.if_op, .expr(condition), items.as_slice(), result, .span = n.span)! {
             _ => return error ElabErr.InvalidExpression,
         }
     }
@@ -301,14 +302,11 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let body = self.unit.*.body.body;
         let view = luna_body_ir.BodyExprView<.body = body> { id: condition }
         let .reflection(.query { op, selector, operand }) = view else { return null; }
-        return null while op != RawOp.TYPE_KIND;
+        return null while op != RawOp.type_kind;
         let argument = luna_body_ir.BodyExprView<.body = body> { id: operand }
         let .constant(.type_value(t)) = argument else { return null; }
         let tag = fc.pool.tag_of(t.core);
-        return null while tag == RawTermTag.BOUND
-            or tag == RawTermTag.BOUND_LARGE
-            or tag == RawTermTag.RIGID_TYPE
-            or tag == RawTermTag.ASSOCIATED_TYPE;
+        return null while (tag matches .bound or .bound_large or .rigid_type or .associated_type);
         luna_resolution.type_kind(fc, t.core, selector.as(u32))
     }
 
@@ -324,7 +322,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         if self.selected_condition(condition) is chosen? do {
             return self.check(success, expected) while chosen;
             return self.check(self.child(n, 2usize)!, want) while two;
-            return self.emit(n, RawOp.UNIT, 0u64, ty(TermId.TY_VOID));
+            return self.emit(n, RawOp.unit, 0u64, ty(TermId.TY_VOID));
         }
         let yes = infra_contracts.check_branch(self, condition, true, success, expected)!;
         var no: ?ExprId = null;
@@ -364,33 +362,33 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             self
                 .value_operand(self.returns.*.ok_or(ElabErr.InvalidControlFlow)!)
                 .ok_or(ElabErr.InvalidType)!;
-        return error ElabErr.TypeMismatch while fc.pool.tag_of(result.core) != RawTermTag.OPTIONAL;
+        return error ElabErr.TypeMismatch while fc.pool.tag_of(result.core) != RawTermTag.optional;
 
         let value = self.check(self.child(n, 0usize)!, null)!;
         let subject = self.value_type(value);
-        return error ElabErr.TypeMismatch while fc.pool.tag_of(subject.core) != RawTermTag.OPTIONAL;
+        return error ElabErr.TypeMismatch while fc.pool.tag_of(subject.core) != RawTermTag.optional;
 
         let inner = self.operand_type(subject).ok_or(ElabErr.InvalidType)!;
         let slot = self.declare(SymId.EMPTY, inner, false, false)!;
         let _ = self.unit.*.slots.pop();
         let b = self.unit.*.body;
-        let wild = b.push_pattern(RawPatOp.WILD, 0u64, .span = n.span);
+        let wild = b.push_pattern(RawPatOp.wild, 0u64, .span = n.span);
         let bind = b.bind_pattern(slot, wild, .span = n.span)! {
             _ => return error ElabErr.InvalidPattern,
         }
 
-        let some = b.push_pattern(RawPatOp.OPTIONAL_PRESENT, bind.raw_u32().as(u64), .span = n.span);
-        let none = b.push_pattern(RawPatOp.OPTIONAL_ABSENT, 0u64, .span = n.span);
+        let some = b.push_pattern(RawPatOp.optional_present, bind.raw_u32().as(u64), .span = n.span);
+        let none = b.push_pattern(RawPatOp.optional_absent, 0u64, .span = n.span);
         let payload = b.local_read(slot, .span = n.span)! {
             _ => return error ElabErr.InvalidExpression,
         }
 
-        let missing = self.emit(n, RawOp.OPTIONAL_ABSENT, 0u64, result);
+        let missing = self.emit(n, RawOp.optional_absent, 0u64, result);
         let never = ty(TermId.TY_NORETURN);
         let exit = if self.template_exit.* is label? do {
-            self.emit(n, RawOp.BREAK, pack2(label.raw_u32(), missing.raw_u32() + 1u32), never)
+            self.emit(n, RawOp.break_op, pack2(label.raw_u32(), missing.raw_u32() + 1u32), never)
         } else {
-            self.emit(n, RawOp.RETURN, missing.raw_u32().as(u64), never)
+            self.emit(n, RawOp.return_op, missing.raw_u32().as(u64), never)
         }
 
         let arms = [MatchArm { pattern: some, body: payload }, MatchArm { pattern: none, body: exit }];
@@ -419,12 +417,12 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             let expected? = self.resume_type.* else { return error ElabErr.InvalidControlFlow; }
             let payload = if operand.is_none() {
                 return error ElabErr.TypeMismatch while expected.core != TermId.TY_VOID;
-                self.emit(n, RawOp.UNIT, 0u64, expected)
+                self.emit(n, RawOp.unit, 0u64, expected)
             } else {
                 self.check(operand.unwrap(), expected)!
             }
 
-            return self.emit(n, RawOp.EFFECT_RESUME, payload.raw_u32().as(u64), never);
+            return self.emit(n, RawOp.effect_resume, payload.raw_u32().as(u64), never);
         }
         if tag == .return_expr {
             var value: ?ExprId = null;
@@ -439,10 +437,10 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
             if self.template_exit.* is target? do {
                 let raw = if value is v? do { v.raw_u32() + 1u32 } else { 0u32 }
-                return self.emit(n, RawOp.BREAK, pack2(target.raw_u32(), raw), never);
+                return self.emit(n, RawOp.break_op, pack2(target.raw_u32(), raw), never);
             }
 
-            return self.emit(n, RawOp.RETURN, encoded(value).as(u64), never);
+            return self.emit(n, RawOp.return_op, encoded(value).as(u64), never);
         }
 
         -- Source break / continue accept a label, never a value. A
@@ -473,13 +471,13 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 if scope.next_step.* is next? do {
                     scope.has_next.* = true;
 
-                    return self.emit(n, RawOp.BREAK, pack2(next.raw_u32(), 0u32), never);
+                    return self.emit(n, RawOp.break_op, pack2(next.raw_u32(), 0u32), never);
                 }
-                return self.emit(n, RawOp.CONTINUE, label.as(u64), never);
+                return self.emit(n, RawOp.continue_op, label.as(u64), never);
             }
 
             scope.has_exit.* = true;
-            return self.emit(n, RawOp.BREAK, pack2(label, 0u32), never);
+            return self.emit(n, RawOp.break_op, pack2(label, 0u32), never);
         }
         error ElabErr.InvalidControlFlow
     }
@@ -492,7 +490,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let forever = literals.is_true(self.unit.*.body.body, cond);
         var body = self.check(self.child(n, 1usize)!, null)!;
         if not forever {
-            let stop = self.emit(n, RawOp.BREAK, label.raw_u32().as(u64), ty(TermId.TY_NORETURN));
+            let stop = self.emit(n, RawOp.break_op, label.raw_u32().as(u64), ty(TermId.TY_NORETURN));
             body = self.branch(n, cond, body, stop)!;
         }
         let scope = self.loops.pop().unwrap();
@@ -502,7 +500,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             ty(TermId.TY_VOID)
         }
         self.unit.*.slots.truncate(mark);
-        let cycle = self.emit(n, RawOp.LOOP, pack2(label.raw_u32(), body.raw_u32()), result);
+        let cycle = self.emit(n, RawOp.loop_op, pack2(label.raw_u32(), body.raw_u32()), result);
         self.measured(n, scope.history, cycle)
     }
 }
@@ -516,9 +514,9 @@ test optional_propagation_checks_both_carriers_and_extracts_once {
                 code.ref,
             )
             .unwrap();
-    std.panic.assert(expr_tests.contains(b.ref, RawOp.OPTIONAL_ABSENT));
-    std.panic.assert(expr_tests.contains(b.ref, RawOp.RETURN));
-    std.panic.assert(expr_tests.contains(b.ref, RawOp.MATCH));
+    std.panic.assert(expr_tests.contains(b.ref, RawOp.optional_absent));
+    std.panic.assert(expr_tests.contains(b.ref, RawOp.return_op));
+    std.panic.assert(expr_tests.contains(b.ref, RawOp.match_op));
     std
         .panic
         .assert(
@@ -534,7 +532,7 @@ test optional_propagation_checks_both_carriers_and_extracts_once {
 test optional_handlers_use_the_typed_exhaustiveness_matrix {
     var code = 0u16;
     let b = expr_tests.program("fn f(n:?u32) -> u32 { n? { x? => x, null => 2u32, } }", code.ref).unwrap();
-    std.panic.assert(expr_tests.contains(b.ref, RawOp.MATCH));
+    std.panic.assert(expr_tests.contains(b.ref, RawOp.match_op));
     std
         .panic
         .assert(

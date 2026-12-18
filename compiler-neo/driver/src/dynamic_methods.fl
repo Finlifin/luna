@@ -57,7 +57,7 @@ impl Discovery {
     ) -> !DriverErr void where quote fc: *Fcu {
         let tag = fc.pool.tag_of(erased);
         var params = Vec<TypeRef>.new();
-        if tag == RawTermTag.TRAIT_OBJECT {
+        if tag == RawTermTag.trait_object {
             return error DriverErr.CompilationFailed while fc.pool.extra_word(erased, 0usize)
                 != iface.raw_u32();
             for j in 2usize..fc.pool.extra_slice(erased).len_usize() {
@@ -65,7 +65,7 @@ impl Discovery {
                 params.push(TypeRef.pure_core(TermId.from_raw(raw).ok_or(DriverErr.CompilationFailed)!));
             }
         } else {
-            return error DriverErr.CompilationFailed while tag != RawTermTag.TRAIT_OBJECT_NULLARY
+            return error DriverErr.CompilationFailed while tag != RawTermTag.trait_object_nullary
                 or fc.pool.data_of(erased) != iface.raw_u32();
         }
 
@@ -159,7 +159,7 @@ impl Discovery {
     fn discover(*self, queue: *MonoQueue<fc>, unit: *IirUnit<>) -> !DriverErr void where quote fc: *Fcu {
         for i in 0usize..unit.inst_count() {
             let id = IirInstId.new(i.as(u32)).unwrap();
-            continue while unit.op_of(id) != RawIirOp.DYN_CAST;
+            continue while unit.op_of(id) != RawIirOp.dyn_cast;
 
             let view = IirInstView<.unit = unit> { id: id }
             let .dyn_cast(cast) = view else { return error DriverErr.CompilationFailed; }

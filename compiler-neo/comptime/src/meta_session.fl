@@ -217,7 +217,7 @@ impl MetaSession {
     fn project(*self, pool: *SemanticPool<>, binding: u32, index: usize) -> !ComptimeErr u32 {
         let t = self.binding(binding).ok_or(ComptimeErr.InvalidQuote)!;
         let head = self.product.*.ok_or(ComptimeErr.InvalidQuote)!;
-        return error ComptimeErr.InvalidQuote while pool.tag_of(t.core) != RawTermTag.NORMAL_FORM_TYPE
+        return error ComptimeErr.InvalidQuote while pool.tag_of(t.core) != RawTermTag.normal_form_type
             or pool.extra_word(t.core, 0usize) != head.raw_u32()
             or pool.extra_word(t.core, 1usize) != 1u32;
         let arg =
@@ -249,7 +249,7 @@ impl MetaSession {
             return (step, null);
         }
         let target = if optional {
-            return error ComptimeErr.InvalidQuote while pool.tag_of(result.core) != RawTermTag.OPTIONAL;
+            return error ComptimeErr.InvalidQuote while pool.tag_of(result.core) != RawTermTag.optional;
             let inner = TermId.from_raw(pool.data_of(result.core)).ok_or(ComptimeErr.InvalidQuote)!;
             TypeRef.with_env(inner, result.env)
         } else {

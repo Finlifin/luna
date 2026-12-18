@@ -98,13 +98,13 @@ fn multiply(a: Fact, b: Fact) -> ?Fact {
 }
 
 fn calculate(op: RawOp, a: Fact, b: Fact) -> ?Fact {
-    op.raw match {
-        63u8 => Fact { lo: 0i128.checked_sub(a.hi)?, hi: 0i128.checked_sub(a.lo)? },
-        64u8 => Fact { lo: a.lo.checked_add(b.lo)?, hi: a.hi.checked_add(b.hi)? },
-        65u8 => Fact { lo: a.lo.checked_sub(b.hi)?, hi: a.hi.checked_sub(b.lo)? },
-        66u8 => multiply(a, b),
-        67u8 if a.single() and b.single() => Fact.exact(a.lo.checked_div(b.lo)?),
-        68u8 if a.single() and b.single() => Fact.exact(a.lo.checked_rem(b.lo)?),
+    op match {
+        .int_neg => Fact { lo: 0i128.checked_sub(a.hi)?, hi: 0i128.checked_sub(a.lo)? },
+        .int_add => Fact { lo: a.lo.checked_add(b.lo)?, hi: a.hi.checked_add(b.hi)? },
+        .int_sub => Fact { lo: a.lo.checked_sub(b.hi)?, hi: a.hi.checked_sub(b.lo)? },
+        .int_mul => multiply(a, b),
+        .int_div_trunc if a.single() and b.single() => Fact.exact(a.lo.checked_div(b.lo)?),
+        .int_rem_trunc if a.single() and b.single() => Fact.exact(a.lo.checked_rem(b.lo)?),
         _ => null,
     }
 }
@@ -115,28 +115,28 @@ fn compare(op: RawOp, a: Fact, b: Fact) -> ?bool {
             or b.hi < a.lo
             or a.nonzero() and b.single() and b.lo == 0i128
             or b.nonzero() and a.single() and a.lo == 0i128;
-    op.raw match {
-        69u8 or 70u8 or 81u8 => {
-            return op == RawOp.INT_NE while disjoint;
-            return op != RawOp.INT_NE while a.single() and b.single();
+    op match {
+        .int_eq or .int_ne or .scalar_eq => {
+            return op == RawOp.int_ne while disjoint;
+            return op != RawOp.int_ne while a.single() and b.single();
         },
 
-        71u8 or 84u8 => {
+        .int_lt or .scalar_lt => {
             return true while a.hi < b.lo;
             return false while a.lo >= b.hi;
         },
 
-        72u8 or 83u8 => {
+        .int_le or .scalar_le => {
             return true while a.hi <= b.lo;
             return false while a.lo > b.hi;
         },
 
-        73u8 or 85u8 => {
+        .int_gt or .scalar_gt => {
             return true while a.lo > b.hi;
             return false while a.hi <= b.lo;
         },
 
-        74u8 or 86u8 => {
+        .int_ge or .scalar_ge => {
             return true while a.lo >= b.hi;
             return false while a.hi < b.lo;
         },
@@ -148,9 +148,9 @@ fn compare(op: RawOp, a: Fact, b: Fact) -> ?bool {
 
 fn restrict(a: Fact, op: RawOp, v: i128, yes: bool) -> ?Fact {
     var result = a;
-    op.raw match {
-        69u8 or 70u8 or 81u8 => {
-            if yes != (op == RawOp.INT_NE) {
+    op match {
+        .int_eq or .int_ne or .scalar_eq => {
+            if yes != (op == RawOp.int_ne) {
                 return Fact.exact(v);
             }
 
@@ -167,16 +167,16 @@ fn restrict(a: Fact, op: RawOp, v: i128, yes: bool) -> ?Fact {
             }
         },
 
-        71u8 or 74u8 or 84u8 or 86u8 => {
-            if yes == (op == RawOp.INT_LT or op == RawOp.SCALAR_LT) {
+        .int_lt or .int_ge or .scalar_lt or .scalar_ge => {
+            if yes == ((op matches .int_lt or .scalar_lt)) {
                 result.hi = result.hi.min(v.checked_sub(1i128)?);
             } else {
                 result.lo = result.lo.max(v);
             }
         },
 
-        72u8 or 73u8 or 83u8 or 85u8 => {
-            if yes == (op == RawOp.INT_LE or op == RawOp.SCALAR_LE) {
+        .int_le or .int_gt or .scalar_le or .scalar_gt => {
+            if yes == ((op matches .int_le or .scalar_le)) {
                 result.hi = result.hi.min(v);
             } else {
                 result.lo = result.lo.max(v.checked_add(1i128)?);
@@ -194,13 +194,13 @@ fn discriminant(body: *BodyIr<>, ordinal: u32) -> ?u32 {
     return null while ordinal.as(usize) >= arms.len();
     let pat = arms[ordinal.as(usize)].pattern.*;
     let op = body.pat_op(pat)?;
-    return 0u32 while op == RawPatOp.OPTIONAL_ABSENT;
-    return 1u32 while op == RawPatOp.OPTIONAL_PRESENT;
+    return 0u32 while op == RawPatOp.optional_absent;
+    return 1u32 while op == RawPatOp.optional_present;
     let data = body.pat_data(pat)?;
     let high = data'bitvec[32..64].as(u32);
-    return high while op == RawPatOp.VARIANT_UNIT;
+    return high while op == RawPatOp.variant_unit;
     let extra = body.pat_extra_slice();
-    return null while op != RawPatOp.VARIANT or high.as(usize) >= extra.len();
+    return null while op != RawPatOp.variant_op or high.as(usize) >= extra.len();
     extra[high.as(usize)].*
 }
 
@@ -223,7 +223,7 @@ impl Analysis {
     fn on_edge(*self, body: *BodyIr<>, id: ExprId, kind: EdgeKind, frame: usize) -> ?usize {
         -- Only the success edge leaves a synchronous check. Refine
         -- subsequent facts exactly as for the true edge of a branch.
-        if kind == EdgeKind.normal and body.op_of(id) == RawOp.PREDICATE {
+        if kind == EdgeKind.normal and body.op_of(id) == RawOp.predicate_op {
             let check = BodyExprView<.body = body> { id: id }
 
             if check is .spec_op(.condition_check { role: _, condition }) do {
@@ -284,11 +284,11 @@ impl Analysis {
         let ty = body.ty_of(id).unwrap().core;
         let index = id.index();
 
-        if op == RawOp.BIT_INDEX or op == RawOp.INDEX {
+        if (op matches .bit_index or .index) {
             var length = a.length;
             let source = body.ty_of(left).unwrap().core;
 
-            if op == RawOp.BIT_INDEX and pool.tag_of(source) == RawTermTag.PRIMITIVE_BITVEC {
+            if op == RawOp.bit_index and pool.tag_of(source) == RawTermTag.primitive_bitvec {
                 length = pool.data_of(source);
             }
 
@@ -299,7 +299,28 @@ impl Analysis {
 
             return Fact {}
         }
-        if op.raw >= 69u8 and op.raw <= 86u8 and limits(pool, body.ty_of(left).unwrap().core).is_none() {
+        if
+            (op
+                matches .int_eq
+                or .int_ne
+                or .int_lt
+                or .int_le
+                or .int_gt
+                or .int_ge
+                or .float_neg
+                or .float_add
+                or .float_sub
+                or .float_mul
+                or .float_div
+                or .float_rem
+                or .scalar_eq
+                or .template_eq
+                or .scalar_le
+                or .scalar_lt
+                or .scalar_gt
+                or .scalar_ge)
+                and limits(pool, body.ty_of(left).unwrap().core).is_none()
+        {
             return Fact {}
         }
 
@@ -308,11 +329,14 @@ impl Analysis {
         }
 
         let range? = limits(pool, ty) else { return Fact {} }
-        if op.raw < 63u8 or op.raw > 68u8 {
+        if
+            not (op
+                matches .int_neg or .int_add or .int_sub or .int_mul or .int_div_trunc or .int_rem_trunc)
+        {
             return range;
         }
 
-        if op == RawOp.INT_DIV_TRUNC or op == RawOp.INT_REM_TRUNC {
+        if (op matches .int_div_trunc or .int_rem_trunc) {
             let overflow = range.lo < 0i128 and a.lo <= range.lo and b.lo <= -1i128 and b.hi >= -1i128;
             self.safe[index].* = b.nonzero() and not overflow;
             self.invalid[index].* = b.single() and (b.lo == 0i128 or a.single() and overflow);
@@ -386,7 +410,7 @@ impl Analysis {
 
             .memory(
                 .index { value, index },
-            ) => result = self.numeric(pool, body, id, RawOp.INDEX, value, index),
+            ) => result = self.numeric(pool, body, id, RawOp.index, value, index),
             .memory(_) or .call(_) or .call_witness(_) or .effect_op(_) => frame = EMPTY,
             .spec_op(.condition_check { role, condition }) => {
                 let proof = self.facts[condition.index()].*;
@@ -490,7 +514,7 @@ pub fn verify_scalar_flow(pool: *SemanticPool<>, body: *BodyIr<>, graph: *Cfg) -
         let id = ExprId.new(i.as(u32)).unwrap();
 
         if a.invalid[i].* {
-            return error VerifyErr.UnprovedAssertion(id) while body.op_of(id) == RawOp.PREDICATE;
+            return error VerifyErr.UnprovedAssertion(id) while body.op_of(id) == RawOp.predicate_op;
             return error VerifyErr.InvalidArithmetic(id);
         }
 
@@ -523,16 +547,16 @@ test flow_nonzero_requires_dominating_true_branch {
             )
             .unwrap();
     let x = b.local_read(p).unwrap();
-    let zero = b.push_expr(RawOp.LIT_U64, 0u64, ty);
-    let test_expr = b.binary(RawOp.INT_NE, x, zero, TypeRef.pure_core(TermId.TY_BOOL)).unwrap();
-    let n = b.push_expr(RawOp.LIT_U64, 21u64, ty);
+    let zero = b.push_expr(RawOp.lit_u64, 0u64, ty);
+    let test_expr = b.binary(RawOp.int_ne, x, zero, TypeRef.pure_core(TermId.TY_BOOL)).unwrap();
+    let n = b.push_expr(RawOp.lit_u64, 21u64, ty);
     let y = b.local_read(p).unwrap();
-    let div = b.binary(RawOp.INT_DIV_TRUNC, n, y, ty).unwrap();
-    let other = b.push_expr(RawOp.LIT_U64, 4u64, ty);
+    let div = b.binary(RawOp.int_div_trunc, n, y, ty).unwrap();
+    let other = b.push_expr(RawOp.lit_u64, 4u64, ty);
     let arms = [BodyOperand.expr(div), BodyOperand.expr(other)];
-    let branch = b.packet_expr(RawOp.IF, .expr(test_expr), arms.as_slice(), ty).unwrap();
+    let branch = b.packet_expr(RawOp.if_op, .expr(test_expr), arms.as_slice(), ty).unwrap();
     let z = b.local_read(p).unwrap();
-    let root = b.binary(RawOp.INT_DIV_TRUNC, branch, z, ty).unwrap();
+    let root = b.binary(RawOp.int_div_trunc, branch, z, ty).unwrap();
     let body = b.finish(root).unwrap();
     let graph = build_cfg(body.ref).unwrap();
     let pool = SemanticPool<>.new();
@@ -542,13 +566,13 @@ test flow_nonzero_requires_dominating_true_branch {
 }
 
 test flow_rejects_overflow_divide_by_zero_and_bit_index {
-    let operations = [RawOp.INT_ADD, RawOp.INT_DIV_TRUNC, RawOp.BIT_INDEX];
+    let operations = [RawOp.int_add, RawOp.int_div_trunc, RawOp.bit_index];
     for i in 0usize..operations.len() {
         var b = BodyIrBuilder<>.new(DeclId.new(1u32).unwrap());
         let ty = TypeRef.pure_core(TermId.TY_U8);
         let lhs = if i == 2usize { TypeRef.pure_core(TermId.TY_BV8) } else { ty }
-        let x = b.push_expr(RawOp.LIT_U64, 255u64, lhs);
-        let y = b.push_expr(RawOp.LIT_U64, [1u64, 0u64, 8u64][i].*, ty);
+        let x = b.push_expr(RawOp.lit_u64, 255u64, lhs);
+        let y = b.push_expr(RawOp.lit_u64, [1u64, 0u64, 8u64][i].*, ty);
         let root = b.binary(operations[i].*, x, y, ty).unwrap();
         let body = b.finish(root).unwrap();
         let graph = build_cfg(body.ref).unwrap();
@@ -565,15 +589,15 @@ test flow_follows_only_possible_discriminants {
     let decl = DeclId.new(1u32).unwrap();
     var b = BodyIrBuilder<>.new(decl);
     let ty = TypeRef.pure_core(TermId.TY_I32);
-    let value = b.push_expr(RawOp.VARIANT_UNIT, luna_body_ir.pack2(decl.raw_u32(), 0u32), ty);
+    let value = b.push_expr(RawOp.variant_unit, luna_body_ir.pack2(decl.raw_u32(), 0u32), ty);
     let a = b.variant_pattern(decl, 0u32, Slice<PatId>.empty()).unwrap();
     let c = b.variant_pattern(decl, 1u32, Slice<PatId>.empty()).unwrap();
-    let left = b.push_expr(RawOp.LIT_I64, 5u64, ty);
-    let right = b.push_expr(RawOp.LIT_I64, 7u64, ty);
-    let add = b.binary(RawOp.INT_ADD, left, right, ty).unwrap();
-    let one = b.push_expr(RawOp.LIT_I64, 1u64, ty);
-    let zero = b.push_expr(RawOp.LIT_I64, 0u64, ty);
-    let bad = b.binary(RawOp.INT_DIV_TRUNC, one, zero, ty).unwrap();
+    let left = b.push_expr(RawOp.lit_i64, 5u64, ty);
+    let right = b.push_expr(RawOp.lit_i64, 7u64, ty);
+    let add = b.binary(RawOp.int_add, left, right, ty).unwrap();
+    let one = b.push_expr(RawOp.lit_i64, 1u64, ty);
+    let zero = b.push_expr(RawOp.lit_i64, 0u64, ty);
+    let bad = b.binary(RawOp.int_div_trunc, one, zero, ty).unwrap();
     let variants = [VariantDomain { decl: decl, tag_count: 2u32 }];
     let arms = [MatchArm { pattern: a, body: add }, MatchArm { pattern: c, body: bad }];
     let plan = b.compile_match(ty, arms.as_slice(), .domains = variants.as_slice()).unwrap();
@@ -608,16 +632,16 @@ test assertion_requires_proof_and_dynamic_checks_refine_their_successor {
             let condition = b.local_read(p).unwrap();
             let role = luna_body_ir.PredicateRole.assumption.code();
             let guard =
-                b.push_expr(RawOp.PREDICATE, luna_body_ir.pack_sub(role, condition.raw_u32()), void);
+                b.push_expr(RawOp.predicate_op, luna_body_ir.pack_sub(role, condition.raw_u32()), void);
             [guard]
         } else {
-            [b.push_expr(RawOp.UNIT, 0u64, void)]
+            [b.push_expr(RawOp.unit, 0u64, void)]
         }
         let proof = b.local_read(p).unwrap();
         let check =
             b
                 .push_expr(
-                    RawOp.PREDICATE,
+                    RawOp.predicate_op,
                     luna_body_ir.pack_sub(luna_body_ir.PredicateRole.assertion.code(), proof.raw_u32()),
                     void,
                 );

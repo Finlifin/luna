@@ -64,7 +64,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         request: HirNodeId,
     ) -> !ElabErr void {
         let tag = fc.pool.tag_of(subject);
-        return while tag != RawTermTag.BOUND and tag != RawTermTag.BOUND_LARGE;
+        return while tag != RawTermTag.bound and tag != RawTermTag.bound_large;
         let (level, index, _) = fc.pool.bound_parts(subject);
         return while level != 0u32 or index.as(usize) >= metas.len();
 
@@ -132,7 +132,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         metas: Slice<InferTermId>,
         env: RuntimeEnvId,
     ) -> ![luna_pool.FreezeErr, std.mem.AllocErr] TypeRef {
-        let subject = if fc.pool.tag_of(formal) == RawTermTag.CONTEXTUAL_CLOSURE {
+        let subject = if fc.pool.tag_of(formal) == RawTermTag.contextual_closure {
             let raw = fc.pool.extra_word(formal, 1usize).ok_or(luna_pool.FreezeErr.InvalidReference)!;
             TermId.from_raw(raw).ok_or(luna_pool.FreezeErr.InvalidReference)!
         } else {
@@ -150,7 +150,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         env: RuntimeEnvId,
         target: TypeRef,
     ) -> !ElabErr ExprId {
-        return self.check(arg.source, target) while fc.pool.tag_of(formal) != RawTermTag.CONTEXTUAL_CLOSURE;
+        return self.check(arg.source, target) while fc.pool.tag_of(formal) != RawTermTag.contextual_closure;
         self.site.* = arg.source;
         self.unit.*.budgets.spend(1u64)!;
         return error ElabErr.BudgetExhausted while self.depth.* >= 256usize;
@@ -159,7 +159,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.depth.* -= 1usize;
         let value = result!;
         let actual = self.value_type(value);
-        let context = if fc.pool.tag_of(actual.core) == RawTermTag.CONTEXTUAL_CLOSURE {
+        let context = if fc.pool.tag_of(actual.core) == RawTermTag.contextual_closure {
             self.component(actual, self.signature_term(actual.core, 0usize)!)
         } else {
             TypeRef.pure_core(TermId.VAL_EMPTY_CLOSURE_CTX)
@@ -243,7 +243,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     self
                         .emit(
                             self.node(a.source),
-                            luna_body_ir.RawOp.UNARY_CONV,
+                            luna_body_ir.RawOp.unary_conv,
                             luna_body_ir.pack_sub(6u8, v.raw_u32()),
                             TypeRef.pure_core(promoted),
                         )
@@ -355,10 +355,10 @@ test numeric_arguments_wait_for_independent_evidence_before_defaulting {
         for j in 0usize..body.expr_count() {
             let id = ExprId.new(j.as(u32)).unwrap();
             let op = body.op_of(id).unwrap();
-            continue while op != luna_body_ir.RawOp.LIT_U64
-                and op != luna_body_ir.RawOp.LIT_I64
-                and op != luna_body_ir.RawOp.LIT_F32
-                and op != luna_body_ir.RawOp.LIT_TERM;
+            continue while op != luna_body_ir.RawOp.lit_u64
+                and op != luna_body_ir.RawOp.lit_i64
+                and op != luna_body_ir.RawOp.lit_f32
+                and op != luna_body_ir.RawOp.lit_term;
             found = found or body.ty_of(id).unwrap().core == want[i].*;
         }
         std.panic.assert(found);

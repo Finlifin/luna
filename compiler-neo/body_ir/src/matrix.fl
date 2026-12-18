@@ -91,9 +91,9 @@ impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
             let word = words.get(i).unwrap();
             words.try_push(word)!;
         }
-        if part.op != RawPatOp.TUPLE {
+        if part.op != RawPatOp.tuple {
             words.try_push(Projection.ESCAPE)!;
-            words.try_push(part.op.raw.as(u32))!;
+            words.try_push(part.op.code().as(u32))!;
             words.try_push(part.owner)!;
             words.try_push(part.tag)!;
         }
@@ -132,9 +132,9 @@ impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
             scope: self.scope.*,
         }
 
-        when {
-            op == RawPatOp.WILD or op == RawPatOp.UNIT => return tail,
-            op == RawPatOp.GUARD => {
+        op match {
+            .wild or .unit => return tail,
+            .guard => {
                 return error BodyErr.InvalidExpression while hi.as(usize) >= self.body.*.expr_count();
                 probe.kind = .guard;
                 probe.value = hi.as(u64);
@@ -143,7 +143,7 @@ impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 return self.lower(lo, idx, path, guard, depth + 1usize);
             },
 
-            op == RawPatOp.BINDING or op == RawPatOp.OBSERVE => {
+            .binding or .observe => {
                 return error BodyErr.InvalidLocal while lo.as(usize) >= self.body.*.locals.len();
                 probe.kind = .bind_and_jump;
                 probe.value = lo.as(u64);
@@ -152,76 +152,21 @@ impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 return self.lower(hi, idx, path, bind, depth + 1usize);
             },
 
-            op == RawPatOp.OR => {
-                return error BodyErr.InvalidPattern while lo == 0u32;
-                var i = lo.as(usize);
-                var branch: ?usize = null;
-
-                while i != 0usize {
-                    i -= 1usize;
-                    let item = self.word(hi.as(usize) + i)!;
-                    let entry = self.lower(item, idx, path, tail, depth + 1usize)!;
-
-                    if i + 1usize == lo.as(usize) {
-                        branch = entry;
-                    } else {
-                        probe.choice = true;
-                        probe.next = entry;
-                        probe.alternative = branch;
-                        branch = self.cons(probe)!;
-                    }
-                }
-
-                return branch;
-            },
-            op == RawPatOp.OPTIONAL_ABSENT
-                or op == RawPatOp.OPTIONAL_PRESENT
-                or op == RawPatOp.ERROR_RESULT => {
-                probe.kind = .switch_tag;
-                probe.domain = if op == RawPatOp.ERROR_RESULT {
-                    Domain.error_result
-                } else {
-                    Domain.optional
-                }
-
-                probe.count = if op == RawPatOp.ERROR_RESULT {
-                    let labels = self.errors.*;
-                    if path.is_empty() and not labels.is_empty() {
-                        if hi != u32.MAX {
-                            let label = TermId.from_raw(hi).ok_or(BodyErr.InvalidPattern)!;
-                            return error BodyErr.InvalidPattern while not labels.contains(label.ref);
-                        }
-
-                        labels.len().as(u32) + 1u32
-                    } else {
-                        0u32
-                    }
-                } else {
-                    2u32
-                }
-
-                probe.value = if op == RawPatOp.ERROR_RESULT {
-                    hi.as(u64)
-                } else {
-                    (op == RawPatOp.OPTIONAL_PRESENT).select(1u64, 0u64)
-                }
-
-                if op != RawPatOp.OPTIONAL_ABSENT {
-                    let inner = self.descend(path, Projection { op: op, tag: probe.value.as(u32) })!;
-                    probe.next = self.lower(lo, idx, inner, tail, depth + 1usize)!;
-                }
-            },
-
-            op == RawPatOp.LIT_INLINE => {
+            .or_op => return self.lower_choice(probe, lo, hi, idx, path, tail, depth),
+            .optional_absent
+            or .optional_present
+            or .error_result => return self.lower_presence(probe, op, lo, hi, idx, path, tail, depth),
+            .lit_inline => {
                 probe.domain = .inline_literal(lo);
+
                 if lo == 0u32 {
                     return error BodyErr.InvalidPattern while hi > 1u32;
                     probe.count = 2u32;
                 }
             },
 
-            op == RawPatOp.LIT_TERM or op == RawPatOp.LIT_PENDING => {},
-            op == RawPatOp.THEN => {
+            .lit_term or .lit_pending => {},
+            .then_op => {
                 let value = self.word(hi.as(usize))!;
                 let next = self.word(hi.as(usize) + 1usize)!;
                 return error BodyErr.InvalidExpression while value.as(usize) >= self.body.*.expr_count();
@@ -237,104 +182,207 @@ impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 return self.lower(lo, idx, path, step, depth + 1usize);
             },
 
-            op == RawPatOp.REMAP or op == RawPatOp.CODE_EVIDENCE => {
-                let remap = op == RawPatOp.REMAP;
-                let n = if remap { self.word(hi.as(usize))! } else { lo }
-                let first = hi.as(usize) + remap.select(1usize, 0usize);
+            .remap or .code_evidence => return self.lower_remap(probe, op, lo, hi, idx, path, depth),
+            .variant_op
+            or .variant_unit
+            or .record
+            or .anon_record
+            or .tuple
+            or .type_tuple
+            or .nominal_type
+            or .normal_form => return self.lower_fields(probe, op, lo, hi, idx, path, depth),
+        }
+        self.cons(probe)!
+    }
 
-                for i in 0usize..n.as(usize) {
-                    let pos = first + i * remap.select(2usize, 3usize);
-                    let from = self.word(pos)!;
-                    let to = self.word(pos + 1usize)!;
-                    return error BodyErr.InvalidLocal while from.as(usize) >= self.body.*.locals.len()
-                        or (remap and to.as(usize) >= self.body.*.locals.len());
-                    if not remap {
-                        let _ = self.word(pos + 2usize)!;
-                    }
+    fn lower_choice(
+        *self,
+        initial: Probe,
+        lo: u32,
+        hi: u32,
+        idx: usize,
+        path: ExtraSlice,
+        tail: ?usize,
+        depth: usize,
+    ) -> ![AllocErr, BodyErr] ?usize {
+        var probe = initial;
+        return error BodyErr.InvalidPattern while lo == 0u32;
+        var i = lo.as(usize);
+        var branch: ?usize = null;
+        while i != 0usize {
+            i -= 1usize;
+            let item = self.word(hi.as(usize) + i)!;
+            let entry = self.lower(item, idx, path, tail, depth + 1usize)!;
+            if i + 1usize == lo.as(usize) {
+                branch = entry;
+            } else {
+                probe.choice = true;
+                probe.next = entry;
+                probe.alternative = branch;
+                branch = self.cons(probe)!;
+            }
+        }
+        return branch;
+    }
+
+    fn lower_presence(
+        *self,
+        initial: Probe,
+        op: RawPatOp,
+        lo: u32,
+        hi: u32,
+        idx: usize,
+        path: ExtraSlice,
+        tail: ?usize,
+        depth: usize,
+    ) -> ![AllocErr, BodyErr] ?usize {
+        var probe = initial;
+        probe.kind = .switch_tag;
+        probe.domain = if op == RawPatOp.error_result { Domain.error_result } else { Domain.optional }
+        probe.count = if op == RawPatOp.error_result {
+            let labels = self.errors.*;
+
+            if path.is_empty() and not labels.is_empty() {
+                if hi != u32.MAX {
+                    let label = TermId.from_raw(hi).ok_or(BodyErr.InvalidPattern)!;
+                    return error BodyErr.InvalidPattern while not labels.contains(label.ref);
                 }
 
-                probe.kind = .bind_and_jump;
-                if remap {
-                    let step = self.cons(probe)!;
+                labels.len().as(u32) + 1u32
+            } else {
+                0u32
+            }
+        } else {
+            2u32
+        }
 
-                    return self.lower(lo, idx, path, step, depth + 1usize);
-                }
+        probe.value = if op == RawPatOp.error_result {
+            hi.as(u64)
+        } else {
+            (op == RawPatOp.optional_present).select(1u64, 0u64)
+        }
+
+        if op != RawPatOp.optional_absent {
+            let inner = self.descend(path, Projection { op: op, tag: probe.value.as(u32) })!;
+            probe.next = self.lower(lo, idx, inner, tail, depth + 1usize)!;
+        }
+        self.cons(probe)!
+    }
+
+    fn lower_remap(
+        *self,
+        initial: Probe,
+        op: RawPatOp,
+        lo: u32,
+        hi: u32,
+        idx: usize,
+        path: ExtraSlice,
+        depth: usize,
+    ) -> ![AllocErr, BodyErr] ?usize {
+        var probe = initial;
+        let remap = op == RawPatOp.remap;
+        let n = if remap { self.word(hi.as(usize))! } else { lo }
+        let first = hi.as(usize) + remap.select(1usize, 0usize);
+        for i in 0usize..n.as(usize) {
+            let pos = first + i * remap.select(2usize, 3usize);
+            let from = self.word(pos)!;
+            let to = self.word(pos + 1usize)!;
+            return error BodyErr.InvalidLocal while from.as(usize) >= self.body.*.locals.len()
+                or (remap and to.as(usize) >= self.body.*.locals.len());
+            if not remap {
+                let _ = self.word(pos + 2usize)!;
+            }
+        }
+        probe.kind = .bind_and_jump;
+        if remap {
+            let step = self.cons(probe)!;
+            return self.lower(lo, idx, path, step, depth + 1usize);
+        }
+        self.cons(probe)!
+    }
+
+    fn lower_fields(
+        *self,
+        initial: Probe,
+        op: RawPatOp,
+        lo: u32,
+        hi: u32,
+        idx: usize,
+        path: ExtraSlice,
+        depth: usize,
+    ) -> ![AllocErr, BodyErr] ?usize {
+        var probe = initial;
+        let variant = (op matches .variant_op or .variant_unit);
+        let named = op == RawPatOp.anon_record;
+        let nominal = op matches .nominal_type or .normal_form;
+        var pos = hi.as(usize);
+        var count = lo.as(usize);
+        var tag = hi;
+        op match {
+            .variant_unit => count = 0usize,
+            .variant_op => {
+                tag = self.word(pos)!;
+                count = self.word(pos + 1usize)!.as(usize);
+                pos += 2usize;
             },
-            else => {
-                let variant = op == RawPatOp.VARIANT or op == RawPatOp.VARIANT_UNIT;
-                let named = op == RawPatOp.ANON_RECORD;
-                let nominal = op == RawPatOp.NOMINAL_TYPE or op == RawPatOp.NORMAL_FORM;
-                var pos = hi.as(usize);
-                var count = lo.as(usize);
-                var tag = hi;
-                when {
-                    op == RawPatOp.VARIANT_UNIT => count = 0usize,
-                    op == RawPatOp.VARIANT => {
-                        tag = self.word(pos)!;
-                        count = self.word(pos + 1usize)!.as(usize);
-                        pos += 2usize;
-                    },
 
-                    op == RawPatOp.RECORD or nominal => {
-                        count = self.word(pos)!.as(usize);
-                        pos += 1usize;
-                    },
-
-                    op == RawPatOp.TUPLE or op == RawPatOp.TYPE_TUPLE or named => {},
-                    else => return error BodyErr.InvalidPattern,
-                }
-
-                if variant {
-                    probe.kind = .switch_tag;
-                    probe.value = tag.as(u64);
-                    probe.domain = .variant(DeclId.new(lo).ok_or(BodyErr.InvalidPattern)!);
-
-                    let domains = self.domains.*;
-                    for i in 0usize..domains.len() {
-                        let d = domains[i].*;
-
-                        if d.decl.raw_u32() == lo {
-                            return error BodyErr.InvalidPattern while d.tag_count != 0u32
-                                and tag >= d.tag_count;
-                            probe.count = d.tag_count;
-                            probe.witness = d.witness;
-                            probe.stable = d.stable;
-                        }
-                    }
-                }
-
-                while count > 0usize {
-                    count -= 1usize;
-                    let offset = pos + count * named.select(2usize, 1usize);
-                    let field = if named { self.word(offset)! } else { count.as(u32) }
-                    let inner = self.word(offset + named.select(1usize, 0usize))!;
-                    let child =
-                        self
-                            .descend(
-                                path,
-                                Projection {
-                                    op: op,
-                                    owner: (variant or nominal or op == RawPatOp.RECORD).select(lo, 0u32),
-                                    tag: variant.select(tag, 0u32),
-                                    field: field,
-                                },
-                            )!;
-
-                    -- A fresh view observation owns a fresh payload, even
-                    -- when the tag happens to be the same on both reads.
-                    if not probe.stable {
-                        self.scope.* = child.start_usize() + 1usize;
-                    }
-
-                    probe.next = self.lower(inner, idx, child, probe.next, depth + 1usize)!;
-                    self.scope.* = probe.scope;
-                }
-
-                if not variant {
-                    return probe.next while not nominal;
-                    probe.value = lo.as(u64);
-                }
+            .record or .nominal_type or .normal_form => {
+                count = self.word(pos)!.as(usize);
+                pos += 1usize;
             },
+
+            .tuple or .type_tuple or .anon_record => {},
+            _ => return error BodyErr.InvalidPattern,
+        }
+
+        if variant {
+            probe.kind = .switch_tag;
+            probe.value = tag.as(u64);
+            probe.domain = .variant(DeclId.new(lo).ok_or(BodyErr.InvalidPattern)!);
+
+            let domains = self.domains.*;
+            for i in 0usize..domains.len() {
+                let d = domains[i].*;
+
+                if d.decl.raw_u32() == lo {
+                    return error BodyErr.InvalidPattern while d.tag_count != 0u32 and tag >= d.tag_count;
+                    probe.count = d.tag_count;
+                    probe.witness = d.witness;
+                    probe.stable = d.stable;
+                }
+            }
+        }
+
+        while count > 0usize {
+            count -= 1usize;
+            let offset = pos + count * named.select(2usize, 1usize);
+            let field = if named { self.word(offset)! } else { count.as(u32) }
+            let inner = self.word(offset + named.select(1usize, 0usize))!;
+            let child =
+                self
+                    .descend(
+                        path,
+                        Projection {
+                            op: op,
+                            owner: (variant or nominal or op == RawPatOp.record).select(lo, 0u32),
+                            tag: variant.select(tag, 0u32),
+                            field: field,
+                        },
+                    )!;
+
+            -- A fresh view observation owns a fresh payload, even
+            -- when the tag happens to be the same on both reads.
+            if not probe.stable {
+                self.scope.* = child.start_usize() + 1usize;
+            }
+
+            probe.next = self.lower(inner, idx, child, probe.next, depth + 1usize)!;
+            self.scope.* = probe.scope;
+        }
+
+        if not variant {
+            return probe.next while not nominal;
+            probe.value = lo.as(u64);
         }
         self.cons(probe)!
     }

@@ -32,7 +32,7 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn nominal_arguments(*self, t: TypeRef) -> !ElabErr Vec<TypeRef> {
         var args = Vec<TypeRef>.new();
         let core = t.core;
-        if fc.pool.tag_of(core) == RawTermTag.NOMINAL {
+        if fc.pool.tag_of(core) == RawTermTag.nominal {
             let count = fc.pool.extra_word(core, 1usize).unwrap().as(usize);
             let empty = Vec<TypeRef>.new();
             for i in 0usize..count {
@@ -47,7 +47,7 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 
     fn field(*self, t: TypeRef, name: SymId) -> !ElabErr Field {
-        if fc.pool.tag_of(t.core) == RawTermTag.RECORD {
+        if fc.pool.tag_of(t.core) == RawTermTag.record {
             let count = fc.pool.extra_word(t.core, 0usize).unwrap().as(usize);
             for i in 0usize..count {
                 if fc.pool.extra_word(t.core, i * 2usize + 1usize) == name.raw_u32() {
@@ -144,13 +144,13 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 binder.evidence = self.unit.*;
 
                 let term = binder.ref.named(d)!;
-                return self.emit(n, RawOp.TYPE_VALUE, term.raw_u32().as(u64), ty(TermId.TY_TYPE));
+                return self.emit(n, RawOp.type_value, term.raw_u32().as(u64), ty(TermId.TY_TYPE));
             }
         }
 
         let sig = self.signature(d)!;
         if sigs.function_core(fc, sig).is_some() {
-            return self.emit(n, RawOp.FUNCTION, d.raw_u32().as(u64), ty(sig));
+            return self.emit(n, RawOp.function, d.raw_u32().as(u64), ty(sig));
         }
         self.constant_value(n, d, sig)!.ok_or(ElabErr.InvalidDeclaration)
     }
@@ -174,17 +174,17 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
         if self.pointee(t) is object? do {
             let field = self.field(object, name)!;
-            let op = if field.decl.is_some() { RawOp.PTR_FIELD } else { RawOp.PTR_ANON_FIELD }
+            let op = if field.decl.is_some() { RawOp.ptr_field } else { RawOp.ptr_anon_field }
             return self.emit(n, op, pack2(base.raw_u32(), field.index.as(u32)), self.pointer_to(field.t));
         }
         let field = self.field(t, name)!;
-        let op = if field.decl.is_some() { RawOp.FIELD } else { RawOp.ANON_FIELD }
+        let op = if field.decl.is_some() { RawOp.field } else { RawOp.anon_field }
         self.emit(n, op, pack2(base.raw_u32(), field.index.as(u32)), field.t)
     }
 
     fn field_names(*self, t: TypeRef) -> !ElabErr Vec<SymId> {
         var keys = Vec<SymId>.new();
-        if fc.pool.tag_of(t.core) == RawTermTag.RECORD {
+        if fc.pool.tag_of(t.core) == RawTermTag.record {
             let count = fc.pool.extra_word(t.core, 0usize).unwrap().as(usize);
             for i in 0usize..count {
                 let raw = fc.pool.extra_word(t.core, 1usize + i * 2usize).unwrap();
@@ -364,7 +364,7 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 for j in 0usize..fields.len() {
                     let key = fields.get(j).unwrap();
                     let from = self.field(origin, key)!;
-                    let op = if from.decl.is_some() { RawOp.FIELD } else { RawOp.ANON_FIELD }
+                    let op = if from.decl.is_some() { RawOp.field } else { RawOp.anon_field }
                     let projected =
                         self.emit(entry, op, pack2(temp.value.raw_u32(), from.index.as(u32)), from.t);
                     self.route_field(slots.ref, at, t, key, .projected(projected, group))!;
@@ -411,9 +411,9 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             packet.push(.expr(operand));
         }
         let value = if decl is d? do {
-            self.packet(n, RawOp.RECORD, .decl(d), packet.as_slice(), t)!
+            self.packet(n, RawOp.record, .decl(d), packet.as_slice(), t)!
         } else {
-            self.packet(n, RawOp.ANON_RECORD, .word(names.len().as(u32)), packet.as_slice(), t)!
+            self.packet(n, RawOp.anon_record, .word(names.len().as(u32)), packet.as_slice(), t)!
         }
         self.finish_steps(n, steps.as_slice(), value)
     }
@@ -463,7 +463,7 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 for j in 0usize..names.len() {
                     let name = names.get(j).unwrap();
                     let field = self.field(t, name)!;
-                    let op = if field.decl.is_some() { RawOp.FIELD } else { RawOp.ANON_FIELD }
+                    let op = if field.decl.is_some() { RawOp.field } else { RawOp.anon_field }
                     let v = self.emit(child, op, pack2(temp.raw_u32(), field.index.as(u32)), field.t);
                     keys.push(name);
                     values.push(v);
@@ -504,7 +504,7 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
                 packet.push(.expr(values.get(i).unwrap()));
             }
-            self.packet(n, RawOp.OBJECT, .word(count.as(u32)), packet.as_slice(), ty(TermId.TY_OBJECT))!
+            self.packet(n, RawOp.object, .word(count.as(u32)), packet.as_slice(), ty(TermId.TY_OBJECT))!
         } else {
             var types = Vec<TypeRef>.new();
 
@@ -524,11 +524,11 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 words.push(cores.get(i).unwrap().raw_u32());
             }
 
-            let core = fc.pool.intern(RawTermTag.RECORD, 0u32, words.as_slice());
+            let core = fc.pool.intern(RawTermTag.record, 0u32, words.as_slice());
             self
                 .packet(
                     n,
-                    RawOp.ANON_RECORD,
+                    RawOp.anon_record,
                     .word(count.as(u32)),
                     packet.as_slice(),
                     TypeRef.with_env(core, env),
@@ -595,7 +595,7 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
             words.push(.word(f.index.as(u32)));
         }
-        self.packet(n, RawOp.ASSIGN_PLACE, .expr(value), words.as_slice(), ty(TermId.TY_VOID))
+        self.packet(n, RawOp.assign_place, .expr(value), words.as_slice(), ty(TermId.TY_VOID))
     }
 }
 
@@ -609,8 +609,8 @@ test qualified_declaration_is_not_shadowed_by_a_local_with_the_same_leaf {
                 code.ref,
             )
             .unwrap();
-    std.panic.assert(expr_tests.contains(body.ref, RawOp.FUNCTION));
-    std.panic.assert(expr_tests.contains(body.ref, RawOp.CALL_SIMPLE));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.function));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.call_simple));
 }
 
 test qualified_enum_variants_bind_payloads_without_hiding_associated_calls {
@@ -623,8 +623,8 @@ test qualified_enum_variants_bind_payloads_without_hiding_associated_calls {
                 code.ref,
             )
             .unwrap();
-    std.panic.assert(expr_tests.contains(body.ref, RawOp.VARIANT));
-    std.panic.assert(expr_tests.contains(body.ref, RawOp.CALL_SIMPLE));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.variant_op));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.call_simple));
     std
         .panic
         .assert(
@@ -651,7 +651,7 @@ test record_initializers_follow_the_declaration_and_cover_only_missing_fields {
             .unwrap();
     var next = 10u64;
     for i in 0usize..body.expr_count() {
-        continue while body.ops_slice()[i].* != RawOp.LIT_U64;
+        continue while body.ops_slice()[i].* != RawOp.lit_u64;
         std.panic.assert_eq(body.data_slice()[i].*, next);
         next += 10u64;
     }
@@ -664,8 +664,8 @@ test record_initializers_follow_the_declaration_and_cover_only_missing_fields {
                 code.ref,
             )
             .unwrap();
-    std.panic.assert(not expr_tests.contains(replaced.ref, RawOp.CALL_SIMPLE));
-    std.panic.assert(not expr_tests.contains(replaced.ref, RawOp.CALL));
+    std.panic.assert(not expr_tests.contains(replaced.ref, RawOp.call_simple));
+    std.panic.assert(not expr_tests.contains(replaced.ref, RawOp.call));
     let omitted =
         expr_tests
             .program(
@@ -677,7 +677,7 @@ test record_initializers_follow_the_declaration_and_cover_only_missing_fields {
     var calls = 0usize;
     for i in 0usize..omitted.expr_count() {
         let op = omitted.ops_slice()[i].*;
-        if op == RawOp.CALL_SIMPLE or op == RawOp.CALL {
+        if (op matches .call_simple or .call) {
             calls += 1usize;
         }
     }
@@ -694,8 +694,8 @@ test generic_field_defaults_use_the_constructed_instance {
                 code.ref,
             )
             .unwrap();
-    std.panic.assert(expr_tests.contains(body.ref, RawOp.COMPTIME_VALUE));
-    std.panic.assert(not expr_tests.contains(body.ref, RawOp.LOCAL));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.comptime_value));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.local));
     let wrong =
         expr_tests.program("struct Boxed { v:u32 = true, } fn bad() -> Boxed { Boxed {} }", code.ref);
     std.panic.assert(wrong matches error ElabErr.TypeMismatch);
@@ -723,7 +723,7 @@ test comptime_object_entries_keep_their_order_names_and_types {
     let pool = fc.ref.pool;
     let value = evaluated.unwrap();
     std.panic.assert_eq(fc.ref.decls.signature(id).unwrap().term(), TermId.TY_OBJECT);
-    std.panic.assert_eq(pool.tag_of(value), RawTermTag.VAL_RECORD);
+    std.panic.assert_eq(pool.tag_of(value), RawTermTag.val_record);
     std.panic.assert_eq(pool.extra_word(value, 0usize), 3u32);
     std.panic.assert_eq(pool.extra_word(value, 1usize), pool.extra_word(value, 5usize));
     std.panic.assert_eq(pool.extra_word(value, 3usize), u32.MAX);

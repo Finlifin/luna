@@ -69,7 +69,7 @@ fn entry(pool: *SemanticPool<>, term: TermId, pos: usize) -> ?TermId {
 
 fn count(pool: *SemanticPool<>, term: TermId) -> ?usize {
     return null while not pool.contains(term)
-        or pool.tag_of(term) != RawTermTag.VAL_NOMINAL
+        or pool.tag_of(term) != RawTermTag.val_nominal
         or pool.extra_word(term, 1usize) != u32.MAX;
     let n = pool.extra_word(term, 2usize)?.as(usize);
     return null while pool.extra_slice(term).len_usize() != n + 3usize;
@@ -77,7 +77,7 @@ fn count(pool: *SemanticPool<>, term: TermId) -> ?usize {
 }
 
 fn symbol(pool: *SemanticPool<>, term: TermId) -> ?SymId {
-    return null while pool.tag_of(term) != RawTermTag.VAL_SYMBOL;
+    return null while pool.tag_of(term) != RawTermTag.val_symbol;
     let name = SymId.new(pool.data_of(term))?;
     return null while name == SymId.EMPTY;
     name
@@ -97,8 +97,8 @@ impl SynthDefinition {
 
         let a = entry(pool, packet, 3usize)?;
         let alignment = when {
-            pool.tag_of(a) == RawTermTag.VAL_INT and pool.data_of(a) <= i32.MAX.as(u32) => pool.data_of(a),
-            pool.tag_of(a) == RawTermTag.VAL_INT_BIG
+            pool.tag_of(a) == RawTermTag.val_int and pool.data_of(a) <= i32.MAX.as(u32) => pool.data_of(a),
+            pool.tag_of(a) == RawTermTag.val_int_big
                 and pool.extra_word(a, 0usize) == 1u32 => pool.extra_word(a, 1usize)?,
             else => return null,
         }
@@ -276,7 +276,7 @@ where
 
     let id = cols.add(.name = descriptor.name, .module = module);
     std.panic.assert_eq(id, next);
-    let ty = pool.alloc_term(RawTermTag.NOMINAL_NULLARY, id.raw_u32());
+    let ty = pool.alloc_term(RawTermTag.nominal_nullary, id.raw_u32());
     std.panic.assert(cols.set_signature(id, luna_pool.TypeId.from_term(pool, ty).unwrap()));
     std
         .panic
@@ -512,7 +512,7 @@ test synth_conflicts_do_not_publish_partial_keys_or_a_body {
     let root =
         build
             .push_expr(
-                luna_body_ir.RawOp.UNIT,
+                luna_body_ir.RawOp.unit,
                 0u64,
                 luna_pool.TypeRef.pure_core(luna_pool.TermId.TY_VOID),
             );
@@ -542,7 +542,7 @@ test synth_packet_follows_relocated_fields_and_rejects_conflicting_replay {
     let d = fc.ref.decls.add();
     let name = fc.ref.strings.intern("size").unwrap();
     let words = [1u32, name.raw_u32(), TermId.TY_U64.raw_u32()];
-    let packet = fc.ref.pool.intern(luna_pool.RawTermTag.VAL_RECORD, 0u32, words.as_slice());
+    let packet = fc.ref.pool.intern(luna_pool.RawTermTag.val_record, 0u32, words.as_slice());
     let key = SynthDeclKey {
         owner_unit_id: d.raw_u32(),
         site_seq: 2u32,

@@ -374,14 +374,14 @@ where
 
         var flags = self.flags.*;
         flags.has_runtime_envs = dense;
-        flags.mentions_str = flags.mentions_str or ty.core == TermId.TY_STR or op == RawOp.LIT_STR;
+        flags.mentions_str = flags.mentions_str or ty.core == TermId.TY_STR or op == RawOp.lit_str;
         when {
-            op == RawOp.LOOP => flags.has_loops = true,
-            op == RawOp.UNSAFE_SCOPE => flags.has_unsafe = true,
-            op == RawOp.RESIDUAL_COMPTIME => flags.has_residual_comptime = true,
-            op == RawOp.INLINE_CONTROL => flags.has_inline_control = true,
-            op == RawOp.ASYNC_EFFECT => flags.has_async_effect = true,
-            op == RawOp.EFFECT_REQUEST
+            op == RawOp.loop_op => flags.has_loops = true,
+            op == RawOp.unsafe_scope => flags.has_unsafe = true,
+            op == RawOp.residual_comptime => flags.has_residual_comptime = true,
+            op == RawOp.inline_control => flags.has_inline_control = true,
+            op == RawOp.async_effect => flags.has_async_effect = true,
+            op == RawOp.effect_request
                 and data'bitvec[0..8].as(u8) >= 2u8 => flags.has_capturing_effect = true,
             else => {},
         }

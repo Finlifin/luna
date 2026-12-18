@@ -18,7 +18,7 @@ impl:dynamic_dispatch Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPha
     fn is_dynamic(*self, t: TypeRef) -> bool {
         let value = self.pointee(t).unwrap_or(t);
         let tag = fc.pool.tag_of(value.core);
-        tag == RawTermTag.TRAIT_OBJECT_NULLARY or tag == RawTermTag.TRAIT_OBJECT
+        (tag matches .trait_object_nullary or .trait_object)
     }
 
     fn dynamic_cast(*self, n: HirNode) -> !ElabErr ExprId {
@@ -49,7 +49,7 @@ impl:dynamic_dispatch Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPha
             self.trial_method(subject, iface, arguments.as_slice(), true)!.ok_or(ElabErr.InvalidCall)!;
         return error ElabErr.InvalidType while not record.env_deliveries.is_empty();
 
-        let erased = ty(fc.pool.application(RawTermTag.TRAIT_OBJECT, iface, terms.as_slice()));
+        let erased = ty(fc.pool.application(RawTermTag.trait_object, iface, terms.as_slice()));
         let out = if borrowed.is_some() { self.pointer_to(erased) } else { erased }
         let words =
             [
@@ -59,7 +59,7 @@ impl:dynamic_dispatch Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPha
                 BodyOperand.word(borrowed.is_some().select(1u32, 0u32)),
                 BodyOperand.word(0u32),
             ];
-        self.packet(n, RawOp.DYN_CAST, .expr(value), words.as_slice(), out)
+        self.packet(n, RawOp.dyn_cast, .expr(value), words.as_slice(), out)
     }
 
     fn exposed_domain(*self, t: TermId, hidden: TermId, depth: u32) -> !ElabErr void {
@@ -84,7 +84,7 @@ impl:dynamic_dispatch Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPha
         let borrowed = self.pointee(original);
         let object = borrowed.unwrap_or(original);
         let core = object.core;
-        let generic = fc.pool.tag_of(core) == RawTermTag.TRAIT_OBJECT;
+        let generic = fc.pool.tag_of(core) == RawTermTag.trait_object;
         let index = if generic { fc.pool.extra_word(core, 0usize).unwrap() } else { fc.pool.data_of(core) }
         let iface = DeclId.new(index).ok_or(ElabErr.InvalidType)!;
         let member =
@@ -105,7 +105,7 @@ impl:dynamic_dispatch Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPha
         return error ElabErr.InvalidCall while count == 0usize;
 
         let first = self.signature_term(sig, 2usize)!;
-        let hidden = fc.pool.alloc_term(RawTermTag.RIGID_TYPE, iface.raw_u32());
+        let hidden = fc.pool.alloc_term(RawTermTag.rigid_type, iface.raw_u32());
         let by_value = first == hidden;
         return error ElabErr.InvalidCall while by_value and borrowed.is_some();
         return error ElabErr.InvalidCall while not by_value and self.pointee(ty(first)) != ty(hidden);
@@ -140,7 +140,7 @@ impl:dynamic_dispatch Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPha
             words.push(.word((arg.index - 1usize).as(u32) * 256u32 + arg.defaulted.select(4u32, 0u32)));
             words.push(.expr(actual));
         }
-        self.packet(n, RawOp.DYN_CALL, .expr(receiver), words.as_slice(), out)
+        self.packet(n, RawOp.dyn_call, .expr(receiver), words.as_slice(), out)
     }
 }
 
@@ -155,7 +155,7 @@ test dynamic_borrow_selects_once_and_dispatches_by_the_declared_interface {
                 code.ref,
             )
             .unwrap();
-    std.panic.assert(expr_tests.contains(cast.ref, RawOp.DYN_CAST));
+    std.panic.assert(expr_tests.contains(cast.ref, RawOp.dyn_cast));
     std.panic.assert_eq(cast.witnesses_slice().len(), 1usize);
     let call =
         expr_tests
@@ -165,7 +165,7 @@ test dynamic_borrow_selects_once_and_dispatches_by_the_declared_interface {
                 code.ref,
             )
             .unwrap();
-    std.panic.assert(expr_tests.contains(call.ref, RawOp.DYN_CALL));
+    std.panic.assert(expr_tests.contains(call.ref, RawOp.dyn_call));
     std.panic.assert(call.witnesses_slice().is_empty());
     let consume =
         expr_tests

@@ -82,7 +82,7 @@ where
             let pool = self.search.unit.*.pool;
             let t = subject.core;
             return pool.integer_shape(t).is_some()
-                or pool.tag_of(t) == RawTermTag.POINTER
+                or pool.tag_of(t) == RawTermTag.pointer
                 or t == TermId.TY_BOOL
                 or t == TermId.TY_CHAR
                 or t == TermId.TY_STR
@@ -143,7 +143,7 @@ where
                 continue while item.core == TermId.TY_UNIT;
 
                 let pool = self.search.unit.*.pool;
-                if pool.tag_of(item.core) == RawTermTag.RECORD {
+                if pool.tag_of(item.core) == RawTermTag.record {
                     for j in 0usize..pool.extra_slice(item.core).len_usize() {
                         continue while not pool.extra_is_term(item.core, j);
                         acc.include(self.walk(self.child(item, j)!)!);
@@ -168,19 +168,30 @@ where
         let tag = pool.tag_of(subject.core);
         let n = pool.extra_slice(subject.core).len_usize();
         var acc = Aggregate { owns: true }
-        tag.raw match {
-            11u8 or 12u8 or 15u8 or 22u8 or 23u8 or 24u8 => return self.owned_fields(subject),
-            3u8 or 5u8 => {
+        tag match {
+            .nominal_nullary
+            or .nominal
+            or .normal_form_type
+            or .contextual_closure
+            or .closure_qualified
+            or .closure_context_value => return self.owned_fields(subject),
+            .optional or .lift_op => {
                 let payload = TermId.from_raw(pool.data_of(subject.core)).unwrap();
                 acc.include(self.walk(TypeRef.with_env(payload, subject.env))!);
             },
 
-            13u8 or 14u8 or 30u8 or 32u8 or 37u8..=39u8 => {
+            .trait_object_nullary
+            or .trait_object
+            or .associated_type
+            or .associated_type_call
+            or .bound
+            or .bound_large
+            or .rigid_type => {
                 acc.owns = false;
                 acc.unresolved_layout = true;
             },
 
-            19u8 or 25u8 or 26u8 => {
+            .error_qualified or .error_row or .record => {
                 for i in 0usize..n {
                     continue while not pool.extra_is_term(subject.core, i);
 
@@ -189,7 +200,7 @@ where
                 }
             },
 
-            21u8 or 58u8 => {
+            .effect_qualified or .refinement => {
                 let payload = self.child(subject, 0usize)!;
                 acc.include(self.walk(payload)!);
             },
@@ -295,10 +306,10 @@ test enum_resource_evidence_checks_payloads_without_inventing_record_obligations
     let choice = table.add();
     let data = table.add();
     let owner = table.add();
-    let value = TypeRef.pure_core(pool.alloc_term(RawTermTag.NOMINAL_NULLARY, choice.raw_u32()));
-    let resource = TypeRef.pure_core(pool.alloc_term(RawTermTag.NOMINAL_NULLARY, data.raw_u32()));
-    let wrapper = TypeRef.pure_core(pool.alloc_term(RawTermTag.NOMINAL_NULLARY, owner.raw_u32()));
-    let ptr = pool.alloc_term(RawTermTag.POINTER, TermId.TY_U32.raw_u32());
+    let value = TypeRef.pure_core(pool.alloc_term(RawTermTag.nominal_nullary, choice.raw_u32()));
+    let resource = TypeRef.pure_core(pool.alloc_term(RawTermTag.nominal_nullary, data.raw_u32()));
+    let wrapper = TypeRef.pure_core(pool.alloc_term(RawTermTag.nominal_nullary, owner.raw_u32()));
+    let ptr = pool.alloc_term(RawTermTag.pointer, TermId.TY_U32.raw_u32());
     std.panic.assert(table.set_fields(data, [ptr].as_slice()));
     std.panic.assert(table.set_fields(owner, [value.core].as_slice()));
     var pt = PerThread<unit.ref>.new(0u8);
@@ -325,7 +336,7 @@ test enum_resource_evidence_checks_payloads_without_inventing_record_obligations
     let pair =
         pool
             .intern(
-                RawTermTag.RECORD,
+                RawTermTag.record,
                 0u32,
                 [2u32, 0u32, scalar.core.raw_u32(), 0u32, scalar.core.raw_u32()].as_slice(),
             );
@@ -339,7 +350,7 @@ test enum_resource_evidence_checks_payloads_without_inventing_record_obligations
     let mixed =
         pool
             .intern(
-                RawTermTag.RECORD,
+                RawTermTag.record,
                 0u32,
                 [2u32, 0u32, scalar.core.raw_u32(), 0u32, resource.core.raw_u32()].as_slice(),
             );
@@ -371,8 +382,8 @@ test integer_resource_contracts_preserve_phase_and_ownership_checks {
     let decls = unit.ref.decls;
     let flags = decls.add();
     let user_type = decls.add();
-    let value = TypeRef.pure_core(pool.alloc_term(RawTermTag.NOMINAL_NULLARY, flags.raw_u32()));
-    let owned = TypeRef.pure_core(pool.alloc_term(RawTermTag.NOMINAL_NULLARY, user_type.raw_u32()));
+    let value = TypeRef.pure_core(pool.alloc_term(RawTermTag.nominal_nullary, flags.raw_u32()));
+    let owned = TypeRef.pure_core(pool.alloc_term(RawTermTag.nominal_nullary, user_type.raw_u32()));
     let unsigned = pool.integer_type(17u16, false).unwrap();
     let signed = pool.integer_type(5u16, true).unwrap();
     std.panic.assert(decls.set_fields(flags, [unsigned, signed, TermId.TY_U8].as_slice()));

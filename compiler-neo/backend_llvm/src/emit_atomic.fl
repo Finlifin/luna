@@ -173,7 +173,7 @@ impl:atomic_intrinsics IntrinsicCall {
             let m = w.frame.module.*;
             let pool = m.pool.*;
             let address = self.input_core(0usize)!;
-            return error LlvmBackendErr.VerificationFailed while pool.tag_of(address) != RawTermTag.POINTER;
+            return error LlvmBackendErr.VerificationFailed while pool.tag_of(address) != RawTermTag.pointer;
             let ty = TermId.from_raw(pool.data_of(address)).ok_or(LlvmBackendErr.VerificationFailed)!;
             let cell = m.kind(ty)!;
             return error LlvmBackendErr.VerificationFailed while not (cell matches .integer(_) or .pointer)
@@ -238,14 +238,14 @@ fn emit_access(
     info.intrinsics.push(CodegenIntrinsic { family: family, variant: variant, operation: op });
     let packet = [family.raw_u32(), variant, op.code(), 0u32];
     let data = u.encode(args, packet.as_slice());
-    u.append(RawIirOp.INTRINSIC, data, ty, RuntimeEnvId.EMPTY, ItemRelSpan.direct(1u32, 1u32).unwrap())
+    u.append(RawIirOp.intrinsic_op, data, ty, RuntimeEnvId.EMPTY, ItemRelSpan.direct(1u32, 1u32).unwrap())
 }
 
 test atomic_order_dispatch_preserves_fetch_and_compare_exchange_semantics {
     let env = RuntimeEnvId.EMPTY;
     let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
     var pool = SemanticPool<>.new();
-    let ty = pool.alloc_term(RawTermTag.POINTER, TermId.TY_U32.raw_u32());
+    let ty = pool.alloc_term(RawTermTag.pointer, TermId.TY_U32.raw_u32());
     let ptr_ty = TypeId.from_term(pool.ref, ty).unwrap();
     let void_ty = TypeId.from_term(pool.ref, TermId.TY_VOID).unwrap();
     let byte_ty = TypeId.from_term(pool.ref, TermId.TY_U8).unwrap();
@@ -265,24 +265,24 @@ test atomic_order_dispatch_preserves_fetch_and_compare_exchange_semantics {
         for j in 0u32..2u32 {
             u.locals.push(TypeRef.pure_core(TermId.TY_U32));
             let n = if j == 0u32 { 13u64 } else { (success == 0usize).select(16u64, 17u64) }
-            let value = u.append(RawIirOp.LIT_U64, n, ret, env, span);
+            let value = u.append(RawIirOp.lit_u64, n, ret, env, span);
             let local = [j];
             let values = [value];
             let packet = u.encode(values.as_slice(), local.as_slice());
-            statements.push(u.append(RawIirOp.LET_LOCAL, packet, void_ty, env, span));
-            let read = u.append(RawIirOp.LOCAL, j.as(u64), ret, env, span);
+            statements.push(u.append(RawIirOp.let_local, packet, void_ty, env, span));
+            let read = u.append(RawIirOp.local, j.as(u64), ret, env, span);
             let source = [read];
             let access = u.encode(source.as_slice(), Slice<u32>.empty());
-            address.push(u.append(RawIirOp.ADDRESS_OF, access, ptr_ty, env, span));
+            address.push(u.append(RawIirOp.address_of, access, ptr_ty, env, span));
         }
         let ptr = address.get(0usize).unwrap();
         let expected = address.get(1usize).unwrap();
-        let acquire = u.append(RawIirOp.LIT_U64, 1u64, byte_ty, env, span);
-        let seq = u.append(RawIirOp.LIT_U64, 4u64, byte_ty, env, span);
-        let inc = u.append(RawIirOp.LIT_U64, 4u64, ret, env, span);
+        let acquire = u.append(RawIirOp.lit_u64, 1u64, byte_ty, env, span);
+        let seq = u.append(RawIirOp.lit_u64, 4u64, byte_ty, env, span);
+        let inc = u.append(RawIirOp.lit_u64, 4u64, ret, env, span);
         let add = [ptr, inc, seq];
         statements.push(emit_access(u.ref, info.ref, .atomic_fetch_add, ret, add.as_slice()));
-        let desired = u.append(RawIirOp.LIT_U64, 42u64, ret, env, span);
+        let desired = u.append(RawIirOp.lit_u64, 42u64, ret, env, span);
         let replace = [ptr, expected, desired, seq, acquire];
         statements.push(emit_access(u.ref, info.ref, .atomic_cmpxchg, cond_ty, replace.as_slice()));
         let fence = [seq];
@@ -291,7 +291,7 @@ test atomic_order_dispatch_preserves_fetch_and_compare_exchange_semantics {
         statements.push(emit_access(u.ref, info.ref, .atomic_load, ret, read.as_slice()));
         let yielded = [1u32];
         let block = u.encode(statements.as_slice(), yielded.as_slice());
-        u.root = u.append(RawIirOp.BLOCK, block, ret, env, span);
+        u.root = u.append(RawIirOp.block, block, ret, env, span);
         luna_iir.verify_iir_unit(u.ref, pool.ref)! {
             _ => std.panic.panic("atomic IIR verification failed"),
         }

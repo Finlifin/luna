@@ -55,10 +55,10 @@ derive Clone, Copy for IndexRange;
 
 fn integer_value(fc: *Fcu<>, value: TermId) -> !ElabErr i128 {
     let tag = fc.pool.tag_of(value);
-    if tag == RawTermTag.VAL_INT {
+    if tag == RawTermTag.val_int {
         return fc.pool.data_of(value)'bitvec.as(i32).as(i128);
     }
-    return error ElabErr.TypeMismatch while tag != RawTermTag.VAL_INT_BIG;
+    return error ElabErr.TypeMismatch while tag != RawTermTag.val_int_big;
     let count = fc.pool.extra_word(value, 0usize).ok_or(ElabErr.TypeMismatch)!;
     let negative = count >= 0x8000_0000u32;
     var i = count'bitvec[0..31].as(usize);
@@ -100,10 +100,10 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
 
         if (signed and (v < i64.MIN.as(i128) or v > i64.MAX.as(i128))) or magnitude > u64.MAX.as(u128) {
             let term = literals.wide_integer(fc, magnitude, v < 0i128);
-            return self.emit(n, RawOp.LIT_TERM, term.raw_u32().as(u64), t);
+            return self.emit(n, RawOp.lit_term, term.raw_u32().as(u64), t);
         }
 
-        let op = if signed { RawOp.LIT_I64 } else { RawOp.LIT_U64 }
+        let op = if signed { RawOp.lit_i64 } else { RawOp.lit_u64 }
         self.emit(n, op, v'bitvec[0..64].as(u64), t)
     }
 
@@ -160,13 +160,13 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     }
 
     fn leave_iteration(*self, n: HirNode, label: LocalIdx) -> ExprId {
-        self.emit(n, RawOp.BREAK, pack2(label.raw_u32(), 0u32), ty(TermId.TY_NORETURN))
+        self.emit(n, RawOp.break_op, pack2(label.raw_u32(), 0u32), ty(TermId.TY_NORETURN))
     }
 
     fn wrap_exits(*self, n: HirNode, label: LocalIdx, body: ExprId) -> !ElabErr ExprId {
         let steps = [body, self.leave_iteration(n, label)];
         let step = self.iteration_block(n, steps.as_slice())!;
-        self.emit(n, RawOp.LOOP, pack2(label.raw_u32(), step.raw_u32()), ty(TermId.TY_VOID))
+        self.emit(n, RawOp.loop_op, pack2(label.raw_u32(), step.raw_u32()), ty(TermId.TY_VOID))
     }
 
     fn iteration_member(
@@ -242,7 +242,7 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let void = ty(TermId.TY_VOID);
         let advance = self.declare(SymId.EMPTY, void, false, false)!;
         let slot = self.declare(SymId.EMPTY, subject, false, false)!;
-        let wild = self.unit.*.body.push_pattern(RawPatOp.WILD, 0u64, .span = n.span);
+        let wild = self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span);
         let binding = self.unit.*.body.bind_pattern(slot, wild, .span = n.span)! {
             _ => return error ElabErr.InvalidPattern,
         }
@@ -273,7 +273,7 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
 
         let branch = self.check(self.child(n, 2usize)!, void)!;
         let scope = self.loops.pop().unwrap();
-        let skip = self.emit(n, RawOp.UNIT, 0u64, void);
+        let skip = self.emit(n, RawOp.unit, 0u64, void);
         let arms =
             [
                 MatchArm { pattern: element, guard: guard, body: branch },
@@ -329,7 +329,7 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 BodyOperand.absent,
                 BodyOperand.expr(body),
             ];
-        let installed = self.packet(n, RawOp.EFFECT_HANDLE, .expr(computation), words.as_slice(), void)!;
+        let installed = self.packet(n, RawOp.effect_handle, .expr(computation), words.as_slice(), void)!;
         let run = if scope.has_exit { self.wrap_exits(n, label, installed)! } else { installed }
         self.unit.*.slots.truncate(marker);
 
@@ -379,7 +379,7 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         if t.core == TermId.TY_UNIT {
             return expr_sequences.Sequence { len: 0usize, fields: Vec<TypeRef>.new() }
         }
-        if fc.pool.tag_of(t.core) == RawTermTag.NORMAL_FORM_TYPE {
+        if fc.pool.tag_of(t.core) == RawTermTag.normal_form_type {
             let fields = self.shape(t)!;
             return error ElabErr.InvalidType while fields.element.is_some();
             return fields;
@@ -432,20 +432,20 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
 
         if item is actual? do {
             self.indices.push(InlineIndex { slot: slot, domain: integer, value: index.as(i128) });
-            let at = self.emit(n, RawOp.LIT_U64, index.as(u64), ty(TermId.TY_USIZE));
-            element = self.emit(n, RawOp.INDEX, pack2(value.raw_u32(), at.raw_u32()), actual);
+            let at = self.emit(n, RawOp.lit_u64, index.as(u64), ty(TermId.TY_USIZE));
+            element = self.emit(n, RawOp.index, pack2(value.raw_u32(), at.raw_u32()), actual);
         } else {
-            let ordinal = fc.pool.alloc_term(RawTermTag.RIGID_VALUE, slot.raw_u32());
+            let ordinal = fc.pool.alloc_term(RawTermTag.rigid_value, slot.raw_u32());
             let source = self.value_type(value);
             let args = [source.core.raw_u32(), ordinal.raw_u32()];
-            let projected = fc.pool.intern(RawTermTag.FIELD_TYPE, 0u32, args.as_slice());
-            let at = self.emit(n, RawOp.COMPTIME_VALUE, ordinal.raw_u32().as(u64), integer);
-            setup.push(self.emit(n, RawOp.LET, pack2(slot.raw_u32(), at.raw_u32()), void));
+            let projected = fc.pool.intern(RawTermTag.field_type, 0u32, args.as_slice());
+            let at = self.emit(n, RawOp.comptime_value, ordinal.raw_u32().as(u64), integer);
+            setup.push(self.emit(n, RawOp.let_op, pack2(slot.raw_u32(), at.raw_u32()), void));
             element =
                 self
                     .emit(
                         n,
-                        RawOp.INDEX,
+                        RawOp.index,
                         pack2(value.raw_u32(), at.raw_u32()),
                         self.component(source, projected),
                     );
@@ -459,11 +459,11 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         var domains = Vec<VariantDomain>.new();
         var decision: ?PatId = null;
         kind match {
-            .wild => setup.push(self.emit(n, RawOp.DISCARD, element.raw_u32().as(u64), void)),
+            .wild => setup.push(self.emit(n, RawOp.discard_op, element.raw_u32().as(u64), void)),
             .binding => {
                 let name = pattern.name.ok_or(ElabErr.InvalidPattern)!;
                 let local = self.declare(name, subject, false, self.phase() == .comptime_phase)!;
-                setup.push(self.emit(n, RawOp.LET, pack2(local.raw_u32(), element.raw_u32()), void));
+                setup.push(self.emit(n, RawOp.let_op, pack2(local.raw_u32(), element.raw_u32()), void));
             },
 
             _ => decision = self.pattern(parts.element, subject, domains.ref)!,
@@ -499,8 +499,8 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let scope = self.loops.pop().unwrap();
 
         if decision is arm? do {
-            let wild = self.unit.*.body.push_pattern(RawPatOp.WILD, 0u64, .span = n.span);
-            let skip = self.emit(n, RawOp.UNIT, 0u64, void);
+            let wild = self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span);
+            let skip = self.emit(n, RawOp.unit, 0u64, void);
             let arms =
                 [
                     MatchArm { pattern: arm, guard: guard, body: branch },
@@ -562,7 +562,7 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let region = if exits { self.wrap_exits(n, label, block)! } else { block }
         let result = self.measured(n, history, region)!;
         return result while concrete;
-        self.emit(n, RawOp.INLINE_CONTROL, result.raw_u32().as(u64), ty(TermId.TY_VOID))
+        self.emit(n, RawOp.inline_control, result.raw_u32().as(u64), ty(TermId.TY_VOID))
     }
 
     fn check_empty_tuple(
@@ -612,28 +612,28 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         }
 
         var steps = Vec<ExprId>.new();
-        steps.push(self.emit(n, RawOp.LET, pack2(slot.raw_u32(), start.value.raw_u32()), void));
+        steps.push(self.emit(n, RawOp.let_op, pack2(slot.raw_u32(), start.value.raw_u32()), void));
         steps.push(body);
 
         let compare = pack2(start.value.raw_u32(), end.value.raw_u32());
-        let limit = if limits.closed { RawOp.INT_LE } else { RawOp.INT_LT }
+        let limit = if limits.closed { RawOp.int_le } else { RawOp.int_lt }
         let cond = self.emit(n, limit, compare, ty(TermId.TY_BOOL));
 
         if limits.closed {
-            let at_end = self.emit(n, RawOp.INT_EQ, compare, ty(TermId.TY_BOOL));
+            let at_end = self.emit(n, RawOp.int_eq, compare, ty(TermId.TY_BOOL));
             steps.push(self.branch(n, at_end, self.leave_iteration(n, label), null)!);
         }
 
         let one = self.inline_integer(n, InlineIndex { slot: slot, domain: t, value: 1i128 }, null)!;
-        let increment = self.emit(n, RawOp.INT_ADD, pack2(start.value.raw_u32(), one.raw_u32()), t);
+        let increment = self.emit(n, RawOp.int_add, pack2(start.value.raw_u32(), one.raw_u32()), t);
         let rows = self.unit.*.body.body;
         let view = luna_body_ir.BodyExprView<.body = rows> { id: start.value }
         let .local_read(cursor) = view else { return error ElabErr.InvalidExpression; }
-        steps.push(self.emit(n, RawOp.ASSIGN_LOCAL, pack2(cursor.raw_u32(), increment.raw_u32()), void));
+        steps.push(self.emit(n, RawOp.assign_local, pack2(cursor.raw_u32(), increment.raw_u32()), void));
 
         let step = self.iteration_block(n, steps.as_slice())!;
         let run = self.branch(n, cond, step, self.leave_iteration(n, label))!;
-        let cycle = self.emit(n, RawOp.LOOP, pack2(label.raw_u32(), run.raw_u32()), void);
+        let cycle = self.emit(n, RawOp.loop_op, pack2(label.raw_u32(), run.raw_u32()), void);
         self.unit.*.slots.truncate(mark);
 
         let setup = [start.binding, end.binding];
@@ -729,7 +729,7 @@ test runtime_iteration_is_a_witness_call_and_an_inline_delivery_handler {
     std.panic.assert_eq(body.ref.witnesses_slice().len(), 1usize);
     var handlers = 0usize;
     for i in 0usize..body.ref.expr_count() {
-        if body.ref.ops_slice()[i].* == RawOp.EFFECT_HANDLE {
+        if body.ref.ops_slice()[i].* == RawOp.effect_handle {
             handlers += 1usize;
         }
     }
@@ -807,8 +807,8 @@ test tuple_iteration_heterogeneous_fields_and_scope {
             "{ inline if i == 0 { n += 1u32; } } n }",
         )
             .unwrap();
-    std.panic.assert(expr_tests.contains(runtime.ref, RawOp.INDEX));
-    std.panic.assert(not expr_tests.contains(runtime.ref, RawOp.INLINE_CONTROL));
+    std.panic.assert(expr_tests.contains(runtime.ref, RawOp.index));
+    std.panic.assert(not expr_tests.contains(runtime.ref, RawOp.inline_control));
     std
         .panic
         .assert(
@@ -857,7 +857,7 @@ test tuple_iteration_open_shape_evidence_is_lexical {
         "comptime fn visit(v:S) where S { if Type.predicates.is_tuple(S) { for (_idx,elem) in "
         "v'tuple_indexed { let observed = elem'type; } } }";
     let checked = loop_source(source).unwrap();
-    std.panic.assert(expr_tests.contains(checked.ref, RawOp.INLINE_CONTROL));
+    std.panic.assert(expr_tests.contains(checked.ref, RawOp.inline_control));
     std
         .panic
         .assert(

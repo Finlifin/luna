@@ -81,17 +81,17 @@ impl Head {
         return null while not pool.contains(core);
         let tag = pool.tag_of(core);
         let raw = when {
-            tag == RawTermTag.NOMINAL_NULLARY
-                or tag == RawTermTag.TRAIT_OBJECT_NULLARY => pool.data_of(core),
-            tag == RawTermTag.NOMINAL
-                or tag == RawTermTag.TRAIT_OBJECT
-                or tag == RawTermTag.NORMAL_FORM_TYPE
-                or tag == RawTermTag.NORMAL_FORM_VALUE
-                or tag == RawTermTag.NORMAL_FORM_RUNTIME => pool.extra_word(core, 0usize)?,
-            tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE => return Self { tag: BLANKET },
-            else => return Self { tag: tag.raw.as(u32) },
+            (tag matches .nominal_nullary or .trait_object_nullary) => pool.data_of(core),
+            (tag
+                matches .nominal
+                or .trait_object
+                or .normal_form_type
+                or .normal_form_value
+                or .normal_form_runtime) => pool.extra_word(core, 0usize)?,
+            (tag matches .bound or .bound_large) => return Self { tag: BLANKET },
+            else => return Self { tag: tag.code().as(u32) },
         }
-        Self { tag: tag.raw.as(u32), decl: DeclId.new(raw)? }
+        Self { tag: tag.code().as(u32), decl: DeclId.new(raw)? }
     }
 
     fn bucket(self, owner: u32, inherent: bool) -> Bucket {

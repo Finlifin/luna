@@ -58,18 +58,16 @@ impl TermHandle<Domain> where Domain {
             },
             Domain == ValueDomain => {
                 return null while pool.sort(id) != Sort.comptime_val
-                    or tag == RawTermTag.ERROR_ROW
-                    or tag == RawTermTag.EFFECT_ROW
-                    or tag == RawTermTag.VAL_STORE_HANDLE;
+                    or (tag matches .error_row or .effect_row or .val_store_handle);
             },
             Domain == ErrorDomain => {
-                return null while tag != RawTermTag.ERROR_ROW;
+                return null while tag != RawTermTag.error_row;
             },
             Domain == GlobalAddressDomain => {
-                return null while tag != RawTermTag.RUNTIME_GLOBAL;
+                return null while tag != RawTermTag.runtime_global;
             },
             Domain == EffectDomain => {
-                return null while tag != RawTermTag.EFFECT_ROW;
+                return null while tag != RawTermTag.effect_row;
             },
             else => return null,
         }
@@ -126,10 +124,10 @@ impl FrozenConstant {
         return null while not pool.contains(id);
         let tag = pool.tag_of(id);
         when {
-            tag == RawTermTag.ERROR_ROW => Self.errors(ErrorRowId.from_term(pool, id)?),
-            tag == RawTermTag.EFFECT_ROW => Self.effects(EffectRowId.from_term(pool, id)?),
+            tag == RawTermTag.error_row => Self.errors(ErrorRowId.from_term(pool, id)?),
+            tag == RawTermTag.effect_row => Self.effects(EffectRowId.from_term(pool, id)?),
             tag
-                == RawTermTag.RUNTIME_GLOBAL =>
+                == RawTermTag.runtime_global =>
                 Self.static_address(TermHandle<GlobalAddressDomain>.from_term(pool, id)?),
             pool.sort(id) == Sort.ty => Self.type_value(TypeId.from_term(pool, id)?),
             else => Self.value(ValId.from_term(pool, id)?),

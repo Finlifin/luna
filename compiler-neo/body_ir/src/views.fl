@@ -132,7 +132,7 @@ where
         let x = bits'bitvec[0..32].as(u32);
         let y = bits'bitvec[32..64].as(u32);
         Reader {
-            op: body.op_of(self.id.*).unwrap_or(RawOp.UNIT),
+            op: body.op_of(self.id.*).unwrap_or(RawOp.unit),
             x: x,
             y: y,
             at: y.as(usize),
@@ -184,54 +184,204 @@ where
 
 fn checked_tag(r: Reader) -> BodyExprViewTag {
     let op = r.op;
-    op.raw match {
-        0u8 => .unit_val,
-        1u8..=12u8
-        or 14u8..=19u8 =>
+    op match {
+        .unit => .unit_val,
+        .lit_bool
+        or .lit_char
+        or .lit_f16
+        or .lit_bf16
+        or .lit_f32
+        or .lit_f64
+        or .lit_i64
+        or .lit_u64
+        or .lit_str
+        or .lit_sym
+        or .lit_term
+        or .lit_pending_num
+        or .function
+        or .type_value
+        or .comptime_value
+        or .staged_value
+        or .optional_present
+        or .optional_absent =>
             if r.constant().is_some() { BodyExprViewTag.constant } else { BodyExprViewTag.invalid },
-        13u8 => if r.local_read().is_some() { BodyExprViewTag.local_read } else { BodyExprViewTag.invalid },
-        20u8
-        or 161u8
-        or 162u8 => if r.error_op().is_some() { BodyExprViewTag.error_op } else { BodyExprViewTag.invalid },
-        21u8..=25u8
-        or 163u8
-        or 167u8
-        or 168u8 =>
+
+        .local =>
+            if r.local_read().is_some() { BodyExprViewTag.local_read } else { BodyExprViewTag.invalid },
+        .error_convert
+        or .error_propagate
+        or .error_elim =>
+            if r.error_op().is_some() { BodyExprViewTag.error_op } else { BodyExprViewTag.invalid },
+        .effect_resume
+        or .effect_computation
+        or .effect_run
+        or .effect_request
+        or .effect_handle
+        or .effect_propagate
+        or .async_effect
+        or .effect_using =>
             if r.effect_op().is_some() { BodyExprViewTag.effect_op } else { BodyExprViewTag.invalid },
-        28u8..=31u8 =>
+
+        .let_op
+        or .let_pattern
+        or .assign_local
+        or .assign_place =>
             if r.local_write().is_some() { BodyExprViewTag.local_write } else { BodyExprViewTag.invalid },
-        26u8
-        or 27u8
-        or 32u8..=39u8
-        or 166u8 =>
+        .block
+        or .call_prep
+        or .if_op
+        or .match_op
+        or .loop_op
+        or .break_op
+        or .continue_op
+        or .return_op
+        or .discard_op
+        or .unsafe_scope
+        or .inline_control =>
             if r.control_flow().is_some() { BodyExprViewTag.control_flow } else { BodyExprViewTag.invalid },
-        40u8..=44u8
-        or 57u8..=61u8 => if r.call().is_some() { BodyExprViewTag.call } else { BodyExprViewTag.invalid },
-        45u8..=55u8 =>
+        .call
+        or .call_simple
+        or .intrinsic_op
+        or .dyn_cast
+        or .dyn_call
+        or .function_instance
+        or .trait_method
+        or .associated_value
+        or .comptime_fn_instance
+        or .planned_fn_instance =>
+            if r.call().is_some() { BodyExprViewTag.call } else { BodyExprViewTag.invalid },
+
+        .tuple
+        or .array
+        or .type_list
+        or .record
+        or .anon_record
+        or .object
+        or .variant_unit
+        or .variant_op
+        or .field
+        or .anon_field
+        or .named_field =>
             if r.aggregate().is_some() { BodyExprViewTag.aggregate } else { BodyExprViewTag.invalid },
-        56u8 => if r.closure().is_some() { BodyExprViewTag.closure } else { BodyExprViewTag.invalid },
-        63u8..=99u8 =>
+        .closure => if r.closure().is_some() { BodyExprViewTag.closure } else { BodyExprViewTag.invalid },
+
+        .int_neg
+        or .int_add
+        or .int_sub
+        or .int_mul
+        or .int_div_trunc
+        or .int_rem_trunc
+        or .int_eq
+        or .int_ne
+        or .int_lt
+        or .int_le
+        or .int_gt
+        or .int_ge
+        or .float_neg
+        or .float_add
+        or .float_sub
+        or .float_mul
+        or .float_div
+        or .float_rem
+        or .scalar_eq
+        or .template_eq
+        or .scalar_le
+        or .scalar_lt
+        or .scalar_gt
+        or .scalar_ge
+        or .bit_eq
+        or .not_op
+        or .and_op
+        or .or_op
+        or .unary_conv
+        or .bit_index
+        or .bit_concat
+        or .bit_slice
+        or .bit_slice_wide
+        or .bit_window
+        or .bit_assign
+        or .bit_update
+        or .bit_write_ptr =>
             if r.arithmetic().is_some() { BodyExprViewTag.arithmetic } else { BodyExprViewTag.invalid },
-        100u8..=106u8
-        or 158u8..=160u8 =>
+
+        .address_of
+        or .const_address
+        or .static_address
+        or .read_ptr
+        or .write_ptr
+        or .ptr_field
+        or .ptr_anon_field
+        or .index
+        or .assign_index
+        or .assign_field =>
             if r.memory().is_some() { BodyExprViewTag.memory } else { BodyExprViewTag.invalid },
-        107u8..=117u8 =>
+
+        .type_unary
+        or .trait_object_type
+        or .closure_type
+        or .function_type
+        or .function_result_type
+        or .nominal_type
+        or .with_type_inputs
+        or .check_type_alias
+        or .normal_form_type
+        or .apply_normal_form
+        or .type_equal =>
             if r.type_op().is_some() { BodyExprViewTag.type_op } else { BodyExprViewTag.invalid },
-        62u8
-        or 118u8..=143u8
-        or 169u8 =>
+
+        .build_metadata
+        or .reflect_unary
+        or .implicit_query
+        or .enum_structure
+        or .type_kind
+        or .type_qualified
+        or .type_layout
+        or .object_edit
+        or .object_query
+        or .text_query
+        or .type_list_index
+        or .list_concat
+        or .tuple_append
+        or .type_has_field
+        or .type_field_type
+        or .struct_field_type
+        or .field_ptr
+        or .field_value
+        or .construct_struct
+        or .construct_enum
+        or .variant_field_type
+        or .comptime_field_entry
+        or .enum_variant_field_ptr
+        or .compile_error
+        or .emit_diagnostic
+        or .build_nominal
+        or .publish_local_def
+        or .field_offset_of =>
             if r.reflection().is_some() { BodyExprViewTag.reflection } else { BodyExprViewTag.invalid },
-        144u8..=152u8 =>
+
+        .predicate_op
+        or .mem_spec_nullary
+        or .mem_spec_unary
+        or .mem_ref_cell_view
+        or .mem_view_union
+        or .mem_effect_atomic
+        or .mem_effect_join
+        or .mem_separated
+        or .assert_reachability =>
             if r.spec_op().is_some() { BodyExprViewTag.spec_op } else { BodyExprViewTag.invalid },
-        153u8 => if r.quote_op().is_some() { BodyExprViewTag.quote_op } else { BodyExprViewTag.invalid },
-        154u8 => if r.splice().is_some() { BodyExprViewTag.splice } else { BodyExprViewTag.invalid },
-        155u8 =>
+
+        .quote_expr =>
+            if r.quote_op().is_some() { BodyExprViewTag.quote_op } else { BodyExprViewTag.invalid },
+        .splice_expr => if r.splice().is_some() { BodyExprViewTag.splice } else { BodyExprViewTag.invalid },
+        .call_trait_witness =>
             if r.call_witness().is_some() { BodyExprViewTag.call_witness } else { BodyExprViewTag.invalid },
-        156u8
-        or 157u8 => if r.capture().is_some() { BodyExprViewTag.capture } else { BodyExprViewTag.invalid },
-        164u8 => if r.take_view().is_some() { BodyExprViewTag.take_view } else { BodyExprViewTag.invalid },
-        165u8 => if r.residual().is_some() { BodyExprViewTag.residual } else { BodyExprViewTag.invalid },
-        _ => .other,
+        .capture_read
+        or .assign_capture =>
+            if r.capture().is_some() { BodyExprViewTag.capture } else { BodyExprViewTag.invalid },
+        .take_view =>
+            if r.take_view().is_some() { BodyExprViewTag.take_view } else { BodyExprViewTag.invalid },
+        .residual_comptime =>
+            if r.residual().is_some() { BodyExprViewTag.residual } else { BodyExprViewTag.invalid },
     }
 }
 
@@ -293,7 +443,7 @@ impl FrozenBodyExprView {
         let data = 32usize + n + id.index() * 2usize;
         let y = words[data + 1usize].*;
         let r = Reader {
-            op: RawOp { raw: code.as(u8) },
+            op: RawOp.try_from(code.as(u8))?,
             x: words[data].*,
             y: y,
             at: y.as(usize),

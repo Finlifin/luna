@@ -41,20 +41,17 @@ fn borrowed(pool: *SemanticPool<>, ty: TermId) -> bool {
     var t = ty;
     for _ in 0usize..64usize {
         let tag = pool.tag_of(t);
-        if tag == RawTermTag.OPTIONAL or tag == RawTermTag.LIFT {
+        if (tag matches .optional or .lift_op) {
             t = TermId.from_raw(pool.data_of(t)).unwrap();
             continue;
         }
-        if tag == RawTermTag.REFINED {
+        if tag == RawTermTag.refinement {
             let word? = pool.extra_word(t, 0usize) else { return true; }
             t = TermId.from_raw(word).unwrap();
             continue;
         }
         return t == TermId.TY_STR
-            or tag == RawTermTag.POINTER
-            or tag == RawTermTag.CONTEXTUAL_CLOSURE
-            or tag == RawTermTag.TRAIT_OBJECT
-            or tag == RawTermTag.TRAIT_OBJECT_NULLARY;
+            or (tag matches .pointer or .contextual_closure or .trait_object or .trait_object_nullary);
     }
     true
 }
@@ -72,16 +69,12 @@ where
 {
     return true while borrowed(fc.pool, ty.core) or depth >= 64u32;
     let tag = fc.pool.tag_of(ty.core);
-    if tag == RawTermTag.OPTIONAL or tag == RawTermTag.LIFT {
+    if (tag matches .optional or .lift_op) {
         let child = TermId.from_raw(fc.pool.data_of(ty.core)).unwrap();
 
         return carries_view(fc, luna_pool.TypeRef.with_env(child, ty.env), depth + 1u32);
     }
-    if
-        tag == RawTermTag.ERROR_QUALIFIED
-            or tag == RawTermTag.EFFECT_QUALIFIED
-            or tag == RawTermTag.REACHABILITY_QUALIFIED
-    {
+    if (tag matches .error_qualified or .effect_qualified or .refinement) {
         for i in 0usize..fc.pool.extra_slice(ty.core).len_usize() {
             continue while not fc.pool.extra_is_term(ty.core, i);
 
@@ -91,7 +84,7 @@ where
 
         return false;
     }
-    if tag == RawTermTag.RECORD {
+    if tag == RawTermTag.record {
         for i in 0usize..fc.pool.extra_word(ty.core, 0usize).unwrap().as(usize) {
             let member =
                 TermId.from_raw(fc.pool.extra_word(ty.core, i * 2usize + 2usize).unwrap()).unwrap();
@@ -100,9 +93,9 @@ where
 
         return false;
     }
-    return false while tag != RawTermTag.NOMINAL
-        and tag != RawTermTag.NOMINAL_NULLARY
-        and tag != RawTermTag.NORMAL_FORM_TYPE;
+    return false while tag != RawTermTag.nominal
+        and tag != RawTermTag.nominal_nullary
+        and tag != RawTermTag.normal_form_type;
     let fields = luna_resolution.resource_fields(fc, ty, .all_layouts = true)! {
         _ => return true,
     }
@@ -149,7 +142,7 @@ fn direct_receiver(body: *BodyIr<>, pointer: ExprId) -> bool {
                 return p.root == .param and p.ordinal == 0u32;
             },
             .memory(.field { op: _, pointer: parent, index: _ }) => id = parent,
-            .reflection(.binary { op, left, right: _ }) if op == RawOp.FIELD_PTR => id = left,
+            .reflection(.binary { op, left, right: _ }) if op == RawOp.field_ptr => id = left,
             _ => return false,
         }
     }
@@ -245,7 +238,7 @@ impl Analysis {
     fn step(*self, graph: *DependencyGraph, id: ExprId, cfg: *Cfg) -> !VerifyErr void {
         let body = self.body.*;
         let reg = Slot.register(id);
-        if body.op_of(id) != RawOp.LOOP {
+        if body.op_of(id) != RawOp.loop_op {
             graph.reset(reg);
         }
 
@@ -315,13 +308,13 @@ impl Analysis {
             },
 
             .memory(.unary { op, value })
-                if op == RawOp.ADDRESS_OF => self.address(graph, value, id, 0u32)!,
+                if op == RawOp.address_of => self.address(graph, value, id, 0u32)!,
             .memory(.unary { op: _, value }) => self.pointers(graph, id, value, null, false)!,
             .memory(
                 .field { op: _, pointer, index },
             ) => graph.transfer(.register(pointer), reg, id, .project = index)!,
             .reflection(.projection { op, subject, variant: _, field })
-                if op == RawOp.ENUM_VARIANT_FIELD_PTR => {
+                if op == RawOp.enum_variant_field_ptr => {
                 graph
                     .transfer(
                         .register(subject),
@@ -332,7 +325,7 @@ impl Analysis {
                     )!;
             },
 
-            .reflection(.binary { op, left, right }) if op == RawOp.FIELD_PTR => {
+            .reflection(.binary { op, left, right }) if op == RawOp.field_ptr => {
                 graph.transfer(.register(left), reg, id, .project = field_index(body, right))!;
             },
 

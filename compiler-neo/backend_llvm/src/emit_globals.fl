@@ -108,10 +108,10 @@ impl:globals Writer {
         let tag = p.tag_of(t);
         let data = p.data_of(t);
         let width = m.kind(ty)!.width(m.bits());
-        tag.raw match {
-            45u8 => {},
-            64u8 or 65u8 => {
-                let ok = tag == RawTermTag.VAL_ERR_SUCCESS;
+        tag match {
+            .val_unit => {},
+            .val_err_success or .val_err_label => {
+                let ok = tag == RawTermTag.val_err_success;
                 let child_ty = if ok { m.child(ty, 0usize)! } else { m.child(t, 1usize)! }
                 let index = if ok { 0u32 } else { self.error_tag(ty, child_ty)! }
                 out.add(at, self.tag_width(ty), index.as(u64))!;
@@ -125,12 +125,17 @@ impl:globals Writer {
                     )!;
             },
 
-            56u8 or 57u8 => out.text(at, SymId.new(data).ok_or(LlvmBackendErr.VerificationFailed)!)!,
-            46u8..=50u8 => out.add(at, width, data.as(u64))!,
-            51u8 or 53u8 or 55u8 => {
+            .val_str
+            or .val_symbol => out.text(at, SymId.new(data).ok_or(LlvmBackendErr.VerificationFailed)!)!,
+            .val_bool
+            or .val_char
+            or .val_f16
+            or .val_bf16
+            or .val_f32 => out.add(at, width, data.as(u64))!,
+            .val_f64 or .val_int_big or .val_bitvec => {
                 let head = p.extra_word(t, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
-                let negative = tag == RawTermTag.VAL_INT_BIG and head >= 0x8000_0000u32;
-                let bias = if tag == RawTermTag.VAL_F64 { 0usize } else { 1usize }
+                let negative = tag == RawTermTag.val_int_big and head >= 0x8000_0000u32;
+                let bias = if tag == RawTermTag.val_f64 { 0usize } else { 1usize }
                 var carry = negative.select(1u64, 0u64);
                 for i in 0u32..(width + 31u32) / 32u32 {
                     let raw = p.extra_word(t, bias + i.as(usize)).unwrap_or(0u32);
@@ -140,7 +145,7 @@ impl:globals Writer {
                 }
             },
 
-            52u8 => {
+            .val_int => {
                 out.add(at, width.min(32u32), data.as(u64))!;
                 if data >= 0x8000_0000u32 {
                     var i = 32u32;
@@ -151,13 +156,13 @@ impl:globals Writer {
                 }
             },
 
-            59u8 or 60u8 => {
+            .val_record or .val_nominal => {
                 self.frozen_fields(out, t, ty, at, depth)!;
             },
-            62u8 or 63u8 => {
+            .val_opt_none or .val_opt_some => {
                 let inner = TermId.from_raw(p.data_of(ty)).ok_or(LlvmBackendErr.VerificationFailed)!;
                 let layout = m.layout(inner)!;
-                if tag == RawTermTag.VAL_OPT_NONE {
+                if tag == RawTermTag.val_opt_none {
                     let bits = layout.niche match {
                         .bool_niche => 2u64,
                         .u32_max => u32.MAX.as(u64),
@@ -190,7 +195,7 @@ impl:globals Writer {
         let p = m.pool.*;
 
         let tag = p.tag_of(t);
-        let named = tag == RawTermTag.VAL_RECORD;
+        let named = tag == RawTermTag.val_record;
         let count =
             p.extra_word(t, if named { 0usize } else { 2usize }).ok_or(LlvmBackendErr.VerificationFailed)!;
         let index = if named {
@@ -207,7 +212,7 @@ impl:globals Writer {
             out.add(base, off, index.as(u64))!;
             base += off;
             core = m.member(ty, index.as(usize))!;
-            direct = p.tag_of(core) != RawTermTag.RECORD;
+            direct = p.tag_of(core) != RawTermTag.record;
         }
 
         for i in 0usize..count.as(usize) {
@@ -239,7 +244,7 @@ impl:globals Writer {
         var initializer: ?llvm_kit.Value = null;
         if meta.value is value? do {
             let tag = m.pool.*.tag_of(value);
-            if tag == RawTermTag.RUNTIME_GLOBAL {
+            if tag == RawTermTag.runtime_global {
                 let addr =
                     self
                         .global_ptr(
@@ -318,7 +323,7 @@ test read_frozen_static_from_two_references {
         fields: Vec<TermId>.new(),
         digest: Digest256.ZERO,
     }
-    let value = pool.alloc_term(RawTermTag.VAL_INT, 21u32);
+    let value = pool.alloc_term(RawTermTag.val_int, 21u32);
     info
         .declarations
         .push(
@@ -330,19 +335,19 @@ test read_frozen_static_from_two_references {
                 signature: TermId.TY_U32,
             },
         );
-    let t = pool.alloc_term(RawTermTag.POINTER, TermId.TY_U32.raw_u32());
+    let t = pool.alloc_term(RawTermTag.pointer, TermId.TY_U32.raw_u32());
     let ty = TypeId.from_term(pool.ref, t).unwrap();
     let origin = ItemRelSpan.direct(1u32, 1u32).unwrap();
     let e = RuntimeEnvId.EMPTY;
     var u = emit_data.test_unit(pool.ref);
-    let address = u.append(RawIirOp.STATIC_ADDR, 0u64, ty, e, origin);
+    let address = u.append(RawIirOp.static_addr, 0u64, ty, e, origin);
     let inputs = [address];
     let read = u.encode(inputs.as_slice(), Slice<u32>.empty());
-    let x = u.append(RawIirOp.READ_PTR, read, u.return_ty, e, origin);
+    let x = u.append(RawIirOp.read_ptr, read, u.return_ty, e, origin);
     let args = [x, x];
-    let code = [luna_body_ir.RawOp.INT_ADD.raw.as(u32), 0u32];
+    let code = [luna_body_ir.RawOp.int_add.code().as(u32), 0u32];
     let sum = u.encode(args.as_slice(), code.as_slice());
-    u.root = u.append(RawIirOp.INT_BINARY, sum, u.return_ty, e, origin);
+    u.root = u.append(RawIirOp.int_binary, sum, u.return_ty, e, origin);
     emit_data.execute(pool.ref, u, 42i32, .info = info.ref);
 }
 
@@ -352,11 +357,11 @@ test symbol_storage_preserves_text_in_nested_static_images {
     let other = strings.intern("ready!").unwrap();
     var pool = SemanticPool<>.new();
     let fields = [2u32, 0u32, TermId.TY_U8.raw_u32(), 1u32, TermId.TY_SYMBOL.raw_u32()];
-    let record = pool.intern(RawTermTag.RECORD, 0u32, fields.as_slice());
-    let prefix = pool.alloc_term(RawTermTag.VAL_INT, 9u32);
-    let symbol = pool.alloc_term(RawTermTag.VAL_SYMBOL, key.raw_u32());
+    let record = pool.intern(RawTermTag.record, 0u32, fields.as_slice());
+    let prefix = pool.alloc_term(RawTermTag.val_int, 9u32);
+    let symbol = pool.alloc_term(RawTermTag.val_symbol, key.raw_u32());
     let values = [2u32, 0u32, prefix.raw_u32(), 1u32, symbol.raw_u32()];
-    let init = pool.intern(RawTermTag.VAL_RECORD, 0u32, values.as_slice());
+    let init = pool.intern(RawTermTag.val_record, 0u32, values.as_slice());
     var info = CodegenInfo {
         strings: strings.ref,
         declarations: Vec<CodegenDecl>.new(),
@@ -374,7 +379,7 @@ test symbol_storage_preserves_text_in_nested_static_images {
                 signature: record,
             },
         );
-    let ptr = pool.alloc_term(RawTermTag.POINTER, record.raw_u32());
+    let ptr = pool.alloc_term(RawTermTag.pointer, record.raw_u32());
     let ty = TypeId.from_term(pool.ref, ptr).unwrap();
     let row = TypeId.from_term(pool.ref, record).unwrap();
     let sym = TypeId.from_term(pool.ref, TermId.TY_SYMBOL).unwrap();
@@ -384,43 +389,43 @@ test symbol_storage_preserves_text_in_nested_static_images {
     let e = RuntimeEnvId.EMPTY;
     for i in 0usize..3usize {
         var u = emit_data.test_unit(pool.ref);
-        let address = u.append(RawIirOp.STATIC_ADDR, 0u64, ty, e, span);
+        let address = u.append(RawIirOp.static_addr, 0u64, ty, e, span);
         let inputs = [address];
         let read = u.encode(inputs.as_slice(), Slice<u32>.empty());
-        let object = u.append(RawIirOp.READ_PTR, read, row, e, span);
+        let object = u.append(RawIirOp.read_ptr, read, row, e, span);
         let args = [object];
         let position = [1u32];
         let project = u.encode(args.as_slice(), position.as_slice());
-        let field = u.append(RawIirOp.ANON_FIELD, project, sym, e, span);
+        let field = u.append(RawIirOp.anon_field, project, sym, e, span);
         let actual = if i == 2usize {
             let input = [field];
             let convert = [0u32];
             let view = u.encode(input.as_slice(), convert.as_slice());
-            u.append(RawIirOp.UNARY_CONV, view, text, e, span)
+            u.append(RawIirOp.unary_conv, view, text, e, span)
         } else {
             field
         }
         let wanted = i match {
-            0usize => u.append(RawIirOp.LIT_SYM, key.raw_u32().as(u64), sym, e, span),
+            0usize => u.append(RawIirOp.lit_sym, key.raw_u32().as(u64), sym, e, span),
             1usize =>
                 u
                     .append(
-                        RawIirOp.LIT_TERM,
-                        pool.alloc_term(RawTermTag.VAL_SYMBOL, other.raw_u32()).raw_u32().as(u64),
+                        RawIirOp.lit_term,
+                        pool.alloc_term(RawTermTag.val_symbol, other.raw_u32()).raw_u32().as(u64),
                         sym,
                         e,
                         span,
                     ),
-            _ => u.append(RawIirOp.LIT_STR, key.raw_u32().as(u64), text, e, span),
+            _ => u.append(RawIirOp.lit_str, key.raw_u32().as(u64), text, e, span),
         }
         let pair = [actual, wanted];
-        let eq = [luna_body_ir.RawOp.INT_EQ.raw.as(u32), 0u32];
+        let eq = [luna_body_ir.RawOp.int_eq.code().as(u32), 0u32];
         let cmp = u.encode(pair.as_slice(), eq.as_slice());
-        let equal = u.append(RawIirOp.SCALAR_CMP, cmp, flag, e, span);
+        let equal = u.append(RawIirOp.scalar_cmp, cmp, flag, e, span);
         let condition = [equal];
         let conv = [6u32];
         let cast = u.encode(condition.as_slice(), conv.as_slice());
-        u.root = u.append(RawIirOp.UNARY_CONV, cast, u.return_ty, e, span);
+        u.root = u.append(RawIirOp.unary_conv, cast, u.return_ty, e, span);
         emit_data.execute(pool.ref, u, if i == 1usize { 0i32 } else { 1i32 }, .info = info.ref);
     }
 }

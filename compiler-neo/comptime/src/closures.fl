@@ -149,7 +149,7 @@ impl:environment Vm {
     }
 
     fn is_closure(*self, f: Frame, i: Inst) -> !ComptimeErr ?ComptimeVal {
-        return null while i.op == RawOp.CALL_TRAIT_WITNESS.raw;
+        return null while i.op == RawOp.call_trait_witness.code();
         let fnval = self.get(f, i.x)!;
         return fnval while fnval.arena_kind() == ArenaObjKind.CLOSURE.raw;
         null
@@ -207,7 +207,7 @@ impl:environment Vm {
         var pc = 1usize;
         while pc + 5usize <= bc.code.len() {
             let inst = bc.code.get(pc).unwrap();
-            if inst.op == RawOp.CLOSURE.raw and inst.payload.as(u32) == expr {
+            if inst.op == RawOp.closure.code() and inst.payload.as(u32) == expr {
                 let entry = raw(bc.code.get(pc + 1usize).unwrap()).as(usize);
                 let result = tier1.execute(self, bc, f, entry)#!;
                 self.leave(f);

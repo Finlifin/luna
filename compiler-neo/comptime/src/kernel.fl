@@ -137,8 +137,8 @@ impl Vm {
     fn check_phase(*self, ty: TermId, source: TermId) -> !ComptimeErr void {
         let pool = self.pool.*;
         return error ComptimeErr.InvalidBody while not pool.contains(ty) or not pool.contains(source);
-        return error ComptimeErr.PhaseMismatch while pool.tag_of(ty) == RawTermTag.POINTER
-            or pool.tag_of(source) == RawTermTag.POINTER;
+        return error ComptimeErr.PhaseMismatch while pool.tag_of(ty) == RawTermTag.pointer
+            or pool.tag_of(source) == RawTermTag.pointer;
     }
 
     fn tick(*self) -> !ComptimeErr void {
@@ -213,7 +213,7 @@ impl Vm {
         tail: Slice<u32>,
     ) -> #comptime_host_observe !ComptimeErr ComptimeVal {
         return error ComptimeErr.InvalidBody while i.ty != TermId.TY_TYPE or tail.len() % 2usize != 0usize;
-        let head = if i.op == RawOp.APPLY_NORMAL_FORM.raw {
+        let head = if i.op == RawOp.apply_normal_form.code() {
             self.callable(f, i)!
         } else {
             DeclId.new(i.x).ok_or(ComptimeErr.InvalidBody)!
@@ -230,14 +230,14 @@ impl Vm {
             args.push(value);
         }
 
-        let kind = if i.op == RawOp.NOMINAL_TYPE.raw {
-            RawTermTag.NOMINAL
+        let kind = if i.op == RawOp.nominal_type.code() {
+            RawTermTag.nominal
         } else {
-            RawTermTag.NORMAL_FORM_TYPE
+            RawTermTag.normal_form_type
         }
 
         let term = pool.application(kind, head, args.as_slice());
-        if i.y != 0u32 and i.op != RawOp.APPLY_NORMAL_FORM.raw {
+        if i.y != 0u32 and i.op != RawOp.apply_normal_form.code() {
             self.replayable.* = false;
 
             let .ready(_) = comptime_host_observe(.check_application { head: head, term: term })# else {
@@ -258,7 +258,7 @@ impl Vm {
         let pool = self.pool.*;
         return error ComptimeErr.InvalidBody while DeclId.new(decl).is_none();
         if tail.is_empty() {
-            return ComptimeVal.from_term_id(pool.alloc_term(RawTermTag.VAL_FN_NULLARY, decl));
+            return ComptimeVal.from_term_id(pool.alloc_term(RawTermTag.val_fn_nullary, decl));
         }
         var words = Vec<u32>.new();
         words.push(decl);
@@ -267,13 +267,13 @@ impl Vm {
             let term = TermId.from_raw(tail[j].*).ok_or(ComptimeErr.InvalidBody)!;
             words.push(self.resolve_operand(f, term, 0u32)#!.raw_u32());
         }
-        ComptimeVal.from_term_id(pool.intern(RawTermTag.VAL_FN, 0u32, words.as_slice()))
+        ComptimeVal.from_term_id(pool.intern(RawTermTag.val_fn, 0u32, words.as_slice()))
     }
 
     fn instance_of(*self, f: Frame, i: Inst) -> !ComptimeErr ?TermId {
-        return null while i.op == RawOp.CALL_TRAIT_WITNESS.raw;
+        return null while i.op == RawOp.call_trait_witness.code();
         let id? = self.get(f, i.x)!.as_term_id() else { return null; }
-        return id while self.pool.*.tag_of(id) == RawTermTag.VAL_FN;
+        return id while self.pool.*.tag_of(id) == RawTermTag.val_fn;
         null
     }
 
@@ -281,7 +281,7 @@ impl Vm {
         let pool = self.pool.*;
         return error ComptimeErr.InvalidBody while not pool.contains(term);
         let instance? = f.instance else { return term; }
-        return term while pool.tag_of(term) == RawTermTag.PRIMITIVE;
+        return term while pool.tag_of(term) == RawTermTag.primitive;
         let n = pool.extra_word(instance, 1usize).ok_or(ComptimeErr.InvalidBody)!.as(usize);
         return error ComptimeErr.InvalidBody while n + 2usize != pool.extra_slice(instance).len_usize();
         var args = Vec<TypeRef>.new();
@@ -334,10 +334,10 @@ impl Vm {
         return error ComptimeErr.CallDepthExceeded while depth >= 128u32;
 
         let tag = pool.tag_of(term);
-        return term while tag == RawTermTag.PRIMITIVE;
+        return term while tag == RawTermTag.primitive;
         self.tick()!;
-        return self.bound_operand(f, term) while tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE;
-        return self.specialize(f, term) while tag == RawTermTag.FUNCTION;
+        return self.bound_operand(f, term) while (tag matches .bound or .bound_large);
+        return self.specialize(f, term) while tag == RawTermTag.function;
 
         if luna_pool.data_is_term(tag) {
             let inner = TermId.from_raw(pool.data_of(term)).ok_or(ComptimeErr.InvalidBody)!;
@@ -364,7 +364,7 @@ impl Vm {
             }
         }
 
-        if tag != RawTermTag.COMPTIME_CALL {
+        if tag != RawTermTag.comptime_call {
             return term while not changed;
             return pool.intern(tag, 0u32, words.as_slice());
         }
@@ -386,7 +386,7 @@ impl Vm {
                 bindings.push(words.get(4usize + i).unwrap());
             }
 
-            instance = pool.intern(RawTermTag.VAL_FN, 0u32, bindings.as_slice());
+            instance = pool.intern(RawTermTag.val_fn, 0u32, bindings.as_slice());
         }
         var values = Vec<ComptimeVal>.new();
 
@@ -403,18 +403,18 @@ impl Vm {
     }
 
     fn callable(*self, f: Frame, inst: Inst) -> !ComptimeErr DeclId {
-        if inst.op == RawOp.CALL_TRAIT_WITNESS.raw {
+        if inst.op == RawOp.call_trait_witness.code() {
             let decl? = DeclId.new(inst.x) else { return error ComptimeErr.InvalidBody; }
             return decl;
         }
         let v = self.get(f, inst.x)!;
         if v.as_term_id() is id? do {
             let tag = self.pool.*.tag_of(id);
-            if tag == RawTermTag.VAL_FN_NULLARY {
+            if tag == RawTermTag.val_fn_nullary {
                 return DeclId.new(self.pool.*.data_of(id)).ok_or(ComptimeErr.InvalidValue);
             }
-            if tag == RawTermTag.VAL_FN {
-                if inst.op == RawOp.APPLY_NORMAL_FORM.raw {
+            if tag == RawTermTag.val_fn {
+                if inst.op == RawOp.apply_normal_form.code() {
                     return error ComptimeErr.UnsupportedOp while self.pool.*.extra_word(id, 1usize) != 0u32;
                 }
                 let raw = self.pool.*.extra_word(id, 0usize).ok_or(ComptimeErr.InvalidValue)!;
@@ -486,15 +486,15 @@ impl Vm {
         var step = inst;
         return error ComptimeErr.InvalidBody while not self.pool.*.contains(inst.ty);
         let tag = self.pool.*.tag_of(inst.ty);
-        if f.instance.is_some() or tag == RawTermTag.COMPTIME_CALL {
+        if f.instance.is_some() or tag == RawTermTag.comptime_call {
             step.ty = self.resolve_operand(f, inst.ty, 0u32)#!;
-            if inst.op == RawOp.TYPE_VALUE.raw or inst.op == RawOp.COMPTIME_VALUE.raw {
+            if inst.op == RawOp.type_value.code() or inst.op == RawOp.comptime_value.code() {
                 step.x =
                     self
                         .resolve_operand(f, TermId.from_raw(inst.x).ok_or(ComptimeErr.InvalidBody)!, 0u32)#!
                         .raw_u32();
             }
-            if inst.op == RawOp.INTRINSIC.raw and not tail.is_empty() {
+            if inst.op == RawOp.intrinsic_op.code() and not tail.is_empty() {
                 step.y =
                     self.specialize(f, TermId.from_raw(inst.y).ok_or(ComptimeErr.InvalidBody)!)!.raw_u32();
             }
@@ -519,7 +519,7 @@ impl Vm {
         return error ComptimeErr.NonExhaustiveMatch while op == FAIL;
         return self.receiver(f, i, tail) while op == REF_ARG;
 
-        if op == CHECK or op == luna_body_ir.RawOp.PREDICATE.raw {
+        if op == CHECK or op == luna_body_ir.RawOp.predicate_op.code() {
             let ok = self.truth(f, x)!;
             return error ComptimeErr.ContractViolation while not ok;
 
@@ -601,7 +601,7 @@ impl Vm {
                     or tail[1usize].* != x
                     or tail[3usize].*.as(usize) != tail.len() - 4usize;
                 let pool = self.pool.*;
-                let projection = pool.intern_checked(RawTermTag.ASSOCIATED_VALUE, 0u32, tail)! {
+                let projection = pool.intern_checked(RawTermTag.associated_value, 0u32, tail)! {
                     _ => return error ComptimeErr.InvalidBody,
                 }
 

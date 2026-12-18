@@ -336,11 +336,7 @@ derive Clone, Copy for Candidate;
 fn lane(i: usize) -> u8 = if i == 0usize { 0u8 } else { (127usize + i).as(u8) }
 
 fn abstract_head(tag: RawTermTag) -> bool {
-    tag == RawTermTag.RIGID_TYPE
-        or tag == RawTermTag.ASSOCIATED_TYPE
-        or tag == RawTermTag.ASSOCIATED_TYPE_CALL
-        or tag == RawTermTag.BOUND
-        or tag == RawTermTag.BOUND_LARGE
+    (tag matches .rigid_type or .associated_type or .associated_type_call or .bound or .bound_large)
 }
 
 fn add_range(

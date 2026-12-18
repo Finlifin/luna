@@ -17,9 +17,9 @@ use tests.{app, id, ty, witness}
 test concrete_impl_is_visible_through_assumed_type_equalities {
     var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let p = unit.ref.pool;
-    let rigid = p.alloc_term(RawTermTag.RIGID_TYPE, 3u32);
+    let rigid = p.alloc_term(RawTermTag.rigid_type, 3u32);
     let target = [1u32, 2u32, rigid.raw_u32(), 0u32];
-    let assoc_ty = p.intern(RawTermTag.ASSOCIATED_TYPE, 0u32, target.as_slice());
+    let assoc_ty = p.intern(RawTermTag.associated_type, 0u32, target.as_slice());
     let bound = p.try_bound(0u32, 0u32, 0u32).unwrap();
     let wide_bound = p.try_bound(0u32, 17000u32, 0u32).unwrap();
     let abstract_types = [rigid, assoc_ty, bound, wide_bound];
@@ -126,12 +126,12 @@ test concrete_impl_is_visible_through_assumed_type_equalities {
 test pending_match_respects_rigid_sibling_equality {
     var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let p = unit.ref.pool;
-    let rigid = p.alloc_term(RawTermTag.RIGID_TYPE, 3u32);
+    let rigid = p.alloc_term(RawTermTag.rigid_type, 3u32);
     let t = p.try_bound(0u32, 0u32, 0u32).unwrap();
     let pair = [rigid, t];
     let specialized = [TermId.TY_I32, TermId.TY_U32];
-    let actual = p.application(RawTermTag.NOMINAL, id(1u32), pair.as_slice());
-    let precise = p.application(RawTermTag.NOMINAL, id(1u32), specialized.as_slice());
+    let actual = p.application(RawTermTag.nominal, id(1u32), pair.as_slice());
+    let precise = p.application(RawTermTag.nominal, id(1u32), specialized.as_slice());
     let iface = id(8u32);
     var index = ImplIndexBuilder.new();
     std
@@ -176,12 +176,12 @@ test pending_match_respects_rigid_sibling_equality {
 test sibling_runtime_holes_do_not_pollute_ptc_comparisons {
     var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let p = unit.ref.pool;
-    let rigid = p.alloc_term(RawTermTag.RIGID_TYPE, 3u32);
+    let rigid = p.alloc_term(RawTermTag.rigid_type, 3u32);
     let t = p.try_bound(0u32, 0u32, 2u32).unwrap();
     let pair = [rigid, p.runtime_hole(0u16)];
     let specialized = [TermId.TY_I32, t];
-    let actual = p.application(RawTermTag.NOMINAL, id(1u32), pair.as_slice());
-    let precise = p.application(RawTermTag.NOMINAL, id(1u32), specialized.as_slice());
+    let actual = p.application(RawTermTag.nominal, id(1u32), pair.as_slice());
+    let precise = p.application(RawTermTag.nominal, id(1u32), specialized.as_slice());
     let iface = id(8u32);
     var index = ImplIndexBuilder.new();
     std
@@ -239,7 +239,7 @@ test sibling_runtime_holes_do_not_pollute_ptc_comparisons {
 test protocol_entry_points_share_the_callers_proof_scope {
     var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let p = unit.ref.pool;
-    let rigid = p.alloc_term(RawTermTag.RIGID_TYPE, 3u32);
+    let rigid = p.alloc_term(RawTermTag.rigid_type, 3u32);
     var pt = PerThread<unit.ref>.new(0u8);
     var overlay = ImplOverlay<>.new();
     var inf = InferenceArena<>.new();
@@ -310,24 +310,24 @@ test resource_classification_preserves_opaque_and_captured_obligations {
 
     -- Transfer restrictions come from the owned handle. The callable
     -- signature itself does not contribute a field to the environment.
-    let handle = p.alloc_term(RawTermTag.POINTER, TermId.TY_U32.raw_u32());
+    let handle = p.alloc_term(RawTermTag.pointer, TermId.TY_U32.raw_u32());
     std.panic.assert(decls.set_fields(file, [handle].as_slice()));
-    let token = p.alloc_term(RawTermTag.NOMINAL_NULLARY, file.raw_u32());
+    let token = p.alloc_term(RawTermTag.nominal_nullary, file.raw_u32());
     let parameters = [token];
-    let nf = p.application(RawTermTag.NORMAL_FORM_TYPE, op, parameters.as_slice());
+    let nf = p.application(RawTermTag.normal_form_type, op, parameters.as_slice());
     let context = [1u32, token.raw_u32()];
-    let capture = p.intern(RawTermTag.CLOSURE_CONTEXT_VALUE, 0u32, context.as_slice());
-    let signature = p.intern(RawTermTag.FUNCTION, 0u32, [TermId.TY_VOID.raw_u32(), 0u32].as_slice());
+    let capture = p.intern(RawTermTag.closure_context_value, 0u32, context.as_slice());
+    let signature = p.intern(RawTermTag.function, 0u32, [TermId.TY_VOID.raw_u32(), 0u32].as_slice());
     let closure_words = [capture.raw_u32(), signature.raw_u32()];
-    let closure = p.intern(RawTermTag.CONTEXTUAL_CLOSURE, 0u32, closure_words.as_slice());
+    let closure = p.intern(RawTermTag.contextual_closure, 0u32, closure_words.as_slice());
     let list1 = [TermId.TY_TYPE.raw_u32(), u32.MAX, 1u32, TermId.TY_U32.raw_u32()];
     let list2 = [TermId.TY_TYPE.raw_u32(), u32.MAX, 1u32, token.raw_u32()];
-    let a = p.intern(RawTermTag.VAL_NOMINAL, 0u32, list1.as_slice());
-    let b = p.intern(RawTermTag.VAL_NOMINAL, 0u32, list2.as_slice());
+    let a = p.intern(RawTermTag.val_nominal, 0u32, list1.as_slice());
+    let b = p.intern(RawTermTag.val_nominal, 0u32, list2.as_slice());
     let parts = [TermId.TY_TYPE.raw_u32(), 2u32, a.raw_u32(), b.raw_u32()];
-    let joined = p.intern(RawTermTag.VAL_LIST_CONCAT, 0u32, parts.as_slice());
+    let joined = p.intern(RawTermTag.val_list_concat, 0u32, parts.as_slice());
     let args = [joined];
-    let tuple = p.application(RawTermTag.NORMAL_FORM_TYPE, product, args.as_slice());
+    let tuple = p.application(RawTermTag.normal_form_type, product, args.as_slice());
     var pt = PerThread<unit.ref>.new(0u8);
     var overlay = ImplOverlay<>.new();
     var inf = InferenceArena<>.new();
@@ -349,7 +349,7 @@ test resource_classification_preserves_opaque_and_captured_obligations {
             classify_resource_traits(pt.ref, ty(carriers[i].*), overlay.ref, inf.ref, ptc.ref).unwrap();
         std.panic.assert(traits.needs_drop and not traits.has_custom_drop);
     }
-    let erased = p.alloc_term(RawTermTag.TRAIT_OBJECT_NULLARY, op.raw_u32());
+    let erased = p.alloc_term(RawTermTag.trait_object_nullary, op.raw_u32());
     let obj = classify_resource_traits(pt.ref, ty(erased), overlay.ref, inf.ref, ptc.ref).unwrap();
     std.panic.assert(obj.needs_drop and not obj.is_sync and not obj.is_send);
 }

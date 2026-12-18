@@ -16,9 +16,9 @@ test array_and_product_use_the_declared_normal_form_binding {
             .builtin_protocols = true,
         )
             .unwrap();
-    std.panic.assert(contains(b.ref, RawOp.ARRAY));
-    std.panic.assert(contains(b.ref, RawOp.TUPLE));
-    std.panic.assert(contains(b.ref, RawOp.INDEX));
+    std.panic.assert(contains(b.ref, RawOp.array));
+    std.panic.assert(contains(b.ref, RawOp.tuple));
+    std.panic.assert(contains(b.ref, RawOp.index));
 }
 
 test literal_head_and_bounds_are_checked {
@@ -58,9 +58,9 @@ test named_and_anonymous_spread_respect_field_identity {
             code.ref,
         )
             .unwrap();
-    std.panic.assert(contains(b.ref, RawOp.RECORD));
-    std.panic.assert(contains(b.ref, RawOp.ANON_RECORD));
-    std.panic.assert(contains(b.ref, RawOp.ANON_FIELD));
+    std.panic.assert(contains(b.ref, RawOp.record));
+    std.panic.assert(contains(b.ref, RawOp.anon_record));
+    std.panic.assert(contains(b.ref, RawOp.anon_field));
     let dup = program("fn run() -> u32 { let a = { x: 1u32 }; let b = { ...a, x: 2u32 }; b.x }", code.ref);
     std.panic.assert(dup matches error ElabErr.InvalidExpression);
 }
@@ -75,11 +75,11 @@ test index_store_preserves_mutability_and_single_evaluation {
             .builtin_protocols = true,
         )
             .unwrap();
-    std.panic.assert(contains(b.ref, RawOp.ASSIGN_INDEX));
+    std.panic.assert(contains(b.ref, RawOp.assign_index));
     let ops = b.ops_slice();
     var count = 0usize;
     for i in 0usize..ops.len() {
-        if ops[i].* == RawOp.CALL_SIMPLE {
+        if ops[i].* == RawOp.call_simple {
             count += 1usize;
         }
     }

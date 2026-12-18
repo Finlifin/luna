@@ -256,7 +256,7 @@ impl:impl_access MappedFlimg {
             5u32 => .test_type(left, right),
             3u32 => {
                 let head = decode_term(pool, lane, right)!;
-                return error FlimgErr.InvalidRecord while pool.tag_of(head) != luna_pool.RawTermTag.NOMINAL
+                return error FlimgErr.InvalidRecord while pool.tag_of(head) != luna_pool.RawTermTag.nominal
                     or pool.extra_word(head, 1usize).unwrap_or(0u32) == 0u32;
                 .applied(left, head)
             },

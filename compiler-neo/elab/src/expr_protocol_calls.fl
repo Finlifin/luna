@@ -87,7 +87,7 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
                 BodyOperand.word(0u32),
                 BodyOperand.ty(record.subject),
             ];
-        self.packet(n, RawOp.TRAIT_METHOD, .decl(d), words.as_slice(), ty(sig))
+        self.packet(n, RawOp.trait_method, .decl(d), words.as_slice(), ty(sig))
     }
 
     fn protocol_apply(
@@ -124,7 +124,7 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
             fields.push(.expr(value));
         }
         let t = self.literal_instance(head, types.as_slice())!;
-        let product = self.packet(n, RawOp.TUPLE, .word(fields.len().as(u32)), fields.as_slice(), t)!;
+        let product = self.packet(n, RawOp.tuple, .word(fields.len().as(u32)), fields.as_slice(), t)!;
         self.finish_steps(n, steps, product)
     }
 
@@ -145,9 +145,9 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
         var steps = Vec<ExprId>.new();
         let scratch = self.materialize(n, tmp, .mutable = true)!.append(steps.ref);
         let base = self.value_type(scratch);
-        let ptr = fc.pool.alloc_term(RawTermTag.POINTER, base.core.raw_u32());
+        let ptr = fc.pool.alloc_term(RawTermTag.pointer, base.core.raw_u32());
         let address =
-            self.emit(n, RawOp.ADDRESS_OF, scratch.raw_u32().as(u64), TypeRef.with_env(ptr, base.env));
+            self.emit(n, RawOp.address_of, scratch.raw_u32().as(u64), TypeRef.with_env(ptr, base.env));
         let actuals = [address, source];
         let result = self.protocol_apply(n, call, mutator, actuals.as_slice())!;
         let collected = self.coerce(n, result, t)!;
@@ -171,13 +171,13 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
                 else => return error ElabErr.InvalidCall,
             }
             return error ElabErr.TypeMismatch while self.field(t, key)!.t != ty(TermId.TY_STR);
-            packet.push(.expr(self.emit(n, RawOp.LIT_STR, value.raw_u32().as(u64), ty(TermId.TY_STR))));
+            packet.push(.expr(self.emit(n, RawOp.lit_str, value.raw_u32().as(u64), ty(TermId.TY_STR))));
         }
-        self.packet(n, RawOp.RECORD, .decl(decl), packet.as_slice(), t)
+        self.packet(n, RawOp.record, .decl(decl), packet.as_slice(), t)
     }
 
     fn implicit_argument(*self, n: HirNode, t: TypeRef, name: SymId, callee: DeclId) -> !ElabErr ExprId {
-        let key = fc.pool.alloc_term(RawTermTag.VAL_SYMBOL, name.raw_u32());
+        let key = fc.pool.alloc_term(RawTermTag.val_symbol, name.raw_u32());
         let params = [ty(key)];
         let call = self.protocol_call(t, .implicit_passing, .runtime_phase, params.as_slice())!;
         let mark = self.unit.*.body.checkpoint();

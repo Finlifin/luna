@@ -234,9 +234,9 @@ impl:code Vm {
             }
         }
 
-        let pattern = pool.tag_of(ty) == RawTermTag.CODE_PATTERN;
+        let pattern = pool.tag_of(ty) == RawTermTag.code_pattern;
         return error ComptimeErr.InvalidQuote while not pattern
-            and pool.tag_of(ty) != RawTermTag.CONTEXTUAL_CODE;
+            and pool.tag_of(ty) != RawTermTag.contextual_code;
         let exposed = pool.extra_word(ty, 1usize).ok_or(ComptimeErr.InvalidQuote)!.as(usize);
         return error ComptimeErr.InvalidQuote while exposed > count
             or ((not quoted or pattern) and exposed != count);
@@ -343,7 +343,7 @@ test syntax_witness_validates_ports_without_evaluating_the_quoted_body {
         let code =
             pool
                 .intern(
-                    if pattern { RawTermTag.CODE_PATTERN } else { RawTermTag.CONTEXTUAL_CODE },
+                    if pattern { RawTermTag.code_pattern } else { RawTermTag.contextual_code },
                     0u32,
                     layout.as_slice(),
                 );
@@ -360,7 +360,7 @@ test syntax_witness_validates_ports_without_evaluating_the_quoted_body {
         let internal = b.push_local(data).unwrap();
         let actual = b.push_local(data).unwrap();
         let body = b.local_read(port).unwrap();
-        let any = b.push_pattern(luna_body_ir.RawPatOp.WILD, 0u64);
+        let any = b.push_pattern(luna_body_ir.RawPatOp.wild, 0u64);
         let binding = b.bind_pattern(port, any).unwrap();
         let root = if pattern {
             luna_body_ir.BodyOperand.pat(binding)
@@ -370,11 +370,11 @@ test syntax_witness_validates_ports_without_evaluating_the_quoted_body {
         let words = [luna_body_ir.BodyOperand.word(1u32), .symbol(name), .local(port)];
         let quoted =
             b
-                .packet_expr(luna_body_ir.RawOp.QUOTE_EXPR, root, words.as_slice(), TypeRef.pure_core(code))
+                .packet_expr(luna_body_ir.RawOp.quote_expr, root, words.as_slice(), TypeRef.pure_core(code))
                 .unwrap();
         if mode == 2usize {
             for _ in 0usize..68usize {
-                let _ = b.push_expr(luna_body_ir.RawOp.LIT_U64, 0u64, ty);
+                let _ = b.push_expr(luna_body_ir.RawOp.lit_u64, 0u64, ty);
             }
         }
         let ir = b.finish(quoted).unwrap();
@@ -408,7 +408,7 @@ test generator_snapshots_freeze_when_quoting_and_never_become_ports {
     var pool = SemanticPool<>.new();
     let ty = TypeRef.pure_core(TermId.TY_BOOL);
     let words = [ty.core.raw_u32(), 0u32];
-    let code = TypeRef.pure_core(pool.intern(RawTermTag.CONTEXTUAL_CODE, 0u32, words.as_slice()));
+    let code = TypeRef.pure_core(pool.intern(RawTermTag.contextual_code, 0u32, words.as_slice()));
     for tier in 0usize..2usize {
         var b = execution_tests.builder();
         let local = luna_body_ir.LocalMeta {
@@ -429,21 +429,26 @@ test generator_snapshots_freeze_when_quoting_and_never_become_ports {
             is_env_param: false,
         }
         let saved = b.push_local(mut_code).unwrap();
-        let lit = b.push_expr(luna_body_ir.RawOp.LIT_BOOL, 1u64, ty);
-        let zero = b.push_expr(luna_body_ir.RawOp.LIT_BOOL, 0u64, ty);
+        let lit = b.push_expr(luna_body_ir.RawOp.lit_bool, 1u64, ty);
+        let zero = b.push_expr(luna_body_ir.RawOp.lit_bool, 0u64, ty);
         let void = TypeRef.pure_core(TermId.TY_VOID);
         let init =
-            b.push_expr(luna_body_ir.RawOp.LET, luna_body_ir.pack2(slot.raw_u32(), lit.raw_u32()), void);
+            b.push_expr(luna_body_ir.RawOp.let_op, luna_body_ir.pack2(slot.raw_u32(), lit.raw_u32()), void);
         let read = b.local_read(slot).unwrap();
         let bindings = [luna_body_ir.BodyOperand.word(1u32), .symbol(SymId.EMPTY), .local(slot)];
         let expr =
-            b.packet_expr(luna_body_ir.RawOp.QUOTE_EXPR, .expr(read), bindings.as_slice(), code).unwrap();
+            b.packet_expr(luna_body_ir.RawOp.quote_expr, .expr(read), bindings.as_slice(), code).unwrap();
         let save =
-            b.push_expr(luna_body_ir.RawOp.LET, luna_body_ir.pack2(saved.raw_u32(), expr.raw_u32()), void);
+            b
+                .push_expr(
+                    luna_body_ir.RawOp.let_op,
+                    luna_body_ir.pack2(saved.raw_u32(), expr.raw_u32()),
+                    void,
+                );
         let change =
             b
                 .push_expr(
-                    luna_body_ir.RawOp.ASSIGN_LOCAL,
+                    luna_body_ir.RawOp.assign_local,
                     luna_body_ir.pack2(slot.raw_u32(), zero.raw_u32()),
                     void,
                 );
@@ -452,7 +457,7 @@ test generator_snapshots_freeze_when_quoting_and_never_become_ports {
         let root = b.block(statements.as_slice(), result, code).unwrap();
         if tier == 1usize {
             for _ in 0usize..65usize {
-                let _ = b.push_expr(luna_body_ir.RawOp.LIT_BOOL, 0u64, ty);
+                let _ = b.push_expr(luna_body_ir.RawOp.lit_bool, 0u64, ty);
             }
         }
         let ir = b.finish(root).unwrap();

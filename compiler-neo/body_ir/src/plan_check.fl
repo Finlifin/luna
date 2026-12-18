@@ -21,12 +21,11 @@ impl:plan_check BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
         return false while node.yes.is_none() or node.no.is_none();
         when {
             op
-                == RawPatOp.LIT_INLINE =>
+                == RawPatOp.lit_inline =>
                 data == node.value
                     and (data'bitvec[0..32].as(u32) != 0u32 or data'bitvec[32..64].as(u32) <= 1u32),
-            op == RawPatOp.LIT_PENDING or op == RawPatOp.LIT_TERM => data == node.value,
-            op == RawPatOp.NOMINAL_TYPE
-                or op == RawPatOp.NORMAL_FORM => node.value == data'bitvec[0..32].as(u64),
+            (op matches .lit_pending or .lit_term) => data == node.value,
+            (op matches .nominal_type or .normal_form) => node.value == data'bitvec[0..32].as(u64),
             else => false,
         }
     }
@@ -50,16 +49,18 @@ impl:plan_check BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
 
         let first = self.extra.get(start).unwrap();
         when {
-            op == RawPatOp.OPTIONAL_ABSENT or op == RawPatOp.OPTIONAL_PRESENT => {
+            (op matches .optional_absent or .optional_present) => {
                 return false while domain != 2u32
-                    or first != (op == RawPatOp.OPTIONAL_PRESENT).select(1u32, 0u32)
+                    or first != (op == RawPatOp.optional_present).select(1u32, 0u32)
                     or node.witness.is_some();
             },
             op
-                == RawPatOp.ERROR_RESULT =>
+                == RawPatOp.error_result =>
                 return false while domain == 1u32 or first != high or node.witness.is_some(),
-            op == RawPatOp.VARIANT_UNIT => return false while first != high,
-            op == RawPatOp.VARIANT => return false while self.patterns.extra.get(high.as(usize)) != first,
+            op == RawPatOp.variant_unit => return false while first != high,
+            op
+                == RawPatOp.variant_op =>
+                return false while self.patterns.extra.get(high.as(usize)) != first,
             else => return false,
         }
 
@@ -70,7 +71,7 @@ impl:plan_check BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
             let child = self.extra.get(pos + 1usize).unwrap().as(usize);
             return false while child < begin or child >= end;
 
-            if op == RawPatOp.ERROR_RESULT {
+            if op == RawPatOp.error_result {
                 has_success = has_success or tag == u32.MAX;
                 return false while tag != u32.MAX and luna_pool.TermId.from_raw(tag).is_none();
             } else {
@@ -81,7 +82,7 @@ impl:plan_check BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
                 return false while self.extra.get(start + k * 2usize) == tag;
             }
         }
-        not complete or op != RawPatOp.ERROR_RESULT or has_success
+        not complete or op != RawPatOp.error_result or has_success
     }
 
     pub fn validate_plan(*self, plan: CompactMatchPlan) -> bool {

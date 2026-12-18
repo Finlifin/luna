@@ -17,7 +17,7 @@ test unresolved_requirements_preserve_the_reason_over_a_blanket {
     let ambiguous = id(10u32);
     let partial = id(11u32);
     let partial_impl = id(12u32);
-    let rigid = p.alloc_term(RawTermTag.RIGID_TYPE, 1u32);
+    let rigid = p.alloc_term(RawTermTag.rigid_type, 1u32);
     let rules =
         [
             ImplRequirement.equal(TermId.TY_MEMORY_VIEW, TermId.TY_MEMORY_VIEW),
@@ -191,7 +191,7 @@ test trait_arguments_rank_specializations_and_survive_projection {
             .trait_args = args.as_slice(),
         );
     std.panic.assert_eq(result, AssocOutcome.normalized(ty(TermId.TY_U64)));
-    let rigid = p.alloc_term(RawTermTag.RIGID_TYPE, 9u32);
+    let rigid = p.alloc_term(RawTermTag.rigid_type, 9u32);
     let abstract_result =
         normalize_assoc_type(
             pt.ref,

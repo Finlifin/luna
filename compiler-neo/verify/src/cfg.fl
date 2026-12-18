@@ -91,7 +91,7 @@ impl Cfg {
             while work.pop() is i? do {
                 let id = ExprId.new(i.as(u32)).unwrap();
 
-                if body.op_of(id) == RawOp.CLOSURE {
+                if body.op_of(id) == RawOp.closure {
                     let v = BodyExprView<.body = body> { id: id }
                     let .closure(c) = v else { return error VerifyErr.CfgMalformed; }
                     return error VerifyErr.CfgMalformed while c.body.index() >= i;
@@ -228,7 +228,7 @@ impl Builder {
     ) -> !VerifyErr void {
         return error VerifyErr.CfgMalformed while depth > 256usize;
         let node = pattern_tree.Node.read(body, id)!;
-        if node.op == RawPatOp.OR {
+        if node.op == RawPatOp.or_op {
             var choices = Vec<ExprId>.new();
             var later = Vec<ExprId>.new();
 
@@ -279,8 +279,8 @@ impl Builder {
         for i in 0usize..node.children {
             let ordinal = node.children - i - 1usize;
 
-            if ordinal == 0usize and (node.op == RawPatOp.GUARD or node.op == RawPatOp.THEN) {
-                let guarded = node.op == RawPatOp.GUARD;
+            if ordinal == 0usize and ((node.op matches .guard or .then_op)) {
+                let guarded = node.op == RawPatOp.guard;
                 let raw = if guarded {
                     node.first.as(u32)
                 } else {
@@ -474,13 +474,13 @@ impl Builder {
             .effect_op(e) => self.visit_effect_op(body, e)!,
 
             .reflection(.projection { op, subject, variant, field })
-                if op == RawOp.ENUM_VARIANT_FIELD_PTR => {
+                if op == RawOp.enum_variant_field_ptr => {
                 self.append(subject)!;
                 self.append(variant)!;
                 self.append(field)!;
             },
 
-            .reflection(.binary { op, left, right }) if op == RawOp.FIELD_PTR => {
+            .reflection(.binary { op, left, right }) if op == RawOp.field_ptr => {
                 self.append(left)!;
                 self.append(right)!;
             },
@@ -527,11 +527,11 @@ impl Builder {
             .binary { op, left, right } => {
                 self.append(left)!;
                 if
-                    (op == RawOp.AND or op == RawOp.OR)
+                    ((op matches .and_op or .or_op))
                         and body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!.core == TermId.TY_BOOL
                 {
-                    self.fork(left, right, if op == RawOp.AND { EdgeKind.yes } else { EdgeKind.no })!;
-                    self.link(left, id, if op == RawOp.AND { EdgeKind.no } else { EdgeKind.yes });
+                    self.fork(left, right, if op == RawOp.and_op { EdgeKind.yes } else { EdgeKind.no })!;
+                    self.link(left, id, if op == RawOp.and_op { EdgeKind.no } else { EdgeKind.yes });
                     self.tail.* = null;
                 } else {
                     self.append(right)!;
@@ -773,12 +773,12 @@ pub fn build_cfg(body: *BodyIr<>) -> !VerifyErr Cfg {
 test cfg_if_return_and_unreachable_suffix {
     var b = BodyIrBuilder<>.new(DeclId.new(1u32).unwrap());
     let ty = TypeRef.pure_core(TermId.TY_I32);
-    let condition = b.push_expr(RawOp.LIT_BOOL, 1u64, TypeRef.pure_core(TermId.TY_BOOL));
-    let n = b.push_expr(RawOp.LIT_I64, 4u64, ty);
-    let ret = b.push_expr(RawOp.RETURN, n.raw_u32().as(u64), ty);
-    let otherwise = b.push_expr(RawOp.LIT_I64, 6u64, ty);
+    let condition = b.push_expr(RawOp.lit_bool, 1u64, TypeRef.pure_core(TermId.TY_BOOL));
+    let n = b.push_expr(RawOp.lit_i64, 4u64, ty);
+    let ret = b.push_expr(RawOp.return_op, n.raw_u32().as(u64), ty);
+    let otherwise = b.push_expr(RawOp.lit_i64, 6u64, ty);
     let args = [BodyOperand.expr(ret), BodyOperand.expr(otherwise)];
-    let branch = b.packet_expr(RawOp.IF, .expr(condition), args.as_slice(), ty).unwrap();
+    let branch = b.packet_expr(RawOp.if_op, .expr(condition), args.as_slice(), ty).unwrap();
     let body = b.finish(branch).unwrap();
     let graph = build_cfg(body.ref).unwrap();
     std.panic.assert_eq(graph.entry, condition);
@@ -792,13 +792,13 @@ test cfg_if_return_and_unreachable_suffix {
 test cfg_bit_operations_evaluate_both_values_and_dynamic_selectors {
     var b = BodyIrBuilder<>.new(DeclId.new(1u32).unwrap());
     var pool = luna_pool.SemanticPool<>.new();
-    let bit = TypeRef.pure_core(pool.alloc_term(luna_pool.RawTermTag.PRIMITIVE_BITVEC, 1u32));
+    let bit = TypeRef.pure_core(pool.alloc_term(luna_pool.RawTermTag.primitive_bitvec, 1u32));
     let scalar = TypeRef.pure_core(TermId.TY_USIZE);
-    let pointer = b.push_expr(RawOp.LIT_U64, 0u64, scalar);
-    let index = b.push_expr(RawOp.LIT_U64, 1u64, scalar);
-    let left = b.push_expr(RawOp.LIT_U64, 0u64, bit);
-    let right = b.push_expr(RawOp.LIT_U64, 1u64, bit);
-    let logical = b.push_expr(RawOp.AND, luna_body_ir.pack2(left.raw_u32(), right.raw_u32()), bit);
+    let pointer = b.push_expr(RawOp.lit_u64, 0u64, scalar);
+    let index = b.push_expr(RawOp.lit_u64, 1u64, scalar);
+    let left = b.push_expr(RawOp.lit_u64, 0u64, bit);
+    let right = b.push_expr(RawOp.lit_u64, 1u64, bit);
+    let logical = b.push_expr(RawOp.and_op, luna_body_ir.pack2(left.raw_u32(), right.raw_u32()), bit);
     let operands =
         [
             BodyOperand.expr(logical),
@@ -809,7 +809,7 @@ test cfg_bit_operations_evaluate_both_values_and_dynamic_selectors {
     let store =
         b
             .packet_expr(
-                RawOp.BIT_WRITE_PTR,
+                RawOp.bit_write_ptr,
                 .expr(pointer),
                 operands.as_slice(),
                 TypeRef.pure_core(TermId.TY_VOID),
@@ -828,14 +828,14 @@ test cfg_bit_operations_evaluate_both_values_and_dynamic_selectors {
 test cfg_enters_then_subject_after_left_guard_before_matching_the_right {
     var b = BodyIrBuilder<>.new(DeclId.new(2u32).unwrap());
     let t = TypeRef.pure_core(TermId.TY_BOOL);
-    let input = b.push_expr(RawOp.LIT_BOOL, 1u64, t);
-    let guard = b.push_expr(RawOp.LIT_BOOL, 1u64, t);
-    let subject = b.push_expr(RawOp.LIT_BOOL, 0u64, t);
-    let yes = b.push_expr(RawOp.LIT_BOOL, 1u64, t);
-    let no = b.push_expr(RawOp.LIT_BOOL, 0u64, t);
-    let wild = b.push_pattern(RawPatOp.WILD, 0u64);
-    let left = b.push_pattern(RawPatOp.GUARD, luna_body_ir.pack2(wild.raw_u32(), guard.raw_u32()));
-    let right = b.push_pattern(RawPatOp.LIT_INLINE, 0u64);
+    let input = b.push_expr(RawOp.lit_bool, 1u64, t);
+    let guard = b.push_expr(RawOp.lit_bool, 1u64, t);
+    let subject = b.push_expr(RawOp.lit_bool, 0u64, t);
+    let yes = b.push_expr(RawOp.lit_bool, 1u64, t);
+    let no = b.push_expr(RawOp.lit_bool, 0u64, t);
+    let wild = b.push_pattern(RawPatOp.wild, 0u64);
+    let left = b.push_pattern(RawPatOp.guard, luna_body_ir.pack2(wild.raw_u32(), guard.raw_u32()));
+    let right = b.push_pattern(RawPatOp.lit_inline, 0u64);
     let pair = b.then_pattern(left, subject, right).unwrap();
     let arms =
         [

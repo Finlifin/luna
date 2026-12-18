@@ -49,15 +49,15 @@ impl:control Writer {
             kind
                 == luna_body_ir
                     .RawPatOp
-                    .LIT_INLINE => self.ir.number(kind_of(input), literal'bitvec[32..64].as(u64)),
-            kind == luna_body_ir.RawPatOp.LIT_TERM => {
+                    .lit_inline => self.ir.number(kind_of(input), literal'bitvec[32..64].as(u64)),
+            kind == luna_body_ir.RawPatOp.lit_term => {
                 let t =
                     luna_pool.TermId.from_raw(literal.as(u32)).ok_or(LlvmBackendErr.VerificationFailed)!;
                 self.frozen(t, core, 0u32)!
             },
             else => return error LlvmBackendErr.VerificationFailed,
         }
-        self.compare_values(input, value, luna_body_ir.RawOp.INT_EQ.raw.as(u32), false, core)
+        self.compare_values(input, value, luna_body_ir.RawOp.int_eq.code().as(u32), false, core)
     }
 
     fn decision_slots(*self, s: Switch) -> !LlvmBackendErr Vec<Subject> {
@@ -146,7 +146,7 @@ impl:control Writer {
                         let label = if
                             domain == 0u32
                                 and self.frame.module.*.pool.*.tag_of(core)
-                                    == luna_pool.RawTermTag.ERROR_QUALIFIED
+                                    == luna_pool.RawTermTag.error_qualified
                         {
                             self.pattern_error_tag(core, edge.tag)!
                         } else {

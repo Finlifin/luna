@@ -109,7 +109,7 @@ fn variant_payloads(b: *Binder, id: HirNodeId, out: *Vec<TermId>) -> !ElabErr vo
         out.push(TermId.TY_UNIT);
     } else {
         row.set(0usize, ((row.len() - 1usize) / 2usize).as(u32));
-        out.push(b.fc.*.pool.intern(RawTermTag.RECORD, 0u32, row.as_slice()));
+        out.push(b.fc.*.pool.intern(RawTermTag.record, 0u32, row.as_slice()));
     }
 }
 

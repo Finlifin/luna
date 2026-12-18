@@ -93,22 +93,22 @@ impl:slots IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
     -- Only an irrefutable, consuming binding can stand in for the
     -- operand itself. Observations and destructuring retain their arm.
     fn sole_binding(*self, pattern: PatId) -> ?luna_body_ir.LocalIdx {
-        return null while self.patterns.hot.col_get(.op, pattern.index()) != RawPatOp.TUPLE;
+        return null while self.patterns.hot.col_get(.op, pattern.index()) != RawPatOp.tuple;
         let packed = self.patterns.hot.col_get(.data, pattern.index())?;
         return null while packed'bitvec[0..32].as(u32) != 1u32;
         let at = packed'bitvec[32..64].as(usize);
         let arg = PatId.new(self.patterns.extra.get(at)?)?;
-        return null while self.patterns.hot.col_get(.op, arg.index()) != RawPatOp.BINDING;
+        return null while self.patterns.hot.col_get(.op, arg.index()) != RawPatOp.binding;
         let data = self.patterns.hot.col_get(.data, arg.index())?;
         let inner = PatId.new(data'bitvec[32..64].as(u32))?;
-        return null while self.patterns.hot.col_get(.op, inner.index()) != RawPatOp.WILD;
+        return null while self.patterns.hot.col_get(.op, inner.index()) != RawPatOp.wild;
         luna_body_ir.LocalIdx.new(data'bitvec[0..32].as(u32))
     }
 
     fn matches_nullary(*self, pattern: PatId) -> bool {
         let op? = self.patterns.hot.col_get(.op, pattern.index()) else { return false; }
-        return true while op == RawPatOp.WILD or op == RawPatOp.UNIT;
+        return true while (op matches .wild or .unit);
         let data = self.patterns.hot.col_get(.data, pattern.index()).unwrap();
-        op == RawPatOp.TUPLE and data'bitvec[0..32].as(u32) == 0u32
+        op == RawPatOp.tuple and data'bitvec[0..32].as(u32) == 0u32
     }
 }

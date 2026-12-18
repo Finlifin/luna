@@ -65,7 +65,7 @@ impl TermPlan {
             for i in start..pool.lane_len(lane) {
                 let id = TermId.pack(lane, i.as(u32)).unwrap();
                 return error FlimgErr.NonPersistentTerm while pool.tag_of(id)
-                    == RawTermTag.VAL_STORE_HANDLE;
+                    == RawTermTag.val_store_handle;
                 roots.push(id);
             }
         }
@@ -268,7 +268,7 @@ impl TermPlan {
         var result = Section.new(.term_section, n);
 
         for i in 0usize..n {
-            result.ref.bytes.push(pool.tag_of(plan.order[i].*).raw);
+            result.ref.bytes.push(pool.tag_of(plan.order[i].*).code());
         }
 
         while result.bytes.len() % 4usize != 0usize {

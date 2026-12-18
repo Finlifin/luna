@@ -26,7 +26,7 @@ struct Projection {
 -- positions and slots belonging only to the complementary phase.
 fn unassigned(unit: *Fcu<>, entry: ImplEntry, index: usize, term: TermId) -> !FlimgErr bool {
     let pool = unit.pool;
-    return false while pool.tag_of(term) != RawTermTag.ASSOCIATED_VALUE;
+    return false while pool.tag_of(term) != RawTermTag.associated_value;
     return false while pool.extra_word(term, 0usize) != entry.trait_decl.raw_u32();
     return false while pool.extra_word(term, 2usize) != entry.subject.raw_u32();
     let member = unit.associated(entry.trait_decl, index)!;
@@ -105,7 +105,7 @@ fn preserve(unit: *Fcu<>, projection: *Projection) -> AssocOutcome {
         }
     }
 
-    let id = unit.pool.intern(RawTermTag.ASSOCIATED_TYPE, 0u32, raw.as_slice());
+    let id = unit.pool.intern(RawTermTag.associated_type, 0u32, raw.as_slice());
     AssocOutcome.rigid_projection(unit.pool.subst_term(id, inputs.as_slice()))
 }
 
@@ -184,7 +184,7 @@ where
 
         return .not_found while vacant;
         let result = fcu.pool.subst_term(term, pick.inputs.as_slice());
-        return .normalized(result) while fcu.pool.tag_of(result.core) != RawTermTag.ASSOCIATED_TYPE;
+        return .normalized(result) while fcu.pool.tag_of(result.core) != RawTermTag.associated_type;
 
         for i in 0usize..path.len() {
             return .cycle while path.get(i) == result;

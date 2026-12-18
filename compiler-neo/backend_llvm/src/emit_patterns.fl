@@ -40,24 +40,25 @@ impl:patterns Writer {
         let lo = data'bitvec[0..32].as(u32);
         let hi = data'bitvec[32..64].as(u32);
         when {
-            op == RawPatOp.WILD or op == RawPatOp.UNIT => return,
-            op == RawPatOp.BINDING or op == RawPatOp.OBSERVE => {
+            op == RawPatOp.wild or op == RawPatOp.unit => return,
+            op == RawPatOp.binding or op == RawPatOp.observe => {
                 self.pattern(self.child_pattern(hi, id)!, v, t, fail, depth + 1u32)!;
                 self.ir.store_slot(self.frame.slot(lo.as(usize))!, v);
                 self.set_live(lo.as(usize), true);
             },
 
-            op == RawPatOp.LIT_INLINE or op == RawPatOp.LIT_TERM => {
-                let expected = if op == RawPatOp.LIT_INLINE {
+            op == RawPatOp.lit_inline or op == RawPatOp.lit_term => {
+                let expected = if op == RawPatOp.lit_inline {
                     self.ir.number(kind_of(v), hi.as(u64))
                 } else {
                     self.frozen(TermId.from_raw(lo).ok_or(LlvmBackendErr.VerificationFailed)!, t, 0u32)!
                 }
-                let ok = self.compare_values(v, expected, luna_body_ir.RawOp.INT_EQ.raw.as(u32), false, t)!;
+                let ok =
+                    self.compare_values(v, expected, luna_body_ir.RawOp.int_eq.code().as(u32), false, t)!;
                 self.test_pattern(ok, fail);
             },
 
-            op == RawPatOp.ERROR_RESULT => {
+            op == RawPatOp.error_result => {
                 let child = self.pattern_error_payload(t, hi)!;
                 let expected = self.pattern_error_tag(t, hi)!;
                 let tag = self.tag_value(v, t, 0u32)!;
@@ -70,7 +71,7 @@ impl:patterns Writer {
                 self.pattern(self.child_pattern(lo, id)!, payload, child, fail, depth + 1u32)!;
             },
 
-            op == RawPatOp.OR => {
+            op == RawPatOp.or_op => {
                 return error LlvmBackendErr.VerificationFailed while lo == 0u32;
                 let end = self.fresh();
                 for i in 0usize..lo.as(usize) {
@@ -86,8 +87,8 @@ impl:patterns Writer {
                 self.mark(end);
             },
 
-            op == RawPatOp.OPTIONAL_ABSENT or op == RawPatOp.OPTIONAL_PRESENT => {
-                let some = op == RawPatOp.OPTIONAL_PRESENT;
+            op == RawPatOp.optional_absent or op == RawPatOp.optional_present => {
+                let some = op == RawPatOp.optional_present;
                 let tag = self.tag_value(v, t, 2u32)!;
                 let ok = self.ir.cmp(.eq, tag, self.ir.number(kind_of(tag), some.select(1u64, 0u64)));
                 self.test_pattern(ok, fail);
@@ -101,11 +102,11 @@ impl:patterns Writer {
                 }
             },
 
-            op == RawPatOp.VARIANT_UNIT
-                or op == RawPatOp.VARIANT
-                or op == RawPatOp.TUPLE
-                or op == RawPatOp.RECORD
-                or op == RawPatOp.ANON_RECORD => {
+            op == RawPatOp.variant_unit
+                or op == RawPatOp.variant_op
+                or op == RawPatOp.tuple
+                or op == RawPatOp.record
+                or op == RawPatOp.anon_record => {
                 self.aggregate_pattern(id, op, lo, hi, v, t, fail, depth)!;
             },
             else => return error LlvmBackendErr.UnsupportedIirOp,
@@ -131,29 +132,29 @@ impl:patterns Writer {
         var count = lo.as(usize);
         var cursor = hi.as(usize);
         var direct = false;
-        if op == RawPatOp.VARIANT_UNIT or op == RawPatOp.VARIANT {
+        if op == RawPatOp.variant_unit or op == RawPatOp.variant_op {
             let decl = m.nominal(t).ok_or(LlvmBackendErr.VerificationFailed)!;
             let tag = self.tag_value(v, t, decl.fields.len)!;
-            let target = if op == RawPatOp.VARIANT_UNIT {
+            let target = if op == RawPatOp.variant_unit {
                 hi
             } else {
                 u.pattern_word(cursor).ok_or(LlvmBackendErr.VerificationFailed)!
             }
             self.test_pattern(self.ir.cmp(.eq, tag, self.ir.number(kind_of(tag), (target).as(u64))), fail);
-            return while op == RawPatOp.VARIANT_UNIT;
+            return while op == RawPatOp.variant_unit;
             cursor += 1usize;
             kind = m.member(t, target.as(usize))!;
-            direct = m.pool.*.tag_of(kind) != RawTermTag.RECORD;
+            direct = m.pool.*.tag_of(kind) != RawTermTag.record;
             base = self.ir.take(v, m.layout(t)!.align * 8u32, m.kind(kind)!)!;
         }
 
-        if op == RawPatOp.RECORD or op == RawPatOp.VARIANT {
+        if op == RawPatOp.record or op == RawPatOp.variant_op {
             count = u.pattern_word(cursor).ok_or(LlvmBackendErr.VerificationFailed)!.as(usize);
             cursor += 1usize;
         }
         for i in 0usize..count {
             var field = i;
-            if op == RawPatOp.ANON_RECORD {
+            if op == RawPatOp.anon_record {
                 field = u.pattern_word(cursor).ok_or(LlvmBackendErr.VerificationFailed)!.as(usize);
                 cursor += 1usize;
             }

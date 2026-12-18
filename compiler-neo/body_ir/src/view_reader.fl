@@ -101,22 +101,22 @@ impl Reader {
         let x = self.x.*;
         let y = self.y.*;
         let bits = (y'bitvec ++ x'bitvec).as(u64);
-        self.op.raw.* match {
-            1u8 if bits < 2u64 => .boolean(x == 1u32),
-            2u8 if bits <= 0x10ffffu64 and (x < 0xd800u32 or x > 0xdfffu32) => .character(x),
-            3u8..=6u8 => .float_bits { op: self.op.*, bits: bits },
-            7u8 => .signed(bits'bitvec.as(i64)),
-            8u8 => .unsigned(bits),
-            9u8 => .text(SymId.new(x)?),
-            10u8 => .symbol(SymId.new(x)?),
-            11u8 => .term(TermId.from_raw(x)?),
-            12u8 => .pending { flags: self.sub()?, spelling: SymId.new(y)? },
-            14u8 => .function(DeclId.new(x)?),
-            15u8 => .type_value(TypeRef.with_env(TermId.from_raw(x)?, RuntimeEnvId.new(y)?)),
-            16u8 => .comptime_value(TypeRef.with_env(TermId.from_raw(x)?, RuntimeEnvId.new(y)?)),
-            17u8 => .staged_value(TypeRef.with_env(TermId.from_raw(x)?, RuntimeEnvId.new(y)?)),
-            18u8 => .present(self.expr(x)?),
-            19u8 => .absent,
+        self.op.* match {
+            .lit_bool if bits < 2u64 => .boolean(x == 1u32),
+            .lit_char if bits <= 0x10ffffu64 and (x < 0xd800u32 or x > 0xdfffu32) => .character(x),
+            .lit_f16 or .lit_bf16 or .lit_f32 or .lit_f64 => .float_bits { op: self.op.*, bits: bits },
+            .lit_i64 => .signed(bits'bitvec.as(i64)),
+            .lit_u64 => .unsigned(bits),
+            .lit_str => .text(SymId.new(x)?),
+            .lit_sym => .symbol(SymId.new(x)?),
+            .lit_term => .term(TermId.from_raw(x)?),
+            .lit_pending_num => .pending { flags: self.sub()?, spelling: SymId.new(y)? },
+            .function => .function(DeclId.new(x)?),
+            .type_value => .type_value(TypeRef.with_env(TermId.from_raw(x)?, RuntimeEnvId.new(y)?)),
+            .comptime_value => .comptime_value(TypeRef.with_env(TermId.from_raw(x)?, RuntimeEnvId.new(y)?)),
+            .staged_value => .staged_value(TypeRef.with_env(TermId.from_raw(x)?, RuntimeEnvId.new(y)?)),
+            .optional_present => .present(self.expr(x)?),
+            .optional_absent => .absent,
             _ => null,
         }
     }
@@ -126,9 +126,9 @@ impl Reader {
     fn local_write(*self) -> ?LocalWriteExpr {
         let x = self.x.*;
         let y = self.y.*;
-        self.op.raw.* match {
-            28u8 => .bind { local: self.local(x)?, value: self.expr(y)? },
-            29u8 => {
+        self.op.* match {
+            .let_op => .bind { local: self.local(x)?, value: self.expr(y)? },
+            .let_pattern => {
                 let g = self.word(1usize)?;
                 let other = self.word(2usize)?;
                 return null while g != u32.MAX and self.expr(g).is_none();
@@ -141,8 +141,8 @@ impl Reader {
                 }
             },
 
-            30u8 => .assign { local: self.local(x)?, value: self.expr(y)? },
-            31u8 =>
+            .assign_local => .assign { local: self.local(x)?, value: self.expr(y)? },
+            .assign_place =>
                 .place {
                     local: self.local(self.word(0usize)?)?,
                     fields: self.span(2usize, 2usize * self.count(1usize)?)?,
@@ -156,7 +156,7 @@ impl Reader {
     fn capture(*self) -> ?CaptureExpr {
         return null while self.x.* == u32.MAX;
         let key = CaptureIdx { index: self.x.* }
-        return .load(key) while self.op.raw.* == 156u8;
+        return .load(key) while (self.op.* matches .capture_read);
         .store { capture: key, value: self.expr(self.y.*)? }
     }
 
@@ -164,8 +164,8 @@ impl Reader {
         let x = self.x.*;
         let y = self.y.*;
         let op = self.op.*;
-        op.raw match {
-            26u8 or 27u8 => {
+        op match {
+            .block or .call_prep => {
                 return null while x != u32.MAX and self.expr(x).is_none();
                 .block {
                     op: op,
@@ -174,13 +174,13 @@ impl Reader {
                 }
             },
 
-            32u8 => {
+            .if_op => {
                 let no = self.word(1usize)?;
                 return null while no != u32.MAX and self.expr(no).is_none();
                 .branch { condition: self.expr(x)?, yes: self.expr(self.word(0usize)?)?, no: self.expr(no) }
             },
 
-            33u8 => {
+            .match_op => {
                 let p = MatchPlanIdx.new(self.word(0usize)?)?;
                 return null while p.index() >= self.plans.*;
 
@@ -188,8 +188,8 @@ impl Reader {
                 .select_arm { scrutinee: self.expr(x)?, plan: p, arms: arms }
             },
 
-            34u8 => .cycle { label: self.local(x)?, body: self.expr(y)? },
-            35u8 => {
+            .loop_op => .cycle { label: self.local(x)?, body: self.expr(y)? },
+            .break_op => {
                 var value: ?ExprId = null;
 
                 if y != 0u32 {
@@ -198,13 +198,13 @@ impl Reader {
                 .leave { label: self.local(x)?, value: value }
             },
 
-            36u8 => .repeat(self.local(x)?),
-            37u8 => {
+            .continue_op => .repeat(self.local(x)?),
+            .return_op => {
                 return null while x != u32.MAX and self.expr(x).is_none();
                 .ret(self.expr(x))
             },
 
-            38u8 or 39u8 or 166u8 => .scope { op: op, child: self.expr(x)? },
+            .discard_op or .unsafe_scope or .inline_control => .scope { op: op, child: self.expr(x)? },
             _ => null,
         }
     }

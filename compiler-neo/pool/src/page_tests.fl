@@ -20,7 +20,7 @@ test paged_lane_allocates_only_active_storage_and_keeps_payloads_whole {
         std.panic.assert_eq(lane.rows.table.capacity(), 0usize);
         std.panic.assert_eq(lane.extra.table.capacity(), 0usize);
     }
-    let first = pool.alloc_term(RawTermTag.NOMINAL_NULLARY, 87u32).unwrap();
+    let first = pool.alloc_term(RawTermTag.nominal_nullary, 87u32).unwrap();
     std.panic.assert_eq(first.local_idx(), 64u32);
     let lane = pool.lanes.get_ref(0usize).unwrap();
     std.panic.assert_eq(lane.rows.read(0usize).capacity(), 1usize);
@@ -36,7 +36,7 @@ test paged_lane_allocates_only_active_storage_and_keeps_payloads_whole {
         for _ in 0usize..count {
             data.push(TermId.TY_I16.raw_u32());
         }
-        let id = pool.intern(RawTermTag.NORMAL_FORM_TYPE, 0u32, data.as_slice()).unwrap();
+        let id = pool.intern(RawTermTag.normal_form_type, 0u32, data.as_slice()).unwrap();
         ids.push(id);
     }
     for i in 0usize..counts.len() {
@@ -67,11 +67,11 @@ impl Task for LaneJob {
             let head = self.group * 257u32 + i;
             let payload = [head, 2u32, TermId.TY_U8.raw_u32(), TermId.TY_U64.raw_u32()];
             let own =
-                self.target.intern(RawTermTag.NORMAL_FORM_TYPE, 0u32, payload.as_slice(), .local = local);
+                self.target.intern(RawTermTag.normal_form_type, 0u32, payload.as_slice(), .local = local);
             std.panic.assert_eq(self.target.extra_word(own, 0usize), head);
             let limit = self.target.lane_len(7u8);
             let last = TermId.pack(7u8, (limit - 1usize).as(u32)).unwrap();
-            std.panic.assert_eq(self.target.tag_of(last), RawTermTag.NORMAL_FORM_TYPE);
+            std.panic.assert_eq(self.target.tag_of(last), RawTermTag.normal_form_type);
             std.panic.assert_eq(self.target.extra_word(last, 1usize), 2u32);
             std.panic.assert_eq(self.target.extra_word(last, 2usize), TermId.TY_U8.raw_u32());
             std.panic.assert_eq(self.target.extra_word(last, 3usize), TermId.TY_U64.raw_u32());
@@ -97,7 +97,7 @@ test readers_observe_complete_rows_during_shared_lane_growth {
         let id = TermId.pack(7u8, i.as(u32)).unwrap();
         let head = pool.extra_word(id, 0usize).unwrap();
         let payload = [head, 2u32, TermId.TY_U8.raw_u32(), TermId.TY_U64.raw_u32()];
-        std.panic.assert_eq(pool.intern(RawTermTag.NORMAL_FORM_TYPE, 0u32, payload.as_slice()), id);
+        std.panic.assert_eq(pool.intern(RawTermTag.normal_form_type, 0u32, payload.as_slice()), id);
     }
     std.panic.assert_eq(pool.local_term_count(), 64usize);
 }
@@ -113,13 +113,13 @@ impl Task for MountJob {
     fn run(self, worker: usize) -> Control {
         let pool = self.target;
         let symbol = SymId.new(18u32).unwrap();
-        let tag = RawTermTag.VAL_SYMBOL;
+        let tag = RawTermTag.val_symbol;
         let fields = [1u32, symbol.raw_u32(), TermId.TY_I32.raw_u32()];
 
         if self.lane < 128u8 {
             let local = PoolLocal.new(self.lane).unwrap();
             for _ in 0usize..64usize {
-                let record = pool.intern(RawTermTag.RECORD, 0u32, fields.as_slice(), .local = local);
+                let record = pool.intern(RawTermTag.record, 0u32, fields.as_slice(), .local = local);
                 std.panic.assert_eq(pool.extra_word(record, 1usize), symbol.raw_u32());
 
                 let value = pool.alloc_term(tag, symbol.raw_u32());
@@ -152,7 +152,7 @@ impl Task for MountJob {
             .panic
             .assert_eq(
                 pool.mapped_term(self.lane, 65u32),
-                pool.intern(RawTermTag.RECORD, 0u32, fields.as_slice()),
+                pool.intern(RawTermTag.record, 0u32, fields.as_slice()),
             );
         Control.proceed
     }

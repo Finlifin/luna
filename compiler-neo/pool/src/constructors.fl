@@ -24,11 +24,11 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
     -- A pointer to a dynamic interface is a data/table aggregate.
     -- Only direct pointers have the single address ABI and LLVM attributes.
     pub fn is_thin_pointer(*self, id: TermId) -> bool {
-        return false while not self.contains(id) or self.tag_of(id) != RawTermTag.POINTER;
+        return false while not self.contains(id) or self.tag_of(id) != RawTermTag.pointer;
         let child? = TermId.from_raw(self.data_of(id)) else { return false; }
         return false while not self.contains(child);
         let tag = self.tag_of(child);
-        tag != RawTermTag.TRAIT_OBJECT_NULLARY and tag != RawTermTag.TRAIT_OBJECT
+        tag != RawTermTag.trait_object_nullary and tag != RawTermTag.trait_object
     }
 
     pub fn integer_type(*self, width: u16, signed: bool) -> !DecideAllocErr(alloc) ?TermId {
@@ -38,11 +38,11 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
             return native;
         }
         let payload = signed.select(131072u32, 65536u32) + width.as(u32);
-        self.alloc_term(RawTermTag.PRIMITIVE, payload)!
+        self.alloc_term(RawTermTag.primitive, payload)!
     }
 
     pub fn integer_shape(*self, id: TermId) -> ?IntegerShape {
-        return null while not self.contains(id) or self.tag_of(id) != RawTermTag.PRIMITIVE;
+        return null while not self.contains(id) or self.tag_of(id) != RawTermTag.primitive;
         let word = self.data_of(id);
         if word >= 14u32 and word <= 23u32 {
             let widths = [8u16, 16u16, 32u16, 64u16, 128u16];
@@ -54,13 +54,13 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
     -- Only the bare function carries an ABI tail. Wrappers retain the
     -- same signature when peeling qualifiers for an indirect call.
     pub fn function_abi(*self, sig: TermId) -> ?SymId {
-        return null while self.tag_of(sig) != RawTermTag.FUNCTION;
+        return null while self.tag_of(sig) != RawTermTag.function;
         let n = self.extra_word(sig, 1usize)?.as(usize);
         SymId.new(self.extra_word(sig, 2usize + n + (n + 15usize) / 16usize)?)
     }
 
     pub fn variadic_arity(*self, sig: TermId) -> ?u32 {
-        return null while self.tag_of(sig) != RawTermTag.FUNCTION;
+        return null while self.tag_of(sig) != RawTermTag.function;
         let n = self.extra_word(sig, 1usize)?.as(usize);
         return null while self.extra_word(sig, 3usize + n + (n + 15usize) / 16usize) != 1u32;
         n.as(u32)
@@ -68,16 +68,48 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
 
     pub fn sort(*self, id: TermId) -> Sort {
         let tag = self.tag_of(id);
-        tag.raw match {
-            16u8 or 24u8 or 25u8 or 29u8 or 31u8 or 40u8 or 45u8..=57u8 or 59u8..=71u8 => .comptime_val,
-            17u8 or 41u8..=43u8 => .runtime_val,
-            33u8 =>
+        tag match {
+            .normal_form_value
+            or .closure_context_value
+            or .error_row
+            or .effect_row
+            or .associated_value
+            or .rigid_value
+            or .val_unit
+            or .val_bool
+            or .val_char
+            or .val_f16
+            or .val_bf16
+            or .val_f32
+            or .val_f64
+            or .val_int
+            or .val_int_big
+            or .val_decimal
+            or .val_bitvec
+            or .val_str
+            or .val_symbol
+            or .val_record
+            or .val_nominal
+            or .val_list_concat
+            or .val_opt_none
+            or .val_opt_some
+            or .val_err_success
+            or .val_err_label
+            or .val_fn_nullary
+            or .val_fn
+            or .val_method
+            or .val_closure_snap
+            or .val_closure
+            or .val_store_handle => .comptime_val,
+            .normal_form_runtime or .rigid_runtime or .runtime_global or .runtime_field => .runtime_val,
+            .comptime_call =>
                 if self.extra_word(id, 1usize) == TermId.TY_TYPE.raw_u32() { .ty } else { .comptime_val },
-            36u8 => decoded_sort(self.data_of(id) / 65536u32),
-            37u8 or 38u8 => {
+            .hole => decoded_sort(self.data_of(id) / 65536u32),
+            .bound or .bound_large => {
                 let (_, _, code) = self.bound_parts(id);
                 decoded_sort(code)
             },
+
             _ => .ty,
         }
     }
@@ -99,7 +131,6 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         words: Slice<u32>,
         .local: PoolLocal = PoolLocal { lane: 0u8 },
     ) -> ![AllocErr, PoolErr] TermId {
-        return error PoolErr.InvalidTerm while not tag.valid();
         return error PoolErr.InvalidLane while local.lane_id() >= 128u8;
         return error PoolErr.InvalidPayload while not valid_shape(
             tag,
@@ -126,7 +157,7 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
                 return error PoolErr.InvalidReference while DeclId.new(raw).is_none();
             }
         }
-        return error PoolErr.InvalidPayload while tag == RawTermTag.EFFECT_QUALIFIED
+        return error PoolErr.InvalidPayload while tag == RawTermTag.effect_qualified
             and (cursor.next_op != words.len() or cursor.second != ops);
         self.insert_term(tag, data, words, local)
     }
@@ -148,7 +179,7 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         words.try_push(0u32)!;
 
         var core = result;
-        while self.tag_of(core) == RawTermTag.ERROR_QUALIFIED {
+        while self.tag_of(core) == RawTermTag.error_qualified {
             for i in 2usize..self.extra_slice(core).len_usize() {
                 words.try_push(self.extra_word(core, i).unwrap())!;
             }
@@ -194,7 +225,7 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
 
         words.truncate(end);
         words.set(1usize, (end - 2usize).as(u32));
-        self.try_intern(RawTermTag.ERROR_QUALIFIED, 0u32, words.as_slice())
+        self.try_intern(RawTermTag.error_qualified, 0u32, words.as_slice())
     }
 
     pub fn error_result(*self, result: TermId, errors: Slice<TermId>) -> !DecideAllocErr(alloc) TermId {
@@ -210,7 +241,7 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         for i in 0usize..args.len() {
             words.try_push(args[i].*.raw_u32())!;
         }
-        self.try_intern(RawTermTag.EFFECT_QUALIFIED, 0u32, words.as_slice())
+        self.try_intern(RawTermTag.effect_qualified, 0u32, words.as_slice())
     }
 
     pub fn effect_result(

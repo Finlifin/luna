@@ -96,35 +96,35 @@ impl:types Lower {
             for _ in 0usize..128usize {
                 let tag = fc.pool.tag_of(t);
 
-                if tag == RawTermTag.FUNCTION {
+                if tag == RawTermTag.function {
                     ty = TypeRef.with_env(first(fc.pool, t)!, formal);
                     break;
                 }
 
-                if tag == RawTermTag.NF_FUNCTION_COLLECTED {
+                if tag == RawTermTag.nf_function_collected {
                     t = first(fc.pool, t)!;
                     continue;
                 }
 
-                break while tag != RawTermTag.PURE_FUNCTION
-                    and tag != RawTermTag.UNSAFE_FUNCTION
-                    and tag != RawTermTag.COMPTIME_FUNCTION
-                    and tag != RawTermTag.NF_FUNCTION;
+                break while tag != RawTermTag.pure_function
+                    and tag != RawTermTag.unsafe_function
+                    and tag != RawTermTag.comptime_function
+                    and tag != RawTermTag.nf_function;
                 t = TermId.from_raw(fc.pool.data_of(t)).ok_or(IirVerifyErr.MalformedTypeRef)!;
             }
         }
 
         for _ in 0usize..128usize {
             let tag = fc.pool.tag_of(ty.core);
-            break while tag != RawTermTag.ERROR_QUALIFIED
-                and tag != RawTermTag.EFFECT_QUALIFIED
-                and tag != RawTermTag.REACHABILITY_QUALIFIED;
+            break while tag != RawTermTag.error_qualified
+                and tag != RawTermTag.effect_qualified
+                and tag != RawTermTag.refinement;
             ty = TypeRef.with_env(first(fc.pool, ty.core)!, ty.env);
         }
 
         let selected = self.specialize(ty)!;
         var base = selected.core;
-        while fc.pool.tag_of(base) == RawTermTag.ERROR_QUALIFIED {
+        while fc.pool.tag_of(base) == RawTermTag.error_qualified {
             base = first(fc.pool, base)!;
         }
 

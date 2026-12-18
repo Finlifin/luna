@@ -86,12 +86,12 @@ impl Task for PlanJob {
 fn method_key(reverse: bool, child: TermId) -> Digest256 {
     var pool = SemanticPool<>.new();
     if reverse {
-        let _ = pool.alloc_term(RawTermTag.POINTER, TermId.TY_U8.raw_u32());
+        let _ = pool.alloc_term(RawTermTag.pointer, TermId.TY_U8.raw_u32());
     }
 
-    let subject = pool.alloc_term(RawTermTag.POINTER, child.raw_u32());
+    let subject = pool.alloc_term(RawTermTag.pointer, child.raw_u32());
     let words = [child.raw_u32(), 1u32, subject.raw_u32(), 2u32];
-    let sig = pool.intern(RawTermTag.FUNCTION, 0u32, words.as_slice());
+    let sig = pool.intern(RawTermTag.function, 0u32, words.as_slice());
     var strings = StringPool<>.new();
     var info = CodegenInfo {
         strings: strings.ref,
@@ -108,7 +108,7 @@ fn method_key(reverse: bool, child: TermId) -> Digest256 {
         .push(
             CodegenMethod {
                 impl_decl: u.physical_key.decl,
-                interface_type: pool.alloc_term(RawTermTag.TRAIT_OBJECT_NULLARY, iface.raw_u32()),
+                interface_type: pool.alloc_term(RawTermTag.trait_object_nullary, iface.raw_u32()),
                 iface: iface,
                 member: null,
                 slot: 0u32,

@@ -13,7 +13,7 @@ use std.prelude.*;
 use unit.{IirInstId, RawIirOp}
 
 fn field_type(fc: *Fcu<>, owner: TypeRef, index: u32) -> ?TypeRef {
-    if fc.pool.tag_of(owner.core) == RawTermTag.RECORD {
+    if fc.pool.tag_of(owner.core) == RawTermTag.record {
         return null while index >= fc.pool.extra_word(owner.core, 0usize)?;
         let child = TermId.from_raw(fc.pool.extra_word(owner.core, 2usize + index.as(usize) * 2usize)?)?;
 
@@ -24,7 +24,7 @@ fn field_type(fc: *Fcu<>, owner: TypeRef, index: u32) -> ?TypeRef {
     }
 
     let tag = fc.pool.tag_of(owner.core);
-    if tag == RawTermTag.NORMAL_FORM_TYPE or tag == RawTermTag.NOMINAL {
+    if (tag matches .normal_form_type or .nominal) {
         let decl = DeclId.new(fc.pool.extra_word(owner.core, 0usize)?)?;
         let meta = fc.metadata(decl)! {
             _ => return null,
@@ -32,9 +32,9 @@ fn field_type(fc: *Fcu<>, owner: TypeRef, index: u32) -> ?TypeRef {
 
         if meta.kind == .array {
             let n = TermId.from_raw(fc.pool.extra_word(owner.core, 3usize)?)?;
-            let bound = fc.pool.tag_of(n).raw match {
-                52u8 => fc.pool.data_of(n),
-                53u8 if fc.pool.extra_word(n, 0usize) == 1u32 => fc.pool.extra_word(n, 1usize)?,
+            let bound = fc.pool.tag_of(n) match {
+                .val_int => fc.pool.data_of(n),
+                .val_int_big if fc.pool.extra_word(n, 0usize) == 1u32 => fc.pool.extra_word(n, 1usize)?,
                 _ => return null,
             }
 
@@ -55,13 +55,13 @@ impl:projections Lower {
             .constant(.signed(n)) if n >= 0i64 and n < u32.MAX.as(i64) => return n.as(u32),
             .constant(.symbol(s)) => s.raw_u32(),
             .constant(.term(t)) => {
-                return pool.data_of(t) while pool.tag_of(t) == RawTermTag.VAL_INT;
-                return error IirVerifyErr.PendingComptimeType while pool.tag_of(t) != RawTermTag.VAL_SYMBOL;
+                return pool.data_of(t) while pool.tag_of(t) == RawTermTag.val_int;
+                return error IirVerifyErr.PendingComptimeType while pool.tag_of(t) != RawTermTag.val_symbol;
                 pool.data_of(t)
             },
             _ => return error IirVerifyErr.PendingComptimeType,
         }
-        return error IirVerifyErr.InvalidControlTarget while pool.tag_of(owner) != RawTermTag.RECORD;
+        return error IirVerifyErr.InvalidControlTarget while pool.tag_of(owner) != RawTermTag.record;
         let n = pool.extra_word(owner, 0usize).ok_or(IirVerifyErr.MalformedTypeRef)!;
         for i in 0usize..n.as(usize) {
             return i.as(u32) while pool.extra_word(owner, 1usize + 2usize * i) == name;
@@ -79,7 +79,7 @@ impl:projections Lower {
         let fc = self.fc.*;
         let base = self.visit(pointer)!;
         let ptr = self.out.*.ty_of(base).ok_or(IirVerifyErr.MalformedTypeRef)!.term();
-        return error IirVerifyErr.MalformedTypeRef while fc.pool.tag_of(ptr) != RawTermTag.POINTER;
+        return error IirVerifyErr.MalformedTypeRef while fc.pool.tag_of(ptr) != RawTermTag.pointer;
 
         let owner = TermId.from_raw(fc.pool.data_of(ptr)).ok_or(IirVerifyErr.MalformedTypeRef)!;
         let receiver =
@@ -92,7 +92,7 @@ impl:projections Lower {
             let tag = self.selector(v, owner)!;
             let payload = field_type(fc, receiver, tag).ok_or(IirVerifyErr.InvalidControlTarget)!;
             let index = self.selector(selector, payload.core)!;
-            let item = if fc.pool.tag_of(payload.core) == RawTermTag.RECORD {
+            let item = if fc.pool.tag_of(payload.core) == RawTermTag.record {
                 field_type(fc, payload, index).ok_or(IirVerifyErr.InvalidControlTarget)!
             } else {
                 return error IirVerifyErr.InvalidControlTarget while index != 0u32;
@@ -102,17 +102,17 @@ impl:projections Lower {
             p.word(index);
             p.word(tag);
             return error IirVerifyErr.MalformedTypeRef while fc.pool.tag_of(result_ty)
-                != RawTermTag.OPTIONAL;
+                != RawTermTag.optional;
             result_ty = TermId.from_raw(fc.pool.data_of(result_ty)).ok_or(IirVerifyErr.MalformedTypeRef)!;
             return error IirVerifyErr.MalformedTypeRef while result_ty
-                != fc.pool.alloc_term(RawTermTag.POINTER, item.core.raw_u32());
+                != fc.pool.alloc_term(RawTermTag.pointer, item.core.raw_u32());
         } else {
             let index = self.selector(selector, owner)!;
             let item = field_type(fc, receiver, index).ok_or(IirVerifyErr.InvalidControlTarget)!;
             return error IirVerifyErr.MalformedTypeRef while result_ty
-                != fc.pool.alloc_term(RawTermTag.POINTER, item.core.raw_u32());
+                != fc.pool.alloc_term(RawTermTag.pointer, item.core.raw_u32());
             p.word(index);
         }
-        self.emit(frame, RawIirOp.PTR_FIELD, p.ref)
+        self.emit(frame, RawIirOp.ptr_field, p.ref)
     }
 }

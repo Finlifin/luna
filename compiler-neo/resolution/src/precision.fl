@@ -25,7 +25,7 @@ impl Shape {
         fuel.* -= 1u32;
         let tag = pool.tag_of(id);
 
-        if tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE {
+        if (tag matches .bound or .bound_large) {
             let (d, i, _) = pool.bound_parts(id);
             if d == binders {
                 self.variable.* = level.min(self.variable.*.unwrap_or(level));
@@ -35,7 +35,7 @@ impl Shape {
             }
         }
 
-        let refine = tag == RawTermTag.REFINED and pool.extra_slice(id).len == 2u32;
+        let refine = tag == RawTermTag.refinement and pool.extra_slice(id).len == 2u32;
         let next = level + refine.select(0u32, 1u32);
         self.concrete.* = self.concrete.*.max(next);
 
@@ -44,7 +44,7 @@ impl Shape {
             return self.count(pool, sub, next, binders, fuel);
         }
 
-        let inner = binders + (tag == RawTermTag.FUNCTION).select(1u32, 0u32);
+        let inner = binders + (tag == RawTermTag.function).select(1u32, 0u32);
         let n = if refine { 1usize } else { pool.extra_slice(id).len_usize() }
         for i in 0usize..n {
             continue while not pool.extra_is_term(id, i);

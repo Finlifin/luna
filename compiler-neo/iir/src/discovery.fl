@@ -108,7 +108,7 @@ fn actual_env(
         let view = BodyExprView<.body = body> { id: id }
         let actual = view match {
             .local_read(local) => local_origin(body, local)!,
-            .memory(.unary { op, value }) if op == luna_body_ir.RawOp.ADDRESS_OF => {
+            .memory(.unary { op, value }) if op == luna_body_ir.RawOp.address_of => {
                 let base = BodyExprView<.body = body> { id: value }
                 let .local_read(local) = base else { return error MonoErr.DanglingEnvironment; }
                 let mut = local_origin(body, local)!;

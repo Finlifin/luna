@@ -26,34 +26,24 @@ impl ArgumentScope {
         return false while depth >= 128u32;
         let key = luna_body_ir.pack2(id.raw_u32(), frames);
         return true while self.seen.contains(key);
-
         let tag = pool.tag_of(id);
-        if tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE {
+        if (tag matches .bound or .bound_large) {
             let (level, _, _) = pool.bound_parts(id);
-
             return level < frames;
         }
-        return false while tag == RawTermTag.HOLE
-            or tag == RawTermTag.RIGID_RUNTIME
-            or tag == RawTermTag.RIGID_TYPE
-            or tag == RawTermTag.RIGID_VALUE;
-        return false while tag == RawTermTag.COMPTIME_CALL
-            or tag == RawTermTag.ASSOCIATED_TYPE
-            or tag == RawTermTag.ASSOCIATED_VALUE
-            or tag == RawTermTag.ASSOCIATED_TYPE_CALL;
+        return false while (tag matches .hole or .rigid_runtime or .rigid_type or .rigid_value);
+        return false while (tag
+            matches .comptime_call or .associated_type or .associated_value or .associated_type_call);
         if data_is_term(tag) {
             return false while not self
                 .closed(TermId.from_raw(pool.data_of(id)).unwrap(), frames, depth + 1u32);
         }
-
-        let inner = frames + (tag == RawTermTag.FUNCTION).select(1u32, 0u32);
+        let inner = frames + (tag == RawTermTag.function).select(1u32, 0u32);
         for i in 0usize..pool.extra_slice(id).len_usize() {
             continue while not pool.extra_is_term(id, i);
-
             let term = TermId.from_raw(pool.extra_word(id, i).unwrap()).unwrap();
             return false while not self.closed(term, inner, depth + 1u32);
         }
-
         let _ = self.seen.insert(key);
         true
     }
@@ -165,14 +155,14 @@ impl:rows Binder {
         return error ElabErr.InvalidType while pool.sort(row) != .comptime_val;
         var inner = result;
         var known = Vec<TermId>.new();
-        if pool.tag_of(result) == RawTermTag.ERROR_QUALIFIED {
+        if pool.tag_of(result) == RawTermTag.error_qualified {
             inner = TermId.from_raw(pool.extra_word(result, 0usize).unwrap()).unwrap();
             for i in 2usize..pool.extra_slice(result).len_usize() {
                 known.push(TermId.from_raw(pool.extra_word(result, i).unwrap()).unwrap());
             }
         }
         let pair = [row.raw_u32(), inner.raw_u32()];
-        let term = pool.intern(RawTermTag.DEFERRED_ERROR_RESULT, 0u32, pair.as_slice());
+        let term = pool.intern(RawTermTag.deferred_error_result, 0u32, pair.as_slice());
         return term while known.is_empty();
         pool.error_result(term, known.as_slice())
     }
@@ -231,7 +221,7 @@ impl:rows Binder {
                                 -- path of the actual borrowed input.
                                 var subject = declared;
 
-                                while fc.pool.tag_of(subject) == RawTermTag.POINTER {
+                                while fc.pool.tag_of(subject) == RawTermTag.pointer {
                                     subject =
                                         TermId
                                             .from_raw(fc.pool.data_of(subject))
@@ -267,7 +257,7 @@ impl:rows Binder {
                             infra_reflect.layout(fc, requested, op, 0u32).ok_or(ElabErr.InvalidType)!;
                         return literals
                             .wide_integer(fc, result.as(u128), false) while result > i32.MAX.as(u64);
-                        return fc.pool.alloc_term(RawTermTag.VAL_INT, result.as(u32));
+                        return fc.pool.alloc_term(RawTermTag.val_int, result.as(u32));
                     }
                 }
 
@@ -413,7 +403,7 @@ impl:rows Binder {
         for j in 0usize..args.len() {
             words.push(args.get(j).unwrap().raw_u32());
         }
-        fc.pool.intern(RawTermTag.COMPTIME_CALL, 0u32, words.as_slice())
+        fc.pool.intern(RawTermTag.comptime_call, 0u32, words.as_slice())
     }
 }
 
@@ -434,13 +424,13 @@ test rigid_error_computations_lift_known_members_into_the_outer_row {
     let core = fc.ref.decls.signature(fn_id).unwrap().term();
     let pool = fc.ref.pool;
     let result = TermId.from_raw(pool.extra_word(core, 0usize).unwrap()).unwrap();
-    std.panic.assert_eq(pool.tag_of(result), RawTermTag.ERROR_QUALIFIED);
+    std.panic.assert_eq(pool.tag_of(result), RawTermTag.error_qualified);
     let error_member = TermId.from_raw(pool.extra_word(result, 2usize).unwrap()).unwrap();
     std.panic.assert(pool.bound_parts(error_member) matches (0u32, 1u32, 0u32));
     let deferred = TermId.from_raw(pool.extra_word(result, 0usize).unwrap()).unwrap();
-    std.panic.assert_eq(pool.tag_of(deferred), RawTermTag.DEFERRED_ERROR_RESULT);
+    std.panic.assert_eq(pool.tag_of(deferred), RawTermTag.deferred_error_result);
     let call = TermId.from_raw(pool.extra_word(deferred, 0usize).unwrap()).unwrap();
-    std.panic.assert_eq(pool.tag_of(call), RawTermTag.COMPTIME_CALL);
+    std.panic.assert_eq(pool.tag_of(call), RawTermTag.comptime_call);
     std
         .panic
         .assert_eq(pool.extra_word(call, 0usize), infra_tests.find(fc.ref, input, "choices").raw_u32());
@@ -469,9 +459,9 @@ test explicit_value_domain_and_receiver_view_are_recorded_in_the_header {
     let method = infra_scopes.child_named(input, bag, fc.ref.strings.lookup("val").unwrap()).unwrap();
     let sig = fc.ref.decls.signature(method).unwrap().term();
     let result = TermId.from_raw(pool.extra_word(sig, 0usize).unwrap()).unwrap();
-    std.panic.assert_eq(pool.tag_of(result), RawTermTag.REACHABILITY_QUALIFIED);
+    std.panic.assert_eq(pool.tag_of(result), RawTermTag.refinement);
     let path = TermId.from_raw(pool.extra_word(result, 2usize).unwrap()).unwrap();
-    std.panic.assert_eq(pool.tag_of(path), RawTermTag.COMPTIME_CALL);
+    std.panic.assert_eq(pool.tag_of(path), RawTermTag.comptime_call);
     std.panic.assert_eq(pool.extra_word(path, 1usize), TermId.TY_MEMORY_VIEW.raw_u32());
     let receiver = TermId.from_raw(pool.extra_word(path, 4usize).unwrap()).unwrap();
     std.panic.assert(pool.bound_parts(receiver) matches (0u32, 0u32, 2u32));
@@ -497,7 +487,7 @@ test signature_views_follow_generic_bounds_and_supertraits {
         let sig = fc.ref.decls.signature(methods[i].*).unwrap().term();
         let result = TermId.from_raw(pool.extra_word(sig, 0usize).unwrap()).unwrap();
         let path = TermId.from_raw(pool.extra_word(result, 2usize).unwrap()).unwrap();
-        std.panic.assert_eq(pool.tag_of(path), RawTermTag.COMPTIME_CALL);
+        std.panic.assert_eq(pool.tag_of(path), RawTermTag.comptime_call);
         std.panic.assert_eq(pool.extra_word(path, 0usize), region.raw_u32());
         std.panic.assert_eq(pool.extra_word(path, 2usize), 1u32);
         let carrier = TermId.from_raw(pool.extra_word(path, 5usize).unwrap()).unwrap();

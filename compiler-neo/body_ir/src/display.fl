@@ -232,13 +232,13 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
     fn edges(*self, op: RawOp, lo: u32, hi: u32) -> !DecideAllocErr(alloc) void {
         let words = self.body.*.extra;
         let start = hi.as(usize);
-        if op == RawOp.REFLECT_UNARY and lo == RawOp.DECL_ATTRIBUTES {
+        if op == RawOp.reflect_unary and lo == RawOp.DECL_ATTRIBUTES {
             return format_into(self.line, " (declaration {})", hi);
         }
 
-        op.raw match {
-            13u8 => format_into(self.line, " (local {})", lo)!,
-            168u8 =>
+        op match {
+            .local => format_into(self.line, " (local {})", lo)!,
+            .effect_using =>
                 format_into(
                     self.line,
                     " (pool {}) (acquire {}) (release {}) (computation {})",
@@ -247,45 +247,53 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
                     words.get(start + 2usize).unwrap_or(u32.MAX),
                     lo,
                 )!,
-            18u8
-            or 21u8..=23u8
-            or 25u8
-            or 31u8
-            or 37u8..=39u8
-            or 56u8
-            or 63u8
-            or 75u8
-            or 88u8
-            or 100u8
-            or 103u8
-            or 154u8 => format_into(self.line, " (child {})", lo)!,
-            20u8
-            or 91u8
-            or 101u8
-            or 107u8
-            or 118u8..=121u8
-            or 142u8
-            or 144u8
-            or 146u8 => format_into(self.line, " (child {})", hi)!,
-            28u8 or 30u8 or 34u8 => format_into(self.line, " (local {}) (child {})", lo, hi)!,
-            32u8 => {
+            .optional_present
+            or .effect_resume
+            or .effect_computation
+            or .effect_run
+            or .effect_handle
+            or .assign_place
+            or .return_op
+            or .discard_op
+            or .unsafe_scope
+            or .closure
+            or .int_neg
+            or .float_neg
+            or .not_op
+            or .address_of
+            or .read_ptr
+            or .splice_expr => format_into(self.line, " (child {})", lo)!,
+            .error_convert
+            or .unary_conv
+            or .const_address
+            or .type_unary
+            or .reflect_unary
+            or .implicit_query
+            or .enum_structure
+            or .type_kind
+            or .build_nominal
+            or .predicate_op
+            or .mem_spec_unary => format_into(self.line, " (child {})", hi)!,
+            .let_op
+            or .assign_local
+            or .loop_op => format_into(self.line, " (local {}) (child {})", lo, hi)!,
+            .if_op => {
                 let yes = words.get(start).unwrap_or(u32.MAX);
                 let no = words.get(start + 1usize).unwrap_or(u32.MAX);
                 format_into(self.line, " (condition {}) (then {}) (else {})", lo, yes, no)!;
             },
 
-            33u8 =>
+            .match_op =>
                 format_into(
                     self.line,
                     " (scrutinee {}) (plan {})",
                     lo,
                     words.get(start).unwrap_or(u32.MAX),
                 )!,
-            26u8 or 27u8 or 40u8 or 41u8 or 155u8 => {
+            .block or .call_prep or .call or .call_simple or .call_trait_witness => {
                 when {
-                    op == RawOp.CALL_TRAIT_WITNESS => format_into(self.line, " (witness {})", lo)!,
-                    op == RawOp.CALL_SIMPLE
-                        or op == RawOp.CALL => format_into(self.line, " (callee {})", lo)!,
+                    op == RawOp.call_trait_witness => format_into(self.line, " (witness {})", lo)!,
+                    (op matches .call_simple or .call) => format_into(self.line, " (callee {})", lo)!,
                     lo != u32.MAX => format_into(self.line, " (result {})", lo)!,
                     else => {},
                 }
@@ -293,7 +301,7 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 let count = words.get(start).unwrap_or(0u32).as(usize);
                 self.line.push_str(" (children")!;
                 for j in 0usize..count {
-                    let pos = if op == RawOp.CALL {
+                    let pos = if op == RawOp.call {
                         start + 4usize + j * 2usize
                     } else {
                         start + 1usize + j
@@ -305,21 +313,49 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
 
                 self.line.push_str(")")!;
             },
-            64u8..=74u8
-            or 76u8..=87u8
-            or 89u8
-            or 90u8
-            or 92u8
-            or 93u8
-            or 104u8
-            or 111u8
-            or 117u8
-            or 127u8..=134u8
-            or 169u8
-            or 136u8
-            or 150u8
-            or 151u8
-            or 158u8 => format_into(self.line, " (children {} {})", lo, hi)!,
+            .int_add
+            or .int_sub
+            or .int_mul
+            or .int_div_trunc
+            or .int_rem_trunc
+            or .int_eq
+            or .int_ne
+            or .int_lt
+            or .int_le
+            or .int_gt
+            or .int_ge
+            or .float_add
+            or .float_sub
+            or .float_mul
+            or .float_div
+            or .float_rem
+            or .scalar_eq
+            or .template_eq
+            or .scalar_le
+            or .scalar_lt
+            or .scalar_gt
+            or .scalar_ge
+            or .bit_eq
+            or .and_op
+            or .or_op
+            or .bit_index
+            or .bit_concat
+            or .write_ptr
+            or .function_result_type
+            or .type_equal
+            or .type_list_index
+            or .list_concat
+            or .tuple_append
+            or .type_has_field
+            or .type_field_type
+            or .struct_field_type
+            or .field_ptr
+            or .field_value
+            or .field_offset_of
+            or .construct_enum
+            or .mem_effect_join
+            or .mem_separated
+            or .index => format_into(self.line, " (children {} {})", lo, hi)!,
             _ => {},
         }
     }
@@ -335,7 +371,7 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
             let ty = body.ty_of(id).unwrap();
             let op = body.op_of(id).unwrap();
             let data = body.raw_data_of(id).unwrap();
-            let lo = self.number(data'bitvec[0..32].as(u32), wire.direct(op.raw))!;
+            let lo = self.number(data'bitvec[0..32].as(u32), wire.direct(op))!;
             let upper = wire.upper(op, lo);
             let hi = self.number(data'bitvec[32..64].as(u32), upper)!;
             let span = body.spans.get(i).unwrap();
@@ -343,7 +379,7 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
             let env = self.number(ty.env.raw_u32(), .env)!;
             format_into(self.line, "({} {} (type {} {}", op.name(), i, core, env)!;
             if pool.contains(ty.core) {
-                format_into(self.line, " (tag {})", pool.tag_of(ty.core).raw)!;
+                format_into(self.line, " (tag {})", pool.tag_of(ty.core).code())!;
             }
             format_into(self.line, ") (span {} {}) (data {} {})", span.rel_start, span.rel_len, lo, hi)!;
             self.edges(op, lo, hi)!;
@@ -362,7 +398,7 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
             format_into(self.line, "({} {} (span {} {})", op.name(), i, span.rel_start, span.rel_len)!;
 
             let lo = self.number(data'bitvec[0..32].as(u32), wire.pat_direct(op))!;
-            let kind: Word = if op == RawPatOp.ERROR_RESULT { .term } else { .raw }
+            let kind: Word = if op == RawPatOp.error_result { .term } else { .raw }
             let hi = self.number(data'bitvec[32..64].as(u32), kind)!;
             format_into(self.line, " (data {} {})", lo, hi)!;
             self.flush()!;

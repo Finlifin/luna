@@ -59,7 +59,7 @@ impl MergedObject {
 
     fn apply(*self, fc: *Fcu<>, value: TermId) -> !ElabErr void {
         let pool = fc.pool;
-        return error ElabErr.InvalidType while pool.tag_of(value) != RawTermTag.VAL_RECORD;
+        return error ElabErr.InvalidType while pool.tag_of(value) != RawTermTag.val_record;
         let count = pool.extra_word(value, 0usize).ok_or(ElabErr.InvalidType)!.as(usize);
         return error ElabErr.InvalidType while pool.extra_slice(value).len_usize()
             != 1usize + 3usize * count;
@@ -77,7 +77,7 @@ impl MergedObject {
         for i in 0usize..self.types.len() {
             self.words.push(self.types.get(i).unwrap());
         }
-        fc.pool.intern(RawTermTag.VAL_RECORD, 0u32, self.words.as_slice())
+        fc.pool.intern(RawTermTag.val_record, 0u32, self.words.as_slice())
     }
 }
 
@@ -99,7 +99,7 @@ fn merged(pt: *PerThread<fc>, input: UnitInput, target: Target) -> !ElabErr Term
                 return result.ref.freeze(fc);
             }
 
-            if tag == RawTermTag.NOMINAL or tag == RawTermTag.NORMAL_FORM_TYPE {
+            if (tag matches .nominal or .normal_form_type) {
                 instance = subject;
             }
 
@@ -257,7 +257,7 @@ where
             "__flurry_pipeline_projection" => {
                 return error ElabErr.InvalidDeclaration while owner.item_tag != .fn_def
                     or owner.modifiers.is_comptime;
-                return error ElabErr.InvalidType while pool.tag_of(item) != RawTermTag.VAL_FN_NULLARY;
+                return error ElabErr.InvalidType while pool.tag_of(item) != RawTermTag.val_fn_nullary;
                 attrs.projection = DeclId.new(pool.data_of(item)).ok_or(ElabErr.InvalidType)!;
             },
 
@@ -472,7 +472,7 @@ test rooted_attribute_data_selects_packing_and_call_mode {
         let _ = done.unwrap();
     }
     std.panic.assert_eq(fc.metadata(mask).unwrap().kind, NominalKind.packed_bit);
-    let core = fc.ref.pool.alloc_term(luna_pool.RawTermTag.NOMINAL_NULLARY, mask.raw_u32());
+    let core = fc.ref.pool.alloc_term(luna_pool.RawTermTag.nominal_nullary, mask.raw_u32());
     std.panic.assert_eq(infra_reflect.layout(fc.ref, core, 3u32, u32.MAX), 2u64);
     std.panic.assert_eq(infra_reflect.layout(fc.ref, core, 0u32, u32.MAX), 1u64);
     std.panic.assert_eq(fc.metadata(invoke).unwrap().abi, fc.ref.strings.lookup("c"));
@@ -564,13 +564,13 @@ test merged_attributes_use_source_order_dynamic_type_and_decl_targets {
     let body = checked.unwrap();
     let packet = infra_tests.find(fc.ref, input, "Packet");
     let pool = fc.ref.pool;
-    let args = [pool.alloc_term(RawTermTag.NOMINAL_NULLARY, packet.raw_u32())];
+    let args = [pool.alloc_term(RawTermTag.nominal_nullary, packet.raw_u32())];
     var budget = luna_comptime.VmBudget.default_budget();
     let answer = infra_eval.eval_frozen(pt.ref, body.ref, args.as_slice(), budget.ref, .input = input)# {
         luna_base.emit_diag(_) => std.panic.panic("unexpected metadata evaluation diagnostic"),
     }
     let result = answer.unwrap();
-    std.panic.assert_eq(pool.tag_of(result), RawTermTag.VAL_RECORD);
+    std.panic.assert_eq(pool.tag_of(result), RawTermTag.val_record);
     std.panic.assert_eq(pool.extra_word(result, 0usize), 4u32);
     let keys = ["rank", "flag", "inner", "extra"];
     for i in 0usize..keys.len() {
@@ -618,7 +618,7 @@ test attribute_views_reject_runtime_and_recursive_evaluation {
     let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     var pt = PerThread<fc.ref>.new(0u8);
     infra_tests.register(input, pt.ref);
-    let target = fc.ref.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, input.decl(0usize).unwrap().raw_u32());
+    let target = fc.ref.pool.alloc_term(RawTermTag.nominal_nullary, input.decl(0usize).unwrap().raw_u32());
     let result = merged(pt.ref, input, .type_term(target));
     std.panic.assert(result matches error ElabErr.ComptimeFailed);
 }
@@ -651,11 +651,11 @@ test attribute_instances_use_the_original_normal_form_head {
         );
     let args = [TermId.TY_U32];
     let head = infra_tests.find(fc.ref, input, "Identity");
-    let nominal_marker = pool.application(RawTermTag.NORMAL_FORM_TYPE, head, args.as_slice());
+    let nominal_marker = pool.application(RawTermTag.normal_form_type, head, args.as_slice());
     let identity = merged(pt.ref, input, .type_term(nominal_marker)).unwrap();
     std.panic.assert_eq(pool.extra_word(identity, 2usize), TermId.VAL_TRUE.raw_u32());
     let wrapper = infra_tests.find(fc.ref, input, "Wrapped");
-    let ty = pool.application(RawTermTag.NOMINAL, wrapper, args.as_slice());
+    let ty = pool.application(RawTermTag.nominal, wrapper, args.as_slice());
     let metadata = merged(pt.ref, input, .type_term(ty)).unwrap();
     std.panic.assert_eq(pool.extra_word(metadata, 2usize), TermId.TY_U32.raw_u32());
     std.panic.assert_eq(pool.extra_word(metadata, 3usize), TermId.TY_TYPE.raw_u32());

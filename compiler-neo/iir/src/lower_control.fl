@@ -28,8 +28,8 @@ impl:control Lower {
                 }
 
                 p.word(result.is_some().select(1u32, 0u32));
-                p.word(op.raw.as(u32));
-                RawIirOp.BLOCK
+                p.word(op.code().as(u32));
+                RawIirOp.block
             },
 
             .branch { condition, yes, no } => {
@@ -40,19 +40,19 @@ impl:control Lower {
                     p.push(self.visit(value)!);
                 }
 
-                RawIirOp.IF_OP
+                RawIirOp.if_op
             },
             .select_arm { scrutinee, plan, arms: _ } => {
                 p.push(self.visit(scrutinee)!);
                 self.decisions(p.ref, plan)!;
-                RawIirOp.MATCH_OP
+                RawIirOp.match_op
             },
 
             .cycle { label, body } => {
                 p.word(label.raw_u32());
                 p.word(0u32);
                 p.push(self.visit(body)!);
-                RawIirOp.LOOP_OP
+                RawIirOp.loop_op
             },
 
             .leave { label, value } => {
@@ -61,11 +61,11 @@ impl:control Lower {
                     p.push(self.visit(v)!);
                 }
 
-                RawIirOp.BREAK_OP
+                RawIirOp.break_op
             },
             .repeat(label) => {
                 p.word(label.raw_u32());
-                RawIirOp.CONTINUE_OP
+                RawIirOp.continue_op
             },
 
             .ret(value) => {
@@ -73,12 +73,17 @@ impl:control Lower {
                     p.push(self.visit(v)!);
                 }
 
-                RawIirOp.RETURN_OP
+                RawIirOp.return_op
             },
             .scope { op, child } => {
-                return self.visit(child) while op == RawOp.INLINE_CONTROL;
+                return self.visit(child) while op == RawOp.inline_control;
 
-                let kind = if op == RawOp.UNSAFE_SCOPE { RawIirOp.UNSAFE_SCOPE } else { RawIirOp.DISCARD }
+                let kind = if op == RawOp.unsafe_scope {
+                    RawIirOp.unsafe_scope
+                } else {
+                    RawIirOp.discard_op
+                }
+
                 return self.unary(f, kind, child);
             },
         }
@@ -98,7 +103,7 @@ impl:control Lower {
         return label while domain == 0u32;
         let row = self.specialize(plan.scrutinee_ty)!.core;
         let pool = self.fc.*.pool;
-        return error IirVerifyErr.InvalidControlTarget while pool.tag_of(row) != RawTermTag.ERROR_QUALIFIED;
+        return error IirVerifyErr.InvalidControlTarget while pool.tag_of(row) != RawTermTag.error_qualified;
         let n = pool.extra_slice(row).len_usize();
         return error IirVerifyErr.InvalidControlTarget while n != domain.as(usize) + 1usize;
         return 0u32 while label == u32.MAX;
@@ -148,12 +153,12 @@ impl:control Lower {
 
                 for k in 0usize..part.width() {
                     let word = self.read(n.path.start_usize() + at + k)!;
-                    if part.op == RawPatOp.ERROR_RESULT and k == 3usize {
+                    if part.op == RawPatOp.error_result and k == 3usize {
                         p.word(self.error_label(word)!);
                         continue;
                     }
 
-                    if part.op == RawPatOp.THEN and k == 2usize {
+                    if part.op == RawPatOp.then_op and k == 2usize {
                         let source = ExprId.new(word).ok_or(IirVerifyErr.InvalidControlTarget)!;
                         p.word(p.inputs.len().as(u32));
                         p.push(self.visit(source)!);
@@ -168,7 +173,7 @@ impl:control Lower {
                 .bind_and_jump => {
                     let pat = n.pattern.ok_or(IirVerifyErr.InvalidControlTarget)!;
 
-                    if body.pat_op(pat) == RawPatOp.THEN {
+                    if body.pat_op(pat) == RawPatOp.then_op {
                         let source = ExprId.new(n.value.as(u32)).ok_or(IirVerifyErr.InvalidControlTarget)!;
                         p.word(p.inputs.len().as(u32));
                         p.push(self.visit(source)!);
@@ -210,7 +215,7 @@ impl:control Lower {
 
                     let domain = self.read(start - 1usize)!;
                     let pat = n.pattern.ok_or(IirVerifyErr.InvalidControlTarget)!;
-                    let errors = body.pat_op(pat) == RawPatOp.ERROR_RESULT;
+                    let errors = body.pat_op(pat) == RawPatOp.error_result;
                     p.word(implementation);
                     p.word(domain);
                     p.word(count.as(u32));
@@ -246,15 +251,15 @@ impl:control Lower {
                     slot,
                 ) =>
                     (
-                        if plan.dynamic { RawIirOp.DROP_TRAIT_OBJECT } else { RawIirOp.DROP_CALL },
+                        if plan.dynamic { RawIirOp.drop_trait_object } else { RawIirOp.drop_call },
                         slot.raw_u32(),
                         u32.MAX,
                     ),
                 .drop_field {
                     local,
                     field_idx,
-                } => (RawIirOp.DROP_CALL, local.raw_u32(), field_idx.as(u32)),
-                .drop_trait_object(slot) => (RawIirOp.DROP_TRAIT_OBJECT, slot.raw_u32(), u32.MAX),
+                } => (RawIirOp.drop_call, local.raw_u32(), field_idx.as(u32)),
+                .drop_trait_object(slot) => (RawIirOp.drop_trait_object, slot.raw_u32(), u32.MAX),
                 .drop_temporary(expr) => {
                     let value = if expr == frame.source {
                         raw
@@ -267,7 +272,7 @@ impl:control Lower {
                     }
 
                     let ordinal = value.raw_u32();
-                    (RawIirOp.DROP_CALL_PTR, ordinal, u32.MAX)
+                    (RawIirOp.drop_call_ptr, ordinal, u32.MAX)
                 },
             }
 
@@ -300,7 +305,7 @@ impl:control Lower {
         }
 
         return raw while scope.inputs.len() == 1usize;
-        self.emit(frame, RawIirOp.CLEANUP_SCOPE, scope.ref)
+        self.emit(frame, RawIirOp.cleanup_scope, scope.ref)
     }
 }
 
@@ -325,16 +330,16 @@ test error_switch_uses_the_row_abi_not_term_indices {
             )
             .unwrap();
     let read = b.local_read(local).unwrap();
-    let wild = b.push_pattern(RawPatOp.WILD, 0u64);
+    let wild = b.push_pattern(RawPatOp.wild, 0u64);
     let failed =
         b
             .push_pattern(
-                RawPatOp.ERROR_RESULT,
+                RawPatOp.error_result,
                 luna_body_ir.pack2(wild.raw_u32(), labels[0usize].*.raw_u32()),
             );
-    let success = b.push_pattern(RawPatOp.ERROR_RESULT, luna_body_ir.pack2(wild.raw_u32(), u32.MAX));
-    let x = b.push_expr(RawOp.LIT_I64, 3u64, t);
-    let y = b.push_expr(RawOp.LIT_I64, 5u64, t);
+    let success = b.push_pattern(RawPatOp.error_result, luna_body_ir.pack2(wild.raw_u32(), u32.MAX));
+    let x = b.push_expr(RawOp.lit_i64, 3u64, t);
+    let y = b.push_expr(RawOp.lit_i64, 5u64, t);
     let arms =
         [
             luna_body_ir.MatchArm { pattern: failed, body: x },

@@ -84,39 +84,43 @@ fn emit_word(
     }
 }
 
-fn direct(op: u8) -> Word {
+fn direct(op: RawOp) -> Word {
     op match {
-        9u8 or 10u8 => .symbol,
-        11u8 or 15u8..=17u8 => .term,
-        14u8
-        or 48u8
-        or 51u8
-        or 52u8
-        or 57u8..=61u8
-        or 101u8
-        or 102u8
-        or 108u8
-        or 112u8
-        or 114u8
-        or 115u8
-        or 143u8 => .decl,
+        .lit_str or .lit_sym => .symbol,
+        .lit_term or .type_value or .comptime_value or .staged_value => .term,
+        .function
+        or .record
+        or .variant_unit
+        or .variant_op
+        or .function_instance
+        or .trait_method
+        or .associated_value
+        or .comptime_fn_instance
+        or .planned_fn_instance
+        or .const_address
+        or .static_address
+        or .trait_object_type
+        or .nominal_type
+        or .check_type_alias
+        or .normal_form_type
+        or .publish_local_def => .decl,
         _ => .raw,
     }
 }
 
 fn upper(op: RawOp, low: u32) -> Word {
     when {
-        op.raw >= 15u8 and op.raw <= 17u8 => .env,
-        op == RawOp.LIT_PENDING_NUM or op == RawOp.NAMED_FIELD => .symbol,
-        op == RawOp.REFLECT_UNARY and low == RawOp.DECL_ATTRIBUTES => .decl,
+        op matches .type_value or .comptime_value or .staged_value => .env,
+        (op matches .lit_pending_num or .named_field) => .symbol,
+        op == RawOp.reflect_unary and low == RawOp.DECL_ATTRIBUTES => .decl,
         else => .raw,
     }
 }
 
 fn pat_direct(op: RawPatOp) -> Word {
-    op.raw match {
-        8u8 => .term,
-        10u8..=12u8 or 16u8 or 17u8 => .decl,
+    op match {
+        .lit_term => .term,
+        .variant_unit or .variant_op or .record or .nominal_type or .normal_form => .decl,
         _ => .raw,
     }
 }
@@ -312,7 +316,7 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
             if
                 d.kind == DecisionKind.test_literal
                     and d.pattern.is_some()
-                    and self.pat_op(d.pattern.unwrap()) == RawPatOp.LIT_PENDING
+                    and self.pat_op(d.pattern.unwrap()) == RawPatOp.lit_pending
             {
                 emit_word(out, high, .symbol)!;
             } else {
@@ -349,14 +353,14 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
         let p = self.pat_count();
 
         for i in 0usize..n {
-            out.put(self.hot.col_get(.op, i).unwrap().raw.as(u32))!;
+            out.put(self.hot.col_get(.op, i).unwrap().code().as(u32))!;
         }
 
         for i in 0usize..n {
             let op = self.hot.col_get(.op, i).unwrap();
             let data = self.hot.col_get(.data, i).unwrap();
             let low = data'bitvec[0..32].as(u32);
-            emit_word(out, low, direct(op.raw))!;
+            emit_word(out, low, direct(op))!;
             emit_word(out, data'bitvec[32..64].as(u32), upper(op, low))!;
         }
 
@@ -384,7 +388,7 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
         }
 
         for i in 0usize..p {
-            out.put(self.patterns.hot.col_get(.op, i).unwrap().raw.as(u32))!;
+            out.put(self.patterns.hot.col_get(.op, i).unwrap().code().as(u32))!;
         }
 
         for i in 0usize..p {
@@ -394,8 +398,8 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
 
             let high = data'bitvec[32..64].as(u32);
             when {
-                op == RawPatOp.ERROR_RESULT and high != u32.MAX => emit_word(out, high, .term)!,
-                op == RawPatOp.LIT_PENDING => emit_word(out, high, .symbol)!,
+                op == RawPatOp.error_result and high != u32.MAX => emit_word(out, high, .term)!,
+                op == RawPatOp.lit_pending => emit_word(out, high, .symbol)!,
                 else => out.put(high)!,
             }
         }

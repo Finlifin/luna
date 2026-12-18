@@ -42,7 +42,7 @@ impl:type_app Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         if self.phase() != .comptime_phase or not (self.computed_input(id, 0u32)!) {
             let term = self.type_at(id)!;
 
-            return self.emit(n, RawOp.TYPE_VALUE, term.raw_u32().as(u64), result);
+            return self.emit(n, RawOp.type_value, term.raw_u32().as(u64), result);
         }
         let head = self.child(n, 0usize)!;
         let name = self.node(head).name.ok_or(ElabErr.InvalidCall)!;
@@ -119,7 +119,7 @@ impl:type_app Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             words.push(.expr(slots.get(i).unwrap().ok_or(ElabErr.InvalidCall)!));
         }
 
-        let op = if nominal { RawOp.NOMINAL_TYPE } else { RawOp.NORMAL_FORM_TYPE }
+        let op = if nominal { RawOp.nominal_type } else { RawOp.normal_form_type }
         let expr = self.packet(n, op, .decl(decl), words.as_slice(), result)!;
         self.finish_steps(n, steps.as_slice(), expr)
     }

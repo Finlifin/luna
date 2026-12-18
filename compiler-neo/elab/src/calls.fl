@@ -180,7 +180,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     ) -> !ElabErr TermId {
         self.unit.*.budgets.spend(1u64)!;
         let tag = fc.pool.tag_of(t);
-        if tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE {
+        if (tag matches .bound or .bound_large) {
             let (level, index, sort) = fc.pool.bound_parts(t);
             return t while level < depth;
 
@@ -219,7 +219,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
             return fc.pool.alloc_term(tag, sub.raw_u32());
         }
-        let next = if tag == RawTermTag.FUNCTION { depth + 1u32 } else { depth }
+        let next = if tag == RawTermTag.function { depth + 1u32 } else { depth }
         var words = Vec<u32>.new();
         var changed = false;
 
@@ -253,7 +253,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn value_positions(*self, t: TermId, first: usize, depth: u32, used: *Vec<bool>) -> !ElabErr void {
         self.unit.*.budgets.spend(1u64)!;
         let tag = fc.pool.tag_of(t);
-        if tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE {
+        if (tag matches .bound or .bound_large) {
             let (level, index, sort) = fc.pool.bound_parts(t);
             return while sort != 1u32 or level != depth or index.as(usize) < first;
             let at = index.as(usize) - first;
@@ -265,7 +265,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         if data_is_term(tag) {
             return self.value_positions(TermId.from_raw(fc.pool.data_of(t)).unwrap(), first, depth, used);
         }
-        let next = depth + (tag == RawTermTag.FUNCTION).select(1u32, 0u32);
+        let next = depth + (tag == RawTermTag.function).select(1u32, 0u32);
         for i in 0usize..fc.pool.extra_slice(t).len_usize() {
             continue while not fc.pool.extra_is_term(t, i);
             let child = TermId.from_raw(fc.pool.extra_word(t, i).unwrap()).unwrap();
@@ -384,7 +384,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             words.push(raw);
         }
         return sig while not changed;
-        fc.pool.intern(RawTermTag.FUNCTION, 0u32, words.as_slice())
+        fc.pool.intern(RawTermTag.function, 0u32, words.as_slice())
     }
 
     -- Inspect the result before inferring from context, then walk the
@@ -393,12 +393,10 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn type_calls(*self, term: TermId, depth: u32, probe: bool) -> !ElabErr ?TermId {
         let pool = fc.pool;
         let tag = pool.tag_of(term);
-        return null while tag == RawTermTag.PRIMITIVE
-            or tag == RawTermTag.FUNCTION
-            or pool.sort(term) != .ty;
+        return null while (tag matches .primitive or .function) or pool.sort(term) != .ty;
         return error ElabErr.BudgetExhausted while depth >= 128u32;
         self.unit.*.budgets.spend(1u64)!;
-        return term while probe and tag == RawTermTag.COMPTIME_CALL;
+        return term while probe and tag == RawTermTag.comptime_call;
 
         if data_is_term(tag) {
             let raw = pool.data_of(term);
@@ -430,7 +428,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             words.set(i, changed.raw_u32());
         }
         let updated = if words.is_empty() { term } else { pool.intern(tag, 0u32, words.as_slice()) }
-        return self.invoke_type(updated)! while tag == RawTermTag.COMPTIME_CALL;
+        return self.invoke_type(updated)! while tag == RawTermTag.comptime_call;
         return null while term == updated;
         updated
     }
@@ -510,7 +508,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn apply_type(*self, formal: TermId, metas: Slice<InferTermId>, env: RuntimeEnvId) -> ?TypeRef {
         return ty(formal) while metas.is_empty() and env == RuntimeEnvId.EMPTY;
         let head = fc.pool.tag_of(formal);
-        if head == RawTermTag.BOUND or head == RawTermTag.BOUND_LARGE {
+        if head == RawTermTag.bound or head == RawTermTag.bound_large {
             let (level, index, _) = fc.pool.bound_parts(formal);
             if level == 0u32 and index.as(usize) < metas.len() {
                 return self
@@ -720,7 +718,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             data.push(.expr(delivery[i].*));
         }
 
-        let op = if witnessed { RawOp.CALL_TRAIT_WITNESS } else { RawOp.CALL }
+        let op = if witnessed { RawOp.call_trait_witness } else { RawOp.call }
         let head = if invoke.witness is slot? do {
             BodyOperand.witness(slot)
         } else {
@@ -792,7 +790,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
             words.push(.ty(actual));
         }
-        self.packet(n, RawOp.FUNCTION_INSTANCE, .decl(decl), words.as_slice(), self.value_type(callee))
+        self.packet(n, RawOp.function_instance, .decl(decl), words.as_slice(), self.value_type(callee))
     }
 
     fn call(*self, n: HirNode, want: ?TypeRef, trailing: ?HirNodeId) -> !ElabErr ExprId {
@@ -1018,7 +1016,7 @@ test witness_arguments_retain_quote_delivery_and_reference_flags {
     std.panic.assert(call.indexed and not call.runtime.is_empty());
     std.panic.assert_eq(call.environments.len, 1u32);
     let value = ExprId.new(body.extra_slice()[call.environments.start_usize()].*).unwrap();
-    std.panic.assert_eq(body.op_of(value), RawOp.ADDRESS_OF);
+    std.panic.assert_eq(body.op_of(value), RawOp.address_of);
     let ref_body =
         expr_tests
             .program(
@@ -1068,13 +1066,13 @@ test parentheses_preserve_field_invocation_over_a_same_named_method {
         "struct Ops { step: fn(u32) -> u32, } impl Ops { fn step(self, n:bool) -> bool { n } } fn "
         "invoke(o:Ops) -> bool { o.step(true) }";
     let f = expr_tests.program(field, code.ref).unwrap();
-    std.panic.assert(expr_tests.contains(f.ref, RawOp.FIELD));
+    std.panic.assert(expr_tests.contains(f.ref, RawOp.field));
     let m = expr_tests.program(method, code.ref).unwrap();
-    std.panic.assert(not expr_tests.contains(m.ref, RawOp.FIELD));
+    std.panic.assert(not expr_tests.contains(m.ref, RawOp.field));
     let staged =
         "struct Ops { step: comptime fn(u32) -> u32, } comptime fn invoke(o:Ops) -> u32 { (o.step)(7u32) }";
     let ct = expr_tests.program(staged, code.ref).unwrap();
-    std.panic.assert(expr_tests.contains(ct.ref, RawOp.FIELD));
+    std.panic.assert(expr_tests.contains(ct.ref, RawOp.field));
 }
 
 test dependent_function_values_consume_their_own_binder {
@@ -1106,7 +1104,7 @@ test nullary_members_keep_the_callers_rigid_type_arguments {
         "struct Cell where T {} impl Cell<T> where T { fn new() -> Cell<T> { Cell<T> {} } } fn run() "
         "-> Cell<T> where T { Cell<T>.new() }";
     let made = expr_tests.program(inherent, code.ref).unwrap();
-    std.panic.assert(expr_tests.contains(made.ref, RawOp.CALL_SIMPLE));
+    std.panic.assert(expr_tests.contains(made.ref, RawOp.call_simple));
 }
 
 test dependent_results_substitute_value_positions_and_keep_their_identity {

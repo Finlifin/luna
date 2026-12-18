@@ -59,8 +59,8 @@ impl:compound Reader {
     fn call(*self) -> ?CallExpr {
         let x = self.x.*;
         let y = self.y.*;
-        self.op.raw.* match {
-            40u8 => {
+        self.op.* match {
+            .call => {
                 let n = self.count(0usize)?;
                 let env = self.count(1usize)?;
                 let start = 3usize + 2usize * n;
@@ -72,8 +72,9 @@ impl:compound Reader {
                 }
             },
 
-            41u8 => .simple { callee: self.expr(x)?, arguments: self.series(1usize, self.count(0usize)?)? },
-            42u8 => {
+            .call_simple =>
+                .simple { callee: self.expr(x)?, arguments: self.series(1usize, self.count(0usize)?)? },
+            .intrinsic_op => {
                 let flag: ?u32 = if x == u32.MAX { null } else { x }
                 CallExpr.intrinsic {
                     family: DeclId.new(self.word(0usize)?)?,
@@ -83,7 +84,7 @@ impl:compound Reader {
                 }
             },
 
-            43u8 => {
+            .dyn_cast => {
                 let n = self.count(5usize)?;
                 let evidence = self.word(1usize)?;
                 return null while evidence == 0u32;
@@ -101,7 +102,7 @@ impl:compound Reader {
                 }
             },
 
-            44u8 => {
+            .dyn_call => {
                 let n = self.count(4usize)?;
                 .dyn_call {
                     receiver: self.expr(x)?,
@@ -113,7 +114,7 @@ impl:compound Reader {
                 }
             },
 
-            57u8 => {
+            .function_instance => {
                 let n = self.count(0usize)?;
                 let env = RuntimeEnvId.new(self.word(1usize)?)?;
                 let types = self.span(2usize, 2usize * n)?;
@@ -124,8 +125,8 @@ impl:compound Reader {
                 .function { decl: DeclId.new(x)?, arguments: InstanceArgs { types: types, runtime: env } }
             },
 
-            58u8 or 59u8 => {
-                let method = self.op.raw.* == 58u8;
+            .trait_method or .associated_value => {
+                let method = (self.op.* matches .trait_method);
                 let offset = if method { 5usize } else { 4usize }
                 let n = self.count(1usize)?;
                 let args = self.span(offset, 2usize * n)?;
@@ -144,7 +145,7 @@ impl:compound Reader {
                 }
             },
 
-            60u8 => {
+            .comptime_fn_instance => {
                 let before = self.count(0usize)?;
                 let n = self.count(1usize)?;
                 .comptime_call {
@@ -155,7 +156,7 @@ impl:compound Reader {
                 }
             },
 
-            61u8 =>
+            .planned_fn_instance =>
                 .planned {
                     decl: DeclId.new(x)?,
                     has_plan: self.word(0usize)? != 0u32,
@@ -171,8 +172,8 @@ impl:compound Reader {
         return .convert {
             conversion: self.sub()?,
             value: self.expr(self.y.*)?,
-        } while self.op.raw.* == 20u8;
-        return .propagate(self.expr(x)?) while self.op.raw.* == 161u8;
+        } while (self.op.* matches .error_convert);
+        return .propagate(self.expr(x)?) while (self.op.* matches .error_propagate);
 
         for j in 0usize..2usize {
             let index = 2usize * j;
@@ -205,16 +206,17 @@ impl:compound Reader {
 
     fn effect_op(*self) -> ?EffectExpr {
         let x = self.x.*;
-        self.op.raw.* match {
-            21u8 => .resume_with(self.expr(x)?),
-            22u8 =>
+        self.op.* match {
+            .effect_resume => .resume_with(self.expr(x)?),
+            .effect_computation =>
                 .computation {
                     body: self.expr(x)?,
                     effects: self.span(1usize, 2usize * self.count(0usize)?)?,
                 },
 
-            23u8 => .run { computation: self.expr(x)?, slots: self.span(1usize, self.count(0usize)?)? },
-            24u8 =>
+            .effect_run =>
+                .run { computation: self.expr(x)?, slots: self.span(1usize, self.count(0usize)?)? },
+            .effect_request =>
                 .request {
                     abi: x'bitvec[0..8].as(u8),
                     allowed_index: x'bitvec[8..32].as(u32),
@@ -224,7 +226,7 @@ impl:compound Reader {
                     arguments: self.series(5usize, self.count(4usize)?)?,
                 },
 
-            25u8 => {
+            .effect_handle => {
                 let n = self.count(0usize)?;
                 var offset = 2usize;
 
@@ -240,9 +242,9 @@ impl:compound Reader {
                 }
             },
 
-            163u8 => .propagate(self.expr(x)?),
-            167u8 => .async_op(self.expr(x)?),
-            168u8 =>
+            .effect_propagate => .propagate(self.expr(x)?),
+            .async_effect => .async_op(self.expr(x)?),
+            .effect_using =>
                 .using_pool {
                     computation: self.expr(x)?,
                     pool: self.expr(self.word(0usize)?)?,

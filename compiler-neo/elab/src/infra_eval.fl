@@ -197,7 +197,7 @@ fn builtin_value(fc: *Fcu<>, input: UnitInput, decl: DeclId, node: luna_hir.HirN
             .decls
             .set_fields(decl, Slice<TermId>.empty(), .kind = k);
     }
-    fc.pool.alloc_term(RawTermTag.VAL_FN_NULLARY, decl.raw_u32())
+    fc.pool.alloc_term(RawTermTag.val_fn_nullary, decl.raw_u32())
 }
 
 -- Address constants refer to a single validated storage declaration.
@@ -208,7 +208,7 @@ fn relocation(fc: *Fcu<>, input: UnitInput, decl: DeclId, node: luna_hir.HirNode
     let target = DeclId.new(fc.pool.data_of(address)).ok_or(ElabErr.InvalidDeclaration)!;
     let raw = fc.decls.signature(target).ok_or(ElabErr.InvalidDeclaration)!.term();
     let sig = fc.decls.signature(decl).ok_or(ElabErr.InvalidDeclaration)!.term();
-    return error ElabErr.TypeMismatch while fc.pool.tag_of(sig) != RawTermTag.POINTER
+    return error ElabErr.TypeMismatch while fc.pool.tag_of(sig) != RawTermTag.pointer
         or fc.pool.data_of(sig) != raw.raw_u32();
     address
 }
@@ -283,7 +283,7 @@ test generated_structure_replays_by_owner_and_keeps_declared_fields {
     input.builtin_root = file.module;
     literals.prepare_literals(fc.ref, input);
     let first = infra_tests.registered_signature(fc.ref, input, "First");
-    std.panic.assert_eq(fc.ref.pool.tag_of(first), RawTermTag.NOMINAL_NULLARY);
+    std.panic.assert_eq(fc.ref.pool.tag_of(first), RawTermTag.nominal_nullary);
     let id = DeclId.new(fc.ref.pool.data_of(first)).unwrap();
     std.panic.assert_eq(infra_reflect.kind(fc.ref, first, 7u32), true);
     std.panic.assert_eq(infra_reflect.kind(fc.ref, first, 8u32), false);

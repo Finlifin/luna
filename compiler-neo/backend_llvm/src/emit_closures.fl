@@ -14,7 +14,7 @@ use types.LlvmTypeKind;
 impl:closures Writer {
     fn function_offset(*self, core: TermId) -> !LlvmBackendErr u32 {
         let p = self.frame.module.*.pool.*;
-        if p.tag_of(core) == RawTermTag.CONTEXTUAL_CLOSURE {
+        if p.tag_of(core) == RawTermTag.contextual_closure {
             return self.field_offset(core, 1usize);
         }
         0u32
@@ -23,10 +23,10 @@ impl:closures Writer {
     fn capture_offset(*self, core: TermId, at: usize) -> !LlvmBackendErr u32 {
         let m = self.frame.module.*;
         let tag = m.pool.*.tag_of(core);
-        if tag == RawTermTag.CLOSURE_QUALIFIED {
+        if tag == RawTermTag.closure_qualified {
             return self.field_offset(core, at + 1usize);
         }
-        return error LlvmBackendErr.VerificationFailed while tag != RawTermTag.CONTEXTUAL_CLOSURE;
+        return error LlvmBackendErr.VerificationFailed while tag != RawTermTag.contextual_closure;
         self.field_offset(m.child(core, 0usize)!, at)
     }
 
@@ -51,7 +51,7 @@ impl:closures Writer {
             let slot = u.extra_slice()[base + 1usize + i].*.as(usize);
             params.push(m.kind(u.locals.get(slot).ok_or(LlvmBackendErr.VerificationFailed)!.core)!);
         }
-        let needs_ctx = m.pool.*.tag_of(self.frame.core(c.body)!) == RawTermTag.EFFECT_QUALIFIED;
+        let needs_ctx = m.pool.*.tag_of(self.frame.core(c.body)!) == RawTermTag.effect_qualified;
         if needs_ctx {
             params.push(.pointer);
         }

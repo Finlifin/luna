@@ -24,13 +24,13 @@ impl:dynamic Writer {
 
         let ret = m.child(sig, 0usize)!;
         let out = m.kind(ret)!;
-        let ctx = p.tag_of(ret) == RawTermTag.EFFECT_QUALIFIED;
+        let ctx = p.tag_of(ret) == RawTermTag.effect_qualified;
         let receiver = m.child(sig, 2usize)!;
         let by_value = receiver == entry.subject;
         let ty = m.kind(receiver)!;
 
         if not by_value {
-            return error LlvmBackendErr.VerificationFailed while p.tag_of(receiver) != RawTermTag.POINTER
+            return error LlvmBackendErr.VerificationFailed while p.tag_of(receiver) != RawTermTag.pointer
                 or p.data_of(receiver) != entry.subject.raw_u32();
         }
         let adapter = std.fmt.format(".witness{}", m.serial());
@@ -175,7 +175,7 @@ impl:dynamic Writer {
             }
             args.set(target, value);
         }
-        if m.pool.*.tag_of(self.frame.core(id)!) == RawTermTag.EFFECT_QUALIFIED {
+        if m.pool.*.tag_of(self.frame.core(id)!) == RawTermTag.effect_qualified {
             return error LlvmBackendErr.VerificationFailed while self.rt.active.*.is_none();
             args.push(emit_fn.pointer(self.rt.active.*.unwrap()));
         }
@@ -223,16 +223,16 @@ fn check_receiver(pointer_value: bool, borrow: bool) {
     }
 
     let ty = if pointer_value {
-        pool.alloc_term(RawTermTag.POINTER, TermId.TY_U32.raw_u32())
+        pool.alloc_term(RawTermTag.pointer, TermId.TY_U32.raw_u32())
     } else {
         TermId.TY_U32
     }
-    let first = if borrow { pool.alloc_term(RawTermTag.POINTER, ty.raw_u32()) } else { ty }
+    let first = if borrow { pool.alloc_term(RawTermTag.pointer, ty.raw_u32()) } else { ty }
 
-    let iface_ty = pool.alloc_term(RawTermTag.TRAIT_OBJECT_NULLARY, iface.raw_u32());
-    let object = if view { pool.alloc_term(RawTermTag.POINTER, iface_ty.raw_u32()) } else { iface_ty }
+    let iface_ty = pool.alloc_term(RawTermTag.trait_object_nullary, iface.raw_u32());
+    let object = if view { pool.alloc_term(RawTermTag.pointer, iface_ty.raw_u32()) } else { iface_ty }
     let words = [TermId.TY_U32.raw_u32(), 2u32, first.raw_u32(), TermId.TY_U32.raw_u32(), 10u32];
-    let signature = pool.intern(RawTermTag.FUNCTION, 0u32, words.as_slice());
+    let signature = pool.intern(RawTermTag.function, 0u32, words.as_slice());
     info
         .methods
         .push(
@@ -251,7 +251,7 @@ fn check_receiver(pointer_value: bool, borrow: bool) {
     let env = RuntimeEnvId.EMPTY;
 
     let a = if pointer_value or view {
-        let initial = pool.alloc_term(RawTermTag.VAL_INT, 39u32);
+        let initial = pool.alloc_term(RawTermTag.val_int, 39u32);
         info
             .declarations
             .push(
@@ -265,27 +265,27 @@ fn check_receiver(pointer_value: bool, borrow: bool) {
             );
         u
             .append(
-                RawIirOp.STATIC_ADDR,
+                RawIirOp.static_addr,
                 0u64,
                 TypeId.from_term(pool.ref, if view { first } else { ty }).unwrap(),
                 env,
                 span,
             )
     } else {
-        u.append(RawIirOp.LIT_U64, 39u64, u.return_ty, env, span)
+        u.append(RawIirOp.lit_u64, 39u64, u.return_ty, env, span)
     }
 
     let values = [a];
     let cast = [iface.raw_u32(), ty.raw_u32(), 0u32, view.select(1u32, 0u32), target.decl.raw_u32(), 0u32];
     let encoded = u.encode(values.as_slice(), cast.as_slice());
     let subject =
-        u.append(RawIirOp.DYN_CAST, encoded, TypeId.from_term(pool.ref, object).unwrap(), env, span);
-    let offset = u.append(RawIirOp.LIT_U64, 3u64, u.return_ty, env, span);
+        u.append(RawIirOp.dyn_cast, encoded, TypeId.from_term(pool.ref, object).unwrap(), env, span);
+    let offset = u.append(RawIirOp.lit_u64, 3u64, u.return_ty, env, span);
     let args = [subject, offset];
     let method = [member.raw_u32(), iface.raw_u32(), borrow.select(0u32, 1u32), 1u32, 0u32];
 
     let call = u.encode(args.as_slice(), method.as_slice());
-    u.root = u.append(RawIirOp.DYN_CALL, call, u.return_ty, env, span);
+    u.root = u.append(RawIirOp.dyn_call, call, u.return_ty, env, span);
     var units = Vec<IirUnit<>>.new();
     units.push(u);
     let backend = LlvmBackend.open().unwrap();

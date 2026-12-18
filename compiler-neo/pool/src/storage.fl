@@ -27,7 +27,7 @@ struct RowPage {
 impl RowPage {
     fn new() -> Self {
         Self {
-            tags: Array<RawTermTag, ROWS>.from_repeat(RawTermTag.PRIMITIVE),
+            tags: Array<RawTermTag, ROWS>.from_repeat(RawTermTag.primitive),
             data: Array<u32, ROWS>.from_repeat(0u32),
             lengths: Array<u32, ROWS>.from_repeat(0u32),
             hashes: Array<u64, ROWS>.from_repeat(0u64),

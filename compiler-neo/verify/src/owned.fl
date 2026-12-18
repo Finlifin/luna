@@ -25,21 +25,17 @@ impl Members {
     fn of(fc: *Fcu<>, t: TypeRef) -> !VerifyErr Self {
         let p = fc.pool;
         let tag = p.tag_of(t.core);
-        if tag == RawTermTag.OPTIONAL or tag == RawTermTag.LIFT {
+        if (tag matches .optional or .lift_op) {
             let item = TermId.from_raw(p.data_of(t.core)).ok_or(VerifyErr.MissingWitness)!;
             var fields = Vec<TypeRef>.new();
             fields.push(p.try_instantiate(TypeRef.with_env(item, t.env), Slice<TypeRef>.empty()).unwrap());
 
             return Self { fields: fields }
         }
-        if
-            tag == RawTermTag.ERROR_QUALIFIED
-                or tag == RawTermTag.EFFECT_QUALIFIED
-                or tag == RawTermTag.REFINED
-        {
+        if (tag matches .error_qualified or .effect_qualified or .refinement) {
             -- Error result index zero is the success payload. Effect
             -- and refinement wrappers keep only the underlying value.
-            let count = if tag == RawTermTag.ERROR_QUALIFIED {
+            let count = if tag == RawTermTag.error_qualified {
                 p.extra_slice(t.core).len_usize()
             } else {
                 1usize
@@ -59,7 +55,7 @@ impl Members {
 
             return Self { fields: fields }
         }
-        if tag == RawTermTag.RECORD {
+        if tag == RawTermTag.record {
             var fields = Vec<TypeRef>.new();
             let n = p.extra_word(t.core, 0usize).ok_or(VerifyErr.MissingWitness)!;
 
@@ -78,12 +74,8 @@ impl Members {
             _ => return error VerifyErr.MissingWitness,
         }
 
-        if
-            tag == RawTermTag.NOMINAL
-                or tag == RawTermTag.NOMINAL_NULLARY
-                or tag == RawTermTag.NORMAL_FORM_TYPE
-        {
-            let d = if tag == RawTermTag.NOMINAL_NULLARY {
+        if (tag matches .nominal or .nominal_nullary or .normal_form_type) {
+            let d = if tag == RawTermTag.nominal_nullary {
                 p.data_of(t.core)
             } else {
                 p.extra_word(t.core, 0usize).ok_or(VerifyErr.MissingWitness)!
@@ -104,9 +96,9 @@ impl Members {
             if meta.kind == .array and not fields.is_empty() {
                 let raw = p.extra_word(t.core, 3usize).ok_or(VerifyErr.MissingWitness)!;
                 let count = TermId.from_raw(raw).ok_or(VerifyErr.MissingWitness)!;
-                let n = p.tag_of(count).raw match {
-                    52u8 => p.data_of(count),
-                    53u8
+                let n = p.tag_of(count) match {
+                    .val_int => p.data_of(count),
+                    .val_int_big
                         if p.extra_word(count, 0usize)
                             == 1u32 => p.extra_word(count, 1usize).ok_or(VerifyErr.MissingWitness)!,
                     _ => return error VerifyErr.MissingWitness,

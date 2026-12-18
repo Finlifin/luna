@@ -108,14 +108,14 @@ impl PoolTypeIdWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         let d = info.data;
         var h = Blake3Hasher.new();
         h.write_str("luna.abi.term.v4");
-        h.write_u32(tag.raw.as(u32));
+        h.write_u32(tag.code().as(u32));
         h.write_u32(info.len);
 
         if info.len == 0u32 {
             when {
                 data_is_term(tag) => feed(h.ref, self.child(d)!),
                 data_is_decl(tag) => feed(h.ref, self.identity(0u32, d)),
-                tag == RawTermTag.RUNTIME_GLOBAL => feed(h.ref, self.identity(1u32, d)),
+                tag == RawTermTag.runtime_global => feed(h.ref, self.identity(1u32, d)),
                 data_is_symbol(tag) => feed(h.ref, self.identity(2u32, d)),
                 else => h.write_u32(d),
             }
@@ -157,11 +157,9 @@ impl PoolTypeIdWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             continue while self.cache.get(id).is_some();
 
             let r = p.lookup(id).ok_or(TypeIdErr.IncompleteType)!;
-            return error TypeIdErr.NonGlobalRuntimeOrigin while r.tag == RawTermTag.HOLE
-                or r.tag == RawTermTag.RIGID_RUNTIME;
-            return error TypeIdErr.IncompleteType while r.tag == RawTermTag.VAL_STORE_HANDLE
-                or r.tag == RawTermTag.RIGID_TYPE
-                or r.tag == RawTermTag.RIGID_VALUE;
+            return error TypeIdErr.NonGlobalRuntimeOrigin while (r.tag matches .hole or .rigid_runtime);
+            return error TypeIdErr.IncompleteType while (r.tag
+                matches .val_store_handle or .rigid_type or .rigid_value);
             if visit.exiting {
                 let value = self.row(id)!;
                 let _ = self.cache.try_insert(id, value)!;

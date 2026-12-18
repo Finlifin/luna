@@ -21,8 +21,8 @@ pub fn runtime_signature(fc: *Fcu<>, id: DeclId) -> !IirVerifyErr ?TermId {
     var t = ty.term();
     for _ in 0usize..32usize {
         let tag = fc.pool.tag_of(t);
-        return t while tag == RawTermTag.FUNCTION;
-        return null while tag != RawTermTag.PURE_FUNCTION and tag != RawTermTag.UNSAFE_FUNCTION;
+        return t while tag == RawTermTag.function;
+        return null while tag != RawTermTag.pure_function and tag != RawTermTag.unsafe_function;
         t = TermId.from_raw(fc.pool.data_of(t)).ok_or(IirVerifyErr.MalformedTypeRef)!;
     }
     error IirVerifyErr.MalformedTypeRef
@@ -41,10 +41,10 @@ pub fn interface_methods(fc: *Fcu<>, iface: DeclId) -> !IirVerifyErr Vec<DeclId>
         continue while fc.pool.extra_word(formal, 1usize) == 0u32;
         let first = fc.pool.extra_word(formal, 2usize).ok_or(IirVerifyErr.MalformedTypeRef)!;
         var ty = TermId.from_raw(first).ok_or(IirVerifyErr.MalformedTypeRef)!;
-        if fc.pool.tag_of(ty) == RawTermTag.POINTER {
+        if fc.pool.tag_of(ty) == RawTermTag.pointer {
             ty = TermId.from_raw(fc.pool.data_of(ty)).ok_or(IirVerifyErr.MalformedTypeRef)!;
         }
-        if fc.pool.tag_of(ty) == RawTermTag.RIGID_TYPE and fc.pool.data_of(ty) == iface.raw_u32() {
+        if fc.pool.tag_of(ty) == RawTermTag.rigid_type and fc.pool.data_of(ty) == iface.raw_u32() {
             methods.push(member);
         }
     }

@@ -34,7 +34,7 @@ derive Clone, Copy for Projection;
 -- it the same qualified spelling. Only the registered sysroot can supply
 -- the private seal of a projection callback.
 fn compiler_decl(fc: *Fcu<>, input: luna_elab.UnitInput, ty: TermId, module: str, name: str) -> ?DeclId {
-    return null while fc.pool.tag_of(ty) != RawTermTag.NOMINAL_NULLARY;
+    return null while fc.pool.tag_of(ty) != RawTermTag.nominal_nullary;
     let d = DeclId.new(fc.pool.data_of(ty))?;
     let file = input.for_decl(d)?;
     return null while file.hir.pkg.*.index() >= file.sysroot_count;
@@ -52,17 +52,17 @@ fn callback_signature(
 ) -> ?Projection {
     let pool = fc.pool;
     var sig = fc.decls.signature(callback)?.term();
-    if pool.tag_of(sig) == RawTermTag.PURE_FUNCTION {
+    if pool.tag_of(sig) == RawTermTag.pure_function {
         sig = TermId.from_raw(pool.data_of(sig))?;
     }
 
-    return null while pool.tag_of(sig) != RawTermTag.COMPTIME_FUNCTION;
+    return null while pool.tag_of(sig) != RawTermTag.comptime_function;
     sig = TermId.from_raw(pool.data_of(sig))?;
-    return null while pool.tag_of(sig) != RawTermTag.FUNCTION or pool.extra_word(sig, 1usize) != 1u32;
+    return null while pool.tag_of(sig) != RawTermTag.function or pool.extra_word(sig, 1usize) != 1u32;
 
     let result = TermId.from_raw(pool.extra_word(sig, 0usize)?)?;
     if result != TermId.TY_VOID {
-        return null while pool.tag_of(result) != RawTermTag.ERROR_QUALIFIED
+        return null while pool.tag_of(result) != RawTermTag.error_qualified
             or pool.extra_word(result, 0usize) != TermId.TY_VOID.raw_u32()
             or pool.extra_word(result, 1usize) != 1u32;
         let failure = TermId.from_raw(pool.extra_word(result, 2usize)?)?;
@@ -225,29 +225,29 @@ impl Sources {
 }
 
 fn number(fc: *Fcu<>, n: u64) -> TermId {
-    return fc.pool.alloc_term(RawTermTag.VAL_INT, n.as(u32)) while n <= i32.MAX.as(u64);
+    return fc.pool.alloc_term(RawTermTag.val_int, n.as(u32)) while n <= i32.MAX.as(u64);
     let low = n'bitvec[0..32].as(u32);
     let high = n'bitvec[32..64].as(u32);
     if high == 0u32 {
-        return fc.pool.intern(RawTermTag.VAL_INT_BIG, 0u32, [1u32, low].as_slice());
+        return fc.pool.intern(RawTermTag.val_int_big, 0u32, [1u32, low].as_slice());
     }
-    fc.pool.intern(RawTermTag.VAL_INT_BIG, 0u32, [2u32, low, high].as_slice())
+    fc.pool.intern(RawTermTag.val_int_big, 0u32, [2u32, low, high].as_slice())
 }
 
 fn handle(fc: *Fcu<>, unit: *IirUnit<>, job: Projection, session: *MetaSession) -> TermId {
-    let seal = fc.pool.intern(RawTermTag.VAL_NOMINAL, 0u32, [job.seal.raw_u32(), u32.MAX, 0u32].as_slice());
+    let seal = fc.pool.intern(RawTermTag.val_nominal, 0u32, [job.seal.raw_u32(), u32.MAX, 0u32].as_slice());
     let words =
         [
             job.handle.raw_u32(),
             u32.MAX,
             5u32,
             number(fc, session.id()).raw_u32(),
-            fc.pool.alloc_term(RawTermTag.VAL_STR, unit.symbol.*.raw_u32()).raw_u32(),
+            fc.pool.alloc_term(RawTermTag.val_str, unit.symbol.*.raw_u32()).raw_u32(),
             number(fc, unit.params.len().as(u64)).raw_u32(),
             TermId.VAL_TRUE.raw_u32(),
             seal.raw_u32(),
         ];
-    fc.pool.intern(RawTermTag.VAL_NOMINAL, 0u32, words.as_slice())
+    fc.pool.intern(RawTermTag.val_nominal, 0u32, words.as_slice())
 }
 
 fn snapshot(unit: *IirUnit<>, job: Projection) -> !DriverErr MetaSession where quote fc: *Fcu {
@@ -317,7 +317,7 @@ fn run_callback(
                 job.target,
                 "pipeline projection",
                 "callback returned an error",
-            ) while fc.pool.tag_of(result) != RawTermTag.VAL_ERR_SUCCESS
+            ) while fc.pool.tag_of(result) != RawTermTag.val_err_success
             or fc.pool.extra_word(result, 1usize) != TermId.VAL_UNIT.raw_u32();
     }
 }
@@ -430,7 +430,7 @@ where
     var blocks = 0usize;
     let ops = unit.ops_slice();
     for i in 0usize..ops.len() {
-        if ops[i].* == RawIirOp.BLOCK {
+        if ops[i].* == RawIirOp.block {
             blocks += 1usize;
         }
     }
@@ -484,19 +484,19 @@ test only_verified_iir_can_supply_a_comptime_pipeline_snapshot {
             prepare_pipeline_session(fc.ref, unit.ref, describe_test_type)
                 matches error DriverErr.CompilationFailed,
         );
-    unit.root = unit.append(RawIirOp.LIT_U64, 34u64, t, RuntimeEnvId.EMPTY, ItemRelSpan.SYNTHETIC);
+    unit.root = unit.append(RawIirOp.lit_u64, 34u64, t, RuntimeEnvId.EMPTY, ItemRelSpan.SYNTHETIC);
     let expected = luna_iir.dump_iir(unit.ref, fc.ref.pool);
     var session = prepare_pipeline_session(fc.ref, unit.ref, describe_test_type).unwrap();
     unit.root = null;
 
     var b = BodyIrBuilder<>.new(decl);
-    let id = b.push_expr(RawOp.LIT_U64, session.id(), TypeRef.pure_core(TermId.TY_USIZE));
-    let optional = fc.pool.alloc_term(RawTermTag.OPTIONAL, TermId.TY_STR.raw_u32());
+    let id = b.push_expr(RawOp.lit_u64, session.id(), TypeRef.pure_core(TermId.TY_USIZE));
+    let optional = fc.pool.alloc_term(RawTermTag.optional, TermId.TY_STR.raw_u32());
     let args = [BodyOperand.decl(decl), .word(0u32), .word(1u32), .expr(id)];
     let op = IntrinsicOperation.iir_func_body_sexpr;
     let root =
         b
-            .packet_expr(RawOp.INTRINSIC, .word(op.code()), args.as_slice(), TypeRef.pure_core(optional))
+            .packet_expr(RawOp.intrinsic_op, .word(op.code()), args.as_slice(), TypeRef.pure_core(optional))
             .unwrap();
     let body = b.finish(root).unwrap();
     var budget = VmBudget.default_budget();
@@ -512,7 +512,7 @@ test only_verified_iir_can_supply_a_comptime_pipeline_snapshot {
         comptime_side_effect(_) => error ComptimeErr.HostFailed,
     }
     let value = result.unwrap();
-    std.panic.assert_eq(fc.pool.tag_of(value), RawTermTag.VAL_OPT_SOME);
+    std.panic.assert_eq(fc.pool.tag_of(value), RawTermTag.val_opt_some);
     let term = TermId.from_raw(fc.pool.extra_word(value, 1usize).unwrap()).unwrap();
     let sym = SymId.new(fc.pool.data_of(term)).unwrap();
     std.panic.assert_eq(fc.strings.get(sym).unwrap(), expected.as_str());

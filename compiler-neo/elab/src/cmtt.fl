@@ -30,7 +30,7 @@ fn contextual_type(binder: *Binder, id: HirNodeId, kind: HirExprTag) -> !ElabErr
         words.push(key.raw_u32());
         words.push(port.raw_u32());
     }
-    let tag = if pattern_code { RawTermTag.CODE_PATTERN } else { RawTermTag.CONTEXTUAL_CODE }
+    let tag = if pattern_code { RawTermTag.code_pattern } else { RawTermTag.contextual_code }
     binder.fc.*.pool.intern(tag, 0u32, words.as_slice())
 }
 
@@ -53,9 +53,9 @@ derive Copy, Clone for QuoteScope;
 impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn runtime_port(*self, t: TermId) -> !ElabErr TypeRef {
         let k = fc.pool.tag_of(t);
-        return error ElabErr.InvalidType while k == RawTermTag.CONTEXTUAL_CODE
-            or k == RawTermTag.CODE_PATTERN
-            or k == RawTermTag.COMPTIME_FUNCTION;
+        return error ElabErr.InvalidType while k == RawTermTag.contextual_code
+            or k == RawTermTag.code_pattern
+            or k == RawTermTag.comptime_function;
         return error ElabErr.InvalidType while t == TermId.TY_TYPE
             or t == TermId.TY_INTEGER
             or t == TermId.TY_FLOAT;
@@ -160,7 +160,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         want: ?TypeRef,
         scope: QuoteScope,
     ) -> !ElabErr ExprId {
-        let tag = if pattern { RawTermTag.CODE_PATTERN } else { RawTermTag.CONTEXTUAL_CODE }
+        let tag = if pattern { RawTermTag.code_pattern } else { RawTermTag.contextual_code }
         let source = self.child(n, n.children.len_usize() - 1usize)!;
         var words = Vec<BodyOperand>.new();
         var target: ?TypeRef = null;
@@ -235,7 +235,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
 
         words.set(0usize, .word(((words.len() - 1usize) / 2usize).as(u32)));
-        self.packet(n, RawOp.QUOTE_EXPR, head, words.as_slice(), context.unwrap())
+        self.packet(n, RawOp.quote_expr, head, words.as_slice(), context.unwrap())
     }
 
     fn hole(*self) -> !ElabErr void {
@@ -254,7 +254,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let code = self.check(at, null)!;
         self.staging.* = before;
         let t = self.value_type(code);
-        return error ElabErr.TypeMismatch while fc.pool.tag_of(t.core) != RawTermTag.CONTEXTUAL_CODE;
+        return error ElabErr.TypeMismatch while fc.pool.tag_of(t.core) != RawTermTag.contextual_code;
         let ports = self.substitutions(n, t.core)!;
         var actuals = Vec<CodePort>.new();
         for i in 0usize..ports.len() {
@@ -310,14 +310,22 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let name = param.name.unwrap_or(SymId.EMPTY);
             let local = self.declare(name, self.value_type(value), false, false)!;
             steps
-                .push(self.emit(n, RawOp.LET, pack2(local.raw_u32(), value.raw_u32()), ty(TermId.TY_VOID)));
+                .push(
+                    self.emit(n, RawOp.let_op, pack2(local.raw_u32(), value.raw_u32()), ty(TermId.TY_VOID)),
+                );
         }
 
         let body = self.check(source, result)!;
         self.input.* = previous;
         let jump =
-            self.emit(n, RawOp.BREAK, pack2(exit.raw_u32(), body.raw_u32() + 1u32), ty(TermId.TY_NORETURN));
-        let joined = self.emit(n, RawOp.LOOP, pack2(exit.raw_u32(), jump.raw_u32()), result);
+            self
+                .emit(
+                    n,
+                    RawOp.break_op,
+                    pack2(exit.raw_u32(), body.raw_u32() + 1u32),
+                    ty(TermId.TY_NORETURN),
+                );
+        let joined = self.emit(n, RawOp.loop_op, pack2(exit.raw_u32(), jump.raw_u32()), result);
         self.returns.* = old_return;
         self.scope_start.* = old_scope;
         self.loop_floor.* = old_loop;
@@ -340,8 +348,8 @@ test quoted_generator_data_is_frozen_and_runtime_ports_take_precedence {
                 code.ref,
             )
             .unwrap();
-    std.panic.assert(not expr_tests.contains(captured.ref, RawOp.SPLICE_EXPR));
-    std.panic.assert(not expr_tests.contains(captured.ref, RawOp.LOCAL));
+    std.panic.assert(not expr_tests.contains(captured.ref, RawOp.splice_expr));
+    std.panic.assert(not expr_tests.contains(captured.ref, RawOp.local));
     std.panic.assert_eq(captured.locals_slice().len(), 1usize);
     var constants = 0usize;
     for i in 0usize..captured.expr_count() {
@@ -360,8 +368,8 @@ test quoted_generator_data_is_frozen_and_runtime_ports_take_precedence {
                 code.ref,
             )
             .unwrap();
-    std.panic.assert(expr_tests.contains(shadowed.ref, RawOp.LOCAL));
-    std.panic.assert(not expr_tests.contains(shadowed.ref, RawOp.COMPTIME_VALUE));
+    std.panic.assert(expr_tests.contains(shadowed.ref, RawOp.local));
+    std.panic.assert(not expr_tests.contains(shadowed.ref, RawOp.comptime_value));
     std.panic.assert_eq(shadowed.locals_slice().len(), 1usize);
     let absent = expr_tests.program("comptime fn emit() -> <|-bool> { '(unbound) }", code.ref);
     std.panic.assert(absent matches error ElabErr.UnknownName);

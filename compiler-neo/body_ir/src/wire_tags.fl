@@ -73,23 +73,23 @@ impl:wire_tags BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote al
             let op = self.hot.col_get(.op, i).unwrap();
             let data = self.hot.col_get(.data, i).unwrap();
             let at = data'bitvec[32..64].as(usize);
-            op.raw match {
-                22u8 => self.operation_keys(tags, at + 1usize, self.number(at)!)!,
-                24u8 or 43u8 or 59u8 => {
-                    if op.raw == 24u8 {
+            op match {
+                .effect_computation => self.operation_keys(tags, at + 1usize, self.number(at)!)!,
+                .effect_request or .dyn_cast or .associated_value => {
+                    if (op matches .effect_request) {
                         self.operation_keys(tags, at, 1usize)!;
                     } else {
                         mark(tags, at, .decl)!;
                     }
 
                     mark(tags, at + 2usize, .ty)!;
-                    if op.raw == 43u8 {
+                    if (op matches .dyn_cast) {
                         let env = self.number(at + 5usize)!;
                         series(tags, at + 6usize + env, env, 1usize, .term)!;
                     }
                 },
 
-                25u8 => {
+                .effect_handle => {
                     let handlers = self.number(at)!;
                     let outer = self.number(at + 1usize)!;
                     var pos = at + 2usize;
@@ -102,22 +102,22 @@ impl:wire_tags BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote al
 
                     self.operation_keys(tags, pos, outer)!;
                 },
-                31u8 => series(tags, at + 2usize, self.number(at + 1usize)!, 2usize, .decl)!,
-                42u8 => mark(tags, at, .decl)!,
-                44u8 => {
+                .assign_place => series(tags, at + 2usize, self.number(at + 1usize)!, 2usize, .decl)!,
+                .intrinsic_op => mark(tags, at, .decl)!,
+                .dyn_call => {
                     mark(tags, at, .decl)!;
                     mark(tags, at + 2usize, .decl)!;
                 },
 
-                50u8 => series(tags, at, data'bitvec[0..32].as(usize), 2usize, .symbol)!,
-                56u8 =>
+                .object => series(tags, at, data'bitvec[0..32].as(usize), 2usize, .symbol)!,
+                .closure =>
                     series(tags, at + 3usize + self.number(at)!, self.number(at + 1usize)!, 4usize, .ty)!,
-                57u8 => {
+                .function_instance => {
                     mark(tags, at + 1usize, .env)!;
                     series(tags, at + 2usize, self.number(at)!, 2usize, .ty)!;
                 },
 
-                58u8 => {
+                .trait_method => {
                     mark(tags, at, .decl)!;
                     mark(tags, at + 3usize, .ty)!;
                     series(
@@ -129,13 +129,13 @@ impl:wire_tags BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote al
                     )!;
                 },
 
-                155u8 => {
+                .call_trait_witness => {
                     if self.number(at)! == u32.MAX.as(usize) {
                         mark(tags, at + 3usize, .env)!;
                     }
                 },
 
-                60u8 =>
+                .comptime_fn_instance =>
                     series(
                         tags,
                         at + 4usize + self.number(at)! + self.number(at + 1usize)!,
@@ -143,23 +143,23 @@ impl:wire_tags BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote al
                         2usize,
                         .term,
                     )!,
-                62u8 => {
+                .build_metadata => {
                     let entries = self.number(at + 2usize)!;
                     series(tags, at + 3usize, entries, 4usize, .symbol)!;
                     series(tags, at + 6usize, entries, 4usize, .term)!;
                 },
 
-                97u8 => {
+                .bit_assign => {
                     mark(tags, at, .ty)!;
                     series(tags, at + 6usize, self.number(at + 5usize)!, 2usize, .decl)!;
                 },
 
-                98u8 => {
+                .bit_update => {
                     mark(tags, at, .ty)!;
                     series(tags, at + 5usize, self.number(at + 3usize)!, 2usize, .decl)!;
                 },
 
-                113u8 => {
+                .with_type_inputs => {
                     -- Projections encode [slot, path_len, components...].
                     -- Each preparation is a (before, expression) pair.
                     let projections = self.number(at)!;
@@ -173,8 +173,9 @@ impl:wire_tags BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote al
 
                     series(tags, cursor + 2usize * prep, params, 1usize, .decl)!;
                 },
-                116u8 => series(tags, at + 3usize, self.number(at + 1usize)!, 1usize, .decl)!,
-                153u8 or 154u8 => series(tags, at + 1usize, self.number(at)!, 2usize, .symbol)!,
+                .apply_normal_form => series(tags, at + 3usize, self.number(at + 1usize)!, 1usize, .decl)!,
+                .quote_expr
+                or .splice_expr => series(tags, at + 1usize, self.number(at)!, 2usize, .symbol)!,
                 _ => {},
             }
         }
@@ -185,7 +186,7 @@ impl:wire_tags BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote al
             let start = data'bitvec[32..64].as(usize);
             let count = data'bitvec[0..32].as(usize);
             when {
-                op == RawPatOp.CODE_EVIDENCE => series(pat, start + 1usize, count, 3usize, .ty)!,
+                op == RawPatOp.code_evidence => series(pat, start + 1usize, count, 3usize, .ty)!,
                 else => {},
             }
         }
@@ -207,14 +208,14 @@ impl:wire_tags BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote al
                 let pos = node.path.start_usize() + offset;
                 when {
                     step.has_decl() => mark(tags, pos + 2usize, .decl)!,
-                    step.op == RawPatOp.ERROR_RESULT => mark(tags, pos + 3usize, .term)!,
+                    step.op == RawPatOp.error_result => mark(tags, pos + 3usize, .term)!,
                     else => {},
                 }
 
                 offset += step.width();
             }
             if node.kind == DecisionKind.switch_tag and node.pattern.is_some() {
-                if self.pat_op(node.pattern.unwrap()) == RawPatOp.ERROR_RESULT {
+                if self.pat_op(node.pattern.unwrap()) == RawPatOp.error_result {
                     series(
                         tags,
                         node.value'bitvec[0..32].as(usize),
@@ -231,10 +232,10 @@ impl:wire_tags BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote al
 
 test anonymous_pattern_fields_and_decision_paths_are_ordinals {
     var b = builder.BodyIrBuilder<>.new(tests.owner());
-    let lit = b.push_pattern(RawPatOp.LIT_INLINE, builder.pack_sub(0u8, 1u32));
+    let lit = b.push_pattern(RawPatOp.lit_inline, builder.pack_sub(0u8, 1u32));
     let fields = [lit];
     let record = b.record_pattern(null, fields.as_slice()).unwrap();
-    let yes = b.push_expr(body_ids.RawOp.LIT_I64, 1u64, tests.num());
+    let yes = b.push_expr(body_ids.RawOp.lit_i64, 1u64, tests.num());
     let arms = [match_plan.MatchArm { pattern: record, body: yes }];
     let index = b.compile_match(tests.num(), arms.as_slice()).unwrap();
     let root = b.body.plan_of(index).unwrap().root_decision;

@@ -31,9 +31,9 @@ impl:arithmetic Vm {
         var key = 0u32;
         if v.as_term_id() is id? do {
             let tag = self.pool.*.tag_of(id);
-            return null while tag != luna_pool.RawTermTag.VAL_STR
-                and tag != luna_pool.RawTermTag.VAL_SYMBOL;
-            kind = if tag == luna_pool.RawTermTag.VAL_STR {
+            return null while tag != luna_pool.RawTermTag.val_str
+                and tag != luna_pool.RawTermTag.val_symbol;
+            kind = if tag == luna_pool.RawTermTag.val_str {
                 ArenaObjKind.STR.raw
             } else {
                 ArenaObjKind.SYMBOL.raw
@@ -58,7 +58,7 @@ impl:arithmetic Vm {
                 or ty == TermId.TY_INTEGER
                 or ty == TermId.TY_I128
                 or ty == TermId.TY_U128
-                or self.pool.*.tag_of(ty) == luna_pool.RawTermTag.PRIMITIVE_BITVEC
+                or self.pool.*.tag_of(ty) == luna_pool.RawTermTag.primitive_bitvec
         {
             return self.big_op(op, a, b, ty);
         }

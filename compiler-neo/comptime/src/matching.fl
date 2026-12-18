@@ -143,7 +143,7 @@ impl:decisions Walk<A, a> where A :- Allocator, quote a: lift *A {
         let pat = node.pattern.unwrap();
         let op = b.pat_op(pat).unwrap();
         var operands = Vec<u32>.new();
-        operands.push(op.raw.as(u32));
+        operands.push(op.code().as(u32));
         operands.push(raw);
         operands.push(hi);
 
@@ -157,7 +157,7 @@ impl:decisions Walk<A, a> where A :- Allocator, quote a: lift *A {
             let p = b.projection(node.path, offset).unwrap();
             offset += p.width();
 
-            if p.op == RawPatOp.THEN {
+            if p.op == RawPatOp.then_op {
                 subject = p.owner;
                 operands.truncate(3usize);
             } else {
@@ -166,7 +166,7 @@ impl:decisions Walk<A, a> where A :- Allocator, quote a: lift *A {
         }
 
         if node.kind == .bind_and_jump {
-            if op == RawPatOp.THEN {
+            if op == RawPatOp.then_op {
                 self.visit(raw)#!;
             } else {
                 self.issue(Inst { op: MATCH_BIND, dst: i.dst, x: subject }, operands.as_slice())#!;
@@ -224,12 +224,14 @@ impl:tests Vm {
             v = self.arena.field(obj, tail[j].*.as(usize))!;
         }
 
-        let op = RawPatOp { raw: tail[0usize].*.as(u8) }
+        let opcode = tail[0usize].*;
+        return error ComptimeErr.InvalidBody while opcode > u8.MAX.as(u32);
+        let op = RawPatOp.try_from(opcode.as(u8)).ok_or(ComptimeErr.InvalidBody)!;
         let raw = tail[1usize].*;
         let hi = tail[2usize].*;
 
         if i.op == MATCH_BIND {
-            return error ComptimeErr.UnsupportedOp while op != RawPatOp.BINDING and op != RawPatOp.OBSERVE;
+            return error ComptimeErr.UnsupportedOp while op != RawPatOp.binding and op != RawPatOp.observe;
             let slot = f.base + raw.as(usize);
             let cell? = self.slots.cells.get(slot) else { return error ComptimeErr.InvalidBody; }
             let val = self.unpack(v, cell.ty)!;
@@ -239,7 +241,7 @@ impl:tests Vm {
         }
         let value = self.unpack(v, TermId.TY_ANY)!;
 
-        if op == RawPatOp.LIT_INLINE {
+        if op == RawPatOp.lit_inline {
             return ComptimeVal.from_bool(value.as_bool() == (hi == 1u32)) while raw == 0u32;
             return ComptimeVal.from_bool(value.as_char() == hi) while raw == 1u32;
 
@@ -247,22 +249,22 @@ impl:tests Vm {
             return ComptimeVal.from_bool(n == hi.as(i128));
         }
 
-        if op == RawPatOp.LIT_TERM {
+        if op == RawPatOp.lit_term {
             let term? = TermId.from_raw(raw) else { return error ComptimeErr.InvalidBody; }
             let rhs = self.unpack(ComptimeVal.from_term_id(term), TermId.TY_ANY)!;
 
             return self.binary(81u8, value, rhs, TermId.TY_BOOL);
         }
-        if op == RawPatOp.NOMINAL_TYPE or op == RawPatOp.NORMAL_FORM {
+        if (op matches .nominal_type or .normal_form) {
             let term? = value.as_term_id() else { return ComptimeVal.FALSE; }
             let tag = self.pool.*.tag_of(term);
 
             return ComptimeVal
-                .from_bool(self.pool.*.data_of(term) == raw) while tag == RawTermTag.NOMINAL_NULLARY;
+                .from_bool(self.pool.*.data_of(term) == raw) while tag == RawTermTag.nominal_nullary;
             return ComptimeVal
                 .from_bool(
                     self.pool.*.extra_word(term, 0usize) == raw,
-                ) while tag == RawTermTag.NOMINAL or tag == RawTermTag.NORMAL_FORM_TYPE;
+                ) while (tag matches .nominal or .normal_form_type);
             return ComptimeVal.FALSE;
         }
 

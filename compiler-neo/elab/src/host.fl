@@ -77,7 +77,7 @@ fn load_body(
     if instance is term? do {
         let pool = fc.pool;
         return failed() while not pool.contains(term)
-            or pool.tag_of(term) != luna_pool.RawTermTag.VAL_FN
+            or pool.tag_of(term) != luna_pool.RawTermTag.val_fn
             or pool.extra_word(term, 0usize) != id.raw_u32();
         let n = pool.extra_word(term, 1usize).unwrap().as(usize);
 
@@ -155,7 +155,7 @@ fn project_method(
     if inputs.is_empty() {
         return .ready(
             ComptimeVal
-                .from_term_id(pool.alloc_term(luna_pool.RawTermTag.VAL_FN_NULLARY, target.raw_u32())),
+                .from_term_id(pool.alloc_term(luna_pool.RawTermTag.val_fn_nullary, target.raw_u32())),
         );
     }
 
@@ -167,7 +167,7 @@ fn project_method(
         return failed() while inputs[i].*.has_runtime_env();
         words.push(inputs[i].core.*.raw_u32());
     }
-    .ready(ComptimeVal.from_term_id(pool.intern(luna_pool.RawTermTag.VAL_FN, 0u32, words.as_slice())))
+    .ready(ComptimeVal.from_term_id(pool.intern(luna_pool.RawTermTag.val_fn, 0u32, words.as_slice())))
 }
 
 fn project_value(
@@ -178,7 +178,7 @@ fn project_value(
 ) -> HostObserveReply where quote fc: *Fcu {
     let pool = fc.pool;
     return failed() while not pool.contains(projection)
-        or pool.tag_of(projection) != luna_pool.RawTermTag.ASSOCIATED_VALUE;
+        or pool.tag_of(projection) != luna_pool.RawTermTag.associated_value;
     let iface? = DeclId.new(pool.extra_word(projection, 0usize).unwrap()) else { return failed(); }
     let member? = DeclId.new(pool.extra_word(projection, 1usize).unwrap()) else { return failed(); }
     let core? = TermId.from_raw(pool.extra_word(projection, 2usize).unwrap()) else { return failed(); }
@@ -233,7 +233,7 @@ fn project_value(
                 );
         let .normalized(v) = outcome else { return failed(); }
         return failed() while v.has_runtime_env()
-            or pool.tag_of(v.core) == luna_pool.RawTermTag.ASSOCIATED_VALUE;
+            or pool.tag_of(v.core) == luna_pool.RawTermTag.associated_value;
         return .ready(ComptimeVal.from_term_id(v.core));
     }
     failed()

@@ -31,9 +31,9 @@ test blocked_distinguishes_blanket_and_wrong_head {
     let t = pool.try_bound(0u32, 0u32, 0u32).unwrap();
     let generic = app(pool, t);
     let pair = [TermId.TY_I32, t];
-    let actual = pool.application(RawTermTag.NOMINAL, id(3u32), pair.as_slice());
+    let actual = pool.application(RawTermTag.nominal, id(3u32), pair.as_slice());
     let specialized = [TermId.TY_U8, TermId.TY_U32];
-    let other = pool.application(RawTermTag.NOMINAL, id(3u32), specialized.as_slice());
+    let other = pool.application(RawTermTag.nominal, id(3u32), specialized.as_slice());
     let iface = id(2u32);
     var index = ImplIndexBuilder.new();
     std
@@ -131,11 +131,11 @@ test associated_chains_and_rigid_projection {
     let names = [member];
     std.panic.assert(decls.set_associated(iface, names.as_slice()));
     let pool = unit.ref.pool;
-    let rigid = pool.alloc_term(RawTermTag.RIGID_TYPE, 12u32);
+    let rigid = pool.alloc_term(RawTermTag.rigid_type, 12u32);
     let chain = [iface.raw_u32(), member.raw_u32(), TermId.TY_U8.raw_u32(), 0u32];
-    let target = pool.intern(RawTermTag.ASSOCIATED_TYPE, 0u32, chain.as_slice());
+    let target = pool.intern(RawTermTag.associated_type, 0u32, chain.as_slice());
     let cycle = [iface.raw_u32(), member.raw_u32(), TermId.TY_BOOL.raw_u32(), 0u32];
-    let recursive = pool.intern(RawTermTag.ASSOCIATED_TYPE, 0u32, cycle.as_slice());
+    let recursive = pool.intern(RawTermTag.associated_type, 0u32, cycle.as_slice());
     var index = ImplIndexBuilder.new();
     let subjects = [TermId.TY_I32, TermId.TY_U8, TermId.TY_BOOL];
     let values = [target, TermId.TY_U64, recursive];
@@ -149,7 +149,7 @@ test associated_chains_and_rigid_projection {
             phase: .runtime,
             assoc_types: assoc_types,
         }
-        std.panic.assert(index.add(RawTermTag.PRIMITIVE.raw.as(u32), entry));
+        std.panic.assert(index.add(RawTermTag.primitive.code().as(u32), entry));
     }
     unit.ref.impl_index.* = index.freeze();
     var pt = PerThread<unit.ref>.new(0u8);
@@ -297,18 +297,18 @@ test resource_evidence_propagates_through_owned_fields {
     let outer = tables.add();
     let product = tables.add();
     let pool = unit.ref.pool;
-    let file = pool.alloc_term(RawTermTag.NOMINAL_NULLARY, inner.raw_u32());
-    let wrapper = pool.alloc_term(RawTermTag.NOMINAL_NULLARY, outer.raw_u32());
+    let file = pool.alloc_term(RawTermTag.nominal_nullary, inner.raw_u32());
+    let wrapper = pool.alloc_term(RawTermTag.nominal_nullary, outer.raw_u32());
     let fields = [file];
     std.panic.assert(tables.set_fields(outer, fields.as_slice(), .kind = .enumeration));
     let none = Vec<TermId>.new();
     std.panic.assert(tables.set_fields(product, none.as_slice(), .kind = .product));
     let items = [TermId.TY_TYPE.raw_u32(), u32.MAX, 1u32, wrapper.raw_u32()];
-    let list = pool.intern(RawTermTag.VAL_NOMINAL, 0u32, items.as_slice());
+    let list = pool.intern(RawTermTag.val_nominal, 0u32, items.as_slice());
     let packed = [list];
-    let tuple = pool.application(RawTermTag.NORMAL_FORM_TYPE, product, packed.as_slice());
-    let optional = pool.alloc_term(RawTermTag.OPTIONAL, tuple.raw_u32());
-    let pointer = pool.alloc_term(RawTermTag.POINTER, file.raw_u32());
+    let tuple = pool.application(RawTermTag.normal_form_type, product, packed.as_slice());
+    let optional = pool.alloc_term(RawTermTag.optional, tuple.raw_u32());
+    let pointer = pool.alloc_term(RawTermTag.pointer, file.raw_u32());
     let bound = pool.try_bound(0u32, 0u32, 0u32).unwrap();
     var index = ImplIndexBuilder.new();
     let once = id(5u32);
@@ -588,20 +588,20 @@ test closure_fields_preserve_only_owned_environment_dependencies {
     var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let pool = unit.ref.pool;
     let decl = unit.ref.decls.add();
-    let first = pool.application(RawTermTag.NOMINAL, decl, [pool.runtime_hole(0u16)].as_slice());
-    let other = pool.application(RawTermTag.NOMINAL, decl, [pool.runtime_hole(1u16)].as_slice());
+    let first = pool.application(RawTermTag.nominal, decl, [pool.runtime_hole(0u16)].as_slice());
+    let other = pool.application(RawTermTag.nominal, decl, [pool.runtime_hole(1u16)].as_slice());
     let a = RuntimeAtom.local_slot(5u32);
     let b = RuntimeAtom.local_slot(6u32);
     let env = pool.intern_env([a, b].as_slice());
     let one = TypeRef.with_env(first, pool.intern_env([a].as_slice()));
     let two = TypeRef.with_env(first, pool.intern_env([b].as_slice()));
-    let sig = pool.intern(RawTermTag.FUNCTION, 0u32, [first.raw_u32(), 0u32].as_slice());
+    let sig = pool.intern(RawTermTag.function, 0u32, [first.raw_u32(), 0u32].as_slice());
     let slots = [3u32, first.raw_u32(), other.raw_u32(), first.raw_u32()];
-    let ctx = pool.intern(RawTermTag.CLOSURE_CONTEXT_VALUE, 0u32, slots.as_slice());
+    let ctx = pool.intern(RawTermTag.closure_context_value, 0u32, slots.as_slice());
     let info = [ctx.raw_u32(), sig.raw_u32()];
-    let contextual = pool.intern(RawTermTag.CONTEXTUAL_CLOSURE, 0u32, info.as_slice());
+    let contextual = pool.intern(RawTermTag.contextual_closure, 0u32, info.as_slice());
     let explicit = [sig.raw_u32(), 3u32, first.raw_u32(), other.raw_u32(), first.raw_u32()];
-    let qualified = pool.intern(RawTermTag.CLOSURE_QUALIFIED, 0u32, explicit.as_slice());
+    let qualified = pool.intern(RawTermTag.closure_qualified, 0u32, explicit.as_slice());
     var pt = PerThread<unit.ref>.new(0u8);
     var overlay = ImplOverlay<>.new();
     var inf = InferenceArena<>.new();
@@ -641,7 +641,7 @@ test parameterized_obligations_substitute_under_a_reversible_trial {
     let iface = id(2u32);
     let required = id(3u32);
     let actuals = [t];
-    let bound = pool.application(RawTermTag.NOMINAL, required, actuals.as_slice());
+    let bound = pool.application(RawTermTag.nominal, required, actuals.as_slice());
     let clauses = [ImplRequirement.applied(TermId.TY_U8, bound)];
     var index = ImplIndexBuilder.new();
     let narrow = ImplEntry {
@@ -726,7 +726,7 @@ test nested_constraint_disjunctions_do_not_assume_a_failed_branch {
         constraints: constraints,
     }
     std.panic.assert(index.add_for(pool, e));
-    let opt = pool.alloc_term(RawTermTag.OPTIONAL, TermId.TY_I32.raw_u32());
+    let opt = pool.alloc_term(RawTermTag.optional, TermId.TY_I32.raw_u32());
     let subjects = [TermId.TY_I32, TermId.TY_BOOL, TermId.TY_U32, opt];
     unit.ref.impl_index.* = index.freeze();
     var pt = PerThread<unit.ref>.new(0u8);

@@ -264,11 +264,11 @@ test intrinsic_family_is_selected_by_declaration_and_variant {
     var pool = SemanticPool<>.new();
     var u = emit_data.test_unit(pool.ref);
     let origin = ItemRelSpan.direct(1u32, 1u32).unwrap();
-    let a = u.append(RawIirOp.LIT_U64, 0x8000_0005u64, u.return_ty, RuntimeEnvId.EMPTY, origin);
+    let a = u.append(RawIirOp.lit_u64, 0x8000_0005u64, u.return_ty, RuntimeEnvId.EMPTY, origin);
     let inputs = [a];
     let aux = [family.raw_u32(), 2u32, u32.MAX, 0u32];
     let data = u.encode(inputs.as_slice(), aux.as_slice());
-    u.root = u.append(RawIirOp.INTRINSIC, data, u.return_ty, RuntimeEnvId.EMPTY, origin);
+    u.root = u.append(RawIirOp.intrinsic_op, data, u.return_ty, RuntimeEnvId.EMPTY, origin);
     emit_data.execute(pool.ref, u, 3i32, .info = info.ref);
 }
 
@@ -286,16 +286,16 @@ test wrapping_intrinsics_reduce_counts_before_native_shifts {
     info.intrinsics.push(CodegenIntrinsic { family: family, variant: 3u32, operation: .wrapping_add });
     var u = emit_data.test_unit(pool.ref);
     let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
-    let a = u.append(RawIirOp.LIT_U64, 0xffff_ffffu64, u.return_ty, RuntimeEnvId.EMPTY, span);
-    let b = u.append(RawIirOp.LIT_U64, 22u64, u.return_ty, RuntimeEnvId.EMPTY, span);
-    let count = u.append(RawIirOp.LIT_U64, 33u64, u.return_ty, RuntimeEnvId.EMPTY, span);
+    let a = u.append(RawIirOp.lit_u64, 0xffff_ffffu64, u.return_ty, RuntimeEnvId.EMPTY, span);
+    let b = u.append(RawIirOp.lit_u64, 22u64, u.return_ty, RuntimeEnvId.EMPTY, span);
+    let count = u.append(RawIirOp.lit_u64, 33u64, u.return_ty, RuntimeEnvId.EMPTY, span);
     let sum = [a, b];
     let add = [1u32, 3u32, IntrinsicOperation.wrapping_add.code(), 0u32];
     let left = u.encode(sum.as_slice(), add.as_slice());
-    let n = u.append(RawIirOp.INTRINSIC, left, u.return_ty, RuntimeEnvId.EMPTY, span);
+    let n = u.append(RawIirOp.intrinsic_op, left, u.return_ty, RuntimeEnvId.EMPTY, span);
     let inputs = [n, count];
     let shift = [1u32, 7u32, IntrinsicOperation.wrapping_shl.code(), 0u32];
     let data = u.encode(inputs.as_slice(), shift.as_slice());
-    u.root = u.append(RawIirOp.INTRINSIC, data, u.return_ty, RuntimeEnvId.EMPTY, span);
+    u.root = u.append(RawIirOp.intrinsic_op, data, u.return_ty, RuntimeEnvId.EMPTY, span);
     emit_data.execute(pool.ref, u, 42i32, .info = info.ref);
 }

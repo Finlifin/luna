@@ -625,18 +625,18 @@ impl Shape {
         }
         var node = pattern_tree.Node.read(body, pattern)!;
         while trail.pop() is i? do {
-            return true while node.op == RawPatOp.WILD;
+            return true while node.op == RawPatOp.wild;
             return false while node.local.is_some();
             let item = self.nodes.get(i).unwrap();
             if item.variant {
-                return false while node.op != RawPatOp.VARIANT
+                return false while node.op != RawPatOp.variant_op
                     or body.pat_extra_slice().get(node.first - 2usize) != item.field.as(u32);
                 continue;
             }
             return false while item.field.as(usize) >= node.children;
             node = pattern_tree.Node.read(body, node.child(body, item.field.as(usize))!)!;
         }
-        node.op == RawPatOp.WILD
+        node.op == RawPatOp.wild
     }
 }
 
@@ -644,7 +644,7 @@ fn discarded(body: *BodyIr<>, graph: *Cfg, id: ExprId) -> bool {
     let parent? = graph.parent(id) else { return false; }
     let view = BodyExprView<.body = body> { id: parent }
     view match {
-        .control_flow(.scope { op, child: _ }) => op == RawOp.DISCARD,
+        .control_flow(.scope { op, child: _ }) => op == RawOp.discard_op,
         .control_flow(.block { result, ... }) => result != id,
         .local_write(.pattern { ... }) or .control_flow(.select_arm { ... }) => true,
         _ => false,
@@ -758,7 +758,7 @@ pub fn verify_affine_cleanup(
             m.plan.paths.extend_from_slice(shape.stack.as_slice());
 
             let tag = fc.pool.tag_of(meta.ty.core);
-            let contextual = tag == RawTermTag.CONTEXTUAL_CLOSURE or tag == RawTermTag.CLOSURE_QUALIFIED;
+            let contextual = (tag matches .contextual_closure or .closure_qualified);
             var reusable = not contextual or shape.nodes.len() > 1usize or not r.needs_drop;
 
             if contextual {
@@ -794,7 +794,7 @@ pub fn verify_affine_cleanup(
                         reusable => State.live,
                         else => State.absent,
                     },
-                    dynamic: tag == RawTermTag.TRAIT_OBJECT or tag == RawTermTag.TRAIT_OBJECT_NULLARY,
+                    dynamic: (tag matches .trait_object or .trait_object_nullary),
                     drop: part.drops(),
                     witness: part.witness,
                 }

@@ -155,27 +155,28 @@ fn check_scalar(op: IntrinsicOperation, input: TermId, output: TermId, values: S
     for i in 0usize..values.len() {
         let exponent = i == 1usize and (op == .scalar_powi or op == .scalar_ldexp);
         let t = if exponent { TermId.TY_I32 } else { input }
-        let k = if t == TermId.TY_F32 { RawIirOp.LIT_F32 } else { RawIirOp.LIT_U64 }
+        let k = if t == TermId.TY_F32 { RawIirOp.lit_f32 } else { RawIirOp.lit_u64 }
         inputs.push(u.append(k, values[i].*, TypeId.from_term(pool.ref, t).unwrap(), env, span));
     }
 
     let aux = [family.raw_u32(), 7u32, op.code(), 0u32];
     let data = u.encode(inputs.as_slice(), aux.as_slice());
-    let result = u.append(RawIirOp.INTRINSIC, data, TypeId.from_term(pool.ref, output).unwrap(), env, span);
+    let result =
+        u.append(RawIirOp.intrinsic_op, data, TypeId.from_term(pool.ref, output).unwrap(), env, span);
     let to_bits = [result];
     let kind = [if output == TermId.TY_BOOL { 6u32 } else { 0u32 }];
     let cast = u.encode(to_bits.as_slice(), kind.as_slice());
-    let actual = u.append(RawIirOp.UNARY_CONV, cast, u.return_ty, env, span);
-    let wanted = u.append(RawIirOp.LIT_U64, expected, u.return_ty, env, span);
+    let actual = u.append(RawIirOp.unary_conv, cast, u.return_ty, env, span);
+    let wanted = u.append(RawIirOp.lit_u64, expected, u.return_ty, env, span);
     let operands = [actual, wanted];
-    let eq = [luna_body_ir.RawOp.INT_EQ.raw.as(u32), 0u32];
+    let eq = [luna_body_ir.RawOp.int_eq.code().as(u32), 0u32];
     let compare = u.encode(operands.as_slice(), eq.as_slice());
-    let equal = u.append(RawIirOp.SCALAR_CMP, compare, flag, env, span);
+    let equal = u.append(RawIirOp.scalar_cmp, compare, flag, env, span);
 
     let condition = [equal];
     let conv = [6u32];
     let widen = u.encode(condition.as_slice(), conv.as_slice());
-    u.root = u.append(RawIirOp.UNARY_CONV, widen, u.return_ty, env, span);
+    u.root = u.append(RawIirOp.unary_conv, widen, u.return_ty, env, span);
     emit_data.execute(pool.ref, u, 1i32, .info = info.ref);
 }
 

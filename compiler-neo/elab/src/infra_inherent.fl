@@ -99,9 +99,9 @@ fn applicable(b: *Binder, proven: Evidence, candidate: TermId) -> bool {
         let raw? = fc.pool.extra_word(candidate, i) else { return false; }
         let formal? = TermId.from_raw(raw) else { return false; }
         let tag = fc.pool.tag_of(formal);
-        return false while tag != RawTermTag.BOUND
-            and tag != RawTermTag.BOUND_LARGE
-            and tag != RawTermTag.HOLE;
+        return false while tag != RawTermTag.bound
+            and tag != RawTermTag.bound_large
+            and tag != RawTermTag.hole;
         for j in 0usize..bound.len() {
             return false while bound[j].* == formal;
         }
@@ -114,7 +114,7 @@ fn applicable(b: *Binder, proven: Evidence, candidate: TermId) -> bool {
 fn lookup(b: *Binder, receiver: TermId, key: SymId, view: bool, .symbol: ?SymId = null) -> !ElabErr DeclId {
     let fc = b.fc.*;
     var ty = receiver;
-    while view and fc.pool.tag_of(ty) == RawTermTag.POINTER {
+    while view and fc.pool.tag_of(ty) == RawTermTag.pointer {
         ty = TermId.from_raw(fc.pool.data_of(ty)).ok_or(ElabErr.InvalidType)!;
     }
 
@@ -340,7 +340,7 @@ test impl_quote_binders_resolve_reachability_paths_against_the_declared_carrier 
     let pool = fc.ref.pool;
     let result = TermId.from_raw(pool.extra_word(signature, 0usize).unwrap()).unwrap();
     let path = TermId.from_raw(pool.extra_word(result, 2usize).unwrap()).unwrap();
-    std.panic.assert_eq(pool.tag_of(path), RawTermTag.RUNTIME_FIELD);
+    std.panic.assert_eq(pool.tag_of(path), RawTermTag.runtime_field);
     let origin = TermId.from_raw(pool.extra_word(path, 0usize).unwrap()).unwrap();
     std.panic.assert(pool.bound_parts(origin) matches (0u32, 0u32, 2u32));
 }

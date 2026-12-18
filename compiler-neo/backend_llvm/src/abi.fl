@@ -193,7 +193,7 @@ impl:classify Program {
         let tag = self.pool.*.tag_of(core);
         let ty = self.kind(core)!;
         let def = self.nominal(core);
-        var fields = tag == RawTermTag.RECORD;
+        var fields = tag == RawTermTag.record;
 
         var count = layout.fields.len_usize();
         if def is d? do {
@@ -348,7 +348,11 @@ fn companion() -> Vec<u8> {
     let source = std.fmt.format("/tmp/neo-abi-{}.c", std.process.id());
     let object = std.fmt.format("/tmp/neo-abi-{}.o", std.process.id());
     let code =
-        "struct Pair { unsigned long long x, y; };\nstruct Pair combine_pair(unsigned long long x, struct Pair a) { struct Pair r = { 2*x+a.x, a.y+3*x }; return r; }\nstruct Triple { unsigned long long x, y, z; };\nstruct Triple combine(struct Triple a) { struct Triple r = { a.x + a.y + a.z, a.x, a.y }; return r; }\n";
+        "struct Pair { unsigned long long x, y; };\n"
+        "struct Pair combine_pair(unsigned long long x, struct Pair a) { struct Pair r = { 2*x+a.x, "
+        "a.y+3*x }; return r; }\nstruct Triple { unsigned long long x, y, z; };\n"
+        "struct Triple combine(struct Triple a) { struct Triple r = { a.x + a.y + a.z, a.x, a.y }; "
+        "return r; }\n";
     std.fs.write_slice(source.as_str(), luna_base.str_as_bytes(code)).unwrap();
     var cc = Command<>.new("cc");
     let _ = cc.arg("-c");
@@ -391,44 +395,44 @@ fn check_c_call(obj: Slice<u8>, indirect: bool) {
     var pool = SemanticPool<>.new();
     let raw = TermId.TY_U64.raw_u32();
     let fields = [3u32, 0u32, raw, 1u32, raw, 2u32, raw];
-    let t = pool.intern(RawTermTag.RECORD, 0u32, fields.as_slice());
+    let t = pool.intern(RawTermTag.record, 0u32, fields.as_slice());
     let triple = TypeId.from_term(pool.ref, t).unwrap();
     let t64 = TypeId.from_term(pool.ref, TermId.TY_U64).unwrap();
     let mut = RuntimeEnvId.EMPTY;
     let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
 
     var u = emit_data.test_unit(pool.ref);
-    let a = u.append(RawIirOp.LIT_U64, 9u64, t64, mut, span);
-    let b = u.append(RawIirOp.LIT_U64, 12u64, t64, mut, span);
-    let c = u.append(RawIirOp.LIT_U64, 21u64, t64, mut, span);
+    let a = u.append(RawIirOp.lit_u64, 9u64, t64, mut, span);
+    let b = u.append(RawIirOp.lit_u64, 12u64, t64, mut, span);
+    let c = u.append(RawIirOp.lit_u64, 21u64, t64, mut, span);
     let terms = [a, b, c];
     let indexes = [0u32, 1u32, 2u32];
     let record = u.encode(terms.as_slice(), indexes.as_slice());
 
-    let data = u.append(RawIirOp.ANON_RECORD, record, triple, mut, span);
+    let data = u.append(RawIirOp.anon_record, record, triple, mut, span);
     let out = if indirect {
         let terms = [t.raw_u32(), 1u32, t.raw_u32(), 2u32];
-        let sig = pool.intern(RawTermTag.FUNCTION, 0u32, terms.as_slice());
-        let callable = u.append(RawIirOp.FN_REF, 1u64, TypeId.from_term(pool.ref, sig).unwrap(), mut, span);
+        let sig = pool.intern(RawTermTag.function, 0u32, terms.as_slice());
+        let callable = u.append(RawIirOp.fn_ref, 1u64, TypeId.from_term(pool.ref, sig).unwrap(), mut, span);
         let args = [callable, data];
         let site = [1u32, 0u32, 0u32, 0u32, 0u32, 0u32];
         let call = u.encode(args.as_slice(), site.as_slice());
-        u.append(RawIirOp.CALL_INDIRECT, call, triple, mut, span)
+        u.append(RawIirOp.call_indirect, call, triple, mut, span)
     } else {
         let inputs = [data];
         let site = [1u32, 1u32, 0u32, 0u32, 0u32, 0u32, 0u32];
         let call = u.encode(inputs.as_slice(), site.as_slice());
-        u.append(RawIirOp.CALL_DIRECT, call, triple, mut, span)
+        u.append(RawIirOp.call_direct, call, triple, mut, span)
     }
 
     let base = [out];
     let first = [0u32];
     let project = u.encode(base.as_slice(), first.as_slice());
-    let x = u.append(RawIirOp.ANON_FIELD, project, t64, mut, span);
+    let x = u.append(RawIirOp.anon_field, project, t64, mut, span);
     let values = [x];
     let conv = [6u32];
     let cast = u.encode(values.as_slice(), conv.as_slice());
-    u.root = u.append(RawIirOp.UNARY_CONV, cast, u.return_ty, mut, span);
+    u.root = u.append(RawIirOp.unary_conv, cast, u.return_ty, mut, span);
 
     var units = Vec<IirUnit<>>.new();
     units.push(u);
@@ -466,35 +470,35 @@ test c_register_pair_after_odd_scalar_and_reordered_fields {
     var pool = SemanticPool<>.new();
     let raw = TermId.TY_U64.raw_u32();
     let fields = [2u32, 0u32, raw, 1u32, raw];
-    let t = pool.intern(RawTermTag.RECORD, 0u32, fields.as_slice());
+    let t = pool.intern(RawTermTag.record, 0u32, fields.as_slice());
     let pair = TypeId.from_term(pool.ref, t).unwrap();
     let t64 = TypeId.from_term(pool.ref, TermId.TY_U64).unwrap();
     let e = RuntimeEnvId.EMPTY;
     let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
     var u = emit_data.test_unit(pool.ref);
-    let a = u.append(RawIirOp.LIT_U64, 9u64, t64, e, span);
-    let b = u.append(RawIirOp.LIT_U64, 15u64, t64, e, span);
-    let c = u.append(RawIirOp.LIT_U64, 28u64, t64, e, span);
+    let a = u.append(RawIirOp.lit_u64, 9u64, t64, e, span);
+    let b = u.append(RawIirOp.lit_u64, 15u64, t64, e, span);
+    let c = u.append(RawIirOp.lit_u64, 28u64, t64, e, span);
     let terms = [b, c];
     let indexes = [1u32, 0u32];
     let record = u.encode(terms.as_slice(), indexes.as_slice());
-    let data = u.append(RawIirOp.ANON_RECORD, record, pair, e, span);
+    let data = u.append(RawIirOp.anon_record, record, pair, e, span);
     let convention = strings.intern("c").unwrap();
     let desc = [t.raw_u32(), 2u32, raw, t.raw_u32(), 10u32, convention.raw_u32()];
-    let sig = pool.intern(RawTermTag.FUNCTION, 0u32, desc.as_slice());
-    let callable = u.append(RawIirOp.FN_REF, 1u64, TypeId.from_term(pool.ref, sig).unwrap(), e, span);
+    let sig = pool.intern(RawTermTag.function, 0u32, desc.as_slice());
+    let callable = u.append(RawIirOp.fn_ref, 1u64, TypeId.from_term(pool.ref, sig).unwrap(), e, span);
     let args = [callable, a, data];
     let site = [2u32, 0u32, 0u32, 0u32, 256u32, 0u32, 0u32];
     let call = u.encode(args.as_slice(), site.as_slice());
-    let out = u.append(RawIirOp.CALL_INDIRECT, call, pair, e, span);
+    let out = u.append(RawIirOp.call_indirect, call, pair, e, span);
     let base = [out];
     let second = [1u32];
     let project = u.encode(base.as_slice(), second.as_slice());
-    let x = u.append(RawIirOp.ANON_FIELD, project, t64, e, span);
+    let x = u.append(RawIirOp.anon_field, project, t64, e, span);
     let values = [x];
     let conv = [6u32];
     let cast = u.encode(values.as_slice(), conv.as_slice());
-    u.root = u.append(RawIirOp.UNARY_CONV, cast, u.return_ty, e, span);
+    u.root = u.append(RawIirOp.unary_conv, cast, u.return_ty, e, span);
     var units = Vec<IirUnit<>>.new();
     units.push(u);
     var cfg = tests.config(0u8, .native_object);
@@ -519,8 +523,8 @@ test homogeneous_half_and_bfloat_unions_share_their_largest_member {
         var pool = SemanticPool<>.new();
         let mut = luna_base.DeclId.new(0u32).unwrap();
         let pair = [2u32, 0u32, scalar.raw_u32(), 1u32, scalar.raw_u32()];
-        let fields = [scalar, pool.intern(RawTermTag.RECORD, 0u32, pair.as_slice())];
-        let core = pool.alloc_term(RawTermTag.NOMINAL_NULLARY, mut.raw_u32());
+        let fields = [scalar, pool.intern(RawTermTag.record, 0u32, pair.as_slice())];
+        let core = pool.alloc_term(RawTermTag.nominal_nullary, mut.raw_u32());
         var world = luna_pool.PoolLayoutWorld<>.new(pool.ref);
         world.register(mut, .shared_storage, fields.as_slice());
         var strings = StringPool<>.new();

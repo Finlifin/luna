@@ -12,10 +12,10 @@ use std.prelude.*;
 use unit_elab.ElabErr;
 
 impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
-    fn bit_vector(*self, t: TypeRef) -> bool = fc.pool.tag_of(t.core) == RawTermTag.PRIMITIVE_BITVEC;
+    fn bit_vector(*self, t: TypeRef) -> bool = fc.pool.tag_of(t.core) == RawTermTag.primitive_bitvec;
 
     fn bit_domain(*self, width: u32) -> TypeRef =
-        ty(fc.pool.alloc_term(RawTermTag.PRIMITIVE_BITVEC, width));
+        ty(fc.pool.alloc_term(RawTermTag.primitive_bitvec, width));
 
     fn bit_width(*self, t: TypeRef) -> !ElabErr u32 {
         if self.nominal(t.core) is d? do {
@@ -38,7 +38,7 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let t = self.value_type(source);
         return source while self.bit_vector(t);
         let width = self.bit_width(t)!;
-        self.emit(n, RawOp.TAKE_VIEW, source.raw_u32().as(u64), self.bit_domain(width))
+        self.emit(n, RawOp.take_view, source.raw_u32().as(u64), self.bit_domain(width))
     }
 
     fn convert_bits(*self, n: HirNode, source: ExprId, target: TermId) -> !ElabErr ExprId {
@@ -71,10 +71,10 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         if old < width {
             let high = self.bit_value(n, self.bit_domain(width - old), 0u128)!;
             let full = self.bit_domain(width);
-            bits = self.emit(n, RawOp.BIT_CONCAT, pack2(high.raw_u32(), source.raw_u32()), full);
+            bits = self.emit(n, RawOp.bit_concat, pack2(high.raw_u32(), source.raw_u32()), full);
             return bits while domain == full;
         }
-        self.emit(n, RawOp.UNARY_CONV, pack_sub(0u8, bits.raw_u32()), domain)
+        self.emit(n, RawOp.unary_conv, pack_sub(0u8, bits.raw_u32()), domain)
     }
 
     fn bit_literal(*self, n: HirNode, target: TypeRef) -> !ElabErr ExprId {
@@ -95,8 +95,8 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             words.push(number'bitvec[0..32].as(u32));
             number = number.wrapping_shr(32u32);
         }
-        let value = fc.pool.intern(RawTermTag.VAL_BITVEC, 0u32, words.as_slice());
-        self.emit(n, RawOp.LIT_TERM, value.raw_u32().as(u64), target)
+        let value = fc.pool.intern(RawTermTag.val_bitvec, 0u32, words.as_slice());
+        self.emit(n, RawOp.lit_term, value.raw_u32().as(u64), target)
     }
 
     fn bit_binary(*self, n: HirNode, a: ExprId, b: ExprId, symbol: str) -> !ElabErr ExprId {
@@ -107,16 +107,16 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         if symbol == "++" {
             let width =
                 fc.pool.data_of(t.core).checked_add(fc.pool.data_of(rhs.core)).ok_or(ElabErr.InvalidType)!;
-            return self.emit(n, RawOp.BIT_CONCAT, inputs, self.bit_domain(width));
+            return self.emit(n, RawOp.bit_concat, inputs, self.bit_domain(width));
         }
         return error ElabErr.TypeMismatch while t != rhs;
         symbol match {
-            "and" => self.emit(n, RawOp.AND, inputs, t),
-            "or" => self.emit(n, RawOp.OR, inputs, t),
+            "and" => self.emit(n, RawOp.and_op, inputs, t),
+            "or" => self.emit(n, RawOp.or_op, inputs, t),
             "==" or "!=" => {
-                let equal = self.emit(n, RawOp.BIT_EQ, inputs, ty(TermId.TY_BOOL));
+                let equal = self.emit(n, RawOp.bit_eq, inputs, ty(TermId.TY_BOOL));
                 return equal while symbol == "==";
-                self.emit(n, RawOp.NOT, equal.raw_u32().as(u64), ty(TermId.TY_BOOL))
+                self.emit(n, RawOp.not_op, equal.raw_u32().as(u64), ty(TermId.TY_BOOL))
             },
             _ => error ElabErr.TypeMismatch,
         }
@@ -232,7 +232,7 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 words.push(.word(field.index.as(u32)));
             }
             if dynamic.is_none() {
-                return self.packet(n, RawOp.BIT_ASSIGN, .expr(rhs), words.as_slice(), out);
+                return self.packet(n, RawOp.bit_assign, .expr(rhs), words.as_slice(), out);
             }
         } else {
             words.push(.expr(rhs));
@@ -249,9 +249,9 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
 
         if pointer is p? do {
-            return self.packet(n, RawOp.BIT_WRITE_PTR, .expr(p), words.as_slice(), out);
+            return self.packet(n, RawOp.bit_write_ptr, .expr(p), words.as_slice(), out);
         }
-        self.packet(n, RawOp.BIT_UPDATE, .expr(rhs), words.as_slice(), out)
+        self.packet(n, RawOp.bit_update, .expr(rhs), words.as_slice(), out)
     }
 
     fn bit_access(*self, n: HirNode, base: ExprId) -> !ElabErr ExprId {
@@ -263,16 +263,16 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 return error ElabErr.InvalidExpression while i >= width.as(u64);
             }
             return self
-                .emit(n, RawOp.BIT_INDEX, pack2(base.raw_u32(), offset.raw_u32()), self.bit_domain(1u32));
+                .emit(n, RawOp.bit_index, pack2(base.raw_u32(), offset.raw_u32()), self.bit_domain(1u32));
         }
         let (lo, hi) = self.bit_slice(self.node(position), width)!;
         let out = self.bit_domain(hi - lo);
         if hi <= u16.MAX.as(u32) {
             let bounds = lo + hi.wrapping_shl(16u32);
-            return self.emit(n, RawOp.BIT_SLICE, pack2(base.raw_u32(), bounds), out);
+            return self.emit(n, RawOp.bit_slice, pack2(base.raw_u32(), bounds), out);
         }
         let bounds = [BodyOperand.word(lo), BodyOperand.word(hi)];
-        self.packet(n, RawOp.BIT_SLICE_WIDE, .expr(base), bounds.as_slice(), out)
+        self.packet(n, RawOp.bit_slice_wide, .expr(base), bounds.as_slice(), out)
     }
 }
 
@@ -286,10 +286,10 @@ test bitvec_reads_have_logical_width_and_reject_implicit_truncation {
                 code.ref,
             )
             .unwrap();
-    std.panic.assert(expr_tests.contains(body.ref, RawOp.BIT_SLICE));
-    std.panic.assert(expr_tests.contains(body.ref, RawOp.BIT_CONCAT));
-    std.panic.assert(expr_tests.contains(body.ref, RawOp.TAKE_VIEW));
-    std.panic.assert(expr_tests.contains(body.ref, RawOp.UNARY_CONV));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.bit_slice));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.bit_concat));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.take_view));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.unary_conv));
     std
         .panic
         .assert(
@@ -347,8 +347,8 @@ test bitvec_writes_preserve_snapshots_and_check_place_authority {
                 code.ref,
             )
             .unwrap();
-    std.panic.assert(expr_tests.contains(write.ref, RawOp.BIT_WRITE_PTR));
-    std.panic.assert(expr_tests.contains(write.ref, RawOp.BIT_UPDATE));
+    std.panic.assert(expr_tests.contains(write.ref, RawOp.bit_write_ptr));
+    std.panic.assert(expr_tests.contains(write.ref, RawOp.bit_update));
     std
         .panic
         .assert(

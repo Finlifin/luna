@@ -21,7 +21,7 @@ use verify_summary.{FnVerificationSummary, VerifyFlags}
 
 fn save(pool: *SemanticPool<>, images: Slice<MappedFlimg>, root: TermId, path: str) -> !FlimgErr u32 {
     let arguments = [root];
-    let head_term = pool.application(RawTermTag.NOMINAL, DeclId.new(0u32).unwrap(), arguments.as_slice());
+    let head_term = pool.application(RawTermTag.nominal, DeclId.new(0u32).unwrap(), arguments.as_slice());
     let start = TermPlan.make(pool, 0u32)!;
     let (plan, terms) = start.encode(pool)!;
     let disk = plan.term(root)!;
@@ -42,8 +42,8 @@ fn save(pool: *SemanticPool<>, images: Slice<MappedFlimg>, root: TermId, path: s
     var builder = BodyIrBuilder<>.new(DeclId.new(0u32).unwrap());
     let atoms = [RuntimeAtom.local_slot(73u32)];
     let env = pool.intern_env(atoms.as_slice());
-    let _ = builder.push_expr(RawOp.UNIT, 0u64, TypeRef.pure_core(TermId.TY_UNIT));
-    let expr = builder.push_expr(RawOp.LOCAL_READ, 1u64, TypeRef.with_env(root, env));
+    let _ = builder.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.TY_UNIT));
+    let expr = builder.push_expr(RawOp.local, 1u64, TypeRef.with_env(root, env));
     let body = builder.finish(expr)! {
         _ => return error FlimgErr.InvalidRecord,
     }
@@ -77,7 +77,7 @@ fn save(pool: *SemanticPool<>, images: Slice<MappedFlimg>, root: TermId, path: s
         precision: 2u32,
     }
 
-    let head = pool.tag_of(root).raw.as(u32);
+    let head = pool.tag_of(root).code().as(u32);
     std.panic.assert(builder2.add(head, e));
     var fallback = e;
     fallback.precision = 0u32;
@@ -125,7 +125,7 @@ fn optional_of(pool: *SemanticPool<>, base: TermId, lane: u8) -> TermId {
     let empty = Vec<u32>.new();
     pool
         .intern(
-            RawTermTag.OPTIONAL,
+            RawTermTag.optional,
             base.raw_u32(),
             empty.as_slice(),
             .local = PoolLocal.new(lane).unwrap(),
@@ -135,7 +135,7 @@ fn optional_of(pool: *SemanticPool<>, base: TermId, lane: u8) -> TermId {
 fn exercise(a: str, b: str, other: str) -> !FlimgErr void {
     let first = do {
         var original = SemanticPool<>.new();
-        let ptr = original.alloc_term(RawTermTag.POINTER, TermId.TY_I32.raw_u32());
+        let ptr = original.alloc_term(RawTermTag.pointer, TermId.TY_I32.raw_u32());
         let opt = optional_of(original.ref, ptr, 7u8);
         let empty = Vec<MappedFlimg>.new();
         let disk = save(original.ref, empty.as_slice(), opt, a)!;
@@ -159,7 +159,7 @@ fn exercise(a: str, b: str, other: str) -> !FlimgErr void {
         let extra = img.summary_extra(s.footprint)!;
         std.panic.assert_eq(extra.get(4usize).unwrap(), 15u8);
         let trait_id = DeclId.new(0u32).unwrap();
-        let bucket = img.find_impls(pool.ref, trait_id, RawTermTag.OPTIONAL.raw.as(u32))!;
+        let bucket = img.find_impls(pool.ref, trait_id, RawTermTag.optional.code().as(u32))!;
         std.panic.assert_eq(bucket.len, 1u32);
 
         let entry = img.impl_entry(pool.ref, bucket.start_usize())!;
@@ -194,7 +194,7 @@ fn exercise(a: str, b: str, other: str) -> !FlimgErr void {
         images.push(img);
 
         let upstream = pool.mapped_term(128u8, first).unwrap();
-        std.panic.assert_eq(pool.tag_of(upstream), RawTermTag.OPTIONAL);
+        std.panic.assert_eq(pool.tag_of(upstream), RawTermTag.optional);
         let ptr = TermId.from_raw(pool.data_of(upstream)).unwrap();
         std.panic.assert_eq(pool.data_of(ptr), TermId.TY_I32.raw_u32());
         std.panic.assert_eq(optional_of(pool.ref, ptr, 9u8), upstream);
@@ -207,22 +207,22 @@ fn exercise(a: str, b: str, other: str) -> !FlimgErr void {
     var images = Vec<MappedFlimg>.new();
     let sibling = do {
         var independent = SemanticPool<>.new();
-        let ptr = independent.alloc_term(RawTermTag.POINTER, TermId.TY_I32.raw_u32());
+        let ptr = independent.alloc_term(RawTermTag.pointer, TermId.TY_I32.raw_u32());
         let args = [ptr];
         let named =
             independent
-                .application(RawTermTag.NORMAL_FORM_TYPE, DeclId.new(1u32).unwrap(), args.as_slice());
+                .application(RawTermTag.normal_form_type, DeclId.new(1u32).unwrap(), args.as_slice());
         let result = optional_of(independent.ref, named, 5u8);
         save(independent.ref, images.as_slice(), result, other)!
     }
 
     let unrelated = open_image(pool.ref, images.as_slice(), other)!;
     images.push(unrelated);
-    let shared = pool.alloc_term(RawTermTag.POINTER, TermId.TY_I32.raw_u32());
+    let shared = pool.alloc_term(RawTermTag.pointer, TermId.TY_I32.raw_u32());
     std.panic.assert_eq(shared.lane(), 128u8);
 
     let args = [shared];
-    let named = pool.application(RawTermTag.NORMAL_FORM_TYPE, DeclId.new(1u32).unwrap(), args.as_slice());
+    let named = pool.application(RawTermTag.normal_form_type, DeclId.new(1u32).unwrap(), args.as_slice());
     std.panic.assert_eq(named.lane(), 128u8);
     std.panic.assert_eq(optional_of(pool.ref, named, 1u8), pool.mapped_term(128u8, sibling).unwrap());
     std.panic.assert_eq(pool.local_term_count(), 64usize);
@@ -243,7 +243,7 @@ fn exercise(a: str, b: str, other: str) -> !FlimgErr void {
     std.panic.assert_eq(reference.local_idx(), first);
 
     let data = [1u32, 0u32, 2u32, 0u32];
-    let handle = pool.intern(RawTermTag.VAL_STORE_HANDLE, 2u32, data.as_slice());
+    let handle = pool.intern(RawTermTag.val_store_handle, 2u32, data.as_slice());
     std
         .panic
         .assert(save(pool.ref, images.as_slice(), handle, other) matches error FlimgErr.NonPersistentTerm);
@@ -280,7 +280,7 @@ test mapped_signature_checks_large_anchored_payload_only_on_demand {
         for _ in 0usize..50000usize {
             args.push(TermId.TY_U32);
         }
-        let ty = source.ref.pool.application(RawTermTag.NOMINAL, decl, args.as_slice());
+        let ty = source.ref.pool.application(RawTermTag.nominal, decl, args.as_slice());
         std
             .panic
             .assert(
@@ -324,7 +324,7 @@ test constant_product_is_relocated_independently_of_its_signature {
         var source = Fcu<>.new(target);
         let name = source.ref.strings.intern("answer").unwrap();
         let id = source.ref.decls.add(.name = name, .exported = true);
-        let value = source.ref.pool.alloc_term(RawTermTag.VAL_STR, name.raw_u32());
+        let value = source.ref.pool.alloc_term(RawTermTag.val_str, name.raw_u32());
         std
             .panic
             .assert(
@@ -352,7 +352,7 @@ test constant_product_is_relocated_independently_of_its_signature {
     reader.mount_upstream_flimg(path.as_str(), key).unwrap();
     let v = reader.const_value(owner).unwrap().unwrap().term();
     std.panic.assert_eq(reader.signature(owner).unwrap().unwrap().term(), TermId.TY_STR);
-    std.panic.assert_eq(reader.ref.pool.tag_of(v), RawTermTag.VAL_STR);
+    std.panic.assert_eq(reader.ref.pool.tag_of(v), RawTermTag.val_str);
     std.panic.assert_eq(reader.ref.pool.data_of(v), reader.ref.strings.lookup("answer").unwrap().raw_u32());
     std
         .panic

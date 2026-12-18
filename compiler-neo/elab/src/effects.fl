@@ -111,7 +111,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     }
 
     fn operations(*self, row: TypeRef) -> !ElabErr Vec<Operation> {
-        return error ElabErr.InvalidType while fc.pool.tag_of(row.core) != RawTermTag.EFFECT_QUALIFIED;
+        return error ElabErr.InvalidType while fc.pool.tag_of(row.core) != RawTermTag.effect_qualified;
         let count = fc.pool.extra_word(row.core, 1usize).unwrap().as(usize);
         var entries = Vec<Operation>.new();
         var at = 2usize;
@@ -169,7 +169,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
     fn body_result(*self, id: HirNodeId, required: ?TypeRef) -> !ElabErr ExprId {
         if required is result? do {
-            if fc.pool.tag_of(result.core) == RawTermTag.EFFECT_QUALIFIED {
+            if fc.pool.tag_of(result.core) == RawTermTag.effect_qualified {
                 self.ambient.* = result;
                 self.returns.* = self.operand_type(result);
                 let value = self.check(id, self.returns.*)!;
@@ -183,7 +183,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 return self
                     .packet(
                         self.node(id),
-                        RawOp.EFFECT_COMPUTATION,
+                        RawOp.effect_computation,
                         .expr(value),
                         packet.as_slice(),
                         result,
@@ -211,7 +211,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             j += 1usize;
         }
         let out = ty(self.signature_term(op.sig, 0usize)!);
-        self.packet(n, RawOp.EFFECT_REQUEST, .word(slot * 256u32 + op.abi), words.as_slice(), out)
+        self.packet(n, RawOp.effect_request, .word(slot * 256u32 + op.abi), words.as_slice(), out)
     }
 
     fn called_operation(*self, source: HirNodeId) -> !ElabErr ?Operation {
@@ -265,7 +265,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         for i in 0usize..slots.len() {
             words.push(.word(self.slot_for(slots.get(i).unwrap())!));
         }
-        self.packet(n, RawOp.EFFECT_RUN, .expr(value), words.as_slice(), self.operand_type(row).unwrap())
+        self.packet(n, RawOp.effect_run, .expr(value), words.as_slice(), self.operand_type(row).unwrap())
     }
 
     fn arm_operation(*self, arm: HirNode) -> !ElabErr DeclId {
@@ -326,7 +326,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             env: result.env,
         }
         let packet = [BodyOperand.word(1u32), BodyOperand.decl(op.id), BodyOperand.word(op.key)];
-        self.packet(call, RawOp.EFFECT_COMPUTATION, .expr(value), packet.as_slice(), row)
+        self.packet(call, RawOp.effect_computation, .expr(value), packet.as_slice(), row)
     }
 
     -- These ABI bridges are supplied by the trusted standard package.
@@ -398,7 +398,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         self
             .packet(
                 n,
-                RawOp.FUNCTION_INSTANCE,
+                RawOp.function_instance,
                 .decl(decl),
                 words.as_slice(),
                 TypeRef.with_env(sig, subject.env),
@@ -422,14 +422,14 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             return error ElabErr.BudgetExhausted while depth > 128usize;
 
             if depth > 1usize {
-                place = self.emit(n, RawOp.READ_PTR, place.raw_u32().as(u64), self.pointer_to(subject));
+                place = self.emit(n, RawOp.read_ptr, place.raw_u32().as(u64), self.pointer_to(subject));
             }
         }
 
         let _ =
             self.trial_method(subject, protocol, Slice<TypeRef>.empty(), true)!.ok_or(ElabErr.InvalidCall)!;
         let pointer = if depth == 0usize {
-            self.emit(n, RawOp.ADDRESS_OF, place.raw_u32().as(u64), self.pointer_to(subject))
+            self.emit(n, RawOp.address_of, place.raw_u32().as(u64), self.pointer_to(subject))
         } else {
             place
         }
@@ -439,7 +439,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let work = self.check(self.child(n, 0usize)!, want)!;
         let words = [BodyOperand.expr(pointer), BodyOperand.expr(acquire), BodyOperand.expr(release)];
         let installed =
-            self.packet(n, RawOp.EFFECT_USING, .expr(work), words.as_slice(), self.value_type(work))!;
+            self.packet(n, RawOp.effect_using, .expr(work), words.as_slice(), self.value_type(work))!;
         let setup = [root.binding];
         self.finish_steps(n, setup.as_slice(), installed)
     }
@@ -493,7 +493,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         packet.push(.word(forwarded.len().as(u32) / 2u32));
         packet.extend_from_slice(handled.as_slice());
         packet.extend_from_slice(forwarded.as_slice());
-        self.packet(n, RawOp.EFFECT_HANDLE, .expr(value), packet.as_slice(), result)
+        self.packet(n, RawOp.effect_handle, .expr(value), packet.as_slice(), result)
     }
 }
 
@@ -579,11 +579,11 @@ test explicit_stack_pool_requires_trusted_bridges_and_evidence {
         "where P, requires P :- StackPool; fn run(p:*P) -> u32 where P :- StackPool { (42u32).use(p) }";
     let body =
         expr_tests.program(text, code.ref, .attrs_protocols = true, .standard_runtime = true).unwrap();
-    std.panic.assert(expr_tests.contains(body.ref, RawOp.EFFECT_USING));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.effect_using));
     std.panic.assert_eq(body.ref.witnesses_slice().len(), 1usize);
     var bridges = 0usize;
     for i in 0usize..body.ref.expr_count() {
-        if body.ref.ops_slice()[i].* == RawOp.FUNCTION_INSTANCE {
+        if body.ref.ops_slice()[i].* == RawOp.function_instance {
             bridges += 1usize;
         }
     }

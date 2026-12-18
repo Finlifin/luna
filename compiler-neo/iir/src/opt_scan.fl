@@ -26,7 +26,7 @@ fn induction(
     let .assign_local(store) = assignment else { return null; }
     let add = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: store.value }
     let .int_binary(sum) = add else { return null; }
-    return null while sum.code != RawOp.INT_ADD.raw.as(u32);
+    return null while sum.code != RawOp.int_add.code().as(u32);
     let stride = evaluate(unit, pool, sum.right)?.value;
     let previous = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: sum.left }
     let .local(old) = previous else { return null; }
@@ -77,14 +77,14 @@ fn recognizes(
             -- position by eight or by scaling a byte index by eight.
             let end = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: part.end }
             let .int_binary(sum) = end else { return false; }
-            return false while sum.code != RawOp.INT_ADD.raw.as(u32) or sum.left != part.start;
+            return false while sum.code != RawOp.int_add.code().as(u32) or sum.left != part.start;
 
             let span? = evaluate(unit, pool, sum.right) else { return false; }
             return false while span.value != 8u64;
             let start = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: part.start }
             start match {
                 .local(_) if stride == 8u64 => (part.source, part.start),
-                .int_binary(scale) if stride == 1u64 and scale.code == RawOp.INT_MUL.raw.as(u32) => {
+                .int_binary(scale) if stride == 1u64 and scale.code == RawOp.int_mul.code().as(u32) => {
                     let factor? = evaluate(unit, pool, scale.right) else { return false; }
                     return false while factor.value != 8u64;
                     (part.source, scale.left)
@@ -125,7 +125,7 @@ where
         let data = unit.try_encode(inputs.as_slice(), metadata.as_slice())! {
             _ => continue,
         }
-        unit.rewrite(id, RawIirOp.LOOP_OP, data);
+        unit.rewrite(id, RawIirOp.loop_op, data);
         changed += 1usize;
     }
     changed

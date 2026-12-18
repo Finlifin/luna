@@ -24,7 +24,7 @@ impl:reflection Vm {
         }
         if v.as_term_id() is t? do {
             let tag = self.pool.*.tag_of(t);
-            return self.pool.*.data_of(t) while tag == RawTermTag.VAL_STR or tag == RawTermTag.VAL_SYMBOL;
+            return self.pool.*.data_of(t) while (tag matches .val_str or .val_symbol);
             return error ComptimeErr.InvalidValue;
         }
         let row = self.arena.row(v)!;
@@ -57,7 +57,7 @@ impl:reflection Vm {
 
         let pool = self.pool.*;
         return error ComptimeErr.InvalidBody while anon
-            and (pool.tag_of(i.ty) != RawTermTag.RECORD or pool.extra_word(i.ty, 0usize) != i.x);
+            and (pool.tag_of(i.ty) != RawTermTag.record or pool.extra_word(i.ty, 0usize) != i.x);
         let out =
             self
                 .arena
@@ -123,7 +123,7 @@ impl:reflection Vm {
         i: Inst,
         tail: Slice<u32>,
     ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
-        if i.op == luna_body_ir.RawOp.REFLECT_UNARY.raw and i.x == luna_body_ir.RawOp.DECL_ATTRIBUTES {
+        if i.op == luna_body_ir.RawOp.reflect_unary.code() and i.x == luna_body_ir.RawOp.DECL_ATTRIBUTES {
             let decl = luna_base.DeclId.new(i.y).ok_or(ComptimeErr.InvalidBody)!;
             return self.observed(.decl_attributes(decl), i.ty)#;
         }
@@ -165,7 +165,7 @@ impl:reflection Vm {
             key = self.index_of(self.get(f, tail[1usize].*)!)!;
         }
 
-        if (i.op >= 130u8 and i.op <= 134u8) or i.op == luna_body_ir.RawOp.FIELD_OFFSET_OF.raw {
+        if (i.op >= 130u8 and i.op <= 134u8) or i.op == luna_body_ir.RawOp.field_offset_of.code() {
             key = self.index_of(self.get(f, i.y)!)!;
         }
 
@@ -187,7 +187,7 @@ impl:reflection Vm {
 
             return values;
         }
-        if i.op == luna_body_ir.RawOp.FIELD_VALUE.raw {
+        if i.op == luna_body_ir.RawOp.field_value.code() {
             let object = self.object(mut_input)!;
             let row = self.arena.row(object)!;
 
@@ -220,7 +220,7 @@ impl:reflection Vm {
         let pool = self.pool.*;
         return error ComptimeErr.InvalidValue while not pool.contains(subject);
 
-        if pool.tag_of(subject) == RawTermTag.RECORD {
+        if pool.tag_of(subject) == RawTermTag.record {
             if i.op == 118u8 and (selector == 8u32 or selector == 9u32) {
                 return self.metadata(i.ty, subject, selector == 9u32);
             }
@@ -264,7 +264,7 @@ impl:reflection Vm {
                 if v.as_term_id() is term? do {
                     return error ComptimeErr.InvalidValue while not pool.contains(term);
 
-                    if pool.tag_of(term) == RawTermTag.VAL_RECORD {
+                    if pool.tag_of(term) == RawTermTag.val_record {
                         return self.arena.materialize(pool, term);
                     }
                 }
@@ -442,21 +442,21 @@ test staged_field_metadata_is_visible_inside_a_generator {
     var b = execution_tests.builder();
     let t = TypeRef.pure_core(TermId.TY_TYPE);
     let sym = SymId.new(5u32).unwrap();
-    let key = b.push_expr(luna_body_ir.RawOp.LIT_SYM, 5u64, TypeRef.pure_core(TermId.TY_SYMBOL));
-    let component = b.push_expr(luna_body_ir.RawOp.TYPE_VALUE, TermId.TY_U64.raw_u32().as(u64), t);
+    let key = b.push_expr(luna_body_ir.RawOp.lit_sym, 5u64, TypeRef.pure_core(TermId.TY_SYMBOL));
+    let component = b.push_expr(luna_body_ir.RawOp.type_value, TermId.TY_U64.raw_u32().as(u64), t);
     let words = [luna_body_ir.BodyOperand.symbol(sym), .expr(component)];
     let fields =
         b
             .packet_expr(
-                luna_body_ir.RawOp.OBJECT,
+                luna_body_ir.RawOp.object,
                 .word(1u32),
                 words.as_slice(),
                 TypeRef.pure_core(TermId.TY_OBJECT),
             )
             .unwrap();
     let staged =
-        b.push_expr(luna_body_ir.RawOp.BUILD_NOMINAL, luna_body_ir.pack2(0u32, fields.raw_u32()), t);
-    let check = b.binary(luna_body_ir.RawOp.TYPE_FIELD_TYPE, staged, key, t).unwrap();
+        b.push_expr(luna_body_ir.RawOp.build_nominal, luna_body_ir.pack2(0u32, fields.raw_u32()), t);
+    let check = b.binary(luna_body_ir.RawOp.type_field_type, staged, key, t).unwrap();
     let body = b.finish(check).unwrap();
     var budget = engine.VmBudget.default_budget();
     let result = staged_query(pool.ref, body.ref, table.ref, budget).unwrap();
@@ -464,7 +464,7 @@ test staged_field_metadata_is_visible_inside_a_generator {
     std.panic.assert_eq(table.len(), 1usize);
     let first = table.get(0usize).unwrap();
     let packet = table.definition(0usize).unwrap().packet.unwrap();
-    std.panic.assert_eq(pool.tag_of(packet), RawTermTag.VAL_RECORD);
+    std.panic.assert_eq(pool.tag_of(packet), RawTermTag.val_record);
     std.panic.assert_eq(pool.extra_word(packet, 1usize).unwrap(), sym.raw_u32());
     std.panic.assert_eq(pool.extra_word(packet, 2usize).unwrap(), TermId.TY_U64.raw_u32());
     std.panic.assert(first.canonical_hash != luna_base.Digest128.ZERO);

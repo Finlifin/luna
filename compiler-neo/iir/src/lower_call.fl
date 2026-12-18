@@ -89,11 +89,11 @@ impl:calls Lower {
         let body = self.body.*;
         let reference = BodyExprView<.body = body> { id: callee }
         var p = Packet.new();
-        var op = RawIirOp.CALL_DIRECT;
+        var op = RawIirOp.call_direct;
         reference match {
             .constant(.function(d)) or .call(.function { decl: d, arguments: _ }) => p.word(d.raw_u32()),
             _ => {
-                op = RawIirOp.CALL_INDIRECT;
+                op = RawIirOp.call_indirect;
                 p.push(self.visit(callee)!);
             },
         }
@@ -107,7 +107,7 @@ impl:calls Lower {
             carried = self.carried_atoms(arguments)!;
         }
 
-        if op == RawIirOp.CALL_DIRECT {
+        if op == RawIirOp.call_direct {
             let frozen = reference match {
                 .call(.function { decl: _, arguments }) => arguments.runtime,
                 _ => RuntimeEnvId.EMPTY,
@@ -156,7 +156,7 @@ impl:calls Lower {
 
         p.word(runtime.raw_u32());
         let call = self.emit(f, op, p.ref);
-        if op == RawIirOp.CALL_DIRECT {
+        if op == RawIirOp.call_direct {
             let target = DeclId.new(p.aux.get(0usize).unwrap()).ok_or(IirVerifyErr.InvalidControlTarget)!;
             let meta = self.fc.*.metadata(target)! {
                 _ => return error IirVerifyErr.InvalidControlTarget,
@@ -172,8 +172,8 @@ impl:calls Lower {
             let pool = self.fc.*.pool;
             var sig = body.ty_of(callee).ok_or(IirVerifyErr.MalformedTypeRef)!.core;
             while
-                pool.tag_of(sig) == RawTermTag.PURE_FUNCTION
-                    or pool.tag_of(sig) == RawTermTag.UNSAFE_FUNCTION
+                pool.tag_of(sig) == RawTermTag.pure_function
+                    or pool.tag_of(sig) == RawTermTag.unsafe_function
             {
                 sig = TermId.from_raw(pool.data_of(sig)).ok_or(IirVerifyErr.MalformedTypeRef)!;
             }
@@ -204,14 +204,14 @@ impl:calls Lower {
             .function {
                 decl,
                 arguments: _,
-            } => return self.push(f, RawIirOp.FN_REF, decl.raw_u32().as(u64)),
+            } => return self.push(f, RawIirOp.fn_ref, decl.raw_u32().as(u64)),
             .intrinsic { family, variant, checked_op, inputs } => {
                 p.word(family.raw_u32());
                 p.word(variant);
                 p.word(checked_op.unwrap_or(u32.MAX));
                 p.word(f.elided.select(1u32, 0u32));
                 self.inputs(p.ref, inputs)!;
-                RawIirOp.INTRINSIC
+                RawIirOp.intrinsic_op
             },
 
             .dyn_cast { value, iface, witness, subject, by_pointer, env_args, env_terms } => {
@@ -239,7 +239,7 @@ impl:calls Lower {
 
                 self.inputs(p.ref, env_args)!;
                 self.fields(p.ref, env_terms)!;
-                RawIirOp.DYN_CAST
+                RawIirOp.dyn_cast
             },
 
             .dyn_call { receiver, iface, member, by_value, arguments, bindings } => {
@@ -250,7 +250,7 @@ impl:calls Lower {
                 p.push(self.visit(receiver)!);
                 self.arguments(p.ref, arguments)!;
                 self.fields(p.ref, bindings)!;
-                RawIirOp.DYN_CALL
+                RawIirOp.dyn_call
             },
 
             .method {
@@ -259,7 +259,7 @@ impl:calls Lower {
                 subject: _,
                 interface_arguments: _,
                 method_arguments: _,
-            } => return self.push(f, RawIirOp.FN_REF, member.raw_u32().as(u64)),
+            } => return self.push(f, RawIirOp.fn_ref, member.raw_u32().as(u64)),
             .comptime_call { decl: _, statements: _, arguments: _, observations: _ }
             or .planned {
                 decl: _,
@@ -330,7 +330,7 @@ impl:calls Lower {
         p.word(w.env_deliveries.len);
         return error IirVerifyErr.DanglingRuntimeEnv while w.env_deliveries.end_usize()
             > self.out.*.deliveries.len();
-        self.emit(f, RawIirOp.CALL_DIRECT, p.ref)
+        self.emit(f, RawIirOp.call_direct, p.ref)
     }
 
     fn closure(*self, f: Frame, c: ClosureExpr) -> !IirVerifyErr IirInstId {
@@ -354,7 +354,7 @@ impl:calls Lower {
                 p.push(self.visit(ExprId.new(init).ok_or(IirVerifyErr.InvalidControlTarget)!)!);
             }
         }
-        self.emit(f, RawIirOp.CLOSURE, p.ref)
+        self.emit(f, RawIirOp.closure, p.ref)
     }
 
     fn error_edges(*self, f: Frame, p: *Packet, source: ExprId) -> !IirVerifyErr void {
@@ -363,7 +363,7 @@ impl:calls Lower {
         let pool = self.fc.*.pool;
         let result = unit.ty_of(id).unwrap().term();
         return error IirVerifyErr.ErrorEffectAbiMismatch while pool.tag_of(result)
-            != RawTermTag.ERROR_QUALIFIED;
+            != RawTermTag.error_qualified;
         let word = pool.extra_word(result, 0usize).ok_or(IirVerifyErr.MalformedTypeRef)!;
         let success = TermId.from_raw(word).ok_or(IirVerifyErr.MalformedTypeRef)!;
         let yes = TypeId.from_term(pool, success).ok_or(IirVerifyErr.MalformedTypeRef)!;
@@ -374,9 +374,9 @@ impl:calls Lower {
         let payload = [2u32, 0u32];
         p.push(id);
         let a = unit.encode(edges.as_slice(), check.as_slice());
-        p.push(unit.append(RawIirOp.ERROR_WRAP, a, boolean, RuntimeEnvId.EMPTY, f.span));
+        p.push(unit.append(RawIirOp.error_wrap, a, boolean, RuntimeEnvId.EMPTY, f.span));
         let b = unit.encode(edges.as_slice(), payload.as_slice());
-        p.push(unit.append(RawIirOp.ERROR_WRAP, b, yes, env, f.span));
+        p.push(unit.append(RawIirOp.error_wrap, b, yes, env, f.span));
     }
 
     fn error_op(*self, f: Frame, op: ErrorExpr) -> !IirVerifyErr IirInstId {
@@ -392,12 +392,12 @@ impl:calls Lower {
                         -- Evaluate the payload first, including side effects.
                         let never = TypeId.from_term(self.fc.*.pool, TermId.TY_NORETURN).unwrap();
                         let abort =
-                            self.out.*.append(RawIirOp.ABORT_OOM, 0u64, never, RuntimeEnvId.EMPTY, f.span);
+                            self.out.*.append(RawIirOp.abort_oom, 0u64, never, RuntimeEnvId.EMPTY, f.span);
                         p.push(source);
                         p.push(abort);
                         p.word(1u32);
 
-                        return self.emit(f, RawIirOp.BLOCK, p.ref);
+                        return self.emit(f, RawIirOp.block, p.ref);
                     }
                     return source while conversion != 1u8
                         and f.ty == ty
@@ -407,7 +407,7 @@ impl:calls Lower {
                 p.push(source);
                 p.word((conversion == 1u8).select(0u32, 3u32));
                 p.word(conversion.as(u32));
-                RawIirOp.ERROR_WRAP
+                RawIirOp.error_wrap
             },
 
             .propagate(source) => {
@@ -424,7 +424,7 @@ impl:calls Lower {
 
                 self.error_edges(f, p.ref, source)!;
                 p.word(0u32);
-                RawIirOp.ERROR_ELIM
+                RawIirOp.error_elim
             },
 
             .handle { value, pre, before, post, after, handlers } => {
@@ -455,7 +455,7 @@ impl:calls Lower {
                     p.push(self.visit(e)!);
                 }
 
-                RawIirOp.ERROR_ELIM
+                RawIirOp.error_elim
             },
         }
         self.emit(f, kind, p.ref)
@@ -467,7 +467,7 @@ impl:calls Lower {
         let key = self.specialize(TypeRef.pure_core(term))!;
         let pool = self.fc.*.pool;
         return error IirVerifyErr.MalformedTypeRef while key.has_runtime_env()
-            or pool.tag_of(key.core) != RawTermTag.EFFECT_QUALIFIED
+            or pool.tag_of(key.core) != RawTermTag.effect_qualified
             or pool.extra_word(key.core, 0usize) != TermId.TY_VOID.raw_u32()
             or pool.extra_word(key.core, 1usize) != 1u32
             or pool.extra_word(key.core, 2usize) != op
@@ -488,24 +488,24 @@ impl:calls Lower {
     fn effect_op(*self, f: Frame, op: EffectExpr) -> !IirVerifyErr IirInstId {
         var p = Packet.new();
         let kind = op match {
-            .resume_with(value) => return self.unary(f, RawIirOp.EFFECT_RESUME, value),
+            .resume_with(value) => return self.unary(f, RawIirOp.effect_resume, value),
             .computation { body, effects } => {
                 p.push(self.visit(body)!);
                 self.effect_keys(p.ref, effects)!;
-                RawIirOp.EFFECT_COMPUTATION
+                RawIirOp.effect_computation
             },
 
             .run { computation, slots } => {
                 p.push(self.visit(computation)!);
                 p.word(0u32);
                 self.fields(p.ref, slots)!;
-                RawIirOp.EFFECT_RUN
+                RawIirOp.effect_run
             },
 
             .propagate(value) => {
                 p.push(self.visit(value)!);
                 p.word(1u32);
-                RawIirOp.EFFECT_RUN
+                RawIirOp.effect_run
             },
 
             .using_pool { computation, pool, acquire, release } => {
@@ -513,13 +513,13 @@ impl:calls Lower {
                 p.push(self.visit(acquire)!);
                 p.push(self.visit(release)!);
                 p.push(self.visit(computation)!);
-                RawIirOp.EFFECT_USING
+                RawIirOp.effect_using
             },
 
             .async_op(value) => {
                 p.push(self.visit(value)!);
                 p.word(3u32);
-                RawIirOp.EFFECT_RUN
+                RawIirOp.effect_run
             },
 
             .request { abi, allowed_index, operation, operation_arguments, signature, arguments } => {
@@ -529,7 +529,7 @@ impl:calls Lower {
                 p.word(self.operation_key(operation.raw_u32(), operation_arguments)!);
                 p.ty(self.specialize(signature)!);
                 self.inputs(p.ref, arguments)!;
-                RawIirOp.EFFECT_REQUEST
+                RawIirOp.effect_request
             },
 
             .handle { computation, handlers, outer } => {
@@ -548,7 +548,7 @@ impl:calls Lower {
 
                 p.aux.set(index, count);
                 self.effect_keys(p.ref, outer)!;
-                RawIirOp.EFFECT_HANDLE
+                RawIirOp.effect_handle
             },
         }
         self.emit(f, kind, p.ref)

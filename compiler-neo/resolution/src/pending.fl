@@ -55,7 +55,7 @@ where
         while current is node? do {
             let args? = node.args else { break; }
             let tag = pool.tag_of(node.core);
-            break while tag != RawTermTag.BOUND and tag != RawTermTag.BOUND_LARGE;
+            break while tag != RawTermTag.bound and tag != RawTermTag.bound_large;
             let (level, index, _) = pool.bound_parts(node.core);
             break while level != binders;
             self.spend()!;
@@ -71,7 +71,7 @@ where
         let pool = self.unit.*.pool;
         let tag = pool.tag_of(pattern);
 
-        if tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE {
+        if (tag matches .bound or .bound_large) {
             let (level, _, _) = pool.bound_parts(pattern);
             return .wildcard while level == binders;
         }
@@ -102,7 +102,7 @@ where
         return .rejected while n != pool.extra_slice(actual).len_usize();
         return .rejected while n == 0usize and pool.data_of(pattern) != pool.data_of(actual);
 
-        let inner = binders + (tag == RawTermTag.FUNCTION).select(1u32, 0u32);
+        let inner = binders + (tag == RawTermTag.function).select(1u32, 0u32);
         var result = Fit.wildcard;
         for i in 0usize..n {
             let x = pool.extra_word(pattern, i).unwrap();

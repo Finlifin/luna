@@ -22,7 +22,7 @@ impl:bitvec Vm {
 
     fn require_width(*self, ty: TermId, n: usize) -> !ComptimeErr void {
         let pool = self.pool.*;
-        return error ComptimeErr.InvalidBody while pool.tag_of(ty) != RawTermTag.PRIMITIVE_BITVEC
+        return error ComptimeErr.InvalidBody while pool.tag_of(ty) != RawTermTag.primitive_bitvec
             or pool.data_of(ty).as(usize) != n;
     }
 
@@ -194,7 +194,7 @@ impl:updates Vm {
         let storage? = TermId.from_raw(tail[0usize].*) else { return error ComptimeErr.InvalidBody; }
         let pool = self.pool.*;
         return error ComptimeErr.InvalidBody while not pool.contains(storage);
-        return error ComptimeErr.PhaseMismatch while pool.tag_of(storage) == RawTermTag.POINTER;
+        return error ComptimeErr.PhaseMismatch while pool.tag_of(storage) == RawTermTag.pointer;
 
         let depth = tail[1usize].*.as(usize);
         return error ComptimeErr.RefPathDepthExceeded while depth

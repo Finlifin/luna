@@ -106,7 +106,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         -- Discard even unreachable callee rows. Discovery scans the entire
         -- postorder column and must never see a comptime function reference.
         u.body.rollback(mark);
-        self.emit(n, RawOp.COMPTIME_VALUE, term.raw_u32().as(u64), t)
+        self.emit(n, RawOp.comptime_value, term.raw_u32().as(u64), t)
     }
 
     fn generator(*self, root: ExprId) -> !ElabErr CodeWitness {
@@ -136,7 +136,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let code = self.check(origin, null)!;
         self.staging.* = before;
         let t = self.value_type(code);
-        return error ElabErr.TypeMismatch while fc.pool.tag_of(t.core) != RawTermTag.CODE_PATTERN;
+        return error ElabErr.TypeMismatch while fc.pool.tag_of(t.core) != RawTermTag.code_pattern;
 
         let proof = self.generator(code)!;
         self.unit.*.body.rollback(mark);
@@ -317,7 +317,7 @@ impl Remap {
                     return self
                         .dest
                         .*
-                        .push_expr(RawOp.COMPTIME_VALUE, term.raw_u32().as(u64), t, .span = self.span.*);
+                        .push_expr(RawOp.comptime_value, term.raw_u32().as(u64), t, .span = self.span.*);
                 }
 
                 self.local(slot.raw_u32())!.as(u64)
@@ -395,7 +395,7 @@ impl Remap {
                         return self.packet(op, .decl(decl), words.as_slice(), t);
                     },
                     .variant { decl, index, fields } => {
-                        if op == RawOp.VARIANT_UNIT {
+                        if op == RawOp.variant_unit {
                             return self
                                 .dest
                                 .*
@@ -465,21 +465,25 @@ impl Remap {
         let hi = data'bitvec[32..64].as(u32);
         let next = depth + 1u32;
         let mapped = when {
-            op == RawPatOp.WILD
-                or op == RawPatOp.UNIT
-                or op == RawPatOp.OPTIONAL_ABSENT
-                or op == RawPatOp.LIT_INLINE
-                or op == RawPatOp.LIT_TERM
-                or op == RawPatOp.VARIANT_UNIT => data,
-            op == RawPatOp.BINDING
-                or op == RawPatOp.OBSERVE => pack2(self.local(lo)!, self.copy_pattern(hi, next)!.raw_u32()),
-            op == RawPatOp.OPTIONAL_PRESENT
-                or op == RawPatOp.ERROR_RESULT => pack2(self.copy_pattern(lo, next)!.raw_u32(), hi),
-            op == RawPatOp.GUARD
-                or op == RawPatOp.THEN => pack2(self.copy_pattern(lo, next)!.raw_u32(), self.child(hi)!),
-            op == RawPatOp.OR or op == RawPatOp.TUPLE or op == RawPatOp.VARIANT => {
+            (op
+                matches .wild
+                or .unit
+                or .optional_absent
+                or .lit_inline
+                or .lit_term
+                or .variant_unit) => data,
+            (op
+                matches .binding
+                or .observe) => pack2(self.local(lo)!, self.copy_pattern(hi, next)!.raw_u32()),
+            (op
+                matches .optional_present
+                or .error_result) => pack2(self.copy_pattern(lo, next)!.raw_u32(), hi),
+            (op
+                matches .guard
+                or .then_op) => pack2(self.copy_pattern(lo, next)!.raw_u32(), self.child(hi)!),
+            (op matches .or_op or .tuple or .variant_op) => {
                 let at = hi.as(usize);
-                let variant = op == RawPatOp.VARIANT;
+                let variant = op == RawPatOp.variant_op;
                 let start = at + variant.select(2usize, 0usize);
                 let count = if variant { self.pat_word(at + 1usize)! } else { lo }
                 var children = Vec<PatId>.new();
@@ -500,7 +504,9 @@ impl Remap {
                                 children.as_slice(),
                                 .span = self.span.*,
                             ),
-                    op == RawPatOp.OR => self.dest.*.or_pattern(children.as_slice(), .span = self.span.*),
+                    op
+                        == RawPatOp.or_op =>
+                        self.dest.*.or_pattern(children.as_slice(), .span = self.span.*),
                     else => self.dest.*.tuple_pattern(children.as_slice(), .span = self.span.*),
                 }
 

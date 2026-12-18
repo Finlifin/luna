@@ -101,31 +101,31 @@ impl:ops Writer {
         let op = b.code;
 
         if not b.check_elided {
-            if op == RawOp.INT_ADD.raw.as(u32) {
+            if op == RawOp.int_add.code().as(u32) {
                 return self.checked(if signed { .sadd_overflow } else { .uadd_overflow }, a, other);
             }
-            if op == RawOp.INT_SUB.raw.as(u32) {
+            if op == RawOp.int_sub.code().as(u32) {
                 return self.checked(if signed { .ssub_overflow } else { .usub_overflow }, a, other);
             }
-            if op == RawOp.INT_MUL.raw.as(u32) {
+            if op == RawOp.int_mul.code().as(u32) {
                 return self.checked(if signed { .smul_overflow } else { .umul_overflow }, a, other);
             }
         }
-        if op == RawOp.INT_DIV_TRUNC.raw.as(u32) or op == RawOp.INT_REM_TRUNC.raw.as(u32) {
+        if op == RawOp.int_div_trunc.code().as(u32) or op == RawOp.int_rem_trunc.code().as(u32) {
             self.guard_division(a, other, signed, b.check_elided);
         }
 
         let which: llvm_kit.Arithmetic = when {
-            op == RawOp.INT_ADD.raw.as(u32) => .add,
-            op == RawOp.INT_SUB.raw.as(u32) => .sub,
-            op == RawOp.INT_MUL.raw.as(u32) => .mul,
-            op == RawOp.INT_DIV_TRUNC.raw.as(u32) => if signed { .sdiv } else { .udiv },
-            op == RawOp.INT_REM_TRUNC.raw.as(u32) => if signed { .srem } else { .urem },
-            op == RawOp.FLOAT_ADD.raw.as(u32) => .fadd,
-            op == RawOp.FLOAT_SUB.raw.as(u32) => .fsub,
-            op == RawOp.FLOAT_MUL.raw.as(u32) => .fmul,
-            op == RawOp.FLOAT_DIV.raw.as(u32) => .fdiv,
-            op == RawOp.FLOAT_REM.raw.as(u32) => .frem,
+            op == RawOp.int_add.code().as(u32) => .add,
+            op == RawOp.int_sub.code().as(u32) => .sub,
+            op == RawOp.int_mul.code().as(u32) => .mul,
+            op == RawOp.int_div_trunc.code().as(u32) => if signed { .sdiv } else { .udiv },
+            op == RawOp.int_rem_trunc.code().as(u32) => if signed { .srem } else { .urem },
+            op == RawOp.float_add.code().as(u32) => .fadd,
+            op == RawOp.float_sub.code().as(u32) => .fsub,
+            op == RawOp.float_mul.code().as(u32) => .fmul,
+            op == RawOp.float_div.code().as(u32) => .fdiv,
+            op == RawOp.float_rem.code().as(u32) => .frem,
             else => return self.compare_values(a, other, op, signed, core),
         }
         self.ir.math(which, a, other)
@@ -156,15 +156,15 @@ impl:ops Writer {
         core: luna_pool.TermId,
     ) -> !LlvmBackendErr Operand {
         let equal =
-            code == RawOp.INT_EQ.raw.as(u32)
-                or code == RawOp.SCALAR_EQ.raw.as(u32)
-                or code == RawOp.TEMPLATE_EQ.raw.as(u32)
-                or code == RawOp.BIT_EQ.raw.as(u32);
-        let different = code == RawOp.INT_NE.raw.as(u32);
-        let less = code == RawOp.INT_LT.raw.as(u32) or code == RawOp.SCALAR_LT.raw.as(u32);
-        let at_most = code == RawOp.INT_LE.raw.as(u32) or code == RawOp.SCALAR_LE.raw.as(u32);
-        let greater = code == RawOp.INT_GT.raw.as(u32) or code == RawOp.SCALAR_GT.raw.as(u32);
-        let at_least = code == RawOp.INT_GE.raw.as(u32) or code == RawOp.SCALAR_GE.raw.as(u32);
+            code == RawOp.int_eq.code().as(u32)
+                or code == RawOp.scalar_eq.code().as(u32)
+                or code == RawOp.template_eq.code().as(u32)
+                or code == RawOp.bit_eq.code().as(u32);
+        let different = code == RawOp.int_ne.code().as(u32);
+        let less = code == RawOp.int_lt.code().as(u32) or code == RawOp.scalar_lt.code().as(u32);
+        let at_most = code == RawOp.int_le.code().as(u32) or code == RawOp.scalar_le.code().as(u32);
+        let greater = code == RawOp.int_gt.code().as(u32) or code == RawOp.scalar_gt.code().as(u32);
+        let at_least = code == RawOp.int_ge.code().as(u32) or code == RawOp.scalar_ge.code().as(u32);
 
         if kind_of(a).floating() {
             let pred: llvm_kit.RealPredicate = when {

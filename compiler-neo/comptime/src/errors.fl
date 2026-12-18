@@ -24,9 +24,9 @@ impl:errors Walk<A, a> where A :- Allocator, quote a: lift *A {
         return while reg == u32.MAX or self.flow.* != 0u8;
         let id? = PatId.new(raw) else { return error ComptimeErr.InvalidBody; }
         let op? = self.body.*.pat_op(id) else { return error ComptimeErr.InvalidBody; }
-        if op != RawPatOp.WILD {
+        if op != RawPatOp.wild {
             let bits = self.body.*.pat_data(id).unwrap();
-            let tail = [op.raw.as(u32), bits'bitvec[0..32].as(u32), bits'bitvec[32..64].as(u32)];
+            let tail = [op.code().as(u32), bits'bitvec[0..32].as(u32), bits'bitvec[32..64].as(u32)];
             self.issue(Inst { op: MATCH_BIND, dst: i.dst, x: i.x }, tail.as_slice())#!;
         }
         self.visit(reg)#!;

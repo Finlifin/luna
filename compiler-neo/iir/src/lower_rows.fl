@@ -34,7 +34,7 @@ fn item(pool: *SemanticPool<>, core: TermId, index: usize) -> !IirVerifyErr Term
 
 impl AllocationContract {
     fn defaulted(self, pool: *SemanticPool<>, recipe: TermId, env: RuntimeEnvId) -> !IirVerifyErr bool {
-        return error IirVerifyErr.PendingComptimeType while pool.tag_of(recipe) != RawTermTag.COMPTIME_CALL
+        return error IirVerifyErr.PendingComptimeType while pool.tag_of(recipe) != RawTermTag.comptime_call
             or pool.extra_word(recipe, 0usize) != self.decider.raw_u32()
             or pool.extra_word(recipe, 2usize) != 0u32
             or pool.extra_word(recipe, 3usize) != 1u32
@@ -42,8 +42,8 @@ impl AllocationContract {
         let arg = item(pool, recipe, 4usize)!;
         let data = pool.data_of(arg);
         let tag = pool.tag_of(arg);
-        return data == self.default_allocator.raw_u32() while tag == RawTermTag.RUNTIME_GLOBAL;
-        return error IirVerifyErr.PendingComptimeType while tag != RawTermTag.HOLE
+        return data == self.default_allocator.raw_u32() while tag == RawTermTag.runtime_global;
+        return error IirVerifyErr.PendingComptimeType while tag != RawTermTag.hole
             or data / 65536u32 != 2u32;
         let slot = data'bitvec[0..16].as(usize);
         let atom = pool.env_atom(env, slot).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
@@ -52,12 +52,12 @@ impl AllocationContract {
 
     fn resolve(self, pool: *SemanticPool<>, ty: TypeRef) -> !IirVerifyErr Resolved {
         let outer = pool.tag_of(ty.core);
-        let row = outer == RawTermTag.ERROR_ROW;
+        let row = outer == RawTermTag.error_row;
         return Resolved {
             ty: ty,
         } while not row
-            and outer != RawTermTag.ERROR_QUALIFIED
-            and outer != RawTermTag.DEFERRED_ERROR_RESULT;
+            and outer != RawTermTag.error_qualified
+            and outer != RawTermTag.deferred_error_result;
         let alloc = self.allocation_error.term();
         return error IirVerifyErr.MalformedTypeRef while TypeId.from_term(pool, alloc).is_none();
 
@@ -69,7 +69,7 @@ impl AllocationContract {
 
         for _ in 0usize..128usize {
             let tag = pool.tag_of(base);
-            if tag == RawTermTag.DEFERRED_ERROR_RESULT {
+            if tag == RawTermTag.deferred_error_result {
                 let recipe = item(pool, base, 0usize)!;
                 let singleton = self.defaulted(pool, recipe, ty.env)!;
                 required = required or not singleton;
@@ -79,12 +79,12 @@ impl AllocationContract {
                 continue;
             }
 
-            break while tag != RawTermTag.ERROR_QUALIFIED and tag != RawTermTag.ERROR_ROW;
+            break while tag != RawTermTag.error_qualified and tag != RawTermTag.error_row;
             let start = if row { 1usize } else { 2usize }
             for i in start..pool.extra_slice(base).len_usize() {
                 let t = item(pool, base, i)!;
 
-                if row and pool.tag_of(t) == RawTermTag.COMPTIME_CALL {
+                if row and pool.tag_of(t) == RawTermTag.comptime_call {
                     let singleton = self.defaulted(pool, t, ty.env)!;
                     required = required or not singleton;
                     removed = removed or singleton;
@@ -116,7 +116,7 @@ impl AllocationContract {
                 words.push(members.get(i).unwrap().raw_u32());
             }
 
-            base = pool.intern(RawTermTag.ERROR_ROW, 0u32, words.as_slice());
+            base = pool.intern(RawTermTag.error_row, 0u32, words.as_slice());
         } else {
             base = pool.error_result(base, members.as_slice());
         }

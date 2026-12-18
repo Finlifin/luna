@@ -103,7 +103,7 @@ where
         let b = value.core;
         let tag = pool.tag_of(a);
 
-        if tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE {
+        if (tag matches .bound or .bound_large) {
             let (level, index, _) = pool.bound_parts(a);
             return error TrialErr.Rejected while pool.sort(a) != pool.sort(b);
             return self.capture(slots, index, value) while level == binders;
@@ -137,7 +137,7 @@ where
         return self.equivalent(pattern, value) while n == 0usize;
         return error TrialErr.Rejected while n != pool.extra_slice(b).len_usize();
 
-        let inner = binders + (tag == RawTermTag.FUNCTION).select(1u32, 0u32);
+        let inner = binders + (tag == RawTermTag.function).select(1u32, 0u32);
         for i in 0usize..n {
             let x = pool.extra_word(a, i).unwrap();
             let y = pool.extra_word(b, i).unwrap();

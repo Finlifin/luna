@@ -88,14 +88,14 @@ impl Task for SignatureJob {
                             fcu
                                 .pool
                                 .intern(
-                                    RawTermTag.NOMINAL_NULLARY,
+                                    RawTermTag.nominal_nullary,
                                     decl.raw_u32(),
                                     empty.as_slice(),
                                     .local = local,
                                 );
                         let words = [frame.raw_u32(), 1u32, frame.raw_u32(), 0u32];
                         let signature =
-                            fcu.pool.intern(RawTermTag.FUNCTION, 0u32, words.as_slice(), .local = local);
+                            fcu.pool.intern(RawTermTag.function, 0u32, words.as_slice(), .local = local);
 
                         std
                             .panic
@@ -117,7 +117,7 @@ impl Task for SignatureJob {
 
         let sig = TermId.from_raw(result.handle).unwrap();
         std.panic.assert_eq(fcu.decls.signature(self.member).unwrap().term(), sig);
-        std.panic.assert_eq(fcu.pool.tag_of(sig), RawTermTag.FUNCTION);
+        std.panic.assert_eq(fcu.pool.tag_of(sig), RawTermTag.function);
         Control.proceed
     }
 }
@@ -169,11 +169,11 @@ fn symbol_record(fc: *Fcu<>, text: str) -> DeclId {
     let sym = fc.strings.intern(text).unwrap();
     let decl = fc.decls.add(.name = sym, .exported = true);
     let words = [1u32, sym.raw_u32(), TermId.TY_I32.raw_u32()];
-    let record = fc.pool.intern_checked(RawTermTag.RECORD, 0u32, words.as_slice()).unwrap();
+    let record = fc.pool.intern_checked(RawTermTag.record, 0u32, words.as_slice()).unwrap();
     let fields =
         [
-            fc.pool.alloc_term(RawTermTag.VAL_STR, sym.raw_u32()),
-            fc.pool.alloc_term(RawTermTag.VAL_SYMBOL, sym.raw_u32()),
+            fc.pool.alloc_term(RawTermTag.val_str, sym.raw_u32()),
+            fc.pool.alloc_term(RawTermTag.val_symbol, sym.raw_u32()),
         ];
     std.panic.assert(fc.decls.set_signature(decl, luna_pool.TypeId.from_term(fc.pool, record).unwrap()));
     std.panic.assert(fc.decls.set_fields(decl, fields.as_slice()));
@@ -187,11 +187,11 @@ fn check_symbol_record(fc: *Fcu<>, lane: u8, text: str) -> !FlimgErr TermId {
     let term = fc.signature(decl)!.unwrap().term();
     std.panic.assert_eq(fc.pool.extra_word(term, 1usize), sym.raw_u32());
     let fields = [1u32, sym.raw_u32(), TermId.TY_I32.raw_u32()];
-    std.panic.assert_eq(fc.pool.intern_checked(RawTermTag.RECORD, 0u32, fields.as_slice()).unwrap(), term);
-    std.panic.assert_eq(fc.field_type(decl, 0usize), fc.pool.alloc_term(RawTermTag.VAL_STR, sym.raw_u32()));
+    std.panic.assert_eq(fc.pool.intern_checked(RawTermTag.record, 0u32, fields.as_slice()).unwrap(), term);
+    std.panic.assert_eq(fc.field_type(decl, 0usize), fc.pool.alloc_term(RawTermTag.val_str, sym.raw_u32()));
     std
         .panic
-        .assert_eq(fc.field_type(decl, 1usize), fc.pool.alloc_term(RawTermTag.VAL_SYMBOL, sym.raw_u32()));
+        .assert_eq(fc.field_type(decl, 1usize), fc.pool.alloc_term(RawTermTag.val_symbol, sym.raw_u32()));
     term
 }
 
@@ -225,7 +225,7 @@ fn produce(path: str, workers: usize) -> !FlimgErr Tuple<Digest256, Digest128, D
         }
     }
 
-    let frame = producer.ref.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, record.raw_u32());
+    let frame = producer.ref.pool.alloc_term(RawTermTag.nominal_nullary, record.raw_u32());
     let ty = TypeRef.pure_core(frame);
     std
         .panic
@@ -394,7 +394,7 @@ fn consume(path: str, key: Digest256, stable: Digest128, summary_hash: Digest128
             body.local_name(consumer.ref.pool, 0usize)!,
             consumer.ref.strings.lookup("forward").unwrap(),
         );
-    std.panic.assert_eq(body.word(32usize)!, RawOp.LOCAL_READ.raw.as(u32));
+    std.panic.assert_eq(body.word(32usize)!, RawOp.local.code().as(u32));
     std.panic.assert_eq(body.expr_type(consumer.ref.pool, 0usize)!, ty);
 
     let observed = consumer.image(128u8).unwrap();
@@ -440,7 +440,7 @@ fn extend_package(source: str, key: Digest256, output: str) -> !FlimgErr Digest2
     let symbol = fc.ref.strings.intern("Batch").unwrap();
     let owner = fc.ref.decls.add(.name = symbol, .exported = true);
     let impl_id = fc.ref.decls.add();
-    let batch = fc.ref.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, owner.raw_u32());
+    let batch = fc.ref.pool.alloc_term(RawTermTag.nominal_nullary, owner.raw_u32());
     let fields = [TermId.TY_U8, original];
     std.panic.assert(fc.ref.decls.set_fields(owner, fields.as_slice()));
     std
@@ -467,7 +467,7 @@ fn extend_package(source: str, key: Digest256, output: str) -> !FlimgErr Digest2
             RuntimeAtom { kind: .rigid_param, payload_a: record.raw_u32(), payload_b: 7u32 },
         ];
     let holes = [fc.ref.pool.runtime_hole(0u16), fc.ref.pool.runtime_hole(1u16)];
-    let core = fc.ref.pool.application(RawTermTag.NOMINAL, owner, holes.as_slice());
+    let core = fc.ref.pool.application(RawTermTag.nominal, owner, holes.as_slice());
     let ty = TypeRef.with_env(core, fc.ref.pool.intern_env(atoms.as_slice()));
     var builder = BodyIrBuilder<>.new(owner);
     let param =
@@ -548,7 +548,7 @@ fn check_chain(
     }
 
     std.panic.assert_eq(fc.field_type(owner, 1usize), frame);
-    std.panic.assert_eq(fc.ref.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, owner.raw_u32()), batch);
+    std.panic.assert_eq(fc.ref.pool.alloc_term(RawTermTag.nominal_nullary, owner.raw_u32()), batch);
     var pt = PerThread<fc.ref>.new(0u8);
     var overlay = ImplOverlay<>.new();
     var arena = InferenceArena<>.new();

@@ -51,7 +51,7 @@ impl RuntimeScope {
             var carrier = entry.ty.core;
             if address {
                 atom.payload_b = 1u32;
-                carrier = pool.alloc_term(RawTermTag.POINTER, carrier.raw_u32());
+                carrier = pool.alloc_term(RawTermTag.pointer, carrier.raw_u32());
             }
             self.atoms.push(atom);
             self.carriers.push(carrier);
@@ -131,7 +131,7 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let input = clauses.input.*;
         let id = input.hir.child(param, 0usize).ok_or(ElabErr.InvalidType)!;
         let formal = sigs.resolve_type(fc, input, decl, id)!;
-        let lifted = fc.pool.tag_of(formal) == RawTermTag.LIFT;
+        let lifted = fc.pool.tag_of(formal) == RawTermTag.lift_op;
         let inner = if lifted { TermId.from_raw(fc.pool.data_of(formal)).unwrap() } else { formal }
 
         if not defaulted {
@@ -165,11 +165,11 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                             delivery = .from_local_addr(local.raw_u32());
                             atom.payload_b = 1u32;
 
-                            let ptr = fc.pool.alloc_term(RawTermTag.POINTER, info.ty.core.raw_u32());
+                            let ptr = fc.pool.alloc_term(RawTermTag.pointer, info.ty.core.raw_u32());
                             self
                                 .emit(
                                     n,
-                                    RawOp.ADDRESS_OF,
+                                    RawOp.address_of,
                                     read.raw_u32().as(u64),
                                     TypeRef.with_env(ptr, info.ty.env),
                                 )
@@ -184,7 +184,7 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                                 payload_b: index,
                             }
 
-                            let op = if field.decl.is_some() { RawOp.FIELD } else { RawOp.ANON_FIELD }
+                            let op = if field.decl.is_some() { RawOp.field } else { RawOp.anon_field }
                             self.emit(n, op, pack2(read.raw_u32(), index), field.t)
                         },
 
@@ -213,12 +213,12 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             self.type_at(source)!
         }
 
-        return error ElabErr.InvalidType while fc.pool.tag_of(core) != RawTermTag.RUNTIME_GLOBAL;
+        return error ElabErr.InvalidType while fc.pool.tag_of(core) != RawTermTag.runtime_global;
         let global = GlobalRuntimeId.new(fc.pool.data_of(core)).ok_or(ElabErr.InvalidType)!;
         let storage = DeclId.new(global.raw_u32()).ok_or(ElabErr.InvalidType)!;
         let carrier = self.signature(storage)!;
         return error ElabErr.TypeMismatch while inner != carrier
-            and inner != fc.pool.alloc_term(RawTermTag.POINTER, carrier.raw_u32());
+            and inner != fc.pool.alloc_term(RawTermTag.pointer, carrier.raw_u32());
         RuntimeAtom.global(global)
     }
 
@@ -348,7 +348,7 @@ test quote_arguments_accept_address_and_field_delivery {
                 code.ref,
             )
             .unwrap();
-    std.panic.assert(expr_tests.contains(a.ref, RawOp.ADDRESS_OF));
+    std.panic.assert(expr_tests.contains(a.ref, RawOp.address_of));
     std.panic.assert(a.deliveries_slice()[0usize].source.* matches .from_local_addr(0u32));
     let b =
         expr_tests
@@ -358,7 +358,7 @@ test quote_arguments_accept_address_and_field_delivery {
                 code.ref,
             )
             .unwrap();
-    std.panic.assert(expr_tests.contains(b.ref, RawOp.FIELD));
+    std.panic.assert(expr_tests.contains(b.ref, RawOp.field));
     std.panic.assert(b.deliveries_slice()[0usize].source.* matches .from_local_value(0u32));
 }
 

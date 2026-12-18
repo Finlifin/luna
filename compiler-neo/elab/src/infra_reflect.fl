@@ -17,7 +17,7 @@ fn measure(fc: *Fcu<>, id: TermId, selector: u32, value: TypeLayout) -> ?u64 {
             value.size.checked_add(n - 1u64)? / n * n
         },
         3u32 => {
-            return fc.pool.data_of(id).as(u64) while fc.pool.tag_of(id) == RawTermTag.PRIMITIVE_BITVEC;
+            return fc.pool.data_of(id).as(u64) while fc.pool.tag_of(id) == RawTermTag.primitive_bitvec;
             if fc.pool.integer_shape(id) is shape? do {
                 return shape.width.as(u64);
             }
@@ -31,7 +31,7 @@ fn measure(fc: *Fcu<>, id: TermId, selector: u32, value: TypeLayout) -> ?u64 {
 fn layout(fc: *Fcu<>, id: TermId, selector: u32, key: u32) -> ?u64 {
     return null while not fc.pool.contains(id);
     let tag = fc.pool.tag_of(id);
-    if tag == RawTermTag.NOMINAL_NULLARY and selector != 3u32 {
+    if tag == RawTermTag.nominal_nullary and selector != 3u32 {
         let head = DeclId.new(fc.pool.data_of(id))?;
         let cached = fc.layout(head)! {
             _ => return null,
@@ -53,7 +53,7 @@ fn layout(fc: *Fcu<>, id: TermId, selector: u32, key: u32) -> ?u64 {
 
     let target = fc.target.*;
     var world = PoolLayoutWorld<>.new(fc.pool, .pointer_bytes = target.pointer_bytes().as(u32));
-    if tag == RawTermTag.PRIMITIVE or tag == RawTermTag.PRIMITIVE_BITVEC or tag == RawTermTag.POINTER {
+    if (tag matches .primitive or .primitive_bitvec or .pointer) {
         let simple = world.try_layout_of(id)! {
             _ => return null,
         }
@@ -135,12 +135,12 @@ fn members(fc: *Fcu<>, t: TermId, names: bool, input: ?UnitInput) -> ?Vec<Compti
     let pool = fc.pool;
     let tag = pool.tag_of(t);
 
-    if tag == RawTermTag.RECORD {
+    if tag == RawTermTag.record {
         let count = pool.extra_word(t, 0usize)?.as(usize);
         for i in 0usize..count {
             let raw = pool.extra_word(t, 2usize * i + names.select(1usize, 2usize))?;
             let term = if names {
-                pool.alloc_term(RawTermTag.VAL_SYMBOL, raw)
+                pool.alloc_term(RawTermTag.val_symbol, raw)
             } else {
                 TermId.from_raw(raw)?
             }
@@ -177,7 +177,7 @@ fn members(fc: *Fcu<>, t: TermId, names: bool, input: ?UnitInput) -> ?Vec<Compti
             for i in 0usize..count {
                 let name = file.hir.node(variants.get(i)?)?.name?;
                 fields
-                    .push(ComptimeVal.from_term_id(pool.alloc_term(RawTermTag.VAL_SYMBOL, name.raw_u32())));
+                    .push(ComptimeVal.from_term_id(pool.alloc_term(RawTermTag.val_symbol, name.raw_u32())));
             }
 
             return fields;
@@ -187,7 +187,7 @@ fn members(fc: *Fcu<>, t: TermId, names: bool, input: ?UnitInput) -> ?Vec<Compti
             continue while not (field.element
                 matches .clause(.field) or .clause(.enum_variant) or .clause(.union_variant));
             let sym = field.name?;
-            fields.push(ComptimeVal.from_term_id(pool.alloc_term(RawTermTag.VAL_SYMBOL, sym.raw_u32())));
+            fields.push(ComptimeVal.from_term_id(pool.alloc_term(RawTermTag.val_symbol, sym.raw_u32())));
         }
 
         return null while fields.len() != count;
@@ -195,7 +195,7 @@ fn members(fc: *Fcu<>, t: TermId, names: bool, input: ?UnitInput) -> ?Vec<Compti
     }
 
     var args = Vec<TypeRef>.new();
-    if tag == RawTermTag.NOMINAL {
+    if tag == RawTermTag.nominal {
         for j in 2usize..pool.extra_slice(t).len_usize() {
             args.push(TypeRef.pure_core(TermId.from_raw(pool.extra_word(t, j)?)?));
         }
@@ -228,10 +228,10 @@ fn type_id(fc: *Fcu<>, id: TermId) -> ?TermId {
     }
     if words.len() <= 2usize {
         let n = words.get(1usize).unwrap_or(0u32);
-        return fc.pool.alloc_term(RawTermTag.VAL_INT, n) while n <= i32.MAX.as(u32);
+        return fc.pool.alloc_term(RawTermTag.val_int, n) while n <= i32.MAX.as(u32);
     }
     words[0usize].* = (words.len() - 1usize).as(u32);
-    fc.pool.intern(RawTermTag.VAL_INT_BIG, 0u32, words.as_slice())
+    fc.pool.intern(RawTermTag.val_int_big, 0u32, words.as_slice())
 }
 
 fn query(
@@ -244,7 +244,7 @@ fn query(
     input: ?UnitInput,
 ) -> HostObserveReply where quote fc: *Fcu {
     return failed() while not fc.pool.contains(t);
-    if op == RawOp.REFLECT_UNARY.raw and selector == RawOp.TYPE_ATTRIBUTES {
+    if op == RawOp.reflect_unary.code() and selector == RawOp.TYPE_ATTRIBUTES {
         return infra_attrs.observe(pt, input, .type_term(t));
     }
 
@@ -255,14 +255,14 @@ fn query(
         }
     }
 
-    if op == RawOp.TYPE_LAYOUT.raw {
+    if op == RawOp.type_layout.code() {
         let size? = layout(fc, t, selector, key) else { return failed(); }
         let result? = ComptimeVal.from_u64(size, .size = true) else { return failed(); }
 
         return HostObserveReply.ready(result);
     }
-    if op == RawOp.TYPE_KIND.raw or op == RawOp.TYPE_QUALIFIED.raw {
-        let b = if op == RawOp.TYPE_KIND.raw {
+    if op == RawOp.type_kind.code() or op == RawOp.type_qualified.code() {
+        let b = if op == RawOp.type_kind.code() {
             kind(fc, t, selector)
         } else {
             qualified(fc.pool.tag_of(t), selector)
@@ -273,11 +273,11 @@ fn query(
     }
 
     if
-        op == RawOp.TYPE_HAS_FIELD.raw
-            or op == RawOp.TYPE_FIELD_TYPE.raw
-            or op == RawOp.STRUCT_FIELD_TYPE.raw
-            or op == RawOp.FIELD_OFFSET_OF.raw
-            or op == RawOp.FIELD_VALUE.raw
+        op == RawOp.type_has_field.code()
+            or op == RawOp.type_field_type.code()
+            or op == RawOp.struct_field_type.code()
+            or op == RawOp.field_offset_of.code()
+            or op == RawOp.field_value.code()
     {
         let names? = members(fc, t, true, input) else { return failed(); }
 
@@ -285,36 +285,36 @@ fn query(
             let sym = names.get(i).unwrap().as_term_id().unwrap();
             continue while fc.pool.data_of(sym) != key;
 
-            if op == RawOp.FIELD_VALUE.raw {
+            if op == RawOp.field_value.code() {
                 let value? = ComptimeVal.from_u64(i.as(u64), .size = true) else { return failed(); }
                 return HostObserveReply.ready(value);
             }
 
-            if op == RawOp.FIELD_OFFSET_OF.raw {
+            if op == RawOp.field_offset_of.code() {
                 let offset? = layout(fc, t, 4u32, i.as(u32)) else { return failed(); }
                 let value? = ComptimeVal.from_u64(offset, .size = true) else { return failed(); }
 
                 return HostObserveReply.ready(value);
             }
-            return HostObserveReply.ready(ComptimeVal.TRUE) while op == RawOp.TYPE_HAS_FIELD.raw;
+            return HostObserveReply.ready(ComptimeVal.TRUE) while op == RawOp.type_has_field.code();
 
             let fields? = members(fc, t, false, input) else { return failed(); }
             return HostObserveReply.ready(fields.get(i).unwrap());
         }
 
-        return HostObserveReply.ready(ComptimeVal.FALSE) while op == RawOp.TYPE_HAS_FIELD.raw;
+        return HostObserveReply.ready(ComptimeVal.FALSE) while op == RawOp.type_has_field.code();
         return failed();
     }
 
-    if op == RawOp.ENUM_STRUCTURE.raw or op == RawOp.VARIANT_FIELD_TYPE.raw {
+    if op == RawOp.enum_structure.code() or op == RawOp.variant_field_type.code() {
         let owner? = d else { return failed(); }
         let variants? = members(fc, t, false, input) else { return failed(); }
         let selected? = variants.get(variant.as(usize)) else { return failed(); }
         let part? = selected.as_term_id() else { return failed(); }
 
-        if op == RawOp.VARIANT_FIELD_TYPE.raw {
+        if op == RawOp.variant_field_type.code() {
             return failed() while part == TermId.TY_UNIT;
-            if fc.pool.tag_of(part) != RawTermTag.RECORD {
+            if fc.pool.tag_of(part) != RawTermTag.record {
                 return failed() while key != 0u32;
 
                 return HostObserveReply.ready(selected);
@@ -334,7 +334,7 @@ fn query(
         return HostObserveReply.items(fields);
     }
 
-    return failed() while op != RawOp.REFLECT_UNARY.raw;
+    return failed() while op != RawOp.reflect_unary.code();
     selector match {
         4u32 => {
             let owner? = d else { return failed(); }
@@ -360,15 +360,15 @@ fn query(
                 _ => return failed(),
             }
 
-            let word = fc.pool.alloc_term(RawTermTag.VAL_STR, md.name.raw_u32());
+            let word = fc.pool.alloc_term(RawTermTag.val_str, md.name.raw_u32());
             .ready(ComptimeVal.from_term_id(word))
         },
 
         23u32 => .ready(ComptimeVal.from_bool(layout(fc, t, 0u32, u32.MAX).is_none())),
         24u32 => {
-            return failed() while fc.pool.tag_of(t) != RawTermTag.VAL_SYMBOL;
+            return failed() while fc.pool.tag_of(t) != RawTermTag.val_symbol;
 
-            let text = fc.pool.alloc_term(RawTermTag.VAL_STR, fc.pool.data_of(t));
+            let text = fc.pool.alloc_term(RawTermTag.val_str, fc.pool.data_of(t));
             .ready(ComptimeVal.from_term_id(text))
         },
 
@@ -410,7 +410,7 @@ test local_symbol_arguments_force_dependent_field_results_in_the_current_frame {
     }
     let pool = fc.ref.pool;
     let value = evaluated.unwrap();
-    std.panic.assert_eq(pool.tag_of(value), RawTermTag.VAL_RECORD);
+    std.panic.assert_eq(pool.tag_of(value), RawTermTag.val_record);
     let left = TermId.from_raw(pool.extra_word(value, 2usize).unwrap()).unwrap();
     std.panic.assert_eq(pool.data_of(left), 19u32);
     std.panic.assert_eq(pool.extra_word(value, 4usize), TermId.VAL_TRUE.raw_u32());

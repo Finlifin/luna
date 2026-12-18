@@ -204,7 +204,7 @@ impl ReadonlyLane {
     }
 
     fn anchored(*self, i: usize) -> bool {
-        let r = self.raw(i);
+        let r = self.decode_row(i).unwrap();
         if data_is_decl(r.tag) {
             return r.data < 0x8000_0000u32;
         }
@@ -237,12 +237,12 @@ impl ReadonlyLane {
 
     fn byte(*self, index: usize) -> !PoolErr u8 = self.bytes.checked(index, 1usize)!.get(0usize).unwrap();
 
-    fn raw(*self, index: usize) -> Info {
+    fn decode_row(*self, index: usize) -> !PoolErr Info {
         let offset = self.hashes.* + index * 8usize;
         let low = self.word(offset).as(u64);
         let high = self.word(offset + 4usize).as(u64);
         Info {
-            tag: RawTermTag { raw: self.byte(index).unwrap() },
+            tag: RawTermTag.try_from(self.byte(index)!).ok_or(PoolErr.InvalidTerm)!,
             data: self.word(self.data.* + index * 4usize),
             len: self.word(self.len.* + index * 4usize),
             hash: low + high * 4_294_967_296u64,
@@ -295,9 +295,8 @@ impl ReadonlyLane {
     }
 
     fn validate(*self, index: usize) -> !PoolErr void {
-        let r = self.raw(index);
-        return error PoolErr.InvalidTerm while not r.tag.valid();
-        return error PoolErr.LocalHandle while r.tag == RawTermTag.VAL_STORE_HANDLE;
+        let r = self.decode_row(index)!;
+        return error PoolErr.LocalHandle while r.tag == RawTermTag.val_store_handle;
         return error PoolErr.InvalidReference while data_is_term(r.tag)
             and not self.valid_ref(r.data, index);
         return error PoolErr.InvalidReference while data_is_decl(r.tag) and self.decl(r.data).is_none();
@@ -330,7 +329,7 @@ impl ReadonlyLane {
             }
         }
 
-        return error PoolErr.InvalidPayload while r.tag == RawTermTag.EFFECT_QUALIFIED
+        return error PoolErr.InvalidPayload while r.tag == RawTermTag.effect_qualified
             and (roles.next_op != n or roles.second != ops);
     }
 
@@ -350,7 +349,7 @@ impl ReadonlyLane {
     fn lookup(*self, id: TermId) -> ?Info {
         let i = id.local_idx().as(usize);
         return null while i < 64usize or i >= self.count.*;
-        var row = self.raw(i);
+        var row = self.decode_row(i).unwrap();
         if data_is_term(row.tag) {
             row.data = self.remap(id.lane(), row.data);
         }
@@ -376,7 +375,7 @@ impl ReadonlyLane {
     }
 
     fn candidate(*self, lane: u8, i: u32, tag: RawTermTag, data: u32, words: Slice<u32>) -> ?TermId {
-        return null while self.byte(i.as(usize)).unwrap() != tag.raw;
+        return null while self.byte(i.as(usize)).unwrap() != tag.code();
         let id = TermId.pack(lane, i).unwrap();
         let r = self.lookup(id).unwrap();
         return null while r.len.as(usize) != words.len();

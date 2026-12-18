@@ -63,18 +63,19 @@ impl:scopes Binder {
         return error ElabErr.InvalidCall while args.len() != 1usize;
         let width = args[0usize].*;
         let tag = fc.pool.tag_of(width);
-        if tag == RawTermTag.VAL_INT {
-            return fc.pool.alloc_term(RawTermTag.PRIMITIVE_BITVEC, fc.pool.data_of(width));
+        if tag == RawTermTag.val_int {
+            return fc.pool.alloc_term(RawTermTag.primitive_bitvec, fc.pool.data_of(width));
         }
         return error ElabErr.InvalidType while fc.pool.sort(width) != .comptime_val
-            or not (tag == RawTermTag.BOUND
-                or tag == RawTermTag.BOUND_LARGE
-                or tag == RawTermTag.RIGID_VALUE
-                or tag == RawTermTag.ASSOCIATED_VALUE
-                or tag == RawTermTag.NORMAL_FORM_VALUE
-                or tag == RawTermTag.COMPTIME_CALL);
+            or not ((tag
+                matches .bound
+                or .bound_large
+                or .rigid_value
+                or .associated_value
+                or .normal_form_value
+                or .comptime_call));
         let recipe = [self.decl.*.raw_u32(), TermId.TY_TYPE.raw_u32(), 0u32, 1u32, width.raw_u32()];
-        fc.pool.intern(RawTermTag.COMPTIME_CALL, 0u32, recipe.as_slice())
+        fc.pool.intern(RawTermTag.comptime_call, 0u32, recipe.as_slice())
     }
 
     fn member(*self, d: DeclId, name: SymId) -> ?DeclId {
@@ -113,7 +114,7 @@ impl:scopes Binder {
         let id? = source else { return error ElabErr.UnknownName; }
         let item? = fc.decls.source(id) else { return error ElabErr.InvalidType; }
         return error ElabErr.InvalidType while not (item.owner.item_tag matches .const_def or .static_def);
-        fc.pool.alloc_term(RawTermTag.RUNTIME_GLOBAL, id.raw_u32())
+        fc.pool.alloc_term(RawTermTag.runtime_global, id.raw_u32())
     }
 
     fn project(*self, id: HirNodeId, name: SymId) -> !ElabErr TermId {
@@ -171,19 +172,19 @@ impl:scopes Binder {
 
         if h.expr_tag(e) == .deref {
             let (parent, ty) = self.reach_path(self.child(id, 0usize)!, depth + 1u32)!;
-            return error ElabErr.InvalidType while pool.tag_of(ty) != RawTermTag.POINTER;
+            return error ElabErr.InvalidType while pool.tag_of(ty) != RawTermTag.pointer;
             let pointee = TermId.from_raw(pool.data_of(ty)).ok_or(ElabErr.InvalidType)!;
 
             -- A real field index can never be the out - of - range sentinel.
             let pair = [parent.raw_u32(), u32.MAX];
-            return (pool.intern(RawTermTag.RUNTIME_FIELD, 0u32, pair.as_slice()), pointee);
+            return (pool.intern(RawTermTag.runtime_field, 0u32, pair.as_slice()), pointee);
         }
 
         if h.expr_tag(e) != .projection {
             let root = self.reach(id)!;
             let tag = pool.tag_of(root);
             if
-                tag == RawTermTag.HOLE
+                tag == RawTermTag.hole
                     or (h.expr_tag(e) == .resolved_clause_param and pool.sort(root) == .runtime_val)
             {
                 let name = row.name.ok_or(ElabErr.InvalidType)!;
@@ -201,7 +202,7 @@ impl:scopes Binder {
                         continue while not infra_binders.has(item.flags, 1u16);
 
                         let carrier = binder.parameter(arg)!;
-                        if pool.tag_of(carrier) == RawTermTag.LIFT {
+                        if pool.tag_of(carrier) == RawTermTag.lift_op {
                             return (
                                 root,
                                 TermId.from_raw(pool.data_of(carrier)).ok_or(ElabErr.InvalidType)!,
@@ -215,8 +216,8 @@ impl:scopes Binder {
                 }
             }
 
-            return error ElabErr.InvalidType while tag != RawTermTag.BOUND
-                and tag != RawTermTag.BOUND_LARGE;
+            return error ElabErr.InvalidType while tag != RawTermTag.bound
+                and tag != RawTermTag.bound_large;
             let (_, slot, _) = pool.bound_parts(root);
             let item = self.owner.node.*;
             var index = 0u32;
@@ -233,14 +234,14 @@ impl:scopes Binder {
         let (base, declared) = self.reach_path(self.child(id, 0usize)!, depth + 1u32)!;
         let key = row.name.ok_or(ElabErr.InvalidType)!;
         var ty = declared;
-        let indirect = pool.tag_of(ty) == RawTermTag.POINTER;
+        let indirect = pool.tag_of(ty) == RawTermTag.pointer;
 
         if indirect {
             ty = TermId.from_raw(pool.data_of(ty)).ok_or(ElabErr.InvalidType)!;
         }
 
         let tag = pool.tag_of(ty);
-        if tag == RawTermTag.RECORD {
+        if tag == RawTermTag.record {
             for i in 0usize..pool.extra_word(ty, 0usize).unwrap().as(usize) {
                 continue while pool.extra_word(ty, i * 2usize + 1usize) != key.raw_u32();
 
@@ -251,16 +252,16 @@ impl:scopes Binder {
                 let pair = [base.raw_u32(), i.as(u32)];
 
                 return (
-                    pool.intern(RawTermTag.RUNTIME_FIELD, 0u32, pair.as_slice()),
-                    if indirect { pool.alloc_term(RawTermTag.POINTER, field.raw_u32()) } else { field },
+                    pool.intern(RawTermTag.runtime_field, 0u32, pair.as_slice()),
+                    if indirect { pool.alloc_term(RawTermTag.pointer, field.raw_u32()) } else { field },
                 );
             }
 
             return error ElabErr.UnknownName;
         }
-        return error ElabErr.InvalidType while tag != RawTermTag.NOMINAL
-            and tag != RawTermTag.NOMINAL_NULLARY;
-        let head = if tag == RawTermTag.NOMINAL {
+        return error ElabErr.InvalidType while tag != RawTermTag.nominal
+            and tag != RawTermTag.nominal_nullary;
+        let head = if tag == RawTermTag.nominal {
             pool.extra_word(ty, 0usize).unwrap()
         } else {
             pool.data_of(ty)
@@ -279,10 +280,10 @@ impl:scopes Binder {
             if entry.name == key {
                 let field = inner.resolve(inner.child(child, 0usize)!)!;
                 let pair = [base.raw_u32(), position];
-                let path = pool.intern(RawTermTag.RUNTIME_FIELD, 0u32, pair.as_slice());
+                let path = pool.intern(RawTermTag.runtime_field, 0u32, pair.as_slice());
                 var args = Vec<luna_pool.TypeRef>.new();
 
-                if tag == RawTermTag.NOMINAL {
+                if tag == RawTermTag.nominal {
                     for j in 2usize..pool.extra_slice(ty).len_usize() {
                         let t =
                             TermId.from_raw(pool.extra_word(ty, j).unwrap()).ok_or(ElabErr.InvalidType)!;
@@ -293,7 +294,7 @@ impl:scopes Binder {
                 let actual = pool.subst_term(field, args.as_slice()).core;
                 return (
                     path,
-                    if indirect { pool.alloc_term(RawTermTag.POINTER, actual.raw_u32()) } else { actual },
+                    if indirect { pool.alloc_term(RawTermTag.pointer, actual.raw_u32()) } else { actual },
                 );
             }
 
@@ -321,7 +322,7 @@ impl:scopes Binder {
         }
         let path = self.reach(id)!;
         let words = [inner.raw_u32(), TermId.TY_REACHABILITY.raw_u32(), path.raw_u32()];
-        self.fc.*.pool.intern(RawTermTag.REACHABILITY_QUALIFIED, 0u32, words.as_slice())
+        self.fc.*.pool.intern(RawTermTag.refinement, 0u32, words.as_slice())
     }
 
     fn reach(*self, id: HirNodeId) -> !ElabErr TermId {
@@ -337,7 +338,7 @@ impl:scopes Binder {
             let (parent, _) = self.reach_path(self.child(id, 0usize)!, 0u32)!;
             let pair = [parent.raw_u32(), u32.MAX - 1u32];
 
-            return fc.pool.intern(RawTermTag.RUNTIME_FIELD, 0u32, pair.as_slice());
+            return fc.pool.intern(RawTermTag.runtime_field, 0u32, pair.as_slice());
         }
         if kind == .projection or kind == .deref {
             let (path, _) = self.reach_path(id, 0u32)!;

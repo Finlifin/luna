@@ -131,7 +131,7 @@ test nested_trials_rollback_state_and_capture_diagnostics_without_refunding_work
         let _ = u.inf.fresh_meta(Sort.ty, ItemRelSpan.SYNTHETIC);
         u.ptc.assume(.ty_eq(TermId.TY_I32, TermId.TY_U32));
         u.overlay.mount_named_impl(DeclId.new(7u32).unwrap());
-        let _ = u.body.push_expr(RawOp.UNIT, 0u64, TypeRef.pure_core(TermId.TY_UNIT));
+        let _ = u.body.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.TY_UNIT));
         u.slots.push(LocalIdx.new(0u32).unwrap());
         u.uninitialized.push(LocalIdx.new(0u32).unwrap());
         let nested = u
@@ -150,7 +150,7 @@ test nested_trials_rollback_state_and_capture_diagnostics_without_refunding_work
     std.panic.assert_eq(unit.body.body.expr_count(), 0usize);
     std.panic.assert(unit.slots.is_empty() and unit.uninitialized.is_empty());
     let winner = unit.probe(true) do || -> #[emit_diag, comptime_side_effect] ?u32 {
-        let _ = u.body.push_expr(RawOp.UNIT, 0u64, TypeRef.pure_core(TermId.TY_UNIT));
+        let _ = u.body.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.TY_UNIT));
         7u32
     }
     std.panic.assert(winner.unwrap() matches .succeeded(7u32));

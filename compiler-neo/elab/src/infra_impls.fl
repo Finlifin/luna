@@ -76,7 +76,7 @@ fn trait_requirements(
         if args.is_empty() {
             obligations.push(.satisfies(x, trait_decl));
         } else {
-            let instance = fc.pool.application(RawTermTag.NOMINAL, trait_decl, args.as_slice());
+            let instance = fc.pool.application(RawTermTag.nominal, trait_decl, args.as_slice());
             obligations.push(.applied(x, instance));
         }
     }
@@ -105,7 +105,7 @@ fn predicate_call(
         matches .path or .resolved_def or .projection or .nf_call);
     let pool = b.fc.*.pool;
     let call = b.recipe(id, false, .deferred = true)!;
-    return error ElabErr.Unsupported while pool.tag_of(call) != RawTermTag.COMPTIME_CALL;
+    return error ElabErr.Unsupported while pool.tag_of(call) != RawTermTag.comptime_call;
     return error ElabErr.TypeMismatch while pool.extra_word(call, 1usize) != TermId.TY_BOOL.raw_u32();
 
     let decl = DeclId.new(pool.extra_word(call, 0usize).unwrap()).ok_or(ElabErr.InvalidCall)!;
@@ -115,7 +115,7 @@ fn predicate_call(
     for i in 4usize..pool.extra_slice(call).len_usize() {
         let term = TermId.from_raw(pool.extra_word(call, i).unwrap()).ok_or(ElabErr.InvalidCall)!;
         return error ElabErr.InvalidType while pool.sort(term) == .runtime_val;
-        return error ElabErr.Unsupported while pool.tag_of(term) == RawTermTag.COMPTIME_CALL;
+        return error ElabErr.Unsupported while pool.tag_of(term) == RawTermTag.comptime_call;
         args.push(TypeRef.pure_core(term));
     }
 
@@ -190,7 +190,7 @@ fn family_result(b: *Binder, call: TermId) -> !ElabErr ?TermId {
     let file? = b.input.*.for_decl(member) else { return null; }
     let name = file.owner(member).ok_or(ElabErr.InvalidDeclaration)!.name;
     let source? = b.self_projection(name)! else { return null; }
-    return null while pool.tag_of(source) != RawTermTag.ASSOCIATED_VALUE;
+    return null while pool.tag_of(source) != RawTermTag.associated_value;
 
     -- The family arguments are appended after a separate arity field.
     -- Match the whole interface, not just its member or its receiver.
@@ -206,9 +206,9 @@ fn family_result(b: *Binder, call: TermId) -> !ElabErr ?TermId {
 
     let value? = implementation_value(b, name)! else { return null; }
     let tag = pool.tag_of(value);
-    return null while tag != RawTermTag.VAL_FN and tag != RawTermTag.VAL_FN_NULLARY;
+    return null while tag != RawTermTag.val_fn and tag != RawTermTag.val_fn_nullary;
 
-    let head = if tag == RawTermTag.VAL_FN {
+    let head = if tag == RawTermTag.val_fn {
         pool.extra_word(value, 0usize).unwrap()
     } else {
         pool.data_of(value)
@@ -227,7 +227,7 @@ fn family_result(b: *Binder, call: TermId) -> !ElabErr ?TermId {
     let n = args.len();
     for i in 5usize + pool.extra_word(call, 3usize).unwrap().as(usize)..pool.extra_slice(call).len_usize() {
         let arg = TermId.from_raw(pool.extra_word(call, i).unwrap()).ok_or(ElabErr.InvalidType)!;
-        return null while pool.sort(arg) == .runtime_val or pool.tag_of(arg) == RawTermTag.COMPTIME_CALL;
+        return null while pool.sort(arg) == .runtime_val or pool.tag_of(arg) == RawTermTag.comptime_call;
         args.push(TypeRef.pure_core(arg));
     }
 
@@ -265,7 +265,7 @@ fn requirements(
 
     if tag == .lit {
         let value = b.resolve(id)!;
-        return error ElabErr.TypeMismatch while fc.pool.tag_of(value) != RawTermTag.VAL_BOOL;
+        return error ElabErr.TypeMismatch while fc.pool.tag_of(value) != RawTermTag.val_bool;
         obligations.push(.equal(value, if negated { TermId.VAL_FALSE } else { TermId.VAL_TRUE }));
         return;
     }
@@ -361,11 +361,11 @@ fn associated_function(b: *Binder, member: DeclId, body: HirNodeId, applied: boo
     }
 
     let kind = fc.pool.tag_of(value);
-    return error ElabErr.TypeMismatch while kind != RawTermTag.VAL_FN and kind != RawTermTag.VAL_FN_NULLARY;
+    return error ElabErr.TypeMismatch while kind != RawTermTag.val_fn and kind != RawTermTag.val_fn_nullary;
     var fn_scope = b.nested(target)!;
     var captures = Vec<TypeRef>.new();
 
-    if kind == RawTermTag.VAL_FN {
+    if kind == RawTermTag.val_fn {
         for i in 0usize..fc.pool.extra_word(value, 1usize).unwrap().as(usize) {
             let t = TermId.from_raw(fc.pool.extra_word(value, i + 2usize).unwrap()).unwrap();
             captures.push(TypeRef.pure_core(t));
@@ -442,8 +442,8 @@ fn associated_value(b: *Binder, decl: DeclId, body: HirNodeId) -> !ElabErr TermI
         captures.push(argument);
     }
 
-    return fc.pool.alloc_term(RawTermTag.VAL_FN_NULLARY, decl.raw_u32()) while captures.is_empty();
-    fc.pool.application(RawTermTag.VAL_FN, decl, captures.as_slice())
+    return fc.pool.alloc_term(RawTermTag.val_fn_nullary, decl.raw_u32()) while captures.is_empty();
+    fc.pool.application(RawTermTag.val_fn, decl, captures.as_slice())
 }
 
 -- A method or a declaration owned by the other phase has no substitution
@@ -458,7 +458,7 @@ fn projection(b: *Binder, iface: DeclId, member: DeclId, subject: TermId, args: 
     for i in 0usize..args.len() {
         words.push(args[i].*.raw_u32());
     }
-    b.fc.*.pool.intern(RawTermTag.ASSOCIATED_VALUE, 0u32, words.as_slice())
+    b.fc.*.pool.intern(RawTermTag.associated_value, 0u32, words.as_slice())
 }
 
 fn implementation_value(b: *Binder, name: SymId) -> !ElabErr ?TermId {

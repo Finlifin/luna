@@ -114,7 +114,7 @@ impl Discovery {
             if luna_pool.data_is_term(tag) {
                 let child = TermId.from_raw(pool.data_of(core)).ok_or(DriverErr.CompilationFailed)!;
 
-                if tag == RawTermTag.OPTIONAL {
+                if tag == RawTermTag.optional {
                     result.push(child);
                 }
 
@@ -130,9 +130,9 @@ impl Discovery {
                     );
             }
 
-            continue while tag != RawTermTag.NOMINAL
-                and tag != RawTermTag.NOMINAL_NULLARY
-                and tag != RawTermTag.NORMAL_FORM_TYPE;
+            continue while tag != RawTermTag.nominal
+                and tag != RawTermTag.nominal_nullary
+                and tag != RawTermTag.normal_form_type;
             let fields = luna_resolution
                 .resource_fields(fc, TypeRef.pure_core(core), .all_layouts = true)! {
                 _ => return error DriverErr.CompilationFailed,
@@ -193,7 +193,7 @@ fn check_targets(fc: *Fcu<>, units: Slice<IirUnit<>>, row: CodegenOptionCase) ->
                     decl,
                     "optional method",
                     "invalid receiver",
-                ) while fc.pool.tag_of(param) != RawTermTag.POINTER
+                ) while fc.pool.tag_of(param) != RawTermTag.pointer
                 or fc.pool.data_of(param) != row.subject.raw_u32();
             seen_test = true;
         }

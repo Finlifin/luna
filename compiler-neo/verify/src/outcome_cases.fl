@@ -75,19 +75,19 @@ fn relation(body: *BodyIr<>, id: ExprId, depth: u32) -> ?Predicate {
     return null while depth >= 64u32 or body.ty_of(id)?.core != TermId.TY_BOOL;
     let v = BodyExprView<.body = body> { id: id }
     if v is .arithmetic(.unary { op, value }) do {
-        return null while op != RawOp.NOT;
+        return null while op != RawOp.not_op;
         return relation(body, value, depth + 1u32)?.negate();
     }
     if v is .arithmetic(.binary { op, left, right }) do {
         -- Floating comparisons are unordered in the presence of NaNs.
         let bits = when {
-            op == RawOp.INT_LT => 1u8,
-            op == RawOp.INT_EQ => 2u8,
-            op == RawOp.INT_LE => 3u8,
-            op == RawOp.INT_GT => 4u8,
-            op == RawOp.INT_NE => 5u8,
-            op == RawOp.INT_GE => 6u8,
-            op == RawOp.SCALAR_EQ
+            op == RawOp.int_lt => 1u8,
+            op == RawOp.int_eq => 2u8,
+            op == RawOp.int_le => 3u8,
+            op == RawOp.int_gt => 4u8,
+            op == RawOp.int_ne => 5u8,
+            op == RawOp.int_ge => 6u8,
+            op == RawOp.scalar_eq
                 and body.ty_of(left)?.core == TermId.TY_BOOL
                 and body.ty_of(right)?.core == TermId.TY_BOOL => 2u8,
             else => return null,
@@ -101,7 +101,7 @@ fn assume(body: *BodyIr<>, id: ExprId, yes: bool, facts: *Vec<Predicate>, depth:
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 64u32 or facts.len() >= 65536usize;
     let v = BodyExprView<.body = body> { id: id }
     if v is .arithmetic(.binary { op, left, right }) do {
-        if (op == RawOp.AND and yes) or (op == RawOp.OR and not yes) {
+        if (op == RawOp.and_op and yes) or (op == RawOp.or_op and not yes) {
             assume(body, left, yes, facts, depth + 1u32)!;
             return assume(body, right, yes, facts, depth + 1u32);
         }
@@ -115,8 +115,8 @@ fn truth(body: *BodyIr<>, id: ExprId, facts: Slice<Predicate>, depth: u32) -> ?b
     return null while depth >= 64u32;
     let v = BodyExprView<.body = body> { id: id }
     if v is .arithmetic(.binary { op, left, right }) do {
-        if op == RawOp.AND or op == RawOp.OR {
-            let decisive = op == RawOp.OR;
+        if (op matches .and_op or .or_op) {
+            let decisive = op == RawOp.or_op;
             let a = truth(body, left, facts, depth + 1u32);
             return decisive while a == decisive;
             let b = truth(body, right, facts, depth + 1u32);
@@ -250,7 +250,7 @@ impl Bounds {
         let list = body.contracts.outcomes_exprs.*;
         for i in 0usize..list.len_usize() {
             let id = contracts.extra_expr(body, list, i)!;
-            continue while body.op_of(id) != RawOp.IF;
+            continue while body.op_of(id) != RawOp.if_op;
             self.entry.* = Entry.new(body)!;
             self.original.extend_from_slice(declared);
             self.active.* = true;
@@ -294,7 +294,7 @@ fn conditional_write(when_true: ?bool, required: ?bool) -> !VerifyErr void {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let decl = fc.ref.decls.add();
     var b = BodyIrBuilder<>.new(decl);
-    let ptr = TypeRef.pure_core(fc.ref.pool.alloc_term(RawTermTag.POINTER, TermId.TY_U32.raw_u32()));
+    let ptr = TypeRef.pure_core(fc.ref.pool.alloc_term(RawTermTag.pointer, TermId.TY_U32.raw_u32()));
     let bit = TypeRef.pure_core(TermId.TY_BOOL);
     let effects = TypeRef.pure_core(TermId.TY_MEMORY_EFFECT);
     let void_ty = TypeRef.pure_core(TermId.TY_UNIT);
@@ -304,43 +304,43 @@ fn conditional_write(when_true: ?bool, required: ?bool) -> !VerifyErr void {
     let cell =
         b
             .push_expr(
-                RawOp.MEM_REF_CELL_VIEW,
+                RawOp.mem_ref_cell_view,
                 pack2(source.raw_u32(), u32.MAX),
                 TypeRef.pure_core(TermId.TY_MEMORY_VIEW),
             );
     let args = [BodyOperand.expr(cell), .word(u32.MAX)];
-    let read_op = b.packet_expr(RawOp.MEM_EFFECT_ATOMIC, .word(0u32), args.as_slice(), effects).unwrap();
-    let write_op = b.packet_expr(RawOp.MEM_EFFECT_ATOMIC, .word(1u32), args.as_slice(), effects).unwrap();
-    let kill_op = b.packet_expr(RawOp.MEM_EFFECT_ATOMIC, .word(2u32), args.as_slice(), effects).unwrap();
+    let read_op = b.packet_expr(RawOp.mem_effect_atomic, .word(0u32), args.as_slice(), effects).unwrap();
+    let write_op = b.packet_expr(RawOp.mem_effect_atomic, .word(1u32), args.as_slice(), effects).unwrap();
+    let kill_op = b.packet_expr(RawOp.mem_effect_atomic, .word(2u32), args.as_slice(), effects).unwrap();
     let early = b.local_read(flag).unwrap();
     let other = b.local_read(flag).unwrap();
-    let late = b.push_expr(RawOp.NOT, other.raw_u32().as(u64), bit);
+    let late = b.push_expr(RawOp.not_op, other.raw_u32().as(u64), bit);
     let tail = [BodyOperand.expr(read_op), .expr(kill_op)];
-    let rest = b.packet_expr(RawOp.IF, .expr(late), tail.as_slice(), effects).unwrap();
+    let rest = b.packet_expr(RawOp.if_op, .expr(late), tail.as_slice(), effects).unwrap();
     let pair = [BodyOperand.expr(write_op), .expr(rest)];
-    let cases = [b.packet_expr(RawOp.IF, .expr(early), pair.as_slice(), effects).unwrap()];
+    let cases = [b.packet_expr(RawOp.if_op, .expr(early), pair.as_slice(), effects).unwrap()];
     var contract = BodyContracts.EMPTY;
     contract.outcomes_exprs = b.push_exprs(cases.as_slice()).unwrap();
 
     if required is yes? do {
         let x = b.local_read(flag).unwrap();
-        let pre = [if yes { x } else { b.push_expr(RawOp.NOT, x.raw_u32().as(u64), bit) }];
+        let pre = [if yes { x } else { b.push_expr(RawOp.not_op, x.raw_u32().as(u64), bit) }];
         contract.requires_exprs = b.push_exprs(pre.as_slice()).unwrap();
     }
 
     b.set_contracts(contract).unwrap();
     let arg = b.local_read(flag).unwrap();
     let location = b.local_read(p).unwrap();
-    let n = b.push_expr(RawOp.LIT_U64, 7u64, TypeRef.pure_core(TermId.TY_U32));
-    let store = b.push_expr(RawOp.WRITE_PTR, pack2(location.raw_u32(), n.raw_u32()), void_ty);
+    let n = b.push_expr(RawOp.lit_u64, 7u64, TypeRef.pure_core(TermId.TY_U32));
+    let store = b.push_expr(RawOp.write_ptr, pack2(location.raw_u32(), n.raw_u32()), void_ty);
     let root = if when_true is yes? do {
-        let other_arm = b.push_expr(RawOp.UNIT, 0u64, void_ty);
+        let other_arm = b.push_expr(RawOp.unit, 0u64, void_ty);
         let branches =
             [
                 BodyOperand.expr(yes.select(store, other_arm)),
                 BodyOperand.expr(yes.select(other_arm, store)),
             ];
-        b.packet_expr(RawOp.IF, .expr(arg), branches.as_slice(), void_ty).unwrap()
+        b.packet_expr(RawOp.if_op, .expr(arg), branches.as_slice(), void_ty).unwrap()
     } else {
         store
     }

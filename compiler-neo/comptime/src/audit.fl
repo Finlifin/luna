@@ -38,7 +38,7 @@ impl Boundary<A, alloc> where A :- Allocator, quote alloc: lift *A {
         return error ComptimeErr.InvalidValue while not self.pool.*.contains(id);
         let tag = self.pool.*.tag_of(id);
         return error ComptimeErr.EscapingReference while depth > 512usize
-            or tag == RawTermTag.VAL_STORE_HANDLE;
+            or tag == RawTermTag.val_store_handle;
         if data_is_term(tag) {
             let child? = TermId.from_raw(self.pool.*.data_of(id)) else {
                 return error ComptimeErr.InvalidValue;
@@ -68,7 +68,7 @@ impl Boundary<A, alloc> where A :- Allocator, quote alloc: lift *A {
             or v.as_abstract_param().is_some();
         if v.null_type() is ty? do {
             self.term(ty, 0usize)!;
-            return error ComptimeErr.InvalidValue while self.pool.*.tag_of(ty) != RawTermTag.OPTIONAL;
+            return error ComptimeErr.InvalidValue while self.pool.*.tag_of(ty) != RawTermTag.optional;
         }
 
         return while not v.is_arena_handle() or self.valid.contains(v);
@@ -124,12 +124,12 @@ impl Boundary<A, alloc> where A :- Allocator, quote alloc: lift *A {
         return TermId.VAL_UNIT while value == ComptimeVal.UNIT;
         if value.imm_subtag() == ComptimeVal.IMM_NULL {
             let domain = value.null_type().unwrap_or(ty);
-            return error ComptimeErr.InvalidValue while self.pool.*.tag_of(domain) != RawTermTag.OPTIONAL;
+            return error ComptimeErr.InvalidValue while self.pool.*.tag_of(domain) != RawTermTag.optional;
 
-            return self.pool.*.alloc_term(RawTermTag.VAL_OPT_NONE, domain.raw_u32());
+            return self.pool.*.alloc_term(RawTermTag.val_opt_none, domain.raw_u32());
         }
         if value.as_char() is ch? do {
-            return self.pool.*.alloc_term(RawTermTag.VAL_CHAR, ch);
+            return self.pool.*.alloc_term(RawTermTag.val_char, ch);
         }
 
         if value.as_f64_bits() is bits? do {
@@ -142,9 +142,9 @@ impl Boundary<A, alloc> where A :- Allocator, quote alloc: lift *A {
 
         if value.narrow_kind() is k? do {
             let tag = k match {
-                6u8 => RawTermTag.VAL_F32,
-                7u8 => RawTermTag.VAL_F16,
-                8u8 => RawTermTag.VAL_BF16,
+                6u8 => RawTermTag.val_f32,
+                7u8 => RawTermTag.val_f16,
+                8u8 => RawTermTag.val_bf16,
                 _ => return error ComptimeErr.InvalidValue,
             }
 
@@ -169,46 +169,46 @@ impl Boundary<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 }
 
                 when {
-                    obj.kind == ArenaObjKind.BIT_VEC => RawTermTag.VAL_BITVEC,
-                    obj.kind == ArenaObjKind.DECIMAL_FLOAT => RawTermTag.VAL_DECIMAL,
-                    else => RawTermTag.VAL_INT_BIG,
+                    obj.kind == ArenaObjKind.BIT_VEC => RawTermTag.val_bitvec,
+                    obj.kind == ArenaObjKind.DECIMAL_FLOAT => RawTermTag.val_decimal,
+                    else => RawTermTag.val_int_big,
                 }
             },
 
-            10u8 => return self.pool.*.alloc_term(RawTermTag.VAL_STR, obj.aux),
-            25u8 => return self.pool.*.alloc_term(RawTermTag.VAL_SYMBOL, obj.aux),
-            26u8 => return self.pool.*.alloc_term(RawTermTag.VAL_FN_NULLARY, obj.aux),
+            10u8 => return self.pool.*.alloc_term(RawTermTag.val_str, obj.aux),
+            25u8 => return self.pool.*.alloc_term(RawTermTag.val_symbol, obj.aux),
+            26u8 => return self.pool.*.alloc_term(RawTermTag.val_fn_nullary, obj.aux),
             11u8..=13u8 or 15u8 => {
                 words.push(mut_ty.raw_u32());
                 words.push(obj.aux);
                 words.push(obj.count.as(u32));
-                RawTermTag.VAL_NOMINAL
+                RawTermTag.val_nominal
             },
 
             14u8 or 16u8 => {
                 words.push(obj.count.as(u32));
-                RawTermTag.VAL_RECORD
+                RawTermTag.val_record
             },
 
             17u8 => {
                 words.push(mut_ty.raw_u32());
-                RawTermTag.VAL_OPT_SOME
+                RawTermTag.val_opt_some
             },
 
             18u8 => {
                 words.push(mut_ty.raw_u32());
                 if obj.aux == u32.MAX {
-                    RawTermTag.VAL_ERR_SUCCESS
+                    RawTermTag.val_err_success
                 } else {
                     words.push(obj.aux);
-                    RawTermTag.VAL_ERR_LABEL
+                    RawTermTag.val_err_label
                 }
             },
 
             _ => return error ComptimeErr.EscapingReference,
         }
         for i in 0usize..obj.count {
-            if tag == RawTermTag.VAL_RECORD {
+            if tag == RawTermTag.val_record {
                 words.push(self.arena.*.data.get(obj.words + i).unwrap());
             }
 

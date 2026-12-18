@@ -386,7 +386,7 @@ impl Reader {
     }
 
     fn handler(self) -> Handler {
-        if self.op == RawIirOp.EFFECT_USING {
+        if self.op == RawIirOp.effect_using {
             let install = StackPoolScope {
                 pool: self.first(),
                 acquire: self.child(1usize).unwrap(),
@@ -410,37 +410,64 @@ impl Reader {
         }
 
         let index = m > 0usize and self.aux(0usize) != u32.MAX;
-        return n == 4usize and m == 0usize while self.op == RawIirOp.EFFECT_USING;
-        self.op.raw match {
-            0u8 or 66u8 or 78u8 => self.data == 0u64,
-            1u8 => self.data <= 1u64,
-            2u8 or 9u8 or 10u8 or 12u8..=14u8 => self.data < u32.MAX.as(u64),
-            3u8..=8u8 => true,
-            11u8 => self.data <= u32.MAX.as(u64) and TermId.from_raw(self.data.as(u32)).is_some(),
-            15u8 or 17u8 or 19u8 or 40u8 or 41u8 or 57u8 or 64u8 or 77u8 => n == 1usize and index,
-            63u8 =>
+        self.op match {
+            .unit or .optional_absent or .abort_oom => self.data == 0u64,
+            .lit_bool => self.data <= 1u64,
+            .lit_char
+            or .lit_str
+            or .lit_sym
+            or .local
+            or .fn_ref
+            or .static_addr => self.data < u32.MAX.as(u64),
+            .lit_f16 or .lit_bf16 or .lit_f32 or .lit_f64 or .lit_i64 or .lit_u64 => true,
+            .lit_term => self.data <= u32.MAX.as(u64) and TermId.from_raw(self.data.as(u32)).is_some(),
+
+            .const_addr
+            or .let_local
+            or .assign_local
+            or .field
+            or .anon_field
+            or .bit_assign
+            or .ptr_anon_field
+            or .runtime_check => n == 1usize and index,
+            .ptr_field =>
                 n == 1usize and index and (m == 1usize or (m == 2usize and self.aux(1usize) != u32.MAX)),
-            16u8 => m >= 1usize and self.aux(0usize) <= 1u32 and n >= self.aux(0usize).as(usize),
-            18u8 or 22u8 => n >= 1usize and index,
-            21u8 => n == 2usize or n == 3usize,
-            23u8 => n == 1usize and m >= 2usize and index,
-            24u8 => n <= 1usize and index,
-            25u8 => n == 0usize and index,
-            26u8 => n <= 1usize,
-            27u8 or 28u8 or 43u8 or 45u8 or 49u8 or 60u8 or 61u8 or 65u8 or 73u8 => n == 1usize,
-            32u8 => self.dynamic_cast().is_some(),
-            33u8 => self.dynamic_call().is_some(),
-            29u8 or 31u8 or 38u8 or 39u8 or 81u8 => index,
-            30u8 or 42u8 or 69u8..=70u8 => n >= 1usize,
-            72u8 =>
+
+            .block => m >= 1usize and self.aux(0usize) <= 1u32 and n >= self.aux(0usize).as(usize),
+            .let_pattern or .match_op => n >= 1usize and index,
+            .if_op => n == 2usize or n == 3usize,
+            .loop_op => n == 1usize and m >= 2usize and index,
+            .break_op => n <= 1usize and index,
+            .continue_op => n == 0usize and index,
+            .return_op => n <= 1usize,
+
+            .discard_op
+            or .unsafe_scope
+            or .int_neg
+            or .float_neg
+            or .not_op
+            or .address_of
+            or .read_ptr
+            or .optional_present
+            or .effect_resume => n == 1usize,
+
+            .dyn_cast => self.dynamic_cast().is_some(),
+            .dyn_call => self.dynamic_call().is_some(),
+
+            .call_direct or .intrinsic_op or .variant_unit or .variant_op or .union_init => index,
+            .call_indirect or .closure or .effect_computation or .effect_run => n >= 1usize,
+            .effect_handle =>
                 n >= 1usize
                     and m >= 2usize
                     and self.aux(0usize).as(usize) * 7usize + self.aux(1usize).as(usize) * 2usize + 2usize
                         <= m,
-            74u8 => n >= 2usize and m < n,
-            34u8 or 35u8 or 37u8 => true,
-            36u8 => index and (m == 1usize or self.packed().is_some()),
-            52u8 =>
+
+            .cleanup_scope => n >= 2usize and m < n,
+
+            .tuple or .array or .anon_record => true,
+            .record => index and (m == 1usize or self.packed().is_some()),
+
+            .unary_conv =>
                 n == 1usize
                     and index
                     and (m == 1usize
@@ -448,131 +475,150 @@ impl Reader {
                             or self.aux(0usize) == 1u32
                             or self.aux(0usize) == 3u32)
                             and self.packed().is_some())),
-            44u8
-            or 46u8..=48u8
-            or 50u8
-            or 51u8
-            or 53u8
-            or 54u8
-            or 62u8
-            or 80u8 => n == 2usize and m >= 2usize,
-            55u8 => n == 1usize and m == 2usize and self.aux(0usize) < self.aux(1usize),
-            56u8 => n == 3usize,
-            20u8 or 58u8 => n >= 1usize and index,
-            59u8 => n >= 2usize,
-            67u8 => n == 1usize and m == 2usize and self.aux(0usize) <= 3u32 and self.aux(1usize) <= 2u32,
-            68u8 =>
+
+            .int_binary
+            or .float_binary
+            or .scalar_cmp
+            or .bit_eq
+            or .and_op
+            or .or_op
+            or .bit_index
+            or .bit_concat
+            or .write_ptr
+            or .ptr_elem => n == 2usize and m >= 2usize,
+            .bit_slice => n == 1usize and m == 2usize and self.aux(0usize) < self.aux(1usize),
+            .bit_window => n == 3usize,
+            .assign_place or .bit_update => n >= 1usize and index,
+            .bit_write_ptr => n >= 2usize,
+
+            .error_wrap =>
+                n == 1usize and m == 2usize and self.aux(0usize) <= 3u32 and self.aux(1usize) <= 2u32,
+            .error_elim =>
                 n >= 3usize
                     and ((m == 1usize and self.aux(0usize) == 0u32 and n == 3usize)
                         or (m >= 4usize and self.aux(0usize) == 1u32)),
-            71u8 =>
+            .effect_request =>
                 m == 6usize
                     and index
                     and self.aux(1usize) <= 3u32
                     and self.aux(2usize) <= 0x00FFFFFFu32
                     and TermId.from_raw(self.aux(4usize)).is_some()
                     and RuntimeEnvId.new(self.aux(5usize)).is_some(),
-            75u8
-            or 76u8
-            or 79u8 =>
+
+            .drop_call
+            or .drop_trait_object
+            or .drop_call_ptr =>
                 n == 0usize
                     and m >= 7usize
-                    and (m == 7usize or self.op.raw == 79u8 or self.aux(1usize) == self.aux(7usize))
+                    and (m == 7usize
+                        or self.op == RawIirOp.drop_call_ptr
+                        or self.aux(1usize) == self.aux(7usize))
                     and index
                     and self.aux(2usize) <= 1u32
                     and self.aux(4usize) <= 1u32
                     and ExtraSlice.new(self.aux(5usize), self.aux(6usize)).is_some(),
-            _ => false,
+            .effect_using => n == 4usize and m == 0usize,
         }
     }
 
     fn tag(self) -> IirInstViewTag {
         return .invalid while not self.valid();
-        return .effect_run while self.op == RawIirOp.EFFECT_USING;
-        self.op.raw match {
-            0u8 => .unit_op,
-            1u8 => .lit_bool,
-            2u8 => .lit_char,
-            3u8 => .lit_f16,
-            4u8 => .lit_bf16,
-            5u8 => .lit_f32,
-            6u8 => .lit_f64,
-            7u8 => .lit_i64,
-            8u8 => .lit_u64,
-            9u8 => .lit_str,
-            10u8 => .lit_sym,
-            11u8 => .lit_term,
-            12u8 => .local,
-            13u8 => .fn_ref,
-            14u8 => .static_addr,
-            15u8 => .const_addr,
-            16u8 => .block,
-            17u8 => .let_local,
-            18u8 => .let_pattern,
-            19u8 => .assign_local,
-            20u8 => .assign_place,
-            21u8 => .if_op,
-            22u8 => .match_op,
-            23u8 => .loop_op,
-            24u8 => .break_op,
-            25u8 => .continue_op,
-            26u8 => .return_op,
-            27u8 => .discard,
-            28u8 => .unsafe_scope,
-            29u8 => .call_direct,
-            30u8 => .call_indirect,
-            31u8 => .intrinsic,
-            32u8 => .dyn_cast,
-            33u8 => .dyn_call,
-            34u8 => .tuple_value,
-            35u8 => .array_value,
-            36u8 => .record_value,
-            37u8 => .anon_record,
-            38u8 => .variant_unit,
-            39u8 => .variant_value,
-            40u8 => .field,
-            41u8 => .anon_field,
-            42u8 => .closure,
-            43u8 => .int_neg,
-            44u8 => .int_binary,
-            45u8 => .float_neg,
-            46u8 => .float_binary,
-            47u8 => .scalar_cmp,
-            48u8 => .bit_eq,
-            49u8 => .logical_not,
-            50u8 => .and_op,
-            51u8 => .or_op,
-            52u8 => .unary_conv,
-            53u8 => .bit_index,
-            54u8 => .bit_concat,
-            55u8 => .bit_slice,
-            56u8 => .bit_window,
-            57u8 => .bit_assign,
-            58u8 => .bit_update,
-            59u8 => .bit_write_ptr,
-            60u8 => .address_of,
-            61u8 => .read_ptr,
-            62u8 => .write_ptr,
-            63u8 => .ptr_field,
-            64u8 => .ptr_anon_field,
-            65u8 => .optional_present,
-            66u8 => .optional_absent,
-            67u8 => .error_wrap,
-            68u8 => .error_elim,
-            69u8 => .effect_computation,
-            70u8 => .effect_run,
-            71u8 => .effect_request,
-            72u8 => .effect_handle,
-            73u8 => .effect_resume,
-            74u8 => .cleanup_scope,
-            75u8 => .drop_call,
-            76u8 => .drop_trait_object,
-            77u8 => .runtime_check,
-            78u8 => .abort_oom,
-            79u8 => .drop_call_ptr,
-            80u8 => .ptr_elem,
-            81u8 => .union_init,
-            _ => .invalid,
+        self.op match {
+            .unit => .unit_op,
+            .lit_bool => .lit_bool,
+            .lit_char => .lit_char,
+            .lit_f16 => .lit_f16,
+            .lit_bf16 => .lit_bf16,
+            .lit_f32 => .lit_f32,
+            .lit_f64 => .lit_f64,
+            .lit_i64 => .lit_i64,
+            .lit_u64 => .lit_u64,
+            .lit_str => .lit_str,
+            .lit_sym => .lit_sym,
+            .lit_term => .lit_term,
+            .local => .local,
+            .fn_ref => .fn_ref,
+            .static_addr => .static_addr,
+
+            .const_addr => .const_addr,
+
+            .block => .block,
+            .let_local => .let_local,
+            .let_pattern => .let_pattern,
+            .assign_local => .assign_local,
+            .assign_place => .assign_place,
+            .if_op => .if_op,
+            .match_op => .match_op,
+            .loop_op => .loop_op,
+            .break_op => .break_op,
+            .continue_op => .continue_op,
+            .return_op => .return_op,
+
+            .discard_op => .discard,
+            .unsafe_scope => .unsafe_scope,
+
+            .call_direct => .call_direct,
+            .call_indirect => .call_indirect,
+            .intrinsic_op => .intrinsic,
+
+            .dyn_cast => .dyn_cast,
+            .dyn_call => .dyn_call,
+
+            .tuple => .tuple_value,
+            .array => .array_value,
+            .record => .record_value,
+            .anon_record => .anon_record,
+            .variant_unit => .variant_unit,
+            .variant_op => .variant_value,
+            .field => .field,
+            .anon_field => .anon_field,
+            .closure => .closure,
+
+            .int_neg => .int_neg,
+
+            .int_binary => .int_binary,
+            .float_neg => .float_neg,
+            .float_binary => .float_binary,
+            .scalar_cmp => .scalar_cmp,
+            .bit_eq => .bit_eq,
+            .not_op => .logical_not,
+            .and_op => .and_op,
+            .or_op => .or_op,
+
+            .unary_conv => .unary_conv,
+            .bit_index => .bit_index,
+            .bit_concat => .bit_concat,
+            .bit_slice => .bit_slice,
+            .bit_window => .bit_window,
+            .bit_assign => .bit_assign,
+            .bit_update => .bit_update,
+            .bit_write_ptr => .bit_write_ptr,
+
+            .address_of => .address_of,
+            .read_ptr => .read_ptr,
+            .write_ptr => .write_ptr,
+            .ptr_field => .ptr_field,
+            .ptr_anon_field => .ptr_anon_field,
+            .optional_present => .optional_present,
+            .optional_absent => .optional_absent,
+
+            .error_wrap => .error_wrap,
+            .error_elim => .error_elim,
+            .effect_computation => .effect_computation,
+            .effect_run or .effect_using => .effect_run,
+            .effect_request => .effect_request,
+            .effect_handle => .effect_handle,
+            .effect_resume => .effect_resume,
+
+            .cleanup_scope => .cleanup_scope,
+
+            .drop_call => .drop_call,
+            .drop_trait_object => .drop_trait_object,
+            .runtime_check => .runtime_check,
+            .abort_oom => .abort_oom,
+            .drop_call_ptr => .drop_call_ptr,
+            .ptr_elem => .ptr_elem,
+            .union_init => .union_init,
         }
     }
 }
@@ -651,7 +697,7 @@ fn payload(r: Reader, comptime tag: Symbol) -> IirInstViewPayload(tag) {
             Project {
                 base: r.first(),
                 index: r.aux(0usize),
-                variant: if r.op == RawIirOp.PTR_FIELD and r.parts.aux.len == 2u32 {
+                variant: if r.op == RawIirOp.ptr_field and r.parts.aux.len == 2u32 {
                     r.aux(1usize)
                 } else {
                     null

@@ -9,7 +9,7 @@ test slot_cow_and_budget {
     var arena = ComptimeArena<>.new();
     var slots = ComptimeSlots<>.new();
     let words = [TermId.TY_ANY.raw_u32(), u32.MAX, 1u32, TermId.VAL_TRUE.raw_u32()];
-    let original = pool.intern(RawTermTag.VAL_NOMINAL, 0u32, words.as_slice());
+    let original = pool.intern(RawTermTag.val_nominal, 0u32, words.as_slice());
     let value = arena.thaw_from_term(pool.ref, original, TermId.TY_ANY).unwrap();
     let _ = slots.push(value, TermId.TY_ANY, 0u16).unwrap();
     let token = slots.borrow(0usize).unwrap();
@@ -55,9 +55,9 @@ test boundary_rejects_nested_handles_before_any_child_is_interned {
     var pool = SemanticPool<>.new();
     var arena = ComptimeArena<>.new();
     let data = [1u32, 0u32, 2u32, 0u32];
-    let handle = pool.intern(RawTermTag.VAL_STORE_HANDLE, 1u32, data.as_slice());
+    let handle = pool.intern(RawTermTag.val_store_handle, 1u32, data.as_slice());
     let packet = [TermId.TY_ANY.raw_u32(), u32.MAX, 1u32, handle.raw_u32()];
-    let hidden = pool.intern(RawTermTag.VAL_NOMINAL, 0u32, packet.as_slice());
+    let hidden = pool.intern(RawTermTag.val_nominal, 0u32, packet.as_slice());
     let unsafe_values =
         [
             ComptimeVal.from_slot_ref(3u32),

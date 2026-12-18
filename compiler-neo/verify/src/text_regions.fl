@@ -90,16 +90,12 @@ fn text_type(pool: *SemanticPool<>, core: TermId) -> bool {
 
         -- A returned environment can carry a text view. The expression
         -- walk selects its actual captured slots, excluding the signature.
-        return true while tag == RawTermTag.CONTEXTUAL_CLOSURE or tag == RawTermTag.CLOSURE_QUALIFIED;
-        if tag == RawTermTag.OPTIONAL or tag == RawTermTag.LIFT {
+        return true while (tag matches .contextual_closure or .closure_qualified);
+        if (tag matches .optional or .lift_op) {
             t = TermId.from_raw(pool.data_of(t)).unwrap();
             continue;
         }
-        if
-            tag == RawTermTag.ERROR_QUALIFIED
-                or tag == RawTermTag.EFFECT_QUALIFIED
-                or tag == RawTermTag.REACHABILITY_QUALIFIED
-        {
+        if (tag matches .error_qualified or .effect_qualified or .refinement) {
             t = TermId.from_raw(pool.extra_word(t, 0usize).unwrap()).unwrap();
             continue;
         }
@@ -211,7 +207,7 @@ impl Trace {
             or .memory(.constant { ... })
             or .memory(.address(_)) => self.out.record(.literal, 0u32, true),
             .constant(.term(term))
-                if pool.tag_of(term) == RawTermTag.VAL_STR => self.out.record(.literal, 0u32, true),
+                if pool.tag_of(term) == RawTermTag.val_str => self.out.record(.literal, 0u32, true),
             .local_read(slot) => self.local(body, graph, id, slot, derived)!,
             .closure(c) => {
                 let words = body.extra_slice();
@@ -267,9 +263,9 @@ impl Trace {
             .memory(.unary { op, value }) => {
                 let inner = BodyExprView<.body = body> { id: value }
 
-                if op == RawOp.ADDRESS_OF {
+                if op == RawOp.address_of {
                     if inner is .memory(.unary { op: load, value: ptr }) do {
-                        if load == RawOp.READ_PTR {
+                        if load == RawOp.read_ptr {
                             self.schedule(ptr, true);
                             return;
                         }
@@ -278,7 +274,7 @@ impl Trace {
                     return error VerifyErr.InvalidTextRegion(id);
                 }
                 if inner is .memory(.unary { op: address, value: x }) do {
-                    if address == RawOp.ADDRESS_OF {
+                    if address == RawOp.address_of {
                         self.schedule(x, derived);
                         return;
                     }
@@ -382,11 +378,11 @@ test text_regions_follow_reaching_definitions_and_overwrite {
                 },
             )
             .unwrap();
-    let value = b.push_expr(RawOp.LIT_STR, 1u64, ty);
+    let value = b.push_expr(RawOp.lit_str, 1u64, ty);
     let set =
         b
             .push_expr(
-                RawOp.ASSIGN_LOCAL,
+                RawOp.assign_local,
                 pack2(input.raw_u32(), value.raw_u32()),
                 TypeRef.pure_core(TermId.TY_VOID),
             );
@@ -424,8 +420,8 @@ test text_regions_distinguish_parameter_and_local_owner {
         let read = b.local_read(local).unwrap();
         let mut_root = if i == 2usize {
             let ptr =
-                b.push_expr(RawOp.ADDRESS_OF, read.raw_u32().as(u64), TypeRef.pure_core(TermId.TY_PTR_U8));
-            b.push_expr(RawOp.TAKE_VIEW, ptr.raw_u32().as(u64), ty)
+                b.push_expr(RawOp.address_of, read.raw_u32().as(u64), TypeRef.pure_core(TermId.TY_PTR_U8));
+            b.push_expr(RawOp.take_view, ptr.raw_u32().as(u64), ty)
         } else {
             read
         }
@@ -451,10 +447,10 @@ test text_regions_distinguish_parameter_and_local_owner {
 test escaping_closure_retains_text_origin_but_not_its_body_literals {
     let pool = SemanticPool<>.new();
     let ty = TypeRef.pure_core(TermId.TY_STR);
-    let sig = pool.intern(RawTermTag.FUNCTION, 0u32, [ty.core.raw_u32(), 0u32].as_slice());
-    let context = pool.intern(RawTermTag.CLOSURE_CONTEXT_VALUE, 0u32, [1u32, ty.core.raw_u32()].as_slice());
+    let sig = pool.intern(RawTermTag.function, 0u32, [ty.core.raw_u32(), 0u32].as_slice());
+    let context = pool.intern(RawTermTag.closure_context_value, 0u32, [1u32, ty.core.raw_u32()].as_slice());
     let parts = [context.raw_u32(), sig.raw_u32()];
-    let closure = TypeRef.pure_core(pool.intern(RawTermTag.CONTEXTUAL_CLOSURE, 0u32, parts.as_slice()));
+    let closure = TypeRef.pure_core(pool.intern(RawTermTag.contextual_closure, 0u32, parts.as_slice()));
     for k in 0usize..3usize {
         var b = BodyIrBuilder<>.new(DeclId.new(1u32).unwrap());
         let slot =
@@ -470,20 +466,20 @@ test escaping_closure_retains_text_origin_but_not_its_body_literals {
                     },
                 )
                 .unwrap();
-        let literal = b.push_expr(RawOp.LIT_STR, 1u64, ty);
-        let read = b.push_expr(RawOp.CAPTURE_READ, 0u64, ty);
+        let literal = b.push_expr(RawOp.lit_str, 1u64, ty);
+        let read = b.push_expr(RawOp.capture_read, 0u64, ty);
         let borrowed =
-            b.push_expr(RawOp.ADDRESS_OF, read.raw_u32().as(u64), TypeRef.pure_core(TermId.TY_PTR_U8));
-        let inner = b.push_expr(RawOp.TAKE_VIEW, borrowed.raw_u32().as(u64), ty);
+            b.push_expr(RawOp.address_of, read.raw_u32().as(u64), TypeRef.pure_core(TermId.TY_PTR_U8));
+        let inner = b.push_expr(RawOp.take_view, borrowed.raw_u32().as(u64), ty);
         let body_result = if k == 1usize { inner } else { read }
         let value = b.block([literal].as_slice(), body_result, ty).unwrap();
         let input = b.local_read(slot).unwrap();
         let base =
-            b.push_expr(RawOp.ADDRESS_OF, input.raw_u32().as(u64), TypeRef.pure_core(TermId.TY_PTR_U8));
-        let outer = b.push_expr(RawOp.TAKE_VIEW, base.raw_u32().as(u64), ty);
+            b.push_expr(RawOp.address_of, input.raw_u32().as(u64), TypeRef.pure_core(TermId.TY_PTR_U8));
+        let outer = b.push_expr(RawOp.take_view, base.raw_u32().as(u64), ty);
         let init = if k == 2usize { BodyOperand.expr(outer) } else { BodyOperand.absent }
         let packet = [BodyOperand.word(0u32), .word(1u32), .local(slot), .ty(ty), init];
-        let root = b.packet_expr(RawOp.CLOSURE, .expr(value), packet.as_slice(), closure).unwrap();
+        let root = b.packet_expr(RawOp.closure, .expr(value), packet.as_slice(), closure).unwrap();
         let body = b.finish(root).unwrap();
         let graph = build_cfg(body.ref).unwrap();
         let outcome = verify_text_regions(pool.ref, body.ref, graph.ref);

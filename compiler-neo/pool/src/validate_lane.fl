@@ -28,7 +28,7 @@ impl:validate_lane ReadonlyLane {
         let _ = self.bytes.checked(self.data.* + index * 4usize, 4usize)!;
         let _ = self.bytes.checked(self.len.* + index * 4usize, 4usize)!;
         let _ = self.bytes.checked(self.hashes.* + index * 8usize, 8usize)!;
-        let row = self.raw(index);
+        let row = self.decode_row(index)!;
         let start = row.data.as(usize);
         let n = row.len.as(usize);
         if n > 0usize {

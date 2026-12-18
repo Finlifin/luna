@@ -41,8 +41,8 @@ fn paired_requirement(
             return false while subject != other;
 
             let pool = unit.pool;
-            return error FlimgErr.InvalidRecord while pool.tag_of(left) != RawTermTag.NOMINAL
-                or pool.tag_of(right) != RawTermTag.NOMINAL;
+            return error FlimgErr.InvalidRecord while pool.tag_of(left) != RawTermTag.nominal
+                or pool.tag_of(right) != RawTermTag.nominal;
             let a =
                 DeclId
                     .new(pool.extra_word(left, 0usize).ok_or(FlimgErr.InvalidRecord)!)
@@ -111,9 +111,9 @@ test applied_phase_constraints_keep_their_argument_identity {
     let staged = DeclId.new(2u32).unwrap();
     let pool = fc.ref.pool;
     let subject = pool.try_bound(0u32, 0u32, 0u32).unwrap();
-    let a = pool.application(RawTermTag.NOMINAL, runtime, [TermId.TY_U32].as_slice());
-    let b = pool.application(RawTermTag.NOMINAL, staged, [TermId.TY_U32].as_slice());
-    let c = pool.application(RawTermTag.NOMINAL, staged, [TermId.TY_BOOL].as_slice());
+    let a = pool.application(RawTermTag.nominal, runtime, [TermId.TY_U32].as_slice());
+    let b = pool.application(RawTermTag.nominal, staged, [TermId.TY_U32].as_slice());
+    let c = pool.application(RawTermTag.nominal, staged, [TermId.TY_BOOL].as_slice());
     let left = ImplRequirement.applied(subject, a);
     let right = ImplRequirement.applied(subject, b);
     var overlay = ImplOverlay<>.new();

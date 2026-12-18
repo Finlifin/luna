@@ -18,7 +18,7 @@ test family_sugar_has_the_same_binder_and_sort_as_explicit_nf {
     let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
     let sig = registered_signature(fc.ref, input, "Short");
     std.panic.assert_eq(sig, registered_signature(fc.ref, input, "Long"));
-    std.panic.assert_eq(fc.ref.pool.tag_of(sig), RawTermTag.NF_FUNCTION);
+    std.panic.assert_eq(fc.ref.pool.tag_of(sig), RawTermTag.nf_function);
     let core = sigs.function_core(fc.ref, sig).unwrap();
     let output = TermId.from_raw(fc.ref.pool.extra_word(core, 0usize).unwrap()).unwrap();
     std.panic.assert_eq(output, fc.ref.pool.try_bound(0u32, 0u32, 0u32).unwrap());
@@ -94,7 +94,7 @@ test associated_value_specializes_a_function_without_binding_its_ordinary_argume
     let value = fc.impl_term(0u8, entry.assoc_types.start_usize()).unwrap();
     let args = [luna_pool.TypeRef.pure_core(TermId.TY_BOOL)];
     let bound = fc.ref.pool.subst_term(value, args.as_slice()).core;
-    std.panic.assert_eq(fc.ref.pool.tag_of(bound), RawTermTag.VAL_FN);
+    std.panic.assert_eq(fc.ref.pool.tag_of(bound), RawTermTag.val_fn);
     std.panic.assert_eq(fc.ref.pool.extra_word(bound, 0usize), owner.raw_u32());
     std.panic.assert_eq(fc.ref.pool.extra_word(bound, 1usize), 1u32);
     std.panic.assert_eq(fc.ref.pool.extra_word(bound, 2usize), TermId.TY_BOOL.raw_u32());
@@ -126,7 +126,7 @@ test builtin_overloads_keep_decl_identity_and_type_constants_keep_their_sort {
         if i == 0usize {
             std.panic.assert_eq(term, TermId.TY_ANY);
         } else {
-            std.panic.assert_eq(fc.ref.pool.tag_of(term), RawTermTag.VAL_FN_NULLARY);
+            std.panic.assert_eq(fc.ref.pool.tag_of(term), RawTermTag.val_fn_nullary);
             std.panic.assert_eq(fc.ref.pool.data_of(term), id.raw_u32());
         }
     }

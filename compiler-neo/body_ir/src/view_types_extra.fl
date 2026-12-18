@@ -50,21 +50,21 @@ impl:forms Reader {
         let x = self.x.*;
         let y = self.y.*;
         let op = self.op.*;
-        op.raw match {
-            107u8 => .unary { kind: self.sub()?, value: self.expr(y)? },
-            108u8 =>
+        op match {
+            .type_unary => .unary { kind: self.sub()?, value: self.expr(y)? },
+            .trait_object_type =>
                 .trait_object {
                     iface: DeclId.new(x)?,
                     arguments: self.series(1usize, self.count(0usize)?)?,
                 },
 
-            109u8 =>
+            .closure_type =>
                 .closure {
                     signature: self.expr(x)?,
                     environment: self.series(1usize, self.count(0usize)?)?,
                 },
 
-            110u8 => {
+            .function_type => {
                 let n = x'bitvec[8..32].as(usize);
                 let words = (n + 31usize) / 32usize;
                 .signature {
@@ -74,9 +74,10 @@ impl:forms Reader {
                 }
             },
 
-            111u8 or 117u8 => .binary { op: op, left: self.expr(x)?, right: self.expr(y)? },
-            112u8 or 114u8 => {
-                let first = if op.raw == 112u8 { 0usize } else { 1usize }
+            .function_result_type
+            or .type_equal => .binary { op: op, left: self.expr(x)?, right: self.expr(y)? },
+            .nominal_type or .check_type_alias => {
+                let first = if op == RawOp.nominal_type { 0usize } else { 1usize }
                 let prep = self.count(first + 1usize)? * 2usize;
                 let binds = self.count(first + 2usize)?;
                 let order = self.count(first + 3usize)?;
@@ -100,7 +101,7 @@ impl:forms Reader {
                 }
             },
 
-            113u8 => {
+            .with_type_inputs => {
                 let n = self.count(0usize)?;
                 let prep = self.count(1usize)? * 2usize;
                 let params = self.count(2usize)?;
@@ -118,14 +119,14 @@ impl:forms Reader {
                 }
             },
 
-            115u8 =>
+            .normal_form_type =>
                 .normal_form {
                     head: DeclId.new(x)?,
                     has_plan: self.word(0usize)? != 0u32,
                     arguments: self.nf_args(2usize, self.count(1usize)?)?,
                 },
 
-            116u8 => {
+            .apply_normal_form => {
                 let n = self.count(1usize)?;
                 .apply {
                     callee: self.expr(x)?,
@@ -143,18 +144,18 @@ impl:forms Reader {
         let x = self.x.*;
         let y = self.y.*;
         let op = self.op.*;
-        op.raw match {
-            144u8 =>
+        op match {
+            .predicate_op =>
                 .condition_check { role: PredicateRole.decode(self.sub()?)?, condition: self.expr(y)? },
-            145u8 => .root { empty: x != 0u32, kind: y },
-            146u8 => .unary { kind: self.sub()?, operand: self.expr(y)? },
-            147u8 => {
+            .mem_spec_nullary => .root { empty: x != 0u32, kind: y },
+            .mem_spec_unary => .unary { kind: self.sub()?, operand: self.expr(y)? },
+            .mem_ref_cell_view => {
                 return null while y != u32.MAX and self.expr(y).is_none();
                 .cell { target: self.expr(x)?, range: self.expr(y) }
             },
 
-            148u8 => .union_views(self.series(0usize, x.as(usize))?),
-            149u8 => {
+            .mem_view_union => .union_views(self.series(0usize, x.as(usize))?),
+            .mem_effect_atomic => {
                 let src = self.word(0usize)?;
                 let target = self.word(1usize)?;
                 return null while src != u32.MAX and self.expr(src).is_none();
@@ -162,8 +163,9 @@ impl:forms Reader {
                 .atomic_effect { kind: self.sub()?, view: self.expr(src), target: self.expr(target) }
             },
 
-            150u8 or 151u8 => .binary { op: op, left: self.expr(x)?, right: self.expr(y)? },
-            152u8 =>
+            .mem_effect_join
+            or .mem_separated => .binary { op: op, left: self.expr(x)?, right: self.expr(y)? },
+            .assert_reachability =>
                 .reachable { value: self.expr(x)?, targets: self.series(1usize, self.count(0usize)?)? },
             _ => null,
         }

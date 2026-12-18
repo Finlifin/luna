@@ -20,8 +20,8 @@ fn callable(fc: *Fcu<>, result: TermId, params: Slice<TermId>, .pure_value: bool
     if not params.is_empty() {
         words.push(sorts);
     }
-    let sig = fc.pool.intern(RawTermTag.FUNCTION, 0u32, words.as_slice());
-    if pure_value { fc.pool.alloc_term(RawTermTag.PURE_FUNCTION, sig.raw_u32()) } else { sig }
+    let sig = fc.pool.intern(RawTermTag.function, 0u32, words.as_slice());
+    if pure_value { fc.pool.alloc_term(RawTermTag.pure_function, sig.raw_u32()) } else { sig }
 }
 
 fn integer(fc: *Fcu<>, t: TermId) -> bool {
@@ -37,12 +37,12 @@ fn schema(fc: *Fcu<>, name: str) -> !ElabErr TermId {
     name match {
         "str_byte_length" => callable(fc, offset, [text].as_slice(), .pure_value = true),
         "str_byte" => {
-            let byte = fc.pool.alloc_term(RawTermTag.OPTIONAL, TermId.TY_U8.raw_u32());
+            let byte = fc.pool.alloc_term(RawTermTag.optional, TermId.TY_U8.raw_u32());
             callable(fc, byte, [text, offset].as_slice(), .pure_value = true)
         },
 
         "str_slice" => {
-            let slice = fc.pool.alloc_term(RawTermTag.OPTIONAL, text.raw_u32());
+            let slice = fc.pool.alloc_term(RawTermTag.optional, text.raw_u32());
             callable(fc, slice, [text, offset, offset].as_slice(), .pure_value = true)
         },
         "mem_read"
@@ -68,7 +68,7 @@ fn schema(fc: *Fcu<>, name: str) -> !ElabErr TermId {
                 [first, second].as_slice(),
             ) while name == "mem_reach_subset";
 
-            let pointer = fc.pool.alloc_term(RawTermTag.POINTER, second.raw_u32());
+            let pointer = fc.pool.alloc_term(RawTermTag.pointer, second.raw_u32());
             callable(fc, pointer, [first].as_slice())
         },
 

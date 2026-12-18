@@ -134,7 +134,7 @@ impl Lower {
         let left = self.visit(x)!;
         let right = self.visit(y)!;
         let inputs = [left, right];
-        let aux = [code.raw.as(u32), frame.elided.select(1u32, 0u32)];
+        let aux = [code.code().as(u32), frame.elided.select(1u32, 0u32)];
         let data = self.out.*.encode(inputs.as_slice(), aux.as_slice());
         self.push(frame, op, data)
     }
@@ -172,7 +172,7 @@ impl Lower {
         let raw = self.lower_expr(frame)!;
         self.depth.* -= 1usize;
 
-        if self.out.*.op_of(raw) == RawIirOp.FN_REF {
+        if self.out.*.op_of(raw) == RawIirOp.fn_ref {
             if self.edges.* is table? do {
                 table.refs.push((id, raw));
             }
@@ -189,7 +189,7 @@ impl Lower {
         let body = self.body.*;
         let view = BodyExprView<.body = body> { id: frame.source }
         view match {
-            .unit_val => self.push(frame, RawIirOp.UNIT, 0u64),
+            .unit_val => self.push(frame, RawIirOp.unit, 0u64),
             .constant(c) => self.constant(frame, c),
             .local_read(local) => self.local(frame, local),
             .local_write(store) => self.store(frame, store),
@@ -204,13 +204,13 @@ impl Lower {
             .aggregate(agg) => self.aggregate(frame, agg),
             .memory(mem) => self.memory(frame, mem),
             .reflection(.binary { op, left, right })
-                if op == RawOp.FIELD_PTR => self.reflected_pointer(frame, left, right, null),
+                if op == RawOp.field_ptr => self.reflected_pointer(frame, left, right, null),
             .reflection(.projection { op, subject, variant, field })
                 if op
-                    == RawOp.ENUM_VARIANT_FIELD_PTR =>
+                    == RawOp.enum_variant_field_ptr =>
                 self.reflected_pointer(frame, subject, field, variant),
             .take_view(target) => {
-                if self.fc.*.pool.tag_of(frame.ty.term()) == RawTermTag.PRIMITIVE_BITVEC {
+                if self.fc.*.pool.tag_of(frame.ty.term()) == RawTermTag.primitive_bitvec {
                     return self.arithmetic(frame, .convert { conversion: 3u8, value: target });
                 }
 
@@ -221,7 +221,7 @@ impl Lower {
                 p.push(self.visit(condition)!);
                 p.word(role.code().as(u32));
 
-                let op = if frame.elided { RawIirOp.DISCARD } else { RawIirOp.RUNTIME_CHECK }
+                let op = if frame.elided { RawIirOp.discard_op } else { RawIirOp.runtime_check }
                 self.emit(frame, op, p.ref)
             },
 
