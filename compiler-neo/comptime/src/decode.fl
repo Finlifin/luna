@@ -153,6 +153,18 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
                     cursor += 2usize;
                 }
             },
+            59u8 => {
+                tail.push(y);
+                tail.push(x);
+                tail.push(other);
+                let n = inputs.len_usize() / 2usize;
+                tail.push(n.as(u32));
+                for j in 0usize..n {
+                    let at = start + j * 2usize;
+                    return error ComptimeErr.PhaseMismatch while self.extra(at + 1usize)! != 0u32;
+                    tail.push(self.extra(at)!);
+                }
+            },
             62u8 => {
                 self.visit(x)#!;
                 tail.push(other);

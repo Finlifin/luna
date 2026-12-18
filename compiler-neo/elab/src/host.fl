@@ -64,6 +64,46 @@ fn load_body(pt: *PerThread<fc>, id: DeclId, input: ?UnitInput, unit: *UnitElab<
     HostObserveReply.bytecode(bc)
 }
 
+fn project_value(pt: *PerThread<fc>, unit: *UnitElab<>, projection: TermId) -> HostObserveReply where quote fc: *Fcu {
+    let pool = fc.pool;
+    return failed() while not pool.contains(projection) or pool.tag_of(projection) != luna_pool.RawTermTag.ASSOCIATED_VALUE;
+    let iface? = DeclId.new(pool.extra_word(projection, 0usize).unwrap()) else { return failed(); }
+    let member? = DeclId.new(pool.extra_word(projection, 1usize).unwrap()) else { return failed(); }
+    let core? = TermId.from_raw(pool.extra_word(projection, 2usize).unwrap()) else { return failed(); }
+    let meta = fc.metadata(iface)! {
+        _ => return failed(),
+    }
+    for i in 0usize..meta.associated.len_usize() {
+        let candidate = fc.associated(iface, i)! {
+            _ => return failed(),
+        }
+        continue while candidate != member;
+        return failed() while i > u16.MAX.as(usize);
+        var args = Vec<TypeRef>.new();
+        for j in 4usize..pool.extra_slice(projection).len_usize() {
+            let arg? = TermId.from_raw(pool.extra_word(projection, j).unwrap()) else { return failed(); }
+            args.push(TypeRef.pure_core(arg));
+        }
+        let outcome =
+            luna_resolution
+                .normalize_assoc_type(
+                    pt,
+                    TypeRef.pure_core(core),
+                    iface,
+                    i.as(u16),
+                    .comptime_phase,
+                    unit.overlay,
+                    unit.inf,
+                    unit.ptc,
+                    .trait_args = args.as_slice(),
+                );
+        let .normalized(v) = outcome else { return failed(); }
+        return failed() while v.has_runtime_env() or pool.tag_of(v.core) == luna_pool.RawTermTag.ASSOCIATED_VALUE;
+        return .ready(ComptimeVal.from_term_id(v.core));
+    }
+    failed()
+}
+
 fn observe(
     req: HostObserveReq,
     input: ?UnitInput,
@@ -76,6 +116,7 @@ fn observe(
             }
             HostObserveReply.ready(ComptimeVal.from_term_id(term))
         },
+        .associated_value(term) => project_value(pt, unit, term),
         .ensure_body(id) => {
             let src? = fc.decls.source(id) else { return failed(); }
             return failed() while not src.owner.modifiers.is_comptime;

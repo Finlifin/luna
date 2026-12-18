@@ -148,7 +148,15 @@ fn lower(b: *BodyIr<.A = A, .allocator = a>, id: ExprId) -> !ComptimeErr Step wh
                     i.x = checked_op.ok_or(ComptimeErr.UnsupportedOp)!;
                     args = inputs;
                 },
-                .method { member, iface: _, subject: _, interface_arguments: _, method_arguments: _ } => i.x = member.raw_u32(),
+                .method { member, iface, subject, interface_arguments, method_arguments: _ } => {
+                    i.x = member.raw_u32();
+                    if op == RawOp.ASSOCIATED_VALUE {
+                        return error ComptimeErr.PhaseMismatch while subject.has_runtime_env();
+                        i.y = iface.raw_u32();
+                        args = interface_arguments;
+                        other = subject.core.raw_u32();
+                    }
+                },
                 .function { decl, arguments: _ }
                 or .planned { decl, has_plan: _, arguments: _ }
                 or .comptime_call { decl, statements: _, arguments: _, observations: _ } => i.x = decl.raw_u32(),

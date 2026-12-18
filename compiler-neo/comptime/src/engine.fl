@@ -109,6 +109,7 @@ pub enum HostObserveReq {
     reflect_type(TermId),
     reflect { op: u8, selector: u32, subject: TermId, key: u32, variant: u32 },
     ensure_body(DeclId),
+    associated_value(TermId),
     check_application { head: DeclId, term: TermId },
 }
 

@@ -848,3 +848,35 @@ test signed_bit_view_preserves_width {
         std.panic.assert_eq(pool.extra_word(value, 1usize), 255u32);
     }
 }
+
+test association_preserves_decl_ids_and_ordinary_type_arguments {
+    var pool = SemanticPool<>.new();
+    let iface = DeclId.new(5u32).unwrap();
+    let member = DeclId.new(8u32).unwrap();
+    let words = [iface.raw_u32(), member.raw_u32(), TermId.TY_U8.raw_u32(), 1u32, TermId.TY_U16.raw_u32()];
+    let id = pool.intern_checked(luna_pool.RawTermTag.ASSOCIATED_VALUE, 0u32, words.as_slice()).unwrap();
+    let request = engine.HostObserveReq.associated_value(id);
+    var b = builder();
+    let fields = [BodyOperand.decl(iface), .word(1u32), .ty(ty(TermId.TY_U8)), .ty(ty(TermId.TY_U16))];
+    let root = b.packet_expr(RawOp.ASSOCIATED_VALUE, .decl(member), fields.as_slice(), ty(TermId.TY_BOOL)).unwrap();
+    let body = b.finish(root).unwrap();
+    let bc = compile_body_to_bc(body.ref).unwrap();
+    let empty = Slice<TermId>.empty();
+    let budget = VmBudget.default_budget();
+    let value = eval_tier0(pool.ref, body.ref, empty, budget.ref)# {
+        comptime_host_observe(req, k) => {
+            std.panic.assert_eq(req, request);
+            resume engine.HostObserveReply.ready(val.ComptimeVal.TRUE);
+        },
+        comptime_side_effect(_op) => error ComptimeErr.HostFailed,
+    }
+    std.panic.assert_eq(value.unwrap(), TermId.VAL_TRUE);
+    let second = eval_bytecode(pool.ref, bc.ref, empty, budget.ref)# {
+        comptime_host_observe(req, k) => {
+            std.panic.assert_eq(req, request);
+            resume engine.HostObserveReply.ready(val.ComptimeVal.FALSE);
+        },
+        comptime_side_effect(_op) => error ComptimeErr.HostFailed,
+    }
+    std.panic.assert_eq(second.unwrap(), TermId.VAL_FALSE);
+}

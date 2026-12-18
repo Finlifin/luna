@@ -255,6 +255,19 @@ impl Vm {
                 ComptimeVal.UNIT
             },
             39u8 or 165u8 or 166u8 => self.get(f, x),
+            59u8 => {
+                return error ComptimeErr.InvalidBody while tail.len() < 4usize
+                    or tail[0usize].* != y
+                    or tail[1usize].* != x
+                    or tail[3usize].*.as(usize) != tail.len() - 4usize;
+                let pool = self.pool.*;
+                let projection = pool.intern_checked(RawTermTag.ASSOCIATED_VALUE, 0u32, tail)! {
+                    _ => return error ComptimeErr.InvalidBody,
+                }
+                self.replayable.* = false;
+                let .ready(value) = comptime_host_observe(.associated_value(projection))# else { return error ComptimeErr.HostFailed; }
+                self.unpack(value, i.ty)
+            },
             62u8 => self.build_metadata(f, i, tail),
             135u8 or 136u8 => self.construct(f, i),
             138u8 => self.field_entry(f, i, tail),

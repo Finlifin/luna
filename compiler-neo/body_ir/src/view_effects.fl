@@ -101,12 +101,15 @@ impl:compound Reader {
             },
             58u8 or 59u8 => {
                 let method = self.op.raw.* == 58u8;
-                let m: ?u32 = if method { self.word(2usize)? } else { null }
+                let offset = if method { 5usize } else { 4usize }
+                let n = self.count(1usize)?;
+                let args = self.span(offset, 2usize * n)?;
+                let m: ?ExtraSlice = if method { self.span(offset + 2usize * n, 2usize * self.count(2usize)?)? } else { null }
                 CallExpr.method {
                     member: DeclId.new(x)?,
                     iface: DeclId.new(self.word(0usize)?)?,
                     subject: self.ty(if method { 3usize } else { 2usize })?,
-                    interface_arguments: self.word(1usize)?,
+                    interface_arguments: args,
                     method_arguments: m,
                 }
             },
