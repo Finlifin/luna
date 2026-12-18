@@ -1,0 +1,30 @@
+trait Reading {
+    fn bias(*self) -> u32;
+    fn read(*self, extra: u32) -> u32;
+}
+
+struct Gauge {
+    value: u32,
+}
+
+struct Fixed {
+    base: u32,
+}
+
+impl Reading for Gauge {
+    fn read(*self, extra: u32) -> u32 = self.value.* + extra;
+    fn bias(*self) -> u32 = 2u32;
+}
+
+impl Reading for Fixed {
+    fn bias(*self) -> u32 = 3u32;
+    fn read(*self, extra: u32) -> u32 = self.base.* + extra;
+}
+
+fn display(x: *dyn Reading) -> u32 = x.read(x.bias());
+
+fn main() -> u32 {
+    let g = Gauge { value: 20u32 }
+    let h = Fixed { base: 17u32 }
+    display(g.ref.dyn(Reading)) + display(h.ref.dyn(Reading))
+}

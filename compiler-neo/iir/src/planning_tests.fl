@@ -97,6 +97,7 @@ fn method_key(reverse: bool, child: TermId) -> Digest256 {
         .push(
             CodegenMethod {
                 impl_decl: u.physical_key.decl,
+                interface_type: pool.alloc_term(RawTermTag.TRAIT_OBJECT_NULLARY, iface.raw_u32()),
                 iface: iface,
                 member: null,
                 slot: 0u32,

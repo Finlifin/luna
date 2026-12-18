@@ -164,7 +164,7 @@ impl:drops Writer {
                 self.install_path(s.target.raw_u32(), s.path);
             },
             .dyn_cast(c) => {
-                if unit.extra_slice().get(c.bindings.start_usize() + 3usize) == 0u32 {
+                if not c.by_pointer {
                     self.consume_inputs(c.arguments);
                 }
             },

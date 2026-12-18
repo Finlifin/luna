@@ -13,6 +13,7 @@ fn snapshot(
     fc: *Fcu<>,
     units: Slice<luna_iir.IirUnit<>>,
     cases: Vec<luna_iir.CodegenOptionCase>,
+    .methods: Vec<luna_iir.CodegenMethod> = Vec<luna_iir.CodegenMethod>.new(),
     .sources: ?*source_map.SourceMap<> = null,
 ) -> &fc !DriverErr CodegenInfo {
     var decls = Vec<CodegenDecl>.new();
@@ -107,7 +108,15 @@ fn snapshot(
         option_cases.check_targets(fc, units, row)!;
         hash.write_u64(fc.pool.content_hash(row.subject));
     }
-    CodegenInfo { intrinsics: intrinsics, option_cases: cases, strings: fc.strings, declarations: decls, fields: fields, digest: hash.finish_256() }
+    CodegenInfo {
+        methods: methods,
+        intrinsics: intrinsics,
+        option_cases: cases,
+        strings: fc.strings,
+        declarations: decls,
+        fields: fields,
+        digest: hash.finish_256(),
+    }
 }
 
 test variadic_declarations_change_the_codegen_contract {

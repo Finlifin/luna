@@ -191,6 +191,7 @@ impl:calls Lower {
                 p.word(member.raw_u32());
                 p.word(iface.raw_u32());
                 p.word(by_value.select(1u32, 0u32));
+                p.word(dynamic.slot(self.fc.*, iface, member)!);
                 p.push(self.visit(receiver)!);
                 self.arguments(p.ref, arguments)!;
                 self.fields(p.ref, bindings)!;

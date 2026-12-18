@@ -128,6 +128,30 @@ pub struct Call {
 
 derive Clone, Copy, Eq, Debug for Call;
 
+pub struct DynamicCast {
+    pub iface: DeclId,
+    pub selected: DeclId,
+    pub subject: TypeRef,
+    pub by_pointer: bool,
+    pub subst: luna_body_ir.InstanceArgs,
+    pub arguments: InstList,
+    pub env_terms: ExtraSlice,
+}
+
+derive Clone, Copy, Eq, Debug for DynamicCast;
+
+pub struct DynamicCall {
+    pub iface: DeclId,
+    pub member: DeclId,
+    pub slot: u32,
+    pub by_value: bool,
+    pub arguments: InstList,
+    pub flags: ExtraSlice,
+    pub bindings: ExtraSlice,
+}
+
+derive Clone, Copy, Eq, Debug for DynamicCall;
+
 pub struct Indirect {
     pub callee: IirInstId,
     pub arguments: InstList,

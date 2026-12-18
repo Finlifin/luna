@@ -87,6 +87,7 @@ fn instances(
     bindings: *Bindings,
     dump: ?*String<>,
     .cases: ?*Vec<luna_iir.CodegenOptionCase> = null,
+    .methods: ?*Vec<luna_iir.CodegenMethod> = null,
 ) -> !DriverErr Vec<IirUnit<>> where quote fc: *Fcu {
     var queue = MonoQueue<fc>.new();
     if selected is id? do {
@@ -107,6 +108,7 @@ fn instances(
     var units = Vec<IirUnit<>>.new();
 
     var options = option_cases.Discovery {}
+    var dispatch = dynamic_methods.Discovery {}
     while queue.next() is item? do {
         var unit = expand(queue.ref, item, bindings)!;
         gate(fc, unit.ref, "IIR verification")!;
@@ -117,6 +119,7 @@ fn instances(
         }
         luna_iir.run_iir_opt_passes(unit.ref, fc.pool, opts.opt_level);
         gate(fc, unit.ref, "optimized IIR verification")!;
+        dispatch.discover(queue.ref, unit.ref)!;
         if bindings.world.lookup(.option_case) is iface? do {
             let subjects = options.subjects<fc>(unit.ref)!;
             for i in 0usize..subjects.len() {
@@ -130,6 +133,11 @@ fn instances(
             text.push_str(")");
         }
         units.push(unit);
+    }
+    if methods is entries? do {
+        for i in 0usize..dispatch.entries.len() {
+            entries.push(dispatch.entries.get(i).unwrap());
+        }
     }
     if cases is table? do {
         for i in 0usize..options.entries.len() {

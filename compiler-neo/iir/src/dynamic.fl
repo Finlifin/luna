@@ -1,0 +1,59 @@
+{-
+    Method numbers depend only on the interface declaration. Code compiled
+    for a caller cannot depend on seeing any concrete cast in that package.
+    The first vtable entry is reserved for dropping an owned object.
+-}
+use luna_base.DeclId;
+use luna_fcu.Fcu;
+use luna_pool.{RawTermTag, TermId}
+use pipeline.IirVerifyErr;
+use std.prelude.*;
+
+pub fn runtime_signature(fc: *Fcu<>, id: DeclId) -> !IirVerifyErr ?TermId {
+    if fc.decls.source(id) is src? do {
+        return null while not (src.owner.item_tag matches .fn_decl or .fn_def) or src.owner.modifiers.is_comptime;
+    }
+    let sig = fc.signature(id)! {
+        _ => return error IirVerifyErr.InvalidControlTarget,
+    }
+    let ty? = sig else { return null; }
+    var t = ty.term();
+    for _ in 0usize..32usize {
+        let tag = fc.pool.tag_of(t);
+        return t while tag == RawTermTag.FUNCTION;
+        return null while tag != RawTermTag.PURE_FUNCTION and tag != RawTermTag.UNSAFE_FUNCTION;
+        t = TermId.from_raw(fc.pool.data_of(t)).ok_or(IirVerifyErr.MalformedTypeRef)!;
+    }
+    error IirVerifyErr.MalformedTypeRef
+}
+
+pub fn interface_methods(fc: *Fcu<>, iface: DeclId) -> !IirVerifyErr Vec<DeclId> {
+    let header = fc.metadata(iface)! {
+        _ => return error IirVerifyErr.InvalidControlTarget,
+    }
+    var methods = Vec<DeclId>.new();
+    for i in 0usize..header.associated.len_usize() {
+        let member = fc.associated(iface, i)! {
+            _ => return error IirVerifyErr.InvalidControlTarget,
+        }
+        let formal? = runtime_signature(fc, member)! else { continue; }
+        continue while fc.pool.extra_word(formal, 1usize) == 0u32;
+        let first = fc.pool.extra_word(formal, 2usize).ok_or(IirVerifyErr.MalformedTypeRef)!;
+        var ty = TermId.from_raw(first).ok_or(IirVerifyErr.MalformedTypeRef)!;
+        if fc.pool.tag_of(ty) == RawTermTag.POINTER {
+            ty = TermId.from_raw(fc.pool.data_of(ty)).ok_or(IirVerifyErr.MalformedTypeRef)!;
+        }
+        if fc.pool.tag_of(ty) == RawTermTag.RIGID_TYPE and fc.pool.data_of(ty) == iface.raw_u32() {
+            methods.push(member);
+        }
+    }
+    methods
+}
+
+fn slot(fc: *Fcu<>, iface: DeclId, member: DeclId) -> !IirVerifyErr u32 {
+    let methods = interface_methods(fc, iface)!;
+    for i in 0usize..methods.len() {
+        return i.as(u32) + 1u32 while methods.get(i) == member;
+    }
+    error IirVerifyErr.InvalidControlTarget
+}

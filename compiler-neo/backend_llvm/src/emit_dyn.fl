@@ -6,7 +6,7 @@
 use backend.LlvmBackendErr;
 use emit_fn.{Value, Writer}
 use luna_base.DeclId;
-use luna_iir.{Call, CodegenMethod, IirInstId}
+use luna_iir.{CodegenMethod, DynamicCall, DynamicCast, IirInstId}
 use luna_pool.{RawTermTag, TermId}
 use std.prelude.*;
 use types.LlvmTypeKind;
@@ -52,14 +52,14 @@ impl:dynamic Writer {
         f
     }
 
-    fn vtable(*self, iface: DeclId, subject: TermId, selected: DeclId) -> !LlvmBackendErr Value {
+    fn vtable(*self, iface: DeclId, subject: TermId, selected: DeclId, erased: TermId) -> !LlvmBackendErr Value {
         let m = self.module.*;
         let info = m.cfg.*.info.*.ok_or(LlvmBackendErr.UnsupportedIirOp)!;
         var count = 0usize;
         var entries = Vec<?CodegenMethod>.new();
         for i in 0usize..info.methods.len() {
             let row = info.methods.get(i).unwrap();
-            continue while row.iface != iface;
+            continue while row.iface != iface or row.interface_type != erased;
             let at = row.slot.as(usize);
             return error LlvmBackendErr.VerificationFailed while at > info.methods.len() or at == 0usize != row.member.is_none();
             while entries.len() <= at {
@@ -86,38 +86,26 @@ impl:dynamic Writer {
         self.keep(.pointer, self.f.*.global_address(global).unwrap())
     }
 
-    fn dyn_cast(*self, id: IirInstId, c: Call) -> !LlvmBackendErr Value {
+    fn dyn_cast(*self, id: IirInstId, c: DynamicCast) -> !LlvmBackendErr Value {
         let u = self.unit.*;
         let m = self.module.*;
-        let base = c.bindings.start_usize();
-        return error LlvmBackendErr.UnsupportedIirOp while c.bindings.len < 6u32 or c.arguments.len() != 1usize;
-        let selected = DeclId.new(u.extra_slice()[base + 4usize].*).ok_or(LlvmBackendErr.VerificationFailed)!;
-        return error LlvmBackendErr.VerificationFailed while c.bindings.len_usize() != 6usize + 2usize * u.extra_slice()[base + 5usize].*.as(usize);
-        let core = TermId.from_raw(u.extra_slice()[base + 1usize].*).ok_or(LlvmBackendErr.VerificationFailed)!;
+        return error LlvmBackendErr.UnsupportedIirOp while c.arguments.len() != 1usize or c.subject.has_runtime_env();
         let arg = u.input(c.arguments, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
-        let by_pointer = u.extra_slice()[base + 3usize].* != 0u32;
-        let data = if by_pointer { self.visit(arg)! } else { self.address(arg)! }
+        let data = if c.by_pointer { self.visit(arg)! } else { self.address(arg)! }
         return error LlvmBackendErr.VerificationFailed while data.ty != .pointer;
-        let table = self.vtable(c.target, core, selected)!;
+        let typed = self.core(id)!;
+        let erased = if c.by_pointer { TermId.from_raw(m.pool.*.data_of(typed)).ok_or(LlvmBackendErr.VerificationFailed)! } else { typed }
+        let table = self.vtable(c.iface, c.subject.core, c.selected, erased)!;
         let value = self.put(self.number(self.kind(id)!, 0u64), data, 0u32, false)!;
         self.put(value, table, m.bits(), false)
     }
 
-    fn dyn_call(*self, id: IirInstId, c: Call) -> !LlvmBackendErr Value {
+    fn dyn_call(*self, id: IirInstId, c: DynamicCall) -> !LlvmBackendErr Value {
         let m = self.module.*;
         let u = self.unit.*;
-        let info = m.cfg.*.info.*.ok_or(LlvmBackendErr.UnsupportedIirOp)!;
-        let base = c.bindings.start_usize();
-        return error LlvmBackendErr.VerificationFailed while c.bindings.len_usize() < c.arguments.len() + 2usize;
-        let iface = DeclId.new(u.extra_slice()[base + 1usize].*).ok_or(LlvmBackendErr.VerificationFailed)!;
-        var slot = 0u32;
-        for i in 0usize..info.methods.len() {
-            let entry = info.methods.get(i).unwrap();
-            continue while entry.iface != iface or entry.member != c.target;
-            return error LlvmBackendErr.VerificationFailed while slot != 0u32 and slot != entry.slot;
-            slot = entry.slot;
-        }
-        return error LlvmBackendErr.UnsupportedIirOp while slot == 0u32;
+        return error LlvmBackendErr.UnsupportedIirOp while not c.bindings.is_empty();
+        let slot = c.slot;
+        return error LlvmBackendErr.VerificationFailed while slot > u32.MAX / (m.bits() / 8u32);
         let receiver = self.visit(u.input(c.arguments, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!)!;
         let data = self.take(receiver, 0u32, .pointer)!;
         let table = self.take(receiver, m.bits(), .pointer)!;
@@ -125,7 +113,7 @@ impl:dynamic Writer {
         let fnptr = self.load(.pointer, addr);
         var args = Vec<Value>.new();
         args.push(data);
-        if u.extra_slice()[base + 2usize].* != 0u32 {
+        if c.by_value {
             self.consume_local(u.input(c.arguments, 0usize).unwrap());
         }
         var supplied = Vec<bool>.new();
@@ -135,7 +123,7 @@ impl:dynamic Writer {
             args.push(Value.EMPTY);
         }
         for i in 1usize..c.arguments.len() {
-            let flags = u.extra_slice()[base + i + 2usize].*;
+            let flags = u.extra_slice()[c.flags.start_usize() + i - 1usize].*;
 
             -- BodyIr indexes only explicit arguments. Slot zero in the
             -- erased signature holds the receiver.
@@ -200,7 +188,18 @@ fn check_receiver(pointer_value: bool, borrow: bool) {
     let signature = pool.intern(RawTermTag.FUNCTION, 0u32, words.as_slice());
     info
         .methods
-        .push(CodegenMethod { impl_decl: target.decl, iface: iface, member: member, subject: ty, target: target, signature: signature, slot: 1u32 });
+        .push(
+            CodegenMethod {
+                interface_type: iface_ty,
+                impl_decl: target.decl,
+                iface: iface,
+                member: member,
+                subject: ty,
+                target: target,
+                signature: signature,
+                slot: 1u32,
+            },
+        );
     let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
     let env = RuntimeEnvId.EMPTY;
     let a = if pointer_value or view {
@@ -218,7 +217,7 @@ fn check_receiver(pointer_value: bool, borrow: bool) {
     let subject = u.append(RawIirOp.DYN_CAST, encoded, TypeId.from_term(pool.ref, object).unwrap(), env, span);
     let offset = u.append(RawIirOp.LIT_U64, 3u64, u.return_ty, env, span);
     let args = [subject, offset];
-    let method = [member.raw_u32(), iface.raw_u32(), borrow.select(0u32, 1u32), 0u32];
+    let method = [member.raw_u32(), iface.raw_u32(), borrow.select(0u32, 1u32), 1u32, 0u32];
     let call = u.encode(args.as_slice(), method.as_slice());
     u.root = u.append(RawIirOp.DYN_CALL, call, u.return_ty, env, span);
     var units = Vec<IirUnit<>>.new();

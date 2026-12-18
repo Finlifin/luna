@@ -23,6 +23,8 @@ use payloads.{
     Construct,
     Convert,
     DropSite,
+    DynamicCall,
+    DynamicCast,
     EffectAbi,
     EffectRequest,
     ErrorKind,
@@ -163,7 +165,9 @@ pub pure comptime fn IirInstViewPayload(tag: Symbol) -> Type {
         or .read_ptr
         or .optional_present
         or .effect_resume => IirInstId,
-        .call_direct or .intrinsic or .dyn_cast or .dyn_call => Call,
+        .call_direct or .intrinsic => Call,
+        .dyn_cast => DynamicCast,
+        .dyn_call => DynamicCall,
         .call_indirect => Indirect,
         .tuple_value or .array_value => InstList,
         .record_value or .variant_unit or .variant_value or .union_init => Construct,
@@ -299,6 +303,45 @@ impl Reader {
         PackedBits { width: width, limbs: ExtraSlice.new(fields.start + 2u32, count.as(u32))? }
     }
 
+    fn dynamic_cast(self) -> ?DynamicCast {
+        let n = self.parts.inputs.len();
+        let m = self.parts.aux;
+        return null while m.len < 6u32 or n == 0usize or self.aux(3usize) > 1u32;
+        let count = self.aux(5usize).as(usize);
+        return null while m.len_usize() != 6usize + 2usize * count + n - 1usize;
+        let types = ExtraSlice.new(m.start + 6u32, (count * 2usize).as(u32))?;
+        let subject = TypeRef.with_env(TermId.from_raw(self.aux(1usize))?, RuntimeEnvId.new(self.aux(2usize))?);
+        let args = luna_body_ir.InstanceArgs { types: types, runtime: subject.env }
+        for i in 0usize..count {
+            let _ = args.get(self.words, i)?;
+        }
+        DynamicCast {
+            iface: DeclId.new(self.aux(0usize))?,
+            selected: DeclId.new(self.aux(4usize))?,
+            subject: subject,
+            by_pointer: self.aux(3usize) == 1u32,
+            arguments: self.parts.inputs,
+            subst: args,
+            env_terms: ExtraSlice.new(types.end_usize().as(u32), (n - 1usize).as(u32))?,
+        }
+    }
+
+    fn dynamic_call(self) -> ?DynamicCall {
+        let n = self.parts.inputs.len();
+        let m = self.parts.aux;
+        return null while n == 0usize or m.len_usize() < 3usize + n or self.aux(2usize) > 1u32 or self.aux(3usize) == 0u32;
+        let flags = ExtraSlice.new(m.start + 4u32, (n - 1usize).as(u32))?;
+        DynamicCall {
+            member: DeclId.new(self.aux(0usize))?,
+            iface: DeclId.new(self.aux(1usize))?,
+            slot: self.aux(3usize),
+            by_value: self.aux(2usize) == 1u32,
+            arguments: self.parts.inputs,
+            flags: flags,
+            bindings: ExtraSlice.new(flags.end_usize().as(u32), m.len - 4u32 - flags.len)?,
+        }
+    }
+
     fn valid(self) -> bool {
         let n = self.parts.inputs.len();
         let m = self.parts.aux.len_usize();
@@ -322,7 +365,9 @@ impl Reader {
             25u8 => n == 0usize and index,
             26u8 => n <= 1usize,
             27u8 or 28u8 or 43u8 or 45u8 or 49u8 or 60u8 or 61u8 or 65u8 or 73u8 => n == 1usize,
-            29u8 or 31u8..=33u8 or 38u8 or 39u8 or 81u8 => index,
+            32u8 => self.dynamic_cast().is_some(),
+            33u8 => self.dynamic_call().is_some(),
+            29u8 or 31u8 or 38u8 or 39u8 or 81u8 => index,
             30u8 or 42u8 or 69u8..=70u8 => n >= 1usize,
             72u8 => n >= 1usize and m >= 2usize and self.aux(0usize).as(usize) * 7usize + self.aux(1usize).as(usize) * 2usize + 2usize <= m,
             74u8 => n >= 2usize and m < n,
@@ -481,10 +526,9 @@ fn payload(r: Reader, comptime tag: Symbol) -> IirInstViewPayload(tag) {
             or tag == .read_ptr
             or tag == .optional_present
             or tag == .effect_resume => r.first(),
-        tag == .call_direct
-            or tag == .intrinsic
-            or tag == .dyn_cast
-            or tag == .dyn_call => Call { target: r.decl(), arguments: r.parts.inputs, bindings: r.parts.aux },
+        tag == .call_direct or tag == .intrinsic => Call { target: r.decl(), arguments: r.parts.inputs, bindings: r.parts.aux },
+        tag == .dyn_cast => r.dynamic_cast().unwrap(),
+        tag == .dyn_call => r.dynamic_call().unwrap(),
         tag == .call_indirect => Indirect { callee: r.first(), arguments: r.parts.inputs.tail(), bindings: r.parts.aux },
         tag == .tuple_value or tag == .array_value => r.parts.inputs,
         tag == .record_value => Construct { decl: r.decl(), fields: r.parts.inputs, shape: r.parts.aux, packed: r.packed() },
