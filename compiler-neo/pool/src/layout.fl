@@ -163,7 +163,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         p match {
             2u32 => scalar(1u64, 1u32, .niche = .bool_niche),
             3u32 or 16u32 or 21u32 or 28u32 => scalar(4u64, 4u32),
-            4u32 => scalar(2u64 * word.as(u64), word),
+            4u32 or 5u32 => scalar(2u64 * word.as(u64), word),
             8u32..=10u32 => scalar(0u64, 1u32),
             14u32 or 19u32 => scalar(1u64, 1u32),
             15u32 or 20u32 or 26u32 or 27u32 => scalar(2u64, 2u32),

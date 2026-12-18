@@ -175,7 +175,8 @@ impl:ops Writer {
             74u32 or 86u32 => if signed { .sge } else { .uge },
             _ => return error LlvmBackendErr.UnsupportedIirOp,
         }
-        if core == luna_pool.TermId.TY_STR {
+        if core == luna_pool.TermId.TY_STR or core == luna_pool.TermId.TY_SYMBOL {
+            return error LlvmBackendErr.VerificationFailed while not (pred matches .eq or .ne);
             let width = self.module.*.bits();
             let len = LlvmTypeKind.integer(width);
             let x = self.take(a, width, len)!;

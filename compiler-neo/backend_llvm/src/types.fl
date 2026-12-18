@@ -145,8 +145,8 @@ impl:types Program {
             0u8 =>
                 data match {
                     2u32 => .integer(1u32),
-                    3u32 or 5u32 => .integer(32u32),
-                    4u32 => .aggregate(self.bits() * 2u32),
+                    3u32 => .integer(32u32),
+                    4u32 or 5u32 => .aggregate(self.bits() * 2u32),
                     8u32..=10u32 => .unit_type,
                     11u32 => .pointer,
                     24u32 or 25u32 => .integer(self.bits()),

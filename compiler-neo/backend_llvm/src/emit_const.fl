@@ -44,7 +44,7 @@ impl:constants Writer {
         tag.raw match {
             42u8 => self.global_ptr(luna_base.GlobalRuntimeId.new(data).ok_or(LlvmBackendErr.VerificationFailed)!)!,
             45u8 => Value.EMPTY,
-            46u8 or 47u8 or 57u8 => self.number(k, data.as(u64)),
+            46u8 or 47u8 => self.number(k, data.as(u64)),
             48u8..=50u8 => self.number(k, data.as(u64)),
             51u8 => {
                 let lo = p.extra_word(t, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
@@ -53,7 +53,7 @@ impl:constants Writer {
             },
             52u8 => self.signed_number(k, data'bitvec.as(i32).as(i64)),
             53u8 or 55u8 => self.limbs(t, k)!,
-            56u8 => self.string_image(k, SymId.new(data).ok_or(LlvmBackendErr.VerificationFailed)!)!,
+            56u8 or 57u8 => self.string_image(k, SymId.new(data).ok_or(LlvmBackendErr.VerificationFailed)!)!,
             59u8 or 60u8 => {
                 let named = tag == RawTermTag.VAL_RECORD;
                 let count = p.extra_word(t, if named { 0usize } else { 2usize }).ok_or(LlvmBackendErr.VerificationFailed)!;
