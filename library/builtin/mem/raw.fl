@@ -123,7 +123,7 @@ where
 pub unsafe fn borrow_str(owner: *T, addr: usize, len: usize) -> &owner str
 where
     T,
-    outcomes read(owner),
+    outcomes mem_read_eff(owner),
 {
     target.Memory.borrow_str'intrinsic(owner, addr, len).as(str)
 }
