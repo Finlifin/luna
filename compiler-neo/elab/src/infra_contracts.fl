@@ -347,18 +347,24 @@ fn bind(unit: *UnitElab<>, file: UnitInput, decl: DeclId, .frames: u32 = 0u32, .
 fn memory_protocol(state: *Expressions<fc, OwnerPhase>, head: HirNodeId) -> ?str where quote fc: *Fcu, OwnerPhase: Type {
     let key = state.node(head).name?;
     let input = state.input.*;
-    let text = fc.strings.get(key)?;
+    let kind = state.kind(head);
+    return null while not (kind matches .path or .resolved_def);
+    return null while kind == .path and state.local(key).is_some();
     let decl? = sigs.reference(fc, input, head, key) else {
-        return text while state.kind(head) == .path and state.local(key).is_none();
+        return fc.strings.get(key) while kind == .path and input.builtin_root.is_none();
         return null;
     }
     let file = input.for_decl(decl)?;
     let row = file.owner(decl)?;
     return null while not row.modifiers.is_spec;
+
+    -- A use alias changes the caller's spelling, never the selected operation.
+    let operation = fc.strings.get(row.name)?;
     if file.package_name is pkg? do {
-        return text while fc.strings.get(pkg) == "builtin";
+        return operation while fc.strings.get(pkg) == "builtin";
+        return null;
     }
-    return text while input.builtin_root == file.hir.module.*;
+    return operation while input.builtin_root == file.hir.module.*;
     null
 }
 
@@ -750,4 +756,26 @@ test ordinary_associated_type_functions_reduce_only_proven_result_equations {
     let bad =
         "pure comptime fn Payload(key:Symbol) -> Type where V { V } pure comptime trait View { assoc Get: pure comptime fn(Symbol) -> Type; pure comptime fn field(self,key:Symbol) -> ?Get(key); } struct Item where T { data:T, } comptime impl View for Item<T> where T { assoc Get: pure comptime fn(Symbol) -> Type = Payload<bool>; pure comptime fn field(self,key:Symbol) -> ?Get(key) { self.data } } fn run() {}";
     std.panic.assert(expr_tests.program(bad, code.ref) matches error ElabErr.TypeMismatch);
+}
+
+test memory_protocol_uses_the_resolved_definition_through_import_aliases {
+    var code = 0u16;
+    let source =
+        "mod storage { pub spec fn read(...views: MemoryView) -> MemoryEffect; pub spec fn separated(x:MemoryView,y:MemoryView) -> bool; } "
+        "use storage.{read as observe, separated as distinct} "
+        "fn inspect(x:*u32,y:*u32) where requires distinct(x,y), outcomes observe(x,y) {}";
+    let body = expr_tests.program(source, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("source {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.MEM_EFFECT_ATOMIC));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.MEM_SEPARATED));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.MEM_VIEW_UNION));
+    let shadow =
+        "mod storage { pub spec fn ordinary(x: *u32) -> MemoryEffect; } use storage.ordinary as read; "
+        "fn inspect(x:*u32) where outcomes read(x) {}";
+    let other = expr_tests.program(shadow, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("shadow {} {}", code, err'tag_name),
+    }
+    std.panic.assert(not expr_tests.contains(other.ref, RawOp.MEM_EFFECT_ATOMIC));
+    std.panic.assert(expr_tests.contains(other.ref, RawOp.CALL_SIMPLE));
 }
