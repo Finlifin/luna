@@ -281,7 +281,13 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                     and (fc.pool.tag_of(actual.core) matches .error_qualified or .deferred_error_result)
             {
                 self.accepts_row(target, actual)!;
-                return error ElabErr.TypeMismatch while self.operand_type(actual) != child;
+
+                -- Formal reach paths name slots in different signatures.
+                -- Compare the payloads and keep the conversion edge for
+                -- checking the actual origins at the return site.
+                let source = self.operand_type(actual).ok_or(ElabErr.InvalidType)!;
+                let value = self.value_operand(source).ok_or(ElabErr.InvalidType)!;
+                return error ElabErr.TypeMismatch while self.value_operand(child) != value;
 
                 return self.emit(n, RawOp.error_convert, pack_sub(2u8, e.raw_u32()), target);
             }

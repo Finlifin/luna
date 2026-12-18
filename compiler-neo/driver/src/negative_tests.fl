@@ -1021,3 +1021,13 @@ test opaque_descriptors_transport_elements_without_borrowing_the_receiver_cell {
         std.fmt.format("{}{}", source, good).as_str(),
     );
 }
+
+test error_results_preserve_actual_borrows_across_formal_renaming {
+    repair(
+        luna_base.diag_codes.E7304.number,
+        "enum RetryErr { Busy, } fn get(p:*u32, x:*u32) -> !RetryErr &x *u32 { x } "
+        "fn run(a:*u32, b:*u32) -> !RetryErr &a *u32 { get(a, b) }",
+        "enum RetryErr { Busy, } fn get(p:*u32, x:*u32) -> !RetryErr &x *u32 { x } "
+        "fn run(a:*u32, b:*u32) -> !RetryErr &a *u32 { get(b, a) }",
+    );
+}
