@@ -8,7 +8,8 @@ pub const PACKAGE = {
     name: "luna_pool",
     version: "0.1.0",
     entry: "src/lib.fl",
-    description: "SemanticPool, two-layer TypeRef, OpenInstanceKey, TermView, InferenceArena, LayoutWorld and TypeIdWorld",
+    description: "SemanticPool, two-layer TypeRef, OpenInstanceKey, TermView, InferenceArena, "
+        ++ "LayoutWorld and TypeIdWorld",
     dependencies: {
         std: { namespace: "lang.flurry" },
         luna_base: { path: "../base" },

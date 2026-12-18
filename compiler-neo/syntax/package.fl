@@ -11,7 +11,8 @@ pub const PACKAGE = {
     name: "luna_syntax",
     version: "0.1.0",
     entry: "src/lib.fl",
-    description: "Flat SoA AST, StableVariantPatternView handles, error-recovering parser and Stage-4 AST hashing",
+    description: "Flat SoA AST, StableVariantPatternView handles, error-recovering parser and Stage-4 "
+        ++ "AST hashing",
     dependencies: {
         std: { namespace: "lang.flurry" },
         luna_base: { path: "../base" },

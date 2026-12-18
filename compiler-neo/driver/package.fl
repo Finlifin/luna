@@ -9,7 +9,8 @@ pub const PACKAGE = {
     name: "luna_driver",
     version: "0.1.0",
     entry: "src/lib.fl",
-    description: "Unified DriverEngine, request/response contracts, VFS overlays, Merkle/CGU/lockfile cache and linker",
+    description: "Unified DriverEngine, request/response contracts, VFS overlays, Merkle/CGU/lockfile "
+        ++ "cache and linker",
     dependencies: {
         std: { namespace: "lang.flurry" },
         luna_base: { path: "../base" },

@@ -9,7 +9,8 @@ pub const PACKAGE = {
     name: "luna_backend_llvm",
     version: "0.1.0",
     entry: "src/lib.fl",
-    description: "Thin isolated LLVM-C backend adapter implementing luna_iir.CodegenBackend over packages/llvm_kit",
+    description: "Thin isolated LLVM-C backend adapter implementing luna_iir.CodegenBackend over "
+        ++ "packages/llvm_kit",
     dependencies: {
         std: { namespace: "lang.flurry" },
         luna_base: { path: "../base" },

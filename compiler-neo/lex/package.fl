@@ -3,14 +3,16 @@
     - Explicit typed `TokenKind` (no coarse `.keyword`/`.punctuation` lump)
     - Lossless `TriviaPiece` channel (`--`, `---`, `--%`, nested `{- -}`, whitespace, newlines)
     - First-class string interpolation token stack (eliminates Stage-0's 4x re-scanning)
-    - `^attrs.layout.discrete_tag` byte classification + `pure comptime fn` keyword lookup + `#emit_diag` recovery
+    - `^attrs.layout.discrete_tag` byte classification
+    - `pure comptime fn` keyword lookup and `#emit_diag` recovery
 -}
 pub const PACKAGE = {
     namespace: "lang.flurry.compiler",
     name: "luna_lex",
     version: "0.1.0",
     entry: "src/lib.fl",
-    description: "Lossless strongly-typed lexer with trivia, interpolation mode stack and discrete_tag byte classification",
+    description: "Lossless strongly-typed lexer with trivia, interpolation mode stack and "
+        ++ "discrete_tag byte classification",
     dependencies: {
         std: { namespace: "lang.flurry" },
         luna_base: { path: "../base" },

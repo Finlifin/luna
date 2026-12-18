@@ -8,7 +8,8 @@ pub const PACKAGE = {
     name: "luna_fcu",
     version: "0.1.0",
     entry: "src/lib.fl",
-    description: "FCU single-flight concurrency, WaitGraph, DepGraph, DenseDeclTable, 96B FnVerificationSummary and zero-copy .flimg v4",
+    description: "FCU single-flight concurrency, WaitGraph, DepGraph, DenseDeclTable, 96B "
+        ++ "FnVerificationSummary and zero-copy .flimg v4",
     dependencies: {
         std: { namespace: "lang.flurry" },
         luna_base: { path: "../base" },

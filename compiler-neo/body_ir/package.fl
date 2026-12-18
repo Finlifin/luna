@@ -8,7 +8,8 @@ pub const PACKAGE = {
     name: "luna_body_ir",
     version: "0.1.0",
     entry: "src/lib.fl",
-    description: "Flat SoA BodyIr, PatternStore, CompactMatchPlan, witness delivery slots and streaming budget",
+    description: "Flat SoA BodyIr, PatternStore, CompactMatchPlan, witness delivery slots and "
+        ++ "streaming budget",
     dependencies: {
         std: { namespace: "lang.flurry" },
         luna_base: { path: "../base" },

@@ -9,7 +9,8 @@ pub const PACKAGE = {
     name: "luna_resolution",
     version: "0.1.0",
     entry: "src/lib.fl",
-    description: "Single authoritative trait resolution, structural precision, ResolvedWitness and PTC solver",
+    description: "Single authoritative trait resolution, structural precision, ResolvedWitness and "
+        ++ "PTC solver",
     dependencies: {
         std: { namespace: "lang.flurry" },
         luna_base: { path: "../base" },

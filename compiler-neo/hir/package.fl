@@ -7,7 +7,8 @@ pub const PACKAGE = {
     name: "luna_hir",
     version: "0.1.0",
     entry: "src/lib.fl",
-    description: "Per-file flat SoA HIR with 13 dedicated take views, Stage-5 dual hashes and pattern views",
+    description: "Per-file flat SoA HIR with 13 dedicated take views, Stage-5 dual hashes and pattern "
+        ++ "views",
     dependencies: {
         std: { namespace: "lang.flurry" },
         luna_base: { path: "../base" },

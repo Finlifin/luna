@@ -9,7 +9,8 @@ pub const PACKAGE = {
     name: "luna_verify",
     version: "0.1.0",
     entry: "src/lib.fl",
-    description: "Per-unit FnVerify (flow, memory effects, text regions, affine/linear cleanup, purity/stack)",
+    description: "Per-unit FnVerify (flow, memory effects, text regions, affine/linear cleanup, "
+        ++ "purity/stack)",
     dependencies: {
         std: { namespace: "lang.flurry" },
         luna_base: { path: "../base" },

@@ -9,7 +9,8 @@ pub const PACKAGE = {
     name: "luna_comptime",
     version: "0.1.0",
     entry: "src/lib.fl",
-    description: "64-bit ComptimeVal, reclaimable ComptimeArena, pointer-free ComptimeSlots, 32-bit ComptimeBc and effect host protocol",
+    description: "64-bit ComptimeVal, reclaimable ComptimeArena, pointer-free ComptimeSlots, 32-bit "
+        ++ "ComptimeBc and effect host protocol",
     dependencies: {
         std: { namespace: "lang.flurry" },
         luna_base: { path: "../base" },

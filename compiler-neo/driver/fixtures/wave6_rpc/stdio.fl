@@ -49,29 +49,39 @@ fn editor(program: str) {
     frame(stream.ref, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}");
     frame(
         stream.ref,
-        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/luna-stdio-virtual.fl\",\"version\":1,\"languageId\":\"flurry\",\"text\":\"pub fn f(\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\","
+        "\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/luna-stdio-virtual.fl\","
+        "\"version\":1,\"languageId\":\"flurry\",\"text\":\"pub fn f(\"}}}",
     );
     frame(
         stream.ref,
-        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/luna-stdio-virtual.fl\",\"version\":2},\"contentChanges\":[{\"range\":{\"start\":{\"line\":0,\"character\":9},\"end\":{\"line\":0,\"character\":9}},\"text\":\") -> u32 { 42u32 }\"}]}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\","
+        "\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/luna-stdio-virtual.fl\","
+        "\"version\":2},\"contentChanges\":[{\"range\":{\"start\":{\"line\":0,\"character\":9},"
+        "\"end\":{\"line\":0,\"character\":9}},\"text\":\") -> u32 { 42u32 }\"}]}}",
     );
 
     -- Stale updates must neither publish new diagnostics nor replace version 2.
     frame(
         stream.ref,
-        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/luna-stdio-virtual.fl\",\"version\":2},\"contentChanges\":[{\"text\":\"broken\"}]}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\","
+        "\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/luna-stdio-virtual.fl\","
+        "\"version\":2},\"contentChanges\":[{\"text\":\"broken\"}]}}",
     );
     frame(
         stream.ref,
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/luna-stdio-virtual.fl\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/documentSymbol\","
+        "\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/luna-stdio-virtual.fl\"}}}",
     );
     frame(
         stream.ref,
-        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/luna-stdio-virtual.fl\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/formatting\","
+        "\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/luna-stdio-virtual.fl\"}}}",
     );
     frame(
         stream.ref,
-        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/luna-stdio-virtual.fl\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\","
+        "\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/luna-stdio-virtual.fl\"}}}",
     );
     frame(stream.ref, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\"}");
     frame(stream.ref, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
@@ -143,23 +153,31 @@ fn tools(program: str) {
     stream.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n");
     stream
         .push_str(
-            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"flurry_check\",\"arguments\":{\"path\":\"/tmp/luna-stdio-virtual.fl\",\"overlays\":{\"/tmp/luna-stdio-virtual.fl\":\"pub fn f(\"}}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\","
+            "\"params\":{\"name\":\"flurry_check\",\"arguments\":{\"path\":\"/tmp/"
+            "luna-stdio-virtual.fl\",\"overlays\":{\"/tmp/luna-stdio-virtual.fl\":\"pub fn "
+            "f(\"}}}}\n",
         );
     stream
         .push_str(
-            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"flurry_check\",\"arguments\":{\"path\":\"/tmp/luna-stdio-virtual.fl\"}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\","
+            "\"params\":{\"name\":\"flurry_check\",\"arguments\":{\"path\":\"/tmp/"
+            "luna-stdio-virtual.fl\"}}}\n",
         );
     stream
         .push_str(
-            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"flurry_eval\",\"arguments\":{\"expr\":\"3u32 + 4u32\"}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\","
+            "\"params\":{\"name\":\"flurry_eval\",\"arguments\":{\"expr\":\"3u32 + 4u32\"}}}\n",
         );
     stream
         .push_str(
-            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"flurry_explain\",\"arguments\":{\"code\":\"E1001\"}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\","
+            "\"params\":{\"name\":\"flurry_explain\",\"arguments\":{\"code\":\"E1001\"}}}\n",
         );
     stream
         .push_str(
-            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"absent\"}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\","
+            "\"params\":{\"name\":\"absent\"}}\n",
         );
     stream.push_str("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"shutdown\"}\n");
     let messages = run(program, "mcp", stream.ref);
@@ -169,7 +187,16 @@ fn tools(program: str) {
     std
         .panic
         .assert(messages[2usize].contains("flurry_query") and messages[2usize].contains("flurry_check"));
-    std.panic.assert(messages[3usize].contains("E2003") and messages[3usize].contains("\"isError\":true"));
+    std
+        .panic
+        .assert(
+            messages[3usize].contains("E2003")
+                and messages[3usize]
+                    .contains(
+                        "\"isError\":tru"
+                        "e",
+                    ),
+        );
     std
         .panic
         .assert(messages[4usize].contains("\"isError\":true") and not messages[4usize].contains("E2003"));
@@ -183,7 +210,8 @@ fn direct(program: str) {
     var input =
         String<>
             .from_str(
-                "{\"jsonrpc\":\"2.0\",\"id\":\"🍐\",\"method\":\"compiler/eval\",\"params\":{\"expr\":\"3u32 + 4u32\"}}\n",
+                "{\"jsonrpc\":\"2.0\",\"id\":\"🍐\",\"method\":\"compiler/eval\","
+                "\"params\":{\"expr\":\"3u32 + 4u32\"}}\n",
             );
     input.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}\n");
     let messages = run(program, "serve", input.ref);
@@ -191,7 +219,12 @@ fn direct(program: str) {
     std
         .panic
         .assert(
-            messages[0usize].contains("\"id\":\"🍐\"") and messages[0usize].contains("\"text\":\"7\\n\""),
+            messages[0usize].contains("\"id\":\"🍐\"")
+                and messages[0usize]
+                    .contains(
+                        "\"text\":\"7\\n"
+                        "\"",
+                    ),
         );
 }
 

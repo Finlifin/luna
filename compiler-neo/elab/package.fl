@@ -12,7 +12,8 @@ pub const PACKAGE = {
     name: "luna_elab",
     version: "0.1.0",
     entry: "src/lib.fl",
-    description: "Native algebraic-effect elaboration with TypedContinuation+BoundedStackPool scheduling and Linear TrialTx",
+    description: "Native algebraic-effect elaboration with TypedContinuation+BoundedStackPool "
+        ++ "scheduling and Linear TrialTx",
     dependencies: {
         std: { namespace: "lang.flurry" },
         luna_base: { path: "../base" },

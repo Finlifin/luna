@@ -8,7 +8,8 @@ pub const PACKAGE = {
     name: "luna_fmt",
     version: "0.1.0",
     entry: "src/lib.fl",
-    description: "Lossless Flurry source formatter with --% directives, comment alignment and AST self-verification",
+    description: "Lossless Flurry source formatter with --% directives, comment alignment and AST "
+        ++ "self-verification",
     dependencies: {
         std: { namespace: "lang.flurry" },
         luna_base: { path: "../base" },
