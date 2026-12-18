@@ -50,6 +50,8 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     staging: bool = false,
     checking_inline: bool = false,
     checking_contract: bool = false,
+    spec_call: ?spec_views.Invocation = null,
+    spec_depth: u32 = 0u32,
     in_ensures: bool = false,
     unsafe_scope: ?usize = null,
     template_exit: ?LocalIdx = null,
@@ -181,6 +183,12 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 
     fn reference(*self, id: HirNodeId, n: HirNode, .want: ?TypeRef = null) -> !ElabErr ExprId {
+        if self.spec_call.* is call? do {
+            if self.kind(id) matches .self_value or .resolved_param {
+                return spec_views.actual(self, call, id, n);
+            }
+        }
+
         if
             self.kind(id) == .resolved_def
                 and not n.children.is_empty()
@@ -364,7 +372,14 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             .effect_req => self.effect_request(n)!,
             .effect_handle => self.handler(n)!,
             .handler_use => self.handler_application(n, want)!,
-            .call => self.call_expression(n, want)!,
+            .call => {
+                let value = self.call_expression(n, want)!;
+                if self.spec_call.*.is_some() and self.value_type(value).core == TermId.ty_memory_view {
+                    spec_views.referent(self, n, value)!
+                } else {
+                    value
+                }
+            },
             .post_lambda => self.call(self.node(self.child(n, 0usize)!), want, self.child(n, 1usize)!)!,
             .closure => self.closure(n, want)!,
             .code_quote => self.quote_code(n, false, want)!,

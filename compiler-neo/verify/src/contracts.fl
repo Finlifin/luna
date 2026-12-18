@@ -27,19 +27,92 @@ fn extra_expr(body: *BodyIr<>, range: ExtraSlice, i: usize) -> !VerifyErr ExprId
     id
 }
 
+struct Binding {
+    local: luna_body_ir.LocalIdx,
+    origin: Place,
+}
+
+derive Clone, Copy for Binding;
+
+-- The decision plan owns projections. Pattern locals are unique in a
+-- frozen body. An or-pattern can give one local several possible paths.
+fn projected(
+    body: *BodyIr<>,
+    plan: luna_body_ir.CompactMatchPlan,
+    base: Slice<Place>,
+    id: ExprId,
+    entries: *Vec<Binding>,
+) -> !VerifyErr void {
+    for i in plan.nodes.start_usize()..plan.nodes.end_usize() {
+        let step = body.decisions_slice()[i].*;
+        continue while step.kind != .bind_and_jump;
+        let pattern = step.pattern.ok_or(VerifyErr.CfgMalformed)!;
+        let local = body.binding_local(pattern).ok_or(VerifyErr.CfgMalformed)!;
+        return error VerifyErr.CfgMalformed while step.value != local.raw_u32().as(u64);
+        for j in 0usize..base.len() {
+            var path = base[j].*;
+            var at = 0usize;
+            while at < step.path.len_usize() {
+                let part = body.projection(step.path, at).ok_or(VerifyErr.CfgMalformed)!;
+                return error VerifyErr.CfgMalformed while part.op == .then_op;
+                path = path.project(part.field, id)!;
+                at += part.width();
+            }
+            return error VerifyErr.MemoryBudgetExceeded(id) while entries.len() >= 65536usize;
+            entries.push(Binding { local: local, origin: path });
+        }
+    }
+}
+
 fn views(
     pool: ?*SemanticPool<>,
     body: *BodyIr<>,
     id: ExprId,
     out: *Vec<Place>,
     depth: u32,
+    .bindings: Slice<Binding> = Slice<Binding>.empty(),
     .slot: bool = false,
     .connecting: bool = false,
 ) -> !VerifyErr void {
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32 or out.len() >= 65536usize;
     let v = BodyExprView<.body = body> { id: id }
     v match {
+        .control_flow(.select_arm { scrutinee, plan, ... }) => {
+            let p = body.plan_of(plan).ok_or(VerifyErr.CfgMalformed)!;
+            return error VerifyErr.CfgMalformed while not p.is_exhaustive or not body.validate_plan(p);
+            var base = Vec<Place>.new();
+            views(pool, body, scrutinee, base.ref, depth + 1u32, .bindings = bindings)!;
+            var scope = Vec<Binding>.new();
+            scope.extend_from_slice(bindings);
+            projected(body, p, base.as_slice(), id, scope.ref)!;
+            for i in p.arms.start_usize()..p.arms.end_usize() {
+                let arm = body.arms_slice()[i].*;
+                continue while not arm.reachable;
+                views(
+                    pool,
+                    body,
+                    arm.body,
+                    out,
+                    depth + 1u32,
+                    .bindings = scope.as_slice(),
+                    .slot = slot,
+                    .connecting = connecting,
+                )!;
+            }
+        },
+
         .local_read(local) => {
+            if not slot {
+                let start = out.len();
+                for i in 0usize..bindings.len() {
+                    let entry = bindings[i].*;
+                    continue while entry.local != local;
+                    return error VerifyErr.MemoryBudgetExceeded(id) while out.len() >= 65536usize;
+                    out.push(entry.origin);
+                }
+                return while out.len() != start;
+            }
+
             -- A parameter's own slot lives in the callee frame. Its
             -- pointee, in contrast, relocates to the caller's actual.
             if slot {
@@ -62,7 +135,15 @@ fn views(
 
         .spec_op(.union_views(xs)) => {
             for i in 0usize..xs.len_usize() {
-                views(pool, body, extra_expr(body, xs, i)!, out, depth + 1u32, .connecting = connecting)!;
+                views(
+                    pool,
+                    body,
+                    extra_expr(body, xs, i)!,
+                    out,
+                    depth + 1u32,
+                    .bindings = bindings,
+                    .connecting = connecting,
+                )!;
             }
         },
 
@@ -77,16 +158,18 @@ fn views(
                     return;
                 }
             }
-            views(pool, body, x, out, depth + 1u32, .slot = true)!;
+            views(pool, body, x, out, depth + 1u32, .bindings = bindings, .slot = true)!;
         },
         .spec_op(.unary { kind: _, operand: x })
         or .spec_op(.cell { target: x, range: _ })
-        or .memory(.unary { op: _, value: x }) => views(pool, body, x, out, depth + 1u32)!,
+        or .memory(
+            .unary { op: _, value: x },
+        ) => views(pool, body, x, out, depth + 1u32, .bindings = bindings)!,
         .memory(.constant { decl: _, value: _ }) => out.push(Place { root: .constant, ordinal: 0u32 }),
         .memory(.address(d)) => out.push(Place { root: .global, ordinal: d.raw_u32() }),
         .aggregate(.field { op: _, value: x, index }) or .memory(.field { op: _, pointer: x, index }) => {
             let first = out.len();
-            views(pool, body, x, out, depth + 1u32, .slot = slot)!;
+            views(pool, body, x, out, depth + 1u32, .bindings = bindings, .slot = slot)!;
 
             for i in first..out.len() {
                 out.set(i, out.get(i).unwrap().project(index, id)!);
@@ -297,4 +380,37 @@ test explicit_write_contract_decodes_formal_and_separation {
     std
         .panic
         .assert_eq(Fact.decode(result.as_slice(), Fact.WIDTH).unwrap(), Fact { action: .write, place: p });
+}
+
+test contract_match_relocates_payload_views_to_the_scrutinee {
+    let owner = DeclId.new(3u32).unwrap();
+    let tag = DeclId.new(7u32).unwrap();
+    var b = BodyIrBuilder<>.new(owner);
+    let t = TypeRef.pure_core(TermId.ty_ptr_u8);
+    let m = TypeRef.pure_core(TermId.ty_memory_view);
+    let input = b.push_local(memory_tests.param(t)).unwrap();
+    let subject = b.local_read(input).unwrap();
+    var local = memory_tests.param(t);
+    local.is_param = false;
+    let wild = b.push_pattern(luna_body_ir.RawPatOp.wild, 0u64);
+    var arms = Vec<luna_body_ir.MatchArm>.new();
+    for i in 0usize..2usize {
+        let slot = b.push_local(local).unwrap();
+        let binding = b.bind_pattern(slot, wild).unwrap();
+        let fields = [if i == 0usize { binding } else { wild }, if i == 1usize { binding } else { wild }];
+        let p = b.variant_pattern(tag, i.as(u32), fields.as_slice()).unwrap();
+        let r = b.local_read(slot).unwrap();
+        let cell = b.push_expr(RawOp.mem_ref_cell_view, pack2(r.raw_u32(), u32.MAX), m);
+        arms.push(luna_body_ir.MatchArm { pattern: p, body: cell });
+    }
+    let domains = [luna_body_ir.VariantDomain { decl: tag, tag_count: 2u32 }];
+    let plan = b.compile_match(t, arms.as_slice(), .domains = domains.as_slice()).unwrap();
+    let root = b.match_expr(subject, plan, m).unwrap();
+    let body = b.finish(root).unwrap();
+    var places = Vec<Place>.new();
+    views(null, body.ref, root, places.ref, 0u32).unwrap();
+    std.panic.assert_eq(places.len(), 2usize);
+    let source = Place { root: .param, ordinal: 0u32 }
+    std.panic.assert_eq(places.get(0usize).unwrap(), source.project(0u32, root).unwrap());
+    std.panic.assert_eq(places.get(1usize).unwrap(), source.project(1u32, root).unwrap());
 }

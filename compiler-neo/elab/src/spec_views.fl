@@ -198,6 +198,68 @@ fn forward(
     error ElabErr.BudgetExhausted
 }
 
+fn actual(
+    state: *Expressions<fc, OwnerPhase>,
+    call: Invocation,
+    id: HirNodeId,
+    n: HirNode,
+) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
+    let file = state.input.*;
+    let owner = file.owner(call.func).ok_or(ElabErr.InvalidDeclaration)!;
+    let slot = if state.kind(id) == .self_value {
+        0usize
+    } else {
+        parameter(file, owner, n.name.ok_or(ElabErr.InvalidCall)!).ok_or(ElabErr.InvalidCall)!
+    }
+    argument(state.unit.*.body.body, call, slot).ok_or(ElabErr.InvalidCall)
+}
+
+-- Recheck a compound projection in its declaration scope. References
+-- point to the caller's checked arguments, even for a forwarded range.
+fn expand(
+    state: *Expressions<fc, OwnerPhase>,
+    file: UnitInput,
+    call: Invocation,
+    root: HirNodeId,
+    original: ExprId,
+) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
+    return original while state.value_type(original).core != TermId.ty_memory_view;
+    let h = file.hir;
+    var id = root;
+    for _ in 0usize..128usize {
+        let row = h.node(id).unwrap();
+        let .expr(e) = row.element else { return original; }
+        let tag = h.expr_tag(e).unwrap();
+        if (tag matches .block_expr or .return_expr) and row.children.len == 1u32 {
+            id = h.child(id, 0usize).unwrap();
+            continue;
+        }
+        return original while not ((tag == .take_view and row.children.len == 2u32)
+            or (tag == .call and row.children.len > 1u32)
+            or tag == .match_expr);
+        break;
+    }
+    return error ElabErr.BudgetExhausted while state.spec_depth.* >= 64u32;
+    let previous = state.input.*;
+    let bound = state.spec_call.*;
+    let site = state.site.*;
+    let mark = state.scope_start.*;
+    let slots = state.unit.*.slots.len();
+    state.input.* = file;
+    state.input.default_owner.* = call.func;
+    state.scope_start.* = slots;
+    state.spec_call.* = call;
+    state.spec_depth.* += 1u32;
+    let result = state.check(id, ty(TermId.ty_memory_view));
+    state.spec_depth.* -= 1u32;
+    state.spec_call.* = bound;
+    state.scope_start.* = mark;
+    state.unit.*.slots.truncate(slots);
+    state.input.* = previous;
+    state.site.* = site;
+    result
+}
+
 fn referent(
     state: *Expressions<fc, OwnerPhase>,
     n: HirNode,
@@ -210,7 +272,9 @@ fn referent(
 
     let root? = owner.body else { return value; }
     var path = Path { steps: Vec<Step>.new() }
-    let slot? = trace(fc, file, owner, root, path.ref) else { return value; }
+    let slot? = trace(fc, file, owner, root, path.ref) else {
+        return expand(state, file, call, root, value);
+    }
     var result = argument(state.unit.*.body.body, call, slot).ok_or(ElabErr.InvalidCall)!;
     let output = state.value_type(value);
     let mark = state.unit.*.body.checkpoint();
@@ -393,4 +457,33 @@ test generic_method_contract_uses_the_impl_quote_slot {
     std.panic.assert(pool.bound_parts(origin) matches (0u32, 1u32, 2u32));
     let outer = pool.try_bound(2u32, 1u32, 2u32).unwrap();
     std.panic.assert_eq(contract_origin(binder.ref, outer).unwrap(), outer);
+}
+
+test forwarded_refcell_selector_keeps_both_actual_bounds {
+    var code = 0u16;
+    let source =
+        "pub struct Range where T { pub start:T, pub end:T, } "
+        "pub spec fn read(...views:MemoryView) -> MemoryEffect; "
+        "struct Inner { p:*u8, } impl Inner { "
+        "spec fn part(*self, a:usize, b:usize) -> MemoryView { self.p.*'refcell(a..b) } } "
+        "struct Outer { inner:Inner, } impl Outer { "
+        "spec fn region(*self, x:usize, y:usize) -> MemoryView { self.inner.part(y,x) } } "
+        "fn inspect(o:*Outer, x:usize, y:usize) where outcomes read(o.region(x,y)) {}";
+    let body = expr_tests.program(source, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("selector {} {}", code, err'tag_name),
+    }
+    let facts = body.contracts.outcomes_exprs;
+    let root = ExprId.new(body.extra_slice()[facts.start_usize()].*).unwrap();
+    let item = BodyExprView<.body = body.ref> { id: root }
+    let .spec_op(.atomic_effect { view: cell?, ... }) = item else { std.panic.panic("effect"); }
+    let view = BodyExprView<.body = body.ref> { id: cell }
+    let .spec_op(.cell { range: range?, ... }) = view else { std.panic.panic("missing range"); }
+    let selector = BodyExprView<.body = body.ref> { id: range }
+    let .aggregate(.record { fields, ... }) = selector else { std.panic.panic("selector"); }
+    for i in 0usize..2usize {
+        let id = ExprId.new(body.extra_slice()[fields.start_usize() + i].*).unwrap();
+        let value = BodyExprView<.body = body.ref> { id: id }
+        let .local_read(slot) = value else { std.panic.panic("argument"); }
+        std.panic.assert_eq(slot.index(), 2usize - i);
+    }
 }
