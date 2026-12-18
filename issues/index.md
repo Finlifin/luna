@@ -1664,3 +1664,18 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 - `-p luna --test fcu_effect_rows_e2e -- issue_0309 --test-threads=2` 基线退出 101（ya5xojpv），函数值转换未报错。初版修复后退出 0（1g88bkhf）。
 - `-p fcu_iir --lib -- --test-threads=2` 退出 0（k1q0bbl_），23 项通过。
 - `-p luna --test fcu_effect_rows_e2e --test fcu_contract_parity_e2e --test fcu_opt_cast_undef_cmtt_soundness_e2e --no-fail-fast -- issue_0309 issue_0308 issue_0318 issue_0310 issue_0056 issue_0009_c_abi issue_0015 --test-threads=2` 退出 0（w19b53z9），11 项通过，含最终 E2268 拒绝例与 O0/O2 直接调用、间接调用、效应和续体回归。
+
+### 2026-12-18 · @Astra · #0381 Stage-0 修复与 release 分发
+
+`dev` 已提交 `e4afd77b4`（`fix(fcu_iir): hash match patterns, plans, and enum layouts in CGU keys`），并已刷新 `./target/release/luna`（`28,919,200` bytes，SHA-256 `a0fcd6771c60b9c86b499358e17fe2607f87422565e84240183556de8edfd307`），可直接继续自举构建与测试。
+
+根因与变更：
+- `compiler/fcu_iir/src/unit.rs`：`IirUnit::recompute_hashes` 补齐 `patterns`、`pat_exprs`、`match_plans`、`callee_effect_rows`、`callee_takes_exec_ctx` 的线程无关规范结构哈希，并升级域标签至 `FLURRY_IIR_UNIT_V3`。
+- `compiler/fcu_iir/src/cgu.rs`：`hash_layout_dependencies` 升级至 `FLURRY_CGU_GLOBALS_V5`，递归遍历嵌套复合类型、模式与决策树，并哈希引用枚举的有序变体定义及 `pattern_enums` 位编码，避免物理宽度不变时跨模块 `.flobj` 命中过期缓存。
+- `compiler/luna/tests/fcu_variant_pattern_view_e2e.rs`：新增 `issue_0381_variant_pattern_view_cross_module_enum_insertion_invalidates_cgu_cache` 端到端回归测试。
+
+验证：
+- `cargo test -p fcu_iir --lib -- --test-threads=1`：23/23 通过。
+- `cargo test -p fcu_iir --test cgu_and_llvm_emit -- --test-threads=1`：21/21 通过。
+- `cargo test -p luna --test fcu_variant_pattern_view_e2e -- issue_0381 --test-threads=1`：1/1 通过。
+- `issues/0381-variant-view-cache/README.md` 复现脚本使用刷新后的 `./target/release/luna` 实测输出 `shared 42` / `shared 42` / `fresh 42`，且 `flobj_mismatches=0`。
