@@ -69,6 +69,7 @@ struct Draft {
     parametric_returns: bool = false,
     empty_result: bool = false,
     transports_elements: bool = false,
+    renewed_result: ?Place = null,
     required_callbacks: Vec<u32> = Vec<u32>.new(),
 }
 
@@ -199,7 +200,37 @@ impl Draft {
         d
     }
 
+    -- An explicit indirect return bound names the live storage on
+    -- exit. Only a writable owner can replace the storage reached
+    -- through it. A bare address cannot acquire another generation.
+    fn renewal(*self, sig: *Signature) -> ?Place {
+        return null while not self.declared_bound.*
+            or self.default_bound.*
+            or not sig.declares_reach.*
+            or not sig.views.is_empty()
+            or sig.returns.len() != 1usize;
+        let path = sig.returns.get(0usize).unwrap();
+        return null while path.root != .param
+            or path.projection.is_some()
+            or builtin.math.bit_and(path.indirect, 1u32) == 0u32;
+
+        var write_owner = false;
+        var kill_target = false;
+        for i in 0usize..self.facts.len() {
+            let fact = self.facts.get(i).unwrap();
+            if fact.action == .write and path.reached_through(fact.place) {
+                write_owner = true;
+            }
+            if fact.action == .kill and fact.place == path {
+                kill_target = true;
+            }
+        }
+        return path while write_owner and kill_target;
+        null
+    }
+
     fn add_returns(*self, sig: *Signature) {
+        self.renewed_result.* = self.renewal(sig);
         self.empty_result.* = sig.proved_empty.* and sig.views.is_empty() and sig.returns.is_empty();
         self.transports_elements.* = sig.transports_elements.*;
         self.parametric_returns.* =

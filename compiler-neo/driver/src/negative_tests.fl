@@ -62,6 +62,64 @@ test a_single_footprint_resolves_overlapping_actuals_before_invalidation {
     );
 }
 
+test an_indirect_result_outlives_the_previous_generation_only {
+    repair(
+        7302u16,
+        "struct Cell { ptr:*u32, } impl Cell { pub spec fn region(*self) -> MemoryView { "
+        "self.ptr.*'refcell } pub fn renew(*self) -> &self.region() *u32 where outcomes modify(self) "
+        "and kill(self.region()), { self.ptr.* } } fn use_cell(p:*Cell) -> u32 { let old = p.ptr.*; "
+        "let _ = p.renew(); old.* }",
+        "struct Cell { ptr:*u32, } impl Cell { pub spec fn region(*self) -> MemoryView { "
+        "self.ptr.*'refcell } pub fn renew(*self) -> &self.region() *u32 where outcomes modify(self) "
+        "and kill(self.region()), { self.ptr.* } } fn use_cell(p:*Cell) -> u32 { let new = p.renew(); "
+        "new.* }",
+    );
+}
+
+test replacing_a_descriptor_invalidates_a_previous_call_result {
+    repair(
+        7302u16,
+        "struct Cell { ptr:*u32, } impl Cell { pub spec fn region(*self) -> MemoryView { "
+        "self.ptr.*'refcell } pub fn renew(*self) -> &self.region() *u32 where outcomes modify(self) "
+        "and kill(self.region()), { self.ptr.* } } fn use_cell(p:*Cell) -> u32 { let first = "
+        "p.renew(); let _ = p.renew(); first.* }",
+        "struct Cell { ptr:*u32, } impl Cell { pub spec fn region(*self) -> MemoryView { "
+        "self.ptr.*'refcell } pub fn renew(*self) -> &self.region() *u32 where outcomes modify(self) "
+        "and kill(self.region()), { self.ptr.* } } fn use_cell(p:*Cell) -> u32 { let _ = p.renew(); "
+        "let last = p.renew(); last.* }",
+    );
+}
+
+test a_callee_cannot_return_an_invalidated_saved_pointer {
+    repair(
+        7302u16,
+        "struct Cell { ptr:*u32, } impl Cell { pub spec fn region(*self) -> MemoryView { "
+        "self.ptr.*'refcell } pub fn release(*self) where outcomes kill(self.region()) {} pub fn "
+        "renew(*self) -> &self.region() *u32 where outcomes modify(self) and kill(self.region()), { "
+        "let old = self.ptr.*; self.release(); old } }",
+        "struct Cell { ptr:*u32, } impl Cell { pub spec fn region(*self) -> MemoryView { "
+        "self.ptr.*'refcell } pub fn release(*self) where outcomes kill(self.region()) {} pub fn "
+        "renew(*self) -> &self.region() *u32 where outcomes modify(self) and kill(self.region()), { "
+        "self.release(); self.ptr.* } }",
+    );
+}
+
+test another_aliased_formal_can_still_invalidate_a_returned_view {
+    repair(
+        7302u16,
+        "struct Cell { ptr:*u32, } impl Cell { pub spec fn region(*self) -> MemoryView { "
+        "self.ptr.*'refcell } pub fn renew(*self, other:*Cell) -> &self.region() *u32 where outcomes "
+        "modify(self) and kill(self.region(),other.region()), { self.ptr.* } } fn use_cell(p:*Cell, "
+        "q:*Cell) -> u32 { let new = p.renew(p); new.* }",
+        "struct Owner { ptr:*u32, } impl Owner { pub spec fn region(*self) -> MemoryView { "
+        "self.ptr.*'refcell } } struct Holder { owner:*Owner, } impl Holder { fn update(self) -> "
+        "&self.owner.region() *u32 where outcomes modify(self.owner) and kill(self.owner.region()) "
+        "and kill(.heap), { self.owner.ptr.* } pub fn forward(self) -> &self.owner.region() *u32 "
+        "where outcomes modify(self.owner) and kill(self.owner.region()) and kill(.heap), { "
+        "self.update() } }",
+    );
+}
+
 test killing_loaded_storage_preserves_the_owner_but_not_the_old_pointer {
     repair(
         7302u16,

@@ -721,16 +721,42 @@ impl Analysis {
         -- Resolve every formal against the entry generation. Two kills
         -- in a single footprint may designate overlapping actuals.
         var pending = Vec<Fact>.new();
+        var previous = Vec<Fact>.new();
+        var result: ?Place = null;
+        if d.renewed_result is formal? do {
+            let paths = self.origins(graph, site, id, formal)!;
+            if paths.len() == 1usize {
+                result = paths.get(0usize);
+            }
+        }
         let scalar =
             d.transports_elements and element_origins.scalar(fc.pool, body.ty_of(id).unwrap().core);
         for i in 0usize..d.facts.len() {
             let fact = d.facts.get(i).unwrap();
             continue while scalar and fact.action == .returned;
+            if result.is_some() and fact.place == d.renewed_result.unwrap() {
+                continue while fact.action == .returned;
+                if fact.action == .kill {
+                    self.relocate(graph, site, id, fact, previous.ref)!;
+                    continue;
+                }
+            }
             self.relocate(graph, site, id, fact, pending.ref)!;
         }
 
         -- Include newly connected dependencies in invalidation.
+        -- The callee checks its own returned value for liveness. Attach
+        -- that result only after invalidating the previous generation.
+        -- Other formal kills, even if aliased at this call, still apply.
         for pass in 0usize..2usize {
+            if pass == 1usize {
+                for i in 0usize..previous.len() {
+                    graph.apply(previous.get(i).unwrap(), id, self.output.resources)!;
+                }
+                if result is path? do {
+                    self.return_path(graph, id, path, 4u32)!;
+                }
+            }
             for i in 0usize..pending.len() {
                 let f = pending.get(i).unwrap();
                 continue while pass == 1usize != (f.action matches .kill or .move);
