@@ -263,3 +263,22 @@ test receiver_quote_identity_waits_for_method_instantiation {
     let result = compiler.execute_semantic(.check_cmd, req).unwrap();
     std.panic.assert_eq(result.exit_code, 0i32);
 }
+
+test opaque_calls_relocate_only_the_declared_return_paths {
+    negative_tests
+        .repair(
+            7304u16,
+            "pub fn get(p:**u32) -> &p.* *u32 { p.* } "
+            "pub fn forward(p:**u32) -> *u32 { get(p) }",
+            "pub fn get(p:**u32) -> &p.* *u32 { p.* } "
+            "pub fn forward(p:**u32) -> &p.* *u32 { get(p) }",
+        );
+    negative_tests
+        .repair(
+            7304u16,
+            "pub fn pick(a:*u32,b:*u32) -> &a *u32 { a } "
+            "pub fn forward(a:*u32,b:*u32) -> &a *u32 { pick(b,a) }",
+            "pub fn pick(a:*u32,b:*u32) -> &a *u32 { a } "
+            "pub fn forward(a:*u32,b:*u32) -> &b *u32 { pick(b,a) }",
+        );
+}

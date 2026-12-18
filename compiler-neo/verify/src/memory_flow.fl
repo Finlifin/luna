@@ -200,6 +200,7 @@ impl:origins Analysis {
         id: ExprId,
         actual: ExprId,
         unknown_contract: bool,
+        infer_result: bool,
         .receiver: bool = false,
         .observe: bool = false,
     ) -> !VerifyErr void {
@@ -234,7 +235,7 @@ impl:origins Analysis {
                     .record(Fact { action: .connect, place: p, target: Place.EXTERNAL }, id)!;
             }
 
-            if carries_view(self.fc.*, body.ty_of(id).unwrap(), 0u32) {
+            if infer_result and carries_view(self.fc.*, body.ty_of(id).unwrap(), 0u32) {
                 graph.depend(.register(id), p);
             }
         }

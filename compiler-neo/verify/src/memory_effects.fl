@@ -631,6 +631,17 @@ impl Analysis {
             -- An indirect call with no declaration has no such upper bound.
             let unknown_contract = site.callee.is_none();
 
+            -- An opaque effect bound does not widen a declared return
+            -- path. Relocate those paths below, retaining projections and
+            -- excluding inputs the signature does not borrow from.
+            var infer_result = true;
+            for i in 0usize..d.facts.len() {
+                if d.facts.get(i).unwrap().action == .returned {
+                    infer_result = false;
+                    break;
+                }
+            }
+
             for i in 0usize..site.count() {
                 self
                     .opaque_operand(
@@ -638,6 +649,7 @@ impl Analysis {
                         id,
                         site.argument(body, i)!,
                         unknown_contract,
+                        infer_result,
                         .receiver = site.dynamic and i == 0usize,
                         .observe = observe,
                     )!;
@@ -645,7 +657,7 @@ impl Analysis {
 
             for i in 0usize..site.environments.len_usize() {
                 let actual = extra_expr(body, site.environments, i)!;
-                self.opaque_operand(graph, id, actual, unknown_contract, .observe = observe)!;
+                self.opaque_operand(graph, id, actual, unknown_contract, infer_result, .observe = observe)!;
             }
         }
 
