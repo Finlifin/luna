@@ -55,11 +55,45 @@ fn send(events: *Vec<Event>, origin: DiagSpan, span: DiagSpan, outcome: !Comptim
     value
 }
 
-fn publish(fc: *Fcu<>, unit: *UnitElab<>, keys: *Vec<SynthDefinition>) -> !ElabErr void {
+fn publish_result(
+    fc: *Fcu<>,
+    unit: *UnitElab<>,
+    keys: *Vec<SynthDefinition>,
+    result: TermId,
+    generated: ?SynthDefinition,
+    caller: ?DeclId,
+    next_site: ?*u32,
+) -> #emit_diag !ElabErr TermId {
+    let first = keys.len();
+    var site = if next_site is counter? do { counter.* } else { first.as(u32) }
     for i in 0usize..unit.staged.len() {
-        keys.push(unit.staged.definition(i).unwrap());
+        var def = unit.staged.definition(i).unwrap();
+        if caller is owner? do {
+            def.key.owner_unit_id = owner.raw_u32();
+            def.key.site_seq = site;
+            site = site.checked_add(1u32).ok_or(ElabErr.BudgetExhausted)!;
+        }
+        keys.push(def);
     }
-    return error ElabErr.FreezeFailed while not keys.is_empty() and not fc.decls.publish_definitions(keys.as_slice());
+    let value = if generated is def? do {
+        let i = def.key.site_seq.as(usize);
+        return error ElabErr.FreezeFailed while def.packet != result or unit.staged.definition(i) != def;
+        let descriptor = def.structure(fc.pool).ok_or(ElabErr.FreezeFailed)!;
+        var offsets = Vec<u64>.new();
+        let layout = if descriptor.alignment == 0u32 {
+            null
+        } else {
+            infra_reflect.aligned_layout(fc, descriptor.fields.as_slice(), descriptor.alignment, offsets.ref).ok_or(ElabErr.FreezeFailed)!
+        }
+        fc.decls.publish_structure(fc.pool, keys.as_slice(), first + i, .layout = layout, .offsets = offsets.as_slice()).ok_or(ElabErr.FreezeFailed)!
+    } else {
+        return error ElabErr.FreezeFailed while not keys.is_empty() and not fc.decls.publish_definitions(keys.as_slice());
+        result
+    }
+    if next_site is counter? do {
+        counter.* = site;
+    }
+    value
 }
 
 -- Nested source calls cannot deliver diagnostics while the VM host is
@@ -82,11 +116,13 @@ pub fn eval_frozen(
     budget: *VmBudget,
     .memo: ?*ComptimeMemo = null,
     .input: ?UnitInput = null,
+    .caller: ?DeclId = null,
+    .next_site: ?*u32 = null,
 ) -> #emit_diag !ElabErr TermId
 where
     quote fc: *Fcu,
     outcomes
-        modify(pt, body, budget.max_steps, fc, memo'cell)
+        modify(pt, body, budget.max_steps, fc, memo'cell, next_site'cell)
             and read(budget, args, .heap, .external)
             and write(.heap, .external)
             and kill(pt.scratch(), memo'cell, .heap, .external)
@@ -96,12 +132,12 @@ where
     let origin = initial_span(fc, body.owner.*);
     let span = body_span(input, body.owner.*, origin);
     var events = Vec<Event>.new();
-    let outcome = run<fc, pt, unit.ref, body, budget>(args, memo, events.ref, input);
+    var generated: ?SynthDefinition = null;
+    let outcome = run<fc, pt, unit.ref, body, budget>(args, memo, events.ref, input, generated.ref);
     flush_source_diags(unit.ref)#!;
     let result = send<fc>(events.ref, origin, span, outcome)#!;
     var keys = Vec<SynthDefinition>.new();
-    publish(fc, unit.ref, keys.ref)!;
-    result
+    publish_result(fc, unit.ref, keys.ref, result, generated, caller, next_site)#
 }
 
 fn builtin_kind(symbol: str) -> ?NominalKind {
@@ -176,10 +212,63 @@ where
     var unit = UnitElab<>.new(decl);
     ingest.register_protocols<fc>(input, unit.ref);
     var events = Vec<Event>.new();
-    let outcome = run<fc, pt, unit.ref, body.ref, budget.ref>(args.as_slice(), null, events.ref, input);
+    var generated: ?SynthDefinition = null;
+    let outcome = run<fc, pt, unit.ref, body.ref, budget.ref>(args.as_slice(), null, events.ref, input, generated.ref);
     flush_source_diags(unit.ref)#!;
     let origin = initial_span(fc, decl);
     let result = send<fc>(events.ref, origin, body_span(input, decl, origin), outcome)#!;
-    publish(fc, unit.ref, keys.ref)!;
-    result
+    publish_result(fc, unit.ref, keys.ref, result, generated, null, null)#
+}
+
+test generated_structure_replays_by_owner_and_keeps_declared_fields {
+    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file =
+        expr_tests
+            .frontend(
+                "pub const Seq: pure comptime fn<T: Type> -> Type = .List'builtin; pub const Product: pure comptime fn<...Es: Seq<Type>> -> Type = .Tuple'builtin; const Publish: comptime fn(Symbol, Seq<Symbol>, Seq<Type>, usize, bool) -> Type = .build_struct'builtin; pub const Build: comptime fn(Symbol, Seq<Symbol>, Seq<Type>, usize, bool) -> Type = Publish; comptime fn Make() -> Type { Build(.Row, [.flag, .code], [bool, u32], 16usize, false) } typealias First = Make(); typealias Second = Make();",
+                fc.ref.strings,
+            );
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
+    let first = infra_tests.registered_signature(fc.ref, input, "First");
+    std.panic.assert_eq(fc.ref.pool.tag_of(first), RawTermTag.NOMINAL_NULLARY);
+    let id = DeclId.new(fc.ref.pool.data_of(first)).unwrap();
+    std.panic.assert_eq(infra_reflect.kind(fc.ref, first, 7u32), true);
+    std.panic.assert_eq(infra_reflect.kind(fc.ref, first, 8u32), false);
+    std.panic.assert_eq(fc.ref.field_type(id, 0usize), TermId.TY_BOOL);
+    std.panic.assert_eq(fc.ref.field_type(id, 1usize), TermId.TY_U32);
+    std.panic.assert_eq(infra_reflect.layout(fc.ref, first, 0u32, 0u32), 16u64);
+    std.panic.assert_eq(infra_reflect.layout(fc.ref, first, 4u32, 1u32), 4u64);
+    let names = infra_reflect.members(fc.ref, first, true, input).unwrap();
+    let symbol = names.get(1usize).unwrap().as_term_id().unwrap();
+    std.panic.assert_eq(fc.ref.strings.lookup("code").unwrap().raw_u32(), fc.ref.pool.data_of(symbol));
+    std.panic.assert_eq(first, infra_tests.registered_signature(fc.ref, input, "First"));
+    std.panic.assert(first != infra_tests.registered_signature(fc.ref, input, "Second"));
+    std.panic.assert_eq(fc.ref.decls.synth_count(), 2usize);
+}
+
+test invalid_structure_fields_do_not_allocate_declarations {
+    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file =
+        expr_tests
+            .frontend(
+                "pub const Seq: pure comptime fn<T: Type> -> Type = .List'builtin; pub const Product: pure comptime fn<...Es: Seq<Type>> -> Type = .Tuple'builtin; const Build: comptime fn(Symbol, Seq<Symbol>, Seq<Type>, usize, bool) -> Type = .build_struct'builtin; comptime fn Make() -> Type { Build(.Row, [.key, .key], [u8, bool], 0usize, false) } typealias Bad = Make();",
+                fc.ref.strings,
+            );
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
+    let d = infra_tests.find(fc.ref, input, "Bad");
+    let before = fc.ref.decls.len();
+    var pt = PerThread<fc.ref>.new(0u8);
+    var diagnosed = false;
+    let result = infra_headers.elaborate_decl_sig(pt.ref, input, d)# {
+        emit_diag(_) => {
+            diagnosed = true;
+        },
+    }
+    std.panic.assert(diagnosed and result matches error ElabErr.ComptimeFailed);
+    std.panic.assert_eq(fc.ref.decls.len(), before);
+    std.panic.assert_eq(fc.ref.decls.synth_count(), 0usize);
 }

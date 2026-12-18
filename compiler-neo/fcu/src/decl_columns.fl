@@ -21,6 +21,7 @@ impl Sync for DeclColumns {}
 struct DeclColumns {
     base: u32,
     synth: Vec<SynthDefinition>,
+    generated: Vec<synth.Generated>,
     meta: Vec<DeclMeta>,
     sources: Vec<?DeclSource>,
     signatures: Vec<?luna_pool.TypeId>,
@@ -42,6 +43,7 @@ impl DeclColumns {
         Self {
             base: 0u32,
             synth: Vec<SynthDefinition>.new(),
+            generated: Vec<synth.Generated>.new(),
             meta: Vec<DeclMeta>.new(),
             sources: Vec<?DeclSource>.new(),
             signatures: Vec<?luna_pool.TypeId>.new(),

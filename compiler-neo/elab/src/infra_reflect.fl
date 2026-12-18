@@ -87,6 +87,33 @@ fn layout(fc: *Fcu<>, id: TermId, selector: u32, key: u32) -> ?u64 {
     measure(fc, id, selector, answer)
 }
 
+-- Custom alignment is a property of the generated header. Compute the
+-- same natural field positions as the layout world, then round only the
+-- trailing padding to the requested (possibly larger) alignment.
+fn aligned_layout(fc: *Fcu<>, fields: Slice<TermId>, requested: u32, offsets: *Vec<u64>) -> ?TypeLayout {
+    var size = 0u64;
+    var alignment = requested.as(u64);
+    for i in 0usize..fields.len() {
+        let t = fields[i].*;
+        let a = layout(fc, t, 1u32, 0u32)?;
+        let bytes = layout(fc, t, 0u32, 0u32)?;
+        return null while a == 0u64;
+        alignment = alignment.max(a);
+        size = size.checked_add(a - 1u64)? / a * a;
+        offsets.push(size);
+        size = size.checked_add(bytes)?;
+    }
+    return null while alignment == 0u64;
+    size = size.checked_add(alignment - 1u64)? / alignment * alignment;
+    TypeLayout {
+        size: size,
+        align: alignment.as(u32),
+        niche: .none,
+        is_zst: size == 0u64,
+        fields: luna_base.ExtraSlice.new(0u32, fields.len().as(u32))?,
+    }
+}
+
 fn head(fc: *Fcu<>, id: TermId) -> ?DeclId = luna_resolution.nominal_head(fc, id);
 
 fn kind(fc: *Fcu<>, t: TermId, axis: u32) -> ?bool = luna_resolution.type_kind(fc, t, axis);
@@ -109,6 +136,14 @@ fn members(fc: *Fcu<>, t: TermId, names: bool, input: ?UnitInput) -> ?Vec<Compti
     let d = head(fc, t)?;
     let count = fc.field_count(d);
     if names {
+        if fc.decls.generated_names(d) is values? do {
+            return null while pool.extra_word(values, 2usize) != count.as(u32);
+            for i in 0usize..count {
+                let name = TermId.from_raw(pool.extra_word(values, i + 3usize)?)?;
+                fields.push(ComptimeVal.from_term_id(name));
+            }
+            return fields;
+        }
         let scope? = input else { return null; }
         let file = scope.for_decl(d)?;
         let id = file.owner(d)?.node;

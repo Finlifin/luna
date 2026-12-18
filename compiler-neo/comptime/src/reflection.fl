@@ -11,6 +11,7 @@ use val.ComptimeVal;
 struct Staged {
     key: ComptimeVal,
     payload: ComptimeVal,
+    definition: ?luna_fcu.SynthDefinition = null,
 }
 
 derive Clone, Copy for Staged;
@@ -220,6 +221,34 @@ impl:reflection Vm {
         result
     }
 
+    fn structure_fields(*self, def: luna_fcu.SynthDefinition) -> !ComptimeErr ComptimeVal {
+        let pool = self.pool.*;
+        let view = def.structure(pool).ok_or(ComptimeErr.InvalidValue)!;
+        let n = view.fields.len();
+        let object = self.arena.allocate(ArenaObjKind.OBJECT, TermId.TY_OBJECT, 0u32, n, 2usize * n)!;
+        let row = self.arena.row(object)!;
+        for i in 0usize..n {
+            let name = TermId.from_raw(pool.extra_word(view.names, 3usize + i).unwrap()).unwrap();
+            self.arena.data[row.words + i].* = pool.data_of(name);
+            self.arena.data[row.words + n + i].* = TermId.TY_TYPE.raw_u32();
+            self.arena.replace(object, i, ComptimeVal.from_term_id(view.fields.get(i).unwrap()))!;
+        }
+        object
+    }
+
+    -- Normalize concatenated lists before hashing the descriptor. This
+    -- preserves field order and makes replay independent of list sharing.
+    fn structure_packet(*self, value: ComptimeVal) -> !ComptimeErr ComptimeVal {
+        let row = self.arena.row(value)!;
+        return error ComptimeErr.InvalidValue while row.count != 5usize;
+        var args = Vec<ComptimeVal>.new();
+        for i in 0usize..row.count {
+            let arg = self.arena.field(value, i)!;
+            args.push(if i == 1usize or i == 2usize { self.object(arg)! } else { arg });
+        }
+        self.arena.aggregate(ArenaObjKind.TUPLE, row.ty, u32.MAX, args.as_slice())
+    }
+
     fn build(*self, f: Frame, i: Inst, tail: Slice<u32>) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
         return error ComptimeErr.SynthDefLimitExceeded while self.staged.len() >= self.budget.max_synth_defs.*.as(usize);
         let local = i.op == 143u8;
@@ -241,7 +270,9 @@ impl:reflection Vm {
         }
         let value = self.object(mut_value)!;
         let row = self.arena.row(value)!;
-        return error ComptimeErr.InvalidValue while row.kind != ArenaObjKind.OBJECT
+        let structure = kind == .structure and row.kind == ArenaObjKind.TUPLE;
+        return error ComptimeErr.InvalidValue while not structure
+            and row.kind != ArenaObjKind.OBJECT
             and row.kind != ArenaObjKind.ANON_RECORD
             and row.kind != ArenaObjKind.LIST
             and row.kind != ArenaObjKind.STRUCT;
@@ -255,7 +286,8 @@ impl:reflection Vm {
             }
         }
         let pool = self.pool.*;
-        let frozen = self.arena.freeze_to_term(pool, value, row.ty)!;
+        let descriptor = if structure { self.structure_packet(value)! } else { value }
+        let frozen = self.arena.freeze_to_term(pool, descriptor, row.ty)!;
         var world = PoolTypeIdWorld<>.new(pool);
         let hash = world.abi_type_id(TypeRef.pure_core(frozen))! {
             _ => return error ComptimeErr.InvalidValue,
@@ -268,9 +300,10 @@ impl:reflection Vm {
         let key = SynthDeclKey { owner_unit_id: self.owner.*, site_seq: self.staged.len().as(u32), kind: kind, canonical_hash: h.finish_128() }
         self.replayable.* = false;
         let definition = luna_fcu.SynthDefinition { key: key, packet: frozen }
+        let payload = if structure { self.structure_fields(definition)! } else { value }
         let handle = comptime_side_effect(.stage_definition(definition))#!;
         return error ComptimeErr.InvalidValue while handle.as_abstract_param().is_none();
-        self.staged.push(Staged { key: handle, payload: value });
+        self.staged.push(Staged { key: handle, payload: payload, definition: if structure { definition } else { null } });
         handle
     }
 }

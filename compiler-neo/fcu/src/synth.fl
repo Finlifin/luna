@@ -8,9 +8,9 @@ use decl_table.DenseDeclTable;
 use flimg.FlimgErr;
 use flimg_reader.MappedFlimg;
 use flimg_terms.decode_term;
-use luna_base.{DeclId, Digest128}
+use luna_base.{DeclId, Digest128, ExtraSlice, SymId}
 use luna_body_ir.BodyIr;
-use luna_pool.{SemanticPool, TermId}
+use luna_pool.{RawTermTag, SemanticPool, TermId}
 use std.mem.Allocator;
 use std.prelude.*;
 
@@ -41,6 +41,81 @@ pub struct SynthDefinition {
 }
 
 derive Clone, Copy, Eq, Debug for SynthDefinition;
+
+-- A generated declaration needs a stable dense identity across replay.
+-- The journal itself is sorted at each publication, so an ordinal into
+-- that vector cannot serve as an identity.
+struct Generated {
+    key: SynthDeclKey,
+    decl: DeclId,
+    names: TermId,
+}
+
+derive Clone, Copy for Generated;
+
+pub struct Structure {
+    pub name: SymId,
+    pub names: TermId,
+    pub fields: Vec<TermId>,
+    pub alignment: u32,
+    pub byte_packed: bool,
+}
+
+fn entry(pool: *SemanticPool<>, term: TermId, pos: usize) -> ?TermId {
+    let child = TermId.from_raw(pool.extra_word(term, pos + 3usize)?)?;
+    return null while not pool.contains(child);
+    child
+}
+
+fn count(pool: *SemanticPool<>, term: TermId) -> ?usize {
+    return null while not pool.contains(term) or pool.tag_of(term) != RawTermTag.VAL_NOMINAL or pool.extra_word(term, 1usize) != u32.MAX;
+    let n = pool.extra_word(term, 2usize)?.as(usize);
+    return null while pool.extra_slice(term).len_usize() != n + 3usize;
+    n
+}
+
+fn symbol(pool: *SemanticPool<>, term: TermId) -> ?SymId {
+    return null while pool.tag_of(term) != RawTermTag.VAL_SYMBOL;
+    let name = SymId.new(pool.data_of(term))?;
+    return null while name == SymId.EMPTY;
+    name
+}
+
+impl SynthDefinition {
+    -- The frozen constructor is an ordinary positional value. Validate
+    -- the complete descriptor before exposing any field to the FCU.
+    pub fn structure(self, pool: *SemanticPool<>) -> ?Structure {
+        let packet = self.packet?;
+        return null while self.key.kind != .structure or count(pool, packet) != 5usize;
+        let name = symbol(pool, entry(pool, packet, 0usize)?)?;
+        let names = entry(pool, packet, 1usize)?;
+        let types = entry(pool, packet, 2usize)?;
+        let n = count(pool, names)?;
+        return null while count(pool, types) != n;
+        let a = entry(pool, packet, 3usize)?;
+        let alignment = when {
+            pool.tag_of(a) == RawTermTag.VAL_INT and pool.data_of(a) <= i32.MAX.as(u32) => pool.data_of(a),
+            pool.tag_of(a) == RawTermTag.VAL_INT_BIG and pool.extra_word(a, 0usize) == 1u32 => pool.extra_word(a, 1usize)?,
+            else => return null,
+        }
+        let packed = entry(pool, packet, 4usize)?;
+        return null while packed != TermId.VAL_TRUE and packed != TermId.VAL_FALSE;
+        return null while alignment != 0u32 and (packed == TermId.VAL_TRUE or not alignment.is_power_of_two());
+        var seen = std.collections.HashSet<SymId>.new();
+        var fields = Vec<TermId>.new();
+        for i in 0usize..n {
+            let field = symbol(pool, entry(pool, names, i)?)?;
+            return null while seen.contains(field);
+            let _ = seen.try_insert(field)! {
+                _ => return null,
+            }
+            let ty = entry(pool, types, i)?;
+            return null while pool.sort(ty) != .ty;
+            fields.push(ty);
+        }
+        Structure { name: name, names: names, fields: fields, alignment: alignment, byte_packed: packed == TermId.VAL_TRUE }
+    }
+}
 
 fn identities(keys: Slice<SynthDeclKey>) -> Vec<SynthDefinition> {
     var defs = Vec<SynthDefinition>.new();
@@ -126,6 +201,47 @@ where
     cols.set_body(id, body, .transparent = transparent)
 }
 
+fn materialize(
+    cols: *DeclColumns,
+    pool: *SemanticPool<>,
+    keys: Slice<SynthDefinition>,
+    owner: DeclId,
+    key: SynthDeclKey,
+    descriptor: Structure,
+    layout: ?luna_pool.TypeLayout,
+    offsets: Slice<u64>,
+) -> ?TermId
+where
+    outcomes
+        modify(cols, pool)
+            and read(keys, offsets, .heap, .external)
+            and write(.heap, .external)
+            and kill(cols.synth.buffer(), cols.columns(), cols.fields.buffer(), cols.generated.buffer(), cols.offsets.buffer(), .heap, .external)
+            and system(),
+{
+    let module = cols.metadata(owner)?.module;
+    for i in 0usize..cols.generated.len() {
+        let g = cols.generated.get(i).unwrap();
+        continue while g.key != key;
+        return null while not publish(cols, owner, keys);
+        return cols.signature(g.decl)?.term();
+    }
+    let _ = ExtraSlice.new(cols.fields.len().as(u32), descriptor.fields.len().as(u32))?;
+    let _ = ExtraSlice.new(cols.offsets.len().as(u32), offsets.len().as(u32))?;
+    let next = DeclId.new(cols.first_local().checked_add(cols.len().as(u32))?)?;
+    return null while not publish(cols, owner, keys);
+    let id = cols.add(.name = descriptor.name, .module = module);
+    std.panic.assert_eq(id, next);
+    let ty = pool.alloc_term(RawTermTag.NOMINAL_NULLARY, id.raw_u32());
+    std.panic.assert(cols.set_signature(id, luna_pool.TypeId.from_term(pool, ty).unwrap()));
+    std.panic.assert(cols.set_fields(id, descriptor.fields.as_slice(), .kind = if descriptor.byte_packed { .packed_byte } else { .structure }));
+    if layout is info? do {
+        std.panic.assert(cols.set_layout(id, info, offsets));
+    }
+    cols.generated.push(Generated { key: key, decl: id, names: descriptor.names });
+    ty
+}
+
 impl:synth_products DenseDeclTable {
     pub fn synth_count(*self) -> usize {
         let guard = self.storage.read();
@@ -156,6 +272,47 @@ impl:synth_products DenseDeclTable {
     {
         let guard = self.storage.write();
         publish(guard.as_ptr(), null, keys)
+    }
+
+    pub fn generated_names(*self, d: DeclId) -> ?TermId {
+        let guard = self.storage.read();
+        let cols = guard.as_ptr();
+        for i in 0usize..cols.generated.len() {
+            let g = cols.generated.get(i).unwrap();
+            return g.names while g.decl == d;
+        }
+        null
+    }
+
+    pub fn publish_structure(
+        *self,
+        pool: *SemanticPool<>,
+        keys: Slice<SynthDefinition>,
+        index: usize,
+        .layout: ?luna_pool.TypeLayout = null,
+        .offsets: Slice<u64> = Slice<u64>.empty(),
+    ) -> ?TermId
+    where
+        outcomes
+            modify(self, pool)
+                and read(keys, offsets, .heap, .external)
+                and write(.heap, .external)
+                and kill(self.storage, .heap, .external)
+                and system(),
+    {
+        return null while index >= keys.len();
+        let def = keys[index].*;
+        let descriptor = def.structure(pool)?;
+        let alignment = descriptor.alignment;
+        if layout is info? do {
+            return null while info.align < alignment or offsets.len() != info.fields.len_usize() or offsets.len() != descriptor.fields.len();
+        } else {
+            return null while alignment != 0u32;
+        }
+        let key = def.key;
+        let owner = DeclId.new(key.owner_unit_id)?;
+        let guard = self.storage.write();
+        materialize(guard.as_ptr(), pool, keys, owner, key, descriptor, layout, offsets)
     }
 
     pub fn set_frozen_body(*self, id: DeclId, body: BodyIr<>, keys: Slice<SynthDeclKey>, .transparent: bool = false) -> bool

@@ -252,7 +252,7 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         error ElabErr.InvalidDeclaration
     }
 
-    fn staged_signature(*self, n: HirNode, d: DeclId, op: IntrinsicOperation) -> !ElabErr TermId {
+    fn staged_signature(*self, n: HirNode, d: DeclId, count: usize) -> !ElabErr TermId {
         let declared = self.signature(d)!;
         let unqualified = if fc.pool.tag_of(declared) == RawTermTag.PURE_FUNCTION {
             TermId.from_raw(fc.pool.data_of(declared)).ok_or(ElabErr.InvalidDeclaration)!
@@ -261,14 +261,13 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         }
         return error ElabErr.InvalidDeclaration while fc.pool.tag_of(unqualified) != RawTermTag.COMPTIME_FUNCTION;
         let sig = sigs.function_core(fc, declared).ok_or(ElabErr.InvalidDeclaration)!;
-        let count = op.arity();
         return error ElabErr.InvalidCall while n.children.len_usize() != count + 1usize;
         return error ElabErr.InvalidDeclaration while fc.pool.extra_word(sig, 1usize) != count.as(u32);
         sig
     }
 
     fn text_call(*self, n: HirNode, d: DeclId, op: IntrinsicOperation) -> !ElabErr ExprId {
-        let sig = self.staged_signature(n, d, op)!;
+        let sig = self.staged_signature(n, d, op.arity())!;
         let source = op match {
             .symbol_to_str or .symbol_byte_length or .symbol_byte => TermId.TY_SYMBOL,
             .str_to_symbol or .str_concat => TermId.TY_STR,
@@ -297,7 +296,7 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
     -- The dependent parameter in a compiler operation belongs to its
     -- function type. Check its binder before opening it in the caller.
     fn object_call(*self, n: HirNode, d: DeclId, op: IntrinsicOperation) -> !ElabErr ExprId {
-        let sig = self.staged_signature(n, d, op)!;
+        let sig = self.staged_signature(n, d, op.arity())!;
         let count = op.arity();
         let typed = op == .object_get or op == .object_value or op == .object_append or op == .object_replace;
         let param = fc.pool.try_bound(0u32, 0u32, 0u32).unwrap();
@@ -340,6 +339,55 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         if self.phase() == .runtime_phase { self.fold_call(n, value, mark) } else { value }
     }
 
+    -- Only a direct reference preserves the exact compiler function value.
+    -- A call, cast, or wrapper has its own checking and evaluation semantics.
+    fn bound_symbol(*self, d: DeclId) -> !ElabErr ?luna_base.SymId {
+        var decl = d;
+        let input = self.input.*;
+        var chain = Vec<DeclId>.new();
+        while true {
+            if ingest.compiler_symbol(input, decl) is key? do {
+                if not chain.is_empty() {
+                    let expected = self.signature(decl)!;
+                    for i in 0usize..chain.len() {
+                        return error ElabErr.InvalidDeclaration while self.signature(chain.get(i).unwrap())! != expected;
+                    }
+                }
+                return key;
+            }
+            let file? = input.for_decl(decl) else { return null; }
+            let owner? = file.owner(decl) else { return null; }
+            return null while owner.item_tag != .const_def;
+            let body? = owner.body else { return null; }
+            let next? = sigs.initializer_reference(fc, file, body) else { return null; }
+            for i in 0usize..chain.len() {
+                return error ElabErr.InvalidDeclaration while chain.get(i) == next;
+            }
+            chain.push(decl);
+            decl = next;
+        }
+    }
+
+    fn build_structure(*self, n: HirNode, d: DeclId) -> !ElabErr ExprId {
+        return error ElabErr.InvalidCall while self.phase() != .comptime_phase;
+        let sig = self.staged_signature(n, d, 5usize)!;
+        return error ElabErr.InvalidDeclaration while self.signature_term(sig, 0usize)! != TermId.TY_TYPE;
+        let domains = [TermId.TY_SYMBOL, TermId.TY_SYMBOL, TermId.TY_TYPE, TermId.TY_USIZE, TermId.TY_BOOL];
+        var args = Vec<ExprId>.new();
+        for i in 0usize..domains.len() {
+            let domain = ty(self.signature_term(sig, i + 2usize)!);
+            let expected = ty(domains[i].*);
+            if i == 1usize or i == 2usize {
+                return error ElabErr.InvalidDeclaration while self.list_element(domain) != expected;
+            } else {
+                return error ElabErr.InvalidDeclaration while domain != expected;
+            }
+            args.push(self.check(self.child(n, i + 1usize)!, domain)!);
+        }
+        let packet = self.argument_tuple(n, Slice<ExprId>.empty(), args.as_slice())!;
+        self.emit(n, RawOp.BUILD_NOMINAL, luna_body_ir.pack_sub(0u8, packet.raw_u32()), ty(TermId.TY_TYPE))
+    }
+
     fn plain_call(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
         let head = self.child(n, 0usize)!;
         if self.kind(head) == .take_view {
@@ -355,7 +403,7 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             }
         }
         let d? = self.direct_target(head) else { return self.call(n, want, null); }
-        let key? = ingest.compiler_symbol(self.input.*, d) else {
+        let key? = self.bound_symbol(d)! else {
             -- A declared callable type alone does not authorize a raw
             -- compiler binding in an ordinary package.
             if self.input.*.for_decl(d) is file? do {
@@ -365,6 +413,7 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             return self.call(n, want, null);
         }
         let name = fc.strings.get(key).ok_or(ElabErr.InvalidDeclaration)!;
+        return self.build_structure(n, d) while name == "build_struct";
         if IntrinsicOperation.from_names("text", name) is op? do {
             -- Symbol byte operations also have runtime bindings.
             -- Their source identity is shared, their stage is declared.

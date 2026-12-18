@@ -162,6 +162,7 @@ pub fn eval_tier0(
     .expression: ?luna_body_ir.ExprId = null,
     .workspace: ?*memo.ComptimeMemo = null,
     .session: ?*meta_session.MetaSession = null,
+    .generated: ?*?luna_fcu.SynthDefinition = null,
 ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr TermId where A :- Allocator, quote a: lift *A {
     let root? = (if expression.is_some() { expression } else { body.root.* }) else { return error ComptimeErr.InvalidBody; }
     let ty? = body.ty_of(root) else { return error ComptimeErr.InvalidBody; }
@@ -171,7 +172,7 @@ pub fn eval_tier0(
     var scratch = bytecode.create(body.owner.*);
     let evaluated = tier0.run(vm.ref, body, scratch.ref, mut_args.as_slice(), .expression = expression)#;
     budget.max_steps.* -= vm.spent;
-    vm.finish(evaluated, ty.core, workspace)
+    vm.finish(evaluated, ty.core, workspace, .generated = generated)
 }
 
 pub fn eval_bytecode(
@@ -181,6 +182,7 @@ pub fn eval_bytecode(
     budget: *VmBudget,
     .workspace: ?*memo.ComptimeMemo = null,
     .session: ?*meta_session.MetaSession = null,
+    .generated: ?*?luna_fcu.SynthDefinition = null,
 ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr TermId {
     let mut_args = values(args);
     let ty = bc.consts.get(0usize).ok_or(ComptimeErr.InvalidBody)!;
@@ -188,7 +190,7 @@ pub fn eval_bytecode(
     vm.attach(session)!;
     let evaluated = tier1.run(vm.ref, bc, mut_args.as_slice())#;
     budget.max_steps.* -= vm.spent;
-    vm.finish(evaluated, ty, workspace)
+    vm.finish(evaluated, ty, workspace, .generated = generated)
 }
 
 pub fn eval_body_comptime(
@@ -198,13 +200,14 @@ pub fn eval_body_comptime(
     budget: *VmBudget,
     .workspace: ?*memo.ComptimeMemo = null,
     .session: ?*meta_session.MetaSession = null,
+    .generated: ?*?luna_fcu.SynthDefinition = null,
 ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr TermId where A :- Allocator, quote a: lift *A {
     let flags = body.flags.*;
     if flags.has_loops or body.expr_count() > 64usize {
         let bc = compile_body_to_bc(body)!;
-        return eval_bytecode(pool, bc.ref, args, budget, .workspace = workspace, .session = session)#;
+        return eval_bytecode(pool, bc.ref, args, budget, .workspace = workspace, .session = session, .generated = generated)#;
     }
-    eval_tier0(pool, body, args, budget, .workspace = workspace, .session = session)#
+    eval_tier0(pool, body, args, budget, .workspace = workspace, .session = session, .generated = generated)#
 }
 
 pub fn compile_body_to_bc(body: *BodyIr<.A = A, .allocator = a>) -> !ComptimeErr ComptimeBc<> where A :- Allocator, quote a: lift *A {

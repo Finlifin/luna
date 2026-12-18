@@ -321,6 +321,7 @@ fn execute(
     cap: *VmBudget,
     memo: ?*ComptimeMemo,
     session: ?*luna_comptime.MetaSession,
+    generated: *?luna_fcu.SynthDefinition,
 ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr TermId where quote fc: *Fcu {
     let id = body.owner.*;
     if fc.decls.source(id) is src? do {
@@ -339,7 +340,7 @@ fn execute(
         pt.observe(deps[0usize].*);
         pt.observe(deps[1usize].*);
     }
-    eval_body_comptime(fc.pool, body, args, cap, .workspace = memo, .session = session)#
+    eval_body_comptime(fc.pool, body, args, cap, .workspace = memo, .session = session, .generated = generated)#
 }
 
 fn failure(err: ComptimeErr) -> str {
@@ -405,6 +406,7 @@ fn run(
     memo: ?*ComptimeMemo,
     events: *Vec<Event>,
     input: ?UnitInput,
+    generated: *?luna_fcu.SynthDefinition,
 ) -> !ComptimeErr TermId where quote fc: *Fcu, quote pt: *PerThread<fc>, quote unit: *UnitElab<>, quote body: *BodyIr<>, quote budget: *VmBudget {
     var cap = budget.*;
     let limit = cap.max_synth_defs;
@@ -415,7 +417,7 @@ fn run(
         }
     }
     let session = if input is file? do { active_session(file, unit.trial_depth.* != 0u32) } else { null }
-    let outcome = execute(pt, body, args, cap.ref, active, session)# {
+    let outcome = execute(pt, body, args, cap.ref, active, session, generated)# {
         comptime_host_observe(req, k) => {
             let response = observe<fc, pt, unit, body>(req, input);
             resume response;

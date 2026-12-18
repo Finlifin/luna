@@ -75,9 +75,34 @@ impl Vm {
         self.saved.* = active.mark();
     }
 
-    fn finish(self, result: !ComptimeErr ComptimeVal, ty: TermId, workspace: ?*memo.ComptimeMemo) -> !ComptimeErr TermId {
+    -- Only a verified top-level Type result may nominate a staged
+    -- definition. All nested handles still fail the ordinary freeze audit.
+    fn nominate(*self, result: !ComptimeErr ComptimeVal, ty: TermId, generated: ?*?luna_fcu.SynthDefinition) -> !ComptimeErr ComptimeVal {
+        let sink? = generated else { return result; }
+        sink.* = null;
+        let value = result!;
+        return value while ty != TermId.TY_TYPE or value.as_abstract_param().is_none();
+        for i in 0usize..self.staged.len() {
+            let item = self.staged.get(i).unwrap();
+            continue while item.key != value;
+            let def = item.definition.ok_or(ComptimeErr.EscapingReference)!;
+            let packet = def.packet.ok_or(ComptimeErr.EscapingReference)!;
+            sink.* = def;
+            return ComptimeVal.from_term_id(packet);
+        }
+        error ComptimeErr.EscapingReference
+    }
+
+    fn finish(
+        self,
+        result: !ComptimeErr ComptimeVal,
+        ty: TermId,
+        workspace: ?*memo.ComptimeMemo,
+        .generated: ?*?luna_fcu.SynthDefinition = null,
+    ) -> !ComptimeErr TermId {
+        let nominated = self.ref.nominate(result, ty, generated);
         var arena = self.arena;
-        let value = arena.freeze_result(self.pool, result, ty);
+        let value = arena.freeze_result(self.pool, nominated, ty);
         if workspace is cache? do {
             cache.recycle(arena);
         }

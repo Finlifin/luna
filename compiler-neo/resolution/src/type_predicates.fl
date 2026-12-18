@@ -41,6 +41,11 @@ pub fn type_kind(fc: *Fcu<>, t: TermId, axis: u32) -> ?bool {
                     _ => item == .union_def,
                 }
             }
+
+            -- A successfully published constructor has no source owner.
+            -- Declaration defaults alone cannot distinguish a synthesized
+            -- structure from a signature-only or incomplete declaration.
+            return axis == 7u32 while fc.decls.generated_names(owner).is_some();
             return info.kind == .enumeration while axis == 8u32;
             return null;
         },
