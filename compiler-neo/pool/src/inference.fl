@@ -291,7 +291,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.undo_log.buffer(), .heap)
+                and kill(self.undo_log.buffer(), self.metas.buffer(), .heap)
                 and system(),
     {
         let cur? = self.metas.get(meta.index()) else { return; }
