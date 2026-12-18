@@ -6,7 +6,7 @@ Flurry's compiler, standard library, and infrastructure packages stand on decade
 
 1. **Bundled Upstream Licenses & Direct Specification / C-ABI Bindings** where upstream license texts or copyright notices apply directly.
 2. **Third-Party Rust Crates** used to build the `luna` compiler.
-3. **Clean-Room Implementations of Published Algorithms, Papers, RFCs, and Reference Designs** across `compiler/`, `library/`, and `packages/`, crediting the original authors and noting upstream reference licenses where relevant.
+3. **Clean-Room Implementations of Published Algorithms, Papers, RFCs, and Reference Designs** across `compiler/`, `compiler-neo/`, `library/`, and `packages/`, crediting the original authors and noting upstream reference licenses where relevant.
 
 > Unless explicitly marked as containing derived data tables or C-ABI definitions from an upstream specification, the Flurry (`.fl`) and Rust (`.rs`) implementations in this repository are written from scratch in clean-room style based on the published papers, RFCs, and specifications cited below.
 
@@ -49,10 +49,11 @@ The `luna` compiler workspace ([Cargo.toml](Cargo.toml)) depends on the followin
 
 ---
 
-## 3. Language Design & Compiler Mechanisms (`compiler/`, `docs/`)
+## 3. Language Design & Compiler Mechanisms (`compiler/`, `compiler-neo/`, `docs/`)
 
 | Component | Algorithm / Mechanism | Original Author(s) & Reference | Upstream / Reference License |
 |---|---|---|---|
+| Zig Compiler (`compiler/{semantic_pool,body_ir,fcu_iir}`, `compiler-neo/{syntax,hir,pool,body_ir,iir}`) | Data-oriented design with flat structure-of-arrays AST, HIR and IR stores, compact `(tag, data) + extra` records, pre-interned indices for common constants and a global semantic pool partitioned into lanes. The in-flight body budget also draws on Zig’s `air_bytes` accounting. These are clean-room implementations in Luna. | Andrew Kelley and Zig contributors, [ziglang/zig](https://github.com/ziglang/zig), [Ast](https://github.com/ziglang/zig/blob/master/lib/std/zig/Ast.zig) and [InternPool](https://github.com/ziglang/zig/blob/master/src/InternPool.zig) | [MIT](https://github.com/ziglang/zig/blob/master/LICENSE) · Copyright (c) Zig contributors |
 | Type System (`compiler/fcu_elab`, `docs/type/`) | Two-Level Type Theory (2LTT) | Danil Annenkov, Paolo Capriotti, Nicolai Kraus, Christian Sattler (*Two-Level Type Theory and Applications*, *LMCS* 2023) | Academic paper |
 | Staged Metaprogramming (`compiler/comptime_vm/src/cmtt.rs`, `docs/comptime/`) | Contextual Modal Type Theory (CMTT) | Aleksandar Nanevski, Frank Pfenning, Brigitte Pientka (*Contextual Modal Type Theory*, *ACM TOCL* 2008) | Academic paper |
 | Algebraic Effects & Continuations (`compiler/fcu_iir/src/inline_effects.rs`, `compiler/luna/src/host/fcu_continuations.rs`) | Algebraic Effect Handlers, Generalized Evidence Passing, & Multi-Prompt Delimited Control | Gordon Plotkin & Matija Pretnar (*Handlers of Algebraic Effects*, ESOP 2009); Daan Leijen (Koka); Ningning Xie & Daan Leijen (*Effect Handlers in Haskell, Evidently*, ICFP 2020; *Generalized Evidence Passing for Effect Handlers*, ICFP 2021); Daan Leijen (`libmprompt`) | `Apache-2.0` (Koka) / `MIT` (`libmprompt`) |

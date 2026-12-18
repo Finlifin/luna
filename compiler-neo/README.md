@@ -358,3 +358,10 @@ cmp "$D/s1check_j1.out" "$D/s1check_j4.out"
 - [0377](../issues/0377-consuming-loop-exit/README.md) 记录嵌套向量消费循环提前退出时的清理崩溃。
 - [0379](../issues/0379-cold-release-effect.md) 记录冷缓存 release 构建中随缓存状态变化的 E7301。
 - [0380](../issues/0380-summary-extra-capacity/README.md) 记录大函数验证摘要超过固定块容量时的崩溃。
+
+## 版权与第三方致谢
+
+Luna 的扁平列式 AST、HIR 和 IR、紧凑的指令编码、分通道语义池及函数体内存预算，
+参考了 Andrew Kelley 和 Zig 贡献者开发的 [Zig 编译器](https://github.com/ziglang/zig)。
+这些机制由 Luna 独立实现。上游 MIT 许可、版权归属及具体参考范围见
+[第三方声明第 3 节](../THIRD_PARTY_NOTICES.md#3-language-design--compiler-mechanisms-compiler-compiler-neo-docs)。
