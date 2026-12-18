@@ -1,4 +1,4 @@
-use bytecode.{CHARGE, CHECK, FALSE_JUMP, HALT, Inst, JUMP, RET, TRUE_JUMP, take}
+use bytecode.{CHARGE, CHECK, FALSE_JUMP, HALT, Inst, JUMP, RET, SNAPSHOT, TRUE_JUMP, take}
 use engine.{ComptimeBc, ComptimeErr, comptime_host_observe, comptime_side_effect}
 use kernel.{Frame, Vm}
 use luna_pool.{SemanticPool, TermId}
@@ -91,8 +91,13 @@ fn execute(
                 }
             },
 
+            op == SNAPSHOT => tier0.seal_snapshot(vm, f, x)!,
             op == RET => {
                 result = vm.get(f, x)!;
+                return error ComptimeErr.InvalidBody while tail.len() > 1usize;
+                if tail.get(0usize) is slot? do {
+                    vm.slots.assign(f.base + slot.as(usize), result)!;
+                }
                 pc = y.as(usize);
             },
 

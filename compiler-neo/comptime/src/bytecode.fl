@@ -35,6 +35,8 @@ const REF_ARG: u8 = 251u8;
 
 const PHASE: u8 = 252u8;
 
+const SNAPSHOT: u8 = 253u8;
+
 struct Inst {
     op: u8,
     dst: u32,

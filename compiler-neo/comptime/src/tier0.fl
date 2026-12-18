@@ -15,6 +15,7 @@ use bytecode.{
     PHASE,
     REF_ARG,
     RET,
+    SNAPSHOT,
     TRUE_JUMP,
     create,
     emit,
@@ -43,6 +44,7 @@ struct Walk where A :- Allocator, quote a: lift *A {
     bc: *ComptimeBc<>,
     frame: Frame,
     flow: u8 = 0u8,
+    result_local: ?luna_body_ir.LocalIdx = null,
     result: ComptimeVal = ComptimeVal.UNINIT,
     target: u32 = u32.MAX,
     loops: Vec<Loop>,
@@ -126,6 +128,20 @@ fn run(
 
     if expression.is_none() {
         walk.contracts(body.contracts.requires_exprs.*)#!;
+        walk.result_local = body.contracts.result_local.*;
+        let entries = body.contracts.entry_snapshots.*;
+        for i in entries.start_usize()..entries.end_usize() {
+            let reg = walk.extra(i)!;
+            let expr = ExprId.new(reg).ok_or(ComptimeErr.InvalidBody)!;
+            let row = lower.lower(body, expr)!.instruction;
+            return error ComptimeErr.InvalidBody while row.op != RawOp.let_op.code();
+            walk.visit(reg)#!;
+            if vm is machine? do {
+                seal_snapshot(machine, f, row.x)!;
+            } else {
+                let _ = walk.jump(SNAPSHOT, row.x, 0u32)!;
+            }
+        }
     }
 
     walk.visit(root.raw_u32())#!;
@@ -149,6 +165,18 @@ fn run(
         let _ = walk.jump(HALT, 0u32, 0u32)!;
     }
     walk.result
+}
+
+-- A let may share an arena aggregate with the incoming argument.
+-- Detach the snapshot before any mutation through a value receiver.
+fn seal_snapshot(machine: *Vm, f: Frame, local: u32) -> !ComptimeErr void {
+    let index = f.base + local.as(usize);
+    let value = machine.slots.read(index)!;
+    return while not value.is_arena_handle();
+    let cell = machine.slots.cells.get(index).ok_or(ComptimeErr.InvalidBody)!;
+    let term = machine.arena.freeze_to_term(machine.pool.*, value, cell.ty)!;
+    let copy = machine.unpack(ComptimeVal.from_term_id(term), cell.ty)!;
+    machine.slots.assign(index, copy)
 }
 
 impl Walk<A, a> where A :- Allocator, quote a: lift *A {
@@ -175,9 +203,19 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
     fn finish(*self, reg: u32) -> !ComptimeErr void {
         if self.vm.* is machine? do {
             self.result.* = machine.get(self.frame.*, reg)!;
+            if self.result_local.* is slot? do {
+                machine.slots.assign(self.frame.base.* + slot.index(), self.result.*)!;
+            }
             self.flow.* = RET;
         } else {
-            let addr = self.jump(RET, reg, 0u32)!;
+            -- Every exit targets the same epilogue. Sub-walks for closures
+            -- have no result binding from the enclosing declaration.
+            var tail = Vec<u32>.new();
+            if self.result_local.* is slot? do {
+                tail.push(slot.raw_u32());
+            }
+            let addr = self.pos() + 2u32;
+            emit(self.bc.*, Inst { op: RET, dst: 0u32, x: reg }, tail.as_slice())!;
             self.returns.push(addr);
         }
     }
