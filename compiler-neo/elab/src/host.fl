@@ -216,7 +216,7 @@ fn execute(
         }
         pt.observe(deps[0usize].*);
     }
-    eval_body_comptime(fc.pool, body, args, cap)#
+    eval_body_comptime(fc.pool, body, args, cap, .workspace = memo)#
 }
 
 fn failure(err: ComptimeErr) -> str {
@@ -259,7 +259,7 @@ fn fold(
     budget: *VmBudget,
 ) -> !ComptimeErr TermId where quote fc: *Fcu, quote pt: *PerThread<fc>, quote unit: *UnitElab<>, quote body: *BodyIr<> {
     let limit = budget.max_synth_defs.*;
-    luna_comptime.eval_tier0(fc.pool, body, Slice<TermId>.empty(), budget, .expression = expression)# {
+    luna_comptime.eval_tier0(fc.pool, body, Slice<TermId>.empty(), budget, .expression = expression, .workspace = input.memo)# {
         comptime_host_observe(req, k) => {
             let response = observe<fc, pt, unit, body>(req, input);
             resume response;
@@ -276,7 +276,13 @@ fn run(
 ) -> !ComptimeErr TermId where quote fc: *Fcu, quote pt: *PerThread<fc>, quote unit: *UnitElab<>, quote body: *BodyIr<>, quote budget: *VmBudget {
     var cap = budget.*;
     let limit = cap.max_synth_defs;
-    let outcome = execute(pt, body, args, cap.ref, memo)# {
+    var active = memo;
+    if active.is_none() {
+        if input is src? do {
+            active = src.memo;
+        }
+    }
+    let outcome = execute(pt, body, args, cap.ref, active)# {
         comptime_host_observe(req, k) => {
             let response = observe<fc, pt, unit, body>(req, input);
             resume response;

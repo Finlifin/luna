@@ -23,6 +23,7 @@ pub struct UnitInput {
     pub files: ?Slice<FileHir<>> = null,
     pub ranges: ?Slice<ExtraSlice> = null,
     pub links: ?*Vec<?DeclId> = null,
+    pub memo: ?*luna_comptime.ComptimeMemo = null,
 }
 
 derive Clone, Copy for UnitInput;

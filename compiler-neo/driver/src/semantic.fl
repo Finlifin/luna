@@ -86,6 +86,10 @@ fn compile_resolved(
     var selected: ?DeclId = null;
     var links = Vec<?DeclId>.new();
     var ranges = Vec<luna_base.ExtraSlice>.new();
+
+    -- Worker jobs borrow this cache only for the current analysis.
+    -- Keep the scratch slabs and frozen terms out of revision state.
+    var memo = luna_comptime.ComptimeMemo.new();
     var inputs = Vec<UnitInput>.new();
     var cursor = 0u32;
     if revision is edit? do {
@@ -120,6 +124,7 @@ fn compile_resolved(
     }
     for i in 0usize..inputs.len() {
         inputs[i].links.* = links.ref;
+        inputs[i].memo.* = memo.ref;
         inputs[i].files.* = files.as_slice();
         inputs[i].ranges.* = ranges.as_slice();
         inputs[i].sysroot_count.* = sysroot_count;

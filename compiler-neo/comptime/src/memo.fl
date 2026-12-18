@@ -4,6 +4,7 @@
     observed digests, cannot enter this table. Never hold a guard while
     running user code or handling a host effect.
 -}
+use arena.ComptimeArena;
 use engine.{ComptimeErr, VmBudget, compile_body_to_bc, comptime_host_observe, comptime_side_effect, values}
 use kernel.Vm;
 use luna_base.{DeclId, Digest128, StableHasher}
@@ -29,6 +30,10 @@ struct MemoizedCall {
 struct Entries {
     heads: HashMap<u64, usize>,
     calls: Vec<MemoizedCall>,
+
+    -- Pop before entering the VM. A suspended frame always owns its
+    -- slabs exclusively, including during a recursive host invocation.
+    idle: Vec<ComptimeArena<>> = Vec<ComptimeArena<>>.new(),
 }
 
 impl Send for Entries {}
@@ -45,6 +50,27 @@ impl Sync for ComptimeMemo {}
 
 impl ComptimeMemo {
     pub fn new() -> Self = Self { entries: RwLock<Entries>.new(Entries { heads: HashMap<u64, usize>.new(), calls: Vec<MemoizedCall>.new() }) }
+
+    fn acquire(*self, limit: usize) -> ComptimeArena<> {
+        let guard = self.entries.write();
+        let mut_pool = guard.as_ptr();
+        if mut_pool.idle.pop() is saved? do {
+            var arena = saved;
+            arena.limit = limit;
+            return arena;
+        }
+        ComptimeArena<>.new(.limit = limit)
+    }
+
+    fn recycle(*self, arena: ComptimeArena<>) {
+        var reset = arena;
+        reset.reset();
+        let guard = self.entries.write();
+        let storage = guard.as_ptr();
+        if storage.idle.is_empty() {
+            storage.idle.push(reset);
+        }
+    }
 
     pub fn len(*self) -> usize {
         let guard = self.entries.read();
@@ -214,20 +240,20 @@ fn compute(
         }
     }
 
-    var vm = Vm.new(pool, budget.*);
     let argv = values(args);
     var code = bytecode.create(body.owner.*);
-    let output = if flags.has_loops or body.expr_count() > 64usize {
+    let compiled = flags.has_loops or body.expr_count() > 64usize;
+    if compiled {
         code = compile_body_to_bc(body)!;
-        tier1.run(vm.ref, code.ref, argv.as_slice())#
-    } else {
-        tier0.run(vm.ref, body, code.ref, argv.as_slice())#
     }
+    var vm = Vm.new(pool, budget.*, .workspace = cache);
+    let output = if compiled { tier1.run(vm.ref, code.ref, argv.as_slice())# } else { tier0.run(vm.ref, body, code.ref, argv.as_slice())# }
     budget.max_steps.* -= vm.spent;
-    let v = output!;
-    let term = vm.ref.arena.freeze_to_term(pool, v, ty.core)!;
-    if eligible and vm.replayable and closed(pool, term, 0usize) {
-        key.publish(cache, hash, term, vm.spent);
+    let replayable = vm.replayable;
+    let spent = vm.spent;
+    let term = vm.finish(output, ty.core, cache)!;
+    if eligible and replayable and closed(pool, term, 0usize) {
+        key.publish(cache, hash, term, spent);
     }
     term
 }

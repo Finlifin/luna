@@ -6,6 +6,10 @@ use std.prelude.*;
 use val.ComptimeVal;
 
 impl:boundary ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn freeze_result(*self, pool: *SemanticPool<>, value: !ComptimeErr ComptimeVal, ty: TermId) -> !ComptimeErr TermId {
+        self.freeze_to_term(pool, value!, ty)
+    }
+
     fn checked(*self, pool: *SemanticPool<>, term: TermId) -> !ComptimeErr TermId {
         return error ComptimeErr.InvalidValue while not pool.contains(term);
         return error ComptimeErr.EscapingReference while pool.tag_of(term) == RawTermTag.VAL_STORE_HANDLE;

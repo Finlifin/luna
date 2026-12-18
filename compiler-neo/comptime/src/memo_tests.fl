@@ -83,3 +83,41 @@ test memo_never_swallows_diagnostics {
     std.panic.assert_eq(events, 2u32);
     std.panic.assert_eq(table.len(), 0usize);
 }
+
+test vm_recycles_slabs_after_success_and_failure_and_resets_the_limit {
+    var cache = ComptimeMemo.new();
+    var pool = luna_pool.SemanticPool<>.new();
+    var b = execution_tests.builder();
+    let root = b.push_expr(RawOp.LIT_U64, u64.MAX, execution_tests.ty(TermId.TY_U64));
+    let body = b.finish(root).unwrap();
+    let bc = engine.compile_body_to_bc(body.ref).unwrap();
+    let args = Slice<TermId>.empty();
+    for i in 0usize..3usize {
+        var cap = VmBudget.default_budget();
+        if i == 1usize {
+            cap.max_arena_bytes = 1usize;
+        }
+        let result = if i == 0usize {
+            engine.eval_tier0(pool.ref, body.ref, args, cap.ref, .workspace = cache.ref)# {
+                comptime_host_observe(_req, _k) => std.panic.panic("unexpected host effect"),
+                comptime_side_effect(_op) => std.panic.panic("unexpected host effect"),
+            }
+        } else {
+            engine.eval_bytecode(pool.ref, bc.ref, args, cap.ref, .workspace = cache.ref)# {
+                comptime_host_observe(_req, _k) => std.panic.panic("unexpected host effect"),
+                comptime_side_effect(_op) => std.panic.panic("unexpected host effect"),
+            }
+        }
+        if i == 1usize {
+            std.panic.assert(result matches error ComptimeErr.ArenaBudgetExhausted);
+        } else {
+            std.panic.assert_eq(pool.tag_of(result.unwrap()), luna_pool.RawTermTag.VAL_INT_BIG);
+        }
+        let idle = cache.acquire(128usize);
+        std.panic.assert_eq(idle.live_bytes, 0usize);
+        std.panic.assert_eq(idle.objects, 0usize);
+        std.panic.assert(idle.rows.len() > 0usize);
+        std.panic.assert_eq(idle.limit, 128usize);
+        cache.recycle(idle);
+    }
+}
