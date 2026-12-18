@@ -120,10 +120,15 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
         self.begin("contracts")!;
         self.line.push_str("(extra")!;
         let c = body.contracts.*;
+        self.interval("entry", c.entry_snapshots)!;
         self.interval("requires", c.requires_exprs)!;
         self.interval("ensures", c.ensures_exprs)!;
         self.interval("outcomes", c.outcomes_exprs)!;
         self.flush()!;
+        if c.result_local is slot? do {
+            format_into(self.line, "(result {}", slot.raw_u32())!;
+            self.flush()!;
+        }
         if c.decreases_expr is e? do {
             format_into(self.line, "(decreases {}", e.raw_u32())!;
             self.flush()!;

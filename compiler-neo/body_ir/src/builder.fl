@@ -289,6 +289,18 @@ impl BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
     }
 
     pub fn set_contracts(*self, contracts: BodyContracts) -> !BodyErr void {
+        if contracts.result_local is result? do {
+            let meta? = self.body.locals.get(result.index()) else { return error BodyErr.InvalidContract; }
+            return error BodyErr.InvalidContract while meta.is_param
+                or meta.is_env_param
+                or meta.is_mutable;
+        }
+        let entries = contracts.entry_snapshots;
+        return error BodyErr.InvalidContract while not self.valid_contract(entries);
+        for i in entries.start_usize()..entries.end_usize() {
+            let id = ExprId.new(self.body.extra.get(i).unwrap()).ok_or(BodyErr.InvalidContract)!;
+            return error BodyErr.InvalidContract while self.body.op_of(id) != RawOp.let_op;
+        }
         if contracts.decreases_expr is e? do {
             return error BodyErr.InvalidContract while e.index() >= self.body.expr_count();
         }

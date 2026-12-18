@@ -6,7 +6,8 @@
       0..6    magic, owner, root or MAX, flags, param count, env param count
       6..18   E, V, X, P, Q, L, R, D, W, M, N, A
       18..25  requires, ensures, outcomes (start,len), decreases or MAX
-      25..32  reserved zero
+      25..28  result local plus one (zero when absent), entry snapshots (start,len)
+      28..32  reserved zero
       32..    op[E], data[2E], core[E], env[V], span[2E], extra[X]
               pat_op[P], pat_data[2P], pat_span[2P], pat_extra[Q]
               locals[4L], env_params[4R], deliveries[3D], witnesses[10W]
@@ -229,7 +230,14 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
         put_pair(out, self.contracts.outcomes_exprs.*)!;
         out.put(expr_id(self.contracts.decreases_expr.*))!;
 
-        for i in 25usize..32usize {
+        let result = self.contracts.result_local.* match {
+            id? => id.raw_u32() + 1u32,
+            null => 0u32,
+        }
+        out.put(result)!;
+        put_pair(out, self.contracts.entry_snapshots.*)!;
+
+        for i in 28usize..32usize {
             out.put(0u32)!;
         }
     }

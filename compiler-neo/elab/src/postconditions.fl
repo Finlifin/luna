@@ -1,0 +1,164 @@
+{-
+    The postcondition scope owns one result identity for all normal exits.
+    Entry bindings live in BodyContracts so speculative checks roll them
+    back with the rest of the body, including the synthetic local slots.
+-}
+use exprs.{Expressions, ty}
+use luna_base.SymId;
+use luna_body_ir.{BodyExprView, ExprId, LocalIdx, RawOp, pack2}
+use luna_fcu.Fcu;
+use luna_hir.{HirNode, HirNodeId, HirOwnerRecord}
+use luna_pool.TermId;
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+fn result_name(
+    state: *Expressions<fc, Phase>,
+    owner: HirOwnerRecord,
+) -> ?SymId where quote fc: *Fcu, Phase: Type {
+    let h = state.input.hir.*;
+    let root = h.node(owner.node)?;
+    for i in 0usize..root.children.len_usize() {
+        let child = h.child(owner.node, i)?;
+        continue while owner.body == child or not (h.element(child)? matches .expr(_));
+        return null while state.kind(child) != .binary
+            or infra_contracts.op<fc>(state.input.*, child) != ":";
+        let name = h.child(child, 0usize)?;
+        return h.node(name)?.name;
+    }
+    null
+}
+
+fn lower(
+    state: *Expressions<fc, Phase>,
+    owner: HirOwnerRecord,
+    id: HirNodeId,
+) -> !ElabErr ExprId where quote fc: *Fcu, Phase: Type {
+    let unit = state.unit.*;
+    let saved = unit.slots.len();
+    if unit.body.body.contracts.result_local.* is local? do {
+        unit.slots.push(local);
+    } else if result_name(state, owner) is name? do {
+        let t = state.returns.*.ok_or(ElabErr.InvalidDeclaration)!;
+        let slot = state.declare(name, t, false, owner.modifiers.is_comptime)!;
+        unit.body.body.contracts.result_local.* = slot;
+    }
+
+    state.in_ensures.* = true;
+    let checked = infra_contracts.predicate_view(state, id, 0u32);
+    state.in_ensures.* = false;
+    unit.slots.truncate(saved);
+    checked
+}
+
+fn snapshot(
+    state: *Expressions<fc, Phase>,
+    n: HirNode,
+    source: ExprId,
+    param: LocalIdx,
+) -> !ElabErr ExprId where quote fc: *Fcu, Phase: Type {
+    let unit = state.unit.*;
+    let body = unit.body.body;
+    let meta = body.locals_slice()[param.index()].*;
+    return error ElabErr.InvalidExpression while not meta.is_param or meta.is_env_param;
+    let entries = body.contracts.entry_snapshots.*;
+    var ids = Vec<ExprId>.new();
+    for i in entries.start_usize()..entries.end_usize() {
+        let id = ExprId.new(body.extra_slice()[i].*).unwrap();
+        let binding = BodyExprView<.body = body> { id: id }
+        let .local_write(.bind { local, value }) = binding else { return error ElabErr.InvalidExpression; }
+        let init = BodyExprView<.body = body> { id: value }
+        if init is .local_read(input) do {
+            if input == param {
+                return state.emit(n, RawOp.local, local.raw_u32().as(u64), meta.ty);
+            }
+        }
+        ids.push(id);
+    }
+
+    let saved = unit.slots.len();
+    let slot = state.declare(SymId.empty, meta.ty, false, meta.is_comptime)!;
+    unit.slots.truncate(saved);
+    let data = pack2(slot.raw_u32(), source.raw_u32());
+    ids.push(state.emit(n, RawOp.let_op, data, ty(TermId.ty_void)));
+    let range = unit.body.push_exprs(ids.as_slice())! {
+        _ => return error ElabErr.InvalidExpression,
+    }
+    body.contracts.entry_snapshots.* = range;
+    state.emit(n, RawOp.local, slot.raw_u32().as(u64), meta.ty)
+}
+
+fn entry(
+    state: *Expressions<fc, Phase>,
+    n: HirNode,
+    value: ExprId,
+) -> !ElabErr ExprId where quote fc: *Fcu, Phase: Type {
+    let body = state.unit.*.body.body;
+    let view = BodyExprView<.body = body> { id: value }
+    view match {
+        .local_read(param) => snapshot(state, n, value, param),
+        .aggregate(.field { op, value: base, index }) => {
+            let field = pack2(entry(state, n, base)!.raw_u32(), index);
+            state.emit(n, op, field, state.value_type(value))
+        },
+        .aggregate(.named { value: base, name }) => {
+            let field = pack2(entry(state, n, base)!.raw_u32(), name.raw_u32());
+            state.emit(n, RawOp.named_field, field, state.value_type(value))
+        },
+        _ => error ElabErr.InvalidExpression,
+    }
+}
+
+fn old(state: *Expressions<fc, Phase>, n: HirNode) -> !ElabErr ExprId where quote fc: *Fcu, Phase: Type {
+    return error ElabErr.InvalidExpression while not state.in_ensures.*
+        or state.quote_scope.*.is_some()
+        or not state.frames.is_empty();
+    let value = state.check(state.child(n, 0usize)!, null)!;
+    entry(state, n, value)
+}
+
+test postcondition_slots_distinguish_exit_and_entry {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "fn distance(x:i32) -> magnitude:i32 where ensures magnitude == x'old or magnitude == -x'old, "
+                "ensures magnitude >= 0i32 { x }",
+                code.ref,
+            )
+            .unwrap();
+    let slot = body.contracts.result_local.unwrap();
+    std.panic.assert_eq(body.contracts.entry_snapshots.len, 1u32);
+    std.panic.assert_eq(body.contracts.ensures_exprs.len, 2u32);
+    std.panic.assert_eq(body.ref.locals_slice().len(), 3usize);
+    std.panic.assert(not body.ref.locals_slice()[slot.index()].is_param.*);
+    std.panic.assert_eq(body.ref.locals_slice()[slot.index()].ty.core.*, TermId.ty_i32);
+}
+
+test postcondition_slots_do_not_leak {
+    var code = 0u16;
+    std
+        .panic
+        .assert(
+            expr_tests.program("fn f(x:u32) -> y:u32 where ensures y == x, requires y == x { x }", code.ref)
+                matches error ElabErr.UnknownName,
+        );
+    std
+        .panic
+        .assert(
+            expr_tests.program("fn f(x:u32) -> y:u32 where ensures y == x { y }", code.ref)
+                matches error ElabErr.UnknownName,
+        );
+    std
+        .panic
+        .assert(
+            expr_tests.program("fn f(x:u32) -> u32 { x'old }", code.ref)
+                matches error ElabErr.InvalidExpression,
+        );
+    std
+        .panic
+        .assert(
+            expr_tests.program("fn f(x:u32) -> y:u32 where ensures y == y'old { x }", code.ref)
+                matches error ElabErr.InvalidExpression,
+        );
+}

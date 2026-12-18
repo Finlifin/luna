@@ -50,6 +50,7 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     staging: bool = false,
     checking_inline: bool = false,
     checking_contract: bool = false,
+    in_ensures: bool = false,
     unsafe_scope: ?usize = null,
     template_exit: ?LocalIdx = null,
 

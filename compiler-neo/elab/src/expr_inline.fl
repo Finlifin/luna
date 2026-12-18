@@ -158,6 +158,10 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
 
     fn take_view(*self, n: HirNode) -> !ElabErr ExprId {
         let view = n.view.ok_or(ElabErr.InvalidExpression)!;
+        if view.kind == .take_old {
+            return postconditions.old(self, n);
+        }
+
         if view.kind == .take_attribute {
             return self.attribute_view(n);
         }

@@ -173,6 +173,10 @@ pub struct CompactMatchPlan {
 derive Clone, Copy, Eq, Debug for CompactMatchPlan;
 
 pub struct BodyContracts {
+    -- Bound on normal exits only. Entry snapshots are immutable let rows
+    -- whose initializers must run before the body, never at exit.
+    pub result_local: ?LocalIdx,
+    pub entry_snapshots: ExtraSlice,
     pub requires_exprs: ExtraSlice,
     pub ensures_exprs: ExtraSlice,
     pub decreases_expr: ?ExprId,
@@ -183,6 +187,8 @@ derive Clone, Copy, Eq, Debug for BodyContracts;
 
 impl BodyContracts {
     pub const EMPTY: Self = Self {
+        result_local: null,
+        entry_snapshots: ExtraSlice.EMPTY,
         requires_exprs: ExtraSlice.EMPTY,
         ensures_exprs: ExtraSlice.EMPTY,
         decreases_expr: null,

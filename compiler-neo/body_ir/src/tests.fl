@@ -1039,3 +1039,42 @@ test compact_index_layouts {
     std.panic.assert_eq(Type.size_of(WitnessIdx), 4usize);
     std.panic.assert_eq(Type.size_of(?WitnessIdx), Type.size_of(WitnessIdx));
 }
+
+test postcondition_slots_are_checked_rolled_back_and_persisted {
+    var b = BodyIrBuilder<>.new(owner());
+    var local = LocalMeta {
+        name: SymId.empty,
+        ty: num(),
+        is_mutable: false,
+        is_env_param: false,
+        is_comptime: false,
+        is_param: true,
+    }
+    let param = b.push_local(local).unwrap();
+    let value = b.local_read(param).unwrap();
+    local.is_param = false;
+    let slot = b.push_local(local).unwrap();
+    let old = b.push_local(local).unwrap();
+    let binding =
+        b.push_expr(RawOp.let_op, pack2(old.raw_u32(), value.raw_u32()), TypeRef.pure_core(TermId.ty_void));
+    let mark = b.checkpoint();
+    var c = BodyContracts.EMPTY;
+
+    c.result_local = param;
+    std.panic.assert(b.set_contracts(c) matches error BodyErr.InvalidContract);
+    c.result_local = slot;
+    let invalid = [value];
+    c.entry_snapshots = b.push_exprs(invalid.as_slice()).unwrap();
+    std.panic.assert(b.set_contracts(c) matches error BodyErr.InvalidContract);
+
+    let entries = [binding];
+    c.entry_snapshots = b.push_exprs(entries.as_slice()).unwrap();
+    b.set_contracts(c).unwrap();
+    var out = Words { words: Vec<u32>.new() }
+    b.body.write_words(out.ref).unwrap();
+    std.panic.assert_eq(out.words.get(25usize).unwrap(), slot.raw_u32() + 1u32);
+    std.panic.assert_eq(out.words.get(26usize).unwrap(), c.entry_snapshots.start);
+    std.panic.assert_eq(out.words.get(27usize).unwrap(), 1u32);
+    b.rollback(mark);
+    std.panic.assert_eq(b.body.contracts, BodyContracts.EMPTY);
+}

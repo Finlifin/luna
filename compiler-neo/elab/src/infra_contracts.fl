@@ -8,7 +8,7 @@ use infra_binders.has;
 use infra_impls.trait_head;
 use input.UnitInput;
 use luna_base.{DeclId, ExtraSlice, StagePhase}
-use luna_body_ir.{BodyContracts, BodyOperand, ExprId, RawOp, pack2, pack_sub}
+use luna_body_ir.{BodyOperand, ExprId, RawOp, pack2, pack_sub}
 use luna_fcu.Fcu;
 use luna_hir.{HirNodeId, HirOwnerRecord}
 use luna_pool.{TermId, TypeRef}
@@ -739,14 +739,14 @@ fn lower(
                     pre.push(predicate_view(state, leaf, 0u32)!);
                 }
             } else {
-                post.push(predicate_view(state, item, 0u32)!);
+                post.push(postconditions.lower(state, owner, item)!);
             }
         }
     }
 
     return while pre.is_empty() and post.is_empty() and effects.is_empty();
     let body = state.unit.*.body;
-    var contracts = BodyContracts.EMPTY;
+    var contracts = body.body.contracts.*;
 
     if not pre.is_empty() {
         contracts.requires_exprs = body.push_exprs(pre.as_slice())! {
