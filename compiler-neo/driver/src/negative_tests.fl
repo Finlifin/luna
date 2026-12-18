@@ -560,6 +560,16 @@ test inherited_return_spec_uses_selected_projection_and_default {
     );
 }
 
+test variadic_return_view_covers_the_pack_and_excludes_other_parameters {
+    repair(
+        7304u16,
+        "spec fn bundle(...xs:MemoryView) -> MemoryView { xs } "
+        "pub fn pick(a:*u32,b:*u32,c:*u32) -> &bundle(a,b) *u32 { c }",
+        "spec fn bundle(...xs:MemoryView) -> MemoryView { xs } "
+        "pub fn pick(a:*u32,b:*u32,c:*u32) -> &bundle(a,b) *u32 { b }",
+    );
+}
+
 test abstract_spec_inputs_do_not_disappear_at_a_pure_call {
     repair(
         7304u16,

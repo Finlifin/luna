@@ -124,18 +124,40 @@ impl Signature {
             let words? = contract else { continue; }
             let width = places.Fact.WIDTH;
             return error VerifyErr.CfgMalformed while words.len() % width != 0usize;
+            let declared = fc.signature(selected)! {
+                _ => return error VerifyErr.CfgMalformed,
+            }
+            let signature = declared.ok_or(VerifyErr.CfgMalformed)!;
+            let core = pool.function_core(signature.term()).ok_or(VerifyErr.CfgMalformed)!;
+            let arity = pool.extra_word(core, 1usize).ok_or(VerifyErr.CfgMalformed)!.as(usize);
+            var complete = true;
             for j in 0usize..words.len() / width {
                 let fact = places.Fact.decode(words.as_slice(), j * width).ok_or(VerifyErr.CfgMalformed)!;
                 continue while fact.action != .returned;
                 let slot = fact.place.ordinal.as(usize);
-                return error VerifyErr.CfgMalformed while fact.place.root != .param or slot >= count;
-                let actual = term(pool, call, 4usize + types + slot)!;
-                let base? = return_root(pool, actual)! else { continue; }
-                let site = luna_body_ir.ExprId.new(0u32).unwrap();
-                self.returns.push(fact.place.rebase(base, site)!);
+                return error VerifyErr.CfgMalformed while fact.place.root != .param or slot >= arity;
+
+                -- The recipe retains the separate actuals of a checked
+                -- variadic MemoryView formal in their source order.
+                var end = slot + 1usize;
+                if arity != count and end == arity {
+                    return error VerifyErr.CfgMalformed while slot > count
+                        or term(pool, core, slot + 2usize)! != TermId.ty_memory_view;
+                    end = count;
+                }
+
+                for k in slot..end {
+                    let actual = term(pool, call, 4usize + types + k)!;
+                    let base? = return_root(pool, actual)! else {
+                        complete = false;
+                        continue;
+                    }
+                    let site = luna_body_ir.ExprId.new(0u32).unwrap();
+                    self.returns.push(fact.place.rebase(base, site)!);
+                }
             }
 
-            if self.returns.len() > before {
+            if complete and self.returns.len() > before {
                 let _ = unresolved.pop();
             }
         }
