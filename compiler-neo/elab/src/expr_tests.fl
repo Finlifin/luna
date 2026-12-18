@@ -1516,3 +1516,33 @@ test binding_routes_an_effectful_initializer_to_the_ambient_slots {
         );
     std.panic.assert(rejected matches error ElabErr.InvalidCall);
 }
+
+fn method_valid(source: str) -> bool {
+    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file = frontend(source, fc.ref.strings);
+    let context = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    literals.prepare_literals(fc.ref, context);
+    do {
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+        infra_tests.register(context, pt.ref);
+    }
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let selected = infra_impls.collect_impls(fc.ref, context, builder.ref)# {
+        emit_diag(_) => {},
+    }
+    selected.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var target: ?luna_base.DeclId = null;
+    for i in 0usize..context.range.len_usize() {
+        let owner = file.owners_slice()[i].*;
+        if owner.item_tag == .fn_def and owner.lexical_parent.is_some() {
+            target = context.decl(i);
+        }
+    }
+    let id = target.unwrap();
+    let body = freeze.elaborate_and_publish_body(pt.ref, context, id)# {
+        emit_diag(_) => {},
+    }
+    body.is_ok()
+}

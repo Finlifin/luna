@@ -62,6 +62,7 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     checking_inline: bool = false,
     observing_inline: bool = false,
     probe_receiver: ?TermId = null,
+    inline_store: ?operators.InlineStore = null,
     checking_contract: bool = false,
     spec_call: ?spec_views.Invocation = null,
     spec_depth: u32 = 0u32,

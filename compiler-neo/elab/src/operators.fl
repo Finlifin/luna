@@ -50,6 +50,17 @@ fn scalar_code(fc: *Fcu<>, symbol: str, t: TermId, unary: bool) -> ?RawOp {
     }
 }
 
+-- The destination of an inline assignment is a place, not a function
+-- return type. Preserve the exact parameter slot and the selector so a
+-- nested, unrelated expression cannot inherit its receiver refinement.
+struct InlineStore {
+    slot: luna_body_ir.LocalIdx,
+    owner: luna_base.DeclId,
+    selector: HirNodeId,
+}
+
+derive Copy, Clone for InlineStore;
+
 impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn unsafe_access(*self) -> bool {
         let owner? = self.input.*.owner(self.source_owner()) else { return false; }
@@ -506,6 +517,39 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     -- Preserve local field paths for ownership analysis. A dereference or
     -- a mixed field/index path needs the address of the original storage.
     -- Compound operators evaluate that address only once, before the RHS.
+    fn store_probe(*self, address: ExprId, rhs: HirNodeId) -> ?InlineStore {
+        return null while self.kind(rhs) != .inline_control;
+        let body = self.unit.*.body.body;
+        let source = luna_body_ir.BodyExprView<.body = body> { id: address }
+        let .local_read(slot) = source else { return null; }
+        let local = body.locals_slice()[slot.index()].*;
+        return null while not local.is_param or local.ty.has_runtime_env();
+        let selector = self.input.hir.*.child(rhs, 0usize)?;
+        InlineStore { slot: slot, owner: self.source_owner(), selector: selector }
+    }
+
+    fn receiver_store_probe(*self, item: HirNodeId, subject: TermId) -> !ElabErr ?TypeRef {
+        let active? = self.inline_store.* else { return null; }
+        return null while self.source_owner() != active.owner or not self.observing_inline.*;
+        let node = self.node(active.selector);
+        let kind = self.kind(active.selector);
+        return null while not (kind matches .when_expr or .if_expr);
+        for i in 0usize..node.children.len_usize() {
+            let edge = self.child(node, i)!;
+            if kind == .when_expr {
+                let arm = self.node(edge);
+                continue while arm.children.len != 2u32 or self.child(arm, 1usize)! != item;
+            } else {
+                continue while i == 0usize or edge != item;
+            }
+            let actual? = infra_contracts.probe_parameter(self, subject, active.slot.index())! else {
+                return null;
+            }
+            return self.pointee(ty(actual));
+        }
+        null
+    }
+
     fn assign_address(*self, n: HirNode, tag: HirExprTag) -> !ElabErr ExprId {
         let id = self.child(n, 0usize)!;
         let place = self.node(id);
@@ -545,7 +589,14 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             address = self.materialize(place, address)!.append(steps.ref);
             prior = self.emit(place, RawOp.read_ptr, address.raw_u32().as(u64), target);
         }
-        var value = self.check(self.child(n, 1usize)!, target)!;
+        let rhs = self.child(n, 1usize)!;
+        let outer = self.inline_store.*;
+        if tag == .assign {
+            self.inline_store.* = self.store_probe(address, rhs);
+        }
+        let checked = self.check(rhs, target);
+        self.inline_store.* = outer;
+        var value = checked!;
         if prior is read? do {
             value = self.apply_binary(n, read, value)!;
         }
@@ -734,4 +785,35 @@ test abstract_scalar_operators_require_one_opcode_for_every_alternative {
             .program("fn eq(x:T,y:T) -> bool where T, requires T == u32 { x == y }", code.ref)
             .unwrap();
     std.panic.assert(expr_tests.contains(single.ref, RawOp.int_eq));
+}
+
+test inline_receiver_assignment_refines_only_its_direct_pointer_target {
+    let good =
+        expr_tests
+            .method_valid(
+                "trait Store { fn update(*self); } impl Store for u8 { fn update(*self) { "
+                "self.* = inline when { Self == char => 'x', else => 5u8, } } }",
+            );
+    std.panic.assert(good);
+    let pointer =
+        expr_tests
+            .method_valid(
+                "trait Store { fn update(p:*Self); } impl Store for u8 { fn update(p:*Self) { "
+                "p.* = inline if Self == char { 'x' } else { 5u8 } } }",
+            );
+    std.panic.assert(pointer);
+    let unrelated =
+        expr_tests
+            .method_valid(
+                "trait Store { fn update(p:*u8); } impl Store for u8 { fn update(p:*u8) { "
+                "p.* = inline when { Self == char => 'x', else => 5u8, } } }",
+            );
+    std.panic.assert(not unrelated);
+    let wrong =
+        expr_tests
+            .method_valid(
+                "trait Store { fn update(*self); } impl Store for u8 { fn update(*self) { "
+                "self.* = inline when { Self == char => true, else => 5u8, } } }",
+            );
+    std.panic.assert(not wrong);
 }

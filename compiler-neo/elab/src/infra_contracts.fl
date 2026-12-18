@@ -1087,6 +1087,7 @@ fn check_receiver_branch(
     let previous = state.probe_receiver.*;
     let returns = state.returns.*;
     var expected = want;
+    let store = state.receiver_store_probe(item, subject)!;
     if binder.ref.expression(binder.owner.node, 0usize) is result? do {
         if state.kind(result) == .ty_self {
             state.returns.* = ty(subject);
@@ -1096,6 +1097,9 @@ fn check_receiver_branch(
         }
     }
 
+    if want.is_some() and store.is_some() {
+        expected = store;
+    }
     state.probe_receiver.* = subject;
     let checked = state.check(item, expected);
     state.probe_receiver.* = previous;

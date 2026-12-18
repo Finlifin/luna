@@ -5,7 +5,7 @@
     Only a unique result across the entire arm justifies an equation.
 -}
 use exprs.Expressions;
-use luna_base.{DeclId, emit_diag}
+use luna_base.DeclId;
 use luna_fcu.Fcu;
 use luna_hir.{HirNode, HirNodeId}
 use luna_pool.{RawTermTag, TermId, TypeRef}
@@ -484,58 +484,30 @@ test ordered_integer_guards_account_for_uninhabited_outputs {
     std.panic.assert(maybe.is_err());
 }
 
-fn method_valid(source: str) -> bool {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
-    let file = expr_tests.frontend(source, fc.ref.strings);
-    let context = input.UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
-    literals.prepare_literals(fc.ref, context);
-    do {
-        var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
-        infra_tests.register(context, pt.ref);
-    }
-    var builder = luna_fcu.ImplIndexBuilder.new();
-    let selected = infra_impls.collect_impls(fc.ref, context, builder.ref)# {
-        emit_diag(_) => {},
-    }
-    selected.unwrap();
-    fc.ref.impl_index.* = builder.freeze();
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
-    var target: ?DeclId = null;
-    for i in 0usize..context.range.len_usize() {
-        let owner = file.owners_slice()[i].*;
-        if owner.item_tag == .fn_def and owner.lexical_parent.is_some() {
-            target = context.decl(i);
-        }
-    }
-    let id = target.unwrap();
-    let body = freeze.elaborate_and_publish_body(pt.ref, context, id)# {
-        emit_diag(_) => {},
-    }
-    body.is_ok()
-}
-
 test ordered_integer_guards_use_only_the_bound_ordinary_associated_function {
     let good =
-        method_valid(
-            "pure comptime fn Sizing(w:Integer) -> Type { when { w <= 8 => u8, else => u16, } } "
-            "trait Sized { assoc Out: pure comptime fn(w:Integer) -> Type; "
-            "fn make() -> Out(W) where W:Integer; } "
-            "impl Sized for u32 { assoc Out: pure comptime fn(w:Integer) -> Type = "
-            "|w:Integer| -> Type { Sizing(w) } fn make() -> Out(W) where W:Integer { "
-            "inline when { W <= 8 => 1u8, else => 2u16, } } }",
-        );
+        expr_tests
+            .method_valid(
+                "pure comptime fn Sizing(w:Integer) -> Type { when { w <= 8 => u8, else => u16, } } "
+                "trait Sized { assoc Out: pure comptime fn(w:Integer) -> Type; "
+                "fn make() -> Out(W) where W:Integer; } "
+                "impl Sized for u32 { assoc Out: pure comptime fn(w:Integer) -> Type = "
+                "|w:Integer| -> Type { Sizing(w) } fn make() -> Out(W) where W:Integer { "
+                "inline when { W <= 8 => 1u8, else => 2u16, } } }",
+            );
     if not good {
         std.panic.panic("missing equation");
     }
     let wrong =
-        method_valid(
-            "pure comptime fn Sizing(w:Integer) -> Type { when { w <= 8 => u8, else => u16, } } "
-            "trait Sized { assoc Out: pure comptime fn(w:Integer) -> Type; "
-            "fn make() -> Out(W) where W:Integer; } "
-            "impl Sized for u32 { assoc Out: pure comptime fn(w:Integer) -> Type = "
-            "|w:Integer| -> Type { Sizing(w) } fn make() -> Out(W) where W:Integer { "
-            "inline when { W <= 9 => 1u8, else => 2u16, } } }",
-        );
+        expr_tests
+            .method_valid(
+                "pure comptime fn Sizing(w:Integer) -> Type { when { w <= 8 => u8, else => u16, } } "
+                "trait Sized { assoc Out: pure comptime fn(w:Integer) -> Type; "
+                "fn make() -> Out(W) where W:Integer; } "
+                "impl Sized for u32 { assoc Out: pure comptime fn(w:Integer) -> Type = "
+                "|w:Integer| -> Type { Sizing(w) } fn make() -> Out(W) where W:Integer { "
+                "inline when { W <= 9 => 1u8, else => 2u16, } } }",
+            );
     if wrong {
         std.panic.panic("wrong threshold accepted");
     }
