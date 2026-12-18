@@ -1,0 +1,7 @@
+use builtin.TryInto;
+
+pub fn main() -> i32 {
+    42i32.as(TryInto<i32>).try_into()! {
+        _ => return 1i32,
+    }
+}

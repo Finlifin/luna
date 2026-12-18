@@ -1,0 +1,13 @@
+use builtin.TryInto;
+
+struct Value {
+    n: i32,
+}
+
+pub fn main() -> i32 {
+    let x = Value { n: 42i32 }
+    let y = x.as(TryInto<Value>).try_into()! {
+        _ => return 1i32,
+    }
+    y.n
+}

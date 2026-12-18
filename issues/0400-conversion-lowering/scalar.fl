@@ -1,0 +1,5 @@
+use builtin.Into;
+
+pub fn main() -> i32 {
+    42i32.as(Into<i32>).into()
+}
