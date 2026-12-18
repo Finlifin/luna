@@ -270,16 +270,25 @@ impl<'a> Formatter<'a> {
 
     fn format_expr_unwrapped(&mut self, node: NodeIndex, slot: TokenSlot) -> (Doc, bool) {
         if let Some(bridged) = self.bridged_at(node, slot.first) {
-            let ends_brace = matches!(
+            // Expression-position brace macro calls (e.g. `@builtin.str.raw { ... }`) expand
+            // before parsing into non-block expressions like string literals, so enclosing
+            // `const`/`static`/`let`/`var` statements must retain their trailing `;` (0376).
+            let ends_brace = if matches!(
                 bridged,
                 crate::bridge::BridgedConstruct::BraceMacroCall { .. }
-                    | crate::bridge::BridgedConstruct::TokenBuffer { .. }
-                    | crate::bridge::BridgedConstruct::TemplateMacroDef { .. }
-            ) || self
-                .parsed
-                .original_src
-                .get(bridged.span_bytes().0..bridged.span_bytes().1)
-                .is_some_and(|s| s.trim_end().ends_with('}'));
+            ) {
+                false
+            } else {
+                matches!(
+                    bridged,
+                    crate::bridge::BridgedConstruct::TokenBuffer { .. }
+                        | crate::bridge::BridgedConstruct::TemplateMacroDef { .. }
+                ) || self
+                    .parsed
+                    .original_src
+                    .get(bridged.span_bytes().0..bridged.span_bytes().1)
+                    .is_some_and(|s| s.trim_end().ends_with('}'))
+            };
             return (self.format_bridged(bridged), ends_brace);
         }
 

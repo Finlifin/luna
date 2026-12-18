@@ -231,7 +231,12 @@ pub fn elaborate_and_check_fcu_with_executor(
             let Some(key) = fcu.open_instances.key(inst_id) else {
                 continue;
             };
-            if key.ordinary_inputs.is_empty() {
+            let has_non_none_ordinary = fcu
+                .pool
+                .extra_slice(key.ordinary_inputs)
+                .iter()
+                .any(|&w| w != fcu::OptTermId::NONE.0);
+            if !has_non_none_ordinary {
                 continue;
             }
             let is_local_pkg = fcu

@@ -282,6 +282,7 @@ pub fn verify_iir_unit(fcu: &Fcu, unit: &IirUnit) -> Result<(), Vec<IirVerifyErr
         checked_terms: FxHashSet::default(),
         active_env_len: 0,
         active_shape_holes: None,
+        active_effect_row: unit.effect_row,
     };
     ctx.run();
     if ctx.errors.is_empty() {
@@ -348,6 +349,8 @@ struct VerifyCtx<'a> {
     /// (`drop_glues`, `vtables`, `callees`), which may be sparse when earlier holes
     /// are statically satisfied (e.g. default allocator elided to zero physical slots).
     active_shape_holes: Option<SmallVec<[u32; 4]>>,
+    /// Effect row of the currently walked function or closure body (issues/0366).
+    active_effect_row: TermId,
 }
 
 impl<'a> VerifyCtx<'a> {
@@ -2125,8 +2128,10 @@ impl<'a> VerifyCtx<'a> {
                 );
             }
             IirInstView::EffectRequest { op_decl, args, .. } => {
-                let handled =
-                    active_effect_handlers.contains(&op_decl) || self.effect_in_unit_row(op_decl);
+                let parent_eff = self.fcu.decls.meta(op_decl).and_then(|m| m.parent.get());
+                let handled = active_effect_handlers.contains(&op_decl)
+                    || parent_eff.is_some_and(|p| active_effect_handlers.contains(&p))
+                    || self.effect_in_row(self.active_effect_row, op_decl);
                 if !handled {
                     self.errors.push(IirVerifyError::UnverifiedEffectObligation {
                         inst: id,
@@ -2159,18 +2164,29 @@ impl<'a> VerifyCtx<'a> {
                         visiting,
                     );
                 }
-                // Closure body starts a fresh loop-label stack AND fresh handler-arm scope
-                // (cannot break out of enclosing fn loops or `resume` across a closure boundary!).
+                // Closure body starts a fresh loop-label stack, fresh handler-arm scope,
+                // fresh active effect handler stack, and uses its own declared effect row
+                // (issues/0366: lifted closures supply evidence from their own callable signature).
                 let mut closure_loops = Vec::new();
+                let mut closure_handlers = Vec::new();
                 let mut closure_arm: Option<EffectAbi> = None;
+                let prev_effect_row = self.active_effect_row;
+                self.active_effect_row = self
+                    .unit
+                    .tys
+                    .get(id.index())
+                    .map_or(TermId::EMPTY_ROW, |tr| {
+                        crate::unit::callable_effect_row(self.fcu, tr.core)
+                    });
                 self.walk_scopes(
                     body,
                     &mut closure_loops,
                     in_unsafe_scope,
-                    active_effect_handlers,
+                    &mut closure_handlers,
                     &mut closure_arm,
                     visiting,
                 );
+                self.active_effect_row = prev_effect_row;
             }
             IirInstView::Block { stmts, result } => {
                 for s in stmts {
@@ -2287,22 +2303,30 @@ impl<'a> VerifyCtx<'a> {
         visiting.remove(&id);
     }
 
-    fn effect_in_unit_row(&self, op_decl: DeclId) -> bool {
+    fn effect_in_row(&self, mut cur: TermId, op_decl: DeclId) -> bool {
         let parent_eff = self.fcu.decls.meta(op_decl).and_then(|m| m.parent.get());
-        let mut cur = self.unit.effect_row;
         let mut visited = smallvec::SmallVec::<[TermId; 8]>::new();
-        while let TermData::Computation { effects, result } = self.fcu.pool.view(cur) {
+        loop {
             if visited.contains(&cur) {
                 break;
             }
             visited.push(cur);
-            if effects
-                .iter()
-                .any(|op| op.decl == op_decl || parent_eff == Some(op.decl))
-            {
-                return true;
+            match self.fcu.pool.view(cur) {
+                TermData::Computation { effects, result } => {
+                    if effects
+                        .iter()
+                        .any(|op| op.decl == op_decl || parent_eff == Some(op.decl))
+                    {
+                        return true;
+                    }
+                    cur = result;
+                }
+                TermData::ErrorResult { result, .. }
+                | TermData::DeferredErrorResult { result, .. } => {
+                    cur = result;
+                }
+                _ => break,
             }
-            cur = result;
         }
         false
     }

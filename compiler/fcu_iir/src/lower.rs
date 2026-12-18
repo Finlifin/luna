@@ -784,7 +784,8 @@ impl<'a> UnitLowerer<'a> {
 
         // 6. Lower expression DAG rooted at `body.root`.
         if self.body.root.is_some() {
-            let mut root_iir = self.lower_expr(self.body.root)?;
+            let mut root_iir =
+                self.lower_isolated_temp_scope(self.body.root, self.body.span(self.body.root))?;
             let root_ty_core = self.unit.tys[root_iir.index()].core;
             if root_ty_core != TermId::NEVER {
                 root_iir =
@@ -4372,7 +4373,7 @@ impl<'a> UnitLowerer<'a> {
                         self.unit
                             .push_inst(IirOp::Block, pack2(r_id.0, stmts_extra), ret_ty, span)
                     } else {
-                        let v = self.lower_expr(val)?;
+                        let v = self.lower_isolated_temp_scope(val, span)?;
                         let checked_v = self.emit_postcondition_guards(v, span)?;
                         let v_ty = self.unit.tys[checked_v.index()];
                         let scoped_v = self.wrap_cleanup_scope(checked_v, v_ty, &sites, span);
@@ -4799,6 +4800,76 @@ impl<'a> UnitLowerer<'a> {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Drain any `pending_stmt_temp_drops` accumulated while lowering `inst` into a
+    /// `CLEANUP_SCOPE_SYNTHETIC_BIT` `CleanupScope` in reverse LIFO order so conditionally
+    /// executed branches (`match` arms, `if` branches, short-circuit RHS, etc.) never leak
+    /// uninitialized temporary drop slots to enclosing blocks (issues/0374, issues/0375).
+    fn wrap_pending_temp_drops(&mut self, inst: IirId, span: SourceRange) -> IirId {
+        if self.pending_stmt_temp_drops.is_empty() || inst.is_none() {
+            self.pending_stmt_temp_drops.clear();
+            return inst;
+        }
+        let drops = std::mem::take(&mut self.pending_stmt_temp_drops);
+        let inst_ty = self.unit.tys[inst.index()];
+        let mut drop_insts: SmallVec<[IirId; 4]> = SmallVec::with_capacity(drops.len());
+        for (tmp_loc, tmp_ty) in drops.into_iter().rev() {
+            drop_insts.push(self.emit_temp_local_drop(tmp_loc, tmp_ty, span));
+        }
+        let scope_extra = self.unit.extra.len() as u32;
+        self.unit
+            .extra
+            .push((drop_insts.len() as u32) | CLEANUP_SCOPE_SYNTHETIC_BIT);
+        for &d in &drop_insts {
+            self.unit.extra.push(d.0);
+        }
+        self.unit.push_inst(
+            IirOp::CleanupScope,
+            pack2(inst.0, scope_extra),
+            inst_ty,
+            span,
+        )
+    }
+
+    fn lower_isolated_temp_scope(
+        &mut self,
+        expr: ExprId,
+        span: SourceRange,
+    ) -> Result<IirId, DiagId> {
+        if expr.is_none() {
+            return Ok(IirId::NONE);
+        }
+        let saved = std::mem::take(&mut self.pending_stmt_temp_drops);
+        let res = self.lower_expr(expr);
+        let wrapped = match res {
+            Ok(id) => Ok(self.wrap_pending_temp_drops(id, span)),
+            Err(e) => {
+                self.pending_stmt_temp_drops.clear();
+                Err(e)
+            }
+        };
+        self.pending_stmt_temp_drops = saved;
+        wrapped
+    }
+
+    fn lower_isolated_combined_guard(
+        &mut self,
+        pattern: body_ir::PatId,
+        guard: ExprId,
+        span: SourceRange,
+    ) -> Result<IirId, DiagId> {
+        let saved = std::mem::take(&mut self.pending_stmt_temp_drops);
+        let res = self.lower_combined_guard(pattern, guard, span);
+        let wrapped = match res {
+            Ok(id) => Ok(self.wrap_pending_temp_drops(id, span)),
+            Err(e) => {
+                self.pending_stmt_temp_drops.clear();
+                Err(e)
+            }
+        };
+        self.pending_stmt_temp_drops = saved;
+        wrapped
     }
 
     fn lower_combined_guard(
@@ -5247,8 +5318,8 @@ impl<'a> UnitLowerer<'a> {
                         Vec::with_capacity(hd.arm_count());
                     for arm in hd.arms() {
                         self.lower_pat_exprs(arm.pattern)?;
-                        let g = self.lower_expr(arm.guard)?;
-                        let b = self.lower_expr(arm.body)?;
+                        let g = self.lower_isolated_temp_scope(arm.guard, span)?;
+                        let b = self.lower_isolated_temp_scope(arm.body, span)?;
                         lowered_arms.push((arm.pattern, g, b));
                     }
                     let abi_word = (hd.abi as u32) | ((hd.is_inline as u32) << 8);
@@ -5469,8 +5540,8 @@ impl<'a> UnitLowerer<'a> {
                 if !v_ty.env.is_empty() {
                     self.propagate_pattern_env(pattern, v_ty);
                 }
-                let g = self.lower_combined_guard(pattern, guard, span)?;
-                let mut o = self.lower_expr(otherwise)?;
+                let g = self.lower_isolated_combined_guard(pattern, guard, span)?;
+                let mut o = self.lower_isolated_temp_scope(otherwise, span)?;
                 // Issue 0113 & Issue 0160:
                 // - Refutable `let pat = tmp else { ... }` on a droppable temporary must drop
                 //   `tmp` when entering `otherwise`, and also on success if `pattern` does not
@@ -5590,8 +5661,8 @@ impl<'a> UnitLowerer<'a> {
                         Ok(self.unit.push_inst(IirOp::Unit, 0, ty, span))
                     };
                 }
-                let t = self.lower_expr(then_branch)?;
-                let e = self.lower_expr(else_branch)?;
+                let t = self.lower_isolated_temp_scope(then_branch, span)?;
+                let e = self.lower_isolated_temp_scope(else_branch, span)?;
                 if (ty.env.is_empty() || self.body.ty(expr_id).env.is_empty())
                     && self.term_has_runtime_hole(ty.core, 0)
                 {
@@ -5640,8 +5711,8 @@ impl<'a> UnitLowerer<'a> {
                         any_arm_moves_non_copy = true;
                         self.register_pat_wild_drop_glues(arm.pattern, v_ty, false);
                     }
-                    let g = self.lower_combined_guard(arm.pattern, arm.guard, span)?;
-                    let b = self.lower_expr(arm.body)?;
+                    let g = self.lower_isolated_combined_guard(arm.pattern, arm.guard, span)?;
+                    let b = self.lower_isolated_temp_scope(arm.body, span)?;
                     lowered_arms.push((arm.pattern, g, b, arm_moves));
                 }
                 let all_arms_bind_whole = !lowered_arms.is_empty() && all_arms_bind_whole;
@@ -5743,7 +5814,7 @@ impl<'a> UnitLowerer<'a> {
                 }
             }
             ExprView::Loop { identity, body } => {
-                let b = self.lower_expr(body)?;
+                let b = self.lower_isolated_temp_scope(body, span)?;
                 Ok(self
                     .unit
                     .push_inst(IirOp::Loop, pack2(identity.0, b.0), ty, span))
@@ -5775,7 +5846,7 @@ impl<'a> UnitLowerer<'a> {
                             .push_inst(IirOp::Block, pack2(r_id.0, stmts_extra), ty, span))
                     }
                 } else {
-                    let v = self.lower_expr(val)?;
+                    let v = self.lower_isolated_temp_scope(val, span)?;
                     let checked_v = self.emit_postcondition_guards(v, span)?;
                     Ok(self
                         .unit
@@ -6670,7 +6741,7 @@ impl<'a> UnitLowerer<'a> {
                     }
                 }
                 self.closure_depth += 1;
-                let b_res = self.lower_expr(body);
+                let b_res = self.lower_isolated_temp_scope(body, span);
                 self.closure_depth -= 1;
                 let b = b_res?;
                 let extra_idx = self.unit.extra.len() as u32;
@@ -6776,14 +6847,14 @@ impl<'a> UnitLowerer<'a> {
             }
             ExprView::And(l, r) => {
                 let lv = self.lower_expr(l)?;
-                let rv = self.lower_expr(r)?;
+                let rv = self.lower_isolated_temp_scope(r, span)?;
                 Ok(self
                     .unit
                     .push_inst(IirOp::And, pack2(lv.0, rv.0), ty, span))
             }
             ExprView::Or(l, r) => {
                 let lv = self.lower_expr(l)?;
-                let rv = self.lower_expr(r)?;
+                let rv = self.lower_isolated_temp_scope(r, span)?;
                 Ok(self.unit.push_inst(IirOp::Or, pack2(lv.0, rv.0), ty, span))
             }
             ExprView::UnaryConv { op, operand } => {

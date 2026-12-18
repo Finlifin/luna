@@ -2580,6 +2580,24 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             && unit.uses_capturing_continuations(self.fcu)
         {
             let root = self.emit_alloc_root_exec_ctx();
+            // Issue 0371: seed newly created root ExecCtx with incoming Direct / DirectPassing
+            // evidence parameters so ctx-backed evidence lookups (when `may_abort_unwind` is set
+            // or inside lifted capturing bodies) resolve outer effects instead of reading NULL.
+            let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+            for slot in &ev_slots {
+                let key = (slot.op_decl, slot.op_args_hash);
+                let op_key_u64 = self.effect_op_key_hashed(slot.op_decl, slot.op_args_hash);
+                match active_evidence.get(&key).copied() {
+                    Some(ActiveEvidence::Direct { fn_ptr, env_ptr }) => {
+                        self.emit_ev_push(root, op_key_u64, fn_ptr, env_ptr);
+                    }
+                    Some(ActiveEvidence::DirectPassing { val_ptr }) => {
+                        let null_p = self.sink.const_null(ptr_ty);
+                        self.emit_ev_push(root, op_key_u64, null_p, val_ptr);
+                    }
+                    None => {}
+                }
+            }
             (Some(root), Some(root))
         } else {
             (None, None)
@@ -2780,6 +2798,22 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     && unit.uses_capturing_continuations(self.fcu)
                 {
                     let root = self.emit_alloc_root_exec_ctx();
+                    // Issue 0371: mirror incoming closure Direct / DirectPassing evidence into root.
+                    let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+                    for slot in &cl_ev_slots {
+                        let key = (slot.op_decl, slot.op_args_hash);
+                        let op_key_u64 = self.effect_op_key_hashed(slot.op_decl, slot.op_args_hash);
+                        match cl_active_evidence.get(&key).copied() {
+                            Some(ActiveEvidence::Direct { fn_ptr, env_ptr }) => {
+                                self.emit_ev_push(root, op_key_u64, fn_ptr, env_ptr);
+                            }
+                            Some(ActiveEvidence::DirectPassing { val_ptr }) => {
+                                let null_p = self.sink.const_null(ptr_ty);
+                                self.emit_ev_push(root, op_key_u64, null_p, val_ptr);
+                            }
+                            None => {}
+                        }
+                    }
                     (Some(root), Some(root))
                 } else {
                     (None, None)
@@ -2993,7 +3027,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         use_ctx_abort: hdl_exec_ctx.is_some(),
                         enclosing_loops: spec.enclosing_loops.clone(),
                         covered_outer_locals_by_loop: spec.covered_outer_locals_by_loop.clone(),
-                        return_drops_outer_users: false,
+                        return_drops_outer_users: true,
                     }
                 });
 
@@ -8644,6 +8678,36 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 Ok(addr)
             }
             IirInstView::ReadPtr(e) => {
+                // Issue 0367: dereferencing a pointer projection into a `^attrs.packed.bit`
+                // struct (`row.flags.ready.*`) must load the enclosing packed storage integer
+                // and extract the accumulated bit slice instead of emitting an invalid struct GEP
+                // on an integer type.
+                if let Some((storage_ptr_id, storage_ty, bit_off, bit_w, leaf_ft)) =
+                    self.resolve_bit_packed_ptr_chain(ctx.unit, e)
+                {
+                    let storage_ptr = self.emit_inst(ctx, storage_ptr_id)?;
+                    let loaded = if self.is_volatile_ptr(ctx.unit, e) {
+                        self.sink
+                            .build_load_volatile(storage_ty, storage_ptr, "bp_vload")
+                    } else if self.is_packed_byte_ptr(ctx.unit, e) {
+                        self.sink
+                            .build_load_aligned(storage_ty, storage_ptr, 1, "bp_pload")
+                    } else {
+                        self.sink.build_load(storage_ty, storage_ptr, "bp_load")
+                    };
+                    let bits =
+                        self.sink
+                            .build_bit_extract(loaded, bit_off, bit_w.max(1), "bp_ptr_ext");
+                    if is_float_term(self.fcu, leaf_ft) {
+                        return Ok(self.sink.build_conv(
+                            UnaryConvOp::BitConvert,
+                            bits,
+                            inst_ty,
+                            "bp_ptr_fcast",
+                        ));
+                    }
+                    return Ok(bits);
+                }
                 let ptr = self.emit_inst(ctx, e)?;
                 if self.is_volatile_ptr(ctx.unit, e) {
                     Ok(self.sink.build_load_volatile(inst_ty, ptr, "volatile_load"))
@@ -8654,6 +8718,65 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
             }
             IirInstView::WritePtr { pointer, value } => {
+                // Issue 0367: read-modify-write through a pointer projection into a
+                // `^attrs.packed.bit` struct (`row.flags.ready.* = true`).
+                if let Some((storage_ptr_id, storage_ty, bit_off, bit_w, leaf_ft)) =
+                    self.resolve_bit_packed_ptr_chain(ctx.unit, pointer)
+                {
+                    let storage_ptr = self.emit_inst(ctx, storage_ptr_id)?;
+                    let mut val = self.emit_inst(ctx, value)?;
+                    let val_term = ctx.unit.tys[value.index()].core;
+                    let target_w = bit_w.max(1);
+                    let target_int_ty = self.sink.define_type(LlvmTypeDesc::Int(target_w));
+                    if is_float_term(self.fcu, leaf_ft) {
+                        val = self.sink.build_conv(
+                            UnaryConvOp::BitConvert,
+                            val,
+                            target_int_ty,
+                            "bp_wptr_fcast",
+                        );
+                    } else if leaf_ft != val_term {
+                        let pt_phys = lower_term_to_physical_type(self.fcu, leaf_ft);
+                        let val_phys = lower_term_to_physical_type(self.fcu, val_term);
+                        if matches!(
+                            (&pt_phys, &val_phys),
+                            (PhysicalLlvmType::Int(pw), PhysicalLlvmType::Int(vw)) if pw != vw
+                        ) {
+                            let src_u = is_unsigned_term(self.fcu, val_term);
+                            let dst_u = is_unsigned_term(self.fcu, leaf_ft);
+                            val = self.sink.build_conv_signedness(
+                                UnaryConvOp::PrimitiveConvert,
+                                val,
+                                src_u,
+                                target_int_ty,
+                                dst_u,
+                                "bp_wptr_cast",
+                            );
+                        }
+                    }
+                    let is_vol = self.is_volatile_ptr(ctx.unit, pointer);
+                    let is_packed_byte = self.is_packed_byte_ptr(ctx.unit, pointer);
+                    let cur = if is_vol {
+                        self.sink
+                            .build_load_volatile(storage_ty, storage_ptr, "bp_wload")
+                    } else if is_packed_byte {
+                        self.sink
+                            .build_load_aligned(storage_ty, storage_ptr, 1, "bp_wpload")
+                    } else {
+                        self.sink.build_load(storage_ty, storage_ptr, "bp_wload")
+                    };
+                    let updated = self
+                        .sink
+                        .build_bit_update(cur, bit_off, target_w, val, "bp_wupd");
+                    if is_vol {
+                        self.sink.build_store_volatile(updated, storage_ptr);
+                    } else if is_packed_byte {
+                        self.sink.build_store_aligned(updated, storage_ptr, 1);
+                    } else {
+                        self.sink.build_store(updated, storage_ptr);
+                    }
+                    return Ok(self.sink.const_undef(inst_ty));
+                }
                 let ptr = self.emit_inst(ctx, pointer)?;
                 let mut val = self.emit_inst(ctx, value)?;
                 let ptr_term = ctx.unit.tys[pointer.index()].core;
@@ -12507,6 +12630,75 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
     /// Returns `true` if `ptr_inst` projects a field pointer inside a `^attrs.packed.byte`
     /// struct (directly or through nested `PtrField` / `PtrAnonField` projections), so loads
     /// and stores through it must use `align 1`.
+    /// If `ptr_inst` is a chain of `PtrField` projections reaching into one or more nested
+    /// `^attrs.packed.bit` structs (e.g. `row.flags.ready` -> `PtrField(PtrField(row, 0), 1)`),
+    /// returns `(outer_packed_storage_ptr, outer_storage_int_ty, bit_offset, bit_width, leaf_field_ty)`.
+    fn resolve_bit_packed_ptr_chain(
+        &mut self,
+        unit: &IirUnit,
+        ptr_inst: IirId,
+    ) -> Option<(IirId, LlvmTypeId, u32, u32, TermId)> {
+        let mut chain: smallvec::SmallVec<[(IirId, u32); 4]> = smallvec::SmallVec::new();
+        let mut cur = ptr_inst;
+        for _ in 0..16 {
+            match unit.inst_view(cur) {
+                Some(IirInstView::PtrField { pointer, index, .. })
+                | Some(IirInstView::PtrAnonField { pointer, index }) => {
+                    chain.push((pointer, index));
+                    cur = pointer;
+                }
+                _ => break,
+            }
+        }
+        if chain.is_empty() {
+            return None;
+        }
+        chain.reverse();
+        for (step_idx, &(base_ptr_id, _)) in chain.iter().enumerate() {
+            let base_ptr_term = unit.tys.get(base_ptr_id.index())?.core;
+            let pointee = match self.fcu.pool.view(base_ptr_term) {
+                TermData::Pointer(inner) => inner,
+                _ => base_ptr_term,
+            };
+            let TermData::Nominal { decl, args } = self.fcu.pool.view(pointee) else {
+                continue;
+            };
+            let arg_vec: Vec<TermId> = args.into_iter().collect();
+            let Some((outer_bits, mut specs)) =
+                bit_packed_struct_fields(self.fcu, decl, &arg_vec, 0)
+            else {
+                continue;
+            };
+            let mut acc_off = 0u32;
+            let mut idx = step_idx;
+            loop {
+                let fi = chain[idx].1 as usize;
+                let &(bo, bw, ft) = specs.get(fi)?;
+                acc_off += bo;
+                idx += 1;
+                if idx >= chain.len() {
+                    let outer_ty = self.sink.define_type(LlvmTypeDesc::Int(outer_bits.max(1)));
+                    return Some((base_ptr_id, outer_ty, acc_off, bw, ft));
+                }
+                if let TermData::Nominal {
+                    decl: sub_d,
+                    args: sub_a,
+                } = self.fcu.pool.view(ft)
+                {
+                    let sub_av: Vec<TermId> = sub_a.into_iter().collect();
+                    if let Some((_, sub_specs)) =
+                        bit_packed_struct_fields(self.fcu, sub_d, &sub_av, 0)
+                    {
+                        specs = sub_specs;
+                        continue;
+                    }
+                }
+                return None;
+            }
+        }
+        None
+    }
+
     fn is_packed_byte_ptr(&self, unit: &IirUnit, mut ptr_inst: IirId) -> bool {
         for _ in 0..16 {
             match unit.inst_view(ptr_inst) {

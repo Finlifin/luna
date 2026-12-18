@@ -138,6 +138,15 @@ impl<'fcu> PerThread<'fcu> {
     /// Drive single-flight execution of `unit` with automatic cycle detection, cooperative
     /// work-stealing, unwind-safe poisoning, and `DepGraph` edge flushing.
     pub fn drive_unit<E: UnitExecutor>(&mut self, unit: AnalUnit, exec: &E) -> ElabResult<u32> {
+        self.drive_unit_inner(unit, exec, true)
+    }
+
+    fn drive_unit_inner<E: UnitExecutor>(
+        &mut self,
+        unit: AnalUnit,
+        exec: &E,
+        record_cycle_diag: bool,
+    ) -> ElabResult<u32> {
         // SAFETY: `PerThread` has exclusive thread-affine access to `self.scratch`.
         let slot_idx = unsafe { self.scratch.get_or_alloc_unit_slot(&self.fcu.units, unit) };
         let slot = self.fcu.units.slot(slot_idx);
@@ -183,7 +192,9 @@ impl<'fcu> PerThread<'fcu> {
                             canonicalize_intra_thread_cycle(stack, unit)
                         };
                         let u_min = cycle[0];
-                        let _diag = self.fcu.diags.record_cycle_once(u_min, &cycle);
+                        if record_cycle_diag {
+                            let _diag = self.fcu.diags.record_cycle_once(u_min, &cycle);
+                        }
                         return Err(ElabError::Cycle(cycle));
                     }
 
@@ -230,13 +241,20 @@ impl<'fcu> PerThread<'fcu> {
                     match decision {
                         WaitDecision::Cycle(cycle) => {
                             let u_min = cycle[0];
-                            let _diag = self.fcu.diags.record_cycle_once(u_min, &cycle);
+                            if record_cycle_diag {
+                                let _diag = self.fcu.diags.record_cycle_once(u_min, &cycle);
+                            }
                             return Err(ElabError::Cycle(cycle));
                         }
                         WaitDecision::Registered => {
                             // 4. Cooperative work-stealing + intrusive parking wait loop.
-                            let wait_res =
-                                self.wait_for_in_progress(slot_idx, generation, edge, exec);
+                            let wait_res = self.wait_for_in_progress(
+                                slot_idx,
+                                generation,
+                                edge,
+                                exec,
+                                record_cycle_diag,
+                            );
                             // Always clear our wait edge before returning or retrying.
                             self.fcu.wait_graph.lock().clear_wait(self.tid);
                             match wait_res {
@@ -375,6 +393,7 @@ impl<'fcu> PerThread<'fcu> {
         expected_gen: u64,
         saved_edge: WaitEdge,
         exec: &E,
+        record_cycle_diag: bool,
     ) -> ElabResult<DecodedState> {
         let slot = self.fcu.units.slot(slot_idx);
 
@@ -447,7 +466,9 @@ impl<'fcu> PerThread<'fcu> {
                         }
                     };
                     if let WaitDecision::Cycle(cycle) = redecision {
-                        let _diag = self.fcu.diags.record_cycle_once(cycle[0], &cycle);
+                        if record_cycle_diag {
+                            let _diag = self.fcu.diags.record_cycle_once(cycle[0], &cycle);
+                        }
                         return Err(ElabError::Cycle(cycle));
                     }
                     continue;
@@ -975,6 +996,19 @@ impl<'fcu> PerThread<'fcu> {
     ) -> ElabResult<BodyIrHandle> {
         let unit = AnalUnit::open_instance(id);
         let handle = self.drive_unit(unit, exec)?;
+        Ok(BodyIrHandle(handle))
+    }
+
+    /// Cycle-tolerant demand for mutually recursive runtime `OpenInstance` elaboration
+    /// (issues/0369): returns `Err(ElabError::Cycle(_))` without recording fatal `E9001`
+    /// when multiple workers concurrently elaborate mutually recursive `quote` methods.
+    pub fn try_ensure_open_instance_allow_cycle<E: UnitExecutor>(
+        &mut self,
+        id: OpenInstanceId,
+        exec: &E,
+    ) -> ElabResult<BodyIrHandle> {
+        let unit = AnalUnit::open_instance(id);
+        let handle = self.drive_unit_inner(unit, exec, false)?;
         Ok(BodyIrHandle(handle))
     }
 

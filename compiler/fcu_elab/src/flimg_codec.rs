@@ -43,12 +43,11 @@ use smallvec::SmallVec;
 
 use crate::ingest::{IngestReport, register_protocol_if_match};
 
-/// v32 carries region and environment footprints, receiver views and
-/// deferred value predicates in the persisted declaration signatures.
-pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4977; // "FCU_FLIw"
+/// v33 persists inferred `ConstValData.ty` alongside `DeclSigData` (`FSM8`, issues/0370).
+pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4978; // "FCU_FLIx"
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the package's
-/// full semantic metadata table (`FSM7`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.
+/// full semantic metadata table (`FSM8`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.
 const PKG_SEMANTIC_META_BLOB_KEY: u32 = u32::MAX - 1;
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the compact `FHF2`
@@ -60,41 +59,43 @@ const PKG_HIR_FILES_BLOB_KEY: u32 = u32::MAX - 2;
 /// and decodes that single file's 64 KiB chunks.
 const PKG_HIR_FILE_BASE_KEY: u32 = u32::MAX - 16;
 
-const PKG_SEMANTIC_META_MAGIC: [u8; 4] = *b"FSM7";
+const PKG_SEMANTIC_META_MAGIC: [u8; 4] = *b"FSM8";
 
 const PKG_HIR_FILES_MAGIC: [u8; 4] = *b"FHF2";
 
-const PRES_SIG_EXTRAS: u16 = 1 << 0;
+const PRES_SIG_EXTRAS: u32 = 1 << 0;
 
-const PRES_ALIAS: u16 = 1 << 1;
+const PRES_ALIAS: u32 = 1 << 1;
 
-const PRES_NOMINAL: u16 = 1 << 2;
+const PRES_NOMINAL: u32 = 1 << 2;
 
-const PRES_LAYOUT: u16 = 1 << 3;
+const PRES_LAYOUT: u32 = 1 << 3;
 
-const PRES_TRAIT: u16 = 1 << 4;
+const PRES_TRAIT: u32 = 1 << 4;
 
-const PRES_IMPL: u16 = 1 << 5;
+const PRES_IMPL: u32 = 1 << 5;
 
-const PRES_ASSOC: u16 = 1 << 6;
+const PRES_ASSOC: u32 = 1 << 6;
 
-const PRES_STATIC: u16 = 1 << 7;
+const PRES_STATIC: u32 = 1 << 7;
 
-const PRES_OPEN_DEF: u16 = 1 << 8;
+const PRES_OPEN_DEF: u32 = 1 << 8;
 
-const PRES_SUMMARY_EXTRAS: u16 = 1 << 9;
+const PRES_SUMMARY_EXTRAS: u32 = 1 << 9;
 
-const PRES_CONTRACT: u16 = 1 << 10;
+const PRES_CONTRACT: u32 = 1 << 10;
 
-const PRES_PATTERN_ENUM: u16 = 1 << 11;
+const PRES_PATTERN_ENUM: u32 = 1 << 11;
 
-const PRES_SYNTH_METHOD: u16 = 1 << 12;
+const PRES_SYNTH_METHOD: u32 = 1 << 12;
 
-const PRES_EXT_LINK_NAME: u16 = 1 << 13;
+const PRES_EXT_LINK_NAME: u32 = 1 << 13;
 
-const PRES_TARGET_FEATURES: u16 = 1 << 14;
+const PRES_TARGET_FEATURES: u32 = 1 << 14;
 
-const PRES_PIPELINE_PROJECTION: u16 = 1 << 15;
+const PRES_PIPELINE_PROJECTION: u32 = 1 << 15;
+
+const PRES_CONST_TY: u32 = 1 << 16;
 
 // ── TermSection Compact Codec Tags ──────────────────────────────────────────
 
@@ -1686,6 +1687,7 @@ impl BlobWriter {
     }
 
     #[inline]
+    #[allow(dead_code)]
     fn put_u16(&mut self, v: u16) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
@@ -1827,6 +1829,7 @@ impl<'a> BlobReader<'a> {
         Ok(v)
     }
 
+    #[allow(dead_code)]
     fn get_u16(&mut self) -> Result<u16, FlimgError> {
         if self.pos + 2 > self.bytes.len() {
             return Err(FlimgError::CorruptSection("FSM1 truncated u16"));
@@ -2121,6 +2124,7 @@ struct RawDeclMetaRec {
     ext_link_name_str: Option<u32>,
     target_features_str: Option<u32>,
     pipeline_projection_disk: Option<u32>,
+    const_ty: Option<u32>,
 }
 
 fn decode_semantic_meta_blob(
@@ -2153,7 +2157,7 @@ fn decode_semantic_meta_blob(
         if module_rel as usize > modules {
             return Err(FlimgError::CorruptSection("invalid declaration module"));
         }
-        let mask = r.get_u16()?;
+        let mask = r.get_u32()?;
         let sig_extras = if (mask & PRES_SIG_EXTRAS) != 0 {
             Some(RawSigExtras {
                 attrs_bits: r.get_u64()?,
@@ -2420,6 +2424,11 @@ fn decode_semantic_meta_blob(
         } else {
             None
         };
+        let const_ty = if (mask & PRES_CONST_TY) != 0 {
+            Some(r.get_u32()?)
+        } else {
+            None
+        };
         out.push(RawDeclMetaRec {
             parent_disk,
             module_rel,
@@ -2439,6 +2448,7 @@ fn decode_semantic_meta_blob(
             ext_link_name_str,
             target_features_str,
             pipeline_projection_disk,
+            const_ty,
         });
     }
     Ok((parents, out))
@@ -2708,11 +2718,8 @@ pub fn export_package_to_flimg_with_exec<S: std::hash::BuildHasher>(
         for &(decl, meta) in &pkg_decls {
             let sig_opt = fcu.decls.sigs.get(decl.0).copied();
             let sig_idx = sig_opt.map_or(0, |s| encoder.encode_term(s.sig, 0) + 1);
-            let const_idx = fcu
-                .decls
-                .consts
-                .get(decl.0)
-                .map_or(0, |c| encoder.encode_term(c.val, 0) + 1);
+            let const_opt = fcu.decls.consts.get(decl.0).copied();
+            let const_idx = const_opt.map_or(0, |c| encoder.encode_term(c.val, 0) + 1);
             sig_indices.push(sig_idx);
             const_indices.push(const_idx);
 
@@ -2742,7 +2749,7 @@ pub fn export_package_to_flimg_with_exec<S: std::hash::BuildHasher>(
             let target_features_opt = fcu.decls.target_features(decl);
             let pipeline_projection_opt = fcu.decls.pipeline_projection(decl);
 
-            let mut mask = 0u16;
+            let mut mask = 0u32;
             if sig_opt.is_some() {
                 mask |= PRES_SIG_EXTRAS;
             }
@@ -2791,7 +2798,10 @@ pub fn export_package_to_flimg_with_exec<S: std::hash::BuildHasher>(
             if pipeline_projection_opt.is_some() {
                 mask |= PRES_PIPELINE_PROJECTION;
             }
-            meta_blob.put_u16(mask);
+            if const_opt.is_some() {
+                mask |= PRES_CONST_TY;
+            }
+            meta_blob.put_u32(mask);
 
             if let Some(s) = sig_opt {
                 meta_blob.put_u64(s.attrs.bits());
@@ -3004,6 +3014,9 @@ pub fn export_package_to_flimg_with_exec<S: std::hash::BuildHasher>(
             }
             if let Some(cb_decl) = pipeline_projection_opt {
                 meta_blob.put_u32(encoder.encode_decl_ref(cb_decl));
+            }
+            if let Some(c) = const_opt {
+                meta_blob.put_u32(encoder.encode_term(c.ty, 0));
             }
         }
 
@@ -3445,9 +3458,13 @@ pub fn mount_upstream_flimg(
                 .get((pod.const_val - 1) as usize)
                 .copied()
                 .unwrap_or(TermId::VAL_UNIT);
+            let const_ty = rec
+                .and_then(|r| r.const_ty)
+                .and_then(|idx| term_table.get(idx as usize).copied())
+                .unwrap_or(sig_term);
             fcu.decls
                 .consts
-                .publish(decl_id.0, ConstValData { ty: sig_term, val });
+                .publish(decl_id.0, ConstValData { ty: const_ty, val });
         }
 
         if let Some(rec) = rec {

@@ -2351,12 +2351,37 @@ struct UnitCloner<'a> {
     resume_target: Option<(LocalIdx, Option<LocalIdx>)>,
     arm_drops: Vec<SmallVec<[IirId; 4]>>,
     callee_drops: &'a [SmallVec<[IirId; 4]>],
+    #[allow(dead_code)]
     outer_drops: &'a [SmallVec<[IirId; 4]>],
     in_handler_arm: bool,
     pending_callee_drops_for_break: bool,
 }
 
 impl<'a> UnitCloner<'a> {
+    fn is_outer_drop_inst(&self, inst: IirId) -> bool {
+        match self.src.inst_view(inst) {
+            Some(IirInstView::DropCall { local, .. })
+            | Some(IirInstView::DropTraitObject { local, .. }) => {
+                !self.local_remap.contains_key(&local)
+            }
+            Some(IirInstView::DropCallPtr { ptr, .. }) => {
+                let mut cur = ptr;
+                for _ in 0..8 {
+                    match self.src.inst_view(cur) {
+                        Some(IirInstView::AddressOf(inner))
+                        | Some(IirInstView::PtrField { pointer: inner, .. })
+                        | Some(IirInstView::PtrAnonField { pointer: inner, .. }) => cur = inner,
+                        Some(IirInstView::Local(l)) => return !self.local_remap.contains_key(&l),
+                        _ => return false,
+                    }
+                }
+                false
+            }
+            Some(IirInstView::If { then_br, .. }) => self.is_outer_drop_inst(then_br),
+            _ => false,
+        }
+    }
+
     fn push_dst_drops_lifo(
         &mut self,
         scopes: &[SmallVec<[IirId; 4]>],
@@ -2563,11 +2588,13 @@ impl<'a> UnitCloner<'a> {
                 let is_outer_loop_jump = self.in_handler_arm
                     && !self.callee_drops.is_empty()
                     && !self.pending_callee_drops_for_break
-                    && matches!(
-                        self.src.inst_view(result),
-                        Some(IirInstView::Break(l) | IirInstView::Continue(l))
-                            if !self.label_remap.contains_key(&l)
-                    );
+                    && match self.src.inst_view(result) {
+                        Some(IirInstView::Break(l) | IirInstView::Continue(l)) => {
+                            !self.label_remap.contains_key(&l)
+                        }
+                        Some(IirInstView::Return(v)) => v.is_none() && self.return_target.is_none(),
+                        _ => false,
+                    };
                 if is_outer_loop_jump {
                     self.pending_callee_drops_for_break = true;
                     let mut new_stmts: SmallVec<[IirId; 8]> =
@@ -2586,6 +2613,12 @@ impl<'a> UnitCloner<'a> {
                         Some(IirInstView::Continue(l)) => push_inst_view(
                             self.dst,
                             IirInstView::Continue(self.map_label(l)),
+                            TypeRef::from_closed(TermId::NEVER),
+                            span,
+                        ),
+                        Some(IirInstView::Return(_)) => push_inst_view(
+                            self.dst,
+                            IirInstView::Return(IirId::NONE),
                             TypeRef::from_closed(TermId::NEVER),
                             span,
                         ),
@@ -2725,6 +2758,18 @@ impl<'a> UnitCloner<'a> {
                 IirInstView::Continue(self.map_label(l))
             }
             IirInstView::Return(v) => {
+                // Issue 0377: `affine_cleanup` now attaches exact-liveness LIFO drops for ALL
+                // scopes (`[arm_drops..., outer_drops...]`) directly to `Return`'s `CleanupScope`,
+                // so never run stale block-exit `self.outer_drops`. Instead, splice `callee_drops`
+                // between arm-local drops and outer drops inside the `Return`'s `CleanupScope`
+                // (or directly before `Return` when no outer drop was attached).
+                let want_callee_splice = self.in_handler_arm
+                    && self.return_target.is_none()
+                    && !self.callee_drops.is_empty()
+                    && !self.pending_callee_drops_for_break;
+                if want_callee_splice && v.is_some() {
+                    self.pending_callee_drops_for_break = true;
+                }
                 let nv = self.clone_inst(v);
                 if let Some((lbl, slot_opt)) = self.return_target {
                     let mut stmts: SmallVec<[IirId; 8]> = SmallVec::new();
@@ -2754,9 +2799,14 @@ impl<'a> UnitCloner<'a> {
                         span,
                     );
                 }
-                if self.in_handler_arm
-                    && (!self.callee_drops.is_empty() || !self.outer_drops.is_empty())
-                {
+                let still_unspliced = if want_callee_splice && v.is_some() {
+                    let rem = self.pending_callee_drops_for_break;
+                    self.pending_callee_drops_for_break = false;
+                    rem
+                } else {
+                    want_callee_splice && v.is_none()
+                };
+                if still_unspliced {
                     let mut stmts: SmallVec<[IirId; 8]> = SmallVec::new();
                     let ret_val =
                         if nv.is_some() && !is_void_term(self.fcu, self.dst.tys[nv.index()].core) {
@@ -2785,7 +2835,6 @@ impl<'a> UnitCloner<'a> {
                             IirId::NONE
                         };
                     self.push_dst_drops_lifo(self.callee_drops, &mut stmts);
-                    self.push_dst_drops_lifo(self.outer_drops, &mut stmts);
                     let ret = push_inst_view(
                         self.dst,
                         IirInstView::Return(ret_val),
@@ -3161,13 +3210,26 @@ impl<'a> UnitCloner<'a> {
                 if self.in_handler_arm {
                     self.arm_drops.push(drops.clone());
                 }
+                let saved_pending = self.pending_callee_drops_for_break;
+                self.pending_callee_drops_for_break = false;
                 let new_body = self.clone_inst(body);
+                self.pending_callee_drops_for_break = saved_pending;
                 if self.in_handler_arm {
                     self.arm_drops.pop();
                 }
+                let mut new_drops: SmallVec<[IirId; 4]> = SmallVec::with_capacity(drops.len());
+                for d in drops {
+                    if self.pending_callee_drops_for_break && self.is_outer_drop_inst(d) {
+                        self.pending_callee_drops_for_break = false;
+                        let mut spliced: SmallVec<[IirId; 8]> = SmallVec::new();
+                        self.push_dst_drops_lifo(self.callee_drops, &mut spliced);
+                        new_drops.extend(spliced);
+                    }
+                    new_drops.push(self.clone_inst(d));
+                }
                 IirInstView::CleanupScope {
                     body: new_body,
-                    drops: drops.into_iter().map(|d| self.clone_inst(d)).collect(),
+                    drops: new_drops,
                     synthetic,
                 }
             }
@@ -3176,39 +3238,12 @@ impl<'a> UnitCloner<'a> {
                 action,
                 drop_ty,
                 drop_glue_idx,
-            } => {
-                if self.pending_callee_drops_for_break && !self.local_remap.contains_key(&local) {
-                    self.pending_callee_drops_for_break = false;
-                    let mut stmts: SmallVec<[IirId; 8]> = SmallVec::new();
-                    self.push_dst_drops_lifo(self.callee_drops, &mut stmts);
-                    let drop_self = push_inst_view(
-                        self.dst,
-                        IirInstView::DropCall {
-                            local: self.map_local(local),
-                            action,
-                            drop_ty,
-                            drop_glue_idx: self.map_drop(drop_glue_idx),
-                        },
-                        ty,
-                        span,
-                    );
-                    return push_inst_view(
-                        self.dst,
-                        IirInstView::Block {
-                            stmts,
-                            result: drop_self,
-                        },
-                        ty,
-                        span,
-                    );
-                }
-                IirInstView::DropCall {
-                    local: self.map_local(local),
-                    action,
-                    drop_ty,
-                    drop_glue_idx: self.map_drop(drop_glue_idx),
-                }
-            }
+            } => IirInstView::DropCall {
+                local: self.map_local(local),
+                action,
+                drop_ty,
+                drop_glue_idx: self.map_drop(drop_glue_idx),
+            },
             IirInstView::DropCallPtr {
                 ptr,
                 action,

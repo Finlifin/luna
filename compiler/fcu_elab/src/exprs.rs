@@ -6495,13 +6495,14 @@ fn elaborate_match_expr(
             None => ExprId::NONE,
         };
         let arm_expected = if expected.is_none()
-            && matches!(file.expr(arm.body).kind, OwnedExprKind::ErrorNew(_))
-            && res_ty.is_some_and(|r| {
-                !matches!(
-                    elab.pool().view(r.core),
-                    TermData::ErrorResult { .. } | TermData::DeferredErrorResult { .. }
-                )
-            }) {
+            && (res_ty.is_some_and(|r| is_optional_any(elab.pool(), r.core))
+                || (matches!(file.expr(arm.body).kind, OwnedExprKind::ErrorNew(_))
+                    && res_ty.is_some_and(|r| {
+                        !matches!(
+                            elab.pool().view(r.core),
+                            TermData::ErrorResult { .. } | TermData::DeferredErrorResult { .. }
+                        )
+                    }))) {
             None
         } else {
             res_ty
@@ -6520,62 +6521,95 @@ fn elaborate_match_expr(
             if res_ty.is_none() {
                 res_ty = Some(body_ty);
             } else if let Some(prev_res) = res_ty {
-                // Widen match result type if a later arm introduces an `ErrorResult` or `Optional`
-                // wrapper around an earlier arm's unwrapped success/present type (e.g. `v? => v, null => default_when_missing()`).
-                let widened = match elab.pool().view(body_ty.core) {
-                    TermData::ErrorResult {
-                        errors: e2,
-                        result: r2,
-                    } => {
-                        let e2_vec: SmallVec<[TermId; 4]> = e2.into_iter().collect();
-                        if r2 == prev_res.core {
-                            Some(body_ty)
-                        } else if r2 == TermId::NEVER {
-                            let merged = match elab.pool().view(prev_res.core) {
-                                TermData::ErrorResult {
-                                    errors: e1,
-                                    result: r1,
-                                } => {
-                                    let mut all: SmallVec<[TermId; 4]> = e1.into_iter().collect();
-                                    for e in e2_vec {
-                                        if !all.contains(&e) {
-                                            all.push(e);
+                // Widen match result type if an earlier arm was `null` (`?Any`) or a later arm
+                // introduces an `ErrorResult` or `Optional` wrapper (issues/0368).
+                let widened = if is_optional_any(elab.pool(), prev_res.core)
+                    && !is_optional_any(elab.pool(), body_ty.core)
+                    && body_ty.core != TermId::ANY_TYPE
+                {
+                    if matches!(elab.pool().view(body_ty.core), TermData::Optional(_)) {
+                        Some(body_ty)
+                    } else {
+                        Some(TypeRef::new(
+                            elab.pool()
+                                .intern_term(elab.tid(), &TermKey::Optional(body_ty.core)),
+                            body_ty.env,
+                        ))
+                    }
+                } else if is_optional_any(elab.pool(), body_ty.core) {
+                    if !matches!(elab.pool().view(prev_res.core), TermData::Optional(_))
+                        && prev_res.core != TermId::ANY_TYPE
+                    {
+                        Some(TypeRef::new(
+                            elab.pool()
+                                .intern_term(elab.tid(), &TermKey::Optional(prev_res.core)),
+                            prev_res.env,
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    match elab.pool().view(body_ty.core) {
+                        TermData::ErrorResult {
+                            errors: e2,
+                            result: r2,
+                        } => {
+                            let e2_vec: SmallVec<[TermId; 4]> = e2.into_iter().collect();
+                            if r2 == prev_res.core {
+                                Some(body_ty)
+                            } else if r2 == TermId::NEVER {
+                                let merged = match elab.pool().view(prev_res.core) {
+                                    TermData::ErrorResult {
+                                        errors: e1,
+                                        result: r1,
+                                    } => {
+                                        let mut all: SmallVec<[TermId; 4]> =
+                                            e1.into_iter().collect();
+                                        for e in e2_vec {
+                                            if !all.contains(&e) {
+                                                all.push(e);
+                                            }
                                         }
+                                        sort_errors_canonical(elab.pt.fcu, &mut all);
+                                        elab.pool().intern_term(
+                                            elab.tid(),
+                                            &TermKey::ErrorResult {
+                                                errors: &all,
+                                                result: r1,
+                                            },
+                                        )
                                     }
-                                    sort_errors_canonical(elab.pt.fcu, &mut all);
-                                    elab.pool().intern_term(
+                                    _ => elab.pool().intern_term(
                                         elab.tid(),
                                         &TermKey::ErrorResult {
-                                            errors: &all,
-                                            result: r1,
+                                            errors: &e2_vec,
+                                            result: prev_res.core,
                                         },
-                                    )
+                                    ),
+                                };
+                                Some(TypeRef::new(merged, prev_res.env))
+                            } else if let TermData::ErrorResult {
+                                errors: e1,
+                                result: r1,
+                            } = elab.pool().view(prev_res.core)
+                            {
+                                if r1 == r2 && e2_vec.len() > e1.len() {
+                                    Some(body_ty)
+                                } else {
+                                    None
                                 }
-                                _ => elab.pool().intern_term(
-                                    elab.tid(),
-                                    &TermKey::ErrorResult {
-                                        errors: &e2_vec,
-                                        result: prev_res.core,
-                                    },
-                                ),
-                            };
-                            Some(TypeRef::new(merged, prev_res.env))
-                        } else if let TermData::ErrorResult {
-                            errors: e1,
-                            result: r1,
-                        } = elab.pool().view(prev_res.core)
-                        {
-                            if r1 == r2 && e2_vec.len() > e1.len() {
-                                Some(body_ty)
                             } else {
                                 None
                             }
-                        } else {
-                            None
                         }
+                        TermData::Optional(inner)
+                            if inner == prev_res.core
+                                || can_coerce_payload(elab, prev_res, body_ty, true) =>
+                        {
+                            Some(body_ty)
+                        }
+                        _ => None,
                     }
-                    TermData::Optional(inner) if inner == prev_res.core => Some(body_ty),
-                    _ => None,
                 };
                 if let Some(w) = widened {
                     res_ty = Some(w);
@@ -14656,37 +14690,41 @@ fn finish_decl_call_with_positionals(
                 if cterm == TermId::ANY_TYPE {
                     continue;
                 }
-                let cterm_env =
-                    if !carried_atoms.is_empty() && term_contains_hole(elab.pool(), cterm, 0) {
-                        elab.intern_runtime_env(&carried_atoms)
-                    } else if term_contains_hole(elab.pool(), cterm, 0) {
-                        let mut env_atoms: SmallVec<[RuntimeAtom; 4]> = SmallVec::new();
-                        for li in 0..elab.locals.slots.len() {
-                            let loc = LocalIdx(li as u32);
-                            let flags = elab.locals.slots[li].flags;
-                            if flags.contains(LocalSlotFlags::ENV_PARAM)
-                                && !flags.contains(LocalSlotFlags::COMPTIME)
+                let cterm_env = if !term_contains_hole(elab.pool(), cterm, 0) {
+                    fcu::RuntimeEnvId::EMPTY
+                } else if ci < prefix
+                    && let Some(&(_, recv_ty)) = pre_args.first()
+                    && !recv_ty.env.is_empty()
+                {
+                    recv_ty.env
+                } else if !carried_atoms.is_empty() {
+                    elab.intern_runtime_env(&carried_atoms)
+                } else {
+                    let mut env_atoms: SmallVec<[RuntimeAtom; 4]> = SmallVec::new();
+                    for li in 0..elab.locals.slots.len() {
+                        let loc = LocalIdx(li as u32);
+                        let flags = elab.locals.slots[li].flags;
+                        if flags.contains(LocalSlotFlags::ENV_PARAM)
+                            && !flags.contains(LocalSlotFlags::COMPTIME)
+                        {
+                            if let Some(atom) =
+                                elab.locals.extra(loc).and_then(|ex| ex.runtime_atom)
                             {
-                                if let Some(atom) =
-                                    elab.locals.extra(loc).and_then(|ex| ex.runtime_atom)
-                                {
-                                    if matches!(
-                                        atom.as_entry(),
-                                        semantic_pool::RuntimeAtomKind::Local { .. }
-                                    ) {
-                                        env_atoms.push(atom);
-                                    }
+                                if matches!(
+                                    atom.as_entry(),
+                                    semantic_pool::RuntimeAtomKind::Local { .. }
+                                ) {
+                                    env_atoms.push(atom);
                                 }
                             }
                         }
-                        if env_atoms.is_empty() {
-                            fcu::RuntimeEnvId::EMPTY
-                        } else {
-                            elab.intern_runtime_env(&env_atoms)
-                        }
-                    } else {
+                    }
+                    if env_atoms.is_empty() {
                         fcu::RuntimeEnvId::EMPTY
-                    };
+                    } else {
+                        elab.intern_runtime_env(&env_atoms)
+                    }
+                };
                 TypeRef::new(cterm, cterm_env)
             };
             let arg_inf = elab.inf.frozen(arg);
@@ -17755,9 +17793,6 @@ fn finish_decl_call_with_positionals(
     };
     let mut has_concrete_ordinary_input = false;
     if has_dep_param_val {
-        if ordinary_inputs.len() < dep_param_vals.len() {
-            ordinary_inputs.resize(dep_param_vals.len(), None);
-        }
         for (i, &v) in dep_param_vals.iter().enumerate() {
             let is_concrete_ct = callee_param_sorts
                 .get(i)
@@ -17765,6 +17800,9 @@ fn finish_decl_call_with_positionals(
                 && v != TermId::ANY_TYPE
                 && !crate::sigs::term_contains_symbolic(elab.pool(), v, 0);
             if is_concrete_ct {
+                if ordinary_inputs.len() <= i {
+                    ordinary_inputs.resize(i + 1, None);
+                }
                 ordinary_inputs[i] = Some(TypeRef::from_closed(v));
                 has_concrete_ordinary_input = true;
             }
@@ -17826,7 +17864,7 @@ fn finish_decl_call_with_positionals(
         let is_mounted_upstream =
             meta.is_some_and(|m| elab.pt.fcu.packages.mounted_flimg(m.pkg).is_some());
         if !already_active && !is_mounted_upstream && inst_unit != elab.unit {
-            match elab.pt.ensure_open_instance(inst_id, exec) {
+            match elab.pt.try_ensure_open_instance_allow_cycle(inst_id, exec) {
                 Ok(_) | Err(ElabError::Cycle(_)) => {}
                 Err(e) => return Err(e),
             }
@@ -20132,10 +20170,12 @@ fn elaborate_projection_inner(
                                         fcu::RuntimeEnvId::EMPTY
                                     };
                                     let fty = TypeRef::new(fty_core, fty_env);
-                                    // An address operand is a place. No intermediate
-                                    // aggregate is consumed along its projection chain.
-                                    if usage != ProjectionUse::Address
-                                        && !elab.modal.contains(UnitModalFlags::IN_UNSAFE)
+                                    // An address or deref operand is a place. No intermediate
+                                    // aggregate is consumed along its projection chain (0367).
+                                    if !matches!(
+                                        usage,
+                                        ProjectionUse::Address | ProjectionUse::Deref
+                                    ) && !elab.modal.contains(UnitModalFlags::IN_UNSAFE)
                                         && !elab.modal.contains(UnitModalFlags::IN_SPEC)
                                         && is_type_provably_non_copy(exec, elab, fty.core)
                                     {

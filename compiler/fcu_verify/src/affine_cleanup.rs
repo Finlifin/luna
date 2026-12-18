@@ -3013,10 +3013,8 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         arm_state.diverged = false;
                         let pre_arm_locals = arm_state.locals.clone();
                         let arm_min_depth = arm_state.scopes.len();
-                        let pushed_min_depth = h.abi != body_ir::EffectAbi::Capturing;
-                        if pushed_min_depth {
-                            self.effect_handler_min_scope_depth.push(arm_min_depth);
-                        } else {
+                        let is_capturing_arm = h.abi == body_ir::EffectAbi::Capturing;
+                        if is_capturing_arm {
                             self.capturing_handler_frames.push((
                                 arm_min_depth,
                                 pre_arm_locals.clone(),
@@ -3056,14 +3054,13 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         if k_local_opt.is_some() {
                             self.active_handler_continuations.pop();
                         }
-                        let already_reported = if pushed_min_depth {
-                            self.effect_handler_min_scope_depth.pop();
-                            SmallVec::new()
-                        } else {
+                        let already_reported = if is_capturing_arm {
                             self.capturing_handler_frames
                                 .pop()
                                 .map(|(_, _, rep)| rep)
                                 .unwrap_or_default()
+                        } else {
+                            SmallVec::new()
                         };
                         let arm_diverged = arm_state.diverged;
                         if !arm_diverged {

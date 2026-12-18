@@ -216,6 +216,7 @@ pub struct ContinuationStackLayout {
 
 impl ContinuationStackLayout {
     pub const ALIGNMENT: u32 = 16;
+
     pub const CALL_BRIDGE_BYTES: u32 = 32;
 
     // SysV saves six registers, the control word area and the return address.
@@ -224,6 +225,7 @@ impl ContinuationStackLayout {
         initial_image_bytes: 72,
         context_save_bytes: 64,
     };
+
     pub const AARCH64: Self = Self {
         initial_image_bytes: 176,
         context_save_bytes: 176,
@@ -530,6 +532,10 @@ const EXTRA_CHUNK_LEN: usize = 1 << EXTRA_CHUNK_SHIFT; // 16,384 u32s = 64 KiB
 
 const MAX_EXTRA_CHUNKS: usize = 1024; // 16M u32 words = 64 MiB
 
+/// Bit 31 in `ExtraSlice.start` marks oversized slices stored in `large_extras`
+/// (normal chunked offsets fit strictly in `0..(1 << 24)`).
+const LARGE_EXTRA_FLAG: u32 = 1 << 31;
+
 struct ExtraWordChunk {
     words: Box<[UnsafeCell<u32>]>,
 }
@@ -555,6 +561,8 @@ pub struct SummaryStore {
     next_id: AtomicU32,
     extra_chunks: Box<[AtomicPtr<ExtraWordChunk>; MAX_EXTRA_CHUNKS]>,
     extra_write_lock: Mutex<u32>, // guarded write cursor for `summary_extra`
+    large_extras: ChunkedOnceSlab<Box<[u32]>>,
+    next_large_extra: AtomicU32,
 }
 
 unsafe impl Send for SummaryStore {}
@@ -576,6 +584,8 @@ impl SummaryStore {
             next_id: AtomicU32::new(0),
             extra_chunks,
             extra_write_lock: Mutex::new(0),
+            large_extras: ChunkedOnceSlab::new(),
+            next_large_extra: AtomicU32::new(0),
         }
     }
 
@@ -590,14 +600,15 @@ impl SummaryStore {
     }
 
     /// Append a contiguous `[u32]` slice to `summary_extra` (never straddling chunk boundaries).
+    /// Slices larger than `EXTRA_CHUNK_LEN` (or beyond normal chunk capacity) are stored in the
+    /// lock-free `large_extras` slab (issues/0380).
     pub fn push_extra(&self, words: &[u32]) -> ExtraSlice {
         if words.is_empty() {
             return FnVerificationSummary::EMPTY_SLICE;
         }
-        assert!(
-            words.len() <= EXTRA_CHUNK_LEN,
-            "summary_extra slice exceeds single chunk capacity ({EXTRA_CHUNK_LEN})"
-        );
+        if words.len() > EXTRA_CHUNK_LEN {
+            return self.push_large_extra(words);
+        }
         let mut cursor = self.extra_write_lock.lock();
         let mut pos = *cursor as usize;
         let in_chunk = pos & (EXTRA_CHUNK_LEN - 1);
@@ -606,8 +617,11 @@ impl SummaryStore {
             pos = ((pos >> EXTRA_CHUNK_SHIFT) + 1) << EXTRA_CHUNK_SHIFT;
         }
         let chunk_idx = pos >> EXTRA_CHUNK_SHIFT;
+        if chunk_idx >= MAX_EXTRA_CHUNKS {
+            drop(cursor);
+            return self.push_large_extra(words);
+        }
         let offset = pos & (EXTRA_CHUNK_LEN - 1);
-        assert!(chunk_idx < MAX_EXTRA_CHUNKS, "SummaryStore extra overflow");
         let chunk_ptr = self.ensure_extra_chunk(chunk_idx);
         // SAFETY: Holding `extra_write_lock` guarantees exclusive write to `[offset..offset+len)`.
         // `UnsafeCell<u32>` is `#[repr(transparent)]` over `u32`.
@@ -622,11 +636,30 @@ impl SummaryStore {
         }
     }
 
+    fn push_large_extra(&self, words: &[u32]) -> ExtraSlice {
+        let idx = self.next_large_extra.fetch_add(1, Ordering::AcqRel);
+        assert!(idx < LARGE_EXTRA_FLAG, "SummaryStore large_extras overflow");
+        self.large_extras
+            .publish(idx, words.to_vec().into_boxed_slice());
+        ExtraSlice {
+            start: LARGE_EXTRA_FLAG | idx,
+            len: words.len() as u32,
+        }
+    }
+
     /// Lock-free O(1) read of a previously published `ExtraSlice` in `summary_extra`.
     #[inline]
     pub fn extra_slice(&self, slice: ExtraSlice) -> &[u32] {
         if slice.len == 0 {
             return &[];
+        }
+        if (slice.start & LARGE_EXTRA_FLAG) != 0 {
+            let idx = slice.start & !LARGE_EXTRA_FLAG;
+            return self
+                .large_extras
+                .get(idx)
+                .map(|b| b.as_ref())
+                .expect("published large summary_extra slice");
         }
         let pos = slice.start as usize;
         let chunk_idx = pos >> EXTRA_CHUNK_SHIFT;

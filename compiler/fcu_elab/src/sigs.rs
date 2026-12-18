@@ -3144,6 +3144,33 @@ pub fn eval_type_expr(
                 if base_ty == TermId::ANY_TYPE {
                     return Ok(TermId::ANY_TYPE);
                 }
+                if let TermData::Nominal {
+                    decl: parent_decl, ..
+                } = pt.fcu.pool.view(base_ty)
+                    && pt
+                        .fcu
+                        .decls
+                        .meta(parent_decl)
+                        .is_some_and(|m| matches!(m.kind, DeclKind::Enum | DeclKind::SyntheticEnum))
+                    && let Ok(nhdr) = pt.ensure_nominal_header(parent_decl, exec).copied()
+                {
+                    let variants =
+                        comptime_vm::decode_nominal_variants(&pt.fcu.pool, nhdr.variants);
+                    if let Some((vidx, _)) = variants
+                        .iter()
+                        .enumerate()
+                        .find(|(_, v)| v.name == method_sym && v.fields.len() == pos_args.len())
+                    {
+                        return Ok(pt.fcu.pool.intern_term(
+                            pt.tid,
+                            &TermKey::ValNominal {
+                                ty: base_ty,
+                                variant: Some(vidx as u32),
+                                fields: &pos_args,
+                            },
+                        ));
+                    }
+                }
                 if pos_args.is_empty() {
                     let sym_term = pt
                         .fcu
@@ -3454,6 +3481,31 @@ pub fn eval_type_expr(
                         &pargs,
                         scope.self_ty,
                     );
+                }
+                // Unit enum variant constant in type/clause position (e.g. `Frame<seed, Phase.early>`,
+                // issues/0373): construct `TermKey::ValNominal` instead of falling through to `FieldType`.
+                if pt
+                    .fcu
+                    .decls
+                    .meta(parent_decl)
+                    .is_some_and(|m| matches!(m.kind, DeclKind::Enum | DeclKind::SyntheticEnum))
+                    && let Ok(nhdr) = pt.ensure_nominal_header(parent_decl, exec).copied()
+                {
+                    let variants = comptime_vm::decode_nominal_variants(pool, nhdr.variants);
+                    if let Some((vidx, _)) = variants
+                        .iter()
+                        .enumerate()
+                        .find(|(_, v)| v.name == sym && v.fields.is_empty())
+                    {
+                        return Ok(pool.intern_term(
+                            tid,
+                            &TermKey::ValNominal {
+                                ty: base_ty,
+                                variant: Some(vidx as u32),
+                                fields: &[],
+                            },
+                        ));
+                    }
                 }
             }
             if base_ty == TermId::ANY_TYPE {

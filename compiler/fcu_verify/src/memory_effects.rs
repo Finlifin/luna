@@ -9879,7 +9879,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                         }
                                     }
                                     ResourceOrigin::Param(caller_src)
-                                        if emit_param_connect && caller_src != caller_dst =>
+                                        if emit_param_connect
+                                            && caller_src != caller_dst
+                                            && !caller_params_share_generic_store_tparam(
+                                                self.pt.fcu,
+                                                self.body.header.decl,
+                                                caller_dst,
+                                                caller_src,
+                                            ) =>
                                     {
                                         if let Some(cap) =
                                             self.param_captured.get_mut(caller_src as usize)
@@ -15151,6 +15158,50 @@ fn container_can_contain_value_type(
         }
         _ => false,
     }
+}
+
+/// Returns `true` iff `caller_decl`'s generic signature already exposes a shared type parameter
+/// between `caller_dst` and `caller_src` (same Rule A check as `classify_container_store`).
+/// Specializing a polymorphic container store like `Vec<T>.push` at `T = str` must not synthesize
+/// an undeclared `connect(value, self)` against its generic `outcomes` (issues/0379).
+fn caller_params_share_generic_store_tparam(
+    fcu: &fcu::Fcu,
+    caller_decl: DeclId,
+    dst_slot: u32,
+    src_slot: u32,
+) -> bool {
+    use semantic_pool::TermData;
+    let Some(sig_data) = fcu.decls.sigs.get(caller_decl.0) else {
+        return false;
+    };
+    let mut cur = sig_data.sig;
+    let caller_params = loop {
+        match fcu.pool.view(cur) {
+            TermData::Function { params, .. } => break Some(params),
+            TermData::PureFunction(inner)
+            | TermData::UnsafeFunction(inner)
+            | TermData::ComptimeFunction(inner)
+            | TermData::AbiFunction { inner, .. }
+            | TermData::NormalFormFunction { inner, .. } => cur = inner,
+            _ => break None,
+        }
+    };
+    let Some(params) = caller_params else {
+        return false;
+    };
+    let pvec: SmallVec<[semantic_pool::ParamSpec; 8]> = params.into_iter().collect();
+    let (Some(dp), Some(sp)) = (pvec.get(dst_slot as usize), pvec.get(src_slot as usize)) else {
+        return false;
+    };
+    let dst_ty = match fcu.pool.view(dp.ty) {
+        TermData::Pointer(inner) => inner,
+        _ => dp.ty,
+    };
+    let mut dst_tps: SmallVec<[TermId; 4]> = SmallVec::new();
+    let mut src_tps: SmallVec<[TermId; 4]> = SmallVec::new();
+    collect_all_type_params(fcu, dst_ty, 0, &mut dst_tps);
+    collect_value_type_params(fcu, sp.ty, 0, &mut src_tps);
+    dst_tps.iter().any(|tp| src_tps.contains(tp))
 }
 
 fn classify_container_store(

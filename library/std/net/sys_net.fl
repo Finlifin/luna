@@ -403,7 +403,7 @@ const WSA_EINTR: i32 = 10004;
 static wsa_init_state: AtomicU32 = static_atomic_u32(0u32);
 
 mod ws2 {
-    ^attrs.abi(.system)
+    ^attrs.abi(.c)
     pub struct WinPollFd {
         fd: usize,
         events: i16,
