@@ -1,0 +1,338 @@
+{-
+    A conditional footprint is evaluated on entry, not against the memory
+    graph at a later store. Only immutable scalar arguments and literal
+    values can identify an entry observation here. Dereferences, calls and
+    mutable locals provide no persistent evidence.
+-}
+use cfg.Cfg;
+use luna_body_ir.{BodyExprView, BodyIr, ExprId, LocalIdx, RawOp}
+use luna_pool.TermId;
+use passes.VerifyErr;
+use places.{Fact, Place}
+use std.prelude.*;
+
+enum Operand {
+    param(LocalIdx),
+    literal(i128),
+}
+
+derive Clone, Copy, Eq for Operand;
+
+fn operand(body: *BodyIr<>, id: ExprId) -> ?Operand {
+    let v = BodyExprView<.body = body> { id: id }
+    v match {
+        .constant(.boolean(b)) => .literal(b.select(1i128, 0i128)),
+        .constant(.signed(n)) => .literal(n.as(i128)),
+        .constant(.unsigned(n)) => .literal(n.as(i128)),
+        .local_read(slot) => {
+            return null while slot.index() >= body.locals_slice().len();
+            let row = body.locals_slice()[slot.index()].*;
+            return null while not row.is_param or row.is_mutable;
+            .param(slot)
+        },
+        _ => null,
+    }
+}
+
+-- Bits 0, 1 and 2 denote the possible orderings <, == and >.
+struct Predicate {
+    left: Operand,
+    right: Operand,
+    allowed: u8,
+}
+
+derive Clone, Copy for Predicate;
+
+impl Predicate {
+    fn negate(self) -> Self = Self { left: self.left, right: self.right, allowed: 7u8 - self.allowed }
+
+    fn evidence(self, other: Self) -> u8 {
+        return other.allowed while self.left == other.left and self.right == other.right;
+        return 7u8 while self.left != other.right or self.right != other.left;
+        let mask = other.allowed;
+        builtin.math.bit_and(mask, 1u8) * 4u8 + builtin.math.bit_and(mask, 2u8) + mask / 4u8
+    }
+
+    fn known(self, facts: Slice<Predicate>) -> ?bool {
+        var possible = 7u8;
+        if self.left == self.right {
+            possible = 2u8;
+        } else if self.left is .literal(x) and self.right is .literal(y) do {
+            possible = (x < y).select(1u8, 4u8);
+        }
+        for i in 0usize..facts.len() {
+            possible = builtin.math.bit_and(possible, self.evidence(facts[i].*));
+        }
+        return null while possible == 0u8;
+        let overlap = builtin.math.bit_and(possible, self.allowed);
+        return true while overlap == possible;
+        return false while overlap == 0u8;
+        null
+    }
+}
+
+fn relation(body: *BodyIr<>, id: ExprId, depth: u32) -> ?Predicate {
+    return null while depth >= 64u32 or body.ty_of(id)?.core != TermId.TY_BOOL;
+    let v = BodyExprView<.body = body> { id: id }
+    if v is .arithmetic(.unary { op, value }) do {
+        return null while op != RawOp.NOT;
+        return relation(body, value, depth + 1u32)?.negate();
+    }
+    if v is .arithmetic(.binary { op, left, right }) do {
+        -- Floating comparisons are unordered in the presence of NaNs.
+        let bits = when {
+            op == RawOp.INT_LT => 1u8,
+            op == RawOp.INT_EQ => 2u8,
+            op == RawOp.INT_LE => 3u8,
+            op == RawOp.INT_GT => 4u8,
+            op == RawOp.INT_NE => 5u8,
+            op == RawOp.INT_GE => 6u8,
+            op == RawOp.SCALAR_EQ and body.ty_of(left)?.core == TermId.TY_BOOL and body.ty_of(right)?.core == TermId.TY_BOOL => 2u8,
+            else => return null,
+        }
+        return Predicate { left: operand(body, left)?, right: operand(body, right)?, allowed: bits }
+    }
+    Predicate { left: operand(body, id)?, right: .literal(1i128), allowed: 2u8 }
+}
+
+fn assume(body: *BodyIr<>, id: ExprId, yes: bool, facts: *Vec<Predicate>, depth: u32) -> !VerifyErr void {
+    return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 64u32 or facts.len() >= 65536usize;
+    let v = BodyExprView<.body = body> { id: id }
+    if v is .arithmetic(.binary { op, left, right }) do {
+        if (op == RawOp.AND and yes) or (op == RawOp.OR and not yes) {
+            assume(body, left, yes, facts, depth + 1u32)!;
+            return assume(body, right, yes, facts, depth + 1u32);
+        }
+    }
+    if relation(body, id, 0u32) is proposition? do {
+        facts.push(if yes { proposition } else { proposition.negate() });
+    }
+}
+
+fn truth(body: *BodyIr<>, id: ExprId, facts: Slice<Predicate>, depth: u32) -> ?bool {
+    return null while depth >= 64u32;
+    let v = BodyExprView<.body = body> { id: id }
+    if v is .arithmetic(.binary { op, left, right }) do {
+        if op == RawOp.AND or op == RawOp.OR {
+            let decisive = op == RawOp.OR;
+            let a = truth(body, left, facts, depth + 1u32);
+            return decisive while a == decisive;
+            let b = truth(body, right, facts, depth + 1u32);
+            return decisive while b == decisive;
+            return null while a.is_none() or b.is_none();
+            return not decisive;
+        }
+    }
+    relation(body, id, depth)?.known(facts)
+}
+
+struct Entry {
+    facts: Vec<Predicate> = Vec<Predicate>.new(),
+}
+
+impl Entry {
+    fn new(body: *BodyIr<>) -> !VerifyErr Self {
+        var entry = Self {}
+        let pre = body.contracts.requires_exprs.*;
+        for i in 0usize..pre.len_usize() {
+            assume(body, contracts.extra_expr(body, pre, i)!, true, entry.ref.facts, 0u32)!;
+        }
+        entry
+    }
+
+    fn at_site(*self, body: *BodyIr<>, graph: *Cfg, id: ExprId) -> !VerifyErr void {
+        var child = id;
+        while graph.parent(child) is parent? do {
+            let v = BodyExprView<.body = body> { id: parent }
+            if v is .control_flow(.branch { condition, yes, no }) do {
+                if child == yes or no == child {
+                    assume(body, condition, child == yes, self.facts, 0u32)!;
+                }
+            }
+            child = parent;
+        }
+    }
+
+    fn append(*self, body: *BodyIr<>, id: ExprId, out: *Vec<Fact>, depth: u32, .implementation: bool = false) -> !VerifyErr void {
+        let mark = self.facts.len();
+        let start = out.len();
+        var restrict = false;
+        var cursor = id;
+        var level = depth;
+        while true {
+            return error VerifyErr.MemoryBudgetExceeded(cursor) while level >= 128u32;
+            let v = BodyExprView<.body = body> { id: cursor }
+            let .control_flow(.branch { condition, yes, no }) = v else {
+                alternative(body, cursor, out, level, start, restrict)!;
+                break;
+            }
+            level += 1u32;
+            let selected = truth(body, condition, self.facts.as_slice(), 0u32);
+            if selected != false {
+                alternative(body, yes, out, level, start, restrict)!;
+                restrict = implementation;
+            }
+            break while selected == true;
+
+            -- Every subsequent case, including else, is reached only
+            -- under the complement of every earlier condition.
+            assume(body, condition, false, self.facts, 0u32)!;
+            cursor = no.ok_or(VerifyErr.CfgMalformed)!;
+        }
+        self.facts.truncate(mark);
+    }
+}
+
+fn collect(body: *BodyIr<>, id: ExprId, out: *Vec<Fact>, depth: u32) -> !VerifyErr void {
+    var entry = Entry.new(body)!;
+    entry.ref.append(body, id, out, depth)
+}
+
+fn intersection(a: Place, b: Place) -> ?Place {
+    return b while a.covers(b);
+    return a while b.covers(a);
+    null
+}
+
+-- A caller must account for every possible effect. To allow an operation
+-- in the implementation we must prove that every applicable case permits it.
+fn alternative(body: *BodyIr<>, id: ExprId, out: *Vec<Fact>, depth: u32, start: usize, restrict: bool) -> !VerifyErr void {
+    return contracts.collect(body, id, out, depth, false) while not restrict;
+    var other = Vec<Fact>.new();
+    contracts.collect(body, id, other.ref, depth, false)!;
+    var common = Vec<Fact>.new();
+    return error VerifyErr.MemoryBudgetExceeded(id) while (out.len() - start) * other.len() > 65536usize;
+    for i in start..out.len() {
+        let x = out.get(i).unwrap();
+        for j in 0usize..other.len() {
+            let y = other.get(j).unwrap();
+            continue while x.action != y.action;
+            let source? = intersection(x.place, y.place) else { continue; }
+            let target? = intersection(x.target, y.target) else { continue; }
+            let shared = Fact { action: x.action, place: source, target: target }
+            if not shared.permits(common.as_slice()) {
+                common.push(shared);
+            }
+        }
+    }
+    out.truncate(start);
+    out.extend_from_slice(common.as_slice());
+}
+
+-- Keep the published obligations intact for interface conformance. The
+-- temporary bounds also apply to implicit cleanup at the current CFG site.
+struct Bounds {
+    active: bool = false,
+    original: Vec<Fact> = Vec<Fact>.new(),
+    entry: Entry = Entry {},
+}
+
+impl Bounds {
+    fn prepare(*self, body: *BodyIr<>, declared: Slice<Fact>) -> !VerifyErr void {
+        let list = body.contracts.outcomes_exprs.*;
+        for i in 0usize..list.len_usize() {
+            let id = contracts.extra_expr(body, list, i)!;
+            continue while body.op_of(id) != RawOp.IF;
+            self.entry.* = Entry.new(body)!;
+            self.original.extend_from_slice(declared);
+            self.active.* = true;
+            break;
+        }
+    }
+
+    fn install(*self, body: *BodyIr<>, graph: *Cfg, site: ExprId, out: *Vec<Fact>) -> !VerifyErr void {
+        return while not self.active.*;
+        let mark = self.entry.facts.len();
+        self.entry.at_site(body, graph, site)!;
+        out.clear();
+        for i in 0usize..self.original.len() {
+            let fact = self.original.get(i).unwrap();
+            if fact.action matches .separated or .returned {
+                out.push(fact);
+            }
+        }
+        let list = body.contracts.outcomes_exprs.*;
+        for i in 0usize..list.len_usize() {
+            let id = contracts.extra_expr(body, list, i)!;
+            self.entry.append(body, id, out, 0u32, .implementation = true)!;
+        }
+        self.entry.facts.truncate(mark);
+    }
+
+    fn restore(*self, out: *Vec<Fact>) {
+        return while not self.active.*;
+        out.clear();
+        out.extend_from_slice(self.original.as_slice());
+    }
+}
+
+use luna_base.TargetSpec;
+use luna_body_ir.{BodyContracts, BodyIrBuilder, BodyOperand, pack2}
+use luna_fcu.Fcu;
+use luna_pool.{RawTermTag, TypeRef}
+use passes.CleanupSite;
+
+fn conditional_write(when_true: ?bool, required: ?bool) -> !VerifyErr void {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let decl = fc.ref.decls.add();
+    var b = BodyIrBuilder<>.new(decl);
+    let ptr = TypeRef.pure_core(fc.ref.pool.alloc_term(RawTermTag.POINTER, TermId.TY_U32.raw_u32()));
+    let bit = TypeRef.pure_core(TermId.TY_BOOL);
+    let effects = TypeRef.pure_core(TermId.TY_MEMORY_EFFECT);
+    let void_ty = TypeRef.pure_core(TermId.TY_UNIT);
+    let p = b.push_local(memory_tests.param(ptr)).unwrap();
+    let flag = b.push_local(memory_tests.param(bit)).unwrap();
+    let source = b.local_read(p).unwrap();
+    let cell = b.push_expr(RawOp.MEM_REF_CELL_VIEW, pack2(source.raw_u32(), u32.MAX), TypeRef.pure_core(TermId.TY_MEMORY_VIEW));
+    let args = [BodyOperand.expr(cell), .word(u32.MAX)];
+    let read_op = b.packet_expr(RawOp.MEM_EFFECT_ATOMIC, .word(0u32), args.as_slice(), effects).unwrap();
+    let write_op = b.packet_expr(RawOp.MEM_EFFECT_ATOMIC, .word(1u32), args.as_slice(), effects).unwrap();
+    let kill_op = b.packet_expr(RawOp.MEM_EFFECT_ATOMIC, .word(2u32), args.as_slice(), effects).unwrap();
+    let early = b.local_read(flag).unwrap();
+    let other = b.local_read(flag).unwrap();
+    let late = b.push_expr(RawOp.NOT, other.raw_u32().as(u64), bit);
+    let tail = [BodyOperand.expr(read_op), .expr(kill_op)];
+    let rest = b.packet_expr(RawOp.IF, .expr(late), tail.as_slice(), effects).unwrap();
+    let pair = [BodyOperand.expr(write_op), .expr(rest)];
+    let cases = [b.packet_expr(RawOp.IF, .expr(early), pair.as_slice(), effects).unwrap()];
+    var contract = BodyContracts.EMPTY;
+    contract.outcomes_exprs = b.push_exprs(cases.as_slice()).unwrap();
+    if required is yes? do {
+        let x = b.local_read(flag).unwrap();
+        let pre = [if yes { x } else { b.push_expr(RawOp.NOT, x.raw_u32().as(u64), bit) }];
+        contract.requires_exprs = b.push_exprs(pre.as_slice()).unwrap();
+    }
+    b.set_contracts(contract).unwrap();
+    let arg = b.local_read(flag).unwrap();
+    let location = b.local_read(p).unwrap();
+    let n = b.push_expr(RawOp.LIT_U64, 7u64, TypeRef.pure_core(TermId.TY_U32));
+    let store = b.push_expr(RawOp.WRITE_PTR, pack2(location.raw_u32(), n.raw_u32()), void_ty);
+    let root = if when_true is yes? do {
+        let other_arm = b.push_expr(RawOp.UNIT, 0u64, void_ty);
+        let branches = [BodyOperand.expr(yes.select(store, other_arm)), BodyOperand.expr(yes.select(other_arm, store))];
+        b.packet_expr(RawOp.IF, .expr(arg), branches.as_slice(), void_ty).unwrap()
+    } else {
+        store
+    }
+    let body = b.finish(root).unwrap();
+    let published = contracts.declared(body.ref)!;
+    var writes = false;
+    var reads = false;
+    for f in published {
+        std.panic.assert(f.action != .kill);
+        writes = writes or f.action == .write;
+        reads = reads or f.action == .read;
+    }
+    std.panic.assert_eq(writes, required != false);
+    std.panic.assert_eq(reads, required != true);
+    let graph = cfg.build_cfg(body.ref)!;
+    let _ = memory_effects.verify_memory_effects(fc.ref, body.ref, graph.ref, Slice<CleanupSite>.empty())!;
+}
+
+test entry_guards_constrain_operations_and_preserve_first_match {
+    conditional_write(true, null).unwrap();
+    std.panic.assert(conditional_write(false, null) matches error VerifyErr.FootprintExceeded(_));
+    std.panic.assert(conditional_write(null, null) matches error VerifyErr.FootprintExceeded(_));
+    conditional_write(null, true).unwrap();
+    std.panic.assert(conditional_write(null, false) matches error VerifyErr.FootprintExceeded(_));
+}

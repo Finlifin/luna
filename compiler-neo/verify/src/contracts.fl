@@ -97,6 +97,7 @@ fn collect(body: *BodyIr<>, id: ExprId, out: *Vec<Fact>, depth: u32, requirement
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32;
     let v = BodyExprView<.body = body> { id: id }
     v match {
+        .control_flow(.branch { ... }) if not requirement => outcome_cases.collect(body, id, out, depth)!,
         .spec_op(.atomic_effect { kind, view, target }) if not requirement => {
             action(body, id, Action.decode(kind.as(u32)).ok_or(VerifyErr.CfgMalformed)!, view, target, out)!;
         },

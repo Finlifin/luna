@@ -1,0 +1,67 @@
+{-
+    A case list is a decision in the specification region. Keep the
+    conditions in source order and build the nested branches in postorder.
+    The runtime CFG never executes these instructions.
+-}
+use exprs.Expressions;
+use luna_body_ir.{BodyExprView, ExprId, RawOp}
+use luna_fcu.Fcu;
+use luna_hir.HirNodeId;
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+fn lower(state: *Expressions<fc, OwnerPhase>, clause: HirNodeId) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
+    let h = state.input.*.hir;
+    let count = state.node(clause).children.len_usize();
+    var cases = Vec<Tuple<HirNodeId, ExprId, ExprId>>.new();
+    var fallback: ?ExprId = null;
+    for i in 0usize..count {
+        let id = h.child(clause, i).ok_or(ElabErr.InvalidExpression)!;
+        let row = state.node(id);
+        return error ElabErr.InvalidExpression while not (row.element matches .clause(.outcome_case));
+        state.site.* = id;
+        if row.children.len == 1u32 {
+            return error ElabErr.InvalidExpression while i + 1usize != count;
+            fallback = infra_contracts.effect_word(state, state.child(row, 0usize)!, 0u32)!;
+            continue;
+        }
+        return error ElabErr.InvalidExpression while row.children.len != 2u32;
+        let guard = infra_contracts.predicate_view(state, state.child(row, 0usize)!, 0u32)!;
+        let action = infra_contracts.effect_word(state, state.child(row, 1usize)!, 0u32)!;
+        cases.push((id, guard, action));
+    }
+    var selected = if fallback is last? do {
+        last
+    } else {
+        -- Falling through a list without else grants no additional effect.
+        infra_contracts.atomic_effect(state, clause, 6u32, u32.MAX, u32.MAX)!
+    }
+    while cases.pop() is item? do {
+        let (id, guard, action) = item;
+        selected = state.branch(state.node(id), guard, action, selected)!;
+    }
+    selected
+}
+
+test outcome_case_conditions_stay_in_the_contract_region {
+    var code = 0u16;
+    let source =
+        "fn touch(p:*u32, flag:bool) where outcomes "
+        "case:early flag => read(p), case:late not flag => write(p), case else => system() {}";
+    let body = expr_tests.program(source, code.ref)! {
+        err => std.panic.panic("case list {} {}", code, err'tag_name),
+    }
+    let range = body.contracts.outcomes_exprs;
+    std.panic.assert_eq(range.len, 1u32);
+    let root = ExprId.new(body.extra_slice()[range.start_usize()].*).unwrap();
+    std.panic.assert(body.root != root);
+    let view = BodyExprView<.body = body.ref> { id: root }
+    let .control_flow(.branch { condition, yes, no: next? }) = view else { std.panic.panic("first guard"); }
+    std.panic.assert_eq(body.op_of(condition), RawOp.LOCAL_READ);
+    std.panic.assert_eq(body.op_of(yes), RawOp.MEM_EFFECT_ATOMIC);
+    let tail = BodyExprView<.body = body.ref> { id: next }
+    let .control_flow(.branch { condition: late, yes: _, no: otherwise? }) = tail else { std.panic.panic("second guard"); }
+    std.panic.assert_eq(body.op_of(late), RawOp.NOT);
+    std.panic.assert_eq(body.op_of(otherwise), RawOp.MEM_EFFECT_ATOMIC);
+    std.panic.assert(expr_tests.program("fn bad(n:u32) where outcomes case n => system(), case else => empty_effect() {}", code.ref) matches error _);
+}

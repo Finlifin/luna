@@ -541,6 +541,13 @@ fn lower(state: *Expressions<fc, OwnerPhase>, owner: HirOwnerRecord) -> !ElabErr
         let n = h.node(child).unwrap();
         let .clause(role) = n.element else { continue; }
         continue while not (role matches .requires_clause or .ensures_clause or .outcomes_clause);
+        if role == .outcomes_clause and n.children.len != 0u32 {
+            let first = h.child(child, 0usize).unwrap();
+            if h.element(first) matches .clause(.outcome_case)? {
+                effects.push(outcome_cases.lower(state, child)!);
+                continue;
+            }
+        }
         for j in 0usize..n.children.len_usize() {
             let item = h.child(child, j).unwrap();
             if role == .outcomes_clause {

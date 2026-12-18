@@ -585,6 +585,10 @@ fn run_region(
     let body = ctx.body.*;
     let fc = ctx.fc.*;
     let count = body.expr_count();
+    var bounds = outcome_cases.Bounds {}
+    if region.closure.is_none() {
+        bounds.ref.prepare(body, ctx.output.resources.obligations.as_slice())!;
+    }
     let entry = region.entry.index();
     let budget = 64usize * count + 1024usize;
     var visits = 0usize;
@@ -595,6 +599,7 @@ fn run_region(
         visits += 1usize;
         return error VerifyErr.MemoryBudgetExceeded(id) while visits > budget;
         var state = table.take_state(i)!;
+        bounds.ref.install(body, cfg, id, ctx.output.resources.obligations)!;
         ctx.step(state.ref, id, cfg)!;
         var cleanup = table.first.get(i).unwrap();
         while cleanup is j? do {
@@ -608,6 +613,7 @@ fn run_region(
         }
         table.dispatch(work, cfg.outgoing(id), state);
     }
+    bounds.ref.restore(ctx.output.resources.obligations);
 }
 
 fn analyze(
