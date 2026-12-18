@@ -169,6 +169,12 @@ fn controls(body: *BodyIr<>, graph: *Cfg, scalar: *ScalarFlow, behavior: *Behavi
                 flags.no_trap_or_unwind = false;
             },
 
+            -- Memory analysis has recorded the read and checked its shape.
+            -- The unsafe context obligation is independent of purity.
+            .call(.intrinsic { checked_op, ... })
+                if checked_op == luna_body_ir.IntrinsicOperation.mem_representation_byte.code() => {
+                flags.no_trap_or_unwind = false;
+            },
             .call(.dyn_call { ... }) => flags.has_dynamic_call = true,
             .call(.intrinsic { ... }) => {
                 flags.no_sync = false;

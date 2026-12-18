@@ -404,6 +404,18 @@ impl Analysis {
                 self.effects(graph, handlers, computation, id)!;
             },
 
+            .call(.intrinsic { inputs, checked_op, ... })
+                if checked_op == luna_body_ir.IntrinsicOperation.mem_representation_byte.code() => {
+                return error VerifyErr.CfgMalformed while inputs.len_usize() != 2usize;
+                let base = extra_expr(body, inputs, 0usize)!;
+                let offset = extra_expr(body, inputs, 1usize)!;
+                let t = body.ty_of(base).ok_or(VerifyErr.CfgMalformed)!;
+                return error VerifyErr.CfgMalformed while self.fc.*.pool.tag_of(t.core)
+                    != RawTermTag.pointer
+                    or body.ty_of(offset) != luna_pool.TypeRef.pure_core(TermId.ty_usize)
+                    or body.ty_of(id) != luna_pool.TypeRef.pure_core(TermId.ty_u8);
+                self.pointers(graph, id, base, null, false)!;
+            },
             .call(.intrinsic { inputs, ... }) => self.intrinsic(graph, id, inputs)!,
             .call(.dyn_cast { value, env_args, by_pointer, ... }) => {
                 graph.transfer(.register(value), reg, id)!;

@@ -363,6 +363,36 @@ test stack_origins_opaque_aggregate {
     std.panic.assert(branch_escape(4u32) matches error VerifyErr.StackEscape(_));
 }
 
+fn representation_access(index_type: TermId) -> !VerifyErr u8 {
+    let fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let owner = fc.ref.decls.add();
+    var b = BodyIrBuilder<>.new(owner);
+    let ptr = TypeRef.pure_core(fc.ref.pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32()));
+    let p = b.push_local(param(ptr)).unwrap();
+    let base = b.local_read(p).unwrap();
+    let offset = b.push_expr(RawOp.lit_u64, 0u64, TypeRef.pure_core(index_type));
+    let packet = [BodyOperand.decl(owner), .word(1u32), .word(2u32), .expr(base), .expr(offset)];
+    let op = luna_body_ir.IntrinsicOperation.mem_representation_byte;
+    let read =
+        b
+            .packet_expr(
+                RawOp.intrinsic_op,
+                .word(op.code()),
+                packet.as_slice(),
+                TypeRef.pure_core(TermId.ty_u8),
+            )
+            .unwrap();
+    let body = b.finish(read).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    let facts = verify_memory_effects(fc.ref, body.ref, graph.ref, Slice<CleanupSite>.empty())!;
+    facts.ref.memory_kind()
+}
+
+test representation_reads_are_observations_of_the_pointer_input {
+    std.panic.assert_eq(representation_access(TermId.ty_usize).unwrap(), 1u8);
+    std.panic.assert(representation_access(TermId.ty_bool) matches error VerifyErr.CfgMalformed);
+}
+
 test memory_intrinsics_cannot_write_readonly_storage {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let owner = fc.decls.add();
