@@ -188,8 +188,9 @@ where
 
     fn observe(*self, query: Query, cand: Candidate, rank: *Ranking, depth: u32) -> !TrialErr void {
         let entry = cand.entry;
-        return while entry.args.len_usize() != query.args.len();
-        let shape = self.precision(entry)!;
+        let count = cand.assumed.unwrap_or(entry.args).len_usize();
+        return while count != query.args.len();
+        let shape = if cand.assumed.is_some() { Shape {} } else { self.precision(entry)! }
         return error TrialErr.Budget while shape.slots > self.fuel.*;
         let mark = self.inf.*.checkpoint();
         let scope = self.ptc.*.checkpoint();

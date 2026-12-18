@@ -44,10 +44,18 @@ pub struct CallerAssumption {
 
 derive Clone, Copy, Eq, Debug for CallerAssumption;
 
+struct Assumed {
+    fact: CallerAssumption,
+    arguments: ExtraSlice,
+}
+
+derive Clone, Copy for Assumed;
+
 pub struct OverlayMark {
     pub local_len: usize,
     pub mounted_len: usize,
     pub assumption_len: usize,
+    pub argument_len: usize,
     pub binding_len: usize,
 }
 
@@ -63,7 +71,8 @@ where
     bindings: Vec<Registration, .A = A, .allocator = allocator>,
     local_impls: Vec<LocalImplEntry, .A = A, .allocator = allocator>,
     mounted_named: Vec<DeclId, .A = A, .allocator = allocator>,
-    assumptions: Vec<CallerAssumption, .A = A, .allocator = allocator>,
+    assumptions: Vec<Assumed, .A = A, .allocator = allocator>,
+    arguments: Vec<TypeRef, .A = A, .allocator = allocator>,
 }
 
 impl ImplOverlay<.A = A, .allocator = alloc>
@@ -77,7 +86,8 @@ where
             bindings: Vec<Registration, .A = A, .allocator = alloc>.new(),
             local_impls: Vec<LocalImplEntry, .A = A, .allocator = alloc>.new(),
             mounted_named: Vec<DeclId, .A = A, .allocator = alloc>.new(),
-            assumptions: Vec<CallerAssumption, .A = A, .allocator = alloc>.new(),
+            assumptions: Vec<Assumed, .A = A, .allocator = alloc>.new(),
+            arguments: Vec<TypeRef, .A = A, .allocator = alloc>.new(),
         }
     }
 
@@ -91,12 +101,13 @@ where
             local_len: self.local_impls.len(),
             mounted_len: self.mounted_named.len(),
             assumption_len: self.assumptions.len(),
+            argument_len: self.arguments.len(),
             binding_len: self.bindings.len(),
         }
     }
 
     pub spec fn state_view(*self) -> MemoryView {
-        union_view(self.bindings.buffer(), self.local_impls.buffer(), self.mounted_named.buffer(), self.assumptions.buffer())
+        union_view(self.bindings.buffer(), self.local_impls.buffer(), self.mounted_named.buffer(), self.assumptions.buffer(), self.arguments.buffer())
     }
 
     pub fn rollback(*self, mark: OverlayMark)
@@ -107,6 +118,7 @@ where
         self.local_impls.truncate(mark.local_len);
         self.mounted_named.truncate(mark.mounted_len);
         self.assumptions.truncate(mark.assumption_len);
+        self.arguments.truncate(mark.argument_len);
     }
 
     pub fn local_count(*self) -> usize = self.local_impls.len();
@@ -129,12 +141,22 @@ where
         self.mounted_named.push(value)
     }
 
-    pub fn push_assumption(*self, value: CallerAssumption) -> !DecideAllocErr(alloc) void
+    -- Keep the rigid argument vector under the same lexical mark as
+    -- its evidence. Candidate probes have separate, shorter PTC scopes.
+    pub fn push_assumption(*self, value: CallerAssumption, .args: Slice<TypeRef> = Slice<TypeRef>.empty()) -> !DecideAllocErr(alloc) void
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.state_view(), .heap) and system(),
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(args, .heap)
+                and write(.heap)
+                and kill(self.state_view(), .heap)
+                and system(),
     {
-        self.assumptions.push(value)
+        let range = ExtraSlice.new(self.arguments.len().as(u32), args.len().as(u32)).unwrap();
+        self.assumptions.reserve(1usize)!;
+        self.arguments.reserve(args.len())!;
+        self.arguments.extend_from_slice(args)!;
+        self.assumptions.push(Assumed { fact: value, arguments: range })
     }
 
     pub fn register(*self, key: Protocol, decl: DeclId) -> !DecideAllocErr(alloc) void
@@ -197,11 +219,13 @@ where
             }
         }
         for i in 0usize..self.assumption_count() {
-            let a = self.assumptions.get(i).unwrap();
+            let assumption = self.assumptions.get(i).unwrap();
+            let a = assumption.fact;
             continue while a.trait_decl != id;
             let decl? = DeclId.new(a.assumption_id) else { return error FlimgErr.InvalidHandle; }
             let header = a.header.unwrap_or(ImplEntry { impl_decl: decl, trait_decl: id, subject: a.subject.core, phase: phase_of(a.phase) });
-            output.push(Candidate { entry: header, kind: .caller_assumption(a.assumption_id), env: a.subject.env, layer: 2u8 });
+            let rigid = if a.header.is_some() { null } else { assumption.arguments }
+            output.push(Candidate { entry: header, kind: .caller_assumption(a.assumption_id), env: a.subject.env, layer: 2u8, assumed: rigid });
         }
         for j in 0usize..=fcu.mounted_image_count() {
             let source = lane(j);
@@ -231,6 +255,7 @@ struct Candidate {
     env: RuntimeEnvId,
     layer: u8,
     track: ?DeclId = null,
+    assumed: ?ExtraSlice = null,
 }
 
 derive Clone, Copy for Candidate;

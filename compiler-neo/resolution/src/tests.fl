@@ -172,3 +172,38 @@ test complementary_phases_are_one_relation {
     std.panic.assert_eq(witness(r), id(8u32));
     std.panic.assert_eq(witness(c), id(9u32));
 }
+
+test applied_assumptions_keep_caller_binders_rigid_and_rollback_arguments {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let sub = ty(unit.ref.pool.try_bound(0u32, 0u32, 0u32).unwrap());
+    let other = ty(unit.ref.pool.try_bound(0u32, 1u32, 0u32).unwrap());
+    let iface = id(8u32);
+    let args = [other];
+    let wrong = [ty(TermId.TY_U8)];
+    var pt = PerThread<unit.ref>.new(0u8);
+    var inf = InferenceArena<>.new();
+    var overlay = ImplOverlay<>.new();
+    var ptc = PtcSolver<>.new();
+    let begin = overlay.checkpoint();
+    overlay
+        .push_assumption(CallerAssumption { assumption_id: 9u32, trait_decl: iface, subject: sub, phase: .runtime_phase }, .args = args.as_slice());
+    let result = select_trait_impl(pt.ref, sub, iface, args.as_slice(), .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+    let .selected(w) = result else { std.panic.panic("applied assumption"); }
+    std.panic.assert(w.kind matches .caller_assumption(9u32));
+    std
+        .panic
+        .assert(select_trait_impl(pt.ref, other, iface, args.as_slice(), .runtime_phase, overlay.ref, inf.ref, ptc.ref) matches .no_matching_impl);
+    std
+        .panic
+        .assert(select_trait_impl(pt.ref, sub, iface, wrong.as_slice(), .runtime_phase, overlay.ref, inf.ref, ptc.ref) matches .no_matching_impl);
+    let facts = ptc.checkpoint();
+    ptc.assume(.ty_eq(other.core, TermId.TY_U8));
+    std.panic.assert(select_trait_impl(pt.ref, sub, iface, wrong.as_slice(), .runtime_phase, overlay.ref, inf.ref, ptc.ref) matches .selected(_));
+    ptc.rollback(facts);
+    std
+        .panic
+        .assert(select_trait_impl(pt.ref, sub, iface, wrong.as_slice(), .runtime_phase, overlay.ref, inf.ref, ptc.ref) matches .no_matching_impl);
+    overlay.rollback(begin);
+    std.panic.assert_eq(overlay.checkpoint().argument_len, 0usize);
+    std.panic.assert(select_trait_impl(pt.ref, sub, iface, args.as_slice(), .runtime_phase, overlay.ref, inf.ref, ptc.ref) matches .no_matching_impl);
+}

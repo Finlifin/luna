@@ -1093,3 +1093,23 @@ test predicate_expansion_never_discards_statements_or_effects {
     std.panic.assert_eq(count, 2u32);
     std.panic.assert_eq(builder.freeze().len(), 0usize);
 }
+
+test caller_evidence_for_an_applied_trait_dispatches_the_declared_method {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "trait Pair where .Rhs: Type = Self { fn pair(self,other:Rhs) -> bool; } fn run(x:T,y:T) -> bool where T :- Pair { x.as(Pair).pair(y) }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert_eq(body.witnesses_slice().len(), 1usize);
+    std.panic.assert(body.witnesses_slice()[0usize].kind.* matches .caller_assumption(_));
+    let wrong =
+        expr_tests
+            .program(
+                "trait Pair where .Rhs: Type = Self { fn pair(self,other:Rhs) -> bool; } fn run(x:T,y:U) -> bool where T :- Pair, U { x.as(Pair<.Rhs=U>).pair(y) }",
+                code.ref,
+            );
+    std.panic.assert(wrong matches error _);
+}

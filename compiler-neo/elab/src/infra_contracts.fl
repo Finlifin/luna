@@ -108,12 +108,13 @@ fn provide_trait(
     return while unit.ptc.prove(prop, .pool = fc.pool) matches .proved(_);
     unit.ptc.assume(prop);
 
-    -- A nonempty argument packet is scoped in PTC. It cannot be used as
-    -- an unqualified overlay assumption for a different instantiation.
-    if args.is_empty() {
-        let n = unit.overlay.assumption_count().as(u32);
-        unit.overlay.push_assumption(luna_resolution.CallerAssumption { assumption_id: n, subject: t, trait_decl: iface, phase: phase });
-    }
+    let n = unit.overlay.assumption_count().as(u32);
+    unit
+        .overlay
+        .push_assumption(
+            luna_resolution.CallerAssumption { assumption_id: n, subject: t, trait_decl: iface, phase: phase },
+            .args = actual.as_slice(),
+        );
     let file? = source.for_decl(iface) else { return; }
     var outer = Binder.open(fc, file, iface)!;
     outer.evidence = unit;

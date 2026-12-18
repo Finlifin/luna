@@ -126,6 +126,17 @@ where
 
     fn try_match(*self, q: Query, cand: Candidate, shape: Shape, depth: u32) -> !TrialErr Vec<TypeRef> {
         let e = cand.entry;
+        if cand.assumed is args? do {
+            -- A caller's T is a rigid fact, never a fresh impl binder.
+            -- Equality checks share the existing rollback-aware PTC.
+            self.equivalent(TypeRef.with_env(e.subject, cand.env), q.subject)!;
+            for i in 0usize..args.len_usize() {
+                self.spend()!;
+                let arg = self.world.*.arguments.get(args.start_usize() + i).ok_or(TrialErr.Rejected)!;
+                self.equivalent(arg, q.args[i].*)!;
+            }
+            return Vec<TypeRef>.new();
+        }
         var slots = Vec<?MetaId>.new();
         self.visit(slots.ref, TypeRef.with_env(e.subject, cand.env), q.subject, 0u32, 0u32)!;
         for i in 0usize..q.args.len() {
