@@ -62,6 +62,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         target: ?TypeRef,
         binder: *sigs.Binder,
         id: HirNodeId,
+        recipe: TypeRef,
         depth: u32,
     ) -> !ElabErr void {
         return error ElabErr.BudgetExhausted while depth >= 128u32;
@@ -75,10 +76,15 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 if count == 1usize
                     and node.flags
                         == 0u16 =>
-                self.cover_branches(target, binder, binder.child(id, 0usize)!, depth + 1u32)!,
+                self.cover_branches(target, binder, binder.child(id, 0usize)!, recipe, depth + 1u32)!,
             .if_expr if count == 3usize => {
-                self.cover_branches(target, binder, binder.child(id, 1usize)!, depth + 1u32)!;
-                self.cover_branches(target, binder, binder.child(id, 2usize)!, depth + 1u32)!;
+                let active = self.row_condition(binder, binder.child(id, 0usize)!, recipe);
+                for i in 1usize..3usize {
+                    if active is selected? do {
+                        continue while selected != (i == 1usize);
+                    }
+                    self.cover_branches(target, binder, binder.child(id, i)!, recipe, depth + 1u32)!;
+                }
             },
             .list_expr => {
                 var items = Vec<TermId>.new();
@@ -98,6 +104,14 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
     }
 
+    fn recipe_inputs(*self, recipe: TypeRef) -> !ElabErr Vec<TypeRef> {
+        var actuals = Vec<TypeRef>.new();
+        for i in 4usize..fc.pool.extra_slice(recipe.core).len_usize() {
+            actuals.push(TypeRef.with_env(self.signature_term(recipe.core, i)!, recipe.env));
+        }
+        actuals
+    }
+
     fn cover_recipe(*self, target: ?TypeRef, recipe: TypeRef) -> !ElabErr void {
         return while self.forwards_recipe(target, recipe)!;
         return error ElabErr.TypeMismatch while fc.pool.tag_of(recipe.core) != RawTermTag.comptime_call;
@@ -109,7 +123,9 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             or not owner.modifiers.is_comptime;
         let body = owner.body.ok_or(ElabErr.TypeMismatch)!;
         var binder = sigs.Binder.open(fc, source, decl)!;
-        self.cover_branches(target, binder.ref, body, 0u32)
+        let actuals = self.recipe_inputs(recipe)!;
+        binder.alias_args = actuals.as_slice();
+        self.cover_branches(target, binder.ref, body, recipe, 0u32)
     }
 
     -- Widening into a postponed row needs a lower bound: every
@@ -140,10 +156,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         return false while not owner.modifiers.is_pure or not owner.modifiers.is_comptime;
         let body? = owner.body else { return false; }
         var binder = sigs.Binder.open(fc, source, decl)!;
-        var actuals = Vec<TypeRef>.new();
-        for i in 4usize..fc.pool.extra_slice(recipe.core).len_usize() {
-            actuals.push(TypeRef.with_env(self.signature_term(recipe.core, i)!, recipe.env));
-        }
+        let actuals = self.recipe_inputs(recipe)!;
         binder.alias_args = actuals.as_slice();
         self.guaranteed_in(binder.ref, body, recipe, member, 0u32)
     }
@@ -237,6 +250,12 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let comparison = self.type_comparison(b, id, recipe)?;
         let a = comparison.lhs;
         let c = comparison.rhs;
+
+        -- Decide a closed comparison after substituting the producer's
+        -- arguments. Open identities still need a caller branch proof.
+        if infra_rows.all_closed(fc.pool, [a.core, c.core].as_slice()) {
+            return a == c == comparison.equal;
+        }
         for i in 0usize..self.unit.*.type_tests.len() {
             let fact = self.unit.*.type_tests.get(i).unwrap();
             if (fact.lhs == a and fact.rhs == c) or (fact.rhs == a and fact.lhs == c) {
@@ -982,4 +1001,37 @@ test returned_errors_and_void_success_keep_reachability_out_of_payload_identity 
     let wrong = "fn send(x:T) -> &x !SendErr<bool> void where T { return error SendErr<T>.new(x); }";
     let bad = std.fmt.format("{}{}", defs, wrong);
     std.panic.assert(expr_tests.program(bad.as_str(), code.ref) matches error ElabErr.TypeMismatch);
+}
+
+test source_row_checks_only_proven_quote_branches {
+    var code = 0u16;
+    let defs =
+        "pub const Group: pure comptime fn<T: Type> -> Type = .List'builtin; "
+        "enum RetryErr { Busy, } enum OtherErr { Fatal, } static special:u32 = 1u32; "
+        "static different:u32 = 1u32; struct Key where quote value:lift Type.vars.Any {} "
+        "pure comptime fn choices(quote a:lift Type.vars.Any) -> Group<Type> { "
+        "if Key<a> == Key<special.ref> { [] } else { [RetryErr] } } "
+        "fn next() -> !choices(a) !OtherErr u32 where quote a:lift *u32; ";
+    let good = "fn run() -> !OtherErr u32 { next<special.ref>()! }";
+    let body =
+        expr_tests
+            .program(std.fmt.format("{}{}", defs, good).as_str(), code.ref, .builtin_protocols = true)
+            .unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.error_propagate));
+
+    let bad =
+        [
+            "fn run() -> !OtherErr u32 { next<different.ref>()! }",
+            "fn run() -> !OtherErr u32 where quote x:lift *u32 { next<x>()! }",
+        ];
+    for i in 0usize..bad.as_slice().len() {
+        let result =
+            expr_tests
+                .program(
+                    std.fmt.format("{}{}", defs, bad[i].*).as_str(),
+                    code.ref,
+                    .builtin_protocols = true,
+                );
+        std.panic.assert(result matches error ElabErr.TypeMismatch);
+    }
 }
