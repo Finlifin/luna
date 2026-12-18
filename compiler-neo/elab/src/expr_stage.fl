@@ -83,7 +83,7 @@ fn open_comptime_call(
     body: *BodyIr<>,
     mark: luna_body_ir.BodyMark,
     bindings: *Vec<ExprId>,
-    .quoted_only: bool = false,
+    .selector: bool = false,
 ) -> bool {
     -- Track explicit producer edges. A second, unquoted read of the
     -- same slot still requires a runtime value.
@@ -128,7 +128,8 @@ fn open_comptime_call(
                 }
                 dependent = true;
             },
-            .constant(.function(d)) or .call(.function { decl: d, ... }) if not quoted.is_empty() => {
+            .constant(.function(d)) or .call(.function { decl: d, ... })
+                if selector or not quoted.is_empty() => {
                 let src? = fc.decls.source(d) else { return false; }
                 return false while not src.owner.modifiers.is_comptime;
             },
@@ -138,7 +139,7 @@ fn open_comptime_call(
             _ => {},
         }
     }
-    open_quote or (not quoted_only and dependent)
+    open_quote or dependent
 }
 
 impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {

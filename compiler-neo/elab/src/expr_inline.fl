@@ -69,9 +69,9 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         (self.inline_selector(id)!).ok_or(ElabErr.UnresolvedMandatoryObligation)
     }
 
-    -- A positional quote of a formal runtime identity can only be
-    -- decided at the use site. Never compare its hole to a global as
-    -- if those were two concrete, distinct identities.
+    -- An open comptime argument or quoted runtime identity becomes
+    -- concrete at instantiation. Preserve the checked control flow
+    -- without evaluating the selector against a formal placeholder.
     fn defer_selector(*self, n: HirNode, id: HirNodeId, want: ?TypeRef) -> !ElabErr ExprId {
         let prior = self.checking_inline.*;
         self.checking_inline.* = true;
@@ -89,10 +89,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         self.staging.* = before;
         let expression = checked!;
         var bindings = Vec<ExprId>.new();
-        if
-            expr_stage
-                .open_comptime_call(fc, self.unit.*.body.body, mark, bindings.ref, .quoted_only = true)
-        {
+        if expr_stage.open_comptime_call(fc, self.unit.*.body.body, mark, bindings.ref, .selector = true) {
             self.unit.*.body.rollback(mark);
             return null;
         }
@@ -367,6 +364,48 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         }
         self.emit(n, RawOp.unit, 0u64, ty(TermId.ty_void))
     }
+}
+
+test open_selectors_keep_comptime_parameters_but_reject_runtime_inputs {
+    var code = 0u16;
+    let b =
+        expr_tests
+            .program(
+                "fn choose(comptime flag:bool, x:u32) -> u32 { inline if flag { x } else { 0u32 } }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(b.ref, RawOp.inline_control));
+    let w =
+        expr_tests
+            .program(
+                "fn choose(comptime T:Type) -> ?T { inline when { T == u8 => return 42u8, "
+                "T == u16 => return 44u16, else => return null, } }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(w.ref, RawOp.inline_control));
+    std
+        .panic
+        .assert(
+            expr_tests
+                .program(
+                    "fn choose(comptime flag:bool, y:bool) -> u32 { inline if flag and y { 1u32 } else { 0u32 } }",
+                    code.ref,
+                )
+                matches error _,
+        );
+    std
+        .panic
+        .assert(
+            expr_tests
+                .program(
+                    "fn current() -> bool { true } fn f(comptime flag:bool) -> u32 { "
+                    "inline if flag and current() { 1u32 } else { 0u32 } }",
+                    code.ref,
+                )
+                matches error _,
+        );
 }
 
 test inline_trait_conditions_select_in_the_branch_phase {
