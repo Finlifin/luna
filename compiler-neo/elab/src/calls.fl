@@ -204,8 +204,12 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     -- for a type. The call packet retains the original evaluation order.
     fn positional_signature(*self, sig: TermId, source: UnitInput, args: Slice<Argument>, params: Slice<HirNodeId>, first: usize) -> !ElabErr TermId {
         let decl = source.default_owner;
-        let declared = not params.is_empty() or first != 0usize;
         let owner = if decl is target? do { source.owner(target) } else { null }
+
+        -- A nullary associated function still owns a declaration. Its
+        -- specialized result can mention caller binders, which must not be
+        -- opened as if they were parameters of a first-class callable.
+        let declared = if owner is item? do { item.item_tag matches .fn_def or .fn_decl } else { false }
         var positions = Vec<?TermId>.new();
         var any = false;
         let count = fc.pool.extra_word(sig, 1usize).ok_or(ElabErr.InvalidCall)!.as(usize);
@@ -718,4 +722,16 @@ test dependent_function_values_consume_their_own_binder {
         _ => std.panic.panic("unbound constant call {}", code),
     }
     std.panic.assert(expr_tests.program(bad, code.ref) matches error ElabErr.TypeMismatch);
+}
+
+test nullary_members_keep_the_callers_rigid_type_arguments {
+    var code = 0u16;
+    let source = "trait Make { fn make() -> Self; } fn run() -> T where T :- Make { T.as(Make).make() }";
+    let body = expr_tests.program(source, code.ref).unwrap();
+    std.panic.assert_eq(body.witnesses_slice().len(), 1usize);
+    let mismatch = "trait Make { fn make() -> Self; } fn run() -> U where T :- Make, U { T.as(Make).make() }";
+    std.panic.assert(expr_tests.program(mismatch, code.ref) matches error ElabErr.TypeMismatch);
+    let inherent = "struct Cell where T {} impl Cell<T> where T { fn new() -> Cell<T> { Cell<T> {} } } fn run() -> Cell<T> where T { Cell<T>.new() }";
+    let made = expr_tests.program(inherent, code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(made.ref, RawOp.CALL_SIMPLE));
 }
