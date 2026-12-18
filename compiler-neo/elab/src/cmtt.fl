@@ -517,7 +517,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     );
             }
         }
-        let proof = self.generator(code)!;
+        let proof = self.generator(n, code, mark)!;
         self.unit.*.body.rollback(mark);
         return error ElabErr.TypeMismatch while proof.ty != t.core;
         self.expand(n, proof.ref, actuals.as_slice())
@@ -873,4 +873,30 @@ test inline_probe_recovers_a_gradual_quote_through_immutable_bindings {
             );
     std.panic.assert(wrong.is_err());
     std.panic.assert_eq(diag, diag_codes.E2202.number);
+}
+
+test generators_rehydrate_outer_comptime_bindings_without_copying_runtime_slots {
+    let sources =
+        [
+            "pure comptime fn value() -> u32 {40u32} fn run() -> u32 { const n = value(); "
+            "const code: <|-u32> = do { const next = n + 2u32; '(next) }; ~<code> }",
+            "pure comptime fn value() -> u32 {40u32} comptime fn emit(x:u32) -> <|-u32> { '(x + 2u32) } "
+            "fn run() -> u32 { const n = value(); ~<emit(n)> }",
+        ];
+    var diag = 0u16;
+    for i in 0usize..sources.len() {
+        let body = expr_tests.program(sources[i].*, diag.ref).unwrap();
+        std.panic.assert(not expr_tests.contains(body.ref, RawOp.splice_expr));
+        std.panic.assert(not expr_tests.contains(body.ref, RawOp.quote_expr));
+    }
+    std
+        .panic
+        .assert(
+            expr_tests
+                .program(
+                    "comptime fn emit(x:u32) -> <|-u32> { '(x) } fn run(n:u32) -> u32 { ~<emit(n)> }",
+                    diag.ref,
+                )
+                matches error _,
+        );
 }

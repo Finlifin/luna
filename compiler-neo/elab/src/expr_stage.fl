@@ -221,7 +221,28 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.emit(n, RawOp.comptime_value, term.raw_u32().as(u64), t)
     }
 
-    fn generator(*self, root: ExprId) -> !ElabErr CodeWitness {
+    fn generator(*self, n: HirNode, root: ExprId, mark: luna_body_ir.BodyMark) -> !ElabErr CodeWitness {
+        -- A generator runs in a fresh VM frame. It may read immutable
+        -- values frozen before this quote. Never replay the surrounding
+        -- statements or copy an outer runtime local into the frame.
+        let src = self.unit.*.body.body;
+        var bindings = Vec<ExprId>.new();
+        for i in mark.expr_len..src.expr_count() {
+            let id = ExprId.new(i.as(u32)).unwrap();
+            let view = BodyExprView<.body = src> { id: id }
+            let .local_read(slot) = view else { continue; }
+            continue while slot.index() >= mark.local_len;
+            let local = src.locals_slice()[slot.index()].*;
+            continue while not local.is_comptime or local.is_mutable or local.is_param;
+            let (binding, value)? = local_binding(src, slot, mark.expr_len) else { continue; }
+            let init = BodyExprView<.body = src> { id: value }
+            let .constant(c) = init else { continue; }
+            continue while c matches .present(_) or .pending { ... };
+            if not bindings.contains(binding) {
+                bindings.push(binding);
+            }
+        }
+        let entry = self.finish_steps(n, bindings.as_slice(), root)!;
         var budget = VmBudget.default_budget();
         budget.max_steps = self.unit.*.budgets.steps.*;
         let args = Vec<TermId>.new();
@@ -230,7 +251,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let body = unit.body.body;
         var events = Vec<host.Event>.new();
         let answer =
-            evaluate<fc, pt, unit, body>(root, args.as_slice(), budget.ref, events.ref, self.input.*);
+            evaluate<fc, pt, unit, body>(entry, args.as_slice(), budget.ref, events.ref, self.input.*);
         self.unit.*.budgets.steps.* = budget.max_steps;
         self.record_events(events.ref)!;
         answer! {
@@ -268,7 +289,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let t = self.value_type(code);
         return error ElabErr.TypeMismatch while fc.pool.tag_of(t.core) != RawTermTag.code_pattern;
 
-        let proof = self.generator(code)!;
+        let proof = self.generator(n, code, mark)!;
         self.unit.*.body.rollback(mark);
         return error ElabErr.TypeMismatch while not proof.is_pattern
             or proof.ty != t.core
@@ -349,7 +370,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         value: ExprId,
         mark: luna_body_ir.BodyMark,
     ) -> !ElabErr ExprId {
-        var proof = self.generator(value)!;
+        var proof = self.generator(n, value, mark)!;
         return error ElabErr.TypeMismatch while proof.ty != t.core or t.has_runtime_env();
         let u = self.unit.*;
         var buffer = BodyIrBuilder<>.new(u.owner.*);

@@ -214,7 +214,7 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
         let site = self.call_context(n, ty(self.signature_term(sig, 4usize)!), null)!;
         let actuals = [caller, target, site];
         let code = self.protocol_apply(n, call, member, actuals.as_slice())!;
-        let proof = self.generator(code)! {
+        let proof = self.generator(n, code, mark)! {
             err =>
                 return error self
                     .reject(
