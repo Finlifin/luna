@@ -59,6 +59,42 @@ where
     }
 }
 
+-- Adjacency is a left-associated syntax tree. Decode each token in its
+-- own escape context and publish only the complete value. An explicit
+-- stack also handles generated inputs with very long chains.
+fn joined_key(fc: *Fcu<>, input: UnitInput, root: HirNode) -> !ElabErr luna_base.SymId {
+    let hir = input.hir;
+    var text = String<>.new();
+    var pending = Vec<HirNodeId>.new();
+    var current = root;
+    while true {
+        let .expr(e) = current.element else { return error ElabErr.InvalidExpression; }
+        hir.expr_tag(e).unwrap() match {
+            .str_concat => {
+                return error ElabErr.InvalidExpression while current.children.len != 2u32;
+                pending.push(hir.edge(current.children, 1usize).unwrap());
+                current = hir.node(hir.edge(current.children, 0usize).unwrap()).unwrap();
+                continue;
+            },
+            .lit => {
+                let token = current.token.ok_or(ElabErr.InvalidExpression)!;
+                let raw = fc.strings.get(token).ok_or(ElabErr.InvalidExpression)!;
+                let fragment = decode_string_literal(raw)! {
+                    _ => return error ElabErr.InvalidExpression,
+                }
+                text.push_str(fragment.as_str());
+            },
+            .interpolated => return error ElabErr.Unsupported,
+            _ => return error ElabErr.InvalidExpression,
+        }
+        let next? = pending.pop() else { break; }
+        current = hir.node(next).unwrap();
+    }
+    fc.strings.intern_generated(text.as_str())! {
+        _ => return error ElabErr.BudgetExhausted,
+    }
+}
+
 fn integer(text: str) -> !ElabErr u128 {
     var i = 0u64;
     var radix = 10u128;
@@ -208,6 +244,11 @@ fn float_spelling(raw: str) -> bool {
 }
 
 impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
+    fn joined_literal(*self, n: HirNode) -> !ElabErr ExprId {
+        let key = joined_key(fc, self.input.*, n)!;
+        self.emit(n, RawOp.lit_str, key.raw_u32().as(u64), ty(TermId.ty_str))
+    }
+
     -- A suffix carries independent type evidence. Only bare numbers
     -- (including the numeric operand of unary minus) can wait for a
     -- subsequent argument without evaluating any user code.
@@ -385,4 +426,40 @@ test fixed_width_literal_suffixes_use_the_declared_primitive_shape {
     std.panic.assert(too_negative matches error ElabErr.TypeMismatch);
     let zero = expr_tests.program("fn run() { let n = 0u0; }", code.ref);
     std.panic.assert(zero matches error ElabErr.InvalidType);
+}
+
+test adjacent_literal_fragments_are_decoded_in_order_before_emission {
+    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file = expr_tests.frontend("const text = \"α\\n\"\n \"\" \"\\\\\" \"n\" \"尾\";", fc.ref.strings);
+    let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    prepare_literals(fc.ref, input);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    let decl = input.decl(0usize).unwrap();
+    let value = infra_eval.elaborate_const_val(pt.ref, input, decl)# {
+        luna_base.emit_diag(d) => std.panic.panic("unexpected literal diagnostic {}", d.code.number),
+    }
+    let text = value.unwrap();
+    std.panic.assert_eq(fc.ref.pool.tag_of(text), RawTermTag.val_str);
+    let expected = fc.ref.strings.lookup("α\n\\n尾").unwrap();
+    std.panic.assert_eq(fc.ref.pool.data_of(text), expected.raw_u32());
+
+    var code = 0u16;
+    let body = expr_tests.program("fn run() -> str { \"one\" \"two\" \"three\" }", code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.lit_str));
+    std.panic.assert_eq(code, 0u16);
+}
+
+test adjacent_literal_signature_arguments_share_scalar_identity {
+    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file =
+        expr_tests
+            .frontend(
+                "struct Key where text:str {} typealias A = Key<\"fo\" \"o\">; typealias B = Key<\"foo\">;",
+                fc.ref.strings,
+            );
+    let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    prepare_literals(fc.ref, input);
+    let a = infra_tests.registered_signature(fc.ref, input, "A");
+    let b = infra_tests.registered_signature(fc.ref, input, "B");
+    std.panic.assert_eq(a, b);
 }

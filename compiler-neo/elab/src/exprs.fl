@@ -305,6 +305,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
                 self.literal(n, tag, want)!
             },
+            .str_concat => self.joined_literal(n)!,
             .lit_conv or .symbol or .null_val => self.literal(n, tag, want)!,
             .resolved_param
             or .resolved_local

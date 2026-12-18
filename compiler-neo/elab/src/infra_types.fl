@@ -299,6 +299,8 @@ impl:types Binder {
             },
 
             .lit or .lit_conv => self.scalar(node, false),
+            .str_concat =>
+                pool.alloc_term(RawTermTag.val_str, literals.joined_key(fc, input, node)!.raw_u32()),
             .unary if fc.strings.get(node.token.unwrap_or(SymId.empty)) == "-" => {
                 let child = input.hir.node(self.child(id, 0usize)!).unwrap();
                 let .expr(arg) = child.element else { return error ElabErr.InvalidType; }
