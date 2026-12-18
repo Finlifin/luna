@@ -147,26 +147,7 @@ fn lookup(fc: *Fcu<>, input: UnitInput, name: SymId) -> ?DeclId {
     found
 }
 
-fn function_core(fc: *Fcu<>, sig: TermId) -> ?TermId {
-    var t = sig;
-    while true {
-        let tag = fc.pool.tag_of(t);
-        return t while tag == RawTermTag.function;
-        return null while not (tag
-            matches .comptime_function
-            or .unsafe_function
-            or .pure_function
-            or .nf_function
-            or .nf_function_collected);
-        let raw = if tag == RawTermTag.nf_function_collected {
-            fc.pool.extra_word(t, 0usize)?
-        } else {
-            fc.pool.data_of(t)
-        }
-        t = TermId.from_raw(raw)?;
-    }
-    null
-}
+fn function_core(fc: *Fcu<>, sig: TermId) -> ?TermId = fc.pool.function_core(sig);
 
 struct TypeFailure {
     decl: DeclId,

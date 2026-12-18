@@ -830,7 +830,22 @@ test affine_caller_evidence_refines_the_linear_transfer_bound {
     let words = [TermId.ty_memory_view.raw_u32(), 0u32];
     let fn_ty = ty(pool.intern(RawTermTag.function, 0u32, words.as_slice()));
     let callable = classify_resource_traits(pt.ref, fn_ty, world.ref, inf.ref, ptc.ref).unwrap();
-    std.panic.assert(not callable.is_linear and not callable.is_clone);
+    std.panic.assert(not callable.is_linear and not callable.is_once);
+
+    -- A code address is duplicable even without a Clone method. Query
+    -- the actual witness so representation evidence cannot mask a leak.
+    let selected =
+        select_trait_impl(
+            pt.ref,
+            fn_ty,
+            clone,
+            Slice<TypeRef>.empty(),
+            .runtime_phase,
+            world.ref,
+            inf.ref,
+            ptc.ref,
+        );
+    std.panic.assert(selected matches .no_matching_impl);
     bind(world.ref, .resource(.linear), linear, t);
     let conflict = classify_resource_traits(pt.ref, t, world.ref, inf.ref, ptc.ref);
     std.panic.assert(conflict matches error ResourceErr.LinearConflict);

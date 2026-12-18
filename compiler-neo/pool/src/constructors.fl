@@ -51,6 +51,29 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         IntegerShape.extended(word)
     }
 
+    -- Strip signature qualifiers only. A closure owns an environment
+    -- and cannot be reduced to the address of its entry point.
+    pub fn function_core(*self, sig: TermId) -> ?TermId {
+        var t = sig;
+        while true {
+            let tag = self.tag_of(t);
+            return t while tag == RawTermTag.function;
+            return null while not (tag
+                matches .comptime_function
+                or .unsafe_function
+                or .pure_function
+                or .nf_function
+                or .nf_function_collected);
+            let raw = if tag == RawTermTag.nf_function_collected {
+                self.extra_word(t, 0usize)?
+            } else {
+                self.data_of(t)
+            }
+            t = TermId.from_raw(raw)?;
+        }
+        null
+    }
+
     -- Only the bare function carries an ABI tail. Wrappers retain the
     -- same signature when peeling qualifiers for an indirect call.
     pub fn function_abi(*self, sig: TermId) -> ?SymId {
