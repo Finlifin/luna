@@ -137,6 +137,7 @@ fn returned(ctx: *Analysis, graph: *DependencyGraph, value: ExprId, at: ExprId) 
                 Fact { action: .returned, place: p },
                 at,
                 .created = graph.origin(.register(value), p),
+                .fc = ctx.fc.*,
             )!;
     }
 }
@@ -219,7 +220,10 @@ impl Analysis {
                 self.check_mutation(id, p)!;
             }
 
-            self.output.resources.record(Fact { action: action, place: p }, id, .receiver_read = direct)!;
+            self
+                .output
+                .resources
+                .record(Fact { action: action, place: p }, id, .receiver_read = direct, .fc = self.fc.*)!;
             if read_view {
                 if p.root == .stack {
                     let local = LocalIdx.new(p.ordinal).ok_or(VerifyErr.CfgMalformed)!;
@@ -243,6 +247,7 @@ impl Analysis {
                         Fact { action: .connect, place: origin, target: p },
                         id,
                         .created = graph.origin(.register(val), origin),
+                        .fc = self.fc.*,
                     )!;
             }
 
@@ -301,6 +306,7 @@ impl Analysis {
                         .record(
                             Fact { action: .connect, place: origins.get(i).unwrap(), target: target },
                             id,
+                            .fc = self.fc.*,
                         )!;
                 }
 
@@ -684,7 +690,7 @@ impl Analysis {
                     self.check_mutation(id, p)!;
                 }
 
-                self.output.resources.record(relocated, id, .receiver_read = direct)!;
+                self.output.resources.record(relocated, id, .receiver_read = direct, .fc = self.fc.*)!;
                 if relocated.action matches .write or .move or .kill or .connect {
                     pending.push(relocated);
                 }
@@ -715,7 +721,10 @@ impl Analysis {
         if d.default_bound {
             let observe = d.behavior.flags.is_spec;
             if not observe {
-                self.output.resources.record(Fact { action: .system_event, place: Place.EXTERNAL }, id)!;
+                self
+                    .output
+                    .resources
+                    .record(Fact { action: .system_event, place: Place.EXTERNAL }, id, .fc = self.fc.*)!;
             }
 
             -- A dispatched interface method still has a declared signature.

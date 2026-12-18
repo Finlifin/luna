@@ -161,6 +161,7 @@ impl DropTarget {
         resources: *ResourceGraph,
         deps: *DependencyGraph,
         fact: Fact,
+        .fc: ?*Fcu<> = null,
     ) -> !VerifyErr void {
         let source = self.paths(body, pool, deps, fact.place)!;
         let destinations = self.paths(body, pool, deps, fact.target)!;
@@ -174,7 +175,7 @@ impl DropTarget {
                 }
                 let relocated = Fact { action: fact.action, place: place, target: target }
                 let local = if self.slot.root == .stack { LocalIdx.new(self.slot.ordinal) } else { null }
-                resources.record(relocated, self.at, .local = local)!;
+                resources.record(relocated, self.at, .local = local, .fc = fc)!;
                 deps.apply(relocated, self.at, resources)!;
             }
         }
@@ -290,7 +291,7 @@ fn implicit_drop(
     }
 
     for i in 0usize..result.facts.len() {
-        binding.apply(body, fc.pool, resources, deps, result.facts.get(i).unwrap())!;
+        binding.apply(body, fc.pool, resources, deps, result.facts.get(i).unwrap(), .fc = fc)!;
     }
 }
 

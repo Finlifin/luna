@@ -24,16 +24,30 @@ struct ResourceGraph {
     indirect_read: bool = false,
 }
 
+-- The global root preserves the nominal address for call and quote
+-- substitution. Only the declaration's own bytes and inline fields
+-- inherit constness, never storage behind a pointer read from them.
+fn immutable_storage(fc: ?*luna_fcu.Fcu<>, p: Place) -> bool {
+    return true while p.root == .constant;
+    return false while p.root != .global or p.indirect != 0u32;
+    let unit? = fc else { return false; }
+    let decl? = luna_base.DeclId.new(p.ordinal) else { return false; }
+    let source? = unit.decls.source(decl) else { return false; }
+    source.owner.item_tag == .const_def
+}
+
 impl ResourceGraph {
     fn record(
         *self,
         fact: Fact,
         id: ExprId,
+        .fc: ?*luna_fcu.Fcu<> = null,
         .receiver_read: bool = false,
         .created: ?ExprId = null,
         .local: ?LocalIdx = null,
     ) -> !VerifyErr void {
         let p = fact.place;
+        let immutable = immutable_storage(fc, p);
         let issue = MemoryIssue {
             id: id,
             fact: fact,
@@ -43,9 +57,7 @@ impl ResourceGraph {
         }
 
         return error VerifyErr
-            .ReadOnlyWrite(
-                issue,
-            ) while p.root == .constant and (fact.action matches .write or .move or .kill);
+            .ReadOnlyWrite(issue) while immutable and (fact.action matches .write or .move or .kill);
         return error VerifyErr.StackEscape(issue) while fact.action == .returned and p.private_storage();
 
         return error VerifyErr
@@ -53,7 +65,7 @@ impl ResourceGraph {
                 issue,
             ) while fact.action == .connect and p.private_storage() and not fact.target.private_storage();
         return while fact.action == .connect and fact.target.private_storage();
-        return while p.private_storage() or (p.root == .constant and fact.action == .read);
+        return while p.private_storage() or (immutable and fact.action == .read);
 
         if fact.action == .read and (not receiver_read or p.root != .param or p.ordinal != 0u32) {
             self.indirect_read.* = true;

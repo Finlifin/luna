@@ -95,7 +95,12 @@ impl:origins Analysis {
                 self
                     .output
                     .resources
-                    .record(Fact { action: .read, place: owner }, source, .receiver_read = direct)!;
+                    .record(
+                        Fact { action: .read, place: owner },
+                        source,
+                        .receiver_read = direct,
+                        .fc = self.fc.*,
+                    )!;
             }
         }
     }
@@ -298,13 +303,13 @@ impl:origins Analysis {
 
         for i in 0usize..paths.len() {
             let p = paths.get(i).unwrap();
-            self.output.resources.record(Fact { action: .read, place: p }, id)!;
+            self.output.resources.record(Fact { action: .read, place: p }, id, .fc = self.fc.*)!;
 
             -- The default bound follows the view's capability even when
             -- its origin is still a parameter. Forwarding a read-only
             -- string must not publish a write to the caller's storage.
             if not observe and carrier != TermId.ty_str and (p.root != .constant or pointer) {
-                self.output.resources.record(Fact { action: .write, place: p }, id)!;
+                self.output.resources.record(Fact { action: .write, place: p }, id, .fc = self.fc.*)!;
                 graph.invalidate(p, id, .layout_only = true);
             }
 
@@ -312,7 +317,11 @@ impl:origins Analysis {
                 self
                     .output
                     .resources
-                    .record(Fact { action: .connect, place: p, target: Place.EXTERNAL }, id)!;
+                    .record(
+                        Fact { action: .connect, place: p, target: Place.EXTERNAL },
+                        id,
+                        .fc = self.fc.*,
+                    )!;
             }
 
             if infer_result and carries_view(self.fc.*, body.ty_of(id).unwrap(), 0u32) {
@@ -376,7 +385,7 @@ impl:origins Analysis {
                     action: if signature.reads() { .read } else { .write },
                     place: Place.EXTERNAL,
                 }
-                self.output.resources.record(fact, id)!;
+                self.output.resources.record(fact, id, .fc = self.fc.*)!;
             }
             return true;
         }
@@ -416,7 +425,11 @@ impl:origins Analysis {
                     self
                         .output
                         .resources
-                        .record(Fact { action: .read, place: origins.get(i).unwrap() }, id)!;
+                        .record(
+                            Fact { action: .read, place: origins.get(i).unwrap() },
+                            id,
+                            .fc = self.fc.*,
+                        )!;
                 }
                 graph.transfer(.register(base), .register(id), id)!;
             },
@@ -459,7 +472,11 @@ impl:origins Analysis {
                 self
                     .output
                     .resources
-                    .record(Fact { action: .connect, place: link.place, target: target }, id)!;
+                    .record(
+                        Fact { action: .connect, place: link.place, target: target },
+                        id,
+                        .fc = self.fc.*,
+                    )!;
                 if target.root == .stack {
                     let local = LocalIdx.new(target.ordinal).ok_or(VerifyErr.CfgMalformed)!;
                     graph
