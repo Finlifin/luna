@@ -517,3 +517,56 @@ test an_unproved_guard_grants_no_resource_permissions_or_cleanup_exemption {
             );
     }
 }
+
+test nested_resource_obligations_check_the_owner_without_proving_reach_in_ptc {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let p = unit.ref.pool;
+    let ptr = p.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32());
+    let region = [ptr.raw_u32(), TermId.ty_reachability.raw_u32(), 0u32];
+    let reachable = p.intern(RawTermTag.refinement, 0u32, region.as_slice());
+    let parent = id(55u32);
+    let iface = id(56u32);
+    var index = ImplIndexBuilder.new();
+    let rules = [ImplRequirement.satisfies(reachable, iface)];
+    let constraints = index.requirements(rules.as_slice());
+    let rule = ImplEntry {
+        impl_decl: id(57u32),
+        trait_decl: parent,
+        subject: TermId.ty_u64,
+        phase: .runtime,
+        constraints: constraints,
+    }
+    std.panic.assert(index.add_for(p, rule));
+    let concrete = ImplEntry { impl_decl: id(58u32), trait_decl: iface, subject: ptr, phase: .runtime }
+    std.panic.assert(index.add_for(p, concrete));
+    unit.ref.impl_index.* = index.freeze();
+    var pt = PerThread<unit.ref>.new(0u8);
+    var inf = InferenceArena<>.new();
+    var ptc = PtcSolver<>.new();
+    var scope = ImplOverlay<>.new();
+    let ordinary =
+        select_trait_impl(
+            pt.ref,
+            ty(TermId.ty_u64),
+            parent,
+            Slice<TypeRef>.empty(),
+            .runtime_phase,
+            scope.ref,
+            inf.ref,
+            ptc.ref,
+        );
+    std.panic.assert(ordinary matches .unresolved_requirement(.unsupported_fragment));
+    scope.ref.register(.resource(.clone), iface);
+    let result =
+        select_trait_impl(
+            pt.ref,
+            ty(TermId.ty_u64),
+            parent,
+            Slice<TypeRef>.empty(),
+            .runtime_phase,
+            scope.ref,
+            inf.ref,
+            ptc.ref,
+        );
+    std.panic.assert_eq(witness(result), id(57u32));
+}

@@ -48,6 +48,11 @@ impl Aggregate {
     }
 }
 
+fn has_reach_bound(pool: *SemanticPool<>, t: TermId) -> bool =
+    pool.tag_of(t) == RawTermTag.refinement
+        and pool.extra_slice(t).len == 3u32
+        and pool.extra_word(t, 1usize) == TermId.ty_reachability.raw_u32();
+
 -- Scalar representation evidence is independent of whether the library
 -- supplies operations for this particular width. Never infer a method
 -- implementation or grant copying to a nominal wrapper here.
@@ -227,11 +232,7 @@ where
         -- for evidence lookup. Keep predicate refinements intact.
         let pool = self.search.unit.*.pool;
         var subject = annotated;
-        while
-            pool.tag_of(subject.core) == RawTermTag.refinement
-                and pool.extra_slice(subject.core).len == 3u32
-                and pool.extra_word(subject.core, 1usize) == TermId.ty_reachability.raw_u32()
-        {
+        while has_reach_bound(pool, subject.core) {
             return error ResourceErr.BudgetExceeded while self.search.fuel.* == 0u32;
             self.search.fuel.* -= 1u32;
             subject = self.child(subject, 0usize)!;

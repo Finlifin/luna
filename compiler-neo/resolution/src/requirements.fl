@@ -176,6 +176,28 @@ where
         }
     }
 
+    -- A resource constraint on a captured payload has the same
+    -- owner as a direct classification. The reach contract stays on
+    -- the witness substitution and is never a proposition for PTC.
+    fn resource_owner(*self, subject: TypeRef, iface: DeclId) -> !TrialErr TypeRef {
+        let pool = self.unit.*.pool;
+        return subject while not resources.has_reach_bound(pool, subject.core);
+        let kinds = [protocols.ResourceKind.copy, .clone, .linear, .once, .drop, .send, .sync];
+        for i in 0usize..kinds.as_slice().len() {
+            continue while self.world.*.lookup(.resource(kinds[i].*)) != iface;
+            var value = subject;
+            while resources.has_reach_bound(pool, value.core) {
+                self.spend()!;
+                let word =
+                    pool.extra_word(value.core, 0usize).ok_or(TrialErr.InvalidImage(.InvalidRecord))!;
+                let core = TermId.from_raw(word).ok_or(TrialErr.InvalidImage(.InvalidRecord))!;
+                value = self.projected(TypeRef.with_env(core, value.env))!;
+            }
+            return value;
+        }
+        subject
+    }
+
     fn requirement(
         *self,
         clause: ImplRequirement,
@@ -232,7 +254,7 @@ where
             },
 
             .satisfies(a, _) or .applied(a, _) => {
-                let subject = pool.subst_term(a, inputs);
+                let captured = pool.subst_term(a, inputs);
                 var arguments = Vec<TypeRef>.new();
                 let id = clause match {
                     .satisfies(_, iface) => iface,
@@ -260,6 +282,8 @@ where
 
                     _ => return error TrialErr.InvalidImage(.InvalidRecord),
                 }
+
+                let subject = self.resource_owner(captured, id)!;
 
                 -- A pure comptime trait denotes a comptime proposition even
                 -- when required by a runtime implementation. Use the very
