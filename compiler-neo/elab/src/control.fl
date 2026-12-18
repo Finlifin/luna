@@ -258,7 +258,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let body = self.unit.*.body.body;
         let view = luna_body_ir.BodyExprView<.body = body> { id: value }
         return value while view matches .constant(.type_value(_) or .function(_)) or .quote_op(_);
-        self.fold_call(self.node(id), value, mark, .failure = luna_base.diag_codes.E2504)
+        self.fold_call(self.node(id), value, mark)
     }
 
     fn bind(*self, n: HirNode, tag: HirExprTag) -> !ElabErr ExprId {
