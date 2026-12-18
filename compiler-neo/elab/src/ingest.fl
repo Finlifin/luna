@@ -8,6 +8,7 @@ use luna_base.{DeclId, ExtraSlice, PackageId, SymId}
 use luna_fcu.Fcu;
 use luna_hir.FileHir;
 use luna_resolution.{ImplOverlay, Protocol}
+use std.collections.HashMap;
 use std.prelude.*;
 use unit_elab.UnitElab;
 
@@ -70,6 +71,60 @@ fn builtin_binding(fc: *Fcu<>, input: UnitInput, name: str) -> ?DeclId {
     found
 }
 
+-- Collect identities once from the trusted file intervals. The resolver
+-- may attach the same spelling to a user trait or a nested declaration.
+-- Neither is eligible for a language protocol.
+struct TraitCatalog {
+    runtime: HashMap<SymId, ?DeclId>,
+    comptime_pairs: HashMap<SymId, ?DeclId>,
+    order: Vec<SymId>,
+}
+
+fn record(table: *HashMap<SymId, ?DeclId>, key: SymId, decl: DeclId) {
+    if table.contains_key(key) {
+        let _ = table.insert(key, null);
+    } else {
+        let _ = table.insert(key, decl);
+    }
+}
+
+impl TraitCatalog {
+    fn collect(fc: *Fcu<>, input: UnitInput, pkg: PackageId) -> Self {
+        var result = Self { runtime: HashMap<SymId, ?DeclId>.new(), comptime_pairs: HashMap<SymId, ?DeclId>.new(), order: Vec<SymId>.new() }
+        let count = if input.files is files? do { files.len() } else { 1usize }
+        for i in 0usize..count {
+            let file = if input.files is files? do { files[i] } else { input.hir }
+            let primary = file.pkg.* == pkg;
+            continue while not primary and not trusted(input, file.pkg.*);
+            let range = if input.ranges is ranges? do { ranges[i].* } else { input.range }
+            let owners = file.owners_slice();
+            for j in 0usize..owners.len() {
+                let owner = owners[j].*;
+                continue while owner.item_tag != .trait_def or owner.lexical_parent.is_some();
+                continue while owner.visibility != .public and input.builtin_root != file.module.*;
+                let id = DeclId.new(range.start + j.as(u32)).unwrap();
+                if primary {
+                    record(result.ref.runtime, owner.name, id);
+                    result.order.push(owner.name);
+                }
+                continue while not owner.modifiers.is_comptime or not owner.modifiers.is_pure;
+                let text? = fc.strings.get(owner.name) else { continue; }
+                let ordinary? = text.strip_prefix("Comptime") else { continue; }
+                let symbol? = fc.strings.lookup(ordinary) else { continue; }
+                record(result.ref.comptime_pairs, symbol, id);
+            }
+        }
+        result
+    }
+}
+
+fn builtin_trait(fc: *Fcu<>, input: UnitInput, name: str) -> ?DeclId {
+    let pkg = builtin_package(input)?;
+    let key = fc.strings.lookup(name)?;
+    let catalog = TraitCatalog.collect(fc, input, pkg);
+    catalog.runtime.get(key)?
+}
+
 fn protocol(name: str) -> ?Protocol {
     name match {
         "OptionCase" => .option_case,
@@ -121,29 +176,16 @@ fn bind_protocols(input: UnitInput, overlay: *ImplOverlay<>) where quote fc: *Fc
         overlay.use_standalone_primitives();
         return;
     }
-    for i in 0usize..fc.decls.len() {
-        let id = DeclId.new(fc.decls.first_local() + i.as(u32)).unwrap();
-        let source? = fc.decls.source(id) else { continue; }
-        continue while source.owner.item_tag != .trait_def or source.owner.lexical_parent.is_some();
-        let file? = input.for_decl(id) else { continue; }
-        continue while file.hir.pkg.* != pkg;
-        let name? = fc.strings.get(source.owner.name) else { continue; }
+    let catalog = TraitCatalog.collect(fc, input, pkg);
+    for i in 0usize..catalog.order.len() {
+        let symbol = catalog.order.get(i).unwrap();
+        let id? = catalog.runtime.get(symbol).unwrap() else { continue; }
+        let name = fc.strings.get(symbol).unwrap();
         if protocol(name) is key? do {
             overlay.register(key, id);
         }
-        if name.starts_with("Comptime") and source.owner.modifiers.is_comptime {
-            let ordinary? = name.slice(8u64, name.byte_length()) else { continue; }
-            for j in 0usize..fc.decls.len() {
-                let other = DeclId.new(fc.decls.first_local() + j.as(u32)).unwrap();
-                let row? = fc.decls.source(other) else { continue; }
-                continue while row.owner.item_tag != .trait_def or row.owner.lexical_parent.is_some();
-                let scope? = input.for_decl(other) else { continue; }
-                continue while scope.hir.pkg.* != pkg;
-                if fc.strings.get(row.owner.name) == ordinary {
-                    overlay.register(.comptime_trait(other), id);
-                    break;
-                }
-            }
+        if catalog.comptime_pairs.get(symbol).unwrap_or(null) is dual? do {
+            overlay.register(.comptime_trait(id), dual);
         }
     }
 }
@@ -157,4 +199,18 @@ test language_item_identity_uses_the_rooted_binding_not_a_same_named_declaration
     input.builtin_root = file.module;
     std.panic.assert_eq(builtin_binding(fc.ref, input, "Sequence"), input.decl(0usize));
     std.panic.assert(builtin_binding(fc.ref, input, "Constructor").is_none());
+}
+
+test protocol_catalog_uses_the_rooted_pair_and_ignores_nested_names {
+    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file =
+        expr_tests
+            .frontend("pub trait Eq {} pub pure comptime trait ComptimeEq {} pub trait Copy {} mod shadow { pub trait Copy {} }", fc.ref.strings);
+    var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    std.panic.assert(builtin_trait(fc.ref, input, "Eq").is_none());
+    input.builtin_root = file.module;
+    let key = builtin_trait(fc.ref, input, "Eq").unwrap();
+    let overlay = protocol_overlay<fc.ref>(input);
+    std.panic.assert_eq(overlay.lookup(.comptime_trait(key)), input.decl(1usize));
+    std.panic.assert_eq(overlay.lookup(.resource(.copy)), input.decl(2usize));
 }
