@@ -1145,8 +1145,27 @@ fn check_branch(
 
     let .type_op(.binary { op, left, right }) = view else { return state.check(item, want); }
     return state.check(item, want) while op != RawOp.type_equal;
-    let a? = compared_type(state, left) else { return state.check(item, want); }
-    let b? = compared_type(state, right) else { return state.check(item, want); }
+    let lhs? = condition_type(state, left) else { return state.check(item, want); }
+    let rhs? = condition_type(state, right) else { return state.check(item, want); }
+    let tests = state.unit.*.type_tests.len();
+    state.unit.*.type_tests.push(unit_elab.TypeTest { lhs: lhs, rhs: rhs, equal: truth });
+    let checked = if lhs.has_runtime_env() or rhs.has_runtime_env() {
+        state.check(item, want)
+    } else {
+        check_equation(state, lhs.core, rhs.core, truth, item, want)
+    }
+    state.unit.*.type_tests.truncate(tests);
+    checked
+}
+
+fn check_equation(
+    state: *Expressions<fc, OwnerPhase>,
+    a: TermId,
+    b: TermId,
+    truth: bool,
+    item: HirNodeId,
+    want: ?TypeRef,
+) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     if truth {
         if receiver_guard(state, a, b) is subject? do {
             if state.unit.*.ptc.prove(.ty_eq(a, b), .pool = fc.pool) matches .refuted(_) {

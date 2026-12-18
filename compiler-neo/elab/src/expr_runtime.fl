@@ -107,6 +107,10 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         var binder = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
         binder.runtime_scope = scope.ref;
         binder.pattern_owner = pattern_owner;
+        binder.trait_subject = self.probe_receiver.*;
+        if self.quote_scope.* is scope_id? do {
+            binder.quote_captures = cmtt.QuoteCaptures { scope: scope_id, locals: self.quote_captures }
+        }
         binder.evidence = self.unit.*;
 
         let args = self.field_arguments()!;

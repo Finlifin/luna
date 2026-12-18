@@ -122,9 +122,11 @@ impl:type_app Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
     fn type_application(*self, id: HirNodeId, n: HirNode) -> !ElabErr ExprId {
         let result = ty(TermId.ty_type);
         if self.phase() != .comptime_phase or not (self.computed_input(id, 0u32)!) {
-            let term = self.type_at(id)!;
-
-            return self.emit(n, RawOp.type_value, term.raw_u32().as(u64), result);
+            -- A type used as a value retains its runtime origins.
+            -- The core alone cannot distinguish two quote parameters.
+            let value = self.local_type(id)!;
+            let data = luna_body_ir.pack2(value.core.raw_u32(), value.env.raw_u32());
+            return self.emit(n, RawOp.type_value, data, result);
         }
         let head = self.child(n, 0usize)!;
         let name = self.node(head).name.ok_or(ElabErr.InvalidCall)!;

@@ -112,6 +112,108 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.cover_branches(target, binder.ref, body, 0u32)
     }
 
+    -- Widening into a postponed row needs a lower bound: every
+    -- reachable alternative must supply the member. Keep this dual to
+    -- cover_recipe, which checks all possible errors of a source.
+    fn guarantees_member(*self, target: ?TypeRef, member: TypeRef) -> !ElabErr bool {
+        var row = self.value_operand(target.ok_or(ElabErr.TypeMismatch)!).ok_or(ElabErr.InvalidType)!;
+        for _ in 0usize..128usize {
+            fc.pool.tag_of(row.core) match {
+                .error_qualified => row = self.component(row, self.signature_term(row.core, 0usize)!),
+                .deferred_error_result => {
+                    let recipe = self.component(row, self.signature_term(row.core, 0usize)!);
+                    return true while (self.row_guarantee(recipe, member)!);
+                    row = self.component(row, self.signature_term(row.core, 1usize)!);
+                },
+                _ => return false,
+            }
+        }
+        error ElabErr.BudgetExhausted
+    }
+
+    fn row_guarantee(*self, recipe: TypeRef, member: TypeRef) -> !ElabErr bool {
+        return false while fc.pool.tag_of(recipe.core) != RawTermTag.comptime_call;
+        let raw = fc.pool.extra_word(recipe.core, 0usize).ok_or(ElabErr.InvalidType)!;
+        let decl = DeclId.new(raw).ok_or(ElabErr.InvalidDeclaration)!;
+        let source? = self.input.*.for_decl(decl) else { return false; }
+        let owner = source.owner(decl).ok_or(ElabErr.InvalidDeclaration)!;
+        return false while not owner.modifiers.is_pure or not owner.modifiers.is_comptime;
+        let body? = owner.body else { return false; }
+        var binder = sigs.Binder.open(fc, source, decl)!;
+        var actuals = Vec<TypeRef>.new();
+        for i in 4usize..fc.pool.extra_slice(recipe.core).len_usize() {
+            actuals.push(TypeRef.with_env(self.signature_term(recipe.core, i)!, recipe.env));
+        }
+        binder.alias_args = actuals.as_slice();
+        self.guaranteed_in(binder.ref, body, recipe, member, 0u32)
+    }
+
+    fn row_condition(*self, b: *sigs.Binder, id: HirNodeId, recipe: TypeRef) -> ?bool {
+        let input = b.input.*;
+        let .expr(e) = input.hir.element(id)? else { return null; }
+        return null while input.hir.expr_tag(e) != .binary;
+        let op = infra_contracts.op<fc>(input, id);
+        return null while op != "==" and op != "!=";
+        let x = b.resolve(input.hir.child(id, 0usize)?)! {
+            _ => return null,
+        }
+        let y = b.resolve(input.hir.child(id, 1usize)?)! {
+            _ => return null,
+        }
+        return null while fc.pool.sort(x) != .ty or fc.pool.sort(y) != .ty;
+        let a = self.component(recipe, x);
+        let c = self.component(recipe, y);
+        for i in 0usize..self.unit.*.type_tests.len() {
+            let fact = self.unit.*.type_tests.get(i).unwrap();
+            if (fact.lhs == a and fact.rhs == c) or (fact.rhs == a and fact.lhs == c) {
+                return fact.equal == (op == "==");
+            }
+        }
+        null
+    }
+
+    fn guaranteed_in(
+        *self,
+        b: *sigs.Binder,
+        id: HirNodeId,
+        recipe: TypeRef,
+        member: TypeRef,
+        depth: u32,
+    ) -> !ElabErr bool {
+        return error ElabErr.BudgetExhausted while depth >= 128u32;
+        self.unit.*.budgets.spend(1u64)!;
+        let hir = b.input.hir.*;
+        let n = hir.node(id).ok_or(ElabErr.InvalidType)!;
+        let .expr(e) = n.element else { return false; }
+        let count = n.children.len_usize();
+        hir.expr_tag(e).unwrap() match {
+            .block_expr
+                if count == 1usize
+                    and n.flags
+                        == 0u16 =>
+                self.guaranteed_in(b, b.child(id, 0usize)!, recipe, member, depth + 1u32),
+            .if_expr if count == 3usize => {
+                let active = self.row_condition(b, b.child(id, 0usize)!, recipe);
+                for i in 1usize..3usize {
+                    if active is selected? do {
+                        continue while selected != (i == 1usize);
+                    }
+                    return false while not (self
+                        .guaranteed_in(b, b.child(id, i)!, recipe, member, depth + 1u32)!);
+                }
+                true
+            },
+            .list_expr => {
+                for i in 0usize..count {
+                    let item = b.resolve(b.child(id, i)!)!;
+                    return true while self.component(recipe, item) == member;
+                }
+                false
+            },
+            _ => false,
+        }
+    }
+
     fn accepts_row(*self, target: ?TypeRef, input: TypeRef) -> !ElabErr void {
         var row = self.value_operand(input).ok_or(ElabErr.InvalidType)!;
         for depth in 0usize..128usize {
@@ -119,8 +221,10 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 .error_qualified => {
                     for i in 2usize..fc.pool.extra_slice(row.core).len_usize() {
                         let t = self.signature_term(row.core, i)!;
-                        return error ElabErr.TypeMismatch while not self
-                            .accepts_member(target, self.component(row, t));
+                        let member = self.component(row, t);
+                        continue while self.accepts_member(target, member);
+                        return error ElabErr.TypeMismatch while not (self
+                            .guarantees_member(target, member)!);
                     }
                     row = self.component(row, self.signature_term(row.core, 0usize)!);
                 },
@@ -757,4 +861,35 @@ test error_alternatives_across_members_share_only_compatible_bindings {
             expr_tests.program(std.fmt.format("{}{}", defs, names).as_str(), code.ref)
                 matches error ElabErr.InvalidPattern,
         );
+}
+
+test conditional_error_row_inclusion_tracks_quote_identities_in_both_branches {
+    var code = 0u16;
+    let defs =
+        "pub const Group: pure comptime fn<T: Type> -> Type = .List'builtin; "
+        "enum RetryErr { Busy, } enum OtherErr { Fatal, } static special:u32 = 1u32; "
+        "struct Key where quote token: lift Type.vars.Any {} "
+        "pure comptime fn choices(quote t:lift Type.vars.Any) -> Group<Type> { "
+        "if Key<t> == Key<special.ref> { [] } else { [RetryErr] } } "
+        "fn next() -> ![RetryErr, OtherErr] u32; "
+        "fn run() -> !choices(t) !OtherErr u32 where quote t:lift *u32, quote u:lift *u32 { ";
+    let ok = "inline if Key<t> == Key<special.ref> { 0u32 } else { next() } }";
+    let wrong = "inline if Key<t> == Key<special.ref> { next() } else { 0u32 } }";
+    let other = "inline if Key<u> == Key<special.ref> { 0u32 } else { next() } }";
+    let body =
+        expr_tests
+            .program(std.fmt.format("{}{}", defs, ok).as_str(), code.ref, .builtin_protocols = true)
+            .unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.inline_control));
+    let bad = [wrong, other, "next() }"];
+    for i in 0usize..bad.as_slice().len() {
+        let result =
+            expr_tests
+                .program(
+                    std.fmt.format("{}{}", defs, bad[i].*).as_str(),
+                    code.ref,
+                    .builtin_protocols = true,
+                );
+        std.panic.assert(result matches error ElabErr.TypeMismatch);
+    }
 }

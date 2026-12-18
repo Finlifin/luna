@@ -71,6 +71,16 @@ impl UnitBudgets {
     }
 }
 
+-- Preserve both layers of a type comparison. Bare cores may coincide
+-- when the quote arguments came from different runtime origins.
+struct TypeTest {
+    lhs: TypeRef,
+    rhs: TypeRef,
+    equal: bool,
+}
+
+derive Clone, Copy for TypeTest;
+
 pub struct UnitElab
 where
     .A: Type = DefaultAllocator,
@@ -83,6 +93,7 @@ where
     pub overlay: ImplOverlay<.A = A, .allocator = allocator>,
     pub slots: Vec<LocalIdx, .A = A, .allocator = allocator>,
     pub uninitialized: Vec<LocalIdx, .A = A, .allocator = allocator>,
+    type_tests: Vec<TypeTest> = Vec<TypeTest>.new(),
     pub normalized_instance: bool = false,
     pub subst: Vec<TypeRef, .A = A, .allocator = allocator>,
     pub expected: ?TermId,
