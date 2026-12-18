@@ -64,3 +64,28 @@ test method_argument_cannot_borrow_the_receivers_trait_evidence {
         std.panic.assert(checked);
     }
 }
+
+test associated_value_specializes_a_function_without_binding_its_ordinary_arguments {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "trait Read { assoc Get: pure comptime fn(Symbol) -> Type; } struct Boxed where A {} pure comptime fn choose(key:Symbol) -> Type where T { T } impl Read for Boxed<A> where A { assoc Get: pure comptime fn(Symbol) -> Type = choose<A>; }",
+            fc.ref.strings,
+        );
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    let owner = infra_tests.find(fc.ref, input, "choose");
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let outcome = infra_impls.collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(_) => std.panic.panic("generic function value was called too early"),
+    }
+    outcome.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    let entry = fc.ref.impl_index.entry(0usize).unwrap();
+    let value = fc.impl_term(0u8, entry.assoc_types.start_usize()).unwrap();
+    let args = [luna_pool.TypeRef.pure_core(TermId.TY_BOOL)];
+    let bound = fc.ref.pool.subst_term(value, args.as_slice()).core;
+    std.panic.assert_eq(fc.ref.pool.tag_of(bound), RawTermTag.VAL_FN);
+    std.panic.assert_eq(fc.ref.pool.extra_word(bound, 0usize), owner.raw_u32());
+    std.panic.assert_eq(fc.ref.pool.extra_word(bound, 1usize), 1u32);
+    std.panic.assert_eq(fc.ref.pool.extra_word(bound, 2usize), TermId.TY_BOOL.raw_u32());
+}

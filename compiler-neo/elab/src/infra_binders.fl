@@ -295,8 +295,17 @@ impl:binders Binder {
                 return error ElabErr.InvalidCall while scope.hir.expr_tag(e) != .ty_nf_fn;
                 formal_owner = ty;
             }
-            self.bind_arguments(binder.ref, formal_owner, not nominal, args, names, named, values.ref, substitutions.ref)!;
+
+            -- Angle application of an ordinary function binds its where
+            -- clause only. Its positional arguments are supplied later.
+            let function_value = entry.item_tag matches .fn_def or .fn_decl;
+            self.bind_arguments(binder.ref, formal_owner, not nominal and not function_value, args, names, named, values.ref, substitutions.ref)!;
             requirements.application(self, binder.ref, formal_owner, substitutions.as_slice())!;
+            if function_value {
+                return error ElabErr.InvalidType while values.len() != substitutions.len();
+                return fc.pool.alloc_term(RawTermTag.VAL_FN_NULLARY, decl.raw_u32()) while values.is_empty();
+                tag = RawTermTag.VAL_FN;
+            }
             if entry.item_tag == .typealias_def {
                 -- Resolve the transparent body with actuals in scope. A constructor
                 -- can then inspect closed arguments before interning the result.
