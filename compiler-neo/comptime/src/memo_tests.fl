@@ -121,3 +121,86 @@ test vm_recycles_slabs_after_success_and_failure_and_resets_the_limit {
         cache.recycle(idle);
     }
 }
+
+fn nested_reply(req: engine.HostObserveReq, version: Digest128, value: u64) -> engine.HostObserveReply {
+    let header = Digest128.hash_str("signature");
+    let owner = luna_base.DeclId.new(9u32).unwrap();
+    req match {
+        .ensure_body(id) => {
+            std.panic.assert_eq(id, owner);
+
+            var b = luna_body_ir.BodyIrBuilder<>.new(id);
+            let n = b.push_expr(RawOp.LIT_U64, value, execution_tests.ty(TermId.TY_U32));
+            let body = b.finish(n).unwrap();
+            let code = engine.compile_body_to_bc(body.ref).unwrap();
+            .observed_body { code: code, header: header, body: version }
+        },
+        .validate_dependency(edge) => {
+            std.panic.assert_eq(edge.dependee.key, 9u64);
+            let expected = if edge.dependee.kind == .src_body_hash { version } else { header }
+            engine.HostObserveReply.ready(ComptimeVal.from_bool(edge.digest == expected))
+        },
+        _ => std.panic.panic("unexpected VM request"),
+    }
+}
+
+fn nested_call(
+    pt: *PerThread<fc>,
+    cache: *ComptimeMemo,
+    source: *BodyIr<>,
+    version: Digest128,
+    value: u64,
+    loads: u32,
+) -> TermId where quote fc: *Fcu {
+    var cap = VmBudget.default_budget();
+    let args = Slice<TermId>.empty();
+    let deps = Slice<Observation>.empty();
+    var count = 0u32;
+    let outcome = eval_memoized(cache, pt, source, args, cap.ref, Digest128.hash_str("outer"), deps)# {
+        comptime_host_observe(req, k) => {
+            if req matches .ensure_body(_) {
+                count += 1u32;
+            }
+            let reply = nested_reply(req, version, value);
+            resume reply;
+        },
+        comptime_side_effect(_op) => std.panic.panic("unexpected side effect"),
+    }
+    std.panic.assert_eq(count, loads);
+    outcome.unwrap()
+}
+
+test dynamic_callee_digest_replays_to_new_callers_and_invalidates_on_change {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var pt = PerThread<fc.ref>.new(0u8);
+    var cache = ComptimeMemo.new();
+    var b = execution_tests.builder();
+    let fun = b.push_expr(RawOp.FUNCTION, 9u64, execution_tests.ty(TermId.TY_ANY));
+    let call = b.call(fun, Slice<luna_body_ir.ExprId>.empty(), execution_tests.ty(TermId.TY_U32)).unwrap();
+    let body = b.finish(call).unwrap();
+    let old = Digest128.hash_str("before");
+    let fresh = Digest128.hash_str("after");
+    let initial = nested_call(pt.ref, cache.ref, body.ref, old, 15u64, 1u32);
+    std.panic.assert_eq(fc.ref.pool.data_of(initial), 15u32);
+    let unit = AnalUnit.of(.const_val, 101u32);
+    let memo = cache.ref;
+    let src = body.ref;
+    let answer =
+        pt
+            .ensure_unit(
+                unit,
+                |q, _key|
+                    do {
+                        let hit = nested_call(q, memo, src, old, 15u64, 0u32);
+                        UnitResult { handle: hit.raw_u32(), digest: old }
+                    },
+            )
+            .unwrap();
+    std.panic.assert_eq(answer.handle, initial.raw_u32());
+    let diff = [Observation.new(.src_body_hash, 9u64, fresh)];
+    std.panic.assert(not fc.ref.deps.verify_or_invalidate(unit, diff.as_slice()));
+    let second = nested_call(pt.ref, cache.ref, body.ref, fresh, 31u64, 1u32);
+    std.panic.assert_eq(fc.ref.pool.data_of(second), 31u32);
+    std.panic.assert_eq(second, nested_call(pt.ref, cache.ref, body.ref, fresh, 31u64, 0u32));
+    std.panic.assert_eq(cache.len(), 1usize);
+}

@@ -34,9 +34,15 @@ fn capture(diagnostics: *Vec<luna_base.CompilerDiag<>>, d: luna_base.CompilerDia
 }
 
 fn load_body(pt: *PerThread<fc>, id: DeclId, input: ?UnitInput, unit: *UnitElab<>) -> HostObserveReply where quote fc: *Fcu {
+    let source_meta = fc.decls.source(id);
     if fc.decls.body(id) is read? do {
         let bc = compile_body_to_bc(read.view())! {
             _ => return failed(),
+        }
+        if source_meta is src? do {
+            if src.owner.modifiers.is_pure {
+                return .observed_body { code: bc, header: src.owner.header_hash, body: src.owner.body_hash }
+            }
         }
         return HostObserveReply.bytecode(bc);
     }
@@ -117,9 +123,22 @@ fn observe(
             HostObserveReply.ready(ComptimeVal.from_term_id(term))
         },
         .associated_value(term) => project_value(pt, unit, term),
+        .validate_dependency(edge) => {
+            return failed() while edge.dependee.key > u32.MAX.as(u64);
+            let decl? = DeclId.new(edge.dependee.key.as(u32)) else { return failed(); }
+            let src? = fc.decls.source(decl) else { return failed(); }
+            let current = edge.dependee.kind match {
+                .src_header_hash => src.owner.header_hash,
+                .src_body_hash => src.owner.body_hash,
+                _ => return failed(),
+            }
+
+            HostObserveReply.ready(ComptimeVal.from_bool(edge.digest == current))
+        },
         .ensure_body(id) => {
             let src? = fc.decls.source(id) else { return failed(); }
             return failed() while not src.owner.modifiers.is_comptime;
+            pt.observe(Observation.new(.src_header_hash, id.raw_u32().as(u64), src.owner.header_hash));
             pt.observe(Observation.new(.src_body_hash, id.raw_u32().as(u64), src.owner.body_hash));
             load_body(pt, id, input, unit)
         },
@@ -208,13 +227,18 @@ fn execute(
     if fc.decls.source(id) is src? do {
         let flags = src.owner.modifiers;
         return error ComptimeErr.PhaseMismatch while src.owner.item_tag == .fn_def and not flags.is_comptime;
-        let deps = [Observation.new(.src_body_hash, id.raw_u32().as(u64), src.owner.body_hash)];
+        let deps =
+            [
+                Observation.new(.src_body_hash, id.raw_u32().as(u64), src.owner.body_hash),
+                Observation.new(.src_header_hash, id.raw_u32().as(u64), src.owner.header_hash),
+            ];
         if flags.is_pure and flags.is_comptime {
             if memo is cache? do {
                 return eval_memoized(cache, pt, body, args, cap, src.owner.body_hash, deps.as_slice())#;
             }
         }
         pt.observe(deps[0usize].*);
+        pt.observe(deps[1usize].*);
     }
     eval_body_comptime(fc.pool, body, args, cap, .workspace = memo)#
 }

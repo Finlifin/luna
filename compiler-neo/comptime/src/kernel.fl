@@ -33,6 +33,7 @@ struct Vm {
 
     owner: u32 = u32.MAX,
     replayable: bool = true,
+    observed: Vec<luna_fcu.Observation> = Vec<luna_fcu.Observation>.new(),
 
     impl use @errors.error_values;
     impl use @reflection.reflection;
@@ -187,16 +188,40 @@ impl Vm {
         decl
     }
 
-    fn external(*self, id: DeclId, args: Slice<ComptimeVal>) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
-        self.replayable.* = false;
-        let reply = comptime_host_observe(.ensure_body(id))#;
-        reply match {
-            .bytecode(bc) => {
-                return error ComptimeErr.InvalidBody while bc.owner != id;
-                tier1.run(self, bc.ref, args)#
-            },
-            _ => error ComptimeErr.HostFailed,
+    fn dependency(*self, edge: luna_fcu.Observation) {
+        return while not self.replayable.*;
+        for i in 0usize..self.observed.len() {
+            let before = self.observed.get(i).unwrap();
+            continue while before.dependee != edge.dependee;
+            if before.digest != edge.digest {
+                self.replayable.* = false;
+            }
+            return;
         }
+        self.observed.push(edge);
+    }
+
+    fn load_code(*self, id: DeclId) -> #comptime_host_observe !ComptimeErr ComptimeBc<> {
+        let reply = comptime_host_observe(.ensure_body(id))#;
+        let bc = reply match {
+            .bytecode(code) => {
+                self.replayable.* = false;
+                code
+            },
+            .observed_body { code, header, body } => {
+                self.dependency(luna_fcu.Observation.new(.src_header_hash, id.raw_u32().as(u64), header));
+                self.dependency(luna_fcu.Observation.new(.src_body_hash, id.raw_u32().as(u64), body));
+                code
+            },
+            _ => return error ComptimeErr.HostFailed,
+        }
+        return error ComptimeErr.InvalidBody while bc.owner != id;
+        bc
+    }
+
+    fn external(*self, id: DeclId, args: Slice<ComptimeVal>) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
+        let bc = self.load_code(id)#!;
+        tier1.run(self, bc.ref, args)#
     }
 
     fn apply(*self, f: Frame, inst: Inst, tail: Slice<u32>) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {

@@ -168,9 +168,7 @@ impl:environment Vm {
         v: ComptimeVal,
         args: Slice<ComptimeVal>,
     ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
-        self.replayable.* = false;
-        let .bytecode(bc) = comptime_host_observe(.ensure_body(id))# else { return error ComptimeErr.HostFailed; }
-        return error ComptimeErr.HostFailed while bc.owner != id;
+        let bc = self.load_code(id)#!;
         self.enter_closure(bc.ref, v, args)#
     }
 

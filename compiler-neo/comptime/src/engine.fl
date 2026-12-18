@@ -109,6 +109,7 @@ pub enum HostObserveReq {
     reflect_type(TermId),
     reflect { op: u8, selector: u32, subject: TermId, key: u32, variant: u32 },
     ensure_body(DeclId),
+    validate_dependency(luna_fcu.Observation),
     associated_value(TermId),
     check_application { head: DeclId, term: TermId },
 }
@@ -119,6 +120,7 @@ pub enum HostObserveReply {
     ready(ComptimeVal),
     items(Vec<ComptimeVal>),
     bytecode(ComptimeBc<>),
+    observed_body { code: ComptimeBc<>, header: Digest128, body: Digest128 },
     failed(DiagCode),
 }
 
