@@ -524,8 +524,32 @@ impl:types Binder {
         fc.pool.intern(RawTermTag.nominal, 0u32, words.as_slice())
     }
 
+    -- A signature contains the declaration's open binders. Reusing it
+    -- as a closed type can accidentally capture unrelated caller slots.
+    -- Only omit an entire clause list when every slot has a default.
+    fn defaulted_head(*self, id: DeclId) -> bool {
+        let scope? = self.input.*.for_decl(id) else { return false; }
+        let entry? = scope.owner(id) else { return false; }
+        return false while not (entry.item_tag
+            matches .struct_def or .union_def or .enum_def or .newtype_def or .typealias_def);
+        let root = scope.hir.node(entry.node).unwrap();
+        var found = false;
+        for i in 0usize..root.children.len_usize() {
+            let child = scope.hir.node(scope.hir.child(entry.node, i).unwrap()).unwrap();
+            continue while not (child.element matches .clause(.clause_parameter));
+            return false while not infra_binders.has(child.flags, 128u16) or child.children.len < 2u32;
+            found = true;
+        }
+        found
+    }
+
     fn named(*self, id: DeclId) -> !ElabErr TermId {
         let fc = self.fc.*;
+
+        if self.defaulted_head(id) {
+            let args = Slice<TermId>.empty();
+            return self.apply_terms(id, args, Slice<SymId>.empty(), args);
+        }
 
         -- A static retains its identity even after its initial contents
         -- have been evaluated by the constant provider.
@@ -721,4 +745,18 @@ test inherited_quote_reads_use_the_carrier_in_the_enclosing_binder {
     }
     std.panic.assert(body.env_params_slice().is_empty());
     std.panic.assert(expr_tests.contains(body.ref, luna_body_ir.RawOp.lit_term));
+}
+
+test omitted_nominal_defaults_do_not_capture_caller_formals {
+    var code = 0u16;
+    let ok =
+        "struct Bucket where .T: Type = u8 { value: T } "
+        "impl Bucket<.T = T> where T { pub fn new(v: T) -> Self { Bucket<.T = T> { value: v } } } "
+        "fn read(x: R) -> u8 where R { Bucket.new(42u8).value }";
+    let bad =
+        "struct Bucket where .T: Type = u8 { value: T } "
+        "impl Bucket<.T = T> where T { pub fn new(v: T) -> Self { Bucket<.T = T> { value: v } } } "
+        "fn read(x: R) -> R where R { Bucket.new(x).value }";
+    let _ = expr_tests.program(ok, code.ref).unwrap();
+    std.panic.assert(expr_tests.program(bad, code.ref) matches error ElabErr.TypeMismatch);
 }
