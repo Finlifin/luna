@@ -91,6 +91,7 @@ fn by_cases(
 }
 
 struct Requirements where quote fc: *Fcu {
+    construction: ?*derivation.Construction = null,
     pt: *PerThread<fc>,
     u: *UnitElab<>,
     binder: *Binder,
@@ -139,7 +140,7 @@ impl Requirements<fc> where quote fc: *Fcu {
         for i in 0usize..formal.len() {
             args.push(self.instantiate(formal.get(i).unwrap())!);
         }
-        var query = TraitQuery<fc> { pt: self.pt.*, u: self.u.* }
+        var query = TraitQuery<fc> { pt: self.pt.*, u: self.u.*, construction: self.construction.* }
         query.check_trait(subject, iface, args.as_slice(), infra_contracts.trait_phase(fc, iface, self.phase.*))
     }
 
@@ -251,6 +252,7 @@ impl Requirements<fc> where quote fc: *Fcu {
 }
 
 struct TraitQuery where quote fc: *Fcu {
+    construction: ?*derivation.Construction = null,
     pt: *PerThread<fc>,
     u: *UnitElab<>,
 }
@@ -272,7 +274,13 @@ impl TraitQuery<fc> where quote fc: *Fcu {
         }
         let answer = select_trait_impl(self.pt.*, subject, iface, args, phase, u.overlay, u.inf, u.ptc);
         answer match {
-            .selected(_) => {},
+            .selected(record) => {
+                if self.construction.* is check? do {
+                    if record.kind is .frozen_impl(d) do {
+                        check.require_impl(fc, d)!;
+                    }
+                }
+            },
             .blocked { ... } => return error ElabErr.UnresolvedMandatoryObligation,
             .ambiguous { ... } => return error ElabErr.Ambiguous,
             .budget_exceeded => return error ElabErr.BudgetExhausted,

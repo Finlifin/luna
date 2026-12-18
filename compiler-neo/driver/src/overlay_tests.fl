@@ -333,3 +333,20 @@ test selected_derivation_checks_shape_at_the_application {
     std.panic.assert_eq(rejected.exit_code, 1i32);
     std.panic.assert_eq(rejected.diagnostics[0usize].message.as_str(), "derivation strategy requirement is not satisfied");
 }
+
+test derivation_guards_cannot_use_their_own_conclusions {
+    let path = std.fmt.format("/tmp/luna-derive-cycle-{}.fl", std.process.id());
+    let req = SemanticRequest { path: path.as_str() }
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let direct = "trait A {} struct S {} derive fn x for A where requires Self :- A {} derive A.use(x) for S;";
+    let cycle =
+        "trait A {} trait B {} struct S {} derive fn x for A where requires Self :- B {} derive fn y for B where requires Self :- A {} derive B.use(y), A.use(x) for S;";
+    let acyclic =
+        "trait A {} trait B {} struct S {} derive fn x for A where requires Self :- B {} derive fn y for B {} derive A.use(x), B.use(y) for S;";
+    let cases = [direct, cycle, acyclic];
+    for i in 0usize..cases.len() {
+        engine.set_overlay(req.path, cases[i].*).unwrap();
+        let result = engine.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(result.exit_code, (i == 2usize).select(0i32, 1i32));
+    }
+}

@@ -54,7 +54,45 @@ fn prove(query: *Requirements<fc>, id: HirNodeId, depth: u32) -> !ElabErr void w
     }
 }
 
+-- The provisional index contains all candidates so that expansion order
+-- cannot change selection. A chosen generated candidate can only be used
+-- after its own guards have been proved without the current assumption.
+struct Construction {
+    file: UnitInput,
+    active: Vec<DeclId> = Vec<DeclId>.new(),
+    proved: Vec<DeclId> = Vec<DeclId>.new(),
+}
+
+impl Construction {
+    fn require_impl(*self, fc: *Fcu, d: DeclId) -> !ElabErr void {
+        return while self.proved.contains(d);
+        return error ElabErr.TypeMismatch while self.active.contains(d);
+        return error ElabErr.BudgetExhausted while self.active.len() >= 128usize;
+        let file? = self.file.*.for_decl(d) else { return; }
+        let row = file.owner(d).ok_or(ElabErr.InvalidDeclaration)!;
+        self.active.push(d);
+        let result = self.guards(fc, file, d, row.node);
+        let _ = self.active.pop();
+        result!;
+        self.proved.push(d);
+    }
+
+    fn guards(*self, fc: *Fcu, file: UnitInput, owner: DeclId, root: HirNodeId) -> !ElabErr void {
+        for i in 0usize..file.hir.node(root).unwrap().children.len_usize() {
+            let node = file.hir.child(root, i).unwrap();
+            continue while not (file.hir.element(node) matches .clause(.derivation_guard)?);
+            condition(fc, file, owner, node, self)!;
+        }
+    }
+}
+
 fn check(fc: *Fcu, file: UnitInput, owner: DeclId, node: HirNodeId) -> !ElabErr void {
+    var walk = Construction { file: file }
+    walk.active.push(owner);
+    condition(fc, file, owner, node, walk.ref)
+}
+
+fn condition(fc: *Fcu, file: UnitInput, owner: DeclId, node: HirNodeId, active: *Construction) -> !ElabErr void {
     var b = Binder.open(fc, file, owner)!;
     var unit = UnitElab<>.new(owner);
     ingest.register_protocols<fc>(file, unit.ref);
@@ -62,7 +100,7 @@ fn check(fc: *Fcu, file: UnitInput, owner: DeclId, node: HirNodeId) -> !ElabErr 
     b.evidence = unit.ref;
     var pt = PerThread<fc>.new(0u8);
     let phase: StagePhase = if b.owner.modifiers.is_comptime { .comptime_phase } else { .runtime_phase }
-    var q = Requirements<fc> { pt: pt.ref, u: unit.ref, binder: b.ref, inputs: Slice<TypeRef>.empty(), phase: phase }
+    var q = Requirements<fc> { construction: active, pt: pt.ref, u: unit.ref, binder: b.ref, inputs: Slice<TypeRef>.empty(), phase: phase }
     for i in 0usize..file.hir.node(node).unwrap().children.len_usize() {
         prove<fc>(q.ref, b.ref.child(node, i)!, 0u32)!;
     }
