@@ -115,14 +115,22 @@ fn builtin_kind(symbol: str) -> ?NominalKind {
 -- A binding to a compiler-supplied function has a declaration and a
 -- signature, but no executable initializer. Resolve the compiler symbol
 -- at its defining take-view, never through the public declaration name.
-fn builtin_function(fc: *Fcu<>, input: UnitInput, decl: DeclId, node: luna_hir.HirNodeId) -> !ElabErr TermId {
+fn builtin_value(fc: *Fcu<>, input: UnitInput, decl: DeclId, node: luna_hir.HirNodeId) -> !ElabErr TermId {
     let key = input.hir.child(node, 0usize).ok_or(ElabErr.InvalidDeclaration)!;
     let name = input.hir.node(key).unwrap().name.ok_or(ElabErr.InvalidDeclaration)!;
     let symbol = fc.strings.get(name).ok_or(ElabErr.InvalidDeclaration)!;
-    return error ElabErr.InvalidDeclaration while ingest.builtin_binding(fc, input, symbol) != decl;
+
+    -- Overloads can share the operation symbol. Each value still has
+    -- the identity and checked signature of its defining declaration.
+    return error ElabErr.InvalidDeclaration while ingest.compiler_symbol(input, decl) != name;
     let sig = fc.decls.signature(decl).ok_or(ElabErr.InvalidDeclaration)!.term();
+    if sig == TermId.TY_TYPE {
+        var binder = sigs.Binder.open(fc, input, decl)!;
+        return binder.intrinsic(name);
+    }
     return error ElabErr.InvalidType while sigs.function_core(fc, sig).is_none();
     if builtin_kind(symbol) is k? do {
+        return error ElabErr.InvalidDeclaration while ingest.builtin_binding(fc, input, symbol) != decl;
         return error ElabErr.InvalidDeclaration while not fc.decls.set_fields(decl, Slice<TermId>.empty(), .kind = k);
     }
     fc.pool.alloc_term(RawTermTag.VAL_FN_NULLARY, decl.raw_u32())
@@ -151,7 +159,7 @@ where
         let root = owner.body.ok_or(ElabErr.InvalidDeclaration)!;
         let node = input.hir.node(root).unwrap();
         if node.view is v? do {
-            return builtin_function(fc, input, decl, root) while v.kind == .builtin_sym;
+            return builtin_value(fc, input, decl, root) while v.kind == .builtin_sym;
         }
         if node.element is .expr(e) do {
             return relocation(fc, input, decl, root) while input.hir.expr_tag(e) == .refer;

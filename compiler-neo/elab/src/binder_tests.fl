@@ -89,3 +89,33 @@ test associated_value_specializes_a_function_without_binding_its_ordinary_argume
     std.panic.assert_eq(fc.ref.pool.extra_word(bound, 1usize), 1u32);
     std.panic.assert_eq(fc.ref.pool.extra_word(bound, 2usize), TermId.TY_BOOL.raw_u32());
 }
+
+test builtin_overloads_keep_decl_identity_and_type_constants_keep_their_sort {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "pub const Opaque: Type = .Any'builtin; const narrow: pure fn(u32) -> ?u8 = .try_integer_convert'builtin; const wide: pure fn(i32) -> ?i64 = .try_integer_convert'builtin;",
+            fc.ref.strings,
+        );
+    var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    infra_tests.register(input, pt.ref);
+    let rejected = infra_eval.elaborate_const_val(pt.ref, input, input.decl(0usize).unwrap())# {
+        emit_diag(_) => {},
+    }
+    std.panic.assert(rejected matches error unit_elab.ElabErr.InvalidDeclaration);
+    input.builtin_root = file.module;
+    for i in 0usize..3usize {
+        let id = input.decl(i).unwrap();
+        let value = infra_eval.elaborate_const_val(pt.ref, input, id)# {
+            emit_diag(_) => std.panic.panic("unexpected builtin diagnostic"),
+        }
+        let term = value.unwrap();
+        if i == 0usize {
+            std.panic.assert_eq(term, TermId.TY_ANY);
+        } else {
+            std.panic.assert_eq(fc.ref.pool.tag_of(term), RawTermTag.VAL_FN_NULLARY);
+            std.panic.assert_eq(fc.ref.pool.data_of(term), id.raw_u32());
+        }
+    }
+}

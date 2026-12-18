@@ -17,4 +17,4 @@ pub trait Drop {
     fn drop(*self);
 }
 
-pub typealias Any = .Any'builtin;
+pub const Any: Type = .Any'builtin;
