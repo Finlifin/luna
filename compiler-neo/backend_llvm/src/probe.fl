@@ -1,0 +1,497 @@
+use cont_rt.RuntimeTypes;
+use llvm_kit.{Context, Function, LlvmErr, Module, Type as Ty}
+use std.prelude.*;
+
+fn harness(ctx: *Context, m: *Module) -> !LlvmErr void {
+    let t = RuntimeTypes.new(ctx)!;
+    let args_flurry_cap_start = [t.ptr, t.ptr, t.ptr, t.ptr, t.i64, t.i64];
+    let fn_flurry_cap_start = m.declare("flurry_cap_start", t.ptr, args_flurry_cap_start.as_slice(), .reuse = true)!;
+    let args_flurry_cont_resume = [t.ptr, t.ptr, t.ptr, t.ptr];
+    let fn_flurry_cont_resume = m.declare("flurry_cont_resume", t.ptr, args_flurry_cont_resume.as_slice(), .reuse = true)!;
+    let args_flurry_cont_forward = [t.ptr, t.ptr];
+    let fn_flurry_cont_forward = m.procedure("flurry_cont_forward", args_flurry_cont_forward.as_slice(), .reuse = true)!;
+    let args_flurry_cont_abort = [t.ptr, t.ptr];
+    let fn_flurry_cont_abort = m.procedure("flurry_cont_abort", args_flurry_cont_abort.as_slice(), .reuse = true)!;
+    let args_flurry_cont_yield = [t.ptr, t.ptr, t.ptr, t.i64, t.i64];
+    let fn_flurry_cont_yield = m.procedure("flurry_cont_yield", args_flurry_cont_yield.as_slice(), .reuse = true)!;
+    let args_flurry_cont_swap_pool = [t.ptr, t.ptr];
+    let fn_flurry_cont_swap_pool = m.declare("flurry_cont_swap_pool", t.ptr, args_flurry_cont_swap_pool.as_slice(), .reuse = true)!;
+    let args_flurry_cont_operation = [t.ptr];
+    let fn_flurry_cont_operation = m.declare("flurry_cont_operation", t.i64, args_flurry_cont_operation.as_slice(), .reuse = true)!;
+    let args_flurry_cont_args = [t.ptr];
+    let fn_flurry_cont_args = m.declare("flurry_cont_args", t.ptr, args_flurry_cont_args.as_slice(), .reuse = true)!;
+    let args_flurry_cont_origin_thread_id = [t.ptr];
+    let fn_flurry_cont_origin_thread_id =
+        m.declare("flurry_cont_origin_thread_id", t.i64, args_flurry_cont_origin_thread_id.as_slice(), .reuse = true)!;
+    let fn_pthread_self = m.declare("pthread_self", t.i64, Slice<Ty>.empty(), .reuse = true)!;
+    let args_flurry_cont_crosses_c_frame = [t.ptr];
+    let fn_flurry_cont_crosses_c_frame = m.declare("flurry_cont_crosses_c_frame", t.i1, args_flurry_cont_crosses_c_frame.as_slice(), .reuse = true)!;
+    let args_flurry_c_barrier_push = [t.ptr, t.ptr];
+    let fn_flurry_c_barrier_push = m.procedure("flurry_c_barrier_push", args_flurry_c_barrier_push.as_slice(), .reuse = true)!;
+    let args_flurry_c_barrier_pop = [t.ptr, t.ptr];
+    let fn_flurry_c_barrier_pop = m.procedure("flurry_c_barrier_pop", args_flurry_c_barrier_pop.as_slice(), .reuse = true)!;
+    let fn_llvm_trap = m.procedure("llvm.trap", Slice<Ty>.empty(), .reuse = true)!;
+    let args_acquire = [t.ptr, t.i64, t.ptr, t.ptr];
+    let fn_acquire = m.declare("acquire", t.ptr, args_acquire.as_slice(), .reuse = true)!;
+    let args_release = [t.ptr, t.ptr, t.i64, t.ptr];
+    let fn_release = m.procedure("release", args_release.as_slice(), .reuse = true)!;
+    let args_destroy = [t.ptr, t.i32, t.ptr];
+    let fn_destroy = m.procedure("destroy", args_destroy.as_slice(), .convention = .cold, .reuse = true)!;
+    let args_body = [t.ptr, t.ptr, t.ptr];
+    let fn_body = m.procedure("body", args_body.as_slice(), .reuse = true)!;
+    fn_body.attribute(.noinline)!;
+    let args_shell = [t.ptr, t.ptr, t.ptr];
+    let fn_shell = m.procedure("shell", args_shell.as_slice(), .reuse = true)!;
+    fn_shell.attribute(.noinline)!;
+    let args_bounce = [t.ptr, t.ptr, t.ptr];
+    let fn_bounce = m.procedure("bounce", args_bounce.as_slice(), .reuse = true)!;
+    fn_bounce.attribute(.noinline)!;
+    let args_stress = [t.ptr];
+    let fn_stress = m.declare("stress", t.i1, args_stress.as_slice(), .reuse = true)!;
+    let fn_main = m.declare("main", t.i32, Slice<Ty>.empty(), .reuse = true)!;
+    let args_flurry_probe = [t.ptr, t.ptr, t.ptr];
+    let fn_flurry_probe = m.declare("flurry_probe", t.i32, args_flurry_probe.as_slice(), .reuse = true)!;
+    let g_slot = m.global_variable(fn_main.zero(ctx.array(t.i8, 65536u64)!)!)!;
+    g_slot.alignment(16u32)!;
+    let g_trace = m.global_variable(fn_main.zero(t.i32)!)!;
+    let g_returns = m.global_variable(fn_main.zero(t.i32)!)!;
+    let fields = [fn_main.function_address(fn_acquire)!, fn_main.function_address(fn_release)!, fn_main.global_address(g_returns)!];
+    let g_table = m.global_variable(fn_main.constant_struct(fields.as_slice())!)!;
+
+    build_acquire(t, fn_acquire, g_slot)!;
+    build_release(t, fn_release, g_returns, g_slot, fn_llvm_trap)!;
+    build_destroy(t, fn_destroy, g_trace, fn_flurry_cap_start, fn_flurry_cont_abort, fn_body)!;
+    build_body(t, fn_body, ctx, fn_destroy, fn_flurry_cont_yield)!;
+    build_shell(t, fn_shell, ctx, fn_destroy, fn_flurry_cap_start, fn_body, fn_flurry_cont_forward, fn_llvm_trap)!;
+    build_bounce(t, fn_bounce, ctx, fn_flurry_c_barrier_push, fn_flurry_cont_yield, fn_flurry_c_barrier_pop)!;
+    build_stress(
+        t,
+        fn_stress,
+        fn_flurry_cap_start,
+        fn_bounce,
+        fn_flurry_cont_origin_thread_id,
+        fn_pthread_self,
+        fn_flurry_cont_operation,
+        fn_flurry_cont_crosses_c_frame,
+        fn_flurry_cont_resume,
+    )!;
+    build_main(
+        t,
+        fn_main,
+        ctx,
+        fn_flurry_cap_start,
+        fn_body,
+        fn_flurry_cont_operation,
+        fn_flurry_cont_args,
+        fn_flurry_cont_resume,
+        fn_flurry_cont_swap_pool,
+        g_table,
+        fn_stress,
+        fn_flurry_cont_abort,
+        g_returns,
+        g_trace,
+        fn_shell,
+    )!;
+    build_flurry_probe(
+        t,
+        fn_flurry_probe,
+        ctx,
+        fn_flurry_cont_swap_pool,
+        fn_stress,
+        fn_flurry_cap_start,
+        fn_body,
+        fn_shell,
+        fn_flurry_cont_abort,
+        g_trace,
+    )!;
+}
+
+fn build_acquire(t: RuntimeTypes, f: Function, g_slot: llvm_kit.Global) -> !LlvmErr void {
+    let v_pool = f.parameter(0u32)!;
+    let v_wanted = f.parameter(1u32)!;
+    let v_capacity = f.parameter(2u32)!;
+    let v_receipt = f.parameter(3u32)!;
+    let bb_entry = f.entry();
+    let build_entry = bb_entry.builder();
+    build_entry.store(unsafe { build_entry.indirect(v_capacity, t.i64) }!, f.constant_of(t.i64, 65536u64)!)!;
+    let v_owner = build_entry.gep(unsafe { build_entry.indirect(v_receipt, t.i64) }!, f.constant_of(t.i32, 1u64)!)!.address();
+    let v_token = build_entry.gep(unsafe { build_entry.indirect(v_receipt, t.i64) }!, f.constant_of(t.i32, 2u64)!)!.address();
+    let v_top = build_entry.gep(unsafe { build_entry.indirect(f.global_address(g_slot)!, t.i8) }!, f.constant_of(t.i64, 65536u64)!)!.address();
+    build_entry.store(unsafe { build_entry.indirect(v_receipt, t.ptr) }!, v_top)!;
+    build_entry.store(unsafe { build_entry.indirect(v_owner, t.i64) }!, f.constant_of(t.i64, 41u64)!)!;
+    build_entry.store(unsafe { build_entry.indirect(v_token, t.i64) }!, f.constant_of(t.i64, 93u64)!)!;
+    let v_ok = build_entry.compare(.ule, v_wanted, f.constant_of(t.i64, 65536u64)!)!;
+    let v_slot = build_entry.select(v_ok, f.global_address(g_slot)!, f.zero(t.ptr)!)!;
+    build_entry.ret(v_slot)!;
+}
+
+fn build_release(t: RuntimeTypes, f: Function, g_returns: llvm_kit.Global, g_slot: llvm_kit.Global, fn_llvm_trap: Function) -> !LlvmErr void {
+    let v_origin = f.parameter(0u32)!;
+    let v_base = f.parameter(1u32)!;
+    let v_bytes = f.parameter(2u32)!;
+    let v_receipt = f.parameter(3u32)!;
+    let bb_entry = f.entry();
+    let bb_invalid = f.block();
+    let bb_done = f.block();
+    let build_entry = bb_entry.builder();
+    let v_owner = build_entry.gep(unsafe { build_entry.indirect(v_receipt, t.i64) }!, f.constant_of(t.i32, 1u64)!)!.address();
+    let v_token = build_entry.gep(unsafe { build_entry.indirect(v_receipt, t.i64) }!, f.constant_of(t.i32, 2u64)!)!.address();
+    let v_pool = build_entry.load(unsafe { build_entry.indirect(v_owner, t.i64) }!)!;
+    let v_value = build_entry.load(unsafe { build_entry.indirect(v_token, t.i64) }!)!;
+    let v_o = build_entry.compare(.eq, v_pool, f.constant_of(t.i64, 41u64)!)!;
+    let v_v = build_entry.compare(.eq, v_value, f.constant_of(t.i64, 93u64)!)!;
+    let v_receipt_ok = build_entry.arithmetic(.bit_and, v_o, v_v)!;
+    let v_owned = build_entry.compare(.eq, v_origin, f.global_address(g_returns)!)!;
+    let v_exact = build_entry.compare(.eq, v_bytes, f.constant_of(t.i64, 65536u64)!)!;
+    let v_same = build_entry.compare(.eq, v_base, f.global_address(g_slot)!)!;
+    let v_both = build_entry.arithmetic(.bit_and, v_owned, v_exact)!;
+    let v_slot_ok = build_entry.arithmetic(.bit_and, v_both, v_same)!;
+    let v_ok = build_entry.arithmetic(.bit_and, v_slot_ok, v_receipt_ok)!;
+    build_entry.cond_branch(v_ok, bb_done, bb_invalid)!;
+    let build_invalid = bb_invalid.builder();
+    build_invalid.call_void(fn_llvm_trap, Slice<llvm_kit.Value>.empty())!;
+    build_invalid.unreachable()!;
+    let build_done = bb_done.builder();
+    let v_count = build_done.load(unsafe { build_done.indirect(v_origin, t.i32) }!)!;
+    let v_n = build_done.arithmetic(.add, v_count, f.constant_of(t.i32, 1u64)!)!;
+    build_done.store(unsafe { build_done.indirect(v_origin, t.i32) }!, v_n)!;
+    build_done.ret_void()!;
+}
+
+fn build_destroy(t: RuntimeTypes, f: Function, g_trace: llvm_kit.Global, start: Function, abort_fn: Function, body: Function) -> !LlvmErr void {
+    let v_frame = f.parameter(0u32)!;
+    let v_live = f.parameter(1u32)!;
+    let v_ctx = f.parameter(2u32)!;
+    let bb_entry = f.entry();
+    let build_entry = bb_entry.builder();
+    let v_n = build_entry.load(unsafe { build_entry.indirect(v_frame, t.i32) }!)!;
+    let v_t = build_entry.load(unsafe { build_entry.indirect(f.global_address(g_trace)!, t.i32) }!)!;
+    let v_a = build_entry.arithmetic(.mul, v_t, f.constant_of(t.i32, 10u64)!)!;
+    let v_b = build_entry.arithmetic(.add, v_a, v_n)!;
+    build_entry.store(unsafe { build_entry.indirect(f.global_address(g_trace)!, t.i32) }!, v_b)!;
+
+    -- The outer destructor starts and aborts another suspended body
+    -- during cancellation. Its two drops append 21 to the trace 213.
+    let nested = f.block();
+    let done = f.block();
+    build_entry.cond_branch(build_entry.compare(.eq, v_n, f.constant_of(t.i32, 3u64)!)!, nested, done)!;
+    let b = nested.builder();
+    let out = f.stack_slot(t.i32)!;
+    let args = [f.function_address(body)!, f.zero(t.ptr)!, out.address(), v_ctx, f.zero(t.i64)!, f.constant_of(t.i64, 4u64)!];
+    let k = b.call(start, args.as_slice())!;
+    let cancel = [k, v_ctx];
+    b.call_void(abort_fn, cancel.as_slice())!;
+    b.branch(done)!;
+    done.builder().ret_void()!;
+}
+
+fn build_body(t: RuntimeTypes, f: Function, ctx: *Context, fn_destroy: Function, fn_flurry_cont_yield: Function) -> !LlvmErr void {
+    let v_env = f.parameter(0u32)!;
+    let v_out = f.parameter(1u32)!;
+    let v_ctx = f.parameter(2u32)!;
+    let bb_entry = f.entry();
+    let build_entry = bb_entry.builder();
+    let v_a = f.aligned_slot(t.i32, 16u32)!.address();
+    let v_b = f.aligned_slot(t.i32, 16u32)!.address();
+    build_entry.store(unsafe { build_entry.indirect(v_a, t.i32) }!, f.constant_of(t.i32, 1u64)!)!;
+    build_entry.store(unsafe { build_entry.indirect(v_b, t.i32) }!, f.constant_of(t.i32, 2u64)!)!;
+    let v_old = build_entry.load(unsafe { build_entry.indirect(v_ctx, t.ptr) }!)!;
+    let v_one = f.stack_slot(ctx.array(t.ptr, 4u64)!)!.address();
+    let v_two = f.stack_slot(ctx.array(t.ptr, 4u64)!)!.address();
+    let v_first = build_entry.gep(unsafe { build_entry.indirect(v_one, t.ptr) }!, f.constant_of(t.i32, 1u64)!)!.address();
+    let v_first2 = build_entry.gep(unsafe { build_entry.indirect(v_one, t.ptr) }!, f.constant_of(t.i32, 2u64)!)!.address();
+    let v_first3 = build_entry.gep(unsafe { build_entry.indirect(v_one, t.ptr) }!, f.constant_of(t.i32, 3u64)!)!.address();
+    build_entry.store(unsafe { build_entry.indirect(v_one, t.ptr) }!, v_old)!;
+    build_entry.store(unsafe { build_entry.indirect(v_first, t.ptr) }!, f.function_address(fn_destroy)!)!;
+    build_entry.store(unsafe { build_entry.indirect(v_first2, t.ptr) }!, v_a)!;
+    build_entry.store(unsafe { build_entry.indirect(v_first3, t.i64) }!, f.constant_of(t.i64, 1u64)!)!;
+    let v_second = build_entry.gep(unsafe { build_entry.indirect(v_two, t.ptr) }!, f.constant_of(t.i32, 1u64)!)!.address();
+    let v_second2 = build_entry.gep(unsafe { build_entry.indirect(v_two, t.ptr) }!, f.constant_of(t.i32, 2u64)!)!.address();
+    let v_second3 = build_entry.gep(unsafe { build_entry.indirect(v_two, t.ptr) }!, f.constant_of(t.i32, 3u64)!)!.address();
+    build_entry.store(unsafe { build_entry.indirect(v_two, t.ptr) }!, v_one)!;
+    build_entry.store(unsafe { build_entry.indirect(v_second, t.ptr) }!, f.function_address(fn_destroy)!)!;
+    build_entry.store(unsafe { build_entry.indirect(v_second2, t.ptr) }!, v_b)!;
+    build_entry.store(unsafe { build_entry.indirect(v_second3, t.i64) }!, f.constant_of(t.i64, 1u64)!)!;
+    build_entry.store(unsafe { build_entry.indirect(v_ctx, t.ptr) }!, v_two)!;
+    let v_x = f.stack_slot(t.i32)!.address();
+    let v_y = f.stack_slot(t.i32)!.address();
+    let args_21 = [v_ctx, v_a, v_x, f.constant_of(t.i64, 4u64)!, f.constant_of(t.i64, 111u64)!];
+    build_entry.call_void(fn_flurry_cont_yield, args_21.as_slice())!;
+    let args_22 = [v_ctx, v_b, v_y, f.constant_of(t.i64, 4u64)!, f.constant_of(t.i64, 222u64)!];
+    build_entry.call_void(fn_flurry_cont_yield, args_22.as_slice())!;
+    let v_v = build_entry.load(unsafe { build_entry.indirect(v_x, t.i32) }!)!;
+    let v_w = build_entry.load(unsafe { build_entry.indirect(v_y, t.i32) }!)!;
+    let v_sum = build_entry.arithmetic(.add, v_v, v_w)!;
+    build_entry.store(unsafe { build_entry.indirect(v_out, t.i32) }!, v_sum)!;
+    build_entry.store(unsafe { build_entry.indirect(v_ctx, t.ptr) }!, v_old)!;
+    build_entry.ret_void()!;
+}
+
+fn build_shell(
+    t: RuntimeTypes,
+    f: Function,
+    ctx: *Context,
+    fn_destroy: Function,
+    fn_flurry_cap_start: Function,
+    fn_body: Function,
+    fn_flurry_cont_forward: Function,
+    fn_llvm_trap: Function,
+) -> !LlvmErr void {
+    let v_env = f.parameter(0u32)!;
+    let v_out = f.parameter(1u32)!;
+    let v_ctx = f.parameter(2u32)!;
+    let bb_entry = f.entry();
+    let build_entry = bb_entry.builder();
+    let v_id = f.stack_slot(t.i32)!.address();
+    build_entry.store(unsafe { build_entry.indirect(v_id, t.i32) }!, f.constant_of(t.i32, 3u64)!)!;
+    let v_node = f.stack_slot(ctx.array(t.ptr, 4u64)!)!.address();
+    let v_fn = build_entry.gep(unsafe { build_entry.indirect(v_node, t.ptr) }!, f.constant_of(t.i32, 1u64)!)!.address();
+    let v_data = build_entry.gep(unsafe { build_entry.indirect(v_node, t.ptr) }!, f.constant_of(t.i32, 2u64)!)!.address();
+    let v_live = build_entry.gep(unsafe { build_entry.indirect(v_node, t.ptr) }!, f.constant_of(t.i32, 3u64)!)!.address();
+    build_entry.store(unsafe { build_entry.indirect(v_node, t.ptr) }!, f.zero(t.ptr)!)!;
+    build_entry.store(unsafe { build_entry.indirect(v_fn, t.ptr) }!, f.function_address(fn_destroy)!)!;
+    build_entry.store(unsafe { build_entry.indirect(v_data, t.ptr) }!, v_id)!;
+    build_entry.store(unsafe { build_entry.indirect(v_live, t.i64) }!, f.constant_of(t.i64, 1u64)!)!;
+    build_entry.store(unsafe { build_entry.indirect(v_ctx, t.ptr) }!, v_node)!;
+    let args_k = [f.function_address(fn_body)!, f.zero(t.ptr)!, v_out, v_ctx, f.constant_of(t.i64, 0u64)!, f.constant_of(t.i64, 4u64)!];
+    let v_k = build_entry.call(fn_flurry_cap_start, args_k.as_slice())!;
+    let args_24 = [v_ctx, v_k];
+    build_entry.call_void(fn_flurry_cont_forward, args_24.as_slice())!;
+    build_entry.call_void(fn_llvm_trap, Slice<llvm_kit.Value>.empty())!;
+    build_entry.unreachable()!;
+}
+
+fn build_bounce(
+    t: RuntimeTypes,
+    f: Function,
+    ctx: *Context,
+    fn_flurry_c_barrier_push: Function,
+    fn_flurry_cont_yield: Function,
+    fn_flurry_c_barrier_pop: Function,
+) -> !LlvmErr void {
+    let v_env = f.parameter(0u32)!;
+    let v_out = f.parameter(1u32)!;
+    let v_ctx = f.parameter(2u32)!;
+    let bb_entry = f.entry();
+    let bb_loop = f.block();
+    let bb_done = f.block();
+    let build_entry = bb_entry.builder();
+    let v_barrier = f.stack_slot(ctx.array(t.ptr, 4u64)!)!.address();
+    let v_y = f.stack_slot(t.i64)!.address();
+    let args_25 = [v_ctx, v_barrier];
+    build_entry.call_void(fn_flurry_c_barrier_push, args_25.as_slice())!;
+    build_entry.branch(bb_loop)!;
+    let build_loop = bb_loop.builder();
+    let args_args_i = [f.constant_of(t.i64, 0u64)!];
+    let args_i = [bb_entry];
+    let v_i = build_loop.phi(args_args_i.as_slice(), args_i.as_slice())!;
+    let args_28 = [v_ctx, f.zero(t.ptr)!, v_y, f.constant_of(t.i64, 8u64)!, v_i];
+    build_loop.call_void(fn_flurry_cont_yield, args_28.as_slice())!;
+    let v_received = build_loop.load(unsafe { build_loop.indirect(v_y, t.i64) }!)!;
+    let v_next = build_loop.arithmetic(.add, v_i, v_received)!;
+    let v_more = build_loop.compare(.ult, v_next, f.constant_of(t.i64, 10000u64)!)!;
+    build_loop.cond_branch(v_more, bb_loop, bb_done)!;
+    let build_done = bb_done.builder();
+    let args_29 = [v_ctx, v_barrier];
+    build_done.call_void(fn_flurry_c_barrier_pop, args_29.as_slice())!;
+    build_done.store(unsafe { build_done.indirect(v_out, t.i64) }!, v_next)!;
+    build_done.ret_void()!;
+    build_loop.incoming(v_i, bb_loop, v_next)!;
+}
+
+fn build_stress(
+    t: RuntimeTypes,
+    f: Function,
+    fn_flurry_cap_start: Function,
+    fn_bounce: Function,
+    fn_flurry_cont_origin_thread_id: Function,
+    fn_pthread_self: Function,
+    fn_flurry_cont_operation: Function,
+    fn_flurry_cont_crosses_c_frame: Function,
+    fn_flurry_cont_resume: Function,
+) -> !LlvmErr void {
+    let v_ctx = f.parameter(0u32)!;
+    let bb_entry = f.entry();
+    let bb_loop = f.block();
+    let bb_resume = f.block();
+    let bb_failed = f.block();
+    let bb_done = f.block();
+    let build_entry = bb_entry.builder();
+    let v_out = f.stack_slot(t.i64)!.address();
+    let v_y = f.stack_slot(t.i64)!.address();
+    build_entry.store(unsafe { build_entry.indirect(v_y, t.i64) }!, f.constant_of(t.i64, 1u64)!)!;
+    let args_first = [f.function_address(fn_bounce)!, f.zero(t.ptr)!, v_out, v_ctx, f.constant_of(t.i64, 0u64)!, f.constant_of(t.i64, 8u64)!];
+    let v_first = build_entry.call(fn_flurry_cap_start, args_first.as_slice())!;
+    let args_owner = [v_first];
+    let v_owner = build_entry.call(fn_flurry_cont_origin_thread_id, args_owner.as_slice())!;
+    let v_current = build_entry.call(fn_pthread_self, Slice<llvm_kit.Value>.empty())!;
+    let v_same = build_entry.compare(.eq, v_owner, v_current)!;
+    build_entry.branch(bb_loop)!;
+    let build_loop = bb_loop.builder();
+    let args_args_i_at_33 = [f.constant_of(t.i64, 0u64)!];
+    let args_i_at_33 = [bb_entry];
+    let v_i = build_loop.phi(args_args_i_at_33.as_slice(), args_i_at_33.as_slice())!;
+    let args_args_k_at_35 = [v_first];
+    let args_k_at_35 = [bb_entry];
+    let v_k = build_loop.phi(args_args_k_at_35.as_slice(), args_k_at_35.as_slice())!;
+    let args_op = [v_k];
+    let v_op = build_loop.call(fn_flurry_cont_operation, args_op.as_slice())!;
+    let args_crosses = [v_k];
+    let v_crosses = build_loop.call(fn_flurry_cont_crosses_c_frame, args_crosses.as_slice())!;
+    let v_expected = build_loop.compare(.eq, v_op, v_i)!;
+    let v_ok = build_loop.arithmetic(.bit_and, v_crosses, v_expected)!;
+    build_loop.cond_branch(v_ok, bb_resume, bb_failed)!;
+    let build_resume = bb_resume.builder();
+    let args_later = [v_k, v_y, v_out, v_ctx];
+    let v_later = build_resume.call(fn_flurry_cont_resume, args_later.as_slice())!;
+    let v_next = build_resume.arithmetic(.add, v_i, f.constant_of(t.i64, 1u64)!)!;
+    let v_more = build_resume.compare(.ne, v_later, f.zero(t.ptr)!)!;
+    build_resume.cond_branch(v_more, bb_loop, bb_done)!;
+    let build_failed = bb_failed.builder();
+    build_failed.ret(f.boolean(false))!;
+    let build_done = bb_done.builder();
+    let v_n = build_done.load(unsafe { build_done.indirect(v_out, t.i64) }!)!;
+    let v_count = build_done.compare(.eq, v_n, f.constant_of(t.i64, 10000u64)!)!;
+    let v_pass = build_done.arithmetic(.bit_and, v_same, v_count)!;
+    build_done.ret(v_pass)!;
+    build_loop.incoming(v_i, bb_resume, v_next)!;
+    build_loop.incoming(v_k, bb_resume, v_later)!;
+}
+
+fn build_main(
+    t: RuntimeTypes,
+    f: Function,
+    ctx: *Context,
+    fn_flurry_cap_start: Function,
+    fn_body: Function,
+    fn_flurry_cont_operation: Function,
+    fn_flurry_cont_args: Function,
+    fn_flurry_cont_resume: Function,
+    fn_flurry_cont_swap_pool: Function,
+    g_table: llvm_kit.Global,
+    fn_stress: Function,
+    fn_flurry_cont_abort: Function,
+    g_returns: llvm_kit.Global,
+    g_trace: llvm_kit.Global,
+    fn_shell: Function,
+) -> !LlvmErr void {
+    let bb_entry = f.entry();
+    let build_entry = bb_entry.builder();
+    let v_ctx = f.aligned_slot(ctx.array(t.ptr, 8u64)!, 64u32)!.address();
+    build_entry.store(unsafe { build_entry.indirect(v_ctx, ctx.array(t.ptr, 8u64)!) }!, f.zero(ctx.array(t.ptr, 8u64)!)!)!;
+    let v_a = f.stack_slot(t.i32)!.address();
+    let v_b = f.stack_slot(t.i32)!.address();
+    let v_c = f.stack_slot(t.i32)!.address();
+    let v_x = f.stack_slot(t.i32)!.address();
+    let v_y = f.stack_slot(t.i32)!.address();
+    build_entry.store(unsafe { build_entry.indirect(v_x, t.i32) }!, f.constant_of(t.i32, 19u64)!)!;
+    build_entry.store(unsafe { build_entry.indirect(v_y, t.i32) }!, f.constant_of(t.i32, 24u64)!)!;
+    let args_k_at_39 = [f.function_address(fn_body)!, f.zero(t.ptr)!, v_a, v_ctx, f.constant_of(t.i64, 0u64)!, f.constant_of(t.i64, 4u64)!];
+    let v_k = build_entry.call(fn_flurry_cap_start, args_k_at_39.as_slice())!;
+    let args_first_at_40 = [v_k];
+    let v_first = build_entry.call(fn_flurry_cont_operation, args_first_at_40.as_slice())!;
+    let args_arg = [v_k];
+    let v_arg = build_entry.call(fn_flurry_cont_args, args_arg.as_slice())!;
+    let v_addr = build_entry.cast(.ptrtoint, v_arg, t.i64)!;
+    let v_low = build_entry.arithmetic(.bit_and, v_addr, f.constant_of(t.i64, 15u64)!)!;
+    let v_aligned = build_entry.compare(.eq, v_low, f.constant_of(t.i64, 0u64)!)!;
+    let args_k2 = [v_k, v_x, v_b, v_ctx];
+    let v_k2 = build_entry.call(fn_flurry_cont_resume, args_k2.as_slice())!;
+    let args_second = [v_k2];
+    let v_second = build_entry.call(fn_flurry_cont_operation, args_second.as_slice())!;
+    let args_k3 = [v_k2, v_y, v_c, v_ctx];
+    let v_k3 = build_entry.call(fn_flurry_cont_resume, args_k3.as_slice())!;
+    let v_value = build_entry.load(unsafe { build_entry.indirect(v_c, t.i32) }!)!;
+    let v_g1 = build_entry.compare(.eq, v_first, f.constant_of(t.i64, 111u64)!)!;
+    let v_g2 = build_entry.compare(.eq, v_second, f.constant_of(t.i64, 222u64)!)!;
+    let v_g3 = build_entry.compare(.eq, v_value, f.constant_of(t.i32, 43u64)!)!;
+    let v_g4 = build_entry.compare(.eq, v_k3, f.zero(t.ptr)!)!;
+    let args_old = [v_ctx, f.global_address(g_table)!];
+    let v_old = build_entry.call(fn_flurry_cont_swap_pool, args_old.as_slice())!;
+    let args_stress_ok = [v_ctx];
+    let v_stress_ok = build_entry.call(fn_stress, args_stress_ok.as_slice())!;
+    let args_failed = [f.function_address(fn_body)!, f.zero(t.ptr)!, v_a, v_ctx, f.constant_of(t.i64, 131072u64)!, f.constant_of(t.i64, 4u64)!];
+    let v_failed = build_entry.call(fn_flurry_cap_start, args_failed.as_slice())!;
+    let v_oom = build_entry.compare(.eq, v_failed, build_entry.cast(.inttoptr, f.constant_of(t.i64, 1u64)!, t.ptr)!)!;
+    let args_bad = [f.function_address(fn_body)!, f.zero(t.ptr)!, v_b, v_ctx, f.constant_of(t.i64, 65536u64)!, f.constant_of(t.i64, 65536u64)!];
+    let v_bad = build_entry.call(fn_flurry_cap_start, args_bad.as_slice())!;
+    let v_oversize = build_entry.compare(.eq, v_bad, build_entry.cast(.inttoptr, f.constant_of(t.i64, 1u64)!, t.ptr)!)!;
+    let args_pending = [f.function_address(fn_body)!, f.zero(t.ptr)!, v_b, v_ctx, f.constant_of(t.i64, 0u64)!, f.constant_of(t.i64, 4u64)!];
+    let v_pending = build_entry.call(fn_flurry_cap_start, args_pending.as_slice())!;
+    let args_restore = [v_ctx, v_old];
+    let v_restore = build_entry.call(fn_flurry_cont_swap_pool, args_restore.as_slice())!;
+    build_entry.store(unsafe { build_entry.indirect(f.global_address(g_table)!, t.pool) }!, f.zero(t.pool)!)!;
+    let args_51 = [v_pending, v_ctx];
+    build_entry.call_void(fn_flurry_cont_abort, args_51.as_slice())!;
+    let v_count = build_entry.load(unsafe { build_entry.indirect(f.global_address(g_returns)!, t.i32) }!)!;
+    let v_trace = build_entry.load(unsafe { build_entry.indirect(f.global_address(g_trace)!, t.i32) }!)!;
+    let v_released = build_entry.compare(.eq, v_count, f.constant_of(t.i32, 3u64)!)!;
+    let v_lifo = build_entry.compare(.eq, v_trace, f.constant_of(t.i32, 21u64)!)!;
+    build_entry.store(unsafe { build_entry.indirect(f.global_address(g_trace)!, t.i32) }!, f.constant_of(t.i32, 0u64)!)!;
+    let args_nested = [f.function_address(fn_shell)!, f.zero(t.ptr)!, v_b, v_ctx, f.constant_of(t.i64, 0u64)!, f.constant_of(t.i64, 4u64)!];
+    let v_nested = build_entry.call(fn_flurry_cap_start, args_nested.as_slice())!;
+    let args_53 = [v_nested, v_ctx];
+    build_entry.call_void(fn_flurry_cont_abort, args_53.as_slice())!;
+    let v_order = build_entry.load(unsafe { build_entry.indirect(f.global_address(g_trace)!, t.i32) }!)!;
+    let v_inner_first = build_entry.compare(.eq, v_order, f.constant_of(t.i32, 21321u64)!)!;
+    let v_a1 = build_entry.arithmetic(.bit_and, v_g1, v_g2)!;
+    let v_a2 = build_entry.arithmetic(.bit_and, v_g3, v_g4)!;
+    let v_a3 = build_entry.arithmetic(.bit_and, v_released, v_lifo)!;
+    let v_a4 = build_entry.arithmetic(.bit_and, v_aligned, v_oom)!;
+    let v_j1 = build_entry.arithmetic(.bit_and, v_a1, v_a2)!;
+    let v_j2 = build_entry.arithmetic(.bit_and, v_a3, v_a4)!;
+    let v_basic = build_entry.arithmetic(.bit_and, v_j1, v_j2)!;
+    let v_ok0 = build_entry.arithmetic(.bit_and, v_basic, v_inner_first)!;
+    let v_ok1 = build_entry.arithmetic(.bit_and, v_ok0, v_oversize)!;
+    let v_ok = build_entry.arithmetic(.bit_and, v_ok1, v_stress_ok)!;
+    let v_status = build_entry.select(v_ok, f.constant_of(t.i32, 0u64)!, f.constant_of(t.i32, 1u64)!)!;
+    build_entry.ret(v_status)!;
+}
+
+fn build_flurry_probe(
+    t: RuntimeTypes,
+    f: Function,
+    ctx: *Context,
+    fn_flurry_cont_swap_pool: Function,
+    fn_stress: Function,
+    fn_flurry_cap_start: Function,
+    fn_body: Function,
+    fn_shell: Function,
+    fn_flurry_cont_abort: Function,
+    g_trace: llvm_kit.Global,
+) -> !LlvmErr void {
+    let v_acquire = f.parameter(0u32)!;
+    let v_release = f.parameter(1u32)!;
+    let v_pool = f.parameter(2u32)!;
+    let bb_entry = f.entry();
+    let build_entry = bb_entry.builder();
+    let v_ctx = f.aligned_slot(ctx.array(t.ptr, 8u64)!, 64u32)!.address();
+    build_entry.store(unsafe { build_entry.indirect(v_ctx, ctx.array(t.ptr, 8u64)!) }!, f.zero(ctx.array(t.ptr, 8u64)!)!)!;
+    let v_table = f.stack_slot(ctx.array(t.ptr, 3u64)!)!.address();
+    let v_rp = build_entry.gep(unsafe { build_entry.indirect(v_table, t.ptr) }!, f.constant_of(t.i32, 1u64)!)!.address();
+    let v_pp = build_entry.gep(unsafe { build_entry.indirect(v_table, t.ptr) }!, f.constant_of(t.i32, 2u64)!)!.address();
+    build_entry.store(unsafe { build_entry.indirect(v_table, t.ptr) }!, v_acquire)!;
+    build_entry.store(unsafe { build_entry.indirect(v_rp, t.ptr) }!, v_release)!;
+    build_entry.store(unsafe { build_entry.indirect(v_pp, t.ptr) }!, v_pool)!;
+    let args_old_at_54 = [v_ctx, v_table];
+    let v_old = build_entry.call(fn_flurry_cont_swap_pool, args_old_at_54.as_slice())!;
+    let args_success = [v_ctx];
+    let v_success = build_entry.call(fn_stress, args_success.as_slice())!;
+    let v_out = f.stack_slot(t.i32)!.address();
+    let args_large = [f.function_address(fn_body)!, f.zero(t.ptr)!, v_out, v_ctx, f.constant_of(t.i64, 131072u64)!, f.constant_of(t.i64, 4u64)!];
+    let v_large = build_entry.call(fn_flurry_cap_start, args_large.as_slice())!;
+    let v_failed = build_entry.compare(.eq, v_large, build_entry.cast(.inttoptr, f.constant_of(t.i64, 1u64)!, t.ptr)!)!;
+    let args_pending_at_57 = [f.function_address(fn_shell)!, f.zero(t.ptr)!, v_out, v_ctx, f.constant_of(t.i64, 0u64)!, f.constant_of(t.i64, 4u64)!];
+    let v_pending = build_entry.call(fn_flurry_cap_start, args_pending_at_57.as_slice())!;
+    let args_restore_at_58 = [v_ctx, v_old];
+    let v_restore = build_entry.call(fn_flurry_cont_swap_pool, args_restore_at_58.as_slice())!;
+    build_entry.store(unsafe { build_entry.indirect(v_table, ctx.array(t.ptr, 3u64)!) }!, f.zero(ctx.array(t.ptr, 3u64)!)!)!;
+    let args_59 = [v_pending, v_ctx];
+    build_entry.call_void(fn_flurry_cont_abort, args_59.as_slice())!;
+    let v_trace = build_entry.load(unsafe { build_entry.indirect(f.global_address(g_trace)!, t.i32) }!)!;
+    let v_lifo = build_entry.compare(.eq, v_trace, f.constant_of(t.i32, 21321u64)!)!;
+    let v_test1 = build_entry.arithmetic(.bit_and, v_success, v_failed)!;
+    let v_test2 = build_entry.arithmetic(.bit_and, v_test1, v_lifo)!;
+    let v_result = build_entry.select(v_test2, f.constant_of(t.i32, 42u64)!, f.constant_of(t.i32, 1u64)!)!;
+    build_entry.ret(v_result)!;
+}

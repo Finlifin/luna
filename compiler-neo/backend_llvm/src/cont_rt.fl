@@ -12,762 +12,1291 @@ fn drop_convention(target: TargetSpec) -> str {
     if target.arch == .x86_64 or target.arch == .x86 { "coldcc " } else { "" }
 }
 
-fn runtime(target: TargetSpec) -> !LlvmBackendErr String<> {
-    return error LlvmBackendErr.UnsupportedTarget while target.os != .linux
+use llvm_kit.{Context, Function, LlvmErr, Module, Type as Ty}
+
+fn switch_amd64() -> str {
+@builtin.str.raw {
+    .text
+    .p2align 4
+    .globl flurry_ctx_switch
+    .hidden flurry_ctx_switch
+    .type flurry_ctx_switch,@function
+    flurry_ctx_switch:
+    pushq %rbp
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    subq $8,%rsp
+    stmxcsr (%rsp)
+    fnstcw 4(%rsp)
+    movq %rsp,(%rdi)
+    movq %rsi,%rsp
+    ldmxcsr (%rsp)
+    fldcw 4(%rsp)
+    addq $8,%rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    popq %rbp
+    retq
+    .size flurry_ctx_switch,.-flurry_ctx_switch
+    .p2align 4
+    .globl flurry_ctx_seed
+    .hidden flurry_ctx_seed
+    .type flurry_ctx_seed,@function
+    flurry_ctx_seed:
+    stmxcsr (%rdi)
+    fnstcw 4(%rdi)
+    movq %rsi,24(%rdi)
+    movq %rdx,32(%rdi)
+    leaq flurry_ctx_trampoline(%rip),%rax
+    movq %rax,56(%rdi)
+    retq
+    .size flurry_ctx_seed,.-flurry_ctx_seed
+    .p2align 4
+    .hidden flurry_ctx_trampoline
+    .type flurry_ctx_trampoline,@function
+    flurry_ctx_trampoline:
+    movq %r13,%rdi
+    callq *%r12
+    ud2
+    .size flurry_ctx_trampoline,.-flurry_ctx_trampoline
+    }
+}
+
+fn switch_aarch64() -> str {
+@builtin.str.raw {
+    .text
+    .p2align 4
+    .globl flurry_ctx_switch
+    .hidden flurry_ctx_switch
+    .type flurry_ctx_switch,%function
+    flurry_ctx_switch:
+    sub sp,sp,#176
+    stp x19,x20,[sp,#0]
+    stp x21,x22,[sp,#16]
+    stp x23,x24,[sp,#32]
+    stp x25,x26,[sp,#48]
+    stp x27,x28,[sp,#64]
+    stp x29,x30,[sp,#80]
+    stp d8,d9,[sp,#96]
+    stp d10,d11,[sp,#112]
+    stp d12,d13,[sp,#128]
+    stp d14,d15,[sp,#144]
+    mrs x9,fpcr
+    mrs x10,fpsr
+    stp x9,x10,[sp,#160]
+    mov x9,sp
+    str x9,[x0]
+    mov sp,x1
+    ldp x9,x10,[sp,#160]
+    msr fpcr,x9
+    msr fpsr,x10
+    ldp d14,d15,[sp,#144]
+    ldp d12,d13,[sp,#128]
+    ldp d10,d11,[sp,#112]
+    ldp d8,d9,[sp,#96]
+    ldp x29,x30,[sp,#80]
+    ldp x27,x28,[sp,#64]
+    ldp x25,x26,[sp,#48]
+    ldp x23,x24,[sp,#32]
+    ldp x21,x22,[sp,#16]
+    ldp x19,x20,[sp,#0]
+    add sp,sp,#176
+    ret
+    .size flurry_ctx_switch,.-flurry_ctx_switch
+    .p2align 4
+    .globl flurry_ctx_seed
+    .hidden flurry_ctx_seed
+    .type flurry_ctx_seed,%function
+    flurry_ctx_seed:
+    stp x1,x2,[x0,#0]
+    adr x9,flurry_ctx_trampoline
+    str x9,[x0,#88]
+    mrs x9,fpcr
+    mrs x10,fpsr
+    stp x9,x10,[x0,#160]
+    ret
+    .size flurry_ctx_seed,.-flurry_ctx_seed
+    .p2align 4
+    .hidden flurry_ctx_trampoline
+    .type flurry_ctx_trampoline,%function
+    flurry_ctx_trampoline:
+    mov x0,x19
+    blr x20
+    brk #0
+    .size flurry_ctx_trampoline,.-flurry_ctx_trampoline
+    }
+}
+
+struct RuntimeTypes {
+    i1: Ty,
+    i8: Ty,
+    i32: Ty,
+    i64: Ty,
+    ptr: Ty,
+    pool: Ty,
+    receipt: Ty,
+    ctx: Ty,
+    node: Ty,
+    cont: Ty,
+}
+
+derive Clone, Copy for RuntimeTypes;
+
+impl RuntimeTypes {
+    fn new(ctx: *Context) -> &ctx !LlvmErr Self {
+        let ty_i1 = ctx.integer(1u32)!;
+        let ty_i8 = ctx.integer(8u32)!;
+        let ty_i32 = ctx.integer(32u32)!;
+        let ty_i64 = ctx.integer(64u32)!;
+        let ty_ptr = ctx.pointer();
+        let args_pool = [ty_ptr, ty_ptr, ty_ptr];
+        let ty_pool = ctx.structure(args_pool.as_slice())!;
+        let args_receipt = [ty_i64, ty_i64, ty_i64];
+        let ty_receipt = ctx.structure(args_receipt.as_slice())!;
+        let args_ctx = [ty_ptr, ty_ptr, ty_ptr, ty_i32, ty_i32, ty_ptr, ty_i64, ty_ptr, ty_ptr];
+        let ty_ctx = ctx.structure(args_ctx.as_slice())!;
+        let args_node = [ty_ptr, ty_ptr, ty_ptr, ty_i32, ty_i32];
+        let ty_node = ctx.structure(args_node.as_slice())!;
+        let args_cont =
+            [
+                ty_ptr,
+                ty_ptr,
+                ty_ptr,
+                ty_ptr,
+                ty_ptr,
+                ty_i64,
+                ty_ptr,
+                ty_i64,
+                ty_pool,
+                ty_ctx,
+                ty_i32,
+                ty_ptr,
+                ty_ptr,
+                ty_i64,
+                ty_i64,
+                ty_ptr,
+                ty_receipt,
+                ty_i64,
+            ];
+        let ty_cont = ctx.structure(args_cont.as_slice())!;
+        Self {
+            i1: ty_i1,
+            i8: ty_i8,
+            i32: ty_i32,
+            i64: ty_i64,
+            ptr: ty_ptr,
+            pool: ty_pool,
+            receipt: ty_receipt,
+            ctx: ty_ctx,
+            node: ty_node,
+            cont: ty_cont,
+        }
+    }
+}
+
+fn runtime(ctx: *Context, m: *Module, target: TargetSpec) -> !LlvmErr void {
+    return error LlvmErr.Unsupported while target.os != .linux
         or target.object_format != .elf
         or target.pointer_bits != 64u8
         or target.endian != .little;
-    let entry = target.arch match {
-        .x86_64 => switch_amd64(),
-        .aarch64 => switch_aarch64(),
-        _ => return error LlvmBackendErr.UnsupportedTarget,
-    }
-    var ir = String<>.from_str(entry);
-    ir.push_str(pool());
+    let amd = target.arch == .x86_64;
+    return error LlvmErr.Unsupported while not amd and target.arch != .aarch64;
+    m.set_inline_asm(if amd { switch_amd64() } else { switch_aarch64() });
+    let drop_cc = if amd { llvm_kit.CallingConvention.cold } else { llvm_kit.CallingConvention.c }
+    let t = RuntimeTypes.new(ctx)!;
+    let args_flurry_ctx_switch = [t.ptr, t.ptr];
+    let fn_flurry_ctx_switch = m.procedure("flurry_ctx_switch", args_flurry_ctx_switch.as_slice(), .reuse = true)!;
+    fn_flurry_ctx_switch.symbol(.external_linkage, .visibility = .hidden)!;
+    fn_flurry_ctx_switch.attribute(.nounwind)!;
+    let args_flurry_ctx_seed = [t.ptr, t.ptr, t.ptr];
+    let fn_flurry_ctx_seed = m.procedure("flurry_ctx_seed", args_flurry_ctx_seed.as_slice(), .reuse = true)!;
+    fn_flurry_ctx_seed.symbol(.external_linkage, .visibility = .hidden)!;
+    fn_flurry_ctx_seed.attribute(.nounwind)!;
+    let fn_pthread_self = m.declare("pthread_self", t.i64, Slice<Ty>.empty(), .reuse = true)!;
+    fn_pthread_self.attribute(.nounwind)!;
+    let fn_getpagesize = m.declare("getpagesize", t.i32, Slice<Ty>.empty(), .reuse = true)!;
+    fn_getpagesize.attribute(.nounwind)!;
+    let args_mmap = [t.ptr, t.i64, t.i32, t.i32, t.i32, t.i64];
+    let fn_mmap = m.declare("mmap", t.ptr, args_mmap.as_slice(), .reuse = true)!;
+    fn_mmap.attribute(.nounwind)!;
+    let args_mprotect = [t.ptr, t.i64, t.i32];
+    let fn_mprotect = m.declare("mprotect", t.i32, args_mprotect.as_slice(), .reuse = true)!;
+    fn_mprotect.attribute(.nounwind)!;
+    let args_munmap = [t.ptr, t.i64];
+    let fn_munmap = m.declare("munmap", t.i32, args_munmap.as_slice(), .reuse = true)!;
+    fn_munmap.attribute(.nounwind)!;
+    let fn_llvm_trap = m.procedure("llvm.trap", Slice<Ty>.empty(), .reuse = true)!;
+    fn_llvm_trap.attribute(.cold)!;
+    fn_llvm_trap.attribute(.noreturn)!;
+    fn_llvm_trap.attribute(.nounwind)!;
+    let args_llvm_memcpy_p0_p0_i64 = [t.ptr, t.ptr, t.i64, t.i1];
+    let fn_llvm_memcpy_p0_p0_i64 = m.procedure("llvm.memcpy.p0.p0.i64", args_llvm_memcpy_p0_p0_i64.as_slice(), .reuse = true)!;
+    fn_llvm_memcpy_p0_p0_i64.attribute(.nounwind)!;
+    let args_llvm_memset_p0_i64 = [t.ptr, t.i8, t.i64, t.i1];
+    let fn_llvm_memset_p0_i64 = m.procedure("llvm.memset.p0.i64", args_llvm_memset_p0_i64.as_slice(), .reuse = true)!;
+    fn_llvm_memset_p0_i64.attribute(.nounwind)!;
+    let args_flurry_cont_swap_pool = [t.ptr, t.ptr];
+    let fn_flurry_cont_swap_pool = m.declare("flurry_cont_swap_pool", t.ptr, args_flurry_cont_swap_pool.as_slice(), .reuse = true)!;
+    fn_flurry_cont_swap_pool.attribute(.nounwind)!;
+    let args_flurry_stack_acquire = [t.ptr, t.i64, t.ptr, t.ptr];
+    let fn_flurry_stack_acquire = m.declare("flurry_stack_acquire", t.ptr, args_flurry_stack_acquire.as_slice(), .reuse = true)!;
+    fn_flurry_stack_acquire.attribute(.nounwind)!;
+    let args_flurry_stack_release = [t.ptr, t.ptr, t.i64, t.ptr];
+    let fn_flurry_stack_release = m.procedure("flurry_stack_release", args_flurry_stack_release.as_slice(), .reuse = true)!;
+    fn_flurry_stack_release.attribute(.nounwind)!;
+    let args_flurry_c_barrier_push = [t.ptr, t.ptr];
+    let fn_flurry_c_barrier_push = m.procedure("flurry_c_barrier_push", args_flurry_c_barrier_push.as_slice(), .reuse = true)!;
+    fn_flurry_c_barrier_push.attribute(.nounwind)!;
+    let args_flurry_c_barrier_pop = [t.ptr, t.ptr];
+    let fn_flurry_c_barrier_pop = m.procedure("flurry_c_barrier_pop", args_flurry_c_barrier_pop.as_slice(), .reuse = true)!;
+    fn_flurry_c_barrier_pop.attribute(.nounwind)!;
+    let args_flurry_osdc_unwind = [t.ptr, t.ptr, t.ptr];
+    let fn_flurry_osdc_unwind = m.procedure("flurry_osdc_unwind", args_flurry_osdc_unwind.as_slice(), .reuse = true)!;
+    fn_flurry_osdc_unwind.attribute(.cold)!;
+    fn_flurry_osdc_unwind.attribute(.nounwind)!;
+    let args_retire = [t.ptr];
+    let fn_retire = m.procedure("retire", args_retire.as_slice(), .reuse = true)!;
+    fn_retire.symbol(.internal)!;
+    fn_retire.attribute(.nounwind)!;
+    let args_flurry_cont_entry = [t.ptr];
+    let fn_flurry_cont_entry = m.procedure("flurry_cont_entry", args_flurry_cont_entry.as_slice(), .reuse = true)!;
+    fn_flurry_cont_entry.symbol(.internal)!;
+    fn_flurry_cont_entry.attribute(.noreturn)!;
+    fn_flurry_cont_entry.attribute(.nounwind)!;
+    let args_flurry_cont_yield = [t.ptr, t.ptr, t.ptr, t.i64, t.i64];
+    let fn_flurry_cont_yield = m.procedure("flurry_cont_yield", args_flurry_cont_yield.as_slice(), .reuse = true)!;
+    fn_flurry_cont_yield.attribute(.nounwind)!;
+    let args_flurry_cont_args = [t.ptr];
+    let fn_flurry_cont_args = m.declare("flurry_cont_args", t.ptr, args_flurry_cont_args.as_slice(), .reuse = true)!;
+    fn_flurry_cont_args.attribute(.nounwind)!;
+    let args_flurry_cont_operation = [t.ptr];
+    let fn_flurry_cont_operation = m.declare("flurry_cont_operation", t.i64, args_flurry_cont_operation.as_slice(), .reuse = true)!;
+    fn_flurry_cont_operation.attribute(.nounwind)!;
+    let args_flurry_cont_origin_thread_id = [t.ptr];
+    let fn_flurry_cont_origin_thread_id =
+        m.declare("flurry_cont_origin_thread_id", t.i64, args_flurry_cont_origin_thread_id.as_slice(), .reuse = true)!;
+    fn_flurry_cont_origin_thread_id.attribute(.nounwind)!;
+    let args_flurry_cont_crosses_c_frame = [t.ptr];
+    let fn_flurry_cont_crosses_c_frame = m.declare("flurry_cont_crosses_c_frame", t.i1, args_flurry_cont_crosses_c_frame.as_slice(), .reuse = true)!;
+    fn_flurry_cont_crosses_c_frame.attribute(.nounwind)!;
+    let args_check_owner = [t.ptr];
+    let fn_check_owner = m.procedure("check_owner", args_check_owner.as_slice(), .reuse = true)!;
+    fn_check_owner.symbol(.internal)!;
+    fn_check_owner.attribute(.nounwind)!;
+    let args_claim = [t.ptr];
+    let fn_claim = m.procedure("claim", args_claim.as_slice(), .reuse = true)!;
+    fn_claim.symbol(.internal)!;
+    fn_claim.attribute(.nounwind)!;
+    let args_cancel = [t.ptr, t.ptr];
+    let fn_cancel = m.procedure("cancel", args_cancel.as_slice(), .reuse = true)!;
+    fn_cancel.symbol(.internal)!;
+    fn_cancel.attribute(.cold)!;
+    fn_cancel.attribute(.nounwind)!;
+    let args_flurry_cont_abort = [t.ptr, t.ptr];
+    let fn_flurry_cont_abort = m.procedure("flurry_cont_abort", args_flurry_cont_abort.as_slice(), .reuse = true)!;
+    fn_flurry_cont_abort.attribute(.cold)!;
+    fn_flurry_cont_abort.attribute(.nounwind)!;
+    let args_flurry_abort_enter = [t.ptr, t.ptr];
+    let fn_flurry_abort_enter = m.procedure("flurry_abort_enter", args_flurry_abort_enter.as_slice(), .reuse = true)!;
+    fn_flurry_abort_enter.attribute(.cold)!;
+    fn_flurry_abort_enter.attribute(.nounwind)!;
+    fn_flurry_abort_enter.attribute(.noreturn)!;
+    let args_drive = [t.ptr, t.ptr, t.ptr];
+    let fn_drive = m.declare("drive", t.ptr, args_drive.as_slice(), .reuse = true)!;
+    fn_drive.symbol(.internal)!;
+    fn_drive.attribute(.nounwind)!;
+    let args_flurry_cont_forward = [t.ptr, t.ptr];
+    let fn_flurry_cont_forward = m.procedure("flurry_cont_forward", args_flurry_cont_forward.as_slice(), .reuse = true)!;
+    fn_flurry_cont_forward.attribute(.nounwind)!;
+    let args_flurry_cont_prepare = [t.ptr, t.ptr, t.i64];
+    let fn_flurry_cont_prepare = m.procedure("flurry_cont_prepare", args_flurry_cont_prepare.as_slice(), .reuse = true)!;
+    fn_flurry_cont_prepare.attribute(.nounwind)!;
+    let args_flurry_cont_continue = [t.ptr, t.ptr, t.ptr];
+    let fn_flurry_cont_continue = m.declare("flurry_cont_continue", t.ptr, args_flurry_cont_continue.as_slice(), .reuse = true)!;
+    fn_flurry_cont_continue.attribute(.nounwind)!;
+    let args_flurry_cont_resume = [t.ptr, t.ptr, t.ptr, t.ptr];
+    let fn_flurry_cont_resume = m.declare("flurry_cont_resume", t.ptr, args_flurry_cont_resume.as_slice(), .reuse = true)!;
+    fn_flurry_cont_resume.attribute(.nounwind)!;
+    let args_flurry_cap_start = [t.ptr, t.ptr, t.ptr, t.ptr, t.i64, t.i64];
+    let fn_flurry_cap_start = m.declare("flurry_cap_start", t.ptr, args_flurry_cap_start.as_slice(), .reuse = true)!;
+    fn_flurry_cap_start.attribute(.nounwind)!;
+    let g_slots = m.global_variable(fn_flurry_stack_acquire.zero(ctx.array(t.ptr, 16u64)!)!)!;
+    g_slots.alignment(64u32)!;
+    let g_switch_frame_bytes = m.global_constant(fn_flurry_cap_start.constant_of(t.i64, if amd { 64u64 } else { 176u64 })!)!;
 
-    -- LLVM's AArch64 backend rejects coldcc. Keep the unwind path
-    -- cold and use the target calling convention for its callback.
-    ir.push_str("define internal void @drop_call(ptr %thunk, ptr %frame, i32 %mask, ptr %ctx) alwaysinline {\n  call ");
-    ir.push_str(drop_convention(target));
-    ir.push_str("void %thunk(ptr %frame, i32 %mask, ptr %ctx)\n  ret void\n}\n");
-    ir.push_str(osdcu());
-    ir.push_str(continuations());
-    ir.push_str(drive());
-    ir
+    build_flurry_cont_swap_pool(t, fn_flurry_cont_swap_pool)!;
+    build_flurry_stack_acquire(t, fn_flurry_stack_acquire, fn_getpagesize, g_slots, fn_mmap, fn_mprotect, fn_munmap)!;
+    build_flurry_stack_release(t, fn_flurry_stack_release, g_slots, fn_getpagesize, fn_munmap)!;
+    build_flurry_c_barrier_push(t, fn_flurry_c_barrier_push)!;
+    build_flurry_c_barrier_pop(t, fn_flurry_c_barrier_pop, fn_llvm_trap)!;
+    build_flurry_osdc_unwind(t, fn_flurry_osdc_unwind, drop_cc, fn_llvm_trap)!;
+    build_retire(t, fn_retire, fn_flurry_stack_release)!;
+    build_flurry_cont_entry(t, fn_flurry_cont_entry, fn_flurry_ctx_switch)!;
+    build_flurry_cont_yield(t, fn_flurry_cont_yield, fn_llvm_trap, fn_flurry_ctx_switch)!;
+    build_flurry_cont_args(t, fn_flurry_cont_args)!;
+    build_flurry_cont_operation(t, fn_flurry_cont_operation)!;
+    build_flurry_cont_origin_thread_id(t, fn_flurry_cont_origin_thread_id)!;
+    build_flurry_cont_crosses_c_frame(t, fn_flurry_cont_crosses_c_frame)!;
+    build_check_owner(t, fn_check_owner, fn_flurry_cont_origin_thread_id, fn_pthread_self, fn_llvm_trap)!;
+    build_claim(t, fn_claim, fn_check_owner, fn_llvm_trap)!;
+    build_cancel(t, fn_cancel, fn_cancel, fn_flurry_osdc_unwind, fn_retire)!;
+    build_flurry_cont_abort(t, fn_flurry_cont_abort, fn_claim, fn_cancel)!;
+    build_flurry_abort_enter(t, fn_flurry_abort_enter, fn_flurry_ctx_switch, fn_flurry_osdc_unwind, fn_llvm_trap)!;
+    build_drive(t, fn_drive, fn_flurry_ctx_switch, fn_llvm_memcpy_p0_p0_i64, fn_retire, fn_cancel, fn_flurry_abort_enter, fn_llvm_trap)!;
+    build_flurry_cont_forward(
+        t,
+        fn_flurry_cont_forward,
+        fn_llvm_trap,
+        fn_claim,
+        fn_flurry_cont_args,
+        fn_flurry_cont_operation,
+        fn_flurry_cont_yield,
+    )!;
+    build_flurry_cont_prepare(t, fn_flurry_cont_prepare, fn_claim, fn_llvm_trap, fn_llvm_memcpy_p0_p0_i64)!;
+    build_flurry_cont_continue(t, fn_flurry_cont_continue, fn_check_owner, fn_llvm_trap, fn_drive)!;
+    build_flurry_cont_resume(t, fn_flurry_cont_resume, fn_flurry_cont_prepare, fn_flurry_cont_continue)!;
+    build_flurry_cap_start(
+        t,
+        fn_flurry_cap_start,
+        fn_flurry_stack_acquire,
+        g_switch_frame_bytes,
+        fn_flurry_stack_release,
+        fn_llvm_memset_p0_i64,
+        fn_flurry_ctx_seed,
+        fn_flurry_cont_entry,
+        fn_pthread_self,
+        fn_drive,
+    )!;
 }
 
--- Stack record at the switch point, in increasing address order:
--- MXCSR and x87 CW, r15, r14, r13, r12, rbx, rbp, continuation PC.
--- Returning through the synthetic PC leaves RSP aligned before call.
-fn switch_amd64() -> str {
-@builtin.str.raw {
-    source_filename = "flurry_cont_rt"
-    @switch_frame_bytes = private constant i64 64
-    module asm ".text"
-    module asm ".p2align 4"
-    module asm ".globl flurry_ctx_switch"
-    module asm ".hidden flurry_ctx_switch"
-    module asm ".type flurry_ctx_switch,@function"
-    module asm "flurry_ctx_switch:"
-    module asm "pushq %rbp"
-    module asm "pushq %rbx"
-    module asm "pushq %r12"
-    module asm "pushq %r13"
-    module asm "pushq %r14"
-    module asm "pushq %r15"
-    module asm "subq $8,%rsp"
-    module asm "stmxcsr (%rsp)"
-    module asm "fnstcw 4(%rsp)"
-    module asm "movq %rsp,(%rdi)"
-    module asm "movq %rsi,%rsp"
-    module asm "ldmxcsr (%rsp)"
-    module asm "fldcw 4(%rsp)"
-    module asm "addq $8,%rsp"
-    module asm "popq %r15"
-    module asm "popq %r14"
-    module asm "popq %r13"
-    module asm "popq %r12"
-    module asm "popq %rbx"
-    module asm "popq %rbp"
-    module asm "retq"
-    module asm ".size flurry_ctx_switch,.-flurry_ctx_switch"
-    module asm ".p2align 4"
-    module asm ".globl flurry_ctx_seed"
-    module asm ".hidden flurry_ctx_seed"
-    module asm ".type flurry_ctx_seed,@function"
-    module asm "flurry_ctx_seed:"
-    module asm "stmxcsr (%rdi)"
-    module asm "fnstcw 4(%rdi)"
-    module asm "movq %rsi,24(%rdi)"
-    module asm "movq %rdx,32(%rdi)"
-    module asm "leaq flurry_ctx_trampoline(%rip),%rax"
-    module asm "movq %rax,56(%rdi)"
-    module asm "retq"
-    module asm ".size flurry_ctx_seed,.-flurry_ctx_seed"
-    module asm ".p2align 4"
-    module asm ".hidden flurry_ctx_trampoline"
-    module asm ".type flurry_ctx_trampoline,@function"
-    module asm "flurry_ctx_trampoline:"
-    module asm "movq %r13,%rdi"
-    module asm "callq *%r12"
-    module asm "ud2"
-    module asm ".size flurry_ctx_trampoline,.-flurry_ctx_trampoline"
-
-    declare hidden void @flurry_ctx_switch(ptr, ptr) nounwind
-    declare hidden void @flurry_ctx_seed(ptr, ptr, ptr) nounwind
-    }
+fn build_flurry_cont_swap_pool(t: RuntimeTypes, f: Function) -> !LlvmErr void {
+    let v_ctx = f.parameter(0u32)!;
+    let v_pool = f.parameter(1u32)!;
+    let bb_entry = f.entry();
+    let build_entry = bb_entry.builder();
+    let v_p = build_entry.field_address(unsafe { build_entry.indirect(v_ctx, t.ctx) }!, 2u32)!.address();
+    let v_old = build_entry.load(unsafe { build_entry.indirect(v_p, t.ptr) }!)!;
+    build_entry.store(unsafe { build_entry.indirect(v_p, t.ptr) }!, v_pool)!;
+    build_entry.ret(v_old)!;
 }
 
--- AAPCS64 requires X19..X29, the low halves of V8..V15 and FPCR.
--- Preserve X30 as the return PC and FPSR alongside FPCR. SP remains
--- a multiple of sixteen on both sides of the switch.
-fn switch_aarch64() -> str {
-@builtin.str.raw {
-    source_filename = "flurry_cont_rt"
-    @switch_frame_bytes = private constant i64 176
-    module asm ".text"
-    module asm ".p2align 4"
-    module asm ".globl flurry_ctx_switch"
-    module asm ".hidden flurry_ctx_switch"
-    module asm ".type flurry_ctx_switch,%function"
-    module asm "flurry_ctx_switch:"
-    module asm "sub sp,sp,#176"
-    module asm "stp x19,x20,[sp,#0]"
-    module asm "stp x21,x22,[sp,#16]"
-    module asm "stp x23,x24,[sp,#32]"
-    module asm "stp x25,x26,[sp,#48]"
-    module asm "stp x27,x28,[sp,#64]"
-    module asm "stp x29,x30,[sp,#80]"
-    module asm "stp d8,d9,[sp,#96]"
-    module asm "stp d10,d11,[sp,#112]"
-    module asm "stp d12,d13,[sp,#128]"
-    module asm "stp d14,d15,[sp,#144]"
-    module asm "mrs x9,fpcr"
-    module asm "mrs x10,fpsr"
-    module asm "stp x9,x10,[sp,#160]"
-    module asm "mov x9,sp"
-    module asm "str x9,[x0]"
-    module asm "mov sp,x1"
-    module asm "ldp x9,x10,[sp,#160]"
-    module asm "msr fpcr,x9"
-    module asm "msr fpsr,x10"
-    module asm "ldp d14,d15,[sp,#144]"
-    module asm "ldp d12,d13,[sp,#128]"
-    module asm "ldp d10,d11,[sp,#112]"
-    module asm "ldp d8,d9,[sp,#96]"
-    module asm "ldp x29,x30,[sp,#80]"
-    module asm "ldp x27,x28,[sp,#64]"
-    module asm "ldp x25,x26,[sp,#48]"
-    module asm "ldp x23,x24,[sp,#32]"
-    module asm "ldp x21,x22,[sp,#16]"
-    module asm "ldp x19,x20,[sp,#0]"
-    module asm "add sp,sp,#176"
-    module asm "ret"
-    module asm ".size flurry_ctx_switch,.-flurry_ctx_switch"
-    module asm ".p2align 4"
-    module asm ".globl flurry_ctx_seed"
-    module asm ".hidden flurry_ctx_seed"
-    module asm ".type flurry_ctx_seed,%function"
-    module asm "flurry_ctx_seed:"
-    module asm "stp x1,x2,[x0,#0]"
-    module asm "adr x9,flurry_ctx_trampoline"
-    module asm "str x9,[x0,#88]"
-    module asm "mrs x9,fpcr"
-    module asm "mrs x10,fpsr"
-    module asm "stp x9,x10,[x0,#160]"
-    module asm "ret"
-    module asm ".size flurry_ctx_seed,.-flurry_ctx_seed"
-    module asm ".p2align 4"
-    module asm ".hidden flurry_ctx_trampoline"
-    module asm ".type flurry_ctx_trampoline,%function"
-    module asm "flurry_ctx_trampoline:"
-    module asm "mov x0,x19"
-    module asm "blr x20"
-    module asm "brk #0"
-    module asm ".size flurry_ctx_trampoline,.-flurry_ctx_trampoline"
-
-    declare hidden void @flurry_ctx_switch(ptr, ptr) nounwind
-    declare hidden void @flurry_ctx_seed(ptr, ptr, ptr) nounwind
-    }
+fn build_flurry_stack_acquire(
+    t: RuntimeTypes,
+    f: Function,
+    fn_getpagesize: Function,
+    g_slots: llvm_kit.Global,
+    fn_mmap: Function,
+    fn_mprotect: Function,
+    fn_munmap: Function,
+) -> !LlvmErr void {
+    let v_table = f.parameter(0u32)!;
+    let v_request = f.parameter(1u32)!;
+    let v_out_n = f.parameter(2u32)!;
+    let v_receipt = f.parameter(3u32)!;
+    let bb_entry = f.entry();
+    let bb_invoke = f.block();
+    let bb_system = f.block();
+    let bb_round = f.block();
+    let bb_probe = f.block();
+    let bb_hit = f.block();
+    let bb_next = f.block();
+    let bb_new = f.block();
+    let bb_protect = f.block();
+    let bb_ready = f.block();
+    let bb_undo = f.block();
+    let bb_failed = f.block();
+    let build_entry = bb_entry.builder();
+    let v_zero = build_entry.compare(.eq, v_request, f.constant_of(t.i64, 0u64)!)!;
+    let v_n = build_entry.select(v_zero, f.constant_of(t.i64, 262144u64)!, v_request)!;
+    let v_custom = build_entry.compare(.ne, v_table, f.zero(t.ptr)!)!;
+    build_entry.cond_branch(v_custom, bb_invoke, bb_system)!;
+    let build_invoke = bb_invoke.builder();
+    let v_alloc = build_invoke.load(unsafe { build_invoke.indirect(v_table, t.ptr) }!)!;
+    let v_p = build_invoke.field_address(unsafe { build_invoke.indirect(v_table, t.pool) }!, 2u32)!.address();
+    let v_owner = build_invoke.load(unsafe { build_invoke.indirect(v_p, t.ptr) }!)!;
+    let args_mem = [v_owner, v_request, v_out_n, v_receipt];
+    let v_mem = unsafe { build_invoke.call_indirect(v_alloc, args_mem.as_slice(), t.ptr, .c) }!;
+    build_invoke.ret(v_mem)!;
+    let build_system = bb_system.builder();
+    let v_huge = build_system.compare(.ugt, v_n, f.constant_of(t.i64, 9223372036854775807u64)!)!;
+    build_system.cond_branch(v_huge, bb_failed, bb_round)!;
+    let build_round = bb_round.builder();
+    let v_ps = build_round.call(fn_getpagesize, Slice<llvm_kit.Value>.empty())!;
+    let v_page = build_round.cast(.zext, v_ps, t.i64)!;
+    let v_mask = build_round.arithmetic(.sub, f.constant_of(t.i64, 0u64)!, v_page)!;
+    let v_end = build_round.arithmetic(.add, v_n, v_page)!;
+    let v_last = build_round.arithmetic(.sub, v_end, f.constant_of(t.i64, 1u64)!)!;
+    let v_size = build_round.arithmetic(.bit_and, v_last, v_mask)!;
+    build_round.store(unsafe { build_round.indirect(v_out_n, t.i64) }!, v_size)!;
+    let v_cache = build_round.compare(.eq, v_size, f.constant_of(t.i64, 262144u64)!)!;
+    build_round.cond_branch(v_cache, bb_probe, bb_new)!;
+    let build_probe = bb_probe.builder();
+    let args_args_i = [f.constant_of(t.i64, 0u64)!];
+    let args_i = [bb_round];
+    let v_i = build_probe.phi(args_args_i.as_slice(), args_i.as_slice())!;
+    let v_slot = build_probe.gep(unsafe { build_probe.indirect(f.global_address(g_slots)!, t.ptr) }!, v_i)!.address();
+    let v_old = build_probe.atomic_rmw(.exchange, unsafe { build_probe.indirect(v_slot, t.ptr) }!, f.zero(t.ptr)!, .acquire)!;
+    let v_found = build_probe.compare(.ne, v_old, f.zero(t.ptr)!)!;
+    build_probe.cond_branch(v_found, bb_hit, bb_next)!;
+    let build_hit = bb_hit.builder();
+    build_hit.ret(v_old)!;
+    let build_next = bb_next.builder();
+    let v_j = build_next.arithmetic(.add, v_i, f.constant_of(t.i64, 1u64)!)!;
+    let v_more = build_next.compare(.ult, v_j, f.constant_of(t.i64, 16u64)!)!;
+    build_next.cond_branch(v_more, bb_probe, bb_new)!;
+    let build_new = bb_new.builder();
+    let v_guards = build_new.arithmetic(.shl, v_page, f.constant_of(t.i64, 1u64)!)!;
+    let v_len = build_new.arithmetic(.add, v_size, v_guards)!;
+    let args_base =
+        [
+            f.zero(t.ptr)!,
+            v_len,
+            f.constant_of(t.i32, 0u64)!,
+            f.constant_of(t.i32, 34u64)!,
+            f.constant_of(t.i32, 18446744073709551615u64)!,
+            f.constant_of(t.i64, 0u64)!,
+        ];
+    let v_base = build_new.call(fn_mmap, args_base.as_slice())!;
+    let v_bad = build_new.compare(.eq, v_base, build_new.cast(.inttoptr, f.constant_of(t.i64, 18446744073709551615u64)!, t.ptr)!)!;
+    build_new.cond_branch(v_bad, bb_failed, bb_protect)!;
+    let build_protect = bb_protect.builder();
+    let v_lo = build_protect.gep(unsafe { build_protect.indirect(v_base, t.i8) }!, v_page)!.address();
+    let args_status = [v_lo, v_size, f.constant_of(t.i32, 3u64)!];
+    let v_status = build_protect.call(fn_mprotect, args_status.as_slice())!;
+    let v_ok = build_protect.compare(.eq, v_status, f.constant_of(t.i32, 0u64)!)!;
+    build_protect.cond_branch(v_ok, bb_ready, bb_undo)!;
+    let build_ready = bb_ready.builder();
+    build_ready.ret(v_lo)!;
+    let build_undo = bb_undo.builder();
+    let args_ignored = [v_base, v_len];
+    let v_ignored = build_undo.call(fn_munmap, args_ignored.as_slice())!;
+    build_undo.branch(bb_failed)!;
+    let build_failed = bb_failed.builder();
+    build_failed.ret(f.zero(t.ptr)!)!;
+    build_probe.incoming(v_i, bb_next, v_j)!;
 }
 
--- The custom callback ABI is std.runtime.stack_pool's four arguments.
--- In particular a zero request lets a bounded pool choose its own slot
--- capacity. Its opaque receipt survives even when the original table dies.
-fn pool() -> str {
-@builtin.str.raw {
-    %pool = type { ptr, ptr, ptr }
-    %receipt = type { i64, i64, i64 }
-    declare i64 @pthread_self() nounwind
-    %ctx = type { ptr, ptr, ptr, i32, i32, ptr, i64, ptr, ptr }
-    %node = type { ptr, ptr, ptr, i32, i32 }
-    @slots = internal global [16 x ptr] zeroinitializer, align 64
-    declare i32 @getpagesize() nounwind
-    declare ptr @mmap(ptr, i64, i32, i32, i32, i64) nounwind
-    declare i32 @mprotect(ptr, i64, i32) nounwind
-    declare i32 @munmap(ptr, i64) nounwind
-    declare void @llvm.trap() cold noreturn nounwind
-    declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1 immarg) nounwind
-    declare void @llvm.memset.p0.i64(ptr, i8, i64, i1 immarg) nounwind
-
-    define ptr @flurry_cont_swap_pool(ptr %ctx, ptr %pool) nounwind {
-        %p = getelementptr %ctx, ptr %ctx, i32 0, i32 2
-        %old = load ptr, ptr %p
-        store ptr %pool, ptr %p
-        ret ptr %old
-    }
-
-    define ptr @flurry_stack_acquire(ptr %table, i64 %request, ptr %out_n, ptr %receipt) nounwind {
-    entry:
-        %zero = icmp eq i64 %request, 0
-        %n = select i1 %zero, i64 262144, i64 %request
-        %custom = icmp ne ptr %table, null
-        br i1 %custom, label %invoke, label %system
-    invoke:
-        %alloc = load ptr, ptr %table
-        %p = getelementptr %pool, ptr %table, i32 0, i32 2
-        %owner = load ptr, ptr %p
-        %mem = call ptr %alloc(ptr %owner, i64 %request, ptr %out_n, ptr %receipt)
-        ret ptr %mem
-    system:
-        %huge = icmp ugt i64 %n, 9223372036854775807
-        br i1 %huge, label %failed, label %round
-    round:
-        %ps = call i32 @getpagesize()
-        %page = zext i32 %ps to i64
-        %mask = sub i64 0, %page
-        %end = add i64 %n, %page
-        %last = sub i64 %end, 1
-        %size = and i64 %last, %mask
-        store i64 %size, ptr %out_n
-        %cache = icmp eq i64 %size, 262144
-        br i1 %cache, label %probe, label %new
-    probe:
-        %i = phi i64 [0, %round], [%j, %next]
-        %slot = getelementptr ptr, ptr @slots, i64 %i
-        %old = atomicrmw xchg ptr %slot, ptr null acquire
-        %found = icmp ne ptr %old, null
-        br i1 %found, label %hit, label %next
-    hit:
-        ret ptr %old
-    next:
-        %j = add i64 %i, 1
-        %more = icmp ult i64 %j, 16
-        br i1 %more, label %probe, label %new
-    new:
-        %guards = shl i64 %page, 1
-        %len = add i64 %size, %guards
-        %base = call ptr @mmap(ptr null, i64 %len, i32 0, i32 34, i32 -1, i64 0)
-        %bad = icmp eq ptr %base, inttoptr (i64 -1 to ptr)
-        br i1 %bad, label %failed, label %protect
-    protect:
-        %lo = getelementptr i8, ptr %base, i64 %page
-        %status = call i32 @mprotect(ptr %lo, i64 %size, i32 3)
-        %ok = icmp eq i32 %status, 0
-        br i1 %ok, label %ready, label %undo
-    ready:
-        ret ptr %lo
-    undo:
-        %ignored = call i32 @munmap(ptr %base, i64 %len)
-        br label %failed
-    failed:
-        ret ptr null
-    }
-
-    define void @flurry_stack_release(ptr %table, ptr %stack, i64 %size, ptr %receipt) nounwind {
-    entry:
-        %custom = icmp ne ptr %table, null
-        br i1 %custom, label %invoke, label %system
-    invoke:
-        %p = getelementptr %pool, ptr %table, i32 0, i32 1
-        %q = getelementptr %pool, ptr %table, i32 0, i32 2
-        %release = load ptr, ptr %p
-        %owner = load ptr, ptr %q
-        call void %release(ptr %owner, ptr %stack, i64 %size, ptr %receipt)
-        ret void
-    system:
-        %cache = icmp eq i64 %size, 262144
-        br i1 %cache, label %probe, label %drop
-    probe:
-        %i = phi i64 [0, %system], [%j, %next]
-        %slot = getelementptr ptr, ptr @slots, i64 %i
-        %pair = cmpxchg ptr %slot, ptr null, ptr %stack release monotonic
-        %ok = extractvalue {ptr, i1} %pair, 1
-        br i1 %ok, label %done, label %next
-    next:
-        %j = add i64 %i, 1
-        %more = icmp ult i64 %j, 16
-        br i1 %more, label %probe, label %drop
-    drop:
-        %ps = call i32 @getpagesize()
-        %page = zext i32 %ps to i64
-        %neg = sub i64 0, %page
-        %base = getelementptr i8, ptr %stack, i64 %neg
-        %guards = shl i64 %page, 1
-        %len = add i64 %size, %guards
-        %ignored = call i32 @munmap(ptr %base, i64 %len)
-        br label %done
-    done:
-        ret void
-    }
-    }
+fn build_flurry_stack_release(
+    t: RuntimeTypes,
+    f: Function,
+    g_slots: llvm_kit.Global,
+    fn_getpagesize: Function,
+    fn_munmap: Function,
+) -> !LlvmErr void {
+    let v_table = f.parameter(0u32)!;
+    let v_stack = f.parameter(1u32)!;
+    let v_size = f.parameter(2u32)!;
+    let v_receipt = f.parameter(3u32)!;
+    let bb_entry = f.entry();
+    let bb_invoke = f.block();
+    let bb_system = f.block();
+    let bb_probe = f.block();
+    let bb_next = f.block();
+    let bb_drop = f.block();
+    let bb_done = f.block();
+    let build_entry = bb_entry.builder();
+    let v_custom = build_entry.compare(.ne, v_table, f.zero(t.ptr)!)!;
+    build_entry.cond_branch(v_custom, bb_invoke, bb_system)!;
+    let build_invoke = bb_invoke.builder();
+    let v_p = build_invoke.field_address(unsafe { build_invoke.indirect(v_table, t.pool) }!, 1u32)!.address();
+    let v_q = build_invoke.field_address(unsafe { build_invoke.indirect(v_table, t.pool) }!, 2u32)!.address();
+    let v_release = build_invoke.load(unsafe { build_invoke.indirect(v_p, t.ptr) }!)!;
+    let v_owner = build_invoke.load(unsafe { build_invoke.indirect(v_q, t.ptr) }!)!;
+    let args_43 = [v_owner, v_stack, v_size, v_receipt];
+    unsafe { build_invoke.call_indirect_void(v_release, args_43.as_slice(), .c) }!;
+    build_invoke.ret_void()!;
+    let build_system = bb_system.builder();
+    let v_cache = build_system.compare(.eq, v_size, f.constant_of(t.i64, 262144u64)!)!;
+    build_system.cond_branch(v_cache, bb_probe, bb_drop)!;
+    let build_probe = bb_probe.builder();
+    let args_args_i_at_45 = [f.constant_of(t.i64, 0u64)!];
+    let args_i_at_45 = [bb_system];
+    let v_i = build_probe.phi(args_args_i_at_45.as_slice(), args_i_at_45.as_slice())!;
+    let v_slot = build_probe.gep(unsafe { build_probe.indirect(f.global_address(g_slots)!, t.ptr) }!, v_i)!.address();
+    let v_pair = build_probe.cmpxchg(unsafe { build_probe.indirect(v_slot, t.ptr) }!, f.zero(t.ptr)!, v_stack, .release, .monotonic)!;
+    let v_ok = build_probe.extract(v_pair, 1u32)!;
+    build_probe.cond_branch(v_ok, bb_done, bb_next)!;
+    let build_next = bb_next.builder();
+    let v_j = build_next.arithmetic(.add, v_i, f.constant_of(t.i64, 1u64)!)!;
+    let v_more = build_next.compare(.ult, v_j, f.constant_of(t.i64, 16u64)!)!;
+    build_next.cond_branch(v_more, bb_probe, bb_drop)!;
+    let build_drop = bb_drop.builder();
+    let v_ps = build_drop.call(fn_getpagesize, Slice<llvm_kit.Value>.empty())!;
+    let v_page = build_drop.cast(.zext, v_ps, t.i64)!;
+    let v_neg = build_drop.arithmetic(.sub, f.constant_of(t.i64, 0u64)!, v_page)!;
+    let v_base = build_drop.gep(unsafe { build_drop.indirect(v_stack, t.i8) }!, v_neg)!.address();
+    let v_guards = build_drop.arithmetic(.shl, v_page, f.constant_of(t.i64, 1u64)!)!;
+    let v_len = build_drop.arithmetic(.add, v_size, v_guards)!;
+    let args_ignored_at_46 = [v_base, v_len];
+    let v_ignored = build_drop.call(fn_munmap, args_ignored_at_46.as_slice())!;
+    build_drop.branch(bb_done)!;
+    let build_done = bb_done.builder();
+    build_done.ret_void()!;
+    build_probe.incoming(v_i, bb_next, v_j)!;
 }
 
--- A node is removed and deactivated before the callback sees it. A
--- boundary terminates the chain. No C frame can be silently discarded.
-fn osdcu() -> str {
-@builtin.str.raw {
-    define void @flurry_c_barrier_push(ptr %ctx, ptr %node) nounwind {
-        %prev = load ptr, ptr %ctx
-        store %node zeroinitializer, ptr %node
-        store ptr %prev, ptr %node
-        %kind = getelementptr %node, ptr %node, i32 0, i32 4
-        store i32 2, ptr %kind
-        store ptr %node, ptr %ctx
-        ret void
-    }
-
-    define void @flurry_c_barrier_pop(ptr %ctx, ptr %node) nounwind {
-        %head = load ptr, ptr %ctx
-        %agree = icmp eq ptr %head, %node
-        br i1 %agree, label %pop, label %bad
-    pop:
-        %prev = load ptr, ptr %node
-        store ptr %prev, ptr %ctx
-        ret void
-    bad:
-        call void @llvm.trap()
-        unreachable
-    }
-
-    define void @flurry_osdc_unwind(ptr %ctx, ptr %head, ptr %stop) cold nounwind {
-    entry:
-        br label %step
-    step:
-        %node = phi ptr [%head, %entry], [%prev, %next]
-        %last = icmp eq ptr %node, %stop
-        br i1 %last, label %finish, label %validate
-    validate:
-        %missing = icmp eq ptr %node, null
-        br i1 %missing, label %barrier, label %read
-    read:
-        %prev = load ptr, ptr %node
-        %kp = getelementptr %node, ptr %node, i32 0, i32 4
-        %kind = load i32, ptr %kp
-        switch i32 %kind, label %barrier [i32 0, label %normal i32 1, label %finish]
-    normal:
-        %mp = getelementptr %node, ptr %node, i32 0, i32 3
-        %mask = load i32, ptr %mp
-        store i32 0, ptr %mp
-        %live = icmp ne i32 %mask, 0
-        br i1 %live, label %invoke, label %next
-    invoke:
-        %tp = getelementptr %node, ptr %node, i32 0, i32 1
-        %fp = getelementptr %node, ptr %node, i32 0, i32 2
-        %thunk = load ptr, ptr %tp
-        %frame = load ptr, ptr %fp
-        call void @drop_call(ptr %thunk, ptr %frame, i32 %mask, ptr %ctx)
-        br label %next
-    next:
-        br label %step
-    barrier:
-        call void @llvm.trap()
-        unreachable
-    finish:
-        ret void
-    }
-    }
+fn build_flurry_c_barrier_push(t: RuntimeTypes, f: Function) -> !LlvmErr void {
+    let v_ctx = f.parameter(0u32)!;
+    let v_node = f.parameter(1u32)!;
+    let bb_entry = f.entry();
+    let build_entry = bb_entry.builder();
+    let v_prev = build_entry.load(unsafe { build_entry.indirect(v_ctx, t.ptr) }!)!;
+    build_entry.store(unsafe { build_entry.indirect(v_node, t.node) }!, f.zero(t.node)!)!;
+    build_entry.store(unsafe { build_entry.indirect(v_node, t.ptr) }!, v_prev)!;
+    let v_kind = build_entry.field_address(unsafe { build_entry.indirect(v_node, t.node) }!, 4u32)!.address();
+    build_entry.store(unsafe { build_entry.indirect(v_kind, t.i32) }!, f.constant_of(t.i32, 2u64)!)!;
+    build_entry.store(unsafe { build_entry.indirect(v_ctx, t.ptr) }!, v_node)!;
+    build_entry.ret_void()!;
 }
 
-{-
-    The control record lives at the high end of the borrowed stack, just
-    above the stable result buffer. Its first two words are the saved
-    stack pointer and current resumer pointer. Each suspension exposes
-    one consume right. Resume and cancellation compete for that right.
--}
-fn continuations() -> str {
-@builtin.str.raw {
-    %cont = type { ptr, ptr, ptr, ptr, ptr, i64, ptr, i64, %pool, %ctx, i32, ptr, ptr, i64, i64, ptr, %receipt, i64 }
-
-    define internal void @retire(ptr %k) nounwind {
-        %bp = getelementptr %cont, ptr %k, i32 0, i32 6
-        %np = getelementptr %cont, ptr %k, i32 0, i32 7
-        %pp = getelementptr %cont, ptr %k, i32 0, i32 8
-        %base = load ptr, ptr %bp
-        %bytes = load i64, ptr %np
-        %table = load %pool, ptr %pp
-        %snapshot = alloca %pool
-        store %pool %table, ptr %snapshot
-        %acquire = extractvalue %pool %table, 0
-        %custom = icmp ne ptr %acquire, null
-        %pool = select i1 %custom, ptr %snapshot, ptr null
-        %rp = getelementptr %cont, ptr %k, i32 0, i32 16
-        %receipt = load %receipt, ptr %rp
-        %saved = alloca %receipt
-        store %receipt %receipt, ptr %saved
-        call void @flurry_stack_release(ptr %pool, ptr %base, i64 %bytes, ptr %saved)
-        ret void
-    }
-
-    define internal void @flurry_cont_entry(ptr %k) noreturn nounwind {
-        %ctx = getelementptr %cont, ptr %k, i32 0, i32 9
-        %fp = getelementptr %cont, ptr %k, i32 0, i32 2
-        %ep = getelementptr %cont, ptr %k, i32 0, i32 3
-        %bp = getelementptr %cont, ptr %k, i32 0, i32 4
-        %fn = load ptr, ptr %fp
-        %env = load ptr, ptr %ep
-        %out = load ptr, ptr %bp
-        call void %fn(ptr %env, ptr %out, ptr %ctx)
-        %state = getelementptr %cont, ptr %k, i32 0, i32 10
-        store atomic i32 2, ptr %state release, align 4
-        %root = getelementptr %cont, ptr %k, i32 0, i32 1
-        %sp = load ptr, ptr %root
-        call void @flurry_ctx_switch(ptr %k, ptr %sp)
-        unreachable
-    }
-
-    define void @flurry_cont_yield(ptr %ctx, ptr %args, ptr %slot, i64 %bytes, i64 %op) nounwind {
-        %active = getelementptr %ctx, ptr %ctx, i32 0, i32 1
-        %k = load ptr, ptr %active
-        %valid = icmp ne ptr %k, null
-        br i1 %valid, label %save, label %trap
-    trap:
-        call void @llvm.trap()
-        unreachable
-    save:
-        %state = getelementptr %cont, ptr %k, i32 0, i32 10
-        %ap = getelementptr %cont, ptr %k, i32 0, i32 11
-        %yp = getelementptr %cont, ptr %k, i32 0, i32 12
-        %np = getelementptr %cont, ptr %k, i32 0, i32 13
-        %opid = getelementptr %cont, ptr %k, i32 0, i32 14
-        store ptr %args, ptr %ap
-        store ptr %slot, ptr %yp
-        store i64 %bytes, ptr %np
-        store i64 %op, ptr %opid
-        store atomic i32 1, ptr %state release, align 4
-        %root = getelementptr %cont, ptr %k, i32 0, i32 1
-        %sp = load ptr, ptr %root
-        call void @flurry_ctx_switch(ptr %k, ptr %sp)
-        ret void
-    }
-
-    define ptr @flurry_cont_args(ptr %k) nounwind {
-        %ap = getelementptr %cont, ptr %k, i32 0, i32 11
-        %args = load ptr, ptr %ap
-        ret ptr %args
-    }
-
-    define i64 @flurry_cont_operation(ptr %k) nounwind {
-        %p = getelementptr %cont, ptr %k, i32 0, i32 14
-        %op = load i64, ptr %p
-        ret i64 %op
-    }
-
-    define i64 @flurry_cont_origin_thread_id(ptr %k) nounwind {
-        %slot = getelementptr %cont, ptr %k, i32 0, i32 17
-        %id = load i64, ptr %slot
-        ret i64 %id
-    }
-
-    define i1 @flurry_cont_crosses_c_frame(ptr %k) nounwind {
-    entry:
-        br label %stack
-    stack:
-        %frame = phi ptr [%k, %entry], [%child, %next]
-        %head = getelementptr %cont, ptr %frame, i32 0, i32 9
-        %first = load ptr, ptr %head
-        br label %step
-    step:
-        %node = phi ptr [%first, %stack], [%prev, %scan]
-        %empty = icmp eq ptr %node, null
-        br i1 %empty, label %next, label %scan
-    scan:
-        %tag = getelementptr %node, ptr %node, i32 0, i32 4
-        %kind = load i32, ptr %tag
-        %prev = load ptr, ptr %node
-        switch i32 %kind, label %yes [i32 0, label %step i32 1, label %next]
-    next:
-        %cp = getelementptr %cont, ptr %frame, i32 0, i32 15
-        %child = load ptr, ptr %cp
-        %last = icmp eq ptr %child, null
-        br i1 %last, label %no, label %stack
-    yes:
-        ret i1 true
-    no:
-        ret i1 false
-    }
-
-    define internal void @check_owner(ptr %k) nounwind {
-        %origin = call i64 @flurry_cont_origin_thread_id(ptr %k)
-        %caller = call i64 @pthread_self()
-        %valid = icmp eq i64 %origin, %caller
-        br i1 %valid, label %ok, label %invalid
-    invalid:
-        call void @llvm.trap()
-        unreachable
-    ok:
-        ret void
-    }
-
-    define internal void @claim(ptr %k) nounwind {
-        call void @check_owner(ptr %k)
-        %state = getelementptr %cont, ptr %k, i32 0, i32 10
-        %pair = cmpxchg ptr %state, i32 1, i32 0 acq_rel acquire
-        %won = extractvalue {i32, i1} %pair, 1
-        br i1 %won, label %ok, label %trap
-    trap:
-        call void @llvm.trap()
-        unreachable
-    ok:
-        ret void
-    }
-
-    define internal void @cancel(ptr %k, ptr %ctx) cold nounwind {
-        %cp = getelementptr %cont, ptr %k, i32 0, i32 15
-        %child = load ptr, ptr %cp
-        %more = icmp ne ptr %child, null
-        br i1 %more, label %recurse, label %current
-    recurse:
-        store ptr null, ptr %cp
-        call void @cancel(ptr %child, ptr %ctx)
-        br label %current
-    current:
-        %inner = getelementptr %cont, ptr %k, i32 0, i32 9
-        %head = load ptr, ptr %inner
-        store ptr null, ptr %inner
-        call void @flurry_osdc_unwind(ptr %ctx, ptr %head, ptr null)
-        call void @retire(ptr %k)
-        ret void
-    }
-
-    define void @flurry_cont_abort(ptr %k, ptr %ctx) cold nounwind {
-    entry:
-        %flags = getelementptr %ctx, ptr %ctx, i32 0, i32 3
-        %old = atomicrmw or ptr %flags, i32 2 acq_rel
-        %already = and i32 %old, 2
-        %busy = icmp ne i32 %already, 0
-        br i1 %busy, label %done, label %start
-    start:
-        call void @claim(ptr %k)
-        call void @cancel(ptr %k, ptr %ctx)
-        %ignored = atomicrmw and ptr %flags, i32 -3 release
-        br label %done
-    done:
-        ret void
-    }
-
-    define void @flurry_abort_enter(ptr %ctx, ptr %payload) cold nounwind noreturn {
-    entry:
-        %flags = getelementptr %ctx, ptr %ctx, i32 0, i32 3
-        %old = atomicrmw or ptr %flags, i32 4 acq_rel
-        %prev = and i32 %old, 4
-        %busy = icmp ne i32 %prev, 0
-        br i1 %busy, label %fatal, label %record
-    record:
-        %ap = getelementptr %ctx, ptr %ctx, i32 0, i32 5
-        store ptr %payload, ptr %ap
-        %active = getelementptr %ctx, ptr %ctx, i32 0, i32 1
-        %k = load ptr, ptr %active
-        %running = icmp ne ptr %k, null
-        br i1 %running, label %handoff, label %root
-    handoff:
-        %state = getelementptr %cont, ptr %k, i32 0, i32 10
-        store atomic i32 3, ptr %state release, align 4
-        %rp = getelementptr %cont, ptr %k, i32 0, i32 1
-        %sp = load ptr, ptr %rp
-        call void @flurry_ctx_switch(ptr %k, ptr %sp)
-        unreachable
-    root:
-        %head = load ptr, ptr %ctx
-        call void @flurry_osdc_unwind(ptr %ctx, ptr %head, ptr null)
-        br label %fatal
-    fatal:
-        call void @llvm.trap()
-        unreachable
-    }
-    }
+fn build_flurry_c_barrier_pop(t: RuntimeTypes, f: Function, fn_llvm_trap: Function) -> !LlvmErr void {
+    let v_ctx = f.parameter(0u32)!;
+    let v_node = f.parameter(1u32)!;
+    let bb_entry = f.entry();
+    let bb_pop = f.block();
+    let bb_bad = f.block();
+    let build_entry = bb_entry.builder();
+    let v_head = build_entry.load(unsafe { build_entry.indirect(v_ctx, t.ptr) }!)!;
+    let v_agree = build_entry.compare(.eq, v_head, v_node)!;
+    build_entry.cond_branch(v_agree, bb_pop, bb_bad)!;
+    let build_pop = bb_pop.builder();
+    let v_prev = build_pop.load(unsafe { build_pop.indirect(v_node, t.ptr) }!)!;
+    build_pop.store(unsafe { build_pop.indirect(v_ctx, t.ptr) }!, v_prev)!;
+    build_pop.ret_void()!;
+    let build_bad = bb_bad.builder();
+    build_bad.call_void(fn_llvm_trap, Slice<llvm_kit.Value>.empty())!;
+    build_bad.unreachable()!;
 }
 
--- Each drive call rebinds the return stack. The caller's output address
--- never becomes part of the suspended frame. The entry writes a stable
--- B buffer; a normal completion copies B to the current resumer.
-fn drive() -> str {
-@builtin.str.raw {
-    define internal ptr @drive(ptr %k, ptr %out, ptr %ctx) nounwind {
-    entry:
-        %sp = load ptr, ptr %k
-        %rp = getelementptr %cont, ptr %k, i32 0, i32 1
-        call void @flurry_ctx_switch(ptr %rp, ptr %sp)
-        store ptr null, ptr %rp
-        %state = getelementptr %cont, ptr %k, i32 0, i32 10
-        %s = load atomic i32, ptr %state acquire, align 4
-        switch i32 %s, label %trap [i32 1, label %pending i32 2, label %done i32 3, label %abort]
-    pending:
-        ret ptr %k
-    done:
-        %bp = getelementptr %cont, ptr %k, i32 0, i32 4
-        %np = getelementptr %cont, ptr %k, i32 0, i32 5
-        %b = load ptr, ptr %bp
-        %n = load i64, ptr %np
-        call void @llvm.memcpy.p0.p0.i64(ptr %out, ptr %b, i64 %n, i1 false)
-        call void @retire(ptr %k)
-        ret ptr null
-    abort:
-        %ap = getelementptr %cont, ptr %k, i32 0, i32 9, i32 5
-        %payload = load ptr, ptr %ap
-        %active = getelementptr %ctx, ptr %ctx, i32 0, i32 1
-        %parent = load ptr, ptr %active
-        %outer = icmp eq ptr %parent, null
-        br i1 %outer, label %unwind, label %relay
-    relay:
-        %child = getelementptr %cont, ptr %parent, i32 0, i32 15
-        store ptr %k, ptr %child
-        br label %propagate
-    unwind:
-        call void @cancel(ptr %k, ptr %ctx)
-        br label %propagate
-    propagate:
-        call void @flurry_abort_enter(ptr %ctx, ptr %payload)
-        unreachable
-    trap:
-        call void @llvm.trap()
-        unreachable
-    }
+fn build_flurry_osdc_unwind(t: RuntimeTypes, f: Function, drop_cc: llvm_kit.CallingConvention, fn_llvm_trap: Function) -> !LlvmErr void {
+    let v_ctx = f.parameter(0u32)!;
+    let v_head = f.parameter(1u32)!;
+    let v_stop = f.parameter(2u32)!;
+    let bb_entry = f.entry();
+    let bb_step = f.block();
+    let bb_validate = f.block();
+    let bb_read = f.block();
+    let bb_normal = f.block();
+    let bb_invoke = f.block();
+    let bb_next = f.block();
+    let bb_barrier = f.block();
+    let bb_finish = f.block();
+    let build_entry = bb_entry.builder();
+    build_entry.branch(bb_step)!;
+    let build_step = bb_step.builder();
+    let args_args_node_at_48 = [v_head];
+    let args_node_at_48 = [bb_entry];
+    let v_node = build_step.phi(args_args_node_at_48.as_slice(), args_node_at_48.as_slice())!;
+    let v_last = build_step.compare(.eq, v_node, v_stop)!;
+    build_step.cond_branch(v_last, bb_finish, bb_validate)!;
+    let build_validate = bb_validate.builder();
+    let v_missing = build_validate.compare(.eq, v_node, f.zero(t.ptr)!)!;
+    build_validate.cond_branch(v_missing, bb_barrier, bb_read)!;
+    let build_read = bb_read.builder();
+    let v_prev = build_read.load(unsafe { build_read.indirect(v_node, t.ptr) }!)!;
+    let v_kp = build_read.field_address(unsafe { build_read.indirect(v_node, t.node) }!, 4u32)!.address();
+    let v_kind = build_read.load(unsafe { build_read.indirect(v_kp, t.i32) }!)!;
+    let args_args_50 = [f.constant_of(t.i32, 0u64)!, f.constant_of(t.i32, 1u64)!];
+    let args_50 = [bb_normal, bb_finish];
+    build_read.switch(v_kind, bb_barrier, args_args_50.as_slice(), args_50.as_slice())!;
+    let build_normal = bb_normal.builder();
+    let v_mp = build_normal.field_address(unsafe { build_normal.indirect(v_node, t.node) }!, 3u32)!.address();
+    let v_mask = build_normal.load(unsafe { build_normal.indirect(v_mp, t.i32) }!)!;
+    build_normal.store(unsafe { build_normal.indirect(v_mp, t.i32) }!, f.constant_of(t.i32, 0u64)!)!;
+    let v_live = build_normal.compare(.ne, v_mask, f.constant_of(t.i32, 0u64)!)!;
+    build_normal.cond_branch(v_live, bb_invoke, bb_next)!;
+    let build_invoke = bb_invoke.builder();
+    let v_tp = build_invoke.field_address(unsafe { build_invoke.indirect(v_node, t.node) }!, 1u32)!.address();
+    let v_fp = build_invoke.field_address(unsafe { build_invoke.indirect(v_node, t.node) }!, 2u32)!.address();
+    let v_thunk = build_invoke.load(unsafe { build_invoke.indirect(v_tp, t.ptr) }!)!;
+    let v_frame = build_invoke.load(unsafe { build_invoke.indirect(v_fp, t.ptr) }!)!;
+    let args_51 = [v_frame, v_mask, v_ctx];
+    unsafe { build_invoke.call_indirect_void(v_thunk, args_51.as_slice(), drop_cc) }!;
+    build_invoke.branch(bb_next)!;
+    let build_next = bb_next.builder();
+    build_next.branch(bb_step)!;
+    let build_barrier = bb_barrier.builder();
+    build_barrier.call_void(fn_llvm_trap, Slice<llvm_kit.Value>.empty())!;
+    build_barrier.unreachable()!;
+    let build_finish = bb_finish.builder();
+    build_finish.ret_void()!;
+    build_step.incoming(v_node, bb_next, v_prev)!;
+}
 
-    define void @flurry_cont_forward(ptr %ctx, ptr %k) nounwind {
-        %active = getelementptr %ctx, ptr %ctx, i32 0, i32 1
-        %parent = load ptr, ptr %active
-        %valid = icmp ne ptr %parent, null
-        br i1 %valid, label %handoff, label %trap
-    trap:
-        call void @llvm.trap()
-        unreachable
-    handoff:
-        call void @claim(ptr %k)
-        %child = getelementptr %cont, ptr %parent, i32 0, i32 15
-        store ptr %k, ptr %child
-        %yp = getelementptr %cont, ptr %k, i32 0, i32 12
-        %np = getelementptr %cont, ptr %k, i32 0, i32 13
-        %y = load ptr, ptr %yp
-        %n = load i64, ptr %np
-        %args = call ptr @flurry_cont_args(ptr %k)
-        %op = call i64 @flurry_cont_operation(ptr %k)
-        call void @flurry_cont_yield(ptr %ctx, ptr %args, ptr %y, i64 %n, i64 %op)
-        store ptr null, ptr %child
-        %state = getelementptr %cont, ptr %k, i32 0, i32 10
-        store atomic i32 4, ptr %state release, align 4
-        ret void
-    }
+fn build_retire(t: RuntimeTypes, f: Function, fn_flurry_stack_release: Function) -> !LlvmErr void {
+    let v_k = f.parameter(0u32)!;
+    let bb_entry = f.entry();
+    let build_entry = bb_entry.builder();
+    let v_bp = build_entry.field_address(unsafe { build_entry.indirect(v_k, t.cont) }!, 6u32)!.address();
+    let v_np = build_entry.field_address(unsafe { build_entry.indirect(v_k, t.cont) }!, 7u32)!.address();
+    let v_pp = build_entry.field_address(unsafe { build_entry.indirect(v_k, t.cont) }!, 8u32)!.address();
+    let v_base = build_entry.load(unsafe { build_entry.indirect(v_bp, t.ptr) }!)!;
+    let v_bytes = build_entry.load(unsafe { build_entry.indirect(v_np, t.i64) }!)!;
+    let v_table = build_entry.load(unsafe { build_entry.indirect(v_pp, t.pool) }!)!;
+    let v_snapshot = f.stack_slot(t.pool)!.address();
+    build_entry.store(unsafe { build_entry.indirect(v_snapshot, t.pool) }!, v_table)!;
+    let v_acquire = build_entry.extract(v_table, 0u32)!;
+    let v_custom = build_entry.compare(.ne, v_acquire, f.zero(t.ptr)!)!;
+    let v_pool = build_entry.select(v_custom, v_snapshot, f.zero(t.ptr)!)!;
+    let v_rp = build_entry.field_address(unsafe { build_entry.indirect(v_k, t.cont) }!, 16u32)!.address();
+    let v_receipt = build_entry.load(unsafe { build_entry.indirect(v_rp, t.receipt) }!)!;
+    let v_saved = f.stack_slot(t.receipt)!.address();
+    build_entry.store(unsafe { build_entry.indirect(v_saved, t.receipt) }!, v_receipt)!;
+    let args_52 = [v_pool, v_base, v_bytes, v_saved];
+    build_entry.call_void(fn_flurry_stack_release, args_52.as_slice())!;
+    build_entry.ret_void()!;
+}
 
-    define void @flurry_cont_prepare(ptr %k, ptr %value, i64 %size) nounwind {
-        call void @claim(ptr %k)
-        %yp = getelementptr %cont, ptr %k, i32 0, i32 12
-        %np = getelementptr %cont, ptr %k, i32 0, i32 13
-        %y = load ptr, ptr %yp
-        %n = load i64, ptr %np
-        %ok = icmp eq i64 %n, %size
-        br i1 %ok, label %send, label %trap
-    trap:
-        call void @llvm.trap()
-        unreachable
-    send:
-        call void @llvm.memcpy.p0.p0.i64(ptr %y, ptr %value, i64 %n, i1 false)
-        %state = getelementptr %cont, ptr %k, i32 0, i32 10
-        store atomic i32 4, ptr %state release, align 4
-        ret void
-    }
+fn build_flurry_cont_entry(t: RuntimeTypes, f: Function, fn_flurry_ctx_switch: Function) -> !LlvmErr void {
+    let v_k = f.parameter(0u32)!;
+    let bb_entry = f.entry();
+    let build_entry = bb_entry.builder();
+    let v_ctx = build_entry.field_address(unsafe { build_entry.indirect(v_k, t.cont) }!, 9u32)!.address();
+    let v_fp = build_entry.field_address(unsafe { build_entry.indirect(v_k, t.cont) }!, 2u32)!.address();
+    let v_ep = build_entry.field_address(unsafe { build_entry.indirect(v_k, t.cont) }!, 3u32)!.address();
+    let v_bp = build_entry.field_address(unsafe { build_entry.indirect(v_k, t.cont) }!, 4u32)!.address();
+    let v_fn = build_entry.load(unsafe { build_entry.indirect(v_fp, t.ptr) }!)!;
+    let v_env = build_entry.load(unsafe { build_entry.indirect(v_ep, t.ptr) }!)!;
+    let v_out = build_entry.load(unsafe { build_entry.indirect(v_bp, t.ptr) }!)!;
+    let args_53 = [v_env, v_out, v_ctx];
+    unsafe { build_entry.call_indirect_void(v_fn, args_53.as_slice(), .c) }!;
+    let v_state = build_entry.field_address(unsafe { build_entry.indirect(v_k, t.cont) }!, 10u32)!.address();
+    build_entry
+        .store_with(
+            unsafe { build_entry.indirect(v_state, t.i32) }!,
+            f.constant_of(t.i32, 2u64)!,
+            llvm_kit.Access { alignment: 4u32, order: .release },
+        )!;
+    let v_root = build_entry.field_address(unsafe { build_entry.indirect(v_k, t.cont) }!, 1u32)!.address();
+    let v_sp = build_entry.load(unsafe { build_entry.indirect(v_root, t.ptr) }!)!;
+    let args_54 = [v_k, v_sp];
+    build_entry.call_void(fn_flurry_ctx_switch, args_54.as_slice())!;
+    build_entry.unreachable()!;
+}
 
-    define ptr @flurry_cont_continue(ptr %k, ptr %out, ptr %ctx) nounwind {
-        call void @check_owner(ptr %k)
-        %state = getelementptr %cont, ptr %k, i32 0, i32 10
-        %pair = cmpxchg ptr %state, i32 4, i32 0 acq_rel acquire
-        %won = extractvalue {i32, i1} %pair, 1
-        br i1 %won, label %run, label %trap
-    trap:
-        call void @llvm.trap()
-        unreachable
-    run:
-        %next = call ptr @drive(ptr %k, ptr %out, ptr %ctx)
-        ret ptr %next
-    }
+fn build_flurry_cont_yield(t: RuntimeTypes, f: Function, fn_llvm_trap: Function, fn_flurry_ctx_switch: Function) -> !LlvmErr void {
+    let v_ctx = f.parameter(0u32)!;
+    let v_args = f.parameter(1u32)!;
+    let v_slot = f.parameter(2u32)!;
+    let v_bytes = f.parameter(3u32)!;
+    let v_op = f.parameter(4u32)!;
+    let bb_entry = f.entry();
+    let bb_trap = f.block();
+    let bb_save = f.block();
+    let build_entry = bb_entry.builder();
+    let v_active = build_entry.field_address(unsafe { build_entry.indirect(v_ctx, t.ctx) }!, 1u32)!.address();
+    let v_k = build_entry.load(unsafe { build_entry.indirect(v_active, t.ptr) }!)!;
+    let v_valid = build_entry.compare(.ne, v_k, f.zero(t.ptr)!)!;
+    build_entry.cond_branch(v_valid, bb_save, bb_trap)!;
+    let build_trap = bb_trap.builder();
+    build_trap.call_void(fn_llvm_trap, Slice<llvm_kit.Value>.empty())!;
+    build_trap.unreachable()!;
+    let build_save = bb_save.builder();
+    let v_state = build_save.field_address(unsafe { build_save.indirect(v_k, t.cont) }!, 10u32)!.address();
+    let v_ap = build_save.field_address(unsafe { build_save.indirect(v_k, t.cont) }!, 11u32)!.address();
+    let v_yp = build_save.field_address(unsafe { build_save.indirect(v_k, t.cont) }!, 12u32)!.address();
+    let v_np = build_save.field_address(unsafe { build_save.indirect(v_k, t.cont) }!, 13u32)!.address();
+    let v_opid = build_save.field_address(unsafe { build_save.indirect(v_k, t.cont) }!, 14u32)!.address();
+    build_save.store(unsafe { build_save.indirect(v_ap, t.ptr) }!, v_args)!;
+    build_save.store(unsafe { build_save.indirect(v_yp, t.ptr) }!, v_slot)!;
+    build_save.store(unsafe { build_save.indirect(v_np, t.i64) }!, v_bytes)!;
+    build_save.store(unsafe { build_save.indirect(v_opid, t.i64) }!, v_op)!;
+    build_save
+        .store_with(
+            unsafe { build_save.indirect(v_state, t.i32) }!,
+            f.constant_of(t.i32, 1u64)!,
+            llvm_kit.Access { alignment: 4u32, order: .release },
+        )!;
+    let v_root = build_save.field_address(unsafe { build_save.indirect(v_k, t.cont) }!, 1u32)!.address();
+    let v_sp = build_save.load(unsafe { build_save.indirect(v_root, t.ptr) }!)!;
+    let args_55 = [v_k, v_sp];
+    build_save.call_void(fn_flurry_ctx_switch, args_55.as_slice())!;
+    build_save.ret_void()!;
+}
 
-    define ptr @flurry_cont_resume(ptr %k, ptr %value, ptr %out, ptr %ctx) nounwind {
-        %np = getelementptr %cont, ptr %k, i32 0, i32 13
-        %n = load i64, ptr %np
-        call void @flurry_cont_prepare(ptr %k, ptr %value, i64 %n)
-        %next = call ptr @flurry_cont_continue(ptr %k, ptr %out, ptr %ctx)
-        ret ptr %next
-    }
+fn build_flurry_cont_args(t: RuntimeTypes, f: Function) -> !LlvmErr void {
+    let v_k = f.parameter(0u32)!;
+    let bb_entry = f.entry();
+    let build_entry = bb_entry.builder();
+    let v_ap = build_entry.field_address(unsafe { build_entry.indirect(v_k, t.cont) }!, 11u32)!.address();
+    let v_args = build_entry.load(unsafe { build_entry.indirect(v_ap, t.ptr) }!)!;
+    build_entry.ret(v_args)!;
+}
 
-    define ptr @flurry_cap_start(ptr %entry_fn, ptr %env, ptr %out, ptr %ctx, i64 %need, i64 %bn) nounwind {
-    entry:
-        %poolslot = getelementptr %ctx, ptr %ctx, i32 0, i32 2
-        %pool = load ptr, ptr %poolslot
-        %capacity = alloca i64, align 8
-        store i64 0, ptr %capacity
-        %receipt = alloca %receipt
-        store %receipt zeroinitializer, ptr %receipt
-        %base = call ptr @flurry_stack_acquire(ptr %pool, i64 %need, ptr %capacity, ptr %receipt)
-        %null = icmp eq ptr %base, null
-        br i1 %null, label %oom, label %check
-    check:
-        %len = load i64, ptr %capacity
-        %small = icmp ult i64 %len, %need
-        %frame = load i64, ptr @switch_frame_bytes
-        %header = add i64 %frame, 768
-        %minimum = icmp ult i64 %len, %header
-        %end = sub i64 %len, %header
-        %outside = icmp ugt i64 %bn, %end
-        %low = ptrtoint ptr %base to i64
-        %high = add i64 %low, %len
-        %wraps = icmp ult i64 %high, %low
-        %bad_a = or i1 %small, %minimum
-        %bad_b = or i1 %outside, %wraps
-        %bad_c = or i1 %bad_a, %bad_b
-        %top_slot = load i64, ptr %receipt
-        %wrong = icmp ne i64 %top_slot, %high
-        %custom = icmp ne ptr %pool, null
-        %wrong_top = and i1 %custom, %wrong
-        %bad = or i1 %bad_c, %wrong_top
-        br i1 %bad, label %release, label %build
-    release:
-        call void @flurry_stack_release(ptr %pool, ptr %base, i64 %len, ptr %receipt)
-        br label %oom
-    oom:
-        ret ptr inttoptr (i64 1 to ptr)
-    build:
-        %aligned = and i64 %high, -16
-        %record = sub i64 %aligned, 256
-        %k = inttoptr i64 %record to ptr
-        %buf = sub i64 %record, %bn
-        %top = and i64 %buf, -16
-        %b = inttoptr i64 %top to ptr
-        %below = sub i64 0, %frame
-        %sp = getelementptr i8, ptr %b, i64 %below
-        call void @llvm.memset.p0.i64(ptr %sp, i8 0, i64 %frame, i1 false)
-        call void @flurry_ctx_seed(ptr %sp, ptr %k, ptr @flurry_cont_entry)
-        store %cont zeroinitializer, ptr %k
-        store ptr %sp, ptr %k
-        %fn = getelementptr %cont, ptr %k, i32 0, i32 2
-        %ep = getelementptr %cont, ptr %k, i32 0, i32 3
-        %bp = getelementptr %cont, ptr %k, i32 0, i32 4
-        %nb = getelementptr %cont, ptr %k, i32 0, i32 5
-        %lo = getelementptr %cont, ptr %k, i32 0, i32 6
-        %sz = getelementptr %cont, ptr %k, i32 0, i32 7
-        %table = getelementptr %cont, ptr %k, i32 0, i32 8
-        %inner = getelementptr %cont, ptr %k, i32 0, i32 9
-        %active = getelementptr %ctx, ptr %inner, i32 0, i32 1
-        %owner = getelementptr %ctx, ptr %inner, i32 0, i32 2
-        %root_id = getelementptr %ctx, ptr %ctx, i32 0, i32 6
-        %id = load i64, ptr %root_id
-        %task_id = getelementptr %ctx, ptr %inner, i32 0, i32 6
-        %outer_ev = getelementptr %ctx, ptr %ctx, i32 0, i32 7
-        %envp = load ptr, ptr %outer_ev
-        %ev = getelementptr %ctx, ptr %inner, i32 0, i32 7
-        store ptr %entry_fn, ptr %fn
-        store ptr %env, ptr %ep
-        store ptr %b, ptr %bp
-        store i64 %bn, ptr %nb
-        store ptr %base, ptr %lo
-        store i64 %len, ptr %sz
-        store ptr %k, ptr %active
-        store i64 %id, ptr %task_id
-        store ptr %envp, ptr %ev
-        %tid = call i64 @pthread_self()
-        %ts = getelementptr %cont, ptr %k, i32 0, i32 17
-        store i64 %tid, ptr %ts
-        br i1 %custom, label %copy, label %run
-    copy:
-        %ticket = load %receipt, ptr %receipt
-        %rp = getelementptr %cont, ptr %k, i32 0, i32 16
-        store %receipt %ticket, ptr %rp
-        %origin = load %pool, ptr %pool
-        store %pool %origin, ptr %table
-        store ptr %table, ptr %owner
-        br label %run
-    run:
-        %result = call ptr @drive(ptr %k, ptr %out, ptr %ctx)
-        ret ptr %result
-    }
-    }
+fn build_flurry_cont_operation(t: RuntimeTypes, f: Function) -> !LlvmErr void {
+    let v_k = f.parameter(0u32)!;
+    let bb_entry = f.entry();
+    let build_entry = bb_entry.builder();
+    let v_p = build_entry.field_address(unsafe { build_entry.indirect(v_k, t.cont) }!, 14u32)!.address();
+    let v_op = build_entry.load(unsafe { build_entry.indirect(v_p, t.i64) }!)!;
+    build_entry.ret(v_op)!;
+}
+
+fn build_flurry_cont_origin_thread_id(t: RuntimeTypes, f: Function) -> !LlvmErr void {
+    let v_k = f.parameter(0u32)!;
+    let bb_entry = f.entry();
+    let build_entry = bb_entry.builder();
+    let v_slot = build_entry.field_address(unsafe { build_entry.indirect(v_k, t.cont) }!, 17u32)!.address();
+    let v_id = build_entry.load(unsafe { build_entry.indirect(v_slot, t.i64) }!)!;
+    build_entry.ret(v_id)!;
+}
+
+fn build_flurry_cont_crosses_c_frame(t: RuntimeTypes, f: Function) -> !LlvmErr void {
+    let v_k = f.parameter(0u32)!;
+    let bb_entry = f.entry();
+    let bb_stack = f.block();
+    let bb_step = f.block();
+    let bb_scan = f.block();
+    let bb_next = f.block();
+    let bb_yes = f.block();
+    let bb_no = f.block();
+    let build_entry = bb_entry.builder();
+    build_entry.branch(bb_stack)!;
+    let build_stack = bb_stack.builder();
+    let args_args_frame = [v_k];
+    let args_frame = [bb_entry];
+    let v_frame = build_stack.phi(args_args_frame.as_slice(), args_frame.as_slice())!;
+    let v_head = build_stack.field_address(unsafe { build_stack.indirect(v_frame, t.cont) }!, 9u32)!.address();
+    let v_first = build_stack.load(unsafe { build_stack.indirect(v_head, t.ptr) }!)!;
+    build_stack.branch(bb_step)!;
+    let build_step = bb_step.builder();
+    let args_args_node_at_59 = [v_first];
+    let args_node_at_59 = [bb_stack];
+    let v_node = build_step.phi(args_args_node_at_59.as_slice(), args_node_at_59.as_slice())!;
+    let v_empty = build_step.compare(.eq, v_node, f.zero(t.ptr)!)!;
+    build_step.cond_branch(v_empty, bb_next, bb_scan)!;
+    let build_scan = bb_scan.builder();
+    let v_tag = build_scan.field_address(unsafe { build_scan.indirect(v_node, t.node) }!, 4u32)!.address();
+    let v_kind = build_scan.load(unsafe { build_scan.indirect(v_tag, t.i32) }!)!;
+    let v_prev = build_scan.load(unsafe { build_scan.indirect(v_node, t.ptr) }!)!;
+    let args_args_61 = [f.constant_of(t.i32, 0u64)!, f.constant_of(t.i32, 1u64)!];
+    let args_61 = [bb_step, bb_next];
+    build_scan.switch(v_kind, bb_yes, args_args_61.as_slice(), args_61.as_slice())!;
+    let build_next = bb_next.builder();
+    let v_cp = build_next.field_address(unsafe { build_next.indirect(v_frame, t.cont) }!, 15u32)!.address();
+    let v_child = build_next.load(unsafe { build_next.indirect(v_cp, t.ptr) }!)!;
+    let v_last = build_next.compare(.eq, v_child, f.zero(t.ptr)!)!;
+    build_next.cond_branch(v_last, bb_no, bb_stack)!;
+    let build_yes = bb_yes.builder();
+    build_yes.ret(f.boolean(true))!;
+    let build_no = bb_no.builder();
+    build_no.ret(f.boolean(false))!;
+    build_stack.incoming(v_frame, bb_next, v_child)!;
+    build_step.incoming(v_node, bb_scan, v_prev)!;
+}
+
+fn build_check_owner(
+    t: RuntimeTypes,
+    f: Function,
+    fn_flurry_cont_origin_thread_id: Function,
+    fn_pthread_self: Function,
+    fn_llvm_trap: Function,
+) -> !LlvmErr void {
+    let v_k = f.parameter(0u32)!;
+    let bb_entry = f.entry();
+    let bb_invalid = f.block();
+    let bb_ok = f.block();
+    let build_entry = bb_entry.builder();
+    let args_origin = [v_k];
+    let v_origin = build_entry.call(fn_flurry_cont_origin_thread_id, args_origin.as_slice())!;
+    let v_caller = build_entry.call(fn_pthread_self, Slice<llvm_kit.Value>.empty())!;
+    let v_valid = build_entry.compare(.eq, v_origin, v_caller)!;
+    build_entry.cond_branch(v_valid, bb_ok, bb_invalid)!;
+    let build_invalid = bb_invalid.builder();
+    build_invalid.call_void(fn_llvm_trap, Slice<llvm_kit.Value>.empty())!;
+    build_invalid.unreachable()!;
+    let build_ok = bb_ok.builder();
+    build_ok.ret_void()!;
+}
+
+fn build_claim(t: RuntimeTypes, f: Function, fn_check_owner: Function, fn_llvm_trap: Function) -> !LlvmErr void {
+    let v_k = f.parameter(0u32)!;
+    let bb_entry = f.entry();
+    let bb_trap = f.block();
+    let bb_ok = f.block();
+    let build_entry = bb_entry.builder();
+    let args_63 = [v_k];
+    build_entry.call_void(fn_check_owner, args_63.as_slice())!;
+    let v_state = build_entry.field_address(unsafe { build_entry.indirect(v_k, t.cont) }!, 10u32)!.address();
+    let v_pair =
+        build_entry
+            .cmpxchg(unsafe { build_entry.indirect(v_state, t.i32) }!, f.constant_of(t.i32, 1u64)!, f.constant_of(t.i32, 0u64)!, .acq_rel, .acquire)!;
+    let v_won = build_entry.extract(v_pair, 1u32)!;
+    build_entry.cond_branch(v_won, bb_ok, bb_trap)!;
+    let build_trap = bb_trap.builder();
+    build_trap.call_void(fn_llvm_trap, Slice<llvm_kit.Value>.empty())!;
+    build_trap.unreachable()!;
+    let build_ok = bb_ok.builder();
+    build_ok.ret_void()!;
+}
+
+fn build_cancel(t: RuntimeTypes, f: Function, fn_cancel: Function, fn_flurry_osdc_unwind: Function, fn_retire: Function) -> !LlvmErr void {
+    let v_k = f.parameter(0u32)!;
+    let v_ctx = f.parameter(1u32)!;
+    let bb_entry = f.entry();
+    let bb_recurse = f.block();
+    let bb_current = f.block();
+    let build_entry = bb_entry.builder();
+    let v_cp = build_entry.field_address(unsafe { build_entry.indirect(v_k, t.cont) }!, 15u32)!.address();
+    let v_child = build_entry.load(unsafe { build_entry.indirect(v_cp, t.ptr) }!)!;
+    let v_more = build_entry.compare(.ne, v_child, f.zero(t.ptr)!)!;
+    build_entry.cond_branch(v_more, bb_recurse, bb_current)!;
+    let build_recurse = bb_recurse.builder();
+    build_recurse.store(unsafe { build_recurse.indirect(v_cp, t.ptr) }!, f.zero(t.ptr)!)!;
+    let args_64 = [v_child, v_ctx];
+    build_recurse.call_void(fn_cancel, args_64.as_slice())!;
+    build_recurse.branch(bb_current)!;
+    let build_current = bb_current.builder();
+    let v_inner = build_current.field_address(unsafe { build_current.indirect(v_k, t.cont) }!, 9u32)!.address();
+    let v_head = build_current.load(unsafe { build_current.indirect(v_inner, t.ptr) }!)!;
+    build_current.store(unsafe { build_current.indirect(v_inner, t.ptr) }!, f.zero(t.ptr)!)!;
+    let args_65 = [v_ctx, v_head, f.zero(t.ptr)!];
+    build_current.call_void(fn_flurry_osdc_unwind, args_65.as_slice())!;
+    let args_66 = [v_k];
+    build_current.call_void(fn_retire, args_66.as_slice())!;
+    build_current.ret_void()!;
+}
+
+fn build_flurry_cont_abort(t: RuntimeTypes, f: Function, fn_claim: Function, fn_cancel: Function) -> !LlvmErr void {
+    let v_k = f.parameter(0u32)!;
+    let v_ctx = f.parameter(1u32)!;
+    let bb_entry = f.entry();
+    let bb_start = f.block();
+    let bb_clear = f.block();
+    let bb_done = f.block();
+    let build_entry = bb_entry.builder();
+    let v_flags = build_entry.field_address(unsafe { build_entry.indirect(v_ctx, t.ctx) }!, 3u32)!.address();
+    let v_old = build_entry.atomic_rmw(.bit_or, unsafe { build_entry.indirect(v_flags, t.i32) }!, f.constant_of(t.i32, 2u64)!, .acq_rel)!;
+    let v_already = build_entry.arithmetic(.bit_and, v_old, f.constant_of(t.i32, 2u64)!)!;
+    let v_busy = build_entry.compare(.ne, v_already, f.constant_of(t.i32, 0u64)!)!;
+    build_entry.branch(bb_start)!;
+    let build_start = bb_start.builder();
+    let args_67 = [v_k];
+    build_start.call_void(fn_claim, args_67.as_slice())!;
+    let args_68 = [v_k, v_ctx];
+    build_start.call_void(fn_cancel, args_68.as_slice())!;
+    build_start.cond_branch(v_busy, bb_done, bb_clear)!;
+    let build_clear = bb_clear.builder();
+    let v_ignored =
+        build_clear.atomic_rmw(.bit_and, unsafe { build_clear.indirect(v_flags, t.i32) }!, f.constant_of(t.i32, 18446744073709551613u64)!, .release)!;
+    build_clear.branch(bb_done)!;
+    let build_done = bb_done.builder();
+    build_done.ret_void()!;
+}
+
+fn build_flurry_abort_enter(
+    t: RuntimeTypes,
+    f: Function,
+    fn_flurry_ctx_switch: Function,
+    fn_flurry_osdc_unwind: Function,
+    fn_llvm_trap: Function,
+) -> !LlvmErr void {
+    let v_ctx = f.parameter(0u32)!;
+    let v_payload = f.parameter(1u32)!;
+    let bb_entry = f.entry();
+    let bb_record = f.block();
+    let bb_handoff = f.block();
+    let bb_root = f.block();
+    let bb_fatal = f.block();
+    let build_entry = bb_entry.builder();
+    let v_flags = build_entry.field_address(unsafe { build_entry.indirect(v_ctx, t.ctx) }!, 3u32)!.address();
+    let v_old = build_entry.atomic_rmw(.bit_or, unsafe { build_entry.indirect(v_flags, t.i32) }!, f.constant_of(t.i32, 4u64)!, .acq_rel)!;
+    let v_prev = build_entry.arithmetic(.bit_and, v_old, f.constant_of(t.i32, 4u64)!)!;
+    let v_busy = build_entry.compare(.ne, v_prev, f.constant_of(t.i32, 0u64)!)!;
+    build_entry.cond_branch(v_busy, bb_fatal, bb_record)!;
+    let build_record = bb_record.builder();
+    let v_ap = build_record.field_address(unsafe { build_record.indirect(v_ctx, t.ctx) }!, 5u32)!.address();
+    build_record.store(unsafe { build_record.indirect(v_ap, t.ptr) }!, v_payload)!;
+    let v_active = build_record.field_address(unsafe { build_record.indirect(v_ctx, t.ctx) }!, 1u32)!.address();
+    let v_k = build_record.load(unsafe { build_record.indirect(v_active, t.ptr) }!)!;
+    let v_running = build_record.compare(.ne, v_k, f.zero(t.ptr)!)!;
+    build_record.cond_branch(v_running, bb_handoff, bb_root)!;
+    let build_handoff = bb_handoff.builder();
+    let v_state = build_handoff.field_address(unsafe { build_handoff.indirect(v_k, t.cont) }!, 10u32)!.address();
+    build_handoff
+        .store_with(
+            unsafe { build_handoff.indirect(v_state, t.i32) }!,
+            f.constant_of(t.i32, 3u64)!,
+            llvm_kit.Access { alignment: 4u32, order: .release },
+        )!;
+    let v_rp = build_handoff.field_address(unsafe { build_handoff.indirect(v_k, t.cont) }!, 1u32)!.address();
+    let v_sp = build_handoff.load(unsafe { build_handoff.indirect(v_rp, t.ptr) }!)!;
+    let args_69 = [v_k, v_sp];
+    build_handoff.call_void(fn_flurry_ctx_switch, args_69.as_slice())!;
+    build_handoff.unreachable()!;
+    let build_root = bb_root.builder();
+    let v_head = build_root.load(unsafe { build_root.indirect(v_ctx, t.ptr) }!)!;
+    let args_70 = [v_ctx, v_head, f.zero(t.ptr)!];
+    build_root.call_void(fn_flurry_osdc_unwind, args_70.as_slice())!;
+    build_root.branch(bb_fatal)!;
+    let build_fatal = bb_fatal.builder();
+    build_fatal.call_void(fn_llvm_trap, Slice<llvm_kit.Value>.empty())!;
+    build_fatal.unreachable()!;
+}
+
+fn build_drive(
+    t: RuntimeTypes,
+    f: Function,
+    fn_flurry_ctx_switch: Function,
+    fn_llvm_memcpy_p0_p0_i64: Function,
+    fn_retire: Function,
+    fn_cancel: Function,
+    fn_flurry_abort_enter: Function,
+    fn_llvm_trap: Function,
+) -> !LlvmErr void {
+    let v_k = f.parameter(0u32)!;
+    let v_out = f.parameter(1u32)!;
+    let v_ctx = f.parameter(2u32)!;
+    let bb_entry = f.entry();
+    let bb_pending = f.block();
+    let bb_done = f.block();
+    let bb_abort = f.block();
+    let bb_relay = f.block();
+    let bb_unwind = f.block();
+    let bb_propagate = f.block();
+    let bb_trap = f.block();
+    let build_entry = bb_entry.builder();
+    let v_sp = build_entry.load(unsafe { build_entry.indirect(v_k, t.ptr) }!)!;
+    let v_rp = build_entry.field_address(unsafe { build_entry.indirect(v_k, t.cont) }!, 1u32)!.address();
+    let args_71 = [v_rp, v_sp];
+    build_entry.call_void(fn_flurry_ctx_switch, args_71.as_slice())!;
+    build_entry.store(unsafe { build_entry.indirect(v_rp, t.ptr) }!, f.zero(t.ptr)!)!;
+    let v_state = build_entry.field_address(unsafe { build_entry.indirect(v_k, t.cont) }!, 10u32)!.address();
+    let v_s = build_entry.load_with(unsafe { build_entry.indirect(v_state, t.i32) }!, llvm_kit.Access { alignment: 4u32, order: .acquire })!;
+    let args_args_73 = [f.constant_of(t.i32, 1u64)!, f.constant_of(t.i32, 2u64)!, f.constant_of(t.i32, 3u64)!];
+    let args_73 = [bb_pending, bb_done, bb_abort];
+    build_entry.switch(v_s, bb_trap, args_args_73.as_slice(), args_73.as_slice())!;
+    let build_pending = bb_pending.builder();
+    build_pending.ret(v_k)!;
+    let build_done = bb_done.builder();
+    let v_bp = build_done.field_address(unsafe { build_done.indirect(v_k, t.cont) }!, 4u32)!.address();
+    let v_np = build_done.field_address(unsafe { build_done.indirect(v_k, t.cont) }!, 5u32)!.address();
+    let v_b = build_done.load(unsafe { build_done.indirect(v_bp, t.ptr) }!)!;
+    let v_n = build_done.load(unsafe { build_done.indirect(v_np, t.i64) }!)!;
+    let args_74 = [v_out, v_b, v_n, f.boolean(false)];
+    build_done.call_void(fn_llvm_memcpy_p0_p0_i64, args_74.as_slice())!;
+    let args_75 = [v_k];
+    build_done.call_void(fn_retire, args_75.as_slice())!;
+    build_done.ret(f.zero(t.ptr)!)!;
+    let build_abort = bb_abort.builder();
+    let v_ap = build_abort.gep(unsafe { build_abort.indirect(v_k, t.cont) }!, f.constant_of(t.i32, 0u64)!)!.address();
+    let v_payload = build_abort.load(unsafe { build_abort.indirect(v_ap, t.ptr) }!)!;
+    let v_active = build_abort.field_address(unsafe { build_abort.indirect(v_ctx, t.ctx) }!, 1u32)!.address();
+    let v_parent = build_abort.load(unsafe { build_abort.indirect(v_active, t.ptr) }!)!;
+    let v_outer = build_abort.compare(.eq, v_parent, f.zero(t.ptr)!)!;
+    build_abort.cond_branch(v_outer, bb_unwind, bb_relay)!;
+    let build_relay = bb_relay.builder();
+    let v_child = build_relay.field_address(unsafe { build_relay.indirect(v_parent, t.cont) }!, 15u32)!.address();
+    build_relay.store(unsafe { build_relay.indirect(v_child, t.ptr) }!, v_k)!;
+    build_relay.branch(bb_propagate)!;
+    let build_unwind = bb_unwind.builder();
+    let args_76 = [v_k, v_ctx];
+    build_unwind.call_void(fn_cancel, args_76.as_slice())!;
+    build_unwind.branch(bb_propagate)!;
+    let build_propagate = bb_propagate.builder();
+    let args_77 = [v_ctx, v_payload];
+    build_propagate.call_void(fn_flurry_abort_enter, args_77.as_slice())!;
+    build_propagate.unreachable()!;
+    let build_trap = bb_trap.builder();
+    build_trap.call_void(fn_llvm_trap, Slice<llvm_kit.Value>.empty())!;
+    build_trap.unreachable()!;
+}
+
+fn build_flurry_cont_forward(
+    t: RuntimeTypes,
+    f: Function,
+    fn_llvm_trap: Function,
+    fn_claim: Function,
+    fn_flurry_cont_args: Function,
+    fn_flurry_cont_operation: Function,
+    fn_flurry_cont_yield: Function,
+) -> !LlvmErr void {
+    let v_ctx = f.parameter(0u32)!;
+    let v_k = f.parameter(1u32)!;
+    let bb_entry = f.entry();
+    let bb_trap = f.block();
+    let bb_handoff = f.block();
+    let build_entry = bb_entry.builder();
+    let v_active = build_entry.field_address(unsafe { build_entry.indirect(v_ctx, t.ctx) }!, 1u32)!.address();
+    let v_parent = build_entry.load(unsafe { build_entry.indirect(v_active, t.ptr) }!)!;
+    let v_valid = build_entry.compare(.ne, v_parent, f.zero(t.ptr)!)!;
+    build_entry.cond_branch(v_valid, bb_handoff, bb_trap)!;
+    let build_trap = bb_trap.builder();
+    build_trap.call_void(fn_llvm_trap, Slice<llvm_kit.Value>.empty())!;
+    build_trap.unreachable()!;
+    let build_handoff = bb_handoff.builder();
+    let args_78 = [v_k];
+    build_handoff.call_void(fn_claim, args_78.as_slice())!;
+    let v_child = build_handoff.field_address(unsafe { build_handoff.indirect(v_parent, t.cont) }!, 15u32)!.address();
+    build_handoff.store(unsafe { build_handoff.indirect(v_child, t.ptr) }!, v_k)!;
+    let v_yp = build_handoff.field_address(unsafe { build_handoff.indirect(v_k, t.cont) }!, 12u32)!.address();
+    let v_np = build_handoff.field_address(unsafe { build_handoff.indirect(v_k, t.cont) }!, 13u32)!.address();
+    let v_y = build_handoff.load(unsafe { build_handoff.indirect(v_yp, t.ptr) }!)!;
+    let v_n = build_handoff.load(unsafe { build_handoff.indirect(v_np, t.i64) }!)!;
+    let args_args = [v_k];
+    let v_args = build_handoff.call(fn_flurry_cont_args, args_args.as_slice())!;
+    let args_op = [v_k];
+    let v_op = build_handoff.call(fn_flurry_cont_operation, args_op.as_slice())!;
+    let args_81 = [v_ctx, v_args, v_y, v_n, v_op];
+    build_handoff.call_void(fn_flurry_cont_yield, args_81.as_slice())!;
+    build_handoff.store(unsafe { build_handoff.indirect(v_child, t.ptr) }!, f.zero(t.ptr)!)!;
+    let v_state = build_handoff.field_address(unsafe { build_handoff.indirect(v_k, t.cont) }!, 10u32)!.address();
+    build_handoff
+        .store_with(
+            unsafe { build_handoff.indirect(v_state, t.i32) }!,
+            f.constant_of(t.i32, 4u64)!,
+            llvm_kit.Access { alignment: 4u32, order: .release },
+        )!;
+    build_handoff.ret_void()!;
+}
+
+fn build_flurry_cont_prepare(
+    t: RuntimeTypes,
+    f: Function,
+    fn_claim: Function,
+    fn_llvm_trap: Function,
+    fn_llvm_memcpy_p0_p0_i64: Function,
+) -> !LlvmErr void {
+    let v_k = f.parameter(0u32)!;
+    let v_value = f.parameter(1u32)!;
+    let v_size = f.parameter(2u32)!;
+    let bb_entry = f.entry();
+    let bb_trap = f.block();
+    let bb_send = f.block();
+    let build_entry = bb_entry.builder();
+    let args_82 = [v_k];
+    build_entry.call_void(fn_claim, args_82.as_slice())!;
+    let v_yp = build_entry.field_address(unsafe { build_entry.indirect(v_k, t.cont) }!, 12u32)!.address();
+    let v_np = build_entry.field_address(unsafe { build_entry.indirect(v_k, t.cont) }!, 13u32)!.address();
+    let v_y = build_entry.load(unsafe { build_entry.indirect(v_yp, t.ptr) }!)!;
+    let v_n = build_entry.load(unsafe { build_entry.indirect(v_np, t.i64) }!)!;
+    let v_ok = build_entry.compare(.eq, v_n, v_size)!;
+    build_entry.cond_branch(v_ok, bb_send, bb_trap)!;
+    let build_trap = bb_trap.builder();
+    build_trap.call_void(fn_llvm_trap, Slice<llvm_kit.Value>.empty())!;
+    build_trap.unreachable()!;
+    let build_send = bb_send.builder();
+    let args_83 = [v_y, v_value, v_n, f.boolean(false)];
+    build_send.call_void(fn_llvm_memcpy_p0_p0_i64, args_83.as_slice())!;
+    let v_state = build_send.field_address(unsafe { build_send.indirect(v_k, t.cont) }!, 10u32)!.address();
+    build_send
+        .store_with(
+            unsafe { build_send.indirect(v_state, t.i32) }!,
+            f.constant_of(t.i32, 4u64)!,
+            llvm_kit.Access { alignment: 4u32, order: .release },
+        )!;
+    build_send.ret_void()!;
+}
+
+fn build_flurry_cont_continue(t: RuntimeTypes, f: Function, fn_check_owner: Function, fn_llvm_trap: Function, fn_drive: Function) -> !LlvmErr void {
+    let v_k = f.parameter(0u32)!;
+    let v_out = f.parameter(1u32)!;
+    let v_ctx = f.parameter(2u32)!;
+    let bb_entry = f.entry();
+    let bb_trap = f.block();
+    let bb_run = f.block();
+    let build_entry = bb_entry.builder();
+    let args_84 = [v_k];
+    build_entry.call_void(fn_check_owner, args_84.as_slice())!;
+    let v_state = build_entry.field_address(unsafe { build_entry.indirect(v_k, t.cont) }!, 10u32)!.address();
+    let v_pair =
+        build_entry
+            .cmpxchg(unsafe { build_entry.indirect(v_state, t.i32) }!, f.constant_of(t.i32, 4u64)!, f.constant_of(t.i32, 0u64)!, .acq_rel, .acquire)!;
+    let v_won = build_entry.extract(v_pair, 1u32)!;
+    build_entry.cond_branch(v_won, bb_run, bb_trap)!;
+    let build_trap = bb_trap.builder();
+    build_trap.call_void(fn_llvm_trap, Slice<llvm_kit.Value>.empty())!;
+    build_trap.unreachable()!;
+    let build_run = bb_run.builder();
+    let args_next = [v_k, v_out, v_ctx];
+    let v_next = build_run.call(fn_drive, args_next.as_slice())!;
+    build_run.ret(v_next)!;
+}
+
+fn build_flurry_cont_resume(t: RuntimeTypes, f: Function, fn_flurry_cont_prepare: Function, fn_flurry_cont_continue: Function) -> !LlvmErr void {
+    let v_k = f.parameter(0u32)!;
+    let v_value = f.parameter(1u32)!;
+    let v_out = f.parameter(2u32)!;
+    let v_ctx = f.parameter(3u32)!;
+    let bb_entry = f.entry();
+    let build_entry = bb_entry.builder();
+    let v_np = build_entry.field_address(unsafe { build_entry.indirect(v_k, t.cont) }!, 13u32)!.address();
+    let v_n = build_entry.load(unsafe { build_entry.indirect(v_np, t.i64) }!)!;
+    let args_86 = [v_k, v_value, v_n];
+    build_entry.call_void(fn_flurry_cont_prepare, args_86.as_slice())!;
+    let args_next_at_87 = [v_k, v_out, v_ctx];
+    let v_next = build_entry.call(fn_flurry_cont_continue, args_next_at_87.as_slice())!;
+    build_entry.ret(v_next)!;
+}
+
+fn build_flurry_cap_start(
+    t: RuntimeTypes,
+    f: Function,
+    fn_flurry_stack_acquire: Function,
+    g_switch_frame_bytes: llvm_kit.Global,
+    fn_flurry_stack_release: Function,
+    fn_llvm_memset_p0_i64: Function,
+    fn_flurry_ctx_seed: Function,
+    fn_flurry_cont_entry: Function,
+    fn_pthread_self: Function,
+    fn_drive: Function,
+) -> !LlvmErr void {
+    let v_entry_fn = f.parameter(0u32)!;
+    let v_env = f.parameter(1u32)!;
+    let v_out = f.parameter(2u32)!;
+    let v_ctx = f.parameter(3u32)!;
+    let v_need = f.parameter(4u32)!;
+    let v_bn = f.parameter(5u32)!;
+    let bb_entry = f.entry();
+    let bb_check = f.block();
+    let bb_release = f.block();
+    let bb_oom = f.block();
+    let bb_build = f.block();
+    let bb_copy = f.block();
+    let bb_run = f.block();
+    let build_entry = bb_entry.builder();
+    let v_poolslot = build_entry.field_address(unsafe { build_entry.indirect(v_ctx, t.ctx) }!, 2u32)!.address();
+    let v_pool = build_entry.load(unsafe { build_entry.indirect(v_poolslot, t.ptr) }!)!;
+    let v_capacity = f.aligned_slot(t.i64, 8u32)!.address();
+    build_entry.store(unsafe { build_entry.indirect(v_capacity, t.i64) }!, f.constant_of(t.i64, 0u64)!)!;
+    let v_receipt = f.stack_slot(t.receipt)!.address();
+    build_entry.store(unsafe { build_entry.indirect(v_receipt, t.receipt) }!, f.zero(t.receipt)!)!;
+    let args_base_at_88 = [v_pool, v_need, v_capacity, v_receipt];
+    let v_base = build_entry.call(fn_flurry_stack_acquire, args_base_at_88.as_slice())!;
+    let v_null = build_entry.compare(.eq, v_base, f.zero(t.ptr)!)!;
+    build_entry.cond_branch(v_null, bb_oom, bb_check)!;
+    let build_check = bb_check.builder();
+    let v_len = build_check.load(unsafe { build_check.indirect(v_capacity, t.i64) }!)!;
+    let v_small = build_check.compare(.ult, v_len, v_need)!;
+    let v_frame = build_check.load(unsafe { build_check.indirect(f.global_address(g_switch_frame_bytes)!, t.i64) }!)!;
+    let v_header = build_check.arithmetic(.add, v_frame, f.constant_of(t.i64, 768u64)!)!;
+    let v_minimum = build_check.compare(.ult, v_len, v_header)!;
+    let v_end = build_check.arithmetic(.sub, v_len, v_header)!;
+    let v_outside = build_check.compare(.ugt, v_bn, v_end)!;
+    let v_low = build_check.cast(.ptrtoint, v_base, t.i64)!;
+    let v_high = build_check.arithmetic(.add, v_low, v_len)!;
+    let v_wraps = build_check.compare(.ult, v_high, v_low)!;
+    let v_bad_a = build_check.arithmetic(.bit_or, v_small, v_minimum)!;
+    let v_bad_b = build_check.arithmetic(.bit_or, v_outside, v_wraps)!;
+    let v_bad_c = build_check.arithmetic(.bit_or, v_bad_a, v_bad_b)!;
+    let v_top_slot = build_check.load(unsafe { build_check.indirect(v_receipt, t.i64) }!)!;
+    let v_wrong = build_check.compare(.ne, v_top_slot, v_high)!;
+    let v_custom = build_check.compare(.ne, v_pool, f.zero(t.ptr)!)!;
+    let v_wrong_top = build_check.arithmetic(.bit_and, v_custom, v_wrong)!;
+    let v_bad = build_check.arithmetic(.bit_or, v_bad_c, v_wrong_top)!;
+    build_check.cond_branch(v_bad, bb_release, bb_build)!;
+    let build_release = bb_release.builder();
+    let args_89 = [v_pool, v_base, v_len, v_receipt];
+    build_release.call_void(fn_flurry_stack_release, args_89.as_slice())!;
+    build_release.branch(bb_oom)!;
+    let build_oom = bb_oom.builder();
+    build_oom.ret(build_oom.cast(.inttoptr, f.constant_of(t.i64, 1u64)!, t.ptr)!)!;
+    let build_build = bb_build.builder();
+    let v_aligned = build_build.arithmetic(.bit_and, v_high, f.constant_of(t.i64, 18446744073709551600u64)!)!;
+    let v_record = build_build.arithmetic(.sub, v_aligned, f.constant_of(t.i64, 256u64)!)!;
+    let v_k = build_build.cast(.inttoptr, v_record, t.ptr)!;
+    let v_buf = build_build.arithmetic(.sub, v_record, v_bn)!;
+    let v_top = build_build.arithmetic(.bit_and, v_buf, f.constant_of(t.i64, 18446744073709551600u64)!)!;
+    let v_b = build_build.cast(.inttoptr, v_top, t.ptr)!;
+    let v_below = build_build.arithmetic(.sub, f.constant_of(t.i64, 0u64)!, v_frame)!;
+    let v_sp = build_build.gep(unsafe { build_build.indirect(v_b, t.i8) }!, v_below)!.address();
+    let args_90 = [v_sp, f.constant_of(t.i8, 0u64)!, v_frame, f.boolean(false)];
+    build_build.call_void(fn_llvm_memset_p0_i64, args_90.as_slice())!;
+    let args_91 = [v_sp, v_k, f.function_address(fn_flurry_cont_entry)!];
+    build_build.call_void(fn_flurry_ctx_seed, args_91.as_slice())!;
+    build_build.store(unsafe { build_build.indirect(v_k, t.cont) }!, f.zero(t.cont)!)!;
+    build_build.store(unsafe { build_build.indirect(v_k, t.ptr) }!, v_sp)!;
+    let v_fn = build_build.field_address(unsafe { build_build.indirect(v_k, t.cont) }!, 2u32)!.address();
+    let v_ep = build_build.field_address(unsafe { build_build.indirect(v_k, t.cont) }!, 3u32)!.address();
+    let v_bp = build_build.field_address(unsafe { build_build.indirect(v_k, t.cont) }!, 4u32)!.address();
+    let v_nb = build_build.field_address(unsafe { build_build.indirect(v_k, t.cont) }!, 5u32)!.address();
+    let v_lo = build_build.field_address(unsafe { build_build.indirect(v_k, t.cont) }!, 6u32)!.address();
+    let v_sz = build_build.field_address(unsafe { build_build.indirect(v_k, t.cont) }!, 7u32)!.address();
+    let v_table = build_build.field_address(unsafe { build_build.indirect(v_k, t.cont) }!, 8u32)!.address();
+    let v_inner = build_build.field_address(unsafe { build_build.indirect(v_k, t.cont) }!, 9u32)!.address();
+    let v_active = build_build.field_address(unsafe { build_build.indirect(v_inner, t.ctx) }!, 1u32)!.address();
+    let v_owner = build_build.field_address(unsafe { build_build.indirect(v_inner, t.ctx) }!, 2u32)!.address();
+    let v_root_id = build_build.field_address(unsafe { build_build.indirect(v_ctx, t.ctx) }!, 6u32)!.address();
+    let v_id = build_build.load(unsafe { build_build.indirect(v_root_id, t.i64) }!)!;
+    let v_task_id = build_build.field_address(unsafe { build_build.indirect(v_inner, t.ctx) }!, 6u32)!.address();
+    let v_outer_ev = build_build.field_address(unsafe { build_build.indirect(v_ctx, t.ctx) }!, 7u32)!.address();
+    let v_envp = build_build.load(unsafe { build_build.indirect(v_outer_ev, t.ptr) }!)!;
+    let v_ev = build_build.field_address(unsafe { build_build.indirect(v_inner, t.ctx) }!, 7u32)!.address();
+    build_build.store(unsafe { build_build.indirect(v_fn, t.ptr) }!, v_entry_fn)!;
+    build_build.store(unsafe { build_build.indirect(v_ep, t.ptr) }!, v_env)!;
+    build_build.store(unsafe { build_build.indirect(v_bp, t.ptr) }!, v_b)!;
+    build_build.store(unsafe { build_build.indirect(v_nb, t.i64) }!, v_bn)!;
+    build_build.store(unsafe { build_build.indirect(v_lo, t.ptr) }!, v_base)!;
+    build_build.store(unsafe { build_build.indirect(v_sz, t.i64) }!, v_len)!;
+    build_build.store(unsafe { build_build.indirect(v_active, t.ptr) }!, v_k)!;
+    build_build.store(unsafe { build_build.indirect(v_task_id, t.i64) }!, v_id)!;
+    build_build.store(unsafe { build_build.indirect(v_ev, t.ptr) }!, v_envp)!;
+    let v_tid = build_build.call(fn_pthread_self, Slice<llvm_kit.Value>.empty())!;
+    let v_ts = build_build.field_address(unsafe { build_build.indirect(v_k, t.cont) }!, 17u32)!.address();
+    build_build.store(unsafe { build_build.indirect(v_ts, t.i64) }!, v_tid)!;
+    build_build.cond_branch(v_custom, bb_copy, bb_run)!;
+    let build_copy = bb_copy.builder();
+    let v_ticket = build_copy.load(unsafe { build_copy.indirect(v_receipt, t.receipt) }!)!;
+    let v_rp = build_copy.field_address(unsafe { build_copy.indirect(v_k, t.cont) }!, 16u32)!.address();
+    build_copy.store(unsafe { build_copy.indirect(v_rp, t.receipt) }!, v_ticket)!;
+    let v_origin = build_copy.load(unsafe { build_copy.indirect(v_pool, t.pool) }!)!;
+    build_copy.store(unsafe { build_copy.indirect(v_table, t.pool) }!, v_origin)!;
+    build_copy.store(unsafe { build_copy.indirect(v_owner, t.ptr) }!, v_table)!;
+    build_copy.branch(bb_run)!;
+    let build_run = bb_run.builder();
+    let args_result = [v_k, v_out, v_ctx];
+    let v_result = build_run.call(fn_drive, args_result.as_slice())!;
+    build_run.ret(v_result)!;
+}
+
+fn lookup(ctx: *Context, m: *Module) -> &(ctx, m) !LlvmErr Function {
+    let t = RuntimeTypes.new(ctx)!;
+    let fn_llvm_trap = m.procedure("llvm.trap", Slice<Ty>.empty(), .reuse = true)!;
+    let args_flurry_find_operation = [t.ptr, t.i64];
+    let fn_flurry_find_operation = m.declare("flurry_find_operation", t.ptr, args_flurry_find_operation.as_slice(), .reuse = true)!;
+    fn_flurry_find_operation.symbol(.internal)!;
+    fn_flurry_find_operation.attribute(.nounwind)!;
+    build_flurry_find_operation(t, fn_flurry_find_operation, fn_llvm_trap)!;
+    fn_flurry_find_operation
+}
+
+fn build_flurry_find_operation(t: RuntimeTypes, f: Function, fn_llvm_trap: Function) -> !LlvmErr void {
+    let v_ctx = f.parameter(0u32)!;
+    let v_key = f.parameter(1u32)!;
+    let bb_entry = f.entry();
+    let bb_test = f.block();
+    let bb_compare = f.block();
+    let bb_next = f.block();
+    let bb_found = f.block();
+    let bb_fail = f.block();
+    let build_entry = bb_entry.builder();
+    let v_slot = build_entry.gep(unsafe { build_entry.indirect(v_ctx, t.i8) }!, f.constant_of(t.i64, 48u64)!)!.address();
+    let v_first = build_entry.load(unsafe { build_entry.indirect(v_slot, t.ptr) }!)!;
+    build_entry.branch(bb_test)!;
+    let build_test = bb_test.builder();
+    let args_args_p = [v_first];
+    let args_p = [bb_entry];
+    let v_p = build_test.phi(args_args_p.as_slice(), args_p.as_slice())!;
+    let v_empty = build_test.compare(.eq, v_p, f.zero(t.ptr)!)!;
+    build_test.cond_branch(v_empty, bb_fail, bb_compare)!;
+    let build_compare = bb_compare.builder();
+    let v_kp = build_compare.gep(unsafe { build_compare.indirect(v_p, t.i8) }!, f.constant_of(t.i64, 8u64)!)!.address();
+    let v_candidate = build_compare.load(unsafe { build_compare.indirect(v_kp, t.i64) }!)!;
+    let v_ok = build_compare.compare(.eq, v_key, v_candidate)!;
+    build_compare.cond_branch(v_ok, bb_found, bb_next)!;
+    let build_next = bb_next.builder();
+    let v_prev = build_next.load(unsafe { build_next.indirect(v_p, t.ptr) }!)!;
+    build_next.branch(bb_test)!;
+    let build_found = bb_found.builder();
+    build_found.ret(v_p)!;
+    let build_fail = bb_fail.builder();
+    build_fail.call_void(fn_llvm_trap, Slice<llvm_kit.Value>.empty())!;
+    build_fail.unreachable()!;
+    build_test.incoming(v_p, bb_next, v_prev)!;
 }
