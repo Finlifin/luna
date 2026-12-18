@@ -97,7 +97,12 @@ impl Draft {
 
     -- The callable type still promises purity and result reachability
     -- when a function value has no statically known declaration.
-    fn from_signature(fc: *Fcu<>, sig: Signature, declaration: ?DeclId) -> !VerifyErr Self {
+    fn from_signature(
+        fc: *Fcu<>,
+        sig: Signature,
+        declaration: ?DeclId,
+        .method_bound: bool = false,
+    ) -> !VerifyErr Self {
         var d = Self { behavior: Behavior { purity: sig.pure_call.select(4u8, 0u8), stack: null } }
         let id? = declaration else {
             d.default_bound = not sig.pure_call;
@@ -124,7 +129,8 @@ impl Draft {
         for i in 0usize..d.facts.len() {
             explicit = explicit or d.facts.get(i).unwrap().action != .separated;
         }
-        d.default_bound = not explicit and not sig.pure_call;
+        let implicit_p4 = sig.pure_call and not (method_bound and sig.comptime_phase);
+        d.default_bound = not explicit and not implicit_p4;
 
         -- Reading the implicit receiver describes one input and does
         -- not narrow an otherwise opaque method's effect bound.

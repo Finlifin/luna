@@ -81,10 +81,18 @@ fn receiver_input(fc: *Fcu<>, member: DeclId) -> !VerifyErr bool {
 
 fn check_method(fc: *Fcu<>, member: DeclId, root: ExprId, resources: *ResourceGraph) -> !VerifyErr void {
     let required? = requirement(fc, member)! else { return; }
-    let contract = Draft.from_declaration(fc, required)!;
+
+    -- A pure comptime method promises that its result can be reused.
+    -- Its implementation must make the same promise, but a runtime P4
+    -- upper bound cannot be inferred from it. Keep explicit outcomes,
+    -- separation requirements and return paths in the ordinary checker.
+    let interface = signatures.Signature.read(fc, required)!;
+    let trusted = interface.comptime_phase and interface.pure_call;
+    let contract = Draft.from_signature(fc, interface, required, .method_bound = true)!;
     resources.requirement.* = required;
     check_bounds(resources, contract.ref, root)!;
-    if (receiver_input(fc, required)!) {
+    let value_receiver = receiver_input(fc, required)!;
+    if trusted or value_receiver {
         let sig = signatures.Signature.read(fc, member)!;
         return error VerifyErr
             .TraitContract(
@@ -92,9 +100,10 @@ fn check_method(fc: *Fcu<>, member: DeclId, root: ExprId, resources: *ResourceGr
                     id: root,
                     fact: Fact { action: .empty, place: places.Place.EXTERNAL },
                     declaration: required,
+                    missing_purity: true,
                 },
-            ) while not sig.pure_call;
-        resources.value_receiver.* = true;
+            ) while not sig.pure_call or (trusted and not sig.comptime_phase);
+        resources.value_receiver.* = value_receiver;
     }
 }
 

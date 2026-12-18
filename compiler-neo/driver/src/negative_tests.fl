@@ -160,6 +160,33 @@ test trait_method_implementation_respects_the_interface_bound {
     );
 }
 
+test comptime_purity_is_a_declared_promise_not_an_implicit_runtime_footprint {
+    let trusted =
+        "pub comptime fn helper(x:u8) -> u8 { x } "
+        "pure comptime trait Op { pure comptime fn apply(self) -> u8; } "
+        "comptime impl Op for u8 { pure comptime fn apply(self) -> u8 { helper(self) } }";
+    repair(
+        7308u16,
+        "pub fn helper(x:u8) -> u8 { x } "
+        "trait Op { pure fn apply(self) -> u8; } "
+        "impl Op for u8 { pure fn apply(self) -> u8 { helper(self) } }",
+        trusted,
+    );
+    repair(
+        7308u16,
+        "pure comptime trait Op { pure comptime fn apply(self) -> u8; } "
+        "comptime impl Op for u8 { comptime fn apply(self) -> u8 { self } }",
+        trusted,
+    );
+    repair(
+        7308u16,
+        "pub comptime fn helper(x:u8) -> u8 where outcomes system() { x } "
+        "pure comptime trait Op { pure comptime fn apply(self) -> u8 where outcomes empty(); } "
+        "comptime impl Op for u8 { pure comptime fn apply(self) -> u8 { helper(self) } }",
+        trusted,
+    );
+}
+
 fn cycle(count: u32) -> String<> {
     var source = String<>.new();
     source.push_str("pub fn ext() -> u32 { 1u32 }\n");

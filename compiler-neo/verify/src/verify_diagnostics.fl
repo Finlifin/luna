@@ -661,7 +661,11 @@ fn memory_advice(ctx: Context, e: VerifyErr, issue: MemoryIssue, action: str, d:
                 }
             }
 
-            help(d, "restrict this method to the trait's declared effects and return dependencies");
+            if issue.missing_purity {
+                help(d, "declare the implementation pure in the required phase and honor its contract");
+            } else {
+                help(d, "restrict this method to the trait's declared effects and return dependencies");
+            }
         },
 
         .MutableConflict(_) => help(d, "use task-local storage or synchronize access to the shared value"),
@@ -706,6 +710,12 @@ fn memory(ctx: Context, e: VerifyErr, issue: MemoryIssue) -> CompilerDiag<> {
             _,
         ) => (diag_codes.E7307, std.fmt.format("cannot prove `{}` for {}", action, place)),
 
+        .TraitContract(_)
+            if issue.missing_purity =>
+            (
+                diag_codes.E7308,
+                String<>.from_str("implementation does not preserve the trait method's purity requirement"),
+            ),
         .TraitContract(
             _,
         ) =>

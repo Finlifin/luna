@@ -28,6 +28,7 @@ struct MemoryIssue {
     invalidated: ?ExprId = null,
     alias: ?places.Place = null,
     declaration: ?luna_base.DeclId = null,
+    missing_purity: bool = false,
     local: ?LocalIdx = null,
 }
 
