@@ -176,6 +176,14 @@ impl:rows Binder {
             continue while not (node.element matches .clause(.parameter));
             continue while not self.binds_formal(node.flags);
             if node.name == name {
+                -- A generator parameter used only inside a type expression
+                -- still belongs to the evaluation frame of the quotation.
+                -- Record the physical immutable slot, as for a local value.
+                if owner.modifiers.is_comptime and self.quote_captures.*.is_some() {
+                    if self.evidence.* is unit? do {
+                        return self.local_term(name) while unit.owner.* == self.decl.*;
+                    }
+                }
                 return self.formal_term(index, self.domain_sort(edge, node));
             }
             index += 1u32;

@@ -1422,3 +1422,16 @@ test spliced_type_snapshots_inside_optional_results {
             );
     std.panic.assert(wrong.is_err());
 }
+
+test quoted_types_capture_boolean_formals_and_reduce_after_insertion {
+    var diag = 0u16;
+    let defs =
+        "pure comptime fn Choose(flag:bool) -> Type { if flag { u8 } else { bool } } "
+        "fn empty() -> ?T where T { null } "
+        "comptime fn emit(flag:bool) -> <|-Type.vars.Any> { '(empty<Choose(flag)>()) } ";
+    let good = std.fmt.format("{}{}", defs, "fn run() -> ?u8 { ~<emit(true)> }");
+    let bad = std.fmt.format("{}{}", defs, "fn run() -> ?u8 { ~<emit(false)> }");
+    let body = expr_tests.program(good.as_str(), diag.ref).unwrap();
+    std.panic.assert_eq(body.ty_of(body.root.unwrap()).unwrap(), ty(TermId.ty_opt_u8));
+    std.panic.assert(expr_tests.program(bad.as_str(), diag.ref) matches error ElabErr.TypeMismatch);
+}
