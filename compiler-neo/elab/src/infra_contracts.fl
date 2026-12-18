@@ -457,11 +457,7 @@ fn view(state: *Expressions<fc, OwnerPhase>, id: HirNodeId) -> !ElabErr ExprId w
         }
         return state.emit(row, RawOp.MEM_SPEC_NULLARY, pack_sub(0u8, root), m);
     }
-    let value = state.check(id, null)!;
-    let t = state.value_type(value);
-    return value while t == m;
-    return error ElabErr.InvalidType while fc.pool.tag_of(t.core) != luna_pool.RawTermTag.POINTER;
-    state.emit(row, RawOp.MEM_REF_CELL_VIEW, pack2(value.raw_u32(), u32.MAX), m)
+    state.check(id, m)
 }
 
 fn atomic_effect(
@@ -761,6 +757,8 @@ test ordinary_associated_type_functions_reduce_only_proven_result_equations {
 test memory_protocol_uses_the_resolved_definition_through_import_aliases {
     var code = 0u16;
     let source =
+        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
+        "impl AsCell for *T where T { spec fn as_cell(self) -> MemoryView { self'refcell } } "
         "mod storage { pub spec fn read(...views: MemoryView) -> MemoryEffect; pub spec fn separated(x:MemoryView,y:MemoryView) -> bool; } "
         "use storage.{read as observe, separated as distinct} "
         "fn inspect(x:*u32,y:*u32) where requires distinct(x,y), outcomes observe(x,y) {}";

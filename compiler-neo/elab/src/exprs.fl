@@ -48,6 +48,7 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     holes: ?u8 = null,
     staging: bool = false,
     checking_inline: bool = false,
+    checking_contract: bool = false,
     unsafe_scope: ?usize = null,
     template_exit: ?LocalIdx = null,
 
@@ -251,7 +252,9 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 
     fn check_owner(*self, owner: HirOwnerRecord, id: HirNodeId, result: ?TypeRef) -> !ElabErr ExprId {
+        self.checking_contract.* = true;
         infra_contracts.lower(self, owner)!;
+        self.checking_contract.* = false;
         self.body_result(id, result)
     }
 
@@ -475,6 +478,7 @@ pub fn elaborate_contract(pt: *PerThread<fc>, input: UnitInput, unit: *UnitElab<
         unreachable: Vec<luna_base.DiagSpan>.new(),
         frames: Vec<Frame>.new(),
     }
+    state.checking_contract = true;
     infra_contracts.lower(state.ref, owner)! {
         err => {
             let (code, message) = failure(err);

@@ -1,12 +1,85 @@
 use exprs.{Expressions, ty}
-use luna_body_ir.{ExprId, RawOp, pack_sub}
+use input.UnitInput;
+use luna_base.DeclId;
+use luna_body_ir.{ExprId, RawOp, pack2, pack_sub}
 use luna_fcu.Fcu;
 use luna_hir.HirNode;
 use luna_pool.{RawTermTag, TermId, TypeRef}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
+fn spec_member(fc: *Fcu<>, d: DeclId) -> !ElabErr bool {
+    if fc.decls.source(d) is source? do {
+        return source.owner.modifiers.is_spec;
+    }
+    let summary = fc.summary(d)! {
+        _ => return error ElabErr.InvalidDeclaration,
+    }
+    summary.ok_or(ElabErr.InvalidDeclaration)!.flags.is_spec
+}
+
+-- A pointer specialization can specify a different region. Only inline
+-- the builtin implementation when its entire result is self'refcell.
+fn direct_referent(input: UnitInput, member: DeclId) -> bool {
+    let file? = input.for_decl(member) else { return false; }
+    let h = file.hir;
+    return false while ingest.builtin_package(input) != h.pkg.*;
+    let owner = file.owner(member).unwrap();
+    let body? = owner.body else { return false; }
+    let block = h.node(body).unwrap();
+    let .expr(root) = block.element else { return false; }
+    return false while h.expr_tag(root) != .block_expr or block.children.len != 1u32 or block.flags != 0u16;
+    let tail = h.child(body, 0usize).unwrap();
+    let row = h.node(tail).unwrap();
+    let view? = row.view else { return false; }
+    return false while view.kind != .take_ref_cell or row.children.len != 1u32;
+    let .expr(receiver) = h.element(h.child(tail, 0usize).unwrap()).unwrap() else { return false; }
+    h.expr_tag(receiver) == .self_value
+}
+
 impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
+    fn in_spec_context(*self) -> bool {
+        return true while self.checking_contract.*;
+        let owner? = self.input.*.owner(self.source_owner()) else { return false; }
+        owner.modifiers.is_spec
+    }
+
+    fn pointer_cell(*self, n: HirNode, e: ExprId) -> !ElabErr ExprId {
+        self.emit(n, RawOp.MEM_REF_CELL_VIEW, pack2(e.raw_u32(), u32.MAX), ty(TermId.TY_MEMORY_VIEW))
+    }
+
+    -- Do not enter receiver search here. An implementation on the
+    -- pointee cannot authorize observing a different level of storage.
+    fn adapt_memory_view(*self, n: HirNode, value: ExprId, t: TypeRef) -> !ElabErr ExprId {
+        let pointer = fc.pool.tag_of(t.core) == RawTermTag.POINTER;
+        if pointer and self.input.builtin_root.*.is_none() {
+            return self.pointer_cell(n, value);
+        }
+        let iface = ingest.builtin_trait(fc, self.input.*, "AsCell").ok_or(ElabErr.TypeMismatch)!;
+        let name = fc.strings.lookup("as_cell").ok_or(ElabErr.InvalidDeclaration)!;
+        let body = self.unit.*.body;
+        let mark = body.checkpoint();
+        let invoke = self.commit_method(n, t, name, value, iface, Slice<TypeRef>.empty())! {
+            .InvalidCall => return error ElabErr.TypeMismatch,
+            err => return error err,
+        }
+        let contract = invoke.contract.ok_or(ElabErr.InvalidDeclaration)!;
+        let member = calls.static_target(body.body, invoke.callee, true)!.ok_or(ElabErr.InvalidDeclaration)!;
+        return error ElabErr.InvalidDeclaration while not spec_member(fc, contract)! or not spec_member(fc, member)!;
+        let signature = self.value_type(invoke.callee);
+        let sig = self.callable(signature.core).ok_or(ElabErr.InvalidCall)!;
+        return error ElabErr.InvalidCall while fc.pool.extra_word(sig, 1usize) != 1u32;
+        let receiver = self.component(signature, self.signature_term(sig, 2usize)!);
+        let out = self.component(signature, self.signature_term(sig, 0usize)!);
+        return error ElabErr.TypeMismatch while receiver != t or out != ty(TermId.TY_MEMORY_VIEW);
+        if pointer and direct_referent(self.input.*, member) {
+            body.rollback(mark);
+            return self.pointer_cell(n, value);
+        }
+        let args = [calls.Argument { source: self.site.*, index: 0usize, value: value }];
+        self.emit_call(n, invoke, args.as_slice(), Slice<ExprId>.empty(), out, luna_pool.RuntimeEnvId.EMPTY)
+    }
+
     -- Reachability constrains the origin of a returned value. The
     -- signature retains every path for verification. Operand checking
     -- must still check the entire underlying type, including its env.
@@ -126,6 +199,9 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 _ => return error ElabErr.InvalidExpression,
             }
         }
+        if target == ty(TermId.TY_MEMORY_VIEW) and self.in_spec_context() {
+            return self.adapt_memory_view(n, e, actual);
+        }
         if fc.pool.tag_of(actual.core) == RawTermTag.POINTER and self.phase() == .runtime_phase {
             if self.read_target(n, e, actual, target)! is value? do {
                 return value;
@@ -221,4 +297,82 @@ test comptime_any_preserves_the_actual_value_without_creating_type_equality {
     let _ = expr_tests.program(argument, code.ref, .builtin_protocols = true).unwrap();
     let invalid = "pub typealias Any = .Any'builtin; comptime fn bad(x:Any) -> bool { x }";
     std.panic.assert(expr_tests.program(invalid, code.ref, .builtin_protocols = true) matches error ElabErr.TypeMismatch);
+}
+
+test as_cell_observes_only_the_explicit_receiver_layer {
+    var code = 0u16;
+    let text =
+        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
+        "pub spec fn read(...views:MemoryView) -> MemoryEffect; "
+        "struct Buffer where T { data:*T, } "
+        "impl AsCell for *T where T { spec fn as_cell(self) -> MemoryView { self'refcell } } "
+        "impl AsCell for Buffer<T> where T { spec fn as_cell(self) -> MemoryView { self.data'refcell } } "
+        "fn observe(x:*Buffer<u8>, y:**u32) where outcomes read(x,x.*,y) {}";
+    let body = expr_tests.program(text, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("as_cell {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.MEM_REF_CELL_VIEW));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.CALL_TRAIT_WITNESS));
+    std.panic.assert_eq(body.witnesses_slice().len(), 1usize);
+    let witness = body.witnesses_slice()[0usize].*;
+    std.panic.assert(witness.kind matches .frozen_impl(_));
+    std.panic.assert(witness.subject != body.locals_slice()[0usize].ty.*);
+    var reads = 0usize;
+    var cells = 0usize;
+    for i in 0usize..body.expr_count() {
+        let e = ExprId.new(i.as(u32)).unwrap();
+        if body.op_of(e) == RawOp.READ_PTR {
+            std.panic.assert_eq(body.ty_of(e), witness.subject);
+            reads += 1usize;
+        }
+        if body.op_of(e) == RawOp.MEM_REF_CELL_VIEW {
+            cells += 1usize;
+        }
+    }
+    std.panic.assert_eq(reads, 1usize);
+    std.panic.assert_eq(cells, 2usize);
+}
+
+test as_cell_requires_the_builtin_protocol_and_a_spec_target {
+    var code = 0u16;
+    let text =
+        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
+        "struct Slot { p:*u8, } "
+        "impl AsCell for Slot { spec fn as_cell(self) -> MemoryView { self.p'refcell } } "
+        "spec fn see(v:MemoryView) -> MemoryView { v } "
+        "spec fn inspect(s:Slot) -> MemoryView { see(s) }";
+    let body = expr_tests.program(text, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("as_cell argument {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(body.witnesses_slice().len(), 1usize);
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.CALL_TRAIT_WITNESS));
+    std.panic.assert(expr_tests.program(text, code.ref) matches error ElabErr.TypeMismatch);
+    let runtime =
+        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } struct Slot { p:*u8, } "
+        "impl AsCell for Slot { spec fn as_cell(self) -> MemoryView { self.p'refcell } } "
+        "fn inspect(s:Slot) -> MemoryView { s }";
+    std.panic.assert(expr_tests.program(runtime, code.ref, .builtin_protocols = true) matches error ElabErr.TypeMismatch);
+    let missing =
+        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
+        "struct Slot { p:*u8, } "
+        "impl AsCell for Slot { spec fn as_cell(self) -> MemoryView { self.p'refcell } } "
+        "spec fn inspect(s:*Slot) -> MemoryView { s }";
+    std.panic.assert(expr_tests.program(missing, code.ref, .builtin_protocols = true) matches error ElabErr.TypeMismatch);
+    let ready = expr_tests.program("spec fn identity(x:MemoryView) -> MemoryView { x }", code.ref).unwrap();
+    std.panic.assert(ready.witnesses_slice().is_empty());
+}
+
+test as_cell_respects_pointer_specialization {
+    var code = 0u16;
+    let specialized =
+        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
+        "impl AsCell for *T where T { spec fn as_cell(self) -> MemoryView { self'refcell } } "
+        "impl AsCell for *u8 { spec fn as_cell(self) -> MemoryView { self'refcell(3usize) } } "
+        "spec fn inspect(s:*u8) -> MemoryView { s }";
+    let body = expr_tests.program(specialized, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("as_cell specialization {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(body.witnesses_slice().len(), 1usize);
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.CALL_TRAIT_WITNESS));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.MEM_REF_CELL_VIEW));
 }
