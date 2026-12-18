@@ -430,11 +430,15 @@ impl Analysis {
         self.output.callsite_behaviors.set(id.index(), flags.bits());
         if d.default_bound {
             self.output.resources.record(Fact { action: .system_event, place: Place.EXTERNAL }, id)!;
+
+            -- A dispatched interface method still has a declared signature.
+            -- An indirect call with no declaration has no such upper bound.
+            let unknown_contract = site.callee.is_none();
             for i in 0usize..site.count() {
-                self.opaque_operand(graph, id, site.argument(body, i)!, flags.has_dynamic_call)!;
+                self.opaque_operand(graph, id, site.argument(body, i)!, unknown_contract)!;
             }
             for i in 0usize..site.environments.len_usize() {
-                self.opaque_operand(graph, id, extra_expr(body, site.environments, i)!, flags.has_dynamic_call)!;
+                self.opaque_operand(graph, id, extra_expr(body, site.environments, i)!, unknown_contract)!;
             }
         }
 

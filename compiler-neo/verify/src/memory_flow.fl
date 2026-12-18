@@ -123,14 +123,14 @@ impl:origins Analysis {
         }
     }
 
-    fn opaque_operand(*self, graph: *DependencyGraph, id: ExprId, actual: ExprId, dynamic: bool) -> !VerifyErr void {
+    fn opaque_operand(*self, graph: *DependencyGraph, id: ExprId, actual: ExprId, unknown_contract: bool) -> !VerifyErr void {
         let body = self.body.*;
         let t = body.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
         return while not carries_view(self.fc.*, t, 0u32);
 
         -- A direct pointer is a borrowed formal under the signature
         -- default. By-value aggregates can transport embedded views.
-        let may_escape = dynamic or (self.fc.*.pool.tag_of(t.core) != RawTermTag.POINTER and t.core != luna_pool.TermId.TY_STR);
+        let may_escape = unknown_contract or (self.fc.*.pool.tag_of(t.core) != RawTermTag.POINTER and t.core != luna_pool.TermId.TY_STR);
         let paths = graph.origins(.register(actual), id)!;
         for i in 0usize..paths.len() {
             let p = paths.get(i).unwrap();

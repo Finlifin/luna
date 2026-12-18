@@ -96,7 +96,10 @@ fn check_bounds(resources: *ResourceGraph, contract: *Draft, root: ExprId) -> !V
         if access.action == .returned {
             continue while not (access.place.root matches .param or .env_param);
         } else {
-            continue while contract.default_bound.*;
+            -- The signature default permits a read or mutation of the
+            -- borrowed input. Retaining its address needs an explicit edge.
+            continue while contract.default_bound.*
+                and not (access.action == .connect and (access.place.root matches .param or .env_param) and access.place.indirect == 0u32);
         }
         return error VerifyErr.TraitContract(root) while not access.permits(required);
     }
@@ -138,4 +141,19 @@ test trait_method_cannot_strengthen_separation_or_add_writes {
     g.obligations.truncate(0usize);
     g.record(Fact { action: .write, place: p }, id).unwrap();
     std.panic.assert(check_method(fc, member, id, g.ref) matches error VerifyErr.TraitContract(_));
+}
+
+test dynamic_method_default_bound_cannot_capture_a_formal_address {
+    let id = ExprId.new(1u32).unwrap();
+    let receiver = Place { root: .param, ordinal: 0u32 }
+    var resources = ResourceGraph {}
+    var bound = Draft.seed();
+    bound.default_bound = true;
+    resources.record(Fact { action: .write, place: receiver }, id).unwrap();
+    check_bounds(resources.ref, bound.ref, id).unwrap();
+    let capture = Fact { action: .connect, place: receiver, target: Place.EXTERNAL }
+    resources.record(capture, id).unwrap();
+    std.panic.assert(check_bounds(resources.ref, bound.ref, id) matches error VerifyErr.TraitContract(_));
+    bound.facts.push(capture);
+    check_bounds(resources.ref, bound.ref, id).unwrap();
 }
