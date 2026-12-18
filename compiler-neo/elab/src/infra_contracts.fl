@@ -209,8 +209,19 @@ fn bind_fact(
 ) -> !ElabErr void where quote fc: *Fcu {
     let text = op<fc>(file, id);
 
-    -- A disjunction does not entitle the body to either individual fact.
-    return while text == "or";
+    -- Store the same structured requirement used for impl selection.
+    -- An ordinary program predicate remains in the verification layer.
+    let .expr(expr) = file.hir.element(id).unwrap() else { return; }
+    let tag = file.hir.expr_tag(expr).unwrap();
+    if text == "or" or tag == .call or (tag == .unary and text == "not") {
+        var tree = Vec<luna_fcu.ImplRequirement>.new();
+        infra_impls.requirements(b, id, tree.ref)! {
+            .BudgetExhausted => return error ElabErr.BudgetExhausted,
+            _ => return,
+        }
+        let _ = unit.ptc.assume_guard(fc.pool, tree.as_slice());
+        return;
+    }
     return while not is_proposition<fc>(file, id, b.decl.*);
     let x = b.resolve(b.child(id, 0usize)!)!;
     let target = b.child(id, 1usize)!;

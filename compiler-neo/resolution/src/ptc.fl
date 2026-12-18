@@ -10,6 +10,7 @@
 -}
 use congruence.Active;
 use luna_base.{DeclId, ExtraSlice, StagePhase}
+use luna_fcu.ImplRequirement;
 use luna_pool.{SemanticPool, TermId, TypeRef}
 use overlay.WaitKey;
 use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
@@ -56,6 +57,7 @@ pub struct PtcMark {
     pub scope_depth: u32,
     pub prop_len: usize,
     pub arg_len: usize,
+    pub guard_len: usize,
 }
 
 derive Clone, Copy, Eq, Debug for PtcMark;
@@ -76,6 +78,7 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     active: Active<A, allocator>,
+    guards: Vec<ImplRequirement, .A = A, .allocator = allocator>,
     scope_depth: u32,
     args: Vec<TypeRef, .A = A, .allocator = allocator>,
     assumptions: Vec<Assertion, .A = A, .allocator = allocator>,
@@ -90,6 +93,7 @@ where
     pub fn new() -> Self {
         Self {
             active: Active<A, alloc>.new(),
+            guards: Vec<ImplRequirement, .A = A, .allocator = alloc>.new(),
             scope_depth: 0u32,
             args: Vec<TypeRef, .A = A, .allocator = alloc>.new(),
             assumptions: Vec<Assertion, .A = A, .allocator = alloc>.new(),
@@ -101,13 +105,14 @@ where
             scope_depth: self.scope_depth.*,
             prop_len: self.assumptions.len(),
             arg_len: self.args.len(),
+            guard_len: self.guards.len(),
         }
         self.scope_depth.* += 1u32;
         mark
     }
 
     pub spec fn state_view(*self) -> MemoryView {
-        union_view(self.assumptions.buffer(), self.args.buffer())
+        union_view(self.assumptions.buffer(), self.args.buffer(), self.guards.buffer())
     }
 
     pub fn rollback(*self, mark: PtcMark)
@@ -126,6 +131,7 @@ where
         self.scope_depth.* = mark.scope_depth;
         self.assumptions.truncate(mark.prop_len);
         self.args.truncate(mark.arg_len);
+        self.guards.truncate(mark.guard_len);
     }
 
     pub fn scope_depth(*self) -> u32 = self.scope_depth.*;
@@ -161,6 +167,53 @@ where
         let r = ExtraSlice.new(self.args.len().as(u32), items.len().as(u32)).unwrap();
         self.args.extend_from_slice(items)!;
         r
+    }
+
+    -- A disjunction is usable as a whole. Never union terms from one
+    -- alternative in the active congruence closure. The FCU's prefix
+    -- lengths delimit each tree, including any nested disjunctions.
+    pub fn assume_guard(
+        *self,
+        pool: *SemanticPool<>,
+        tree: Slice<ImplRequirement>,
+    ) -> !DecideAllocErr(alloc) bool
+    where
+        outcomes
+            modify(self, pool, A.as(Allocator).alloc_state_view(alloc))
+                and read(tree, .heap, .external)
+                and write(.heap)
+                and kill(self.guards.buffer(), .heap)
+                and system(),
+    {
+        return false while tree.is_empty();
+        let first = tree[0usize].*;
+        if first is .either(left, right) do {
+            return false while left == 0u32
+                or right == 0u32
+                or 1usize + left.as(usize) + right.as(usize) != tree.len();
+        } else {
+            return false while tree.len() != 1usize or not (first matches .test_type(_, _));
+        }
+
+        -- Reuse the PTC admissibility check for all leaves. In particular,
+        -- a program predicate or a memory view cannot be stored here.
+        for i in 0usize..tree.len() {
+            tree[i].* match {
+                .either(_, _) => {},
+                .equal(a, b) or .unequal(a, b) => {
+                    return false while not self.type_operand(pool, a) or not self.type_operand(pool, b);
+                },
+                .test_type(t, _) => return false while not self.type_operand(pool, t),
+                .satisfies(_, _) or .applied(_, _) => return false,
+            }
+        }
+        self.guards.extend_from_slice(tree)!;
+        true
+    }
+
+    fn type_operand(*self, pool: *SemanticPool<>, term: TermId) -> bool {
+        return false while not pool.contains(term) or pool.sort(term) != .ty;
+        self.prove(.ty_eq(term, term), .pool = pool) matches .proved(_)
     }
 
     fn prove_in(*self, prop: PtcProp, pool: ?*SemanticPool<>, fuel: u32) -> Evidence {

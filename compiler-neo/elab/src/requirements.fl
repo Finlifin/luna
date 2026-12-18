@@ -643,3 +643,26 @@ test earlier_trait_arguments_cannot_capture_the_default_receiver {
         "comptime fn run(self, item:T) -> ?u32 { self.find(item) } } fn main() {}";
     let _ = expr_tests.program(inherited, code.ref).unwrap();
 }
+
+test method_selection_preserves_a_disjunctive_caller_requirement_as_one_fact {
+    let defs =
+        "trait Stamp { fn stamp(self) -> u32; } struct Parcel where T { data:T, } "
+        "impl Stamp for Parcel<T> where T, requires T == u32 or T == bool { fn stamp(self) -> u32 { 42u32 } } ";
+    var code = 0u16;
+    let valid =
+        std
+            .fmt
+            .format(
+                "{}fn run(x:Parcel<T>) -> u32 where T, requires T == u32 or T == bool {{ x.stamp() }}",
+                defs,
+            );
+    let _ = expr_tests.program(valid.as_str(), code.ref).unwrap();
+    let invalid =
+        std
+            .fmt
+            .format(
+                "{}fn run(x:Parcel<T>) -> u32 where T, requires T == u32 or T == u64 {{ x.stamp() }}",
+                defs,
+            );
+    std.panic.assert(expr_tests.program(invalid.as_str(), code.ref).is_err());
+}

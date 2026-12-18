@@ -71,6 +71,57 @@ where
         answer
     }
 
+    -- Compare the substituted clause against complete caller facts,
+    -- never a subtree of a disjunction. A non-identical obligation still
+    -- goes through ordinary proof search with its own trial checkpoints.
+    fn caller_guard(*self, lane: u8, start: usize, stop: usize, inputs: Slice<TypeRef>) -> !TrialErr bool {
+        let pool = self.unit.*.pool;
+        let facts = self.ptc.*.guards;
+        var at = 0usize;
+        while at < facts.len() {
+            self.spend()!;
+            let width = facts.get(at).unwrap() match {
+                .either(a, b) => 1usize + a.as(usize) + b.as(usize),
+                _ => 1usize,
+            }
+            let base = at;
+            at += width;
+            continue while width != stop - start;
+            var matches_all = true;
+            for j in 0usize..width {
+                self.spend()!;
+                let clause = self.unit.*.impl_requirement(lane, start + j)! {
+                    e => return error TrialErr.InvalidImage(e),
+                }
+                let instantiated: ImplRequirement = clause match {
+                    .either(_, _) => clause,
+                    .test_type(t, axis) => {
+                        let x = pool.subst_term(t, inputs);
+                        return false while x.has_runtime_env();
+                        .test_type(x.core, axis)
+                    },
+                    .equal(a, b) or .unequal(a, b) => {
+                        let x = pool.subst_term(a, inputs);
+                        let y = pool.subst_term(b, inputs);
+                        return false while x.has_runtime_env() or y.has_runtime_env();
+                        if clause matches .equal(_, _) {
+                            ImplRequirement.equal(x.core, y.core)
+                        } else {
+                            ImplRequirement.unequal(x.core, y.core)
+                        }
+                    },
+                    .satisfies(_, _) or .applied(_, _) => return false,
+                }
+                if facts.get(base + j) != instantiated {
+                    matches_all = false;
+                    break;
+                }
+            }
+            return true while matches_all;
+        }
+        false
+    }
+
     fn conjunction(
         *self,
         lane: u8,
@@ -99,6 +150,10 @@ where
                 return error TrialErr.InvalidImage(.InvalidRecord) while right.as(usize) > end - mid;
 
                 let stop = mid + right.as(usize);
+                if (self.caller_guard(lane, i - 1usize, stop, inputs)!) {
+                    i = stop;
+                    continue;
+                }
                 self.branch(lane, i, mid, inputs, phase, depth + 1u32)! {
                     .Rejected => self.branch(lane, mid, stop, inputs, phase, depth + 1u32)!,
                     pending => {
@@ -113,6 +168,9 @@ where
 
                 i = stop;
             } else {
+                if clause matches .test_type(_, _) {
+                    continue while self.caller_guard(lane, i - 1usize, i, inputs)!;
+                }
                 self.requirement(clause, inputs, phase, depth)!;
             }
         }

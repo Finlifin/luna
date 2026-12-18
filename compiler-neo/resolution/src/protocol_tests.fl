@@ -869,3 +869,61 @@ test affine_caller_evidence_refines_the_linear_transfer_bound {
     let conflict = classify_resource_traits(pt.ref, t, world.ref, inf.ref, ptc.ref);
     std.panic.assert(conflict matches error ResourceErr.LinearConflict);
 }
+
+test whole_disjunction_evidence_does_not_prove_an_arm_or_survive_rollback {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let pool = fc.ref.pool;
+    let formal = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let rigid = pool.alloc_term(RawTermTag.rigid_type, 7u32);
+    let clauses =
+        [
+            ImplRequirement.either(1u32, 1u32),
+            ImplRequirement.equal(formal, TermId.ty_u32),
+            ImplRequirement.equal(formal, TermId.ty_bool),
+        ];
+    var index = ImplIndexBuilder.new();
+    let item = ImplEntry {
+        impl_decl: id(11u32),
+        trait_decl: id(10u32),
+        subject: formal,
+        params: 1u32,
+        phase: .runtime,
+        constraints: index.requirements(clauses.as_slice()),
+    }
+    std.panic.assert(index.add_for(pool, item));
+    fc.ref.impl_index.* = index.freeze();
+    var pt = PerThread<fc.ref>.new(0u8);
+    var overlay = ImplOverlay<>.new();
+    var inf = InferenceArena<>.new();
+    var ptc = PtcSolver<>.new();
+    let facts =
+        [
+            ImplRequirement.either(1u32, 1u32),
+            ImplRequirement.equal(rigid, TermId.ty_u32),
+            ImplRequirement.equal(rigid, TermId.ty_bool),
+        ];
+    let unsupported = [ImplRequirement.test_type(TermId.ty_memory_view, 0u32)];
+    std.panic.assert(not ptc.assume_guard(pool, unsupported.as_slice()));
+    let mark = ptc.checkpoint();
+    std.panic.assert(ptc.assume_guard(pool, facts.as_slice()));
+    std.panic.assert(not (ptc.prove(.ty_eq(rigid, TermId.ty_bool), .pool = pool) matches .proved(_)));
+    for i in 0usize..2usize {
+        let hit =
+            select_trait_impl(
+                pt.ref,
+                ty(rigid),
+                item.trait_decl,
+                Slice<TypeRef>.empty(),
+                .runtime_phase,
+                overlay.ref,
+                inf.ref,
+                ptc.ref,
+            );
+        if i == 0usize {
+            std.panic.assert_eq(witness(hit), item.impl_decl);
+            ptc.rollback(mark);
+        } else {
+            std.panic.assert(not (hit matches .selected(_)));
+        }
+    }
+}
