@@ -262,6 +262,7 @@ fn route(session: *Session, engine: *DriverEngine<>, json: *Json, method: str, p
     }
     let root = if cmd == .format_cmd { file.as_str() } else { project_root(file.as_str()) }
     var req = SemanticRequest { path: root, file: file.as_str(), cache_dir: session.cache_dir.as_str(), sysroot: session.sysroot.as_str() }
+    req.recover_index = cmd matches .outline_cmd or .query_cmd(.def_q) or .query_cmd(.refs_q) or .query_cmd(.type_q);
     if cmd != .outline_cmd and cmd != .format_cmd {
         let pos = position(json, json.field(p, "position").ok_or(RpcErr.InvalidParams)!).ok_or(RpcErr.InvalidParams)!;
         req.offset = offset(current.as_str(), pos).ok_or(RpcErr.InvalidParams)!;
@@ -273,7 +274,7 @@ fn route(session: *Session, engine: *DriverEngine<>, json: *Json, method: str, p
     let reply = engine.execute_semantic(cmd, req)! {
         _ => return error RpcErr.RequestFailed,
     }
-    return error RpcErr.RequestFailed while reply.exit_code != 0i32;
+    return error RpcErr.RequestFailed while reply.exit_code != 0i32 and (not req.recover_index or reply.payload.is_empty());
     if cmd == .format_cmd {
         return format_edits(current.as_str(), reply.payload.as_str());
     }
@@ -308,4 +309,40 @@ test one_snapshot_updates_all_and_only_changed_open_diagnostics {
     neighbors(session.ref, response.ref, file, root);
     std.panic.assert_eq(session.notifications.len(), 2usize);
     std.panic.assert(session.notifications[1usize].as_str().contains("\"diagnostics\":[]"));
+}
+
+test navigable_items_survive_an_unrelated_editor_diagnostic {
+    var session = Session { protocol: String<>.from_str("lsp"), sysroot: String<>.new(), cache_dir: String<>.new() }
+    var opts = requests.SessionOptions.default_options();
+    opts.format = .json;
+    var engine = DriverEngine<>.new(opts);
+    let root = project.absolute("compiler-neo/driver/fixtures/wave6_query").unwrap();
+    let caller = std.path.join_paths(root.as_str(), "src/lib.fl");
+    let callee = std.path.join_paths(root.as_str(), "src/api.fl");
+    let path = uri(caller.as_str());
+    var json = String<>.from_str("{\"textDocument\":{\"uri\":");
+    json_quote(json.ref, path.as_str());
+    json.push_str("},\"position\":{\"line\":5,\"character\":6}}");
+    let packet = Json.parse(json.as_str()).unwrap();
+    let cases =
+        [
+            "pub fn load(x:u32)->u32{x} pub fn wrong()->u32{false}",
+            "pub fn load(x:u32)->u32{x} pub fn incomplete(",
+            "pub fn load(x:u32)->u32{x} use missing.name;",
+        ];
+    for i in 0usize..cases.len() {
+        engine.set_overlay(callee.as_str(), cases[i].*).unwrap();
+        let checked = engine.execute(.check_cmd, root.as_str()).unwrap();
+        std.panic.assert(checked.exit_code == 1i32 and not checked.diagnostics.is_empty());
+        let hover = route(session.ref, engine.ref, packet.ref, "textDocument/hover", 0usize, false).unwrap();
+        std.panic.assert(hover.contains("u32"));
+        let def = route(session.ref, engine.ref, packet.ref, "textDocument/definition", 0usize, false).unwrap();
+        std.panic.assert(def.contains("/api.fl"));
+        let refs = route(session.ref, engine.ref, packet.ref, "textDocument/references", 0usize, false).unwrap();
+        std.panic.assert(refs.contains("/api.fl") and refs.contains("/lib.fl"));
+        let symbols = route(session.ref, engine.ref, packet.ref, "textDocument/documentSymbol", 0usize, false).unwrap();
+        std.panic.assert(symbols.contains("\"name\":\"main\""));
+        let again = engine.execute(.check_cmd, root.as_str()).unwrap();
+        std.panic.assert(again.exit_code == 1i32 and not again.diagnostics.is_empty());
+    }
 }

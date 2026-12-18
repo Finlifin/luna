@@ -27,6 +27,7 @@ struct Context {
 }
 
 struct Builder {
+    recover: bool = false,
     tree: ModuleTree<>,
     imports: Vec<Import>,
     modules: OrderedSet<ModuleId>,
@@ -214,15 +215,17 @@ impl Builder {
             let result = self.item(input.tree, scope, node, span)! {
                 .DuplicateName => {
                     emit_diag(CompilerDiag<>.new(DiagCode.new(4001u16), .error_sev, span, "duplicate declaration in this module"))#;
+                    continue while self.recover.*;
                     return error ResolveErr.DuplicateName;
                 },
                 .UnknownModule => {
                     emit_diag(CompilerDiag<>.new(DiagCode.new(4002u16), .error_sev, span, "missing module source"))#;
-                    return error ResolveErr.UnknownModule while not standalone;
+                    return error ResolveErr.UnknownModule while not standalone and not self.recover.*;
                     continue;
                 },
                 .PublicGlobImport => {
                     emit_diag(CompilerDiag<>.new(DiagCode.new(4015u16), .error_sev, span, "public glob import is forbidden"))#;
+                    continue while self.recover.*;
                     return error ResolveErr.PublicGlobImport;
                 },
             }
@@ -255,7 +258,14 @@ impl Builder {
                 emit_diag(d)#;
             },
         }
-        return error ResolveErr.ParseFailed while failed;
+        if failed {
+            return error ResolveErr.ParseFailed while not self.recover.*;
+
+            -- Publish recovered bindings for navigation only. Never execute
+            -- expansions from a damaged syntax tree.
+            self.register_ast(AstInput<map, file> { tree: ast.ref }, module)#!;
+            return null;
+        }
         let changes = expand_file(ast.ref, tokens.ref, self.tree.expansions.len(), depth)! {
             err => return error ResolveErr.MacroFailed(err),
         }
@@ -335,6 +345,7 @@ pub fn build_package_set_base(
     packages: Slice<PackageSources>,
     sources: *SourceMap<>,
     strings: *StringPool<>,
+    .recover: bool = false,
 ) -> #emit_diag !ResolveErr PackageSetBase<>
 where
     outcomes
@@ -345,11 +356,15 @@ where
             and system(),
 {
     var b = Builder.new(ModuleTree<>.new());
+    b.recover = recover;
     b.add_packages(packages, Context { strings: strings, sources: sources })#!;
     let next_scope = b.ref.tree.module_count().as(u32);
     let next_decl = b.ref.tree.items.len().as(u32);
     var tree = b.tree;
-    link_imports(tree.ref, b.imports)#!;
+    link_imports(tree.ref, b.imports, .standalone = recover)#! {
+        .MissingImport if recover => {},
+        err => return error err,
+    }
 
     PackageSetBase<> { tree: tree, next_decl_raw: next_decl, next_scope_raw: next_scope }
 }

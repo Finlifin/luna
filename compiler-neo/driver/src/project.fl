@@ -233,8 +233,14 @@ fn read_project(
     }
 }
 
-fn resolve_inputs(project: *Project, map: *SourceMap<>, pool: *StringPool<>, diags: *Vec<CompilerDiag<>>) -> !DriverErr ResolvedPackageSet<> {
-    let attempt = build_package_set_base(project.packages.as_slice(), map, pool)# {
+fn resolve_inputs(
+    project: *Project,
+    map: *SourceMap<>,
+    pool: *StringPool<>,
+    diags: *Vec<CompilerDiag<>>,
+    .recover: bool = false,
+) -> !DriverErr ResolvedPackageSet<> {
+    let attempt = build_package_set_base(project.packages.as_slice(), map, pool, .recover = recover)# {
         emit_diag(d) => record(diags, d),
     }
     let base = attempt! {
@@ -256,6 +262,7 @@ fn lower_inputs(
     sources: *SourceMap<>,
     pool: *StringPool<>,
     diags: *Vec<CompilerDiag<>>,
+    .recover: bool = false,
 ) -> !DriverErr Vec<FileHir<>> {
     var files = Vec<FileHir<>>.new();
     for i in 0usize..project.original_files.* {
@@ -269,7 +276,7 @@ fn lower_inputs(
         var tree = parse(tokens.ref, pool, diags);
         files.push(lowering.lower(tree.ref, scope, pool, pkg, module, diags));
     }
-    return error DriverErr.CompilationFailed while has_errors(diags);
+    return error DriverErr.CompilationFailed while not recover and has_errors(diags);
     files
 }
 

@@ -157,6 +157,7 @@ where
 -- carries only the scalar settings shared with resident clients.
 pub struct SemanticRequest {
     pub package: package_options.PackageOptions = package_options.PackageOptions {},
+    pub recover_index: bool = false,
     pub offset: ?usize = null,
     pub replacement: str = "",
     pub write: bool = false,

@@ -164,25 +164,37 @@ fn semantic_query(
             }
         }
     }
-    let scope = project.resolve_inputs(proj.ref, map, pool, diags)!;
-    let files = project.lower_inputs(proj.ref, scope.ref, map, pool, diags)!;
+    let recover = req.recover_index and (cmd matches .query_cmd(_) or .outline_cmd);
+    let scope = project.resolve_inputs(proj.ref, map, pool, diags, .recover = recover)!;
+    let files = project.lower_inputs(proj.ref, scope.ref, map, pool, diags, .recover = recover)!;
 
     if file is raw? do {
         file = scope.ref.tree.expanded_file(raw);
     }
     let hits = if cmd == .expand_cmd { Vec<Hit>.new() } else { outline.index(files.ref, scope.ref, map, pool, proj.original_files, proj.primary)! }
     let items = if cmd == .expand_cmd { expand.items(files.ref, proj.primary) } else { Vec<expand.Item>.new() }
-    if cmd == .query_cmd(.type_q) or cmd == .expand_cmd {
-        let _ = semantic.compile_resolved(fc, proj.ref, map, diags, opts.jobs, req.fuel, "", false, null, scope.ref, files)!;
+
+    -- Recovery only supplies navigation. Never elaborate invalid HIR
+    -- or allow a partial inference result to satisfy a strict check.
+    var complete = not frontend.has_errors(diags);
+    if complete and (cmd == .query_cmd(.type_q) or cmd == .expand_cmd) {
+        let result = semantic.compile_resolved(fc, proj.ref, map, diags, opts.jobs, req.fuel, "", false, null, scope.ref, files);
         var diagnostics = fc.take_diagnostics().sorted(map);
         diags.append(diagnostics.ref);
+        let _ = result! {
+            .CompilationFailed if recover and frontend.has_errors(diags) => {
+                complete = false;
+                null
+            },
+            e => return error e,
+        }
     }
     if cmd == .expand_cmd {
         return expand.render(scope.ref, map, pending[0usize], req, opts.format, items.ref, file, proj.original_files, proj.primary);
     }
 
     var response = String<>.new();
-    if reusable and diags.is_empty() and map.len() == proj.original_files {
+    if complete and reusable and diags.is_empty() and map.len() == proj.original_files {
         if state is cache? do {
             cache.remember(settings, proj.ref, map, pending.pop().unwrap(), 0i32, diags, need, hits)!;
             let epoch = cache.epochs[cache.epochs.len() - 1usize];
