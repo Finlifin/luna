@@ -8,7 +8,7 @@
     - Full interactive text selection & operations:
       * Mouse drag selection with translucent GPU highlight rectangles
       * Double-click selects whole word; triple-click selects entire block
-      * Ctrl+A selects entire document; Ctrl+C or "Copy Selection" copies to clipboard
+      * Ctrl+A selects entire document; Ctrl+C or "Copy" copies to clipboard
       * Click task checkboxes to toggle live, click Copy on code blocks, click links/footnotes
 -}
 use docs.{architecture_markdown, showcase_markdown, stress_markdown}
@@ -36,10 +36,10 @@ use silver_gui.{
     vbox,
 }
 use silver_markdown.{BlockId, HitKind, MarkdownDoc, MarkdownTheme, MarkdownView, parse_markdown}
-use silver_widgets.{ActionStyle, Palette, Tone}
+use silver_widgets.{ActionStyle, Palette}
 use std.prelude.*;
 
-const ACCENTS: Array<Accent, 4> = [Accent.violet, Accent.teal, Accent.rose, Accent.blue];
+const ACCENTS: Array<Accent, 4> = [Accent.teal, Accent.blue, Accent.violet, Accent.rose];
 
 const SIDEBAR_W: f32 = 248.0f32;
 const WINDOW_W: f32 = 1200.0f32;
@@ -117,14 +117,14 @@ impl Viewer {
             last_click_pos: Vec2.zero(),
             last_click_ns: 0u64,
             click_streak: 0u8,
-            status: String.from_str("Drag to select text • Ctrl+C copy • Ctrl+A select all • Click tasks/links"),
+            status: String.from_str("Drag to select     /     Ctrl+C to copy     /     Ctrl+A to select all"),
             backend: String.from_str(backend),
         }
     }
 
     fn scheme(*self) -> ColorScheme {
         let mode = if self.dark.* { SchemeMode.dark } else { SchemeMode.light }
-        ColorScheme.new(mode, .accent = ACCENTS[self.accent_idx.*].*)
+        MarkdownTheme.reading_colors(mode, .accent = ACCENTS[self.accent_idx.*].*)
     }
 
     fn current_md_theme(*self) -> MarkdownTheme = MarkdownTheme.from_colors(self.scheme());
@@ -247,16 +247,7 @@ impl Viewer {
         let doc_view = self.md.build_node(md_theme)#;
 
         let scroll_pct = if self.md.max_scroll_y() > 0.5f32 { (self.md.scroll_y() / self.md.max_scroll_y() * 100.0f32).round().as(u32) } else { 0u32 }
-        let pos_label =
-            std
-                .fmt
-                .format(
-                    "{}px / {}px ({}%) • {}",
-                    self.md.scroll_y().round().as(u32),
-                    self.md.scene().total_height().round().as(u32),
-                    scroll_pct,
-                    self.backend.as_str(),
-                );
+        let pos_label = std.fmt.format("{}%     /     {}", scroll_pct, self.backend.as_str());
         let status_text = String.from_str(self.status.as_str());
 
         let toc_count = self.md.doc.heading_count().min(6usize);
@@ -267,59 +258,80 @@ impl Viewer {
         }
 
         -- Register interactive sidebar & toolbar actions on `scope`.
-        let nav_showcase = scope.on(Command.select_doc(.showcase), p.nav_item("Showcase (GFM)", tab == DocTab.showcase, SIDEBAR_W - 28.0f32)#);
+        let nav_showcase = scope.on(Command.select_doc(.showcase), p.nav_item("Markdown guide", tab == DocTab.showcase, SIDEBAR_W - 40.0f32)#);
         let nav_arch =
-            scope.on(Command.select_doc(.architecture), p.nav_item("Architecture (CJK)", tab == DocTab.architecture, SIDEBAR_W - 28.0f32)#);
-        let nav_stress = scope.on(Command.select_doc(.stress), p.nav_item("Stress (300 Blocks)", tab == DocTab.stress, SIDEBAR_W - 28.0f32)#);
+            scope.on(Command.select_doc(.architecture), p.nav_item("Architecture   /   中文", tab == DocTab.architecture, SIDEBAR_W - 40.0f32)#);
+        let nav_stress = scope.on(Command.select_doc(.stress), p.nav_item("Long document", tab == DocTab.stress, SIDEBAR_W - 40.0f32)#);
 
         let mode_btn =
-            scope.on(Command.toggle_dark, p.action(if dark { "Light Mode" } else { "Dark Mode" }, ActionStyle.outline, SIDEBAR_W - 28.0f32)#);
+            scope.on(Command.toggle_dark, p.action(if dark { "Light mode" } else { "Dark mode" }, ActionStyle.outline, SIDEBAR_W - 40.0f32)#);
         var swatches = UiChildren.with_capacity(4usize);
         for i in 0usize..4usize {
-            let rgb = ACCENTS[i].*.resolve(if dark { SchemeMode.dark } else { SchemeMode.light });
-            swatches.push(scope.on(Command.accent(i), p.swatch(rgb, accent_idx == i)));
+            let rgb = MarkdownTheme.reading_colors(if dark { .dark } else { .light }, .accent = ACCENTS[i].*).accent;
+            swatches
+                .push(
+                    scope
+                        .on(
+                            Command.accent(i),
+                            hbox {
+                                width: 28px,
+                                height: 28px,
+                                padding: 6.0f32,
+                                radius: 14.0f32,
+                                border_width: if accent_idx == i { 1.0f32 } else { 0.0f32 },
+                                border_color: linear_rgb(rgb),
+                                hbox { width: 16px, height: 16px, radius: 8.0f32, bg: linear_rgb(rgb) },
+                            },
+                        ),
+                );
         }
 
-        let up_btn = scope.on(Command.scroll(-140.0f32), p.action("Scroll Up", ActionStyle.secondary, (SIDEBAR_W - 36.0f32) * 0.5f32)#);
-        let dn_btn = scope.on(Command.scroll(140.0f32), p.action("Scroll Down", ActionStyle.secondary, (SIDEBAR_W - 36.0f32) * 0.5f32)#);
+        let up_btn = scope.on(Command.scroll(-680.0f32), p.action("Page up", ActionStyle.plain, (SIDEBAR_W - 48.0f32) * 0.5f32)#);
+        let dn_btn = scope.on(Command.scroll(680.0f32), p.action("Page down", ActionStyle.plain, (SIDEBAR_W - 48.0f32) * 0.5f32)#);
 
         let copy_btn =
             scope
                 .on(
                     Command.copy_selection,
-                    p.action("Copy Selection", if has_sel { ActionStyle.primary } else { ActionStyle.outline }, (SIDEBAR_W - 36.0f32) * 0.58f32)#,
+                    p.action("Copy", if has_sel { ActionStyle.primary } else { ActionStyle.outline }, (SIDEBAR_W - 48.0f32) * 0.50f32)#,
                 );
-        let all_btn = scope.on(Command.select_all, p.action("Select All", ActionStyle.secondary, (SIDEBAR_W - 36.0f32) * 0.42f32)#);
+        let all_btn = scope.on(Command.select_all, p.action("Select all", ActionStyle.plain, (SIDEBAR_W - 48.0f32) * 0.50f32)#);
 
         var toc_items = UiChildren.with_capacity(toc_count);
         for hi in 0usize..toc_count {
             toc_items
-                .push(scope.on(Command.jump_slug(hi), p.text(toc_titles[hi].as_str(), SIDEBAR_W - 28.0f32, 26.0f32, .size = 13u16, .ink = p.muted)#));
+                .push(scope.on(Command.jump_slug(hi), p.text(toc_titles[hi].as_str(), SIDEBAR_W - 40.0f32, 26.0f32, .size = 13u16, .ink = p.muted)#));
         }
 
         let sidebar = vbox {
             width: px(SIDEBAR_W),
             height: px(WINDOW_H),
             flex_shrink: 0.0f32,
-            padding: 14.0f32,
-            gap: 10.0f32,
+            padding: 20.0f32,
+            gap: 6.0f32,
             bg: linear_rgb(p.canvas),
-            border_width: 1.0f32,
-            border_color: linear_rgb(p.edge),
-            p.text("Silver Markdown", SIDEBAR_W - 28.0f32, 28.0f32, .size = 18u16)#,
-            p.badge("GPU SDF", Tone.accent, 84.0f32)#,
-            p.divider(SIDEBAR_W - 28.0f32),
+            p.text("Silver", SIDEBAR_W - 40.0f32, 48.0f32, .size = 24u16)#,
+            p.caption("LIBRARY", SIDEBAR_W - 40.0f32)#,
             nav_showcase,
             nav_arch,
             nav_stress,
-            p.divider(SIDEBAR_W - 28.0f32),
+            hbox { height: 14px },
+            p.divider(SIDEBAR_W - 40.0f32),
+            p.caption("ON THIS PAGE", SIDEBAR_W - 40.0f32)#,
+            vbox { width: px(SIDEBAR_W - 40.0f32), gap: 4.0f32, toc_items },
+            hbox { flex_grow: 1.0f32 },
+            hbox { width: px(SIDEBAR_W - 40.0f32), height: 36px, gap: 8.0f32, up_btn, dn_btn },
+            hbox { width: px(SIDEBAR_W - 40.0f32), height: 36px, gap: 8.0f32, copy_btn, all_btn },
+            p.divider(SIDEBAR_W - 40.0f32),
+            hbox {
+                width: px(SIDEBAR_W - 40.0f32),
+                height: 32px,
+                gap: 8.0f32,
+                align_items: AlignItems.center,
+                p.text("Tone", 64.0f32, 28.0f32, .size = 13u16, .ink = p.muted)#,
+                swatches,
+            },
             mode_btn,
-            hbox { width: px(SIDEBAR_W - 28.0f32), height: 34px, gap: 10.0f32, swatches },
-            hbox { width: px(SIDEBAR_W - 28.0f32), height: 36px, gap: 8.0f32, up_btn, dn_btn },
-            hbox { width: px(SIDEBAR_W - 28.0f32), height: 36px, gap: 8.0f32, copy_btn, all_btn },
-            p.divider(SIDEBAR_W - 28.0f32),
-            p.caption("OUTLINE", SIDEBAR_W - 28.0f32)#,
-            vbox { width: px(SIDEBAR_W - 28.0f32), gap: 2.0f32, toc_items },
         }
 
         let status_bar = hbox {
@@ -328,11 +340,10 @@ impl Viewer {
             flex_shrink: 0.0f32,
             padding: LogicalInsets.symmetric(16.0f32, 6.0f32),
             bg: linear_rgb(p.canvas),
-            border_width: 1.0f32,
-            border_color: linear_rgb(p.edge),
+
             align_items: AlignItems.center,
             p.text(status_text.as_str(), MAIN_W - 270.0f32, 24.0f32, .size = 12u16, .ink = p.muted)#,
-            p.text(pos_label.as_str(), 238.0f32, 24.0f32, .size = 12u16, .ink = p.accent, .align = 1.0f32)#,
+            p.text(pos_label.as_str(), 238.0f32, 24.0f32, .size = 12u16, .ink = p.muted, .align = 1.0f32)#,
         }
 
         let main_pane = vbox { width: px(MAIN_W), height: px(WINDOW_H), flex_shrink: 0.0f32, bg: linear_rgb(p.surface), doc_view, status_bar }

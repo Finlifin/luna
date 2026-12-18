@@ -37,6 +37,13 @@ pub trait SelectionSource {
     fn line_break(*self, previous_y: f32, next_y: f32) -> bool
     where
         outcomes read(self) and system();
+
+    -- Sources with explicit soft wraps can distinguish visual line ends
+    -- from separators in the underlying document.
+    fn separator(*self, previous: usize, previous_y: f32, next_y: f32) -> str {
+        if self.line_break(previous_y, next_y) { "\n" } else { "" }
+    }
+
     fn group_count(*self) -> usize
     where
         outcomes read(self) and system();
@@ -95,6 +102,66 @@ fn group_at(source: *S, run: usize) -> usize where S :- SelectionSource {
         }
     }
     lo
+}
+
+-- A layout-independent position within a stable group of selectable text.
+-- Only the two endpoint groups need to be traversed when reflowing a view.
+pub struct TextAnchor {
+    group: usize,
+    offset: usize,
+    downstream: bool,
+}
+
+derive Clone, Copy for TextAnchor;
+
+impl TextAnchor {
+    pub fn capture(source: *S, pos: TextPos) -> ?Self where S :- SelectionSource {
+        let group = group_at(source, pos.run);
+        return null while group >= source.group_count();
+        var offset = 0usize;
+        var prev: ?usize = null;
+        var y = 0.0f32;
+        let runs = source.group_runs(group);
+        for i in runs.start..runs.end {
+            let run = source.run_at(i);
+            continue while not run.selectable or run.text.is_empty();
+            if prev is index? do {
+                offset += source.separator(index, y, run.bounds.y).len();
+            }
+            if i == pos.run {
+                return TextAnchor { group: group, offset: offset + pos.byte, downstream: pos.byte == 0usize }
+            }
+            offset += run.text.len();
+            prev = i;
+            y = run.bounds.y;
+        }
+        null
+    }
+
+    pub fn resolve(self, source: *S) -> ?TextPos where S :- SelectionSource {
+        return null while self.group >= source.group_count();
+        let runs = source.group_runs(self.group);
+        var remaining = self.offset;
+        var last: ?TextPos = null;
+        var y = 0.0f32;
+        for i in runs.start..runs.end {
+            let run = source.run_at(i);
+            continue while not run.selectable or run.text.is_empty();
+            if last is end? do {
+                let gap = source.separator(end.run, y, run.bounds.y).len();
+                return end while remaining < gap;
+                remaining -= gap;
+            }
+            let n = run.text.len();
+            if remaining < n or (remaining == n and not self.downstream) {
+                return TextPos.new(i, run.text.floor_char_boundary(remaining.as(u64)).as(usize));
+            }
+            remaining -= n;
+            last = TextPos.new(i, n);
+            y = run.bounds.y;
+        }
+        last
+    }
 }
 
 enum WordClass {
@@ -224,6 +291,7 @@ impl TextSelection {
         return 0usize while self.is_empty() or start.run >= n;
         var group = group_at(source, start.run);
         var prev_group = group;
+        var previous = start.run;
         var prev_y = 0.0f32;
         var total = 0usize;
         for i in start.run..(end.run.min(n - 1usize) + 1usize) {
@@ -238,8 +306,7 @@ impl TextSelection {
             let separator = when {
                 total == 0usize => "",
                 group != prev_group => "\n\n",
-                source.line_break(prev_y, run.bounds.y) => "\n",
-                else => "",
+                else => source.separator(previous, prev_y, run.bounds.y),
             }
             let part? = run.text.slice(lo, hi) else { continue; }
             if output is out? do {
@@ -250,6 +317,7 @@ impl TextSelection {
             }
             total += separator.len() + part.len();
             prev_group = group;
+            previous = i;
             prev_y = run.bounds.y;
         }
         total

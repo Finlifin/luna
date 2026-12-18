@@ -20,6 +20,7 @@ use silver_gui.style.linear_rgb;
 use silver_gui.{AlignItems, Component, LogicalInsets, UiChildren, UiNode, hbox, label, theme_ctx, vbox}
 use silver_i18n.Direction;
 use silver_layout.{Dimension, Rect, Vec2, f32_clamp, f32_max}
+use silver_text.TextAnchor;
 use silver_text.{GlyphAtlas, TextShaper, TextStyle}
 use std.collections.Vec;
 use std.mem.{Allocator, DefaultAllocator}
@@ -295,8 +296,7 @@ pub struct MarkdownView {
     sel_bottom: f32,
     hovered: ?HitRegion,
     layout_dirty: bool,
-    last_theme_dark: bool,
-    last_theme_accent: u32,
+    last_theme: MarkdownTheme,
     last_layout_w: f32,
 }
 
@@ -324,8 +324,7 @@ impl MarkdownView {
             sel_bottom: 0.0f32,
             hovered: null,
             layout_dirty: true,
-            last_theme_dark: false,
-            last_theme_accent: 0u32,
+            last_theme: MarkdownTheme.dark(),
             last_layout_w: 0.0f32,
         }
     }
@@ -379,17 +378,27 @@ impl MarkdownView {
                 and kill(.heap)
                 and system(),
     {
-        let need =
-            self.layout_dirty.*
-                or self.last_layout_w.* != self.width.*
-                or self.last_theme_dark.* != md_theme.dark
-                or self.last_theme_accent.* != md_theme.accent;
+        let need = self.layout_dirty.* or self.last_layout_w.* != self.width.* or self.last_theme.* != md_theme;
         return while not need;
+        let saved: Tuple<?TextAnchor, ?TextAnchor> = self.selection.* match {
+            sel? => {
+                let a = TextAnchor.capture(self.scene, sel.anchor);
+                let b = TextAnchor.capture(self.scene, sel.focus);
+                (a, b)
+            },
+            null => (null, null),
+        }
         layout_markdown_inner(self.doc, self.width.*, md_theme, self.shaper, self.atlas, self.scene, Direction.ltr)!;
+        let (start, end) = saved;
+        self.selection.* = null;
+        if start is a? and end is b? do {
+            if a.resolve(self.scene) is anchor? and b.resolve(self.scene) is focus? do {
+                self.selection.* = TextSelection.range(anchor, focus);
+            }
+        }
         self.layout_dirty.* = false;
         self.last_layout_w.* = self.width.*;
-        self.last_theme_dark.* = md_theme.dark;
-        self.last_theme_accent.* = md_theme.accent;
+        self.last_theme.* = md_theme;
         self.clamp_scroll();
         self.invalidate_selection();
     }

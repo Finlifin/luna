@@ -87,7 +87,16 @@ pub struct SceneQuad {
 
 derive Clone, Copy, Debug for SceneQuad;
 
+enum InlineJoin {
+    automatic,
+    adjacent,
+    space,
+}
+
+derive Clone, Copy, Eq for InlineJoin;
+
 pub struct SceneTextRun {
+    join_after: InlineJoin,
     pub origin: Vec2,
     pub bounds: Size,
     pub font_px: u16,
@@ -150,6 +159,14 @@ impl SelectionSource for MarkdownScene {
     }
 
     fn line_break(*self, previous_y: f32, next_y: f32) -> bool = f32_abs(previous_y - next_y) > 6.0f32;
+
+    fn separator(*self, previous: usize, previous_y: f32, next_y: f32) -> str {
+        self.text_runs[previous].join_after.* match {
+            .adjacent => "",
+            .space => " ",
+            .automatic => if self.line_break(previous_y, next_y) { "\n" } else { "" },
+        }
+    }
 
     fn group_count(*self) -> usize = self.blocks.len();
 
@@ -381,7 +398,10 @@ where
     scene.direction.* = direction;
 
     let pad = theme.metrics.content_padding;
-    let inner_w = f32_max(32.0f32, viewport_width - pad * 2.0f32);
+    let available = f32_max(32.0f32, viewport_width - pad * 2.0f32);
+    let limit = theme.metrics.max_content_width;
+    let inner_w = if limit > 0.0f32 { available.min(limit) } else { available }
+    let left = (viewport_width - inner_w) * 0.5f32;
     var ctx = LayoutCtx { shaper: shaper, atlas: atlas, theme: theme, direction: direction, heading_counter: 0u32 }
     var cursor_y = pad;
 
@@ -402,7 +422,7 @@ where
         let h_s = scene.hits.len();
         let y_top = cursor_y;
 
-        cursor_y = layout_block(doc, bid, pad, cursor_y, inner_w, theme.ink, false, ctx.ref, scene)!;
+        cursor_y = layout_block(doc, bid, left, cursor_y, inner_w, theme.ink, false, ctx.ref, scene)!;
 
         scene
             .blocks
@@ -479,7 +499,7 @@ where
             let next_y =
                 layout_inline_range(doc, blk.inline_start.as(usize), blk.inline_count.as(usize), x, y, width, px, th.heading_ink, true, ctx, scene)!;
             scene.hits.push(HitRegion { kind: HitKind.heading(hidx), rect: Rect.new(x, y, width, f32_max(1.0f32, next_y - y)) });
-            if level <= 2u8 {
+            if level == 1u8 {
                 let rule_y = next_y + 5.0f32;
                 scene.push_quad(Rect.new(x, rule_y, width, 1.0f32), 0.0f32, FillStyle.solid(linear_rgb(th.hr_color)));
                 return rule_y + 4.0f32;
@@ -499,7 +519,7 @@ where
         .blockquote => {
             let pad_x = 14.0f32;
             let pad_y = 10.0f32;
-            let bar_w = 4.0f32;
+            let bar_w = 2.0f32;
             let bg_idx = scene.quads.len();
             scene.push_quad(Rect.new(x, y, width, 24.0f32), 8.0f32, FillStyle.solid(linear_rgb(th.quote_bg)), .squircle = th.use_squircle);
             let bar_idx = scene.quads.len();
@@ -527,19 +547,9 @@ where
             let (acc_rgb, bg_rgb) = th.callout_colors(ckind);
             let pad_x = 14.0f32;
             let pad_y = 12.0f32;
-            let bar_w = 4.0f32;
-            let sh_idx = scene.shadows.len();
-            scene.push_shadow(Rect.new(x, y, width, 40.0f32), m.callout_radius, 2.0f32, 8.0f32, if th.dark { 0.25f32 } else { 0.08f32 });
+            let bar_w = 2.0f32;
             let bg_idx = scene.quads.len();
-            scene
-                .push_quad(
-                    Rect.new(x, y, width, 40.0f32),
-                    m.callout_radius,
-                    FillStyle.solid(linear_rgb(bg_rgb)),
-                    .border_width = 1.0f32,
-                    .border_color = linear_rgb(acc_rgb).with_alpha(0.35f32),
-                    .squircle = th.use_squircle,
-                );
+            scene.push_quad(Rect.new(x, y, width, 40.0f32), m.callout_radius, FillStyle.solid(linear_rgb(bg_rgb)), .squircle = th.use_squircle);
             let bar_idx = scene.quads.len();
             scene.push_quad(Rect.new(x, y + 6.0f32, bar_w, 28.0f32), 2.0f32, FillStyle.solid(linear_rgb(acc_rgb)));
 
@@ -555,6 +565,7 @@ where
                 .text_runs
                 .push(
                     SceneTextRun {
+                        join_after: InlineJoin.automatic,
                         origin: Vec2.new(inner_x, cy),
                         bounds: hdr_sz,
                         font_px: m.body_px,
@@ -580,7 +591,6 @@ where
                 child = doc.block(cid).next_sibling;
             }
             let total_h = f32_max(44.0f32, cy + pad_y - y);
-            scene.shadows[sh_idx].bounds.height.* = total_h;
             scene.quads[bg_idx].bounds.height.* = total_h;
             scene.quads[bar_idx].bounds.height.* = f32_max(12.0f32, total_h - 12.0f32);
             y + total_h
@@ -610,6 +620,7 @@ where
                 .text_runs
                 .push(
                     SceneTextRun {
+                        join_after: InlineJoin.automatic,
                         origin: Vec2.new(x, y + 1.0f32),
                         bounds: lsz,
                         font_px: m.small_px,
@@ -682,6 +693,7 @@ where
                 .text_runs
                 .push(
                     SceneTextRun {
+                        join_after: InlineJoin.automatic,
                         origin: Vec2.new(box_rect.x + f32_max(1.0f32, (box_sz - gsz.width) * 0.5f32), box_rect.y + 0.5f32),
                         bounds: gsz,
                         font_px: 12u16,
@@ -716,6 +728,7 @@ where
             .text_runs
             .push(
                 SceneTextRun {
+                    join_after: InlineJoin.automatic,
                     origin: Vec2.new(x + 2.0f32, y),
                     bounds: msz,
                     font_px: m.body_px,
@@ -790,8 +803,6 @@ where
     let total_h = header_h + body_h;
     let card_rect = Rect.new(x, y, width, total_h);
 
-    -- Soft elevation shadow + rounded code card surface
-    scene.push_shadow(card_rect, m.code_radius, 2.0f32, 10.0f32, if th.dark { 0.30f32 } else { 0.08f32 });
     scene
         .push_quad(
             card_rect,
@@ -828,6 +839,7 @@ where
             .text_runs
             .push(
                 SceneTextRun {
+                    join_after: InlineJoin.automatic,
                     origin: Vec2.new(x + m.code_padding_x, y + f32_max(4.0f32, (header_h - lang_sz.height) * 0.5f32)),
                     bounds: lang_sz,
                     font_px: m.small_px,
@@ -856,6 +868,7 @@ where
             .text_runs
             .push(
                 SceneTextRun {
+                    join_after: InlineJoin.automatic,
                     origin: Vec2
                         .new(
                             copy_rect.x + f32_max(4.0f32, (copy_w - csz.width) * 0.5f32),
@@ -898,6 +911,7 @@ where
             .text_runs
             .push(
                 SceneTextRun {
+                    join_after: InlineJoin.automatic,
                     origin: Vec2.new(gutter_x, y + header_h + m.code_padding_y),
                     bounds: Size.new(gutter_w - 10.0f32, line_count.as(f32) * lh),
                     font_px: m.code_px,
@@ -918,6 +932,7 @@ where
         .text_runs
         .push(
             SceneTextRun {
+                join_after: InlineJoin.automatic,
                 origin: Vec2.new(code_x, y + header_h + m.code_padding_y),
                 bounds: code_size,
                 font_px: m.code_px,
@@ -969,6 +984,7 @@ where
         .text_runs
         .push(
             SceneTextRun {
+                join_after: InlineJoin.automatic,
                 origin: Vec2.new(ox, y + 12.0f32),
                 bounds: fsz,
                 font_px: m.body_px + 2u16,
@@ -1136,6 +1152,7 @@ where
                 .text_runs
                 .push(
                     SceneTextRun {
+                        join_after: InlineJoin.automatic,
                         origin: Vec2.new(ox, y),
                         bounds: sz,
                         font_px: font_px,
@@ -1182,6 +1199,9 @@ where
                 line_h0 = scene.hits.len();
             },
             .soft_break => {
+                if scene.text_runs.len() > line_text_start {
+                    scene.text_runs[scene.text_runs.len() - 1usize].join_after.* = InlineJoin.space;
+                }
                 let sp_sz = ctx.measure_single_line(" ", font_px)!;
                 if pen_x > 0.0f32 and pen_x + sp_sz.width <= max_width {
                     pen_x += sp_sz.width;
@@ -1227,6 +1247,7 @@ where
                     .text_runs
                     .push(
                         SceneTextRun {
+                            join_after: InlineJoin.automatic,
                             origin: Vec2.new(x + 14.0f32, cur_y + f32_max(6.0f32, (frame_h - csz.height) * 0.5f32)),
                             bounds: csz,
                             font_px: th.metrics.small_px,
@@ -1264,6 +1285,7 @@ where
                     .text_runs
                     .push(
                         SceneTextRun {
+                            join_after: InlineJoin.automatic,
                             origin: Vec2.new(rx, ry),
                             bounds: bsz,
                             font_px: fpx,
@@ -1307,6 +1329,7 @@ where
                     .text_runs
                     .push(
                         SceneTextRun {
+                            join_after: InlineJoin.automatic,
                             origin: Vec2.new(pill_rect.x + pad_x, cur_y + 1.0f32),
                             bounds: csz,
                             font_px: cpx,
@@ -1344,6 +1367,7 @@ where
                     .text_runs
                     .push(
                         SceneTextRun {
+                            join_after: InlineJoin.automatic,
                             origin: Vec2.new(pill_rect.x + pad_x, cur_y + 1.0f32),
                             bounds: csz,
                             font_px: font_px,
@@ -1436,6 +1460,12 @@ where
                         line_q0 = scene.quads.len();
                         line_t0 = scene.text_runs.len();
                         line_h0 = scene.hits.len();
+                        if scene.text_runs.len() > line_text_start {
+                            let last = scene.text_runs.len() - 1usize;
+                            if scene.text_runs[last].join_after.* == InlineJoin.automatic {
+                                scene.text_runs[last].join_after.* = if atom_str == " " { InlineJoin.space } else { InlineJoin.adjacent }
+                            }
+                        }
                         if atom_str == " " {
                             pos = atom_end;
                             seg_start = pos;
@@ -1527,6 +1557,7 @@ fn emit_inline_text_segment(
         .text_runs
         .push(
             SceneTextRun {
+                join_after: InlineJoin.automatic,
                 origin: Vec2.new(draw_x + pill_pad, draw_y),
                 bounds: Size.new(text_w, text_h),
                 font_px: run_px,

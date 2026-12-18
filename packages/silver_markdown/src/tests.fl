@@ -466,3 +466,36 @@ test long_selection_tracks_visible_blocks_and_survives_scroll {
     }
     assert(plain.child_count() > 0usize and view.sel_rects.len() == 0usize and view.selected_byte_len() == 0usize);
 }
+
+test reading_column_reflows_with_theme_and_width {
+    let doc = parse_markdown("A paragraph with a [link](https://example.org) and a final word.")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var view = MarkdownView.new(doc, 1200.0f32, .height = 400.0f32);
+    var theme = MarkdownTheme.light();
+    view.ensure_layout(theme)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let left = view.scene().text_runs[0usize].origin.x.*;
+    assert(left * 2.0f32 + theme.metrics.max_content_width == view.width);
+    assert(view.select_all_text());
+    let length = view.selected_byte_len();
+    theme.metrics.max_content_width = 0.0f32;
+    view.ensure_layout(theme)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(view.scene().text_runs[0usize].origin.x.* == theme.metrics.content_padding);
+    let height = view.scene().total_height();
+    view.width = 210.0f32;
+    view.ensure_layout(theme)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(view.scene().total_height() > height);
+    assert(view.selected_byte_len() == length);
+    assert(view.selected_text().as_str() == "A paragraph with a link and a final word.");
+    view.set_viewport(1200.0f32, 400.0f32);
+    view.ensure_layout(theme)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(view.selected_text().as_str() == "A paragraph with a link and a final word.");
+}

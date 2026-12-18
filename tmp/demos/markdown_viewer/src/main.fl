@@ -102,14 +102,14 @@ fn run_bench() -> i32 {
 
 fn run_window_snapshot(out_path: str, scroll_y: f32, with_selection: bool, light: bool, scale: f32) -> i32 {
     let cfg = window_config { title: "Silver Markdown GPU Viewer", width: 1200u32, height: 800u32 }
-    let theme = if light { Theme.silver_light() } else { Theme.silver_dark() }
+    let theme = Theme.from_colors(MarkdownTheme.reading_colors(if light { .light } else { .dark }));
     var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
         _ => return 30i32,
     }
     app.fit_surface((1200.0f32 * scale).round().as(u32), (800.0f32 * scale).round().as(u32))! {
         _ => return 30i32,
     }
-    var v = Viewer.new("Vulkan");
+    var v = Viewer.new("Preview");
     if light {
         v.dark = false;
     }
@@ -118,8 +118,9 @@ fn run_window_snapshot(out_path: str, scroll_y: f32, with_selection: bool, light
         v.scroll_px(scroll_y);
     }
     if with_selection {
-        let _ = v.md.begin_selection(silver_gui.Vec2.new(30.0f32, 76.0f32));
-        let _ = v.md.extend_selection(silver_gui.Vec2.new(420.0f32, 102.0f32));
+        let pos = v.md.scene().text_runs[1usize].origin.*;
+        let _ = v.md.begin_selection(silver_gui.Vec2.new(pos.x, pos.y + 6.0f32));
+        let _ = v.md.extend_selection(silver_gui.Vec2.new(pos.x + 380.0f32, pos.y + 30.0f32));
         let bytes = v.md.selected_byte_len();
         v.status = std.fmt.format("Selected {} bytes — press Ctrl+C to copy", bytes);
     }
@@ -212,7 +213,7 @@ pub fn main() -> i32 {
         _ => return 3i32,
     }
     let cfg = window_config { title: "Silver Markdown GPU Viewer", width: 1200u32, height: 800u32, target_hz: 240u32 }
-    let app = SilverApp.new_wgpu_fallback(cfg, Theme.silver_dark())! {
+    let app = SilverApp.new_wgpu_fallback(cfg, Theme.from_colors(MarkdownTheme.reading_colors(.dark)))! {
         _ => return 4i32,
     }
     let name = backend match {
@@ -231,7 +232,7 @@ pub fn main() -> i32 {
 
 test demo_documents_mount_and_render_on_gpu {
     let cfg = window_config { title: "Silver Markdown Demo Test", width: 1200u32, height: 800u32 }
-    let theme = Theme.silver_dark();
+    let theme = Theme.from_colors(MarkdownTheme.reading_colors(.dark));
     var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
         _ => {
             assert(false);

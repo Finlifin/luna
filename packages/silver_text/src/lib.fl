@@ -23,4 +23,4 @@ mod fonts;
 
 pub mod selection;
 
-pub use selection.{RunRange, SelectionRun, SelectionSource, TextPos, TextSelection}
+pub use selection.{RunRange, SelectionRun, SelectionSource, TextAnchor, TextPos, TextSelection}
