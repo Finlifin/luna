@@ -248,6 +248,11 @@ impl Analysis {
                 graph.invalidate(storage, .layout_only = true);
                 graph.transfer(.register(value), .local(local), id)!;
             },
+            .arithmetic(.convert { value, ... }) => {
+                if carries_view(self.fc.*, body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!, 0u32) {
+                    graph.transfer(.register(value), reg, id)!;
+                }
+            },
             .memory(.unary { op, value }) if op == RawOp.ADDRESS_OF => self.address(graph, value, id, 0u32)!,
             .memory(.unary { op: _, value }) => self.pointers(graph, id, value, null, false)!,
             .memory(.field { op: _, pointer, index }) => graph.transfer(.register(pointer), reg, id, .project = index)!,

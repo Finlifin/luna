@@ -402,3 +402,58 @@ test replacing_a_field_or_element_revokes_only_its_payload_view {
         stored_projection(indexed, 1u32).unwrap();
     }
 }
+
+fn copy_pointer_bytes(external: bool, escapes: bool) -> !VerifyErr void {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let owner = fc.decls.add();
+    let num = TypeRef.pure_core(TermId.TY_U32);
+    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.POINTER, num.core.raw_u32()));
+    let indirect = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.POINTER, ptr.core.raw_u32()));
+    let bytes = TypeRef.pure_core(TermId.TY_PTR_U8);
+    let empty = TypeRef.pure_core(TermId.TY_VOID);
+    var b = BodyIrBuilder<>.new(owner);
+    let source = b.push_local(param(num)).unwrap();
+    let output = b.push_local(param(bytes)).unwrap();
+    let borrowed = b.push_local(param(ptr)).unwrap();
+    var info = param(ptr);
+    info.is_param = false;
+    let saved = b.push_local(info).unwrap();
+    let dest = b.push_local(info).unwrap();
+    let view = if escapes {
+        let x = b.local_read(source).unwrap();
+        b.push_expr(RawOp.ADDRESS_OF, x.raw_u32().as(u64), ptr)
+    } else {
+        b.local_read(borrowed).unwrap()
+    }
+    let bind = b.push_expr(RawOp.LET, pack2(saved.raw_u32(), view.raw_u32()), empty);
+    let target = if external {
+        b.local_read(output).unwrap()
+    } else {
+        let storage = b.local_read(dest).unwrap();
+        let addr = b.push_expr(RawOp.ADDRESS_OF, storage.raw_u32().as(u64), indirect);
+        b.push_expr(RawOp.UNARY_CONV, pack2(0u32, addr.raw_u32()), bytes)
+    }
+    let storage = b.local_read(saved).unwrap();
+    let addr = b.push_expr(RawOp.ADDRESS_OF, storage.raw_u32().as(u64), indirect);
+    let from = b.push_expr(RawOp.UNARY_CONV, pack2(0u32, addr.raw_u32()), bytes);
+    let count = b.push_expr(RawOp.LIT_U64, 8u64, num);
+    let packet = [BodyOperand.decl(owner), .word(0u32), .word(3u32), .expr(target), .expr(from), .expr(count)];
+    let copy = b.packet_expr(RawOp.INTRINSIC, .absent, packet.as_slice(), empty).unwrap();
+    let root = if external {
+        b.block([bind, copy].as_slice(), null, empty).unwrap()
+    } else {
+        let read = b.local_read(dest).unwrap();
+        b.block([bind, copy].as_slice(), read, ptr).unwrap()
+    }
+    let body = b.finish(root).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    let _ = verify_memory_effects(fc, body.ref, graph.ref, Slice<CleanupSite>.empty())!;
+}
+
+test memory_copies_transfer_stored_origins_across_byte_pointer_conversions {
+    for external in [false, true] {
+        std.panic.assert(copy_pointer_bytes(external, true) matches error VerifyErr.StackEscape(_));
+        copy_pointer_bytes(external, false).unwrap();
+    }
+}

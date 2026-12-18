@@ -5,10 +5,10 @@
 -}
 use cfg.Cfg;
 use contracts.extra_expr;
-use graphs.{DependencyGraph, Slot}
+use graphs.{DependencyGraph, Link, Slot}
 use luna_base.ExtraSlice;
-use luna_body_ir.{BodyExprView, ExprId, MatchPlanIdx, PatId, RawOp}
-use luna_pool.RawTermTag;
+use luna_body_ir.{BodyExprView, ExprId, LocalIdx, MatchPlanIdx, PatId, RawOp}
+use luna_pool.{RawTermTag, TermId, TypeRef}
 use memory_effects.{Analysis, carries_view, field_index}
 use passes.VerifyErr;
 use places.{Fact, Place}
@@ -148,15 +148,71 @@ impl:origins Analysis {
         }
     }
 
+    -- Copy the stored views, not the address used to read them.
+    -- Snapshot before invalidation for overlapping memmove operands.
+    fn copy_links(*self, graph: *DependencyGraph, id: ExprId, source: ExprId) -> !VerifyErr Vec<Link> {
+        let ty = self.body.*.ty_of(source).ok_or(VerifyErr.CfgMalformed)!;
+        let core = TermId.from_raw(self.fc.*.pool.data_of(ty.core)).ok_or(VerifyErr.CfgMalformed)!;
+        let views = carries_view(self.fc.*, TypeRef.with_env(core, ty.env), 0u32);
+        let sources = graph.origins(.register(source), id)!;
+        var snapshot = Vec<Link>.new();
+        for i in 0usize..sources.len() {
+            let p = sources.get(i).unwrap();
+            let slot = p.root match {
+                .stack => Slot.local(LocalIdx.new(p.ordinal).ok_or(VerifyErr.CfgMalformed)!),
+                .temporary => Slot.register(ExprId.new(p.ordinal).ok_or(VerifyErr.CfgMalformed)!),
+                _ => {
+                    if views {
+                        var origin = p.project(0u32, id)!;
+                        origin.indirect += 1u32;
+                        snapshot.push(Link { slot: .register(id), place: origin });
+                    }
+                    continue;
+                },
+            }
+            for j in 0usize..graph.edges.len() {
+                let link = graph.edges.get(j).unwrap();
+                continue while link.slot != slot;
+                return error VerifyErr.UseAfterKill(id) while link.killed;
+                return error VerifyErr.LayoutInvalidated(id) while link.invalidated;
+                snapshot.push(link);
+            }
+        }
+        snapshot
+    }
+
     fn intrinsic(*self, graph: *DependencyGraph, id: ExprId, inputs: ExtraSlice) -> !VerifyErr void {
-        -- The memory intrinsics use destination, source-or-byte, length.
-        -- Non-pointer operands do not expose addressable memory.
+        -- Memory operands follow destination, source-or-byte, length.
         let body = self.body.*;
-        for i in 0usize..inputs.len_usize() {
+        return while inputs.is_empty();
+        let destination = extra_expr(body, inputs, 0usize)!;
+        let ty = body.ty_of(destination).ok_or(VerifyErr.CfgMalformed)!;
+        let writes = self.fc.*.pool.tag_of(ty.core) == RawTermTag.POINTER;
+        let n = inputs.len_usize();
+        var snapshot = Vec<Link>.new();
+        for i in 1usize..n {
             let actual = extra_expr(body, inputs, i)!;
-            let ty = body.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
-            continue while self.fc.*.pool.tag_of(ty.core) != RawTermTag.POINTER;
-            self.pointers(graph, id, actual, null, i == 0usize)!;
+            let arg = body.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
+            continue while self.fc.*.pool.tag_of(arg.core) != RawTermTag.POINTER;
+            self.pointers(graph, id, actual, null, false)!;
+            if writes and i == 1usize and n == 3usize {
+                snapshot = self.copy_links(graph, id, actual)!;
+            }
+        }
+        return while not writes;
+        let targets = graph.origins(.register(destination), id)!;
+        self.pointers(graph, id, destination, null, true)!;
+        return while snapshot.is_empty();
+        for i in 0usize..targets.len() {
+            let target = targets.get(i).unwrap();
+            for j in 0usize..snapshot.len() {
+                let link = snapshot.get(j).unwrap();
+                self.output.resources.record(Fact { action: .connect, place: link.place, target: target }, id)!;
+                if target.root == .stack {
+                    let local = LocalIdx.new(target.ordinal).ok_or(VerifyErr.CfgMalformed)!;
+                    graph.depend(.local(local), link.place, .layout = link.layout_dependent);
+                }
+            }
         }
     }
 }
