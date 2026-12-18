@@ -443,7 +443,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let body = buffer.finish(root)! {
             _ => return error ElabErr.InvalidExpression,
         }
-        proof.result = self.captured_type(proof.ref, ty(proof.result))!.core;
+        proof.result = body.ref.ty_of(root).ok_or(ElabErr.InvalidType)!.core;
         let saved = proof.relocated(body.ref, ports)! {
             _ => return error ElabErr.InvalidExpression,
         }
@@ -507,8 +507,18 @@ fn copy_fragment(
         remap.cache.push(null);
     }
     let root = remap.copy_node(w.root.*)!;
-    return error ElabErr.TypeMismatch while dest.body.ty_of(root)
-        != caller.captured_type(w, ty(w.result.*))!;
+    let expected = caller.captured_type(w, ty(w.result.*))!;
+    let actual = dest.body.ty_of(root).ok_or(ElabErr.InvalidType)!;
+    if expected == ty(TermId.ty_any) {
+        let _ = caller.runtime_port(actual.core)!;
+        return error ElabErr.InvalidType while actual.core == TermId.ty_any;
+    }
+    if expected != actual {
+        let saved_root = ExprId.new(w.root.*).ok_or(ElabErr.InvalidExpression)!;
+        return error ElabErr.TypeMismatch while expected != ty(TermId.ty_any)
+            or actual.has_runtime_env()
+            or not reflection_projections.deferred(src, saved_root);
+    }
     root
 }
 
@@ -854,6 +864,28 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 words.push(.word(inputs.len));
                 self.append_children(inputs, words.ref)!;
                 return self.packet(op, .word(checked_op.unwrap_or(u32.MAX)), words.as_slice(), t);
+            },
+            .reflection(.binary { op: .tuple_append, left, right }) => {
+                let prefix = self.copy_node(left.raw_u32())!;
+                let value = self.copy_node(right.raw_u32())!;
+                let expected: ?TypeRef = if t == ty(TermId.ty_any) { null } else { t }
+                return reflection_products
+                    .append(self.caller.*, self.dest.*, self.span.*, prefix, value, expected);
+            },
+            .reflection(.unary { op: .construct_struct, value }) => {
+                let fields = self.copy_node(value.raw_u32())!;
+                return reflection_construction
+                    .construct(self.caller.*, self.dest.*, self.span.*, fields, null, t);
+            },
+            .reflection(.binary { op: .construct_enum, left, right }) => {
+                let tag = self.copy_node(left.raw_u32())!;
+                let fields = self.copy_node(right.raw_u32())!;
+                let index =
+                    reflection_projections
+                        .constant(fc, self.dest.*.body, tag, RawTermTag.val_int)
+                        .ok_or(ElabErr.InvalidCall)!;
+                return reflection_construction
+                    .construct(self.caller.*, self.dest.*, self.span.*, fields, index.as(usize), t);
             },
             .reflection(.query { op: _, selector, operand }) => pack_sub(selector, self.moved(operand)!),
             .reflection(.unary { op: _, value }) => self.moved(value)!.as(u64),

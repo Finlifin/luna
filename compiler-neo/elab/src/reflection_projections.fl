@@ -46,6 +46,7 @@ fn binding(fc: *Fcu<>, file: UnitInput, item: HirOwnerRecord) -> ?Projection {
     let h = file.hir;
     return null while item.lexical_parent.is_some()
         or item.item_tag != .fn_def
+        or item.modifiers.is_quote
         or item.modifiers.is_comptime
         or not ingest.trusted(file, h.pkg.*);
     var call = item.body?;
@@ -181,12 +182,7 @@ fn argument(args: Slice<Argument>, index: usize) -> !ElabErr ExprId {
     error ElabErr.InvalidCall
 }
 
-fn constant(
-    state: *Expressions<fc, Phase>,
-    id: ExprId,
-    expected: RawTermTag,
-) -> ?u32 where quote fc: *Fcu, Phase: Type {
-    let body = state.unit.*.body.body;
+fn constant(fc: *Fcu<>, body: *luna_body_ir.BodyIr<>, id: ExprId, expected: RawTermTag) -> ?u32 {
     let view = BodyExprView<.body = body> { id: id }
     let value = view match {
         .constant(.unsigned(n))
@@ -201,7 +197,55 @@ fn constant(
 }
 
 fn ordinal(state: *Expressions<fc, Phase>, id: ExprId) -> ?usize where quote fc: *Fcu, Phase: Type {
-    constant(state, id, RawTermTag.val_int)?.as(usize)
+    constant(fc, state.unit.*.body.body, id, RawTermTag.val_int)?.as(usize)
+}
+
+-- Any by itself is not evidence of a product. The only unknown
+-- sources admitted here are typed splice holes and dependent product
+-- operations that must be replayed when the fragment is copied.
+fn deferred(body: *luna_body_ir.BodyIr<>, id: ExprId) -> bool {
+    return false while body.ty_of(id) != ty(TermId.ty_any);
+    let view = BodyExprView<.body = body> { id: id }
+    view match {
+        .splice(_) or .reflection(.binary { op: .tuple_append, ... }) => true,
+        _ => false,
+    }
+}
+
+fn defer_inputs(
+    state: *Expressions<fc, Phase>,
+    n: HirNode,
+    file: UnitInput,
+    item: HirOwnerRecord,
+    args: Slice<Argument>,
+    out: TypeRef,
+) -> !ElabErr ?ExprId where quote fc: *Fcu, Phase: Type {
+    let op? = binding(fc, file, item) else { return null; }
+    let body = state.unit.*.body.body;
+    let target = state.value_operand(out).ok_or(ElabErr.InvalidType)!;
+    if op == .append_product {
+        let left = argument(args, 0usize)!;
+        let right = argument(args, 1usize)!;
+        return null while not deferred(body, left) and not deferred(body, right);
+        return error ElabErr.TypeMismatch while not reflection_products
+            .result_type(
+                fc,
+                state.input.*,
+                target.core,
+                state.value_type(left).core,
+                state.value_type(right).core,
+            );
+        return state.emit(n, RawOp.tuple_append, pack2(left.raw_u32(), right.raw_u32()), ty(TermId.ty_any));
+    }
+    return null while not (op matches .construct_struct or .construct_enum);
+    let tagged = op == .construct_enum;
+    let pack = argument(args, tagged.select(2usize, 1usize))!;
+    return null while not deferred(body, pack);
+    if tagged {
+        let index = argument(args, 1usize)!;
+        return state.emit(n, RawOp.construct_enum, pack2(index.raw_u32(), pack.raw_u32()), target);
+    }
+    state.emit(n, RawOp.construct_struct, pack.raw_u32().as(u64), target)
 }
 
 fn specialize(
@@ -238,7 +282,9 @@ fn specialize(
         or .construct_struct
         or .construct_enum => return error ElabErr.InvalidCall,
         .record => {
-            let raw? = constant(state, selector, RawTermTag.val_symbol) else { return null; }
+            let raw? = constant(fc, state.unit.*.body.body, selector, RawTermTag.val_symbol) else {
+                return null;
+            }
             let name = SymId.new(raw).ok_or(ElabErr.InvalidType)!;
             let selected = state.field(owner, name)!;
             index = selected.index;

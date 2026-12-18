@@ -6,7 +6,8 @@
 -}
 use calls.Argument;
 use exprs.{Expressions, ty}
-use luna_base.SymId;
+use luna_base.{ItemRelSpan, SymId}
+use luna_body_ir.{BodyIrBuilder, LocalMeta}
 use luna_body_ir.{BodyOperand, ExprId, PatId, RawOp, RawPatOp, pack2}
 use luna_fcu.Fcu;
 use luna_hir.{HirNode, HirNodeId}
@@ -63,12 +64,13 @@ fn schema(
 
 fn unpack(
     state: *Expressions<fc, Phase>,
-    n: HirNode,
+    dest: *BodyIrBuilder<>,
+    span: ItemRelSpan,
     fields: ExprId,
     types: Slice<TypeRef>,
     output: *Vec<BodyOperand>,
 ) -> !ElabErr ExprId where quote fc: *Fcu, Phase: Type {
-    let source = state.value_type(fields);
+    let source = dest.body.ty_of(fields).ok_or(ElabErr.InvalidExpression)!;
     if source.core == TermId.ty_unit or source.core == TermId.ty_void {
         return error ElabErr.TypeMismatch while not types.is_empty();
         return fields;
@@ -76,28 +78,45 @@ fn unpack(
 
     let shape = state.shape(source)!;
     return error ElabErr.TypeMismatch while shape.element.is_some() or shape.len != types.len();
-    let unit = state.unit.*;
     var pieces = Vec<PatId>.new();
     for i in 0usize..types.len() {
         let t = types[i].*;
         return error ElabErr.TypeMismatch while shape.ref.at(i) != t;
-        let slot = state.declare(SymId.empty, t, false, false)!;
-        let _ = unit.slots.pop();
-        let wild = unit.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span);
-        let binding = unit.body.bind_pattern(slot, wild, .span = n.span)! {
+        let meta = LocalMeta {
+            name: SymId.empty,
+            ty: t,
+            is_mutable: false,
+            is_comptime: state.phase() == .comptime_phase and state.quote_scope.*.is_none(),
+            is_param: false,
+            is_env_param: false,
+        }
+        let slot = dest.push_local(meta)! {
+            _ => return error ElabErr.InvalidDeclaration,
+        }
+        let wild = dest.push_pattern(RawPatOp.wild, 0u64, .span = span);
+        let binding = dest.bind_pattern(slot, wild, .span = span)! {
             _ => return error ElabErr.InvalidPattern,
         }
-        let use_site = unit.body.local_read(slot, .span = n.span)! {
+        let use_site = dest.local_read(slot, .span = span)! {
             _ => return error ElabErr.InvalidExpression,
         }
         pieces.push(binding);
         output.push(.expr(use_site));
     }
-    let product = unit.body.tuple_pattern(pieces.as_slice(), .span = n.span)! {
+    let product = dest.tuple_pattern(pieces.as_slice(), .span = span)! {
         _ => return error ElabErr.InvalidPattern,
     }
     let words = [BodyOperand.expr(fields), BodyOperand.absent, BodyOperand.absent];
-    state.packet(n, RawOp.let_pattern, .pat(product), words.as_slice(), ty(TermId.ty_void))
+    dest
+        .packet_expr(
+            RawOp.let_pattern,
+            .pat(product),
+            words.as_slice(),
+            ty(TermId.ty_void),
+            .span = span,
+        )! {
+        _ => return error ElabErr.InvalidExpression,
+    }
 }
 
 fn specialize(
@@ -113,25 +132,43 @@ fn specialize(
     return null while target matches .bound or .bound_large or .comptime_call;
     return null while source matches .bound or .bound_large or .comptime_call;
     var variant: ?usize = null;
-    var words = Vec<BodyOperand>.new();
     if tagged {
         let index? = ordinal(state, argument(args, 1usize)!) else { return null; }
         variant = index;
-        words.push(.word(index.as(u32)));
+    }
+    construct(state, state.unit.*.body, n.span, fields, variant, out)!
+}
+
+fn construct(
+    state: *Expressions<fc, Phase>,
+    dest: *BodyIrBuilder<>,
+    span: ItemRelSpan,
+    fields: ExprId,
+    variant: ?usize,
+    out: TypeRef,
+) -> !ElabErr ExprId where quote fc: *Fcu, Phase: Type {
+    var words = Vec<BodyOperand>.new();
+    if variant is tag? do {
+        words.push(.word(tag.as(u32)));
     }
     let types = schema(state, out, variant)!;
     let decl = state.nominal(out.core);
     if decl.is_some() {
         words.push(.word(types.len().as(u32)));
     }
-    let step = unpack(state, n, fields, types.as_slice(), words.ref)!;
-    let value = if decl is d? do {
-        let op = if tagged { RawOp.variant_op } else { RawOp.record }
-        state.packet(n, op, .decl(d), words.as_slice(), out)!
-    } else {
-        state.packet(n, RawOp.anon_record, .word(types.len().as(u32)), words.as_slice(), out)!
+    let step = unpack(state, dest, span, fields, types.as_slice(), words.ref)!;
+    let op = when {
+        variant.is_some() => RawOp.variant_op,
+        decl.is_some() => RawOp.record,
+        else => RawOp.anon_record,
     }
-    state.finish_steps(n, [step].as_slice(), value)!
+    let head = if decl is d? do { BodyOperand.decl(d) } else { BodyOperand.word(types.len().as(u32)) }
+    let value = dest.packet_expr(op, head, words.as_slice(), out, .span = span)! {
+        _ => return error ElabErr.InvalidExpression,
+    }
+    dest.block([step].as_slice(), value, out, .span = span)! {
+        _ => return error ElabErr.InvalidExpression,
+    }
 }
 
 test reflection_construction_checks_both_runtime_bindings {

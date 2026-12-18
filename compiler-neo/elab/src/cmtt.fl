@@ -354,7 +354,11 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             if gradual {
                 let actual = self.value_type(value);
                 let _ = self.runtime_port(actual.core)!;
-                return error ElabErr.InvalidType while actual.core == TermId.ty_any;
+
+                -- Only a checked splice dependency can postpone this test.
+                -- copy_fragment validates its inserted result in the destination.
+                return error ElabErr.InvalidType while actual.core == TermId.ty_any
+                    and not reflection_projections.deferred(self.unit.*.body.body, value);
             }
 
             if want.is_none() {

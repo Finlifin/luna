@@ -6,7 +6,8 @@
 use calls.Argument;
 use exprs.{Expressions, ty}
 use input.UnitInput;
-use luna_base.{DeclId, SymId}
+use luna_base.{DeclId, ItemRelSpan, SymId}
+use luna_body_ir.BodyIrBuilder;
 use luna_body_ir.{BodyOperand, ExprId, RawOp, pack2}
 use luna_fcu.Fcu;
 use luna_hir.HirNode;
@@ -116,10 +117,22 @@ fn specialize(
 ) -> !ElabErr ?ExprId where quote fc: *Fcu, Phase: Type {
     let left = reflection_projections.argument(args, 0usize)!;
     let right = reflection_projections.argument(args, 1usize)!;
-    let prefix = state.value_type(left);
-    let element = state.value_type(right);
-    let tag = fc.pool.tag_of(prefix.core);
+    let tag = fc.pool.tag_of(state.value_type(left).core);
     return null while tag matches .bound or .bound_large or .comptime_call;
+    let expected = state.value_operand(out).ok_or(ElabErr.InvalidType)!;
+    append(state, state.unit.*.body, n.span, left, right, expected)!
+}
+
+fn append(
+    state: *Expressions<fc, Phase>,
+    dest: *BodyIrBuilder<>,
+    span: ItemRelSpan,
+    left: ExprId,
+    right: ExprId,
+    expected: ?TypeRef,
+) -> !ElabErr ExprId where quote fc: *Fcu, Phase: Type {
+    let prefix = dest.body.ty_of(left).ok_or(ElabErr.InvalidExpression)!;
+    let element = dest.body.ty_of(right).ok_or(ElabErr.InvalidExpression)!;
     var terms = Vec<TypeRef>.new();
     if not empty(prefix.core) {
         let row = state.shape(prefix)!;
@@ -127,16 +140,22 @@ fn specialize(
         terms.extend_from_slice(row.fields.as_slice());
     }
     var words = Vec<BodyOperand>.new();
-    let step = reflection_construction.unpack(state, n, left, terms.as_slice(), words.ref)!;
+    let step = reflection_construction.unpack(state, dest, span, left, terms.as_slice(), words.ref)!;
     terms.push(element);
     let head = ingest.builtin_binding(fc, state.input.*, "Tuple").ok_or(ElabErr.InvalidDeclaration)!;
     let result = state.literal_instance(head, terms.as_slice())!;
-    let expected = state.value_operand(out).ok_or(ElabErr.InvalidType)!;
-    return error ElabErr.TypeMismatch while expected != result
-        and not result_type(fc, state.input.*, expected.core, prefix.core, element.core);
+    if expected is check? do {
+        return error ElabErr.TypeMismatch while check != result
+            and not result_type(fc, state.input.*, check.core, prefix.core, element.core);
+    }
     words.push(.expr(right));
-    let value = state.packet(n, RawOp.tuple, .word(words.len().as(u32)), words.as_slice(), result)!;
-    state.finish_steps(n, [step].as_slice(), value)!
+    let value = dest
+        .packet_expr(RawOp.tuple, .word(words.len().as(u32)), words.as_slice(), result, .span = span)! {
+        _ => return error ElabErr.InvalidExpression,
+    }
+    dest.block([step].as_slice(), value, result, .span = span)! {
+        _ => return error ElabErr.InvalidExpression,
+    }
 }
 
 test reflected_append_validates_the_type_observer_and_both_inputs {
@@ -162,12 +181,51 @@ test reflected_append_type_matches_the_product_literal_binder {
         ".tuple_append_type'builtin(T,E) } "
         "fn append(tuple:T, element:E) -> &tuple &element Extend(T,E) where T,E { "
         ".tuple_append'builtin(tuple, element) } ";
-    let run =
-        "fn build() -> Product<u32,bool> { let col = append((), 2u32); append(col,true) }";
+    let run = "fn build() -> Product<u32,bool> { let col = append((), 2u32); append(col,true) }";
     let source = std.fmt.format("{}{}", defs, run);
     let body = expr_iteration.loop_source(source.as_str())! {
         _ => std.panic.panic("cannot construct product"),
     }
     std.panic.assert(expr_tests.contains(body.ref, RawOp.tuple));
     std.panic.assert(expr_tests.contains(body.ref, RawOp.let_pattern));
+}
+
+fn product_template(run: str) -> !ElabErr luna_body_ir.BodyIr<> {
+    let defs =
+        "pure comptime fn Extend(comptime T:Type, comptime E:Type) -> Type { "
+        ".tuple_append_type'builtin(T,E) } "
+        "fn append(tuple:T,element:E) -> &tuple &element Extend(T,E) where T,E { "
+        ".tuple_append'builtin(tuple,element) } "
+        "fn pack(comptime S:Type,fields:F) -> &fields S where F { .construct_struct'builtin(S,fields) } "
+        "struct Row { x:u32, y:bool, } ";
+    let source = std.fmt.format("{}{}", defs, run);
+    expr_iteration.loop_source(source.as_str())
+}
+
+test reflected_append_recovers_fields_at_splice {
+    let body =
+        product_template(
+            "fn run() -> Row { const code: <|-Type.vars.Any> = do { "
+            "let prev: <|-Type.vars.Any> = '(()); "
+            "let first: <|-Type.vars.Any> = '(append(~<prev>,42u32)); "
+            "let fields: <|-Type.vars.Any> = '(append(~<first>,true)); "
+            "'(pack(Row,~<fields>)) } ~<code> }",
+        )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.record));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.let_pattern));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.tuple_append));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.splice_expr));
+}
+
+test reflected_append_rechecks_the_inserted_shape_and_rejects_erasure {
+    let wrong =
+        product_template(
+            "fn run() -> Row { const code: <|-Type.vars.Any> = do { "
+            "let fields: <|-Type.vars.Any> = '((true,42u32)); "
+            "'(pack(Row,~<fields>)) } ~<code> }",
+        );
+    std.panic.assert(wrong matches error ElabErr.TypeMismatch);
+    let erased = product_template("fn run(x:Type.vars.Any) -> Row { pack(Row,x) }");
+    std.panic.assert(erased matches error ElabErr.InvalidType);
 }

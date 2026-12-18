@@ -1158,6 +1158,28 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             return error ElabErr.UnresolvedMandatoryObligation;
         }
 
+        -- A quoted splice can supply a more precise runtime type than
+        -- its gradual code interface. Preserve the checked operation until
+        -- its operands have been inserted. Never run a type query on Any.
+        if self.quote_scope.*.is_some() and invoke.witness.is_none() and clauses.values.is_empty() {
+            if target_decl is d? do {
+                if clauses.input.owner(d) is item? do {
+                    if
+                        reflection_projections
+                            .defer_inputs(
+                                self,
+                                n,
+                                clauses.input,
+                                item,
+                                args.as_slice(),
+                                applied,
+                            )! is saved? do
+                    {
+                        return saved;
+                    }
+                }
+            }
+        }
         let out = self.normalize_call_errors(self.reduce_type_call(applied)!)!;
         if target_decl.is_some() and invoke.witness.is_none() {
             let decl = target_decl.unwrap();
