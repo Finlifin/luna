@@ -455,3 +455,27 @@ test nested_constraint_disjunctions_do_not_assume_a_failed_branch {
         std.panic.assert_eq(inf.meta_count(), 0usize);
     }
 }
+
+test comptime_only_cloning_grants_no_runtime_duplication {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let ordinary = id(1u32);
+    let staged = id(2u32);
+    let subject = ty(TermId.TY_TYPE);
+    var index = ImplIndexBuilder.new();
+    let entry = ImplEntry { impl_decl: id(3u32), trait_decl: staged, subject: subject.core, phase: .compile_time }
+    std.panic.assert(index.add_for(unit.ref.pool, entry));
+    unit.ref.impl_index.* = index.freeze();
+    var pt = PerThread<unit.ref>.new(0u8);
+    var overlay = ImplOverlay<>.new();
+    overlay.register(.resource(.clone), ordinary);
+    overlay.register(.comptime_trait(ordinary), staged);
+    var inf = InferenceArena<>.new();
+    var ptc = PtcSolver<>.new();
+    let flags = classify_resource_traits(pt.ref, subject, overlay.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(not flags.is_clone and not flags.is_copy);
+    let args = Slice<TypeRef>.empty();
+    let attempt = select_trait_impl(pt.ref, subject, ordinary, args, .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+    std.panic.assert_eq(attempt, SelectOutcome.missing_phase { expected: .runtime_phase, impl_decl: entry.impl_decl });
+    let allowed = select_trait_impl(pt.ref, subject, ordinary, args, .comptime_phase, overlay.ref, inf.ref, ptc.ref);
+    std.panic.assert_eq(witness(allowed), entry.impl_decl);
+}

@@ -97,6 +97,10 @@ where
         let result = self.search.choose(query, 0u32);
         result.outcome match {
             .selected(_) => true,
+            -- Classification asks whether a value can be duplicated at
+            -- runtime. A comptime-only witness grants no such permission.
+            -- Actual invocations still report the missing winning phase.
+            .missing_phase { ... } if key matches .clone or .copy => false,
             .no_matching_impl => false,
             .budget_exceeded => error ResourceErr.BudgetExceeded,
             _ => error ResourceErr.Unresolved(result.outcome),
