@@ -90,6 +90,7 @@ fn compile_resolved(
     -- Worker jobs borrow this cache only for the current analysis.
     -- Keep the scratch slabs and frozen terms out of revision state.
     var memo = luna_comptime.ComptimeMemo.new();
+    var items = luna_elab.LanguageItems.new();
     var inputs = Vec<UnitInput>.new();
     var cursor = 0u32;
     if revision is edit? do {
@@ -134,6 +135,15 @@ fn compile_resolved(
         inputs[i].module_names.* = paths.as_slice();
         inputs[i].package_name.* = names.get(files[i].pkg.*.index());
         inputs[i].module_name.* = paths.get(files[i].module.*.index());
+    }
+
+    -- All HIR and dense intervals are fixed for this revision. Workers
+    -- only borrow the index and keep their local proof overlays private.
+    if inputs.get(0usize) is source? do {
+        items = luna_elab.LanguageItems.collect(fc, source);
+        for i in 0usize..inputs.len() {
+            inputs[i].language_items.* = items.ref;
+        }
     }
     if revision is edit? do {
         edit.trace(fc, inputs.as_slice());

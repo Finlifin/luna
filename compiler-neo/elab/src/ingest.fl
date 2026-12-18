@@ -44,7 +44,7 @@ fn symbol_of(hir: *FileHir<>, owner: luna_hir.HirOwnerRecord) -> ?SymId {
     hir.node(hir.child(body, 0usize)?)?.name
 }
 
-fn compiler_symbol(input: UnitInput, id: DeclId) -> ?SymId {
+pub fn compiler_symbol(input: UnitInput, id: DeclId) -> ?SymId {
     let file = input.for_decl(id)?;
     return null while not trusted(input, file.hir.pkg.*);
     symbol_of(file.hir, file.owner(id)?)
@@ -52,32 +52,28 @@ fn compiler_symbol(input: UnitInput, id: DeclId) -> ?SymId {
 
 fn builtin_binding(fc: *Fcu<>, input: UnitInput, name: str) -> ?DeclId {
     let symbol = fc.strings.lookup(name)?;
-    var found: ?DeclId = null;
-
-    -- Work at file granularity. A lookup needs no dense-table locks
-    -- and never walks declarations from an ordinary package.
-    let count = if input.files is files? do { files.len() } else { 1usize }
-    for i in 0usize..count {
-        let file = if input.files is files? do { files[i] } else { input.hir }
-        continue while not trusted(input, file.pkg.*);
-        let range = if input.ranges is ranges? do { ranges[i].* } else { input.range }
-        let owners = file.owners_slice();
-        for j in 0usize..owners.len() {
-            continue while symbol_of(file, owners[j].*) != symbol;
-            return null while found.is_some();
-            found = DeclId.new(range.start + j.as(u32))?;
-        }
+    if input.language_items is index? do {
+        return index.symbols.get(symbol)?;
     }
-    found
+    let index = LanguageItems.collect(fc, input);
+    index.symbols.get(symbol)?
 }
+
+struct Entry {
+    key: Protocol,
+    decl: DeclId,
+}
+
+derive Copy, Clone for Entry;
 
 -- Collect identities once from the trusted file intervals. The resolver
 -- may attach the same spelling to a user trait or a nested declaration.
 -- Neither is eligible for a language protocol.
-struct TraitCatalog {
+pub struct LanguageItems {
+    symbols: HashMap<SymId, ?DeclId>,
+    protocols: Vec<Entry>,
+    standalone: bool,
     runtime: HashMap<SymId, ?DeclId>,
-    comptime_pairs: HashMap<SymId, ?DeclId>,
-    order: Vec<SymId>,
 }
 
 fn record(table: *HashMap<SymId, ?DeclId>, key: SymId, decl: DeclId) {
@@ -88,9 +84,17 @@ fn record(table: *HashMap<SymId, ?DeclId>, key: SymId, decl: DeclId) {
     }
 }
 
-impl TraitCatalog {
-    fn collect(fc: *Fcu<>, input: UnitInput, pkg: PackageId) -> Self {
-        var result = Self { runtime: HashMap<SymId, ?DeclId>.new(), comptime_pairs: HashMap<SymId, ?DeclId>.new(), order: Vec<SymId>.new() }
+impl LanguageItems {
+    pub fn new() -> Self {
+        Self { runtime: HashMap<SymId, ?DeclId>.new(), symbols: HashMap<SymId, ?DeclId>.new(), protocols: Vec<Entry>.new(), standalone: true }
+    }
+
+    pub fn collect(fc: *Fcu<>, input: UnitInput) -> Self {
+        var result = Self.new();
+        let pkg? = builtin_package(input) else { return result; }
+        result.standalone = false;
+        var order = Vec<SymId>.new();
+        var pairs = HashMap<SymId, ?DeclId>.new();
         let count = if input.files is files? do { files.len() } else { 1usize }
         for i in 0usize..count {
             let file = if input.files is files? do { files[i] } else { input.hir }
@@ -100,28 +104,53 @@ impl TraitCatalog {
             let owners = file.owners_slice();
             for j in 0usize..owners.len() {
                 let owner = owners[j].*;
+                if symbol_of(file, owner) is symbol? do {
+                    record(result.ref.symbols, symbol, DeclId.new(range.start + j.as(u32)).unwrap());
+                }
                 continue while owner.item_tag != .trait_def or owner.lexical_parent.is_some();
                 continue while owner.visibility != .public and input.builtin_root != file.module.*;
                 let id = DeclId.new(range.start + j.as(u32)).unwrap();
                 if primary {
                     record(result.ref.runtime, owner.name, id);
-                    result.order.push(owner.name);
+                    order.push(owner.name);
                 }
                 continue while not owner.modifiers.is_comptime or not owner.modifiers.is_pure;
                 let text? = fc.strings.get(owner.name) else { continue; }
                 let ordinary? = text.strip_prefix("Comptime") else { continue; }
                 let symbol? = fc.strings.lookup(ordinary) else { continue; }
-                record(result.ref.comptime_pairs, symbol, id);
+                record(pairs.ref, symbol, id);
+            }
+        }
+        for i in 0usize..order.len() {
+            let symbol = order.get(i).unwrap();
+            let id? = result.runtime.get(symbol).unwrap() else { continue; }
+            if protocol(fc.strings.get(symbol).unwrap()) is key? do {
+                result.protocols.push(Entry { key: key, decl: id });
+            }
+            if pairs.get(symbol).unwrap_or(null) is dual? do {
+                result.protocols.push(Entry { key: .comptime_trait(id), decl: dual });
             }
         }
         result
     }
+
+    fn bind(*self, overlay: *ImplOverlay<>) {
+        if self.standalone.* {
+            overlay.use_standalone_primitives();
+        }
+        for i in 0usize..self.protocols.len() {
+            let row = self.protocols.get(i).unwrap();
+            overlay.register(row.key, row.decl);
+        }
+    }
 }
 
 fn builtin_trait(fc: *Fcu<>, input: UnitInput, name: str) -> ?DeclId {
-    let pkg = builtin_package(input)?;
     let key = fc.strings.lookup(name)?;
-    let catalog = TraitCatalog.collect(fc, input, pkg);
+    if input.language_items is index? do {
+        return index.runtime.get(key)?;
+    }
+    let catalog = LanguageItems.collect(fc, input);
     catalog.runtime.get(key)?
 }
 
@@ -172,22 +201,11 @@ pub fn protocol_overlay(input: UnitInput) -> ImplOverlay<> where quote fc: *Fcu 
 }
 
 fn bind_protocols(input: UnitInput, overlay: *ImplOverlay<>) where quote fc: *Fcu {
-    let pkg? = builtin_package(input) else {
-        overlay.use_standalone_primitives();
-        return;
+    if input.language_items is index? do {
+        return index.bind(overlay);
     }
-    let catalog = TraitCatalog.collect(fc, input, pkg);
-    for i in 0usize..catalog.order.len() {
-        let symbol = catalog.order.get(i).unwrap();
-        let id? = catalog.runtime.get(symbol).unwrap() else { continue; }
-        let name = fc.strings.get(symbol).unwrap();
-        if protocol(name) is key? do {
-            overlay.register(key, id);
-        }
-        if catalog.comptime_pairs.get(symbol).unwrap_or(null) is dual? do {
-            overlay.register(.comptime_trait(id), dual);
-        }
-    }
+    let catalog = LanguageItems.collect(fc, input);
+    catalog.bind(overlay);
 }
 
 test language_item_identity_uses_the_rooted_binding_not_a_same_named_declaration {
@@ -210,6 +228,11 @@ test protocol_catalog_uses_the_rooted_pair_and_ignores_nested_names {
     std.panic.assert(builtin_trait(fc.ref, input, "Eq").is_none());
     input.builtin_root = file.module;
     let key = builtin_trait(fc.ref, input, "Eq").unwrap();
+    let items = LanguageItems.collect(fc.ref, input);
+    input.language_items = items.ref;
+    std.panic.assert_eq(builtin_trait(fc.ref, input, "Eq"), key);
+    var scope = protocol_overlay<fc.ref>(input);
+    scope.register(.resource(.copy), key);
     let overlay = protocol_overlay<fc.ref>(input);
     std.panic.assert_eq(overlay.lookup(.comptime_trait(key)), input.decl(1usize));
     std.panic.assert_eq(overlay.lookup(.resource(.copy)), input.decl(2usize));
