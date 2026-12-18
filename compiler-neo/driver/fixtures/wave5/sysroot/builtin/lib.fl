@@ -12,3 +12,7 @@ pub unsafe trait OptionCase {
 
     unsafe fn option_case_null() -> Self;
 }
+
+pub trait Drop {
+    fn drop(*self);
+}

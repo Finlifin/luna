@@ -1,0 +1,36 @@
+use builtin.Drop;
+
+^attrs.abi(.c)
+fn putchar(c: i32) -> i32;
+
+struct Token {
+    digit: i32,
+}
+
+impl Drop for Token {
+    fn drop(*self) {
+        let _ = putchar(self.*.digit);
+    }
+}
+
+effect ask(x: u32) -> u32;
+effect stop(x: u32, catch k: Continuation) -> u32;
+
+fn request() -> #[ask, stop] u32 {
+    let token = Token { digit: 49i32 }
+    let x = ask(41u32)#;
+    stop(x)#
+}
+
+fn forward() -> #stop u32 {
+    request()# {
+        ask(x) => x + 1u32,
+    }
+}
+
+pub fn main() -> u32 {
+    let result = forward()# {
+        stop(x, _) => x,
+    }
+    result
+}

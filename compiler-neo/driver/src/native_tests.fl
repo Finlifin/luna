@@ -5,7 +5,25 @@ use std.prelude.*;
 const FIXTURES: str = "compiler-neo/driver/fixtures/wave5";
 const REGRESSIONS: str = "compiler-neo/driver/fixtures/wave65";
 
-fn native(path: str, expected: i32, .sysroot: str = "", .fixtures: str = FIXTURES) {
+-- Capture the native process separately so a missing, repeated or out-of-order
+-- destructor cannot be hidden by the program's ordinary return value.
+fn trace_program(engine: *DriverEngine<>, req: SemanticRequest, expected: i32, trace: str) {
+    let parent = std.env.temp_dir();
+    let scratch = linker.Scratch.create(parent.as_str()).unwrap();
+    let path = std.path.join_paths(scratch.path.as_str(), "trace");
+    var build = req;
+    build.output = path.as_str();
+    let reply = engine.execute_semantic(.build_cmd(.native_object), build).unwrap();
+    std.panic.assert(reply.diagnostics.is_empty());
+    std.panic.assert_eq(reply.exit_code, 0i32);
+    var command = std.process.Command<>.new(path.as_str());
+    let result = command.output().unwrap();
+    std.panic.assert_eq(result.status.code().unwrap(), expected);
+    std.panic.assert_eq(result.stdout_str().unwrap(), trace);
+    std.panic.assert(result.stderr_bytes().is_empty());
+}
+
+fn native(path: str, expected: i32, .sysroot: str = "", .fixtures: str = FIXTURES, .trace: ?str = null) {
     let full = std.fmt.format("{}/{}", fixtures, path);
     let req = SemanticRequest { path: full.as_str(), sysroot: sysroot }
     for j in 0u8..2u8 {
@@ -14,10 +32,22 @@ fn native(path: str, expected: i32, .sysroot: str = "", .fixtures: str = FIXTURE
         options.jobs = if j == 0u8 { 1u16 } else { 4u16 }
         options.opt_level = j * 2u8;
         var engine = DriverEngine<>.new(options);
+        if trace is output? do {
+            trace_program(engine.ref, req, expected, output);
+            continue;
+        }
         let reply = engine.execute_semantic(.run_cmd, req).unwrap();
         std.panic.assert(reply.diagnostics.is_empty());
         std.panic.assert_eq(reply.exit_code, expected);
     }
+}
+
+test native_moves_and_aborts_preserve_exact_destructor_order {
+    let root = "compiler-neo/driver/fixtures/wave5/sysroot";
+    native("aggregate.fl", 42i32, .fixtures = REGRESSIONS, .sysroot = root, .trace = "213");
+    native("capture.fl", 42i32, .fixtures = REGRESSIONS, .sysroot = root, .trace = "1");
+    native("unwind.fl", 42i32, .fixtures = REGRESSIONS, .sysroot = root, .trace = "1");
+    native("nested.fl", 42i32, .fixtures = REGRESSIONS, .sysroot = root, .trace = "123");
 }
 
 test native_catch_folding_and_mutable_captures {

@@ -1,0 +1,29 @@
+use builtin.Drop;
+
+^attrs.abi(.c)
+fn putchar(c: i32) -> i32;
+
+struct Token {
+    digit: i32,
+}
+
+impl Drop for Token {
+    fn drop(*self) {
+        let _ = putchar(self.*.digit);
+    }
+}
+
+fn consume(token: Token) -> u32 {
+    42u32
+}
+
+fn call() -> u32 {
+    let token = Token { digit: 49i32 }
+    let once = |n: u32| -> u32 { n + consume(token) }
+    once(0u32)
+}
+
+pub fn main() -> u32 {
+    let result = call();
+    result
+}

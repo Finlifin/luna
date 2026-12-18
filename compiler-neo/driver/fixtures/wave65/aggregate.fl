@@ -1,0 +1,37 @@
+use builtin.Drop;
+
+^attrs.abi(.c)
+fn putchar(c: i32) -> i32;
+
+struct Token {
+    digit: i32,
+}
+
+impl Drop for Token {
+    fn drop(*self) {
+        let _ = putchar(self.*.digit);
+    }
+}
+
+struct Pair {
+    left: Token,
+    right: Token,
+}
+
+struct Envelope {
+    prefix: Token,
+    pair: Pair,
+}
+
+fn pack() {
+    let left = Token { digit: 49i32 }
+    let right = Token { digit: 50i32 }
+    let pair = Pair { left: left, right: right }
+    let prefix = Token { digit: 51i32 }
+    let envelope = Envelope { prefix: prefix, pair: pair }
+}
+
+pub fn main() -> u32 {
+    pack();
+    42u32
+}
