@@ -376,7 +376,7 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     -- Open subjects need positive evidence for this particular operand.
     -- Equality may transfer a fact but an unrelated type parameter cannot.
     fn tuple_shape(*self, t: TypeRef) -> !ElabErr ?expr_sequences.Sequence {
-        if t.core == TermId.ty_unit {
+        if t.core == TermId.ty_void or t.core == TermId.ty_unit {
             return expr_sequences.Sequence { len: 0usize, fields: Vec<TypeRef>.new() }
         }
         if fc.pool.tag_of(t.core) == RawTermTag.normal_form_type {

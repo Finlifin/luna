@@ -1423,3 +1423,21 @@ test trusted_runtime_uses_the_sysroot_range_without_builtin_prelude_identity {
     std.panic.assert(contains(checked.ref, RawOp.intrinsic_op));
     std.panic.assert(program(source, code.ref, .attrs_protocols = true) matches error ElabErr.InvalidCall);
 }
+
+test unit_literal_is_void_before_success_injection {
+    var code = 0u16;
+    let plain = program("fn done() -> void { () }", code.ref).unwrap();
+    std.panic.assert_eq(plain.ref.ty_of(plain.root.unwrap()).unwrap().core, luna_pool.TermId.ty_void);
+    let fallible = program("enum ReadErr { Empty, } fn done() -> !ReadErr void { () }", code.ref).unwrap();
+    std.panic.assert(contains(fallible.ref, RawOp.error_convert));
+    let rejected = program("fn value() -> u32 { () }", code.ref);
+    std.panic.assert(rejected matches error ElabErr.TypeMismatch);
+}
+
+test bare_return_injects_void_into_the_success_arm {
+    var code = 0u16;
+    let body = program("enum ReadErr { Empty, } fn done() -> !ReadErr void { return; }", code.ref).unwrap();
+    std.panic.assert(contains(body.ref, RawOp.error_convert));
+    let rejected = program("enum ReadErr { Empty, } fn value() -> !ReadErr u32 { return; }", code.ref);
+    std.panic.assert(rejected matches error ElabErr.TypeMismatch);
+}

@@ -35,7 +35,7 @@ pub fn type_kind(fc: *Fcu<>, t: TermId, axis: u32) -> ?bool {
         6u32 => t == TermId.ty_float or (n >= TermId.ty_f16.raw_u32() and n <= TermId.ty_f64.raw_u32()),
         7u32 or 8u32 or 9u32 or 11u32 or 13u32 => {
             -- The unit value is the empty product and has no NF head.
-            return true while axis == 13u32 and t == TermId.ty_unit;
+            return true while axis == 13u32 and (t == TermId.ty_void or t == TermId.ty_unit);
 
             let owner? = nominal_head(fc, t) else { return false; }
             let info = fc.metadata(owner)! {
