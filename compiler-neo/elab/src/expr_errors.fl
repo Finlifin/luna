@@ -444,7 +444,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             self.check(source, null)!
         }
 
-        let err = self.value_type(value);
+        let err = self.value_operand(self.value_type(value)).ok_or(ElabErr.InvalidType)!;
         var required = want;
         if required.is_none() {
             required = self.returns.*;
@@ -966,4 +966,20 @@ test conditional_error_row_inclusion_tracks_quote_identities_in_both_branches {
                 );
         std.panic.assert(result matches error ElabErr.TypeMismatch);
     }
+}
+
+test returned_errors_and_void_success_keep_reachability_out_of_payload_identity {
+    var code = 0u16;
+    let defs =
+        "struct SendErr where T { value:T, } "
+        "impl SendErr<T> where T { fn new(x:T) -> &x Self { SendErr<T>{ value:x } } } ";
+    let f =
+        "fn send(x:T, ok:bool) -> &x !SendErr<T> void where T { "
+        "if ok { return; } return error SendErr<T>.new(x); }";
+    let src = std.fmt.format("{}{}", defs, f);
+    let body = expr_tests.program(src.as_str(), code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.error_convert));
+    let wrong = "fn send(x:T) -> &x !SendErr<bool> void where T { return error SendErr<T>.new(x); }";
+    let bad = std.fmt.format("{}{}", defs, wrong);
+    std.panic.assert(expr_tests.program(bad.as_str(), code.ref) matches error ElabErr.TypeMismatch);
 }
