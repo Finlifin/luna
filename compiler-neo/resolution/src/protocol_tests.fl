@@ -927,3 +927,29 @@ test whole_disjunction_evidence_does_not_prove_an_arm_or_survive_rollback {
         }
     }
 }
+
+test static_value_guards_reject_mixed_sorts_and_runtime_identity {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let pool = fc.ref.pool;
+    let n = pool.try_bound(0u32, 0u32, 1u32).unwrap();
+    let r = pool.try_bound(0u32, 1u32, 2u32).unwrap();
+    let zero = TermId.val_int_0;
+    let one = TermId.val_int_1;
+    var ptc = PtcSolver<>.new();
+    let alternatives =
+        [ImplRequirement.either(1u32, 1u32), ImplRequirement.equal(n, zero), ImplRequirement.equal(n, one)];
+    let mark = ptc.checkpoint();
+    std.panic.assert(ptc.assume_guard(pool, alternatives.as_slice()));
+    std.panic.assert(not (ptc.prove(.val_eq(n, one), .pool = pool) matches .proved(_)));
+    ptc.rollback(mark);
+    let invalid =
+        [
+            ImplRequirement.equal(n, TermId.ty_u32),
+            ImplRequirement.equal(r, r),
+            ImplRequirement.test_type(n, 0u32),
+        ];
+    for i in 0usize..invalid.len() {
+        let mixed = [alternatives[0usize].*, alternatives[1usize].*, invalid[i].*];
+        std.panic.assert(not ptc.assume_guard(pool, mixed.as_slice()));
+    }
+}

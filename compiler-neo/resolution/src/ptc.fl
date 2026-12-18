@@ -201,9 +201,16 @@ where
             tree[i].* match {
                 .either(_, _) => {},
                 .equal(a, b) or .unequal(a, b) => {
-                    return false while not self.type_operand(pool, a) or not self.type_operand(pool, b);
+                    return false while not pool.contains(a)
+                        or not pool.contains(b)
+                        or pool.sort(a) != pool.sort(b);
+                    return false while not self.guard_operand(pool, a) or not self.guard_operand(pool, b);
                 },
-                .test_type(t, _) => return false while not self.type_operand(pool, t),
+                .test_type(t, _) => {
+                    return false while not pool.contains(t)
+                        or pool.sort(t) != .ty
+                        or not self.guard_operand(pool, t);
+                },
                 .satisfies(_, _) or .applied(_, _) => return false,
             }
         }
@@ -211,9 +218,16 @@ where
         true
     }
 
-    fn type_operand(*self, pool: *SemanticPool<>, term: TermId) -> bool {
-        return false while not pool.contains(term) or pool.sort(term) != .ty;
-        self.prove(.ty_eq(term, term), .pool = pool) matches .proved(_)
+    -- Reflexivity validates the operand, never the equality of the two
+    -- sides. A static value parameter can occur in a type-level guard
+    -- without establishing any individual alternative as a fact.
+    fn guard_operand(*self, pool: *SemanticPool<>, term: TermId) -> bool {
+        let prop: PtcProp = pool.sort(term) match {
+            .ty => .ty_eq(term, term),
+            .comptime_val => .val_eq(term, term),
+            .runtime_val => return false,
+        }
+        self.prove(prop, .pool = pool) matches .proved(_)
     }
 
     fn prove_in(*self, prop: PtcProp, pool: ?*SemanticPool<>, fuel: u32) -> Evidence {

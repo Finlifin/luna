@@ -666,3 +666,29 @@ test method_selection_preserves_a_disjunctive_caller_requirement_as_one_fact {
             );
     std.panic.assert(expr_tests.program(invalid.as_str(), code.ref).is_err());
 }
+
+test generic_methods_forward_pure_predicates_over_type_and_value_parameters {
+    let declarations =
+        "pure comptime fn allowed(n:usize) -> bool { n == 2usize or n == 4usize } "
+        "pure comptime fn element(T:Type) -> bool { T == u32 or T == bool } "
+        "struct Packet where T, N:usize { data:T, } "
+        "impl Packet<T,N> where T, N:usize, requires element(T), requires allowed(N) { "
+        "fn size(self) -> usize { N } } ";
+    var code = 0u16;
+    let valid =
+        std
+            .fmt
+            .format(
+                "{}fn run(x:Packet<T,N>) -> usize where T, N:usize, requires element(T), requires allowed(N) {{ x.size() }}",
+                declarations,
+            );
+    let _ = expr_tests.program(valid.as_str(), code.ref).unwrap();
+    let invalid =
+        std
+            .fmt
+            .format(
+                "{}fn run(x:Packet<T,N>) -> usize where T, N:usize, requires element(T), requires N == 2usize or N == 8usize {{ x.size() }}",
+                declarations,
+            );
+    std.panic.assert(expr_tests.program(invalid.as_str(), code.ref).is_err());
+}
