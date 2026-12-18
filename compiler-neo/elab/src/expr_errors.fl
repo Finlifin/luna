@@ -148,7 +148,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.guaranteed_in(binder.ref, body, recipe, member, 0u32)
     }
 
-    fn row_condition(*self, b: *sigs.Binder, id: HirNodeId, recipe: TypeRef) -> ?bool {
+    fn type_comparison(*self, b: *sigs.Binder, id: HirNodeId, recipe: TypeRef) -> ?unit_elab.TypeTest {
         let input = b.input.*;
         let .expr(e) = input.hir.element(id)? else { return null; }
         return null while input.hir.expr_tag(e) != .binary;
@@ -163,10 +163,80 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         return null while fc.pool.sort(x) != .ty or fc.pool.sort(y) != .ty;
         let a = self.component(recipe, x);
         let c = self.component(recipe, y);
+        unit_elab.TypeTest { lhs: a, rhs: c, equal: op == "==" }
+    }
+
+    -- A direct pure predicate with a single comparison is transparent
+    -- to branch reasoning. Use the checked arguments in formal order.
+    -- Never infer a fact from a function name or a partial body.
+    fn predicate_comparison(*self, condition: ExprId) -> ?unit_elab.TypeTest {
+        let body = self.unit.*.body.body;
+        let view = luna_body_ir.BodyExprView<.body = body> { id: condition }
+        let .call(.simple { callee, arguments }) = view else { return null; }
+        let target = luna_body_ir.BodyExprView<.body = body> { id: callee }
+        let .constant(.function(decl)) = target else { return null; }
+        let source = self.input.*.for_decl(decl)?;
+        let owner = source.owner(decl)?;
+        return null while not owner.modifiers.is_pure
+            or not owner.modifiers.is_comptime
+            or owner.item_tag != .fn_def;
+        let root = owner.body?;
+        let block = source.hir.node(root)?;
+        let .expr(e) = block.element else { return null; }
+        return null while source.hir.expr_tag(e) != .block_expr
+            or block.flags != 0u16
+            or block.children.len_usize() != 1usize;
+        let children = source.hir.node(owner.node)?.children.len_usize();
+        var count = 0usize;
+        for i in 0usize..children {
+            let clause = source.hir.node(source.hir.child(owner.node, i)?)?;
+            continue while not (clause.element matches .clause(_));
+            return null while not (clause.element matches .clause(.parameter))
+                or not infra_binders.has(clause.flags, 1u16);
+            count += 1usize;
+        }
+        return null while count != arguments.len_usize();
+
+        var atoms = Vec<luna_pool.RuntimeAtom>.new();
+        var actuals = Vec<TypeRef>.new();
+        for i in arguments.start_usize()..arguments.end_usize() {
+            let id = ExprId.new(body.extra_slice()[i].*)?;
+            let arg = luna_body_ir.BodyExprView<.body = body> { id: id }
+            let leaf = arg match {
+                .residual(value) => value,
+                _ => id,
+            }
+            let value = luna_body_ir.BodyExprView<.body = body> { id: leaf }
+            if value is .local_read(slot) do {
+                let origin = self.quote_local(slot, true).ok()?;
+                actuals.push(ty(fc.pool.runtime_hole(atoms.len().as(u16))));
+                atoms.push(origin);
+            } else {
+                let .constant(.term(term)) = value else { return null; }
+                return null while fc.pool.tag_of(term) != .runtime_global;
+                actuals.push(ty(term));
+            }
+        }
+
+        var binder = sigs.Binder.open(fc, source, decl).ok()?;
+        binder.alias_args = actuals.as_slice();
+        let env = fc.pool.intern_env(atoms.as_slice());
+        self
+            .type_comparison(
+                binder.ref,
+                source.hir.child(root, 0usize)?,
+                TypeRef.with_env(TermId.ty_bool, env),
+            )
+    }
+
+    fn row_condition(*self, b: *sigs.Binder, id: HirNodeId, recipe: TypeRef) -> ?bool {
+        let comparison = self.type_comparison(b, id, recipe)?;
+        let a = comparison.lhs;
+        let c = comparison.rhs;
         for i in 0usize..self.unit.*.type_tests.len() {
             let fact = self.unit.*.type_tests.get(i).unwrap();
             if (fact.lhs == a and fact.rhs == c) or (fact.rhs == a and fact.lhs == c) {
-                return fact.equal == (op == "==");
+                return fact.equal == comparison.equal;
             }
         }
         null
