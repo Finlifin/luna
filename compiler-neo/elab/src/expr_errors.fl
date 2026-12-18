@@ -16,24 +16,139 @@ use unit_elab.ElabErr;
 
 impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn accepts_error(*self, row: ?TypeRef, t: TermId) -> bool {
-        let result? = row else { return false; }
+        self.accepts_member(row, ty(t))
+    }
+
+    fn accepts_member(*self, row: ?TypeRef, member: TypeRef) -> bool {
+        let target? = row else { return false; }
+        let result? = self.value_operand(target) else { return false; }
         return false while fc.pool.tag_of(result.core) != RawTermTag.error_qualified;
         for i in 2usize..fc.pool.extra_slice(result.core).len_usize() {
-            return true while fc.pool.extra_word(result.core, i) == t.raw_u32();
+            let candidate = TermId.from_raw(fc.pool.extra_word(result.core, i).unwrap()).unwrap();
+            return true while self.component(result, candidate) == member;
         }
         false
     }
 
-    fn accepts_row(*self, target: ?TypeRef, input: TypeRef) -> !ElabErr void {
-        return error ElabErr.InvalidType while fc.pool.tag_of(input.core) != RawTermTag.error_qualified;
-        for i in 2usize..fc.pool.extra_slice(input.core).len_usize() {
-            let t = self.signature_term(input.core, i)!;
-            return error ElabErr.TypeMismatch while not self.accepts_error(target, t);
+    -- A postponed row is a computation, not a guaranteed set of errors.
+    -- Identical applications can be forwarded unchanged. To widen one
+    -- into a concrete row we must cover every possible returned member.
+    fn forwards_recipe(*self, target: ?TypeRef, recipe: TypeRef) -> !ElabErr bool {
+        var row = self.value_operand(target.ok_or(ElabErr.TypeMismatch)!).ok_or(ElabErr.InvalidType)!;
+        for _ in 0usize..128usize {
+            fc.pool.tag_of(row.core) match {
+                .error_qualified => row = self.component(row, self.signature_term(row.core, 0usize)!),
+                .deferred_error_result => {
+                    return true while self.component(row, self.signature_term(row.core, 0usize)!) == recipe;
+                    row = self.component(row, self.signature_term(row.core, 1usize)!);
+                },
+                _ => return false,
+            }
         }
+        error ElabErr.BudgetExhausted
+    }
+
+    fn cover_branches(
+        *self,
+        target: ?TypeRef,
+        binder: *sigs.Binder,
+        id: HirNodeId,
+        depth: u32,
+    ) -> !ElabErr void {
+        return error ElabErr.BudgetExhausted while depth >= 128u32;
+        self.unit.*.budgets.spend(1u64)!;
+        let hir = binder.input.hir.*;
+        let node = hir.node(id).ok_or(ElabErr.InvalidType)!;
+        let .expr(e) = node.element else { return error ElabErr.TypeMismatch; }
+        let count = node.children.len_usize();
+        hir.expr_tag(e).unwrap() match {
+            .block_expr
+                if count == 1usize
+                    and node.flags
+                        == 0u16 =>
+                self.cover_branches(target, binder, binder.child(id, 0usize)!, depth + 1u32)!,
+            .if_expr if count == 3usize => {
+                self.cover_branches(target, binder, binder.child(id, 1usize)!, depth + 1u32)!;
+                self.cover_branches(target, binder, binder.child(id, 2usize)!, depth + 1u32)!;
+            },
+            .list_expr => {
+                var items = Vec<TermId>.new();
+                for i in 0usize..count {
+                    let item = binder.resolve(binder.child(id, i)!)!;
+                    return error ElabErr.TypeMismatch while fc.pool.sort(item) != .ty
+                        or not self.accepts_error(target, item);
+                    items.push(item);
+                }
+
+                -- Never equate an open variable in the producer with
+                -- the same numeric binder slot in the caller.
+                return error ElabErr.TypeMismatch while not infra_rows
+                    .all_closed(fc.pool, items.as_slice());
+            },
+            _ => return error ElabErr.TypeMismatch,
+        }
+    }
+
+    fn cover_recipe(*self, target: ?TypeRef, recipe: TypeRef) -> !ElabErr void {
+        return while self.forwards_recipe(target, recipe)!;
+        return error ElabErr.TypeMismatch while fc.pool.tag_of(recipe.core) != RawTermTag.comptime_call;
+        let raw = fc.pool.extra_word(recipe.core, 0usize).ok_or(ElabErr.InvalidType)!;
+        let decl = DeclId.new(raw).ok_or(ElabErr.InvalidDeclaration)!;
+        let source = self.input.*.for_decl(decl).ok_or(ElabErr.TypeMismatch)!;
+        let owner = source.owner(decl).ok_or(ElabErr.InvalidDeclaration)!;
+        return error ElabErr.TypeMismatch while not owner.modifiers.is_pure
+            or not owner.modifiers.is_comptime;
+        let body = owner.body.ok_or(ElabErr.TypeMismatch)!;
+        var binder = sigs.Binder.open(fc, source, decl)!;
+        self.cover_branches(target, binder.ref, body, 0u32)
+    }
+
+    fn accepts_row(*self, target: ?TypeRef, input: TypeRef) -> !ElabErr void {
+        var row = self.value_operand(input).ok_or(ElabErr.InvalidType)!;
+        for depth in 0usize..128usize {
+            fc.pool.tag_of(row.core) match {
+                .error_qualified => {
+                    for i in 2usize..fc.pool.extra_slice(row.core).len_usize() {
+                        let t = self.signature_term(row.core, i)!;
+                        return error ElabErr.TypeMismatch while not self
+                            .accepts_member(target, self.component(row, t));
+                    }
+                    row = self.component(row, self.signature_term(row.core, 0usize)!);
+                },
+                .deferred_error_result => {
+                    let recipe = self.component(row, self.signature_term(row.core, 0usize)!);
+                    self.cover_recipe(target, recipe)!;
+                    row = self.component(row, self.signature_term(row.core, 1usize)!);
+                },
+                _ => {
+                    return error ElabErr.InvalidType while depth == 0usize;
+                    return;
+                },
+            }
+        }
+        error ElabErr.BudgetExhausted
+    }
+
+    -- The handler packet already branches to the checked exit on a
+    -- missing or non-exhaustive plan. An explicit propagation of that
+    -- remainder shares the same exit, without evaluating the input twice.
+    fn propagates_remainder(*self, value: ExprId) -> bool {
+        let body = self.unit.*.body.body;
+        let view = luna_body_ir.BodyExprView<.body = body> { id: value }
+        let .error_op(.handle { handlers, post, ... }) = view else { return false; }
+        return false while post.is_some();
+        let words = body.extra_slice();
+        for i in 0usize..handlers.len_usize() / 2usize {
+            let raw = words[handlers.start_usize() + i * 2usize + 1usize].*;
+            let plan? = luna_body_ir.MatchPlanIdx.new(raw) else { return true; }
+            return true while not body.plan_of(plan).unwrap().is_exhaustive;
+        }
+        false
     }
 
     fn propagate(*self, n: HirNode) -> !ElabErr ExprId {
         let value = self.check(self.child(n, 0usize)!, null)!;
+        return value while self.propagates_remainder(value);
         let row = self.value_type(value);
         self.accepts_row(self.returns.*, row)!;
         self.emit(n, RawOp.error_propagate, value.raw_u32().as(u64), self.operand_type(row).unwrap())
@@ -125,7 +240,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
 
         let result? = required else { return error ElabErr.TypeMismatch; }
-        return error ElabErr.TypeMismatch while not self.accepts_error(result, err.core);
+        return error ElabErr.TypeMismatch while not self.accepts_member(result, err);
         self.emit(n, RawOp.error_convert, pack_sub(1u8, value.raw_u32()), result)
     }
 
@@ -245,7 +360,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
             return error ElabErr.NotExhaustive while not total
                 and post.is_none()
-                and not self.accepts_error(self.returns.*, error_type);
+                and not self.accepts_member(self.returns.*, self.component(row, error_type));
         }
         self.packet(n, RawOp.error_elim, .expr(value), packet.as_slice(), out)
     }
@@ -280,4 +395,91 @@ test error_value_calls_an_associated_constructor_or_reads_a_field {
                 code.ref,
             );
     std.panic.assert(mismatch matches error _);
+}
+
+test deferred_row_propagation_covers_each_conditional_branch {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "pub const Group: pure comptime fn<T: Type> -> Type = .List'builtin; enum RetryErr { Busy, } "
+                "pure comptime fn choices(quote t:lift Type.vars.Any) -> Group<Type> "
+                "{ if true { [] } else { [RetryErr] } } "
+                "fn next() -> !choices(t) u32 where quote t:lift *u32 { 1u32 } "
+                "fn run() -> !RetryErr u32 where quote t:lift *u32 { next<t>()! }",
+                code.ref,
+                .builtin_protocols = true,
+            )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.error_propagate));
+}
+
+test deferred_row_propagation_rejects_uncovered_alternatives {
+    var code = 0u16;
+    let result =
+        expr_tests
+            .program(
+                "pub const Group: pure comptime fn<T: Type> -> Type = .List'builtin; enum RetryErr { Busy, } enum LimitErr { Large, } "
+                "pure comptime fn choices(quote t:lift Type.vars.Any) -> Group<Type> "
+                "{ if true { [RetryErr] } else { [LimitErr] } } "
+                "fn next() -> !choices(t) u32 where quote t:lift *u32 { 1u32 } "
+                "fn run() -> !RetryErr u32 where quote t:lift *u32 { next<t>()! }",
+                code.ref,
+                .builtin_protocols = true,
+            );
+    std.panic.assert(result matches error ElabErr.TypeMismatch);
+}
+
+test deferred_row_forwarding_preserves_the_runtime_origin {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "pub const Group: pure comptime fn<T: Type> -> Type = .List'builtin; enum RetryErr { Busy, } "
+                "pure comptime fn choices(quote t:lift Type.vars.Any) -> Group<Type> { [RetryErr] } "
+                "fn next() -> !choices(t) u32 where quote t:lift *u32 { 1u32 } "
+                "fn run() -> !choices(t) u32 where quote t:lift *u32 { next<t>()! }",
+                code.ref,
+                .builtin_protocols = true,
+            )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.error_propagate));
+    let bad =
+        expr_tests
+            .program(
+                "pub const Group: pure comptime fn<T: Type> -> Type = .List'builtin; enum RetryErr { Busy, } "
+                "pure comptime fn choices(quote t:lift Type.vars.Any) -> Group<Type> { [RetryErr] } "
+                "fn next() -> !choices(t) u32 where quote t:lift *u32 { 1u32 } "
+                "fn run() -> !choices(a) u32 where quote a:lift *u32, quote b:lift *u32 { next<b>()! }",
+                code.ref,
+                .builtin_protocols = true,
+            );
+    std.panic.assert(bad matches error ElabErr.TypeMismatch);
+}
+
+test fully_handled_error_has_no_remainder_to_propagate {
+    var code = 0u16;
+    let bad =
+        expr_tests
+            .program(
+                "enum RetryErr { Busy, } fn next() -> !RetryErr u32 { 1u32 } "
+                "fn run() -> !RetryErr u32 { (next()! { RetryErr.Busy => 1u32, })! }",
+                code.ref,
+            );
+    std.panic.assert(bad matches error ElabErr.InvalidType);
+}
+
+test partial_handler_shares_checked_propagation_exit {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "enum RetryErr { Busy, } enum LimitErr { Large, } "
+                "fn next() -> ![LimitErr, RetryErr] u32 { 1u32 } "
+                "fn run() -> !RetryErr u32 { (next()! { LimitErr.Large => return 1u32, })! }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.error_elim));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.error_propagate));
 }

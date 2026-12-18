@@ -112,8 +112,20 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         if kind == RawTermTag.optional {
             return TypeRef.with_env(TermId.from_raw(fc.pool.data_of(t.core))?, t.env);
         }
-        if kind == RawTermTag.error_qualified or kind == RawTermTag.effect_qualified {
-            return TypeRef.with_env(TermId.from_raw(fc.pool.extra_word(t.core, 0usize)?)?, t.env);
+        if kind == RawTermTag.effect_qualified {
+            return self.component(t, TermId.from_raw(fc.pool.extra_word(t.core, 0usize)?)?);
+        }
+        if kind matches .error_qualified or .deferred_error_result {
+            var core = t.core;
+            for _ in 0usize..128usize {
+                let index = fc.pool.tag_of(core) match {
+                    .error_qualified => 0usize,
+                    .deferred_error_result => 1usize,
+                    _ => return self.component(t, core),
+                }
+                core = TermId.from_raw(fc.pool.extra_word(core, index)?)?;
+            }
+            return null;
         }
         t
     }
@@ -253,11 +265,11 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             return self.refine_value(n, e, target);
         }
 
-        if head == RawTermTag.optional or head == RawTermTag.error_qualified {
+        if head matches .optional or .error_qualified or .deferred_error_result {
             let child? = self.operand_type(target) else { return error ElabErr.InvalidType; }
             if
-                head == RawTermTag.error_qualified
-                    and fc.pool.tag_of(actual.core) == RawTermTag.error_qualified
+                head != RawTermTag.optional
+                    and (fc.pool.tag_of(actual.core) matches .error_qualified or .deferred_error_result)
             {
                 self.accepts_row(target, actual)!;
                 return error ElabErr.TypeMismatch while self.operand_type(actual) != child;
