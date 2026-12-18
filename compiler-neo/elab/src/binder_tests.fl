@@ -162,3 +162,13 @@ test dense_name_index_matches_lexical_and_export_lookup {
     std.panic.assert_eq(sigs.lookup(fc.ref, fast, fc.ref.strings.lookup("Local").unwrap()), input.decl(0usize));
     std.panic.assert(sigs.lookup(fc.ref, fast, fc.ref.strings.lookup("hidden").unwrap()).is_none());
 }
+
+test nominal_and_alias_bindings_shadow_primitive_spellings {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file = frontend("struct Float { bits:f64, } typealias Integer = u32; typealias Wrapped = Float; typealias Count = Integer;", fc.ref.strings);
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    let wrapped = registered_signature(fc.ref, input, "Wrapped");
+    std.panic.assert_eq(wrapped, registered_signature(fc.ref, input, "Float"));
+    std.panic.assert(wrapped != TermId.TY_FLOAT);
+    std.panic.assert_eq(registered_signature(fc.ref, input, "Count"), TermId.TY_U32);
+}

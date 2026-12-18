@@ -76,12 +76,18 @@ impl:types Binder {
                     }
                 }
                 return pool.alloc_term(RawTermTag.VAL_SYMBOL, name.raw_u32()) while ty == .symbol;
-                let text = fc.strings.get(name).unwrap_or("");
-                if primitive(text) is prim? do {
-                    return prim;
+
+                -- A resolved source declaration owns its identity even
+                -- when its spelling also names a primitive in the prelude.
+                if input.resolved(id) is decl? do {
+                    return self.named(decl);
                 }
                 if ty == .projection {
                     return self.project(id, name);
+                }
+                let text = fc.strings.get(name).unwrap_or("");
+                if primitive(text) is prim? do {
+                    return prim;
                 }
                 let decl? = reference(fc, input, id, name) else { return error ElabErr.UnknownName; }
                 self.named(decl)
