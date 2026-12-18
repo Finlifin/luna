@@ -1072,3 +1072,11 @@ test reflected_fields_preserve_declared_and_escaping_origins {
     engine.set_overlay(req.path, text.as_str()).unwrap();
     std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
 }
+
+test text_return_distinguishes_a_local_slot_from_its_stored_descriptor {
+    repair(
+        7505u16,
+        "pub fn data(s:*str) -> &s *u8; pub fn text(p:*u8) -> &p str; pub fn relay(x:str) -> &x str { let y=x; text(data(y.ref)) }",
+        "pub fn data(s:*str) -> &s.* *u8; pub fn text(p:*u8) -> &p str; pub fn relay(x:str) -> &x str { let y=x; text(data(y.ref)) }",
+    );
+}

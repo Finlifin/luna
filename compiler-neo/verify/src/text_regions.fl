@@ -188,7 +188,20 @@ impl Trace {
         for i in 0usize..sig.returns.len() {
             let place = sig.returns.get(i).unwrap();
             if place.root == .param {
-                self.schedule(site.argument(body, place.ordinal.as(usize))!, true);
+                let arg = site.argument(body, place.ordinal.as(usize))!;
+
+                -- A return tied to p.* borrows the contents of the supplied
+                -- slot. Cancel just this load against its address operation.
+                if place.depth == 1u32 and place.indirect == 1u32 and place.path == 0u64 {
+                    let actual = BodyExprView<.body = body> { id: arg }
+                    if actual is .memory(.unary { op, value }) do {
+                        if op == RawOp.address_of {
+                            self.schedule(value, true);
+                            continue;
+                        }
+                    }
+                }
+                self.schedule(arg, true);
             }
         }
     }
