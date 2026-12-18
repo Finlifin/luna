@@ -84,6 +84,15 @@ fn compile_resolved(
         names.push(project.packages[i].name.*);
     }
     let paths = module_paths<scope>(fc)!;
+    var problems = Vec<CompilerDiag<>>.new();
+    var generated = derivations.expand(fc, files.as_slice(), problems.ref)!;
+    if not problems.is_empty() {
+        while problems.pop() is d? do {
+            fc.report(d);
+        }
+        return error DriverErr.CompilationFailed;
+    }
+    files.append(generated.ref);
     var selected: ?DeclId = null;
     var links = Vec<?DeclId>.new();
     var ranges = Vec<luna_base.ExtraSlice>.new();
@@ -116,6 +125,7 @@ fn compile_resolved(
         if not entry.is_empty() and input.hir.pkg.* == primary {
             for j in 0usize..range.len_usize() {
                 let owner = input.hir.owners_slice()[j].*;
+                continue while owner.lexical_parent.is_some();
                 continue while fc.strings.get(owner.name).unwrap_or("") != entry;
                 return error DriverErr.InvalidRequest while selected.is_some();
                 selected = input.decl(j);

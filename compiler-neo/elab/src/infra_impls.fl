@@ -511,6 +511,10 @@ fn entry_for(b: *Binder, builder: *ImplIndexBuilder, .pending: ?*Vec<infra_metho
                     params += 1u32;
                 }
             },
+            .clause(.derivation_guard) => {
+                let queue = pending.ok_or(ElabErr.UnresolvedMandatoryObligation)!;
+                queue.push(infra_methods.SignatureObligation { owner: b.decl.*, goal: .derivation(id) });
+            },
             .clause(.requires_clause) => {
                 for j in 0usize..node.children.len_usize() {
                     requirements(b, b.child(id, j)!, obligations.ref)!;

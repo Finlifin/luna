@@ -83,6 +83,7 @@ fn signature(b: *Binder) -> !ElabErr TermId {
 -- Header collection owns the substituted inputs. No active binder or
 -- inference state escapes the declaration that scheduled the obligation.
 enum SignatureGoal {
+    derivation(luna_hir.HirNodeId),
     method(MethodPair),
     application(DeclId, luna_hir.HirNodeId, u32),
 }
@@ -423,7 +424,6 @@ pub fn validate_methods(fc: *Fcu<>, inputs: Slice<UnitInput>, pending: Slice<Sig
         let entry = pending[i];
         let owner = entry.owner.*;
         let .method(pair) = entry.goal.* else {
-            let .application(callee, formal, frames) = entry.goal.* else { return error ElabErr.InvalidDeclaration; }
             var origin: ?UnitInput = null;
             for j in 0usize..inputs.len() {
                 continue while inputs[j].*.owner(owner).is_none();
@@ -431,6 +431,16 @@ pub fn validate_methods(fc: *Fcu<>, inputs: Slice<UnitInput>, pending: Slice<Sig
                 break;
             }
             let file = origin.ok_or(ElabErr.InvalidDeclaration)!;
+            if entry.goal.* is .derivation(node) do {
+                derivation.check(fc, file, owner, node)! {
+                    _ => {
+                        infra_headers.diagnostic(file, node, 5201u16, "derivation strategy requirement is not satisfied")#;
+                        failed = true;
+                    },
+                }
+                continue;
+            }
+            let .application(callee, formal, frames) = entry.goal.* else { return error ElabErr.InvalidDeclaration; }
             var caller = Binder.open(fc, file, owner)!;
             caller.frames = frames;
             var target = caller.nested(callee)!;

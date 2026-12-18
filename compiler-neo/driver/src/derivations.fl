@@ -1,0 +1,174 @@
+{-
+    Index strategy definitions by their resolved trait declaration before
+    assigning FCU slots. Append each generated impl as a normal HIR input
+    so that signatures, coherence and method contracts use the same jobs
+    as source implementations.
+-}
+use luna_base.{CompilerDiag, DeclId, DiagCode}
+use luna_fcu.Fcu;
+use luna_hir.{Derivation, FileHir, HirExprTag, HirNodeId, HirOwnerRecord}
+use requests.DriverErr;
+use std.prelude.*;
+
+struct Strategy {
+    file: usize,
+    owner: HirOwnerRecord,
+    trait_id: DeclId,
+    head: HirNodeId,
+    defaulted: bool,
+}
+
+derive Clone, Copy for Strategy;
+
+fn tag(file: *FileHir<>, id: HirNodeId) -> ?HirExprTag {
+    let .expr(e) = file.element(id)? else { return null; }
+    file.expr_tag(e)
+}
+
+fn target(file: *FileHir<>, id: HirNodeId) -> ?DeclId {
+    let .expr(e) = file.element(id)? else { return null; }
+    return null while file.expr_tag(e) != .resolved_def;
+    DeclId.new(file.expr_raw_data(e)?.as(u32))
+}
+
+fn interface_id(file: *FileHir<>, id: HirNodeId) -> ?DeclId {
+    if tag(file, id) == .nf_call { target(file, file.child(id, 0usize)?) } else { target(file, id) }
+}
+
+fn same_head(a: *FileHir<>, x: HirNodeId, b: *FileHir<>, y: HirNodeId, depth: u32) -> bool {
+    return false while depth > 128u32;
+    let k = tag(a, x);
+    return false while k != tag(b, y);
+    if k == .resolved_def {
+        return target(a, x) == target(b, y);
+    }
+    let u = a.node(x).unwrap();
+    let v = b.node(y).unwrap();
+    return false while u.name != v.name or u.token != v.token or u.children.len != v.children.len;
+    return false while u.children.len == 0u32 and k != .lit;
+    for i in 0usize..u.children.len_usize() {
+        return false while not same_head(a, a.child(x, i).unwrap(), b, b.child(y, i).unwrap(), depth + 1u32);
+    }
+    true
+}
+
+fn marker(fc: *Fcu<>, file: *FileHir<>, obj: HirNodeId) -> bool {
+    return false while tag(file, obj) != .object_expr;
+    for i in 0usize..file.node(obj).unwrap().children.len_usize() {
+        let field = file.child(obj, i).unwrap();
+        let name? = file.node(field).unwrap().name else { continue; }
+        continue while fc.strings.get(name) != "__flurry_derivation_default";
+        let value? = file.child(field, 0usize) else { return false; }
+        let token? = file.node(value).unwrap().token else { return false; }
+        return tag(file, value) == .lit and fc.strings.get(token) == "true";
+    }
+    false
+}
+
+fn marked(fc: *Fcu<>, files: Slice<FileHir<>>, file: *FileHir<>, owner: HirOwnerRecord) -> bool {
+    for i in 0usize..owner.attrs.len_usize() {
+        let attr = file.edge(owner.attrs, i).unwrap();
+        let expr? = file.child(attr, 0usize) else { continue; }
+        return true while marker(fc, file, expr);
+        let id? = target(file, expr) else { continue; }
+        for j in 0usize..files.len() {
+            let source = files[j];
+            for k in 0usize..source.owner_count() {
+                let other = source.owners_slice()[k].*;
+                continue while other.decl_id != id or other.item_tag != .const_def;
+                let body? = other.body else { continue; }
+                return true while marker(fc, source, body);
+            }
+        }
+    }
+    false
+}
+
+fn problem(diags: *Vec<CompilerDiag<>>, file: *FileHir<>, node: HirNodeId, text: str) {
+    diags.push(CompilerDiag<>.new(DiagCode.new(5201u16), .error_sev, file.diag_span(node).unwrap(), text));
+}
+
+fn select(files: Slice<FileHir<>>, candidates: Slice<Strategy>, file: *FileHir<>, expr: HirNodeId, head: HirNodeId) -> ?Strategy {
+    let key = interface_id(file, head)?;
+    let explicit = expr != head;
+    var chosen: ?DeclId = null;
+    if explicit {
+        chosen = target(file, file.child(expr, 1usize)?)?;
+    }
+    var found: ?Strategy = null;
+    for i in 0usize..candidates.len() {
+        let entry = candidates[i].*;
+        continue while entry.trait_id != key;
+        let source = files[entry.file];
+        if explicit {
+            continue while chosen != entry.owner.decl_id;
+        } else {
+            continue while not entry.defaulted;
+            continue while entry.owner.visibility == .private_vis and entry.owner.module != file.module.*;
+            continue while entry.owner.visibility == .package and source.pkg.* != file.pkg.*;
+        }
+        continue while not same_head(file, head, source, entry.head, 0u32);
+        return null while found.is_some();
+        found = entry;
+    }
+    found
+}
+
+fn heads(file: *FileHir<>, owner: HirOwnerRecord) -> Vec<HirNodeId> {
+    var result = Vec<HirNodeId>.new();
+    for i in 0usize..file.node(owner.node).unwrap().children.len_usize() {
+        let child = file.child(owner.node, i).unwrap();
+        if file.element(child) matches .expr(_)? {
+            result.push(child);
+        }
+    }
+    result
+}
+
+fn expand(fc: *Fcu<>, files: Slice<FileHir<>>, diags: *Vec<CompilerDiag<>>) -> !DriverErr Vec<FileHir<>> {
+    var strategies = Vec<Strategy>.new();
+    var next = 0u32;
+    for i in 0usize..files.len() {
+        let file = files[i];
+        for j in 0usize..file.owner_count() {
+            let owner = file.owners_slice()[j].*;
+            if owner.decl_id.raw_u32() >= next {
+                next = owner.decl_id.raw_u32() + 1u32;
+            }
+            continue while owner.item_tag != .deriver_def;
+            let expressions = heads(file, owner);
+            let head? = expressions.get(0usize) else { continue; }
+            let key? = interface_id(file, head) else { continue; }
+            strategies.push(Strategy { file: i, owner: owner, trait_id: key, head: head, defaulted: marked(fc, files, file, owner) });
+        }
+    }
+    var additions = Vec<FileHir<>>.new();
+    for i in 0usize..files.len() {
+        let file = files[i];
+        for j in 0usize..file.owner_count() {
+            let owner = file.owners_slice()[j].*;
+            continue while owner.item_tag != .derive_def;
+            var expressions = heads(file, owner);
+            let subject = expressions.pop().ok_or(DriverErr.CompilationFailed)!;
+            return error DriverErr.CompilationFailed while expressions.is_empty();
+            for k in 0usize..expressions.len() {
+                let expr = expressions.get(k).unwrap();
+                let head = if tag(file, expr) == .handler_use { file.child(expr, 0usize).unwrap() } else { expr }
+                let selected? = select(files, strategies.as_slice(), file, expr, head) else {
+                    problem(diags, file, expr, "expected one visible derivation strategy for this trait");
+                    continue;
+                }
+                let request = Derivation { application: owner, trait_head: head, subject: subject, ordinal: k.as(u32), strategy: selected.owner }
+                let generated = request.instantiate(file, files[selected.file], next)! {
+                    _ => {
+                        problem(diags, file, expr, "invalid derivation strategy template");
+                        continue;
+                    },
+                }
+                next += generated.owner_count().as(u32);
+                additions.push(generated);
+            }
+        }
+    }
+    additions
+}

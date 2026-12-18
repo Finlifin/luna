@@ -264,3 +264,72 @@ test constrained_impl_heads_are_checked_after_candidate_collection {
         std.panic.assert_eq(invalid.diagnostics[0usize].code.number.*, 5201u16);
     }
 }
+
+test selected_derivation_produces_checked_members {
+    let path = std.fmt.format("/tmp/luna-derive-{}.fl", std.process.id());
+    let req = SemanticRequest { path: path.as_str() }
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let defs = "trait Flag { fn enabled(self) -> bool; } derive fn yes for Flag { fn enabled(self) -> bool { true } } struct S {} ";
+    let source = std.fmt.format("{}derive Flag.use(yes) for S; fn run(x:S)->bool {{ x.as(Flag).enabled() }}", defs);
+    engine.set_overlay(req.path, source.as_str()).unwrap();
+    let valid = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(valid.exit_code, 0i32);
+    let missing = std.fmt.format("{}derive Flag for S;", defs);
+    engine.set_overlay(req.path, missing.as_str()).unwrap();
+    std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 1i32);
+}
+
+test selected_derivation_guards {
+    let path = std.fmt.format("/tmp/luna-derive-guards-{}.fl", std.process.id());
+    let req = SemanticRequest { path: path.as_str() }
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let defs =
+        "trait Flag {} trait Ready {} const choose = { __flurry_derivation_default: true } ^choose derive fn yes for Flag {} ^choose derive fn need for Ready where requires Self :- Flag {} struct S {} ";
+    let source = std.fmt.format("{}derive Flag, Ready for S;", defs);
+    engine.set_overlay(req.path, source.as_str()).unwrap();
+    let valid = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(valid.exit_code, 0i32);
+    let missing = std.fmt.format("{}derive Ready for S;", defs);
+    engine.set_overlay(req.path, missing.as_str()).unwrap();
+    let bad = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(bad.exit_code, 1i32);
+    std.panic.assert_eq(bad.diagnostics[0usize].message.as_str(), "derivation strategy requirement is not satisfied");
+}
+
+test selected_derivation_rejects_wrong_interface_and_invalid_method {
+    let path = std.fmt.format("/tmp/luna-derive-invalid-{}.fl", std.process.id());
+    let req = SemanticRequest { path: path.as_str() }
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let cases =
+        [
+            "trait A {} trait B {} derive fn local for B {} struct S {} derive A.use(local) for S;",
+            "trait A { fn val(self) -> bool; } derive fn local for A {} struct S {} derive A.use(local) for S;",
+            "trait A { fn val(self) -> bool; } derive fn local for A { fn val(self) -> u32 { 3u32 } } struct S {} derive A.use(local) for S;",
+            "trait A { fn val() -> bool; } derive fn local for A { fn val() -> bool { true } } struct S {} derive A.use(local) for S; fn bad(x:S) -> bool { x.as(A).val() }",
+            "trait A {} const choose = { __flurry_derivation_default: true } ^choose derive fn x for A {} ^choose derive fn y for A {} struct S {} derive A for S;",
+        ];
+    for i in 0usize..cases.len() {
+        engine.set_overlay(req.path, cases[i].*).unwrap();
+        let response = engine.execute_semantic(.check_cmd, req).unwrap();
+        if response.exit_code == 0i32 {
+            eprintln("accepted {}", cases[i].*).unwrap();
+        }
+        std.panic.assert_eq(response.exit_code, 1i32);
+        std.panic.assert(not response.diagnostics.is_empty());
+    }
+}
+
+test selected_derivation_checks_shape_at_the_application {
+    let path = std.fmt.format("/tmp/luna-derive-shape-{}.fl", std.process.id());
+    let req = SemanticRequest { path: path.as_str() }
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let defs = "trait A {} derive fn make for A where requires Type.predicates.is_struct(Self) or Type.predicates.is_enum(Self) {} ";
+    let ok = std.fmt.format("{}struct S {{}} enum E {{ red, blue, }} derive A.use(make) for S; derive A.use(make) for E;", defs);
+    engine.set_overlay(req.path, ok.as_str()).unwrap();
+    std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+    let bad = std.fmt.format("{}derive A.use(make) for u64;", defs);
+    engine.set_overlay(req.path, bad.as_str()).unwrap();
+    let rejected = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(rejected.exit_code, 1i32);
+    std.panic.assert_eq(rejected.diagnostics[0usize].message.as_str(), "derivation strategy requirement is not satisfied");
+}

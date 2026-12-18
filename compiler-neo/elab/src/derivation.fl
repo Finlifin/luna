@@ -1,0 +1,69 @@
+{-
+    Deriver preconditions are obligations of the construction site.
+    Never insert these facts as assumptions on the emitted methods.
+-}
+use input.UnitInput;
+use luna_base.{DeclId, StagePhase}
+use luna_fcu.{Fcu, PerThread}
+use luna_hir.HirNodeId;
+use luna_pool.TypeRef;
+use requirements.Requirements;
+use sigs.Binder;
+use std.prelude.*;
+use unit_elab.{ElabErr, UnitElab}
+
+fn prove(query: *Requirements<fc>, id: HirNodeId, depth: u32) -> !ElabErr void where quote fc: *Fcu {
+    return error ElabErr.BudgetExhausted while depth >= 128u32;
+    let b = query.binder.*;
+    let file = b.input.*;
+    let op = infra_contracts.op<fc>(file, id);
+    let .expr(e)? = file.hir.element(id) else { return error ElabErr.InvalidExpression; }
+    file.hir.expr_tag(e).unwrap() match {
+        .binary => {
+            if op == "and" {
+                prove<fc>(query, b.child(id, 0usize)!, depth + 1u32)!;
+                return prove<fc>(query, b.child(id, 1usize)!, depth + 1u32);
+            }
+            if op == "or" {
+                prove<fc>(query, b.child(id, 0usize)!, depth + 1u32)! {
+                    .TypeMismatch => return prove<fc>(query, b.child(id, 1usize)!, depth + 1u32),
+                    err => return error err,
+                }
+                return;
+            }
+            return error ElabErr.Unsupported while not infra_contracts.is_proposition<fc>(file, id, b.decl.*);
+            query.discharge(id)
+        },
+        .lit => {
+            return while op == "true";
+            error ElabErr.TypeMismatch
+        },
+        .call => {
+            let .test_type(axis)? = type_members.resolve(b, b.child(id, 0usize)!)! else { return error ElabErr.Unsupported; }
+            return error ElabErr.InvalidCall while file.hir.node(id).unwrap().children.len != 2u32;
+            let arg = b.resolve(b.child(id, 1usize)!)!;
+            let verdict = if axis < 16u32 {
+                luna_resolution.type_qualifier(fc.pool.tag_of(arg), axis)
+            } else {
+                luna_resolution.type_kind(fc, arg, axis - 16u32)
+            }
+            let result = verdict.ok_or(ElabErr.UnresolvedMandatoryObligation)!;
+            return error ElabErr.TypeMismatch while not result;
+        },
+        _ => error ElabErr.Unsupported,
+    }
+}
+
+fn check(fc: *Fcu, file: UnitInput, owner: DeclId, node: HirNodeId) -> !ElabErr void {
+    var b = Binder.open(fc, file, owner)!;
+    var unit = UnitElab<>.new(owner);
+    ingest.register_protocols<fc>(file, unit.ref);
+    infra_contracts.bind<fc>(unit.ref, file, owner)!;
+    b.evidence = unit.ref;
+    var pt = PerThread<fc>.new(0u8);
+    let phase: StagePhase = if b.owner.modifiers.is_comptime { .comptime_phase } else { .runtime_phase }
+    var q = Requirements<fc> { pt: pt.ref, u: unit.ref, binder: b.ref, inputs: Slice<TypeRef>.empty(), phase: phase }
+    for i in 0usize..file.hir.node(node).unwrap().children.len_usize() {
+        prove<fc>(q.ref, b.ref.child(node, i)!, 0u32)!;
+    }
+}
