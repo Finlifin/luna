@@ -413,7 +413,7 @@ fn explicit_cell(state: *Expressions<fc, OwnerPhase>, id: HirNodeId) -> !ElabErr
         return state.emit(row, RawOp.MEM_SPEC_UNARY, pack_sub(0u8, place.raw_u32()), m);
     }
     return error ElabErr.InvalidType while take.kind != .take_ref_cell;
-    let p = state.check(target, null)!;
+    let p = spec_views.referent(state, row, state.check(target, null)!)!;
     return error ElabErr.InvalidType while fc.pool.tag_of(state.value_type(p).core) != luna_pool.RawTermTag.POINTER;
     var at = u32.MAX;
     if row.children.len == 2u32 {
@@ -457,7 +457,7 @@ fn view(state: *Expressions<fc, OwnerPhase>, id: HirNodeId) -> !ElabErr ExprId w
         }
         return state.emit(row, RawOp.MEM_SPEC_NULLARY, pack_sub(0u8, root), m);
     }
-    state.check(id, m)
+    spec_views.referent(state, row, state.check(id, m)!)!
 }
 
 fn atomic_effect(

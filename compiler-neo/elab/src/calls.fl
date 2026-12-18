@@ -637,7 +637,11 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
         sig = self.positional_signature(sig, clauses.input, args.as_slice(), params, metas.len())!;
         let result = self.signature_term(sig, 0usize)!;
-        if not metas.is_empty() and want.is_some() and self.type_calls(result, 0u32, true)!.is_none() {
+
+        -- A MemoryView context requests AsCell adaptation. Its source
+        -- type comes from the arguments and generic substitutions.
+        let adapt = want == ty(TermId.TY_MEMORY_VIEW) and self.in_spec_context();
+        if not adapt and not metas.is_empty() and want.is_some() and self.type_calls(result, 0u32, true)!.is_none() {
             let expected = want.unwrap();
             self.infer_argument(result, expected, metas, env)!;
         }

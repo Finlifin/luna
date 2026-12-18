@@ -1,0 +1,203 @@
+{-
+    Interpret transparent storage projections in a checked specification.
+    The call owns the actual expressions. Substitution only refers to
+    those IDs, so projecting the same input never evaluates it again.
+-}
+use exprs.{Expressions, ty}
+use input.UnitInput;
+use luna_base.{DeclId, ExtraSlice, SymId}
+use luna_body_ir.{BodyExprView, BodyIr, ExprId, RawOp, pack2, pack_sub}
+use luna_fcu.Fcu;
+use luna_hir.{HirNode, HirNodeId, HirOwnerRecord}
+use luna_pool.{RawTermTag, TermId}
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+struct Invocation {
+    func: DeclId,
+    args: ExtraSlice,
+    indexed: bool,
+}
+
+derive Clone, Copy for Invocation;
+
+fn invocation(body: *BodyIr<>, id: ExprId) -> ?Invocation {
+    let call = BodyExprView<.body = body> { id: id }
+    let (target, args, indexed) = call match {
+        .call_witness(w) => {
+            let actuals = w.actuals()?;
+            let member = ExprId.new(body.extra_slice()[w.arguments.start_usize()].*)?;
+            (member, actuals, w.indexed)
+        },
+        .call(.simple { callee, arguments }) => (callee, arguments, false),
+        .call(.general { callee, arguments, ... }) => (callee, arguments, true),
+        _ => return null,
+    }
+    let callee = BodyExprView<.body = body> { id: target }
+    let decl = callee match {
+        .constant(.function(d)) or .call(.function { decl: d, ... }) or .call(.method { member: d, ... }) => d,
+        _ => return null,
+    }
+    Invocation { func: decl, args: args, indexed: indexed }
+}
+
+fn argument(body: *BodyIr<>, call: Invocation, slot: usize) -> ?ExprId {
+    let words = body.extra_slice();
+    let args = call.args;
+    if not call.indexed {
+        return null while slot >= args.len_usize();
+        return ExprId.new(words[args.start_usize() + slot].*);
+    }
+    for i in 0usize..(args.len_usize() / 2usize) {
+        let pos = args.start_usize() + i * 2usize;
+        if (words[pos].* / 256u32).as(usize) == slot {
+            return ExprId.new(words[pos + 1usize].*);
+        }
+    }
+    null
+}
+
+enum Step {
+    field(SymId),
+    deref,
+    address,
+    text,
+    cell,
+}
+
+derive Clone, Copy for Step;
+
+fn parameter(file: UnitInput, owner: HirOwnerRecord, name: SymId) -> ?usize {
+    let h = file.hir;
+    var slot = 0usize;
+    for i in 0usize..h.node(owner.node)?.children.len_usize() {
+        let n = h.node(h.child(owner.node, i)?)?;
+        continue while not (n.element matches .clause(.parameter));
+        return slot while n.name == name;
+        slot += 1usize;
+    }
+    null
+}
+
+struct Path {
+    steps: Vec<Step>,
+    fuel: u32 = 128u32,
+}
+
+-- Collect from result to input. A wrapper may forward any one of its
+-- parameters. Branches and computations require the full spec evaluator.
+fn trace(fc: *Fcu<>, file: UnitInput, owner: HirOwnerRecord, id: HirNodeId, path: *Path) -> ?usize {
+    return null while path.fuel.* == 0u32;
+    path.fuel.* -= 1u32;
+    let h = file.hir;
+    let n = h.node(id)?;
+    let .expr(e) = n.element else { return null; }
+    let tag = h.expr_tag(e)?;
+    tag match {
+        .self_value => return 0usize,
+        .resolved_param => return parameter(file, owner, n.name?),
+        .block_expr or .return_expr => {},
+        .projection => path.steps.push(.field(n.name?)),
+        .deref => path.steps.push(.deref),
+        .take_view => {
+            return null while n.view?.kind != .take_ref_cell;
+            path.steps.push(.cell);
+        },
+        .call => {
+            var head = h.child(id, 0usize)?;
+            let .expr(f)? = h.element(head) else { return null; }
+            if h.expr_tag(f) == .nf_call {
+                head = h.child(head, 0usize)?;
+            }
+            let d = file.resolved(head)?;
+            var slot = 0usize;
+            if ingest.compiler_symbol(file, d) is symbol? do {
+                return null while n.children.len != 2u32;
+                fc.strings.get(symbol)? match {
+                    "mem_addr_ptr" => path.steps.push(.address),
+                    "mem_str_view" => path.steps.push(.text),
+                    _ => return null,
+                }
+            } else {
+                let scope = file.for_decl(d)?;
+                let inner = scope.owner(d)?;
+                return null while not inner.modifiers.is_spec;
+                slot = trace(fc, scope, inner, inner.body?, path)?;
+            }
+            return trace(fc, file, owner, h.child(id, slot + 1usize)?, path);
+        },
+        _ => return null,
+    }
+    return null while n.children.len != 1u32;
+    trace(fc, file, owner, h.child(id, 0usize)?, path)
+}
+
+fn referent(state: *Expressions<fc, OwnerPhase>, n: HirNode, value: ExprId) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
+    let call? = invocation(state.unit.*.body.body, value) else { return value; }
+    let file? = state.input.*.for_decl(call.func) else { return value; }
+    let owner = file.owner(call.func).ok_or(ElabErr.InvalidDeclaration)!;
+    return value while not owner.modifiers.is_spec;
+    let root? = owner.body else { return value; }
+    var path = Path { steps: Vec<Step>.new() }
+    let slot? = trace(fc, file, owner, root, path.ref) else { return value; }
+    var result = argument(state.unit.*.body.body, call, slot).ok_or(ElabErr.InvalidCall)!;
+    let output = state.value_type(value);
+    while path.steps.pop() is step? do {
+        let actual = state.value_type(result);
+        step match {
+            .field(name) => {
+                let inner = state.pointee(actual);
+                let field = state.field(inner.unwrap_or(actual), name)!;
+                let op = if inner.is_some() {
+                    if field.decl.is_some() { RawOp.PTR_FIELD } else { RawOp.PTR_ANON_FIELD }
+                } else {
+                    if field.decl.is_some() { RawOp.FIELD } else { RawOp.ANON_FIELD }
+                }
+                let kind = if inner.is_some() { state.pointer_to(field.t) } else { field.t }
+                result = state.emit(n, op, pack2(result.raw_u32(), field.index.as(u32)), kind);
+            },
+            .deref => {
+                let inner = state.pointee(actual).ok_or(ElabErr.InvalidType)!;
+                result = state.emit(n, RawOp.READ_PTR, result.raw_u32().as(u64), inner);
+            },
+            .text => {
+                return error ElabErr.InvalidType while actual.core != TermId.TY_STR;
+                result = state.emit(n, RawOp.MEM_SPEC_UNARY, pack_sub(2u8, result.raw_u32()), ty(TermId.TY_MEMORY_VIEW));
+            },
+            .address => {
+                -- A cast changes the pointee type, never its storage root.
+                if output.core == TermId.TY_MEMORY_VIEW {
+                    let .cell? = path.steps.pop() else { return error ElabErr.Unsupported; }
+                } else {
+                    return error ElabErr.InvalidType while fc.pool.tag_of(output.core) != RawTermTag.POINTER;
+                }
+                result = state.emit(n, RawOp.MEM_SPEC_UNARY, pack_sub(1u8, result.raw_u32()), output);
+            },
+            .cell => {
+                return error ElabErr.InvalidType while state.pointee(actual).is_none();
+                result = state.emit(n, RawOp.MEM_REF_CELL_VIEW, pack2(result.raw_u32(), u32.MAX), ty(TermId.TY_MEMORY_VIEW));
+            },
+        }
+    }
+    return error ElabErr.TypeMismatch while state.value_type(result) != output;
+    result
+}
+
+test spec_views_follow_bound_addresses_and_fields {
+    var code = 0u16;
+    let source =
+        "pub const convert = .mem_addr_ptr'builtin; "
+        "pub spec fn from_bits(x:usize) -> *T where T { convert(x) } "
+        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
+        "impl AsCell for *T where T { spec fn as_cell(self) -> MemoryView { self'refcell } } "
+        "pub spec fn write(...views:MemoryView) -> MemoryEffect; "
+        "pub struct Blob { addr: usize, } "
+        "impl Blob {pub spec fn buffer(*self) -> MemoryView { from_bits<u8>(self.addr.*)'refcell }} "
+        "fn drain(b:*Blob,x:usize) where outcomes write(from_bits<u8>(x), b.buffer()) {}";
+    let body = expr_tests.program(source, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("source {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.MEM_SPEC_UNARY));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.PTR_FIELD));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.READ_PTR));
+}

@@ -45,7 +45,8 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     }
 
     fn pointer_cell(*self, n: HirNode, e: ExprId) -> !ElabErr ExprId {
-        self.emit(n, RawOp.MEM_REF_CELL_VIEW, pack2(e.raw_u32(), u32.MAX), ty(TermId.TY_MEMORY_VIEW))
+        let p = spec_views.referent(self, n, e)!;
+        self.emit(n, RawOp.MEM_REF_CELL_VIEW, pack2(p.raw_u32(), u32.MAX), ty(TermId.TY_MEMORY_VIEW))
     }
 
     -- Do not enter receiver search here. An implementation on the
@@ -319,6 +320,7 @@ test as_cell_observes_only_the_explicit_receiver_layer {
     std.panic.assert(witness.subject != body.locals_slice()[0usize].ty.*);
     var reads = 0usize;
     var cells = 0usize;
+    var projected = 0usize;
     for i in 0usize..body.expr_count() {
         let e = ExprId.new(i.as(u32)).unwrap();
         if body.op_of(e) == RawOp.READ_PTR {
@@ -327,10 +329,22 @@ test as_cell_observes_only_the_explicit_receiver_layer {
         }
         if body.op_of(e) == RawOp.MEM_REF_CELL_VIEW {
             cells += 1usize;
+            let view = luna_body_ir.BodyExprView<.body = body.ref> { id: e }
+            let .spec_op(.cell { target, ... }) = view else { std.panic.panic("missing referent"); }
+            if body.op_of(target) == RawOp.FIELD {
+                projected += 1usize;
+                let field = luna_body_ir.BodyExprView<.body = body.ref> { id: target }
+                let .aggregate(.field { value, index: 0u32, ... }) = field else { std.panic.panic("missing data"); }
+                std.panic.assert_eq(body.op_of(value), RawOp.READ_PTR);
+            }
         }
     }
     std.panic.assert_eq(reads, 1usize);
-    std.panic.assert_eq(cells, 2usize);
+
+    -- Two pointers name their referents directly. Only x.* uses the
+    -- Buffer witness, whose specification projects the data field.
+    std.panic.assert_eq(cells, 3usize);
+    std.panic.assert_eq(projected, 1usize);
 }
 
 test as_cell_requires_the_builtin_protocol_and_a_spec_target {
