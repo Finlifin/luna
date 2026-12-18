@@ -267,6 +267,9 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(stdout_buf, stderr_buf),
+    requires separated(stdout_buf, alloc),
+    requires separated(stderr_buf, alloc),
 {
     var g0 = PipeFdGuard.new(out_fd);
     var g1 = PipeFdGuard.new(err_fd);
