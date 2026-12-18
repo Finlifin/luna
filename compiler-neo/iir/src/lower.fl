@@ -65,6 +65,8 @@ struct Lower {
 
     impl use @lower_drop.drops;
     impl use @lower_types.types;
+    impl use @lower_env.carriers;
+    impl use @projection.projections;
     impl use @lower_rows.rows;
     impl use @lower_pack.packing;
     impl use @lower_data.values;
@@ -177,6 +179,9 @@ impl Lower {
             .arithmetic(a) => self.arithmetic(frame, a),
             .aggregate(agg) => self.aggregate(frame, agg),
             .memory(mem) => self.memory(frame, mem),
+            .reflection(.binary { op, left, right }) if op == RawOp.FIELD_PTR => self.reflected_pointer(frame, left, right, null),
+            .reflection(.projection { op, subject, variant, field })
+                if op == RawOp.ENUM_VARIANT_FIELD_PTR => self.reflected_pointer(frame, subject, field, variant),
             .take_view(target) => self.visit(target),
             .spec_op(.condition_check { role, condition }) => {
                 var p = Packet.new();

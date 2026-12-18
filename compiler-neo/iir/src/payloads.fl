@@ -162,6 +162,7 @@ pub struct Construct {
 derive Clone, Copy, Eq, Debug for Construct;
 
 pub struct Project {
+    pub variant: ?u32 = null,
     pub base: IirInstId,
     pub index: u32,
 }

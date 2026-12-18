@@ -1,0 +1,71 @@
+{-
+    A callee's physical quote slots first follow the type arguments,
+    then explicit quotes. Each non-global identity is delivered once.
+    The source materializes independently from its canonical hole.
+-}
+use lower.{Frame, Lower, Packet}
+use luna_body_ir.{ExprId, InstanceArgs}
+use luna_pool.{RawTermTag, RuntimeAtom, TermId, TypeId, TypeRef}
+use pipeline.IirVerifyErr;
+use std.prelude.*;
+use unit.{IirInstId, RawIirOp}
+
+impl:carriers Lower {
+    fn carried_atoms(*self, arguments: InstanceArgs) -> !IirVerifyErr Vec<RuntimeAtom> {
+        let body = self.body.*;
+        let pool = self.fc.*.pool;
+        var atoms = Vec<RuntimeAtom>.new();
+        for i in 0usize..arguments.len() {
+            let arg = arguments.get(body.extra_slice(), i).ok_or(IirVerifyErr.MalformedTypeRef)!;
+            let t = self.specialize(arg)!;
+            for j in 0usize..pool.env_len(t.env) {
+                let a = pool.env_atom(t.env, j).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
+                if a.kind != .global_singleton and not atoms.as_slice().contains(a.ref) {
+                    atoms.push(a);
+                }
+            }
+        }
+        atoms
+    }
+
+    fn carry(*self, frame: Frame, atom: RuntimeAtom) -> !IirVerifyErr IirInstId {
+        let unit = self.out.*;
+        let fc = self.fc.*;
+        let pool = fc.pool;
+        let slot = atom.kind match {
+            .rigid_param
+                if atom.payload_a
+                    == self
+                        .body
+                        .*
+                        .owner
+                        .*
+                        .raw_u32() => unit.env_params.get(atom.payload_b.as(usize)).ok_or(IirVerifyErr.DanglingRuntimeEnv)!.local.raw_u32(),
+            .local_slot or .field_proj => atom.payload_a,
+            _ => return error IirVerifyErr.DanglingRuntimeEnv,
+        }
+        let owner = unit.locals.get(slot.as(usize)).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
+        let ty = TypeId.from_term(pool, owner.core).ok_or(IirVerifyErr.MalformedTypeRef)!;
+        let read = unit.append(RawIirOp.LOCAL, slot.as(u64), ty, owner.env, frame.span);
+        return read while atom.kind == .rigid_param or (atom.kind == .local_slot and atom.payload_b == 0u32);
+        var p = Packet.new();
+        p.push(read);
+        let field = atom.kind == .field_proj;
+        let item = if field {
+            p.word(atom.payload_b);
+            projection.field_type(fc, owner, atom.payload_b).ok_or(IirVerifyErr.DanglingRuntimeEnv)!
+        } else {
+            return error IirVerifyErr.DanglingRuntimeEnv while atom.payload_b != 1u32;
+            TypeRef.with_env(pool.alloc_term(RawTermTag.POINTER, owner.core.raw_u32()), owner.env)
+        }
+        var f = frame;
+        f.ty = TypeId.from_term(pool, item.core).ok_or(IirVerifyErr.MalformedTypeRef)!;
+        f.env = item.env;
+        let op = when {
+            not field => RawIirOp.ADDRESS_OF,
+            pool.tag_of(owner.core) == RawTermTag.RECORD => RawIirOp.ANON_FIELD,
+            else => RawIirOp.FIELD,
+        }
+        self.emit(f, op, p.ref)
+    }
+}

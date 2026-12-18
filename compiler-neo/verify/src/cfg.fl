@@ -371,9 +371,10 @@ impl Builder {
                         self.append(callee)!;
                         self.series(body, arguments, 1usize)!;
                     },
-                    .general { callee, arguments, environments: _, bindings: _ } => {
+                    .general { callee, arguments, environments, bindings: _ } => {
                         self.append(callee)!;
                         self.series(body, arguments, 2usize)!;
+                        self.series(body, environments, 1usize)!;
                     },
                     .intrinsic { family: _, variant: _, checked_op: _, inputs } => self.series(body, inputs, 1usize)!,
                     .dyn_cast { value, iface: _, subject: _, by_pointer: _, env_args: _, env_terms: _ } => self.append(value)!,

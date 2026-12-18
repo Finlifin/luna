@@ -312,7 +312,8 @@ impl Reader {
             2u8 or 9u8 or 10u8 or 12u8..=14u8 => self.data < u32.MAX.as(u64),
             3u8..=8u8 => true,
             11u8 => self.data <= u32.MAX.as(u64) and TermId.from_raw(self.data.as(u32)).is_some(),
-            15u8 or 17u8 or 19u8 or 40u8 or 41u8 or 57u8 or 63u8 or 64u8 or 77u8 => n == 1usize and index,
+            15u8 or 17u8 or 19u8 or 40u8 or 41u8 or 57u8 or 64u8 or 77u8 => n == 1usize and index,
+            63u8 => n == 1usize and index and (m == 1usize or (m == 2usize and self.aux(1usize) != u32.MAX)),
             16u8 => m >= 1usize and self.aux(0usize) <= 1u32 and n >= self.aux(0usize).as(usize),
             18u8 or 22u8 => n >= 1usize and index,
             21u8 => n == 2usize or n == 3usize,
@@ -486,7 +487,16 @@ fn payload(r: Reader, comptime tag: Symbol) -> IirInstViewPayload(tag) {
             or tag == .variant_value
             or tag == .union_init => Construct { decl: r.decl(), fields: r.parts.inputs, shape: r.parts.aux },
         tag == .anon_record => r.parts,
-        tag == .field or tag == .anon_field or tag == .ptr_field or tag == .ptr_anon_field => Project { base: r.first(), index: r.aux(0usize) },
+        tag == .field
+            or tag == .anon_field
+            or tag == .ptr_field
+            or tag
+                == .ptr_anon_field =>
+            Project {
+                base: r.first(),
+                index: r.aux(0usize),
+                variant: if r.op == RawIirOp.PTR_FIELD and r.parts.aux.len == 2u32 { r.aux(1usize) } else { null },
+            },
         tag == .closure => Closure { body: r.first(), captures: r.parts.inputs.tail(), parameters: r.parts.aux },
         tag == .int_binary
             or tag == .float_binary

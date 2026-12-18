@@ -207,7 +207,43 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         id
     }
 
-    fn enqueue(*self, body: *BodyIr<>, inputs: Slice<TypeRef>, env: RuntimeEnvId, .caller: ?*BodyIr<> = null) -> !MonoErr Instance {
+    fn carrier(*self, body: *BodyIr<>, parent: ?Instance, a: RuntimeAtom) -> !MonoErr TermId {
+        var arguments = Slice<TypeRef>.empty();
+        if parent is caller? do {
+            arguments = self.arguments(caller.key).ok_or(MonoErr.InvalidArgument)!;
+        }
+        if a.kind == .rigid_param {
+            return error MonoErr.DanglingEnvironment while a.payload_a != body.owner.*.raw_u32();
+            if parent is caller? do {
+                if a.payload_b < caller.carried.len {
+                    return self.slots.get(caller.carried.start_usize() + a.payload_b.as(usize)).ok_or(MonoErr.DanglingEnvironment)!;
+                }
+                for i in 0usize..fc.pool.env_len(caller.runtime) {
+                    continue while fc.pool.env_atom(caller.runtime, i) != a;
+                    return fc.pool.subst_term(body.env_params_slice()[i].ty.*, arguments).core;
+                }
+                return error MonoErr.DanglingEnvironment;
+            }
+            return body.env_params_slice().get(a.payload_b.as(usize)).ok_or(MonoErr.DanglingEnvironment)!.ty;
+        }
+        let local = body.locals_slice().get(a.payload_a.as(usize)).ok_or(MonoErr.DanglingEnvironment)!;
+        let owner = fc.pool.try_instantiate(local.ty, arguments).unwrap();
+        a.kind match {
+            .field_proj => projection.field_type(fc, owner, a.payload_b).ok_or(MonoErr.DanglingEnvironment)!.core,
+            .local_slot if a.payload_b == 0u32 => owner.core,
+            .local_slot if a.payload_b == 1u32 => fc.pool.alloc_term(RawTermTag.POINTER, owner.core.raw_u32()),
+            _ => error MonoErr.DanglingEnvironment,
+        }
+    }
+
+    fn enqueue(
+        *self,
+        body: *BodyIr<>,
+        inputs: Slice<TypeRef>,
+        env: RuntimeEnvId,
+        .caller: ?*BodyIr<> = null,
+        .parent: ?Instance = null,
+    ) -> !MonoErr Instance {
         let decl = body.owner.*;
         var shape = Shape { decl: decl }
         var args = Vec<TypeRef>.new();
@@ -221,16 +257,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         for i in 0usize..shape.atoms.len() {
             let a = shape.atoms.get(i).unwrap();
             let from = caller.ok_or(MonoErr.DanglingEnvironment)!;
-            var carrier = TermId.TY_UNIT;
-            let locals = from.locals_slice();
-            if a.kind == .rigid_param {
-                let formals = from.env_params_slice();
-                return error MonoErr.DanglingEnvironment while a.payload_b.as(usize) >= formals.len();
-                carrier = formals[a.payload_b.as(usize)].ty.*;
-            } else {
-                return error MonoErr.DanglingEnvironment while a.payload_a.as(usize) >= locals.len();
-                carrier = locals[a.payload_a.as(usize)].ty.core.*;
-            }
+            var carrier = self.carrier(from, parent, a)!;
             if fc.pool.tag_of(carrier) == RawTermTag.LIFT {
                 carrier = TermId.from_raw(fc.pool.data_of(carrier)).ok_or(MonoErr.InvalidArgument)!;
             }

@@ -7,7 +7,7 @@ use exprs.{Expressions, ty}
 use infra_binders.has;
 use input.UnitInput;
 use luna_base.{DeclId, GlobalRuntimeId, SymId}
-use luna_body_ir.{ExprId, LocalIdx, RuntimeDelivery}
+use luna_body_ir.{ExprId, LocalIdx, RawOp, RuntimeDelivery, pack2}
 use luna_fcu.Fcu;
 use luna_hir.{HirNode, HirNodeId}
 use luna_pool.{EnvDeliverySource, InferTermId, RawTermTag, RuntimeAtom, RuntimeEnvId, TermId, TypeRef}
@@ -89,24 +89,44 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let inner = if lifted { TermId.from_raw(fc.pool.data_of(formal)).unwrap() } else { formal }
         if not defaulted {
             let n = self.node(source);
-            if n.name is key? do {
+            let form = self.kind(source);
+            let owner = if form == .refer or form == .projection { self.node(self.child(n, 0usize)!) } else { n }
+            if owner.name is key? do {
                 if self.local(key) is local? do {
                     let info = self.unit.*.body.body.locals_slice()[local.index()].*;
-                    return error ElabErr.InvalidCall while info.is_mutable;
-                    return error ElabErr.TypeMismatch while info.ty.core != formal and info.ty.core != inner;
-                    let atom = self.quote_local(local, info.is_env_param)!;
-                    let delivery: EnvDeliverySource = if info.is_env_param {
+                    return error ElabErr.InvalidCall while info.is_comptime or (info.is_mutable and form != .refer);
+                    let read = self.unit.*.body.local_read(local, .span = owner.span)! {
+                        _ => return error ElabErr.InvalidCall,
+                    }
+                    var atom = self.quote_local(local, info.is_env_param)!;
+                    var delivery: EnvDeliverySource = if info.is_env_param {
                         .from_env_param(atom.payload_b.as(u16))
                     } else {
                         .from_local_value(local.raw_u32())
                     }
+                    let value = form match {
+                        .refer => {
+                            return error ElabErr.InvalidCall while info.is_env_param;
+                            delivery = .from_local_addr(local.raw_u32());
+                            atom.payload_b = 1u32;
+                            let ptr = fc.pool.alloc_term(RawTermTag.POINTER, info.ty.core.raw_u32());
+                            self.emit(n, RawOp.ADDRESS_OF, read.raw_u32().as(u64), TypeRef.with_env(ptr, info.ty.env))
+                        },
+                        .projection => {
+                            let field = self.field(info.ty, n.name.ok_or(ElabErr.InvalidCall)!)!;
+                            let index = field.index.as(u32);
+                            atom = RuntimeAtom { kind: .field_proj, payload_a: local.raw_u32(), payload_b: index }
+                            let op = if field.decl.is_some() { RawOp.FIELD } else { RawOp.ANON_FIELD }
+                            self.emit(n, op, pack2(read.raw_u32(), index), field.t)
+                        },
+                        _ => read,
+                    }
+                    let actual = self.value_type(value);
+                    return error ElabErr.TypeMismatch while actual.core != formal and actual.core != inner;
                     let _ = self.unit.*.body.push_delivery(RuntimeDelivery { target_hole: hole, source: delivery })! {
                         _ => return error ElabErr.InvalidCall,
                     }
-                    let v = self.unit.*.body.local_read(local, .span = n.span)! {
-                        _ => return error ElabErr.InvalidCall,
-                    }
-                    clauses.values.push(v);
+                    clauses.values.push(value);
                     return atom;
                 }
             }
@@ -205,4 +225,23 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
         clauses.env.* = fc.pool.intern_env(atoms.as_slice());
     }
+}
+
+test quote_arguments_accept_address_and_field_delivery {
+    var code = 0u16;
+    let a =
+        expr_tests
+            .program("fn relay() -> u32 where quote .p: lift *u32 = default { 1u32 } fn run(n:u32) -> u32 { relay<.p=n.ref>() }", code.ref)
+            .unwrap();
+    std.panic.assert(expr_tests.contains(a.ref, RawOp.ADDRESS_OF));
+    std.panic.assert(a.deliveries_slice()[0usize].source.* matches .from_local_addr(0u32));
+    let b =
+        expr_tests
+            .program(
+                "struct S { alloc:*u32, } fn relay() -> u32 where quote .p: lift *u32 = default { 1u32 } fn run(s:S) -> u32 { relay<.p=s.alloc>() }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(b.ref, RawOp.FIELD));
+    std.panic.assert(b.deliveries_slice()[0usize].source.* matches .from_local_value(0u32));
 }

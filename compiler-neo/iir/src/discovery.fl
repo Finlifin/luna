@@ -58,6 +58,17 @@ fn from_witness(body: *BodyIr<>, decl: DeclId, w: BodyWitnessRecord) -> !MonoErr
     t
 }
 
+fn local_origin(body: *BodyIr<>, local: luna_body_ir.LocalIdx) -> !MonoErr RuntimeAtom {
+    let info = body.locals_slice().get(local.index()).ok_or(MonoErr.DanglingEnvironment)!;
+    return RuntimeAtom.local_slot(local.raw_u32()) while not info.is_env_param;
+    let params = body.env_params_slice();
+    for j in 0usize..params.len() {
+        continue while params[j].local.* != local;
+        return RuntimeAtom { kind: .rigid_param, payload_a: body.owner.*.raw_u32(), payload_b: params[j].hole_index.*.as(u32) }
+    }
+    error MonoErr.DanglingEnvironment
+}
+
 -- Raw environment arguments are evaluated in caller scope. A frozen
 -- instance also contains global identities, which need no delivery value.
 -- Require both records to agree before projecting through the caller.
@@ -79,17 +90,21 @@ fn actual_env(pool: *SemanticPool<>, body: *BodyIr<>, site: ExprId, env: ExtraSl
         cursor += 1usize;
         return error MonoErr.DanglingEnvironment while id.index() >= site.index() or body.ty_of(id).is_none();
         let view = BodyExprView<.body = body> { id: id }
-        let .local_read(local) = view else { return error MonoErr.DanglingEnvironment; }
-        let info = body.locals_slice().get(local.index()).ok_or(MonoErr.DanglingEnvironment)!;
-        var actual = RuntimeAtom.local_slot(local.raw_u32());
-        if info.is_env_param {
-            let params = body.env_params_slice();
-            for j in 0usize..params.len() {
-                continue while params[j].local.* != local;
-                actual = RuntimeAtom { kind: .rigid_param, payload_a: body.owner.*.raw_u32(), payload_b: params[j].hole_index.*.as(u32) }
-                break;
-            }
-            return error MonoErr.DanglingEnvironment while actual.kind != .rigid_param;
+        let actual = view match {
+            .local_read(local) => local_origin(body, local)!,
+            .memory(.unary { op, value }) if op == luna_body_ir.RawOp.ADDRESS_OF => {
+                let base = BodyExprView<.body = body> { id: value }
+                let .local_read(local) = base else { return error MonoErr.DanglingEnvironment; }
+                let mut = local_origin(body, local)!;
+                return error MonoErr.DanglingEnvironment while mut.kind != .local_slot;
+                RuntimeAtom { kind: .local_slot, payload_a: local.raw_u32(), payload_b: 1u32 }
+            },
+            .aggregate(.field { value, index, ... }) => {
+                let base = BodyExprView<.body = body> { id: value }
+                let .local_read(local) = base else { return error MonoErr.DanglingEnvironment; }
+                RuntimeAtom { kind: .field_proj, payload_a: local.raw_u32(), payload_b: index }
+            },
+            _ => return error MonoErr.DanglingEnvironment,
         }
         return error MonoErr.DanglingEnvironment while expected.is_some() and expected != actual;
         atoms.push(actual);
@@ -150,7 +165,7 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
             return error MonoErr.MissingBody;
         }
         let child = guard.view();
-        let next = self.enqueue(child, args.as_slice(), env, .caller = body)!;
+        let next = self.enqueue(child, args.as_slice(), env, .caller = body, .parent = parent)!;
         out.push(next.physical);
     }
 
