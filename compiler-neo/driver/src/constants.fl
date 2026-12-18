@@ -131,3 +131,24 @@ fn initializers(fc: *Fcu<>, inputs: Slice<UnitInput>, fuel: u64) -> !DriverErr v
     }
     return error DriverErr.CompilationFailed while failed;
 }
+
+test lexical_storage_relocations_follow_siblings_and_respect_scope {
+    let path = std.fmt.format("/tmp/luna-static-members-{}.fl", std.process.id());
+    var engine = engine.DriverEngine<>.new(requests.SessionOptions.default_options());
+    let req = requests.SemanticRequest { path: path.as_str() }
+    let valid =
+        "const STORE: u32 = 7u32; struct A { private const STORE: A = A {} pub const handle: *A = STORE.ref; } struct B { pub const handle: *B = STORE.ref; private const STORE: B = B {} } fn outer() -> u32 { STORE }";
+    engine.set_overlay(req.path, valid).unwrap();
+    let ok = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(ok.exit_code, 0i32);
+    std.panic.assert(ok.diagnostics.is_empty());
+    engine.set_overlay(req.path, "struct Named { private const ONLY_HERE: u32 = 1u32; } fn outside() -> u32 { ONLY_HERE }").unwrap();
+    let outside = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(outside.exit_code, 1i32);
+    std.panic.assert(not outside.diagnostics.is_empty());
+    engine.set_overlay(req.path, "struct Ring { const FIRST: u32 = NEXT; const NEXT: u32 = FIRST; }").unwrap();
+    let cycle = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(cycle.exit_code, 1i32);
+    std.panic.assert_eq(cycle.diagnostics.len(), 1usize);
+    std.panic.assert_eq(cycle.diagnostics[0usize].code.*.number, 5230u16);
+}

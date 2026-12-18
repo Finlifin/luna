@@ -5,7 +5,7 @@
 -}
 use graph.{HirElement, HirNodeId}
 use ir.{HirExprId, HirExprTag, HirPatTag}
-use lower.{Builder, Frame, Local}
+use lower.{Builder, Frame, Local, Storage}
 use luna_base.{ModuleId, SymId}
 use luna_resolve.BindingTarget;
 use luna_syntax.{AstId, AstTag}
@@ -31,6 +31,21 @@ where
         let entry? = self.resolved.*.tree.local(module, name) else { return module; }
         let .module_ref(child) = entry.target else { return module; }
         child
+    }
+
+    -- A container's storage declarations share one lexical scope, including
+    -- forward references. Use the resolver's declaration identity so a read,
+    -- an address and an initializer dependency all name the same storage.
+    fn bind_storage(*self, node: AstId) -> !AllocErr void {
+        let ast = self.ast.*;
+        for i in 0usize..ast.child_count(node) {
+            let child = ast.child(node, i).unwrap();
+            continue while not (ast.tag(child) matches .item_const? or .item_static?);
+            let name? = ast.symbol(child) else { continue; }
+            let token = ast.first_token(child).unwrap();
+            let decl? = self.resolved.*.tree.decl_for_item(file, token) else { continue; }
+            self.storage.try_push(Storage { name: name, decl: decl, local_start: self.locals.len() })!;
+        }
     }
 
     fn bind_parameters(*self, node: AstId) -> !AllocErr bool {
@@ -121,13 +136,27 @@ where
     }
 
     fn reference(*self, frame: Frame, name: SymId) -> !AllocErr Tuple<HirExprTag, u64> {
+        var storage: ?Storage = null;
+        var start = 0usize;
+        var j = self.storage.len();
+        while j > 0usize {
+            j -= 1usize;
+            let entry = self.storage.get(j).unwrap();
+            continue while entry.name != name;
+            storage = entry;
+            start = entry.local_start;
+            break;
+        }
         var i = self.locals.len();
-        while i > 0usize {
+        while i > start {
             i -= 1usize;
             let local = self.locals.get(i).unwrap();
             if local.name == name {
                 return (local.tag, i.as(u64));
             }
+        }
+        if storage is target? do {
+            return (HirExprTag.resolved_def, target.decl.raw_u32().as(u64));
         }
         self.static_name(frame, name, null)
     }
@@ -168,4 +197,24 @@ where
             _ => (HirExprTag.path, name.raw_u32().as(u64)),
         }
     }
+}
+
+test storage_does_not_consume_local_slots_or_capture_parameters {
+    var strings = luna_base.StringPool<>.new();
+    let hir = regression.build("struct Entry { const KEY: u32 = 8u32; fn read(KEY: u32) -> u32 { let value = KEY; value } }", strings.ref);
+    var references = 0usize;
+    for i in 0usize..hir.node_count() {
+        let node = hir.node(HirNodeId.new(i).unwrap()).unwrap();
+        let .expr(expr) = node.element else { continue; }
+        let handle = views.HirExprView<.hir = hir.ref> { id: expr }
+        let .local { kind, slot } = handle else { continue; }
+        if kind == HirExprTag.resolved_param {
+            std.panic.assert_eq(slot, 0u32);
+        } else {
+            std.panic.assert_eq(kind, HirExprTag.resolved_local);
+            std.panic.assert_eq(slot, 1u32);
+        }
+        references += 1usize;
+    }
+    std.panic.assert_eq(references, 2usize);
 }

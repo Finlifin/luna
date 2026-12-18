@@ -76,6 +76,7 @@ where
         stack: Vec<Frame, .A = A, .allocator = allocator>.new(),
         issues: Vec<CompilerDiag<>, .A = A, .allocator = allocator>.new(),
         locals: Vec<Local, .A = A, .allocator = allocator>.new(),
+        storage: Vec<Storage, .A = A, .allocator = allocator>.new(),
         digests: Vec<Digest128, .A = A, .allocator = allocator>.new(),
         origin: 0u32,
     }
@@ -96,6 +97,7 @@ struct Frame {
     next: usize,
     start: usize,
     saved: usize,
+    saved_storage: usize,
     generic: bool,
 }
 
@@ -107,6 +109,16 @@ struct Local {
 }
 
 derive Clone, Copy for Local;
+
+-- Static members do not consume local slots. Remember the lexical boundary
+-- so an inner parameter or let binding can still shadow a storage name.
+struct Storage {
+    name: SymId,
+    decl: DeclId,
+    local_start: usize,
+}
+
+derive Clone, Copy for Storage;
 
 struct Builder
 where
@@ -136,6 +148,7 @@ where
     stack: Vec<Frame, .A = A, .allocator = alloc>,
     issues: Vec<CompilerDiag<>, .A = A, .allocator = alloc>,
     locals: Vec<Local, .A = A, .allocator = alloc>,
+    storage: Vec<Storage, .A = A, .allocator = alloc>,
     digests: Vec<Digest128, .A = A, .allocator = alloc>,
     origin: u32,
 }
@@ -194,6 +207,7 @@ where
         let tag = ast.tag(node).unwrap_or(AstTag.invalid);
         let view = self.view_plan(node);
         let saved = self.locals.len();
+        let saved_storage = self.storage.len();
         var scope = module;
         var decl: ?DeclId = null;
         var generic = inherited;
@@ -211,6 +225,9 @@ where
         }
         if tag == AstTag.expr_take_view and view.is_none() {
             self.complain(node, "unknown take view")!;
+        }
+        if tag matches .item_struct or .item_union or .item_enum or .item_newtype or .item_impl or .item_impl_trait or .item_trait {
+            self.bind_storage(node)!;
         }
         if decl.is_some() or tag == AstTag.expr_lambda or tag == AstTag.expr_ty_fn {
             let polymorphic = self.bind_parameters(node)!;
@@ -230,6 +247,7 @@ where
                     next: 0usize,
                     start: self.pending.len(),
                     saved: saved,
+                    saved_storage: saved_storage,
                     generic: generic,
                 },
             )
@@ -237,6 +255,7 @@ where
 
     fn leave(*self, frame: Frame) -> !AllocErr void {
         self.locals.truncate(frame.saved);
+        self.storage.truncate(frame.saved_storage);
         if frame.tag == AstTag.expr_paren or frame.tag == AstTag.pat_paren {
             return while self.pending.len() == frame.start + 1usize;
         }
