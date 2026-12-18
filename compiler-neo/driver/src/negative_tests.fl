@@ -453,3 +453,27 @@ test inferred_locals_track_actual_borrows_without_importing_formal_paths {
         "fn run(a:*u32, b:*u32) -> &b *u32 { let p = get(b); p }",
     );
 }
+
+test forwarding_reachable_views_keeps_the_carrier_and_checks_external_capture {
+    let pointer =
+        "pub fn helper(x:*u8) {} pub fn borrow(x:*u8) -> &x *u8 { x } "
+        "struct Item {} trait Visit { fn visit(self, x:*u8); } "
+        "impl Visit for Item { fn visit(self, x:*u8) { helper(borrow(x)); } }";
+    repair(
+        7308u16,
+        "pub fn helper(x:*u8) where outcomes connect(x,.external) {} "
+        "pub fn borrow(x:*u8) -> &x *u8 { x } "
+        "struct Item {} trait Visit { fn visit(self, x:*u8); } "
+        "impl Visit for Item { fn visit(self, x:*u8) { helper(borrow(x)); } }",
+        pointer,
+    );
+    repair(
+        7308u16,
+        "pub fn borrow(x:*u8) -> &x *u8 { x } struct Item {} "
+        "trait Visit { fn visit(self, x:*u8, g:fn(*u8)); } "
+        "impl Visit for Item { fn visit(self, x:*u8, g:fn(*u8)) { g(borrow(x)); } }",
+        "pub fn helper(x:str) {} pub fn borrow(x:str) -> &x str { x } "
+        "struct Item {} trait Visit { fn visit(self, x:str); } "
+        "impl Visit for Item { fn visit(self, x:str) { helper(borrow(x)); } }",
+    );
+}

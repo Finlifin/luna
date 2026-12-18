@@ -14,6 +14,20 @@ use passes.VerifyErr;
 use places.{Fact, Place}
 use std.prelude.*;
 
+-- A reachability annotation describes storage origins. Strip only that
+-- wrapper when classifying an argument; retain the original expression
+-- and all its graph edges when relocating a call.
+fn argument_carrier(pool: *luna_pool.SemanticPool<>, core: TermId) -> !VerifyErr TermId {
+    var t = core;
+    for _ in 0usize..128usize {
+        return t while pool.tag_of(t) != RawTermTag.refinement
+            or pool.extra_slice(t).len != 3u32
+            or pool.extra_word(t, 1usize) != TermId.ty_reachability.raw_u32();
+        t = signatures.term(pool, t, 0usize)!;
+    }
+    error VerifyErr.CfgMalformed
+}
+
 impl:origins Analysis {
     fn address(
         *self,
@@ -195,11 +209,10 @@ impl:origins Analysis {
 
         -- A direct pointer is a borrowed formal under the signature
         -- default. By-value aggregates can transport embedded views.
-        let may_escape =
-            unknown_contract
-                or (not receiver
-                    and self.fc.*.pool.tag_of(t.core) != RawTermTag.pointer
-                    and t.core != luna_pool.TermId.ty_str);
+        let pool = self.fc.*.pool;
+        let carrier = argument_carrier(pool, t.core)!;
+        let pointer = pool.tag_of(carrier) == RawTermTag.pointer;
+        let may_escape = unknown_contract or (not receiver and not pointer and carrier != TermId.ty_str);
         let paths = graph.origins(.register(actual), id)!;
 
         for i in 0usize..paths.len() {
@@ -209,11 +222,7 @@ impl:origins Analysis {
             -- The default bound follows the view's capability even when
             -- its origin is still a parameter. Forwarding a read-only
             -- string must not publish a write to the caller's storage.
-            if
-                not observe
-                    and t.core != TermId.ty_str
-                    and (p.root != .constant or self.fc.*.pool.tag_of(t.core) == RawTermTag.pointer)
-            {
+            if not observe and carrier != TermId.ty_str and (p.root != .constant or pointer) {
                 self.output.resources.record(Fact { action: .write, place: p }, id)!;
                 graph.invalidate(p, id, .layout_only = true);
             }
