@@ -19,11 +19,19 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn expr(*self, floor: u8, boundary: ParseBoundary) -> !AllocErr void {
+    fn expr(*self, floor: u8, boundary: ParseBoundary, .control_statement: bool = false) -> !AllocErr void {
         let entered = self.enter()!;
         return while not entered;
         let cp = self.mark();
         self.prefix(boundary)!;
+
+        -- A closed control statement supplies its own separator. A following
+        -- group or collection starts the next statement. Expression contexts
+        -- and unambiguous continuations such as member access keep postfixes.
+        if control_statement and self.prev() == TokenKind.punct_rbrace and (self.peek() matches .punct_lparen or .punct_lbracket) {
+            self.leave();
+            return;
+        }
         while true {
             let op = self.peek();
             let bp = self.precedence(op, boundary);

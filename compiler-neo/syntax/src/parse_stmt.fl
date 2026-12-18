@@ -95,7 +95,9 @@ where
     }
 
     fn assignment(*self, cp: ParseCheckpoint) -> !AllocErr void {
-        self.expr(0u8, .unrestricted)!;
+        let head = if self.peek() == TokenKind.kw_inline { self.ahead(1usize) } else { self.peek() }
+        let control = head matches .kw_if or .kw_for or .kw_while or .kw_when;
+        self.expr(0u8, .unrestricted, .control_statement = control)!;
         let tag = self.peek() match {
             .punct_eq => AstTag.expr_assign,
             .punct_plus_eq or .punct_minus_eq or .punct_star_eq or .punct_slash_eq or .punct_percent_eq => AstTag.expr_assign_op,

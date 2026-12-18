@@ -78,3 +78,15 @@ test reparse_rechecks_the_first_token_after_an_item {
         std.panic.assert_eq(updated.rel_span(id), full.rel_span(id));
     }
 }
+
+test completed_control_statements_do_not_call_the_following_group {
+    let conditional = render("fn f() { if ok { return 0; } (x + y).abs() }");
+    std.panic.assert(not conditional.contains("(expr_call (token \"(\") (expr_if"));
+    std.panic.assert(conditional.contains("(expr_paren (expr_sep_binary"));
+    let loop_body = render("fn f() { while running { step(); } (left, right) }");
+    std.panic.assert(loop_body.contains("(expr_tuple"));
+    let indexed = render("fn f() { inline for item in items { step(); } [a, b] }");
+    std.panic.assert(indexed.contains("(expr_list"));
+    let value = render("fn f() { let y = if ok { f } else { g }(x); }");
+    std.panic.assert(value.contains("(expr_call (token \"(\") (expr_if"));
+}
