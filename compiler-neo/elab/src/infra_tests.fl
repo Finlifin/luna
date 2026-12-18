@@ -885,3 +885,55 @@ test applied_trait_bounds_are_checked_after_impl_substitution {
         }
     }
 }
+
+test impl_disjunctions_keep_both_branches_and_negated_type_predicates {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "trait Marker {} impl Marker for T where T, requires (T == f16 or T == f32 or T == f64) and not Type.predicates.is_error(T) {}",
+            fc.ref.strings,
+        );
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    var builder = ImplIndexBuilder.new();
+    let done = collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected condition diagnostic"),
+    }
+    done.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    let iface = find(fc.ref, input, "Marker");
+    var pt = PerThread<fc.ref>.new(0u8);
+    var unit = UnitElab<>.new(iface);
+    let cases = [TermId.TY_F16, TermId.TY_F32, TermId.TY_F64, TermId.TY_U32];
+    for i in 0usize..cases.len() {
+        let subject = luna_pool.TypeRef.pure_core(cases[i].*);
+        let result =
+            luna_resolution
+                .select_trait_impl(
+                    pt.ref,
+                    subject,
+                    iface,
+                    Slice<luna_pool.TypeRef>.empty(),
+                    .runtime_phase,
+                    unit.ref.overlay,
+                    unit.ref.inf,
+                    unit.ref.ptc,
+                );
+        if i == 3usize {
+            std.panic.assert(result matches .no_matching_impl);
+        } else {
+            std.panic.assert(result matches .selected(_));
+        }
+    }
+}
+
+test shadowed_predicate_namespace_is_not_compiler_evidence {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file = frontend("struct Custom {} trait Marker {} impl Marker for T where T, requires Custom.predicates.is_error(T) {}", fc.ref.strings);
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    var builder = ImplIndexBuilder.new();
+    let result = collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(_) => {},
+    }
+    std.panic.assert(result matches error unit_elab.ElabErr.Unsupported);
+    std.panic.assert_eq(builder.freeze().len(), 0usize);
+}

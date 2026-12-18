@@ -38,21 +38,14 @@ fn from_fact(b: *Binder, fact: HirNodeId, ty: TermId, symbol: ?SymId) -> !ElabEr
     }
     return null while tag != .call or node.children.len != 2u32;
     let op = b.child(fact, 0usize)!;
-    let key? = hir.node(op).unwrap().name else { return null; }
-    let category: NominalKind = fc.strings.get(key).unwrap_or("") match {
-        "is_tuple" => .product,
-        _ => return null,
-    }
-    let group? = hir.child(op, 0usize) else { return null; }
-    let member? = hir.node(group).unwrap().name else { return null; }
-    return null while fc.strings.get(member) != "predicates";
-    let root? = hir.child(group, 0usize) else { return null; }
+    let .test_type(axis)? = type_members.resolve(b, op)! else { return null; }
+    return null while axis != type_members.PRODUCT;
     let subject = b.child(fact, 1usize)!;
     return null while symbol.is_some() and hir.node(subject).unwrap().name != symbol;
     let .expr(argument) = hir.element(subject).unwrap() else { return null; }
     return null while hir.expr_tag(argument) != .resolved_clause_param;
-    return null while b.resolve(root)! != TermId.TY_TYPE or b.resolve(subject)! != ty;
-    Evidence.category(category)
+    return null while b.resolve(subject)! != ty;
+    Evidence.category(.product)
 }
 
 fn evidence(b: *Binder, ty: TermId, symbol: ?SymId) -> !ElabErr ?Evidence {

@@ -65,20 +65,54 @@ fn trait_requirements(b: *Binder, x: TermId, request: HirNodeId, obligations: *V
     }
 }
 
-fn requirements(b: *Binder, id: HirNodeId, obligations: *Vec<ImplRequirement>) -> !ElabErr void {
+-- Adjacent requirements form a conjunction. Each disjunction records
+-- both subtree sizes, so a rejected branch can roll back all of its facts
+-- before trying the other branch in the same candidate transaction.
+fn requirements(b: *Binder, id: HirNodeId, obligations: *Vec<ImplRequirement>, .depth: u32 = 0u32, .negated: bool = false) -> !ElabErr void {
+    return error ElabErr.BudgetExhausted while depth >= 256u32;
     let fc = b.fc.*;
-    let parts = infra_contracts.conjuncts<fc>(b.input.*, id)!;
-    for i in 0usize..parts.len() {
-        let part = parts[i].*;
-        let text = infra_contracts.op<fc>(b.input.*, part);
-        let x = b.resolve(b.child(part, 0usize)!)!;
-        let r = b.child(part, 1usize)!;
-        text match {
-            "==" => obligations.push(.equal(x, b.resolve(r)!)),
-            "!=" => obligations.push(.unequal(x, b.resolve(r)!)),
-            ":-" => trait_requirements(b, x, r, obligations)!,
-            _ => return error ElabErr.Unsupported,
+    let input = b.input.*;
+    let .expr(expr) = input.hir.element(id).unwrap() else { return error ElabErr.InvalidType; }
+    let tag = input.hir.expr_tag(expr).unwrap();
+    let op = infra_contracts.op<fc>(input, id);
+    if tag == .unary and op == "not" {
+        return requirements(b, b.child(id, 0usize)!, obligations, .depth = depth + 1u32, .negated = not negated);
+    }
+    if tag == .call and input.hir.node(id).unwrap().children.len == 2u32 {
+        let head = b.child(id, 0usize)!;
+        let .test_type(axis)? = type_members.resolve(b, head)! else { return error ElabErr.Unsupported; }
+        let x = b.resolve(b.child(id, 1usize)!)!;
+        return error ElabErr.InvalidType while fc.pool.sort(x) != .ty;
+        obligations.push(.test_type(x, axis + negated.select(0x80000000u32, 0u32)));
+        return;
+    }
+    return error ElabErr.Unsupported while tag != .binary;
+    let left = b.child(id, 0usize)!;
+    let right = b.child(id, 1usize)!;
+    if op == "and" or op == "or" {
+        let either = op == "or" != negated;
+        let at = obligations.len();
+        if either {
+            obligations.push(.either(0u32, 0u32));
         }
+        requirements(b, left, obligations, .depth = depth + 1u32, .negated = negated)!;
+        let mid = obligations.len();
+        requirements(b, right, obligations, .depth = depth + 1u32, .negated = negated)!;
+        if either {
+            let n = obligations.len();
+            return error ElabErr.BudgetExhausted while n > u32.MAX.as(usize);
+            obligations.set(at, .either((mid - at - 1usize).as(u32), (n - mid).as(u32)));
+        }
+        return;
+    }
+    let x = b.resolve(left)!;
+    op match {
+        "==" or "!=" => {
+            let y = b.resolve(right)!;
+            obligations.push(if op == "==" != negated { ImplRequirement.equal(x, y) } else { ImplRequirement.unequal(x, y) });
+        },
+        ":-" if not negated => trait_requirements(b, x, right, obligations)!,
+        _ => return error ElabErr.Unsupported,
     }
 }
 

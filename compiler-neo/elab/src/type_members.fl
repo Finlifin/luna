@@ -1,0 +1,85 @@
+{-
+    Resolve compiler-provided members on the canonical Type value.
+    A path spelled Type may refer to a source declaration instead.
+    Match a property only after checking the receiver's identity.
+-}
+use luna_base.SymId;
+use luna_hir.HirNodeId;
+use luna_pool.TermId;
+use sigs.Binder;
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+enum TypeMember {
+    layout(u32),
+    test_type(u32),
+}
+
+derive Clone, Copy, Eq for TypeMember;
+
+const PRODUCT: u32 = 29u32;
+
+fn type_receiver(b: *Binder, root: HirNodeId) -> !ElabErr bool {
+    let input = b.input.*;
+    let .expr(e) = input.hir.element(root).unwrap() else { return false; }
+    if input.resolved(root) is d? do {
+        return b.named(d)! == TermId.TY_TYPE;
+    }
+    return false while not (input.hir.expr_tag(e).unwrap() matches .path or .projection or .ty_self or .resolved_clause_param);
+    b.resolve(root)! == TermId.TY_TYPE
+}
+
+-- Qualifier queries and shape queries use the same axes as reflection.
+fn predicate_axis(s: str) -> ?u32 {
+    s match {
+        "is_optional" => 0u32,
+        "is_error" => 1u32,
+        "is_effect" => 2u32,
+        "is_closure" => 3u32,
+        "is_lift" => 4u32,
+        "is_bool" => 16u32,
+        "is_char" => 17u32,
+        "is_symbol" => 18u32,
+        "is_integer" => 19u32,
+        "is_signed_integer" => 20u32,
+        "is_unsigned_integer" => 21u32,
+        "is_float" => 22u32,
+        "is_struct" => 23u32,
+        "is_enum" => 24u32,
+        "is_newtype" => 25u32,
+        "is_anonymous_record" => 26u32,
+        "is_union" => 27u32,
+        "is_tuple" => PRODUCT,
+        "is_pointer" => 30u32,
+        "is_function" => 31u32,
+        _ => null,
+    }
+}
+
+fn resolve(b: *Binder, head: HirNodeId) -> !ElabErr ?TypeMember {
+    let input = b.input.*;
+    let h = input.hir;
+    let .expr(e) = h.element(head).unwrap() else { return null; }
+    return null while h.expr_tag(e) != .projection;
+    let fc = b.fc.*;
+    let name = h.node(head).unwrap().name.unwrap_or(SymId.EMPTY);
+    let text = fc.strings.get(name).unwrap_or("");
+    let group = b.child(head, 0usize)!;
+    if predicate_axis(text) is op? do {
+        let .expr(tag) = h.element(group).unwrap() else { return null; }
+        return null while h.expr_tag(tag) != .projection;
+        let key? = h.node(group).unwrap().name else { return null; }
+        return null while fc.strings.get(key) != "predicates";
+        return null while not type_receiver(b, b.child(group, 0usize)!)!;
+        return TypeMember.test_type(op);
+    }
+    let op = text match {
+        "size_of" => 0u32,
+        "align_of" => 1u32,
+        "stride_of" => 2u32,
+        "bit_width_of" => 3u32,
+        _ => return null,
+    }
+    return null while not type_receiver(b, group)!;
+    TypeMember.layout(op)
+}

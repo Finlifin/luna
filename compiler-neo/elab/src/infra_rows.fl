@@ -167,20 +167,11 @@ impl:rows Binder {
                         args.push(path);
                     }
                 } else if recv_tag != .resolved_module and not applied and call.children.len == 2u32 {
-                    let selector: ?u32 = fc.strings.get(name).unwrap_or("") match {
-                        "size_of" => 0u32,
-                        "align_of" => 1u32,
-                        "stride_of" => 2u32,
-                        "bit_width_of" => 3u32,
-                        _ => null,
-                    }
-                    if selector is op? do {
-                        if self.resolve(base)! == TermId.TY_TYPE {
-                            let requested = self.resolve(self.child(id, 1usize)!)!;
-                            let result = infra_reflect.layout(fc, requested, op, 0u32).ok_or(ElabErr.InvalidType)!;
-                            return error ElabErr.InvalidType while result > u32.MAX.as(u64);
-                            return fc.pool.alloc_term(RawTermTag.VAL_INT, result.as(u32));
-                        }
+                    if type_members.resolve(self, head)! is .layout(op)? do {
+                        let requested = self.resolve(self.child(id, 1usize)!)!;
+                        let result = infra_reflect.layout(fc, requested, op, 0u32).ok_or(ElabErr.InvalidType)!;
+                        return literals.wide_integer(fc, result.as(u128), false) while result > i32.MAX.as(u64);
+                        return fc.pool.alloc_term(RawTermTag.VAL_INT, result.as(u32));
                     }
                 }
                 if not is_view and recv_tag != .resolved_module {
