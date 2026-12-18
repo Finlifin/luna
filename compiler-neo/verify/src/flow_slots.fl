@@ -89,6 +89,7 @@ fn projected(body: *BodyIr<>, graph: *Cfg, id: ExprId, local: LocalIdx, paths: *
             .memory(.unary { op, value: _ }) if op == RawOp.ADDRESS_OF => event.action = .borrow,
             .memory(.index { value, index: _ }) if at == value => event.action = .borrow,
             .take_view(_) => event.action = .borrow,
+            .call(.dyn_call { receiver, by_value, ... }) if receiver == at and not by_value => event.action = .borrow,
             .call(.simple { callee, ... }) or .call(.general { callee, ... }) if callee == at => event.action = .invoke,
             _ => {},
         }

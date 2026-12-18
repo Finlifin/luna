@@ -152,3 +152,13 @@ test dynamic_view_borrow_cannot_escape_its_stack_frame {
             "trait Reader { fn read(*self) -> u32; } impl Reader for u32 { fn read(*self) -> u32 = self.*; } fn good(x:*u32) -> *dyn Reader = x.dyn(Reader);",
         );
 }
+
+test dynamic_in_place_storage_cannot_escape_its_stack_frame {
+    negative_tests
+        .repair(
+            7306u16,
+            "trait Reader { fn read(*self) -> u32; } impl Reader for u32 { fn read(*self) -> u32 = self.*; } fn bad(x:u32) -> dyn Reader = x.dyn(Reader);",
+            "trait Reader { fn read(*self) -> u32; } impl Reader for u32 { fn read(*self) -> u32 = self.*; } fn good(x:u32) -> u32 = x.dyn(Reader).read();",
+        );
+    native_tests.native("dynamic_storage.fl", 42i32, .fixtures = "compiler-neo/driver/fixtures/wave7");
+}

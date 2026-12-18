@@ -91,7 +91,16 @@ impl:dynamic Writer {
         let m = self.module.*;
         return error LlvmBackendErr.UnsupportedIirOp while c.arguments.len() != 1usize or c.subject.has_runtime_env();
         let arg = u.input(c.arguments, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
-        let data = if c.by_pointer { self.visit(arg)! } else { self.address(arg)! }
+        let data = if c.by_pointer {
+            self.visit(arg)!
+        } else {
+            -- Move the value into this cast's storage, never the source
+            -- variable's address. A later assignment can reuse that variable.
+            let value = self.visit(arg)!;
+            let address = self.result_slot(if value.ty == .unit_type { .integer(8u32) } else { value.ty });
+            self.store(address, value);
+            emit_fn.pointer(address)
+        }
         return error LlvmBackendErr.VerificationFailed while data.ty != .pointer;
         let typed = self.core(id)!;
         let erased = if c.by_pointer { TermId.from_raw(m.pool.*.data_of(typed)).ok_or(LlvmBackendErr.VerificationFailed)! } else { typed }

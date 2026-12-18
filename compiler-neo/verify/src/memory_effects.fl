@@ -316,8 +316,13 @@ impl Analysis {
                 self.effects(graph, handlers, computation, id)!;
             },
             .call(.intrinsic { inputs, ... }) => self.intrinsic(graph, id, inputs)!,
-            .call(.dyn_cast { value, env_args, ... }) => {
+            .call(.dyn_cast { value, env_args, by_pointer, ... }) => {
                 graph.transfer(.register(value), reg, id)!;
+                if not by_pointer {
+                    -- The erased value has an additional address dependency
+                    -- on its in-place storage, including for scalar values.
+                    graph.depend(reg, Place { root: .temporary, ordinal: id.raw_u32() });
+                }
                 self.aggregate(graph, id, env_args, 1usize)!;
             },
             .call(_) or .call_witness(_) => {
@@ -435,7 +440,7 @@ impl Analysis {
             -- An indirect call with no declaration has no such upper bound.
             let unknown_contract = site.callee.is_none();
             for i in 0usize..site.count() {
-                self.opaque_operand(graph, id, site.argument(body, i)!, unknown_contract)!;
+                self.opaque_operand(graph, id, site.argument(body, i)!, unknown_contract, .receiver = site.dynamic and i == 0usize)!;
             }
             for i in 0usize..site.environments.len_usize() {
                 self.opaque_operand(graph, id, extra_expr(body, site.environments, i)!, unknown_contract)!;

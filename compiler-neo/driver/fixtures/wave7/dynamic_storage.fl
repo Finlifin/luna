@@ -1,0 +1,14 @@
+trait Reader {
+    fn read(*self) -> u32;
+}
+
+impl Reader for u32 {
+    fn read(*self) -> u32 = self.*;
+}
+
+fn main() -> u32 {
+    var n = 21u32;
+    let reading = n.dyn(Reader);
+    n = 50u32;
+    reading.read() + reading.read()
+}
