@@ -165,10 +165,47 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         keys
     }
 
+    -- A qualified enum constructor and an associated function share
+    -- projection syntax. Ask the nominal declaration for a variant
+    -- before applying ordinary method lookup. A local shadows a type.
+    fn explicit_variant(*self, n: HirNode) -> !ElabErr ?ExprId {
+        let head = self.child(n, 0usize)!;
+        return null while self.kind(head) != .projection;
+        let member = self.node(head);
+        let origin = self.child(member, 0usize)!;
+        let base = if self.kind(origin) == .nf_call { self.child(self.node(origin), 0usize)! } else { origin }
+        if self.kind(base) != .ty_self {
+            let decl? = self.direct_target(base) else { return null; }
+            let row? = fc.decls.source(decl) else { return null; }
+            return null while row.owner.item_tag != .enum_def and row.owner.item_tag != .typealias_def;
+        }
+        let t = self.local_type(origin)!;
+        let decl? = self.nominal(t.core) else { return null; }
+        let file? = self.input.*.for_decl(decl) else { return null; }
+        let owner = file.owner(decl).ok_or(ElabErr.InvalidDeclaration)!;
+        return null while owner.item_tag != .enum_def;
+        let name = member.name.ok_or(ElabErr.InvalidExpression)!;
+        let _ = self.variant(t, name)! {
+            .InvalidPattern => return null,
+            other => return error other,
+        }
+        self.constructor(n, t, name, n)!
+    }
+
+    fn call_expression(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
+        if self.explicit_variant(n)! is result? do {
+            return result;
+        }
+        self.plain_call(n, want)
+    }
+
     fn product(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
         let head = self.child(n, 0usize)!;
         if self.kind(head) == .symbol {
             return self.constructor(n, want.ok_or(ElabErr.InvalidType)!, self.node(head).name.ok_or(ElabErr.InvalidCall)!, n);
+        }
+        if self.explicit_variant(n)! is result? do {
+            return result;
         }
         let annotation = self.local_type(self.child(n, 0usize)!)!;
         self.record(n, 1usize, annotation)
@@ -341,4 +378,21 @@ test qualified_declaration_is_not_shadowed_by_a_local_with_the_same_leaf {
         expr_tests.program("mod inner { pub fn answer() -> u32 { 42u32 } } fn run() -> u32 { let answer = 1u32; inner.answer() }", code.ref).unwrap();
     std.panic.assert(expr_tests.contains(body.ref, RawOp.FUNCTION));
     std.panic.assert(expr_tests.contains(body.ref, RawOp.CALL_SIMPLE));
+}
+
+test qualified_enum_variants_bind_payloads_without_hiding_associated_calls {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "enum Entry { empty, some(u32), } impl Entry { fn from_id(i:u32) -> Entry {Entry.some(i)} } fn run(v:u32) -> Entry { let a = Entry.some(v); Entry.from_id(v) }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.VARIANT));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.CALL_SIMPLE));
+    std
+        .panic
+        .assert(expr_tests.program("enum Entry {some(u32),} fn run() -> Entry { Entry.some(true) }", code.ref) matches error ElabErr.TypeMismatch);
+    std.panic.assert(expr_tests.program("enum Entry {some(u32),} fn run() -> Entry { Entry.some() }", code.ref) matches error ElabErr.InvalidCall);
 }
