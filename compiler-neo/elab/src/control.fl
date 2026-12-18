@@ -390,7 +390,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         return error ElabErr.TypeMismatch while fc.pool.tag_of(result.core) != RawTermTag.optional;
 
         let value = self.check(self.child(n, 0usize)!, null)!;
-        let subject = self.value_type(value);
+        let subject = self.value_operand(self.value_type(value)).ok_or(ElabErr.InvalidType)!;
         return error ElabErr.TypeMismatch while fc.pool.tag_of(subject.core) != RawTermTag.optional;
 
         let inner = self.operand_type(subject).ok_or(ElabErr.InvalidType)!;
@@ -533,6 +533,28 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let cycle = self.emit(n, RawOp.loop_op, pack2(label.raw_u32(), body.raw_u32()), result);
         self.measured(n, scope.history, cycle)
     }
+}
+
+test reach_qualified_optional_scrutinees_allow_match_and_propagation {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "fn borrow(p:*u32) -> &p ?*u32 { p } fn run(p:*u32) -> u32 { "
+                "borrow(p) match { x? => x.*, null => 0u32, } }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.match_op));
+    let propagated =
+        expr_tests
+            .program(
+                "fn borrow(p:*u32) -> &p ?*u32 { p } fn run(p:*u32) -> ?u32 { "
+                "let x = borrow(p)?; x.* }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(propagated.ref, RawOp.optional_absent));
 }
 
 test optional_propagation_checks_both_carriers_and_extracts_once {

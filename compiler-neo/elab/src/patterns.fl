@@ -677,8 +677,8 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
 
             .err_ok or .err_err => self.error_pattern(n, subject, kind == .err_ok, domains)!,
             .opt_some or .opt_null => {
-                return error ElabErr.InvalidPattern while fc.pool.tag_of(subject.core)
-                    != RawTermTag.optional;
+                let shape = self.value_operand(subject).ok_or(ElabErr.InvalidType)!;
+                return error ElabErr.InvalidPattern while fc.pool.tag_of(shape.core) != RawTermTag.optional;
                 if kind == .opt_null {
                     return self.unit.*.body.push_pattern(RawPatOp.optional_absent, 0u64, .span = n.span);
                 }
@@ -840,8 +840,9 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
     fn match_node(*self, n: HirNode, tag: HirExprTag, want: ?TypeRef) -> !ElabErr ExprId {
         let value = self.check(self.child(n, 0usize)!, null)!;
         let subject = self.value_type(value);
+        let shape = self.value_operand(subject).ok_or(ElabErr.InvalidType)!;
         return error ElabErr.TypeMismatch while tag == .opt_handle
-            and fc.pool.tag_of(subject.core) != RawTermTag.optional;
+            and fc.pool.tag_of(shape.core) != RawTermTag.optional;
         let mark = self.unit.*.slots.len();
         var arms = Vec<MatchArm>.new();
         var domains = Vec<VariantDomain>.new();
