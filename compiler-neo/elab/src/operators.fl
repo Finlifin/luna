@@ -171,7 +171,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     fn assign_address(*self, n: HirNode, tag: HirExprTag) -> !ElabErr ExprId {
         let id = self.child(n, 0usize)!;
         let place = self.node(id);
-        var address = if self.kind(id) == .deref {
+        let address = if self.kind(id) == .deref {
             self.check(self.child(place, 0usize)!, null)!
         } else {
             let item = self.check(id, null)!;
@@ -179,6 +179,11 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             return error ElabErr.InvalidExpression while op != RawOp.FIELD and op != RawOp.ANON_FIELD and op != RawOp.INDEX;
             self.emit(place, RawOp.ADDRESS_OF, item.raw_u32().as(u64), self.pointer_to(self.value_type(item)))
         }
+        self.store_address(n, tag, place, address)
+    }
+
+    fn store_address(*self, n: HirNode, tag: HirExprTag, place: HirNode, source: ExprId) -> !ElabErr ExprId {
+        var address = source;
         let target = self.pointee(self.value_type(address)).ok_or(ElabErr.TypeMismatch)!;
         var steps = Vec<ExprId>.new();
         var prior: ?ExprId = null;
@@ -206,11 +211,15 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                     return self.bit_store(n, access, self.child(operand, 0usize)!);
                 }
             }
-            if self.kind(base) matches .resolved_local or .path or .projection or .deref {
-                if self.bit_vector(self.observe_type(base, null)!) {
-                    return error ElabErr.InvalidExpression while tag == .assign_op;
-                    return self.bit_store(n, access, base);
-                }
+            let carrier = self.observe_type(base, null)!;
+            if self.bit_vector(carrier) {
+                return error ElabErr.InvalidExpression while tag == .assign_op;
+                return self.bit_store(n, access, base);
+            }
+            if self.shape(carrier) matches error .InvalidType {
+                let value = self.check(base, null)!;
+                let address = self.indexing_protocol(access, value, true)!;
+                return self.store_address(n, tag, access, address);
             }
         }
         var root = id;

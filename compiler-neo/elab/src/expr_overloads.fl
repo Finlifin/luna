@@ -48,6 +48,29 @@ fn binary_operation(symbol: str) -> ?Operation {
 }
 
 impl:overloads Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
+    fn indexing_protocol(*self, n: HirNode, base: ExprId, write: bool) -> !ElabErr ExprId {
+        return error ElabErr.InvalidCall while n.children.len != 2u32;
+        let position = self.child(n, 1usize)!;
+        let hint: ?TypeRef = if self.kind(position) == .lit { ty(TermId.TY_USIZE) } else { null }
+        let index = self.check(position, hint)!;
+        let arguments = [self.value_type(index)];
+        if write {
+            if ingest.builtin_trait(fc, self.input.*, "IndexMut") is iface? do {
+                var t = self.value_type(base);
+                while true {
+                    if self.trial_method(t, iface, arguments.as_slice(), false)!.is_some() {
+                        let op = Operation { protocol: "IndexMut", member: "index_mut", rhs: true }
+                        return self.invoke_operator(n, iface, op, base, index, arguments.as_slice());
+                    }
+                    let inner? = self.pointee(t) else { break; }
+                    t = inner;
+                }
+            }
+        }
+        let op = Operation { protocol: "Index", member: "index", rhs: true }
+        self.protocol_operator(n, op, base, index)
+    }
+
     fn protocol_operator(*self, n: HirNode, op: Operation, left: ExprId, right: ?ExprId) -> !ElabErr ExprId {
         let iface = ingest.builtin_trait(fc, self.input.*, op.protocol).ok_or(ElabErr.TypeMismatch)!;
         let arguments = self.operator_parameters(op, right)!;
@@ -141,4 +164,23 @@ test operator_postfix_is_a_regular_comptime_string_argument {
     let body = expr_tests.program(source, code.ref, .builtin_protocols = true).unwrap();
     std.panic.assert(expr_tests.contains(body.ref, RawOp.CALL_TRAIT_WITNESS));
     std.panic.assert(not expr_tests.contains(body.ref, RawOp.INT_SUB));
+}
+
+test indexing_selects_the_mutable_protocol_and_computes_its_address_once {
+    let source =
+        "trait Index where Idx { fn index(*self,i:Idx) -> *u32; } trait IndexMut where Idx { fn index_mut(*self,i:Idx) -> *u32; } struct Table { item:u32, } impl Index<usize> for Table { fn index(*self,i:usize) -> *u32 {self.item} } impl IndexMut<usize> for Table { fn index_mut(*self,i:usize) -> *u32 {self.item} } fn update(x:*Table, i:usize) -> *u32 { x[i] += 1u32; x[i] }";
+    var code = 0u16;
+    let body = expr_tests.program(source, code.ref, .builtin_protocols = true).unwrap();
+    let slots = body.witnesses_slice();
+    std.panic.assert_eq(slots.len(), 2usize);
+    std.panic.assert(slots[0usize].trait_decl.* != slots[1usize].trait_decl.*);
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.WRITE_PTR));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.READ_PTR));
+}
+
+test indexing_writes_require_an_actual_pointer_result {
+    var code = 0u16;
+    let source =
+        "trait Index where Idx { fn index(*self,i:Idx) -> u32; } struct Table {item:u32,} impl Index<usize> for Table {fn index(*self,i:usize) -> u32 {self.item.*} } fn run(x:*Table) { x[0] = 2u32; }";
+    std.panic.assert(expr_tests.program(source, code.ref, .builtin_protocols = true) matches error ElabErr.TypeMismatch);
 }

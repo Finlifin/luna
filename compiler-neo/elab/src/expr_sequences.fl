@@ -191,7 +191,10 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             let index = self.check(self.child(n, 1usize)!, ty(TermId.TY_INTEGER))!;
             return self.emit(n, RawOp.INDEX, pack2(base.raw_u32(), index.raw_u32()), domain);
         }
-        let shape = self.shape(self.value_type(base))!;
+        let shape = self.shape(self.value_type(base))! {
+            .InvalidType => return self.indexing_protocol(n, base, false),
+            err => return error err,
+        }
         let index = self.check(self.child(n, 1usize)!, ty(TermId.TY_USIZE))!;
         let t = if literals.literal_index(self.unit.*.body.body, index) is position? do {
             shape.ref.at(position.as(usize)).ok_or(ElabErr.InvalidExpression)!
