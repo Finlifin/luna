@@ -524,7 +524,7 @@ where
         }
     }
 
-    pub fn recv_async(*self) -> #AsyncCore !RecvErr T {
+    pub fn recv_async(*self) -> #[AsyncCore, AsyncRuntimeOps] !RecvErr T {
         while true {
             self.try_recv() match {
                 item! => return item,
@@ -866,7 +866,7 @@ where
         MpmcReceiver<T, .A = A, .allocator = alloc> { shared_addr: addr }
     }
 
-    pub fn recv_async(*self) -> #AsyncCore !RecvErr T {
+    pub fn recv_async(*self) -> #[AsyncCore, AsyncRuntimeOps] !RecvErr T {
         while true {
             self.try_recv() match {
                 item! => return item,
@@ -1123,7 +1123,7 @@ where
         error RecvErr.Disconnected
     }
 
-    pub fn recv_async(self) -> #AsyncCore !RecvErr T {
+    pub fn recv_async(self) -> #[AsyncCore, AsyncRuntimeOps] !RecvErr T {
         while true {
             self.try_recv() match {
                 v! => return v,
@@ -1456,7 +1456,7 @@ where
         error RecvErr.Disconnected
     }
 
-    pub fn recv_async(*self) -> #AsyncCore !RecvErr T {
+    pub fn recv_async(*self) -> #[AsyncCore, AsyncRuntimeOps] !RecvErr T {
         while true {
             self.try_recv() match {
                 v! => return v,

@@ -419,7 +419,7 @@ where
         unsafe { box_ptr.result.assume_init_read() }
     }
 
-    pub fn wait(self) -> #AsyncCore !TaskErr T {
+    pub fn wait(self) -> #[AsyncCore, AsyncRuntimeOps] !TaskErr T {
         while not self.is_ready() {
             AsyncCore.await_future_raw(self.raw_addr())#.await!;
         }
@@ -503,8 +503,8 @@ where
         self.future
     }
 
-    pub fn join(self) -> #AsyncCore !TaskErr T {
-        self.future.wait()
+    pub fn join(self) -> #[AsyncCore, AsyncRuntimeOps] !TaskErr T {
+        self.future.wait()#
     }
 }
 
@@ -622,21 +622,21 @@ where
         s! => s,
         error err => return error TaskErr.Alloc(err),
     }
-    entry(scope.ref)
+    entry(scope.ref)#
 }
 
-pub fn yield_now() -> #AsyncCore !TaskErr void {
+pub fn yield_now() -> #[AsyncCore, AsyncRuntimeOps] !TaskErr void {
     AsyncCore.yield_now()#.await
 }
 
-pub fn sleep(duration: Duration) -> #AsyncCore ![CancelErr, TaskErr] void {
+pub fn sleep(duration: Duration) -> #[AsyncCore, AsyncRuntimeOps] ![CancelErr, TaskErr] void {
     AsyncCore.sleep_for(duration)#.await
 }
 
 pub fn join_pair(
     left: Future<L, .A = AL, .allocator = alloc_l>,
     right: Future<R, .A = AR, .allocator = alloc_r>,
-) -> #AsyncCore Tuple<!TaskErr L, !TaskErr R>
+) -> #[AsyncCore, AsyncRuntimeOps] Tuple<!TaskErr L, !TaskErr R>
 where
     L: Type,
     R: Type,
@@ -647,8 +647,8 @@ where
     requires AR :- Allocator + Sync,
     quote alloc_r: lift *AR,
 {
-    let l_res = left.wait();
-    let r_res = right.wait();
+    let l_res = left.wait()#;
+    let r_res = right.wait()#;
     (l_res, r_res)
 }
 
@@ -670,7 +670,7 @@ where
 pub fn select_pair(
     left: Future<L, .A = AL, .allocator = alloc_l>,
     right: Future<R, .A = AR, .allocator = alloc_r>,
-) -> #AsyncCore Select2<L, R, .AL = AL, .alloc_l = alloc_l, .AR = AR, .alloc_r = alloc_r>
+) -> #[AsyncCore, AsyncRuntimeOps] Select2<L, R, .AL = AL, .alloc_l = alloc_l, .AR = AR, .alloc_r = alloc_r>
 where
     L: Type,
     R: Type,
@@ -716,7 +716,7 @@ pub fn race_pair(
     scope: *TaskScope<.A = A, .allocator = alloc>,
     left: Future<T, .A = A, .allocator = alloc>,
     right: Future<T, .A = A, .allocator = alloc>,
-) -> #AsyncCore !TaskErr T
+) -> #[AsyncCore, AsyncRuntimeOps] !TaskErr T
 where
     T: Type,
     A: Type,
@@ -724,15 +724,15 @@ where
     quote alloc: lift *A,
 {
     let _ = scope;
-    select_pair(left, right) match {
+    select_pair(left, right)# match {
         .first(res, loser) => {
             loser.cancel();
-            let _ = loser.wait();
+            let _ = loser.wait()#;
             res
         },
         .second(loser, res) => {
             loser.cancel();
-            let _ = loser.wait();
+            let _ = loser.wait()#;
             res
         },
     }
@@ -752,5 +752,5 @@ where
 
     -- HOOK(async lowering): spawn body and `sleep_for(duration)` concurrently on
     -- `scope` and race via `select_pair`, cancelling loser cleanly on expiry.
-    body()
+    body()#
 }
