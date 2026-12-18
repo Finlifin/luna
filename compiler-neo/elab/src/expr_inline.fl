@@ -1,0 +1,72 @@
+{-
+    An inline selector belongs to the evaluator, the selected residual
+    belongs to its surrounding phase. Roll the selector back before checking
+    the branch so temporary locals, calls and witnesses cannot escape.
+-}
+use exprs.{Expressions, ty}
+use luna_body_ir.{ExprId, RawOp}
+use luna_fcu.Fcu;
+use luna_hir.{HirNode, HirNodeId}
+use luna_pool.{TermId, TypeRef}
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
+    fn staged_block(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
+        if self.phase() == .comptime_phase {
+            return self.block(n, .block_expr, want);
+        }
+        let mark = self.unit.*.body.checkpoint();
+        self.staging.* = true;
+        let checked = self.block(n, .block_expr, want);
+        self.staging.* = false;
+        self.fold_call(n, checked!, mark)
+    }
+
+    fn inline_condition(*self, id: HirNodeId) -> !ElabErr bool {
+        let before = self.staging.*;
+        let mark = self.unit.*.body.checkpoint();
+        self.staging.* = true;
+        let checked = self.check(id, ty(TermId.TY_BOOL));
+        self.staging.* = before;
+        let answer = self.fold_term(checked!);
+        self.unit.*.body.rollback(mark);
+        let value = answer!;
+        return true while value == TermId.VAL_TRUE;
+        return false while value == TermId.VAL_FALSE;
+        error ElabErr.TypeMismatch
+    }
+
+    fn inline_control(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
+        let id = self.child(n, 0usize)!;
+        let control = self.node(id);
+        self.kind(id) match {
+            .if_expr => {
+                let yes = self.child(control, 1usize)!;
+                return error ElabErr.InvalidPattern while self.node(yes).element matches .pattern(_);
+                let active = self.inline_condition(self.child(control, 0usize)!)!;
+                if active {
+                    return self.check(yes, want);
+                }
+                if control.children.len == 3u32 {
+                    return self.check(self.child(control, 2usize)!, want);
+                }
+            },
+            .when_expr => {
+                for i in 0usize..control.children.len_usize() {
+                    let arm = self.node(self.child(control, i)!);
+                    if arm.children.len == 1u32 {
+                        return error ElabErr.InvalidControlFlow while i + 1usize != control.children.len_usize();
+                        return self.check(self.child(arm, 0usize)!, want);
+                    }
+                    let active = self.inline_condition(self.child(arm, 0usize)!)!;
+                    if active {
+                        return self.check(self.child(arm, 1usize)!, want);
+                    }
+                }
+            },
+            _ => return error ElabErr.InvalidControlFlow,
+        }
+        self.emit(n, RawOp.UNIT, 0u64, ty(TermId.TY_VOID))
+    }
+}

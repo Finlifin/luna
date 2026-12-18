@@ -46,6 +46,7 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
 
     impl use @cmtt.code;
     impl use @expr_stage.staged;
+    impl use @expr_inline.inline_controls;
     impl use @expr_runtime.runtime;
     impl use @expr_sequences.sequences;
     impl use @expr_type_app.type_app;
@@ -232,7 +233,8 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             .unit_val => self.emit(n, RawOp.UNIT, 0u64, ty(TermId.TY_UNIT)),
             .lit or .lit_conv or .symbol or .null_val => self.literal(n, tag, want)!,
             .resolved_param or .resolved_local or .resolved_clause_param or .resolved_def or .path or .self_value => self.reference(id, n)!,
-            .block_expr or .comptime_block or .unsafe_block => self.block(n, tag, want)!,
+            .comptime_block => self.staged_block(n, want)!,
+            .block_expr or .unsafe_block => self.block(n, tag, want)!,
             .var_stmt or .let_stmt or .const_stmt => self.bind(n, tag)!,
             .assign or .assign_op => self.assign(n, tag)!,
             .if_expr => self.conditional(n, want)!,
@@ -258,7 +260,8 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             .code_quote => self.quote_code(n, false, want)!,
             .code_pat_quote => self.quote_code(n, true, want)!,
             .code_splice => self.splice_code(n)!,
-            .attributed or .inline_control => self.check(self.child(n, n.children.len_usize().saturating_sub(1usize))!, want)!,
+            .inline_control => self.inline_control(n, want)!,
+            .attributed => self.check(self.child(n, n.children.len_usize().saturating_sub(1usize))!, want)!,
             .nf_call => self.type_application(id, n)!,
             .ty_ptr or .ty_fn or .ty_self or .ty_opt or .ty_lift or .ty_err or .ty_eff => {
                 let term = self.type_at(id)!;

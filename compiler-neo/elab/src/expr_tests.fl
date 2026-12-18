@@ -886,3 +886,23 @@ test method_binder_keeps_the_receiver_argument_distinct {
             .unwrap();
     std.panic.assert_eq(b.ref.ty_of(b.root.unwrap()).unwrap().core, TermId.TY_U32);
 }
+
+test inline_selectors_fold_before_checking_the_chosen_residual {
+    var code = 0u16;
+    let a = program("fn f() -> u32 { inline if 2u32 == 2u32 { 42u32 } else { false } }", code.ref).unwrap();
+    std.panic.assert(not contains(a.ref, RawOp.IF));
+    let b = program("fn f() -> u32 { inline when { false => false, true => 42u32, else => false } }", code.ref).unwrap();
+    std.panic.assert(not contains(b.ref, RawOp.IF));
+    std.panic.assert(program("fn f(x: bool) -> u32 { inline if x { 0u32 } else { 1u32 } }", code.ref) matches error _);
+    std.panic.assert(program("fn f() -> u32 { inline if false { 42u32 } else { false } }", code.ref) matches error _);
+}
+
+test staged_block_runs_locals_and_arithmetic_before_freezing_the_residual {
+    var code = 0u16;
+    let body = program("fn f() -> u32 { comptime { let x = 41u32; x + 1u32 } }", code.ref).unwrap();
+    std.panic.assert(contains(body.ref, RawOp.COMPTIME_VALUE));
+    std.panic.assert(not contains(body.ref, RawOp.RESIDUAL_COMPTIME));
+    std.panic.assert(not contains(body.ref, RawOp.LET));
+    std.panic.assert(not contains(body.ref, RawOp.INT_ADD));
+    std.panic.assert(program("fn f(x: u32) -> u32 { comptime { x + 1u32 } }", code.ref) matches error _);
+}

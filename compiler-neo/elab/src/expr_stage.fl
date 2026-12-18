@@ -48,9 +48,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         return error ElabErr.ComptimeFailed while failed;
     }
 
-    fn fold_call(*self, n: HirNode, root: ExprId, mark: luna_body_ir.BodyMark) -> !ElabErr ExprId {
-        let t = self.value_type(root);
-        return error ElabErr.InvalidCall while t.has_runtime_env();
+    fn fold_term(*self, root: ExprId) -> !ElabErr TermId {
         var budget = VmBudget.default_budget();
         let pt = self.pt.*;
         let u = self.unit.*;
@@ -60,9 +58,16 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let answer = host.fold<fc, pt, u, body>(self.input.*, root, events.ref, budget.ref);
         u.budgets.steps.* = budget.max_steps;
         self.record_events(events.ref)!;
-        let term = answer! {
+        answer! {
             _ => return error ElabErr.ComptimeFailed,
         }
+    }
+
+    fn fold_call(*self, n: HirNode, root: ExprId, mark: luna_body_ir.BodyMark) -> !ElabErr ExprId {
+        let t = self.value_type(root);
+        return error ElabErr.InvalidCall while t.has_runtime_env();
+        let term = self.fold_term(root)!;
+        let u = self.unit.*;
 
         -- Discard even unreachable callee rows. Discovery scans the entire
         -- postorder column and must never see a comptime function reference.

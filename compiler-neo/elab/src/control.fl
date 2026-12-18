@@ -46,9 +46,6 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         if tag == .unsafe_block {
             return self.emit(n, RawOp.UNSAFE_SCOPE, block.raw_u32().as(u64), out);
         }
-        if tag == .comptime_block {
-            return self.emit(n, RawOp.RESIDUAL_COMPTIME, block.raw_u32().as(u64), out);
-        }
         block
     }
 
