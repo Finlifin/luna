@@ -4701,6 +4701,76 @@ fn synthesize_drop_glue_unit(
                         SourceRange::DUMMY,
                     );
                     (tag, pay)
+                } else if let Some(niche) = fcu.structural_pattern_enum_niche(inner) {
+                    let mut cur_ptr = unit.push_inst(
+                        IirOp::Local,
+                        0,
+                        TypeRef::from_closed(inner_ptr_ty),
+                        SourceRange::DUMMY,
+                    );
+                    for (&fi, &fty) in niche.field_path.iter().zip(niche.field_types.iter()) {
+                        let fptr_ty = fcu.pool.intern_term(pt.tid, &TermKey::Pointer(fty));
+                        cur_ptr = unit.push_inst(
+                            IirOp::PtrAnonField,
+                            body_ir::pack2(cur_ptr.0, fi),
+                            TypeRef::from_closed(fptr_ty),
+                            SourceRange::DUMMY,
+                        );
+                    }
+                    let loaded = unit.push_inst(
+                        IirOp::ReadPtr,
+                        cur_ptr.0 as u64,
+                        TypeRef::from_closed(niche.leaf_ty),
+                        SourceRange::DUMMY,
+                    );
+                    let bv_ty = fcu.pool.intern_term(
+                        pt.tid,
+                        &TermKey::Primitive(semantic_pool::Primitive::BitVec(niche.bit_width)),
+                    );
+                    let word_count = niche.bit_width.div_ceil(32).clamp(1, 4) as usize;
+                    let all_words = [
+                        niche.sentinel as u32,
+                        (niche.sentinel >> 32) as u32,
+                        (niche.sentinel >> 64) as u32,
+                        (niche.sentinel >> 96) as u32,
+                    ];
+                    let sent_term = fcu.pool.intern_term(
+                        pt.tid,
+                        &TermKey::ValBitVec {
+                            width: niche.bit_width,
+                            words: &all_words[..word_count],
+                        },
+                    );
+                    let sent = unit.push_inst(
+                        IirOp::LitConstTerm,
+                        sent_term.0 as u64,
+                        TypeRef::from_closed(bv_ty),
+                        SourceRange::DUMMY,
+                    );
+                    let is_null = unit.push_inst(
+                        IirOp::BitEq,
+                        body_ir::pack2(loaded.0, sent.0),
+                        TypeRef::from_closed(TermId::BOOL),
+                        SourceRange::DUMMY,
+                    );
+                    let tag = unit.push_inst(
+                        IirOp::Not,
+                        is_null.0 as u64,
+                        TypeRef::from_closed(TermId::BOOL),
+                        SourceRange::DUMMY,
+                    );
+                    let inner_env = if max_runtime_hole_in_term(&fcu.pool, inner, 0).is_some() {
+                        ptr_env
+                    } else {
+                        fcu::RuntimeEnvId::EMPTY
+                    };
+                    let pay = unit.push_inst(
+                        IirOp::Local,
+                        0,
+                        TypeRef::new(inner_ptr_ty, inner_env),
+                        SourceRange::DUMMY,
+                    );
+                    (tag, pay)
                 } else {
                     let tag_ptr_ty = fcu
                         .pool

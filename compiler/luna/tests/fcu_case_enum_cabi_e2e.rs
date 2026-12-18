@@ -645,3 +645,173 @@ fn main() -> i32 {
         assert_eq!(exit, 42, "issue 0382/0383 failed at {opt:?}");
     }
 }
+
+#[test]
+fn issue_0384_wrapped_enum_niche_propagation_and_boundaries() {
+    let src = r#"
+use std.prelude.*;
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum Ticket {
+    empty = 0,
+    at: 0b01 (index: BitVec<30>),
+}
+
+derive Clone, Copy, Eq for Ticket;
+
+struct Domain {}
+
+struct Wrapper where D {
+    raw: Ticket,
+}
+
+derive Clone, Copy, Eq for Wrapper<D> where D;
+
+newtype Key = Ticket;
+
+derive Clone, Copy for Key;
+
+struct Outer {
+    w: Wrapper<Domain>,
+}
+
+struct Pair {
+    tag: u32,
+    key: Key,
+}
+
+derive Clone, Copy for Pair;
+
+struct HoldsOpt {
+    inner: ?Ticket,
+}
+
+derive Clone, Copy for HoldsOpt;
+
+struct DropGuard {
+    ticket: Ticket,
+    counter: *u32,
+}
+
+impl Drop for DropGuard {
+    fn drop(*self) {
+        self.counter.*.* = self.counter.*.* + 1u32;
+    }
+}
+
+const CONST_W_NONE: ?Wrapper<Domain> = null;
+const CONST_W_EMPTY: ?Wrapper<Domain> = Wrapper<Domain> { raw: Ticket.empty };
+
+fn main() -> i32 {
+    -- Direct, struct wrapper, newtype, nested struct, and multi-field struct all reuse Ticket's niche.
+    if Type.size_of(?Ticket) != 4usize {
+        return 1i32;
+    }
+    if Type.size_of(Wrapper<Domain>) != 4usize or Type.size_of(?Wrapper<Domain>) != 4usize {
+        return 2i32;
+    }
+    if Type.size_of(Key) != 4usize or Type.size_of(?Key) != 4usize {
+        return 3i32;
+    }
+    if Type.size_of(Outer) != 4usize or Type.size_of(?Outer) != 4usize {
+        return 4i32;
+    }
+    if Type.size_of(Pair) != 8usize or Type.size_of(?Pair) != 8usize {
+        return 5i32;
+    }
+
+    -- Soundness boundaries: outer absence must stay distinct from inner absence.
+    if Type.size_of(??Wrapper<Domain>) != 8usize {
+        return 6i32;
+    }
+    if Type.size_of(HoldsOpt) != 4usize or Type.size_of(?HoldsOpt) != 8usize {
+        return 7i32;
+    }
+
+    -- Runtime construction, matching, extraction, and equality on ?Wrapper<Domain>.
+    let w_none: ?Wrapper<Domain> = null;
+    let w_empty: ?Wrapper<Domain> = Wrapper<Domain> { raw: Ticket.empty };
+    let w_at: ?Wrapper<Domain> = Wrapper<Domain> { raw: Ticket.at { index: 19 } };
+    if w_none.is_some() or w_empty.is_none() or w_at.is_none() {
+        return 8i32;
+    }
+    if CONST_W_NONE.is_some() or CONST_W_EMPTY.is_none() {
+        return 9i32;
+    }
+    if w_none != CONST_W_NONE or w_empty != CONST_W_EMPTY or w_none == w_empty {
+        return 10i32;
+    }
+    let got_empty = w_empty match {
+        w? => w.raw'bitvec.as(u32),
+        null => 99u32,
+    };
+    let got_at = w_at match {
+        w? => w.raw'bitvec.as(u32),
+        null => 99u32,
+    };
+    if got_empty != 0u32 or got_at != 0x4000_0013u32 {
+        return 11i32;
+    }
+
+    -- Runtime construction and extraction on ?Key and ?Pair.
+    let k_none: ?Key = null;
+    let k_some: ?Key = Key(Ticket.at { index: 7 });
+    if k_none.is_some() or k_some.is_none() {
+        return 12i32;
+    }
+    let p_none: ?Pair = null;
+    let p_some: ?Pair = Pair { tag: 11u32, key: Key(Ticket.empty) };
+    if p_none.is_some() or p_some.is_none() {
+        return 13i32;
+    }
+    let p_tag = p_some match {
+        p? => p.tag,
+        null => 0u32,
+    };
+    if p_tag != 11u32 {
+        return 14i32;
+    }
+
+    -- Outer vs inner absence on ?HoldsOpt and ??Wrapper<Domain>.
+    let h_none: ?HoldsOpt = null;
+    let h_some_null: ?HoldsOpt = HoldsOpt { inner: null };
+    if h_none.is_some() or h_some_null.is_none() {
+        return 15i32;
+    }
+    let inner_absent = h_some_null match {
+        h? => h.inner.is_none(),
+        null => false,
+    };
+    if not inner_absent {
+        return 16i32;
+    }
+
+    -- Drop glue soundness for a Drop-bearing struct with structural pattern-enum niche.
+    if Type.size_of(?DropGuard) != Type.size_of(DropGuard) {
+        return 17i32;
+    }
+    var drops = 0u32;
+    do {
+        let g_none: ?DropGuard = null;
+        let _ = g_none;
+    }
+    if drops != 0u32 {
+        return 18i32;
+    }
+    do {
+        let g_some: ?DropGuard = DropGuard { ticket: Ticket.empty, counter: drops.ref };
+        let _ = g_some;
+    }
+    if drops != 1u32 {
+        return 19i32;
+    }
+    42i32
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let exit = build_and_run_exit_code("0384_wrapped_enum_niche", src, opt);
+        assert_eq!(exit, 42, "issue 0384 failed at {opt:?}");
+    }
+}

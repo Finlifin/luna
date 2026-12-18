@@ -851,8 +851,45 @@ impl<E: UnitExecutor> ComptimeHost for FcuComptimeHost<'_, '_, E> {
     }
 
     fn has_option_case_impl(&mut self, ty: TermId) -> bool {
-        if let TermData::Nominal { decl, .. } = self.pt.fcu.pool.view(ty) {
-            let _ = self.pt.ensure_nominal_header(decl, self.exec);
+        let mut stack: Vec<(TermId, usize)> = vec![(ty, 0)];
+        while let Some((cur, depth)) = stack.pop() {
+            if depth > 16 {
+                continue;
+            }
+            if let TermData::Nominal { decl, args } = self.pt.fcu.pool.view(cur) {
+                let args_vec: Vec<TermId> = args.into_iter().collect();
+                if let Ok(hdr) = self.pt.ensure_nominal_header(decl, self.exec).copied()
+                    && matches!(
+                        hdr.kind,
+                        fcu::DeclKind::Struct
+                            | fcu::DeclKind::SyntheticStruct
+                            | fcu::DeclKind::Newtype
+                    )
+                {
+                    let fws: Vec<TermId> = self
+                        .pt
+                        .fcu
+                        .pool
+                        .extra_slice(hdr.fields)
+                        .chunks_exact(2)
+                        .map(|w| TermId(w[1]))
+                        .collect();
+                    for raw_ft in fws {
+                        let ft = if args_vec.is_empty() {
+                            raw_ft
+                        } else {
+                            semantic_pool::subst_term(
+                                &self.pt.fcu.pool,
+                                self.pt.tid,
+                                raw_ft,
+                                0,
+                                &args_vec,
+                            )
+                        };
+                        stack.push((ft, depth + 1));
+                    }
+                }
+            }
         }
         if let Some(opt_tr) = self.pt.fcu.protocols.option_case_trait {
             self.pt

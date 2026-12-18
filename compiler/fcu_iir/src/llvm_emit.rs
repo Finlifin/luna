@@ -1137,6 +1137,62 @@ fn match_option_case_subject_in_env(
     }
 }
 
+fn subst_term_has_structural_niche(fcu: &Fcu, raw: &SubstTerm, depth: usize) -> bool {
+    if depth > 16 || subst_term_has_unresolved_binder(fcu, raw, 0) {
+        return false;
+    }
+    let resolved = resolve_in_env(fcu, raw.term, &raw.env);
+    let TermData::Nominal { decl, args } = fcu.pool.view(resolved.term) else {
+        return false;
+    };
+    if fcu.pattern_enum_niche_for_decl(decl).is_some() {
+        return true;
+    }
+    let Some(hdr) = fcu.decls.nominals.get(decl.0) else {
+        return false;
+    };
+    if fcu.decls.is_nominal_volatile(decl) {
+        return false;
+    }
+    let child_env: Vec<SubstTerm> = args
+        .into_iter()
+        .map(|a| resolve_in_env(fcu, a, &resolved.env))
+        .collect();
+    match hdr.kind {
+        DeclKind::Newtype => {
+            let words = fcu.pool.extra_slice(hdr.fields);
+            let Some(first) = words.chunks_exact(2).next() else {
+                return false;
+            };
+            let ft = SubstTerm {
+                term: TermId(first[1]),
+                env: child_env,
+            };
+            subst_term_has_structural_niche(fcu, &ft, depth + 1)
+        }
+        DeclKind::Struct | DeclKind::SyntheticStruct => {
+            if hdr.packed_mode == semantic_pool::PackedMode::Bit as u8 {
+                return false;
+            }
+            let words = fcu.pool.extra_slice(hdr.fields);
+            for (fi, chunk) in words.chunks_exact(2).enumerate() {
+                if fcu.decls.is_field_volatile(&fcu.pool, decl, fi as u32) {
+                    continue;
+                }
+                let ft = SubstTerm {
+                    term: TermId(chunk[1]),
+                    env: child_env.clone(),
+                };
+                if subst_term_has_structural_niche(fcu, &ft, depth + 1) {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 /// Environment-aware `OptionCase` niche check for physical type lowering.
 /// Mirrors [`Fcu::has_option_case_impl`] while resolving generic `Bound` parameters
 /// through `env` so fields like `?NonNull<T>` or `?X` inside monomorphized generic
@@ -1154,9 +1210,7 @@ fn has_option_case_in_env(fcu: &Fcu, raw_inner: TermId, env: &[SubstTerm]) -> bo
     if subst_term_has_unresolved_binder(fcu, &resolved, 0) {
         return false;
     }
-    if let TermData::Nominal { decl, .. } = fcu.pool.view(resolved.term)
-        && fcu.pattern_enum_niche_for_decl(decl).is_some()
-    {
+    if subst_term_has_structural_niche(fcu, &resolved, 0) {
         return true;
     }
     let Some(opt_tr) = fcu.protocols.option_case_trait else {
@@ -1926,8 +1980,8 @@ fn extract_const_term_raw_bits(fcu: &Fcu, term: TermId, depth: usize) -> Option<
         }
         TermData::ValBitVec(bv) => {
             let mut val: u128 = 0;
-            for (i, &w) in bv.words.iter().take(2).enumerate() {
-                val |= u128::from(w) << (i * 64);
+            for (i, &w) in bv.words.iter().take(4).enumerate() {
+                val |= u128::from(w) << (i * 32);
             }
             let w = bv.width.min(128);
             let mask = if w == 128 {
@@ -4781,8 +4835,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             }
             TermData::ValBitVec(bv) => {
                 let mut val: u128 = 0;
-                for (i, &w) in bv.words.iter().take(2).enumerate() {
-                    val |= (w as u128) << (i * 64);
+                for (i, &w) in bv.words.iter().take(4).enumerate() {
+                    val |= u128::from(w) << (i * 32);
                 }
                 let bw = bv.width.max(1);
                 Some(self.const_int_u128(target_ty, bw, val))
@@ -4797,8 +4851,14 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 {
                     return match value {
                         None => {
-                            if let Some((bw, sentinel)) = self.fcu.pattern_enum_niche(it) {
-                                Some(self.const_int_u128(target_ty, bw, sentinel))
+                            if let Some(niche) = self.fcu.structural_pattern_enum_niche(it) {
+                                Some(self.emit_structural_niche_null(
+                                    phys,
+                                    target_ty,
+                                    &niche.field_path,
+                                    niche.bit_width,
+                                    niche.sentinel,
+                                ))
                             } else {
                                 Some(self.sink.const_null(target_ty))
                             }
@@ -10290,6 +10350,45 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         })
     }
 
+    fn emit_structural_niche_null(
+        &mut self,
+        phys: &PhysicalLlvmType,
+        target_ty: LlvmTypeId,
+        path: &[u32],
+        bit_width: u32,
+        sentinel: u128,
+    ) -> LlvmValId {
+        let Some((&first, rest)) = path.split_first() else {
+            return self.const_int_u128(target_ty, bit_width, sentinel);
+        };
+        if let PhysicalLlvmType::Struct { fields, packed } = phys
+            && (first as usize) < fields.len()
+        {
+            if bit_width <= 64 {
+                let mut vals = Vec::with_capacity(fields.len());
+                for (i, fp) in fields.iter().enumerate() {
+                    let fty = self.intern_physical_type(fp);
+                    if i == first as usize {
+                        vals.push(self.emit_structural_niche_null(
+                            fp, fty, rest, bit_width, sentinel,
+                        ));
+                    } else {
+                        vals.push(self.sink.const_null(fty));
+                    }
+                }
+                return self.sink.const_struct(target_ty, &vals, *packed);
+            }
+            let fp = &fields[first as usize];
+            let fty = self.intern_physical_type(fp);
+            let inner_v = self.emit_structural_niche_null(fp, fty, rest, bit_width, sentinel);
+            let agg = self.sink.const_null(target_ty);
+            return self
+                .sink
+                .build_insert_value(agg, inner_v, first, "niche_null");
+        }
+        self.sink.const_null(target_ty)
+    }
+
     fn emit_option_case_null(
         &mut self,
         ctx: &mut FnEmitCtx<'_>,
@@ -10314,8 +10413,15 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 .sink
                 .build_call(fid, &[], inner_llvm_ty, "opt_niche_null"));
         }
-        if let Some((bw, sentinel)) = self.fcu.pattern_enum_niche(inner_ty) {
-            return Ok(self.const_int_u128(inner_llvm_ty, bw, sentinel));
+        if let Some(niche) = self.fcu.structural_pattern_enum_niche(inner_ty) {
+            let phys = lower_term_to_physical_type(self.fcu, inner_ty);
+            return Ok(self.emit_structural_niche_null(
+                &phys,
+                inner_llvm_ty,
+                &niche.field_path,
+                niche.bit_width,
+                niche.sentinel,
+            ));
         }
         Ok(self.sink.const_null(inner_llvm_ty))
     }
@@ -10349,11 +10455,18 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 .sink
                 .build_call(fid, &[tmp_slot], i1_ty, "opt_niche_is_some"));
         }
-        if let Some((bw, sentinel)) = self.fcu.pattern_enum_niche(inner_ty) {
-            let null_v = self.const_int_u128(inner_llvm_ty, bw, sentinel);
+        if let Some(niche) = self.fcu.structural_pattern_enum_niche(inner_ty) {
+            let mut cur = scrut_val;
+            for &fi in &niche.field_path {
+                cur = self.sink.build_extract_value(cur, fi, "niche_f");
+            }
+            let leaf_ty = self
+                .sink
+                .define_type(LlvmTypeDesc::Int(niche.bit_width.max(1)));
+            let null_v = self.const_int_u128(leaf_ty, niche.bit_width, niche.sentinel);
             return Ok(self
                 .sink
-                .build_icmp(LlvmCmpPred::Ne, scrut_val, null_v, "pe_opt_is_some"));
+                .build_icmp(LlvmCmpPred::Ne, cur, null_v, "pe_opt_is_some"));
         }
         // Fallback: shouldn't happen once `lower.rs` registers callees.
         Ok(self.sink.const_int(i1_ty, 0, false))
@@ -10926,9 +11039,16 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             TermData::ValOptional { ty: opt_ty, value } => match value {
                 None => {
                     if let TermData::Optional(inner_t) = self.fcu.pool.view(opt_ty)
-                        && let Some((bw, sentinel)) = self.fcu.pattern_enum_niche(inner_t)
+                        && let Some(niche) = self.fcu.structural_pattern_enum_niche(inner_t)
                     {
-                        return Ok(self.const_int_u128(expected_ty, bw, sentinel));
+                        let phys = lower_term_to_physical_type(self.fcu, inner_t);
+                        return Ok(self.emit_structural_niche_null(
+                            &phys,
+                            expected_ty,
+                            &niche.field_path,
+                            niche.bit_width,
+                            niche.sentinel,
+                        ));
                     }
                     Ok(self.sink.const_null(expected_ty))
                 }

@@ -233,6 +233,23 @@ pub struct PatternEnumVariantSpec {
     pub fields: Vec<PatternEnumFieldSpec>,
 }
 
+/// Structural niche located inside a pattern-encoded enum or a non-volatile
+/// `newtype`/`struct` wrapping one.
+///
+/// `field_path` gives the outer-to-inner LLVM struct field indices to reach the
+/// leaf scalar pattern-encoded enum (`field_path` is empty for direct enums and
+/// transparent `newtype` wrappers).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StructuralNiche {
+    pub field_path: smallvec::SmallVec<[u32; 4]>,
+    /// Intermediate concrete field `TermId`s corresponding to each step in `field_path`.
+    /// Empty entries (`TermId::ANY_TYPE`) may appear when queried through an abstract env.
+    pub field_types: smallvec::SmallVec<[TermId; 4]>,
+    pub leaf_ty: TermId,
+    pub bit_width: u32,
+    pub sentinel: u128,
+}
+
 /// Bit-level encoding layout for a pattern-encoded enum (`.base_type` / `.width` / `.dst`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PatternEnumLayout {
@@ -965,6 +982,100 @@ impl Fcu {
         self.pattern_enum_niche_for_decl(decl)
     }
 
+    /// Propagate a non-DST fixed-width pattern-encoded enum niche through transparent
+    /// `newtype` and non-volatile, non-bit-packed `struct` wrappers.
+    ///
+    /// Never propagates through `Optional`, `Union`, `^attrs.packed.bit`, volatile
+    /// wrappers/fields, or custom `OptionCase` impls so outer/inner absence can never collide.
+    pub fn structural_pattern_enum_niche(&self, ty: TermId) -> Option<StructuralNiche> {
+        if term_has_symbolic_binder_shallow(&self.pool, ty, 0) {
+            return None;
+        }
+        self.structural_pattern_enum_niche_in_env(EnvBinding::Closed(ty), 0)
+    }
+
+    fn structural_pattern_enum_niche_in_env(
+        &self,
+        raw_target: EnvBinding<'_>,
+        depth: usize,
+    ) -> Option<StructuralNiche> {
+        if depth > 16 || env_binding_is_symbolic(&self.pool, raw_target, 0) {
+            return None;
+        }
+        let resolved = resolve_env_binding(&self.pool, raw_target);
+        let semantic_pool::TermData::Nominal { decl, args } = self.pool.view(resolved.term())
+        else {
+            return None;
+        };
+        if let Some((bit_width, sentinel)) = self.pattern_enum_niche_for_decl(decl) {
+            return Some(StructuralNiche {
+                field_path: smallvec::SmallVec::new(),
+                field_types: smallvec::SmallVec::new(),
+                leaf_ty: resolved.term(),
+                bit_width,
+                sentinel,
+            });
+        }
+        let hdr = self.decls.nominals.get(decl.0)?;
+        if self.decls.is_nominal_volatile(decl) {
+            return None;
+        }
+        let child_env: smallvec::SmallVec<[EnvBinding<'_>; 4]> = match resolved {
+            EnvBinding::Closed(_) => args.into_iter().map(EnvBinding::Closed).collect(),
+            EnvBinding::InEnv(_, parent_env) => args
+                .into_iter()
+                .map(|a| EnvBinding::InEnv(a, parent_env))
+                .collect(),
+        };
+        let child_binding = |field_ty: TermId| -> EnvBinding<'_> {
+            if child_env.is_empty() {
+                EnvBinding::Closed(field_ty)
+            } else {
+                EnvBinding::InEnv(field_ty, &child_env)
+            }
+        };
+        let resolve_concrete_field = |field_ty: TermId| -> TermId {
+            let b = resolve_env_binding(&self.pool, child_binding(field_ty));
+            match b {
+                EnvBinding::Closed(t) => t,
+                EnvBinding::InEnv(t, _) => t,
+            }
+        };
+        match hdr.kind {
+            crate::decl_table::DeclKind::Newtype => {
+                let words = self.pool.extra_slice(hdr.fields);
+                let first_field = words.chunks_exact(2).next()?;
+                self.structural_pattern_enum_niche_in_env(
+                    child_binding(TermId(first_field[1])),
+                    depth + 1,
+                )
+            }
+            crate::decl_table::DeclKind::Struct | crate::decl_table::DeclKind::SyntheticStruct => {
+                if hdr.packed_mode == semantic_pool::PackedMode::Bit as u8 {
+                    return None;
+                }
+                let words = self.pool.extra_slice(hdr.fields);
+                for (fi, chunk) in words.chunks_exact(2).enumerate() {
+                    if self.decls.is_field_volatile(&self.pool, decl, fi as u32) {
+                        continue;
+                    }
+                    let raw_fty = TermId(chunk[1]);
+                    if let Some(mut inner) = self
+                        .structural_pattern_enum_niche_in_env(child_binding(raw_fty), depth + 1)
+                    {
+                        inner.field_path.insert(0, fi as u32);
+                        inner
+                            .field_types
+                            .insert(0, resolve_concrete_field(raw_fty));
+                        return Some(inner);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
     /// Mirrors [`Self::has_option_case_impl`] while resolving `TermData::Bound` in `raw_inner`
     /// against `env` and verifying all `hdr.clauses` constraints.
     pub fn has_option_case_impl_with_env(&self, raw_inner: TermId, env: &[TermId]) -> bool {
@@ -978,10 +1089,7 @@ impl Fcu {
         if env_binding_is_symbolic(&self.pool, target, 0) {
             return false;
         }
-        if let semantic_pool::TermData::Nominal { decl, .. } =
-            self.pool.view(resolve_env_binding(&self.pool, target).term())
-            && self.pattern_enum_niche_for_decl(decl).is_some()
-        {
+        if self.structural_pattern_enum_niche_in_env(target, 0).is_some() {
             return true;
         }
         let Some(opt_tr) = self.protocols.option_case_trait else {
@@ -1056,13 +1164,13 @@ impl Fcu {
     }
 
     /// Fast query for layout/codegen: returns `true` iff concrete type `ty` implements
-    /// `builtin.OptionCase` or is a non-exhaustive fixed-width pattern enum with an automatic
-    /// unused-encoding niche, authorizing zero-overhead `?ty` niche layout (`size_of(?ty) == size_of(ty)`).
+    /// `builtin.OptionCase` or carries an automatic structural pattern-enum niche,
+    /// authorizing zero-overhead `?ty` niche layout (`size_of(?ty) == size_of(ty)`).
     pub fn has_option_case_impl(&self, ty: TermId) -> bool {
         if term_has_symbolic_binder_shallow(&self.pool, ty, 0) {
             return false;
         }
-        if self.pattern_enum_niche(ty).is_some() {
+        if self.structural_pattern_enum_niche(ty).is_some() {
             return true;
         }
         let Some(opt_tr) = self.protocols.option_case_trait else {

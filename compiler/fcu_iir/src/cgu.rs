@@ -30,7 +30,7 @@ use crate::mono::MonoKey;
 use crate::unit::{IirId, IirInstView, IirUnit};
 
 /// Default compiler codegen ABI version bumped on LLVM lowering ABI changes.
-pub const COMPILER_CODEGEN_ABI_VERSION: u32 = 21;
+pub const COMPILER_CODEGEN_ABI_VERSION: u32 = 22;
 
 /// Optimization tier for CGU codegen & artifact selection.
 #[repr(u8)]
@@ -633,6 +633,16 @@ fn hash_layout_dependencies(
                 }
                 for a in args {
                     worklist.push(a);
+                }
+                if let Some(hdr) = fcu.decls.nominals.get(decl.0)
+                    && matches!(
+                        hdr.kind,
+                        DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype
+                    )
+                {
+                    for chunk in fcu.pool.extra_slice(hdr.fields).chunks_exact(2) {
+                        worklist.push(TermId(chunk[1]));
+                    }
                 }
                 dependencies.push(*memo.entry(ty).or_insert_with(|| {
                     let mut h = Sha256::new();
