@@ -1,0 +1,17 @@
+use std.path.PathBuf;
+
+test path_push_keeps_a_borrowed_absolute_suffix {
+    var path = PathBuf<>.from_str("head/tail");
+    let suffix = path.as_str().slice(4, 9).unwrap();
+    path.push(suffix);
+    std.panic.assert_eq(path.as_str(), "/tail");
+}
+
+test path_push_keeps_a_borrow_across_separator_growth {
+    var path = PathBuf<>.from_str("destination");
+    let part = path.as_str();
+    path.push(part);
+    std.panic.assert_eq(path.as_str(), "destination/destination");
+    path.push("");
+    std.panic.assert_eq(path.as_str(), "destination/destination");
+}

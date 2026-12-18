@@ -204,9 +204,10 @@ where
         null => false,
     }
     if part_abs {
+        -- part may borrow the buffer that clear invalidates.
+        let saved = String<.A = A, .allocator = a>.try_from_str(part)!;
         buf.clear();
-        buf.try_push_str(part)!;
-        return;
+        return buf.try_push_str(saved.as_str());
     }
     let cur_len = buf.len();
     if cur_len > 0 {
@@ -215,7 +216,10 @@ where
             null => 0,
         }
         if last != SLASH {
+            -- Inserting a separator can relocate the borrowed source.
+            let saved = String<.A = A, .allocator = a>.try_from_str(part)!;
             buf.try_push_str("/")!;
+            return buf.try_push_str(saved.as_str());
         }
     }
     buf.try_push_str(part)
