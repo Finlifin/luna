@@ -1,0 +1,61 @@
+use std.collections.Vec;
+use std.io.{BufReader, Cursor}
+use std.prelude.*;
+
+test delimiter_across_two_refills {
+    var src = Vec<u8>.new();
+    src.push(65u8);
+    src.push(66u8);
+    src.push(10u8);
+    src.push(67u8);
+    var reader = BufReader<Cursor>.with_capacity(2usize, Cursor.new(src));
+    var out = Vec<u8>.new();
+    let n = reader.read_until(10u8, out.ref)! {
+        _ => std.panic.panic("read failed"),
+    }
+    std.panic.assert_eq(n, 3usize);
+    std.panic.assert_eq(out.len(), 3usize);
+    std.panic.assert_eq(out[0usize].*, 65u8);
+    std.panic.assert_eq(out[2usize].*, 10u8);
+    let tail = reader.read_until(10u8, out.ref)! {
+        _ => std.panic.panic("read failed"),
+    }
+    std.panic.assert_eq(tail, 1usize);
+    std.panic.assert_eq(out[3usize].*, 67u8);
+}
+
+test read_line_uses_a_disjoint_temporary {
+    var src = Vec<u8>.new();
+    src.push(65u8);
+    src.push(10u8);
+    var reader = BufReader<Cursor>.with_capacity(1usize, Cursor.new(src));
+    var out = String<>.new();
+    let n = reader.read_line(out.ref)! {
+        _ => std.panic.panic("read failed"),
+    }
+    std.panic.assert_eq(n, 2usize);
+    std.panic.assert_eq(out.as_str(), "A\n");
+}
+
+test read_line_appends_with_a_separate_output_allocator {
+    var arena = std.mem.ArenaAllocator<>.new();
+    var src = Vec<u8>.new();
+    src.push(65u8);
+    src.push(10u8);
+    src.push(66u8);
+    var reader = BufReader<Cursor>.with_capacity(1usize, Cursor.new(src));
+    var out = String<.A = std.mem.ArenaAllocator<>, .allocator = arena.ref>.new();
+    let first = reader.read_line(out.ref)! {
+        _ => std.panic.panic("first read failed"),
+    }
+    let last = reader.read_line(out.ref)! {
+        _ => std.panic.panic("last read failed"),
+    }
+    let eof = reader.read_line(out.ref)! {
+        _ => std.panic.panic("EOF failed"),
+    }
+    std.panic.assert_eq(first, 2usize);
+    std.panic.assert_eq(last, 1usize);
+    std.panic.assert_eq(eof, 0usize);
+    std.panic.assert_eq(out.as_str(), "A\nB");
+}
