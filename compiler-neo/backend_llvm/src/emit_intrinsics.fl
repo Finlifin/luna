@@ -29,6 +29,9 @@ impl:intrinsics Writer {
             args.push(self.visit(self.unit.*.input(c.arguments, i).ok_or(LlvmBackendErr.VerificationFailed)!)!);
         }
         return error LlvmBackendErr.VerificationFailed while args.len() != op.arity();
+        if op.family() == "Atomic" {
+            return self.atomic_operation(op, k, c, args.as_slice());
+        }
         if op == .str_byte_length or op == .str_byte or op == .str_slice {
             return self.string_operation(id, op, args.as_slice());
         }

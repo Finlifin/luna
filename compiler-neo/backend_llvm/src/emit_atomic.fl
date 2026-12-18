@@ -1,0 +1,245 @@
+{-
+    LLVM orderings are immediates. Dispatch on already-evaluated order
+    operands, keeping exactly one atomic operation per valid path. Tests
+    of a runtime ordering must never duplicate evaluation of its pointer
+    or value. Invalid pairs trap before accessing the object.
+-}
+use backend.LlvmBackendErr;
+use emit_fn.{Value, Writer}
+use llvm_kit.{Access, Ordering, Rmw}
+use luna_iir.{Call, IntrinsicOperation}
+use std.prelude.*;
+use types.LlvmTypeKind;
+
+fn ordering(tag: u32) -> Ordering {
+    tag match {
+        0u32 => .monotonic,
+        1u32 => .acquire,
+        2u32 => .release,
+        3u32 => .acq_rel,
+        _ => .seq_cst,
+    }
+}
+
+fn legal(op: IntrinsicOperation, success: u32, failure: u32) -> bool {
+    op match {
+        .atomic_load => success == 0u32 or success == 1u32 or success == 4u32,
+        .atomic_store => success == 0u32 or success == 2u32 or success == 4u32,
+        .atomic_compiler_fence or .atomic_fence => success != 0u32,
+        .atomic_cmpxchg
+        or .atomic_cmpxchg_weak =>
+            failure == 0u32 or (failure == 1u32 and (success == 1u32 or success == 3u32 or success == 4u32)) or (failure == 4u32 and success == 4u32),
+        _ => true,
+    }
+}
+
+fn rmw(op: IntrinsicOperation, signed: bool) -> !LlvmBackendErr Rmw {
+    op match {
+        .atomic_swap => .exchange,
+        .atomic_fetch_add => .add,
+        .atomic_fetch_sub => .sub,
+        .atomic_fetch_and => .bit_and,
+        .atomic_fetch_or => .bit_or,
+        .atomic_fetch_xor => .bit_xor,
+        .atomic_fetch_max => if signed { .max } else { .umax },
+        .atomic_fetch_min => if signed { .min } else { .umin },
+        _ => error LlvmBackendErr.UnsupportedIirOp,
+    }
+}
+
+fn storage_kind(k: LlvmTypeKind) -> LlvmTypeKind {
+    if k == .integer(1u32) { .integer(8u32) } else { k }
+}
+
+impl:atomic_intrinsics Writer {
+    fn exchange_if_equal(*self, args: Slice<Value>, success: Ordering, failure: Ordering, weak: bool) -> !LlvmBackendErr Value {
+        let expected = args[1usize].*;
+        return error LlvmBackendErr.VerificationFailed while expected.ty != .pointer;
+        let next = args[2usize].*;
+        let k = storage_kind(next.ty);
+        let desired = self.cast(next, k, false, false)!;
+        let current = self.load(k, expected.id);
+        let pair = self
+            .builder
+            .cmpxchg(self.storage(args[0usize].id.*, k), self.get(current.id), self.get(desired.id), success, failure, .weak = weak)! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+        let observed = self.keep(k, self.builder.extract(pair, 0u32).unwrap());
+        let ok = self.keep(.integer(1u32), self.builder.extract(pair, 1u32).unwrap());
+        let done = self.fresh();
+        let update = self.fresh();
+        self.branch(ok, done, update);
+        self.mark(update);
+        self.store(expected.id, observed);
+        self.jump(done);
+        self.mark(done);
+        ok
+    }
+
+    fn ordered_access(
+        *self,
+        op: IntrinsicOperation,
+        k: LlvmTypeKind,
+        args: Slice<Value>,
+        success: Ordering,
+        failure: Ordering,
+        signed: bool,
+    ) -> !LlvmBackendErr Value {
+        if op == .atomic_fence or op == .atomic_compiler_fence {
+            self.builder.fence(success, .single_thread = op == .atomic_compiler_fence)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            return Value.EMPTY;
+        }
+        let ptr = args[0usize].*;
+        return error LlvmBackendErr.VerificationFailed while ptr.ty != .pointer;
+        if op == .atomic_cmpxchg or op == .atomic_cmpxchg_weak {
+            return self.exchange_if_equal(args, success, failure, op == .atomic_cmpxchg_weak);
+        }
+        if op == .atomic_load {
+            let cell = storage_kind(k);
+            let value = self
+                .builder
+                .load_with(self.storage(ptr.id, cell), Access { order: success, alignment: cell.width(self.module.*.bits()) / 8u32 })! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            return self.cast(self.keep(cell, value), k, false, false);
+        }
+        let input = args[1usize].*;
+        let cell = storage_kind(input.ty);
+        let v = self.cast(input, cell, false, false)!;
+        let address = self.storage(ptr.id, cell);
+        if op == .atomic_store {
+            self.builder.store_with(address, self.get(v.id), Access { order: success, alignment: cell.width(self.module.*.bits()) / 8u32 })! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            return Value.EMPTY;
+        }
+        let old = self.builder.atomic_rmw(rmw(op, signed)!, address, self.get(v.id), success)! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+        self.cast(self.keep(cell, old), k, false, false)
+    }
+
+    fn atomic_operation(*self, op: IntrinsicOperation, k: LlvmTypeKind, c: Call, args: Slice<Value>) -> !LlvmBackendErr Value {
+        let cas = op == .atomic_cmpxchg or op == .atomic_cmpxchg_weak;
+        let order = args[args.len() - cas.select(2usize, 1usize)].*;
+        let fail = args[args.len() - 1usize].*;
+        return error LlvmBackendErr.VerificationFailed while order.ty != .integer(8u32) or fail.ty != order.ty;
+        var signed = false;
+        if op != .atomic_fence and op != .atomic_compiler_fence {
+            let unit = self.unit.*;
+            let m = self.module.*;
+            let pool = m.pool.*;
+            let address = self.core(unit.input(c.arguments, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!)!;
+            return error LlvmBackendErr.VerificationFailed while pool.tag_of(address) != RawTermTag.POINTER;
+            let ty = TermId.from_raw(pool.data_of(address)).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let cell = m.kind(ty)!;
+            return error LlvmBackendErr.VerificationFailed while not (cell matches .integer(_) or .pointer) and not cell.floating();
+            if cas {
+                let expected = self.core(unit.input(c.arguments, 1usize).ok_or(LlvmBackendErr.VerificationFailed)!)!;
+                return error LlvmBackendErr.VerificationFailed while expected != address or k != .integer(1u32);
+            } else {
+                let result = if op == .atomic_store { LlvmTypeKind.unit_type } else { cell }
+                return error LlvmBackendErr.VerificationFailed while result != k;
+            }
+            if op != .atomic_load {
+                let value = self.core(unit.input(c.arguments, cas.select(2usize, 1usize)).ok_or(LlvmBackendErr.VerificationFailed)!)!;
+                return error LlvmBackendErr.VerificationFailed while value != ty;
+            }
+            signed = m.signed(ty);
+        }
+        let slot = self.result_slot(k);
+        let done = self.fresh();
+        for i in 0u32..5u32 {
+            for j in 0u32..cas.select(5u32, 1u32) {
+                continue while not legal(op, i, j);
+                let take = self.fresh();
+                let skip = self.fresh();
+                let selected = self.cmp(.eq, order, self.number(order.ty, i.as(u64)));
+                let condition = if cas {
+                    let appropriate = self.cmp(.eq, fail, self.number(fail.ty, j.as(u64)));
+                    self.math(.bit_and, selected, appropriate)
+                } else {
+                    selected
+                }
+                self.branch(condition, take, skip);
+                self.mark(take);
+                let value = self.ordered_access(op, k, args, ordering(i), ordering(j), signed)!;
+                return error LlvmBackendErr.VerificationFailed while k != value.ty;
+                self.store(slot, value);
+                self.jump(done);
+                self.mark(skip);
+            }
+        }
+        self.trap();
+        self.mark(done);
+        self.load(k, slot)
+    }
+}
+
+use luna_base.{DeclId, Digest256, ItemRelSpan, StringPool}
+use luna_iir.{CodegenDecl, CodegenInfo, CodegenIntrinsic, IirInstId, IirUnit, RawIirOp}
+use luna_pool.{RawTermTag, RuntimeEnvId, SemanticPool, TermId, TypeId, TypeRef}
+
+fn emit_access(u: *IirUnit<>, info: *CodegenInfo, op: IntrinsicOperation, ty: TypeId, args: Slice<IirInstId>) -> IirInstId {
+    let family = DeclId.new(1u32).unwrap();
+    let variant = info.intrinsics.len().as(u32);
+    info.intrinsics.push(CodegenIntrinsic { family: family, variant: variant, operation: op });
+    let packet = [family.raw_u32(), variant, op.code(), 0u32];
+    let data = u.encode(args, packet.as_slice());
+    u.append(RawIirOp.INTRINSIC, data, ty, RuntimeEnvId.EMPTY, ItemRelSpan.direct(1u32, 1u32).unwrap())
+}
+
+test atomic_order_dispatch_preserves_fetch_and_compare_exchange_semantics {
+    let env = RuntimeEnvId.EMPTY;
+    let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
+    var pool = SemanticPool<>.new();
+    let ty = pool.alloc_term(RawTermTag.POINTER, TermId.TY_U32.raw_u32());
+    let ptr_ty = TypeId.from_term(pool.ref, ty).unwrap();
+    let void_ty = TypeId.from_term(pool.ref, TermId.TY_VOID).unwrap();
+    let byte_ty = TypeId.from_term(pool.ref, TermId.TY_U8).unwrap();
+    let cond_ty = TypeId.from_term(pool.ref, TermId.TY_BOOL).unwrap();
+    var strings = StringPool<>.new();
+    for success in 0usize..2usize {
+        var info = CodegenInfo { strings: strings.ref, declarations: Vec<CodegenDecl>.new(), fields: Vec<TermId>.new(), digest: Digest256.ZERO }
+        var u = emit_data.test_unit(pool.ref);
+        let ret = u.return_ty;
+        var address = Vec<IirInstId>.new();
+        var statements = Vec<IirInstId>.new();
+        for j in 0u32..2u32 {
+            u.locals.push(TypeRef.pure_core(TermId.TY_U32));
+            let n = if j == 0u32 { 13u64 } else { (success == 0usize).select(16u64, 17u64) }
+            let value = u.append(RawIirOp.LIT_U64, n, ret, env, span);
+            let local = [j];
+            let values = [value];
+            let packet = u.encode(values.as_slice(), local.as_slice());
+            statements.push(u.append(RawIirOp.LET_LOCAL, packet, void_ty, env, span));
+            let read = u.append(RawIirOp.LOCAL, j.as(u64), ret, env, span);
+            let source = [read];
+            let access = u.encode(source.as_slice(), Slice<u32>.empty());
+            address.push(u.append(RawIirOp.ADDRESS_OF, access, ptr_ty, env, span));
+        }
+        let ptr = address.get(0usize).unwrap();
+        let expected = address.get(1usize).unwrap();
+        let acquire = u.append(RawIirOp.LIT_U64, 1u64, byte_ty, env, span);
+        let seq = u.append(RawIirOp.LIT_U64, 4u64, byte_ty, env, span);
+        let inc = u.append(RawIirOp.LIT_U64, 4u64, ret, env, span);
+        let add = [ptr, inc, seq];
+        statements.push(emit_access(u.ref, info.ref, .atomic_fetch_add, ret, add.as_slice()));
+        let desired = u.append(RawIirOp.LIT_U64, 42u64, ret, env, span);
+        let replace = [ptr, expected, desired, seq, acquire];
+        statements.push(emit_access(u.ref, info.ref, .atomic_cmpxchg, cond_ty, replace.as_slice()));
+        let fence = [seq];
+        statements.push(emit_access(u.ref, info.ref, .atomic_compiler_fence, void_ty, fence.as_slice()));
+        let read = [if success == 0usize { expected } else { ptr }, acquire];
+        statements.push(emit_access(u.ref, info.ref, .atomic_load, ret, read.as_slice()));
+        let yielded = [1u32];
+        let block = u.encode(statements.as_slice(), yielded.as_slice());
+        u.root = u.append(RawIirOp.BLOCK, block, ret, env, span);
+        luna_iir.verify_iir_unit(u.ref, pool.ref)! {
+            _ => std.panic.panic("atomic IIR verification failed"),
+        }
+        emit_data.execute(pool.ref, u, (success == 0usize).select(17i32, 42i32), .info = info.ref);
+    }
+}

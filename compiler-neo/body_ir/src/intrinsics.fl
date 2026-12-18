@@ -49,6 +49,20 @@ pub enum IntrinsicOperation {
     str_byte_length,
     str_byte,
     str_slice,
+    atomic_load,
+    atomic_store,
+    atomic_swap,
+    atomic_cmpxchg,
+    atomic_cmpxchg_weak,
+    atomic_fetch_add,
+    atomic_fetch_sub,
+    atomic_fetch_and,
+    atomic_fetch_or,
+    atomic_fetch_xor,
+    atomic_fetch_max,
+    atomic_fetch_min,
+    atomic_fence,
+    atomic_compiler_fence,
 }
 
 derive Clone, Copy, Eq, Debug for IntrinsicOperation;
@@ -61,7 +75,7 @@ struct Binding {
 
 derive Clone, Copy for Binding;
 
-static BINDINGS: Array<Binding, 42usize> =
+static BINDINGS: Array<Binding, 56usize> =
     [
         Binding { family: "Scalar", member: "ctpop", op: .count_ones },
         Binding { family: "Scalar", member: "ctlz", op: .leading_zeros },
@@ -105,6 +119,20 @@ static BINDINGS: Array<Binding, 42usize> =
         Binding { family: "builtin", member: "str_byte_length", op: .str_byte_length },
         Binding { family: "builtin", member: "str_byte", op: .str_byte },
         Binding { family: "builtin", member: "str_slice", op: .str_slice },
+        Binding { family: "Atomic", member: "load", op: .atomic_load },
+        Binding { family: "Atomic", member: "store", op: .atomic_store },
+        Binding { family: "Atomic", member: "swap", op: .atomic_swap },
+        Binding { family: "Atomic", member: "cmpxchg", op: .atomic_cmpxchg },
+        Binding { family: "Atomic", member: "cmpxchg_weak", op: .atomic_cmpxchg_weak },
+        Binding { family: "Atomic", member: "fetch_add", op: .atomic_fetch_add },
+        Binding { family: "Atomic", member: "fetch_sub", op: .atomic_fetch_sub },
+        Binding { family: "Atomic", member: "fetch_and", op: .atomic_fetch_and },
+        Binding { family: "Atomic", member: "fetch_or", op: .atomic_fetch_or },
+        Binding { family: "Atomic", member: "fetch_xor", op: .atomic_fetch_xor },
+        Binding { family: "Atomic", member: "fetch_max", op: .atomic_fetch_max },
+        Binding { family: "Atomic", member: "fetch_min", op: .atomic_fetch_min },
+        Binding { family: "Atomic", member: "fence", op: .atomic_fence },
+        Binding { family: "Atomic", member: "compiler_fence", op: .atomic_compiler_fence },
     ];
 
 impl IntrinsicOperation {
@@ -116,9 +144,22 @@ impl IntrinsicOperation {
         null
     }
 
+    pub fn family(self) -> str = BINDINGS[self.code().as(usize)].family.*;
+
     pub fn arity(self) -> usize {
         self match {
             .abort => 0usize,
+            .atomic_cmpxchg or .atomic_cmpxchg_weak => 5usize,
+            .atomic_store
+            or .atomic_swap
+            or .atomic_fetch_add
+            or .atomic_fetch_sub
+            or .atomic_fetch_and
+            or .atomic_fetch_or
+            or .atomic_fetch_xor
+            or .atomic_fetch_max
+            or .atomic_fetch_min => 3usize,
+            .atomic_load => 2usize,
             .str_slice or .float_fma or .copy_memory or .move_memory or .fill_memory => 3usize,
             .str_byte
             or .wrapping_add

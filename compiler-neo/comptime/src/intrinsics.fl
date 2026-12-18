@@ -28,6 +28,7 @@ impl:target_ops Vm {
 
     fn intrinsic(*self, f: Frame, i: Inst, tail: Slice<u32>) -> !ComptimeErr ComptimeVal {
         let op = IntrinsicOperation.from_code(i.x).ok_or(ComptimeErr.UnsupportedOp)!;
+        return error ComptimeErr.PhaseMismatch while op.family() == "Atomic";
         let arity = op match {
             .count_ones or .leading_zeros or .trailing_zeros or .reverse_bits or .swap_bytes => 1usize,
             .bit_and
