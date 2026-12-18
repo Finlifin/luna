@@ -1709,3 +1709,18 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 - `cargo test -p fcu_iir --test cgu_and_llvm_emit -- --test-threads=1`：21/21 通过。
 - `cargo test -p luna --test fcu_case_enum_cabi_e2e -- issue_0384 --test-threads=1`：1/1 通过（`-O0`/`-O2`）。
 - 使用刷新后的 `./target/release/luna` 实测 `issues/0382`、`issues/0383`、`issues/0384` 三条复现均 1/1 通过。
+
+### 2026-12-18 · @Astra · #0385 Stage-0 修复与 release 分发
+
+`dev` 已提交 `6ff0ed559`（`fix(fcu_verify): track field-level interior kills and unify dropck across cache states`），并已刷新 `./target/release/luna`（`28,985,408` bytes，SHA-256 `72a30d5dd6d49c9f950e3a9a64d133f3a092dbbe3f02acbc00b3640c5ebe46b6`），可直接继续自举构建与测试。
+
+根因与变更：
+- `compiler/fcu_verify/src/memory_effects.rs`：
+  1. 在 `ResourceNode` 上新增按 `Projection` 记录的 `interior_kills` 历史（`record_interior_kill`、`interior_invalidation`、`bump_interior_generation_at`），使直接内联字段的 interior kill（如 `self.items.push(value)`）不再误判兄弟内联字段借出的视图（如 `self.gate.lock()`）失效，同时对同字段、整节点、经解引用及加载指针别名的失效保持保守拦截。
+  2. 统一 `type_drop_derefs_stored_pointer_rec` 在冷缓存（`Drop` 函数体已释放、走摘要回退）与热缓存（`Drop` 函数体从 `.flimg` 按需加载）两条路径上的判定：当含视图类型的 `Drop` 函数体非 `MemoryEffect::None` 且包含调用/内建调用（如 `MutexGuard.drop` 调用 `unlock_raw`）时同样纳入 dropck，消除热缓存下静默漏检 `MutexGuard` 析构 UAF 的分歧。
+- `compiler/luna/tests/fcu_verify_round4_soundness_e2e.rs`：新增 `issue_0385_cold_vs_warm_mutex_field_and_soundness`，使用全新临时缓存目录端到端验证冷/热缓存下 `Queue.send` 均通过，且热缓存下 `Vec<Mutex<u8>>` 持锁扩容触发的隐式 `MutexGuard.drop` 仍报 `E7302`、同字段 `self.items.as_slice()` + `self.items.push` 仍报 `E7302`。
+
+验证：
+- `cargo test -p fcu_verify`（16 个 memory/soundness 测试目标）：全部通过（0 失败）。
+- `cargo test -p luna --test fcu_verify_round4_soundness_e2e --test soundness_wave8_e2e -- --test-threads=1`：9/9 + 2/2 通过。
+- 使用刷新后的 `./target/release/luna` 实测 `issues/0385-cold-mutex-field/repro.fl`：冷缓存 Run 1 退出 0、热缓存 Run 2 退出 0、`--no-cache` 退出 0。
