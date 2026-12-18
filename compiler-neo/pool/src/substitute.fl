@@ -6,6 +6,20 @@ use std.mem.{AllocErr, Allocator, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 use term_ids.{RawTermTag, RuntimeEnvId, TermId, TypeRef}
 
+-- The third word of a reachability refinement is a path relative
+-- to the callable's own formals. Runtime parameter ordinals in this
+-- path are relocated by the caller's memory analysis. Type arguments
+-- inside a projection recipe still participate in substitution.
+fn reach_path(
+    pool: *SemanticPool<.A = P, .allocator = pa>,
+    owner: TermId,
+    index: usize,
+) -> bool where P :- Allocator, quote pa: lift *P {
+    index == 2usize
+        and pool.tag_of(owner) == RawTermTag.refinement
+        and pool.extra_word(owner, 1usize) == TermId.ty_reachability.raw_u32()
+}
+
 -- A substitution has one binder depth and one alpha map for all inputs,
 -- including the signature and the types of the holes it introduces.
 struct Rewrite where A :- Allocator, quote alloc: lift *A {
@@ -38,6 +52,7 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
         depth: u32,
         .receiver: ?Tuple<DeclId, TypeRef> = null,
         .open_function: bool = false,
+        .path: bool = false,
     ) -> !AllocErr TermId {
         let id = ty.core;
         let tag = pool.tag_of(id);
@@ -67,7 +82,7 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
 
         if (tag matches .bound or .bound_large) {
             let (level, index, sort) = pool.bound_parts(id);
-            return id while args.is_empty() or level < depth;
+            return id while args.is_empty() or level < depth or (path and sort == 2u32);
 
             if level == depth {
                 return id while index.as(usize) >= args.len();
@@ -82,7 +97,7 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
 
         if data_is_term(tag) {
             let sub = TypeRef.with_env(TermId.from_raw(data).unwrap(), ty.env);
-            let inner = self.run(pool, sub, args, depth, .receiver = receiver)!;
+            let inner = self.run(pool, sub, args, depth, .receiver = receiver, .path = path)!;
             return id while inner.raw_u32() == data;
 
             return pool.try_alloc_term(tag, inner.raw_u32());
@@ -106,7 +121,11 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
 
             if fields.step(i, raw) == .term {
                 let sub = TypeRef.with_env(TermId.from_raw(raw).unwrap(), ty.env);
-                w = self.run(pool, sub, args, inner_depth, .receiver = receiver)!.raw_u32();
+                let nested_path = path or reach_path(pool, id, i);
+                w =
+                    self
+                        .run(pool, sub, args, inner_depth, .receiver = receiver, .path = nested_path)!
+                        .raw_u32();
             }
 
             changed = changed or w != raw;
@@ -163,17 +182,18 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
         self.shift_bound(id, amount, 0u32)
     }
 
-    fn shift_bound(*self, id: TermId, amount: u32, depth: u32) -> !AllocErr TermId {
+    fn shift_bound(*self, id: TermId, amount: u32, depth: u32, .path: bool = false) -> !AllocErr TermId {
         return id while amount == 0u32;
         let tag = self.tag_of(id);
         if (tag matches .bound or .bound_large) {
             let (level, index, sort) = self.bound_parts(id);
-            return id while level < depth;
+            return id while level < depth or (path and sort == 2u32);
             let next? = level.checked_add(amount) else { return error AllocErr.OutOfMemory; }
             return self.try_bound(next, index, sort);
         }
         if data_is_term(tag) {
-            let inner = self.shift_bound(TermId.from_raw(self.data_of(id)).unwrap(), amount, depth)!;
+            let inner =
+                self.shift_bound(TermId.from_raw(self.data_of(id)).unwrap(), amount, depth, .path = path)!;
             return self.try_alloc_term(tag, inner.raw_u32());
         }
         let n = self.extra_slice(id).len_usize();
@@ -183,7 +203,16 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
         for i in 0usize..n {
             var word = self.extra_word(id, i).unwrap();
             if self.extra_is_term(id, i) {
-                word = self.shift_bound(TermId.from_raw(word).unwrap(), amount, inner_depth)!.raw_u32();
+                let nested_path = path or reach_path(self, id, i);
+                word =
+                    self
+                        .shift_bound(
+                            TermId.from_raw(word).unwrap(),
+                            amount,
+                            inner_depth,
+                            .path = nested_path,
+                        )!
+                        .raw_u32();
             }
             words.try_push(word)!;
         }

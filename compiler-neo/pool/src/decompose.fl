@@ -16,6 +16,7 @@ struct Pair {
     pattern: TermId,
     value: TermId,
     depth: u32 = 0u32,
+    path: bool = false,
 }
 
 derive Clone, Copy for Pair;
@@ -29,12 +30,13 @@ fn project(
     depth: u32,
     open: bool,
     slots: *Vec<u32, .A = P, .allocator = pa>,
+    .path: bool = false,
 ) -> !AllocErr ?TermId where P :- Allocator, quote pa: lift *P {
     return value while not open and amount == 0u32;
     let tag = pool.tag_of(value);
     if (tag matches .bound or .bound_large) {
         let (level, index, sort) = pool.bound_parts(value);
-        return value while level < depth;
+        return value while level < depth or (path and sort == 2u32);
         return null while level - depth < amount;
 
         if open and level - depth == amount {
@@ -50,7 +52,7 @@ fn project(
     }
     if data_is_term(tag) {
         let child = TermId.from_raw(pool.data_of(value)).unwrap();
-        let lowered? = project(pool, child, amount, depth, open, slots)! else { return null; }
+        let lowered? = project(pool, child, amount, depth, open, slots, .path = path)! else { return null; }
         return value while child == lowered;
 
         return pool.try_alloc_term(tag, lowered.raw_u32())!;
@@ -66,7 +68,10 @@ fn project(
         let raw = pool.extra_word(value, i).unwrap();
         if pool.extra_is_term(value, i) {
             let old = TermId.from_raw(raw).unwrap();
-            let item? = project(pool, old, amount, inner, open, slots)! else { return null; }
+            let nested_path = path or substitute.reach_path(pool, value, i);
+            let item? = project(pool, old, amount, inner, open, slots, .path = nested_path)! else {
+                return null;
+            }
             changed = changed or item != old;
             data.try_push(item.raw_u32())!;
         } else {
@@ -203,6 +208,16 @@ impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocat
             let a = pair.pattern;
             let b = pair.value;
             let tag = pool.tag_of(a);
+            if pair.path {
+                let rhs = pool.tag_of(b);
+                if
+                    ((tag matches .bound or .bound_large) and pool.sort(a) == .runtime_val)
+                        or ((rhs matches .bound or .bound_large) and pool.sort(b) == .runtime_val)
+                {
+                    return false while a != b;
+                    continue;
+                }
+            }
             let left_arg = self.parameter(pool, a, args, pair.depth)!;
             let right_arg = self.parameter(pool, b, other, pair.depth)!;
 
@@ -251,7 +266,7 @@ impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocat
             if data_is_term(tag) {
                 let x = TermId.from_raw(pool.data_of(a)).unwrap();
                 let y = TermId.from_raw(pool.data_of(b)).unwrap();
-                stack.try_push(Pair { pattern: x, value: y, depth: pair.depth })!;
+                stack.try_push(Pair { pattern: x, value: y, depth: pair.depth, path: pair.path })!;
                 continue;
             }
 
@@ -272,6 +287,7 @@ impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocat
                                 pattern: TermId.from_raw(x).unwrap(),
                                 value: TermId.from_raw(y).unwrap(),
                                 depth: depth,
+                                path: pair.path or substitute.reach_path(pool, a, i),
                             },
                         )!;
                 } else {
@@ -309,4 +325,28 @@ test a_projected_signature_does_not_freeze_the_context_it_will_infer {
         _ => std.panic.panic("cannot freeze projected application"),
     }
     std.panic.assert_eq(closed, actual);
+}
+
+test reachability_formals_do_not_alias_type_parameters {
+    var pool = SemanticPool<>.new();
+    var inf = InferenceArena<>.new();
+    let ty = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let resolved = TypeRef.pure_core(TermId.ty_i32);
+    let frozen = inf.try_intern_term(.frozen(resolved)).unwrap();
+    for ordinal in [0u32, 1u32, 2u32] {
+        let input = pool.try_bound(0u32, ordinal, 2u32).unwrap();
+        let component = [input.raw_u32(), 3u32];
+        let path = pool.intern(RawTermTag.runtime_field, 0u32, component.as_slice());
+        let words = [ty.raw_u32(), TermId.ty_reachability.raw_u32(), path.raw_u32()];
+        let output = pool.intern(RawTermTag.refinement, 0u32, words.as_slice());
+        let actual = inf
+            .try_freeze_application(pool.ref, TypeRef.pure_core(output), [frozen].as_slice(), 0u32)! {
+            _ => std.panic.panic("unresolved reachability path"),
+        }
+        std.panic.assert_eq(pool.extra_word(actual.core, 0usize).unwrap(), TermId.ty_i32.raw_u32());
+        std.panic.assert_eq(pool.extra_word(actual.core, 2usize).unwrap(), path.raw_u32());
+        std.panic.assert_eq(pool.subst_term(output, [resolved].as_slice()), actual);
+        let shifted = pool.try_lift_under_binders(output, 1u32).unwrap();
+        std.panic.assert_eq(pool.extra_word(shifted, 2usize).unwrap(), path.raw_u32());
+    }
 }
