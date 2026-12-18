@@ -120,6 +120,21 @@ where
         var acc = Aggregate { owns: not repr.unresolved, unresolved_layout: repr.unresolved }
         for i in 0usize..repr.owned.len() {
             let item = repr.owned.get(i).unwrap();
+
+            -- Enum table slots are variant descriptors. An empty arm owns
+            -- no value. A record packet groups the fields of a single arm
+            -- and carries no independent resource obligations.
+            if repr.kind == .enumeration {
+                continue while item.core == TermId.TY_UNIT;
+                let pool = self.search.unit.*.pool;
+                if pool.tag_of(item.core) == RawTermTag.RECORD {
+                    for j in 0usize..pool.extra_slice(item.core).len_usize() {
+                        continue while not pool.extra_is_term(item.core, j);
+                        acc.include(self.walk(self.child(item, j)!)!);
+                    }
+                    continue;
+                }
+            }
             if repr.unresolved {
                 continue while self.search.unit.*.pool.sort(item.core) != .ty;
                 let field = self.walk(item)!;
@@ -228,4 +243,55 @@ where
         output.* = classifier.declared_linear;
     }
     result
+}
+
+test enum_resource_evidence_checks_payloads_without_inventing_record_obligations {
+    use luna_base.TargetSpec;
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let pool = unit.ref.pool;
+    let table = unit.ref.decls;
+    let choice = table.add();
+    let data = table.add();
+    let owner = table.add();
+    let value = TypeRef.pure_core(pool.alloc_term(RawTermTag.NOMINAL_NULLARY, choice.raw_u32()));
+    let resource = TypeRef.pure_core(pool.alloc_term(RawTermTag.NOMINAL_NULLARY, data.raw_u32()));
+    let wrapper = TypeRef.pure_core(pool.alloc_term(RawTermTag.NOMINAL_NULLARY, owner.raw_u32()));
+    let ptr = pool.alloc_term(RawTermTag.POINTER, TermId.TY_U32.raw_u32());
+    std.panic.assert(table.set_fields(data, [ptr].as_slice()));
+    std.panic.assert(table.set_fields(owner, [value.core].as_slice()));
+    var pt = PerThread<unit.ref>.new(0u8);
+    var overlay = ImplOverlay<>.new();
+    var inf = InferenceArena<>.new();
+    var ptc = PtcSolver<>.new();
+    let copy = DeclId.new(40u32).unwrap();
+    let clone = DeclId.new(41u32).unwrap();
+    let send = DeclId.new(42u32).unwrap();
+    let sync = DeclId.new(43u32).unwrap();
+    let scalar = TypeRef.pure_core(TermId.TY_U32);
+    protocol_tests.bind(overlay.ref, .resource(.copy), copy, scalar);
+    protocol_tests.bind(overlay.ref, .resource(.clone), clone, scalar);
+    protocol_tests.bind(overlay.ref, .resource(.send), send, scalar);
+    protocol_tests.bind(overlay.ref, .resource(.sync), sync, scalar);
+    let mark = overlay.checkpoint();
+    protocol_tests.bind(overlay.ref, .resource(.copy), copy, value);
+    protocol_tests.bind(overlay.ref, .resource(.clone), clone, value);
+    protocol_tests.bind(overlay.ref, .resource(.copy), copy, wrapper);
+    protocol_tests.bind(overlay.ref, .resource(.clone), clone, wrapper);
+    std.panic.assert(table.set_fields(choice, [TermId.TY_UNIT].as_slice(), .kind = .enumeration));
+    let empty = classify_resource_traits(pt.ref, wrapper, overlay.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(empty.is_copy and empty.is_send and empty.is_sync and not empty.needs_drop);
+    let pair = pool.intern(RawTermTag.RECORD, 0u32, [2u32, 0u32, scalar.core.raw_u32(), 0u32, scalar.core.raw_u32()].as_slice());
+    std.panic.assert(table.set_fields(choice, [TermId.TY_UNIT, pair, scalar.core].as_slice(), .kind = .enumeration));
+    let valid = classify_resource_traits(pt.ref, wrapper, overlay.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(valid.is_copy and valid.is_send and valid.is_sync and not valid.needs_drop);
+    let mixed = pool.intern(RawTermTag.RECORD, 0u32, [2u32, 0u32, scalar.core.raw_u32(), 0u32, resource.core.raw_u32()].as_slice());
+    std.panic.assert(table.set_fields(choice, [TermId.TY_UNIT, mixed].as_slice(), .kind = .enumeration));
+    std.panic.assert(classify_resource_traits(pt.ref, wrapper, overlay.ref, inf.ref, ptc.ref) matches error ResourceErr.InvalidCopy);
+    overlay.rollback(mark);
+    protocol_tests.bind(overlay.ref, .resource(.drop), DeclId.new(44u32).unwrap(), resource);
+    var drops = Vec<TypeRef>.new();
+    let affine = classify_resource_traits(pt.ref, wrapper, overlay.ref, inf.ref, ptc.ref, .custom_drops = drops.ref).unwrap();
+    std.panic.assert(not affine.is_copy and not affine.is_send and not affine.is_sync and affine.needs_drop);
+    std.panic.assert_eq(drops.len(), 1usize);
+    std.panic.assert_eq(drops.get(0usize), resource);
 }
