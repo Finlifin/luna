@@ -13,6 +13,7 @@ struct Members {
     fields: Vec<TypeRef>,
     repeat: ?usize = null,
     variant: bool = false,
+    deferred: bool = false,
 }
 
 impl Members {
@@ -101,6 +102,11 @@ impl Members {
                     .val_int_big
                         if p.extra_word(count, 0usize)
                             == 1u32 => p.extra_word(count, 1usize).ok_or(VerifyErr.MissingWitness)!,
+                    -- Keep one ownership slot while the count is a formal value.
+                    -- Actual element locations are materialized at instantiation.
+                    .bound or .bound_large or .rigid_value or .comptime_call
+                        if p.sort(count)
+                            == .comptime_val => return Self { fields: Vec<TypeRef>.new(), deferred: true },
                     _ => return error VerifyErr.MissingWitness,
                 }
 

@@ -764,6 +764,50 @@ test instantiated_drop_uses_overlay_and_records_concrete_method {
         return;
     }
     std.panic.assert_eq(info.witness, destructor);
+
+    -- The same obligation can become a product containing an array
+    -- of concrete destructors. Each physical action needs its own edge.
+    let list = fc.decls.add();
+    let packet = fc.decls.add();
+    std.panic.assert(fc.decls.set_fields(list, Slice<TermId>.empty(), .kind = .array));
+    let dimensions = [subject, fc.pool.alloc_term(RawTermTag.val_int, 2u32)];
+    let array = fc.pool.application(RawTermTag.normal_form_type, list, dimensions.as_slice());
+    std.panic.assert(fc.decls.set_fields(packet, [TermId.ty_u32, array].as_slice()));
+    let record = fc.pool.alloc_term(RawTermTag.nominal_nullary, packet.raw_u32());
+    let nested = [TypeRef.pure_core(record)];
+    let concrete =
+        lower_body(
+            fc.ref,
+            body.ref,
+            summary.ref,
+            words.as_slice(),
+            logical(owner),
+            physical(owner),
+            nested.as_slice(),
+            .overlay = overlay.ref,
+        )
+            .unwrap();
+    let result = IirInstView<.unit = concrete.ref> { id: concrete.root.unwrap() }
+    let .cleanup_scope(batch) = result else {
+        std.panic.assert(false);
+        return;
+    }
+    std.panic.assert_eq(batch.drops.len(), 2usize);
+    std.panic.assert_eq(concrete.instance_drops.len(), 2usize);
+    for i in 0usize..2usize {
+        let id = concrete.input(batch.drops, i).unwrap();
+        let action = IirInstView<.unit = concrete.ref> { id: id }
+        let .drop_call(site) = action else {
+            std.panic.assert(false);
+            return;
+        }
+        std.panic.assert_eq(site.witness, destructor);
+        std.panic.assert_eq(site.path.len, 2u32);
+        let start = site.path.start_usize();
+        std.panic.assert_eq(concrete.extra_slice().get(start), 1u32);
+        std.panic.assert_eq(concrete.extra_slice().get(start + 1usize), 1u32 - i.as(u32));
+        std.panic.assert_eq(concrete.instance_drops.get(i).unwrap().instruction, id);
+    }
 }
 
 test call_targets_follow_emitted_instructions_across_reordering {

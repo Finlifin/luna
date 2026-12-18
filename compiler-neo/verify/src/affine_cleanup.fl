@@ -48,6 +48,7 @@ struct Slot {
     drop: bool,
     witness: ?WitnessIdx = null,
     dynamic: bool = false,
+    deferred: bool = false,
     observational: bool = false,
     retained: State = State.absent,
     param: bool,
@@ -304,6 +305,13 @@ impl Machine {
         while self.work.pop() is i? do {
             let id = ExprId.new(i.as(u32)).unwrap();
             let event = self.event(program, i, slot);
+            if slot.deferred and event.local == slot.local and event.path.len > slot.path.len {
+                let projected = program.for_local(i, slot.local);
+                return error VerifyErr
+                    .MissingCleanup(
+                        OwnershipIssue { id: id, local: slot.local },
+                    ) while event.action != .none and (projected.action matches .move or .install);
+            }
             let outgoing = slot.apply(id, event, self.states[i].*);
 
             -- Whole-owner moves suppress the destructor. A partial move
@@ -526,6 +534,7 @@ fn holds_operands(body: *BodyIr<>, parent: ExprId) -> bool {
 struct Classification {
     traits: ResourceTraits,
     declared_linear: bool,
+    has_destructor: bool,
 }
 
 derive Clone, Copy for Classification;
@@ -547,6 +556,7 @@ impl Evidence {
             return prior;
         }
         var declared = false;
+        var custom = Vec<TypeRef>.new();
         let traits = classify_resource_traits(
             pt,
             ty,
@@ -554,10 +564,15 @@ impl Evidence {
             self.inf,
             self.ptc,
             .declared_linear = declared.ref,
+            .custom_drops = custom.ref,
         )! {
             _ => return error VerifyErr.MissingWitness,
         }
-        let r = Classification { traits: traits, declared_linear: declared }
+        let r = Classification {
+            traits: traits,
+            declared_linear: declared,
+            has_destructor: not custom.is_empty(),
+        }
         let _ = self.known.insert(ty, r);
         r
     }
@@ -588,6 +603,7 @@ struct Piece {
     field: u16,
     variant: bool,
     leaf: bool,
+    deferred: bool,
     start: usize = 0usize,
     end: usize = 0usize,
     witness: ?WitnessIdx = null,
@@ -629,6 +645,10 @@ impl Shape {
         while pending.pop() is next? do {
             let info = evidence.get(pt, overlay, next.ty)!;
             let members = owned.Members.of(fc, next.ty)!;
+
+            -- An unresolved array can use one conservative open obligation.
+            -- Never erase an already-known destructor and its contract.
+            return error VerifyErr.MissingWitness while members.deferred and info.has_destructor;
             let first = result.stack.len();
 
             if next.parent is p? do {
@@ -656,13 +676,17 @@ impl Shape {
                         field: next.field,
                         variant: next.variant,
                         leaf: members.len() == 0usize,
+                        deferred: members.deferred,
                     },
                 );
             continue while info.traits.is_copy;
             continue while members.repeat.is_some()
                 and not info.traits.is_linear
                 and not info.traits.needs_drop;
-            return error VerifyErr.CfgMalformed while members.len() > u16.MAX.as(usize) + 1usize;
+
+            -- Bound the entire expansion, including nested products of counts.
+            return error VerifyErr.CfgMalformed while members.len() > u16.MAX.as(usize) + 1usize
+                or pending.len() + result.nodes.len() + members.len() > 262144usize;
 
             for i in 0usize..members.len() {
                 pending
@@ -701,8 +725,47 @@ impl Shape {
             return false while item.field.as(usize) >= node.children;
             node = pattern_tree.Node.read(body, node.child(body, item.field.as(usize))!)!;
         }
+        return error VerifyErr.MissingWitness while self.nodes[index].deferred.*
+            and node.local.is_none()
+            and node.children != 0usize;
         node.op == RawPatOp.wild
     }
+}
+
+-- A certificate records one obligation for a value whose storage was open.
+-- Specialization uses exactly the verifier's traversal, including variant
+-- guards, reverse field order and the destructor before owned descendants.
+pub struct ConcreteDrop {
+    pub ty: TypeRef,
+    pub path: ExtraSlice,
+    pub custom: bool,
+}
+
+derive Clone, Copy for ConcreteDrop;
+
+pub struct ConcreteCleanup {
+    pub paths: Vec<u32>,
+    pub steps: Vec<ConcreteDrop>,
+}
+
+pub fn concrete_cleanup(
+    pt: *PerThread<fc>,
+    overlay: *ImplOverlay<>,
+    ty: TypeRef,
+) -> !VerifyErr ConcreteCleanup where quote fc: *Fcu {
+    let tree = Shape.expand(pt, overlay, ty, 0usize)!;
+    var steps = Vec<ConcreteDrop>.new();
+    for i in 0usize..tree.nodes.len() {
+        let piece = tree.nodes.get(i).unwrap();
+        return error VerifyErr.MissingWitness while piece.deferred or piece.info.traits.is_linear;
+        continue while not piece.drops();
+        let custom = piece.info.traits.has_custom_drop;
+        let tag = fc.pool.tag_of(piece.ty.core);
+        return error VerifyErr.MissingWitness while not custom
+            and not (tag matches .trait_object or .trait_object_nullary);
+        steps.push(ConcreteDrop { ty: piece.ty, path: piece.path, custom: custom });
+    }
+    ConcreteCleanup { paths: tree.stack, steps: steps }
 }
 
 fn discarded(body: *BodyIr<>, graph: *Cfg, id: ExprId) -> bool {
@@ -917,6 +980,7 @@ fn check_locals(
                     },
                     dynamic: (tag matches .trait_object or .trait_object_nullary),
                     drop: part.drops(),
+                    deferred: part.deferred,
                     witness: part.witness,
                 }
 

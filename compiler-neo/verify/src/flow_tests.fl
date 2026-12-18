@@ -828,3 +828,46 @@ test uninitialized_read_is_distinct_from_borrow_after_move {
         std.panic.assert(ok);
     }
 }
+
+test symbolic_array_cleanup_keeps_the_whole_responsibility {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let list = fc.decls.add();
+    let owner = fc.decls.add();
+    std.panic.assert(fc.decls.set_fields(list, Slice<TermId>.empty(), .kind = .array));
+    let element = fc.pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let count = fc.pool.try_bound(0u32, 1u32, 1u32).unwrap();
+    var pt = PerThread<unit.ref>.new(0u8);
+    var ov = ImplOverlay<>.new();
+    for i in 0u32..4u32 {
+        let ty = if i == 3u32 { TermId.ty_u32 } else { element }
+        let size = if i == 2u32 { TermId.ty_bool } else { count }
+        let dims = [ty, size];
+        let array = typed(fc.pool.application(RawTermTag.normal_form_type, list, dims.as_slice()));
+        var b = BodyIrBuilder<>.new(owner);
+        let slot = b.push_local(param(array)).unwrap();
+        let root = if i == 1u32 {
+            let x = b.local_read(slot).unwrap();
+            let y = b.local_read(slot).unwrap();
+            b.block([x].as_slice(), y, array).unwrap()
+        } else {
+            b.push_expr(RawOp.unit, 0u64, typed(TermId.ty_unit))
+        }
+        let body = b.finish(root).unwrap();
+        let cfg = build_cfg(body.ref).unwrap();
+        let plan = verify_affine_cleanup(pt.ref, body.ref, cfg.ref, ov.ref);
+        if i == 1u32 {
+            std.panic.assert(plan matches error VerifyErr.UseAfterMove(_));
+        } else if i == 2u32 {
+            std.panic.assert(plan matches error VerifyErr.MissingWitness);
+        } else {
+            let checks = plan.unwrap();
+            if i == 0u32 {
+                std.panic.assert_eq(checks.sites.len(), 1usize);
+                std.panic.assert_eq(checks.sites.get(0usize).unwrap().kind, CleanupKind.drop_local(slot));
+            } else {
+                std.panic.assert(checks.sites.is_empty());
+            }
+        }
+    }
+}

@@ -9,7 +9,7 @@ use luna_base.{DeclId, ExtraSlice, SymId}
 use luna_body_ir.{BodyIrBuilder, InstanceArgs, LocalMeta, RuntimeDelivery}
 use luna_fcu.{Fcu, PerThread}
 use luna_pool.{InferenceArena, RawTermTag, TermId, TypeRef}
-use luna_resolution.{ImplOverlay, PtcSolver, classify_resource_traits, select_trait_impl}
+use luna_resolution.{ImplOverlay, PtcSolver, select_trait_impl}
 use luna_verify.{CleanupSite, drop_method}
 use pipeline.IirVerifyErr;
 use std.prelude.*;
@@ -27,9 +27,24 @@ struct Evidence {
     method: ?DeclId = null,
     deliveries: ExtraSlice = ExtraSlice.EMPTY,
     dynamic: bool = false,
+    suffix: ExtraSlice = ExtraSlice.EMPTY,
+    edge: ?usize = null,
 }
 
 derive Clone, Copy for Evidence;
+
+struct Batch {
+    paths: Vec<u32> = Vec<u32>.new(),
+    steps: Vec<Evidence> = Vec<Evidence>.new(),
+}
+
+impl Batch {
+    fn single(step: Evidence) -> Self {
+        var out = Self {}
+        out.steps.push(step);
+        out
+    }
+}
 
 fn drop_member(fc: *Fcu<>, owner: TypeRef, index: u32) -> ?TypeRef {
     let pool = fc.pool;
@@ -49,7 +64,7 @@ fn drop_member(fc: *Fcu<>, owner: TypeRef, index: u32) -> ?TypeRef {
 }
 
 impl:drops Lower {
-    fn concrete_drop(*self, site: CleanupSite) -> !IirVerifyErr ?Evidence {
+    fn concrete_drop(*self, site: CleanupSite) -> !IirVerifyErr Batch {
         let body = self.body.*;
         if site.witness is idx? do {
             let w = body.witness_of(idx).ok_or(IirVerifyErr.UnresolvedMetaOrEvidence)!;
@@ -59,7 +74,7 @@ impl:drops Lower {
 
             return error IirVerifyErr.DanglingRuntimeEnv while w.env_deliveries.end_usize()
                 > self.out.*.deliveries.len();
-            return Evidence { method: resolved, deliveries: w.env_deliveries }
+            return Batch.single(Evidence { method: resolved, deliveries: w.env_deliveries });
         }
 
         let t = site.kind match {
@@ -85,7 +100,7 @@ impl:drops Lower {
             actual = drop_member(fc, actual, field_idx.as(u32)).ok_or(IirVerifyErr.InvalidControlTarget)!;
         }
 
-        return Evidence {} while not changed;
+        return Batch.single(Evidence {}) while not changed;
         if self.overlay.* is registered? do {
             return self.classify<fc>(actual, registered);
         }
@@ -95,26 +110,33 @@ impl:drops Lower {
         self.classify<fc>(actual, world.ref)
     }
 
-    fn classify(
+    fn classify(*self, actual: TypeRef, world: *ImplOverlay<>) -> !IirVerifyErr Batch where quote fc: *Fcu {
+        var pt = PerThread<fc>.new(0u8);
+        let shape = luna_verify.concrete_cleanup(pt.ref, world, actual)! {
+            _ => return error IirVerifyErr.UnresolvedMetaOrEvidence,
+        }
+        var out = Batch { paths: shape.paths }
+        for i in 0usize..shape.steps.len() {
+            let target = shape.steps.get(i).unwrap();
+            var step = if target.custom {
+                self.select_drop<fc>(target.ty, world)!
+            } else {
+                Evidence { dynamic: true }
+            }
+            step.suffix = target.path;
+            out.steps.push(step);
+        }
+        out
+    }
+
+    fn select_drop(
         *self,
         actual: TypeRef,
         world: *ImplOverlay<>,
-    ) -> !IirVerifyErr ?Evidence where quote fc: *Fcu {
+    ) -> !IirVerifyErr Evidence where quote fc: *Fcu {
         var pt = PerThread<fc>.new(0u8);
         var inf = InferenceArena<>.new();
         var ptc = PtcSolver<>.new();
-        let traits = classify_resource_traits(pt.ref, actual, world, inf.ref, ptc.ref)! {
-            _ => return error IirVerifyErr.UnresolvedMetaOrEvidence,
-        }
-
-        return error IirVerifyErr.UnresolvedMetaOrEvidence while traits.is_linear;
-        return null while not traits.needs_drop;
-        let tag = fc.pool.tag_of(actual.core);
-
-        return Evidence {
-            dynamic: (tag matches .trait_object or .trait_object_nullary),
-        } while not traits.has_custom_drop;
-
         let iface = world.lookup(.resource(.drop)).ok_or(IirVerifyErr.UnresolvedMetaOrEvidence)!;
         var witness = BodyIrBuilder<>.new(self.body.*.owner.*);
         var delivery = Vec<RuntimeDelivery>.new();
@@ -175,6 +197,7 @@ impl:drops Lower {
 
         let args = InstanceArgs { types: record.impl_subst, runtime: actual.env }
         let unit = self.out.*;
+        var edge: ?usize = null;
         if method is target? do {
             let range =
                 ExtraSlice
@@ -186,6 +209,7 @@ impl:drops Lower {
                     .push(args.get(witness.body.extra_slice(), i).ok_or(IirVerifyErr.MalformedTypeRef)!);
             }
 
+            edge = unit.instance_drops.len();
             unit.instance_drops.push(InstanceDrop { method: target, subject: actual, type_args: range });
         }
         let packet =
@@ -193,6 +217,6 @@ impl:drops Lower {
                 .new(unit.deliveries.len().as(u32), delivery.len().as(u32))
                 .ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
         unit.deliveries.extend_from_slice(delivery.as_slice());
-        Evidence { method: method, deliveries: packet }
+        Evidence { method: method, deliveries: packet, edge: edge }
     }
 }
