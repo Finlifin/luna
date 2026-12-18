@@ -1,0 +1,75 @@
+use builtin.Drop;
+
+^attrs.abi(.c)
+fn putchar(c: i32) -> i32;
+
+struct Token {
+    digit: i32,
+}
+
+impl Drop for Token {
+    fn drop(*self) {
+        let _ = putchar(self.*.digit);
+    }
+}
+
+enum Choice {
+    one(Token),
+    none,
+}
+
+fn sink(item: Token) {}
+
+fn transfer() {
+    let left = Token { digit: 49i32 }
+    let right = Token { digit: 50i32 }
+    let pair = (left, right);
+    let front = Token { digit: 51i32 }
+    let back = Token { digit: 52i32 }
+    let items = [front, back];
+    let value = Token { digit: 53i32 }
+    let chosen: Choice = .one(value);
+    let empty: Choice = .none;
+    let arg = Token { digit: 54i32 }
+    let f = sink;
+    f(arg);
+}
+
+struct Holder {
+    token: Token,
+}
+
+fn replace() {
+    let first = Token { digit: 49i32 }
+    var holder = Holder { token: first }
+    let next = Token { digit: 50i32 }
+    holder.token = next;
+    let _ = putchar(51i32);
+}
+
+enum WriteErr {
+    Failed,
+}
+
+fn wrap() {
+    let first = Token { digit: 49i32 }
+    let some: ?Token = first;
+    let absent: ?Token = null;
+    let second = Token { digit: 50i32 }
+    let ok: !WriteErr Token = second;
+    let failed: !WriteErr Token = error WriteErr.Failed;
+}
+
+pub fn main() -> u32 {
+    -- The callee drops its argument before the enum, array and tuple.
+    transfer();
+    let _ = putchar(124i32);
+
+    -- Overwriting a field drops the old value before the next statement.
+    replace();
+    let _ = putchar(124i32);
+
+    -- Only the success payload and present optional own a token.
+    wrap();
+    42u32
+}

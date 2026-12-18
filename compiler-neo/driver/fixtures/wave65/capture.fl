@@ -17,13 +17,22 @@ fn consume(token: Token) -> u32 {
     42u32
 }
 
-fn call() -> u32 {
-    let token = Token { digit: 49i32 }
+fn unused() {
+    let token = Token { digit: 51i32 }
     let once = |n: u32| -> u32 { n + consume(token) }
+}
+
+fn call() -> u32 {
+    var token = Token { digit: 49i32 }
+    let once = |n: u32| -> u32 {
+        token = Token { digit: 50i32 }
+        n + consume(token)
+    }
     once(0u32)
 }
 
 pub fn main() -> u32 {
     let result = call();
+    unused();
     result
 }

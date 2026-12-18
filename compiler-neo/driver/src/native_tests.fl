@@ -95,8 +95,9 @@ test native_byval_and_effectful_functions_keep_memory_and_control_contracts {
 test native_moves_and_aborts_preserve_exact_destructor_order {
     let root = "compiler-neo/driver/fixtures/wave5/sysroot";
     native("aggregate.fl", 42i32, .fixtures = REGRESSIONS, .sysroot = root, .trace = "213");
-    native("capture.fl", 42i32, .fixtures = REGRESSIONS, .sysroot = root, .trace = "1");
-    native("unwind.fl", 42i32, .fixtures = REGRESSIONS, .sysroot = root, .trace = "1");
+    native("transfer.fl", 42i32, .fixtures = REGRESSIONS, .sysroot = root, .trace = "654321|132|21");
+    native("capture.fl", 42i32, .fixtures = REGRESSIONS, .sysroot = root, .trace = "123");
+    native("unwind.fl", 42i32, .fixtures = REGRESSIONS, .sysroot = root, .trace = "21");
     native("nested.fl", 42i32, .fixtures = REGRESSIONS, .sysroot = root, .trace = "123");
 }
 
