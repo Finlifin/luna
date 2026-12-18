@@ -794,3 +794,52 @@ test associated_lambda_rejects_a_mismatched_domain {
     std.panic.assert(done matches error unit_elab.ElabErr.TypeMismatch);
     std.panic.assert_eq(builder.freeze().len(), 0usize);
 }
+
+test signature_arguments_use_vm_scalar_identity_and_signed_minimum {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "struct Keys where text: str, n: i8, wide: u32, code: char {} typealias Data = Keys<\"a\\nb\", -128i8, 4294967295u32, 'x'>;",
+            fc.ref.strings,
+        );
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    literals.prepare_literals(fc.ref, input);
+    let key = registered_signature(fc.ref, input, "Data");
+    let pool = fc.ref.pool;
+    let text = TermId.from_raw(pool.extra_word(key, 2usize).unwrap()).unwrap();
+    let value = TermId.from_raw(pool.extra_word(key, 3usize).unwrap()).unwrap();
+    let wide = TermId.from_raw(pool.extra_word(key, 4usize).unwrap()).unwrap();
+    let code = TermId.from_raw(pool.extra_word(key, 5usize).unwrap()).unwrap();
+    std.panic.assert_eq(pool.tag_of(text), RawTermTag.VAL_STR);
+    std.panic.assert_eq(pool.data_of(text), fc.ref.strings.lookup("a\nb").unwrap().raw_u32());
+    std.panic.assert_eq(pool.data_of(value), 0xFFFFFF80u32);
+    std.panic.assert_eq(pool.tag_of(wide), RawTermTag.VAL_INT_BIG);
+    std.panic.assert_eq(pool.extra_word(wide, 1usize), u32.MAX);
+    std.panic.assert_eq(pool.tag_of(code), RawTermTag.VAL_CHAR);
+    std.panic.assert_eq(pool.data_of(code), 120u32);
+}
+
+test trait_headers_bind_named_operands_and_self_defaults_in_declaration_order {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "trait Combine where .Rhs: Type = Self, .symbol: str = \"\", .shift: i32 = -1i32 {} impl Combine<.shift = 2i32, .symbol = \"cfg\"> for u8 {}",
+            fc.ref.strings,
+        );
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    literals.prepare_literals(fc.ref, input);
+    var builder = ImplIndexBuilder.new();
+    let done = collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected trait argument diagnostic"),
+    }
+    done.unwrap();
+    let index = builder.freeze();
+    let row = index.entry(0usize).unwrap();
+    let first = row.args.start_usize();
+    std.panic.assert_eq(row.args.len_usize(), 3usize);
+    std.panic.assert_eq(index.term(first), TermId.TY_U8);
+    let key = index.term(first + 1usize).unwrap();
+    std.panic.assert_eq(fc.ref.pool.tag_of(key), RawTermTag.VAL_STR);
+    std.panic.assert_eq(fc.ref.pool.data_of(key), fc.ref.strings.lookup("cfg").unwrap().raw_u32());
+    std.panic.assert_eq(fc.ref.pool.data_of(index.term(first + 2usize).unwrap()), 2u32);
+}

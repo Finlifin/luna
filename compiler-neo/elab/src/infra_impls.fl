@@ -8,13 +8,13 @@ use input.UnitInput;
 use luna_base.{DeclId, SymId, emit_diag}
 use luna_fcu.{Fcu, ImplEntry, ImplIndexBuilder, ImplRequirement}
 use luna_hir.HirNodeId;
-use luna_pool.{RawTermTag, TermId}
+use luna_pool.{RawTermTag, TermId, TypeRef}
 use luna_resolution.structural_precision;
 use sigs.{Binder, reference}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
-fn trait_head(b: *Binder, id: HirNodeId, args: *Vec<TermId>) -> !ElabErr DeclId {
+fn trait_head(b: *Binder, id: HirNodeId, args: *Vec<TermId>, .subject: ?TermId = null) -> !ElabErr DeclId {
     let input = b.input.*;
     let h = input.hir;
     let row = h.node(id).unwrap();
@@ -23,10 +23,29 @@ fn trait_head(b: *Binder, id: HirNodeId, args: *Vec<TermId>) -> !ElabErr DeclId 
     let head = if call { b.child(id, 0usize)! } else { id }
     let name? = h.node(head).unwrap().name else { return error ElabErr.UnknownName; }
     let decl? = reference(b.fc.*, input, head, name) else { return error ElabErr.UnknownName; }
+    var positional = Vec<TermId>.new();
+    var names = Vec<SymId>.new();
+    var named = Vec<TermId>.new();
     if call {
-        for j in 1usize..row.children.len_usize() {
-            args.push(b.resolve(b.child(id, j)!)!);
+        b.actuals(id, positional.ref, names.ref, named.ref)!;
+    }
+
+    -- The formal list belongs to the declaration, independent of the
+    -- source argument order. Resolve defaults in its lexical scope.
+    if input.for_decl(decl) is scope? do {
+        var binder = b.nested(decl)!;
+        binder.trait_subject = subject;
+        let owner = scope.owner(decl).unwrap();
+        return error ElabErr.InvalidType while not (owner.item_tag matches .trait_def or .deriver_def);
+        var values = Vec<TypeRef>.new();
+        var subst = Vec<TypeRef>.new();
+        b.bind_arguments(binder.ref, owner.node, false, positional.as_slice(), names.as_slice(), named.as_slice(), values.ref, subst.ref)!;
+        for i in 0usize..values.len() {
+            args.push(values.get(i).unwrap().core);
         }
+    } else {
+        return error ElabErr.InvalidCall while not names.is_empty();
+        args.extend_from_slice(positional.as_slice());
     }
     decl
 }
@@ -36,7 +55,7 @@ fn trait_requirements(b: *Binder, x: TermId, request: HirNodeId, obligations: *V
     let bounds = infra_contracts.conjuncts<fc>(b.input.*, request, .join = "+")!;
     for i in 0usize..bounds.len() {
         var args = Vec<TermId>.new();
-        let trait_decl = trait_head(b, bounds[i].*, args.ref)!;
+        let trait_decl = trait_head(b, bounds[i].*, args.ref, .subject = x)!;
         return error ElabErr.Unsupported while not args.is_empty();
         obligations.push(.satisfies(x, trait_decl));
     }
@@ -113,7 +132,7 @@ fn entry_for(b: *Binder, builder: *ImplIndexBuilder) -> !ElabErr ImplEntry {
         b.decl.*
     } else {
         let edge? = b.expression(row.node, 0usize) else { return error ElabErr.InvalidDeclaration; }
-        trait_head(b, edge, arguments.ref)!
+        trait_head(b, edge, arguments.ref, .subject = subject)!
     }
     if not inherent and not row.modifiers.is_unsafe {
         if b.fc.*.decls.source(trait_id) is iface? do {

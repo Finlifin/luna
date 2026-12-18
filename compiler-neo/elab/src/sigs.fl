@@ -112,6 +112,7 @@ struct Binder {
     owner: HirOwnerRecord,
     depth: u32,
     failure: ?*?TypeFailure = null,
+    trait_subject: ?TermId = null,
     frames: u32 = 0u32,
     params: Vec<CallableParam>,
     alias_args: ?Slice<TypeRef> = null,

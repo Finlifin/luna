@@ -159,23 +159,52 @@ impl:types Binder {
                 let symbol = input.hir.node(self.child(id, 0usize)!).unwrap();
                 self.intrinsic(symbol.name.ok_or(ElabErr.InvalidType)!)
             },
-            .lit or .lit_conv => {
-                let text? = fc.strings.get(node.token.ok_or(ElabErr.InvalidType)!) else { return error ElabErr.InvalidType; }
-                if text == "true" or text == "false" {
-                    return pool.alloc_term(RawTermTag.VAL_BOOL, (text == "true").select(1u32, 0u32));
-                }
-                let value = literals.integer(text)!;
-                if node.name is suffix? do {
-                    let ty = primitive(fc.strings.get(suffix).unwrap()).ok_or(ElabErr.InvalidType)!;
-                    let (width, signed) = literals.int_info(ty).ok_or(ElabErr.InvalidType)!;
-                    let bits = width - signed.select(1u32, 0u32);
-                    return error ElabErr.TypeMismatch while bits < 128u32 and value >= 1u128.wrapping_shl(bits);
-                }
-                return literals.wide_integer(fc, value, false) while value > u32.MAX.as(u128);
-                pool.alloc_term(RawTermTag.VAL_INT, value.as(u32))
+            .lit or .lit_conv => self.scalar(node, false),
+            .unary if fc.strings.get(node.token.unwrap_or(SymId.EMPTY)) == "-" => {
+                let child = input.hir.node(self.child(id, 0usize)!).unwrap();
+                let .expr(arg) = child.element else { return error ElabErr.InvalidType; }
+                return error ElabErr.InvalidType while not (input.hir.expr_tag(arg).unwrap() matches .lit or .lit_conv);
+                self.scalar(child, true)
             },
             _ => error ElabErr.InvalidType,
         }
+    }
+
+    -- Freeze constants using the same signed payload representation as the VM.
+    -- Check magnitude after reading the sign so the signed minimum is legal.
+    fn scalar(*self, node: HirNode, negative: bool) -> !ElabErr TermId {
+        let fc = self.fc.*;
+        let pool = fc.pool;
+        let text = fc.strings.get(node.token.ok_or(ElabErr.InvalidType)!).ok_or(ElabErr.InvalidType)!;
+        if not negative {
+            if text == "true" or text == "false" {
+                return pool.alloc_term(RawTermTag.VAL_BOOL, (text == "true").select(1u32, 0u32));
+            }
+            if text.starts_with("\"") {
+                let decoded = luna_lex.decode_string_literal(text)! {
+                    _ => return error ElabErr.InvalidType,
+                }
+                let sym = fc.strings.lookup(decoded.as_str()).ok_or(ElabErr.InvalidType)!;
+                return pool.alloc_term(RawTermTag.VAL_STR, sym.raw_u32());
+            }
+            if text.starts_with("'") {
+                return pool.alloc_term(RawTermTag.VAL_CHAR, literals.character(text)!);
+            }
+        }
+        let value = literals.integer(text)!;
+        if node.name is suffix? do {
+            let ty = primitive(fc.strings.get(suffix).unwrap()).ok_or(ElabErr.InvalidType)!;
+            let (width, signed) = literals.int_info(ty).ok_or(ElabErr.InvalidType)!;
+            return error ElabErr.TypeMismatch while negative and not signed;
+            let bits = width - signed.select(1u32, 0u32);
+            if bits < 128u32 {
+                let limit = 1u128.wrapping_shl(bits);
+                return error ElabErr.TypeMismatch while value > limit or (value == limit and not negative);
+            }
+        }
+        let bound = i32.MAX.as(u128) + negative.select(1u128, 0u128);
+        return literals.wide_integer(fc, value, negative) while value > bound;
+        pool.alloc_term(RawTermTag.VAL_INT, if negative { 0u32.wrapping_sub(value.as(u32)) } else { value.as(u32) })
     }
 
     fn binding(*self, name: SymId) -> !ElabErr ?TermId {
@@ -207,6 +236,9 @@ impl:types Binder {
     }
 
     fn receiver(*self) -> !ElabErr TermId {
+        if self.trait_subject.* is term? do {
+            return term;
+        }
         let owner = self.owner.*;
         owner.item_tag match {
             .impl_def or .impl_trait_def => self.subject(),
