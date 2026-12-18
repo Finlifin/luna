@@ -184,6 +184,9 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     fn index(*self, n: HirNode) -> !ElabErr ExprId {
         return error ElabErr.InvalidCall while n.children.len != 2u32;
         let base = self.check(self.child(n, 0usize)!, null)!;
+        if self.bit_vector(self.value_type(base)) {
+            return self.bit_access(n, base);
+        }
         if self.list_element(self.value_type(base)) is domain? do {
             let index = self.check(self.child(n, 1usize)!, ty(TermId.TY_INTEGER))!;
             return self.emit(n, RawOp.INDEX, pack2(base.raw_u32(), index.raw_u32()), domain);

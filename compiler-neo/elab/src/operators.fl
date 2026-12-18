@@ -33,8 +33,11 @@ fn operation(symbol: str, t: TermId) -> !ElabErr RawOp {
 impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn apply_binary(*self, n: HirNode, a: ExprId, b: ExprId) -> !ElabErr ExprId {
         let t = self.value_type(a);
-        return error ElabErr.TypeMismatch while t != self.value_type(b);
         let symbol = fc.strings.get(n.token.unwrap_or(SymId.EMPTY)).unwrap_or("");
+        if self.bit_vector(t) {
+            return self.bit_binary(n, a, b, symbol);
+        }
+        return error ElabErr.TypeMismatch while t != self.value_type(b);
         let op = operation(symbol, t.core)!;
         let out = symbol match {
             "==" or "!=" or ">" or "<" or "<=" or ">=" => ty(TermId.TY_BOOL),
@@ -62,9 +65,10 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let a = self.child(n, 0usize)!;
         if tag == .binary {
             let b = self.child(n, 1usize)!;
-            let context: ?TypeRef = fc.strings.get(n.token.unwrap_or(SymId.EMPTY)).unwrap_or("") match {
+            let sign = fc.strings.get(n.token.unwrap_or(SymId.EMPTY)).unwrap_or("");
+            let context: ?TypeRef = sign match {
                 ">" or "<" or "<=" or ">=" or "==" or "!=" => null,
-                "and" or "or" => ty(TermId.TY_BOOL),
+                "++" => null,
                 _ => self.operand_type(want),
             }
             if self.kind(a) == .lit and self.kind(b) != .lit {
@@ -73,13 +77,16 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 return self.apply_binary(n, left, right);
             }
             let left = self.check(a, context)!;
-            let right = self.check(b, self.value_type(left))!;
+            let right = self.check(b, if sign == "++" { null } else { self.value_type(left) })!;
             return self.apply_binary(n, left, right);
         }
         if tag == .cast_expr {
             let value = self.check(a, null)!;
             let t = self.type_at(self.child(n, 1usize)!)!;
             let src = self.value_type(value).core;
+            if self.bit_vector(self.value_type(value)) {
+                return self.convert_bits(n, value, t);
+            }
             let allow_from = int_info(src).is_some() or is_float(src) or src == TermId.TY_CHAR or src == TermId.TY_BOOL;
             let allow_to = int_info(t).is_some() or is_float(t) or t == TermId.TY_CHAR;
             return value while src == t;
@@ -109,7 +116,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let op = when {
             negative and is_float(t.core) => RawOp.FLOAT_NEG,
             negative and int_info(t.core).is_some() => RawOp.INT_NEG,
-            t.core == TermId.TY_BOOL and fc.strings.get(n.token.unwrap_or(SymId.EMPTY)) == "not" => RawOp.NOT,
+            (t.core == TermId.TY_BOOL or self.bit_vector(t)) and fc.strings.get(n.token.unwrap_or(SymId.EMPTY)) == "not" => RawOp.NOT,
             else => return error ElabErr.TypeMismatch,
         }
         self.emit(n, op, value.raw_u32().as(u64), t)

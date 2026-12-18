@@ -52,6 +52,7 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     impl use @expr_inline.inline_controls;
     impl use @expr_iteration.iteration;
     impl use @expr_intrinsics.intrinsic_calls;
+    impl use @expr_bits.bits;
     impl use @expr_runtime.runtime;
     impl use @expr_sequences.sequences;
     impl use @expr_type_app.type_app;
@@ -242,7 +243,15 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let tag = self.kind(id);
         tag match {
             .unit_val => self.emit(n, RawOp.UNIT, 0u64, ty(TermId.TY_UNIT)),
-            .lit or .lit_conv or .symbol or .null_val => self.literal(n, tag, want)!,
+            .lit => {
+                if self.operand_type(want) is target? do {
+                    if self.bit_vector(target) {
+                        return self.bit_literal(n, target);
+                    }
+                }
+                self.literal(n, tag, want)!
+            },
+            .lit_conv or .symbol or .null_val => self.literal(n, tag, want)!,
             .resolved_param
             or .resolved_local
             or .resolved_clause_param

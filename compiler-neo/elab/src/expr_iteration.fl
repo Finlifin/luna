@@ -115,9 +115,10 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
 
     fn index_bound(*self, id: HirNodeId, t: TypeRef) -> !ElabErr i128 {
         let mark = self.unit.*.body.checkpoint();
+        let previous = self.staging.*;
         self.staging.* = true;
         let result = self.check(id, t);
-        self.staging.* = false;
+        self.staging.* = previous;
         let folded = self.fold_term(result!);
         self.unit.*.body.rollback(mark);
         integer_value(fc, folded!)
