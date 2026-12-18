@@ -1006,3 +1006,18 @@ test nested_observation_preserves_closed_type_applications {
         "} ",
     );
 }
+
+test opaque_descriptors_transport_elements_without_borrowing_the_receiver_cell {
+    let source =
+        "struct Buffer where T { addr:usize, } impl Buffer<T> where T { "
+        "pub fn retrieve(*self) -> ?T; pub fn first(*self) -> ?T { self.retrieve() } } ";
+    let bad = "pub fn caller(p:*Buffer<*u32>) -> ?*u32 { p.first() }";
+    let good =
+        "pub fn caller(p:*Buffer<*u32>) -> &p.* ?*u32 { p.first() } "
+        "pub fn scalar(p:*Buffer<u32>) -> ?u32 { p.first() }";
+    repair(
+        7304u16,
+        std.fmt.format("{}{}", source, bad).as_str(),
+        std.fmt.format("{}{}", source, good).as_str(),
+    );
+}

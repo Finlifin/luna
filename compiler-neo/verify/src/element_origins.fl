@@ -94,6 +94,21 @@ struct Input {
 
 derive Clone, Copy for Input;
 
+-- An input descriptor can carry elements in indirect storage that
+-- does not appear among its layout fields. A direct type argument
+-- matching a returned element is a possible source. This test is
+-- deliberately asymmetric: an argument in a result head never grants
+-- permission to return a new borrow or to retain a closure.
+fn carries_element(pool: *SemanticPool<>, input: TermId, keys: Slice<TermId>) -> !VerifyErr bool {
+    return false while not (pool.tag_of(input) matches .nominal or .normal_form_type);
+    let n = pool.extra_slice(input).len_usize();
+    for i in 2usize..n {
+        let arg = term(pool, input, i)!;
+        return true while keys.contains(arg.ref);
+    }
+    false
+}
+
 fn transport(fc: *Fcu<>, result: TermId, function: TermId) -> !VerifyErr Vec<Place> {
     var roots = Vec<Place>.new();
     let keys = parameters(fc, result)!;
@@ -117,12 +132,13 @@ fn transport(fc: *Fcu<>, result: TermId, function: TermId) -> !VerifyErr Vec<Pla
             return error VerifyErr.MemoryBudgetExceeded(site) while fuel == 0usize;
             fuel -= 1usize;
             let t = current.ty;
-            if keys.as_slice().contains(t.ref) {
+            let exact = keys.as_slice().contains(t.ref);
+            if exact or (carries_element(pool, t, keys.as_slice())!) {
                 let origin = if indirect { current.path.pointee(site)! } else { current.path }
                 if not roots.as_slice().contains(origin.ref) {
                     roots.push(origin);
                 }
-                continue;
+                continue while exact;
             }
             let tag = pool.tag_of(t);
             let field = tag matches .nominal or .normal_form_type or .record;
