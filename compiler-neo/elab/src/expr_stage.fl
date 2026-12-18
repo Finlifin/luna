@@ -616,7 +616,31 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 change match {
                     .bind { local, value }
                     or .assign { local, value } => pack2(self.local(local.raw_u32())!, self.moved(value)!),
-                    _ => return error ElabErr.Unsupported,
+                    .pattern { pattern, value, guard, otherwise } => {
+                        let init = self.copy_node(value.raw_u32())!;
+                        let pat = self.copy_pattern(pattern.raw_u32(), 0u32)!;
+                        let items =
+                            [
+                                BodyOperand.expr(init),
+                                BodyOperand.word(self.maybe(guard)!),
+                                BodyOperand.word(self.maybe(otherwise)!),
+                            ];
+                        return self.packet(op, .pat(pat), items.as_slice(), t);
+                    },
+                    .place { local, fields, value } => {
+                        let root =
+                            LocalIdx.new(self.local(local.raw_u32())!).ok_or(ElabErr.InvalidExpression)!;
+                        var items = Vec<BodyOperand>.new();
+                        items.push(.local(root));
+                        items.push(.word(fields.len / 2u32));
+
+                        -- Every pair is a declaration and a field ordinal.
+                        for i in fields.start_usize()..fields.end_usize() {
+                            items.push(.word(self.extra(i)!));
+                        }
+                        let child = self.copy_node(value.raw_u32())!;
+                        return self.packet(op, .expr(child), items.as_slice(), t);
+                    },
                 },
 
             .control_flow(
@@ -640,6 +664,7 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                         return self.packet(op, .expr(check), fields.as_slice(), t);
                     },
 
+                    .select_arm { scrutinee, plan, arms: _ } => return self.copy_match(scrutinee, plan, t),
                     .cycle { label, body } => pack2(self.local(label.raw_u32())!, self.moved(body)!),
                     .leave { label, value } => {
                         let high = if value is e? do { self.moved(e)! + 1u32 } else { 0u32 }
@@ -649,7 +674,6 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     .repeat(label) => self.local(label.raw_u32())!.as(u64),
                     .ret(value) => self.maybe(value)!.as(u64),
                     .scope { op: _, child } => self.moved(child)!.as(u64),
-                    _ => return error ElabErr.Unsupported,
                 },
 
             .arithmetic(
@@ -743,6 +767,39 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
                 return self.packet(op, .expr(target), words.as_slice(), t);
             },
+            .call(.general { callee, arguments, environments, bindings }) => {
+                let target = self.copy_node(callee.raw_u32())!;
+                var words = Vec<BodyOperand>.new();
+                words.push(.word(arguments.len / 2u32));
+                words.push(.word(environments.len));
+                words.push(.word(bindings.len));
+                self.append_indexed(arguments, words.ref)!;
+                self.append_children(environments, words.ref)!;
+                for i in bindings.start_usize()..bindings.end_usize() {
+                    words.push(.word(self.extra(i)!));
+                }
+                return self.packet(op, .expr(target), words.as_slice(), t);
+            },
+            .call(.intrinsic { family, variant, checked_op, inputs }) => {
+                var words = Vec<BodyOperand>.new();
+                words.push(.decl(family));
+                words.push(.word(variant));
+                words.push(.word(inputs.len));
+                self.append_children(inputs, words.ref)!;
+                return self.packet(op, .word(checked_op.unwrap_or(u32.MAX)), words.as_slice(), t);
+            },
+            .reflection(.query { op: _, selector, operand }) => pack_sub(selector, self.moved(operand)!),
+            .reflection(.unary { op: _, value }) => self.moved(value)!.as(u64),
+            .reflection(.binary { op: _, left, right }) => pack2(self.moved(left)!, self.moved(right)!),
+            .reflection(.projection { op: _, subject, variant, field }) => {
+                let parent = self.copy_node(subject.raw_u32())!;
+                let data = [BodyOperand.word(self.moved(variant)!), BodyOperand.word(self.moved(field)!)];
+                return self.packet(op, .expr(parent), data.as_slice(), t);
+            },
+            .memory(.constant { decl, value }) => pack2(decl.raw_u32(), self.moved(value)!),
+            .memory(.address(decl)) => decl.raw_u32().as(u64),
+            .memory(.write { pointer, value }) => pack2(self.moved(pointer)!, self.moved(value)!),
+            .memory(.field { op: _, pointer, index }) => pack2(self.moved(pointer)!, index),
             .memory(.unary { op: _, value }) => self.moved(value)!.as(u64),
             .memory(.index { value, index }) => pack2(self.moved(value)!, self.moved(index)!),
             .error_op(.convert { conversion, value }) => pack_sub(conversion, self.moved(value)!),
@@ -858,17 +915,24 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             words.push(.env(call.runtime));
             let start = args.start_usize();
             words.push(.expr(self.copy_node(self.extra(start)!)!));
-            for i in 0usize..args.len_usize() / 2usize {
-                let at = start + 1usize + 2usize * i;
-                words.push(.word(self.extra(at)!));
-                words.push(.expr(self.copy_node(self.extra(at + 1usize)!)!));
-            }
+            self.append_indexed(call.actuals().ok_or(ElabErr.InvalidCall)!, words.ref)!;
             self.append_children(call.environments, words.ref)!;
         } else {
             words.push(.word(args.len));
             self.append_children(args, words.ref)!;
         }
         self.packet(RawOp.call_trait_witness, .witness(slot), words.as_slice(), t)
+    }
+
+    -- Only expression IDs are body-local. Keep argument destinations and
+    -- the order in which the source evaluates its arguments unchanged.
+    fn append_indexed(*self, items: ExtraSlice, words: *Vec<BodyOperand>) -> !ElabErr void {
+        return error ElabErr.InvalidCall while items.len % 2u32 != 0u32;
+        for i in 0usize..items.len_usize() / 2usize {
+            let at = items.start_usize() + 2usize * i;
+            words.push(.word(self.extra(at)!));
+            words.push(.expr(self.copy_node(self.extra(at + 1usize)!)!));
+        }
     }
 
     fn append_children(*self, items: ExtraSlice, words: *Vec<BodyOperand>) -> !ElabErr void {
@@ -891,6 +955,107 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 }
 
 impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
+    -- Rebuild the decision matrix, including its paths and arm references,
+    -- after relocating the scrutinee, binding slots, guards and bodies.
+    fn copy_match(*self, source: ExprId, index: luna_body_ir.MatchPlanIdx, t: TypeRef) -> !ElabErr ExprId {
+        let src = self.source.*;
+        let old = src.plan_of(index).ok_or(ElabErr.InvalidPattern)!;
+        return error ElabErr.InvalidPattern while not src.validate_plan(old) or not old.is_exhaustive;
+
+        let subject = self.copy_node(source.raw_u32())!;
+        let dest = self.dest.*;
+        let actual = dest.body.ty_of(subject).ok_or(ElabErr.InvalidExpression)!;
+        let domains = self.copy_domains(old)!;
+        var errors = Vec<TermId>.new();
+        if fc.pool.tag_of(actual.core) == RawTermTag.error_qualified {
+            for i in 2usize..fc.pool.extra_slice(actual.core).len_usize() {
+                errors.push(self.caller.*.signature_term(actual.core, i)!);
+            }
+        }
+
+        var arms = Vec<luna_body_ir.MatchArm>.new();
+        for i in old.arms.start_usize()..old.arms.end_usize() {
+            let arm = src.arms_slice()[i].*;
+            let pattern = self.copy_pattern(arm.pattern.raw_u32(), 0u32)!;
+            var guard: ?ExprId = null;
+            if arm.guard is g? do {
+                guard = self.copy_node(g.raw_u32())!;
+            }
+            let body = self.copy_node(arm.body.raw_u32())!;
+            arms.push(luna_body_ir.MatchArm { pattern: pattern, guard: guard, body: body });
+        }
+
+        let plan = dest
+            .compile_match(
+                actual,
+                arms.as_slice(),
+                .domains = domains.as_slice(),
+                .errors = errors.as_slice(),
+            )! {
+            _ => return error ElabErr.InvalidPattern,
+        }
+        let rebuilt = dest.body.plan_of(plan).ok_or(ElabErr.InvalidPattern)!;
+        return error ElabErr.InvalidPattern while not rebuilt.is_exhaustive
+            or not dest.body.validate_plan(rebuilt);
+        dest.match_expr(subject, plan, t, .span = self.span.*)! {
+            _ => return error ElabErr.InvalidPattern,
+        }
+    }
+
+    fn copy_domains(*self, old: luna_body_ir.CompactMatchPlan) -> !ElabErr Vec<luna_body_ir.VariantDomain> {
+        let src = self.source.*;
+        var domains = Vec<luna_body_ir.VariantDomain>.new();
+        for i in old.nodes.start_usize()..old.nodes.end_usize() {
+            let step = src.decisions_slice()[i].*;
+            continue while step.kind != .switch_tag;
+            let pat = step.pattern.ok_or(ElabErr.InvalidPattern)!;
+            let op = src.pat_op(pat).ok_or(ElabErr.InvalidPattern)!;
+            continue while not (op matches .variant_unit or .variant_op);
+            let data = src.pat_data(pat).ok_or(ElabErr.InvalidPattern)!;
+            let decl = DeclId.new(data'bitvec[0..32].as(u32)).ok_or(ElabErr.InvalidPattern)!;
+            var seen = false;
+            for j in 0usize..domains.len() {
+                seen = seen or domains.get(j).unwrap().decl == decl;
+            }
+            continue while seen;
+
+            -- The checked switch stores its cardinality just before the
+            -- case table. No decision index is valid in the destination.
+            let first = step.value'bitvec[0..32].as(usize);
+            return error ElabErr.InvalidPattern while first == 0usize;
+            let count = self.extra(first - 1usize)!;
+            var domain = luna_body_ir.VariantDomain { decl: decl, tag_count: count }
+            if step.witness is slot? do {
+                let w = src.witness_of(slot).ok_or(ElabErr.InvalidPattern)!;
+                let caller = self.caller.*;
+                let target = caller.captured_type(self.witness.*, w.subject)!;
+                let delivery = caller.delivery(target)!;
+                let u = caller.unit.*;
+                let next = self.dest.*.body.witnesses_slice().len().as(u32);
+                let outcome =
+                    luna_resolution
+                        .observe_pattern_view(
+                            caller.pt.*,
+                            target,
+                            .variant_view,
+                            .runtime_phase,
+                            u.overlay,
+                            u.inf,
+                            u.ptc,
+                            .builder = self.dest.*,
+                            .delivery = delivery.as_slice(),
+                        );
+                let .resolved(view) = outcome else { return error ElabErr.InvalidPattern; }
+                return error ElabErr.InvalidPattern while view.witness.trait_decl != w.trait_decl
+                    or view.witness.kind != w.kind;
+                domain.witness = WitnessIdx.new(next).ok_or(ElabErr.InvalidPattern)!;
+                domain.stable = view.is_stable;
+            }
+            domains.push(domain);
+        }
+        domains
+    }
+
     fn pat_word(*self, i: usize) -> !ElabErr u32 {
         let words = self.source.*.pat_extra_slice();
         return error ElabErr.InvalidPattern while i >= words.len();
@@ -919,18 +1084,34 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             (op
                 matches .optional_present
                 or .error_result) => pack2(self.copy_pattern(lo, next)!.raw_u32(), hi),
-            (op
-                matches .guard
-                or .then_op) => pack2(self.copy_pattern(lo, next)!.raw_u32(), self.child(hi)!),
-            (op matches .or_op or .tuple or .variant_op) => {
+            op == RawPatOp.guard => pack2(self.copy_pattern(lo, next)!.raw_u32(), self.child(hi)!),
+            op == RawPatOp.then_op => {
+                -- The right-hand subject may use bindings from the first pattern.
+                let first = self.copy_pattern(lo, next)!;
+                let value = self.copy_node(self.pat_word(hi.as(usize))!)!;
+                let inner = self.copy_pattern(self.pat_word(hi.as(usize) + 1usize)!, next)!;
+                return self.dest.*.then_pattern(first, value, inner, .span = self.span.*)! {
+                    _ => return error ElabErr.InvalidPattern,
+                }
+            },
+            (op matches .or_op or .tuple or .variant_op or .record or .anon_record) => {
                 let at = hi.as(usize);
                 let variant = op == RawPatOp.variant_op;
-                let start = at + variant.select(2usize, 0usize);
-                let count = if variant { self.pat_word(at + 1usize)! } else { lo }
+                let record = op == RawPatOp.record;
+                let anonymous = op == RawPatOp.anon_record;
+                let start = at + variant.select(2usize, record.select(1usize, 0usize));
+                let count = if variant or record { self.pat_word(start - 1usize)! } else { lo }
                 var children = Vec<PatId>.new();
 
                 for j in 0usize..count.as(usize) {
-                    let p = self.copy_pattern(self.pat_word(start + j)!, next)!;
+                    let pos = if anonymous {
+                        let at = start + 2usize * j;
+                        return error ElabErr.InvalidPattern while self.pat_word(at)! != j.as(u32);
+                        at + 1usize
+                    } else {
+                        start + j
+                    }
+                    let p = self.copy_pattern(self.pat_word(pos)!, next)!;
                     children.push(p);
                 }
 
@@ -942,6 +1123,16 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                             .variant_pattern(
                                 DeclId.new(lo).ok_or(ElabErr.InvalidPattern)!,
                                 self.pat_word(at)!,
+                                children.as_slice(),
+                                .span = self.span.*,
+                            ),
+                    anonymous => self.dest.*.record_pattern(null, children.as_slice(), .span = self.span.*),
+                    record =>
+                        self
+                            .dest
+                            .*
+                            .record_pattern(
+                                DeclId.new(lo).ok_or(ElabErr.InvalidPattern)!,
                                 children.as_slice(),
                                 .span = self.span.*,
                             ),
@@ -997,4 +1188,83 @@ test comptime_call_reads_closed_constants_and_keeps_open_frame_dependencies {
                 code.ref,
             );
     std.panic.assert(alias matches error ElabErr.ComptimeFailed);
+}
+
+test spliced_match_rebuilds_each_plan_and_preserves_exhaustiveness {
+    var diag = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "fn run(a:?u32,b:?u32) -> u32 { const code: <x:?u32 |- Type.vars.Any> = do { "
+                "'(x match { item? => item, null => 3u32, }) } ~[x=a]<code> + ~[x=b]<code> }",
+                diag.ref,
+            )
+            .unwrap();
+    std.panic.assert_eq(body.match_plans_slice().len(), 2usize);
+    let first = body.match_plans_slice()[0usize].*;
+    let second = body.match_plans_slice()[1usize].*;
+    std.panic.assert(body.ref.validate_plan(first) and body.ref.validate_plan(second));
+    std.panic.assert(first.nodes.end_usize() <= second.nodes.start_usize());
+    std.panic.assert(first.arms.end_usize() <= second.arms.start_usize());
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.splice_expr));
+    let rejected =
+        expr_tests
+            .program(
+                "fn run(a:?u32) -> u32 { const code: <x:?u32 |- u32> = do { "
+                "'(x match { item? => item, }) } ~[x=a]<code> }",
+                diag.ref,
+            );
+    std.panic.assert(rejected.is_err());
+    std.panic.assert_eq(diag, luna_base.diag_codes.E2301.number);
+}
+
+test spliced_variant_and_named_call_keep_typed_operands {
+    var diag = 0u16;
+    let tagged =
+        expr_tests
+            .program(
+                "enum Tagged { empty, data(u32), } fn run(a:Tagged) -> u32 { "
+                "const code: <x:Tagged |- u32> = do { '(x match { .data(n) => n, .empty => 3u32, }) } "
+                "~[x=a]<code> }",
+                diag.ref,
+            )
+            .unwrap();
+    std.panic.assert(tagged.match_plans_slice()[0usize].is_exhaustive.*);
+    let body =
+        expr_tests
+            .program(
+                "struct Data { x:u32, } fn diff(.x:u32=0u32,.y:u32=0u32) -> u32 { x - y } "
+                "fn run(a:*Data) -> u32 { const code: <p:*Data |- u32> = do { "
+                "'(diff(.y=1u32,.x=p.x.*)) } ~[p=a]<code> }",
+                diag.ref,
+            )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.ptr_field));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.call));
+}
+
+test spliced_then_and_let_patterns_keep_local_bindings {
+    var diag = 0u16;
+    let probe =
+        expr_tests
+            .program(
+                "fn check(x:u8) -> bool { const code: <n:u8 |- bool> = do { "
+                "'(n matches v and v + 1u8 is 7u8) } ~[n=x]<code> }",
+                diag.ref,
+            )
+            .unwrap();
+    let plan = probe.match_plans_slice()[0usize].*;
+    std.panic.assert(probe.ref.validate_plan(plan));
+    std.panic.assert(expr_tests.contains(probe.ref, RawOp.int_add));
+    let record =
+        expr_tests
+            .program(
+                "struct Item { a:u32, b:u32, } fn check(x:Item) -> u32 { "
+                "const code: <n:Item |- u32> = do { "
+                "'(do { var p = n; p.a += p.b; let Item { a, b } = p; a + b }) } ~[n=x]<code> }",
+                diag.ref,
+            )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(record.ref, RawOp.let_pattern));
+    std.panic.assert(expr_tests.contains(record.ref, RawOp.assign_place));
 }
