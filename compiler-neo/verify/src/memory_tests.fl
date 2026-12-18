@@ -363,6 +363,47 @@ test stack_origins_opaque_aggregate {
     std.panic.assert(branch_escape(4u32) matches error VerifyErr.StackEscape(_));
 }
 
+fn pointer_access(op: luna_body_ir.IntrinsicOperation, output: TermId) -> !VerifyErr u8 {
+    let fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let owner = fc.ref.decls.add();
+    var b = BodyIrBuilder<>.new(owner);
+    let ptr = TypeRef.pure_core(fc.ref.pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32()));
+    let p = b.push_local(param(ptr)).unwrap();
+    let base = b.local_read(p).unwrap();
+    var packet = Vec<BodyOperand>.new();
+    packet.push(.decl(owner));
+    packet.push(.word(1u32));
+    packet.push(.word(op.arity().as(u32)));
+    packet.push(.expr(base));
+    for i in 1usize..op.arity() {
+        let offset = b.push_expr(RawOp.lit_u64, i.as(u64), TypeRef.pure_core(TermId.ty_usize));
+        packet.push(.expr(offset));
+    }
+    let value =
+        b
+            .packet_expr(RawOp.intrinsic_op, .word(op.code()), packet.as_slice(), TypeRef.pure_core(output))
+            .unwrap();
+    let body = b.finish(value).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    let facts = verify_memory_effects(fc.ref, body.ref, graph.ref, Slice<CleanupSite>.empty())!;
+    let formal = Place { root: .param, ordinal: 0u32 }
+    var returned = false;
+    for i in 0usize..facts.ref.fact_count() {
+        let fact = facts.ref.resources.facts.get(i).unwrap();
+        returned = returned or (fact.action == .returned and fact.place == formal);
+    }
+    std.panic.assert(returned == (op == .mem_borrow_str));
+    facts.ref.memory_kind()
+}
+
+test pointer_observations_distinguish_address_load_and_owner_borrow {
+    std.panic.assert_eq(pointer_access(.mem_ptr_addr, TermId.ty_usize).unwrap(), 0u8);
+    std.panic.assert_eq(pointer_access(.mem_ptr_read, TermId.ty_u32).unwrap(), 1u8);
+    std.panic.assert_eq(pointer_access(.mem_borrow_str, TermId.ty_str).unwrap(), 1u8);
+    std.panic.assert(pointer_access(.mem_ptr_read, TermId.ty_u8) matches error VerifyErr.CfgMalformed);
+    std.panic.assert(pointer_access(.mem_ptr_addr, TermId.ty_u8) matches error VerifyErr.CfgMalformed);
+}
+
 fn representation_access(index_type: TermId) -> !VerifyErr u8 {
     let fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let owner = fc.ref.decls.add();

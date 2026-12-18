@@ -254,6 +254,59 @@ impl:origins Analysis {
         snapshot
     }
 
+    -- An address observes the pointer value only. A load reads storage,
+    -- whereas a borrowed string keeps the owner's original dependency.
+    fn observe_pointer(
+        *self,
+        graph: *DependencyGraph,
+        id: ExprId,
+        inputs: ExtraSlice,
+        op: luna_body_ir.IntrinsicOperation,
+    ) -> !VerifyErr bool {
+        return false while not (op
+            matches .mem_ptr_addr or .mem_ptr_read or .mem_borrow_str or .mem_representation_byte);
+        return error VerifyErr.CfgMalformed while inputs.len_usize() != op.arity();
+        let body = self.body.*;
+        let base = extra_expr(body, inputs, 0usize)!;
+        let ptr = body.ty_of(base).ok_or(VerifyErr.CfgMalformed)!;
+        let result = body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!;
+        return error VerifyErr.CfgMalformed while self.fc.*.pool.tag_of(ptr.core) != RawTermTag.pointer;
+        for i in 1usize..inputs.len_usize() {
+            let offset = extra_expr(body, inputs, i)!;
+            return error VerifyErr.CfgMalformed while body.ty_of(offset)
+                != TypeRef.pure_core(TermId.ty_usize);
+        }
+
+        op match {
+            .mem_ptr_addr => {
+                return error VerifyErr.CfgMalformed while result != TypeRef.pure_core(TermId.ty_usize);
+            },
+            .mem_ptr_read => {
+                return error VerifyErr.CfgMalformed while self.fc.*.pool.data_of(ptr.core)
+                    != result.core.raw_u32()
+                    or ptr.env != result.env;
+                self.pointers(graph, id, base, null, false)!;
+            },
+            .mem_representation_byte => {
+                return error VerifyErr.CfgMalformed while result != TypeRef.pure_core(TermId.ty_u8);
+                self.pointers(graph, id, base, null, false)!;
+            },
+            .mem_borrow_str => {
+                return error VerifyErr.CfgMalformed while result != TypeRef.pure_core(TermId.ty_str);
+                let origins = graph.origins(.register(base), id)!;
+                for i in 0usize..origins.len() {
+                    self
+                        .output
+                        .resources
+                        .record(Fact { action: .read, place: origins.get(i).unwrap() }, id)!;
+                }
+                graph.transfer(.register(base), .register(id), id)!;
+            },
+            _ => return false,
+        }
+        true
+    }
+
     fn intrinsic(*self, graph: *DependencyGraph, id: ExprId, inputs: ExtraSlice) -> !VerifyErr void {
         -- Memory operands follow destination, source-or-byte, length.
         let body = self.body.*;
