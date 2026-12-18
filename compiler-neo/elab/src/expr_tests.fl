@@ -1536,6 +1536,12 @@ fn method_valid(source: str) -> bool {
     var target: ?luna_base.DeclId = null;
     for i in 0usize..context.range.len_usize() {
         let owner = file.owners_slice()[i].*;
+        if owner.item_tag == .fn_def and owner.lexical_parent.is_none() and owner.modifiers.is_comptime {
+            let published = freeze.elaborate_and_publish_body(pt.ref, context, context.decl(i).unwrap())# {
+                emit_diag(_) => {},
+            }
+            published.unwrap();
+        }
         if owner.item_tag == .fn_def and owner.lexical_parent.is_some() {
             target = context.decl(i);
         }

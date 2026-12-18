@@ -538,7 +538,8 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             let edge = self.child(node, i)!;
             if kind == .when_expr {
                 let arm = self.node(edge);
-                continue while arm.children.len != 2u32 or self.child(arm, 1usize)! != item;
+                continue while arm.children.is_empty()
+                    or self.child(arm, arm.children.len_usize() - 1usize)! != item;
             } else {
                 continue while i == 0usize or edge != item;
             }

@@ -1,0 +1,319 @@
+{-
+    Check ordered selectors over the result of a pure type classification.
+    A closed implementation has one concrete receiver R. A syntactic
+    F(T) = when { T == A => a, ... } supplies additional closed inputs
+    for which F has a proven value. Check every arm on a nonempty set
+    of inputs. Never assume that the table covers an open receiver.
+-}
+use exprs.Expressions;
+use int_branches.{kind, literal}
+use luna_base.{DeclId, SymId}
+use luna_body_ir.{BodyExprView, ExprId, LocalIdx}
+use luna_fcu.Fcu;
+use luna_hir.{HirNode, HirNodeId}
+use luna_pool.{TermId, TypeRef}
+use sigs.Binder;
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+struct Definition {
+    owner: DeclId,
+    slot: LocalIdx,
+    callee: DeclId,
+}
+
+derive Copy, Clone for Definition;
+
+-- Record syntax only after checking the initializer through its usual
+-- stage. This record is scoped to the block, including shadowing.
+fn remember(
+    state: *Expressions<fc, OwnerPhase>,
+    id: HirNodeId,
+    expression: ExprId,
+) where quote fc: *Fcu, OwnerPhase: Type {
+    return while state.checking_inline.* or state.kind(id) != .const_stmt;
+    let body = state.unit.*.body.body;
+    let view = BodyExprView<.body = body> { id: expression }
+    let .local_write(.bind { local, value: _ }) = view else { return; }
+    let meta = body.locals_slice()[local.index()].*;
+    return while not meta.is_comptime or meta.is_mutable or meta.ty != TypeRef.pure_core(TermId.ty_integer);
+    let n = state.node(id);
+    let input = state.input.*;
+    let call? = input.hir.child(id, n.children.len_usize() - 1usize) else { return; }
+    return while state.kind(call) != .call or state.node(call).children.len != 2u32;
+    let subject = input.hir.child(call, 1usize).unwrap();
+    return while state.kind(subject) != .ty_self;
+    let head = input.hir.child(call, 0usize).unwrap();
+    let callee? = input.resolved(head) else { return; }
+    state.classifiers.push(Definition { owner: state.source_owner(), slot: local, callee: callee });
+}
+
+struct Entry {
+    subject: TermId,
+    value: i128,
+}
+
+derive Copy, Clone for Entry;
+
+fn closed_type(b: *Binder, id: HirNodeId) -> ?TermId {
+    let tag = kind(b, id)?;
+    return null while not (tag matches .path or .resolved_def or .nf_call);
+    let t = b.resolve(id).ok()?;
+    let pool = b.fc.*.pool;
+    return null while pool.sort(t) != .ty or not infra_rows.all_closed(pool, [t].as_slice());
+    t
+}
+
+fn alternatives(
+    b: *Binder,
+    id: HirNodeId,
+    name: SymId,
+    value: i128,
+    entries: *Vec<Entry>,
+    depth: u32,
+) -> bool {
+    return false while depth >= 32u32 or kind(b, id) != .binary;
+    let h = b.input.hir.*;
+    let n = h.node(id).unwrap();
+    let token? = n.token else { return false; }
+    let symbol? = b.fc.*.strings.get(token) else { return false; }
+    let a? = h.child(id, 0usize) else { return false; }
+    let c? = h.child(id, 1usize) else { return false; }
+    if symbol == "or" {
+        return alternatives(b, a, name, value, entries, depth + 1u32)
+            and alternatives(b, c, name, value, entries, depth + 1u32);
+    }
+    return false while symbol != "==" or kind(b, a) != .resolved_param or h.node(a).unwrap().name != name;
+
+    let t? = closed_type(b, c) else { return false; }
+    for i in 0usize..entries.len() {
+        return true while entries.get(i).unwrap().subject == t;
+    }
+    entries.push(Entry { subject: t, value: value });
+    true
+}
+
+fn table(b: *Binder, args: Slice<TypeRef>) -> ?Vec<Entry> {
+    let body = infra_impls.pure_expression(b, args, 0usize).ok()?;
+    return null while kind(b, body) != .when_expr;
+    let h = b.input.hir.*;
+    let owner = b.owner.node.*;
+    var formal: ?SymId = null;
+    for i in 0usize..h.node(owner)?.children.len_usize() {
+        let key = h.child(owner, i)?;
+        let p = h.node(key)?;
+        continue while not (p.element matches .clause(.parameter));
+        return null while b.parameter(key).ok() != TermId.ty_type;
+        formal = p.name;
+    }
+
+    let name = formal?;
+    let count = h.node(body)?.children.len_usize();
+    var entries = Vec<Entry>.new();
+    for i in 0usize..count {
+        let arm = h.child(body, i)?;
+        let arity = h.node(arm)?.children.len_usize();
+        if arity == 1usize {
+            return null while i + 1usize != count;
+            return entries;
+        }
+        return null while arity != 2usize;
+        let value = literal(b, h.child(arm, 1usize)?)?;
+        return null while not alternatives(b, h.child(arm, 0usize)?, name, value, entries.ref, 0u32);
+    }
+    null
+}
+
+struct Route {
+    arm: usize,
+    subject: TermId,
+}
+
+derive Copy, Clone for Route;
+
+-- Only one concrete receiver enters a closed impl. The explicit class
+-- tests form a finite superset after earlier receiver guards are removed.
+-- Any receiver that can still reach the integer selector must have an
+-- explicit result. In particular the classifier's else is never inverted.
+fn routes(
+    state: *Expressions<fc, OwnerPhase>,
+    n: HirNode,
+) -> ?Vec<Route> where quote fc: *Fcu, OwnerPhase: Type {
+    return null while not state.observing_inline.*
+        or state.probe_receiver.*.is_some()
+        or state.classifiers.is_empty();
+    var b = Binder.open(fc, state.input.*, state.source_owner()).ok()?;
+    let parent = b.ref.parent()?;
+    let scope = b.input.owner(parent)?;
+    return null while not (scope.item_tag matches .impl_def or .impl_trait_def);
+    let receiver = b.ref.receiver().ok()?;
+    return null while not infra_rows.all_closed(fc.pool, [receiver].as_slice());
+
+    let h = b.input.hir;
+    let count = n.children.len_usize();
+    return null while count < 2usize;
+    let last = h.edge(n.children, count - 1usize)?;
+    return null while h.node(last)?.children.len != 1u32;
+
+    var excluded = Vec<TermId>.new();
+    var keys = Vec<i128>.new();
+    var slot: ?LocalIdx = null;
+    for i in 0usize..(count - 1usize) {
+        let arm = h.edge(n.children, i)?;
+        return null while h.node(arm)?.children.len != 2u32;
+        let guard = h.child(arm, 0usize)?;
+        return null while state.kind(guard) != .binary or fc.strings.get(h.node(guard)?.token?) != "==";
+        let lhs = h.child(guard, 0usize)?;
+        let rhs = h.child(guard, 1usize)?;
+        if state.kind(lhs) == .ty_self and slot.is_none() {
+            excluded.push(closed_type(b.ref, rhs)?);
+            continue;
+        }
+        return null while state.kind(lhs) != .resolved_local;
+        let local = state.local(h.node(lhs)?.name?)?;
+        return null while slot.is_some() and slot != local;
+        slot = local;
+        keys.push(literal(b.ref, rhs)?);
+    }
+
+    let active = slot?;
+    var callee: ?DeclId = null;
+    for i in 0usize..state.classifiers.len() {
+        let record = state.classifiers.get(i)?;
+        if record.owner == state.source_owner() and record.slot == active {
+            callee = record.callee;
+        }
+    }
+
+    var def = b.ref.nested(callee?).ok()?;
+    let args = [TypeRef.pure_core(receiver)];
+    let inputs = table(def.ref, args.as_slice())?;
+
+    var covered = excluded.contains(receiver);
+    var routes = Vec<Route>.new();
+    for i in 0usize..inputs.len() {
+        let input = inputs.get(i)?;
+        continue while excluded.contains(input.subject);
+        covered = covered or input.subject == receiver;
+        var target = count - 1usize;
+        for j in 0usize..keys.len() {
+            if input.value == keys.get(j).unwrap() {
+                target = excluded.len() + j;
+                break;
+            }
+        }
+        routes.push(Route { arm: target, subject: input.subject });
+    }
+
+    return null while not covered;
+
+    -- Even a branch unavailable to the actual receiver needs a check.
+    -- Never exploit contradiction or a missing classification as proof.
+    for i in excluded.len()..count {
+        var found = false;
+        for j in 0usize..routes.len() {
+            found = found or routes.get(j)?.arm == i;
+        }
+        return null while not found;
+    }
+    routes
+}
+
+fn probe(
+    state: *Expressions<fc, OwnerPhase>,
+    routes: *Vec<Route>,
+    arm: usize,
+    item: HirNodeId,
+    want: ?TypeRef,
+) -> !ElabErr ?ExprId where quote fc: *Fcu, OwnerPhase: Type {
+    return null while want.is_none();
+    var result: ?ExprId = null;
+    state.unit.*.budgets.spend(routes.len().as(u64))!;
+    for i in 0usize..routes.len() {
+        let route = routes.get(i).unwrap();
+        continue while route.arm != arm;
+        state.unit.*.budgets.spend(1u64)!;
+        let observed = infra_contracts.check_receiver_branch(state, route.subject, item, want)!;
+        if result is prior? do {
+            return error ElabErr.TypeMismatch while state.value_type(observed) != state.value_type(prior);
+        }
+        result = observed;
+    }
+    result
+}
+
+test receiver_classifier_checks_every_explicit_case_and_the_last_arm {
+    std
+        .panic
+        .assert(
+            expr_tests
+                .method_valid(
+                    "pure comptime fn Key(t:Type) -> Integer { when { t == i8 or t == u8 => 4, t == u16 => 7, "
+                    "t == i32 => 12, else => 0, } } trait C { fn f(n:u32) -> Self; } impl C for u8 { "
+                    "fn f(n:u32) -> Self { const k:Integer = Key(Self); inline when { "
+                    "k == 4 => n'bitvec[0..8].as(Self), k == 7 => n'bitvec[0..16].as(Self), "
+                    "else => n'bitvec[0..32].as(Self), } } }",
+                ),
+        );
+
+    -- Although the actual receiver selects the first arm, the signed
+    -- candidate sharing the second key rejects the narrower input.
+    std
+        .panic
+        .assert(
+            not expr_tests
+                .method_valid(
+                    "pure comptime fn Key(t:Type) -> Integer { when { t == u8 => 4, t == u16 or t == i16 => 7, "
+                    "else => 0, } } trait C { fn f(n:u32) -> Self; } impl C for u8 { "
+                    "fn f(n:u32) -> Self { const k:Integer = Key(Self); inline when { "
+                    "k == 4 => n'bitvec[0..8].as(Self), else => n'bitvec[0..8].as(Self), } } }",
+                ),
+        );
+}
+
+test receiver_classifier_cannot_infer_opaque_fallbacks_or_empty_cases {
+    std
+        .panic
+        .assert(
+            not expr_tests
+                .method_valid(
+                    "pure comptime fn Key(t:Type) -> Integer { when { t == i8 => 4, t == u16 => 7, "
+                    "else => 7, } } trait C { fn f(n:u32) -> Self; } impl C for u8 { "
+                    "fn f(n:u32) -> Self { const k:Integer = Key(Self); inline when { "
+                    "k == 4 => n'bitvec[0..8].as(Self), else => n'bitvec[0..16].as(Self), } } }",
+                ),
+        );
+    std
+        .panic
+        .assert(
+            not expr_tests
+                .method_valid(
+                    "pure comptime fn Key(t:Type) -> Integer { when { t == u8 => 4, else => 7, } } "
+                    "trait C { fn f(n:u32) -> Self; } impl C for u8 { "
+                    "fn f(n:u32) -> Self { const k:Integer = Key(Self); inline when { "
+                    "k == 4 => n'bitvec[0..8].as(Self), else => n'bitvec[0..16].as(Self), } } }",
+                ),
+        );
+}
+
+test receiver_classifier_respects_prior_guards_and_direct_origin {
+    let earlier =
+        expr_tests
+            .method_valid(
+                "pure comptime fn Group(t:Type) -> Integer { when { t == u8 => 1, t == u16 => 2, "
+                "else => 5, } } trait C { fn f(*self,n:u32); } impl C for u32 { "
+                "fn f(*self,n:u32) { const group:Integer = Group(Self); self.* = inline when { "
+                "Self == u32 => n, group == 1 => n'bitvec[0..8].as(Self), "
+                "else => n'bitvec[0..16].as(Self), } } }",
+            );
+    std.panic.assert(earlier, .message = "failed prior guard");
+    let unrelated =
+        expr_tests
+            .method_valid(
+                "pure comptime fn Group(t:Type) -> Integer { when { t == u8 => 1, t == u16 => 2, "
+                "else => 5, } } trait C { fn f(n:u32) -> Self; } impl C for u8 { "
+                "fn f(n:u32) -> Self { const group:Integer = Group(u8); inline when { "
+                "group == 1 => n'bitvec[0..8].as(Self), else => n'bitvec[0..16].as(Self), } } }",
+            );
+    std.panic.assert(not unrelated, .message = "unrelated input");
+}

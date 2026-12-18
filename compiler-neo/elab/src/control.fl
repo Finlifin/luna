@@ -308,7 +308,9 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     fn block(*self, n: HirNode, tag: HirExprTag, want: ?TypeRef) -> !ElabErr ExprId {
         let evidence = self.unit.*.ptc.checkpoint();
         let fragments = self.fragments.len();
+        let classifiers = self.classifiers.len();
         let result = self.block_body(n, tag, want);
+        self.classifiers.truncate(classifiers);
         self.fragments.truncate(fragments);
         self.unit.*.ptc.rollback(evidence);
         result
@@ -397,6 +399,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             } else {
                 statements.push(e);
                 self.local_equation(id, e);
+                receiver_cases.remember(self, id, e);
 
                 if self.value_type(e).core == TermId.ty_noreturn {
                     out = ty(TermId.ty_noreturn);
@@ -582,6 +585,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     }
 
     fn when_node(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
+        let routes = receiver_cases.routes(self, n).unwrap_or(Vec<receiver_cases.Route>.new());
         let equations = int_branches.equations(self, n, want)!.unwrap_or(Vec<TermId>.new());
         var result: ?ExprId = null;
         var i = n.children.len_usize();
@@ -596,11 +600,11 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                         "the `else` arm must be last in `when`",
                         .at = self.input.*.span(self.child(n, i)!),
                     ) while result.is_some();
-                result = self.checked_when_arm(arm, null, want, equations.ref, i)!;
+                result = self.checked_when_arm(arm, null, want, equations.ref, routes.ref, i)!;
                 continue;
             }
             let condition = self.check(self.child(arm, 0usize)!, ty(TermId.ty_bool))!;
-            let yes = self.checked_when_arm(arm, condition, want, equations.ref, i)!;
+            let yes = self.checked_when_arm(arm, condition, want, equations.ref, routes.ref, i)!;
             result = self.branch(arm, condition, yes, result)!;
         }
         result.ok_or(ElabErr.InvalidControlFlow)
@@ -612,9 +616,13 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         condition: ?ExprId,
         want: ?TypeRef,
         equations: *Vec<TermId>,
+        routes: *Vec<receiver_cases.Route>,
         i: usize,
     ) -> !ElabErr ExprId {
         let item = self.child(arm, condition.is_some().select(1usize, 0usize))!;
+        if receiver_cases.probe(self, routes, i, item, want)! is checked? do {
+            return checked;
+        }
         let inferred? = equations.get(i) else {
             if condition is test_expr? do {
                 return infra_contracts.check_branch(self, test_expr, true, item, want);
