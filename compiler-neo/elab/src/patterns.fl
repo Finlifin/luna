@@ -295,26 +295,69 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         }
     }
 
+    fn literal_term(*self, node: HirNode, value: TermId) -> PatId {
+        self.unit.*.body.push_pattern(RawPatOp.LIT_TERM, value.raw_u32().as(u64), .span = node.span)
+    }
+
     fn constant_pattern(*self, n: HirNode, subject: TypeRef) -> !ElabErr PatId {
-        let key? = n.token else { return error ElabErr.InvalidPattern; }
-        let text = fc.strings.get(key).unwrap();
+        let negative = fc.strings.get(n.token.ok_or(ElabErr.InvalidPattern)!) == "-";
+        let literal = if negative { self.node(self.child(n, 0usize)!) } else { n }
+        let text = fc.strings.get(literal.token.ok_or(ElabErr.InvalidPattern)!).ok_or(ElabErr.InvalidPattern)!;
+        if literal.name is name? do {
+            let suffix = sigs.primitive(fc.strings.get(name).unwrap()).ok_or(ElabErr.InvalidPattern)!;
+            return error ElabErr.TypeMismatch while suffix != subject.core;
+        }
         let payload = when {
             text == "true" or text == "false" => {
-                return error ElabErr.InvalidPattern while subject.core != TermId.TY_BOOL;
+                return error ElabErr.InvalidPattern while negative or subject.core != TermId.TY_BOOL;
                 pack_sub(0u8, (text == "true").select(1u32, 0u32))
             },
             text.starts_with("'") => {
-                return error ElabErr.InvalidPattern while subject.core != TermId.TY_CHAR;
+                return error ElabErr.InvalidPattern while negative or subject.core != TermId.TY_CHAR;
                 pack_sub(1u8, character(text)!)
+            },
+            text.starts_with("\"") => {
+                return error ElabErr.InvalidPattern while negative or subject.core != TermId.TY_STR;
+                let decoded = luna_lex.decode_string_literal(text)! {
+                    _ => return error ElabErr.InvalidPattern,
+                }
+                let key = fc.strings.lookup(decoded.as_str()).ok_or(ElabErr.InvalidPattern)!;
+                return self.literal_term(n, fc.pool.alloc_term(RawTermTag.VAL_STR, key.raw_u32()));
+            },
+            literals.is_float(subject.core) => {
+                let (op, bits) = if negative {
+                    let signed = std.fmt.format("-{}", text);
+                    literals.float_bits(signed.as_str(), subject.core)!
+                } else {
+                    literals.float_bits(text, subject.core)!
+                }
+                let term = when {
+                    op == RawOp.LIT_F16 => fc.pool.alloc_term(RawTermTag.VAL_F16, bits.as(u32)),
+                    op == RawOp.LIT_BF16 => fc.pool.alloc_term(RawTermTag.VAL_BF16, bits.as(u32)),
+                    op == RawOp.LIT_F32 => fc.pool.alloc_term(RawTermTag.VAL_F32, bits.as(u32)),
+                    else => {
+                        let words = [bits'bitvec[0..32].as(u32), bits'bitvec[32..64].as(u32)];
+                        fc.pool.intern(RawTermTag.VAL_F64, 0u32, words.as_slice())
+                    },
+                }
+                return self.literal_term(n, term);
             },
             else => {
                 let (width, signed)? = int_info(subject.core) else { return error ElabErr.InvalidPattern; }
                 let mag = integer(text)!;
                 let bits = width - signed.select(1u32, 0u32);
-                return error ElabErr.InvalidPattern while bits < 128u32 and mag >= 1u128.wrapping_shl(bits);
-                if mag > u32.MAX.as(u128) {
-                    let value = literals.wide_integer(fc, mag, false);
-                    return self.unit.*.body.push_pattern(RawPatOp.LIT_TERM, value.raw_u32().as(u64), .span = n.span);
+                return error ElabErr.InvalidPattern while negative and not signed;
+                if bits < 128u32 {
+                    let bound = 1u128.wrapping_shl(bits);
+                    return error ElabErr.InvalidPattern while mag > bound or (mag == bound and not negative);
+                }
+                if negative or mag > u32.MAX.as(u128) {
+                    let value = if negative and mag <= 0x80000000u128 {
+                        fc.pool.alloc_term(RawTermTag.VAL_INT, 0u32.wrapping_sub(mag.as(u32)))
+                    } else {
+                        literals.wide_integer(fc, mag, negative)
+                    }
+                    return self.literal_term(n, value);
                 }
                 pack_sub(signed.select(5u8, 6u8), mag.as(u32))
             },
@@ -361,6 +404,10 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                     return self.record_pattern(n, subject, true, domains);
                 }
                 self.variant_pattern(n, kind, subject, domains)!
+            },
+            .symbol if subject.core == TermId.TY_SYMBOL => {
+                let name = n.name.ok_or(ElabErr.InvalidPattern)!;
+                self.literal_term(n, fc.pool.alloc_term(RawTermTag.VAL_SYMBOL, name.raw_u32()))
             },
             .symbol or .app_tuple => self.variant_pattern(n, kind, subject, domains)!,
             .or_pat => self.alternatives_pattern(n, subject, domains)!,
@@ -514,4 +561,28 @@ test anonymous_record_patterns_use_field_ordinals {
     std.panic.assert_eq(words.len(), 4usize);
     std.panic.assert_eq(words[0usize].*, 0u32);
     std.panic.assert_eq(words[2usize].*, 1u32);
+}
+
+test constant_patterns_preserve_signed_width_text_float_and_symbol_domains {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "fn run(i:i8, f:f32, d:f64, key:Symbol, s:str) -> u32 { let a = i match { -128i8 => 1u32, _ => 0u32, } let b = f match { 0.5f32 => 2u32, _ => 0u32, } let c = d match { -1.25f64 => 4u32, _ => 0u32, } let k = key match { .right => 8u32, _ => 0u32, } let t = s match { \"a\\nb\" => 16u32, _ => 0u32, } a + b + c + k + t }",
+                code.ref,
+            )
+            .unwrap();
+    var count = 0u32;
+    for i in 0usize..body.pat_count() {
+        if body.pat_ops_slice()[i].* == RawPatOp.LIT_TERM {
+            count += 1u32;
+        }
+    }
+    std.panic.assert_eq(count, 5u32);
+    let unsigned = expr_tests.program("fn run(x:u8) -> bool { x match { -1 => false, _ => true, } }", code.ref);
+    std.panic.assert(unsigned matches error _);
+    let overflow = expr_tests.program("fn run(x:i8) -> bool { x match { -129 => false, _ => true, } }", code.ref);
+    std.panic.assert(overflow matches error _);
+    let mismatch = expr_tests.program("fn run(x:u8) -> bool { x match { 42i16 => true, _ => false, } }", code.ref);
+    std.panic.assert(mismatch matches error _);
 }
