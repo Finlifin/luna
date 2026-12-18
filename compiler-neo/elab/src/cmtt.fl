@@ -182,10 +182,6 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn quote_snapshot(*self, name: SymId, n: HirNode) -> !ElabErr ?ExprId {
         let scope? = self.quote_scope.* else { return null; }
         return null while self.scope_start.* != scope.end or name == SymId.empty;
-        inline if OwnerPhase != exprs.ComptimeOwner {
-            return null;
-        }
-
         let unit = self.unit.*;
         var i = scope.end;
         while i > scope.start {
@@ -194,7 +190,22 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let slot = unit.slots.get(i).unwrap();
             let meta = unit.body.body.locals_slice()[slot.index()].*;
             continue while name != meta.name;
+            return null while not meta.is_comptime;
             return error ElabErr.InvalidType while meta.ty.has_runtime_env() or meta.is_env_param;
+
+            -- Type aliases qualify static members but never become runtime
+            -- captures. Resolve the immutable producer in the generator,
+            -- before its slots go out of scope.
+            if meta.ty == ty(TermId.ty_type) and not meta.is_mutable and not meta.is_param {
+                let body = unit.body.body;
+                let (_, init)? = expr_stage.local_binding(body, slot, body.expr_count()) else {
+                    return error ElabErr.InvalidType;
+                }
+                if infra_contracts.condition_type(self, init) is known? do {
+                    return error ElabErr.InvalidType while known.has_runtime_env();
+                    return self.emit(n, RawOp.type_value, known.core.raw_u32().as(u64), meta.ty);
+                }
+            }
 
             let _ = self.runtime_port(meta.ty.core)!;
             var captured = false;
@@ -640,4 +651,32 @@ test loop_generated_quotes_capture_each_preceding_value {
         }
     }
     std.panic.assert_eq(additions, 2usize);
+}
+
+test quoted_type_aliases_retain_method_evidence_and_named_arguments {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "trait Tag { fn give(.x:u32=1u32,.y:u32=2u32) -> u32; } "
+                "impl Tag for u32 { fn give(.x:u32=1u32,.y:u32=2u32) -> u32 { x - y } } "
+                "comptime fn emit() -> <|-u32> { const base = u32; const t = base; "
+                "'(t.as(Tag).give(.y=8u32,.x=50u32)) } "
+                "fn run() -> u32 { let t = false; ~<emit()> }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert_eq(body.witnesses_slice().len(), 1usize);
+    let invoked = calls.witness_call(body.ref);
+    std.panic.assert(invoked.indexed);
+    let proof = body.witness_of(invoked.witness).unwrap();
+    std.panic.assert_eq(proof.subject, ty(TermId.ty_u32));
+    let args = invoked.arguments.start_usize();
+    std.panic.assert_eq(body.extra_slice()[args + 1usize].* / 256u32, 1u32);
+    std.panic.assert_eq(body.extra_slice()[args + 3usize].* / 256u32, 0u32);
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.splice_expr));
+
+    let forbidden = expr_tests.program("fn run(x:u32) -> u32 { const c: <|-u32> = '(x); ~<c> }", code.ref);
+    std.panic.assert(forbidden.is_err());
+    std.panic.assert_eq(code, diag_codes.E4005.number);
 }

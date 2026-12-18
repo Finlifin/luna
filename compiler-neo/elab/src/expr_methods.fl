@@ -727,7 +727,18 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             }
         }
 
-        let t = if static_call { ty(self.type_at(origin)!) } else { carrier }
+        -- A checked type expression can come from a generator binding
+        -- outside the runtime scope. Preserve its identity across lookup.
+        let t = if static_call {
+            let body = self.unit.*.body.body;
+            let view = luna_body_ir.BodyExprView<.body = body> { id: source }
+            view match {
+                .constant(.type_value(value)) => value,
+                _ => ty(self.type_at(origin)!),
+            }
+        } else {
+            carrier
+        }
         let receiver: ?ExprId = if static_call { null } else { source }
         self.lookup_method(id, base, qualified, name, t, receiver)
     }

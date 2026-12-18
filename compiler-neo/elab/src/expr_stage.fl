@@ -581,6 +581,27 @@ impl Remap {
                     _ => return error ElabErr.Unsupported,
                 },
 
+            .call(.method { member, iface, subject, interface_arguments, method_arguments }) => {
+                let args = expr_methods.type_arguments(src, interface_arguments)!;
+                var words = Vec<BodyOperand>.new();
+                words.push(.decl(iface));
+                words.push(.word(args.len().as(u32)));
+                if method_arguments is extra? do {
+                    words.push(.word(extra.len / 2u32));
+                }
+                words.push(.ty(subject));
+                for i in 0usize..args.len() {
+                    words.push(.ty(args.get(i).unwrap()));
+                }
+                if method_arguments is extra? do {
+                    let types = expr_methods.type_arguments(src, extra)!;
+                    for i in 0usize..types.len() {
+                        words.push(.ty(types.get(i).unwrap()));
+                    }
+                }
+                return self.packet(op, .decl(member), words.as_slice(), t);
+            },
+            .call_witness(call) => return self.witness_call(call, t),
             .call(.simple { callee, arguments }) => {
                 let target = self.copy_node(callee.raw_u32())!;
                 var words = Vec<BodyOperand>.new();
@@ -597,6 +618,51 @@ impl Remap {
             _ => return error ElabErr.Unsupported,
         }
         self.dest.*.push_expr(op, mapped, t, .span = self.span.*)
+    }
+
+    -- Rehome evidence with its own substitution and delivery ranges.
+    -- Local addresses refer to the fragment's renamed runtime slots.
+    fn witness_call(*self, call: luna_body_ir.WitnessCall, t: TypeRef) -> !ElabErr ExprId {
+        let src = self.source.*;
+        let proof = src.witness_of(call.witness).ok_or(ElabErr.InvalidCall)!;
+        return error ElabErr.InvalidCall while proof.kind
+            matches .caller_assumption(_) or .dependent_member(_);
+        let types = expr_methods.type_arguments(src, proof.impl_subst)!;
+        var deliveries = Vec<luna_body_ir.RuntimeDelivery>.new();
+        let range = proof.env_deliveries;
+        for i in range.start_usize()..range.end_usize() {
+            var delivery = src.deliveries_slice().get(i).ok_or(ElabErr.InvalidCall)!;
+            delivery.source = delivery.source match {
+                .from_local_addr(id) => .from_local_addr(self.local(id)!),
+                .from_local_value(id) => .from_local_value(self.local(id)!),
+                .from_env_param(_) => return error ElabErr.InvalidCall,
+                _ => delivery.source,
+            }
+            deliveries.push(delivery);
+        }
+        let slot = self.dest.*.install_witness(proof, types.as_slice(), deliveries.as_slice())! {
+            _ => return error ElabErr.InvalidCall,
+        }
+        var words = Vec<BodyOperand>.new();
+        let args = call.arguments;
+        if call.indexed {
+            words.push(.absent);
+            words.push(.word((args.len - 1u32) / 2u32));
+            words.push(.word(call.environments.len));
+            words.push(.env(call.runtime));
+            let start = args.start_usize();
+            words.push(.expr(self.copy_node(self.extra(start)!)!));
+            for i in 0usize..args.len_usize() / 2usize {
+                let at = start + 1usize + 2usize * i;
+                words.push(.word(self.extra(at)!));
+                words.push(.expr(self.copy_node(self.extra(at + 1usize)!)!));
+            }
+            self.append_children(call.environments, words.ref)!;
+        } else {
+            words.push(.word(args.len));
+            self.append_children(args, words.ref)!;
+        }
+        self.packet(RawOp.call_trait_witness, .witness(slot), words.as_slice(), t)
     }
 
     fn append_children(*self, items: ExtraSlice, words: *Vec<BodyOperand>) -> !ElabErr void {
