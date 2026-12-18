@@ -107,7 +107,14 @@ impl:tagged Writer {
         self.take(input, 0u32, .integer(width))
     }
 
-    fn projected(*self, input: Value, core: TermId, path: ExtraSlice) -> !LlvmBackendErr Tuple<Value, TermId> {
+    fn projected(
+        *self,
+        input: Value,
+        core: TermId,
+        path: ExtraSlice,
+        dispatch: luna_iir.Switch,
+        subjects: Slice<emit_control.Subject>,
+    ) -> !LlvmBackendErr Tuple<Value, TermId> {
         let m = self.module.*;
         var at = path.start_usize();
         var t = core;
@@ -121,6 +128,14 @@ impl:tagged Writer {
                 let tag = self.unit.*.extra_slice()[at + 3usize].*;
                 field = self.unit.*.extra_slice()[at + 4usize].*.as(usize);
                 at += Projection.WIDTH;
+                if op == RawPatOp.THEN {
+                    let link = self.unit.*.extra_slice()[at - 3usize].*.as(usize);
+                    let source = self.unit.*.input(dispatch.branches, link).ok_or(LlvmBackendErr.VerificationFailed)!;
+                    let slot = emit_control.subject_slot(subjects, source).ok_or(LlvmBackendErr.VerificationFailed)!;
+                    v = self.load(self.kind(source)!, slot);
+                    t = self.core(source)!;
+                    continue;
+                }
                 if op == RawPatOp.ERROR_RESULT {
                     let child = self.pattern_error_payload(t, tag)!;
                     v = self.unpack_error(v, t, child)!;

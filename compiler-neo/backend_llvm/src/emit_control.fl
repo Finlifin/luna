@@ -5,6 +5,22 @@ use luna_iir.{Binary, Branch, IirInstId, Loop, Switch}
 use std.prelude.*;
 use types.LlvmTypeKind;
 
+-- Decision nodes are emitted in postorder. Reserve subject slots before
+-- entering the DAG so a projection can read a dominating earlier step.
+struct Subject {
+    source: IirInstId,
+    slot: u32,
+}
+
+derive Clone, Copy for Subject;
+
+fn subject_slot(items: Slice<Subject>, source: IirInstId) -> ?u32 {
+    for i in 0usize..items.len() {
+        return items[i].slot.* while items[i].source.* == source;
+    }
+    null
+}
+
 impl:control Writer {
     fn result_slot(*self, k: LlvmTypeKind) -> u32 {
         return 0u32 while k == .unit_type;
@@ -65,14 +81,22 @@ impl:control Writer {
     fn decision_tree(*self, s: Switch, source: Value, ty: luna_pool.TermId, slot: u32, end: u32, fail: ?u32) -> !LlvmBackendErr void {
         let unit = self.unit.*;
         let base = self.blocks.len().as(u32);
-        for _ in 0u32..s.root + 1u32 {
+        var subjects = Vec<Subject>.new();
+        for i in 0u32..s.root + 1u32 {
+            let d = unit.decision(s, DecisionIdx.new(i.as(usize)).unwrap()).ok_or(LlvmBackendErr.VerificationFailed)!;
+            if d.action is .new_subject { value, next: _ } do {
+                if subject_slot(subjects.as_slice(), value).is_none() {
+                    let tmp = self.result_slot(self.kind(value)!);
+                    subjects.push(Subject { source: value, slot: tmp });
+                }
+            }
             let _ = self.fresh();
         }
         self.jump(base + s.root);
         for i in 0usize..(s.root.as(usize) + 1usize) {
             let d = unit.decision(s, DecisionIdx.new(i).unwrap()).ok_or(LlvmBackendErr.VerificationFailed)!;
             self.mark(base + i.as(u32));
-            let (input, core) = self.projected(source, ty, d.path)!;
+            let (input, core) = self.projected(source, ty, d.path, s, subjects.as_slice())!;
             d.action match {
                 .fail =>
                     if fail is other? do {
@@ -102,6 +126,12 @@ impl:control Writer {
                     }
                     let cond = self.compare_values(input, value, 69u32, false, core)!;
                     self.branch(cond, base + yes.index().as(u32), base + no.index().as(u32));
+                },
+                .new_subject { value, next } => {
+                    let destination = subject_slot(subjects.as_slice(), value).ok_or(LlvmBackendErr.VerificationFailed)!;
+                    let v = self.visit(value)!;
+                    self.store(destination, v);
+                    self.jump(base + next.index().as(u32));
                 },
                 .bind { local_pattern, next } => {
                     let data = unit.pattern_data(local_pattern).ok_or(LlvmBackendErr.VerificationFailed)!;

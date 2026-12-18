@@ -16,6 +16,7 @@ pub enum IirDecision {
     fail,
     leaf(IirInstId),
     bind { local_pattern: PatId, next: DecisionIdx },
+    new_subject { value: IirInstId, next: DecisionIdx },
     guard { condition: IirInstId, yes: DecisionIdx, no: DecisionIdx },
     test_literal { literal: u64, yes: DecisionIdx, no: DecisionIdx },
     switch_tag { implementation: ?DeclId, domain: u32, targets: ExtraSlice, fallback: ?DecisionIdx },
@@ -79,7 +80,17 @@ impl:dispatch IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote al
                 if len == 1usize
                     and yes.is_none()
                     and no.is_none() => IirDecision.leaf(self.input(dispatch.branches, self.extra.get(data)?.as(usize))?),
-            2u32 if len == 0usize and no.is_none() => IirDecision.bind { local_pattern: pat?, next: yes? },
+            2u32 if no.is_none() => {
+                let kind = self.pattern_op(pat?)?;
+                if kind == RawPatOp.THEN {
+                    return null while len != 1usize;
+                    let source = self.input(dispatch.branches, self.extra.get(data)?.as(usize))?;
+                    IirDecision.new_subject { value: source, next: yes? }
+                } else {
+                    return null while len != 0usize;
+                    IirDecision.bind { local_pattern: pat?, next: yes? }
+                }
+            },
             3u32 if len == 1usize => {
                 let branch = self.input(dispatch.branches, self.extra.get(data)?.as(usize))?;
                 IirDecision.guard { condition: branch, yes: yes?, no: no? }

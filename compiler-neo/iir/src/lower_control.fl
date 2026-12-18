@@ -147,6 +147,14 @@ impl:control Lower {
                 at += part.width();
             }
             n.kind match {
+                .bind_and_jump => {
+                    let pat = n.pattern.ok_or(IirVerifyErr.InvalidControlTarget)!;
+                    if body.pat_op(pat) == RawPatOp.THEN {
+                        let source = ExprId.new(n.value.as(u32)).ok_or(IirVerifyErr.InvalidControlTarget)!;
+                        p.word(p.inputs.len().as(u32));
+                        p.push(self.visit(source)!);
+                    }
+                },
                 .leaf_arm => {
                     let arm = body.arms_slice()[n.value.as(usize)].*;
                     p.word(p.inputs.len().as(u32));

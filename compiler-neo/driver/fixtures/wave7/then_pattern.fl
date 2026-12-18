@@ -1,0 +1,18 @@
+^attrs.abi(.c)
+fn putchar(c: i32) -> i32;
+
+fn step(x: u8, marker: i32) -> u8 {
+    let _ = putchar(marker);
+    x + 1u8
+}
+
+pub fn main() -> u32 {
+    let v = 5u8;
+    if v matches not (2u8..=5u8) and step(0u8, 88i32) is 6u8 {
+        return 1u32;
+    }
+    5u8 match {
+        a and step(a, 65i32) is (6u8 as b) and step(b, 66i32) is (7u8 as c) => c.as(u32) + 35u32,
+        _ => 0u32,
+    }
+}

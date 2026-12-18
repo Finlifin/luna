@@ -319,3 +319,16 @@ test native_c_variadic_calls_preserve_the_fixed_prefix {
 test checked_conversions_execute_at_both_optimization_levels {
     native("checked.fl", 42i32, .fixtures = "compiler-neo/driver/fixtures/wave7", .sysroot = "compiler-neo/driver/fixtures/wave5/sysroot");
 }
+
+test native_then_patterns_evaluate_each_new_subject_once_after_left_success {
+    -- The negated first range fails before X. The two dependent subjects
+    -- that follow must each run once, with the successful binding visible
+    -- to its successor and to the body.
+    native(
+        "then_pattern.fl",
+        42i32,
+        .fixtures = "compiler-neo/driver/fixtures/wave7",
+        .sysroot = "compiler-neo/driver/fixtures/wave5/sysroot",
+        .trace = "AB",
+    );
+}

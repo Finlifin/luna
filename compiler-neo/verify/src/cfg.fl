@@ -6,7 +6,7 @@
 -}
 use dataflow.Worklist;
 use luna_base.{DeclId, ExtraSlice}
-use luna_body_ir.{BodyExprView, BodyIr, BodyIrBuilder, BodyOperand, ControlExpr, ExprId, LocalIdx, MatchPlanIdx, RawOp}
+use luna_body_ir.{BodyExprView, BodyIr, BodyIrBuilder, BodyOperand, ControlExpr, ExprId, LocalIdx, MatchPlanIdx, PatId, RawOp, RawPatOp}
 use luna_pool.{TermId, TypeRef}
 use passes.VerifyErr;
 use std.prelude.*;
@@ -196,10 +196,69 @@ impl Builder {
         }
     }
 
+    -- Prepend the executable parts of a pattern in reverse order.
+    -- Literal and constructor decisions have no ExprId of their own.
+    -- Keep all possible entry points of an OR so one alternative never
+    -- requires evaluation of another alternative's successful branch.
+    fn pattern_entries(*self, body: *BodyIr<>, id: PatId, starts: *Vec<ExprId>, misses: *Vec<ExprId>, depth: usize) -> !VerifyErr void {
+        return error VerifyErr.CfgMalformed while depth > 256usize;
+        let node = pattern_tree.Node.read(body, id)!;
+        if node.op == RawPatOp.OR {
+            var choices = Vec<ExprId>.new();
+            var later = Vec<ExprId>.new();
+            for i in 0usize..node.children {
+                var entries = Vec<ExprId>.new();
+                for j in 0usize..starts.len() {
+                    entries.push(starts[j].*);
+                }
+                let begin = misses.len();
+                self.pattern_entries(body, node.child(body, node.children - i - 1usize)!, entries.ref, misses, depth + 1usize)!;
+                for j in begin..misses.len() {
+                    for k in 0usize..later.len() {
+                        self.link(misses[j].*, later[k].*, .normal);
+                    }
+                }
+                for j in 0usize..entries.len() {
+                    let entry = entries[j].*;
+                    var found = false;
+                    for k in 0usize..choices.len() {
+                        found = found or entry == choices[k].*;
+                    }
+                    if not found {
+                        choices.push(entry);
+                    }
+                }
+                later = entries;
+            }
+            starts.truncate(0usize);
+            for j in 0usize..choices.len() {
+                starts.push(choices[j].*);
+            }
+            return;
+        }
+        for i in 0usize..node.children {
+            let ordinal = node.children - i - 1usize;
+            if ordinal == 0usize and (node.op == RawPatOp.GUARD or node.op == RawPatOp.THEN) {
+                let guarded = node.op == RawPatOp.GUARD;
+                let raw = if guarded { node.first.as(u32) } else { body.pat_extra_slice().get(node.first).ok_or(VerifyErr.CfgMalformed)! }
+                let value = ExprId.new(raw).ok_or(VerifyErr.CfgMalformed)!;
+                let entry = self.child(value)!;
+                for j in 0usize..starts.len() {
+                    self.link(value, starts[j].*, if guarded { EdgeKind.yes } else { EdgeKind.normal });
+                }
+                misses.push(value);
+                starts.truncate(0usize);
+                starts.push(entry);
+            }
+            self.pattern_entries(body, node.child(body, ordinal)!, starts, misses, depth + 1usize)!;
+        }
+    }
+
     fn alternatives(*self, body: *BodyIr<>, source: ExprId, pi: MatchPlanIdx) -> !VerifyErr void {
         let plan = body.plan_of(pi).ok_or(VerifyErr.CfgMalformed)!;
         return error VerifyErr.CfgMalformed while plan.arms.end_usize() > body.arms_slice().len();
         var guards = Vec<ExprId>.new();
+        var starts = Vec<ExprId>.new();
         for i in plan.arms.start_usize()..plan.arms.end_usize() {
             let arm = body.arms_slice()[i].*;
             continue while not arm.reachable;
@@ -209,11 +268,18 @@ impl Builder {
                 first = self.child(g)!;
                 self.link(g, entry, .yes);
             }
-            self.link(source, first, .arm(i.as(u32)));
-            self.link(arm.body, self.current.*, .normal);
-            for j in 0usize..guards.len() {
-                self.link(guards[j].*, first, .guard_miss(i.as(u32)));
+            let previous = guards.len();
+            starts.truncate(0usize);
+            starts.push(first);
+            self.pattern_entries(body, arm.pattern, starts.ref, guards.ref, 0usize)!;
+            for k in 0usize..starts.len() {
+                let target = starts[k].*;
+                self.link(source, target, .arm(i.as(u32)));
+                for j in 0usize..previous {
+                    self.link(guards[j].*, target, .guard_miss(i.as(u32)));
+                }
             }
+            self.link(arm.body, self.current.*, .normal);
             if arm.guard is g? do {
                 guards.push(g);
             }
@@ -600,4 +666,28 @@ test cfg_bit_operations_evaluate_both_values_and_dynamic_selectors {
         std.panic.assert_eq(next.len(), 1usize);
         std.panic.assert_eq(next[0usize].to.*, order[i].*);
     }
+}
+
+test cfg_enters_then_subject_after_left_guard_before_matching_the_right {
+    var b = BodyIrBuilder<>.new(DeclId.new(2u32).unwrap());
+    let t = TypeRef.pure_core(TermId.TY_BOOL);
+    let input = b.push_expr(RawOp.LIT_BOOL, 1u64, t);
+    let guard = b.push_expr(RawOp.LIT_BOOL, 1u64, t);
+    let subject = b.push_expr(RawOp.LIT_BOOL, 0u64, t);
+    let yes = b.push_expr(RawOp.LIT_BOOL, 1u64, t);
+    let no = b.push_expr(RawOp.LIT_BOOL, 0u64, t);
+    let wild = b.push_pattern(RawPatOp.WILD, 0u64);
+    let left = b.push_pattern(RawPatOp.GUARD, luna_body_ir.pack2(wild.raw_u32(), guard.raw_u32()));
+    let right = b.push_pattern(RawPatOp.LIT_INLINE, 0u64);
+    let pair = b.then_pattern(left, subject, right).unwrap();
+    let arms = [luna_body_ir.MatchArm { pattern: pair, body: yes }, luna_body_ir.MatchArm { pattern: wild, body: no }];
+    let plan = b.compile_match(t, arms.as_slice()).unwrap();
+    let root = b.match_expr(input, plan, t).unwrap();
+    let body = b.finish(root).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    std.panic.assert(graph.reachable(guard));
+    std.panic.assert(graph.reachable(subject));
+    std.panic.assert_eq(graph.outgoing(guard)[0usize].to.*, subject);
+    std.panic.assert_eq(graph.outgoing(subject)[0usize].to.*, yes);
+    std.panic.assert_eq(graph.outgoing(subject)[1usize].to.*, no);
 }

@@ -2,7 +2,7 @@
     Pattern constructors own their separate extra column. Append the row
     only after checking child indices and reserving all payload space.
 -}
-use body_ids.{LocalIdx, PatId, RawPatOp}
+use body_ids.{ExprId, LocalIdx, PatId, RawPatOp}
 use builder.{BodyErr, BodyIrBuilder, pack2, room}
 use luna_base.{DeclId, ItemRelSpan}
 use std.mem.{Allocator, DecideAllocErr}
@@ -28,6 +28,32 @@ impl:pat_builder BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator,
         return error BodyErr.InvalidPattern while inner.index() >= self.body.pat_count();
         let op = if observe { RawPatOp.OBSERVE } else { RawPatOp.BINDING }
         self.push_pattern(op, pack2(local.raw_u32(), inner.raw_u32()), .span = span)!
+    }
+
+    pub fn then_pattern(
+        *self,
+        first: PatId,
+        value: ExprId,
+        next: PatId,
+        .span: ItemRelSpan = ItemRelSpan.SYNTHETIC,
+    ) -> !DecideAllocErr(alloc) !BodyErr PatId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and kill(self.body.state_view(), .heap)
+                and read(.heap)
+                and write(.heap)
+                and system(),
+    {
+        return error BodyErr.InvalidPattern while first.index() >= self.body.pat_count() or next.index() >= self.body.pat_count();
+        return error BodyErr.InvalidExpression while value.index() >= self.body.expr_count();
+        let words = self.body.patterns.extra;
+        let pair = room(words.len(), 2usize)!;
+        words.reserve(2usize)!;
+        let pat = self.push_pattern(RawPatOp.THEN, pack2(first.raw_u32(), pair.start), .span = span)!;
+        words.push(value.raw_u32())!;
+        words.push(next.raw_u32())!;
+        pat
     }
 
     pub fn variant_pattern(
