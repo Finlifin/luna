@@ -41,7 +41,7 @@ impl Native {
         let opts = self.options.*;
         var cases = Vec<luna_iir.CodegenOptionCase>.new();
         let units = codegen.instances<fc>(self.pkg.*, selected, opts, self.bindings.*, null, .cases = cases.ref)!;
-        let info = codegen_inputs.snapshot(fc, units.as_slice(), cases)!;
+        let info = codegen_inputs.snapshot(fc, units.as_slice(), cases, .sources = if opts.debug == .none { null } else { self.sources.* })!;
         let cfg = CodegenConfig {
             target: opts.target,
             opt_level: opts.opt_level,
@@ -147,4 +147,17 @@ fn execute(
     let output = destination(req, "")!;
     linker.publish(req, bytes.ref, opts.thin_lto, output.as_str(), log)!;
     0i32
+}
+
+test debug_subprograms_use_source_map_coordinates {
+    let req = SemanticRequest { path: "compiler-neo/driver/fixtures/wave5/error.fl" }
+    var opts = SessionOptions.default_options();
+    opts.debug = .full;
+    opts.no_cache = true;
+    var driver = engine.DriverEngine<>.new(opts);
+    let dump = driver.execute_semantic(.dump_cmd(.llvm), req).unwrap();
+    std.panic.assert_eq(dump.exit_code, 0i32);
+    let text = dump.payload.as_str();
+    std.panic.assert(text.contains("error.fl") and text.contains("!DISubprogram"));
+    std.panic.assert(text.contains("line: 5,") and text.contains("line: 9,") and text.contains("line: 13,"));
 }

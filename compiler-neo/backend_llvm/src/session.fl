@@ -3,7 +3,7 @@
     an independent context, module and PIC machine. Copy the final bytes
     while the LLVM-owned message or memory buffer is still alive.
 -}
-use llvm_kit.{Context, DebugDetail, Llvm, LlvmErr, TargetMachine, TargetOptions}
+use llvm_kit.{Llvm, LlvmErr, TargetMachine, TargetOptions}
 use luna_base.{TargetSpec, str_as_bytes}
 use luna_iir.CodegenConfig;
 use std.prelude.*;
@@ -60,11 +60,6 @@ fn compile(api: *Llvm, module: llvm_kit.Module, cfg: *CodegenConfig) -> !LlvmErr
     let options = TargetOptions { triple: name.as_str(), opt_level: if cfg.opt_size.* > 0u8 { 2u8 } else { cfg.opt_level.* } }
     let machine = TargetMachine.create(api, options)!;
     machine.configure(module.ref)!;
-    if cfg.debug.* != .none {
-        let detail = if cfg.debug.* == .full { DebugDetail.full } else { DebugDetail.lines }
-        let debug = module.debug_info("luna.fl", ".", detail, options.opt_level != 0u8)!;
-        debug.annotate_all()!;
-    }
     module.verify()!;
     let (major, _, _) = api.version();
     let passes = std.fmt.format("{}<{}>", if cfg.lto.* == .thin_lto { "thinlto-pre-link" } else { "default" }, level(cfg, major)!);

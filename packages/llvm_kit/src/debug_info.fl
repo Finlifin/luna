@@ -100,7 +100,7 @@ impl DebugInfo {
         unsafe { api.LLVMDIBuilderCreateBasicType.get()(self.raw.*, text.ptr(), text.len(), bits, encoding, 0i32) }
     }
 
-    fn attach(*self, function: Handle, line: u32) -> !LlvmErr void {
+    fn attach(*self, function: Handle, line: u32, source: Handle) -> !LlvmErr void {
         let module = self.module.*;
         let api = module.context.*.api.*;
         let first_block = unsafe { api.LLVMGetFirstBasicBlock.get()(function) }
@@ -120,28 +120,13 @@ impl DebugInfo {
             }
         }
         let location = unsafe {
-            let signature = api.LLVMDIBuilderCreateSubroutineType.get()(self.raw.*, self.file.*, types.as_ptr(), types.len().as(u32), 0i32);
+            let signature = api.LLVMDIBuilderCreateSubroutineType.get()(self.raw.*, source, types.as_ptr(), types.len().as(u32), 0i32);
             let linkage = api.LLVMGetLinkage.get()(function);
             let local = if linkage == 8i32 or linkage == 9i32 { 1i32 } else { 0i32 }
             let sub =
                 api
                     .LLVMDIBuilderCreateFunction
-                    .get()(
-                        self.raw.*,
-                        self.file.*,
-                        name,
-                        size,
-                        name,
-                        size,
-                        self.file.*,
-                        line,
-                        signature,
-                        local,
-                        1i32,
-                        line,
-                        0i32,
-                        self.optimized.*.as(i32),
-                    );
+                    .get()(self.raw.*, source, name, size, name, size, source, line, signature, local, 1i32, line, 0i32, self.optimized.*.as(i32));
             api.LLVMSetSubprogram.get()(function, sub);
             api.LLVMDIBuilderCreateDebugLocation.get()(module.context.*.raw.*, line, 0u32, sub, null)
         }
@@ -158,14 +143,19 @@ impl DebugInfo {
         }
     }
 
-    pub fn annotate(*self, symbol: str, first_line: u32) -> !LlvmErr void {
+    pub fn annotate(*self, symbol: str, first_line: u32, .file: str = "", .directory: str = ".") -> !LlvmErr void {
         let module = self.module.*;
         let api = module.context.*.api.*;
         let handle = with_cstr(symbol, |p| unsafe { api.LLVMGetNamedFunction.get()(module.raw.*, p) })! {
             _ => return error LlvmErr.InvalidName,
         }
         let fun? = handle else { return error LlvmErr.InvalidName; }
-        self.attach(fun, first_line)
+        let source = if file.is_empty() {
+            self.file.*
+        } else {
+            unsafe { api.LLVMDIBuilderCreateFile.get()(self.raw.*, file.ptr(), file.len(), directory.ptr(), directory.len()) }
+        }
+        self.attach(fun, first_line, source)
     }
 
     -- Fill unannotated definitions, excluding external declarations and
@@ -176,7 +166,7 @@ impl DebugInfo {
         var current = unsafe { api.LLVMGetFirstFunction.get()(module.raw.*) }
         while current is fun? do {
             if unsafe { api.LLVMGetFirstBasicBlock.get()(fun).is_some() and api.LLVMGetSubprogram.get()(fun).is_none() } {
-                self.attach(fun, 0u32)!;
+                self.attach(fun, 0u32, self.file.*)!;
             }
             current = unsafe { api.LLVMGetNextFunction.get()(fun) }
         }

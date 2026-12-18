@@ -169,13 +169,8 @@ impl:globals Writer {
         } else {
             return error LlvmBackendErr.UnsupportedIirOp while size.size != 0u64;
         }
-        var name = std.fmt.format("_FL3D{}_", decl.raw_u32());
-        if m.cfg.*.info.* is info? do {
-            let digest = info.digest.*.bytes;
-            for i in 0usize..16usize {
-                std.fmt.format_into(name.ref, "{}_", digest[i].*);
-            }
-        }
+        let (pkg, origin) = m.owner(decl);
+        let name = std.fmt.format("_FL3D{}_{}_{}", pkg, origin, decl.raw_u32());
         let value = if initializer is init? do { init } else { self.f.*.constant_bytes(data.bytes.as_slice()) }
         let global = if source.is_none() {
             m.ir.*.global_variable(value, .symbol = name.as_str())! {

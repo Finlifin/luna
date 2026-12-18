@@ -60,6 +60,10 @@ derive Clone, Copy, Eq, Debug for DebugLevel;
 -- Frozen declaration inputs for a code generation session. A backend
 -- borrows this snapshot and never enters an FCU query or reads a body.
 pub struct CodegenDecl {
+    pub owner_pkg: ?PackageId = null,
+    pub owner_module: u32 = 0u32,
+    pub source_path: ?SymId = null,
+    pub source_line: u32 = 0u32,
     pub name: SymId,
     pub kind: NominalKind,
     pub niche: luna_pool.NicheKind = .none,

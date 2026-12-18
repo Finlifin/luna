@@ -80,6 +80,11 @@ impl Program {
         info.strings.*.get(entry.name).unwrap_or("")
     }
 
+    fn owner(*self, id: DeclId) -> Tuple<u32, u32> {
+        let d? = self.decl(id) else { return (65536u32, 0u32); }
+        (if d.owner_pkg is pkg? do { pkg.raw_u16().as(u32) } else { 65536u32 }, d.owner_module)
+    }
+
     fn import_convention(*self, id: DeclId) -> luna_iir.CallConv {
         if self.decl(id) is d? do {
             if d.link is link? do {
@@ -126,7 +131,8 @@ impl Program {
         var hash = Sha256Hasher.new();
         hash.write_str("FL3.function");
         hash.write_str(name);
-        let stamp = std.fmt.format(".{}.{}", key.decl.raw_u32(), key.env_abi_kind'tag_name);
+        let (pkg, origin) = self.owner(key.decl);
+        let stamp = std.fmt.format(".{}.{}.{}.{}", pkg, origin, key.decl.raw_u32(), key.env_abi_kind'tag_name);
         hash.write_str(stamp.as_str());
         let args = key.erased_abi_args.bytes;
         let dispatch = key.dispatch_hash.bytes;
@@ -172,5 +178,35 @@ fn render(ctx: *llvm_kit.Context, ir: *llvm_kit.Module, cgu: *CguUnit<>, pool: *
             _ => return error LlvmBackendErr.VerificationFailed,
         }
         emit_fn.function(unit, module.ref)!;
+    }
+    if cfg.debug.* != .none {
+        let detail = if cfg.debug.* == .full { llvm_kit.DebugDetail.full } else { llvm_kit.DebugDetail.lines }
+        var primary: str = "<generated>";
+        if cfg.info.* is info? do {
+            for i in 0usize..cgu.units.len() {
+                let d? = module.decl(cgu.units[i].key.decl.*) else { continue; }
+                let file? = d.source_path else { continue; }
+                primary = info.strings.*.get(file).ok_or(LlvmBackendErr.VerificationFailed)!;
+                break;
+            }
+        }
+        let debug = ir.debug_info(primary, ".", detail, cfg.opt_level.* != 0u8 or cfg.opt_size.* != 0u8)! {
+            _ => return error LlvmBackendErr.EmitFailed,
+        }
+        if cfg.info.* is info? do {
+            for i in 0usize..cgu.units.len() {
+                let unit = cgu.units[i];
+                let d? = module.decl(unit.key.decl.*) else { continue; }
+                let file? = d.source_path else { continue; }
+                let path = info.strings.*.get(file).ok_or(LlvmBackendErr.VerificationFailed)!;
+                let symbol = module.symbol(unit.physical_key.*);
+                debug.annotate(symbol.as_str(), d.source_line, .file = path)! {
+                    _ => return error LlvmBackendErr.EmitFailed,
+                }
+            }
+        }
+        debug.annotate_all()! {
+            _ => return error LlvmBackendErr.EmitFailed,
+        }
     }
 }

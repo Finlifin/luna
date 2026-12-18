@@ -9,11 +9,16 @@ use luna_pool.{NicheKind, TermId}
 use requests.DriverErr;
 use std.prelude.*;
 
-fn snapshot(fc: *Fcu<>, units: Slice<luna_iir.IirUnit<>>, cases: Vec<luna_iir.CodegenOptionCase>) -> &fc !DriverErr CodegenInfo {
+fn snapshot(
+    fc: *Fcu<>,
+    units: Slice<luna_iir.IirUnit<>>,
+    cases: Vec<luna_iir.CodegenOptionCase>,
+    .sources: ?*source_map.SourceMap<> = null,
+) -> &fc !DriverErr CodegenInfo {
     var decls = Vec<CodegenDecl>.new();
     var fields = Vec<TermId>.new();
     var hash = Blake3Hasher.new();
-    hash.write_str("luna.codegen.inputs.v2");
+    hash.write_str("luna.codegen.inputs.v3");
     for i in 0usize..fc.decls.first_local().as(usize) + fc.decls.len() {
         let id = DeclId.new(i.as(u32)).ok_or(DriverErr.CompilationFailed)!;
         let meta = fc.metadata(id)! {
@@ -43,6 +48,22 @@ fn snapshot(fc: *Fcu<>, units: Slice<luna_iir.IirUnit<>>, cases: Vec<luna_iir.Co
             hash.write_u64(fc.pool.content_hash(field));
         }
         var row = CodegenDecl { name: meta.name, kind: meta.kind, niche: niche, fields: range, value: null, signature: null }
+        row.owner_module = meta.module;
+        hash.write_u32(meta.module);
+        if fc.decls.source(id) is src? do {
+            row.owner_pkg = src.pkg;
+            if sources is map? do {
+                let path = map.name(src.file).ok_or(DriverErr.CompilationFailed)!;
+                row.source_path = fc.strings.intern(path)! {
+                    _ => return error DriverErr.CompilationFailed,
+                }
+                row.source_line = map.byte_line_index(src.file, src.byte_origin.as(usize)).ok_or(DriverErr.CompilationFailed)!.as(u32) + 1u32;
+                hash.write_u64(path.byte_length());
+                hash.write_str(path);
+                hash.write_u32(row.source_line);
+            }
+        }
+        hash.write_u32(if row.owner_pkg is pkg? do { pkg.raw_u16().as(u32) } else { 65536u32 });
         if meta.abi is convention? do {
             let abi = fc.strings.get(convention).ok_or(DriverErr.CacheCorrupted)!;
             var link = luna_iir.FunctionLinkAttrs.default_internal();
