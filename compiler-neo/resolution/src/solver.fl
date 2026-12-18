@@ -168,3 +168,50 @@ where
     let query = Query { subject: ty, trait_decl: trait_decl, args: trait_args, phase: phase }
     search.select(query, builder, delivery)
 }
+
+-- The member name and its visibility belong to the caller. Match a
+-- single inherent head with the same substitution, nested requirements
+-- and rollback rules as a trait candidate, including imported slices.
+pub enum InherentMatch {
+    applicable(Vec<TypeRef>),
+    rejected,
+    failed(SelectOutcome),
+}
+
+pub fn match_inherent(
+    pt: *PerThread<fcu>,
+    subject: TypeRef,
+    entry: luna_fcu.ImplEntry,
+    phase: StagePhase,
+    world: *ImplOverlay<.A = OA, .allocator = oa>,
+    inf: *InferenceArena<.A = IA, .allocator = ia>,
+    ptc: *PtcSolver<.A = PA, .allocator = pa>,
+    .fuel: u32 = 65536u32,
+) -> InherentMatch
+where
+    quote fcu: *Fcu,
+    OA :- Allocator,
+    quote oa: lift *OA,
+    IA :- Allocator,
+    quote ia: lift *IA,
+    PA :- Allocator,
+    quote pa: lift *PA,
+{
+    return .rejected while not entry.inherent or not entry.args.is_empty();
+    var searcher = Search<OA, oa, IA, ia, PA, pa> { unit: fcu, world: world, inf: inf, ptc: ptc, fuel: fuel }
+    let candidate = overlay.Candidate { entry: entry, kind: .frozen_impl(entry.impl_decl), env: luna_pool.RuntimeEnvId.EMPTY, layer: 0u8 }
+    let q = Query { subject: subject, trait_decl: entry.impl_decl, args: Slice<TypeRef>.empty(), phase: phase }
+    var rank = search.Ranking { inputs: Vec<TypeRef>.new() }
+    searcher.ref.observe(q, candidate, rank.ref, 0u32)! {
+        .InvalidImage(e) => return .failed(.invalid_image(e)),
+        .Allocation => return .failed(.allocation_failed),
+        _ => return .failed(.budget_exceeded),
+    }
+
+    -- The phase of an inherent member follows its own declaration.
+    -- Only the constraints on the enclosing head are checked here.
+    return .applicable(rank.inputs) while rank.best.is_some();
+    let failure = rank.finish(q).outcome;
+    return .rejected while failure matches .no_matching_impl;
+    InherentMatch.failed(failure)
+}

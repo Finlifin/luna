@@ -194,3 +194,40 @@ test resource_classification_preserves_opaque_and_captured_obligations {
     let obj = classify_resource_traits(pt.ref, ty(erased), overlay.ref, inf.ref, ptc.ref).unwrap();
     std.panic.assert(obj.needs_drop and not obj.is_sync and not obj.is_send);
 }
+
+test inherent_heads_match_structurally_and_rollback_rejected_requirements {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let p = unit.ref.pool;
+    let t = p.try_bound(0u32, 0u32, 0u32).unwrap();
+    let subject = app(p, t);
+    let yes = ty(app(p, TermId.TY_U32));
+    let no = ty(app(p, TermId.TY_BOOL));
+    var index = ImplIndexBuilder.new();
+    let clauses = [luna_fcu.ImplRequirement.equal(t, TermId.TY_U32)];
+    let row = ImplEntry {
+        impl_decl: id(3u32),
+        trait_decl: id(3u32),
+        phase: .runtime,
+        subject: subject,
+        params: 1u32,
+        inherent: true,
+        constraints: index.requirements(clauses.as_slice()),
+    }
+    std.panic.assert(index.add_for(p, row));
+    unit.ref.impl_index.* = index.freeze();
+    var pt = PerThread<unit.ref>.new(0u8);
+    var world = ImplOverlay<>.new();
+    var inf = InferenceArena<>.new();
+    var ptc = PtcSolver<>.new();
+    let mark = inf.checkpoint();
+    let rejected = solver.match_inherent(pt.ref, no, row, .runtime_phase, world.ref, inf.ref, ptc.ref);
+    std.panic.assert(rejected matches .rejected);
+    let result = solver.match_inherent(pt.ref, yes, row, .runtime_phase, world.ref, inf.ref, ptc.ref);
+    let .applicable(args) = result else { std.panic.panic("inherent substitution"); }
+    std.panic.assert_eq(args.len(), 1usize);
+    std.panic.assert_eq(args.get(0usize), ty(TermId.TY_U32));
+    std.panic.assert_eq(mark, inf.checkpoint());
+    std
+        .panic
+        .assert(solver.match_inherent(pt.ref, yes, row, .runtime_phase, world.ref, inf.ref, ptc.ref, .fuel = 0u32) matches .failed(.budget_exceeded));
+}

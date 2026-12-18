@@ -6,10 +6,12 @@ pub use ptc.{PtcMark, PtcOutcome, PtcProp, PtcSolver, PtcUnknownReason}
 pub use solver.{
     AssocOutcome,
     CapabilityKind,
+    InherentMatch,
     PatternProtoKind,
     PatternViewWitness,
     ResourceTraits,
     SelectOutcome,
+    match_inherent,
     select_infer_impl,
     select_trait_impl,
 }
