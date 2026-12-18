@@ -21,6 +21,7 @@ struct Project {
     sysroot_count: usize,
     packages: Vec<PackageSources>,
     key: Digest256,
+    configuration: Digest256,
     eval_name: String<>,
     original_files: usize,
 }
@@ -143,10 +144,6 @@ fn load_package(
     for i in 0usize..snap.len() {
         let path? = snap.path(i) else { return error DriverErr.IoFailed; }
         feed(hash, path);
-        let text = snap.text(path)! {
-            _ => return error DriverErr.IoFailed,
-        }
-        feed(hash, text);
     }
     PackageSources.from_package(pkg, snap.ref, map, strings)! {
         _ => return error DriverErr.ManifestError,
@@ -192,7 +189,7 @@ fn read_project(
         _ => return error DriverErr.ManifestError,
     }
     var hash = Blake3Hasher.new();
-    hash.write_str("semantic-input/v1");
+    hash.write_str("semantic-input/v2");
     let abi = compiler_abi_hash(opts.target).bytes;
     hash.write_bytes(abi.as_slice());
     hash.write_u64(graph.primary_index.as(u64));
@@ -222,7 +219,15 @@ fn read_project(
         }
         inputs.push(input);
     }
+
+    -- A file revision changes the image key while preserving the
+    -- configuration, package order and file-id namespace.
+    let configuration = hash.finish_256();
+    for i in 0usize..map.len() {
+        feed(hash.ref, map.text(FileId.from_raw(i.as(u32)).unwrap()).unwrap());
+    }
     Project {
+        configuration: configuration,
         primary: graph.packages[graph.primary_index].id.*,
         roots: roots,
         sysroot_count: graph.sysroot_count,

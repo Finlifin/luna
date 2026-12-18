@@ -1,0 +1,1 @@
+pub const PACKAGE = { name: "revision", version: "0.1.0", namespace: "queries", entry: "src/lib.fl" }

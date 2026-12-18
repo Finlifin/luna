@@ -94,7 +94,7 @@ fn index_impls(fc: *Fcu<>, inputs: Slice<UnitInput>) -> !DriverErr void {
     fc.impl_index.* = builder.freeze();
 }
 
-fn analyze(fc: *Fcu<>, inputs: Slice<UnitInput>, jobs: u16, fuel: u64, discard: bool) -> !DriverErr void {
+fn analyze(fc: *Fcu<>, inputs: Slice<UnitInput>, jobs: u16, fuel: u64, discard: bool, .revision: ?*revisions.Revision = null) -> !DriverErr void {
     let workers = (jobs == 0u16).select(1usize, jobs.as(usize));
     return error DriverErr.InvalidRequest while workers > 128usize;
     var threads = ThreadPool<Job>.new(workers)! {
@@ -105,14 +105,24 @@ fn analyze(fc: *Fcu<>, inputs: Slice<UnitInput>, jobs: u16, fuel: u64, discard: 
     -- demanding its implementation heads and before submitting consumers.
     -- Even when an index fails, visit independent declarations for their
     -- diagnostics. No partially built index or body is published.
-    let indexed = index_impls(fc, inputs);
-    signatures(fc, inputs, threads.ref)!;
-    indexed!;
+    let refreshing = if revision is edit? do { edit.incremental.* } else { false }
+    if refreshing {
+        -- The revision barrier verified all impl and initializer inputs.
+        signatures(fc, inputs, threads.ref)!;
+    } else {
+        let indexed = index_impls(fc, inputs);
+        signatures(fc, inputs, threads.ref)!;
+        indexed!;
+    }
+
+    -- A dirty file may also contain unchanged generator bodies. Demand
+    -- them before submitting their consumers, reusing clean FCU slots.
     constants.initializers(fc, inputs, fuel)!;
     var pt = PerThread<fc>.new(0u8);
     var local = Vec<Pending>.new();
     var interfaces = Vec<Pending>.new();
     for i in 0usize..inputs.len() {
+        continue while refreshing and not revision.unwrap().changed[i].*;
         let input = inputs[i].*;
         for j in 0usize..input.range.len_usize() {
             let owner = input.hir.owners_slice()[j].*;

@@ -3,10 +3,11 @@
     indices are local to that snapshot. Never reuse them in another project
     or after the source order, build configuration or expansion inputs change.
 -}
-use luna_base.{CompilerDiag, DeclId, Digest128, Digest256, PackageId, stable_hash64_str}
-use luna_fcu.{AnalUnit, Fcu, Observation, PerThread, UnitResult}
+use luna_base.{CompilerDiag, DeclId, Digest128, Digest256, PackageId, SymId}
+use luna_fcu.{AnalUnit, Dependee, Fcu, Observation, PerThread, UnitResult}
 use project.Project;
 use requests.{DriverCommand, DriverErr, SemanticRequest}
+use revisions.Revision;
 use source_map.{FileId, SourceMap}
 use std.prelude.*;
 
@@ -16,6 +17,9 @@ pub struct CheckStats {
     pub invalidations: usize = 0usize,
     pub mounts: usize = 0usize,
     pub index_hits: usize = 0usize,
+    pub reused_files: usize = 0usize,
+    pub reused_bodies: usize = 0usize,
+    pub reused_indices: usize = 0usize,
 }
 
 derive Copy, Clone, Eq, Debug for CheckStats;
@@ -34,6 +38,9 @@ struct Epoch {
     path: String<>,
     dir: String<>,
     key: Digest256,
+    configuration: Digest256,
+    index_keys: Vec<Digest128>,
+    expanded: bool,
     root: AnalUnit,
     world: Fcu<>,
     code: i32,
@@ -69,19 +76,25 @@ fn copy_diagnostics(from: *Vec<CompilerDiag<>>, to: *Vec<CompilerDiag<>>) {
     }
 }
 
+-- File inputs occupy a disjoint namespace from dense declaration IDs.
+fn source(i: usize, digest: Digest128) -> Observation = Observation.new(.src_body_hash, 0x1_0000_0000u64 + i.as(u64), digest);
+
+fn module(i: usize) -> AnalUnit = AnalUnit.of(.module_exports, i.as(u32), .sub = 1u16);
+
 fn dependencies(key: Digest256, map: *SourceMap<>) -> Vec<Observation> {
     var observations = Vec<Observation>.new();
     observations.push(Observation.new(.build_config_key, 0u64, Digest128.from_blake3_256(key.bytes)));
     for i in 0usize..map.len() {
         let file = FileId.from_raw(i.as(u32)).unwrap();
-        let name = map.name(file).unwrap();
-        let text = map.text(file).unwrap();
-        observations.push(Observation.new(.src_body_hash, stable_hash64_str(name), Digest128.hash_str(text)));
+        observations.push(source(i, Digest128.hash_str(map.text(file).unwrap())));
     }
     observations
 }
 
-fn register(world: *Fcu<>, root: AnalUnit, inputs: Slice<Observation>, code: i32) -> !DriverErr void {
+fn publish(world: *Fcu<>, root: AnalUnit, inputs: Slice<Observation>, code: i32, digest: Digest128) -> !DriverErr void
+where
+    outcomes modify(world) and read(inputs, .heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+{
     var pt = PerThread<world>.new(0u8);
     let _ = pt
         .ensure_unit(
@@ -91,11 +104,51 @@ fn register(world: *Fcu<>, root: AnalUnit, inputs: Slice<Observation>, code: i32
                     for i in 0usize..inputs.len() {
                         worker.observe(inputs[i].*);
                     }
-                    UnitResult { handle: code.as(u32), digest: inputs[0usize].digest.* }
+                    UnitResult { handle: code.as(u32), digest: digest }
                 },
         )! {
         _ => return error DriverErr.CompilationFailed,
     }
+}
+
+fn register(world: *Fcu<>, root: AnalUnit, inputs: Slice<Observation>, code: i32, key: Digest256, references: Vec<Vec<usize>>) -> !DriverErr void {
+    var outputs = Vec<Observation>.new();
+    outputs.push(inputs[0usize].*);
+    for i in 0usize..inputs.len() - 1usize {
+        let own = inputs[i + 1usize].*;
+        let unit = module(i);
+        var reads = Vec<Observation>.new();
+        reads.push(own);
+        if references.get_ref(i) is refs? do {
+            for j in 0usize..refs.len() {
+                reads.push(inputs[refs.get(j).unwrap() + 1usize].*);
+            }
+        }
+        publish(world, unit, reads.as_slice(), 0i32, own.digest)!;
+        outputs.push(Observation { dependee: Dependee.of(unit), digest: own.digest });
+    }
+    publish(world, root, outputs.as_slice(), code, Digest128.from_blake3_256(key.bytes))
+}
+
+fn adopt(epoch: Epoch, project: *Project, map: *SourceMap<>, fc: *Fcu<>, rev: *Revision) {
+    return while not compatible(epoch.ref, project, fc);
+    rev.collect(epoch.ref.world, map.len());
+    rev.previous.* = epoch.index;
+    rev.previous_keys.* = epoch.index_keys;
+    fc.* = epoch.world;
+}
+
+fn compatible(prev: *Epoch, project: *Project, fc: *Fcu<>) -> bool {
+    return false while prev.expanded.* or prev.code.* != 0i32 or not prev.messages.is_empty();
+    return false while prev.configuration.* != project.configuration.* or prev.world.mounted_image_count() != 0usize;
+
+    -- read_project has interned the package names and import aliases.
+    -- Only reuse the interner if those symbols have identical IDs.
+    for i in 0usize..fc.strings.len() {
+        let sym = SymId.new(i.as(u32)).unwrap();
+        return false while fc.strings.get(sym) != prev.world.strings.get(sym);
+    }
+    true
 }
 
 fn local_summary(world: *Fcu<>, primary: PackageId, name: str) -> !DriverErr ?String<> {
@@ -127,14 +180,30 @@ impl Session {
             -- A typed index has gone through verification, but does not
             -- by itself fulfill a request to publish a disk image.
             continue while need == .checked and product == .typed and not req.cache_dir.is_empty();
-            let inputs = dependencies(project.key.*, map);
-            let key = project.key.*;
+            continue while prev.key.* != project.key.*;
             let epoch = self.epochs.remove(i).unwrap();
-            let clean = epoch.world.verify_or_invalidate(epoch.root, inputs.as_slice());
-            if not clean or epoch.key != key {
-                self.stats.invalidations.* += 1usize;
-                continue;
+            let inputs = dependencies(project.configuration.*, map);
+            if epoch.world.verify_or_invalidate(epoch.root, inputs.as_slice()) {
+                return epoch;
             }
+            self.stats.invalidations.* += 1usize;
+        }
+        null
+    }
+
+    -- Move an older world into the private compilation transaction.
+    -- No partially refreshed products are visible to another request.
+    fn begin_revision(*self, req: SemanticRequest, project: *Project, map: *SourceMap<>, need: Product) -> ?Epoch {
+        var next = self.epochs.len();
+        while next != 0usize {
+            next -= 1usize;
+            let prev = self.epochs[next];
+            continue while prev.path.as_str() != req.path or prev.dir.as_str() != req.cache_dir or prev.key.* == project.key.*;
+            continue while prev.product.* != need;
+            let epoch = self.epochs.remove(next).unwrap();
+            self.stats.invalidations.* += 1usize;
+            let inputs = dependencies(project.configuration.*, map);
+            let _ = epoch.world.verify_or_invalidate(epoch.root, inputs.as_slice());
             return epoch;
         }
         null
@@ -177,8 +246,9 @@ impl Session {
         fc: Fcu<>,
         code: i32,
         diags: *Vec<CompilerDiag<>>,
+        .revision: Revision = Revision {},
     ) -> !DriverErr void {
-        self.remember(req, project, map, fc, code, diags, .checked, Vec<outline.Hit>.new())
+        self.remember(req, project, map, fc, code, diags, .checked, Vec<outline.Hit>.new(), revision)
     }
 
     fn remember(
@@ -191,12 +261,16 @@ impl Session {
         diags: *Vec<CompilerDiag<>>,
         product: Product,
         index: Vec<outline.Hit>,
+        revision: Revision,
     ) -> !DriverErr void {
         -- Expanded sources require their generated source map for diagnostics.
         return while map.len() != project.original_files.* and not diags.is_empty();
         let root = AnalUnit.of(.package_attrs, project.primary.*.index().as(u32), .sub = 1u16);
-        let inputs = dependencies(project.key.*, map);
-        register(fc.ref, root, inputs.as_slice(), code)!;
+        let inputs = dependencies(project.configuration.*, map);
+        register(fc.ref, root, inputs.as_slice(), code, project.key.*, revision.references)!;
+        self.stats.reused_files.* += revision.reused_files;
+        self.stats.reused_bodies.* += revision.reused_bodies;
+        self.stats.reused_indices.* += revision.reused_indices;
         var messages = Vec<CompilerDiag<>>.new();
         copy_diagnostics(diags, messages.ref);
         if self.epochs.len() >= 4usize {
@@ -211,6 +285,9 @@ impl Session {
                     path: String<>.from_str(req.path),
                     dir: String<>.from_str(req.cache_dir),
                     key: project.key.*,
+                    configuration: project.configuration.*,
+                    index_keys: revision.keys,
+                    expanded: map.len() != project.original_files.*,
                     root: root,
                     world: fc,
                     code: code,

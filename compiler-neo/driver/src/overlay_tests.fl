@@ -148,3 +148,72 @@ test invalid_impl_preserves_independent_signature_diagnostics {
     }
     std.panic.assert(impl_error and sig_error);
 }
+
+test resident_file_revisions_preserve_independent_units_and_refresh_callers {
+    let root = "compiler-neo/driver/fixtures/wave65_edit";
+    let path = "compiler-neo/driver/fixtures/wave65_edit/src/api.fl";
+    let request = SemanticRequest { path: root }
+    let inspect = SemanticRequest { path: root, entry: "other" }
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    std.panic.assert_eq(engine.execute_semantic(.check_cmd, request).unwrap().exit_code, 0i32);
+    let before = engine.execute_semantic(.inspect_cmd(.verify_insp), inspect).unwrap();
+    std.panic.assert(before.payload.contains("(bytes 96)"));
+    engine.set_overlay(path, "pub fn load(value: u32) -> u32 { value + 1u32 }").unwrap();
+    let changed = engine.execute_semantic(.check_cmd, request).unwrap();
+    std.panic.assert_eq(changed.exit_code, 0i32);
+    let stats = engine.check_stats();
+    std.panic.assert_eq(stats.reused_files, 1usize);
+    std.panic.assert_eq(stats.reused_bodies, 1usize);
+    let after = engine.execute_semantic(.inspect_cmd(.verify_insp), inspect).unwrap();
+    std.panic.assert_eq(after.payload.as_str(), before.payload.as_str());
+
+    -- A change to the result type must reach the caller's untouched file.
+    engine.set_overlay(path, "pub fn load(value: u32) -> bool { true }").unwrap();
+    let invalid = engine.execute_semantic(.check_cmd, request).unwrap();
+    std.panic.assert_eq(invalid.exit_code, 1i32);
+    let span = invalid.diagnostics[0usize].primary.*;
+    std.panic.assert(invalid.sources.name(span.file).unwrap().ends_with("src/lib.fl"));
+    std.panic.assert_eq(engine.check_stats().reused_bodies, 2usize);
+    std.panic.assert(engine.clear_overlay(path));
+    let repaired = engine.execute_semantic(.check_cmd, request).unwrap();
+    std.panic.assert_eq(repaired.exit_code, 0i32);
+    std.panic.assert(repaired.diagnostics.is_empty());
+}
+
+test resident_index_keys_include_binding_destinations {
+    let root = "compiler-neo/driver/fixtures/wave65_edit";
+    let file = "compiler-neo/driver/fixtures/wave65_edit/src/api.fl";
+    let request = SemanticRequest { path: root, entry: "load" }
+    var opts = SessionOptions.default_options();
+    opts.format = .json;
+    var engine = DriverEngine<>.new(opts);
+    let initial = engine.execute_semantic(.query_cmd(.refs_q), request).unwrap();
+    std.panic.assert(initial.payload.contains("resolved_def"));
+    engine.set_overlay(file, "pub fn load(value: u32) -> u32 { value + 2u32 }").unwrap();
+    let one = engine.execute_semantic(.query_cmd(.refs_q), request).unwrap();
+    std.panic.assert(one.payload.contains("resolved_def") and one.payload.contains("api.fl"));
+    std.panic.assert_eq(engine.check_stats().reused_indices, 2usize);
+    engine.set_overlay(file, "fn hidden() {} pub fn load(value: u32) -> u32 { value }").unwrap();
+    let shifted = engine.execute_semantic(.query_cmd(.refs_q), request).unwrap();
+    std.panic.assert(shifted.payload.contains("resolved_def") and shifted.payload.contains("api.fl"));
+    std.panic.assert_eq(engine.check_stats().reused_indices, 2usize);
+}
+
+test typed_edits_refresh_expression_spans_and_do_not_reuse_stale_types {
+    let root = "compiler-neo/driver/fixtures/wave65_edit";
+    let file = "compiler-neo/driver/fixtures/wave65_edit/src/unrelated.fl";
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var request = SemanticRequest { path: root, file: file, offset: 25usize }
+    engine.set_overlay(file, "pub fn other() -> bool { true }").unwrap();
+    let first = engine.execute_semantic(.query_cmd(.type_q), request).unwrap();
+    std.panic.assert(first.payload.contains("bool"));
+    engine.set_overlay(file, "pub fn other() -> u32 { 42u32 }").unwrap();
+    let updated = engine.execute_semantic(.query_cmd(.type_q), request).unwrap();
+    std.panic.assert(updated.payload.contains("u32") and not updated.payload.contains("bool"));
+    std.panic.assert_eq(engine.check_stats().reused_files, 2usize);
+    request.recover_index = true;
+    request.offset = 8usize;
+    engine.set_overlay(file, "pub fn other() -> bool { true } pub fn unfinished(").unwrap();
+    let partial = engine.execute_semantic(.query_cmd(.type_q), request).unwrap();
+    std.panic.assert(partial.exit_code != 0i32 and partial.payload.contains("bool") and not partial.payload.contains("u32"));
+}

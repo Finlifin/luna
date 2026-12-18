@@ -5,6 +5,7 @@ use luna_elab.{UnitInput, ingest_file}
 use luna_fcu.{Fcu, mount_cache_entry, publish_cache_entry}
 use project.{Project, link_owners, lower_inputs, read_project, resolve_inputs}
 use requests.{DriverCommand, DriverErr, DriverResponse, SemanticRequest, SessionOptions}
+use revisions.Revision;
 use source_map.SourceMap;
 use std.prelude.*;
 
@@ -39,10 +40,11 @@ fn compile(
     entry: str,
     discard: bool,
     bindings: ?*codegen.Bindings,
+    .revision: ?*Revision = null,
 ) -> !DriverErr ?DeclId {
     let scope = resolve_inputs(project, sources, fc.strings, diags)!;
     let files = lower_inputs(project, scope.ref, sources, fc.strings, diags)!;
-    compile_resolved(fc, project, sources, diags, jobs, fuel, entry, discard, bindings, scope.ref, files)
+    compile_resolved(fc, project, sources, diags, jobs, fuel, entry, discard, bindings, scope.ref, files, .revision = revision)
 }
 
 fn compile_resolved(
@@ -57,6 +59,7 @@ fn compile_resolved(
     bindings: ?*codegen.Bindings,
     scope: *luna_resolve.ResolvedPackageSet<>,
     lowered: Vec<luna_hir.FileHir<>>,
+    .revision: ?*Revision = null,
 ) -> !DriverErr ?DeclId {
     var files = Vec<luna_hir.FileHir<>>.new();
     files.append(lowered.ref);
@@ -84,8 +87,23 @@ fn compile_resolved(
     var links = Vec<?DeclId>.new();
     var ranges = Vec<luna_base.ExtraSlice>.new();
     var inputs = Vec<UnitInput>.new();
+    var cursor = 0u32;
+    if revision is edit? do {
+        edit.prepare(fc, files.ref);
+    }
     for i in 0usize..files.len() {
-        let range = ingest_file(fc, files[i]);
+        let range = if revision is edit? do {
+            if edit.incremental.* {
+                let existing = luna_base.ExtraSlice.new(cursor, files[i].owner_count().as(u32)).unwrap();
+                return error DriverErr.CompilationFailed while not edit.refresh(fc, files[i], i, existing);
+                existing
+            } else {
+                ingest_file(fc, files[i])
+            }
+        } else {
+            ingest_file(fc, files[i])
+        }
+        cursor += range.len;
         let input = UnitInput.new(files[i], range).unwrap();
         link_owners(input, links.ref)!;
         luna_elab.prepare_literals(fc, input);
@@ -112,7 +130,10 @@ fn compile_resolved(
         inputs[i].package_name.* = names.get(files[i].pkg.*.index());
         inputs[i].module_name.* = paths.get(files[i].module.*.index());
     }
-    analyze(fc, inputs.as_slice(), jobs, fuel, discard)!;
+    if revision is edit? do {
+        edit.trace(fc, inputs.as_slice());
+    }
+    analyze(fc, inputs.as_slice(), jobs, fuel, discard, .revision = revision)!;
     if bindings is output? do {
         if not inputs.is_empty() {
             output.world.* = luna_elab.protocol_overlay<fc>(inputs.get(0usize).unwrap());
@@ -157,9 +178,13 @@ fn process(
             return DriverResponse<> { exit_code: 0i32, payload: hot, sources: sources, diagnostics: diags }
         }
     }
+    var edit = Revision {}
     if checkable and cmd == .check_cmd {
         if state is shared? do {
             shared.stats.checks.* += 1usize;
+            if shared.begin_revision(req, project.ref, sources.ref, .checked) is epoch? do {
+                resident.adopt(epoch, project.ref, sources.ref, fc.ref, edit.ref);
+            }
         }
     }
     var code = 0i32;
@@ -176,6 +201,7 @@ fn process(
         entry,
         cmd == .check_cmd or cmd == .inspect_cmd(.verify_insp),
         if native or cmd == .dump_cmd(.iir) { bindings.ref } else { null },
+        .revision = if checkable and cmd == .check_cmd and state.is_some() { edit.ref } else { null },
     )! {
         .CompilationFailed => {
             code = 1i32;
@@ -244,14 +270,17 @@ fn process(
         let at = DiagSpan.new(source_map.FileId.from_raw(0u32).unwrap(), 0u32, 0u32);
         diags.push(CompilerDiag<>.new(DiagCode.new(5299u16), .error_sev, at, "semantic query failed without a result"));
     }
-    if code == 0i32 and cache and diags.is_empty() {
+
+    -- Resident worlds retain old interner entries. Publishing those would
+    -- make the image depend on edit history. Only persist a fresh world.
+    if code == 0i32 and cache and diags.is_empty() and edit.changed.is_empty() {
         let _ = publish_cache_entry(fc.ref, project.primary, req.cache_dir, project.key)! {
             _ => return error DriverErr.IoFailed,
         }
     }
     if checkable and cmd == .check_cmd {
         if state is shared? do {
-            shared.store(req, project.ref, sources.ref, fc, code, diags.ref)!;
+            shared.store(req, project.ref, sources.ref, fc, code, diags.ref, .revision = edit)!;
         }
     }
     DriverResponse<> { exit_code: code, payload: payload, sources: sources, diagnostics: diags }

@@ -215,6 +215,34 @@ fn collect(
     }
 }
 
+-- A byte-identical file can still have different binding targets
+-- after import or declaration edits in a sibling module.
+fn index_key(h: *FileHir<>, scope: *ResolvedPackageSet<>) -> luna_base.Digest128 {
+    var hash = luna_base.Blake3Hasher.new();
+    hash.write_u32(h.module.*.raw_u32());
+    for i in 0usize..h.node_count() {
+        let id = HirNodeId.new(i).unwrap();
+        let node = h.node(id).unwrap();
+        let name? = node.name else { continue; }
+        hash.write_u32(i.as(u32));
+        hash.write_u32(name.raw_u32());
+        project.feed(hash.ref, h.kind_name(id));
+        node.element match {
+            .item(index) => hash.write_u32(h.owner(index).unwrap().decl_id.raw_u32()),
+            .expr(e) => {
+                if h.expr_tag(e) == .resolved_def {
+                    hash.write_u64(h.expr_raw_data(e).unwrap());
+                }
+                if import_target(scope, h.module.*, name) is .declared(decl)? do {
+                    hash.write_u32(decl.raw_u32());
+                }
+            },
+            _ => {},
+        }
+    }
+    hash.finish_128()
+}
+
 fn index(
     files: *Vec<FileHir<>>,
     scope: *ResolvedPackageSet<>,
@@ -222,11 +250,26 @@ fn index(
     strings: *StringPool<>,
     original: usize,
     primary: luna_base.PackageId,
+    .revision: ?*revisions.Revision = null,
 ) -> !DriverErr Vec<Hit> {
     var hits = Vec<Hit>.new();
+    var cursor = 0usize;
     for i in 0usize..files.len() {
         let h = files[i];
         let id = h.file.*;
+        if revision is edit? do {
+            let key = index_key(h, scope);
+            edit.keys.push(key);
+            let start = cursor;
+            while cursor < edit.previous.len() and edit.previous[cursor].span.file.* == id {
+                cursor += 1usize;
+            }
+            if original == map.len() and edit.changed.get(i) == false and edit.previous_keys.get(i) == key {
+                hits.extend_from_slice(edit.previous.as_slice().slice(start, cursor).unwrap());
+                edit.reused_indices.* += 1usize;
+                continue;
+            }
+        }
         let words = identifiers<map, id>(strings)!;
         collect(strings, h, scope, hits.ref, words.ref, i >= original or FileId.from_raw(i.as(u32)) != id, h.pkg.* == primary)!;
     }

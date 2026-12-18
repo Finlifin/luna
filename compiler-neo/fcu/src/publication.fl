@@ -152,6 +152,39 @@ impl:verified_products DenseDeclTable {
 }
 
 impl:verified_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    -- The caller exclusively owns this epoch and has checked dense
+    -- identities for every file. Reset the provider and payload together
+    -- before admitting any jobs. Unaffected signatures remain available.
+    pub fn refresh_source(*self, id: DeclId, next: decl_table.DeclSource) -> bool
+    where
+        outcomes modify(self) and read(.heap, .external) and write(.heap, .external) and kill(self.decls.storage, .heap, .external) and system(),
+    {
+        let guard = self.decls.storage.write();
+        let cols = guard.as_ptr();
+        let i? = cols.local_index(id) else { return false; }
+        let old? = cols.source(id) else { return false; }
+        return false while old.file != next.file or old.owner.decl_id != next.owner.decl_id or old.owner.item_tag != next.owner.item_tag;
+        let header = old.owner.header_hash != next.owner.header_hash;
+        return false while header and next.owner.item_tag != .fn_def;
+        cols.sources[i].* = next;
+        if header {
+            if self.units.lookup(anal_unit.AnalUnit.of(.decl_sig, id.raw_u32())) is slot? do {
+                return false while not slot.reset();
+            }
+            cols.signatures[i].* = null;
+        }
+        return true while not (next.owner.item_tag matches .fn_def or .fn_decl or .test_def or .case_def or .predicate_def);
+        let units = [anal_unit.AnalUnit.of(.fn_body, id.raw_u32()), anal_unit.AnalUnit.of(.fn_verify, id.raw_u32())];
+        for unit in units {
+            if self.units.lookup(unit) is slot? do {
+                return false while not slot.reset();
+            }
+        }
+        cols.contracts[i].* = null;
+        cols.summaries[i].* = null;
+        cols.body_indices.get(i).unwrap().is_none() or commit_discard_body(cols, id)
+    }
+
     -- Materialize only the requested function's seven ranges. The original
     -- mapped summary and cold body pages need no deserialization.
     pub fn certificate(*self, id: DeclId) -> !FlimgErr ?Certificate {

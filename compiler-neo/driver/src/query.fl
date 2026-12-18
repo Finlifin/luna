@@ -133,11 +133,10 @@ fn semantic_query(
     var pending = Vec<Fcu<>>.new();
     pending.push(Fcu<>.new(opts.target));
     let fc = pending[0usize];
-    let pool = fc.strings;
     let path = root(fs, req.path)!;
     var settings = req;
     settings.path = path.as_str();
-    let proj = project.read_project(settings, opts, map, pool, .vfs = fs)!;
+    let proj = project.read_project(settings, opts, map, fc.strings, .vfs = fs)!;
     let path_hint = if not req.file.is_empty() {
         req.file
     } else if req.path.ends_with(".fl") {
@@ -153,6 +152,7 @@ fn semantic_query(
 
     let reusable = not opts.no_cache and cmd != .expand_cmd;
     let need: resident.Product = if cmd == .query_cmd(.type_q) { .typed } else { .indexed }
+    var edit = revisions.Revision {}
     if reusable {
         if state is cache? do {
             if cache.take(settings, proj.ref, map, need) is epoch? do {
@@ -162,8 +162,12 @@ fn semantic_query(
                 cache.epochs.push(epoch);
                 return response;
             }
+            if cache.begin_revision(settings, proj.ref, map, need) is old? do {
+                resident.adopt(old, proj.ref, map, fc, edit.ref);
+            }
         }
     }
+    let pool = fc.strings;
     let recover = req.recover_index and (cmd matches .query_cmd(_) or .outline_cmd);
     let scope = project.resolve_inputs(proj.ref, map, pool, diags, .recover = recover)!;
     let files = project.lower_inputs(proj.ref, scope.ref, map, pool, diags, .recover = recover)!;
@@ -171,14 +175,42 @@ fn semantic_query(
     if file is raw? do {
         file = scope.ref.tree.expanded_file(raw);
     }
-    let hits = if cmd == .expand_cmd { Vec<Hit>.new() } else { outline.index(files.ref, scope.ref, map, pool, proj.original_files, proj.primary)! }
+    let hits = if cmd == .expand_cmd {
+        Vec<Hit>.new()
+    } else {
+        outline
+            .index(
+                files.ref,
+                scope.ref,
+                map,
+                pool,
+                proj.original_files,
+                proj.primary,
+                .revision = if reusable and state.is_some() { edit.ref } else { null },
+            )!
+    }
     let items = if cmd == .expand_cmd { expand.items(files.ref, proj.primary) } else { Vec<expand.Item>.new() }
 
     -- Recovery only supplies navigation. Never elaborate invalid HIR
     -- or allow a partial inference result to satisfy a strict check.
     var complete = not frontend.has_errors(diags);
     if complete and (cmd == .query_cmd(.type_q) or cmd == .expand_cmd) {
-        let result = semantic.compile_resolved(fc, proj.ref, map, diags, opts.jobs, req.fuel, "", false, null, scope.ref, files);
+        let result =
+            semantic
+                .compile_resolved(
+                    fc,
+                    proj.ref,
+                    map,
+                    diags,
+                    opts.jobs,
+                    req.fuel,
+                    "",
+                    false,
+                    null,
+                    scope.ref,
+                    files,
+                    .revision = if reusable and state.is_some() { edit.ref } else { null },
+                );
         var diagnostics = fc.take_diagnostics().sorted(map);
         diags.append(diagnostics.ref);
         let _ = result! {
@@ -196,13 +228,13 @@ fn semantic_query(
     var response = String<>.new();
     if complete and reusable and diags.is_empty() and map.len() == proj.original_files {
         if state is cache? do {
-            cache.remember(settings, proj.ref, map, pending.pop().unwrap(), 0i32, diags, need, hits)!;
+            cache.remember(settings, proj.ref, map, pending.pop().unwrap(), 0i32, diags, need, hits, edit)!;
             let epoch = cache.epochs[cache.epochs.len() - 1usize];
             render(cmd, req, opts, map, epoch.world, epoch.index, file, response.ref)!;
             return response;
         }
     }
-    render(cmd, req, opts, map, pending[0usize], hits.ref, file, response.ref)!;
+    render(cmd, req, opts, map, pending[0usize], hits.ref, file, response.ref, .infer_types = complete and not frontend.has_errors(diags))!;
     response
 }
 
@@ -215,6 +247,7 @@ fn render(
     hits: *Vec<Hit>,
     file: ?FileId,
     out: *String<>,
+    .infer_types: bool = true,
 ) -> !DriverErr void {
     let pool = fc.strings;
     var selected: ?Hit = null;
@@ -227,7 +260,7 @@ fn render(
         return;
     }
     var ty = String<>.new();
-    if cmd == .query_cmd(.type_q) {
+    if infer_types and cmd == .query_cmd(.type_q) {
         let fid = file.ok_or(DriverErr.InvalidRequest)!;
         let pos = req.offset.ok_or(DriverErr.InvalidRequest)!;
         var binding: ?SymId = null;

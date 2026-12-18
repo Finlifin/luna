@@ -1,0 +1,152 @@
+{-
+    One private revision transaction per resident request. A file observes its
+    own snapshot and the snapshots of referenced definitions in the FCU graph.
+    Follow reverse edges before replacing any old observations. Reuse semantic
+    products only while their dense declaration and module identities survive.
+-}
+use luna_base.{DeclId, Digest128, ExtraSlice}
+use luna_elab.UnitInput;
+use luna_fcu.{DeclSource, Fcu}
+use luna_hir.{FileHir, HirNodeId}
+use std.prelude.*;
+
+struct Revision {
+    changed: Vec<bool> = Vec<bool>.new(),
+    previous: Vec<outline.Hit> = Vec<outline.Hit>.new(),
+    previous_keys: Vec<Digest128> = Vec<Digest128>.new(),
+    keys: Vec<Digest128> = Vec<Digest128>.new(),
+    references: Vec<Vec<usize>> = Vec<Vec<usize>>.new(),
+    reused_files: usize = 0usize,
+    reused_bodies: usize = 0usize,
+    reused_indices: usize = 0usize,
+    incremental: bool = false,
+}
+
+impl Revision {
+    fn collect(*self, world: *Fcu<>, count: usize) {
+        var queue = Vec<usize>.new();
+        for i in 0usize..count {
+            let dirty = world.deps.maybe_dirty(resident.module(i));
+            self.changed.push(dirty);
+            if dirty {
+                queue.push(i);
+            }
+        }
+        while queue.pop() is next? do {
+            let users = world.deps.dependents(resident.source(next, Digest128.ZERO).dependee);
+            for j in 0usize..users.len() {
+                let unit = users.get(j).unwrap();
+                let i = unit.id.as(usize);
+                continue while unit != resident.module(i) or i >= count or self.changed[i].*;
+                self.changed[i].* = true;
+                queue.push(i);
+            }
+        }
+    }
+
+    fn trace(*self, fc: *Fcu<>, inputs: Slice<UnitInput>) {
+        var owners = Vec<usize>.new();
+        for i in 0usize..inputs.len() {
+            for _ in 0usize..inputs[i].range.*.len_usize() {
+                owners.push(i);
+            }
+        }
+        for i in 0usize..inputs.len() {
+            let source = inputs[i].*;
+            var refs = Vec<usize>.new();
+            var seen = std.collections.HashSet<usize>.new();
+            for j in 0usize..source.hir.node_count() {
+                let node = HirNodeId.new(j).unwrap();
+                let row = source.hir.node(node).unwrap();
+                let .expr(expr) = row.element else { continue; }
+                continue while not (source.hir.expr_tag(expr) matches .resolved_def? or .path?);
+                let id? = luna_elab.reference(fc, source, node, row.name.unwrap_or(luna_base.SymId.EMPTY)) else { continue; }
+                let origin? = owners.get(id.index()) else { continue; }
+                continue while origin == i or origin >= inputs.len() or seen.contains(origin);
+                let _ = seen.insert(origin);
+                refs.push(origin);
+            }
+            self.references.push(refs);
+        }
+    }
+
+    fn can_refresh(*self, fc: *Fcu<>, files: *Vec<FileHir<>>) -> bool {
+        return false while files.len() != self.changed.len();
+        var cursor = 0usize;
+        for i in 0usize..files.len() {
+            let file = files[i];
+            return false while file.file.* != source_map.FileId.from_raw(i.as(u32)).unwrap();
+            let owners = file.owners_slice();
+            for j in 0usize..owners.len() {
+                let id = DeclId.new(cursor.as(u32)).unwrap();
+                cursor += 1usize;
+                let prior? = fc.decls.source(id) else { return false; }
+                let old = prior.owner;
+                let new = owners[j].*;
+                return false while prior.file != file.file.*
+                    or old.module != new.module
+                    or old.name != new.name
+                    or old.decl_id != new.decl_id
+                    or old.lexical_parent != new.lexical_parent
+                    or old.item_tag != new.item_tag
+                    or old.visibility != new.visibility
+                    or old.modifiers != new.modifiers;
+                let different = old.header_hash != new.header_hash or old.body_hash != new.body_hash;
+                return false while different and not self.changed[i].*;
+                continue while not different;
+
+                -- A changed impl, generator, type, or initializer may affect
+                -- implicit lookups outside the direct file reference graph.
+                return false while new.item_tag != .fn_def
+                    or new.lexical_parent.is_some()
+                    or new.modifiers.is_transparent_body()
+                    or new.modifiers.is_open
+                    or new.is_transparent_body;
+            }
+        }
+        cursor == fc.decls.len()
+    }
+
+    fn prepare(*self, fc: *Fcu<>, files: *Vec<FileHir<>>) {
+        return while self.changed.is_empty();
+        self.incremental.* = self.can_refresh(fc, files);
+        return while self.incremental.*;
+
+        -- All HIR symbols were interned against this world. Keep that
+        -- interner, but drop products whose declaration namespace changed.
+        fc.decls.* = luna_fcu.DenseDeclTable.new();
+        fc.impl_index.* = luna_fcu.FrozenImplIndex.new();
+        fc.units.* = luna_fcu.UnitTable.new();
+        fc.deps.* = luna_fcu.DepGraph.new();
+        fc.pool.* = luna_pool.SemanticPool<>.new();
+    }
+
+    fn refresh(*self, fc: *Fcu<>, file: *FileHir<>, i: usize, range: ExtraSlice) -> bool {
+        let dirty = self.changed[i].*;
+        if not dirty {
+            self.reused_files.* += 1usize;
+        }
+        let input = UnitInput.new(file, range).unwrap();
+        var sources = Vec<DeclSource>.new();
+        for j in 0usize..range.len_usize() {
+            let id = input.decl(j).unwrap();
+            if not dirty {
+                if fc.decls.summary(id).is_some() {
+                    self.reused_bodies.* += 1usize;
+                }
+                continue;
+            }
+            let owner = file.owners_slice()[j].*;
+            let start = file.diag_span(owner.node).unwrap().start;
+            let rel = file.node(owner.node).unwrap().span;
+            let origin = if rel.is_expansion() { start } else { start - rel.rel_start }
+            let source = DeclSource { pkg: file.pkg.*, byte_origin: origin, file: file.file.*, owner: owner }
+            sources.push(source);
+        }
+        for j in 0usize..sources.len() {
+            let id = DeclId.new(range.start + j.as(u32)).unwrap();
+            return false while not fc.refresh_source(id, sources.get(j).unwrap());
+        }
+        true
+    }
+}

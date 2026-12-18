@@ -1,0 +1,8 @@
+pub mod api;
+pub mod unrelated;
+
+use api.load;
+
+pub fn read() -> u32 {
+    load(42u32)
+}
