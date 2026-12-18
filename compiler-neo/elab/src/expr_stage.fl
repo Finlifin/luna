@@ -678,6 +678,21 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     _ => return error ElabErr.Unsupported,
                 },
 
+            .call(.function { decl, arguments }) => {
+                -- Cold offsets are relative to the generator. Only closed
+                -- substitutions can cross frames without runtime delivery.
+                return error ElabErr.InvalidCall while not arguments.runtime.is_empty();
+                let types = expr_methods.type_arguments(src, arguments.types)!;
+                var words = Vec<BodyOperand>.new();
+                words.push(.word(types.len().as(u32)));
+                words.push(.env(arguments.runtime));
+                for i in 0usize..types.len() {
+                    let actual = self.caller.*.captured_type(self.witness.*, types.get(i).unwrap())!;
+                    return error ElabErr.InvalidCall while actual.has_runtime_env();
+                    words.push(.ty(actual));
+                }
+                return self.packet(op, .decl(decl), words.as_slice(), t);
+            },
             .call(.method { member, iface, subject, interface_arguments, method_arguments }) => {
                 let args = expr_methods.type_arguments(src, interface_arguments)!;
                 var words = Vec<BodyOperand>.new();

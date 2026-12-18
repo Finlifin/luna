@@ -748,6 +748,32 @@ test quoted_type_aliases_retain_method_evidence_and_named_arguments {
     std.panic.assert_eq(code, diag_codes.E4005.number);
 }
 
+test splice_rebuilds_generic_function_instances_in_the_destination {
+    var diag = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "fn keep(x:T) -> T where T { x } comptime fn emit() -> <|-u32> { '(keep(42u32)) } "
+                "fn run() -> u32 { ~<emit()> }",
+                diag.ref,
+            )
+            .unwrap();
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.splice_expr));
+    var count = 0usize;
+    for i in 0usize..body.ref.expr_count() {
+        let id = ExprId.new(i.as(u32)).unwrap();
+        let view = luna_body_ir.BodyExprView<.body = body.ref> { id: id }
+        if view is .call(.function { arguments, ... }) do {
+            let types = expr_methods.type_arguments(body.ref, arguments.types).unwrap();
+            std.panic.assert_eq(types.len(), 1usize);
+            std.panic.assert(types.get(0usize).unwrap() == ty(TermId.ty_u32));
+            std.panic.assert(arguments.runtime.is_empty());
+            count += 1usize;
+        }
+    }
+    std.panic.assert_eq(count, 1usize);
+}
+
 test block_local_code_rebinds_each_splice_and_discards_generator_rows {
     var diag = 0u16;
     let body =
