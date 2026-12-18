@@ -12,9 +12,10 @@
 
 use bitflags::bitflags;
 use body_ir::{
-    BitSelection, CompactMatchPlan, EffectAbi, ErrorConversion, FloatOp, IntegerOp,
-    IntrinsicBinding, LocalFlags, LocalIdx, MatchPlanIdx, PatternStore, PlaceField, SourceRange,
-    UnaryConvOp, unpack_flags24, unpack_sub, unpack2,
+    BitSelection, CompactDagNodeView, CompactMatchPlan, CompactPlaceStep, CompactSwitchView,
+    CompactVariantTag, EffectAbi, ErrorConversion, ExtraIdx, FloatOp, IntegerOp, IntrinsicBinding,
+    LocalFlags, LocalIdx, MatchPlanIdx, PatId, PatView, PatternStore, PlaceField, SourceRange,
+    UnaryConvOp, decode_bindings, switch_tag, unpack_flags24, unpack_sub, unpack2, view_call_kind,
 };
 use fcu::{
     ContractBoundary, DeclAttrBits, DeclFlags, DeclId, ExtraSlice, Fcu, FnVerificationSummary,
@@ -2559,7 +2560,7 @@ impl IirUnit {
 
         // 2. Full unit content hash (drives this CGU's .flobj/.flbc cache key).
         let mut h = Sha256::new();
-        h.update(b"FLURRY_IIR_UNIT_V2");
+        h.update(b"FLURRY_IIR_UNIT_V3");
         h.update(&self.abi_signature_hash);
         h.update_u32(self.owner_pkg.0 as u32);
         let mut root_mod = self.owner_module;
@@ -2642,6 +2643,18 @@ impl IirUnit {
             }
         }
 
+        // Patterns, pattern-bound expressions, and compiled match plans (100% structural hashing).
+        hash_pattern_store_structural(fcu, &self.patterns, &mut h);
+        h.update_u32(self.pat_exprs.len() as u32);
+        for &(pid, expr) in &self.pat_exprs {
+            h.update_u32(pid.0);
+            h.update_u32(expr.0);
+        }
+        h.update_u32(self.match_plans.len() as u32);
+        for mp in &self.match_plans {
+            hash_match_plan_structural(fcu, mp, &mut h);
+        }
+
         // Callsite behaviors (hash semantic flags & memory effect; `body_expr_id` is pre-lowering
         // provenance and `CallDirect`/`CallIndirect` already hash their dense `callsite_behavior_idx`).
         h.update_u32(self.callsite_behaviors.len() as u32);
@@ -2661,6 +2674,14 @@ impl IirUnit {
             }
             let shape = crate::mono::resolve_runtime_env_shape(callee.env_shape);
             h.update(&crate::symbol::env(fcu, &shape));
+        }
+        h.update_u32(self.callee_effect_rows.len() as u32);
+        for &row in &self.callee_effect_rows {
+            crate::mono::hash_term_canonical(fcu, row, &mut h);
+        }
+        h.update_u32(self.callee_takes_exec_ctx.len() as u32);
+        for &takes_ctx in &self.callee_takes_exec_ctx {
+            h.update_bool(takes_ctx);
         }
 
         h.update_u32(self.drop_glues.len() as u32);
@@ -2718,6 +2739,440 @@ fn hash_decl_stable(fcu: &Fcu, decl: DeclId, h: &mut Sha256) {
     } else {
         h.update_u8(0);
         h.update_u32(decl.0);
+    }
+}
+
+fn hash_pattern_store_structural(fcu: &Fcu, patterns: &PatternStore, h: &mut Sha256) {
+    let pool = &fcu.pool;
+    h.update_u32(patterns.ops.len() as u32);
+    for idx in 0..patterns.ops.len() {
+        let pid = PatId(idx as u32);
+        h.update_u8(patterns.ops[idx].0);
+        match patterns.view(pid) {
+            PatView::Wild | PatView::Unit | PatView::OptionalAbsent => {}
+            PatView::OptionalPresent(inner) => h.update_u32(inner.0),
+            PatView::Binding { local, inner } | PatView::Observe { local, inner } => {
+                h.update_u32(local.0);
+                h.update_u32(inner.0);
+            }
+            PatView::ErrorResult { label, inner } => {
+                h.update_u32(inner.0);
+                if let Some(t) = label.get() {
+                    h.update_bool(true);
+                    crate::mono::hash_term_canonical(fcu, t, h);
+                } else {
+                    h.update_bool(false);
+                }
+            }
+            PatView::LitInline(lit) => h.update_u64(lit.encode()),
+            PatView::LitTerm(t) => crate::mono::hash_term_canonical(fcu, t, h),
+            PatView::LitPending {
+                is_float,
+                negative,
+                spelling,
+            } => {
+                h.update_bool(is_float);
+                h.update_bool(negative);
+                h.update_str(pool.sym_str(spelling));
+            }
+            PatView::VariantUnit { declaration, index } => {
+                hash_decl_stable(fcu, declaration, h);
+                h.update_u32(index);
+            }
+            PatView::Variant {
+                declaration,
+                index,
+                fields,
+            } => {
+                hash_decl_stable(fcu, declaration, h);
+                h.update_u32(index);
+                h.update_u32(fields.len() as u32);
+                for f in fields.iter() {
+                    h.update_u32(f.0);
+                }
+            }
+            PatView::Record {
+                declaration,
+                fields,
+            }
+            | PatView::NominalType {
+                declaration,
+                fields,
+            } => {
+                hash_decl_stable(fcu, declaration, h);
+                h.update_u32(fields.len() as u32);
+                for f in fields.iter() {
+                    h.update_u32(f.0);
+                }
+            }
+            PatView::AnonRecord(fields) => {
+                h.update_u32(fields.len() as u32);
+                for (sym, pat) in fields.iter() {
+                    h.update_str(pool.sym_str(sym));
+                    h.update_u32(pat.0);
+                }
+            }
+            PatView::Tuple(ps) | PatView::TypeTuple(ps) | PatView::Or(ps) => {
+                h.update_u32(ps.len() as u32);
+                for p in ps.iter() {
+                    h.update_u32(p.0);
+                }
+            }
+            PatView::NormalForm { head, arguments } => {
+                hash_decl_stable(fcu, head, h);
+                h.update_u32(arguments.len() as u32);
+                for a in arguments.iter() {
+                    h.update_u32(a.0);
+                }
+            }
+            PatView::Guard { pattern, condition } => {
+                h.update_u32(pattern.0);
+                h.update_u32(condition.0);
+            }
+            PatView::Then { first, value, next } => {
+                h.update_u32(first.0);
+                h.update_u32(value.0);
+                h.update_u32(next.0);
+            }
+            PatView::Remap { pattern, bindings } => {
+                h.update_u32(pattern.0);
+                h.update_u32(bindings.len() as u32);
+                for (from, to) in bindings.iter() {
+                    h.update_u32(from.0);
+                    h.update_u32(to.0);
+                }
+            }
+            PatView::CodeEvidence(outputs) => {
+                h.update_u32(outputs.len() as u32);
+                for (local, tr) in outputs.iter() {
+                    h.update_u32(local.0);
+                    crate::mono::hash_term_canonical(fcu, tr.core, h);
+                    crate::mono::hash_runtime_env_canonical(fcu, tr.env, h);
+                }
+            }
+            PatView::Unknown(op, data) => {
+                h.update_u8(op.0);
+                h.update_u64(data);
+            }
+        }
+    }
+}
+
+fn hash_variant_tag_structural(fcu: &Fcu, tag: CompactVariantTag, h: &mut Sha256) {
+    match tag {
+        CompactVariantTag::Named(sym) => {
+            h.update_u8(0);
+            h.update_str(fcu.pool.sym_str(sym));
+        }
+        CompactVariantTag::Discrete(val) => {
+            h.update_u8(1);
+            h.update(&val.to_le_bytes());
+        }
+    }
+}
+
+fn hash_place_steps_structural(
+    fcu: &Fcu,
+    mp: &CompactMatchPlan,
+    place_extra: ExtraIdx,
+    h: &mut Sha256,
+) {
+    let steps = mp.as_ref().place_steps(place_extra);
+    h.update_u32(steps.len() as u32);
+    for step in steps {
+        match step {
+            CompactPlaceStep::TupleField(i) => {
+                h.update_u8(0);
+                h.update_u32(i);
+            }
+            CompactPlaceStep::RecordField(sym) => {
+                h.update_u8(1);
+                h.update_str(fcu.pool.sym_str(sym));
+            }
+            CompactPlaceStep::OptionalInner => h.update_u8(2),
+            CompactPlaceStep::ErrorOkInner => h.update_u8(3),
+            CompactPlaceStep::ErrorErrInner => h.update_u8(4),
+            CompactPlaceStep::VariantTupleField { tag, index } => {
+                h.update_u8(5);
+                hash_variant_tag_structural(fcu, tag, h);
+                h.update_u32(index);
+            }
+            CompactPlaceStep::VariantRecordField { tag, field } => {
+                h.update_u8(6);
+                hash_variant_tag_structural(fcu, tag, h);
+                h.update_str(fcu.pool.sym_str(field));
+            }
+            CompactPlaceStep::ListElem(i) => {
+                h.update_u8(7);
+                h.update_u32(i);
+            }
+            CompactPlaceStep::ListRest(i) => {
+                h.update_u8(8);
+                h.update_u32(i);
+            }
+            CompactPlaceStep::BitSlice { lo, hi } => {
+                h.update_u8(9);
+                h.update_u32(lo);
+                h.update_u32(hi);
+            }
+            CompactPlaceStep::CasePayload(id) => {
+                h.update_u8(10);
+                h.update_u32(id);
+            }
+        }
+    }
+}
+
+fn hash_dag_bindings_structural(
+    fcu: &Fcu,
+    mp: &CompactMatchPlan,
+    bindings_raw: &[u32],
+    h: &mut Sha256,
+) {
+    let bindings = decode_bindings(bindings_raw);
+    h.update_u32(bindings.len() as u32);
+    for b in bindings {
+        h.update_str(fcu.pool.sym_str(b.name));
+        hash_place_steps_structural(fcu, mp, b.place_extra, h);
+    }
+}
+
+fn hash_match_plan_structural(fcu: &Fcu, mp: &CompactMatchPlan, h: &mut Sha256) {
+    let pool = &fcu.pool;
+    crate::mono::hash_term_canonical(fcu, mp.scrutinee_ty.core, h);
+    crate::mono::hash_runtime_env_canonical(fcu, mp.scrutinee_ty.env, h);
+    h.update_u8(mp.flags.bits());
+    h.update_u32(mp.dag_root);
+
+    let mp_ref = mp.as_ref();
+    h.update_u32(mp.dag_nodes.len() as u32);
+    for idx in 0..mp.dag_nodes.len() {
+        let raw_node = mp.dag_nodes[idx];
+        h.update_u8(raw_node.tag);
+        h.update_u8(raw_node.flags);
+        match mp_ref.node_view(idx as u32) {
+            CompactDagNodeView::Fail => {}
+            CompactDagNodeView::Leaf {
+                arm_index,
+                bindings_raw,
+            } => {
+                h.update_u32(arm_index);
+                hash_dag_bindings_structural(fcu, mp, bindings_raw, h);
+            }
+            CompactDagNodeView::Bind {
+                arm_index,
+                next,
+                bindings_raw,
+            } => {
+                h.update_u32(arm_index);
+                h.update_u32(next);
+                hash_dag_bindings_structural(fcu, mp, bindings_raw, h);
+            }
+            CompactDagNodeView::GuardCheck {
+                guard_id,
+                on_pass,
+                on_fail,
+                bindings_raw,
+            } => {
+                h.update_u32(guard_id);
+                h.update_u32(on_pass);
+                h.update_u32(on_fail);
+                hash_dag_bindings_structural(fcu, mp, bindings_raw, h);
+            }
+            CompactDagNodeView::Switch { place_extra, kind } => {
+                hash_place_steps_structural(fcu, mp, place_extra, h);
+                match kind {
+                    CompactSwitchView::Bool { on_false, on_true } => {
+                        h.update_u32(on_false);
+                        h.update_u32(on_true);
+                    }
+                    CompactSwitchView::Optional {
+                        on_null,
+                        on_present,
+                    } => {
+                        h.update_u32(on_null);
+                        h.update_u32(on_present);
+                    }
+                    CompactSwitchView::Error {
+                        on_ok,
+                        default_err,
+                        ..
+                    } => {
+                        h.update_u32(on_ok);
+                        h.update_u32(default_err.unwrap_or(u32::MAX));
+                        if let Some(cases) = kind.error_cases() {
+                            h.update_u32(cases.len() as u32);
+                            for (sym, target) in cases {
+                                let s = pool.sym_str(sym);
+                                if let Some(raw) =
+                                    s.strip_prefix('E').and_then(|d| d.parse::<u32>().ok())
+                                {
+                                    h.update_u8(1);
+                                    crate::mono::hash_term_canonical(fcu, TermId(raw), h);
+                                } else {
+                                    h.update_u8(0);
+                                    h.update_str(s);
+                                }
+                                h.update_u32(target);
+                            }
+                        }
+                    }
+                    CompactSwitchView::Enum { default, .. } => {
+                        h.update_u32(default.unwrap_or(u32::MAX));
+                        if let Some(cases) = kind.enum_cases() {
+                            h.update_u32(cases.len() as u32);
+                            for (tag, target) in cases {
+                                hash_variant_tag_structural(fcu, tag, h);
+                                h.update_u32(target);
+                            }
+                        }
+                    }
+                    CompactSwitchView::Int {
+                        cases_raw, default, ..
+                    } => {
+                        h.update_u32(default.unwrap_or(u32::MAX));
+                        h.update_u32(cases_raw.len() as u32);
+                        for &w in cases_raw {
+                            h.update_u32(w);
+                        }
+                    }
+                    CompactSwitchView::Char {
+                        cases_raw, default, ..
+                    }
+                    | CompactSwitchView::ListLen {
+                        cases_raw, default, ..
+                    } => {
+                        h.update_u32(default.unwrap_or(u32::MAX));
+                        h.update_u32(cases_raw.len() as u32);
+                        for &w in cases_raw {
+                            h.update_u32(w);
+                        }
+                    }
+                    CompactSwitchView::BitSlice {
+                        lo,
+                        hi,
+                        width,
+                        words_per_bound,
+                        cases_raw,
+                        default,
+                    } => {
+                        h.update_u32(lo);
+                        h.update_u32(hi);
+                        h.update_u32(width);
+                        h.update_u32(words_per_bound as u32);
+                        h.update_u32(default.unwrap_or(u32::MAX));
+                        h.update_u32(cases_raw.len() as u32);
+                        for &w in cases_raw {
+                            h.update_u32(w);
+                        }
+                    }
+                    CompactSwitchView::Case {
+                        id,
+                        is_predicate,
+                        on_miss,
+                        on_hit,
+                    } => {
+                        h.update_u32(id);
+                        h.update_bool(is_predicate);
+                        h.update_u32(on_miss);
+                        h.update_u32(on_hit);
+                    }
+                    CompactSwitchView::Unknown(tag) => {
+                        h.update_u8(tag);
+                        h.update_u32(raw_node.c);
+                        let base = raw_node.b as usize;
+                        if base < mp.dag_extra.len() {
+                            let count = mp.dag_extra[base] as usize;
+                            h.update_u32(count as u32);
+                            match tag {
+                                switch_tag::FLOAT => {
+                                    let end = (base + 1 + count * 7).min(mp.dag_extra.len());
+                                    for &w in &mp.dag_extra[base + 1..end] {
+                                        h.update_u32(w);
+                                    }
+                                }
+                                switch_tag::STR | switch_tag::SYMBOL => {
+                                    let end = (base + 1 + count * 2).min(mp.dag_extra.len());
+                                    for pair in mp.dag_extra[base + 1..end].chunks_exact(2) {
+                                        h.update_str(pool.sym_str(SymId(pair[0])));
+                                        h.update_u32(pair[1]);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            CompactDagNodeView::Unknown(tag) => {
+                h.update_u8(tag);
+                h.update_u32(raw_node.a);
+                h.update_u32(raw_node.b);
+                h.update_u32(raw_node.c);
+            }
+        }
+    }
+
+    h.update_u32(mp.list_views.len() as u32);
+    for lv in &mp.list_views {
+        hash_place_steps_structural(fcu, mp, lv.place_extra, h);
+        hash_decl_stable(fcu, lv.protocol, h);
+        h.update_u8(lv.mode_raw);
+        h.update_u8(lv.flags);
+        crate::mono::hash_term_canonical(fcu, lv.size_type, h);
+        crate::mono::hash_term_canonical(fcu, lv.element_type, h);
+        if let Some(rt) = lv.rest_type.get() {
+            h.update_bool(true);
+            crate::mono::hash_term_canonical(fcu, rt, h);
+        } else {
+            h.update_bool(false);
+        }
+        for opt_m in [lv.length_method, lv.element_method, lv.rest_method] {
+            if let Some(m) = opt_m.get() {
+                h.update_bool(true);
+                hash_decl_stable(fcu, m, h);
+            } else {
+                h.update_bool(false);
+            }
+        }
+    }
+
+    h.update_u32(mp.case_views.len() as u32);
+    for cv in &mp.case_views {
+        h.update_u32(cv.id);
+        hash_place_steps_structural(fcu, mp, cv.place_extra, h);
+        hash_decl_stable(fcu, cv.declaration, h);
+        let bindings = cv.bindings(&mp.dag_extra);
+        h.update_u32(bindings.len() as u32);
+        for local in bindings {
+            h.update_u32(local.0);
+        }
+        crate::mono::hash_term_canonical(fcu, cv.payload_type, h);
+        h.update_u8(cv.is_predicate);
+    }
+
+    h.update_u32(mp.view_calls.len() as u32);
+    for vc in &mp.view_calls {
+        hash_place_steps_structural(fcu, mp, vc.place_extra, h);
+        h.update_u8(vc.kind);
+        h.update_u8(vc.flags);
+        if matches!(
+            vc.kind,
+            view_call_kind::STRUCT_FIELD
+                | view_call_kind::MAP_FIELD
+                | view_call_kind::VARIANT_PAYLOAD
+        ) {
+            h.update_str(pool.sym_str(SymId(vc.key)));
+        } else {
+            h.update_u32(vc.key);
+        }
+        h.update_u32(vc.observe_local.0);
+        h.update_u32(vc.call_expr_raw);
+    }
+
+    h.update_u32(mp.unreachable_arms.len() as u32);
+    for &arm in &mp.unreachable_arms {
+        h.update_u32(arm as u32);
     }
 }
 

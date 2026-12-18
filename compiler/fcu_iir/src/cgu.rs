@@ -20,13 +20,14 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use fcu::{CguId, Fcu, ModuleId, PackageId, TermId};
+use body_ir::{PatId, PatView};
+use fcu::{CguId, DeclId, DeclKind, Fcu, ModuleId, PackageId, SymId, TermId};
 use flurry_hash::{Sha256, hex_encode};
 use rustc_hash::{FxHashMap, FxHashSet};
 use semantic_pool::TermData;
 
 use crate::mono::MonoKey;
-use crate::unit::IirUnit;
+use crate::unit::{IirId, IirInstView, IirUnit};
 
 /// Default compiler codegen ABI version bumped on LLVM lowering ABI changes.
 pub const COMPILER_CODEGEN_ABI_VERSION: u32 = 20;
@@ -485,7 +486,7 @@ pub fn plan_cgus(fcu: &Fcu, units: &[IirUnit], cfg: &CguPlannerConfig) -> CguPla
         owned_vtables.dedup();
 
         let mut gh = Sha256::new();
-        gh.update(b"FLURRY_CGU_GLOBALS_V4");
+        gh.update(b"FLURRY_CGU_GLOBALS_V5");
         for &idx in &unit_indices {
             gh.update_u8(volatile.any_callee(&units[idx]) as u8);
         }
@@ -540,9 +541,11 @@ pub fn plan_cgus(fcu: &Fcu, units: &[IirUnit], cfg: &CguPlannerConfig) -> CguPla
     }
 }
 
-// A nominal term names its declaration even when a field edit changes its
-// representation. Opaque pointers also hide the layout used by field GEPs.
-// Keep these dependencies local to the consuming CGU, outside the link ABI.
+// A nominal term names its declaration even when a field edit or enum variant
+// insertion changes its representation or discriminant numbering. Opaque
+// pointers and pattern views also hide the layout/tag table read during
+// codegen. Keep these dependencies local to the consuming CGU, outside the
+// link ABI.
 fn hash_layout_dependencies(
     fcu: &Fcu,
     indices: &[usize],
@@ -550,43 +553,213 @@ fn hash_layout_dependencies(
     memo: &mut FxHashMap<TermId, [u8; 32]>,
     hash: &mut Sha256,
 ) {
-    let mut seen = FxHashSet::default();
-    let mut dependencies = Vec::new();
+    let mut seen_terms = FxHashSet::default();
+    let mut seen_enum_decls = FxHashSet::default();
+    let mut worklist: Vec<TermId> = Vec::new();
+    let mut enum_decls: Vec<DeclId> = Vec::new();
+    let mut dependencies: Vec<[u8; 32]> = Vec::new();
+
     for &index in indices {
         let unit = &units[index];
-        let types = unit
-            .params
-            .iter()
-            .map(|p| p.ty.core)
-            .chain(unit.env_params.iter().map(|p| p.ty.core))
-            .chain([unit.return_ty.core])
-            .chain(unit.locals.iter().map(|l| l.ty.core))
-            .chain(unit.tys.iter().map(|t| t.core))
-            .chain(unit.nominals.iter().copied());
-        for mut ty in types {
-            while seen.insert(ty) {
-                match fcu.pool.view(ty) {
-                    TermData::Pointer(inner)
-                    | TermData::Lift(inner)
-                    | TermData::Optional(inner) => {
-                        ty = inner;
-                    }
-                    TermData::Nominal { .. } | TermData::NormalForm { .. } | TermData::Tuple(_) => {
-                        dependencies.push(*memo.entry(ty).or_insert_with(|| {
-                            let mut h = Sha256::new();
-                            crate::mono::hash_term_canonical(fcu, ty, &mut h);
-                            h.update(&crate::symbol::layout(&crate::lower_term_to_physical_type(
-                                fcu, ty,
-                            )));
-                            h.finalize()
-                        }));
-                        break;
-                    }
-                    _ => break,
+        worklist.extend(
+            unit.params
+                .iter()
+                .map(|p| p.ty.core)
+                .chain(unit.env_params.iter().map(|p| p.ty.core))
+                .chain([unit.return_ty.core])
+                .chain(unit.locals.iter().map(|l| l.ty.core))
+                .chain(unit.tys.iter().map(|t| t.core))
+                .chain(unit.nominals.iter().copied()),
+        );
+        for mp in &unit.match_plans {
+            worklist.push(mp.scrutinee_ty.core);
+            for lv in &mp.list_views {
+                worklist.push(lv.size_type);
+                worklist.push(lv.element_type);
+                if let Some(rt) = lv.rest_type.get() {
+                    worklist.push(rt);
                 }
+            }
+            for cv in &mp.case_views {
+                worklist.push(cv.payload_type);
+            }
+        }
+        for p_idx in 0..unit.patterns.ops.len() {
+            match unit.patterns.view(PatId(p_idx as u32)) {
+                PatView::VariantUnit { declaration, .. } | PatView::Variant { declaration, .. } => {
+                    if seen_enum_decls.insert(declaration) {
+                        enum_decls.push(declaration);
+                    }
+                }
+                PatView::ErrorResult { label, .. } => {
+                    if let Some(t) = label.get() {
+                        worklist.push(t);
+                    }
+                }
+                PatView::LitTerm(t) => worklist.push(t),
+                PatView::CodeEvidence(outputs) => {
+                    for (_, tr) in outputs.iter() {
+                        worklist.push(tr.core);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for i in 0..unit.ops.len() {
+            match unit.inst_view(IirId(i as u32)) {
+                Some(
+                    IirInstView::VariantUnit { decl, .. } | IirInstView::Variant { decl, .. },
+                ) => {
+                    if seen_enum_decls.insert(decl) {
+                        enum_decls.push(decl);
+                    }
+                }
+                _ => {}
             }
         }
     }
+
+    while let Some(ty) = worklist.pop() {
+        if !seen_terms.insert(ty) {
+            continue;
+        }
+        match fcu.pool.view(ty) {
+            TermData::Pointer(inner) | TermData::Lift(inner) | TermData::Optional(inner) => {
+                worklist.push(inner);
+            }
+            TermData::Nominal { decl, args } => {
+                if seen_enum_decls.insert(decl) {
+                    enum_decls.push(decl);
+                }
+                for a in args {
+                    worklist.push(a);
+                }
+                dependencies.push(*memo.entry(ty).or_insert_with(|| {
+                    let mut h = Sha256::new();
+                    h.update(b"layout:");
+                    crate::mono::hash_term_canonical(fcu, ty, &mut h);
+                    h.update(&crate::symbol::layout(&crate::lower_term_to_physical_type(
+                        fcu, ty,
+                    )));
+                    h.finalize()
+                }));
+            }
+            TermData::NormalForm { args, .. } => {
+                for a in args {
+                    worklist.push(a);
+                }
+                dependencies.push(*memo.entry(ty).or_insert_with(|| {
+                    let mut h = Sha256::new();
+                    h.update(b"layout:");
+                    crate::mono::hash_term_canonical(fcu, ty, &mut h);
+                    h.update(&crate::symbol::layout(&crate::lower_term_to_physical_type(
+                        fcu, ty,
+                    )));
+                    h.finalize()
+                }));
+            }
+            TermData::Tuple(elems) => {
+                for e in elems {
+                    worklist.push(e);
+                }
+                dependencies.push(*memo.entry(ty).or_insert_with(|| {
+                    let mut h = Sha256::new();
+                    h.update(b"layout:");
+                    crate::mono::hash_term_canonical(fcu, ty, &mut h);
+                    h.update(&crate::symbol::layout(&crate::lower_term_to_physical_type(
+                        fcu, ty,
+                    )));
+                    h.finalize()
+                }));
+            }
+            TermData::Record(fields) => {
+                for (_, fty) in fields {
+                    worklist.push(fty);
+                }
+            }
+            TermData::ErrorResult { errors, result } => {
+                for e in errors {
+                    worklist.push(e);
+                }
+                worklist.push(result);
+            }
+            TermData::DeferredErrorResult { errors, result } => {
+                worklist.push(errors);
+                worklist.push(result);
+            }
+            TermData::Computation { result, .. } => worklist.push(result),
+            TermData::Closure { environment, .. } | TermData::ClosureContextValue(environment) => {
+                for e in environment {
+                    worklist.push(e);
+                }
+            }
+            TermData::ContextualClosure { context, .. } => worklist.push(context),
+            _ => {}
+        }
+    }
+
+    for decl in enum_decls {
+        if let Some(hdr) = fcu.decls.nominals.get(decl.0)
+            && matches!(hdr.kind, DeclKind::Enum | DeclKind::SyntheticEnum)
+        {
+            let mut h = Sha256::new();
+            h.update(b"enum-variants:");
+            crate::mono::hash_decl_canonical(fcu, decl, &mut h);
+            h.update_u8(hdr.kind as u8);
+            h.update_u8(hdr.packed_mode);
+            h.update_u32(hdr.align_override);
+            let words = fcu.pool.extra_slice(hdr.variants);
+            if !words.is_empty() {
+                let count = words[0] as usize;
+                h.update_u32(count as u32);
+                let mut cursor = 1usize;
+                for _ in 0..count {
+                    if cursor + 3 > words.len() {
+                        break;
+                    }
+                    let name_sym = SymId(words[cursor]);
+                    let field_count = words[cursor + 2] as usize;
+                    h.update_str(fcu.pool.sym_str(name_sym));
+                    h.update_u32(field_count as u32);
+                    for f in 0..field_count {
+                        let base = cursor + 3 + f * 2;
+                        if base + 1 >= words.len() {
+                            break;
+                        }
+                        let fname = SymId(words[base]);
+                        let fty = TermId(words[base + 1]);
+                        h.update_str(fcu.pool.sym_str(fname));
+                        crate::mono::hash_term_canonical(fcu, fty, &mut h);
+                    }
+                    cursor += 3 + field_count * 2;
+                }
+            } else {
+                h.update_u32(0);
+            }
+            if let Some(pe) = fcu.pattern_enums.read().get(&decl) {
+                h.update_bool(true);
+                h.update_u32(pe.bit_width);
+                h.update_bool(pe.is_dst);
+                h.update_u32(pe.variants.len() as u32);
+                for v in &pe.variants {
+                    h.update_u32(v.bit_width);
+                    h.update(&v.fixed_mask.to_le_bytes());
+                    h.update(&v.fixed_value.to_le_bytes());
+                    h.update_u32(v.fields.len() as u32);
+                    for f in &v.fields {
+                        h.update_str(fcu.pool.sym_str(f.name));
+                        h.update_u32(f.bit_start);
+                        h.update_u32(f.bit_width);
+                        crate::mono::hash_term_canonical(fcu, f.ty, &mut h);
+                    }
+                }
+            } else {
+                h.update_bool(false);
+            }
+            dependencies.push(h.finalize());
+        }
+    }
+
     dependencies.sort_unstable();
     dependencies.dedup();
     hash.update_u32(dependencies.len() as u32);

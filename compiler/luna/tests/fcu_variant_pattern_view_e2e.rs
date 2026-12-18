@@ -740,3 +740,93 @@ fn main() -> i32 { 0i32 }
 "#;
     check_must_fail("open_missing_wild", open_missing_wild, "non-exhaustive");
 }
+
+#[test]
+fn issue_0381_variant_pattern_view_cross_module_enum_insertion_invalidates_cgu_cache() {
+    let dir = temp_case_dir("issue_0381_variant_view_cache");
+    let pkg_dir = dir.join("pkg");
+    let src_dir = pkg_dir.join("src");
+    fs::create_dir_all(&src_dir).expect("create src dir");
+
+    fs::write(
+        pkg_dir.join("package.fl"),
+        r#"pub const PACKAGE = { namespace: "case", name: "incremental", version: "0.1.0", entry: "src/main.fl" }"#,
+    )
+    .expect("write package.fl");
+
+    fs::write(
+        src_dir.join("main.fl"),
+        r#"use tokens.Token;
+
+pub fn main() -> i32 {
+    let item = Token { value: 42i32 }
+    item match {
+        .value(v) => v,
+        _ => 7i32,
+    }
+}
+"#,
+    )
+    .expect("write main.fl");
+
+    let tokens_before = r#"pub enum TokenTag {
+    empty,
+    value,
+    other,
+}
+
+pub struct Token {
+    pub value: i32,
+}
+
+pub pure comptime fn Payload(tag: Symbol) -> Type {
+    if tag == .value { i32 } else { void }
+}
+
+impl VariantPatternView for Token {
+    assoc Tag: Type = TokenTag;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> TokenTag {
+        if self.value.* > 0i32 { .value } else { .empty }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline if tag == .value { self.value.* } else { () }
+    }
+}
+
+unsafe impl StableVariantPatternView for Token {}
+"#;
+    let tokens_after = tokens_before.replace("    empty,\n", "    empty,\n    marker,\n");
+    let tokens_path = src_dir.join("tokens.fl");
+    fs::write(&tokens_path, tokens_before).expect("write initial tokens.fl");
+
+    let shared_cache = dir.join("shared_cache");
+    let fresh_cache = dir.join("fresh_cache");
+    let bin = dir.join("app");
+    let opts = FcuBuildOptions {
+        opt_level: OptimizationLevel::O0,
+        lto_mode: LtoMode::None,
+        jobs: 2,
+        verify_modules: true,
+        ..FcuBuildOptions::default()
+    };
+
+    let run_build = |cache: &std::path::Path| -> i32 {
+        build_path_fcu(&pkg_dir, &sysroot_dir(), cache, &bin, opts.clone())
+            .unwrap_or_else(|e| panic!("build failed with cache {}: {e}", cache.display()));
+        let out = Command::new(&bin).output().expect("run built binary");
+        out.status.code().unwrap_or(-1)
+    };
+
+    assert_eq!(run_build(&shared_cache), 42, "initial build exit code");
+
+    fs::write(&tokens_path, tokens_after).expect("write edited tokens.fl");
+    assert_eq!(
+        run_build(&shared_cache),
+        42,
+        "incremental build after enum variant insertion must not reuse stale .flobj"
+    );
+    assert_eq!(run_build(&fresh_cache), 42, "fresh build exit code");
+}
