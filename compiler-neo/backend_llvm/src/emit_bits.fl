@@ -185,8 +185,8 @@ impl:bits Writer {
         for i in 0usize..count.as(usize) {
             let field =
                 u.extra_slice().get(pos + 1usize).ok_or(LlvmBackendErr.VerificationFailed)!.as(usize);
-            base += self.field_offset(t, field)!;
-            t = self.member(t, field)!;
+            base += self.frame.field_offset(t, field)!;
+            t = self.frame.member(t, field)!;
             pos += 2usize;
         }
 

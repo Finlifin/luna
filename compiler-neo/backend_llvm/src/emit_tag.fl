@@ -68,20 +68,20 @@ impl:tagged Writer {
             != RawTermTag.error_qualified;
         return m.child(row, 0usize) while raw == u32.MAX;
         let value = TermId.from_raw(raw).ok_or(LlvmBackendErr.VerificationFailed)!;
-        let _ = self.error_tag(row, value)!;
+        let _ = self.frame.error_tag(row, value)!;
         value
     }
 
     fn pattern_error_tag(*self, row: TermId, raw: u32) -> !LlvmBackendErr u32 {
         return 0u32 while raw == u32.MAX;
-        self.error_tag(row, TermId.from_raw(raw).ok_or(LlvmBackendErr.VerificationFailed)!)
+        self.frame.error_tag(row, TermId.from_raw(raw).ok_or(LlvmBackendErr.VerificationFailed)!)
     }
 
     fn tag_value(*self, input: Operand, core: TermId, domain: u32) -> !LlvmBackendErr Operand {
         let m = self.frame.module.*;
         let tag = m.pool.*.tag_of(core);
         if tag == RawTermTag.error_qualified {
-            return self.ir.take(input, 0u32, .integer(self.tag_width(core)));
+            return self.ir.take(input, 0u32, .integer(self.frame.tag_width(core)));
         }
 
         if tag == RawTermTag.optional {
@@ -169,7 +169,7 @@ impl:tagged Writer {
                     continue;
                 }
                 if op == RawPatOp.variant_op {
-                    let member = self.member(t, tag.as(usize))!;
+                    let member = self.frame.member(t, tag.as(usize))!;
                     let pos = m.layout(t)!.align * 8u32;
                     v = self.ir.take(v, pos, m.kind(member)!)!;
                     t = member;
@@ -183,8 +183,8 @@ impl:tagged Writer {
             } else {
                 at += 1usize;
             }
-            let child = self.member(t, field)!;
-            v = self.ir.take(v, self.field_offset(t, field)!, m.kind(child)!)!;
+            let child = self.frame.member(t, field)!;
+            v = self.ir.take(v, self.frame.field_offset(t, field)!, m.kind(child)!)!;
             t = child;
         }
         (v, t)

@@ -494,7 +494,7 @@ impl:drops Writer {
                     or outer == RawTermTag.closure_context_value
             {
                 let offset = if outer == RawTermTag.closure_context_value {
-                    thunk.field_offset(current, index.as(usize))!
+                    thunk.frame.field_offset(current, index.as(usize))!
                 } else {
                     thunk.capture_offset(current, index.as(usize))!
                 }
@@ -524,7 +524,7 @@ impl:drops Writer {
             }
 
             if outer == RawTermTag.error_qualified {
-                let tag = thunk.ir.load(.integer(thunk.tag_width(current)), addr_of(target));
+                let tag = thunk.ir.load(.integer(thunk.frame.tag_width(current)), addr_of(target));
                 thunk.expect_drop_tag(tag, index.as(u64), done);
                 target = pointer(thunk.ir.at_offset(addr_of(target), m.layout(current)!.align));
                 current = m.child(current, if index == 0u32 { 0usize } else { index.as(usize) + 1usize })!;
@@ -549,15 +549,15 @@ impl:drops Writer {
                     let tag = thunk.tag_value(value, current, decl.fields.len)!;
                     thunk.expect_drop_tag(tag, index.as(u64), done);
                     target = pointer(thunk.ir.at_offset(addr_of(target), m.layout(current)!.align));
-                    current = thunk.member(current, index.as(usize))!;
+                    current = thunk.frame.member(current, index.as(usize))!;
                     continue;
                 }
             }
 
-            let offset = thunk.field_offset(current, index.as(usize))!;
+            let offset = thunk.frame.field_offset(current, index.as(usize))!;
             return error LlvmBackendErr.UnsupportedIirOp while offset % 8u32 != 0u32;
             target = pointer(thunk.ir.at_offset(addr_of(target), offset / 8u32));
-            current = thunk.member(current, index.as(usize))!;
+            current = thunk.frame.member(current, index.as(usize))!;
         }
         DropTarget { address: target, ty: current }
     }
@@ -585,7 +585,7 @@ impl:drops Writer {
             let item =
                 u.deliveries.get(deliveries.start_usize() + i).ok_or(LlvmBackendErr.VerificationFailed)!;
             if item.source is .from_global_static(global) do {
-                let address = thunk.global_ptr(global)!;
+                let address = thunk.frame.global_ptr(thunk.ir, global)!;
                 args.push(address);
                 continue;
             }

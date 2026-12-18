@@ -15,7 +15,7 @@ impl:closures Writer {
     fn function_offset(*self, core: TermId) -> !LlvmBackendErr u32 {
         let p = self.frame.module.*.pool.*;
         if p.tag_of(core) == RawTermTag.contextual_closure {
-            return self.field_offset(core, 1usize);
+            return self.frame.field_offset(core, 1usize);
         }
         0u32
     }
@@ -24,10 +24,10 @@ impl:closures Writer {
         let m = self.frame.module.*;
         let tag = m.pool.*.tag_of(core);
         if tag == RawTermTag.closure_qualified {
-            return self.field_offset(core, at + 1usize);
+            return self.frame.field_offset(core, at + 1usize);
         }
         return error LlvmBackendErr.VerificationFailed while tag != RawTermTag.contextual_closure;
-        self.field_offset(m.child(core, 0usize)!, at)
+        self.frame.field_offset(m.child(core, 0usize)!, at)
     }
 
     fn closure(*self, id: IirInstId, c: Closure) -> !LlvmBackendErr Operand {
@@ -117,8 +117,8 @@ impl:closures Writer {
         let call = self.frame.unit.*.indirect_call(c).ok_or(LlvmBackendErr.VerificationFailed)!;
         if ty == .pointer {
             let code = self.visit(c.callee)!;
-            let sig = self.signature(core)!;
-            let conv = self.signature_cc(sig)!;
+            let sig = self.frame.signature(core)!;
+            let conv = self.frame.signature_cc(sig)!;
             let fixed = self.frame.module.*.pool.*.variadic_arity(sig);
             return error LlvmBackendErr.VerificationFailed while fixed.is_some() and conv != .c_abi;
             let values = self.arguments(id, call)!;

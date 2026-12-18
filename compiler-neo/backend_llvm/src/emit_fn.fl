@@ -36,6 +36,12 @@ derive Clone, Copy for LoopTarget;
 fn pointer(p: PtrRef) -> Operand = p.value();
 
 struct FnCtx {
+    impl use @emit_data.field_layout;
+    impl use @emit_errors.error_layout;
+    impl use @emit_debug.source_debug;
+    impl use @emit_globals.globals;
+    impl use @emit_calls.references;
+
     unit: *IirUnit<>,
     module: *Program,
     locals: Vec<SlotRef> = Vec<SlotRef>.new(),
@@ -95,13 +101,11 @@ struct Writer {
     loops: Vec<LoopTarget> = Vec<LoopTarget>.new(),
 
     impl use @cf_builder.branches;
-    impl use @emit_debug.source_debug;
     impl use @emit_errors.errors;
     impl use @emit_effects.effects;
     impl use @emit_const.constants;
     impl use @emit_data.data;
     impl use @emit_data.indexing;
-    impl use @emit_calls.references;
     impl use @emit_tag.tagged;
     impl use @emit_ops.ops;
     impl use @emit_control.control;
@@ -109,7 +113,6 @@ struct Writer {
     impl use @emit_calls.calls;
     impl use @emit_intrinsics.intrinsics;
     impl use @emit_dyn.dynamic;
-    impl use @emit_globals.globals;
     impl use @emit_patterns.patterns;
     impl use @emit_bits.bits;
     impl use @emit_closures.closures;
@@ -135,7 +138,7 @@ impl Writer {
             self.frame.locals.push(slot);
             if debug is session? do {
                 if k != .unit_type {
-                    self.debug_local(session, i, t, self.ir.storage(slot.ptr, k))!;
+                    self.frame.debug_local(self.ir, session, i, t, self.ir.storage(slot.ptr, k))!;
                 }
             }
         }
@@ -240,7 +243,7 @@ fn function(
     pointer_attributes(unit, module, f, indirect)!;
     function_attributes(unit, module, f, layout.needs_ctx, indirect, layout.byval);
     if debug is session? do {
-        w.begin_debug(session, name.as_str())!;
+        w.frame.begin_debug(w.ir.ref, session, name.as_str())!;
     }
 
     w.allocate_locals(.debug = debug)!;
@@ -379,7 +382,8 @@ fn entry_wrapper(
     let code = when {
         ret == .unit_type => main_writer.ir.number(status_ty, 0u64),
         unit.error_row.*.term() != TermId.VAL_EMPTY_ERROR_ROW => {
-            let tag = main_writer.ir.take(status, 0u32, .integer(main_writer.tag_width(result_type)))!;
+            let tag =
+                main_writer.ir.take(status, 0u32, .integer(main_writer.frame.tag_width(result_type)))!;
             let failed = main_writer.ir.cmp(.ne, tag, main_writer.ir.number(kind_of(tag), 0u64));
             main_writer.ir.cast(failed, status_ty, false, false)!
         },
@@ -396,12 +400,12 @@ impl Writer {
         self.frame.depth.* += 1u32;
         let parent = self.frame.position.*;
         if self.frame.source_range.*.is_some() {
-            self.instruction_location(id)!;
+            self.frame.instruction_location(self.ir, id)!;
         }
         let v = self.emit(id)!;
         self.save_temp(id, v);
         if self.frame.source_range.*.is_some() {
-            self.set_source(parent);
+            self.frame.set_source(self.ir, parent);
         }
         self.frame.depth.* -= 1u32;
         v
@@ -410,7 +414,7 @@ impl Writer {
     fn static_address(*self, id: IirInstId, d: luna_base.DeclId) -> !LlvmBackendErr Operand {
         let p = self.frame.module.*.pool.*;
         let ty = TermId.from_raw(p.data_of(self.frame.core(id)!)).ok_or(LlvmBackendErr.VerificationFailed)!;
-        self.static_ptr(d, null, ty)!
+        self.frame.static_ptr(self.ir, d, null, ty)!
     }
 
     fn set_local(*self, s: luna_iir.Store) -> !LlvmBackendErr Operand {
@@ -482,8 +486,8 @@ impl Writer {
             .ptr_elem(b) => self.element(id, b)!,
             .let_pattern(b) => self.bind(id, b)!,
             .static_addr(d) => self.static_address(id, d)!,
-            .const_addr(c) => self.static_ptr(c.decl, c.value, self.frame.core(c.value)!)!,
-            .fn_ref(d) => self.reference(id, d)!,
+            .const_addr(c) => self.frame.static_ptr(self.ir, c.decl, c.value, self.frame.core(c.value)!)!,
+            .fn_ref(d) => self.frame.reference(self.ir, id, d)!,
             .local(slot) => self.ir.load_slot(self.frame.slot(slot.index())!),
             .let_local(s) or .assign_local(s) => self.set_local(s)!,
             .discard(value) => {

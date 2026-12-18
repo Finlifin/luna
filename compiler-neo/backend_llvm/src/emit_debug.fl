@@ -4,55 +4,61 @@
     Generated thunks are annotated separately after their definitions.
 -}
 use backend.LlvmBackendErr;
-use emit_fn.Writer;
+use emit_fn.FnCtx;
 use luna_iir.{DebugPosition, IirInstId}
 use luna_pool.TermId;
 use std.prelude.*;
 
-impl:source_debug Writer {
-    fn begin_debug(*self, session: *llvm_kit.DebugInfo, symbol: str) -> !LlvmBackendErr void {
-        let module = self.frame.module.*;
+impl:source_debug FnCtx {
+    fn begin_debug(
+        *self,
+        ir: *ir_helpers.IrEmit,
+        session: *llvm_kit.DebugInfo,
+        symbol: str,
+    ) -> !LlvmBackendErr void {
+        let module = self.module.*;
         let info? = module.cfg.*.info.* else { return; }
-        let key = self.frame.unit.*.physical_key.*;
+        let key = self.unit.*.physical_key.*;
         let d? = module.decl(key.decl) else { return; }
         let file? = d.source_path else { return; }
         let path = info.strings.*.get(file).ok_or(LlvmBackendErr.VerificationFailed)!;
         session.annotate(symbol, d.source_line, .file = path)! {
             _ => return error LlvmBackendErr.EmitFailed,
         }
-        self.frame.source_range.* = info.debug.ranges.get(key);
-        self.set_source(DebugPosition { line: d.source_line });
+        self.source_range.* = info.debug.ranges.get(key);
+        self.set_source(ir, DebugPosition { line: d.source_line });
     }
 
-    fn set_source(*self, position: DebugPosition) {
-        self.frame.position.* = position;
-        self.ir.builder.set_location(position.line, position.column).unwrap();
+    fn set_source(*self, ir: *ir_helpers.IrEmit, position: DebugPosition) {
+        self.position.* = position;
+        ir.builder.set_location(position.line, position.column).unwrap();
     }
 
-    fn instruction_location(*self, id: IirInstId) -> !LlvmBackendErr void {
-        let range? = self.frame.source_range.* else { return; }
+    fn instruction_location(*self, ir: *ir_helpers.IrEmit, id: IirInstId) -> !LlvmBackendErr void {
+        let range? = self.source_range.* else { return; }
         return error LlvmBackendErr.VerificationFailed while id.index() >= range.positions.len_usize();
-        let info = self.frame.module.*.cfg.*.info.*.ok_or(LlvmBackendErr.VerificationFailed)!;
+        let info = self.module.*.cfg.*.info.*.ok_or(LlvmBackendErr.VerificationFailed)!;
         let at =
             info
                 .debug
                 .positions
                 .get(range.positions.start_usize() + id.index())
                 .ok_or(LlvmBackendErr.VerificationFailed)!;
-        self.set_source(at);
+        self.set_source(ir, at);
     }
 
     fn debug_local(
         *self,
+        ir: *ir_helpers.IrEmit,
         session: *llvm_kit.DebugInfo,
         local: usize,
         ty: TermId,
         storage: llvm_kit.StackSlot,
     ) -> !LlvmBackendErr void {
-        let range? = self.frame.source_range.* else { return; }
+        let range? = self.source_range.* else { return; }
 
         return while local >= range.locals.len_usize();
-        let m = self.frame.module.*;
+        let m = self.module.*;
         let info = m.cfg.*.info.*.ok_or(LlvmBackendErr.VerificationFailed)!;
         let row =
             info
@@ -71,7 +77,7 @@ impl:source_debug Writer {
 
         session
             .declare_local(
-                self.ir.builder,
+                ir.builder,
                 storage,
                 name,
                 row.position.line,

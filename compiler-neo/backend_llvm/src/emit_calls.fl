@@ -1,5 +1,5 @@
 use backend.LlvmBackendErr;
-use emit_fn.Writer;
+use emit_fn.{FnCtx, Writer}
 use ir_helpers.{Operand, SlotRef, kind_of}
 use luna_iir.{Call, IirInstId, Invocation}
 use luna_pool.RawTermTag;
@@ -90,7 +90,7 @@ impl:calls Writer {
                         module
                             .pool
                             .*
-                            .extra_word(self.signature(sig)!, 1usize)
+                            .extra_word(self.frame.signature(sig)!, 1usize)
                             .ok_or(LlvmBackendErr.VerificationFailed)!;
                 }
             }
@@ -257,9 +257,9 @@ impl:calls Writer {
 use luna_base.DeclId;
 use types.LlvmTypeKind;
 
-impl:references Writer {
+impl:references FnCtx {
     fn signature(*self, core: luna_pool.TermId) -> !LlvmBackendErr luna_pool.TermId {
-        let p = self.frame.module.*.pool.*;
+        let p = self.module.*.pool.*;
         var sig = core;
         for i in 0usize..32usize {
             let tag = p.tag_of(sig);
@@ -272,7 +272,7 @@ impl:references Writer {
     }
 
     fn signature_cc(*self, sig: luna_pool.TermId) -> !LlvmBackendErr luna_iir.CallConv {
-        let m = self.frame.module.*;
+        let m = self.module.*;
         let p = m.pool.*;
         let sym? = p.function_abi(sig) else { return .flurry_fast; }
         let info = m.cfg.*.info.*.ok_or(LlvmBackendErr.VerificationFailed)!;
@@ -280,10 +280,10 @@ impl:references Writer {
         luna_iir.CallConv.from_abi(text).ok_or(LlvmBackendErr.UnsupportedIirOp)
     }
 
-    fn reference(*self, id: IirInstId, decl: DeclId) -> !LlvmBackendErr Operand {
-        let u = self.frame.unit.*;
-        let m = self.frame.module.*;
-        let sig = self.signature(self.frame.core(id)!)!;
+    fn reference(*self, ir: *ir_helpers.IrEmit, id: IirInstId, decl: DeclId) -> !LlvmBackendErr Operand {
+        let u = self.unit.*;
+        let m = self.module.*;
+        let sig = self.signature(self.core(id)!)!;
         let key = u.callee_for(id);
         let conv = if key is k? do { m.link(k).call_conv } else { m.import_convention(decl) }
 
@@ -334,7 +334,7 @@ impl:references Writer {
                         m.call_cc(conv),
                         .variadic = variadic,
                     )!;
-            return self.ir.function_ptr(target);
+            return ir.function_ptr(target);
         }
 
         return error LlvmBackendErr.UnsupportedIirOp while requested != .flurry_fast or variadic;
@@ -350,6 +350,6 @@ impl:references Writer {
             thunk
                 .invoke_abi(null, name.as_str(), conv, null, ret, args.as_slice(), plans.as_slice(), null)!;
         thunk.finish(output);
-        self.ir.function_ptr(f)
+        ir.function_ptr(f)
     }
 }

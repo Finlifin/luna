@@ -391,9 +391,9 @@ impl:effects Writer {
         let m = self.frame.module.*;
         let view = luna_iir.IirInstView<.unit = unit> { id: id }
         let .fn_ref(decl) = view else { return error LlvmBackendErr.VerificationFailed; }
-        let sig = self.signature(self.frame.core(id)!)!;
-        let cc = m.call_cc(self.signature_cc(sig)!);
-        return self.reference(id, decl) while cc matches .c;
+        let sig = self.frame.signature(self.frame.core(id)!)!;
+        let cc = m.call_cc(self.frame.signature_cc(sig)!);
+        return self.frame.reference(self.ir, id, decl) while cc matches .c;
         let word = LlvmTypeKind.integer(m.bits());
         let ptr = LlvmTypeKind.pointer;
         let result = if acquire { ptr } else { LlvmTypeKind.unit_type }
@@ -401,7 +401,7 @@ impl:effects Writer {
         let name = std.fmt.format(".pool.callback{}", m.serial());
         let bridge = m.declare(name.as_str(), result, params.as_slice(), .c, .local = true)!;
         var child = Writer.new(unit, m, bridge);
-        let target = child.reference(id, decl)!;
+        let target = child.frame.reference(child.ir.ref, id, decl)!;
         var args = Vec<Operand>.new();
         for i in 0usize..4usize {
             args.push(child.ir.param(params[i].*, i.as(u32)));

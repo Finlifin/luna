@@ -4,7 +4,7 @@
     Zero padding ensures a deterministic representation for every aggregate.
 -}
 use backend.LlvmBackendErr;
-use emit_fn.Writer;
+use emit_fn.{FnCtx, Writer}
 use ir_helpers.{Operand, PtrRef, addr_of, kind_of}
 use luna_base.SymId;
 use luna_iir.{Construct, IirInstId, InstList, Project, Store}
@@ -12,9 +12,9 @@ use luna_pool.{RawTermTag, TermId, TypeRef}
 use std.prelude.*;
 use types.LlvmTypeKind;
 
-impl:data Writer {
+impl:field_layout FnCtx {
     fn field_offset(*self, core: TermId, index: usize) -> !LlvmBackendErr u32 {
-        let m = self.frame.module.*;
+        let m = self.module.*;
         let layout = m.layout(core)!;
         var scale = 8u64;
         if m.nominal(core) is d? do {
@@ -39,8 +39,10 @@ impl:data Writer {
     }
 
     fn member(*self, core: TermId, index: usize) -> !LlvmBackendErr TermId =
-        self.frame.module.*.member(core, index);
+        self.module.*.member(core, index);
+}
 
+impl:data Writer {
     fn aggregate(
         *self,
         id: IirInstId,
@@ -67,7 +69,7 @@ impl:data Writer {
                         .ok_or(LlvmBackendErr.VerificationFailed)!
                         .as(usize);
             }
-            let offset = self.field_offset(core, index)!;
+            let offset = self.frame.field_offset(core, index)!;
             result = self.ir.put(result, val, offset, false)!;
         }
         result
@@ -109,10 +111,10 @@ impl:data Writer {
                     .ok_or(LlvmBackendErr.VerificationFailed)!;
             if p.variant is variant? do {
                 let m = self.frame.module.*;
-                let payload = self.member(stored, variant.as(usize))!;
+                let payload = self.frame.member(stored, variant.as(usize))!;
                 let layout = m.layout(stored)!;
                 let offset = if m.pool.*.tag_of(payload) == RawTermTag.record {
-                    self.field_offset(payload, p.index.as(usize))!
+                    self.frame.field_offset(payload, p.index.as(usize))!
                 } else {
                     0u32
                 }
@@ -123,11 +125,11 @@ impl:data Writer {
                 let addr = emit_fn.pointer(self.ir.at_offset(addr_of(value), layout.align + offset / 8u32));
                 return self.ir.choose(valid, addr, self.ir.number(.pointer, 0u64));
             }
-            let offset = self.field_offset(stored, p.index.as(usize))!;
+            let offset = self.frame.field_offset(stored, p.index.as(usize))!;
             return error LlvmBackendErr.UnsupportedIirOp while offset % 8u32 != 0u32;
             return emit_fn.pointer(self.ir.at_offset(addr_of(value), offset / 8u32));
         }
-        self.ir.take(value, self.field_offset(core, p.index.as(usize))!, self.frame.kind(id)!)
+        self.ir.take(value, self.frame.field_offset(core, p.index.as(usize))!, self.frame.kind(id)!)
     }
 
     fn place(*self, id: IirInstId, s: Store) -> !LlvmBackendErr Operand {
@@ -149,10 +151,10 @@ impl:data Writer {
             let where_index = at + (mode == 0u32).select(1usize, 0usize);
             let index =
                 unit.extra_slice().get(where_index).ok_or(LlvmBackendErr.VerificationFailed)!.as(usize);
-            offset += self.field_offset(base, index)!;
+            offset += self.frame.field_offset(base, index)!;
             at += if mode == 0u32 { 2usize } else { 1usize }
             if at < s.path.end_usize() {
-                base = self.member(base, index)!;
+                base = self.frame.member(base, index)!;
             }
         }
         self.ir.store_slot(target, self.ir.put(old, mut, offset, true)!);
@@ -260,7 +262,7 @@ impl:indexing Writer {
             let u = self.frame.unit.*;
             let index = IirInstView<.unit = u> { id: b.right }
             let .lit_u64(at) = index else { return error LlvmBackendErr.VerificationFailed; }
-            return self.ir.take(source, self.field_offset(core, at.as(usize))!, self.frame.kind(id)!);
+            return self.ir.take(source, self.frame.field_offset(core, at.as(usize))!, self.frame.kind(id)!);
         }
         return error LlvmBackendErr.UnsupportedIirOp while desc.kind != .array;
         let ptr = if kind_of(source) == .unit_type {

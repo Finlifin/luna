@@ -165,7 +165,7 @@ impl:patterns Writer {
             let value = if direct {
                 base
             } else {
-                self.ir.take(base, self.field_offset(kind, field)!, m.kind(elem)!)!
+                self.ir.take(base, self.frame.field_offset(kind, field)!, m.kind(elem)!)!
             }
             self.pattern(child, value, elem, fail, depth + 1u32)!;
         }

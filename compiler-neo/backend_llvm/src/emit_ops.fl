@@ -47,7 +47,7 @@ impl:ops Writer {
             .read_ptr(ptr) => self.visit(ptr)!,
             .field(p) or .anon_field(p) => {
                 let base = self.address(p.base)!;
-                let offset = self.field_offset(self.frame.core(p.base)!, p.index.as(usize))!;
+                let offset = self.frame.field_offset(self.frame.core(p.base)!, p.index.as(usize))!;
                 return error LlvmBackendErr.UnsupportedIirOp while offset % 8u32 != 0u32;
                 emit_fn.pointer(self.ir.at_offset(addr_of(base), offset / 8u32))
             },
@@ -59,7 +59,7 @@ impl:ops Writer {
                 if desc.kind == .product {
                     let index = IirInstView<.unit = unit> { id: b.right }
                     let .lit_u64(at) = index else { return error LlvmBackendErr.VerificationFailed; }
-                    let offset = self.field_offset(core, at.as(usize))!;
+                    let offset = self.frame.field_offset(core, at.as(usize))!;
                     return error LlvmBackendErr.UnsupportedIirOp while offset % 8u32 != 0u32;
                     return emit_fn.pointer(self.ir.at_offset(addr_of(base), offset / 8u32));
                 }

@@ -18,7 +18,7 @@ impl:dynamic Writer {
         let p = m.pool.*;
         let name = m.symbol(entry.target);
         let cc = m.call_cc(m.link(entry.target).call_conv);
-        let sig = self.signature(entry.signature)!;
+        let sig = self.frame.signature(entry.signature)!;
         let n = p.extra_word(sig, 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
         return error LlvmBackendErr.VerificationFailed while n == 0u32;
 

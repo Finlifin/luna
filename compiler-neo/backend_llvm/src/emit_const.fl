@@ -46,7 +46,9 @@ impl:constants Writer {
         tag match {
             .runtime_global =>
                 self
+                    .frame
                     .global_ptr(
+                        self.ir,
                         luna_base.GlobalRuntimeId.new(data).ok_or(LlvmBackendErr.VerificationFailed)!,
                     )!,
             .val_unit => null,
@@ -75,16 +77,16 @@ impl:constants Writer {
                     p.extra_word(t, 1usize).ok_or(LlvmBackendErr.VerificationFailed)!
                 }
                 let has_tag = variant != u32.MAX;
-                let mut = if has_tag { self.member(core, variant.as(usize))! } else { core }
+                let mut = if has_tag { self.frame.member(core, variant.as(usize))! } else { core }
                 let direct = has_tag and p.tag_of(mut) != RawTermTag.record;
                 let base = if has_tag { m.layout(core)!.align * 8u32 } else { 0u32 }
                 var result = self.ir.number(k, if has_tag { variant.as(u64) } else { 0u64 });
                 for i in 0usize..count.as(usize) {
                     let loc = if named { 2usize * i + 2usize } else { i + 3usize }
                     let child = m.child(t, loc)!;
-                    let ty = if direct { mut } else { self.member(mut, i)! }
+                    let ty = if direct { mut } else { self.frame.member(mut, i)! }
                     let val = self.frozen(child, ty, depth + 1u32)!;
-                    let offset = if direct { 0u32 } else { self.field_offset(mut, i)! }
+                    let offset = if direct { 0u32 } else { self.frame.field_offset(mut, i)! }
                     result = self.ir.put(result, val, base + offset, false)!;
                 }
                 result
@@ -102,7 +104,7 @@ impl:constants Writer {
                 let ty = if ok { m.child(core, 0usize)! } else { m.child(t, 1usize)! }
                 let child = m.child(t, if ok { 1usize } else { 2usize })!;
                 let value = self.frozen(child, ty, depth + 1u32)!;
-                self.pack_error(core, if ok { 0u32 } else { self.error_tag(core, ty)! }, value)!
+                self.pack_error(core, if ok { 0u32 } else { self.frame.error_tag(core, ty)! }, value)!
             },
             _ => error LlvmBackendErr.UnsupportedIirOp,
         }

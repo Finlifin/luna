@@ -58,7 +58,7 @@ impl:branches Writer {
     fn mark(*self, label: BlockRef) {
         self.ir.builder.* = self.ir.flow.block(label).builder();
         if self.frame.source_range.*.is_some() {
-            self.set_source(self.frame.position.*);
+            self.frame.set_source(self.ir, self.frame.position.*);
         }
         self.ir.terminated.* = false;
     }
