@@ -143,6 +143,11 @@ impl:rows Binder {
 
             let slot = idx.raw_u32() + frame_base(self.input.*, self.decl.*)!;
             let sort = (local.ty.core == TermId.ty_type).select(0u32, 1u32);
+            if sort == 0u32 {
+                if self.quote_captures.* is captures? do {
+                    captures.include(pos, idx);
+                }
+            }
             return self.fc.*.pool.try_bound(self.frames.*, slot, sort)! {
                 _ => return error ElabErr.BudgetExhausted,
             }

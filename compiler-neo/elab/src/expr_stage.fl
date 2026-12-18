@@ -344,20 +344,66 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     -- Type values captured during construction are immutable semantic
     -- identities. Runtime locals and open outer binders cannot supply them.
     fn captured_type(*self, proof: *CodeWitness, t: TypeRef) -> !ElabErr TypeRef {
-        return t while not (fc.pool.tag_of(t.core) matches .bound or .bound_large);
-        let (level, index, sort) = fc.pool.bound_parts(t.core);
-        return t while level != 0u32 or sort != 0u32;
-        let owner = proof.owner.*;
-        let file = self.input.*.for_decl(owner).ok_or(ElabErr.InvalidDeclaration)!;
-        let base = infra_rows.frame_base(file, owner)!;
-        return t while index < base;
-        let slot = LocalIdx.new(index - base).ok_or(ElabErr.InvalidExpression)!;
-        let captured = proof.snapshot(slot, ty(TermId.ty_type))! {
-            _ => return error ElabErr.InvalidType,
+        let core = self.captured_core(proof, t.core, 0u32, 0u32)!;
+        return error ElabErr.InvalidType while core != t.core
+            and t.has_runtime_env()
+            and (fc.pool.tag_of(t.core) matches .bound or .bound_large);
+        TypeRef.with_env(core, t.env)
+    }
+
+    -- Sparse type snapshots close references to the generator without
+    -- eliminating its entire binder. Non-captured indices keep their
+    -- original level. Only term operands in the pool encoding are visited.
+    fn captured_core(*self, proof: *CodeWitness, term: TermId, frames: u32, depth: u32) -> !ElabErr TermId {
+        return error ElabErr.BudgetExhausted while depth >= 128u32;
+        let pool = fc.pool;
+        let tag = pool.tag_of(term);
+        if (tag matches .bound or .bound_large) {
+            let (level, index, sort) = pool.bound_parts(term);
+            return term while level != frames or sort != 0u32;
+            let owner = proof.owner.*;
+            let file = self.input.*.for_decl(owner).ok_or(ElabErr.InvalidDeclaration)!;
+            let base = infra_rows.frame_base(file, owner)!;
+            return term while index < base;
+            let slot = LocalIdx.new(index - base).ok_or(ElabErr.InvalidExpression)!;
+            let captured = proof.snapshot(slot, ty(TermId.ty_type))! {
+                _ => return error ElabErr.InvalidType,
+            }
+            let value? = captured else { return term; }
+            return error ElabErr.InvalidType while pool.sort(value) != .ty;
+            return pool.try_lift_under_binders(value, frames)! {
+                _ => return error ElabErr.BudgetExhausted,
+            }
         }
-        let value? = captured else { return t; }
-        return error ElabErr.InvalidType while t.has_runtime_env() or fc.pool.sort(value) != .ty;
-        ty(value)
+
+        if luna_pool.data_is_term(tag) {
+            let inner = TermId.from_raw(pool.data_of(term)).ok_or(ElabErr.InvalidType)!;
+            let actual = self.captured_core(proof, inner, frames, depth + 1u32)!;
+            return term while inner == actual;
+            return pool.alloc_term(tag, actual.raw_u32());
+        }
+
+        let count = pool.extra_slice(term).len_usize();
+        let nested = frames + (tag == RawTermTag.function).select(1u32, 0u32);
+        var words = Vec<u32>.new();
+        for i in 0usize..count {
+            let raw = pool.extra_word(term, i).ok_or(ElabErr.InvalidType)!;
+            var word = raw;
+            if pool.extra_is_term(term, i) {
+                let inner = TermId.from_raw(raw).ok_or(ElabErr.InvalidType)!;
+                word = self.captured_core(proof, inner, nested, depth + 1u32)!.raw_u32();
+            }
+            if word != raw and words.is_empty() {
+                for j in 0usize..i {
+                    words.push(pool.extra_word(term, j).unwrap());
+                }
+            }
+            if word != raw or not words.is_empty() {
+                words.push(word);
+            }
+        }
+        return term while words.is_empty();
+        pool.intern(tag, 0u32, words.as_slice())
     }
 
     -- Evaluate the initializer once. Copy only the selected runtime
@@ -1288,4 +1334,29 @@ test spliced_then_and_let_patterns_keep_local_bindings {
             .unwrap();
     std.panic.assert(expr_tests.contains(record.ref, RawOp.let_pattern));
     std.panic.assert(expr_tests.contains(record.ref, RawOp.assign_place));
+}
+
+test spliced_type_snapshots_inside_optional_results {
+    var diag = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "pure comptime fn Choose(flag:bool) -> Type { if flag { u8 } else { bool } } "
+                "fn empty() -> ?T where T { null } "
+                "comptime fn emit(flag:bool) -> <|-Type.vars.Any> { const t = Choose(flag); '(empty<t>()) } "
+                "fn run() -> ?u8 { ~<emit(true)> }",
+                diag.ref,
+            )
+            .unwrap();
+    std.panic.assert_eq(body.ty_of(body.root.unwrap()).unwrap(), ty(TermId.ty_opt_u8));
+    let wrong =
+        expr_tests
+            .program(
+                "pure comptime fn Choose(flag:bool) -> Type { if flag { u8 } else { bool } } "
+                "fn empty() -> ?T where T { null } "
+                "comptime fn emit(flag:bool) -> <|-Type.vars.Any> { const t = Choose(flag); '(empty<t>()) } "
+                "fn run() -> ?u8 { ~<emit(false)> }",
+                diag.ref,
+            );
+    std.panic.assert(wrong.is_err());
 }

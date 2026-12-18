@@ -50,6 +50,25 @@ struct QuoteScope {
 
 derive Copy, Clone for QuoteScope;
 
+-- Value lookup and type formation share the same snapshot suffix.
+-- Entries refer to the generator's physical slots, never quote ports.
+struct QuoteCaptures {
+    scope: QuoteScope,
+    locals: *Vec<LocalIdx>,
+}
+
+derive Copy, Clone for QuoteCaptures;
+
+impl QuoteCaptures {
+    fn include(self, pos: usize, slot: LocalIdx) -> void {
+        return while pos < self.scope.start or pos >= self.scope.end;
+        for i in self.scope.captures..self.locals.len() {
+            return while self.locals.get(i) == slot;
+        }
+        self.locals.push(slot);
+    }
+}
+
 impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn runtime_port(*self, t: TermId) -> !ElabErr TypeRef {
         let k = fc.pool.tag_of(t);
@@ -211,14 +230,8 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             if not is_type {
                 let _ = self.runtime_port(meta.ty.core)!;
             }
-            var captured = false;
-            for j in scope.captures..self.quote_captures.len() {
-                captured = captured or self.quote_captures.get(j) == slot;
-            }
-
-            if not captured {
-                self.quote_captures.push(slot);
-            }
+            let captures = QuoteCaptures { scope: scope, locals: self.quote_captures }
+            captures.include(i, slot);
 
             if is_type {
                 let index = infra_rows.frame_base(self.input.*, self.source_owner())! + slot.raw_u32();

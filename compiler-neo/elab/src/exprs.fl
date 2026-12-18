@@ -118,6 +118,9 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         var binder = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
         binder.evidence = unit;
         binder.trait_subject = self.probe_receiver.*;
+        if self.quote_scope.* is scope? do {
+            binder.quote_captures = cmtt.QuoteCaptures { scope: scope, locals: self.quote_captures }
+        }
         let args = self.field_arguments()!;
         if not args.is_empty() {
             binder.alias_args = args.as_slice();

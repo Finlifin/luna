@@ -210,6 +210,7 @@ struct Binder {
     params: Vec<CallableParam>,
     alias_args: ?Slice<TypeRef> = null,
     evidence: ?*UnitElab<> = null,
+    quote_captures: ?cmtt.QuoteCaptures = null,
     invocations: ?*infra_invocations.Invocations = null,
     runtime_scope: ?*expr_runtime.RuntimeScope = null,
     obligations: ?*Vec<infra_methods.SignatureObligation> = null,
