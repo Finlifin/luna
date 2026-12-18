@@ -901,3 +901,37 @@ test requested_operation_parameters_follow_local_type_equations {
     std.panic.assert(expr_tests.program(open.as_str(), code.ref) matches error ElabErr.InvalidCall);
     std.panic.assert_eq(code, luna_base.diag_codes.E2243.number);
 }
+
+test match_subject_runs_once_through_the_ambient_effect_slots {
+    var code = 0u16;
+    let defs =
+        "effect get() -> u8; enum Choice { first(u8), second, } "
+        "fn pick() -> #get Choice { .first(get()#) } ";
+    let source = "fn run() -> #get u8 { pick() match { .first(v) => v, .second => 0u8, } }";
+    let body = expr_tests.program(std.fmt.format("{}{}", defs, source).as_str(), code.ref).unwrap();
+    var runs = 0usize;
+    for i in 0usize..body.expr_count() {
+        let view = luna_body_ir.BodyExprView<.body = body.ref> { id: ExprId.new(i.as(u32)).unwrap() }
+        if view is .effect_op(.run { computation: _, slots }) do {
+            runs += 1usize;
+            std.panic.assert_eq(slots.len_usize(), 1usize);
+            std.panic.assert_eq(body.extra_slice()[slots.start_usize()].*, 0u32);
+        }
+    }
+    std.panic.assert_eq(runs, 1usize);
+    let matches_source = "fn run() -> #get bool { pick() matches .second }";
+    let matches_body =
+        expr_tests.program(std.fmt.format("{}{}", defs, matches_source).as_str(), code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(matches_body.ref, RawOp.effect_run));
+    let branch = "fn run() -> #get u8 { if pick() is .first(v) do { v } else { 0u8 } }";
+    let if_body = expr_tests.program(std.fmt.format("{}{}", defs, branch).as_str(), code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(if_body.ref, RawOp.effect_run));
+    let bad = "fn run() -> u8 { pick() match { .first(v) => v, .second => 0u8, } }";
+    std
+        .panic
+        .assert(
+            expr_tests.program(std.fmt.format("{}{}", defs, bad).as_str(), code.ref)
+                matches error ElabErr.InvalidCall,
+        );
+    std.panic.assert_eq(code, luna_base.diag_codes.E2243.number);
+}

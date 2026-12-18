@@ -1034,8 +1034,10 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         }
     }
 
+    -- Pattern selection observes a delivered value. Route any
+    -- computation once, before evaluating a candidate or its guard.
     fn pattern_if(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
-        let value = self.check(self.child(n, 0usize)!, null)!;
+        let value = self.check(self.child(n, 0usize)!, null, .deliver_value = true)!;
         let mark = self.unit.*.slots.len();
         var domains = Vec<VariantDomain>.new();
         let p = self.pattern(self.child(n, 1usize)!, self.value_type(value), domains.ref)!;
@@ -1053,7 +1055,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
     }
 
     fn match_node(*self, n: HirNode, tag: HirExprTag, want: ?TypeRef) -> !ElabErr ExprId {
-        let value = self.check(self.child(n, 0usize)!, null)!;
+        let value = self.check(self.child(n, 0usize)!, null, .deliver_value = true)!;
         let subject = self.value_type(value);
         let shape = self.value_operand(subject).ok_or(ElabErr.InvalidType)!;
         return error ElabErr.TypeMismatch while tag == .opt_handle
