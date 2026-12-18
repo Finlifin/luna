@@ -147,6 +147,91 @@ fn merged(pt: *PerThread<fc>, input: UnitInput, target: Target) -> !ElabErr Term
     result.ref.freeze(fc)
 }
 
+-- Query only the declarations reachable from a prefix. This does not
+-- select callbacks: a referenced constructor may return a different
+-- Object, and outer prefixes may override any of its fields.
+fn may_configure_pipeline(fc: *Fcu<>, input: UnitInput, decl: DeclId) -> bool {
+    let owner? = input.owner(decl) else { return false; }
+    return false while owner.attrs.is_empty() and owner.configs.is_empty();
+    let marker = fc.strings.lookup("__flurry_pipeline");
+    let projection = fc.strings.lookup("__flurry_pipeline_projection");
+    return false while marker.is_none() and projection.is_none();
+    var stack = Vec<Tuple<DeclId, HirNodeId>>.new();
+    for i in 0usize..owner.configs.len_usize() {
+        let row = input.hir.edge(owner.configs, i).unwrap();
+        let key? = input.hir.node(row).unwrap().name else { continue; }
+        return true while marker == key or projection == key;
+    }
+    for i in 0usize..owner.attrs.len_usize() {
+        stack.push((decl, input.hir.edge(owner.attrs, i).unwrap()));
+    }
+    var seen = HashMap<DeclId, bool>.new();
+    let attrs = package_for(input);
+    while stack.pop() is pair? do {
+        let (source, id) = pair;
+        let file = input.for_decl(source).unwrap();
+        let node = file.hir.node(id).unwrap();
+        if node.name is key? do {
+            return true while marker == key or projection == key;
+        }
+        for i in 0usize..node.children.len_usize() {
+            stack.push((source, file.hir.child(id, i).unwrap()));
+        }
+        continue while not (node.element matches .expr(_));
+        var next = sigs.initializer_reference(fc, file, id);
+        if attrs is pkg? do {
+            if next.is_none() {
+                next = constructor(fc, file, pkg, id);
+            }
+        }
+        let target? = next else { continue; }
+        continue while seen.insert(target, true).is_some();
+        let origin? = file.for_decl(target) else { continue; }
+        let def = origin.owner(target).unwrap();
+        continue while not (def.item_tag == .const_def or def.modifiers.is_comptime);
+        if def.body is body? do {
+            stack.push((target, body));
+        }
+    }
+    false
+}
+
+pub struct PipelineAttrs {
+    pub enabled: bool = false,
+    pub projection: ?DeclId = null,
+}
+
+pub fn pipeline_attributes(pt: *PerThread<fc>, input: UnitInput, decl: DeclId) -> !ElabErr PipelineAttrs
+where
+    quote fc: *Fcu,
+    outcomes modify(pt, fc, input'cell, .heap, .external) and kill(pt.scratch(), .heap, .external) and system(),
+{
+    var attrs = PipelineAttrs {}
+    return attrs while not may_configure_pipeline(fc, input, decl);
+    let owner = input.owner(decl).ok_or(ElabErr.InvalidDeclaration)!;
+    let value = merged(pt, input, .declaration(decl))!;
+    let pool = fc.pool;
+    let count = pool.extra_word(value, 0usize).unwrap().as(usize);
+    for i in 0usize..count {
+        let key = SymId.new(pool.extra_word(value, 1usize + 2usize * i).unwrap()).unwrap();
+        let item = TermId.from_raw(pool.extra_word(value, 2usize + 2usize * i).unwrap()).unwrap();
+        fc.strings.get(key).unwrap_or("") match {
+            "__flurry_pipeline" => {
+                return error ElabErr.InvalidDeclaration while owner.item_tag != .fn_def or not owner.modifiers.is_comptime;
+                return error ElabErr.InvalidType while item != TermId.VAL_TRUE;
+                attrs.enabled = true;
+            },
+            "__flurry_pipeline_projection" => {
+                return error ElabErr.InvalidDeclaration while owner.item_tag != .fn_def or owner.modifiers.is_comptime;
+                return error ElabErr.InvalidType while pool.tag_of(item) != RawTermTag.VAL_FN_NULLARY;
+                attrs.projection = DeclId.new(pool.data_of(item)).ok_or(ElabErr.InvalidType)!;
+            },
+            _ => {},
+        }
+    }
+    attrs
+}
+
 struct Attributes {
     layout: ?NominalKind = null,
     abi: ?SymId = null,
@@ -475,4 +560,28 @@ test attribute_instances_use_the_original_normal_form_head {
     let metadata = merged(pt.ref, input, .type_term(ty)).unwrap();
     std.panic.assert_eq(pool.extra_word(metadata, 2usize), TermId.TY_U32.raw_u32());
     std.panic.assert_eq(pool.extra_word(metadata, 3usize), TermId.TY_TYPE.raw_u32());
+}
+
+test pipeline_callbacks_are_values_in_the_merged_attribute_object {
+    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file =
+        expr_tests
+            .frontend(
+                "^{__flurry_pipeline:true} comptime fn chosen(x:u32) {} comptime fn skipped(y:u32) {} ^{__flurry_pipeline_projection:chosen} ^{__flurry_pipeline_projection:skipped} fn target() {} ^{__flurry_pipeline:true} fn bad() {} ^{__flurry_pipeline_projection:42u32} fn invalid() {} ^{pipeline:chosen} fn ordinary() {}",
+                fc.ref.strings,
+            );
+    let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    literals.prepare_literals(fc.ref, input);
+    var pt = PerThread<fc.ref>.new(0u8);
+    infra_tests.register(input, pt.ref);
+    let chosen = infra_tests.find(fc.ref, input, "chosen");
+    let target = infra_tests.find(fc.ref, input, "target");
+    std.panic.assert(pipeline_attributes(pt.ref, input, chosen).unwrap().enabled);
+    std.panic.assert_eq(pipeline_attributes(pt.ref, input, target).unwrap().projection, chosen);
+    let bad = infra_tests.find(fc.ref, input, "bad");
+    std.panic.assert(pipeline_attributes(pt.ref, input, bad) matches error ElabErr.InvalidDeclaration);
+    let invalid = infra_tests.find(fc.ref, input, "invalid");
+    std.panic.assert(pipeline_attributes(pt.ref, input, invalid) matches error ElabErr.InvalidType);
+    let ordinary = infra_tests.find(fc.ref, input, "ordinary");
+    std.panic.assert(pipeline_attributes(pt.ref, input, ordinary).unwrap().projection.is_none());
 }

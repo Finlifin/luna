@@ -166,6 +166,7 @@ fn compile_resolved(
         edit.trace(fc, inputs.as_slice());
     }
     analyze(fc, inputs.as_slice(), jobs, fuel, discard, .revision = revision)!;
+    let _ = pipeline_session.discover(fc, inputs.as_slice())!;
     if bindings is output? do {
         if not inputs.is_empty() {
             output.world.* = luna_elab.protocol_overlay<fc>(inputs.get(0usize).unwrap());
