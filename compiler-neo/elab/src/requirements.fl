@@ -440,6 +440,15 @@ fn parent_arguments(
         let witness = body.witnesses_slice()[index.index()].*;
         return expr_methods.type_arguments(body, witness.impl_subst);
     }
+
+    -- Selection already instantiated the impl in the caller's scope.
+    -- Rebuilding its receiver under the method binder could resolve the
+    -- outer constraint against the method's own slot at the same index.
+    let callee = luna_body_ir.BodyExprView<.body = body> { id: invoke.callee }
+    if callee is .call(.function { decl, arguments }) do {
+        return error ElabErr.InvalidCall while decl != b.decl.*;
+        return expr_methods.type_arguments(body, arguments.types);
+    }
     infra_inherent.receiver_inputs(outer.ref, subject)
 }
 
@@ -565,6 +574,23 @@ test generic_methods_forward_their_enclosing_disjunction_to_inherent_heads {
     std
         .panic
         .assert(expr_tests.program(partial, code.ref) matches error ElabErr.UnresolvedMandatoryObligation);
+}
+
+test method_bounds_do_not_capture_the_impl_parameter_at_the_same_index {
+    var code = 0u16;
+    let valid =
+        "trait Left {} trait Right {} struct Holder where T, requires T :- Left {} "
+        "impl Holder<T> where T, requires T :- Left { "
+        "fn take(*self,x:U)->U where U, requires U :- Right { x } } "
+        "fn run(c:*Holder<T>,x:U)->U where U, requires U :- Right, T, requires T :- Left { c.take(x) }";
+    let _ = expr_tests.program(valid, code.ref).unwrap();
+
+    let invalid =
+        "trait Left {} trait Right {} struct Holder where T, requires T :- Left {} "
+        "impl Holder<T> where T, requires T :- Left { "
+        "fn take(*self,x:U)->U where U, requires U :- Left { x } } "
+        "fn run(c:*Holder<T>,x:U)->U where U, requires U :- Right, T, requires T :- Left { c.take(x) }";
+    std.panic.assert(expr_tests.program(invalid, code.ref) matches error ElabErr.TypeMismatch);
 }
 
 test generic_method_constraints_instantiate_the_interface_below_the_method_binder {
