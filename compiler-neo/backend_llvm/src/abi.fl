@@ -268,7 +268,7 @@ fn check_c_call(obj: Slice<u8>, indirect: bool) {
     units.push(u);
     var cfg = tests.config(0u8, .native_object);
     cfg.info = info.ref;
-    let plan = CguPlan.build(units, cfg);
+    let plan = CguPlan.build(units, cfg, pool.ref);
     let backend = LlvmBackend.open().unwrap();
     for i in 0u8..2u8 {
         cfg.opt_level = 2u8 * i;

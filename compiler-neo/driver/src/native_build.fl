@@ -53,7 +53,7 @@ impl Native {
             entry: entry,
             info: info.ref,
         }
-        let plan = CguPlan.build(units, cfg, .backend = self.abi.*, .single_module = single);
+        let plan = CguPlan.build(units, cfg, fc.pool, .backend = self.abi.*, .single_module = single);
         native_jobs.compile_all(self.host.*, fc, plan.ref, cfg.ref, self.cache.*, opts.jobs, not self.req.cache_dir.is_empty())
     }
 

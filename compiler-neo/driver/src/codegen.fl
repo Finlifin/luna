@@ -150,7 +150,7 @@ fn render(pkg: PackageId, selected: ?DeclId, opts: SessionOptions, bindings: *Bi
         separate_debug: false,
         artifact: .native_object,
     }
-    let plan = CguPlan.build(units, config);
+    let plan = CguPlan.build(units, config, fc.pool);
     text.push_str("\n ");
     text.push_str(luna_iir.dump_cgu_plan(plan.ref).as_str());
     text.push_str(")\n");

@@ -41,7 +41,7 @@ fn plan(pool: *SemanticPool<>, cfg: CodegenConfig) -> CguPlan {
     unit.refresh_hash(pool);
     var units = Vec<IirUnit<>>.new();
     units.push(unit);
-    CguPlan.build(units, cfg)
+    CguPlan.build(units, cfg, pool)
 }
 
 fn run(object: Slice<u8>, .runtime: Slice<u8> = Slice<u8>.empty()) -> i32 {

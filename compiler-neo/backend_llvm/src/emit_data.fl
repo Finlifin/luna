@@ -212,7 +212,7 @@ fn execute(pool: *SemanticPool<>, unit: IirUnit<>, expected: i32, .info: ?*luna_
     cfg.info = info;
     var units = Vec<IirUnit<>>.new();
     units.push(unit);
-    let plan = CguPlan.build(units, cfg);
+    let plan = CguPlan.build(units, cfg, pool);
     for i in 0u8..2u8 {
         cfg.opt_level = 2u8 * i;
         let obj = backend.compile_cgu(plan.groups[0usize], pool, cfg.ref).unwrap();

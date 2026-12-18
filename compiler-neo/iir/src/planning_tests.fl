@@ -40,7 +40,7 @@ fn plan(reverse: bool, level: u8, .entry: ?DeclId = null, .size: u8 = 0u8) -> St
     var config = configured(level);
     config.entry = entry;
     config.opt_size = size;
-    let result = CguPlan.build(units, config);
+    let result = CguPlan.build(units, config, pool.ref);
     std.panic.assert_eq(result.groups.len(), 5usize);
     std.panic.assert(result.groups[3usize].kind.* matches .test_shard { pkg: _, shard: _ });
     std.panic.assert_eq(result.groups[4usize].kind.*, .continuation_runtime);
@@ -58,4 +58,58 @@ test cgu_keys_ignore_discovery_order_and_preserve_target_configuration {
     let smaller = plan(false, 2u8, .size = 1u8);
     std.panic.assert(first.as_str() != wrapped.as_str());
     std.panic.assert(first.as_str() != smaller.as_str());
+}
+
+use luna_base.{Digest256, StringPool}
+use luna_pool.{RawTermTag, SemanticPool, TermId}
+use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
+use pipeline.{CodegenDecl, CodegenInfo, CodegenMethod}
+
+struct PlanJob {
+    reverse: bool,
+    expected: Digest256,
+}
+
+impl std.sync.Send for PlanJob {}
+
+impl Task for PlanJob {
+    fn run(self, worker: usize) -> Control {
+        std.panic.assert_eq(method_key(self.reverse, TermId.TY_U32), self.expected);
+        .proceed
+    }
+}
+
+fn method_key(reverse: bool, child: TermId) -> Digest256 {
+    var pool = SemanticPool<>.new();
+    if reverse {
+        let _ = pool.alloc_term(RawTermTag.POINTER, TermId.TY_U8.raw_u32());
+    }
+    let subject = pool.alloc_term(RawTermTag.POINTER, child.raw_u32());
+    let words = [child.raw_u32(), 1u32, subject.raw_u32(), 2u32];
+    let sig = pool.intern(RawTermTag.FUNCTION, 0u32, words.as_slice());
+    var strings = StringPool<>.new();
+    var info = CodegenInfo { strings: strings.ref, declarations: Vec<CodegenDecl>.new(), fields: Vec<TermId>.new(), digest: Digest256.ZERO }
+    var u = tests.empty(TypeId.from_term(pool.ref, subject).unwrap());
+    u.refresh_hash(pool.ref);
+    let iface = DeclId.new(1u32).unwrap();
+    info.methods.push(CodegenMethod { iface: iface, member: null, slot: 0u32, subject: subject, signature: sig, target: u.physical_key });
+    var config = configured(2u8);
+    config.info = info.ref;
+    var units = Vec<IirUnit<>>.new();
+    units.push(u);
+    let plan = CguPlan.build(units, config, pool.ref);
+    plan.groups[0usize].cache_key.*
+}
+
+test cgu_method_keys_use_structural_terms_across_workers {
+    let expected = method_key(false, TermId.TY_U32);
+    std.panic.assert(expected != method_key(false, TermId.TY_U64));
+    var threads = ThreadPool<PlanJob>.new(4usize)! {
+        _ => std.panic.panic("worker startup"),
+    }
+    var group = TaskGroup<PlanJob>.new();
+    for i in 0usize..16usize {
+        group.push(PlanJob { reverse: i % 2usize == 0usize, expected: expected });
+    }
+    std.panic.assert_eq(threads.run(group).unwrap().completed(), 16usize);
 }
