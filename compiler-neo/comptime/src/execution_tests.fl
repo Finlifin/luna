@@ -767,3 +767,84 @@ test checked_intrinsics_keep_width_and_wrap_only_when_requested {
         }
     }
 }
+
+test reflected_constructors_materialize_nested_list_parts_in_both_tiers {
+    var pool = SemanticPool<>.new();
+    let domain = TermId.TY_OBJECT;
+    let pair = [domain.raw_u32(), u32.MAX, 2u32, TermId.VAL_INT_1.raw_u32(), TermId.VAL_INT_0.raw_u32()];
+    let list = pool.intern_checked(luna_pool.RawTermTag.VAL_NOMINAL, 0u32, pair.as_slice()).unwrap();
+    let parts = [domain.raw_u32(), 2u32, list.raw_u32(), TermId.VAL_INT_NEG1.raw_u32()];
+    let concat = pool.intern_checked(luna_pool.RawTermTag.VAL_LIST_CONCAT, 0u32, parts.as_slice()).unwrap();
+    let nested = [domain.raw_u32(), 2u32, concat.raw_u32(), list.raw_u32()];
+    let root = pool.intern_checked(luna_pool.RawTermTag.VAL_LIST_CONCAT, 0u32, nested.as_slice()).unwrap();
+    for variant in 0usize..2usize {
+        var b = builder();
+        let fields = b.push_expr(RawOp.LIT_TERM, root.raw_u32().as(u64), ty(domain));
+        let tag = b.push_expr(RawOp.LIT_U64, 4u64, ty(TermId.TY_USIZE));
+        let node = if variant == 0usize {
+            b.push_expr(RawOp.CONSTRUCT_STRUCT, fields.raw_u32().as(u64), ty(domain))
+        } else {
+            b.push_expr(RawOp.CONSTRUCT_ENUM, pack2(tag.raw_u32(), fields.raw_u32()), ty(domain))
+        }
+        let body = b.finish(node).unwrap();
+        for k in 0usize..2usize {
+            let term = eval(pool.ref, body.ref, k != 0usize, VmBudget.default_budget()).unwrap();
+            std.panic.assert_eq(pool.tag_of(term), luna_pool.RawTermTag.VAL_NOMINAL);
+            std.panic.assert_eq(pool.extra_word(term, 1usize), (variant == 0usize).select(u32.MAX, 4u32));
+            std.panic.assert_eq(pool.extra_word(term, 2usize), 5u32);
+            std.panic.assert_eq(pool.extra_word(term, 5usize), TermId.VAL_INT_NEG1.raw_u32());
+            std.panic.assert_eq(pool.extra_word(term, 7usize), TermId.VAL_INT_0.raw_u32());
+            var small = VmBudget.default_budget();
+            small.max_arena_bytes = 16usize;
+            std.panic.assert(eval(pool.ref, body.ref, k != 0usize, small) matches error ComptimeErr.ArenaBudgetExhausted);
+        }
+    }
+}
+
+test resolved_build_entries_and_named_field_objects_keep_selected_values {
+    var pool = SemanticPool<>.new();
+    var b = builder();
+    let key = SymId.new(12u32).unwrap();
+    let name = b.push_expr(RawOp.LIT_SYM, key.raw_u32().as(u64), ty(TermId.TY_SYMBOL));
+    let packet_words =
+        [
+            BodyOperand.word(1u32),
+            .word(2u32),
+            .word(2u32),
+            .symbol(SymId.new(8u32).unwrap()),
+            .word(11u32),
+            .word(0u32),
+            .term(TermId.VAL_FALSE),
+            .symbol(key),
+            .word(12u32),
+            .word(0u32),
+            .term(TermId.VAL_TRUE),
+        ];
+    let value = b.packet_expr(RawOp.BUILD_METADATA, .expr(name), packet_words.as_slice(), ty(TermId.TY_BOOL)).unwrap();
+    let record = [BodyOperand.symbol(key), .expr(value)];
+    let obj = b.packet_expr(RawOp.OBJECT, .word(1u32), record.as_slice(), ty(TermId.TY_OBJECT)).unwrap();
+    let expected = b.push_expr(RawOp.TYPE_VALUE, TermId.TY_BOOL.raw_u32().as(u64), ty(TermId.TY_TYPE));
+    let inputs = [BodyOperand.expr(name), .expr(expected)];
+    let entry = b.packet_expr(RawOp.COMPTIME_FIELD_ENTRY, .expr(obj), inputs.as_slice(), ty(TermId.TY_OBJECT)).unwrap();
+    let body = b.finish(entry).unwrap();
+    for j in 0usize..2usize {
+        let term = eval(pool.ref, body.ref, j == 0usize, VmBudget.default_budget()).unwrap();
+        std.panic.assert_eq(pool.tag_of(term), luna_pool.RawTermTag.VAL_RECORD);
+        std.panic.assert_eq(pool.extra_word(term, 1usize), key.raw_u32());
+        std.panic.assert_eq(pool.extra_word(term, 2usize), TermId.VAL_TRUE.raw_u32());
+    }
+}
+
+test signed_bit_view_preserves_width {
+    var pool = SemanticPool<>.new();
+    let bits = pool.alloc_term(luna_pool.RawTermTag.PRIMITIVE_BITVEC, 8u32);
+    var b = builder();
+    let n = b.push_expr(RawOp.LIT_I64, u64.MAX, ty(TermId.TY_I8));
+    let view = b.push_expr(RawOp.TAKE_VIEW, n.raw_u32().as(u64), ty(bits));
+    let body = b.finish(view).unwrap();
+    for j in 0usize..2usize {
+        let value = eval(pool.ref, body.ref, j == 0usize, VmBudget.default_budget()).unwrap();
+        std.panic.assert_eq(pool.extra_word(value, 0usize), 8u32);
+        std.panic.assert_eq(pool.extra_word(value, 1usize), 255u32);
+    }
+}

@@ -86,3 +86,79 @@ impl:aggregate Vm {
         self.arena.aggregate(kind, i.ty, variant, values.as_slice())
     }
 }
+
+impl:construction Vm {
+    fn construct(*self, f: Frame, i: Inst) -> !ComptimeErr ComptimeVal {
+        let is_enum = i.op == luna_body_ir.RawOp.CONSTRUCT_ENUM.raw;
+        let tag = if is_enum { self.index_of(self.get(f, i.x)!)! } else { u32.MAX }
+        let fields = self.object(self.get(f, if is_enum { i.y } else { i.x })!)!;
+        let row = self.arena.row(fields)!;
+        return error ComptimeErr.InvalidValue while row.kind != ArenaObjKind.LIST
+            and row.kind != ArenaObjKind.TUPLE
+            and row.kind != ArenaObjKind.STRUCT;
+        let result = self.arena.allocate(if is_enum { ArenaObjKind.ENUM } else { ArenaObjKind.STRUCT }, i.ty, tag, row.count, 0usize)!;
+        for j in 0usize..row.count {
+            let value = self.arena.field(fields, j)!;
+            self.arena.replace(result, j, value)!;
+        }
+        result
+    }
+
+    fn field_entry(*self, f: Frame, i: Inst, tail: Slice<u32>) -> !ComptimeErr ComptimeVal {
+        return error ComptimeErr.InvalidBody while tail.len() != 2usize;
+        let source = self.get(f, i.x)!;
+        let name = self.index_of(self.get(f, tail[0usize].*)!)!;
+        let ty = self.get(f, tail[1usize].*)!.as_term_id().ok_or(ComptimeErr.InvalidValue)!;
+        let pool = self.pool.*;
+        return error ComptimeErr.InvalidValue while not pool.contains(ty) or pool.sort(ty) != .ty;
+        let field = self.named(source, name)!.ok_or(ComptimeErr.IndexOutOfBounds)!;
+        let object = self.arena.allocate(ArenaObjKind.OBJECT, i.ty, u32.MAX, 1usize, 1usize)!;
+        let row = self.arena.row(object)!;
+        self.arena.data[row.words].* = name;
+        self.arena.replace(object, 0usize, self.unpack(field, ty)!)!;
+        object
+    }
+
+    fn build_metadata(*self, f: Frame, i: Inst, tail: Slice<u32>) -> !ComptimeErr ComptimeVal {
+        return error ComptimeErr.InvalidBody while tail.len() % 4usize != 1usize;
+
+        -- Provider entries are external to the source digest. Until a
+        -- provider supplies an observation, a hit must read the packet.
+        self.replayable.* = false;
+        let selector = self.get(f, i.x)!;
+        let key = self.index_of(selector)!;
+        for n in 0usize..tail.len() / 4usize {
+            let at = 1usize + n * 4usize;
+            continue while tail[at].* != key;
+            let term = TermId.from_raw(tail[at + 3usize].*).ok_or(ComptimeErr.HostFailed)!;
+            return self.unpack(ComptimeVal.from_term_id(term), i.ty);
+        }
+        error ComptimeErr.IndexOutOfBounds
+    }
+
+    fn take_view(*self, f: Frame, i: Inst) -> !ComptimeErr ComptimeVal {
+        let v = self.get(f, i.x)!;
+        let from = TermId.from_raw(i.y).ok_or(ComptimeErr.InvalidBody)!;
+        let pool = self.pool.*;
+        return v while i.ty == from;
+        return error ComptimeErr.PhaseMismatch while pool.tag_of(i.ty) != luna_pool.RawTermTag.PRIMITIVE_BITVEC;
+        let width = pool.data_of(i.ty).as(usize);
+        if pool.integer_shape(from) is shape? do {
+            return error ComptimeErr.InvalidValue while width != shape.width.as(usize);
+            let n = self.big(v)!;
+            return self.bits(n.ref, i.ty, width);
+        }
+        let raw = when {
+            from == TermId.TY_BOOL and width == 1usize => v.as_bool().ok_or(ComptimeErr.InvalidValue)!.select(1u64, 0u64),
+            from == TermId.TY_CHAR and width == 32usize => v.as_char().ok_or(ComptimeErr.InvalidValue)!.as(u64),
+            from == TermId.TY_F64 and width == 64usize => self.float_bits(v)!,
+            from == TermId.TY_F32 and width == 32usize => v.raw32().as(u64),
+            (from == TermId.TY_F16 or from == TermId.TY_BF16) and width == 16usize => v.raw32().as(u64),
+            else => return error ComptimeErr.InvalidValue,
+        }
+        let n = num_big.BigInt<>.from_u64(raw)! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        self.bits(n.ref, i.ty, width)
+    }
+}

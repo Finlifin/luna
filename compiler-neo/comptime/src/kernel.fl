@@ -45,6 +45,7 @@ struct Vm {
     impl use @arithmetic.arithmetic;
     impl use @matching.tests;
     impl use @aggregate.aggregate;
+    impl use @aggregate.construction;
     impl use @intrinsics.target_ops;
 }
 
@@ -254,6 +255,10 @@ impl Vm {
                 ComptimeVal.UNIT
             },
             39u8 or 165u8 or 166u8 => self.get(f, x),
+            62u8 => self.build_metadata(f, i, tail),
+            135u8 or 136u8 => self.construct(f, i),
+            138u8 => self.field_entry(f, i, tail),
+            164u8 => self.take_view(f, i),
             42u8 => self.intrinsic(f, i, tail),
             63u8..=87u8 or 117u8 => {
                 let a = self.get(f, x)!;

@@ -12,9 +12,73 @@ impl:boundary ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, qu
         term
     }
 
+    -- Flatten only parts with the same collection domain. A nested list
+    -- in a different domain remains one element. The first pass sizes
+    -- the final slab before allocation, bounding wide shared DAGs too.
+    fn list_parts(
+        *self,
+        pool: *SemanticPool<>,
+        term: TermId,
+        domain: TermId,
+        out: ?ComptimeVal,
+        count: *usize,
+        depth: u32,
+        fuel: *usize,
+    ) -> !ComptimeErr void {
+        return error ComptimeErr.InvalidValue while depth > 512u32;
+        return error ComptimeErr.ArenaBudgetExhausted while fuel.* == 0usize;
+        fuel.* -= 1usize;
+        let _ = self.checked(pool, term)!;
+        let tag = pool.tag_of(term);
+        let concat = tag == RawTermTag.VAL_LIST_CONCAT;
+        let flat = tag == RawTermTag.VAL_NOMINAL and pool.extra_word(term, 1usize) == u32.MAX;
+        if (concat or flat) and pool.extra_word(term, 0usize) == domain.raw_u32() {
+            let start = concat.select(2usize, 3usize);
+            let n = pool.extra_slice(term).len_usize();
+            return error ComptimeErr.InvalidValue while n < start or pool.extra_word(term, start - 1usize) != (n - start).as(u32);
+            if not concat {
+                return error ComptimeErr.ArenaBudgetExhausted while n - start > fuel.*;
+                fuel.* -= n - start;
+            }
+            for j in start..n {
+                let raw = pool.extra_word(term, j).ok_or(ComptimeErr.InvalidValue)!;
+                let part = TermId.from_raw(raw).ok_or(ComptimeErr.InvalidValue)!;
+                if concat {
+                    self.list_parts(pool, part, domain, out, count, depth + 1u32, fuel)!;
+                } else {
+                    let _ = self.checked(pool, part)!;
+                    if out is value? do {
+                        self.replace(value, count.*, ComptimeVal.from_term_id(part))!;
+                    }
+                    count.* += 1usize;
+                }
+            }
+            return;
+        }
+        if out is value? do {
+            self.replace(value, count.*, ComptimeVal.from_term_id(term))!;
+        }
+        count.* += 1usize;
+    }
+
+    fn concat(*self, pool: *SemanticPool<>, term: TermId) -> !ComptimeErr ComptimeVal {
+        let ty = TermId.from_raw(pool.extra_word(term, 0usize).ok_or(ComptimeErr.InvalidValue)!).ok_or(ComptimeErr.InvalidValue)!;
+        let limit = self.limit.* - self.live_bytes.*;
+        var n = 0usize;
+        var fuel = limit;
+        self.list_parts(pool, term, ty, null, n.ref, 0u32, fuel.ref)!;
+        let out = self.allocate(ArenaObjKind.LIST, ty, u32.MAX, n, 0usize)!;
+        fuel = limit;
+        var written = 0usize;
+        self.list_parts(pool, term, ty, out, written.ref, 0u32, fuel.ref)!;
+        return error ComptimeErr.InvalidValue while written != n;
+        out
+    }
+
     fn materialize(*self, pool: *SemanticPool<>, term: TermId) -> !ComptimeErr ComptimeVal {
         let _ = self.checked(pool, term)!;
         let tag = pool.tag_of(term);
+        return self.concat(pool, term) while tag == RawTermTag.VAL_LIST_CONCAT;
         let n = pool.extra_slice(term).len_usize();
         let kind = tag.raw match {
             59u8 => ArenaObjKind.ANON_RECORD,
@@ -101,6 +165,7 @@ impl:boundary ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, qu
                 }
                 v
             },
+            61u8 => self.concat(pool, term),
             62u8 => ComptimeVal.null_of(TermId.from_raw(d).ok_or(ComptimeErr.InvalidValue)!),
             _ => ComptimeVal.from_term_id(term),
         }

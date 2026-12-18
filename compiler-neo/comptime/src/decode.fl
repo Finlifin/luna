@@ -51,7 +51,7 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
         var start = inputs.start_usize();
         var count = 0usize;
         op match {
-            18u8 or 38u8 or 39u8 or 53u8..=55u8 or 63u8 or 75u8 or 88u8 or 165u8 or 166u8 => self.visit(x)#!,
+            18u8 or 135u8 or 164u8 or 38u8 or 39u8 or 53u8..=55u8 or 63u8 or 75u8 or 88u8 or 165u8 or 166u8 => self.visit(x)#!,
             20u8 => {
                 self.visit(y)#!;
                 let child? = ExprId.new(y) else { return error ComptimeErr.InvalidBody; }
@@ -153,7 +153,14 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
                     cursor += 2usize;
                 }
             },
-            137u8 => {
+            62u8 => {
+                self.visit(x)#!;
+                tail.push(other);
+                for j in start..inputs.end_usize() {
+                    tail.push(self.extra(j)!);
+                }
+            },
+            137u8 or 138u8 => {
                 self.visit(x)#!;
                 self.visit(y)#!;
                 self.visit(other)#!;
@@ -183,7 +190,7 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
                 }
                 tail.push(other);
             },
-            92u8 or 93u8 or 64u8..=74u8 or 76u8..=87u8 or 117u8 or 127u8..=132u8 or 134u8 or 158u8 => {
+            92u8 or 93u8 or 64u8..=74u8 or 76u8..=87u8 or 117u8 or 127u8..=132u8 or 134u8 or 136u8 or 158u8 => {
                 self.visit(x)#!;
                 self.visit(y)#!;
             },

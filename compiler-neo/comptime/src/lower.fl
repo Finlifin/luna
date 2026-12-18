@@ -201,6 +201,10 @@ fn lower(b: *BodyIr<.A = A, .allocator = a>, id: ExprId) -> !ComptimeErr Step wh
             i.x = s.code.raw_u32();
             args = s.ports;
         },
+        .take_view(target) => {
+            i.x = target.raw_u32();
+            i.y = b.ty_of(target).ok_or(ComptimeErr.InvalidBody)!.core.raw_u32();
+        },
         .residual(e) => i.x = e.raw_u32(),
         .memory(
             m,
@@ -285,11 +289,21 @@ fn lower(b: *BodyIr<.A = A, .allocator = a>, id: ExprId) -> !ComptimeErr Step wh
                     i.y = variant.raw_u32();
                     other = field.raw_u32();
                 },
+                .metadata { selector, owner, entries } => {
+                    i.x = selector.raw_u32();
+                    i.y = owner'bitvec[0..32].as(u32);
+                    other = owner'bitvec[32..64].as(u32);
+                    args = entries;
+                },
+                .entry { value, field, ty: expected } => {
+                    i.x = value.raw_u32();
+                    i.y = field.raw_u32();
+                    other = expected.raw_u32();
+                },
                 .publish { declaration, captures: fields } => {
                     i.x = declaration.raw_u32();
                     args = fields;
                 },
-                _ => return error ComptimeErr.UnsupportedOp,
             },
         .type_op(
             t,
