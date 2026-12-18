@@ -389,6 +389,14 @@ fn explicit_cell(state: *Expressions<fc, OwnerPhase>, id: HirNodeId) -> !ElabErr
             or .projection
             or .index_expr
             or .deref);
+
+        -- A pointee cell describes the addressed storage. Loading the
+        -- pointee here would move a possibly affine value into the spec.
+        if role == .deref {
+            let pointer = state.check(state.child(state.node(target), 0usize)!, null)!;
+            return error ElabErr.TypeMismatch while fc.pool.tag_of(state.value_type(pointer).core) != luna_pool.RawTermTag.POINTER;
+            return state.emit(row, RawOp.MEM_REF_CELL_VIEW, pack2(pointer.raw_u32(), u32.MAX), m);
+        }
         if static_cell(state, target) is decl? do {
             let value = state.signature(decl)!;
             let pointer = fc.pool.alloc_term(luna_pool.RawTermTag.POINTER, value.raw_u32());
@@ -570,6 +578,15 @@ fn lower(state: *Expressions<fc, OwnerPhase>, owner: HirOwnerRecord) -> !ElabErr
     body.set_contracts(contracts)! {
         _ => return error ElabErr.InvalidExpression,
     }
+}
+
+test pointee_cell_only_observes_the_address {
+    var code = 0u16;
+    let body = expr_tests.program("struct Slot {} fn replace(p:*Slot) where outcomes kill(p.*'cell) {}", code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.MEM_REF_CELL_VIEW));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.READ_PTR));
+    let bad = expr_tests.program("fn invalid(p:u32) where outcomes kill(p.*'cell) {}", code.ref);
+    std.panic.assert(bad matches error ElabErr.TypeMismatch);
 }
 
 test memory_contracts_preserve_explicit_cells_and_separation {
