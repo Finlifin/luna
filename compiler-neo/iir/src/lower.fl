@@ -69,6 +69,7 @@ struct Lower {
     flow: Slice<u32>,
     edges: ?*discovery.Discovered,
     emitted: Vec<?IirInstId>,
+    frozen: Vec<?ExprId>,
     cleanup_heads: Vec<?u32>,
     cleanup_sites: Vec<CleanupSite>,
     cleanup_next: Vec<?u32>,
@@ -109,7 +110,13 @@ impl Lower {
     }
 
     fn push(*self, frame: Frame, op: RawIirOp, data: u64) -> IirInstId {
-        self.out.*.append(op, data, frame.ty, frame.env, frame.span)
+        let site = self.out.*.append(op, data, frame.ty, frame.env, frame.span);
+        if op == RawIirOp.fn_ref {
+            if self.edges.* is table? do {
+                table.refs.push((frame.source, site));
+            }
+        }
+        site
     }
 
     fn emit(*self, frame: Frame, op: RawIirOp, p: *Packet) -> IirInstId {
@@ -172,11 +179,7 @@ impl Lower {
         let raw = self.lower_expr(frame)!;
         self.depth.* -= 1usize;
 
-        if self.out.*.op_of(raw) == RawIirOp.fn_ref {
-            if self.edges.* is table? do {
-                table.refs.push((id, raw));
-            }
-        } else {
+        if self.out.*.op_of(raw) != RawIirOp.fn_ref {
             self.bind_target(id.index(), raw)!;
         }
 
@@ -376,6 +379,7 @@ fn materialize(
         edges: edges,
         remap: Vec<RuntimeAtom>.new(),
         emitted: Vec<?IirInstId>.new(),
+        frozen: Vec<?ExprId>.new(),
         flow: summary.*.words(words, 4usize).ok_or(IirVerifyErr.InvalidControlTarget)!,
         cleanup_heads: Vec<?u32>.new(),
         cleanup_sites: Vec<CleanupSite>.new(),

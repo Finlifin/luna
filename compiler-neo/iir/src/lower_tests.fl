@@ -1310,3 +1310,50 @@ test frozen_type_bindings_are_erased_but_runtime_reads_still_fail {
         }
     }
 }
+
+test frozen_data_reads_materialize_literals_without_runtime_storage {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let owner = fc.decls.add();
+    let summary = certificate();
+    let t = TypeRef.pure_core(TermId.ty_u32);
+    var b = BodyIrBuilder<>.new(owner);
+    let slot =
+        b
+            .push_local(
+                LocalMeta {
+                    name: SymId.empty,
+                    ty: t,
+                    is_comptime: true,
+                    is_mutable: false,
+                    is_env_param: false,
+                    is_param: false,
+                },
+            )
+            .unwrap();
+    let term = fc.pool.alloc_term(RawTermTag.val_int, 42u32);
+    let init = b.push_expr(RawOp.comptime_value, term.raw_u32().as(u64), t);
+    let bind =
+        b.push_expr(RawOp.let_op, pack2(slot.raw_u32(), init.raw_u32()), TypeRef.pure_core(TermId.ty_void));
+    let steps = [bind];
+    let read = b.local_read(slot).unwrap();
+    let root = b.block(steps.as_slice(), read, t).unwrap();
+    let body = b.finish(root).unwrap();
+    let ir =
+        lower_body(
+            fc.ref,
+            body.ref,
+            summary.ref,
+            Slice<u32>.empty(),
+            logical(owner),
+            physical(owner),
+            Slice<TypeRef>.empty(),
+        )
+            .unwrap();
+    std.panic.assert_eq(ir.locals.get(slot.index()).unwrap().core, TermId.ty_void);
+    let tree = IirInstView<.unit = ir.ref> { id: ir.root.unwrap() }
+    let .block(scope) = tree else { std.panic.panic("missing block"); }
+    std.panic.assert_eq(ir.op_of(ir.input(scope.statements, 0usize).unwrap()), RawIirOp.unit);
+    let value = IirInstView<.unit = ir.ref> { id: ir.input(scope.statements, 1usize).unwrap() }
+    let .lit_term(x) = value else { std.panic.panic("expected frozen literal"); }
+    std.panic.assert_eq(x, term);
+}
