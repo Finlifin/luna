@@ -192,6 +192,15 @@ pub fn elaborate_decl_sig(pt: *PerThread<fc>, input: UnitInput, decl: DeclId) ->
     if owner.item_tag == .const_def or owner.item_tag == .static_def {
         var binder = Binder.open(fc, input, decl)!;
         if binder.expression(owner.node, 0usize).is_none() {
+            if ingest.compiler_symbol(input, decl) is key? do {
+                let name = fc.strings.get(key).ok_or(ElabErr.InvalidDeclaration)!;
+                return operation_signatures.schema(fc, name)! {
+                    e => {
+                        diagnostic(input, owner.node, 5200u16, "unknown compiler operation without a declared signature")#;
+                        return error e;
+                    },
+                }
+            }
             var unit = UnitElab<>.new(decl);
             let root = exprs.elaborate_body(pt, input, unit.ref)#!;
             let ty = unit.ref.body.body.ty_of(root).ok_or(ElabErr.InvalidType)!;

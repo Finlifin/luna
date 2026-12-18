@@ -1,0 +1,62 @@
+{-
+    Domains supplied by the compiler when the defining take-view has no
+    source annotation. Only the operation symbol in a trusted binding
+    selects a schema. Callers may import it under any public name.
+-}
+use luna_fcu.Fcu;
+use luna_pool.{RawTermTag, TermId}
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+fn callable(fc: *Fcu<>, result: TermId, params: Slice<TermId>, .pure_value: bool = false) -> TermId {
+    var words = Vec<u32>.new();
+    words.push(result.raw_u32());
+    words.push(params.len().as(u32));
+    var sorts = 0u32;
+    for i in 0usize..params.len() {
+        words.push(params[i].*.raw_u32());
+        sorts = builtin.math.bit_or(sorts, 2u32.wrapping_shl(i.as(u32) * 2u32));
+    }
+    if not params.is_empty() {
+        words.push(sorts);
+    }
+    let sig = fc.pool.intern(RawTermTag.FUNCTION, 0u32, words.as_slice());
+    if pure_value { fc.pool.alloc_term(RawTermTag.PURE_FUNCTION, sig.raw_u32()) } else { sig }
+}
+
+fn schema(fc: *Fcu<>, name: str) -> !ElabErr TermId {
+    let view = TermId.TY_MEMORY_VIEW;
+    let mem_effect = TermId.TY_MEMORY_EFFECT;
+    let text = TermId.TY_STR;
+    let offset = TermId.TY_U64;
+    let empty = Slice<TermId>.empty();
+    name match {
+        "str_byte_length" => callable(fc, offset, [text].as_slice(), .pure_value = true),
+        "str_byte" => {
+            let byte = fc.pool.alloc_term(RawTermTag.OPTIONAL, TermId.TY_U8.raw_u32());
+            callable(fc, byte, [text, offset].as_slice(), .pure_value = true)
+        },
+        "str_slice" => {
+            let slice = fc.pool.alloc_term(RawTermTag.OPTIONAL, text.raw_u32());
+            callable(fc, slice, [text, offset, offset].as_slice(), .pure_value = true)
+        },
+        "mem_read" or "mem_write" or "mem_move" or "mem_kill" => callable(fc, mem_effect, [view].as_slice()),
+        "mem_connect" => callable(fc, mem_effect, [view, view].as_slice()),
+        "mem_separated" => callable(fc, TermId.TY_BOOL, [view, view].as_slice()),
+        "mem_system" or "mem_empty_effect" => callable(fc, mem_effect, empty),
+        "mem_empty_view" => callable(fc, view, empty),
+        "mem_union_view" => callable(fc, view, [view].as_slice()),
+        "mem_str_view" => callable(fc, view, [text].as_slice()),
+        "mem_reach_static" or "mem_reach_subset" or "mem_addr_ptr" => {
+            -- Reachability is polymorphic in the values being compared.
+            -- The target type of an address conversion comes from context.
+            let first = fc.pool.try_bound(0u32, 0u32, 0u32).unwrap();
+            let second = fc.pool.try_bound(0u32, 1u32, 0u32).unwrap();
+            return callable(fc, TermId.TY_BOOL, [first].as_slice()) while name == "mem_reach_static";
+            return callable(fc, TermId.TY_BOOL, [first, second].as_slice()) while name == "mem_reach_subset";
+            let pointer = fc.pool.alloc_term(RawTermTag.POINTER, second.raw_u32());
+            callable(fc, pointer, [first].as_slice())
+        },
+        _ => error ElabErr.UnknownName,
+    }
+}

@@ -119,3 +119,22 @@ test builtin_overloads_keep_decl_identity_and_type_constants_keep_their_sort {
         }
     }
 }
+
+test inferred_compiler_signatures_use_bound_symbols_and_preserve_optional_results {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "const at = .str_byte'builtin; const length = .str_byte_length'builtin; const link = .mem_connect'builtin; const missing = .not_defined'builtin; typealias ByteOp = pure fn(str,u64) -> ?u8; typealias LenOp = pure fn(str) -> u64; typealias Connect = fn(MemoryView,MemoryView) -> MemoryEffect;",
+            fc.ref.strings,
+        );
+    var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    std.panic.assert_eq(registered_signature(fc.ref, input, "at"), registered_signature(fc.ref, input, "ByteOp"));
+    std.panic.assert_eq(registered_signature(fc.ref, input, "length"), registered_signature(fc.ref, input, "LenOp"));
+    std.panic.assert_eq(registered_signature(fc.ref, input, "link"), registered_signature(fc.ref, input, "Connect"));
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    let unknown = infra_headers.elaborate_decl_sig(pt.ref, input, input.decl(3usize).unwrap())# {
+        emit_diag(_) => {},
+    }
+    std.panic.assert(unknown matches error unit_elab.ElabErr.UnknownName);
+}
