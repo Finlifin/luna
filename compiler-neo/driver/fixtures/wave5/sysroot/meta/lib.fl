@@ -40,3 +40,18 @@ pub fn construct_enum(comptime E: Type, comptime v: usize, fields: F) -> &fields
 pub fn enum_variant_index(ptr: *E) -> usize where E: Type {
     .enum_variant_index'builtin(ptr)
 }
+
+pub pure comptime fn TupleAppend(comptime T: Type, comptime E: Type) -> Type {
+    .tuple_append_type'builtin(T, E)
+}
+
+pub fn tuple_append(tuple: T, element: E) -> &tuple &element TupleAppend(T, E) where T: Type, E: Type {
+    .tuple_append'builtin(tuple, element)
+}
+
+pub pure comptime fn comptime_tuple_append(
+    tuple: T,
+    element: E,
+) -> TupleAppend(T, E) where T: Type, E: Type {
+    .tuple_append'builtin(tuple, element)
+}

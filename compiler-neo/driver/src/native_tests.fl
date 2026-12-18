@@ -447,3 +447,12 @@ test reflected_discriminants_observe_active_and_empty_variants {
         .sysroot = "compiler-neo/driver/fixtures/wave5/sysroot",
     );
 }
+
+test reflected_append_keeps_type_value_and_spliced_results_consistent {
+    let dir = "compiler-neo/driver/fixtures/wave7";
+    let sys = "compiler-neo/driver/fixtures/wave5/sysroot";
+    native("reflection_product.fl", 42i32, .fixtures = dir, .sysroot = sys);
+    native("reflection_template.fl", 42i32, .fixtures = dir, .sysroot = sys);
+    native("reflection_template_enum.fl", 42i32, .fixtures = dir, .sysroot = sys);
+    native("reflection_derive.fl", 42i32, .fixtures = dir, .sysroot = sys);
+}

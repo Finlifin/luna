@@ -1,0 +1,16 @@
+enum Data {
+    empty,
+    ready(i32, bool),
+}
+
+pub fn main() -> i32 {
+    const code: < |- Any > = do {
+        let fields: < |- Any > = '((42i32, true));
+        '(meta.construct_enum(Data, 1usize, ~<fields>))
+    }
+    let d: Data = ~<code>;
+    d match {
+        .ready(x, true) => x,
+        _ => 1i32,
+    }
+}

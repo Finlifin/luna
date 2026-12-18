@@ -251,5 +251,5 @@ test reflected_append_observes_values_without_changing_result_provenance {
         )
             .unwrap();
     std.panic.assert(expr_tests.contains(body.ref, RawOp.record));
-    std.panic.assert(expr_tests.contains(body.ref, RawOp.call));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.call_simple));
 }
