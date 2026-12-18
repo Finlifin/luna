@@ -35,6 +35,18 @@ fn operation(fc: *Fcu<>, symbol: str, t: TermId) -> !ElabErr RawOp {
     }
 }
 
+fn scalar_code(fc: *Fcu<>, symbol: str, t: TermId, unary: bool) -> ?RawOp {
+    if unary {
+        return RawOp.float_neg while symbol == "-" and is_float(t);
+        return RawOp.int_neg while symbol == "-" and int_info(fc, t).is_some();
+        return RawOp.not_op while symbol == "not" and t == TermId.ty_bool;
+        return null;
+    }
+    operation(fc, symbol, t)! {
+        _ => return null,
+    }
+}
+
 impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     -- Lower through the same match plan used by explicit pattern tests.
     -- The representation can use a niche and the payload need not support
@@ -93,6 +105,28 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         self.emit(n, op, pack2(lhs.raw_u32(), rhs.raw_u32()), ty(TermId.ty_bool))
     }
 
+    -- The IR retains its abstract operand type. Only the operation is
+    -- fixed here, and only when every admissible constructor agrees.
+    fn scalar_operation(*self, t: TypeRef, symbol: str, unary: bool) -> !ElabErr ?RawOp {
+        let tag = fc.pool.tag_of(t.core);
+        return null while t.has_runtime_env() or not (tag matches .bound or .bound_large or .rigid_type);
+        let unit = self.unit.*;
+        if unit.ptc.proven_constructor(fc.pool, t.core) is concrete? do {
+            return scalar_code(fc, symbol, concrete, unary);
+        }
+
+        var common: ?RawOp = null;
+        let uniform = requirements.by_cases<fc>(self.input.*, unit, 0u32) do || -> !ElabErr bool {
+            let concrete? = unit.ptc.proven_constructor(fc.pool, t.core) else { return false; }
+            let op? = scalar_code(fc, symbol, concrete, unary) else { return false; }
+            return false while common.is_some() and common != op;
+            common = op;
+            true
+        }
+        return null while not uniform!;
+        common
+    }
+
     fn apply_binary(*self, n: HirNode, a: ExprId, b: ExprId) -> !ElabErr ExprId {
         let t = self.value_type(a);
         let symbol = fc.strings.get(n.token.unwrap_or(SymId.empty)).unwrap_or("");
@@ -106,7 +140,12 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             }
         }
 
-        let primitive = operation(fc, symbol, t.core);
+        var primitive = operation(fc, symbol, t.core);
+        if (primitive matches error _) and t == self.value_type(b) {
+            if self.scalar_operation(t, symbol, false)! is common? do {
+                primitive = common;
+            }
+        }
         if t != self.value_type(b) or primitive matches error _ {
             let protocol = expr_overloads.binary_operation(symbol).ok_or(ElabErr.TypeMismatch)!;
 
@@ -235,6 +274,10 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
 
         let value = self.check(a, null)!;
         let t = self.value_type(value);
+        let symbol = fc.strings.get(n.token.unwrap_or(SymId.empty)).unwrap_or("");
+        if self.scalar_operation(t, symbol, true)! is common? do {
+            return self.emit(n, common, value.raw_u32().as(u64), t);
+        }
         let op = when {
             negative and is_float(t.core) => RawOp.float_neg,
             negative and int_info(fc, t.core).is_some() => RawOp.int_neg,
@@ -496,4 +539,22 @@ test equality_to_null_needs_only_the_optional_tag {
             expr_tests.program("fn bad(x:?u32,y:?u32) -> bool { x == y }", code.ref)
                 matches error ElabErr.TypeMismatch,
         );
+}
+
+test abstract_scalar_operators_require_one_opcode_for_every_alternative {
+    var code = 0u16;
+    let source =
+        "fn flip(x:T) -> result:T where T, requires T == i16 or T == i64, "
+        "ensures result == x'old or result == -x'old { -x }";
+    let body = expr_tests.program(source, code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.int_neg));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.int_eq));
+    let mixed =
+        expr_tests.program("fn flip(x:T) -> T where T, requires T == i16 or T == f64 { -x }", code.ref);
+    std.panic.assert(mixed matches error _);
+    let single =
+        expr_tests
+            .program("fn eq(x:T,y:T) -> bool where T, requires T == u32 { x == y }", code.ref)
+            .unwrap();
+    std.panic.assert(expr_tests.contains(single.ref, RawOp.int_eq));
 }

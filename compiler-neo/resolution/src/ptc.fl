@@ -169,6 +169,14 @@ where
             .prove(self.assumptions.as_slice(), self.args.as_slice(), self.scope_depth.*, prop, pool, fuel)
     }
 
+    -- A representative is justified only within the current activation.
+    -- Callers must not retain it after rolling back the supporting facts.
+    pub fn proven_constructor(*self, pool: *SemanticPool<>, term: TermId) -> ?TermId {
+        let proof = self.prove_in(.ty_eq(term, term), pool, 65536u32);
+        return null while not (proof.outcome matches .proved(_));
+        proof.representative
+    }
+
     pub fn prove(
         *self,
         prop: PtcProp,
