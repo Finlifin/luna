@@ -130,6 +130,17 @@ derive Clone, Copy, Eq for Word;
 -- The first two words suffice to classify all fixed-stride formats.
 -- Computation carries variable-length operation groups, classified by
 -- stepping through the length at the start of each group.
+-- Object preserves the record prefix [count, (name, value)*] and adds
+-- one type per entry. Unnamed entries carry no symbol to relocate.
+fn record_role(i: usize, count: u32, word: u32) -> Word {
+    when {
+        i == 0usize => .scalar,
+        i > count.as(usize) * 2usize or i % 2usize == 0usize => .term,
+        word == u32.MAX => .scalar,
+        else => .symbol,
+    }
+}
+
 fn role(tag: RawTermTag, i: usize, second: u32) -> Word {
     let is_term = tag.raw match {
         10u8 or 43u8 => i == 0usize,
@@ -154,8 +165,7 @@ fn role(tag: RawTermTag, i: usize, second: u32) -> Word {
         19u8 or 23u8 or 61u8 => i != 1usize,
         20u8 or 22u8 or 27u8 or 28u8 or 58u8 or 63u8..=65u8 => true,
         24u8 or 25u8 or 29u8 => i != 0usize,
-        26u8
-        or 59u8 =>
+        26u8 =>
             return when {
                 i == 0usize => .scalar,
                 i % 2usize == 1usize => .symbol,
@@ -195,12 +205,19 @@ fn role(tag: RawTermTag, i: usize, second: u32) -> Word {
 -- The cursor is local to one payload traversal, never shared by readers.
 struct Roles {
     tag: RawTermTag,
+    record_count: u32 = 0u32,
     second: u32 = 0u32,
     next_op: usize = 2usize,
 }
 
 impl Roles {
     fn step(*self, i: usize, word: u32) -> Word {
+        if self.tag.* == RawTermTag.VAL_RECORD {
+            if i == 0usize {
+                self.record_count.* = word;
+            }
+            return record_role(i, self.record_count.*, word);
+        }
         if i == 1usize {
             self.second.* = word;
         }
@@ -233,7 +250,8 @@ fn valid_shape(tag: RawTermTag, n: usize, a: u32, b: u32, c: u32, d: u32, e: u32
         },
         21u8 => return n >= 2usize and second <= (n - 2usize) / 2usize,
         24u8 or 25u8 or 29u8 => return n == 0usize or n == first + 1usize,
-        26u8 or 59u8 => 1usize + first * 2usize,
+        26u8 => 1usize + first * 2usize,
+        59u8 => return n == 1usize + first * 2usize or n == 1usize + first * 3usize,
         28u8 or 38u8 or 65u8 => 3usize,
         30u8 or 31u8 => 4usize + d.as(usize),
         32u8 or 68u8 => 5usize + d.as(usize) + e.as(usize),

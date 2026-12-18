@@ -54,7 +54,7 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         let name = fc.strings.get(row.name).ok_or(ElabErr.InvalidCall)!;
         let label = fc.strings.get(key).ok_or(ElabErr.InvalidCall)!;
         let op = IntrinsicOperation.from_names(name, label);
-        return error ElabErr.InvalidCall while name == "meta";
+        return error ElabErr.InvalidCall while name == "meta" or name == "object";
         var end = n.children.len_usize();
         var out = ty(TermId.TY_VOID);
         if view.output.is_some() {
@@ -252,6 +252,61 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         error ElabErr.InvalidDeclaration
     }
 
+    -- The dependent parameter in a compiler operation belongs to its
+    -- function type. Check its binder before opening it in the caller.
+    fn object_call(*self, n: HirNode, d: DeclId, op: IntrinsicOperation) -> !ElabErr ExprId {
+        let declared = self.signature(d)!;
+        let unqualified = if fc.pool.tag_of(declared) == RawTermTag.PURE_FUNCTION {
+            TermId.from_raw(fc.pool.data_of(declared)).ok_or(ElabErr.InvalidDeclaration)!
+        } else {
+            declared
+        }
+        return error ElabErr.InvalidDeclaration while fc.pool.tag_of(unqualified) != RawTermTag.COMPTIME_FUNCTION;
+        let sig = sigs.function_core(fc, declared).ok_or(ElabErr.InvalidDeclaration)!;
+        let count = op.arity();
+        return error ElabErr.InvalidCall while n.children.len_usize() != count + 1usize;
+        return error ElabErr.InvalidDeclaration while fc.pool.extra_word(sig, 1usize) != count.as(u32);
+        let typed = op == .object_get or op == .object_value or op == .object_append or op == .object_replace;
+        let param = fc.pool.try_bound(0u32, 0u32, 0u32).unwrap();
+        let key = fc.pool.alloc_term(RawTermTag.OPTIONAL, TermId.TY_SYMBOL.raw_u32());
+        let result = op match {
+            .object_length => TermId.TY_INTEGER,
+            .object_key => key,
+            .object_entry_type => TermId.TY_TYPE,
+            .object_value or .object_get => fc.pool.alloc_term(RawTermTag.OPTIONAL, param.raw_u32()),
+            _ => TermId.TY_OBJECT,
+        }
+        return error ElabErr.InvalidDeclaration while self.signature_term(sig, 0usize)! != result;
+        let mark = self.unit.*.body.checkpoint();
+        var args = Vec<ExprId>.new();
+        let first = if typed { 1usize } else { 0usize }
+        let domain = if typed {
+            return error ElabErr.InvalidDeclaration while self.signature_term(sig, 2usize)! != TermId.TY_TYPE;
+            let id = self.child(n, 1usize)!;
+            let actual = self.type_at(id)!;
+            return error ElabErr.InvalidType while fc.pool.sort(actual) != .ty;
+            args.push(self.check(id, ty(TermId.TY_TYPE))!);
+            actual
+        } else {
+            TermId.TY_TYPE
+        }
+        for i in first..count {
+            let schema = when {
+                i == first or op == .object_concat => TermId.TY_OBJECT,
+                i == 3usize => param,
+                op == .object_get => TermId.TY_SYMBOL,
+                op == .object_append => key,
+                else => TermId.TY_INTEGER,
+            }
+            return error ElabErr.InvalidDeclaration while self.signature_term(sig, i + 2usize)! != schema;
+            let expected = if schema == param { domain } else { schema }
+            args.push(self.check(self.child(n, i + 1usize)!, ty(expected))!);
+        }
+        let out = if op == .object_get or op == .object_value { fc.pool.alloc_term(RawTermTag.OPTIONAL, domain.raw_u32()) } else { result }
+        let value = self.intrinsic_packet(n, d, 0u32, op, args.as_slice(), ty(out))!;
+        if self.phase() == .runtime_phase { self.fold_call(n, value, mark) } else { value }
+    }
+
     fn plain_call(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
         let head = self.child(n, 0usize)!;
         if self.kind(head) == .take_view {
@@ -267,8 +322,19 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             }
         }
         let d? = self.direct_target(head) else { return self.call(n, want, null); }
-        let key? = ingest.compiler_symbol(self.input.*, d) else { return self.call(n, want, null); }
+        let key? = ingest.compiler_symbol(self.input.*, d) else {
+            -- A declared callable type alone does not authorize a raw
+            -- compiler binding in an ordinary package.
+            if self.input.*.for_decl(d) is file? do {
+                let item = file.owner(d).ok_or(ElabErr.InvalidDeclaration)!;
+                return error ElabErr.InvalidDeclaration while ingest.symbol_of(file.hir, item).is_some();
+            }
+            return self.call(n, want, null);
+        }
         let name = fc.strings.get(key).ok_or(ElabErr.InvalidDeclaration)!;
+        if IntrinsicOperation.from_names("object", name) is op? do {
+            return self.object_call(n, d, op);
+        }
         let op? = IntrinsicOperation.from_names("builtin", name) else { return self.call(n, want, null); }
         let declared = self.signature(d)!;
         let unqualified = if fc.pool.tag_of(declared) == RawTermTag.PURE_FUNCTION {
@@ -397,4 +463,20 @@ test session_intrinsics_require_checked_wrappers_and_exact_domains {
     std.panic.assert(expr_tests.program(bad, code.ref, .builtin_protocols = true) matches error ElabErr.TypeMismatch);
     std.panic.assert(expr_tests.program(impure, code.ref, .builtin_protocols = true) matches error ElabErr.InvalidCall);
     std.panic.assert(expr_tests.program(mismatch, code.ref, .builtin_protocols = true) matches error ElabErr.TypeMismatch);
+}
+
+test object_operations_require_the_defining_binding_and_the_dependent_domain {
+    var code = 0u16;
+    let generic =
+        "pub const get: comptime fn(comptime X: Type, Object, Symbol) -> ?X = .object_get'builtin; comptime fn read(o:Object, k:Symbol, comptime T:Type) -> ?T { get(T,o,k) }";
+    let body = expr_tests.program(generic, code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.INTRINSIC));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.FUNCTION));
+    let forged =
+        "pub const get: comptime fn(comptime X: Type, Object, Symbol) -> ?bool = .object_get'builtin; comptime fn read(o:Object, k:Symbol) -> ?bool { get(bool,o,k) }";
+    std.panic.assert(expr_tests.program(forged, code.ref, .builtin_protocols = true) matches error ElabErr.InvalidDeclaration);
+    std.panic.assert(expr_tests.program(generic, code.ref) matches error ElabErr.InvalidDeclaration);
+    let wrong =
+        "pub const put: comptime fn(comptime T: Type, Object, ?Symbol, T) -> Object = .object_append'builtin; comptime fn write(o:Object) -> Object { put(u32,o,null,true) }";
+    std.panic.assert(expr_tests.program(wrong, code.ref, .builtin_protocols = true) matches error ElabErr.TypeMismatch);
 }

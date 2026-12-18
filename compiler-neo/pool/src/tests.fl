@@ -887,3 +887,47 @@ test borrowed_dynamic_views_preserve_the_null_niche_and_reference_depth {
         std.panic.assert_eq(wide.layout_of(optional).unwrap().niche, NicheKind.none);
     }
 }
+
+test object_type_columns_participate_in_identity_substitution_and_relocation {
+    var pool = SemanticPool<>.new();
+    let bound = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let fields = [2u32, 7u32, TermId.VAL_INT_0.raw_u32(), u32.MAX, TermId.VAL_TRUE.raw_u32(), bound.raw_u32(), TermId.TY_BOOL.raw_u32()];
+    let obj = pool.intern(RawTermTag.VAL_RECORD, 0u32, fields.as_slice());
+    let a = pool.subst_term(obj, [TypeRef.pure_core(TermId.TY_I32)].as_slice()).core;
+    let b = pool.subst_term(obj, [TypeRef.pure_core(TermId.TY_U32)].as_slice()).core;
+    std.panic.assert(a != b and pool.content_hash(a) != pool.content_hash(b));
+    std.panic.assert_eq(pool.extra_word(a, 5usize), TermId.TY_I32.raw_u32());
+    std.panic.assert_eq(pool.extra_word(b, 5usize), TermId.TY_U32.raw_u32());
+    std.panic.assert(pool.extra_is_symbol(a, 1usize) and not pool.extra_is_symbol(a, 3usize));
+    std.panic.assert(pool.extra_is_term(a, 5usize) and pool.extra_is_term(a, 6usize));
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        let wire = image(64u32, .length = 1152usize);
+        let bytes = wire.writable().unwrap();
+        bytes[65usize].* = RawTermTag.VAL_RECORD.raw;
+        put_word(bytes, 332usize + 260usize, 7u32);
+        let optional = pool.alloc_term(RawTermTag.OPTIONAL, TermId.TY_I32.raw_u32());
+        let none = pool.alloc_term(RawTermTag.VAL_OPT_NONE, optional.raw_u32());
+        var imports = Vec<TermId>.new();
+        imports.push(none);
+        let words = [2u32, 1u32, 0x8000_0000u32, u32.MAX, TermId.VAL_FALSE.raw_u32(), 64u32, TermId.TY_BOOL.raw_u32()];
+        for i in 0usize..words.len() {
+            put_word(bytes, 1124usize + i * 4usize, words[i].*);
+        }
+        var symbols = Vec<SymId>.new();
+        symbols.push(SymId.EMPTY);
+        symbols.push(SymId.new(9u32).unwrap());
+        let lane = ReadonlyLane.new(wire, 66usize, 7usize, imports, .symbol_remap = symbols).unwrap();
+        pool.mount_readonly_lane(128u8, lane)! {
+            _ => std.panic.panic("mount object"),
+        }
+        let record = pool.mapped_term(128u8, 65u32).unwrap();
+        let domain = pool.mapped_term(128u8, 64u32).unwrap();
+        std.panic.assert_eq(pool.extra_word(record, 1usize), 9u32);
+        std.panic.assert_eq(pool.extra_word(record, 3usize), u32.MAX);
+        std.panic.assert_eq(pool.extra_word(record, 5usize), domain.raw_u32());
+        std.panic.assert_eq(domain, optional);
+        std.panic.assert_eq(pool.extra_word(record, 2usize), none.raw_u32());
+        let native = [2u32, 9u32, none.raw_u32(), u32.MAX, TermId.VAL_FALSE.raw_u32(), domain.raw_u32(), TermId.TY_BOOL.raw_u32()];
+        std.panic.assert_eq(pool.intern(RawTermTag.VAL_RECORD, 0u32, native.as_slice()), record);
+    }
+}

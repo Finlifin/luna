@@ -52,6 +52,7 @@ struct Vm {
     impl use @aggregate.construction;
     impl use @intrinsics.target_ops;
     impl use @meta_ops.session_ops;
+    impl use @objects.object_ops;
 }
 
 impl Vm {

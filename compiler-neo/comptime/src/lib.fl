@@ -29,3 +29,4 @@ use memo_tests;
 pub use cmtt.{CodePort, CodeWitness, SplicePlan, eval_code}
 pub use meta_session.{BoundFragment, FragmentOrigin, FrozenFunction, IirParameter, MetaSession, PatternConstant, PipelineArtifact, Preparation}
 use meta_tests;
+use object_tests;

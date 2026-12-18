@@ -112,9 +112,10 @@ impl:construction Vm {
         let pool = self.pool.*;
         return error ComptimeErr.InvalidValue while not pool.contains(ty) or pool.sort(ty) != .ty;
         let field = self.named(source, name)!.ok_or(ComptimeErr.IndexOutOfBounds)!;
-        let object = self.arena.allocate(ArenaObjKind.OBJECT, i.ty, u32.MAX, 1usize, 1usize)!;
+        let object = self.arena.allocate(ArenaObjKind.OBJECT, i.ty, u32.MAX, 1usize, 2usize)!;
         let row = self.arena.row(object)!;
         self.arena.data[row.words].* = name;
+        self.arena.data[row.words + 1usize].* = ty.raw_u32();
         self.arena.replace(object, 0usize, self.unpack(field, ty)!)!;
         object
     }

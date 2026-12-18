@@ -1,0 +1,157 @@
+{-
+    An Object has one value slot per entry, followed in the word slab
+    by parallel key and type columns. Editing constructs a fresh snapshot.
+    Values may still be immutable pool handles after crossing a VM boundary.
+-}
+use arena.ArenaObjKind;
+use engine.ComptimeErr;
+use kernel.Vm;
+use luna_body_ir.IntrinsicOperation;
+use luna_pool.{RawTermTag, TermId}
+use std.prelude.*;
+use val.ComptimeVal;
+
+impl:object_ops Vm {
+    fn checked_object(*self, value: ComptimeVal) -> !ComptimeErr ComptimeVal {
+        let object = self.object(value)!;
+        let row = self.arena.row(object)!;
+        return error ComptimeErr.InvalidValue while row.kind != ArenaObjKind.OBJECT or row.ty != TermId.TY_OBJECT or row.width != 2usize * row.count;
+        object
+    }
+
+    fn object_index(*self, value: ComptimeVal, count: usize, .end: bool = false) -> !ComptimeErr usize {
+        let index = self.arena.int_value(value).ok_or(ComptimeErr.InvalidValue)!;
+        return error ComptimeErr.IndexOutOfBounds while index < 0i128 or index > count.as(i128) or (not end and index == count.as(i128));
+        index.as(usize)
+    }
+
+    fn object_key(*self, value: ComptimeVal) -> !ComptimeErr u32 {
+        return u32.MAX while value.null_type().is_some();
+        let option = self.object(value)!;
+        let row = self.arena.row(option)!;
+        return error ComptimeErr.InvalidValue while row.kind != ArenaObjKind.OPTIONAL or row.count != 1usize;
+        self.name_id(self.arena.field(option, 0usize)!, true)!.raw_u32()
+    }
+
+    fn object_alloc(*self, count: usize) -> !ComptimeErr ComptimeVal {
+        return error ComptimeErr.InvalidValue while count > u32.MAX.as(usize);
+        self.arena.allocate(ArenaObjKind.OBJECT, TermId.TY_OBJECT, u32.MAX, count, 2usize * count)
+    }
+
+    fn object_write(*self, target: ComptimeVal, index: usize, key: u32, domain: u32, value: ComptimeVal) -> !ComptimeErr void {
+        let row = self.arena.row(target)!;
+        self.arena.replace(target, index, value)!;
+        self.arena.data[row.words + index].* = key;
+        self.arena.data[row.words + row.count + index].* = domain;
+    }
+
+    fn object_copy(*self, target: ComptimeVal, offset: usize, source: ComptimeVal, start: usize, end: usize) -> !ComptimeErr void {
+        let row = self.arena.row(source)!;
+        for j in start..end {
+            self.tick()!;
+            let name = self.arena.data.get(row.words + j).unwrap();
+            let domain = self.arena.data.get(row.words + row.count + j).unwrap();
+            let value = self.arena.field(source, j)!;
+            self.object_write(target, offset + (j - start), name, domain, value)!;
+        }
+    }
+
+    fn object_op(*self, op: IntrinsicOperation, out: TermId, args: Slice<ComptimeVal>) -> !ComptimeErr ComptimeVal {
+        let pool = self.pool.*;
+        let lookup = op == .object_get or op == .object_value;
+        let typed = lookup or op == .object_append or op == .object_replace;
+        let domain = if typed {
+            let id = args[0usize].as_term_id().ok_or(ComptimeErr.InvalidValue)!;
+            return error ComptimeErr.InvalidValue while not pool.contains(id) or pool.sort(id) != .ty;
+            id
+        } else {
+            TermId.TY_SYMBOL
+        }
+        let first = if typed { 1usize } else { 0usize }
+        let source = self.checked_object(args[first].*)!;
+        let row = self.arena.row(source)!;
+        let count = row.count;
+        if op == .object_length {
+            return error ComptimeErr.InvalidBody while out != TermId.TY_INTEGER;
+            return self.arena.unsigned(count.as(u64), out);
+        }
+        if op == .object_key or op == .object_entry_type or lookup {
+            -- With a positional Type parameter the caller supplies the
+            -- concrete domain at execution time, even for a generic body.
+            let option = pool.alloc_term(RawTermTag.OPTIONAL, domain.raw_u32());
+            if op == .object_entry_type {
+                return error ComptimeErr.InvalidBody while out != TermId.TY_TYPE;
+            } else {
+                return error ComptimeErr.InvalidBody while pool.tag_of(out) != RawTermTag.OPTIONAL;
+                let inner = TermId.from_raw(pool.data_of(out)).ok_or(ComptimeErr.InvalidBody)!;
+                return error ComptimeErr.InvalidBody while out != option and pool.tag_of(inner) != RawTermTag.BOUND;
+            }
+            let index = if op == .object_get {
+                let key = self.name_id(args[2usize].*, true)!.raw_u32();
+                var found = count;
+                for k in 0usize..count {
+                    self.tick()!;
+                    let j = count - 1usize - k;
+                    if self.arena.data.get(row.words + j) == key {
+                        found = j;
+                        break;
+                    }
+                }
+                return ComptimeVal.null_of(option) while found == count;
+                found
+            } else {
+                self.object_index(args[first + 1usize].*, count)!
+            }
+            let value = if op == .object_key {
+                let key = self.arena.data.get(row.words + index).unwrap();
+                return ComptimeVal.null_of(option) while key == u32.MAX;
+                self.arena.allocate(ArenaObjKind.SYMBOL, TermId.TY_SYMBOL, key, 0usize, 0usize)!
+            } else {
+                let stored = TermId.from_raw(self.arena.data.get(row.words + count + index).unwrap()).ok_or(ComptimeErr.InvalidValue)!;
+                return ComptimeVal.from_term_id(stored) while op == .object_entry_type;
+                return ComptimeVal.null_of(option) while stored != domain;
+                self.unpack(self.arena.field(source, index)!, stored)!
+            }
+            return self.arena.aggregate(ArenaObjKind.OPTIONAL, option, u32.MAX, [value].as_slice());
+        }
+        return error ComptimeErr.InvalidBody while out != TermId.TY_OBJECT;
+        op match {
+            .object_concat => {
+                let right = self.checked_object(args[1usize].*)!;
+                let size = self.arena.row(right)!.count;
+                let result = self.object_alloc(count + size)!;
+                self.object_copy(result, 0usize, source, 0usize, count)!;
+                self.object_copy(result, count, right, 0usize, size)!;
+                result
+            },
+            .object_slice => {
+                let start = self.object_index(args[1usize].*, count, .end = true)!;
+                let end = self.object_index(args[2usize].*, count, .end = true)!;
+                return error ComptimeErr.IndexOutOfBounds while start > end;
+                let result = self.object_alloc(end - start)!;
+                self.object_copy(result, 0usize, source, start, end)!;
+                result
+            },
+            .object_append => {
+                let key = self.object_key(args[2usize].*)!;
+                let result = self.object_alloc(count + 1usize)!;
+                self.object_copy(result, 0usize, source, 0usize, count)!;
+                self.object_write(result, count, key, domain.raw_u32(), args[3usize].*)!;
+                result
+            },
+            .object_remove or .object_replace => {
+                let at = self.object_index(args[first + 1usize].*, count)!;
+                let replace = op == .object_replace;
+                let result = self.object_alloc(if replace { count } else { count - 1usize })!;
+                self.object_copy(result, 0usize, source, 0usize, at)!;
+                if replace {
+                    let key = self.arena.data.get(row.words + at).unwrap();
+                    self.object_write(result, at, key, domain.raw_u32(), args[3usize].*)!;
+                }
+                self.object_copy(result, if replace { at + 1usize } else { at }, source, at + 1usize, count)!;
+                result
+            },
+            _ => error ComptimeErr.InvalidBody,
+        }
+    }
+}

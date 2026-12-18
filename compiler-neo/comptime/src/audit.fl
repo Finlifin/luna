@@ -63,7 +63,15 @@ impl Boundary<A, alloc> where A :- Allocator, quote alloc: lift *A {
             or r.kind == ArenaObjKind.CODE
             or r.kind == ArenaObjKind.PATTERN
             or r.kind == ArenaObjKind.REFLECTION;
-        return error ComptimeErr.InvalidValue while (r.kind == ArenaObjKind.OBJECT or r.kind == ArenaObjKind.ANON_RECORD) and r.width != r.count;
+        return error ComptimeErr.InvalidValue while r.kind == ArenaObjKind.ANON_RECORD and r.width != r.count;
+        if r.kind == ArenaObjKind.OBJECT {
+            return error ComptimeErr.InvalidValue while r.width != 2usize * r.count or r.ty != TermId.TY_OBJECT;
+            for j in 0usize..r.count {
+                let domain = TermId.from_raw(self.arena.*.data.get(r.words + r.count + j).unwrap()).ok_or(ComptimeErr.InvalidValue)!;
+                self.term(domain, 0usize)!;
+                return error ComptimeErr.InvalidValue while self.pool.*.sort(domain) != .ty;
+            }
+        }
         return error ComptimeErr.InvalidValue while (r.kind == ArenaObjKind.OPTIONAL or r.kind == ArenaObjKind.ERROR_RESULT) and r.count != 1usize;
         self.term(r.ty, 0usize)!;
         if r.kind == ArenaObjKind.ERROR_RESULT and r.aux != u32.MAX {
@@ -140,7 +148,6 @@ impl Boundary<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 RawTermTag.VAL_NOMINAL
             },
             14u8 or 16u8 => {
-                return error ComptimeErr.InvalidValue while obj.width != obj.count;
                 words.push(obj.count.as(u32));
                 RawTermTag.VAL_RECORD
             },
@@ -164,9 +171,18 @@ impl Boundary<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 words.push(self.arena.*.data.get(obj.words + i).unwrap());
             }
             let child = self.arena.*.fields.get(obj.fields + i).unwrap();
-            let field_ty = child.null_type().unwrap_or(TermId.TY_ANY);
+            let field_ty = if obj.kind == ArenaObjKind.OBJECT {
+                TermId.from_raw(self.arena.*.data.get(obj.words + obj.count + i).unwrap()).unwrap()
+            } else {
+                child.null_type().unwrap_or(TermId.TY_ANY)
+            }
             let frozen = self.freeze(child, field_ty, depth + 1usize)!;
             words.push(frozen.raw_u32());
+        }
+        if obj.kind == ArenaObjKind.OBJECT {
+            for i in 0usize..obj.count {
+                words.push(self.arena.*.data.get(obj.words + obj.count + i).unwrap());
+            }
         }
         let result = self.pool.*.intern(tag, 0u32, words.as_slice());
         let _ = self.saved.try_insert(value, result)! {

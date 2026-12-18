@@ -223,6 +223,9 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
 
     fn word_role(*self, id: TermId, r: Info, index: usize) -> Word {
         return .scalar while index >= r.len.as(usize);
+        if r.tag == RawTermTag.VAL_RECORD {
+            return encoding.record_role(index, self.read_word(id, r, 0usize, .scalar).unwrap(), self.read_word(id, r, index, .scalar).unwrap());
+        }
         if r.tag == RawTermTag.EFFECT_QUALIFIED {
             var fields = Roles { tag: r.tag }
             for i in 0usize..=index {

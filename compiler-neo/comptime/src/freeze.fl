@@ -84,7 +84,11 @@ impl:boundary ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, qu
         let tag = pool.tag_of(term);
         return self.concat(pool, term) while tag == RawTermTag.VAL_LIST_CONCAT;
         let n = pool.extra_slice(term).len_usize();
+        let named = tag == RawTermTag.VAL_RECORD;
+        let entries = if named { pool.extra_word(term, 0usize).ok_or(ComptimeErr.InvalidValue)!.as(usize) } else { 0usize }
+        let typed = named and n == 1usize + 3usize * entries;
         let kind = tag.raw match {
+            59u8 if typed => ArenaObjKind.OBJECT,
             59u8 => ArenaObjKind.ANON_RECORD,
             60u8 if pool.extra_word(term, 1usize) == u32.MAX => ArenaObjKind.STRUCT,
             60u8 => ArenaObjKind.ENUM,
@@ -92,21 +96,29 @@ impl:boundary ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, qu
             64u8 or 65u8 => ArenaObjKind.ERROR_RESULT,
             _ => return error ComptimeErr.InvalidValue,
         }
-        let named = tag == RawTermTag.VAL_RECORD;
         let count = when {
-            named => (n - 1usize) / 2usize,
+            named => entries,
             tag == RawTermTag.VAL_NOMINAL => n - 3usize,
             else => 1usize,
         }
-        let ty = if named { TermId.TY_ANY } else { TermId.from_raw(pool.extra_word(term, 0usize).unwrap()).unwrap() }
+        let ty = when {
+            typed => TermId.TY_OBJECT,
+            named => TermId.TY_ANY,
+            else => TermId.from_raw(pool.extra_word(term, 0usize).unwrap()).unwrap(),
+        }
         let aux = when {
             tag == RawTermTag.VAL_NOMINAL or tag == RawTermTag.VAL_ERR_LABEL => pool.extra_word(term, 1usize).unwrap(),
             else => u32.MAX,
         }
-        let v = self.allocate(kind, ty, aux, count, if named { count } else { 0usize })!;
+        let v = self.allocate(kind, ty, aux, count, if typed { 2usize * count } else { entries })!;
         let row = self.row(v)!;
         for i in 0usize..count {
             let pos = if named { 2usize + i * 2usize } else { n - count + i }
+            if typed {
+                let ty = TermId.from_raw(pool.extra_word(term, n - count + i).unwrap()).ok_or(ComptimeErr.InvalidValue)!;
+                return error ComptimeErr.InvalidValue while not pool.contains(ty) or pool.sort(ty) != .ty;
+                self.data[row.words + count + i].* = ty.raw_u32();
+            }
             if named {
                 self.data[row.words + i].* = pool.extra_word(term, pos - 1usize).unwrap();
             }

@@ -144,6 +144,10 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
                     let child = self.extra(pos + 1usize)!;
                     self.visit(child)#!;
                     tail.push(child);
+                    let id = ExprId.new(child).ok_or(ComptimeErr.InvalidBody)!;
+                    let ty = self.body.*.ty_of(id).ok_or(ComptimeErr.InvalidBody)!;
+                    return error ComptimeErr.EscapingReference while ty.has_runtime_env();
+                    tail.push(ty.core.raw_u32());
                 }
             },
             112u8 or 115u8 or 116u8 => {

@@ -57,6 +57,11 @@ impl:target_ops Vm {
 
     fn intrinsic(*self, f: Frame, i: Inst, tail: Slice<u32>) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
         let op = IntrinsicOperation.from_code(i.x).ok_or(ComptimeErr.UnsupportedOp)!;
+        if op.family() == "object" {
+            return error ComptimeErr.InvalidBody while tail.len() != op.arity();
+            let args = self.arguments(f, tail)!;
+            return self.object_op(op, i.ty, args.as_slice());
+        }
         if op.family() == "meta" {
             self.replayable.* = false;
             return error ComptimeErr.InvalidBody while tail.len() != op.arity();

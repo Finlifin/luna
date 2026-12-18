@@ -34,8 +34,9 @@ impl:reflection Vm {
     fn named(*self, v: ComptimeVal, name: u32) -> !ComptimeErr ?ComptimeVal {
         let object = self.object(v)!;
         let row = self.arena.row(object)!;
-        return error ComptimeErr.InvalidValue while row.width != row.count;
-        for j in 0usize..row.count {
+        return error ComptimeErr.InvalidValue while row.width != (if row.kind == ArenaObjKind.OBJECT { 2usize * row.count } else { row.count });
+        for offset in 0usize..row.count {
+            let j = row.count - offset - 1usize;
             return self.arena.field(object, j)! while self.arena.data.get(row.words + j) == name;
         }
         null
@@ -44,14 +45,19 @@ impl:reflection Vm {
     fn packet(*self, f: Frame, i: Inst, tail: Slice<u32>) -> !ComptimeErr ComptimeVal {
         let n = i.x.as(usize);
         let anon = i.op == 49u8;
-        return error ComptimeErr.InvalidBody while tail.len() != (if anon { n } else { n * 2usize });
+        return error ComptimeErr.InvalidBody while tail.len() != (if anon { n } else { n * 3usize });
         let pool = self.pool.*;
         return error ComptimeErr.InvalidBody while anon and (pool.tag_of(i.ty) != RawTermTag.RECORD or pool.extra_word(i.ty, 0usize) != i.x);
-        let out = self.arena.allocate(if anon { ArenaObjKind.ANON_RECORD } else { ArenaObjKind.OBJECT }, i.ty, 0u32, n, n)!;
+        let out =
+            self.arena.allocate(if anon { ArenaObjKind.ANON_RECORD } else { ArenaObjKind.OBJECT }, i.ty, 0u32, n, if anon { n } else { 2usize * n })!;
         let row = self.arena.row(out)!;
         for j in 0usize..n {
-            let field = if anon { pool.extra_word(i.ty, 1usize + j * 2usize).unwrap() } else { tail[j * 2usize].* }
-            let reg = if anon { tail[j].* } else { tail[j * 2usize + 1usize].* }
+            let field = if anon { pool.extra_word(i.ty, 1usize + j * 2usize).unwrap() } else { tail[j * 3usize].* }
+            let reg = if anon { tail[j].* } else { tail[j * 3usize + 1usize].* }
+            if not anon {
+                let domain = TermId.from_raw(tail[j * 3usize + 2usize].*).ok_or(ComptimeErr.InvalidBody)!;
+                self.arena.data[row.words + n + j].* = self.specialize(f, domain)!.raw_u32();
+            }
             let value = self.get(f, reg)!;
             self.arena.data[row.words + j].* = field;
             self.arena.replace(out, j, value)!;
@@ -157,6 +163,12 @@ impl:reflection Vm {
         answer match {
             .ready(v) => {
                 return error ComptimeErr.EscapingReference while v.is_arena_handle() or v.as_slot_ref().is_some() or v.as_code().is_some();
+                if v.as_term_id() is term? do {
+                    return error ComptimeErr.InvalidValue while not pool.contains(term);
+                    if pool.tag_of(term) == RawTermTag.VAL_RECORD {
+                        return self.arena.materialize(pool, term);
+                    }
+                }
                 v
             },
             .items(values) => {
@@ -213,7 +225,7 @@ impl:reflection Vm {
             and row.kind != ArenaObjKind.LIST
             and row.kind != ArenaObjKind.STRUCT;
         if row.kind == ArenaObjKind.OBJECT or row.kind == ArenaObjKind.ANON_RECORD {
-            for j in 0usize..row.width {
+            for j in 0usize..row.count {
                 let name = self.arena.data.get(row.words + j).unwrap();
                 return error ComptimeErr.InvalidValue while name == u32.MAX;
                 for k in 0usize..j {
