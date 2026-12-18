@@ -1031,3 +1031,15 @@ test error_results_preserve_actual_borrows_across_formal_renaming {
         "fn run(a:*u32, b:*u32) -> !RetryErr &a *u32 { get(b, a) }",
     );
 }
+
+test generic_load_transports_only_the_contents_of_a_local_descriptor {
+    let defs = "pub fn read(p:*T) -> T where T; struct Holder { p:*u32, } pub fn fresh() -> Holder; ";
+    let bad = "pub fn relay() -> Holder { var a = 5u32; let x = Holder { p:a.ref } read(x.ref) }";
+    let ok = "pub fn relay() -> Holder { let x = fresh(); read(x.ref) }";
+    repair(7306u16, std.fmt.format("{}{}", defs, bad).as_str(), std.fmt.format("{}{}", defs, ok).as_str());
+    repair(
+        7306u16,
+        "pub fn view(p:*T) -> &p *T where T; pub fn relay() -> *u32 { var a = 0u32; view(a.ref) }",
+        "pub fn view(p:*T) -> &p *T where T; pub fn relay(a:*u32) -> &a *u32 { view(a) }",
+    );
+}

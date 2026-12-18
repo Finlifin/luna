@@ -567,7 +567,14 @@ impl Analysis {
     -- A callee that returns &p.* borrows the value stored at p. For
     -- an actual local address, use its current dataflow origins just
     -- like a load. A field or cell address alone is still stack storage.
-    fn return_path(*self, graph: *DependencyGraph, id: ExprId, path: Place, fuel: u32) -> !VerifyErr void {
+    fn return_path(
+        *self,
+        graph: *DependencyGraph,
+        id: ExprId,
+        path: Place,
+        fuel: u32,
+        .elements: bool = false,
+    ) -> !VerifyErr void {
         if path.root == .stack and path.indirect != 0u32 {
             return error VerifyErr.MemoryBudgetExceeded(id) while fuel == 0u32;
             let local = LocalIdx.new(path.ordinal).ok_or(VerifyErr.CfgMalformed)!;
@@ -590,6 +597,11 @@ impl Analysis {
                         graph.depend(.register(id), path.tail(suffix, formal, id)!);
                         return;
                     }
+
+                    -- A parametric return transports dependencies already
+                    -- stored in the argument. An independent local has
+                    -- none. An explicit view may borrow storage itself.
+                    return while elements and suffix == 0u32;
                     break;
                 }
                 for j in 0usize..sources.len() {
@@ -609,6 +621,7 @@ impl Analysis {
         id: ExprId,
         f: Fact,
         pending: *Vec<Fact>,
+        .elements: bool = false,
     ) -> !VerifyErr void {
         return while f.action == .empty;
         let from = self.origins(graph, site, id, f.place)!;
@@ -624,7 +637,7 @@ impl Analysis {
         for i in 0usize..from.len() {
             let p = from.get(i).unwrap();
             if f.action == .returned {
-                self.return_path(graph, id, p, 4u32)!;
+                self.return_path(graph, id, p, 4u32, .elements = elements)!;
                 continue;
             }
 
@@ -741,7 +754,7 @@ impl Analysis {
                     continue;
                 }
             }
-            self.relocate(graph, site, id, fact, pending.ref)!;
+            self.relocate(graph, site, id, fact, pending.ref, .elements = d.transports_elements)!;
         }
 
         -- Include newly connected dependencies in invalidation.
