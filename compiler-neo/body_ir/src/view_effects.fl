@@ -29,7 +29,20 @@ impl:compound Reader {
     fn call_witness(*self) -> ?WitnessCall {
         let w = WitnessIdx.new(self.x.*)?;
         return null while w.index() >= self.witnesses.*;
-        WitnessCall { witness: w, arguments: self.series(1usize, self.count(0usize)?)? }
+
+        -- The impossible expression count distinguishes the extended
+        -- packet from a positional call without changing the hot columns.
+        if self.word(0usize)? != u32.MAX {
+            return WitnessCall { witness: w, arguments: self.series(1usize, self.count(0usize)?)? }
+        }
+        let count = self.count(1usize)?;
+        let n = self.count(2usize)?;
+        let runtime = RuntimeEnvId.new(self.word(3usize)?)?;
+        let _ = self.expr(self.word(4usize)?)?;
+        let _ = self.args(5usize, count)?;
+        let args = self.span(4usize, 1usize + count * 2usize)?;
+        let env = self.series(5usize + count * 2usize, n)?;
+        WitnessCall { witness: w, arguments: args, indexed: true, environments: env, runtime: runtime }
     }
 
     fn args(*self, offset: usize, n: usize) -> ?ExtraSlice {

@@ -59,8 +59,15 @@ impl Call {
             ) => Self { callee: member, receiver: receiver, arguments: arguments, indexed: true, dynamic: true },
             .call_witness(w) => {
                 let head = extra_expr(body, w.arguments, 0usize)!;
-                let args = ExtraSlice.new(w.arguments.start + 1u32, w.arguments.len - 1u32).ok_or(VerifyErr.CfgMalformed)!;
-                Self { callee: target(body, head), witness: w.witness, arguments: args }
+                let args = w.actuals().ok_or(VerifyErr.CfgMalformed)!;
+                Self {
+                    callee: target(body, head),
+                    witness: w.witness,
+                    arguments: args,
+                    indexed: w.indexed,
+                    environments: w.environments,
+                    runtime: w.runtime,
+                }
             },
             .invalid or .other(_) => return error VerifyErr.CfgMalformed,
             _ => null,

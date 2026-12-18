@@ -129,7 +129,11 @@ fn call(pool: *SemanticPool<>, body: *BodyIr<>, id: ExprId) -> !MonoErr ?Target 
             return null while w.arguments.is_empty();
             let first = ExprId.new(body.extra_slice()[w.arguments.start_usize()].*).ok_or(MonoErr.InvalidWitness)!;
             let t? = target(body, first)! else { return null; }
-            from_witness(body, t.decl, r)!
+            var candidate = from_witness(body, t.decl, r)!;
+            if not w.runtime.is_empty() or not w.environments.is_empty() {
+                candidate.runtime = actual_env(pool, body, id, w.environments, w.runtime)!;
+            }
+            candidate
         },
         .invalid or .other(_) => error MonoErr.InvalidArgument,
         _ => null,

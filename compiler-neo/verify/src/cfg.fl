@@ -362,7 +362,13 @@ impl Builder {
                     },
                     .address(_) => {},
                 },
-            .call_witness(c) => self.series(body, c.arguments, 1usize)!,
+            .call_witness(c) => {
+                let args = c.actuals().ok_or(VerifyErr.CfgMalformed)!;
+                let callee = body.extra_slice()[c.arguments.start_usize()].*;
+                self.append(ExprId.new(callee).ok_or(VerifyErr.CfgMalformed)!)!;
+                self.series(body, args, c.indexed.select(2usize, 1usize))!;
+                self.series(body, c.environments, 1usize)!;
+            },
             .call(
                 c,
             ) =>

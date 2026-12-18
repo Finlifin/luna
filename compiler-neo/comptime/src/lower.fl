@@ -163,7 +163,9 @@ fn lower(b: *BodyIr<.A = A, .allocator = a>, id: ExprId) -> !ComptimeErr Step wh
                 _ => return error ComptimeErr.UnsupportedOp,
             },
         .call_witness(c) => {
+            return error ComptimeErr.EscapingReference while not c.environments.is_empty() or not c.runtime.is_empty();
             i.x = c.witness.raw_u32();
+            i.y = c.indexed.select(1u32, 0u32);
             args = c.arguments;
         },
         .local_write(

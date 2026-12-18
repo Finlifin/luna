@@ -56,7 +56,21 @@ pub enum ControlExpr {
 
 pub struct WitnessCall {
     pub witness: WitnessIdx,
+
+    -- The first word names the method. Remaining words are expressions
+    -- for a positional call, or (destination flags, expression) pairs
+    -- in source order when indexed. The receiver is an ordinary argument.
     pub arguments: ExtraSlice,
+    pub indexed: bool = false,
+    pub environments: ExtraSlice = ExtraSlice.EMPTY,
+    pub runtime: RuntimeEnvId = RuntimeEnvId.EMPTY,
+}
+
+impl WitnessCall {
+    pub fn actuals(self) -> ?ExtraSlice {
+        return null while self.arguments.is_empty();
+        ExtraSlice.new(self.arguments.start + 1u32, self.arguments.len - 1u32)
+    }
 }
 
 pub enum CallExpr {

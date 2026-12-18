@@ -94,6 +94,12 @@ impl:wire_tags BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote al
                 58u8 => {
                     mark(tags, at, .decl)!;
                     mark(tags, at + 3usize, .ty)!;
+                    series(tags, at + 5usize, self.number(at + 1usize)! + self.number(at + 2usize)!, 2usize, .ty)!;
+                },
+                155u8 => {
+                    if self.number(at)! == u32.MAX.as(usize) {
+                        mark(tags, at + 3usize, .env)!;
+                    }
                 },
                 60u8 => series(tags, at + 4usize + self.number(at)! + self.number(at + 1usize)!, self.number(at + 2usize)!, 2usize, .term)!,
                 62u8 => {

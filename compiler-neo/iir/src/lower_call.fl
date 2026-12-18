@@ -28,6 +28,41 @@ impl:calls Lower {
         }
     }
 
+    fn runtime_arguments(
+        *self,
+        f: Frame,
+        env: ExtraSlice,
+        frozen: RuntimeEnvId,
+        carried: Slice<luna_pool.RuntimeAtom>,
+        delivered: *Vec<ExprId>,
+    ) -> !IirVerifyErr RuntimeEnvId {
+        let body = self.body.*;
+        let pool = self.fc.*.pool;
+        let raw = discovery.actual_env(pool, body, f.source, env, frozen)! {
+            _ => return error IirVerifyErr.DanglingRuntimeEnv,
+        }
+        let runtime = self.renamed(raw)!;
+        var offset = env.start_usize();
+        for i in 0usize..pool.env_len(raw) {
+            continue while pool.env_atom(raw, i).unwrap().kind == .global_singleton;
+            let value = self.edge(offset)!;
+            offset += 1usize;
+            let atom = pool.env_atom(runtime, i).unwrap();
+            continue while atom.kind == .global_singleton;
+            var repeated = carried.contains(atom.ref);
+            for j in 0usize..i {
+                if pool.env_atom(runtime, j) == atom {
+                    repeated = true;
+                    break;
+                }
+            }
+            if not repeated {
+                delivered.push(value);
+            }
+        }
+        runtime
+    }
+
     fn invoke(*self, f: Frame, callee: ExprId, args: ExtraSlice, named: bool, env: ExtraSlice, bindings: ExtraSlice) -> !IirVerifyErr IirInstId {
         let body = self.body.*;
         let reference = BodyExprView<.body = body> { id: callee }
@@ -52,29 +87,7 @@ impl:calls Lower {
                 .call(.function { decl: _, arguments }) => arguments.runtime,
                 _ => RuntimeEnvId.EMPTY,
             }
-            let pool = self.fc.*.pool;
-            let raw = discovery.actual_env(pool, body, f.source, env, frozen)! {
-                _ => return error IirVerifyErr.DanglingRuntimeEnv,
-            }
-            runtime = self.renamed(raw)!;
-            var offset = env.start_usize();
-            for i in 0usize..pool.env_len(raw) {
-                continue while pool.env_atom(raw, i).unwrap().kind == .global_singleton;
-                let value = self.edge(offset)!;
-                offset += 1usize;
-                let atom = pool.env_atom(runtime, i).unwrap();
-                continue while atom.kind == .global_singleton;
-                var repeated = carried.as_slice().contains(atom.ref);
-                for j in 0usize..i {
-                    if pool.env_atom(runtime, j) == atom {
-                        repeated = true;
-                        break;
-                    }
-                }
-                if not repeated {
-                    delivered.push(value);
-                }
-            }
+            runtime = self.runtime_arguments(f, env, frozen, carried.as_slice(), delivered.ref)!;
         } else {
             for i in env.start_usize()..env.end_usize() {
                 delivered.push(self.edge(i)!);
@@ -207,20 +220,34 @@ impl:calls Lower {
         }
         return error IirVerifyErr.UnresolvedMetaOrEvidence while iface != w.trait_decl or subject != w.subject;
         var p = Packet.new();
-        let count = call.arguments.len - 1u32;
+        let args = call.actuals().ok_or(IirVerifyErr.UnresolvedMetaOrEvidence)!;
+        let count = args.len / call.indexed.select(2u32, 1u32);
+        var delivered = Vec<ExprId>.new();
+        let runtime = if call.runtime.is_empty() and call.environments.is_empty() {
+            self.renamed(subject.env)!
+        } else {
+            self.runtime_arguments(f, call.environments, call.runtime, Slice<luna_pool.RuntimeAtom>.empty(), delivered.ref)!
+        }
         p.word(member.raw_u32());
         p.word(count);
+        p.word(delivered.len().as(u32));
         p.word(0u32);
-        p.word(0u32);
-        for i in 0usize..count.as(usize) {
-            p.word(i.as(u32) * 256u32);
-            p.push(self.visit(self.edge(begin + i + 1usize)!)!);
+        if call.indexed {
+            self.arguments(p.ref, args)!;
+        } else {
+            for i in 0usize..count.as(usize) {
+                p.word(i.as(u32) * 256u32);
+                p.push(self.visit(self.edge(begin + i + 1usize)!)!);
+            }
+        }
+        for i in 0usize..delivered.len() {
+            p.push(self.visit(delivered.get(i).unwrap())!);
         }
         p.word(w.impl_subst.len / 2u32);
         for i in 0usize..w.impl_subst.len_usize() / 2usize {
             p.ty(self.type_at(w.impl_subst.start_usize() + i * 2usize)!);
         }
-        p.word(self.renamed(subject.env)!.raw_u32());
+        p.word(runtime.raw_u32());
         p.word(w.env_deliveries.start);
         p.word(w.env_deliveries.len);
         return error IirVerifyErr.DanglingRuntimeEnv while w.env_deliveries.end_usize() > self.out.*.deliveries.len();

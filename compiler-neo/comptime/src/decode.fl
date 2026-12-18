@@ -73,30 +73,9 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
                     tail.push(self.extra(start + 1usize + 2usize * j)!);
                 }
             },
-            40u8 => {
-                self.visit(x)#!;
-                let n = inputs.len_usize() / 2usize;
-                return error ComptimeErr.InvalidBody while n > self.body.*.extra_slice().len();
-                for _ in 0usize..n {
-                    tail.push(u32.MAX);
-                }
-                for j in 0usize..n {
-                    let flags = self.extra(start + 2usize * j)!;
-                    let reg = self.extra(start + 1usize + 2usize * j)!;
-                    let index = (flags / 256u32).as(usize);
-                    return error ComptimeErr.InvalidBody while index >= n or tail.get(index).unwrap() != u32.MAX;
-                    if flags % 4u32 == 1u32 {
-                        self.reference(reg)#!;
-                    } else {
-                        self.visit(reg)#!;
-                    }
-                    tail[index].* = reg;
-                }
-            },
-            41u8 or 48u8 or 155u8 => {
-                if op == 41u8 {
-                    self.visit(x)#!;
-                }
+            40u8 or 41u8 or 48u8 or 155u8 => {
+                let indexed = op == 40u8 or (op == 155u8 and y == 1u32);
+                var size = inputs.len_usize();
                 if op == 155u8 {
                     let slot? = WitnessIdx.new(x) else { return error ComptimeErr.InvalidBody; }
                     let record? = self.body.*.witness_of(slot) else { return error ComptimeErr.InvalidBody; }
@@ -104,15 +83,36 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
                         .frozen_impl(_) or .mounted_named_impl(_) or .local_impl(_) => {},
                         _ => return error ComptimeErr.PhaseMismatch,
                     }
-                }
-                count = inputs.len_usize();
-                if op == 155u8 {
-                    return error ComptimeErr.InvalidBody while count == 0usize;
+                    return error ComptimeErr.InvalidBody while size == 0usize;
                     let child? = ExprId.new(self.extra(start)!) else { return error ComptimeErr.InvalidBody; }
                     return error ComptimeErr.InvalidBody while self.body.*.op_of(child) != RawOp.TRAIT_METHOD;
                     i.x = lower.lower(self.body.*, child)!.instruction.x;
-                    count -= 1usize;
+                    size -= 1usize;
                     start += 1usize;
+                } else if op != 48u8 {
+                    self.visit(x)#!;
+                }
+                if indexed {
+                    return error ComptimeErr.InvalidBody while size % 2usize != 0usize;
+                    let n = size / 2usize;
+                    return error ComptimeErr.InvalidBody while n > self.body.*.extra_slice().len();
+                    for _ in 0usize..n {
+                        tail.push(u32.MAX);
+                    }
+                    for j in 0usize..n {
+                        let flags = self.extra(start + 2usize * j)!;
+                        let reg = self.extra(start + 1usize + 2usize * j)!;
+                        let index = (flags / 256u32).as(usize);
+                        return error ComptimeErr.InvalidBody while index >= n or tail.get(index).unwrap() != u32.MAX;
+                        if flags % 4u32 == 1u32 {
+                            self.reference(reg)#!;
+                        } else {
+                            self.visit(reg)#!;
+                        }
+                        tail[index].* = reg;
+                    }
+                } else {
+                    count = size;
                 }
             },
             42u8 => {
@@ -215,5 +215,55 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
             tail.push(child);
         }
         self.issue(i, tail.as_slice())#
+    }
+}
+
+test witness_receiver_mutation_reaches_the_caller_in_both_tiers {
+    let method = execution_tests.projected_method();
+    let t = execution_tests.ty(TermId.TY_U32);
+    let unit = execution_tests.ty(TermId.TY_UNIT);
+    var b = execution_tests.builder();
+    let iface = luna_base.DeclId.new(4u32).unwrap();
+    let slot =
+        b
+            .push_witness(
+                luna_body_ir.BodyWitnessRecord {
+                    kind: .frozen_impl(luna_base.DeclId.new(6u32).unwrap()),
+                    phase: .comptime_phase,
+                    trait_decl: iface,
+                    subject: t,
+                    impl_subst: luna_base.ExtraSlice.EMPTY,
+                    env_deliveries: luna_base.ExtraSlice.EMPTY,
+                },
+            )
+            .unwrap();
+    let local =
+        b
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.EMPTY,
+                    ty: t,
+                    is_mutable: true,
+                    is_comptime: true,
+                    is_param: false,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
+    let forty = b.push_expr(RawOp.LIT_U64, 40u64, t);
+    let init = b.push_expr(RawOp.LET, luna_body_ir.pack2(local.raw_u32(), forty.raw_u32()), unit);
+    let read = b.local_read(local).unwrap();
+    let words = [luna_body_ir.BodyOperand.decl(iface), .word(0u32), .word(0u32), .ty(t)];
+    let fun = b.packet_expr(RawOp.TRAIT_METHOD, .decl(method.owner), words.as_slice(), execution_tests.ty(TermId.TY_ANY)).unwrap();
+    let args = [luna_body_ir.BodyOperand.absent, .word(1u32), .word(0u32), .env(luna_pool.RuntimeEnvId.EMPTY), .expr(fun), .word(1u32), .expr(read)];
+    let call = b.packet_expr(RawOp.CALL_TRAIT_WITNESS, .witness(slot), args.as_slice(), unit).unwrap();
+    let stmts = [init, call, call];
+    let root = b.block(stmts.as_slice(), read, t).unwrap();
+    let body = b.finish(root).unwrap();
+    var pool = luna_pool.SemanticPool<>.new();
+    for j in 0usize..2usize {
+        let budget = engine.VmBudget.default_budget();
+        let v = execution_tests.invoke_projection(pool.ref, body.ref, method.ref, j != 0usize, budget).unwrap();
+        std.panic.assert_eq(pool.data_of(v), 42u32);
     }
 }

@@ -297,7 +297,14 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             words.push(.ty(arguments[i].*));
         }
         let method = self.packet(n, RawOp.TRAIT_METHOD, .decl(d), words.as_slice(), ty(sig))!;
-        Invocation { callee: method, receiver: receiver, witness: slot, contract: self.method_id(interface, name), subject: t }
+        Invocation {
+            callee: method,
+            receiver: receiver,
+            witness: slot,
+            contract: self.method_id(interface, name),
+            subject: t,
+            by_ref: record.phase == .comptime_phase and receiver.is_some(),
+        }
     }
 
     fn inherent_member(*self, t: TypeRef, name: SymId, constant: bool) -> !ElabErr ?Inherent {

@@ -308,9 +308,17 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
     }
 
-    fn emit_call(*self, n: HirNode, invoke: Invocation, args: Slice<Argument>, delivery: Slice<ExprId>, result: TypeRef) -> !ElabErr ExprId {
+    fn emit_call(
+        *self,
+        n: HirNode,
+        invoke: Invocation,
+        args: Slice<Argument>,
+        delivery: Slice<ExprId>,
+        result: TypeRef,
+        runtime: RuntimeEnvId,
+    ) -> !ElabErr ExprId {
         let callee = invoke.callee;
-        var direct = delivery.is_empty();
+        var direct = delivery.is_empty() and (invoke.witness.is_none() or runtime.is_empty());
         var ordered = Vec<ExprId>.new();
         if invoke.witness.is_some() {
             ordered.push(callee);
@@ -321,22 +329,30 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let value? = arg.value else { return error ElabErr.InvalidCall; }
             ordered.push(value);
         }
-        if invoke.witness is slot? do {
-            return error ElabErr.InvalidCall while not direct;
-            return self.unit.*.body.call_witness(slot, ordered.as_slice(), result, .span = n.span)! {
-                _ => return error ElabErr.InvalidCall,
-            }
-        }
         if direct {
+            if invoke.witness is slot? do {
+                return self.unit.*.body.call_witness(slot, ordered.as_slice(), result, .span = n.span)! {
+                    _ => return error ElabErr.InvalidCall,
+                }
+            }
             return self.unit.*.body.call(callee, ordered.as_slice(), result, .span = n.span)! {
                 _ => return error ElabErr.InvalidCall,
             }
         }
         var steps = Vec<ExprId>.new();
         var data = Vec<BodyOperand>.new();
+        let witnessed = invoke.witness.is_some();
+        if witnessed {
+            data.push(.absent);
+        }
         data.push(.word(args.len().as(u32)));
         data.push(.word(delivery.len().as(u32)));
-        data.push(.word(0u32));
+        if witnessed {
+            data.push(.env(runtime));
+            data.push(.expr(callee));
+        } else {
+            data.push(.word(0u32));
+        }
         for i in 0usize..args.len() {
             let a = args[i].*;
             data.push(.word(a.index.as(u32) * 256u32 + a.defaulted.select(4u32, 0u32) + a.by_ref.select(1u32, 0u32)));
@@ -351,7 +367,9 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         for i in 0usize..delivery.len() {
             data.push(.expr(delivery[i].*));
         }
-        let call = self.unit.*.body.packet_expr(RawOp.CALL, .expr(callee), data.as_slice(), result, .span = n.span)! {
+        let op = if witnessed { RawOp.CALL_TRAIT_WITNESS } else { RawOp.CALL }
+        let head = if invoke.witness is slot? do { BodyOperand.witness(slot) } else { BodyOperand.expr(callee) }
+        let call = self.unit.*.body.packet_expr(op, head, data.as_slice(), result, .span = n.span)! {
             _ => return error ElabErr.InvalidCall,
         }
         self.finish_steps(n, steps.as_slice(), call)
@@ -381,7 +399,10 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         var args = Vec<Argument>.new();
         if target_decl is decl? do {
             let supplied: ?HirNode = if explicit { head } else { null }
-            self.call_parameters(decl, supplied, clauses.ref)!;
+
+            -- Names and default expressions belong to the interface visible
+            -- at the call site. The selected implementation supplies the body.
+            self.call_parameters(invoke.contract.unwrap_or(decl), supplied, clauses.ref)!;
         } else {
             return error ElabErr.InvalidCall while explicit;
         }
@@ -492,7 +513,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
             selected.callee = self.packet(n, RawOp.FUNCTION_INSTANCE, .decl(decl), words.as_slice(), self.value_type(callee))!;
         }
-        let call = self.emit_call(n, selected, args.as_slice(), clauses.values.as_slice(), out)!;
+        let call = self.emit_call(n, selected, args.as_slice(), clauses.values.as_slice(), out, env)!;
         if self.phase() == .runtime_phase and target_decl.is_some() {
             let decl = target_decl.unwrap();
             if clauses.input.owner(decl) is owner? do {
@@ -526,4 +547,59 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.scope_start.* = mark;
         result
     }
+}
+
+fn witness_call(body: *BodyIr<>) -> luna_body_ir.WitnessCall {
+    for i in 0usize..body.expr_count() {
+        let view = BodyExprView<.body = body> { id: ExprId.new(i.as(u32)).unwrap() }
+        if view is .call_witness(call) do {
+            return call;
+        }
+    }
+    std.panic.panic("missing witness")
+}
+
+test witness_arguments_keep_interface_names_defaults_and_source_order {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "struct Item {} trait Sum { fn sum(self, x:u32, y:u32 = 7u32, z:u32 = 9u32) -> u32; } impl Sum for Item { fn sum(self, a:u32, b:u32, c:u32) -> u32 { a + b + c } } fn run(i:Item) -> u32 { i.sum(.z=5u32, .x=3u32) }",
+                code.ref,
+            )
+            .unwrap();
+    let call = witness_call(body.ref);
+    std.panic.assert(call.indexed);
+    let args = call.actuals().unwrap();
+    std.panic.assert_eq(args.len, 8u32);
+    let expected = [0u32, 768u32, 256u32, 516u32];
+    for i in 0usize..4usize {
+        std.panic.assert_eq(body.extra_slice()[args.start_usize() + i * 2usize].*, expected[i].*);
+    }
+}
+
+test witness_arguments_retain_quote_delivery_and_reference_flags {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "struct Item {} trait Read { fn read(self) -> u32 where quote .p: lift *u32 = default; } impl Read for Item { fn read(self) -> u32 where quote .p: lift *u32 = default { 1u32 } } fn run(i:Item,n:u32) -> u32 { i.read<.p=n.ref>() }",
+                code.ref,
+            )
+            .unwrap();
+    let call = witness_call(body.ref);
+    std.panic.assert(call.indexed and not call.runtime.is_empty());
+    std.panic.assert_eq(call.environments.len, 1u32);
+    let value = ExprId.new(body.extra_slice()[call.environments.start_usize()].*).unwrap();
+    std.panic.assert_eq(body.op_of(value), RawOp.ADDRESS_OF);
+    let ref_body =
+        expr_tests
+            .program(
+                "struct Item {} pure comptime trait Scale { comptime fn scale(self, v:u32) -> u32; } comptime impl Scale for Item { comptime fn scale(self, v:u32) -> u32 { v } } comptime fn run(i:Item) -> u32 { i.scale(3u32) }",
+                code.ref,
+            )
+            .unwrap();
+    let by_ref = witness_call(ref_body.ref);
+    std.panic.assert(by_ref.indexed);
+    std.panic.assert_eq(ref_body.extra_slice()[by_ref.actuals().unwrap().start_usize()].*, 1u32);
 }
