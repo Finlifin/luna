@@ -29,6 +29,9 @@ impl:intrinsics Writer {
             args.push(self.visit(self.unit.*.input(c.arguments, i).ok_or(LlvmBackendErr.VerificationFailed)!)!);
         }
         return error LlvmBackendErr.VerificationFailed while args.len() != op.arity();
+        if op.family() == "Memory" {
+            return self.memory_operation(id, op, args.as_slice());
+        }
         if op.family() == "Atomic" {
             return self.atomic_operation(op, k, c, args.as_slice());
         }
@@ -82,21 +85,6 @@ impl:intrinsics Writer {
                 _ => .ashr,
             }
             return self.math(which, first, right);
-        }
-        if op == .copy_memory or op == .move_memory or op == .fill_memory {
-            let dst = self.storage(first.id, .integer(8u32));
-            let second = args.get(1usize).unwrap();
-            let count = self.get(args.get(2usize).unwrap().id);
-            if op == .fill_memory {
-                self.builder.fill_bytes(dst, self.get(second.id), count)! {
-                    _ => return error LlvmBackendErr.VerificationFailed,
-                }
-            } else {
-                self.builder.copy_bytes(dst, self.storage(second.id, .integer(8u32)), count, .overlap = op == .move_memory)! {
-                    _ => return error LlvmBackendErr.VerificationFailed,
-                }
-            }
-            return Value.EMPTY;
         }
         let which: llvm_kit.Intrinsic = op match {
             .count_ones => .ctpop,

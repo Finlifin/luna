@@ -63,6 +63,23 @@ pub enum IntrinsicOperation {
     atomic_fetch_min,
     atomic_fence,
     atomic_compiler_fence,
+    mem_raw_read,
+    mem_raw_write,
+    mem_ptr_read,
+    mem_ptr_write,
+    mem_volatile_read,
+    mem_volatile_write,
+    mem_read_unaligned,
+    mem_write_unaligned,
+    mem_raw_ptr,
+    mem_compare_bytes,
+    mem_borrow_str,
+    mem_ptr_addr,
+    mem_uninit,
+    mem_zeroed,
+    mem_manually_drop_wrap,
+    mem_manually_drop_unwrap,
+    mem_representation_byte,
 }
 
 derive Clone, Copy, Eq, Debug for IntrinsicOperation;
@@ -75,7 +92,7 @@ struct Binding {
 
 derive Clone, Copy for Binding;
 
-static BINDINGS: Array<Binding, 56usize> =
+static BINDINGS: Array<Binding, 73usize> =
     [
         Binding { family: "Scalar", member: "ctpop", op: .count_ones },
         Binding { family: "Scalar", member: "ctlz", op: .leading_zeros },
@@ -133,6 +150,23 @@ static BINDINGS: Array<Binding, 56usize> =
         Binding { family: "Atomic", member: "fetch_min", op: .atomic_fetch_min },
         Binding { family: "Atomic", member: "fence", op: .atomic_fence },
         Binding { family: "Atomic", member: "compiler_fence", op: .atomic_compiler_fence },
+        Binding { family: "Memory", member: "raw_read", op: .mem_raw_read },
+        Binding { family: "Memory", member: "raw_write", op: .mem_raw_write },
+        Binding { family: "Memory", member: "ptr_read", op: .mem_ptr_read },
+        Binding { family: "Memory", member: "ptr_write", op: .mem_ptr_write },
+        Binding { family: "Memory", member: "volatile_read", op: .mem_volatile_read },
+        Binding { family: "Memory", member: "volatile_write", op: .mem_volatile_write },
+        Binding { family: "Memory", member: "read_unaligned", op: .mem_read_unaligned },
+        Binding { family: "Memory", member: "write_unaligned", op: .mem_write_unaligned },
+        Binding { family: "Memory", member: "raw_ptr", op: .mem_raw_ptr },
+        Binding { family: "Memory", member: "compare_bytes", op: .mem_compare_bytes },
+        Binding { family: "Memory", member: "borrow_str", op: .mem_borrow_str },
+        Binding { family: "Memory", member: "ptr_addr", op: .mem_ptr_addr },
+        Binding { family: "Memory", member: "uninit", op: .mem_uninit },
+        Binding { family: "Memory", member: "zeroed", op: .mem_zeroed },
+        Binding { family: "Memory", member: "manually_drop_wrap", op: .mem_manually_drop_wrap },
+        Binding { family: "Memory", member: "manually_drop_unwrap", op: .mem_manually_drop_unwrap },
+        Binding { family: "Memory", member: "representation_byte", op: .mem_representation_byte },
     ];
 
 impl IntrinsicOperation {
@@ -148,7 +182,9 @@ impl IntrinsicOperation {
 
     pub fn arity(self) -> usize {
         self match {
-            .abort => 0usize,
+            .mem_zeroed or .mem_uninit or .abort => 0usize,
+            .mem_compare_bytes or .mem_borrow_str => 3usize,
+            .mem_raw_write or .mem_ptr_write or .mem_volatile_write or .mem_write_unaligned or .mem_representation_byte => 2usize,
             .atomic_cmpxchg or .atomic_cmpxchg_weak => 5usize,
             .atomic_store
             or .atomic_swap

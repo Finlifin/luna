@@ -1,0 +1,164 @@
+{-
+    Memory operations carry either a typed pointer or a target-sized
+    integer address. Keep the distinction until the checked LLVM-C
+    boundary. A zero-sized read or write has already evaluated its inputs.
+-}
+use backend.LlvmBackendErr;
+use emit_fn.{Value, Writer}
+use llvm_kit.Access;
+use luna_iir.{IirInstId, IntrinsicOperation}
+use luna_pool.TermId;
+use std.prelude.*;
+use types.LlvmTypeKind;
+
+impl:memory_intrinsics Writer {
+    fn memory_address(*self, value: Value) -> !LlvmBackendErr Value {
+        return value while value.ty == .pointer;
+        return error LlvmBackendErr.VerificationFailed while value.ty != .integer(self.module.*.bits());
+        self.cast(value, .pointer, false, false)
+    }
+
+    fn memory_operation(*self, id: IirInstId, op: IntrinsicOperation, args: Slice<Value>) -> !LlvmBackendErr Value {
+        let k = self.kind(id)!;
+        let bits = self.module.*.bits();
+        let word = LlvmTypeKind.integer(bits);
+        let byte = LlvmTypeKind.integer(8u32);
+        if op == .mem_zeroed or op == .mem_uninit {
+            return Value.EMPTY while k == .unit_type;
+            let raw = if op == .mem_uninit { self.f.*.uninitialized_storage(self.ty(k)) } else { self.f.*.zero(self.ty(k)) }
+            let value = raw! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            return self.keep(k, value);
+        }
+        let first = args[0usize].*;
+        if op == .mem_manually_drop_wrap or op == .mem_manually_drop_unwrap {
+            return error LlvmBackendErr.VerificationFailed while first.ty.width(bits) != k.width(bits);
+            return self.reinterpret(first, k);
+        }
+        if op == .mem_ptr_addr {
+            return error LlvmBackendErr.VerificationFailed while first.ty != .pointer or k != word;
+            return self.cast(first, k, false, false);
+        }
+        if op == .mem_borrow_str {
+            let len = args[2usize].*;
+            return error LlvmBackendErr.VerificationFailed while first.ty != .pointer or len.ty != word or self.core(id)! != TermId.TY_STR;
+            let ptr = self.memory_address(args[1usize].*)!;
+            let head = self.put(self.number(k, 0u64), ptr, 0u32, false)!;
+            return self.put(head, len, bits, false);
+        }
+        let addr = self.memory_address(first)!;
+        if op == .mem_raw_ptr {
+            return error LlvmBackendErr.VerificationFailed while k != .pointer;
+            return addr;
+        }
+        if op == .mem_representation_byte {
+            let index = args[1usize].*;
+            return error LlvmBackendErr.VerificationFailed while k != byte or index.ty != word or first.ty != .pointer;
+            return self.load(byte, self.gep(addr.id, index).id);
+        }
+        if op == .mem_ptr_read or op == .mem_ptr_write {
+            return error LlvmBackendErr.VerificationFailed while first.ty != .pointer;
+        }
+        if op == .mem_raw_read or op == .mem_ptr_read or op == .mem_volatile_read or op == .mem_read_unaligned {
+            return Value.EMPTY while k == .unit_type;
+            let access = Access { alignment: 1u32, is_volatile: op == .mem_volatile_read }
+            let v = self.builder.load_with(self.storage(addr.id, k), access)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            return self.keep(k, v);
+        }
+        let other = args[1usize].*;
+        if op == .mem_raw_write or op == .mem_ptr_write or op == .mem_volatile_write or op == .mem_write_unaligned {
+            return error LlvmBackendErr.VerificationFailed while k != .unit_type;
+            return Value.EMPTY while other.ty == .unit_type;
+            let access = Access { alignment: 1u32, is_volatile: op == .mem_volatile_write }
+            self.builder.store_with(self.storage(addr.id, other.ty), self.get(other.id), access)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            return Value.EMPTY;
+        }
+        let count = args[2usize].*;
+        return error LlvmBackendErr.VerificationFailed while count.ty != word;
+        if op == .mem_compare_bytes {
+            return error LlvmBackendErr.VerificationFailed while k != .integer(32u32);
+            let src = self.memory_address(other)!;
+            let inputs = [addr, src, count];
+            let result = self.result_slot(k);
+            self.store(result, self.number(k, 0u64));
+            let compare = self.fresh();
+            let end = self.fresh();
+            self.branch(self.cmp(.eq, count, self.number(word, 0u64)), end, compare);
+            self.mark(compare);
+            self.store(result, self.simple(k, "memcmp", inputs.as_slice(), .c)!);
+            self.jump(end);
+            self.mark(end);
+            return self.load(k, result);
+        }
+        return error LlvmBackendErr.VerificationFailed while k != .unit_type;
+        let dst = self.storage(addr.id, byte);
+        if op == .fill_memory {
+            return error LlvmBackendErr.VerificationFailed while other.ty != byte;
+            self.builder.fill_bytes(dst, self.get(other.id), self.get(count.id))! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+        } else {
+            return error LlvmBackendErr.UnsupportedIirOp while op != .copy_memory and op != .move_memory;
+            let src = self.memory_address(other)!;
+            self.builder.copy_bytes(dst, self.storage(src.id, byte), self.get(count.id), .overlap = op == .move_memory)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+        }
+        Value.EMPTY
+    }
+}
+
+use emit_atomic.emit_access;
+use luna_base.{Digest256, ItemRelSpan, StringPool}
+use luna_iir.{CodegenDecl, CodegenInfo, RawIirOp}
+use luna_pool.{RawTermTag, RuntimeEnvId, SemanticPool, TypeId, TypeRef}
+
+test memory_intrinsics_distinguish_integer_addresses_and_typed_pointers {
+    let env = RuntimeEnvId.EMPTY;
+    let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
+    var pool = SemanticPool<>.new();
+    let ty = pool.alloc_term(RawTermTag.POINTER, TermId.TY_U32.raw_u32());
+    let ptr_ty = TypeId.from_term(pool.ref, ty).unwrap();
+    let void_ty = TypeId.from_term(pool.ref, TermId.TY_VOID).unwrap();
+    let addr_ty = TypeId.from_term(pool.ref, TermId.TY_USIZE).unwrap();
+    let byte_ty = TypeId.from_term(pool.ref, TermId.TY_U8).unwrap();
+    var strings = StringPool<>.new();
+    var info = CodegenInfo { strings: strings.ref, declarations: Vec<CodegenDecl>.new(), fields: Vec<TermId>.new(), digest: Digest256.ZERO }
+    var u = emit_data.test_unit(pool.ref);
+    let ret = u.return_ty;
+    u.locals.push(TypeRef.pure_core(TermId.TY_U32));
+    let initial = emit_access(u.ref, info.ref, .mem_uninit, ret, Slice<IirInstId>.empty());
+    let dest = [0u32];
+    let values = [initial];
+    let bind = u.encode(values.as_slice(), dest.as_slice());
+    let start = u.append(RawIirOp.LET_LOCAL, bind, void_ty, env, span);
+    let loc = u.append(RawIirOp.LOCAL, 0u64, ret, env, span);
+    let local = [loc];
+    let at = u.encode(local.as_slice(), Slice<u32>.empty());
+    let ptr = u.append(RawIirOp.ADDRESS_OF, at, ptr_ty, env, span);
+    let ptrs = [ptr];
+    let addr = emit_access(u.ref, info.ref, .mem_ptr_addr, addr_ty, ptrs.as_slice());
+    let arg = [addr];
+    let restored = emit_access(u.ref, info.ref, .mem_raw_ptr, ptr_ty, arg.as_slice());
+    let value = u.append(RawIirOp.LIT_U64, 15u64, ret, env, span);
+    let writes = [addr, value];
+    let write = emit_access(u.ref, info.ref, .mem_volatile_write, void_ty, writes.as_slice());
+    let byte = u.append(RawIirOp.LIT_U64, 42u64, byte_ty, env, span);
+    let one = u.append(RawIirOp.LIT_U64, 1u64, addr_ty, env, span);
+    let fill = [addr, byte, one];
+    let replace = emit_access(u.ref, info.ref, .fill_memory, void_ty, fill.as_slice());
+    let read = emit_access(u.ref, info.ref, .mem_volatile_read, ret, arg.as_slice());
+    let update = [restored, read];
+    let store = emit_access(u.ref, info.ref, .mem_ptr_write, void_ty, update.as_slice());
+    let result = emit_access(u.ref, info.ref, .mem_ptr_read, ret, ptrs.as_slice());
+    let statements = [start, write, replace, store, result];
+    let yield_result = [1u32];
+    let block = u.encode(statements.as_slice(), yield_result.as_slice());
+    u.root = u.append(RawIirOp.BLOCK, block, ret, env, span);
+    emit_data.execute(pool.ref, u, 42i32, .info = info.ref);
+}

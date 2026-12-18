@@ -79,6 +79,7 @@ struct Writer {
     impl use @emit_intrinsics.intrinsics;
     impl use @emit_text.text_intrinsics;
     impl use @emit_atomic.atomic_intrinsics;
+    impl use @emit_memory.memory_intrinsics;
     impl use @emit_dyn.dynamic;
     impl use @emit_globals.globals;
     impl use @emit_patterns.patterns;
