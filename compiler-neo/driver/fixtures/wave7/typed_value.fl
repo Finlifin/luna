@@ -1,0 +1,12 @@
+fn sample(x: T) -> T
+where
+    T,
+    requires T == u8 or T == u32 or T == u64,
+{
+    let n: T = 21;
+    n
+}
+
+fn main() -> i32 {
+    sample(0u8).as(i32) + sample(0u64).as(i32)
+}

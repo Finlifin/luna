@@ -407,3 +407,7 @@ test nominal_fields_keep_the_source_of_each_runtime_argument {
 test runtime_arguments_use_instantiated_type_domains {
     native("quote_domain.fl", 42i32, .fixtures = "compiler-neo/driver/fixtures/wave7");
 }
+
+test generic_integer_literal_uses_the_instance_width {
+    native("typed_value.fl", 42i32, .fixtures = "compiler-neo/driver/fixtures/wave7");
+}

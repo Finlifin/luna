@@ -174,6 +174,14 @@ fn int_info(fc: *Fcu<>, core: TermId) -> ?Tuple<u32, bool> {
     (shape.width.as(u32), shape.signed)
 }
 
+fn fits_integer(magnitude: u128, negative: bool, width: u32, signed: bool) -> bool {
+    return false while negative and not signed;
+    let bits = width - signed.select(1u32, 0u32);
+    return true while bits >= 128u32;
+    let limit = 1u128.wrapping_shl(bits);
+    magnitude < limit or (negative and magnitude == limit)
+}
+
 fn is_float(t: TermId) -> bool = t == TermId.ty_float or (t.raw_u32() >= 26u32 and t.raw_u32() <= 29u32);
 
 fn float_bits(raw: str, t: TermId) -> !ElabErr Tuple<RawOp, u64> {
@@ -268,6 +276,50 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         if float_spelling(text) { TermId.ty_f64 } else { TermId.ty_i32 }
     }
 
+    -- A contextual literal has to fit every admissible representation.
+    -- Branch proofs are temporary. Keep the formal type in BodyIr so each
+    -- instance gets its own integer width and signedness.
+    fn integer_literal(*self, target: TermId, magnitude: u128, negative: bool) -> !ElabErr bool {
+        let unit = self.unit.*;
+        let known = if int_info(fc, target).is_some() {
+            target
+        } else {
+            unit.ptc.proven_constructor(fc.pool, target).unwrap_or(target)
+        }
+        var rejected: ?TermId = null;
+        var signed = true;
+
+        if int_info(fc, known) is shape? do {
+            let (bits, sign) = shape;
+            return sign while fits_integer(magnitude, negative, bits, sign);
+            rejected = known;
+        } else if fc.pool.tag_of(target) matches .bound or .bound_large or .rigid_type or .associated_type {
+            let all = requirements.by_cases<fc>(self.input.*, unit, 0u32) do || -> !ElabErr bool {
+                let t? = unit.ptc.proven_constructor(fc.pool, target) else { return false; }
+                let (bits, sign)? = int_info(fc, t) else { return false; }
+                if not fits_integer(magnitude, negative, bits, sign) {
+                    rejected = t;
+                    return false;
+                }
+                signed = signed and sign;
+                true
+            }
+            return signed while all!;
+        }
+        if rejected is narrow? do {
+            let name = self.printer().format(ty(narrow));
+            return error self
+                .reject(
+                    .TypeMismatch,
+                    luna_base.diag_codes.E2238,
+                    std.fmt.format("integer literal is out of range for `{}`", name.as_str()).as_str(),
+                    .hint = "use a wider integer type or a value in range",
+                );
+        }
+        self.mismatch(ty(target), ty(TermId.ty_integer));
+        error ElabErr.TypeMismatch
+    }
+
     fn number(*self, n: HirNode, want: ?TypeRef, negative: bool) -> !ElabErr ExprId {
         let sym? = n.token else { return error ElabErr.InvalidExpression; }
         let raw = fc.strings.get(sym).unwrap();
@@ -299,11 +351,6 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
 
             return e;
         }
-        let (width, signed)? = int_info(fc, target) else {
-            self.mismatch(ty(target), ty(TermId.ty_integer));
-
-            return error ElabErr.TypeMismatch;
-        }
         let magnitude = integer(raw)! {
             err =>
                 return error self
@@ -315,24 +362,7 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                     ),
         }
 
-        let overflow = if signed and width <= 128u32 {
-            let limit = 1u128.wrapping_shl(width - 1u32);
-            magnitude > limit or (magnitude == limit and not negative)
-        } else {
-            (negative and not signed) or (width < 128u32 and magnitude >= 1u128.wrapping_shl(width))
-        }
-
-        if overflow {
-            let name = self.printer().format(ty(target));
-            return error self
-                .reject(
-                    .TypeMismatch,
-                    luna_base.diag_codes.E2238,
-                    std.fmt.format("integer literal is out of range for `{}`", name.as_str()).as_str(),
-                    .hint = "use a wider integer type or a value in range",
-                );
-        }
-
+        let signed = self.integer_literal(target, magnitude, negative)!;
         if
             (signed and magnitude > i64.MAX.as(u128) + negative.select(1u128, 0u128))
                 or magnitude > u64.MAX.as(u128)
@@ -490,4 +520,22 @@ test adjacent_literal_signature_arguments_share_scalar_identity {
     let a = infra_tests.registered_signature(fc.ref, input, "A");
     let b = infra_tests.registered_signature(fc.ref, input, "B");
     std.panic.assert_eq(a, b);
+}
+
+test contextual_integers_require_a_fit_for_every_constructor {
+    var code = 0u16;
+    let positive = "fn f() -> T where T, requires T == u8 or T == u64 { let n:T = 255; n }";
+    let body = expr_tests.program(positive, code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.lit_u64));
+    let min = "fn f() -> T where T, requires T == i16 or T == i8 { -128 }";
+    let neg = expr_tests.program(min, code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(neg.ref, RawOp.lit_i64));
+    let overflow = "fn f() -> T where T, requires T == u32 or T == u8 { 256 }";
+    std.panic.assert(expr_tests.program(overflow, code.ref) matches error ElabErr.TypeMismatch);
+    std.panic.assert_eq(code, luna_base.diag_codes.E2238.number);
+    let mixed = "fn f() -> T where T, requires T == i8 or T == u16 { -1 }";
+    std.panic.assert(expr_tests.program(mixed, code.ref) matches error ElabErr.TypeMismatch);
+    let other = "fn f() -> T where T, requires T == u32 or T == bool { 0 }";
+    std.panic.assert(expr_tests.program(other, code.ref) matches error ElabErr.TypeMismatch);
+    std.panic.assert(expr_tests.program("fn f() -> T where T { 1 }", code.ref) matches error _);
 }
