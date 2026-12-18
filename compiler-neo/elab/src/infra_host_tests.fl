@@ -128,3 +128,26 @@ test checked_conversions_freeze_scalars_and_reject_invalid_ranges {
         }
     }
 }
+
+test wrapping_intrinsics_use_the_observed_target_pointer_width {
+    var target = TargetSpec.host_x86_64_linux();
+    target.pointer_bits = 32u8;
+    var fc = Fcu<>.new(target);
+    let file =
+        frontend(
+            "pub const mark = { __flurry_intrinsic_enum: true } ^attrs.compilation.mark enum Scalar { wrapping_sub, } const high:usize = unsafe { Scalar.wrapping_sub'intrinsic(0usize,1usize).as(usize) };",
+            fc.ref.strings,
+        );
+    var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    input.attrs_root = file.module;
+    var pt = PerThread<fc.ref>.new(0u8);
+    register(input, pt.ref);
+    let id = infra_tests.find(fc.ref, input, "high");
+    let result = elaborate_const_val(pt.ref, input, id)# {
+        emit_diag(d) => std.panic.panic("target operation failed {}", d.code.number),
+    }
+    let value = result.unwrap();
+    std.panic.assert_eq(fc.ref.pool.tag_of(value), RawTermTag.VAL_INT_BIG);
+    std.panic.assert_eq(fc.ref.pool.extra_word(value, 1usize).unwrap(), u32.MAX);
+}
