@@ -32,17 +32,8 @@ impl:ops Writer {
         }
         let result = self.keep(a.ty, self.builder.extract(pair, 0u32).unwrap());
         let overflow = self.keep(.integer(1u32), self.builder.extract(pair, 1u32).unwrap());
-        self.require_true(self.cmp(.eq, overflow, self.number(overflow.ty, 0u64)));
+        self.emit_cond_trap(self.cmp(.eq, overflow, self.number(overflow.ty, 0u64)));
         result
-    }
-
-    fn require_true(*self, check: Value) {
-        let yes = self.fresh();
-        let no = self.fresh();
-        self.branch(check, yes, no);
-        self.mark(no);
-        self.trap();
-        self.mark(yes);
     }
 
     fn address(*self, id: IirInstId) -> !LlvmBackendErr Value {
@@ -127,14 +118,14 @@ impl:ops Writer {
         }
         if b.code == 67u32 or b.code == 68u32 {
             if not b.check_elided {
-                self.require_true(self.cmp(.ne, other, self.number(other.ty, 0u64)));
+                self.emit_cond_trap(self.cmp(.ne, other, self.number(other.ty, 0u64)));
             }
             if signed {
                 let width = a.ty.width(self.module.*.bits());
                 let min = self.math(.shl, self.number(a.ty, 1u64), self.number(a.ty, (width - 1u32).as(u64)));
                 let safe_left = self.cmp(.ne, a, min);
                 let safe_right = self.cmp(.ne, other, self.signed_number(other.ty, -1i64));
-                self.require_true(self.math(.bit_or, safe_left, safe_right));
+                self.emit_cond_trap(self.math(.bit_or, safe_left, safe_right));
             }
         }
         let op: llvm_kit.Arithmetic = b.code match {

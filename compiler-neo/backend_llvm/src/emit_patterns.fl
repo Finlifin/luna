@@ -10,7 +10,7 @@ use luna_pool.{RawTermTag, TermId}
 use std.prelude.*;
 
 impl:patterns Writer {
-    fn test_pattern(*self, condition: Value, fail: u32) {
+    fn test_pattern(*self, condition: Value, fail: cf_builder.BlockRef) {
         let yes = self.fresh();
         self.branch(condition, yes, fail);
         self.mark(yes);
@@ -22,7 +22,7 @@ impl:patterns Writer {
         id
     }
 
-    fn pattern(*self, id: PatId, v: Value, t: TermId, fail: u32, depth: u32) -> !LlvmBackendErr void {
+    fn pattern(*self, id: PatId, v: Value, t: TermId, fail: cf_builder.BlockRef, depth: u32) -> !LlvmBackendErr void {
         let u = self.unit.*;
         let m = self.module.*;
         return error LlvmBackendErr.VerificationFailed while depth > 256u32;
@@ -43,7 +43,7 @@ impl:patterns Writer {
                 } else {
                     self.frozen(TermId.from_raw(lo).ok_or(LlvmBackendErr.VerificationFailed)!, t, 0u32)!
                 }
-                let ok = self.compare_values(v, expected, 69u32, false, t)!;
+                let ok = self.compare_values(v, expected, luna_body_ir.RawOp.INT_EQ.raw.as(u32), false, t)!;
                 self.test_pattern(ok, fail);
             },
             op == RawPatOp.ERROR_RESULT => {

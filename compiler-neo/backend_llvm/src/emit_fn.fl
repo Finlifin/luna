@@ -36,8 +36,8 @@ struct LoopTarget {
     handlers: usize,
     depth: usize,
     local: usize,
-    repeat: u32,
-    end: u32,
+    repeat: cf_builder.BlockRef,
+    end: cf_builder.BlockRef,
     slot: u32,
 }
 
@@ -52,7 +52,10 @@ struct Writer {
     builder: llvm_kit.Builder,
     rt: runtime_abi.RuntimeTypes,
     values: Vec<llvm_kit.Value> = Vec<llvm_kit.Value>.new(),
-    blocks: Vec<llvm_kit.BasicBlock> = Vec<llvm_kit.BasicBlock>.new(),
+    flow: cf_builder.BlockTable = cf_builder.BlockTable.new(),
+
+    impl use @cf_builder.branches;
+
     locals: Vec<u32> = Vec<u32>.new(),
     handlers: Vec<HandlerScope> = Vec<HandlerScope>.new(),
     loops: Vec<LoopTarget> = Vec<LoopTarget>.new(),
@@ -117,14 +120,6 @@ impl Writer {
     fn param(*self, k: LlvmTypeKind, i: u32) -> Value = self.keep(k, self.f.*.parameter(i).unwrap());
     fn function_ptr(*self, f: llvm_kit.Function) -> Value = self.keep(.pointer, self.f.*.function_address(f).unwrap());
 
-    fn fresh(*self) -> u32 {
-        let label = self.blocks.len().as(u32);
-        self.blocks.push(self.f.*.block());
-        label
-    }
-
-    fn block(*self, label: u32) -> &self llvm_kit.BasicBlock = self.blocks.get(label.as(usize)).unwrap();
-
     fn storage(*self, ptr: u32, k: LlvmTypeKind) -> &self llvm_kit.StackSlot {
         -- Addresses are created with their layout or recovered from an ABI slot.
         unsafe { self.builder.indirect(self.get(ptr), self.ty(k)) }.unwrap()
@@ -162,49 +157,6 @@ impl Writer {
 
     fn slot(*self, local: usize) -> !LlvmBackendErr u32 {
         self.locals.get(local).ok_or(LlvmBackendErr.VerificationFailed)
-    }
-
-    fn mark(*self, label: u32) {
-        self.builder.* = self.block(label).builder();
-        if self.source_range.*.is_some() {
-            self.set_source(self.position.*);
-        }
-        self.terminated.* = false;
-    }
-
-    fn jump(*self, label: u32) {
-        return while self.terminated.*;
-        self.builder.branch(self.block(label)).unwrap();
-        self.terminated.* = true;
-    }
-
-    fn branch(*self, condition: Value, yes: u32, no: u32) {
-        return while self.terminated.*;
-        self.builder.cond_branch(self.get(condition.id), self.block(yes), self.block(no)).unwrap();
-        self.terminated.* = true;
-    }
-
-    fn finish(*self, val: Value) {
-        return while self.terminated.*;
-        self.flush(0usize);
-        if self.result_address.* != 0u32 {
-            self.store(self.result_address.*, val);
-        }
-        if self.result_address.* != 0u32 or val.ty == .unit_type {
-            self.builder.ret_void().unwrap();
-        } else {
-            let delivered = if self.result_wire.* == .unit_type { val } else { self.transfer(val, self.result_wire.*) }
-            self.builder.ret(self.get(delivered.id)).unwrap();
-        }
-        self.terminated.* = true;
-    }
-
-    fn trap(*self) {
-        return while self.terminated.*;
-        let f = self.module.*.declare("llvm.trap", .unit_type, Slice<LlvmTypeKind>.empty(), .c).unwrap();
-        self.builder.call_void(f, Slice<llvm_kit.Value>.empty()).unwrap();
-        self.builder.unreachable().unwrap();
-        self.terminated.* = true;
     }
 
     fn core(*self, id: IirInstId) -> !LlvmBackendErr TermId {
@@ -466,9 +418,9 @@ impl Writer {
                 }
                 if b.has_result { result } else { Value.EMPTY }
             },
-            .if_op(b) => self.conditional(id, b)!,
+            .if_op(b) => self.emit_if_else(id, b)!,
             .match_op(s) => self.dispatch(id, s)!,
-            .loop_op(l) => self.repeat_loop(id, l)!,
+            .loop_op(l) => self.emit_loop_blocks(id, l)!,
             .break_op(l) => self.leave(l.label.index(), l.result, false)!,
             .continue_op(l) => self.leave(l.index(), null, true)!,
             .return_op(value) => {
@@ -480,7 +432,7 @@ impl Writer {
                 Value.EMPTY
             },
             .int_binary(b) or .float_binary(b) or .scalar_cmp(b) or .bit_eq(b) => self.binary(id, b)!,
-            .and_op(b) or .or_op(b) => self.short(b, view matches .and_op(_))!,
+            .and_op(b) or .or_op(b) => self.emit_short_circuit(b, view matches .and_op(_))!,
             .logical_not(x) => self.math(.bit_xor, self.visit(x)!, self.number(.integer(1u32), 1u64)),
             .int_neg(x) => self.negate(x, false)!,
             .float_neg(x) => self.negate(x, true)!,
@@ -521,7 +473,7 @@ impl Writer {
             .effect_computation(h) => self.visit(h.computation)!,
             .runtime_check(c) => {
                 let ok = self.visit(c.condition)!;
-                self.require_true(ok);
+                self.emit_cond_trap(ok);
                 Value.EMPTY
             },
             .abort_oom => {

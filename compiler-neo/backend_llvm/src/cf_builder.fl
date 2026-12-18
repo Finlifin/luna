@@ -1,0 +1,200 @@
+{-
+    Reserve labels before walking a decision DAG. Count incoming edges at
+    emission time. A join with no predecessor gets an explicit unreachable
+    terminator so later expressions cannot read an uninitialized result.
+-}
+use backend.LlvmBackendErr;
+use emit_fn.{LoopTarget, Value, Writer}
+use luna_iir.{Binary, Branch, IirInstId, Loop}
+use std.prelude.*;
+use types.LlvmTypeKind;
+
+struct BlockRef {
+    index: usize,
+}
+
+derive Clone, Copy, Eq for BlockRef;
+
+impl BlockRef {
+    fn offset(self, n: usize) -> Self = Self { index: self.index + n }
+}
+
+struct BlockTable {
+    blocks: Vec<llvm_kit.BasicBlock>,
+    incoming: Vec<bool>,
+}
+
+impl BlockTable {
+    fn new() -> Self = Self { blocks: Vec<llvm_kit.BasicBlock>.new(), incoming: Vec<bool>.new() }
+
+    fn next(*self) -> BlockRef = BlockRef { index: self.blocks.len() }
+
+    fn append(*self, block: llvm_kit.BasicBlock) -> BlockRef {
+        let label = self.next();
+        self.blocks.push(block);
+        self.incoming.push(false);
+        label
+    }
+
+    fn block(*self, label: BlockRef) -> &self llvm_kit.BasicBlock = self.blocks.get(label.index).unwrap();
+
+    fn record(*self, label: BlockRef) {
+        self.incoming.set(label.index, true);
+    }
+}
+
+impl:branches Writer {
+    fn fresh(*self) -> BlockRef = self.flow.append(self.f.*.block());
+
+    fn join(*self, label: BlockRef) {
+        self.mark(label);
+        if not self.flow.incoming.get(label.index).unwrap() {
+            self.builder.unreachable().unwrap();
+            self.terminated.* = true;
+        }
+    }
+
+    fn mark(*self, label: BlockRef) {
+        self.builder.* = self.flow.block(label).builder();
+        if self.source_range.*.is_some() {
+            self.set_source(self.position.*);
+        }
+        self.terminated.* = false;
+    }
+
+    fn jump(*self, label: BlockRef) {
+        return while self.terminated.*;
+        self.builder.branch(self.flow.block(label)).unwrap();
+        self.flow.record(label);
+        self.terminated.* = true;
+    }
+
+    fn branch(*self, condition: Value, yes: BlockRef, no: BlockRef) {
+        return while self.terminated.*;
+        self.builder.cond_branch(self.get(condition.id), self.flow.block(yes), self.flow.block(no)).unwrap();
+        self.flow.record(yes);
+        self.flow.record(no);
+        self.terminated.* = true;
+    }
+
+    fn finish(*self, val: Value) {
+        return while self.terminated.*;
+        self.flush(0usize);
+        if self.result_address.* != 0u32 {
+            self.store(self.result_address.*, val);
+        }
+        if self.result_address.* != 0u32 or val.ty == .unit_type {
+            self.builder.ret_void().unwrap();
+        } else {
+            let delivered = if self.result_wire.* == .unit_type { val } else { self.transfer(val, self.result_wire.*) }
+            self.builder.ret(self.get(delivered.id)).unwrap();
+        }
+        self.terminated.* = true;
+    }
+
+    fn trap(*self) {
+        return while self.terminated.*;
+        let f = self.module.*.declare("llvm.trap", .unit_type, Slice<LlvmTypeKind>.empty(), .c).unwrap();
+        self.builder.call_void(f, Slice<llvm_kit.Value>.empty()).unwrap();
+        self.builder.unreachable().unwrap();
+        self.terminated.* = true;
+    }
+
+    fn emit_switch_table(*self, tag: Value, miss: BlockRef, cases: Slice<llvm_kit.Value>, targets: Slice<BlockRef>) -> !LlvmBackendErr void {
+        return while self.terminated.*;
+        return error LlvmBackendErr.VerificationFailed while targets.len() != cases.len();
+        var blocks = Vec<llvm_kit.BasicBlock>.new();
+        for i in 0usize..targets.len() {
+            blocks.push(self.flow.block(targets[i].*));
+        }
+        self.builder.switch(self.get(tag.id), self.flow.block(miss), cases, blocks.as_slice())! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+        self.flow.record(miss);
+        for i in 0usize..targets.len() {
+            self.flow.record(targets[i].*);
+        }
+        self.terminated.* = true;
+    }
+
+    fn emit_cond_trap(*self, check: Value) {
+        return while self.terminated.*;
+        let yes = self.fresh();
+        let no = self.fresh();
+        self.branch(check, yes, no);
+        self.mark(no);
+        self.trap();
+        self.mark(yes);
+    }
+
+    fn emit_short_circuit(*self, b: Binary, and_op: bool) -> !LlvmBackendErr Value {
+        let a = self.visit(b.left)!;
+        return Value.EMPTY while self.terminated.*;
+        let k = a.ty;
+        let right = self.fresh();
+        let end = self.fresh();
+        let slot = self.result_slot(k);
+        self.store(slot, a);
+        self.branch(a, and_op.select(right, end), and_op.select(end, right));
+        self.mark(right);
+        self.store(slot, self.visit(b.right)!);
+        self.jump(end);
+        self.join(end);
+        self.load(k, slot)
+    }
+
+    fn emit_if_else(*self, id: IirInstId, b: Branch) -> !LlvmBackendErr Value {
+        let cond = self.visit(b.condition)!;
+        return Value.EMPTY while self.terminated.*;
+        let k = self.kind(id)!;
+        let slot = self.result_slot(k);
+        let yes = self.fresh();
+        let no = self.fresh();
+        let end = self.fresh();
+        self.branch(cond, yes, no);
+        self.mark(yes);
+        let a = self.visit(b.yes)!;
+        if slot != 0u32 {
+            self.store(slot, a);
+        }
+        self.jump(end);
+        self.mark(no);
+        if b.no is alt? do {
+            let v = self.visit(alt)!;
+            if slot != 0u32 {
+                self.store(slot, v);
+            }
+        }
+        self.jump(end);
+        self.join(end);
+        self.load(k, slot)
+    }
+
+    fn emit_loop_blocks(*self, id: IirInstId, l: Loop) -> !LlvmBackendErr Value {
+        let k = self.kind(id)!;
+        let slot = self.result_slot(k);
+
+        -- All fixed stack slots belong to the entry block. Backedges reuse them.
+        let body = self.fresh();
+        let end = self.fresh();
+        self
+            .loops
+            .push(
+                LoopTarget {
+                    handlers: self.handlers.len(),
+                    depth: self.cleanup_frames.len(),
+                    local: l.label.index(),
+                    repeat: body,
+                    end: end,
+                    slot: slot,
+                },
+            );
+        self.jump(body);
+        self.mark(body);
+        let _ = self.visit(l.body)!;
+        self.jump(body);
+        let _ = self.loops.pop();
+        self.join(end);
+        self.load(k, slot)
+    }
+}

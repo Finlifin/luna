@@ -38,11 +38,11 @@ impl:bits Writer {
         return error LlvmBackendErr.VerificationFailed while n > width;
         let boolean = LlvmTypeKind.integer(1u32);
         let lo = self.cast(start, .integer(64u32), false, false)!;
-        self.require_true(self.cmp(.ule, lo, self.number(lo.ty, (width - n).as(u64))));
+        self.emit_cond_trap(self.cmp(.ule, lo, self.number(lo.ty, (width - n).as(u64))));
         if end is upper? do {
             let hi = self.cast(upper, .integer(64u32), false, false)!;
             let expect = self.math(.add, lo, self.number(.integer(64u32), (n).as(u64)));
-            self.require_true(self.cmp(.eq, hi, expect));
+            self.emit_cond_trap(self.cmp(.eq, hi, expect));
         }
         lo
     }

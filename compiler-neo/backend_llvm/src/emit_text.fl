@@ -10,7 +10,7 @@ use std.prelude.*;
 use types.LlvmTypeKind;
 
 impl:text_intrinsics Writer {
-    fn boundary(*self, base: Value, pos: Value, len: Value, absent: u32) {
+    fn boundary(*self, base: Value, pos: Value, len: Value, absent: cf_builder.BlockRef) {
         let read = self.fresh();
         let valid = self.fresh();
         self.branch(self.cmp(.eq, pos, len), valid, read);

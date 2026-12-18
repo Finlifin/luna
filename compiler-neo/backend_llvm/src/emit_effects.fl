@@ -132,7 +132,7 @@ impl:effects Writer {
         v
     }
 
-    fn match_argument(*self, pat: PatId, ty: LlvmTypeKind, address: u32, failed: u32) -> !LlvmBackendErr void {
+    fn match_argument(*self, pat: PatId, ty: LlvmTypeKind, address: u32, failed: cf_builder.BlockRef) -> !LlvmBackendErr void {
         let u = self.unit.*;
         var p = pat;
         for _ in 0usize..64usize {
@@ -161,7 +161,7 @@ impl:effects Writer {
         error LlvmBackendErr.VerificationFailed
     }
 
-    fn match_params(*self, p: PatId, slot: EffectSlot, args: u32, failed: u32) -> !LlvmBackendErr void {
+    fn match_params(*self, p: PatId, slot: EffectSlot, args: u32, failed: cf_builder.BlockRef) -> !LlvmBackendErr void {
         let u = self.unit.*;
         let raw = u.pattern_data(p).ok_or(LlvmBackendErr.VerificationFailed)!;
         let count = raw'bitvec[0..32].as(usize);
@@ -276,7 +276,7 @@ impl:effects Writer {
         let start =
             [pointer(body), pointer(frame), pointer(slot), pointer(ctx), self.number(.integer(64u32), 0u64), self.number(.integer(64u32), n.as(u64))];
         let initial = self.simple(.pointer, "flurry_cap_start", start.as_slice(), .c)!;
-        self.require_true(self.cmp(.ne, initial, self.number(.pointer, 1u64)));
+        self.emit_cond_trap(self.cmp(.ne, initial, self.number(.pointer, 1u64)));
         self.store(token, initial);
         let check = self.fresh();
         let dispatch = self.fresh();

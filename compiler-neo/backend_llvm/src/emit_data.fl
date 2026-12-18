@@ -259,7 +259,7 @@ impl:indexing Writer {
         let size = m.layout(item)!.size;
         let pos = self.cast(self.visit(index)!, .integer(64u32), false, false)!;
         let ok = self.cmp(.ult, pos, self.number(pos.ty, (n).as(u64)));
-        self.require_true(ok);
+        self.emit_cond_trap(ok);
         let offset = self.math(.mul, pos, self.number(.integer(64u32), (size).as(u64)));
         self.gep(ptr, offset).id
     }

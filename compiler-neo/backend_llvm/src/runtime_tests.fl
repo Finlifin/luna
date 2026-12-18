@@ -223,8 +223,8 @@ fn compile_scope(program: Program, ir: *IirUnit<>) {
     let field = w.at_offset(w.ctx, 16u32);
     w.store(field, pointer(previous));
     let result = w.visit(ir.root.*.unwrap()).unwrap();
-    w.require_true(w.cmp(.eq, w.load(ptr, field), pointer(previous)));
-    w.require_true(w.cmp(.eq, w.load(word, w.at_offset(state, 24u32)), w.number(word, 1u64)));
-    w.require_true(w.cmp(.eq, w.load(word, w.at_offset(state, 32u32)), w.number(word, 1u64)));
+    w.emit_cond_trap(w.cmp(.eq, w.load(ptr, field), pointer(previous)));
+    w.emit_cond_trap(w.cmp(.eq, w.load(word, w.at_offset(state, 24u32)), w.number(word, 1u64)));
+    w.emit_cond_trap(w.cmp(.eq, w.load(word, w.at_offset(state, 32u32)), w.number(word, 1u64)));
     w.finish(result);
 }

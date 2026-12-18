@@ -1,7 +1,8 @@
 use backend.LlvmBackendErr;
-use emit_fn.{LoopTarget, Value, Writer}
+use cf_builder.BlockRef;
+use emit_fn.{Value, Writer}
 use luna_body_ir.DecisionIdx;
-use luna_iir.{Binary, Branch, IirInstId, Loop, Switch}
+use luna_iir.{IirInstId, Switch}
 use std.prelude.*;
 use types.LlvmTypeKind;
 
@@ -27,60 +28,19 @@ impl:control Writer {
         self.keep(.pointer, self.f.*.aligned_slot(self.ty(k), 16u32).unwrap().address()).id
     }
 
-    fn short(*self, b: Binary, and_op: bool) -> !LlvmBackendErr Value {
-        let a = self.visit(b.left)!;
-        let k = a.ty;
-        let right = self.fresh();
-        let end = self.fresh();
-        let slot = self.result_slot(k);
-        self.store(slot, a);
-        self.branch(a, and_op.select(right, end), and_op.select(end, right));
-        self.mark(right);
-        self.store(slot, self.visit(b.right)!);
-        self.jump(end);
-        self.mark(end);
-        self.load(k, slot)
-    }
-
-    fn conditional(*self, id: IirInstId, b: Branch) -> !LlvmBackendErr Value {
-        let cond = self.visit(b.condition)!;
-        let k = self.kind(id)!;
-        let slot = self.result_slot(k);
-        let yes = self.fresh();
-        let no = self.fresh();
-        let end = self.fresh();
-        self.branch(cond, yes, no);
-        self.mark(yes);
-        let a = self.visit(b.yes)!;
-        if slot != 0u32 {
-            self.store(slot, a);
-        }
-        self.jump(end);
-        self.mark(no);
-        if b.no is alt? do {
-            let v = self.visit(alt)!;
-            if slot != 0u32 {
-                self.store(slot, v);
-            }
-        }
-        self.jump(end);
-        self.mark(end);
-        self.load(k, slot)
-    }
-
     fn dispatch(*self, id: IirInstId, s: Switch) -> !LlvmBackendErr Value {
         let input = self.visit(s.scrutinee)!;
         let k = self.kind(id)!;
         let slot = self.result_slot(k);
         let end = self.fresh();
         self.decision_tree(s, input, self.core(s.scrutinee)!, slot, end, null)!;
-        self.mark(end);
+        self.join(end);
         self.load(k, slot)
     }
 
-    fn decision_tree(*self, s: Switch, source: Value, ty: luna_pool.TermId, slot: u32, end: u32, fail: ?u32) -> !LlvmBackendErr void {
+    fn decision_tree(*self, s: Switch, source: Value, ty: luna_pool.TermId, slot: u32, end: BlockRef, fail: ?BlockRef) -> !LlvmBackendErr void {
         let unit = self.unit.*;
-        let base = self.blocks.len().as(u32);
+        let base = self.flow.next();
         var subjects = Vec<Subject>.new();
         for i in 0u32..s.root + 1u32 {
             let d = unit.decision(s, DecisionIdx.new(i.as(usize)).unwrap()).ok_or(LlvmBackendErr.VerificationFailed)!;
@@ -92,10 +52,10 @@ impl:control Writer {
             }
             let _ = self.fresh();
         }
-        self.jump(base + s.root);
+        self.jump(base.offset(s.root.as(usize)));
         for i in 0usize..(s.root.as(usize) + 1usize) {
             let d = unit.decision(s, DecisionIdx.new(i).unwrap()).ok_or(LlvmBackendErr.VerificationFailed)!;
-            self.mark(base + i.as(u32));
+            self.mark(base.offset(i));
             let (input, core) = self.projected(source, ty, d.path, s, subjects.as_slice())!;
             d.action match {
                 .fail =>
@@ -111,7 +71,7 @@ impl:control Writer {
                     }
                     self.jump(end);
                 },
-                .guard { condition, yes, no } => self.branch(self.visit(condition)!, base + yes.index().as(u32), base + no.index().as(u32)),
+                .guard { condition, yes, no } => self.branch(self.visit(condition)!, base.offset(yes.index()), base.offset(no.index())),
                 .test_literal { literal, yes, no } => {
                     let pat = d.pattern.ok_or(LlvmBackendErr.VerificationFailed)!;
                     let pattern_kind = unit.pattern_op(pat).ok_or(LlvmBackendErr.VerificationFailed)!;
@@ -124,28 +84,28 @@ impl:control Writer {
                         },
                         else => return error LlvmBackendErr.VerificationFailed,
                     }
-                    let cond = self.compare_values(input, value, 69u32, false, core)!;
-                    self.branch(cond, base + yes.index().as(u32), base + no.index().as(u32));
+                    let cond = self.compare_values(input, value, luna_body_ir.RawOp.INT_EQ.raw.as(u32), false, core)!;
+                    self.branch(cond, base.offset(yes.index()), base.offset(no.index()));
                 },
                 .new_subject { value, next } => {
                     let destination = subject_slot(subjects.as_slice(), value).ok_or(LlvmBackendErr.VerificationFailed)!;
                     let v = self.visit(value)!;
                     self.store(destination, v);
-                    self.jump(base + next.index().as(u32));
+                    self.jump(base.offset(next.index()));
                 },
                 .bind { local_pattern, next } => {
                     let data = unit.pattern_data(local_pattern).ok_or(LlvmBackendErr.VerificationFailed)!;
                     let local = data'bitvec[0..32].as(u32).as(usize);
                     self.store(self.slot(local)!, input);
                     self.set_live(local, true);
-                    self.jump(base + next.index().as(u32));
+                    self.jump(base.offset(next.index()));
                 },
                 .switch_tag { implementation, domain, targets, fallback } => {
                     return error LlvmBackendErr.UnsupportedIirOp while implementation.is_some();
                     let tag = self.tag_value(input, core, domain)!;
-                    let miss = if fallback is fall? do { base + fall.index().as(u32) } else { self.fresh() }
+                    let miss = if fallback is fall? do { base.offset(fall.index()) } else { self.fresh() }
                     var cases = Vec<llvm_kit.Value>.new();
-                    var blocks = Vec<llvm_kit.BasicBlock>.new();
+                    var blocks = Vec<BlockRef>.new();
                     for j in 0usize..targets.len_usize() / 2usize {
                         let edge = unit.tag_target(targets, j).ok_or(LlvmBackendErr.VerificationFailed)!;
                         let label = if domain == 0u32 and self.module.*.pool.*.tag_of(core) == luna_pool.RawTermTag.ERROR_QUALIFIED {
@@ -154,12 +114,9 @@ impl:control Writer {
                             edge.tag
                         }
                         cases.push(self.f.*.constant_of(self.ty(tag.ty), label.as(u64)).unwrap());
-                        blocks.push(self.block(base + edge.target.index().as(u32)));
+                        blocks.push(base.offset(edge.target.index()));
                     }
-                    self.builder.switch(self.get(tag.id), self.block(miss), cases.as_slice(), blocks.as_slice())! {
-                        _ => return error LlvmBackendErr.VerificationFailed,
-                    }
-                    self.terminated.* = true;
+                    self.emit_switch_table(tag, miss, cases.as_slice(), blocks.as_slice())!;
                     if fallback.is_none() {
                         self.mark(miss);
                         self.trap();
@@ -167,34 +124,6 @@ impl:control Writer {
                 },
             }
         }
-    }
-
-    fn repeat_loop(*self, id: IirInstId, l: Loop) -> !LlvmBackendErr Value {
-        let k = self.kind(id)!;
-        let slot = self.result_slot(k);
-
-        -- All fixed stack slots belong to the entry block. Backedges reuse them.
-        let body = self.fresh();
-        let end = self.fresh();
-        self
-            .loops
-            .push(
-                LoopTarget {
-                    handlers: self.handlers.len(),
-                    depth: self.cleanup_frames.len(),
-                    local: l.label.index(),
-                    repeat: body,
-                    end: end,
-                    slot: slot,
-                },
-            );
-        self.jump(body);
-        self.mark(body);
-        let _ = self.visit(l.body)!;
-        self.jump(body);
-        let _ = self.loops.pop();
-        self.mark(end);
-        self.load(k, slot)
     }
 
     fn leave(*self, local: usize, result: ?IirInstId, again: bool) -> !LlvmBackendErr Value {
