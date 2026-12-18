@@ -1166,6 +1166,21 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 if item.modifiers.is_quote {
                     return self.instantiate_quote(n, decl, params, args.as_slice(), out);
                 }
+                if not item.modifiers.is_comptime and clauses.values.is_empty() {
+                    if
+                        reflection_projections
+                            .specialize(
+                                self,
+                                n,
+                                clauses.input,
+                                item,
+                                args.as_slice(),
+                                out,
+                            )! is projected? do
+                    {
+                        return projected;
+                    }
+                }
             }
         }
 

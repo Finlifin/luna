@@ -313,9 +313,10 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         let selector = self.child(self.node(head), 0usize)!;
         let key = self.node(selector).name.ok_or(ElabErr.InvalidDeclaration)!;
         let symbol = fc.strings.get(key).ok_or(ElabErr.InvalidDeclaration)!;
-        return error ElabErr.InvalidCall while self.phase() != .comptime_phase;
-
         let out = self.returns.*.ok_or(ElabErr.InvalidDeclaration)!;
+        if self.phase() != .comptime_phase {
+            return reflection_projections.definition(self, n, symbol, out);
+        }
         if IntrinsicOperation.from_names("meta", symbol) is op? do {
             return self.meta_application(n, op, out);
         }
