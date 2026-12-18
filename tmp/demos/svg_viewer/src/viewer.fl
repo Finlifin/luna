@@ -24,6 +24,7 @@ use silver_raster.RasterCanvas;
 use silver_svg.{SvgErr, render_in}
 use std.prelude.*;
 
+const STAGE_BG: u32 = 0x10141du32;
 const BAR: f32 = 64.0f32;
 const FOOT: f32 = 34.0f32;
 const OPEN: u32 = 1u32;
@@ -223,7 +224,7 @@ impl Viewer {
             width: px(w),
             height: px(stage.height + BAR + FOOT),
             bar,
-            framebuffer { width: px(w), height: px(stage.height), bg: linear_rgb(0x10141du32) },
+            framebuffer { width: px(w), height: px(stage.height), bg: linear_rgb(STAGE_BG) },
             footer,
         }
     }
@@ -249,6 +250,10 @@ impl Viewer {
         let stage = self.camera.stage.*;
         let clip = Rect.new(0.0f32, (stage.y * s).round(), surface.width.*.as(f32), (stage.bottom() * s).round() - (stage.y * s).round());
         canvas.set_damage_rect(clip);
+
+        -- A pan can reuse the entire widget tree. Restore the stage before
+        -- compositing the new paper bounds and translucent SVG edge pixels.
+        canvas.clear(linear_rgb(STAGE_BG));
         paint_paper(canvas, viewport, self.grid.*, s);
         render_in(self.doc.source.as_str(), canvas, viewport)! {
             e => {

@@ -107,3 +107,32 @@ test malformed_paint_is_discarded_and_next_frame_recovers {
     let red = surface.app.pixel_srgb(320u32, 200u32);
     assert(red[0usize].* == 255u8);
 }
+
+test drag_frames_match_a_fresh_paint {
+    var surface = Surface.new(840u32, 560u32, 1.4f32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var v = Viewer.new(surface.stage());
+    v.doc.source = String.from_str("<svg width='300' height='150'><circle cx='150' cy='75' r='74' fill='#f036'/></svg>");
+    v.draw(surface.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    send(v.ref, surface.ref, DesktopEvent.mouse_down(420i32, 280i32, 1u8));
+    for i in 0i32..5i32 {
+        send(v.ref, surface.ref, DesktopEvent.mouse_move(295i32 + i * 86i32, 202i32 + i * 45i32));
+        v.draw(surface.ref)! {
+            _ => builtin.control.runtime_abort(),
+        }
+
+        -- The same camera and UI, without any prior pixels to inherit.
+        var fresh = Surface.new(840u32, 560u32, 1.4f32)! {
+            _ => builtin.control.runtime_abort(),
+        }
+        v.draw(fresh.ref)! {
+            _ => builtin.control.runtime_abort(),
+        }
+        let actual = surface.app.rgba_bytes();
+        let expected = fresh.app.rgba_bytes();
+        assert(actual.eq(expected.ref));
+    }
+}
