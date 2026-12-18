@@ -405,6 +405,14 @@ impl:types Binder {
         outer.clause_domain(name)
     }
 
+    fn nominal_slots(*self) -> bool {
+        -- A nominal application stores every argument in declaration
+        -- order. A field template must project that argument, not a hole
+        -- of the enclosing environment: globals use no holes, and aliases
+        -- can share one. Functions have a separate runtime argument list.
+        self.owner.item_tag.* matches .struct_def or .union_def or .enum_def or .newtype_def
+    }
+
     fn binding(*self, name: SymId) -> !ElabErr ?TermId {
         let hir = self.input.hir.*;
         var position = 0u32;
@@ -416,7 +424,7 @@ impl:types Binder {
             let child = hir.node(hir.child(owner, i).unwrap()).unwrap();
             continue while not (child.element matches .clause(.clause_parameter));
 
-            if builtin.math.bit_and(child.flags, 1u16) != 0u16 {
+            if not self.nominal_slots() and infra_binders.has(child.flags, 1u16) {
                 if child.name == name {
                     if not (self.owner.item_tag.* matches .impl_def or .impl_trait_def) {
                         return self.fc.*.pool.runtime_hole(quote_slot);

@@ -293,7 +293,7 @@ impl Requirements<fc> where quote fc: *Fcu {
             let edge = b.child(owner, i)!;
             let n = h.node(edge).unwrap();
             if n.element matches .clause(.clause_parameter) {
-                continue while has(n.flags, 1u16);
+                continue while has(n.flags, 1u16) and not b.nominal_slots();
                 if has(n.flags, 1024u16) {
                     return error ElabErr.InvalidCall while index >= self.inputs.len();
                     let subject = b.formal_term(index.as(u32), b.domain_sort(edge, n))!;

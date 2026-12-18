@@ -447,6 +447,8 @@ impl:binders Binder {
                 }
             } else {
                 return error ElabErr.TypeMismatch while address.is_some();
+            }
+            if not has(parameter.flags, 1u16) or binder.nominal_slots() {
                 substitutions.push(TypeRef.pure_core(actual));
             }
 
@@ -474,7 +476,7 @@ impl:binders Binder {
         if input.for_decl(decl) is scope? do {
             let entry = scope.owner(decl).unwrap();
             var binder = self.nested(decl)!;
-            let nominal = entry.item_tag matches .struct_def or .enum_def or .union_def or .newtype_def;
+            let nominal = binder.ref.nominal_slots();
 
             if nominal {
                 tag = RawTermTag.nominal;

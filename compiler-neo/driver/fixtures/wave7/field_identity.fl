@@ -1,0 +1,28 @@
+static base: u32 = 3u32;
+
+struct Item where T, quote a: lift *u32 {
+    n: T,
+}
+
+struct Pair where quote a: lift *u32, T, quote b: lift *u32 {
+    first: Item<T, a>,
+    second: Item<T, b>,
+}
+
+impl Pair<a, T, b> where T, quote a: lift *u32, quote b: lift *u32 {
+    fn put(x: Item<T, a>, y: Item<T, b>) -> &(x, y) Self {
+        Pair<a, T, b> { first: x, second: y }
+    }
+
+    fn take(self) -> &self Item<T, b> {
+        self.second
+    }
+}
+
+pub fn main() -> u32 {
+    var x = 1u32;
+    let first = Item<u32, base.ref> { n: 3u32 }
+    let second = Item<u32, x.ref> { n: 42u32 }
+    let w = Pair<base.ref, u32, x.ref>.put(first, second);
+    w.take().n
+}

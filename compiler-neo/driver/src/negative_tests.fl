@@ -866,3 +866,19 @@ test opaque_values_preserve_element_origins_not_the_address_of_the_cell {
         "pub fn expose(x:str,n:u32) -> &x str { access(x,n.ref) }",
     );
 }
+
+test field_templates_do_not_exchange_distinct_quote_arguments {
+    repair(
+        2202u16,
+        "struct Item where T, quote a:lift *u32 { n:T, } "
+        "struct Pair where quote a:lift *u32, T, quote b:lift *u32 { "
+        "first:Item<T,a>, second:Item<T,b>, } "
+        "impl Pair<a,T,b> where T, quote a:lift *u32, quote b:lift *u32 { "
+        "fn put(x:Item<T,a>, y:Item<T,b>) -> &(x,y) Self { Pair<a,T,b> { first:y, second:x } } }",
+        "struct Item where T, quote a:lift *u32 { n:T, } "
+        "struct Pair where quote a:lift *u32, T, quote b:lift *u32 { "
+        "first:Item<T,a>, second:Item<T,b>, } "
+        "impl Pair<a,T,b> where T, quote a:lift *u32, quote b:lift *u32 { "
+        "fn put(x:Item<T,a>, y:Item<T,b>) -> &(x,y) Self { Pair<a,T,b> { first:x, second:y } } }",
+    );
+}

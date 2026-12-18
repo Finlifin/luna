@@ -399,3 +399,7 @@ test impl_quote_captures_preserve_aliases_and_global_identities {
     native("impl_method.fl", 42i32, .fixtures = dir);
     native("impl_infer.fl", 42i32, .fixtures = dir);
 }
+
+test nominal_fields_keep_the_source_of_each_runtime_argument {
+    native("field_identity.fl", 42i32, .fixtures = "compiler-neo/driver/fixtures/wave7");
+}
