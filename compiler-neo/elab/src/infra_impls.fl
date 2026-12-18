@@ -181,6 +181,60 @@ fn pure_expression(callee: *Binder, args: Slice<TypeRef>, n: usize) -> !ElabErr 
     body
 }
 
+-- An associated expression can supply an ordinary pure lambda. Its
+-- parameters introduce a new frame. Resolve a single tail expression
+-- symbolically before substituting the family arguments under that frame.
+fn lambda_result(b: *Binder, args: Slice<TypeRef>) -> ?TermId {
+    let file = b.input.*;
+    let h = file.hir;
+    let annotation = b.expression(b.owner.node.*, 0usize)?;
+    let .expr(form) = h.element(annotation)? else { return null; }
+    return null while h.expr_tag(form) != .ty_fn;
+    let modifiers = h.node(annotation)?.flags'bitvec.as(luna_base.FnModifiers);
+    return null while not modifiers.is_pure or not modifiers.is_comptime;
+    let closure = b.owner.body.*?;
+    let .expr(expr) = h.element(closure)? else { return null; }
+    return null while h.expr_tag(expr) != .closure;
+    let n = h.node(closure)?.children.len_usize();
+    return null while n < args.len() + 1usize or n > args.len() + 2usize;
+    let pool = b.fc.*.pool;
+    b.frames.* += 1u32;
+    for i in 0usize..args.len() {
+        let param = h.child(closure, i)?;
+        let p = h.node(param)?;
+        return null while not (p.element matches .clause(.parameter));
+        let sort = if pool.sort(args[i].core.*) == .ty { 0u32 } else { 1u32 }
+        b
+            .params
+            .push(sigs.CallableParam { name: p.name?, frame: b.frames.*, index: i.as(u32), sort: sort });
+    }
+    var tail = h.child(closure, n - 1usize)?;
+    let .expr(body) = h.element(tail)? else { return null; }
+    if h.expr_tag(body) == .block_expr {
+        let block = h.node(tail)?;
+        return null while block.children.len != 1u32 or block.flags != 0u16;
+        tail = h.child(tail, 0usize)?;
+    }
+
+    -- Only direct pure applications to formal parameters are eligible.
+    -- In particular this path must never invoke a nested comptime effect
+    -- or lose a dependency of a value captured by the implementation.
+    let .expr(call) = h.element(tail)? else { return null; }
+    return null while h.expr_tag(call) != .call;
+    let target = file.resolved(h.child(tail, 0usize)?)?;
+    let owner = file.for_decl(target)?.owner(target)?;
+    return null while owner.item_tag != .fn_def
+        or not owner.modifiers.is_pure
+        or not owner.modifiers.is_comptime;
+    for i in 1usize..h.node(tail)?.children.len_usize() {
+        let .expr(a) = h.element(h.child(tail, i)?)? else { return null; }
+        return null while h.expr_tag(a) != .resolved_param;
+    }
+    let raw = b.recipe(tail, false, .deferred = true).ok()?;
+    return null while pool.sort(raw) != .ty or pool.tag_of(raw) != RawTermTag.comptime_call;
+    pool.subst_term(raw, args).core
+}
+
 -- Only an ordinary function whose result is Type can justify a lexical
 -- type equation. Preserve an opaque call whenever no reduction is known.
 fn family_result(b: *Binder, call: TermId) -> !ElabErr ?TermId {
@@ -216,7 +270,7 @@ fn family_result(b: *Binder, call: TermId) -> !ElabErr ?TermId {
 
     let decl = DeclId.new(head).ok_or(ElabErr.InvalidDeclaration)!;
     var callee = b.nested(decl)!;
-    return null while callee.owner.item_tag != .fn_def;
+    return null while not (callee.owner.item_tag matches .fn_def or .assoc_decl);
 
     var args = Vec<TypeRef>.new();
     for i in 2usize..pool.extra_slice(value).len_usize() {
@@ -231,6 +285,10 @@ fn family_result(b: *Binder, call: TermId) -> !ElabErr ?TermId {
         args.push(TypeRef.pure_core(arg));
     }
 
+    if callee.owner.item_tag == .assoc_decl {
+        return null while n != 0usize;
+        return lambda_result(callee.ref, args.as_slice());
+    }
     let body = pure_expression(callee.ref, args.as_slice(), n)! {
         .Unsupported => return null,
         e => return error e,

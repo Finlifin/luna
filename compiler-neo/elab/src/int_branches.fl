@@ -5,7 +5,7 @@
     Only a unique result across the entire arm justifies an equation.
 -}
 use exprs.Expressions;
-use luna_base.DeclId;
+use luna_base.{DeclId, emit_diag}
 use luna_fcu.Fcu;
 use luna_hir.{HirNode, HirNodeId}
 use luna_pool.{RawTermTag, TermId, TypeRef}
@@ -62,7 +62,10 @@ fn kind(b: *Binder, id: HirNodeId) -> ?luna_hir.HirExprTag {
 
 -- Restrict the order theory to the built-in Integer domain. No user
 -- comparison or machine conversion can provide an interval fact.
-fn parameter(b: *Binder, id: HirNodeId, subject: TermId) -> bool {
+fn parameter(b: *Binder, id: HirNodeId, subject: TermId, alias: ?luna_base.SymId) -> bool {
+    if alias is local? do {
+        return kind(b, id) == .resolved_local and b.input.hir.*.node(id).unwrap().name == local;
+    }
     let k? = kind(b, id) else { return false; }
     return false while not (k matches .resolved_clause_param or .resolved_param);
     let n = b.input.hir.*.node(id).unwrap();
@@ -91,13 +94,19 @@ fn literal(b: *Binder, id: HirNodeId) -> ?i128 {
     expr_iteration.integer_value(b.fc.*, value).ok()
 }
 
-fn split(b: *Binder, id: HirNodeId, subject: TermId, remaining: Interval) -> ?Tuple<Interval, Interval> {
+fn split(
+    b: *Binder,
+    id: HirNodeId,
+    subject: TermId,
+    remaining: Interval,
+    alias: ?luna_base.SymId,
+) -> ?Tuple<Interval, Interval> {
     return null while kind(b, id) != .binary;
     let h = b.input.hir.*;
     let left = h.child(id, 0usize)?;
     let right = h.child(id, 1usize)?;
-    let reversed = not parameter(b, left, subject);
-    return null while reversed and not parameter(b, right, subject);
+    let reversed = not parameter(b, left, subject, alias);
+    return null while reversed and not parameter(b, right, subject, alias);
     let limit = literal(b, if reversed { left } else { right })?;
     let op = b.fc.*.strings.get(h.node(id)?.token?)?;
     return null while not (op matches "<" or "<=" or ">" or ">=");
@@ -109,7 +118,7 @@ fn split(b: *Binder, id: HirNodeId, subject: TermId, remaining: Interval) -> ?Tu
     if lower { (below, above) } else { (above, below) }
 }
 
-fn partition(b: *Binder, control: HirNode, subject: TermId) -> ?Vec<Interval> {
+fn partition(b: *Binder, control: HirNode, subject: TermId, alias: ?luna_base.SymId) -> ?Vec<Interval> {
     let h = b.input.hir.*;
     var result = Vec<Interval>.new();
     var remaining = Interval {}
@@ -122,7 +131,7 @@ fn partition(b: *Binder, control: HirNode, subject: TermId) -> ?Vec<Interval> {
         }
         return null while arm.children.len != 2u32;
         let guard = h.edge(arm.children, 0usize)?;
-        let (yes, no) = split(b, guard, subject, remaining)?;
+        let (yes, no) = split(b, guard, subject, remaining, alias)?;
         result.push(yes);
         remaining = no;
     }
@@ -136,9 +145,28 @@ struct Piece {
 
 derive Copy, Clone for Piece;
 
-fn function(b: *Binder, call: TermId, subject: TermId) -> ?Vec<Piece> {
+-- A statically resolved call with result NoReturn cannot produce a
+-- type. Its interval contributes no successful result, and its body
+-- still runs at instantiation if selected. In particular a source
+-- diagnostic is never invoked by interval analysis.
+fn terminal(b: *Binder, id: HirNodeId) -> bool {
+    let file = b.input.*;
+    let head? = file.hir.child(id, 0usize) else { return false; }
+    let decl? = file.resolved(head) else { return false; }
+
+    -- A call argument could itself transfer control to its caller.
+    -- Restrict ignored inputs to inert literals.
+    for i in 1usize..file.hir.node(id).unwrap().children.len_usize() {
+        return false while kind(b, file.hir.child(id, i).unwrap()) != .lit;
+    }
+    let fc = b.fc.*;
+    let raw? = fc.decls.signature(decl) else { return false; }
+    let sig? = sigs.function_core(fc, raw.term()) else { return false; }
+    fc.pool.extra_word(sig, 0usize) == TermId.ty_noreturn.raw_u32()
+}
+
+fn function(b: *Binder, decl: DeclId, subject: TermId) -> ?Vec<Piece> {
     let pool = b.fc.*.pool;
-    let decl = DeclId.new(pool.extra_word(call, 0usize)?)?;
     var def = b.nested(decl).ok()?;
     let args = [TypeRef.pure_core(subject)];
     let body = infra_impls.pure_expression(def.ref, args.as_slice(), 0usize).ok()?;
@@ -146,12 +174,13 @@ fn function(b: *Binder, call: TermId, subject: TermId) -> ?Vec<Piece> {
     return null while kind(def.ref, body) != .when_expr;
     let h = def.input.hir;
     let control = h.node(body)?;
-    let bands = partition(def.ref, control, subject)?;
+    let bands = partition(def.ref, control, subject, null)?;
     var pieces = Vec<Piece>.new();
     for i in 0usize..bands.len() {
         let arm = h.child(body, i)?;
         let tail = h.child(arm, h.node(arm)?.children.len_usize() - 1usize)?;
         let leaf = kind(def.ref, tail)?;
+        continue while leaf == .call and terminal(def.ref, tail);
         return null while not (leaf matches .path or .resolved_def);
         let result = def.ref.resolve(tail).ok()?;
         return null while pool.sort(result) != .ty or not infra_rows.all_closed(pool, [result].as_slice());
@@ -160,17 +189,177 @@ fn function(b: *Binder, call: TermId, subject: TermId) -> ?Vec<Piece> {
     pieces
 }
 
+-- Follow a field through the checked BodyIr rather than comparing its
+-- source spelling. Another parameter of the same record type is distinct.
+fn argument_field(
+    state: *Expressions<fc, OwnerPhase>,
+    value: luna_body_ir.ExprId,
+    domain: TermId,
+    arg: TermId,
+) -> ?luna_base.SymId where quote fc: *Fcu, OwnerPhase: Type {
+    let body = state.unit.*.body.body;
+    return null while body.ty_of(value)? != TypeRef.pure_core(TermId.ty_integer);
+    let field = luna_body_ir.BodyExprView<.body = body> { id: value }
+    let .aggregate(.field { op: _, value: base, index }) = field else { return null; }
+    let ty = TypeRef.pure_core(domain);
+    return null while body.ty_of(base)? != ty;
+    let source = luna_body_ir.BodyExprView<.body = body> { id: base }
+    let .constant(.comptime_value(actual)) = source else { return null; }
+    return null while actual != TypeRef.pure_core(arg);
+    let names = state.field_names(ty).ok()?;
+    names.get(index.as(usize))
+}
+
+fn difference(
+    state: *Expressions<fc, OwnerPhase>,
+    name: luna_base.SymId,
+    domain: TermId,
+    arg: TermId,
+) -> ?Tuple<luna_base.SymId, luna_base.SymId> where quote fc: *Fcu, OwnerPhase: Type {
+    let body = state.unit.*.body.body;
+    let slot = state.local(name)?;
+    let local = body.locals_slice()[slot.index()].*;
+    return null while local.is_mutable
+        or not local.is_comptime
+        or local.ty != TypeRef.pure_core(TermId.ty_integer);
+    let (_, init) = expr_stage.local_binding(body, slot, body.expr_count())?;
+    let producer = luna_body_ir.BodyExprView<.body = body> { id: init }
+    let source = producer match {
+        .residual(inner) => inner,
+        _ => init,
+    }
+    let expr = luna_body_ir.BodyExprView<.body = body> { id: source }
+    let .arithmetic(.binary { op, left, right }) = expr else { return null; }
+    return null while op != luna_body_ir.RawOp.int_sub;
+    (argument_field(state, left, domain, arg)?, argument_field(state, right, domain, arg)?)
+}
+
+fn projection(b: *Binder, id: HirNodeId, arg: luna_base.SymId) -> ?luna_base.SymId {
+    return null while kind(b, id) != .projection;
+    let h = b.input.hir.*;
+    let root = h.child(id, 0usize)?;
+    return null while kind(b, root) != .resolved_param or h.node(root)?.name != arg;
+    h.node(id)?.name
+}
+
+-- The guard may reject inputs, but cannot return a different Type.
+-- Do not attempt to use its predicate as a fact.
+fn test_condition(b: *Binder, id: HirNodeId, arg: luna_base.SymId, depth: u32) -> bool {
+    return false while depth >= 32u32;
+    let h = b.input.hir.*;
+    let k? = kind(b, id) else { return false; }
+    k match {
+        .lit => literal(b, id).is_some(),
+        .projection => projection(b, id, arg).is_some(),
+        .binary => {
+            let n = h.node(id).unwrap();
+            let op? = n.token else { return false; }
+            let word? = b.fc.*.strings.get(op) else { return false; }
+            return false while not (word matches "or" or "and" or "<" or ">" or "<=" or ">=");
+            return false while n.children.len != 2u32;
+            test_condition(b, h.child(id, 0usize).unwrap(), arg, depth + 1u32)
+                and test_condition(b, h.child(id, 1usize).unwrap(), arg, depth + 1u32)
+        },
+        _ => false,
+    }
+}
+
+fn terminal_guard(b: *Binder, root: HirNodeId, arg: luna_base.SymId) -> bool {
+    let h = b.input.hir.*;
+    var id = root;
+    if kind(b, id) == .semi_stmt {
+        id = h.child(id, 0usize).unwrap();
+    }
+    return false while kind(b, id) != .if_expr or h.node(id).unwrap().children.len != 2u32;
+    return false while not test_condition(b, h.child(id, 0usize).unwrap(), arg, 0u32);
+    var body = h.child(id, 1usize).unwrap();
+    if kind(b, body) == .block_expr {
+        return false while h.node(body).unwrap().children.len != 1u32;
+        body = h.child(body, 0usize).unwrap();
+    }
+    if kind(b, body) == .semi_stmt {
+        body = h.child(body, 0usize).unwrap();
+    }
+    return false while kind(b, body) != .call or not terminal(b, body);
+    for i in 1usize..h.node(body).unwrap().children.len_usize() {
+        return false while kind(b, h.child(body, i).unwrap()) != .lit;
+    }
+    true
+}
+
+fn indirect(
+    state: *Expressions<fc, OwnerPhase>,
+    control: HirNode,
+    caller: *Binder,
+    decl: DeclId,
+    subject: TermId,
+) -> ?Tuple<DeclId, luna_base.SymId> where quote fc: *Fcu, OwnerPhase: Type {
+    let file = caller.input.hir.*;
+    let first = file.edge(control.children, 0usize)?;
+    let guard = file.child(first, 0usize)?;
+    return null while kind(caller, guard) != .binary;
+    var local = file.child(guard, 0usize)?;
+    if kind(caller, local) != .resolved_local {
+        local = file.child(guard, 1usize)?;
+    }
+    return null while kind(caller, local) != .resolved_local;
+    let name = file.node(local)?.name?;
+    var wrapper = caller.nested(decl).ok()?;
+    let owner = wrapper.owner;
+    return null while owner.item_tag != .fn_def
+        or not owner.modifiers.is_pure
+        or not owner.modifiers.is_comptime;
+    let h = wrapper.input.hir;
+    var formal: ?HirNodeId = null;
+    for i in 0usize..h.node(owner.node)?.children.len_usize() {
+        let key = h.child(owner.node, i)?;
+        let param = h.node(key)?;
+        continue while not (param.element matches .clause(_));
+        return null while formal.is_some() or not (param.element matches .clause(.parameter));
+        formal = key;
+    }
+    let param = formal?;
+    let arg = h.node(param)?.name?;
+    let domain = wrapper.ref.parameter(param).ok()?;
+    let (left, right) = difference(state, name, domain, subject)?;
+    let block = owner.body?;
+    return null while kind(wrapper.ref, block) != .block_expr or h.node(block)?.flags != 0u16;
+    let n = h.node(block)?.children.len_usize();
+    return null while n == 0usize or n > 2usize;
+    return null while n == 2usize and not terminal_guard(wrapper.ref, h.child(block, 0usize)?, arg);
+    let call = h.child(block, n - 1usize)?;
+    return null while kind(wrapper.ref, call) != .call or h.node(call)?.children.len != 2u32;
+    let head = h.child(call, 0usize)?;
+    let callee = wrapper.input.resolved(head)?;
+    let actual = h.child(call, 1usize)?;
+    return null while kind(wrapper.ref, actual) != .binary or fc.strings.get(h.node(actual)?.token?) != "-";
+    return null while projection(wrapper.ref, h.child(actual, 0usize)?, arg)? != left;
+    return null while projection(wrapper.ref, h.child(actual, 1usize)?, arg)? != right;
+    (callee, name)
+}
+
 fn equations(
     state: *Expressions<fc, OwnerPhase>,
     control: HirNode,
     want: ?TypeRef,
 ) -> !ElabErr ?Vec<TermId> where quote fc: *Fcu, OwnerPhase: Type {
     let expected? = want else { return null; }
-    let call = expected.core;
     let pool = fc.pool;
-    return null while not state.checking_inline.*
-        or expected.has_runtime_env()
-        or pool.tag_of(call) != RawTermTag.comptime_call
+    var call = expected.core;
+    return null while not state.checking_inline.* or expected.has_runtime_env();
+    if pool.tag_of(call) == RawTermTag.associated_type_call {
+        var method = Binder.open(fc, state.input.*, state.source_owner())!;
+        let parent? = method.ref.parent() else { return null; }
+        var scope = method.ref.nested(parent)!;
+        return null while scope.owner.item_tag != .impl_trait_def;
+        scope.frames = method.ref.outer_frames();
+        scope.evidence = state.unit.*;
+        let recipe? = infra_impls.family_result(scope.ref, call)! else { return null; }
+        return null while not (state.unit.*.ptc.prove(.ty_eq(call, recipe), .pool = pool)
+            matches .proved(_));
+        call = recipe;
+    }
+    return null while pool.tag_of(call) != RawTermTag.comptime_call
         or pool.extra_word(call, 1usize) != TermId.ty_type.raw_u32()
         or pool.extra_word(call, 2usize) != 0u32
         or pool.extra_word(call, 3usize) != 1u32;
@@ -179,8 +368,15 @@ fn equations(
     let (level, _, sort) = pool.bound_parts(subject);
     return null while level != 0u32 or sort != 1u32;
     var caller = Binder.open(fc, state.input.*, state.source_owner())!;
-    let arms? = partition(caller.ref, control, subject) else { return null; }
-    let pieces? = function(caller.ref, call, subject) else { return null; }
+    var decl = DeclId.new(pool.extra_word(call, 0usize).unwrap()).ok_or(ElabErr.InvalidType)!;
+    var alias: ?luna_base.SymId = null;
+    if indirect(state, control, caller.ref, decl, subject) is (next, local)? do {
+        decl = next;
+        alias = local;
+    }
+    let arms? = partition(caller.ref, control, subject, alias) else { return null; }
+    let formal = pool.try_bound(0u32, 0u32, 1u32).unwrap();
+    let pieces? = function(caller.ref, decl, formal) else { return null; }
     var result = Vec<TermId>.new();
     for i in 0usize..arms.len() {
         let arm = arms.get(i).unwrap();
@@ -261,4 +457,142 @@ test ordered_integer_guards_preserve_opaque_normal_form_heads {
                 diag.ref,
             );
     std.panic.assert(identity.is_err());
+}
+
+test ordered_integer_guards_account_for_uninhabited_outputs {
+    var diag = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "comptime fn stop() -> NoReturn { while true {} } "
+                "pure comptime fn Scale(w:Integer) -> Type { when { "
+                "w <= 0 => stop(), w <= 8 => u8, w <= 16 => u16, else => stop(), } } "
+                "fn make() -> Scale(W) where W:Integer { inline when { W <= 8 => 1u8, else => 2u16, } }",
+                diag.ref,
+            )
+            .unwrap();
+    std.panic.assert(body.flags.has_inline_control);
+    let maybe =
+        expr_tests
+            .program(
+                "pure comptime fn another() -> Type { bool } "
+                "pure comptime fn Scale(w:Integer) -> Type { when { "
+                "w <= 0 => another(), w <= 8 => u8, else => u16, } } "
+                "fn make() -> Scale(W) where W:Integer { inline when { W <= 8 => 1u8, else => 2u16, } }",
+                diag.ref,
+            );
+    std.panic.assert(maybe.is_err());
+}
+
+fn method_valid(source: str) -> bool {
+    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file = expr_tests.frontend(source, fc.ref.strings);
+    let context = input.UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    literals.prepare_literals(fc.ref, context);
+    do {
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+        infra_tests.register(context, pt.ref);
+    }
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let selected = infra_impls.collect_impls(fc.ref, context, builder.ref)# {
+        emit_diag(_) => {},
+    }
+    selected.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var target: ?DeclId = null;
+    for i in 0usize..context.range.len_usize() {
+        let owner = file.owners_slice()[i].*;
+        if owner.item_tag == .fn_def and owner.lexical_parent.is_some() {
+            target = context.decl(i);
+        }
+    }
+    let id = target.unwrap();
+    let body = freeze.elaborate_and_publish_body(pt.ref, context, id)# {
+        emit_diag(_) => {},
+    }
+    body.is_ok()
+}
+
+test ordered_integer_guards_use_only_the_bound_ordinary_associated_function {
+    let good =
+        method_valid(
+            "pure comptime fn Sizing(w:Integer) -> Type { when { w <= 8 => u8, else => u16, } } "
+            "trait Sized { assoc Out: pure comptime fn(w:Integer) -> Type; "
+            "fn make() -> Out(W) where W:Integer; } "
+            "impl Sized for u32 { assoc Out: pure comptime fn(w:Integer) -> Type = "
+            "|w:Integer| -> Type { Sizing(w) } fn make() -> Out(W) where W:Integer { "
+            "inline when { W <= 8 => 1u8, else => 2u16, } } }",
+        );
+    if not good {
+        std.panic.panic("missing equation");
+    }
+    let wrong =
+        method_valid(
+            "pure comptime fn Sizing(w:Integer) -> Type { when { w <= 8 => u8, else => u16, } } "
+            "trait Sized { assoc Out: pure comptime fn(w:Integer) -> Type; "
+            "fn make() -> Out(W) where W:Integer; } "
+            "impl Sized for u32 { assoc Out: pure comptime fn(w:Integer) -> Type = "
+            "|w:Integer| -> Type { Sizing(w) } fn make() -> Out(W) where W:Integer { "
+            "inline when { W <= 9 => 1u8, else => 2u16, } } }",
+        );
+    if wrong {
+        std.panic.panic("wrong threshold accepted");
+    }
+}
+
+test ordered_integer_guards_match_an_immutable_field_difference {
+    var diag = 0u16;
+    let good =
+        expr_tests
+            .program(
+                "struct Pair { lo: Integer, hi: Integer, } "
+                "pure comptime fn Sizing(w:Integer) -> Type { when { w <= 8 => u8, else => u16, } } "
+                "pure comptime fn Select(p:Pair) -> Type { Sizing(p.hi - p.lo) } "
+                "fn make() -> Select(K) where K:Pair { const n:Integer = K.hi - K.lo; "
+                "inline when { n <= 8 => 1u8, else => 2u16, } }",
+                diag.ref,
+            );
+    let _ = good! {
+        e => std.panic.panic("difference {} {}", e'tag_name, diag),
+    }
+    let wrong =
+        expr_tests
+            .program(
+                "struct Pair { lo: Integer, hi: Integer, } "
+                "pure comptime fn Sizing(w:Integer) -> Type { when { w <= 8 => u8, else => u16, } } "
+                "pure comptime fn Select(p:Pair) -> Type { Sizing(p.hi - p.lo) } "
+                "fn make() -> Select(K) where K:Pair { const n:Integer = K.lo - K.hi; "
+                "inline when { n <= 8 => 1u8, else => 2u16, } }",
+                diag.ref,
+            );
+    std.panic.assert(wrong.is_err());
+}
+
+test ordered_integer_guards_exclude_only_statically_terminal_preconditions {
+    var diag = 0u16;
+    let good =
+        expr_tests
+            .program(
+                "struct Pair { lo: Integer, hi: Integer, } comptime fn stop() -> NoReturn { while true {} } "
+                "pure comptime fn Sizing(w:Integer) -> Type { when { w <= 8 => u8, else => u16, } } "
+                "pure comptime fn Select(p:Pair) -> Type { if p.lo < 0 or p.hi <= p.lo { stop(); } Sizing(p.hi - p.lo) } "
+                "fn make() -> Select(K) where K:Pair { const n:Integer = K.hi - K.lo; "
+                "inline when { n <= 8 => 1u8, else => 2u16, } }",
+                diag.ref,
+            );
+    let _ = good! {
+        e => std.panic.panic("validation {} {}", e'tag_name, diag),
+    }
+    let wrong =
+        expr_tests
+            .program(
+                "struct Pair { lo: Integer, hi: Integer, } "
+                "pure comptime fn Sizing(w:Integer) -> Type { when { w <= 8 => u8, else => u16, } } "
+                "pure comptime fn Select(p:Pair) -> Type { if p.lo < 0 { return bool; } Sizing(p.hi - p.lo) } "
+                "fn make() -> Select(K) where K:Pair { const n:Integer = K.hi - K.lo; "
+                "inline when { n <= 8 => 1u8, else => 2u16, } }",
+                diag.ref,
+            );
+    std.panic.assert(wrong.is_err());
 }
