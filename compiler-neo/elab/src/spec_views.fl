@@ -214,6 +214,20 @@ fn actual(
     argument(state.unit.*.body.body, call, slot).ok_or(ElabErr.InvalidCall)
 }
 
+-- The invocation already identifies the selected member, including an
+-- inherited default. Abstract specifications have no body to substitute.
+fn effect_result(
+    state: *Expressions<fc, OwnerPhase>,
+    value: ExprId,
+) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
+    let call? = invocation(state.unit.*.body.body, value) else { return value; }
+    let file? = state.input.*.for_decl(call.func) else { return value; }
+    let owner = file.owner(call.func).ok_or(ElabErr.InvalidDeclaration)!;
+    return value while not owner.modifiers.is_spec;
+    let root? = owner.body else { return value; }
+    expand(state, file, call, root, value)
+}
+
 -- Recheck a compound projection in its declaration scope. References
 -- point to the caller's checked arguments, even for a forwarded range.
 fn expand(
@@ -223,7 +237,8 @@ fn expand(
     root: HirNodeId,
     original: ExprId,
 ) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
-    return original while state.value_type(original).core != TermId.ty_memory_view;
+    let kind = state.value_type(original).core;
+    return original while kind != TermId.ty_memory_view and kind != TermId.ty_memory_effect;
     let h = file.hir;
     var id = root;
     for _ in 0usize..128usize {
@@ -233,6 +248,10 @@ fn expand(
         if (tag matches .block_expr or .return_expr) and row.children.len == 1u32 {
             id = h.child(id, 0usize).unwrap();
             continue;
+        }
+        if kind == TermId.ty_memory_effect {
+            return original while not (tag matches .call or .binary or .resolved_param);
+            break;
         }
         return original while not ((tag == .take_view and row.children.len == 2u32)
             or (tag == .call and row.children.len > 1u32)
@@ -250,7 +269,11 @@ fn expand(
     state.scope_start.* = slots;
     state.spec_call.* = call;
     state.spec_depth.* += 1u32;
-    let result = state.check(id, ty(TermId.ty_memory_view));
+    let result = if kind == TermId.ty_memory_effect {
+        infra_contracts.effect_word(state, id, 0u32)
+    } else {
+        state.check(id, ty(kind))
+    }
     state.spec_depth.* -= 1u32;
     state.spec_call.* = bound;
     state.scope_start.* = mark;
@@ -486,4 +509,30 @@ test forwarded_refcell_selector_keeps_both_actual_bounds {
         let .local_read(slot) = value else { std.panic.panic("argument"); }
         std.panic.assert_eq(slot.index(), 2usize - i);
     }
+}
+
+test transparent_effect_helper_keeps_its_argument_and_join {
+    var code = 0u16;
+    let source =
+        "pub spec fn read(...views:MemoryView) -> MemoryEffect; "
+        "pub spec fn system() -> MemoryEffect; "
+        "spec fn observe(p:*u8) -> MemoryEffect { read(p'refcell) and system() } "
+        "fn inspect(x:*u8, y:*u8) where outcomes observe(y) {}";
+    let body = expr_tests.program(source, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("effect {} {}", code, err'tag_name),
+    }
+    let facts = body.contracts.outcomes_exprs;
+    let root = ExprId.new(body.extra_slice()[facts.start_usize()].*).unwrap();
+    let joined = BodyExprView<.body = body.ref> { id: root }
+    let .spec_op(.binary { op, left, right }) = joined else { std.panic.panic("join"); }
+    std.panic.assert_eq(op, RawOp.mem_effect_join);
+    let first = BodyExprView<.body = body.ref> { id: left }
+    let last = BodyExprView<.body = body.ref> { id: right }
+    std.panic.assert(last matches .spec_op(.atomic_effect { kind: 5u8, ... }));
+    let .spec_op(.atomic_effect { view: cell?, ... }) = first else { std.panic.panic("read"); }
+    let view = BodyExprView<.body = body.ref> { id: cell }
+    let .spec_op(.cell { target, ... }) = view else { std.panic.panic("view"); }
+    let value = BodyExprView<.body = body.ref> { id: target }
+    let .local_read(slot) = value else { std.panic.panic("actual"); }
+    std.panic.assert_eq(slot.index(), 1usize);
 }

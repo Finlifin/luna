@@ -641,7 +641,9 @@ fn effect_word(
     return state.check(id, result) while state.kind(id) != .call;
 
     let head = state.child(n, 0usize)!;
-    let name? = memory_protocol(state, head) else { return state.check(id, result); }
+    let name? = memory_protocol(state, head) else {
+        return spec_views.effect_result(state, state.check(id, result)!);
+    }
     let kind = name match {
         "read" or "modify" => 0u32,
         "write" => 1u32,
@@ -650,7 +652,7 @@ fn effect_word(
         "connect" => 4u32,
         "system" => 5u32,
         "empty" or "empty_effect" => 6u32,
-        _ => return state.check(id, result),
+        _ => return spec_views.effect_result(state, state.check(id, result)!),
     }
 
     let count = n.children.len_usize() - 1usize;
