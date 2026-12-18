@@ -869,3 +869,24 @@ test narrow_constants_compare_by_their_stored_bits {
     let ir = m.ir();
     expect(ir.as_str().unwrap().contains("ret i1 true"));
 }
+
+test uninitialized_storage_requires_a_local_type_and_does_not_imply_zero {
+    let lib = Llvm.system_library().unwrap();
+
+    -- The trusted system library implements LLVM-C for both contexts.
+    let api = unsafe { Llvm.load(lib.ref) }.unwrap();
+    let ctx = Context.new(api.ref);
+    let other = Context.new(api.ref);
+    let m = ctx.module("storage").unwrap();
+    let ty = ctx.integer(32u32).unwrap();
+    let f = m.function("initialize", ty, 0u32).unwrap();
+    let slot = f.aligned_slot(ty, 4u32).unwrap();
+    let b = f.entry().builder();
+    expect(f.uninitialized_storage(other.integer(32u32).unwrap()) matches error LlvmErr.ContextMismatch);
+    b.store_with(slot, f.uninitialized_storage(ty).unwrap(), Access {}).unwrap();
+    b.store_with(slot, f.constant(42u64).unwrap(), Access {}).unwrap();
+    b.ret(b.load_with(slot, Access {}).unwrap()).unwrap();
+    m.verify().unwrap();
+    let ir = m.ir();
+    expect(ir.as_str().unwrap().contains("store i32 undef"));
+}

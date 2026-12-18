@@ -413,6 +413,20 @@ impl Function {
         Value { module: self.module, function: self.raw, raw: raw }
     }
 
+    -- Build an IR operand for storage whose contents have not been
+    -- initialized. Observing its bits before a write has no stable result.
+    pub fn uninitialized_storage(self, ty: LlvmType) -> &self !LlvmErr Value {
+        return error LlvmErr.ContextMismatch while ty.context.raw.* != self.module.context.*.raw.*;
+
+        -- The type and function share a live context. LLVM owns the
+        -- returned constant for that context's lifetime.
+        let api = self.module.context.*.api.*;
+        let kind = unsafe { api.LLVMGetTypeKind.get()(ty.raw) }
+        return error LlvmErr.Parameter while kind == 0i32 or kind == 7i32 or kind == 9i32 or kind == 14i32 or kind == 16i32;
+        let raw = unsafe { api.LLVMGetUndef.get()(ty.raw) }
+        Value { module: self.module, function: self.raw, raw: raw }
+    }
+
     pub fn constant_of(self, ty: LlvmType, bits: u64) -> &self !LlvmErr Value {
         return error LlvmErr.ContextMismatch while ty.context.raw.* != self.module.context.*.raw.*;
         require_integer(self.module.context.*.api.*, ty.raw)!;
