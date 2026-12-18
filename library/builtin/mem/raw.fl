@@ -343,10 +343,11 @@ pub unsafe fn replace(dst: *T, value: T) -> T where T {
     old
 }
 
+-- Scope exit runs the destructor selected for T, including its effects.
 pub fn drop(value: T)
 where
     T,
-    outcomes empty_effect(),
+    outcomes mem_system_eff(),
 {}
 
 pub unsafe fn drop_in_place(ptr: *T) where T {

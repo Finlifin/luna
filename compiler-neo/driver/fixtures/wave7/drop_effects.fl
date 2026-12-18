@@ -1,0 +1,36 @@
+use std.prelude.*;
+
+struct Tally {
+    counter: *i32,
+}
+
+impl Drop for Tally {
+    fn drop(*self) {
+        let p = self.counter.*;
+        p.* = p.* + 1i32;
+    }
+}
+
+test explicit_drop_and_scope_exit_each_run_once {
+    var events = 0i32;
+    do {
+        let input = Tally { counter: events.ref }
+        builtin.mem.drop(input);
+        std.panic.assert_eq(events, 1i32);
+        let later = Tally { counter: events.ref }
+    }
+    std.panic.assert_eq(events, 2i32);
+}
+
+test clear_retires_only_live_elements {
+    var events = 0i32;
+    do {
+        var xs = Vec<Tally>.new();
+        xs.push(Tally { counter: events.ref });
+        xs.push(Tally { counter: events.ref });
+        xs.clear();
+        std.panic.assert_eq(events, 2i32);
+        xs.clear();
+    }
+    std.panic.assert_eq(events, 2i32);
+}

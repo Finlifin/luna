@@ -546,7 +546,7 @@ where
 
     pub fn clear(*self)
     where
-        outcomes modify(self) and read(.heap) and kill(self.sub_view(0usize, self.length())),
+        outcomes modify(self) and read(.heap) and kill(self.sub_view(0usize, self.length())) and system(),
     {
         let len = self.raw_len.*;
         return while len == 0usize;
