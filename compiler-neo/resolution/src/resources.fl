@@ -48,6 +48,12 @@ impl Aggregate {
     }
 }
 
+-- Scalar representation evidence is independent of whether the library
+-- supplies operations for this particular width. Never infer a method
+-- implementation or grant copying to a nominal wrapper here.
+fn fixed_bits(pool: *SemanticPool<>, t: TermId) -> bool =
+    pool.integer_shape(t).is_some() or pool.tag_of(t) == RawTermTag.primitive_bitvec;
+
 struct Classifier
 where
     OA :- Allocator,
@@ -81,7 +87,7 @@ where
 
             let pool = self.search.unit.*.pool;
             let t = subject.core;
-            return pool.integer_shape(t).is_some()
+            return fixed_bits(pool, t)
                 or pool.tag_of(t) == RawTermTag.pointer
                 or t == TermId.ty_bool
                 or t == TermId.ty_char
@@ -109,14 +115,14 @@ where
             -- runtime. A comptime-only witness grants no such permission.
             -- Actual invocations still report the missing winning phase.
             .missing_phase { ... } if key matches .clone or .copy => false,
-            -- Fixed-width integers are builtin numeric scalars even when
+            -- Fixed-width integers and bit vectors are scalars even when
             -- their widths have no source-level impl in the sysroot. A
             -- descriptor grants representation copying only for registered
             -- resource protocols. It never supplies a method witness.
             .no_matching_impl =>
                 not self.search.world.*.standalone.*
                     and (key matches .copy or .clone)
-                    and self.search.unit.*.pool.integer_shape(subject.core).is_some(),
+                    and fixed_bits(self.search.unit.*.pool, subject.core),
             .budget_exceeded => error ResourceErr.BudgetExceeded,
             _ => error ResourceErr.Unresolved(result.outcome),
         }
@@ -431,4 +437,29 @@ test integer_resource_contracts_preserve_phase_and_ownership_checks {
             classify_resource_traits(pt.ref, value, overlay.ref, inf.ref, ptc.ref)
                 matches error ResourceErr.LinearConflict,
         );
+}
+
+test fixed_bit_payloads_keep_copy_evidence_at_nonstandard_widths {
+    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var pt = PerThread<fc.ref>.new(0u8);
+    var overlay = ImplOverlay<>.new();
+    var inf = InferenceArena<>.new();
+    var ptc = PtcSolver<>.new();
+    let scalar = TypeRef.pure_core(TermId.ty_u32);
+    protocol_tests.bind(overlay.ref, .resource(.copy), fc.decls.add(), scalar);
+    protocol_tests.bind(overlay.ref, .resource(.clone), fc.decls.add(), scalar);
+
+    let widths = [0u32, 3u32, 31u32, 257u32];
+    for i in 0usize..widths.len() {
+        let bits = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.primitive_bitvec, widths[i].*));
+        let traits = classify_resource_traits(pt.ref, bits, overlay.ref, inf.ref, ptc.ref).unwrap();
+        std.panic.assert(traits.is_copy and traits.is_clone and not traits.needs_drop);
+    }
+
+    let decl = fc.decls.add();
+    let field = fc.pool.alloc_term(RawTermTag.primitive_bitvec, 31u32);
+    std.panic.assert(fc.decls.set_fields(decl, [field].as_slice()));
+    let wrapper = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.nominal_nullary, decl.raw_u32()));
+    let traits = classify_resource_traits(pt.ref, wrapper, overlay.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(not traits.is_copy and not traits.is_clone);
 }
