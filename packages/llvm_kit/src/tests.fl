@@ -315,6 +315,12 @@ fn aggregates() -> !LlvmErr void {
     let data = f.global_bytes("a\0é");
     let parts = [data, f.constant_of(word, 4u64)!];
     let literal = f.constant_struct(parts.as_slice())!;
+    let packed_fields = [ctx.integer(8u32)!, ctx.pointer()];
+    let packed = m.function("packed", ctx.packed_structure(packed_fields.as_slice())!, 0u32)!;
+    let packed_values = [packed.constant_of(ctx.integer(8u32)!, 5u64)!, packed.global_bytes("data")];
+    let packed_builder = packed.entry().builder();
+    expect(packed_builder.ret(packed.constant_struct(packed_values.as_slice())!) matches error LlvmErr.Width);
+    packed_builder.ret(packed.constant_struct(packed_values.as_slice(), .packed = true)!)!;
     let b = f.entry().builder();
     expect(b.add(literal, literal) matches error LlvmErr.Width);
     let same = b.compare(.eq, data, data)!;

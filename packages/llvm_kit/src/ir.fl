@@ -460,7 +460,7 @@ impl Function {
         Value { module: self.module, function: self.raw, raw: raw }
     }
 
-    pub fn constant_struct(self, fields: Slice<Value>) -> &self !LlvmErr Value {
+    pub fn constant_struct(self, fields: Slice<Value>, .packed: bool = false) -> &self !LlvmErr Value {
         return error LlvmErr.Parameter while fields.len() > 4294967295usize;
         let ctx = self.module.context.*;
         let api = ctx.api.*;
@@ -472,7 +472,7 @@ impl Function {
             return error LlvmErr.Parameter while constant == 0i32;
             values.push(field.raw);
         }
-        let raw = unsafe { api.LLVMConstStructInContext.get()(ctx.raw.*, values.as_ptr(), fields.len().as(u32), 0i32) }
+        let raw = unsafe { api.LLVMConstStructInContext.get()(ctx.raw.*, values.as_ptr(), fields.len().as(u32), packed.as(i32)) }
         Value { module: self.module, function: self.raw, raw: raw }
     }
 
