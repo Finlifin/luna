@@ -33,10 +33,20 @@ fn is_proposition(file: UnitInput, id: HirNodeId, .depth: u32 = 0u32) -> bool wh
     }
     return true while text == ":-";
     return false while text != "==" and text != "!=";
-    let left? = hir.child(id, 0usize) else { return false; }
-    let .expr(sub) = hir.element(left).unwrap() else { return false; }
-    let kind = hir.expr_tag(sub).unwrap();
-    kind matches .resolved_clause_param or .ty_ptr or .ty_opt or .ty_fn or .ty_lift or .ty_self or .ty_dyn or .ty_nf_fn
+
+    -- A projected associated type stays in the binder's proof world.
+    -- Peel its receiver path, keeping projections of ordinary value
+    -- parameters in the program contract.
+    var left = hir.child(id, 0usize).unwrap();
+    while true {
+        let .expr(sub) = hir.element(left).unwrap() else { return false; }
+        let kind = hir.expr_tag(sub).unwrap();
+        if kind != .projection {
+            return kind matches .resolved_clause_param or .ty_ptr or .ty_opt or .ty_fn or .ty_lift or .ty_self or .ty_dyn or .ty_nf_fn;
+        }
+        left = hir.child(left, 0usize).unwrap();
+    }
+    false
 }
 
 fn assumption(b: *Binder, unit: *UnitElab<>, subject: TermId, request: HirNodeId, phase: StagePhase) -> !ElabErr void {
@@ -454,4 +464,13 @@ test static_cell_retains_declaration_identity_and_respects_shadowing {
     std.panic.assert(expr_tests.contains(body.ref, RawOp.STATIC_ADDRESS));
     let shadow = expr_tests.program("static storage: u32 = 1u32; fn observe(storage:u32) where outcomes read(storage'cell) {}", code.ref).unwrap();
     std.panic.assert(not expr_tests.contains(shadow.ref, RawOp.STATIC_ADDRESS));
+}
+
+test associated_equalities_are_not_runtime_field_predicates {
+    var code = 0u16;
+    let algebra =
+        expr_tests.program("trait Stream { assoc Item:Type; } fn same(a:J.Item) where J :- Stream, T, requires J.Item == T {}", code.ref).unwrap();
+    std.panic.assert_eq(algebra.contracts.requires_exprs.len, 0u32);
+    let runtime = expr_tests.program("struct Point { x:u32, } fn bounded(p:Point) where requires p.x == 4u32 {}", code.ref).unwrap();
+    std.panic.assert_eq(runtime.contracts.requires_exprs.len, 1u32);
 }
