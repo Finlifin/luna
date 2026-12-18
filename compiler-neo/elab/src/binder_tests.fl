@@ -18,3 +18,15 @@ test family_sugar_has_the_same_binder_and_sort_as_explicit_nf {
     let output = TermId.from_raw(fc.ref.pool.extra_word(core, 0usize).unwrap()).unwrap();
     std.panic.assert_eq(output, fc.ref.pool.try_bound(0u32, 0u32, 0u32).unwrap());
 }
+
+test nested_signatures_inherit_receiver_supertraits_and_outer_bounds {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "trait Base {} trait Next :- Base { fn adapt(self) -> Wrapped<Self>; } struct Wrapped where T :- Base {} struct Holder where U {} impl Holder<U> where U :- Next { fn item(*self, f:fn(Wrapped<U>)) -> Wrapped<U>; }",
+            fc.ref.strings,
+        );
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    infra_tests.register(input, pt.ref);
+}

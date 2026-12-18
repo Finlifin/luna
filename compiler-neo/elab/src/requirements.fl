@@ -79,13 +79,13 @@ impl Requirements<fc> where quote fc: *Fcu {
             return self.satisfy(subject, b.child(bound, 1usize)!, depth + 1u32);
         }
         var formal = Vec<TermId>.new();
-        let iface = infra_impls.trait_head(b, bound, formal.ref)!;
+        let iface = infra_impls.trait_head(b, bound, formal.ref, .subject = subject.core)!;
         var args = Vec<TypeRef>.new();
         for i in 0usize..formal.len() {
             args.push(fc.pool.subst_term(formal.get(i).unwrap(), self.inputs.*));
         }
         var query = TraitQuery<fc> { pt: self.pt.*, u: self.u.* }
-        query.check_trait(subject, iface, args.as_slice(), self.phase.*)
+        query.check_trait(subject, iface, args.as_slice(), infra_contracts.trait_phase(fc, iface, self.phase.*))
     }
 
     fn clause(*self, id: HirNodeId, depth: u32) -> !ElabErr void {
@@ -277,7 +277,7 @@ where
         return check(pt.ref, live, callee, owner, args);
     }
     var unit = UnitElab<>.new(caller.decl.*);
-    infra_contracts.bind<fc>(unit.ref, caller.input.*, caller.decl.*)!;
+    infra_contracts.bind<fc>(unit.ref, caller.input.*, caller.decl.*, .frames = caller.frames.*)!;
     check(pt.ref, unit.ref, callee, owner, args)
 }
 

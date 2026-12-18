@@ -44,6 +44,14 @@ fn assumption(b: *Binder, unit: *UnitElab<>, subject: TermId, request: HirNodeId
     let bounds = conjuncts<fc>(b.input.*, request, .join = "+")!;
     var binder = Binder.open(fc, b.input.*, b.decl.*)!;
     binder.evidence = unit;
+    binder.depth = b.depth.*;
+    binder.frames = b.frames.*;
+    var slots = Vec<TypeRef>.new();
+    if b.alias_args.* is values? do {
+        slots.extend_from_slice(values);
+        binder.alias_args = slots.as_slice();
+    }
+    binder.trait_subject = b.trait_subject.*;
     for i in 0usize..bounds.len() {
         assume_trait(binder.ref, unit, subject, bounds[i].*, phase)!;
     }
@@ -51,14 +59,33 @@ fn assumption(b: *Binder, unit: *UnitElab<>, subject: TermId, request: HirNodeId
 
 fn assume_trait(b: *Binder, unit: *UnitElab<>, subject: TermId, request: HirNodeId, phase: StagePhase) -> !ElabErr void {
     var args = Vec<TermId>.new();
-    let iface = trait_head(b, request, args.ref)!;
+    let iface = trait_head(b, request, args.ref, .subject = subject)!;
+    let fc = b.fc.*;
+    provide_trait<fc>(b.input.*, unit, subject, iface, args.as_slice(), phase, b.depth.*)
+}
+
+-- A trait bound gives evidence for its declared supertraits with the
+-- same receiver. Instantiate each edge in the declaring trait's scope.
+fn provide_trait(
+    source: UnitInput,
+    unit: *UnitElab<>,
+    subject: TermId,
+    iface: DeclId,
+    args: Slice<TermId>,
+    requested: StagePhase,
+    depth: u32,
+) -> !ElabErr void where quote fc: *Fcu {
+    return error ElabErr.BudgetExhausted while depth >= 128u32;
+    let phase = trait_phase(fc, iface, requested);
     let t = TypeRef.pure_core(subject);
     var actual = Vec<TypeRef>.new();
     for i in 0usize..args.len() {
-        actual.push(TypeRef.pure_core(args.get(i).unwrap()));
+        actual.push(TypeRef.pure_core(args[i].*));
     }
     let range = unit.ptc.arguments(actual.as_slice());
-    unit.ptc.assume(.trait_sat { subject: t, trait_decl: iface, args: range, phase: phase });
+    let prop = luna_resolution.PtcProp.trait_sat { subject: t, trait_decl: iface, args: range, phase: phase }
+    return while unit.ptc.prove(prop, .pool = fc.pool) matches .proved(_);
+    unit.ptc.assume(prop);
 
     -- A nonempty argument packet is scoped in PTC. It cannot be used as
     -- an unqualified overlay assumption for a different instantiation.
@@ -66,6 +93,23 @@ fn assume_trait(b: *Binder, unit: *UnitElab<>, subject: TermId, request: HirNode
         let n = unit.overlay.assumption_count().as(u32);
         unit.overlay.push_assumption(luna_resolution.CallerAssumption { assumption_id: n, subject: t, trait_decl: iface, phase: phase });
     }
+    let file? = source.for_decl(iface) else { return; }
+    var outer = Binder.open(fc, file, iface)!;
+    outer.evidence = unit;
+    outer.depth = depth + 1u32;
+    outer.alias_args = actual.as_slice();
+    outer.trait_subject = subject;
+    let node = outer.owner.node;
+    for i in 0usize..file.hir.node(node).unwrap().children.len_usize() {
+        let edge = outer.child(node, i)!;
+        continue while not (file.hir.element(edge).unwrap() matches .expr(_));
+        assumption(outer.ref, unit, subject, edge, phase)!;
+    }
+}
+
+fn trait_phase(fc: *Fcu<>, iface: DeclId, requested: StagePhase) -> StagePhase {
+    let item? = fc.decls.source(iface) else { return requested; }
+    if item.owner.modifiers.is_comptime { .comptime_phase } else { requested }
 }
 
 fn conjuncts(file: UnitInput, id: HirNodeId, .join: str = "and") -> !ElabErr Vec<HirNodeId> where quote fc: *Fcu {
@@ -107,12 +151,29 @@ fn bind_fact(b: *Binder, unit: *UnitElab<>, file: UnitInput, id: HirNodeId, phas
     }
 }
 
-fn bind(unit: *UnitElab<>, file: UnitInput, decl: DeclId) -> !ElabErr void where quote fc: *Fcu {
+fn bind(unit: *UnitElab<>, file: UnitInput, decl: DeclId, .frames: u32 = 0u32, .depth: u32 = 0u32) -> !ElabErr void where quote fc: *Fcu {
+    return error ElabErr.BudgetExhausted while depth >= 128u32;
     var b = Binder.open(fc, file, decl)!;
     b.evidence = unit;
+    b.frames = frames;
+    if b.parent() is parent? do {
+        let enclosing = file.owner(parent).ok_or(ElabErr.InvalidDeclaration)!;
+        if enclosing.item_tag matches .impl_def or .impl_trait_def or .trait_def or .struct_def or .enum_def or .newtype_def or .union_def {
+            bind<fc>(unit, file, parent, .frames = frames, .depth = depth + 1u32)!;
+        }
+    }
     let row = b.owner;
     let hir = file.hir;
     let phase: StagePhase = if row.modifiers.is_comptime { .comptime_phase } else { .runtime_phase }
+    if row.item_tag == .trait_def {
+        let subject = b.ref.receiver()!;
+        let head = b.ref.nominal(decl)!;
+        var args = Vec<TermId>.new();
+        for i in 2usize..fc.pool.extra_slice(head).len_usize() {
+            args.push(TermId.from_raw(fc.pool.extra_word(head, i).unwrap()).ok_or(ElabErr.InvalidType)!);
+        }
+        provide_trait<fc>(file, unit, subject, decl, args.as_slice(), phase, 0u32)!;
+    }
     for i in 0usize..hir.node(row.node).unwrap().children.len_usize() {
         let child = b.child(row.node, i)!;
         let node = hir.node(child).unwrap();
