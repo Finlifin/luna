@@ -231,22 +231,36 @@ fn analyze(
 
         let batch = locals.slice(start, end).unwrap();
         elaborate(fc, inputs, threads.ref, batch)!;
+        for i in 0usize..batch.len() {
+            return error DriverErr.CompilationFailed while fc.decls.body(batch[i].decl.*).is_none();
+        }
         verification.publish(pt.ref, inputs, batch, true, discard)!;
         start = end;
     }
 
+    -- Interface calls depend only on the registered contracts. Failure of
+    -- one public body must not hide independent errors in later batches.
+    var failed = false;
     start = 0usize;
     while start < interfaces.len() {
         let end = (start + workers).min(interfaces.len());
         elaborate(fc, inputs, threads.ref, public_jobs.slice(start, end).unwrap())!;
 
         for i in start..end {
-            verification
-                .publish(pt.ref, inputs, public_jobs.slice(i, i + 1usize).unwrap(), false, discard)!;
+            if fc.decls.body(public_jobs[i].decl.*).is_none() {
+                failed = true;
+                continue;
+            }
+            let one = public_jobs.slice(i, i + 1usize).unwrap();
+            verification.publish(pt.ref, inputs, one, false, discard)! {
+                .CompilationFailed => failed = true,
+                err => return error err,
+            }
         }
 
         start = end;
     }
+    return error DriverErr.CompilationFailed while failed;
 }
 
 fn elaborate(
@@ -262,9 +276,5 @@ fn elaborate(
     }
     let _ = threads.run(group)! {
         _ => return error DriverErr.CompilationFailed,
-    }
-    for i in 0usize..batch.len() {
-        let job = batch[i].*;
-        return error DriverErr.CompilationFailed while fc.decls.body(job.decl).is_none();
     }
 }
