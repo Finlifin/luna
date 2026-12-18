@@ -69,7 +69,7 @@ pub enum RealPredicate {
     always,
 }
 
-derive Clone, Copy for FloatKind;
+derive Clone, Copy, Eq, Debug for FloatKind;
 derive Clone, Copy for Arithmetic;
 derive Clone, Copy for Cast;
 derive Clone, Copy for RealPredicate;

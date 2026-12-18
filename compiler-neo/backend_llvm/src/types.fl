@@ -19,7 +19,7 @@ pub enum LlvmTypeKind {
     double,
     pointer,
     aggregate(u32),
-    registers { bytes: u32, mask: u8, lane: u8 },
+    registers { bytes: u32, mask: u8, lane: ?llvm_kit.FloatKind },
 }
 
 derive Clone, Copy, Eq, Debug for LlvmTypeKind;
@@ -35,14 +35,13 @@ impl LlvmTypeKind {
             .single => ctx.floating(.single),
             .double => ctx.floating(.double),
             .registers { bytes, mask, lane } => {
-                if lane != 0u8 {
-                    let element = lane match {
-                        2u8 => ctx.floating(.half),
-                        3u8 => ctx.floating(.bfloat),
-                        4u8 => ctx.floating(.single),
-                        _ => ctx.floating(.double),
+                if lane is fp? do {
+                    let size = fp match {
+                        .half or .bfloat => 2u32,
+                        .single => 4u32,
+                        .double => 8u32,
                     }
-                    return ctx.array(element, (bytes / (if lane == 3u8 { 2u32 } else { lane.as(u32) })).as(u64)).unwrap();
+                    return ctx.array(ctx.floating(fp), (bytes / size).as(u64)).unwrap();
                 }
                 let first = abi.register(ctx, bytes.min(8u32), mask % 2u8 != 0u8);
                 return first while bytes <= 8u32;
