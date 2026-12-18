@@ -28,47 +28,73 @@ impl:values Lower {
         return error IirVerifyErr.PendingComptimeType while local.is_comptime;
 
         if local.is_env_param {
-            let params = self.body.*.env_params_slice();
-            for i in 0usize..params.len() {
-                continue while params[i].local.* != slot;
-
-                let a = self.remap.get(i).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
-                if a.kind == .global_singleton {
-                    let storage = luna_base.DeclId.new(a.payload_a).ok_or(IirVerifyErr.MalformedTypeRef)!;
-
-                    if self.fc.*.decls.signature(storage) == f.ty {
-                        let ptr = self.fc.*.pool.alloc_term(RawTermTag.pointer, f.ty.term().raw_u32());
-                        var address = f;
-                        address.ty =
-                            luna_pool
-                                .TypeId
-                                .from_term(self.fc.*.pool, ptr)
-                                .ok_or(IirVerifyErr.MalformedTypeRef)!;
-                        self.out.*.statics.push(storage);
-
-                        let base = self.push(address, RawIirOp.static_addr, storage.raw_u32().as(u64));
-                        var packet = Packet.new();
-                        packet.push(base);
-
-                        return self.emit(f, RawIirOp.read_ptr, packet.ref);
-                    }
-                    let t = self.fc.*.pool.alloc_term(RawTermTag.runtime_global, a.payload_a);
-
-                    return self.push(f, RawIirOp.lit_term, t.raw_u32().as(u64));
-                }
-                let mapped =
-                    self
-                        .out
-                        .*
-                        .env_params
-                        .get(a.payload_b.as(usize))
-                        .ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
-                return self.push(f, RawIirOp.local, mapped.local.raw_u32().as(u64));
-            }
-
-            return error IirVerifyErr.DanglingRuntimeEnv;
+            let a = self.local_carrier(slot)!;
+            return self.read_carrier(f, a);
         }
         self.push(f, RawIirOp.local, slot.raw_u32().as(u64))
+    }
+
+    fn local_carrier(*self, slot: LocalIdx) -> !IirVerifyErr luna_pool.RuntimeAtom {
+        let params = self.body.*.env_params_slice();
+        for i in 0usize..params.len() {
+            continue while params[i].local.* != slot;
+            return self.remap.get(i).ok_or(IirVerifyErr.DanglingRuntimeEnv);
+        }
+        error IirVerifyErr.DanglingRuntimeEnv
+    }
+
+    fn read_carrier(*self, f: Frame, a: luna_pool.RuntimeAtom) -> !IirVerifyErr IirInstId {
+        if a.kind == .global_singleton {
+            let storage = luna_base.DeclId.new(a.payload_a).ok_or(IirVerifyErr.MalformedTypeRef)!;
+
+            if self.fc.*.decls.signature(storage) == f.ty {
+                let ptr = self.fc.*.pool.alloc_term(RawTermTag.pointer, f.ty.term().raw_u32());
+                var address = f;
+                address.ty =
+                    luna_pool.TypeId.from_term(self.fc.*.pool, ptr).ok_or(IirVerifyErr.MalformedTypeRef)!;
+                self.out.*.statics.push(storage);
+
+                let base = self.push(address, RawIirOp.static_addr, storage.raw_u32().as(u64));
+                var packet = Packet.new();
+                packet.push(base);
+
+                return self.emit(f, RawIirOp.read_ptr, packet.ref);
+            }
+            let t = self.fc.*.pool.alloc_term(RawTermTag.runtime_global, a.payload_a);
+
+            return self.push(f, RawIirOp.lit_term, t.raw_u32().as(u64));
+        }
+        let mapped =
+            self.out.*.env_params.get(a.payload_b.as(usize)).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
+        return self.push(f, RawIirOp.local, mapped.local.raw_u32().as(u64));
+    }
+
+    -- An impl quote is a bound identity in the receiver substitution.
+    -- Only open identities consume a physical argument. An unresolved
+    -- binder must never reach the backend as a literal.
+    fn term_value(*self, f: Frame, t: TermId) -> !IirVerifyErr IirInstId {
+        let pool = self.fc.*.pool;
+        if pool.sort(t) != .runtime_val {
+            return self.push(f, RawIirOp.lit_term, t.raw_u32().as(u64));
+        }
+        let actual = self.specialize(TypeRef.pure_core(t))!;
+        if pool.tag_of(actual.core) == RawTermTag.runtime_global {
+            let id =
+                luna_base
+                    .GlobalRuntimeId
+                    .new(pool.data_of(actual.core))
+                    .ok_or(IirVerifyErr.MalformedTypeRef)!;
+            return self.read_carrier(f, luna_pool.RuntimeAtom.global(id));
+        }
+
+        return error IirVerifyErr.DanglingRuntimeEnv while actual.core != pool.runtime_hole(0u16);
+        let a = pool.env_atom(actual.env, 0usize).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
+        return error IirVerifyErr.DanglingRuntimeEnv while a.kind != .rigid_param
+            or a.payload_a != self.body.*.owner.*.raw_u32();
+        let carrier =
+            self.out.*.env_params.get(a.payload_b.as(usize)).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
+        return error IirVerifyErr.MalformedTypeRef while carrier.ty != f.ty.term();
+        self.read_carrier(f, a)
     }
 
     fn constant(*self, f: Frame, c: ConstantExpr) -> !IirVerifyErr IirInstId {
@@ -86,7 +112,7 @@ impl:values Lower {
             .function(d) => self.push(f, RawIirOp.fn_ref, d.raw_u32().as(u64)),
             .absent => self.push(f, RawIirOp.optional_absent, 0u64),
             .present(x) => self.unary(f, RawIirOp.optional_present, x),
-            .term(x) => self.push(f, RawIirOp.lit_term, x.raw_u32().as(u64)),
+            .term(x) => self.term_value(f, x),
             .comptime_value(t) or .staged_value(t) => {
                 let x = self.specialize(t)!;
                 return error IirVerifyErr.DanglingRuntimeEnv while x.has_runtime_env();

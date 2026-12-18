@@ -235,6 +235,12 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
 
             let domain = binder.ref.clause_domain(name)!;
+
+            -- The receiver supplies an enclosing impl's quote identity.
+            -- Its carrier becomes a runtime value only after specialization.
+            if fc.pool.sort(value) == .runtime_val {
+                return self.emit(n, RawOp.lit_term, value.raw_u32().as(u64), ty(domain));
+            }
             return self.emit(n, RawOp.comptime_value, value.raw_u32().as(u64), ty(domain));
         }
 

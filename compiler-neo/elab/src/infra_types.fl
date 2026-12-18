@@ -392,8 +392,11 @@ impl:types Binder {
             let edge = self.child(owner, i)!;
             let n = hir.node(edge).unwrap();
             continue while not (n.element matches .clause(.clause_parameter)) or n.name != name;
-            return error ElabErr.InvalidType while infra_binders.has(n.flags, 1u16);
-            return self.parameter(edge);
+            let domain = self.parameter(edge)!;
+            return domain while not infra_binders.has(n.flags, 1u16);
+            let pool = self.fc.*.pool;
+            return domain while pool.tag_of(domain) != RawTermTag.lift_op;
+            return TermId.from_raw(pool.data_of(domain)).ok_or(ElabErr.InvalidType);
         }
         let id = self.parent().ok_or(ElabErr.UnknownName)!;
         var outer = self.nested(id)!;
@@ -651,4 +654,34 @@ test qualified_type_values_before_signature_publication {
     let scalar = expr_tests.generate(alias, TermId.ty_type, code.ref).unwrap();
     std.panic.assert(expr_tests.contains(record.ref, luna_body_ir.RawOp.type_value));
     std.panic.assert(expr_tests.contains(scalar.ref, luna_body_ir.RawOp.type_value));
+}
+
+test inherited_quote_reads_use_the_carrier_in_the_enclosing_binder {
+    var fc = luna_fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let text =
+        "struct Box where T, quote .p: lift *T = default {} "
+        "impl Box<T,.p=p> where T, quote p: lift *T { fn get(*self) -> *T { p } }";
+    let hir = expr_tests.frontend(text, fc.ref.strings);
+    let file = input.UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
+    literals.prepare_literals(fc.ref, file);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    infra_tests.register(file, pt.ref);
+    var selected: ?DeclId = null;
+    for i in 0usize..file.range.len_usize() {
+        let row = hir.owners_slice()[i].*;
+        if row.item_tag == .fn_def and fc.ref.strings.get(row.name) == "get" {
+            selected = file.decl(i);
+        }
+    }
+    let member = selected.ok_or(ElabErr.UnknownName)! {
+        _ => std.panic.panic("missing method"),
+    }
+    let result = freeze.elaborate_fn_body(pt.ref, file, member)# {
+        luna_base.emit_diag(d) => std.panic.panic("quote read {}", d.code.number),
+    }
+    let body = result! {
+        err => std.panic.panic("freeze {}", err'tag_name),
+    }
+    std.panic.assert(body.env_params_slice().is_empty());
+    std.panic.assert(expr_tests.contains(body.ref, luna_body_ir.RawOp.lit_term));
 }

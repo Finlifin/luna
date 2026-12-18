@@ -1190,3 +1190,51 @@ test pool_installation_lowers_callbacks_and_computation_in_order {
     std.panic.assert_eq(ir.op_of(h.computation), RawIirOp.lit_u64);
     verify_iir_unit(ir.ref, fc.pool.ref).unwrap();
 }
+
+test inherited_quote_uses_receiver_carrier_or_static_identity {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let decl = fc.decls.add();
+    let storage = fc.decls.add();
+    let pointer = TermId.ty_ptr_u8;
+    let bound = fc.pool.try_bound(0u32, 0u32, 2u32).unwrap();
+    var b = BodyIrBuilder<>.new(decl);
+    let read = b.push_expr(RawOp.lit_term, bound.raw_u32().as(u64), TypeRef.pure_core(pointer));
+    let body = b.finish(read).unwrap();
+    let summary = certificate();
+    let words = Slice<u32>.empty();
+
+    let global = fc.pool.alloc_term(RawTermTag.runtime_global, storage.raw_u32());
+    let closed = [TypeRef.pure_core(global)];
+    let direct =
+        lower_body(fc.ref, body.ref, summary.ref, words, logical(decl), physical(decl), closed.as_slice())
+            .unwrap();
+    std.panic.assert(direct.env_params.is_empty());
+    let constant = IirInstView<.unit = direct.ref> { id: direct.root.unwrap() }
+    let .lit_term(t) = constant else { std.panic.panic("missing singleton"); }
+    std.panic.assert_eq(t, global);
+
+    let atoms = [RuntimeAtom { kind: .rigid_param, payload_a: decl.raw_u32(), payload_b: 0u32 }];
+    let env = fc.pool.intern_env(atoms.as_slice());
+    let open = [TypeRef.with_env(fc.pool.runtime_hole(0u16), env)];
+    let carriers = [pointer];
+    let dynamic =
+        lower_body(
+            fc.ref,
+            body.ref,
+            summary.ref,
+            words,
+            logical(decl),
+            physical(decl),
+            open.as_slice(),
+            .carried = carriers.as_slice(),
+        )
+            .unwrap();
+    std.panic.assert_eq(dynamic.env_params.len(), 1usize);
+    let local = IirInstView<.unit = dynamic.ref> { id: dynamic.root.unwrap() }
+    let .local(slot) = local else { std.panic.panic("missing carrier"); }
+    std.panic.assert_eq(slot, dynamic.env_params.get(0usize).unwrap().local);
+
+    let bad =
+        lower_body(fc.ref, body.ref, summary.ref, words, logical(decl), physical(decl), open.as_slice());
+    std.panic.assert(bad matches error IirVerifyErr.DanglingRuntimeEnv);
+}
