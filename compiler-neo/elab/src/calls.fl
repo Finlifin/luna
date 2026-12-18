@@ -433,6 +433,50 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         updated
     }
 
+    -- A default method can name an associated error of Self even if
+    -- its chosen implementation supplies no method body. Resolve the
+    -- projection with the caller's evidence after receiver substitution.
+    fn normalize_call_errors(*self, result: TypeRef) -> !ElabErr TypeRef {
+        let pool = fc.pool;
+        return result while pool.tag_of(result.core) != RawTermTag.error_qualified;
+        let count = pool.extra_slice(result.core).len_usize();
+        var projected = false;
+        for i in 2usize..count {
+            if pool.tag_of(self.signature_term(result.core, i)!) == RawTermTag.associated_type {
+                projected = true;
+                break;
+            }
+        }
+        return result while not projected;
+
+        var scope = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
+        var inputs = Vec<TypeRef>.new();
+        var slots = Vec<TermId>.new();
+        inputs.push(self.component(result, self.signature_term(result.core, 0usize)!));
+        for i in 2usize..count {
+            let member = self.component(result, self.signature_term(result.core, i)!);
+            let actual = if pool.tag_of(member.core) == RawTermTag.associated_type {
+                infra_methods.resolve_projection_ref(scope.ref, self.unit.*, member, self.phase())!
+            } else {
+                member
+            }
+            slots.push(pool.try_bound(0u32, inputs.len().as(u32), 0u32).unwrap());
+            inputs.push(actual);
+        }
+
+        -- Merge independently numbered environments, then sort and
+        -- deduplicate the concrete error labels rather than their slots.
+        let success = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+        let row_shape = pool.error_result(success, slots.as_slice());
+        let merged = pool.subst_term(row_shape, inputs.as_slice());
+        var errors = Vec<TermId>.new();
+        for i in 2usize..count {
+            errors.push(self.signature_term(merged.core, i)!);
+        }
+        let core = pool.error_result(self.signature_term(merged.core, 0usize)!, errors.as_slice());
+        self.component(merged, core)
+    }
+
     fn reduce_type_call(*self, value: TypeRef) -> !ElabErr TypeRef {
         return value while value.has_runtime_env();
         let reduced? = self.type_calls(value.core, 0u32, false)! else { return value; }
@@ -945,7 +989,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             return error ElabErr.UnresolvedMandatoryObligation;
         }
 
-        let out = self.reduce_type_call(applied)!;
+        let out = self.normalize_call_errors(self.reduce_type_call(applied)!)!;
         if target_decl.is_some() and invoke.witness.is_none() {
             let decl = target_decl.unwrap();
 
@@ -1186,4 +1230,19 @@ test closed_type_calls_reduce_after_inference_and_before_argument_checks {
         "accept(k:Symbol,v:Family(u32,k)) -> bool; pure comptime fn relay() -> bool { accept(.code, "
         "true) }";
     std.panic.assert(expr_tests.program(invalid, code.ref).is_err());
+}
+
+test default_method_propagates_its_implementations_associated_error {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "enum ReadErr { Bad, } enum OtherErr { Failed, } "
+                "trait Read { assoc Err:Type; fn take(*self) -> ![Err, OtherErr] u32 { 1u32 } } "
+                "struct File {} impl Read for File { assoc Err:Type = ReadErr; } "
+                "fn run() -> ![ReadErr, OtherErr] u32 { var f = File {} f.as(Read).take()! }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.error_propagate));
 }
