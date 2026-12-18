@@ -307,7 +307,9 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
     fn block(*self, n: HirNode, tag: HirExprTag, want: ?TypeRef) -> !ElabErr ExprId {
         let evidence = self.unit.*.ptc.checkpoint();
+        let fragments = self.fragments.len();
         let result = self.block_body(n, tag, want);
+        self.fragments.truncate(fragments);
         self.unit.*.ptc.rollback(evidence);
         result
     }
@@ -442,6 +444,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         -- representations. Only ordinary data needs VM materialization.
         let body = self.unit.*.body.body;
         let view = luna_body_ir.BodyExprView<.body = body> { id: value }
+        return value while fc.pool.tag_of(self.value_type(value).core) == RawTermTag.contextual_code;
         return value while view matches .constant(.type_value(_) or .function(_)) or .quote_op(_);
         self.fold_call(self.node(id), value, mark)
     }
@@ -476,6 +479,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             null
         }
 
+        let mark = self.unit.*.body.checkpoint();
         let value = self.binding_value(self.child(n, end - 1usize)!, required, tag)!;
 
         -- A call's result carries paths in the callee's namespace. The
@@ -494,6 +498,14 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
         if kind == .binding {
             let name? = binder.name else { return error ElabErr.InvalidPattern; }
+            if
+                tag == .const_stmt
+                    and self.phase() == .runtime_phase
+                    and fc.pool.tag_of(t.core) == RawTermTag.contextual_code
+                    and not self.checking_inline.*
+            {
+                return self.bind_fragment(n, name, t, value, mark);
+            }
             let idx = self.declare(name, t, tag == .var_stmt, tag == .const_stmt)!;
 
             return self.emit(n, RawOp.let_op, pack2(idx.raw_u32(), value.raw_u32()), void_ty);

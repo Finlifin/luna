@@ -396,6 +396,11 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let local = self.unit.*.body.local_read(slot, .span = n.span)! {
             _ => return error ElabErr.InvalidExpression,
         }
+        self.splice_packet(n, local, ports)
+    }
+
+    fn splice_packet(*self, n: HirNode, code: ExprId, ports: Slice<CodePort>) -> !ElabErr ExprId {
+        let t = self.value_type(code);
         var words = Vec<BodyOperand>.new();
         words.push(.word(ports.len().as(u32)));
         for i in 0usize..ports.len() {
@@ -403,7 +408,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             words.push(.local(ports[i].local.*));
         }
         let result = self.runtime_port(self.signature_term(t.core, 0usize)!)!;
-        self.packet(n, RawOp.splice_expr, .expr(local), words.as_slice(), result)
+        self.packet(n, RawOp.splice_expr, .expr(code), words.as_slice(), result)
     }
 
     fn splice_code(*self, n: HirNode) -> !ElabErr ExprId {
@@ -449,6 +454,32 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
         if self.quote_scope.*.is_some() {
             return self.capture_splice(n, code, actuals.as_slice());
+        }
+
+        -- The observation pass checks the same port contract, including
+        -- arguments on untaken paths, without invoking their generators.
+        if self.checking_inline.* {
+            return self.splice_packet(n, code, actuals.as_slice());
+        }
+        let body = self.unit.*.body.body;
+        let view = luna_body_ir.BodyExprView<.body = body> { id: code }
+        if view is .local_read(slot) do {
+            for i in 0usize..self.fragments.len() {
+                let item = self.fragments.get_ref(i).unwrap();
+                continue while item.local.* != slot;
+                return error ElabErr.TypeMismatch while item.proof.ty.* != t.core;
+                self.unit.*.body.rollback(mark);
+                let frozen = self.fragments.get_ref(i).unwrap();
+                return expr_stage
+                    .copy_fragment(
+                        fc,
+                        self.unit.*.body,
+                        n.span,
+                        frozen.proof,
+                        actuals.as_slice(),
+                        frozen.body,
+                    );
+            }
         }
         let proof = self.generator(code)!;
         self.unit.*.body.rollback(mark);
@@ -679,4 +710,30 @@ test quoted_type_aliases_retain_method_evidence_and_named_arguments {
     let forbidden = expr_tests.program("fn run(x:u32) -> u32 { const c: <|-u32> = '(x); ~<c> }", code.ref);
     std.panic.assert(forbidden.is_err());
     std.panic.assert_eq(code, diag_codes.E4005.number);
+}
+
+test block_local_code_rebinds_each_splice_and_discards_generator_rows {
+    var diag = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "fn run(a:u32,b:u32) -> u32 { inline if true { "
+                "const code: <x:u32 |- u32> = do { let first: <y:u32 |- u32> = '(y + 1u32); "
+                "'(~[y = x]<first> + 1u32) }; ~[x = a]<code> + ~[x = b]<code> } else { 0u32 } }",
+                diag.ref,
+            )
+            .unwrap();
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.quote_expr));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.splice_expr));
+    std.panic.assert_eq(body.locals_slice().len(), 3usize);
+
+    let invalid =
+        expr_tests
+            .program(
+                "fn run(x:bool) -> u32 { inline if true { 42u32 } else { "
+                "const code: <x:u32 |- u32> = '(x); ~[x=x]<code> } }",
+                diag.ref,
+            );
+    std.panic.assert(invalid.is_err());
+    std.panic.assert_eq(diag, diag_codes.E2202.number);
 }

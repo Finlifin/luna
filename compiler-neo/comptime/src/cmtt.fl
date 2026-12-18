@@ -61,6 +61,39 @@ impl SplicePlan {
 }
 
 impl CodeWitness {
+    -- After expression substitution the fragment owns fresh locals and
+    -- contains the captured constants. Only the declared runtime ports
+    -- survive. Keep their original names and check every relocated type.
+    pub fn relocated(*self, body: *BodyIr<>, ports: Vec<CodePort>) -> !ComptimeErr CodeWitness {
+        let root? = body.root.* else { return error ComptimeErr.InvalidQuote; }
+        return error ComptimeErr.InvalidQuote while self.is_pattern.*
+            or body.ty_of(root) != TypeRef.pure_core(self.result.*)
+            or ports.len() != self.ports.len();
+        for i in 0usize..ports.len() {
+            let before = self.ports.get(i).unwrap();
+            let after = ports.get(i).unwrap();
+            let slot? = body.locals_slice().get(after.local.index()) else {
+                return error ComptimeErr.InvalidQuote;
+            }
+            return error ComptimeErr.InvalidQuote while before.name != after.name
+                or before.ty != after.ty
+                or slot.ty != after.ty
+                or after.local.index() != i;
+        }
+        CodeWitness {
+            owner: body.owner.*,
+            root: root.raw_u32(),
+            is_pattern: false,
+            ty: self.ty.*,
+            result: self.result.*,
+            ports: ports,
+            local_count: body.locals_slice().len(),
+            snapshots: Vec<Snapshot>.new(),
+            splice_slot: null,
+            nested: Vec<CodeWitness>.new(),
+        }
+    }
+
     pub fn snapshot(*self, slot: LocalIdx, ty: TypeRef) -> !ComptimeErr ?TermId {
         for i in 0usize..self.snapshots.len() {
             let entry = self.snapshots.get(i).unwrap();
