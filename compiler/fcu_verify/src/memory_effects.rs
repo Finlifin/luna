@@ -8639,19 +8639,21 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         {
                             continue;
                         }
-                        // Issue 0128: passing a mutable pointer/view parameter (`Param(p)`) whose
-                        // pointee may own a `Drop` resource or `enum` (`*Vec<i32>`, `*Box<T>`,
-                        // generic `*T`) to an impure opaque closure parameter (`fn run(v: *Vec<i32>,
-                        // f: %c fn(*Vec<i32>)) { f(v); }`) may reallocate or kill `v`'s backing
-                        // buffer; record `FootprintKind::Kill(INTERIOR_SUBVIEW_FIELD)` in `run`'s
-                        // `FnVerificationSummary` (`E7302`), while plain scalar pointers (`*u8`)
-                        // only record `FootprintKind::Write`!
+                        // An opaque call may replace owned storage (#0128). Preserve the
+                        // direct inline argument path in the exported footprint, just as
+                        // for a known callee. Loaded targets can alias sibling fields.
                         if arg_may_own_interior_buffer {
+                            let target =
+                                if adep.loaded_ptr || adep.field_aliased || adep.indirect_deref {
+                                    INTERIOR_SUBVIEW_FIELD
+                                } else {
+                                    adep.field.with_interior()
+                                };
                             self.record_access_for_dep_with_field(
                                 state,
                                 adep,
                                 FootprintKind::Kill,
-                                INTERIOR_SUBVIEW_FIELD,
+                                target,
                                 call_expr,
                                 None,
                             );

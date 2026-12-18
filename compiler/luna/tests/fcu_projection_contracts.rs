@@ -559,3 +559,57 @@ where
         &["[E7301]", "read(alloc.drops)", "write(alloc.drops)"],
     );
 }
+
+#[test]
+fn opaque_call_kills_follow_direct_inline_arguments() {
+    let dir = TempDir::new("callback-projection");
+    let sysroot = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library");
+    let source = r#"use std.prelude.*;
+struct Pane { lines: Vec<i32>, other: Vec<i32> }
+struct Editor { pane: Pane, extra: Vec<i32> }
+pub fn dispatch(state: *Editor, change: fn(*Vec<i32>))
+where
+    outcomes modify(state) and kill(state.pane.lines.buffer()) and modify(.heap) and kill(.heap) and system(),
+{
+    change(state.pane.lines);
+}
+"#;
+    let stale = r#"
+fn stale(state: *Editor, change: fn(*Vec<i32>)) -> usize {
+    let before = state.pane.lines.as_slice();
+    dispatch(state, change);
+    before.len()
+}
+"#;
+    let loaded = r#"use std.prelude.*;
+struct Proxy { link: *Vec<i32>, data: Vec<i32> }
+pub fn dispatch(s: *Proxy, change: fn(*Vec<i32>))
+where
+    outcomes modify(s) and kill(s.data.buffer()) and modify(.heap) and kill(.heap) and system(),
+{
+    change(s.link.*);
+}
+"#;
+    for (name, input, expected) in [
+        ("direct", source.to_owned(), None),
+        ("loaded", loaded.to_owned(), Some("kill(s.buffer())")),
+        (
+            "sibling",
+            source.replace("kill(state.pane.lines", "kill(state.pane.other"),
+            Some("E7301"),
+        ),
+        ("stale", format!("{source}{stale}"), Some("E7302")),
+    ] {
+        let path = dir.join(format!("{name}.fl"));
+        fs::write(&path, input).unwrap();
+        for _ in 0..2 {
+            let report = check_path_fcu(&path, &sysroot, &dir.join("cache"), 2).unwrap();
+            let diagnostics = report.diagnostics.join("\n");
+            if let Some(code) = expected {
+                assert!(diagnostics.contains(code), "{name}: {diagnostics}");
+            } else {
+                assert_eq!(report.error_count, 0, "{name}: {diagnostics}");
+            }
+        }
+    }
+}
