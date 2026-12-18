@@ -105,6 +105,27 @@ test recursive_effect_propagation_hits_the_round_budget {
     repair(7309u16, slow.as_str(), fast.as_str());
 }
 
+test grouped_effects_keep_distinct_members_and_slots {
+    repair(
+        5102u16,
+        "effect enum A { ask() -> u32, } effect enum B { ask() -> u32, } "
+        "fn report() -> #A u32 { B.ask()# }",
+        "effect enum Report { count() -> u32, message(n:u32), } "
+        "fn report() -> #Report u32 { let count = 2u32; Report.message(count)#; Report.count()# } "
+        "fn run() -> u32 { report()# { Report.count() => 42u32, Report.message(n) => (), } }",
+    );
+    repair(
+        5102u16,
+        "effect enum A { ask() -> u32, other() -> u32, } fn run() -> #A.ask u32 { A.other()# }",
+        "effect enum A { ask() -> u32, other() -> u32, } fn run() -> #A.ask u32 { A.ask()# }",
+    );
+    repair(
+        5101u16,
+        "effect enum Ask where T { get(x:T) -> T, } fn run() -> #Ask<u32> u32 { Ask.get(true)# }",
+        "effect enum Ask where T { get(x:T) -> T, } fn run() -> #Ask<u32> u32 { Ask.get(1u32)# }",
+    );
+}
+
 test specification_calls_preserve_stable_reads_across_a_public_boundary {
     let valid = "pub spec fn inspect(p:*u32) -> u32 { p.* } spec fn observe(p:*u32) -> u32 { inspect(p) }";
     repair(

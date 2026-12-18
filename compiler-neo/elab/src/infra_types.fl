@@ -3,6 +3,7 @@
     while an instantiated quote dependency denotes a runtime origin.
     Only aliases reduce. A function used as a normal-form head never does.
 -}
+use effects as effect_ops;
 use luna_base.{DeclId, FnModifiers, SymId}
 use luna_hir.{HirNode, HirNodeId}
 use luna_pool.{RawTermTag, TermId}
@@ -582,7 +583,8 @@ impl:types Binder {
         let count = list.select(input.hir.node(row).unwrap().children.len_usize(), 1usize);
         return inner while count == 0usize;
         words.push(inner.raw_u32());
-        words.push(count.as(u32));
+        words.push(0u32);
+        var operations = 0u32;
 
         for i in 0usize..count {
             let current = if list { self.child(row, i)! } else { row }
@@ -590,28 +592,36 @@ impl:types Binder {
                 let entry = input.hir.node(current).unwrap();
                 let .expr(value) = entry.element else { return error ElabErr.InvalidType; }
                 let applied = input.hir.expr_tag(value).unwrap() == .nf_call;
-                let leaf = if applied {
-                    input.hir.node(self.child(current, 0usize)!).unwrap()
-                } else {
-                    entry
-                }
-
-                let decl? = reference(
-                    fc,
-                    input,
-                    if applied { self.child(current, 0usize)! } else { current },
-                    leaf.name.unwrap_or(SymId.empty),
-                ) else {
-                    return error ElabErr.UnknownName;
-                }
-
-                words.push(decl.raw_u32());
+                let head = if applied { self.child(current, 0usize)! } else { current }
+                let decl = effect_ops.operation_ref(fc, input, head).ok_or(ElabErr.UnknownName)!;
                 let n = if applied { entry.children.len - 1u32 } else { 0u32 }
-                words.push(n);
-
+                var args = Vec<u32>.new();
                 for j in 0usize..n.as(usize) {
-                    words.push(self.resolve(self.child(current, j + 1usize)!)!.raw_u32());
+                    args.push(self.resolve(self.child(current, j + 1usize)!)!.raw_u32());
                 }
+
+                -- Expand a group in declaration order. The same flattened
+                -- row supplies both request slots and handler coverage.
+                if input.for_decl(decl) is file? do {
+                    let owner = file.owner(decl).ok_or(ElabErr.InvalidDeclaration)!;
+                    if owner.item_tag == .effect_group {
+                        let members = file.hir.node(owner.node).unwrap().children;
+                        for k in 0usize..members.len_usize() {
+                            let node = file.hir.edge(members, k).unwrap();
+                            let .item(item) = file.hir.element(node).unwrap() else { continue; }
+                            continue while file.hir.owner(item).unwrap().item_tag != .effect_def;
+                            words.push(file.decl(item.index()).unwrap().raw_u32());
+                            words.push(n);
+                            words.extend_from_slice(args.as_slice());
+                            operations += 1u32;
+                        }
+                        continue;
+                    }
+                }
+                words.push(decl.raw_u32());
+                words.push(n);
+                words.extend_from_slice(args.as_slice());
+                operations += 1u32;
             } else {
                 let element = self.resolve(current)!;
 
@@ -625,6 +635,8 @@ impl:types Binder {
         }
 
         if effects {
+            return inner while operations == 0u32;
+            words[1usize].* = operations;
             fc.pool.intern(RawTermTag.effect_qualified, 0u32, words.as_slice())
         } else {
             fc.pool.error_result(inner, fields.as_slice())

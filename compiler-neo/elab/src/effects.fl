@@ -25,6 +25,25 @@ struct Operation {
 
 derive Copy, Clone for Operation;
 
+-- An operation group is a namespace. Resolve its member against the
+-- declaring owner, including when the group was imported under an alias.
+fn operation_ref(fc: *Fcu<>, input: UnitInput, head: HirNodeId) -> ?DeclId {
+    let h = input.hir;
+    let node = h.node(head)?;
+    let name = node.name?;
+    if not node.children.is_empty() {
+        let base = h.child(head, 0usize)?;
+        if sigs.reference(fc, input, base, h.node(base)?.name.unwrap_or(SymId.empty)) is group? do {
+            if input.for_decl(group) is scope? do {
+                if scope.owner(group)?.item_tag == .effect_group {
+                    return infra_scopes.child_named(scope, group, name);
+                }
+            }
+        }
+    }
+    sigs.reference(fc, input, head, name)
+}
+
 fn operation_shape(fc: *Fcu<>, input: UnitInput, id: DeclId) -> !ElabErr Tuple<u32, usize, ?usize> {
     let item = input.owner(id).ok_or(ElabErr.InvalidDeclaration)!;
     let node = input.hir.node(item.node).ok_or(ElabErr.InvalidDeclaration)!;
@@ -75,13 +94,23 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let sig? = self.callable(self.signature(id)!) else { return error ElabErr.InvalidType; }
         let (abi, count, continuation) = operation_shape(fc, input, id)!;
         var caller = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
-        var formal = sigs.Binder.open(fc, input, id)!;
+
+        -- Group parameters are bound by the enclosing declaration.
+        -- The operation identity and callable signature stay distinct.
+        var domain = id;
+        if item.lexical_parent is local? do {
+            let parent = input.relocate(local).ok_or(ElabErr.InvalidDeclaration)!;
+            if input.owner(parent).ok_or(ElabErr.InvalidDeclaration)!.item_tag == .effect_group {
+                domain = parent;
+            }
+        }
+        var formal = sigs.Binder.open(fc, input, domain)!;
         var actual = Vec<TypeRef>.new();
         var subst = Vec<TypeRef>.new();
         caller
             .bind_arguments(
                 formal.ref,
-                item.node,
+                formal.owner.node,
                 false,
                 args,
                 Slice<SymId>.empty(),
@@ -105,7 +134,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let specialized = if terms.is_empty() {
             sig
         } else {
-            self.member_signature(sig, id, ty(TermId.ty_void), subst.as_slice())!
+            self.member_signature(sig, domain, ty(TermId.ty_void), subst.as_slice())!
         }
         Operation { id: id, key: key, sig: specialized, abi: abi, count: count, catch_index: continuation }
     }
@@ -220,9 +249,9 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let explicit = self.kind(target) == .nf_call;
         let head = if explicit { self.child(self.node(target), 0usize)! } else { target }
         let name = self.node(head).name.unwrap_or(SymId.empty);
-        return null while self.local(name).is_some();
+        return null while self.kind(head) != .projection and self.local(name).is_some();
 
-        let d? = sigs.reference(fc, self.input.*, head, name) else { return null; }
+        let d? = operation_ref(fc, self.input.*, head) else { return null; }
         let scope? = self.input.*.for_decl(d) else { return null; }
         let owner? = scope.owner(d) else { return null; }
         return null while owner.item_tag != .effect_def;
@@ -270,8 +299,8 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
     fn arm_operation(*self, arm: HirNode) -> !ElabErr DeclId {
         let p = self.node(self.child(arm, 0usize)!);
-        let head = self.node(self.child(p, 0usize)!);
-        sigs.lookup(fc, self.input.*, head.name.ok_or(ElabErr.InvalidPattern)!).ok_or(ElabErr.UnknownName)
+        let head = self.child(p, 0usize)!;
+        operation_ref(fc, self.input.*, head).ok_or(ElabErr.UnknownName)
     }
 
     fn handle_arm(
