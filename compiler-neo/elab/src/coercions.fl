@@ -36,10 +36,49 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         t
     }
 
+    fn pointer_to(*self, target: TypeRef) -> TypeRef {
+        TypeRef.with_env(fc.pool.alloc_term(RawTermTag.POINTER, target.core.raw_u32()), target.env)
+    }
+
+    fn pointee(*self, t: TypeRef) -> ?TypeRef {
+        return null while fc.pool.tag_of(t.core) != RawTermTag.POINTER;
+        self.component(t, TermId.from_raw(fc.pool.data_of(t.core))?)
+    }
+
+    -- Search for an exact target first. Projection alone must preserve
+    -- the pointer, and unresolved goals cannot authorize an implicit move.
+    fn read_target(*self, n: HirNode, e: ExprId, actual: TypeRef, target: TypeRef) -> !ElabErr ?ExprId {
+        var t = actual;
+        var depth = 0usize;
+        while t != target {
+            let next? = self.pointee(t) else { return null; }
+            t = next;
+            depth += 1usize;
+            return error ElabErr.BudgetExhausted while depth > 128usize;
+        }
+        let unit = self.unit.*;
+        let traits = luna_resolution.classify_resource_traits(self.pt.*, target, unit.overlay, unit.inf, unit.ptc)! {
+            _ => return error ElabErr.TypeMismatch,
+        }
+        return error ElabErr.TypeMismatch while not traits.is_copy;
+        var read = e;
+        t = actual;
+        for _ in 0usize..depth {
+            t = self.pointee(t).unwrap();
+            read = self.emit(n, RawOp.READ_PTR, read.raw_u32().as(u64), t);
+        }
+        read
+    }
+
     fn coerce(*self, n: HirNode, e: ExprId, expected: TypeRef) -> !ElabErr ExprId {
         let target = self.value_operand(expected).ok_or(ElabErr.InvalidType)!;
         let actual = self.value_operand(self.value_type(e)).ok_or(ElabErr.InvalidType)!;
         return e while actual == target or actual.core == TermId.TY_NORETURN;
+        if fc.pool.tag_of(actual.core) == RawTermTag.POINTER and self.phase() == .runtime_phase {
+            if self.read_target(n, e, actual, target)! is value? do {
+                return value;
+            }
+        }
         let head = fc.pool.tag_of(target.core);
         if head == RawTermTag.OPTIONAL or head == RawTermTag.ERROR_QUALIFIED {
             let child? = self.operand_type(target) else { return error ElabErr.InvalidType; }

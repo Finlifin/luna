@@ -86,6 +86,11 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
             return self.constructor(n, item, name, null);
         }
+        if self.pointee(t) is object? do {
+            let field = self.field(object, name)!;
+            let op = if field.decl.is_some() { RawOp.PTR_FIELD } else { RawOp.PTR_ANON_FIELD }
+            return self.emit(n, op, pack2(base.raw_u32(), field.index.as(u32)), self.pointer_to(field.t));
+        }
         let field = self.field(t, name)!;
         let op = if field.decl.is_some() { RawOp.FIELD } else { RawOp.ANON_FIELD }
         self.emit(n, op, pack2(base.raw_u32(), field.index.as(u32)), field.t)
@@ -240,16 +245,19 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             steps.push(field);
             return (root, field.t);
         }
-        self.writable_local(id)
+        self.writable_local(id, .part = true)
     }
 
-    fn writable_local(*self, id: HirNodeId) -> !ElabErr Tuple<LocalIdx, TypeRef> {
+    fn writable_local(*self, id: HirNodeId, .part: bool = false) -> !ElabErr Tuple<LocalIdx, TypeRef> {
         let node = self.node(id);
         let is_self = self.kind(id) == .self_value;
         let name = if is_self { fc.strings.lookup("self").ok_or(ElabErr.InvalidDeclaration)! } else { node.name.ok_or(ElabErr.InvalidExpression)! }
         let root? = self.local(name) else { return error ElabErr.UnknownName; }
         let meta = self.unit.*.body.body.locals_slice()[root.index()].*;
-        if not meta.is_mutable {
+
+        -- A let binding forbids rebinding. Object and access contracts
+        -- still decide writes to a field of a runtime local.
+        if not meta.is_mutable and not (part and not meta.is_param and not meta.is_comptime and self.phase() == .runtime_phase) {
             let owner = self.input.*.owner(self.source_owner()).ok_or(ElabErr.InvalidDeclaration)!;
             return error ElabErr.InvalidExpression while not is_self or not owner.modifiers.is_comptime;
         }

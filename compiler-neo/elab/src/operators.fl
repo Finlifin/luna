@@ -1,4 +1,3 @@
-use expr_values.Field;
 use exprs.{Expressions, ty}
 use literals.{int_info, is_float}
 use luna_body_ir.{BodyOperand, ExprId, RawOp, pack2, pack_sub}
@@ -96,12 +95,10 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             let value = self.check(a, null)!;
             let source = self.value_type(value);
             if tag == .refer {
-                let ptr = fc.pool.alloc_term(RawTermTag.POINTER, source.core.raw_u32());
-                return self.emit(n, RawOp.ADDRESS_OF, value.raw_u32().as(u64), TypeRef.with_env(ptr, source.env));
+                return self.emit(n, RawOp.ADDRESS_OF, value.raw_u32().as(u64), self.pointer_to(source));
             }
-            return error ElabErr.TypeMismatch while fc.pool.tag_of(source.core) != RawTermTag.POINTER;
-            let child = TermId.from_raw(fc.pool.data_of(source.core)).unwrap();
-            return self.emit(n, RawOp.READ_PTR, value.raw_u32().as(u64), TypeRef.with_env(child, source.env));
+            let child = self.pointee(source).ok_or(ElabErr.TypeMismatch)!;
+            return self.emit(n, RawOp.READ_PTR, value.raw_u32().as(u64), child);
         }
         let negative = fc.strings.get(n.token.unwrap_or(SymId.EMPTY)) == "-";
         if negative and (self.kind(a) == .lit or self.kind(a) == .lit_conv) {
@@ -121,9 +118,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     fn assign_index(*self, n: HirNode, tag: HirExprTag) -> !ElabErr ExprId {
         let place = self.node(self.child(n, 0usize)!);
         return error ElabErr.InvalidCall while place.children.len != 2u32;
-        var path = Vec<Field>.new();
-        let (slot, t) = self.place_root(self.child(place, 0usize)!, path.ref)!;
-        return error ElabErr.Unsupported while not path.is_empty();
+        let (slot, t) = self.writable_local(self.child(place, 0usize)!)!;
         let shape = self.shape(t)!;
         let item = shape.element.ok_or(ElabErr.InvalidType)!;
         var at = self.check(self.child(place, 1usize)!, ty(TermId.TY_USIZE))!;
@@ -148,14 +143,57 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         self.finish_steps(n, steps.as_slice(), store)
     }
 
-    fn assign(*self, n: HirNode, tag: HirExprTag) -> !ElabErr ExprId {
-        if self.kind(self.child(n, 0usize)!) == .index_expr {
-            return self.assign_index(n, tag);
+    -- Preserve local field paths for ownership analysis. A dereference or
+    -- a mixed field/index path needs the address of the original storage.
+    -- Compound operators evaluate that address only once, before the RHS.
+    fn assign_address(*self, n: HirNode, tag: HirExprTag) -> !ElabErr ExprId {
+        let id = self.child(n, 0usize)!;
+        let place = self.node(id);
+        var address = if self.kind(id) == .deref {
+            self.check(self.child(place, 0usize)!, null)!
+        } else {
+            let item = self.check(id, null)!;
+            let op = self.unit.*.body.body.op_of(item);
+            return error ElabErr.InvalidExpression while op != RawOp.FIELD and op != RawOp.ANON_FIELD and op != RawOp.INDEX;
+            self.emit(place, RawOp.ADDRESS_OF, item.raw_u32().as(u64), self.pointer_to(self.value_type(item)))
         }
-        if self.kind(self.child(n, 0usize)!) == .projection {
+        let target = self.pointee(self.value_type(address)).ok_or(ElabErr.TypeMismatch)!;
+        var steps = Vec<ExprId>.new();
+        var prior: ?ExprId = null;
+        if tag == .assign_op {
+            address = self.materialize(place, address)!.append(steps.ref);
+            prior = self.emit(place, RawOp.READ_PTR, address.raw_u32().as(u64), target);
+        }
+        var value = self.check(self.child(n, 1usize)!, target)!;
+        if prior is read? do {
+            value = self.apply_binary(n, read, value)!;
+        }
+        let store = self.emit(n, RawOp.WRITE_PTR, pack2(address.raw_u32(), value.raw_u32()), ty(TermId.TY_VOID));
+        self.finish_steps(n, steps.as_slice(), store)
+    }
+
+    fn assign(*self, n: HirNode, tag: HirExprTag) -> !ElabErr ExprId {
+        let id = self.child(n, 0usize)!;
+        var root = id;
+        var indexed = false;
+        while self.kind(root) matches .index_expr or .projection {
+            self.unit.*.budgets.spend(1u64)!;
+            indexed = indexed or self.kind(root) == .index_expr;
+            root = self.child(self.node(root), 0usize)!;
+        }
+        if self.kind(root) == .deref {
+            return self.assign_address(n, tag);
+        }
+        if indexed {
+            if self.child(self.node(id), 0usize)! == root {
+                return self.assign_index(n, tag);
+            }
+            let _ = self.writable_local(root)!;
+            return self.assign_address(n, tag);
+        }
+        if self.kind(id) == .projection {
             return self.assign_place(n, tag);
         }
-        let id = self.child(n, 0usize)!;
         let (local, target) = self.writable_local(id)!;
         let capture = self.capture(local);
         var value = self.check(self.child(n, 1usize)!, target)!;

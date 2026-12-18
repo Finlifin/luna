@@ -803,3 +803,43 @@ test every_trait_in_a_positive_bound_is_required_and_assumed {
             .unwrap();
     std.panic.assert(contains(valid.ref, RawOp.CALL_SIMPLE));
 }
+
+test projected_pointer_writes_and_target_directed_reads {
+    var code = 0u16;
+    let b =
+        program(
+            "struct Cell { count:u32, } fn run(p:*Cell) -> u32 { let first = p.count; first.* = 0u32; p.count.* += 2u32; p.*.count = 4u32; let n: u32 = p.count; n }",
+            code.ref,
+        )
+            .unwrap();
+    std.panic.assert(contains(b.ref, RawOp.PTR_FIELD));
+    std.panic.assert(contains(b.ref, RawOp.WRITE_PTR));
+    std.panic.assert(contains(b.ref, RawOp.READ_PTR));
+    let a = program("fn run() -> u32 { let x = { n: 3u32 }; let p = x.ref; p.n.* = 2u32; p.n }", code.ref).unwrap();
+    std.panic.assert(contains(a.ref, RawOp.PTR_ANON_FIELD));
+    let bad = program("struct Token { a:u32, } fn run(p:*Token) -> Token { p }", code.ref);
+    std.panic.assert(bad matches error ElabErr.TypeMismatch);
+    let invalid = program("fn run(n:u32) { n.* = 1u32; }", code.ref);
+    std.panic.assert(invalid matches error ElabErr.TypeMismatch);
+}
+
+test projected_index_assignment_materializes_the_address_once {
+    var code = 0u16;
+    let b =
+        program(
+            "pub const Array: pure comptime fn<T: Type, N: usize> -> Type = .Array'builtin; struct Pair { a:Array<u32, 2>, } fn at() -> usize { 1usize } fn run(p:*Pair) { p.*.a[at()] += 7u32; }",
+            code.ref,
+            .builtin_protocols = true,
+        )
+            .unwrap();
+    std.panic.assert(contains(b.ref, RawOp.ADDRESS_OF));
+    std.panic.assert(contains(b.ref, RawOp.LET));
+    std.panic.assert(contains(b.ref, RawOp.WRITE_PTR));
+    var calls = 0usize;
+    for i in 0usize..b.ops_slice().len() {
+        if b.ops_slice()[i].* == RawOp.CALL_SIMPLE {
+            calls += 1usize;
+        }
+    }
+    std.panic.assert_eq(calls, 1usize);
+}
