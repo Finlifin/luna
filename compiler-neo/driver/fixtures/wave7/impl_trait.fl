@@ -1,0 +1,23 @@
+trait Read {
+    fn get(*self) -> u32;
+}
+
+struct Holder where quote a: lift *u32 {
+    n: u32,
+}
+
+fn relay() -> u32 where quote a: lift *u32 {
+    a.*
+}
+
+impl Read for Holder<a> where quote a: lift *u32 {
+    fn get(*self) -> u32 {
+        relay<a>()
+    }
+}
+
+pub fn main() -> u32 {
+    var x = 42u32;
+    let h = Holder<x.ref> { n: 1u32 }
+    h.as(Read).get()
+}

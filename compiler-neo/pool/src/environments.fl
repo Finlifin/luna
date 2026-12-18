@@ -5,7 +5,7 @@
 -}
 use luna_base.{ExtraSlice, StableHasher}
 use pool.SemanticPool;
-use runtime_env.{RuntimeAtom, RuntimeAtomKind}
+use runtime_env.RuntimeAtom;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 use term_ids.{RuntimeEnvId, TermId}
@@ -99,11 +99,7 @@ impl:environments SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         var result = Vec<RuntimeAtom, .A = A, .allocator = alloc>.try_with_capacity(n)!;
         for i in 0usize..n {
             let a = self.env_atom(sigma, i).unwrap();
-            let x = if a.kind == RuntimeAtomKind.bound_var and a.payload_b == 0u32 {
-                self.env_atom(theta, a.payload_a.as(usize)).unwrap_or(a)
-            } else {
-                a
-            }
+            let x = if a.pending() { self.env_atom(theta, a.payload_a.as(usize)).unwrap_or(a) } else { a }
             result.try_push(x)!;
         }
         self.try_intern_env(result.as_slice())

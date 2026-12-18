@@ -36,6 +36,19 @@ impl Send for RuntimeAtom {}
 impl Sync for RuntimeAtom {}
 
 impl RuntimeAtom {
+    -- Frame zero in an environment is reserved for the holes filled by
+    -- compose_env. An enclosing runtime binder is one frame farther out.
+    pub pure fn inherited(level: u32, index: u32) -> Self {
+        Self { kind: .bound_var, payload_a: index, payload_b: level + 1u32 }
+    }
+
+    pub pure fn pending(self) -> bool = self.kind == .bound_var and self.payload_b == 0u32;
+
+    pub pure fn inherited_slot(self) -> ?u32 {
+        return null while self.kind != .bound_var or self.payload_b == 0u32;
+        self.payload_a
+    }
+
     pub pure fn global(id: GlobalRuntimeId) -> Self {
         Self { kind: .global_singleton, payload_a: id.raw_u32(), payload_b: 0u32 }
     }

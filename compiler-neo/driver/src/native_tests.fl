@@ -390,3 +390,11 @@ test default_methods_specialize_the_receiver_apart_from_trait_parameters {
     native("default_receiver.fl", 42i32, .fixtures = dir);
     native("default_wrapper.fl", 42i32, .fixtures = dir);
 }
+
+test impl_quote_captures_preserve_aliases_and_global_identities {
+    let dir = "compiler-neo/driver/fixtures/wave7";
+    native("impl_mixed.fl", 42i32, .fixtures = dir);
+    native("impl_trait.fl", 42i32, .fixtures = dir);
+    native("impl_any.fl", 42i32, .fixtures = dir);
+    native("impl_method.fl", 42i32, .fixtures = dir);
+}

@@ -45,6 +45,9 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
 
         if tag == RawTermTag.hole and data / 65_536u32 == 2u32 {
             let a? = pool.env_atom(ty.env, data'bitvec[0..16].as(usize)) else { return id; }
+            if a.inherited_slot() is index? do {
+                return pool.try_bound(a.payload_b - 1u32, index, 2u32);
+            }
             return self.atom(pool, a);
         }
 

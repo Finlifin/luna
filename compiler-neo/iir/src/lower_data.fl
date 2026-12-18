@@ -44,6 +44,22 @@ impl:values Lower {
 
         if local.is_env_param {
             let a = self.local_carrier(slot)!;
+            if f.ty.term() == TermId.ty_any and a.kind == .rigid_param {
+                let entry =
+                    self
+                        .out
+                        .*
+                        .env_params
+                        .get(a.payload_b.as(usize))
+                        .ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
+                var actual = f;
+                actual.ty =
+                    luna_pool
+                        .TypeId
+                        .from_term(self.fc.*.pool, entry.ty)
+                        .ok_or(IirVerifyErr.MalformedTypeRef)!;
+                return self.read_carrier(actual, a);
+            }
             return self.read_carrier(f, a);
         }
         self.push(f, RawIirOp.local, slot.raw_u32().as(u64))

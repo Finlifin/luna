@@ -53,7 +53,14 @@ impl:types Lower {
         var atoms = Vec<RuntimeAtom>.new();
         for i in 0usize..pool.env_len(env) {
             let a = pool.env_atom(env, i).unwrap();
-            if a.kind == .rigid_param and a.payload_a == self.body.*.owner.*.raw_u32() {
+            if a.inherited_slot() is index? do {
+                atoms
+                    .push(
+                        discovery
+                            .inherited_origin(pool, self.args.*, index)
+                            .ok_or(IirVerifyErr.DanglingRuntimeEnv)!,
+                    );
+            } else if a.kind == .rigid_param and a.payload_a == self.body.*.owner.*.raw_u32() {
                 atoms.push(self.remap.get(a.payload_b.as(usize)).ok_or(IirVerifyErr.DanglingRuntimeEnv)!);
             } else {
                 atoms.push(a);
@@ -241,7 +248,13 @@ impl:types Lower {
 
             -- Keep slot numbering shared with BodyIr, but do not send
             -- definition-time types to target layout or stack allocation.
-            let storage = if local.is_comptime { TypeRef.pure_core(TermId.ty_void) } else { ty }
+            let storage = if local.is_comptime or (local.is_env_param and ty.core == TermId.ty_any) {
+                -- The source slot names an identity. Only its remapped,
+                -- concretely typed carrier has physical storage.
+                TypeRef.pure_core(TermId.ty_void)
+            } else {
+                ty
+            }
             self.out.*.locals.push(storage);
             continue while not local.is_param or local.is_env_param;
 

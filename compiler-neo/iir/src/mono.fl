@@ -204,7 +204,7 @@ pub struct MonoQueue where quote fc: *Fcu {
     args: Vec<TypeRef> = Vec<TypeRef>.new(),
     slots: Vec<TermId> = Vec<TermId>.new(),
     lists: HashMap<Digest128, ExtraSlice> = HashMap<Digest128, ExtraSlice>.new(),
-    shapes: HashMap<RuntimeEnvId, RuntimeEnvShapeId> = HashMap<RuntimeEnvId, RuntimeEnvShapeId>.new(),
+    shapes: HashMap<Digest128, RuntimeEnvShapeId> = HashMap<Digest128, RuntimeEnvShapeId>.new(),
     seen: HashMap<MonoKey, usize> = HashMap<MonoKey, usize>.new(),
     limit: usize,
 }
@@ -265,14 +265,24 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         span
     }
 
-    fn shape_id(*self, env: RuntimeEnvId) -> !MonoErr RuntimeEnvShapeId {
+    fn shape_id(*self, env: RuntimeEnvId, carriers: Slice<TermId>) -> !MonoErr RuntimeEnvShapeId {
         return RuntimeEnvShapeId.empty while env.is_empty();
-        if self.shapes.get(env) is existing? do {
+
+        -- Two instantiations of a lifted Any can have the same alias
+        -- partition but distinct carrier types. Keep logical keys apart
+        -- even if the backend can share their pointer representation.
+        var hash = Blake3Hasher.new();
+        hash.write_u32(env.raw_u32());
+        for i in 0usize..carriers.len() {
+            hash.write_u32(carriers[i].raw_u32());
+        }
+        let key = hash.finish_128();
+        if self.shapes.get(key) is existing? do {
             return existing;
         }
         let id =
             RuntimeEnvShapeId.new(self.shapes.len().as(u32) + 1u32).ok_or(MonoErr.InstanceBudgetExceeded)!;
-        let _ = self.shapes.insert(env, id);
+        let _ = self.shapes.insert(key, id);
         id
     }
 
@@ -365,28 +375,47 @@ impl MonoQueue<fc> where quote fc: *Fcu {
             shape.physical.push(carrier);
         }
 
-        let carried =
-            ExtraSlice
-                .new(self.slots.len().as(u32), shape.physical.len().as(u32))
-                .ok_or(MonoErr.InstanceBudgetExceeded)!;
         let params = body.env_params_slice();
         var atoms = Vec<RuntimeAtom>.new();
 
+        var supplied = 0usize;
         for i in 0usize..params.len() {
             let param = TypeRef.pure_core(params[i].ty.*);
             carriers
                 .push(fc.pool.try_instantiate(param, args.as_slice(), .receiver = binding).unwrap().core);
-            atoms.push(RuntimeAtom { kind: .rigid_param, payload_a: decl.raw_u32(), payload_b: i.as(u32) });
+            if env.is_empty() {
+                atoms
+                    .push(
+                        RuntimeAtom { kind: .rigid_param, payload_a: decl.raw_u32(), payload_b: i.as(u32) },
+                    );
+            } else {
+                atoms.push(fc.pool.env_atom(env, supplied).ok_or(MonoErr.DanglingEnvironment)!);
+            }
+            supplied += 1usize;
         }
 
-        let actual = if env.is_empty() { fc.pool.intern_env(atoms.as_slice()) } else { env }
-        return error MonoErr.DanglingEnvironment while fc.pool.env_len(actual) != params.len();
+        return error MonoErr.DanglingEnvironment while not env.is_empty()
+            and supplied != fc.pool.env_len(env);
+        for i in 0usize..carriers.len() {
+            continue while carriers.get(i) != TermId.ty_any;
+            let atom = atoms.get(i).unwrap();
+            continue while atom.kind == .global_singleton;
+            let source = caller.ok_or(MonoErr.DanglingEnvironment)!;
+            let ty = self.carrier(source, parent, atom)!;
+            return error MonoErr.InvalidArgument while ty == TermId.ty_any;
+            let _ = carriers.set(i, ty);
+        }
+        let actual = fc.pool.intern_env(atoms.as_slice());
         let runtime = shape.normalize<fc>(actual, carriers.as_slice())!;
+        let carried =
+            ExtraSlice
+                .new(self.slots.len().as(u32), shape.physical.len().as(u32))
+                .ok_or(MonoErr.InstanceBudgetExceeded)!;
         let key = MonoKey {
             decl: decl,
             receiver: normalized,
             type_args: self.intern_list(args.as_slice())!,
-            env_shape: self.shape_id(runtime)!,
+            env_shape: self.shape_id(runtime, shape.physical.as_slice())!,
         }
 
         if self.seen.get(key) is i? do {

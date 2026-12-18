@@ -278,7 +278,7 @@ impl:calls Lower {
         let begin = call.arguments.start_usize();
         let callee = BodyExprView<.body = body> { id: self.edge(begin)! }
         let .call(
-            .method { member, iface, subject, interface_arguments: _, method_arguments: _ },
+            .method { member, iface, subject, interface_arguments, method_arguments: _ },
         ) = callee else {
             return error IirVerifyErr.UnresolvedMetaOrEvidence;
         }
@@ -289,22 +289,31 @@ impl:calls Lower {
         let args = call.actuals().ok_or(IirVerifyErr.UnresolvedMetaOrEvidence)!;
         let count = args.len / call.indexed.select(2u32, 1u32);
         var delivered = Vec<ExprId>.new();
-        let runtime = if call.runtime.is_empty() and call.environments.is_empty() {
-            self.renamed(subject.env)!
-        } else {
-            self
-                .runtime_arguments(
-                    f,
-                    call.environments,
-                    call.runtime,
-                    Slice<luna_pool.RuntimeAtom>.empty(),
-                    delivered.ref,
-                )!
+
+        -- Mirror discovery order. The default method receives the
+        -- interface arguments followed by its open Self dependencies.
+        let inherited = discovery.default_body(self.fc.*, iface, member)! {
+            _ => return error IirVerifyErr.UnresolvedMetaOrEvidence,
         }
+        let types = if inherited { interface_arguments } else { w.impl_subst }
+        let instance = luna_body_ir.InstanceArgs { types: types, runtime: subject.env }
+        var carried = self.carried_atoms(instance)!;
+        if inherited {
+            let value = self.specialize(subject)!;
+            let pool = self.fc.*.pool;
+            for i in 0usize..pool.env_len(value.env) {
+                let atom = pool.env_atom(value.env, i).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
+                if atom.kind != .global_singleton and not carried.as_slice().contains(atom.ref) {
+                    carried.push(atom);
+                }
+            }
+        }
+        let runtime =
+            self.runtime_arguments(f, call.environments, call.runtime, carried.as_slice(), delivered.ref)!;
 
         p.word(member.raw_u32());
         p.word(count);
-        p.word(delivered.len().as(u32));
+        p.word((carried.len() + delivered.len()).as(u32));
         p.word(0u32);
 
         if call.indexed {
@@ -316,13 +325,16 @@ impl:calls Lower {
             }
         }
 
+        for i in 0usize..carried.len() {
+            p.push(self.carry(f, carried.get(i).unwrap())!);
+        }
         for i in 0usize..delivered.len() {
             p.push(self.visit(delivered.get(i).unwrap())!);
         }
 
-        p.word(w.impl_subst.len / 2u32);
-        for i in 0usize..w.impl_subst.len_usize() / 2usize {
-            p.ty(self.type_at(w.impl_subst.start_usize() + i * 2usize)!);
+        p.word(types.len / 2u32);
+        for i in 0usize..types.len_usize() / 2usize {
+            p.ty(self.type_at(types.start_usize() + i * 2usize)!);
         }
 
         p.word(runtime.raw_u32());

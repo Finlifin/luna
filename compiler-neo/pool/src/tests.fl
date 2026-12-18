@@ -1168,3 +1168,15 @@ test range_payloads_preserve_encoded_addresses {
         std.panic.assert_eq(index, raw);
     }
 }
+
+test an_enclosing_runtime_binder_survives_call_environment_composition {
+    var pool = SemanticPool<>.new();
+    let slot = RuntimeAtom.inherited(1u32, 0u32);
+    let formal = pool.intern_env([slot].as_slice());
+    let caller = pool.intern_env([RuntimeAtom.local_slot(4u32)].as_slice());
+    std.panic.assert_eq(pool.compose_env(formal, caller), formal);
+    let hole = TypeRef.with_env(pool.runtime_hole(0u16), formal);
+    let opened = pool.try_instantiate(hole, Slice<TypeRef>.empty()).unwrap();
+    std.panic.assert(opened.env.is_empty());
+    std.panic.assert_eq(opened.core, pool.try_bound(1u32, 0u32, 2u32).unwrap());
+}

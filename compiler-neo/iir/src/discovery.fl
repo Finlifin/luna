@@ -53,7 +53,9 @@ fn target(body: *BodyIr<>, id: ExprId) -> !MonoErr ?Target {
 }
 
 fn from_witness(body: *BodyIr<>, decl: DeclId, w: BodyWitnessRecord) -> !MonoErr Target {
-    var t = Target { decl: decl, runtime: w.subject.env }
+    -- Receiver identities are already present in the impl substitution.
+    -- Only method quote arguments belong to the explicit environment.
+    var t = Target { decl: decl }
     let args = InstanceArgs { types: w.impl_subst, runtime: w.subject.env }
     for i in 0usize..args.len() {
         t.args.push(args.get(body.extra_slice(), i).ok_or(MonoErr.InvalidWitness)!);
@@ -109,6 +111,11 @@ fn actual_env(
         let view = BodyExprView<.body = body> { id: id }
         let actual = view match {
             .local_read(local) => local_origin(body, local)!,
+            .constant(.term(t)) if pool.tag_of(t) matches .bound or .bound_large => {
+                let (level, index, sort) = pool.bound_parts(t);
+                return error MonoErr.DanglingEnvironment while sort != 2u32;
+                RuntimeAtom.inherited(level, index)
+            },
             .memory(.unary { op, value }) if op == luna_body_ir.RawOp.address_of => {
                 let base = BodyExprView<.body = body> { id: value }
                 let .local_read(local) = base else { return error MonoErr.DanglingEnvironment; }
@@ -194,12 +201,31 @@ fn call(fc: *Fcu<>, body: *BodyIr<>, id: ExprId) -> !MonoErr ?Target {
     }
 }
 
-fn rename(env: RuntimeEnvId, parent: Instance) -> !MonoErr RuntimeEnvId where quote fc: *Fcu {
+-- Discovery and lowering interpret a bound identity against the same
+-- caller substitution. Never confuse its ordinal with a physical slot.
+fn inherited_origin(pool: *SemanticPool<>, types: Slice<TypeRef>, index: u32) -> ?RuntimeAtom {
+    let arg = types.get(index.as(usize))?;
+    let data = pool.data_of(arg.core);
+    pool.tag_of(arg.core) match {
+        .runtime_global => RuntimeAtom.global(luna_base.GlobalRuntimeId.new(data)?),
+        .hole
+            if pool.sort(arg.core) == .runtime_val => pool.env_atom(arg.env, data'bitvec[0..16].as(usize)),
+        _ => null,
+    }
+}
+
+fn rename(
+    env: RuntimeEnvId,
+    parent: Instance,
+    types: Slice<TypeRef>,
+) -> !MonoErr RuntimeEnvId where quote fc: *Fcu {
     return env while env.is_empty();
     var atoms = Vec<RuntimeAtom>.new();
     for i in 0usize..fc.pool.env_len(env) {
         var a = fc.pool.env_atom(env, i).unwrap();
-        if a.kind == .rigid_param and a.payload_a == parent.key.decl.raw_u32() {
+        if a.inherited_slot() is index? do {
+            a = inherited_origin(fc.pool, types, index).ok_or(MonoErr.DanglingEnvironment)!;
+        } else if a.kind == .rigid_param and a.payload_a == parent.key.decl.raw_u32() {
             a = fc.pool.env_atom(parent.runtime, a.payload_b.as(usize)).ok_or(MonoErr.DanglingEnvironment)!;
         }
         atoms.push(a);
@@ -219,7 +245,7 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
         var args = Vec<TypeRef>.new();
         for j in 0usize..t.args.len() {
             let item = t.args.get(j).unwrap();
-            let rewritten = TypeRef.with_env(item.core, rename<fc>(item.env, parent)!);
+            let rewritten = TypeRef.with_env(item.core, rename<fc>(item.env, parent, types)!);
             args
                 .push(
                     fc
@@ -230,12 +256,12 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
         }
         var receiver: ?keys.MethodReceiver = null;
         if t.receiver.* is r? do {
-            let actual = TypeRef.with_env(r.subject.core, rename<fc>(r.subject.env, parent)!);
+            let actual = TypeRef.with_env(r.subject.core, rename<fc>(r.subject.env, parent, types)!);
             let subject =
                 fc.pool.try_instantiate(actual, types, .receiver = parent.key.self_binding()).unwrap();
             receiver = keys.MethodReceiver { iface: r.iface, subject: subject }
         }
-        let env = rename<fc>(t.runtime.*, parent)!;
+        let env = rename<fc>(t.runtime.*, parent, types)!;
         let guard? = fc.decls.body(t.decl.*) else {
             let row = fc.decls.source(t.decl.*).ok_or(MonoErr.MissingBody)!;
             return while row.owner.body.is_none();

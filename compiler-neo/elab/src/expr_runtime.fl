@@ -135,6 +135,7 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let lifted = fc.pool.tag_of(formal) == RawTermTag.lift_op;
         let inner = if lifted { TermId.from_raw(fc.pool.data_of(formal)).unwrap() } else { formal }
 
+        let any_carrier = lifted and inner == TermId.ty_any;
         if not defaulted {
             let n = self.node(source);
             let form = self.kind(source);
@@ -192,7 +193,9 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                         _ => read,
                     }
                     let actual = self.value_type(value);
-                    return error ElabErr.TypeMismatch while actual.core != formal and actual.core != inner;
+                    return error ElabErr.TypeMismatch while not any_carrier
+                        and actual.core != formal
+                        and actual.core != inner;
 
                     let _ = self
                         .unit
@@ -214,11 +217,28 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             self.type_at(source)!
         }
 
+        -- An impl argument is not an extra parameter of this method.
+        -- Carry the checked bound value in the call's expression packet
+        -- and leave the physical source for instance substitution.
+        if not defaulted and (fc.pool.tag_of(core) matches .bound or .bound_large) {
+            let (level, index, sort) = fc.pool.bound_parts(core);
+            return error ElabErr.InvalidType while sort != 2u32
+                or self.kind(source) != .resolved_clause_param;
+            let value = self.check(source, null)!;
+            let actual = self.value_type(value);
+            return error ElabErr.TypeMismatch while not any_carrier
+                and actual.core != formal
+                and actual.core != inner;
+            clauses.values.push(value);
+            return RuntimeAtom.inherited(level, index);
+        }
+
         return error ElabErr.InvalidType while fc.pool.tag_of(core) != RawTermTag.runtime_global;
         let global = GlobalRuntimeId.new(fc.pool.data_of(core)).ok_or(ElabErr.InvalidType)!;
         let storage = DeclId.new(global.raw_u32()).ok_or(ElabErr.InvalidType)!;
         let carrier = self.signature(storage)!;
-        return error ElabErr.TypeMismatch while inner != carrier
+        return error ElabErr.TypeMismatch while not any_carrier
+            and inner != carrier
             and inner != fc.pool.alloc_term(RawTermTag.pointer, carrier.raw_u32());
         RuntimeAtom.global(global)
     }
@@ -262,12 +282,12 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         self.unit.*.budgets.spend(1u64)!;
         return error ElabErr.BudgetExhausted while depth >= 256u32;
         if self.runtime_origin(formal) is slot? do {
-            return false while slot.kind != .bound_var;
+            return false while not slot.pending();
             let t? = actual else { return true; }
             let origin = self.runtime_origin(t).ok_or(ElabErr.TypeMismatch)!;
             let index = slot.payload_a.as(usize);
             let prev = atoms.get(index).ok_or(ElabErr.InvalidCall)!;
-            return error ElabErr.TypeMismatch while prev.kind != .bound_var and prev != origin;
+            return error ElabErr.TypeMismatch while not prev.pending() and prev != origin;
             atoms.set(index, origin);
             return true;
         }
@@ -376,9 +396,9 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         var count = 0usize;
         for i in 0usize..atoms.len() {
             let atom = atoms.get(i).unwrap();
-            return error ElabErr.InvalidCall while atom.kind == .bound_var;
+            return error ElabErr.InvalidCall while atom.pending();
             continue while atom.kind == .global_singleton;
-            if fc.pool.env_atom(clauses.env.*, i).unwrap().kind == .bound_var {
+            if fc.pool.env_atom(clauses.env.*, i).unwrap().pending() {
                 let value = self.inferred_delivery(n, atom, i.as(u16))!;
                 return error ElabErr.InvalidCall while not clauses.values.insert(count, value);
             }
