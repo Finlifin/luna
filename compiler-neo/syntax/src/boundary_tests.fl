@@ -43,6 +43,19 @@ test generic_closers_and_longer_operators {
     );
 }
 
+test error_pattern_owners_admit_type_expressions_and_preserve_nf_bindings {
+    let tree =
+        render(
+            "fn f(x: T) { let Head<a> = x; x match { "
+            "error WrapErr<Outer<*u8>, ?u32>.Raised(v) => v, _ => 0, } }",
+        );
+    std.panic.assert(tree.contains("(pat_ident (name \"a\")"));
+    std.panic.assert(tree.contains("(expr_ty_ptr "));
+    std.panic.assert(tree.contains("(expr_ty_opt "));
+    std.panic.assert(tree.contains("(expr_nf_call "));
+    std.panic.assert(tree.contains("(pat_ident (name \"v\")"));
+}
+
 test postfix_belongs_to_the_whole_conditional {
     let a = render("fn f() { if a { x } else if b { y } else { z }.g() }");
     std.panic.assert(a.contains("(expr_projection (name \"g\") (expr_if "));

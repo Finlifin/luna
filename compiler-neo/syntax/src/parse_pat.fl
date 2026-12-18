@@ -137,6 +137,38 @@ where
         self.finish(cp, .pat_range)
     }
 
+    -- In Head<T>.case the owner has expression arguments. A standalone
+    -- Head<T> instead destructures a normal form and may bind T. Look
+    -- ahead without constructing speculative nodes or diagnostics.
+    fn projected_owner(*self) -> bool {
+        var angles = 1usize;
+        var nested = 0usize;
+        var i = self.pos.*;
+        while i < self.tree.atoms.len() {
+            let atom = self.at(i);
+            i += 1usize;
+            atom.kind match {
+                .eof => return false,
+                .punct_lbrace or .punct_lbracket or .punct_lparen => nested += 1usize,
+                .punct_rbrace or .punct_rbracket or .punct_rparen => {
+                    return false while nested == 0usize;
+                    nested -= 1usize;
+                },
+                _ if nested != 0usize => {},
+                .punct_semi => return false,
+                .punct_lt => angles += 1usize,
+                .punct_gt or .sep_gt if atom.len == 1u32 => {
+                    angles -= 1usize;
+                    if angles == 0usize {
+                        return self.at(i).kind == .punct_dot and self.at(i + 1usize).kind != .punct_dot;
+                    }
+                },
+                _ => {},
+            }
+        }
+        false
+    }
+
     fn pat_tail(*self, cp: ParseCheckpoint, bp: u8, b: ParseBoundary) -> !AllocErr void {
         let op = self.peek();
         let focus = self.tok();
@@ -166,7 +198,11 @@ where
             },
 
             _ => {
-                self.pat_list(op)!;
+                if op == TokenKind.punct_lt and self.projected_owner() {
+                    self.arguments(op)!;
+                } else {
+                    self.pat_list(op)!;
+                }
                 op match {
                     .punct_lbrace => AstTag.pat_ext_app,
                     .punct_lt => AstTag.pat_nf_app,

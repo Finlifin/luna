@@ -643,6 +643,23 @@ test named_handler_cannot_discard_a_postponed_error {
     std.panic.assert(bad matches error ElabErr.TypeMismatch);
 }
 
+test error_pattern_owners_accept_pointer_arguments_and_check_the_exact_pointee {
+    var code = 0u16;
+    let defs =
+        "enum WrapErr where T { Raised(T), } enum OtherErr { Empty, } "
+        "fn read(x:*i32) -> &x ![WrapErr<*i32>,OtherErr] void; "
+        "fn run(x:*i32) -> &x *i32 { read(x) match { _! => x, ";
+    let valid = "error WrapErr<*i32>.Raised(v) => v, error OtherErr.Empty => x, } }";
+    let wrong = "error WrapErr<*bool>.Raised(v) => x, error _ => x, } }";
+    std.panic.assert(expr_tests.program(std.fmt.format("{}{}", defs, valid).as_str(), code.ref) matches _!);
+    std
+        .panic
+        .assert(
+            expr_tests.program(std.fmt.format("{}{}", defs, wrong).as_str(), code.ref)
+                matches error ElabErr.InvalidPattern,
+        );
+}
+
 test error_pattern_owners_select_applied_members_of_the_actual_row {
     var code = 0u16;
     let defs = "enum SendErr where T { Failed(T), } enum OtherErr { Empty, } ";
