@@ -58,11 +58,32 @@ where
     }
 }
 
+-- A VM evaluating a subexpression has a fresh frame. Only replay
+-- immutable leaf bindings, never an initializer that might call user
+-- code. An open local belongs to the enclosing comptime invocation.
+fn local_binding(body: *BodyIr<>, slot: LocalIdx, limit: usize) -> ?Tuple<ExprId, ExprId> {
+    var i = limit;
+    while i != 0usize {
+        i -= 1usize;
+        let id = ExprId.new(i.as(u32))?;
+        let view = BodyExprView<.body = body> { id: id }
+        let .local_write(.bind { local, value }) = view else { continue; }
+        continue while local != slot;
+        return (id, value);
+    }
+    null
+}
+
 -- A generic body and its contracts are checked before either
 -- argument slots or generic binders have values. A call owns the postorder
 -- interval since its mark. Inspect only that interval so earlier predicates
 -- cannot inhibit folding an independent, closed call.
-fn open_comptime_call(fc: *Fcu<>, body: *BodyIr<>, mark: luna_body_ir.BodyMark) -> bool {
+fn open_comptime_call(
+    fc: *Fcu<>,
+    body: *BodyIr<>,
+    mark: luna_body_ir.BodyMark,
+    bindings: *Vec<ExprId>,
+) -> bool {
     var dependent = false;
     for i in mark.expr_len..body.expr_count() {
         let id = ExprId.new(i.as(u32)).unwrap();
@@ -71,7 +92,20 @@ fn open_comptime_call(fc: *Fcu<>, body: *BodyIr<>, mark: luna_body_ir.BodyMark) 
             .local_read(slot) => {
                 continue while slot.index() >= mark.local_len;
                 let local = body.locals_slice()[slot.index()].*;
-                return false while not local.is_param or not local.is_comptime;
+                return false while not local.is_comptime or local.is_mutable;
+                if not local.is_param {
+                    let pair? = local_binding(body, slot, mark.expr_len) else { return false; }
+                    let (binding, value) = pair;
+                    let init = BodyExprView<.body = body> { id: value }
+                    if init is .constant(c) do {
+                        return false while c matches .present(_) or .pending { ... };
+                        if not bindings.contains(binding) {
+                            bindings.push(binding);
+                        }
+                        continue;
+                    }
+                    return false while not (init matches .residual(_));
+                }
                 dependent = true;
             },
             .constant(.type_value(t) or .comptime_value(t)) => {
@@ -125,8 +159,15 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let t = self.value_type(root);
         return error ElabErr.InvalidCall while t.has_runtime_env();
         return root while self.checking_inline.*;
-        return root while open_comptime_call(fc, self.unit.*.body.body, mark);
-        let term = self.fold_term(root)!;
+        var bindings = Vec<ExprId>.new();
+        if open_comptime_call(fc, self.unit.*.body.body, mark, bindings.ref) {
+            return self.emit(n, RawOp.residual_comptime, root.raw_u32().as(u64), t);
+        }
+        let before = self.unit.*.body.checkpoint();
+        let entry = self.finish_steps(n, bindings.as_slice(), root)!;
+        let folded = self.fold_term(entry);
+        self.unit.*.body.rollback(before);
+        let term = folded!;
         let u = self.unit.*;
 
         -- Discard even unreachable callee rows. Discovery scans the entire
@@ -544,4 +585,42 @@ impl Remap {
         }
         self.dest.*.push_pattern(op, mapped, .span = self.span.*)
     }
+}
+
+test comptime_call_reads_closed_constants_and_keeps_open_frame_dependencies {
+    var code = 0u16;
+    let closed =
+        expr_tests
+            .program(
+                "pure comptime fn carry(x:u32) -> u32 { x } "
+                "fn run() -> u32 { const one = carry(7u32); const two = carry(one); two }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert(not expr_tests.contains(closed.ref, RawOp.call_simple));
+    let dependent =
+        expr_tests
+            .program(
+                "pure comptime fn carry(x:u32) -> u32 { x } "
+                "fn run(comptime x:u32) -> u32 { const one = carry(x); const two = carry(one); two }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(dependent.ref, RawOp.residual_comptime));
+    let invalid =
+        expr_tests
+            .program(
+                "pure comptime fn carry(x:u32) -> u32 { x } "
+                "fn run(x:u32) -> u32 { carry(x) }",
+                code.ref,
+            );
+    std.panic.assert(invalid matches error ElabErr.ComptimeFailed);
+    let alias =
+        expr_tests
+            .program(
+                "pure comptime fn carry(x:u32) -> u32 { x } "
+                "fn run(x:u32) -> u32 { const one = x; carry(one) }",
+                code.ref,
+            );
+    std.panic.assert(alias matches error ElabErr.ComptimeFailed);
 }
