@@ -219,7 +219,7 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         if n.name is name? do {
             target = sigs.primitive(fc.strings.get(name).unwrap()).ok_or(ElabErr.InvalidType)!;
         } else {
-            if self.operand_type(want) is t? do {
+            if self.operand_type(self.literal_context(want)) is t? do {
                 target = t.core;
             }
         }
@@ -247,15 +247,25 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         self.emit(n, op, bits, ty(target))
     }
 
+    -- An error carrier supplies the success payload as literal context.
+    -- Keep the optional wrapper intact for null. The ordinary coercion
+    -- path will construct the outer success after checking the payload.
+    fn literal_context(*self, want: ?TypeRef) -> ?TypeRef {
+        let t = self.value_operand(want?)?;
+        return self.operand_type(t) while fc.pool.tag_of(t.core) == RawTermTag.ERROR_QUALIFIED;
+        t
+    }
+
     fn literal(*self, n: HirNode, tag: HirExprTag, want: ?TypeRef) -> !ElabErr ExprId {
+        let context = self.literal_context(want);
         if tag == .null_val {
-            let t? = want else { return error ElabErr.TypeMismatch; }
+            let t? = context else { return error ElabErr.TypeMismatch; }
             return error ElabErr.TypeMismatch while fc.pool.tag_of(t.core) != RawTermTag.OPTIONAL;
             return self.emit(n, RawOp.OPTIONAL_ABSENT, 0u64, t);
         }
         if tag == .symbol {
             let sym? = n.name else { return error ElabErr.InvalidExpression; }
-            if want is t? do {
+            if self.operand_type(context) is t? do {
                 if self.nominal(t.core).is_some() {
                     return self.constructor(n, t, sym, null);
                 }
@@ -280,4 +290,22 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         }
         self.number(n, want, false)
     }
+}
+
+test fallible_literals_preserve_the_optional_success_carrier {
+    var code = 0u16;
+    let returned =
+        expr_tests
+            .program("fn run(x:?T) -> !E ?T where T,E { var saved = x match { first? => first, null => return null, } saved }", code.ref)
+            .unwrap();
+    std.panic.assert(expr_tests.contains(returned.ref, RawOp.OPTIONAL_ABSENT));
+    std.panic.assert(expr_tests.contains(returned.ref, RawOp.ERROR_CONVERT));
+    let nested = expr_tests.program("fn run() -> !E ??u8 where E { null }", code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(nested.ref, RawOp.OPTIONAL_ABSENT));
+    std.panic.assert(not expr_tests.contains(nested.ref, RawOp.OPTIONAL_PRESENT));
+    let present = expr_tests.program("fn run() -> !E ?u8 where E { 42 }", code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(present.ref, RawOp.OPTIONAL_PRESENT));
+    let named = expr_tests.program("enum Flag { yes, no, } fn run() -> !E ?Flag where E { .yes }", code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(named.ref, RawOp.OPTIONAL_PRESENT));
+    std.panic.assert(expr_tests.program("fn run() -> !E u8 where E { null }", code.ref) matches error ElabErr.TypeMismatch);
 }
