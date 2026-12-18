@@ -35,13 +35,59 @@ fn application_head(binder: *Binder, params: *Vec<HirNodeId>) -> !ElabErr Tuple<
         let edge = binder.child(owner, i)!;
         let formal = source.hir.node(edge).unwrap();
         continue while not (formal.element matches .clause(.clause_parameter) or .clause(.parameter));
-        return error ElabErr.Unsupported while has(formal.flags, 1u16);
         params.push(edge);
     }
     (owner, nominal)
 }
 
 impl:type_app Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
+    fn quoted_input(
+        *self,
+        arg: Argument,
+        domain: luna_pool.TypeRef,
+        source: input.UnitInput,
+    ) -> !ElabErr ExprId {
+        return error ElabErr.InvalidType while fc.pool.tag_of(domain.core) != .lift_op;
+        let inner = TermId.from_raw(fc.pool.data_of(domain.core)).ok_or(ElabErr.InvalidType)!;
+        if not arg.defaulted and self.kind(arg.source) == .refer {
+            let token = self.type_at(arg.source)!;
+            var binder = Binder.open(fc, self.input.*, self.source_owner())!;
+            let actual = (binder.ref.address_carrier(arg.source, token)!).ok_or(ElabErr.InvalidType)!;
+            return error ElabErr.TypeMismatch while inner != TermId.ty_any and inner != actual;
+            return self.emit(self.node(arg.source), RawOp.lit_term, token.raw_u32().as(u64), domain);
+        }
+        let mark = self.unit.*.body.checkpoint();
+        let value = self.check_argument(arg, null, source)!;
+        let carrier = self.value_type(value);
+        if fc.pool.tag_of(carrier.core) == .lift_op {
+            let t = TermId.from_raw(fc.pool.data_of(carrier.core)).ok_or(ElabErr.InvalidType)!;
+            return error ElabErr.TypeMismatch while inner != TermId.ty_any and inner != t;
+            return value;
+        }
+        return error ElabErr.TypeMismatch while inner != TermId.ty_any
+            and carrier != self.component(domain, inner);
+
+        -- A definition-site environment parameter has no concrete
+        -- identity yet. Retain its checked slot until specialization.
+        let body = self.unit.*.body.body;
+        let view = luna_body_ir.BodyExprView<.body = body> { id: value }
+        if view is .local_read(slot) do {
+            let meta = body.locals_slice()[slot.index()].*;
+            if meta.is_env_param {
+                return self
+                    .emit(self.node(arg.source), RawOp.residual_comptime, value.raw_u32().as(u64), domain);
+            }
+        }
+        let token = if arg.defaulted {
+            sigs.resolve_type(fc, source, source.default_owner.ok_or(ElabErr.InvalidCall)!, arg.source)!
+        } else {
+            self.type_at(arg.source)!
+        }
+        return error ElabErr.InvalidType while fc.pool.sort(token) != .runtime_val;
+        self.unit.*.body.rollback(mark);
+        self.emit(self.node(self.site.*), RawOp.lit_term, token.raw_u32().as(u64), domain)
+    }
+
     fn computed_input(*self, id: HirNodeId, depth: u32) -> !ElabErr bool {
         return error ElabErr.BudgetExhausted while depth > 128u32;
         let n = self.node(id);
@@ -102,7 +148,11 @@ impl:type_app Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 binder.ref.parameter(edge)!
             }
 
-            let value = self.check_argument(arg, ty(domain), source)!;
+            let value = if has(formal.flags, 1u16) {
+                self.quoted_input(arg, ty(domain), source)!
+            } else {
+                self.check_argument(arg, ty(domain), source)!
+            }
             let mapped = if args.len() == 1usize {
                 value
             } else {

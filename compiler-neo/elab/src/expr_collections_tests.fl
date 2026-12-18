@@ -134,3 +134,61 @@ test product_elements_use_the_carrier_of_a_borrowed_result {
         );
     std.panic.assert(wrong matches error ElabErr.TypeMismatch);
 }
+
+test quote_inputs_preserve_the_carrier_and_defer_open_identity_tests {
+    var code = 0u16;
+    let closed =
+        expr_tests
+            .program(
+                "struct Key where quote x:lift Type.vars.Any {} static token:u32=1u32; "
+                "pure comptime fn same(quote x:lift Type.vars.Any) -> bool { Key<x> == Key<token.ref> } "
+                "fn run() -> u32 { inline if same(token.ref) { 41u32 } else { 8u32 } }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert(not closed.flags.has_inline_control);
+    let open =
+        expr_tests
+            .program(
+                "struct Key where quote x:lift Type.vars.Any {} static token:u32=1u32; "
+                "pure comptime fn same(quote x:lift Type.vars.Any) -> bool { Key<x> == Key<token.ref> } "
+                "fn run() -> u32 where quote x:lift *u32 { inline if same(x) { 41u32 } else { 8u32 } }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert(open.flags.has_inline_control);
+
+    let wrong =
+        expr_tests
+            .program(
+                "static token:u32=1u32; pure comptime fn accept(quote x:lift *u16) -> bool { true } "
+                "fn run() -> bool { inline if accept(token.ref) { true } else { false } }",
+                code.ref,
+            );
+    std.panic.assert(wrong matches error ElabErr.TypeMismatch);
+    let mixed =
+        expr_tests
+            .program(
+                "pure comptime fn accept(quote x:lift *u32) -> bool { true } "
+                "fn run(y:bool) -> bool where quote x:lift *u32 { inline if accept(x) and y { true } else { false } }",
+                code.ref,
+            );
+    std.panic.assert(mixed matches error _);
+    let call =
+        expr_tests
+            .program(
+                "fn runtime() -> bool { true } pure comptime fn accept(quote x:lift *u32) -> bool { true } "
+                "fn run() -> bool where quote x:lift *u32 { inline if accept(x) and runtime() { true } else { false } }",
+                code.ref,
+            );
+    std.panic.assert(call matches error _);
+    let pending =
+        expr_tests
+            .program(
+                "pure comptime fn accept(quote x:lift *u32) -> bool { true } "
+                "fn run() -> bool where quote x:lift *u32 { accept(x) }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert(pending.flags.has_residual_comptime);
+}

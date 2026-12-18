@@ -404,7 +404,7 @@ impl:binders Binder {
                         formal
                     }
 
-                    return error ElabErr.TypeMismatch while carrier != raw;
+                    return error ElabErr.TypeMismatch while raw != TermId.ty_any and carrier != raw;
                 }
             } else {
                 return error ElabErr.TypeMismatch while address.is_some();

@@ -924,6 +924,22 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
         }
 
+        -- A positional quote carries an identity into the comptime call.
+        -- Do not evaluate the runtime carrier in the VM.
+        if target_decl is d? do {
+            if clauses.input.owner(d) is owner? do {
+                if owner.modifiers.is_comptime {
+                    for j in 0usize..args.len() {
+                        let a = args.get(j).unwrap();
+                        continue while a.value.is_some() or a.via_protocol or a.index >= params.len();
+                        let param = clauses.input.hir.node(params[a.index].*).unwrap();
+                        continue while not has(param.flags, 1u16);
+                        let formal = self.signature_term(sig, 2usize + a.index)!;
+                        args[j].value.* = self.quoted_input(a, ty(formal), clauses.input)!;
+                    }
+                }
+            }
+        }
         sig = self.positional_signature(sig, clauses.input, args.as_slice(), params, metas.len())!;
         if clauses.infer_runtime {
             env = self.infer_runtime_arguments(n, sig, self.value_type(callee).env, clauses.ref, args.ref)!;

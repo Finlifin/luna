@@ -62,12 +62,37 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
     }
 
     fn inline_condition(*self, id: HirNodeId) -> !ElabErr bool {
+        (self.inline_selector(id)!).ok_or(ElabErr.UnresolvedMandatoryObligation)
+    }
+
+    -- A positional quote of a formal runtime identity can only be
+    -- decided at the use site. Never compare its hole to a global as
+    -- if those were two concrete, distinct identities.
+    fn defer_selector(*self, n: HirNode, id: HirNodeId, want: ?TypeRef) -> !ElabErr ExprId {
+        let prior = self.checking_inline.*;
+        self.checking_inline.* = true;
+        let result = self.check(id, want);
+        self.checking_inline.* = prior;
+        let body = result!;
+        self.emit(n, RawOp.inline_control, body.raw_u32().as(u64), self.value_type(body))
+    }
+
+    fn inline_selector(*self, id: HirNodeId) -> !ElabErr ?bool {
         let before = self.staging.*;
         let mark = self.unit.*.body.checkpoint();
         self.staging.* = true;
         let checked = self.check(id, ty(TermId.ty_bool));
         self.staging.* = before;
-        let answer = self.fold_term(checked!);
+        let expression = checked!;
+        var bindings = Vec<ExprId>.new();
+        if
+            expr_stage
+                .open_comptime_call(fc, self.unit.*.body.body, mark, bindings.ref, .quoted_only = true)
+        {
+            self.unit.*.body.rollback(mark);
+            return null;
+        }
+        let answer = self.fold_term(expression);
         self.unit.*.body.rollback(mark);
         let value = answer!;
         return true while value == TermId.val_true;
@@ -303,7 +328,9 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                 let yes = self.child(control, 1usize)!;
                 return error ElabErr.InvalidPattern while self.node(yes).element matches .pattern(_);
 
-                let active = self.inline_condition(self.child(control, 0usize)!)!;
+                let active? = self.inline_selector(self.child(control, 0usize)!)! else {
+                    return self.defer_selector(n, id, want);
+                }
                 if active {
                     return self.check(yes, want);
                 }
@@ -323,7 +350,9 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                         return self.check(self.child(arm, 0usize)!, want);
                     }
 
-                    let active = self.inline_condition(self.child(arm, 0usize)!)!;
+                    let active? = self.inline_selector(self.child(arm, 0usize)!)! else {
+                        return self.defer_selector(n, id, want);
+                    }
                     if active {
                         return self.check(self.child(arm, 1usize)!, want);
                     }

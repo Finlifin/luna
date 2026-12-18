@@ -83,8 +83,24 @@ fn open_comptime_call(
     body: *BodyIr<>,
     mark: luna_body_ir.BodyMark,
     bindings: *Vec<ExprId>,
+    .quoted_only: bool = false,
 ) -> bool {
+    -- Track explicit producer edges. A second, unquoted read of the
+    -- same slot still requires a runtime value.
+    var quoted = Vec<ExprId>.new();
+    for i in mark.expr_len..body.expr_count() {
+        let id = ExprId.new(i.as(u32)).unwrap();
+        continue while body.op_of(id) != RawOp.residual_comptime;
+        let view = BodyExprView<.body = body> { id: id }
+        let .residual(input) = view else { return false; }
+        let t = body.ty_of(id).unwrap();
+        if fc.pool.tag_of(t.core) == luna_pool.RawTermTag.lift_op {
+            quoted.push(input);
+        }
+    }
+
     var dependent = false;
+    var open_quote = false;
     for i in mark.expr_len..body.expr_count() {
         let id = ExprId.new(i.as(u32)).unwrap();
         let view = BodyExprView<.body = body> { id: id }
@@ -92,6 +108,10 @@ fn open_comptime_call(
             .local_read(slot) => {
                 continue while slot.index() >= mark.local_len;
                 let local = body.locals_slice()[slot.index()].*;
+                if local.is_env_param and quoted.contains(id) {
+                    open_quote = true;
+                    continue;
+                }
                 return false while not local.is_comptime or local.is_mutable;
                 if not local.is_param {
                     let pair? = local_binding(body, slot, mark.expr_len) else { return false; }
@@ -108,13 +128,17 @@ fn open_comptime_call(
                 }
                 dependent = true;
             },
+            .constant(.function(d)) or .call(.function { decl: d, ... }) if not quoted.is_empty() => {
+                let src? = fc.decls.source(d) else { return false; }
+                return false while not src.owner.modifiers.is_comptime;
+            },
             .constant(.type_value(t) or .comptime_value(t)) => {
                 dependent = dependent or not infra_rows.all_closed(fc.pool, [t.core].as_slice());
             },
             _ => {},
         }
     }
-    dependent
+    open_quote or (not quoted_only and dependent)
 }
 
 impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
