@@ -804,12 +804,13 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 
     fn collect_spread(*self, n: HirNode, target_type: TypeRef, items: Slice<HirNodeId>) -> !ElabErr ExprId {
-        -- A structural product already has the default collection shape.
-        -- Only custom destinations need a collector witness.
+        -- Specification operands are checked as views in source order.
+        -- Only ordinary custom destinations need a collector witness.
+        let views = target_type == ty(TermId.ty_memory_view) and self.in_spec_context();
         let fields = self.product_fields(target_type)!;
         let direct = fields.ref matches _?;
         let empty = Vec<TypeRef>.new();
-        let collector: ?expr_protocol_calls.ProtocolCall = if direct {
+        let collector: ?expr_protocol_calls.ProtocolCall = if direct or views {
             null
         } else {
             self.protocol_call(target_type, .variadic_collector, self.phase(), empty.as_slice())!
@@ -833,12 +834,22 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
 
             let want: ?TypeRef = if fields.ref is shape? do { shape.at(values.len()) } else { null }
-            let value = self.check(id, want)!;
+            let value = if views { infra_contracts.view(self, id)! } else { self.check(id, want)! }
             if spread {
                 values.push(self.materialize(item, value)!.append(steps.ref));
             } else {
                 values.push(value);
             }
+        }
+
+        if views {
+            var operands = Vec<BodyOperand>.new();
+            for i in 0usize..values.len() {
+                let item = self.coerce(n, values.get(i).unwrap(), target_type)!;
+                operands.push(.expr(item));
+            }
+            let collected = infra_contracts.join_views(self, n, operands.as_slice())!;
+            return self.finish_steps(n, steps.as_slice(), collected);
         }
 
         if direct {

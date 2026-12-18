@@ -623,6 +623,22 @@ fn view(
     spec_views.referent(state, row, state.check(id, m)!)!
 }
 
+-- A specification observes the union of its input views. Each operand
+-- has already been adapted to MemoryView in the caller's scope.
+fn join_views(
+    state: *Expressions<fc, OwnerPhase>,
+    n: luna_hir.HirNode,
+    views: Slice<BodyOperand>,
+) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
+    let result = ty(TermId.ty_memory_view);
+    return state.emit(n, RawOp.mem_spec_nullary, pack_sub(1u8, 0u32), result) while views.is_empty();
+    if views.len() == 1usize {
+        let .expr(x) = views[0usize].* else { return error ElabErr.InvalidType; }
+        return x;
+    }
+    state.packet(n, RawOp.mem_view_union, .word(views.len().as(u32)), views, result)
+}
+
 fn atomic_effect(
     state: *Expressions<fc, OwnerPhase>,
     id: HirNodeId,
@@ -710,25 +726,7 @@ fn effect_word(
         views.push(.expr(view(state, state.child(n, i + 1usize)!)!));
     }
 
-    let merged = if count == 1usize {
-        let .expr(x) = views.get(0usize).unwrap() else { return error ElabErr.InvalidType; }
-        x
-    } else {
-        state
-            .unit
-            .*
-            .body
-            .packet_expr(
-                RawOp.mem_view_union,
-                .word(count.as(u32)),
-                views.as_slice(),
-                ty(TermId.ty_memory_view),
-                .span = n.span,
-            )! {
-            _ => return error ElabErr.InvalidExpression,
-        }
-    }
-
+    let merged = join_views(state, n, views.as_slice())!;
     let start = atomic_effect(state, id, kind, merged.raw_u32(), u32.MAX)!;
     return start while name != "modify";
     let write = atomic_effect(state, id, 1u32, merged.raw_u32(), u32.MAX)!;
@@ -1260,4 +1258,26 @@ test memory_protocol_uses_the_resolved_definition_through_import_aliases {
     }
     std.panic.assert(not expr_tests.contains(other.ref, RawOp.mem_effect_atomic));
     std.panic.assert(expr_tests.contains(other.ref, RawOp.call_simple));
+}
+
+test variadic_spec_views_use_checked_origins_without_runtime_collector {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "spec fn bundle(...xs:MemoryView) -> MemoryView { xs } "
+                "spec fn join(x:*u32,y:*u32) -> MemoryView { bundle(x'refcell,y'refcell) }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.mem_view_union));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.mem_ref_cell_view));
+    let bad =
+        expr_tests
+            .program(
+                "spec fn bundle(...xs:MemoryView) -> MemoryView { xs } "
+                "spec fn join(x:*u32) -> MemoryView { bundle(x'refcell, false) }",
+                code.ref,
+            );
+    std.panic.assert(bad matches error ElabErr.TypeMismatch);
 }
