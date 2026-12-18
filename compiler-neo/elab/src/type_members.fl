@@ -13,6 +13,7 @@ use unit_elab.ElabErr;
 enum TypeMember {
     layout(u32),
     test_type(u32),
+    has_field,
 }
 
 derive Clone, Copy, Eq for TypeMember;
@@ -65,13 +66,15 @@ fn resolve(b: *Binder, head: HirNodeId) -> !ElabErr ?TypeMember {
     let name = h.node(head).unwrap().name.unwrap_or(SymId.EMPTY);
     let text = fc.strings.get(name).unwrap_or("");
     let group = b.child(head, 0usize)!;
-    if predicate_axis(text) is op? do {
+    let axis = predicate_axis(text);
+    if text == "has_field" or axis.is_some() {
         let .expr(tag) = h.element(group).unwrap() else { return null; }
         return null while h.expr_tag(tag) != .projection;
         let key? = h.node(group).unwrap().name else { return null; }
         return null while fc.strings.get(key) != "predicates";
         return null while not type_receiver(b, b.child(group, 0usize)!)!;
-        return TypeMember.test_type(op);
+        return TypeMember.has_field while text == "has_field";
+        return TypeMember.test_type(axis.unwrap());
     }
     let op = text match {
         "size_of" => 0u32,

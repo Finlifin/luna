@@ -76,3 +76,26 @@ test vm_events_use_item_offsets_and_preserve_expansion_identity {
     std.panic.assert_eq(event.expansion, expansion);
     std.panic.assert_eq(infra_eval.event_span(origin, fallback, luna_base.ItemRelSpan.SYNTHETIC), fallback);
 }
+
+test type_member_calls_use_the_vm_and_the_selected_target {
+    var target = TargetSpec.host_x86_64_linux();
+    target.pointer_bits = 32u8;
+    var fc = Fcu<>.new(target);
+    let file =
+        frontend(
+            "struct Data { value:u16, } const width:usize = Type.size_of(usize); const yes:bool = Type.predicates.is_integer(u8); const has:bool = Type.predicates.has_field(Data, .value); const absent:bool = Type.predicates.has_field(Data, .absent);",
+            fc.ref.strings,
+        );
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    var pt = PerThread<fc.ref>.new(0u8);
+    register(input, pt.ref);
+    let names = ["width", "yes", "has", "absent"];
+    let expected = [fc.ref.pool.alloc_term(RawTermTag.VAL_INT, 4u32), TermId.VAL_TRUE, TermId.VAL_TRUE, TermId.VAL_FALSE];
+    for i in 0usize..names.len() {
+        let id = infra_tests.find(fc.ref, input, names[i].*);
+        let result = elaborate_const_val(pt.ref, input, id)# {
+            emit_diag(_) => std.panic.panic("reflection failed at {}", i),
+        }
+        std.panic.assert_eq(result.unwrap(), expected[i].*);
+    }
+}

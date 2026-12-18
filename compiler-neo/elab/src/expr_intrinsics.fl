@@ -79,8 +79,38 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         sigs.reference(fc, self.input.*, id, name)
     }
 
+    -- Layout and shape observations are evaluated by the same VM as an
+    -- ordinary comptime call. A staged parameter is read at invocation,
+    -- while a runtime caller receives only the frozen result.
+    fn query_type(*self, n: HirNode, query: type_members.TypeMember) -> !ElabErr ExprId {
+        let mark = self.unit.*.body.checkpoint();
+        let count = if query == .has_field { 3usize } else { 2usize }
+        return error ElabErr.InvalidCall while n.children.len_usize() != count;
+        let operand = self.check(self.child(n, 1usize)!, ty(TermId.TY_TYPE))!;
+        let value = query match {
+            .layout(selector) => self.emit(n, RawOp.TYPE_LAYOUT, luna_body_ir.pack_sub(selector.as(u8), operand.raw_u32()), ty(TermId.TY_USIZE)),
+            .test_type(selector) => {
+                let op = if selector < 16u32 { RawOp.TYPE_QUALIFIED } else { RawOp.TYPE_KIND }
+                let axis = if selector < 16u32 { selector } else { selector - 16u32 }
+                self.emit(n, op, luna_body_ir.pack_sub(axis.as(u8), operand.raw_u32()), ty(TermId.TY_BOOL))
+            },
+            .has_field => {
+                let key = self.check(self.child(n, 2usize)!, ty(TermId.TY_SYMBOL))!;
+                self.emit(n, RawOp.TYPE_HAS_FIELD, luna_body_ir.pack2(operand.raw_u32(), key.raw_u32()), ty(TermId.TY_BOOL))
+            },
+        }
+        if self.phase() == .runtime_phase { self.fold_call(n, value, mark) } else { value }
+    }
+
     fn plain_call(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
         let head = self.child(n, 0usize)!;
+        if self.kind(head) == .projection {
+            var binder = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
+            binder.evidence = self.unit.*;
+            if type_members.resolve(binder.ref, head)! is query? do {
+                return self.query_type(n, query);
+            }
+        }
         let d? = self.direct_target(head) else { return self.call(n, want, null); }
         let key? = ingest.compiler_symbol(self.input.*, d) else { return self.call(n, want, null); }
         let name = fc.strings.get(key).ok_or(ElabErr.InvalidDeclaration)!;
