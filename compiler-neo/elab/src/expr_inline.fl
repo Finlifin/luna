@@ -119,7 +119,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
 
     -- Ordinary normalization checks every branch. Its typed rows are
     -- provisional: no nested selector or comptime callee may run here.
-    fn observe_type(*self, id: HirNodeId, want: ?TypeRef) -> !ElabErr TypeRef {
+    fn observe_type(*self, id: HirNodeId, want: ?TypeRef, .empty_iteration: ?expr_iteration.EmptyIteration = null) -> !ElabErr TypeRef {
         let mark = self.unit.*.begin_trial();
         let warnings = self.unreachable.len();
         var exits = Vec<control.LoopScope>.new();
@@ -132,7 +132,9 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         }
         let parent = self.checking_inline.*;
         self.checking_inline.* = true;
-        let checked = self.checked_type(id, want);
+        let indices = self.indices.len();
+        let checked = if empty_iteration is probe? do { self.empty_tuple_type(probe) } else { self.checked_type(id, want) }
+        self.indices.truncate(indices);
         self.checking_inline.* = parent;
         self.unit.*.rollback_trial(mark);
         self.unreachable.truncate(warnings);
@@ -152,6 +154,9 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
 
         if self.kind(id) == .for_expr {
             let iteration = self.node(id);
+            if self.tuple_view(iteration)! is indexed? do {
+                return self.tuple_iteration(iteration, indexed);
+            }
             if self.checking_inline.* or self.phase() == .comptime_phase {
                 return self.checked_iteration(iteration);
             }

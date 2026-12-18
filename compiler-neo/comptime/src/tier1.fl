@@ -81,7 +81,7 @@ fn execute(vm: *Vm, bc: *ComptimeBc<>, f: Frame, start: usize) -> #[comptime_hos
                 } else {
                     let target = vm.callable(f, inst)!;
                     let bound = vm.instance_of(f, inst)!;
-                    if target == bc.owner.* {
+                    if target == bc.owner.* and bound == f.instance {
                         run(vm, bc, argv.as_slice(), .instance = bound)#!
                     } else {
                         vm.external(target, argv.as_slice(), .instance = bound)#!

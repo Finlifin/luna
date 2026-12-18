@@ -35,6 +35,7 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     resume_type: ?TypeRef = null,
     site: HirNodeId,
     indices: Vec<expr_iteration.InlineIndex> = Vec<expr_iteration.InlineIndex>.new(),
+    tuple_domains: Vec<TermId> = Vec<TermId>.new(),
     loops: Vec<control.LoopScope> = Vec<control.LoopScope>.new(),
     loop_floor: usize = 0usize,
     unreachable: Vec<luna_base.DiagSpan>,

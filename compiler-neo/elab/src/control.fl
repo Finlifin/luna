@@ -183,6 +183,30 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
     }
 
+    -- Only a previously checked open definition permits pruning here.
+    -- Read pure constant operands without evaluating the user expression
+    -- again. Runtime state and unknown subjects retain both arms.
+    fn selected_condition(*self, condition: ExprId) -> ?bool {
+        return null while self.unit.*.subst.is_empty() or self.phase() != .comptime_phase;
+        let needs_expansion = do {
+            let checked = fc.decls.body(self.source_owner())?;
+            checked.view().flags.*.has_inline_control
+        }
+        return null while not needs_expansion;
+        let body = self.unit.*.body.body;
+        let view = luna_body_ir.BodyExprView<.body = body> { id: condition }
+        let .reflection(.query { op, selector, operand }) = view else { return null; }
+        return null while op != RawOp.TYPE_KIND;
+        let argument = luna_body_ir.BodyExprView<.body = body> { id: operand }
+        let .constant(.type_value(t)) = argument else { return null; }
+        let tag = fc.pool.tag_of(t.core);
+        return null while tag == RawTermTag.BOUND
+            or tag == RawTermTag.BOUND_LARGE
+            or tag == RawTermTag.RIGID_TYPE
+            or tag == RawTermTag.ASSOCIATED_TYPE;
+        luna_resolution.type_kind(fc, t.core, selector.as(u32))
+    }
+
     fn conditional(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
         let condition_id = self.child(n, 0usize)!;
         let success = self.child(n, 1usize)!;
@@ -192,6 +216,11 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let condition = self.check(condition_id, ty(TermId.TY_BOOL))!;
         let two = n.children.len_usize() == 3usize;
         let expected = if two { want } else { null }
+        if self.selected_condition(condition) is chosen? do {
+            return self.check(success, expected) while chosen;
+            return self.check(self.child(n, 2usize)!, want) while two;
+            return self.emit(n, RawOp.UNIT, 0u64, ty(TermId.TY_VOID));
+        }
         let yes = infra_contracts.check_branch(self, condition, true, success, expected)!;
         var no: ?ExprId = null;
         if two {

@@ -53,6 +53,9 @@ fn run(
     .expression: ?ExprId = null,
     .instance: ?TermId = null,
 ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal where A :- Allocator, quote a: lift *A {
+    -- Open inline loops carry a checked element scope, not executable
+    -- bytecode. The host re-elaborates with the concrete type arguments.
+    return error ComptimeErr.UnsupportedOp while expression.is_none() and body.flags.*.has_inline_control;
     let root? = (if expression.is_some() { expression } else { body.root.* }) else { return error ComptimeErr.InvalidBody; }
     let n = body.expr_count();
     return error ComptimeErr.InvalidBody while n > 65790usize or root.index() >= n;
@@ -170,7 +173,7 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
             } else {
                 let target = machine.callable(self.frame.*, inst)!;
                 let bound = machine.instance_of(self.frame.*, inst)!;
-                if target == self.body.*.owner.* {
+                if target == self.body.*.owner.* and bound == self.frame.*.instance {
                     run(machine, self.body.*, self.bc.*, argv.as_slice(), .instance = bound)#!
                 } else {
                     machine.external(target, argv.as_slice(), .instance = bound)#!

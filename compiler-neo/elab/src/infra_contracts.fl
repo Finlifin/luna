@@ -535,6 +535,16 @@ fn check_branch(
             return check_branch(state, value, not truth, item, want);
         }
     }
+    if view is .reflection(.query { op, selector, operand }) do {
+        if truth and op == RawOp.TYPE_KIND and selector.as(u32) + 16u32 == type_members.PRODUCT {
+            let t? = compared_type(state, operand) else { return state.check(item, want); }
+            let depth = state.tuple_domains.len();
+            state.tuple_domains.push(t);
+            let branch = state.check(item, want);
+            state.tuple_domains.truncate(depth);
+            return branch;
+        }
+    }
     let .type_op(.binary { op, left, right }) = view else { return state.check(item, want); }
     return state.check(item, want) while op != RawOp.TYPE_EQUAL;
     let a? = compared_type(state, left) else { return state.check(item, want); }

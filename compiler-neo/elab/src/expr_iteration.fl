@@ -3,6 +3,8 @@
     invocation. Runtime residuals instead substitute the index before
     evaluating each guard. Continue exits just the current expansion,
     while break exits the whole sequence, including nested labels.
+    Product views bind each field in a separate scope. Open comptime
+    definitions keep a checked template until the caller supplies a shape.
 -}
 use control.LoopScope;
 use exprs.{Expressions, ty}
@@ -21,6 +23,23 @@ struct InlineIndex {
 }
 
 derive Clone, Copy for InlineIndex;
+
+struct TupleParts {
+    index: ?HirNodeId,
+    element: HirNodeId,
+    guard: ?HirNodeId,
+}
+
+derive Clone, Copy for TupleParts;
+
+struct EmptyIteration {
+    loop_node: HirNode,
+    parts: TupleParts,
+    value: ExprId,
+    label: LocalIdx,
+}
+
+derive Clone, Copy for EmptyIteration;
 
 struct IndexRange {
     low: HirNodeId,
@@ -257,7 +276,202 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         self.finish_steps(n, setup.as_slice(), measured)
     }
 
+    -- Only the iterator position consumes these views. The ordinary
+    -- runtime path still requires Iterator evidence and rejects the view.
+    fn tuple_view(*self, n: HirNode) -> !ElabErr ?bool {
+        let source = self.child(n, 1usize)!;
+        return null while self.kind(source) != .take_view;
+        let view = self.node(source).view.ok_or(ElabErr.InvalidExpression)!;
+        view.kind match {
+            .take_tuple_indexed => true,
+            .take_tuple_enumerate => false,
+            _ => null,
+        }
+    }
+
+    fn tuple_pattern_parts(*self, n: HirNode, indexed: bool) -> !ElabErr TupleParts {
+        var element = self.child(n, 0usize)!;
+        var guard: ?HirNodeId = null;
+        let .pattern(p) = self.node(element).element else { return error ElabErr.InvalidPattern; }
+        if self.input.hir.*.pat_tag(p) == .guard_pat {
+            let node = self.node(element);
+            guard = self.child(node, 1usize)!;
+            element = self.child(node, 0usize)!;
+        }
+        var index: ?HirNodeId = null;
+        if indexed {
+            let pair = self.node(element);
+            let .pattern(id) = pair.element else { return error ElabErr.InvalidPattern; }
+            if self.input.hir.*.pat_tag(id) != .wild {
+                return error ElabErr.InvalidPattern while self.input.hir.*.pat_tag(id) != .tuple_pat or pair.children.len != 2u32;
+                index = self.child(pair, 0usize)!;
+                element = self.child(pair, 1usize)!;
+            }
+        }
+        TupleParts { index: index, element: element, guard: guard }
+    }
+
+    -- Open subjects need positive evidence for this particular operand.
+    -- Equality may transfer a fact but an unrelated type parameter cannot.
+    fn tuple_shape(*self, t: TypeRef) -> !ElabErr ?expr_sequences.Sequence {
+        if t.core == TermId.TY_UNIT {
+            return expr_sequences.Sequence { len: 0usize, fields: Vec<TypeRef>.new() }
+        }
+        if fc.pool.tag_of(t.core) == RawTermTag.NORMAL_FORM_TYPE {
+            let fields = self.shape(t)!;
+            return error ElabErr.InvalidType while fields.element.is_some();
+            return fields;
+        }
+        var binder = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
+        if infra_inherent.evidence(binder.ref, t.core, null)! is known? do {
+            if known is .known(found) do {
+                return self.tuple_shape(self.component(t, found)) while found != t.core;
+            }
+            return null while known matches .category(.product);
+        }
+        for i in 0usize..self.tuple_domains.len() {
+            let other = self.tuple_domains.get(i).unwrap();
+            return null while other == t.core or self.unit.*.ptc.prove(.ty_eq(other, t.core), .pool = fc.pool) matches .proved(_);
+        }
+        error ElabErr.InvalidType
+    }
+
+    -- Scope for one delivery. An abstract projection is used only by
+    -- definition checking. No index or element is shared between copies.
+    fn tuple_step(
+        *self,
+        n: HirNode,
+        parts: TupleParts,
+        value: ExprId,
+        label: LocalIdx,
+        history: ?control.Metric,
+        item: ?TypeRef,
+        index: usize,
+    ) -> !ElabErr Tuple<ExprId, LoopScope> {
+        let mark = self.unit.*.slots.len();
+        let prior = self.indices.len();
+        let void = ty(TermId.TY_VOID);
+        let advance = self.declare(SymId.EMPTY, void, false, false)!;
+        var index_name = SymId.EMPTY;
+        if parts.index is edge? do {
+            let head = self.node(edge);
+            let .pattern(pat) = head.element else { return error ElabErr.InvalidPattern; }
+            let kind = self.input.hir.*.pat_tag(pat).unwrap();
+            return error ElabErr.InvalidPattern while not (kind matches .binding or .wild);
+            index_name = head.name.unwrap_or(SymId.EMPTY);
+        }
+        let integer = ty(TermId.TY_INTEGER);
+        let slot = self.declare(index_name, integer, false, true)!;
+        var setup = Vec<ExprId>.new();
+        var element: ExprId = value;
+        if item is actual? do {
+            self.indices.push(InlineIndex { slot: slot, domain: integer, value: index.as(i128) });
+            let at = self.emit(n, RawOp.LIT_U64, index.as(u64), ty(TermId.TY_USIZE));
+            element = self.emit(n, RawOp.INDEX, pack2(value.raw_u32(), at.raw_u32()), actual);
+        } else {
+            let ordinal = fc.pool.alloc_term(RawTermTag.RIGID_VALUE, slot.raw_u32());
+            let source = self.value_type(value);
+            let args = [source.core.raw_u32(), ordinal.raw_u32()];
+            let projected = fc.pool.intern(RawTermTag.FIELD_TYPE, 0u32, args.as_slice());
+            let at = self.emit(n, RawOp.COMPTIME_VALUE, ordinal.raw_u32().as(u64), integer);
+            setup.push(self.emit(n, RawOp.LET, pack2(slot.raw_u32(), at.raw_u32()), void));
+            element = self.emit(n, RawOp.INDEX, pack2(value.raw_u32(), at.raw_u32()), self.component(source, projected));
+        }
+        let subject = self.value_type(element);
+        let pattern = self.node(parts.element);
+        let .pattern(p) = pattern.element else { return error ElabErr.InvalidPattern; }
+        let kind = self.input.hir.*.pat_tag(p).unwrap();
+        let start = self.unit.*.slots.len();
+        var domains = Vec<VariantDomain>.new();
+        var decision: ?PatId = null;
+        kind match {
+            .wild => setup.push(self.emit(n, RawOp.DISCARD, element.raw_u32().as(u64), void)),
+            .binding => {
+                let name = pattern.name.ok_or(ElabErr.InvalidPattern)!;
+                let local = self.declare(name, subject, false, self.phase() == .comptime_phase)!;
+                setup.push(self.emit(n, RawOp.LET, pack2(local.raw_u32(), element.raw_u32()), void));
+            },
+            _ => decision = self.pattern(parts.element, subject, domains.ref)!,
+        }
+        if index_name != SymId.EMPTY {
+            for i in start..self.unit.*.slots.len() {
+                let s = self.unit.*.slots.get(i).unwrap();
+                return error ElabErr.InvalidPattern while self.unit.*.body.body.locals_slice()[s.index()].name.* == index_name;
+            }
+        }
+        self.loops.push(LoopScope { history: history, name: n.name, label: label, next_step: advance, has_exit: false });
+        let guard: ?ExprId = if parts.guard is g? do { self.check(g, ty(TermId.TY_BOOL))! } else { null }
+        var branch = self.check(self.child(n, 2usize)!, void)!;
+        let scope = self.loops.pop().unwrap();
+        if decision is arm? do {
+            let wild = self.unit.*.body.push_pattern(RawPatOp.WILD, 0u64, .span = n.span);
+            let skip = self.emit(n, RawOp.UNIT, 0u64, void);
+            let arms = [MatchArm { pattern: arm, guard: guard, body: branch }, MatchArm { pattern: wild, body: skip }];
+            branch = self.finish_match(n, element, arms.as_slice(), domains.as_slice(), void, false)!;
+        } else if guard is test_value? do {
+            branch = self.branch(n, test_value, branch, null)!;
+        }
+        self.indices.truncate(prior);
+        self.unit.*.slots.truncate(mark);
+        let block = self.finish_steps(n, setup.as_slice(), branch)!;
+        let step = if scope.has_next { self.wrap_exits(n, advance, block)! } else { block }
+        return (step, scope);
+    }
+
+    fn tuple_iteration(*self, n: HirNode, indexed: bool) -> !ElabErr ExprId {
+        let projection = self.node(self.child(n, 1usize)!);
+        let source = self.check(self.child(projection, 0usize)!, null)!;
+        let parts = self.tuple_pattern_parts(n, indexed)!;
+        let shape = self.tuple_shape(self.value_type(source))!;
+        let mark = self.unit.*.slots.len();
+        let label = self.declare(SymId.EMPTY, ty(TermId.TY_VOID), false, false)!;
+        let once = self.materialize(n, source, .is_comptime = self.phase() == .comptime_phase)!;
+        var steps = Vec<ExprId>.new();
+        steps.push(once.binding);
+        var exits = false;
+        var history: ?control.Metric = null;
+        var concrete = false;
+        if shape is fields? do {
+            concrete = true;
+            self.unit.*.budgets.spend(fields.len.as(u64))!;
+            if fields.len == 0usize {
+                self.check_empty_tuple(n, parts, once.value, label)!;
+            }
+            for i in 0usize..fields.len {
+                let (step, scope) = self.tuple_step(n, parts, once.value, label, history, fields.fields.get(i), i)!;
+                history = scope.history;
+                exits = exits or scope.has_exit;
+                steps.push(step);
+            }
+        } else {
+            return error ElabErr.UnresolvedMandatoryObligation while self.phase() != .comptime_phase;
+            let (step, scope) = self.tuple_step(n, parts, once.value, label, history, null, 0usize)!;
+            history = scope.history;
+            exits = scope.has_exit;
+            steps.push(step);
+        }
+        self.unit.*.slots.truncate(mark);
+        let block = self.iteration_block(n, steps.as_slice())!;
+        let region = if exits { self.wrap_exits(n, label, block)! } else { block }
+        let result = self.measured(n, history, region)!;
+        return result while concrete;
+        self.emit(n, RawOp.INLINE_CONTROL, result.raw_u32().as(u64), ty(TermId.TY_VOID))
+    }
+
+    fn check_empty_tuple(*self, n: HirNode, parts: TupleParts, value: ExprId, label: LocalIdx) -> !ElabErr void {
+        let probe = EmptyIteration { loop_node: n, parts: parts, value: value, label: label }
+        let _ = self.observe_type(self.child(n, 2usize)!, null, .empty_iteration = probe)!;
+    }
+
+    fn empty_tuple_type(*self, probe: EmptyIteration) -> !ElabErr TypeRef {
+        let (step, _) = self.tuple_step(probe.loop_node, probe.parts, probe.value, probe.label, null, null, 0usize)!;
+        self.value_type(step)
+    }
+
     fn checked_iteration(*self, n: HirNode) -> !ElabErr ExprId {
+        if self.tuple_view(n)! is indexed? do {
+            return self.tuple_iteration(n, indexed);
+        }
         let mark = self.unit.*.slots.len();
         let limits = self.index_range(n)!;
         let t = limits.domain;
@@ -407,4 +621,87 @@ test runtime_iteration_accepts_caller_evidence_and_rejects_unrelated_methods {
     let lookalike =
         "inline effect give(v:T) where T; trait Iterator { assoc Item: Type; inline fn iterate(self) -> #give<Item> void; } struct Stream {} impl Stream { inline fn iterate(self) -> #give<u32> void { give(1u32)#; } } fn run(src:Stream) { for i in src {} }";
     std.panic.assert(expr_tests.program(lookalike, code.ref, .builtin_protocols = true) matches error _);
+}
+
+fn loop_source(body: str) -> !ElabErr luna_body_ir.BodyIr<> {
+    var text = String<>.from_str("struct Types where T {} pub const Product: pure comptime fn<...Es: Types<Type>> -> Type = .Tuple'builtin; ");
+    text.push_str(body);
+    var code = 0u16;
+    expr_tests.program(text.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)
+}
+
+test tuple_iteration_heterogeneous_fields_and_scope {
+    let body =
+        loop_source(
+            "comptime fn count(v: Product<u8,bool,u32>) -> u32 { var n=0u32; for (i,item) in v'tuple_indexed { if item'type == bool { continue; } if i == 2 { n += 40u32; } n += 1u32; } n } fn run() -> u32 { inline if count((1u8,true,7u32)) == 42u32 {42u32} else {0u32} }",
+        )
+            .unwrap();
+    std.panic.assert_eq(literals.literal_index(body.ref, ExprId.new(0u32).unwrap()).unwrap(), 42u64);
+    let runtime =
+        loop_source(
+            "fn run(v: Product<u32,bool>) -> u32 { var n=0u32; inline for (i,elem) in v'tuple_indexed { inline if i == 0 { n += 1u32; } } n }",
+        )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(runtime.ref, RawOp.INDEX));
+    std.panic.assert(not expr_tests.contains(runtime.ref, RawOp.INLINE_CONTROL));
+    std.panic.assert(loop_source("fn wrong(v:Product<u8,bool>) { for (i,x) in v'tuple_indexed {} }") matches error _);
+    std.panic.assert(loop_source("comptime fn wrong(v:Product<u8,bool>) { for x in v'tuple_indexed {} }") matches error ElabErr.InvalidPattern);
+    std
+        .panic
+        .assert(
+            loop_source("comptime fn wrong(v:Product<u8,bool>) { for (_,x) in v'tuple_indexed {} let outside=x; }") matches error ElabErr.UnknownName,
+        );
+}
+
+test tuple_iteration_empty_checks_but_does_not_execute {
+    let body =
+        loop_source(
+            "comptime fn count() -> u32 { var n=42u32; for _ in ()'tuple_enumerate { n=0u32; } n } fn run() -> u32 { inline if count() == 42u32 {42u32} else {0u32} }",
+        )
+            .unwrap();
+    std.panic.assert_eq(literals.literal_index(body.ref, ExprId.new(0u32).unwrap()).unwrap(), 42u64);
+    std.panic.assert(loop_source("comptime fn wrong() {for (n,x) in ()'tuple_indexed {let bad:bool=n;}}") matches error ElabErr.TypeMismatch);
+    std.panic.assert(loop_source("comptime fn wrong(v:u32) {for _ in v'tuple_enumerate {}}") matches error ElabErr.InvalidType);
+}
+
+test tuple_iteration_open_shape_evidence_is_lexical {
+    let source =
+        "comptime fn visit(v:S) where S { if Type.predicates.is_tuple(S) { for (_idx,elem) in v'tuple_indexed { let observed = elem'type; } } }";
+    let checked = loop_source(source).unwrap();
+    std.panic.assert(expr_tests.contains(checked.ref, RawOp.INLINE_CONTROL));
+    std
+        .panic
+        .assert(
+            loop_source("comptime fn wrong(v:S) where S { if Type.predicates.is_tuple(S) {} for (_,x) in v'tuple_indexed {} }")
+                matches error ElabErr.InvalidType,
+        );
+    std
+        .panic
+        .assert(
+            loop_source("comptime fn wrong(v:S) where S, U { if Type.predicates.is_tuple(U) { for x in v'tuple_enumerate {} } }")
+                matches error ElabErr.InvalidType,
+        );
+}
+
+test tuple_iteration_private_generic_bodies_preserve_argument_shapes {
+    let source =
+        "comptime fn scores(v:S) -> u32 where S, requires Type.predicates.is_tuple(S) { var n=0u32; for (i,item) in v'tuple_indexed { if item'type == bool { n += 20u32; } else { n += 1u32; } } n } fn run() -> u32 { inline if scores((true,2u32)) + scores((1u8,false)) == 42u32 {42u32} else {0u32} }";
+    let body = loop_source(source).unwrap();
+    std.panic.assert_eq(literals.literal_index(body.ref, ExprId.new(0u32).unwrap()).unwrap(), 42u64);
+}
+
+test tuple_iteration_specializes_only_prechecked_guarded_views {
+    let source =
+        "comptime fn score(v:S) -> u32 where S { if Type.predicates.is_tuple(S) { var sum=0u32; for (i,elem) if i != 1 in v'tuple_indexed { if elem'type == bool { sum += 40u32; } } return sum; } 2u32 } fn run() -> u32 { inline if score(()) + score(1u32) + score((true,false)) == 42u32 {42u32} else {0u32} }";
+    let checked = loop_source(source).unwrap();
+    std.panic.assert_eq(literals.literal_index(checked.ref, ExprId.new(0u32).unwrap()).unwrap(), 42u64);
+    let bad = "comptime fn visit(v:S) where S { if Type.predicates.is_tuple(S) { for x in v'tuple_enumerate {let invalid:bool=1u32;} } }";
+    std.panic.assert(loop_source(bad) matches error ElabErr.TypeMismatch);
+}
+
+test tuple_iteration_each_expansion_has_lexical_exit_targets {
+    let source =
+        "comptime fn count() -> u32 { var sum=0u32; for:outer (i,x) in (1u8,true,2u32)'tuple_indexed { for elem in (true,false)'tuple_enumerate { if i == 1 {break outer;} if not elem {continue;} sum += 42u32; } } sum } fn run() -> u32 { inline if count() == 42u32 {42u32} else {0u32} }";
+    let checked = loop_source(source).unwrap();
+    std.panic.assert_eq(literals.literal_index(checked.ref, ExprId.new(0u32).unwrap()).unwrap(), 42u64);
 }

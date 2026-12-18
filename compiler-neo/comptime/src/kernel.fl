@@ -245,8 +245,9 @@ impl Vm {
         self.observed.push(edge);
     }
 
-    fn load_code(*self, id: DeclId) -> #comptime_host_observe !ComptimeErr ComptimeBc<> {
-        let reply = comptime_host_observe(.ensure_body(id))#;
+    fn load_code(*self, id: DeclId, .instance: ?TermId = null) -> #comptime_host_observe !ComptimeErr ComptimeBc<> {
+        let request: HostObserveReq = if instance is term? do { .ensure_instance { declaration: id, instance: term } } else { .ensure_body(id) }
+        let reply = comptime_host_observe(request)#;
         let bc = reply match {
             .bytecode(code) => {
                 self.replayable.* = false;
@@ -269,7 +270,7 @@ impl Vm {
         args: Slice<ComptimeVal>,
         .instance: ?TermId = null,
     ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
-        let bc = self.load_code(id)#!;
+        let bc = self.load_code(id, .instance = instance)#!;
         tier1.run(self, bc.ref, args, .instance = instance)#
     }
 

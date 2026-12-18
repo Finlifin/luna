@@ -9,7 +9,7 @@ use luna_base.{DeclId, SymId, emit_diag}
 use luna_body_ir.{BodyExprView, BodyIr, BodyWordSink, ExprId, RawPatOp}
 use luna_comptime.StagedSynthDefs;
 use luna_fcu.{Fcu, PerThread, SynthDefinition}
-use luna_pool.{MetaId, RawTermTag, RuntimeEnvId, SemanticPool, TermId, TypeId, data_is_term}
+use luna_pool.{MetaId, RawTermTag, RuntimeEnvId, SemanticPool, TermId, TypeId, TypeRef, data_is_term}
 use std.collections.HashSet;
 use std.prelude.*;
 use unit_elab.{ElabErr, UnitElab}
@@ -164,9 +164,17 @@ fn freeze(unit: UnitElab<>, root: ExprId) -> !ElabErr Frozen where quote fc: *Fc
     Frozen { body: body, keys: keys }
 }
 
-fn elaborate(pt: *PerThread<fc>, input: UnitInput, decl: DeclId) -> #emit_diag !ElabErr Frozen where quote fc: *Fcu {
+fn elaborate(
+    pt: *PerThread<fc>,
+    input: UnitInput,
+    decl: DeclId,
+    .actuals: ?Slice<TypeRef> = null,
+) -> #emit_diag !ElabErr Frozen where quote fc: *Fcu {
     let owner? = input.owner(decl) else { return error ElabErr.InvalidDeclaration; }
     var unit = UnitElab<>.new(decl);
+    if actuals is args? do {
+        unit.ref.subst.extend_from_slice(args);
+    }
     sigs.bind_parameters<fc>(input, unit.ref)!;
     let checked = exprs.elaborate_body(pt, input, unit.ref)#;
     infra_eval.flush_source_diags(unit.ref)#!;
@@ -192,8 +200,13 @@ fn elaborate(pt: *PerThread<fc>, input: UnitInput, decl: DeclId) -> #emit_diag !
     }
 }
 
-pub fn elaborate_fn_body(pt: *PerThread<fc>, input: UnitInput, decl: DeclId) -> #emit_diag !ElabErr BodyIr<> where quote fc: *Fcu {
-    let frozen = elaborate(pt, input, decl)#!;
+pub fn elaborate_fn_body(
+    pt: *PerThread<fc>,
+    input: UnitInput,
+    decl: DeclId,
+    .actuals: ?Slice<TypeRef> = null,
+) -> #emit_diag !ElabErr BodyIr<> where quote fc: *Fcu {
+    let frozen = elaborate(pt, input, decl, .actuals = actuals)#!;
     return error ElabErr.FreezeFailed while not frozen.keys.is_empty();
     frozen.body
 }

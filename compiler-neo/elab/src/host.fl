@@ -33,18 +33,27 @@ fn capture(diagnostics: *Vec<luna_base.CompilerDiag<>>, d: luna_base.CompilerDia
     diagnostics.push(d);
 }
 
-fn load_body(pt: *PerThread<fc>, id: DeclId, input: ?UnitInput, unit: *UnitElab<>) -> HostObserveReply where quote fc: *Fcu {
+fn load_body(
+    pt: *PerThread<fc>,
+    id: DeclId,
+    input: ?UnitInput,
+    unit: *UnitElab<>,
+    .instance: ?TermId = null,
+) -> HostObserveReply where quote fc: *Fcu {
     let source_meta = fc.decls.source(id);
     if fc.decls.body(id) is read? do {
-        let bc = compile_body_to_bc(read.view())! {
-            _ => return failed(),
-        }
-        if source_meta is src? do {
-            if src.owner.modifiers.is_pure {
-                return .observed_body { code: bc, header: src.owner.header_hash, body: src.owner.body_hash }
+        if not read.view().flags.*.has_inline_control {
+            let bc = compile_body_to_bc(read.view())! {
+                _ => return failed(),
             }
+            if source_meta is src? do {
+                if src.owner.modifiers.is_pure {
+                    return .observed_body { code: bc, header: src.owner.header_hash, body: src.owner.body_hash }
+                }
+            }
+            return HostObserveReply.bytecode(bc);
         }
-        return HostObserveReply.bytecode(bc);
+        return failed() while instance.is_none();
     }
 
     -- An enclosing signature can need an implementation before the
@@ -54,7 +63,22 @@ fn load_body(pt: *PerThread<fc>, id: DeclId, input: ?UnitInput, unit: *UnitElab<
     let file? = source.for_decl(id) else { return failed(); }
     var code = DiagCode.new(5220u16);
     var captured = Vec<luna_base.CompilerDiag<>>.new();
-    let body = freeze.elaborate_fn_body(pt, file, id)# {
+
+    -- Keep private instantiations out of the declaration's published
+    -- slot. Different argument lists may require different loop bodies.
+    var substitutions = Vec<TypeRef>.new();
+    if instance is term? do {
+        let pool = fc.pool;
+        return failed() while not pool.contains(term)
+            or pool.tag_of(term) != luna_pool.RawTermTag.VAL_FN
+            or pool.extra_word(term, 0usize) != id.raw_u32();
+        let n = pool.extra_word(term, 1usize).unwrap().as(usize);
+        for i in 0usize..n {
+            let arg? = TermId.from_raw(pool.extra_word(term, 2usize + i).unwrap()) else { return failed(); }
+            substitutions.push(TypeRef.pure_core(arg));
+        }
+    }
+    let body = freeze.elaborate_fn_body(pt, file, id, .actuals = substitutions.as_slice())# {
         luna_base.emit_diag(d) => {
             code = d.code;
             capture(captured.ref, d);
@@ -134,6 +158,13 @@ fn observe(
             }
 
             HostObserveReply.ready(ComptimeVal.from_bool(edge.digest == current))
+        },
+        .ensure_instance { declaration, instance } => {
+            let src? = fc.decls.source(declaration) else { return failed(); }
+            return failed() while not src.owner.modifiers.is_comptime;
+            pt.observe(Observation.new(.src_header_hash, declaration.raw_u32().as(u64), src.owner.header_hash));
+            pt.observe(Observation.new(.src_body_hash, declaration.raw_u32().as(u64), src.owner.body_hash));
+            load_body(pt, declaration, input, unit, .instance = instance)
         },
         .ensure_body(id) => {
             let src? = fc.decls.source(id) else { return failed(); }
