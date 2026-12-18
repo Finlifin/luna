@@ -77,15 +77,21 @@ impl Signature {
     -- expression that has no direct Place must not grant extra roots.
     fn read(fc: *Fcu<>, id: DeclId, .implementation: ?DeclId = null) -> !VerifyErr Self {
         var sig = Self.declared(fc, id)!;
+        var inherited = implementation.is_some();
         if not sig.declares_reach and sig.result.is_some() {
             if (conformance.requirement(fc, id)!) is method? do {
                 let requirement = Self.declared(fc, method)!;
+                inherited = true;
                 sig.declares_reach = requirement.declares_reach;
                 sig.returns.extend_from_slice(requirement.returns.as_slice());
                 sig.views.extend_from_slice(requirement.views.as_slice());
             }
         }
-        sig.resolve_views(fc, implementation.unwrap_or(id))!;
+        let member = implementation.unwrap_or(id);
+        if inherited and sig.views.len() == 1usize {
+            sig.inherited_roots(fc, member)!;
+        }
+        sig.resolve_views(fc, member)!;
         if
             not sig.declares_reach
                 and sig.result.is_some()
@@ -95,6 +101,27 @@ impl Signature {
             sig.returns = closure_origins(fc, sig.result.unwrap(), sig.function.unwrap())!;
         }
         sig
+    }
+
+    -- Ordinary methods carry a return template only for the single
+    -- receiver call resolved at the declaration barrier. Explicit impl
+    -- qualifiers still constrain the implementation itself.
+    fn inherited_roots(*self, fc: *Fcu<>, member: DeclId) -> !VerifyErr void {
+        let source? = fc.decls.source(member) else { return; }
+        return while source.owner.modifiers.is_spec;
+        let contract = fc.contract_words(member)! {
+            _ => return error VerifyErr.CfgMalformed,
+        }
+        let words? = contract else { return; }
+        let width = places.Fact.WIDTH;
+        return error VerifyErr.CfgMalformed while words.len() % width != 0usize;
+        for i in 0usize..words.len() / width {
+            let f = places.Fact.decode(words.as_slice(), i * width).ok_or(VerifyErr.CfgMalformed)!;
+            continue while f.action != .returned;
+            return error VerifyErr.CfgMalformed while f.place.root != .param or f.place.ordinal != 0u32;
+            self.returns.push(f.place);
+            self.views.clear();
+        }
     }
 
     -- Substitute the actual argument path for the spec's formal. The

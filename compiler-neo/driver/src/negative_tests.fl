@@ -769,3 +769,17 @@ test private_callback_checks_do_not_depend_on_module_order_or_previous_success {
     callback_modules("a", "z");
     callback_modules("z", "a");
 }
+
+test inherited_supertrait_view_uses_the_selected_override_and_rejects_its_sibling {
+    let interface =
+        "trait Access { spec fn view(*self) -> MemoryView; "
+        "fn first(*self) -> &Self.as(Access).view(self) ?*u32; } "
+        "trait Reverse :- Access { fn last(*self) -> &Self.as(Access).view(self) ?*u32; } "
+        "struct Pair { left:u32, right:u32, } "
+        "impl Access for Pair { spec fn view(*self) -> MemoryView { self.left'refcell } "
+        "fn first(*self) -> ?*u32 { self.left } } "
+        "impl Reverse for Pair { fn last(*self) -> ?*u32 ";
+    let invalid = std.fmt.format("{}{{ self.right }} }}", interface);
+    let valid = std.fmt.format("{}{{ self.left }} }}", interface);
+    repair(7304u16, invalid.as_str(), valid.as_str());
+}

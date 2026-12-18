@@ -60,8 +60,12 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
         break;
     }
 
-    if owner.modifiers.is_spec {
-        let paths = luna_elab.transparent_view_roots(pt, input, id);
+    if owner.modifiers.is_spec or owner.lexical_parent.is_some() {
+        let paths = if owner.modifiers.is_spec {
+            luna_elab.transparent_view_roots(pt, input, id)
+        } else {
+            luna_elab.inherited_view_roots(pt, input, id)
+        }
         for i in 0usize..paths.len() {
             luna_verify.append_view_root(fc.pool, paths.get(i).unwrap(), words.ref)! {
                 _ => return error DriverErr.CompilationFailed,

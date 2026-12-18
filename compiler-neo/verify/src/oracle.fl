@@ -139,7 +139,9 @@ impl Draft {
             _ => return error VerifyErr.CfgMalformed,
         }
         if contract is words? do {
-            d.decode(words.as_slice(), .spec_projection = sig.result == luna_pool.TermId.ty_memory_view)!;
+            -- Projection templates belong to signature resolution.
+            -- Never widen an explicit implementation return constraint.
+            d.decode(words.as_slice(), .spec_projection = true)!;
         }
         var explicit = false;
         for i in 0usize..d.facts.len() {

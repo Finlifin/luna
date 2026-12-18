@@ -200,6 +200,91 @@ fn is_pack_call(fc: *Fcu<>, input: UnitInput, id: HirNodeId) -> bool {
     identity_pack(fc, file, target).is_some()
 }
 
+-- A trait method may project through a specification declared by a
+-- different trait. Its implementation is selected in the implementing
+-- type's actual lexical environment, with the same where assumptions as
+-- the method body. Keep the result in formal-relative coordinates.
+pub fn inherited_view_roots(
+    pt: *luna_fcu.PerThread<fc>,
+    input: UnitInput,
+    member: DeclId,
+) -> Vec<TermId> where quote fc: *Fcu {
+    let selected? = inherited_view(pt, input, member) else { return Vec<TermId>.new(); }
+    let file? = input.for_decl(selected) else { return Vec<TermId>.new(); }
+    transparent_view_roots(pt, file, selected)
+}
+
+fn inherited_view(
+    pt: *luna_fcu.PerThread<fc>,
+    input: UnitInput,
+    member: DeclId,
+) -> ?DeclId where quote fc: *Fcu {
+    let method = input.owner(member)?;
+    let parent = input.relocate(method.lexical_parent?)?;
+    return null while input.owner(parent)?.item_tag != .impl_trait_def;
+    var binder = sigs.Binder.open(fc, input, parent)! {
+        _ => return null,
+    }
+    let impl_head = binder.expression(binder.owner.node, 0usize)?;
+    let subject = binder.subject()! {
+        _ => return null,
+    }
+    var args = Vec<TermId>.new();
+    let iface = infra_impls.trait_head(binder.ref, impl_head, args.ref, .subject = subject)! {
+        _ => return null,
+    }
+    let required = binder.member(iface, method.name)?;
+    let sig = sigs.function_core(fc, fc.decls.signature(required)?.term())?;
+    let pool = fc.pool;
+    let result = TermId.from_raw(pool.extra_word(sig, 0usize)?)?;
+    return null while pool.tag_of(result) != RawTermTag.refinement
+        or pool.extra_word(result, 1usize) != TermId.ty_reachability.raw_u32();
+    let call = TermId.from_raw(pool.extra_word(result, 2usize)?)?;
+    return null while pool.tag_of(call) != RawTermTag.comptime_call
+        or pool.extra_word(call, 1usize) != TermId.ty_memory_view.raw_u32()
+        or pool.extra_word(call, 2usize) != 1u32
+        or pool.extra_word(call, 3usize) != 1u32;
+    let view = DeclId.new(pool.extra_word(call, 0usize)?)?;
+    let file = input.for_decl(view)?;
+    let declaration = file.owner(view)?;
+    let protocol = file.relocate(declaration.lexical_parent?)?;
+    return null while protocol == iface or file.owner(protocol)?.item_tag != .trait_def;
+
+    -- Only a direct projection of Self on the original receiver can
+    -- reuse the selected template without rebasing its formal paths.
+    let head = TermId.from_raw(pool.extra_word(call, 4usize)?)?;
+    let actual = TermId.from_raw(pool.extra_word(call, 5usize)?)?;
+    return null while pool.tag_of(head) != RawTermTag.rigid_type
+        or pool.data_of(head) != iface.raw_u32()
+        or not (pool.tag_of(actual) matches .bound or .bound_large);
+    let (_, ordinal, sort) = pool.bound_parts(actual);
+    return null while ordinal != 0u32 or sort != 2u32;
+
+    var unit = unit_elab.UnitElab<>.new(parent);
+    ingest.register_protocols<fc>(input, unit.ref);
+    infra_contracts.bind<fc>(unit.ref, input, parent)! {
+        _ => return null,
+    }
+    let hit =
+        luna_resolution
+            .select_trait_impl(
+                pt,
+                luna_pool.TypeRef.pure_core(subject),
+                protocol,
+                Slice<luna_pool.TypeRef>.empty(),
+                .runtime_phase,
+                unit.ref.overlay,
+                unit.ref.inf,
+                unit.ref.ptc,
+            );
+    let .selected(w) = hit else { return null; }
+    let implementation = w.kind match {
+        .frozen_impl(d) or .mounted_named_impl(d) => d,
+        _ => return null,
+    }
+    binder.member(implementation, declaration.name).unwrap_or(view)
+}
+
 pub fn transparent_view_roots(
     pt: *luna_fcu.PerThread<fc>,
     input: UnitInput,
