@@ -1694,3 +1694,18 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 - `cargo test -p fcu_iir --test cgu_and_llvm_emit -- --test-threads=1`：21/21 通过。
 - `cargo test -p luna --test fcu_case_enum_cabi_e2e -- issue_0382_and_0383 --test-threads=1`：1/1 通过（`-O0`/`-O2`）。
 - 使用刷新后的 `./target/release/luna` 实测 `issues/0382-pattern-enum-niche/repro.fl` 与 `issues/0383-pattern-enum-constant/repro.fl` 均 1/1 通过。
+
+### 2026-12-18 · @Astra · #0384 Stage-0 修复与 release 分发
+
+`dev` 已提交 `eeadafcbc`（`fix(fcu_iir): propagate pattern-enum niches through newtype and struct wrappers`），并已刷新 `./target/release/luna`（`28,973,112` bytes，SHA-256 `de8c89170b4d98b62b40a2ff3e13e694d60e65b4330397b2a235e141f8745162`），可直接继续包装型 ID 迁移与自举构建。
+
+根因与变更：
+- `compiler/fcu/src/{fcu,lib}.rs`、`compiler/fcu_elab/src/nominals.rs`、`compiler/comptime_vm/src/world.rs`：新增 `StructuralNiche` 与 `Fcu::structural_pattern_enum_niche`，将非 DST 定宽离散位模式枚举的未覆盖位编码经透明 `newtype` 与非 volatile、非 `^attrs.packed.bit` 的 `struct` 包装向上传递；在 `Optional`、`Union`、`^attrs.packed.bit`、volatile 及自定义 `OptionCase` 边界自动截断，确保外层缺席与内层已有缺席值绝不混淆。
+- `compiler/fcu_iir/src/{llvm_emit,cgu}.rs`、`compiler/luna/src/fcu_driver.rs`：接通结构化 niche 的 `null` 构造、按字段路径 `extractvalue` + `icmp ne` 判空、常量 `ValOptional`（同步修正 `ValBitVec` 32 位词打包）、CGU 布局依赖字段递归追踪以及带 `Drop` 包装体的 `?T` 析构胶水；`COMPILER_CODEGEN_ABI_VERSION` 升至 `22`。
+- `compiler/luna/tests/fcu_case_enum_cabi_e2e.rs`：新增 `-O0`/`-O2` 端到端回归测试 `issue_0384_wrapped_enum_niche_propagation_and_boundaries`（覆盖单字段泛型包装、newtype、多层嵌套、多字段结构体、`??T`、`?HoldsOpt` 与 `DropGuard`）。
+
+验证：
+- `cargo test -p fcu -p fcu_iir --lib -- --test-threads=1`：5/5 + 23/23 通过。
+- `cargo test -p fcu_iir --test cgu_and_llvm_emit -- --test-threads=1`：21/21 通过。
+- `cargo test -p luna --test fcu_case_enum_cabi_e2e -- issue_0384 --test-threads=1`：1/1 通过（`-O0`/`-O2`）。
+- 使用刷新后的 `./target/release/luna` 实测 `issues/0382`、`issues/0383`、`issues/0384` 三条复现均 1/1 通过。
