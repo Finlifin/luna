@@ -217,7 +217,7 @@ pub fn elaborate_decl_sig(pt: *PerThread<fc>, input: UnitInput, decl: DeclId) ->
             ElabEnv.fcu() => fc,
             ElabEnv.pt() => worker,
             ElabEnv.target() => fc.target.*,
-            ElabEnv.mode() => .debug,
+            ElabEnv.mode() => if input.build_inputs is snapshot? do { snapshot.mode } else { .debug },
         }
         return result! {
             err => {

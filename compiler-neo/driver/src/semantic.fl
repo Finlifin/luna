@@ -77,6 +77,7 @@ fn compile_resolved(
             _ => {},
         }
     }
+    let build_mode = project.build_mode.*;
     let primary = project.primary.*;
     var names = Vec<SymId>.new();
     for i in 0usize..project.packages.len() {
@@ -123,8 +124,12 @@ fn compile_resolved(
         ranges.push(range);
         inputs.push(input);
     }
+    let snapshot = luna_elab.BuildInputs.capture(fc, build_mode)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
     let source_names = luna_elab.SourceNames.collect(files.as_slice(), ranges.as_slice());
     for i in 0usize..inputs.len() {
+        inputs[i].build_inputs.* = snapshot;
         inputs[i].source_names.* = source_names.ref;
         inputs[i].links.* = links.ref;
         inputs[i].memo.* = memo.ref;

@@ -124,6 +124,10 @@ fn builtin_value(fc: *Fcu<>, input: UnitInput, decl: DeclId, node: luna_hir.HirN
     -- the identity and checked signature of its defining declaration.
     return error ElabErr.InvalidDeclaration while ingest.compiler_symbol(input, decl) != name;
     let sig = fc.decls.signature(decl).ok_or(ElabErr.InvalidDeclaration)!.term();
+    if symbol == "build_mode" or symbol == "build_target" {
+        let snapshot = input.build_inputs.ok_or(ElabErr.InvalidDeclaration)!;
+        return snapshot.value(fc, symbol, sig);
+    }
     if sig == TermId.TY_TYPE {
         var binder = sigs.Binder.open(fc, input, decl)!;
         return binder.intrinsic(name);

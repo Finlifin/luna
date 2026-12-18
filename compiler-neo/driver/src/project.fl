@@ -16,6 +16,7 @@ use std.prelude.*;
 use vfs_kit.Vfs;
 
 struct Project {
+    build_mode: luna_base.BuildMode,
     primary: PackageId,
     roots: Vec<PackageId>,
     sysroot_count: usize,
@@ -227,6 +228,7 @@ fn read_project(
         feed(hash.ref, map.text(FileId.from_raw(i.as(u32)).unwrap()).unwrap());
     }
     Project {
+        build_mode: opts.build_mode,
         configuration: configuration,
         primary: graph.packages[graph.primary_index].id.*,
         roots: roots,

@@ -1,6 +1,7 @@
 {-
     `luna_elab` — 原生代数效应 Elaboration 引擎显式导出入口。
 -}
+pub use build_inputs.BuildInputs;
 pub use candidate.{CandidateOutcome, TrialTx, probe_candidate}
 pub use env.{ElabEnv, ThreadView}
 pub use freeze.{elaborate_and_publish_body, elaborate_fn_body}
