@@ -409,6 +409,29 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.splice_packet(n, local, ports)
     }
 
+    -- A probe cannot execute the generator. A direct quote still has
+    -- checked result evidence underneath its gradual container. Follow
+    -- only immutable aliases and block tails, never guess from context.
+    fn observed_result(*self, code: ExprId) -> ?TypeRef {
+        let body = self.unit.*.body.body;
+        var current = code;
+        for _ in 0usize..128usize {
+            let view = luna_body_ir.BodyExprView<.body = body> { id: current }
+            current = view match {
+                .quote_op(q) => return body.ty_of(ExprId.new(q.fragment)?),
+                .control_flow(.block { result, ... }) => result?,
+                .local_read(slot) => {
+                    let meta = body.locals_slice().get(slot.index())?;
+                    return null while meta.is_mutable or meta.is_param or not meta.is_comptime;
+                    let (_, init) = expr_stage.local_binding(body, slot, current.index())?;
+                    init
+                },
+                _ => return null,
+            }
+        }
+        null
+    }
+
     fn splice_packet(*self, n: HirNode, code: ExprId, ports: Slice<CodePort>) -> !ElabErr ExprId {
         let t = self.value_type(code);
         var words = Vec<BodyOperand>.new();
@@ -417,7 +440,10 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             words.push(.symbol(ports[i].name.*));
             words.push(.local(ports[i].local.*));
         }
-        let result = self.runtime_port(self.signature_term(t.core, 0usize)!)!;
+        var result = self.runtime_port(self.signature_term(t.core, 0usize)!)!;
+        if self.observing_inline.* and result == ty(TermId.ty_any) {
+            result = self.observed_result(code).unwrap_or(result);
+        }
         self.packet(n, RawOp.splice_expr, .expr(code), words.as_slice(), result)
     }
 
@@ -799,4 +825,26 @@ test computed_self_survives_gradual_code_relocation {
     std.panic.assert_eq(body.ty_of(body.root.unwrap()).unwrap(), ty(TermId.ty_u32));
     std.panic.assert(not expr_tests.contains(body.ref, RawOp.quote_expr));
     std.panic.assert(not expr_tests.contains(body.ref, RawOp.splice_expr));
+}
+
+test inline_probe_recovers_a_gradual_quote_through_immutable_bindings {
+    var diag = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "fn run() -> u32 { inline if true { const code: <|-Type.vars.Any> = do { "
+                "let a: <|-Type.vars.Any> = '(42u32); a }; ~<code> } else { 0u32 } }",
+                diag.ref,
+            )
+            .unwrap();
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.splice_expr));
+    let wrong =
+        expr_tests
+            .program(
+                "fn run() -> u32 { inline if false { const code: <|-Type.vars.Any> = do { "
+                "let a: <|-Type.vars.Any> = '(false); a }; ~<code> } else { 0u32 } }",
+                diag.ref,
+            );
+    std.panic.assert(wrong.is_err());
+    std.panic.assert_eq(diag, diag_codes.E2202.number);
 }
