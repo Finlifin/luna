@@ -218,3 +218,21 @@ test analysis_allocator {
     }
     check(arena.live_allocations() == 0usize);
 }
+
+fn view_node(graph: *G, index: G.NodeId) -> &graph.node_storage() ?*G.NodeWeight where G :- GraphView {
+    graph.node_weight(index)
+}
+
+fn view_edge(graph: *G, index: G.EdgeId) -> &graph.edge_storage() ?*G.EdgeWeight where G :- GraphView {
+    graph.edge_weight(index)
+}
+
+test weight_views_preserve_the_store_across_generic_dispatch {
+    var g = diamond();
+    check(view_node(g.ref, 2usize).unwrap().* == 2usize);
+    check(view_edge(g.ref, 1usize).unwrap().* == 42usize);
+    check(view_node(g.ref, g.len()).is_none());
+    check(view_edge(g.ref, g.edges_len()).is_none());
+    let _ = g.add_node(11usize);
+    check(view_node(g.ref, g.len() - 1usize).unwrap().* == 11usize);
+}

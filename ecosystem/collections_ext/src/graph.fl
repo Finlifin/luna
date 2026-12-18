@@ -8,7 +8,7 @@
 -}
 use builtin.fmt.Debug;
 use builtin.iterator.emit_item;
-use builtin.{Clone, Copy, Eq, Tuple, Type, usize, void}
+use builtin.{Clone, Copy, Eq, MemoryView, Tuple, Type, usize, void}
 use errors.GraphErr;
 use std.mem.AllocErr;
 
@@ -25,10 +25,15 @@ pub trait GraphView {
     assoc NodeWeight: Type;
     assoc EdgeWeight: Type;
 
+    -- The two stores can grow independently. A weight pointer borrows
+    -- its backing store, including through generic dispatch.
+    spec fn node_storage(*self) -> MemoryView;
+    spec fn edge_storage(*self) -> MemoryView;
+
     fn node_count(*self) -> usize;
     fn edge_count(*self) -> usize;
-    fn node_weight(*self, node: NodeId) -> ?*NodeWeight;
-    fn edge_weight(*self, edge: EdgeId) -> ?*EdgeWeight;
+    fn node_weight(*self, node: NodeId) -> &self.node_storage() ?*NodeWeight;
+    fn edge_weight(*self, edge: EdgeId) -> &self.edge_storage() ?*EdgeWeight;
     fn edge_endpoints(*self, edge: EdgeId) -> ?Tuple<NodeId, NodeId>;
     inline fn neighbors(*self, node: NodeId) -> #emit_item<Tuple<EdgeId, NodeId>> void;
 }
@@ -45,6 +50,6 @@ pub trait MutGraph :- GraphView {
     fn add_edge(*self, from: NodeId, to: NodeId, weight: EdgeWeight) -> ![GraphErr, AllocErr] EdgeId;
     fn remove_node(*self, node: NodeId) -> ?NodeWeight;
     fn remove_edge(*self, edge: EdgeId) -> ?EdgeWeight;
-    fn node_weight_mut(*self, node: NodeId) -> ?*NodeWeight;
-    fn edge_weight_mut(*self, edge: EdgeId) -> ?*EdgeWeight;
+    fn node_weight_mut(*self, node: NodeId) -> &self.node_storage() ?*NodeWeight;
+    fn edge_weight_mut(*self, edge: EdgeId) -> &self.edge_storage() ?*EdgeWeight;
 }

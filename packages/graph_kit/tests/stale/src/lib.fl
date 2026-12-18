@@ -1,0 +1,32 @@
+use graph_kit.{Graph, GraphView}
+use std.prelude.*;
+
+fn node(graph: *G, id: G.NodeId) -> &graph.node_storage() ?*G.NodeWeight where G :- GraphView {
+    graph.node_weight(id)
+}
+
+fn edge(graph: *G, id: G.EdgeId) -> &graph.edge_storage() ?*G.EdgeWeight where G :- GraphView {
+    graph.edge_weight(id)
+}
+
+pub fn stale_after_node_growth() -> u32 {
+    var graph = Graph<u32, u32>.new();
+    let a = graph.add_node(1u32);
+    let prior = node(graph.ref, a).unwrap();
+    let _ = graph.add_node(2u32);
+    prior.*
+}
+
+pub fn stale_after_edge_growth() -> u32 {
+    var graph = Graph<u32, u32>.new();
+    let a = graph.add_node(1u32);
+    let b = graph.add_node(2u32);
+    let id = graph.add_edge(a, b, 3u32)! {
+        _ => return 0u32,
+    }
+    let prior = edge(graph.ref, id).unwrap();
+    let _ = graph.add_edge(b, a, 4u32)! {
+        _ => return 0u32,
+    }
+    prior.*
+}

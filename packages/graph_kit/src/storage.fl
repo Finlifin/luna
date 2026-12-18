@@ -185,15 +185,18 @@ impl GraphView for Graph<N, E, .A = A, .allocator = alloc> where N, E, A :- Allo
     assoc NodeWeight: Type = N;
     assoc EdgeWeight: Type = E;
 
+    spec fn node_storage(*self) -> MemoryView = self.vertices.buffer();
+    spec fn edge_storage(*self) -> MemoryView = self.edges.buffer();
+
     fn node_count(*self) -> usize = self.len();
     fn edge_count(*self) -> usize = self.edges_len();
 
-    fn node_weight(*self, node: usize) -> &self.vertices.buffer() ?*N {
+    fn node_weight(*self, node: usize) -> &self.node_storage() ?*N {
         let v? = self.vertices.get_ref(node) else { return null; }
         v.value
     }
 
-    fn edge_weight(*self, edge: usize) -> &self.edges.buffer() ?*E {
+    fn edge_weight(*self, edge: usize) -> &self.edge_storage() ?*E {
         let e? = self.edges.get_ref(edge) else { return null; }
         e.value
     }
