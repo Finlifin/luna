@@ -37,7 +37,7 @@ derive Clone, Copy for Argument;
 fn static_target(body: *BodyIr<>, id: ExprId, witness: bool) -> !ElabErr ?DeclId {
     let view = BodyExprView<.body = body> { id: id }
     view match {
-        .constant(.function(d)) if not witness => return d,
+        .constant(.function(d)) or .call(.function { decl: d, ... }) if not witness => return d,
         .call(.method { member, iface: _, subject: _, interface_arguments: _, method_arguments: _ })
             if witness => return member,
         .invalid or .other(_) => return error ElabErr.InvalidCall,
@@ -818,8 +818,20 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         env: RuntimeEnvId,
     ) -> !ElabErr ExprId {
         var words = Vec<BodyOperand>.new();
-        words.push(.word(metas.len().as(u32)));
+
+        -- Inherited slots precede the method's own generic arguments.
+        -- Quote contracts address this prefix by substitution ordinal.
+        let body = self.unit.*.body.body;
+        let view = BodyExprView<.body = body> { id: callee }
+        let inherited = view match {
+            .call(.function { arguments, ... }) => expr_methods.type_arguments(body, arguments.types)!,
+            _ => Vec<TypeRef>.new(),
+        }
+        words.push(.word((inherited.len() + metas.len()).as(u32)));
         words.push(.env(env));
+        for i in 0usize..inherited.len() {
+            words.push(.ty(inherited.get(i).unwrap()));
+        }
         for i in 0usize..metas.len() {
             let actual = self
                 .unit

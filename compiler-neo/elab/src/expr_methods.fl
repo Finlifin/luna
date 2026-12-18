@@ -609,6 +609,27 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         picked
     }
 
+    -- Retain the substitution that selected this method. The signature
+    -- can erase an unused binder even when the contract or body needs it.
+    fn inherent_callee(*self, n: HirNode, member: *Inherent, t: TypeRef) -> !ElabErr ExprId {
+        let sig = self.inherent_signature(member, t)!;
+        let decl = member.id.*;
+
+        -- The VM binds the receiver in its own frame. Only runtime calls
+        -- carry the impl slots through verification and monomorphization.
+        if member.inputs.is_empty() or self.phase() == .comptime_phase {
+            return self.emit(n, RawOp.function, decl.raw_u32().as(u64), sig);
+        }
+
+        var words = Vec<BodyOperand>.new();
+        words.push(.word(member.inputs.len().as(u32)));
+        words.push(.env(RuntimeEnvId.empty));
+        for i in 0usize..member.inputs.len() {
+            words.push(.ty(member.inputs.get(i).unwrap()));
+        }
+        self.packet(n, RawOp.function_instance, .decl(decl), words.as_slice(), sig)
+    }
+
     fn inherent_signature(*self, member: *Inherent, t: TypeRef) -> !ElabErr TypeRef {
         let sig = self.signature(member.id.*)!;
         let parent = member.parent.*;
@@ -763,12 +784,11 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let picked = self.inherent_member(t, name, false)!;
 
         if picked is member? do {
-            let sig = self.inherent_signature(member.ref, t)!;
-            let method = self.emit(n, RawOp.function, member.id.raw_u32().as(u64), sig);
+            let method = self.inherent_callee(n, member.ref, t)!;
             let by_ref = if self.input.*.for_decl(member.id) is f? do {
                 f.owner(member.id).unwrap().modifiers.is_comptime
             } else {
-                fc.pool.tag_of(sig.core) == RawTermTag.comptime_function
+                fc.pool.tag_of(self.value_type(method).core) == RawTermTag.comptime_function
             }
 
             return Invocation { callee: method, receiver: receiver, by_ref: by_ref, subject: t }
@@ -788,8 +808,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
                 let inputs = infra_inherent.receiver_inputs(head.ref, t)!;
                 let member = Inherent { id: id, parent: parent, inputs: inputs }
-                let sig = self.inherent_signature(member.ref, t)!;
-                let method = self.emit(n, RawOp.function, id.raw_u32().as(u64), sig);
+                let method = self.inherent_callee(n, member.ref, t)!;
 
                 return Invocation { callee: method, receiver: receiver, by_ref: true, subject: t }
             }

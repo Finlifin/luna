@@ -74,6 +74,10 @@ where
     pending_effect: ?luna_comptime.ComptimeSideEffect = null,
     pub deferred_diags: Vec<luna_base.CompilerDiag<>, .A = A, .allocator = allocator>,
     pub staged: StagedSynthDefs,
+
+    -- Contract terms refer to the impl substitution directly. Body
+    -- terms keep the enclosing method frame until specialization.
+    pub contract_end: usize = 0usize,
     pub body: BodyIrBuilder<.A = A, .allocator = allocator>,
 }
 

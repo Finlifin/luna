@@ -323,6 +323,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn check_owner(*self, owner: HirOwnerRecord, id: HirNodeId, result: ?TypeRef) -> !ElabErr ExprId {
         self.checking_contract.* = true;
         infra_contracts.lower(self, owner)!;
+        self.unit.*.contract_end.* = self.unit.*.body.body.expr_count();
         self.checking_contract.* = false;
         self.body_result(id, result)
     }

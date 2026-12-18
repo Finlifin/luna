@@ -210,3 +210,18 @@ test opaque_string_borrows_remain_read_only_through_wrappers {
             "fn run() -> usize { relay(\"abc\") }",
         );
 }
+
+test inherent_quote_contract_receives_the_selected_substitution {
+    let path = std.fmt.format("/tmp/quote-contract-{}.fl", std.process.id());
+    let req = requests.SemanticRequest { path: path.as_str() }
+    var compiler = engine.DriverEngine<>.new(requests.SessionOptions.default_options());
+    let source =
+        "struct Bucket where T, quote a:lift *u32 {} "
+        "impl Bucket<T,a> where T, quote a:lift *u32 { "
+        "fn observe(*self) where outcomes read(a) {} "
+        "fn accept(*self, x:U) where U, outcomes read(a) and system() {} } "
+        "fn run(b:Bucket<u32,a>) where quote a:lift *u32 { b.observe(); b.accept<u32>(1u32); }";
+    compiler.set_overlay(req.path, source).unwrap();
+    let result = compiler.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(result.exit_code, 0i32);
+}

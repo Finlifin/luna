@@ -80,7 +80,13 @@ impl BodyWordSink for Audit {
 
 -- An impl binder can identify an address without containing a pointer
 -- constant. Confirm both the lexical binder and the unlifted carrier.
-fn bound_carrier(fc: *Fcu<>, file: UnitInput, owner: DeclId, term: TermId) -> !ElabErr TypeRef {
+fn bound_carrier(
+    fc: *Fcu<>,
+    file: UnitInput,
+    owner: DeclId,
+    term: TermId,
+    contract: bool,
+) -> !ElabErr TypeRef {
     var scope = sigs.Binder.open(fc, file, owner)!;
     let parent = scope.ref.parent().ok_or(ElabErr.FreezeFailed)!;
     let outer = file.owner(parent).ok_or(ElabErr.FreezeFailed)!;
@@ -91,13 +97,15 @@ fn bound_carrier(fc: *Fcu<>, file: UnitInput, owner: DeclId, term: TermId) -> !E
         continue while not (edge.element matches .clause(.clause_parameter))
             or not infra_binders.has(edge.flags, 1u16);
         let name = edge.name.ok_or(ElabErr.FreezeFailed)!;
-        continue while scope.ref.binding(name)! != term;
+        let binding? = scope.ref.binding(name)! else { continue; }
+        let origin = if contract { spec_views.contract_origin(scope.ref, binding)! } else { binding }
+        continue while origin != term;
         return TypeRef.pure_core(scope.ref.clause_domain(name)!);
     }
     error ElabErr.FreezeFailed
 }
 
-fn validate(fc: *Fcu<>, body: *BodyIr<>, source: ?UnitInput) -> !ElabErr void {
+fn validate(fc: *Fcu<>, body: *BodyIr<>, source: ?UnitInput, contract_end: usize) -> !ElabErr void {
     let root? = body.root.* else { return error ElabErr.FreezeFailed; }
     return error ElabErr.FreezeFailed while root.index() >= body.expr_count();
 
@@ -130,7 +138,7 @@ fn validate(fc: *Fcu<>, body: *BodyIr<>, source: ?UnitInput) -> !ElabErr void {
                         if fc.pool.sort(term) == .runtime_val
                             and (fc.pool.tag_of(term) matches .bound or .bound_large) => {
                         let file = source.ok_or(ElabErr.FreezeFailed)!;
-                        let expected = bound_carrier(fc, file, body.owner.*, term)!;
+                        let expected = bound_carrier(fc, file, body.owner.*, term, i < contract_end)!;
                         return error ElabErr.FreezeFailed while t != expected;
                     },
                     .comptime_value(_) or .staged_value(_) or .term(_) => {
@@ -198,10 +206,11 @@ fn freeze(
     return error ElabErr.FreezeFailed while not unit.deferred_diags.is_empty();
     close_region<fc>(unit.ref)!;
     let keys = snapshot(unit.ref.staged);
+    let contract_end = unit.contract_end;
     let body = unit.body.finish(root)! {
         _ => return error ElabErr.FreezeFailed,
     }
-    validate(fc, body.ref, source)!;
+    validate(fc, body.ref, source, contract_end)!;
     Frozen { body: body, keys: keys }
 }
 
