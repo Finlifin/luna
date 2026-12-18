@@ -109,6 +109,20 @@ impl Place {
         }
     }
 
+    fn pointee(self, id: ExprId) -> !VerifyErr Self {
+        var target = self.project(0u32, id)!;
+        target.indirect += 1u32;
+        target
+    }
+
+    -- A dependency on the address of a container does not borrow the
+    -- storage reached through a pointer loaded from that container.
+    fn reached_through(self, owner: Self) -> bool {
+        return false while not owner.covers(self) or owner.depth == self.depth;
+        let suffix = 1u32.wrapping_shl(self.depth - owner.depth) - 1u32;
+        builtin.math.bit_and(self.indirect, suffix) != 0u32
+    }
+
     fn rebase(self, base: Self, id: ExprId) -> !VerifyErr Self {
         let depth = base.depth + self.depth;
         return error VerifyErr.MemoryBudgetExceeded(id) while depth > 4u32;

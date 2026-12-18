@@ -160,6 +160,13 @@ fn views(
             }
             views(pool, body, x, out, depth + 1u32, .bindings = bindings, .slot = true)!;
         },
+        .memory(.unary { op: .read_ptr, value: x }) => {
+            let first = out.len();
+            views(pool, body, x, out, depth + 1u32, .bindings = bindings)!;
+            for i in first..out.len() {
+                out.set(i, out.get(i).unwrap().pointee(id)!);
+            }
+        },
         .spec_op(.unary { kind: _, operand: x })
         or .spec_op(.cell { target: x, range: _ })
         or .memory(

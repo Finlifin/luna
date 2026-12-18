@@ -62,6 +62,20 @@ test a_single_footprint_resolves_overlapping_actuals_before_invalidation {
     );
 }
 
+test killing_loaded_storage_preserves_the_owner_but_not_the_old_pointer {
+    repair(
+        7302u16,
+        "struct Cell { ptr:*u32, tag:u32, } impl Cell { "
+        "pub spec fn region(*self) -> MemoryView { self.ptr.*'refcell } "
+        "pub fn release(*self) where outcomes kill(self.region()) {} } "
+        "fn run(p:*Cell) -> u32 { let q = p.ptr.*; p.release(); q.* }",
+        "struct Cell { ptr:*u32, tag:u32, } impl Cell { "
+        "pub spec fn region(*self) -> MemoryView { self.ptr.*'refcell } "
+        "pub fn release(*self) where outcomes kill(self.region()) {} } "
+        "fn run(p:*Cell) -> u32 { let q = p.ptr.*; p.release(); p.tag.* }",
+    );
+}
+
 test private_borrow_inference_does_not_cross_a_public_boundary {
     repair(7304u16, "pub fn borrow(p:*u32) -> *u32 { p }", "fn borrow(p:*u32) -> *u32 { p }");
 }

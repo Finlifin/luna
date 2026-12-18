@@ -196,7 +196,7 @@ impl Analysis {
                     let local = LocalIdx.new(p.ordinal).ok_or(VerifyErr.CfgMalformed)!;
                     graph.transfer(.local(local), .register(id), id)!;
                 } else {
-                    graph.depend(.register(id), p);
+                    graph.depend(.register(id), p.pointee(id)!);
                 }
             }
 

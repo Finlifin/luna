@@ -203,6 +203,7 @@ impl DependencyGraph {
     fn invalidate(*self, p: Place, .layout_only: bool = false) {
         for i in 0usize..self.edges.len() {
             var link = self.edges.get(i).unwrap();
+            continue while p.reached_through(link.place);
             continue while not p.overlaps(link.place);
             if layout_only {
                 link.invalidated = link.invalidated or (link.layout_dependent and p.covers(link.place));
