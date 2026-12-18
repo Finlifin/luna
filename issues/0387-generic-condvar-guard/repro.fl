@@ -1,0 +1,13 @@
+use std.sync.{Condvar, Mutex, Send}
+
+struct Gate where T :- Send {
+    state: Mutex<T>,
+    ready: Condvar,
+}
+
+impl Gate<T> where T :- Send {
+    fn wait(*self) {
+        let guard = self.ready.wait_while(self.state.lock(), |value| false);
+        let state = guard.as_ptr();
+    }
+}
