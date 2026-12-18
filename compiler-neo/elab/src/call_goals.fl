@@ -202,6 +202,9 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
             let formal = self.signature_term(sig, 2usize + a.index)!;
             var expected = self.apply_type(formal, metas, env);
+            if expected is domain? do {
+                expected = self.reduce_type_call(domain)!;
+            }
             if expected.is_none() and not a.defaulted {
                 if self.numeric_default(a.source) is fallback? do {
                     if not retry {

@@ -14,6 +14,7 @@ pub struct UnitInput {
     -- Scope of default argument expressions while elaborating a call.
     default_owner: ?DeclId = null,
     attribute_stack: ?*infra_attrs.AttributeFrame = null,
+    type_calls: ?*calls.TypeCall = null,
     pub build_inputs: ?build_inputs.BuildInputs = null,
     pub attrs_root: ?ModuleId = null,
     pub builtin_root: ?ModuleId = null,
