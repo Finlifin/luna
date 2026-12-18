@@ -208,6 +208,13 @@ impl:compound Reader {
             },
             163u8 => .propagate(self.expr(x)?),
             167u8 => .async_op(self.expr(x)?),
+            168u8 =>
+                .using_pool {
+                    computation: self.expr(x)?,
+                    pool: self.expr(self.word(0usize)?)?,
+                    acquire: self.expr(self.word(1usize)?)?,
+                    release: self.expr(self.word(2usize)?)?,
+                },
             _ => null,
         }
     }

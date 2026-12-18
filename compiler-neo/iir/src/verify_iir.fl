@@ -95,7 +95,7 @@ impl Types {
 
 fn origin_required(op: RawIirOp) -> bool {
     op.raw match {
-        29u8..=33u8 or 43u8 or 44u8 or 53u8 or 55u8..=59u8 or 61u8 or 62u8 or 67u8..=80u8 => true,
+        29u8..=33u8 or 43u8 or 44u8 or 53u8 or 55u8..=59u8 or 61u8 or 62u8 or 67u8..=80u8 or 82u8 => true,
         _ => false,
     }
 }
@@ -104,6 +104,45 @@ fn check_origin(op: RawIirOp, span: ItemRelSpan) -> !IirVerifyErr void {
     return while not origin_required(op);
     let valid = if span.is_expansion() { span.expansion_id().is_some() } else { span.rel_len > 0u32 and span.to_file_range(0u32).is_some() }
     return error IirVerifyErr.MissingDiagnosticSpan while not valid;
+}
+
+fn pool_function(pool: *SemanticPool<>, core: TermId) -> !IirVerifyErr TermId {
+    var t = core;
+    for i in 0usize..32usize {
+        let tag = pool.tag_of(t);
+        if tag == RawTermTag.FUNCTION {
+            return error IirVerifyErr.ErrorEffectAbiMismatch while pool.extra_word(t, 1usize) != 4u32;
+            return t;
+        }
+        return error IirVerifyErr.ErrorEffectAbiMismatch while tag != RawTermTag.UNSAFE_FUNCTION and tag != RawTermTag.PURE_FUNCTION;
+        t = TermId.from_raw(pool.data_of(t)).ok_or(IirVerifyErr.MalformedTypeRef)!;
+    }
+    error IirVerifyErr.MalformedTypeRef
+}
+
+fn pool_formal(pool: *SemanticPool<>, f: TermId, i: usize) -> !IirVerifyErr TermId {
+    TermId.from_raw(pool.extra_word(f, i).ok_or(IirVerifyErr.MalformedTypeRef)!).ok_or(IirVerifyErr.MalformedTypeRef)
+}
+
+fn pool_callbacks(pool: *SemanticPool<>, provider: TermId, acquire: TermId, release: TermId) -> !IirVerifyErr void {
+    let a = pool_function(pool, acquire)!;
+    let b = pool_function(pool, release)!;
+    let bytes = pool_formal(pool, a, 0usize)!;
+    let count = pool_formal(pool, a, 4usize)!;
+    let receipt = pool_formal(pool, a, 5usize)!;
+    return error IirVerifyErr.ErrorEffectAbiMismatch while pool.tag_of(provider) != RawTermTag.POINTER
+        or pool.tag_of(bytes) != RawTermTag.POINTER
+        or pool.data_of(bytes) != TermId.TY_U8.raw_u32()
+        or pool.tag_of(count) != RawTermTag.POINTER
+        or pool.data_of(count) != TermId.TY_USIZE.raw_u32()
+        or pool.tag_of(receipt) != RawTermTag.POINTER
+        or pool_formal(pool, a, 2usize)! != provider
+        or pool_formal(pool, a, 3usize)! != TermId.TY_USIZE
+        or pool_formal(pool, b, 0usize)! != TermId.TY_VOID
+        or pool_formal(pool, b, 2usize)! != provider
+        or pool_formal(pool, b, 3usize)! != bytes
+        or pool_formal(pool, b, 4usize)! != TermId.TY_USIZE
+        or pool_formal(pool, b, 5usize)! != receipt;
 }
 
 pub fn verify_iir_unit(
@@ -301,6 +340,20 @@ pub fn verify_iir_unit(
                     or pool.tag_of(signature) != RawTermTag.FUNCTION
                     or pool.extra_word(signature, 0usize) != ty.raw_u32()
                     or (req.abi == .direct_passing and not req.arguments.is_empty());
+            },
+            .effect_run(handler) => {
+                if handler.stack_pool is scope? do {
+                    return error IirVerifyErr.ErrorEffectAbiMismatch while unit.op_of(scope.acquire) != RawIirOp.FN_REF
+                        or unit.op_of(scope.release) != RawIirOp.FN_REF
+                        or unit.ty_of(handler.computation).unwrap().term() != ty
+                        or unit.env_of(handler.computation).unwrap() != env;
+                    pool_callbacks(
+                        pool,
+                        unit.ty_of(scope.pool).unwrap().term(),
+                        unit.ty_of(scope.acquire).unwrap().term(),
+                        unit.ty_of(scope.release).unwrap().term(),
+                    )!;
+                }
             },
             .effect_handle(handler) => {
                 let first = handler.slots.start_usize();

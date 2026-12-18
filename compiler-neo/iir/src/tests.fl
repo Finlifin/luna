@@ -48,7 +48,7 @@ test checked_inst_payloads {
     let broken = IirInstView<.unit = ir.ref> { id: invalid }
     std.panic.assert(broken matches .invalid);
     std.panic.assert_eq(Type.size_of(?TypeId), 4usize);
-    for i in 0usize..82usize {
+    for i in 0usize..83usize {
         let op = RawIirOp { raw: i.as(u8) }
         std.panic.assert(op.name() != "invalid");
     }
@@ -130,4 +130,31 @@ test worker_local_signatures_do_not_perturb_cache_keys {
     let a = local_signature_hash(first.ref);
     let b = local_signature_hash(second.ref);
     std.panic.assert_eq(a, b);
+}
+
+test stack_pool_callbacks_have_an_ordered_abi {
+    var pool = SemanticPool<>.new();
+    let ty = TypeId.from_term(pool.ref, TermId.TY_U32).unwrap();
+    var ir = empty(ty);
+    let owner = pool.alloc_term(RawTermTag.POINTER, TermId.TY_U32.raw_u32());
+    let base = pool.alloc_term(RawTermTag.POINTER, TermId.TY_U8.raw_u32());
+    let size = pool.alloc_term(RawTermTag.POINTER, TermId.TY_USIZE.raw_u32());
+    let receipt = pool.alloc_term(RawTermTag.POINTER, TermId.TY_U64.raw_u32());
+    let a = [base.raw_u32(), 4u32, owner.raw_u32(), TermId.TY_USIZE.raw_u32(), size.raw_u32(), receipt.raw_u32(), 10u32];
+    let b = [TermId.TY_VOID.raw_u32(), 4u32, owner.raw_u32(), base.raw_u32(), TermId.TY_USIZE.raw_u32(), receipt.raw_u32(), 10u32];
+    let acquire = TypeId.from_term(pool.ref, pool.intern(RawTermTag.FUNCTION, 0u32, a.as_slice())).unwrap();
+    let release = TypeId.from_term(pool.ref, pool.intern(RawTermTag.FUNCTION, 0u32, b.as_slice())).unwrap();
+    let env = RuntimeEnvId.EMPTY;
+    let source = ir.append(RawIirOp.STATIC_ADDR, 0u64, TypeId.from_term(pool.ref, owner).unwrap(), env, origin());
+    let get = ir.append(RawIirOp.FN_REF, 1u64, acquire, env, origin());
+    let put = ir.append(RawIirOp.FN_REF, 2u64, release, env, origin());
+    let result = ir.append(RawIirOp.LIT_U64, 42u64, ty, env, origin());
+    let edges = [source, get, put, result];
+    let data = ir.encode(edges.as_slice(), Slice<u32>.empty());
+    ir.root = ir.append(RawIirOp.EFFECT_USING, data, ty, env, origin());
+    verify_iir_unit(ir.ref, pool.ref).unwrap();
+    let swapped = [source, put, get, result];
+    let bad = ir.encode(swapped.as_slice(), Slice<u32>.empty());
+    ir.root = ir.append(RawIirOp.EFFECT_USING, bad, ty, env, origin());
+    must_reject(ir.ref, pool.ref, .ErrorEffectAbiMismatch);
 }

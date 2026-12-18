@@ -317,8 +317,63 @@ impl:effects Writer {
     fn restore_handler(*self, scope: HandlerScope) {
         return while self.terminated.*;
         self.store(scope.head, scope.outer);
-        let word = self.storage(scope.flags, scope.busy.ty);
-        let _ = self.builder.atomic_rmw(.bit_or, word, self.get(scope.busy.id), .monotonic).unwrap();
+        if scope.installation is .handler { flags, busy } do {
+            let word = self.storage(flags, busy.ty);
+            let _ = self.builder.atomic_rmw(.bit_or, word, self.get(busy.id), .monotonic).unwrap();
+        }
+    }
+
+    -- Runtime invokes both bridges with the C convention. A separate
+    -- thunk calls the selected monomorphic Flurry function, leaving only
+    -- the original pool pointer in the retained continuation receipt.
+    fn stack_callback(*self, id: IirInstId, acquire: bool) -> !LlvmBackendErr Value {
+        let unit = self.unit.*;
+        let m = self.module.*;
+        let view = luna_iir.IirInstView<.unit = unit> { id: id }
+        let .fn_ref(decl) = view else { return error LlvmBackendErr.VerificationFailed; }
+        let sig = self.signature(self.core(id)!)!;
+        let cc = m.call_cc(self.signature_cc(sig)!);
+        return self.reference(id, decl) while cc matches .c;
+        let word = LlvmTypeKind.integer(m.bits());
+        let ptr = LlvmTypeKind.pointer;
+        let result = if acquire { ptr } else { LlvmTypeKind.unit_type }
+        let params = [ptr, if acquire { word } else { ptr }, if acquire { ptr } else { word }, ptr];
+        let name = std.fmt.format(".pool.callback{}", m.serial());
+        let bridge = m.declare(name.as_str(), result, params.as_slice(), .c, .local = true)!;
+        var child = Writer.new(unit, m, bridge);
+        let target = child.reference(id, decl)!;
+        var args = Vec<Value>.new();
+        for i in 0usize..4usize {
+            args.push(child.param(params[i].*, i.as(u32)));
+        }
+        let output = child.call_ptr(result, target, args.as_slice(), cc)!;
+        child.finish(output);
+        self.function_ptr(bridge)
+    }
+
+    fn using_pool(*self, s: luna_iir.StackPoolScope, computation: IirInstId) -> !LlvmBackendErr Value {
+        return error LlvmBackendErr.UnsupportedTarget while self.module.*.bits() != 64u32;
+        let owner = self.visit(s.pool)!;
+        return Value.EMPTY while self.terminated.*;
+        return error LlvmBackendErr.VerificationFailed while owner.ty != .pointer;
+        let acquire = self.stack_callback(s.acquire, true)!;
+        let release = self.stack_callback(s.release, false)!;
+        let table = self.effect_array(3usize);
+        self.store(table, acquire);
+        self.store(self.at_offset(table, 8u32), release);
+        self.store(self.at_offset(table, 16u32), owner);
+        let saved = self.ctx.*;
+        let ctx = if saved == 0u32 { self.root_context() } else { saved }
+        let head = self.at_offset(ctx, 16u32);
+        let outer = self.load(.pointer, head);
+        self.store(head, pointer(table));
+        self.handlers.push(HandlerScope { depth: self.cleanup_frames.len(), head: head, outer: outer, installation: .stack_pool });
+        self.ctx.* = ctx;
+        let result = self.visit(computation)!;
+        self.ctx.* = saved;
+        let scope = self.handlers.pop().unwrap();
+        self.restore_handler(scope);
+        result
     }
 
     fn handle(*self, id: IirInstId, h: Handler) -> !LlvmBackendErr Value {
@@ -370,7 +425,9 @@ impl:effects Writer {
             installed = pointer(binding);
         }
         self.store(head, installed);
-        self.handlers.push(HandlerScope { depth: self.cleanup_frames.len(), head: head, outer: outer, flags: flags, busy: busy });
+        self
+            .handlers
+            .push(HandlerScope { depth: self.cleanup_frames.len(), head: head, outer: outer, installation: .handler { flags: flags, busy: busy } });
         self.ctx.* = ctx;
         let value = if capturing { self.capture(h, output, ctx, frame)! } else { self.visit(h.computation)! }
         self.ctx.* = saved;

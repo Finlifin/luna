@@ -164,7 +164,7 @@ fn checked_tag(r: Reader) -> BodyExprViewTag {
         1u8..=12u8 or 14u8..=19u8 => if r.constant().is_some() { BodyExprViewTag.constant } else { BodyExprViewTag.invalid },
         13u8 => if r.local_read().is_some() { BodyExprViewTag.local_read } else { BodyExprViewTag.invalid },
         20u8 or 161u8 or 162u8 => if r.error_op().is_some() { BodyExprViewTag.error_op } else { BodyExprViewTag.invalid },
-        21u8..=25u8 or 163u8 or 167u8 => if r.effect_op().is_some() { BodyExprViewTag.effect_op } else { BodyExprViewTag.invalid },
+        21u8..=25u8 or 163u8 or 167u8 or 168u8 => if r.effect_op().is_some() { BodyExprViewTag.effect_op } else { BodyExprViewTag.invalid },
         28u8..=31u8 => if r.local_write().is_some() { BodyExprViewTag.local_write } else { BodyExprViewTag.invalid },
         26u8 or 27u8 or 32u8..=39u8 or 166u8 => if r.control_flow().is_some() { BodyExprViewTag.control_flow } else { BodyExprViewTag.invalid },
         40u8..=44u8 or 57u8..=61u8 => if r.call().is_some() { BodyExprViewTag.call } else { BodyExprViewTag.invalid },

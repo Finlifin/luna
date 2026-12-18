@@ -719,3 +719,51 @@ test bit_views_preserve_operand_edges_and_target_types {
     std.panic.assert_eq(input.kind, 3u32);
     std.panic.assert_eq(ir.ty_of(input.source).unwrap().term(), TermId.TY_F32);
 }
+
+test pool_installation_lowers_callbacks_and_computation_in_order {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let decl = fc.decls.add();
+    var b = BodyIrBuilder<>.new(decl);
+    let owner = fc.pool.alloc_term(RawTermTag.POINTER, TermId.TY_U32.raw_u32());
+    let base = fc.pool.alloc_term(RawTermTag.POINTER, TermId.TY_U8.raw_u32());
+    let size = fc.pool.alloc_term(RawTermTag.POINTER, TermId.TY_USIZE.raw_u32());
+    let receipt = fc.pool.alloc_term(RawTermTag.POINTER, TermId.TY_U64.raw_u32());
+    let a = [base.raw_u32(), 4u32, owner.raw_u32(), TermId.TY_USIZE.raw_u32(), size.raw_u32(), receipt.raw_u32(), 10u32];
+    let r = [TermId.TY_VOID.raw_u32(), 4u32, owner.raw_u32(), base.raw_u32(), TermId.TY_USIZE.raw_u32(), receipt.raw_u32(), 10u32];
+    let acquire = TypeRef.pure_core(fc.pool.intern(RawTermTag.FUNCTION, 0u32, a.as_slice()));
+    let release = TypeRef.pure_core(fc.pool.intern(RawTermTag.FUNCTION, 0u32, r.as_slice()));
+    let slot =
+        b
+            .push_local(
+                LocalMeta {
+                    name: SymId.EMPTY,
+                    ty: TypeRef.pure_core(owner),
+                    is_mutable: false,
+                    is_env_param: false,
+                    is_comptime: false,
+                    is_param: true,
+                },
+            )
+            .unwrap();
+    let provider = b.local_read(slot, .span = origin()).unwrap();
+    let first = b.push_expr(RawOp.FUNCTION, fc.decls.add().raw_u32().as(u64), acquire, .span = origin());
+    let second = b.push_expr(RawOp.FUNCTION, fc.decls.add().raw_u32().as(u64), release, .span = origin());
+    let ty = TypeRef.pure_core(TermId.TY_U32);
+    let work = b.push_expr(RawOp.LIT_U64, 42u64, ty, .span = origin());
+    let args = [BodyOperand.expr(provider), BodyOperand.expr(first), BodyOperand.expr(second)];
+    let root = b.packet_expr(RawOp.EFFECT_USING, .expr(work), args.as_slice(), ty, .span = origin()).unwrap();
+    let body = b.finish(root).unwrap();
+    let summary = certificate();
+    let ir = lower_body(fc.ref, body.ref, summary.ref, Slice<u32>.empty(), logical(decl), physical(decl), Slice<TypeRef>.empty()).unwrap();
+    let view = IirInstView<.unit = ir.ref> { id: ir.root.unwrap() }
+    let .effect_run(h) = view else {
+        std.panic.assert(false);
+        return;
+    }
+    let scope = h.stack_pool.unwrap();
+    std.panic.assert_eq(ir.op_of(scope.pool), RawIirOp.LOCAL);
+    std.panic.assert_eq(ir.ty_of(scope.acquire).unwrap().term(), acquire.core);
+    std.panic.assert_eq(ir.ty_of(scope.release).unwrap().term(), release.core);
+    std.panic.assert_eq(ir.op_of(h.computation), RawIirOp.LIT_U64);
+    verify_iir_unit(ir.ref, fc.pool.ref).unwrap();
+}

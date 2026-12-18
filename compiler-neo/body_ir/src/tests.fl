@@ -801,3 +801,20 @@ test text_gate_tracks_parameter_and_expression_types_across_rollback {
     let _ = b.push_expr(RawOp.UNSAFE_SCOPE, 0u64, ty);
     std.panic.assert(b.body.flags.mentions_str and b.body.flags.has_unsafe);
 }
+
+test pool_installation_keeps_bridge_references_on_distinct_edges {
+    var b = BodyIrBuilder<>.new(owner());
+    let provider = b.push_expr(RawOp.LIT_U64, 8u64, num());
+    let first = b.push_expr(RawOp.FUNCTION, 1u64, num());
+    let second = b.push_expr(RawOp.FUNCTION, 2u64, num());
+    let work = b.push_expr(RawOp.LIT_U64, 42u64, num());
+    let args = [BodyOperand.expr(provider), BodyOperand.expr(first), BodyOperand.expr(second)];
+    let scope = b.packet_expr(RawOp.EFFECT_USING, .expr(work), args.as_slice(), num()).unwrap();
+    let body = b.finish(scope).unwrap();
+    let view = BodyExprView<.body = body.ref> { id: scope }
+    let .effect_op(.using_pool { pool, acquire, release, computation }) = view else {
+        std.panic.assert(false);
+        return;
+    }
+    std.panic.assert(pool == provider and acquire == first and release == second and computation == work);
+}

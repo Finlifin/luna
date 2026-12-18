@@ -38,6 +38,7 @@ use payloads.{
     PackedBits,
     PatternBind,
     Project,
+    StackPoolScope,
     Store,
     Switch,
     TemporaryDrop,
@@ -342,6 +343,19 @@ impl Reader {
         }
     }
 
+    fn handler(self) -> Handler {
+        if self.op == RawIirOp.EFFECT_USING {
+            let install = StackPoolScope { pool: self.first(), acquire: self.child(1usize).unwrap(), release: self.child(2usize).unwrap() }
+            return Handler {
+                computation: self.child(3usize).unwrap(),
+                handlers: InstList { range: ExtraSlice.EMPTY },
+                slots: ExtraSlice.EMPTY,
+                stack_pool: install,
+            }
+        }
+        Handler { computation: self.first(), handlers: self.parts.inputs.tail(), slots: self.parts.aux }
+    }
+
     fn valid(self) -> bool {
         let n = self.parts.inputs.len();
         let m = self.parts.aux.len_usize();
@@ -349,6 +363,7 @@ impl Reader {
             return false while self.child(i).is_none();
         }
         let index = m > 0usize and self.aux(0usize) != u32.MAX;
+        return n == 4usize and m == 0usize while self.op == RawIirOp.EFFECT_USING;
         self.op.raw match {
             0u8 or 66u8 or 78u8 => self.data == 0u64,
             1u8 => self.data <= 1u64,
@@ -408,6 +423,7 @@ impl Reader {
 
     fn tag(self) -> IirInstViewTag {
         return .invalid while not self.valid();
+        return .effect_run while self.op == RawIirOp.EFFECT_USING;
         self.op.raw match {
             0u8 => .unit_op,
             1u8 => .lit_bool,
@@ -574,9 +590,7 @@ fn payload(r: Reader, comptime tag: Symbol) -> IirInstViewPayload(tag) {
                 handlers: r.parts.inputs.tail().tail().tail(),
                 patterns: r.parts.aux,
             },
-        tag == .effect_computation
-            or tag == .effect_run
-            or tag == .effect_handle => Handler { computation: r.first(), handlers: r.parts.inputs.tail(), slots: r.parts.aux },
+        tag == .effect_computation or tag == .effect_run or tag == .effect_handle => r.handler(),
         tag
             == .effect_request =>
             EffectRequest {

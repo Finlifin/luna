@@ -60,6 +60,7 @@ pub use payloads.{
     PackedBits,
     PatternBind,
     Project,
+    StackPoolScope,
     Store,
     Switch,
     TemporaryDrop,

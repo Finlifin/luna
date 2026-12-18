@@ -408,6 +408,13 @@ impl:calls Lower {
                 p.word(1u32);
                 RawIirOp.EFFECT_RUN
             },
+            .using_pool { computation, pool, acquire, release } => {
+                p.push(self.visit(pool)!);
+                p.push(self.visit(acquire)!);
+                p.push(self.visit(release)!);
+                p.push(self.visit(computation)!);
+                RawIirOp.EFFECT_USING
+            },
             .async_op(value) => {
                 p.push(self.visit(value)!);
                 p.word(3u32);

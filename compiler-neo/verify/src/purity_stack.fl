@@ -149,6 +149,13 @@ fn controls(body: *BodyIr<>, graph: *Cfg, scalar: *ScalarFlow, behavior: *Behavi
                     flags.no_trap_or_unwind = false;
                 }
             },
+            .effect_op(.using_pool { ... }) => {
+                behavior.purity.* = 0u8;
+                flags.has_non_direct_effect = true;
+                flags.no_sync = false;
+                flags.no_free = false;
+                flags.no_trap_or_unwind = false;
+            },
             .effect_op(.async_op(_)) or .effect_op(.resume_with(_)) => {
                 behavior.purity.* = 0u8;
                 flags.has_non_direct_effect = true;

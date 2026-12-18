@@ -274,6 +274,7 @@ impl Analysis {
             },
             .effect_op(.computation { body: x, ... })
             or .effect_op(.run { computation: x, ... })
+            or .effect_op(.using_pool { computation: x, ... })
             or .effect_op(.resume_with(x))
             or .effect_op(.async_op(x))
             or .effect_op(.propagate(x))

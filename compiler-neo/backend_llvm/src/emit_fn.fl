@@ -16,12 +16,18 @@ impl Value {
     const EMPTY: Self = Self { ty: .unit_type, id: 0u32 }
 }
 
+enum Installation {
+    handler { flags: u32, busy: Value },
+    stack_pool,
+}
+
+derive Clone, Copy for Installation;
+
 struct HandlerScope {
     depth: usize,
     head: u32,
     outer: Value,
-    flags: u32,
-    busy: Value,
+    installation: Installation,
 }
 
 derive Clone, Copy for HandlerScope;
@@ -505,9 +511,12 @@ impl Writer {
             .dyn_cast(c) => self.dyn_cast(id, c)!,
             .dyn_call(c) => self.dyn_call(id, c)!,
             .effect_handle(h) => self.handle(id, h)!,
+            .effect_run(
+                h,
+            ) => if h.stack_pool is installation? do { self.using_pool(installation, h.computation)! } else { self.visit(h.computation)! },
             .effect_request(r) => self.request(id, r)!,
             .effect_resume(t) => self.resume_effect(id, t)!,
-            .effect_run(h) or .effect_computation(h) => self.visit(h.computation)!,
+            .effect_computation(h) => self.visit(h.computation)!,
             .runtime_check(c) => {
                 let ok = self.visit(c.condition)!;
                 self.require_true(ok);

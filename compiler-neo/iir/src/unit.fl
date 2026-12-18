@@ -1,5 +1,5 @@
 {-
-    `luna_iir.unit` — 具体、非 SSA 扁平 SoA `IirUnit`（82 `IirOp`）、ABI 属性与 `StableVariantPatternView`。
+    `luna_iir.unit` — 具体、非 SSA 扁平 SoA `IirUnit`（83 `IirOp`）、ABI 属性与 `StableVariantPatternView`。
 
     核心不变量（对齐 `docs/compilation/iir-and-codegen.md` 与 `AGENTS.md` §5）：
     - `IirUnit` 不预设 SSA，保留结构化循环、闭包、模式匹配计划与效应处理；
@@ -134,6 +134,7 @@ impl RawIirOp {
     pub const DROP_CALL_PTR: Self = Self { raw: 79u8 }
     pub const PTR_ELEM: Self = Self { raw: 80u8 }
     pub const UNION_INIT: Self = Self { raw: 81u8 }
+    pub const EFFECT_USING: Self = Self { raw: 82u8 }
 
     pub pure fn name(self) -> str {
         self.raw match {
@@ -219,13 +220,14 @@ impl RawIirOp {
             79u8 => "drop_call_ptr",
             80u8 => "ptr_elem",
             81u8 => "union_init",
+            82u8 => "effect_using",
             _ => "invalid",
         }
     }
 
     pub pure fn is_packet(self) -> bool {
         self.raw match {
-            15u8..=65u8 or 67u8..=77u8 or 79u8..=81u8 => true,
+            15u8..=65u8 or 67u8..=77u8 or 79u8..=82u8 => true,
             _ => false,
         }
     }

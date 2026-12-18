@@ -99,6 +99,7 @@ pub enum EffectExpr {
     handle { computation: ExprId, handlers: ExtraSlice, outer: ExtraSlice },
     propagate(ExprId),
     async_op(ExprId),
+    using_pool { computation: ExprId, pool: ExprId, acquire: ExprId, release: ExprId },
 }
 
 pub struct ClosureExpr {

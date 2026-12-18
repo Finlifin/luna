@@ -271,7 +271,16 @@ pub struct Catch {
 
 derive Clone, Copy, Eq, Debug for Catch;
 
+pub struct StackPoolScope {
+    pub pool: IirInstId,
+    pub acquire: IirInstId,
+    pub release: IirInstId,
+}
+
+derive Clone, Copy, Eq, Debug for StackPoolScope;
+
 pub struct Handler {
+    pub stack_pool: ?StackPoolScope = null,
     pub computation: IirInstId,
     pub handlers: InstList,
     pub slots: ExtraSlice,

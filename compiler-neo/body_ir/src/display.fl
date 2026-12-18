@@ -208,6 +208,15 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
         let start = hi.as(usize);
         op.raw match {
             13u8 => format_into(self.line, " (local {})", lo)!,
+            168u8 =>
+                format_into(
+                    self.line,
+                    " (pool {}) (acquire {}) (release {}) (computation {})",
+                    words.get(start).unwrap_or(u32.MAX),
+                    words.get(start + 1usize).unwrap_or(u32.MAX),
+                    words.get(start + 2usize).unwrap_or(u32.MAX),
+                    lo,
+                )!,
             18u8
             or 21u8..=23u8
             or 25u8

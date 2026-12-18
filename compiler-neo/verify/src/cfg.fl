@@ -459,6 +459,12 @@ impl Builder {
                         signature: _,
                         arguments,
                     } => self.series(body, arguments, 1usize)!,
+                    .using_pool { computation, pool, acquire, release } => {
+                        self.append(pool)!;
+                        self.append(acquire)!;
+                        self.append(release)!;
+                        self.append(computation)!;
+                    },
                     .handle { computation: inner, handlers, outer: _ } => {
                         self.append(inner)!;
                         self.handlers(body, inner, handlers)!;
