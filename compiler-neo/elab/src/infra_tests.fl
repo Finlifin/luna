@@ -982,3 +982,50 @@ test associated_lambda_does_not_capture_quote_origins {
     let closure = pool.subst_term(value, args.as_slice()).core;
     std.panic.assert_eq(pool.extra_word(closure, 3usize), TermId.VAL_INT_1.raw_u32());
 }
+
+test associated_slots_follow_the_trait_and_substitute_defaults {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "trait Slots where X { fn marker(); assoc A: Type; assoc B: Type = Self; assoc C: Type = X; assoc D: Type; } impl Slots<u32> for u8 { typealias D = i16; typealias A = i32; fn marker() {} }",
+            fc.ref.strings,
+        );
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    do {
+        var pt = PerThread<fc.ref>.new(0u8);
+        register(input, pt.ref);
+    }
+    var builder = ImplIndexBuilder.new();
+    let done = collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected associated slot diagnostic"),
+    }
+    done.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    let iface = find(fc.ref, input, "Slots");
+    let args = [luna_pool.TypeRef.pure_core(TermId.TY_U32)];
+    let subject = luna_pool.TypeRef.pure_core(TermId.TY_U8);
+    var u = UnitElab<>.new(iface);
+    var pt = PerThread<fc.ref>.new(0u8);
+    let method =
+        luna_resolution
+            .normalize_assoc_type(pt.ref, subject, iface, 0u16, .runtime_phase, u.ref.overlay, u.ref.inf, u.ref.ptc, .trait_args = args.as_slice());
+    std.panic.assert(method matches .not_found);
+    let expected = [TermId.TY_I32, TermId.TY_U8, TermId.TY_U32, TermId.TY_I16];
+    for i in 0usize..4usize {
+        let result =
+            luna_resolution
+                .normalize_assoc_type(
+                    pt.ref,
+                    subject,
+                    iface,
+                    1u16 + i.as(u16),
+                    .runtime_phase,
+                    u.ref.overlay,
+                    u.ref.inf,
+                    u.ref.ptc,
+                    .trait_args = args.as_slice(),
+                );
+        let .normalized(value) = result else { std.panic.panic("associated value did not normalize"); }
+        std.panic.assert_eq(value.core, expected[i].*);
+    }
+}

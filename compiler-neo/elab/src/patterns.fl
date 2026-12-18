@@ -138,8 +138,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             let id = scope.hir.child(owner.node, i).unwrap();
             let .item(item) = scope.hir.element(id).unwrap() else { continue; }
             let entry = scope.hir.owner(item).unwrap();
-            continue while entry.item_tag != .assoc_decl;
-            if fc.strings.get(entry.name) == name {
+            if entry.item_tag == .assoc_decl and fc.strings.get(entry.name) == name {
                 let resolved = normalize_assoc_type(self.pt.*, subject, iface, index, self.phase(), u.overlay, u.inf, u.ptc);
                 let .normalized(t) = resolved else { return error ElabErr.InvalidPattern; }
                 return t;

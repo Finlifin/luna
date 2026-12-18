@@ -39,6 +39,7 @@ fn complementary(unit: *Fcu<>, x: Candidate, y: Candidate) -> !FlimgErr bool {
     for i in 0usize..a.assoc_types.len_usize().min(b.assoc_types.len_usize()) {
         let l = unit.impl_term(a.lane, a.assoc_types.start_usize() + i)!;
         let r = unit.impl_term(b.lane, b.assoc_types.start_usize() + i)!;
+        continue while associated.unassigned(unit, a, i, l)! or associated.unassigned(unit, b, i, r)!;
         return false while l != r;
     }
     true

@@ -164,6 +164,101 @@ fn associated_value(b: *Binder, decl: DeclId, body: HirNodeId) -> !ElabErr TermI
     fc.pool.application(RawTermTag.VAL_FN, decl, captures.as_slice())
 }
 
+-- A method or a declaration owned by the other phase has no substitution
+-- in this impl. Keep the member's own unresolved projection in that slot.
+-- It retains both declaration identities when an image is remapped.
+fn projection(b: *Binder, iface: DeclId, member: DeclId, subject: TermId, args: Slice<TermId>) -> TermId {
+    var words = Vec<u32>.new();
+    words.push(iface.raw_u32());
+    words.push(member.raw_u32());
+    words.push(subject.raw_u32());
+    words.push(args.len().as(u32));
+    for i in 0usize..args.len() {
+        words.push(args[i].*.raw_u32());
+    }
+    b.fc.*.pool.intern(RawTermTag.ASSOCIATED_VALUE, 0u32, words.as_slice())
+}
+
+fn implementation_value(b: *Binder, name: SymId) -> !ElabErr ?TermId {
+    let member? = b.member(b.decl.*, name) else { return null; }
+    let given = b.input.*.owner(member).unwrap();
+    return null while not (given.item_tag matches .assoc_decl or .typealias_def);
+    let body = given.body.ok_or(ElabErr.InvalidDeclaration)!;
+    associated_value(b, member, body)!
+}
+
+-- Slot numbers are the indexes in Fcu.associated, including methods.
+-- A method-only suffix needs no storage. Never enumerate impl members to
+-- determine slot numbers: they may be reordered and defaults omitted.
+fn associated_slots(b: *Binder, iface: DeclId, subject: TermId, args: Slice<TermId>, out: *Vec<TermId>) -> !ElabErr usize {
+    let fc = b.fc.*;
+    var filled = 0usize;
+    var skipped = Vec<DeclId>.new();
+    let file? = b.input.*.for_decl(iface) else {
+        let meta = fc.metadata(iface)! {
+            _ => return error ElabErr.InvalidDeclaration,
+        }
+        for i in 0usize..meta.associated.len_usize() {
+            let member = fc.associated(iface, i)! {
+                _ => return error ElabErr.InvalidDeclaration,
+            }
+            let data = fc.metadata(member)! {
+                _ => return error ElabErr.InvalidDeclaration,
+            }
+            let value? = implementation_value(b, data.name)! else {
+                skipped.push(member);
+                continue;
+            }
+            for j in 0usize..skipped.len() {
+                out.push(projection(b, iface, skipped.get(j).unwrap(), subject, args));
+            }
+            skipped.clear();
+            out.push(value);
+            filled += 1usize;
+        }
+        return filled;
+    }
+    var scope = b.nested(iface)!;
+    scope.trait_subject = subject;
+    var actuals = Vec<TypeRef>.new();
+    for i in 0usize..args.len() {
+        let term = args[i].*;
+        continue while fc.pool.sort(term) == .runtime_val;
+        actuals.push(TypeRef.pure_core(term));
+    }
+    scope.alias_args = actuals.as_slice();
+    let parent = file.owner(iface).unwrap();
+    let hir = file.hir;
+    for i in 0usize..hir.node(parent.node).unwrap().children.len_usize() {
+        let node = hir.child(parent.node, i).unwrap();
+        let .item(item) = hir.element(node).unwrap() else { continue; }
+        let declaration = hir.owner(item).unwrap();
+        let member = file.decl(item.index()).unwrap();
+        if declaration.item_tag != .assoc_decl {
+            skipped.push(member);
+            continue;
+        }
+        var child = scope.nested(member)!;
+        let phase = parent.modifiers.is_comptime or infra_attrs.read(child.ref)!.phase;
+        if phase != b.owner.modifiers.is_comptime.* {
+            skipped.push(member);
+            continue;
+        }
+        for j in 0usize..skipped.len() {
+            out.push(projection(b, iface, skipped.get(j).unwrap(), subject, args));
+        }
+        skipped.clear();
+        if implementation_value(b, declaration.name)! is value? do {
+            out.push(value);
+            filled += 1usize;
+        } else {
+            let body = declaration.body.ok_or(ElabErr.InvalidDeclaration)!;
+            out.push(associated_value(scope.ref, member, body)!);
+        }
+    }
+    filled
+}
+
 fn entry_for(b: *Binder, builder: *ImplIndexBuilder) -> !ElabErr ImplEntry {
     let row = b.owner.*;
     let hir = b.input.hir.*;
@@ -182,6 +277,7 @@ fn entry_for(b: *Binder, builder: *ImplIndexBuilder) -> !ElabErr ImplEntry {
         }
     }
     var params = 0u32;
+    var supplied = 0usize;
     var types = Vec<TermId>.new();
     var obligations = Vec<ImplRequirement>.new();
     for i in 0usize..hir.node(row.node).unwrap().children.len_usize() {
@@ -205,12 +301,20 @@ fn entry_for(b: *Binder, builder: *ImplIndexBuilder) -> !ElabErr ImplEntry {
             .item(item) => {
                 let nested = hir.owner(item).unwrap();
                 continue while nested.item_tag != .typealias_def and nested.item_tag != .assoc_decl;
+                if not inherent {
+                    supplied += 1usize;
+                    continue;
+                }
                 let body? = nested.body else { continue; }
                 let member = b.input.*.decl(item.index()).ok_or(ElabErr.InvalidDeclaration)!;
                 types.push(associated_value(b, member, body)!);
             },
             _ => {},
         }
+    }
+    if not inherent {
+        let consumed = associated_slots(b, trait_id, subject, arguments.as_slice(), types.ref)!;
+        return error ElabErr.InvalidDeclaration while consumed != supplied;
     }
     let depth = structural_precision(b.fc.*.pool, subject).ok_or(ElabErr.InvalidType)!;
     ImplEntry {

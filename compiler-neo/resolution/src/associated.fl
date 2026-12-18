@@ -5,7 +5,7 @@
     their structural term, with no dependency on a selected impl identity.
 -}
 use luna_base.{DeclId, StagePhase}
-use luna_fcu.{Fcu, PerThread}
+use luna_fcu.{Fcu, FlimgErr, ImplEntry, PerThread}
 use luna_pool.{InferenceArena, RawTermTag, SemanticPool, TermId, TypeRef}
 use overlay.{ImplOverlay, abstract_head}
 use ptc.PtcSolver;
@@ -20,6 +20,17 @@ struct Projection {
     index: usize,
     args: Vec<TypeRef>,
     original: ?TypeRef = null,
+}
+
+-- Aligned substitutions retain an unresolved self projection for method
+-- positions and slots belonging only to the complementary phase.
+fn unassigned(unit: *Fcu<>, entry: ImplEntry, index: usize, term: TermId) -> !FlimgErr bool {
+    let pool = unit.pool;
+    return false while pool.tag_of(term) != RawTermTag.ASSOCIATED_VALUE;
+    return false while pool.extra_word(term, 0usize) != entry.trait_decl.raw_u32();
+    return false while pool.extra_word(term, 2usize) != entry.subject.raw_u32();
+    let member = unit.associated(entry.trait_decl, index)!;
+    pool.extra_word(term, 1usize) == member.raw_u32()
 }
 
 fn project(pool: *SemanticPool<>, source: TypeRef, index: usize) -> ?TypeRef {
@@ -135,6 +146,10 @@ where
         let term = fcu.impl_term(e.lane, slot)! {
             err => return .selection_failed(.invalid_image(err)),
         }
+        let vacant = unassigned(fcu, e, current.index, term)! {
+            err => return .selection_failed(.invalid_image(err)),
+        }
+        return .not_found while vacant;
         let result = fcu.pool.subst_term(term, pick.inputs.as_slice());
         return .normalized(result) while fcu.pool.tag_of(result.core) != RawTermTag.ASSOCIATED_TYPE;
         for i in 0usize..path.len() {
