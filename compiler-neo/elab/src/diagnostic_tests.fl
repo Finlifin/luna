@@ -7,11 +7,14 @@ fn record(diagnostics: *Vec<CompilerDiag<>>, diag: CompilerDiag<>) {
     diagnostics.push(diag);
 }
 
-fn rejected(text: str, .attributes: bool = false) -> Vec<CompilerDiag<>> {
+fn rejected(text: str, .attributes: bool = false, .register_builtin: bool = false) -> Vec<CompilerDiag<>> {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let hir = expr_tests.frontend(text, fc.ref.strings);
     var input = UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
 
+    if register_builtin {
+        input.builtin_root = hir.module;
+    }
     if attributes {
         input.attrs_root = hir.module;
     }
@@ -474,4 +477,16 @@ test recovery_keeps_failed_bindings_out_of_name_search {
     let nested = rejected("fn f() -> u32 { let x = false; if true { let x:u32 = false; let _ = x; }; x }");
     std.panic.assert_eq(nested.len(), 2usize);
     std.panic.assert_eq(nested[1usize].code.*, diag_codes.E2202);
+}
+
+test conflicting_ownership_evidence_identifies_the_rejected_subject {
+    let code =
+        "trait Drop { fn drop(*self); } trait Copy {} trait Clone {} struct Token {} "
+        "impl Drop for Token { fn drop(*self) {} } impl Clone for Token {} "
+        "impl Copy for Token {} fn run(x: Token) {}";
+    let errors = rejected(code, .register_builtin = true);
+    std.panic.assert_eq(errors.len(), 1usize);
+    std.panic.assert_eq(errors[0usize].code.*, diag_codes.E6007);
+    std.panic.assert(errors[0usize].message.as_str().contains("`Token`"));
+    std.panic.assert(errors[0usize].message.as_str().contains("Copy"));
 }

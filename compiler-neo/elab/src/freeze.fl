@@ -233,14 +233,22 @@ fn elaborate(
     let root = checked!;
     if not owner.modifiers.is_comptime {
         drop_evidence.collect(pt, unit.ref)! {
-            err => {
-                diagnostic(
-                    input,
-                    owner.node,
-                    luna_base.diag_codes.E6007,
-                    "cannot establish implicit destruction evidence",
-                )#;
-
+            .Missing(subject, err, reason) => {
+                let printer = type_display.TypePrinter {
+                    fc: fc,
+                    input: input,
+                    owner: decl,
+                    body: unit.ref.body.body,
+                }
+                let message =
+                    std
+                        .fmt
+                        .format(
+                            "cannot establish implicit destruction evidence for `{}`: {}",
+                            printer.format(subject).as_str(),
+                            reason,
+                        );
+                diagnostic(input, owner.node, luna_base.diag_codes.E6007, message.as_str())#;
                 return error err;
             },
         }

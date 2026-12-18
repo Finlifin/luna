@@ -7,7 +7,7 @@ use luna_base.{GlobalRuntimeId, emit_diag}
 use luna_body_ir.{ExprId, RuntimeDelivery}
 use luna_fcu.{Fcu, PerThread}
 use luna_pool.{EnvDeliverySource, TypeRef}
-use luna_resolution.{classify_resource_traits, select_trait_impl}
+use luna_resolution.{ResourceErr, SelectOutcome, classify_resource_traits, select_trait_impl}
 use std.collections.HashSet;
 use std.prelude.*;
 use unit_elab.{ElabErr, UnitElab}
@@ -28,7 +28,35 @@ fn deliveries(fc: *Fcu<>, ty: TypeRef) -> !ElabErr Vec<RuntimeDelivery> {
     result
 }
 
-fn collect(pt: *PerThread<fc>, u: *UnitElab<>) -> !ElabErr void where quote fc: *Fcu {
+fn selection_reason(choice: SelectOutcome) -> str =
+    choice match {
+        .ambiguous { ... } => "several resource implementations have equal precision",
+        .blocked { ... } => "a resource implementation depends on unresolved arguments",
+        .missing_phase { ... } => "the selected implementation has no runtime phase",
+        .no_matching_impl => "no matching destructor is visible",
+        .unresolved_requirement(_) => "an implementation requirement could not be proved",
+        .invalid_image(_) => "the imported implementation is invalid",
+        .invalid_witness(_) => "the destructor arguments do not match the runtime environment",
+        .allocation_failed => "the compiler ran out of memory recording destruction evidence",
+        .budget_exceeded => "resource selection exceeded its search budget",
+        .selected(_) => "could not record the selected destructor",
+    }
+
+fn resource_reason(failure: ResourceErr) -> str =
+    failure match {
+        .LinearConflict => "a linear obligation conflicts with Drop, Copy or Clone",
+        .InvalidCopy => "Copy requires Clone and copyable fields with no destructor",
+        .RecursiveByValue => "an owned field contains its enclosing type by value",
+        .MissingLayout => "the layout of an owned value is unavailable",
+        .BudgetExceeded => "resource classification exceeded its search budget",
+        .Unresolved(choice) => selection_reason(choice),
+    }
+
+enum EvidenceErr {
+    Missing(TypeRef, ElabErr, str),
+}
+
+fn collect(pt: *PerThread<fc>, u: *UnitElab<>) -> !EvidenceErr void where quote fc: *Fcu {
     let iface? = u.overlay.lookup(.resource(.drop)) else { return; }
     var seen = HashSet<TypeRef>.new();
     var subjects = Vec<TypeRef>.new();
@@ -44,8 +72,14 @@ fn collect(pt: *PerThread<fc>, u: *UnitElab<>) -> !ElabErr void where quote fc: 
         continue while seen.contains(t);
         let _ = seen.insert(t);
         let _ = classify_resource_traits(pt, t, u.overlay, u.inf, u.ptc, .custom_drops = subjects.ref)! {
-            .BudgetExceeded => return error ElabErr.BudgetExhausted,
-            _ => return error ElabErr.InvalidType,
+            err => {
+                let cause = if err == ResourceErr.BudgetExceeded {
+                    ElabErr.BudgetExhausted
+                } else {
+                    ElabErr.InvalidType
+                }
+                return error EvidenceErr.Missing(t, cause, resource_reason(err));
+            },
         }
     }
 
@@ -63,7 +97,12 @@ fn collect(pt: *PerThread<fc>, u: *UnitElab<>) -> !ElabErr void where quote fc: 
         let subject = subjects.get(i).unwrap();
         continue while installed.contains(subject);
 
-        let plans = deliveries(fc, subject)!;
+        let plans = deliveries(fc, subject)! {
+            err => {
+                return error EvidenceErr
+                    .Missing(subject, err, "a destructor argument has no runtime source");
+            },
+        }
         let choice =
             select_trait_impl(
                 pt,
@@ -77,7 +116,10 @@ fn collect(pt: *PerThread<fc>, u: *UnitElab<>) -> !ElabErr void where quote fc: 
                 .builder = u.body,
                 .delivery = plans.as_slice(),
             );
-        let .selected(_) = choice else { return error ElabErr.UnresolvedMandatoryObligation; }
+        let .selected(_) = choice else {
+            return error EvidenceErr
+                .Missing(subject, ElabErr.UnresolvedMandatoryObligation, selection_reason(choice));
+        }
         let _ = installed.insert(subject);
     }
 }
