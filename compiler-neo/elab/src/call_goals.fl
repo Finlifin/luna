@@ -165,7 +165,16 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         if target is d? do {
             self.schedule_bounds(source, d, metas)!;
         }
-        for i in 0usize..args.len() {
+
+        -- Keep the source-ordered call packet intact. Postpone only
+        -- unsuffixed, context-sensitive numbers until the other arguments
+        -- have supplied their types. No expression is evaluated twice.
+        var numbers = Vec<usize>.new();
+        var cursor = 0usize;
+        while cursor < args.len() + numbers.len() {
+            let retry = cursor >= args.len();
+            let i = if retry { numbers.get(cursor - args.len()).unwrap() } else { cursor }
+            cursor += 1usize;
             let a = args.get(i).unwrap();
             continue while a.value.is_some() or a.via_protocol;
             if a.c_argument {
@@ -192,7 +201,19 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 continue;
             }
             let formal = self.signature_term(sig, 2usize + a.index)!;
-            let expected = self.apply_type(formal, metas, env);
+            var expected = self.apply_type(formal, metas, env);
+            if expected.is_none() and not a.defaulted {
+                if self.numeric_default(a.source) is fallback? do {
+                    if not retry {
+                        numbers.push(i);
+                        continue;
+                    }
+                    let inner = self.operand_type(TypeRef.with_env(formal, env)).ok_or(ElabErr.InvalidType)!;
+                    self.infer_argument(inner.core, TypeRef.pure_core(fallback), metas, inner.env)!;
+                    expected = self.apply_type(formal, metas, env);
+                    return error ElabErr.UnresolvedMandatoryObligation while expected.is_none();
+                }
+            }
             if expected.is_none() and not a.defaulted and self.kind(a.source) == .closure {
                 let target = self.closure_input(formal, metas, env)! {
                     luna_pool.FreezeErr.UnresolvedMeta(_) => {
@@ -246,4 +267,40 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             args[result.index].value.* = result.value;
         }
     }
+}
+
+test numeric_arguments_wait_for_independent_evidence_before_defaulting {
+    var code = 0u16;
+    let supplied = "fn same(x:T,y:T) where T {} fn run(x:u128,y:f32,z:i8) { same(0,x); same(1.0,y); same(-128,z); same(0x7e,1u8); }";
+    let body = expr_tests.program(supplied, code.ref)! {
+        _ => std.panic.panic("a generic argument was defaulted too early {}", code),
+    }
+    let want = [TermId.TY_U128, TermId.TY_F32, TermId.TY_I8, TermId.TY_U8];
+    for i in 0usize..want.len() {
+        var found = false;
+        for j in 0usize..body.expr_count() {
+            let id = ExprId.new(j.as(u32)).unwrap();
+            let op = body.op_of(id).unwrap();
+            continue while op != luna_body_ir.RawOp.LIT_U64
+                and op != luna_body_ir.RawOp.LIT_I64
+                and op != luna_body_ir.RawOp.LIT_F32
+                and op != luna_body_ir.RawOp.LIT_TERM;
+            found = found or body.ty_of(id).unwrap().core == want[i].*;
+        }
+        std.panic.assert(found);
+    }
+    let defaults = expr_tests.program("fn pair(x:T,y:T) where T {} fn run() { pair(1,2); pair(2.5,3.0); }", code.ref).unwrap();
+    var ints = 0u32;
+    var floats = 0u32;
+    for i in 0usize..defaults.expr_count() {
+        let item = defaults.ty_of(ExprId.new(i.as(u32)).unwrap()).unwrap();
+        ints += (item.core == TermId.TY_I32).select(1u32, 0u32);
+        floats += (item.core == TermId.TY_F64).select(1u32, 0u32);
+    }
+    std.panic.assert_eq(ints, 2u32);
+    std.panic.assert_eq(floats, 2u32);
+    let overflow = expr_tests.program("fn same(x:T,y:T) where T {} fn run(x:u8) { same(256,x); }", code.ref);
+    std.panic.assert(overflow matches error ElabErr.TypeMismatch);
+    let explicit = expr_tests.program("fn same(x:T,y:T) where T {} fn run(x:u8) { same(1i32,x); }", code.ref);
+    std.panic.assert(explicit matches error ElabErr.TypeMismatch);
 }

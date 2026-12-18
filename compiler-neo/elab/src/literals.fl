@@ -187,11 +187,34 @@ fn character(raw: str) -> !ElabErr u32 {
     ch.as(u32)
 }
 
+fn float_spelling(raw: str) -> bool {
+    raw.contains(".") or (not raw.starts_with("0x") and not raw.starts_with("0X") and (raw.contains("e") or raw.contains("E")))
+}
+
 impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
+    -- A suffix carries independent type evidence. Only bare numbers
+    -- (including the numeric operand of unary minus) can wait for a
+    -- subsequent argument without evaluating any user code.
+    fn numeric_default(*self, source: HirNodeId) -> ?TermId {
+        var id = source;
+        if self.kind(id) == .unary {
+            let prefix = self.node(id);
+            return null while fc.strings.get(prefix.token?) != "-";
+            id = self.input.hir.*.child(id, 0usize)?;
+        }
+        return null while self.kind(id) != .lit;
+        let n = self.node(id);
+        return null while n.name.is_some();
+        let text = fc.strings.get(n.token?)?;
+        let first = text.byte(0u64)?;
+        return null while first < 48u8 or first > 57u8;
+        if float_spelling(text) { TermId.TY_F64 } else { TermId.TY_I32 }
+    }
+
     fn number(*self, n: HirNode, want: ?TypeRef, negative: bool) -> !ElabErr ExprId {
         let sym? = n.token else { return error ElabErr.InvalidExpression; }
         let raw = fc.strings.get(sym).unwrap();
-        let float = raw.contains(".") or (not raw.starts_with("0x") and (raw.contains("e") or raw.contains("E")));
+        let float = float_spelling(raw);
         var target = if float { TermId.TY_FLOAT } else { TermId.TY_INTEGER }
         if n.name is name? do {
             target = sigs.primitive(fc.strings.get(name).unwrap()).ok_or(ElabErr.InvalidType)!;
