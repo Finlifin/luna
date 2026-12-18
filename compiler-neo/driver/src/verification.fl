@@ -12,6 +12,60 @@ use luna_verify.VerifyOutput;
 use requests.DriverErr;
 use std.prelude.*;
 
+-- Apply a trait's own contract to this implementation. Substitution may
+-- change a Self-associated effect, but may never adopt the implementing
+-- method's declared outcomes as its own upper bound.
+fn applied_bound(
+    pt: *PerThread<fc>,
+    input: UnitInput,
+    id: DeclId,
+) -> !DriverErr Vec<u32> where quote fc: *Fcu {
+    let item = input.owner(id).unwrap();
+    return Vec<u32>.new() while item.modifiers.is_spec;
+    let local? = item.lexical_parent else { return Vec<u32>.new(); }
+    let owner? = input.relocate(local) else { return Vec<u32>.new(); }
+    let parent = input.owner(owner).ok_or(DriverErr.CompilationFailed)!;
+    return Vec<u32>.new() while parent.item_tag != .impl_trait_def;
+    var overrides = false;
+    let h = input.hir;
+    for i in 0usize..h.node(parent.node).unwrap().children.len_usize() {
+        let child = h.child(parent.node, i).unwrap();
+        let .item(d) = h.node(child).unwrap().element else { continue; }
+        if h.owner(d).unwrap().modifiers.is_spec {
+            overrides = true;
+            break;
+        }
+    }
+    return Vec<u32>.new() while not overrides;
+    let matched = luna_verify.requirement(fc, id)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    let required? = matched else { return Vec<u32>.new(); }
+    let file? = input.for_decl(required) else { return Vec<u32>.new(); }
+    let declaration = file.owner(required).ok_or(DriverErr.CompilationFailed)!;
+    let iface = file.relocate(declaration.lexical_parent.unwrap()).ok_or(DriverErr.CompilationFailed)!;
+    for i in 0usize..file.hir.node(declaration.node).unwrap().children.len_usize() {
+        let child = file.hir.child(declaration.node, i).unwrap();
+        continue while not (file.hir.node(child).unwrap().element matches .clause(.outcomes_clause));
+        var unit = UnitElab<>.new(required);
+        unit.spec_instance = (iface, owner);
+        let checked = luna_elab.elaborate_contract(pt, file, unit.ref)# {
+            emit_diag(d) => fc.report(d),
+        }
+        checked! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+        return Vec<u32>.new() while not unit.used_spec_override;
+        let bound = luna_verify.checked_public_contract<fc>(unit.ref.body.body)# {
+            emit_diag(d) => fc.report(d),
+        }
+        return bound! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+    }
+    Vec<u32>.new()
+}
+
 fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void where quote fc: *Fcu {
     let owner = input.owner(id).unwrap();
     let h = input.hir;
@@ -86,10 +140,19 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
     }
 
     let direct = luna_elab.direct_view_root(pt, input, id);
-    if declared or not words.is_empty() or forwarding.is_some() or direct.is_some() {
+    let bound = applied_bound(pt, input, id)!;
+    if
+        not bound.is_empty() or declared or not words.is_empty() or forwarding.is_some() or direct.is_some()
+    {
         return error DriverErr.CompilationFailed while not fc
             .decls
-            .set_contract(id, words.as_slice(), .forwarding = forwarding, .direct_view = direct);
+            .set_contract(
+                id,
+                words.as_slice(),
+                .forwarding = forwarding,
+                .direct_view = direct,
+                .trait_bound = bound.as_slice(),
+            );
     }
 }
 

@@ -94,6 +94,11 @@ where
     pub slots: Vec<LocalIdx, .A = A, .allocator = allocator>,
     pub uninitialized: Vec<LocalIdx, .A = A, .allocator = allocator>,
     type_tests: Vec<TypeTest> = Vec<TypeTest>.new(),
+
+    -- Only populated while rechecking the trait declaration under an
+    -- implementing receiver. It never selects the method's own clauses.
+    pub spec_instance: ?Tuple<DeclId, DeclId> = null,
+    pub used_spec_override: bool = false,
     pub normalized_instance: bool = false,
     static_formals: Vec<Tuple<LocalIdx, TermId>> = Vec<Tuple<LocalIdx, TermId>>.new(),
     pub subst: Vec<TypeRef, .A = A, .allocator = allocator>,

@@ -1122,3 +1122,40 @@ test tuple_patterns_preserve_input_fields_without_relabelling_reordered_borrows 
     std.panic.assert_eq(accepted.exit_code, 0i32);
     std.panic.assert(accepted.diagnostics.is_empty());
 }
+
+test effect_overrides_apply_only_to_the_trait_method_being_checked {
+    let path = std.fmt.format("/tmp/luna-spec-effect-{}.fl", std.process.id());
+    let req = requests.SemanticRequest {
+        path: path.as_str(),
+        sysroot: "compiler-neo/driver/fixtures/wave5/sysroot",
+    }
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let base =
+        "struct Holder { v:u32, other:u32, } trait Sink where T { "
+        "spec fn bound(*self) -> MemoryEffect { read(self'refcell) } "
+        "fn touch(*self) where outcomes Self.as(Sink<T>).bound(self); } impl Sink<i32> for Holder { ";
+    let setter = "fn touch(*self) where outcomes write(self'refcell) { self.v.* = 4u32; } }";
+    let sibling =
+        "fn touch(*self) where outcomes Self.as(Sink<i32>).bound(self) { self.other.* = 1u32; } }";
+    let overrides =
+        [
+            "spec fn bound(*self) -> MemoryEffect { read(self'refcell) } ",
+            "",
+            "spec fn bound(*self) -> MemoryEffect { write(self'refcell) } ",
+            "spec fn bound(*self) -> MemoryEffect { write(self.v'refcell) } ",
+            "spec fn bound(*self) -> MemoryEffect { write(self.v'refcell) } ",
+        ];
+    for i in 0usize..overrides.len() {
+        let text =
+            std.fmt.format("{}{}{}", base, overrides[i].*, if i == 4usize { sibling } else { setter });
+        engine.set_overlay(req.path, text.as_str()).unwrap();
+        let reply = engine.execute_semantic(.check_cmd, req).unwrap();
+        if i == 2usize or i == 3usize {
+            std.panic.assert_eq(reply.exit_code, 0i32);
+            std.panic.assert(reply.diagnostics.is_empty());
+        } else {
+            std.panic.assert_eq(reply.exit_code, 1i32);
+            std.panic.assert_eq(reply.diagnostics[0usize].code.number.*, 7308u16);
+        }
+    }
+}

@@ -70,11 +70,12 @@ fn commit_set_contract(
     words: Slice<u32>,
     forwarding: ?TermId,
     direct_view: ?TermId,
+    trait_bound: Slice<u32>,
 ) -> bool
 where
     outcomes
         modify(cols)
-            and read(words, .heap, .external)
+            and read(words, trait_bound, .heap, .external)
             and write(.heap, .external)
             and kill(cols.contract_extra.buffer(), .heap, .external)
             and system(),
@@ -84,10 +85,23 @@ where
     let span? = ExtraSlice.new(cols.contract_extra.len().as(u32), words.len().as(u32)) else {
         return false;
     }
+    let end = cols.contract_extra.len() + words.len();
+    return false while end + trait_bound.len() > u32.MAX.as(usize);
+    var bound: ?ExtraSlice = null;
+    if not trait_bound.is_empty() {
+        bound = ExtraSlice.new(end.as(u32), trait_bound.len().as(u32));
+        return false while bound.is_none();
+    }
     cols.contract_extra.extend_from_slice(words);
+    cols.contract_extra.extend_from_slice(trait_bound);
     cols
         .contracts[i]
-        .* = decl_columns.Contract { words: span, forwarding: forwarding, direct_view: direct_view }
+        .* = decl_columns.Contract {
+        trait_bound: bound,
+        words: span,
+        forwarding: forwarding,
+        direct_view: direct_view,
+    }
     true
 }
 
@@ -140,17 +154,18 @@ impl:verified_products DenseDeclTable {
         words: Slice<u32>,
         .forwarding: ?TermId = null,
         .direct_view: ?TermId = null,
+        .trait_bound: Slice<u32> = Slice<u32>.empty(),
     ) -> bool
     where
         outcomes
             modify(self)
-                and read(words, .heap, .external)
+                and read(words, trait_bound, .heap, .external)
                 and write(.heap, .external)
                 and kill(self.storage, .heap, .external)
                 and system(),
     {
         let guard = self.storage.write();
-        commit_set_contract(guard.as_ptr(), id, words, forwarding, direct_view)
+        commit_set_contract(guard.as_ptr(), id, words, forwarding, direct_view, trait_bound)
     }
 
     pub fn forwarded_view(*self, id: DeclId) -> ?TermId {
@@ -169,11 +184,12 @@ impl:verified_products DenseDeclTable {
         contract.direct_view
     }
 
-    pub fn contract_words(*self, id: DeclId) -> ?Vec<u32> {
+    pub fn contract_words(*self, id: DeclId, .trait_bound: bool = false) -> ?Vec<u32> {
         let guard = self.storage.read();
         let cols = guard.as_ptr();
         let i = cols.local_index(id)?;
-        let span = cols.contracts.get(i).unwrap()?.words;
+        let contract = cols.contracts.get(i).unwrap()?;
+        let span = if trait_bound { contract.trait_bound? } else { contract.words }
         var result = Vec<u32>.new();
         result
             .extend_from_slice(cols.contract_extra.as_slice().slice(span.start_usize(), span.end_usize())?);
@@ -293,7 +309,11 @@ test private_batch_is_atomic_and_bodies_leave_no_holes {
     std.panic.assert(table.body(a).is_none());
     std.panic.assert_eq(table.body(b).unwrap().view().owner.*, b);
     let words = [3u32, 4u32, 9u32];
-    std.panic.assert(table.set_contract(a, words.as_slice()));
+    let bound = [7u32, 8u32];
+    std.panic.assert(table.set_contract(a, words.as_slice(), .trait_bound = bound.as_slice()));
+    std.panic.assert_eq(table.contract_words(a).unwrap().len(), 3usize);
+    std.panic.assert_eq(table.contract_words(a, .trait_bound = true).unwrap().get(0usize), 7u32);
+    std.panic.assert(table.contract_words(b, .trait_bound = true).is_none());
     std.panic.assert_eq(table.contract_words(a).unwrap().get(2usize), 9u32);
     var cert = FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
     cert.cleanup_sites = ExtraSlice.new(1u32, 2u32).unwrap();

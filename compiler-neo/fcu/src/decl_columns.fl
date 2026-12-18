@@ -22,6 +22,9 @@ impl Sync for DeclColumns {}
 -- the portable footprint can cross the package boundary. Without the
 -- recipe a reader must retain the abstract view from the signature.
 struct Contract {
+    -- Local conformance evidence is not part of the exported method's
+    -- own effect summary. The two bounds must never be unioned.
+    trait_bound: ?ExtraSlice,
     words: ExtraSlice,
     forwarding: ?TermId,
 

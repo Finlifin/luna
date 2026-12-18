@@ -77,6 +77,19 @@ fn views(
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32 or out.len() >= 65536usize;
     let v = BodyExprView<.body = body> { id: id }
     v match {
+        .control_flow(.block { statements, result: operand?, ... })
+            if statements
+                .is_empty() =>
+            views(
+                pool,
+                body,
+                operand,
+                out,
+                depth + 1u32,
+                .bindings = bindings,
+                .slot = slot,
+                .connecting = connecting,
+            )!,
         .control_flow(.select_arm { scrutinee, plan, ... }) => {
             let p = body.plan_of(plan).ok_or(VerifyErr.CfgMalformed)!;
             return error VerifyErr.CfgMalformed while not p.is_exhaustive or not body.validate_plan(p);

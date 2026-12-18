@@ -14,6 +14,7 @@ use element_origins;
 use places;
 use quote_origins;
 use tests;
+pub use conformance.requirement;
 pub use contracts.{boundary, checked_public_contract, public_contract}
 pub use drop_effects.drop_method;
 pub use scalar_flow.{ScalarFlow, verify_scalar_flow}

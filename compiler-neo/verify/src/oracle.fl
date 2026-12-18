@@ -142,8 +142,9 @@ impl Draft {
         fc: *Fcu<>,
         sig: Signature,
         declaration: ?DeclId,
-        .method_bound: bool = false,
+        .implementation: ?DeclId = null,
     ) -> !VerifyErr Self {
+        let method_bound = implementation.is_some();
         var d = Self { behavior: Behavior { purity: sig.pure_call.select(4u8, 0u8), stack: null } }
         if not method_bound and not sig.views.is_empty() {
             let inputs = sig.opaque_view_inputs(fc.pool)!;
@@ -164,8 +165,13 @@ impl Draft {
                 d.behavior.purity = d.behavior.purity.max(3u8);
             }
         }
-        let contract = fc.contract_words(id)! {
+        var contract = fc.contract_words(id)! {
             _ => return error VerifyErr.CfgMalformed,
+        }
+        if implementation is member? do {
+            if fc.decls.contract_words(member, .trait_bound = true) is bound? do {
+                contract = bound;
+            }
         }
         var published = false;
         if contract is words? do {

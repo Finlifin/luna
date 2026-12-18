@@ -523,6 +523,8 @@ fn transparent_path(
 }
 
 struct Invocation {
+    implementation: ?DeclId = null,
+    target: ExprId,
     func: DeclId,
     args: ExtraSlice,
     indexed: bool,
@@ -549,7 +551,7 @@ fn invocation(body: *BodyIr<>, id: ExprId) -> ?Invocation {
         or .call(.method { member: d, ... }) => d,
         _ => return null,
     }
-    Invocation { func: decl, args: args, indexed: indexed }
+    Invocation { target: target, func: decl, args: args, indexed: indexed }
 }
 
 fn argument(body: *BodyIr<>, call: Invocation, slot: usize) -> ?ExprId {
@@ -691,6 +693,33 @@ fn forward(
     error ElabErr.BudgetExhausted
 }
 
+-- A trait's formal still owns the original local and its source location.
+-- Reuse that expression, substituting only this application's rigid Self.
+fn projected_argument(
+    state: *Expressions<fc, OwnerPhase>,
+    call: Invocation,
+    slot: usize,
+    n: HirNode,
+) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
+    let unit = state.unit.*;
+    let original = argument(unit.body.body, call, slot).ok_or(ElabErr.InvalidCall)!;
+    let selected? = call.implementation else { return original; }
+    let (iface, _) = unit.spec_instance.*.ok_or(ElabErr.InvalidDeclaration)!;
+    let file = state.input.*.for_decl(selected).ok_or(ElabErr.InvalidDeclaration)!;
+    var scope = sigs.Binder.open(fc, file, selected)!;
+    let subject = ty(scope.ref.subject()!);
+    let initial = state.value_type(original);
+    let concrete =
+        fc
+            .pool
+            .try_instantiate(initial, Slice<luna_pool.TypeRef>.empty(), .receiver = (iface, subject))
+            .unwrap();
+    return original while initial == concrete;
+    unit.body.block(Slice<ExprId>.empty(), original, concrete, .span = n.span)! {
+        _ => return error ElabErr.InvalidExpression,
+    }
+}
+
 fn actual(
     state: *Expressions<fc, OwnerPhase>,
     call: Invocation,
@@ -704,7 +733,53 @@ fn actual(
     } else {
         parameter(file, owner, n.name.ok_or(ElabErr.InvalidCall)!).ok_or(ElabErr.InvalidCall)!
     }
-    argument(state.unit.*.body.body, call, slot).ok_or(ElabErr.InvalidCall)
+    projected_argument(state, call, slot, n)
+}
+
+-- Only the same full application of Self's interface can use the
+-- implementing spec. A different receiver or a different set of trait
+-- arguments still denotes its own contract.
+fn applied_spec(
+    state: *Expressions<fc, OwnerPhase>,
+    resolved: Invocation,
+) -> !ElabErr Invocation where quote fc: *Fcu, OwnerPhase: Type {
+    let instance? = state.unit.*.spec_instance.* else { return resolved; }
+    let (iface, implementation) = instance;
+    let body = state.unit.*.body.body;
+    let target = BodyExprView<.body = body> { id: resolved.target }
+    let .call(.method { iface: protocol, subject, interface_arguments, ... }) = target else {
+        return resolved;
+    }
+    return resolved while protocol != iface
+        or subject.has_runtime_env()
+        or fc.pool.tag_of(subject.core) != RawTermTag.rigid_type
+        or fc.pool.data_of(subject.core) != iface.raw_u32();
+    let source = state.input.*.for_decl(resolved.func).ok_or(ElabErr.InvalidDeclaration)!;
+    let required = source.owner(resolved.func).ok_or(ElabErr.InvalidDeclaration)!;
+    return resolved while not required.modifiers.is_spec;
+    let caller = state.unit.*.owner.*;
+    var binder =
+        sigs.Binder.open(fc, state.input.*.for_decl(caller).ok_or(ElabErr.InvalidDeclaration)!, caller)!;
+    var scope = binder.ref.nested(iface)!;
+    scope.frames = binder.ref.outer_frames();
+    let application = scope.ref.nominal(iface)!;
+    let count = fc.pool.extra_slice(application).len_usize().saturating_sub(2usize);
+    return resolved while interface_arguments.len_usize() != 2usize * count;
+    for i in 0usize..count {
+        let at = interface_arguments.start_usize() + i * 2usize;
+        return resolved while fc.pool.extra_word(application, i + 2usize) != body.extra_slice()[at].*
+            or body.extra_slice()[at + 1usize].* != luna_pool.RuntimeEnvId.empty.raw_u32();
+    }
+
+    let selected? = binder.ref.member(implementation, required.name) else { return resolved; }
+    let file = state.input.*.for_decl(selected).ok_or(ElabErr.InvalidDeclaration)!;
+    let supplied = file.owner(selected).ok_or(ElabErr.InvalidDeclaration)!;
+    return error ElabErr.InvalidDeclaration while not supplied.modifiers.is_spec or supplied.body.is_none();
+    var call = resolved;
+    call.func = selected;
+    call.implementation = implementation;
+    state.unit.*.used_spec_override.* = true;
+    call
 }
 
 -- The invocation already identifies the selected member, including an
@@ -713,7 +788,8 @@ fn effect_result(
     state: *Expressions<fc, OwnerPhase>,
     value: ExprId,
 ) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
-    let call? = invocation(state.unit.*.body.body, value) else { return value; }
+    let resolved? = invocation(state.unit.*.body.body, value) else { return value; }
+    let call = applied_spec(state, resolved)!;
     let file? = state.input.*.for_decl(call.func) else { return value; }
     let owner = file.owner(call.func).ok_or(ElabErr.InvalidDeclaration)!;
     return value while not owner.modifiers.is_spec;
@@ -721,9 +797,34 @@ fn effect_result(
     expand(state, file, call, root, value)
 }
 
+-- An override can refer to protocols on the implementation's generic
+-- parameters. Limit their evidence to the expression that declares it.
+fn expand(
+    state: *Expressions<fc, OwnerPhase>,
+    file: UnitInput,
+    call: Invocation,
+    root: HirNodeId,
+    original: ExprId,
+) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
+    let implementation? = call.implementation else {
+        return expand_body(state, file, call, root, original);
+    }
+    let unit = state.unit.*;
+    let overlay = unit.overlay.checkpoint();
+    let mark = unit.ptc.checkpoint();
+    let bound = infra_contracts.bind<fc>(unit, file, implementation);
+    let checked = bound match {
+        _! => expand_body(state, file, call, root, original),
+        error err => error err,
+    }
+    unit.ptc.rollback(mark);
+    unit.overlay.rollback(overlay);
+    checked
+}
+
 -- Recheck a compound projection in its declaration scope. References
 -- point to the caller's checked arguments, even for a forwarded range.
-fn expand(
+fn expand_body(
     state: *Expressions<fc, OwnerPhase>,
     file: UnitInput,
     call: Invocation,
@@ -781,17 +882,23 @@ fn referent(
     n: HirNode,
     value: ExprId,
 ) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
-    let call? = invocation(state.unit.*.body.body, value) else { return value; }
+    let resolved? = invocation(state.unit.*.body.body, value) else { return value; }
+    let call = applied_spec(state, resolved)!;
     let file? = state.input.*.for_decl(call.func) else { return value; }
     let owner = file.owner(call.func).ok_or(ElabErr.InvalidDeclaration)!;
     return value while not owner.modifiers.is_spec;
 
     let root? = owner.body else { return value; }
+    if single_expression(file, root) is expression? do {
+        if empty_projection(fc, file, expression).is_some() {
+            return state.emit(n, RawOp.mem_spec_nullary, pack_sub(1u8, 0u32), ty(TermId.ty_memory_view));
+        }
+    }
     var path = Path { steps: Vec<Step>.new() }
     let slot? = trace(fc, file, owner, root, path.ref) else {
         return expand(state, file, call, root, value);
     }
-    var result = argument(state.unit.*.body.body, call, slot).ok_or(ElabErr.InvalidCall)!;
+    var result = projected_argument(state, call, slot, n)!;
     let output = state.value_type(value);
     let mark = state.unit.*.body.checkpoint();
 

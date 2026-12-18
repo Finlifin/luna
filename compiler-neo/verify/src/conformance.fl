@@ -53,7 +53,7 @@ fn member_for(fc: *Fcu<>, implementation: DeclId, iface: DeclId, member: DeclId)
     null
 }
 
-fn requirement(fc: *Fcu<>, member: DeclId) -> !VerifyErr ?DeclId {
+pub fn requirement(fc: *Fcu<>, member: DeclId) -> !VerifyErr ?DeclId {
     if fc.decls.source(member) is source? do {
         return null while source.owner.lexical_parent.is_none();
     }
@@ -126,7 +126,7 @@ fn check_method(fc: *Fcu<>, member: DeclId, root: ExprId, resources: *ResourceGr
     -- separation requirements and return paths in the ordinary checker.
     let interface = signatures.Signature.read(fc, required, .implementation = member)!;
     let trusted = interface.comptime_phase and interface.pure_call;
-    let contract = Draft.from_signature(fc, interface, required, .method_bound = true)!;
+    let contract = Draft.from_signature(fc, interface, required, .implementation = member)!;
     resources.requirement.* = required;
     check_bounds(resources, contract.ref, root)!;
     let value_receiver = receiver_input(fc, required)!;
