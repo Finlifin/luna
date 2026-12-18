@@ -242,6 +242,7 @@ fn analyze(
     let public_jobs = interfaces.as_slice();
     var start = 0usize;
 
+    var unavailable = Vec<usize>.new();
     while start < local.len() {
         let module = local[start].module.*;
         var end = start + 1usize;
@@ -252,16 +253,28 @@ fn analyze(
 
         let batch = locals.slice(start, end).unwrap();
         elaborate(fc, inputs, threads.ref, batch)!;
+        var complete = true;
         for i in 0usize..batch.len() {
-            return error DriverErr.CompilationFailed while fc.decls.body(batch[i].decl.*).is_none();
+            if fc.decls.body(batch[i].decl.*).is_none() {
+                complete = false;
+                break;
+            }
         }
-        verification.publish(pt.ref, inputs, batch, true, discard)!;
+        if complete {
+            verification.publish(pt.ref, inputs, batch, true, discard)! {
+                .CompilationFailed => complete = false,
+                err => return error err,
+            }
+        }
+        if not complete {
+            unavailable.push(module);
+        }
         start = end;
     }
 
     -- Interface calls depend only on the registered contracts. Failure of
     -- one public body must not hide independent errors in later batches.
-    var failed = false;
+    var failed = not unavailable.is_empty();
     start = 0usize;
     while start < interfaces.len() {
         let end = (start + workers).min(interfaces.len());
@@ -271,6 +284,16 @@ fn analyze(
             if fc.decls.body(public_jobs[i].decl.*).is_none() {
                 failed = true;
                 continue;
+            }
+
+            -- Never replace a missing private certificate with the
+            -- callee's declaration. Other modules use interface facts
+            -- and can still report independent checking failures.
+            if unavailable.contains(public_jobs[i].module.*) {
+                let needs_group = luna_verify.uses_local_summary(fc, public_jobs[i].decl.*)! {
+                    _ => return error DriverErr.CompilationFailed,
+                }
+                continue while needs_group;
             }
             let one = public_jobs.slice(i, i + 1usize).unwrap();
             verification.publish(pt.ref, inputs, one, false, discard)! {
@@ -298,4 +321,25 @@ fn elaborate(
     let _ = threads.run(group)! {
         _ => return error DriverErr.CompilationFailed,
     }
+}
+
+test failed_private_groups_do_not_hide_independent_interface_errors {
+    let path = std.fmt.format("/tmp/private-recovery-{}.fl", std.process.id());
+    let req = requests.SemanticRequest { path: path.as_str() }
+    var compiler = engine.DriverEngine<>.new(requests.SessionOptions.default_options());
+    let source =
+        "fn bad() -> *u32 { let n = 1u32; n.ref }\n"
+        "pub fn depends() -> *u32 { bad() }\n"
+        "pub fn other() -> bool { 1u32 }\n"
+        "pub fn leak(x:str) -> str { x }";
+    compiler.set_overlay(req.path, source).unwrap();
+    let failed = compiler.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(failed.exit_code, 1i32);
+    std.panic.assert_eq(failed.diagnostics.len(), 3usize);
+    std.panic.assert_eq(failed.diagnostics[0usize].code.number.*, 7306u16);
+    std.panic.assert_eq(failed.diagnostics[1usize].code.number.*, 2202u16);
+    std.panic.assert_eq(failed.diagnostics[2usize].code.number.*, 7304u16);
+    compiler.set_overlay(req.path, "fn bad() -> u32 { 1u32 } pub fn depends() -> u32 { bad() }").unwrap();
+    let fixed = compiler.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(fixed.exit_code, 0i32);
 }

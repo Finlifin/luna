@@ -18,8 +18,8 @@ pub use scalar_flow.{ScalarFlow, verify_scalar_flow}
 pub use signatures.append_view_root;
 use graphs;
 use oracle;
-use scc;
 pub use affine_cleanup.{CleanupPlan, verify_affine_cleanup}
+pub use scc.uses_local_summary;
 use flow_tests;
 pub use memory_effects.{MemoryEffects, verify_memory_effects}
 use memory_tests;

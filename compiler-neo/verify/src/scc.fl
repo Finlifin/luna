@@ -115,6 +115,23 @@ struct PrivateGroup {
     order: Vec<Component>,
 }
 
+-- Recovery only. Include nested and unreachable calls conservatively
+-- because the caller has no verified CFG yet.
+pub fn uses_local_summary(fc: *Fcu<>, owner: DeclId) -> !VerifyErr bool {
+    let guard = fc.decls.body(owner).ok_or(VerifyErr.CfgMalformed)!;
+    let body = guard.view();
+    let module = fc.decls.metadata(body.owner.*).ok_or(VerifyErr.CfgMalformed)!.module;
+    for i in 0usize..body.expr_count() {
+        let id = ExprId.new(i.as(u32)).ok_or(VerifyErr.CfgMalformed)!;
+        let call? = Call.read(body, id)! else { continue; }
+        let target? = call.callee else { continue; }
+        continue while boundary(fc, target);
+        let info = fc.decls.metadata(target).ok_or(VerifyErr.CfgMalformed)!;
+        return true while info.module == module;
+    }
+    false
+}
+
 fn private_group(fc: *Fcu<>, bodies: Slice<*BodyIr<>>, graphs: Slice<*Cfg>) -> !VerifyErr PrivateGroup {
     var indices = HashMap<DeclId, usize>.new();
     var graph = Graph<DeclId, ExprId>.new();
