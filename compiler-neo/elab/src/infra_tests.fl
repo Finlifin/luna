@@ -1647,3 +1647,20 @@ test reflection_bindings_validate_collection_domains {
             );
     std.panic.assert(invalid matches error ElabErr.InvalidDeclaration);
 }
+
+test ordinary_comptime_iteration_freezes_the_collection_and_binds_each_element {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "pub const Seq: pure comptime fn<T: Type> -> Type = .List'builtin; "
+            "comptime fn Choose() -> Type { var items:Seq<Type> = [bool,u32,u64]; "
+            "var chosen:Type = i8; for t in items { items = []; if t == bool { continue; } "
+            "chosen = t; break; } for x in items { chosen = x; } chosen } "
+            "typealias Chosen = Choose();",
+            fc.ref.strings,
+        );
+    var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    input.sysroot_count = 1usize;
+    literals.prepare_literals(fc.ref, input);
+    std.panic.assert_eq(registered_signature(fc.ref, input, "Chosen"), TermId.ty_u32);
+}

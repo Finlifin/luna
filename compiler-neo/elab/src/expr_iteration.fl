@@ -53,6 +53,22 @@ struct IndexRange {
 
 derive Clone, Copy for IndexRange;
 
+enum IterationItem {
+    index(IndexRange),
+    element { sequence: ExprId, domain: TypeRef },
+}
+
+derive Clone, Copy for IterationItem;
+
+struct IterationBounds {
+    low: ExprId,
+    high: ExprId,
+    closed: bool,
+    item: IterationItem,
+}
+
+derive Clone, Copy for IterationBounds;
+
 fn integer_value(fc: *Fcu<>, value: TermId) -> !ElabErr i128 {
     let tag = fc.pool.tag_of(value);
     if tag == RawTermTag.val_int {
@@ -252,6 +268,20 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             _ => return error ElabErr.InvalidExpression,
         }
 
+        let (body, scope) = self.iteration_decision(n, subject, value, label, advance, wild)!;
+        return (tuple, body, scope);
+    }
+
+    fn iteration_decision(
+        *self,
+        n: HirNode,
+        subject: TypeRef,
+        value: ExprId,
+        label: LocalIdx,
+        advance: LocalIdx,
+        wild: PatId,
+    ) -> !ElabErr Tuple<ExprId, LoopScope> {
+        let void = ty(TermId.ty_void);
         let head = self.child(n, 0usize)!;
         let node = self.node(head);
         let .pattern(p) = node.element else { return error ElabErr.InvalidPattern; }
@@ -277,7 +307,7 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             ];
         let decision = self.finish_match(n, value, arms.as_slice(), domains.as_slice(), void, false)!;
         let body = if scope.has_next { self.wrap_exits(n, advance, decision)! } else { decision }
-        return (tuple, body, scope);
+        return (body, scope);
     }
 
     fn runtime_iteration(*self, n: HirNode) -> !ElabErr ExprId {
@@ -583,53 +613,97 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         self.value_type(step)
     }
 
+    fn iteration_bounds(*self, n: HirNode, setup: *Vec<ExprId>) -> !ElabErr IterationBounds {
+        let source = self.child(n, 1usize)!;
+        if self.kind(source) == .range_expr {
+            let limits = self.index_range(n)!;
+            let low = self.check(limits.low, limits.domain)!;
+            let high = self.check(limits.high, limits.domain)!;
+            return IterationBounds { low: low, high: high, closed: limits.closed, item: .index(limits) }
+        }
+
+        -- Freeze the sequence once. Its length and each element are
+        -- read from that snapshot even if the source is rebound.
+        let expr = self.check(source, null)!;
+        let domain = self.list_element(self.value_type(expr)).ok_or(ElabErr.InvalidType)!;
+        let seq = self.materialize(n, expr, .is_comptime = true)!.append(setup);
+        let integer = ty(TermId.ty_integer);
+        let zero = self.emit(n, RawOp.lit_i64, 0u64, integer);
+        let length = self.emit(n, RawOp.reflect_unary, pack2(0u32, seq.raw_u32()), integer);
+        IterationBounds {
+            low: zero,
+            high: length,
+            closed: false,
+            item: .element { sequence: seq, domain: domain },
+        }
+    }
+
     fn checked_iteration(*self, n: HirNode) -> !ElabErr ExprId {
         if self.tuple_view(n)! is indexed? do {
             return self.tuple_iteration(n, indexed);
         }
 
         let mark = self.unit.*.slots.len();
-        let limits = self.index_range(n)!;
-        let t = limits.domain;
+        var setup = Vec<ExprId>.new();
+        let bounds = self.iteration_bounds(n, setup.ref)!;
+        let t = self.value_type(bounds.low);
         let void = ty(TermId.ty_void);
-        let lower = self.check(limits.low, t)!;
-        let upper = self.check(limits.high, t)!;
-        let start = self.materialize(n, lower, .mutable = true, .is_comptime = true)!;
-        let end = self.materialize(n, upper, .is_comptime = true)!;
+        let start = self.materialize(n, bounds.low, .mutable = true, .is_comptime = true)!;
+        let end = self.materialize(n, bounds.high, .is_comptime = true)!;
         let label = self.declare(SymId.empty, void, false, false)!;
         let advance = self.declare(SymId.empty, void, false, false)!;
-        let slot = self.declare(limits.name, t, false, true)!;
-        self.loops.push(LoopScope { name: n.name, label: label, next_step: advance, has_exit: false });
-
-        let guard: ?ExprId = if limits.guard is id? do { self.check(id, ty(TermId.ty_bool))! } else { null }
-        var body = self.check(limits.body, null)!;
-        if guard is g? do {
-            body = self.branch(n, g, body, null)!;
-        }
-
-        let scope = self.loops.pop().unwrap();
-        if scope.has_next {
-            body = self.wrap_exits(n, advance, body)!;
-        }
-
         var steps = Vec<ExprId>.new();
-        steps.push(self.emit(n, RawOp.let_op, pack2(slot.raw_u32(), start.value.raw_u32()), void));
-        steps.push(body);
+        let scope = bounds.item match {
+            .element { sequence, domain } => {
+                let pair = pack2(sequence.raw_u32(), start.value.raw_u32());
+                let value = self.emit(n, RawOp.index, pair, domain);
+                let wild = self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span);
+                let (decision, scope) = self.iteration_decision(n, domain, value, label, advance, wild)!;
+                steps.push(decision);
+                scope
+            },
+            .index(limits) => {
+                let slot = self.declare(limits.name, t, false, true)!;
+                self
+                    .loops
+                    .push(LoopScope { name: n.name, label: label, next_step: advance, has_exit: false });
+
+                let guard: ?ExprId = if limits.guard is id? do {
+                    self.check(id, ty(TermId.ty_bool))!
+                } else {
+                    null
+                }
+                var body = self.check(limits.body, null)!;
+                if guard is g? do {
+                    body = self.branch(n, g, body, null)!;
+                }
+
+                let scope = self.loops.pop().unwrap();
+                if scope.has_next {
+                    body = self.wrap_exits(n, advance, body)!;
+                }
+
+                steps.push(self.emit(n, RawOp.let_op, pack2(slot.raw_u32(), start.value.raw_u32()), void));
+                steps.push(body);
+
+                scope
+            },
+        }
 
         let compare = pack2(start.value.raw_u32(), end.value.raw_u32());
-        let limit = if limits.closed { RawOp.int_le } else { RawOp.int_lt }
+        let limit = if bounds.closed { RawOp.int_le } else { RawOp.int_lt }
         let cond = self.emit(n, limit, compare, ty(TermId.ty_bool));
 
-        if limits.closed {
+        if bounds.closed {
             let at_end = self.emit(n, RawOp.int_eq, compare, ty(TermId.ty_bool));
             steps.push(self.branch(n, at_end, self.leave_iteration(n, label), null)!);
         }
 
-        let one = self.inline_integer(n, InlineIndex { slot: slot, domain: t, value: 1i128 }, null)!;
-        let increment = self.emit(n, RawOp.int_add, pack2(start.value.raw_u32(), one.raw_u32()), t);
         let rows = self.unit.*.body.body;
         let view = luna_body_ir.BodyExprView<.body = rows> { id: start.value }
         let .local_read(cursor) = view else { return error ElabErr.InvalidExpression; }
+        let one = self.inline_integer(n, InlineIndex { slot: cursor, domain: t, value: 1i128 }, null)!;
+        let increment = self.emit(n, RawOp.int_add, pack2(start.value.raw_u32(), one.raw_u32()), t);
         steps.push(self.emit(n, RawOp.assign_local, pack2(cursor.raw_u32(), increment.raw_u32()), void));
 
         let step = self.iteration_block(n, steps.as_slice())!;
@@ -637,7 +711,8 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let cycle = self.emit(n, RawOp.loop_op, pack2(label.raw_u32(), run.raw_u32()), void);
         self.unit.*.slots.truncate(mark);
 
-        let setup = [start.binding, end.binding];
+        setup.push(start.binding);
+        setup.push(end.binding);
         let measured = self.measured(n, scope.history, cycle)!;
         self.finish_steps(n, setup.as_slice(), measured)
     }
