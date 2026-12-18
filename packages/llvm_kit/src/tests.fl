@@ -928,3 +928,34 @@ test debug_declarations_follow_the_storage_function_and_scope {
     expect(text.contains("DILocation(line: 5, column: 5"));
     expect(text.contains("DW_ATE_signed"));
 }
+
+test scalar_intrinsics_use_matching_integer_and_exponent_overloads {
+    let lib = Llvm.system_library().unwrap();
+    let api = unsafe { Llvm.load(lib.ref) }.unwrap();
+    let ctx = Context.new(api.ref);
+    let m = ctx.module("numeric").unwrap();
+    let word = ctx.integer(32u32).unwrap();
+    let double = ctx.floating(.double);
+    let f = m.function("combine", word, 2u32).unwrap();
+    let x = f.parameter(0u32).unwrap();
+    let y = f.parameter(1u32).unwrap();
+    let b = f.entry().builder();
+    expect(m.intrinsic(.sadd_sat, double) matches error LlvmErr.Width);
+    expect(m.intrinsic(.powi, word) matches error LlvmErr.Width);
+    let sum = b.call(m.intrinsic(.sadd_sat, word).unwrap(), [x, y].as_slice()).unwrap();
+    let abs = b.call(m.intrinsic(.abs, word).unwrap(), [sum, f.boolean(false)].as_slice()).unwrap();
+    let shift = b.call(m.intrinsic(.fshl, word).unwrap(), [abs, x, y].as_slice()).unwrap();
+    b.ret(b.call(m.intrinsic(.umin, word).unwrap(), [shift, y].as_slice()).unwrap()).unwrap();
+    let g = m.function("power", double, 1u32).unwrap();
+    let c = g.entry().builder();
+    let exponent = g.constant_of(word, 2u64).unwrap();
+    let power = c.call(m.intrinsic(.powi, double).unwrap(), [g.parameter(0u32).unwrap(), exponent].as_slice()).unwrap();
+    c.ret(c.call(m.intrinsic(.ldexp, double).unwrap(), [power, exponent].as_slice()).unwrap()).unwrap();
+    m.verify().unwrap();
+    let ir = m.ir();
+    let text = ir.as_str().unwrap();
+    expect(text.contains("llvm.fshl.i32") and text.contains("llvm.sadd.sat.i32"));
+    expect(text.contains("llvm.powi.f64.i32") and text.contains("llvm.ldexp.f64.i32"));
+    let target = TargetMachine.host(api.ref).unwrap();
+    expect(target.emit(m.ref).unwrap().bytes().len() > 32usize);
+}

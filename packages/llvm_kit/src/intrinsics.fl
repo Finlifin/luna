@@ -1,7 +1,7 @@
 {-
-    The overload list for each of these intrinsics contains exactly one
-    numeric type. Query LLVM's function signature for the result and arity,
-    including overflow pairs and the i1 argument on ctlz and cttz.
+    Query LLVM's function signature for the result and arity, including
+    overflow pairs and immediate flags. Exponent operations use a second
+    overload type for the signed 32-bit exponent.
 -}
 use bindings.Handle;
 use ir.{Builder, Function, LlvmErr, LlvmType, Module, Value}
@@ -39,6 +39,19 @@ pub enum Intrinsic {
     pow,
     maxnum,
     minnum,
+    fshl,
+    fshr,
+    smin,
+    smax,
+    umin,
+    umax,
+    sadd_sat,
+    ssub_sat,
+    uadd_sat,
+    usub_sat,
+    abs,
+    powi,
+    ldexp,
 }
 
 derive Clone, Copy for Intrinsic;
@@ -52,6 +65,10 @@ impl Intrinsic {
             .uadd_overflow => String<>.from_str("llvm.uadd.with.overflow"),
             .usub_overflow => String<>.from_str("llvm.usub.with.overflow"),
             .umul_overflow => String<>.from_str("llvm.umul.with.overflow"),
+            .sadd_sat => String<>.from_str("llvm.sadd.sat"),
+            .ssub_sat => String<>.from_str("llvm.ssub.sat"),
+            .uadd_sat => String<>.from_str("llvm.uadd.sat"),
+            .usub_sat => String<>.from_str("llvm.usub.sat"),
             _ => std.fmt.format("llvm.{}", self'tag_name),
         }
     }
@@ -69,7 +86,18 @@ impl Intrinsic {
             or .smul_overflow
             or .uadd_overflow
             or .usub_overflow
-            or .umul_overflow => shape.kind == 8i32,
+            or .umul_overflow
+            or .sadd_sat
+            or .uadd_sat
+            or .ssub_sat
+            or .usub_sat
+            or .smin
+            or .smax
+            or .umin
+            or .umax
+            or .abs
+            or .fshl
+            or .fshr => shape.kind == 8i32,
             .bswap => shape.kind == 8i32 and shape.bits % 16u32 == 0u32,
             _ => arithmetic.real(shape.kind),
         }
@@ -87,8 +115,10 @@ impl:intrinsics Module {
             _ => return error LlvmErr.InvalidName,
         }
         return error LlvmErr.Unsupported while id == 0u32;
-        var overload = ty.raw;
-        let raw = unsafe { api.LLVMGetIntrinsicDeclaration.get()(self.raw.*, id, overload.ref, 1usize) }
+        let exponent = self.context.*.integer(32u32)!;
+        let overloads = [ty.raw, exponent.raw];
+        let count = if op matches .powi or .ldexp { 2usize } else { 1usize }
+        let raw = unsafe { api.LLVMGetIntrinsicDeclaration.get()(self.raw.*, id, overloads[0usize], count) }
         let arity = unsafe { api.LLVMCountParams.get()(raw) }
         let result = unsafe { api.LLVMGetReturnType.get()(api.LLVMGlobalGetValueType.get()(raw)) }
         Function { module: self, raw: raw, arity: arity, ty: result, convention: .c }
