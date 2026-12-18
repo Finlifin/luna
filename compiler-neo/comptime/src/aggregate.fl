@@ -75,17 +75,31 @@ impl:aggregate Vm {
 
             return self.unpack(self.arena.field(v, index)!, i.ty);
         }
-        if op == 128u8 or op == 129u8 {
-            let left = self.object(self.get(f, i.x)!)!;
+        let append = op == luna_body_ir.RawOp.tuple_append.code();
+        if op == luna_body_ir.RawOp.list_concat.code() or append {
+            let source = self.get(f, i.x)!;
             let right = self.get(f, i.y)!;
+            if append and (source == ComptimeVal.UNIT or source.as_term_id() == TermId.val_unit) {
+                return self.arena.aggregate(ArenaObjKind.TUPLE, i.ty, u32.MAX, [right].as_slice());
+            }
+            let left = self.object(source)!;
             let l = self.arena.row(left)!;
+            if append and l.kind != ArenaObjKind.TUPLE {
+                -- Frozen products re-enter the VM as untagged nominal
+                -- records. Both NF heads must be the same declaration.
+                let pool = self.pool.*;
+                return error ComptimeErr.InvalidValue while l.kind != ArenaObjKind.STRUCT
+                    or pool.tag_of(l.ty) != luna_pool.RawTermTag.normal_form_type
+                    or pool.tag_of(i.ty) != luna_pool.RawTermTag.normal_form_type
+                    or pool.extra_word(l.ty, 0usize) != pool.extra_word(i.ty, 0usize);
+            }
             var values = Vec<ComptimeVal>.new();
 
             for j in 0usize..l.count {
                 values.push(self.arena.field(left, j)!);
             }
 
-            if op == 129u8 {
+            if append {
                 values.push(right);
             } else {
                 let other = self.object(right)!;
@@ -96,7 +110,8 @@ impl:aggregate Vm {
                 }
             }
 
-            return self.arena.aggregate(l.kind, i.ty, u32.MAX, values.as_slice());
+            let kind = if append { ArenaObjKind.TUPLE } else { l.kind }
+            return self.arena.aggregate(kind, i.ty, u32.MAX, values.as_slice());
         }
         if op == 18u8 {
             let value = self.get(f, i.x)!;

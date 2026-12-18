@@ -488,7 +488,7 @@ impl Builder {
                 self.append(field)!;
             },
 
-            .reflection(.binary { op, left, right }) if op == RawOp.field_ptr => {
+            .reflection(.binary { op, left, right }) if op matches .field_ptr or .tuple_append => {
                 self.append(left)!;
                 self.append(right)!;
             },

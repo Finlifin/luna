@@ -1184,3 +1184,21 @@ test postcondition_slots_bind_tail_and_explicit_returns_in_both_tiers {
             .assert_eq(run_bytecode(pool.ref, code.ref, args.as_slice(), budget.ref).unwrap(), expected);
     }
 }
+
+test reflected_append_handles_empty_and_heterogeneous_products_in_both_tiers {
+    var pool = SemanticPool<>.new();
+    var b = builder();
+    let empty = b.push_expr(RawOp.unit, 0u64, ty(TermId.ty_unit));
+    let flag = b.push_expr(RawOp.lit_bool, 1u64, ty(TermId.ty_bool));
+    let value = b.push_expr(RawOp.lit_u64, 42u64, ty(TermId.ty_u32));
+    let first = b.binary(RawOp.tuple_append, empty, flag, ty(TermId.ty_any)).unwrap();
+    let pair = b.binary(RawOp.tuple_append, first, value, ty(TermId.ty_any)).unwrap();
+    let body = b.finish(pair).unwrap();
+    for bc in [false, true] {
+        let item = eval(pool.ref, body.ref, bc, VmBudget.default_budget()).unwrap();
+        std.panic.assert_eq(pool.extra_word(item, 2usize).unwrap(), 2u32);
+        std.panic.assert_eq(pool.extra_word(item, 3usize).unwrap(), TermId.val_true.raw_u32());
+        let answer = TermId.from_raw(pool.extra_word(item, 4usize).unwrap()).unwrap();
+        std.panic.assert_eq(pool.data_of(answer), 42u32);
+    }
+}

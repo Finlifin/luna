@@ -19,6 +19,7 @@ enum Projection {
     record,
     product,
     variant,
+    append_product,
     variant_index,
     construct_struct,
     construct_enum,
@@ -28,6 +29,7 @@ derive Copy, Clone, Eq for Projection;
 
 fn operation(symbol: str) -> ?Projection {
     symbol match {
+        "tuple_append" => .append_product,
         "enum_variant_index" => .variant_index,
         "construct_struct" => .construct_struct,
         "construct_enum" => .construct_enum,
@@ -91,7 +93,7 @@ fn binding(fc: *Fcu<>, file: UnitInput, item: HirOwnerRecord) -> ?Projection {
         let .expr(use_site)? = h.element(arg) else { return null; }
         return null while h.expr_tag(use_site) != .resolved_param
             or h.node(arg)?.name != formal
-            or infra_binders.has(node.flags, 2u16) != (index != runtime);
+            or infra_binders.has(node.flags, 2u16) != (index != runtime and kind != .append_product);
         if index == runtime and kind != .variant_index {
             origin = formal;
         }
@@ -150,6 +152,9 @@ fn definition(
     let file = state.input.*;
     let item = file.owner(state.source_owner()).ok_or(ElabErr.InvalidDeclaration)!;
     return error ElabErr.InvalidDeclaration while binding(fc, file, item) != op;
+    if op == .append_product {
+        return reflection_products.definition(state, n, out);
+    }
     if op matches .construct_struct or .construct_enum {
         let value = state.value_operand(out).ok_or(ElabErr.InvalidType)!;
         return reflection_construction.definition(state, n, op == .construct_enum, value);
@@ -208,6 +213,9 @@ fn specialize(
     out: TypeRef,
 ) -> !ElabErr ?ExprId where quote fc: *Fcu, Phase: Type {
     let op? = binding(fc, file, item) else { return null; }
+    if op == .append_product {
+        return reflection_products.specialize(state, n, args, out);
+    }
     if op matches .construct_struct or .construct_enum {
         let value = state.value_operand(out).ok_or(ElabErr.InvalidType)!;
         return reflection_construction.specialize(state, n, args, op == .construct_enum, value);
@@ -225,7 +233,10 @@ fn specialize(
     var variant: ?ExprId = null;
     var index = 0usize;
     let field = op match {
-        .variant_index or .construct_struct or .construct_enum => return error ElabErr.InvalidCall,
+        .append_product
+        or .variant_index
+        or .construct_struct
+        or .construct_enum => return error ElabErr.InvalidCall,
         .record => {
             let raw? = constant(state, selector, RawTermTag.val_symbol) else { return null; }
             let name = SymId.new(raw).ok_or(ElabErr.InvalidType)!;

@@ -368,6 +368,10 @@ impl Analysis {
                 if selector
                     == RawOp.ENUM_VARIANT_INDEX_PTR =>
                 self.pointers(graph, id, operand, null, false, .discriminant = true)!,
+            .reflection(.binary { op: .tuple_append, left, right }) => {
+                graph.transfer(.register(left), reg, id)!;
+                graph.transfer(.register(right), reg, id)!;
+            },
             -- Before specialization the complete field pack flows into
             -- the constructed value. The static tag has no storage edges.
             .reflection(.unary { op: .construct_struct, value: fields })

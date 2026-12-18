@@ -381,7 +381,7 @@ where
     .field_value'builtin(value, name)
 }
 
-pub fn tuple_append(tuple: T, element: E) -> TupleAppend(T, E) where T: Type, E: Type {
+pub fn tuple_append(tuple: T, element: E) -> &tuple &element TupleAppend(T, E) where T: Type, E: Type {
     .tuple_append'builtin(tuple, element)
 }
 

@@ -215,6 +215,7 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         for i in 0usize..arity {
             let domain = op match {
                 .iir_emit_artifact => if i == 0usize { TermId.ty_usize } else { TermId.ty_str },
+                .product_append_type => TermId.ty_type,
                 .code_wrap_expr => TermId.ty_any,
                 .code_bind_port =>
                     i match {
@@ -250,7 +251,7 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         return error ElabErr.TypeMismatch while out.has_runtime_env();
         let valid = op match {
             .iir_verify_handle or .iir_emit_artifact => out.core == TermId.ty_bool,
-            .code_binding_type => out.core == TermId.ty_type,
+            .product_append_type or .code_binding_type => out.core == TermId.ty_type,
             .code_wrap_expr
             or .code_bind_port
             or .code_from_binding
@@ -326,6 +327,9 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         let index_ty = ty(TermId.ty_usize);
         let name_ty = ty(TermId.ty_symbol);
 
+        if symbol == "tuple_append" {
+            return reflection_products.definition(self, n, out);
+        }
         if symbol == "construct_struct" or symbol == "construct_enum" {
             return reflection_construction.definition(self, n, symbol == "construct_enum", out);
         }

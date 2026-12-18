@@ -262,6 +262,13 @@ where
 
             HostObserveReply.symbol(id)
         },
+        .append_product { prefix, element } => {
+            let file? = input else { return failed(); }
+            let result = reflection_products.append_type(fc, unit, file, prefix, element)! {
+                _ => return failed(),
+            }
+            HostObserveReply.ready(ComptimeVal.from_term_id(result))
+        },
         .check_application { head, term } => {
             let file? = input else { return failed(); }
             requirements.dynamic(pt, unit, file, head, term)! {

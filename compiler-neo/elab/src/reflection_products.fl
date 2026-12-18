@@ -1,0 +1,173 @@
+{-
+    The type observation submits the complete argument list to the same
+    binder as a literal. Neither an inline list of type words nor a special
+    append head participates in the identity of the resulting product.
+-}
+use calls.Argument;
+use exprs.{Expressions, ty}
+use input.UnitInput;
+use luna_base.{DeclId, SymId}
+use luna_body_ir.{BodyOperand, ExprId, RawOp, pack2}
+use luna_fcu.Fcu;
+use luna_hir.HirNode;
+use luna_pool.{RawTermTag, TermId, TypeRef}
+use std.prelude.*;
+use unit_elab.{ElabErr, UnitElab}
+
+fn empty(t: TermId) -> bool = t == TermId.ty_unit or t == TermId.ty_void;
+
+fn append_type(
+    fc: *Fcu<>,
+    unit: *UnitElab<>,
+    input: UnitInput,
+    prefix: TermId,
+    element: TermId,
+) -> !ElabErr TermId {
+    let head = ingest.builtin_binding(fc, input, "Tuple").ok_or(ElabErr.InvalidDeclaration)!;
+    let pool = fc.pool;
+    var terms = Vec<TermId>.new();
+    if not empty(prefix) {
+        return error ElabErr.TypeMismatch while pool.tag_of(prefix) != RawTermTag.normal_form_type
+            or pool.extra_word(prefix, 0usize) != head.raw_u32();
+        for i in 2usize..pool.extra_slice(prefix).len_usize() {
+            let arg = TermId.from_raw(pool.extra_word(prefix, i).unwrap()).ok_or(ElabErr.InvalidType)!;
+            let items = pool.product_items(arg)! {
+                _ => return error ElabErr.InvalidType,
+            }
+            terms.extend_from_slice(items.as_slice());
+        }
+    }
+    terms.push(element);
+    let owner = unit.owner.*;
+    let file = input.for_decl(owner).ok_or(ElabErr.InvalidDeclaration)!;
+    var binder = sigs.Binder.open(fc, file, owner)!;
+    binder.evidence = unit;
+    binder.apply_terms(head, terms.as_slice(), Slice<SymId>.empty(), Slice<TermId>.empty())
+}
+
+-- Check the result against the certified type observation. Merely
+-- returning a type function applied to the same inputs is insufficient.
+fn result_type(fc: *Fcu<>, input: UnitInput, result: TermId, prefix: TermId, element: TermId) -> bool {
+    let pool = fc.pool;
+    return false while pool.tag_of(result) != RawTermTag.comptime_call
+        or pool.extra_word(result, 2usize) != 0u32
+        or pool.extra_word(result, 3usize) != 2u32
+        or pool.extra_word(result, 4usize) != prefix.raw_u32()
+        or pool.extra_word(result, 5usize) != element.raw_u32();
+    let decl? = DeclId.new(pool.extra_word(result, 0usize).unwrap()) else { return false; }
+    let file? = input.for_decl(decl) else { return false; }
+    let h = file.hir;
+    let item? = file.owner(decl) else { return false; }
+    return false while item.lexical_parent.is_some()
+        or not item.modifiers.is_comptime
+        or not item.modifiers.is_pure
+        or not ingest.trusted(file, h.pkg.*);
+    let root? = item.body else { return false; }
+    var call = root;
+    let .expr(e)? = h.element(call) else { return false; }
+    if h.expr_tag(e) == .block_expr {
+        let block? = h.node(call) else { return false; }
+        return false while block.children.len != 1u32 or block.flags != 0u16;
+        call = h.child(call, 0usize).unwrap();
+    }
+    let .expr(c)? = h.element(call) else { return false; }
+    return false while h.expr_tag(c) != .call;
+    let head? = h.child(call, 0usize) else { return false; }
+    let marker? = h.node(head).unwrap().view else { return false; }
+    return false while marker.kind != .builtin_sym;
+    let name? = h.node(h.child(head, 0usize).unwrap()).unwrap().name else { return false; }
+    return false while fc.strings.get(name) != "tuple_append_type";
+    var offset = 1usize;
+    for i in 0usize..h.node(item.node).unwrap().children.len_usize() {
+        let formal = h.node(h.child(item.node, i).unwrap()).unwrap();
+        continue while not (formal.element matches .clause(.parameter));
+        let arg? = h.child(call, offset) else { return false; }
+        let .expr(tag)? = h.element(arg) else { return false; }
+        return false while h.expr_tag(tag) != .resolved_param or h.node(arg).unwrap().name != formal.name;
+        offset += 1usize;
+    }
+    offset == 3usize and h.node(call).unwrap().children.len == 3u32
+}
+
+fn definition(
+    state: *Expressions<fc, Phase>,
+    n: HirNode,
+    out: TypeRef,
+) -> !ElabErr ExprId where quote fc: *Fcu, Phase: Type {
+    return error ElabErr.InvalidCall while n.children.len != 3u32;
+    let left = state.check(state.child(n, 1usize)!, null)!;
+    let right = state.check(state.child(n, 2usize)!, null)!;
+    let result = state.value_operand(out).ok_or(ElabErr.InvalidType)!;
+    return error ElabErr.TypeMismatch while not result_type(
+        fc,
+        state.input.*,
+        result.core,
+        state.value_type(left).core,
+        state.value_type(right).core,
+    );
+    state.emit(n, RawOp.tuple_append, pack2(left.raw_u32(), right.raw_u32()), result)
+}
+
+fn specialize(
+    state: *Expressions<fc, Phase>,
+    n: HirNode,
+    args: Slice<Argument>,
+    out: TypeRef,
+) -> !ElabErr ?ExprId where quote fc: *Fcu, Phase: Type {
+    let left = reflection_projections.argument(args, 0usize)!;
+    let right = reflection_projections.argument(args, 1usize)!;
+    let prefix = state.value_type(left);
+    let element = state.value_type(right);
+    let tag = fc.pool.tag_of(prefix.core);
+    return null while tag matches .bound or .bound_large or .comptime_call;
+    var terms = Vec<TypeRef>.new();
+    if not empty(prefix.core) {
+        let row = state.shape(prefix)!;
+        return error ElabErr.TypeMismatch while row.element.is_some();
+        terms.extend_from_slice(row.fields.as_slice());
+    }
+    var words = Vec<BodyOperand>.new();
+    let step = reflection_construction.unpack(state, n, left, terms.as_slice(), words.ref)!;
+    terms.push(element);
+    let head = ingest.builtin_binding(fc, state.input.*, "Tuple").ok_or(ElabErr.InvalidDeclaration)!;
+    let result = state.literal_instance(head, terms.as_slice())!;
+    let expected = state.value_operand(out).ok_or(ElabErr.InvalidType)!;
+    return error ElabErr.TypeMismatch while expected != result
+        and not result_type(fc, state.input.*, expected.core, prefix.core, element.core);
+    words.push(.expr(right));
+    let value = state.packet(n, RawOp.tuple, .word(words.len().as(u32)), words.as_slice(), result)!;
+    state.finish_steps(n, [step].as_slice(), value)!
+}
+
+test reflected_append_validates_the_type_observer_and_both_inputs {
+    let sig =
+        "pure comptime fn Extend(comptime T:Type, comptime E:Type) -> Type { "
+        ".tuple_append_type'builtin(T,E) } ";
+    let value =
+        "fn append(tuple:T, element:E) -> &tuple &element Extend(T,E) where T,E { "
+        ".tuple_append'builtin(tuple, element) }";
+    let ok = std.fmt.format("{}{}", sig, value);
+    let body = expr_iteration.loop_source(ok.as_str()).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.tuple_append));
+    let wrong =
+        "fn append(tuple:T, element:E) -> &tuple &element Extend(E,T) where T,E { "
+        ".tuple_append'builtin(tuple, element) }";
+    let bad = std.fmt.format("{}{}", sig, wrong);
+    std.panic.assert(expr_iteration.loop_source(bad.as_str()) matches error ElabErr.TypeMismatch);
+}
+
+test reflected_append_type_matches_the_product_literal_binder {
+    let defs =
+        "pure comptime fn Extend(comptime T:Type, comptime E:Type) -> Type { "
+        ".tuple_append_type'builtin(T,E) } "
+        "fn append(tuple:T, element:E) -> &tuple &element Extend(T,E) where T,E { "
+        ".tuple_append'builtin(tuple, element) } ";
+    let run =
+        "fn build() -> Product<u32,bool> { let col = append((), 2u32); append(col,true) }";
+    let source = std.fmt.format("{}{}", defs, run);
+    let body = expr_iteration.loop_source(source.as_str())! {
+        _ => std.panic.panic("cannot construct product"),
+    }
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.tuple));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.let_pattern));
+}

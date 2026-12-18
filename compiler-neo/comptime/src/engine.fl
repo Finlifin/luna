@@ -116,6 +116,7 @@ pub enum HostObserveReq {
     validate_dependency(luna_fcu.Observation),
     associated_value(TermId),
     check_application { head: DeclId, term: TermId },
+    append_product { prefix: TermId, element: TermId },
 }
 
 derive Clone, Copy, Eq, Debug for HostObserveReq;

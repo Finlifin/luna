@@ -162,6 +162,21 @@ impl:session_ops Vm {
             return self.iir_query(op, ty, args)#;
         }
 
+        if op == .product_append_type {
+            return error ComptimeErr.InvalidBody while ty != TermId.ty_type or args.len() != 2usize;
+            let pool = self.pool.*;
+            let prefix = args[0usize].*.as_term_id().ok_or(ComptimeErr.InvalidValue)!;
+            let element = args[1usize].*.as_term_id().ok_or(ComptimeErr.InvalidValue)!;
+            return error ComptimeErr.InvalidValue while not pool.contains(prefix)
+                or not pool.contains(element)
+                or pool.sort(prefix) != .ty
+                or pool.sort(element) != .ty;
+            let next = self.observed(.append_product { prefix: prefix, element: element }, ty)#!;
+            let t = next.as_term_id().ok_or(ComptimeErr.InvalidValue)!;
+            return error ComptimeErr.InvalidValue while pool.tag_of(t) != RawTermTag.normal_form_type;
+            return next;
+        }
+
         let session = self.session.*.ok_or(ComptimeErr.InvalidQuote)!;
         if op == .code_wrap_expr {
             let code = self.witness(args[0usize].*)!;
