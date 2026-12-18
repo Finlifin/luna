@@ -887,11 +887,17 @@ test method_binder_keeps_the_receiver_argument_distinct {
     std.panic.assert_eq(b.ref.ty_of(b.root.unwrap()).unwrap().core, TermId.TY_U32);
 }
 
-test inline_selectors_fold_before_checking_the_chosen_residual {
+test inline_selectors_check_both_branches_and_freeze_only_the_chosen_residual {
     var code = 0u16;
-    let a = program("fn f() -> u32 { inline if 2u32 == 2u32 { 42u32 } else { false } }", code.ref).unwrap();
+    let a = program("fn f() -> u32 { inline if 2u32 == 2u32 { 42u32 } else { 1u32 / 0u32 } }", code.ref).unwrap();
     std.panic.assert(not contains(a.ref, RawOp.IF));
-    let b = program("fn f() -> u32 { inline when { false => false, true => 42u32, else => false } }", code.ref).unwrap();
+    std.panic.assert(not contains(a.ref, RawOp.INT_DIV_TRUNC));
+    std.panic.assert(program("fn f() -> u32 { inline if true { 42u32 } else { false } }", code.ref) matches error ElabErr.TypeMismatch);
+    let chosen =
+        program("comptime fn choose(flag: bool) -> u32 { inline if flag { 42u32 } else { 1u32 } } fn run() -> u32 { choose(true) }", code.ref)
+            .unwrap();
+    std.panic.assert(contains(chosen.ref, RawOp.COMPTIME_VALUE));
+    let b = program("fn f() -> u32 { inline when { false => 1u32, true => 42u32, 1u32 / 0u32 == 1u32 => 3u32, else => 4u32 } }", code.ref).unwrap();
     std.panic.assert(not contains(b.ref, RawOp.IF));
     std.panic.assert(program("fn f(x: bool) -> u32 { inline if x { 0u32 } else { 1u32 } }", code.ref) matches error _);
     std.panic.assert(program("fn f() -> u32 { inline if false { 42u32 } else { false } }", code.ref) matches error _);
@@ -905,4 +911,11 @@ test staged_block_runs_locals_and_arithmetic_before_freezing_the_residual {
     std.panic.assert(not contains(body.ref, RawOp.LET));
     std.panic.assert(not contains(body.ref, RawOp.INT_ADD));
     std.panic.assert(program("fn f(x: u32) -> u32 { comptime { x + 1u32 } }", code.ref) matches error _);
+}
+
+test taking_a_type_does_not_retain_the_call_or_read_its_runtime_operand {
+    var code = 0u16;
+    let body = program("fn side() -> u32 { 1u32 } fn run(x:u32) -> u32 { inline if side()'type == x'type { x } else { 1u32 } }", code.ref).unwrap();
+    std.panic.assert(not contains(body.ref, RawOp.FUNCTION));
+    std.panic.assert(not contains(body.ref, RawOp.IF));
 }

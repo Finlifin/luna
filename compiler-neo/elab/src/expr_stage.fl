@@ -66,6 +66,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn fold_call(*self, n: HirNode, root: ExprId, mark: luna_body_ir.BodyMark) -> !ElabErr ExprId {
         let t = self.value_type(root);
         return error ElabErr.InvalidCall while t.has_runtime_env();
+        return root while self.checking_inline.*;
         let term = self.fold_term(root)!;
         let u = self.unit.*;
 

@@ -4,7 +4,7 @@
     the branch so temporary locals, calls and witnesses cannot escape.
 -}
 use exprs.{Expressions, ty}
-use luna_body_ir.{ExprId, RawOp}
+use luna_body_ir.{ExprId, RawOp, pack2}
 use luna_fcu.Fcu;
 use luna_hir.{HirNode, HirNodeId}
 use luna_pool.{TermId, TypeRef}
@@ -37,8 +37,58 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         error ElabErr.TypeMismatch
     }
 
+    fn checked_type(*self, id: HirNodeId, want: ?TypeRef) -> !ElabErr TypeRef {
+        let e = self.check(id, want)!;
+        self.value_type(e)
+    }
+
+    fn take_view(*self, n: HirNode) -> !ElabErr ExprId {
+        let view = n.view.ok_or(ElabErr.InvalidExpression)!;
+        return error ElabErr.InvalidExpression while view.kind != .type_of;
+        let t = self.observe_type(self.child(n, 0usize)!, null)!;
+        self.emit(n, RawOp.TYPE_VALUE, pack2(t.core.raw_u32(), t.env.raw_u32()), ty(TermId.TY_TYPE))
+    }
+
+    -- Ordinary normalization checks every branch. Its typed rows are
+    -- provisional: no nested selector or comptime callee may run here.
+    fn observe_type(*self, id: HirNodeId, want: ?TypeRef) -> !ElabErr TypeRef {
+        let mark = self.unit.*.begin_trial();
+        let warnings = self.unreachable.len();
+        var exits = Vec<bool>.new();
+        for i in 0usize..self.loops.len() {
+            exits.push(self.loops.get(i).unwrap().has_exit);
+        }
+        var captures = Vec<usize>.new();
+        for i in 0usize..self.frames.len() {
+            captures.push(self.frames.get_ref(i).unwrap().captures.len());
+        }
+        let parent = self.checking_inline.*;
+        self.checking_inline.* = true;
+        let checked = self.checked_type(id, want);
+        self.checking_inline.* = parent;
+        self.unit.*.rollback_trial(mark);
+        self.unreachable.truncate(warnings);
+        self.loops.truncate(exits.len());
+        for i in 0usize..exits.len() {
+            self.loops.get_ref(i).unwrap().has_exit.* = exits.get(i).unwrap();
+        }
+        self.frames.truncate(captures.len());
+        for i in 0usize..captures.len() {
+            self.frames.get_ref(i).unwrap().captures.truncate(captures.get(i).unwrap());
+        }
+        checked
+    }
+
     fn inline_control(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
         let id = self.child(n, 0usize)!;
+
+        -- In a closed comptime body the invocation supplies ordinary
+        -- parameters and mutable locals. A typed VM branch performs the
+        -- selection with those actuals at the point of execution.
+        if self.checking_inline.* or self.phase() == .comptime_phase {
+            return self.check(id, want);
+        }
+        let _ = self.observe_type(id, want)!;
         let control = self.node(id);
         self.kind(id) match {
             .if_expr => {

@@ -42,6 +42,7 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     scope_start: usize = 0usize,
     holes: ?u8 = null,
     staging: bool = false,
+    checking_inline: bool = false,
     template_exit: ?LocalIdx = null,
 
     impl use @cmtt.code;
@@ -259,6 +260,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             .closure => self.closure(n, want)!,
             .code_quote => self.quote_code(n, false, want)!,
             .code_pat_quote => self.quote_code(n, true, want)!,
+            .take_view => self.take_view(n)!,
             .code_splice => self.splice_code(n)!,
             .inline_control => self.inline_control(n, want)!,
             .attributed => self.check(self.child(n, n.children.len_usize().saturating_sub(1usize))!, want)!,
