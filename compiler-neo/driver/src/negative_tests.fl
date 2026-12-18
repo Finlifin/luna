@@ -56,6 +56,17 @@ test private_borrow_inference_does_not_cross_a_public_boundary {
     repair(7304u16, "pub fn borrow(p:*u32) -> *u32 { p }", "fn borrow(p:*u32) -> *u32 { p }");
 }
 
+test contextual_generic_return_preserves_borrowed_storage {
+    repair(
+        7306u16,
+        "struct Cell { value:u32, } impl Cell { fn ptr(*self) -> &self *u32 { self.value } } "
+        "fn borrow(p:*T) -> &p *T where T { p } fn run() -> *u32 { "
+        "var buf = Cell { value:1u32 }; borrow(buf.ptr()) }",
+        "struct Cell { value:u32, } impl Cell { fn ptr(*self) -> &self *u32 { self.value } } "
+        "fn borrow(p:*T) -> &p *T where T { p } fn run(buf:*Cell) -> &buf *u32 { borrow(buf.ptr()) }",
+    );
+}
+
 test stack_escape_through_an_alias {
     repair(
         7306u16,

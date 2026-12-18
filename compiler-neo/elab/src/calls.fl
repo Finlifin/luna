@@ -879,20 +879,23 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 and want.is_some()
                 and self.type_calls(result, 0u32, true)!.is_none()
         {
-            let expected = want.unwrap();
+            -- Context constrains the value, not the callee's borrow
+            -- relation. Instantiate the full result after argument inference.
+            let expected = self.value_operand(want.unwrap()).ok_or(ElabErr.InvalidType)!;
+            let output = self.value_operand(TypeRef.with_env(result, env)).ok_or(ElabErr.InvalidType)!;
             let context = fc.pool.tag_of(expected.core);
-            let shape = fc.pool.tag_of(result);
+            let shape = fc.pool.tag_of(output.core);
             if (context matches .optional or .error_qualified) and shape != context {
                 -- An argument may determine the payload before the caller
                 -- injects it, or it may already carry the entire wrapper.
                 if shape matches .bound or .bound_large {
                     delayed = expected;
-                } else if self.apply_type(result, metas, env).is_none() {
+                } else if self.apply_type(output.core, metas, env).is_none() {
                     let payload = self.operand_type(expected).ok_or(ElabErr.InvalidType)!;
-                    self.infer_argument(result, payload, metas, env)!;
+                    self.infer_argument(output.core, payload, metas, env)!;
                 }
             } else {
-                self.infer_argument(result, expected, metas, env)!;
+                self.infer_argument(output.core, expected, metas, env)!;
             }
         }
 
