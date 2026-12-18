@@ -320,6 +320,21 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         self.run_computation(n, self.check(source, null)!)
     }
 
+    -- Await consumes its receiver once through the capability witness.
+    -- Running the resulting computation checks each ambient operation.
+    -- Errors in its output remain ordinary values until consumed by !.
+    fn await_value(*self, n: HirNode) -> !ElabErr ExprId {
+        let value = self.check(self.child(n, 0usize)!, null)!;
+        let subject = self.value_type(value);
+        let call = self.protocol_call(subject, .await_cap, self.phase(), Slice<TypeRef>.empty())!;
+        let method = self.protocol_member(n, call, "await_value", null)!;
+        let args = [value];
+        let computation = self.protocol_apply(n, call, method, args.as_slice())!;
+        return error ElabErr.TypeMismatch while fc.pool.tag_of(self.value_type(computation).core)
+            != RawTermTag.effect_qualified;
+        self.run_computation(n, computation)
+    }
+
     fn run_computation(*self, n: HirNode, value: ExprId) -> !ElabErr ExprId {
         let row = self.value_type(value);
         let slots = self.operations(row)!;
@@ -934,4 +949,33 @@ test match_subject_runs_once_through_the_ambient_effect_slots {
                 matches error ElabErr.InvalidCall,
         );
     std.panic.assert_eq(code, luna_base.diag_codes.E2243.number);
+}
+
+test await_uses_the_capability_and_checks_the_ambient_effect_row {
+    var code = 0u16;
+    let defs =
+        "inline effect tick(); pub trait Await { assoc Output:Type; "
+        "fn await_value(self) -> #tick Self.Output; } struct Ready {} "
+        "impl Await for Ready { assoc Output:Type = u32; "
+        "fn await_value(self) -> #tick u32 { tick()#; 42u32 } } ";
+    let ok = std.fmt.format("{}fn run(x:Ready) -> #tick u32 {{ x.await }}", defs);
+    let body = expr_tests.program(ok.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.call_trait_witness));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.effect_run));
+
+    let missing = std.fmt.format("{}fn run(x:Ready) -> u32 {{ x.await }}", defs);
+    let bad = expr_tests.program(missing.as_str(), code.ref, .builtin_protocols = true);
+    std.panic.assert(bad matches error _);
+    std.panic.assert_eq(code, luna_base.diag_codes.E2243.number);
+    let fake =
+        std
+            .fmt
+            .format(
+                "{}struct Other {{}} impl Other {{ fn await_value(self) -> #tick u32 {{ 0u32 }} }} "
+                "fn run(x:Other) -> #tick u32 {{ x.await }}",
+                defs,
+            );
+    std
+        .panic
+        .assert(expr_tests.program(fake.as_str(), code.ref, .builtin_protocols = true) matches error _);
 }

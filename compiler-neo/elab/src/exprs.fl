@@ -471,6 +471,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             .index_expr => self.index(n)!,
             .range_expr => expr_ranges.literal(self, n, want)!,
             .effect_req => self.effect_request(n)!,
+            .await_expr => self.await_value(n)!,
             .effect_handle => self.handler(n)!,
             .handler_use => self.handler_application(n, want)!,
             .call => {
