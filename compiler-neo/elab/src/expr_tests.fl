@@ -101,13 +101,16 @@ test bidirectional_literal_bounds_and_lifting {
     std.panic.assert(unrelated matches error ElabErr.TypeMismatch);
 }
 
-fn program(text: str, code: *u16, .builtin_protocols: bool = false, .resumed: ?*u64 = null) -> !ElabErr BodyIr<> {
+fn program(text: str, code: *u16, .builtin_protocols: bool = false, .attrs_protocols: bool = false, .resumed: ?*u64 = null) -> !ElabErr BodyIr<> {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let hir = frontend(text, fc.ref.strings);
     let range = fc.ref.decls.register_hir(hir.ref);
     var input = UnitInput.new(hir.ref, range).unwrap();
     if builtin_protocols {
         input.builtin_root = hir.module;
+    }
+    if attrs_protocols {
+        input.attrs_root = hir.module;
     }
     literals.prepare_literals(fc.ref, input);
     do {

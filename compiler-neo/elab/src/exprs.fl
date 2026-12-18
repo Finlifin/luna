@@ -44,6 +44,7 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     holes: ?u8 = null,
     staging: bool = false,
     checking_inline: bool = false,
+    unsafe_scope: ?usize = null,
     template_exit: ?LocalIdx = null,
 
     impl use @cmtt.code;
@@ -249,7 +250,14 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             or .path
             or .self_value => self.reference(id, n, .want = want)!,
             .comptime_block => self.staged_block(n, want)!,
-            .block_expr or .unsafe_block => self.block(n, tag, want)!,
+            .unsafe_block => {
+                let previous = self.unsafe_scope.*;
+                self.unsafe_scope.* = self.frames.len();
+                let checked = self.block(n, tag, want);
+                self.unsafe_scope.* = previous;
+                checked!
+            },
+            .block_expr => self.block(n, tag, want)!,
             .var_stmt or .let_stmt or .const_stmt => self.bind(n, tag)!,
             .assign or .assign_op => self.assign(n, tag)!,
             .if_expr => self.conditional(n, want)!,

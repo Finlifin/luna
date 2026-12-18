@@ -13,7 +13,15 @@ use std.prelude.*;
 use unit_elab.ElabErr;
 
 impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
-    fn intrinsic_packet(*self, n: HirNode, decl: DeclId, variant: u32, op: IntrinsicOperation, args: Slice<ExprId>, out: TypeRef) -> !ElabErr ExprId {
+    fn intrinsic_packet(
+        *self,
+        n: HirNode,
+        decl: DeclId,
+        variant: u32,
+        op: ?IntrinsicOperation,
+        args: Slice<ExprId>,
+        out: TypeRef,
+    ) -> !ElabErr ExprId {
         var packet = Vec<BodyOperand>.new();
         packet.push(.decl(decl));
         packet.push(.word(variant));
@@ -21,7 +29,45 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         for i in 0usize..args.len() {
             packet.push(.expr(args[i].*));
         }
-        self.packet(n, RawOp.INTRINSIC, .word(op.code()), packet.as_slice(), out)
+        let code = if op is known? do { known.code() } else { u32.MAX }
+        self.packet(n, RawOp.INTRINSIC, .word(code), packet.as_slice(), out)
+    }
+
+    fn intrinsic_application(*self, n: HirNode) -> !ElabErr ExprId {
+        let scope = self.input.*;
+        let view = n.view.ok_or(ElabErr.InvalidCall)!;
+        return error ElabErr.InvalidCall while not view.called or not ingest.trusted(scope, scope.hir.pkg.*);
+        let owner = scope.owner(self.source_owner()).ok_or(ElabErr.InvalidDeclaration)!;
+        return error ElabErr.InvalidCall while self.unsafe_scope.* != self.frames.len()
+            and not (owner.modifiers.is_unsafe and self.frames.is_empty());
+        let selector = self.child(n, 0usize)!;
+        return error ElabErr.InvalidCall while self.kind(selector) != .projection;
+        let member = self.node(selector);
+        let key = member.name.ok_or(ElabErr.InvalidCall)!;
+        let family = self.type_at(self.child(member, 0usize)!)!;
+        let (decl, ordinal, variant, _) = self.variant(ty(family), key)!;
+        let file = scope.for_decl(decl).ok_or(ElabErr.InvalidDeclaration)!;
+        let row = fc.metadata(decl)! {
+            _ => return error ElabErr.InvalidDeclaration,
+        }
+        return error ElabErr.InvalidCall while not row.intrinsic_enum or not ingest.trusted(scope, file.hir.pkg.*) or not variant.children.is_empty();
+        let name = fc.strings.get(row.name).ok_or(ElabErr.InvalidCall)!;
+        let label = fc.strings.get(key).ok_or(ElabErr.InvalidCall)!;
+        let op = IntrinsicOperation.from_names(name, label);
+        var end = n.children.len_usize();
+        var out = ty(TermId.TY_VOID);
+        if view.output.is_some() {
+            end -= 1usize;
+            out = self.local_type(self.child(n, end)!)!;
+        }
+        if op is known? do {
+            return error ElabErr.InvalidCall while end != 1usize + known.arity();
+        }
+        var args = Vec<ExprId>.new();
+        for i in 1usize..end {
+            args.push(self.check(self.child(n, i)!, null)!);
+        }
+        self.intrinsic_packet(n, decl, ordinal, op, args.as_slice(), out)
     }
 
     fn direct_target(*self, id: HirNodeId) -> ?DeclId {
@@ -82,4 +128,31 @@ test string_operation_uses_the_binding_identity_and_checks_domains {
     std.panic.assert(expr_tests.contains(slice.ref, RawOp.INTRINSIC));
     let bad = "pub const at = .str_byte'builtin; fn f(s:str) -> ?u8 { at(s, false) }";
     std.panic.assert(expr_tests.program(bad, code.ref, .builtin_protocols = true) matches error ElabErr.TypeMismatch);
+}
+
+test intrinsic_enum_uses_owner_attribute_and_requires_unsafe_call {
+    var code = 0u16;
+    let source =
+        "pub const mark = { __flurry_intrinsic_enum: true } ^attrs.compilation.mark enum Scalar { bswap, ctpop, } fn run(x:u32) -> u32 { unsafe { Scalar.ctpop'intrinsic(x).as(u32) } }";
+    let body = expr_tests.program(source, code.ref, .builtin_protocols = true, .attrs_protocols = true).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.INTRINSIC));
+    let id = ExprId.new(1u32).unwrap();
+    let view = luna_body_ir.BodyExprView<.body = body.ref> { id: id }
+    let .call(.intrinsic { family, variant, checked_op, inputs }) = view else { std.panic.panic("missing intrinsic"); }
+    std.panic.assert_eq(family.raw_u32(), 1u32);
+    std.panic.assert_eq(variant, 1u32);
+    std.panic.assert_eq(checked_op, IntrinsicOperation.count_ones.code());
+    std.panic.assert_eq(inputs.len, 1u32);
+    std.panic.assert(expr_tests.program(source, code.ref, .builtin_protocols = true) matches error ElabErr.InvalidCall);
+    std.panic.assert(expr_tests.program(source, code.ref, .attrs_protocols = true) matches error ElabErr.InvalidCall);
+    let unchecked =
+        "pub const mark = { __flurry_intrinsic_enum: true } ^attrs.mark enum Scalar { ctpop, } fn read(x:u32) -> u32 { Scalar.ctpop'intrinsic(x).as(u32) }";
+    std.panic.assert(expr_tests.program(unchecked, code.ref, .builtin_protocols = true, .attrs_protocols = true) matches error ElabErr.InvalidCall);
+    let missing_output =
+        "pub const mark = { __flurry_intrinsic_enum: true } ^attrs.mark enum Scalar { ctpop, } unsafe fn read(x:u32) -> u32 { Scalar.ctpop'intrinsic(x) }";
+    std
+        .panic
+        .assert(expr_tests.program(missing_output, code.ref, .builtin_protocols = true, .attrs_protocols = true) matches error ElabErr.TypeMismatch);
+    let unmarked = "enum Scalar { ctpop, } unsafe fn read(x:u32) -> u32 { Scalar.ctpop'intrinsic(x).as(u32) }";
+    std.panic.assert(expr_tests.program(unmarked, code.ref, .builtin_protocols = true, .attrs_protocols = true) matches error ElabErr.InvalidCall);
 }

@@ -166,6 +166,7 @@ fn header(input: UnitInput, decl: DeclId, failure: *?sigs.TypeFailure, calls: *i
         .typealias_def => binder.resolve(owner.body.ok_or(ElabErr.InvalidType)!),
         .struct_def or .enum_def or .newtype_def or .union_def => {
             let nominal = fields(binder.ref, attrs.layout)!;
+            return error ElabErr.InvalidDeclaration while attrs.intrinsic_enum and not fc.decls.mark_intrinsic_enum(decl);
             members(fc, input, decl)!;
             nominal
         },
