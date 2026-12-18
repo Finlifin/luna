@@ -1,0 +1,19 @@
+struct Holder where quote a: lift *u32 {
+    n: u32,
+}
+
+fn relay(x: Holder<a>) -> u32 where quote a: lift *u32 {
+    a.*
+}
+
+impl Holder<a> where quote a: lift *u32 {
+    fn get(self) -> u32 {
+        relay(self)
+    }
+}
+
+pub fn main() -> u32 {
+    var x = 42u32;
+    let h = Holder<x.ref> { n: 1u32 }
+    h.get()
+}

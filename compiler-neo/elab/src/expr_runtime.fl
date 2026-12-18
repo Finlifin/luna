@@ -265,6 +265,11 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             let id? = GlobalRuntimeId.new(data) else { return null; }
             return RuntimeAtom.global(id);
         }
+        if tag matches .bound or .bound_large {
+            let (level, index, sort) = fc.pool.bound_parts(t.core);
+            return null while sort != 2u32;
+            return RuntimeAtom.inherited(level, index);
+        }
         return null while tag != RawTermTag.hole or data / 65_536u32 != 2u32;
         fc.pool.env_atom(t.env, data'bitvec[0..16].as(usize))
     }
@@ -323,7 +328,34 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         found
     }
 
+    -- Find the declared carrier in its lexical frame. A method can
+    -- introduce its own generics, so neither the ordinal nor the type
+    -- can be interpreted in the method's frame alone.
+    fn inherited_delivery(*self, n: HirNode, atom: RuntimeAtom) -> !ElabErr ExprId {
+        var current = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
+        let parent = current.parent().ok_or(ElabErr.InvalidCall)!;
+        var scope = current.nested(parent)!;
+        scope.frames = current.outer_frames();
+        return error ElabErr.InvalidCall while atom.payload_b != scope.frames + 1u32
+            or not (scope.owner.item_tag matches .impl_def or .impl_trait_def);
+        let hir = scope.input.hir;
+        let root = scope.owner.node;
+        for i in 0usize..hir.node(root).unwrap().children.len_usize() {
+            let row = hir.node(hir.child(root, i).unwrap()).unwrap();
+            continue while not (row.element matches .clause(.clause_parameter)) or not has(row.flags, 1u16);
+            let key = row.name.ok_or(ElabErr.InvalidCall)!;
+            let value = scope.ref.binding(key)!.ok_or(ElabErr.InvalidCall)!;
+            continue while self.runtime_origin(TypeRef.pure_core(value)) != atom;
+            let domain = scope.ref.clause_domain(key)!;
+            return self.emit(n, RawOp.lit_term, value.raw_u32().as(u64), ty(domain));
+        }
+        error ElabErr.InvalidCall
+    }
+
     fn inferred_delivery(*self, n: HirNode, a: RuntimeAtom, hole: u16) -> !ElabErr ExprId {
+        if a.inherited_slot().is_some() {
+            return self.inherited_delivery(n, a);
+        }
         let body = self.unit.*.body.body;
         var source = EnvDeliverySource.from_local_value(a.payload_a);
         let local = a.kind match {
