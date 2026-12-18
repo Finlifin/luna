@@ -1043,3 +1043,32 @@ test generic_load_transports_only_the_contents_of_a_local_descriptor {
         "pub fn view(p:*T) -> &p *T where T; pub fn relay(a:*u32) -> &a *u32 { view(a) }",
     );
 }
+
+test reflected_fields_preserve_declared_and_escaping_origins {
+    let path = std.fmt.format("/tmp/luna-construct-origin-{}.fl", std.process.id());
+    let req = requests.SemanticRequest {
+        path: path.as_str(),
+        sysroot: "compiler-neo/driver/fixtures/wave5/sysroot",
+    }
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let rec = "struct View { pub data:*i32, pub n:i32, } ";
+    let tag = "enum View { none, item(*i32,i32), } ";
+    let by_record = "pub fn make(ptr:*i32) -> View { meta.construct_struct(View, (ptr, 1i32)) }";
+    let by_tag = "pub fn make(ptr:*i32) -> View { meta.construct_enum(View, 1usize, (ptr, 1i32)) }";
+    let local = "pub fn make() -> View { var x = 42i32; meta.construct_struct(View, (x.ref, 1i32)) }";
+    let fixed = "pub fn make(ptr:*i32) -> &ptr View { meta.construct_struct(View, (ptr, 1i32)) }";
+    let headers = [rec, tag, rec];
+    let bodies = [by_record, by_tag, local];
+    let codes = [7304u16, 7304u16, 7306u16];
+    for i in 0usize..codes.len() {
+        let text = std.fmt.format("{}{}", headers[i].*, bodies[i].*);
+        engine.set_overlay(req.path, text.as_str()).unwrap();
+        let error_report = engine.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(error_report.exit_code, 1i32);
+        std.panic.assert_eq(error_report.diagnostics.len(), 1usize);
+        std.panic.assert_eq(error_report.diagnostics[0usize].code.number.*, codes[i].*);
+    }
+    let text = std.fmt.format("{}{}", rec, fixed);
+    engine.set_overlay(req.path, text.as_str()).unwrap();
+    std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+}

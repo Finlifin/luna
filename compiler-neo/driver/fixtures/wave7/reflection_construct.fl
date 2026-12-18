@@ -1,0 +1,33 @@
+struct Pair {
+    pub first: i32,
+    pub next: i32,
+}
+
+struct Empty {}
+
+enum Choice {
+    empty,
+    item(bool, i32),
+}
+
+fn fields(count: *i32) -> builtin.Tuple<i32, i32> {
+    count.* += 1i32;
+    (10i32, 11i32)
+}
+
+pub fn main() -> i32 {
+    let _ = meta.construct_struct(Empty, ());
+    var count = 0i32;
+    let pair = meta.construct_struct(Pair, fields(count.ref));
+    let a = meta.construct_enum(Choice, 0usize, ());
+    let b = meta.construct_enum(Choice, 1usize, (true, 20i32));
+    let none = a match {
+        Choice.empty => 0i32,
+        _ => -1i32,
+    }
+    let value = b match {
+        Choice.item(true, x) => x,
+        _ => 0i32,
+    }
+    pair.first + pair.next + count + none + value
+}
