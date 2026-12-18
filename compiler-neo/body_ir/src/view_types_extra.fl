@@ -16,6 +16,7 @@ use view_types.{
     ErrorExpr,
     LocalWriteExpr,
     MemoryExpr,
+    PredicateRole,
     QuoteExpr,
     ReflectionExpr,
     SpecExpr,
@@ -118,7 +119,7 @@ impl:forms Reader {
         let y = self.y.*;
         let op = self.op.*;
         op.raw match {
-            144u8 => .condition_check { role: self.sub()?, condition: self.expr(y)? },
+            144u8 => .condition_check { role: PredicateRole.decode(self.sub()?)?, condition: self.expr(y)? },
             145u8 => .root { empty: x != 0u32, kind: y },
             146u8 => .unary { kind: self.sub()?, operand: self.expr(y)? },
             147u8 => {

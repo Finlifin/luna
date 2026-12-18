@@ -191,7 +191,7 @@ impl Lower {
             .spec_op(.condition_check { role, condition }) => {
                 var p = Packet.new();
                 p.push(self.visit(condition)!);
-                p.word(role.as(u32));
+                p.word(role.code().as(u32));
                 let op = if frame.elided { RawIirOp.DISCARD } else { RawIirOp.RUNTIME_CHECK }
                 self.emit(frame, op, p.ref)
             },

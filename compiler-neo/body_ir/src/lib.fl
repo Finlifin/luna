@@ -38,6 +38,7 @@ pub use view_types.{
     InstanceArgs,
     LocalWriteExpr,
     MemoryExpr,
+    PredicateRole,
     QuoteExpr,
     ReflectionExpr,
     SpecExpr,

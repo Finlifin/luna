@@ -240,6 +240,7 @@ impl Remap {
                     .pending { flags: _, spelling: _ } => return error ElabErr.InvalidExpression,
                 },
             .local_read(slot) => self.local(slot.raw_u32())!.as(u64),
+            .spec_op(.condition_check { role, condition }) => pack_sub(role.code(), self.moved(condition)!),
             .local_write(
                 change,
             ) =>

@@ -26,6 +26,7 @@ fn describe(e: VerifyErr) -> Tuple<u16, ?ExprId, str> {
         .UnconsumedLinear(id) => (7409u16, id, "linear value must be consumed exactly once on every path"),
         .LinearAcrossEffect(id) => (7409u16, id, "live linear value crosses a possibly non-returning effect"),
         .PurityViolation(id) => (7501u16, id, "body does not satisfy its declared purity"),
+        .UnprovedAssertion(id) => (7504u16, id, "assertion could not be established on every incoming path"),
         .InvalidArithmetic(id) => (7503u16, id, "arithmetic or bounds check is known to fail"),
         .InvalidTextRegion(id) => (7505u16, id, "text view outlives its backing region"),
     }

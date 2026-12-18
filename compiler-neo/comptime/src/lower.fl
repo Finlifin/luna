@@ -42,6 +42,11 @@ fn lower(b: *BodyIr<.A = A, .allocator = a>, id: ExprId) -> !ComptimeErr Step wh
     view match {
         .invalid => return error ComptimeErr.InvalidBody,
         .unit_val => {},
+        .spec_op(.condition_check { role: _, condition }) => {
+            let domain = b.ty_of(condition).ok_or(ComptimeErr.InvalidBody)!;
+            return error ComptimeErr.InvalidBody while domain.core != luna_pool.TermId.TY_BOOL or condition.index() >= id.index();
+            i.x = condition.raw_u32();
+        },
         .local_read(local) => i.x = local.raw_u32(),
         .constant(
             value,
@@ -353,4 +358,28 @@ fn lower(b: *BodyIr<.A = A, .allocator = a>, id: ExprId) -> !ComptimeErr Step wh
         _ => return error ComptimeErr.UnsupportedOp,
     }
     Step { instruction: i, inputs: args, captures: captures, other: other }
+}
+
+test predicate_gate_runs_at_the_statement_in_both_vm_tiers {
+    var pool = luna_pool.SemanticPool<>.new();
+    for pass in 0usize..2usize {
+        var b = execution_tests.builder();
+        let condition = b.push_expr(RawOp.LIT_BOOL, pass.as(u64), execution_tests.ty(luna_pool.TermId.TY_BOOL));
+        let check =
+            b
+                .push_expr(
+                    RawOp.PREDICATE,
+                    luna_body_ir.pack_sub(luna_body_ir.PredicateRole.assumption.code(), condition.raw_u32()),
+                    execution_tests.ty(luna_pool.TermId.TY_VOID),
+                );
+        let body = b.finish(check).unwrap();
+        for tier in 0usize..2usize {
+            let verdict = execution_tests.eval(pool.ref, body.ref, tier == 1usize, engine.VmBudget.default_budget());
+            if pass == 0usize {
+                std.panic.assert(verdict matches error ComptimeErr.ContractViolation);
+            } else {
+                let _ = verdict.unwrap();
+            }
+        }
+    }
 }

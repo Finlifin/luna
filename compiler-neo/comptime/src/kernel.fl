@@ -298,7 +298,7 @@ impl Vm {
         return error ComptimeErr.PhaseMismatch while op == PHASE;
         return error ComptimeErr.NonExhaustiveMatch while op == FAIL;
         return self.receiver(f, i, tail) while op == REF_ARG;
-        if op == CHECK {
+        if op == CHECK or op == luna_body_ir.RawOp.PREDICATE.raw {
             let ok = self.truth(f, x)!;
             return error ComptimeErr.ContractViolation while not ok;
             return ComptimeVal.UNIT;

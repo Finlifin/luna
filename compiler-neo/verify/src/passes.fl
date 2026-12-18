@@ -28,6 +28,7 @@ pub enum VerifyErr {
     LinearAcrossEffect(ExprId),
     InvalidTextRegion(ExprId),
     InvalidArithmetic(ExprId),
+    UnprovedAssertion(ExprId),
     FootprintExceeded(ExprId),
     UseAfterKill(ExprId),
     LayoutInvalidated(ExprId),

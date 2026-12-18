@@ -273,6 +273,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             },
             .block_expr => self.block(n, tag, want)!,
             .var_stmt or .let_stmt or .const_stmt => self.bind(n, tag)!,
+            .assumes_stmt or .asserts_stmt or .invariant_stmt or .decreases_stmt => self.predicate_stmt(n, tag)!,
             .assign or .assign_op => self.assign(n, tag)!,
             .if_expr => self.conditional(n, want)!,
             .when_expr => self.when_node(n, want)!,
@@ -323,7 +324,12 @@ fn failure(err: ElabErr) -> Tuple<u16, str> {
         .BudgetExhausted => (5106u16, "expression elaboration budget exhausted"),
         .Unsupported => (5107u16, "unsupported expression in this elaboration context"),
         .Ambiguous => (5108u16, "ambiguous implementation"),
-        _ => (5100u16, "could not elaborate this expression"),
+        .InvalidDeclaration => (5100u16, "invalid declaration in expression"),
+        .InvalidExpression => (5100u16, "invalid expression in this context"),
+        .InvalidType => (5100u16, "invalid type in expression"),
+        .ComptimeFailed => (5100u16, "comptime evaluation failed"),
+        .FreezeFailed => (5100u16, "expression could not be frozen"),
+        .UnresolvedMandatoryObligation => (5100u16, "required expression obligation remains unresolved"),
     }
 }
 

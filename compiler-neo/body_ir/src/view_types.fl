@@ -170,8 +170,43 @@ pub enum ReflectionExpr {
     publish { declaration: DeclId, captures: ExtraSlice },
 }
 
+-- The wire code is shared by BodyIr and IIR. The condition is always
+-- boolean, including a loop's comparison against the preceding metric.
+pub enum PredicateRole {
+    checked,
+    assumption,
+    assertion,
+    loop_invariant,
+    loop_decreases,
+}
+
+derive Copy, Clone, Eq, Debug for PredicateRole;
+
+impl PredicateRole {
+    pub fn code(self) -> u8 {
+        self match {
+            .checked => 0u8,
+            .assumption => 1u8,
+            .assertion => 2u8,
+            .loop_invariant => 3u8,
+            .loop_decreases => 4u8,
+        }
+    }
+
+    pub fn decode(raw: u8) -> ?Self {
+        raw match {
+            0u8 => .checked,
+            1u8 => .assumption,
+            2u8 => .assertion,
+            3u8 => .loop_invariant,
+            4u8 => .loop_decreases,
+            _ => null,
+        }
+    }
+}
+
 pub enum SpecExpr {
-    condition_check { role: u8, condition: ExprId },
+    condition_check { role: PredicateRole, condition: ExprId },
     root { empty: bool, kind: u32 },
     unary { kind: u8, operand: ExprId },
     cell { target: ExprId, range: ?ExprId },

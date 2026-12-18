@@ -189,6 +189,14 @@ impl Analysis {
     }
 
     fn on_edge(*self, body: *BodyIr<>, id: ExprId, kind: EdgeKind, frame: usize) -> ?usize {
+        -- Only the success edge leaves a synchronous check. Refine
+        -- subsequent facts exactly as for the true edge of a branch.
+        if kind == EdgeKind.normal and body.op_of(id) == RawOp.PREDICATE {
+            let check = BodyExprView<.body = body> { id: id }
+            if check is .spec_op(.condition_check { role: _, condition }) do {
+                return self.on_edge(body, condition, .yes, frame);
+            }
+        }
         if kind is .arm(index) do {
             if self.facts[id.index()].tag.* is tag? do {
                 if discriminant(body, index) is required? do {
@@ -203,6 +211,9 @@ impl Analysis {
             return null;
         }
         let cond = BodyExprView<.body = body> { id: id }
+        if cond is .local_read(local) do {
+            return self.bind(frame, local, Fact.exact(yes.select(1i128, 0i128)));
+        }
         if cond is .arithmetic(.binary { op, left, right }) do {
             let lhs = BodyExprView<.body = body> { id: left }
             let rhs = BodyExprView<.body = body> { id: right }
@@ -307,10 +318,10 @@ impl Analysis {
                 },
             .memory(.index { value, index }) => result = self.numeric(pool, body, id, RawOp.INDEX, value, index),
             .memory(_) or .call(_) or .call_witness(_) or .effect_op(_) => frame = EMPTY,
-            .spec_op(.condition_check { role: _, condition }) => {
+            .spec_op(.condition_check { role, condition }) => {
                 let proof = self.facts[condition.index()].*;
                 self.safe[i].* = proof.nonzero();
-                self.invalid[i].* = proof.single() and proof.lo == 0i128;
+                self.invalid[i].* = role == .assertion and not self.safe[i].*;
             },
             _ => {},
         }
@@ -394,7 +405,10 @@ pub fn verify_scalar_flow(pool: *SemanticPool<>, body: *BodyIr<>, graph: *Cfg) -
     var words = Vec<u32>.new();
     for i in 0usize..n {
         let id = ExprId.new(i.as(u32)).unwrap();
-        return error VerifyErr.InvalidArithmetic(id) while a.invalid[i].*;
+        if a.invalid[i].* {
+            return error VerifyErr.UnprovedAssertion(id) while body.op_of(id) == RawOp.PREDICATE;
+            return error VerifyErr.InvalidArithmetic(id);
+        }
         if i % 32usize == 0usize {
             words.push(0u32);
         }
@@ -473,4 +487,38 @@ test flow_follows_only_possible_discriminants {
     let proof = verify_scalar_flow(pool.ref, body.ref, graph.ref).unwrap();
     std.panic.assert(proof.proven(add));
     std.panic.assert(not proof.proven(bad));
+}
+
+test assertion_requires_proof_and_dynamic_checks_refine_their_successor {
+    for with_guard in 0usize..2usize {
+        var b = BodyIrBuilder<>.new(DeclId.new(0u32).unwrap());
+        let boolean = TypeRef.pure_core(TermId.TY_BOOL);
+        let void = TypeRef.pure_core(TermId.TY_VOID);
+        let p =
+            b
+                .push_local(LocalMeta { name: SymId.EMPTY, ty: boolean, is_param: true, is_mutable: false, is_env_param: false, is_comptime: false })
+                .unwrap();
+        let mut_stmts = if with_guard != 0usize {
+            let condition = b.local_read(p).unwrap();
+            let role = luna_body_ir.PredicateRole.assumption.code();
+            let guard = b.push_expr(RawOp.PREDICATE, luna_body_ir.pack_sub(role, condition.raw_u32()), void);
+            [guard]
+        } else {
+            [b.push_expr(RawOp.UNIT, 0u64, void)]
+        }
+        let proof = b.local_read(p).unwrap();
+        let check = b.push_expr(RawOp.PREDICATE, luna_body_ir.pack_sub(luna_body_ir.PredicateRole.assertion.code(), proof.raw_u32()), void);
+        let root = b.block(mut_stmts.as_slice(), check, void).unwrap();
+        let body = b.finish(root).unwrap();
+        let g = build_cfg(body.ref).unwrap();
+        let pool = SemanticPool<>.new();
+        let analysis = verify_scalar_flow(pool.ref, body.ref, g.ref);
+        if with_guard != 0usize {
+            let flow = analysis.unwrap();
+            std.panic.assert(flow.proven(check));
+            std.panic.assert(not flow.proven(mut_stmts[0usize].*));
+        } else {
+            std.panic.assert(analysis matches error VerifyErr.UnprovedAssertion(_));
+        }
+    }
 }

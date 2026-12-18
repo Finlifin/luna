@@ -183,7 +183,8 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let cycle = self.emit(n, RawOp.LOOP, pack2(label.raw_u32(), run.raw_u32()), void);
         self.unit.*.slots.truncate(mark);
         let setup = [start.binding, end.binding];
-        self.finish_steps(n, setup.as_slice(), cycle)
+        let measured = self.measured(n, scope.history, cycle)!;
+        self.finish_steps(n, setup.as_slice(), measured)
     }
 
     fn expand_iteration(*self, n: HirNode) -> !ElabErr ExprId {
@@ -195,16 +196,18 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let slot = self.declare(limits.name, limits.domain, false, true)!;
         var steps = Vec<ExprId>.new();
         var exits = false;
+        var history: ?control.Metric = null;
         while i < end or (limits.closed and i == end) {
             self.unit.*.budgets.spend(1u64)!;
             self.indices.push(InlineIndex { slot: slot, domain: limits.domain, value: i });
             let keep = if limits.guard is condition? do { self.inline_condition(condition)! } else { true }
             if keep {
                 let advance = self.declare(SymId.EMPTY, ty(TermId.TY_VOID), false, false)!;
-                self.loops.push(LoopScope { name: n.name, label: label, next_step: advance, has_exit: false });
+                self.loops.push(LoopScope { history: history, name: n.name, label: label, next_step: advance, has_exit: false });
                 var body = self.check(limits.body, null)!;
                 let scope = self.loops.pop().unwrap();
                 let _ = self.unit.*.slots.pop();
+                history = scope.history;
                 exits = exits or scope.has_exit;
                 if scope.has_next {
                     body = self.wrap_exits(n, advance, body)!;
@@ -217,7 +220,8 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         }
         self.unit.*.slots.truncate(mark);
         let expanded = self.iteration_block(n, steps.as_slice())!;
-        if exits { self.wrap_exits(n, label, expanded) } else { expanded }
+        let body = if exits { self.wrap_exits(n, label, expanded)! } else { expanded }
+        self.measured(n, history, body)
     }
 }
 

@@ -7,7 +7,18 @@ use luna_pool.{RawTermTag, TermId, TypeRef}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
+struct Metric {
+    site: HirNodeId,
+    domain: TypeRef,
+    previous: LocalIdx,
+    ready: LocalIdx,
+    init: ExprId,
+}
+
+derive Clone, Copy for Metric;
+
 struct LoopScope {
+    history: ?Metric = null,
     name: ?SymId,
     label: LocalIdx,
     has_exit: bool,
@@ -18,6 +29,88 @@ struct LoopScope {
 derive Clone, Copy for LoopScope;
 
 impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
+    -- The previous metric and its validity bit belong to this loop, not
+    -- the function. They are initialized at entry and updated only after
+    -- the new metric's non-negativity and strict decrease have been tested.
+    fn measure_loop(*self, n: HirNode, id: HirNodeId) -> !ElabErr ExprId {
+        let value = self.check(id, null)!;
+        let t = self.value_type(value);
+        let (_, signed) = literals.int_info(t.core).ok_or(ElabErr.TypeMismatch)!;
+        let boolean = ty(TermId.TY_BOOL);
+        let void = ty(TermId.TY_VOID);
+        let ct = self.phase() == .comptime_phase;
+        let loop_index = self.loops.len() - 1usize;
+        let scope = self.loops.get(loop_index).unwrap();
+        let z = if signed { RawOp.LIT_I64 } else { RawOp.LIT_U64 }
+        let saved = if scope.history is existing? do {
+            return error ElabErr.InvalidControlFlow while existing.site != id or existing.domain != t;
+            existing
+        } else {
+            let old = self.declare(SymId.EMPTY, t, true, ct)!;
+            let ready = self.declare(SymId.EMPTY, boolean, true, ct)!;
+            let _ = self.unit.*.slots.pop();
+            let _ = self.unit.*.slots.pop();
+            let seed = self.emit(n, z, 0u64, t);
+            let no = self.emit(n, RawOp.LIT_BOOL, 0u64, boolean);
+            let a = self.emit(n, RawOp.LET, pack2(old.raw_u32(), seed.raw_u32()), void);
+            let b = self.emit(n, RawOp.LET, pack2(ready.raw_u32(), no.raw_u32()), void);
+            let setup = [a, b];
+            let init = self.iteration_block(n, setup.as_slice())!;
+            let history = Metric { site: id, domain: t, previous: old, ready: ready, init: init }
+            self.loops.get_ref(loop_index).unwrap().history.* = history;
+            history
+        }
+        let slot = self.declare(SymId.EMPTY, t, false, ct)!;
+        let _ = self.unit.*.slots.pop();
+        let binding = self.emit(n, RawOp.LET, pack2(slot.raw_u32(), value.raw_u32()), void);
+        let ready = self.unit.*.body.local_read(saved.ready, .span = n.span)! {
+            _ => return error ElabErr.InvalidExpression,
+        }
+        let previous = self.unit.*.body.local_read(saved.previous, .span = n.span)! {
+            _ => return error ElabErr.InvalidExpression,
+        }
+        let reduced = self.emit(n, RawOp.INT_LT, pack2(self.metric_read(n, slot)!.raw_u32(), previous.raw_u32()), boolean);
+        let yes = self.emit(n, RawOp.LIT_BOOL, 1u64, boolean);
+        var valid = self.branch(n, ready, reduced, yes)!;
+        if signed {
+            let zero = self.emit(n, z, 0u64, t);
+            let nonnegative = self.emit(n, RawOp.INT_GE, pack2(self.metric_read(n, slot)!.raw_u32(), zero.raw_u32()), boolean);
+            valid = self.emit(n, RawOp.AND, pack2(nonnegative.raw_u32(), valid.raw_u32()), boolean);
+        }
+        let role = luna_body_ir.PredicateRole.loop_decreases.code();
+        let test_expr = self.emit(n, RawOp.PREDICATE, luna_body_ir.pack_sub(role, valid.raw_u32()), void);
+        let update = self.emit(n, RawOp.ASSIGN_LOCAL, pack2(saved.previous.raw_u32(), self.metric_read(n, slot)!.raw_u32()), void);
+        let present = self.emit(n, RawOp.LIT_BOOL, 1u64, boolean);
+        let entered = self.emit(n, RawOp.ASSIGN_LOCAL, pack2(saved.ready.raw_u32(), present.raw_u32()), void);
+        let instructions = [binding, test_expr, update, entered];
+        self.iteration_block(n, instructions.as_slice())
+    }
+
+    fn metric_read(*self, n: HirNode, slot: LocalIdx) -> !ElabErr ExprId {
+        self.unit.*.body.local_read(slot, .span = n.span)! {
+            _ => return error ElabErr.InvalidExpression,
+        }
+    }
+
+    fn measured(*self, n: HirNode, history: ?Metric, body: ExprId) -> !ElabErr ExprId {
+        let metric? = history else { return body; }
+        let setup = [metric.init];
+        self.finish_steps(n, setup.as_slice(), body)
+    }
+
+    fn predicate_stmt(*self, n: HirNode, tag: HirExprTag) -> !ElabErr ExprId {
+        let value = self.child(n, 0usize)!;
+        let role: luna_body_ir.PredicateRole = tag match {
+            .assumes_stmt => .assumption,
+            .asserts_stmt => .assertion,
+            .invariant_stmt if not self.loops.is_empty() => .loop_invariant,
+            .decreases_stmt if not self.loops.is_empty() => return self.measure_loop(n, value),
+            _ => return error ElabErr.InvalidControlFlow,
+        }
+        let condition = self.check(value, ty(TermId.TY_BOOL))!;
+        self.emit(n, RawOp.PREDICATE, luna_body_ir.pack_sub(role.code(), condition.raw_u32()), ty(TermId.TY_VOID))
+    }
+
     fn block(*self, n: HirNode, tag: HirExprTag, want: ?TypeRef) -> !ElabErr ExprId {
         let mark = self.unit.*.slots.len();
         let overlay = self.unit.*.overlay.checkpoint();
@@ -249,7 +342,8 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let scope = self.loops.pop().unwrap();
         let result = if forever and not scope.has_exit { ty(TermId.TY_NORETURN) } else { ty(TermId.TY_VOID) }
         self.unit.*.slots.truncate(mark);
-        self.emit(n, RawOp.LOOP, pack2(label.raw_u32(), body.raw_u32()), result)
+        let cycle = self.emit(n, RawOp.LOOP, pack2(label.raw_u32(), body.raw_u32()), result);
+        self.measured(n, scope.history, cycle)
     }
 }
 
@@ -269,4 +363,44 @@ test optional_handlers_use_the_typed_exhaustiveness_matrix {
     std.panic.assert(expr_tests.contains(b.ref, RawOp.MATCH));
     std.panic.assert(expr_tests.program("fn f(n:?u32) -> u32 { n? { x? => x, } }", code.ref) matches error ElabErr.NotExhaustive);
     std.panic.assert(expr_tests.program("fn f(n:u32) -> u32 { n? { _ => 2u32, } }", code.ref) matches error ElabErr.TypeMismatch);
+}
+
+test predicate_statements_keep_source_roles_and_require_boolean_conditions {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "fn run(n:u32) { assumes:positive n > 0u32; asserts n != 0u32; while n > 0u32 {invariant n != 0u32; decreases n; break;} }",
+                code.ref,
+            )
+            .unwrap();
+    var seen = 0u32;
+    for i in 0usize..body.expr_count() {
+        let id = ExprId.new(i.as(u32)).unwrap();
+        let v = luna_body_ir.BodyExprView<.body = body.ref> { id: id }
+        if v is .spec_op(.condition_check { role, condition }) do {
+            std.panic.assert_eq(body.ty_of(condition).unwrap().core, TermId.TY_BOOL);
+            seen += 1u32.wrapping_shl(role.code().as(u32));
+        }
+    }
+    std.panic.assert_eq(seen, 30u32);
+    std.panic.assert(expr_tests.program("fn bad() { assumes 5u8; }", code.ref) matches error ElabErr.TypeMismatch);
+    std.panic.assert(expr_tests.program("fn bad() { invariant true; }", code.ref) matches error ElabErr.InvalidControlFlow);
+    std.panic.assert(expr_tests.program("fn bad() { while true { decreases false; } }", code.ref) matches error ElabErr.TypeMismatch);
+}
+
+test invocation_checks_stop_false_assumptions_and_non_decreasing_loops {
+    var code = 0u16;
+    let ok =
+        expr_tests
+            .program(
+                "fn run() -> u32 { inline if comptime { var n = 3u32; while n > 0u32 { invariant n > 0u32; decreases n; n -= 1u32; } asserts n == 0u32; n } == 0u32 {42u32} else {0u32} }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert_eq(literals.literal_index(ok.ref, ExprId.new(0u32).unwrap()).unwrap(), 42u64);
+    let invalid = expr_tests.program("fn run() -> u32 { comptime { assumes false; 42u32 } }", code.ref);
+    std.panic.assert(invalid matches error ElabErr.ComptimeFailed);
+    let stuck = expr_tests.program("fn run() -> u32 { comptime { var n = 2u32; while n > 0u32 { decreases 1u32; n -= 1u32; } 42u32 } }", code.ref);
+    std.panic.assert(stuck matches error ElabErr.ComptimeFailed);
 }
