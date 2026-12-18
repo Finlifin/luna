@@ -745,3 +745,52 @@ test constrained_normal_forms_validate_static_and_computed_inputs {
         }
     }
 }
+
+test associated_lambda_retains_its_decl_and_implementation_substitution {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "trait Rebind { assoc F: for<U: Type> Type; } struct Batch where T, N: usize {} impl Rebind for Batch<T, N> where T, N: usize { assoc F: for<S: Type> Type = |_s: Type| -> Type { Batch<_s, N> } }",
+            fc.ref.strings,
+        );
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    do {
+        var pt = PerThread<fc.ref>.new(0u8);
+        register(input, pt.ref);
+    }
+    var builder = ImplIndexBuilder.new();
+    let done = collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected associated lambda diagnostic"),
+    }
+    done.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    let row = fc.ref.impl_index.entry(0usize).unwrap();
+    let value = fc.impl_term(0u8, row.assoc_types.start_usize()).unwrap();
+    let pool = fc.ref.pool;
+    let member = fc.associated(row.impl_decl, 0usize).unwrap();
+    std.panic.assert_eq(pool.tag_of(value), RawTermTag.VAL_FN);
+    std.panic.assert_eq(pool.extra_word(value, 0usize), member.raw_u32());
+    std.panic.assert_eq(pool.extra_word(value, 1usize), 2u32);
+    let args = [luna_pool.TypeRef.pure_core(TermId.TY_I64), luna_pool.TypeRef.pure_core(TermId.VAL_INT_1)];
+    let closure = pool.subst_term(value, args.as_slice()).core;
+    std.panic.assert_eq(pool.extra_word(closure, 2usize), TermId.TY_I64.raw_u32());
+    std.panic.assert_eq(pool.extra_word(closure, 3usize), TermId.VAL_INT_1.raw_u32());
+    let annotation = fc.ref.decls.signature(member).unwrap().term();
+    std.panic.assert_eq(pool.tag_of(annotation), RawTermTag.NF_FUNCTION);
+}
+
+test associated_lambda_rejects_a_mismatched_domain {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "trait View { assoc F: for<U: Type> Type; } impl View for u8 { assoc F: for<S: Type> Type = |x: u32| -> Type { i32 } }",
+            fc.ref.strings,
+        );
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    var builder = ImplIndexBuilder.new();
+    let done = collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(_) => {},
+    }
+    std.panic.assert(done matches error unit_elab.ElabErr.TypeMismatch);
+    std.panic.assert_eq(builder.freeze().len(), 0usize);
+}

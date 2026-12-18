@@ -59,6 +59,50 @@ fn requirements(b: *Binder, id: HirNodeId, obligations: *Vec<ImplRequirement>) -
     }
 }
 
+-- An associated lambda is a function value. Its binder binds the closure
+-- parameters, while outer implementation arguments remain separate captures.
+-- In particular the closure body is not a type expression to resolve here.
+fn associated_value(b: *Binder, decl: DeclId, body: HirNodeId) -> !ElabErr TermId {
+    let h = b.input.hir.*;
+    let .expr(e) = h.element(body).unwrap() else { return error ElabErr.InvalidDeclaration; }
+    return b.resolve(body) while h.expr_tag(e) != .closure;
+    let fc = b.fc.*;
+    var nested = b.nested(decl)!;
+    let annotation = nested.expression(nested.owner.node, 0usize).ok_or(ElabErr.InvalidDeclaration)!;
+    let expected = nested.resolve(annotation)!;
+    let sig = sigs.function_core(fc, expected).ok_or(ElabErr.InvalidType)!;
+    let arity = fc.pool.extra_word(sig, 1usize).unwrap().as(usize);
+    let count = h.node(body).unwrap().children.len_usize();
+    return error ElabErr.TypeMismatch while count < arity + 1usize or count > arity + 2usize;
+    nested.frames += 1u32;
+    for i in 0usize..arity {
+        let child = nested.child(body, i)!;
+        let param = h.node(child).unwrap();
+        return error ElabErr.TypeMismatch while not (param.element matches .clause(.parameter));
+        let ty = TermId.from_raw(fc.pool.extra_word(sig, i + 2usize).unwrap()).unwrap();
+        return error ElabErr.TypeMismatch while not param.children.is_empty() and nested.parameter(child)! != ty;
+        let name = param.name.ok_or(ElabErr.InvalidDeclaration)!;
+        let sort = if ty == TermId.TY_TYPE { 0u32 } else { 1u32 }
+        nested.params.push(sigs.CallableParam { name: name, frame: nested.frames, index: i.as(u32), sort: sort });
+    }
+    if count == arity + 2usize {
+        let result = nested.result_type(nested.child(body, arity)!)!;
+        return error ElabErr.TypeMismatch while fc.pool.extra_word(sig, 0usize) != result.raw_u32();
+    }
+    var captures = Vec<TermId>.new();
+    let owner = b.owner.node.*;
+    for i in 0usize..h.node(owner).unwrap().children.len_usize() {
+        let clause = h.node(b.child(owner, i)!).unwrap();
+        continue while not (clause.element matches .clause(.clause_parameter));
+        let name = clause.name.ok_or(ElabErr.InvalidDeclaration)!;
+        let argument = b.binding(name)!.ok_or(ElabErr.InvalidDeclaration)!;
+        return error ElabErr.InvalidDeclaration while fc.pool.sort(argument) == .runtime_val;
+        captures.push(argument);
+    }
+    return fc.pool.alloc_term(RawTermTag.VAL_FN_NULLARY, decl.raw_u32()) while captures.is_empty();
+    fc.pool.application(RawTermTag.VAL_FN, decl, captures.as_slice())
+}
+
 fn entry_for(b: *Binder, builder: *ImplIndexBuilder) -> !ElabErr ImplEntry {
     let row = b.owner.*;
     let hir = b.input.hir.*;
@@ -101,7 +145,8 @@ fn entry_for(b: *Binder, builder: *ImplIndexBuilder) -> !ElabErr ImplEntry {
                 let nested = hir.owner(item).unwrap();
                 continue while nested.item_tag != .typealias_def and nested.item_tag != .assoc_decl;
                 let body? = nested.body else { continue; }
-                types.push(b.resolve(body)!);
+                let member = b.input.*.decl(item.index()).ok_or(ElabErr.InvalidDeclaration)!;
+                types.push(associated_value(b, member, body)!);
             },
             _ => {},
         }

@@ -15,7 +15,16 @@ fn kind_for(tag: HirItemTag) -> ?AnalUnitKind {
         .trait_def => .trait_header,
         .impl_def or .impl_trait_def => .impl_header,
         .typealias_def => .alias_def,
-        .fn_def or .fn_decl or .effect_def or .test_def or .case_def or .nf_head or .predicate_def or .const_def or .static_def => .decl_sig,
+        .fn_def
+        or .fn_decl
+        or .effect_def
+        or .test_def
+        or .case_def
+        or .nf_head
+        or .predicate_def
+        or .const_def
+        or .static_def
+        or .assoc_decl => .decl_sig,
         _ => null,
     }
 }
