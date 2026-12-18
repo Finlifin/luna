@@ -358,6 +358,51 @@ impl:drops Writer {
         var current = cell.ty;
         for i in 0usize..self.step_count(cell) {
             let index = self.step_index(cell, i);
+            let outer = m.pool.*.tag_of(current);
+            if outer == RawTermTag.CONTEXTUAL_CLOSURE or outer == RawTermTag.CLOSURE_QUALIFIED or outer == RawTermTag.CLOSURE_CONTEXT_VALUE {
+                let offset = if outer == RawTermTag.CLOSURE_CONTEXT_VALUE {
+                    thunk.field_offset(current, index.as(usize))!
+                } else {
+                    thunk.capture_offset(current, index.as(usize))!
+                }
+                return error LlvmBackendErr.UnsupportedIirOp while offset % 8u32 != 0u32;
+                target = pointer(thunk.at_offset(target.id, offset / 8u32));
+                let context = if outer == RawTermTag.CONTEXTUAL_CLOSURE { m.child(current, 0usize)! } else { current }
+                let first = (outer == RawTermTag.CLOSURE_QUALIFIED).select(2usize, 1usize);
+                current = m.child(context, first + index.as(usize))!;
+                continue;
+            }
+            if outer == RawTermTag.OPTIONAL {
+                return error LlvmBackendErr.VerificationFailed while index != 0u32;
+                let active = thunk.fresh();
+                let tag = thunk.tag_value(thunk.load(m.kind(current)!, target.id), current, 2u32)!;
+                thunk.branch(thunk.cmp(.eq, tag, thunk.number(tag.ty, 1u64)), active, done);
+                thunk.mark(active);
+                current = TermId.from_raw(m.pool.*.data_of(current)).ok_or(LlvmBackendErr.VerificationFailed)!;
+                let inner = m.layout(current)!;
+                if inner.niche == .none {
+                    target = pointer(thunk.at_offset(target.id, inner.align));
+                }
+                continue;
+            }
+            if outer == RawTermTag.ERROR_QUALIFIED {
+                let active = thunk.fresh();
+                let tag = thunk.load(.integer(thunk.tag_width(current)), target.id);
+                thunk.branch(thunk.cmp(.eq, tag, thunk.number(tag.ty, index.as(u64))), active, done);
+                thunk.mark(active);
+                target = pointer(thunk.at_offset(target.id, m.layout(current)!.align));
+                current = m.child(current, if index == 0u32 { 0usize } else { index.as(usize) + 1usize })!;
+                continue;
+            }
+            if outer == RawTermTag.LIFT or outer == RawTermTag.EFFECT_QUALIFIED or outer == RawTermTag.REFINED {
+                return error LlvmBackendErr.VerificationFailed while index != 0u32;
+                current = if outer == RawTermTag.LIFT {
+                    TermId.from_raw(m.pool.*.data_of(current)).ok_or(LlvmBackendErr.VerificationFailed)!
+                } else {
+                    m.child(current, 0usize)!
+                }
+                continue;
+            }
             var variant = false;
             if m.nominal(current) is decl? do {
                 if decl.kind == .enumeration {

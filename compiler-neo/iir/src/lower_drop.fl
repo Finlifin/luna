@@ -31,6 +31,18 @@ struct Evidence {
 
 derive Clone, Copy for Evidence;
 
+fn drop_member(fc: *Fcu<>, owner: TypeRef, index: u32) -> ?TypeRef {
+    let pool = fc.pool;
+    let tag = pool.tag_of(owner.core);
+    let raw = when {
+        (tag == RawTermTag.OPTIONAL or tag == RawTermTag.LIFT) and index == 0u32 => pool.data_of(owner.core),
+        (tag == RawTermTag.EFFECT_QUALIFIED or tag == RawTermTag.REFINED) and index == 0u32 => pool.extra_word(owner.core, 0usize)?,
+        tag == RawTermTag.ERROR_QUALIFIED => pool.extra_word(owner.core, if index == 0u32 { 0usize } else { index.as(usize) + 1usize })?,
+        else => return projection.field_type(fc, owner, index),
+    }
+    pool.try_instantiate(TypeRef.with_env(TermId.from_raw(raw)?, owner.env), Slice<TypeRef>.empty()).unwrap()
+}
+
 impl:drops Lower {
     fn concrete_drop(*self, site: CleanupSite) -> !IirVerifyErr ?Evidence {
         let body = self.body.*;
@@ -54,10 +66,10 @@ impl:drops Lower {
         if not site.path.is_empty() {
             for j in site.path.start_usize()..site.path.end_usize() {
                 let index = self.words.*.get(j).ok_or(IirVerifyErr.InvalidControlTarget)!;
-                actual = projection.field_type(fc, actual, index).ok_or(IirVerifyErr.InvalidControlTarget)!;
+                actual = drop_member(fc, actual, index).ok_or(IirVerifyErr.InvalidControlTarget)!;
             }
         } else if site.kind is .drop_field { local: _, field_idx } do {
-            actual = projection.field_type(fc, actual, field_idx.as(u32)).ok_or(IirVerifyErr.InvalidControlTarget)!;
+            actual = drop_member(fc, actual, field_idx.as(u32)).ok_or(IirVerifyErr.InvalidControlTarget)!;
         }
         return Evidence {} while not changed;
         if self.overlay.* is registered? do {

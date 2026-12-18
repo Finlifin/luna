@@ -156,8 +156,10 @@ impl CleanupPlan {
         }
     }
 
-    fn append(*self, slot: Slot, id: ExprId, state: State, unwind: bool) {
-        return while not slot.drop;
+    fn append(*self, slot: Slot, id: ExprId, state: State, unwind: bool, .replacement: bool = false) {
+        -- The closure owns a live capture across invocations. Replacing
+        -- its value ends the old lifetime inside this invocation.
+        return while not slot.drop or (slot.life.capture and not replacement);
         let kind = when {
             slot.field.is_some() => CleanupKind.drop_field { local: slot.local, field_idx: slot.field.unwrap() },
             slot.dynamic => CleanupKind.drop_trait_object(slot.local),
@@ -186,7 +188,7 @@ impl CleanupPlan {
         if action == Transfer.install or slot.life.pattern_at == id {
             if state != State.absent {
                 return error VerifyErr.UnconsumedLinear(id) while slot.linear;
-                self.append(slot, id, state, false);
+                self.append(slot, id, state, false, .replacement = true);
             }
             state = State.live;
         }
@@ -659,7 +661,7 @@ pub fn verify_affine_cleanup(
                 let member = part.info.traits;
                 let root = part.path.is_empty();
                 let outer = if root { 0u32 } else { m.plan.paths[part.path.start_usize()].* }
-                part.witness = witness(body, overlay, part.ty, not life.capture and member.has_custom_drop)!;
+                part.witness = witness(body, overlay, part.ty, member.has_custom_drop)!;
                 let slot = Slot {
                     local: local,
                     ty: part.ty,
@@ -675,7 +677,7 @@ pub fn verify_affine_cleanup(
                         else => State.absent,
                     },
                     dynamic: tag == RawTermTag.TRAIT_OBJECT or tag == RawTermTag.TRAIT_OBJECT_NULLARY,
-                    drop: not life.capture and part.drops(),
+                    drop: part.drops(),
                     witness: part.witness,
                 }
                 part.start = m.plan.sites.len();
