@@ -46,6 +46,9 @@ pub enum IntrinsicOperation {
     wrapping_shr,
     float_roundeven,
     float_copysign,
+    str_byte_length,
+    str_byte,
+    str_slice,
 }
 
 derive Clone, Copy, Eq, Debug for IntrinsicOperation;
@@ -58,7 +61,7 @@ struct Binding {
 
 derive Clone, Copy for Binding;
 
-static BINDINGS: Array<Binding, 39usize> =
+static BINDINGS: Array<Binding, 42usize> =
     [
         Binding { family: "Scalar", member: "ctpop", op: .count_ones },
         Binding { family: "Scalar", member: "ctlz", op: .leading_zeros },
@@ -99,6 +102,9 @@ static BINDINGS: Array<Binding, 39usize> =
         Binding { family: "Scalar", member: "wrapping_shr", op: .wrapping_shr },
         Binding { family: "Scalar", member: "roundeven", op: .float_roundeven },
         Binding { family: "Scalar", member: "copysign", op: .float_copysign },
+        Binding { family: "builtin", member: "str_byte_length", op: .str_byte_length },
+        Binding { family: "builtin", member: "str_byte", op: .str_byte },
+        Binding { family: "builtin", member: "str_slice", op: .str_slice },
     ];
 
 impl IntrinsicOperation {
@@ -108,6 +114,30 @@ impl IntrinsicOperation {
             return row.op while row.family == family and row.member == member;
         }
         null
+    }
+
+    pub fn arity(self) -> usize {
+        self match {
+            .abort => 0usize,
+            .str_slice or .float_fma or .copy_memory or .move_memory or .fill_memory => 3usize,
+            .str_byte
+            or .wrapping_add
+            or .wrapping_sub
+            or .wrapping_mul
+            or .wrapping_shl
+            or .wrapping_shr
+            or .float_copysign
+            or .float_pow
+            or .float_min
+            or .float_max
+            or .bit_and
+            or .bit_or
+            or .bit_xor
+            or .bit_left
+            or .bit_right
+            or .bit_signed_right => 2usize,
+            _ => 1usize,
+        }
     }
 
     pub fn code(self) -> u32 {

@@ -28,31 +28,15 @@ impl:intrinsics Writer {
         for i in 0usize..c.arguments.len() {
             args.push(self.visit(self.unit.*.input(c.arguments, i).ok_or(LlvmBackendErr.VerificationFailed)!)!);
         }
+        return error LlvmBackendErr.VerificationFailed while args.len() != op.arity();
+        if op == .str_byte_length or op == .str_byte or op == .str_slice {
+            return self.string_operation(id, op, args.as_slice());
+        }
         if op == .abort {
             self.trap();
             return Value.EMPTY;
         }
         let first = args.get(0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
-        let n = op match {
-            .float_fma or .copy_memory or .move_memory or .fill_memory => 3usize,
-            .wrapping_add
-            or .wrapping_sub
-            or .wrapping_mul
-            or .wrapping_shl
-            or .wrapping_shr
-            or .float_copysign
-            or .float_pow
-            or .float_min
-            or .float_max
-            or .bit_and
-            or .bit_or
-            or .bit_xor
-            or .bit_left
-            or .bit_right
-            or .bit_signed_right => 2usize,
-            _ => 1usize,
-        }
-        return error LlvmBackendErr.VerificationFailed while args.len() != n;
         let m = self.module.*;
         if op == .wrapping_add or op == .wrapping_sub or op == .wrapping_mul {
             let other = args.get(1usize).unwrap();
