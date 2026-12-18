@@ -26,6 +26,8 @@ pub struct LocalMark {
     pub result: ?TypeRef,
     pub schedule: ScheduleMark,
     pub synth: usize,
+    pub diagnostics: usize,
+    pub pending: ?ComptimeSideEffect,
     pub depth: u32,
 }
 

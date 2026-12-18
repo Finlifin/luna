@@ -79,6 +79,7 @@ impl Invocations {
                 return error err;
             },
         }
+        infra_eval.flush_source_diags(unit.ref)#!;
         let freeze.Frozen { body, keys } = freeze.freeze<fc>(unit, value)!;
         return error ElabErr.FreezeFailed while not keys.is_empty();
         var budget = VmBudget.default_budget();

@@ -18,17 +18,58 @@ fn evaluate(
     root: ExprId,
     args: Slice<TermId>,
     budget: *VmBudget,
+    events: *Vec<host.Event>,
+    input: UnitInput,
 ) -> !ComptimeErr CodeWitness where quote fc: *Fcu, quote pt: *PerThread<fc>, quote unit: *UnitElab<>, quote body: *BodyIr<> {
+    let limit = budget.max_synth_defs.*;
     eval_code(fc.pool, body, args, budget, .root = root)# {
         comptime_host_observe(req, k) => {
-            let response = host.observe<fc, pt, unit, body>(req, null);
+            let response = host.observe<fc, pt, unit, body>(req, input);
             resume response;
         },
-        comptime_side_effect(_) => error ComptimeErr.UnsupportedOp,
+        comptime_side_effect(op) => host.side_effect(unit, events, limit, op),
     }
 }
 
 impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
+    fn record_events(*self, events: *Vec<host.Event>) -> !ElabErr void {
+        let u = self.unit.*;
+        let origin = host.initial_span(fc, u.owner.*);
+        let site = self.input.*.span(self.site.*);
+        var failed = false;
+        for i in 0usize..events.len() {
+            let row = events.get(i).unwrap();
+            let msg = fc.strings.get(row.msg).unwrap_or("comptime diagnostic");
+            let pos = infra_eval.event_span(origin, site, row.span);
+            let code = luna_base.DiagCode.new(row.warn.select(5221u16, 5222u16));
+            u.deferred_diags.push(luna_base.CompilerDiag<>.new(code, if row.warn { .warning } else { .error_sev }, pos, msg));
+            failed = failed or not row.warn;
+        }
+        return error ElabErr.ComptimeFailed while failed;
+    }
+
+    fn fold_call(*self, n: HirNode, root: ExprId, mark: luna_body_ir.BodyMark) -> !ElabErr ExprId {
+        let t = self.value_type(root);
+        return error ElabErr.InvalidCall while t.has_runtime_env();
+        var budget = VmBudget.default_budget();
+        let pt = self.pt.*;
+        let u = self.unit.*;
+        let body = u.body.body;
+        budget.max_steps = u.budgets.steps.*;
+        var events = Vec<host.Event>.new();
+        let answer = host.fold<fc, pt, u, body>(self.input.*, root, events.ref, budget.ref);
+        u.budgets.steps.* = budget.max_steps;
+        self.record_events(events.ref)!;
+        let term = answer! {
+            _ => return error ElabErr.ComptimeFailed,
+        }
+
+        -- Discard even unreachable callee rows. Discovery scans the entire
+        -- postorder column and must never see a comptime function reference.
+        u.body.rollback(mark);
+        self.emit(n, RawOp.COMPTIME_VALUE, term.raw_u32().as(u64), t)
+    }
+
     fn generator(*self, root: ExprId) -> !ElabErr CodeWitness {
         var budget = VmBudget.default_budget();
         budget.max_steps = self.unit.*.budgets.steps.*;
@@ -36,7 +77,9 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let pt = self.pt.*;
         let unit = self.unit.*;
         let body = unit.body.body;
-        let answer = evaluate<fc, pt, unit, body>(root, args.as_slice(), budget.ref);
+        var events = Vec<host.Event>.new();
+        let answer = evaluate<fc, pt, unit, body>(root, args.as_slice(), budget.ref, events.ref, self.input.*);
+        self.record_events(events.ref)!;
         self.unit.*.budgets.steps.* = budget.max_steps;
         answer! {
             _ => return error ElabErr.ComptimeFailed,

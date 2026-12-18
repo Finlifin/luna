@@ -192,3 +192,22 @@ test goal_can_suspend_again_and_trial_rollback_reclaims_the_stack {
     std.panic.assert_eq(value, 3u64);
     std.panic.assert_eq(unit.scheduler.active_slots(), 0usize);
 }
+
+test vm_callback_inside_a_probe_rolls_back_before_publication {
+    var unit = UnitElab<>.new(DeclId.new(1u32).unwrap());
+    let u = unit.ref;
+    let op = ComptimeSideEffect.emit_compile_warn { span: ItemRelSpan.SYNTHETIC, msg: SymId.EMPTY }
+    let span = DiagSpan.new(source_map.FileId.from_raw(0u32).unwrap(), 0u32, 1u32);
+    let blocked = unit.probe(true) do || -> #[emit_diag, comptime_side_effect] ?u32 {
+        var events = Vec<host.Event>.new();
+        u.deferred_diags.push(CompilerDiag<>.new(DiagCode.new(5101u16), .error_sev, span, "provisional"));
+        std.panic.assert(host.side_effect(u, events.ref, 5u32, op) matches error luna_comptime.ComptimeErr.UnsupportedOp);
+        std.panic.assert(events.is_empty());
+        1u32
+    }
+    let .blocked_non_replayable(original) = blocked.unwrap() else { std.panic.panic("committed VM event"); }
+    std.panic.assert_eq(original, op);
+    std.panic.assert(unit.deferred_diags.is_empty());
+    std.panic.assert(unit.pending_effect.is_none());
+    std.panic.assert_eq(unit.trial_depth, 0u32);
+}

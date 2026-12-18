@@ -120,6 +120,14 @@ fn side_effect(unit: *UnitElab<>, events: *Vec<Event>, limit: u32, op: ComptimeS
 where
     outcomes modify(unit, events) and read(.heap) and write(.heap) and kill(unit.staged.state_view(), events.buffer(), .heap) and system(),
 {
+    if unit.trial_depth.* != 0u32 {
+        -- The VM callback is synchronous. Relay the original operation to
+        -- the enclosing probe before accepting any result or staging a key.
+        if unit.pending_effect.*.is_none() {
+            unit.pending_effect.* = op;
+        }
+        return error ComptimeErr.UnsupportedOp;
+    }
     op match {
         .emit_compile_err { span, msg } => events.push(Event { span: span, msg: msg, warn: false }),
         .emit_compile_warn { span, msg } => events.push(Event { span: span, msg: msg, warn: true }),
@@ -194,6 +202,22 @@ fn initial_span(fc: *Fcu<>, id: DeclId) -> DiagSpan {
         return DiagSpan.new(src.file, src.byte_origin, 0u32);
     }
     DiagSpan.new(FileId.from_raw(0u32).unwrap(), 0u32, 0u32)
+}
+
+fn fold(
+    input: UnitInput,
+    expression: luna_body_ir.ExprId,
+    events: *Vec<Event>,
+    budget: *VmBudget,
+) -> !ComptimeErr TermId where quote fc: *Fcu, quote pt: *PerThread<fc>, quote unit: *UnitElab<>, quote body: *BodyIr<> {
+    let limit = budget.max_synth_defs.*;
+    luna_comptime.eval_tier0(fc.pool, body, Slice<TermId>.empty(), budget, .expression = expression)# {
+        comptime_host_observe(req, k) => {
+            let response = observe<fc, pt, unit, body>(req, input);
+            resume response;
+        },
+        comptime_side_effect(op) => side_effect(unit, events, limit, op),
+    }
 }
 
 fn run(

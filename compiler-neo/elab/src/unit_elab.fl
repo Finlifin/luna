@@ -64,6 +64,7 @@ where
     pub scheduler: LocalScheduler,
     pub budgets: UnitBudgets,
     pub trial_depth: u32,
+    pending_effect: ?luna_comptime.ComptimeSideEffect = null,
     pub deferred_diags: Vec<luna_base.CompilerDiag<>, .A = A, .allocator = allocator>,
     pub staged: StagedSynthDefs,
     pub body: BodyIrBuilder<.A = A, .allocator = allocator>,
@@ -96,6 +97,8 @@ where
     }
 
     pub fn begin_trial(*self) -> TrialTx {
+        let prior = self.pending_effect.*;
+        self.pending_effect.* = null;
         self.trial_depth.* += 1u32;
         TrialTx {
             infer_mark: self.inf.checkpoint(),
@@ -109,6 +112,8 @@ where
                 result: self.result.*,
                 schedule: self.scheduler.checkpoint(),
                 synth: self.staged.checkpoint(),
+                diagnostics: self.deferred_diags.len(),
+                pending: prior,
                 depth: self.trial_depth.*,
             },
         }
@@ -124,6 +129,7 @@ where
                     self.body.body.state_view(),
                     self.overlay.state_view(),
                     self.slots.buffer(),
+                    self.deferred_diags.buffer(),
                     self.uninitialized.buffer(),
                     self.scheduler.state_view(),
                     self.staged.state_view(),
@@ -138,6 +144,8 @@ where
         self.trial_depth.* -= 1u32;
         self.scheduler.rollback(locals.schedule);
         self.staged.rollback(locals.synth);
+        self.deferred_diags.truncate(locals.diagnostics);
+        self.pending_effect.* = locals.pending;
         self.slots.truncate(locals.slots);
         self.uninitialized.truncate(locals.uninitialized);
         self.expected.* = locals.expected;
@@ -158,6 +166,7 @@ where
         std.panic.assert_eq(self.trial_depth.*, locals.depth);
         self.trial_depth.* -= 1u32;
         self.scheduler.commit(locals.schedule);
+        self.pending_effect.* = locals.pending;
         self.ptc.rollback(ptc_mark);
     }
 }
@@ -177,7 +186,16 @@ impl UnitElab<> {
         self.budgets.trials.* -= 1u32;
         let before = self.scheduler.pending();
         let tx = self.begin_trial();
-        let outcome = probe_candidate(trial);
+        let pending = self.pending_effect;
+        let outcome = probe_candidate() do || -> #[emit_diag, comptime_side_effect] ?T {
+            let result = trial()#;
+            if pending.* is op? do {
+                let _ = comptime_side_effect(op)#! {
+                    _ => return null,
+                }
+            }
+            result
+        }
         if self.scheduler.pending() != before {
             self.rollback_trial(tx);
             return error ElabErr.UnresolvedMandatoryObligation;

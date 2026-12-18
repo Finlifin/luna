@@ -364,6 +364,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 
     fn call(*self, n: HirNode, want: ?TypeRef, trailing: ?HirNodeId) -> !ElabErr ExprId {
+        let mark = self.unit.*.body.checkpoint();
         let candidate = self.child(n, 0usize)!;
         let head = self.node(candidate);
         if self.kind(candidate) == .symbol {
@@ -478,7 +479,16 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
             selected.callee = self.packet(n, RawOp.FUNCTION_INSTANCE, .decl(decl), words.as_slice(), self.value_type(callee))!;
         }
-        self.emit_call(n, selected, args.as_slice(), clauses.values.as_slice(), out)
+        let call = self.emit_call(n, selected, args.as_slice(), clauses.values.as_slice(), out)!;
+        if self.phase() == .runtime_phase and target_decl.is_some() {
+            let decl = target_decl.unwrap();
+            if clauses.input.owner(decl) is owner? do {
+                if owner.modifiers.is_comptime {
+                    return self.fold_call(n, call, mark);
+                }
+            }
+        }
+        call
     }
 
     fn producer(*self, metas: Slice<InferTermId>) -> ?MetaId {

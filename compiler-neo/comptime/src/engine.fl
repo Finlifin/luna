@@ -148,13 +148,14 @@ pub fn eval_tier0(
     body: *BodyIr<.A = A, .allocator = a>,
     args: Slice<TermId>,
     budget: *VmBudget,
+    .expression: ?luna_body_ir.ExprId = null,
 ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr TermId where A :- Allocator, quote a: lift *A {
-    let root? = body.root.* else { return error ComptimeErr.InvalidBody; }
+    let root? = (if expression.is_some() { expression } else { body.root.* }) else { return error ComptimeErr.InvalidBody; }
     let ty? = body.ty_of(root) else { return error ComptimeErr.InvalidBody; }
     let mut_args = values(args);
     var vm = kernel.Vm.new(pool, budget.*);
     var scratch = bytecode.create(body.owner.*);
-    let evaluated = tier0.run(vm.ref, body, scratch.ref, mut_args.as_slice())#;
+    let evaluated = tier0.run(vm.ref, body, scratch.ref, mut_args.as_slice(), .expression = expression)#;
     budget.max_steps.* -= vm.spent;
     let result = evaluated!;
     vm.ref.arena.freeze_to_term(pool, result, ty.core)

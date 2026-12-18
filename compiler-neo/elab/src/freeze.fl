@@ -154,6 +154,7 @@ fn snapshot(defs: *StagedSynthDefs) -> Vec<SynthDefinition> {
 }
 
 fn freeze(unit: UnitElab<>, root: ExprId) -> !ElabErr Frozen where quote fc: *Fcu {
+    return error ElabErr.FreezeFailed while not unit.deferred_diags.is_empty();
     close_region<fc>(unit.ref)!;
     let keys = snapshot(unit.ref.staged);
     let body = unit.body.finish(root)! {
@@ -167,7 +168,9 @@ fn elaborate(pt: *PerThread<fc>, input: UnitInput, decl: DeclId) -> #emit_diag !
     let owner? = input.owner(decl) else { return error ElabErr.InvalidDeclaration; }
     var unit = UnitElab<>.new(decl);
     sigs.bind_parameters<fc>(input, unit.ref)!;
-    let root = exprs.elaborate_body(pt, input, unit.ref)#!;
+    let checked = exprs.elaborate_body(pt, input, unit.ref)#;
+    infra_eval.flush_source_diags(unit.ref)#!;
+    let root = checked!;
     if not owner.modifiers.is_comptime {
         drop_evidence.collect(pt, unit.ref)! {
             err => {
