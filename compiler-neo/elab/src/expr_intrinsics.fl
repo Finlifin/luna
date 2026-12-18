@@ -132,6 +132,18 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             args.push(self.check(self.child(n, i)!, expected)!);
         }
 
+        if op is known? do {
+            if known.simd_signature() is signature? do {
+                let storage = ingest.builtin_binding(fc, scope, "SimdStorage").ok_or(ElabErr.InvalidCall)!;
+                var types = Vec<TypeRef>.new();
+                for i in 0usize..args.len() {
+                    types.push(self.value_type(args.get(i).unwrap()));
+                }
+                return error ElabErr.TypeMismatch while not signature
+                    .accepts(fc.pool, storage, types.as_slice(), out, .symbolic = true);
+            }
+        }
+
         -- The representation of a byte is fixed even when the source
         -- omits an explicit output type. The pointee need not be Copy.
         if op == IntrinsicOperation.mem_representation_byte {
@@ -1018,5 +1030,40 @@ test staged_text_access_uses_the_declared_phase {
         .assert(
             expr_tests.program(wrong, code.ref, .builtin_protocols = true)
                 matches error ElabErr.InvalidDeclaration,
+        );
+}
+
+test vector_intrinsics_require_the_resolved_storage_binding {
+    let header =
+        "pub const mark = { __flurry_intrinsic_enum: true } ^attrs.mark enum LlvmSimd { simd_add, } "
+        "pub const Packed: pure comptime fn<T:Type, N:usize> -> Type = .SimdStorage'builtin; ";
+    let good =
+        std
+            .fmt
+            .format(
+                "{}unsafe fn combine(a:Packed<u32,4>, b:Packed<u32,4>) -> Packed<u32,4> {{ "
+                "LlvmSimd.simd_add'intrinsic(a,b).as(Packed<u32,4>) }}",
+                header,
+            );
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program(good.as_str(), code.ref, .builtin_protocols = true, .attrs_protocols = true)
+            .unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.intrinsic_op));
+    let fake =
+        std
+            .fmt
+            .format(
+                "{}struct SimdStorage where T, N:usize {{}} unsafe fn combine(a:SimdStorage<u32,4>, "
+                "b:SimdStorage<u32,4>) -> SimdStorage<u32,4> {{ "
+                "LlvmSimd.simd_add'intrinsic(a,b).as(SimdStorage<u32,4>) }}",
+                header,
+            );
+    std
+        .panic
+        .assert(
+            expr_tests.program(fake.as_str(), code.ref, .builtin_protocols = true, .attrs_protocols = true)
+                matches error ElabErr.TypeMismatch,
         );
 }

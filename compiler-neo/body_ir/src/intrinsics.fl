@@ -250,6 +250,66 @@ pub enum IntrinsicOperation {
     x86_bmi1_blsi64,
     x86_bmi2_pext64,
     x86_bmi2_pdep64,
+    simd_load_unaligned,
+    simd_load_aligned,
+    simd_store_unaligned,
+    simd_store_aligned,
+    simd_masked_load,
+    simd_masked_store,
+    simd_splat,
+    simd_extract,
+    simd_insert,
+    simd_bitcast,
+    simd_cast,
+    simd_add,
+    simd_sub,
+    simd_mul,
+    simd_div,
+    simd_rem,
+    simd_neg,
+    simd_abs,
+    simd_min,
+    simd_max,
+    simd_sat_add,
+    simd_sat_sub,
+    simd_fma,
+    simd_sqrt,
+    simd_floor,
+    simd_ceil,
+    simd_trunc,
+    simd_round,
+    simd_and,
+    simd_or,
+    simd_xor,
+    simd_not,
+    simd_andnot,
+    simd_shl,
+    simd_shr,
+    simd_rotl,
+    simd_rotr,
+    simd_ctpop,
+    simd_ctlz,
+    simd_cttz,
+    simd_bswap,
+    simd_eq,
+    simd_ne,
+    simd_lt,
+    simd_le,
+    simd_gt,
+    simd_ge,
+    simd_select,
+    simd_msb_mask,
+    simd_reduce_add,
+    simd_reduce_mul,
+    simd_reduce_min,
+    simd_reduce_max,
+    simd_reduce_and,
+    simd_reduce_or,
+    simd_reduce_xor,
+    simd_swizzle_dyn,
+    simd_reverse,
+    simd_interleave_lo,
+    simd_interleave_hi,
 }
 
 derive Clone, Copy, Eq, Debug for IntrinsicOperation;
@@ -262,7 +322,7 @@ struct Binding {
 
 derive Clone, Copy for Binding;
 
-static BINDINGS: Array<Binding, 242usize> =
+static BINDINGS: Array<Binding, 302usize> =
     [
         Binding { family: "Scalar", member: "ctpop", op: .count_ones },
         Binding { family: "Scalar", member: "ctlz", op: .leading_zeros },
@@ -506,6 +566,66 @@ static BINDINGS: Array<Binding, 242usize> =
         Binding { family: "X86", member: "bmi1.blsi64", op: .x86_bmi1_blsi64 },
         Binding { family: "X86", member: "bmi2.pext64", op: .x86_bmi2_pext64 },
         Binding { family: "X86", member: "bmi2.pdep64", op: .x86_bmi2_pdep64 },
+        Binding { family: "LlvmSimd", member: "simd_load_unaligned", op: .simd_load_unaligned },
+        Binding { family: "LlvmSimd", member: "simd_load_aligned", op: .simd_load_aligned },
+        Binding { family: "LlvmSimd", member: "simd_store_unaligned", op: .simd_store_unaligned },
+        Binding { family: "LlvmSimd", member: "simd_store_aligned", op: .simd_store_aligned },
+        Binding { family: "LlvmSimd", member: "simd_masked_load", op: .simd_masked_load },
+        Binding { family: "LlvmSimd", member: "simd_masked_store", op: .simd_masked_store },
+        Binding { family: "LlvmSimd", member: "simd_splat", op: .simd_splat },
+        Binding { family: "LlvmSimd", member: "simd_extract", op: .simd_extract },
+        Binding { family: "LlvmSimd", member: "simd_insert", op: .simd_insert },
+        Binding { family: "LlvmSimd", member: "simd_bitcast", op: .simd_bitcast },
+        Binding { family: "LlvmSimd", member: "simd_cast", op: .simd_cast },
+        Binding { family: "LlvmSimd", member: "simd_add", op: .simd_add },
+        Binding { family: "LlvmSimd", member: "simd_sub", op: .simd_sub },
+        Binding { family: "LlvmSimd", member: "simd_mul", op: .simd_mul },
+        Binding { family: "LlvmSimd", member: "simd_div", op: .simd_div },
+        Binding { family: "LlvmSimd", member: "simd_rem", op: .simd_rem },
+        Binding { family: "LlvmSimd", member: "simd_neg", op: .simd_neg },
+        Binding { family: "LlvmSimd", member: "simd_abs", op: .simd_abs },
+        Binding { family: "LlvmSimd", member: "simd_min", op: .simd_min },
+        Binding { family: "LlvmSimd", member: "simd_max", op: .simd_max },
+        Binding { family: "LlvmSimd", member: "simd_sat_add", op: .simd_sat_add },
+        Binding { family: "LlvmSimd", member: "simd_sat_sub", op: .simd_sat_sub },
+        Binding { family: "LlvmSimd", member: "simd_fma", op: .simd_fma },
+        Binding { family: "LlvmSimd", member: "simd_sqrt", op: .simd_sqrt },
+        Binding { family: "LlvmSimd", member: "simd_floor", op: .simd_floor },
+        Binding { family: "LlvmSimd", member: "simd_ceil", op: .simd_ceil },
+        Binding { family: "LlvmSimd", member: "simd_trunc", op: .simd_trunc },
+        Binding { family: "LlvmSimd", member: "simd_round", op: .simd_round },
+        Binding { family: "LlvmSimd", member: "simd_and", op: .simd_and },
+        Binding { family: "LlvmSimd", member: "simd_or", op: .simd_or },
+        Binding { family: "LlvmSimd", member: "simd_xor", op: .simd_xor },
+        Binding { family: "LlvmSimd", member: "simd_not", op: .simd_not },
+        Binding { family: "LlvmSimd", member: "simd_andnot", op: .simd_andnot },
+        Binding { family: "LlvmSimd", member: "simd_shl", op: .simd_shl },
+        Binding { family: "LlvmSimd", member: "simd_shr", op: .simd_shr },
+        Binding { family: "LlvmSimd", member: "simd_rotl", op: .simd_rotl },
+        Binding { family: "LlvmSimd", member: "simd_rotr", op: .simd_rotr },
+        Binding { family: "LlvmSimd", member: "simd_ctpop", op: .simd_ctpop },
+        Binding { family: "LlvmSimd", member: "simd_ctlz", op: .simd_ctlz },
+        Binding { family: "LlvmSimd", member: "simd_cttz", op: .simd_cttz },
+        Binding { family: "LlvmSimd", member: "simd_bswap", op: .simd_bswap },
+        Binding { family: "LlvmSimd", member: "simd_eq", op: .simd_eq },
+        Binding { family: "LlvmSimd", member: "simd_ne", op: .simd_ne },
+        Binding { family: "LlvmSimd", member: "simd_lt", op: .simd_lt },
+        Binding { family: "LlvmSimd", member: "simd_le", op: .simd_le },
+        Binding { family: "LlvmSimd", member: "simd_gt", op: .simd_gt },
+        Binding { family: "LlvmSimd", member: "simd_ge", op: .simd_ge },
+        Binding { family: "LlvmSimd", member: "simd_select", op: .simd_select },
+        Binding { family: "LlvmSimd", member: "simd_msb_mask", op: .simd_msb_mask },
+        Binding { family: "LlvmSimd", member: "simd_reduce_add", op: .simd_reduce_add },
+        Binding { family: "LlvmSimd", member: "simd_reduce_mul", op: .simd_reduce_mul },
+        Binding { family: "LlvmSimd", member: "simd_reduce_min", op: .simd_reduce_min },
+        Binding { family: "LlvmSimd", member: "simd_reduce_max", op: .simd_reduce_max },
+        Binding { family: "LlvmSimd", member: "simd_reduce_and", op: .simd_reduce_and },
+        Binding { family: "LlvmSimd", member: "simd_reduce_or", op: .simd_reduce_or },
+        Binding { family: "LlvmSimd", member: "simd_reduce_xor", op: .simd_reduce_xor },
+        Binding { family: "LlvmSimd", member: "simd_swizzle_dyn", op: .simd_swizzle_dyn },
+        Binding { family: "LlvmSimd", member: "simd_reverse", op: .simd_reverse },
+        Binding { family: "LlvmSimd", member: "simd_interleave_lo", op: .simd_interleave_lo },
+        Binding { family: "LlvmSimd", member: "simd_interleave_hi", op: .simd_interleave_hi },
     ];
 
 impl IntrinsicOperation {
@@ -529,9 +649,58 @@ impl IntrinsicOperation {
             and (self != .iir_emit_artifact or not pure_call)
     }
 
+    -- Only registered operations have a portable SIMD signature. Target
+    -- names and local enum ordinals do not grant purity on their own.
+    pub fn simd_signature(self) -> ?simd.SimdSignature {
+        self match {
+            .simd_load_unaligned or .simd_load_aligned => .load,
+            .simd_store_unaligned or .simd_store_aligned => .store,
+            .simd_masked_load => .masked_load,
+            .simd_masked_store => .masked_store,
+            .simd_splat => .splat,
+            .simd_extract => .extract,
+            .simd_insert => .insert,
+            .simd_cast => .cast,
+            .simd_bitcast => .bitcast,
+            .simd_add
+            or .simd_sub
+            or .simd_mul
+            or .simd_div
+            or .simd_rem
+            or .simd_min
+            or .simd_max
+            or .simd_interleave_lo
+            or .simd_interleave_hi => .binary,
+            .simd_neg or .simd_abs or .simd_reverse => .unary,
+            .simd_sat_add
+            or .simd_sat_sub
+            or .simd_and
+            or .simd_or
+            or .simd_xor
+            or .simd_andnot
+            or .simd_shl
+            or .simd_shr
+            or .simd_rotl
+            or .simd_rotr => .integer_binary,
+            .simd_not or .simd_ctpop or .simd_ctlz or .simd_cttz or .simd_bswap => .integer_unary,
+            .simd_fma => .float_ternary,
+            .simd_sqrt or .simd_floor or .simd_ceil or .simd_trunc or .simd_round => .float_unary,
+            .simd_eq or .simd_ne or .simd_lt or .simd_le or .simd_gt or .simd_ge => .compare,
+            .simd_select => .blend,
+            .simd_msb_mask => .mask,
+            .simd_reduce_add or .simd_reduce_mul or .simd_reduce_min or .simd_reduce_max => .reduce,
+            .simd_reduce_and or .simd_reduce_or or .simd_reduce_xor => .integer_reduce,
+            .simd_swizzle_dyn => .permute,
+            _ => null,
+        }
+    }
+
     -- Grouped target operations declare their operand count and
     -- register-only status together. Unknown operations get no proof.
     fn target_shape(self) -> ?Tuple<usize, bool> {
+        if self.simd_signature() is signature? do {
+            return (signature.arity(), not signature.reads() and not signature.writes());
+        }
         self match {
             .x86_sse2_loadu_128
             or .x86_sse2_loada_128
@@ -734,4 +903,19 @@ test intrinsic_wire_ids_and_pipeline_bindings_are_unique {
     }
     std.panic.assert(IntrinsicOperation.from_names("Memory", "ctpop").is_none());
     std.panic.assert(IntrinsicOperation.from_code(u32.MAX).is_none());
+}
+
+test portable_simd_registration_is_closed_and_preserves_prior_wire_numbers {
+    std.panic.assert_eq(IntrinsicOperation.x86_bmi2_pdep64.code(), 241u32);
+    std.panic.assert(IntrinsicOperation.from_names("Other", "simd_add").is_none());
+    std.panic.assert(IntrinsicOperation.from_names("LlvmSimd", "simd_unknown").is_none());
+    var count = 0usize;
+    for i in 0usize..BINDINGS.len() {
+        let entry = BINDINGS[i].*;
+        std.panic.assert_eq(entry.op.simd_signature().is_some(), entry.family == "LlvmSimd");
+        if entry.family == "LlvmSimd" {
+            count += 1usize;
+        }
+    }
+    std.panic.assert_eq(count, 60usize);
 }

@@ -451,3 +451,30 @@ fn impure_site(body: *BodyIr<>, graph: *Cfg, memory: *MemoryEffects, root: ExprI
     }
     root
 }
+
+test portable_simd_purity_requires_a_registered_register_signature {
+    let pair = luna_body_ir.IntrinsicOperation.simd_add.code();
+    let fused = luna_body_ir.IntrinsicOperation.simd_fma.code();
+    let compare = luna_body_ir.IntrinsicOperation.simd_eq.code();
+    std.panic.assert(value_operation(pair, 2usize));
+    std.panic.assert(value_operation(compare, 2usize));
+    std.panic.assert(value_operation(fused, 3usize));
+    std.panic.assert(not value_operation(pair, 1usize));
+    std.panic.assert(not value_operation(fused, 2usize));
+    std.panic.assert(not value_operation(u32.MAX, 2usize));
+    std.panic.assert(not safe_intrinsic_binding(pair, 0u32, 2usize));
+
+    let memory =
+        [
+            luna_body_ir.IntrinsicOperation.simd_load_aligned,
+            .simd_load_unaligned,
+            .simd_masked_load,
+            .simd_store_aligned,
+            .simd_store_unaligned,
+            .simd_masked_store,
+        ];
+    for i in 0usize..memory.len() {
+        let op = memory[i].*;
+        std.panic.assert(not value_operation(op.code(), op.arity()));
+    }
+}

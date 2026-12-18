@@ -284,6 +284,23 @@ impl:origins Analysis {
         inputs: ExtraSlice,
         op: luna_body_ir.IntrinsicOperation,
     ) -> !VerifyErr bool {
+        if op.simd_signature() is signature? do {
+            return error VerifyErr.CfgMalformed while inputs.len_usize() != signature.arity();
+            if signature.reads() or signature.writes() {
+                -- Portable vector memory operations use a raw address.
+                -- An integer address retains no proof of stack provenance.
+                let address = extra_expr(self.body.*, inputs, 0usize)!;
+                return error VerifyErr.CfgMalformed while self.body.*.ty_of(address)
+                    != TypeRef.pure_core(TermId.ty_usize);
+                let fact = Fact {
+                    action: if signature.reads() { .read } else { .write },
+                    place: Place.EXTERNAL,
+                }
+                self.output.resources.record(fact, id)!;
+            }
+            return true;
+        }
+
         return false while not (op
             matches .mem_ptr_addr or .mem_ptr_read or .mem_borrow_str or .mem_representation_byte);
         return error VerifyErr.CfgMalformed while inputs.len_usize() != op.arity();

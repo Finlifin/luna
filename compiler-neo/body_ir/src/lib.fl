@@ -50,3 +50,4 @@ pub use views.{BodyExprView, BodyExprViewPayload, BodyExprViewTag, FrozenBodyExp
 pub use wire.BodyWordSink;
 use tests;
 pub use intrinsics.IntrinsicOperation;
+pub use simd.SimdSignature;

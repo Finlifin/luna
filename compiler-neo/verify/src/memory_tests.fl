@@ -843,3 +843,52 @@ test parameter_invalidation_crosses_aliases_unless_separation_is_proven {
         std.panic.assert(ok);
     }
 }
+
+test vector_memory_intrinsics_observe_external_storage_even_with_integer_addresses {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let storage = fc.ref.decls.add();
+    let count = fc.ref.pool.alloc_term(RawTermTag.val_int, 4u32);
+    let args = [TermId.ty_i32, count];
+    let v =
+        TypeRef.pure_core(fc.ref.pool.application(RawTermTag.normal_form_type, storage, args.as_slice()));
+    let address = TypeRef.pure_core(TermId.ty_usize);
+    let unit = TypeRef.pure_core(TermId.ty_void);
+    let tests =
+        [
+            luna_body_ir.IntrinsicOperation.simd_load_aligned,
+            .simd_store_unaligned,
+            .simd_masked_load,
+            .simd_masked_store,
+        ];
+    for i in 0usize..tests.len() {
+        let op = tests[i].*;
+        let load = op.simd_signature().unwrap().reads();
+        let owner = fc.ref.decls.add();
+        var b = BodyIrBuilder<>.new(owner);
+        let slot = b.push_local(param(v)).unwrap();
+        let dst = b.push_expr(RawOp.lit_u64, 0u64, address);
+        var packet = Vec<BodyOperand>.new();
+        packet.push(.decl(owner));
+        packet.push(.word(i.as(u32)));
+        packet.push(.word(op.arity().as(u32)));
+        packet.push(.expr(dst));
+        if op.arity() == 3usize {
+            let mask = b.push_expr(RawOp.lit_u64, 1u64, TypeRef.pure_core(TermId.ty_u64));
+            packet.push(.expr(mask));
+        }
+        if op.arity() > 1usize {
+            packet.push(.expr(b.local_read(slot).unwrap()));
+        }
+        let output = if load { v } else { unit }
+        let call = b.packet_expr(RawOp.intrinsic_op, .word(op.code()), packet.as_slice(), output).unwrap();
+        let root = b.push_expr(RawOp.unsafe_scope, call.raw_u32().as(u64), output);
+        let body = b.finish(root).unwrap();
+        let graph = build_cfg(body.ref).unwrap();
+        let facts = verify_memory_effects(fc.ref, body.ref, graph.ref, Slice<CleanupSite>.empty()).unwrap();
+        std.panic.assert_eq(facts.ref.memory_kind(), load.select(3u8, 4u8));
+        let flow = scalar_flow.verify_scalar_flow(fc.pool.ref, body.ref, graph.ref).unwrap();
+        let proof =
+            purity_stack.verify_purity_and_stack(fc.ref, body.ref, graph.ref, flow.ref, facts.ref).unwrap();
+        std.panic.assert(not proof.flags.is_pure);
+    }
+}

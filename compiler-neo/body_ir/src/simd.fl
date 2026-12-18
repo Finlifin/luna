@@ -1,0 +1,209 @@
+{-
+    A portable vector is an application of the trusted storage binding.
+    Keep its normal form intact. The declaration is supplied by language
+    item lookup, never by matching a source type's spelling.
+-}
+use luna_base.DeclId;
+use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef}
+use std.prelude.*;
+
+pub enum SimdSignature {
+    load,
+    store,
+    masked_load,
+    masked_store,
+    splat,
+    extract,
+    insert,
+    cast,
+    bitcast,
+    unary,
+    binary,
+    integer_unary,
+    integer_binary,
+    float_unary,
+    float_ternary,
+    compare,
+    blend,
+    mask,
+    reduce,
+    integer_reduce,
+    permute,
+}
+
+derive Clone, Copy, Eq, Debug for SimdSignature;
+
+struct Vector {
+    lane: TermId,
+    count: TermId,
+    bits: ?u32,
+}
+
+derive Clone, Copy for Vector;
+
+fn lane_bits(t: TermId) -> ?u32 {
+    t match {
+        .ty_i8 or .ty_u8 => 8u32,
+        .ty_i16 or .ty_u16 => 16u32,
+        .ty_i32 or .ty_u32 or .ty_f32 => 32u32,
+        .ty_i64 or .ty_u64 or .ty_f64 => 64u32,
+        _ => null,
+    }
+}
+
+fn vector(pool: *SemanticPool<>, storage: DeclId, ty: TypeRef, symbolic: bool) -> ?Vector {
+    let core = ty.core;
+    return null while ty.has_runtime_env()
+        or not pool.contains(core)
+        or pool.tag_of(core) != RawTermTag.normal_form_type
+        or pool.extra_slice(core).len != 4u32
+        or pool.extra_word(core, 0usize) != storage.raw_u32()
+        or pool.extra_word(core, 1usize) != 2u32;
+
+    let lane = TermId.from_raw(pool.extra_word(core, 2usize)?)?;
+    let count = TermId.from_raw(pool.extra_word(core, 3usize)?)?;
+    return null while not pool.contains(lane)
+        or not pool.contains(count)
+        or pool.sort(lane) != .ty
+        or pool.sort(count) != .comptime_val;
+
+    let width = lane_bits(lane);
+    if width.is_none() {
+        return null while not symbolic
+            or not (pool.tag_of(lane) matches .bound or .bound_large or .rigid_type);
+    }
+
+    var bits: ?u32 = null;
+    if pool.tag_of(count) == RawTermTag.val_int {
+        let n = pool.data_of(count);
+        return null while not (n matches 2u32 or 4u32 or 8u32 or 16u32 or 32u32 or 64u32);
+        if width is w? do {
+            bits = w * n;
+        }
+    } else {
+        return null while not symbolic
+            or not (pool.tag_of(count) matches .bound or .bound_large or .rigid_value);
+    }
+    Vector { lane: lane, count: count, bits: bits }
+}
+
+impl SimdSignature {
+    pub fn reads(self) -> bool = self matches .load or .masked_load;
+
+    pub fn writes(self) -> bool = self matches .store or .masked_store;
+
+    pub fn arity(self) -> usize {
+        self match {
+            .load
+            or .splat
+            or .cast
+            or .bitcast
+            or .unary
+            or .integer_unary
+            or .float_unary
+            or .mask
+            or .reduce
+            or .integer_reduce => 1usize,
+            .store or .extract or .binary or .integer_binary or .compare or .permute => 2usize,
+            .masked_load or .masked_store or .insert or .float_ternary or .blend => 3usize,
+        }
+    }
+
+    fn supports_lane(self, lane: TermId) -> bool {
+        let real = lane matches .ty_f32 or .ty_f64;
+        self match {
+            .integer_unary or .integer_binary or .mask or .integer_reduce => not real,
+            .float_unary or .float_ternary => real,
+            _ => true,
+        }
+    }
+
+    -- Templates can preserve symbolic lane types and counts. Closed
+    -- validation is the default and requires concrete supported widths.
+    pub fn accepts(
+        self,
+        pool: *SemanticPool<>,
+        storage: DeclId,
+        args: Slice<TypeRef>,
+        output: TypeRef,
+        .symbolic: bool = false,
+    ) -> bool {
+        return false while args.len() != self.arity();
+        let first = args[0usize].*;
+        let source = self match {
+            .load or .masked_load or .splat or .blend => output,
+            .store or .masked_store => args[args.len() - 1usize].*,
+            _ => first,
+        }
+        let v? = vector(pool, storage, source, symbolic) else { return false; }
+        return false while lane_bits(v.lane).is_some() and not self.supports_lane(v.lane);
+        let address = TypeRef.pure_core(TermId.ty_usize);
+        let mask = TypeRef.pure_core(TermId.ty_u64);
+        let lane = TypeRef.pure_core(v.lane);
+        let unit = TypeRef.pure_core(TermId.ty_void);
+
+        self match {
+            .load => first == address,
+            .store => first == address and output == unit,
+            .masked_load => first == address and args[1usize].* == mask and args[2usize].* == output,
+            .masked_store => first == address and args[1usize].* == mask and output == unit,
+            .splat => first == lane,
+            .extract => args[1usize].* == address and output == lane,
+            .insert => args[1usize].* == address and args[2usize].* == lane and output == first,
+            .cast or .bitcast => {
+                let dest? = vector(pool, storage, output, symbolic) else { return false; }
+                return dest.count == v.count while self == .cast;
+                let a? = v.bits else { return symbolic; }
+                let b? = dest.bits else { return symbolic; }
+                a == b
+            },
+            .unary or .integer_unary or .float_unary => output == first,
+            .binary or .integer_binary => args[1usize].* == first and output == first,
+            .float_ternary => args[1usize].* == first and args[2usize].* == first and output == first,
+            .compare => args[1usize].* == first and output == mask,
+            .blend => first == mask and args[1usize].* == output and args[2usize].* == output,
+            .mask => output == mask,
+            .reduce or .integer_reduce => output == lane,
+            .permute => {
+                let indices? = vector(pool, storage, args[1usize].*, symbolic) else { return false; }
+                indices.lane == TermId.ty_u8 and indices.count == v.count and output == first
+            },
+        }
+    }
+}
+
+test vector_signatures_preserve_storage_identity_and_lane_constraints {
+    var p = SemanticPool<>.new();
+    let storage = DeclId.new(3u32).unwrap();
+    let other = DeclId.new(5u32).unwrap();
+    let n = p.alloc_term(RawTermTag.val_int, 4u32);
+    let m = p.alloc_term(RawTermTag.val_int, 8u32);
+    let wide = [TermId.ty_i32, n];
+    let narrow = [TermId.ty_u16, m];
+    let short = [TermId.ty_u8, n];
+    let a = TypeRef.pure_core(p.application(RawTermTag.normal_form_type, storage, wide.as_slice()));
+    let b = TypeRef.pure_core(p.application(RawTermTag.normal_form_type, storage, narrow.as_slice()));
+    let c = TypeRef.pure_core(p.application(RawTermTag.normal_form_type, storage, short.as_slice()));
+    let values = [a, a];
+    let source = [a];
+    let mixed = [a, c];
+    let pair = SimdSignature.binary;
+    std.panic.assert(pair.accepts(p.ref, storage, values.as_slice(), a));
+    std.panic.assert(not pair.accepts(p.ref, other, values.as_slice(), a));
+    std.panic.assert(not pair.accepts(p.ref, storage, values.as_slice(), c));
+    std.panic.assert(not pair.accepts(p.ref, storage, mixed.as_slice(), a));
+    std.panic.assert(not pair.accepts(p.ref, storage, source.as_slice(), a));
+    std.panic.assert(SimdSignature.permute.accepts(p.ref, storage, mixed.as_slice(), a));
+    std.panic.assert(SimdSignature.bitcast.accepts(p.ref, storage, source.as_slice(), b));
+    std.panic.assert(not SimdSignature.bitcast.accepts(p.ref, storage, source.as_slice(), c));
+    std.panic.assert(not SimdSignature.cast.accepts(p.ref, storage, source.as_slice(), b));
+    std.panic.assert(SimdSignature.cast.accepts(p.ref, storage, source.as_slice(), c));
+    std.panic.assert(not SimdSignature.float_unary.accepts(p.ref, storage, source.as_slice(), a));
+    let index = TypeRef.pure_core(TermId.ty_usize);
+    let address = [index];
+    let mask = TypeRef.pure_core(TermId.ty_u64);
+    let masked = [index, mask, a];
+    std.panic.assert(SimdSignature.load.accepts(p.ref, storage, address.as_slice(), a));
+    std.panic.assert(SimdSignature.masked_load.accepts(p.ref, storage, masked.as_slice(), a));
+    std.panic.assert(not SimdSignature.masked_store.accepts(p.ref, storage, masked.as_slice(), a));
+}
