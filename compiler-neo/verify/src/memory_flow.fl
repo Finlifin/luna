@@ -201,19 +201,18 @@ impl:origins Analysis {
         actual: ExprId,
         unknown_contract: bool,
         infer_result: bool,
-        .receiver: bool = false,
         .observe: bool = false,
     ) -> !VerifyErr void {
         let body = self.body.*;
         let t = body.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
         return while not carries_view(self.fc.*, t, 0u32);
 
-        -- A direct pointer is a borrowed formal under the signature
-        -- default. By-value aggregates can transport embedded views.
+        -- Moving an aggregate transfers its dependencies to the callee,
+        -- not to an external sink. A verified signature must disclose
+        -- retention. An unknown callable has no such guarantee.
         let pool = self.fc.*.pool;
         let carrier = argument_carrier(pool, t.core)!;
         let pointer = pool.tag_of(carrier) == RawTermTag.pointer;
-        let may_escape = unknown_contract or (not receiver and not pointer and carrier != TermId.ty_str);
         let paths = graph.origins(.register(actual), id)!;
 
         for i in 0usize..paths.len() {
@@ -228,7 +227,7 @@ impl:origins Analysis {
                 graph.invalidate(p, id, .layout_only = true);
             }
 
-            if not observe and may_escape {
+            if not observe and unknown_contract {
                 self
                     .output
                     .resources

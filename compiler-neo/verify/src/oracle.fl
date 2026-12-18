@@ -65,6 +65,7 @@ struct Draft {
     behavior: Behavior,
     facts: Vec<Fact> = Vec<Fact>.new(),
     default_bound: bool = false,
+    declared_bound: bool = false,
     parametric_returns: bool = false,
     empty_result: bool = false,
     transports_elements: bool = false,
@@ -161,7 +162,10 @@ impl Draft {
         let contract = fc.contract_words(id)! {
             _ => return error VerifyErr.CfgMalformed,
         }
+        var published = false;
         if contract is words? do {
+            published = true;
+
             -- Projection templates belong to signature resolution.
             -- Never widen an explicit implementation return constraint.
             d.decode(words.as_slice(), .spec_projection = true)!;
@@ -172,6 +176,10 @@ impl Draft {
         }
         let implicit_p4 = sig.pure_call and not (method_bound and sig.comptime_phase);
         d.default_bound = not explicit and not implicit_p4;
+
+        -- A declaration handle alone does not establish a signature.
+        -- Private callees need their inferred draft or certificate.
+        d.declared_bound = boundary(fc, id) and (sig.function.is_some() or published);
 
         -- Reading the implicit receiver describes one input and does
         -- not narrow an otherwise opaque method's effect bound.

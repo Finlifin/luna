@@ -87,6 +87,13 @@ impl ResourceGraph {
             return error VerifyErr.FootprintExceeded(issue);
         }
         if self.interface.* and not self.explicit.* and not self.pure_call.* {
+            -- A direct call uses the signature alone. A move of the input
+            -- does not authorize publishing dependencies to another owner.
+            if fact.action == .connect and (p.root matches .param or .env_param or .impl_quote) {
+                return error VerifyErr.TraitContract(issue) while self.requirement.*.is_some();
+                return error VerifyErr.FootprintExceeded(issue);
+            }
+
             -- Callers of a public interface only see its contract. An
             -- implicit upper bound cannot hide parameter invalidation.
             return error VerifyErr

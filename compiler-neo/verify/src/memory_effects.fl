@@ -672,7 +672,7 @@ impl Analysis {
 
             -- A dispatched interface method still has a declared signature.
             -- An indirect call with no declaration has no such upper bound.
-            let unknown_contract = site.callee.is_none();
+            let unknown_contract = not d.declared_bound;
 
             -- An opaque effect bound does not widen a declared return
             -- path. Relocate those paths below, retaining projections and
@@ -695,7 +695,6 @@ impl Analysis {
                         site.argument(body, i)!,
                         unknown_contract,
                         infer_result,
-                        .receiver = site.dynamic and i == 0usize,
                         .observe = observe,
                     )!;
             }

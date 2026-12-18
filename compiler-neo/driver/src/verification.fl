@@ -354,3 +354,24 @@ test dereferencing_local_call_arguments_tracks_stored_origins {
             "pub fn f(p:**u32) -> &p.* *u32 { let q = p; get(q.ref) }",
         );
 }
+
+test moving_a_generic_value_does_not_authorize_external_retention {
+    negative_tests
+        .repair(
+            7301u16,
+            "pub fn retain(x:*u8) where outcomes connect(x,.external) {} "
+            "pub fn relay(x:*u8) { retain(x); }",
+            "pub fn retain(x:*u8) where outcomes connect(x,.external) {} "
+            "pub fn relay(x:*u8) where outcomes connect(x,.external) { retain(x); }",
+        );
+    negative_tests
+        .repair(
+            7308u16,
+            "trait Send { fn submit(self); } struct Batch where T { item:T, } "
+            "pub fn use_value(x:T) where T, outcomes connect(x'cell,.external); "
+            "impl Send for Batch<T> where T { fn submit(self) { use_value(self.item); } }",
+            "trait Send { fn submit(self); } struct Batch where T { item:T, } "
+            "pub fn use_value(x:T) where T; "
+            "impl Send for Batch<T> where T { fn submit(self) { use_value(self.item); } }",
+        );
+}
